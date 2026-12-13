@@ -71,11 +71,39 @@ impl TypeChecker<'_> {
             let params = f.params.iter().map(|(p, t)| (Some(p), t));
             let ret = std::iter::once((None, &f.return_type));
             for (i, (param, ty)) in params.chain(ret).enumerate() {
+                let context = match param {
+                    Some(p) => format!("parameter '{p}' of function '{name}'"),
+                    None => format!("the return type of function '{name}'"),
+                };
+                // A tensor given by value travels: the ABI hands a buffer across frames, and
+                // a stack buffer belongs to the frame of the function that made it. A
+                // parameter that says `&` borrows, and does not travel. A stack tensor can
+                // also ride inside a value, as the payload of `Option`, so the whole
+                // parameter type is walked, and the walk stops at a reference.
+                if let Some(p) = param {
+                    if ty.moves_a_stack_tensor() {
+                        self.errors.point_at(
+                            &crate::syntax::DeclPlace {
+                                file: f.file.clone(),
+                                span: f.span,
+                            },
+                            &self.errors.here(),
+                        );
+                        self.errors.error_with_code(
+                            crate::diagnostic::DiagnosticCode::E4005,
+                            format!(
+                                "parameter '{p}' of function '{name}' takes a \
+                                 `Storage::Stack` tensor by value. A tensor with \
+                                 `Storage::Stack` is the memory of the frame of the function \
+                                 that made it, and a by-value parameter is memory of the \
+                                 frame of the callee: pass it by reference with `&`, or take \
+                                 `Storage::Heap` or `Storage::Auto`"
+                            ),
+                            None,
+                        );
+                    }
+                }
                 if ty.states_a_location() {
-                    let context = match param {
-                        Some(p) => format!("parameter '{p}' of function '{name}'"),
-                        None => format!("the return type of function '{name}'"),
-                    };
                     sites.push(Site {
                         order: (format!("function '{name}'"), i),
                         context,
@@ -90,6 +118,24 @@ impl TypeChecker<'_> {
         }
         for (name, s) in &self.env.structs {
             for (field, ty) in &s.fields {
+                // A struct value can outlive the function that made it, so no field of it can
+                // hold a buffer of one function's frame. A stack tensor can ride inside a
+                // value, as the type argument of `H<Tensor<.., Storage::Stack>>`, so the whole
+                // field type is walked.
+                if ty.holds_a_stack_tensor() {
+                    self.errors.point_at(&s.place, &self.errors.here());
+                    self.errors.error_with_code(
+                        crate::diagnostic::DiagnosticCode::E4005,
+                        format!(
+                            "field '{field}' of struct '{name}' holds a `Storage::Stack` \
+                             tensor. A struct value can outlive the function that made it, \
+                             and a tensor with `Storage::Stack` is the memory of the frame \
+                             of the function that made it: give the field `Storage::Heap` \
+                             or `Storage::Auto`"
+                        ),
+                        None,
+                    );
+                }
                 if ty.states_a_location() {
                     let context = format!("field '{field}' of struct '{name}'");
                     sites.push(Site {
@@ -98,6 +144,42 @@ impl TypeChecker<'_> {
                         ty: ty.clone(),
                         place: s.place.clone(),
                     });
+                }
+            }
+        }
+        for (name, e) in &self.env.enums {
+            for (variant, payload) in &e.variants {
+                let Some(payload) = payload else {
+                    continue;
+                };
+                for ty in payload {
+                    // An enum value can outlive the function that made it, so no payload of
+                    // it can hold a buffer of one function's frame. A stack tensor can ride
+                    // inside a value, as the type argument of `E::A(H<.., Storage::Stack>)`,
+                    // so the whole payload type is walked.
+                    if ty.holds_a_stack_tensor() {
+                        self.errors.point_at(&e.place, &self.errors.here());
+                        self.errors.error_with_code(
+                            crate::diagnostic::DiagnosticCode::E4005,
+                            format!(
+                                "variant '{variant}' of enum '{name}' holds a \
+                                 `Storage::Stack` tensor. An enum value can outlive the \
+                                 function that made it, and a tensor with `Storage::Stack` is \
+                                 the memory of the frame of the function that made it: give \
+                                 the payload `Storage::Heap` or `Storage::Auto`"
+                            ),
+                            None,
+                        );
+                    }
+                    if ty.states_a_location() {
+                        let context = format!("variant '{variant}' of enum '{name}'");
+                        sites.push(Site {
+                            order: (format!("enum '{name}'"), 0),
+                            context,
+                            ty: ty.clone(),
+                            place: e.place.clone(),
+                        });
+                    }
                 }
             }
         }

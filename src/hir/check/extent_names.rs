@@ -219,7 +219,7 @@ impl crate::hir::TypeChecker<'_> {
         if let Expr::Identifier(id) = arg {
             let hidden = self.declared_vars.iter().any(|(v, _)| *v == id.name);
             if let Some(ty) = self.borrow.current_params.get(&id.name) {
-                if let (Type::Tensor(_, dims, _), false) = (ty.behind_refs(), hidden) {
+                if let (Type::Tensor(_, dims, _, _), false) = (ty.behind_refs(), hidden) {
                     if let Some(Dim::Dyn(Some(m))) = dims.get(axis) {
                         if self.extent_homes.contains_key(m) {
                             return Some(Expr::Identifier(IdentifierExpr {
@@ -235,7 +235,7 @@ impl crate::hir::TypeChecker<'_> {
             Expr::Identifier(id) => self.lookup(id.name.as_ref())?.0.clone(),
             other => self.check_expr_type_probe(other),
         };
-        let Type::Tensor(_, dims, _) = ty.behind_refs() else {
+        let Type::Tensor(_, dims, _, _) = ty.behind_refs() else {
             return None;
         };
         let literal = dims.get(axis)?.literal()?;

@@ -1,0 +1,21 @@
+//===- a_stack_tensor_of_a_loop_body_does_not_reach_an_outer_variable.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+//
+// The buffer of a value made in a loop body is one slot that every pass shares, so a variable
+// of an outer block would keep only the last pass's buffer.
+
+// CHECK: assigns a stack tensor of a loop body to a variable declared outside the loop
+fn main() -> i32 {
+  let mut t : Tensor<f32, [4], Storage::Heap> = Tensor<f32, [4], Storage::Heap>::new();
+  for i in 0..2 {
+    let s : Tensor<f32, [4], Storage::Stack> = Tensor<f32, [4], Storage::Stack>::new();
+    t = s;
+  }
+  return 0;
+}

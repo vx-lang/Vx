@@ -1,0 +1,21 @@
+//===- an_enum_payload_does_not_name_storage_stack.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+//
+// An enum value can outlive the function that made it, so no payload of it can name
+// `Storage::Stack`, whose buffer is the memory of one function's frame.
+
+// CHECK: variant 'A' of enum 'E' holds a `Storage::Stack` tensor
+enum E {
+  A(Tensor<f32, [4], Storage::Stack>),
+  B,
+}
+
+fn main() -> i32 {
+  return 0;
+}
