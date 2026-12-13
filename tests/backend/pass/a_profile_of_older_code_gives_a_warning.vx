@@ -1,0 +1,43 @@
+//===- a_profile_of_older_code_gives_a_warning.vx - Vx Compiler --*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A profile from older code: vxc warns, and the function that changed gets no counts. The
+// program still builds and runs. A profile file that is missing, or that `llvm-profdata merge`
+// did not make, is an error that names `llvm-profdata merge`. A profile works only when vxc makes
+// native code.
+//
+// REQUIRES: profile-runtime
+//
+// A test keeps its files from the run before, so it starts with no profile.
+// RUN: rm -f %t.profraw %t.profdata
+// RUN: vxc --profile-generate %s -O2 --action emit-exe -o %t.gen
+// RUN: env LLVM_PROFILE_FILE=%t.profraw %t.gen
+// RUN: llvm-profdata merge -o %t.profdata %t.profraw
+// The newer code has one more branch in the loop.
+// RUN: sed 's/^    sum = sum + n;$/    if n > 7 { sum = sum + n; }/' %s > %t.newer.vx
+// RUN: vxc --profile-use=%t.profdata %t.newer.vx -O2 2>&1 | FileCheck %s
+// RUN: not vxc --profile-use=%t.missing.profdata %s 2>&1 | FileCheck %s --check-prefix=MISSING
+// RUN: not vxc --profile-use=%t.profraw %s 2>&1 | FileCheck %s --check-prefix=RAW
+// RUN: not vxc --profile-generate --action emit-mlir %s 2>&1 | FileCheck %s --check-prefix=ACTION
+//
+// CHECK: warning: a function changed after the profile '{{.*}}.profdata' was made, so it gets no
+// CHECK-SAME: counts.
+// CHECK: {{^}}sum {{[0-9]+$}}
+// MISSING: the profile '{{.*}}.missing.profdata' does not exist.
+// MISSING-SAME: `llvm-profdata merge -o {{.*}}.missing.profdata default_*.profraw`
+// RAW: --profile-use needs a profile that `llvm-profdata merge` made
+// ACTION: --profile-generate works only when vxc makes native code
+
+fn main() -> i32 {
+  let mut sum : i64 = 0;
+  let last : i64 = 1000;
+  for n in 0..last {
+    sum = sum + n;
+  }
+  println!("sum {}", sum);
+  return 0;
+}

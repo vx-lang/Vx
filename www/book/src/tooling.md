@@ -37,6 +37,23 @@ Optimization is `-O0` through `-O3`, defaulting to `-O0`.
 
 For each `-f` feature, the last flag on the command line wins.
 
+## Profile-guided optimization
+
+A profile tells the optimizer which code runs often. With the counts, LLVM inlines the hot calls
+and puts the code that never ran out of the way. The program does not need any marks in its
+source.
+
+1. Build the program with counters: `vxc --profile-generate -O2 --action emit-exe program.vx -o program`.
+1. Run it on typical input. It writes its counts to `default_<n>.profraw` when it ends.
+   `LLVM_PROFILE_FILE` gives another name.
+1. Merge the counts into one profile: `llvm-profdata merge -o program.profdata default_*.profraw`.
+1. Build the program with the profile: `vxc --profile-use=program.profdata -O2 --action emit-exe program.vx -o program`.
+
+Both builds need the same `vxc` and the same flags. When the code changed after you made the
+profile, `vxc` warns, and the functions that changed get no counts. With `-c`, `--profile-generate`
+prints what the link of the object needs: link with `clang -fprofile-generate`, or add LLVM's
+profile runtime to the link.
+
 ## Hardware and machine models
 
 | Flag | What it does |
