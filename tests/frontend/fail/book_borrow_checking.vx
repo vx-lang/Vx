@@ -1,11 +1,11 @@
-//===- book_borrowing_without_lifetime_markers.vx - Vx Compiler -*- Vx -*-===//
+//===- book_borrow_checking.vx - Vx Compiler -*- Vx -*-===//
 //
 // Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
 // See LICENSE for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// Each error that the book chapter www/book/src/borrowing-without-lifetimes.md shows. Each function
+// Each error that the book chapter www/book/src/borrow-checking.md shows. Each function
 // gives one error. With lifetime markers, Rust accepts the last three functions. If a change makes
 // one of them compile, update the table in the chapter that lists them.
 //

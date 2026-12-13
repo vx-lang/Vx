@@ -26,7 +26,7 @@ lists what to change. Each item shows the Rust form and the Vx form.
 - **No lifetime markers.** `fn first<'a>(v: &'a Vec<i64>) -> &'a i64` is
   `fn first(v : &Vec<i64>) -> &i64`, and `struct Cursor<'a>` is `struct Cursor`. The compiler
   finds what a result borrows in the body of the function.
-  [Borrowing without lifetime markers](borrowing-without-lifetimes.md) explains how.
+  [Borrow checking in Vx](borrow-checking.md) explains how.
 - **`#[track_caller]` is a parameter.** End the parameters with `at : Caller`
   (`import core::panic;`). A call that leaves the argument out passes its own place, in
   `at.location`: a `Location` with `file`, `line` and `column`. To report the place of your own

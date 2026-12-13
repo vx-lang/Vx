@@ -1,21 +1,58 @@
-# Borrowing without lifetime markers
+# Borrow checking in Vx
+
+The borrow checker runs when Vx compiles a program. For each reference, it checks two things:
+
+- The reference does not outlive the value that it points at.
+- While the reference is in use, the program does not use the value in a way that the borrow
+  forbids. A value can have any number of `&` borrows or one `&mut` borrow, never both at once.
+
+[Ownership and borrowing](ownership.md) lists the rules and their error codes. This chapter shows
+how the checker applies them. Vx has no lifetime markers such as Rust's `'a`, so most of the
+chapter shows how the checker finds what a reference borrows without them.
+
+## How the checker works
+
+The compiler checks each function body on its own. It goes through the body in order, and it keeps
+a list of the borrows that are alive:
+
+- `&x` or `&mut x` adds a borrow of `x`, or of the field of `x` that it names. The borrow belongs
+  to the variable that holds the reference.
+- A copy of the reference carries the borrow to the new variable.
+- A borrow ends at the last use of the variable that holds it. It does not last to the end of the
+  block.
+- A call ends the borrows of its arguments when it returns, unless its result can hold a reference.
+  Then the variable that gets the result keeps the borrows that the result can hold.
+- A read, a write or a new borrow of `x` is an error when it conflicts with a borrow of `x` that is
+  alive.
+
+A loop needs one more step, because a reference that one iteration stores can still be in use in
+the next iteration. So the checker checks the body of a loop a second time, with the borrows that
+the first iteration left:
+
+```vx
+let w = 10i64;
+let mut r = &w;
+for i in 0..3 {
+  v.push(2i64);               // E4003 in the second iteration: `r` points into `v`
+  total = total + *r;
+  r = v.get_ref(0);
+}
+```
+
+A view of a tensor is a borrow too ([Views of a tensor](ownership.md#views-of-a-tensor)), and a task
+can borrow the variables of the code around it ([Tasks and channels](tasks.md)).
+
+These rules need no markers inside one function. Rust also needs a marker there only in rare
+cases. A call is different, because the check of one body needs facts about each function that the
+body calls. Before it checks any body, the compiler reads every body once to find these facts.
+Then it checks all bodies in parallel, and each check reads only the facts. The rest of this
+chapter is about these facts.
+
+## Lifetime markers, and what Vx uses instead
 
 In Rust, a signature or a struct type can carry lifetime markers such as `'a`. They tell the
-compiler how long a reference must stay valid, by linking it to other references. Vx has no
-lifetime markers. This chapter shows how the Vx borrow
-checker finds the same facts without them. It also shows what the checker does when it cannot find
-a fact, and where it refuses a program that Rust accepts.
-
-[Ownership and borrowing](ownership.md) lists the rules that the checker enforces. This chapter
-shows how the checker applies them across a call.
-
-## What a lifetime marker says
-
-Inside one function, Rust rarely needs a marker. It finds where each borrow ends from the code. Vx
-does the same: a borrow ends at its last use.
-
-A marker is necessary where the code of one function cannot show a fact. A Rust signature uses
-markers to say three things:
+compiler how long a reference must stay valid, by linking it to other references. A Rust signature
+uses markers to say three things. Vx writes the same signatures with no markers:
 
 | Fact | Rust | Vx |
 | --- | --- | --- |
@@ -376,18 +413,6 @@ These rules end every borrow before its owner goes away:
 - A call cannot store such a reference through a `&mut` that outlives the function (E4005).
 - A `tasks` block ends only after each of its tasks ends. So a task can borrow the variables of the
   code around it. [Tasks and channels](tasks.md) gives the rules.
-- The checker checks the body of a loop a second time, with the borrows that the first iteration
-  left. So a reference that one iteration stores is still in use in the next iteration:
-
-```vx
-let w = 10i64;
-let mut r = &w;
-for i in 0..3 {
-  v.push(2i64);               // E4003 in the second iteration: `r` points into `v`
-  total = total + *r;
-  r = v.get_ref(0);
-}
-```
 
 ## Why the checker needs no markers to stay safe
 
@@ -425,7 +450,7 @@ Facts from a body have one more cost: an edit to the body can change them. So an
 function can make a caller stop compiling. A borrow clause puts the fact in the signature. Then an
 edit that breaks the fact gives E4016 at the clause, in the function that the edit changed.
 
-## Why Vx works this way
+## Why Vx has no lifetime markers
 
 - **Most code needs no clause.** For example, the standard library of Vx has none.
 - **Signatures are shorter.** `fn longer<'a>(a: &'a Vec<i64>, b: &'a Vec<i64>) -> &'a Vec<i64>`
