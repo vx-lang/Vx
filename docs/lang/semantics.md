@@ -93,7 +93,29 @@ A data race is two accesses to one place from two tasks at the same time. At lea
 - Safe code has no data races. The borrow checker and the `Send` and `Sync` rules refuse a program that can have one.
 - A data race in `unsafe` code is undefined behavior. The compiler may assume that it does not occur, so the program can give any result.
 
-Tasks that must write one place share an atomic, such as `AtomicI32` in `core::sync::atomic`. The rules are S5, S6 and U1 to U4 in [`cpu_tasks_send_sync_and_shared_atomics.md`](../discussions/cpu_tasks_send_sync_and_shared_atomics.md).
+A task borrows each variable that it uses from outside it, until its `join()` or the end of its `tasks` block. When that variable holds a borrow, the task holds that borrow too. A reference holds one, and so do a struct or a tuple that holds `&t` and a row of a tensor. So the code after the `spawn` cannot write `t` here:
+
+```vx
+fn add_one(t : &mut Tensor<f32, [4]>) -> void {
+  t[0] = t[0] + 1.0;
+}
+
+fn main() -> i32 {
+  let mut t = Tensor<f32, [4]>::fill(0.0);
+  let r = &mut t;
+  tasks {
+    spawn {
+      add_one(r);
+    };
+    t[0] = 2.0; // E4002: the task borrows `t` through `r`
+  };
+  return 0;
+}
+```
+
+For the same reason, the code after the `spawn` cannot move `t` (E4007), and `t` must not end before the task does (E4014).
+
+Tasks that must write one place share an atomic, such as `AtomicI32` in `core::sync::atomic`. The rules are T5, S5, S6 and U1 to U4 in [`cpu_tasks_send_sync_and_shared_atomics.md`](../discussions/cpu_tasks_send_sync_and_shared_atomics.md).
 
 ### 2.5 Atomic orders
 
