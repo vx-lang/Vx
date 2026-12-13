@@ -390,6 +390,32 @@ pub struct AsCastExpr {
     pub span: Span,
 }
 
+/// The expression that the binary operator `op` reads for its operand `e`, and whether it is
+/// the tensor `h` of `h as f32`, when `h` holds `f16` or `bf16` values and has rank 1 or more.
+/// The operator converts each element of `h` in its loop, so the cast makes no copy of `h`. A
+/// matmul reads its operands as they are.
+pub fn binary_operand<'e>(e: &'e Expr, op: &BinaryOp) -> (&'e Expr, bool) {
+    match widened_half_tensor(e) {
+        Some(h) if *op != BinaryOp::MatMul => (h, true),
+        _ => (e, false),
+    }
+}
+
+fn widened_half_tensor(e: &Expr) -> Option<&Expr> {
+    let Expr::AsCast(c) = e else {
+        return None;
+    };
+    let source = match c.source_ty.as_ref()? {
+        Type::Borrow { inner, .. } => &**inner,
+        other => other,
+    };
+    let half = matches!(
+        source,
+        Type::Tensor(ElementType::F16 | ElementType::BF16, dims, _) if !dims.is_empty()
+    );
+    (half && c.target_ty == Type::Scalar(ElementType::F32)).then_some(&*c.expr)
+}
+
 #[derive(Debug, PartialEq, Clone)]
 pub struct IndirectCallExpr {
     pub callee: Box<Expr>,

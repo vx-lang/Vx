@@ -1215,6 +1215,11 @@ impl<'c> LowerToMelior<'c> for BinaryOpExpr {
         // Claim the return slot before lowering the operands, so a nested operator inside them
         // does not take it and build its intermediate in the caller's buffer.
         let nrvo_slot = gen.nrvo_slot.take();
+        // `h as f32` on a half tensor: the operation reads `h` and converts each element in its
+        // loop, so the cast makes no copy of `h`.
+        let (lhs, lhs_widened) = syntax::expr::binary_operand(lhs, op);
+        let (rhs, rhs_widened) = syntax::expr::binary_operand(rhs, op);
+        let widened = lhs_widened || rhs_widened;
         let (mut lhs_val, mut lhs_ty, block) = gen.generate_expr(lhs, block)?;
         let prev_expected = gen.expected_type;
         gen.expected_type = Some(lhs_ty);
@@ -1253,9 +1258,10 @@ impl<'c> LowerToMelior<'c> for BinaryOpExpr {
                 .then(|| slice_vec_len(lhs_ty).or_else(|| slice_vec_len(rhs_ty)))
                 .flatten()
             {
-                // Two operands of one element type compute in it. Two types compute in f32.
+                // Two operands of one element type compute in it. An operand read for `h as f32`
+                // computes in f32.
                 let (le, re) = (slice_operand_elem(lhs_ty), slice_operand_elem(rhs_ty));
-                let elem = if le == re {
+                let elem = if le == re && !widened {
                     le
                 } else {
                     Type::float32(gen.context)
@@ -1287,7 +1293,7 @@ impl<'c> LowerToMelior<'c> for BinaryOpExpr {
             }
         }
 
-        // A tensor and a scalar, or two tensors of different float types.
+        // A tensor and a scalar, or a tensor read for `h as f32`.
         if *op != BinaryOp::MatMul {
             let float = |t: Type<'c>| float_bits(t).is_some();
             let number = |t: Type<'c>| {
@@ -1301,11 +1307,11 @@ impl<'c> LowerToMelior<'c> for BinaryOpExpr {
                 (Some(a), Some(b)) => a != b && float(a) && float(b),
                 (None, None) => false,
             };
-            if mixed {
+            if mixed || widened {
                 return lower_mixed_tensor_operation(
                     gen,
                     block,
-                    (op, operand_ty.as_ref()),
+                    (op, operand_ty.as_ref(), widened),
                     (lhs_val, lhs_ty),
                     (rhs_val, rhs_ty),
                 );
@@ -7037,20 +7043,20 @@ pub(super) fn is_float_arith(ty: Type<'_>) -> bool {
     }
 }
 
-/// `t + s` or `s * t` for a tensor `t` and a scalar `s`, or `a - b` for tensors of two float
-/// types. A `linalg.generic` reads the scalar for each element, and converts each operand to
-/// the element type of the result. One element type stays. Two compute in f32, as in the slice
-/// path of `BinaryOpExpr`.
+/// `t + s` or `s * t` for a tensor `t` and a scalar `s`, or `(h as f32) - b` for a half tensor
+/// `h`. A `linalg.generic` reads the scalar for each element, and converts each operand to the
+/// element type of the result. One element type stays. With `widened`, an operand is the half
+/// tensor of `h as f32`, and the result is f32, as in the slice path of `BinaryOpExpr`.
 fn lower_mixed_tensor_operation<'c>(
     gen: &mut MeliorGenerator<'c>,
     block: melior::ir::BlockRef<'c, 'c>,
-    (op, elem): (&BinaryOp, Option<&syntax::ElementType>),
+    (op, elem, widened): (&BinaryOp, Option<&syntax::ElementType>, bool),
     (lhs, lhs_ty): (Value<'c, 'c>, Type<'c>),
     (rhs, rhs_ty): (Value<'c, 'c>, Type<'c>),
 ) -> Result<(Value<'c, 'c>, Type<'c>, melior::ir::BlockRef<'c, 'c>), LowerError> {
     let elem_of = |t: Type<'c>| tensor_elem(t).unwrap_or(t);
     let (le, re) = (elem_of(lhs_ty), elem_of(rhs_ty));
-    let out_elem = if le == re { le } else { gen.f32_ty };
+    let out_elem = if le == re && !widened { le } else { gen.f32_ty };
     let (shape, shape_ty) = if tensor_elem(lhs_ty).is_some() {
         (lhs, lhs_ty)
     } else {
@@ -7060,7 +7066,7 @@ fn lower_mixed_tensor_operation<'c>(
     // One element type: the operation on one element, as for two numbers, with the sign that the
     // checker recorded.
     let body = match elem {
-        Some(elem) if le == re => element_operation(gen, op, elem, le)?,
+        Some(elem) if le == re && !widened => element_operation(gen, op, elem, le)?,
         // Floats need no sign, and the slice rule of the checker records none.
         _ => two_float_types_operation(gen, op, (le, re), out_elem)?,
     };

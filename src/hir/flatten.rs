@@ -1786,9 +1786,14 @@ impl<'r> Lowerer<'r> {
                 }
             }
             Expr::BinaryOp(b) => {
-                let l = self.lower_expr(&b.lhs)?;
+                // `h as f32` on a half tensor: the operator reads `h`, and the code generator
+                // converts each element in its loop, so the cast makes no copy of `h`.
+                let (lhs, lhs_widened) = crate::syntax::expr::binary_operand(&b.lhs, &b.op);
+                let (rhs, rhs_widened) = crate::syntax::expr::binary_operand(&b.rhs, &b.op);
+                let widened = lhs_widened || rhs_widened;
+                let l = self.lower_expr(lhs)?;
                 let l = self.read_rank0(l);
-                let r = self.lower_expr(&b.rhs)?;
+                let r = self.lower_expr(rhs)?;
                 let r = self.read_rank0(r);
                 let op = binop_opcode(&b.op).ok_or(Decline::Unsupported {
                     what: "this binary operator",
@@ -1797,20 +1802,11 @@ impl<'r> Lowerer<'r> {
                 // carries the left operand's type. When either operand is a tensor the op is
                 // *elementwise* and the result is the tensor type (a scalar operand broadcasts) -- an
                 // arith opcode with a tensor result type is the flat HIR's elementwise form, mirroring
-                // `arith.mulf` on a vector in codegen. A rank-1 HALF tensor with an operand of
-                // another float type gives f32, as the checker types it, and codegen loads the
-                // half row through an extf. Two operands of one type keep that type.
-                let elem_of = |t: &LoweredTy| match t {
-                    LoweredTy::Scalar(e) | LoweredTy::Tensor { elem: e, .. } => Some(e.clone()),
-                    _ => None,
-                };
-                let mixed = elem_of(&l.ty) != elem_of(&r.ty);
+                // `arith.mulf` on a vector in codegen. With a half tensor read for `h as f32`, the
+                // result is f32, and codegen converts each half element as it reads it.
                 let widen = |t: &LoweredTy| -> LoweredTy {
                     match t {
-                        LoweredTy::Tensor {
-                            elem: ElementType::F16 | ElementType::BF16,
-                            shape,
-                        } if mixed && shape.len() == 1 => LoweredTy::Tensor {
+                        LoweredTy::Tensor { shape, .. } if widened => LoweredTy::Tensor {
                             elem: ElementType::F32,
                             shape: shape.clone(),
                         },

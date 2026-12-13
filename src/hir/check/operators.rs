@@ -883,7 +883,7 @@ impl<'a> TypeChecker<'a> {
                 //
                 // Two operands of one element type give that type, as scalars and tensors of
                 // rank 2 do: f16 + f16 is f16. Operands of two float types, such as an f16
-                // slice and an f32 scalar, give f32, which holds every f16 and bf16 value.
+                // slice and an f32 scalar, need an `as`, as two numbers do.
                 if matches!(
                     op,
                     BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div
@@ -916,12 +916,17 @@ impl<'a> TypeChecker<'a> {
                             Type::Scalar(e) => Some(e.clone()),
                             other => Self::as_tensor_operand(other).map(|(e, _, _)| e.clone()),
                         };
-                        let shape_elem = elem(shape_side);
-                        if elem(&lhs_ty) != elem(&rhs_ty) && shape_elem != Some(ElementType::F32) {
-                            // A half slice with another float type: the f32 result is a new
-                            // tensor of the same shape and placement, not a borrow.
-                            if let Some((_, dims, top)) = Self::as_tensor_operand(shape_side) {
-                                return Type::Tensor(ElementType::F32, dims.clone(), top.clone());
+                        if let (Some(l), Some(r)) = (elem(&lhs_ty), elem(&rhs_ty)) {
+                            if l != r {
+                                self.errors.error_with_code(
+                                    crate::diagnostic::DiagnosticCode::E3004,
+                                    format!(
+                                        "Type mismatch in binary operation: {lhs_ty} vs {rhs_ty}. \
+                                         Convert one side with `as`, as in `(t as f32) + x`"
+                                    ),
+                                    Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
+                                );
+                                return Type::Unknown;
                             }
                         }
                         return Self::owned_tensor_result(shape_side);
