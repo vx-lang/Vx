@@ -94,7 +94,7 @@ fn sysroot_for_target(target: Option<&TargetSpec>) -> Result<Option<std::path::P
     }
     if target_machine.1 != "linux" {
         return Err(format!(
-            "cross-linking is currently supported only for Linux targets, not '{}'",
+            "vxc can cross-link only for a Linux target, but the host file declares '{}'",
             spec.triple
         ));
     }
@@ -118,11 +118,7 @@ fn sysroot_for_target(target: Option<&TargetSpec>) -> Result<Option<std::path::P
     Ok(Some(sysroot))
 }
 
-fn gcc_toolchain_for_target(sysroot: Option<&Path>) -> Result<Option<std::path::PathBuf>, String> {
-    if sysroot.is_none() {
-        return Ok(None);
-    }
-
+fn gcc_toolchain_for_target() -> Result<std::path::PathBuf, String> {
     let toolchain = std::env::var_os("VX_GCC_TOOLCHAIN")
         .map(std::path::PathBuf::from)
         .ok_or_else(|| {
@@ -135,7 +131,29 @@ fn gcc_toolchain_for_target(sysroot: Option<&Path>) -> Result<Option<std::path::
             toolchain.display()
         ));
     }
-    Ok(Some(toolchain))
+    Ok(toolchain)
+}
+
+struct CrossLinkConfig {
+    sysroot: std::path::PathBuf,
+    gcc_toolchain: std::path::PathBuf,
+    runtime_library: std::path::PathBuf,
+}
+
+fn cross_link_config_for_target(
+    target: Option<&TargetSpec>,
+) -> Result<Option<CrossLinkConfig>, String> {
+    let Some(sysroot) = sysroot_for_target(target)? else {
+        return Ok(None);
+    };
+
+    let gcc_toolchain = gcc_toolchain_for_target()?;
+    let runtime_library = std::path::PathBuf::from(target_runtime_library_path_for_link()?);
+    Ok(Some(CrossLinkConfig {
+        sysroot,
+        gcc_toolchain,
+        runtime_library,
+    }))
 }
 
 /// The target and sysroot arguments for clang's link driver. The object already
@@ -660,11 +678,7 @@ pub fn runtime_library_path() -> Result<String, String> {
 
 /// A foreign executable must never fall back to the compiler host's Vx runtime.
 /// Require callers to point at a runtime built for the selected target.
-fn runtime_library_path_for_link(sysroot: Option<&Path>) -> Result<String, String> {
-    if sysroot.is_none() {
-        return runtime_library_path();
-    }
-
+fn target_runtime_library_path_for_link() -> Result<String, String> {
     // Foreign links currently target Linux ELF even when vxc itself runs on a
     // host whose shared-library suffix differs.
     let file_name = "libvx_std_core.so";
@@ -1042,7 +1056,7 @@ fn build_program_from(
     disable_llvm_optimizations: bool,
     target: Option<&crate::arch::TargetSpec>,
 ) -> Result<(), String> {
-    let sysroot = sysroot_for_target(target)?;
+    let cross_link = cross_link_config_for_target(target)?;
     let temp_dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     let obj = compile_to_object(
         input,
@@ -1064,7 +1078,7 @@ fn build_program_from(
         false,
         false,
         target,
-        sysroot.as_deref(),
+        cross_link.as_ref(),
     )?;
     Ok(())
 }
@@ -1079,11 +1093,11 @@ fn link_program(
     thread_sanitizer: bool,
     progress: bool,
     target: Option<&TargetSpec>,
-    sysroot: Option<&Path>,
+    cross_link: Option<&CrossLinkConfig>,
 ) -> Result<String, String> {
     // A sysroot is only supplied for a foreign target. Host LLVM runner libraries,
     // compiler-built shims, and dispatch plugins cannot be linked into that target.
-    let cross_link = sysroot.is_some();
+    let is_cross_link = cross_link.is_some();
     let lib_npu = dispatch_library_path();
     if progress {
         println!("[JIT] Linking native executable...");
@@ -1114,11 +1128,10 @@ fn link_program(
     let clang_path = std::env::var("CLANG_PATH").unwrap_or_else(|_| "clang".to_string());
     let mut clang_cmd = Command::new(&clang_path);
 
-    let gcc_toolchain = gcc_toolchain_for_target(sysroot)?;
     clang_cmd.args(clang_target_link_args(
         target,
-        sysroot,
-        gcc_toolchain.as_deref(),
+        cross_link.map(|config| config.sysroot.as_path()),
+        cross_link.map(|config| config.gcc_toolchain.as_path()),
     ));
 
     // Each of our own libraries names itself `@rpath/<file>`, so that a program built by an
@@ -1126,8 +1139,12 @@ fn link_program(
     // we link out of has to be named here: an unlisted one is a program that builds and then
     // cannot start. They do not share a directory -- in a checkout the runtime sits in
     // `target/<profile>` and the shims in the build script's OUT_DIR.
-    let runtime_lib = runtime_library_path_for_link(sysroot)?;
-    let shims = if cross_link {
+    let runtime_lib = if let Some(config) = cross_link {
+        config.runtime_library.to_string_lossy().into_owned()
+    } else {
+        runtime_library_path()?
+    };
+    let shims = if is_cross_link {
         String::new()
     } else {
         mlir_shims_path()
@@ -1140,7 +1157,7 @@ fn link_program(
     };
 
     // Rpaths
-    if !cross_link {
+    if !is_cross_link {
         clang_cmd.args([
             &format!("-Wl,-rpath,{}", llvm_libdir),
             &format!("-Wl,-rpath,{}", parent_of(&runtime_lib)),
@@ -1154,7 +1171,7 @@ fn link_program(
     clang_cmd.args([obj, "-o", exe]);
 
     // Libraries
-    if !cross_link {
+    if !is_cross_link {
         clang_cmd.args([
             &format!(
                 "{}/libmlir_c_runner_utils{}",
@@ -1195,7 +1212,7 @@ fn link_program(
     // never shipped -- and handing clang a path that is not there fails the link outright with
     // "no such file or directory", rather than falling back to host execution. The sibling
     // resolution in `shared_library_paths` has always checked this; the link path had not.
-    if !cross_link && !lib_npu.is_empty() && std::path::Path::new(&lib_npu).exists() {
+    if !is_cross_link && !lib_npu.is_empty() && std::path::Path::new(&lib_npu).exists() {
         clang_cmd.arg(format!("-Wl,-rpath,{}", parent_of(&lib_npu)));
         // Linked only if the program actually uses it. A program with no
         // `spawn on` never calls the plugin, and a dispatch backend linked
