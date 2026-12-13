@@ -844,6 +844,16 @@ impl<'c> LowerToMelior<'c> for DereferenceExpr {
             ));
         }
 
+        // A reference to a tensor is the tensor's descriptor, so `*r` is the tensor itself.
+        if ptr_ty.is_mem_ref() {
+            let plain = !crate::codegen::generator::is_strided_memref(ptr_ty);
+            if plain && inner_ty.is_mem_ref() && inner_ty != ptr_ty {
+                let cast = super::cast_memref(gen, &block, ptr_val, ptr_ty, inner_ty)?;
+                return Ok((cast, inner_ty, block));
+            }
+            return Ok((ptr_val, ptr_ty, block));
+        }
+
         let load_op = OperationBuilder::new("llvm.load", gen.loc())
             .add_operands(&[ptr_val])
             .add_results(&[inner_ty])
