@@ -3890,7 +3890,7 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
             let elem_ty = shaped_element(v_ty).ok_or_else(|| {
                 LowerError::from("a lane write to a value that is not a vector".to_string())
             })?;
-            let prev_expected = std::mem::replace(&mut gen.expected_type, Some(elem_ty));
+            let prev_expected = gen.expected_type.replace(elem_ty);
             let lowered = gen.generate_expr(x, block);
             gen.expected_type = prev_expected;
             let (x_val, _, block) = lowered?;
