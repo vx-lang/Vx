@@ -48,6 +48,8 @@ fork to the join (C3). So:
 - a task in a loop is a new part on each pass. A `&mut` that it takes conflicts with the task of
   the next pass, so it is an error. A value that each pass moves into its own task is valid.
 - a task may move a value of the function into itself. The function cannot use it again.
+- a task that uses a reference, or a value that holds one, also borrows what it points at until
+  the join: `t` after `let r = &mut t;`.
 - a task copies a `Copy` value that it only reads, at the fork (T4). Then the copy needs `Send`,
   and the variable may end before the task does. So this is valid:
   `for i in 0..n { spawn { work(i) }; }`. A copied reference keeps what it points at borrowed
