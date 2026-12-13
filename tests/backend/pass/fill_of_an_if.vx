@@ -1,0 +1,34 @@
+//===- fill_of_an_if.vx - Vx Compiler -------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `Tensor<T, [..]>::fill(v)` lowers `v` as one element, with the element type
+// as the expected type. An `if` whose arms are scalars takes its type from the
+// expected type; when the enclosing `let` expected the whole tensor, the `if`
+// yielded a tensor and `linalg.fill` rejected the value because it wants a
+// scalar ("expected op with scalar input" from the verifier, Vx#5077).
+//
+// The condition is a constant so that the `if` still has to be lowered: it is
+// the expected type, not run-time branching, that this pins down.
+//
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s # flat-codegen
+// CHECK-LABEL: func.func @main() -> i32
+// CHECK: cf.cond_br
+// CHECK: %[[THEN:.*]] = arith.constant 0 : i64
+// CHECK: %[[ELSE:.*]] = arith.constant 5 : i64
+// CHECK: linalg.fill ins(%[[FILL:.*]] : i64) outs(%{{.*}} : memref<4xi64>)
+//
+// EXPECT: 5
+
+fn main() -> i32 {
+  let v0: Tensor<i64, [4]> = Tensor<i64, [4]>::fill(if false {
+    0i64
+  } else {
+    5i64
+  });
+  print(v0[1]);
+  return 0i32;
+}

@@ -3282,6 +3282,24 @@ pub(super) fn emit_value_fill<'c>(
     Ok(())
 }
 
+/// Lower the value argument of `Tensor::fill`.
+///
+/// The value is one element, so it is lowered with the element type as the expected
+/// type. The enclosing expression expects a whole tensor, and an expression that takes
+/// its type from the expected type -- an `if` whose arms are scalars, say -- would
+/// otherwise yield a tensor, which `linalg.fill` rejects because it wants a scalar.
+fn lower_fill_value<'c>(
+    gen: &mut MeliorGenerator<'c>,
+    value: &Expr,
+    block: melior::ir::BlockRef<'c, 'c>,
+    elem_ty: Type<'c>,
+) -> Result<(Value<'c, 'c>, Type<'c>, melior::ir::BlockRef<'c, 'c>), LowerError> {
+    let prev_expected = std::mem::replace(&mut gen.expected_type, Some(elem_ty));
+    let lowered = gen.generate_expr(value, block);
+    gen.expected_type = prev_expected;
+    lowered
+}
+
 /// Emit `linalg.fill(0)` then `linalg.matmul` into an existing buffer.
 ///
 /// The pair is what a GEMM with beta = 0 is, and it is the shape `kernelKindOf`
@@ -4052,7 +4070,7 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
                     emit_zero_fill(gen, &block, tile, elem_ty)?;
                 }
                 let block = if let Some(fe) = &fill_expr {
-                    let (fill_val, _, block) = gen.generate_expr(fe, block)?;
+                    let (fill_val, _fill_ty, block) = lower_fill_value(gen, fe, block, elem_ty)?;
                     emit_value_fill(gen, &block, tile, fill_val, elem_ty)?;
                     block
                 } else {
@@ -4187,7 +4205,7 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
                 emit_zero_fill(gen, &block, alloc_val, elem_ty)?;
             }
             let block = if let Some(fe) = &fill_expr {
-                let (fill_val, _fill_ty, block) = gen.generate_expr(fe, block)?;
+                let (fill_val, _fill_ty, block) = lower_fill_value(gen, fe, block, elem_ty)?;
                 emit_value_fill(gen, &block, alloc_val, fill_val, elem_ty)?;
                 block
             } else {
