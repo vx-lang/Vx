@@ -15,6 +15,7 @@
 - [Control flow](control-flow.md)
 - [Error handling](errors.md)
 - [Ownership and borrowing](ownership.md)
+- [Borrowing without lifetime markers](borrowing-without-lifetimes.md)
 - [Files, input and time](files-input-time.md)
 - [Tasks and channels](tasks.md)
 - [What Vx guarantees about concurrency](guarantees.md)
