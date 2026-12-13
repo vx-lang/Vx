@@ -1,0 +1,13 @@
+// A function returns a reference to its own variable.
+//
+// RUST: E0515
+// VX: E4005
+fn dangle() -> &i64 {
+  let x = 5i64;
+  return &x;
+}
+
+fn main() -> i32 {
+  println!("{}", *dangle());
+  return 0;
+}

@@ -1,0 +1,25 @@
+// The program takes the borrow before an arm of a `match`, and uses it after the block. Inside the
+// block, it assigns to `x` while that borrow is still in use.
+//
+// RUST: E0506
+// VX: E4009
+fn f(k : i64) -> i64 {
+  let mut x = 1i64;
+  let mut y = 0i64;
+  let a = &x;
+  match k {
+    1 => {
+      x = 2i64;
+    }
+    _ => {
+      y = 1i64;
+    }
+  }
+  y = *a;
+  return x + y;
+}
+
+fn main() -> i32 {
+  println!("{}", f(1i64));
+  return 0;
+}
