@@ -1288,10 +1288,7 @@ impl<'c> LowerToMelior<'c> for BinaryOpExpr {
         }
 
         // A tensor and a scalar, or two tensors of different float types.
-        if matches!(
-            op,
-            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div
-        ) {
+        if *op != BinaryOp::MatMul {
             let float = |t: Type<'c>| float_bits(t).is_some();
             let number = |t: Type<'c>| {
                 float(t)
@@ -1308,7 +1305,7 @@ impl<'c> LowerToMelior<'c> for BinaryOpExpr {
                 return lower_mixed_tensor_operation(
                     gen,
                     block,
-                    op,
+                    (op, operand_ty.as_ref()),
                     (lhs_val, lhs_ty),
                     (rhs_val, rhs_ty),
                 );
@@ -7047,7 +7044,7 @@ pub(super) fn is_float_arith(ty: Type<'_>) -> bool {
 fn lower_mixed_tensor_operation<'c>(
     gen: &mut MeliorGenerator<'c>,
     block: melior::ir::BlockRef<'c, 'c>,
-    op: &BinaryOp,
+    (op, elem): (&BinaryOp, Option<&syntax::ElementType>),
     (lhs, lhs_ty): (Value<'c, 'c>, Type<'c>),
     (rhs, rhs_ty): (Value<'c, 'c>, Type<'c>),
 ) -> Result<(Value<'c, 'c>, Type<'c>, melior::ir::BlockRef<'c, 'c>), LowerError> {
@@ -7060,38 +7057,13 @@ fn lower_mixed_tensor_operation<'c>(
         (rhs, rhs_ty)
     };
     let (out, out_ty, rank, _) = alloc_like(gen, block, shape, shape_ty, Some(out_elem))?;
-    let (o_el, f32_ty) = (out_elem, gen.f32_ty);
-    let body = melior::ir::Block::new(&[(le, gen.loc()), (re, gen.loc()), (o_el, gen.loc())]);
-    let convert = |op: &str, ty: Type<'c>, v: Value<'c, '_>| -> Result<Value<'c, '_>, LowerError> {
-        let op = OperationBuilder::new(op, gen.loc())
-            .add_operands(&[v])
-            .add_results(&[ty])
-            .build()?;
-        Ok(body.append_operation(op).result(0)?.into())
+    // One element type: the operation on one element, as for two numbers, with the sign that the
+    // checker recorded.
+    let body = match elem {
+        Some(elem) if le == re => element_operation(gen, op, elem, le)?,
+        // Floats need no sign, and the slice rule of the checker records none.
+        _ => two_float_types_operation(gen, op, (le, re), out_elem)?,
     };
-    let mut operands = Vec::new();
-    for (k, elem) in [(0, le), (1, re)] {
-        let x: Value = body.argument(k)?.into();
-        let x = match (float_bits(elem), float_bits(out_elem)) {
-            _ if elem == out_elem => x,
-            (Some(from), Some(to)) if from < to => convert("arith.extf", o_el, x)?,
-            (Some(from), Some(to)) if from > to => convert("arith.truncf", o_el, x)?,
-            (Some(_), Some(_)) => convert("arith.truncf", o_el, convert("arith.extf", f32_ty, x)?)?,
-            _ => return Err(format!("a tensor operation on {le} and {re}").into()),
-        };
-        operands.push(x);
-    }
-    let is_float = float_bits(out_elem).is_some();
-    let arith = OperationBuilder::new(op.get_op_name(is_float, false), gen.loc())
-        .add_operands(&operands)
-        .add_results(&[o_el])
-        .build()?;
-    let value: Value = body.append_operation(arith).result(0)?.into();
-    body.append_operation(
-        OperationBuilder::new("linalg.yield", gen.loc())
-            .add_operands(&[value])
-            .build()?,
-    );
     let region = Region::new();
     region.append_block(body);
     let dims: Vec<String> = (0..rank).map(|k| format!("d{k}")).collect();
@@ -7130,6 +7102,49 @@ fn lower_mixed_tensor_operation<'c>(
         .build()?;
     block.append_operation(generic);
     Ok((out, out_ty, block))
+}
+
+/// The body of a loop on two operands of the float types `le` and `re`: each converts to `out`,
+/// the element type of the result, and then `op` combines them.
+fn two_float_types_operation<'c>(
+    gen: &mut MeliorGenerator<'c>,
+    op: &BinaryOp,
+    (le, re): (Type<'c>, Type<'c>),
+    out_elem: Type<'c>,
+) -> Result<melior::ir::Block<'c>, LowerError> {
+    let (o_el, f32_ty) = (out_elem, gen.f32_ty);
+    let body = melior::ir::Block::new(&[(le, gen.loc()), (re, gen.loc()), (o_el, gen.loc())]);
+    let convert = |op: &str, ty: Type<'c>, v: Value<'c, '_>| -> Result<Value<'c, '_>, LowerError> {
+        let op = OperationBuilder::new(op, gen.loc())
+            .add_operands(&[v])
+            .add_results(&[ty])
+            .build()?;
+        Ok(body.append_operation(op).result(0)?.into())
+    };
+    let mut operands = Vec::new();
+    for (k, elem) in [(0, le), (1, re)] {
+        let x: Value = body.argument(k)?.into();
+        let x = match (float_bits(elem), float_bits(out_elem)) {
+            _ if elem == out_elem => x,
+            (Some(from), Some(to)) if from < to => convert("arith.extf", o_el, x)?,
+            (Some(from), Some(to)) if from > to => convert("arith.truncf", o_el, x)?,
+            (Some(_), Some(_)) => convert("arith.truncf", o_el, convert("arith.extf", f32_ty, x)?)?,
+            _ => return Err(format!("a tensor operation on {le} and {re}").into()),
+        };
+        operands.push(x);
+    }
+    let is_float = float_bits(out_elem).is_some();
+    let arith = OperationBuilder::new(op.get_op_name(is_float, false), gen.loc())
+        .add_operands(&operands)
+        .add_results(&[o_el])
+        .build()?;
+    let value: Value = body.append_operation(arith).result(0)?.into();
+    body.append_operation(
+        OperationBuilder::new("linalg.yield", gen.loc())
+            .add_operands(&[value])
+            .build()?,
+    );
+    Ok(body)
 }
 
 /// `-t` on a tensor: a new tensor of each element negated, by a `linalg.generic`. A float uses
