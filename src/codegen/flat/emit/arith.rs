@@ -894,11 +894,6 @@ impl FnEmit<'_> {
         elem: &ElementType,
         src_vec: &VectorTy,
     ) -> Lowered<()> {
-        if !elem.is_float() {
-            return Err(Decline::TypeNotModelled {
-                what: "a slice cast to a non-float element type",
-            });
-        }
         let dst_vec = src_vec.with_elem(elem).ok_or(crate::emitter_gap!())?;
         let a = self
             .names
@@ -909,6 +904,10 @@ impl FnEmit<'_> {
             self.names[idx] = a;
             self.vec_of[idx] = Some(dst_vec);
             return Ok(());
+        }
+        let floats = src_vec.elem().is_float() && elem.is_float();
+        if !floats || src_vec.elem().bits() == elem.bits() {
+            return self.cast_lanes(idx, &a, elem, src_vec, &dst_vec);
         }
         if !src_vec.elem().is_float() || src_vec.elem().is_narrow_float() {
             return Err(Decline::TypeNotModelled {
@@ -962,9 +961,11 @@ impl FnEmit<'_> {
             .ok_or(crate::emitter_gap!())?
             .clone()
         {
-            // `as f16` names an element type, so the target GID is the scalar; the lane
-            // count comes from the operand it is applied to.
-            let elem = elem_of_gid(gid).ok_or(crate::emitter_gap!())?;
+            // `as f16` names an element type. The target GID is that scalar, or a vector of it,
+            // and the lane count comes from the operand.
+            let elem = elem_of_gid(gid)
+                .or_else(|| crate::hir::flatten::vector_of_gid(gid).map(|(e, _)| e))
+                .ok_or(crate::emitter_gap!())?;
             return self.cast_vector(idx, ins, &elem, &src_vec);
         }
         // A tensor target: the two memref types differ only in which extents are known, so this
@@ -1051,6 +1052,43 @@ impl FnEmit<'_> {
         Ok(())
     }
 
+    /// `v as T` on a vector, one lane at a time, as one number converts: each lane is taken
+    /// out, converted and put back.
+    fn cast_lanes(
+        &mut self,
+        idx: usize,
+        a: &str,
+        elem: &ElementType,
+        src_vec: &VectorTy,
+        dst_vec: &VectorTy,
+    ) -> Lowered<()> {
+        if src_vec.elem().is_narrow_float() || elem.is_narrow_float() {
+            return Err(Decline::TypeNotModelled {
+                what: "a cast of a vector of fp8 or fp4 lanes",
+            });
+        }
+        let from = mlir_scalar(src_vec.elem()).ok_or(crate::emitter_gap!())?;
+        let to = mlir_scalar(elem).ok_or(crate::emitter_gap!())?;
+        let mut result: Option<String> = None;
+        for k in 0..src_vec.lanes() {
+            let lane = format!("%vcl{idx}_{k}");
+            self.body += &format!("  {lane} = vector.extract {a}[{k}] : {from} from {src_vec}\n");
+            let p = format!("%vcx{idx}_{k}");
+            let c = element_cast_text(&mut self.body, &p, &lane, src_vec.elem(), elem)?;
+            let next = format!("%vcv{idx}_{k}");
+            self.body += &match &result {
+                None => format!("  {next} = vector.broadcast {c} : {to} to {dst_vec}\n"),
+                Some(v) => {
+                    format!("  {next} = vector.insert {c}, {v} [{k}] : {to} into {dst_vec}\n")
+                }
+            };
+            result = Some(next);
+        }
+        self.names[idx] = result.ok_or(crate::emitter_gap!())?;
+        self.vec_of[idx] = Some(dst_vec.clone());
+        Ok(())
+    }
+
     /// `x as T` from a float to an integer type, as `docs/lang/types.md` says. A cast to `usize`
     /// stops the program for NaN and for a value outside 0 to `i64::MAX`. Any other cast saturates:
     /// NaN gives 0, and a value outside `T` gives the nearest end of `T`. `arith.fptosi` alone gives
@@ -1062,85 +1100,8 @@ impl FnEmit<'_> {
         src: &ElementType,
         tgt: &ElementType,
     ) -> Lowered<()> {
-        let s = mlir_scalar(src).ok_or(crate::emitter_gap!())?;
-        let t = mlir_scalar(tgt).ok_or(crate::emitter_gap!())?;
-        let bits = tgt.int_bits().ok_or(crate::emitter_gap!())?;
-        let p = format!("%cast{idx}");
-        // The compares are in f32, which holds each value of the narrower floats and each bound
-        // below up to 2^64. An f64 source, or a target wider than 64 bits, needs f64. A GPU such
-        // as Apple's has no f64.
-        let w = if s == "f64" || bits > 64 {
-            "f64"
-        } else {
-            "f32"
-        };
-        let mut x = a.to_string();
-        if s != "f32" && s != "f64" {
-            self.body += &format!("  {p}f32 = arith.extf {x} : {s} to f32\n");
-            x = format!("{p}f32");
-        }
-        if w == "f64" && s != "f64" {
-            self.body += &format!("  {p}f64 = arith.extf {x} : f32 to f64\n");
-            x = format!("{p}f64");
-        }
-        // The bit pattern of a bound, which MLIR reads back without rounding. Each bound is a power
-        // of two, so f32 holds it exactly too.
-        let float = |v: f64| match w {
-            "f64" => format!("0x{:016X}", v.to_bits()),
-            _ => format!("0x{:08X}", (v as f32).to_bits()),
-        };
         let n = format!("%v{idx}");
-        if *tgt == ElementType::USize {
-            self.body += &format!(
-                "  {p}zero = arith.constant {} : {w}\n  \
-                 {p}end = arith.constant {} : {w}\n  \
-                 {p}nonnegative = arith.cmpf oge, {x}, {p}zero : {w}\n  \
-                 {p}below = arith.cmpf olt, {x}, {p}end : {w}\n  \
-                 {p}fits = arith.andi {p}nonnegative, {p}below : i1\n  \
-                 cf.assert {p}fits, \"cast to usize is out of range\"\n  \
-                 {n} = arith.fptoui {x} : {w} to {t}\n",
-                float(0.0),
-                float(2f64.powi(63)),
-            );
-        } else {
-            let signed = tgt.is_signed_int();
-            let (low, high, op) = if signed {
-                let end = 2f64.powi(bits as i32 - 1);
-                (-end, end, "arith.fptosi")
-            } else {
-                (0.0, 2f64.powi(bits as i32), "arith.fptoui")
-            };
-            // The ends of `T`: all ones, and for a signed type all ones shifted right by one.
-            let (min, max) = if signed {
-                (format!("{p}min"), format!("{p}max"))
-            } else {
-                (format!("{p}zero"), format!("{p}ones"))
-            };
-            self.body += &format!(
-                "  {p}low = arith.constant {} : {w}\n  \
-                 {p}high = arith.constant {} : {w}\n  \
-                 {p}nan = arith.cmpf uno, {x}, {x} : {w}\n  \
-                 {p}under = arith.cmpf olt, {x}, {p}low : {w}\n  \
-                 {p}over = arith.cmpf oge, {x}, {p}high : {w}\n  \
-                 {p}in = {op} {x} : {w} to {t}\n  \
-                 {p}zero = arith.constant 0 : {t}\n  \
-                 {p}ones = arith.constant -1 : {t}\n",
-                float(low),
-                float(high),
-            );
-            if signed {
-                self.body += &format!(
-                    "  {p}one = arith.constant 1 : {t}\n  \
-                     {p}max = arith.shrui {p}ones, {p}one : {t}\n  \
-                     {p}min = arith.xori {p}max, {p}ones : {t}\n"
-                );
-            }
-            self.body += &format!(
-                "  {p}top = arith.select {p}over, {max}, {p}in : {t}\n  \
-                 {p}ends = arith.select {p}under, {min}, {p}top : {t}\n  \
-                 {n} = arith.select {p}nan, {p}zero, {p}ends : {t}\n"
-            );
-        }
+        float_to_integer_text(&mut self.body, &format!("%cast{idx}"), a, &n, src, tgt)?;
         self.names[idx] = n;
         self.etypes[idx] = Some(tgt.clone());
         Ok(())

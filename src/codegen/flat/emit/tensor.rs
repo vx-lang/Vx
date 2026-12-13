@@ -660,14 +660,19 @@ impl FnEmit<'_> {
             .cloned()
             .flatten()
             .ok_or(crate::emitter_gap!())?;
-        let src_ty = Some(src_mem.elem().element())
-            .filter(|e| e.is_float() && !e.is_narrow_float())
+        // The sign of an integer element, which its memref does not keep, comes from the type
+        // of the instruction that made the operand.
+        let src_ty = self
+            .reg_type
+            .get(s)
+            .copied()
+            .flatten()
+            .and_then(|gid| self.ctx.tensors.get(&gid))
+            .map(|(e, _)| e.clone())
+            .or_else(|| Some(src_mem.elem().element()).filter(|e| e.is_float()))
+            .filter(|e| !e.is_narrow_float() && !elem.is_narrow_float())
             .ok_or(crate::emitter_gap!())?;
         let src_el = mlir_scalar(&src_ty).ok_or(crate::emitter_gap!())?;
-        let (src_bits, dst_bits) = (
-            src_ty.bits().ok_or(crate::emitter_gap!())?,
-            elem.bits().ok_or(crate::emitter_gap!())?,
-        );
         let mut sizes: Vec<String> = Vec::new();
         for (k, d) in shape.iter().enumerate() {
             if d == DYN_DIM {
@@ -693,24 +698,10 @@ impl FnEmit<'_> {
             "  linalg.generic {{indexing_maps = [{map}, {map}], iterator_types = [{}]}} ins({src} : {src_mem}) outs({n} : {memty}) {{\n",
             iters.join(", ")
         );
-        let (i, r) = (format!("%tci{idx}"), format!("%tcr{idx}"));
+        let i = format!("%tci{idx}");
         self.body += &format!("  ^bb0({i}: {src_el}, %tco{idx}: {dst}):\n");
-        let out = if src_ty == elem {
-            i
-        } else if src_bits < dst_bits {
-            self.body += &format!("    {r} = arith.extf {i} : {src_el} to {dst}\n");
-            r
-        } else if src_bits > dst_bits {
-            self.body += &format!("    {r} = arith.truncf {i} : {src_el} to {dst}\n");
-            r
-        } else {
-            // Two float types of one width (`f16` and `bf16`): neither `extf` nor `truncf`
-            // converts between them. f32 holds every value of both, so this rounds once.
-            let w = format!("%tcw{idx}");
-            self.body += &format!("    {w} = arith.extf {i} : {src_el} to f32\n");
-            self.body += &format!("    {r} = arith.truncf {w} : f32 to {dst}\n");
-            r
-        };
+        // Each element converts as one number does.
+        let out = element_cast_text(&mut self.body, &format!("%tcx{idx}"), &i, &src_ty, &elem)?;
         self.body += &format!("    linalg.yield {out} : {dst}\n  }}\n");
         self.names[idx] = n;
         self.mem_of[idx] = Some(memty);

@@ -1939,6 +1939,14 @@ impl<'r> Lowerer<'r> {
                     };
                     return Ok(self.emit_typed(Opcode::TensorCast, v.reg, Register(0), ty, 0));
                 }
+                // `v as f32` on a vector: a vector of the same count of lanes.
+                if let LoweredTy::Vector { lanes, .. } = &v.ty {
+                    let ty = LoweredTy::Vector {
+                        elem: target,
+                        lanes: *lanes,
+                    };
+                    return Ok(self.emit_typed(Opcode::Cast, v.reg, Register(0), ty, 0));
+                }
                 Ok(self.emit_value(Opcode::Cast, v.reg, Register(0), target, 0))
             }
             // A struct field read `base.member`. `base` is either a local aggregate slot (`p.x`,
@@ -2779,7 +2787,15 @@ impl<'r> Lowerer<'r> {
             Expr::LogicalOp(_) => Some(LoweredTy::Scalar(ElementType::Bool)),
             Expr::StructInit(si) => self.lower_ty_synth(&struct_literal_ty(si)),
             Expr::Topology(_) => Some(LoweredTy::Scalar(ElementType::I32)),
-            Expr::AsCast(c) => Some(LoweredTy::Scalar(scalar_of(&c.target_ty)?)),
+            // A cast of a vector or a tensor keeps its shape.
+            Expr::AsCast(c) => {
+                let elem = scalar_of(&c.target_ty)?;
+                Some(match self.infer_expr_ty_in(&c.expr, locals) {
+                    Some(LoweredTy::Vector { lanes, .. }) => LoweredTy::Vector { elem, lanes },
+                    Some(LoweredTy::Tensor { shape, .. }) => LoweredTy::Tensor { elem, shape },
+                    _ => LoweredTy::Scalar(elem),
+                })
+            }
             Expr::FunctionCall(fc) => match crate::syntax::task_join_handle(e) {
                 Some(h) => self.infer_expr_ty_in(h, locals),
                 None => {
