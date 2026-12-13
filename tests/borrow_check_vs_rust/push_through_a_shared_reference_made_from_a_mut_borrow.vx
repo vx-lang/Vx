@@ -1,0 +1,14 @@
+// The program stores a `&mut` borrow of a vector in a variable of type `&Vec<i64>`, and pushes
+// through that variable.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/issue-85765.rs.
+//
+// RUST: E0596
+// VX: E4006
+import std::vec;
+
+fn main() -> i32 {
+  let mut test = Vec<i64>::new();
+  let rofl : &Vec<i64> = &mut test;
+  rofl.push(1i64);
+  return 0;
+}

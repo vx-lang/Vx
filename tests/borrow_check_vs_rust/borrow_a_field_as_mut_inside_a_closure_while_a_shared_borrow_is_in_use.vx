@@ -1,0 +1,24 @@
+// Inside a closure, the program takes a `&` borrow of a field and then a `&mut` borrow of the same
+// field, while the `&` borrow is still in use.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/borrowck-closures-unique-imm.rs.
+//
+// RUST: E0502
+// VX: E4003
+struct Foo {
+  x : i64,
+}
+
+fn main() -> i32 {
+  let mut foo = Foo {
+    x : 1i64
+  };
+  let this = &mut foo;
+  let r = || -> void {
+    let p = &this.x;
+    let q = &mut this.x;
+    *q = 2i64;
+    println!("{}", *p);
+  };
+  r();
+  return 0;
+}

@@ -1,0 +1,21 @@
+// A closure reads a field of a struct, so it holds a `&` borrow of the struct. The program assigns
+// a new struct before it calls the closure.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/borrowck-closures-mut-and-imm.rs.
+//
+// RUST: E0506
+// VX: E4009
+struct P {
+  n : i64,
+}
+
+fn main() -> i32 {
+  let mut x = P {
+    n : 3i64
+  };
+  let c2 = || x.n * 5i64;
+  x = P {
+    n : 5i64
+  };
+  println!("{}", c2());
+  return 0;
+}

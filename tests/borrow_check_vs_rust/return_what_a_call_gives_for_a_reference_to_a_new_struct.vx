@@ -1,0 +1,28 @@
+// A function makes a struct inside a call argument and passes a reference to it. The call returns
+// a reference into that struct, and the function returns it.
+// From rust-lang/rust 1.95.0 tests/ui/nll/borrowed-universal-error.rs.
+//
+// RUST: E0515
+// VX: E4005
+struct T {
+  n : i64,
+}
+
+fn gimme(x : &T) -> &i64 {
+  return &x.n;
+}
+
+fn foo(x : &T) -> &i64 {
+  let v = 22i64;
+  return gimme(&T {
+    n : v
+  });
+}
+
+fn main() -> i32 {
+  let t = T {
+    n : 1i64
+  };
+  println!("{}", *foo(&t));
+  return 0;
+}

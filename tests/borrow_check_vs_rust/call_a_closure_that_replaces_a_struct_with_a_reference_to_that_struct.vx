@@ -1,0 +1,26 @@
+// A closure gives a new value to the variable `ptr`. The program calls the closure with a reference
+// to `ptr` as the argument, so the closure reads through a reference to the value it replaces.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/borrowck-closures-use-after-free.rs.
+//
+// RUST: E0502
+// VX: E4004
+import std::vec;
+
+struct Foo {
+  items : Vec<i64>,
+}
+
+fn main() -> i32 {
+  let mut ptr = Foo {
+    items : Vec<i64>::new()
+  };
+  ptr.items.push(1i64);
+  let test = | foo : &Foo | -> void {
+    ptr = Foo {
+      items : Vec<i64>::new()
+    };
+    println!("{}", foo.items.len());
+  };
+  test(&ptr);
+  return 0;
+}
