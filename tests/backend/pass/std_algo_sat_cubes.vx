@@ -7,8 +7,8 @@
 //===----------------------------------------------------------------------===//
 // `Solver::split_cubes` splits a SAT problem into cubes: lists of literals from a tree, where each
 // node makes one variable true in one child and false in the other. `CubeSolver` of
-// `std::algo::sat_cubes` solves the problem with the literals of each cube as unit clauses, on
-// several tasks.
+// `std::algo::sat_cubes` solves the problem on several tasks. Each task keeps one solver, and
+// solves one cube after another with the literals of the cube as assumptions.
 //
 // - star: x1 true forces x2 to x9, and x1 false forces x10 to x17. No other variable forces as
 //   much both ways, so the tree splits on x1 first, true first. x18 is in more clauses than x1,
@@ -31,9 +31,20 @@
 // - reset: a solver gets the clauses that another one kept after its `reset`, and no earlier ones.
 // - proofs: with `enable_proof`, each `Unsat` answer has an LRAT proof that the checker of this
 //   file accepts. The checker shares no code with the solver. Of 200 random formulas, 155 have no
-//   solution. On 77 of them, the task of the whole problem is off, so each proof joins the proofs
-//   of the cubes, on 4 tasks. On the other 78, the proof is the proof of the task of the whole
-//   problem, on 1 task. 5 pigeons in 4 holes, and x1 and not x1, get joined proofs too.
+//   solution. On 77 of them, the task of the whole problem is off, on 4 tasks. The proof joins the
+//   clauses of the cubes, or it is the proof of a task that found that the whole problem has no
+//   solution. On the other 78, the proof is the proof of the task of the whole problem, on 1
+//   task. 5 pigeons in 4 holes, and x1 and not x1, get proofs from the tasks of the cubes too.
+// - one_solver: on 1 task with the task of the whole problem off, one solver searches the cubes
+//   one after another, and keeps what it learns. On each of the 81 random formulas with no
+//   solution, it finds at a cube that the whole problem has no solution. So no proof joins the
+//   clauses of the cubes. It skipped 1 cube, because the failed assumptions of an earlier cube
+//   are in it.
+// - two_sides: one problem of pigeons for each value of x1, on 2 tasks, 5 times at each of two
+//   depths. Each task searches some cubes of each side. So in most runs, no task finds that the
+//   whole problem has no solution, and the proof joins the clauses of the cubes. At depth 4, the
+//   failed assumptions of a cube are often in other cubes, and no task searches these. The check
+//   accepts both kinds of proof.
 //
 // EXPECT: star: cubes=2 first=1 last=-1;
 // EXPECT: cover: formulas=100 covered_once=100 at_most_8=100;
@@ -44,7 +55,9 @@
 // EXPECT: long_pigeons: unsat cubes=4 unsat_or_stopped=4 many_steps=true;
 // EXPECT: contradiction: unsat cubes=1 kept=3;
 // EXPECT: reset: sat clauses=1;
-// EXPECT: proofs: joined=77 joined_valid=77 whole=78 whole_valid=78 pigeons=true contradiction=true;
+// EXPECT: proofs: no_whole=77 no_whole_valid=77 whole=78 whole_valid=78 pigeons=true contradiction=true;
+// EXPECT: one_solver: unsat=81 all_cubes=0 skipped=1 valid=81;
+// EXPECT: two_sides: runs=10 valid=10;
 import std::algo::sat;
 import std::algo::sat_cubes;
 import std::vec;
@@ -206,6 +219,40 @@ fn pigeons(n : i32) -> Formula {
       }
     }
   }
+  return f;
+}
+
+// n + 1 pigeons in n holes, on the variables from `base`. Each clause has the literal `off` too,
+// so the pigeons count only when `off` is false.
+fn guarded_pigeons(f : &mut Formula, n : i32, base : i32, off : i32) -> void {
+  for i in 0..(n + 1) {
+    let mut c = Vec<i32>::new();
+    for j in 0..n {
+      c.push(base + i * n + j);
+    }
+    c.push(off);
+    f.add(c);
+  }
+  for j in 0..n {
+    for i in 0..(n + 1) {
+      for k in (i + 1)..(n + 1) {
+        f.add(clause3(-(base + i * n + j), -(base + k * n + j), off));
+      }
+    }
+  }
+}
+
+// x1 true forces x2 to x9, and x1 false forces x10 to x17. x2 brings n + 1 pigeons in n holes on
+// the variables from 20, and x10 brings another such problem on the variables from 60. So the
+// formula has no solution, and the cubes of each side need a search of their own pigeons.
+fn two_sides(n : i32) -> Formula {
+  let mut f = Formula::new();
+  for k in 2..10 {
+    f.add(clause2(-1, k));
+    f.add(clause2(1, k + 8));
+  }
+  guarded_pigeons(&mut f, n, 20, -2);
+  guarded_pigeons(&mut f, n, 60, -10);
   return f;
 }
 
@@ -495,8 +542,8 @@ fn main() -> i32 {
   }
   println!(" clauses={};", copy.num_input_clauses());
 
-  let mut joined = 0;
-  let mut joined_valid = 0;
+  let mut no_whole = 0;
+  let mut no_whole_valid = 0;
   let mut whole = 0;
   let mut whole_valid = 0;
   for k in 0..200 {
@@ -509,9 +556,9 @@ fn main() -> i32 {
     }
     if !expected {
       if k % 2 == 0 {
-        joined += 1;
+        no_whole += 1;
         if unsat_with_valid_proof(&f, 10, 3, 4i64, false) {
-          joined_valid += 1;
+          no_whole_valid += 1;
         }
       } else {
         whole += 1;
@@ -525,6 +572,43 @@ fn main() -> i32 {
   contradiction.add(clause1(1));
   contradiction.add(clause1(-1));
   contradiction.add(clause2(1, 2));
-  println!("proofs: joined={} joined_valid={} whole={} whole_valid={} pigeons={} contradiction={};", joined, joined_valid, whole, whole_valid, unsat_with_valid_proof(&pigeons(4), 20, 3, 4i64, false), unsat_with_valid_proof(&contradiction, 2, 3, 2i64, false));
+  println!("proofs: no_whole={} no_whole_valid={} whole={} whole_valid={} pigeons={} contradiction={};", no_whole, no_whole_valid, whole, whole_valid, unsat_with_valid_proof(&pigeons(4), 20, 3, 4i64, false), unsat_with_valid_proof(&contradiction, 2, 3, 2i64, false));
+
+  let mut unsat = 0;
+  let mut all_cubes = 0;
+  let mut skipped = 0;
+  let mut valid = 0;
+  for k in 0..100 {
+    let f = random_formula(&mut state, 50 + k % 20);
+    let mut t = f.solver();
+    let mut cs = CubeSolver::new();
+    cs.enable_proof();
+    cs.set_whole_problem_task(false);
+    match cs.solve(&mut t, 3, 1i64) {
+      Answer::Unsat => {
+        unsat += 1;
+        if cs.num_unsat_cubes() == cs.num_cubes() {
+          all_cubes += 1;
+        }
+        skipped += cs.num_skipped_cubes();
+        if proof_is_valid(&f, 10, &cs) {
+          valid += 1;
+        }
+      },
+      _ => {}
+    }
+  }
+  println!("one_solver: unsat={} all_cubes={} skipped={} valid={};", unsat, all_cubes, skipped, valid);
+
+  let mut sides_valid = 0;
+  for _i in 0..5 {
+    if unsat_with_valid_proof(&two_sides(4), 100, 3, 2i64, false) {
+      sides_valid += 1;
+    }
+    if unsat_with_valid_proof(&two_sides(3), 100, 4, 2i64, false) {
+      sides_valid += 1;
+    }
+  }
+  println!("two_sides: runs=10 valid={};", sides_valid);
   return 0;
 }
