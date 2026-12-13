@@ -1285,6 +1285,19 @@ impl<'a> TypeChecker<'a> {
                 let mut held_names = std::iter::once(resolved_name.to_string()).collect();
                 let operands = !arg_names.is_empty()
                     && self.start_the_operands(std::collections::HashSet::new());
+                // The argument of `splat` expects the lane type, so `splat(1.0)` in a `let` of
+                // `<2 x f64>` fills the lanes with an `f64`.
+                let splat_lane = if resolved_name.as_ref() == "splat" && !declared {
+                    match explicit_generic_args
+                        .first()
+                        .or(self.expected_type.as_ref())
+                    {
+                        Some(Type::Simd(e, _)) => Some(Type::Scalar(e.clone())),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 for (i, arg) in args.iter_mut().enumerate() {
                     if i > 0 {
                         self.hold_the_borrows_of_the_operands(held, before_operands.as_ref());
@@ -1302,6 +1315,8 @@ impl<'a> TypeChecker<'a> {
                         .cloned();
                     let ty = if let Some(t) = splat_ty {
                         self.check_expr_expecting(arg, Some(t), arg_consume)
+                    } else if let Some(lane) = &splat_lane {
+                        self.check_expr_expecting(arg, Some(lane.clone()), arg_consume)
                     } else if declared {
                         self.check_whole_value(arg, |c, e| c.check_expr_type_flag(e, arg_consume))
                     } else {
