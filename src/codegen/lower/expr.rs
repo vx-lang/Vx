@@ -3294,7 +3294,7 @@ fn lower_fill_value<'c>(
     block: melior::ir::BlockRef<'c, 'c>,
     elem_ty: Type<'c>,
 ) -> Result<(Value<'c, 'c>, Type<'c>, melior::ir::BlockRef<'c, 'c>), LowerError> {
-    let prev_expected = std::mem::replace(&mut gen.expected_type, Some(elem_ty));
+    let prev_expected = gen.expected_type.replace(elem_ty);
     let lowered = gen.generate_expr(value, block);
     gen.expected_type = prev_expected;
     lowered
