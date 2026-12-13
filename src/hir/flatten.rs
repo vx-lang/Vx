@@ -1868,6 +1868,14 @@ impl<'r> Lowerer<'r> {
                     };
                     return Ok(self.emit_typed(Opcode::Cmp, l.reg, rhs.reg, ty, rel_code(&r.op)));
                 }
+                // Two tensors compare element by element, and give a tensor of `bool`.
+                if let LoweredTy::Tensor { shape, .. } = &l.ty {
+                    let ty = LoweredTy::Tensor {
+                        elem: ElementType::Bool,
+                        shape: shape.clone(),
+                    };
+                    return Ok(self.emit_typed(Opcode::Cmp, l.reg, rhs.reg, ty, rel_code(&r.op)));
+                }
                 // Both operands already share a type (the checker reconciles them and rejects a
                 // genuine mismatch, #240), so `Cmp` compares them directly.
                 Ok(self.emit_value(
@@ -2754,7 +2762,20 @@ impl<'r> Lowerer<'r> {
                 Some(l)
             }
             Expr::UnaryOp(u) => self.infer_expr_ty_in(&u.expr, locals),
-            Expr::RelationalOp(_) => Some(LoweredTy::Scalar(ElementType::Bool)),
+            // A comparison of two vectors or two tensors gives a `bool` for each element.
+            Expr::RelationalOp(r) => match self.infer_expr_ty_in(&r.lhs, locals) {
+                Some(LoweredTy::Vector { lanes, .. }) => Some(LoweredTy::Vector {
+                    elem: ElementType::Bool,
+                    lanes,
+                }),
+                Some(LoweredTy::Tensor { shape, .. }) if !shape.is_empty() => {
+                    Some(LoweredTy::Tensor {
+                        elem: ElementType::Bool,
+                        shape,
+                    })
+                }
+                _ => Some(LoweredTy::Scalar(ElementType::Bool)),
+            },
             Expr::LogicalOp(_) => Some(LoweredTy::Scalar(ElementType::Bool)),
             Expr::StructInit(si) => self.lower_ty_synth(&struct_literal_ty(si)),
             Expr::Topology(_) => Some(LoweredTy::Scalar(ElementType::I32)),

@@ -701,6 +701,13 @@ impl FnEmit<'_> {
             self.etypes[idx] = Some(ElementType::Bool);
             return Ok(());
         }
+        // Two tensors compare element by element, and give a tensor of `i1`.
+        if let (Some(Some(ma)), Some(Some(mb))) = (
+            self.mem_of.get(ins.operand1.0 as usize).cloned(),
+            self.mem_of.get(ins.operand2.0 as usize).cloned(),
+        ) {
+            return self.op_cmp_tensor(idx, ins, &ma, &mb);
+        }
         // Two vectors compare lane by lane, and give a vector of `i1`.
         if let Some(Some(v)) = self.vec_of.get(ins.operand1.0 as usize).cloned() {
             let (op, pred) = cmp_op(ins.imm, v.elem()).ok_or(crate::emitter_gap!())?;
@@ -733,6 +740,75 @@ impl FnEmit<'_> {
         self.body += &format!("  {n} = {op} {pred}, {a}, {b} : {mt}\n");
         self.names[idx] = n;
         self.etypes[idx] = Some(ElementType::Bool);
+        Ok(())
+    }
+
+    /// `a < b` on two tensors: a new tensor of `bool`, one for each pair of elements.
+    fn op_cmp_tensor(
+        &mut self,
+        idx: usize,
+        ins: &HirInstruction,
+        ma: &MemrefTy,
+        mb: &MemrefTy,
+    ) -> Lowered<()> {
+        let gid = *self
+            .types
+            .get(ins.type_idx.0 as usize)
+            .ok_or(crate::emitter_gap!())?;
+        let (_, shape) = self
+            .ctx
+            .tensors
+            .get(&gid)
+            .ok_or(crate::emitter_gap!())?
+            .clone();
+        // The sign of the elements, which their memref does not keep, from the type of the
+        // instruction that made the first operand.
+        let operand = self
+            .reg_type
+            .get(ins.operand1.0 as usize)
+            .copied()
+            .flatten()
+            .ok_or(crate::emitter_gap!())?;
+        let (elem, _) = self
+            .ctx
+            .tensors
+            .get(&operand)
+            .ok_or(crate::emitter_gap!())?
+            .clone();
+        let (op, pred) = cmp_op(ins.imm, &elem).ok_or(crate::emitter_gap!())?;
+        let et = mlir_scalar(&elem).ok_or(crate::emitter_gap!())?;
+        let memty = tensor_memref_ty(&ElementType::Bool, &shape).ok_or(crate::emitter_gap!())?;
+        let a = self.names[ins.operand1.0 as usize].clone();
+        let b = self.names[ins.operand2.0 as usize].clone();
+        let mut sizes = Vec::new();
+        for (k, d) in shape.iter().enumerate() {
+            if d == DYN_DIM {
+                let c = format!("%cmc{idx}_{k}");
+                let s = format!("%cms{idx}_{k}");
+                self.body += &format!("  {c} = arith.constant {k} : index\n");
+                self.body += &format!("  {s} = memref.dim {a}, {c} : {ma}\n");
+                sizes.push(s);
+            }
+        }
+        let n = match self.nrvo_slot(idx, &memty) {
+            Some(slot) => slot,
+            None => {
+                let n = format!("%v{idx}");
+                self.body += &format!("  {n} = memref.alloc({}) : {memty}\n", sizes.join(", "));
+                n
+            }
+        };
+        let dims: Vec<String> = (0..shape.len()).map(|k| format!("d{k}")).collect();
+        let map = format!("affine_map<({0}) -> ({0})>", dims.join(", "));
+        let iters = vec!["\"parallel\""; shape.len()].join(", ");
+        self.body += &format!(
+            "  linalg.generic {{indexing_maps = [{map}, {map}, {map}], iterator_types = [{iters}]}} \
+             ins({a}, {b} : {ma}, {mb}) outs({n} : {memty}) {{\n  \
+             ^bb0(%x: {et}, %y: {et}, %o: i1):\n    %r = {op} {pred}, %x, %y : {et}\n    \
+             linalg.yield %r : i1\n  }}\n"
+        );
+        self.names[idx] = n;
+        self.mem_of[idx] = Some(memty);
         Ok(())
     }
 
