@@ -20,7 +20,7 @@ the test suite has one, a program that triggers it.
 - [Parser Errors](#parser-errors) — `E1001`–`E1014` (14 codes)
 - [Name Resolution Errors](#name-resolution-errors) — `E2001`–`E2007` (7 codes)
 - [Type Errors](#type-errors) — `E3001`–`E3075` (73 codes)
-- [Borrow/Ownership Errors](#borrowownership-errors) — `E4001`–`E4017` (17 codes)
+- [Borrow/Ownership Errors](#borrowownership-errors) — `E4001`–`E4018` (18 codes)
 - [Safety Errors](#safety-errors) — `E5001`–`E5005` (5 codes)
 - [Topology/Hardware Errors](#topologyhardware-errors) — `E6001`–`E6046` (46 codes)
 - [Tensor/Math Errors](#tensormath-errors) — `E7001`–`E7004` (4 codes)
@@ -202,6 +202,7 @@ Raised by the borrow checker and the linear-type rules. These rule out use-after
 | [`E4015`](/errors/E4015/) | A `spawn` region that moves a value from the code around it: `let x = t;` or `f(t)` with a parameter that takes `t` by value, where `t` is declared before the region. The region only borrows what it uses, and the function drops `t` after the region. Borrow it (`&t`), or clone it (`t.clone()`). |
 | [`E4016`](/errors/E4016/) | A borrow clause that is not well formed, or one that the body does not keep. In `ensures !points_into(return, *p)` the result cannot point into the memory under `*p`, and in `ensures !reaches(return, *p)` it also cannot point where a reference in `*p` points. In `ensures !keeps(p)` the body stores `p`, or a reference read through it, nowhere that outlives the call. `p` is a reference parameter. Each borrow clause is an `ensures` of its own. |
 | [`E4017`](/errors/E4017/) | A closure that runs only once is copied, returned, passed or written outside a `let`. A closure whose body moves a value that it captures can run only once, because a second call would move the value again. Write such a closure in a `let` with no type, and call it there. A second call of it is E4001. |
+| [`E4018`](/errors/E4018/) | A broadcast, or a view made from one, where the elements of a tensor must be in one block of memory: an argument of a function, an input of an `mlir!` block, or the tensor of `reshape` or `transpose`. `t.broadcast([3, 4])` repeats the elements of `t` and does not copy them. Pass a copy, made with `.clone()`. |
 
 ## Safety Errors
 
@@ -306,4 +307,4 @@ Raised when a `requires`, `ensures` or `invariant` clause cannot be discharged, 
 
 ______________________________________________________________________
 
-214 diagnostics.
+216 diagnostics.

@@ -549,7 +549,8 @@ impl<'a> TypeChecker<'a> {
             Expr::InlineMlir(e) => {
                 // Typecheck inputs
                 for (_, arg_expr, _) in &mut e.inputs {
-                    self.check_expr_type_flag(arg_expr, consume);
+                    let ty = self.check_expr_type_flag(arg_expr, consume);
+                    self.check_not_a_broadcast(arg_expr, &ty, "an `mlir!` block");
                 }
                 // The indices of `writes_only(t[i][j])`, so the race proof knows their types.
                 for clause in &mut e.ensures {
