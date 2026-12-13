@@ -808,18 +808,27 @@ fn run_opt(opt_cmd: Command, profile: Option<&Profile>) -> Result<(), String> {
             merge_command(file)
         )
     })?;
-    let warnings = String::from_utf8_lossy(&out.stderr);
-    eprint!("{warnings}");
+    // LLVM names a temporary file in each line about a function that changed. So vxc lists only
+    // the names of those functions, and passes each other line on.
+    let mut changed = Vec::new();
+    for line in String::from_utf8_lossy(&out.stderr).lines() {
+        match line.split_once("(hash mismatch) ") {
+            Some((_, rest)) => changed.push(rest.split(' ').next().unwrap_or(rest).to_string()),
+            None => eprintln!("{line}"),
+        }
+    }
     let profile = file.display();
-    match warnings.matches("hash mismatch").count() {
+    match changed.len() {
         0 => {}
         1 => eprintln!(
             "warning: a function changed after the profile '{profile}' was made, so it gets no \
-             counts. A new profile gives it counts."
+             counts. A new profile gives it counts. The function: {}",
+            changed[0]
         ),
         n => eprintln!(
             "warning: {n} functions changed after the profile '{profile}' was made, so they get \
-             no counts. A new profile gives them counts."
+             no counts. A new profile gives them counts. The functions: {}",
+            changed.join(", ")
         ),
     }
     Ok(())

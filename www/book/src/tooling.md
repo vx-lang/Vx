@@ -50,7 +50,7 @@ source.
 1. Build the program with the profile: `vxc --profile-use=program.profdata -O2 --action emit-exe program.vx -o program`.
 
 Both builds need the same `vxc` and the same flags. When the code changed after you made the
-profile, `vxc` warns, and the functions that changed get no counts. With `-c`, `--profile-generate`
+profile, `vxc` names the functions that changed, and they get no counts. With `-c`, `--profile-generate`
 prints what the link of the object needs: link with `clang -fprofile-generate`, or add LLVM's
 profile runtime to the link.
 
