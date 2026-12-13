@@ -25,6 +25,9 @@ fn append(v : &mut Vec<i32>, x : i32) -> void { /* ... */ }
 borrows, or exactly one exclusive borrow, never both at once. The checker tracks variance and
 regions, so a borrow cannot outlive what it points into.
 
+[Borrow checking in Vx](borrow-checking.md) shows how the checker works. It also shows how the
+checker finds what a reference borrows across a call, with no lifetime markers such as Rust's `'a`.
+
 ## The rules the checker enforces
 
 Each rule below is a compile error, with the code the error index lists it under.
