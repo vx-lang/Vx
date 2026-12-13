@@ -5,7 +5,10 @@
 
 ## The problem
 
-Today, people find bugs in the checker and in the two code generators by chance. The fixtures do not
+CI already runs a fuzzer of valid programs, `differential_fuzz` (see
+[The other fuzzers](#the-other-fuzzers)). It checks the output of the code generators, but not the
+checker. Its generators write a few fixed shapes, so it misses a bug outside them. Today, people
+find such bugs in the checker and in the two code generators by chance. The fixtures do not
 contain the shapes that fail. A metamorphic run over 1,382 `pass` fixtures found no bug, while
 small programs written by hand found #5054 and #5021. #4997 asks for a way to catch bugs in the
 code generators, and the checker has the same gap.
@@ -23,7 +26,8 @@ A fuzzer of random text does not help much. Most of its programs are invalid, so
    shrinks with it.
 1. Let a new language feature reach vx-gen as a few local changes, not a rewrite.
 
-Out of scope: programs that do not type check (a parser fuzzer), and performance testing.
+Out of scope: programs that do not type check, and performance testing. A parser fuzzer already
+exists (see [The other fuzzers](#the-other-fuzzers)).
 
 ## How vx-gen works
 
@@ -142,8 +146,50 @@ list makes a different program.
 
 - `makes_*`: the generator still writes the bug's shape, at a measured rate.
 - `reports_*`: a program of that shape, built in the model, passes vx-gen's own check, and the
-  checks report the bug. These need `VX_GEN_VXC`. When someone fixes the bug, the test fails and
-  says so.
+  checks report the bug. These run `vxc`, so `cargo test` skips them by default. Set `VX_GEN_VXC` to a
+  `vxc` and pass `--ignored` to run them. When someone fixes the bug, the test fails and says so.
+
+## The other fuzzers
+
+| Tool | What it makes | What it checks | Where it runs |
+| --- | --- | --- | --- |
+| `scripts/tools/differential_fuzz/` | Valid programs from six generators written in Python: shadowing, tensors, views, owners, drops and tasks | Both code generators and a Rust twin built with `rustc` print the same output. With `--heap`, each program frees every block that it allocates. It shrinks a failing program. | CI, five generators with 100 seeds each, with `--heap` |
+| `tests/integration_test/fuzz.rs` | Random text, with proptest | The lexer and the parser do not panic | `cargo test` |
+| `tests/integration_test/solvers_agree_on_random_queries.rs` | Random SMT queries: QF_LIA, QF_NIA and QF_BV | z3 and the solver written in Vx do not give opposite answers | `cargo test` |
+
+**Where vx-gen overlaps.** vx-gen and `differential_fuzz` both make valid programs and run both
+code generators. Their checks of the code generators differ:
+
+- `differential_fuzz` compares the output with a Rust twin. So it finds a bug that both code
+  generators share, and it finds leaks. vx-gen only compares the two code generators.
+- vx-gen makes many shapes from one set of rules, and it shrinks each finding to a few lines.
+  It found the wrong result of an `if` on the left of a comparison in the AST code generator,
+  which `differential_fuzz` did not find.
+
+Only vx-gen checks the checker. It knows the type, the moves and the borrows of every
+expression. So `vxc` must accept each program and each variant, and refuse each inserted
+mistake. A generator of `differential_fuzz` knows only its own shapes, so it cannot put in a
+mistake that breaks exactly one rule.
+
+**Why vx-gen has no Rust twin and no heap check.** A Rust twin needs a Rust form of every
+feature, with the same output. vx-gen writes borrow clauses, vectors, tensors and methods in many
+mixes, and each new feature would need its Rust form too. `differential_fuzz` already has the
+twin and the heap check for the shapes that it makes. vx-gen could reuse `heap_count.c` from
+`differential_fuzz`, but this is not built yet. Whether to merge the two tools is an open
+question on #5064.
+
+**Which tool to extend for a new language feature:**
+
+- **The checker decides it**, such as a type rule, a move, a borrow or a contract: extend vx-gen.
+  Add a variant that `vxc` must accept, and a mistake that `vxc` must refuse.
+- **The risk is in the generated code**, such as arithmetic, the order of drops, tasks, or memory
+  that must be freed: add a generator to `differential_fuzz`, with a Rust twin if Rust has the
+  same feature.
+- **New syntax:** `fuzz.rs` checks only that the parser does not panic. Add a strategy there for
+  the new syntax.
+- **The solver:** extend `solvers_agree_on_random_queries.rs`.
+
+A feature that does both, such as a new operator on tensors, can go into both tools.
 
 ## How to add a language feature
 
@@ -174,9 +220,9 @@ it. The other steps are rules that the compiler cannot check. The list below nam
 
 ### Example: `elementwise fn`
 
-The design note `tensor_arithmetic.md` of #4993 (tracked in #4992) proposes the keyword
-`elementwise` on a method of a scalar type. `t.exp()` then applies `f32::exp` to each element.
-When #4993 merges, vx-gen changes like this:
+The design note [`tensor_arithmetic.md`](tensor_arithmetic.md) (tracked in #4992) proposes the
+keyword `elementwise` on a method of a scalar type. `t.exp()` then applies `f32::exp` to each
+element. When the compiler has the keyword, vx-gen changes like this:
 
 1. **Flag:** `Feature::Elementwise`, which needs `Calls` and `Vectors` or `Tensors`.
 1. **Model:** a method today belongs to a struct (`FnDef::method_of`). Add an `elementwise` flag
@@ -194,7 +240,8 @@ When #4993 merges, vx-gen changes like this:
    operand shapes of a lifted call.
 1. **Variants:** the proposal says that the scalar rule is the definition. So a new variant
    writes `t.fn3(x)` as a tensor literal of scalar calls, `[t[0].fn3(x), t[1].fn3(x), ..]`.
-   Both must print the same output.
+   Both must print the same output. Today the oracles check only that `vxc` accepts a variant,
+   so this needs a check that compares the output of a variant.
 1. **Mistakes:** `elementwise` on a method that returns an `Option`, takes a reference, or writes
    a variable that it does not own. A lifted call with an argument of another shape. `vxc`
    must refuse each one.
