@@ -236,7 +236,10 @@ problem with the literals of the cube as assumptions (`set_assumptions`), so the
 learns for one cube hold for the next ones. The problem has a solution when one cube has one, and
 no solution when no cube has one. When the failed assumptions of a cube are fewer than its
 literals, no task searches the other cubes that have them: these cubes have no solution either.
-One more job solves the whole problem, so a problem that one solver solves fast stays fast
+One more job solves the whole problem, so a problem that one solver solves fast stays fast. Each
+task gives the other tasks the clauses of at most 8 literals that it learns, and `set_share_limit`
+sets another limit. These clauses hold in each cube. The job of the whole problem adds none of
+them, so that its search stays the search of one solver. This program puts 6 pigeons in 5 holes
 (`book_sat_solve_in_cubes.vx`):
 
 ```rust
@@ -252,10 +255,12 @@ tasks run, but the answer does not.
 
 After `enable_proof`, an `Unsat` answer of `CubeSolver` has an LRAT proof. Read it with
 `proof_len`, `proof_clause`, `proof_hints` and `write_lrat_step`, as for a `Solver`. The proof of
-each task has a clause for each of its cubes: the negations of the failed assumptions. Then one
-step for each node of the tree joins the clauses of its two children, up to the empty clause at the
-root. When a task finds that the whole problem has no solution, the proof is the proof of that
-task. `set_whole_problem_task(false)` turns the job of the whole problem off.
+each task has a clause for each of its cubes: the negations of the failed assumptions. A task cites
+a clause from another task by the step of that task, so the proof puts the steps of the tasks in an
+order where each step comes after the steps that it cites. Then one step for each node of the tree
+joins the clauses of its two children, up to the empty clause at the root. When a task finds that
+the whole problem has no solution, the proof has the steps of that task and the steps that they
+cite. `set_whole_problem_task(false)` turns the job of the whole problem off.
 
 ## Reading DIMACS files
 

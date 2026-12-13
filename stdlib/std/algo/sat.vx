@@ -187,6 +187,11 @@ struct Solver {
   // DIMACS literals of `failed_assumptions`.
   assumptions : Vec<i32>,
   failed : Vec<i32>,
+  // The longest learned clause that `take_exported` gives, the clauses it gives next as DIMACS
+  // literals each ended by 0, and the proof step of each, or -1 with no proof.
+  export_len : i32,
+  exported : Vec<i32>,
+  exported_steps : Vec<i32>,
   // For each variable: whether the simplification must keep it (`freeze`).
   frozen : Vec<bool>,
   // Whether the first search simplifies the clauses, and whether a simplification ran.
@@ -286,6 +291,9 @@ impl Solver {
       theory_values : 0i64,
       assumptions : Vec<i32>::new(),
       failed : Vec<i32>::new(),
+      export_len : 0,
+      exported : Vec<i32>::new(),
+      exported_steps : Vec<i32>::new(),
       frozen : Vec<bool>::new(),
       simplify_on : true,
       simplified : false,
@@ -728,6 +736,9 @@ impl Solver {
     self.theory_values = 0i64;
     self.assumptions.clear();
     self.failed.clear();
+    self.export_len = 0;
+    self.exported.clear();
+    self.exported_steps.clear();
     self.frozen.clear();
     self.simplify_on = true;
     self.simplified = false;
@@ -860,6 +871,27 @@ impl Solver {
     }
     self.frozen.set(v - 1, true);
     self.restore(v - 1);
+  }
+
+  /// Makes each later search keep a copy of each clause that it learns with at most `max_len`
+  /// literals, for `take_exported`. 0, the default, keeps none.
+  pub fn set_export(self : &mut Solver, max_len : i32) -> void {
+    self.export_len = max_len;
+  }
+
+  /// Moves the clauses that the searches kept since the last call to the end of `clauses`, as
+  /// DIMACS literals, each clause ended by 0. Appends to `steps` the proof step of each clause,
+  /// or -1 without `enable_proof`. The clauses follow from the clauses that the solver got, with
+  /// no assumptions. So another solver of the same clauses can add them with `add_clause_now`.
+  pub fn take_exported(self : &mut Solver, clauses : &mut Vec<i32>, steps : &mut Vec<i32>) -> void {
+    for i in 0..self.exported.len() {
+      clauses.push(self.exported.get(i));
+    }
+    for i in 0..self.exported_steps.len() {
+      steps.push(self.exported_steps.get(i));
+    }
+    self.exported.clear();
+    self.exported_steps.clear();
   }
 
   /// Whether the first search simplifies the clauses before it starts. On by default. See
@@ -1602,6 +1634,13 @@ impl Solver {
     if self.proof_on {
       let hints = self.learnt_hints(conflict);
       id = self.add_step(&learnt, &hints);
+    }
+    if learnt.len() <= self.export_len {
+      for i in 0..learnt.len() {
+        self.exported.push(to_dimacs(learnt.get(i)));
+      }
+      self.exported.push(0);
+      self.exported_steps.push(-id - 1);
     }
     let mut back = 0;
     if learnt.len() > 1 {

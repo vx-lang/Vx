@@ -12,10 +12,15 @@
 // a cube has one, and no solution when no cube has one. The failed assumptions of a cube can be
 // fewer than its literals. Then no task searches the other cubes that have them, because these
 // cubes have no solution either. One more job solves the whole problem, with no assumptions, so a
-// problem that one solver solves fast stays fast.
+// problem that one solver solves fast stays fast. Each task gives the other tasks the short
+// clauses that it learns (`CubeSolver::set_share_limit`). These clauses follow from the clauses of
+// the problem, so they hold in each cube. The job of the whole problem gives its clauses, but it
+// adds none, so that its search stays the search of one solver.
 //
 // For a proof of `Unsat`, the proof of each task has a clause for each of its cubes: the
-// negations of the failed assumptions. Then one step for each node of the tree of cubes joins the
+// negations of the failed assumptions. A task cites a clause that it got from another task by the
+// step of that other task. So the proof puts the steps of all tasks in an order where each step
+// comes after the steps that it cites. Then one step for each node of the tree of cubes joins the
 // clauses of its two children, up to the empty clause at the root.
 //===----------------------------------------------------------------------===//
 
@@ -32,6 +37,10 @@ import std::vec;
 /// The number of steps that a task searches before it checks whether another task found a
 /// solution.
 const SLICE_STEPS : i64 = 100000i64;
+
+/// The longest learned clause that a task gives the other tasks, unless
+/// `CubeSolver::set_share_limit` sets another.
+const SHARE_LEN : i32 = 8;
 
 // What a task found: a solution, no solution of the whole problem, or nothing because it stopped.
 const CUBE_SAT : i32 = 10;
@@ -52,6 +61,7 @@ struct CubeSolver {
   skipped_cubes : i32,
   stopped_cubes : i32,
   conflicts : i64,
+  imported : i64,
   // Whether one task solves the whole problem beside the cubes.
   whole_task : bool,
   // Whether `solve` records an LRAT proof of `Unsat`. The proof has the form of the proof of
@@ -63,6 +73,8 @@ struct CubeSolver {
   proof_starts : Vec<i32>,
   // The number of clauses of the problem of the last `solve`.
   inputs : i32,
+  // The longest learned clause that a task gives the other tasks, or 0 for none.
+  share_len : i32,
 }
 
 // What one task found. `code` is CUBE_SAT with the values and the job of the solution, CUBE_UNSAT
@@ -82,6 +94,29 @@ struct TaskOutcome {
   steps : Vec<i32>,
   // How many of `jobs` the task skipped because an earlier list of failed assumptions is in them.
   skipped : i32,
+  // How many clauses the task got from other tasks.
+  imported : i64,
+  // With a proof, three numbers for each clause that the task got from another task, in order:
+  // the number of steps of the proof of the task before the clause came, the task that learned it,
+  // and its step in the proof of that task. A step of the task cites the clause by the id
+  // `inputs + 1 + i` for clause i, after the clauses of the problem.
+  imports : Vec<i32>,
+}
+
+// The clauses that the tasks gave to each other. Each clause is the task that learned it, its step
+// in the proof of that task (-1 with no proof), its number of literals, and its DIMACS literals.
+struct SharedClauses {
+  lits : Vec<i32>,
+}
+
+// What a task needs to share clauses: the longest clause that it gives, where the next clause of
+// the `SharedClauses` that it did not read starts, whether it records a proof, and the number of
+// clauses of the problem.
+struct Sharing {
+  len : i32,
+  cursor : i32,
+  proof_on : bool,
+  inputs : i32,
 }
 
 // The failed assumptions that the tasks found so far. Each list is its length and its DIMACS
@@ -125,15 +160,23 @@ impl FailedLists {
 impl CubeSolver {
   pub fn new() -> CubeSolver {
     return CubeSolver {
-      values: Vec<bool>::new(), cubes: 0, sat_cubes: 0, unsat_cubes: 0, skipped_cubes: 0, stopped_cubes: 0, conflicts: 0i64, whole_task: true, proof_on: false, proof: Vec<i32>::new(), proof_starts: Vec<i32>::new(), inputs: 0
+      values: Vec<bool>::new(), cubes: 0, sat_cubes: 0, unsat_cubes: 0, skipped_cubes: 0, stopped_cubes: 0, conflicts: 0i64, imported: 0i64, whole_task: true, proof_on: false, proof: Vec<i32>::new(), proof_starts: Vec<i32>::new(), inputs: 0, share_len: SHARE_LEN
     };
   }
 
   /// Makes `solve` record an LRAT proof for each `Unsat` answer. When a task finds that the whole
-  /// problem has no solution, the proof is the proof of that task. Else the proof joins the proofs
-  /// of all tasks.
+  /// problem has no solution, the proof has the steps of that task, and the steps of other tasks
+  /// that they cite. Else the proof joins the proofs of all tasks.
   pub fn enable_proof(self : &mut CubeSolver) -> void {
     self.proof_on = true;
+  }
+
+  /// Makes each task give the other tasks each clause that it learns with at most `max_len`
+  /// literals. 0 turns this off. The default is 8. A task adds the clauses of the other tasks when
+  /// it starts a cube, and each time it checks whether another task found a solution. The job of
+  /// the whole problem adds none.
+  pub fn set_share_limit(self : &mut CubeSolver, max_len : i32) -> void {
+    self.share_len = max_len;
   }
 
   /// Whether one task solves the whole problem beside the cubes. It is on by default. With it off,
@@ -175,6 +218,10 @@ impl CubeSolver {
     self.inputs = problem.num_input_clauses();
     let shared : &Solver = problem;
     let proof_on = self.proof_on;
+    let share_len = self.share_len;
+    let pool = Mutex<SharedClauses>::new(SharedClauses {
+      lits: Vec<i32>::new()
+    });
     let next = AtomicI64::new(0);
     let done = AtomicBool::new(false);
     let cancelled_seen = AtomicBool::new(false);
@@ -187,7 +234,7 @@ impl CubeSolver {
     tasks {
       for w in 0..workers {
         spawn {
-          let o = run_task(shared, &jobs, first_cube, &frozen, proof_on, w, &next, &done, &unsat_left, &failed, &cancelled_seen);
+          let o = run_task(shared, &jobs, first_cube, &frozen, proof_on, share_len, w, &next, &done, &unsat_left, &failed, &pool, &cancelled_seen);
           add_outcome(&finished, o);
         };
       }
@@ -200,6 +247,7 @@ impl CubeSolver {
     self.unsat_cubes = 0;
     self.skipped_cubes = 0;
     self.conflicts = 0i64;
+    self.imported = 0i64;
     self.proof.clear();
     self.proof_starts.clear();
     let mut sat = NO_CUBE;
@@ -207,6 +255,7 @@ impl CubeSolver {
     for t in 0..outcomes.len() {
       let o = outcomes.get_ref(t);
       self.conflicts += o.conflicts;
+      self.imported += o.imported;
       self.unsat_cubes += o.jobs.len();
       self.skipped_cubes += o.skipped;
       if o.code == CUBE_UNSAT {
@@ -233,10 +282,15 @@ impl CubeSolver {
       panic("CubeSolver::solve: a cube has no answer, and no cube has a solution. This is a bug in std::algo::sat_cubes.");
     }
     if self.proof_on {
+      let mut bases = Vec<i32>::new();
       if whole_unsat != NO_CUBE {
-        self.add_steps(&outcomes.get_ref(whole_unsat).proof);
+        let _ids = self.merge_proofs(&outcomes, whole_unsat, &mut bases);
+        if self.proof_len() == 0 || self.proof_clause(self.proof_len() - 1).len() != 0 {
+          panic("CubeSolver::solve: the proof of the whole problem does not end with the empty clause. This is a bug in std::algo::sat_cubes.");
+        }
       } else {
-        self.join_proofs(&cubes, &outcomes, first_cube);
+        let ids = self.merge_proofs(&outcomes, NO_CUBE, &mut bases);
+        self.join_proofs(&cubes, &outcomes, first_cube, &ids, &bases);
       }
     }
     return Answer::Unsat;
@@ -281,6 +335,11 @@ impl CubeSolver {
   /// The conflicts of the solvers of all tasks of the last `solve`.
   pub fn num_conflicts(self : &CubeSolver) -> i64 {
     return self.conflicts;
+  }
+
+  /// The number of clauses that the tasks of the last `solve` got from other tasks.
+  pub fn num_imported_clauses(self : &CubeSolver) -> i64 {
+    return self.imported;
   }
 
   /// The number of clauses of the problem of the last `solve`. Clause `i` of them, from 1, has the
@@ -343,30 +402,102 @@ impl CubeSolver {
     out.push(10u8);
   }
 
-  // Appends the steps of `steps`, in the form of `TaskOutcome::proof`, to the proof. A hint -j of
-  // `steps` becomes a hint of the step that step j of `steps` became.
-  fn add_steps(self : &mut CubeSolver, steps : &Vec<i32>) -> void {
-    let base = self.proof_starts.len();
-    let mut at = 0;
-    while at < steps.len() {
-      self.proof_starts.push(self.proof.len());
-      let n = steps.get(at);
-      for i in 0..(n + 1) {
-        self.proof.push(steps.get(at + i));
+  // Adds the steps of the proofs of the tasks to the proof, in an order where each step comes after
+  // the steps that it cites. With `last` a task, it adds the steps of `last` and the steps that
+  // they cite. Else it adds all steps. It fills `bases` and returns `ids`: step k of task t has the
+  // hint `ids[bases[t] + k]`.
+  fn merge_proofs(self : &mut CubeSolver, outcomes : &Vec<TaskOutcome>, last : i32, bases : &mut Vec<i32>) -> Vec<i32> {
+    // Where step k of task t starts in its proof, at `starts[bases[t] + k]`.
+    let mut starts = Vec<i32>::new();
+    let mut ids = Vec<i32>::new();
+    // For each task: the steps that the proof has, the steps that it needs, and its first import
+    // that the proof did not check yet.
+    let mut added = Vec<i32>::new();
+    let mut goal = Vec<i32>::new();
+    let mut next_import = Vec<i32>::new();
+    for t in 0..outcomes.len() {
+      let o = outcomes.get_ref(t);
+      bases.push(starts.len());
+      let mut at = 0;
+      while at < o.proof.len() {
+        starts.push(at);
+        ids.push(0);
+        let n = o.proof.get(at);
+        at += n + 2 + o.proof.get(at + n + 1);
       }
-      at += n + 1;
-      let count = steps.get(at);
-      self.proof.push(count);
-      for i in 0..count {
-        let h = steps.get(at + 1 + i);
-        self.proof.push(if h > 0 {
-          h
-        } else {
-          h - base
-        });
-      }
-      at += count + 1;
+      let len = starts.len() - bases.get(t);
+      added.push(0);
+      goal.push(if last == NO_CUBE || last == t {
+        len
+      } else {
+        0
+      });
+      next_import.push(0);
     }
+    loop {
+      let mut open = false;
+      let mut moved = false;
+      for t in 0..outcomes.len() {
+        let o = outcomes.get_ref(t);
+        while added.get(t) < goal.get(t) {
+          let k = added.get(t);
+          // A clause that came before step k must be in the proof before it.
+          let i = next_import.get(t);
+          if 3 * i < o.imports.len() && o.imports.get(3 * i) <= k {
+            let e = o.imports.get(3 * i + 1);
+            let s = o.imports.get(3 * i + 2);
+            if added.get(e) > s {
+              next_import.set(t, i + 1);
+              continue;
+            }
+            if goal.get(e) <= s {
+              goal.set(e, s + 1);
+              moved = true;
+            }
+            break;
+          }
+          self.merge_step(o, k, bases.get(t), &starts, bases, &mut ids);
+          added.set(t, k + 1);
+          moved = true;
+        }
+        if added.get(t) < goal.get(t) {
+          open = true;
+        }
+      }
+      if !open {
+        return ids;
+      }
+      if !moved {
+        panic("CubeSolver::solve: the proofs of the tasks cite each other in a cycle. This is a bug in std::algo::sat_cubes.");
+      }
+    }
+    return ids;
+  }
+
+  // Adds step k of the proof of the task of `o`, whose steps start at `base` in `starts` and `ids`.
+  fn merge_step(self : &mut CubeSolver, o : &TaskOutcome, k : i32, base : i32, starts : &Vec<i32>, bases : &Vec<i32>, ids : &mut Vec<i32>) -> void {
+    let at = starts.get(base + k);
+    let n = o.proof.get(at);
+    let mut lits = Vec<i32>::new();
+    for i in 0..n {
+      lits.push(o.proof.get(at + 1 + i));
+    }
+    let mut hints = Vec<i32>::new();
+    for i in 0..o.proof.get(at + 1 + n) {
+      let h = o.proof.get(at + 2 + n + i);
+      let mut id = h;
+      if h < 0 {
+        id = ids.get(base - h - 1);
+      } else if h > self.inputs {
+        let j = 3 * (h - self.inputs - 1);
+        id = ids.get(bases.get(o.imports.get(j + 1)) + o.imports.get(j + 2));
+      }
+      if id == 0 {
+        panic("CubeSolver::solve: a step cites a step that the proof does not have yet. This is a bug in std::algo::sat_cubes.");
+      }
+      hints.push(id);
+    }
+    ids.set(base + k, self.add_step(&lits, &hints));
   }
 
   // Adds a proof step with the literals `lits` and the hints `hints`. Returns its hint: -k for
@@ -384,20 +515,14 @@ impl CubeSolver {
     return -self.proof_starts.len();
   }
 
-  // Joins the proofs of the tasks into a proof of the empty clause. Cube `c` is job
-  // `first_cube + c`. Its clause, the negations of its failed assumptions, is a step of the proof
-  // of a task. `split_cubes` gives the leaves of its tree from left to right. So two neighbors that
+  // Adds the steps that join the clauses of the cubes into the empty clause, after the steps of
+  // `merge_proofs`, with its `ids` and `bases`. Cube `c` is job `first_cube + c`. Its clause, the
+  // negations of its failed assumptions, is a step of the proof of a task. `split_cubes` gives the leaves of its tree from left to right. So two neighbors that
   // differ only in the last literal x are the children of one node. The clause of the node has the
   // literals of the two clauses of the children, without x and not x. Its step checks with the two
   // clauses as hints. Each literal of a clause negates a literal of its node, so the root gives
   // the empty clause.
-  fn join_proofs(self : &mut CubeSolver, cubes : &Vec<Vec<i32>>, outcomes : &Vec<TaskOutcome>, first_cube : i32) -> void {
-    // The step before the first step of the proof of each task.
-    let mut bases = Vec<i32>::new();
-    for t in 0..outcomes.len() {
-      bases.push(self.proof_starts.len());
-      self.add_steps(&outcomes.get_ref(t).proof);
-    }
+  fn join_proofs(self : &mut CubeSolver, cubes : &Vec<Vec<i32>>, outcomes : &Vec<TaskOutcome>, first_cube : i32, ids : &Vec<i32>, bases : &Vec<i32>) -> void {
     // The hint of the clause of each cube.
     let mut cube_hints = Vec<i32>::new();
     for _c in 0..cubes.len() {
@@ -406,7 +531,7 @@ impl CubeSolver {
     for t in 0..outcomes.len() {
       let o = outcomes.get_ref(t);
       for k in 0..o.jobs.len() {
-        cube_hints.set(o.jobs.get(k) - first_cube, -(bases.get(o.owners.get(k)) + o.steps.get(k) + 1));
+        cube_hints.set(o.jobs.get(k) - first_cube, ids.get(bases.get(o.owners.get(k)) + o.steps.get(k)));
       }
     }
     // The nodes whose clauses no join used yet, from left to right, with their clauses and hints.
@@ -500,9 +625,10 @@ fn push_number(out : &mut Vec<u8>, v : i32) -> void {
   }
 }
 
-// The proof of `s`, in the form of `TaskOutcome::proof`. `s` has the `inputs` clauses of the
-// problem, so a hint above `inputs` is a step of `s`.
-fn proof_of(s : &Solver, inputs : i32) -> Vec<i32> {
+// The proof of `s`, in the form of `TaskOutcome::proof`. A hint up to `s.num_input_clauses()` is a
+// clause of the problem or a clause from another task, and a hint above it is a step of `s`.
+fn proof_of(s : &Solver) -> Vec<i32> {
+  let inputs = s.num_input_clauses();
   let mut out = Vec<i32>::new();
   for k in 0..s.proof_len() {
     let lits = s.proof_clause(k);
@@ -558,7 +684,7 @@ fn add_failed(failed : &Mutex<FailedLists>, lits : &Vec<i32>, owner : i32, step 
 
 // Searches with the assumptions of the last `set_assumptions` until an answer, or until `done`.
 // Returns CUBE_SAT, CUBE_UNSAT, or CUBE_STOPPED when `done` is set or the block is cancelled.
-fn search_job(s : &mut Solver, done : &AtomicBool) -> i32 {
+fn search_job(s : &mut Solver, done : &AtomicBool, pool : &Mutex<SharedClauses>, share : &mut Sharing, out : &mut TaskOutcome, takes : bool) -> i32 {
   s.start_search();
   loop {
     match s.search() {
@@ -573,6 +699,9 @@ fn search_job(s : &mut Solver, done : &AtomicBool) -> i32 {
         if done.load(AtomicOrdering::Relaxed) || cancelled() {
           return CUBE_STOPPED;
         }
+        if share.len > 0 {
+          exchange(s, pool, share, out, takes);
+        }
       }
     }
   }
@@ -583,9 +712,9 @@ fn search_job(s : &mut Solver, done : &AtomicBool) -> i32 {
 // until no job is left or `done` is set. Job `j` of `jobs` is the whole problem when
 // `j < first_cube`, and a cube else. Sets `done` when it finds a solution, when it finds that the
 // whole problem has none, or when it finds that the last of the `unsat_left` cubes has none.
-fn run_task(problem : &Solver, jobs : &Vec<Vec<i32>>, first_cube : i32, frozen : &Vec<i32>, proof_on : bool, task : i32, next : &AtomicI64, done : &AtomicBool, unsat_left : &AtomicI64, failed : &Mutex<FailedLists>, cancelled_seen : &AtomicBool) -> TaskOutcome {
+fn run_task(problem : &Solver, jobs : &Vec<Vec<i32>>, first_cube : i32, frozen : &Vec<i32>, proof_on : bool, share_len : i32, task : i32, next : &AtomicI64, done : &AtomicBool, unsat_left : &AtomicI64, failed : &Mutex<FailedLists>, pool : &Mutex<SharedClauses>, cancelled_seen : &AtomicBool) -> TaskOutcome {
   let mut out = TaskOutcome {
-    task: task, code: CUBE_STOPPED, sat_job: NO_CUBE, values: Vec<bool>::new(), conflicts: 0i64, proof: Vec<i32>::new(), jobs: Vec<i32>::new(), owners: Vec<i32>::new(), steps: Vec<i32>::new(), skipped: 0
+    task: task, code: CUBE_STOPPED, sat_job: NO_CUBE, values: Vec<bool>::new(), conflicts: 0i64, proof: Vec<i32>::new(), jobs: Vec<i32>::new(), owners: Vec<i32>::new(), steps: Vec<i32>::new(), skipped: 0, imported: 0i64, imports: Vec<i32>::new()
   };
   if done.load(AtomicOrdering::Relaxed) {
     return out;
@@ -602,6 +731,10 @@ fn run_task(problem : &Solver, jobs : &Vec<Vec<i32>>, first_cube : i32, frozen :
     s.freeze(frozen.get(i));
   }
   s.set_step_limit(SLICE_STEPS);
+  s.set_export(share_len);
+  let mut share = Sharing {
+    len: share_len, cursor: 0, proof_on: proof_on, inputs: problem.num_input_clauses()
+  };
   while !done.load(AtomicOrdering::Relaxed) {
     if cancelled() {
       cancelled_seen.store(true, AtomicOrdering::Relaxed);
@@ -627,8 +760,12 @@ fn run_task(problem : &Solver, jobs : &Vec<Vec<i32>>, first_cube : i32, frozen :
         continue;
       }
     }
+    let takes = job >= first_cube;
+    if share_len > 0 {
+      exchange(&mut s, pool, &mut share, &mut out, takes);
+    }
     s.set_assumptions(cube);
-    let code = search_job(&mut s, done);
+    let code = search_job(&mut s, done, pool, &mut share, &mut out, takes);
     if code == CUBE_STOPPED {
       if cancelled() {
         cancelled_seen.store(true, AtomicOrdering::Relaxed);
@@ -662,7 +799,71 @@ fn run_task(problem : &Solver, jobs : &Vec<Vec<i32>>, first_cube : i32, frozen :
   }
   out.conflicts = s.num_conflicts();
   if proof_on {
-    out.proof = proof_of(&s, problem.num_input_clauses());
+    out.proof = proof_of(&s);
   }
   return out;
+}
+
+// Gives the clauses that `s` kept to `pool`. With `takes`, adds to `s` the clauses of the other
+// tasks that the task of `out` did not read yet, and with a proof, records each in `out.imports`.
+fn exchange(s : &mut Solver, pool : &Mutex<SharedClauses>, share : &mut Sharing, out : &mut TaskOutcome, takes : bool) -> void {
+  let mut mine = Vec<i32>::new();
+  let mut steps = Vec<i32>::new();
+  s.take_exported(&mut mine, &mut steps);
+  let theirs = swap_shared(pool, out.task, &mut share.cursor, &mine, &steps, takes);
+  let mut clause = Vec<i32>::new();
+  let mut at = 0;
+  while at < theirs.len() {
+    let n = theirs.get(at + 2);
+    clause.clear();
+    for i in 0..n {
+      clause.push(theirs.get(at + 3 + i));
+    }
+    if share.proof_on {
+      out.imports.push(s.proof_len());
+      out.imports.push(theirs.get(at));
+      out.imports.push(theirs.get(at + 1));
+    }
+    s.add_clause_now(&clause);
+    out.imported += 1i64;
+    if share.proof_on && s.num_input_clauses() != share.inputs + out.imports.len() / 3 {
+      panic("CubeSolver::solve: a clause from another task did not get the next id. This is a bug in std::algo::sat_cubes.");
+    }
+    at += n + 3;
+  }
+}
+
+// Appends the clauses `mine` of task `task`, with their proof steps `steps`, to `pool`. With
+// `takes`, returns the clauses of the other tasks from `cursor` on, in the form of
+// `SharedClauses`. Moves `cursor` to the end.
+fn swap_shared(pool : &Mutex<SharedClauses>, task : i32, cursor : &mut i32, mine : &Vec<i32>, steps : &Vec<i32>, takes : bool) -> Vec<i32> {
+  let mut theirs = Vec<i32>::new();
+  let mut guard = pool.lock();
+  let shared = guard.get();
+  let mut at = *cursor;
+  while takes && at < shared.lits.len() {
+    let n = shared.lits.get(at + 2);
+    if shared.lits.get(at) != task {
+      for i in 0..(n + 3) {
+        theirs.push(shared.lits.get(at + i));
+      }
+    }
+    at += n + 3;
+  }
+  let mut k = 0;
+  let mut start = 0;
+  for i in 0..mine.len() {
+    if mine.get(i) == 0 {
+      shared.lits.push(task);
+      shared.lits.push(steps.get(k));
+      shared.lits.push(i - start);
+      for j in start..i {
+        shared.lits.push(mine.get(j));
+      }
+      k += 1;
+      start = i + 1;
+    }
+  }
+  *cursor = shared.lits.len();
+  return theirs;
 }

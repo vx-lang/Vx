@@ -28,7 +28,8 @@ simplification of the clauses before the search.
 When `VX_SAT_CUBES` holds a number d above 0, `solve.vx` splits the formula into at most 2^d cubes
 and solves them on `VX_SAT_TASKS` tasks, one for each CPU by default. It uses `CubeSolver` of
 `std::algo::sat_cubes`. After `unsat`, it writes the proof that `CubeSolver` gives. When
-`VX_SAT_WHOLE` is 0, no job solves the whole problem without assumptions.
+`VX_SAT_WHOLE` is 0, no job solves the whole problem without assumptions. `VX_SAT_SHARE` sets
+the longest learned clause that a task gives the other tasks (default 8), and 0 turns this off.
 [results/2026-12-10-m4-cubes](results/2026-12-10-m4-cubes/README.md) times it against one solver.
 [results/2026-12-12-m4-solvers](results/2026-12-12-m4-solvers/README.md) times one solver and the
 cube solver against CaDiCaL, Kissat and treengeling.

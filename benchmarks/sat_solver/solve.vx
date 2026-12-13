@@ -9,7 +9,8 @@
 // formula into at most 2^d cubes and solves them on VX_SAT_TASKS tasks (default: one for each
 // CPU). After `unsat`, the proof joins the clauses of the cubes, or it is the proof of a task that
 // found that the whole problem has no solution. VX_SAT_STEPS has no effect then. When VX_SAT_WHOLE
-// is 0, no job solves the whole problem without assumptions.
+// is 0, no job solves the whole problem without assumptions. VX_SAT_SHARE sets the longest learned
+// clause that a task gives the other tasks (default 8), and 0 turns this off.
 
 import core::convert;
 import core::result;
@@ -148,8 +149,8 @@ fn write_cube_proof(files : &Files, path : &String, cs : &CubeSolver) -> bool {
 
 // Solves the formula at `text` in at most 2^`depth` cubes on `task_count` tasks, prints the result
 // line, and returns the exit code. After `unsat`, it writes the proof to `proof_path` when that
-// name is not empty.
-fn run_cubes(text : *const u8, len : i64, depth : i32, task_count : i64, whole : bool, files : &Files, proof_path : &String) -> i32 {
+// name is not empty. A task gives the other tasks each learned clause of at most `share` literals.
+fn run_cubes(text : *const u8, len : i64, depth : i32, task_count : i64, whole : bool, files : &Files, proof_path : &String, share : i32) -> i32 {
   let start = Instant::now();
   let mut s = Solver::new();
   s.keep_input_clauses();
@@ -166,6 +167,7 @@ fn run_cubes(text : *const u8, len : i64, depth : i32, task_count : i64, whole :
     cs.enable_proof();
   }
   cs.set_whole_problem_task(whole);
+  cs.set_share_limit(share);
   let answer = cs.solve(&mut s, depth, task_count);
   let solved = Instant::now();
   let mut code = 0;
@@ -197,6 +199,8 @@ fn run_cubes(text : *const u8, len : i64, depth : i32, task_count : i64, whole :
   print(cs.num_unsat_cubes());
   print!(" skipped_cubes=");
   print(cs.num_skipped_cubes());
+  print!(" imported_clauses=");
+  print(cs.num_imported_clauses());
   print!(" conflicts=");
   print(cs.num_conflicts());
   if code == 10 {
@@ -268,8 +272,10 @@ fn main(root : Root) -> i32 {
   let task_count = env_number(&root, &tasks_name, available_parallelism());
   let whole_name = String::from_literal("VX_SAT_WHOLE");
   let whole = env_number(&root, &whole_name, 1i64);
-  if steps < 0i64 || depth < 0i64 || task_count < 1i64 || whole > 1i64 {
-    eprint!("VX_SAT_STEPS, VX_SAT_CUBES and VX_SAT_TASKS must be numbers, VX_SAT_TASKS above 0, and VX_SAT_WHOLE 0 or 1\n");
+  let share_name = String::from_literal("VX_SAT_SHARE");
+  let share = env_number(&root, &share_name, 8i64);
+  if steps < 0i64 || depth < 0i64 || task_count < 1i64 || whole > 1i64 || share < 0i64 || share > 1000i64 {
+    eprint!("VX_SAT_STEPS, VX_SAT_CUBES, VX_SAT_TASKS and VX_SAT_SHARE must be numbers, VX_SAT_TASKS above 0, VX_SAT_WHOLE 0 or 1, and VX_SAT_SHARE at most 1000\n");
     return 1;
   }
   let mut code = 1;
@@ -277,7 +283,7 @@ fn main(root : Root) -> i32 {
     Result<String, EnvError>::Ok(path) => {
       match map_file(&root.files, &path) {
         Option<Mapping>::Some(m) => {
-          code = run(&m, &root.files, &proof_path, steps, depth, task_count, whole == 1i64);
+          code = run(&m, &root.files, &proof_path, steps, depth, task_count, whole == 1i64, share as i32);
         },
         Option<Mapping>::None() => {
           eprint!("cannot read the file in VX_SAT_CNF\n");
@@ -293,13 +299,14 @@ fn main(root : Root) -> i32 {
 
 // Solves the formula in `m`, prints the result line, and returns the exit code. After `unsat`,
 // it writes the proof to `proof_path` when that name is not empty. A `steps` above 0 limits the
-// search. A `depth` above 0 solves the formula in cubes, on `task_count` tasks, and with a task
-// for the whole problem when `whole` is true.
-fn run(m : &Mapping, files : &Files, proof_path : &String, steps : i64, depth : i64, task_count : i64, whole : bool) -> i32 {
+// search. A `depth` above 0 solves the formula in cubes, on `task_count` tasks, with a task for
+// the whole problem when `whole` is true, and with the learned clauses of at most `share` literals
+// shared between the tasks.
+fn run(m : &Mapping, files : &Files, proof_path : &String, steps : i64, depth : i64, task_count : i64, whole : bool, share : i32) -> i32 {
   let text = m.as_ptr();
   let len = m.len();
   if depth > 0i64 {
-    return run_cubes(text, len, depth as i32, task_count, whole, files, proof_path);
+    return run_cubes(text, len, depth as i32, task_count, whole, files, proof_path, share);
   }
   let start = Instant::now();
   let mut s = Solver::new();

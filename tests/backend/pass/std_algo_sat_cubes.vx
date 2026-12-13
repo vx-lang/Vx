@@ -8,7 +8,8 @@
 // `Solver::split_cubes` splits a SAT problem into cubes: lists of literals from a tree, where each
 // node makes one variable true in one child and false in the other. `CubeSolver` of
 // `std::algo::sat_cubes` solves the problem on several tasks. Each task keeps one solver, and
-// solves one cube after another with the literals of the cube as assumptions.
+// solves one cube after another with the literals of the cube as assumptions. The tasks give each
+// other the short clauses that they learn.
 //
 // - star: x1 true forces x2 to x9, and x1 false forces x10 to x17. No other variable forces as
 //   much both ways, so the tree splits on x1 first, true first. x18 is in more clauses than x1,
@@ -45,6 +46,10 @@
 //   whole problem has no solution, and the proof joins the clauses of the cubes. At depth 4, the
 //   failed assumptions of a cube are often in other cubes, and no task searches these. The check
 //   accepts both kinds of proof.
+// - sharing: 20 runs on 2 or 4 tasks give each other the learned clauses of at most 8 or 100
+//   literals. A step of one task can cite a clause that another task learned, so the proof must
+//   put that clause first. The check accepts each proof, and the tasks got clauses from each
+//   other. With the limit 0, no task gets a clause from another.
 //
 // EXPECT: star: cubes=2 first=1 last=-1;
 // EXPECT: cover: formulas=100 covered_once=100 at_most_8=100;
@@ -58,6 +63,7 @@
 // EXPECT: proofs: no_whole=77 no_whole_valid=77 whole=78 whole_valid=78 pigeons=true contradiction=true;
 // EXPECT: one_solver: unsat=81 all_cubes=0 skipped=1 valid=81;
 // EXPECT: two_sides: runs=10 valid=10;
+// EXPECT: sharing: runs=20 valid=20 imported=true off=0;
 import std::algo::sat;
 import std::algo::sat_cubes;
 import std::vec;
@@ -378,6 +384,27 @@ fn unsat_with_valid_proof(f : &Formula, n : i32, depth : i32, task_count : i64, 
   }
 }
 
+// As `unsat_with_valid_proof`, with the task of the whole problem off, and with the learned
+// clauses of at most `share` literals shared between the tasks. Adds to `imported` the clauses
+// that the tasks got from each other.
+fn shared_unsat_with_valid_proof(f : &Formula, n : i32, depth : i32, task_count : i64, share : i32, imported : &mut i64) -> bool {
+  let mut t = f.solver();
+  let mut cs = CubeSolver::new();
+  cs.enable_proof();
+  cs.set_whole_problem_task(false);
+  cs.set_share_limit(share);
+  let answer = cs.solve(&mut t, depth, task_count);
+  *imported += cs.num_imported_clauses();
+  match answer {
+    Answer::Unsat => {
+      return proof_is_valid(f, n, &cs);
+    },
+    _ => {
+      return false;
+    }
+  }
+}
+
 fn main() -> i32 {
   let mut s = star().solver();
   let cubes = s.split_cubes(1);
@@ -610,5 +637,30 @@ fn main() -> i32 {
     }
   }
   println!("two_sides: runs=10 valid={};", sides_valid);
+
+  let mut share_valid = 0;
+  let mut imported = 0i64;
+  for i in 0..5 {
+    let share = if i % 2 == 0 {
+      8
+    } else {
+      100
+    };
+    if shared_unsat_with_valid_proof(&two_sides(4), 100, 3, 2i64, share, &mut imported) {
+      share_valid += 1;
+    }
+    if shared_unsat_with_valid_proof(&two_sides(3), 100, 4, 4i64, share, &mut imported) {
+      share_valid += 1;
+    }
+    if shared_unsat_with_valid_proof(&pigeons(5), 30, 3, 4i64, share, &mut imported) {
+      share_valid += 1;
+    }
+    if shared_unsat_with_valid_proof(&pigeons(4), 20, 2, 2i64, share, &mut imported) {
+      share_valid += 1;
+    }
+  }
+  let mut off = 0i64;
+  let _off_valid = shared_unsat_with_valid_proof(&two_sides(4), 100, 3, 2i64, 0, &mut off);
+  println!("sharing: runs=20 valid={} imported={} off={};", share_valid, imported > 0i64, off);
   return 0;
 }
