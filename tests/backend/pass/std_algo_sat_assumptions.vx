@@ -1,0 +1,478 @@
+//===- std_algo_sat_assumptions.vx - Vx Compiler -------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `Solver::set_assumptions` makes each later search assume that some literals are true. After
+// `Unsat`, `failed_assumptions` gives the assumptions that have no solution with the clauses. The
+// checks compare each answer with a check of all 1024 assignments of 10 variables.
+//
+// - random: for 300 random formulas, a new solver with 1 to 3 random assumptions gives the answer
+//   of the check of the assignments that make the assumptions true. Each model makes each clause
+//   and each assumption true. After each `Unsat`, the failed assumptions are some of the
+//   assumptions, and no assignment that makes them true makes each clause true.
+// - one_solver: for 20 random formulas, one solver answers for 30 lists of assumptions in a row.
+//   The clauses that it learns for one list must hold for the next ones.
+// - proofs: for 100 random formulas, one solver with `enable_proof` answers for 10 lists of
+//   assumptions in a row. After each `Unsat`, the proof passes the checker of this file, and its
+//   last step is the clause of the negations of the failed assumptions. The checker shares no code
+//   with the solver.
+// - level_0: the clauses make x1 false before any decision. The assumption x1 fails alone, and
+//   the proof gives the clause not x1. The assumption x2 has a solution.
+// - contradiction: (x1 or x2) has no solution with the assumptions not x1 and not x2, and both
+//   failed. After the clauses not x1 and not x2 come, the clauses alone have no solution. Then
+//   no assumption failed, and the proof gives the empty clause.
+// - freeze: with x2 and x3 frozen, the simplification eliminates x1 from (x1 or x2) and (not x1
+//   or x3). With x1 frozen too, it eliminates nothing. After the elimination, the assumption x1
+//   brings back (not x1 or x3). So with the clause not x3, x1 has no solution, and not x1 has one.
+// - none: after an `Unsat` with assumptions, an empty list of assumptions gives `Sat`.
+//
+// EXPECT: random: formulas=300 sat=156 agree=300 bad_models=0 failed_ok=144;
+// EXPECT: one_solver: searches=600 sat=198 agree=600 bad_models=0 failed_ok=402;
+// EXPECT: proofs: searches=1000 unsat=637 valid=637;
+// EXPECT: level_0: x1=unsat failed=1 proof=true x2=sat;
+// EXPECT: contradiction: first=unsat failed=2 then=unsat failed=0 proof=true;
+// EXPECT: freeze: eliminated=1 frozen=0 x1=unsat not_x1=sat;
+// EXPECT: none: with=unsat without=sat model=true;
+import std::algo::sat;
+import std::vec;
+
+fn clause1(a : i32) -> Vec<i32> {
+  let mut c = Vec<i32>::new();
+  c.push(a);
+  return c;
+}
+
+fn clause2(a : i32, b : i32) -> Vec<i32> {
+  let mut c = clause1(a);
+  c.push(b);
+  return c;
+}
+
+fn clause3(a : i32, b : i32, c : i32) -> Vec<i32> {
+  let mut d = clause2(a, b);
+  d.push(c);
+  return d;
+}
+
+struct Formula {
+  clauses : Vec<Vec<i32>>,
+}
+
+impl Formula {
+  fn new() -> Formula {
+    return Formula {
+      clauses : Vec<Vec<i32>>::new()
+    };
+  }
+
+  fn add(self : &mut Formula, c : Vec<i32>) -> void {
+    self.clauses.push(c);
+  }
+
+  // A solver of the clauses, with a proof when `proof` is true.
+  fn solver(self : &Formula, proof : bool) -> Solver {
+    let mut s = Solver::new();
+    if proof {
+      s.enable_proof();
+    }
+    for i in 0..self.clauses.len() {
+      s.add_clause(&self.clauses[i]);
+    }
+    return s;
+  }
+
+  // Whether the assignment `mask` makes each clause true. Bit `v - 1` is the value of variable `v`.
+  fn holds_for(self : &Formula, mask : i32) -> bool {
+    for i in 0..self.clauses.len() {
+      if !literals_hold(&self.clauses[i], mask, false) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Whether an assignment that makes each literal of `lits` true makes each clause true.
+  fn has_solution_with(self : &Formula, lits : &Vec<i32>) -> bool {
+    for mask in 0..1024 {
+      if literals_hold(lits, mask, true) && self.holds_for(mask) {
+        return true;
+      }
+    }
+    return false;
+  }
+}
+
+// With `all` false: whether one literal of `lits` holds for the assignment `mask`. With `all`
+// true: whether each literal holds.
+fn literals_hold(lits : &Vec<i32>, mask : i32, all : bool) -> bool {
+  for k in 0..lits.len() {
+    let x = lits.get(k);
+    let v = if x > 0 {
+      x
+    } else {
+      -x
+    };
+    let value = ((mask >> (v - 1)) & 1) == 1;
+    let holds = value == (x > 0);
+    if holds && !all {
+      return true;
+    }
+    if !holds && all {
+      return false;
+    }
+  }
+  return all;
+}
+
+// The assignment of the values of `s` after `Sat`, as a mask.
+fn model_mask(s : &Solver) -> i32 {
+  let mut mask = 0;
+  for v in 1..11 {
+    if s.value(v) {
+      mask = mask | (1 << (v - 1));
+    }
+  }
+  return mask;
+}
+
+// Whether each literal of `part` is in `whole`.
+fn is_part_of(part : &Vec<i32>, whole : &Vec<i32>) -> bool {
+  for i in 0..part.len() {
+    let mut found = false;
+    for j in 0..whole.len() {
+      if whole.get(j) == part.get(i) {
+        found = true;
+      }
+    }
+    if !found {
+      return false;
+    }
+  }
+  return true;
+}
+
+// The next number of a linear congruential generator.
+fn next_random(state : &mut u64) -> u64 {
+  *state = *state * 6364136223846793005u64 + 1442695040888963407u64;
+  return *state;
+}
+
+// A random literal of variables 1 to `n`.
+fn random_literal(state : &mut u64, n : i32) -> i32 {
+  let r = next_random(state);
+  let v = ((r >> 33u64) % (n as u64)) as i32 + 1;
+  if ((r >> 32u64) & 1u64) == 1u64 {
+    return -v;
+  }
+  return v;
+}
+
+// `m` random clauses of three literals, of variables 1 to 10.
+fn random_formula(state : &mut u64, m : i32) -> Formula {
+  let mut f = Formula::new();
+  for _i in 0..m {
+    let a = random_literal(state, 10);
+    let b = random_literal(state, 10);
+    let c = random_literal(state, 10);
+    f.add(clause3(a, b, c));
+  }
+  return f;
+}
+
+// 1 to 3 random literals of variables 1 to 10, each of another variable.
+fn random_assumptions(state : &mut u64) -> Vec<i32> {
+  let count = ((next_random(state) >> 33u64) % 3u64) as i32 + 1;
+  let mut lits = Vec<i32>::new();
+  while lits.len() < count {
+    let x = random_literal(state, 10);
+    let mut taken = false;
+    for i in 0..lits.len() {
+      if lits.get(i) == x || lits.get(i) == -x {
+        taken = true;
+      }
+    }
+    if !taken {
+      lits.push(x);
+    }
+  }
+  return lits;
+}
+
+// Whether `value` makes literal `x` true (1), false (-1) or neither (0). `value` has one entry
+// for each variable, from 1.
+fn literal_value(value : &Vec<i8>, x : i32) -> i8 {
+  if x > 0 {
+    return value.get(x);
+  }
+  return -value.get(-x);
+}
+
+// Makes literal `x` true, and remembers its variable in `touched`.
+fn assign(value : &mut Vec<i8>, x : i32, touched : &mut Vec<i32>) -> void {
+  if x > 0 {
+    value.set(x, 1i8);
+    touched.push(x);
+  } else {
+    value.set(-x, -1i8);
+    touched.push(-x);
+  }
+}
+
+// Whether a proof step with the literals `lits` and the id `id` follows from the clauses `known`
+// by unit propagation. The check makes each literal of the step false. Then each hint must force
+// one literal, until a hint has only false literals. Each hint must be older than the step.
+fn step_holds(known : &Vec<Vec<i32>>, lits : &Vec<i32>, hints : &Vec<i32>, value : &mut Vec<i8>, id : i32) -> bool {
+  let mut touched = Vec<i32>::new();
+  let mut holds = false;
+  for i in 0..lits.len() {
+    let x = lits.get(i);
+    if literal_value(value, x) == 1i8 {
+      // The step has a literal and its negation, so it always holds.
+      holds = true;
+    } else {
+      assign(value, -x, &mut touched);
+    }
+  }
+  let mut i = 0;
+  while !holds && i < hints.len() {
+    let h = hints.get(i);
+    i += 1;
+    if h < 1 || h >= id {
+      break;
+    }
+    let mut open = 0;
+    let mut unit = 0;
+    let mut satisfied = false;
+    for k in 0..known[h - 1].len() {
+      let x = known[h - 1].get(k);
+      let v = literal_value(value, x);
+      if v == 1i8 {
+        satisfied = true;
+      }
+      if v == 0i8 && x != unit {
+        open += 1;
+        unit = x;
+      }
+    }
+    if satisfied || open > 1 {
+      break;
+    }
+    if open == 0 {
+      holds = true;
+    } else {
+      assign(value, unit, &mut touched);
+    }
+  }
+  for k in 0..touched.len() {
+    value.set(touched.get(k), 0i8);
+  }
+  return holds;
+}
+
+// Whether each step of the proof of `s` follows from the clauses of `f` and the older steps, and
+// the last step is the clause of the negations of `failed`.
+fn proof_is_valid(f : &Formula, s : &Solver, failed : &Vec<i32>) -> bool {
+  let m = s.num_input_clauses();
+  let steps = s.proof_len();
+  if m != f.clauses.len() || steps == 0 {
+    return false;
+  }
+  let last = s.proof_clause(steps - 1);
+  let mut negations = Vec<i32>::new();
+  for i in 0..failed.len() {
+    negations.push(-failed.get(i));
+  }
+  if last.len() != negations.len() || !is_part_of(&last, &negations) || !is_part_of(&negations, &last) {
+    return false;
+  }
+  let mut known = Vec<Vec<i32>>::new();
+  for i in 0..m {
+    let mut c = Vec<i32>::new();
+    for k in 0..f.clauses[i].len() {
+      c.push(f.clauses[i].get(k));
+    }
+    known.push(c);
+  }
+  let mut value = Vec<i8>::new();
+  for _v in 0..11 {
+    value.push(0i8);
+  }
+  for k in 0..steps {
+    let lits = s.proof_clause(k);
+    let hints = s.proof_hints(k);
+    if !step_holds(&known, &lits, &hints, &mut value, m + k + 1) {
+      return false;
+    }
+    known.push(lits);
+  }
+  return true;
+}
+
+// The counts of the searches of `check`.
+struct Counts {
+  searches : i32,
+  sat : i32,
+  agree : i32,
+  bad_models : i32,
+  failed_ok : i32,
+}
+
+// Solves `f` with `s` and the assumptions `lits`, and counts how the answer compares with the
+// check of all assignments.
+fn check(f : &Formula, s : &mut Solver, lits : &Vec<i32>, counts : &mut Counts) -> void {
+  let expected = f.has_solution_with(lits);
+  s.set_assumptions(lits);
+  match s.solve() {
+    Answer::Sat => {
+      counts.sat += 1;
+      if expected {
+        counts.agree += 1;
+      }
+      let mask = model_mask(s);
+      if !f.holds_for(mask) || !literals_hold(lits, mask, true) {
+        counts.bad_models += 1;
+      }
+    },
+    Answer::Unsat => {
+      if !expected {
+        counts.agree += 1;
+      }
+      let failed = s.failed_assumptions();
+      if is_part_of(&failed, lits) && !f.has_solution_with(&failed) {
+        counts.failed_ok += 1;
+      }
+    },
+    Answer::Unknown => {}
+  }
+  counts.searches += 1;
+}
+
+fn answer_name(a : Answer) -> String {
+  match a {
+    Answer::Sat => {
+      return String::from_literal("sat");
+    },
+    Answer::Unsat => {
+      return String::from_literal("unsat");
+    },
+    Answer::Unknown => {
+      return String::from_literal("unknown");
+    }
+  }
+}
+
+fn main() -> i32 {
+  let mut state = 11u64;
+  let mut random = Counts {
+    searches: 0, sat: 0, agree: 0, bad_models: 0, failed_ok: 0
+  };
+  for k in 0..300 {
+    let f = random_formula(&mut state, 25 + k % 25);
+    let lits = random_assumptions(&mut state);
+    let mut s = f.solver(false);
+    check(&f, &mut s, &lits, &mut random);
+  }
+  println!("random: formulas={} sat={} agree={} bad_models={} failed_ok={};", random.searches, random.sat, random.agree, random.bad_models, random.failed_ok);
+
+  let mut one = Counts {
+    searches: 0, sat: 0, agree: 0, bad_models: 0, failed_ok: 0
+  };
+  for k in 0..20 {
+    let f = random_formula(&mut state, 30 + k);
+    let mut s = f.solver(false);
+    for _i in 0..30 {
+      let lits = random_assumptions(&mut state);
+      check(&f, &mut s, &lits, &mut one);
+    }
+  }
+  println!("one_solver: searches={} sat={} agree={} bad_models={} failed_ok={};", one.searches, one.sat, one.agree, one.bad_models, one.failed_ok);
+
+  let mut searches = 0;
+  let mut unsat = 0;
+  let mut valid = 0;
+  for k in 0..100 {
+    let f = random_formula(&mut state, 30 + k % 20);
+    let mut s = f.solver(true);
+    for _i in 0..10 {
+      let lits = random_assumptions(&mut state);
+      s.set_assumptions(&lits);
+      searches += 1;
+      match s.solve() {
+        Answer::Unsat => {
+          unsat += 1;
+          let failed = s.failed_assumptions();
+          if proof_is_valid(&f, &s, &failed) {
+            valid += 1;
+          }
+        },
+        _ => {}
+      }
+    }
+  }
+  println!("proofs: searches={} unsat={} valid={};", searches, unsat, valid);
+
+  let mut z = Formula::new();
+  z.add(clause1(-1));
+  z.add(clause2(1, 2));
+  let mut s = z.solver(true);
+  s.set_assumptions(&clause1(1));
+  let x1 = s.solve();
+  let failed = s.failed_assumptions();
+  let proof = proof_is_valid(&z, &s, &failed);
+  s.set_assumptions(&clause1(2));
+  let x2 = s.solve();
+  println!("level_0: x1={} failed={} proof={} x2={};", answer_name(x1), failed.len(), proof, answer_name(x2));
+
+  let mut c = Formula::new();
+  c.add(clause2(1, 2));
+  let mut t = c.solver(true);
+  t.set_assumptions(&clause2(-1, -2));
+  let first = t.solve();
+  let both = t.failed_assumptions();
+  c.add(clause1(-1));
+  t.add_clause(&clause1(-1));
+  c.add(clause1(-2));
+  t.add_clause(&clause1(-2));
+  t.set_assumptions(&clause1(3));
+  let then = t.solve();
+  let none = t.failed_assumptions();
+  println!("contradiction: first={} failed={} then={} failed={} proof={};", answer_name(first), both.len(), answer_name(then), none.len(), proof_is_valid(&c, &t, &none));
+
+  let mut e = Formula::new();
+  e.add(clause2(1, 2));
+  e.add(clause2(-1, 3));
+  // x2 and x3 stay in both solvers, so only x1 can go.
+  let mut plain = e.solver(false);
+  plain.freeze(2);
+  plain.freeze(3);
+  plain.simplify();
+  let eliminated = plain.num_eliminated();
+  let mut kept = e.solver(false);
+  kept.freeze(1);
+  kept.freeze(2);
+  kept.freeze(3);
+  kept.simplify();
+  // After the elimination of x1, only (x2 or x3) is left. The assumption x1 must bring back
+  // (not x1 or x3), which not x3 makes false.
+  plain.add_clause(&clause1(-3));
+  plain.set_assumptions(&clause1(1));
+  let a1 = plain.solve();
+  plain.set_assumptions(&clause1(-1));
+  let a2 = plain.solve();
+  println!("freeze: eliminated={} frozen={} x1={} not_x1={};", eliminated, kept.num_eliminated(), answer_name(a1), answer_name(a2));
+
+  let mut g = Formula::new();
+  g.add(clause2(1, 2));
+  g.add(clause2(-1, 2));
+  let mut u = g.solver(false);
+  u.set_assumptions(&clause1(-2));
+  let with = u.solve();
+  u.set_assumptions(&Vec<i32>::new());
+  let without = u.solve();
+  let model = u.value(2);
+  println!("none: with={} without={} model={};", answer_name(with), answer_name(without), model);
+  return 0;
+}
