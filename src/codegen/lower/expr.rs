@@ -950,7 +950,7 @@ impl<'c> LowerToMelior<'c> for syntax::IndexAccessExpr {
 
         if is_ptr {
             let mut inferred_el_ty = None;
-            // A buffer of tensors holds the descriptor of each one.
+            // A buffer of tensors, or of references to tensors, holds the descriptor of each one.
             let mut tensor = None;
             if let Some(
                 syntax::Type::Pointer(inner, _, _)
@@ -959,8 +959,15 @@ impl<'c> LowerToMelior<'c> for syntax::IndexAccessExpr {
             ) = gen.infer_ast_type(self.base.as_ref())
             {
                 let el = gen.lower_type(&inner)?;
+                let referred = match &*inner {
+                    syntax::Type::Borrow { inner: t, .. } => Some(&**t),
+                    _ => None,
+                };
                 if let syntax::Type::Tensor(_, dims, _) = &*inner {
                     tensor = Some(el);
+                    inferred_el_ty = Some(gen.tensor_descriptor_ty(dims.len()));
+                } else if let Some(t @ syntax::Type::Tensor(_, dims, _)) = referred {
+                    tensor = Some(gen.lower_type(t)?);
                     inferred_el_ty = Some(gen.tensor_descriptor_ty(dims.len()));
                 } else {
                     inferred_el_ty = Some(el);
@@ -6244,6 +6251,14 @@ impl<'c> LowerToMelior<'c> for syntax::expr::SizeOfExpr {
             syntax::Type::Scalar(e) => crate::layout::scalar_size_align(e)
                 .map(|(s, _)| s as i64)
                 .unwrap_or(8),
+            // A reference to a tensor is the tensor's descriptor, as in a struct field.
+            ty @ syntax::Type::Borrow { inner, .. }
+                if matches!(**inner, syntax::Type::Tensor(..)) =>
+            {
+                gen.type_size_align(ty, 0)
+                    .map(|(s, _)| s as i64)
+                    .unwrap_or(8)
+            }
             syntax::Type::Pointer(..) | syntax::Type::Borrow { .. } | syntax::Type::Ref(..) => 8,
             // A nominal struct (or a monomorphized generic instance of one) gets its *real* layout
             // size, not the old hardcoded `8` — otherwise a `Vec<struct>`'s element buffer sized by

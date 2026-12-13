@@ -1,0 +1,63 @@
+//===- a_vec_holds_references_to_tensors.vx - Vx Compiler -----------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `Vec<&Tensor<..>>` keeps references to tensors. A reference to a tensor is the tensor's
+// descriptor, as in a struct field, so `sizeof` gives the size of the descriptor. The
+// flat code generator gave 8, so `heap_align` gave 40, and `Vec` failed to allocate. The legacy
+// code generator could not read an element of a buffer of references to tensors.
+//
+// RUN: vxc %s --run 2>&1 | FileCheck %s
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s
+// CHECK: sizes 40 16 56
+// CHECK-NEXT: two 1 8
+// CHECK-NEXT: ten 10 60
+// CHECK-NEXT: rank two 6
+
+import std::alloc;
+import std::vec;
+
+fn keep(v : &mut Vec<&Tensor<i32, [4]>>, t : &Tensor<i32, [4]>) -> void {
+  v.push(t);
+  return;
+}
+
+fn main() -> i32 {
+  println!(
+    "sizes {} {} {}",
+    sizeof<&Tensor<i32, [4]>>(),
+    heap_align<&Tensor<i32, [4]>>(),
+    sizeof<&Tensor<i32, [2, 3]>>()
+  );
+
+  let a : Tensor<i32, [4]> = [1, 2, 3, 4];
+  let b : Tensor<i32, [4]> = [5, 6, 7, 8];
+  let mut v = Vec<&Tensor<i32, [4]>>::new();
+  keep(&mut v, &a);
+  keep(&mut v, &b);
+  println!("two {} {}", v.get(0)[0], v.get(1)[3]);
+
+  // Ten references need a larger buffer than the first one.
+  let mut many = Vec<&Tensor<i32, [4]>>::new();
+  for i in 0..10 {
+    if i % 2 == 0 {
+      many.push(&a);
+    } else {
+      many.push(&b);
+    }
+  }
+  let mut sum = 0;
+  for i in 0..many.len() {
+    sum = sum + many.get(i)[3];
+  }
+  println!("ten {} {}", many.len(), sum);
+
+  let m : Tensor<i32, [2, 3]> = [[1, 2, 3], [4, 5, 6]];
+  let mut grid = Vec<&Tensor<i32, [2, 3]>>::new();
+  grid.push(&m);
+  println!("rank two {}", grid.get(0)[1][2]);
+  return 0;
+}

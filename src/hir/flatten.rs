@@ -9930,6 +9930,12 @@ fn sizeof_bytes(ty: &Type) -> Option<u64> {
     Some(match ty {
         // The AST code generator reads the same table.
         Type::Scalar(e) => crate::layout::scalar_size_align(e)?.0 as u64,
+        // A reference to a tensor is the tensor's descriptor, as in a struct field.
+        Type::Borrow { inner, .. }
+            if matches!(**inner, Type::Tensor(..)) && sizeof_bytes(inner).is_some() =>
+        {
+            sizeof_bytes(inner)?
+        }
         Type::Pointer(..) | Type::Borrow { .. } | Type::Ref(..) => 8,
         // A tensor is held as its memref descriptor. A rank-0 tensor is a plain number.
         Type::Tensor(_, dims, _) if !dims.is_empty() => {
