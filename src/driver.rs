@@ -258,6 +258,18 @@ pub struct DriverOptions {
     #[arg(long = "sanitize", value_name = "SANITIZER", value_parser = ["thread"])]
     pub sanitize: Option<String>,
 
+    /// `--profile-generate`: build the program with counters for profile-guided optimization.
+    /// The program writes them to `default_<n>.profraw` when it ends. `LLVM_PROFILE_FILE` gives
+    /// another name, and `llvm-profdata merge` makes the file for `--profile-use`.
+    #[arg(long = "profile-generate", conflicts_with = "profile_use")]
+    pub profile_generate: bool,
+
+    /// `--profile-use=FILE`: optimize with the counts in FILE, a `.profdata` file that
+    /// `llvm-profdata merge` made. When the code changed after the profile was made, vxc warns,
+    /// and the functions that changed get no counts.
+    #[arg(long = "profile-use", value_name = "FILE")]
+    pub profile_use: Option<PathBuf>,
+
     /// `-fauto-schedule-levels`: an `across` loop on an arch that cannot launch its levels runs
     /// as a plain `for` that carries its level as metadata for MLIR and LLVM. The default,
     /// `-fno-auto-schedule-levels`, makes such a loop an error.
@@ -332,6 +344,16 @@ impl DriverOptions {
     /// Whether `--sanitize=thread` is on.
     pub fn thread_sanitizer(&self) -> bool {
         self.sanitize.as_deref() == Some("thread")
+    }
+
+    /// The profile of `--profile-generate` or `--profile-use`.
+    pub fn profile(&self) -> Option<crate::jit::Profile> {
+        match &self.profile_use {
+            Some(file) => Some(crate::jit::Profile::Use(file.clone())),
+            None => self
+                .profile_generate
+                .then_some(crate::jit::Profile::Generate),
+        }
     }
 }
 
@@ -408,6 +430,37 @@ impl CompilerDriver {
         Self { options }
     }
 
+    /// A profile needs an action that makes native code, and `--profile-use` needs its file.
+    fn check_profile(&self) -> Result<(), String> {
+        let Some(profile) = self.options.profile() else {
+            return Ok(());
+        };
+        let flag = match &profile {
+            crate::jit::Profile::Generate => "--profile-generate",
+            crate::jit::Profile::Use(_) => "--profile-use",
+        };
+        if !matches!(
+            self.options.action,
+            Action::RunJit | Action::EmitObj | Action::EmitExe
+        ) {
+            return Err(format!(
+                "{flag} works only when vxc makes native code: with run-jit, emit-obj (-c) or \
+                 emit-exe"
+            ));
+        }
+        if let crate::jit::Profile::Use(file) = &profile {
+            if !file.is_file() {
+                return Err(format!(
+                    "the profile '{}' does not exist. A program that --profile-generate built \
+                     writes default_*.profraw files when it runs. `{}` makes the profile of them.",
+                    file.display(),
+                    crate::jit::merge_command(file)
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn execute(&self) -> Result<(), String> {
         if self.options.inputs.is_empty() {
             return Err("No input files provided".to_string());
@@ -419,6 +472,7 @@ impl CompilerDriver {
                     .to_string(),
             );
         }
+        self.check_profile()?;
         // run-jit builds and runs in one step. It never writes `-o`. Saying nothing
         // made readers think `vxc prog.vx -o out` produced an executable.
         if self.options.action == Action::RunJit {
@@ -824,6 +878,7 @@ impl CompilerDriver {
                 self.options.opt_level,
                 self.options.disable_llvm_optimizations,
                 self.options.thread_sanitizer(),
+                self.options.profile().as_ref(),
                 std::process::Stdio::inherit(),
                 None,
             )
@@ -838,6 +893,7 @@ impl CompilerDriver {
                 &self.program_path(main_file),
                 self.options.opt_level,
                 self.options.disable_llvm_optimizations,
+                self.options.profile().as_ref(),
                 None,
             );
         }
@@ -2093,6 +2149,7 @@ impl CompilerDriver {
                     self.options.opt_level,
                     self.options.disable_llvm_optimizations,
                     self.options.thread_sanitizer(),
+                    self.options.profile().as_ref(),
                     std::process::Stdio::inherit(),
                     target.as_ref(),
                 )
@@ -2151,12 +2208,22 @@ impl CompilerDriver {
                     Some(self.options.opt_level.max(2)),
                     self.options.disable_llvm_optimizations,
                     false,
+                    self.options.profile().as_ref(),
                     true,
                     target.as_ref(),
                 )?;
                 std::fs::copy(&obj, &output_path)
                     .map_err(|e| format!("could not write '{}': {e}", output_path.display()))?;
                 crate::jit::set_macos_minimum_version(output_path.to_str().unwrap())?;
+                if self.options.profile() == Some(crate::jit::Profile::Generate) {
+                    let args = crate::jit::profile_runtime_link_args(&output_path)?;
+                    eprintln!(
+                        "note: '{}' has the counters of --profile-generate. Link the program with \
+                         `clang -fprofile-generate`, or add `{}` to the link.",
+                        output_path.display(),
+                        args.join(" ")
+                    );
+                }
             }
             Action::EmitExe => {
                 let target = self.declared_build_target(host_decl)?;
@@ -2166,6 +2233,7 @@ impl CompilerDriver {
                     &self.program_path(main_file),
                     self.options.opt_level,
                     self.options.disable_llvm_optimizations,
+                    self.options.profile().as_ref(),
                     target.as_ref(),
                 )?;
             }

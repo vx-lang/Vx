@@ -729,6 +729,7 @@ pub fn execute_mlir(
         opt_level,
         disable_llvm_optimizations,
         false,
+        None,
         Stdio::null(),
         None,
     )?;
@@ -755,6 +756,116 @@ fn mark_for_thread_sanitizer(llvmir: &[u8]) -> Vec<u8> {
         out.push('\n');
     }
     out.into_bytes()
+}
+
+/// Profile-guided optimization. `Generate` builds the program with counters. The program writes
+/// them to `default_<n>.profraw` when it ends, and `LLVM_PROFILE_FILE` gives another name.
+/// `llvm-profdata merge` makes one `.profdata` file of them, and `Use` optimizes with that file.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Profile {
+    Generate,
+    Use(std::path::PathBuf),
+}
+
+impl Profile {
+    /// The arguments of `opt` for this profile.
+    fn opt_args(&self) -> Vec<String> {
+        match self {
+            // `%m` is a number for the program, as in the name that clang uses. So two programs
+            // do not write their counters to one file.
+            Profile::Generate => vec![
+                "--pgo-kind=pgo-instr-gen-pipeline".to_string(),
+                "--profile-file=default_%m.profraw".to_string(),
+            ],
+            Profile::Use(file) => vec![
+                "--pgo-kind=pgo-instr-use-pipeline".to_string(),
+                format!("--profile-file={}", file.display()),
+            ],
+        }
+    }
+}
+
+/// The command that makes the file of `--profile-use` from the files of a program that
+/// `--profile-generate` built.
+pub fn merge_command(profdata: &std::path::Path) -> String {
+    format!(
+        "llvm-profdata merge -o {} default_*.profraw",
+        profdata.display()
+    )
+}
+
+/// Runs `opt`. With a profile to use, a failure names `llvm-profdata`, and a warning about a
+/// profile of older code goes to standard error.
+fn run_opt(opt_cmd: Command, profile: Option<&Profile>) -> Result<(), String> {
+    let Some(Profile::Use(file)) = profile else {
+        run_cmd(opt_cmd, "opt")?;
+        return Ok(());
+    };
+    let out = run_cmd(opt_cmd, "opt").map_err(|e| {
+        format!(
+            "{e}--profile-use needs a profile that `llvm-profdata merge` made, such as \
+             `{}`.",
+            merge_command(file)
+        )
+    })?;
+    // LLVM names a temporary file in each line about a function that changed. So vxc lists only
+    // the names of those functions, and passes each other line on.
+    let mut changed = Vec::new();
+    for line in String::from_utf8_lossy(&out.stderr).lines() {
+        match line.split_once("(hash mismatch) ") {
+            Some((_, rest)) => changed.push(rest.split(' ').next().unwrap_or(rest).to_string()),
+            None => eprintln!("{line}"),
+        }
+    }
+    let profile = file.display();
+    match changed.len() {
+        0 => {}
+        1 => eprintln!(
+            "warning: a function changed after the profile '{profile}' was made, so it gets no \
+             counts. A new profile gives it counts. The function: {}",
+            changed[0]
+        ),
+        n => eprintln!(
+            "warning: {n} functions changed after the profile '{profile}' was made, so they get \
+             no counts. A new profile gives them counts. The functions: {}",
+            changed.join(", ")
+        ),
+    }
+    Ok(())
+}
+
+/// What a link must add to an object that `--profile-generate` built, from what clang adds for
+/// `-fprofile-generate`: LLVM's profile runtime, and the symbol that makes the linker keep it.
+pub fn profile_runtime_link_args(obj: &std::path::Path) -> Result<Vec<String>, String> {
+    let clang_path = std::env::var("CLANG_PATH").unwrap_or_else(|_| "clang".to_string());
+    let mut cmd = Command::new(&clang_path);
+    cmd.arg("-fprofile-generate")
+        .arg("-###")
+        .arg(obj)
+        .args(["-o", "/dev/null"]);
+    let out = run_cmd(cmd, "clang")?;
+    // `-###` prints each command with its words in double quotes.
+    let text = String::from_utf8_lossy(&out.stderr);
+    let words: Vec<&str> = text.split('"').skip(1).step_by(2).collect();
+    let mut args = Vec::new();
+    for (i, word) in words.iter().enumerate() {
+        if word.contains("clang_rt.profile") {
+            args.push(word.to_string());
+        } else if word.contains("__llvm_profile_runtime") {
+            let symbol = match word.strip_prefix("-u") {
+                Some(rest) if !rest.is_empty() => rest,
+                _ if i > 0 && words[i - 1] == "-u" => word,
+                _ => continue,
+            };
+            args.push(format!("-Wl,-u,{symbol}"));
+        }
+    }
+    if args.is_empty() {
+        return Err(format!(
+            "clang names no profile runtime for -fprofile-generate:\n{text}"
+        ));
+    }
+    Ok(args)
 }
 
 /// Compile MLIR text to a native object file in `temp_dir`, the way `run-jit` builds a program:
@@ -807,6 +918,7 @@ pub fn compile_mlir_to_object_with_codegen_level(
         codegen_level,
         disable_llvm_optimizations,
         thread_sanitizer,
+        None,
         progress,
         target,
     )
@@ -823,6 +935,7 @@ pub(crate) fn compile_mlir_module_to_object_with_codegen_level<'c>(
     codegen_level: Option<u8>,
     disable_llvm_optimizations: bool,
     thread_sanitizer: bool,
+    profile: Option<&Profile>,
     progress: bool,
     target: Option<&crate::arch::TargetSpec>,
 ) -> Result<String, String> {
@@ -833,6 +946,7 @@ pub(crate) fn compile_mlir_module_to_object_with_codegen_level<'c>(
         codegen_level,
         disable_llvm_optimizations,
         thread_sanitizer,
+        profile,
         progress,
         target,
     )
@@ -846,6 +960,7 @@ fn compile_to_object(
     codegen_level: Option<u8>,
     disable_llvm_optimizations: bool,
     thread_sanitizer: bool,
+    profile: Option<&Profile>,
     progress: bool,
     target: Option<&crate::arch::TargetSpec>,
 ) -> Result<String, String> {
@@ -946,6 +1061,7 @@ fn compile_to_object(
         passes.push_str(",tsan-module,function(tsan)");
     }
     opt_args.push(format!("-passes={}", passes));
+    opt_args.extend(profile.map(Profile::opt_args).unwrap_or_default());
     opt_args.push("-S".to_string());
     opt_args.push(temp_ll.clone());
     opt_args.push("-o".to_string());
@@ -956,7 +1072,7 @@ fn compile_to_object(
     }
     let mut opt_cmd = Command::new(&opt_path);
     opt_cmd.args(&opt_args);
-    run_cmd(opt_cmd, "opt")?;
+    run_opt(opt_cmd, profile)?;
 
     let llc_level = match codegen_level {
         Some(level) if !disable_llvm_optimizations => level,
@@ -1006,6 +1122,7 @@ pub fn build_program(
     exe: &std::path::Path,
     opt_level: u8,
     disable_llvm_optimizations: bool,
+    profile: Option<&Profile>,
     target: Option<&TargetSpec>,
 ) -> Result<(), String> {
     build_program_from(
@@ -1013,6 +1130,7 @@ pub fn build_program(
         exe,
         opt_level,
         disable_llvm_optimizations,
+        profile,
         target,
     )
 }
@@ -1024,6 +1142,7 @@ pub(crate) fn build_program_from_module<'c>(
     exe: &std::path::Path,
     opt_level: u8,
     disable_llvm_optimizations: bool,
+    profile: Option<&Profile>,
     target: Option<&crate::arch::TargetSpec>,
 ) -> Result<(), String> {
     build_program_from(
@@ -1031,6 +1150,7 @@ pub(crate) fn build_program_from_module<'c>(
         exe,
         opt_level,
         disable_llvm_optimizations,
+        profile,
         target,
     )
 }
@@ -1040,6 +1160,7 @@ fn build_program_from(
     exe: &std::path::Path,
     opt_level: u8,
     disable_llvm_optimizations: bool,
+    profile: Option<&Profile>,
     target: Option<&crate::arch::TargetSpec>,
 ) -> Result<(), String> {
     let sysroot = sysroot_for_target(target)?;
@@ -1051,6 +1172,7 @@ fn build_program_from(
         None,
         disable_llvm_optimizations,
         false,
+        profile,
         false,
         target,
     )?;
@@ -1062,6 +1184,7 @@ fn build_program_from(
         exe,
         temp_dir.path(),
         false,
+        profile == Some(&Profile::Generate),
         false,
         target,
         sysroot.as_deref(),
@@ -1072,11 +1195,13 @@ fn build_program_from(
 /// Link the object file `obj` into the program `exe`, with the libraries that a Vx program
 /// needs. `scratch` holds files that only the link reads. With `progress`, it prints a `[JIT]`
 /// line first. Answers LLVM's library directory.
+#[allow(clippy::too_many_arguments)]
 fn link_program(
     obj: &str,
     exe: &str,
     scratch: &std::path::Path,
     thread_sanitizer: bool,
+    profile_generate: bool,
     progress: bool,
     target: Option<&TargetSpec>,
     sysroot: Option<&Path>,
@@ -1251,6 +1376,10 @@ fn link_program(
     if thread_sanitizer {
         clang_cmd.arg("-fsanitize=thread");
     }
+    // clang adds LLVM's profile runtime, which writes the counters when the program ends.
+    if profile_generate {
+        clang_cmd.arg("-fprofile-generate");
+    }
 
     run_cmd(clang_cmd, "clang")?;
 
@@ -1261,12 +1390,14 @@ fn link_program(
 ///
 /// `target` is the machine a host file declares. This function refuses foreign targets
 /// because `--run` links for the machine running vxc. `VX_RUN_WITH` wraps that native program.
+#[allow(clippy::too_many_arguments)]
 pub fn execute_mlir_streams(
     mlir_src: &str,
     program_args: Vec<std::ffi::OsString>,
     opt_level: u8,
     disable_llvm_optimizations: bool,
     thread_sanitizer: bool,
+    profile: Option<&Profile>,
     stdin: Stdio,
     target: Option<&TargetSpec>,
 ) -> Result<ProgramOutput, String> {
@@ -1276,6 +1407,7 @@ pub fn execute_mlir_streams(
         opt_level,
         disable_llvm_optimizations,
         thread_sanitizer,
+        profile,
         stdin,
         target,
     )
@@ -1290,6 +1422,7 @@ pub(crate) fn execute_mlir_module_streams<'c>(
     opt_level: u8,
     disable_llvm_optimizations: bool,
     thread_sanitizer: bool,
+    profile: Option<&Profile>,
     stdin: Stdio,
     target: Option<&crate::arch::TargetSpec>,
 ) -> Result<ProgramOutput, String> {
@@ -1299,17 +1432,20 @@ pub(crate) fn execute_mlir_module_streams<'c>(
         opt_level,
         disable_llvm_optimizations,
         thread_sanitizer,
+        profile,
         stdin,
         target,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_streams(
     input: MlirInput<'_, '_>,
     program_args: Vec<std::ffi::OsString>,
     opt_level: u8,
     disable_llvm_optimizations: bool,
     thread_sanitizer: bool,
+    profile: Option<&Profile>,
     stdin: Stdio,
     target: Option<&crate::arch::TargetSpec>,
 ) -> Result<ProgramOutput, String> {
@@ -1324,6 +1460,7 @@ fn execute_streams(
         None,
         disable_llvm_optimizations,
         thread_sanitizer,
+        profile,
         true,
         target,
     )?;
@@ -1338,6 +1475,7 @@ fn execute_streams(
         &temp_exe,
         temp_dir.path(),
         thread_sanitizer,
+        profile == Some(&Profile::Generate),
         true,
         None,
         None,
