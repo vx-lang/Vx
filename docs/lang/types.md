@@ -166,6 +166,27 @@ fn shapes(t : Tensor<f32, [2, 2]>) -> f32 {
 }
 ```
 
+### Broadcasting a tensor
+
+`t.broadcast(shape)` is a view of `t` with a larger shape, as in NumPy:
+
+- the extents line up from the right, and a missing leading extent counts as 1.
+- each extent of `t` is 1, which repeats, or the extent of the new shape.
+- a repeated axis has a stride of 0, so the view copies nothing. Like a reshape, it borrows `t`.
+
+The sizes of the new shape must be known while compiling. The checker checks each extent of `t`
+that it knows (E3047). The program checks an extent that it knows only when it runs, and stops
+if the extent does not fit.
+
+Vx does not broadcast on its own: an operator on two tensors of different shapes is an error.
+The program writes the broadcast:
+
+```rust
+fn add_to_each_row(m : Tensor<f32, [3, 4]>, row : Tensor<f32, [4]>) -> Tensor<f32, [3, 4]> {
+  return m + row.broadcast([3, 4]);
+}
+```
+
 ## 3. Hardware-Aware Typestates
 
 Vx models the non-deterministic nature of distributed, heterogeneous execution using typestates. Computations and tasks are typed based on their topological binding and availability.
@@ -503,11 +524,18 @@ and `-1.5 as u64` is 0. NaN gives 0. Rust gives the same values.
 A cast to `usize` does not saturate. NaN, or a value outside 0 to `i64::MAX`, stops the program
 with "cast to usize is out of range", as a cast of an integer does.
 
+### Casts of vectors and tensors
+
+`v as T` on a vector and `t as T` on a tensor convert each element as `as` converts one number, and
+keep the shape: `t as f32` on a `Tensor<i32, [4]>` is a `Tensor<f32, [4]>`. The cast names the new
+element type, not the vector or tensor type. A cast of each element to `usize` is refused (E3011),
+because nothing checks yet that each value fits. Cast to `u64` or `i64` instead.
+
 ### Arrays and Tensors
 
 - **Arrays**: A fixed-size array is a tensor of rank 1. Vx has no `[T; N]` type: write `Tensor<T, [N]>`. An array literal such as `[1, 2, 3]` is a `Tensor<i32, [3]>`.
-- **Tensors**: The built-in `Tensor<T, Shape>` type is a first-class construct that the compiler understands, for high-performance algebraic operations. A matrix is a tensor of rank 2.
-- **Vectors**: `<N x T>` is N lanes of a scalar type `T` (`<4 x f32>`): one value, lowered to `vector<NxT>`. Arithmetic between two `<N x T>` values is lane-wise. A vector is loaded and stored through a pointer to the vector type (`*mut <4 x f32>`). There is no implicit conversion between `<N x T>` and `T`: an `f32` is not a `<1 x f32>`, and a `*mut f32` dereferences to one `f32`.
+- **Tensors**: The built-in `Tensor<T, Shape>` type is a first-class construct that the compiler understands, for high-performance algebraic operations. A matrix is a tensor of rank 2. A `T` on either side of an operator on a tensor of any rank applies to each element: `m * 2.0` doubles each element, and `t += 1` adds 1 to each. A number with no written type takes the element type.
+- **Vectors**: `<N x T>` is N lanes of a scalar type `T` (`<4 x f32>`): one value, lowered to `vector<NxT>`. Arithmetic between two `<N x T>` values is lane-wise. A `T` on either side of an operator on a `<N x T>` applies to each lane: `v * 2.0` is `v * splat(2.0)`. A vector is loaded and stored through a pointer to the vector type (`*mut <4 x f32>`). There is no implicit conversion between `<N x T>` and `T`: an `f32` is not a `<1 x f32>`, and a `*mut f32` dereferences to one `f32`.
 
 ## 9. Linear (Affine) Types vs. Copyable Types
 
@@ -519,9 +547,9 @@ A tensor's shape is part of its type and is never optional: `Tensor<f32, []>` is
 `Tensor<f32, [2, 3]>` a fixed shape, `Tensor<f32, [?, ?]>` one whose extents are run-time values.
 Writing `Tensor<f32>` is a parse error.
 
-`a @ b` needs as many columns in `a` as rows in `b`. The compiler compares the extents that are
-numbers. The program compares a `?` extent when it runs. If the two differ, it stops with a message
-such as `the inner sizes of a matrix product differ: 64 and 2`.
+The compiler compares the extents that are numbers. The program compares the `?` extents when it
+runs. For example, `a @ b` needs as many columns in `a` as rows in `b`. If they differ, the program
+stops with `the inner sizes of a matrix product differ: 64 and 2`.
 
 `t.extent(i)` reads the run-time extent of axis `i` as an `i32`, for a literal `i` below the
 rank. `t.len()` is `t.extent(0)`: the extent of the outermost axis, so `for i in 0..t.len()`

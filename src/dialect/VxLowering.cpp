@@ -34,7 +34,6 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/UB/IR/UBOps.h"
 #include "mlir/Dialect/Utils/IndexingUtils.h"
-#include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinDialect.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -46,7 +45,6 @@
 #include "mlir/Interfaces/CallInterfaces.h"
 #include "mlir/Interfaces/DataLayoutInterfaces.h"
 #include "mlir/Interfaces/FunctionInterfaces.h"
-#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Pass/PassRegistry.h"
@@ -9885,33 +9883,19 @@ struct ConvertVxToStandardPass
         }
       }
     }
-    stripDivisionChecks(gpuModule);
-  }
 
-  // `vx-check-integer-division` runs before `convert-vx-to-standard` so pattern
-  // folding cannot turn `MIN % -1` into 0 before it is checked. GPU kernels and
-  // their device callees do not keep those checks, so drop the checks cloned
-  // into `gpuModule` along with the dead values that fed only them.
-  static void stripDivisionChecks(gpu::GPUModuleOp gpuModule) {
-    SmallVector<Operation *> worklist;
-    llvm::SmallPtrSet<Operation *, 16> queued;
+    // A kernel can call a host function that checks division. Remove only
+    // those checks and their unused comparisons and reductions from the copy.
+    IRRewriter rewriter(module.getContext());
+    bool removed = false;
     gpuModule.walk([&](cf::AssertOp op) {
-      if (op->hasAttr(divisionCheckAttr) && queued.insert(op).second)
-        worklist.push_back(op);
+      if (op->hasAttr(divisionCheckAttr)) {
+        rewriter.eraseOp(op);
+        removed = true;
+      }
     });
-    while (!worklist.empty()) {
-      Operation *op = worklist.pop_back_val();
-      SmallVector<Operation *, 4> defs;
-      for (Value operand : op->getOperands())
-        if (Operation *def = operand.getDefiningOp())
-          defs.push_back(def);
-      op->erase();
-      for (Operation *def : defs)
-        if (def->use_empty() && isOpTriviallyDead(def) &&
-            def->getParentOfType<gpu::GPUModuleOp>() == gpuModule &&
-            queued.insert(def).second)
-          worklist.push_back(def);
-    }
+    if (removed)
+      (void)runRegionDCE(rewriter, gpuModule->getRegions());
   }
 
   void runOnOperation() override {
@@ -15583,14 +15567,21 @@ struct ReorderableReductionsPass
 };
 
 // Integer division and remainder stop the program, as Rust does, when the
-// divisor is 0 or a signed `MIN / -1` overflows, on scalars and on 1-D fixed
-// vectors. LLVM leaves both undefined: x86 raises SIGFPE with no message, and
-// arm64 answers 0 or `MIN` and the program goes on with a wrong value. A
-// constant divisor that cannot fail is not checked, and neither is an operation
-// inside a `linalg` region or a GPU kernel. The pass runs before
-// `convert-vx-to-standard` so pattern folding cannot turn `MIN % -1` into 0
-// first, and marks each `cf.assert` with `vx.division_check` so
-// `materializeGpuKernels` drops those checks from the device copy.
+// divisor is 0 or a signed `MIN / -1` overflows. LLVM leaves both undefined:
+// x86 raises SIGFPE with no message, arm64 answers 0 or `MIN`, and with a
+// constant divisor LLVM can give any value.
+//
+// A scalar or a vector division gets a `cf.assert` before it. On a vector, the
+// failing condition of each lane is reduced to one bit. A division in the body
+// of a `linalg.generic` gets a loop of its own before the op. The loop reads
+// each element and reduces the failing conditions to one bit, and a
+// `cf.assert` follows it. So the body stays free of side effects, and MLIR can
+// still fuse and tile it. A named op such as `linalg.div` first becomes the
+// `linalg.generic` that does the same.
+//
+// A divisor that is a constant which cannot fail is not checked. Neither is a
+// division in a GPU module, nor a vector or tensor division in a device
+// spawn or the `vx.kernel` it becomes.
 struct CheckIntegerDivisionPass
     : public PassWrapper<CheckIntegerDivisionPass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(CheckIntegerDivisionPass)
@@ -15604,134 +15595,278 @@ struct CheckIntegerDivisionPass
   }
 
   void getDependentDialects(DialectRegistry &registry) const override {
-    registry.insert<cf::ControlFlowDialect, arith::ArithDialect,
+    registry.insert<affine::AffineDialect, arith::ArithDialect,
+                    cf::ControlFlowDialect, linalg::LinalgDialect,
+                    memref::MemRefDialect, scf::SCFDialect,
                     vector::VectorDialect>();
   }
 
-  struct DivisorFlags {
-    bool mayBeZero = true;
-    bool mayBeMinusOne = true;
+  // Whether `op` divides integers, or takes the remainder.
+  static bool isIntegerDivision(Operation *op) {
+    return isa<arith::DivSIOp, arith::RemSIOp, arith::DivUIOp, arith::RemUIOp,
+               arith::CeilDivSIOp, arith::CeilDivUIOp, arith::FloorDivSIOp>(
+               op) &&
+           isa<IntegerType>(getElementTypeOrSelf(op->getResult(0).getType()));
+  }
+
+  static StringRef zeroMessage(Operation *div) {
+    return isa<arith::RemSIOp, arith::RemUIOp>(div)
+               ? "attempt to calculate the remainder with a divisor of zero"
+               : "attempt to divide by zero";
+  }
+
+  static StringRef overflowMessage(Operation *div) {
+    return isa<arith::RemSIOp, arith::RemUIOp>(div)
+               ? "attempt to calculate the remainder with overflow"
+               : "attempt to divide with overflow";
+  }
+
+  // The checks that `div` needs. A constant divisor needs only the check that
+  // it can fail.
+  struct Checks {
+    bool zero = false;
+    bool overflow = false;
   };
 
-  static IntegerType checkedIntegerElement(Type ty) {
-    if (auto intTy = dyn_cast<IntegerType>(ty))
-      return intTy;
-    auto vecTy = dyn_cast<VectorType>(ty);
-    if (vecTy && !vecTy.isScalable() && vecTy.getRank() == 1)
-      return dyn_cast<IntegerType>(vecTy.getElementType());
-    return nullptr;
-  }
-
-  static DivisorFlags classifyDivisor(Value rhs) {
+  static Checks checksOf(Operation *div) {
+    Value rhs = div->getOperand(1);
+    // Before constant folding, `splat(3)` is still a broadcast of 3.
+    if (auto broadcast = rhs.getDefiningOp<vector::BroadcastOp>())
+      rhs = broadcast.getSource();
     APInt divisor;
-    if (matchPattern(rhs, m_ConstantInt(&divisor)))
-      return {divisor.isZero(), divisor.isAllOnes()};
-    Attribute attr;
-    if (matchPattern(rhs, m_Constant(&attr))) {
-      if (auto dense = dyn_cast<DenseIntElementsAttr>(attr)) {
-        if (dense.isSplat()) {
-          APInt v = dense.getSplatValue<APInt>();
-          return {v.isZero(), v.isAllOnes()};
-        }
-        DivisorFlags flags{false, false};
-        for (const APInt &v : dense.getValues<APInt>()) {
-          if (v.isZero())
-            flags.mayBeZero = true;
-          if (v.isAllOnes())
-            flags.mayBeMinusOne = true;
-        }
-        return flags;
-      }
-    }
-    if (auto bcast = rhs.getDefiningOp<vector::BroadcastOp>())
-      return classifyDivisor(bcast.getSource());
-    return {true, true};
+    bool constant = matchPattern(rhs, m_ConstantInt(&divisor));
+    bool isSigned = isa<arith::DivSIOp, arith::RemSIOp, arith::CeilDivSIOp,
+                        arith::FloorDivSIOp>(div);
+    unsigned width = getElementTypeOrSelf(rhs).getIntOrFloatBitWidth();
+    Checks checks;
+    checks.zero = !constant || divisor.isZero();
+    checks.overflow =
+        isSigned && width > 1 && (!constant || divisor.isAllOnes());
+    return checks;
   }
 
-  static Value makeConstant(OpBuilder &b, Location loc, Type ty,
-                            const APInt &val) {
-    if (auto vecTy = dyn_cast<VectorType>(ty)) {
-      return b.create<arith::ConstantOp>(
-          loc, DenseElementsAttr::get(vecTy, ArrayRef<APInt>{val}));
-    }
-    return b.create<arith::ConstantOp>(loc, b.getIntegerAttr(ty, val));
+  // `value` in each lane of `ty`, or `value` itself when `ty` is a scalar.
+  static Value splat(OpBuilder &b, Location loc, Type ty, const APInt &value) {
+    if (auto lanes = dyn_cast<VectorType>(ty))
+      return b.create<arith::ConstantOp>(loc, lanes,
+                                         DenseElementsAttr::get(lanes, value));
+    return b.create<arith::ConstantOp>(loc, b.getIntegerAttr(ty, value));
   }
 
-  static Value allTrue(OpBuilder &b, Location loc, Value cond) {
-    if (isa<VectorType>(cond.getType())) {
-      return b.create<vector::ReductionOp>(loc, vector::CombiningKind::AND,
-                                           cond);
-    }
-    return cond;
+  // Whether `rhs` is 0, for each lane of a vector.
+  static Value isZero(OpBuilder &b, Location loc, Value rhs) {
+    unsigned width = getElementTypeOrSelf(rhs).getIntOrFloatBitWidth();
+    Value zero = splat(b, loc, rhs.getType(), APInt::getZero(width));
+    return b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, rhs, zero);
   }
 
-  static Value noneTrue(OpBuilder &b, Location loc, Value bad) {
-    if (isa<VectorType>(bad.getType())) {
-      bad = b.create<vector::ReductionOp>(loc, vector::CombiningKind::OR, bad);
+  // Whether `lhs / rhs` is a signed `MIN / -1`, for each lane of a vector.
+  static Value overflows(OpBuilder &b, Location loc, Value lhs, Value rhs) {
+    Type ty = rhs.getType();
+    unsigned width = getElementTypeOrSelf(ty).getIntOrFloatBitWidth();
+    Value min = splat(b, loc, ty, APInt::getSignedMinValue(width));
+    // A -1 from ConstantIntOp has only 64 one bits. An i128 needs 128, or
+    // MIN / -1 misses the check.
+    Value minusOne = splat(b, loc, ty, APInt::getAllOnes(width));
+    Value isMin =
+        b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, lhs, min);
+    Value isMinusOne =
+        b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, rhs, minusOne);
+    return b.create<arith::AndIOp>(loc, isMin, isMinusOne);
+  }
+
+  // Stops the program with `message` when `failed` holds. `failed` is an i1,
+  // or a vector of them that fails when one lane does.
+  static void assertNot(OpBuilder &b, Location loc, Value failed,
+                        StringRef message) {
+    if (auto lanes = dyn_cast<VectorType>(failed.getType())) {
+      if (lanes.getRank() != 1)
+        failed = b.create<vector::ShapeCastOp>(
+            loc, VectorType::get({lanes.getNumElements()}, b.getI1Type()),
+            failed);
+      failed =
+          b.create<vector::ReductionOp>(loc, vector::CombiningKind::OR, failed);
     }
-    Value one = b.create<arith::ConstantIntOp>(loc, b.getI1Type(), 1);
-    return b.create<arith::XOrIOp>(loc, bad, one);
+    Value yes = b.create<arith::ConstantIntOp>(loc, b.getI1Type(), 1);
+    Value ok = b.create<arith::XOrIOp>(loc, failed, yes);
+    auto check = b.create<cf::AssertOp>(loc, ok, message);
+    check->setAttr(divisionCheckAttr, b.getUnitAttr());
+  }
+
+  // Checks `div`, a division of scalars or of vectors, just before it.
+  static void checkBefore(Operation *div) {
+    Checks checks = checksOf(div);
+    OpBuilder b(div);
+    Location loc = div->getLoc();
+    Value lhs = div->getOperand(0), rhs = div->getOperand(1);
+    if (checks.zero)
+      assertNot(b, loc, isZero(b, loc, rhs), zeroMessage(div));
+    if (checks.overflow)
+      assertNot(b, loc, overflows(b, loc, lhs, rhs), overflowMessage(div));
+  }
+
+  // Checks `div`, in the body of `generic`, for each element, in a loop nest
+  // of its own just before `generic`. The loop nest loads the operands of
+  // `generic` and repeats the part of the body that computes the operands of
+  // `div`.
+  static LogicalResult checkElements(linalg::GenericOp generic,
+                                     Operation *div) {
+    Checks checks = checksOf(div);
+    if (!checks.zero && !checks.overflow)
+      return success();
+    if (!generic.hasPureBufferSemantics())
+      return div->emitOpError("divides integers in a linalg.generic on "
+                              "tensors, and the division check reads buffers "
+                              "only");
+    Block &body = generic.getRegion().front();
+    // The ops of the body that compute the operands of `div`, in order.
+    llvm::SetVector<Operation *> slice;
+    SmallVector<Value> work(div->getOperands());
+    while (!work.empty()) {
+      Operation *def = work.pop_back_val().getDefiningOp();
+      if (!def || def->getBlock() != &body || !slice.insert(def))
+        continue;
+      if (!isMemoryEffectFree(def))
+        return div->emitOpError("has an operand from an op with side effects, "
+                                "and the division check cannot repeat it");
+      work.append(def->operand_begin(), def->operand_end());
+    }
+    SmallVector<Operation *> ordered = slice.takeVector();
+    llvm::sort(ordered, [](Operation *x, Operation *y) {
+      return x->isBeforeInBlock(y);
+    });
+    // The arguments of the body that those ops and `div` read.
+    llvm::SetVector<BlockArgument> read;
+    auto noteArguments = [&](Operation *op) {
+      for (Value v : op->getOperands())
+        if (auto arg = dyn_cast<BlockArgument>(v);
+            arg && arg.getOwner() == &body)
+          read.insert(arg);
+    };
+    for (Operation *op : ordered)
+      noteArguments(op);
+    noteArguments(div);
+
+    OpBuilder b(generic);
+    Location loc = div->getLoc();
+    SmallVector<Value> lower, upper, steps;
+    auto structured = cast<linalg::LinalgOp>(generic.getOperation());
+    for (Range range : structured.createLoopRanges(b, loc)) {
+      lower.push_back(getValueOrCreateConstantIndexOp(b, loc, range.offset));
+      upper.push_back(getValueOrCreateConstantIndexOp(b, loc, range.size));
+      steps.push_back(getValueOrCreateConstantIndexOp(b, loc, range.stride));
+    }
+    Value no = b.create<arith::ConstantIntOp>(loc, b.getI1Type(), 0);
+    SmallVector<Value> none(int(checks.zero) + int(checks.overflow), no);
+    scf::LoopNest nest = scf::buildLoopNest(
+        b, loc, lower, upper, steps, none,
+        [&](OpBuilder &nb, Location at, ValueRange ivs,
+            ValueRange found) -> scf::ValueVector {
+          IRMapping map;
+          for (BlockArgument arg : read) {
+            OpOperand *operand = generic.getMatchingOpOperand(arg);
+            Value source = operand->get();
+            if (!isa<MemRefType>(source.getType())) {
+              map.map(arg, source);
+              continue;
+            }
+            AffineMap indexing = generic.getMatchingIndexingMap(operand);
+            SmallVector<Value> indices;
+            for (unsigned r = 0; r < indexing.getNumResults(); ++r)
+              indices.push_back(nb.create<affine::AffineApplyOp>(
+                  at, indexing.getSubMap({r}), ivs));
+            map.map(arg, nb.create<memref::LoadOp>(at, source, indices));
+          }
+          for (Operation *op : ordered) {
+            if (auto index = dyn_cast<linalg::IndexOp>(op))
+              map.map(index.getResult(), ivs[index.getDim()]);
+            else
+              nb.clone(*op, map);
+          }
+          Value lhs = map.lookupOrDefault(div->getOperand(0));
+          Value rhs = map.lookupOrDefault(div->getOperand(1));
+          scf::ValueVector next;
+          if (checks.zero)
+            next.push_back(nb.create<arith::OrIOp>(at, found[next.size()],
+                                                   isZero(nb, at, rhs)));
+          if (checks.overflow)
+            next.push_back(nb.create<arith::OrIOp>(
+                at, found[next.size()], overflows(nb, at, lhs, rhs)));
+          return next;
+        });
+    b.setInsertionPoint(generic);
+    unsigned k = 0;
+    if (checks.zero)
+      assertNot(b, loc, nest.results[k++], zeroMessage(div));
+    if (checks.overflow)
+      assertNot(b, loc, nest.results[k++], overflowMessage(div));
+    return success();
+  }
+
+  // Before outlining, a device kernel is still a spawn. CPU spawns and
+  // tasks stay on the host and need the same checks as any other host code.
+  static bool inDeviceKernel(Operation *op) {
+    if (op->getParentOfType<vx::KernelOp>())
+      return true;
+    auto spawn = op->getParentOfType<vx::SpawnOp>();
+    return spawn && spawn.getTopology() != 0 && !isTasksBlock(spawn) &&
+           !isTask(spawn);
   }
 
   void runOnOperation() override {
-    SmallVector<Operation *> ops;
-    getOperation().walk([&](Operation *op) {
-      if (isa<arith::DivSIOp, arith::RemSIOp, arith::DivUIOp, arith::RemUIOp,
-              arith::CeilDivSIOp, arith::CeilDivUIOp, arith::FloorDivSIOp>(
-              op) &&
-          checkedIntegerElement(op->getResult(0).getType()) != nullptr &&
-          op->getParentOfType<gpu::GPUModuleOp>() == nullptr &&
-          op->getParentOp()->getDialect()->getNamespace() != "linalg")
-        ops.push_back(op);
+    // A named op, such as `linalg.div`, becomes the `linalg.generic` that does
+    // the same, so the check can read its body.
+    SmallVector<linalg::LinalgOp> named;
+    getOperation().walk([&](linalg::LinalgOp op) {
+      if (!isa<linalg::GenericOp>(op) &&
+          !op->getParentOfType<gpu::GPUModuleOp>() && !inDeviceKernel(op) &&
+          op->walk([](Operation *inner) {
+              return isIntegerDivision(inner) ? WalkResult::interrupt()
+                                              : WalkResult::advance();
+            }).wasInterrupted())
+        named.push_back(op);
     });
-    for (Operation *op : ops) {
-      Value lhs = op->getOperand(0), rhs = op->getOperand(1);
-      Type ty = rhs.getType();
-      IntegerType elemTy = checkedIntegerElement(ty);
-      unsigned width = elemTy.getWidth();
-      bool isSigned = isa<arith::DivSIOp, arith::RemSIOp, arith::CeilDivSIOp,
-                          arith::FloorDivSIOp>(op);
-      bool isRem = isa<arith::RemSIOp, arith::RemUIOp>(op);
-      DivisorFlags flags = classifyDivisor(rhs);
-      OpBuilder b(op);
-      Location loc = op->getLoc();
-      if (flags.mayBeZero) {
-        Value zero = makeConstant(b, loc, ty, APInt::getZero(width));
-        Value ne =
-            b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, rhs, zero);
-        Value ok = allTrue(b, loc, ne);
-        auto check = b.create<cf::AssertOp>(
-            loc, ok,
-            isRem ? "attempt to calculate the remainder with a divisor of zero"
-                  : "attempt to divide by zero");
-        check->setAttr(divisionCheckAttr, b.getUnitAttr());
-      }
-      if (isSigned && width > 1 && flags.mayBeMinusOne) {
-        // Build full-width APInts directly: ConstantIntOp truncates at 64 bits,
-        // so i128 and i256 MIN / -1 would miss the check.
-        Value min = makeConstant(b, loc, ty, APInt::getSignedMinValue(width));
-        Value minusOne = makeConstant(b, loc, ty, APInt::getAllOnes(width));
-        Value isMin =
-            b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, lhs, min);
-        Value isMinusOne = b.create<arith::CmpIOp>(
-            loc, arith::CmpIPredicate::eq, rhs, minusOne);
-        Value both = b.create<arith::AndIOp>(loc, isMin, isMinusOne);
-        Value ok = noneTrue(b, loc, both);
-        auto check = b.create<cf::AssertOp>(
-            loc, ok,
-            isRem ? "attempt to calculate the remainder with overflow"
-                  : "attempt to divide with overflow");
-        check->setAttr(divisionCheckAttr, b.getUnitAttr());
+    IRRewriter rewriter(&getContext());
+    for (linalg::LinalgOp op : named) {
+      rewriter.setInsertionPoint(op);
+      if (failed(linalg::generalizeNamedOp(rewriter, op))) {
+        op->emitOpError("could not become a linalg.generic to check its "
+                        "divisor");
+        return signalPassFailure();
       }
     }
+
+    SmallVector<Operation *> before;
+    SmallVector<std::pair<linalg::GenericOp, Operation *>> elements;
+    getOperation().walk([&](Operation *op) {
+      if (!isIntegerDivision(op) || op->getParentOfType<gpu::GPUModuleOp>())
+        return;
+      Type ty = op->getResult(0).getType();
+      Operation *parent = op->getParentOp();
+      bool inKernel = inDeviceKernel(op);
+      if (parent->getDialect()->getNamespace() == "linalg") {
+        auto generic = dyn_cast<linalg::GenericOp>(parent);
+        if (generic && !inKernel && isa<IntegerType>(ty))
+          elements.push_back({generic, op});
+        return;
+      }
+      auto lanes = dyn_cast<VectorType>(ty);
+      if (isa<IntegerType>(ty) || (lanes && !lanes.isScalable() && !inKernel))
+        before.push_back(op);
+    });
+    for (Operation *op : before)
+      checkBefore(op);
+    for (auto [generic, div] : elements)
+      if (failed(checkElements(generic, div)))
+        return signalPassFailure();
   }
 };
 
-// A `linalg.matmul` takes the size of each of its loops from one matrix, and
-// uses it to index the others. So `a @ b` and `matmul_into` with sizes that do
-// not match read or wrote past the end of a matrix. The type checker and the
-// MLIR verifier compare the sizes that are numbers. This pass compares the
-// others, the `?` sizes, before the op, and a difference stops the program.
+// A `linalg` op takes the size of each of its loops from one operand, and uses
+// it to index the others. So two tensors with different sizes made safe code
+// such as `a @ b` read or write past the end of one of them. The type checker
+// and the MLIR verifier compare the sizes that are numbers. This pass compares
+// the others, the `?` sizes, before the op, and a difference stops the program.
 //
 // The pass runs after a placed region became a `vx.kernel`, so the kernel keeps
 // its "matmul" label. The device libraries refuse a product with sizes that
@@ -15746,7 +15881,7 @@ struct CheckTensorSizesPass
   }
 
   llvm::StringRef getDescription() const override {
-    return "Traps when the sizes of a matrix product do not match";
+    return "Traps when the tensors of a linalg op have different sizes";
   }
 
   void getDependentDialects(DialectRegistry &registry) const override {
@@ -15787,10 +15922,11 @@ struct CheckTensorSizesPass
         b.createOrFold<memref::DimOp>(loc, second.operand->get(), second.dim);
     if (sameValue(x, y))
       return;
-    const char *message =
-        op.isDpsInput(first.operand) && op.isDpsInput(second.operand)
-            ? "the inner sizes of a matrix product differ"
-            : "the sizes of two tensors differ";
+    const char *message = isa<linalg::MatmulOp>(op) &&
+                                  op.isDpsInput(first.operand) &&
+                                  op.isDpsInput(second.operand)
+                              ? "the inner sizes of a matrix product differ"
+                              : "the sizes of two tensors differ";
     if (op->getParentOfType<vx::KernelOp>()) {
       Value ok = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, x, y);
       b.create<cf::AssertOp>(loc, ok, message);
@@ -15802,7 +15938,7 @@ struct CheckTensorSizesPass
   void runOnOperation() override {
     SmallVector<linalg::LinalgOp> ops;
     getOperation().walk([&](linalg::LinalgOp op) {
-      if (isa<linalg::MatmulOp>(op) && op.hasPureBufferSemantics() &&
+      if (op.hasPureBufferSemantics() &&
           op->getParentOfType<gpu::GPUModuleOp>() == nullptr)
         ops.push_back(op);
     });
@@ -16001,13 +16137,6 @@ struct CheckTensorAllocsPass
     b.create<cf::AssertOp>(loc, f, message);
   }
 
-  static bool isInsideMetalSpawn(Operation *op) {
-    for (Operation *p = op->getParentOp(); p; p = p->getParentOp())
-      if (isa<vx::SpawnOp>(p) && pipelineOfKernel(p) == DevicePipeline::Metal)
-        return true;
-    return false;
-  }
-
   static std::optional<Dim> checkDynamicExtent(OpBuilder &b, Location loc,
                                                Value d, Value &zero64Val) {
     Type i64Ty = b.getI64Type();
@@ -16031,6 +16160,7 @@ struct CheckTensorAllocsPass
       return checkUnsignedConstant(c);
     };
 
+    Value v64;
     if (auto castUI = d.getDefiningOp<arith::IndexCastUIOp>()) {
       Value in = castUI.getIn();
       APInt c;
@@ -16044,32 +16174,42 @@ struct CheckTensorAllocsPass
                                              maxVal);
           b.create<cf::AssertOp>(loc, ok, kOverflowMessage);
         }
-        return Dim{std::nullopt, b.create<arith::IndexCastOp>(loc, i64Ty, d)};
+        v64 = in;
+        if (inTy.getWidth() < 64)
+          v64 = b.create<arith::ExtUIOp>(loc, i64Ty, in);
+        else if (inTy.getWidth() > 64)
+          v64 = b.create<arith::TruncIOp>(loc, i64Ty, in);
+        return Dim{std::nullopt, v64};
       }
     } else if (auto castSI = d.getDefiningOp<arith::IndexCastOp>()) {
       Value in = castSI.getIn();
       APInt c;
       if (matchPattern(in, m_ConstantInt(&c)))
         return checkSignedConstant(c);
-      if (auto inTy = dyn_cast<IntegerType>(in.getType());
-          inTy && inTy.getWidth() > 64) {
-        Value zero = b.create<arith::ConstantOp>(
-            loc, b.getIntegerAttr(inTy, APInt(inTy.getWidth(), 0)));
-        Value nonNeg =
-            b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sge, in, zero);
-        b.create<cf::AssertOp>(loc, nonNeg, kNegativeMessage);
-        Value maxVal = b.create<arith::ConstantOp>(
-            loc, b.getIntegerAttr(inTy, APInt(inTy.getWidth(), kMaxBytes)));
-        Value fits =
-            b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sle, in, maxVal);
-        b.create<cf::AssertOp>(loc, fits, kOverflowMessage);
-        return Dim{std::nullopt, b.create<arith::IndexCastOp>(loc, i64Ty, d)};
+      if (auto inTy = dyn_cast<IntegerType>(in.getType())) {
+        if (inTy.getWidth() > 64) {
+          Value zero = b.create<arith::ConstantOp>(
+              loc, b.getIntegerAttr(inTy, APInt(inTy.getWidth(), 0)));
+          Value nonNeg =
+              b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sge, in, zero);
+          b.create<cf::AssertOp>(loc, nonNeg, kNegativeMessage);
+          Value maxVal = b.create<arith::ConstantOp>(
+              loc, b.getIntegerAttr(inTy, APInt(inTy.getWidth(), kMaxBytes)));
+          Value fits = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sle,
+                                               in, maxVal);
+          b.create<cf::AssertOp>(loc, fits, kOverflowMessage);
+          return Dim{std::nullopt, b.create<arith::TruncIOp>(loc, i64Ty, in)};
+        }
+        v64 = inTy.getWidth() < 64
+                  ? b.create<arith::ExtSIOp>(loc, i64Ty, in).getResult()
+                  : in;
       }
     } else if (std::optional<int64_t> c = getConstantIntValue(d)) {
       return checkSignedConstant(APInt(64, static_cast<uint64_t>(*c)));
     }
 
-    Value v64 = b.create<arith::IndexCastOp>(loc, i64Ty, d);
+    if (!v64)
+      v64 = b.create<arith::IndexCastOp>(loc, i64Ty, d);
     Value nonNeg =
         b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sge, v64, zero64());
     b.create<cf::AssertOp>(loc, nonNeg, kNegativeMessage);
@@ -16214,8 +16354,7 @@ struct CheckTensorAllocsPass
     SmallVector<Operation *> ops;
     getOperation().walk([&](Operation *op) {
       if (isa<memref::AllocOp, vx::AllocOp>(op) &&
-          op->getParentOp()->getDialect()->getNamespace() != "linalg" &&
-          !isInsideMetalSpawn(op))
+          op->getParentOp()->getDialect()->getNamespace() != "linalg")
         ops.push_back(op);
     });
     for (Operation *op : ops)
@@ -16628,7 +16767,12 @@ struct LowerHostAssertsPass
         asserts.push_back(op);
     });
     SmallVector<vx::CheckSameSizeOp> sizeChecks;
-    module.walk([&](vx::CheckSameSizeOp op) { sizeChecks.push_back(op); });
+    module.walk([&](vx::CheckSameSizeOp op) {
+      // This pass lowers a size check only on the host.
+      assert(!op->getParentOfType<gpu::GPUModuleOp>() &&
+             "a size check is in a gpu.module");
+      sizeChecks.push_back(op);
+    });
     if (asserts.empty() && sizeChecks.empty()) {
       markAllAnalysesPreserved();
       return;

@@ -59,6 +59,29 @@ fn load_rank_zero<'c>(
     Ok((block.append_operation(load).result(0)?.into(), elem))
 }
 
+/// `value` in a new rank-0 tensor: the buffer of one value that `let t : Tensor<T, []> = value`
+/// makes.
+fn in_rank_zero_tensor<'c>(
+    gen: &MeliorGenerator<'c>,
+    block: &melior::ir::BlockRef<'c, 'c>,
+    value: Value<'c, 'c>,
+) -> Result<(Value<'c, 'c>, Type<'c>), LowerError> {
+    let buffer_ty = crate::codegen::generator::cell_of(value.r#type());
+    let alloc = OperationBuilder::new("memref.alloc", gen.loc())
+        .add_attributes(&[(
+            Identifier::new(gen.context, "operandSegmentSizes"),
+            DenseI32ArrayAttribute::new(gen.context, &[0, 0]).into(),
+        )])
+        .add_results(&[buffer_ty])
+        .build()?;
+    let buffer: Value = block.append_operation(alloc).result(0)?.into();
+    let store = OperationBuilder::new("memref.store", gen.loc())
+        .add_operands(&[value, buffer])
+        .build()?;
+    block.append_operation(store);
+    Ok((buffer, buffer_ty))
+}
+
 /// A `Tensor<T, []>` local: its `memref<T>` is the tensor, not a cell holding a scalar.
 fn is_rank_zero_tensor(gen: &MeliorGenerator<'_>, name: &crate::symbol::Symbol) -> bool {
     matches!(gen.ast_env.get(name), Some(syntax::Type::Tensor(_, dims, _)) if dims.is_empty())
@@ -614,6 +637,12 @@ impl<'c> LowerToMelior<'c> for BorrowExpr {
                 .build()?,
         );
         let ptr = alloca_op.result(0)?.into();
+        // In a statement of a drop, the slot lives only for the statement.
+        if !gen.statement_slots.is_empty() {
+            gen.emit_lifetime_marker("llvm.intr.lifetime.start", ptr, block)?;
+            let slots = gen.statement_slots.last_mut().expect("checked above");
+            slots.push(ptr);
+        }
 
         block.append_operation(
             OperationBuilder::new("llvm.store", gen.loc())
@@ -1186,6 +1215,11 @@ impl<'c> LowerToMelior<'c> for BinaryOpExpr {
         // Claim the return slot before lowering the operands, so a nested operator inside them
         // does not take it and build its intermediate in the caller's buffer.
         let nrvo_slot = gen.nrvo_slot.take();
+        // `h as f32` on a half tensor: the operation reads `h` and converts each element in its
+        // loop, so the cast makes no copy of `h`.
+        let (lhs, lhs_widened) = syntax::expr::binary_operand(lhs, op);
+        let (rhs, rhs_widened) = syntax::expr::binary_operand(rhs, op);
+        let widened = lhs_widened || rhs_widened;
         let (mut lhs_val, mut lhs_ty, block) = gen.generate_expr(lhs, block)?;
         let prev_expected = gen.expected_type;
         gen.expected_type = Some(lhs_ty);
@@ -1196,6 +1230,21 @@ impl<'c> LowerToMelior<'c> for BinaryOpExpr {
         // load the descriptor out of the slot.
         lhs_val = load_tensor_slot(gen, &block, lhs_val, &mut lhs_ty)?;
         rhs_val = load_tensor_slot(gen, &block, rhs_val, &mut rhs_ty)?;
+        // `%`, the bitwise operators and the shifts have no `linalg` form. A rank-0 tensor takes
+        // them as the one value it holds, and the result goes in a new rank-0 tensor.
+        let rank_zero_result = matches!(
+            op,
+            BinaryOp::Rem
+                | BinaryOp::BitAnd
+                | BinaryOp::BitOr
+                | BinaryOp::BitXor
+                | BinaryOp::Shl
+                | BinaryOp::Shr
+        ) && one_value_memref_element(lhs_ty).is_some();
+        if rank_zero_result {
+            (lhs_val, lhs_ty) = load_rank_zero(gen, &block, lhs_val, lhs_ty)?;
+            (rhs_val, rhs_ty) = load_rank_zero(gen, &block, rhs_val, rhs_ty)?;
+        }
 
         // Slice elementwise (S3): if either operand is a rank-1 f32 slice/vector, lower to
         // `vector.load`/`vector.broadcast` + `arith.{mulf,addf,subf,divf}` -> `vector<Dxf32>`
@@ -1204,14 +1253,22 @@ impl<'c> LowerToMelior<'c> for BinaryOpExpr {
             op,
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div
         ) {
-            let is_slice = is_slice_operand(lhs_ty) || is_slice_operand(rhs_ty);
+            // A vector load needs a stride of 1 in the last axis, which a broadcast view may not
+            // have. Such a view takes the loop below.
+            let loads = |t: Type<'c>| {
+                !is_any_memref(t) || crate::codegen::generator::last_stride(t) == Some(1)
+            };
+            let is_slice = (is_slice_operand(lhs_ty) || is_slice_operand(rhs_ty))
+                && loads(lhs_ty)
+                && loads(rhs_ty);
             if let Some(d) = is_slice
                 .then(|| slice_vec_len(lhs_ty).or_else(|| slice_vec_len(rhs_ty)))
                 .flatten()
             {
-                // Two operands of one element type compute in it. Two types compute in f32.
+                // Two operands of one element type compute in it. An operand read for `h as f32`
+                // computes in f32.
                 let (le, re) = (slice_operand_elem(lhs_ty), slice_operand_elem(rhs_ty));
-                let elem = if le == re {
+                let elem = if le == re && !widened {
                     le
                 } else {
                     Type::float32(gen.context)
@@ -1243,11 +1300,8 @@ impl<'c> LowerToMelior<'c> for BinaryOpExpr {
             }
         }
 
-        // A tensor and a scalar, or two tensors of different float types.
-        if matches!(
-            op,
-            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div
-        ) {
+        // A tensor and a scalar, or a tensor read for `h as f32`.
+        if *op != BinaryOp::MatMul {
             let float = |t: Type<'c>| float_bits(t).is_some();
             let number = |t: Type<'c>| {
                 float(t)
@@ -1260,11 +1314,11 @@ impl<'c> LowerToMelior<'c> for BinaryOpExpr {
                 (Some(a), Some(b)) => a != b && float(a) && float(b),
                 (None, None) => false,
             };
-            if mixed {
+            if mixed || widened {
                 return lower_mixed_tensor_operation(
                     gen,
                     block,
-                    op,
+                    (op, operand_ty.as_ref(), widened),
                     (lhs_val, lhs_ty),
                     (rhs_val, rhs_ty),
                 );
@@ -1528,20 +1582,34 @@ impl<'c> LowerToMelior<'c> for BinaryOpExpr {
                 BinaryOp::Mul => "linalg.mul",
                 BinaryOp::MatMul => panic!("MatMul must have been handled by is_matmul branch"),
                 BinaryOp::Div => "linalg.div",
-                // The checker refuses a tensor operand to `%` (E3030): there is no named
-                // `linalg` remainder to lower it to.
+                // No named `linalg` op: a loop that does the operation on each element.
                 BinaryOp::Rem
                 | BinaryOp::BitAnd
                 | BinaryOp::BitOr
                 | BinaryOp::BitXor
                 | BinaryOp::Shl
                 | BinaryOp::Shr => {
-                    panic!("this operator on tensors must have been refused by the checker")
+                    let elem = operand_ty
+                        .as_ref()
+                        .expect("the checker records the element type of a tensor operand");
+                    let body = element_operation(gen, op, elem, el_ty)?;
+                    each_element(
+                        gen,
+                        block,
+                        &[lhs_val, rhs_val],
+                        out_val,
+                        lhs_dims.len(),
+                        body,
+                    )?;
+                    return Ok((out_val, out_ty, block));
                 }
             };
 
             let is_float = is_float_arith(el_ty);
-            let arith_op_name = op.get_op_name(is_float, false);
+            // The checker recorded the element type, because an MLIR integer has no sign.
+            let unsigned_elements =
+                matches!(operand_ty, Some(e) if !e.is_float() && !e.is_signed_int());
+            let arith_op_name = op.get_op_name(is_float, unsigned_elements);
 
             let region = Region::new();
             let block_inner = melior::ir::Block::new(&[
@@ -1583,6 +1651,16 @@ impl<'c> LowerToMelior<'c> for BinaryOpExpr {
             block_inner.append_operation(yield_op);
             region.append_block(block_inner);
 
+            if *operand_ty == Some(syntax::ElementType::USize) {
+                crate::codegen::lower::check_usize_elements(
+                    gen,
+                    &block,
+                    op,
+                    lhs_val,
+                    rhs_val,
+                    lhs_dims.len(),
+                )?;
+            }
             let linalg_op = OperationBuilder::new(op_name, gen.loc())
                 .add_operands(&[lhs_val, rhs_val, out_val])
                 .add_attributes(&[(
@@ -1625,11 +1703,14 @@ impl<'c> LowerToMelior<'c> for BinaryOpExpr {
                 .expect("the checker records the type of a shift");
             rhs_val = crate::codegen::lower::shift_amount_modulo_width(gen, &block, elem, rhs_val)?;
         }
-        // Lanes of `usize` have no range check yet, as in the flat code generator.
-        if *operand_ty == Some(syntax::ElementType::USize) && !final_ty.is_vector() {
+        if *operand_ty == Some(syntax::ElementType::USize) {
             if let Some(v) =
                 crate::codegen::lower::lower_usize_checked(gen, &block, op, lhs_val, rhs_val)?
             {
+                if rank_zero_result {
+                    let (tensor, tensor_ty) = in_rank_zero_tensor(gen, &block, v)?;
+                    return Ok((tensor, tensor_ty, block));
+                }
                 return Ok((v, final_ty, block));
             }
         }
@@ -1650,8 +1731,12 @@ impl<'c> LowerToMelior<'c> for BinaryOpExpr {
         };
 
         let bin_op = builder.build()?;
-        let bin_ref = block.append_operation(bin_op);
-        Ok((bin_ref.result(0)?.into(), ret_ty, block))
+        let result = block.append_operation(bin_op).result(0)?.into();
+        if rank_zero_result {
+            let (tensor, tensor_ty) = in_rank_zero_tensor(gen, &block, result)?;
+            return Ok((tensor, tensor_ty, block));
+        }
+        Ok((result, ret_ty, block))
     }
 }
 
@@ -1676,6 +1761,19 @@ impl<'c> LowerToMelior<'c> for RelationalOpExpr {
         let (rhs_val, rhs_ty, block) = gen.generate_expr(rhs, block)?;
         let (mut rhs_val, rhs_ty) = load_rank_zero(gen, &block, rhs_val, rhs_ty)?;
         gen.expected_type = prev_expected;
+        // Two tensors compare element by element, and give a tensor of `bool`. A borrowed
+        // tensor arrives as the slot that holds it.
+        let (mut l, mut r) = (lhs_ty, rhs_ty);
+        let (a, b) = (
+            load_tensor_slot(gen, &block, lhs_val, &mut l)?,
+            load_tensor_slot(gen, &block, rhs_val, &mut r)?,
+        );
+        if tensor_elem(l).is_some() && tensor_elem(r).is_some() {
+            let elem = operand_ty
+                .as_ref()
+                .expect("the checker records the element type of a tensor comparison");
+            return lower_tensor_compare(gen, block, op, elem, (a, l), b);
+        }
 
         let mut final_ty = lhs_ty;
 
@@ -1814,20 +1912,13 @@ impl<'c> LowerToMelior<'c> for syntax::UnaryOpExpr {
         let (val, ty, block) = gen.generate_expr(expr, block)?;
         match op {
             syntax::UnaryOp::Try => unreachable!("the checker turns `?` into a match"),
+            syntax::UnaryOp::Not if gen.is_memref(&ty) => lower_tensor_not(gen, block, val, ty),
             syntax::UnaryOp::Not => {
-                let true_val_op = OperationBuilder::new("arith.constant", gen.loc())
-                    .add_results(&[ty])
-                    .add_attributes(&[(
-                        Identifier::new(gen.context, "value"),
-                        // All ones at the operand's width: `true` for a `bool`, the bitwise
-                        // complement for an integer. `1` is all ones only at one bit.
-                        IntegerAttribute::new(ty, -1).into(),
-                    )])
-                    .build()?;
-                let true_val_ref = block.append_operation(true_val_op);
-
+                // All ones at the operand's width: `true` for a `bool`, the bitwise
+                // complement for an integer. `1` is all ones only at one bit.
+                let ones = crate::codegen::lower::int_constant(gen, &block, ty, -1)?;
                 let not_op = OperationBuilder::new("arith.xori", gen.loc())
-                    .add_operands(&[val, true_val_ref.result(0)?.into()])
+                    .add_operands(&[val, ones])
                     .add_results(&[ty])
                     .build()?;
 
@@ -1845,17 +1936,9 @@ impl<'c> LowerToMelior<'c> for syntax::UnaryOpExpr {
                     let neg_ref = block.append_operation(neg_op);
                     Ok((neg_ref.result(0)?.into(), ty, block))
                 } else {
-                    let zero_op = OperationBuilder::new("arith.constant", gen.loc())
-                        .add_results(&[ty])
-                        .add_attributes(&[(
-                            Identifier::new(gen.context, "value"),
-                            IntegerAttribute::new(ty, 0).into(),
-                        )])
-                        .build()?;
-                    let zero_ref = block.append_operation(zero_op);
-
+                    let zero = crate::codegen::lower::int_constant(gen, &block, ty, 0)?;
                     let neg_op = OperationBuilder::new("arith.subi", gen.loc())
-                        .add_operands(&[zero_ref.result(0)?.into(), val])
+                        .add_operands(&[zero, val])
                         .add_results(&[ty])
                         .build()?;
                     let neg_ref = block.append_operation(neg_op);
@@ -3147,7 +3230,7 @@ fn is_half(ty: Type<'_>) -> bool {
 /// A vector type. Melior has no wrapper for it, and this one gives it the methods of a shaped
 /// type: its rank, its dimensions and its element type.
 #[derive(Clone, Copy)]
-struct VectorType<'c>(Type<'c>);
+pub(super) struct VectorType<'c>(pub(super) Type<'c>);
 
 impl<'c> TypeLike<'c> for VectorType<'c> {
     fn to_raw(&self) -> mlir_sys::MlirType {
@@ -4155,6 +4238,10 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
                 return Ok((placed, tensor_ty, block));
             }
             return Ok((alloc_val, tensor_ty, block));
+        }
+
+        if tensor_method && name.as_ref() == "broadcast" && args.len() == 2 {
+            return lower_broadcast(gen, block, &args[0], &args[1]);
         }
 
         if tensor_method
@@ -6103,11 +6190,23 @@ impl<'c> LowerToMelior<'c> for syntax::expr::AsCastExpr {
         if let Some(dims) =
             tensor_dims.filter(|_| matches!(&self.target_ty, syntax::Type::Scalar(_)))
         {
-            let (val, val_ty, block) = gen.generate_expr(&self.expr, block)?;
+            let (val, mut val_ty, block) = gen.generate_expr(&self.expr, block)?;
+            // A borrowed tensor arrives as the slot that holds it.
+            let val = load_tensor_slot(gen, &block, val, &mut val_ty)?;
             // A tensor in memory: a new tensor of each element cast.
             if val_ty.is_mem_ref() {
                 let target = gen.lower_type(&self.target_ty)?;
-                return lower_tensor_cast(gen, block, val, val_ty, target);
+                let elements = match (self.source_ty.as_ref(), &self.target_ty) {
+                    (Some(syntax::Type::Tensor(from, ..)), syntax::Type::Scalar(to)) => (from, to),
+                    (Some(syntax::Type::Borrow { inner, .. }), syntax::Type::Scalar(to)) => {
+                        match &**inner {
+                            syntax::Type::Tensor(from, ..) => (from, to),
+                            _ => unreachable!("tensor_dims found a tensor"),
+                        }
+                    }
+                    _ => unreachable!("tensor_dims found a tensor and a scalar target"),
+                };
+                return lower_tensor_cast(gen, block, val, val_ty, target, elements);
             }
             {
                 let d = dims[0]
@@ -6138,6 +6237,49 @@ impl<'c> LowerToMelior<'c> for syntax::expr::AsCastExpr {
             }
         }
         let (source_val, _source_ty, block) = gen.generate_expr(&self.expr, block)?;
+        // `v as f32` on a vector: each lane cast, as one number.
+        if let (Some(syntax::Type::Simd(from, lanes)), syntax::Type::Scalar(to)) =
+            (self.source_ty.as_ref(), &self.target_ty)
+        {
+            let lanes = *lanes;
+            let to_ty = gen.lower_type(&self.target_ty)?;
+            let from_ty = VectorType(_source_ty).element();
+            let vector_ty = Type::vector(&[lanes as u64], to_ty);
+            let position = |k: usize| {
+                Attribute::parse(gen.context, &format!("array<i64: {k}>"))
+                    .ok_or_else(|| LowerError::from("a lane position".to_string()))
+            };
+            let mut result: Option<Value> = None;
+            for k in 0..lanes {
+                let lane = OperationBuilder::new("vector.extract", gen.loc())
+                    .add_operands(&[source_val])
+                    .add_results(&[from_ty])
+                    .add_attributes(&[(
+                        Identifier::new(gen.context, "static_position"),
+                        position(k)?,
+                    )])
+                    .build()?;
+                let lane: Value = block.append_operation(lane).result(0)?.into();
+                let converted = convert_number(gen, &block, lane, (from, from_ty), (to, to_ty))?;
+                let next = match result {
+                    None => OperationBuilder::new("vector.broadcast", gen.loc())
+                        .add_operands(&[converted])
+                        .add_results(&[vector_ty])
+                        .build()?,
+                    Some(v) => OperationBuilder::new("vector.insert", gen.loc())
+                        .add_operands(&[converted, v])
+                        .add_results(&[vector_ty])
+                        .add_attributes(&[(
+                            Identifier::new(gen.context, "static_position"),
+                            position(k)?,
+                        )])
+                        .build()?,
+                };
+                result = Some(block.append_operation(next).result(0)?.into());
+            }
+            let result = result.expect("a vector has at least one lane");
+            return Ok((result, vector_ty, block));
+        }
         if let syntax::Type::Closure(_, _) = &self.target_ty {
             let closure_struct_name = match self.source_ty.as_ref() {
                 Some(syntax::Type::Struct(name, _)) => name.clone(),
@@ -6256,59 +6398,18 @@ impl<'c> LowerToMelior<'c> for syntax::expr::AsCastExpr {
             // `coerce_type` cannot tell: it sees only the printed MLIR type, which has no
             // sign. The cast does know, because it kept the type it started from.
             if let Some(syntax::Type::Scalar(source_elem)) = self.source_ty.as_ref() {
-                if source_elem.is_float()
-                    && target_elem.int_bits().is_some()
-                    && *target_elem != syntax::ElementType::Bool
-                {
-                    let converted = super::cast_float_to_integer(
-                        gen,
-                        &block,
-                        source_val,
-                        target_elem,
-                        target_ty_mlir,
-                    )?;
-                    return Ok((converted, target_ty_mlir, block));
-                }
-                if *target_elem == syntax::ElementType::USize {
+                // A float to `usize` checks its range in `cast_float_to_integer`.
+                if *target_elem == syntax::ElementType::USize && !source_elem.is_float() {
                     super::check_usize_cast(gen, &block, source_val, source_elem)?;
                 }
-                let widening = matches!(
-                    (source_elem.int_bits(), target_elem.int_bits()),
-                    (Some(from), Some(to)) if from < to
-                );
-                if widening && !source_elem.is_signed_int() {
-                    let ext = OperationBuilder::new("arith.extui", gen.loc())
-                        .add_operands(&[source_val])
-                        .add_results(&[target_ty_mlir])
-                        .build()?;
-                    let widened = block.append_operation(ext).result(0)?.into();
-                    return Ok((widened, target_ty_mlir, block));
-                }
-                // For the same reason, an unsigned number converts to and from a float with
-                // the unsigned ops: `3000000000u32 as f64` is not negative.
-                let unsigned_float_op = if source_elem.int_bits().is_some()
-                    && !source_elem.is_signed_int()
-                    && target_elem.is_float()
-                    && melior::ir::TypeLike::is_integer(&_source_ty)
-                {
-                    Some("arith.uitofp")
-                } else if source_elem.is_float()
-                    && target_elem.int_bits().is_some()
-                    && !target_elem.is_signed_int()
-                    && melior::ir::TypeLike::is_integer(&target_ty_mlir)
-                {
-                    Some("arith.fptoui")
-                } else {
-                    None
-                };
-                if let Some(op_name) = unsigned_float_op {
-                    let op = OperationBuilder::new(op_name, gen.loc())
-                        .add_operands(&[source_val])
-                        .add_results(&[target_ty_mlir])
-                        .build()?;
-                    let converted = block.append_operation(op).result(0)?.into();
-                    return Ok((converted, target_ty_mlir, block));
-                }
+                let converted = convert_number(
+                    gen,
+                    &block,
+                    source_val,
+                    (source_elem, _source_ty),
+                    (target_elem, target_ty_mlir),
+                )?;
+                return Ok((converted, target_ty_mlir, block));
             }
             let coerced_val = gen.coerce_type(&block, source_val, _source_ty, target_ty_mlir)?;
             return Ok((coerced_val, target_ty_mlir, block));
@@ -6354,6 +6455,149 @@ impl<'c> LowerToMelior<'c> for syntax::expr::AsCastExpr {
 enum Size<'c> {
     Known(i64),
     AtRunTime(Value<'c, 'c>),
+}
+
+/// `t.broadcast(shape)`: a view of `t` with the new sizes, as the flat code generator builds it.
+/// The source's own strides come from its descriptor, so a row works too. An axis that repeats
+/// gets a stride of 0, so the view copies nothing. The extents line up from the right. A
+/// run-time extent of the source must be 1 or the new extent, or the program stops.
+fn lower_broadcast<'c>(
+    gen: &mut MeliorGenerator<'c>,
+    block: melior::ir::BlockRef<'c, 'c>,
+    src: &Expr,
+    shape: &Expr,
+) -> Result<(Value<'c, 'c>, Type<'c>, melior::ir::BlockRef<'c, 'c>), LowerError> {
+    const EQ: i64 = 0;
+    const DYNAMIC: i64 = i64::MIN;
+    let (val, mut ty, block) = gen.generate_expr(src, block)?;
+    let val = load_tensor_slot(gen, &block, val, &mut ty)?;
+    let memref = MemRefType::try_from(ty)
+        .map_err(|_| LowerError::from(format!("a broadcast of {ty}, which is not a tensor")))?;
+    let new_sizes: Vec<i64> = match shape {
+        Expr::Array(arr) => arr
+            .elements
+            .iter()
+            .map(|e| match e {
+                Expr::Number(n) => n.value.parse::<i64>().ok(),
+                _ => None,
+            })
+            .collect::<Option<Vec<i64>>>(),
+        _ => None,
+    }
+    .ok_or_else(|| {
+        LowerError::from("a broadcast shape that is not a list of numbers".to_string())
+    })?;
+    let src_dims = crate::codegen::generator::memref_dims(ty);
+    let rank = src_dims.len();
+    let skipped = new_sizes
+        .len()
+        .checked_sub(rank)
+        .ok_or_else(|| LowerError::from("a broadcast that removes an axis".to_string()))?;
+    let index = Type::index(gen.context);
+    let base_ty: Type = MemRefType::new(memref.element(), &[], None, memref.memory_space()).into();
+    let mut result_types = vec![base_ty, index];
+    result_types.extend(std::iter::repeat_n(index, 2 * rank));
+    let meta = block.append_operation(
+        OperationBuilder::new("memref.extract_strided_metadata", gen.loc())
+            .add_operands(&[val])
+            .add_results(&result_types)
+            .build()?,
+    );
+    let base: Value = meta.result(0)?.into();
+    let offset: Value = meta.result(1)?.into();
+    let zero = index_const(gen, &block, 0)?;
+    let mut strides = Vec::new();
+    for (j, &new) in new_sizes.iter().enumerate() {
+        let Some(k) = j.checked_sub(skipped) else {
+            strides.push(zero);
+            continue;
+        };
+        let stride: Value = meta.result(2 + rank + k)?.into();
+        match src_dims[k] {
+            Some(1) if new != 1 => strides.push(zero),
+            Some(_) => strides.push(stride),
+            None => {
+                let size: Value = meta.result(2 + k)?.into();
+                let compare = |to: Value<'c, 'c>| -> Result<Value<'c, 'c>, LowerError> {
+                    let op = OperationBuilder::new("arith.cmpi", gen.loc())
+                        .add_operands(&[size, to])
+                        .add_results(&[gen.i1_ty])
+                        .add_attributes(&[(
+                            Identifier::new(gen.context, "predicate"),
+                            IntegerAttribute::new(gen.i64_ty, EQ).into(),
+                        )])
+                        .build()?;
+                    Ok(block.append_operation(op).result(0)?.into())
+                };
+                let one = compare(index_const(gen, &block, 1)?)?;
+                let fits = compare(index_const(gen, &block, new)?)?;
+                let ok = block.append_operation(
+                    OperationBuilder::new("arith.ori", gen.loc())
+                        .add_operands(&[one, fits])
+                        .add_results(&[gen.i1_ty])
+                        .build()?,
+                );
+                block.append_operation(
+                    OperationBuilder::new("cf.assert", gen.loc())
+                        .add_operands(&[ok.result(0)?.into()])
+                        .add_attributes(&[(
+                            Identifier::new(gen.context, "msg"),
+                            StringAttribute::new(
+                                gen.context,
+                                "broadcast: an extent of the tensor is neither 1 nor the extent \
+                                 of the new shape",
+                            )
+                            .into(),
+                        )])
+                        .build()?,
+                );
+                let select = block.append_operation(
+                    OperationBuilder::new("arith.select", gen.loc())
+                        .add_operands(&[one, zero, stride])
+                        .add_results(&[index])
+                        .build()?,
+                );
+                strides.push(select.result(0)?.into());
+            }
+        }
+    }
+    let dynamic_strides = vec![DYNAMIC; new_sizes.len()];
+    let layout = crate::codegen::generator::strided_layout(gen.context, DYNAMIC, &dynamic_strides);
+    let view_ty: Type = MemRefType::new(
+        memref.element(),
+        &new_sizes,
+        Some(layout),
+        memref.memory_space(),
+    )
+    .into();
+    let mut operands = vec![base, offset];
+    operands.extend(strides.iter().copied());
+    let view = block.append_operation(
+        OperationBuilder::new("memref.reinterpret_cast", gen.loc())
+            .add_operands(&operands)
+            .add_attributes(&[
+                (
+                    Identifier::new(gen.context, "operandSegmentSizes"),
+                    DenseI32ArrayAttribute::new(gen.context, &[1, 1, 0, strides.len() as i32])
+                        .into(),
+                ),
+                (
+                    Identifier::new(gen.context, "static_offsets"),
+                    DenseI64ArrayAttribute::new(gen.context, &[DYNAMIC]).into(),
+                ),
+                (
+                    Identifier::new(gen.context, "static_sizes"),
+                    DenseI64ArrayAttribute::new(gen.context, &new_sizes).into(),
+                ),
+                (
+                    Identifier::new(gen.context, "static_strides"),
+                    DenseI64ArrayAttribute::new(gen.context, &dynamic_strides).into(),
+                ),
+            ])
+            .add_results(&[view_ty])
+            .build()?,
+    );
+    Ok((view.result(0)?.into(), view_ty, block))
 }
 
 fn index_const<'c>(
@@ -6865,18 +7109,31 @@ fn alloc_like<'c>(
     Ok((out, out_ty, dims.len(), elem))
 }
 
-/// A `linalg.generic` that writes each element of `out` from the same element of `src`. `body`
-/// takes the two elements and ends with a `linalg.yield`.
+/// A `linalg.generic` that writes each element of `out` from the same element of each tensor
+/// in `srcs`. `body` takes those elements and the element of `out`, and ends with a
+/// `linalg.yield`.
 fn each_element<'c>(
     gen: &mut MeliorGenerator<'c>,
     block: melior::ir::BlockRef<'c, 'c>,
-    src: Value<'c, 'c>,
+    srcs: &[Value<'c, 'c>],
     out: Value<'c, 'c>,
     rank: usize,
     body: melior::ir::Block<'c>,
 ) -> Result<(), LowerError> {
     let region = Region::new();
     region.append_block(body);
+    each_element_of_region(gen, block, srcs, out, rank, region)
+}
+
+/// `each_element` with a region that holds the body already.
+fn each_element_of_region<'c>(
+    gen: &mut MeliorGenerator<'c>,
+    block: melior::ir::BlockRef<'c, 'c>,
+    srcs: &[Value<'c, 'c>],
+    out: Value<'c, 'c>,
+    rank: usize,
+    region: Region<'c>,
+) -> Result<(), LowerError> {
     let dims: Vec<String> = (0..rank).map(|k| format!("d{k}")).collect();
     let map = Attribute::parse(
         gen.context,
@@ -6885,16 +7142,18 @@ fn each_element<'c>(
     .ok_or_else(|| "an affine map that does not parse".to_string())?;
     let parallel = Attribute::parse(gen.context, "#linalg.iterator_type<parallel>")
         .ok_or_else(|| "an iterator type that does not parse".to_string())?;
+    let mut operands = srcs.to_vec();
+    operands.push(out);
     let generic = OperationBuilder::new("linalg.generic", gen.loc())
-        .add_operands(&[src, out])
+        .add_operands(&operands)
         .add_attributes(&[
             (
                 Identifier::new(gen.context, "operandSegmentSizes"),
-                DenseI32ArrayAttribute::new(gen.context, &[1, 1]).into(),
+                DenseI32ArrayAttribute::new(gen.context, &[srcs.len() as i32, 1]).into(),
             ),
             (
                 Identifier::new(gen.context, "indexing_maps"),
-                ArrayAttribute::new(gen.context, &[map, map]).into(),
+                ArrayAttribute::new(gen.context, &vec![map; operands.len()]).into(),
             ),
             (
                 Identifier::new(gen.context, "iterator_types"),
@@ -6938,58 +7197,33 @@ pub(super) fn is_float_arith(ty: Type<'_>) -> bool {
     }
 }
 
-/// `t + s` or `s * t` for a tensor `t` and a scalar `s`, or `a - b` for tensors of two float
-/// types. A `linalg.generic` reads the scalar for each element, and converts each operand to
-/// the element type of the result. One element type stays. Two compute in f32, as in the slice
-/// path of `BinaryOpExpr`.
+/// `t + s` or `s * t` for a tensor `t` and a scalar `s`, or `(h as f32) - b` for a half tensor
+/// `h`. A `linalg.generic` reads the scalar for each element, and converts each operand to the
+/// element type of the result. One element type stays. With `widened`, an operand is the half
+/// tensor of `h as f32`, and the result is f32, as in the slice path of `BinaryOpExpr`.
 fn lower_mixed_tensor_operation<'c>(
     gen: &mut MeliorGenerator<'c>,
     block: melior::ir::BlockRef<'c, 'c>,
-    op: &BinaryOp,
+    (op, elem, widened): (&BinaryOp, Option<&syntax::ElementType>, bool),
     (lhs, lhs_ty): (Value<'c, 'c>, Type<'c>),
     (rhs, rhs_ty): (Value<'c, 'c>, Type<'c>),
 ) -> Result<(Value<'c, 'c>, Type<'c>, melior::ir::BlockRef<'c, 'c>), LowerError> {
     let elem_of = |t: Type<'c>| tensor_elem(t).unwrap_or(t);
     let (le, re) = (elem_of(lhs_ty), elem_of(rhs_ty));
-    let out_elem = if le == re { le } else { gen.f32_ty };
+    let out_elem = if le == re && !widened { le } else { gen.f32_ty };
     let (shape, shape_ty) = if tensor_elem(lhs_ty).is_some() {
         (lhs, lhs_ty)
     } else {
         (rhs, rhs_ty)
     };
     let (out, out_ty, rank, _) = alloc_like(gen, block, shape, shape_ty, Some(out_elem))?;
-    let (o_el, f32_ty) = (out_elem, gen.f32_ty);
-    let body = melior::ir::Block::new(&[(le, gen.loc()), (re, gen.loc()), (o_el, gen.loc())]);
-    let convert = |op: &str, ty: Type<'c>, v: Value<'c, '_>| -> Result<Value<'c, '_>, LowerError> {
-        let op = OperationBuilder::new(op, gen.loc())
-            .add_operands(&[v])
-            .add_results(&[ty])
-            .build()?;
-        Ok(body.append_operation(op).result(0)?.into())
+    // One element type: the operation on one element, as for two numbers, with the sign that the
+    // checker recorded.
+    let body = match elem {
+        Some(elem) if le == re && !widened => element_operation(gen, op, elem, le)?,
+        // Floats need no sign, and the slice rule of the checker records none.
+        _ => two_float_types_operation(gen, op, (le, re), out_elem)?,
     };
-    let mut operands = Vec::new();
-    for (k, elem) in [(0, le), (1, re)] {
-        let x: Value = body.argument(k)?.into();
-        let x = match (float_bits(elem), float_bits(out_elem)) {
-            _ if elem == out_elem => x,
-            (Some(from), Some(to)) if from < to => convert("arith.extf", o_el, x)?,
-            (Some(from), Some(to)) if from > to => convert("arith.truncf", o_el, x)?,
-            (Some(_), Some(_)) => convert("arith.truncf", o_el, convert("arith.extf", f32_ty, x)?)?,
-            _ => return Err(format!("a tensor operation on {le} and {re}").into()),
-        };
-        operands.push(x);
-    }
-    let is_float = float_bits(out_elem).is_some();
-    let arith = OperationBuilder::new(op.get_op_name(is_float, false), gen.loc())
-        .add_operands(&operands)
-        .add_results(&[o_el])
-        .build()?;
-    let value: Value = body.append_operation(arith).result(0)?.into();
-    body.append_operation(
-        OperationBuilder::new("linalg.yield", gen.loc())
-            .add_operands(&[value])
-            .build()?,
-    );
     let region = Region::new();
     region.append_block(body);
     let dims: Vec<String> = (0..rank).map(|k| format!("d{k}")).collect();
@@ -7030,6 +7264,49 @@ fn lower_mixed_tensor_operation<'c>(
     Ok((out, out_ty, block))
 }
 
+/// The body of a loop on two operands of the float types `le` and `re`: each converts to `out`,
+/// the element type of the result, and then `op` combines them.
+fn two_float_types_operation<'c>(
+    gen: &mut MeliorGenerator<'c>,
+    op: &BinaryOp,
+    (le, re): (Type<'c>, Type<'c>),
+    out_elem: Type<'c>,
+) -> Result<melior::ir::Block<'c>, LowerError> {
+    let (o_el, f32_ty) = (out_elem, gen.f32_ty);
+    let body = melior::ir::Block::new(&[(le, gen.loc()), (re, gen.loc()), (o_el, gen.loc())]);
+    let convert = |op: &str, ty: Type<'c>, v: Value<'c, '_>| -> Result<Value<'c, '_>, LowerError> {
+        let op = OperationBuilder::new(op, gen.loc())
+            .add_operands(&[v])
+            .add_results(&[ty])
+            .build()?;
+        Ok(body.append_operation(op).result(0)?.into())
+    };
+    let mut operands = Vec::new();
+    for (k, elem) in [(0, le), (1, re)] {
+        let x: Value = body.argument(k)?.into();
+        let x = match (float_bits(elem), float_bits(out_elem)) {
+            _ if elem == out_elem => x,
+            (Some(from), Some(to)) if from < to => convert("arith.extf", o_el, x)?,
+            (Some(from), Some(to)) if from > to => convert("arith.truncf", o_el, x)?,
+            (Some(_), Some(_)) => convert("arith.truncf", o_el, convert("arith.extf", f32_ty, x)?)?,
+            _ => return Err(format!("a tensor operation on {le} and {re}").into()),
+        };
+        operands.push(x);
+    }
+    let is_float = float_bits(out_elem).is_some();
+    let arith = OperationBuilder::new(op.get_op_name(is_float, false), gen.loc())
+        .add_operands(&operands)
+        .add_results(&[o_el])
+        .build()?;
+    let value: Value = body.append_operation(arith).result(0)?.into();
+    body.append_operation(
+        OperationBuilder::new("linalg.yield", gen.loc())
+            .add_operands(&[value])
+            .build()?,
+    );
+    Ok(body)
+}
+
 /// `-t` on a tensor: a new tensor of each element negated, by a `linalg.generic`. A float uses
 /// `arith.negf`, which keeps the sign of zero right; an integer is `0 - x`.
 fn lower_tensor_negate<'c>(
@@ -7067,51 +7344,192 @@ fn lower_tensor_negate<'c>(
             .add_operands(&[negated])
             .build()?,
     );
-    each_element(gen, block, src, out, rank, body)?;
+    each_element(gen, block, &[src], out, rank, body)?;
     Ok((out, out_ty, block))
 }
 
-/// `t as f32` on a float tensor: a new tensor of each element cast, by a `linalg.generic`. Two
-/// float types of one width (`f16` and `bf16`) go through `f32`, which holds every value of both.
+/// `a < b` on two tensors of `elem`: a new tensor of `bool`, one for each pair of elements.
+fn lower_tensor_compare<'c>(
+    gen: &mut MeliorGenerator<'c>,
+    block: melior::ir::BlockRef<'c, 'c>,
+    op: &RelationalOp,
+    elem: &syntax::ElementType,
+    (lhs, lhs_ty): (Value<'c, 'c>, Type<'c>),
+    rhs: Value<'c, 'c>,
+) -> Result<(Value<'c, 'c>, Type<'c>, melior::ir::BlockRef<'c, 'c>), LowerError> {
+    let i1_ty = gen.i1_ty;
+    let (out, out_ty, rank, el_ty) = alloc_like(gen, block, lhs, lhs_ty, Some(i1_ty))?;
+    let body =
+        melior::ir::Block::new(&[(el_ty, gen.loc()), (el_ty, gen.loc()), (i1_ty, gen.loc())]);
+    let (x, y): (Value, Value) = (body.argument(0)?.into(), body.argument(1)?.into());
+    let unsigned = !elem.is_float() && !elem.is_signed_int();
+    let predicate = op
+        .get_predicate(elem.is_float(), unsigned)
+        .expect("every relational operator has a predicate");
+    let cmp = OperationBuilder::new(op.get_op_name(elem.is_float(), unsigned), gen.loc())
+        .add_operands(&[x, y])
+        .add_results(&[i1_ty])
+        .add_attributes(&[(
+            Identifier::new(gen.context, "predicate"),
+            IntegerAttribute::new(gen.i64_ty, predicate).into(),
+        )])
+        .build()?;
+    let result: Value = body.append_operation(cmp).result(0)?.into();
+    body.append_operation(
+        OperationBuilder::new("linalg.yield", gen.loc())
+            .add_operands(&[result])
+            .build()?,
+    );
+    each_element(gen, block, &[lhs, rhs], out, rank, body)?;
+    Ok((out, out_ty, block))
+}
+
+/// `!t` on a tensor of integers or bools: a new tensor of each element flipped.
+fn lower_tensor_not<'c>(
+    gen: &mut MeliorGenerator<'c>,
+    block: melior::ir::BlockRef<'c, 'c>,
+    src: Value<'c, 'c>,
+    src_ty: Type<'c>,
+) -> Result<(Value<'c, 'c>, Type<'c>, melior::ir::BlockRef<'c, 'c>), LowerError> {
+    let (out, out_ty, rank, el_ty) = alloc_like(gen, block, src, src_ty, None)?;
+    let body = melior::ir::Block::new(&[(el_ty, gen.loc()), (el_ty, gen.loc())]);
+    let x: Value = body.argument(0)?.into();
+    let ones = OperationBuilder::new("arith.constant", gen.loc())
+        .add_results(&[el_ty])
+        .add_attributes(&[(
+            Identifier::new(gen.context, "value"),
+            IntegerAttribute::new(el_ty, -1).into(),
+        )])
+        .build()?;
+    let ones: Value = body.append_operation(ones).result(0)?.into();
+    let op = OperationBuilder::new("arith.xori", gen.loc())
+        .add_operands(&[x, ones])
+        .add_results(&[el_ty])
+        .build()?;
+    let flipped: Value = body.append_operation(op).result(0)?.into();
+    body.append_operation(
+        OperationBuilder::new("linalg.yield", gen.loc())
+            .add_operands(&[flipped])
+            .build()?,
+    );
+    each_element(gen, block, &[src], out, rank, body)?;
+    Ok((out, out_ty, block))
+}
+
+/// The body of a loop that does `op` on one element of each of two tensors of `elem`, as for
+/// two numbers. A shift takes its count modulo the element width.
+fn element_operation<'c>(
+    gen: &MeliorGenerator<'c>,
+    op: &BinaryOp,
+    elem: &syntax::ElementType,
+    el_ty: Type<'c>,
+) -> Result<melior::ir::Block<'c>, LowerError> {
+    let body =
+        melior::ir::Block::new(&[(el_ty, gen.loc()), (el_ty, gen.loc()), (el_ty, gen.loc())]);
+    let a: Value = body.argument(0)?.into();
+    let mut b: Value = body.argument(1)?.into();
+    if matches!(op, BinaryOp::Shl | BinaryOp::Shr) {
+        let width = elem.int_bits().expect("a shift of integers");
+        let mask = OperationBuilder::new("arith.constant", gen.loc())
+            .add_results(&[el_ty])
+            .add_attributes(&[(
+                Identifier::new(gen.context, "value"),
+                IntegerAttribute::new(el_ty, i64::from(width - 1)).into(),
+            )])
+            .build()?;
+        let mask: Value = body.append_operation(mask).result(0)?.into();
+        let count = OperationBuilder::new("arith.andi", gen.loc())
+            .add_operands(&[b, mask])
+            .add_results(&[el_ty])
+            .build()?;
+        b = body.append_operation(count).result(0)?.into();
+    }
+    let unsigned = !elem.is_float() && !elem.is_signed_int();
+    let name = op.get_op_name(elem.is_float(), unsigned);
+    let result = OperationBuilder::new(name, gen.loc())
+        .add_operands(&[a, b])
+        .add_results(&[el_ty])
+        .build()?;
+    let result: Value = body.append_operation(result).result(0)?.into();
+    body.append_operation(
+        OperationBuilder::new("linalg.yield", gen.loc())
+            .add_operands(&[result])
+            .build()?,
+    );
+    Ok(body)
+}
+
+/// `t as T`: a new tensor of each element cast, as one number, by a `linalg.generic`.
 fn lower_tensor_cast<'c>(
     gen: &mut MeliorGenerator<'c>,
     block: melior::ir::BlockRef<'c, 'c>,
     src: Value<'c, 'c>,
     src_ty: Type<'c>,
     target: Type<'c>,
+    (from, to): (&syntax::ElementType, &syntax::ElementType),
 ) -> Result<(Value<'c, 'c>, Type<'c>, melior::ir::BlockRef<'c, 'c>), LowerError> {
     let (out, out_ty, rank, elem) = alloc_like(gen, block, src, src_ty, Some(target))?;
-    let (src_bits, dst_bits) = (
-        float_bits(elem).ok_or_else(|| format!("a cast of a tensor of {elem}"))?,
-        float_bits(target).ok_or_else(|| format!("a cast to a tensor of {target}"))?,
+    let region = Region::new();
+    let body = region.append_block(melior::ir::Block::new(&[
+        (elem, gen.loc()),
+        (target, gen.loc()),
+    ]));
+    let x: Value = body.argument(0)?.into();
+    let converted = convert_number(gen, &body, x, (from, elem), (to, target))?;
+    body.append_operation(
+        OperationBuilder::new("linalg.yield", gen.loc())
+            .add_operands(&[converted])
+            .build()?,
     );
-    let (from, to, f32_ty) = (elem, target, gen.f32_ty);
-    let body = melior::ir::Block::new(&[(from, gen.loc()), (to, gen.loc())]);
-    let mut x: Value = body.argument(0)?.into();
-    let convert = |op: &str, ty: Type<'c>, v: Value<'c, '_>| -> Result<Value<'c, '_>, LowerError> {
-        let op = OperationBuilder::new(op, gen.loc())
+    each_element_of_region(gen, block, &[src], out, rank, region)?;
+    Ok((out, out_ty, block))
+}
+
+/// `value`, one number of type `from`, converted to `to` with the rule of `as`. Each type comes
+/// with its MLIR type. A float to an integer saturates. A cast to `usize` from an integer needs a
+/// check of its range first, which this does not make.
+fn convert_number<'c>(
+    gen: &mut MeliorGenerator<'c>,
+    block: &melior::ir::BlockRef<'c, 'c>,
+    value: Value<'c, 'c>,
+    (from, from_ty): (&syntax::ElementType, Type<'c>),
+    (to, to_ty): (&syntax::ElementType, Type<'c>),
+) -> Result<Value<'c, 'c>, LowerError> {
+    let op = |name: &str, v: Value<'c, 'c>, ty: Type<'c>| -> Result<Value<'c, 'c>, LowerError> {
+        let op = OperationBuilder::new(name, gen.loc())
             .add_operands(&[v])
             .add_results(&[ty])
             .build()?;
-        Ok(body.append_operation(op).result(0)?.into())
+        Ok(block.append_operation(op).result(0)?.into())
     };
-    if elem != target {
-        x = match src_bits.cmp(&dst_bits) {
-            std::cmp::Ordering::Less => convert("arith.extf", to, x)?,
-            std::cmp::Ordering::Greater => convert("arith.truncf", to, x)?,
-            std::cmp::Ordering::Equal => {
-                let wide = convert("arith.extf", f32_ty, x)?;
-                convert("arith.truncf", to, wide)?
-            }
-        };
+    if from.is_float() && to.int_bits().is_some() && *to != syntax::ElementType::Bool {
+        return super::cast_float_to_integer(gen, block, value, to, to_ty);
     }
-    body.append_operation(
-        OperationBuilder::new("linalg.yield", gen.loc())
-            .add_operands(&[x])
-            .build()?,
+    // Two float types of one width (`f16` and `bf16`): neither `extf` nor `truncf` converts
+    // between them. f32 holds every value of both, so this rounds once.
+    if from.is_float() && to.is_float() && from != to && from.bits() == to.bits() {
+        let wide = op("arith.extf", value, gen.f32_ty)?;
+        return op("arith.truncf", wide, to_ty);
+    }
+    // Widening an unsigned number brings in zeroes, not copies of its top bit. `coerce_type`
+    // cannot tell, because the MLIR type has no sign.
+    let widening = matches!(
+        (from.int_bits(), to.int_bits()),
+        (Some(a), Some(b)) if a < b
     );
-    each_element(gen, block, src, out, rank, body)?;
-    Ok((out, out_ty, block))
+    if widening && !from.is_signed_int() {
+        return op("arith.extui", value, to_ty);
+    }
+    // For the same reason, an unsigned number converts to a float with the unsigned op:
+    // `3000000000u32 as f64` is not negative.
+    if from.int_bits().is_some()
+        && !from.is_signed_int()
+        && to.is_float()
+        && melior::ir::TypeLike::is_integer(&from_ty)
+    {
+        return op("arith.uitofp", value, to_ty);
+    }
+    gen.coerce_type(block, value, from_ty, to_ty)
 }
 
 /// The MLIR type of a function taking `args` and returning `ret`. A function returning `void`

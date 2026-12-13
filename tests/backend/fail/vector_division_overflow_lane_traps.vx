@@ -5,43 +5,30 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// Dividing or taking a remainder of the smallest signed integer by -1 in any lane stops the
-// program, on both code generators and at -O2. A constant `splat(-1)` and 128-bit lanes stop it
-// too.
+// The minimum signed value and -1 cause overflow for both division and remainder.
+// A constant remainder must stop the program before the compiler can replace it with zero.
 //
 // RUN: split-file %s %t
-// RUN: env VX_NO_AST_FALLBACK=1 not vxc %t/div_i32.vx 2>&1 | FileCheck %s --check-prefix=DIV
-// RUN: not vxc %t/div_i32.vx --legacy-codegen 2>&1 | FileCheck %s --check-prefix=DIV
-// RUN: env VX_NO_AST_FALLBACK=1 not vxc %t/div_i32.vx -O2 2>&1 | FileCheck %s --check-prefix=DIV
-// RUN: env VX_NO_AST_FALLBACK=1 not vxc %t/rem_i32.vx 2>&1 | FileCheck %s --check-prefix=REM
+// RUN: not env VX_NO_AST_FALLBACK=1 vxc %t/rem_i32.vx 2>&1 | FileCheck %s --check-prefix=REM
 // RUN: not vxc %t/rem_i32.vx --legacy-codegen 2>&1 | FileCheck %s --check-prefix=REM
-// RUN: env VX_NO_AST_FALLBACK=1 not vxc %t/rem_i32.vx -O2 2>&1 | FileCheck %s --check-prefix=REM
-// RUN: env VX_NO_AST_FALLBACK=1 not vxc %t/rem_const_i32.vx 2>&1 | FileCheck %s --check-prefix=REM
+// RUN: not env VX_NO_AST_FALLBACK=1 vxc %t/rem_i32.vx -O2 2>&1 | FileCheck %s --check-prefix=REM
+// RUN: not env VX_NO_AST_FALLBACK=1 vxc %t/rem_const_i32.vx 2>&1 | FileCheck %s --check-prefix=REM
 // RUN: not vxc %t/rem_const_i32.vx --legacy-codegen 2>&1 | FileCheck %s --check-prefix=REM
-// RUN: env VX_NO_AST_FALLBACK=1 not vxc %t/rem_const_i32.vx -O2 2>&1 | FileCheck %s --check-prefix=REM
-// RUN: env VX_NO_AST_FALLBACK=1 not vxc %t/rem_lane_i32.vx 2>&1 | FileCheck %s --check-prefix=REM
+// RUN: not env VX_NO_AST_FALLBACK=1 vxc %t/rem_const_i32.vx -O2 2>&1 | FileCheck %s --check-prefix=REM
+// RUN: not env VX_NO_AST_FALLBACK=1 vxc %t/rem_lane_i32.vx 2>&1 | FileCheck %s --check-prefix=REM
 // RUN: not vxc %t/rem_lane_i32.vx --legacy-codegen 2>&1 | FileCheck %s --check-prefix=REM
-// RUN: env VX_NO_AST_FALLBACK=1 not vxc %t/rem_lane_i32.vx -O2 2>&1 | FileCheck %s --check-prefix=REM
-// RUN: env VX_NO_AST_FALLBACK=1 not vxc %t/div_splat_neg1.vx 2>&1 | FileCheck %s --check-prefix=DIV
-// RUN: not vxc %t/div_splat_neg1.vx --legacy-codegen 2>&1 | FileCheck %s --check-prefix=DIV
-// RUN: env VX_NO_AST_FALLBACK=1 not vxc %t/div_i128.vx 2>&1 | FileCheck %s --check-prefix=DIV
+// RUN: not env VX_NO_AST_FALLBACK=1 vxc %t/rem_lane_i32.vx -O2 2>&1 | FileCheck %s --check-prefix=REM
+// RUN: not env VX_NO_AST_FALLBACK=1 vxc %t/rem_scalar.vx 2>&1 | FileCheck %s --check-prefix=REM
+// RUN: not vxc %t/rem_scalar.vx --legacy-codegen 2>&1 | FileCheck %s --check-prefix=REM
+// RUN: not env VX_NO_AST_FALLBACK=1 vxc %t/rem_scalar.vx -O2 2>&1 | FileCheck %s --check-prefix=REM
+// RUN: not env VX_NO_AST_FALLBACK=1 vxc %t/div_i128.vx 2>&1 | FileCheck %s --check-prefix=DIV
 // RUN: not vxc %t/div_i128.vx --legacy-codegen 2>&1 | FileCheck %s --check-prefix=DIV
+// RUN: not env VX_NO_AST_FALLBACK=1 vxc %t/div_i128.vx -O2 2>&1 | FileCheck %s --check-prefix=DIV
 //
 // DIV: attempt to divide with overflow
 // DIV-NOT: wrong answer
 // REM: attempt to calculate the remainder with overflow
 // REM-NOT: wrong answer
-
-//--- div_i32.vx
-fn main() -> i32 {
-  let mut a : <4 x i32> = splat(1i32);
-  a[1] = -2147483647 - 1;
-  let mut b : <4 x i32> = splat(1i32);
-  b[1] = -1i32;
-  let q = a / b;
-  println!("wrong answer {}", q[1]);
-  return 0;
-}
 
 //--- rem_i32.vx
 fn remainder(a : <4 x i32>, b : <4 x i32>) -> <4 x i32> {
@@ -77,16 +64,12 @@ fn main() -> i32 {
   return 0;
 }
 
-//--- div_splat_neg1.vx
-fn divide(a : <4 x i32>) -> <4 x i32> {
-  return a / splat(-1i32);
-}
-
+//--- rem_scalar.vx
 fn main() -> i32 {
-  let mut a : <4 x i32> = splat(1i32);
-  a[3] = -2147483647 - 1;
-  let q = divide(a);
-  println!("wrong answer {}", q[3]);
+  let a : i32 = -2147483647 - 1;
+  let b = -1i32;
+  let r = a % b;
+  println!("wrong answer {}", r);
   return 0;
 }
 

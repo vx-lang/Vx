@@ -267,15 +267,13 @@ fn dispatch<D: Topology>(x: Pinned<i32, Topology::D>) -> i32 {
 ## 4. Logical and Relational Operators
 
 - Compound assignment: `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`. Each
-  means the binary operator of the same name applied to the two sides, and obeys that
-  operator's rule about operand types -- `t %= u` on two tensors is refused exactly as
-  `t % u` is.
+  applies the corresponding binary operator to both sides. For example, `v %= w` takes
+  the same operands as `v % w`.
 - Arithmetic: `+`, `-`, `*`, `/`, `%`, and `@` (matrix multiply)
-  - `%` is the remainder, on a scalar number or lane by lane on two vectors of numbers. A
-    shaped tensor or a `bool` operand is refused (E3030). For signed integers the sign follows
-    the dividend, as in Rust and C. It binds like `*` and `/`.
-- Bitwise: `&`, `|`, `^`, on integers and on `bool`. A float or a shaped tensor operand is
-  refused (E3030) -- the mirror image of `%`, which takes any number and refuses `bool`.
+  - `%` is the remainder of two numbers. A `bool` operand is refused (E3030). For signed
+    integers the sign follows the dividend, as in Rust and C. It binds like `*` and `/`.
+- Bitwise: `&`, `|`, `^`, on integers and on `bool`. A float operand is refused (E3030) --
+  the mirror image of `%`, which takes any number and refuses `bool`.
   Precedence follows Rust: `&` binds tightest, then `^`, then `|`, and all three sit
   between the comparisons and `+`. A prefix `&` is still a borrow; only an infix one is
   this operator.
@@ -293,11 +291,20 @@ fn dispatch<D: Topology>(x: Pinned<i32, Topology::D>) -> i32 {
     `i64` the count -1 is 63. A `comptime` block takes the count modulo the width too.
   - A `usize` `<<` stops the program when the result does not fit. The check uses the count
     modulo 64, so `1usize << 64` is 1, and `2usize << 126` stops the program.
+  - Two vectors of integers shift lane by lane, and each lane takes its count modulo the lane
+    width. `<<` refuses lanes of `usize`, because it does not check them.
   - An integer `/` or `%` stops the program when it divides by zero, or when it divides the
-    minimum value of its type by -1. On vectors of integers, the same checks apply to every
-    lane.
+    minimum value of its type by -1. On vectors, these checks apply to every lane.
+- `%`, the bitwise operators and the shifts also work on each element of two vectors or two
+  tensors of the same type. Each element follows the rule for two numbers. `<<` refuses
+  elements of `usize`, as it refuses lanes.
 - Relational Operators: `==`, `!=`, `<`, `>`, `<=`, `>=` (Returns a Boolean evaluation)
+  - On two vectors or two tensors of one type, a comparison gives a `bool` for each element: a
+    vector or a tensor of `bool` of the same shape. An `if` takes one `bool`, so ask with
+    `.all()` on a vector, or with `.reduce(true, |all, x| all && x)` on a tensor.
 - Logical Operators: `&&`, `||`, `!` (Requires Boolean operands)
+  - `!` is also the bitwise complement of an integer, as in Rust. On a vector of integers or
+    bools it works lane by lane.
 - Range: `..` (e.g. `0..4`, and inside a topology index such as `NPU[0..4]`)
 
 ## 5. Semantics of Data Movement: `transfer`

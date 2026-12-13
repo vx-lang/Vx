@@ -7,7 +7,7 @@
 # Build vx-build:llvm22 first:
 #   docker build -f docker/Dockerfile.build --build-arg LLVM_VERSION=22 -t vx-build:llvm22 .
 # Then:
-#   docker build -f docker/Dockerfile.runtime --build-arg VX_VERSION=v0.0.6 -t vx:v0.0.6 .
+#   docker build -f docker/Dockerfile.runtime --build-arg VX_VERSION=v0.0.7 -t vx:v0.0.7 .
 
 # ---- Stage 1: build ----
 FROM vx-build:llvm22 AS builder

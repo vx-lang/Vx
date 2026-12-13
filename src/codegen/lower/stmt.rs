@@ -1569,8 +1569,13 @@ impl<'c> LowerToMelior<'c> for CompoundAssignStmt {
             }
             _ => false,
         };
+        // `t += u` on a whole tensor is `t = t + u`: the operator makes a loop over the elements.
+        let whole_tensor = matches!(lhs, Expr::Identifier(_))
+            && matches!(gen.infer_ast_type(lhs), Some(syntax::Type::Tensor(_, dims, _)) if !dims.is_empty());
         if field_place.is_none()
-            && (matches!(lhs, Expr::Dereference(_) | Expr::MemberAccess(_)) || through_raw_pointer)
+            && (matches!(lhs, Expr::Dereference(_) | Expr::MemberAccess(_))
+                || through_raw_pointer
+                || whole_tensor)
         {
             let assign = AssignStmt {
                 lhs: lhs.clone(),
@@ -1642,8 +1647,7 @@ impl<'c> LowerToMelior<'c> for CompoundAssignStmt {
             actual_rhs =
                 crate::codegen::lower::shift_amount_modulo_width(gen, &block, elem, actual_rhs)?;
         }
-        // Lanes of `usize` have no range check yet, as in the flat code generator.
-        let checked = if *operand_ty == Some(syntax::ElementType::USize) && !ty.is_vector() {
+        let checked = if *operand_ty == Some(syntax::ElementType::USize) {
             crate::codegen::lower::lower_usize_checked(gen, &block, op, lhs_val, actual_rhs)?
         } else {
             None

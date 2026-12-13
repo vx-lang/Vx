@@ -6,10 +6,17 @@
 //
 //===----------------------------------------------------------------------===//
 // Solves a SAT problem on several tasks, as cube-and-conquer solvers do. `Solver::split_cubes`
-// splits the problem into cubes. Each task takes a cube, and solves the problem with the literals
-// of the cube as unit clauses. The problem has a solution when a cube has one, and no solution
-// when no cube has one. One more task solves the whole problem, with no cube, so a problem that
-// one solver solves fast stays fast.
+// splits the problem into cubes. Each task keeps one solver, and takes one cube after another. It
+// solves the problem with the literals of the cube as assumptions (`Solver::set_assumptions`), so
+// the clauses that it learns for one cube hold for the next ones. The problem has a solution when
+// a cube has one, and no solution when no cube has one. The failed assumptions of a cube can be
+// fewer than its literals. Then no task searches the other cubes that have them, because these
+// cubes have no solution either. One more job solves the whole problem, with no assumptions, so a
+// problem that one solver solves fast stays fast.
+//
+// For a proof of `Unsat`, the proof of each task has a clause for each of its cubes: the
+// negations of the failed assumptions. Then one step for each node of the tree of cubes joins the
+// clauses of its two children, up to the empty clause at the root.
 //===----------------------------------------------------------------------===//
 
 import core::option;
@@ -18,18 +25,20 @@ import core::result;
 import core::sync::atomic;
 import std::algo::sat;
 import std::sync::jobs;
+import std::sync::mutex;
+import std::sync::wait;
 import std::vec;
 
 /// The number of steps that a task searches before it checks whether another task found a
 /// solution.
 const SLICE_STEPS : i64 = 100000i64;
 
-// What the solver of one cube found.
+// What a task found: a solution, no solution of the whole problem, or nothing because it stopped.
 const CUBE_SAT : i32 = 10;
 const CUBE_UNSAT : i32 = 20;
 const CUBE_STOPPED : i32 = 0;
 
-// No cube has a solution yet.
+// No cube, no job, no task or no list.
 const NO_CUBE : i32 = -1;
 
 /// Solves a SAT problem in cubes, on several tasks. After `solve`, `value` reads the solution,
@@ -40,91 +49,195 @@ struct CubeSolver {
   cubes : i32,
   sat_cubes : i32,
   unsat_cubes : i32,
+  skipped_cubes : i32,
   stopped_cubes : i32,
   conflicts : i64,
+  // Whether one task solves the whole problem beside the cubes.
+  whole_task : bool,
+  // Whether `solve` records an LRAT proof of `Unsat`. The proof has the form of the proof of
+  // `Solver`: for each step, the number of literals, the DIMACS literals, the number of hints and
+  // the hints. A hint is the id of an input clause, from 1, or -k for step k, from 1.
+  proof_on : bool,
+  proof : Vec<i32>,
+  // Where each step starts in `proof`.
+  proof_starts : Vec<i32>,
+  // The number of clauses of the problem of the last `solve`.
+  inputs : i32,
 }
 
-// What the solver of one cube found: CUBE_SAT with the values, CUBE_UNSAT, or CUBE_STOPPED when
-// another cube had a solution first.
-struct CubeOutcome {
+// What one task found. `code` is CUBE_SAT with the values and the job of the solution, CUBE_UNSAT
+// when the whole problem has no solution, or CUBE_STOPPED. With a proof, `proof` is the proof of
+// the solver of the task, in the form of `CubeSolver::proof`.
+struct TaskOutcome {
+  task : i32,
   code : i32,
+  sat_job : i32,
   values : Vec<bool>,
   conflicts : i64,
+  proof : Vec<i32>,
+  // The jobs of the cubes that the task found to have no solution, or skipped. For each, the task
+  // whose proof has the clause of the cube, and the step of that clause in that proof, from 0.
+  jobs : Vec<i32>,
+  owners : Vec<i32>,
+  steps : Vec<i32>,
+  // How many of `jobs` the task skipped because an earlier list of failed assumptions is in them.
+  skipped : i32,
+}
+
+// The failed assumptions that the tasks found so far. Each list is its length and its DIMACS
+// literals. For each list, `owners` and `steps` say where its clause is, as in `TaskOutcome`.
+struct FailedLists {
+  lits : Vec<i32>,
+  owners : Vec<i32>,
+  steps : Vec<i32>,
+}
+
+impl FailedLists {
+  // The number of the first list whose literals are all in `cube`, or NO_CUBE.
+  fn covering(self : &FailedLists, cube : &Vec<i32>) -> i32 {
+    let mut at = 0;
+    let mut k = 0;
+    while at < self.lits.len() {
+      let n = self.lits.get(at);
+      let mut all = true;
+      for i in 0..n {
+        let x = self.lits.get(at + 1 + i);
+        let mut found = false;
+        for j in 0..cube.len() {
+          if cube.get(j) == x {
+            found = true;
+          }
+        }
+        if !found {
+          all = false;
+        }
+      }
+      if all {
+        return k;
+      }
+      at += n + 1;
+      k += 1;
+    }
+    return NO_CUBE;
+  }
 }
 
 impl CubeSolver {
   pub fn new() -> CubeSolver {
     return CubeSolver {
-      values: Vec<bool>::new(), cubes: 0, sat_cubes: 0, unsat_cubes: 0, stopped_cubes: 0, conflicts: 0i64
+      values: Vec<bool>::new(), cubes: 0, sat_cubes: 0, unsat_cubes: 0, skipped_cubes: 0, stopped_cubes: 0, conflicts: 0i64, whole_task: true, proof_on: false, proof: Vec<i32>::new(), proof_starts: Vec<i32>::new(), inputs: 0
     };
   }
 
+  /// Makes `solve` record an LRAT proof for each `Unsat` answer. When a task finds that the whole
+  /// problem has no solution, the proof is the proof of that task. Else the proof joins the proofs
+  /// of all tasks.
+  pub fn enable_proof(self : &mut CubeSolver) -> void {
+    self.proof_on = true;
+  }
+
+  /// Whether one task solves the whole problem beside the cubes. It is on by default. With it off,
+  /// each answer comes from the solvers of the cubes.
+  pub fn set_whole_problem_task(self : &mut CubeSolver, enabled : bool) -> void {
+    self.whole_task = enabled;
+  }
+
   /// Solves the clauses of `problem` with the cubes of `problem.split_cubes(depth)`, on at most
-  /// `task_count` tasks. The first task solves the whole problem. `problem` must keep its clauses
+  /// `task_count` tasks. The first job solves the whole problem, unless `set_whole_problem_task`
+  /// turned that job off. `problem` must keep its clauses
   /// (`Solver::keep_input_clauses`). When a cube has a solution, when each cube has none, or when
-  /// the whole problem has an answer, the other solvers stop. So the solution can depend on the
-  /// order in which the tasks run, but the answer does not. The answer is `Unknown` only when the
-  /// `tasks` block around the call is cancelled.
+  /// a task finds that the whole problem has none, the other solvers stop. So the solution can
+  /// depend on the order in which the tasks run, but the answer does not. The answer is `Unknown`
+  /// only when the `tasks` block around the call is cancelled.
   pub fn solve(self : &mut CubeSolver, problem : &mut Solver, depth : i32, task_count : i64) -> Answer {
     let cubes = problem.split_cubes(depth);
-    // Job 0 has no literals: it is the whole problem.
+    // The job of the whole problem has no literals.
     let mut jobs = Vec<Vec<i32>>::new();
-    jobs.push(Vec<i32>::new());
+    if self.whole_task {
+      jobs.push(Vec<i32>::new());
+    }
+    let first_cube = jobs.len();
+    // Each solver keeps the variables of all cubes, so each simplifies the clauses the same way.
+    let mut frozen = Vec<i32>::new();
     for c in 0..cubes.len() {
       let mut cube = Vec<i32>::new();
       for i in 0..cubes[c].len() {
-        cube.push(cubes[c].get(i));
+        let x = cubes[c].get(i);
+        cube.push(x);
+        frozen.push(if x > 0 {
+          x
+        } else {
+          -x
+        });
       }
       jobs.push(cube);
     }
+    self.inputs = problem.num_input_clauses();
     let shared : &Solver = problem;
+    let proof_on = self.proof_on;
+    let next = AtomicI64::new(0);
     let done = AtomicBool::new(false);
+    let cancelled_seen = AtomicBool::new(false);
     let unsat_left = AtomicI64::new(i64::from(cubes.len()));
-    let result : Result<Vec<CubeOutcome>, RunJobsError> = run_jobs(&jobs, task_count, | job : &Vec<i32> | -> CubeOutcome {
-      solve_cube(shared, job, &done, &unsat_left)
+    let failed = Mutex<FailedLists>::new(FailedLists {
+      lits: Vec<i32>::new(), owners: Vec<i32>::new(), steps: Vec<i32>::new()
     });
+    let workers = worker_count(jobs.len(), task_count);
+    let finished = Mutex<Vec<Option<TaskOutcome>>>::new(empty_slots<TaskOutcome>(workers));
+    tasks {
+      for w in 0..workers {
+        spawn {
+          let o = run_task(shared, &jobs, first_cube, &frozen, proof_on, w, &next, &done, &unsat_left, &failed, &cancelled_seen);
+          add_outcome(&finished, o);
+        };
+      }
+    };
+    // Each task gives an outcome, even after a cancel.
+    let outcomes = results_in_order(finished.into_inner());
     self.values.clear();
     self.cubes = cubes.len();
     self.sat_cubes = 0;
     self.unsat_cubes = 0;
-    self.stopped_cubes = 0;
+    self.skipped_cubes = 0;
     self.conflicts = 0i64;
+    self.proof.clear();
+    self.proof_starts.clear();
     let mut sat = NO_CUBE;
-    let mut whole_unsat = false;
-    match result {
-      Result<Vec<CubeOutcome>, RunJobsError>::Ok(outcomes) => {
-        for i in 0..outcomes.len() {
-          let o = outcomes.get_ref(i);
-          self.conflicts += o.conflicts;
-          if o.code == CUBE_UNSAT && i == 0 {
-            whole_unsat = true;
-          }
-          if o.code == CUBE_SAT && i > 0 {
-            self.sat_cubes += 1;
-          }
-          if o.code == CUBE_UNSAT && i > 0 {
-            self.unsat_cubes += 1;
-          }
-          if o.code == CUBE_STOPPED && i > 0 {
-            self.stopped_cubes += 1;
-          }
-          if o.code == CUBE_SAT && sat == NO_CUBE {
-            sat = i;
-            for v in 0..o.values.len() {
-              self.values.push(o.values.get(v));
-            }
-          }
+    let mut whole_unsat = NO_CUBE;
+    for t in 0..outcomes.len() {
+      let o = outcomes.get_ref(t);
+      self.conflicts += o.conflicts;
+      self.unsat_cubes += o.jobs.len();
+      self.skipped_cubes += o.skipped;
+      if o.code == CUBE_UNSAT {
+        whole_unsat = t;
+      }
+      if o.code == CUBE_SAT && o.sat_job >= first_cube {
+        self.sat_cubes += 1;
+      }
+      if o.code == CUBE_SAT && sat == NO_CUBE {
+        sat = t;
+        for v in 0..o.values.len() {
+          self.values.push(o.values.get(v));
         }
-      },
-      Result<Vec<CubeOutcome>, RunJobsError>::Err(_e) => {
-        return Answer::Unknown;
       }
     }
+    self.stopped_cubes = self.cubes - self.sat_cubes - self.unsat_cubes;
     if sat != NO_CUBE {
       return Answer::Sat;
     }
-    if !whole_unsat && self.unsat_cubes != self.cubes {
+    if whole_unsat == NO_CUBE && self.unsat_cubes != self.cubes {
+      if cancelled_seen.load(AtomicOrdering::Relaxed) {
+        return Answer::Unknown;
+      }
       panic("CubeSolver::solve: a cube has no answer, and no cube has a solution. This is a bug in std::algo::sat_cubes.");
+    }
+    if self.proof_on {
+      if whole_unsat != NO_CUBE {
+        self.add_steps(&outcomes.get_ref(whole_unsat).proof);
+      } else {
+        self.join_proofs(&cubes, &outcomes, first_cube);
+      }
     }
     return Answer::Unsat;
   }
@@ -147,10 +260,16 @@ impl CubeSolver {
     return self.sat_cubes;
   }
 
-  /// The number of cubes of the last `solve` that have no solution. It does not count the cubes
-  /// whose solvers stopped.
+  /// The number of cubes of the last `solve` that have no solution, with the skipped ones. It does
+  /// not count the cubes whose solvers stopped.
   pub fn num_unsat_cubes(self : &CubeSolver) -> i32 {
     return self.unsat_cubes;
+  }
+
+  /// The number of cubes of the last `solve` that no task searched, because the failed
+  /// assumptions of an earlier cube are in them. They have no solution.
+  pub fn num_skipped_cubes(self : &CubeSolver) -> i32 {
+    return self.skipped_cubes;
   }
 
   /// The number of cubes of the last `solve` whose solvers stopped, or did not start, because
@@ -159,65 +278,391 @@ impl CubeSolver {
     return self.stopped_cubes;
   }
 
-  /// The conflicts of the solvers of all cubes of the last `solve`.
+  /// The conflicts of the solvers of all tasks of the last `solve`.
   pub fn num_conflicts(self : &CubeSolver) -> i64 {
     return self.conflicts;
   }
+
+  /// The number of clauses of the problem of the last `solve`. Clause `i` of them, from 1, has the
+  /// LRAT id `i`, in the order of `add_clause`.
+  pub fn num_input_clauses(self : &CubeSolver) -> i32 {
+    return self.inputs;
+  }
+
+  /// The number of steps of the proof of the last `Unsat` answer, with `enable_proof`. Step `k`,
+  /// from 0, has the LRAT id `num_input_clauses() + k + 1`. The last step is the empty clause.
+  pub fn proof_len(self : &CubeSolver) -> i32 {
+    return self.proof_starts.len();
+  }
+
+  /// The DIMACS literals of proof step `k`.
+  pub fn proof_clause(self : &CubeSolver, k : i32) -> Vec<i32> {
+    let start = self.proof_starts.get(k);
+    let mut out = Vec<i32>::new();
+    for i in 0..self.proof.get(start) {
+      out.push(self.proof.get(start + 1 + i));
+    }
+    return out;
+  }
+
+  /// The hints of proof step `k`: the LRAT ids of the clauses that unit propagation uses, in
+  /// order, to check the step.
+  pub fn proof_hints(self : &CubeSolver, k : i32) -> Vec<i32> {
+    let start = self.proof_starts.get(k);
+    let at = start + 1 + self.proof.get(start);
+    let mut out = Vec<i32>::new();
+    for i in 0..self.proof.get(at) {
+      let h = self.proof.get(at + 1 + i);
+      out.push(if h > 0 {
+        h
+      } else {
+        self.inputs - h
+      });
+    }
+    return out;
+  }
+
+  /// Appends proof step `k` to `out` as one line of the LRAT text format: the id, the literals
+  /// and 0, then the hints and 0.
+  pub fn write_lrat_step(self : &CubeSolver, k : i32, out : &mut Vec<u8>) -> void {
+    push_number(out, self.inputs + k + 1);
+    let lits = self.proof_clause(k);
+    for i in 0..lits.len() {
+      out.push(32u8);
+      push_number(out, lits.get(i));
+    }
+    out.push(32u8);
+    out.push(48u8);
+    let hints = self.proof_hints(k);
+    for i in 0..hints.len() {
+      out.push(32u8);
+      push_number(out, hints.get(i));
+    }
+    out.push(32u8);
+    out.push(48u8);
+    out.push(10u8);
+  }
+
+  // Appends the steps of `steps`, in the form of `TaskOutcome::proof`, to the proof. A hint -j of
+  // `steps` becomes a hint of the step that step j of `steps` became.
+  fn add_steps(self : &mut CubeSolver, steps : &Vec<i32>) -> void {
+    let base = self.proof_starts.len();
+    let mut at = 0;
+    while at < steps.len() {
+      self.proof_starts.push(self.proof.len());
+      let n = steps.get(at);
+      for i in 0..(n + 1) {
+        self.proof.push(steps.get(at + i));
+      }
+      at += n + 1;
+      let count = steps.get(at);
+      self.proof.push(count);
+      for i in 0..count {
+        let h = steps.get(at + 1 + i);
+        self.proof.push(if h > 0 {
+          h
+        } else {
+          h - base
+        });
+      }
+      at += count + 1;
+    }
+  }
+
+  // Adds a proof step with the literals `lits` and the hints `hints`. Returns its hint: -k for
+  // step k, from 1.
+  fn add_step(self : &mut CubeSolver, lits : &Vec<i32>, hints : &Vec<i32>) -> i32 {
+    self.proof_starts.push(self.proof.len());
+    self.proof.push(lits.len());
+    for i in 0..lits.len() {
+      self.proof.push(lits.get(i));
+    }
+    self.proof.push(hints.len());
+    for i in 0..hints.len() {
+      self.proof.push(hints.get(i));
+    }
+    return -self.proof_starts.len();
+  }
+
+  // Joins the proofs of the tasks into a proof of the empty clause. Cube `c` is job
+  // `first_cube + c`. Its clause, the negations of its failed assumptions, is a step of the proof
+  // of a task. `split_cubes` gives the leaves of its tree from left to right. So two neighbors that
+  // differ only in the last literal x are the children of one node. The clause of the node has the
+  // literals of the two clauses of the children, without x and not x. Its step checks with the two
+  // clauses as hints. Each literal of a clause negates a literal of its node, so the root gives
+  // the empty clause.
+  fn join_proofs(self : &mut CubeSolver, cubes : &Vec<Vec<i32>>, outcomes : &Vec<TaskOutcome>, first_cube : i32) -> void {
+    // The step before the first step of the proof of each task.
+    let mut bases = Vec<i32>::new();
+    for t in 0..outcomes.len() {
+      bases.push(self.proof_starts.len());
+      self.add_steps(&outcomes.get_ref(t).proof);
+    }
+    // The hint of the clause of each cube.
+    let mut cube_hints = Vec<i32>::new();
+    for _c in 0..cubes.len() {
+      cube_hints.push(0);
+    }
+    for t in 0..outcomes.len() {
+      let o = outcomes.get_ref(t);
+      for k in 0..o.jobs.len() {
+        cube_hints.set(o.jobs.get(k) - first_cube, -(bases.get(o.owners.get(k)) + o.steps.get(k) + 1));
+      }
+    }
+    // The nodes whose clauses no join used yet, from left to right, with their clauses and hints.
+    let mut nodes = Vec<Vec<i32>>::new();
+    let mut clauses = Vec<Vec<i32>>::new();
+    let mut hints = Vec<i32>::new();
+    for c in 0..cubes.len() {
+      let mut node = Vec<i32>::new();
+      for i in 0..cubes[c].len() {
+        node.push(cubes[c].get(i));
+      }
+      let mut hint = cube_hints.get(c);
+      let mut clause = self.proof_clause(-hint - 1);
+      while nodes.len() > 0 && are_siblings(&nodes[nodes.len() - 1], &node) {
+        // The left child makes x true, and this one makes it false.
+        let x = -node.get(node.len() - 1);
+        let _left = nodes.pop();
+        let _last = node.pop();
+        let left_clause = clauses.pop().unwrap();
+        let left_hint = hints.pop().unwrap();
+        let mut lits = Vec<i32>::new();
+        for i in 0..left_clause.len() {
+          if left_clause.get(i) != -x {
+            lits.push(left_clause.get(i));
+          }
+        }
+        for i in 0..clause.len() {
+          let y = clause.get(i);
+          if y != x && !has_literal(&lits, y) {
+            lits.push(y);
+          }
+        }
+        let mut pair = Vec<i32>::new();
+        pair.push(left_hint);
+        pair.push(hint);
+        hint = self.add_step(&lits, &pair);
+        clause = lits;
+      }
+      nodes.push(node);
+      clauses.push(clause);
+      hints.push(hint);
+    }
+    if nodes.len() != 1 || nodes[0].len() != 0 || clauses[0].len() != 0 {
+      panic("CubeSolver::solve: the clauses of the cubes do not join to the empty clause. This is a bug in std::algo::sat_cubes.");
+    }
+  }
 }
 
-// Solves `problem` with the literals of `cube` as unit clauses. Stops early when `done` is set.
-// Sets `done` when it finds a solution, when `cube` is empty and the problem has none, or when it
-// finds that the last of the `unsat_left` cubes has none.
-fn solve_cube(problem : &Solver, cube : &Vec<i32>, done : &AtomicBool, unsat_left : &AtomicI64) -> CubeOutcome {
-  let mut values = Vec<bool>::new();
-  if done.load(AtomicOrdering::Relaxed) {
-    return CubeOutcome {
-      code: CUBE_STOPPED, values: values, conflicts: 0i64
-    };
+// Whether cubes `a` and `b` differ only in the last literal: one has a variable true there, and
+// the other has it false.
+fn are_siblings(a : &Vec<i32>, b : &Vec<i32>) -> bool {
+  let n = a.len();
+  if n == 0 || b.len() != n || a.get(n - 1) != -b.get(n - 1) {
+    return false;
   }
-  let mut s = Solver::new();
-  while s.num_vars() < problem.num_vars() {
-    let _v = s.new_var();
+  for i in 0..(n - 1) {
+    if a.get(i) != b.get(i) {
+      return false;
+    }
   }
-  s.add_input_clauses_of(problem);
-  for i in 0..cube.len() {
-    let mut unit = Vec<i32>::new();
-    unit.push(cube.get(i));
-    s.add_clause(&unit);
+  return true;
+}
+
+// Whether `lits` has the literal `x`.
+fn has_literal(lits : &Vec<i32>, x : i32) -> bool {
+  for i in 0..lits.len() {
+    if lits.get(i) == x {
+      return true;
+    }
   }
-  s.set_step_limit(SLICE_STEPS);
+  return false;
+}
+
+// Appends the decimal digits of `v` to `out`, after a `-` when `v` is negative.
+fn push_number(out : &mut Vec<u8>, v : i32) -> void {
+  let mut n = i64::from(v);
+  if n < 0i64 {
+    out.push(45u8);
+    n = -n;
+  }
+  let mut digits = Vec<u8>::new();
+  digits.push((48i64 + n % 10i64) as u8);
+  while n >= 10i64 {
+    n = n / 10i64;
+    digits.push((48i64 + n % 10i64) as u8);
+  }
+  let mut i = digits.len();
+  while i > 0 {
+    i -= 1;
+    out.push(digits.get(i));
+  }
+}
+
+// The proof of `s`, in the form of `TaskOutcome::proof`. `s` has the `inputs` clauses of the
+// problem, so a hint above `inputs` is a step of `s`.
+fn proof_of(s : &Solver, inputs : i32) -> Vec<i32> {
+  let mut out = Vec<i32>::new();
+  for k in 0..s.proof_len() {
+    let lits = s.proof_clause(k);
+    out.push(lits.len());
+    for i in 0..lits.len() {
+      out.push(lits.get(i));
+    }
+    let hints = s.proof_hints(k);
+    out.push(hints.len());
+    for i in 0..hints.len() {
+      let h = hints.get(i);
+      out.push(if h <= inputs {
+        h
+      } else {
+        inputs - h
+      });
+    }
+  }
+  return out;
+}
+
+// Puts the outcome of a task in its slot.
+fn add_outcome(finished : &Mutex<Vec<Option<TaskOutcome>>>, o : TaskOutcome) -> void {
+  let t = o.task;
+  let mut guard = finished.lock();
+  guard.get().set(t, Option<TaskOutcome>::Some(o));
+}
+
+// Where the clause of the first list of `failed` that is in `cube` is: the owner task in `owner`,
+// and the step in the return value. Returns NO_CUBE when no list is in `cube`.
+fn covering_clause(failed : &Mutex<FailedLists>, cube : &Vec<i32>, owner : &mut i32) -> i32 {
+  let mut guard = failed.lock();
+  let lists = guard.get();
+  let k = lists.covering(cube);
+  if k == NO_CUBE {
+    return NO_CUBE;
+  }
+  *owner = lists.owners.get(k);
+  return lists.steps.get(k);
+}
+
+// Adds the failed assumptions `lits` of a cube to `failed`, with the place of their clause.
+fn add_failed(failed : &Mutex<FailedLists>, lits : &Vec<i32>, owner : i32, step : i32) -> void {
+  let mut guard = failed.lock();
+  let lists = guard.get();
+  lists.lits.push(lits.len());
+  for i in 0..lits.len() {
+    lists.lits.push(lits.get(i));
+  }
+  lists.owners.push(owner);
+  lists.steps.push(step);
+}
+
+// Searches with the assumptions of the last `set_assumptions` until an answer, or until `done`.
+// Returns CUBE_SAT, CUBE_UNSAT, or CUBE_STOPPED when `done` is set or the block is cancelled.
+fn search_job(s : &mut Solver, done : &AtomicBool) -> i32 {
   s.start_search();
   loop {
     match s.search() {
       Stop::Full => {
-        for v in 1..(s.num_vars() + 1) {
-          values.push(s.value(v));
-        }
-        s.finish();
-        done.store(true, AtomicOrdering::Relaxed);
-        return CubeOutcome {
-          code: CUBE_SAT, values: values, conflicts: s.num_conflicts()
-        };
+        return CUBE_SAT;
       },
       Stop::Partial => {},
       Stop::Unsat => {
-        if cube.len() == 0 || unsat_left.fetch_sub(1i64, AtomicOrdering::Relaxed) == 1i64 {
-          done.store(true, AtomicOrdering::Relaxed);
-        }
-        return CubeOutcome {
-          code: CUBE_UNSAT, values: values, conflicts: s.num_conflicts()
-        };
+        return CUBE_UNSAT;
       },
       Stop::Unknown => {
-        if done.load(AtomicOrdering::Relaxed) {
-          return CubeOutcome {
-            code: CUBE_STOPPED, values: values, conflicts: s.num_conflicts()
-          };
+        if done.load(AtomicOrdering::Relaxed) || cancelled() {
+          return CUBE_STOPPED;
         }
       }
     }
   }
-  return CubeOutcome {
-    code: CUBE_STOPPED, values: values, conflicts: s.num_conflicts()
+  return CUBE_STOPPED;
+}
+
+// Task `task`: takes jobs from `next` and solves them with one solver of the clauses of `problem`,
+// until no job is left or `done` is set. Job `j` of `jobs` is the whole problem when
+// `j < first_cube`, and a cube else. Sets `done` when it finds a solution, when it finds that the
+// whole problem has none, or when it finds that the last of the `unsat_left` cubes has none.
+fn run_task(problem : &Solver, jobs : &Vec<Vec<i32>>, first_cube : i32, frozen : &Vec<i32>, proof_on : bool, task : i32, next : &AtomicI64, done : &AtomicBool, unsat_left : &AtomicI64, failed : &Mutex<FailedLists>, cancelled_seen : &AtomicBool) -> TaskOutcome {
+  let mut out = TaskOutcome {
+    task: task, code: CUBE_STOPPED, sat_job: NO_CUBE, values: Vec<bool>::new(), conflicts: 0i64, proof: Vec<i32>::new(), jobs: Vec<i32>::new(), owners: Vec<i32>::new(), steps: Vec<i32>::new(), skipped: 0
   };
+  if done.load(AtomicOrdering::Relaxed) {
+    return out;
+  }
+  let mut s = Solver::new();
+  if proof_on {
+    s.enable_proof();
+  }
+  while s.num_vars() < problem.num_vars() {
+    let _v = s.new_var();
+  }
+  s.add_input_clauses_of(problem);
+  for i in 0..frozen.len() {
+    s.freeze(frozen.get(i));
+  }
+  s.set_step_limit(SLICE_STEPS);
+  while !done.load(AtomicOrdering::Relaxed) {
+    if cancelled() {
+      cancelled_seen.store(true, AtomicOrdering::Relaxed);
+      break;
+    }
+    let i = next.fetch_add(1i64, AtomicOrdering::Relaxed);
+    if i >= i64::from(jobs.len()) {
+      break;
+    }
+    let job = i as i32;
+    let cube = jobs.get_ref(job);
+    if job >= first_cube {
+      let mut owner = NO_CUBE;
+      let step = covering_clause(failed, cube, &mut owner);
+      if owner != NO_CUBE {
+        out.jobs.push(job);
+        out.owners.push(owner);
+        out.steps.push(step);
+        out.skipped += 1;
+        if unsat_left.fetch_sub(1i64, AtomicOrdering::Relaxed) == 1i64 {
+          done.store(true, AtomicOrdering::Relaxed);
+        }
+        continue;
+      }
+    }
+    s.set_assumptions(cube);
+    let code = search_job(&mut s, done);
+    if code == CUBE_STOPPED {
+      if cancelled() {
+        cancelled_seen.store(true, AtomicOrdering::Relaxed);
+      }
+      break;
+    }
+    if code == CUBE_SAT {
+      for v in 1..(s.num_vars() + 1) {
+        out.values.push(s.value(v));
+      }
+      s.finish();
+      out.code = CUBE_SAT;
+      out.sat_job = job;
+      done.store(true, AtomicOrdering::Relaxed);
+      break;
+    }
+    let lits = s.failed_assumptions();
+    if lits.len() == 0 {
+      out.code = CUBE_UNSAT;
+      done.store(true, AtomicOrdering::Relaxed);
+      break;
+    }
+    let step = s.proof_len() - 1;
+    out.jobs.push(job);
+    out.owners.push(task);
+    out.steps.push(step);
+    add_failed(failed, &lits, task, step);
+    if unsat_left.fetch_sub(1i64, AtomicOrdering::Relaxed) == 1i64 {
+      done.store(true, AtomicOrdering::Relaxed);
+    }
+  }
+  out.conflicts = s.num_conflicts();
+  if proof_on {
+    out.proof = proof_of(&s, problem.num_input_clauses());
+  }
+  return out;
 }

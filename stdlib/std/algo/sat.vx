@@ -24,7 +24,7 @@ import std::vec;
 enum Answer {
   // Each clause holds for the values that `Solver::value` reads.
   Sat,
-  // No values make each clause hold.
+  // No values make each clause hold, with the assumptions of `Solver::set_assumptions` true.
   Unsat,
   // The solver reached its step limit before it found an answer.
   Unknown,
@@ -39,7 +39,7 @@ enum Stop {
   // A variable of `Solver::watch_value` got a value since the last stop, and no clause is false.
   // Some variables have no value yet.
   Partial,
-  // No values make each clause hold.
+  // No values make each clause hold, with the assumptions of `Solver::set_assumptions` true.
   Unsat,
   // The search reached its step limit. The values stay, and the next `Solver::search` goes on
   // from them.
@@ -48,9 +48,11 @@ enum Stop {
 
 impl Copy for Stop {}
 
-// The words before the literals of a clause in the arena: its size, its flags, its LBD (the
-// number of decision levels in it) and its id.
-const HEADER : i32 = 4;
+/// The words before the literals of each clause in `Solver::clause_words`: the number of
+/// literals, the flags, the LBD (the number of decision levels in the clause) and the LRAT id. Bit
+/// 1 of the flags says that the solver learned the clause.
+const CLAUSE_HEADER : i32 = 4;
+const HEADER : i32 = CLAUSE_HEADER;
 const LEARNT : i32 = 1;
 const DELETED : i32 = 2;
 // A clause of hyper-binary resolution, and whether a conflict used it since the last reduction.
@@ -181,6 +183,12 @@ struct Solver {
   // a variable got a value.
   theory : Vec<bool>,
   theory_values : i64,
+  // The literals of `set_assumptions`, which each search decides first, and after `Unsat`, the
+  // DIMACS literals of `failed_assumptions`.
+  assumptions : Vec<i32>,
+  failed : Vec<i32>,
+  // For each variable: whether the simplification must keep it (`freeze`).
+  frozen : Vec<bool>,
   // Whether the first search simplifies the clauses, and whether a simplification ran.
   simplify_on : bool,
   simplified : bool,
@@ -276,6 +284,9 @@ impl Solver {
       pending : NONE,
       theory : Vec<bool>::new(),
       theory_values : 0i64,
+      assumptions : Vec<i32>::new(),
+      failed : Vec<i32>::new(),
+      frozen : Vec<bool>::new(),
       simplify_on : true,
       simplified : false,
       eliminated : Vec<bool>::new(),
@@ -323,6 +334,7 @@ impl Solver {
     self.heap_index.push(-1);
     self.model.push(UNSET);
     self.theory.push(false);
+    self.frozen.push(false);
     self.eliminated.push(false);
     self.elim_begin.push(0);
     self.elim_end.push(0);
@@ -551,6 +563,33 @@ impl Solver {
     self.keep_inputs = true;
   }
 
+  /// The clause store, for code that reads the clauses where they are, such as a GPU kernel.
+  /// Each clause is `CLAUSE_HEADER` words and then its literals. A literal of variable `v` is
+  /// `2 * (v - 1)`, and its negation is `2 * (v - 1) + 1`. A clause of one literal, and a clause
+  /// that is true at level 0, are not in the store, because the values at level 0 hold them. The
+  /// store stays where it is until the next call that changes the solver.
+  pub fn clause_words(self : &Solver) -> *const i32 {
+    return self.arena.as_mut_ptr() as *const i32;
+  }
+
+  /// The number of words of `clause_words`.
+  pub fn num_clause_words(self : &Solver) -> i32 {
+    return self.arena.len();
+  }
+
+  /// Where each clause starts in `clause_words`, for each clause that the solver did not delete.
+  pub fn clause_starts(self : &Solver) -> Vec<i32> {
+    let mut starts = Vec<i32>::new();
+    let mut c = 0;
+    while c < self.arena.len() {
+      if !self.is_deleted(c) {
+        starts.push(c);
+      }
+      c += HEADER + self.arena.get(c);
+    }
+    return starts;
+  }
+
   /// Adds the clauses that `other` got from `add_clause`, in the same order. So clause `i` of
   /// `other` gets the LRAT id `i` here too, when this solver has no clauses yet. `other` must keep
   /// them (`keep_input_clauses`).
@@ -571,7 +610,8 @@ impl Solver {
   }
 
   /// The number of steps of the proof. Step `k`, from 0, has the LRAT id
-  /// `num_input_clauses() + k + 1`. After `Unsat`, the last step is the empty clause.
+  /// `num_input_clauses() + k + 1`. After `Unsat`, the last step is the clause of the negations
+  /// of `failed_assumptions`: the empty clause when the list is empty.
   pub fn proof_len(self : &Solver) -> i32 {
     return self.proof_starts.len();
   }
@@ -686,6 +726,9 @@ impl Solver {
     self.pending = NONE;
     self.theory.clear();
     self.theory_values = 0i64;
+    self.assumptions.clear();
+    self.failed.clear();
+    self.frozen.clear();
     self.simplify_on = true;
     self.simplified = false;
     self.eliminated.clear();
@@ -745,6 +788,12 @@ impl Solver {
     });
   }
 
+  /// The value that the next decision on variable `v` gives it: its last value, or the value of
+  /// `set_phase`.
+  pub fn phase(self : &Solver, v : i32) -> bool {
+    return self.phase.get(v - 1) == TRUE;
+  }
+
   /// Makes `search` stop when variable `v` gets a value. Without such variables, it stops only
   /// when each variable has a value.
   pub fn watch_value(self : &mut Solver, v : i32) -> void {
@@ -753,6 +802,64 @@ impl Solver {
       self.restore(v - 1);
     }
     self.theory.set(v - 1, true);
+  }
+
+  /// Makes each later search assume that the literals `lits` are true, until the next call. A
+  /// search decides them first, in this order. When the clauses have no solution with them, the
+  /// answer is `Unsat`, and `failed_assumptions` tells which of them the search used. The clauses
+  /// that the search learns follow from the clauses alone, so they stay valid for other
+  /// assumptions. The variables of `lits` stay (`freeze`). Call it before a search or after one.
+  pub fn set_assumptions(self : &mut Solver, lits : &Vec<i32>) -> void {
+    if self.trail_lim.len() != 0 {
+      panic("Solver::set_assumptions: called during a search. Call it before a search, or after `finish`.");
+    }
+    self.assumptions.clear();
+    self.stamp += 1i64;
+    let mark = self.stamp;
+    for i in 0..lits.len() {
+      let x = lits.get(i);
+      if x == 0 {
+        panic("Solver::set_assumptions: 0 is not a literal");
+      }
+      self.freeze(if x > 0 {
+        x
+      } else {
+        -x
+      });
+      let l = to_lit(x);
+      if self.lit_stamp.get(negate(l)) == mark {
+        panic("Solver::set_assumptions: the assumptions have a literal and its negation");
+      }
+      if self.lit_stamp.get(l) != mark {
+        self.lit_stamp.set(l, mark);
+        self.assumptions.push(l);
+      }
+    }
+  }
+
+  /// After `Unsat`: the literals of `set_assumptions` that have no solution with the clauses. The
+  /// list is empty when the clauses alone have no solution. With `enable_proof`, the last step of
+  /// the proof is the clause of their negations.
+  pub fn failed_assumptions(self : &Solver) -> Vec<i32> {
+    let mut out = Vec<i32>::new();
+    for i in 0..self.failed.len() {
+      out.push(self.failed.get(i));
+    }
+    return out;
+  }
+
+  /// Makes the simplification keep variable `v`, so that an assumption can name it. When the
+  /// simplification eliminated `v` already, its clauses come back. Call it before a search or
+  /// after one.
+  pub fn freeze(self : &mut Solver, v : i32) -> void {
+    if self.trail_lim.len() != 0 {
+      panic("Solver::freeze: called during a search. Call it before a search, or after `finish`.");
+    }
+    while self.num_vars() < v {
+      let _added = self.new_var();
+    }
+    self.frozen.set(v - 1, true);
+    self.restore(v - 1);
   }
 
   /// Whether the first search simplifies the clauses before it starts. On by default. See
@@ -765,8 +872,8 @@ impl Solver {
   /// It removes each clause that contains all the literals of another clause. It removes a
   /// literal from a clause when a resolvent of the clause has all its other literals. It
   /// eliminates a variable by resolution when that does not add clauses. It eliminates no
-  /// variable of `watch_value`. After `Sat`, `value` gives each eliminated variable a value that
-  /// makes its removed clauses hold. A clause that `add_clause` adds later on an eliminated
+  /// variable of `watch_value` or `freeze`. After `Sat`, `value` gives each eliminated variable a
+  /// value that makes its removed clauses hold. A clause that `add_clause` adds later on an eliminated
   /// variable brings its removed clauses back. A second call does nothing.
   pub fn simplify(self : &mut Solver) -> void {
     if self.simplified {
@@ -884,6 +991,7 @@ impl Solver {
     self.probed_at = self.propagations;
     self.stopped_at = -1i64;
     self.pending = NONE;
+    self.failed.clear();
   }
 
   /// Goes on with the search of `start_search`, as `solve` searches. It stops when a variable of
@@ -952,7 +1060,24 @@ impl Solver {
         }
         continue;
       }
-      let next = self.pick_branch();
+      // Level k decides assumption k. An assumption that is true already gets a level with no
+      // decision. One that is false ends the search.
+      let mut next = NONE;
+      let depth = self.trail_lim.len();
+      if depth < self.assumptions.len() {
+        next = self.assumptions.get(depth);
+        if self.values.get(next) == TRUE {
+          self.trail_lim.push(self.trail.len());
+          continue;
+        }
+        if self.values.get(next) == FALSE {
+          self.fail_on(next);
+          self.cancel_until(0);
+          return Stop::Unsat;
+        }
+      } else {
+        next = self.pick_branch();
+      }
       if next == NONE {
         for v in 0..self.num_vars() {
           let value = self.values.get(2 * v);
@@ -970,6 +1095,13 @@ impl Solver {
 
   /// Ends a search after `search` stopped with `Full`. `value` reads the values of that stop.
   pub fn finish(self : &mut Solver) -> void {
+    self.cancel_until(0);
+  }
+
+  /// Takes back each decision of a search that `search` stopped, as a restart does. The values
+  /// at level 0 stay, and each variable keeps its last value as its phase. The next `search` goes
+  /// on from there.
+  pub fn restart(self : &mut Solver) -> void {
     self.cancel_until(0);
   }
 
@@ -1129,6 +1261,11 @@ impl Solver {
     return self.propagations;
   }
 
+  /// The number of learned clauses that the solver keeps now.
+  pub fn num_learned(self : &Solver) -> i32 {
+    return self.learnts.len();
+  }
+
   /// How many times the solver removed learned clauses.
   pub fn num_reductions(self : &Solver) -> i64 {
     return self.reductions;
@@ -1219,6 +1356,65 @@ impl Solver {
     hints.push(self.arena.get(c + 3));
     let empty = Vec<i32>::new();
     let _id = self.add_step(&empty, &hints);
+  }
+
+  // Finds the assumptions that make assumption `a` false: `a`, and each assumption that the
+  // reasons of the value of `a` lead back to. Each level now decides an assumption, so each
+  // decision on the way is one. With a proof, a step gives the clause of their negations. Its
+  // hints are the unit clauses of level 0, then the reasons in the order of the trail. The last
+  // reason makes `a` false.
+  fn fail_on(self : &mut Solver, a : i32) -> void {
+    self.failed.clear();
+    self.failed.push(to_dimacs(a));
+    let mut lits = Vec<i32>::new();
+    lits.push(negate(a));
+    // The reasons that the walk down the trail visits, newest first.
+    let mut reasons = Vec<i32>::new();
+    let v = var_of(a);
+    if self.level.get(v) > 0 {
+      self.seen.set(v, true);
+      let bottom = self.trail_lim.get(0);
+      let mut k = self.trail.len() - 1;
+      while k >= bottom {
+        let x = self.trail.get(k);
+        let u = var_of(x);
+        if self.seen.get(u) {
+          self.seen.set(u, false);
+          let r = self.reason.get(u);
+          if r == NONE {
+            self.failed.push(to_dimacs(x));
+            lits.push(negate(x));
+          } else {
+            reasons.push(r);
+            for j in 1..self.arena.get(r) {
+              let w = var_of(self.arena.get(r + HEADER + j));
+              if self.level.get(w) > 0 {
+                self.seen.set(w, true);
+              }
+            }
+          }
+        }
+        k -= 1;
+      }
+    }
+    if !self.proof_on {
+      return;
+    }
+    let mut hints = Vec<i32>::new();
+    self.stamp += 1i64;
+    let mark = self.stamp;
+    if reasons.len() == 0 {
+      self.add_unit_hint(v, &mut hints, mark);
+    }
+    for i in 0..reasons.len() {
+      self.add_unit_hints(reasons.get(i), &mut hints, mark);
+    }
+    let mut i = reasons.len() - 1;
+    while i >= 0 {
+      hints.push(self.arena.get(reasons.get(i) + 3));
+      i -= 1;
+    }
+    let _id = self.add_step(&lits, &hints);
   }
 
   // The hints of the clause that the last analysis learned from the conflict in `conflict`: the
@@ -2043,7 +2239,7 @@ impl Solver {
   // each has at most ELIM_CLAUSE_LIMIT literals. The resolvents replace the clauses, which stay in
   // `elim_clauses` for the model and for `restore`. Returns whether it eliminated `v`.
   fn try_eliminate(self : &mut Solver, v : i32) -> bool {
-    if self.theory.get(v) || self.eliminated.get(v) || self.values.get(2 * v) != UNSET {
+    if self.theory.get(v) || self.frozen.get(v) || self.eliminated.get(v) || self.values.get(2 * v) != UNSET {
       return false;
     }
     let p = 2 * v;
@@ -2596,19 +2792,31 @@ impl Solver {
         candidates += 1;
       }
     }
-    // The lowest LBD to delete, so that at most half of the candidates go.
+    // The clauses of the highest LBDs go, while they make at most half of the candidates. When
+    // the clauses of one LBD make more than half, so that none would go, the oldest of them go,
+    // half of the candidates.
     let mut threshold = MAX_LBD + 1;
     let mut deleting = 0;
     while threshold - 1 > KEEP_LBD && deleting + counts.get(threshold - 1) <= candidates / 2 {
       threshold -= 1;
       deleting += counts.get(threshold);
     }
+    let mut more = 0;
+    if deleting == 0 && threshold - 1 > KEEP_LBD {
+      more = candidates / 2;
+    }
     let mut kept = Vec<i32>::new();
     for i in 0..self.learnts.len() {
       let c = self.learnts.get(i);
       let flags = self.arena.get(c + 1);
       let unused = (flags & (HYPER | USED)) == HYPER;
-      if (unused || self.capped_lbd(c) >= threshold) && !self.locked(c) {
+      let lbd = self.capped_lbd(c);
+      let mut delete = unused || lbd >= threshold;
+      if !delete && more > 0 && lbd == threshold - 1 && !self.locked(c) {
+        delete = true;
+        more -= 1;
+      }
+      if delete && !self.locked(c) {
         self.arena.set(c + 1, flags | DELETED);
         self.wasted += HEADER + self.arena.get(c);
       } else {

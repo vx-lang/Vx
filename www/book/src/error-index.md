@@ -16,7 +16,7 @@ the test suite has one, a program that triggers it.
 
 ## Contents
 
-- [Warnings](#warnings) — `W1001`–`W1039` (30 codes)
+- [Warnings](#warnings) — `W1001`–`W1040` (31 codes)
 - [Parser Errors](#parser-errors) — `E1001`–`E1014` (14 codes)
 - [Name Resolution Errors](#name-resolution-errors) — `E2001`–`E2007` (7 codes)
 - [Type Errors](#type-errors) — `E3001`–`E3075` (73 codes)
@@ -24,7 +24,7 @@ the test suite has one, a program that triggers it.
 - [Safety Errors](#safety-errors) — `E5001`–`E5005` (5 codes)
 - [Topology/Hardware Errors](#topologyhardware-errors) — `E6001`–`E6046` (46 codes)
 - [Tensor/Math Errors](#tensormath-errors) — `E7001`–`E7004` (4 codes)
-- [Contract/Verification Errors](#contractverification-errors) — `E8001`–`E8017` (17 codes)
+- [Contract/Verification Errors](#contractverification-errors) — `E8001`–`E8018` (18 codes)
 
 ## Warnings
 
@@ -62,6 +62,7 @@ Reported without stopping the compile. A warning means the program is accepted b
 | [`W1037`](/errors/W1037/) | The tile of the sums of a lane matmul in a GPU kernel stays in shared memory, which makes the kernel slower. On a GPU with tensor cores, the compiler keeps the tile in registers when each use of the tile takes the row of its subgroup. The warning names the use or the matmul that keeps the tile in memory. With the tile in `Memory::REG`, the compiler keeps the tile in registers or reports an error (E6033). |
 | [`W1038`](/errors/W1038/) | A `tasks` block that can fail, whose value nothing uses. When the block fails, the code after it goes on, and nothing sees the error. |
 | [`W1039`](/errors/W1039/) | `?n` gives an extent the name of a constant or a const parameter. In the function, `n` is the extent, so the function cannot use the constant. |
+| [`W1040`](/errors/W1040/) | The SMT solver could not start, so the compiler could not prove a condition that needs it. The warning gives the reason once for the compile, and each failed proof gives its own error. `VX_SOLVER=z3` uses z3 in place of the solver written in Vx. |
 
 ## Parser Errors
 
@@ -149,7 +150,7 @@ Raised by the type checker. Vx performs no implicit numeric conversion, so many 
 | [`E3044`](/errors/E3044/) | A top-level `const` whose value is not known while compiling, or does not fit its declared type. A `const` holds a number or a `bool`: a literal, or arithmetic on literals and other `const`s. A `const` table holds a list of number literals, and is read one number at a time, as `TABLE[i]`. |
 | [`E3045`](/errors/E3045/) | An integer literal that does not fit its type, such as `300` for a `u8`. A `usize` holds 0 up to the largest `i64`. A literal with no suffix is at most an `i64`, unless the code around it gives it a type: write `0x8000_0000_0000_0000u64` for a `u64`. A literal that needs more than 64 bits needs a type that holds it, such as `u128` or `u256`. |
 | [`E3046`](/errors/E3046/) | A `for` loop over a tensor that is not a variable or a flat array literal, such as one a function call returns, or a nested array literal. The loop reads the tensor by index, so it needs a name: bind the tensor with `let` first. Also a loop over `&mut t`: the loop gives copies of the elements, so it cannot change them. |
-| [`E3047`](/errors/E3047/) | A `reshape` call the compiler cannot check: the new shape has a different number of elements than the tensor (without `PadMode::Pad` or `PadMode::Trim`), a size is not known while compiling, or the arguments are not a shape such as `[4, 4]` and an optional `PadMode`. |
+| [`E3047`](/errors/E3047/) | A `reshape` call the compiler cannot check: the new shape has a different number of elements than the tensor (without `PadMode::Pad` or `PadMode::Trim`), a size is not known while compiling, or the arguments are not a shape such as `[4, 4]` and an optional `PadMode`. Also a `broadcast` whose new shape does not fit the tensor: an extent of the tensor is neither 1 nor the extent of the new shape, lined up from the right, or the new shape has fewer axes. |
 | [`E3048`](/errors/E3048/) | An `if` with no `else` whose value is used, as in `let u = if c { .. };`. When the condition is false there is no branch to give a value. Add an `else`, or use the `if` as a statement. |
 | [`E3049`](/errors/E3049/) | Two impls of the same trait for the same type: `impl Describe for Point` written twice, in one module or in two. A type has one impl of a trait, so a call could not choose between them. Remove one. |
 | [`E3050`](/errors/E3050/) | A pattern inside a variant's payload that is not a name or `_`, such as the `3` in `Val(3)` or the `Inner::A(v)` in `Wrap(Inner::A(v))`. The compiler does not test such a pattern when it chooses an arm, so the arm would be taken for any payload. Bind the payload to a name and test it in the arm, with an `if` or another `match`. |
@@ -301,7 +302,8 @@ Raised when a `requires`, `ensures` or `invariant` clause cannot be discharged, 
 | [`E8015`](/errors/E8015/) | A `safe` extern function that returns a value of a type with an invariant, or takes a `&mut` or a `*mut` to such a value. C code does not keep the invariant, and a call of a `safe` function needs no `unsafe`. So C code could return or change such a value with no mark in the program. Remove `safe`, so that each call is in an `unsafe` block. |
 | [`E8016`](/errors/E8016/) | An `mlir!` block outside `unsafe` that the compiler cannot verify as safe. The compiler verifies a block whose operations are on a list of `arith` and `math` operations that give a defined result for every input, with no `overflow` or `fastmath` flags, and that takes and gives only numbers. Any other block goes in `unsafe { }`, because the compiler does not verify what its operations do. |
 | [`E8017`](/errors/E8017/) | A `comptime` block, or an assert that the compiler runs while compiling, that makes more than 200,000 calls in all, on every path that it tries. A function that calls itself two or more times at each level is the usual cause. |
+| [`E8018`](/errors/E8018/) | An `mlir!` block that uses a type name that starts with `!vx_fields`. The compiler gives these names to struct types in the MLIR that it generates. The names can change from one program to the next, so the block writes the struct type in full, such as `!llvm.struct<(i64, i64)>`. |
 
 ______________________________________________________________________
 
-213 diagnostics.
+215 diagnostics.

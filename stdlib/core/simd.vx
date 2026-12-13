@@ -36,18 +36,20 @@ macro_rules stamp_float_vector {
         };
       }
 
-      /// The smaller of the two values in each lane. NaN when either one is NaN.
+      /// The smaller of the two values in each lane. A NaN is ignored: the other value is the
+      /// answer, as for one number. For a +0 and a -0, either one can be the answer, as in Rust.
       pub fn min(self : <$n x $t>, other : <$n x $t>) -> <$n x $t> {
         return mlir!( inputs : (%a = self : vector<$n x $t>, %b = other : vector<$n x $t>), returns : <$n x $t>, dialects : ["arith"]) {
-          %r = arith.minimumf %a, %b : vector<$n x $t>
+          %r = arith.minnumf %a, %b : vector<$n x $t>
           macro.yield %r : vector<$n x $t>
         };
       }
 
-      /// The larger of the two values in each lane. NaN when either one is NaN.
+      /// The larger of the two values in each lane. A NaN is ignored: the other value is the
+      /// answer, as for one number. For a +0 and a -0, either one can be the answer, as in Rust.
       pub fn max(self : <$n x $t>, other : <$n x $t>) -> <$n x $t> {
         return mlir!( inputs : (%a = self : vector<$n x $t>, %b = other : vector<$n x $t>), returns : <$n x $t>, dialects : ["arith"]) {
-          %r = arith.maximumf %a, %b : vector<$n x $t>
+          %r = arith.maxnumf %a, %b : vector<$n x $t>
           macro.yield %r : vector<$n x $t>
         };
       }

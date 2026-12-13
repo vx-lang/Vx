@@ -191,6 +191,132 @@ fn cast_op(src: &ElementType, tgt: &ElementType) -> Option<&'static str> {
     }
 }
 
+/// Appends to `out` the MLIR text that converts `x`, one `src` number, to `tgt` with the rule of
+/// `as`, and returns the name of the result. Each name it makes starts with `p`. It returns `x`
+/// when the two types have one MLIR type. A cast to `usize` from an integer needs a check of its
+/// range, which this text does not make.
+fn element_cast_text(
+    out: &mut String,
+    p: &str,
+    x: &str,
+    src: &ElementType,
+    tgt: &ElementType,
+) -> Lowered<String> {
+    let s = mlir_scalar(src).ok_or(crate::emitter_gap!())?;
+    let t = mlir_scalar(tgt).ok_or(crate::emitter_gap!())?;
+    let r = format!("{p}r");
+    if src.is_float() && tgt.int_bits().is_some() && *tgt != ElementType::Bool {
+        float_to_integer_text(out, p, x, &r, src, tgt)?;
+        return Ok(r);
+    }
+    let op = cast_op(src, tgt).ok_or(crate::emitter_gap!())?;
+    if op.is_empty() {
+        return Ok(x.to_string());
+    }
+    // Two float types of one width (`f16` and `bf16`): neither `extf` nor `truncf` converts
+    // between them. f32 holds every value of both, so this rounds once.
+    if src.is_float() && tgt.is_float() && src.bits() == tgt.bits() {
+        *out += &format!(
+            "  {p}w = arith.extf {x} : {s} to f32\n  {r} = arith.truncf {p}w : f32 to {t}\n"
+        );
+        return Ok(r);
+    }
+    *out += &format!("  {r} = {op} {x} : {s} to {t}\n");
+    Ok(r)
+}
+
+/// Appends to `out` the MLIR text of `x as tgt` from a float `src`, named `n`, as
+/// `docs/lang/types.md` says. A cast to `usize` stops the program for NaN and for a value outside
+/// 0 to `i64::MAX`. Any other cast saturates: NaN gives 0, and a value outside `tgt` gives the
+/// nearest end of `tgt`. `arith.fptosi` alone gives poison there. Each name starts with `p`.
+fn float_to_integer_text(
+    out: &mut String,
+    p: &str,
+    a: &str,
+    n: &str,
+    src: &ElementType,
+    tgt: &ElementType,
+) -> Lowered<()> {
+    let s = mlir_scalar(src).ok_or(crate::emitter_gap!())?;
+    let t = mlir_scalar(tgt).ok_or(crate::emitter_gap!())?;
+    let bits = tgt.int_bits().ok_or(crate::emitter_gap!())?;
+    // The compares are in f32, which holds each value of the narrower floats and each bound
+    // below up to 2^64. An f64 source, or a target wider than 64 bits, needs f64. A GPU such
+    // as Apple's has no f64.
+    let w = if s == "f64" || bits > 64 {
+        "f64"
+    } else {
+        "f32"
+    };
+    let mut x = a.to_string();
+    if s != "f32" && s != "f64" {
+        *out += &format!("  {p}f32 = arith.extf {x} : {s} to f32\n");
+        x = format!("{p}f32");
+    }
+    if w == "f64" && s != "f64" {
+        *out += &format!("  {p}f64 = arith.extf {x} : f32 to f64\n");
+        x = format!("{p}f64");
+    }
+    // The bit pattern of a bound, which MLIR reads back without rounding. Each bound is a power
+    // of two, so f32 holds it exactly too.
+    let float = |v: f64| match w {
+        "f64" => format!("0x{:016X}", v.to_bits()),
+        _ => format!("0x{:08X}", (v as f32).to_bits()),
+    };
+    if *tgt == ElementType::USize {
+        *out += &format!(
+            "  {p}zero = arith.constant {} : {w}\n  \
+             {p}end = arith.constant {} : {w}\n  \
+             {p}nonnegative = arith.cmpf oge, {x}, {p}zero : {w}\n  \
+             {p}below = arith.cmpf olt, {x}, {p}end : {w}\n  \
+             {p}fits = arith.andi {p}nonnegative, {p}below : i1\n  \
+             cf.assert {p}fits, \"cast to usize is out of range\"\n  \
+             {n} = arith.fptoui {x} : {w} to {t}\n",
+            float(0.0),
+            float(2f64.powi(63)),
+        );
+        return Ok(());
+    }
+    let signed = tgt.is_signed_int();
+    let (low, high, op) = if signed {
+        let end = 2f64.powi(bits as i32 - 1);
+        (-end, end, "arith.fptosi")
+    } else {
+        (0.0, 2f64.powi(bits as i32), "arith.fptoui")
+    };
+    // The ends of `T`: all ones, and for a signed type all ones shifted right by one.
+    let (min, max) = if signed {
+        (format!("{p}min"), format!("{p}max"))
+    } else {
+        (format!("{p}zero"), format!("{p}ones"))
+    };
+    *out += &format!(
+        "  {p}low = arith.constant {} : {w}\n  \
+         {p}high = arith.constant {} : {w}\n  \
+         {p}nan = arith.cmpf uno, {x}, {x} : {w}\n  \
+         {p}under = arith.cmpf olt, {x}, {p}low : {w}\n  \
+         {p}over = arith.cmpf oge, {x}, {p}high : {w}\n  \
+         {p}in = {op} {x} : {w} to {t}\n  \
+         {p}zero = arith.constant 0 : {t}\n  \
+         {p}ones = arith.constant -1 : {t}\n",
+        float(low),
+        float(high),
+    );
+    if signed {
+        *out += &format!(
+            "  {p}one = arith.constant 1 : {t}\n  \
+             {p}max = arith.shrui {p}ones, {p}one : {t}\n  \
+             {p}min = arith.xori {p}max, {p}ones : {t}\n"
+        );
+    }
+    *out += &format!(
+        "  {p}top = arith.select {p}over, {max}, {p}in : {t}\n  \
+         {p}ends = arith.select {p}under, {min}, {p}top : {t}\n  \
+         {n} = arith.select {p}nan, {p}zero, {p}ends : {t}\n"
+    );
+    Ok(())
+}
+
 /// Recover the element type a type-stream GID stands for: the flat-driven counterpart of reading
 /// a scalar type off the AST.
 fn elem_of_gid(gid: TypeId) -> Option<ElementType> {
@@ -1364,6 +1490,10 @@ pub fn subspaces_from_env(env: &crate::hir::GlobalAstEnv) -> Vec<SubspaceInfo> {
     out
 }
 
+/// The start of the name of each struct type alias that the code generator writes,
+/// `!vx_fields<k>`. An `mlir!` block cannot use these names (E8018).
+pub(crate) const STRUCT_ALIAS_PREFIX: &str = "!vx_fields";
+
 impl EmitCtx {
     /// Give each struct type in `aggs` an alias `!vx_fields<k>`. A field access writes the alias,
     /// so the text of a wide struct is not written once for each access. The types are numbered in
@@ -1383,7 +1513,7 @@ impl EmitCtx {
             .iter()
             .map(|(gid, t)| {
                 let k = index[t.as_str()];
-                (*gid, (k, format!("!vx_fields{k}")))
+                (*gid, (k, format!("{STRUCT_ALIAS_PREFIX}{k}")))
             })
             .collect();
         self.struct_alias_tys = tys.into_iter().map(str::to_string).collect();
@@ -2164,7 +2294,7 @@ pub fn emit_module_mlir(
     // Only field accesses generated by the compiler request these definitions.
     for k in used_aliases {
         if let Some(ty) = ctx.struct_alias_tys.get(k) {
-            aliases += &format!("!vx_fields{k} = {ty}\n");
+            aliases += &format!("{STRUCT_ALIAS_PREFIX}{k} = {ty}\n");
         }
     }
     const CLOSE: &str = "}\n";
@@ -2520,6 +2650,9 @@ pub(crate) struct FnEmit<'a> {
     /// Scalar-only today (`ElementType`); widening it to tensor/aggregate types is future work
     /// (#200).
     pub(crate) etypes: Vec<Option<ElementType>>,
+    /// The type of the value in each register: the type of the instruction that made it. A
+    /// tensor's memref keeps no sign, so a comparison of two tensors reads the sign here.
+    pub(crate) reg_type: Vec<Option<TypeId>>,
     /// The aggregate GID for each register that is a struct-slot pointer (from an aggregate
     /// `Alloca`), so a `FieldLoad`/`FieldStore` on that slot recovers the struct's `!llvm.struct`
     /// type and field indices. The aggregate analogue of `etypes` (kept separate: struct slots are
@@ -3086,6 +3219,10 @@ pub fn emit_function_mlir(
         used_struct_aliases,
         names: vec![String::new(); hir.len()],
         etypes: vec![None; hir.len()],
+        reg_type: hir
+            .iter()
+            .map(|ins| types.get(ins.type_idx.0 as usize).copied())
+            .collect(),
         agg_of: vec![None; hir.len()],
         agg_val_of: vec![None; hir.len()],
         mem_of: vec![None; hir.len()],

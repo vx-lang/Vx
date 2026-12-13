@@ -1056,18 +1056,19 @@ impl<'a> ProvWalk<'a> {
 /// any worker on any function, in any order. It reads no struct field and no call; see
 /// [`compute_return_provenance_with`] for that.
 pub fn compute_return_provenance(func: &Function) -> ReturnProvenance {
-    compute_return_provenance_with(func, &Decls::default(), &|_| None)
+    compute_return_provenance_with(func, &Decls::default(), &|_| None, &|_| 0)
 }
 
-/// As [`compute_return_provenance`], reading the fields of structs from `decls` and what a called
-/// function returns from `callee`. The borrow clauses that `func` writes replace what the walk
-/// infers for the parameters they name.
+/// As [`compute_return_provenance`], reading the fields of structs from `decls`, what a called
+/// function returns from `callee`, and the parameters it stores nowhere from `not_kept`. The
+/// borrow clauses that `func` writes replace what the walk infers for the parameters they name.
 pub fn compute_return_provenance_with(
     func: &Function,
     decls: &Decls,
     callee: &dyn Fn(&str) -> Option<ReturnProvenance>,
+    not_kept: &dyn Fn(&str) -> u32,
 ) -> ReturnProvenance {
-    let inferred = infer_return_provenance(func, decls, callee);
+    let inferred = infer_return_provenance(func, decls, callee, not_kept);
     crate::hir::check::borrow_clauses::apply_written_clauses(func, inferred)
 }
 
@@ -1076,11 +1077,12 @@ pub fn infer_return_provenance(
     func: &Function,
     decls: &Decls,
     callee: &dyn Fn(&str) -> Option<ReturnProvenance>,
+    not_kept: &dyn Fn(&str) -> u32,
 ) -> ReturnProvenance {
     if !can_hold_reference(&func.return_type) {
         return ReturnProvenance::NotAReference;
     }
-    walk_body(func, decls, callee, &|_| 0).result
+    walk_body(func, decls, callee, not_kept).result
 }
 
 /// What the walk finds in a body: the checker proves the borrow clauses of the function against
@@ -1163,7 +1165,7 @@ pub fn provenance_map<'a>(
         }
         map.insert(
             f.name.clone(),
-            compute_return_provenance_with(f, decls, &|_| None),
+            compute_return_provenance_with(f, decls, &|_| None, &|_| 0),
         );
     }
     map
@@ -1187,7 +1189,8 @@ pub fn refine_through_calls(
     for _ in 0..16 {
         let mut changed = false;
         for f in &funcs {
-            let prov = compute_return_provenance_with(f, decls, &|name| map.get(name).copied());
+            let prov =
+                compute_return_provenance_with(f, decls, &|name| map.get(name).copied(), &|_| 0);
             if map.get(&f.name) != Some(&prov) {
                 map.insert(f.name.clone(), prov);
                 changed = true;
@@ -1221,7 +1224,7 @@ pub fn method_provenance_map<'i>(
     let mut map = HashMap::new();
     for ib in impls {
         for m in ib.methods.iter().filter(|m| !m.body.is_empty()) {
-            let prov = compute_return_provenance_with(m, decls, &callee);
+            let prov = compute_return_provenance_with(m, decls, &callee, &|_| 0);
             // Two impls under one name are an error. Neither summary is chosen.
             map.entry(method_key(ib, m.name.as_ref()))
                 .and_modify(|p| {
@@ -1254,7 +1257,7 @@ mod tests {
             .find(|f| f.name.as_ref() == fname)
             .expect("function present");
         let decls = Decls::new(&program.structs, &program.enums);
-        compute_return_provenance_with(f, &decls, &|_| None)
+        compute_return_provenance_with(f, &decls, &|_| None, &|_| 0)
     }
 
     fn from(into: u32, held: u32) -> ReturnProvenance {
@@ -1389,6 +1392,73 @@ mod tests {
     #[test]
     fn a_struct_that_holds_the_receiver_keeps_it() {
         assert_eq!(summarize(VEC, "iter"), from(0b1, 0));
+    }
+
+    /// `take` reads an element through a raw pointer, as `vec_take` in `stdlib/std/vec.vx` does.
+    /// `remember` stores its raw pointer in `k`.
+    const TAKE: &str = "
+        enum Option<T> { Some(T), None }
+        struct Vec<T> { data : *mut T, len : i32, capacity : i32 }
+        struct Keeper<T> { p : *mut T }
+        fn take<T>(data : *mut T, index : i32) -> T {
+          return unsafe { data[index] };
+        }
+        fn remember<T>(k : &mut Keeper<T>, data : *mut T) -> i32 {
+          k.p = data;
+          return 0;
+        }
+        fn pop<T>(self : &mut Vec<T>) -> Option<T> {
+          self.len = self.len - 1;
+          return Option<T>::Some(unsafe { take(self.data, self.len) });
+        }
+    ";
+
+    /// What the walk proves about which parameters of `fname` its body stores nowhere.
+    fn not_kept_of(src: &str, fname: &str) -> u32 {
+        let program = parse(src);
+        let f = program
+            .functions
+            .iter()
+            .find(|f| f.name.as_ref() == fname)
+            .expect("function present");
+        let decls = Decls::new(&program.structs, &program.enums);
+        crate::hir::check::borrow_clauses::inferred_not_kept(f, &decls, &|_| None, &|_| 0)
+    }
+
+    #[test]
+    fn a_raw_pointer_that_the_body_only_reads_through_is_not_kept() {
+        assert_eq!(not_kept_of(TAKE, "take"), 0b1);
+    }
+
+    #[test]
+    fn a_raw_pointer_that_the_body_stores_is_kept() {
+        // `k` is not stored, and `data` is.
+        assert_eq!(not_kept_of(TAKE, "remember"), 0b01);
+    }
+
+    #[test]
+    fn an_element_taken_through_a_call_that_keeps_no_pointer_holds_what_the_receiver_holds() {
+        let program = parse(TAKE);
+        let pop = program
+            .functions
+            .iter()
+            .find(|f| f.name.as_ref() == "pop")
+            .expect("function present");
+        let decls = Decls::new(&program.structs, &program.enums);
+        let take_summary = summarize(TAKE, "take");
+        assert_eq!(take_summary, from(0, 0b1));
+        let callee = |name: &str| (name == "take").then_some(take_summary);
+        let take_keeps_nothing = |name: &str| if name == "take" { 0b1 } else { 0 };
+        // Without the fact about `take`, the call may store `self.data`, and the walk cannot
+        // follow what the body reads after it.
+        assert_eq!(
+            compute_return_provenance_with(pop, &decls, &callee, &|_| 0),
+            ReturnProvenance::AnyParam
+        );
+        assert_eq!(
+            compute_return_provenance_with(pop, &decls, &callee, &take_keeps_nothing),
+            from(0, 0b1)
+        );
     }
 
     #[test]

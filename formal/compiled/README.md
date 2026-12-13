@@ -27,9 +27,12 @@ the atomic orders that vxc chose.
 Stubs, in `harness.c`:
 
 - A `spawn` is a `pthread_create`, and the end of a `tasks` block joins each thread.
-- `wait_while` and `wake_all` work as the Rust runtime does: a lock and a count of wakes. A wait
-  sleeps until a wake. With `--check-liveness`, GenMC reports a thread that sleeps forever, so a
-  lost wake is an error.
+- `wait_while` and `wake_all` work as the Rust runtime does for one word: a lock and a count of the
+  wakes of each word. A wait sleeps until a wake of its word. With `--check-liveness`, GenMC
+  reports a thread that sleeps forever, so a lost wake, or a wake of the wrong word, is an error.
+- `lock_spins` gives 1, so a `lock` reads `serving` at most once before it sleeps. The runtime
+  gives 10000. Each of these reads only looks at `serving`, so one read checks the same orders,
+  and GenMC explores far fewer executions.
 - No block is cancelled, and the clock does not move. So the paths for a cancel and a deadline
   are not checked.
 - `malloc`, `free` and `llvm.memset` go to the versions of GenMC.
@@ -45,12 +48,14 @@ GenMC cannot read IR that loads or stores a whole struct, so the script optimize
 
 ## Results
 
+The time is for both levels, on an Intel Xeon 6975P-C.
+
 | Client | Executions at each level | Time |
 | --- | --- | --- |
-| `mutex_three_tasks.vx` | 33678 | 21 s |
-| `semaphore_three_tasks.vx` | 15690, and 538 blocked | 15 s |
-| `channel_keeps_the_order_of_one_sender.vx` | 15537 | 10 s |
-| `arc_two_holders.vx` | 4 | < 1 s |
+| `mutex_three_tasks.vx` | 251556 | 5 min 40 s |
+| `semaphore_three_tasks.vx` | 15690, and 538 blocked | 18 s |
+| `channel_keeps_the_order_of_one_sender.vx` | 6399 | 10 s |
+| `arc_two_holders.vx` | 4 | 1 s |
 
 GenMC stops an execution as blocked when a loop runs again and nothing changed. In the semaphore,
 this is probably a task that wakes, finds no free permit and sleeps again.
@@ -63,6 +68,9 @@ Each of these changes to a copy of the library made the check fail:
   Without the flag the check passes, because a `Relaxed` read is an `Acquire` read.
 - The drop of the guard adds to `serving` with `Relaxed`: a lost wake.
 - The drop of the guard wakes only when two threads sleep: a lost wake.
+- The drop of the guard changes the turn word of the next ticket, but wakes only the turn word
+  after it: a thread that sleeps forever. With one count of wakes for all words, this passed.
+- `lock` reads `serving` before it adds 1 to `sleepers`: a lost wake.
 - `acquire` takes a permit with `Relaxed`, with `-fweak-relaxed-atomics`: a data race on the value.
   Without the flag the check passes.
 - The drop of a `Permit` gives the permit back with `Relaxed`: a data race on the value.
