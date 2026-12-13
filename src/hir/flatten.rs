@@ -1095,14 +1095,8 @@ impl<'r> Lowerer<'r> {
     }
 
     fn emit_print(&mut self, v: Val) -> Lowered<()> {
-        // A rank-0 tensor prints as a bare scalar on the AST path (its `vx.transfer` never
-        // materializes the buffer); the flat memref print would render differently, so the
-        // program stays on the oracle. (Vx#396)
-        if matches!(&v.ty, LoweredTy::Tensor { shape, .. } if shape.is_empty()) {
-            return Err(Decline::TypeNotModelled {
-                what: "printing a rank-0 tensor",
-            });
-        }
+        // A rank-0 tensor prints its one value, as the legacy code generator prints it.
+        let v = self.read_rank0(v);
         let type_idx = TypeIdx(self.types.len() as u32);
         self.types.push(v.ty.gid());
         if let LoweredTy::Tensor { elem, shape } = &v.ty {
