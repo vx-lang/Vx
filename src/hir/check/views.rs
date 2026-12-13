@@ -30,6 +30,8 @@ pub(crate) struct View {
     /// already holds its own borrow of them.
     pub(crate) behind: Vec<(String, Vec<String>)>,
     pub(crate) provenance: Option<RefProvenance>,
+    /// A broadcast, or a view made from one. It repeats elements, so they are not in one block.
+    pub(crate) repeats: bool,
 }
 
 /// View borrows resolved from a `let` initializer before the new binding shadows an outer name.
@@ -66,6 +68,7 @@ impl View {
                 (Some(a), Some(b)) => Some(RefProvenance::join(a, b)),
                 (a, b) => a.or(b),
             };
+            joined.repeats |= v.repeats;
         }
         Some(joined)
     }
@@ -100,10 +103,12 @@ impl<'a> TypeChecker<'a> {
                 if (mc.method_name.as_ref() == "reshape" && !mc.is_padding_reshape())
                     || mc.method_name.as_ref() == "broadcast" =>
             {
-                match &*mc.base {
-                    Expr::Identifier(id) => Some(self.view_into(id.name.to_string(), Vec::new())),
-                    base => self.view_of(base, ty),
-                }
+                let mut view = match &*mc.base {
+                    Expr::Identifier(id) => self.view_into(id.name.to_string(), Vec::new()),
+                    base => self.view_of(base, ty)?,
+                };
+                view.repeats |= mc.method_name.as_ref() == "broadcast";
+                Some(view)
             }
             Expr::If(i) => {
                 let mut views = self.tail_views(&i.then_block, ty);
@@ -144,6 +149,7 @@ impl<'a> TypeChecker<'a> {
                 owners: extend(&outer.owners),
                 behind: extend(&outer.behind),
                 provenance: outer.provenance,
+                repeats: outer.repeats,
             };
         }
         let root_ty = self.lookup(&root).map(|(t, _)| t.clone());
@@ -164,6 +170,7 @@ impl<'a> TypeChecker<'a> {
                 owners: vec![(root, path)],
                 behind,
                 provenance,
+                repeats: false,
             };
         }
         let provenance = match root_ty {
@@ -176,6 +183,7 @@ impl<'a> TypeChecker<'a> {
             owners: vec![(root, path)],
             behind: Vec::new(),
             provenance,
+            repeats: false,
         }
     }
 
@@ -431,6 +439,68 @@ impl<'a> TypeChecker<'a> {
                 ),
                 Some(crate::diagnostic::SourceSpan::from_ast_span(&arg.span())),
             );
+        }
+    }
+
+    /// Whether `expr` is a broadcast, or a view made from one, such as a row of it. A broadcast
+    /// repeats elements with a stride of 0, so its elements are not in one block of memory.
+    pub(crate) fn repeats(&self, expr: &Expr) -> bool {
+        let tail = |stmts: &[Statement]| matches!(stmts.last(), Some(Statement::ExprStmt(e)) if !e.has_semi && self.repeats(&e.expr));
+        match expr {
+            Expr::MethodCall(mc) => match mc.method_name.as_ref() {
+                "broadcast" => true,
+                "reshape" => self.repeats(&mc.base),
+                _ => false,
+            },
+            Expr::Identifier(id) => self
+                .borrow
+                .views
+                .get(id.name.as_ref())
+                .is_some_and(|v| v.repeats),
+            Expr::IndexAccess(ix) => self.repeats(&ix.base),
+            Expr::MemberAccess(m) => self.repeats(&m.base),
+            Expr::Borrow(b) => self.repeats(&b.expr),
+            Expr::If(i) => tail(&i.then_block) || tail(i.else_block.as_deref().unwrap_or(&[])),
+            Expr::Match(m) => m.arms.iter().any(|a| tail(&a.body)),
+            _ => false,
+        }
+    }
+
+    /// E4018 when `expr`, a tensor of type `ty`, is a broadcast or a view made from one, and goes
+    /// to `to`, which needs the elements in one block of memory.
+    pub(crate) fn check_not_a_broadcast(&mut self, expr: &Expr, ty: &Type, to: &str) {
+        let tensor = match ty {
+            Type::Borrow { inner, .. } | Type::Ref(inner, _) => inner.as_ref(),
+            t => t,
+        };
+        if self.speculating || !matches!(tensor, Type::Tensor(..)) || !self.repeats(expr) {
+            return;
+        }
+        self.errors.error_with_code(
+            crate::diagnostic::DiagnosticCode::E4018,
+            format!(
+                "this is a broadcast, or a view made from one, and {to} needs the elements of a \
+                 tensor in one block of memory. A broadcast repeats its elements and does not \
+                 copy them. Pass a copy, made with `.clone()`"
+            ),
+            Some(crate::diagnostic::SourceSpan::from_ast_span(&expr.span())),
+        );
+    }
+
+    /// E4018 for each argument of a call to `callee` that is a broadcast, or a view made from
+    /// one. A view of a variable that a parameter takes by value already gets E4011.
+    pub(crate) fn check_broadcasts_passed(
+        &mut self,
+        callee: &str,
+        params: &[Type],
+        args: &[&Expr],
+    ) {
+        for (param, arg) in params.iter().zip(args) {
+            let by_value = !matches!(param, Type::Borrow { .. } | Type::Ref(..));
+            if by_value && self.view_of(arg, param).is_some() {
+                continue;
+            }
+            self.check_not_a_broadcast(arg, param, &format!("`{callee}`"));
         }
     }
 }
