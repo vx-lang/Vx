@@ -31,6 +31,39 @@ func.func @add_after_a_read(%n: index) -> f32 {
   return %t : f32
 }
 
+// The same in 2-D, with sizes known only at run time. The add gets one check for each dimension.
+// The loop that reads `%b` must come after both checks.
+// CHECK-LABEL: func.func @add_2d_after_a_read
+// CHECK: %[[B:.*]] = memref.alloc(%arg2, %arg3)
+// CHECK-NOT: affine.load %[[B]]
+// CHECK: vx.check_same_size
+// CHECK-NOT: affine.load %[[B]]
+// CHECK: vx.check_same_size
+// CHECK-NOT: affine.load %[[B]]
+// CHECK: affine.for
+// CHECK: affine.load %[[B]]
+func.func @add_2d_after_a_read(%m: index, %n: index, %p: index, %q: index) -> f32 {
+  %one = arith.constant 1.0 : f32
+  %a = memref.alloc() : memref<8x8xf32>
+  %b = memref.alloc(%p, %q) : memref<?x?xf32>
+  %c = memref.alloc(%m, %n) : memref<?x?xf32>
+  linalg.fill ins(%one : f32) outs(%b : memref<?x?xf32>)
+  linalg.fill ins(%one : f32) outs(%a : memref<8x8xf32>)
+  %first = affine.load %a[0, 0] : memref<8x8xf32>
+  linalg.generic {indexing_maps = [affine_map<(d0, d1) -> (d0, d1)>, affine_map<(d0, d1) -> (d0, d1)>, affine_map<(d0, d1) -> (d0, d1)>], iterator_types = ["parallel", "parallel"]}
+    ins(%a, %b : memref<8x8xf32>, memref<?x?xf32>) outs(%c : memref<?x?xf32>) {
+  ^bb0(%x: f32, %y: f32, %z: f32):
+    %s = arith.addf %x, %y : f32
+    linalg.yield %s : f32
+  }
+  %r = affine.load %c[0, 0] : memref<?x?xf32>
+  %t = arith.addf %r, %first : f32
+  memref.dealloc %a : memref<8x8xf32>
+  memref.dealloc %b : memref<?x?xf32>
+  memref.dealloc %c : memref<?x?xf32>
+  return %t : f32
+}
+
 // With nothing between the fill of `%a` and the add, they still join into one loop, after the
 // check.
 // CHECK-LABEL: func.func @fill_then_add

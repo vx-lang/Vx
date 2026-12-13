@@ -14872,7 +14872,46 @@ struct FuseAndTileLoopsPass
         reason = "a buffer that a loop uses has a user in another block";
       return reason ? WalkResult::interrupt() : WalkResult::advance();
     });
+    if (!reason && fusionWouldCompareAnUnknownAccess(func))
+      reason = "a loop next to another loop holds an op that reads or writes "
+               "memory, and is no load or store";
     return reason;
+  }
+
+  // True if fusion would compare a loop nest that holds an op that reads or
+  // writes memory, and is no load or store. Fusion compares the loop nests of
+  // a block with two or more of them. For each read and write it finds the
+  // buffer, but it knows how only for a load or a store. Any other op, such as
+  // a size check, crashed vxc.
+  static bool fusionWouldCompareAnUnknownAccess(func::FuncOp func) {
+    WalkResult result = func.walk([](Block *block) {
+      auto loops = block->getOps<affine::AffineForOp>();
+      if (loops.empty() || llvm::hasSingleElement(loops))
+        return WalkResult::advance();
+      for (affine::AffineForOp loop : loops)
+        if (loop.walk([](Operation *op) {
+                  return fusionKnowsTheBuffer(op) ? WalkResult::advance()
+                                                  : WalkResult::interrupt();
+                })
+                .wasInterrupted())
+          return WalkResult::interrupt();
+      return WalkResult::advance();
+    });
+    return result.wasInterrupted();
+  }
+
+  // False if `op` reads or writes memory, and fusion cannot find the buffer.
+  static bool fusionKnowsTheBuffer(Operation *op) {
+    if (isa<affine::AffineReadOpInterface, affine::AffineWriteOpInterface,
+            memref::LoadOp, memref::StoreOp>(op))
+      return true;
+    auto effects = dyn_cast<MemoryEffectOpInterface>(op);
+    if (!effects)
+      return op->hasTrait<OpTrait::HasRecursiveMemoryEffects>() ||
+             llvm::none_of(op->getOperandTypes(),
+                           [](Type t) { return isa<MemRefType>(t); });
+    return !effects.hasEffect<MemoryEffects::Read>() &&
+           !effects.hasEffect<MemoryEffects::Write>();
   }
 
   // True if an `affine.for` in one block uses `buffer`, and another block of
