@@ -1,0 +1,21 @@
+//===- a_number_for_a_rank_zero_tensor_must_fit_its_element.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A number for a rank-0 tensor takes the element type of the tensor, so it must fit that type.
+// A number with a type suffix keeps the type of its suffix.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+// CHECK: E3001{{.*}}:19:3: 'x' is declared Tensor<f64, []> but its initializer is f32
+// CHECK: E3045{{.*}}:17:28: 300 does not fit `u8`
+// CHECK: E3045{{.*}}:18:28: -1 does not fit `u8`
+
+fn main() -> i32 {
+  let u : Tensor<u8, []> = 300;
+  let v : Tensor<u8, []> = -1;
+  let x : Tensor<f64, []> = 1.0f32;
+  return 0;
+}

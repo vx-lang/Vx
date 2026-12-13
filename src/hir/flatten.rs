@@ -1367,6 +1367,16 @@ impl<'r> Lowerer<'r> {
                     let v = self.emit_typed(Opcode::SlotLoad, reg, Register(0), ty, 0);
                     (v.reg, from_payload)
                 }
+                // A rank-0 tensor that an operator gave is its one value, a number. It holds no
+                // memory to free.
+                Some(Binding::Reg(Val {
+                    ty: LoweredTy::Scalar(_),
+                    ..
+                }))
+                | Some(Binding::Slot {
+                    ty: LoweredTy::Scalar(_),
+                    ..
+                }) => return Ok(()),
                 _ => {
                     return Err(Decline::Unsupported {
                         what: "a drop of a tensor not held in a register",
@@ -1776,9 +1786,14 @@ impl<'r> Lowerer<'r> {
                 }
             }
             Expr::BinaryOp(b) => {
-                let l = self.lower_expr(&b.lhs)?;
+                // `h as f32` on a half tensor: the operator reads `h`, and the code generator
+                // converts each element in its loop, so the cast makes no copy of `h`.
+                let (lhs, lhs_widened) = crate::syntax::expr::binary_operand(&b.lhs, &b.op);
+                let (rhs, rhs_widened) = crate::syntax::expr::binary_operand(&b.rhs, &b.op);
+                let widened = lhs_widened || rhs_widened;
+                let l = self.lower_expr(lhs)?;
                 let l = self.read_rank0(l);
-                let r = self.lower_expr(&b.rhs)?;
+                let r = self.lower_expr(rhs)?;
                 let r = self.read_rank0(r);
                 let op = binop_opcode(&b.op).ok_or(Decline::Unsupported {
                     what: "this binary operator",
@@ -1787,20 +1802,11 @@ impl<'r> Lowerer<'r> {
                 // carries the left operand's type. When either operand is a tensor the op is
                 // *elementwise* and the result is the tensor type (a scalar operand broadcasts) -- an
                 // arith opcode with a tensor result type is the flat HIR's elementwise form, mirroring
-                // `arith.mulf` on a vector in codegen. A rank-1 HALF tensor with an operand of
-                // another float type gives f32, as the checker types it, and codegen loads the
-                // half row through an extf. Two operands of one type keep that type.
-                let elem_of = |t: &LoweredTy| match t {
-                    LoweredTy::Scalar(e) | LoweredTy::Tensor { elem: e, .. } => Some(e.clone()),
-                    _ => None,
-                };
-                let mixed = elem_of(&l.ty) != elem_of(&r.ty);
+                // `arith.mulf` on a vector in codegen. With a half tensor read for `h as f32`, the
+                // result is f32, and codegen converts each half element as it reads it.
                 let widen = |t: &LoweredTy| -> LoweredTy {
                     match t {
-                        LoweredTy::Tensor {
-                            elem: ElementType::F16 | ElementType::BF16,
-                            shape,
-                        } if mixed && shape.len() == 1 => LoweredTy::Tensor {
+                        LoweredTy::Tensor { shape, .. } if widened => LoweredTy::Tensor {
                             elem: ElementType::F32,
                             shape: shape.clone(),
                         },
@@ -1855,6 +1861,14 @@ impl<'r> Lowerer<'r> {
                     let ty = LoweredTy::Vector {
                         elem: ElementType::Bool,
                         lanes: *lanes,
+                    };
+                    return Ok(self.emit_typed(Opcode::Cmp, l.reg, rhs.reg, ty, rel_code(&r.op)));
+                }
+                // Two tensors compare element by element, and give a tensor of `bool`.
+                if let LoweredTy::Tensor { shape, .. } = &l.ty {
+                    let ty = LoweredTy::Tensor {
+                        elem: ElementType::Bool,
+                        shape: shape.clone(),
                     };
                     return Ok(self.emit_typed(Opcode::Cmp, l.reg, rhs.reg, ty, rel_code(&r.op)));
                 }
@@ -1920,6 +1934,14 @@ impl<'r> Lowerer<'r> {
                         shape: shape.clone(),
                     };
                     return Ok(self.emit_typed(Opcode::TensorCast, v.reg, Register(0), ty, 0));
+                }
+                // `v as f32` on a vector: a vector of the same count of lanes.
+                if let LoweredTy::Vector { lanes, .. } = &v.ty {
+                    let ty = LoweredTy::Vector {
+                        elem: target,
+                        lanes: *lanes,
+                    };
+                    return Ok(self.emit_typed(Opcode::Cast, v.reg, Register(0), ty, 0));
                 }
                 Ok(self.emit_value(Opcode::Cast, v.reg, Register(0), target, 0))
             }
@@ -2648,7 +2670,12 @@ impl<'r> Lowerer<'r> {
                 self.lower_print(&p.args, &p.precisions, true, p.to_stderr)?;
                 Ok(self.emit_value(Opcode::Const, Register(0), Register(0), ElementType::I32, 0))
             }
-            Expr::MethodCall(mc) if matches!(mc.method_name.as_ref(), "reshape" | "transpose") => {
+            Expr::MethodCall(mc)
+                if matches!(
+                    mc.method_name.as_ref(),
+                    "reshape" | "transpose" | "broadcast"
+                ) =>
+            {
                 self.lower_tensor_reshape(mc)
             }
             Expr::MethodCall(mc)
@@ -2744,11 +2771,32 @@ impl<'r> Lowerer<'r> {
                 Some(l)
             }
             Expr::UnaryOp(u) => self.infer_expr_ty_in(&u.expr, locals),
-            Expr::RelationalOp(_) => Some(LoweredTy::Scalar(ElementType::Bool)),
+            // A comparison of two vectors or two tensors gives a `bool` for each element.
+            Expr::RelationalOp(r) => match self.infer_expr_ty_in(&r.lhs, locals) {
+                Some(LoweredTy::Vector { lanes, .. }) => Some(LoweredTy::Vector {
+                    elem: ElementType::Bool,
+                    lanes,
+                }),
+                Some(LoweredTy::Tensor { shape, .. }) if !shape.is_empty() => {
+                    Some(LoweredTy::Tensor {
+                        elem: ElementType::Bool,
+                        shape,
+                    })
+                }
+                _ => Some(LoweredTy::Scalar(ElementType::Bool)),
+            },
             Expr::LogicalOp(_) => Some(LoweredTy::Scalar(ElementType::Bool)),
             Expr::StructInit(si) => self.lower_ty_synth(&struct_literal_ty(si)),
             Expr::Topology(_) => Some(LoweredTy::Scalar(ElementType::I32)),
-            Expr::AsCast(c) => Some(LoweredTy::Scalar(scalar_of(&c.target_ty)?)),
+            // A cast of a vector or a tensor keeps its shape.
+            Expr::AsCast(c) => {
+                let elem = scalar_of(&c.target_ty)?;
+                Some(match self.infer_expr_ty_in(&c.expr, locals) {
+                    Some(LoweredTy::Vector { lanes, .. }) => LoweredTy::Vector { elem, lanes },
+                    Some(LoweredTy::Tensor { shape, .. }) => LoweredTy::Tensor { elem, shape },
+                    _ => LoweredTy::Scalar(elem),
+                })
+            }
             Expr::FunctionCall(fc) => match crate::syntax::task_join_handle(e) {
                 Some(h) => self.infer_expr_ty_in(h, locals),
                 None => {
@@ -6697,7 +6745,8 @@ impl<'r> Lowerer<'r> {
     /// with the new sizes over the same buffer, or the axes permuted, which the emitter copies
     /// into a fresh contiguous buffer, as the oracle does. The extents and the permutation are
     /// literals. `PadMode::Trim` is a view like any reshape; `PadMode::Pad` and `t.pad([dims..])`
-    /// make a new tensor.
+    /// make a new tensor. `t.broadcast([dims..])` is a view too, and `t` may have a run-time
+    /// extent, which the emitter checks.
     fn lower_tensor_reshape(&mut self, mc: &crate::syntax::MethodCallExpr) -> Lowered<Val> {
         let src = self.lower_expr(&mc.base)?;
         let LoweredTy::Tensor { elem, shape } = &src.ty else {
@@ -6705,7 +6754,8 @@ impl<'r> Lowerer<'r> {
                 what: "a reshape of something that is not a tensor",
             });
         };
-        if shape.iter().any(|d| d == DYN_DIM) {
+        let broadcast = mc.method_name.as_ref() == "broadcast";
+        if !broadcast && shape.iter().any(|d| d == DYN_DIM) {
             return Err(Decline::TypeNotModelled {
                 what: "a reshape of a tensor with a run-time extent",
             });
@@ -6732,6 +6782,17 @@ impl<'r> Lowerer<'r> {
             );
         }
         let (elem, shape) = (elem.clone(), shape.clone());
+        if broadcast {
+            let shape = vals.iter().map(|v| v.to_string()).collect();
+            let ty = LoweredTy::Tensor { elem, shape };
+            return Ok(self.emit_typed(
+                Opcode::TensorReshape,
+                src.reg,
+                Register(0),
+                ty,
+                crate::bytecode::TENSOR_RESHAPE_BROADCAST,
+            ));
+        }
         if mc.method_name.as_ref() == "pad" {
             if vals.len() != shape.len() {
                 return Err(Decline::TypeNotModelled {

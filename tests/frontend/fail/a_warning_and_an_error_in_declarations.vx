@@ -1,0 +1,28 @@
+//===- a_warning_and_an_error_in_declarations.vx - Vx Compiler ---*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=W1026
+// RUN: not vxc %s -j 4 --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=W1026
+//
+// One topology gets a warning, and the other gets an error. The compile prints the warning once,
+// and then the error. A parallel compile (`-j`) prints the same.
+
+// CHECK: Warning[W1026] at {{.*}}a_warning_and_an_error_in_declarations.vx:[[@LINE+1]]:10: topology 'IslandTPU': its memory is unreachable from the host
+Topology IslandTPU {
+  memory: Memory::IslandRAM
+}
+
+// CHECK: Error[E6005] at {{.*}}a_warning_and_an_error_in_declarations.vx:[[@LINE+1]]:10: topology 'BadTPU' is incoherent
+Topology BadTPU {
+  memory: Memory::Local_SRAM
+  visible: [Memory::CPU_DRAM]
+}
+
+fn main() -> i32 {
+  return 0;
+}
+// CHECK: 1 error(s) emitted

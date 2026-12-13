@@ -8,8 +8,8 @@
 // `a + b` and `a * b` on two f16 or bf16 tensors give a tensor of the same element type, at
 // every rank. The values show the half precision: f16 rounds 2048 + 1 to 2048, and bf16 rounds
 // 256 + 1 to 256. A row of a half tensor is rank 1, so `o[0] + o[1]` goes back into a half row
-// without a cast. A half value with an f32 value gives f32. So in `mixed`, the half sum rounds
-// to 2048 first, and 2048 + 0.5 gives 2048.5. `VX_NO_AST_FALLBACK=1` makes the default code
+// without a cast. A half row converted with `as f32` and an f32 value give f32. So in `mixed`,
+// the half sum rounds to 2048 first, and 2048 + 0.5 gives 2048.5. `VX_NO_AST_FALLBACK=1` makes the default code
 // generator fail rather than give a function to the AST code generator.
 //
 // RUN: env VX_NO_AST_FALLBACK=1 vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
@@ -103,8 +103,8 @@ fn mixed() -> i32 {
   o[1][0] = 1.0;
   let half : f32 = 0.5;
   let mut w = Tensor<f32, [2, 2]>::new();
-  w[0] = (o[0] + o[1]) + half;
-  w[1] = (o[0] + o[1]) + (o[1] * half);
+  w[0] = ((o[0] + o[1]) as f32) + half;
+  w[1] = ((o[0] + o[1]) as f32) + ((o[1] as f32) * half);
   println!("mixed: {} {}", w[0][0], w[1][0]);
   return 0;
 }

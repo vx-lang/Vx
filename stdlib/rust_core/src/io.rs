@@ -15,7 +15,11 @@
 
 use crate::{instantiate_file_ffi, instantiate_stdio_ffi};
 
-instantiate_file_ffi!(crate::ffi::io::off_the_worker);
+instantiate_file_ffi!(
+    crate::ffi::io::off_the_worker,
+    crate::ffi::io::on_the_worker_unless_it_can_wait,
+    crate::ffi::io::read_file
+);
 instantiate_stdio_ffi!();
 
 pub mod folder;

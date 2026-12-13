@@ -242,7 +242,8 @@ pub enum Opcode {
     /// `Arg`s before it, and the type is the block's declared result (a placeholder for void).
     InlineMlir = 48,
     /// `t.reshape([..])`: `operand1` reinterpreted with the result type's sizes and contiguous
-    /// strides, over the same buffer.
+    /// strides, over the same buffer. With `TENSOR_RESHAPE_BROADCAST` in `imm` it is
+    /// `t.broadcast([..])`.
     TensorReshape = 49,
     /// `t.transpose([..])`: `operand1` viewed with its axes permuted and copied into a fresh
     /// buffer of the result type. `imm` packs the permutation, 4 bits per result axis, axis 0
@@ -567,6 +568,10 @@ pub const TRANSFER_SOURCE_BORROWED_FOR_CALL: u32 = 1 << 28;
 
 /// `Opcode::TensorPad`'s `imm`: pad each axis (`t.pad(shape)`), not the flat row order.
 pub const TENSOR_PAD_EACH_AXIS: u64 = 1;
+
+/// `Opcode::TensorReshape`'s `imm`: `t.broadcast(shape)`, a view whose repeated axes have a
+/// stride of 0.
+pub const TENSOR_RESHAPE_BROADCAST: u64 = 1;
 
 /// `Opcode::TensorDrop`'s `imm`: `operand2` is the moved flag.
 pub const TENSOR_DROP_FLAG: u64 = 1;

@@ -27,8 +27,11 @@ simplification of the clauses before the search.
 
 When `VX_SAT_CUBES` holds a number d above 0, `solve.vx` splits the formula into at most 2^d cubes
 and solves them on `VX_SAT_TASKS` tasks, one for each CPU by default. It uses `CubeSolver` of
-`std::algo::sat_cubes`, and writes no proof then.
+`std::algo::sat_cubes`. After `unsat`, it writes the proof that `CubeSolver` gives. When
+`VX_SAT_WHOLE` is 0, no job solves the whole problem without assumptions.
 [results/2026-12-10-m4-cubes](results/2026-12-10-m4-cubes/README.md) times it against one solver.
+[results/2026-12-12-m4-solvers](results/2026-12-12-m4-solvers/README.md) times one solver and the
+cube solver against CaDiCaL, Kissat and treengeling.
 
 ## Run it
 
@@ -88,6 +91,22 @@ in the other. For such a change, set `TIME_LIMIT` to the limit of each run in se
 600). A run that takes longer gets the answer `timeout`. Then `summary <csv> main seconds`
 compares the wall time of each run. For each set of files, it also gives the files that each
 build solved in each run, and the PAR-2 score.
+
+## Local search on the GPU
+
+`walk.vx` solves the file in `VX_SAT_CNF` with `WalkSolver` of `std::algo::sat_gpu`: local search
+on the GPU beside the search. `VX_SAT_WALKERS` sets the walkers of each walk (default 1024), and
+`VX_SAT_FLIPS` the most flips of each walker (default 10000). With `VX_SAT_WALKERS=0`, it solves
+with `Solver::solve` and runs no walk. With `VX_SAT_FLIPS=0`, the walks make no flip: the search
+restarts on the schedule of the walks, but the phases do not change. `VX_METAL=0` runs the walkers
+on one CPU core instead of the GPU. The walks need GPU memory, so compile it on a Mac with a
+machine file:
+
+```sh
+./target/release/vxc -O2 benchmarks/sat_solver/walk.vx --machine fleet/m4-uma.vx --host default \
+  --action emit-exe -o walk
+VX_SAT_CNF=f.cnf ./walk
+```
 
 ## The other solvers
 

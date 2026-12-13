@@ -1,0 +1,24 @@
+//===- a_number_in_splat_takes_the_lane_type.vx - Vx Compiler ------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A number with no written type in `splat(x)` takes the lane type of the vector, as it does in
+// `let x : f64 = 0.1`. So `0.1` is the `f64` nearest to 0.1, not a widened `f32`, and
+// `3000000000` fits in a lane of `i64`. Both code generators run the program.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s
+// RUN: vxc --legacy-codegen %s 2>&1 | FileCheck %s
+// CHECK-NOT: declined
+// CHECK: 0.1 3000000000 -2 200{{$}}
+
+fn main() -> i32 {
+  let a : <2 x f64> = splat(0.1);
+  let b : <4 x i64> = splat(3000000000);
+  let c : <4 x i64> = splat(-2);
+  let d : <4 x u8> = splat(200);
+  println!("{} {} {} {}", a[0], b[1], c[2], d[3]);
+  return 0;
+}

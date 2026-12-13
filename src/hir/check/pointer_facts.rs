@@ -2556,7 +2556,8 @@ impl<'a> TypeChecker<'a> {
             let m = crate::hir::prover::substitute_names(len, &names);
             let writable = names_a_mut_pointer(&params, pointers[0]);
             let goal = self.pointer_goal(function, &values, &m, None, writable);
-            if self.prove_exact(&goal) {
+            let proof = self.try_prove_exact(&goal);
+            if proof == Ok(true) {
                 continue;
             }
             if trusted {
@@ -2575,6 +2576,9 @@ impl<'a> TypeChecker<'a> {
                 None => self.note_of_a_lost_invariant(|c| c.prove_exact(&goal)),
             };
             let read_only = self.read_only_note(function, &values, &m, writable);
+            if let Err(e) = &proof {
+                self.warn_about_the_solver(e);
+            }
             let error = self.errors.error_with_code(
                 crate::diagnostic::DiagnosticCode::E8006,
                 format!(
