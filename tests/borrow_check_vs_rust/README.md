@@ -30,14 +30,14 @@ that the map below joins. The `.rs` file starts with `// The Rust twin of name.v
 | Rust | Vx | Rule |
 | --- | --- | --- |
 | E0382 | E4001 | The program uses a value after a move. |
-| E0503 | E4002 | The program uses a value while a `&mut` borrow of it is in use. |
+| E0503 | E4002, E4004 | The program uses a value while a `&mut` borrow of it is in use. |
 | E0502 | E4002, E4003, E4004 | The program uses a `&` borrow and a `&mut` borrow of one value at the same time. |
 | E0499 | E4004 | The program takes a second `&mut` borrow while the first is in use. |
 | E0597, E0515, E0373 | E4005 | A reference outlives the value that it points at. |
 | E0594, E0596 | E4006 | The program writes through a `&`. |
 | E0505 | E4007 | The program moves a value while a borrow of it is in use. |
 | E0507 | E4008 | The program moves a value out of a reference. |
-| E0506 | E4009 | The program assigns to a value while a borrow of it is in use. |
+| E0506 | E4002, E4009 | The program assigns to a value while a borrow of it is in use. |
 | E0384, E0596 | E4010 | The program assigns to a variable without `mut`, or borrows it as `&mut`. |
 
 ## Adding a pair
@@ -64,6 +64,16 @@ all 808 of those tests, with the codes that each one expects. It puts each test 
 `scripts/tools/borrow_check_vs_rust/sort_rustc_tests.py` wrote the list. It sorts each test by the
 words in it, so a group can be wrong. To compare a later release of Rust, run the script on that
 release and compare the two lists.
+
+## The fuzzer
+
+`scripts/tools/borrow_check_vs_rust/fuzz.py` writes small random programs in both languages from a
+seed. It checks each pair with both compilers and puts the differences into groups. It then reduces
+a few programs of each group to a short pair, and writes them to `target/borrow_fuzz/found/`. A
+pair from the fuzzer names its seed and program number, so a run can make it again.
+
+`scripts/tools/borrow_check_vs_rust/check_pairs.py` checks a folder of pairs as the test does. Use
+it to check a new pair before you move it into this folder.
 
 To run only this test:
 
