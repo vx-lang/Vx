@@ -59,6 +59,9 @@ pub(crate) struct TaskCx {
 struct TaskSite {
     spawn: Span,
     used_at: BTreeMap<crate::symbol::Symbol, Span>,
+    /// For a variable that the task borrows through another one, that other one: `t` gives `r`
+    /// after `let r = &mut t;`.
+    through: BTreeMap<String, crate::symbol::Symbol>,
 }
 
 #[derive(Clone)]
@@ -276,10 +279,15 @@ impl TypeChecker<'_> {
             Some(site) => format!("The task from the `spawn` at line {}", site.spawn.line),
             None => "A task".to_string(),
         };
+        let through = site.and_then(|s| s.through.get(var));
         let used_at = site
-            .and_then(|s| s.used_at.get(var))
+            .and_then(|s| s.used_at.get(through.map_or(var, |t| t.as_ref())))
             .map(|at| format!(" at line {}", at.line))
             .unwrap_or_default();
+        let uses = match through {
+            Some(name) => format!("borrows it through '{name}'{used_at}"),
+            None => format!("uses it{used_at}"),
+        };
         let join = match self.tasks.handles.iter().find(|h| h.task == task) {
             Some(h) => format!(" Call `{}.join()` before this line.", h.name),
             None => String::new(),
@@ -293,7 +301,7 @@ impl TypeChecker<'_> {
             )
         } else {
             format!(
-                " {which} uses it{used_at}, and it is not joined yet. A task holds what it uses \
+                " {which} {uses}, and it is not joined yet. A task holds what it uses \
                  until its `join()`, or until the end of its `tasks` block.{join}"
             )
         }
@@ -910,6 +918,7 @@ impl TypeChecker<'_> {
             TaskSite {
                 spawn: span,
                 used_at,
+                through: BTreeMap::new(),
             },
         );
         self.check_task_exits(&ty, returned, &passed_up, place, &span);
@@ -959,17 +968,11 @@ impl TypeChecker<'_> {
                 takes.push(name.clone());
             }
             if take == Take::Moves {
+                self.task_holds_borrows_of(name, &id, tasks_scope_len, ended_by_join, &span);
                 continue;
             }
             if take == Take::Copies {
-                // A copied reference keeps what it points at borrowed until the task ends.
-                for (base, _) in self.borrow.borrowed_by(name) {
-                    let base_depth = self.lookup_with_depth(&base).map(|(_, _, d)| d);
-                    if base_depth.is_some_and(|d| d + 1 > tasks_scope_len) && !ended_by_join {
-                        self.report_ends_before_task(name, Some(&base), &span);
-                    }
-                }
-                self.borrow.copy_borrows(name, &id, tasks_scope_len);
+                self.task_holds_borrows_of(name, &id, tasks_scope_len, ended_by_join, &span);
                 // The code around the task must not write the variable until the task ends, so
                 // the copy is always the current value. The variable may end first.
                 self.borrow.record(
@@ -991,6 +994,7 @@ impl TypeChecker<'_> {
                 self.report_ends_before_task(name, None, &span);
                 continue;
             }
+            self.task_holds_borrows_of(name, &id, tasks_scope_len, ended_by_join, &span);
             self.borrow.record(
                 name,
                 crate::hir::env::BorrowRecord {
@@ -1144,6 +1148,28 @@ impl TypeChecker<'_> {
             }
         }
         tb.stmts.splice(0..0, moves);
+    }
+
+    /// The task holds each borrow that `name` holds until its join, whether it moves, copies,
+    /// writes or reads `name`: `t` after `let r = &mut t;`, or after `let rd = Reader { r : &t };`.
+    fn task_holds_borrows_of(
+        &mut self,
+        name: &str,
+        task: &str,
+        tasks_scope_len: usize,
+        ended_by_join: bool,
+        at: &Span,
+    ) {
+        for (base, _) in self.borrow.borrowed_by(name) {
+            let base_depth = self.lookup_with_depth(&base).map(|(_, _, d)| d);
+            if base_depth.is_some_and(|d| d + 1 > tasks_scope_len) && !ended_by_join {
+                self.report_ends_before_task(name, Some(&base), at);
+            }
+            if let Some(site) = self.tasks.sites.get_mut(task) {
+                site.through.entry(base).or_insert_with(|| name.into());
+            }
+        }
+        self.borrow.copy_borrows(name, task, tasks_scope_len);
     }
 
     /// E4014: the task borrows `name`, or what the reference `name` points at, `base`. That
