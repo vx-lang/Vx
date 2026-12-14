@@ -473,7 +473,13 @@ impl<'a> TypeChecker<'a> {
             Type::Borrow { inner, .. } | Type::Ref(inner, _) => inner.as_ref(),
             t => t,
         };
-        if self.speculating || !matches!(tensor, Type::Tensor(..)) || !self.repeats(expr) {
+        // A `&mut` borrow of a broadcast already got E4019.
+        let mut_borrow = matches!(expr, Expr::Borrow(b) if b.is_mut);
+        if self.speculating
+            || mut_borrow
+            || !matches!(tensor, Type::Tensor(..))
+            || !self.repeats(expr)
+        {
             return;
         }
         self.errors.error_with_code(
@@ -484,6 +490,28 @@ impl<'a> TypeChecker<'a> {
                  copy them. Pass a copy, made with `.clone()`"
             ),
             Some(crate::diagnostic::SourceSpan::from_ast_span(&expr.span())),
+        );
+    }
+
+    /// E4019 when `place`, which `what` changes, is a broadcast or a view made from one. An
+    /// element of a broadcast shows at many indexes, so a write would change all of them.
+    pub(crate) fn check_broadcast_not_written(
+        &mut self,
+        place: &Expr,
+        what: &str,
+        span: &crate::syntax::Span,
+    ) {
+        if self.speculating || !self.repeats(place) {
+            return;
+        }
+        self.errors.error_with_code(
+            crate::diagnostic::DiagnosticCode::E4019,
+            format!(
+                "{what} a broadcast, or a view made from one. A broadcast is read-only, because \
+                 each element of its tensor shows at many indexes. Write to the tensor itself, or \
+                 to a copy made with `.clone()`"
+            ),
+            Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
         );
     }
 
