@@ -100,6 +100,8 @@ To combine tensors of different shapes, a program broadcasts one of them explici
 - the extents line up from the right, and a missing leading extent counts as 1.
 - each extent of `b` is 1 or the same as the target extent.
 - an extent of 1 repeats with a stride of 0, so the view copies nothing.
+- a function argument, an `mlir!` input, `reshape` and `transpose` need the elements in one
+  block of memory. So a broadcast goes there only as a copy, `.clone()` (E4018, #5149).
 
 The checker checks static extents. The program checks `?` extents when it runs. Then
 `a + b.broadcast([3, 4])` adds two operands of the same shape. Vx never broadcasts

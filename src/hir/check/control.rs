@@ -2528,11 +2528,13 @@ impl<'a> TypeChecker<'a> {
                 let borrows: HashMap<crate::symbol::Symbol, bool> = captured_vars
                     .iter()
                     .filter_map(|(name, ty)| {
-                        if matches!(ty, Type::Tensor(..)) || self.is_moved(name.as_ref()) {
+                        if self.is_moved(name.as_ref()) {
                             None
                         } else if changed_in_body.contains(name.as_ref()) {
                             Some((name.clone(), true))
-                        } else if is_struct_like(ty) && !self.is_copy(ty) {
+                        } else if matches!(ty, Type::Tensor(..))
+                            || (is_struct_like(ty) && !self.is_copy(ty))
+                        {
                             Some((name.clone(), false))
                         } else {
                             None
@@ -2556,9 +2558,10 @@ impl<'a> TypeChecker<'a> {
                             self.drops_note_move(name.as_ref(), false);
                         }
                     }
-                    // A tensor is moved into the closure, as before.
+                    // A tensor that the body moves goes into the closure.
                     for (name, ty) in &captured_vars {
                         if matches!(ty, Type::Tensor(_, _, _))
+                            && !borrows.contains_key(name)
                             && (self.is_copy(ty)
                                 || !self.refuse_move_behind_ref(name, name, &e.span))
                         {

@@ -448,6 +448,11 @@ impl<'c> LowerToMelior<'c> for BorrowExpr {
                     }
                 }
             } else if let Some((val, val_ty)) = gen.env.get(&*id.name).map(|(v, t)| (*v, *t)) {
+                // A rank-0 tensor is its `memref<T>`, as any tensor is. It is not a reference to a
+                // number, so `&a` is the tensor itself.
+                if is_rank_zero_tensor(gen, &id.name) {
+                    return Ok((val, val_ty, block));
+                }
                 // `&r` where `r` is a non-`mut` reference *local* (not in `allocs`): it was bound to a
                 // reference value with no backing storage of its own, so there is no address to hand
                 // back. Materialize a slot holding a bare pointer to what `r` refers to, and return the
@@ -844,6 +849,16 @@ impl<'c> LowerToMelior<'c> for DereferenceExpr {
             ));
         }
 
+        // A reference to a tensor is the tensor's descriptor, so `*r` is the tensor itself.
+        if ptr_ty.is_mem_ref() {
+            let plain = !crate::codegen::generator::is_strided_memref(ptr_ty);
+            if plain && inner_ty.is_mem_ref() && inner_ty != ptr_ty {
+                let cast = super::cast_memref(gen, &block, ptr_val, ptr_ty, inner_ty)?;
+                return Ok((cast, inner_ty, block));
+            }
+            return Ok((ptr_val, ptr_ty, block));
+        }
+
         let load_op = OperationBuilder::new("llvm.load", gen.loc())
             .add_operands(&[ptr_val])
             .add_results(&[inner_ty])
@@ -935,7 +950,7 @@ impl<'c> LowerToMelior<'c> for syntax::IndexAccessExpr {
 
         if is_ptr {
             let mut inferred_el_ty = None;
-            // A buffer of tensors holds the descriptor of each one.
+            // A buffer of tensors, or of references to tensors, holds the descriptor of each one.
             let mut tensor = None;
             if let Some(
                 syntax::Type::Pointer(inner, _, _)
@@ -944,8 +959,15 @@ impl<'c> LowerToMelior<'c> for syntax::IndexAccessExpr {
             ) = gen.infer_ast_type(self.base.as_ref())
             {
                 let el = gen.lower_type(&inner)?;
+                let referred = match &*inner {
+                    syntax::Type::Borrow { inner: t, .. } => Some(&**t),
+                    _ => None,
+                };
                 if let syntax::Type::Tensor(_, dims, _) = &*inner {
                     tensor = Some(el);
+                    inferred_el_ty = Some(gen.tensor_descriptor_ty(dims.len()));
+                } else if let Some(t @ syntax::Type::Tensor(_, dims, _)) = referred {
+                    tensor = Some(gen.lower_type(t)?);
                     inferred_el_ty = Some(gen.tensor_descriptor_ty(dims.len()));
                 } else {
                     inferred_el_ty = Some(el);
@@ -3694,6 +3716,66 @@ pub(super) fn contiguous_view_as_plain(ty: Type<'_>) -> Option<Type<'_>> {
     Some(MemRefType::new(memref.element(), &memref_shape(ty), None, None).into())
 }
 
+/// Stops the program unless `view` has row-major strides: each stride is the product of the
+/// sizes after it. An axis of size 1 can have any stride.
+fn assert_row_major<'c>(
+    gen: &MeliorGenerator<'c>,
+    block: &melior::ir::BlockRef<'c, 'c>,
+    view: Value<'c, 'c>,
+    memref: MemRefType<'c>,
+) -> Result<(), LowerError> {
+    let rank = memref.rank();
+    let index = Type::index(gen.context);
+    let base_ty: Type = MemRefType::new(memref.element(), &[], None, memref.memory_space()).into();
+    let mut result_types = vec![base_ty, index];
+    result_types.extend(std::iter::repeat_n(index, 2 * rank));
+    let meta = block.append_operation(
+        OperationBuilder::new("memref.extract_strided_metadata", gen.loc())
+            .add_operands(&[view])
+            .add_results(&result_types)
+            .build()?,
+    );
+    let op = |name: &str, a: Value<'c, 'c>, b: Value<'c, 'c>, ty: Type<'c>| {
+        let mut builder = OperationBuilder::new(name, gen.loc())
+            .add_operands(&[a, b])
+            .add_results(&[ty]);
+        if name == "arith.cmpi" {
+            // Predicate 0 is `eq`.
+            builder = builder.add_attributes(&[(
+                Identifier::new(gen.context, "predicate"),
+                IntegerAttribute::new(gen.i64_ty, 0).into(),
+            )]);
+        }
+        Ok::<Value<'c, 'c>, LowerError>(block.append_operation(builder.build()?).result(0)?.into())
+    };
+    let one = index_const(gen, block, 1)?;
+    let mut expect = one;
+    let mut all: Option<Value<'c, 'c>> = None;
+    for k in (0..rank).rev() {
+        let size: Value = meta.result(2 + k)?.into();
+        let stride: Value = meta.result(2 + rank + k)?.into();
+        let same = op("arith.cmpi", stride, expect, gen.i1_ty)?;
+        let single = op("arith.cmpi", size, one, gen.i1_ty)?;
+        let fine = op("arith.ori", same, single, gen.i1_ty)?;
+        all = Some(match all {
+            None => fine,
+            Some(prev) => op("arith.andi", prev, fine, gen.i1_ty)?,
+        });
+        expect = op("arith.muli", expect, size, index)?;
+    }
+    let all = all.ok_or_else(|| LowerError::from("a view of rank 0".to_string()))?;
+    block.append_operation(
+        OperationBuilder::new("cf.assert", gen.loc())
+            .add_operands(&[all])
+            .add_attributes(&[(
+                Identifier::new(gen.context, "msg"),
+                StringAttribute::new(gen.context, crate::codegen::VIEW_NOT_IN_ONE_BLOCK).into(),
+            )])
+            .build()?,
+    );
+    Ok(())
+}
+
 /// A view's descriptor with its data pointer moved forward by its offset and the offset set to
 /// 0, retyped as `plain`, the same shape with no layout.
 pub(super) fn move_view_pointer<'c>(
@@ -3705,6 +3787,11 @@ pub(super) fn move_view_pointer<'c>(
 ) -> Result<Value<'c, 'c>, LowerError> {
     let view_memref = MemRefType::try_from(view_ty)
         .map_err(|_| LowerError::from(format!("a view that is not a memref: {view_ty}")))?;
+    // A row or a range of rows has a last stride of 1, and is contiguous. A broadcast, or a view
+    // made from one, has a last stride known only when the program runs.
+    if crate::codegen::generator::last_stride(view_ty).is_none() {
+        assert_row_major(gen, block, view, view_memref)?;
+    }
     let desc_ty = gen.tensor_descriptor_ty(view_memref.rank());
     let elem_ty = view_memref.element();
     let op = |b: OperationBuilder<'c>| -> Result<Value<'c, 'c>, LowerError> {
@@ -4315,6 +4402,17 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
             // extents. The shape below is read off the memref type, so put the static extents
             // the Vx type still knows back on it.
             let mut arg_val = load_tensor_slot(gen, &block, arg_val, &mut expr_ty)?;
+            // A reshape and a transpose read the source from offset 0 with row-major strides. A row
+            // starts at an offset into its tensor, so it first becomes a plain memref that starts
+            // there. `t.pad(shape)` copies each axis through the source's own strides.
+            if **name != *"pad"
+                && MemRefType::try_from(expr_ty).is_ok_and(|m| m.layout().is_strided_layout())
+            {
+                let plain = contiguous_view_as_plain(expr_ty)
+                    .ok_or_else(|| LowerError::from(format!("`{name}` of a {expr_ty} view")))?;
+                arg_val = move_view_pointer(gen, &block, arg_val, expr_ty, plain)?;
+                expr_ty = plain;
+            }
             if memref_has_unknown_size(expr_ty) {
                 if let Some(syntax::Type::Tensor(_, dims, _)) = gen.infer_ast_type(&args[0]) {
                     let extents: Option<Vec<&str>> = dims.iter().map(|d| d.literal()).collect();
@@ -5916,16 +6014,38 @@ impl<'c> LowerToMelior<'c> for syntax::expr::PrintExpr {
         // argument that prints cannot split the line.
         let mut values = Vec::with_capacity(self.args.len());
         for arg in &self.args {
+            // `t as Tensor<u32, []>` only marks a rank-0 tensor of an unsigned type for print:
+            // the tensor itself is read, and its one value is printed below.
+            let value = match arg {
+                Expr::AsCast(c) if matches!(&c.target_ty, syntax::Type::Tensor(_, dims, _) if dims.is_empty()) => {
+                    &*c.expr
+                }
+                other => other,
+            };
             // A `println!(..);` statement expects no value, but each argument gives one. Without
             // this reset, an `if` or a `match` argument takes the `none` type of the statement.
             let prev_expected = gen.expected_type.take();
-            let lowered = gen.generate_expr(arg, block);
+            let lowered = gen.generate_expr(value, block);
             gen.expected_type = prev_expected;
             let (arg_val, arg_ty, next) = lowered?;
             block = next;
             values.push((arg, arg_val, arg_ty));
         }
         for (i, (arg, arg_val, arg_ty)) in values.into_iter().enumerate() {
+            // A rank-0 tensor prints its one value. The result of an operator on borrowed
+            // tensors has the type of a borrow here.
+            let rank_zero = match gen.infer_ast_type(arg) {
+                Some(syntax::Type::Tensor(_, dims, _)) => dims.is_empty(),
+                Some(syntax::Type::Borrow { inner, .. }) => {
+                    matches!(&*inner, syntax::Type::Tensor(_, dims, _) if dims.is_empty())
+                }
+                _ => false,
+            };
+            let (arg_val, arg_ty) = if rank_zero {
+                load_rank_zero(gen, &block, arg_val, arg_ty)?
+            } else {
+                (arg_val, arg_ty)
+            };
             if let Some(decimals) = self.precision(i) {
                 // `{:.N}`: the runtime prints the float with `N` decimals. An `f32` widens to
                 // `f64` with no change of value, so one helper prints both.
@@ -6136,6 +6256,14 @@ impl<'c> LowerToMelior<'c> for syntax::expr::SizeOfExpr {
             syntax::Type::Scalar(e) => crate::layout::scalar_size_align(e)
                 .map(|(s, _)| s as i64)
                 .unwrap_or(8),
+            // A reference to a tensor is the tensor's descriptor, as in a struct field.
+            ty @ syntax::Type::Borrow { inner, .. }
+                if matches!(**inner, syntax::Type::Tensor(..)) =>
+            {
+                gen.type_size_align(ty, 0)
+                    .map(|(s, _)| s as i64)
+                    .unwrap_or(8)
+            }
             syntax::Type::Pointer(..) | syntax::Type::Borrow { .. } | syntax::Type::Ref(..) => 8,
             // A nominal struct (or a monomorphized generic instance of one) gets its *real* layout
             // size, not the old hardcoded `8` — otherwise a `Vec<struct>`'s element buffer sized by

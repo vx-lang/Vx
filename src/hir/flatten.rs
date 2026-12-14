@@ -1095,14 +1095,8 @@ impl<'r> Lowerer<'r> {
     }
 
     fn emit_print(&mut self, v: Val) -> Lowered<()> {
-        // A rank-0 tensor prints as a bare scalar on the AST path (its `vx.transfer` never
-        // materializes the buffer); the flat memref print would render differently, so the
-        // program stays on the oracle. (Vx#396)
-        if matches!(&v.ty, LoweredTy::Tensor { shape, .. } if shape.is_empty()) {
-            return Err(Decline::TypeNotModelled {
-                what: "printing a rank-0 tensor",
-            });
-        }
+        // A rank-0 tensor prints its one value, as the legacy code generator prints it.
+        let v = self.read_rank0(v);
         let type_idx = TypeIdx(self.types.len() as u32);
         self.types.push(v.ty.gid());
         if let LoweredTy::Tensor { elem, shape } = &v.ty {
@@ -8426,7 +8420,16 @@ impl<'r> Lowerer<'r> {
                         self.payload_tensors.insert(v.reg.0);
                     }
                     if self.has_control_flow && self.mutated.contains(&l.name) {
-                        let slot = self.emit_alloca(v.ty.clone());
+                        // `let mut t : Tensor<i32, [?]> = Tensor<i32>([4000])`: the slot has the
+                        // declared shape, so a later value of another length keeps its length.
+                        let slot_ty = match l.ty_ann.as_ref() {
+                            Some(ann @ Type::Tensor(..)) => match lowered_ty(ann, self.registry) {
+                                Some(declared) if shape_fits(&v.ty, &declared) => declared,
+                                _ => v.ty.clone(),
+                            },
+                            _ => v.ty.clone(),
+                        };
+                        let slot = self.emit_alloca(slot_ty.clone());
                         self.emit_effect(Opcode::Store, slot.reg, v.reg, 0);
                         if from_payload {
                             self.payload_tensors.insert(slot.reg.0);
@@ -8435,7 +8438,7 @@ impl<'r> Lowerer<'r> {
                             l.name.clone(),
                             Binding::Slot {
                                 reg: slot.reg,
-                                ty: v.ty,
+                                ty: slot_ty,
                             },
                         );
                     } else {
@@ -8993,6 +8996,28 @@ fn try_lower<'r>(
 /// the frozen registry has actually computed. Returns `None` for a type outside the modelled subset
 /// (generic, tensor, pointer, closure) or an aggregate whose layout is the not-yet-computed 0/0 stub
 /// (`align_bytes == 0`) — the caller then aborts, keeping the lowering atomic.
+/// Whether a tensor of type `value` can be held as a tensor of type `declared`: the same element
+/// and rank, and each extent of `declared` is `?` or the extent of `value`.
+fn shape_fits(value: &LoweredTy, declared: &LoweredTy) -> bool {
+    match (value, declared) {
+        (
+            LoweredTy::Tensor { elem, shape },
+            LoweredTy::Tensor {
+                elem: want_elem,
+                shape: want_shape,
+            },
+        ) => {
+            elem == want_elem
+                && shape.len() == want_shape.len()
+                && shape
+                    .iter()
+                    .zip(want_shape)
+                    .all(|(have, want)| want == DYN_DIM || have == want)
+        }
+        _ => false,
+    }
+}
+
 fn lowered_ty(ty: &Type, registry: &ImmutableGlobalRegistry) -> Option<LoweredTy> {
     if let Type::Struct(name, _) | Type::Enum(name, _) = ty {
         crate::syntax::types::assert_no_type_args_in_name(name);
@@ -9905,6 +9930,12 @@ fn sizeof_bytes(ty: &Type) -> Option<u64> {
     Some(match ty {
         // The AST code generator reads the same table.
         Type::Scalar(e) => crate::layout::scalar_size_align(e)?.0 as u64,
+        // A reference to a tensor is the tensor's descriptor, as in a struct field.
+        Type::Borrow { inner, .. }
+            if matches!(**inner, Type::Tensor(..)) && sizeof_bytes(inner).is_some() =>
+        {
+            sizeof_bytes(inner)?
+        }
         Type::Pointer(..) | Type::Borrow { .. } | Type::Ref(..) => 8,
         // A tensor is held as its memref descriptor. A rank-0 tensor is a plain number.
         Type::Tensor(_, dims, _) if !dims.is_empty() => {

@@ -2007,8 +2007,9 @@ pub(crate) fn pick_scalar_print<'c>(
         other => other,
     };
     let unsigned = match arg {
+        // A rank-0 tensor of an unsigned type is marked with a cast to its own type.
         Expr::AsCast(c) => match &c.target_ty {
-            VxType::Scalar(e) => matches!(
+            VxType::Scalar(e) | VxType::Tensor(e, _, _) => matches!(
                 e,
                 ElementType::U8
                     | ElementType::U16

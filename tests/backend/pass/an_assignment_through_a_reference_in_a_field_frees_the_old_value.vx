@@ -1,0 +1,114 @@
+//===- an_assignment_through_a_reference_in_a_field_frees_the_old_value.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `*w.a = v`, where the field `w.a` is a `&mut S`, frees the old value of `*w.a`, as `*a = v`
+// does for a `&mut S` parameter. It used to keep the old value, so its tensor leaked. A raw
+// pointer in a field may point at memory with no value yet, so nothing is freed through it.
+//
+// RUN: env VX_PRINT_DROPS=1 vxc %s --action emit-mlir -o /dev/null 2>&1 | FileCheck %s --check-prefix=DROPS
+// RUN: vxc %s --run 2>&1 | FileCheck %s
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s
+// DROPS: drop in by_value: the old value of *w.a, before the assignment
+// DROPS: drop in through_a_reference: the old value of *w.a, before the assignment
+// DROPS: drop in one_field: the old value of *w.p.s, before the assignment
+// DROPS: drop in nested: the old value of *o.w.a, before the assignment
+// DROPS-NOT: drop in raw
+// CHECK: 4 1 2 3 7 6
+
+struct S {
+  t : Tensor<i32, [2048]>,
+}
+
+struct Pair {
+  s : S,
+  n : i32,
+}
+
+struct W {
+  a : &mut S,
+}
+
+struct PairRef {
+  p : &mut Pair,
+}
+
+struct Outer {
+  w : W,
+}
+
+struct Raw {
+  p : *mut S,
+}
+
+fn by_value(mut w : W) -> void {
+  *w.a = S {
+    t : Tensor<i32, [2048]>::fill(4)
+  };
+  return;
+}
+
+fn through_a_reference(w : &mut W) -> void {
+  *w.a = S {
+    t : Tensor<i32, [2048]>::fill(1)
+  };
+  return;
+}
+
+// Only the field `s` of the `Pair` gets a new value.
+fn one_field(mut w : PairRef) -> void {
+  (*w.p).s = S {
+    t : Tensor<i32, [2048]>::fill(2)
+  };
+  return;
+}
+
+fn nested(mut o : Outer) -> void {
+  *o.w.a = S {
+    t : Tensor<i32, [2048]>::fill(3)
+  };
+  return;
+}
+
+fn raw(r : Raw) -> void {
+  unsafe { *r.p = S { t : Tensor<i32, [2048]>::fill(6) }; };
+  return;
+}
+
+fn main() -> i32 {
+  let mut s = S {
+    t : Tensor<i32, [2048]>::fill(5)
+  };
+  by_value(W {
+    a : &mut s
+  });
+  let first = s.t[0];
+  let mut w = W {
+    a : &mut s
+  };
+  through_a_reference(&mut w);
+  let second = s.t[0];
+  let mut p = Pair {
+    s : S {
+      t : Tensor<i32, [2048]>::fill(5)
+    }, n : 7
+  };
+  one_field(PairRef {
+    p : &mut p
+  });
+  let third = p.s.t[0];
+  nested(Outer {
+    w : W {
+      a : &mut s
+    }
+  });
+  let fourth = s.t[0];
+  raw(Raw {
+    p : &mut s as *mut S
+  });
+  println!("{} {} {} {} {} {}", first, second, third, fourth, p.n, s.t[0]);
+  return 0;
+}
