@@ -250,18 +250,21 @@ It prints:
 5 6
 ```
 
-### Reading a call without the body
+### Reading only a function's declaration
 
-A person who reads only a signature can use one rule. With no borrow clause, assume that a returned
-reference can point into every argument, and into anything that an argument points to. For
-`longer`, this rule gives what Rust's `'a` on all three references says.
+When you read only a function's declaration, without its body, you can use one rule. If the
+declaration has no borrow clause, assume that the returned reference can point into every
+argument, and into anything an argument points to. For `longer`, this rule gives the same answer
+as Rust's `'a` on all three references.
 
-The compiler can find fewer borrows in the body, as it did for `pick` and `data`. It never finds
-more. So code that follows the rule never gets a borrow error from what the result borrows.
+The compiler reads the body, so it can find fewer borrows than the rule assumes, as it did for
+`pick` and `data`. It never finds more. So code that follows the rule never gets a borrow error
+from what the returned reference borrows.
 
-A caller that relies on fewer borrows depends on the body. The caller of `pick` does this when it
-assigns to `k`. [Safety, stability and limits](#safety-stability-and-limits) says what a later edit
-to such a body can break. To make the fact part of the signature, write it as a
+If a caller instead relies on fewer borrows than the rule assumes, that caller depends on the
+body. The caller of `pick` does this when it assigns to `k`. A later edit to the body can break
+such a caller, as [Safety, stability and limits](#safety-stability-and-limits) explains. To make
+a fact about fewer borrows part of the declaration, write it as a
 [borrow clause](#borrow-clauses).
 
 ## Storing references through parameters
