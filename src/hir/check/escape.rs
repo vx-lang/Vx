@@ -1319,7 +1319,8 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// The variables whose value `expr` can be: `a` for `a`, and `a` and `b` for
-    /// `if c { a } else { b }` and for a `match` whose arms end in `a` and `b`.
+    /// `if c { a } else { b }` and for a `match` whose arms end in `a` and `b`, and the handle
+    /// `h` for `h.join()`.
     pub(crate) fn value_variables(expr: &Expr) -> Vec<crate::symbol::Symbol> {
         fn add(expr: &Expr, found: &mut Vec<crate::symbol::Symbol>) {
             let mut add_block = |stmts: &[Statement]| {
@@ -1331,6 +1332,12 @@ impl<'a> TypeChecker<'a> {
             };
             match expr {
                 Expr::Identifier(id) => found.push(id.name.clone()),
+                // `h.join()` gives the value of the task, which the handle `h` holds.
+                Expr::FunctionCall(_) => {
+                    if let Some(handle) = crate::syntax::task_join_handle(expr) {
+                        add(handle, found);
+                    }
+                }
                 // `f as || -> i64` is `f`, with the type written out.
                 Expr::AsCast(c) => add(&c.expr, found),
                 Expr::If(i) => {

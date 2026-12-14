@@ -2550,6 +2550,8 @@ impl<'a> TypeChecker<'a> {
         value: &Expr,
         ty: &Type,
     ) {
+        // `h.join()` gives the value of the task, which the handle `h` holds.
+        let value = crate::syntax::task_join_handle(value).unwrap_or(value);
         if let Expr::Identifier(from) = value {
             if !self.speculating
                 && (self.type_can_hold_reference(ty) || matches!(ty, Type::Pointer(..)))
