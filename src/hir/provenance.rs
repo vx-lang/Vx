@@ -1226,7 +1226,18 @@ pub fn refine_through_calls(
                             .is_some_and(|callees| callees.contains(name))
                     });
 
+                // Each summary has two 32-bit parameter sets and a few other states, so it can
+                // narrow fewer than 70 times. Keep a final stable round within the bound. A broken
+                // fixed point must panic instead of leaving compilation in an unbounded loop.
+                let max_rounds = component.len().saturating_mul(70).saturating_add(1);
+                let mut rounds = 0usize;
                 loop {
+                    rounds += 1;
+                    assert!(
+                        rounds <= max_rounds,
+                        "return-provenance inference did not converge for an SCC of {} functions",
+                        component.len()
+                    );
                     let mut changed = false;
 
                     for name in component {
