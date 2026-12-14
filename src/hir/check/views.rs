@@ -209,17 +209,25 @@ impl<'a> TypeChecker<'a> {
             };
             // `rq[1]` with `rq = &q` points into `q`: the view keeps `q` borrowed after
             // `rq`'s last use.
-            let behind = self
-                .borrow
-                .borrowed_by(&root)
+            let borrowed = self.borrow.borrowed_by(&root);
+            let repeats = borrowed
+                .iter()
+                .any(|(o, _)| self.borrow.views.get(o.as_str()).is_some_and(|v| v.repeats));
+            let hides_indices = repeats || borrowed.iter().any(|(_, p)| places::ends_with_whole(p));
+            let behind = borrowed
                 .into_iter()
-                .map(|(o, p)| (o, places::join_paths(&p, &path)))
+                .map(|(o, p)| (o, places::join_through_reference(&p, &path)))
                 .collect();
+            let mut owner_path = path;
+            if hides_indices {
+                owner_path.clear();
+                places::push_reindex(&mut owner_path, Reindex::Unknown);
+            }
             return View {
-                owners: vec![(root, path)],
+                owners: vec![(root, owner_path)],
                 behind,
                 provenance,
-                repeats: false,
+                repeats,
             };
         }
         let provenance = match root_ty {

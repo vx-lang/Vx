@@ -746,7 +746,13 @@ impl<'a> TypeChecker<'a> {
                 for (borrowed, records) in snapshots {
                     for record in records.iter().flatten() {
                         if record.borrower_name.as_deref() == Some(base.as_str()) {
-                            let through = crate::hir::places::join_paths(&record.path, path);
+                            let is_ref =
+                                self.lookup(base).is_some_and(|(t, _)| Self::is_ref_type(t));
+                            let through = if is_ref {
+                                crate::hir::places::join_through_reference(&record.path, path)
+                            } else {
+                                crate::hir::places::join_paths(&record.path, path)
+                            };
                             places.push((borrowed.clone(), through, *is_mut && record.is_mut));
                         }
                     }

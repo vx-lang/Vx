@@ -9,16 +9,18 @@
 //===----------------------------------------------------------------------===//
 // RUN: not vxc %s 2>&1 | FileCheck %s
 // RUN: not vxc %s 2>&1 | FileCheck %s --check-prefix=COUNT
-// CHECK-DAG: E4004] at {{.*}}ranges_that_may_overlap_are_one_borrow.vx:27:3: Cannot borrow 'q' because it is already borrowed as mutable.
-// CHECK-DAG: E4004] at {{.*}}ranges_that_may_overlap_are_one_borrow.vx:36:3: Cannot borrow 'q' because it is already borrowed as mutable.
-// CHECK-DAG: E4004] at {{.*}}ranges_that_may_overlap_are_one_borrow.vx:45:3: Cannot borrow 'q' because it is already borrowed as mutable.
-// CHECK-DAG: E4004] at {{.*}}ranges_that_may_overlap_are_one_borrow.vx:54:3: Cannot borrow 'q' because it is already borrowed as mutable.
-// CHECK-DAG: E4004] at {{.*}}ranges_that_may_overlap_are_one_borrow.vx:63:3: Cannot borrow 'q' because it is already borrowed as mutable.
-// CHECK-DAG: E4004] at {{.*}}ranges_that_may_overlap_are_one_borrow.vx:72:3: Cannot borrow 'q' because it is already borrowed as mutable.
-// CHECK-DAG: E4004] at {{.*}}ranges_that_may_overlap_are_one_borrow.vx:86:18: Cannot borrow 'a' because it is already borrowed as mutable.
-// CHECK-DAG: E4003] at {{.*}}ranges_that_may_overlap_are_one_borrow.vx:93:3: Cannot borrow 'q' as mutable and as immutable in one call.
+// CHECK-DAG: E4004] at {{.*}}ranges_that_may_overlap_are_one_borrow.vx:29:3: Cannot borrow 'q' because it is already borrowed as mutable.
+// CHECK-DAG: E4004] at {{.*}}ranges_that_may_overlap_are_one_borrow.vx:38:3: Cannot borrow 'q' because it is already borrowed as mutable.
+// CHECK-DAG: E4004] at {{.*}}ranges_that_may_overlap_are_one_borrow.vx:47:3: Cannot borrow 'q' because it is already borrowed as mutable.
+// CHECK-DAG: E4004] at {{.*}}ranges_that_may_overlap_are_one_borrow.vx:56:3: Cannot borrow 'q' because it is already borrowed as mutable.
+// CHECK-DAG: E4004] at {{.*}}ranges_that_may_overlap_are_one_borrow.vx:65:3: Cannot borrow 'q' because it is already borrowed as mutable.
+// CHECK-DAG: E4004] at {{.*}}ranges_that_may_overlap_are_one_borrow.vx:74:3: Cannot borrow 'q' because it is already borrowed as mutable.
+// CHECK-DAG: E4004] at {{.*}}ranges_that_may_overlap_are_one_borrow.vx:88:18: Cannot borrow 'a' because it is already borrowed as mutable.
+// CHECK-DAG: E4003] at {{.*}}ranges_that_may_overlap_are_one_borrow.vx:95:3: Cannot borrow 'q' as mutable and as immutable in one call.
+// CHECK-DAG: E4004] at {{.*}}ranges_that_may_overlap_are_one_borrow.vx:104:3: Cannot borrow 'q' because it is already borrowed as mutable.
+// CHECK-DAG: E4004] at {{.*}}ranges_that_may_overlap_are_one_borrow.vx:119:3: Cannot borrow 'q' because it is already borrowed as mutable.
 //
-// COUNT-COUNT-8: Error[E400
+// COUNT-COUNT-10: Error[E400
 // COUNT-NOT: Error[E400
 
 fn overlapping_ranges() -> i32 {
@@ -91,6 +93,32 @@ fn row_and_its_first_element() -> i32 {
   let mut q = Tensor<f32, [4, 2]>::new();
   let mut a = q[0..2];
   set(&mut a[1], &q[1][0]);
+  return 0;
+}
+
+fn row_through_a_reborrowed_range() -> i32 {
+  let mut q = Tensor<i32, [4, 2, 2]>::new();
+  let r = &mut q[0..2];
+  let r2 = &mut (*r)[1];
+  let mut v = r2[0];
+  let mut w = q[1];
+  v[0] = 1;
+  w[0][0] = 2;
+  return 0;
+}
+
+fn second_half(a : &mut Tensor<i32, [4, 2]>) -> &mut Tensor<i32, [2, 2]> {
+  return &mut a[2..4];
+}
+
+fn range_returned_from_a_call() -> i32 {
+  let mut q = Tensor<i32, [8, 2]>::new();
+  let mut first_four = q[0..4];
+  let r = second_half(&mut first_four);
+  let mut v = r[0..2];
+  let mut w = q[2..4];
+  v[0][0] = 1;
+  w[0][0] = 2;
   return 0;
 }
 
