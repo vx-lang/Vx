@@ -265,8 +265,15 @@ impl FnEmit<'_> {
                 let (elem, shape) = (elem.clone(), shape.clone());
                 return self.elementwise_linalg(idx, ins, &elem, &shape);
             }
+            // The vector form below has only float operations, so a row of integers takes the
+            // loop too. The loop reads the row through its strides.
             if integer {
-                return Err(not_modelled);
+                let vector = |r: u32| matches!(self.vec_of.get(r as usize), Some(Some(_)));
+                if vector(ins.operand1.0) || vector(ins.operand2.0) {
+                    return Err(not_modelled);
+                }
+                let (elem, shape) = (elem.clone(), shape.clone());
+                return self.elementwise_linalg(idx, ins, &elem, &shape);
             }
             let d = shape[0]
                 .parse::<usize>()
