@@ -1,0 +1,122 @@
+//===- an_index_into_a_reshape_borrows_the_row_that_holds_it.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// `v = m.reshape([4, 2])` has another shape than `m`. So `v[2]` is not `m[2]`: it is the
+// elements 4 and 5 of `m`, which are in `m[1]`, and it borrows `m[1]`. An index into a
+// broadcast borrows all of the tensor that it views.
+
+struct S {
+  t : Tensor<i32, [2, 4]>,
+}
+
+fn two(a : &mut Tensor<i32, [2]>, b : &mut Tensor<i32, [4]>) -> i32 {
+  a[0] = 100;
+  b[0] = 200;
+  return a[0];
+}
+
+fn write_then_read(a : &mut Tensor<i32, [2]>, b : &Tensor<i32, [4]>) -> i32 {
+  a[0] = 100;
+  return b[0];
+}
+
+fn two_short_rows(a : &mut Tensor<i32, [2]>, b : &mut Tensor<i32, [3]>) -> i32 {
+  a[0] = 100;
+  b[0] = 200;
+  return a[1];
+}
+
+fn a_row_and_an_element(a : &mut Tensor<i32, [2]>, b : &mut i32) -> i32 {
+  a[0] = 100;
+  *b = 200;
+  return a[0];
+}
+
+// CHECK: Error[E4004] at {{.*}}an_index_into_a_reshape_borrows_the_row_that_holds_it.vx:[[@LINE+4]]:11: Cannot borrow 'm' as mutable twice in one call.
+fn two_mut_borrows_in_one_call() -> void {
+  let mut m = Tensor<i32, [2, 4]>::fill(1);
+  let mut v = m.reshape([4, 2]);
+  let r = two(&mut v[2], &mut m[1]);
+  println!("{}", r);
+}
+
+// `v[1]` is `m[0][2]` and `m[1][0]`, in two rows of `m`.
+// CHECK: Error[E4004] at {{.*}}an_index_into_a_reshape_borrows_the_row_that_holds_it.vx:[[@LINE+4]]:11: Cannot borrow 'm' as mutable twice in one call.
+fn a_row_in_two_rows_of_the_tensor() -> void {
+  let mut m = Tensor<i32, [2, 3]>::fill(1);
+  let mut v = m.reshape([3, 2]);
+  let r = two_short_rows(&mut v[1], &mut m[1]);
+  println!("{}", r);
+}
+
+// CHECK: Error[E4004] at {{.*}}an_index_into_a_reshape_borrows_the_row_that_holds_it.vx:[[@LINE+4]]:11: Cannot borrow 'm' as mutable twice in one call.
+fn a_row_and_an_element_in_one_call() -> void {
+  let mut m = Tensor<i32, [2, 4]>::fill(1);
+  let mut v = m.reshape([4, 2]);
+  let r = a_row_and_an_element(&mut v[2], &mut m[1][0]);
+  println!("{}", r);
+}
+
+// CHECK: Error[E4003] at {{.*}}an_index_into_a_reshape_borrows_the_row_that_holds_it.vx:[[@LINE+6]]:11: Cannot borrow 's' as mutable and as immutable in one call.
+fn a_reshape_of_a_field() -> void {
+  let mut s = S {
+    t : Tensor<i32, [2, 4]>::fill(1)
+  };
+  let mut v = s.t.reshape([4, 2]);
+  let r = write_then_read(&mut v[2], &s.t[1]);
+  println!("{}", r);
+}
+
+// CHECK: Error[E4004] at {{.*}}an_index_into_a_reshape_borrows_the_row_that_holds_it.vx:[[@LINE+3]]:10: Cannot borrow 'm' as mutable twice in one call.
+fn a_reshape_of_a_reference(m : &mut Tensor<i32, [2, 4]>) -> i32 {
+  let mut v = m.reshape([4, 2]);
+  return two(&mut v[2], &mut m[1]);
+}
+
+// CHECK: Error[E4004] at {{.*}}an_index_into_a_reshape_borrows_the_row_that_holds_it.vx:[[@LINE+5]]:3: Cannot borrow 'm' because it is already borrowed as mutable.
+fn two_mut_views() -> void {
+  let mut m = Tensor<i32, [2, 4]>::fill(1);
+  let mut v = m.reshape([4, 2]);
+  let mut a = v[2];
+  let mut b = m[1];
+  a[0] = 100;
+  b[0] = 200;
+  println!("{} {}", a[0], b[0]);
+}
+
+// CHECK: Error[E4009] at {{.*}}an_index_into_a_reshape_borrows_the_row_that_holds_it.vx:[[@LINE+5]]:7: `m[1][0]` is assigned while it is borrowed, and the borrow is used after the assignment.
+fn a_write_while_a_view_is_in_use() -> void {
+  let mut m = Tensor<i32, [2, 4]>::fill(1);
+  let v = m.reshape([4, 2]);
+  let a = v[2];
+  m[1][0] = 7;
+  println!("{}", a[0]);
+}
+
+// CHECK: Error[E4009] at {{.*}}an_index_into_a_reshape_borrows_the_row_that_holds_it.vx:[[@LINE+5]]:7: `t[0][0]` is assigned while it is borrowed, and the borrow is used after the assignment.
+fn a_write_while_a_view_of_a_broadcast_is_in_use() -> void {
+  let mut t = Tensor<i32, [1, 4]>::fill(1);
+  let v = t.broadcast([4, 4]);
+  let w = v[2];
+  t[0][0] = 5;
+  println!("{}", w[0]);
+}
+
+fn main() -> i32 {
+  let mut m = Tensor<i32, [2, 4]>::fill(1);
+  two_mut_borrows_in_one_call();
+  a_row_in_two_rows_of_the_tensor();
+  a_row_and_an_element_in_one_call();
+  a_reshape_of_a_field();
+  println!("{}", a_reshape_of_a_reference(&mut m));
+  two_mut_views();
+  a_write_while_a_view_is_in_use();
+  a_write_while_a_view_of_a_broadcast_is_in_use();
+  return 0;
+}

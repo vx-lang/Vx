@@ -107,6 +107,17 @@ impl<'a> TypeChecker<'a> {
                     Expr::Identifier(id) => self.view_into(id.name.to_string(), Vec::new()),
                     base => self.view_of(base, ty)?,
                 };
+                // A reshape keeps the order of the elements, so a row of it can be in one row of
+                // its tensor. A broadcast repeats elements.
+                let element = match self.reshape_rows(&mc.base, ty) {
+                    Some((owner, view)) if mc.method_name.as_ref() == "reshape" => {
+                        crate::hir::places::reshape_element(owner, view)
+                    }
+                    _ => crate::hir::places::OTHER_SHAPE.to_string(),
+                };
+                for (_, path) in view.owners.iter_mut().chain(&mut view.behind) {
+                    crate::hir::places::push_path_element(path, element.clone());
+                }
                 view.repeats |= mc.method_name.as_ref() == "broadcast";
                 Some(view)
             }
@@ -123,6 +134,20 @@ impl<'a> TypeChecker<'a> {
             ),
             _ => None,
         }
+    }
+
+    /// The number of elements in a row of `base`, a tensor, and in a row of `view`, its reshape,
+    /// when both shapes are known while compiling.
+    fn reshape_rows(&self, base: &Expr, view: &Type) -> Option<(u64, u64)> {
+        let row = |ty: &Type| match ty.behind_refs() {
+            Type::Tensor(_, dims, _) if !dims.is_empty() => {
+                dims[1..].iter().try_fold(1u64, |n, d| {
+                    n.checked_mul(d.literal()?.parse::<u64>().ok()?)
+                })
+            }
+            _ => None,
+        };
+        Some((row(&self.check_expr_type_probe(base))?, row(view)?))
     }
 
     /// The views a block's value can be: its last expression, looked into when it is itself
