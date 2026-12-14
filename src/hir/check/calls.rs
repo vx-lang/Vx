@@ -5646,16 +5646,31 @@ impl<'a> TypeChecker<'a> {
                 }
 
                 let arg_ty = self.check_expr_type(&mut args[0]);
-                if let Type::Struct(name, _) = &arg_ty {
-                    if !name.starts_with("Closure_") {
+                let returns = match &arg_ty {
+                    Type::Struct(name, _) if name.starts_with("Closure_") => self
+                        .mono
+                        .closure_signatures
+                        .get(name)
+                        .map(|(_, ret)| ret.clone()),
+                    _ => {
                         self.errors
                             .push(format!("map expects a closure, got {}", arg_ty));
+                        None
                     }
-                } else {
-                    self.errors
-                        .push(format!("map expects a closure, got {}", arg_ty));
-                }
-                return Some((base_ty.clone(), false));
+                };
+                // The result has the receiver's shape and the closure's result type.
+                let elem = match returns {
+                    Some(Type::Scalar(e)) => e,
+                    None | Some(Type::Unknown) => el_ty.clone(),
+                    Some(ret) => {
+                        self.errors.push(format!(
+                            "map makes a tensor of what its closure returns, so the closure \
+                             must return a number or a bool, not {ret}"
+                        ));
+                        el_ty.clone()
+                    }
+                };
+                return Some((Type::Tensor(elem, dims.clone(), top.clone()), false));
             } else if _method == "reduce" && args.len() == 2 {
                 // The one-argument form is `Iterator::reduce`, which `t.iter()` (rewritten to `t`)
                 // also reaches; only this two-argument form is the tensor operation.

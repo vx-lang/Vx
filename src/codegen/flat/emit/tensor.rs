@@ -714,9 +714,9 @@ impl FnEmit<'_> {
         Ok(())
     }
 
-    // `TensorMap`: a fresh buffer of the source's shape, each element the closure adapter
-    // applied to the source's, as a `linalg.generic` over the two, the way the oracle lowers
-    // `map`. A `?` extent is read off the source.
+    // `TensorMap`: a fresh buffer of the source's shape and the closure's result type, each
+    // element the closure adapter applied to the source's, as a `linalg.generic` over the two,
+    // the way the oracle lowers `map`. A `?` extent is read off the source.
     pub(crate) fn op_tensor_map(&mut self, idx: usize, ins: &HirInstruction) -> Lowered<()> {
         let gid = *self
             .types
@@ -785,7 +785,9 @@ impl FnEmit<'_> {
             "  linalg.generic {{indexing_maps = [{map}, {map}], iterator_types = [{}]}} ins({src} : {src_mem}) outs({n} : {memty}) {{\n",
             iters.join(", ")
         );
-        self.body += &format!("  ^bb0(%tmi{idx}: {el}, %tmo{idx}: {el}):\n");
+        // The closure takes an element of the source and returns one of the result.
+        let in_el = src_mem.elem().to_string();
+        self.body += &format!("  ^bb0(%tmi{idx}: {in_el}, %tmo{idx}: {el}):\n");
         self.body += &format!(
             "    %tmr{idx} = func.call {}({env}, %tmi{idx}) : {sig}\n",
             sym_ref(&name)

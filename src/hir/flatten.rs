@@ -6902,17 +6902,29 @@ impl<'r> Lowerer<'r> {
         };
         let (env_ptr, _) = self.lower_agg_base(arg)?;
         let call_name = format!("{cn_name}_call");
-        let gid = self
+        let (gid, ret_ty) = self
             .registry
             .fn_sigs
             .get(call_name.as_str())
+            .map(|sig| (sig.gid, sig.ret_ty.clone()))
             .ok_or(Decline::TypeNotModelled {
                 what: "a closure adapter that is not a known function",
-            })?
-            .gid;
+            })?;
+        // The result has the source's shape and the closure's result type.
+        let LoweredTy::Tensor { shape, .. } = &src.ty else {
+            return Err(crate::emitter_gap!());
+        };
+        let Some(LoweredTy::Scalar(elem)) = self.lower_ty_synth(&ret_ty) else {
+            return Err(Decline::TypeNotModelled {
+                what: "a map whose closure does not return a number",
+            });
+        };
+        let ty = LoweredTy::Tensor {
+            elem,
+            shape: shape.clone(),
+        };
         let imm = self.types.len() as u64;
         self.types.push(gid);
-        let ty = src.ty.clone();
         Ok(self.emit_typed(Opcode::TensorMap, src.reg, env_ptr, ty, imm))
     }
 
