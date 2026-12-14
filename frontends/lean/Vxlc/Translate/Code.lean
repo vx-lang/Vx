@@ -16,11 +16,17 @@ Translates the body of one Lean function, in Lean's compiled form, into Vx state
   makes `J` a helper function that takes the variables `J` uses and `q`. Each `jmp j (a)`
   becomes `return helper(..., a);`. A join point that jumps to itself is a loop, and loops come
   later.
-- In `main`, each `IO.println` of a number or a `Bool` becomes `println!`. Of the result of an
-  IO action, vxlc keeps the branch where the action succeeded: `println!` cannot fail.
+- A `Nat` or an `Int` that the code uses as a value is cloned, because the code may use the
+  variable again. A function of `lean_core` takes it by reference instead.
+- A function that Lean writes in C becomes a call of its `lean_core` function, from
+  `Extern/InitTable.lean`.
+- In `main`, each `IO.println` of a number, a `Bool`, a `Nat` or an `Int` becomes `println!`. Of
+  the result of an IO action, vxlc keeps the branch where the action succeeded: `println!` cannot
+  fail.
 -/
 import Vxlc.Translate.Types
 import Vxlc.Translate.Ops
+import Vxlc.Extern.InitTable
 
 namespace Vxlc.Translate
 open Lean Lean.Compiler.LCNF
@@ -92,12 +98,34 @@ private def argVal : Arg .pure → FnM Val
     | .ioResult => fnFail "it uses the result of IO. IO comes later."
   | .erased | .type .. => pure .erased
 
+private def litOf (t : IntTy) (v : Nat) : FnM IntLit :=
+  match IntLit.of? t v with
+  | some l => pure l
+  | none => throwError s!"vxlc: {v} does not fit in a {t.name}. This is a bug in vxlc."
+
+/-- A `Nat` with the value `n`. A value above `2^64 - 1` is made from its 64-bit parts, with
+shifts. -/
+private partial def natLit (n : Nat) : FnM VxExpr := do
+  useRuntime "nat"
+  let ofU64 (v : Nat) : FnM VxExpr := do
+    return .call (← ident "lean_uint64_to_nat") [.lit (.int (← litOf .u64 v))]
+  if n < 2 ^ 64 then return ← ofU64 n
+  let shifted := Vxlc.IR.Expr.call (← ident "lean_nat_shiftl")
+    [.ref false (← natLit (n / 2 ^ 64)), .ref false (← ofU64 64)]
+  return .call (← ident "lean_nat_lor") [.ref false shifted, .ref false (← ofU64 (n % 2 ^ 64))]
+
 /-- The Vx value of a variable that must hold data at run time. -/
 private def rtExpr (v : Val) : FnM VxExpr := do
   match v with
   | .rt e _ _ => pure e
   | .erased => throwError s!"vxlc: {(← get).fn} uses an erased value. This is a bug in vxlc."
-  | .nat _ => fnFail "it uses a Nat at run time. Nat comes later."
+  | .nat n => natLit n
+
+/-- The Vx value of a variable that the code uses as a value: a clone for a `Nat` or an `Int`. -/
+private def ownedExpr (v : Val) : FnM VxExpr := do
+  match v with
+  | .rt e ty _ => if isShared ty then return .methodCall e (← ident "clone") [] else return e
+  | _ => rtExpr v
 
 /-- The arguments of a call to `callee`, without those for parameters that have no data at run
 time. -/
@@ -109,7 +137,7 @@ private def callArgs (callee : Name) (params : Array (Param .pure)) (args : Arra
   let mut out := #[]
   for (p, a) in params.zip args do
     if (← lowerType callee p.type).isSome then
-      out := out.push (← rtExpr (← argVal a))
+      out := out.push (← ownedExpr (← argVal a))
   return out.toList
 
 /-- The value of a constructor of a struct or an enum that vxlc declares. -/
@@ -122,14 +150,14 @@ private def ctorValue (ctor : Name) (info : ConstructorVal) (args : Array (Arg .
     let mut values := #[]
     for (field, a) in fields.zip fieldArgs do
       if let some (fieldName, _) := field then
-        values := values.push (fieldName, ← rtExpr (← argVal a))
+        values := values.push (fieldName, ← ownedExpr (← argVal a))
     return .rt (.structLit name values.toList) (.named name [])
   | .enum name ctors =>
     let some (_, variant, tys) := ctors.find? (·.1 == ctor)
       | throwError s!"vxlc: {ctor} is not a constructor of {info.induct}. This is a bug in vxlc."
     let mut values := #[]
     for (ty, a) in tys.zip fieldArgs do
-      if ty.isSome then values := values.push (← rtExpr (← argVal a))
+      if ty.isSome then values := values.push (← ownedExpr (← argVal a))
     return .rt (.variant name [] variant values.toList) (.named name [])
 
 /-- The type that a function of type `t` with `n` parameters returns. -/
@@ -138,6 +166,40 @@ private def resultTypeOf (t : Expr) : Nat → Expr
   | n + 1 => match t with
     | .forallE _ _ b _ => resultTypeOf b n
     | _ => t
+
+/-- A call of the `lean_core` function for `callee`, which Lean writes in C. `resultTy` is the
+Lean type of the result. -/
+private def externCall (callee : Name) (params : Array (Param .pure)) (resultTy : Expr)
+    (args : Array (Arg .pure)) : FnM Val := do
+  let fn := (← get).fn
+  let some cName := getExternNameFor (← getEnv) `c callee
+    | fnFail s!"it calls {callee}, which Lean implements in C without a C name."
+  let some row := Vxlc.Extern.find? cName
+    | fnFail s!"it calls {callee}, which Lean implements in C as {cName}. \
+        vxlc has no Vx function for {cName} yet."
+  if args.size != params.size then
+    fnFail s!"it calls {callee} with {args.size} arguments, but {callee} takes {params.size}. \
+      Partial application comes later."
+  let mut vals := #[]
+  for (p, a) in params.zip args do
+    if (← lowerType callee p.type).isSome then vals := vals.push (← argVal a)
+  if vals.size != row.params.length then
+    throwError s!"vxlc: {callee} takes {vals.size} values, but the row of {cName} has \
+      {row.params.length}. This is a bug in vxlc."
+  let mut out := #[]
+  for (kind, v) in row.params.zip vals.toList do
+    let e ← rtExpr v
+    out := out.push <| match kind, v with
+      | .nat, _ | .int, _ => Vxlc.IR.Expr.ref false e
+      | .num t, .rt _ ty _ => if ty == .int t then e else .cast e (.int t)
+      | _, _ => e
+  useRuntime row.module
+  let call := Vxlc.IR.Expr.call (← ident row.vxName) out.toList
+  let some ty ← lowerType fn resultTy
+    | throwError s!"vxlc: {callee} returns no value. This is a bug in vxlc."
+  match row.result with
+  | .num t => return .rt (if ty == .int t then call else .cast call ty) ty
+  | _ => return .rt call ty
 
 /-- The value of `let x : ty := v`. -/
 private def letValue (v : LetValue .pure) : FnM Val := do
@@ -162,12 +224,15 @@ private def letValue (v : LetValue .pure) : FnM Val := do
   | .const n _ args =>
     let vals ← args.mapM argVal
     if let some val ← lowerOp fn n vals then return val
+    -- Before the constructors: Lean writes some of them in C, such as `Int.ofNat`.
+    let callee? ← getMonoDecl? n
+    if let some callee := callee? then
+      if let .extern .. := callee.value then
+        return ← externCall n callee.params (resultTypeOf callee.type callee.params.size) args
     if let some (.ctorInfo info) := (← getEnv).find? n then
       return ← ctorValue n info args
-    let some callee ← getMonoDecl? n
+    let some callee := callee?
       | fnFail s!"it calls {n}, which vxlc cannot translate yet."
-    if let .extern .. := callee.value then
-      fnFail s!"it calls {n}, which Lean implements in C. vxlc cannot translate it yet."
     enqueue n
     let ret ← lowerType fn (resultTypeOf callee.type callee.params.size)
     let call := Vxlc.IR.Expr.call (← globalName n) (← callArgs n callee.params args)
@@ -175,11 +240,6 @@ private def letValue (v : LetValue .pure) : FnM Val := do
     | some ty => return .rt call ty
     | none => return .erased
   | .fvar .. => fnFail "it calls a function value. Closures come later."
-where
-  litOf (t : IntTy) (v : Nat) : FnM IntLit :=
-    match IntLit.of? t v with
-    | some l => pure l
-    | none => throwError s!"vxlc: {v} does not fit in a {t.name}. This is a bug in vxlc."
 
 /-- The type of the value that `IO.println` prints in `main`, from the function that Lean made
 for that type. Lean's form after `mono` writes `Int8` as `UInt8`, but the earlier form does not. -/
@@ -197,11 +257,17 @@ private def printStmt (t : Name) (v : Val) : FnM Stmt := do
   let e ← rtExpr v
   let shown ← match t with
     | ``UInt8 | ``UInt16 | ``UInt32 | ``UInt64 | ``USize | ``Bool => pure e
+    | ``Nat => do
+      useRuntime "nat"
+      pure (Vxlc.IR.Expr.call (← ident "nat_repr") [.ref false e])
+    | ``Int => do
+      useRuntime "int"
+      pure (Vxlc.IR.Expr.call (← ident "int_repr") [.ref false e])
     | _ =>
       match intFamilies.find? (·.lean == t) with
       | some { signed := some s, .. } => pure (Vxlc.IR.Expr.cast e (.int s))
       | _ => fnFail s!"it prints a value of type {t}. Lean writes it in a way that vxlc cannot \
-          copy yet. Print a number or a Bool, such as Float.toBits of a Float."
+          copy yet. Print a number, a Bool, a Nat or an Int, such as Float.toBits of a Float."
   return .print .stdout true [.value shown]
 
 /-- True when the code `c` jumps to the join point `j`. -/
@@ -270,9 +336,9 @@ partial def lowerCode (scope : Array FVarId) (c : Code .pure) : FnM (List Stmt) 
     let some jp := (← get).joinPoints.get? j
       | throwError s!"vxlc: a jump in {(← get).fn} has no join point. This is a bug in vxlc."
     let mut values := #[]
-    for x in jp.captured do values := values.push (← rtExpr (← argVal (.fvar x)))
+    for x in jp.captured do values := values.push (← ownedExpr (← argVal (.fvar x)))
     for (keep, a) in jp.passed.zip args do
-      if keep then values := values.push (← rtExpr (← argVal a))
+      if keep then values := values.push (← ownedExpr (← argVal a))
     let call := Vxlc.IR.Expr.call jp.helper values.toList
     return [← returnStmt call]
   | .cases cs => lowerCases scope cs
@@ -282,9 +348,9 @@ partial def lowerCode (scope : Array FVarId) (c : Code .pure) : FnM (List Stmt) 
     | .val .erased =>
       if (← get).ret.isSome then fnFail "it returns an erased value where Vx needs one."
       return [.ret none]
-    | .val v => return [.ret (some (← rtExpr v))]
+    | .val v => return [.ret (some (← ownedExpr v))]
   | .unreach _ =>
-    modifyThe State fun s => { s with usesPrim := true }
+    useRuntime "prim"
     -- vxc refuses a bare call to a `-> !` function at the end of an `if` branch in a function
     -- that returns a value. `return` around the call works.
     return [← returnStmt (.call (← ident "lean_internal_panic_unreachable") [])]
