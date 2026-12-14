@@ -1151,6 +1151,18 @@ impl<'a> TypeChecker<'a> {
                 span,
                 by_the_compiler,
             }) => {
+                // The flat code generator checks the body again after the checker adds `splat`.
+                // Handle those generated broadcasts before looking up local or user `splat` names.
+                if *by_the_compiler && name.as_ref() == "splat" {
+                    if let (Some([target @ Type::Simd(lane, _)]), [_]) =
+                        (type_args.as_deref(), args.as_slice())
+                    {
+                        let lane = lane.clone();
+                        let target = target.clone();
+                        self.check_expr_expecting(&mut args[0], Some(Type::Scalar(lane)), true);
+                        return target;
+                    }
+                }
                 let resolved_name = name.clone();
                 // Calling a local, `p(env, x)` with `p` a closure's function, uses it.
                 if self.lookup(&resolved_name).is_some() {
@@ -1285,9 +1297,12 @@ impl<'a> TypeChecker<'a> {
                 let mut held_names = std::iter::once(resolved_name.to_string()).collect();
                 let operands = !arg_names.is_empty()
                     && self.start_the_operands(std::collections::HashSet::new());
+                let builtin_splat = resolved_name.as_ref() == "splat"
+                    && !declared
+                    && !self.lookup("splat").is_some_and(|(ty, _)| is_callable(ty));
                 // The argument of `splat` expects the lane type, so `splat(1.0)` in a `let` of
                 // `<2 x f64>` fills the lanes with an `f64`.
-                let splat_lane = if resolved_name.as_ref() == "splat" && !declared {
+                let splat_lane = if builtin_splat {
                     match explicit_generic_args
                         .first()
                         .or(self.expected_type.as_ref())
@@ -1387,6 +1402,7 @@ impl<'a> TypeChecker<'a> {
                 }
                 if let Some(intrinsic_ty) = self.resolve_intrinsic_function(
                     &resolved_name,
+                    builtin_splat,
                     args,
                     &arg_types,
                     &explicit_generic_args,
@@ -1394,7 +1410,7 @@ impl<'a> TypeChecker<'a> {
                 ) {
                     // `splat(x)` takes its vector type from where its value goes. The call keeps
                     // it, so that the code generators know the count of lanes.
-                    if resolved_name.as_ref() == "splat" && matches!(intrinsic_ty, Type::Simd(..)) {
+                    if builtin_splat && matches!(intrinsic_ty, Type::Simd(..)) {
                         *type_args = Some(vec![intrinsic_ty.clone()]);
                     }
                     return intrinsic_ty;
@@ -3495,6 +3511,7 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn resolve_intrinsic_function(
         &mut self,
         resolved_name: &str,
+        builtin_splat: bool,
         args: &[Expr],
         arg_types: &[Type],
         explicit_generic_args: &[Type],
@@ -3744,10 +3761,7 @@ impl<'a> TypeChecker<'a> {
                 ));
             }
             Some(Type::Scalar(ElementType::F32))
-        } else if resolved_name == "splat"
-            && !self.env.functions.contains_key("splat")
-            && !self.env.generic_functions.contains_key("splat")
-        {
+        } else if builtin_splat {
             // `splat(x)`: the vector `<N x T>` with `x` in each lane. It is a built-in, because its
             // type depends on where its value goes: `let v : <4 x f32> = splat(x)`.
             let target = explicit_generic_args

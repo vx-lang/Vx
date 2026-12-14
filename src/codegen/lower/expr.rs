@@ -4089,14 +4089,11 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
             let new_val = block.append_operation(op).result(0)?.into();
             return Ok((new_val, v_ty, block));
         }
-        // `splat(x)`: the checker wrote its vector type as the type argument of the call.
-        if let (true, Some([syntax::Type::Simd(elem, lanes)]), [arg]) = (
-            name.as_ref() == "splat" && !gen.functions.contains_key(name),
-            type_args.as_deref(),
-            args.as_slice(),
-        ) {
+        if let Some((elem, lanes, arg)) =
+            crate::syntax::expr::builtin_splat_call(self, gen.functions.contains_key("splat"))
+        {
             let (x, _, block) = gen.generate_expr(arg, block)?;
-            let vec_ty = gen.lower_type(&syntax::Type::Simd(elem.clone(), *lanes))?;
+            let vec_ty = gen.lower_type(&syntax::Type::Simd(elem.clone(), lanes))?;
             let op = OperationBuilder::new("vector.broadcast", gen.loc())
                 .add_operands(&[x])
                 .add_results(&[vec_ty])
