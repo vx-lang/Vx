@@ -687,6 +687,8 @@ unsafe fn write_function_name(out: &mut Output, path: &CStr, offset: u64) {
         out.bytes(name);
         out.bytes(b" ");
     }
+}
+
 /// Whether the fault is an access just below the stack pointer, which is where a stack overflow
 /// faults.
 #[cfg(target_os = "linux")]
