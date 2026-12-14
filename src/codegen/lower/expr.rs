@@ -4070,7 +4070,7 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
                     emit_zero_fill(gen, &block, tile, elem_ty)?;
                 }
                 let block = if let Some(fe) = &fill_expr {
-                    let (fill_val, _fill_ty, block) = lower_fill_value(gen, fe, block, elem_ty)?;
+                    let (fill_val, _, block) = lower_fill_value(gen, fe, block, elem_ty)?;
                     emit_value_fill(gen, &block, tile, fill_val, elem_ty)?;
                     block
                 } else {
@@ -4205,7 +4205,7 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
                 emit_zero_fill(gen, &block, alloc_val, elem_ty)?;
             }
             let block = if let Some(fe) = &fill_expr {
-                let (fill_val, _fill_ty, block) = lower_fill_value(gen, fe, block, elem_ty)?;
+                let (fill_val, _, block) = lower_fill_value(gen, fe, block, elem_ty)?;
                 emit_value_fill(gen, &block, alloc_val, fill_val, elem_ty)?;
                 block
             } else {
