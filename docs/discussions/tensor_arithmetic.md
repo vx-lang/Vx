@@ -52,8 +52,8 @@ Other differences between the kinds:
 
 ## Goals
 
-1. Every operator and every pure scalar math function works on vectors and tensors of the same
-   element type, with the same result for each element.
+1. Every operator works on vectors and tensors of the same element type, with the same result for
+   each element. `map` applies any scalar function to each element.
 1. A check that stops the program for a scalar also stops it for a lane or an element.
 1. The two code generators read one table of operations, so they cannot disagree.
 1. A contributor writes a new math function once, for the scalar type.
@@ -129,40 +129,37 @@ For vectors and tensors the check stays out of the loop body. MLIR fuses, tiles 
 The error message is the scalar message, such as "attempt to divide by zero". It does not name
 the lane or element.
 
-### 4. Math functions: lifting a scalar method
+### 4. Math functions: `map`
 
-A method of a scalar type can say that it applies to each element, with the keyword
-`elementwise` before `fn`:
+`map` applies a function to each element, as it does in Rust, Haskell and JAX:
 
-<!-- vx-doctest: skip: the keyword does not exist yet -->
+<!-- vx-doctest: skip: vectors have no map yet, and f32::sqrt is not a value yet -->
 
 ```rust
-impl f32 {
-  pub elementwise fn exp(self : f32) -> f32 { ... }
-}
+let e = t.map(|x| x.exp());
+let w = v.map(|x| x.exp());
+let r = t.map(f32::sqrt);
 ```
 
-The keyword allows the call `v.exp()` on a `<N x f32>` and `t.exp()` on a `Tensor<f32, S>`. The
-result has the shape of the receiver and the element type of the method's result. Other
-parameters follow the operand rules of section 2: `t.max(u)` takes a tensor of the same shape or
-a scalar, and `v.max(w)` takes a vector of the same type or a scalar.
+The result has the shape of the receiver and the element type of the function's result. So
+`t.map(|x| x > 0.0)` gives a tensor of `bool`. The function is a closure or a named function,
+with one parameter of the element type.
 
-The checker accepts `elementwise` on a method when:
+Today `map` works on tensors only, and it takes only a closure. The work:
 
-- the receiver and every other parameter are scalars, taken by value.
-- the result is a scalar, so `checked_add`, which returns an `Option`, does not qualify.
-- the body writes only its own local variables. `src/hir/purity.rs` computes this property
-  already, as `writes_only()`.
+- `map` on vectors, and `map` with a named function (#4988).
+- the result takes the function's result type (#5205). Today a closure that returns another type
+  crashes the compiler.
+- a method of a number type as a function value, as in `t.map(f32::sqrt)` (#5206).
 
-Code generation:
+Code generation: a map on a vector calls the function for each lane, and a map on a tensor calls
+it from the body of a `linalg.generic`. At `-O2`, LLVM inlines a function that is one operation,
+such as `sqrt`, and makes one vector instruction from the calls: `fsqrt.4s` on AArch64. So Vx
+needs no rule of its own for such a function (#4989). The libm ports in `core::libm` have
+branches, and they stay one call for each lane.
 
-- If the scalar body is one MLIR operation that takes vectors, such as `math.sqrt` or
-  `math.fma`, a vector call uses that operation on the vector type. A tensor call puts it in
-  the body of a `linalg.generic`.
-- Otherwise a vector call calls the scalar function for each lane, and a tensor call calls it
-  from the body of a `linalg.generic`. The libm ports in `core::libm` take this path.
-
-`t.map(f)` stays for closures. A lifted method is a named, checked form of the same loop.
+`map` reads one element at a time. A function of two tensors, such as the larger of each pair of
+elements, needs a `zip`. This note does not plan it.
 
 ### 5. Reductions
 
@@ -199,11 +196,10 @@ a scalar, a vector lane and a tensor element.
 [`language_rules_for_a_parallel_compiler.md`](../language_rules_for_a_parallel_compiler.md) lists
 the rules that keep the checker parallel. The proposal keeps them:
 
-- **One name, one function.** `t.exp()` resolves to the one function `f32::exp`. The lifting
-  decides how the call runs, and it declares no new function.
-- **A signature is the whole contract.** `elementwise` is part of the signature. Whether
-  `t.exp()` exists does not depend on the body of `exp`. The checker checks that body against
-  the keyword, as it checks any body against its signature.
+- **One name, one function.** `t.map(f32::exp)` names the one function `f32::exp`. `map`
+  declares no new function.
+- **A signature is the whole contract.** The checker accepts `t.map(f)` from the signature of
+  `f` alone: one parameter of the element type. It reads nothing of the body of `f`.
 - **No implicit conversions.** Element types must match, and `as` converts them. A scalar
   operand of a vector or tensor operator is an operand rule. The scalar does not become a vector
   or tensor value. `docs/lang/types.md` says that vectors have no such operand, and it changes
@@ -212,7 +208,7 @@ the rules that keep the checker parallel. The proposal keeps them:
 ## Decisions
 
 These were open questions in the first draft. The maintainer decided the first two on 2026-12-10,
-and the others on 2026-12-11.
+and the others on 2026-12-11. On 2026-12-13 the maintainer replaced decision 3.
 
 1. **A vector takes a scalar operand**, as a tensor does: `v * 2.0` is valid. One rule for both
    kinds is simpler to teach. Rust's portable SIMD needs `splat`, and Vx does not follow it here
@@ -221,8 +217,11 @@ and the others on 2026-12-11.
    broadcast, as NumPy has. On 2026-12-12 the maintainer chose the form `b.broadcast([3, 4])`,
    which takes the shape as a value as `reshape` does. The parser has no type arguments on a
    method call.
-1. **The marker of a lifted method is the keyword `elementwise fn`**, like `unsafe fn` and
-   `extern fn`. Vx has no attribute syntax, and a keyword needs none.
+1. **`map` applies a scalar function to each element, and no keyword marks the function.** The
+   first draft had a keyword, `elementwise fn`, like `elemental` in Fortran 95. The maintainer
+   replaced it with `map`, a known concept of functional programming. Rust, Haskell and JAX use
+   `map`. No general-purpose language marks such a function in its definition. Julia had
+   vector forms of its math functions in the library, and replaced them with `f.(x)` in 0.6.
 1. **No mixed float types.** A rank 1 tensor of `f16` times an `f32` scalar gave `f32`, which
    was an implicit conversion. Only the tests of this rule used it. The checker now refuses it,
    and a program writes `as`: `(h as f32) * s`. The code generators put an `as` of a half tensor
@@ -244,6 +243,6 @@ Issue #4992 lists the issue of each step.
 1. Complete the operators on tensors: integer elements in the flat code generator, `%`, the
    bitwise operators, the shifts, `!`, comparisons, `as`, scalar operands of any rank, and the
    explicit broadcast.
-1. `elementwise fn`: the checker, the code generation, and the methods of `core::num`.
+1. `map` on vectors, `map` with a named function, and a result of the function's type.
 1. Reductions of every rank (#924, #949), and the run-time check of `?` extents (#4893).
 1. A chapter on vectors and tensor arithmetic in the book (#481).
