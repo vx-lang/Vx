@@ -1562,40 +1562,6 @@ pub(crate) fn lower_map_call<'c>(
         let el_ty = memref.element();
         let rank = memref.rank();
 
-        // 1. Allocate output memref
-        let mut alloc_operands = Vec::new();
-        let index_ty = gen.index_ty;
-        for i in 0..rank {
-            if matches!(memref.dim_size(i), Ok(DimSize::Dynamic)) {
-                let idx_attr = IntegerAttribute::new(Type::index(gen.context), i as i64).into();
-                let cst_op = OperationBuilder::new("arith.constant", gen.loc())
-                    .add_results(&[index_ty])
-                    .add_attributes(&[(Identifier::new(gen.context, "value"), idx_attr)])
-                    .build()?;
-                let idx_val = block.append_operation(cst_op).result(0)?.into();
-
-                let dim_op = OperationBuilder::new("memref.dim", gen.loc())
-                    .add_operands(&[tensor_val, idx_val])
-                    .add_results(&[index_ty])
-                    .build()?;
-                alloc_operands.push(block.append_operation(dim_op).result(0)?.into());
-            }
-        }
-
-        let alloc_op = OperationBuilder::new("memref.alloc", gen.loc())
-            .add_operands(&alloc_operands)
-            .add_attributes(&[(
-                Identifier::new(gen.context, "operandSegmentSizes"),
-                DenseI32ArrayAttribute::new(gen.context, &[alloc_operands.len() as i32, 0]).into(),
-            )])
-            .add_results(&[tensor_ty])
-            .build()?;
-        let out_val = block.append_operation(alloc_op).result(0)?.into();
-
-        // 2. Generate linalg.generic
-        let region = Region::new();
-        let block_generic = melior::ir::Block::new(&[(el_ty, gen.loc()), (el_ty, gen.loc())]);
-
         // We need to call the closure!
         // args[1] is the closure expression (StructInitExpr for Closure_N).
         let (closure_val, closure_ty, block) = gen.generate_expr(&args[1], block)?;
@@ -1631,6 +1597,56 @@ pub(crate) fn lower_map_call<'c>(
         let struct_name = crate::codegen::generator::llvm_struct_name(closure_ty)
             .ok_or_else(|| LowerError::from(format!("map takes a closure, not a {closure_ty}")))?;
         let invoke_method = format!("{}_call", struct_name);
+        // The result has the tensor's shape and the closure's result type.
+        let out_el = gen
+            .functions
+            .get(invoke_method.as_str())
+            .map_or(el_ty, |(ret, _)| *ret);
+        let out_ty: Type = if out_el == el_ty {
+            tensor_ty
+        } else {
+            MemRefType::new(
+                out_el,
+                &crate::codegen::generator::memref_shape(tensor_ty),
+                None,
+                memref.memory_space(),
+            )
+            .into()
+        };
+
+        // 1. Allocate output memref
+        let mut alloc_operands = Vec::new();
+        let index_ty = gen.index_ty;
+        for i in 0..rank {
+            if matches!(memref.dim_size(i), Ok(DimSize::Dynamic)) {
+                let idx_attr = IntegerAttribute::new(Type::index(gen.context), i as i64).into();
+                let cst_op = OperationBuilder::new("arith.constant", gen.loc())
+                    .add_results(&[index_ty])
+                    .add_attributes(&[(Identifier::new(gen.context, "value"), idx_attr)])
+                    .build()?;
+                let idx_val = block.append_operation(cst_op).result(0)?.into();
+
+                let dim_op = OperationBuilder::new("memref.dim", gen.loc())
+                    .add_operands(&[tensor_val, idx_val])
+                    .add_results(&[index_ty])
+                    .build()?;
+                alloc_operands.push(block.append_operation(dim_op).result(0)?.into());
+            }
+        }
+
+        let alloc_op = OperationBuilder::new("memref.alloc", gen.loc())
+            .add_operands(&alloc_operands)
+            .add_attributes(&[(
+                Identifier::new(gen.context, "operandSegmentSizes"),
+                DenseI32ArrayAttribute::new(gen.context, &[alloc_operands.len() as i32, 0]).into(),
+            )])
+            .add_results(&[out_ty])
+            .build()?;
+        let out_val = block.append_operation(alloc_op).result(0)?.into();
+
+        // 2. Generate linalg.generic
+        let region = Region::new();
+        let block_generic = melior::ir::Block::new(&[(el_ty, gen.loc()), (out_el, gen.loc())]);
 
         let call_op = OperationBuilder::new("func.call", gen.loc())
             .add_operands(&[
@@ -1649,7 +1665,7 @@ pub(crate) fn lower_map_call<'c>(
                 Identifier::new(gen.context, "callee"),
                 FlatSymbolRefAttribute::new(gen.context, &invoke_method).into(),
             )])
-            .add_results(&[el_ty])
+            .add_results(&[out_el])
             .build()?;
 
         let call_res = block_generic.append_operation(call_op).result(0)?.into();
@@ -1701,7 +1717,7 @@ pub(crate) fn lower_map_call<'c>(
             .build()?;
         block.append_operation(linalg_generic);
 
-        return Ok((out_val, tensor_ty, block));
+        return Ok((out_val, out_ty, block));
     }
     panic!("map called on unsupported tensor type: {tensor_ty}");
 }
