@@ -16,9 +16,11 @@ name = "Vxlc"
 [[lean_exe]]
 name = "vxlc"
 root = "Main"
+# vxlc runs Lean's frontend on the input file.
+supportInterpreter = true
 
 # Builds a program from a syntax tree written by hand, for the tests of the printer and of the
-# build. It goes away when vxlc translates Lean code.
+# build. It goes away when vxlc translates loops.
 [[lean_exe]]
 name = "vxlc-fixture"
 root = "FixtureMain"

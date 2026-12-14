@@ -378,6 +378,57 @@ void launch_trips() {
         "a launch value that is not an i32 gives -1");
 }
 
+/// The same shapes and trips from the text of the entries, which the CUDA
+/// library reads once from a payload and keeps.
+void launch_from_entry_text() {
+  int32_t rows = 7;
+  int64_t wide = 7;
+  float data[4] = {};
+  void *ptr = data;
+  /* One kernel argument, then the launch values. */
+  void *args[3] = {&ptr, &rows, &wide};
+  const int32_t tags[3] = {0, 4, 5};
+  unsigned grid[3] = {0, 0, 0};
+  unsigned block = 0;
+  char why[160] = "";
+
+  check(vx_launch_shape_from("$0,2", "128", 0, args, tags, 1, grid, &block, why,
+                             sizeof why) == 1 &&
+            grid[0] == 7 && grid[1] == 2 && grid[2] == 1 && block == 128,
+        "grid $0,2 and block 128 give a grid of 7x2x1 and a block of 128");
+  check(vx_launch_shape_from(nullptr, "128", 0, args, tags, 1, grid, &block,
+                             why, sizeof why) == 0,
+        "no grid text means no shape");
+  check(vx_launch_shape_from("4", nullptr, 0, args, tags, 1, grid, &block, why,
+                             sizeof why) == 0,
+        "no block text means no shape");
+  check(vx_launch_shape_from("0", "32", 0, args, tags, 1, grid, &block, why,
+                             sizeof why) == -1 &&
+            strstr(why, "grid axis 0 has 0 blocks"),
+        "without grid_loops, a grid axis of 0 blocks is refused");
+  check(vx_launch_shape_from("0,100000", "32", 1, args, tags, 1, grid, &block,
+                             why, sizeof why) == 1 &&
+            grid[0] == 1 && grid[1] == 65535,
+        "with grid_loops, a grid axis of 0 launches 1, and one above the "
+        "limit launches the limit");
+  check(vx_launch_shape_from("1", "$1", 0, args, tags, 1, grid, &block, why,
+                             sizeof why) == -1,
+        "a block size from a launch value that is not an i32 is refused");
+
+  long threads = -7;
+  check(vx_launch_trip_from("8,128", args, tags, 1, &threads) == 8 &&
+            threads == 128,
+        "launch text 8,128 is 8 blocks of 128 threads");
+  check(vx_launch_trip_from("$0", args, tags, 1, &threads) == 7 && threads == 0,
+        "launch text $0 is launch value 0");
+  threads = -7;
+  check(vx_launch_trip_from(nullptr, args, tags, 1, &threads) == 0 &&
+            threads == 0,
+        "no launch text is a trip of 0 with no thread count");
+  check(vx_launch_trip_from("$1", args, tags, 1, &threads) == -1,
+        "a launch value that is not an i32 gives -1");
+}
+
 /* With a stream set by the host program, a wait covers that stream, and a
    graph recording refuses a wait. Memory from cudaMallocAsync is freed in
    stream order, so a recording can hold its free. */
@@ -651,6 +702,7 @@ int main() {
   aligned_parameters();
   launch_shapes();
   launch_trips();
+  launch_from_entry_text();
   caller_streams();
   declared_gpus();
   assert_flags();

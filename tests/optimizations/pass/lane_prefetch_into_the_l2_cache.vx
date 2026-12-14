@@ -60,7 +60,7 @@
 // A100-NEXT: prefetch.L2 {{\[}}[[LINE]]{{\]}};
 
 pub fn row_sums(y : &mut Tensor<f32, [?], Memory::HBM>, x : &Tensor<f32, [?, ?], Memory::HBM>,
-rows : i32, cols : i32) -> void {
+  rows : i32, cols : i32) -> void {
   spawn on(Topology::Device) {
     for b in 0..rows across blocks {
       lanes::prefetch(&x, [b, 0], [1, cols]);
@@ -80,7 +80,7 @@ rows : i32, cols : i32) -> void {
 }
 
 pub fn half_sums(y : &mut Tensor<f32, [?], Memory::HBM>, x : &Tensor<f32, [?, ?], Memory::HBM>,
-rows : i32) -> void {
+  rows : i32) -> void {
   spawn on(Topology::Device) {
     for b in 0..rows across blocks {
       let mut part = unsafe { Tensor<f32, [2, 32], Memory::SMEM>::uninit() };

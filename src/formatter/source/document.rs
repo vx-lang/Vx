@@ -138,9 +138,31 @@ pub enum DelimiterKind {
     Brace,
 }
 
+impl DelimiterKind {
+    pub fn opened_by(kind: &TokenType<'_>) -> Option<Self> {
+        match kind {
+            TokenType::LeftParen => Some(Self::Parenthesis),
+            TokenType::LeftBracket => Some(Self::Bracket),
+            TokenType::LeftBrace => Some(Self::Brace),
+            _ => None,
+        }
+    }
+
+    pub fn closed_by(kind: &TokenType<'_>) -> Option<Self> {
+        match kind {
+            TokenType::RightParen => Some(Self::Parenthesis),
+            TokenType::RightBracket => Some(Self::Bracket),
+            TokenType::RightBrace => Some(Self::Brace),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpenDelimiter {
     pub kind: DelimiterKind,
+    /// Whether the lines inside the delimiter get one more indentation level. A `{` always
+    /// adds one. A `(` or a `[` adds one when a line ends inside it, as `line_ends` says.
     pub adds_indent: bool,
 }
 
@@ -150,6 +172,9 @@ pub struct RenderState {
     pub column: usize,
     pub indent_level: usize,
     pub delimiters: Vec<OpenDelimiter>,
+    /// The number of delimiters in `delimiters` that code outside the current region opened.
+    /// A line break inside the region does not change their indentation.
+    pub outer_delimiters: usize,
 }
 
 impl RenderState {
@@ -159,7 +184,58 @@ impl RenderState {
             column: shape.column,
             indent_level: shape.indent_level,
             delimiters: Vec::new(),
+            outer_delimiters: 0,
         }
+    }
+
+    pub(crate) fn open(&mut self, kind: DelimiterKind) {
+        let adds_indent = kind == DelimiterKind::Brace;
+        self.delimiters.push(OpenDelimiter { kind, adds_indent });
+        self.indent_level += usize::from(adds_indent);
+    }
+
+    pub(crate) fn close(&mut self, kind: DelimiterKind) -> Result<(), String> {
+        let open = self
+            .delimiters
+            .pop()
+            .ok_or("A closing delimiter has no open delimiter")?;
+        if open.kind != kind {
+            return Err("A closing delimiter does not match the open delimiter".into());
+        }
+        self.indent_level = self
+            .indent_level
+            .checked_sub(usize::from(open.adds_indent))
+            .ok_or("A closing delimiter takes away an indentation level that is not there")?;
+        Ok(())
+    }
+
+    /// A line ends. When the innermost open delimiter is a `(` or a `[`, the lines after this
+    /// one get one more indentation level, up to the line that starts with its closing
+    /// delimiter. A line can open several delimiters, as in `push(point(`, and only the
+    /// innermost adds a level.
+    pub(crate) fn line_ends(&mut self) {
+        if self.delimiters.len() <= self.outer_delimiters {
+            return;
+        }
+        if let Some(open) = self.delimiters.last_mut() {
+            if !open.adds_indent {
+                open.adds_indent = true;
+                self.indent_level += 1;
+            }
+        }
+    }
+
+    /// The indentation level of a line that starts with `first`. A line that starts with the
+    /// closing delimiter of a delimiter that adds a level is one level out.
+    pub(crate) fn level_of_line(&self, first: Option<&TokenType<'_>>) -> usize {
+        let closes = first
+            .and_then(DelimiterKind::closed_by)
+            .is_some_and(|kind| {
+                self.delimiters
+                    .last()
+                    .is_some_and(|open| open.kind == kind && open.adds_indent)
+            });
+        self.indent_level - usize::from(closes)
     }
 
     /// Advance syntax once for a consumed source span, including unbalanced preserved exclusions.
@@ -169,42 +245,23 @@ impl RenderState {
         bytes: Range<usize>,
     ) -> Result<(), String> {
         let range = source.token_range(&bytes);
-        for (index, token) in source.tokens[range.clone()]
-            .iter()
-            .enumerate()
-            .map(|(index, token)| (index + range.start, token))
-            .filter(|(_, token)| bytes.start <= token.bytes.start && token.bytes.end <= bytes.end)
-        {
-            let opening = match token.token.kind {
-                TokenType::LeftParen => Some((DelimiterKind::Parenthesis, false)),
-                TokenType::LeftBrace => Some((DelimiterKind::Brace, true)),
-                TokenType::LeftBracket => Some((DelimiterKind::Bracket, source.tokens.get(index + 1)
-                    .is_some_and(|next| matches!(&next.token.kind, TokenType::Whitespace(text) if text.contains('\n'))))),
-                _ => None,
-            };
-            if let Some((kind, adds_indent)) = opening {
-                self.delimiters.push(OpenDelimiter { kind, adds_indent });
-                self.indent_level += usize::from(adds_indent);
+        for token in &source.tokens[range] {
+            // Code with formatting off ends inside the whitespace before the next line's code. A
+            // line break in the part inside `bytes` still ends a line.
+            if let TokenType::Whitespace(_) = token.token.kind {
+                let inside = token.bytes.start.max(bytes.start)..token.bytes.end.min(bytes.end);
+                if source.text[inside].contains('\n') {
+                    self.line_ends();
+                }
                 continue;
             }
-            let closing = match token.token.kind {
-                TokenType::RightParen => Some(DelimiterKind::Parenthesis),
-                TokenType::RightBrace => Some(DelimiterKind::Brace),
-                TokenType::RightBracket => Some(DelimiterKind::Bracket),
-                _ => None,
-            };
-            if let Some(kind) = closing {
-                let open = self
-                    .delimiters
-                    .pop()
-                    .ok_or("Cannot establish enclosing delimiter state")?;
-                if open.kind != kind {
-                    return Err("Mismatched delimiter in source handoff".into());
-                }
-                self.indent_level = self
-                    .indent_level
-                    .checked_sub(usize::from(open.adds_indent))
-                    .ok_or("Invalid enclosing indentation state")?;
+            if !(bytes.start <= token.bytes.start && token.bytes.end <= bytes.end) {
+                continue;
+            }
+            if let Some(kind) = DelimiterKind::opened_by(&token.token.kind) {
+                self.open(kind);
+            } else if let Some(kind) = DelimiterKind::closed_by(&token.token.kind) {
+                self.close(kind)?;
             }
         }
         Ok(())
@@ -439,14 +496,17 @@ impl Renderer<'_, '_> {
                 indent_level,
             } => {
                 let saved_indent = state.indent_level;
+                let saved_outer = state.outer_delimiters;
                 let depth = state.delimiters.len();
                 state.indent_level = *indent_level;
+                state.outer_delimiters = depth;
                 let start = out.text.len();
                 let text = (self.regions)(bytes.clone(), state)?;
                 if state.delimiters.len() != depth || state.indent_level != *indent_level {
                     return Err("A region must close every delimiter it opens".into());
                 }
                 state.indent_level = saved_indent;
+                state.outer_delimiters = saved_outer;
                 out.text.push_str(&text);
                 let range = self.source.token_range(bytes);
                 out.tokens.extend(

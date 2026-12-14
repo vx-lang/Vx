@@ -1,0 +1,67 @@
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc %s --action emit-mlir -j 2 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// The prover proves contracts that shift by a constant, or that keep the low bits of a value with
+// `& (2^k - 1)`. `contracts_with_shifts_and_masks_that_do_not_hold.vx` has the contracts that it
+// must refuse.
+
+fn half(x : u32) -> u32
+ensures return <= x {
+  return x >> 1u32;
+}
+
+// `>>` on a signed value rounds down, so -7 >> 1 is -4.
+fn _shift_rounds_down(x : i32) -> i32
+requires x == -7
+ensures return == -4 {
+  return x >> 1;
+}
+
+// `<<` drops the bits that do not fit: 200 << 1 is 400, and 400 - 256 is 144.
+fn _shift_wraps(x : u8) -> u8
+requires x == 200u8
+ensures return == 144u8 {
+  return x << 1u8;
+}
+
+fn _low_byte(x : u32) -> u32
+ensures return < 256u32 {
+  return x & 255u32;
+}
+
+// The low bits of a negative value are those of two's complement: -7 is ...11111001.
+fn _low_bits_of_a_negative_value(x : i32) -> i32
+requires x == -7
+ensures return == 1 {
+  return 3 & x;
+}
+
+// The `if` condition is a fact, so `x - 1u32` does not wrap.
+fn _odd_minus_one(x : u32) -> u32
+ensures return <= x {
+  if x & 1u32 == 1u32 {
+    return x - 1u32;
+  }
+  return x;
+}
+
+// The value of `low` is a fact.
+fn _value_of_a_let(x : u32) -> u32
+ensures return < 16u32 {
+  let low = x & 15u32;
+  return low;
+}
+
+// FIPS 203 compression to 1 bit, with no division (section 6.1 of
+// docs/discussions/post_quantum_cryptography_and_proofs.md).
+fn _compress_1(x : u32) -> u32
+requires x < 3329u32
+ensures (return == 1u32) == (833u32 <= x && x <= 2496u32) {
+  return ((((x << 1u32) + 1665u32) * 80635u32) >> 28u32) & 1u32;
+}
+
+fn main() -> i32 {
+  return (half(8u32) - 4u32) as i32;
+}
+
+// CHECK: func.func @main()

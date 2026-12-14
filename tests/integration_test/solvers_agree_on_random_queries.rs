@@ -9,7 +9,8 @@
 // z3 and the solver written in Vx answer small random queries: linear integer queries (QF_LIA),
 // nonlinear ones (QF_NIA) and bit-vector ones (QF_BV). vxc checks each answer of the solver written
 // in Vx, and no answer may be `sat` from one solver and `unsat` from the other. The solver written in
-// Vx must answer each QF_LIA and QF_BV query, and each QF_NIA query of the fixed seed.
+// Vx must answer each QF_LIA and QF_BV query, and each QF_NIA query of the fixed seed. A second test
+// asks QF_BV queries of shifts and masks, in widths of 4, 6 and 8 bits.
 //
 // The queries come from a fixed seed, so each run asks the same ones. For a longer search, set
 // VX_FUZZ_SEED and VX_FUZZ_COUNT, for example VX_FUZZ_SEED=7 VX_FUZZ_COUNT=5000. Nonlinear integer
@@ -133,6 +134,62 @@ fn bv_term(r: &mut Random, names: &[String], depth: u32) -> String {
         1 => format!("({} {a})", r.pick(&["bvnot", "bvneg"])),
         _ => a,
     }
+}
+
+/// A random bit-vector constant of width `w`.
+fn bv_constant(r: &mut Random, w: u32) -> String {
+    format!("(_ bv{} {w})", r.range(0, (1 << w) - 1))
+}
+
+/// A random term of width `w` over `names`, of shifts and masks. The count of a shift is a
+/// constant up to `w + 2`, so that some shifts move every bit out, or a term.
+fn shift_term(r: &mut Random, names: &[String], w: u32, depth: u32) -> String {
+    if depth == 0 {
+        return if r.range(0, 3) == 0 {
+            bv_constant(r, w)
+        } else {
+            names[r.range(0, names.len() as i64 - 1) as usize].clone()
+        };
+    }
+    let a = shift_term(r, names, w, depth - 1);
+    match r.range(0, 5) {
+        0 | 1 => {
+            let op = r.pick(&["bvshl", "bvlshr", "bvashr"]);
+            let count = if r.range(0, 1) == 0 {
+                format!("(_ bv{} {w})", r.range(0, w as i64 + 2))
+            } else {
+                shift_term(r, names, w, depth - 1)
+            };
+            format!("({op} {a} {count})")
+        }
+        2 => format!(
+            "({} {a} {})",
+            r.pick(&["bvand", "bvor", "bvxor"]),
+            bv_constant(r, w)
+        ),
+        3 => {
+            let op = r.pick(&["bvadd", "bvsub", "bvand", "bvor", "bvxor"]);
+            format!("({op} {a} {})", shift_term(r, names, w, depth - 1))
+        }
+        4 => format!("(bvnot {a})"),
+        _ => a,
+    }
+}
+
+/// One random query of shifts and masks: the declarations and the assertions, with no `check-sat`.
+fn shift_query(r: &mut Random) -> String {
+    let w = [4, 6, 8][r.range(0, 2) as usize];
+    let names: Vec<String> = (0..r.range(2, 3)).map(|i| format!("b{i}")).collect();
+    let mut text = String::new();
+    for name in &names {
+        text += &format!("(declare-const {name} (_ BitVec {w}))\n");
+    }
+    for _ in 0..r.range(1, 3) {
+        let op = r.pick(&["=", "distinct", "bvult", "bvule", "bvslt", "bvsge"]);
+        let (a, b) = (shift_term(r, &names, w, 2), shift_term(r, &names, w, 2));
+        text += &format!("(assert ({op} {a} {b}))\n");
+    }
+    text
 }
 
 /// One random query of `kind`: the declarations and the assertions, with no `check-sat`.
@@ -260,5 +317,50 @@ fn z3_and_the_vx_solver_agree_on_random_queries() {
         "sat {}, unsat {}",
         answers[0],
         answers[1]
+    );
+}
+
+#[test]
+fn z3_and_the_vx_solver_agree_on_random_shifts_and_masks() {
+    let seed: u64 = std::env::var("VX_FUZZ_SEED")
+        .map(|s| s.parse().expect("VX_FUZZ_SEED is a number"))
+        .unwrap_or(1);
+    let count: usize = std::env::var("VX_FUZZ_COUNT")
+        .map(|s| s.parse().expect("VX_FUZZ_COUNT is a number"))
+        .unwrap_or(500);
+    let mut r = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    let mut z3 = Command::new("z3")
+        .arg("-in")
+        .arg("-smt2")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("this test needs z3 on the PATH");
+    let mut z3_in = z3.stdin.take().unwrap();
+    let mut z3_out = BufReader::new(z3.stdout.take().unwrap());
+    let mut vx = Session::open_at(&library()).expect("failed to open the library");
+    let preamble = "(set-option :produce-proofs true)\n(set-option :rlimit 100000)\n";
+    assert_eq!(vx.run(preamble), "");
+
+    let (mut sat, mut unsat) = (0, 0);
+    for i in 0..count {
+        let commands = shift_query(&mut r);
+        let from_z3 = ask_z3(&mut z3_in, &mut z3_out, &commands);
+        let from_vx = vx.check(preamble, &commands);
+        if let Some(report) = disagreement("the fuzzer", from_z3, &from_vx) {
+            panic!("query {i} of seed {seed}: {report}\n{commands}");
+        }
+        match from_vx {
+            Ok(Answer::Sat(_)) => sat += 1,
+            Ok(Answer::Unsat) => unsat += 1,
+            other => panic!("query {i} of seed {seed}: the solver written in Vx answered {other:?}, and z3 {from_z3:?}\n{commands}"),
+        }
+    }
+    let _ = writeln!(z3_in, "(exit)");
+    let _ = z3.wait();
+    // Both answers occur, so vxc checks values and proofs of shifts.
+    assert!(
+        sat >= count / 10 && unsat >= count / 10,
+        "sat {sat}, unsat {unsat}"
     );
 }

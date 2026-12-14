@@ -1,0 +1,103 @@
+//===- a_borrow_ends_with_the_inner_holder_or_scalar_read.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: {{^}}holder=16 branch=25 field=5 last=5 len=5{{$}}
+//
+// Borrows stored into an inner holder, an inner branch reference, a scalar field write, or a
+// single-pass loop must end once they can no longer be read, so the vector can grow afterward.
+
+import std::vec;
+
+struct Holder {
+  r : &i64,
+}
+
+struct Counter {
+  n : i64,
+}
+
+// Writing through `dest` borrows `v` only for the inner `h`; once that block ends, `v.push`
+// is allowed even though an outer scalar `h` is still live.
+fn inner_holder(v : &mut Vec<i64>, enter : bool) -> i64 {
+  let h = 11i64;
+  let mut seen = 0i64;
+  if enter {
+    let zero = 0i64;
+    let mut h = Holder {
+      r : &zero
+    };
+    let dest = &mut h;
+    dest.r = v.get_ref(0);
+    seen = *h.r;
+  }
+  v.push(6i64);
+  return h + seen;
+}
+
+// A reference bound to an inner `x` ends with the `if` block, so `v.push` succeeds even while
+// an outer scalar `x` is still used afterward.
+fn inner_reference(v : &mut Vec<i64>, enter : bool) -> i64 {
+  let x = 20i64;
+  let mut seen = 0i64;
+  if enter {
+    let zero = 0i64;
+    let x : &i64 = if enter {
+      let r = v.get_ref(0);
+      r
+    } else {
+      &zero
+    };
+    seen = *x;
+  }
+  v.push(6i64);
+  return x + seen;
+}
+
+// Dereferencing a vector element to store a plain `i64` into `(*cr).n` copies a number, not a
+// reference, so `v` is no longer borrowed after the write.
+fn copy_a_number(v : &mut Vec<i64>) -> i64 {
+  let mut counter = Counter {
+    n : 0i64
+  };
+  let cr = &mut counter;
+  (*cr).n = *v.get_ref(0);
+  v.push(6i64);
+  return cr.n;
+}
+
+// A loop that runs only once (`0..1`) never writes `out` after `dest` is retargeted, so `v`
+// can grow once the local holder `h` finishes being read.
+fn only_pass(v : &mut Vec<i64>, out : &mut Holder) -> i64 {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut dest = &mut h;
+  for i in 0..1 {
+    dest.r = v.get_ref(0);
+    dest = &mut *out;
+  }
+  let seen = *h.r;
+  v.push(6i64);
+  return seen;
+}
+
+fn main() -> i32 {
+  let mut v = Vec<i64>::new();
+  v.push(5i64);
+  let h = inner_holder(&mut v, true);
+  let x = inner_reference(&mut v, true);
+  let n = copy_a_number(&mut v);
+  let zero = 0i64;
+  let mut out = Holder {
+    r : &zero
+  };
+  let last = only_pass(&mut v, &mut out);
+  println!("holder={} branch={} field={} last={} len={}", h, x, n, last, v.len());
+  return 0;
+}

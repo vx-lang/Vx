@@ -1,0 +1,62 @@
+//===- vector_max_and_min_ignore_a_nan_as_numbers_do.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `max` and `min` of two vectors give, in each lane, what `max` and `min` give for two numbers.
+// A NaN is ignored, and the other value is the answer. Only two NaNs give a NaN. Lane 0 has a
+// NaN on the left, lane 1 on the right, lane 2 on both sides, and lane 3 has none. Both code
+// generators compile the program, and the flat one does not fall back to the legacy one.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s
+// RUN: vxc --legacy-codegen %s 2>&1 | FileCheck %s
+// CHECK-NOT: declined
+// CHECK: f32 max 2 1 NaN 2{{$}}
+// CHECK-NEXT: f32 min 2 1 NaN 1{{$}}
+// CHECK-NEXT: one number max 2 1 NaN 2{{$}}
+// CHECK-NEXT: one number min 2 1 NaN 1{{$}}
+// CHECK-NEXT: f64 max 2 1{{$}}
+// CHECK-NEXT: f64 min 2 1{{$}}
+
+import core::num;
+import core::simd;
+
+fn main() -> i32 {
+  let nan = 0.0f32 / 0.0f32;
+  let mut a : <4 x f32> = splat(1.0f32);
+  let mut b : <4 x f32> = splat(2.0f32);
+  a[0] = nan;
+  b[1] = nan;
+  a[2] = nan;
+  b[2] = nan;
+  let high = a.max(b);
+  let low = a.min(b);
+  println!("f32 max {} {} {} {}", high[0], high[1], high[2], high[3]);
+  println!("f32 min {} {} {} {}", low[0], low[1], low[2], low[3]);
+  println!(
+    "one number max {} {} {} {}",
+    a[0].max(b[0]),
+    a[1].max(b[1]),
+    a[2].max(b[2]),
+    a[3].max(b[3])
+  );
+  println!(
+    "one number min {} {} {} {}",
+    a[0].min(b[0]),
+    a[1].min(b[1]),
+    a[2].min(b[2]),
+    a[3].min(b[3])
+  );
+  let wide_nan = 0.0f64 / 0.0f64;
+  let mut c : <2 x f64> = splat(1.0f64);
+  let mut d : <2 x f64> = splat(2.0f64);
+  c[0] = wide_nan;
+  d[1] = wide_nan;
+  let wide_high = c.max(d);
+  let wide_low = c.min(d);
+  println!("f64 max {} {}", wide_high[0], wide_high[1]);
+  println!("f64 min {} {}", wide_low[0], wide_low[1]);
+  return 0;
+}

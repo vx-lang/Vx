@@ -53,7 +53,7 @@ Topology Gpu {
 }
 
 pub fn scale(out: &mut Tensor<f32, [?], Memory::HBM>, unused: i32, x: &Tensor<f32, [?], Memory::HBM>,
-factor: f32, n: i32) -> void {
+  factor: f32, n: i32) -> void {
   spawn on(Topology::Gpu) {
     for i in 0..n {
       out[i] = x[i] * factor;

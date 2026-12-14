@@ -61,7 +61,10 @@ new base for:
 The pointer functions of `core::ptr` keep the base. `offset(p, k)` and `offset_mut(p, k)` have the
 base of `p`, and the offset of `p` plus `k`. `add` and `sub` and their `_mut` forms add `k` or `-k`.
 A cast between `*const T` and `*mut T` keeps the base and the offset. A cast to another element
-type makes a new base.
+type makes a new base. So does a change of the element type with no cast, in a `let` with a type,
+an assignment, an argument or a `return`, as in `let f : *mut f32 = raw;` for `raw : *mut i8`.
+The new base has the memory of the old one. A change between integers of the same width, such as
+`i8` and `u8`, keeps the base, because the count of elements stays the same.
 
 The state maps each local variable of a raw pointer type to its base and offset. `let q = p;`
 copies the entry of `p`.
@@ -74,6 +77,13 @@ holds the elements `lo` to `hi - 1`, counted from the base.
 | `Valid(b, lo, hi)` | The elements of the range are in one live allocation. The address of element `lo` is not null and is aligned. |
 | `Init(b, lo, hi)` | Each element of the range holds a value of its type. |
 | `Apart(b1, lo1, b2, lo2, len)` | The `len` elements from `lo1` at `b1` and the `len` elements from `lo2` at `b2` share no byte. |
+
+A `Valid` fact also says whether the program can write the memory. A `valid` clause about a
+`*mut` pointer gives a writable fact. A clause about a `*const` pointer gives a fact that is not
+writable, because a string literal can be its argument. The bytes of a string literal are
+read-only. A pointer made from `&mut x` gives a writable fact. A pointer made from `&x` gives a
+fact that is not writable, because a shared borrow does not give the right to write `x`. No
+pointer to a `const` table gets a fact yet.
 
 **A fact is about values.** When the body assigns a pointer variable, the variable gets the entry
 of its new value. When a call can change a variable (#2620), the variable loses its entry. In both
@@ -294,6 +304,11 @@ prover knows at the call, such as the conditions of the path.
 
 `valid(p, 0)` at the end of a range has `k == hi`. The goal accepts it, because the address one
 past the end of an allocation is not null and is aligned.
+
+`valid(p, m)` for a `*mut` pointer `p` uses only writable `Valid` facts. A cast from `*const T` to
+`*mut T` keeps the facts, and a fact that is not writable stays so. When only such a fact proves
+the clause, the error has a note that says that the compiler knows only that the program can read
+the memory.
 
 Two facts of the same kind and base also prove `valid` or `initialized`. The first fact holds the
 start, and the second the end. For `Init(b, lo1, hi1)` and `Init(b, lo2, hi2)`, the goal is

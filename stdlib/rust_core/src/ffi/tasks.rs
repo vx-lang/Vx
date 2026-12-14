@@ -9,7 +9,8 @@
 // OS threads for `tasks { .. }` and `spawn { .. }`
 // (docs/discussions/cpu_tasks_send_sync_and_shared_atomics.md, T1 to T7).
 //
-// A `tasks` block is a group. Each `spawn` starts one OS thread that calls `run(env)`. The
+// A `tasks` block is a group. Each `spawn` runs `run(env)` on an OS thread of its own: a thread
+// of an earlier task that waits for the next one (task_threads.rs), or else a new thread. The
 // compiled code makes `env` with `malloc`: it holds what the task copied at its `spawn`, and a
 // slot for the result. After `vx_task_join`, the compiled code reads the result from `env`. At
 // the end of the block, `vx_tasks_end` joins each task that is not joined yet, and frees each
@@ -25,13 +26,13 @@
 //
 //===----------------------------------------------------------------------===//
 
-use crate::ffi::sched::{self, Fiber, Scheduler};
+use crate::ffi::sched::{self, Fiber, Scheduler, TaskLocals};
+use crate::ffi::task_threads::TASK_THREADS;
 use crate::io::lines;
 use std::cell::{Cell, RefCell};
 use std::ffi::{c_char, CStr};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
-use std::thread::{self, JoinHandle};
 
 /// The function that a task runs.
 pub type VxTaskFn = extern "C" fn(*mut u8);
@@ -46,9 +47,8 @@ struct Env(*mut u8);
 unsafe impl Send for Env {}
 
 struct Task {
-    /// `None` when the task ended and was joined, or when it is a fiber.
-    thread: Option<JoinHandle<()>>,
-    /// Set to 1, with a wake, as the last step of the task's thread.
+    /// Set to 1, with a wake, as the last step of the task on its thread. `None` when the task
+    /// was joined, or when it is a fiber.
     thread_done: Option<Arc<AtomicI64>>,
     /// The task in the shared runtime.
     fiber: Option<Box<Fiber>>,
@@ -416,29 +416,24 @@ fn wait(task: &mut Task) {
         }
         crate::ffi::tsan::acquire(&fiber.done);
     }
-    if let Some(thread) = task.thread.take() {
+    if let Some(thread_done) = task.thread_done.take() {
         // The wait goes through `wait.rs`, so the deadlock watcher stops counting this thread
         // as waiting at the wake, not when the OS runs it again.
-        let thread_done = task
-            .thread_done
-            .as_ref()
-            .expect("a task thread has a done word");
-        let done = Arc::as_ptr(thread_done) as *const i64;
+        let done = Arc::as_ptr(&thread_done) as *const i64;
         while thread_done.load(Ordering::SeqCst) == 0 {
             crate::ffi::wait::waiting_for_join(task.site.clone());
             unsafe { crate::ffi::wait::vx_wait_while(done, 0) };
         }
-        // A Vx panic stops the program (T6). A Rust panic in a task is a bug of the runtime.
-        if thread.join().is_err() {
-            eprintln!("vx: a task stopped with a panic of the runtime");
-            std::process::abort();
-        }
+        // The thread of the task goes on to the next task, so no join of the thread orders the
+        // task before this code for ThreadSanitizer.
+        crate::ffi::tsan::acquire(&*thread_done);
     }
 }
 
 /// The start of a `tasks` block.
 #[no_mangle]
 pub extern "C" fn vx_tasks_begin() -> *mut VxTaskGroup {
+    crate::ffi::wait::this_thread_starts_tasks();
     tasks_begin(sched::program_scheduler())
 }
 
@@ -548,7 +543,6 @@ pub unsafe extern "C" fn vx_task_start_at(
     lines::task_started();
     if let Some(sched) = group.sched {
         group.tasks.push(Task {
-            thread: None,
             thread_done: None,
             fiber: Some(sched.spawn_at(run, env, Some(mark), site.clone())),
             env,
@@ -562,37 +556,46 @@ pub unsafe extern "C" fn vx_task_start_at(
     let thread_done = Arc::new(AtomicI64::new(0));
     let done = thread_done.clone();
     crate::ffi::wait::thread_started();
-    let started = thread::Builder::new()
-        .stack_size(TASK_STACK_BYTES)
-        .spawn(move || {
-            crate::ffi::crash_report::give_this_thread_a_signal_stack();
+    let started = TASK_THREADS.run(
+        Box::new(move |ready: &dyn Fn()| {
+            crate::ffi::wait::this_is_a_task_thread();
             let task_env = task_env;
-            let mut site = site;
-            marks(|m| {
-                m.current = Some(mark);
-                m.put_aside = put_aside;
-            });
-            swap_site(&mut site);
+            // The task starts with values of its own, and the thread gets its own back at the
+            // end, as at the start of a new thread.
+            let mut locals = TaskLocals {
+                mark: Some(mark),
+                put_aside,
+                site,
+                ..TaskLocals::default()
+            };
+            locals.swap_with_thread();
+            let fiber = crate::ffi::tsan::TaskFiber::start();
             run(task_env.0);
+            // The end of the task happens before its join.
+            crate::ffi::tsan::release(&*done);
+            fiber.end();
             lines::task_ended();
             crate::ffi::wait::task_ended();
+            locals.swap_with_thread();
+            drop(locals);
+            // The thread is ready for the next task before the join sees the end, so a `spawn`
+            // right after the join finds it.
+            ready();
             // The wake comes before the count of threads goes down. So the joining thread
             // never counts as waiting for a thread that the count no longer has.
             done.store(1, Ordering::SeqCst);
             unsafe { crate::ffi::wait::vx_wake_all(Arc::as_ptr(&done) as *const i64) };
             crate::ffi::wait::thread_ended();
-        });
+        }),
+        TASK_STACK_BYTES,
+    );
     // A task that waits for a later task, on a channel or a lock, would wait forever if it ran
     // here. So with no thread, the program stops (W6 in waiting_tasks_channels_and_task_errors.md).
-    let thread = match started {
-        Ok(thread) => thread,
-        Err(e) => {
-            eprintln!("vx: the system could not start a thread for a task: {e}");
-            std::process::abort();
-        }
-    };
+    if let Err(e) = started {
+        eprintln!("vx: the system could not start a thread for a task: {e}");
+        std::process::abort();
+    }
     group.tasks.push(Task {
-        thread: Some(thread),
         thread_done: Some(thread_done),
         fiber: None,
         env,
@@ -690,7 +693,7 @@ mod tests {
                 if Instant::now() > end {
                     return false;
                 }
-                thread::yield_now();
+                std::thread::yield_now();
             }
             true
         }
@@ -938,6 +941,61 @@ mod tests {
             vx_tasks_end(group);
         }
         assert_eq!(ended.load(Ordering::SeqCst), 1);
+    }
+
+    /// What a task saw of the state of its thread when it started.
+    #[repr(C)]
+    struct StateEnv {
+        cancels: u32,
+        marked: bool,
+        thread: usize,
+    }
+
+    /// Records the state of its thread, then asks 5 times whether its block was cancelled.
+    extern "C" fn see_state_and_ask(env: *mut u8) {
+        let e = unsafe { &mut *(env as *mut StateEnv) };
+        e.cancels = CANCELS.with(|n| n.get());
+        e.marked = current_mark().is_some_and(|m| m.is_set());
+        e.thread = unsafe { libc::pthread_self() } as usize;
+        for _ in 0..5 {
+            vx_cancelled();
+        }
+    }
+
+    /// Runs `see_state_and_ask` as the one task of a block, which is cancelled when `cancel`.
+    fn state_of_a_task(cancel: bool) -> StateEnv {
+        unsafe {
+            let e = libc::malloc(std::mem::size_of::<StateEnv>()) as *mut StateEnv;
+            e.write(StateEnv {
+                cancels: u32::MAX,
+                marked: true,
+                thread: 0,
+            });
+            let group = vx_tasks_begin();
+            if cancel {
+                (*group).mark.cancel();
+            }
+            let task = vx_task_start(group, see_state_and_ask, e as *mut u8);
+            vx_task_join(group, task);
+            let seen = e.read();
+            vx_tasks_end(group);
+            seen
+        }
+    }
+
+    #[test]
+    fn a_task_on_the_thread_of_an_earlier_task_does_not_get_its_cancel_count() {
+        // The first task counts 5 cancels. Its thread then waits for the next task, so the
+        // second task most likely runs on it.
+        let first = state_of_a_task(true);
+        assert!(first.marked);
+        let second = state_of_a_task(false);
+        assert_eq!(
+            second.cancels,
+            0,
+            "same thread: {}",
+            second.thread == first.thread
+        );
     }
 
     #[test]

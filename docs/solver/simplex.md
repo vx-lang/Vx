@@ -396,10 +396,15 @@ itself. So a wrong cut costs steps, but it cannot give a wrong answer.
 After a cut, the next split on the same path is a branch, so cuts alone cannot go on forever. A
 cut needs a row for its bound. `check` adds these rows, and removes them before it returns.
 
+A check makes at most 4 cuts, and then it only branches. Each cut adds two rows, which stay until
+the check ends, and each pivot can change them. On the query of `compress_11` of `vx_pqc`, a search
+with no limit made 645 cuts and took 8 times as long. A search with no cuts stopped at its step
+limit before it found the counterexample of a Montgomery reduction test.
+
 ### Splits from rows
 
-Before a cut or a branch, the search looks at what the rows show. It finds two kinds of split, and
-in each, the child that breaks the split has no rational values. So that child is a leaf, and the
+Before a cut or a branch, the search looks at what the rows show. It finds three kinds of split,
+and in each, the child that breaks the split has no rational values. So that child is a leaf, and the
 search goes on only in the other child.
 
 - **A bound from the bounds of a row.** A row `x - 4q - r == 0` with `x <= 2` and `r >= 0` gives
@@ -414,6 +419,16 @@ search goes on only in the other child.
   tableau, after the other variables at fixed values add their numbers. A variable with both
   bounds can stay out of the sum, and then the range of the sum follows from those bounds. This is
   the extended GCD test of z3.
+- **A sum that the equalities make of a variable.** The rows with equal bounds are equalities, and
+  together they can say more than any one row of the tableau. The search solves them over the
+  integers, as the Omega test of Pugh does: a coefficient of 1 or -1 removes a variable, and the
+  steps of Euclid's algorithm make such a coefficient. Then a bounded variable `v` is `e + g * t`,
+  for a number `e`, a number `g` and an integer sum `t`. When no integer `t` keeps the bounds of
+  `v`, the split on `t` has a leaf in each child. When one integer does, two splits on `t` make `t`
+  an equality, and the next solve uses it. In Montgomery reduction, three wraps give
+  `r3 == 65536 * (q1 + 169 r1 + 3329 q2 - q3 - 5537792)`, so `1 <= r3 <= 65535` leaves no
+  integer value for the sum. A bound of `t` that leaves out only some of many integers is no
+  stronger than a cut, so the search does not split on it.
 
 These splits end the searches of the wrapping arithmetic of the prover, where `t - 2^64 q - r == 0`
 and the bounds of `t` and `r` leave one or two values for `q`.
@@ -456,6 +471,11 @@ integers, and the tree. It checks each leaf with the rules above, plus these:
 Each variable is *basic* or *not basic*. Each basic variable has a *row*: an equation that gives
 it as a sum of the variables that are not basic. At first, the basic variables are the sums of
 `add_row`. The rows together are the *tableau*.
+
+A row keeps only the variables with a coefficient that is not 0, in order, with their
+coefficients. Most rows have a few such variables, also after the search adds hundreds of
+rows. So a pivot changes only the rows that have the variable that enters, and for each one, it
+merges two short sorted lists.
 
 Each variable has a value. The values always keep each row. The value of a variable that is not
 basic is always inside its bounds. A basic variable can be outside its bounds. `check` moves values

@@ -1,0 +1,215 @@
+// Solves the DIMACS CNF file whose path is in the environment variable VX_SAT_CNF, with local
+// search on the GPU beside the search (`WalkSolver` of std::algo::sat_gpu). VX_SAT_WALKERS sets
+// the walkers of each walk (default 1024), and VX_SAT_FLIPS the flips of each walker (default
+// 10000). With VX_SAT_WALKERS=0, it solves with `Solver::solve` and runs no walk. VX_METAL=0
+// runs the walkers on one CPU core instead of the GPU. It prints one line with the answer, the
+// times and the counts, and checks the values of a `sat` answer against each clause of the file.
+// The exit code is 10 for sat and 20 for unsat, as in the SAT Competition.
+//
+// The walks need a GPU memory, so compile it with a machine file, on a Mac:
+//   vxc -O2 benchmarks/sat_solver/walk.vx --machine fleet/m4-uma.vx --host default \
+//     --action emit-exe -o walk
+// vx-bench flags: --host default --machine fleet/m4-uma.vx -O2
+
+import core::convert;
+import core::option;
+import core::result;
+import std::algo::sat;
+import std::algo::sat_gpu;
+import std::env;
+import std::fs;
+import std::root;
+import std::string;
+import std::time;
+import std::vec;
+
+fn is_digit(b : u8) -> bool {
+  return b >= 48u8 && b <= 57u8;
+}
+
+// Whether `values` make each clause of the DIMACS text at `bytes` true. Variable `v` has the value
+// at `v - 1`. The text is already known to fit the format, because `add_dimacs_bytes` read it.
+fn holds(values : &Vec<bool>, bytes : *const u8, len : i64) -> bool {
+  let mut i : i64 = 0i64;
+  let mut clause_true = false;
+  while i < len {
+    let b = unsafe { bytes[i] };
+    if b == 99u8 || b == 112u8 {
+      while i < len && unsafe { bytes[i] } != 10u8 {
+        i += 1i64;
+      }
+      continue;
+    }
+    if b == 37u8 {
+      return true;
+    }
+    if b != 45u8 && !is_digit(b) {
+      i += 1i64;
+      continue;
+    }
+    let negative = b == 45u8;
+    if negative {
+      i += 1i64;
+    }
+    let mut v = 0;
+    while i < len && is_digit(unsafe { bytes[i] }) {
+      v = v * 10 + i32::from(unsafe { bytes[i] } - 48u8);
+      i += 1i64;
+    }
+    if v == 0 {
+      if !clause_true {
+        return false;
+      }
+      clause_true = false;
+    } else if values.get(v - 1) != negative {
+      clause_true = true;
+    }
+  }
+  return true;
+}
+
+// The file at `path`, mapped into memory, or `None` when it cannot be read.
+fn map_file(files : &Files, path : &String) -> Option<Mapping> {
+  match File::open(files, path, OpenMode::Read) {
+    Result<File, FileError>::Ok(f) => {
+      match f.map() {
+        Result<Mapping, FileError>::Ok(m) => {
+          return Option<Mapping>::Some(m);
+        },
+        Result<Mapping, FileError>::Err(_e) => {
+          return Option<Mapping>::None();
+        }
+      }
+    },
+    Result<File, FileError>::Err(_e) => {
+      return Option<Mapping>::None();
+    }
+  }
+}
+
+// The number in the environment variable `name`: `fallback` when the variable is not set, and -1
+// when it holds a character that is not a digit.
+fn env_number(root : &Root, name : &String, fallback : i64) -> i64 {
+  match root.env.var(name) {
+    Result<String, EnvError>::Ok(t) => {
+      let mut n = 0i64;
+      for k in 0..t.len() {
+        if !is_digit(t.byte(k)) {
+          return -1i64;
+        }
+        n = n * 10i64 + i64::from(t.byte(k) - 48u8);
+      }
+      return n;
+    },
+    Result<String, EnvError>::Err(_e) => {
+      return fallback;
+    }
+  }
+}
+
+// Solves the formula in `m` with `walkers` walkers of `flips` flips, prints the result line, and
+// returns the exit code.
+fn run(m : &Mapping, walkers : i32, flips : i32) -> i32 {
+  let text = m.as_ptr();
+  let len = m.len();
+  let start = Instant::now();
+  let mut s = Solver::new();
+  match unsafe { s.add_dimacs_bytes(text, len) } {
+    Result<i32, i64>::Ok(_clauses) => {},
+    Result<i32, i64>::Err(at) => {
+      eprintln!("the file does not fit the DIMACS format at byte {}", at);
+      return 1;
+    }
+  }
+  let read = Instant::now();
+  let mut ws = WalkSolver::new(if walkers > 0 {
+    walkers
+  } else {
+    1
+  }, flips);
+  let answer = if walkers > 0 {
+    ws.solve(&mut s)
+  } else {
+    s.solve()
+  };
+  let solved = Instant::now();
+  let mut code = 0;
+  print!("answer=");
+  match answer {
+    Answer::Sat => {
+      print!("sat");
+      code = 10;
+    },
+    Answer::Unsat => {
+      print!("unsat");
+      code = 20;
+    },
+    Answer::Unknown => {
+      print!("unknown");
+    }
+  }
+  print!(" read_s=");
+  print(read.duration_since(&start).as_secs_f64());
+  print!(" solve_s=");
+  print(solved.duration_since(&read).as_secs_f64());
+  print!(" vars=");
+  print(s.num_vars());
+  print!(" conflicts=");
+  print(s.num_conflicts());
+  print!(" walks=");
+  print(ws.num_walks());
+  print!(" walkers=");
+  print(ws.num_walkers());
+  print!(" last_start_false=");
+  print(ws.start_false_count());
+  print!(" last_fewest_false=");
+  print(ws.fewest_false_count());
+  print!(" prepare_s=");
+  print(ws.prepare_seconds());
+  print!(" wait_s=");
+  print(ws.wait_seconds());
+  if code == 10 {
+    let mut values = Vec<bool>::new();
+    for v in 1..(s.num_vars() + 1) {
+      values.push(s.value(v));
+    }
+    print!(" model=");
+    if holds(&values, text, len) {
+      print!("ok");
+    } else {
+      print!("wrong");
+      code = 1;
+    }
+  }
+  print!("\n");
+  return code;
+}
+
+fn main(root : Root) -> i32 {
+  let name = String::from_literal("VX_SAT_CNF");
+  let walkers_name = String::from_literal("VX_SAT_WALKERS");
+  let walkers = env_number(&root, &walkers_name, 1024i64);
+  let flips_name = String::from_literal("VX_SAT_FLIPS");
+  let flips = env_number(&root, &flips_name, 10000i64);
+  if walkers < 0i64 || flips < 0i64 || walkers > 65536i64 || flips > 100000000i64 {
+    eprint!("VX_SAT_WALKERS must be a number up to 65536, and VX_SAT_FLIPS a number up to 100000000\n");
+    return 1;
+  }
+  let mut code = 1;
+  match root.env.var(&name) {
+    Result<String, EnvError>::Ok(path) => {
+      match map_file(&root.files, &path) {
+        Option<Mapping>::Some(m) => {
+          code = run(&m, walkers as i32, flips as i32);
+        },
+        Option<Mapping>::None() => {
+          eprint!("cannot read the file in VX_SAT_CNF\n");
+        }
+      }
+    },
+    Result<String, EnvError>::Err(_e) => {
+      eprint!("set VX_SAT_CNF to the path of a DIMACS CNF file\n");
+    }
+  }
+  return code;
+}

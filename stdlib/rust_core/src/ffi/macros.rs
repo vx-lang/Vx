@@ -15,7 +15,7 @@
 #[macro_export]
 macro_rules! instantiate_option_ffi {
     ($type_name:ident, $type:ty) => {
-        paste::paste! {
+        pastey::paste! {
             #[no_mangle]
             pub extern "C" fn [<vx_option_new_some_ $type_name>](val: $type) -> *mut std::ffi::c_void {
                 let opt: Box<Option<$type>> = Box::new(Some(val));
@@ -62,7 +62,7 @@ macro_rules! instantiate_option_ffi {
 #[macro_export]
 macro_rules! instantiate_hash_map_ffi {
     ($name:ident, $k:ty, $v:ty) => {
-        paste::paste! {
+        pastey::paste! {
             #[no_mangle]
             pub extern "C" fn [<vx_hash_map_new_ $name>]() -> *mut std::ffi::c_void {
                 let map: Box<std::collections::HashMap<$k, $v>> = Box::new(std::collections::HashMap::new());
@@ -113,7 +113,7 @@ macro_rules! instantiate_hash_map_ffi {
 #[macro_export]
 macro_rules! instantiate_hash_set_ffi {
     ($name:ident, $t:ty) => {
-        paste::paste! {
+        pastey::paste! {
             #[no_mangle]
             pub extern "C" fn [<vx_hash_set_new_ $name>]() -> *mut std::ffi::c_void {
                 let set: Box<std::collections::HashSet<$t>> = Box::new(std::collections::HashSet::new());
@@ -359,12 +359,8 @@ macro_rules! instantiate_string_ffi {
             if ptr.is_null() {
                 return std::ptr::null();
             }
-            // Note: This forces an allocation of a CString, which we must leak or store.
-            // For simplicity and safety in a quick binding, we could return a leaked ptr,
-            // but that's a memory leak.
-            // A better approach is to modify the string in place to append a null byte if it doesn't have one,
-            // or just use `as_ptr()` if we know it won't be used past its lifetime, but it needs a null terminator.
-            // For now, let's leak a CString.
+            // The copy belongs to the caller, who releases it with `vx_string_free_c_str`. A
+            // pointer into the string itself would dangle once the string drops or grows.
             let s = unsafe { &*(ptr as *mut String) };
             let c_string = std::ffi::CString::new(s.clone()).unwrap();
             c_string.into_raw()
@@ -387,10 +383,11 @@ macro_rules! instantiate_string_ffi {
         }
 
         #[no_mangle]
-        pub extern "C" fn vx_string_free_c_str(c_str: *mut std::ffi::c_char) {
+        pub extern "C" fn vx_string_free_c_str(c_str: *mut std::ffi::c_char) -> i32 {
             if !c_str.is_null() {
                 let _ = unsafe { std::ffi::CString::from_raw(c_str) };
             }
+            0
         }
 
         #[no_mangle]
@@ -404,11 +401,13 @@ macro_rules! instantiate_string_ffi {
 
 /// Macro to instantiate C-ABI compatible FFI wrappers for `std::fs::File`.
 ///
-/// An open, a read or a write runs through `$off_the_worker(call)`, which runs `call` where a
-/// wait for the disk does not block other tasks (`ffi/io.rs`).
+/// A file call runs where a wait for the disk does not block other tasks (`ffi/io.rs`). An open
+/// runs through `$off_the_worker(call)`. A write or a seek runs through
+/// `$on_the_worker_unless_it_can_wait(file, call)`, and a read through
+/// `$read_file(file, buffer, len, read)`.
 #[macro_export]
 macro_rules! instantiate_file_ffi {
-    ($off_the_worker:path) => {
+    ($off_the_worker:path, $on_the_worker_unless_it_can_wait:path, $read_file:path) => {
         use std::io::{Read, Seek, SeekFrom, Write};
 
         // Private to the bridge, but part of its i32 ABI. Keep these values in sync with
@@ -849,8 +848,12 @@ macro_rules! instantiate_file_ffi {
                 return 0;
             }
             let file = unsafe { &mut *(ptr as *mut std::fs::File) };
-            let buf_slice = unsafe { std::slice::from_raw_parts_mut(buffer, len as usize) };
-            $off_the_worker(|| file.read(buf_slice)).unwrap_or(0) as u64
+            unsafe {
+                $read_file(file, buffer, len as usize, |file| {
+                    file.read(std::slice::from_raw_parts_mut(buffer, len as usize))
+                })
+            }
+            .unwrap_or(0) as u64
         }
 
         #[no_mangle]
@@ -864,7 +867,8 @@ macro_rules! instantiate_file_ffi {
             }
             let file = unsafe { &mut *(ptr as *mut std::fs::File) };
             let buf_slice = unsafe { std::slice::from_raw_parts(buffer, len as usize) };
-            $off_the_worker(|| file.write(buf_slice)).unwrap_or(0) as u64
+            $on_the_worker_unless_it_can_wait(file, |file| file.write(buf_slice)).unwrap_or(0)
+                as u64
         }
 
         /// Zero is success, -1 is invalid arguments, and 1..=12 is a portable
@@ -893,7 +897,7 @@ macro_rules! instantiate_file_ffi {
             native_code: *mut i32,
             has_native_code: *mut bool,
         ) -> i32 {
-            $off_the_worker(|| unsafe {
+            unsafe {
                 vx_file_try_transfer(
                     ptr,
                     buffer,
@@ -902,41 +906,46 @@ macro_rules! instantiate_file_ffi {
                     native_code,
                     has_native_code,
                     |file| {
-                        #[cfg(unix)]
-                        {
-                            use std::os::fd::AsRawFd;
-                            unsafe extern "C" {
-                                fn read(
-                                    fd: std::ffi::c_int,
-                                    buffer: *mut std::ffi::c_void,
-                                    len: usize,
-                                ) -> isize;
+                        $read_file(file, buffer, len as usize, |file| {
+                            #[cfg(unix)]
+                            {
+                                use std::os::fd::AsRawFd;
+                                unsafe extern "C" {
+                                    fn read(
+                                        fd: std::ffi::c_int,
+                                        buffer: *mut std::ffi::c_void,
+                                        len: usize,
+                                    ) -> isize;
+                                }
+                                // macOS refuses a read of more than i32::MAX bytes, so ask for
+                                // less there, as Rust's File::read does. A short read is normal.
+                                #[cfg(target_vendor = "apple")]
+                                let limit = std::ffi::c_int::MAX as usize - 1;
+                                #[cfg(not(target_vendor = "apple"))]
+                                let limit = isize::MAX as usize;
+                                // POSIX read initializes only the bytes it returns.
+                                let count = read(
+                                    file.as_raw_fd(),
+                                    buffer.cast(),
+                                    (len as usize).min(limit),
+                                );
+                                if count < 0 {
+                                    Err(std::io::Error::last_os_error())
+                                } else {
+                                    Ok(count as usize)
+                                }
                             }
-                            // macOS refuses a read of more than i32::MAX bytes, so ask for
-                            // less there, as Rust's File::read does. A short read is normal.
-                            #[cfg(target_vendor = "apple")]
-                            let limit = std::ffi::c_int::MAX as usize - 1;
-                            #[cfg(not(target_vendor = "apple"))]
-                            let limit = isize::MAX as usize;
-                            // POSIX read initializes only the bytes it returns.
-                            let count =
-                                read(file.as_raw_fd(), buffer.cast(), (len as usize).min(limit));
-                            if count < 0 {
-                                Err(std::io::Error::last_os_error())
-                            } else {
-                                Ok(count as usize)
+                            #[cfg(not(unix))]
+                            {
+                                // Read::read requires initialized memory on other hosts.
+                                std::ptr::write_bytes(buffer, 0, len as usize);
+                                let bytes = std::slice::from_raw_parts_mut(buffer, len as usize);
+                                file.read(bytes)
                             }
-                        }
-                        #[cfg(not(unix))]
-                        {
-                            // Read::read requires initialized memory on other hosts.
-                            std::ptr::write_bytes(buffer, 0, len as usize);
-                            let bytes = std::slice::from_raw_parts_mut(buffer, len as usize);
-                            file.read(bytes)
-                        }
+                        })
                     },
                 )
-            })
+            }
         }
 
         /// Uses the same status and output contract as `_vx_file_try_read`.
@@ -954,7 +963,7 @@ macro_rules! instantiate_file_ffi {
             native_code: *mut i32,
             has_native_code: *mut bool,
         ) -> i32 {
-            $off_the_worker(|| unsafe {
+            unsafe {
                 vx_file_try_transfer(
                     ptr,
                     buffer,
@@ -964,10 +973,10 @@ macro_rules! instantiate_file_ffi {
                     has_native_code,
                     |file| {
                         let bytes = std::slice::from_raw_parts(buffer, len as usize);
-                        file.write(bytes)
+                        $on_the_worker_unless_it_can_wait(file, |file| file.write(bytes))
                     },
                 )
-            })
+            }
         }
 
         /// Seek with the file error status encoding. Start offsets use all 64 bits.
@@ -999,19 +1008,15 @@ macro_rules! instantiate_file_ffi {
                 2 => SeekFrom::End(offset),
                 _ => return VX_FILE_STATUS_INVALID_ARGUMENT,
             };
-            $off_the_worker(|| {
-                let file = unsafe { &mut *ptr.cast::<std::fs::File>() };
-                match file.seek(from) {
-                    Ok(value) => {
-                        unsafe {
-                            *position = value;
-                        }
-                        VX_FILE_STATUS_OK
+            let file = unsafe { &mut *ptr.cast::<std::fs::File>() };
+            $on_the_worker_unless_it_can_wait(file, |file| match file.seek(from) {
+                Ok(value) => {
+                    unsafe {
+                        *position = value;
                     }
-                    Err(error) => unsafe {
-                        vx_file_store_error(&error, native_code, has_native_code)
-                    },
+                    VX_FILE_STATUS_OK
                 }
+                Err(error) => unsafe { vx_file_store_error(&error, native_code, has_native_code) },
             })
         }
 

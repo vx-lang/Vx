@@ -1,0 +1,111 @@
+//===- slice_buf_copies.vx - Vx Lean frontend ---------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `SliceBuf<T>` from lean_core/slice_buf.vx. A `Tracked` value prints a line when it is
+// cloned, so the output shows when `into_mut` copies the buffer:
+// - with one owner, it copies nothing, and the buffer and its elements stay at the same
+//   addresses. This check cannot see a block that is freed and then allocated again at the same
+//   address. An allocation counter can.
+// - with two owners, it copies each element, and the other owner keeps the old values.
+// - with two owners and `Shared` elements, as in a Lean `Array String`, the copy shares each
+//   element. Nothing prints `clone`, and the count of each element goes to 2.
+import core::clone;
+import core::ptr;
+import lean_trusted::shared;
+import lean_core::slice_buf;
+import std::vec;
+
+struct Tracked {
+  v : i64,
+}
+
+impl Clone for Tracked {
+  fn clone(self : &Tracked) -> Tracked {
+    println!("clone {}", self.v);
+    return Tracked {
+      v : self.v
+    };
+  }
+}
+
+fn three() -> SliceBuf<Tracked> {
+  let mut v = Vec<Tracked>::new();
+  v.push(Tracked {
+    v : 10
+  });
+  v.push(Tracked {
+    v : 20
+  });
+  v.push(Tracked {
+    v : 30
+  });
+  return SliceBuf<Tracked>::from_vec(v);
+}
+
+fn set_first(u : &mut Unique<Vec<Tracked>>, v : i64) -> void {
+  let buf = u.get_mut();
+  buf.set(0, Tracked {
+    v : v
+  });
+}
+
+fn two_shared() -> SliceBuf<Shared<Tracked>> {
+  let mut v = Vec<Shared<Tracked>>::new();
+  v.push(Shared<Tracked>::new(Tracked {
+    v : 40
+  }));
+  v.push(Shared<Tracked>::new(Tracked {
+    v : 50
+  }));
+  return SliceBuf<Shared<Tracked>>::from_vec(v);
+}
+
+fn set_first_shared(u : &mut Unique<Vec<Shared<Tracked>>>, v : i64) -> void {
+  let buf = u.get_mut();
+  buf.set(0, Shared<Tracked>::new(Tracked {
+    v : v
+  }));
+}
+
+fn main() -> i32 {
+  let a = three();
+  println!("len {} last {}", a.len(), a.get(2u64).v);
+
+  let first = a.get(0u64) as *const Tracked;
+  let buffer = a.buf.get() as *const Vec<Tracked>;
+  let mut only = a.into_mut();
+  set_first(&mut only, 11);
+  let changed = SliceBuf<Tracked>::from_unique(only);
+  let same_elements = eq(first, changed.get(0u64) as *const Tracked);
+  let same_buffer = eq(buffer, changed.buf.get() as *const Vec<Tracked>);
+  println!("one owner: {} {}, same elements: {}, same buffer: {}", changed.get(0u64).v, changed.count(), same_elements, same_buffer);
+
+  let other = changed.clone_ref();
+  let mut copy = other.into_mut();
+  set_first(&mut copy, 12);
+  let copied = SliceBuf<Tracked>::from_unique(copy);
+  let copied_elements = eq(changed.get(0u64) as *const Tracked, copied.get(0u64) as *const Tracked);
+  println!("two owners: {} {} {} {}, same elements: {}", changed.get(0u64).v, copied.get(0u64).v, changed.count(), copied.count(), copied_elements);
+
+  let s = two_shared();
+  let mut shared_copy = s.clone_ref().into_mut();
+  println!("shared elements after the copy: counts {} {}", s.get(0u64).count(), s.get(1u64).count());
+  set_first_shared(&mut shared_copy, 41);
+  let s_copied = SliceBuf<Shared<Tracked>>::from_unique(shared_copy);
+  let same_second = eq(s.get(1u64).get() as *const Tracked, s_copied.get(1u64).get() as *const Tracked);
+  println!("shared elements: {} {}, counts {} {}, same second value: {}", s.get(0u64).get().v, s_copied.get(0u64).get().v, s.get(0u64).count(), s.get(1u64).count(), same_second);
+  return 0;
+}
+
+// EXPECT: len 3 last 30
+// EXPECT: one owner: 11 1, same elements: true, same buffer: true
+// EXPECT: clone 11
+// EXPECT: clone 20
+// EXPECT: clone 30
+// EXPECT: two owners: 11 12 1 1, same elements: false
+// EXPECT: shared elements after the copy: counts 2 2
+// EXPECT: shared elements: 40 41, counts 1 2, same second value: true

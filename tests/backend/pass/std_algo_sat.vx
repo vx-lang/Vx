@@ -11,7 +11,11 @@
 // formulas of 10 variables, it compares the answer with a check of all 1024 assignments. Python
 // counted the satisfiable ones with the same generator. For each `unsat` answer, a checker in this
 // file checks the LRAT proof of the solver. A search in parts adds clauses while `search` is
-// stopped, as a theory solver adds its facts.
+// stopped, as a theory solver adds its facts. A search that stops at each 1000 steps makes the same
+// search as one `solve`. The solver simplifies the clauses before its first
+// search. The test checks that this did work on the random formulas, that `set_simplify(false)`
+// turns it off, that a clause on an eliminated variable brings back the clauses of the variable,
+// and that a variable of `watch_value` is not eliminated.
 //
 // EXPECT: empty: sat;
 // EXPECT: contradiction: unsat; empty_clause: unsat;
@@ -25,10 +29,14 @@
 // EXPECT: long_search: unsat reduced=true compacted=true;
 // EXPECT: long_sat: sat holds=true reduced=true compacted=true;
 // EXPECT: limit: unknown, then unsat;
+// EXPECT: slices: sat holds=true many=true same=true;
 // EXPECT: models: 7;
 // EXPECT: in_parts: unsat units=true; sat ones=1 holds=true units=true; unsat units=true;
 // EXPECT: in_parts_lazy: unsat;
-// EXPECT: proofs: checked=88 valid=88;
+// EXPECT: simplify: eliminated=true subsumed=true strengthened=true pigeons_on=true pigeons_off=0;
+// EXPECT: restore: sat eliminated=1 value1=true then=0 sat holds=true;
+// EXPECT: watch_value: watched=true unwatched=false;
+// EXPECT: proofs: checked=90 valid=90;
 import core::option;
 import std::algo::sat;
 import std::vec;
@@ -603,11 +611,17 @@ fn main() -> i32 {
   let mut sat_count = 0;
   let mut agree = 0;
   let mut bad_models = 0;
+  let mut eliminated = 0i64;
+  let mut subsumed = 0i64;
+  let mut strengthened = 0i64;
   for _i in 0..200 {
     let rf = random_formula(&mut state, 10, 43);
     let mut rs = rf.solver();
     let ra = rs.solve();
     proofs.check(ra, &rf, &rs);
+    eliminated += rs.num_eliminated();
+    subsumed += rs.num_subsumed();
+    strengthened += rs.num_strengthened();
     let answer = is_sat(ra);
     let expected = rf.brute_force(10);
     if expected {
@@ -686,6 +700,40 @@ fn main() -> i32 {
   proofs.check(then, &lim, &limited);
   print!(";\n");
 
+  // `search` keeps the values at its step limit, so the next call goes on with the same search.
+  let mut sliced = lf.solver();
+  sliced.set_step_limit(1000i64);
+  sliced.start_search();
+  let mut slices = 0;
+  let mut sliced_answer = Answer::Unknown;
+  let mut searching = true;
+  while searching && slices < 1000000 {
+    match sliced.search() {
+      Stop::Full => {
+        sliced_answer = Answer::Sat;
+        searching = false;
+      },
+      Stop::Partial => {},
+      Stop::Unsat => {
+        sliced_answer = Answer::Unsat;
+        searching = false;
+      },
+      Stop::Unknown => {
+        slices += 1;
+      }
+    }
+  }
+  print!("slices: ");
+  show(sliced_answer);
+  print!(" holds=");
+  print(is_sat(sliced_answer) && lf.holds(&sliced));
+  sliced.finish();
+  print!(" many=");
+  print(slices > 10);
+  print!(" same=");
+  print(sliced.num_conflicts() == ls.num_conflicts() && sliced.num_decisions() == ls.num_decisions() && sliced.num_propagations() == ls.num_propagations());
+  print!(";\n");
+
   // Count the models of one clause of three variables: add a clause that rules out each model
   // found, until none is left. A wrong solver can find a model again, so the count stops at 16.
   let mut mf = Formula::new();
@@ -739,6 +787,82 @@ fn main() -> i32 {
   lazy.add(clause2(1, 2));
   lazy.add(clause2(3, 4));
   at_most_one_in_parts(&mut lazy, 4, false, &mut proofs);
+  print!(";\n");
+
+  // The 200 random formulas above went through each kind of simplification. On the pigeonhole
+  // formula of 4 holes, the simplification eliminates variables, and `set_simplify(false)` turns
+  // it off. The checker checks both proofs.
+  print!("simplify: eliminated=");
+  print(eliminated > 0i64);
+  print!(" subsumed=");
+  print(subsumed > 0i64);
+  print!(" strengthened=");
+  print(strengthened > 0i64);
+  let pf4 = pigeons(4);
+  let mut with = pf4.solver();
+  proofs.check(with.solve(), &pf4, &with);
+  print!(" pigeons_on=");
+  print(with.num_eliminated() > 0i64);
+  let mut off = pf4.solver();
+  off.set_simplify(false);
+  proofs.check(off.solve(), &pf4, &off);
+  print!(" pigeons_off=");
+  print(off.num_eliminated() + off.num_subsumed() + off.num_strengthened());
+  print!(";\n");
+
+  // Variable 1 of (1 2 3) occurs only as true, so the simplification eliminates it, and the model
+  // makes it true. The clause (-1) brings back (1 2 3), so the next model makes 2 or 3 true.
+  let mut back = Formula::new();
+  back.add(clause3(1, 2, 3));
+  let mut bs = back.solver();
+  print!("restore: ");
+  show(bs.solve());
+  print!(" eliminated=");
+  print(bs.num_eliminated());
+  print!(" value1=");
+  print(bs.value(1));
+  bs.add_clause(&clause1(-1));
+  back.add(clause1(-1));
+  print!(" then=");
+  print(bs.num_eliminated());
+  print!(" ");
+  let again = bs.solve();
+  show(again);
+  print!(" holds=");
+  print(is_sat(again) && back.holds(&bs));
+  print!(";\n");
+
+  // In (1 2), variable 1 occurs only as true. With `watch_value(1)`, the simplification keeps it,
+  // and the search gives it a value. Without, the simplification eliminates it, and the search
+  // gives it none.
+  let mut has_value = Vec<bool>::new();
+  for watched in 0..2 {
+    let mut ws = Solver::new();
+    ws.add_clause(&clause2(1, 2));
+    if watched == 0 {
+      ws.watch_value(1);
+    }
+    ws.start_search();
+    let mut full = false;
+    let mut parts = 0;
+    while !full && parts < 10 {
+      match ws.search() {
+        Stop::Full => {
+          full = true;
+        },
+        Stop::Partial => {},
+        Stop::Unsat => {},
+        Stop::Unknown => {}
+      }
+      parts += 1;
+    }
+    has_value.push(full && ws.current(1) != 0);
+    ws.finish();
+  }
+  print!("watch_value: watched=");
+  print(has_value.get(0));
+  print!(" unwatched=");
+  print(has_value.get(1));
   print!(";\n");
   print!("proofs: checked=");
   print(proofs.checked);

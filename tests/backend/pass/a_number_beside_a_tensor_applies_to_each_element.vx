@@ -1,0 +1,54 @@
+//===- a_number_beside_a_tensor_applies_to_each_element.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A number of the element type, on either side of an operator on a tensor of any rank, applies
+// to each element: `m * 2` doubles each element. Each operator keeps the rule for two numbers: a
+// shift takes its count modulo 32, and `/` and `>>` on `u32` have no sign. `+=`, `*=` and `-=`
+// take a number too. Both code generators compile the program, and the flat one does not fall
+// back to the legacy one. The runs at -O2 matter for the shift by 33, which LLVM folds there.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s
+// RUN: vxc --legacy-codegen %s 2>&1 | FileCheck %s
+// RUN: vxc -O2 %s 2>&1 | FileCheck %s
+// RUN: vxc -O2 --legacy-codegen %s 2>&1 | FileCheck %s
+// CHECK-NOT: declined
+// CHECK: i32 8 9 1 8 2 1{{$}}
+// CHECK-NEXT: u32 2000000000 2000000000 4{{$}}
+// CHECK-NEXT: f64 0.5 2 -2{{$}}
+// CHECK-NEXT: assign 21 23 25{{$}}
+
+fn main() -> i32 {
+  let m : Tensor<i32, [2, 2]> = [[1, 2], [3, 4]];
+  let doubled = &m * 2;
+  let less = 10 - &m;
+  let masked = &m & 1;
+  let shifted = &m << 33;
+  let rem = &m % 3;
+  println!(
+    "i32 {} {} {} {} {} {}",
+    doubled[1][1],
+    less[0][0],
+    masked[1][0],
+    shifted[1][1],
+    rem[0][1],
+    rem[1][1]
+  );
+  let u : Tensor<u32, [2]> = [4000000000u32, 9u32];
+  let half = &u / 2u32;
+  let right = &u >> 1u32;
+  println!("u32 {} {} {}", half[0], right[0], half[1]);
+  let f : Tensor<f64, [2, 2]> = [[1.0, 2.0], [3.0, 4.0]];
+  let g = &f * 0.5;
+  let h = 1.0 - &f;
+  println!("f64 {} {} {}", g[0][0], g[1][1], h[1][0]);
+  let mut t : Tensor<i64, [3]> = [1, 2, 3];
+  t += 10;
+  t *= 2;
+  t -= 1;
+  println!("assign {} {} {}", t[0], t[1], t[2]);
+  return 0;
+}

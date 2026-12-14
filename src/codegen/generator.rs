@@ -21,14 +21,17 @@ type AstLocals = Vec<(crate::symbol::Symbol, Option<syntax::Type>)>;
 fn push_unknown_pattern_ast(pat: &syntax::Pattern, locals: &mut AstLocals) {
     match pat {
         syntax::Pattern::Identifier(n) => locals.push((n.clone(), None)),
-        syntax::Pattern::EnumVariant(_, _, Some(pats)) => {
+        syntax::Pattern::EnumVariant {
+            payload: Some(pats),
+            ..
+        } => {
             for p in pats {
                 push_unknown_pattern_ast(p, locals);
             }
         }
         syntax::Pattern::Wildcard
         | syntax::Pattern::Literal(_)
-        | syntax::Pattern::EnumVariant(_, _, None) => {}
+        | syntax::Pattern::EnumVariant { payload: None, .. } => {}
     }
 }
 
@@ -116,11 +119,11 @@ pub struct MeliorGenerator<'c> {
     /// The blocks and lanes of a GPU region whose `across` loops run in parallel.
     pub(crate) across_map: Option<crate::codegen::lower::across::AcrossMap<'c>>,
     pub in_spawn: bool,
-    /// The next `for` loop is the one loop of a `spawn` region that `parallel_outer_for` proved.
-    /// It gets marks so that a later pass can run its passes on threads or host workers.
+    /// The next `for` loop is the one loop of a `spawn` region that the checker's recorded split
+    /// named. It gets marks so that a later pass can run its passes on threads or host workers.
     pub(crate) mark_next_for: bool,
-    /// The block loop and the thread loops that `parallel_two_level` proved, while their
-    /// `spawn` region is lowered.
+    /// The block loop and the thread loops that the checker's recorded two-level split named,
+    /// while their `spawn` region is lowered.
     pub(crate) two_level_plan: Option<crate::hir::check::parallel::TwoLevelPlan>,
     /// The declared `arch:` of each open `spawn` region, innermost last. `None` for a topology
     /// that declares none, such as every built-in one.
@@ -156,6 +159,13 @@ pub struct MeliorGenerator<'c> {
     /// The struct slots whose lifetime a `let` started, by their `llvm.alloca` value. Only
     /// these get an end.
     pub(crate) started_slots: std::collections::HashSet<usize>,
+    /// How many drops lower their statements now (`WaitingDrop::Call`).
+    pub(crate) in_drop: u32,
+    /// In a drop, one list for each statement that is being lowered: the slots that a borrow of a
+    /// value made in the statement. The call of the statement takes the address and does not keep
+    /// it, so the slot ends with the statement. LLVM can then give the slots of the drops at each
+    /// exit of a function one place.
+    pub(crate) statement_slots: Vec<Vec<melior::ir::Value<'c, 'c>>>,
     /// The names that a `match` arm binds to a tensor payload. The enum owned the tensor, as a
     /// struct owns a tensor field, so the drop of such a name frees it as a field.
     pub(crate) payload_tensors: std::collections::HashSet<crate::symbol::Symbol>,
@@ -399,6 +409,23 @@ pub(crate) fn memref_dims(ty: Type<'_>) -> Vec<Option<i64>> {
         .collect()
 }
 
+/// The stride of the last axis of a memref type. `None` for a memref of rank 0, and for a stride
+/// known only when the program runs, such as that of a broadcast view.
+pub(crate) fn last_stride(ty: Type<'_>) -> Option<i64> {
+    let rank = MemRefType::try_from(ty).ok()?.rank();
+    if rank == 0 {
+        return None;
+    }
+    let mut strides = vec![0i64; rank];
+    let mut offset = 0i64;
+    let result = unsafe {
+        mlir_sys::mlirMemRefTypeGetStridesAndOffset(ty.to_raw(), strides.as_mut_ptr(), &mut offset)
+    };
+    (result.value != 0)
+        .then_some(strides[rank - 1])
+        .filter(|s| *s != i64::MIN)
+}
+
 /// The extents of a memref type, with `ShapedType::kDynamic` for one only known when the
 /// program runs, as `MemRefType::new` takes them.
 pub(crate) fn memref_shape(ty: Type<'_>) -> Vec<i64> {
@@ -483,11 +510,19 @@ pub(crate) fn llvm_struct_name(ty: Type<'_>) -> Option<String> {
 /// The width in bits of an integer or a float type, so `i8` gives 8 and `bf16` gives 16. `None`
 /// for anything with no width of its own, such as `index`, a pointer or an aggregate.
 pub(crate) fn scalar_bits(ty: Type<'_>) -> Option<u32> {
-    if let Ok(int) = melior::ir::r#type::IntegerType::try_from(ty) {
-        return int.is_signless().then(|| int.width());
-    }
-    ty.is_float()
-        .then(|| unsafe { mlir_sys::mlirFloatTypeGetWidth(ty.to_raw()) })
+    signless_int_bits(ty).or_else(|| {
+        ty.is_float()
+            .then(|| unsafe { mlir_sys::mlirFloatTypeGetWidth(ty.to_raw()) })
+    })
+}
+
+/// The width in bits of a signless integer type, so `i8` gives 8. `None` for any other type,
+/// `index` among them.
+pub(crate) fn signless_int_bits(ty: Type<'_>) -> Option<u32> {
+    melior::ir::r#type::IntegerType::try_from(ty)
+        .ok()
+        .filter(|int| int.is_signless())
+        .map(|int| int.width())
 }
 
 /// The lowered payload type of each enum variant: by the enum's struct name, then by the
@@ -974,11 +1009,11 @@ impl<'c> MeliorGenerator<'c> {
             return Ok(block.append_operation(cast_op).result(0)?.into());
         }
 
-        let from_str = from_ty.to_string();
-        let to_str = to_ty.to_string();
+        let from_bits = signless_int_bits(from_ty);
+        let to_bits = signless_int_bits(to_ty);
 
-        if (from_ty == self.index_ty && (to_str.starts_with("i") || to_str.starts_with("u")))
-            || ((from_str.starts_with("i") || from_str.starts_with("u")) && to_ty == self.index_ty)
+        if (from_ty == self.index_ty && to_bits.is_some())
+            || (from_bits.is_some() && to_ty == self.index_ty)
         {
             let cast_op =
                 melior::ir::operation::OperationBuilder::new("arith.index_cast", self.loc())
@@ -989,25 +1024,19 @@ impl<'c> MeliorGenerator<'c> {
             return Ok(block.append_operation(cast_op).result(0)?.into());
         }
 
-        let is_int = |s: &str| s.starts_with("i") || s.starts_with("u");
-        if is_int(&from_str) && is_int(&to_str) {
-            let from_width: u32 = from_str[1..].parse().unwrap_or(0);
-            let to_width: u32 = to_str[1..].parse().unwrap_or(0);
-            if from_width > 0 && to_width > 0 {
-                let op_name = if from_width > to_width {
-                    "arith.trunci"
-                } else if from_str.starts_with("u") {
-                    "arith.extui"
-                } else {
-                    "arith.extsi"
-                };
-                let cast_op = melior::ir::operation::OperationBuilder::new(op_name, self.loc())
-                    .add_operands(&[val])
-                    .add_results(&[to_ty])
-                    .build()
-                    .unwrap();
-                return Ok(block.append_operation(cast_op).result(0)?.into());
-            }
+        // The two types differ, so the two widths differ.
+        if let (Some(from_bits), Some(to_bits)) = (from_bits, to_bits) {
+            let op_name = if from_bits > to_bits {
+                "arith.trunci"
+            } else {
+                "arith.extsi"
+            };
+            let cast_op = melior::ir::operation::OperationBuilder::new(op_name, self.loc())
+                .add_operands(&[val])
+                .add_results(&[to_ty])
+                .build()
+                .unwrap();
+            return Ok(block.append_operation(cast_op).result(0)?.into());
         }
 
         if val.r#type() == to_ty {
@@ -1117,9 +1146,7 @@ impl<'c> MeliorGenerator<'c> {
 
         if cfg!(debug_assertions) {
             println!(
-                "Warning: Falling back to bitcast from {} to {}\nBacktrace:\n{:?}",
-                from_str,
-                to_str,
+                "Warning: Falling back to bitcast from {from_ty} to {to_ty}\nBacktrace:\n{:?}",
                 std::backtrace::Backtrace::force_capture()
             );
         }
@@ -1201,6 +1228,8 @@ impl<'c> MeliorGenerator<'c> {
             continue_blocks: Vec::new(),
             allocs: std::collections::HashSet::new(),
             started_slots: std::collections::HashSet::new(),
+            in_drop: 0,
+            statement_slots: Vec::new(),
             payload_tensors: std::collections::HashSet::new(),
             blocks: Vec::new(),
             is_lvalue_context: false,
@@ -1621,6 +1650,31 @@ impl<'c> MeliorGenerator<'c> {
                     melior::ir::attribute::Attribute::unit(self.context),
                 )]);
             }
+            // A narrow number goes to and from C widened, as `c_widening` says.
+            let params = ext.params.iter().map(|(_, t)| t);
+            if params
+                .chain([&ext.return_type])
+                .any(|t| c_widening(t).is_some())
+            {
+                assert_eq!(
+                    arg_tys.len(),
+                    ext.params.len(),
+                    "each parameter of extern '{name}' is one MLIR parameter"
+                );
+                let mark =
+                    |t: &syntax::Type| c_widening(t).map_or("{}".into(), |m| format!("{{{m}}}"));
+                let args: Vec<String> = ext.params.iter().map(|(_, t)| mark(t)).collect();
+                let mut attrs = vec![("arg_attrs", format!("[{}]", args.join(", ")))];
+                if !actual_ret_tys.is_empty() {
+                    attrs.push(("res_attrs", format!("[{}]", mark(&ext.return_type))));
+                }
+                for (key, text) in attrs {
+                    let attr = melior::ir::Attribute::parse(self.context, &text)
+                        .ok_or_else(|| LowerError::from(format!("bad {key} {text}")))?;
+                    builder = builder
+                        .add_attributes(&[(melior::ir::Identifier::new(self.context, key), attr)]);
+                }
+            }
 
             let region = melior::ir::Region::new();
             let func_op = builder.add_regions([region]).build()?;
@@ -1876,7 +1930,11 @@ impl<'c> MeliorGenerator<'c> {
         per_arg.extend(func.params.iter().map(|(_, ty)| match owned_tensor(ty) {
             Some(None) => "{vx.owned}".to_string(),
             Some(Some(p)) => self.placed_attr(&p),
-            None => self.borrowed_tensor_attr(ty),
+            // C passes a narrow number to an `extern fn` widened.
+            None => match c_widening(ty).filter(|_| func.exported) {
+                Some(mark) => format!("{{{mark}}}"),
+                None => self.borrowed_tensor_attr(ty),
+            },
         }));
         let text = format!("[{}]", per_arg.join(", "));
         let attr = melior::ir::Attribute::parse(self.context, &text)
@@ -1886,6 +1944,8 @@ impl<'c> MeliorGenerator<'c> {
             (0, Some(Some(p))) => Some(self.placed_attr(&p)),
             // A returned reference names a tensor that the caller does not own.
             _ if self.returns_reference(&func.name) => Some("{vx.reference}".to_string()),
+            // An `extern fn` gives a narrow result back to C widened.
+            _ if func.exported => c_widening(&func.return_type).map(|m| format!("{{{m}}}")),
             _ => None,
         };
         if let Some(attr) = result_attr {
@@ -2120,19 +2180,31 @@ impl<'c> MeliorGenerator<'c> {
                 Ok(block)
             }
             WaitingDrop::Call(stmts) => {
-                let mut block = block;
-                for stmt in &stmts {
-                    block = self
-                        .generate_statement_inner(stmt, block)?
-                        .ok_or_else(|| LowerError::from("a drop ended its block".to_string()))?;
-                }
-                Ok(block)
+                self.in_drop += 1;
+                let lowered = self.generate_drop_statements(&stmts, block);
+                self.in_drop -= 1;
+                lowered
             }
             WaitingDrop::LifetimeEnd(slot) => {
                 self.emit_lifetime_marker("llvm.intr.lifetime.end", slot, block)?;
                 Ok(block)
             }
         }
+    }
+
+    /// The statements of a drop, one after the other.
+    fn generate_drop_statements(
+        &mut self,
+        stmts: &[Statement],
+        block: melior::ir::BlockRef<'c, 'c>,
+    ) -> Result<melior::ir::BlockRef<'c, 'c>, LowerError> {
+        let mut block = block;
+        for stmt in stmts {
+            block = self
+                .generate_statement_inner(stmt, block)?
+                .ok_or_else(|| LowerError::from("a drop ended its block".to_string()))?;
+        }
+        Ok(block)
     }
 
     /// The key of a struct's `llvm.alloca` in `started_slots`.
@@ -2215,6 +2287,29 @@ impl<'c> MeliorGenerator<'c> {
     }
 
     fn generate_statement_inner(
+        &mut self,
+        stmt: &Statement,
+        block: melior::ir::BlockRef<'c, 'c>,
+    ) -> Result<Option<melior::ir::BlockRef<'c, 'c>>, LowerError> {
+        if self.in_drop == 0 {
+            return self.generate_one_statement(stmt, block);
+        }
+        self.statement_slots.push(Vec::new());
+        let lowered = self.generate_one_statement(stmt, block);
+        let slots = self
+            .statement_slots
+            .pop()
+            .expect("each statement of a drop has a list");
+        let end = lowered?;
+        if let Some(end) = end {
+            for slot in slots {
+                self.emit_lifetime_marker("llvm.intr.lifetime.end", slot, end)?;
+            }
+        }
+        Ok(end)
+    }
+
+    fn generate_one_statement(
         &mut self,
         stmt: &Statement,
         block: melior::ir::BlockRef<'c, 'c>,
@@ -2321,22 +2416,41 @@ impl<'c> MeliorGenerator<'c> {
             // has no Vx-level definition to resolve -- it is a primitive, like `print`. Safe to
             // call; ending a process breaks no memory-safety property.
             //
-            // `panic(msg)` prints `panic: <msg>`, and `  at <file>:<line>` on the next line, to
-            // standard error first, as `eprintln!`. Then it aborts with an empty message, which
-            // prints nothing. A kernel cannot print, so there it only aborts.
+            // `panic(msg)` calls the runtime's `$vx_panic_at`, which prints `panic: <msg>` and
+            // `  at <file>:<line>` to standard error and stops the program. One call keeps the
+            // caller small enough to inline. The abort after it prints nothing. A kernel cannot
+            // print, so there it only aborts.
             Expr::FunctionCall(e) if syntax::is_abort_or_panic(e) => {
                 let mut block = block;
                 let mut abort_msg = "abort() called";
                 if e.name.as_ref() == "panic" {
                     abort_msg = "panic";
                     if !self.in_spawn {
-                        let print = Expr::Println(syntax::PrintlnExpr {
-                            args: syntax::panic_message(e),
-                            span: e.span,
-                            to_stderr: true,
-                            precisions: Vec::new(),
-                        });
-                        block = self.generate_expr(&print, block)?.2;
+                        let [msg, file, line] = &e.args[..] else {
+                            panic!("the checker gives each panic its file and line");
+                        };
+                        let (msg, msg_ty, b) = self.generate_expr(msg, block)?;
+                        let (file, file_ty, b) = self.generate_expr(file, b)?;
+                        let (line, line_ty, b) = self.generate_expr(line, b)?;
+                        block = b;
+                        let cold =
+                            melior::ir::Attribute::parse(self.context, "[\"noreturn\", \"cold\"]")
+                                .ok_or_else(|| {
+                                    LowerError::from("bad noreturn attribute".to_string())
+                                })?;
+                        let passthrough = melior::ir::Identifier::new(self.context, "passthrough");
+                        crate::codegen::lower::declare_runtime_void(
+                            self,
+                            syntax::PANIC_AT,
+                            &[msg_ty, file_ty, line_ty],
+                            &[(passthrough, cold)],
+                        )?;
+                        crate::codegen::lower::call_runtime_void_with(
+                            self,
+                            block,
+                            syntax::PANIC_AT,
+                            &[(msg, msg_ty), (file, file_ty), (line, line_ty)],
+                        )?;
                         abort_msg = "";
                     }
                 }
@@ -2524,19 +2638,8 @@ impl<'c> MeliorGenerator<'c> {
                     .collect();
                 self.fields_size_align(&fields, depth)
             }
-            // A generic instance stored by its name, such as `Holder<i64>`.
-            syntax::Type::Struct(name, _) if name.contains('<') => {
-                let mut lexer = crate::lexer::Lexer::new(name);
-                let tokens = lexer.tokenize();
-                let parsed = crate::parser::Parser::new(&tokens, name)
-                    .parse_type()
-                    .ok()?;
-                match parsed {
-                    syntax::Type::GenericInstance(..) => self.type_size_align(&parsed, depth),
-                    _ => None,
-                }
-            }
             syntax::Type::Struct(name, _) => {
+                syntax::types::assert_no_type_args_in_name(name);
                 let decl = self.structs.get(name)?;
                 let fields: Vec<_> = decl.fields.iter().map(|(_, t)| t.clone()).collect();
                 self.fields_size_align(&fields, depth)
@@ -2555,7 +2658,10 @@ impl<'c> MeliorGenerator<'c> {
                 syntax::Type::Struct(name, _) => name.to_string(),
                 _ => return None,
             },
-            syntax::Type::Struct(name, _) => name.split('<').next()?.to_string(),
+            syntax::Type::Struct(name, _) => {
+                syntax::types::assert_no_type_args_in_name(name);
+                name.to_string()
+            }
             _ => return None,
         };
         if !self.enums.contains_key(name.as_str()) {
@@ -2638,13 +2744,21 @@ impl<'c> MeliorGenerator<'c> {
                 };
                 let mut lowered = self.lower_type(&ty)?;
                 // A tensor is its descriptor, as in a struct field, so its shape travels with it.
-                if let (syntax::Type::Tensor(_, dims, _), true) = (&ty, lowered.is_mem_ref()) {
+                // A `&Tensor`/`&mut Tensor` is the descriptor of the tensor it borrows, also as
+                // in a struct field (`tensor_field_rank`): a bare pointer would carry no shape,
+                // and the match arm would read raw memory through it. The arm reads the
+                // descriptor back as the tensor itself, not as the cell a borrow of it is, so
+                // what the variant records is the tensor's own memref, dynamically shaped as
+                // every tensor this backend allocates is.
+                if let (Some(tensor_ty), true) = (tensor_payload_of(&ty), lowered.is_mem_ref()) {
+                    let rank = tensor_field_rank(&ty).expect("a tensor payload has a rank");
+                    let tensor_memref = memref_without_extents(self.lower_type(tensor_ty)?);
                     self.enum_tensor_payloads
                         .borrow_mut()
                         .entry(struct_name.to_string())
                         .or_default()
-                        .insert((v_name.to_string(), position), lowered);
-                    lowered = self.tensor_descriptor_ty(dims.len());
+                        .insert((v_name.to_string(), position), tensor_memref);
+                    lowered = self.tensor_descriptor_ty(rank);
                 } else if lowered.is_mem_ref() {
                     lowered = self.ptr_ty;
                 }
@@ -3059,11 +3173,10 @@ impl<'c> MeliorGenerator<'c> {
                 ))
             }
             syntax::Type::Struct(name, _) => {
+                syntax::types::assert_no_type_args_in_name(name);
                 if let Some(enum_def) = self.enums.get(name) {
-                    // Any instantiated generic enum, and whichever of its variants carries
-                    // the payload -- not a type called `Option` with a variant called `Some`.
-                    // A non-generic enum with a payload has the same `{tag, payload}` shape.
-                    if name.contains('<') || enum_has_payload(enum_def) {
+                    // An enum with a payload is a `{tag, payload}`. Any other enum is its tag.
+                    if enum_has_payload(enum_def) {
                         return self.generic_enum_type(name, enum_def);
                     }
                     return Ok(self.i32_ty);
@@ -3077,20 +3190,6 @@ impl<'c> MeliorGenerator<'c> {
                     self.named_struct(name, &fields)
                 } else if syntax::is_void_ty(ty) {
                     Ok(self.none_ty)
-                } else if name.contains('<') {
-                    // A generic instance that was flattened to a bracketed nominal
-                    // name during monomorphization (e.g. "Vec<i32>", "Option<i32>")
-                    // — such names arise when a monomorphized value type is
-                    // stringified and re-stored as a plain `Struct`. Re-parse it
-                    // into a proper `GenericInstance` and lower that, which resolves
-                    // to the concrete monomorphized struct body.
-                    let mut lexer = crate::lexer::Lexer::new(name);
-                    let tokens = lexer.tokenize();
-                    let mut parser = crate::parser::Parser::new(&tokens, name);
-                    match parser.parse_type() {
-                        Ok(parsed @ syntax::Type::GenericInstance(..)) => self.lower_type(&parsed),
-                        _ => Ok(self.struct_named(name)),
-                    }
                 } else {
                     Ok(self.struct_named(name))
                 }
@@ -3125,6 +3224,10 @@ impl<'c> MeliorGenerator<'c> {
                     let args_str = self.type_args_name(args)?;
                     self.named_struct(&format!("{name}_{args_str}"), &fields)
                 } else if let Some(enum_def) = self.enums.get(name).cloned() {
+                    // As for an enum that is not generic: with no payload, it is its tag.
+                    if !enum_has_payload(&enum_def) {
+                        return Ok(self.i32_ty);
+                    }
                     let ty_arg = args.first().ok_or_else(|| {
                         LowerError::from(format!(
                             "generic enum `{}` used with no type argument",
@@ -3185,9 +3288,10 @@ impl<'c> MeliorGenerator<'c> {
                 })
             }
             syntax::Type::Enum(name, _) => {
+                syntax::types::assert_no_type_args_in_name(name);
                 if let Some(enum_def) = self.enums.get(name) {
                     // As for a struct-spelled enum above.
-                    if name.contains('<') || enum_has_payload(enum_def) {
+                    if enum_has_payload(enum_def) {
                         return self.generic_enum_type(name, enum_def);
                     }
                 }
@@ -3224,6 +3328,15 @@ impl<'c> MeliorGenerator<'c> {
                 return Ok(n.value.to_string());
             } else if let syntax::Expr::StringLiteral(s) = &**expr {
                 return Ok(s.value.to_string());
+            } else if let Some(value) = crate::syntax::types::const_value_text(expr) {
+                // `8 / 2` and `4` are one type, so they get one name.
+                return Ok(value);
+            } else if let Some(key) = crate::syntax::identity::const_key(expr) {
+                // Without the places in the source, so `N + 1` written twice is one name.
+                return Ok(key
+                    .chars()
+                    .map(|c| if c.is_alphanumeric() { c } else { '_' })
+                    .collect());
             } else {
                 return Ok(format!("{:?}", expr)
                     .replace(" ", "_")
@@ -3396,11 +3509,16 @@ impl<'c> MeliorGenerator<'c> {
         match pattern {
             syntax::Pattern::Wildcard
             | syntax::Pattern::Literal(_)
-            | syntax::Pattern::EnumVariant(_, _, None) => {}
+            | syntax::Pattern::EnumVariant { payload: None, .. } => {}
             syntax::Pattern::Identifier(n) => {
                 locals.push((n.clone(), scrutinee.cloned()));
             }
-            syntax::Pattern::EnumVariant(en, vn, Some(pats)) => {
+            syntax::Pattern::EnumVariant {
+                enum_name: en,
+                type_args,
+                variant_name: vn,
+                payload: Some(pats),
+            } => {
                 for (position, pat) in pats.iter().enumerate() {
                     let syntax::Pattern::Identifier(n) = pat else {
                         push_unknown_pattern_ast(pat, locals);
@@ -3417,6 +3535,7 @@ impl<'c> MeliorGenerator<'c> {
                             crate::codegen::lower::expr::variant_payload_type(
                                 self,
                                 en,
+                                type_args.as_deref(),
                                 vn,
                                 position,
                                 Some(inner),
@@ -3429,7 +3548,12 @@ impl<'c> MeliorGenerator<'c> {
                             })
                         }
                         _ => crate::codegen::lower::expr::variant_payload_type(
-                            self, en, vn, position, scrutinee,
+                            self,
+                            en,
+                            type_args.as_deref(),
+                            vn,
+                            position,
+                            scrutinee,
                         ),
                     };
                     locals.push((n.clone(), ty));
@@ -3516,16 +3640,15 @@ impl<'c> MeliorGenerator<'c> {
                 }
             }
             Expr::BinaryOp(b) => {
-                let Some(l) = self.infer_ast_type_in(&b.lhs, locals) else {
-                    return b.operand_ty.clone().map(syntax::Type::Scalar);
-                };
-                if matches!(l, syntax::Type::Tensor(..)) {
-                    return Some(l);
+                let l = self.infer_ast_type_in(&b.lhs, locals);
+                if matches!(l, Some(syntax::Type::Tensor(..) | syntax::Type::Simd(..))) {
+                    return l;
                 }
-                if let Some(r @ syntax::Type::Tensor(..)) = self.infer_ast_type_in(&b.rhs, locals) {
-                    return Some(r);
+                let r = self.infer_ast_type_in(&b.rhs, locals);
+                if matches!(r, Some(syntax::Type::Tensor(..) | syntax::Type::Simd(..))) {
+                    return r;
                 }
-                Some(l)
+                l.or_else(|| b.operand_ty.clone().map(syntax::Type::Scalar))
             }
             Expr::UnaryOp(u) => self.infer_ast_type_in(&u.expr, locals),
             Expr::RelationalOp(_) | Expr::LogicalOp(_) => {
@@ -3543,8 +3666,9 @@ impl<'c> MeliorGenerator<'c> {
                 is_mut: b.is_mut,
                 region_id: syntax::REGION_UNSET as usize,
             }),
-            // A generic struct's literal does not spell its type arguments, so only a plain
-            // struct is known from the literal alone.
+            // Only a literal of a struct with no type parameters has a type here. With
+            // `s.ty()` for a generic one, a `let` of a tuple such as `(out, 1)` would keep
+            // its parts in memory.
             Expr::StructInit(s) => self
                 .structs
                 .get(&s.name)
@@ -3553,7 +3677,7 @@ impl<'c> MeliorGenerator<'c> {
             // A variant has the type the checker gives it. Without this, a `match &h` on an
             // unannotated `let h = Holder::Full(..)` could not find the enum behind `&h`.
             Expr::EnumVariant(e) => {
-                let base = e.enum_name.split('<').next()?;
+                let base = e.enum_name.as_ref();
                 if !self.enums.contains_key(base) {
                     return None;
                 }
@@ -3696,6 +3820,12 @@ impl<'c> MeliorGenerator<'c> {
                             return Some(syntax::Type::Tensor(el_ty, dims, None));
                         }
                     }
+                }
+                if let Some((elem, lanes, _)) = crate::syntax::expr::builtin_splat_call(
+                    fc,
+                    self.functions.contains_key("splat"),
+                ) {
+                    return Some(syntax::Type::Simd(elem.clone(), lanes));
                 }
                 self.syntax_functions
                     .get(&fc.name)
@@ -3858,11 +3988,14 @@ impl<'c> MeliorGenerator<'c> {
             }
             _ => {
                 // A raw pointer is indexed through its value, so `&(*p).data[i]` loads `data`
-                // even when the element is wanted as a place.
-                let is_raw_ptr =
-                    matches!(self.infer_ast_type(expr), Some(syntax::Type::Pointer(..)));
+                // even when the element is wanted as a place. So is a tensor field, whose
+                // descriptor points at the buffer: `&s.t[1]` loads `s.t`.
+                let base_ty = self.infer_ast_type(expr);
+                let is_raw_ptr = matches!(base_ty, Some(syntax::Type::Pointer(..)));
+                let tensor_field = matches!(expr, Expr::MemberAccess(_))
+                    && matches!(base_ty, Some(syntax::Type::Tensor(..)));
                 let prev_lvalue = self.is_lvalue_context;
-                self.is_lvalue_context &= !is_raw_ptr;
+                self.is_lvalue_context &= !is_raw_ptr && !tensor_field;
                 let lowered = self.generate_expr(expr, block);
                 self.is_lvalue_context = prev_lvalue;
                 let (mut val, mut ty, block) = lowered.ok()?;
@@ -3904,6 +4037,23 @@ pub(crate) fn tensor_field_rank(ty: &syntax::Type) -> Option<usize> {
         | syntax::Type::DisjointRanges(inner) => tensor_field_rank(inner),
         syntax::Type::Borrow { inner, .. } if matches!(**inner, syntax::Type::Tensor(..)) => {
             tensor_field_rank(inner)
+        }
+        _ => None,
+    }
+}
+
+/// The tensor a payload holds, through the wrappers a payload may name. A `&Tensor` is the
+/// descriptor of the tensor it borrows, as a struct field is, so a match arm reads its
+/// binding back as the tensor itself, not as the cell a borrow of it is.
+pub(crate) fn tensor_payload_of(ty: &syntax::Type) -> Option<&syntax::Type> {
+    match ty {
+        syntax::Type::Tensor(..) => Some(ty),
+        syntax::Type::Pinned(inner, _)
+        | syntax::Type::Verified(inner)
+        | syntax::Type::Distinct(inner)
+        | syntax::Type::DisjointRanges(inner) => tensor_payload_of(inner),
+        syntax::Type::Borrow { inner, .. } if matches!(**inner, syntax::Type::Tensor(..)) => {
+            tensor_payload_of(inner)
         }
         _ => None,
     }
@@ -4018,6 +4168,20 @@ pub(crate) fn gets_device_pointer<'a>(params: impl IntoIterator<Item = &'a synta
     })
 }
 
+/// The mark of a parameter or a result of type `ty` of a C function. On x86-64, the C ABI widens a
+/// number narrower than 32 bits to 32 bits: a `u8`, `u16` or `bool` with zeros, and an `i8` or
+/// `i16` with its sign bit. clang marks such a number `zeroext` or `signext`, and a C function
+/// that clang builds reads all 32 bits. `vx-c-abi` removes the marks on a target whose C ABI does
+/// not widen.
+pub(crate) fn c_widening(ty: &syntax::Type) -> Option<&'static str> {
+    use syntax::ElementType::{Bool, I16, I8, U16, U8};
+    match ty {
+        syntax::Type::Scalar(U8 | U16 | Bool) => Some("llvm.zeroext"),
+        syntax::Type::Scalar(I8 | I16) => Some("llvm.signext"),
+        _ => None,
+    }
+}
+
 /// Whether an address space is on-chip scratch: shared memory or per-thread memory.
 pub(crate) fn on_chip(space: Option<crate::arch::AddressSpace>) -> bool {
     matches!(
@@ -4044,6 +4208,64 @@ mod tests {
         context.append_dialect_registry(&registry);
         context.load_all_available_dialects();
         context
+    }
+
+    #[test]
+    fn only_a_call_written_by_the_program_can_use_an_extern_named_splat() {
+        use crate::syntax::{ElementType::U32, Expr, FunctionCallExpr, NumberExpr, Span, Type};
+
+        let context = context();
+        let mut gen = MeliorGenerator::new(&context, String::new());
+        let vector = Type::Simd(U32, 4);
+        let scalar = Type::Scalar(U32);
+        let arg = Expr::Number(NumberExpr::new("5".into(), Some(U32), Span::default()));
+        let mut call = FunctionCallExpr::new(
+            "splat".into(),
+            Some(vec![vector.clone()]),
+            vec![arg],
+            Span::default(),
+        );
+        assert_eq!(
+            gen.infer_ast_type(&Expr::FunctionCall(call.clone())),
+            Some(vector.clone())
+        );
+        gen.functions
+            .insert("splat".into(), (gen.i32_ty, vec![gen.i32_ty]));
+        gen.extern_types.insert(
+            "splat".into(),
+            Type::Function(vec![scalar.clone()], Box::new(scalar.clone()), false),
+        );
+        assert_eq!(
+            gen.infer_ast_type(&Expr::FunctionCall(call.clone())),
+            Some(scalar)
+        );
+        call.by_the_compiler = true;
+        assert_eq!(gen.infer_ast_type(&Expr::FunctionCall(call)), Some(vector));
+    }
+
+    #[rstest::rstest]
+    #[case("scalar", "vector")]
+    #[case("vector", "unknown")]
+    #[case("unknown", "vector")]
+    fn a_vector_on_either_side_of_a_product_gives_its_type(#[case] lhs: &str, #[case] rhs: &str) {
+        use crate::syntax::{
+            BinaryOp, BinaryOpExpr, ElementType::U32, Expr, IdentifierExpr, Span, Type,
+        };
+
+        let context = context();
+        let mut gen = MeliorGenerator::new(&context, String::new());
+        let vector = Type::Simd(U32, 4);
+        gen.ast_env.insert("vector".into(), vector.clone());
+        gen.ast_env.insert("scalar".into(), Type::Scalar(U32));
+        let id = |name: &str| {
+            Box::new(Expr::Identifier(IdentifierExpr::new(
+                name.into(),
+                Span::default(),
+            )))
+        };
+        let mut product = BinaryOpExpr::new(id(lhs), BinaryOp::Mul, id(rhs), Span::default());
+        product.operand_ty = Some(U32);
+        assert_eq!(gen.infer_ast_type(&Expr::BinaryOp(product)), Some(vector));
     }
 
     /// Each scalar type that the generator builds is the type that MLIR reads from its spelling.

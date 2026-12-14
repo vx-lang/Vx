@@ -1,0 +1,53 @@
+//===- inline_mlir_cannot_use_a_codegen_struct_alias.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=E8018
+// RUN: not vxc %s -j 2 2>&1 | FileCheck %s --implicit-check-not=E8018
+//
+// The compiler names struct types `!vx_fields0`, `!vx_fields1` and so on in the MLIR that it
+// generates. An `mlir!` block cannot use these names. Before E8018, `read_first` compiled,
+// because `first` reads a field of `Pair`, and so the compiler defined `!vx_fields0`.
+
+struct Pair {
+  a: i64,
+  b: i64,
+}
+
+fn first(p: &Pair) -> i64 {
+  return p.a;
+}
+
+// CHECK-DAG: E8018{{.*}}vx:[[@LINE+2]]:{{.*}}this `mlir!` block uses `%s = llvm.load %p : !llvm.ptr -> !vx_fields0`
+fn read_first(p: *mut Pair) -> i64 {
+  return unsafe { mlir!( inputs : (%p = p : !llvm.ptr), returns : i64, dialects : ["llvm"]) {
+      %s = llvm.load %p : !llvm.ptr -> !vx_fields0
+      %a = llvm.extractvalue %s[0] : !vx_fields0
+      macro.yield %a : i64
+    } };
+}
+
+// CHECK-DAG: E8018{{.*}}vx:[[@LINE+2]]:{{.*}}this `mlir!` block uses `!vx_fields0`
+fn read_input(p: *mut Pair) -> i64 {
+  return unsafe { mlir!( inputs : (%p = p : !vx_fields0), returns : i64, dialects : ["llvm"]) {
+      %a = llvm.extractvalue %p[0] : !vx_fields0
+      macro.yield %a : i64
+    } };
+}
+
+// The name in a comment gives no error.
+fn read_with_comment(p: *mut Pair) -> i64 {
+  return unsafe { mlir!( inputs : (%p = p : !llvm.ptr), returns : i64, dialects : ["llvm"]) {
+      // Not !vx_fields0: the struct type in full.
+      %s = llvm.load %p : !llvm.ptr -> !llvm.struct<(i64, i64)>
+      %a = llvm.extractvalue %s[0] : !llvm.struct<(i64, i64)>
+      macro.yield %a : i64
+    } };
+}
+
+fn main() -> i32 {
+  return 0;
+}

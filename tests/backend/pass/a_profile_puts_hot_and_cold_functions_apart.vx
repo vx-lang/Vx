@@ -1,0 +1,66 @@
+//===- a_profile_puts_hot_and_cold_functions_apart.vx - Vx Compiler --*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `vxc --profile-generate` builds a program with counters, and the program writes them when it
+// ends. `llvm-profdata merge` makes a profile of them, and `vxc --profile-use` optimizes with the
+// counts. Then LLVM puts `lookup`, which runs 100000 times, in a section for hot code, and
+// `main`, which runs once, in a section for cold code. Without a profile, both are in `.text`.
+// With `-c`, vxc says what the link of a program with counters needs.
+//
+// REQUIRES: profile-runtime
+// REQUIRES: linux
+// Only because the names of the sections are the ones of ELF.
+//
+// A test keeps its files from the run before, so it starts with no profile.
+// RUN: rm -f %t.profraw %t.profdata
+// RUN: vxc --profile-generate %s -O2 --action emit-exe -o %t.gen
+// RUN: env LLVM_PROFILE_FILE=%t.profraw %t.gen | FileCheck %s --check-prefix=OUT
+// RUN: llvm-profdata merge -o %t.profdata %t.profraw
+// RUN: llvm-profdata show %t.profdata | FileCheck %s --check-prefix=COUNTS
+// RUN: vxc --profile-use=%t.profdata %s -O2 --action emit-obj -o %t.o
+// RUN: llvm-objdump -t %t.o | FileCheck %s --check-prefix=HOT
+// RUN: vxc %s -O2 --action emit-obj -o %t.plain.o
+// RUN: llvm-objdump -t %t.plain.o | FileCheck %s --check-prefix=PLAIN
+// RUN: vxc --profile-use=%t.profdata %s -O2 2>&1 | FileCheck %s --check-prefix=OUT
+// RUN: vxc --profile-generate %s -O2 -c -o %t.gen.o 2>&1 | FileCheck %s --check-prefix=NOTE
+//
+// OUT: {{^}}sum 14999950000{{$}}
+// COUNTS: Maximum function count: 100000
+// HOT-DAG: .text.hot. {{.*}} lookup{{$}}
+// HOT-DAG: .text.unlikely. {{.*}} main{{$}}
+// PLAIN-DAG: .text {{.*}} lookup{{$}}
+// PLAIN-DAG: .text {{.*}} main{{$}}
+// NOTE: note: '{{.*}}.gen.o' has the counters of --profile-generate. Link the program with
+// NOTE-SAME: `clang -fprofile-generate`, or add `-Wl,-u,__llvm_profile_runtime
+// NOTE-SAME: {{.*}}clang_rt.profile{{.*}}` to the link.
+
+// `lookup` gives 0 for a key below 0, and it prints why. The program never gives it such a key.
+// The prints make `lookup` too large to inline, with both code generators.
+fn lookup(key : i64) -> i64 {
+  if key < 0 {
+    println!("the key {} is below 0", key);
+    println!("the key {} is not the index of an entry", key);
+    println!("the first entry has the key 0, and the key {} comes before it", key);
+    println!("the key {} can come from a count that went below 0", key);
+    println!("a count is never below 0, so the key {} is a mistake", key);
+    println!("the caller gave the key {}", key);
+    println!("lookup finds no entry for the key {}", key);
+    println!("so lookup gives 0 for the key {}", key);
+    return 0;
+  }
+  return key * 3 + 1;
+}
+
+fn main() -> i32 {
+  let mut sum : i64 = 0;
+  let last : i64 = 100000;
+  for key in 0..last {
+    sum = sum + lookup(key);
+  }
+  println!("sum {}", sum);
+  return 0;
+}
