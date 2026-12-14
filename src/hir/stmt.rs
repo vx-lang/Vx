@@ -2550,6 +2550,8 @@ impl<'a> TypeChecker<'a> {
         value: &Expr,
         ty: &Type,
     ) {
+        // `h.join()` gives the value of the task, which the handle `h` holds.
+        let value = crate::syntax::task_join_handle(value).unwrap_or(value);
         if let Expr::Identifier(from) = value {
             if !self.speculating
                 && (self.type_can_hold_reference(ty) || matches!(ty, Type::Pointer(..)))
@@ -2746,6 +2748,10 @@ impl<'a> TypeChecker<'a> {
         self.record_change(lhs);
         if let Some(root) = self.read_only_root(lhs) {
             self.report_read_only(&root, "it cannot be assigned", &lhs.span());
+        }
+        // `wide = t` gives the variable a new value and writes nothing through the view.
+        if !matches!(lhs, Expr::Identifier(_)) {
+            self.check_broadcast_not_written(lhs, "this writes to", &lhs.span());
         }
         // `*v.at_mut(i) = x`, or `v[i] = x` through `IndexMut`, writes through a reference
         // the call returns and nothing keeps, so the borrow it makes ends with the statement.

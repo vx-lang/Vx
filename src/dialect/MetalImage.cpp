@@ -991,6 +991,11 @@ bool Printer::laneScaleRows(Operation *o) {
   return true;
 }
 
+// MSL promotes `ushort * ushort` to a signed `int`, which can overflow.
+static std::string i16Product(const std::string &x, const std::string &y) {
+  return "(short)((uint)(ushort)" + x + " * (uint)(ushort)" + y + ")";
+}
+
 bool Printer::arith(Operation *o) {
   if (isa<arith::IndexCastOp, arith::IndexCastUIOp>(o)) {
     auto it = addresses.find(o->getOperand(0));
@@ -1080,17 +1085,12 @@ bool Printer::arith(Operation *o) {
     std::string ty, uty;
     if (!type(t, ty, o) || !unsignedType(t, uty, o))
       return false;
-    if (isa<VectorType>(t) && getElementTypeOrSelf(t).isInteger(1))
-      return fail(o, "this op on vectors, which Metal does not apply to each "
-                     "element");
-    if (t.isInteger(1))
+    if (getElementTypeOrSelf(t).isInteger(1))
       return fail(o, "this op on i1");
     std::string x = name(mul.getLhs()), y = name(mul.getRhs());
-    // MSL promotes `ushort * ushort` to a signed `int`, which can overflow.
-    std::string low =
-        t.isInteger(16)
-            ? "(short)((uint)(ushort)" + x + " * (uint)(ushort)" + y + ")"
-            : "(" + ty + ")((" + uty + ")" + x + " * (" + uty + ")" + y + ")";
+    std::string low = t.isInteger(16) ? i16Product(x, y)
+                                      : "(" + ty + ")((" + uty + ")" + x +
+                                            " * (" + uty + ")" + y + ")";
     line() << ty << " " << define(mul.getLow()) << " = " << low << ";\n";
     line() << ty << " " << define(mul.getHigh()) << " = (" << ty << ")mulhi(("
            << uty << ")" << x << ", (" << uty << ")" << y << ");\n";
@@ -1151,8 +1151,11 @@ bool Printer::arith(Operation *o) {
   if (auto it = wrapping.find(opName); it != wrapping.end()) {
     if (t.isInteger(1))
       return fail(o, "this op on i1");
-    expr = "(" + ty + ")((" + uty + ")" + a(0) + " " + it->second.str() + " (" +
-           uty + ")" + a(1) + ")";
+    if (isa<arith::MulIOp>(o) && t.isInteger(16))
+      expr = i16Product(a(0), a(1));
+    else
+      expr = "(" + ty + ")((" + uty + ")" + a(0) + " " + it->second.str() +
+             " (" + uty + ")" + a(1) + ")";
   } else if (auto it = plain.find(opName); it != plain.end()) {
     expr = a(0) + " " + it->second.str() + " " + a(1);
   } else if (isa<arith::RemFOp>(o)) {
@@ -1861,9 +1864,11 @@ bool Printer::vectorOp(Operation *o) {
                        : "(" + ty + ")((" + uty + ")" + l + " + (" + uty + ")" +
                              e + ")";
       case K::MUL:
-        return isFloat ? "(" + l + " * " + e + ")"
-                       : "(" + ty + ")((" + uty + ")" + l + " * (" + uty + ")" +
-                             e + ")";
+        if (isFloat)
+          return "(" + l + " * " + e + ")";
+        if (r.getType().isInteger(16))
+          return i16Product(l, e);
+        return "(" + ty + ")((" + uty + ")" + l + " * (" + uty + ")" + e + ")";
       case K::MAXNUMF:
         return "fmax(" + l + ", " + e + ")";
       case K::MINNUMF:

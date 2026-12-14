@@ -647,6 +647,11 @@ pub enum DiagnosticCode {
     /// `reshape` or `transpose`. `t.broadcast([3, 4])` repeats the elements of `t` and does not
     /// copy them. Pass a copy, made with `.clone()`.
     E4018,
+    /// A write through a broadcast, or through a view made from one: an assignment to an element
+    /// or a row of it, or a `&mut` borrow of it. Each element of the tensor shows at many indexes
+    /// of the broadcast, so one write would change all of them. A broadcast is read-only, as in
+    /// NumPy. Write to the tensor itself, or to a copy made with `.clone()`.
+    E4019,
 
     // --- Safety Errors (E5xxx) ---
     /// Unsafe function call outside unsafe block. `Tensor<..>::uninit()` is one: its elements

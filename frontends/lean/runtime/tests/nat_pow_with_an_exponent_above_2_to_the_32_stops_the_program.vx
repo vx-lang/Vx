@@ -1,0 +1,23 @@
+//===- nat_pow_with_an_exponent_above_2_to_the_32_stops_the_program.vx - Vx Lean frontend -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Lean stops the program for `2 ^ 2^32`, with the message below. The largest exponent that it
+// takes is `2^32 - 1`. A base of 0 or 1 takes any exponent, because the result is 0 or 1.
+import lean_core::nat;
+
+fn main() -> i32 {
+  let huge = lean_uint64_to_nat(4294967296u64);
+  println!("0 ^ 2^32 = {}", nat_repr(&lean_nat_pow(&lean_uint64_to_nat(0u64), &huge)));
+  println!("1 ^ 2^32 = {}", nat_repr(&lean_nat_pow(&lean_uint64_to_nat(1u64), &huge)));
+  println!("2 ^ 2^32 = {}", nat_repr(&lean_nat_pow(&lean_uint64_to_nat(2u64), &huge)));
+  return 0;
+}
+
+// EXPECT: 0 ^ 2^32 = 0
+// EXPECT: 1 ^ 2^32 = 1
+// EXIT: -6
+// STDERR: INTERNAL PANIC: Nat.pow exponent is too big

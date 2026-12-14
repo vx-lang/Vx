@@ -52,6 +52,8 @@ fork to the join (C3). So:
 - a task may move a value of the function into itself. The function cannot use it again.
 - a task that uses a reference, or a value that holds one, also borrows what it points at until
   the join: `t` after `let r = &mut t;`.
+- the value of a task can hold a reference, as in `spawn { view(&t) }`. Then the value of
+  `join()`, and of a `tasks` block that ends with it, borrows `t`, as the value of a call does.
 - a task copies a `Copy` value that it only reads, at the fork (T4). Then the copy needs `Send`,
   and the variable may end before the task does. So this is valid:
   `for i in 0..n { spawn { work(i) }; }`. A copied reference keeps what it points at borrowed

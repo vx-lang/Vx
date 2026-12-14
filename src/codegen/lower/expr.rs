@@ -1298,21 +1298,15 @@ impl<'c> LowerToMelior<'c> for BinaryOpExpr {
                 let va = to_vector(gen, lhs_val, lhs_ty, d, elem, block)?;
                 let vb = to_vector(gen, rhs_val, rhs_ty, d, elem, block)?;
                 let vec_ty = Type::vector(&[d], elem);
-                let op_name = match op {
-                    BinaryOp::Add => "arith.addf",
-                    BinaryOp::Sub => "arith.subf",
-                    BinaryOp::Mul => "arith.mulf",
-                    BinaryOp::Div => "arith.divf",
-                    // Both are excluded by the `matches!` guard above: `@` is a matmul, and
-                    // `%` has no vectorized slice form.
-                    BinaryOp::MatMul
-                    | BinaryOp::Rem
-                    | BinaryOp::BitAnd
-                    | BinaryOp::BitOr
-                    | BinaryOp::BitXor
-                    | BinaryOp::Shl
-                    | BinaryOp::Shr => unreachable!(),
-                };
+                // The `matches!` guard above lets only `+`, `-`, `*` and `/` reach here, on floats.
+                assert!(
+                    matches!(
+                        op,
+                        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div
+                    ),
+                    "a slice of floats takes only `+`, `-`, `*` and `/`, not {op:?}"
+                );
+                let op_name = op.get_op_name(true, false);
                 let arith_op = OperationBuilder::new(op_name, gen.loc())
                     .add_operands(&[va, vb])
                     .add_results(&[vec_ty])
@@ -3339,6 +3333,24 @@ pub(super) fn emit_value_fill<'c>(
     Ok(())
 }
 
+/// Lower the value argument of `Tensor::fill`.
+///
+/// The value is one element, so it is lowered with the element type as the expected
+/// type. The enclosing expression expects a whole tensor, and an expression that takes
+/// its type from the expected type -- an `if` whose arms are scalars, say -- would
+/// otherwise yield a tensor, which `linalg.fill` rejects because it wants a scalar.
+fn lower_fill_value<'c>(
+    gen: &mut MeliorGenerator<'c>,
+    value: &Expr,
+    block: melior::ir::BlockRef<'c, 'c>,
+    elem_ty: Type<'c>,
+) -> Result<(Value<'c, 'c>, Type<'c>, melior::ir::BlockRef<'c, 'c>), LowerError> {
+    let prev_expected = gen.expected_type.replace(elem_ty);
+    let lowered = gen.generate_expr(value, block);
+    gen.expected_type = prev_expected;
+    lowered
+}
+
 /// Emit `linalg.fill(0)` then `linalg.matmul` into an existing buffer.
 ///
 /// The pair is what a GEMM with beta = 0 is, and it is the shape `kernelKindOf`
@@ -4077,14 +4089,11 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
             let new_val = block.append_operation(op).result(0)?.into();
             return Ok((new_val, v_ty, block));
         }
-        // `splat(x)`: the checker wrote its vector type as the type argument of the call.
-        if let (true, Some([syntax::Type::Simd(elem, lanes)]), [arg]) = (
-            name.as_ref() == "splat" && !gen.functions.contains_key(name),
-            type_args.as_deref(),
-            args.as_slice(),
-        ) {
+        if let Some((elem, lanes, arg)) =
+            crate::syntax::expr::builtin_splat_call(self, gen.functions.contains_key("splat"))
+        {
             let (x, _, block) = gen.generate_expr(arg, block)?;
-            let vec_ty = gen.lower_type(&syntax::Type::Simd(elem.clone(), *lanes))?;
+            let vec_ty = gen.lower_type(&syntax::Type::Simd(elem.clone(), lanes))?;
             let op = OperationBuilder::new("vector.broadcast", gen.loc())
                 .add_operands(&[x])
                 .add_results(&[vec_ty])
@@ -4227,7 +4236,7 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
                     emit_zero_fill(gen, &block, tile, elem_ty)?;
                 }
                 let block = if let Some(fe) = &fill_expr {
-                    let (fill_val, _, block) = gen.generate_expr(fe, block)?;
+                    let (fill_val, _, block) = lower_fill_value(gen, fe, block, elem_ty)?;
                     emit_value_fill(gen, &block, tile, fill_val, elem_ty)?;
                     block
                 } else {
@@ -4362,7 +4371,7 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
                 emit_zero_fill(gen, &block, alloc_val, elem_ty)?;
             }
             let block = if let Some(fe) = &fill_expr {
-                let (fill_val, _fill_ty, block) = gen.generate_expr(fe, block)?;
+                let (fill_val, _, block) = lower_fill_value(gen, fe, block, elem_ty)?;
                 emit_value_fill(gen, &block, alloc_val, fill_val, elem_ty)?;
                 block
             } else {

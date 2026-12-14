@@ -478,7 +478,7 @@ macro_rules stamp_signed_int {
 
       /// The bits reversed. The hardware instruction.
       pub fn reverse_bits(self : $t) -> $t {
-        return unsafe { mlir!( inputs : (%a = self : $t), returns : $t, dialects : ["llvm"]) {
+        return unsafe { mlir!( inputs : (%a = self : $t), returns : $t, dialects : ["llvm"], ensures : [writes_only()]) {
             %r = llvm.intr.bitreverse(%a) : ($t) -> $t
             macro.yield %r : $t
           } };
@@ -723,7 +723,7 @@ macro_rules stamp_signed_swap_bytes {
     impl $t {
       /// The bytes reversed. The hardware instruction.
       pub fn swap_bytes(self : $t) -> $t {
-        return unsafe { mlir!( inputs : (%a = self : $t), returns : $t, dialects : ["llvm"]) {
+        return unsafe { mlir!( inputs : (%a = self : $t), returns : $t, dialects : ["llvm"], ensures : [writes_only()]) {
             %r = llvm.intr.bswap(%a) : ($t) -> $t
             macro.yield %r : $t
           } };
@@ -1098,7 +1098,7 @@ macro_rules stamp_unsigned_int {
 
       /// The bits reversed. The hardware instruction.
       pub fn reverse_bits(self : $t) -> $t {
-        return unsafe { mlir!( inputs : (%a = self : $mlir), returns : $t, dialects : ["llvm"]) {
+        return unsafe { mlir!( inputs : (%a = self : $mlir), returns : $t, dialects : ["llvm"], ensures : [writes_only()]) {
             %r = llvm.intr.bitreverse(%a) : ($mlir) -> $mlir
             macro.yield %r : $mlir
           } };
@@ -1283,7 +1283,7 @@ macro_rules stamp_unsigned_swap_bytes {
     impl $t {
       /// The bytes reversed. The hardware instruction.
       pub fn swap_bytes(self : $t) -> $t {
-        return unsafe { mlir!( inputs : (%a = self : $mlir), returns : $t, dialects : ["llvm"]) {
+        return unsafe { mlir!( inputs : (%a = self : $mlir), returns : $t, dialects : ["llvm"], ensures : [writes_only()]) {
             %r = llvm.intr.bswap(%a) : ($mlir) -> $mlir
             macro.yield %r : $mlir
           } };
@@ -2042,7 +2042,8 @@ impl usize {
 
   /// Zero minus this, modulo 2^63.
   pub fn wrapping_neg(self : usize) -> usize {
-    return self.min_value().wrapping_sub(self);
+    let zero : usize = self.min_value();
+    return zero.wrapping_sub(self);
   }
 
   /// Shifted left by `rhs & 63`, then taken modulo 2^63 as the other `wrapping_*`
