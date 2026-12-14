@@ -7730,6 +7730,11 @@ static BufferOrigin cellOrigin(Value cell, llvm::SmallPtrSetImpl<void *> &seen,
         if (operand.get() == cell &&
             takesOwnership(call, operand.getOperandNumber()))
           return BufferOrigin::Unknown;
+    } else if (auto call = dyn_cast<func::CallIndirectOp>(user)) {
+      // `g(&mut t)` with a function value `g`: the function borrows the cell
+      // too. A tensor given by value goes as its buffer, never as the cell.
+      if (call.getCallee() == cell)
+        return BufferOrigin::Unknown;
     } else if (user->hasAttr("vx.task_borrows")) {
       // Handed to a task, which borrows it as a call does.
       continue;
@@ -14919,7 +14924,8 @@ struct FuseAndTileLoopsPass
   }
 
   void getDependentDialects(DialectRegistry &registry) const override {
-    registry.insert<affine::AffineDialect, memref::MemRefDialect>();
+    registry.insert<affine::AffineDialect, arith::ArithDialect,
+                    memref::MemRefDialect>();
   }
 
   // Why fusion and tiling would be unsound in this function, or null.
@@ -14958,7 +14964,46 @@ struct FuseAndTileLoopsPass
         reason = "a buffer that a loop uses has a user in another block";
       return reason ? WalkResult::interrupt() : WalkResult::advance();
     });
+    if (!reason && fusionWouldCompareAnUnknownAccess(func))
+      reason = "a loop next to another loop holds an op that reads or writes "
+               "memory, and is no load or store";
     return reason;
+  }
+
+  // True if fusion would compare a loop nest that holds an op that reads or
+  // writes memory, and is no load or store. Fusion compares the loop nests of
+  // a block with two or more of them. For each read and write it finds the
+  // buffer, but it knows how only for a load or a store. Any other op, such as
+  // a size check, crashed vxc.
+  static bool fusionWouldCompareAnUnknownAccess(func::FuncOp func) {
+    WalkResult result = func.walk([](Block *block) {
+      auto loops = block->getOps<affine::AffineForOp>();
+      if (loops.empty() || llvm::hasSingleElement(loops))
+        return WalkResult::advance();
+      for (affine::AffineForOp loop : loops)
+        if (loop.walk([](Operation *op) {
+                  return fusionKnowsTheBuffer(op) ? WalkResult::advance()
+                                                  : WalkResult::interrupt();
+                })
+                .wasInterrupted())
+          return WalkResult::interrupt();
+      return WalkResult::advance();
+    });
+    return result.wasInterrupted();
+  }
+
+  // False if `op` reads or writes memory, and fusion cannot find the buffer.
+  static bool fusionKnowsTheBuffer(Operation *op) {
+    if (isa<affine::AffineReadOpInterface, affine::AffineWriteOpInterface,
+            memref::LoadOp, memref::StoreOp>(op))
+      return true;
+    auto effects = dyn_cast<MemoryEffectOpInterface>(op);
+    if (!effects)
+      return op->hasTrait<OpTrait::HasRecursiveMemoryEffects>() ||
+             llvm::none_of(op->getOperandTypes(),
+                           [](Type t) { return isa<MemRefType>(t); });
+    return !effects.hasEffect<MemoryEffects::Read>() &&
+           !effects.hasEffect<MemoryEffects::Write>();
   }
 
   // True if an `affine.for` in one block uses `buffer`, and another block of
@@ -14997,16 +15042,83 @@ struct FuseAndTileLoopsPass
     });
   }
 
+  // The loop nest of the linalg op that `check` compares the sizes of, or null.
+  // `vx-linalg-to-affine-loops` put the loops of the op where the op was, and
+  // the checks of the op are right before it.
+  // Other checks and the ops that compute sizes can be between them. Any other
+  // op means that the op became no `affine.for`: an `scf.for`, or no loop.
+  static affine::AffineForOp checkedLoop(vx::CheckSameSizeOp check) {
+    for (Operation *op = check->getNextNode(); op; op = op->getNextNode()) {
+      if (auto loop = dyn_cast<affine::AffineForOp>(op))
+        return loop;
+      if (!isa<vx::CheckSameSizeOp>(op) && !isMemoryEffectFree(op))
+        return {};
+    }
+    return {};
+  }
+
+  // Fusion moves a loop as high as the ops that it depends on let it. A size
+  // check writes no buffer, so no loop depends on it, and fusion could move the
+  // loop of the checked op above its check. The loop then read past the end of
+  // a tensor before the check stopped the program.
+  //
+  // So each check gets a buffer of its own, a token. A store to the token goes
+  // where the check is, and the innermost loop of the checked op loads the
+  // token. The loop then depends on the store. No other loop uses the token, so
+  // fusion of the other loops does not change. Returns the tokens.
+  static SmallVector<Value> addTokens(func::FuncOp func) {
+    SmallVector<Value> tokens;
+    func.walk([&](vx::CheckSameSizeOp check) {
+      affine::AffineForOp loop = checkedLoop(check);
+      if (!loop)
+        return;
+      OpBuilder b(check);
+      Location loc = check.getLoc();
+      Value token =
+          b.create<memref::AllocaOp>(loc, MemRefType::get({}, b.getI8Type()));
+      Value zero = b.create<arith::ConstantIntOp>(loc, b.getI8Type(), 0);
+      b.create<memref::StoreOp>(loc, zero, token);
+      // A load in the innermost loop keeps the nest perfect.
+      SmallVector<affine::AffineForOp> nest;
+      affine::getPerfectlyNestedLoops(nest, loop);
+      b.setInsertionPointToStart(nest.back().getBody());
+      b.create<affine::AffineLoadOp>(loc, token);
+      tokens.push_back(token);
+    });
+    return tokens;
+  }
+
+  // Removes each token and its users. Fusion can copy a load of a token into
+  // another loop, and each copy is a user too.
+  static void removeTokens(ArrayRef<Value> tokens) {
+    for (Value token : tokens) {
+      for (Operation *user : llvm::make_early_inc_range(token.getUsers())) {
+        Operation *value = nullptr;
+        if (auto store = dyn_cast<memref::StoreOp>(user))
+          value = store.getValueToStore().getDefiningOp();
+        user->erase();
+        if (value && value->use_empty())
+          value->erase();
+      }
+      token.getDefiningOp()->erase();
+    }
+  }
+
+  // Runs `pipeline` on `func`. Returns false if it failed.
+  bool run(func::FuncOp func, StringRef pipeline) {
+    OpPassManager pm(func::FuncOp::getOperationName());
+    return succeeded(parsePassPipeline(pipeline, pm)) &&
+           succeeded(runPipeline(pm, func));
+  }
+
   void runOnOperation() override {
     func::FuncOp func = getOperation();
     if (reasonToSkip(func))
       return;
-    OpPassManager pm(func::FuncOp::getOperationName());
-    if (failed(parsePassPipeline("affine-loop-fusion,affine-loop-tile", pm))) {
-      signalPassFailure();
-      return;
-    }
-    if (failed(runPipeline(pm, func)))
+    SmallVector<Value> tokens = addTokens(func);
+    bool fused = run(func, "affine-loop-fusion");
+    removeTokens(tokens);
+    if (!fused || !run(func, "affine-loop-tile"))
       signalPassFailure();
   }
 };

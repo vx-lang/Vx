@@ -187,6 +187,41 @@ fn add_to_each_row(m : Tensor<f32, [3, 4]>, row : Tensor<f32, [4]>) -> Tensor<f3
 }
 ```
 
+An operator, an index, `==` and `@` read the view through its strides. A function argument, an
+`mlir!` input, `reshape` and `transpose` need the elements in one block of memory, so a broadcast
+cannot go there (E4018). The program passes a copy, made with `.clone()`:
+
+<!-- vx-doctest: run -->
+
+```rust
+fn last(t : &Tensor<f32, [3, 4]>) -> f32 {
+  return t[2][3];
+}
+
+fn main() -> i32 {
+  let mut row = Tensor<f32, [4]>::new();
+  row[3] = 5.0;
+  let wide = row.broadcast([3, 4]);
+  println!("{}", last(&wide.clone()));
+  return 0;
+}
+```
+
+It prints:
+
+```text
+5
+```
+
+The checker sees a broadcast by its name. A broadcast that it does not see, such as one through
+a reference, is checked when the program runs, and the program stops if the view repeats elements.
+
+A broadcast is read-only, as in NumPy. Each element of `t` shows at many indexes of the view, so
+one write would change all of them. An assignment to an element or a row of a broadcast, or of a
+view made from one, is an error (E4019). So is a `&mut` borrow of it. Write to `t` itself, or to
+a copy made with `.clone()`. A new value for the variable, `wide = m`, writes nothing through the
+view, so it is fine.
+
 ## 3. Hardware-Aware Typestates
 
 Vx models the non-deterministic nature of distributed, heterogeneous execution using typestates. Computations and tasks are typed based on their topological binding and availability.
@@ -530,6 +565,43 @@ with "cast to usize is out of range", as a cast of an integer does.
 keep the shape: `t as f32` on a `Tensor<i32, [4]>` is a `Tensor<f32, [4]>`. The cast names the new
 element type, not the vector or tensor type. A cast of each element to `usize` is refused (E3011),
 because nothing checks yet that each value fits. Cast to `u64` or `i64` instead.
+
+### A function on each element: `map`
+
+`t.map(f)` on a tensor and `v.map(f)` on a vector call `f` once for each element. The result has
+the shape of `t` or `v`, and its element type is the type that `f` returns. `f` is a closure, or
+the name of a function with one parameter of the element type:
+
+<!-- vx-doctest: run -->
+
+```rust
+import core::num;
+
+fn twice(x : f32) -> f32 {
+  return x * 2.0;
+}
+
+fn main() -> i32 {
+  let t : Tensor<f32, [3]> = [1.0, 4.0, 9.0];
+  let roots = t.map(|x| x.sqrt());
+  let large = t.map(|x| x > 2.0);
+  let v : <4 x f32> = splat(8.0f32);
+  let w = v.map(twice);
+  println!("{} {} {}", roots[2], large[0], w[3]);
+  return 0;
+}
+```
+
+It prints:
+
+```text
+3 false 16
+```
+
+A closure parameter with no written type takes the element type. A method of a number type is a
+function too, as in Rust: `t.map(f32::sqrt)` needs no closure. `f` returns a number or a
+`bool`. The checker refuses a local variable that holds a function: write the name of the
+function, or a closure.
 
 ### Arrays and Tensors
 

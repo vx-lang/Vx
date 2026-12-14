@@ -42,6 +42,16 @@ fn emit_exe(dir: &Path, sources: &[&str], args: &[&str]) -> std::process::Output
         .expect("failed to run vxc")
 }
 
+/// Write a program and a host file that selects RISC-V.
+fn write_riscv_program(dir: &Path) {
+    std::fs::write(dir.join("hello.vx"), PROGRAM).unwrap();
+    std::fs::write(
+        dir.join("host_riscv64.vx"),
+        "Topology Host {\n  arch: riscv64,\n  memory: Memory::CPU_DRAM,\n  visible: [Memory::CPU_DRAM]\n}\n",
+    )
+    .unwrap();
+}
+
 /// Check that vxc refused to build, said to use `-o`, and left each source as it was.
 fn assert_refused_and_sources_kept(dir: &Path, built: &std::process::Output, sources: &[&str]) {
     assert!(!built.status.success(), "vxc wrote a program over a source");
@@ -88,12 +98,7 @@ fn the_program_keeps_its_output_and_its_exit_code() {
 #[test]
 fn a_foreign_host_requires_cross_link_configuration() {
     let dir = empty_dir("emit_exe_foreign_host");
-    std::fs::write(dir.join("hello.vx"), PROGRAM).unwrap();
-    std::fs::write(
-        dir.join("host_riscv64.vx"),
-        "Topology Host {\n  arch: riscv64,\n  memory: Memory::CPU_DRAM,\n  visible: [Memory::CPU_DRAM]\n}\n",
-    )
-    .unwrap();
+    write_riscv_program(&dir);
     let built = Command::new(env!("CARGO_BIN_EXE_vxc"))
         .current_dir(&dir)
         .args([
@@ -121,6 +126,187 @@ fn a_foreign_host_requires_cross_link_configuration() {
         !dir.join("hello").exists(),
         "emit-exe left a program behind"
     );
+}
+
+/// The compiler checks the cross GCC directory before it starts LLVM.
+#[cfg(not(target_arch = "riscv64"))]
+#[test]
+fn a_missing_cross_gcc_toolchain_fails_before_compilation() {
+    let dir = empty_dir("emit_exe_missing_cross_gcc");
+    write_riscv_program(&dir);
+    let sysroot = dir.join("sysroot");
+    std::fs::create_dir(&sysroot).unwrap();
+    let missing_translator = dir.join("missing-mlir-translate");
+
+    let built = Command::new(env!("CARGO_BIN_EXE_vxc"))
+        .current_dir(&dir)
+        .args([
+            "--action",
+            "emit-exe",
+            "hello.vx",
+            "--host",
+            "host_riscv64.vx",
+            "-o",
+            "hello",
+        ])
+        .env("VX_SYSROOT", &sysroot)
+        .env_remove("VX_GCC_TOOLCHAIN")
+        .env("VX_RUNTIME_LIB_DIR", &dir)
+        .env("MLIR_TRANSLATE_PATH", &missing_translator)
+        .output()
+        .expect("failed to run vxc");
+
+    let stderr = String::from_utf8_lossy(&built.stderr);
+    assert!(
+        stderr.contains("VX_GCC_TOOLCHAIN"),
+        "the error does not name the missing setting: {stderr}"
+    );
+    assert!(
+        !stderr.contains("Failed to run"),
+        "vxc started LLVM before it checked the GCC toolchain: {stderr}"
+    );
+    assert!(!built.status.success());
+}
+
+/// The compiler checks the target runtime directory before it starts LLVM.
+#[cfg(not(target_arch = "riscv64"))]
+#[test]
+fn a_missing_cross_runtime_fails_before_compilation() {
+    let dir = empty_dir("emit_exe_missing_cross_runtime");
+    write_riscv_program(&dir);
+    let sysroot = dir.join("sysroot");
+    let gcc_toolchain = dir.join("gcc");
+    std::fs::create_dir(&sysroot).unwrap();
+    std::fs::create_dir(&gcc_toolchain).unwrap();
+    let missing_translator = dir.join("missing-mlir-translate");
+
+    let built = Command::new(env!("CARGO_BIN_EXE_vxc"))
+        .current_dir(&dir)
+        .args([
+            "--action",
+            "emit-exe",
+            "hello.vx",
+            "--host",
+            "host_riscv64.vx",
+            "-o",
+            "hello",
+        ])
+        .env("VX_SYSROOT", &sysroot)
+        .env("VX_GCC_TOOLCHAIN", &gcc_toolchain)
+        .env_remove("VX_RUNTIME_LIB_DIR")
+        .env("MLIR_TRANSLATE_PATH", &missing_translator)
+        .output()
+        .expect("failed to run vxc");
+
+    let stderr = String::from_utf8_lossy(&built.stderr);
+    assert!(
+        stderr.contains("VX_RUNTIME_LIB_DIR"),
+        "the error does not name the missing setting: {stderr}"
+    );
+    assert!(
+        !stderr.contains("Failed to run"),
+        "vxc started LLVM before it checked the target runtime: {stderr}"
+    );
+    assert!(!built.status.success());
+}
+
+/// vxc passes RISC-V link options to clang without host-only libraries.
+#[cfg(all(unix, not(target_arch = "riscv64")))]
+#[test]
+fn a_riscv_link_passes_target_arguments_without_host_libraries() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = empty_dir("emit_exe_riscv_cross_link");
+    write_riscv_program(&dir);
+    let sysroot = dir.join("sysroot");
+    let gcc_toolchain = dir.join("gcc");
+    let runtime_dir = dir.join("runtime");
+    let runtime_library = runtime_dir.join("libvx_std_core.so");
+    let dispatch_library = dir.join("host_dispatch.so");
+    for path in [&sysroot, &gcc_toolchain, &runtime_dir] {
+        std::fs::create_dir(path).unwrap();
+    }
+    std::fs::write(&runtime_library, "").unwrap();
+    std::fs::write(&dispatch_library, "").unwrap();
+
+    let clang_log = dir.join("clang-arguments");
+    let fake_clang = dir.join("fake-clang");
+    std::fs::write(
+        &fake_clang,
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$CLANG_ARGS_LOG\"\n",
+    )
+    .unwrap();
+    let mut permissions = std::fs::metadata(&fake_clang).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&fake_clang, permissions).unwrap();
+
+    let built = Command::new(env!("CARGO_BIN_EXE_vxc"))
+        .current_dir(&dir)
+        .args([
+            "--action",
+            "emit-exe",
+            "hello.vx",
+            "--host",
+            "host_riscv64.vx",
+            "-o",
+            "hello",
+        ])
+        .env("CLANG_PATH", &fake_clang)
+        .env("CLANG_ARGS_LOG", &clang_log)
+        .env("VX_SYSROOT", &sysroot)
+        .env("VX_GCC_TOOLCHAIN", &gcc_toolchain)
+        .env("VX_RUNTIME_LIB_DIR", &runtime_dir)
+        .env("VX_DISPATCH_LIB", &dispatch_library)
+        .output()
+        .expect("failed to run vxc");
+    assert!(
+        built.status.success(),
+        "vxc failed: {}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+
+    let args = std::fs::read_to_string(&clang_log)
+        .expect("vxc did not call the fake clang")
+        .lines()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    assert!(
+        args.contains(&"--target=riscv64-unknown-linux-gnu".to_string()),
+        "clang did not get the RISC-V target: {args:?}"
+    );
+    assert!(
+        args.contains(&"-mabi=lp64d".to_string()),
+        "clang did not get the target ABI: {args:?}"
+    );
+    assert!(
+        args.contains(&"-fuse-ld=lld".to_string()),
+        "clang did not select LLD: {args:?}"
+    );
+    assert!(
+        args.windows(2)
+            .any(|pair| { pair[0] == "--sysroot" && pair[1] == sysroot.display().to_string() }),
+        "clang did not get the sysroot: {args:?}"
+    );
+    assert!(
+        args.contains(&format!("--gcc-toolchain={}", gcc_toolchain.display())),
+        "clang did not get the GCC toolchain: {args:?}"
+    );
+    assert!(
+        args.contains(&runtime_library.to_string_lossy().into_owned()),
+        "clang did not get the target runtime: {args:?}"
+    );
+    for host_input in [
+        "libmlir_c_runner_utils",
+        "libmlir_runner_utils",
+        "libvx_mlir_shims",
+        "host_dispatch.so",
+        "-Wl,-rpath",
+    ] {
+        assert!(
+            !args.iter().any(|arg| arg.contains(host_input)),
+            "clang got the host-only input '{host_input}': {args:?}"
+        );
+    }
 }
 
 /// A host file for this Linux machine keeps `emit-exe` on the native link path.
