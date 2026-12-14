@@ -2679,7 +2679,7 @@ fn lower_tasks_block_with_exits<'c>(
                             .result(0)?
                             .into();
                         let ty = gen.current_return_type.expect("a slot");
-                        Some(tensor_from_field(gen, &exit_b, loaded, stored, ty)?.0)
+                        Some(tensor_from_field(gen, &exit_b, loaded, stored, ty, false)?.0)
                     }
                     None => None,
                 };
@@ -3107,8 +3107,9 @@ impl<'c> LowerToMelior<'c> for MemberAccessExpr {
                             .unwrap();
                         let load_ref = block.append_operation(load_op);
                         let loaded = load_ref.result(0)?.into();
+                        let takes = closure_moves_field(base_name.as_str(), &sub_ty);
                         let (val, val_ty) =
-                            tensor_from_field(gen, &block, loaded, stored_ty, field_ty)?;
+                            tensor_from_field(gen, &block, loaded, stored_ty, field_ty, takes)?;
                         return Ok((val, val_ty, block));
                     } else {
                         let pos_attr = melior::ir::attribute::DenseI64ArrayAttribute::new(
@@ -3129,7 +3130,7 @@ impl<'c> LowerToMelior<'c> for MemberAccessExpr {
                         let ext_ref = block.append_operation(ext_op);
                         let extracted = ext_ref.result(0)?.into();
                         let (val, val_ty) =
-                            tensor_from_field(gen, &block, extracted, stored_ty, field_ty)?;
+                            tensor_from_field(gen, &block, extracted, stored_ty, field_ty, false)?;
                         return Ok((val, val_ty, block));
                     }
                 }
@@ -7135,17 +7136,33 @@ pub(crate) fn memref_of<'c>(
     desc: Value<'c, 'c>,
     memref: Type<'c>,
 ) -> Result<Value<'c, 'c>, LowerError> {
+    memref_of_taken(gen, block, desc, memref, false)
+}
+
+/// `memref_of`. With `takes`, the function takes the tensor out of a closure and owns it.
+fn memref_of_taken<'c>(
+    gen: &mut MeliorGenerator<'c>,
+    block: &melior::ir::BlockRef<'c, 'c>,
+    desc: Value<'c, 'c>,
+    memref: Type<'c>,
+    takes: bool,
+) -> Result<Value<'c, 'c>, LowerError> {
     let space = memref_space(memref);
     let mut val = desc;
     if space != 0 {
         let rank = buffer_rank(memref).ok_or_else(|| LowerError::from(memref.to_string()))?;
         val = recast_descriptor(gen, block, desc, rank, 0, space)?;
     }
-    let cast = OperationBuilder::new("builtin.unrealized_conversion_cast", gen.loc())
+    let mut cast = OperationBuilder::new("builtin.unrealized_conversion_cast", gen.loc())
         .add_operands(&[val])
-        .add_results(&[memref])
-        .build()?;
-    Ok(block.append_operation(cast).result(0)?.into())
+        .add_results(&[memref]);
+    if takes {
+        cast = cast.add_attributes(&[(
+            Identifier::new(gen.context, "vx.closure_takes"),
+            Attribute::unit(gen.context),
+        )]);
+    }
+    Ok(block.append_operation(cast.build()?).result(0)?.into())
 }
 
 /// The rank of `ty` when it is a buffer, `memref<4x?xf32>`, which a slot keeps as its
@@ -7154,13 +7171,15 @@ pub(crate) fn buffer_rank(ty: Type) -> Option<usize> {
     MemRefType::try_from(ty).ok().map(|memref| memref.rank())
 }
 
-/// A struct field read back: a tensor's descriptor becomes the memref again.
+/// A struct field read back: a tensor's descriptor becomes the memref again. With `takes`, the
+/// function takes the tensor out of a closure (see `closure_moves_field`).
 fn tensor_from_field<'c>(
     gen: &mut MeliorGenerator<'c>,
     block: &melior::ir::BlockRef<'c, 'c>,
     val: Value<'c, 'c>,
     stored_ty: Type<'c>,
     field_ty: Type<'c>,
+    takes: bool,
 ) -> Result<(Value<'c, 'c>, Type<'c>), LowerError> {
     if stored_ty == field_ty {
         return Ok((val, field_ty));
@@ -7169,7 +7188,17 @@ fn tensor_from_field<'c>(
     // cell that a reference is.
     let mut tensor_ty = field_ty;
     load_tensor_slot_ty(&mut tensor_ty);
-    Ok((memref_of(gen, block, val, tensor_ty)?, tensor_ty))
+    Ok((
+        memref_of_taken(gen, block, val, tensor_ty, takes)?,
+        tensor_ty,
+    ))
+}
+
+/// Whether the field `member : field_ty` of the struct `struct_name` is a tensor that a
+/// closure's body moves. The closure holds such a tensor itself, not a reference to it, and the
+/// call of the closure takes it.
+fn closure_moves_field(struct_name: &str, field_ty: &syntax::Type) -> bool {
+    struct_name.starts_with("Closure_") && matches!(field_ty, syntax::Type::Tensor(..))
 }
 
 /// The memref type `ty` with no `strided<..>` layout: the type of a new buffer of the same

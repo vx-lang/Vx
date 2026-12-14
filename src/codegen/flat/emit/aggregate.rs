@@ -256,8 +256,15 @@ impl FnEmit<'_> {
             let memty = tensor_memref_ty(&elem, &shape).ok_or(crate::emitter_gap!())?;
             let d = self.names[idx].clone();
             let m = format!("%fm{idx}");
-            self.body +=
-                &format!("  {m} = builtin.unrealized_conversion_cast {d} : {fty} to {memty}\n");
+            // A tensor that this function takes out of a closure: it owns the buffer.
+            let takes = if crate::bytecode::field_is_taken(ins.imm) {
+                " {vx.closure_takes}"
+            } else {
+                ""
+            };
+            self.body += &format!(
+                "  {m} = builtin.unrealized_conversion_cast {d} : {fty} to {memty}{takes}\n"
+            );
             self.names[idx] = m;
             self.mem_of[idx] = Some(memty);
             return Ok(());
