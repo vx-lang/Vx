@@ -1,0 +1,40 @@
+//===- fusion_skips_a_function_with_a_size_check_in_a_loop.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// REQUIRES: flat-codegen
+// RUN: vxc %s -O2 --run | FileCheck %s
+//
+// The add `&a + &b` has a size check, and it is in the body of the first loop. Loop fusion
+// compares the reads and writes of the two loops, and it crashed on the check. So the compiler
+// skips fusion in this function.
+//
+// Each element of `c` is 1 + 1 = 2, so each element of `res` is 2 * 2 = 4.
+// CHECK: res=4 4
+
+fn make(n : i64) -> Tensor<f32, [?]> {
+  let mut t : Tensor<f32, [?]> = unsafe { Tensor<f32, [?]>::uninit([n]) };
+  for i in 0..n {
+    t[i] = 1.0;
+  }
+  return t;
+}
+
+fn main() -> i32 {
+  let a = make(64);
+  let b = make(64);
+  let mut out = make(4);
+  let mut res = make(4);
+  for i in 0..4 {
+    let c = &a + &b;
+    out[i] = c[63];
+  }
+  for i in 0..4 {
+    res[i] = out[i] * 2.0;
+  }
+  println!("res={} {}", res[0], res[3]);
+  return 0;
+}

@@ -1,0 +1,55 @@
+//===- a_file_of_the_program_imported_as_core_has_none_of_the_rights_of_core.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: split-file %s %t
+// RUN: vxc --audit %t/peek_main.vx 2>&1 | FileCheck %s --check-prefix=AUDIT --implicit-check-not="core and std"
+// RUN: not vxc %t/twice_main.vx 2>&1 | FileCheck %s --check-prefix=IMPL --implicit-check-not=Error
+// RUN: not vxc --package core=%t/core %t/peek_main.vx 2>&1 | FileCheck %s --check-prefix=PACKAGE
+//
+// The standard library has no `core::peek` and no `core::twice`, so these imports read the
+// folder `core` beside the program. Only the files in the folders of the standard library are
+// files of `core`, so these files are not:
+// - `--audit` lists the `unsafe` block of `peek.vx`, and does not count it as code of `core`.
+// - `twice.vx` writes a plain `impl` of `i64`, a type of `core`, so it gets E3066.
+// `core` cannot be the name of a package, as `std` cannot.
+
+// AUDIT: {{.*}}core/peek.vx:2:10: trusted code: an `unsafe` block
+
+// IMPL: Error[E3066] at {{.*}}core/twice.vx:5:1: `impl Twice for i64` is in `twice.vx`, and `i64` is a type of `core` and `std`. Write `extern impl` here
+
+// PACKAGE: `core` is part of the standard library and cannot be a package
+
+//--- core/peek.vx
+pub fn peek(p : *const i64) -> i64 {
+  return unsafe { p[0] };
+}
+
+//--- core/twice.vx
+trait Twice {
+  fn twice(self : &Self) -> i64;
+}
+
+impl Twice for i64 {
+  fn twice(self : &i64) -> i64 {
+    return 2i64 * *self;
+  }
+}
+
+//--- peek_main.vx
+import core::peek;
+
+fn main() -> i32 {
+  let n = 41i64;
+  return (peek(&n as *const i64) + 1i64) as i32;
+}
+
+//--- twice_main.vx
+import core::twice;
+
+fn main() -> i32 {
+  return 0;
+}

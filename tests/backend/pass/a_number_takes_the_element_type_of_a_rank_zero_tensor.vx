@@ -1,0 +1,51 @@
+//===- a_number_takes_the_element_type_of_a_rank_zero_tensor.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A rank-0 tensor holds one value. A number with no written type takes the element type of the
+// tensor, as it takes the type of a `let` of a number. Each line checks one place: a `let`, a
+// `return`, the arms of a `match`, and the other operand of `+` and `==`. `f == 0.1` is true
+// only when `f` holds the `f64` nearest to 0.1, not a widened `f32`. Both code generators run
+// the program.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s
+// RUN: vxc --legacy-codegen %s 2>&1 | FileCheck %s
+// CHECK-NOT: declined
+// CHECK: let true true true true{{$}}
+// CHECK-NEXT: return true{{$}}
+// CHECK-NEXT: match true{{$}}
+// CHECK-NEXT: operators true true{{$}}
+
+fn tenth() -> Tensor<f64, []> {
+  return 0.1;
+}
+
+fn pick(first : bool) -> Tensor<u8, []> {
+  let t : Tensor<u8, []> = match first {
+    true => {
+      200
+    }
+    false => {
+      9
+    }
+  };
+  return t;
+}
+
+fn main() -> i32 {
+  let i : Tensor<i64, []> = 5;
+  let h : Tensor<f16, []> = 1.5;
+  let u : Tensor<u8, []> = 200;
+  let f : Tensor<f64, []> = 0.1;
+  println!("let {} {} {} {}", i == 5, h == 1.5, u == 200, f == 0.1);
+  println!("return {}", tenth() == 0.1);
+  println!("match {}", pick(true) == 200);
+  let v : Tensor<u8, []> = 200;
+  let sum = v + 50;
+  let w : Tensor<i64, []> = -5;
+  println!("operators {} {}", sum == 250, w == -5);
+  return 0;
+}

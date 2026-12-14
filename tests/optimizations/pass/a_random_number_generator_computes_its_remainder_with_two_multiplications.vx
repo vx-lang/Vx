@@ -1,0 +1,164 @@
+//===- a_random_number_generator_computes_its_remainder_with_two_multiplications.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A random number generator computes each number from the one before it: `s = (s * A + B) % C`.
+// So the loop waits for each remainder, and LLVM computes `% C` with three multiplications in a
+// row. When `s * A + B` stays below 2^32, the compiler computes the same remainder with two: it
+// is the high half of a 64-bit product times C, a 128-bit multiplication.
+//
+// `generator` starts at 42, `bounded_start` at `seed % 139968`, and `times_only` has no `+ B`.
+// The compiler keeps `%` in the other functions:
+// - `unknown_start` starts at its parameter, so `s * 3877 + 29573` can pass 2^32.
+// - In `can_wrap`, `s * 40000 + 1` can pass 2^32.
+// - In `not_used_again`, the remainder goes to `sum`, so no remainder waits for the one before.
+// - In `power_of_two`, LLVM takes the low bits, which is faster.
+// - `wide` is a `u64`. Its high half would need a 128-bit constant.
+// Python's `%` gives the same sums that the program prints with both code generators.
+//
+// RUN: vxc %s -O3 --emit-mlir > %t.mlir 2>&1
+// RUN: FileCheck %s --check-prefix=GENERATOR < %t.mlir
+// RUN: FileCheck %s --check-prefix=BOUNDED < %t.mlir
+// RUN: FileCheck %s --check-prefix=TIMES < %t.mlir
+// RUN: FileCheck %s --check-prefix=UNKNOWN < %t.mlir
+// RUN: FileCheck %s --check-prefix=WRAP < %t.mlir
+// RUN: FileCheck %s --check-prefix=AGAIN < %t.mlir
+// RUN: FileCheck %s --check-prefix=POWER < %t.mlir
+// RUN: FileCheck %s --check-prefix=WIDE < %t.mlir
+// RUN: vxc %s -O3 --emit-mlir --legacy-codegen 2>&1 | FileCheck %s --check-prefix=GENERATOR
+// RUN: vxc %s -O3 2>&1 | FileCheck %s --check-prefix=OUT
+// RUN: vxc %s -O3 --legacy-codegen 2>&1 | FileCheck %s --check-prefix=OUT
+// OUT: 72233348 69276564 33142947 70546388 66586536 69822068 65019204 72233348
+// EXPECT: 72233348 69276564 33142947 70546388 66586536 69822068 65019204 72233348
+//
+// GENERATOR-LABEL: func.func @generator(
+// GENERATOR-NOT: arith.remui
+// GENERATOR: arith.muli {{.*}} : i128
+// GENERATOR-NOT: arith.remui
+// GENERATOR: {{^  [}]$}}
+// The remainder before the loop is `seed % 139968`.
+// BOUNDED-LABEL: func.func @bounded_start(
+// BOUNDED: arith.remui
+// BOUNDED-NOT: arith.remui
+// BOUNDED: arith.muli {{.*}} : i128
+// BOUNDED-NOT: arith.remui
+// BOUNDED: {{^  [}]$}}
+// TIMES-LABEL: func.func @times_only(
+// TIMES-NOT: arith.remui
+// TIMES: arith.muli {{.*}} : i128
+// TIMES-NOT: arith.remui
+// TIMES: {{^  [}]$}}
+// UNKNOWN-LABEL: func.func @unknown_start(
+// UNKNOWN-NOT: i128
+// UNKNOWN: arith.remui
+// UNKNOWN-NOT: i128
+// UNKNOWN: {{^  [}]$}}
+// WRAP-LABEL: func.func @can_wrap(
+// WRAP-NOT: i128
+// WRAP: arith.remui
+// WRAP-NOT: i128
+// WRAP: {{^  [}]$}}
+// AGAIN-LABEL: func.func @not_used_again(
+// AGAIN-NOT: i128
+// AGAIN: arith.remui
+// AGAIN-NOT: i128
+// AGAIN: {{^  [}]$}}
+// POWER-LABEL: func.func @power_of_two(
+// POWER-NOT: i128
+// POWER: arith.remui
+// POWER-NOT: i128
+// POWER: {{^  [}]$}}
+// WIDE-LABEL: func.func @wide(
+// WIDE-NOT: i128
+// WIDE: arith.remui
+// WIDE-NOT: i128
+// WIDE: {{^  [}]$}}
+
+fn generator(n : i32) -> u32 {
+  let mut s : u32 = 42u32;
+  let mut sum : u32 = 0u32;
+  for _i in 0..n {
+    s = (s * 3877u32 + 29573u32) % 139968u32;
+    sum = sum + s;
+  }
+  return sum;
+}
+
+fn bounded_start(seed : u32, n : i32) -> u32 {
+  let mut s = seed % 139968u32;
+  let mut sum : u32 = 0u32;
+  for _i in 0..n {
+    s = (s * 3877u32 + 29573u32) % 139968u32;
+    sum = sum + s;
+  }
+  return sum;
+}
+
+fn times_only(n : i32) -> u32 {
+  let mut s : u32 = 42u32;
+  let mut sum : u32 = 0u32;
+  for _i in 0..n {
+    s = (s * 75u32) % 65537u32;
+    sum = sum + s;
+  }
+  return sum;
+}
+
+fn unknown_start(seed : u32, n : i32) -> u32 {
+  let mut s = seed;
+  let mut sum : u32 = 0u32;
+  for _i in 0..n {
+    s = (s * 3877u32 + 29573u32) % 139968u32;
+    sum = sum + s;
+  }
+  return sum;
+}
+
+fn can_wrap(n : i32) -> u32 {
+  let mut s : u32 = 42u32;
+  let mut sum : u32 = 0u32;
+  for _i in 0..n {
+    s = (s * 40000u32 + 1u32) % 139968u32;
+    sum = sum + s;
+  }
+  return sum;
+}
+
+fn not_used_again(n : i32) -> u32 {
+  let mut s : u32 = 42u32;
+  let mut sum : u32 = 0u32;
+  for _i in 0..n {
+    sum = sum + (s * 3877u32 + 29573u32) % 139968u32;
+    s = (s + 1u32) % 1024u32;
+  }
+  return sum;
+}
+
+fn power_of_two(n : i32) -> u32 {
+  let mut s : u32 = 42u32;
+  let mut sum : u32 = 0u32;
+  for _i in 0..n {
+    s = (s * 3877u32 + 29573u32) % 131072u32;
+    sum = sum + s;
+  }
+  return sum;
+}
+
+fn wide(n : i32) -> u64 {
+  let mut s : u64 = 42u64;
+  let mut sum : u64 = 0u64;
+  for _i in 0..n {
+    s = (s * 3877u64 + 29573u64) % 139968u64;
+    sum = sum + s;
+  }
+  return sum;
+}
+
+fn main() -> i32 {
+  println!("{} {} {} {} {} {} {} {}", generator(1000), bounded_start(4000000000u32, 1000), times_only(1000),
+    unknown_start(4000000000u32, 1000), can_wrap(1000), not_used_again(1000), power_of_two(1000), wide(1000));
+  return 0;
+}

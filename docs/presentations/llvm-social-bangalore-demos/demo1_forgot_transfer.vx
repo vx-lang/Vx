@@ -1,0 +1,25 @@
+// Demo 1B: Forget the transfer back from HBM to CPU_DRAM.
+//
+// Run:
+//   ./target/debug/vxc docs/presentations/llvm-social-bangalore-demos/demo1_forgot_transfer.vx --host default --machine fleet/h100-sxm.vx
+//
+// Expected compile-time error:
+//   Error[E6003]: 'c' lives in HBM but CPU sees only [CPU_DRAM, ...];
+//   insert an explicit transfer to CPU_DRAM
+
+fn main() -> i32 {
+  let a = Tensor<f32, [4, 4]>::fill(2.0);
+  let b = Tensor<f32, [4, 4]>::fill(3.0);
+  let mut c = Tensor<f32, [4, 4], Memory::HBM>::new();
+
+  let a_gpu = transfer(a, Memory::HBM);
+  let b_gpu = transfer(b, Memory::HBM);
+
+  spawn on(Topology::Device) {
+    c = a_gpu @ b_gpu;
+  }
+
+  // Bug: 'c' is still in device HBM, not host DRAM.
+  println!("c[0][0] = {}", c[0][0]);
+  return 0;
+}

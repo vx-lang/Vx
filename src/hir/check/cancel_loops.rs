@@ -139,7 +139,11 @@ fn takes_cancelled(p: &Pattern) -> bool {
         _ => false,
     };
     match p {
-        Pattern::EnumVariant(_, variant, Some(payload)) if variant.as_ref() == "Err" => {
+        Pattern::EnumVariant {
+            variant_name: variant,
+            payload: Some(payload),
+            ..
+        } if variant.as_ref() == "Err" => {
             matches!(payload.as_slice(), [one] if ignored(one))
         }
         other => ignored(other),

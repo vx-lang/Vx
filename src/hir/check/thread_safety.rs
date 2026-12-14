@@ -157,6 +157,15 @@ impl<'a> TypeChecker<'a> {
                 "'{ty}' is never `Sync`: code can write its value through a shared reference"
             ));
         }
+        // Two tasks that share a closure can call it at the same time (S4).
+        if which == ThreadTrait::Sync {
+            if let Some(capture) = self.capture_that_a_closure_call_can_write(name) {
+                return Some(format!(
+                    "a call of the closure can write `{capture}`, a value that it captures, so \
+                     two tasks cannot call it at the same time"
+                ));
+            }
+        }
         for (field, held) in self.held_types(name, args) {
             if let Some(inner) = self.thread_trait_fails(&held, which, visiting) {
                 return Some(format!("{field} of '{ty}' has type '{held}', and {inner}"));

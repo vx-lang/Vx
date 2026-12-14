@@ -1,0 +1,16 @@
+// `r5` is a shared reborrow `&*m4` of `x2`. The program gives `m4` a new reference and then
+// reads through `r5`. The fuzzer found it (seed 3, program 467).
+//
+// RUST: accepts
+// VX: E4009
+// DIFFERS: bug #5191: Vx says that `&*m4` borrows `m4` itself, so it refuses a new value for
+//   `m4`. A new value for `m4` does not change `x2`, so Rust accepts it.
+fn main() -> i32 {
+  let mut x1 = 7i64;
+  let mut x2 = 1i64;
+  let mut m4 = &mut x2;
+  let mut r5 = &*m4;
+  m4 = &mut x1;
+  println!("{}", *r5);
+  return 0;
+}

@@ -1,0 +1,49 @@
+// A `writes_only()` function may call a method whose body the compiler has shown writes only
+// its own variables, even when the method says nothing about itself. It may also call a method
+// that declares `writes_only()` and keeps it by calling such a function.
+// RUN: vxc %s --emit-mlir 2>&1 | FileCheck %s --check-prefix=CHECK --implicit-check-not=Error
+// RUN: vxc %s -j 2 --emit-mlir 2>&1 | FileCheck %s --check-prefix=CHECK --implicit-check-not=Error
+// CHECK: call @{{.*}}is_finite
+// CHECK: call @{{.*}}broken
+
+struct Counter {
+  value: i32
+}
+
+fn calls_uncontracted_method(value: Counter) -> bool
+ensures writes_only()
+{
+  return value.is_finite();
+}
+
+fn calls_broken_method(value: Counter) -> i32
+ensures writes_only()
+{
+  return value.broken();
+}
+
+impl Counter {
+  pub fn is_finite(self: Counter) -> bool {
+    return self.value != 0;
+  }
+
+  pub fn broken(self: Counter) -> i32
+  ensures writes_only()
+  {
+    return uncontracted(self.value);
+  }
+}
+
+fn uncontracted(value: i32) -> i32 {
+  return value;
+}
+
+fn main() -> i32 {
+  print(calls_uncontracted_method(Counter {
+    value: 7
+  }));
+  print(calls_broken_method(Counter {
+    value: 7
+  }));
+  return 0;
+}

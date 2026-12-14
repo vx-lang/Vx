@@ -15,7 +15,10 @@ use crate::parser::MacroExpander;
 use crate::syntax_printer::AstPrinter;
 use clap::{Parser, ValueEnum};
 use codegen::MeliorGenerator;
+use melior::ir::attribute::StringAttribute;
 use melior::ir::operation::OperationLike;
+use melior::ir::operation::OperationMutLike;
+use melior::ir::BlockLike;
 use std::path::{Path, PathBuf};
 
 use crate::config::Schedule;
@@ -255,6 +258,18 @@ pub struct DriverOptions {
     #[arg(long = "sanitize", value_name = "SANITIZER", value_parser = ["thread"])]
     pub sanitize: Option<String>,
 
+    /// `--profile-generate`: build the program with counters for profile-guided optimization.
+    /// The program writes them to `default_<n>.profraw` when it ends. `LLVM_PROFILE_FILE` gives
+    /// another name, and `llvm-profdata merge` makes the file for `--profile-use`.
+    #[arg(long = "profile-generate", conflicts_with = "profile_use")]
+    pub profile_generate: bool,
+
+    /// `--profile-use=FILE`: optimize with the counts in FILE, a `.profdata` file that
+    /// `llvm-profdata merge` made. When the code changed after the profile was made, vxc warns,
+    /// and the functions that changed get no counts.
+    #[arg(long = "profile-use", value_name = "FILE")]
+    pub profile_use: Option<PathBuf>,
+
     /// `-fauto-schedule-levels`: an `across` loop on an arch that cannot launch its levels runs
     /// as a plain `for` that carries its level as metadata for MLIR and LLVM. The default,
     /// `-fno-auto-schedule-levels`, makes such a loop an error.
@@ -292,6 +307,47 @@ pub struct DriverOptions {
     pub program_args: Vec<std::ffi::OsString>,
 }
 
+/// What a host declares, reduced from its `TopologyDescriptor`: the arch, the
+/// CPU and the extensions, in the shape `TargetSpec::from_declared` consumes.
+#[derive(Debug, PartialEq, Eq)]
+struct HostDecl {
+    arch: String,
+    isa: Option<String>,
+    features: Vec<String>,
+    /// The host is the one `--host default` synthesises: the machine that runs vxc.
+    native: bool,
+}
+
+/// The feature flags of `spec` as MLIR text, in their declared order: `["+a", "-b"]`.
+fn feature_text(spec: &crate::arch::TargetSpec) -> Option<String> {
+    let flags = spec.features.as_ref()?.split(',').map(|f| format!("{f:?}"));
+    Some(format!("[{}]", flags.collect::<Vec<_>>().join(", ")))
+}
+
+/// Set the target attributes that dialect lowering reads. `native` is `--host default`.
+fn set_lowering_target<'c>(
+    context: &'c melior::Context,
+    module: &mut melior::ir::Module<'c>,
+    spec: &crate::arch::TargetSpec,
+    native: bool,
+) {
+    let cpu = native.then_some("native").or(spec.cpu.as_deref());
+    let mut op = module.as_operation_mut();
+    for (name, value) in [
+        ("llvm.target_triple", Some(spec.triple)),
+        ("llvm.data_layout", Some(spec.data_layout)),
+        ("vx.cpu", cpu),
+    ] {
+        if let Some(value) = value {
+            op.set_attribute(name, StringAttribute::new(context, value).into());
+        }
+    }
+    if let Some(flags) = feature_text(spec) {
+        let flags = melior::ir::Attribute::parse(context, &flags).expect("feature flags parse");
+        op.set_attribute("vx.cpu_features", flags);
+    }
+}
+
 impl DriverOptions {
     /// Whether `-f<name>` is on: the last of it and `-fno-<name>`.
     fn feature(&self, name: &str) -> bool {
@@ -321,6 +377,16 @@ impl DriverOptions {
     pub fn thread_sanitizer(&self) -> bool {
         self.sanitize.as_deref() == Some("thread")
     }
+
+    /// The profile of `--profile-generate` or `--profile-use`.
+    pub fn profile(&self) -> Option<crate::jit::Profile> {
+        match &self.profile_use {
+            Some(file) => Some(crate::jit::Profile::Use(file.clone())),
+            None => self
+                .profile_generate
+                .then_some(crate::jit::Profile::Generate),
+        }
+    }
 }
 
 /// `name=dir` for `--package`.
@@ -336,8 +402,10 @@ fn parse_package(arg: &str) -> Result<(String, PathBuf), String> {
     if !is_name {
         return Err(format!("`{name}` is not a package name"));
     }
-    if name == "std" {
-        return Err("`std` is the standard library and cannot be a package".to_string());
+    if name == "std" || name == "core" {
+        return Err(format!(
+            "`{name}` is part of the standard library and cannot be a package"
+        ));
     }
     if !Path::new(dir).is_dir() {
         return Err(format!("`{dir}` is not a directory"));
@@ -394,6 +462,37 @@ impl CompilerDriver {
         Self { options }
     }
 
+    /// A profile needs an action that makes native code, and `--profile-use` needs its file.
+    fn check_profile(&self) -> Result<(), String> {
+        let Some(profile) = self.options.profile() else {
+            return Ok(());
+        };
+        let flag = match &profile {
+            crate::jit::Profile::Generate => "--profile-generate",
+            crate::jit::Profile::Use(_) => "--profile-use",
+        };
+        if !matches!(
+            self.options.action,
+            Action::RunJit | Action::EmitObj | Action::EmitExe
+        ) {
+            return Err(format!(
+                "{flag} works only when vxc makes native code: with run-jit, emit-obj (-c) or \
+                 emit-exe"
+            ));
+        }
+        if let crate::jit::Profile::Use(file) = &profile {
+            if !file.is_file() {
+                return Err(format!(
+                    "the profile '{}' does not exist. A program that --profile-generate built \
+                     writes default_*.profraw files when it runs. `{}` makes the profile of them.",
+                    file.display(),
+                    crate::jit::merge_command(file)
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn execute(&self) -> Result<(), String> {
         if self.options.inputs.is_empty() {
             return Err("No input files provided".to_string());
@@ -405,6 +504,7 @@ impl CompilerDriver {
                     .to_string(),
             );
         }
+        self.check_profile()?;
         // run-jit builds and runs in one step. It never writes `-o`. Saying nothing
         // made readers think `vxc prog.vx -o out` produced an executable.
         if self.options.action == Action::RunJit {
@@ -647,7 +747,7 @@ impl CompilerDriver {
             Self::widen_heap_growth();
         }
 
-        let compile = || -> Result<Option<(String, Option<String>)>, String> {
+        let compile = || -> Result<Option<(String, Option<HostDecl>)>, String> {
             let (mut programs, interfaces) = self.load_modules(filename, sched)?;
             crate::hir::check::audit::mark_refused_packages(
                 &mut programs,
@@ -661,7 +761,7 @@ impl CompilerDriver {
                 );
                 return Ok(None);
             }
-            let host_arch = Self::host_arch_of(programs.iter());
+            let host_decl = Self::host_decl_of(programs.iter());
             // Only the file the user named reports its diagnostics, matching what the
             // sequential driver keeps from its own import pass.
             let reported =
@@ -692,22 +792,20 @@ impl CompilerDriver {
                 );
                 return Ok(None);
             };
-            Ok(Some((text, host_arch)))
+            Ok(Some((text, host_decl)))
         };
         let compiled = if jobs == 1 {
             compile()
         } else {
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(jobs)
-                .build()
+            let pool = crate::config::compiler_thread_pool(jobs)
                 .map_err(|e| format!("could not start {jobs} compiler threads: {e}"))?;
             pool.install(compile)
         };
-        let Some((text, host_arch)) = compiled? else {
+        let Some((text, host_decl)) = compiled? else {
             return Ok(None);
         };
         eprintln!("[parallel-frontend] emitted module with -j {jobs}");
-        self.emit_from_mlir_text(&text, host_arch, filename, main_file, mlir_args)
+        self.emit_from_mlir_text(&text, host_decl.as_ref(), filename, main_file, mlir_args)
     }
 
     /// Under `VX_PIPELINE_PHASES`, the per-phase wall clock of this compile, one line per phase
@@ -775,12 +873,11 @@ impl CompilerDriver {
         // message.
         let mut programs = crate::intern_mode::timed("parse", || loader.load_all(&roots, sched))
             .map_err(|e| format!("Frontend failed to load '{}': {}", filename, e))?;
-        let mut auto: Vec<(crate::symbol::Symbol, Vec<u8>)> =
-            std::mem::take(&mut loader.loaded_interfaces)
-                .into_iter()
-                .collect();
+        let mut auto: Vec<_> = std::mem::take(&mut loader.loaded_interfaces)
+            .into_iter()
+            .collect();
         auto.sort_by(|a, b| a.0.cmp(&b.0));
-        let auto_interfaces: Vec<Vec<u8>> = auto.into_iter().map(|(_, b)| b).collect();
+        let auto_interfaces: Vec<Vec<u8>> = auto.into_iter().map(|(_, i)| i.bytes).collect();
         if self.options.host.as_deref() == Some("default") {
             programs.push(Self::native_host_program());
         }
@@ -806,13 +903,16 @@ impl CompilerDriver {
         }
 
         if self.options.action == Action::RunJit {
+            // An MLIR input names no host, so this path runs on the machine vxc is on.
             let out = crate::jit::execute_mlir_streams(
                 &mlir_src,
                 self.options.program_args.clone(),
                 self.options.opt_level,
                 self.options.disable_llvm_optimizations,
                 self.options.thread_sanitizer(),
+                self.options.profile().as_ref(),
                 std::process::Stdio::inherit(),
+                None,
             )
             .map_err(|e| e.to_string())?;
             print_program_output(&out);
@@ -825,6 +925,8 @@ impl CompilerDriver {
                 &self.program_path(main_file),
                 self.options.opt_level,
                 self.options.disable_llvm_optimizations,
+                self.options.profile().as_ref(),
+                None,
             );
         }
 
@@ -844,15 +946,20 @@ impl CompilerDriver {
         // per-compilation by `GlobalAstEnv`, so there is no process-global state to reset --
         // declarations cannot leak between compilations by construction.
         let (mut program_arr, auto_interfaces) = self.load_and_expand(filename)?;
+        let interface_files: Vec<_> = (auto_interfaces.iter())
+            .map(|(module, i)| (module.clone(), i.path.clone()))
+            .collect();
         crate::hir::check::audit::mark_refused_packages(
             &mut program_arr,
             &self.options.no_trusted_code,
             &self.options.packages,
         )?;
-        let refused: Vec<_> = program_arr
-            .iter()
-            .flat_map(crate::hir::check::audit::refused_trusted_code)
-            .collect();
+        let mut refused = crate::hir::check::audit::refused_trusted_code(&program_arr);
+        refused.extend(crate::hir::check::audit::refused_interfaces(
+            &interface_files,
+            &self.options.no_trusted_code,
+            &self.options.packages,
+        ));
         if !refused.is_empty() {
             for d in &refused {
                 eprintln!("{d}");
@@ -870,11 +977,13 @@ impl CompilerDriver {
 
         // Interfaces to merge into the registry: `.vxlib` imports auto-loaded above, plus an explicit
         // `--link-interface`. Both the frontend session and the flat codegen consume this set (#219).
-        let interfaces = self.all_interface_bytes(auto_interfaces)?;
+        let interfaces =
+            self.all_interface_bytes(auto_interfaces.into_iter().map(|(_, i)| i.bytes).collect())?;
 
         let (mut main_ast, mut other_asts) =
             self.prepare_semantic_analysis(&mut program_arr, filename)?;
-        self.run_semantic_analysis(&mut main_ast, &mut other_asts, filename, &interfaces)?;
+        let spawn_pure =
+            self.run_semantic_analysis(&mut main_ast, &mut other_asts, filename, &interfaces)?;
 
         // A library is type-checked before it is saved: a number literal takes its type from
         // the checker, and a library with a type error is refused rather than written.
@@ -891,6 +1000,10 @@ impl CompilerDriver {
             return Ok(());
         }
         if self.options.action == Action::Audit {
+            let linked = self.options.link_interface.iter().cloned();
+            for file in interface_files.into_iter().map(|(_, f)| f).chain(linked) {
+                println!("{}", crate::hir::check::audit::not_audited(&file));
+            }
             return Ok(());
         }
 
@@ -901,6 +1014,7 @@ impl CompilerDriver {
             main_file,
             mlir_args,
             &interfaces,
+            &spawn_pure,
         )
     }
 
@@ -917,13 +1031,19 @@ impl CompilerDriver {
         loader
     }
 
-    /// Load + macro-expand the entry module and its imports. Returns the parsed modules plus the
-    /// serialized interface bytes of any import that resolved to a precompiled `.vxlib` (#219) — those
-    /// modules are never parsed; their interfaces are merged into the registry instead.
+    /// Load + macro-expand the entry module and its imports. Returns the parsed modules plus each
+    /// import that resolved to a precompiled `.vxlib`, with its module name. The loader never
+    /// parses those modules. The driver merges their interfaces into the registry.
     fn load_and_expand(
         &self,
         filename: &str,
-    ) -> Result<(Vec<crate::syntax::Program>, Vec<Vec<u8>>), String> {
+    ) -> Result<
+        (
+            Vec<crate::syntax::Program>,
+            crate::module_loader::InterfaceFiles,
+        ),
+        String,
+    > {
         let mut loader = self.module_loader();
         // The machine model loads first, so its declarations are in the unit before the program's
         // own module. It is a peer module, not an import: the program never names it, which is the
@@ -957,12 +1077,10 @@ impl CompilerDriver {
         // Sorted by module name: `merge_from` is order-independent since #291, but a deterministic
         // merge order additionally keeps diagnostics and artifacts byte-stable across runs (the
         // `HashMap` iteration order here used to decide name collisions by coin flip).
-        let mut auto: Vec<(crate::symbol::Symbol, Vec<u8>)> =
-            std::mem::take(&mut loader.loaded_interfaces)
-                .into_iter()
-                .collect();
-        auto.sort_by(|a, b| a.0.cmp(&b.0));
-        let auto_interfaces: Vec<Vec<u8>> = auto.into_iter().map(|(_, b)| b).collect();
+        let mut auto_interfaces: Vec<_> = std::mem::take(&mut loader.loaded_interfaces)
+            .into_iter()
+            .collect();
+        auto_interfaces.sort_by(|a, b| a.0.cmp(&b.0));
         let mut program_arr = loader
             .into_programs()
             .map_err(|e| format!("Frontend failed to parse '{}': {}", filename, e))?;
@@ -1032,6 +1150,7 @@ impl CompilerDriver {
             transfer_impls: Vec::new(),
             macro_call_sites: Vec::new(),
             macro_homes: Vec::new(),
+            macro_written_at: Vec::new(),
             no_trusted_code: None,
             topologies: vec![crate::arch::TopologyDecl {
                 name: crate::symbol::Symbol::from("Host"),
@@ -1045,6 +1164,8 @@ impl CompilerDriver {
                     levels: None,
                     offload: false,
                     count: None,
+                    isa: None,
+                    features: None,
                 },
                 place: Default::default(),
             }],
@@ -1156,15 +1277,9 @@ impl CompilerDriver {
         let Some(path) = &self.options.link_interface else {
             return Ok(None);
         };
-        let buf = std::fs::read(path).map_err(|e| {
-            format!(
-                "Failed to read --link-interface '{}': {}",
-                path.display(),
-                e
-            )
-        })?;
-        let meta = crate::metadata::VxMetadata::load_from_buffer(&buf);
-        Ok(Some(meta.interface_data.to_vec()))
+        crate::metadata::read_interface_file(path)
+            .map(Some)
+            .map_err(|e| format!("--link-interface: {e}"))
     }
 
     fn prepare_semantic_analysis(
@@ -1242,6 +1357,7 @@ impl CompilerDriver {
             transfer_impls: Vec::new(),
             macro_call_sites: Vec::new(),
             macro_homes: Vec::new(),
+            macro_written_at: Vec::new(),
             no_trusted_code: None,
         })
     }
@@ -1252,7 +1368,10 @@ impl CompilerDriver {
         other_asts: &mut std::collections::HashMap<crate::symbol::Symbol, crate::syntax::Program>,
         filename: &str,
         interfaces: &[Vec<u8>],
-    ) -> Result<(), String> {
+    ) -> Result<
+        std::collections::HashMap<crate::symbol::Symbol, Option<crate::symbol::Symbol>>,
+        String,
+    > {
         // Imported calls whose module resolved to a `.vxlib` (auto-loaded or `--link-interface`) are
         // never parsed; the session carries the merged interface registry so those calls resolve
         // against it. With no interfaces, an empty registry — the AST env resolves everything (#219).
@@ -1289,6 +1408,12 @@ impl CompilerDriver {
         // and quietly became a run-time check.
         env.annotate_comptime_bodies(std::slice::from_ref(ast));
 
+        // The functions that write only their own frame, read from the source bodies before any
+        // body was checked. Every later environment must use this set instead of walking the
+        // checked bodies again: a check rewrites a call such as `(0.0 - x).exp()` to its
+        // instance name, and a walk of the rewritten body can reach a different answer.
+        let spawn_pure = env.spawn_pure.clone();
+
         let mut worker = LocalWorkerState::new(global_session.clone());
         let mut checker = TypeChecker::new(&env, &mut worker);
         checker.seam.verify = self.options.verify_seams;
@@ -1301,15 +1426,16 @@ impl CompilerDriver {
         // The trusted code of each module, read before the check moves the body of each closure
         // into a function of its own. `--no-trusted-code` reads the modules at this point too.
         let trusted_code: Vec<_> = match self.options.action {
-            Action::Audit => std::iter::once(&*ast)
-                .chain(other_asts.values())
-                .flat_map(|p| {
-                    let library = crate::hir::check::audit::is_library(p);
-                    crate::hir::check::audit::trusted_code(p)
-                        .into_iter()
-                        .map(move |(kind, item)| (library, kind, item))
-                })
-                .collect(),
+            Action::Audit => {
+                use crate::hir::check::audit;
+                let programs = || std::iter::once(&*ast).chain(other_asts.values());
+                let modules = audit::modules(programs());
+                // Code is the library's when a module of the library wrote it.
+                programs()
+                    .flat_map(|p| audit::trusted_code(p, &modules))
+                    .map(|(kind, item, writer)| (audit::is_library(writer), kind, item))
+                    .collect()
+            }
             _ => Vec::new(),
         };
 
@@ -1544,8 +1670,10 @@ impl CompilerDriver {
         if let Some(mut trusted) = checker.trusted.take() {
             use crate::hir::check::audit;
             let mut library = std::collections::BTreeMap::new();
-            for p in std::iter::once(&*ast).chain(other_asts.values()) {
-                trusted.extend(audit::trusted_declarations(p));
+            let programs = || std::iter::once(&*ast).chain(other_asts.values());
+            let modules = audit::modules(programs());
+            for p in programs() {
+                trusted.extend(audit::trusted_declarations(p, &modules));
             }
             for (in_library, kind, item) in trusted_code {
                 if in_library && !self.options.audit_library {
@@ -1580,7 +1708,7 @@ impl CompilerDriver {
         ast.functions = new_functions;
         ast.structs.extend(checker.mono.generated_structs);
 
-        Ok(())
+        Ok(spawn_pure)
     }
 
     /// The architecture the module's code is for, taken from the host's declaration.
@@ -1596,9 +1724,61 @@ impl CompilerDriver {
     /// One caller walks a `HashMap` and the other a `Vec`, and reading the first match out of
     /// either used to stamp a different target triple on the same program from one run to the
     /// next, and a different one again under `-j`.
-    fn host_arch_of<'a>(
+    /// The target the lowering, run and object paths build for: what a `--host` file declares.
+    ///
+    /// `host_decl` can also name a topology the *program* declares -- `host_decl_of`
+    /// prefers a declared host over the synthesised native one, and a program that
+    /// declares a `spirv64` device answers it. That derivation exists for the triple
+    /// `emit-llvm` stamps, not for machine code: without a `--host` file naming
+    /// one, there is no declaration to build for, so run and object build for the
+    /// machine vxc runs on, as they always have. `--host default` is not a declaration
+    /// either: the native path in jit.rs keeps today's behavior for it.
+    fn declared_build_target(
+        &self,
+        host_decl: Option<&HostDecl>,
+    ) -> Result<Option<crate::arch::TargetSpec>, String> {
+        let named = self.options.host.as_deref().is_some_and(|h| h != "default");
+        match self.options.action {
+            Action::EmitLlvm => (),
+            Action::RunJit | Action::EmitObj | Action::EmitExe if named => (),
+            _ => return Ok(None),
+        }
+        let Some(d) = host_decl else {
+            return Ok(None);
+        };
+        let spec = crate::arch::TargetSpec::from_declared(&d.arch, d.isa.as_deref(), &d.features)?;
+        let backend = crate::arch::llvm_backend_for_arch(&d.arch)
+            .expect("an arch that has a triple has an LLVM backend");
+        if !env!("VX_LLVM_TARGETS_BUILT")
+            .split_whitespace()
+            .any(|t| t == backend)
+        {
+            return Err(format!(
+                "the LLVM that vxc uses has no {backend} backend, so vxc cannot build for \
+                 architecture '{}', declared by the host model. Build LLVM again with \
+                 scripts/provision/build_llvm.sh.",
+                d.arch
+            ));
+        }
+        Ok(Some(spec))
+    }
+
+    /// The architecture the module's code is for, taken from the host's declaration.
+    ///
+    /// Identified by what it *is* rather than by which file it came from: the host is the
+    /// topology whose memory is host memory. That holds for a `--host` file and for the
+    /// `--host default` declaration synthesised from the compiling machine, so there is
+    /// one rule and no special case.
+    ///
+    /// More than one module can declare such a topology -- `--machine fleet/h100.vx --host
+    /// default` gives two -- so the candidates are put in a defined order before one is picked,
+    /// and the order is a property of the modules rather than of how the caller collected them.
+    /// One caller walks a `HashMap` and the other a `Vec`, and reading the first match out of
+    /// either used to stamp a different target triple on the same program from one run to the
+    /// next, and a different one again under `-j`.
+    fn host_decl_of<'a>(
         programs: impl Iterator<Item = &'a crate::syntax::Program>,
-    ) -> Option<String> {
+    ) -> Option<HostDecl> {
         let mut hosts: Vec<(&str, &crate::arch::TopologyDecl)> = programs
             .flat_map(|p| {
                 let module = p.module_path.as_ref();
@@ -1615,10 +1795,20 @@ impl CompilerDriver {
         // says only "this machine", which is the answer when nothing else was stated. Among
         // declared hosts the module name decides, so the answer never depends on iteration order.
         hosts.sort_by_key(|(module, _)| (*module == NATIVE_HOST_MODULE, *module));
-        hosts
-            .first()
-            .and_then(|(_, t)| t.descriptor.arch.as_ref())
-            .map(|a| a.to_string())
+        hosts.first().and_then(|(module, t)| {
+            t.descriptor.arch.as_ref().map(|a| HostDecl {
+                native: *module == NATIVE_HOST_MODULE,
+                arch: a.to_string(),
+                isa: t.descriptor.isa.as_ref().map(|s| s.to_string()),
+                features: t
+                    .descriptor
+                    .features
+                    .iter()
+                    .flatten()
+                    .map(|s| s.to_string())
+                    .collect(),
+            })
+        })
     }
 
     /// An MLIR context with every dialect, every pass and the Vx dialect registered, and a
@@ -1680,7 +1870,7 @@ impl CompilerDriver {
     fn emit_from_mlir_text(
         &self,
         text: &str,
-        host_arch: Option<String>,
+        host_decl: Option<&HostDecl>,
         filename: &str,
         main_file: &std::path::Path,
         mlir_args: &[String],
@@ -1708,20 +1898,28 @@ impl CompilerDriver {
             );
             return Ok(None);
         };
-        self.lower_and_emit(&context, module, host_arch, filename, main_file, mlir_args)
+        self.lower_and_emit(&context, module, filename, main_file, mlir_args, host_decl)
             .map(Some)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_codegen(
         &self,
-        monomorphized_ast: crate::syntax::Program,
-        module_syntaxes: std::collections::HashMap<crate::symbol::Symbol, crate::syntax::Program>,
+        mut monomorphized_ast: crate::syntax::Program,
+        mut module_syntaxes: std::collections::HashMap<
+            crate::symbol::Symbol,
+            crate::syntax::Program,
+        >,
         filename: &str,
         main_file: &std::path::Path,
         mlir_args: &[String],
         interfaces: &[Vec<u8>],
+        spawn_pure: &std::collections::HashMap<
+            crate::symbol::Symbol,
+            Option<crate::symbol::Symbol>,
+        >,
     ) -> Result<(), String> {
-        let host_arch = Self::host_arch_of(
+        let host_decl = Self::host_decl_of(
             module_syntaxes
                 .values()
                 .chain(std::iter::once(&monomorphized_ast)),
@@ -1742,6 +1940,7 @@ impl CompilerDriver {
                 interfaces,
                 matches!(self.options.action, Action::EmitPtx | Action::EmitMsl),
                 self.options.auto_schedule_levels(),
+                spawn_pure,
             )?
         };
 
@@ -1787,6 +1986,12 @@ impl CompilerDriver {
                 if !self.options.legacy_codegen {
                     eprintln!("[flat-codegen] program outside the flat subset; using the AST path");
                 }
+                Self::check_again(
+                    &mut monomorphized_ast,
+                    &mut module_syntaxes,
+                    spawn_pure,
+                    self.options.auto_schedule_levels(),
+                );
                 let mut codegen =
                     MeliorGenerator::new(&context, monomorphized_ast.module_path.to_string());
                 codegen.emit_seam_certs = self.options.emit_seam_certs;
@@ -1799,7 +2004,14 @@ impl CompilerDriver {
             }
         };
 
-        self.lower_and_emit(&context, module, host_arch, filename, main_file, mlir_args)
+        self.lower_and_emit(
+            &context,
+            module,
+            filename,
+            main_file,
+            mlir_args,
+            host_decl.as_ref(),
+        )
     }
 
     /// The backend from an MLIR module to the action's output: verification, the pass pipeline,
@@ -1808,10 +2020,10 @@ impl CompilerDriver {
         &self,
         context: &'c melior::Context,
         mut module: melior::ir::Module<'c>,
-        host_arch: Option<String>,
         filename: &str,
         main_file: &std::path::Path,
         mlir_args: &[String],
+        host_decl: Option<&HostDecl>,
     ) -> Result<(), String> {
         let verified = crate::intern_mode::timed("mlir_verify", || module.as_operation().verify());
         if !verified {
@@ -1828,6 +2040,16 @@ impl CompilerDriver {
                 | Action::EmitPtx
                 | Action::EmitMsl
         );
+        // The target of the module is what the host model answers: the `--host`
+        // file, or a host the program itself declares. An arch no target has
+        // (`applegpu`, `spirv64`) is refused rather than defaulted to the
+        // native one, with the same message every action that builds for a
+        // declared host gives.
+        let target = self.declared_build_target(host_decl)?;
+        if let Some(spec) = &target {
+            let native = host_decl.is_some_and(|d| d.native);
+            set_lowering_target(context, &mut module, spec, native);
+        }
         let pipeline_str = get_optimization_pipeline(
             self.options.opt_level,
             llvm_lower,
@@ -1898,43 +2120,47 @@ impl CompilerDriver {
                 // tagged the whole module with whatever it was given -- `--target nvptx64`
                 // stamped `nvptx64-nvidia-cuda` onto a module containing `main`, which NVPTX
                 // has no notion of.
-                if self.options.action == Action::EmitLlvm {
-                    if let Some(arch) = host_arch.as_deref() {
-                        let Some((triple, datalayout, _, _)) = crate::arch::base_for_arch(arch)
-                        else {
-                            // An architecture with no LLVM target is refused rather than
-                            // defaulted to the native one. `applegpu` is the live example:
-                            // real hardware, no backend, reached through a vendor library --
-                            // so there is no honest triple, and inventing one would produce a
-                            // module that links and is wrong about the machine it names.
-                            return Err(format!(
-                                "no LLVM target for architecture '{arch}', declared by the host \
-                                 model. Vx emits no code for it -- if the machine is reached \
-                                 through a plugin rather than compiled for, it has no triple."
-                            ));
-                        };
-                        use melior::ir::operation::OperationMutLike;
-                        module.as_operation_mut().set_attribute(
-                            "llvm.target_triple",
-                            melior::ir::attribute::StringAttribute::new(context, triple).into(),
-                        );
-                        module.as_operation_mut().set_attribute(
-                            "llvm.data_layout",
-                            melior::ir::attribute::StringAttribute::new(context, datalayout).into(),
-                        );
+                // Write the CPU and features on each `llvm.func`, so `llc` builds for them
+                // without extra flags. An intrinsic that the lowering picked for this CPU
+                // needs them. With `--host default`, the lowering uses the features of this
+                // machine and no function gets them, so `llc` needs `-mcpu=native`.
+                if let Some(spec) = target {
+                    let cpu = spec
+                        .cpu
+                        .as_deref()
+                        .map(|cpu| StringAttribute::new(context, cpu));
+                    // melior cannot build this attribute, so it goes through its text.
+                    let features = feature_text(&spec).map(|flags| {
+                        let attr = format!("#llvm.target_features<{flags}>");
+                        melior::ir::Attribute::parse(context, &attr).expect("feature flags parse")
+                    });
+                    let mut next = module.body().first_operation_mut();
+                    while let Some(mut op) = next {
+                        next = op.next_in_block_mut();
+                        if op.name().as_string_ref().as_str() != Ok("llvm.func") {
+                            continue;
+                        }
+                        if let Some(cpu) = cpu {
+                            op.set_attribute("target_cpu", cpu.into());
+                        }
+                        if let Some(features) = features {
+                            op.set_attribute("target_features", features);
+                        }
                     }
                 }
                 crate::intern_mode::timed("mlir_print", || println!("{}", module.as_operation()));
             }
             Action::RunJit => {
-                let mlir_str = module_text_with_locations(&module)?;
-                let out = crate::jit::execute_mlir_streams(
-                    &mlir_str,
+                let out = crate::jit::execute_mlir_module_streams(
+                    context,
+                    &mut module,
                     self.options.program_args.clone(),
                     self.options.opt_level,
                     self.options.disable_llvm_optimizations,
                     self.options.thread_sanitizer(),
+                    self.options.profile().as_ref(),
                     std::process::Stdio::inherit(),
+                    target.as_ref(),
                 )
                 .map_err(|e| e.to_string())?;
                 print_program_output(&out);
@@ -1981,34 +2207,79 @@ impl CompilerDriver {
                 // each function an exported wrapper `_mlir_<name>`, after the program's symbols
                 // were hidden. The engine's machine code shared stack slots also at `-O0`, as
                 // `llc` does only from `-O1` up, so `llc` runs at `-O2` or higher.
-                let mlir_str = module_text_with_locations(&module)?;
                 let temp_dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-                let obj = crate::jit::compile_mlir_to_object_with_codegen_level(
-                    &mlir_str,
+                let obj = crate::jit::compile_mlir_module_to_object_with_codegen_level(
+                    context,
+                    &mut module,
                     temp_dir.path(),
                     self.options.opt_level,
                     Some(self.options.opt_level.max(2)),
                     self.options.disable_llvm_optimizations,
                     false,
+                    self.options.profile().as_ref(),
                     true,
+                    target.as_ref(),
                 )?;
                 std::fs::copy(&obj, &output_path)
                     .map_err(|e| format!("could not write '{}': {e}", output_path.display()))?;
                 crate::jit::set_macos_minimum_version(output_path.to_str().unwrap())?;
+                if self.options.profile() == Some(crate::jit::Profile::Generate) {
+                    let args = crate::jit::profile_runtime_link_args(&output_path)?;
+                    eprintln!(
+                        "note: '{}' has the counters of --profile-generate. Link the program with \
+                         `clang -fprofile-generate`, or add `{}` to the link.",
+                        output_path.display(),
+                        args.join(" ")
+                    );
+                }
             }
             Action::EmitExe => {
-                let mlir_str = module_text_with_locations(&module)?;
-                crate::jit::build_program(
-                    &mlir_str,
+                crate::jit::build_program_from_module(
+                    context,
+                    &mut module,
                     &self.program_path(main_file),
                     self.options.opt_level,
                     self.options.disable_llvm_optimizations,
+                    self.options.profile().as_ref(),
+                    target.as_ref(),
                 )?;
             }
             _ => {}
         }
 
         Ok(())
+    }
+
+    /// Check every function again before the AST code generator lowers it, as
+    /// `build_flat_module` does for the default one. The first check makes a function of the
+    /// body of each closure, and only this check adds the drops of that function. The
+    /// diagnostics of this check are discarded: the first check reported them.
+    fn check_again(
+        main_ast: &mut crate::syntax::Program,
+        module_syntaxes: &mut std::collections::HashMap<
+            crate::symbol::Symbol,
+            crate::syntax::Program,
+        >,
+        spawn_pure: &std::collections::HashMap<
+            crate::symbol::Symbol,
+            Option<crate::symbol::Symbol>,
+        >,
+        auto_schedule_levels: bool,
+    ) {
+        let mut env_mods: Vec<crate::syntax::Program> = vec![main_ast.clone()];
+        env_mods.extend(module_syntaxes.values().cloned());
+        let mut env = GlobalAstEnv::build(&env_mods);
+        // The same set as the first check: see `build_flat_module`.
+        env.spawn_pure = spawn_pure.clone();
+        let session =
+            std::sync::Arc::new(GlobalSession::new(1).auto_schedule_levels(auto_schedule_levels));
+        for m in std::iter::once(main_ast).chain(module_syntaxes.values_mut()) {
+            let mut scratch = LocalWorkerState::new(session.clone());
+            let mut checker = TypeChecker::new(&env, &mut scratch);
+            for f in &mut m.functions {
+                checker.check_function(f);
+            }
+        }
     }
 
     /// Build the MLIR module, or return `Ok(None)` if a function needs AST fallback.
@@ -2025,6 +2296,10 @@ impl CompilerDriver {
         interfaces: &[Vec<u8>],
         describe_params: bool,
         auto_schedule_levels: bool,
+        spawn_pure: &std::collections::HashMap<
+            crate::symbol::Symbol,
+            Option<crate::symbol::Symbol>,
+        >,
     ) -> Result<Option<melior::ir::Module<'c>>, String> {
         // The main module first (its monomorphs win any name collision), then the imports; resolve
         // names so the registry freeze sees settled struct/enum GIDs.
@@ -2067,7 +2342,13 @@ impl CompilerDriver {
         let local_devices: Vec<(i32, i32)>;
         {
             let env_mods = mods.clone();
-            let env = GlobalAstEnv::build(&env_mods);
+            let mut env = GlobalAstEnv::build(&env_mods);
+            // These bodies were checked before they reached this function, so a call in them may
+            // already be rewritten to its instance name (`f32$exp` for `x.exp()`). Walking them
+            // can then reach a different answer than the source walk did. The decision about
+            // which functions write only their own frame was frozen once, from the source, by
+            // `run_semantic_analysis`; reuse it so this pass and the checker cannot disagree.
+            env.spawn_pure = spawn_pure.clone();
             for m in &mut mods {
                 let mut scratch = LocalWorkerState::new(session.clone());
                 let mut checker = TypeChecker::new(&env, &mut scratch);
@@ -2342,19 +2623,11 @@ impl CompilerDriver {
     }
 }
 
-/// The module as text with its source locations, so that `mlir-translate` can make DWARF.
-fn module_text_with_locations(module: &melior::ir::Module) -> Result<String, String> {
-    use melior::ir::operation::{OperationLike, OperationPrintingFlags};
-    module
-        .as_operation()
-        .to_string_with_flags(OperationPrintingFlags::new().enable_debug_info(true, false))
-        .map_err(|e| format!("could not print the MLIR module: {e}"))
-}
-
-/// Upstream's `convert-linalg-to-loops` and `convert-vector-to-llvm` merge blocks, so they run
-/// only on the functions that have a linalg or a vector op. Shared with src/codegen/mod.rs.
+/// `vx-linalg-to-loops` and `convert-vector-to-llvm` run only on the functions that have a
+/// linalg or a vector op. `convert-vector-to-llvm` merges blocks, and the other functions keep
+/// their blocks. Shared with src/codegen/mod.rs.
 pub(crate) const LINALG_TO_LOOPS: &str =
-    "vx-on-functions-using{dialect=linalg pipeline=convert-linalg-to-loops}";
+    "vx-on-functions-using{dialect=linalg pipeline=vx-linalg-to-loops}";
 pub(crate) const VECTOR_TO_LLVM: &str =
     "vx-on-functions-using{dialect=vector pipeline=convert-vector-to-llvm}";
 
@@ -2376,9 +2649,17 @@ fn get_optimization_pipeline(
         // Before the lowerings, so that they reuse a program's own `malloc` and `free` rather
         // than declare a second one. See the pass.
         passes.push("vx-libc-externs-to-llvm".to_string());
+        // Before `convert-vx-to-standard`, so pattern folding does not truncate a wide
+        // `index_cast` into a constant before the pass checks it.
+        passes.push("vx-check-tensor-allocs".to_string());
         passes.push("convert-vx-to-standard".to_string());
+        // After the heap ops become calls of `malloc` and `free`, and before inlining, while each
+        // `drop` is still a call between `vx_cancel_off` and `vx_cancel_on`. See the pass.
+        passes.push("vx-remove-unseen-drop-scopes".to_string());
         // Before any optimization, so none can remove or move a division before it is checked.
         passes.push("vx-check-integer-division".to_string());
+        // While `a @ b` is still one `linalg` op, and after the kernels got their labels.
+        passes.push("vx-check-tensor-sizes".to_string());
         // Before inlining, while each row of a tensor is still its own view.
         if bounds_checks {
             passes.push("vx-check-tensor-indices".to_string());
@@ -2395,7 +2676,9 @@ fn get_optimization_pipeline(
         // Fusion and tiling run only where no two buffers can alias; see the pass. Only small
         // functions are inlined, so deeply nested calls do not multiply the code.
         // `vx-unroll-loops` unrolls only the loops with a constant trip count.
+        // `vx-inline-recursion` copies a small function into its calls to itself, as GCC does.
         passes.push("vx-inline".to_string());
+        passes.push("vx-inline-recursion".to_string());
         passes.push("canonicalize".to_string());
         passes.push("cse".to_string());
         passes.push(
@@ -2403,6 +2686,9 @@ fn get_optimization_pipeline(
                 .to_string(),
         );
         passes.push("lower-affine".to_string());
+        // A remainder by a constant that a loop feeds back to its own variable, as in a random
+        // number generator, becomes two multiplications in a row in place of three.
+        passes.push("func.func(vx-remainder-by-multiply)".to_string());
         passes.push("canonicalize".to_string());
         passes.push("cse".to_string());
     }
@@ -2419,8 +2705,8 @@ fn get_optimization_pipeline(
         // `vx-to-llvm` expands a lane matmul on the CPU, which converts fp8 tiles to f32.
         passes.push("vx-expand-narrow-floats".to_string());
         passes.push("arith-expand{include-bf16=true}".to_string());
-        // No pass from here on merges blocks, except in a function with a linalg or a vector
-        // op. See `ExpandStridedMetadataPass` in src/dialect/VxLowering.cpp.
+        // No pass from here on merges blocks, except in a function with a vector op. See
+        // `ExpandStridedMetadataPass` in src/dialect/VxLowering.cpp.
         passes.push(LINALG_TO_LOOPS.to_string());
         passes.push("func.func(lower-affine)".to_string());
         passes.push("convert-scf-to-cf".to_string());
@@ -2447,6 +2733,9 @@ fn get_optimization_pipeline(
         // program's `malloc` and `free` the `llvm.func` that finalize-memref-to-llvm reuses.
         // Keep in sync with the pipeline in src/codegen/mod.rs.
         passes.push("symbol-dce".to_string());
+        // Stops the program when a tensor's `malloc` gives null. After the buffer passes, so
+        // only what stays on the heap gets the check.
+        passes.push("vx-check-heap-allocs".to_string());
         passes.push("finalize-memref-to-llvm".to_string());
         passes.push(VECTOR_TO_LLVM.to_string());
         // A math op with no LLVM intrinsic becomes a libm call, declared as a `func.func`, so
@@ -2622,6 +2911,15 @@ mod flat_codegen_tests {
         p
     }
 
+    /// The functions a source program writes only in their own frame. The driver freezes this set
+    /// once in `run_semantic_analysis`; a test that calls `build_flat_module` has only source, so
+    /// it builds the same set the same way.
+    fn spawn_pure_of_source(
+        program: &crate::syntax::Program,
+    ) -> std::collections::HashMap<crate::symbol::Symbol, Option<crate::symbol::Symbol>> {
+        GlobalAstEnv::build(std::slice::from_ref(program)).spawn_pure
+    }
+
     /// `--flat-codegen` produces a module for an in-subset program (scalar arithmetic, a scalar helper
     /// call, an extern call) and declines for one outside it, so the driver falls back to the AST path
     /// — never a wrong result (#201).
@@ -2635,22 +2933,34 @@ mod flat_codegen_tests {
             "fn add(a: i32, b: i32) -> i32 { return a + b; }\n\
              fn main() -> i32 { return add(3, 4) * 5; }",
         );
-        assert!(
-            CompilerDriver::build_flat_module(&context, &prog, &empty, &[], false, false)
-                .expect("no compiler error")
-                .is_some()
-        );
+        assert!(CompilerDriver::build_flat_module(
+            &context,
+            &prog,
+            &empty,
+            &[],
+            false,
+            false,
+            &spawn_pure_of_source(&prog),
+        )
+        .expect("no compiler error")
+        .is_some());
 
         // In subset: a libm extern call (declared `func.func private`, linked by the JIT).
         let ext = parse(
             "extern { safe fn sqrtf(x: f32) -> f32; }\n\
              fn main() -> i32 { print(sqrtf(16.0)); return 0; }",
         );
-        assert!(
-            CompilerDriver::build_flat_module(&context, &ext, &empty, &[], false, false)
-                .expect("no compiler error")
-                .is_some()
-        );
+        assert!(CompilerDriver::build_flat_module(
+            &context,
+            &ext,
+            &empty,
+            &[],
+            false,
+            false,
+            &spawn_pure_of_source(&ext),
+        )
+        .expect("no compiler error")
+        .is_some());
 
         // In subset: structs (including a struct return) now build through the flat path -- the flat
         // build runs a registry-backed type-check to annotate `StructInit` GIDs (#215).
@@ -2659,20 +2969,32 @@ mod flat_codegen_tests {
              fn mk() -> P { return P { x: 1, y: 2 }; }\n\
              fn main() -> i32 { let p = mk(); return p.x + p.y; }",
         );
-        assert!(
-            CompilerDriver::build_flat_module(&context, &strukt, &empty, &[], false, false)
-                .expect("no compiler error")
-                .is_some()
-        );
+        assert!(CompilerDriver::build_flat_module(
+            &context,
+            &strukt,
+            &empty,
+            &[],
+            false,
+            false,
+            &spawn_pure_of_source(&strukt),
+        )
+        .expect("no compiler error")
+        .is_some());
 
         // Outside the subset: a bare call to an *undefined* Vx function has no body to lower -> the
         // whole program declines -> AST fallback (never a wrong result).
         let unknown = parse("fn main() -> i32 { return mystery(1); }");
-        assert!(
-            CompilerDriver::build_flat_module(&context, &unknown, &empty, &[], false, false)
-                .expect("no compiler error")
-                .is_none()
-        );
+        assert!(CompilerDriver::build_flat_module(
+            &context,
+            &unknown,
+            &empty,
+            &[],
+            false,
+            false,
+            &spawn_pure_of_source(&unknown),
+        )
+        .expect("no compiler error")
+        .is_none());
     }
 }
 
@@ -2717,14 +3039,14 @@ mod tests {
         machine.module_path = crate::symbol::Symbol::from("fleet::h100");
         machine.topologies[0].descriptor.arch = Some(crate::symbol::Symbol::from("declared-arch"));
 
-        let forwards = CompilerDriver::host_arch_of([&machine, &native].into_iter());
-        let backwards = CompilerDriver::host_arch_of([&native, &machine].into_iter());
+        let forwards = CompilerDriver::host_decl_of([&machine, &native].into_iter());
+        let backwards = CompilerDriver::host_decl_of([&native, &machine].into_iter());
         assert_eq!(
             forwards, backwards,
             "the order the modules arrived in changed the host architecture"
         );
         assert_eq!(
-            forwards.as_deref(),
+            forwards.as_ref().map(|d| d.arch.as_str()),
             Some("declared-arch"),
             "a declared host lost to the one --host default synthesises"
         );

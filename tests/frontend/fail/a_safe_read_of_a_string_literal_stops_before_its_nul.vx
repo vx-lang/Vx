@@ -29,7 +29,7 @@ fn its_nul() -> i32 {
 }
 
 // A `u16` is 2 bytes, so a cast to `*const u16` would read the bytes two at a time.
-// CHECK-DAG: Error at {{.*}}.vx:[[@LINE+2]]:3: Unsupported cast: cannot cast from `*const i8` to `*const u16`
+// CHECK-DAG: Error[E3011] at {{.*}}.vx:[[@LINE+2]]:19: Unsupported cast: cannot cast from `*const i8` to `*const u16`
 fn wider_elements() -> i32 {
   let _p = "abcd" as *const u16;
   return 0;

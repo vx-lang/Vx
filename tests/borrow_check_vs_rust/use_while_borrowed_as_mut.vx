@@ -1,0 +1,12 @@
+// The program reads a variable while a `&mut` borrow of it is still in use.
+//
+// RUST: E0503
+// VX: E4002
+fn main() -> i32 {
+  let mut x = 1i64;
+  let m = &mut x;
+  let y = x + 1i64;
+  *m = 2i64;
+  println!("{}", y);
+  return 0;
+}

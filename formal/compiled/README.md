@@ -48,6 +48,8 @@ GenMC cannot read IR that loads or stores a whole struct, so the script optimize
 
 ## Results
 
+The time is for both levels, on an Intel Xeon 6975P-C.
+
 | Client | Executions at each level | Time |
 | --- | --- | --- |
 | `mutex_three_tasks.vx` | 33678 | 21 s |
@@ -66,6 +68,9 @@ Each of these changes to a copy of the library made the check fail:
   Without the flag the check passes, because a `Relaxed` read is an `Acquire` read.
 - The drop of the guard adds to `serving` with `Relaxed`: a lost wake.
 - The drop of the guard wakes only when two threads sleep: a lost wake.
+- The drop of the guard changes the turn word of the next ticket, but wakes only the turn word
+  after it: a thread that sleeps forever. With one count of wakes for all words, this passed.
+- `lock` reads `serving` before it adds 1 to `sleepers`: a lost wake.
 - `acquire` takes a permit with `Relaxed`, with `-fweak-relaxed-atomics`: a data race on the value.
   Without the flag the check passes.
 - The drop of a `Permit` gives the permit back with `Relaxed`: a data race on the value.

@@ -1,0 +1,58 @@
+//===- no_trusted_code_refuses_what_a_macro_of_the_package_writes.vx - Vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc --package writer=tests/modules/a_package_with_macros_that_write_trusted_code --no-trusted-code writer %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not vxc -j 4 --package writer=tests/modules/a_package_with_macros_that_write_trusted_code --no-trusted-code writer %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc --package writer=tests/modules/a_package_with_macros_that_write_trusted_code %s 2>&1 | FileCheck %s --check-prefix=ALLOWED
+// RUN: vxc --package writer=tests/modules/a_package_with_macros_that_write_trusted_code --audit %s 2>&1 | FileCheck %s --check-prefix=AUDIT
+//
+// The macros of the package `writer` write trusted code into this file: two `unsafe` blocks, an
+// `unsafe impl`, an `unsafe fn`, an `extern` function and the `requires` of an exported function.
+// `vxc --no-trusted-code writer` refuses each one. Each error and each line of the audit names
+// `macros.vx`, with the line and column in `macros.vx`. This file writes the `unsafe` blocks that
+// it gives to `twice` and `four_times`. So the flag allows them, and the audit lists them at the
+// macro calls in this file.
+import writer::macros;
+
+struct Handle {
+  place : *mut i64,
+}
+
+declare_after!(nothing, Handle);
+
+fn main() -> i32 {
+  let n = 20i64;
+  let p = &n as *const i64;
+  let a = read_raw!(p);
+  let b = add_read!(1i64, p);
+  let c = twice!(unsafe { p[0] });
+  let d = four_times!(unsafe { p[0] });
+  print(a + b + c + d);
+  return 0;
+}
+
+// CHECK: Error[E5003] at {{.*}}a_package_with_macros_that_write_trusted_code/macros.vx:15:5: `--no-trusted-code writer` refuses trusted code in the package `writer`, and this is an `unsafe` block
+// CHECK: Error[E5003] at {{.*}}a_package_with_macros_that_write_trusted_code/macros.vx:23:9: {{.*}}and this is an `unsafe` block
+// CHECK: Error[E5003] at {{.*}}a_package_with_macros_that_write_trusted_code/macros.vx:35:12: {{.*}}and this is `unsafe impl Send for Handle`, a claim that the compiler does not check
+// CHECK: Error[E5003] at {{.*}}a_package_with_macros_that_write_trusted_code/macros.vx:37:15: {{.*}}and this is `unsafe fn _one`
+// CHECK: Error[E5003] at {{.*}}a_package_with_macros_that_write_trusted_code/macros.vx:42:7: {{.*}}and this is the `extern` function `abs`, which runs C code
+// CHECK: Error[E5003] at {{.*}}a_package_with_macros_that_write_trusted_code/macros.vx:47:16: {{.*}}and this is the `requires n > 0` of the exported function `double`, which a call from C does not prove
+// CHECK: Semantic check failed on '{{.*}}no_trusted_code_refuses_what_a_macro_of_the_package_writes.vx': 6 error(s) emitted
+
+// ALLOWED: {{^}}161{{$}}
+
+// AUDIT: no_trusted_code_refuses_what_a_macro_of_the_package_writes.vx:32:11: trusted code: an `unsafe` block
+// AUDIT-NEXT: no_trusted_code_refuses_what_a_macro_of_the_package_writes.vx:33:11: trusted code: an `unsafe` block
+// AUDIT-NEXT: a_package_with_macros_that_write_trusted_code/macros.vx:15:5: trusted code: an `unsafe` block
+// AUDIT-NEXT: a_package_with_macros_that_write_trusted_code/macros.vx:23:9: trusted code: an `unsafe` block
+// AUDIT-NEXT: a_package_with_macros_that_write_trusted_code/macros.vx:24:9: an `assume` trusts `valid(p, 1)`
+// AUDIT-NEXT: a_package_with_macros_that_write_trusted_code/macros.vx:35:12: trusted code: `unsafe impl Send for Handle`, a claim that the compiler does not check
+// AUDIT-NEXT: a_package_with_macros_that_write_trusted_code/macros.vx:37:15: trusted code: `unsafe fn _one`
+// AUDIT-NEXT: a_package_with_macros_that_write_trusted_code/macros.vx:42:7: trusted code: the `extern` function `abs`, which runs C code
+// AUDIT-NEXT: a_package_with_macros_that_write_trusted_code/macros.vx:43:22: the `extern` function `abs` ensures `return >= 0`, and the compiler trusts it
+// AUDIT-NEXT: a_package_with_macros_that_write_trusted_code/macros.vx:47:16: the exported function `double` requires `n > 0`, and a call from C proves nothing
+// AUDIT-NEXT: core and std:

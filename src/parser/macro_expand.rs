@@ -31,6 +31,14 @@ pub const BUILT_IN_MACROS: [&str; 8] = [
     "println_s",
 ];
 
+/// The most macro calls that can nest, each in the code that the call before it wrote. Rust has
+/// the same limit. A macro that calls itself with no end reaches it.
+const MAX_MACRO_DEPTH: usize = 128;
+
+/// The most tokens that the macro calls of one file can write in all. A macro that writes two
+/// calls of itself doubles its code at each level, and reaches this limit.
+const MAX_MACRO_TOKENS: usize = 1_000_000;
+
 /// What a call of a macro expands to.
 enum MacroBody {
     /// A body that is one expression.
@@ -169,6 +177,9 @@ pub struct MacroExpander<'a> {
     /// For each expansion, by its id less 1: the module whose privileges its tokens have. See
     /// `Program::macro_homes`.
     homes: std::cell::RefCell<Vec<Option<Symbol>>>,
+    /// For each expansion, by its id less 1: a place in the file of the module that wrote its
+    /// tokens. See `Program::macro_written_at`.
+    written_at: std::cell::RefCell<Vec<Option<Span>>>,
     /// The trait methods that carry a default body, across every module. Held here because
     /// filling them in is the last thing expansion does, and it has to be the last thing:
     /// an impl a macro produced is entitled to the defaults, and nothing before expansion
@@ -180,6 +191,10 @@ pub struct MacroExpander<'a> {
     /// The variables in scope at the macro call that is being expanded. The parsers of the
     /// expansion read `a < b` after one of them as a comparison.
     call_locals: std::cell::RefCell<Vec<Symbol>>,
+    /// The number of macro calls around the code that this expander now expands.
+    depth: std::cell::Cell<usize>,
+    /// The tokens that the macro calls of this module wrote so far.
+    tokens_written: std::cell::Cell<usize>,
 }
 
 fn take_expr(expr: &mut expr::Expr) -> expr::Expr {
@@ -322,10 +337,47 @@ impl<'a> MacroExpander<'a> {
             module: Symbol::from(""),
             call_sites: std::cell::RefCell::new(Vec::new()),
             homes: std::cell::RefCell::new(Vec::new()),
+            written_at: std::cell::RefCell::new(Vec::new()),
             trait_defaults,
             expansions: std::cell::Cell::new(0),
             call_locals: std::cell::RefCell::new(Vec::new()),
+            depth: std::cell::Cell::new(0),
+            tokens_written: std::cell::Cell::new(0),
         }
+    }
+
+    /// Go one level deeper in nested macro calls, for a call of `name`. An error past the limit.
+    fn enter_macro_call(&self, name: &str) -> Result<(), String> {
+        let depth = self.depth.get() + 1;
+        if depth > MAX_MACRO_DEPTH {
+            return Err(format!(
+                "Error[{code}] in {file}: a call of macro `{name}` is inside \
+                 {MAX_MACRO_DEPTH} other macro calls, and {MAX_MACRO_DEPTH} is the limit. \
+                 Usually a macro calls itself, and no rule of the macro ends the calls.",
+                code = crate::diagnostic::DiagnosticCode::E1014,
+                file = self.macros.file(&self.module),
+            ));
+        }
+        self.depth.set(depth);
+        Ok(())
+    }
+
+    /// Count the `count` tokens that a call of macro `name` wrote. An error past the limit for
+    /// one file.
+    fn count_tokens_written(&self, name: &str, count: usize) -> Result<(), String> {
+        let total = self.tokens_written.get() + count;
+        if total > MAX_MACRO_TOKENS {
+            return Err(format!(
+                "Error[{code}] in {file}: the macro calls in this file wrote more than \
+                 {MAX_MACRO_TOKENS} tokens, and that is the limit. The last call was of macro \
+                 `{name}`. Usually a macro writes two calls of itself, so its code doubles at \
+                 each level.",
+                code = crate::diagnostic::DiagnosticCode::E1014,
+                file = self.macros.file(&self.module),
+            ));
+        }
+        self.tokens_written.set(total);
+        Ok(())
     }
 
     /// Parse the tokens of an expanded macro body. A body that is one expression, with or
@@ -450,7 +502,8 @@ impl<'a> MacroExpander<'a> {
         for rule in rules {
             if let Ok(captures) = self.match_rule(&rule.matcher, &input_tokens) {
                 let mut transcribed =
-                    self.transcribe(&rule.transcriber, &captures, call_site, home)?;
+                    self.transcribe(&rule.transcriber, &captures, call.span, call_site, home)?;
+                self.count_tokens_written(call.name.as_ref(), transcribed.len())?;
                 transcribed.push(crate::lexer::OwnedToken {
                     kind: OwnedTokenType::Eof,
                     line: 0,
@@ -474,6 +527,7 @@ impl<'a> MacroExpander<'a> {
         expander.expand_module_from_zero(module)?;
         module.macro_call_sites = expander.call_sites.take();
         module.macro_homes = expander.homes.take();
+        module.macro_written_at = expander.written_at.take();
         Ok(())
     }
 
@@ -552,6 +606,8 @@ impl<'a> MacroExpander<'a> {
 
     fn expand_stmt(&self, mut stmt: stmt::Statement) -> Result<Vec<stmt::Statement>, String> {
         if let stmt::Statement::MacroCall(call) = stmt {
+            let outer = self.depth.get();
+            self.enter_macro_call(&call.name)?;
             let body = self.expand_macro_call_with_locals(
                 &call.name,
                 &call.token_tree,
@@ -566,10 +622,12 @@ impl<'a> MacroExpander<'a> {
                     for s in stmts {
                         out.extend(self.expand_stmt(s)?);
                     }
+                    self.depth.set(outer);
                     return Ok(out);
                 }
             };
             let recursively_expanded = self.expand_expr(expanded_expr)?;
+            self.depth.set(outer);
             return Ok(vec![stmt::Statement::ExprStmt(stmt::ExprStmtStmt {
                 expr: recursively_expanded,
                 has_semi: call.has_semi,
@@ -628,7 +686,12 @@ impl<'a> MacroExpander<'a> {
     }
 
     fn expand_expr(&self, mut expr: expr::Expr) -> Result<expr::Expr, String> {
-        if let expr::Expr::MacroCall(call) = expr {
+        // When a call expands to one more call, this loop expands that call too, so a long chain
+        // of calls uses no more stack. An error ends the expansion of the module, so only a
+        // success restores the depth.
+        let outer = self.depth.get();
+        while let expr::Expr::MacroCall(call) = expr {
+            self.enter_macro_call(&call.name)?;
             let body = self.expand_macro_call_with_locals(
                 &call.name,
                 &call.token_tree,
@@ -644,7 +707,7 @@ impl<'a> MacroExpander<'a> {
                     line = call.span.line
                 ));
             };
-            return self.expand_expr(*expanded);
+            expr = *expanded;
         }
         // Traverse and expand
         match &mut expr {
@@ -847,6 +910,7 @@ impl<'a> MacroExpander<'a> {
             | expr::Expr::SizeOf(_) => {}
             expr::Expr::MacroCall(_) => unreachable!("expanded above"),
         }
+        self.depth.set(outer);
         Ok(expr)
     }
 
@@ -921,7 +985,8 @@ impl<'a> MacroExpander<'a> {
         for rule in rules {
             if let Ok(captures) = self.match_rule(&rule.matcher, &input_tokens) {
                 let mut transcribed =
-                    self.transcribe(&rule.transcriber, &captures, call_site, home)?;
+                    self.transcribe(&rule.transcriber, &captures, span, call_site, home)?;
+                self.count_tokens_written(name, transcribed.len())?;
                 // IMPORTANT: The parser expects an EOF token at the end!
                 transcribed.push(crate::lexer::OwnedToken {
                     kind: OwnedTokenType::Eof,
@@ -1124,9 +1189,14 @@ impl<'a> MacroExpander<'a> {
         home.unwrap_or_else(|| self.module.clone())
     }
 
-    /// A new expansion id, for tokens that are reported at `call_site` and have the privileges
-    /// of `home`.
-    fn new_expansion(&self, call_site: Option<Span>, home: Symbol) -> u32 {
+    /// A new expansion id, for tokens that are reported at `call_site`, have the privileges
+    /// of `home`, and stand at `written_at` in the file of `home` when it is not `None`.
+    fn new_expansion(
+        &self,
+        call_site: Option<Span>,
+        home: Symbol,
+        written_at: Option<Span>,
+    ) -> u32 {
         let id = self.expansions.get() + 1;
         self.expansions.set(id);
         let mut call_sites = self.call_sites.borrow_mut();
@@ -1139,15 +1209,19 @@ impl<'a> MacroExpander<'a> {
         let mut homes = self.homes.borrow_mut();
         homes.push((home != self.module).then_some(home));
         assert_eq!(homes.len(), id as usize, "one home for each expansion");
+        let mut places = self.written_at.borrow_mut();
+        places.push(written_at);
+        assert_eq!(places.len(), id as usize, "one place for each expansion");
         id
     }
 
-    /// The tokens of one expansion of a macro of `home`. `call_site` is where to report the code
-    /// that they make.
+    /// The tokens of one expansion of a macro of `home`, called at `call`. `call_site` is where
+    /// to report the code that they make.
     fn transcribe(
         &self,
         transcriber: &[TokenTree],
         captures: &HashMap<crate::symbol::Symbol, Vec<crate::lexer::OwnedToken>>,
+        call: Span,
         call_site: Option<Span>,
         home: &Symbol,
     ) -> Result<Vec<crate::lexer::OwnedToken>, String> {
@@ -1230,7 +1304,7 @@ impl<'a> MacroExpander<'a> {
         // what keeps their nodes apart. The tokens of the body get one id, with the privileges
         // of `home`. The tokens of an argument get another id for each id that they had, with
         // the privileges that they had.
-        let body = self.new_expansion(call_site, home.clone());
+        let body = self.new_expansion(call_site, home.clone(), None);
         let mut argument_ids: Vec<(u32, u32)> = Vec::new();
         for (tok, origin) in tokens.iter_mut().zip(origins) {
             tok.expansion = match origin {
@@ -1238,7 +1312,12 @@ impl<'a> MacroExpander<'a> {
                 Some(old) => match argument_ids.iter().find(|(o, _)| *o == old) {
                     Some((_, new)) => *new,
                     None => {
-                        let new = self.new_expansion(call_site, self.privileges(old));
+                        // The tokens of an argument now stand where the body of the macro uses
+                        // them. Keep a place in the file that wrote them: the call that holds
+                        // them there.
+                        let written_at = self.written_at(old).unwrap_or(call);
+                        let writer = self.privileges(old);
+                        let new = self.new_expansion(call_site, writer, Some(written_at));
                         argument_ids.push((old, new));
                         new
                     }
@@ -1246,6 +1325,13 @@ impl<'a> MacroExpander<'a> {
             };
         }
         Ok(tokens)
+    }
+
+    /// The place of the tokens of expansion `expansion` in the file of their writer, when their
+    /// own places are in another file.
+    fn written_at(&self, expansion: u32) -> Option<Span> {
+        let i = expansion.checked_sub(1)?;
+        self.written_at.borrow().get(i as usize).copied().flatten()
     }
 
     fn expand_vec_macro(&self, tt: &TokenTree) -> Result<expr::Expr, String> {

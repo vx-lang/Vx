@@ -74,6 +74,9 @@ MODELS = [
     ("with the watcher and a deadlock in a callback", WATCH_A_DEADLOCK_IN_A_CALLBACK),
     ("with the watcher and a task that waits with a time limit", WATCH_A_TIMED_TASK),
     ("with the watcher and a task that waits for a socket", WATCH_A_SOCKET),
+    ("with the watcher and a thread that foreign code started", WATCH_A_FOREIGN_THREAD),
+    ("with the watcher and a deadlock with a thread that foreign code started",
+     WATCH_A_DEADLOCK_WITH_A_FOREIGN_THREAD),
 ]
 
 # (a mistake, the constants of the check, the claim that TLC must report). The check of a

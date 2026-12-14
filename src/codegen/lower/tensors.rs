@@ -86,18 +86,38 @@ fn lower_spawn_region<'c>(
         assume_mult_of_params(gen, this, body_block)?;
     }
 
-    // The same two proofs as the flat code generator, in the same order: one loop whose passes
-    // run on threads or host workers, else a loop of blocks with loops of threads in it. A
-    // region with `across` loops maps its work to lanes itself.
-    let offer = crate::hir::flatten::across::across_block_lanes(&this.stmts).is_none();
-    let one_loop = offer
-        .then(|| crate::hir::check::parallel::parallel_outer_for(&this.stmts))
-        .flatten();
-    let two_level = (offer && one_loop.is_none())
-        .then(|| crate::hir::check::parallel::parallel_two_level(&this.stmts))
-        .flatten();
+    // How the region's loop runs, as the checker decided and recorded on the statement. The
+    // checker is the one authority: reading the record here is what keeps this code generator
+    // and the W1033 warning from disagreeing.
+    let (one_loop, two_level_trip) = match &this.split {
+        syntax::SpawnSplit::Flat { index, trip } => (Some((*index, *trip)), None),
+        syntax::SpawnSplit::TwoLevel {
+            block,
+            threads,
+            trip,
+        } => (
+            None,
+            Some(crate::hir::check::parallel::TwoLevelPlan {
+                block: *block,
+                threads: threads.clone(),
+                trip: *trip,
+            }),
+        ),
+        // A region with no recorded decision was never checked. That is a compiler bug, so a
+        // debug build stops; a release build runs the loop on one thread like the other answers
+        // that offer no split.
+        syntax::SpawnSplit::NotRecorded => {
+            debug_assert!(
+                false,
+                "a `spawn` region reached the code generator without a recorded split"
+            );
+            (None, None)
+        }
+        syntax::SpawnSplit::NotOffered | syntax::SpawnSplit::Serial { .. } => (None, None),
+    };
     let outer_plan = std::mem::take(&mut gen.two_level_plan);
-    let two_level_trip = two_level.map(|(trip, plan)| {
+    let two_level_trip = two_level_trip.map(|plan| {
+        let trip = plan.trip;
         gen.two_level_plan = Some(plan);
         trip
     });
@@ -111,15 +131,21 @@ fn lower_spawn_region<'c>(
     let spirv = gen.in_spirv_region();
     let mut outer_slots = Vec::new();
     if spirv || is_device {
-        let params: Vec<_> = gen
+        use melior::ir::r#type::{MemRefType, ShapedTypeLike, TypeLike};
+        // `gen.env` is a hash map, so its order changes from run to run. Sort the parameters by
+        // their position, so that the loads come out in the same order on every run.
+        let mut params: Vec<_> = gen
             .env
             .iter()
-            .filter(|(_, (v, t))| {
-                melior::ir::ValueLike::is_block_argument(v)
-                    && t.to_string().starts_with("memref<memref<")
+            .filter_map(|(name, (v, t))| {
+                let arg = melior::ir::block::BlockArgument::try_from(*v).ok()?;
+                let slot = MemRefType::try_from(*t).ok()?;
+                (slot.rank() == 0 && slot.element().is_mem_ref())
+                    .then(|| (arg.argument_number(), name.clone(), (*v, *t)))
             })
-            .map(|(name, entry)| (name.clone(), *entry))
             .collect();
+        params.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        let params = params.into_iter().map(|(_, name, entry)| (name, entry));
         for (name, (slot, slot_ty)) in params {
             let slot_memref = melior::ir::r#type::MemRefType::try_from(slot_ty)
                 .map_err(|_| LowerError::from(format!("not a memref: {slot_ty}")))?;
@@ -133,10 +159,8 @@ fn lower_spawn_region<'c>(
                 )
                 .result(0)?
                 .into();
-            let plain_str = memref_in_space_of(&inner.to_string(), "memref<f32>")
+            let plain = crate::codegen::generator::memref_in_space(inner, None)
                 .ok_or_else(|| LowerError::from(format!("not a memref: {inner}")))?;
-            let plain = Type::parse(gen.context, &plain_str)
-                .ok_or_else(|| LowerError::ParseType(plain_str.clone()))?;
             let (loaded, ty) = if spirv {
                 (cast_memref(gen, &block, loaded, inner, plain)?, plain)
             } else {
@@ -425,17 +449,10 @@ impl<'c> LowerToMelior<'c> for syntax::TransferExpr {
             .map_or(0, |ty| crate::arch::source_topology_id(&ty));
 
         use melior::ir::operation::OperationLike;
-        let mut target_ty = src_ty;
-        let src_ty_str = src_ty.to_string();
-        if src_ty_str.starts_with("memref<") && src_ty_str.ends_with(">") {
-            let inner_str = if src_ty_str.contains(", ") {
-                src_ty_str[7..src_ty_str.rfind(", ").unwrap()].to_string()
-            } else {
-                src_ty_str[7..src_ty_str.len() - 1].to_string()
-            };
-            let target_ty_str = format!("memref<{}>", inner_str);
-            target_ty = Type::parse(gen.context, &target_ty_str).unwrap_or(src_ty);
-        }
+        // The source's type in the default memory space.
+        let mut target_ty = crate::codegen::generator::memory_space(src_ty)
+            .and(crate::codegen::generator::memref_in_space(src_ty, None))
+            .unwrap_or(src_ty);
         // The result is the placed TILE, and the tile's shape is a static fact of the
         // AST type even though this path's memrefs are dynamically shaped (`?x?`). A
         // static result type is what makes the SMEM alloca static downstream, and a
@@ -460,29 +477,11 @@ impl<'c> LowerToMelior<'c> for syntax::TransferExpr {
                     .filter_map(|d| d.literal().and_then(|v| v.parse().ok()))
                     .collect();
                 if static_dims.len() == dims.len() && !dims.is_empty() {
-                    let elem = match e {
-                        ElementType::F16 => Some("f16"),
-                        ElementType::F32 => Some("f32"),
-                        ElementType::F64 => Some("f64"),
-                        ElementType::BF16 => Some("bf16"),
-                        ElementType::I8 | ElementType::U8 => Some("i8"),
-                        ElementType::I16 | ElementType::U16 => Some("i16"),
-                        ElementType::I32 | ElementType::U32 => Some("i32"),
-                        ElementType::I64 | ElementType::U64 | ElementType::USize => Some("i64"),
-                        _ => None,
-                    };
-                    if let Some(elem) = elem {
-                        let shape = static_dims
-                            .iter()
-                            .map(|d| d.to_string())
-                            .collect::<Vec<_>>()
-                            .join("x");
-                        if let Some(t) =
-                            Type::parse(gen.context, &format!("memref<{shape}x{elem}>"))
-                        {
-                            target_ty = t;
-                            static_target = Some(t);
-                        }
+                    if let Some(elem) = gen.movable_element_type(&e) {
+                        let shape: Vec<i64> = static_dims.iter().map(|&d| d as i64).collect();
+                        let t = MemRefType::new(elem, &shape, None, None).into();
+                        target_ty = t;
+                        static_target = Some(t);
                     }
                 }
             }
@@ -855,10 +854,7 @@ impl<'c> LowerToMelior<'c> for VjpExpr {
         let (c_val, _, current_b) = gen.generate_expr(cotangent, current_b)?;
 
         // Multiply grad by cotangent
-        let is_float = ret_ty.to_string().contains("f32")
-            || ret_ty.to_string().contains("f64")
-            || ret_ty.to_string().contains("f16")
-            || ret_ty.to_string().contains("bf16");
+        let is_float = super::expr::is_float_arith(ret_ty);
         let op_name = if is_float { "arith.mulf" } else { "arith.muli" };
         let mul_op = OperationBuilder::new(op_name, gen.loc())
             .add_operands(&[grad_val, c_val])

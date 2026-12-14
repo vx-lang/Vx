@@ -1,0 +1,16 @@
+// The program assigns a `&mut` reference variable to itself, writes through it, and then reads the
+// variable it points at. The borrow ends at the last use, so this is correct.
+// From rust-lang/rust 1.95.0 tests/ui/nll/self-assign-ref-mut.rs.
+//
+// RUST: accepts
+// VX: accepts
+fn main() -> i32 {
+  let mut x = 1i64;
+  if true {
+    let mut y = &mut x;
+    y = y;
+    *y = 2i64;
+  }
+  println!("{}", x);
+  return 0;
+}

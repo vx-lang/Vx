@@ -1023,9 +1023,7 @@ fn keep_in_a_slot<'c>(
     let branch = before
         .terminator()
         .ok_or_else(|| LowerError::from("the block before a guard has no branch".to_string()))?;
-    let elem = value.r#type();
-    let slot_ty = Type::parse(gen.context, &format!("memref<{elem}>"))
-        .ok_or_else(|| LowerError::ParseType(format!("memref<{elem}>")))?;
+    let slot_ty = crate::codegen::generator::cell_of(value.r#type());
     let slot: Value = before
         .insert_operation_before(
             branch,
@@ -1107,7 +1105,7 @@ pub(crate) fn lower_count<'c>(
         )
         .result(0)?
         .into();
-    super::expr::emit_zero_fill(gen, &block, host, "i32")?;
+    super::expr::emit_zero_fill(gen, &block, host, gen.i32_ty)?;
     // The count moves to the memory of the region as a tensor that a program moves there. The
     // name has a space, so no name of the program is the same.
     let name: crate::symbol::Symbol = "vx count".into();

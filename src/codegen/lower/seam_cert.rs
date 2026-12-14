@@ -71,7 +71,7 @@ pub(crate) fn emit_seam_certificates<'c>(
         // Re-lower the proven condition inside the kernel body to an `i1`, then assume it.
         let (cond, cond_ty, new_block) = gen.generate_expr(fact, body_block)?;
         body_block = new_block;
-        if !cond_ty.to_string().contains("i1") {
+        if cond_ty != gen.i1_ty {
             // Not a boolean relation we can hand to `llvm.intr.assume`; skip it rather
             // than emit an ill-typed op.
             continue;

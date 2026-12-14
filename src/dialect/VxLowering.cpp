@@ -43,6 +43,7 @@
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/InitAllPasses.h"
 #include "mlir/Interfaces/CallInterfaces.h"
+#include "mlir/Interfaces/DataLayoutInterfaces.h"
 #include "mlir/Interfaces/FunctionInterfaces.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
@@ -53,6 +54,7 @@
 #include "mlir/Transforms/DialectConversion.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "mlir/Transforms/Inliner.h"
+#include "mlir/Transforms/InliningUtils.h"
 #include "mlir/Transforms/Mem2Reg.h"
 #include "mlir/Transforms/Passes.h"
 #include "mlir/Transforms/RegionUtils.h"
@@ -77,6 +79,7 @@
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/PatternMatch.h"
+#include "llvm/MC/MCSubtargetInfo.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/FileSystem.h"
@@ -96,6 +99,7 @@
 #include "llvm/Transforms/Utils/LoopUtils.h"
 
 #include <atomic>
+#include <limits>
 #include <optional>
 #include <set>
 
@@ -107,6 +111,8 @@ using namespace mlir::vx;
 // The Metal Shading Language of a `gpu.module`'s kernels, for the Apple GPU
 // (src/dialect/MetalImage.cpp). Empty with `error` set on failure.
 std::string mslImageOf(gpu::GPUModuleOp gpuModule, std::string &error);
+llvm::StringMap<std::string> mslImagesOf(gpu::GPUModuleOp gpuModule,
+                                         std::string &error);
 
 namespace mlir::vx {
 // `x`, a float scalar, as an f32 (src/dialect/NarrowFloats.cpp).
@@ -616,33 +622,33 @@ static StringRef libmSymbolBehind(StringRef callee, ModuleOp module) {
 // means the generated wrapper can be called whatever it likes.
 //
 // Bounded, so a recursive wrapper cannot spin here.
-static StringRef mathOpBehind(StringRef callee, ModuleOp module) {
+static Operation *mathOpBehind(StringRef callee, ModuleOp module) {
   StringRef name = callee;
   for (int depth = 0; depth < 4; ++depth) {
     auto fn = module.lookupSymbol<func::FuncOp>(name);
     if (!fn || fn.isExternal())
-      return StringRef();
+      return nullptr;
     Region &body = fn.getBody();
     if (!body.hasOneBlock())
-      return StringRef();
+      return nullptr;
     Block &blk = body.front();
     auto ops = blk.without_terminator();
     if (!llvm::hasSingleElement(ops))
-      return StringRef();
+      return nullptr;
     Operation *inner = &*ops.begin();
     auto ret = dyn_cast<func::ReturnOp>(blk.getTerminator());
     if (!ret || ret->getOperands() != inner->getResults())
-      return StringRef();
+      return nullptr;
     if (inner->getOperands() != ValueRange(blk.getArguments()))
-      return StringRef();
+      return nullptr;
     if (auto innerCall = dyn_cast<func::CallOp>(inner)) {
       name = innerCall.getCallee();
       continue;
     }
-    StringRef opName = inner->getName().getStringRef();
-    return opName.starts_with("math.") ? opName : StringRef();
+    return inner->getName().getStringRef().starts_with("math.") ? inner
+                                                                : nullptr;
   }
-  return StringRef();
+  return nullptr;
 }
 
 // Rewrite host libm calls in an outlined kernel to `math` ops.
@@ -653,8 +659,14 @@ static void useDeviceMathIn(Region &kernel, ModuleOp module,
   for (func::CallOp call : calls) {
     StringRef libm = libmSymbolBehind(call.getCallee(), module);
     StringRef mathName = libm.empty() ? StringRef() : mathOpForLibm(libm);
-    if (mathName.empty())
-      mathName = mathOpBehind(call.getCallee(), module);
+    // The op behind a wrapper keeps its attributes, such as the `afn` flag of
+    // `fast_tanh`.
+    Operation *behind = nullptr;
+    if (mathName.empty()) {
+      behind = mathOpBehind(call.getCallee(), module);
+      if (behind)
+        mathName = behind->getName().getStringRef();
+    }
     if (mathName.empty())
       continue;
     OpBuilder::InsertionGuard guard(rewriter);
@@ -662,6 +674,8 @@ static void useDeviceMathIn(Region &kernel, ModuleOp module,
     OperationState state(call.getLoc(), mathName);
     state.addOperands(call.getOperands());
     state.addTypes(call.getResultTypes());
+    if (behind)
+      state.addAttributes(behind->getAttrs());
     Operation *mathOp = rewriter.create(state);
     rewriter.replaceOp(call, mathOp->getResults());
   }
@@ -2020,7 +2034,8 @@ static bool mayWriteThroughSlot(Value slot) {
 // function that passes one on to them. Drops the mark from each parameter that
 // code can write through, until no mark changes: a call keeps a mark only when
 // the callee's parameter has it. A slot parameter has the mark as
-// `vx.tensor_access = "readonly"`.
+// `vx.tensor_access = "readonly"`. A `&` that is not a tensor is also
+// `llvm.noalias`, which goes with `llvm.readonly`.
 static void dropReadonlyOfWrittenParameters(ModuleOp module) {
   for (bool changed = true; changed;) {
     changed = false;
@@ -2031,6 +2046,7 @@ static void dropReadonlyOfWrittenParameters(ModuleOp module) {
         if (f.getArgAttr(i, "llvm.readonly") &&
             mayWriteThrough(f.getArgument(i))) {
           f.removeArgAttr(i, "llvm.readonly");
+          f.removeArgAttr(i, "llvm.noalias");
           changed = true;
         }
         auto access = f.getArgAttrOfType<StringAttr>(i, "vx.tensor_access");
@@ -2433,13 +2449,67 @@ static LogicalResult diagnoseUnrunnableSpawns(Operation *root) {
   return success(!failed);
 }
 
-/// Dialects the NVPTX pipeline in this file can lower to a device.
-///
-/// An allow-list, not a list of known-bad ops, and deliberately so: a kernel
-/// body that grows something new should stop getting a device copy until
-/// someone has decided what that op means on a GPU. The other direction fails
-/// late and quietly -- an image that compiles but cannot load, blamed at the
-/// far end on whatever the worker says last.
+// True if a shape or loop-range list has a static extent of zero or less.
+static bool hasNonPositiveStaticExtent(ArrayRef<int64_t> extents) {
+  return llvm::any_of(extents, [](int64_t size) {
+    return !ShapedType::isDynamic(size) && size <= 0;
+  });
+}
+
+// True if a loop nest with these extents runs no iteration because one
+// extent is a constant zero or less.
+static bool hasNonPositiveConstantExtent(ArrayRef<OpFoldResult> extents) {
+  return llvm::any_of(extents, [](OpFoldResult extent) {
+    std::optional<int64_t> c = getConstantIntValue(extent);
+    return c && *c <= 0;
+  });
+}
+
+// A loop nest runs its outer loop to the end even when an inner loop has no
+// iteration. For a tensor of shape [2^62, 0], that outer loop does not end in
+// practice. This returns the outer extent, or zero when an inner extent is
+// zero, as a bound for the outer loop. It returns a null value when no inner
+// extent can be zero, or when the loops outside it run at most 64 times. The
+// caller already removed a nest with a constant extent of zero or less.
+static Value clampOuterExtent(OpBuilder &b, Location loc,
+                              ArrayRef<OpFoldResult> extents) {
+  auto isPositiveConstant = [](OpFoldResult extent) {
+    std::optional<int64_t> c = getConstantIntValue(extent);
+    return c && *c > 0;
+  };
+  // The last extent after the first that can be zero.
+  int64_t last = static_cast<int64_t>(extents.size()) - 1;
+  while (last > 0 && isPositiveConstant(extents[last]))
+    --last;
+  if (last <= 0)
+    return Value();
+  constexpr int64_t kMaxUnguardedOuterTrips = 64;
+  int64_t outerTrips = 1;
+  bool outerLoopsAreShort =
+      llvm::all_of(extents.take_front(last), [&](OpFoldResult extent) {
+        std::optional<int64_t> c = getConstantIntValue(extent);
+        if (!c || *c > kMaxUnguardedOuterTrips / outerTrips)
+          return false;
+        assert(*c > 0 && "the caller removed a nest with an empty extent");
+        outerTrips *= *c;
+        return true;
+      });
+  if (outerLoopsAreShort)
+    return Value();
+  Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
+  Value guard;
+  for (OpFoldResult extent : extents.slice(1, last)) {
+    if (isPositiveConstant(extent))
+      continue;
+    Value positive = b.create<arith::CmpIOp>(
+        loc, arith::CmpIPredicate::sgt,
+        getValueOrCreateConstantIndexOp(b, loc, extent), zero);
+    guard = guard ? b.create<arith::AndIOp>(loc, guard, positive) : positive;
+  }
+  return b.create<arith::SelectOp>(
+      loc, guard, getValueOrCreateConstantIndexOp(b, loc, extents[0]), zero);
+}
+
 /// A `linalg.fill` of a buffer, as loops over its dimensions storing the value
 /// in each element, in the `scf` and `memref` a device kernel can hold. A fill
 /// of a buffer with no dimensions is one store.
@@ -2485,16 +2555,28 @@ static void fillToDeviceLoops(linalg::FillOp fill) {
     fill.erase();
     return;
   }
+  if (hasNonPositiveStaticExtent(type.getShape())) {
+    if (sync)
+      b.create<vx::BarrierOp>(loc);
+    fill.erase();
+    return;
+  }
   SmallVector<Value> lower, upper, step;
+  SmallVector<OpFoldResult> extents;
   for (int64_t d = 0; d < type.getRank(); ++d) {
     lower.push_back(b.create<arith::ConstantIndexOp>(loc, 0));
     upper.push_back(b.createOrFold<memref::DimOp>(loc, buffer, d));
     step.push_back(b.create<arith::ConstantIndexOp>(loc, 1));
+    extents.push_back(upper.back());
   }
-  scf::buildLoopNest(b, loc, lower, upper, step,
-                     [&](OpBuilder &nested, Location at, ValueRange ivs) {
-                       nested.create<memref::StoreOp>(at, value, buffer, ivs);
-                     });
+  if (!hasNonPositiveConstantExtent(extents)) {
+    if (Value clamped = clampOuterExtent(b, loc, extents))
+      upper[0] = clamped;
+    scf::buildLoopNest(b, loc, lower, upper, step,
+                       [&](OpBuilder &nested, Location at, ValueRange ivs) {
+                         nested.create<memref::StoreOp>(at, value, buffer, ivs);
+                       });
+  }
   if (sync)
     b.create<vx::BarrierOp>(loc);
   fill.erase();
@@ -6996,6 +7078,13 @@ expandLaneReductionsFromRegisters(gpu::GPUFuncOp f,
   return rest;
 }
 
+/// Dialects the NVPTX pipeline in this file can lower to a device.
+///
+/// An allow-list, not a list of known-bad ops, and deliberately so: a kernel
+/// body that grows something new should stop getting a device copy until
+/// someone has decided what that op means on a GPU. The other direction fails
+/// late and quietly -- an image that compiles but cannot load, blamed at the
+/// far end on whatever the worker says last.
 static bool isDeviceLowerableDialect(StringRef ns) {
   // `vector` entered the list with Vx#378 R1: the flat path's slice ops
   // (`o[i] = o[i] + v[j] * p`) emit vector.load / elementwise vector arith,
@@ -7008,11 +7097,41 @@ static bool isDeviceLowerableDialect(StringRef ns) {
          ns == "vector";
 }
 
+/// `vx.lookup`, or `vx.lookup_or_zero` with `zeroHigh`, as one read for each
+/// lane. It stays in the `vector` dialect. In a GPU kernel at `-O1` and up,
+/// `canonicalize` runs after this, so a consumer of one lane folds it.
+static Value expandLookup(OpBuilder &b, Location loc, Value table, Value idx,
+                          bool zeroHigh) {
+  auto type = cast<VectorType>(table.getType());
+  auto splat = [&](uint8_t v) -> Value {
+    return arith::ConstantOp::create(b, loc, type,
+                                     DenseElementsAttr::get(type, APInt(8, v)));
+  };
+  Value low = arith::AndIOp::create(b, loc, idx, splat(15));
+  Value lanes = table;
+  for (int64_t k = 0; k < type.getNumElements(); ++k) {
+    Value i = vector::ExtractOp::create(b, loc, low, k);
+    Value at = arith::IndexCastUIOp::create(b, loc, b.getIndexType(), i);
+    Value byte = vector::ExtractOp::create(b, loc, table, OpFoldResult(at));
+    lanes = vector::InsertOp::create(b, loc, byte, lanes, k);
+  }
+  if (!zeroHigh)
+    return lanes;
+  // An index of 128 or more is below 0 as `i8`.
+  Value zero = splat(0);
+  Value high =
+      arith::CmpIOp::create(b, loc, arith::CmpIPredicate::slt, idx, zero);
+  return arith::SelectOp::create(b, loc, high, zero, lanes);
+}
+
 /// Whether the device pipeline can take `op` as it is. `nvvm` ops are PTX
 /// already. An `llvm` op, such as the `getelementptr` and `load` of a raw
 /// pointer, lowers on the device too, except one that names a symbol: the
 /// symbol is a host function or a host global.
 static bool deviceAcceptsOp(Operation *op) {
+  // The device module expands both lookups with `expandLookup`.
+  if (isa<vx::LookupOp, vx::LookupOrZeroOp>(op))
+    return true;
   Dialect *dialect = op->getDialect();
   if (!dialect)
     return false;
@@ -7611,6 +7730,11 @@ static BufferOrigin cellOrigin(Value cell, llvm::SmallPtrSetImpl<void *> &seen,
         if (operand.get() == cell &&
             takesOwnership(call, operand.getOperandNumber()))
           return BufferOrigin::Unknown;
+    } else if (auto call = dyn_cast<func::CallIndirectOp>(user)) {
+      // `g(&mut t)` with a function value `g`: the function borrows the cell
+      // too. A tensor given by value goes as its buffer, never as the cell.
+      if (call.getCallee() == cell)
+        return BufferOrigin::Unknown;
     } else if (user->hasAttr("vx.task_borrows")) {
       // Handed to a task, which borrows it as a call does.
       continue;
@@ -7657,8 +7781,10 @@ static BufferOrigin originOf(Value v, llvm::SmallPtrSetImpl<void *> &seen,
     return BufferOrigin::Borrowed;
   }
   Operation *def = v.getDefiningOp();
-  // In a task, a heap buffer of the function that started it.
-  if (def && def->hasAttr("vx.task_takes"))
+  // In a task, a heap buffer of the function that started it. In the call of
+  // a closure, a tensor that the closure holds and its body moves.
+  if (def &&
+      (def->hasAttr("vx.task_takes") || def->hasAttr("vx.closure_takes")))
     return BufferOrigin::Heap;
   // A spawn region's value: a buffer made outside the region and handed out.
   if (auto spawn = dyn_cast_or_null<vx::SpawnOp>(def)) {
@@ -9574,13 +9700,15 @@ struct ConvertVxToStandardPass
       // the clone serial rather than half-strided: correctness does not
       // depend on this transform firing.
       if (kernel->getAttrOfType<IntegerAttr>("vx_parallel_trip")) {
-        SmallVector<Operation *> inits, steps;
+        SmallVector<Operation *> inits, steps, bounds;
         SmallVector<Operation *> binits, bsteps, tinits, tsteps;
         gpuFunc.walk([&](Operation *op) {
           if (op->hasAttr("vx.parallel_init"))
             inits.push_back(op);
           if (op->hasAttr("vx.parallel_step"))
             steps.push_back(op);
+          if (op->hasAttr("vx.parallel_bound"))
+            bounds.push_back(op);
           if (op->hasAttr("vx.parallel_binit"))
             binits.push_back(op);
           if (op->hasAttr("vx.parallel_bstep"))
@@ -9655,7 +9783,69 @@ struct ConvertVxToStandardPass
           Operation *init = inits.front();
           Operation *step = steps.front();
           Type ivTy = init->getOperand(0).getType();
-          if (ivTy.isIntOrIndex() && !isa<IndexType>(ivTy)) {
+          if (isa<IntegerType>(ivTy) && ivTy.getIntOrFloatBitWidth() < 32) {
+            // A counter of 8 or 16 bits cannot hold the grid stride, and
+            // `iv + stride` can wrap past the end back to a value below it.
+            // So compute the next value in 64 bits, and store the end when
+            // the next value reaches it. The loop test `iv < end` then stops.
+            assert(bounds.size() == 1 &&
+                   "a grid-strided loop must have one bound store");
+            Value end = bounds.front()->getOperand(0);
+            assert(end.getType() == ivTy &&
+                   "the loop bound must have the counter's type");
+            assert(DominanceInfo(gpuFunc).properlyDominates(end, init) &&
+                   "the loop bound must be known before the loop starts");
+            bool isUnsigned = init->hasAttr("vx.parallel_unsigned");
+            Type i64Ty = IntegerType::get(gpuFunc.getContext(), 64);
+            auto widen = [&](OpBuilder &b, Location loc, Value v) -> Value {
+              if (isUnsigned)
+                return b.create<arith::ExtUIOp>(loc, i64Ty, v);
+              return b.create<arith::ExtSIOp>(loc, i64Ty, v);
+            };
+            auto stopAtEnd = [&](OpBuilder &b, Location loc,
+                                 Value wide) -> Value {
+              Value pastEnd = b.create<arith::CmpIOp>(
+                  loc,
+                  isUnsigned ? arith::CmpIPredicate::uge
+                             : arith::CmpIPredicate::sge,
+                  wide, widen(b, loc, end));
+              Value narrow = b.create<arith::TruncIOp>(loc, ivTy, wide);
+              return b.create<arith::SelectOp>(loc, pastEnd, end, narrow);
+            };
+            {
+              OpBuilder b(init);
+              Location loc = init->getLoc();
+              Type idx = b.getIndexType();
+              Value bdim =
+                  b.create<gpu::BlockDimOp>(loc, idx, gpu::Dimension::x);
+              Value bid = b.create<gpu::BlockIdOp>(loc, idx, gpu::Dimension::x);
+              Value tid =
+                  b.create<gpu::ThreadIdOp>(loc, idx, gpu::Dimension::x);
+              Value lin = b.create<arith::AddIOp>(
+                  loc, b.create<arith::MulIOp>(loc, bid, bdim), tid);
+              Value gtid = b.create<arith::IndexCastUIOp>(loc, i64Ty, lin);
+              Value first = b.create<arith::AddIOp>(
+                  loc, widen(b, loc, init->getOperand(0)), gtid);
+              init->setOperand(0, stopAtEnd(b, loc, first));
+            }
+            {
+              OpBuilder b(step);
+              Location loc = step->getLoc();
+              Type idx = b.getIndexType();
+              Value bdim =
+                  b.create<gpu::BlockDimOp>(loc, idx, gpu::Dimension::x);
+              Value gdim =
+                  b.create<gpu::GridDimOp>(loc, idx, gpu::Dimension::x);
+              Value stride = b.create<arith::IndexCastUIOp>(
+                  loc, i64Ty, b.create<arith::MulIOp>(loc, gdim, bdim));
+              Value wideStep = b.create<arith::MulIOp>(
+                  loc, widen(b, loc, step->getOperand(1)), stride);
+              Value next = b.create<arith::AddIOp>(
+                  loc, widen(b, loc, step->getOperand(0)), wideStep);
+              step->getResult(0).replaceAllUsesWith(stopAtEnd(b, loc, next));
+              step->erase();
+            }
+          } else if (ivTy.isIntOrIndex() && !isa<IndexType>(ivTy)) {
             {
               OpBuilder b(init);
               Location loc = init->getLoc();
@@ -9729,6 +9919,18 @@ struct ConvertVxToStandardPass
         }
       }
     }
+    // Expand each lookup in the device module. The walk also finds the lookups
+    // in the functions that the kernels call, because those were copied into
+    // the device module.
+    gpuModule.walk([](Operation *op) {
+      if (!isa<vx::LookupOp, vx::LookupOrZeroOp>(op))
+        return;
+      OpBuilder b(op);
+      op->getResult(0).replaceAllUsesWith(
+          expandLookup(b, op->getLoc(), op->getOperand(0), op->getOperand(1),
+                       isa<vx::LookupOrZeroOp>(op)));
+      op->erase();
+    });
   }
 
   void runOnOperation() override {
@@ -10934,72 +11136,193 @@ struct SubgroupScheduleBarrierOpLowering
   }
 };
 
+/// Register the LLVM target descriptions that `SimdTarget` reads to find the
+/// features of a CPU.
+static void registerSimdTargets() {
+#ifdef VX_LLVM_HAS_X86_TARGET
+  LLVMInitializeX86TargetInfo();
+  LLVMInitializeX86TargetMC();
+#endif
+#ifdef VX_LLVM_HAS_AARCH64_TARGET
+  LLVMInitializeAArch64TargetInfo();
+  LLVMInitializeAArch64TargetMC();
+#endif
+#ifdef VX_LLVM_HAS_RISCV_TARGET
+  LLVMInitializeRISCVTargetInfo();
+  LLVMInitializeRISCVTargetMC();
+#endif
+#ifdef VX_LLVM_HAS_WEBASSEMBLY_TARGET
+  LLVMInitializeWebAssemblyTargetInfo();
+  LLVMInitializeWebAssemblyTargetMC();
+#endif
+}
+
+/// The features of the module's CPU, as `llc` finds them. A module with no
+/// target, or with `vx.cpu = "native"`, uses the features of this machine.
+struct SimdTarget {
+  llvm::Triple triple;
+  bool native;
+  std::unique_ptr<llvm::MCSubtargetInfo> info;
+
+  explicit SimdTarget(Operation *op) {
+    auto module = op->getParentOfType<ModuleOp>();
+    assert(module && "a SIMD op is inside a module, which names its target");
+    auto name = module->getAttrOfType<StringAttr>(
+        LLVM::LLVMDialect::getTargetTripleAttrName());
+    auto cpu = module->getAttrOfType<StringAttr>("vx.cpu");
+    auto flags = module->getAttrOfType<ArrayAttr>("vx.cpu_features");
+    native = (!name && !cpu && !flags) || (cpu && cpu.getValue() == "native");
+    triple = llvm::Triple(name ? name.str() : llvm::sys::getProcessTriple());
+    if (native)
+      return;
+    std::string error;
+    const auto *target = llvm::TargetRegistry::lookupTarget(triple, error);
+    if (!target)
+      llvm::report_fatal_error("no LLVM target for " +
+                               llvm::Twine(triple.str()) + ": " + error);
+    std::string features;
+    for (Attribute a : flags ? flags.getValue() : ArrayRef<Attribute>()) {
+      StringRef f = cast<StringAttr>(a).getValue();
+      bool sign = f.starts_with("+") || f.starts_with("-");
+      features += (features.empty() ? "" : ",") + std::string(sign ? "" : "+") +
+                  f.str();
+    }
+    info.reset(target->createMCSubtargetInfo(
+        triple, cpu ? cpu.getValue() : StringRef(), features));
+  }
+
+  /// `checkFeatures` stops the compiler on a feature name that the target does
+  /// not know. So check the arch of `triple` before each call.
+  bool has(StringRef feature) const {
+    if (native) {
+      static const auto features = llvm::sys::getHostCPUFeatures();
+      return features.lookup(feature);
+    }
+    return info->checkFeatures(("+" + feature).str());
+  }
+};
+
 /// `vx.lookup_or_zero` as one instruction where the target has one with the
-/// same rule: `pshufb` on x86-64 with SSSE3, and `tbl` on AArch64. `tbl` gives
+/// same rule: `pshufb` on x86-64 with SSSE3, `tbl` on AArch64, and `swizzle` on
+/// wasm32 with `simd128`. `tbl` and `swizzle` give
 /// 0 for an index of 16 or more, so an `and` with 0x8F comes first: an index
 /// below 128 becomes one below 16, and the others stay at 128 or more. Any
 /// other target gets one lane at a time and a `select`.
+/// `vx.lookup` uses the same instructions after an `and` with 15.
 ///
 /// The target is the triple of the module, or else the machine that runs the
 /// compiler. `llc` gets `-mcpu=native`, so SSSE3 is a feature of this machine.
-struct LookupOrZeroOpLowering : public OpRewritePattern<vx::LookupOrZeroOp> {
-  using OpRewritePattern<vx::LookupOrZeroOp>::OpRewritePattern;
+template <class Op> struct LookupLowering : public OpRewritePattern<Op> {
+  using OpRewritePattern<Op>::OpRewritePattern;
+  static constexpr bool zeroHigh = std::is_same_v<Op, vx::LookupOrZeroOp>;
 
-  LogicalResult matchAndRewrite(vx::LookupOrZeroOp op,
+  LogicalResult matchAndRewrite(Op op,
                                 PatternRewriter &rewriter) const override {
+    SimdTarget target(op);
+    auto arch = target.triple.getArch();
     Location loc = op.getLoc();
-    Value table = op.getTable();
-    Value idx = op.getIdx();
     auto type = cast<VectorType>(op.getType());
-    auto splat = [&](uint8_t v) -> Value {
-      return LLVM::ConstantOp::create(
-          rewriter, loc, type, DenseElementsAttr::get(type, APInt(8, v)));
-    };
-
-    llvm::Triple host(llvm::sys::getProcessTriple());
-    llvm::Triple target = host;
-    auto module = op->getParentOfType<ModuleOp>();
-    if (auto name = module ? module->getAttrOfType<StringAttr>(
-                                 LLVM::LLVMDialect::getTargetTripleAttrName())
-                           : nullptr)
-      target = llvm::Triple(name.getValue());
-
-    if (target.getArch() == llvm::Triple::x86_64 &&
-        host.getArch() == llvm::Triple::x86_64 && hostHasSsse3()) {
-      rewriter.replaceOpWithNewOp<LLVM::CallIntrinsicOp>(
-          op, type, rewriter.getStringAttr("llvm.x86.ssse3.pshuf.b.128"),
-          ValueRange{table, idx});
+    StringRef intrinsic;
+    if (arch == llvm::Triple::wasm32 && target.has("simd128"))
+      intrinsic = "llvm.wasm.swizzle";
+    else if (arch == llvm::Triple::aarch64) // Every AArch64 target has NEON.
+      intrinsic = "llvm.aarch64.neon.tbl1";
+    else if (arch == llvm::Triple::x86_64 && target.has("ssse3"))
+      intrinsic = "llvm.x86.ssse3.pshuf.b.128";
+    else {
+      rewriter.replaceOp(op, expandLookup(rewriter, loc, op.getTable(),
+                                          op.getIdx(), zeroHigh));
       return success();
     }
-    if (target.getArch() == llvm::Triple::aarch64) {
-      Value low = LLVM::AndOp::create(rewriter, loc, idx, splat(0x8F));
-      rewriter.replaceOpWithNewOp<LLVM::CallIntrinsicOp>(
-          op, type, rewriter.getStringAttr("llvm.aarch64.neon.tbl1"),
-          ValueRange{table, low});
-      return success();
+    // `pshufb` reads only the low 4 bits and gives 0 when bit 7 is set, so
+    // `vx.lookup_or_zero` needs no `and` there.
+    Value index = op.getIdx();
+    if (!zeroHigh || arch != llvm::Triple::x86_64) {
+      Value mask = LLVM::ConstantOp::create(
+          rewriter, loc, type,
+          DenseElementsAttr::get(type, APInt(8, zeroHigh ? 0x8F : 0x0F)));
+      index = LLVM::AndOp::create(rewriter, loc, index, mask);
     }
-
-    Value low = LLVM::AndOp::create(rewriter, loc, idx, splat(15));
-    Value lanes = LLVM::PoisonOp::create(rewriter, loc, type);
-    for (int64_t k = 0; k < 16; ++k) {
-      Value at = LLVM::ConstantOp::create(rewriter, loc, rewriter.getI64Type(),
-                                          rewriter.getI64IntegerAttr(k));
-      Value i = LLVM::ExtractElementOp::create(rewriter, loc, low, at);
-      Value wide =
-          LLVM::ZExtOp::create(rewriter, loc, rewriter.getI64Type(), i);
-      Value v = LLVM::ExtractElementOp::create(rewriter, loc, table, wide);
-      lanes = LLVM::InsertElementOp::create(rewriter, loc, lanes, v, at);
-    }
-    Value zero = splat(0);
-    Value high = LLVM::ICmpOp::create(rewriter, loc, LLVM::ICmpPredicate::slt,
-                                      idx, zero);
-    rewriter.replaceOpWithNewOp<LLVM::SelectOp>(op, high, zero, lanes);
+    rewriter.replaceOpWithNewOp<LLVM::CallIntrinsicOp>(
+        op, type, rewriter.getStringAttr(intrinsic),
+        ValueRange{op.getTable(), index});
     return success();
   }
+};
 
-  static bool hostHasSsse3() {
-    static const bool has = llvm::sys::getHostCPUFeatures().lookup("ssse3");
-    return has;
+/// `vx.rsqrt_estimate` as the estimate instruction of the target:
+///
+/// - x86-64 with AVX-512: `vrsqrt14ps` or `vrsqrt14pd`, with a relative error
+///   below 2^-14. A vector of 128 or 256 bits also needs AVX512VL.
+/// - other x86-64: `rsqrtps` for 4 `f32` lanes, and for 8 with AVX, with a
+///   relative error below 1.5 * 2^-12.
+/// - AArch64: `frsqrte` and one step of `frsqrts` for a vector of 128 bits.
+///   `frsqrts(a, b)` is `(3 - a * b) / 2`, so `y * frsqrts(x * y, y)` is one
+///   step of Newton's method, and the relative error is below 2^-12.
+///
+/// Any other target or vector gets `1 / sqrt(x)`, which has no error.
+///
+/// The module attribute `vx.cpu_features`, a list of feature names, gives the
+/// features of the target. `SimdTarget` says when they are the features of the
+/// machine that runs the compiler, because `llc` gets `-mcpu=native`.
+struct RsqrtEstimateOpLowering : public OpRewritePattern<vx::RsqrtEstimateOp> {
+  using OpRewritePattern<vx::RsqrtEstimateOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(vx::RsqrtEstimateOp op,
+                                PatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    Value x = op.getX();
+    auto type = cast<VectorType>(op.getType());
+    Type element = type.getElementType();
+    bool f32 = element.isF32();
+    int64_t lanes = type.getNumElements();
+    // Only a fixed-size vector has an intrinsic below.
+    int64_t bits =
+        type.isScalable() ? 0 : lanes * element.getIntOrFloatBitWidth();
+    auto call = [&](const Twine &name, ValueRange args) -> Value {
+      return LLVM::CallIntrinsicOp::create(rewriter, loc, type,
+                                           rewriter.getStringAttr(name), args)
+          .getResult(0);
+    };
+
+    SimdTarget target(op);
+    if (target.triple.getArch() == llvm::Triple::x86_64) {
+      if (target.has("avx512f") &&
+          (bits == 512 ||
+           ((bits == 128 || bits == 256) && target.has("avx512vl")))) {
+        // The other two operands are the lanes to keep and a mask: all ones
+        // keeps none of them.
+        Type maskType = rewriter.getIntegerType(lanes > 8 ? 16 : 8);
+        Value all = LLVM::ConstantOp::create(
+            rewriter, loc, maskType, rewriter.getIntegerAttr(maskType, -1));
+        rewriter.replaceOp(op, call(Twine("llvm.x86.avx512.rsqrt14.") +
+                                        (f32 ? "ps." : "pd.") + Twine(bits),
+                                    {x, x, all}));
+        return success();
+      }
+      if (f32 && bits == 128 && target.has("sse")) {
+        rewriter.replaceOp(op, call("llvm.x86.sse.rsqrt.ps", {x}));
+        return success();
+      }
+      if (f32 && bits == 256 && target.has("avx")) {
+        rewriter.replaceOp(op, call("llvm.x86.avx.rsqrt.ps.256", {x}));
+        return success();
+      }
+    }
+    if (target.triple.getArch() == llvm::Triple::aarch64 && bits == 128) {
+      StringRef suffix = f32 ? "v4f32" : "v2f64";
+      Value y = call(Twine("llvm.aarch64.neon.frsqrte.") + suffix, {x});
+      Value xy = LLVM::FMulOp::create(rewriter, loc, x, y);
+      Value step = call(Twine("llvm.aarch64.neon.frsqrts.") + suffix, {xy, y});
+      rewriter.replaceOpWithNewOp<LLVM::FMulOp>(op, y, step);
+      return success();
+    }
+    Value one = LLVM::ConstantOp::create(
+        rewriter, loc, type,
+        DenseElementsAttr::get(type, rewriter.getFloatAttr(element, 1.0)));
+    Value root = LLVM::SqrtOp::create(rewriter, loc, x);
+    rewriter.replaceOpWithNewOp<LLVM::FDivOp>(op, one, root);
+    return success();
   }
 };
 
@@ -11761,15 +12084,13 @@ static void moveDisjointConstantsOut(llvm::Module &module) {
   }
 }
 
-static DeviceImage deviceImageOf(gpu::GPUModuleOp gpuModule,
-                                 std::string &error) {
+/// Lowers a copy of `gpuModule` to the NVVM dialect, up to the step before
+/// `gpu-module-to-binary`. `waiting` gets the kernels that wait for the kernels
+/// before them. Returns null on failure, with `error` naming the stage.
+static OwningOpRef<ModuleOp> lowerGpuModuleToNvvm(gpu::GPUModuleOp gpuModule,
+                                                  llvm::StringSet<> &waiting,
+                                                  std::string &error) {
   MLIRContext *context = gpuModule.getContext();
-
-  uint64_t dynamicAlign = 16;
-  gpuModule.walk([&](gpu::GPUFuncOp f) {
-    if (auto a = f->getAttrOfType<IntegerAttr>("vx.dynamic_shared_align"))
-      dynamicAlign = std::max<uint64_t>(dynamicAlign, a.getInt());
-  });
   OwningOpRef<ModuleOp> device = deviceModuleCopy(gpuModule);
 
   // A PTX name holds only letters, digits and `_`. A callee such as
@@ -11807,7 +12128,6 @@ static DeviceImage deviceImageOf(gpu::GPUModuleOp gpuModule,
 
   GpuNVVMAttachTargetOptions attach;
   attach.chip = deviceChip(gpuModule);
-  llvm::StringSet<> waiting;
   if (gridDependenciesRequested() && chipNumber(attach.chip) >= 90)
     waiting = waitForEarlierKernels(*device);
   attach.features = ptxFeatureFor(attach.chip);
@@ -11873,6 +12193,31 @@ static DeviceImage deviceImageOf(gpu::GPUModuleOp gpuModule,
     }
   }
 
+  // `fast_tanh` is a `math.tanh` with the fast-math flag `afn`, which allows an
+  // approximate result. A `math.tanh` without `afn`, such as one a program
+  // writes in an `mlir!` block, stays exact. On `sm_75` and newer, an `f32`
+  // one with `afn` becomes the single instruction `tanh.approx.f32`, which
+  // NVPTX selects for `llvm.tanh` with `afn`. An older chip has no such
+  // instruction, so it keeps libdevice's `__nv_tanhf`. NVPTX cannot select
+  // `llvm.tanh` without `afn` or for a type other than `f32`.
+  if (chipNumber(attach.chip) >= 75) {
+    SmallVector<math::TanhOp> tanhs;
+    device->walk([&](math::TanhOp op) {
+      if (op.getOperand().getType().isF32() &&
+          arith::bitEnumContainsAll(op.getFastmath(),
+                                    arith::FastMathFlags::afn))
+        tanhs.push_back(op);
+    });
+    for (math::TanhOp op : tanhs) {
+      OpBuilder b(op);
+      Value approx = b.create<LLVM::TanhOp>(
+          op.getLoc(), op.getOperand(),
+          LLVM::FastmathFlagsAttr::get(context, LLVM::FastmathFlags::afn));
+      op.getResult().replaceAllUsesWith(approx);
+      op.erase();
+    }
+  }
+
   if (failed(pm.run(*device))) {
     error = "the NVPTX pipeline failed";
     return {};
@@ -11893,19 +12238,37 @@ static DeviceImage deviceImageOf(gpu::GPUModuleOp gpuModule,
   }
   // Dynamic shared memory must be `.extern .shared .b8 name[]` in the PTX. The
   // NVVM conversion makes its global internal, and LLVM then turns it into a
-  // one-byte `.shared` variable of the kernel.
-  // Its alignment is the largest of the tensors in it, so that each one's
-  // offset keeps its own.
+  // one-byte `.shared` variable of the kernel. The caller sets its alignment
+  // (`alignDynamicShared`).
   device->walk([&](LLVM::GlobalOp g) {
-    if (!g.getSymName().starts_with("__dynamic_shmem__"))
-      return;
-    g.setLinkage(LLVM::Linkage::External);
-    if (dynamicAlign > 16)
-      g.setAlignment(dynamicAlign);
+    if (g.getSymName().starts_with("__dynamic_shmem__"))
+      g.setLinkage(LLVM::Linkage::External);
   });
   if (!weakRelaxedAtomics(gpuModule))
     orderRelaxedReads(*device);
   fenceOrderedReadModifyWrites(*device);
+  return device;
+}
+
+/// The alignment of dynamic shared memory for the kernels in `kernels`: the
+/// largest of the tensors in it, so that each one's offset keeps its own.
+static void alignDynamicShared(ModuleOp device,
+                               ArrayRef<gpu::GPUFuncOp> kernels) {
+  uint64_t align = 16;
+  for (gpu::GPUFuncOp f : kernels)
+    if (auto a = f->getAttrOfType<IntegerAttr>("vx.dynamic_shared_align"))
+      align = std::max<uint64_t>(align, a.getInt());
+  if (align <= 16)
+    return;
+  device.walk([&](LLVM::GlobalOp g) {
+    if (g.getSymName().starts_with("__dynamic_shmem__"))
+      g.setAlignment(align);
+  });
+}
+
+/// The PTX of the one `gpu.module` in `device`, which `lowerGpuModuleToNvvm`
+/// made. Returns the empty string on failure, with `error` naming the stage.
+static std::string serializeNvptxModule(ModuleOp device, std::string &error) {
   // What `gpu-module-to-binary` does, with a step of our own on the optimized
   // LLVM IR. "Assembly" stops at PTX text. A cubin or a fatbin would need
   // `ptxas`, which is a toolkit the compile host is not required to have.
@@ -11915,11 +12278,11 @@ static DeviceImage deviceImageOf(gpu::GPUModuleOp gpuModule,
       /*elfSection=*/{}, gpu::CompilationTarget::Assembly,
       [&]() -> SymbolTable * {
         if (!symbols)
-          symbols.emplace(*device);
+          symbols.emplace(device);
         return &*symbols;
       },
       /*initialLlvmIRCallback=*/{}, unrollShortLoops, moveDisjointConstantsOut);
-  if (failed(gpu::transformGpuModulesToBinaries(*device, nullptr, binary))) {
+  if (failed(gpu::transformGpuModulesToBinaries(device, nullptr, binary))) {
     error = "the NVPTX pipeline failed";
     return {};
   }
@@ -11930,7 +12293,7 @@ static DeviceImage deviceImageOf(gpu::GPUModuleOp gpuModule,
   // one-image-per-module assumption needs revisiting rather than papering over.
   std::string image;
   unsigned objects = 0;
-  device->walk([&](gpu::BinaryOp bin) {
+  device.walk([&](gpu::BinaryOp bin) {
     for (Attribute attr : bin.getObjects()) {
       auto object = dyn_cast<gpu::ObjectAttr>(attr);
       if (!object)
@@ -11957,7 +12320,148 @@ static DeviceImage deviceImageOf(gpu::GPUModuleOp gpuModule,
     error = "the device image is not text (it contains a NUL)";
     return {};
   }
+  return image;
+}
+
+static SmallVector<gpu::GPUFuncOp> kernelsOf(gpu::GPUModuleOp gpuModule) {
+  return llvm::to_vector(gpuModule.getOps<gpu::GPUFuncOp>());
+}
+
+/// One PTX image that holds every kernel of `gpuModule`, for `--emit-ptx`.
+static DeviceImage deviceImageOf(gpu::GPUModuleOp gpuModule,
+                                 std::string &error) {
+  llvm::StringSet<> waiting;
+  OwningOpRef<ModuleOp> device =
+      lowerGpuModuleToNvvm(gpuModule, waiting, error);
+  if (!device)
+    return {};
+  alignDynamicShared(*device, kernelsOf(gpuModule));
+  std::string image = serializeNvptxModule(*device, error);
+  if (image.empty())
+    return {};
   return DeviceImage{"ptx", std::move(image), {}, std::move(waiting)};
+}
+
+/// A PTX image for each kernel of `gpuModule`, by kernel name. Each image holds
+/// one kernel and only the functions and globals that it uses. A program with
+/// N kernels then carries N small images, not N copies of one large image.
+/// Returns an empty map on failure, with `error` naming the stage.
+static llvm::StringMap<DeviceImage> nvptxImagesOf(gpu::GPUModuleOp gpuModule,
+                                                  std::string &error) {
+  SmallVector<gpu::GPUFuncOp> kernels = kernelsOf(gpuModule);
+  llvm::StringSet<> waiting;
+  OwningOpRef<ModuleOp> device =
+      lowerGpuModuleToNvvm(gpuModule, waiting, error);
+  if (!device)
+    return {};
+  llvm::StringMap<DeviceImage> images;
+  auto ownWaits = [&](StringRef kernel) {
+    llvm::StringSet<> waits;
+    if (waiting.contains(kernel))
+      waits.insert(kernel);
+    return waits;
+  };
+  // One kernel: the whole module is already its own image.
+  if (kernels.size() <= 1) {
+    alignDynamicShared(*device, kernels);
+    std::string image = serializeNvptxModule(*device, error);
+    if (image.empty())
+      return {};
+    for (gpu::GPUFuncOp k : kernels)
+      images[k.getName()] =
+          DeviceImage{"ptx", image, {}, ownWaits(k.getName())};
+    return images;
+  }
+
+  auto lowered = cast<gpu::GPUModuleOp>(device->getBody()->front());
+  SymbolTable symbols(lowered);
+  // libdevice's functions arrive as declarations, and the serializer links
+  // libdevice only to define them. A kernel that calls none of them skips
+  // that link.
+  auto needsLink = [](Operation *op) {
+    auto f = dyn_cast<LLVM::LLVMFuncOp>(op);
+    return f && f.isExternal() && !f.getSymName().starts_with("llvm.") &&
+           f.getSymName() != "vprintf";
+  };
+  // Walk every kernel before serializing any image, so that a refusal
+  // costs no serializer work.
+  SmallVector<llvm::SmallPtrSet<Operation *, 16>> keptOf;
+  // A mutable global outside shared memory lives once per device image. Two
+  // kernels in two images would each write their own copy, so they cannot
+  // share one.
+  llvm::DenseMap<Operation *, StringRef> mutableGlobalUser;
+  for (gpu::GPUFuncOp kernel : kernels) {
+    Operation *root = symbols.lookup(kernel.getName());
+    if (!root) {
+      error = "the NVPTX pipeline lost the kernel " + kernel.getName().str();
+      return {};
+    }
+    // The kernel and every symbol that it uses, directly or through another.
+    llvm::SmallPtrSet<Operation *, 16> &kept = keptOf.emplace_back();
+    kept.insert(root);
+    SmallVector<Operation *> work{root};
+    while (!work.empty()) {
+      Operation *op = work.pop_back_val();
+      std::optional<SymbolTable::UseRange> uses =
+          SymbolTable::getSymbolUses(op);
+      if (!uses) {
+        error = "cannot split device images: cannot walk symbol uses of " +
+                op->getName().getStringRef().str();
+        return {};
+      }
+      for (const SymbolTable::SymbolUse &use : *uses) {
+        Operation *used =
+            symbols.lookup(use.getSymbolRef().getRootReference().getValue());
+        if (used && kept.insert(used).second)
+          work.push_back(used);
+      }
+    }
+    for (auto g : lowered.getOps<LLVM::GlobalOp>()) {
+      if (g.getConstant() || g.getAddrSpace() == 3 || !kept.contains(g))
+        continue;
+      auto [it, first] = mutableGlobalUser.try_emplace(g, kernel.getName());
+      if (!first) {
+        error = "cannot split device images: the kernels " + it->second.str() +
+                " and " + kernel.getName().str() +
+                " share the mutable global " + g.getSymName().str();
+        return {};
+      }
+    }
+  }
+
+  for (auto [kernel, kept] : llvm::zip_equal(kernels, keptOf)) {
+    OwningOpRef<ModuleOp> own = ModuleOp::create(lowered.getLoc());
+    auto ownModule = cast<gpu::GPUModuleOp>(lowered->cloneWithoutRegions());
+    own->getBody()->push_back(ownModule);
+    ownModule.getBodyRegion().emplaceBlock();
+    ArrayAttr linked = ownModule.getTargetsAttr();
+    if (linked && llvm::none_of(kept, needsLink)) {
+      SmallVector<Attribute> targets;
+      for (Attribute a : linked) {
+        auto t = dyn_cast<NVVM::NVVMTargetAttr>(a);
+        targets.push_back(t ? NVVM::NVVMTargetAttr::get(
+                                  t.getContext(), t.getO(), t.getTriple(),
+                                  t.getChip(), t.getFeatures(), t.getFlags(),
+                                  nullptr, t.getVerifyTarget())
+                            : a);
+      }
+      ownModule.setTargetsAttr(ArrayAttr::get(ownModule.getContext(), targets));
+    }
+    // In the order of the lowered module, so that each compile gives the same
+    // bytes.
+    OpBuilder b = OpBuilder::atBlockEnd(ownModule.getBody());
+    for (Operation &op : lowered.getBody()->getOperations())
+      if (kept.contains(&op) || !isa<SymbolOpInterface>(op))
+        b.clone(op);
+    alignDynamicShared(*own, {kernel});
+
+    std::string image = serializeNvptxModule(*own, error);
+    if (image.empty())
+      return {};
+    images[kernel.getName()] =
+        DeviceImage{"ptx", std::move(image), {}, ownWaits(kernel.getName())};
+  }
+  return images;
 }
 
 /// The SPIR-V target, registered once per process.
@@ -13720,7 +14224,8 @@ struct ConvertVxToLLVMPass
   }
 
   void getDependentDialects(DialectRegistry &registry) const override {
-    registry.insert<LLVM::LLVMDialect>();
+    registry.insert<LLVM::LLVMDialect, arith::ArithDialect,
+                    vector::VectorDialect>();
   }
 
   void runOnOperation() override {
@@ -13841,29 +14346,40 @@ struct ConvertVxToLLVMPass
         }
         exported = std::move(*kernels);
       }
+      // `--emit-ptx` and `--emit-msl` write one image with every kernel in
+      // it. Otherwise each kernel gets an image of its own, with only the code
+      // that it uses: each payload carries its image, and one shared image
+      // would make a program of N kernels carry N copies of all N.
       std::string error;
       SmallVector<SpirvKernelRefusal> refused;
       DeviceImage image;
-      llvm::StringMap<DeviceImage> spirvImages;
+      llvm::StringMap<DeviceImage> ownImages;
       switch (*pipeline) {
       case DevicePipeline::Nvptx:
-        image = deviceImageOf(m, error);
+        if (exportingText)
+          image = deviceImageOf(m, error);
+        else
+          ownImages = nvptxImagesOf(m, error);
         break;
       case DevicePipeline::Metal:
         expandBf16Conversions(m);
-        image = DeviceImage{"msl", mslImageOf(m, error)};
+        if (exportingText)
+          image = DeviceImage{"msl", mslImageOf(m, error)};
+        else
+          for (auto &msl : mslImagesOf(m, error))
+            ownImages[msl.getKey()] =
+                DeviceImage{"msl", std::move(msl.getValue())};
         break;
       case DevicePipeline::Spirv:
         expandBf16Conversions(m);
-        spirvImages = spirvImagesOf(m, refused);
-        // Each kernel has an image of its own. This one says that there is an
-        // image at all.
-        if (!spirvImages.empty())
-          image = spirvImages.begin()->second;
+        ownImages = spirvImagesOf(m, refused);
         break;
       case DevicePipeline::None:
         llvm_unreachable("the pipeline was checked to be present above");
       }
+      // This one says that there is an image at all.
+      if (!ownImages.empty())
+        image = ownImages.begin()->second;
       // An NVPTX or Apple GPU refusal is fatal, and so is one that
       // `--emit-ptx` or `--emit-msl` asked for. The program placed a kernel
       // on that device, and carrying on produces a program that compiles,
@@ -13934,9 +14450,8 @@ struct ConvertVxToLLVMPass
         signalPassFailure();
         return;
       }
-      // Each kernel in the image maps to the same image, and the kernel name
-      // -- already the payload blob's first field -- is what selects the
-      // entry. A SPIR-V kernel has an image of its own.
+      // The kernel name -- already the payload blob's first field -- is what
+      // selects the entry in the image.
       m.walk([&](gpu::GPUFuncOp f) {
         if (!inImage(f)) {
           if (vx::KernelOp kernel = kernelsByName.lookup(f.getName()))
@@ -13944,9 +14459,8 @@ struct ConvertVxToLLVMPass
                                  << ". It will run on the host instead.";
           return;
         }
-        deviceImages[f.getName()] = *pipeline == DevicePipeline::Spirv
-                                        ? spirvImages.lookup(f.getName())
-                                        : image;
+        deviceImages[f.getName()] =
+            exportingText ? image : ownImages.lookup(f.getName());
         if (auto bytes = f->getAttrOfType<IntegerAttr>("vx.dynamic_shared"))
           dynamicShared[f.getName()] = bytes.getInt();
       });
@@ -14006,6 +14520,27 @@ struct ConvertVxToLLVMPass
       // too, so that an unused helper neither keeps its GPU ops nor makes a
       // helper that it calls look like host code. `main` and a `pub fn` do
       // not count: code outside the module can call them on the CPU.
+      //
+      // The users of each function come from one walk of the module body.
+      // `getSymbolUses(f, module)` walks that same region for one function,
+      // so a call for each function in each round takes quadratic time.
+      // `getSymbolUses(module)` finds nothing: it does not walk into the
+      // module, because a module is a symbol table. When `uses` is missing,
+      // an op that may be an unknown symbol table can hide uses, so no
+      // function counts.
+      std::optional<SymbolTable::UseRange> uses =
+          SymbolTable::getSymbolUses(&module.getBodyRegion());
+      llvm::DenseMap<StringAttr, SmallVector<Operation *, 4>> usersByName;
+      if (uses)
+        for (const SymbolTable::SymbolUse &use : *uses)
+          usersByName[use.getSymbolRef().getRootReference()].push_back(
+              use.getUser());
+      auto usersOf = [&](Operation *f) -> ArrayRef<Operation *> {
+        auto it = usersByName.find(SymbolTable::getSymbolName(f));
+        if (it == usersByName.end())
+          return {};
+        return it->second;
+      };
       llvm::SmallPtrSet<Operation *, 8> kernelOnly;
       for (func::FuncOp f : module.getOps<func::FuncOp>())
         if (!f.isExternal() && f.getSymName() != "main" &&
@@ -14015,17 +14550,14 @@ struct ConvertVxToLLVMPass
         changed = false;
         for (Operation *f :
              SmallVector<Operation *>(kernelOnly.begin(), kernelOnly.end())) {
-          auto uses = SymbolTable::getSymbolUses(f, module);
           bool onlyKernels = uses.has_value();
-          if (uses)
-            for (const SymbolTable::SymbolUse &use : *uses) {
-              Operation *user = use.getUser();
-              if (user->getParentOfType<vx::KernelOp>())
-                continue;
-              auto caller = user->getParentOfType<func::FuncOp>();
-              if (!caller || !kernelOnly.contains(caller))
-                onlyKernels = false;
-            }
+          for (Operation *user : usersOf(f)) {
+            if (user->getParentOfType<vx::KernelOp>())
+              continue;
+            auto caller = user->getParentOfType<func::FuncOp>();
+            if (!caller || !kernelOnly.contains(caller))
+              onlyKernels = false;
+          }
           if (!onlyKernels) {
             kernelOnly.erase(f);
             changed = true;
@@ -14045,13 +14577,12 @@ struct ConvertVxToLLVMPass
         changed = false;
         for (Operation *f :
              SmallVector<Operation *>(gpuOnly.begin(), gpuOnly.end()))
-          if (auto uses = SymbolTable::getSymbolUses(f, module))
-            for (const SymbolTable::SymbolUse &use : *uses) {
-              auto caller = use.getUser()->getParentOfType<func::FuncOp>();
-              if (caller && kernelOnly.contains(caller) &&
-                  gpuOnly.insert(caller).second)
-                changed = true;
-            }
+          for (Operation *user : usersOf(f)) {
+            auto caller = user->getParentOfType<func::FuncOp>();
+            if (caller && kernelOnly.contains(caller) &&
+                gpuOnly.insert(caller).second)
+              changed = true;
+          }
       }
       MLIRContext *ctx = &getContext();
       auto ptrTy = LLVM::LLVMPointerType::get(ctx);
@@ -14213,6 +14744,8 @@ struct ConvertVxToLLVMPass
     target.addDynamicallyLegalDialect<vx::VxDialect>(
         [](Operation *op) { return !isa<vx::LaneOpInterface>(op); });
     target.addLegalDialect<arith::ArithDialect>();
+    // `expandLookup` leaves these for convert-vector-to-llvm.
+    target.addLegalOp<vector::ExtractOp, vector::InsertOp>();
     target.addLegalDialect<func::FuncDialect>();
     target.addLegalDialect<memref::MemRefDialect>();
     target.addLegalDialect<scf::SCFDialect>();
@@ -14234,7 +14767,8 @@ struct ConvertVxToLLVMPass
     // not know the vx dialect (Vx#379).
     target.addIllegalOp<vx::BarrierOp>();
     target.addIllegalOp<vx::SubgroupScheduleBarrierOp>();
-    target.addIllegalOp<vx::LookupOrZeroOp>();
+    target.addIllegalOp<vx::LookupOp, vx::LookupOrZeroOp>();
+    target.addIllegalOp<vx::RsqrtEstimateOp>();
 
     LLVMTypeConverter typeConverter(&getContext());
     RewritePatternSet patterns(&getContext());
@@ -14247,7 +14781,10 @@ struct ConvertVxToLLVMPass
     patterns.add<ReturnOpLowering>(&getContext());
     patterns.add<BarrierOpLowering>(&getContext());
     patterns.add<SubgroupScheduleBarrierOpLowering>(&getContext());
-    patterns.add<LookupOrZeroOpLowering>(&getContext());
+    patterns
+        .add<LookupLowering<vx::LookupOp>, LookupLowering<vx::LookupOrZeroOp>>(
+            &getContext());
+    patterns.add<RsqrtEstimateOpLowering>(&getContext());
     patterns.add<LaneOpLowering>(&getContext());
 
     adoptDeclaredRuntimeFns(getOperation());
@@ -14373,7 +14910,8 @@ struct FuseAndTileLoopsPass
   }
 
   void getDependentDialects(DialectRegistry &registry) const override {
-    registry.insert<affine::AffineDialect, memref::MemRefDialect>();
+    registry.insert<affine::AffineDialect, arith::ArithDialect,
+                    memref::MemRefDialect>();
   }
 
   // Why fusion and tiling would be unsound in this function, or null.
@@ -14412,7 +14950,46 @@ struct FuseAndTileLoopsPass
         reason = "a buffer that a loop uses has a user in another block";
       return reason ? WalkResult::interrupt() : WalkResult::advance();
     });
+    if (!reason && fusionWouldCompareAnUnknownAccess(func))
+      reason = "a loop next to another loop holds an op that reads or writes "
+               "memory, and is no load or store";
     return reason;
+  }
+
+  // True if fusion would compare a loop nest that holds an op that reads or
+  // writes memory, and is no load or store. Fusion compares the loop nests of
+  // a block with two or more of them. For each read and write it finds the
+  // buffer, but it knows how only for a load or a store. Any other op, such as
+  // a size check, crashed vxc.
+  static bool fusionWouldCompareAnUnknownAccess(func::FuncOp func) {
+    WalkResult result = func.walk([](Block *block) {
+      auto loops = block->getOps<affine::AffineForOp>();
+      if (loops.empty() || llvm::hasSingleElement(loops))
+        return WalkResult::advance();
+      for (affine::AffineForOp loop : loops)
+        if (loop.walk([](Operation *op) {
+                  return fusionKnowsTheBuffer(op) ? WalkResult::advance()
+                                                  : WalkResult::interrupt();
+                })
+                .wasInterrupted())
+          return WalkResult::interrupt();
+      return WalkResult::advance();
+    });
+    return result.wasInterrupted();
+  }
+
+  // False if `op` reads or writes memory, and fusion cannot find the buffer.
+  static bool fusionKnowsTheBuffer(Operation *op) {
+    if (isa<affine::AffineReadOpInterface, affine::AffineWriteOpInterface,
+            memref::LoadOp, memref::StoreOp>(op))
+      return true;
+    auto effects = dyn_cast<MemoryEffectOpInterface>(op);
+    if (!effects)
+      return op->hasTrait<OpTrait::HasRecursiveMemoryEffects>() ||
+             llvm::none_of(op->getOperandTypes(),
+                           [](Type t) { return isa<MemRefType>(t); });
+    return !effects.hasEffect<MemoryEffects::Read>() &&
+           !effects.hasEffect<MemoryEffects::Write>();
   }
 
   // True if an `affine.for` in one block uses `buffer`, and another block of
@@ -14451,16 +15028,83 @@ struct FuseAndTileLoopsPass
     });
   }
 
+  // The loop nest of the linalg op that `check` compares the sizes of, or null.
+  // `vx-linalg-to-affine-loops` put the loops of the op where the op was, and
+  // the checks of the op are right before it.
+  // Other checks and the ops that compute sizes can be between them. Any other
+  // op means that the op became no `affine.for`: an `scf.for`, or no loop.
+  static affine::AffineForOp checkedLoop(vx::CheckSameSizeOp check) {
+    for (Operation *op = check->getNextNode(); op; op = op->getNextNode()) {
+      if (auto loop = dyn_cast<affine::AffineForOp>(op))
+        return loop;
+      if (!isa<vx::CheckSameSizeOp>(op) && !isMemoryEffectFree(op))
+        return {};
+    }
+    return {};
+  }
+
+  // Fusion moves a loop as high as the ops that it depends on let it. A size
+  // check writes no buffer, so no loop depends on it, and fusion could move the
+  // loop of the checked op above its check. The loop then read past the end of
+  // a tensor before the check stopped the program.
+  //
+  // So each check gets a buffer of its own, a token. A store to the token goes
+  // where the check is, and the innermost loop of the checked op loads the
+  // token. The loop then depends on the store. No other loop uses the token, so
+  // fusion of the other loops does not change. Returns the tokens.
+  static SmallVector<Value> addTokens(func::FuncOp func) {
+    SmallVector<Value> tokens;
+    func.walk([&](vx::CheckSameSizeOp check) {
+      affine::AffineForOp loop = checkedLoop(check);
+      if (!loop)
+        return;
+      OpBuilder b(check);
+      Location loc = check.getLoc();
+      Value token =
+          b.create<memref::AllocaOp>(loc, MemRefType::get({}, b.getI8Type()));
+      Value zero = b.create<arith::ConstantIntOp>(loc, b.getI8Type(), 0);
+      b.create<memref::StoreOp>(loc, zero, token);
+      // A load in the innermost loop keeps the nest perfect.
+      SmallVector<affine::AffineForOp> nest;
+      affine::getPerfectlyNestedLoops(nest, loop);
+      b.setInsertionPointToStart(nest.back().getBody());
+      b.create<affine::AffineLoadOp>(loc, token);
+      tokens.push_back(token);
+    });
+    return tokens;
+  }
+
+  // Removes each token and its users. Fusion can copy a load of a token into
+  // another loop, and each copy is a user too.
+  static void removeTokens(ArrayRef<Value> tokens) {
+    for (Value token : tokens) {
+      for (Operation *user : llvm::make_early_inc_range(token.getUsers())) {
+        Operation *value = nullptr;
+        if (auto store = dyn_cast<memref::StoreOp>(user))
+          value = store.getValueToStore().getDefiningOp();
+        user->erase();
+        if (value && value->use_empty())
+          value->erase();
+      }
+      token.getDefiningOp()->erase();
+    }
+  }
+
+  // Runs `pipeline` on `func`. Returns false if it failed.
+  bool run(func::FuncOp func, StringRef pipeline) {
+    OpPassManager pm(func::FuncOp::getOperationName());
+    return succeeded(parsePassPipeline(pipeline, pm)) &&
+           succeeded(runPipeline(pm, func));
+  }
+
   void runOnOperation() override {
     func::FuncOp func = getOperation();
     if (reasonToSkip(func))
       return;
-    OpPassManager pm(func::FuncOp::getOperationName());
-    if (failed(parsePassPipeline("affine-loop-fusion,affine-loop-tile", pm))) {
-      signalPassFailure();
-      return;
-    }
-    if (failed(runPipeline(pm, func)))
+    SmallVector<Value> tokens = addTokens(func);
+    bool fused = run(func, "affine-loop-fusion");
+    removeTokens(tokens);
+    if (!fused || !run(func, "affine-loop-tile"))
       signalPassFailure();
   }
 };
@@ -14652,9 +15296,9 @@ struct ExpandStridedMetadataPass
 };
 
 // Runs `pipeline` on each function that has an op of `dialect`, and leaves
-// the other functions as they are. It is for an upstream pass that merges
-// blocks (see `ExpandStridedMetadataPass`) and has work to do in few
-// functions: `convert-vector-to-llvm` and `convert-linalg-to-loops`.
+// the other functions as they are. It is for a pass that has work to do in few
+// functions: `vx-linalg-to-loops`, and `convert-vector-to-llvm`, which also
+// merges blocks (see `ExpandStridedMetadataPass`).
 struct OnFunctionsUsingPass
     : public PassWrapper<OnFunctionsUsingPass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(OnFunctionsUsingPass)
@@ -14725,10 +15369,10 @@ struct OnFunctionsUsingPass
         return signalPassFailure();
     // The upstream pass would also fold and remove dead ops in the other
     // functions, as its greedy driver does with no pattern to apply. Do the
-    // same, without the block merging. `convert-linalg-to-loops` also applies
-    // the canonicalization patterns of `memref.dim`, `tensor.dim` and
-    // `affine.apply` to every function. Those do not run here. This is
-    // probably harmless: `lower-affine` runs next, and the tests pass.
+    // same, without the block merging. `vx-linalg-to-loops` also applies the
+    // canonicalization patterns of `memref.dim` and `affine.apply`. Those do
+    // not run here. This is probably harmless: `lower-affine` runs next, and
+    // the tests pass.
     GreedyRewriteConfig config;
     config.setRegionSimplificationLevel(GreedySimplifyRegionLevel::Normal);
     FrozenRewritePatternSet noPatterns{RewritePatternSet(&getContext())};
@@ -14744,11 +15388,170 @@ struct OnFunctionsUsingPass
   OpPassManager nested{OpPassManager::Nesting::Implicit};
 };
 
+// Lowers a linalg op on buffers to a loop nest, and removes the op. With
+// `preferAffine`, the loops are `affine.for` where every bound is an affine
+// symbol or dimension, and `scf.for` otherwise. An op with a zero extent
+// becomes no loops. Where an inner extent can be zero at run time, the outer
+// loop runs to zero instead of to its extent. See `clampOuterExtent`.
+static LogicalResult lowerLinalgOpToLoops(PatternRewriter &rewriter,
+                                          linalg::LinalgOp op,
+                                          bool preferAffine) {
+  if (!op.hasPureBufferSemantics())
+    return failure();
+  if (hasNonPositiveStaticExtent(op.getStaticLoopRanges())) {
+    rewriter.eraseOp(op);
+    return success();
+  }
+  // The bound of an `affine.for` must be an affine symbol. A value made in a
+  // loop is not one, so make the extents before the outermost loop around
+  // the op when its buffers exist there. A buffer made in the loop can have
+  // sizes that exist before it. It can also have sizes that are a
+  // `memref.dim` of a buffer that exists before it, with a constant index
+  // that is in range. Then only the clamped bound moves there.
+  OpBuilder::InsertionGuard insertion(rewriter);
+  Operation *anchor = nullptr;
+  std::optional<DominanceInfo> dominance;
+  bool hoisted = false;
+  if (preferAffine) {
+    if (Operation *scope = op->getParentWithTrait<OpTrait::AffineScope>()) {
+      Operation *outermost = op;
+      while (outermost->getParentOp() != scope)
+        outermost = outermost->getParentOp();
+      if (outermost != op) {
+        anchor = outermost;
+        dominance.emplace(scope);
+        hoisted = llvm::all_of(op->getOperands(), [&](Value operand) {
+          return !isa<ShapedType>(operand.getType()) ||
+                 dominance->properlyDominates(operand, anchor);
+        });
+        if (hoisted)
+          rewriter.setInsertionPoint(anchor);
+      }
+    }
+  }
+  Location loc = op.getLoc();
+  SmallVector<OpFoldResult> extents;
+  bool affine = preferAffine;
+  for (Range range : op.createLoopRanges(rewriter, loc)) {
+    assert(isZeroInteger(range.offset) && isOneInteger(range.stride) &&
+           "a linalg loop starts at 0 and steps by 1");
+    extents.push_back(range.size);
+    if (Value size = dyn_cast<Value>(range.size))
+      affine = affine && affine::isValidDim(size);
+  }
+  if (hasNonPositiveConstantExtent(extents)) {
+    rewriter.eraseOp(op);
+    return success();
+  }
+  auto existsBeforeAnchor = [&](OpFoldResult extent) {
+    Value size = dyn_cast<Value>(extent);
+    return !size || dominance->properlyDominates(size, anchor);
+  };
+  auto canHoistExtent = [&](OpFoldResult extent) {
+    if (existsBeforeAnchor(extent))
+      return true;
+    auto dim = cast<Value>(extent).getDefiningOp<memref::DimOp>();
+    if (!dim || !existsBeforeAnchor(dim.getSource()))
+      return false;
+    auto type = dyn_cast<MemRefType>(dim.getSource().getType());
+    std::optional<int64_t> index = getConstantIntValue(dim.getIndex());
+    return type && index && *index >= 0 && *index < type.getRank();
+  };
+  if (anchor && !hoisted && llvm::all_of(extents, canHoistExtent)) {
+    rewriter.setInsertionPoint(anchor);
+    for (OpFoldResult &extent : extents) {
+      if (existsBeforeAnchor(extent))
+        continue;
+      auto dim = cast<Value>(extent).getDefiningOp<memref::DimOp>();
+      int64_t index = *getConstantIntValue(dim.getIndex());
+      extent =
+          rewriter.createOrFold<memref::DimOp>(loc, dim.getSource(), index);
+    }
+    if (hasNonPositiveConstantExtent(extents)) {
+      rewriter.eraseOp(op);
+      return success();
+    }
+  }
+  Value clamped = clampOuterExtent(rewriter, loc, extents);
+  affine = affine && (!clamped || affine::isValidSymbol(clamped));
+  // The IR changed above, so the op must become loops from here on.
+  rewriter.setInsertionPoint(op);
+  FailureOr<linalg::LinalgLoops> loops =
+      affine ? linalg::linalgOpToAffineLoops(rewriter, op)
+             : linalg::linalgOpToLoops(rewriter, op);
+  if (affine && failed(loops))
+    loops = linalg::linalgOpToLoops(rewriter, op);
+  if (failed(loops))
+    llvm::report_fatal_error("could not lower a linalg op on buffers to loops");
+  if (clamped) {
+    assert(!loops->empty() && "a nest with a clamped extent has loops");
+    Operation *outer = (*loops)[0];
+    assert(outer->getNumResults() == 0 && "a loop on buffers has no result");
+    assert(llvm::all_of(llvm::drop_begin(*loops),
+                        [&](Operation *loop) {
+                          return outer->isProperAncestor(loop);
+                        }) &&
+           "the first loop holds the others");
+    rewriter.modifyOpInPlace(outer, [&]() {
+      if (auto scfFor = dyn_cast<scf::ForOp>(outer)) {
+        scfFor.setUpperBound(clamped);
+        return;
+      }
+      cast<affine::AffineForOp>(outer).setUpperBound(
+          clamped, AffineMap::get(0, 1, rewriter.getAffineSymbolExpr(0)));
+    });
+  }
+  rewriter.eraseOp(op);
+  return success();
+}
+
+// Upstream's `convert-linalg-to-loops`, but an empty inner loop does not make
+// the outer loop run. See `lowerLinalgOpToLoops`.
+struct LinalgToLoopsPass
+    : public PassWrapper<LinalgToLoopsPass, OperationPass<>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(LinalgToLoopsPass)
+
+  llvm::StringRef getArgument() const override { return "vx-linalg-to-loops"; }
+
+  llvm::StringRef getDescription() const override {
+    return "Lowers linalg ops to scf loops, and skips the loops when an inner "
+           "extent is zero";
+  }
+
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<affine::AffineDialect, arith::ArithDialect,
+                    memref::MemRefDialect, scf::SCFDialect>();
+  }
+
+  struct Lower : public OpInterfaceRewritePattern<linalg::LinalgOp> {
+    using OpInterfaceRewritePattern::OpInterfaceRewritePattern;
+
+    LogicalResult matchAndRewrite(linalg::LinalgOp op,
+                                  PatternRewriter &rewriter) const override {
+      return lowerLinalgOpToLoops(rewriter, op, /*preferAffine=*/false);
+    }
+  };
+
+  void runOnOperation() override {
+    MLIRContext *context = &getContext();
+    RewritePatternSet patterns(context);
+    patterns.add<Lower>(context);
+    memref::DimOp::getCanonicalizationPatterns(patterns, context);
+    affine::AffineApplyOp::getCanonicalizationPatterns(patterns, context);
+    // `Normal`, not the default `Aggressive`, which merges blocks. See
+    // `ExpandStridedMetadataPass`.
+    GreedyRewriteConfig config;
+    config.setRegionSimplificationLevel(GreedySimplifyRegionLevel::Normal);
+    (void)applyPatternsGreedily(getOperation(), std::move(patterns), config);
+  }
+};
+
 // Upstream's `convert-linalg-to-affine-loops` makes an `affine.for` for each
 // loop of a linalg op, with a size of an operand as its bound. A size that a
 // loop computes, such as that of a tensor made in the loop, is not an affine
 // dimension there, and the `affine.for` does not verify. This pass lowers such
-// an op to `scf.for` loops instead, and every other op as upstream does.
+// an op to `scf.for` loops instead, and every other op as upstream does. See
+// `lowerLinalgOpToLoops` for an extent that is zero.
 struct LinalgToAffineLoopsPass
     : public PassWrapper<LinalgToAffineLoopsPass, OperationPass<func::FuncOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(LinalgToAffineLoopsPass)
@@ -14763,8 +15566,8 @@ struct LinalgToAffineLoopsPass
   }
 
   void getDependentDialects(DialectRegistry &registry) const override {
-    registry.insert<affine::AffineDialect, memref::MemRefDialect,
-                    scf::SCFDialect>();
+    registry.insert<affine::AffineDialect, arith::ArithDialect,
+                    memref::MemRefDialect, scf::SCFDialect>();
   }
 
   struct Lower : public OpInterfaceRewritePattern<linalg::LinalgOp> {
@@ -14772,18 +15575,7 @@ struct LinalgToAffineLoopsPass
 
     LogicalResult matchAndRewrite(linalg::LinalgOp op,
                                   PatternRewriter &rewriter) const override {
-      if (!op.hasPureBufferSemantics())
-        return failure();
-      bool affine = true;
-      for (Range range : op.createLoopRanges(rewriter, op.getLoc()))
-        for (OpFoldResult bound : {range.offset, range.size, range.stride})
-          if (Value value = llvm::dyn_cast_if_present<Value>(bound))
-            affine = affine && affine::isValidDim(value);
-      if (failed(affine ? linalg::linalgOpToAffineLoops(rewriter, op)
-                        : linalg::linalgOpToLoops(rewriter, op)))
-        return failure();
-      rewriter.eraseOp(op);
-      return success();
+      return lowerLinalgOpToLoops(rewriter, op, /*preferAffine=*/true);
     }
   };
 
@@ -14946,10 +15738,20 @@ struct ReorderableReductionsPass
 
 // Integer division and remainder stop the program, as Rust does, when the
 // divisor is 0 or a signed `MIN / -1` overflows. LLVM leaves both undefined:
-// x86 raises SIGFPE with no message, and arm64 answers 0 or `MIN` and the
-// program goes on with a wrong value. A divisor that is a constant which
-// cannot fail is not checked, and neither is an operation inside a `linalg`
-// region or a GPU kernel, where `cf.assert` does not lower.
+// x86 raises SIGFPE with no message, arm64 answers 0 or `MIN`, and with a
+// constant divisor LLVM can give any value.
+//
+// A scalar or a vector division gets a `cf.assert` before it. On a vector, the
+// failing condition of each lane is reduced to one bit. A division in the body
+// of a `linalg.generic` gets a loop of its own before the op. The loop reads
+// each element and reduces the failing conditions to one bit, and a
+// `cf.assert` follows it. So the body stays free of side effects, and MLIR can
+// still fuse and tile it. A named op such as `linalg.div` first becomes the
+// `linalg.generic` that does the same.
+//
+// A divisor that is a constant which cannot fail is not checked. Neither is a
+// division in a GPU module, nor a vector or tensor division in a `vx.kernel`,
+// which can run on a device.
 struct CheckIntegerDivisionPass
     : public PassWrapper<CheckIntegerDivisionPass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(CheckIntegerDivisionPass)
@@ -14963,57 +15765,358 @@ struct CheckIntegerDivisionPass
   }
 
   void getDependentDialects(DialectRegistry &registry) const override {
-    registry.insert<cf::ControlFlowDialect, arith::ArithDialect>();
+    registry.insert<affine::AffineDialect, arith::ArithDialect,
+                    cf::ControlFlowDialect, linalg::LinalgDialect,
+                    memref::MemRefDialect, scf::SCFDialect,
+                    vector::VectorDialect>();
+  }
+
+  // Whether `op` divides integers, or takes the remainder.
+  static bool isIntegerDivision(Operation *op) {
+    return isa<arith::DivSIOp, arith::RemSIOp, arith::DivUIOp, arith::RemUIOp,
+               arith::CeilDivSIOp, arith::CeilDivUIOp, arith::FloorDivSIOp>(
+               op) &&
+           isa<IntegerType>(getElementTypeOrSelf(op->getResult(0).getType()));
+  }
+
+  static StringRef zeroMessage(Operation *div) {
+    return isa<arith::RemSIOp, arith::RemUIOp>(div)
+               ? "attempt to calculate the remainder with a divisor of zero"
+               : "attempt to divide by zero";
+  }
+
+  static StringRef overflowMessage(Operation *div) {
+    return isa<arith::RemSIOp, arith::RemUIOp>(div)
+               ? "attempt to calculate the remainder with overflow"
+               : "attempt to divide with overflow";
+  }
+
+  // The checks that `div` needs. A constant divisor needs only the check that
+  // it can fail.
+  struct Checks {
+    bool zero = false;
+    bool overflow = false;
+  };
+
+  static Checks checksOf(Operation *div) {
+    Value rhs = div->getOperand(1);
+    APInt divisor;
+    bool constant = matchPattern(rhs, m_ConstantInt(&divisor));
+    bool isSigned = isa<arith::DivSIOp, arith::RemSIOp, arith::CeilDivSIOp,
+                        arith::FloorDivSIOp>(div);
+    unsigned width = getElementTypeOrSelf(rhs).getIntOrFloatBitWidth();
+    Checks checks;
+    checks.zero = !constant || divisor.isZero();
+    checks.overflow =
+        isSigned && width > 1 && (!constant || divisor.isAllOnes());
+    return checks;
+  }
+
+  // `value` in each lane of `ty`, or `value` itself when `ty` is a scalar.
+  static Value splat(OpBuilder &b, Location loc, Type ty, const APInt &value) {
+    if (auto lanes = dyn_cast<VectorType>(ty))
+      return b.create<arith::ConstantOp>(loc, lanes,
+                                         DenseElementsAttr::get(lanes, value));
+    return b.create<arith::ConstantOp>(loc, b.getIntegerAttr(ty, value));
+  }
+
+  // Whether `rhs` is 0, for each lane of a vector.
+  static Value isZero(OpBuilder &b, Location loc, Value rhs) {
+    unsigned width = getElementTypeOrSelf(rhs).getIntOrFloatBitWidth();
+    Value zero = splat(b, loc, rhs.getType(), APInt::getZero(width));
+    return b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, rhs, zero);
+  }
+
+  // Whether `lhs / rhs` is a signed `MIN / -1`, for each lane of a vector.
+  static Value overflows(OpBuilder &b, Location loc, Value lhs, Value rhs) {
+    Type ty = rhs.getType();
+    unsigned width = getElementTypeOrSelf(ty).getIntOrFloatBitWidth();
+    Value min = splat(b, loc, ty, APInt::getSignedMinValue(width));
+    // A -1 from ConstantIntOp has only 64 one bits. An i128 needs 128, or
+    // MIN / -1 misses the check.
+    Value minusOne = splat(b, loc, ty, APInt::getAllOnes(width));
+    Value isMin =
+        b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, lhs, min);
+    Value isMinusOne =
+        b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, rhs, minusOne);
+    return b.create<arith::AndIOp>(loc, isMin, isMinusOne);
+  }
+
+  // Stops the program with `message` when `failed` holds. `failed` is an i1,
+  // or a vector of them that fails when one lane does.
+  static void assertNot(OpBuilder &b, Location loc, Value failed,
+                        StringRef message) {
+    if (auto lanes = dyn_cast<VectorType>(failed.getType())) {
+      if (lanes.getRank() != 1)
+        failed = b.create<vector::ShapeCastOp>(
+            loc, VectorType::get({lanes.getNumElements()}, b.getI1Type()),
+            failed);
+      failed =
+          b.create<vector::ReductionOp>(loc, vector::CombiningKind::OR, failed);
+    }
+    Value yes = b.create<arith::ConstantIntOp>(loc, b.getI1Type(), 1);
+    Value ok = b.create<arith::XOrIOp>(loc, failed, yes);
+    b.create<cf::AssertOp>(loc, ok, message);
+  }
+
+  // Checks `div`, a division of scalars or of vectors, just before it.
+  static void checkBefore(Operation *div) {
+    Checks checks = checksOf(div);
+    OpBuilder b(div);
+    Location loc = div->getLoc();
+    Value lhs = div->getOperand(0), rhs = div->getOperand(1);
+    if (checks.zero)
+      assertNot(b, loc, isZero(b, loc, rhs), zeroMessage(div));
+    if (checks.overflow)
+      assertNot(b, loc, overflows(b, loc, lhs, rhs), overflowMessage(div));
+  }
+
+  // Checks `div`, in the body of `generic`, for each element, in a loop nest
+  // of its own just before `generic`. The loop nest loads the operands of
+  // `generic` and repeats the part of the body that computes the operands of
+  // `div`.
+  static LogicalResult checkElements(linalg::GenericOp generic,
+                                     Operation *div) {
+    Checks checks = checksOf(div);
+    if (!checks.zero && !checks.overflow)
+      return success();
+    if (!generic.hasPureBufferSemantics())
+      return div->emitOpError("divides integers in a linalg.generic on "
+                              "tensors, and the division check reads buffers "
+                              "only");
+    Block &body = generic.getRegion().front();
+    // The ops of the body that compute the operands of `div`, in order.
+    llvm::SetVector<Operation *> slice;
+    SmallVector<Value> work(div->getOperands());
+    while (!work.empty()) {
+      Operation *def = work.pop_back_val().getDefiningOp();
+      if (!def || def->getBlock() != &body || !slice.insert(def))
+        continue;
+      if (!isMemoryEffectFree(def))
+        return div->emitOpError("has an operand from an op with side effects, "
+                                "and the division check cannot repeat it");
+      work.append(def->operand_begin(), def->operand_end());
+    }
+    SmallVector<Operation *> ordered = slice.takeVector();
+    llvm::sort(ordered, [](Operation *x, Operation *y) {
+      return x->isBeforeInBlock(y);
+    });
+    // The arguments of the body that those ops and `div` read.
+    llvm::SetVector<BlockArgument> read;
+    auto noteArguments = [&](Operation *op) {
+      for (Value v : op->getOperands())
+        if (auto arg = dyn_cast<BlockArgument>(v);
+            arg && arg.getOwner() == &body)
+          read.insert(arg);
+    };
+    for (Operation *op : ordered)
+      noteArguments(op);
+    noteArguments(div);
+
+    OpBuilder b(generic);
+    Location loc = div->getLoc();
+    SmallVector<Value> lower, upper, steps;
+    auto structured = cast<linalg::LinalgOp>(generic.getOperation());
+    for (Range range : structured.createLoopRanges(b, loc)) {
+      lower.push_back(getValueOrCreateConstantIndexOp(b, loc, range.offset));
+      upper.push_back(getValueOrCreateConstantIndexOp(b, loc, range.size));
+      steps.push_back(getValueOrCreateConstantIndexOp(b, loc, range.stride));
+    }
+    Value no = b.create<arith::ConstantIntOp>(loc, b.getI1Type(), 0);
+    SmallVector<Value> none(int(checks.zero) + int(checks.overflow), no);
+    scf::LoopNest nest = scf::buildLoopNest(
+        b, loc, lower, upper, steps, none,
+        [&](OpBuilder &nb, Location at, ValueRange ivs,
+            ValueRange found) -> scf::ValueVector {
+          IRMapping map;
+          for (BlockArgument arg : read) {
+            OpOperand *operand = generic.getMatchingOpOperand(arg);
+            Value source = operand->get();
+            if (!isa<MemRefType>(source.getType())) {
+              map.map(arg, source);
+              continue;
+            }
+            AffineMap indexing = generic.getMatchingIndexingMap(operand);
+            SmallVector<Value> indices;
+            for (unsigned r = 0; r < indexing.getNumResults(); ++r)
+              indices.push_back(nb.create<affine::AffineApplyOp>(
+                  at, indexing.getSubMap({r}), ivs));
+            map.map(arg, nb.create<memref::LoadOp>(at, source, indices));
+          }
+          for (Operation *op : ordered) {
+            if (auto index = dyn_cast<linalg::IndexOp>(op))
+              map.map(index.getResult(), ivs[index.getDim()]);
+            else
+              nb.clone(*op, map);
+          }
+          Value lhs = map.lookupOrDefault(div->getOperand(0));
+          Value rhs = map.lookupOrDefault(div->getOperand(1));
+          scf::ValueVector next;
+          if (checks.zero)
+            next.push_back(nb.create<arith::OrIOp>(at, found[next.size()],
+                                                   isZero(nb, at, rhs)));
+          if (checks.overflow)
+            next.push_back(nb.create<arith::OrIOp>(
+                at, found[next.size()], overflows(nb, at, lhs, rhs)));
+          return next;
+        });
+    b.setInsertionPoint(generic);
+    unsigned k = 0;
+    if (checks.zero)
+      assertNot(b, loc, nest.results[k++], zeroMessage(div));
+    if (checks.overflow)
+      assertNot(b, loc, nest.results[k++], overflowMessage(div));
+    return success();
   }
 
   void runOnOperation() override {
-    SmallVector<Operation *> ops;
+    // A named op, such as `linalg.div`, becomes the `linalg.generic` that does
+    // the same, so the check can read its body.
+    SmallVector<linalg::LinalgOp> named;
+    getOperation().walk([&](linalg::LinalgOp op) {
+      if (!isa<linalg::GenericOp>(op) &&
+          !op->getParentOfType<gpu::GPUModuleOp>() &&
+          !op->getParentOfType<vx::KernelOp>() &&
+          op->walk([](Operation *inner) {
+              return isIntegerDivision(inner) ? WalkResult::interrupt()
+                                              : WalkResult::advance();
+            }).wasInterrupted())
+        named.push_back(op);
+    });
+    IRRewriter rewriter(&getContext());
+    for (linalg::LinalgOp op : named) {
+      rewriter.setInsertionPoint(op);
+      if (failed(linalg::generalizeNamedOp(rewriter, op))) {
+        op->emitOpError("could not become a linalg.generic to check its "
+                        "divisor");
+        return signalPassFailure();
+      }
+    }
+
+    SmallVector<Operation *> before;
+    SmallVector<std::pair<linalg::GenericOp, Operation *>> elements;
     getOperation().walk([&](Operation *op) {
-      if (isa<arith::DivSIOp, arith::RemSIOp, arith::DivUIOp, arith::RemUIOp,
-              arith::CeilDivSIOp, arith::CeilDivUIOp, arith::FloorDivSIOp>(
-              op) &&
-          isa<IntegerType>(op->getResult(0).getType()) &&
-          op->getParentOfType<gpu::GPUModuleOp>() == nullptr &&
-          op->getParentOp()->getDialect()->getNamespace() != "linalg")
+      if (!isIntegerDivision(op) || op->getParentOfType<gpu::GPUModuleOp>())
+        return;
+      Type ty = op->getResult(0).getType();
+      Operation *parent = op->getParentOp();
+      bool inKernel = op->getParentOfType<vx::KernelOp>() != nullptr;
+      if (parent->getDialect()->getNamespace() == "linalg") {
+        auto generic = dyn_cast<linalg::GenericOp>(parent);
+        if (generic && !inKernel && isa<IntegerType>(ty))
+          elements.push_back({generic, op});
+        return;
+      }
+      auto lanes = dyn_cast<VectorType>(ty);
+      if (isa<IntegerType>(ty) || (lanes && !lanes.isScalable() && !inKernel))
+        before.push_back(op);
+    });
+    for (Operation *op : before)
+      checkBefore(op);
+    for (auto [generic, div] : elements)
+      if (failed(checkElements(generic, div)))
+        return signalPassFailure();
+  }
+};
+
+// A `linalg` op takes the size of each of its loops from one operand, and uses
+// it to index the others. So two tensors with different sizes made safe code
+// such as `a @ b` read or write past the end of one of them. The type checker
+// and the MLIR verifier compare the sizes that are numbers. This pass compares
+// the others, the `?` sizes, before the op, and a difference stops the program.
+//
+// The pass runs after a placed region became a `vx.kernel`, so the kernel keeps
+// its "matmul" label. The device libraries refuse a product with sizes that
+// differ, and the CPU copy of the kernel then runs the check. A kernel gets a
+// `cf.assert`, which a device can run, and its message does not give the sizes.
+struct CheckTensorSizesPass
+    : public PassWrapper<CheckTensorSizesPass, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(CheckTensorSizesPass)
+
+  llvm::StringRef getArgument() const override {
+    return "vx-check-tensor-sizes";
+  }
+
+  llvm::StringRef getDescription() const override {
+    return "Traps when the tensors of a linalg op have different sizes";
+  }
+
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<cf::ControlFlowDialect, arith::ArithDialect,
+                    memref::MemRefDialect, vx::VxDialect>();
+  }
+
+  // One dimension of one operand.
+  struct Size {
+    OpOperand *operand = nullptr;
+    int64_t dim = 0;
+
+    int64_t known() const {
+      return cast<MemRefType>(operand->get().getType()).getDimSize(dim);
+    }
+  };
+
+  // Whether both values read the same dimension of the same tensor. A result
+  // tensor gets its sizes from an operand, so it needs no check.
+  static bool sameValue(Value a, Value b) {
+    if (a == b)
+      return true;
+    auto x = a.getDefiningOp<memref::DimOp>();
+    auto y = b.getDefiningOp<memref::DimOp>();
+    return x && y && x.getSource() == y.getSource() && x.getConstantIndex() &&
+           x.getConstantIndex() == y.getConstantIndex();
+  }
+
+  static void check(linalg::LinalgOp op, Size first, Size second) {
+    if (!ShapedType::isDynamic(first.known()) &&
+        !ShapedType::isDynamic(second.known()))
+      return;
+    OpBuilder b(op);
+    Location loc = op.getLoc();
+    Value x =
+        b.createOrFold<memref::DimOp>(loc, first.operand->get(), first.dim);
+    Value y =
+        b.createOrFold<memref::DimOp>(loc, second.operand->get(), second.dim);
+    if (sameValue(x, y))
+      return;
+    const char *message = isa<linalg::MatmulOp>(op) &&
+                                  op.isDpsInput(first.operand) &&
+                                  op.isDpsInput(second.operand)
+                              ? "the inner sizes of a matrix product differ"
+                              : "the sizes of two tensors differ";
+    if (op->getParentOfType<vx::KernelOp>()) {
+      Value ok = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, x, y);
+      b.create<cf::AssertOp>(loc, ok, message);
+      return;
+    }
+    b.create<vx::CheckSameSizeOp>(loc, x, y, message);
+  }
+
+  void runOnOperation() override {
+    SmallVector<linalg::LinalgOp> ops;
+    getOperation().walk([&](linalg::LinalgOp op) {
+      if (op.hasPureBufferSemantics() &&
+          op->getParentOfType<gpu::GPUModuleOp>() == nullptr)
         ops.push_back(op);
     });
-    for (Operation *op : ops) {
-      Value lhs = op->getOperand(0), rhs = op->getOperand(1);
-      auto ty = cast<IntegerType>(rhs.getType());
-      bool isSigned = isa<arith::DivSIOp, arith::RemSIOp, arith::CeilDivSIOp,
-                          arith::FloorDivSIOp>(op);
-      bool isRem = isa<arith::RemSIOp, arith::RemUIOp>(op);
-      APInt divisor;
-      bool constant = matchPattern(rhs, m_ConstantInt(&divisor));
-      OpBuilder b(op);
-      Location loc = op->getLoc();
-      if (!constant || divisor.isZero()) {
-        Value zero = b.create<arith::ConstantIntOp>(loc, ty, 0);
-        Value ok =
-            b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, rhs, zero);
-        b.create<cf::AssertOp>(
-            loc, ok,
-            isRem ? "attempt to calculate the remainder with a divisor of zero"
-                  : "attempt to divide by zero");
-      }
-      if (isSigned && ty.getWidth() > 1 && (!constant || divisor.isAllOnes())) {
-        Value min = b.create<arith::ConstantOp>(
-            loc, b.getIntegerAttr(ty, APInt::getSignedMinValue(ty.getWidth())));
-        // A -1 from ConstantIntOp has only 64 one bits. An i128 needs 128, or
-        // MIN / -1 misses the check.
-        Value minusOne = b.create<arith::ConstantOp>(
-            loc, b.getIntegerAttr(ty, APInt::getAllOnes(ty.getWidth())));
-        Value isMin =
-            b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, lhs, min);
-        Value isMinusOne = b.create<arith::CmpIOp>(
-            loc, arith::CmpIPredicate::eq, rhs, minusOne);
-        Value both = b.create<arith::AndIOp>(loc, isMin, isMinusOne);
-        Value one = b.create<arith::ConstantIntOp>(loc, b.getI1Type(), 1);
-        Value ok = b.create<arith::XOrIOp>(loc, both, one);
-        b.create<cf::AssertOp>(
-            loc, ok,
-            isRem ? "attempt to calculate the remainder with overflow"
-                  : "attempt to divide with overflow");
+    for (linalg::LinalgOp op : ops) {
+      // The first operand dimension that each loop indexes.
+      SmallVector<Size> firstOfLoop(op.getNumLoops());
+      for (OpOperand &operand : op->getOpOperands()) {
+        if (!isa<MemRefType>(operand.get().getType()))
+          continue;
+        AffineMap map = op.getMatchingIndexingMap(&operand);
+        for (auto [dim, index] : llvm::enumerate(map.getResults())) {
+          auto loop = dyn_cast<AffineDimExpr>(index);
+          if (!loop)
+            continue;
+          Size size{&operand, static_cast<int64_t>(dim)};
+          Size &first = firstOfLoop[loop.getPosition()];
+          if (first.operand)
+            check(op, first, size);
+          else
+            first = size;
+        }
       }
     }
   }
@@ -15136,6 +16239,339 @@ struct CheckTensorIndicesPass
       else
         checkRow(cast<memref::ReinterpretCastOp>(op));
     }
+  }
+};
+
+struct CheckTensorAllocsPass
+    : public PassWrapper<CheckTensorAllocsPass, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(CheckTensorAllocsPass)
+
+  llvm::StringRef getArgument() const override {
+    return "vx-check-tensor-allocs";
+  }
+
+  llvm::StringRef getDescription() const override {
+    return "Traps on a negative tensor extent or an overflowing allocation "
+           "size";
+  }
+
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<cf::ControlFlowDialect, arith::ArithDialect,
+                    memref::MemRefDialect>();
+  }
+
+  static constexpr const char *kNegativeMessage =
+      "tensor allocation failed: an extent is negative";
+  static constexpr const char *kOverflowMessage =
+      "tensor allocation failed: the size is more than 2^63 - 1 bytes";
+  static constexpr uint64_t kMaxBytes =
+      static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+
+  struct Dim {
+    std::optional<uint64_t> constant;
+    Value runtime;
+  };
+
+  static uint64_t elementByteSize(Operation *op, Type elem) {
+    if (elem.isIntOrFloat())
+      return (elem.getIntOrFloatBitWidth() + 7) / 8;
+    if (isa<IndexType>(elem))
+      return 8;
+    if (auto inner = dyn_cast<MemRefType>(elem))
+      return 8 * (3 + 2 * static_cast<uint64_t>(inner.getRank()));
+    if (isa<UnrankedMemRefType>(elem))
+      return 16;
+    if (isa<DataLayoutTypeInterface>(elem))
+      return DataLayout::closest(op).getTypeSize(elem).getFixedValue();
+    if (auto vec = dyn_cast<VectorType>(elem))
+      return static_cast<uint64_t>(vec.getNumElements()) *
+             elementByteSize(op, vec.getElementType());
+    llvm_unreachable("unsupported tensor element type");
+  }
+
+  static void emitFalseAssert(OpBuilder &b, Location loc, const char *message) {
+    Value f = b.create<arith::ConstantIntOp>(loc, b.getI1Type(), 0);
+    b.create<cf::AssertOp>(loc, f, message);
+  }
+
+  static std::optional<Dim> checkDynamicExtent(OpBuilder &b, Location loc,
+                                               Value d, Value &zero64Val) {
+    Type i64Ty = b.getI64Type();
+    auto zero64 = [&]() -> Value {
+      if (!zero64Val)
+        zero64Val = b.create<arith::ConstantIntOp>(loc, i64Ty, 0);
+      return zero64Val;
+    };
+    auto checkUnsignedConstant = [&](const APInt &c) -> std::optional<Dim> {
+      if (c.ugt(kMaxBytes)) {
+        emitFalseAssert(b, loc, kOverflowMessage);
+        return std::nullopt;
+      }
+      return Dim{c.getZExtValue(), Value()};
+    };
+    auto checkSignedConstant = [&](const APInt &c) -> std::optional<Dim> {
+      if (c.isNegative()) {
+        emitFalseAssert(b, loc, kNegativeMessage);
+        return std::nullopt;
+      }
+      return checkUnsignedConstant(c);
+    };
+
+    Value v64;
+    if (auto castUI = d.getDefiningOp<arith::IndexCastUIOp>()) {
+      Value in = castUI.getIn();
+      APInt c;
+      if (matchPattern(in, m_ConstantInt(&c)))
+        return checkUnsignedConstant(c);
+      if (auto inTy = dyn_cast<IntegerType>(in.getType())) {
+        if (inTy.getWidth() >= 64) {
+          Value maxVal = b.create<arith::ConstantOp>(
+              loc, b.getIntegerAttr(inTy, APInt(inTy.getWidth(), kMaxBytes)));
+          Value ok = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ule, in,
+                                             maxVal);
+          b.create<cf::AssertOp>(loc, ok, kOverflowMessage);
+        }
+        v64 = in;
+        if (inTy.getWidth() < 64)
+          v64 = b.create<arith::ExtUIOp>(loc, i64Ty, in);
+        else if (inTy.getWidth() > 64)
+          v64 = b.create<arith::TruncIOp>(loc, i64Ty, in);
+        return Dim{std::nullopt, v64};
+      }
+    } else if (auto castSI = d.getDefiningOp<arith::IndexCastOp>()) {
+      Value in = castSI.getIn();
+      APInt c;
+      if (matchPattern(in, m_ConstantInt(&c)))
+        return checkSignedConstant(c);
+      if (auto inTy = dyn_cast<IntegerType>(in.getType())) {
+        if (inTy.getWidth() > 64) {
+          Value zero = b.create<arith::ConstantOp>(
+              loc, b.getIntegerAttr(inTy, APInt(inTy.getWidth(), 0)));
+          Value nonNeg =
+              b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sge, in, zero);
+          b.create<cf::AssertOp>(loc, nonNeg, kNegativeMessage);
+          Value maxVal = b.create<arith::ConstantOp>(
+              loc, b.getIntegerAttr(inTy, APInt(inTy.getWidth(), kMaxBytes)));
+          Value fits = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sle,
+                                               in, maxVal);
+          b.create<cf::AssertOp>(loc, fits, kOverflowMessage);
+          return Dim{std::nullopt, b.create<arith::TruncIOp>(loc, i64Ty, in)};
+        }
+        v64 = inTy.getWidth() < 64
+                  ? b.create<arith::ExtSIOp>(loc, i64Ty, in).getResult()
+                  : in;
+      }
+    } else if (std::optional<int64_t> c = getConstantIntValue(d)) {
+      return checkSignedConstant(APInt(64, static_cast<uint64_t>(*c)));
+    }
+
+    if (!v64)
+      v64 = b.create<arith::IndexCastOp>(loc, i64Ty, d);
+    Value nonNeg =
+        b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sge, v64, zero64());
+    b.create<cf::AssertOp>(loc, nonNeg, kNegativeMessage);
+    return Dim{std::nullopt, v64};
+  }
+
+  static void checkAlloc(Operation *op) {
+    MemRefType ty;
+    ValueRange dynSizes;
+    uint64_t align = 0;
+    if (auto alloc = dyn_cast<memref::AllocOp>(op)) {
+      ty = alloc.getType();
+      dynSizes = alloc.getDynamicSizes();
+      if (auto rawAlign = alloc.getAlignment(); rawAlign && *rawAlign > 0)
+        align = static_cast<uint64_t>(*rawAlign);
+    } else {
+      auto vxAlloc = cast<vx::AllocOp>(op);
+      ty = cast<MemRefType>(vxAlloc.getType());
+      dynSizes = vxAlloc.getDynamicSizes();
+    }
+    assert(align <= kMaxBytes && "alignment fits in signed 64-bit integer");
+
+    OpBuilder b(op);
+    Location loc = op->getLoc();
+    Type i64Ty = b.getI64Type();
+    Value zero64Val;
+    auto zero64 = [&]() -> Value {
+      if (!zero64Val)
+        zero64Val = b.create<arith::ConstantIntOp>(loc, i64Ty, 0);
+      return zero64Val;
+    };
+    auto constI64 = [&](uint64_t v) -> Value {
+      return b.create<arith::ConstantIntOp>(loc, i64Ty,
+                                            static_cast<int64_t>(v));
+    };
+
+    SmallVector<Dim> dims;
+    dims.reserve(ty.getRank());
+    size_t dynIdx = 0;
+    for (int64_t k = 0; k < ty.getRank(); ++k) {
+      if (!ty.isDynamicDim(k)) {
+        int64_t s = ty.getDimSize(k);
+        assert(s >= 0 && "MemRefType static dimension cannot be negative");
+        dims.push_back(Dim{static_cast<uint64_t>(s), Value()});
+        continue;
+      }
+      auto dim = checkDynamicExtent(b, loc, dynSizes[dynIdx++], zero64Val);
+      if (!dim)
+        return;
+      dims.push_back(*dim);
+    }
+
+    uint64_t elemBytes = elementByteSize(op, ty.getElementType());
+    std::optional<uint64_t> prodConst = 1;
+    Value prodDyn;
+
+    auto mulConst = [&](uint64_t factor, bool needValue) -> bool {
+      if (factor == 1)
+        return true;
+      if (factor == 0) {
+        prodConst = 0;
+        prodDyn = Value();
+        return true;
+      }
+      uint64_t limit = kMaxBytes / factor;
+      if (prodConst) {
+        if (*prodConst > limit) {
+          emitFalseAssert(b, loc, kOverflowMessage);
+          return false;
+        }
+        *prodConst *= factor;
+        return true;
+      }
+      Value ok = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sle,
+                                         prodDyn, constI64(limit));
+      b.create<cf::AssertOp>(loc, ok, kOverflowMessage);
+      if (needValue)
+        prodDyn = b.create<arith::MulIOp>(loc, prodDyn, constI64(factor));
+      return true;
+    };
+
+    auto mulDyn = [&](Value factorDyn, bool needValue) {
+      if (prodConst) {
+        if (*prodConst == 0)
+          return;
+        if (*prodConst == 1) {
+          prodConst = std::nullopt;
+          prodDyn = factorDyn;
+          return;
+        }
+        uint64_t limit = kMaxBytes / *prodConst;
+        Value ok = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sle,
+                                           factorDyn, constI64(limit));
+        b.create<cf::AssertOp>(loc, ok, kOverflowMessage);
+        if (needValue)
+          prodDyn =
+              b.create<arith::MulIOp>(loc, factorDyn, constI64(*prodConst));
+        prodConst = std::nullopt;
+        return;
+      }
+      auto mul = b.create<arith::MulUIExtendedOp>(loc, prodDyn, factorDyn);
+      Value hiZero = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq,
+                                             mul.getHigh(), zero64());
+      Value loNonNeg = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sge,
+                                               mul.getLow(), zero64());
+      Value ok = b.create<arith::AndIOp>(loc, hiZero, loNonNeg);
+      b.create<cf::AssertOp>(loc, ok, kOverflowMessage);
+      prodDyn = mul.getLow();
+    };
+
+    // Multiply right to left to match memref stride computation, so a stride
+    // overflow beside a zero outer dimension still traps.
+    for (int64_t k = static_cast<int64_t>(dims.size()) - 1; k >= 0; --k) {
+      bool needValue = (k > 0) || (elemBytes != 1) || (align > 0);
+      if (dims[k].constant) {
+        if (!mulConst(*dims[k].constant, needValue))
+          return;
+      } else {
+        mulDyn(dims[k].runtime, needValue);
+      }
+    }
+
+    if (!mulConst(elemBytes, align > 0))
+      return;
+
+    if (align > 0) {
+      uint64_t maxBeforeAlign = kMaxBytes - align;
+      if (prodConst) {
+        if (*prodConst > maxBeforeAlign) {
+          emitFalseAssert(b, loc, kOverflowMessage);
+          return;
+        }
+      } else {
+        Value ok = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sle,
+                                           prodDyn, constI64(maxBeforeAlign));
+        b.create<cf::AssertOp>(loc, ok, kOverflowMessage);
+      }
+    }
+  }
+
+  void runOnOperation() override {
+    SmallVector<Operation *> ops;
+    getOperation().walk([&](Operation *op) {
+      if (isa<memref::AllocOp, vx::AllocOp>(op) &&
+          op->getParentOp()->getDialect()->getNamespace() != "linalg")
+        ops.push_back(op);
+    });
+    for (Operation *op : ops)
+      checkAlloc(op);
+  }
+};
+
+// The heap allocation of a tensor gives a null pointer when the system has no
+// memory for it, and an index into the tensor then writes near the index times
+// the element size. So the program stops at a null buffer. The pass runs just
+// before finalize-memref-to-llvm, after the small buffers moved to the stack,
+// so it checks only what becomes a `malloc`. A buffer with no element can be
+// null.
+struct CheckHeapAllocsPass
+    : public PassWrapper<CheckHeapAllocsPass, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(CheckHeapAllocsPass)
+
+  llvm::StringRef getArgument() const override {
+    return "vx-check-heap-allocs";
+  }
+
+  llvm::StringRef getDescription() const override {
+    return "Traps on a tensor allocation that gives a null pointer";
+  }
+
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<cf::ControlFlowDialect, arith::ArithDialect,
+                    memref::MemRefDialect>();
+  }
+
+  static constexpr const char *kMessage =
+      "tensor allocation failed: out of memory";
+
+  static void check(memref::AllocOp alloc) {
+    MemRefType ty = alloc.getType();
+    if (ty.hasStaticShape() && ty.getNumElements() == 0)
+      return;
+    OpBuilder b(alloc->getContext());
+    b.setInsertionPointAfter(alloc);
+    Location loc = alloc.getLoc();
+    Value address = b.create<memref::ExtractAlignedPointerAsIndexOp>(
+        loc, alloc.getResult());
+    Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
+    Value ok =
+        b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, address, zero);
+    for (Value size : alloc.getDynamicSizes())
+      ok = b.create<arith::OrIOp>(
+          loc, ok,
+          b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, size, zero));
+    b.create<cf::AssertOp>(loc, ok, kMessage);
+  }
+
+  void runOnOperation() override {
+    SmallVector<memref::AllocOp> allocs;
+    getOperation().walk([&](memref::AllocOp op) {
+      if (op->getParentOfType<gpu::GPUModuleOp>() == nullptr)
+        allocs.push_back(op);
+    });
+    for (memref::AllocOp alloc : allocs)
+      check(alloc);
   }
 };
 
@@ -15459,6 +16895,10 @@ struct LibcExternsToLLVMPass
 // `cf.assert` in a `gpu.module` is left for `convert-gpu-to-nvvm`, which makes
 // it `__assertfail`. The message goes through libc's `write`, so an object that
 // `--action emit-obj` builds needs no Vx runtime library for it.
+//
+// A `vx.check_same_size` becomes a message with both sizes, through libc's
+// `dprintf`. In a program that has a `dprintf` of its own, it becomes a
+// `cf.assert`, and the message does not give the sizes.
 struct LowerHostAssertsPass
     : public PassWrapper<LowerHostAssertsPass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(LowerHostAssertsPass)
@@ -15472,7 +16912,8 @@ struct LowerHostAssertsPass
   }
 
   void getDependentDialects(DialectRegistry &registry) const override {
-    registry.insert<LLVM::LLVMDialect, cf::ControlFlowDialect>();
+    registry.insert<LLVM::LLVMDialect, cf::ControlFlowDialect,
+                    arith::ArithDialect>();
   }
 
   void runOnOperation() override {
@@ -15482,7 +16923,14 @@ struct LowerHostAssertsPass
       if (!op->getParentOfType<gpu::GPUModuleOp>())
         asserts.push_back(op);
     });
-    if (asserts.empty()) {
+    SmallVector<vx::CheckSameSizeOp> sizeChecks;
+    module.walk([&](vx::CheckSameSizeOp op) {
+      // This pass lowers a size check only on the host.
+      assert(!op->getParentOfType<gpu::GPUModuleOp>() &&
+             "a size check is in a gpu.module");
+      sizeChecks.push_back(op);
+    });
+    if (asserts.empty() && sizeChecks.empty()) {
       markAllAnalysesPreserved();
       return;
     }
@@ -15499,7 +16947,57 @@ struct LowerHostAssertsPass
         !named || (declared && declared.isExternal() &&
                    declared.getFunctionType() ==
                        LLVM::LLVMFunctionType::get(i64, {i32, ptr, i64}));
+    // A program can define its own `abort` too. Then a failed assert traps.
+    Operation *namedAbort = module.lookupSymbol("abort");
+    auto declaredAbort = dyn_cast_or_null<LLVM::LLVMFuncOp>(namedAbort);
+    const bool libcAbort =
+        !namedAbort || (declaredAbort && declaredAbort.isExternal() &&
+                        declaredAbort.getFunctionType() ==
+                            LLVM::LLVMFunctionType::get(none, {}));
+    auto stop = [&](OpBuilder &b, Location loc) {
+      if (libcAbort) {
+        auto abortFn = LLVM::lookupOrCreateFn(b, module, "abort", {}, none);
+        assert(succeeded(abortFn) && "C's abort has one declaration");
+        LLVM::CallOp::create(b, loc, *abortFn, ValueRange{});
+      } else {
+        LLVM::Trap::create(b, loc);
+      }
+      LLVM::UnreachableOp::create(b, loc);
+    };
     unsigned count = 0;
+    const bool ownDprintf = module.lookupSymbol("dprintf") != nullptr;
+    for (vx::CheckSameSizeOp op : sizeChecks) {
+      Location loc = op.getLoc();
+      OpBuilder b(op);
+      Value ok = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::eq,
+                                       op.getFirst(), op.getSecond());
+      if (ownDprintf) {
+        asserts.push_back(cf::AssertOp::create(b, loc, ok, op.getMessage()));
+        op.erase();
+        continue;
+      }
+      Block *before = op->getBlock();
+      Block *after = before->splitBlock(op->getNextNode());
+      Block *fail = b.createBlock(after);
+      std::string format = (op.getMessage() + ": %lld and %lld\n").str();
+      format.push_back('\0');
+      Value text = LLVM::createGlobalString(
+          loc, b, ("__vx_assert_msg_" + llvm::Twine(count++)).str(), format,
+          LLVM::Linkage::Internal);
+      auto print = LLVM::lookupOrCreateFn(b, module, "dprintf", {i32, ptr}, i32,
+                                          /*isVarArg=*/true);
+      assert(succeeded(print) && "dprintf has one declaration");
+      Value stderrFd =
+          LLVM::ConstantOp::create(b, loc, i32, b.getI32IntegerAttr(2));
+      Value first = arith::IndexCastOp::create(b, loc, i64, op.getFirst());
+      Value second = arith::IndexCastOp::create(b, loc, i64, op.getSecond());
+      LLVM::CallOp::create(b, loc, *print,
+                           ValueRange{stderrFd, text, first, second});
+      stop(b, loc);
+      b.setInsertionPointToEnd(before);
+      cf::CondBranchOp::create(b, loc, ok, after, fail);
+      op.erase();
+    }
     for (cf::AssertOp op : asserts) {
       Location loc = op.getLoc();
       Block *before = op->getBlock();
@@ -15530,10 +17028,7 @@ struct LowerHostAssertsPass
           LLVM::CallOp::create(b, loc, *write, ValueRange{text, size});
         }
       }
-      auto abortFn = LLVM::lookupOrCreateFn(b, module, "abort", {}, none);
-      assert(succeeded(abortFn) && "C's abort has one declaration");
-      LLVM::CallOp::create(b, loc, *abortFn, ValueRange{});
-      LLVM::UnreachableOp::create(b, loc);
+      stop(b, loc);
       b.setInsertionPointToEnd(before);
       cf::CondBranchOp::create(b, loc, op.getArg(), after, fail);
       op.erase();
@@ -15711,11 +17206,19 @@ static std::unique_ptr<Pass> createLifetimeMarkersOnAllocasPass() {
 // so a callee is measured after its own calls were inlined, and every inlined
 // call adds at most that many operations. LLVM's inliner still runs
 // afterwards, at -O1 and above, and weighs the remaining calls itself.
+//
+// A callee of more than `kMaxCallingOps` operations that still makes calls is
+// also left to LLVM. Such a callee is often the slow path of a fast path,
+// such as the part of `RefArena::alloc` that allocates a chunk. Inlined here,
+// it makes the fast path too large for anything to inline. A callee that makes
+// no calls, such as the hash of a key, is inlined here: it folds with the
+// values of its caller, which LLVM's inliner does not see in its measure.
 struct BoundedInlinerPass
     : public PassWrapper<BoundedInlinerPass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(BoundedInlinerPass)
 
   static constexpr unsigned kMaxInlinedOps = 200;
+  static constexpr unsigned kMaxCallingOps = 50;
 
   llvm::StringRef getArgument() const override { return "vx-inline"; }
 
@@ -15748,8 +17251,12 @@ struct BoundedInlinerPass
             name && name.getValue() == "noinline")
           return false;
     unsigned ops = 0;
-    body->walk([&](Operation *) { ++ops; });
-    return ops <= kMaxInlinedOps;
+    bool calls = false;
+    body->walk([&](Operation *op) {
+      ++ops;
+      calls |= isa<CallOpInterface>(op);
+    });
+    return ops <= kMaxInlinedOps && (ops <= kMaxCallingOps || !calls);
   }
 
   void runOnOperation() override {
@@ -15764,16 +17271,247 @@ struct BoundedInlinerPass
   }
 };
 
+// LLVM's inliner and `vx-inline` never inline a function into itself. GCC
+// does, and in a function that walks a tree that removes most calls: half the
+// nodes of a full binary tree are leaves.
+//
+// This pass copies the body of a small function into each call that it makes
+// to itself, and then into each call in the copies, `kLevels` times. The
+// copies come from the body as it was before the pass. A function with two
+// such calls then holds 1 + 2 + 4 copies of its body and makes 8 calls, each
+// `kLevels + 1` levels further down. The pass stops before the function grows
+// past `kMaxGrownOps` operations.
+struct RecursionInlinerPass
+    : public PassWrapper<RecursionInlinerPass, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(RecursionInlinerPass)
+
+  static constexpr unsigned kLevels = 2;
+  static constexpr unsigned kMaxOps = 100;
+  static constexpr unsigned kMaxGrownOps = 800;
+
+  llvm::StringRef getArgument() const override { return "vx-inline-recursion"; }
+
+  llvm::StringRef getDescription() const override {
+    return "Inlines a small function into the calls it makes to itself, two "
+           "levels deep";
+  }
+
+  static unsigned countOps(Region &body) {
+    unsigned ops = 0;
+    body.walk([&](Operation *) { ++ops; });
+    return ops;
+  }
+
+  static SmallVector<func::CallOp> callsToItself(func::FuncOp f) {
+    SmallVector<func::CallOp> calls;
+    f.walk([&](func::CallOp call) {
+      if (call.getCallee() == f.getSymName())
+        calls.push_back(call);
+    });
+    return calls;
+  }
+
+  // The checks of `BoundedInlinerPass::worthInlining`, and the size limit.
+  static bool mayCopy(func::FuncOp f) {
+    if (f.isExternal())
+      return false;
+    Region &body = f.getBody();
+    if (body.hasOneBlock() &&
+        (body.front().empty() || !isa<func::ReturnOp>(body.front().back())))
+      return false;
+    if (auto passthrough = f->getAttrOfType<ArrayAttr>("passthrough"))
+      for (Attribute a : passthrough)
+        if (auto name = dyn_cast<StringAttr>(a);
+            name && name.getValue() == "noinline")
+          return false;
+    return countOps(body) <= kMaxOps;
+  }
+
+  void runOnOperation() override {
+    InlinerInterface interface(&getContext());
+    InlinerConfig config;
+    for (auto f : getOperation().getOps<func::FuncOp>()) {
+      if (!mayCopy(f) || callsToItself(f).empty())
+        continue;
+      func::FuncOp original = f.clone();
+      unsigned originalOps = countOps(original.getBody());
+      for (unsigned level = 0; level < kLevels; ++level) {
+        SmallVector<func::CallOp> calls = callsToItself(f);
+        if (calls.empty() ||
+            countOps(f.getBody()) + calls.size() * originalOps > kMaxGrownOps)
+          break;
+        for (func::CallOp call : calls)
+          if (succeeded(inlineCall(interface, config.getCloneCallback(), call,
+                                   original, &original.getBody())))
+            call.erase();
+      }
+      original.erase();
+    }
+  }
+};
+
+// A loop that computes a variable from its own value, as `s = (s * A + B) % C`,
+// waits for each remainder before it starts the next one. LLVM computes a
+// remainder by a constant as `x - (x * magic >> k) * C`, three multiplications
+// in a row. When `s * A + B` stays below 2^32, the same remainder is the high
+// half of `(s * (A * M) + B * M) * C`, with `M = 2^64 / C + 1` and the first
+// products taken modulo 2^64 (Lemire, Kaser and Kurz, "Faster Remainder by
+// Direct Computation", 2019). That is two multiplications in a row.
+//
+// The pass rewrites an `i32` `arith.remui` by a constant that is not a power
+// of two, when the remainder goes back to a local variable and its dividend is
+// `s * A + B` for a load `s` of the same variable. Each value stored to the
+// variable must be a constant or a remainder by a constant, and the largest
+// one must keep `s * A + B` below 2^32. Only such a chain changes: no
+// vectorizer can vectorize it, and LLVM's own form vectorizes better.
+struct RemainderByMultiplyPass
+    : public PassWrapper<RemainderByMultiplyPass, OperationPass<func::FuncOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(RemainderByMultiplyPass)
+
+  llvm::StringRef getArgument() const override {
+    return "vx-remainder-by-multiply";
+  }
+
+  llvm::StringRef getDescription() const override {
+    return "Computes a remainder by a constant that a loop feeds back to its "
+           "own variable as the high half of a product";
+  }
+
+  // `rem` becomes the high half of `(s * a * m + b * m) * c`.
+  struct Rewrite {
+    arith::RemUIOp rem;
+    Value s;
+    uint64_t a;
+    uint64_t b;
+    uint64_t c;
+  };
+
+  static std::optional<uint64_t> constantOf(Value v) {
+    APInt value;
+    if (!matchPattern(v, m_ConstantInt(&value)) || value.getActiveBits() > 64)
+      return std::nullopt;
+    return value.getZExtValue();
+  }
+
+  // The largest value of `variable`, when only loads and stores use it and
+  // each stored value is a constant or a remainder by a constant.
+  static std::optional<uint64_t> largestValue(memref::AllocaOp variable) {
+    uint64_t largest = 0;
+    for (Operation *user : variable->getUsers()) {
+      if (isa<memref::LoadOp>(user))
+        continue;
+      auto store = dyn_cast<memref::StoreOp>(user);
+      if (!store || store.getMemRef() != variable.getResult())
+        return std::nullopt;
+      Value stored = store.getValueToStore();
+      std::optional<uint64_t> bound;
+      if (auto rem = stored.getDefiningOp<arith::RemUIOp>()) {
+        if (std::optional<uint64_t> c = constantOf(rem.getRhs()); c && *c > 0)
+          bound = *c - 1;
+      } else {
+        bound = constantOf(stored);
+      }
+      if (!bound)
+        return std::nullopt;
+      largest = std::max(largest, *bound);
+    }
+    return largest;
+  }
+
+  // `x` as `s * a + b` for a load `s`, with `a` and `b` constants. The
+  // canonicalizer puts the constant on the right of `+` and `*`.
+  static std::optional<std::tuple<memref::LoadOp, uint64_t, uint64_t>>
+  loadTimesPlus(Value x) {
+    uint64_t a = 1;
+    uint64_t b = 0;
+    if (auto add = x.getDefiningOp<arith::AddIOp>()) {
+      std::optional<uint64_t> k = constantOf(add.getRhs());
+      if (!k)
+        return std::nullopt;
+      b = *k;
+      x = add.getLhs();
+    }
+    if (auto mul = x.getDefiningOp<arith::MulIOp>()) {
+      std::optional<uint64_t> k = constantOf(mul.getRhs());
+      if (!k)
+        return std::nullopt;
+      a = *k;
+      x = mul.getLhs();
+    }
+    auto load = x.getDefiningOp<memref::LoadOp>();
+    if (!load || a == 0)
+      return std::nullopt;
+    return std::make_tuple(load, a, b);
+  }
+
+  void runOnOperation() override {
+    SmallVector<Rewrite> rewrites;
+    getOperation().walk([&](arith::RemUIOp rem) {
+      if (!rem.getType().isInteger(32))
+        return;
+      std::optional<uint64_t> c = constantOf(rem.getRhs());
+      if (!c || *c < 2 || llvm::isPowerOf2_64(*c))
+        return;
+      auto parts = loadTimesPlus(rem.getLhs());
+      if (!parts)
+        return;
+      auto [load, a, b] = *parts;
+      auto variable = load.getMemRef().getDefiningOp<memref::AllocaOp>();
+      if (!variable || variable.getType().getRank() != 0)
+        return;
+      bool storedBack = llvm::any_of(rem->getUsers(), [&](Operation *user) {
+        auto store = dyn_cast<memref::StoreOp>(user);
+        return store && store.getMemRef() == variable.getResult() &&
+               store.getValueToStore() == rem.getResult();
+      });
+      if (!storedBack)
+        return;
+      std::optional<uint64_t> largest = largestValue(variable);
+      if (!largest || b > UINT32_MAX || *largest > (UINT32_MAX - b) / a)
+        return;
+      rewrites.push_back({rem, load.getResult(), a, b, *c});
+    });
+
+    for (Rewrite &r : rewrites) {
+      OpBuilder b(r.rem);
+      Location loc = r.rem.getLoc();
+      Type i64 = b.getI64Type();
+      Type i128 = b.getIntegerType(128);
+      uint64_t m = UINT64_MAX / r.c + 1;
+      Value t =
+          b.create<arith::MulIOp>(loc, b.create<arith::ExtUIOp>(loc, i64, r.s),
+                                  b.create<arith::ConstantIntOp>(
+                                      loc, i64, static_cast<int64_t>(r.a * m)));
+      if (r.b != 0)
+        t = b.create<arith::AddIOp>(
+            loc, t,
+            b.create<arith::ConstantIntOp>(loc, i64,
+                                           static_cast<int64_t>(r.b * m)));
+      Value product = b.create<arith::MulIOp>(
+          loc, b.create<arith::ExtUIOp>(loc, i128, t),
+          b.create<arith::ConstantIntOp>(loc, i128, static_cast<int64_t>(r.c)));
+      Value high = b.create<arith::ShRUIOp>(
+          loc, product, b.create<arith::ConstantIntOp>(loc, i128, 64));
+      Value remainder = b.create<arith::TruncIOp>(loc, r.rem.getType(), high);
+      r.rem.replaceAllUsesWith(remainder);
+      r.rem.erase();
+    }
+  }
+};
+
 } // namespace
 
 namespace mlir {
 namespace vx {
 std::unique_ptr<Pass> createExpandNarrowFloatsPass();
 std::unique_ptr<Pass> createCAbiPass();
+std::unique_ptr<Pass> createRemoveUnseenDropScopesPass();
 
 void registerVxPasses() {
+  registerSimdTargets();
   mlir::registerPass(createExpandNarrowFloatsPass);
   mlir::registerPass(createCAbiPass);
+  mlir::registerPass(createRemoveUnseenDropScopesPass);
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
     return std::make_unique<ConvertVxToStandardPass>();
   });
@@ -15805,13 +17543,25 @@ void registerVxPasses() {
     return std::make_unique<LinalgToAffineLoopsPass>();
   });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
+    return std::make_unique<LinalgToLoopsPass>();
+  });
+  mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
     return std::make_unique<ReorderableReductionsPass>();
   });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
     return std::make_unique<CheckIntegerDivisionPass>();
   });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
+    return std::make_unique<CheckTensorSizesPass>();
+  });
+  mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
     return std::make_unique<CheckTensorIndicesPass>();
+  });
+  mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
+    return std::make_unique<CheckTensorAllocsPass>();
+  });
+  mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
+    return std::make_unique<CheckHeapAllocsPass>();
   });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
     return std::make_unique<HideProgramSymbolsPass>();
@@ -15834,6 +17584,12 @@ void registerVxPasses() {
   });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
     return std::make_unique<BoundedInlinerPass>();
+  });
+  mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
+    return std::make_unique<RecursionInlinerPass>();
+  });
+  mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
+    return std::make_unique<RemainderByMultiplyPass>();
   });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
     return createFlattenSpirvKernelArgsPass();

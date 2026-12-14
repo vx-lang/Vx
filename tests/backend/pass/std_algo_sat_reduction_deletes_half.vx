@@ -1,0 +1,68 @@
+//===- std_algo_sat_reduction_deletes_half.vx - Vx Compiler ---------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The SAT solver of `std::algo::sat` learns a clause at each conflict. From time to time, a
+// reduction deletes learned clauses: those of the highest LBDs, while they make at most half of the
+// clauses that it can delete. The LBD of a clause is the number of decision levels of its
+// literals, counted up to 64. In a random formula of 2000 variables and 19850 clauses of 4
+// literals, most learned clauses have an LBD of 64. They make more than half, so the reduction
+// deletes the oldest of them, half of the clauses that it can delete. Without this, it deletes
+// none, and the solver keeps each clause that it learned. A step limit stops the search after a
+// few reductions.
+//
+// EXPECT: random: unknown conflicts=13260 reductions=5 learned=3184;
+import std::algo::sat;
+import std::vec;
+
+// The next number of a linear congruential generator.
+fn next_random(state : &mut u64) -> u64 {
+  *state = *state * 6364136223846793005u64 + 1442695040888963407u64;
+  return *state;
+}
+
+fn main() -> i32 {
+  let n = 2000;
+  let mut state : u64 = 4945u64;
+  let mut s = Solver::new();
+  for _v in 0..n {
+    s.new_var();
+  }
+  for _i in 0..19850 {
+    let mut c = Vec<i32>::new();
+    for _j in 0..4 {
+      let r = next_random(&mut state);
+      let v = ((r >> 33u64) % (n as u64)) as i32 + 1;
+      if ((r >> 32u64) & 1u64) == 1u64 {
+        c.push(-v);
+      } else {
+        c.push(v);
+      }
+    }
+    s.add_clause(&c);
+  }
+  s.set_step_limit(2000000i64);
+  print!("random: ");
+  match s.solve() {
+    Answer::Sat => {
+      print!("sat");
+    },
+    Answer::Unsat => {
+      print!("unsat");
+    },
+    Answer::Unknown => {
+      print!("unknown");
+    }
+  }
+  print!(" conflicts=");
+  print(s.num_conflicts());
+  print!(" reductions=");
+  print(s.num_reductions());
+  print!(" learned=");
+  print(s.num_learned());
+  println!(";");
+  return 0;
+}

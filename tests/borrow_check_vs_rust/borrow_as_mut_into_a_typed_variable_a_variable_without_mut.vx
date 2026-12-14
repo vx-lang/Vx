@@ -1,0 +1,12 @@
+// The program takes a `&mut` borrow of a variable that has no `mut`, and writes through it.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/borrowck-mut-addr-of-imm-var.rs.
+//
+// RUST: E0596
+// VX: E4010
+fn main() -> i32 {
+  let x : i64 = 3i64;
+  let y : &mut i64 = &mut x;
+  *y = 5i64;
+  println!("{}", *y);
+  return 0;
+}

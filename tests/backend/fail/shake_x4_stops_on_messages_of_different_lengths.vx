@@ -1,0 +1,22 @@
+// RUN: not vxc -O2 --package vx_pqc=packages/vx_pqc %s --run 2>&1 | FileCheck %s
+//
+// The four-way SHAKE of `vx_pqc::shake_x4` takes four messages of the same length. Here the
+// third message is one byte longer than the others, so the program stops.
+//
+// CHECK: KeccakX4: the four parts of absorb have different lengths
+
+import core::slice;
+import std::vec;
+import vx_pqc::shake_x4;
+
+fn main() -> i32 {
+  let mut m = Vec<u8>::with_capacity(4);
+  for i in 0..4 {
+    m.push(i as u8);
+  }
+  let (o0, o1, o2, o3) = shake128_x4(
+    &m.slice(0, 3), &m.slice(0, 3), &m.slice(0, 4), &m.slice(0, 3), 32
+  );
+  println!("{} {} {} {}", o0[0], o1[0], o2[0], o3[0]);
+  return 0;
+}

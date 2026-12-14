@@ -1,0 +1,128 @@
+//===- a_call_in_a_loop_that_stores_through_a_local_reference_keeps_the_vec_borrowed.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// In one pass of a loop, a call stores a reference to an element of `v` through a `&mut` reference
+// to a holder. The holder still has the stored reference in the next pass, so the `push` there is
+// an error. The `&mut` reference comes from `&mut h`, from a parameter, or from a struct field.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+import std::vec;
+
+struct Holder {
+  r : &i64,
+}
+
+struct Links {
+  left : &mut Holder,
+}
+
+// Stores the reference `x` in the holder `h`.
+fn keep(h : &mut Holder, x : &i64) -> bool {
+  h.r = x;
+  return true;
+}
+
+// `hr` is a `&mut` reference to `h` from before the loop, and the call stores through `hr`.
+fn a_call_through_a_local_reference_before_the_loop(v : &mut Vec<i64>) -> i64 {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let hr = &mut h;
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      keep(hr, v.get_ref(0));
+    }
+  }
+  return *h.r;
+}
+
+// Here the `if` block in the loop body declares `hr`.
+fn a_call_through_a_local_reference_inside_the_loop(v : &mut Vec<i64>) -> i64 {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      let hr = &mut h;
+      keep(hr, v.get_ref(0));
+    }
+  }
+  return *h.r;
+}
+
+// `&mut *p` makes `hr` point at the holder of the caller, which the parameter `p` points at.
+fn a_call_through_a_reborrowed_parameter_inside_the_loop(p : &mut Holder, v : &mut Vec<i64>) -> void {
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      let hr = &mut *p;
+      keep(hr, v.get_ref(0));
+    }
+  }
+}
+
+// `hr` gets the value of the parameter `p`, so the call stores into the holder of the caller.
+fn a_parameter_copied_into_a_local_reference(p : &mut Holder, v : &mut Vec<i64>) -> void {
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      let hr = p;
+      keep(hr, v.get_ref(0));
+    }
+  }
+}
+
+// `hr` gets its value from the field `links.left`, which points at `h`.
+fn a_local_reference_read_from_a_struct_field(v : &mut Vec<i64>) -> i64 {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let links = Links {
+    left : &mut h
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      let hr = links.left;
+      keep(hr, v.get_ref(0));
+    }
+  }
+  return *h.r;
+}
+
+// A struct of the loop body holds `&mut h` in its field `left`, and the call stores through it.
+fn a_local_struct_with_a_reference_to_the_holder(v : &mut Vec<i64>) -> i64 {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      let links = Links {
+        left : &mut h
+      };
+      keep(links.left, v.get_ref(0));
+    }
+  }
+  return *h.r;
+}
+
+fn main() -> i32 {
+  return 0;
+}

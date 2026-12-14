@@ -21,7 +21,7 @@
 #                take the boolean operators and not arithmetic. Every value is
 #                a small integer its type holds exactly, so the comparison is
 #                equality. Each declared type has its own region, and every
-#                region is run: thirteen of them through the dispatch ABI, one
+#                region is run: fourteen of them through the dispatch ABI, one
 #                at a time, and the whole program through vxc's driver on both
 #                backends, which prints one sum per type. i4 and u4 ride in one
 #                byte each, so their ABI tag names i8 and the values compared
@@ -349,7 +349,7 @@ build_program elementwise
 # after it onto its neighbour's kernel: with bool at index 10 the run drove the
 # i4 region with one-byte bool descriptors, and both backends then matched an
 # all-ones reference without the bool region ever running.
-EW_DTYPES=(f32 f16 i8 u8 i16 u16 i32 u32 i64 u64 i4 u4 bool)
+EW_DTYPES=(f32 f16 i8 u8 i16 u16 i32 u32 i64 u64 i4 u4 bool bf16)
 ew_regions="$(wc -l <"$OUT/elementwise/order.txt")"
 if [ "${#EW_DTYPES[@]}" != "$ew_regions" ]; then
   echo "error: elementwise.vx declares $ew_regions regions and this list names" >&2
@@ -643,7 +643,7 @@ echo "    cpu: $slot_cpu_answer(the same numbers)"
 
 # The whole program, through the compiler's own driver on both backends, which
 # prints one sum per declared type. Every type rides through the ABI above too,
-# so this is a second, independent way to see the same thirteen regions: a
+# so this is a second, independent way to see the same fourteen regions: a
 # region added to the program without a case in the list above still has to
 # produce the same number here.
 echo "==> the whole program on both backends, one sum per declared type"
@@ -741,7 +741,9 @@ fi
 echo "    the second region with f32 descriptors does not match, as it must not"
 
 echo "==> sabotage 5: the whole-program comparison notices a changed line"
-sed 's/1024 *$/1025/' "$OUT/elementwise.cpu.out" \
+# The last number is a type's sum, and which type is last depends on the machine
+# model's own list, so the whole line is read rather than a literal matched.
+awk '{$NF = $NF + 1; print}' "$OUT/elementwise.cpu.out" \
   >"$OUT/elementwise.tampered.out"
 if diff -q "$OUT/elementwise.cpu.out" "$OUT/elementwise.tampered.out" \
   >/dev/null; then

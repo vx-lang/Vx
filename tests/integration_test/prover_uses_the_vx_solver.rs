@@ -178,10 +178,11 @@ fn the_vx_solver_gives_the_errors_of_z3() {
 /// the one of `get-value` and `get-proof` that does not fit the answer.
 fn false_library(dir: &Path, answer: &str) -> PathBuf {
     let source = dir.join(format!("{answer}.c"));
+    // The reply to `check-sat`, `get-info :steps`, `get-value` and `get-proof`.
     let reply = if answer == "sat" {
-        "sat\\n((nothing 0))\\n(error \\\"no proof\\\")\\n"
+        "sat\\n(:steps 1)\\n((nothing 0))\\n(error \\\"no proof\\\")\\n"
     } else {
-        "unsat\\n(error \\\"no values\\\")\\n(proof\\n1000000 0 1 0\\n)\\n"
+        "unsat\\n(:steps 1)\\n(error \\\"no values\\\")\\n(proof\\n1000000 0 1 0\\n)\\n"
     };
     std::fs::write(
         &source,
@@ -252,9 +253,24 @@ fn both_solvers_give_the_errors_of_z3_and_report_a_false_answer() {
     let lib = library();
     let from_z3 = check(dir.path(), "z3", &lib, &dir.path().join("z3"));
 
+    // With the solver written in Vx alone, each line of calls.txt has its answer, its time and its
+    // steps. A query that needs a search takes steps.
+    let _from_vx = check(dir.path(), "vx", &lib, &dir.path().join("vx"));
+    let calls = std::fs::read_to_string(dir.path().join("vx").join("calls.txt"))
+        .expect("failed to read calls.txt");
+    for line in calls.lines() {
+        let words: Vec<&str> = line.split(' ').collect();
+        assert_eq!(words.len(), 4, "{line}");
+        assert!(words[3].parse::<u64>().is_ok(), "{line}");
+    }
+    assert!(
+        calls.lines().any(|l| !l.ends_with(" 0")),
+        "no query took a step:\n{calls}"
+    );
+
     // With the true library, the two solvers agree, so vxc prints the errors of z3 and no more.
     // Each line of calls.txt has the answer of z3 and its time, and then the answer of the solver
-    // written in Vx and its time. The two answers are the same.
+    // written in Vx, its time and its steps. The two answers are the same.
     let from_both = check(dir.path(), "both", &lib, &dir.path().join("both"));
     assert_eq!(from_both, from_z3);
     let calls = std::fs::read_to_string(dir.path().join("both").join("calls.txt"))
@@ -262,8 +278,9 @@ fn both_solvers_give_the_errors_of_z3_and_report_a_false_answer() {
     assert!(calls.lines().count() >= 5, "{calls}");
     for line in calls.lines() {
         let words: Vec<&str> = line.split(' ').collect();
-        assert_eq!(words.len(), 5, "{line}");
+        assert_eq!(words.len(), 6, "{line}");
         assert_eq!(words[1], words[3], "{line}");
+        assert!(words[5].parse::<u64>().is_ok(), "{line}");
     }
 
     // This library answers unsat to each query, with a proof that does not pass. The errors are

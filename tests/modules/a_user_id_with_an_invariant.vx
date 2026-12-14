@@ -1,0 +1,14 @@
+//===- a_user_id_with_an_invariant.vx - Vx Compiler --------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Declares `UserId`, a struct with an invariant. Its name starts with "U".
+
+struct UserId {
+  number : i64,
+
+  invariant 0i64 < number,
+}

@@ -1,0 +1,116 @@
+//===- nat_matches_lean.vx - Vx Lean frontend ---------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `Nat` through lean_core/nat.vx. nat_matches_lean.lean prints the same lines with Lean's own
+// operations, and the runner compares the two outputs. The values are around 2^32, 2^64 and
+// 2^128, so that each operation gets a `Small` and a `Big` value, and a result that moves from
+// one to the other.
+import lean_core::nat;
+import std::string;
+import std::vec;
+
+// The `Nat` of a decimal literal.
+macro_rules n {
+  ($text : expr) => {
+    nat_of_decimal(&String::from_literal($text))
+  };
+}
+
+fn r(a : &Nat) -> String {
+  return nat_repr(a);
+}
+
+fn check_pair(a : &Nat, b : &Nat) -> void {
+  println!("{} {}: {} {} {} {} {} {} {} {} {} {} {} {}", r(a), r(b), r(&lean_nat_add(a, b)), r(&lean_nat_sub(a, b)), r(&lean_nat_mul(a, b)), r(&lean_nat_div(a, b)), r(&lean_nat_mod(a, b)), lean_nat_dec_lt(a, b), lean_nat_dec_le(a, b), lean_nat_dec_eq(a, b), r(&lean_nat_land(a, b)), r(&lean_nat_lor(a, b)), r(&lean_nat_lxor(a, b)), r(&lean_nat_gcd(a, b)));
+}
+
+fn check_one(a : &Nat) -> void {
+  println!("{}: {} {} {} {} {} {} {} {} {} {} {} {} {}", r(a), r(&lean_nat_succ(a)), r(&lean_nat_pred(a)), r(&lean_nat_log2(a)), lean_uint8_of_nat(a), lean_uint16_of_nat(a), lean_uint32_of_nat(a), lean_uint64_of_nat(a), lean_usize_of_nat(a), lean_int8_of_nat(a), lean_int16_of_nat(a), lean_int32_of_nat(a), lean_int64_of_nat(a), lean_isize_of_nat(a));
+}
+
+fn check_shift(a : &Nat, s : &Nat) -> void {
+  println!("{} {}: {} {}", r(a), r(s), r(&lean_nat_shiftl(a, s)), r(&lean_nat_shiftr(a, s)));
+}
+
+// A left shift by 2^64 stops the program, so this checks only the right shift.
+fn check_shift_right(a : &Nat, s : &Nat) -> void {
+  println!("{} >>> {}: {}", r(a), r(s), r(&lean_nat_shiftr(a, s)));
+}
+
+fn check_pow(a : &Nat, e : &Nat) -> void {
+  println!("{} ^ {}: {}", r(a), r(e), r(&lean_nat_pow(a, e)));
+}
+
+fn check_pow_mod(b : &Nat, e : &Nat, m : &Nat) -> void {
+  println!("{} ^ {} % {}: {}", r(b), r(e), r(m), r(&lean_nat_powmod(b, e, m)));
+}
+
+fn small(v : u64) -> Nat {
+  return lean_uint64_to_nat(v);
+}
+
+fn main() -> i32 {
+  let mut values = Vec<Nat>::new();
+  values.push(small(0u64));
+  values.push(small(1u64));
+  values.push(small(2u64));
+  values.push(small(7u64));
+  values.push(small(4294967295u64));
+  values.push(small(4294967296u64));
+  values.push(small(18446744073709551615u64));
+  values.push(n!("18446744073709551616"));
+  values.push(n!("18446744073709551617"));
+  values.push(n!("340282366920938463463374607431768211455"));
+  values.push(n!("1267650600228229401496703205376"));
+  values.push(n!("717897987691852588770249"));
+  values.push(n!("170141183460469231731687303715884105727"));
+
+  for i in 0..values.len() {
+    check_one(values.get_ref(i));
+  }
+  for i in 0..values.len() {
+    for j in 0..values.len() {
+      check_pair(values.get_ref(i), values.get_ref(j));
+    }
+  }
+  let mut shifts = Vec<Nat>::new();
+  for s in [0u64, 1u64, 31u64, 32u64, 63u64, 64u64, 65u64, 100u64, 200u64] {
+    shifts.push(small(s));
+  }
+  for i in 0..values.len() {
+    for j in 0..shifts.len() {
+      check_shift(values.get_ref(i), shifts.get_ref(j));
+    }
+  }
+  let p64 = n!("18446744073709551616");
+  check_shift(&small(0u64), &p64);
+  check_shift_right(&n!("1267650600228229401496703205376"), &p64);
+
+  let mut bases = Vec<Nat>::new();
+  for v in [0u64, 1u64, 2u64, 3u64, 7u64] {
+    bases.push(small(v));
+  }
+  bases.push(n!("18446744073709551616"));
+  bases.push(n!("717897987691852588770249"));
+  for i in 0..bases.len() {
+    for e in [0u64, 1u64, 2u64, 3u64, 10u64, 64u64, 100u64] {
+      check_pow(bases.get_ref(i), &small(e));
+    }
+  }
+  check_pow(&small(0u64), &p64);
+  check_pow(&small(1u64), &p64);
+
+  check_pow_mod(&small(3u64), &n!("1606938044258990275541962092341162602522202993782792835301376"), &small(1000007u64));
+  check_pow_mod(&n!("1267650600228229401496703205376"), &n!("717897987691852588770249"), &n!("170141183460469231731687303715884105727"));
+  check_pow_mod(&small(2u64), &p64, &n!("18446744073709551617"));
+  check_pow_mod(&small(5u64), &small(0u64), &small(1u64));
+  check_pow_mod(&small(5u64), &small(0u64), &small(7u64));
+  check_pow_mod(&small(0u64), &small(0u64), &small(7u64));
+  check_pow_mod(&small(7u64), &small(10u64), &small(0u64));
+  check_pow_mod(&p64, &small(3u64), &small(0u64));
+  return 0;
+}

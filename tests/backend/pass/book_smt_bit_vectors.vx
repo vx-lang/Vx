@@ -16,8 +16,8 @@
 // CHECK-NEXT: {{^}} (y #x000d)){{$}}
 // CHECK-NEXT: {{^}}unsat{{$}}
 // CHECK-NEXT: {{^}}sat{{$}}
-// CHECK-NEXT: {{^}}((a #x40000000){{$}}
-// CHECK-NEXT: {{^}} (b #xfffffffe)){{$}}
+// CHECK-NEXT: {{^}}((a #x7ffffffe){{$}}
+// CHECK-NEXT: {{^}} (b #x7ffffffe)){{$}}
 
 // ANCHOR: program
 import std::algo::smt;

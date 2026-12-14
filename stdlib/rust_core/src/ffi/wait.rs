@@ -34,7 +34,17 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
-const BUCKETS: usize = 64;
+/// The table has 2 to this power buckets.
+const BUCKET_BITS: u32 = 10;
+const BUCKETS: usize = 1 << BUCKET_BITS;
+
+/// The bucket of the word at `address`. glibc gives each thread a malloc arena aligned to 64 MB,
+/// so the words that tasks make at the same point of their work differ only in high bits. A
+/// multiply by an odd number moves each bit of the address into the high bits, which choose the
+/// bucket. A word is 8-byte aligned, so the three low bits of its address are always 0.
+fn bucket_index(address: usize) -> usize {
+    ((address as u64 >> 3).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - BUCKET_BITS)) as usize
+}
 
 struct Bucket {
     lock: Mutex<Waiters>,
@@ -311,6 +321,13 @@ pub unsafe extern "C" fn vx_lock_taken(holder: *mut i64) {
     unsafe { &*(holder as *const AtomicI64) }.store(held, Ordering::SeqCst);
 }
 
+/// How many times a `lock` reads `serving` before its thread sleeps, when it has the ticket after
+/// the holder: about 3 microseconds on x86_64. A sleep and a wake take longer than that.
+#[no_mangle]
+pub extern "C" fn vx_lock_spins() -> i64 {
+    10_000
+}
+
 /// The drop of a guard unlocks the `Mutex` with the holder word `holder`. A guard is not `Send`,
 /// so the task that took the lock unlocks it.
 ///
@@ -450,6 +467,8 @@ impl<'a> Held<'a> {
             }
             None => cond.wait(guard).unwrap_or_else(|e| e.into_inner()),
         };
+        let mut guard = guard;
+        guard.on_cond -= 1;
         tsan::acquire(self.b);
         Held {
             guard: Some(guard),
@@ -480,8 +499,7 @@ impl std::ops::DerefMut for Held<'_> {
 }
 
 fn bucket(word: *const i64) -> &'static Bucket {
-    // A word is 8-byte aligned, so the three low bits of its address are always 0.
-    &TABLE[(word as usize >> 3) % BUCKETS]
+    &TABLE[bucket_index(word as usize)]
 }
 
 /// Sleep while the atomic word at `word` holds `value`. A task of the shared runtime parks in
@@ -632,15 +650,22 @@ pub extern "C" fn vx_clock_ns() -> i64 {
     clock::precise() - start
 }
 
-/// The clock of `vx_clock_ns`, read the cheap way. It is never ahead of `vx_clock_ns`, and at
-/// most `clock::coarse_lag_ns()` behind it. Just after the start, the coarse clock can be behind
-/// the start, so the reading is 0 then.
-pub(crate) fn coarse_clock_ns() -> i64 {
-    let start = clock_start();
-    (clock::coarse() - start).max(0)
+/// A reading of the coarse clock, in the units of the system. A `drop` keeps it, and only a `drop`
+/// that needs its deadline gives it to `coarse_clock_ns_of`.
+pub(crate) fn coarse_reading() -> i64 {
+    // The start first, as in `vx_clock_ns`.
+    clock_start();
+    clock::coarse_ticks()
 }
 
-/// The reading of `clock::precise` at the first call of `vx_clock_ns` or `coarse_clock_ns`.
+/// The clock of `vx_clock_ns` at the reading `reading` of `coarse_reading`. It is never ahead of
+/// `vx_clock_ns`, and at most `clock::coarse_lag_ns()` behind it. Just after the start, the
+/// coarse clock can be behind the start, so the result is 0 then.
+pub(crate) fn coarse_clock_ns_of(reading: i64) -> i64 {
+    (clock::ticks_ns(reading) - clock_start()).max(0)
+}
+
+/// The reading of `clock::precise` at the first call of `vx_clock_ns` or `coarse_reading`.
 fn clock_start() -> i64 {
     static START: OnceLock<i64> = OnceLock::new();
     *START.get_or_init(clock::precise)
@@ -651,19 +676,47 @@ fn clock_start() -> i64 {
 /// at least every few milliseconds.
 #[cfg(target_os = "macos")]
 pub(crate) mod clock {
+    use std::sync::OnceLock;
+
+    #[repr(C)]
+    struct Timebase {
+        numer: u32,
+        denom: u32,
+    }
+
     extern "C" {
-        fn clock_gettime_nsec_np(clock_id: libc::clockid_t) -> u64;
+        fn mach_absolute_time() -> u64;
+        fn mach_approximate_time() -> u64;
+        fn mach_timebase_info(info: *mut Timebase) -> libc::c_int;
+    }
+
+    /// `ticks` of `mach_absolute_time` in nanoseconds, as `CLOCK_UPTIME_RAW` gives them. The
+    /// ratio is read once: `clock_gettime_nsec_np` asks for it at each call.
+    pub(crate) fn ticks_ns(ticks: i64) -> i64 {
+        let ticks = ticks as u64;
+        static RATIO: OnceLock<(u64, u64)> = OnceLock::new();
+        let (numer, denom) = *RATIO.get_or_init(|| {
+            let mut base = Timebase { numer: 0, denom: 0 };
+            let status = unsafe { mach_timebase_info(&mut base) };
+            assert!(status == 0 && base.denom != 0, "mach_timebase_info failed");
+            (u64::from(base.numer), u64::from(base.denom))
+        });
+        let ns = match ticks.checked_mul(numer) {
+            Some(product) => u128::from(product / denom),
+            None => u128::from(ticks) * u128::from(numer) / u128::from(denom),
+        };
+        i64::try_from(ns).unwrap_or(i64::MAX)
     }
 
     pub(crate) fn precise() -> i64 {
-        unsafe { clock_gettime_nsec_np(libc::CLOCK_UPTIME_RAW) as i64 }
+        ticks_ns(unsafe { mach_absolute_time() } as i64)
     }
 
-    pub(crate) fn coarse() -> i64 {
-        unsafe { clock_gettime_nsec_np(libc::CLOCK_UPTIME_RAW_APPROX) as i64 }
+    pub(crate) fn coarse_ticks() -> i64 {
+        unsafe { mach_approximate_time() as i64 }
     }
 
-    /// The most that `coarse` can be behind `precise`. On an M4, it was 2.2 ms behind in a busy
+    /// The most that `coarse_ticks` can be behind `precise`. On an M4, it was 2.2 ms behind in a busy
     /// loop.
     pub(crate) fn coarse_lag_ns() -> i64 {
         10_000_000
@@ -691,8 +744,13 @@ pub(crate) mod clock {
         read(libc::CLOCK_MONOTONIC)
     }
 
-    pub(crate) fn coarse() -> i64 {
+    pub(crate) fn coarse_ticks() -> i64 {
         read(libc::CLOCK_MONOTONIC_COARSE)
+    }
+
+    /// The ticks of `coarse_ticks` are nanoseconds.
+    pub(crate) fn ticks_ns(ticks: i64) -> i64 {
+        ticks
     }
 
     /// Two ticks of the coarse clock, which `clock_getres` gives. The kernel can move it on a
@@ -720,8 +778,12 @@ pub(crate) mod clock {
         ANCHOR.get_or_init(Instant::now).elapsed().as_nanos() as i64
     }
 
-    pub(crate) fn coarse() -> i64 {
+    pub(crate) fn coarse_ticks() -> i64 {
         precise()
+    }
+
+    pub(crate) fn ticks_ns(ticks: i64) -> i64 {
+        ticks
     }
 
     pub(crate) fn coarse_lag_ns() -> i64 {
@@ -933,7 +995,10 @@ mod timer {
             }));
             std::thread::Builder::new()
                 .name("vx-timer".into())
-                .spawn(move || run(t))
+                .spawn(move || {
+                    crate::ffi::crash_report::give_this_thread_a_signal_stack();
+                    run(t)
+                })
                 .expect("the system could not start the timer thread");
             t
         })
@@ -1092,14 +1157,16 @@ fn report() -> String {
                 number(&mut channels, *word),
                 only(i, "send on")
             ),
-            What::Lock(_) => {
+            What::Lock(holder) => {
                 let held = waits_for[i]
                     .and_then(|h| waits[h].0.as_ref())
                     .map(|who| format!(", held by {}", who.text()))
                     .unwrap_or_default();
+                // The waiters of one lock sleep on different words, so its holder word names it.
+                let lock = if *holder != 0 { *holder } else { *word };
                 format!(
                     "waits in `lock`{at} on lock {}{made}{held}",
-                    number(&mut locks, *word)
+                    number(&mut locks, lock)
                 )
             }
             What::Select => {
@@ -1290,7 +1357,8 @@ fn cycles(next: &[Option<usize>]) -> Vec<Vec<usize>> {
 /// A thread in a foreign call or in I/O is not in a wait here, so it never looks stuck. When
 /// two ticks in a row see all of this, the program stops with a report.
 mod deadlock {
-    use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
     use std::sync::Once;
     use std::time::Duration;
 
@@ -1305,13 +1373,73 @@ mod deadlock {
 
     const TICK: Duration = Duration::from_millis(100);
 
+    /// Whether a thread took the place that `THREADS` keeps for the main thread. The unit tests
+    /// run on threads that the count does not know, so there the place is taken from the start.
+    static MAIN_TAKEN: AtomicBool = AtomicBool::new(cfg!(test));
+
+    thread_local! {
+        /// Whether `THREADS` counts this thread: the main thread, or a task thread that
+        /// `thread_started` counted.
+        static COUNTED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Counts a thread that is about to start. The new thread calls `this_is_a_task_thread`
+    /// first.
     pub(crate) fn thread_started() {
         THREADS.fetch_add(1, Ordering::SeqCst);
     }
 
+    /// The thread that runs this is the task thread that `thread_started` counted.
+    pub(crate) fn this_is_a_task_thread() {
+        COUNTED.set(true);
+    }
+
+    /// The thread that runs this takes the place of the main thread in `THREADS`. The generated
+    /// `main` calls `vx_init_signals` first, and that function calls this. A mark works on each
+    /// system, and a check of the thread id does not.
+    pub(crate) fn this_is_the_main_thread() {
+        MAIN_TAKEN.store(true, Ordering::SeqCst);
+        COUNTED.set(true);
+    }
+
+    /// The thread that runs this starts a `tasks` block. A program with no Vx `main`, such as a
+    /// Vx library that C calls, has no thread in the place of the main thread. There the first
+    /// thread that starts a block takes that place. So its join of a task counts as a wait, and
+    /// a deadlock with the task is reported. A foreign thread that only waits does not count.
+    pub(crate) fn this_thread_starts_tasks() {
+        COUNTED.with(|counted| take_the_main_place_if_free(counted, &MAIN_TAKEN));
+    }
+
+    /// Returns whether the thread with the mark `counted` counts after this.
+    fn take_the_main_place_if_free(counted: &Cell<bool>, main_taken: &AtomicBool) -> bool {
+        if !counted.get()
+            && main_taken
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            counted.set(true);
+        }
+        counted.get()
+    }
+
+    /// Whether `THREADS` counts the thread that runs this: the main thread, or a task thread. A
+    /// thread that foreign code started can call a wait too, and the count does not have it.
+    pub(super) fn counts_this_thread() -> bool {
+        COUNTED.get()
+    }
+
+    /// The task thread that runs this is no longer in `THREADS`. A later wait on this thread,
+    /// for example in a destructor, must not count either.
     pub(crate) fn thread_ended() {
+        COUNTED.set(false);
         THREADS.fetch_sub(1, Ordering::SeqCst);
         progress();
+    }
+
+    /// The number of threads that wait with no time limit.
+    #[cfg(test)]
+    pub(super) fn waiting() -> i64 {
+        WAITING.load(Ordering::SeqCst)
     }
 
     pub(crate) fn progress() {
@@ -1340,7 +1468,10 @@ mod deadlock {
         WATCHER.call_once(|| {
             let started = std::thread::Builder::new()
                 .name("vx-deadlock".into())
-                .spawn(run);
+                .spawn(|| {
+                    crate::ffi::crash_report::give_this_thread_a_signal_stack();
+                    run()
+                });
             if let Err(e) = started {
                 eprintln!("vx: the system could not start the deadlock watcher: {e}");
                 std::process::abort();
@@ -1384,7 +1515,35 @@ mod deadlock {
 
     #[cfg(test)]
     mod tests {
-        use super::check_once;
+        use super::{check_once, take_the_main_place_if_free as take};
+        use std::cell::Cell;
+        use std::sync::atomic::AtomicBool;
+
+        /// With no Vx `main`, the first thread that starts a `tasks` block takes the place of the
+        /// main thread, and a second thread does not.
+        #[test]
+        fn with_no_vx_main_the_first_thread_that_starts_tasks_takes_the_place_of_the_main_thread() {
+            let main_taken = AtomicBool::new(false);
+            let (first, second) = (Cell::new(false), Cell::new(false));
+            assert!(take(&first, &main_taken), "the first thread does not count");
+            assert!(!take(&second, &main_taken), "a second thread counts");
+            assert!(
+                take(&first, &main_taken),
+                "the first thread stopped counting"
+            );
+        }
+
+        /// A task thread has a place of its own, so it does not take the place of the main thread.
+        #[test]
+        fn a_task_thread_does_not_take_the_place_of_the_main_thread() {
+            let main_taken = AtomicBool::new(false);
+            let task = Cell::new(true);
+            assert!(take(&task, &main_taken));
+            assert!(
+                !main_taken.into_inner(),
+                "a task thread took the main place"
+            );
+        }
 
         /// Runs the checks of the watcher in order, each a pair (stuck, progress). Returns the
         /// number of the check that reports, if one does.
@@ -1430,7 +1589,10 @@ mod deadlock {
     }
 }
 
-pub(crate) use deadlock::{thread_ended, thread_started};
+pub(crate) use deadlock::{
+    this_is_a_task_thread, this_is_the_main_thread, this_thread_starts_tasks, thread_ended,
+    thread_started,
+};
 
 /// The watch list of `select` (docs/discussions/select_on_channels_sockets_timers_and_tokens.md,
 /// section 5): for each key, the waiter words of the `select` calls that watch it. A key is the
@@ -1457,7 +1619,7 @@ const SOURCE_SEMAPHORE: i32 = 2;
 static WATCH_ORDER: AtomicU64 = AtomicU64::new(0);
 
 fn watches(key: *const i64) -> std::sync::MutexGuard<'static, Vec<Watch>> {
-    WATCHES[(key as usize >> 3) % BUCKETS]
+    WATCHES[bucket_index(key as usize)]
         .lock()
         .unwrap_or_else(|e| e.into_inner())
 }
@@ -1742,6 +1904,149 @@ mod tests {
         let counted = sleeps(b, me);
         sleeper.join().unwrap();
         assert_eq!(counted, 0, "a woken thread still counts as waiting");
+    }
+
+    /// Whether the sleep of the thread `t` on `b` counts as a wait for the deadlock watcher, or
+    /// None while `t` does not sleep there.
+    fn sleep_counted(b: &Bucket, t: ThreadId) -> Option<bool> {
+        b.lock
+            .lock()
+            .unwrap()
+            .sleepers
+            .iter()
+            .find(|s| s.thread == t)
+            .map(|s| s.counted)
+    }
+
+    /// The tests that change or read the count of waiting threads run one at a time.
+    fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+        static WAITING_COUNT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        WAITING_COUNT.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Sleeps a thread on a new word, and returns whether its sleep counted as a wait. The
+    /// thread first calls `mark` when it is given.
+    fn sleep_of_a_thread_counts(mark: Option<fn()>) -> bool {
+        let _one = one_at_a_time();
+        let word: &'static AtomicI64 = Box::leak(Box::new(AtomicI64::new(0)));
+        let sleeper = std::thread::spawn(move || {
+            if let Some(mark) = mark {
+                mark();
+            }
+            while word.load(Ordering::SeqCst) == 0 {
+                unsafe { vx_wait_while(word.as_ptr(), 0) };
+            }
+        });
+        let me = sleeper.thread().id();
+        let b = bucket(word.as_ptr());
+        let counted = loop {
+            if let Some(counted) = sleep_counted(b, me) {
+                break counted;
+            }
+            std::thread::yield_now();
+        };
+        word.store(1, Ordering::SeqCst);
+        wake(b, Fibers::None);
+        sleeper.join().unwrap();
+        counted
+    }
+
+    // A thread that foreign code started is not in the watcher's count of threads. If its wait
+    // counted, the count of waits could equal the count of threads while the main thread still
+    // works, and the watcher would stop a program that makes progress.
+    #[test]
+    fn the_sleep_of_a_thread_that_foreign_code_started_is_not_a_counted_wait() {
+        assert!(!sleep_of_a_thread_counts(None));
+    }
+
+    #[test]
+    fn the_sleep_of_a_task_thread_is_a_counted_wait() {
+        assert!(sleep_of_a_thread_counts(Some(
+            deadlock::this_is_a_task_thread
+        )));
+    }
+
+    // The test runs on a thread that is not the main thread of the process. So the sleep counts
+    // only because of the mark, and not because of the id of the thread.
+    #[test]
+    fn the_sleep_of_the_thread_that_marked_itself_as_main_is_a_counted_wait() {
+        assert!(sleep_of_a_thread_counts(Some(
+            deadlock::this_is_the_main_thread
+        )));
+    }
+
+    // The sleep of a thread that foreign code started never went into the count of waits. So
+    // its wake must not take one out of the count.
+    #[test]
+    fn a_wake_of_a_thread_that_foreign_code_started_leaves_the_count_of_waits_as_it_was() {
+        let _one = one_at_a_time();
+        let before = deadlock::waiting();
+        let word = Arc::new(AtomicI64::new(0));
+        let rounds = Arc::new(AtomicI64::new(0));
+        let sleeper = sleeper(&word, &rounds);
+        let me = sleeper.thread().id();
+        let b = bucket(word.as_ptr());
+        while sleeps(b, me) == 0 {
+            std::thread::yield_now();
+        }
+        assert_eq!(deadlock::waiting(), before, "the sleep went into the count");
+        word.store(1, Ordering::SeqCst);
+        wake(b, Fibers::None);
+        sleeper.join().unwrap();
+        assert_eq!(
+            deadlock::waiting(),
+            before,
+            "the wake took a wait out of the count"
+        );
+    }
+
+    // The same for a sleep of such a thread that ends with no wake.
+    #[test]
+    fn a_return_with_no_wake_of_a_thread_that_foreign_code_started_leaves_the_count_of_waits_as_it_was(
+    ) {
+        let _one = one_at_a_time();
+        let before = deadlock::waiting();
+        let word = Arc::new(AtomicI64::new(0));
+        let rounds = Arc::new(AtomicI64::new(0));
+        let sleeper = sleeper(&word, &rounds);
+        let me = sleeper.thread().id();
+        let b = bucket(word.as_ptr());
+        let asleep_in_round = |n| {
+            while rounds.load(Ordering::SeqCst) < n || sleeps(b, me) == 0 {
+                std::thread::yield_now();
+            }
+        };
+        asleep_in_round(1);
+        // A return of the condition variable with no wake, as the system may give.
+        drop(b.lock.lock().unwrap());
+        b.cond.notify_all();
+        asleep_in_round(2);
+        let after_the_return = deadlock::waiting();
+        word.store(1, Ordering::SeqCst);
+        wake(b, Fibers::None);
+        sleeper.join().unwrap();
+        assert_eq!(
+            after_the_return, before,
+            "the return with no wake took a wait out of the count"
+        );
+    }
+
+    // A task thread is out of the count of threads after `thread_ended`. A wait after that, for
+    // example in a destructor, must not go into the count of waits.
+    #[test]
+    fn a_task_thread_does_not_count_after_its_end() {
+        std::thread::spawn(|| {
+            deadlock::thread_started();
+            deadlock::this_is_a_task_thread();
+            assert!(deadlock::counts_this_thread());
+            deadlock::thread_ended();
+            assert!(
+                !deadlock::counts_this_thread(),
+                "an ended task thread counts"
+            );
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
@@ -2271,7 +2576,7 @@ mod tests {
     fn the_coarse_clock_is_never_ahead_and_never_behind_by_more_than_its_lag() {
         for _ in 0..100_000 {
             let before = vx_clock_ns();
-            let coarse = coarse_clock_ns();
+            let coarse = coarse_clock_ns_of(coarse_reading());
             let after = vx_clock_ns();
             assert!(coarse >= 0, "the coarse clock is below 0");
             assert!(coarse <= after, "the coarse clock is ahead");
@@ -2281,5 +2586,68 @@ mod tests {
                 before - coarse
             );
         }
+    }
+
+    /// glibc aligns the malloc arena of each thread to 64 MB. So the channels that tasks make at
+    /// the same point of their work sit at the same offset of their arenas. With only the low bits
+    /// of the address, all of them took one bucket, and each wake woke every task.
+    #[test]
+    fn words_at_one_offset_of_many_arenas_take_many_buckets() {
+        let mut buckets: Vec<usize> = (0..48usize)
+            .map(|arena| bucket_index(0x7f00_0000_0000 + arena * (64 << 20) + 0x1230))
+            .collect();
+        buckets.sort_unstable();
+        buckets.dedup();
+        assert!(
+            buckets.len() >= 44,
+            "48 words at one offset of 48 arenas took only {} buckets",
+            buckets.len()
+        );
+    }
+
+    /// A wake makes no system call when `on_cond` is 0. So a thread must count itself there for
+    /// the whole wait, and stop counting when the wait ends. The test uses a bucket of its own,
+    /// because other tests sleep in the buckets of the table.
+    #[test]
+    fn a_thread_counts_in_on_cond_while_it_waits_on_the_condition_variable() {
+        let b: &'static Bucket = Box::leak(Box::new(Bucket {
+            lock: Mutex::new(Waiters {
+                fibers: Vec::new(),
+                sleepers: Vec::new(),
+                blocked: Vec::new(),
+                wakes: 0,
+                on_cond: 0,
+                notes: Vec::new(),
+            }),
+            cond: Condvar::new(),
+        }));
+        let go: &'static AtomicI64 = Box::leak(Box::new(AtomicI64::new(0)));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut waiters = Held::new(b);
+            while go.load(Ordering::SeqCst) == 0 {
+                waiters = waiters.wait(None);
+            }
+            drop(waiters);
+            done_tx.send(()).unwrap();
+        });
+        let limit = std::time::Instant::now() + Duration::from_secs(10);
+        while b.lock.lock().unwrap().on_cond != 1 {
+            assert!(
+                std::time::Instant::now() < limit,
+                "a waiting thread is not in on_cond"
+            );
+            std::thread::yield_now();
+        }
+        go.store(1, Ordering::SeqCst);
+        wake(b, Fibers::None);
+        done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the wake did not reach the waiting thread");
+        assert_eq!(
+            b.lock.lock().unwrap().on_cond,
+            0,
+            "a thread that stopped waiting is still in on_cond"
+        );
     }
 }

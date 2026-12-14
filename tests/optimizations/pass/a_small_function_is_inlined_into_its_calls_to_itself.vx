@@ -1,0 +1,96 @@
+//===- a_small_function_is_inlined_into_its_calls_to_itself.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A function that walks a tree makes one call for each node, and half the nodes of a full binary
+// tree are leaves. The compiler copies the body of a small function into each call that it makes
+// to itself, and then into each call in the copies, as GCC does. So `count` calls itself 8 times,
+// each call 3 levels further down. The copies stop before a function grows too large: `wide`
+// gets one level of copies and calls itself 16 times. `big` is too large to copy.
+//
+// RUN: vxc %s -O3 --emit-mlir 2>&1 | FileCheck %s --check-prefix=COUNT
+// RUN: vxc %s -O3 --emit-mlir 2>&1 | FileCheck %s --check-prefix=WIDE
+// RUN: vxc %s -O3 --emit-mlir 2>&1 | FileCheck %s --check-prefix=BIG
+// RUN: vxc %s -O3 --emit-mlir --legacy-codegen 2>&1 | FileCheck %s --check-prefix=COUNT
+// RUN: vxc %s -O3 2>&1 | FileCheck %s --check-prefix=OUT
+// RUN: vxc %s -O3 --legacy-codegen 2>&1 | FileCheck %s --check-prefix=OUT
+// OUT: 2047 143187 161297
+// COUNT-LABEL: func.func @count(
+// COUNT-COUNT-8: call @count(
+// COUNT-NOT: call @count(
+// COUNT: {{^  [}]$}}
+// WIDE-LABEL: func.func @wide(
+// WIDE-COUNT-16: call @wide(
+// WIDE-NOT: call @wide(
+// WIDE: {{^  [}]$}}
+// BIG-LABEL: func.func @big(
+// BIG-COUNT-2: call @big(
+// BIG-NOT: call @big(
+// BIG: {{^  [}]$}}
+// EXPECT: 2047 143187 161297
+
+// The number of nodes of a full binary tree of this depth: 2^(depth+1) - 1.
+fn count(depth : i32) -> i64 {
+  if depth == 0 {
+    return 1;
+  }
+  return 1 + count(depth - 1) + count(depth - 1);
+}
+
+// Four calls to itself. A second level of copies would make the function too large.
+fn wide(depth : i32, x : i64) -> i64 {
+  if depth == 0 {
+    return x;
+  }
+  let a = x * 3 + 1;
+  let b = x * 5 + 2;
+  let c = x * 7 + 3;
+  let d = x * 11 + 4;
+  let e = (a * b + c * d) % 1000003;
+  let f = (e * 13 + a) % 1000003;
+  let g = (f * 17 + b) % 1000003;
+  let h = (g * 19 + c) % 1000003;
+  let i = (h * 23 + d) % 1000003;
+  let j = (i * 29 + e) % 1000003;
+  let k = (j * 31 + f) % 1000003;
+  return (wide(depth - 1, h) + wide(depth - 1, i) + wide(depth - 1, j) + wide(depth - 1, k)) % 1000003;
+}
+
+// Too large to copy, so it keeps its two calls.
+fn big(depth : i32, x : i64) -> i64 {
+  if depth == 0 {
+    return x;
+  }
+  let mut y = x;
+  y = (y * 31 + 7) % 1000003;
+  y = (y * 37 + 11) % 1000003;
+  y = (y * 41 + 13) % 1000003;
+  y = (y * 43 + 17) % 1000003;
+  y = (y * 47 + 19) % 1000003;
+  y = (y * 53 + 23) % 1000003;
+  y = (y * 59 + 29) % 1000003;
+  y = (y * 61 + 31) % 1000003;
+  y = (y * 67 + 37) % 1000003;
+  y = (y * 71 + 41) % 1000003;
+  y = (y * 73 + 43) % 1000003;
+  y = (y * 79 + 47) % 1000003;
+  y = (y * 83 + 53) % 1000003;
+  y = (y * 89 + 59) % 1000003;
+  y = (y * 97 + 61) % 1000003;
+  y = (y * 101 + 67) % 1000003;
+  y = (y * 103 + 71) % 1000003;
+  y = (y * 107 + 73) % 1000003;
+  y = (y * 109 + 79) % 1000003;
+  y = (y * 113 + 83) % 1000003;
+  y = (y * 127 + 89) % 1000003;
+  y = (y * 131 + 97) % 1000003;
+  return (big(depth - 1, y) + big(depth - 1, y + 1)) % 1000003;
+}
+
+fn main() -> i32 {
+  println!("{} {} {}", count(10), wide(5, 1), big(6, 2));
+  return 0;
+}

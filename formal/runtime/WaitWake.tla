@@ -19,7 +19,7 @@
 (*   The scheduler counts them as blocked, not the watcher.                *)
 (* - `Timed`: waits with a time limit. The timer wakes a fiber at its      *)
 (*   deadline. A thread sleeps with a time limit.                          *)
-(* - `OnIo`: waiters on a socket or a helper call (io.rs). The io thread *)
+(* - `OnIo`: waiters on a socket or a helper call (io.rs). The poller     *)
 (*   sets word "s" while the entry of the waiter is on its list, and then  *)
 (*   wakes the bucket. A waiter that stops takes its entry off the list.   *)
 (* - `OneByOne`: the waker of word "a" does not wake the bucket. It calls   *)
@@ -27,6 +27,9 @@
 (*   `Semaphore` do: one wake for each permit.                             *)
 (* - `Seed`: no workers. The main thread "t1" runs the ready tasks itself  *)
 (*   while it waits for them to end, and a push wakes each sleeping thread.*)
+(* - `Foreign`: threads that foreign code started. They wait as a thread   *)
+(*   does, but THREADS of the watcher does not count them, so their sleep  *)
+(*   must not count in WAITING either.                                     *)
 (*                                                                         *)
 (* `Bug` names one mistake to put into the protocol. run_tlc.py checks     *)
 (* that TLC finds each one. "none" is the protocol of the runtime.         *)
@@ -42,6 +45,7 @@ CONSTANTS
     OnIo,           \* the waiters that wait on word "s", which the io thread sets
     Timed,          \* the waiters whose wait has a time limit
     Seed,           \* TRUE: the main thread runs the tasks, as with VX_TASK_SEED
+    Foreign,        \* the threads in `Threads` that foreign code started
     SpuriousLimit,  \* the most spurious wakes of a condition variable
     Watch,          \* TRUE: the deadlock watcher runs. Without it, the model is smaller.
     SetWords,       \* TRUE: a waker sets word "a" and word "b" to 1
@@ -55,7 +59,8 @@ WordOf(w) == IF w \in OnIo THEN "s" ELSE IF w \in OnC THEN "c" ELSE IF w \in OnB
 Wakers == (IF SetWords THEN {"a", "b"} ELSE {}) \cup (IF Cancel THEN {"cancel"} ELSE {})
 \* The timer thread of wait.rs. It is not a thread of the program.
 Timer == IF Timed \cap Fibers # {} THEN {"timer"} ELSE {}
-\* The poller thread or a helper thread of io.rs. It is not a thread of the program.
+\* The vx-io thread, a worker that polls, or a helper thread of io.rs. It is not a thread of
+\* the program.
 Io == IF OnIo # {} THEN {"io"} ELSE {}
 \* The thread that runs the tasks with a seed. It waits for the end of each task.
 Main == "t1"
@@ -523,9 +528,10 @@ RunningCount ==
 AllParked == ready = <<>> /\ RunningCount = blocked
 
 \* THREADS: the threads of the program that did not end. The wakers are threads too, and a
-\* task under a callback is not.
+\* task under a callback or a thread that foreign code started is not.
 ThreadCount ==
-    Cardinality({t \in PlainThreads : pc[t] # "done"}) +
+    Cardinality({t \in PlainThreads \ (IF Bug = "a_foreign_thread_hides_a_deadlock" THEN {}
+                                      ELSE Foreign) : pc[t] # "done"}) +
     Cardinality({k \in Wakers : pc[k] # "done"})
 
 \* `timer::pending`: a deadline is still to come, or the timer took one and did not end its wake.
@@ -538,8 +544,9 @@ IoPending ==
     \/ listed # {}
     \/ Bug # "the_io_thread_looks_idle_before_its_wake" /\ \E k \in Io : pc[k] # "set"
 
-\* The program runs while a thread or a task of it did not end.
-ProgramRuns == \E x \in Waiters \cup Wakers : pc[x] # "done"
+\* The program runs while a thread or a task of it did not end. A thread that foreign code
+\* started does not keep it running: the process exits with its own threads.
+ProgramRuns == \E x \in (Waiters \ Foreign) \cup Wakers : pc[x] # "done"
 
 LookAtProgress ==
     /\ Watch

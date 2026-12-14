@@ -216,6 +216,10 @@ long write(int fd, const void *buf, long n) { return n; }
 int vx_print_i32(int v) { return 0; }
 int vx_print_str(const char *s) { return 0; }
 int vx_print_to_stderr(int on) { return 0; }
+// A `panic` in CPU code is one call to this runtime function.
+_Noreturn void $vx_panic_at(const char *msg, const char *file, int line) {
+  abort();
+}
 void vx_init_signals(void) {}
 void vx_cancel_off(double limit) {}
 void vx_cancel_on(void) {}

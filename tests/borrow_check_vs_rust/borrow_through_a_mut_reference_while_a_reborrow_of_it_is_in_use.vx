@@ -1,0 +1,19 @@
+// A function gets a `&mut` reference to a `&mut` reference. It reborrows the inner reference as
+// `&mut`, then takes a `&` borrow through the outer one, then writes through the reborrow.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/borrowck-borrow-mut-base-ptr-in-aliasable-loc.rs.
+//
+// RUST: E0502
+// VX: E4004
+fn foo3(t0 : &mut &mut i64) -> void {
+  let t1 = &mut *t0;
+  let p : &i64 = &**t0;
+  **t1 = 22i64;
+  println!("{}", *p);
+}
+
+fn main() -> i32 {
+  let mut x = 1i64;
+  let mut r = &mut x;
+  foo3(&mut r);
+  return 0;
+}

@@ -15,7 +15,11 @@
 
 use crate::{instantiate_file_ffi, instantiate_stdio_ffi};
 
-instantiate_file_ffi!(crate::ffi::io::off_the_worker);
+instantiate_file_ffi!(
+    crate::ffi::io::off_the_worker,
+    crate::ffi::io::on_the_worker_unless_it_can_wait,
+    crate::ffi::io::read_file
+);
 instantiate_stdio_ffi!();
 
 pub mod folder;
@@ -160,6 +164,60 @@ pub extern "C" fn vx_print_u128(low: u64, high: u64) -> i32 {
     0
 }
 
+/// The decimal digits of a 256-bit number with no sign, given as four 64-bit parts, lowest
+/// first. It divides by 10^19 again and again, and each remainder gives 19 digits.
+fn u256_to_decimal(mut parts: [u64; 4]) -> String {
+    const TEN_TO_19: u128 = 10_000_000_000_000_000_000;
+    let mut groups = Vec::new();
+    while parts.iter().any(|&p| p != 0) {
+        let mut remainder: u128 = 0;
+        for part in parts.iter_mut().rev() {
+            let current = (remainder << 64) | *part as u128;
+            *part = (current / TEN_TO_19) as u64;
+            remainder = current % TEN_TO_19;
+        }
+        groups.push(remainder as u64);
+    }
+    let Some((first, rest)) = groups.split_last() else {
+        return "0".to_string();
+    };
+    let mut text = first.to_string();
+    for group in rest.iter().rev() {
+        text += &format!("{group:019}");
+    }
+    text
+}
+
+/// An `i256` written as text. A negative number prints as `-` and the size of the number.
+fn i256_to_decimal(parts: [u64; 4]) -> String {
+    if parts[3] >> 63 == 0 {
+        return u256_to_decimal(parts);
+    }
+    // The size of a negative number is its bits inverted, plus one.
+    let mut size = parts.map(|p| !p);
+    for part in size.iter_mut() {
+        let (sum, carry) = part.overflowing_add(1);
+        *part = sum;
+        if !carry {
+            break;
+        }
+    }
+    format!("-{}", u256_to_decimal(size))
+}
+
+/// An `i256` or a `u256`, as four 64-bit parts, lowest first, as for the 128-bit helpers.
+#[no_mangle]
+pub extern "C" fn vx_print_i256(p0: u64, p1: u64, p2: u64, p3: u64) -> i32 {
+    lines::print(&i256_to_decimal([p0, p1, p2, p3]));
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn vx_print_u256(p0: u64, p1: u64, p2: u64, p3: u64) -> i32 {
+    lines::print(&u256_to_decimal([p0, p1, p2, p3]));
+    0
+}
+
 /// A `bool`, widened to an `i32` by the caller: prints `true` or `false`, as Rust does.
 #[no_mangle]
 pub extern "C" fn vx_print_bool(val: i32) -> i32 {
@@ -205,9 +263,57 @@ pub extern "C" fn vx_println() -> i32 {
 }
 
 /// With `on` non-zero, the `vx_print_*` functions write to standard error on this thread until the
-/// next call with zero. The code generators put an `eprint!` and a `panic` between two calls.
+/// next call with zero. The code generators put an `eprint!` between two calls, and `vx_panic_at`
+/// makes the two calls itself.
 #[no_mangle]
 pub extern "C" fn vx_print_to_stderr(on: i32) -> i32 {
     lines::set_stderr(on != 0);
     0
+}
+
+/// A `panic(msg)` in CPU code. It prints `panic: <msg>` and `  at <file>:<line>` to standard error,
+/// as an `eprintln!` does. Then it stops the program. One call keeps the caller small enough to
+/// inline. Its symbol starts with `$`, so that no function of a Vx program has the same name.
+#[export_name = "$vx_panic_at"]
+#[cold]
+pub extern "C" fn vx_panic_at(msg: *const libc::c_char, file: *const libc::c_char, line: i32) -> ! {
+    vx_print_to_stderr(1);
+    vx_print_str(c"panic: ".as_ptr());
+    vx_print_str(msg);
+    vx_print_str(c"\n  at ".as_ptr());
+    vx_print_str(file);
+    vx_print_str(c":".as_ptr());
+    vx_print_i32(line);
+    vx_print_str(c"\n".as_ptr());
+    vx_print_to_stderr(0);
+    std::process::abort()
+}
+
+#[cfg(test)]
+mod decimal_tests {
+    use super::{i256_to_decimal, u256_to_decimal};
+
+    #[test]
+    fn a_256_bit_number_prints_in_decimal() {
+        assert_eq!(u256_to_decimal([0; 4]), "0");
+        assert_eq!(u256_to_decimal([7, 0, 0, 0]), "7");
+        // 10^19 is one whole group, so its zeroes must be printed.
+        assert_eq!(
+            u256_to_decimal([10_000_000_000_000_000_000, 0, 0, 0]),
+            "10000000000000000000"
+        );
+        assert_eq!(
+            u256_to_decimal([u64::MAX; 4]),
+            "115792089237316195423570985008687907853269984665640564039457584007913129639935"
+        );
+        assert_eq!(i256_to_decimal([u64::MAX; 4]), "-1");
+        assert_eq!(
+            i256_to_decimal([0, 0, 0, 1 << 63]),
+            "-57896044618658097711785492504343953926634992332820282019728792003956564819968"
+        );
+        assert_eq!(
+            i256_to_decimal([u64::MAX, u64::MAX, u64::MAX, u64::MAX >> 1]),
+            "57896044618658097711785492504343953926634992332820282019728792003956564819967"
+        );
+    }
 }

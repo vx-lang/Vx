@@ -200,7 +200,8 @@ declarations, not on a function body, so it keeps the rules in
 - **`eprint!` and `eprintln!`** work as `print!` and `println!` do, on standard error. Each code
   generator puts two calls of the runtime's `vx_print_to_stderr` around them. These switch the
   `print_*` functions to standard error on the current thread.
-- **A `panic`** prints `panic: <message>` with `eprintln!`.
+- **A `panic`** in CPU code calls the runtime's `$vx_panic_at` with the message, the file and the
+  line. It prints `panic: <message>` and `  at <file>:<line>` to standard error, and then aborts.
 - **A failed check:** the pass `vx-lower-host-asserts` runs before `convert-cf-to-llvm`. It turns a
   host `cf.assert` into a write of the message and a newline to standard error, and then `abort`.
   An empty message prints nothing. A `cf.assert` in a `gpu.module` keeps its lowering to
