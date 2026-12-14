@@ -97,6 +97,9 @@ pub struct GlobalAstEnv<'a> {
     /// The package of each file, from the items written in it. A `pkg fn` is visible to
     /// the files of its package.
     pub file_packages: HashMap<crate::symbol::Symbol, crate::symbol::Symbol>,
+    /// The module of each function of the standard library, as `core::iter` for `range`. The
+    /// prover reads `range(a, b).all(..)` by its meaning, so it must know which `range` it is.
+    pub standard_library_functions: HashMap<crate::symbol::Symbol, crate::symbol::Symbol>,
     /// Bodies the compile-time evaluator can run, owned rather than borrowed.
     ///
     /// The resolution env is built from signature-stripped modules, so a non-generic function
@@ -234,6 +237,7 @@ impl<'a> GlobalAstEnv<'a> {
             functions: HashMap::new(),
             syntax_functions: HashMap::new(),
             file_packages: HashMap::new(),
+            standard_library_functions: HashMap::new(),
             comptime_bodies: HashMap::new(),
             generic_functions: HashMap::new(),
             memories: HashMap::new(),
@@ -406,6 +410,10 @@ impl<'a> GlobalAstEnv<'a> {
                 );
             }
             for func in &module.functions {
+                if module.standard_library {
+                    (env.standard_library_functions)
+                        .insert(func.name.clone(), module.module_path.clone());
+                }
                 if !func.generics.is_empty() {
                     env.generic_functions
                         .insert(func.name.clone(), (func, module_hash));
