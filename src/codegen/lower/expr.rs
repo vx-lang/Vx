@@ -3971,6 +3971,59 @@ fn shared_tile<'c>(
     ))
 }
 
+/// The value that a call gives its parameter of type `param_ty` for the argument `arg`. A
+/// direct call and a call through a function value use the same rules.
+fn call_argument<'c>(
+    gen: &mut MeliorGenerator<'c>,
+    block: melior::ir::BlockRef<'c, 'c>,
+    arg: &Expr,
+    param_ty: Type<'c>,
+) -> Result<(Value<'c, 'c>, melior::ir::BlockRef<'c, 'c>), LowerError> {
+    let prev_expected = gen.expected_type;
+    gen.expected_type = Some(param_ty);
+    // A name that holds a reference to a tensor is passed on as that reference. Reading the name
+    // would give the tensor itself. A `let mut` of a reference keeps its own cell, and that cell
+    // is the reference.
+    let reference = match arg {
+        Expr::Identifier(id)
+            if !gen.allocs.contains(id.name.as_ref())
+                || matches!(
+                    gen.ast_env.get(&id.name),
+                    Some(syntax::Type::Borrow { inner, .. })
+                        if matches!(**inner, syntax::Type::Tensor(..))
+                ) =>
+        {
+            gen.env.get(&id.name).copied().filter(|(_, ty)| {
+                memref_in_cell(*ty).is_some() && memref_in_cell(param_ty).is_some()
+            })
+        }
+        _ => None,
+    };
+    let (mut arg_val, expr_ty, block) = match reference {
+        Some((val, ty)) => (val, ty, block),
+        None => gen.generate_expr(arg, block)?,
+    };
+    gen.expected_type = prev_expected;
+    if expr_ty != param_ty {
+        if memref_in_cell(expr_ty).is_some() && memref_in_cell(param_ty).is_some() {
+            arg_val = retype_tensor_reference(gen, &block, arg_val, expr_ty, param_ty)?;
+        } else if memref_in_cell(param_ty).is_some() && gen.is_memref(&expr_ty) {
+            arg_val = tensor_in_a_slot(gen, &block, arg_val, expr_ty, param_ty)?;
+        } else if gen.is_memref(&expr_ty) && gen.is_memref(&param_ty) {
+            arg_val = crate::codegen::lower::cast_memref(gen, &block, arg_val, expr_ty, param_ty)?;
+        } else if let Some(adapted) =
+            gen.adapt_closure_to_nominal(&block, arg_val, expr_ty, param_ty)?
+        {
+            // A closure literal (`Closure_N` env) passed where a nominal `ClosureK` struct is
+            // expected (e.g. `.map(|x| ..)`): build the `{env, func}` value.
+            arg_val = adapted;
+        } else {
+            arg_val = gen.coerce_type(&block, arg_val, expr_ty, param_ty)?;
+        }
+    }
+    Ok((arg_val, block))
+}
+
 impl<'c> LowerToMelior<'c> for FunctionCallExpr {
     type Output = Result<(Value<'c, 'c>, Type<'c>, melior::ir::BlockRef<'c, 'c>), LowerError>;
     fn lower(
@@ -4655,53 +4708,8 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
             let mut arg_vals: Vec<Value> = ret_slot.into_iter().collect();
             let mut current_b = block;
             for (i, arg) in args.iter().enumerate() {
-                let field_ty = arg_tys[i];
-                let prev_expected = gen.expected_type;
-                gen.expected_type = Some(field_ty);
-                // A name that holds a reference to a tensor is passed on as that reference.
-                // Reading the name would give the tensor itself. A `let mut` of a reference keeps
-                // its own cell, and that cell is the reference.
-                let reference = match arg {
-                    Expr::Identifier(id)
-                        if !gen.allocs.contains(id.name.as_ref())
-                            || matches!(
-                                gen.ast_env.get(&id.name),
-                                Some(syntax::Type::Borrow { inner, .. })
-                                    if matches!(**inner, syntax::Type::Tensor(..))
-                            ) =>
-                    {
-                        gen.env.get(&id.name).copied().filter(|(_, ty)| {
-                            memref_in_cell(*ty).is_some() && memref_in_cell(field_ty).is_some()
-                        })
-                    }
-                    _ => None,
-                };
-                let (mut arg_val, expr_ty, new_b) = match reference {
-                    Some((val, ty)) => (val, ty, current_b),
-                    None => gen.generate_expr(arg, current_b)?,
-                };
+                let (arg_val, new_b) = call_argument(gen, current_b, arg, arg_tys[i])?;
                 current_b = new_b;
-                gen.expected_type = prev_expected;
-                if expr_ty != field_ty {
-                    if memref_in_cell(expr_ty).is_some() && memref_in_cell(field_ty).is_some() {
-                        arg_val =
-                            retype_tensor_reference(gen, &current_b, arg_val, expr_ty, field_ty)?;
-                    } else if memref_in_cell(field_ty).is_some() && gen.is_memref(&expr_ty) {
-                        arg_val = tensor_in_a_slot(gen, &current_b, arg_val, expr_ty, field_ty)?;
-                    } else if gen.is_memref(&expr_ty) && gen.is_memref(&field_ty) {
-                        arg_val = crate::codegen::lower::cast_memref(
-                            gen, &current_b, arg_val, expr_ty, field_ty,
-                        )?;
-                    } else if let Some(adapted) =
-                        gen.adapt_closure_to_nominal(&current_b, arg_val, expr_ty, field_ty)?
-                    {
-                        // A closure literal (`Closure_N` env) passed where a nominal `ClosureK`
-                        // struct is expected (e.g. `.map(|x| ..)`): build the `{env, func}` value.
-                        arg_val = adapted;
-                    } else {
-                        arg_val = gen.coerce_type(&current_b, arg_val, expr_ty, field_ty)?;
-                    }
-                }
                 arg_vals.push(arg_val);
             }
 
@@ -4810,12 +4818,9 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
 
                 let mut current_b = block;
                 for (i, arg) in args.iter().enumerate() {
-                    let (mut arg_val, expr_ty, new_b) = gen.generate_expr(arg, current_b)?;
-                    current_b = new_b;
                     let field_ty = mlir_func_ty.input(i + arg_offset).unwrap();
-                    if expr_ty != field_ty {
-                        arg_val = gen.coerce_type(&current_b, arg_val, expr_ty, field_ty)?;
-                    }
+                    let (arg_val, new_b) = call_argument(gen, current_b, arg, field_ty)?;
+                    current_b = new_b;
                     arg_vals.push(arg_val);
                 }
 
@@ -4926,20 +4931,20 @@ impl<'c> LowerToMelior<'c> for IndirectCallExpr {
             (None, callee_val)
         };
 
-        let mut arg_vals = Vec::new();
-        let mut current_b = block;
-        for arg in args {
-            let (arg_val, _, new_b) = gen.generate_expr(arg, current_b)?;
-            arg_vals.push(arg_val);
-            current_b = new_b;
-        }
-
         // `func.call_indirect` needs the callee's exact function type, so build it from the
         // checker's type. A closure's function takes its environment first.
         let r = gen.lower_type(ret)?;
         let mut a: Vec<_> = env_ptr.iter().map(|_| gen.ptr_ty).collect();
         for t in func_args.iter() {
             a.push(gen.lower_type(t)?);
+        }
+
+        let mut arg_vals = Vec::new();
+        let mut current_b = block;
+        for (arg, &param_ty) in args.iter().zip(&a[env_ptr.iter().count()..]) {
+            let (arg_val, new_b) = call_argument(gen, current_b, arg, param_ty)?;
+            arg_vals.push(arg_val);
+            current_b = new_b;
         }
         let actual_func_ty = function_type(gen, &a, r);
         let ret_ty = r;
