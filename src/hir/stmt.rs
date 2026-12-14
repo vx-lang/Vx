@@ -886,6 +886,7 @@ impl<'a> TypeChecker<'a> {
             matches!(expr, Expr::Transfer(_)) || self.view_of(expr, &ty).is_some();
         let context = format!("variable '{}'", name);
         let prepared_view = self.prepare_view(expr, ty_ann.as_ref().unwrap_or(&ty), *_is_mut, span);
+        let broadcast_fields = self.expr_broadcast_fields(expr);
         let hidden_before = self.consteval.hidden_parameters.len();
         let binding_ty = if let Some(ann) = ty_ann {
             let ty = self.closure_literal_as_value(expr, ann).unwrap_or(ty);
@@ -995,6 +996,7 @@ impl<'a> TypeChecker<'a> {
         }
 
         self.bind_view(name.as_ref(), *_is_mut, expr, prepared_view, span);
+        self.record_broadcast_places(name.as_ref(), broadcast_fields);
         if !self.borrow.views.contains_key(name.as_ref()) {
             self.check_spawn_capture_moved(expr);
         }
@@ -2984,10 +2986,12 @@ impl<'a> TypeChecker<'a> {
         if op.is_none() {
             self.check_view_assign(lhs, rhs, &rhs_ty);
             if let Expr::Identifier(id) = lhs {
+                let broadcast_fields = self.expr_broadcast_fields(rhs);
                 in_place = holds_its_buffer && self.writes_in_place(id.name.as_ref(), rhs);
                 self.drops_note_assign(id.name.as_ref(), owner_before, id.span.line, in_place);
                 self.unconsume(id.name.as_ref());
                 self.borrow.views.remove(id.name.as_ref());
+                self.add_broadcast_places(id.name.as_ref(), &[], broadcast_fields);
                 if !self.speculating {
                     let depth = self.borrow_holder_depth(&id.name);
                     for from in Self::value_variables(rhs) {
@@ -3000,7 +3004,9 @@ impl<'a> TypeChecker<'a> {
                 let depth = self.borrow_holder_depth(&id.name);
                 self.reach_borrows_of(&id.name, rhs, depth);
             } else {
+                let broadcast_fields = self.expr_broadcast_fields(rhs);
                 if let Some((root, path)) = Self::extract_base_and_path(lhs) {
+                    self.add_broadcast_places(&root, &path, broadcast_fields);
                     self.unconsume_field(&root, &path);
                     if !projected {
                         self.hold_borrows_of_stored_value(&root, rhs, &lhs_ty);

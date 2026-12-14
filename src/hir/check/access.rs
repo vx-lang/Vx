@@ -2216,7 +2216,7 @@ impl<'a> TypeChecker<'a> {
                     (self.scope_depth_of(name) + 1).min(self.scopes.len())
                 });
                 if let Some((name, mut path)) = place {
-                    if self.reaches_broadcast(&name) {
+                    if self.is_broadcast_place(&name, &path) {
                         crate::hir::places::collapse_indices(&mut path);
                     }
                     if *is_mut {
@@ -2229,9 +2229,15 @@ impl<'a> TypeChecker<'a> {
                         // its own borrow of it.
                         if is_reborrow {
                             // What `rq` only borrows shared, `&mut *rq` cannot change either.
-                            for (owner, owner_path, owner_mut) in
+                            for (owner, mut owner_path, owner_mut) in
                                 self.borrow.borrowed_by_with_mutability(&name)
                             {
+                                if !path.is_empty() {
+                                    crate::hir::places::push_reindex(
+                                        &mut owner_path,
+                                        crate::hir::places::Reindex::Unknown,
+                                    );
+                                }
                                 self.record_result_borrow(&owner, owner_path, *is_mut && owner_mut);
                             }
                         }
@@ -3297,6 +3303,8 @@ impl<'a> TypeChecker<'a> {
             self.drop_access_error_for(base, span);
         }
         if persist {
+            let mut path = path;
+            crate::hir::places::push_reindex(&mut path, crate::hir::places::Reindex::Unknown);
             self.record_result_borrow(base, path, record_is_mut);
         }
     }

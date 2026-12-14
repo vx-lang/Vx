@@ -37,7 +37,7 @@ fn reshape_one_range() -> f32 {
 // Two rows of a reference to a reshaped row do not repeat and remain disjoint.
 fn disjoint_rows_through_reshaped_reference() -> f32 {
   let mut q = Tensor<f32, [4, 2]>::new();
-  let mut s = q.reshape([2, 2, 2]);
+  let s = q.reshape([2, 2, 2]);
   let mut row = s[0];
   let r = &mut row;
   let mut a = r[0];
@@ -47,9 +47,64 @@ fn disjoint_rows_through_reshaped_reference() -> f32 {
   return a[0] + b[0];
 }
 
+struct TwoTensors {
+  t : Tensor<f32, [4, 2]>,
+  u : Tensor<f32, [4, 2]>,
+}
+
+// A range of one field through a reference leaves a sibling field free.
+fn range_of_a_field_through_a_reference() -> f32 {
+  let mut s = TwoTensors {
+    t : Tensor<f32, [4, 2]>::new(),
+    u : Tensor<f32, [4, 2]>::new()
+  };
+  let r = &mut s;
+  let mut a = r.t[0..2];
+  let mut w = s.u[0];
+  a[0][0] = 1.0;
+  w[0] = 2.0;
+  return a[0][0] + w[0];
+}
+
+struct Pair {
+  b : &Tensor<f32, [4, 2]>,
+  t : Tensor<f32, [4, 2]>,
+}
+
+// A broadcast in one field does not collapse rows of another field.
+fn struct_with_a_broadcast_field_and_an_owned_tensor() -> f32 {
+  let q = Tensor<f32, [1, 2]>::new();
+  let b = q.broadcast([4, 2]);
+  let mut p = Pair {
+    b : &b,
+    t : Tensor<f32, [4, 2]>::new()
+  };
+  let mut x = p.t[0];
+  let mut y = p.t[1];
+  x[0] = 1.0;
+  y[0] = 2.0;
+  return p.b[0][0] + x[0] + y[0];
+}
+
+// A broadcast in a closed block does not mark an outer tensor of the same name.
+fn ended_broadcast_does_not_affect_later_name(c : bool) -> f32 {
+  let mut b = Tensor<f32, [4, 2]>::new();
+  if c {
+    let q = Tensor<f32, [1, 2]>::new();
+    let b = q.broadcast([4, 2]);
+    let _x = b[0][0];
+  }
+  let r1 = &b[0];
+  let r2 = &mut b[1];
+  r2[0] = 5.0;
+  return r1[0] + r2[0];
+}
+
 fn main() -> i32 {
   return (write_outside_the_range() + read_outside_the_range() + reshape_one_range()
-    + disjoint_rows_through_reshaped_reference()) as i32;
+    + disjoint_rows_through_reshaped_reference() + range_of_a_field_through_a_reference()
+    + struct_with_a_broadcast_field_and_an_owned_tensor()
+    + ended_broadcast_does_not_affect_later_name(false)) as i32;
 }
 
 // CHECK-LABEL: func.func @main() -> i32
@@ -57,3 +112,6 @@ fn main() -> i32 {
 // CHECK: call @read_outside_the_range
 // CHECK: call @reshape_one_range
 // CHECK: call @disjoint_rows_through_reshaped_reference
+// CHECK: call @range_of_a_field_through_a_reference
+// CHECK: call @struct_with_a_broadcast_field_and_an_owned_tensor
+// CHECK: call @ended_broadcast_does_not_affect_later_name

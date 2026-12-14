@@ -174,32 +174,13 @@ pub fn join_paths<T: AsRef<str> + From<String> + Clone>(outer: &[T], inner: &[T]
     path
 }
 
-/// Resolve a path reached through a reference variable whose own borrow path is `outer`.
-/// A reborrow or function return can point inside `outer` without recording the inner offset,
-/// so an index through the reference must not narrow a range or translate a reshape, and a
-/// range through the reference stays within `outer`.
-pub fn join_through_reference<T: AsRef<str> + From<String> + Clone>(
-    outer: &[T],
-    inner: &[T],
-) -> Vec<T> {
-    let is_interval = |step: Step<'_>| match step {
-        Step::Range(_) => true,
-        Step::Index(Rows::Known { start, end }) => end - start > 1,
-        _ => false,
-    };
-    let outer_coarse = outer.last().is_some_and(|last| {
-        let step = Step::parse(last.as_ref());
-        is_interval(step) || matches!(step, Step::Reshape { .. })
-    });
-    let inner_has_interval = inner
-        .iter()
-        .any(|elem| is_interval(Step::parse(elem.as_ref())));
-    if outer_coarse || inner_has_interval {
-        let mut path = outer.to_vec();
-        push(&mut path, Step::Whole);
-        return path;
-    }
-    join_paths(outer, inner)
+/// Does `path` borrow the entire root rather than a narrower field or index?
+pub fn is_whole<T: AsRef<str>>(path: &[T]) -> bool {
+    path.is_empty()
+        || matches!(
+            path.first().map(|s| Step::parse(s.as_ref())),
+            Some(Step::Whole)
+        )
 }
 
 /// Replace the first index or range in `path` and everything after it with `[~]`.
@@ -482,50 +463,9 @@ mod tests {
         let mut bare_field = path(&["r"]);
         collapse_indices(&mut bare_field);
         assert_eq!(bare_field, ["r"]);
-    }
-
-    #[test]
-    fn references_do_not_narrow_ranges_or_reshapes() {
-        let range = path(&["[0..2]"]);
-        let through_range = join_through_reference(&range, &path(&["[0]"]));
-        assert_eq!(through_range, ["[0..2]", "[~]"]);
-        assert!(paths_may_alias(&through_range, &path(&["[1]"])));
-        assert!(!paths_may_alias(&through_range, &path(&["[2]"])));
-
-        let bounded = path(&["[0..2][?]"]);
-        let through_bounded = join_through_reference(&bounded, &path(&["[0]"]));
-        assert_eq!(through_bounded, ["[0..2][?]", "[~]"]);
-        assert!(paths_may_alias(&through_bounded, &path(&["[0]", "[1]"])));
-        assert!(!paths_may_alias(&through_bounded, &path(&["[2]", "[1]"])));
-
-        let mut reshaped = Vec::<String>::new();
-        push_reindex(
-            &mut reshaped,
-            Reindex::Reshape {
-                before: 4,
-                after: 2,
-            },
-        );
-        let through_reshape = join_through_reference(&reshaped, &path(&["[0]"]));
-        assert_eq!(through_reshape, ["[~]"]);
-        assert!(paths_may_alias(&through_reshape, &path(&["[1]"])));
-
-        assert_eq!(
-            join_through_reference(&Vec::<String>::new(), &path(&["[0..2]"])),
-            ["[~]"]
-        );
-        assert_eq!(
-            join_through_reference(&path(&["t"]), &path(&["[0..2]"])),
-            ["t", "[~]"]
-        );
-        assert_eq!(
-            join_through_reference(&path(&["[0]"]), &path(&["[0..2]"])),
-            ["[0]", "[~]"]
-        );
-        assert_eq!(
-            join_through_reference(&Vec::<String>::new(), &path(&["t"])),
-            ["t"]
-        );
+        assert!(is_whole::<&str>(&[]));
+        assert!(is_whole(&["[~]"]));
+        assert!(!is_whole(&["r", "[~]"]));
     }
 
     #[test]

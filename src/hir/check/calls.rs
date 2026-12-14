@@ -743,20 +743,14 @@ impl<'a> TypeChecker<'a> {
                 // reaches `x` mutably only if it is mutable and borrows `x` mutably: `&mut s`,
                 // where `s` holds `&x`, cannot change `x`.
                 let mut direct_path = path.clone();
-                if self.reaches_broadcast(base) {
+                if self.is_broadcast_place(base, path) {
                     crate::hir::places::collapse_indices(&mut direct_path);
                 }
                 let mut places = vec![(base.clone(), direct_path, *is_mut)];
                 for (borrowed, records) in snapshots {
                     for record in records.iter().flatten() {
                         if record.borrower_name.as_deref() == Some(base.as_str()) {
-                            let is_ref =
-                                self.lookup(base).is_some_and(|(t, _)| Self::is_ref_type(t));
-                            let through = if is_ref {
-                                crate::hir::places::join_through_reference(&record.path, path)
-                            } else {
-                                crate::hir::places::join_paths(&record.path, path)
-                            };
+                            let through = crate::hir::places::join_paths(&record.path, path);
                             places.push((borrowed.clone(), through, *is_mut && record.is_mut));
                         }
                     }
@@ -876,11 +870,14 @@ impl<'a> TypeChecker<'a> {
             let Some((base, _)) = Self::arg_reborrow_base(arg) else {
                 continue;
             };
-            if deriving.contains(&base) {
+            let Some(snap) = snapshots.get(&base) else {
                 continue;
-            }
-            if let Some(snap) = snapshots.get(&base) {
-                let prev: &[BorrowRecord] = snap.as_deref().unwrap_or(&[]);
+            };
+            let prev: &[BorrowRecord] = snap.as_deref().unwrap_or(&[]);
+            if deriving.contains(&base) {
+                self.borrow
+                    .coarsen_new_borrows(base.as_str(), prev, target.as_deref());
+            } else {
                 self.borrow
                     .retain_present(base.as_str(), prev, target.as_deref());
             }
@@ -893,7 +890,7 @@ impl<'a> TypeChecker<'a> {
         }
         let target = self.current_assignment_target.borrower();
         let depth = self.target_borrow_depth(target.as_deref());
-        self.copy_borrows_through_to_tracked(from, target.as_deref(), depth);
+        self.copy_borrows_through_to_coarsened_tracked(from, target.as_deref(), depth);
     }
 
     /// After the argument loop, decide which reference-argument reborrows persist past the call
@@ -996,14 +993,19 @@ impl<'a> TypeChecker<'a> {
             .map(|(_, base, _, _, _)| base.as_str())
             .collect();
         for (base, snap) in &plan.base_snapshots {
+            let prev: &[BorrowRecord] = snap.as_deref().unwrap_or(&[]);
             if deriving.contains(base.as_str()) {
+                self.borrow.coarsen_new_borrows(
+                    base.as_str(),
+                    prev,
+                    self.current_assignment_target.borrower().as_deref(),
+                );
                 continue;
             }
             // Drop only the borrows *this call* added; keep exactly the records that
             // were present pre-call and still are. Restoring the raw snapshot instead
             // would resurrect borrows the arg loop legitimately NLL-released, firing
             // spurious conflicts later.
-            let prev: &[BorrowRecord] = snap.as_deref().unwrap_or(&[]);
             self.borrow.retain_present(
                 base.as_str(),
                 prev,

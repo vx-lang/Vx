@@ -100,11 +100,12 @@ impl<'a> TypeChecker<'a> {
                     base => self.view_of(base, ty)?,
                 };
                 let is_broadcast = mc.method_name.as_ref() == "broadcast";
-                let owner_reindex = if is_broadcast || matches!(&*mc.base, Expr::MethodCall(_)) {
-                    Reindex::Unknown
-                } else {
-                    self.reshape_reindex(&mc.base, ty)
-                };
+                let owner_reindex =
+                    if is_broadcast || view.repeats || matches!(&*mc.base, Expr::MethodCall(_)) {
+                        Reindex::Unknown
+                    } else {
+                        self.reshape_reindex(&mc.base, ty)
+                    };
                 for (_, path) in &mut view.owners {
                     places::push_reindex(path, owner_reindex);
                 }
@@ -209,13 +210,12 @@ impl<'a> TypeChecker<'a> {
             };
             // `rq[1]` with `rq = &q` points into `q`: the view keeps `q` borrowed after
             // `rq`'s last use.
-            let borrowed = self.borrow.borrowed_by(&root);
-            let repeats = borrowed
-                .iter()
-                .any(|(o, _)| self.borrow.views.get(o.as_str()).is_some_and(|v| v.repeats));
-            let behind = borrowed
+            let repeats = self.is_broadcast_place(&root, &path);
+            let behind = self
+                .borrow
+                .borrowed_by(&root)
                 .into_iter()
-                .map(|(o, p)| (o, places::join_through_reference(&p, &path)))
+                .map(|(o, p)| (o, places::join_paths(&p, &path)))
                 .collect();
             let mut owner_path = path;
             if repeats {
@@ -234,7 +234,7 @@ impl<'a> TypeChecker<'a> {
             // whose value is this view.
             None => Some(RefProvenance::Local(self.current_scope_depth() + 1)),
         };
-        let repeats = self.reaches_broadcast(&root);
+        let repeats = self.is_broadcast_place(&root, &path);
         let mut owner_path = path;
         if repeats {
             places::collapse_indices(&mut owner_path);
@@ -502,15 +502,129 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Does `name` hold a broadcast view or borrow one? A broadcast repeats elements, so
-    /// different indices on `name` can reach the same memory.
-    pub(crate) fn reaches_broadcast(&self, name: &str) -> bool {
-        self.borrow.views.get(name).is_some_and(|v| v.repeats)
-            || self
-                .borrow
-                .borrowed_by(name)
-                .iter()
-                .any(|(o, _)| self.borrow.views.get(o.as_str()).is_some_and(|v| v.repeats))
+    /// Does `root` at `path` reach a broadcast view or broadcast reference in its current scope?
+    /// A broadcast repeats elements, so different indices on that place can alias.
+    pub(crate) fn is_broadcast_place(&self, root: &str, path: &[String]) -> bool {
+        let Some(scope) = self.scope_of(root) else {
+            return false;
+        };
+        self.borrow.broadcast_places[scope]
+            .iter()
+            .any(|(name, prefix)| name == root && path.starts_with(prefix))
+    }
+
+    /// Collect field paths inside `expr` that produce or hold a broadcast view or reference.
+    pub(crate) fn expr_broadcast_fields(&self, expr: &Expr) -> Vec<Vec<String>> {
+        fn tail(stmts: &[Statement]) -> Option<&Expr> {
+            match stmts.last() {
+                Some(Statement::ExprStmt(e)) if !e.has_semi => Some(&e.expr),
+                _ => None,
+            }
+        }
+        fn walk(
+            checker: &TypeChecker<'_>,
+            expr: &Expr,
+            prefix: &mut Vec<String>,
+            out: &mut Vec<Vec<String>>,
+        ) {
+            match expr {
+                Expr::MethodCall(mc) if mc.method_name.as_ref() == "broadcast" => {
+                    out.push(prefix.clone());
+                }
+                Expr::MethodCall(mc)
+                    if mc.method_name.as_ref() == "reshape" && !mc.is_padding_reshape() =>
+                {
+                    walk(checker, &mc.base, prefix, out);
+                }
+                Expr::Borrow(b) => walk(checker, &b.expr, prefix, out),
+                Expr::Dereference(d) => walk(checker, &d.expr, prefix, out),
+                Expr::Identifier(_) | Expr::IndexAccess(_) | Expr::MemberAccess(_) => {
+                    let Some((root, path)) = TypeChecker::extract_base_and_path(expr) else {
+                        match expr {
+                            Expr::IndexAccess(ix) => walk(checker, &ix.base, prefix, out),
+                            Expr::MemberAccess(m) => walk(checker, &m.base, prefix, out),
+                            _ => {}
+                        }
+                        return;
+                    };
+                    let Some(scope) = checker.scope_of(&root) else {
+                        return;
+                    };
+                    for (name, field_path) in &checker.borrow.broadcast_places[scope] {
+                        if name != &root {
+                            continue;
+                        }
+                        if path.starts_with(field_path) {
+                            out.push(prefix.clone());
+                        } else if field_path.starts_with(&path) {
+                            let mut combined = prefix.clone();
+                            combined.extend(field_path[path.len()..].iter().cloned());
+                            out.push(combined);
+                        }
+                    }
+                }
+                Expr::StructInit(s) => {
+                    for (field, val) in &s.fields {
+                        prefix.push(field.to_string());
+                        walk(checker, val, prefix, out);
+                        prefix.pop();
+                    }
+                }
+                Expr::If(i) => {
+                    if let Some(e) = tail(&i.then_block) {
+                        walk(checker, e, prefix, out);
+                    }
+                    if let Some(e) = i.else_block.as_deref().and_then(tail) {
+                        walk(checker, e, prefix, out);
+                    }
+                }
+                Expr::Match(m) => {
+                    for arm in &m.arms {
+                        if let Some(e) = tail(&arm.body) {
+                            walk(checker, e, prefix, out);
+                        }
+                    }
+                }
+                Expr::UnsafeBlock(u) => {
+                    if let Some(e) = tail(&u.stmts) {
+                        walk(checker, e, prefix, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut prefix = Vec::new();
+        let mut out = Vec::new();
+        walk(self, expr, &mut prefix, &mut out);
+        out
+    }
+
+    pub(crate) fn record_broadcast_places(&mut self, name: &str, fields: Vec<Vec<String>>) {
+        if self.speculating {
+            return;
+        }
+        if let Some(scope) = self.scope_of(name) {
+            self.borrow.broadcast_places[scope].retain(|(var, _)| var != name);
+        }
+        self.add_broadcast_places(name, &[], fields);
+    }
+
+    pub(crate) fn add_broadcast_places(
+        &mut self,
+        root: &str,
+        prefix: &[String],
+        fields: Vec<Vec<String>>,
+    ) {
+        if self.speculating {
+            return;
+        }
+        if let Some(scope) = self.scope_of(root) {
+            for field_path in fields {
+                let mut combined = prefix.to_vec();
+                combined.extend(field_path);
+                self.borrow.broadcast_places[scope].insert((root.to_string(), combined));
+            }
+        }
     }
 
     /// Whether `expr` is a broadcast, or a view made from one, such as a row of it. A broadcast
@@ -523,11 +637,13 @@ impl<'a> TypeChecker<'a> {
                 "reshape" => self.repeats(&mc.base),
                 _ => false,
             },
-            Expr::Identifier(id) => self
-                .borrow
-                .views
-                .get(id.name.as_ref())
-                .is_some_and(|v| v.repeats),
+            Expr::Identifier(id) => {
+                self.borrow
+                    .views
+                    .get(id.name.as_ref())
+                    .is_some_and(|v| v.repeats)
+                    && self.is_broadcast_place(id.name.as_ref(), &[])
+            }
             Expr::IndexAccess(ix) => self.repeats(&ix.base),
             Expr::MemberAccess(m) => self.repeats(&m.base),
             Expr::Borrow(b) => self.repeats(&b.expr),

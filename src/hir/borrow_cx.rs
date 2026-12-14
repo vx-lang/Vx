@@ -45,6 +45,9 @@ pub(crate) struct BorrowCx {
     /// The names that a `match` on a reference bound to a part of the value behind it, one set
     /// per lexical scope, kept in step with `moved_vars`. They do not own their values.
     pub(crate) bound_behind_ref: Vec<HashSet<String>>,
+    /// Broadcast views and places (variable plus field prefix) holding a broadcast reference,
+    /// one set per lexical scope, kept in step with `moved_vars`.
+    pub(crate) broadcast_places: Vec<HashSet<(String, Vec<String>)>>,
     /// Provenance of each reference-typed *local* binding (#243): does it root in caller memory
     /// (`External`) or a function-local slot (`Local`)? Reset per function.
     pub(crate) ref_provenance: HashMap<Symbol, RefProvenance>,
@@ -218,6 +221,7 @@ impl Default for BorrowCx {
             moved_vars: vec![HashSet::new()],
             mutable_vars: vec![HashSet::new()],
             bound_behind_ref: vec![HashSet::new()],
+            broadcast_places: vec![HashSet::new()],
             ref_provenance: HashMap::new(),
             store_targets: HashMap::new(),
             store_target_vars: HashMap::new(),
@@ -752,6 +756,25 @@ impl BorrowCx {
         to: Option<&str>,
         scope_depth: usize,
     ) -> Vec<String> {
+        self.copy_borrows_through_impl(from, to, scope_depth, false)
+    }
+
+    pub(crate) fn copy_borrows_through_to_coarsened(
+        &mut self,
+        from: &str,
+        to: Option<&str>,
+        scope_depth: usize,
+    ) -> Vec<String> {
+        self.copy_borrows_through_impl(from, to, scope_depth, true)
+    }
+
+    fn copy_borrows_through_impl(
+        &mut self,
+        from: &str,
+        to: Option<&str>,
+        scope_depth: usize,
+        coarsen: bool,
+    ) -> Vec<String> {
         let field_value = to.is_some_and(|name| self.is_field_value(name));
         let mut reached: Vec<String> = Vec::new();
         let mut pending = vec![from.to_string()];
@@ -784,16 +807,24 @@ impl BorrowCx {
             // Two variables `from` reaches can hold one borrow. `to` gets one copy of it.
             let mut copies: Vec<BorrowRecord> = Vec::new();
             for r in records.iter().filter(|r| held_by_reached(r)) {
+                let mut path = r.path.clone();
+                if coarsen {
+                    crate::hir::places::push_reindex(
+                        &mut path,
+                        crate::hir::places::Reindex::Unknown,
+                    );
+                }
                 let same = |c: &BorrowRecord| {
                     c.borrower_name.as_deref() == to
                         && c.scope_depth == scope_depth
                         && c.is_mut == r.is_mut
-                        && c.path == r.path
+                        && c.path == path
                 };
                 if (field_value || !records.iter().any(same)) && !copies.iter().any(same) {
                     copies.push(BorrowRecord {
                         borrower_name: to.map(str::to_string),
                         scope_depth,
+                        path,
                         carried_from: None,
                         ..r.clone()
                     });
@@ -1061,6 +1092,27 @@ impl BorrowCx {
             });
             if list.is_empty() {
                 self.active_borrows.remove(base);
+            }
+        }
+    }
+
+    /// Mark borrows on `base` added by the current call for `call_target` as inexact (`[~]`).
+    /// A call that returns a reference can offset or index inside its argument without recording
+    /// that inner offset in the borrow path.
+    pub(crate) fn coarsen_new_borrows(
+        &mut self,
+        base: &str,
+        prev: &[BorrowRecord],
+        call_target: Option<&str>,
+    ) {
+        if let Some(list) = self.active_borrows.get_mut(base) {
+            for r in list.iter_mut() {
+                if !prev.contains(r) && r.borrower_name.as_deref() == call_target {
+                    crate::hir::places::push_reindex(
+                        &mut r.path,
+                        crate::hir::places::Reindex::Unknown,
+                    );
+                }
             }
         }
     }
