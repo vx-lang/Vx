@@ -7730,6 +7730,11 @@ static BufferOrigin cellOrigin(Value cell, llvm::SmallPtrSetImpl<void *> &seen,
         if (operand.get() == cell &&
             takesOwnership(call, operand.getOperandNumber()))
           return BufferOrigin::Unknown;
+    } else if (auto call = dyn_cast<func::CallIndirectOp>(user)) {
+      // `g(&mut t)` with a function value `g`: the function borrows the cell
+      // too. A tensor given by value goes as its buffer, never as the cell.
+      if (call.getCallee() == cell)
+        return BufferOrigin::Unknown;
     } else if (user->hasAttr("vx.task_borrows")) {
       // Handed to a task, which borrows it as a call does.
       continue;

@@ -1,0 +1,59 @@
+//===- a_function_value_takes_a_reference_to_a_tensor.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A call through a function value can give the function a reference to a tensor: `&mut t`, or
+// a reference that the caller got as a parameter. The legacy code generator did not compile
+// these calls. It said that it did not know where the tensor came from, or it gave the function
+// the tensor where the function takes a reference.
+//
+// RUN: vxc %s --run 2>&1 | FileCheck %s
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s
+// CHECK: 103 7 207 307 307
+
+fn bump(t : &mut Tensor<i32, [2048]>) -> void {
+  t[0] = t[0] + 100;
+  return;
+}
+
+fn replace(t : &mut Tensor<i32, [2048]>) -> void {
+  *t = Tensor<i32, [2048]>::fill(7);
+  return;
+}
+
+fn first(t : &Tensor<i32, [2048]>) -> i32 {
+  return t[0];
+}
+
+// `t` is a reference already, and the call gives it on.
+fn apply(g : fn(&mut Tensor<i32, [2048]>) -> void, t : &mut Tensor<i32, [2048]>) -> void {
+  g(t);
+  return;
+}
+
+fn twice(t : &mut Tensor<i32, [2048]>) -> void {
+  let g = bump;
+  g(t);
+  // A call through an expression.
+  (g)(t);
+  return;
+}
+
+fn main() -> i32 {
+  let mut t = Tensor<i32, [2048]>::fill(3);
+  let g = bump;
+  g(&mut t);
+  let after_bump = t[0];
+  let r = replace;
+  r(&mut t);
+  let after_replace = t[0];
+  twice(&mut t);
+  let after_twice = t[0];
+  apply(bump, &mut t);
+  let read = first;
+  println!("{} {} {} {} {}", after_bump, after_replace, after_twice, t[0], read(&t));
+  return 0;
+}

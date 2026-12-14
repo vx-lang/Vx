@@ -3983,11 +3983,14 @@ impl<'c> MeliorGenerator<'c> {
             }
             _ => {
                 // A raw pointer is indexed through its value, so `&(*p).data[i]` loads `data`
-                // even when the element is wanted as a place.
-                let is_raw_ptr =
-                    matches!(self.infer_ast_type(expr), Some(syntax::Type::Pointer(..)));
+                // even when the element is wanted as a place. So is a tensor field, whose
+                // descriptor points at the buffer: `&s.t[1]` loads `s.t`.
+                let base_ty = self.infer_ast_type(expr);
+                let is_raw_ptr = matches!(base_ty, Some(syntax::Type::Pointer(..)));
+                let tensor_field = matches!(expr, Expr::MemberAccess(_))
+                    && matches!(base_ty, Some(syntax::Type::Tensor(..)));
                 let prev_lvalue = self.is_lvalue_context;
-                self.is_lvalue_context &= !is_raw_ptr;
+                self.is_lvalue_context &= !is_raw_ptr && !tensor_field;
                 let lowered = self.generate_expr(expr, block);
                 self.is_lvalue_context = prev_lvalue;
                 let (mut val, mut ty, block) = lowered.ok()?;
