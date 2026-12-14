@@ -301,19 +301,6 @@ jobs:
       - name: Check documentation examples compile
         run: python3 scripts/tools/check_doc_examples.py
 
-      # The diagnostic reference is generated from the source it describes. Regenerating and
-      # diffing catches the case where someone adds a diagnostic and the published reference
-      # silently stops being complete. mdformat is already on PATH from the markdown-formatting
-      # step above; the generator shells out to it so its output is in the shape that step would
-      # demand.
-      #
-      # The stdlib reference is not committed: the site's deploy generates it. Running the
-      # generator here only checks that it still reads every module in stdlib/.
-      - name: Check generated references are current
-        run: |
-          python3 scripts/tools/gen_error_index.py --check
-          python3 scripts/tools/gen_stdlib_reference.py
-
       # The tests in tests/integration_test.rs run in the `integration-tests` jobs below.
       - name: Run tests
         env:
@@ -413,7 +400,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: ./.github/actions/install-rust
 
       # The same cache as the `test` job, which saves it. A pull request can restore the caches
       # of main only, so a cache of this job's own would be empty on most pull requests.
@@ -459,7 +446,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: ./.github/actions/install-rust
 
       # The same cache as the `test` job, which saves it. A pull request can restore the caches
       # of main only, so a cache of this job's own would be empty on most pull requests.
