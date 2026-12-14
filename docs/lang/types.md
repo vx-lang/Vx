@@ -216,6 +216,12 @@ It prints:
 The checker sees a broadcast by its name. A broadcast that it does not see, such as one through
 a reference, is checked when the program runs, and the program stops if the view repeats elements.
 
+A broadcast is read-only, as in NumPy. Each element of `t` shows at many indexes of the view, so
+one write would change all of them. An assignment to an element or a row of a broadcast, or of a
+view made from one, is an error (E4019). So is a `&mut` borrow of it. Write to `t` itself, or to
+a copy made with `.clone()`. A new value for the variable, `wide = m`, writes nothing through the
+view, so it is fine.
+
 ## 3. Hardware-Aware Typestates
 
 Vx models the non-deterministic nature of distributed, heterogeneous execution using typestates. Computations and tasks are typed based on their topological binding and availability.
