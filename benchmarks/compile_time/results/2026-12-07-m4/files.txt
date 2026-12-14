@@ -1,0 +1,10 @@
+tests/backend/pass/book_smt_bit_vectors.vx
+tests/backend/pass/std_algo_smt_bit_vector_operators.vx
+tests/backend/pass/std_algo_smt_defined_names.vx
+tests/backend/pass/std_algo_smt_fixed_names.vx
+tests/backend/pass/std_algo_smt_integers.vx
+tests/backend/pass/std_algo_smt_nonlinear.vx
+tests/backend/pass/std_algo_smt_scopes_and_errors.vx
+tests/frontend/pass/formal_verification/facts_after_a_loop.vx
+tests/backend/pass/unwind.vx
+tests/backend/pass/ane_matmul_f16.vx

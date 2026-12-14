@@ -1,0 +1,17 @@
+// `m4` is a `&mut` borrow. A loop moves `m4` into a new variable on each pass. The fuzzer found
+// it (seed 3, program 563).
+//
+// RUST: E0382
+// VX: accepts
+// DIFFERS: Vx accepts it, see #5190: Rust moves `m4` and refuses the second pass. Vx treats `let mut m6 =
+//   m4;` as a reborrow of `m4`, which looks sound.
+fn main() -> i32 {
+  let mut x3 = 7i64;
+  let mut m4 = &mut x3;
+  let mut i5 = 0i64;
+  while i5 < 2i64 {
+    let mut m6 = m4;
+    i5 = i5 + 1i64;
+  }
+  return 0;
+}

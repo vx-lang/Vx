@@ -170,6 +170,8 @@ inductive Expr where
   | binary (op : BinOp) (lhs rhs : Expr)
   | cast (value : Expr) (to : Ty)
   | call (fn : Ident) (args : List Expr)
+  /-- `receiver.method(args)`, such as `x.to_bits()`. -/
+  | methodCall (receiver : Expr) (method : Ident) (args : List Expr)
   | field (base : Expr) (name : Ident)
   | tupleField (base : Expr) (index : Nat)
   | tuple (elems : Tuple Expr)
@@ -287,10 +289,13 @@ inductive Item where
   | struct (decl : StructDecl)
   | enum (decl : EnumDecl)
   | const (decl : ConstDecl)
+  /-- `impl Copy for Name {}`. A Vx struct or enum moves unless it implements `Copy`. -/
+  | implCopy (name : Ident)
   deriving BEq, Repr
 
 /-- One Vx source file. Each import is a path such as `core::option`. The printer adds the
-imports that the tree needs by itself, such as `core::num` for a float literal. -/
+imports that the tree needs by itself: `core::num` for a float literal or a method of a float, and
+`core::marker` for `Copy`. -/
 structure Module where
   imports : List (List Ident)
   items : List Item

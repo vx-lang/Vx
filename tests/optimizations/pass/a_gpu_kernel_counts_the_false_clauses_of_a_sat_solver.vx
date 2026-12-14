@@ -1,0 +1,219 @@
+//===- a_gpu_kernel_counts_the_false_clauses_of_a_sat_solver.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `count_false_clauses` of `std::algo::sat_gpu` counts on the GPU the clauses of a SAT solver that
+// an assignment makes false. It reads the clause store of the solver (`Solver::clause_words`)
+// where it is. On the M4, the CPU and the GPU share one memory, so the kernel gets a buffer over the
+// pages of the store, with no copy. The program runs on the Apple GPU, and again with VX_METAL=0,
+// which runs the CPU copy of the kernel. Both runs must print the same lines.
+//
+// - fresh: 20000 random clauses of 3 literals, of 1000 variables. For 5 random assignments, the
+//   kernel gives the count of a loop over the clauses of the formula.
+// - searched: after a search, the store also holds learned clauses. The kernel gives the count of
+//   a loop over `clause_starts` on the CPU for 5 random assignments, and 0 for the solution.
+//
+// REQUIRES: macos
+// RUN: env VX_DISPATCH_VERBOSE=1 vxc %s --host default --machine fleet/m4-uma.vx 2>%t.gpu | FileCheck %s
+// RUN: FileCheck %s --check-prefix=GPU --input-file=%t.gpu
+// RUN: env VX_METAL=0 vxc %s --host default --machine fleet/m4-uma.vx 2>/dev/null | FileCheck %s
+// RUN: vxc %s --host default --machine fleet/m4-uma.vx --emit-mlir -o - 2>/dev/null | vx-opt --pass-pipeline="builtin.module(convert-vx-to-standard)" 2>/dev/null | FileCheck %s --check-prefix=LOW
+//
+// CHECK: {{^}}fresh: clauses=20000 agree=5{{$}}
+// CHECK-NEXT: {{^}}searched: sat learned=true agree=5 false_in_solution=0{{$}}
+//
+// The kernel runs on the GPU, with one lane for each of the 20000 clauses, and the runtime makes
+// buffers over the pages of host memory.
+// GPU: [Vx Metal] made a buffer of {{[0-9]+}} bytes for a batch
+// GPU: [Vx Metal] {{vx_npu_kernel_[0-9]+}}: grid 79 x 1 x 1, block 256
+//
+// `gpu_count` copies none of its parameters: it passes them (%arg0 to %arg2) to the kernel. It
+// makes memory only for the counter.
+// LOW-LABEL: func.func @gpu_count(
+// LOW-NOT: memref.alloc({{.*}}) : memref<?xi32>
+// LOW: call @count_false_clauses{{.*}}(%arg0, %arg1, %arg2, %{{[a-z0-9_]+}})
+import std::algo::sat;
+import std::algo::sat_gpu;
+import std::vec;
+
+// The next number of a linear congruential generator.
+fn next_random(state : &mut u64) -> u64 {
+  *state = *state * 6364136223846793005u64 + 1442695040888963407u64;
+  return *state;
+}
+
+// A random literal of variables 1 to `n`, as DIMACS writes it.
+fn random_literal(state : &mut u64, n : i32) -> i32 {
+  let r = next_random(state);
+  let v = ((r >> 33u64) % (n as u64)) as i32 + 1;
+  if ((r >> 32u64) & 1u64) == 1u64 {
+    return -v;
+  }
+  return v;
+}
+
+// A random value, 0 or 1, for each of `n` variables.
+fn random_values(state : &mut u64, n : i32) -> Vec<i32> {
+  let mut values = Vec<i32>::new();
+  for _v in 0..n {
+    values.push(((next_random(state) >> 40u64) & 1u64) as i32);
+  }
+  return values;
+}
+
+// Whether `values` makes the DIMACS literal `x` true.
+fn holds(values : &Vec<i32>, x : i32) -> bool {
+  if x > 0 {
+    return values.get(x - 1) == 1;
+  }
+  return values.get(-x - 1) == 0;
+}
+
+// The count of the kernel: it transfers each view to the GPU and back. A view that the kernel only
+// reads makes no copy on the M4.
+fn gpu_count(words : &Tensor<i32, [?]>, starts : &Tensor<i32, [?]>, values : &Tensor<i32, [?]>) -> i32 {
+  let w = transfer(words, Memory::HBM);
+  let s = transfer(starts, Memory::HBM);
+  let v = transfer(values, Memory::HBM);
+  let count = transfer(Tensor<i32>([1]), Memory::HBM);
+  count_false_clauses(&w, &s, &v, &count);
+  let back = transfer(count, Memory::CPU_DRAM);
+  return back[0];
+}
+
+// The count of the kernel for the clauses of `s` and the assignment `values`.
+fn count_of_solver(s : &Solver, values : &Vec<i32>) -> i32 {
+  let starts = s.clause_starts();
+  let wv = unsafe { tensor_view_1d(s.clause_words(), s.num_clause_words()) };
+  let sv = unsafe {
+    tensor_view_1d(starts.as_mut_ptr() as *const i32, starts.len())
+  };
+  let vv = unsafe {
+    tensor_view_1d(values.as_mut_ptr() as *const i32, values.len())
+  };
+  return gpu_count(&wv, &sv, &vv);
+}
+
+// The count of a loop on the CPU over the clauses of `clause_starts`.
+fn cpu_count_of_solver(s : &Solver, values : &Vec<i32>) -> i32 {
+  let starts = s.clause_starts();
+  let words = s.clause_words();
+  let mut count = 0;
+  for i in 0..starts.len() {
+    let c = starts.get(i);
+    let size = unsafe { words[c] };
+    let mut any = false;
+    for k in 0..size {
+      let lit = unsafe { words[c + CLAUSE_HEADER + k] };
+      let x = if (lit & 1) == 1 {
+        -(lit / 2 + 1)
+      } else {
+        lit / 2 + 1
+      };
+      if holds(values, x) {
+        any = true;
+      }
+    }
+    if !any {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+// The number of clauses in the store that the solver learned.
+fn learned_clauses(s : &Solver) -> i32 {
+  let starts = s.clause_starts();
+  let words = s.clause_words();
+  let mut learned = 0;
+  for i in 0..starts.len() {
+    if (unsafe { words[starts.get(i) + 1] } & 1) == 1 {
+      learned += 1;
+    }
+  }
+  return learned;
+}
+
+fn main() -> i32 {
+  let mut state = 11u64;
+  let n = 1000;
+  let mut clauses = Vec<Vec<i32>>::new();
+  let mut s = Solver::new();
+  for _c in 0..20000 {
+    let mut c = Vec<i32>::new();
+    for _k in 0..3 {
+      c.push(random_literal(&mut state, n));
+    }
+    s.add_clause(&c);
+    clauses.push(c);
+  }
+  let mut agree = 0;
+  for _round in 0..5 {
+    let values = random_values(&mut state, n);
+    let mut expected = 0;
+    for i in 0..clauses.len() {
+      let mut any = false;
+      for k in 0..clauses[i].len() {
+        if holds(&values, clauses[i].get(k)) {
+          any = true;
+        }
+      }
+      if !any {
+        expected += 1;
+      }
+    }
+    if count_of_solver(&s, &values) == expected {
+      agree += 1;
+    }
+  }
+  println!("fresh: clauses={} agree={}", clauses.len(), agree);
+
+  // Clauses that a hidden assignment makes true, so the formula has a solution.
+  let m = 300;
+  let hidden = random_values(&mut state, m);
+  let mut t = Solver::new();
+  let mut added = 0;
+  while added < 1260 {
+    let mut c = Vec<i32>::new();
+    let mut any = false;
+    for _k in 0..3 {
+      let x = random_literal(&mut state, m);
+      if holds(&hidden, x) {
+        any = true;
+      }
+      c.push(x);
+    }
+    if any {
+      t.add_clause(&c);
+      added += 1;
+    }
+  }
+  match t.solve() {
+    Answer::Sat => {
+      print!("searched: sat");
+    },
+    _ => {
+      print!("searched: not sat");
+    }
+  }
+  let mut searched_agree = 0;
+  for _round in 0..5 {
+    let values = random_values(&mut state, m);
+    if count_of_solver(&t, &values) == cpu_count_of_solver(&t, &values) {
+      searched_agree += 1;
+    }
+  }
+  let mut solution = Vec<i32>::new();
+  for v in 1..(m + 1) {
+    solution.push(if t.value(v) {
+      1
+    } else {
+      0
+    });
+  }
+  println!(" learned={} agree={} false_in_solution={}", learned_clauses(&t) > 0, searched_agree, count_of_solver(&t, &solution));
+  return 0;
+}

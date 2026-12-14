@@ -449,7 +449,23 @@ impl<'a> Parser<'a> {
     /// a greater-than. That leaves arithmetic and the bitwise operators, which is what an
     /// argument in this position is for.
     fn parse_const_arg_expr(&mut self) -> ParseResult<'a, Expr> {
-        self.parse_binary_expr(CONST_ARG_PRECEDENCE)
+        let saved = self.closing_angles_end_const_arg;
+        let saved_depth = self.const_arg_bracket_depth;
+        self.closing_angles_end_const_arg = true;
+        self.const_arg_bracket_depth = self.bracket_depth_here();
+        let expr = self.parse_binary_expr(CONST_ARG_PRECEDENCE);
+        self.closing_angles_end_const_arg = saved;
+        self.const_arg_bracket_depth = saved_depth;
+        let expr = expr?;
+        // `Grid<8 >> 1>`: outside brackets, two adjacent `>` end the generic arguments, so the
+        // `1` is left over and the error pointed at the `{` after it. Say what to write instead.
+        if self.adjacent_right_angles() && self.shift_operand_follows_two_right_angles() {
+            return Err(self.error(&format!(
+                "{}, as in `Grid<(8 >> 1)>`",
+                crate::parser::SHIFT_IN_CONST_ARG
+            )));
+        }
+        Ok(expr)
     }
 
     pub(crate) fn parse_generic_type_args(&mut self) -> ParseResult<'a, Vec<Type>> {
@@ -463,7 +479,7 @@ impl<'a> Parser<'a> {
 
             if is_expr {
                 let expr = self.parse_const_arg_expr()?;
-                type_args.push(Type::Const(Box::new(expr)));
+                type_args.push(Type::Const(crate::syntax::ConstArg::new(expr)));
             } else {
                 // A name parses as a type, so `N - 1` reads as the type `N` and leaves the
                 // rest behind. What tells them apart is what follows: a type argument ends
@@ -478,7 +494,9 @@ impl<'a> Parser<'a> {
                     None => {
                         self.pos = saved_pos;
                         match self.parse_const_arg_expr() {
-                            Ok(expr) => type_args.push(Type::Const(Box::new(expr))),
+                            Ok(expr) => {
+                                type_args.push(Type::Const(crate::syntax::ConstArg::new(expr)))
+                            }
                             Err(_) => {
                                 return Err(self.error(
                                     "Expected type or constant expression in generic arguments",

@@ -116,7 +116,7 @@ fn is_writes_only(e: &Expr) -> bool {
 }
 
 /// Whether `e` is `writes_only()`: the code writes no memory, as a fence does.
-fn is_writes_nothing(e: &Expr) -> bool {
+pub(crate) fn is_writes_nothing(e: &Expr) -> bool {
     matches!(e, Expr::FunctionCall(fc) if fc.name.as_ref() == "writes_only" && fc.args.is_empty())
 }
 
@@ -695,9 +695,9 @@ impl crate::hir::TypeChecker<'_> {
     }
 
     /// E8007 for a function `f` that says `writes_only()`. It takes nothing that reaches the
-    /// caller's memory, each `mlir!` block in it says `writes_only()`, and each call in it is to a
-    /// function that says it too. With no globals in the language, it then writes no memory that
-    /// another pass can see.
+    /// caller's memory, each `mlir!` block in it that can reach memory, or that sits inside
+    /// `unsafe { }`, says `writes_only()`, and each call in it is to a function that says it too.
+    /// With no globals in the language, it then writes no memory that another pass can see.
     fn check_writes_nothing(&mut self, f: &Function, shown: &str, at: Span) {
         for (p, ty) in f.params.iter().filter(|(_, ty)| reaches_memory(ty)) {
             self.atomic_error(
@@ -709,27 +709,85 @@ impl crate::hir::TypeChecker<'_> {
             );
         }
         let effects = self.call_effects();
+        let decls = &self.env.decls;
         let mut bad: Vec<(String, Span)> = Vec::new();
+        let inside_unsafe = crate::hir::purity::mlir_blocks_inside_unsafe(&f.body);
+        if crate::hir::purity::has_a_drop_impl(&f.return_type, decls) {
+            bad.push((
+                format!(
+                    "`{shown}` says `writes_only()`, but it returns `{}`, whose type has a \
+                     `Drop` impl: dropping the value runs code the contract cannot see",
+                    f.return_type
+                ),
+                at,
+            ));
+        }
         crate::syntax::visit_exprs(&f.body, &mut |e| match e {
-            Expr::InlineMlir(m) if !m.ensures.iter().any(is_writes_nothing) => bad.push((
-                format!(
-                    "`{shown}` says `writes_only()`, so each `mlir!` block in it must say \
-                     `ensures : [writes_only()]`"
-                ),
-                m.span,
-            )),
-            Expr::FunctionCall(fc) if effects.for_callee(&fc.name).may_write_memory => bad.push((
-                format!(
-                    "`{shown}` says `writes_only()`, so it may call only a function that says \
-                     it too, but `{}` does not",
-                    self.mono
-                        .method_display_names
-                        .get(&fc.name)
-                        .map(String::as_str)
-                        .unwrap_or(&fc.name)
-                ),
-                fc.span,
-            )),
+            // A block that returns a value with a `Drop` impl, or a literal of one, is a
+            // temporary whose drop runs code this contract cannot see. Its type is checked by
+            // the same rule the body-purity walk uses.
+            Expr::InlineMlir(m) if crate::hir::purity::mlir_returns_a_dropped_value(m, decls) => {
+                bad.push((
+                    format!(
+                        "`{shown}` says `writes_only()`, but this `mlir!` block returns a value \
+                         whose type has a `Drop` impl: dropping it runs code the contract cannot \
+                         see"
+                    ),
+                    m.span,
+                ))
+            }
+            // A block that takes a tensor, pointer or reference, names a clobber, or yields a
+            // value that reaches memory can write what the caller sees. One inside `unsafe { }`
+            // can too: the compiler does not check the operations it names. Any of them must say
+            // it writes nothing, and the message names which of these this block is. A checked
+            // block that takes none can only compute values (the program has no globals) and
+            // needs no clause: the same rule the body-purity walk applies.
+            Expr::InlineMlir(m) if !m.ensures.iter().any(is_writes_nothing) => {
+                if let Some(reason) = crate::hir::purity::mlir_reason_for_the_clause(
+                    m,
+                    decls,
+                    inside_unsafe.contains(&(m as *const _)),
+                ) {
+                    bad.push((
+                        format!(
+                            "`{shown}` says `writes_only()`, but this `mlir!` block {reason}, so \
+                             it must say `ensures : [writes_only()]`"
+                        ),
+                        m.span,
+                    ))
+                }
+            }
+            Expr::StructInit(_) | Expr::EnumVariant(_)
+                if crate::hir::purity::builds_a_dropped_value(e, decls) =>
+            {
+                bad.push((
+                    format!(
+                        "`{shown}` says `writes_only()`, but it builds a value whose type has a \
+                         `Drop` impl: dropping it runs code the contract cannot see"
+                    ),
+                    e.span(),
+                ))
+            }
+            // A callee that says `writes_only()`, or one the checker proved writes only its own
+            // frame, writes no memory that another pass can see.
+            Expr::FunctionCall(fc)
+                if effects.for_callee(&fc.name).may_write_memory
+                    && !self.spawn_pure_before_checking(&fc.name) =>
+            {
+                bad.push((
+                    format!(
+                        "`{shown}` says `writes_only()`, so it may call only a function that says \
+                         it too or that the compiler has shown writes only its own variables, \
+                         but `{}` is neither",
+                        self.mono
+                            .method_display_names
+                            .get(&fc.name)
+                            .map(String::as_str)
+                            .unwrap_or(&fc.name)
+                    ),
+                    fc.span,
+                ))
+            }
             Expr::MethodCall(mc) => bad.push((
                 format!(
                     "`{shown}` says `writes_only()`, but the checker cannot establish that \

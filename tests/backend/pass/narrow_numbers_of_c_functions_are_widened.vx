@@ -1,0 +1,43 @@
+//===- narrow_numbers_of_c_functions_are_widened.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s
+// RUN: vxc %s --action emit-mlir --legacy-codegen 2>&1 | FileCheck %s
+//
+// On x86-64, the C ABI widens a number narrower than 32 bits to 32 bits when the number goes to
+// or from a C function. A `u8`, `u16` or `bool` gets zeros (`zeroext`), and an `i8` or `i16`
+// gets copies of its sign bit (`signext`). clang marks each such parameter and result, and both
+// code generators mark them in the same way. They mark the functions of an `extern "C"` block,
+// and each `extern fn`, which C can call. A function that only Vx calls gets no marks.
+// No C code defines `c_takes` and `c_gives_i16`, so the program does not link: NO_EXEC.
+//
+// NO_EXEC
+
+extern "C" {
+  fn c_takes(a : u8, b : u16, c : bool, d : i8, e : i16, f : i32) -> u8;
+  fn c_gives_i16() -> i16;
+}
+
+extern fn vx_takes(a : u8, b : u16, c : bool, d : i8, e : i16, f : i32) -> i8 {
+  return d;
+}
+
+fn add_one(n : u8) -> u8 {
+  return n + 1u8;
+}
+
+fn main() -> i32 {
+  let n = unsafe { c_takes(1u8, 2u16, true, -3i8, -4i16, 5) };
+  let m = unsafe { c_gives_i16() };
+  let k = vx_takes(1u8, 2u16, true, -3i8, -4i16, 5);
+  return (add_one(n) as i32) + (m as i32) + (k as i32);
+}
+
+// CHECK-DAG: func.func private @c_takes(i8 {llvm.zeroext}, i16 {llvm.zeroext}, i1 {llvm.zeroext}, i8 {llvm.signext}, i16 {llvm.signext}, i32) -> (i8 {llvm.zeroext})
+// CHECK-DAG: func.func private @c_gives_i16() -> (i16 {llvm.signext})
+// CHECK-DAG: func.func @vx_takes(%arg0: i8 {llvm.zeroext}, %arg1: i16 {llvm.zeroext}, %arg2: i1 {llvm.zeroext}, %arg3: i8 {llvm.signext}, %arg4: i16 {llvm.signext}, %arg5: i32) -> (i8 {llvm.signext}) attributes {vx.pub}
+// CHECK-DAG: func.func @add_one(%arg0: i8) -> i8 {

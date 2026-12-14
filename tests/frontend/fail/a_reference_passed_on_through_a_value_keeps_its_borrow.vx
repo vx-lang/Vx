@@ -1,0 +1,271 @@
+//===- a_reference_passed_on_through_a_value_keeps_its_borrow.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A reference to an element of `v` reaches a holder inside another value: the result of a
+// function or a method, a struct, an enum, the value of an `if`, or a name that a `match` gives.
+// The holder then keeps the borrow. No function here has a loop.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+import std::vec;
+
+struct Holder {
+  r : &i64,
+}
+
+struct MutHolder {
+  r : &mut i64,
+}
+
+struct Pair {
+  a : &i64,
+  n : i64,
+}
+
+struct Number {
+  n : i64,
+}
+
+enum Maybe {
+  Yes(&i64),
+  No
+}
+
+impl Holder {
+  fn get(self : &Holder) -> &i64 {
+    return self.r;
+  }
+}
+
+fn keep(h : &mut Holder, x : &i64) -> void {
+  h.r = x;
+}
+
+fn keep_mut(h : &mut MutHolder, x : &mut i64) -> void {
+  h.r = x;
+}
+
+fn keep_pair(h : &mut Holder, p : Pair) -> void {
+  h.r = p.a;
+}
+
+fn keep_maybe(h : &mut Holder, m : Maybe) -> void {
+  match m {
+    Maybe::Yes(x) => {
+      h.r = x;
+    }
+    Maybe::No => {}
+  }
+}
+
+fn same(x : &i64) -> &i64 {
+  return x;
+}
+
+fn part(x : &mut Number) -> &mut i64 {
+  return &mut x.n;
+}
+
+fn one() -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(5i64);
+  return v;
+}
+
+// `same(r)` gives back the reference that the local `r` holds.
+fn the_result_of_a_function() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let r = v.get_ref(0);
+  keep(&mut h, same(r));
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *h.r;
+}
+
+fn a_part_of_an_enum_value() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let r = v.get_ref(0);
+  keep_maybe(&mut h, Maybe::Yes(r));
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *h.r;
+}
+
+fn a_field_of_a_struct_value() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let r = v.get_ref(0);
+  keep_pair(&mut h, Pair {
+    a : r,
+    n : 1i64
+  });
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *h.r;
+}
+
+fn the_value_of_an_if(c : bool) -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let r = v.get_ref(0);
+  keep(&mut h, if c {
+    r
+  } else {
+    &zero
+  });
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *h.r;
+}
+
+// `part(x)` gives a `&mut` into what `x` points at, so `h` holds a mutable borrow of it.
+fn a_mutable_reference_from_a_mut_parameter(x : &mut Number, z : &mut i64) -> i64 {
+  let mut h = MutHolder {
+    r : z
+  };
+  keep_mut(&mut h, part(x));
+  // CHECK: Error[E4002] at {{.*}}.vx:[[@LINE+1]]:13: Cannot access 'x' because it is mutably borrowed
+  let n = x.n;
+  *h.r = 1i64;
+  return n;
+}
+
+// `r` gets the reference that `h1` or `h2` holds, and `h1` holds one to `v`.
+fn a_field_read_that_an_if_chooses(c : bool) -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h1 = Holder {
+    r : &zero
+  };
+  let h2 = Holder {
+    r : &zero
+  };
+  keep(&mut h1, v.get_ref(0));
+  let mut r = &zero;
+  r = if c {
+    h1.r
+  } else {
+    h2.r
+  };
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *r;
+}
+
+// The `match` gives the name `r` to the reference inside `m`.
+fn a_name_that_a_match_gives() -> i64 {
+  let mut v = one();
+  let mut total = 0i64;
+  let m = Maybe::Yes(v.get_ref(0));
+  match m {
+    Maybe::Yes(r) => {
+      // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:9: Cannot borrow 'v' as mutable
+      v.push(6i64);
+      total = total + *r;
+    }
+    Maybe::No => {}
+  }
+  return total;
+}
+
+// `hh` is a reference to `h`, and `h` holds a reference to `v`.
+fn a_name_for_a_borrowed_value_in_a_match() -> i64 {
+  let mut v = one();
+  let mut total = 0i64;
+  let h = Holder {
+    r : v.get_ref(0)
+  };
+  match &h {
+    hh => {
+      // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:9: Cannot borrow 'v' as mutable
+      v.push(6i64);
+      total = total + *hh.r;
+    }
+  }
+  return total;
+}
+
+// The `match` gives the name `r` to the reference `&x` that its value makes.
+fn a_name_for_a_borrow_made_in_the_matched_value() -> i64 {
+  let mut x = 1i64;
+  let mut total = 0i64;
+  match &x {
+    r => {
+      // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:7: `x` is assigned while it is borrowed
+      x = 5i64;
+      total = total + *r;
+    }
+  }
+  return total;
+}
+
+// Only the `else` branch gives the reference `r`.
+fn the_value_of_an_else_branch(c : bool) -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let r = v.get_ref(0);
+  keep(&mut h, if c {
+    &zero
+  } else {
+    r
+  });
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *h.r;
+}
+
+// `hx.get()` gives back the reference that `hx` holds.
+fn the_result_of_a_method() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let hx = Holder {
+    r : v.get_ref(0)
+  };
+  keep(&mut h, hx.get());
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *h.r;
+}
+
+// The same reference, through a function that returns its argument.
+fn the_result_of_a_method_through_a_function() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let hx = Holder {
+    r : v.get_ref(0)
+  };
+  keep(&mut h, same(hx.get()));
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *h.r;
+}
+
+fn main() -> i32 {
+  return 0;
+}

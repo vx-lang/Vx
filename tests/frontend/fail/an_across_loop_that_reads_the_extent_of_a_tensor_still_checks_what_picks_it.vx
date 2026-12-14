@@ -32,7 +32,7 @@ pub fn reads_the_len_of_a_call(m : &mut Tensor<i32, [?, ?], Memory::HBM>) -> voi
     for b in 0..2 across blocks {
       for r in 0..4 across lanes(32) {
         let row = 4 * b + r;
-        // CHECK: Error[E6032] at {{.*}}:[[#@LINE+1]]:21: the call to `ones` may write through an argument
+        // CHECK: Error[E6032] at {{.*}}:[[#@LINE+1]]:21: the call to `ones` writes memory that another pass can see, or the compiler cannot show that it writes only its own variables. If `ones` writes no memory, give it `ensures writes_only()`. If it only reads a tensor parameter `t`, give it `ensures reads_only(t)`. Or write its work in the loop
         m[row][1] = ones(row + 1).len();
       }
     }

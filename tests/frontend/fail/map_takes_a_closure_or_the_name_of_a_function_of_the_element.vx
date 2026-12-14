@@ -1,0 +1,48 @@
+//===- map_takes_a_closure_or_the_name_of_a_function_of_the_element.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `t.map(f)` and `v.map(f)` call `f` with one element. So `f` is a closure, or the name of a
+// function with one parameter of the element type. A function of another type is an error, and
+// so is an `unsafe fn`. A local variable that holds a function is an error too: write its
+// name, or a closure. On a vector, as on a tensor, `f` returns a number or a `bool`.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+
+struct Pair {
+  a : f32,
+}
+
+fn halve(x : i32) -> i32 {
+  return x / 2;
+}
+
+unsafe fn raw(x : f32) -> f32 {
+  return x;
+}
+
+fn twice(x : f32) -> f32 {
+  return x * 2.0;
+}
+
+fn main() -> i32 {
+  let t : Tensor<f32, [2]> = [1.0, 2.0];
+  // CHECK: Error at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: map calls its function with one f32, but `halve` takes (i32)
+  let _a = t.map(halve);
+  // CHECK: Error at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: map cannot call `raw`, which is an `unsafe fn`
+  let _b = t.map(raw);
+  let f = twice;
+  // CHECK: Error at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: map takes a closure or the name of a function, got fn(f32) -> f32
+  let _c = t.map(f);
+  let v : <4 x f32> = splat(1.0f32);
+  // CHECK: Error at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: map builds its result from what its function returns, so the function must return a number or a bool, not Pair
+  let _d = v.map(| x : f32 | Pair {
+    a : x
+  });
+  // CHECK: Error at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: map takes one argument: a closure or a function
+  let _e = v.map();
+  return 0;
+}

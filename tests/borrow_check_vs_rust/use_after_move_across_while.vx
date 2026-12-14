@@ -1,0 +1,29 @@
+// The program moves the struct `s` inside the body of a `while` loop, and reads `s` after the
+// block.
+//
+// RUST: E0382
+// VX: E4001
+struct S {
+  v : i64,
+}
+
+fn f(k : i64) -> i64 {
+  let mut x = 1i64;
+  let mut y = 0i64;
+  let s = S {
+    v : 1i64
+  };
+  let mut i = 0i64;
+  while i < k {
+    let t = s;
+    y = t.v;
+    i = i + 1i64;
+  }
+  y = y + s.v;
+  return x + y;
+}
+
+fn main() -> i32 {
+  println!("{}", f(1i64));
+  return 0;
+}

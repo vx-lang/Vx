@@ -1,0 +1,11 @@
+// A `&mut` borrow ends at its last use, so the program can read the variable after it.
+//
+// RUST: accepts
+// VX: accepts
+fn main() -> i32 {
+  let mut x = 1i64;
+  let m = &mut x;
+  *m = 2i64;
+  println!("{}", x);
+  return 0;
+}

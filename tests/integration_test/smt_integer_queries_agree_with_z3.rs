@@ -220,7 +220,13 @@ fn values(reply: &str) -> Vec<(String, String)> {
 
 /// Whether z3 finds the assertions of `query` true with the values of `reply`.
 fn z3_accepts(query: &str, reply: &str) -> bool {
-    let mut script = query[..query.find("(check-sat)").expect("no check-sat")].to_string();
+    // The step limit of a query is for the solver written in Vx. z3 counts its work in other
+    // units, and it answers `unknown` at a limit as low as 1098. So z3 gets no limit.
+    let mut script: String = query[..query.find("(check-sat)").expect("no check-sat")]
+        .lines()
+        .filter(|l| !l.starts_with("(set-option :rlimit"))
+        .map(|l| format!("{l}\n"))
+        .collect();
     for (name, value) in values(reply) {
         script += &format!("(assert (= {name} {value}))\n");
     }
@@ -246,6 +252,7 @@ fn the_integer_solver_gives_the_answers_of_z3_on_the_queries_of_the_prover() {
     let replies = solve(&queries);
     let mut sat = 0;
     let mut with_products = 0;
+    let mut with_equalities = 0;
     for (q, reply) in queries.iter().zip(&replies) {
         assert_eq!(reply.answer, q.expected, "{}:\n{}", q.name, q.text);
         let commands = &q.text[..q.text.find("(check-sat)").expect("no check-sat")];
@@ -275,6 +282,9 @@ fn the_integer_solver_gives_the_answers_of_z3_on_the_queries_of_the_prover() {
             if steps.contains("(product ") {
                 with_products += 1;
             }
+            if steps.contains("(equal ") {
+                with_equalities += 1;
+            }
             assert_eq!(
                 check_unsat(commands, steps),
                 Ok(()),
@@ -285,10 +295,15 @@ fn the_integer_solver_gives_the_answers_of_z3_on_the_queries_of_the_prover() {
         }
     }
     // The sample has 20 queries of each answer, and its 5 largest. Two proofs of nonlinear/ have
-    // product lemmas.
+    // product lemmas. The proof of `8c96da79172343a1` in slow/, `(x / d) * d + x % d == x` for an
+    // unknown `d`, has equality lemmas of two products.
     assert!(sat >= 20 && queries.len() - sat >= 20);
     assert!(
         with_products >= 2,
         "{with_products} proofs have product lemmas"
+    );
+    assert!(
+        with_equalities >= 1,
+        "{with_equalities} proofs have equality lemmas"
     );
 }

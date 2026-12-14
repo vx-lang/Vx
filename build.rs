@@ -324,15 +324,10 @@ fn main() {
                 // Compile the .mlpackage into .mlmodelc
                 // The fp16 512x512 is the one the Neural Engine will actually take:
                 // CoreML prefers the CPU or the GPU for every fp32 matmul, never
-                // the Neural Engine, and the CPU for fp16 below 512. The 4x4 pair
-                // stays because the dispatcher's fp32 matmul and affine routes are
-                // written against it; no test covers the affine route.
-                for model_name in &[
-                    "matmul_4x4",
-                    "affine_4",
-                    "matmul_512x512_fp16",
-                    "matmul_1024x1024_fp16",
-                ] {
+                // the Neural Engine, and the CPU for fp16 below 512. The 4x4 matmul
+                // stays because the dispatcher's fp32 matmul route is written
+                // against it.
+                for model_name in &["matmul_4x4", "matmul_512x512_fp16", "matmul_1024x1024_fp16"] {
                     let pkg_path =
                         PathBuf::from(&out_dir).join(format!("{}.mlpackage", model_name));
                     let modelc_path =
@@ -635,9 +630,10 @@ fn main() {
             clang_shared_cmd.arg(format!("-I{}/include", root.display()));
             clang_shared_cmd.arg(format!("-L{}", libdir.display()));
             clang_shared_cmd.arg(format!("-Wl,-rpath,{}", libdir.display()));
-            // No `-lcuda`: the driver API comes from libcuda.so.1 through dlopen,
-            // because only a driver installs that library.
-            clang_shared_cmd.args(["-lcudart", "-lcublas", "-ldl"]);
+            // No `-lcuda`, `-lcudart` or `-lcublas`: the plugin opens these libraries with
+            // dlopen. Only a driver installs libcuda.so.1, and the runtime and cuBLAS can be
+            // those of CUDA 12 or of CUDA 13 (runtime/cuda_dispatch.cpp).
+            clang_shared_cmd.args(["-ldl"]);
         }
 
         let status = clang_shared_cmd
@@ -782,7 +778,11 @@ fn main() {
         .output()
         .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
         .unwrap_or_default();
-    let llvm_has_spirv_target = llvm_targets_built.split_whitespace().any(|t| t == "SPIRV");
+    // The driver refuses a host whose arch has no backend in this LLVM.
+    println!(
+        "cargo:rustc-env=VX_LLVM_TARGETS_BUILT={}",
+        llvm_targets_built.trim()
+    );
 
     let mut lowering_cmd = Command::new(&cxx);
     lowering_cmd.args([
@@ -794,8 +794,10 @@ fn main() {
         &format!("-I{}", out_dir), // to find the generated .inc files
         "-Iinclude",               // to find VxDialect.h
     ]);
-    if llvm_has_spirv_target {
-        lowering_cmd.arg("-DVX_LLVM_HAS_SPIRV_TARGET");
+    for target in llvm_targets_built.split_whitespace() {
+        if ["SPIRV", "X86", "AArch64", "RISCV", "WebAssembly"].contains(&target) {
+            lowering_cmd.arg(format!("-DVX_LLVM_HAS_{}_TARGET", target.to_uppercase()));
+        }
     }
     lowering_cmd.args(&llvm_cxxflags_vec);
     let status = lowering_cmd

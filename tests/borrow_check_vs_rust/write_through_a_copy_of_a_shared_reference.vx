@@ -1,0 +1,12 @@
+// The program copies a `&` reference into a second variable, and writes through the copy.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/assignment-to-immutable-ref.rs.
+//
+// RUST: E0594
+// VX: E4006
+fn main() -> i32 {
+  let n = 16i64;
+  let foo = &n;
+  let bar = foo;
+  *bar = 64i64;
+  return 0;
+}

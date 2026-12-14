@@ -1,0 +1,109 @@
+//===- thread_sanitizer_finds_no_race_with_channel_ends_moved_into_tasks_in_a_loop.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// In each pass of a loop, a task moves a struct that holds a channel end. The loop gives the
+// struct a new value in each pass. A task must read the struct from its own copy. A task that
+// read it from the memory of the loop would race with the write of the next pass. ThreadSanitizer
+// would report that race.
+//
+// - `receivers`: each task moves the `Receiver` of its own channel, and receives `100 + pass`.
+// - `senders`: each task moves a clone of one `Sender`, and sends `200 + pass`.
+//
+// REQUIRES: thread-sanitizer
+// RUN: vxc --sanitize=thread %s 2>&1 | LC_ALL=C sort | FileCheck %s --implicit-check-not=ThreadSanitizer
+// RUN: vxc --sanitize=thread --legacy-codegen %s 2>&1 | LC_ALL=C sort | FileCheck %s --implicit-check-not=ThreadSanitizer
+// CHECK: {{^}}receivers: pass 0 got 100{{$}}
+// CHECK-NEXT: {{^}}receivers: pass 1 got 101{{$}}
+// CHECK-NEXT: {{^}}receivers: pass 2 got 102{{$}}
+// CHECK-NEXT: {{^}}senders: got 200{{$}}
+// CHECK-NEXT: {{^}}senders: got 201{{$}}
+// CHECK-NEXT: {{^}}senders: got 202{{$}}
+
+import std::sync::channel;
+
+// The number of passes of each loop.
+const PASSES : i64 = 3;
+
+struct WithReceiver {
+  pass : i64,
+  rx : Receiver<i64>,
+}
+
+struct WithSender {
+  pass : i64,
+  tx : Sender<i64>,
+}
+
+fn print_received(w : WithReceiver) -> void {
+  match w.rx.recv() {
+    Result<i64, RecvError>::Ok(v) => {
+      println!("receivers: pass {} got {}", w.pass, v);
+    }
+    Result<i64, RecvError>::Err(_e) => {
+      println!("receivers: pass {} got nothing", w.pass);
+    }
+  }
+}
+
+fn send_pass(w : WithSender) -> void {
+  match w.tx.send(200i64 + w.pass) {
+    Result<void, SendError<i64>>::Ok() => {}
+    Result<void, SendError<i64>>::Err(_e) => {
+      println!("senders: a send failed");
+    }
+  }
+}
+
+fn receivers() -> void {
+  tasks {
+    for i in 0i64..PASSES {
+      let (tx, rx) = channel<i64>(1);
+      match tx.send(100i64 + i) {
+        Result<void, SendError<i64>>::Ok() => {}
+        Result<void, SendError<i64>>::Err(_e) => {
+          println!("receivers: a send failed");
+        }
+      }
+      let w = WithReceiver {
+        pass: i, rx: rx
+      };
+      spawn {
+        print_received(w);
+      };
+    }
+  };
+}
+
+fn senders() -> void {
+  let (out, results) = channel<i64>(8);
+  tasks {
+    for i in 0i64..PASSES {
+      let w = WithSender {
+        pass: i, tx: out.clone()
+      };
+      spawn {
+        send_pass(w);
+      };
+    }
+  };
+  for _k in 0i64..PASSES {
+    match results.recv() {
+      Result<i64, RecvError>::Ok(v) => {
+        println!("senders: got {}", v);
+      }
+      Result<i64, RecvError>::Err(_e) => {
+        println!("senders: got nothing");
+      }
+    }
+  }
+}
+
+fn main() -> i32 {
+  receivers();
+  senders();
+  return 0;
+}

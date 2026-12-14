@@ -1,0 +1,70 @@
+//===- a_broadcast_needs_a_copy_for_a_function_a_reshape_or_mlir.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A broadcast repeats the elements of its tensor and does not copy them, so they are not in one
+// block of memory. A function, `reshape`, `transpose` and an `mlir!` block need them in one
+// block. So each of them gets a copy, made with `.clone()`. A row of a broadcast repeats too.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+
+fn last(t : &Tensor<f32, [3, 4]>) -> f32 {
+  return t[2][3];
+}
+
+fn first_and_last(t : &Tensor<f32, [4]>) -> f32 {
+  return t[0] + t[3];
+}
+
+fn column() -> Tensor<f32, [3, 1]> {
+  return Tensor<f32, [3, 1]>::new();
+}
+
+struct Reader {
+  scale : f32,
+}
+
+impl Reader {
+  fn last(self : &Reader, t : &Tensor<f32, [3, 4]>) -> f32 {
+    return self.scale * t[2][3];
+  }
+}
+
+fn main() -> i32 {
+  let col = column();
+  let v = col.broadcast([3, 4]);
+  // A copy has its elements in one block, so each of these is fine.
+  let copy = v.clone();
+  let f = last(&copy) + first_and_last(&copy[2]) + copy.reshape([12])[11];
+  // CHECK: Error[E4018] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: this is a broadcast, or a view made from one, and `last` needs the elements of a tensor in one block of memory. A broadcast repeats its elements and does not copy them. Pass a copy, made with `.clone()`
+  let a = last(&v);
+  // CHECK: Error[E4018] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: this is a broadcast, or a view made from one, and `first_and_last` needs
+  let b = first_and_last(&v[2]);
+  let row = v[2];
+  // CHECK: Error[E4018] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: this is a broadcast, or a view made from one, and `first_and_last` needs
+  let g = first_and_last(&row);
+  // CHECK: Error[E4018] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: this is a broadcast, or a view made from one, and `last` needs
+  let c = last(&column().broadcast([3, 4]));
+  let reader = Reader {
+    scale: 2.0
+  };
+  // CHECK: Error[E4018] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: this is a broadcast, or a view made from one, and `last` needs
+  let d = reader.last(&v);
+  // CHECK: Error[E4018] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: this is a broadcast, or a view made from one, and `reshape` needs
+  let flat = v.reshape([12]);
+  // CHECK: Error[E4018] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: this is a broadcast, or a view made from one, and `transpose` needs
+  let turned = v.transpose([1, 0]);
+  // CHECK: Error[E4018] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: this is a broadcast, or a view made from one, and an `mlir!` block needs
+  let e = unsafe { mlir!(inputs : (%a = v : memref<3x4xf32>), returns : f32, dialects : ["arith", "memref"]) {
+      %c2 = arith.constant 2 : index
+      %c3 = arith.constant 3 : index
+      %x = memref.load %a[%c2, %c3] : memref<3x4xf32>
+      macro.yield %x : f32
+    } };
+  println!("{} {} {} {} {} {} {} {} {}", a, b, c, d, flat[11], turned[3][2], e, f, g);
+  return 0;
+}
+// CHECK: 8 error(s) emitted

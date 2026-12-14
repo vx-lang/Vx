@@ -38,24 +38,30 @@ lemmas.
 
 ## Slow queries
 
-The folder `slow/` has 18 queries. The integer search of #4389 did not answer 13 of them within
+The folder `slow/` has 19 queries. The integer search of #4389 did not answer 13 of them within
 10 s. An early version of the splits from rows did not answer `47d691dd18154ec8`. Each of these 14
-now needs from 23 to 165 steps.
+now needs at most 145 steps. Three of them need no step, because the clauses alone are `unsat`.
 
-The query `07649242af852e21` is a `QF_NIA` query of `tests/backend/pass/llama2.vx`. It needs 1760
+The query `07649242af852e21` is a `QF_NIA` query of `tests/backend/pass/llama2.vx`. It needs 549
 steps. A version of the solver put the two sums of each product in a fixed order, in place of the
-order of the query. That version did not answer it in 5000 steps.
+order of the query. That version did not answer it in 5000 steps. It needed 1760 steps when each
+copy of an Int `ite` got a variable of its own.
 
 `fuzzer_seed_1_query_43` and `fuzzer_seed_1_query_136` are two `QF_NIA` queries of
-`tests/integration_test/solvers_agree_on_random_queries.rs`. They need 3623 and 29596 steps. With
+`tests/integration_test/solvers_agree_on_random_queries.rs`. They need 3631 and 29590 steps. With
 checks of the atoms only when each atom has a value, they needed 134583 and 263347 steps.
 
 The query `e123c43010cbbba8` is the `QF_NIA` query of #4488, from the llama programs, with wrapped
-products. It needs 1546 steps. Before the rule that makes `q` of a wrap 0 when its sum stays in
+products. It needs 549 steps. Before the rule that makes `q` of a wrap 0 when its sum stays in
 range, the solver did not answer it in 20000 steps.
 
-Each query has a step limit of twice the steps that it needs, in place of the 1000000 of the
-prover. So a slower search answers `unknown`, and the test fails. Each step of a bad search can
-also get slower, because its numbers grow. So the test stops vxc after 10 minutes, and fails.
-Without the bound splits, the test failed in this way. The sample script does not remove these
-queries.
+The query `8c96da79172343a1` is the query of #4817: `(x / d) * d + x % d == x` for an unknown `d`.
+It needs 604 steps. Without the equality lemmas of two products, or with a variable for each copy
+of an Int `ite`, the solver did not answer it in 20000 steps.
+
+Each query has a step limit of twice the steps that it needs, and at least 20, in place of the
+1000000 of the prover. So a slower search answers `unknown`, and the test fails. Each step of a bad
+search can also get slower, because its numbers grow. So the test stops vxc after 10 minutes, and
+fails. Without the bound splits, the test failed in this way. The sample script does not remove
+these queries. z3 checks the values of a `sat` answer without the step limit, because it counts its
+work in other units.

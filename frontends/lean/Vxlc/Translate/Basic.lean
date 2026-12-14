@@ -1,0 +1,92 @@
+--===- Basic.lean - Vx Lean frontend ---------------------------*- Lean -*-===--
+--
+-- Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE for license information.
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+--===----------------------------------------------------------------------===--
+/-
+The state of a translation from Lean's compiled code to Vx, and the names that vxlc gives.
+
+vxlc reads each Lean function in the form that Lean's compiler has after its `mono` phase
+(`Lean.Compiler.LCNF`). In that form, type classes are gone, proofs are erased, and the code is
+made of `let`, `cases`, `return`, join points (`jp`) and jumps to them (`jmp`).
+
+Names:
+- A Lean function, structure or inductive type gets Lean's own C name (`Name.mangle`), such as
+  `l_check__add`. Every such name starts with `l_`.
+- A join point becomes a helper function. Its name starts with `jp_`, so it never equals a name
+  that starts with `l_`.
+- A local variable is `x<n>`. Lean's local names do not matter for the meaning.
+- A field or a constructor keeps its last Lean name when Vx accepts it. Otherwise it gets a `_` in
+  front. Lean's mangling writes a `_` as `__`, so a mangled name never starts with one `_`.
+-/
+import Lean
+import Vxlc.IR.VxAST
+
+namespace Vxlc.Translate
+open Lean Lean.Compiler.LCNF
+open Vxlc.IR hiding Expr Ident Param
+
+/-- The names of the Vx syntax tree that Lean also uses. -/
+abbrev VxExpr := Vxlc.IR.Expr
+abbrev VxIdent := Vxlc.IR.Ident
+abbrev VxParam := Vxlc.IR.Param
+
+/-- A struct or an enum that vxlc declares for a Lean structure or inductive type. -/
+inductive TypeDecl where
+  /-- A type with one constructor. `fields` has one entry for each field of the constructor, in
+  order. A field that Lean erased, such as a proof, has `none`. -/
+  | struct (name : VxIdent) (ctor : Name) (fields : Array (Option (VxIdent × Ty)))
+  /-- A type with several constructors. Each one has an entry for each of its fields, as in
+  `struct`. -/
+  | enum (name : VxIdent) (ctors : Array (Name × VxIdent × Array (Option Ty)))
+
+structure State where
+  /-- The declared types, by Lean name. -/
+  types : NameMap TypeDecl := {}
+  /-- The Vx items, each with the key that sorts it: types first, then functions, each by name. -/
+  items : Array ((Nat × String) × Item) := #[]
+  /-- The Lean functions that are translated, or wait in `queue`. -/
+  seen : NameSet := {}
+  queue : Array Name := #[]
+  /-- True when the code calls a function of `lean_core::prim`. -/
+  usesPrim : Bool := false
+
+abbrev TransM := StateRefT State CoreM
+
+/-- Stop the translation with a message that names the Lean function. -/
+def fail (fn : Name) (msg : String) : TransM α :=
+  throwError s!"vxlc: cannot translate the Lean function {fn}: {msg}"
+
+/-- The Vx name `s`, or an error. A name that vxlc builds is always valid, so an error here is a
+bug in vxlc. -/
+def ident (s : String) : TransM VxIdent :=
+  match Vxlc.IR.Ident.ofString? s with
+  | some i => pure i
+  | none => throwError s!"vxlc: '{s}' is not a Vx name. This is a bug in vxlc."
+
+/-- The Vx name of a Lean function or type. -/
+def globalName (n : Name) : TransM VxIdent :=
+  ident (n.mangle)
+
+/-- The Vx name of a field or a constructor: its last Lean name, with `_` in front when Vx would
+not accept it as it is. -/
+def memberName (n : Name) : TransM VxIdent := do
+  let last := match n with
+    | .str _ s => Name.mkSimple s
+    | _ => n
+  let plain := last.mangle ""
+  match Vxlc.IR.Ident.ofString? plain with
+  | some i => pure i
+  | none => ident ("_" ++ plain)
+
+/-- Ask for the Lean function `n` to be translated, once. -/
+def enqueue (n : Name) : TransM Unit := do
+  unless (← get).seen.contains n do
+    modify fun s => { s with seen := s.seen.insert n, queue := s.queue.push n }
+
+def addItem (sortKey : Nat × String) (item : Item) : TransM Unit :=
+  modify fun s => { s with items := s.items.push (sortKey, item) }
+
+end Vxlc.Translate
