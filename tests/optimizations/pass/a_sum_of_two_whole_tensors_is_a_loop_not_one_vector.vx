@@ -29,7 +29,7 @@ fn scale_whole(a : &Tensor<f32, [100000]>) -> f32 {
 
 // MLIR-DAG: arith.extf %in : f16 to f32
 fn add_half_to_whole(h : &Tensor<f16, [100000]>, b : &Tensor<f32, [100000]>) -> f32 {
-  let d = h + b;
+  let d = (h as f32) + b;
   return d[99999];
 }
 

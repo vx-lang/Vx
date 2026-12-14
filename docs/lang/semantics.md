@@ -95,6 +95,34 @@ A data race is two accesses to one place from two tasks at the same time. At lea
 
 Tasks that must write one place share an atomic, such as `AtomicI32` in `core::sync::atomic`. The rules are S5, S6 and U1 to U4 in [`cpu_tasks_send_sync_and_shared_atomics.md`](../discussions/cpu_tasks_send_sync_and_shared_atomics.md).
 
+A task can write through a `&mut` that it uses. So a task that uses a `&mut` local writes that local, also when it only reads through it. A task that uses a struct, an enum or a tuple with a `&mut` in it writes that value too. Until the task's join, no other task and no code after the `spawn` can use that value:
+
+```vx
+struct Writer {
+  tensor : &mut Tensor<f32, [4]>,
+}
+
+fn add_one(t : &mut Tensor<f32, [4]>) -> void {
+  t[0] = t[0] + 1.0;
+}
+
+fn main() -> i32 {
+  let mut t = Tensor<f32, [4]>::fill(0.0);
+  let w = Writer {
+    tensor : &mut t
+  };
+  tasks {
+    spawn {
+      add_one(w.tensor);
+    };
+    spawn {
+      add_one(w.tensor); // E4004: the first task writes `w`
+    };
+  };
+  return 0;
+}
+```
+
 ### 2.5 Atomic orders
 
 Each operation on an atomic takes an `AtomicOrdering`. The orders are those of C++ and Rust, with one exception for `Relaxed` reads.

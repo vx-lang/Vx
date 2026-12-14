@@ -1,0 +1,15 @@
+//===- imports_a_function_that_needs_the_solver.vx - Vx Compiler --*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Fixture for missing_solver_test.rs. The proof that needs the solver is in an imported
+// function.
+
+import needs_the_solver;
+
+fn main() -> i32 {
+  return halves(3i32) - 4i32;
+}

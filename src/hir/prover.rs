@@ -50,6 +50,23 @@ pub struct SmtProver {
     goal_has_bits: bool,
 }
 
+/// Why `SmtProver::prove` gave no answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProveError {
+    /// No solver could start, so each proof of the compile fails in the same way.
+    NoSolver(String),
+    /// The solver gave no answer to this query.
+    NoAnswer(String),
+}
+
+impl std::fmt::Display for ProveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ProveError::NoSolver(why) | ProveError::NoAnswer(why) => f.write_str(why),
+        }
+    }
+}
+
 /// The SMT sort of a term. A name that no fact uses as a condition is an `Int`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Sort {
@@ -136,7 +153,7 @@ impl SmtProver {
         }
     }
 
-    pub fn prove(&self) -> Result<bool, String> {
+    pub fn prove(&self) -> Result<bool, ProveError> {
         let folder = std::env::var_os(QUERIES_FOLDER);
         let folder = folder.as_deref().map(std::path::Path::new);
         if self.bit_goal {
@@ -181,11 +198,15 @@ impl SmtProver {
     }
 
     /// `prove`, which also writes the query to `folder` when there is one.
-    fn prove_and_save(&self, folder: Option<&std::path::Path>, bits: bool) -> Result<bool, String> {
+    fn prove_and_save(
+        &self,
+        folder: Option<&std::path::Path>,
+        bits: bool,
+    ) -> Result<bool, ProveError> {
         let body = if bits {
             self.bits.body()
         } else {
-            self.script_body()?
+            self.script_body().map_err(ProveError::NoAnswer)?
         };
 
         use crate::hir::vx_solver::{Answer, Choice};
@@ -236,7 +257,7 @@ impl SmtProver {
         if let Some(folder) = folder {
             save_query(folder, &script, status(&answer), time, steps, vx_call);
         }
-        answer
+        answer.map_err(ProveError::NoAnswer)
     }
 
     /// Add `expr` as a fact. `type_of` gives an expression's integer type, so that the prover knows
@@ -784,7 +805,7 @@ fn static_sort(e: &Expr, type_of: IntTypeOf) -> Option<Sort> {
 
 /// z3 answers `script`: whether its assertions have a solution. An error before z3 answers is
 /// the outer error, and an answer that is neither `sat` nor `unsat` is the inner one.
-type Asked = Result<(String, Result<bool, String>), String>;
+type Asked = Result<(String, Result<bool, String>), ProveError>;
 
 /// Sends `script` to a new z3 process. Returns `script` and the answer of z3.
 fn prove_with_z3(script: &str) -> Asked {
@@ -802,18 +823,22 @@ fn prove_with_z3(script: &str) -> Asked {
             // compilation continued. That made a missing solver indistinguishable from a
             // discharged obligation. These prover callers do not read VX_ALLOW_UNVERIFIED,
             // so the message must not advertise that escape hatch.
-            return Err(crate::hir::solver::prover_missing_message(&e.to_string()));
+            return Err(ProveError::NoSolver(
+                crate::hir::solver::prover_missing_message(&e.to_string()),
+            ));
         }
-        Err(e) => return Err(format!("Failed to spawn z3: {}", e)),
+        Err(e) => return Err(ProveError::NoSolver(format!("Failed to spawn z3: {}", e))),
     };
 
     if let Some(mut stdin) = child.stdin.take() {
         stdin
             .write_all(script.as_bytes())
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| ProveError::NoAnswer(e.to_string()))?;
     }
 
-    let output = child.wait_with_output().map_err(|e| e.to_string())?;
+    let output = child
+        .wait_with_output()
+        .map_err(|e| ProveError::NoAnswer(e.to_string()))?;
     let result_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
     // Each name has its sort and each term is well formed, so z3 rejects nothing. A rejected
     // fact would be left out without a word.
@@ -856,16 +881,16 @@ fn vx_preamble(logic: &str) -> String {
 fn ask_vx(
     logic: &str,
     body: &str,
-) -> Result<(String, Result<crate::hir::vx_solver::Answer, String>, u64), String> {
+) -> Result<(String, Result<crate::hir::vx_solver::Answer, String>, u64), ProveError> {
     use crate::hir::vx_solver::Session;
-    let mut session =
-        Session::open().map_err(|e| crate::hir::solver::prover_vx_missing_message(&e))?;
+    let mut session = Session::open()
+        .map_err(|e| ProveError::NoSolver(crate::hir::solver::prover_vx_missing_message(&e)))?;
     let preamble = vx_preamble(logic);
     let reply = session.run(&preamble);
     if !reply.is_empty() {
-        return Err(format!(
+        return Err(ProveError::NoAnswer(format!(
             "the solver written in Vx did not take the preamble: {reply}"
-        ));
+        )));
     }
     let script = format!("{preamble}{body}(check-sat)\n");
     let answer = session.check(&preamble, body);
@@ -874,7 +899,7 @@ fn ask_vx(
 
 /// The query that a solver answered, its answer as [`Asked`] has it, and the steps of the solver
 /// written in Vx: `None` for z3.
-type AskedWithSteps = Result<(String, Result<bool, String>, Option<u64>), String>;
+type AskedWithSteps = Result<(String, Result<bool, String>, Option<u64>), ProveError>;
 
 /// `ask_vx`, with an answer of `unknown` as an error.
 fn prove_with_vx(logic: &str, body: &str) -> AskedWithSteps {

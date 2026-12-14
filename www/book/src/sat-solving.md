@@ -231,10 +231,13 @@ search made since the last round. `probe_all` probes each variable once at the t
 tree, and each node makes one variable true in one child and false in the other. A cube is the
 list of literals from the root to a leaf, so each assignment makes the literals of exactly one cube
 true. A node takes the variable whose two values force the most literals, as a *lookahead* solver
-measures it. Then each task takes a cube, and solves the problem with the literals of the cube as
-clauses of one literal. The problem has a solution when one cube has one, and no solution when no
-cube has one. One more task solves the whole problem, so a problem that one solver solves fast
-stays fast (`book_sat_solve_in_cubes.vx`):
+measures it. Then each task keeps one solver, and takes one cube after another. It solves the
+problem with the literals of the cube as assumptions (`set_assumptions`), so the clauses that it
+learns for one cube hold for the next ones. The problem has a solution when one cube has one, and
+no solution when no cube has one. When the failed assumptions of a cube are fewer than its
+literals, no task searches the other cubes that have them: these cubes have no solution either.
+One more job solves the whole problem, so a problem that one solver solves fast stays fast
+(`book_sat_solve_in_cubes.vx`):
 
 ```rust
 {{#include ../../../tests/backend/pass/book_sat_solve_in_cubes.vx:program}}
@@ -243,16 +246,16 @@ stays fast (`book_sat_solve_in_cubes.vx`):
 It prints `unsat: 8 cubes`.
 
 The tasks read the clauses that `add_clause` kept, so call `keep_input_clauses` before the first
-`add_clause`. When a cube has a solution, when each cube has none, or when the task of the whole
-problem has the answer, the other tasks stop. So the solution can depend on the order in which the
+`add_clause`. When a cube has a solution, when each cube has none, or when a task finds that the
+whole problem has none, the other tasks stop. So the solution can depend on the order in which the
 tasks run, but the answer does not.
 
 After `enable_proof`, an `Unsat` answer of `CubeSolver` has an LRAT proof. Read it with
 `proof_len`, `proof_clause`, `proof_hints` and `write_lrat_step`, as for a `Solver`. The proof of
-each cube becomes a proof of the clause that negates the cube. Then one step for each node of the
-tree joins the clauses of its two children, up to the empty clause at the root. When the task of
-the whole problem has the answer, the proof is the proof of that task.
-`set_whole_problem_task(false)` turns that task off.
+each task has a clause for each of its cubes: the negations of the failed assumptions. Then one
+step for each node of the tree joins the clauses of its two children, up to the empty clause at the
+root. When a task finds that the whole problem has no solution, the proof is the proof of that
+task. `set_whole_problem_task(false)` turns the job of the whole problem off.
 
 ## Reading DIMACS files
 

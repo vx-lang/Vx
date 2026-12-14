@@ -95,14 +95,16 @@ the other operand, as it does today. `as` converts an element type, and it works
 `t + 2.0` is.
 
 To combine tensors of different shapes, a program broadcasts one of them explicitly.
-`b.broadcast::<[3, 4]>()` gives a view of `b` with the extents `[3, 4]`. The rules follow NumPy:
+`b.broadcast([3, 4])` gives a view of `b` with the extents `[3, 4]`. The rules follow NumPy:
 
 - the extents line up from the right, and a missing leading extent counts as 1.
 - each extent of `b` is 1 or the same as the target extent.
 - an extent of 1 repeats with a stride of 0, so the view copies nothing.
+- a function argument, an `mlir!` input, `reshape` and `transpose` need the elements in one
+  block of memory. So a broadcast goes there only as a copy, `.clone()` (E4018, #5149).
 
 The checker checks static extents. The program checks `?` extents when it runs. Then
-`a + b.broadcast::<[3, 4]>()` adds two operands of the same shape. Vx never broadcasts
+`a + b.broadcast([3, 4])` adds two operands of the same shape. Vx never broadcasts
 implicitly: an implicit broadcast hides a shape error, and it can make a large result from small
 operands.
 
@@ -216,13 +218,16 @@ and the others on 2026-12-11.
    kinds is simpler to teach. Rust's portable SIMD needs `splat`, and Vx does not follow it here
    (#5033).
 1. **Broadcasting is explicit.** Section 2 gives the rules (#5034). #992 proposed an implicit
-   broadcast, as NumPy has.
+   broadcast, as NumPy has. On 2026-12-12 the maintainer chose the form `b.broadcast([3, 4])`,
+   which takes the shape as a value as `reshape` does. The parser has no type arguments on a
+   method call.
 1. **The marker of a lifted method is the keyword `elementwise fn`**, like `unsafe fn` and
    `extern fn`. Vx has no attribute syntax, and a keyword needs none.
-1. **No mixed float types.** A rank 1 tensor of `f16` times an `f32` scalar gives `f32` today,
-   which is an implicit conversion. Only the tests of this rule use it. The checker will refuse
-   it, and a program writes `as`. The code generators put an `as` operand inside the loop of the
-   operation, so that the conversion makes no copy of the tensor (#5058).
+1. **No mixed float types.** A rank 1 tensor of `f16` times an `f32` scalar gave `f32`, which
+   was an implicit conversion. Only the tests of this rule used it. The checker now refuses it,
+   and a program writes `as`: `(h as f32) * s`. The code generators put an `as` of a half tensor
+   to `f32` inside the loop of the operation, so the conversion makes no copy of the tensor
+   (#5058).
 1. **No arithmetic on fp8 and fp4 tensors.** Nothing uses it: qwen-vx keeps fp8 weights as raw
    words, and its GPU kernels decode them. `as` converts these tensors to `f32` or `bf16`
    (#4982), and `@` with a written result type is #1876.

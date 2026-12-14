@@ -166,6 +166,56 @@ fn shapes(t : Tensor<f32, [2, 2]>) -> f32 {
 }
 ```
 
+### Broadcasting a tensor
+
+`t.broadcast(shape)` is a view of `t` with a larger shape, as in NumPy:
+
+- the extents line up from the right, and a missing leading extent counts as 1.
+- each extent of `t` is 1, which repeats, or the extent of the new shape.
+- a repeated axis has a stride of 0, so the view copies nothing. Like a reshape, it borrows `t`.
+
+The sizes of the new shape must be known while compiling. The checker checks each extent of `t`
+that it knows (E3047). The program checks an extent that it knows only when it runs, and stops
+if the extent does not fit.
+
+Vx does not broadcast on its own: an operator on two tensors of different shapes is an error.
+The program writes the broadcast:
+
+```rust
+fn add_to_each_row(m : Tensor<f32, [3, 4]>, row : Tensor<f32, [4]>) -> Tensor<f32, [3, 4]> {
+  return m + row.broadcast([3, 4]);
+}
+```
+
+An operator, an index, `==` and `@` read the view through its strides. A function argument, an
+`mlir!` input, `reshape` and `transpose` need the elements in one block of memory, so a broadcast
+cannot go there (E4018). The program passes a copy, made with `.clone()`:
+
+<!-- vx-doctest: run -->
+
+```rust
+fn last(t : &Tensor<f32, [3, 4]>) -> f32 {
+  return t[2][3];
+}
+
+fn main() -> i32 {
+  let mut row = Tensor<f32, [4]>::new();
+  row[3] = 5.0;
+  let wide = row.broadcast([3, 4]);
+  println!("{}", last(&wide.clone()));
+  return 0;
+}
+```
+
+It prints:
+
+```text
+5
+```
+
+The checker sees a broadcast by its name. A broadcast that it does not see, such as one through
+a reference, is checked when the program runs, and the program stops if the view repeats elements.
+
 ## 3. Hardware-Aware Typestates
 
 Vx models the non-deterministic nature of distributed, heterogeneous execution using typestates. Computations and tasks are typed based on their topological binding and availability.
@@ -503,10 +553,17 @@ and `-1.5 as u64` is 0. NaN gives 0. Rust gives the same values.
 A cast to `usize` does not saturate. NaN, or a value outside 0 to `i64::MAX`, stops the program
 with "cast to usize is out of range", as a cast of an integer does.
 
+### Casts of vectors and tensors
+
+`v as T` on a vector and `t as T` on a tensor convert each element as `as` converts one number, and
+keep the shape: `t as f32` on a `Tensor<i32, [4]>` is a `Tensor<f32, [4]>`. The cast names the new
+element type, not the vector or tensor type. A cast of each element to `usize` is refused (E3011),
+because nothing checks yet that each value fits. Cast to `u64` or `i64` instead.
+
 ### Arrays and Tensors
 
 - **Arrays**: A fixed-size array is a tensor of rank 1. Vx has no `[T; N]` type: write `Tensor<T, [N]>`. An array literal such as `[1, 2, 3]` is a `Tensor<i32, [3]>`.
-- **Tensors**: The built-in `Tensor<T, Shape>` type is a first-class construct that the compiler understands, for high-performance algebraic operations. A matrix is a tensor of rank 2.
+- **Tensors**: The built-in `Tensor<T, Shape>` type is a first-class construct that the compiler understands, for high-performance algebraic operations. A matrix is a tensor of rank 2. A `T` on either side of an operator on a tensor of any rank applies to each element: `m * 2.0` doubles each element, and `t += 1` adds 1 to each. A number with no written type takes the element type.
 - **Vectors**: `<N x T>` is N lanes of a scalar type `T` (`<4 x f32>`): one value, lowered to `vector<NxT>`. Arithmetic between two `<N x T>` values is lane-wise. A `T` on either side of an operator on a `<N x T>` applies to each lane: `v * 2.0` is `v * splat(2.0)`. A vector is loaded and stored through a pointer to the vector type (`*mut <4 x f32>`). There is no implicit conversion between `<N x T>` and `T`: an `f32` is not a `<1 x f32>`, and a `*mut f32` dereferences to one `f32`.
 
 ## 9. Linear (Affine) Types vs. Copyable Types
