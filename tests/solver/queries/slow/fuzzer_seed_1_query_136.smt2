@@ -1,5 +1,5 @@
 (set-info :status unsat)
-(set-option :rlimit 59192)
+(set-option :rlimit 59180)
 (set-logic QF_NIA)
 (declare-const x0 Int)
 (assert (<= (- 20) x0 20))

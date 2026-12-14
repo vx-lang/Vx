@@ -1,0 +1,16 @@
+// A cast of a float to `usize` keeps each value from 0 to the largest f64 below 2^63, rounded
+// toward zero. `-0.0` is 0, which is in the range.
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run 2>&1 | FileCheck %s
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run -O2 2>&1 | FileCheck %s
+// CHECK: 0 0 3 9223372036854774784
+
+fn convert(value : f64) -> usize {
+  return value as usize;
+}
+
+fn main() -> i32 {
+  println!("{} {} {} {}", convert(0.0), convert(-0.0), convert(3.9), convert(9223372036854774784.0));
+  return 0;
+}

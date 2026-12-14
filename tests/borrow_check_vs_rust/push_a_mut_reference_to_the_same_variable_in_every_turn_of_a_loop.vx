@@ -1,0 +1,17 @@
+// Each turn of a loop pushes a new `&mut` borrow of `x` into a vector. The vector keeps the
+// borrow from the turn before.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/borrowck-mut-borrow-linear-errors.rs.
+//
+// RUST: E0499
+// VX: E4004
+import std::vec;
+
+fn main() -> i32 {
+  let mut x = 1i64;
+  let mut addr = Vec<&mut i64>::new();
+  for i in 0..3 {
+    addr.push(&mut x);
+  }
+  println!("{}", addr.len());
+  return 0;
+}

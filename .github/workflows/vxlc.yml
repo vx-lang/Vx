@@ -5,15 +5,16 @@ name: Lean frontend
 # the two programs.
 # vxlc calls vxc to build a program, so a change anywhere in vxc or in the standard library can
 # break it: the parser can refuse the Vx that vxlc prints, and the checker or the code generator
-# can reject it or compile it wrongly. The run on main fills the cache of Lean for the pull
-# requests, and the weekly run catches a break that no path filter saw.
+# can reject it or compile it wrongly.
+# While vxlc is not complete, a pull request runs this job only when it changes vxlc. A change to
+# vxc or to the standard library is checked after it merges, by the run on main. The run on main
+# also fills the cache of Lean for the pull requests. The weekly run catches a break that no path
+# filter saw.
 on:
   pull_request:
     branches: [ main ]
     paths:
       - 'frontends/lean/**'
-      - 'src/**'
-      - 'stdlib/**'
       - '.github/workflows/vxlc.yml'
   push:
     branches: [ main ]
@@ -58,12 +59,14 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: ./.github/actions/install-rust
 
+      # Restore the release cache saved by `test` in ci.yml on main. Never save a cache here.
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ needs.llvm.outputs.key }}
+          shared-key: ${{ needs.llvm.outputs.key }}-test
+          save-if: 'false'
 
       - name: Use our own LLVM
         uses: ./.github/actions/use-own-llvm
@@ -76,8 +79,10 @@ jobs:
 
       # Only the Lean toolchain, keyed on its version. The package has no dependencies, so its
       # build in .lake is short, and a key on the .lean files made a new entry for each change.
-      - name: Cache Lean
-        uses: actions/cache@v6
+      # Only main saves this cache, so that pull requests restore main's entry.
+      - name: Restore Lean cache
+        id: lean-cache
+        uses: actions/cache/restore@v6
         with:
           path: ~/.elan
           key: vxlc-elan-${{ hashFiles('frontends/lean/lean-toolchain') }}
@@ -88,6 +93,13 @@ jobs:
           curl -sSfL https://elan.lean-lang.org/elan-init.sh |
             sh -s -- -y --default-toolchain "$(cat frontends/lean/lean-toolchain)"
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Save Lean cache
+        if: github.ref == 'refs/heads/main' && steps.lean-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.elan
+          key: ${{ steps.lean-cache.outputs.cache-primary-key }}
 
       # In frontends/lean, elan uses the version that lean-toolchain pins. --wfail fails on
       # warnings.
@@ -100,3 +112,7 @@ jobs:
 
       - name: Run the test runner
         run: python3 frontends/lean/tests/diff_runner.py
+
+      # Shared<T>, SliceBuf<T> and Lean's division and shifts, in the runtime packages.
+      - name: Run the tests of the runtime packages
+        run: python3 frontends/lean/tests/runtime_runner.py

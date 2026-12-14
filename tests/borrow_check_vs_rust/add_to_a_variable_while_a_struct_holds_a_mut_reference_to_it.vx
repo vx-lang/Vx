@@ -1,0 +1,19 @@
+// A struct holds a `&mut` reference to `x`. The program adds to `x` and then writes through the
+// struct.
+// From rust-lang/rust 1.95.0 tests/ui/nll/reference-carried-through-struct-field.rs.
+//
+// RUST: E0503
+// VX: E4002
+struct Wrap {
+  w : &mut i64,
+}
+
+fn main() -> i32 {
+  let mut x = 22i64;
+  let wrapper = Wrap {
+    w : &mut x
+  };
+  x += 1i64;
+  *wrapper.w += 1i64;
+  return 0;
+}

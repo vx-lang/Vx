@@ -1,0 +1,30 @@
+// The program takes the borrow before the body of a `while` loop, and uses it after the block.
+// Inside the block, it moves the struct `s` while that borrow is still in use.
+//
+// RUST: E0505
+// VX: E4007
+struct S {
+  v : i64,
+}
+
+fn f(k : i64) -> i64 {
+  let mut x = 1i64;
+  let mut y = 0i64;
+  let s = S {
+    v : 1i64
+  };
+  let a = &s;
+  let mut i = 0i64;
+  while i < k {
+    let t = s;
+    y = t.v;
+    i = i + 1i64;
+  }
+  y = y + a.v;
+  return x + y;
+}
+
+fn main() -> i32 {
+  println!("{}", f(1i64));
+  return 0;
+}

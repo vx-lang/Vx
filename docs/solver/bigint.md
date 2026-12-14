@@ -42,13 +42,16 @@ square = 340282366920938463426481119284349108225
 
 ## BigInt
 
-A `BigInt` is a sign and a magnitude. The magnitude is a `Vec<u32>` of *limbs*, the digits of the
-number in base 2^32, lowest limb first.
+A `BigInt` that fits in an `i64` is that `i64`, with no memory of its own. A larger `BigInt` is a
+sign and a magnitude. The magnitude is a `Vec<u32>` of *limbs*, the digits of the number in base
+2^32, lowest limb first.
 
+- Most numbers of the solver are small. Two small numbers add, subtract, multiply and divide in an
+  `i128`, and their GCD comes from a `u64`. The result is small again when it fits.
 - A limb is 32 bits. So a limb times a limb, plus two more limbs, is at most 2^64 - 1, and fits in
   a `u64`. `mul` needs that room for the carry and the sum so far.
-- The top limb is never zero, so each number has one form. Zero has no limbs, and zero is never
-  negative.
+- A number that fits in an `i64` is always small, and the top limb of a larger number is never
+  zero. So each number has one form.
 
 The operations:
 

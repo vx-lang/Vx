@@ -1,0 +1,19 @@
+// `m5` is a `&mut` borrow of `x2`, and `r6` is a shared reborrow `&*m5`. The program reads `x2`
+// while `r6` is still in use. The fuzzer found it (seed 2, program 570).
+//
+// RUST: E0502
+// VX: accepts
+// DIFFERS: Vx accepts it, see #5190: Vx treats a `&mut` borrow that is used only through a shared reborrow as
+//   a shared borrow. Only reads happen, so this looks sound.
+fn id_mut(a : &mut i64) -> &mut i64 {
+  return a;
+}
+
+fn main() -> i32 {
+  let mut x2 = 3i64;
+  let mut m5 = id_mut(&mut x2);
+  let mut r6 = &*m5;
+  println!("{}", x2);
+  println!("{}", *r6);
+  return 0;
+}

@@ -1,0 +1,19 @@
+// The program makes a `&` reference to a `&mut` reference to a struct, and writes a field through
+// it.
+// From rust-lang/rust 1.95.0 tests/ui/nll/issue-47388.rs.
+//
+// RUST: E0594
+// VX: E4006
+struct FancyNum {
+  num : i64,
+}
+
+fn main() -> i32 {
+  let mut fancy = FancyNum {
+    num : 5i64
+  };
+  let fancy_ref = &(&mut fancy);
+  (**fancy_ref).num = 6i64;
+  println!("{}", (**fancy_ref).num);
+  return 0;
+}

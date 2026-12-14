@@ -54,6 +54,60 @@ pub enum UnaryOp {
     Try,
 }
 
+impl BinaryOp {
+    /// How the program writes the operator.
+    pub fn symbol(&self) -> &'static str {
+        match self {
+            BinaryOp::Add => "+",
+            BinaryOp::Sub => "-",
+            BinaryOp::Mul => "*",
+            BinaryOp::MatMul => "@",
+            BinaryOp::Div => "/",
+            BinaryOp::Rem => "%",
+            BinaryOp::BitAnd => "&",
+            BinaryOp::BitOr => "|",
+            BinaryOp::BitXor => "^",
+            BinaryOp::Shl => "<<",
+            BinaryOp::Shr => ">>",
+        }
+    }
+}
+
+impl RelationalOp {
+    /// How the program writes the operator.
+    pub fn symbol(&self) -> &'static str {
+        match self {
+            RelationalOp::Eq => "==",
+            RelationalOp::NotEq => "!=",
+            RelationalOp::Lt => "<",
+            RelationalOp::Gt => ">",
+            RelationalOp::Le => "<=",
+            RelationalOp::Ge => ">=",
+        }
+    }
+}
+
+impl LogicalOp {
+    /// How the program writes the operator.
+    pub fn symbol(&self) -> &'static str {
+        match self {
+            LogicalOp::And => "&&",
+            LogicalOp::Or => "||",
+        }
+    }
+}
+
+impl UnaryOp {
+    /// How the program writes the operator. `?` comes after its operand.
+    pub fn symbol(&self) -> &'static str {
+        match self {
+            UnaryOp::Not => "!",
+            UnaryOp::Neg => "-",
+            UnaryOp::Try => "?",
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Clone)]
 pub struct IdentifierExpr {
     pub name: Symbol,
@@ -111,9 +165,8 @@ pub struct NumberExpr {
     pub value: Symbol,
     pub ty: Option<ElementType>,
     pub span: Span,
-    /// How and where the program wrote the number, for an error message. `None` for a literal
-    /// the compiler made. Left out of `==`: a parsed `0xA` and a synthesised `10` are the same
-    /// dimension.
+    /// How and where the program wrote the number. `None` for a literal the compiler made.
+    /// Left out of `==`: a parsed `0xA` and a synthesised `10` are the same dimension.
     pub written: Option<WrittenNumber>,
 }
 
@@ -124,6 +177,9 @@ pub struct WrittenNumber {
     pub text: Symbol,
     /// Where the literal is.
     pub span: Span,
+    /// Whether the literal has a type suffix, as `5u64` has. The suffix fixes the type, so an
+    /// argument does not take the type of its parameter.
+    pub has_suffix: bool,
 }
 
 impl PartialEq for NumberExpr {
@@ -141,6 +197,11 @@ impl NumberExpr {
             span,
         }
     }
+
+    /// Whether the program wrote a type suffix on this literal, as in `5u64`.
+    pub fn has_suffix(&self) -> bool {
+        self.written.as_ref().is_some_and(|w| w.has_suffix)
+    }
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -157,6 +218,37 @@ impl StringLiteralExpr {
     }
 }
 
+/// How the loop of a `spawn` region runs, decided once by the checker and recorded on the
+/// statement. Both code generators read this instead of deciding again, so the W1033 warning
+/// and the program cannot disagree.
+#[derive(Debug, PartialEq, Clone, Default)]
+pub enum SpawnSplit {
+    /// No check has recorded how this region's loop runs. Parsing leaves the field at this value,
+    /// and the checker replaces it with one of the answers below. A code generator that meets it
+    /// has a region the checks never saw, so it refuses in a debug build rather than quietly
+    /// running the loop on one thread.
+    #[default]
+    NotRecorded,
+    /// The region is not one loop that the compiler offers to the split proofs: it has no single
+    /// loop over a known range, it maps its own work with `across` loops, or its passes write
+    /// memory that another pass may write too. It runs on one thread, and there is nothing to
+    /// warn about: the program asked for that shape.
+    NotOffered,
+    /// The loop at statement `index` runs its `trip` passes on threads or host workers.
+    Flat { index: usize, trip: u64 },
+    /// The region is a loop of blocks, at `block`, that holds loops of threads, at `threads`.
+    /// `trip` packs the block count, the thread count and the barrier flag as the lowering
+    /// encodes them.
+    TwoLevel {
+        block: Span,
+        threads: Vec<Span>,
+        trip: u64,
+    },
+    /// Every pass writes only memory of its own, and something else stops the split. The loop
+    /// runs on one thread, and W1033 says why.
+    Serial { why: String, span: Span },
+}
+
 #[derive(Debug, PartialEq, Clone)]
 pub struct SpawnOnExpr {
     pub top: Topology,
@@ -171,6 +263,9 @@ pub struct SpawnOnExpr {
         Option<crate::syntax::MemorySpace>,
     )>,
     pub max_registers: Option<u64>,
+    /// How the region's loop runs, set by the checker. Both code generators read it, and neither
+    /// decides again: one authority, so the W1033 warning and the emitted code agree.
+    pub split: SpawnSplit,
 }
 impl SpawnOnExpr {
     pub fn new(top: Topology, stmts: Vec<Statement>, ret: Option<Box<Expr>>, span: Span) -> Self {
@@ -181,6 +276,7 @@ impl SpawnOnExpr {
             span,
             arrivals: None,
             max_registers: None,
+            split: SpawnSplit::NotRecorded,
         }
     }
 }
@@ -292,6 +388,32 @@ pub struct AsCastExpr {
     pub target_ty: Type,
     pub source_ty: Option<Type>, // Added by sema
     pub span: Span,
+}
+
+/// The expression that the binary operator `op` reads for its operand `e`, and whether it is
+/// the tensor `h` of `h as f32`, when `h` holds `f16` or `bf16` values and has rank 1 or more.
+/// The operator converts each element of `h` in its loop, so the cast makes no copy of `h`. A
+/// matmul reads its operands as they are.
+pub fn binary_operand<'e>(e: &'e Expr, op: &BinaryOp) -> (&'e Expr, bool) {
+    match widened_half_tensor(e) {
+        Some(h) if *op != BinaryOp::MatMul => (h, true),
+        _ => (e, false),
+    }
+}
+
+fn widened_half_tensor(e: &Expr) -> Option<&Expr> {
+    let Expr::AsCast(c) = e else {
+        return None;
+    };
+    let source = match c.source_ty.as_ref()? {
+        Type::Borrow { inner, .. } => &**inner,
+        other => other,
+    };
+    let half = matches!(
+        source,
+        Type::Tensor(ElementType::F16 | ElementType::BF16, dims, _) if !dims.is_empty()
+    );
+    (half && c.target_ty == Type::Scalar(ElementType::F32)).then_some(&*c.expr)
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -435,9 +557,9 @@ pub struct BinaryOpExpr {
     pub op: BinaryOp,
     pub rhs: Box<Expr>,
     pub span: Span,
-    /// The operands' element type, filled in by the checker. An MLIR integer carries no
-    /// sign, so `/`, `%` and `>>` cannot be lowered without it. `None` until the checker
-    /// has run, and for an operand that is not a number.
+    /// The operands' element type, filled in by the checker: for two vectors, their lane
+    /// type. An MLIR integer carries no sign, so `/`, `%` and `>>` cannot be lowered without
+    /// it. `None` until the checker has run, and for an operand that is not a number.
     pub operand_ty: Option<ElementType>,
 }
 impl BinaryOpExpr {
@@ -818,8 +940,10 @@ pub fn statement_always_exits(stmt: &Statement, never: &dyn Fn(&str) -> bool) ->
                 else_block: Some(else_block),
                 ..
             }) => block_always_exits(then_block, never) && block_always_exits(else_block, never),
+            // A value that matches no arm goes to the code after the `match`.
             Expr::Match(MatchExpr { arms, .. }) => {
-                !arms.is_empty() && arms.iter().all(|a| block_always_exits(&a.body, never))
+                arms_cover_every_value(arms)
+                    && arms.iter().all(|a| block_always_exits(&a.body, never))
             }
             Expr::FunctionCall(c) => is_abort_or_panic(c) || never(c.name.as_ref()),
             Expr::UnsafeBlock(UnsafeBlockExpr { stmts, .. }) => block_always_exits(stmts, never),
@@ -836,41 +960,90 @@ pub fn statement_always_exits(stmt: &Statement, never: &dyn Fn(&str) -> bool) ->
     }
 }
 
+/// Whether one of `arms`, the arms of a `match`, runs for every value that the `match` can get.
+///
+/// A `_` arm or a name arm takes every value. Arms that are all enum variants, or all `true` and
+/// `false`, count too: the type checker reports a missing one as E3020. It refuses such an arm in
+/// a `match` on a number (E3051). A number arm takes one value, and the type checker does not
+/// count the values of a number type. So a `match` with a number arm needs a `_` arm or a name
+/// arm.
+pub fn arms_cover_every_value(arms: &[MatchArm]) -> bool {
+    let takes_every_value =
+        |arm: &MatchArm| matches!(arm.pattern, Pattern::Wildcard | Pattern::Identifier(_));
+    let checked_by_the_type_checker = |arm: &MatchArm| match &arm.pattern {
+        Pattern::EnumVariant { .. } => true,
+        Pattern::Literal(lit) => {
+            matches!(&**lit, Expr::Identifier(id) if matches!(id.name.as_ref(), "true" | "false"))
+        }
+        Pattern::Wildcard | Pattern::Identifier(_) => false,
+    };
+    !arms.is_empty()
+        && (arms.iter().any(takes_every_value) || arms.iter().all(checked_by_the_type_checker))
+}
+
 /// Whether a `break` in `stmts`, the body of a loop, can leave that loop. A `break` in an inner
 /// loop leaves the inner loop only. A `break` deep inside another expression counts, to be safe.
 pub fn breaks_out_of_loop(stmts: &[Statement]) -> bool {
+    holds_a_jump(stmts, |s| matches!(s, Statement::Break(_)))
+}
+
+/// Whether a `continue` in `stmts`, the body of a loop, can start the next pass of that loop.
+/// It counts the same statements as [`breaks_out_of_loop`].
+pub fn continues_loop(stmts: &[Statement]) -> bool {
+    holds_a_jump(stmts, |s| matches!(s, Statement::Continue(_)))
+}
+
+/// Whether a `break` in the expression `e` can leave the loop around it.
+pub fn expr_breaks_out_of_loop(e: &Expr) -> bool {
+    expr_holds_a_jump(e, |s| matches!(s, Statement::Break(_)))
+}
+
+/// Whether a `continue` in the expression `e` can start the next pass of the loop around it.
+pub fn expr_continues_loop(e: &Expr) -> bool {
+    expr_holds_a_jump(e, |s| matches!(s, Statement::Continue(_)))
+}
+
+/// Whether `stmts`, the body of a loop, holds a statement that `is_jump` accepts and that is
+/// not in an inner loop.
+fn holds_a_jump(stmts: &[Statement], is_jump: fn(&Statement) -> bool) -> bool {
     stmts.iter().any(|s| match s {
-        Statement::Break(_) => true,
+        s if is_jump(s) => true,
         Statement::Loop(_) => false,
-        Statement::ForLoop(f) => holds_a_break(&f.iterable),
+        Statement::ForLoop(f) => expr_holds_a_jump(&f.iterable, is_jump),
         Statement::ExprStmt(ExprStmtStmt { expr, .. }) => match expr {
             Expr::If(i) => {
-                holds_a_break(&i.cond)
-                    || breaks_out_of_loop(&i.then_block)
-                    || i.else_block.as_deref().is_some_and(breaks_out_of_loop)
+                expr_holds_a_jump(&i.cond, is_jump)
+                    || holds_a_jump(&i.then_block, is_jump)
+                    || i.else_block
+                        .as_deref()
+                        .is_some_and(|b| holds_a_jump(b, is_jump))
             }
             Expr::Match(m) => {
-                holds_a_break(&m.expr) || m.arms.iter().any(|a| breaks_out_of_loop(&a.body))
+                expr_holds_a_jump(&m.expr, is_jump)
+                    || m.arms.iter().any(|a| holds_a_jump(&a.body, is_jump))
             }
             Expr::UnsafeBlock(UnsafeBlockExpr { stmts, ret, .. })
             | Expr::TaskBlock(TaskBlockExpr { stmts, ret, .. }) => {
-                breaks_out_of_loop(stmts) || ret.as_deref().is_some_and(holds_a_break)
+                holds_a_jump(stmts, is_jump)
+                    || ret
+                        .as_deref()
+                        .is_some_and(|e| expr_holds_a_jump(e, is_jump))
             }
-            e => holds_a_break(e),
+            e => expr_holds_a_jump(e, is_jump),
         },
         other => {
             let mut found = false;
             visit_exprs(std::slice::from_ref(other), &mut |e| {
-                found |= holds_a_break(e)
+                found |= expr_holds_a_jump(e, is_jump)
             });
             found
         }
     })
 }
 
-/// Whether a block inside `e` holds a `break`, at any depth. This also counts a `break` of an
-/// inner loop, so it may say yes when no `break` leaves the loop around `e`.
-fn holds_a_break(e: &Expr) -> bool {
+/// Whether a block inside `e` holds a statement that `is_jump` accepts, at any depth. This also
+/// counts a jump of an inner loop, so it may say yes when no jump is of the loop around `e`.
+fn expr_holds_a_jump(e: &Expr, is_jump: fn(&Statement) -> bool) -> bool {
     let mut found = false;
     visit_expr(e, &mut |e| {
         let blocks: Vec<&[Statement]> = match e {
@@ -884,9 +1057,7 @@ fn holds_a_break(e: &Expr) -> bool {
             Expr::SpawnOn(b) => vec![&b.stmts],
             _ => Vec::new(),
         };
-        found |= blocks
-            .iter()
-            .any(|b| b.iter().any(|s| matches!(s, Statement::Break(_))));
+        found |= blocks.iter().any(|b| b.iter().any(is_jump));
     });
     found
 }
@@ -901,24 +1072,9 @@ pub fn is_abort_or_panic(c: &FunctionCallExpr) -> bool {
     }
 }
 
-/// What a checked `panic(msg, file, line)` prints, as the arguments of an `eprintln!`:
-/// `panic: <msg>`, and `  at <file>:<line>` on the next line.
-pub fn panic_message(c: &FunctionCallExpr) -> Vec<Expr> {
-    assert_eq!(
-        c.args.len(),
-        3,
-        "the checker gives each panic its file and line"
-    );
-    let text = |s: &str| Expr::StringLiteral(StringLiteralExpr::new(s.to_string(), c.span));
-    vec![
-        text("panic: "),
-        c.args[0].clone(),
-        text("\n  at "),
-        c.args[1].clone(),
-        text(":"),
-        c.args[2].clone(),
-    ]
-}
+/// The runtime function that a `panic` in CPU code calls. The name starts with `$`. A name in the
+/// program and a mangled name (such as `vx$panic_at` for a method) start with a letter or `_`.
+pub const PANIC_AT: &str = "$vx_panic_at";
 
 /// The callee of the statement the checker puts before the drops of an exit from a `tasks`
 /// block. No program can name it. It waits for the tasks of the innermost `tasks` block.
@@ -1140,7 +1296,32 @@ pub enum Pattern {
     Wildcard,
     Literal(Box<Expr>), // e.g. Number, StringLiteral
     Identifier(Symbol),
-    EnumVariant(Symbol, Symbol, Option<Vec<Pattern>>), // enum_name, variant_name, payload patterns
+    /// `Option<i32>::Some(x)`: a variant, and the patterns of its payload.
+    EnumVariant {
+        /// The name of the enum, with no type arguments: `Option`.
+        enum_name: Symbol,
+        /// The type arguments that the pattern writes, such as `[i32]`.
+        type_args: Option<Vec<Type>>,
+        variant_name: Symbol,
+        payload: Option<Vec<Pattern>>,
+    },
+}
+
+impl Pattern {
+    /// The pattern of the variant `variant_name` of the enum type `ty`. `Result<i32, E>` gives
+    /// the name `Result` and the type arguments `[i32, E]`.
+    pub fn variant_of(ty: &Type, variant_name: Symbol, payload: Option<Vec<Pattern>>) -> Pattern {
+        let (enum_name, type_args) = match ty {
+            Type::GenericInstance(base, args) => (base.to_string().into(), Some(args.clone())),
+            other => (other.to_string().into(), None),
+        };
+        Pattern::EnumVariant {
+            enum_name,
+            type_args,
+            variant_name,
+            payload,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -1439,6 +1620,21 @@ fn substitute_mlir_returns(ty: &Type, mapping: &std::collections::HashMap<Symbol
             *is_mut,
         ),
         _ => ty.substitute(mapping),
+    }
+}
+
+/// The checker records the vector type on a built-in `splat`. Calls it adds for vector
+/// arithmetic always use the built-in, even when the program defines its own `splat`.
+pub fn builtin_splat_call(
+    fc: &FunctionCallExpr,
+    user_defined: bool,
+) -> Option<(&ElementType, usize, &Expr)> {
+    if fc.name.as_ref() != "splat" || (user_defined && !fc.by_the_compiler) {
+        return None;
+    }
+    match (fc.type_args.as_deref()?, fc.args.as_slice()) {
+        ([Type::Simd(elem, lanes)], [arg]) => Some((elem, *lanes, arg)),
+        _ => None,
     }
 }
 
@@ -2106,7 +2302,8 @@ impl Expr {
                     .arms
                     .iter()
                     .map(|arm| MatchArm {
-                        pattern: arm.pattern.clone(), // Patterns don't currently have types to substitute
+                        // The type arguments of a pattern stay as the program wrote them.
+                        pattern: arm.pattern.clone(),
                         body: arm.body.iter().map(|s| s.substitute(mapping)).collect(),
                         span: arm.span,
                     })
@@ -2140,6 +2337,7 @@ impl Expr {
                 span: e.span,
                 arrivals: e.arrivals.clone(),
                 max_registers: e.max_registers,
+                split: e.split.clone(),
             }),
             Expr::TaskBlock(e) => Expr::TaskBlock(TaskBlockExpr {
                 kind: e.kind,
@@ -2164,7 +2362,7 @@ impl Expr {
                             });
                         }
                     } else if let Type::Const(expr) = mapped_ty {
-                        return *expr.clone();
+                        return (**expr).clone();
                     }
                 }
                 self.clone()

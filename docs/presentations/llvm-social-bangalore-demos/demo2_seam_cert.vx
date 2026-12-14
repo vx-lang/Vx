@@ -1,0 +1,38 @@
+// Demo 2C: A fact that the host proves crosses `spawn` as `llvm.intr.assume`, and LLVM removes
+//          the causal-mask compare from the kernel.
+//
+// Without --emit-seam-certs, the kernel compares kblk_start with qblk_end at run time:
+//   ./target/debug/vxc docs/presentations/llvm-social-bangalore-demos/demo2_seam_cert.vx --host default --machine fleet/h100-sxm.vx --emit-ptx --legacy-codegen -o /tmp/seam.ptx
+//
+// With --emit-seam-certs, the compare is gone, and the kernel stores the constant 0:
+//   ./target/debug/vxc docs/presentations/llvm-social-bangalore-demos/demo2_seam_cert.vx --host default --machine fleet/h100-sxm.vx --emit-ptx --legacy-codegen --emit-seam-certs -o /tmp/seam_certs.ptx
+//
+// Only the AST code generator (--legacy-codegen) writes seam certificates today.
+
+pub fn launch_upper_triangle_tile(out : &mut Tensor<f32, [32], Memory::HBM>, kblk_start : i32, qblk_end : i32) -> void
+requires kblk_start > qblk_end
+{
+  // The host prover discharges this assert from `requires`. --emit-seam-certs gives the kernel
+  // the same fact as `llvm.intr.assume`.
+  assert(kblk_start > qblk_end);
+
+  spawn on(Topology::Device) {
+    for b in 0..1 across blocks {
+      for l in 0..32 across lanes(32) {
+        // The kernel sees kblk_start and qblk_end only as run-time arguments.
+        if kblk_start > qblk_end {
+          out[l] = 0.0;
+        } else {
+          out[l] = 1.0;
+        }
+      }
+    }
+  }
+  return;
+}
+
+fn main() -> i32 {
+  let mut out = transfer(Tensor<f32, [32]>::fill(5.0), Memory::HBM);
+  launch_upper_triangle_tile(&mut out, 9, 7);
+  return 0;
+}

@@ -1,0 +1,91 @@
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc %s --action emit-mlir -j 2 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// A contract states a fact about each number of a range with `range(a, b).all(..)`, and about
+// one of them with `.any(..)`. When `a` and `b` are constants, the prover gets one fact for each
+// number. An `assert` gives the same facts after it. `contracts_about_a_range_that_do_not_hold.vx`
+// has the contracts that it must refuse.
+
+import core::iter;
+
+const N : i64 = 4;
+
+// One fact for each element. `a[1]` and `a[3]` are two of them.
+fn _sum_two(a : &Tensor<i64, [4]>) -> i64
+requires range(0, N).all(| i : i64 | a[i as usize] >= 0 && a[i as usize] < 10)
+ensures return < 20 {
+  return a[1] + a[3];
+}
+
+// A call proves the `requires` of `_sum_two` from the facts of the caller.
+fn _calls_sum_two(a : &Tensor<i64, [4]>) -> i64
+requires range(0, 4).all(| i : i64 | a[i as usize] >= 0 && a[i as usize] < 5)
+ensures return < 20 {
+  return _sum_two(a);
+}
+
+// One element that is 0 proves that some element is 0.
+fn _has_a_zero(a : &Tensor<i64, [4]>) -> i64
+requires a[2] == 0
+ensures range(0, 4).any(| i : i64 | a[i as usize] == 0) {
+  return 0;
+}
+
+// The start of the inner range uses the number of the outer one.
+fn _sorted(a : &Tensor<i64, [4]>) -> i64
+requires range(0, 3).all(| i : i64 | range(i + 1, 4).all(| j : i64 | a[i as usize] <= a[j as usize]))
+ensures return <= a[3] {
+  return a[0];
+}
+
+// The element `a[i + 1]` for `i == 0` is `a[1]`.
+fn _rises(a : &Tensor<i64, [4]>) -> i64
+requires range(0, 3).all(| i : i64 | a[i as usize] < a[(i + 1) as usize])
+ensures return < a[3] {
+  return a[0];
+}
+
+// In a range with no numbers, `all` holds and `any` does not.
+fn _empty(a : &Tensor<i64, [4]>) -> i64
+requires range(4, 4).all(| i : i64 | a[i as usize] == 7)
+ensures !range(2, 2).any(| i : i64 | a[i as usize] == 7) {
+  return 0;
+}
+
+// The inner `i` hides the outer one, so each fact is about `a[5]`.
+fn _inner_hides_outer(a : &Tensor<i64, [8]>) -> i64
+requires range(0, 2).all(| i : i64 | range(5, 6).all(| i : i64 | a[i as usize] < 10))
+ensures return < 10 {
+  return a[5];
+}
+
+// The prover writes out at most 1024 facts for the ranges of one clause.
+fn _at_the_limit(a : &Tensor<i64, [4]>) -> i64
+requires range(0, 1024).all(| i : i64 | a[0] < 10)
+ensures return < 10 {
+  return a[0];
+}
+
+// An `assert` gives its facts after it.
+fn _after_an_assert(a : &Tensor<i64, [4]>) -> i64
+ensures return < 10 {
+  assert(range(0, 4).all(| i : i64 | a[i as usize] < 10), "each element is below 10");
+  return a[2];
+}
+
+// The `ensures` of a callee gives facts at each call.
+fn _at_least_each(x : i64) -> i64
+requires x >= 3
+ensures range(0, 3).all(| i : i64 | return >= i) {
+  return x;
+}
+
+fn _uses_at_least_each(x : i64) -> i64
+requires x >= 5
+ensures return >= 2 {
+  return _at_least_each(x);
+}
+
+fn main() -> i32 {
+  return 0;
+}

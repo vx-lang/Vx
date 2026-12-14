@@ -1,0 +1,12 @@
+// The program takes a second `&mut` borrow of a variable while the first one is still in use.
+//
+// RUST: E0499
+// VX: E4004
+fn main() -> i32 {
+  let mut x = 1i64;
+  let a = &mut x;
+  let b = &mut x;
+  *a = 2i64;
+  *b = 3i64;
+  return 0;
+}

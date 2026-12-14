@@ -1,0 +1,7 @@
+round,build,file,seconds,exit,load_1min
+1,A,tests/backend/pass/std_algo_smt_integers.vx,51.685,0,2.46
+1,B,tests/backend/pass/std_algo_smt_integers.vx,18.730,0,2.38
+2,B,tests/backend/pass/std_algo_smt_integers.vx,18.724,0,2.21
+2,A,tests/backend/pass/std_algo_smt_integers.vx,50.048,0,2.25
+3,A,tests/backend/pass/std_algo_smt_integers.vx,48.669,0,2.19
+3,B,tests/backend/pass/std_algo_smt_integers.vx,18.868,0,2.19

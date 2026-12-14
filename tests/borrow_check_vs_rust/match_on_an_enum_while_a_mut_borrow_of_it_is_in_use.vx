@@ -1,0 +1,25 @@
+// The program matches on an enum while a `&mut` borrow of the enum is still in use.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/borrowck-match-already-borrowed.rs.
+//
+// RUST: E0503
+// VX: E4002
+enum Foo {
+  A(i64),
+  B,
+}
+
+fn main() -> i32 {
+  let mut foo = Foo::B;
+  let p = &mut foo;
+  let n = match foo {
+    Foo::A(x) => {
+      x
+    },
+    Foo::B => {
+      1i64
+    }
+  };
+  *p = Foo::A(2i64);
+  println!("{}", n);
+  return 0;
+}

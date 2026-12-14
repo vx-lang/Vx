@@ -1,0 +1,32 @@
+//===- inline_mlir_cannot_use_a_struct_alias_from_compiler_output.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A type alias in inline MLIR must not select a compiler-generated struct.
+// RUN: not vxc %s --emit-mlir 2>&1 | FileCheck %s
+// RUN: not vxc %s -j 2 --emit-mlir 2>&1 | FileCheck %s
+// CHECK: undefined symbol alias id 'vx_struct0'
+
+struct Pair {
+  a: i64,
+  b: i64,
+}
+
+fn first(p: &Pair) -> i64 {
+  return p.a;
+}
+
+fn read_first(p: *mut Pair) -> i64 {
+  return unsafe { mlir!( inputs : (%p = p : !llvm.ptr), returns : i64, dialects : ["llvm"]) {
+      %s = llvm.load %p : !llvm.ptr -> !vx_struct0
+      %a = llvm.extractvalue %s[0] : !vx_struct0
+      macro.yield %a : i64
+    } };
+}
+
+fn main() -> i32 {
+  return 0;
+}

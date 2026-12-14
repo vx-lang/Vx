@@ -1,0 +1,14 @@
+// `m7` is a `&mut` borrow of `x3`. The program assigns `x3`, and then gives `m7` a new
+// reference. The fuzzer found it (seed 3, program 250).
+//
+// RUST: accepts
+// VX: E4002
+// DIFFERS: bug #5191: Vx counts the later assignment to `m7` as a use of the old borrow.
+fn main() -> i32 {
+  let mut x2 = 9i64;
+  let mut x3 = 2i64;
+  let mut m7 = &mut x3;
+  x3 = 8i64;
+  m7 = &mut x2;
+  return 0;
+}

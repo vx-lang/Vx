@@ -1,0 +1,70 @@
+//===- std_algo_smt_counts_the_steps_of_each_check.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `(get-info :steps)` of `std::algo::smt` gives the steps of the last `check-sat`: the steps that
+// the step limit `:rlimit` counts. It gives 0 before the first check. A query that needs a search
+// takes steps, and a limit of 1 step stops that search with `unknown`. Another keyword is an
+// error.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s
+import std::algo::smt;
+import std::string;
+import std::vec;
+
+// The bytes of the C string `s`, without its NUL.
+fn bytes_of(s : *const i8) -> Vec<u8> {
+  let mut out = Vec<u8>::new();
+  let mut i = 0;
+  loop {
+    let b = unsafe { s[i] };
+    if b == 0i8 {
+      break;
+    }
+    out.push(b as u8);
+    i += 1;
+  }
+  return out;
+}
+
+// Runs `text` in `s` and prints the answers.
+fn run(s : &mut Session, text : *const i8) -> void {
+  let mut out = String::new();
+  s.run(&bytes_of(text), &mut out);
+  print!("{}", &out);
+}
+
+// A number z in [0, 1000] with 3z mod 7 = 5, 5z mod 11 = 4 and 2z mod 13 = 9. One exists, but
+// the solver needs a search to find it.
+fn query() -> *const i8 {
+  return "(set-logic QF_LIA)
+(declare-const z Int)
+(assert (<= 0 z 1000))
+(assert (= (mod (* 3 z) 7) 5))
+(assert (= (mod (* 5 z) 11) 4))
+(assert (= (mod (* 2 z) 13) 9))
+(check-sat)
+";
+}
+
+fn main() -> i32 {
+  let mut s = Session::new();
+  // CHECK: (:steps 0)
+  run(&mut s, "(get-info :steps)\n");
+  // CHECK-NEXT: sat
+  // CHECK-NEXT: (:steps {{[1-9][0-9]*}})
+  run(&mut s, query());
+  run(&mut s, "(get-info :steps)\n");
+  // With a limit of 1 step, the search stops.
+  // CHECK-NEXT: unknown
+  let mut limited = Session::new();
+  run(&mut limited, "(set-option :rlimit 1)\n");
+  run(&mut limited, query());
+  // CHECK-NEXT: (error "line 1: get-info supports :steps only, not :name")
+  run(&mut s, "(get-info :name)\n");
+  return 0;
+}

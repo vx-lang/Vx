@@ -44,7 +44,7 @@ extern {
 }
 
 fn rmsnorm(o : *mut f32, x : *mut f32, weight : *mut f32, size : i32,
-size_f : f32) -> i32 {
+  size_f : f32) -> i32 {
   // The pointers are the caller's; indexing them is their claim to honour.
   unsafe {
     let mut ss : f32 = 0.0;
