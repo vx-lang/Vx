@@ -1,0 +1,60 @@
+//===- transfer_with_invalid_device_index.vx --------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A transfer target's device index is type-checked and must be an integer:
+// an undefined name fails with E2001, and a float, bool, or tensor fails with
+// E6025.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Warning
+
+Memory CPU_DRAM {}
+Memory CARD_RAM {
+  within: Memory::CPU_DRAM, capacity: 4 KiB, bandwidth: 100 GB/s, managed: explicit, scope: device
+}
+Topology Card {
+  count: 2,
+  memory: Memory::CARD_RAM,
+  visible: [Memory::CARD_RAM],
+  transfer Memory::CPU_DRAM -> Memory::CARD_RAM : 10 GB/s,
+  transfer Memory::CARD_RAM -> Memory::CPU_DRAM : 10 GB/s
+}
+
+fn undefined_index() -> i32 {
+  let a = Tensor<f32, [4]>::fill(1.0);
+  // CHECK: Error[E2001] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: Undefined variable 'nope'
+  let _u = transfer(a, Topology::Card[nope]);
+  return 0;
+}
+
+fn float_index() -> i32 {
+  let a = Tensor<f32, [4]>::fill(1.0);
+  // CHECK: Error[E6025] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: `transfer(.., Card[1.5])` has a non-integer device index of type `f32`
+  let _f = transfer(a, Topology::Card[1.5]);
+  return 0;
+}
+
+fn bool_index() -> i32 {
+  let a = Tensor<f32, [4]>::fill(1.0);
+  // CHECK: Error[E6025] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: `transfer(.., Card[true])` has a non-integer device index of type `bool`
+  let _b = transfer(a, Topology::Card[true]);
+  return 0;
+}
+
+fn tensor_index() -> i32 {
+  let a = Tensor<f32, [4]>::fill(1.0);
+  // CHECK: Error[E6025] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: `transfer(.., Card[a])` has a non-integer device index of type `Tensor<f32, [4]>`
+  let _t = transfer(a, Topology::Card[a]);
+  return 0;
+}
+
+fn main() -> i32 {
+  let _r0 = undefined_index();
+  let _r1 = float_index();
+  let _r2 = bool_index();
+  let _r3 = tensor_index();
+  return 0;
+}

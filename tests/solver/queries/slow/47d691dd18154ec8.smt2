@@ -1,5 +1,5 @@
 (set-info :status unsat)
-(set-option :rlimit 64)
+(set-option :rlimit 62)
 (set-logic QF_LIA)
 (declare-const |k| Int)
 (assert (<= 0 |k| (- 9223372036854775808 1)))

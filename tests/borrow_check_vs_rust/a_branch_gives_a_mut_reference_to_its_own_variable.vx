@@ -1,0 +1,20 @@
+// The first branch of an `if` makes a variable and gives a `&mut` reference to it as the value of
+// the `if`. The variable ends with the branch, but the program uses the reference later.
+// Vx also gives the type error E3007 here, which looks wrong: both branches have the type
+// `&mut i64`.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/borrow-checker-lifetime-error-46471.rs.
+//
+// RUST: E0597
+// VX: E3007, E4005
+fn main() -> i32 {
+  let mut w = 1i64;
+  let y = if true {
+    let mut z = 0i64;
+    &mut z
+  } else {
+    &mut w
+  };
+  *y = 2i64;
+  println!("{}", *y);
+  return 0;
+}

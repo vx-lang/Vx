@@ -1,0 +1,21 @@
+// One call gets a reference into a struct as its first argument, and the struct itself, moved,
+// as its second argument.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/borrowck-bad-nested-calls-move.rs.
+//
+// RUST: E0505
+// VX: E4007
+struct B {
+  n : i64,
+}
+
+fn add(v : &i64, w : B) -> i64 {
+  return *v + w.n;
+}
+
+fn main() -> i32 {
+  let a = B {
+    n : 1i64
+  };
+  println!("{}", add(&a.n, a));
+  return 0;
+}

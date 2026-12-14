@@ -817,12 +817,29 @@ pub fn base_for_arch(
             &[],
             None,
         )),
+        "wasm32" => Some((
+            "wasm32-unknown-unknown",
+            "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20",
+            &[],
+            None,
+        )),
         "riscv64" => Some((
             "riscv64-unknown-linux-gnu",
             "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128",
             &["+m", "+a", "+f", "+d", "+c"],
             Some("lp64d"),
         )),
+        _ => None,
+    }
+}
+
+/// The LLVM backend that builds code for `arch`, named as `llvm-config --targets-built` names it.
+pub fn llvm_backend_for_arch(arch: &str) -> Option<&'static str> {
+    match arch {
+        "x86_64" | "x86-64" | "x86" => Some("X86"),
+        "aarch64" | "arm64" => Some("AArch64"),
+        "wasm32" => Some("WebAssembly"),
+        "riscv64" => Some("RISCV"),
         _ => None,
     }
 }
@@ -870,6 +887,7 @@ impl TargetSpec {
         abi: Option<&'static str>,
     ) -> Result<Option<String>, String> {
         let mut combined: Vec<String> = base.iter().map(|s| (*s).to_string()).collect();
+        // Keep every declared flag. LLVM applies them in order, so the last one wins.
         for feat in declared {
             // The base features are what the ABI presupposes: removing one changes the
             // machine the ABI was written for, and LLVM would then silently ignore the
@@ -887,14 +905,11 @@ impl TargetSpec {
                     ));
                 }
             }
-            let normalized = if feat.starts_with('+') || feat.starts_with('-') {
+            combined.push(if feat.starts_with('+') || feat.starts_with('-') {
                 feat.clone()
             } else {
                 format!("+{feat}")
-            };
-            if !combined.contains(&normalized) {
-                combined.push(normalized);
-            }
+            });
         }
         Ok((!combined.is_empty()).then(|| combined.join(",")))
     }
@@ -1820,6 +1835,136 @@ impl TransferCostGraph {
             .or_else(|| self.search(source, target, false))
     }
 
+    /// Whether the graph declares a direct edge from `space` to itself.
+    pub fn has_self_edge(&self, space: &MemorySpace) -> bool {
+        self.transfer_edges
+            .get(space)
+            .is_some_and(|edges| edges.iter().any(|(next, _)| next == space))
+    }
+
+    /// The cheapest route from `space` back to `space` through at least one other memory space.
+    ///
+    /// A transfer between two devices of a topology with `count:` leaves one copy of `space` and
+    /// enters another. Until peer links have their own declaration, it stages through another
+    /// space such as host memory, and skips any `space -> space` self-edge.
+    pub fn transfer_path_via_other_space(
+        &self,
+        space: &MemorySpace,
+    ) -> Option<(u32, Vec<MemorySpace>)> {
+        self.search_via_other_space(space, true)
+            .or_else(|| self.search_via_other_space(space, false))
+    }
+
+    fn search_via_other_space(
+        &self,
+        space: &MemorySpace,
+        priced_only: bool,
+    ) -> Option<(u32, Vec<MemorySpace>)> {
+        use std::collections::BinaryHeap;
+
+        #[derive(Eq, PartialEq, PartialOrd, Ord, Clone, Copy, Default)]
+        struct Key {
+            cost: u64,
+            weight: u32,
+        }
+
+        #[derive(Eq, PartialEq)]
+        struct State {
+            key: Key,
+            mem: MemorySpace,
+        }
+
+        impl Ord for State {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                other.key.cmp(&self.key)
+            }
+        }
+
+        impl PartialOrd for State {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        let mut heap = BinaryHeap::new();
+        let mut dists: HashMap<MemorySpace, Key> = HashMap::new();
+        let mut predecessors: HashMap<MemorySpace, MemorySpace> = HashMap::new();
+
+        if let Some(neighbors) = self.transfer_edges.get(space) {
+            for (next, edge_weight) in neighbors {
+                if next == space {
+                    continue;
+                }
+                let priced = self.route_cost.get(&(space.clone(), next.clone())).copied();
+                if priced_only && priced.is_none() {
+                    continue;
+                }
+                let next_key = Key {
+                    cost: if priced_only { priced.unwrap_or(0) } else { 0 },
+                    weight: *edge_weight,
+                };
+                if dists.get(next).is_none_or(|&c| next_key < c) {
+                    dists.insert(next.clone(), next_key);
+                    predecessors.insert(next.clone(), space.clone());
+                    heap.push(State {
+                        key: next_key,
+                        mem: next.clone(),
+                    });
+                }
+            }
+        }
+
+        while let Some(State { key, mem }) = heap.pop() {
+            if mem == *space {
+                let mut path = vec![space.clone()];
+                let mut curr = predecessors.get(space).unwrap().clone();
+                while curr != *space {
+                    path.push(curr.clone());
+                    curr = predecessors.get(&curr).unwrap().clone();
+                }
+                path.push(space.clone());
+                path.reverse();
+                return Some((key.weight, path));
+            }
+
+            if let Some(current_dist) = dists.get(&mem) {
+                if key > *current_dist {
+                    continue;
+                }
+            }
+
+            if let Some(neighbors) = self.transfer_edges.get(&mem) {
+                for (next, edge_weight) in neighbors {
+                    if next == &mem {
+                        continue;
+                    }
+                    let priced = self.route_cost.get(&(mem.clone(), next.clone())).copied();
+                    if priced_only && priced.is_none() {
+                        continue;
+                    }
+                    let next_key = Key {
+                        cost: key.cost.saturating_add(if priced_only {
+                            priced.unwrap_or(0)
+                        } else {
+                            0
+                        }),
+                        weight: key.weight.saturating_add(*edge_weight),
+                    };
+                    if dists.get(next).is_none_or(|&c| next_key < c) {
+                        dists.insert(next.clone(), next_key);
+                        predecessors.insert(next.clone(), mem.clone());
+                        heap.push(State {
+                            key: next_key,
+                            mem: next.clone(),
+                        });
+                    }
+                }
+            }
+        }
+
+        None
+    }
+
     /// One Dijkstra pass. `priced_only` restricts the search to edges that declare a per-byte cost
     /// and minimises that cost; otherwise every edge is admissible and the declared weights are
     /// minimised.
@@ -2104,9 +2249,23 @@ mod tests {
         assert_eq!(base_for_arch("applegpu"), None);
     }
 
+    /// The driver asks LLVM for the backend of each arch that has a triple.
+    #[test]
+    fn each_arch_with_a_triple_has_an_llvm_backend() {
+        for arch in [
+            "x86_64", "x86-64", "x86", "aarch64", "arm64", "wasm32", "riscv64", "applegpu",
+        ] {
+            assert_eq!(
+                base_for_arch(arch).is_some(),
+                llvm_backend_for_arch(arch).is_some(),
+                "{arch}"
+            );
+        }
+    }
+
     /// riscv64 always carries the base `+m,+a,+f,+d,+c`: a weak feature set gives
     /// soft-float code that does not link with glibc. The declared features
-    /// ride along, deduplicated, and the ABI is `lp64d` without anyone asking.
+    /// ride along, and the ABI is `lp64d` without anyone asking.
     #[test]
     fn base_for_arch_answers_riscv64() {
         let (triple, layout, features, abi) = base_for_arch("riscv64").expect("riscv64 arm");
@@ -2129,7 +2288,7 @@ mod tests {
     }
 
     /// `isa:` names the CPU (`sifive-u74` is a CPU name with a hyphen), and declared
-    /// features merge onto the base ones.
+    /// features follow the base ones. A repeated `+a` changes nothing in LLVM.
     #[test]
     fn from_declared_riscv64_with_isa_and_features() {
         let spec = TargetSpec::from_declared(
@@ -2139,7 +2298,7 @@ mod tests {
         )
         .expect("riscv64 is declared");
         assert_eq!(spec.cpu.as_deref(), Some("sifive-u74"));
-        assert_eq!(spec.features.as_deref(), Some("+m,+a,+f,+d,+c,+v,+zfh"));
+        assert_eq!(spec.features.as_deref(), Some("+m,+a,+f,+d,+c,+v,+zfh,+a"));
     }
 
     /// A negative of a base feature is a different machine, not a tweak: LLVM would
@@ -2171,11 +2330,18 @@ mod tests {
         assert_eq!(spec.features.as_deref(), Some("-avx512bf16"));
     }
 
+    #[test]
+    fn declared_feature_overrides_keep_their_order() {
+        let features = ["simd128", "-simd128", "simd128"].map(String::from);
+        let spec = TargetSpec::from_declared("wasm32", None, &features).unwrap();
+        assert_eq!(spec.features.as_deref(), Some("+simd128,-simd128,+simd128"));
+    }
+
     /// Declared x86_64 and aarch64 carry nothing extra: no CPU, no features, no ABI,
     /// which keeps `-mattr` out of the toolchain invocation entirely.
     #[test]
     fn from_declared_known_arches_carry_nothing_extra() {
-        for arch in ["x86_64", "aarch64"] {
+        for arch in ["x86_64", "aarch64", "wasm32"] {
             let spec = TargetSpec::from_declared(arch, None, &[]).expect("known arch");
             assert_eq!(spec.cpu, None);
             assert_eq!(spec.features, None);
@@ -2881,6 +3047,51 @@ mod tests {
         g.add_transfer_edge(cs("A"), cs("B"), 1);
         g.add_transfer_edge(cs("Island"), cs("B"), 1);
         assert!(g.transfer_path(&cs("A"), &cs("Island")).is_none());
+    }
+
+    #[test]
+    fn via_other_space_stages_through_host_and_skips_self_edge() {
+        let mut g = TransferCostGraph::default();
+        g.add_transfer_edge(cs("GPU"), cs("HOST"), 10);
+        g.add_transfer_edge(cs("HOST"), cs("GPU"), 10);
+        g.add_transfer_edge(cs("GPU"), cs("GPU"), 1);
+        let (cost, path) = g.transfer_path_via_other_space(&cs("GPU")).unwrap();
+        assert_eq!(cost, 20);
+        assert_eq!(path, vec![cs("GPU"), cs("HOST"), cs("GPU")]);
+    }
+
+    #[test]
+    fn via_other_space_picks_faster_intermediate_relay() {
+        let desc = TopologyDescriptor {
+            default_space: cs("GPU"),
+            visibility: vec![cs("GPU"), cs("SLOW"), cs("FAST")],
+            transfers: vec![
+                rate_edge(cs("GPU"), cs("SLOW"), 10),
+                rate_edge(cs("SLOW"), cs("GPU"), 10),
+                rate_edge(cs("GPU"), cs("FAST"), 400),
+                rate_edge(cs("FAST"), cs("GPU"), 400),
+            ],
+            arch: None,
+            dtypes: None,
+            chip: None,
+            levels: None,
+            offload: false,
+            count: None,
+            isa: None,
+            features: None,
+        };
+        let mut g = TransferCostGraph::default();
+        g.apply_descriptor_edges(&desc);
+        let (_, path) = g.transfer_path_via_other_space(&cs("GPU")).unwrap();
+        assert_eq!(path, vec![cs("GPU"), cs("FAST"), cs("GPU")]);
+    }
+
+    #[test]
+    fn via_other_space_is_none_without_return_path() {
+        let mut g = TransferCostGraph::default();
+        g.add_transfer_edge(cs("HOST"), cs("GPU"), 10);
+        g.add_transfer_edge(cs("GPU"), cs("GPU"), 1);
+        assert!(g.transfer_path_via_other_space(&cs("GPU")).is_none());
     }
 
     #[test]

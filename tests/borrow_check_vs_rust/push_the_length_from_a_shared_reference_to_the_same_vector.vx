@@ -1,0 +1,16 @@
+// A `&` borrow of a vector is in use only in the argument of a push to the same vector. Rust
+// accepts this with a two-phase borrow: the `&mut` borrow starts after the arguments.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/two-phase-reservation-sharing-interference-2.rs.
+//
+// RUST: accepts
+// VX: accepts
+import std::vec;
+
+fn main() -> i32 {
+  let mut v = Vec<i32>::new();
+  v.push(0);
+  let shared = &v;
+  v.push(shared.len());
+  println!("{}", v.len());
+  return 0;
+}

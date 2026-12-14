@@ -1,0 +1,18 @@
+// Written by hand from a fuzzer result. `r2` is a variable of an inner block, but it points at
+// `y`, a variable of the outer block. The program copies `r2` into `r`.
+//
+// RUST: accepts
+// VX: E3004
+// DIFFERS: bug #5192: Vx refuses a correct program with the type error E3004 and no borrow
+//   error. It uses the block of `r2`, not the block of `y`.
+fn main() -> i32 {
+  let mut x = 1i64;
+  let mut y = 2i64;
+  let mut r = &x;
+  if true {
+    let mut r2 = &y;
+    r = r2;
+  }
+  println!("{}", *r);
+  return 0;
+}

@@ -1,0 +1,83 @@
+//===- transfer_between_devices_of_a_topology.vx ----------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A copy from Gpu[0] to Gpu[1], from Gpu[0] to Gpu[i], or from unnamed GPU_HBM
+// to Gpu[1] moves through CPU_DRAM without a W1022 warning and ignores a
+// self-edge on GPU_HBM. A copy from Gpu[0] to Gpu[0] warns with W1022 and has
+// no derived cost. Every route with a known device names its source or target
+// device.
+//
+// RUN: vxc %s --action emit-mlir -o /dev/null 2>&1 | FileCheck %s --check-prefix=WARN --implicit-check-not=Warning
+// RUN: vxc %s --action emit-mlir -o /dev/null --diagnostics-json 2>/dev/null | FileCheck %s --check-prefix=JSON
+//
+// JSON: "routes": [
+// JSON-NEXT: {"path": ["CPU_DRAM", "GPU_HBM"], "target_device": "Gpu[0]", "edges": [{"from": "CPU_DRAM", "to": "GPU_HBM", "cost": null}], "total_cost": 1, "bytes": 1024, "derived_cost": 102400,
+// JSON-NEXT: {"path": ["GPU_HBM", "CPU_DRAM"], "source_device": "Gpu[0]", "edges": [{"from": "GPU_HBM", "to": "CPU_DRAM", "cost": null}], "total_cost": 1, "bytes": 1024, "derived_cost": 102400,
+// JSON-NEXT: {"path": ["CPU_DRAM", "GPU_HBM"], "target_device": "Gpu[1]", "edges": [{"from": "CPU_DRAM", "to": "GPU_HBM", "cost": null}], "total_cost": 1, "bytes": 1024, "derived_cost": 102400,
+// JSON-NEXT: {"path": ["GPU_HBM", "CPU_DRAM"], "source_device": "Gpu[1]", "edges": [{"from": "GPU_HBM", "to": "CPU_DRAM", "cost": null}], "total_cost": 1, "bytes": 1024, "derived_cost": 102400,
+// JSON-NEXT: {"path": ["CPU_DRAM", "GPU_HBM"], "target_device": "Gpu[0]", "edges": [{"from": "CPU_DRAM", "to": "GPU_HBM", "cost": null}], "total_cost": 1, "bytes": 1024, "derived_cost": 102400,
+// JSON-NEXT: {"path": ["GPU_HBM"], "source_device": "Gpu[0]", "target_device": "Gpu[0]", "edges": [], "total_cost": 0, "bytes": 1024, "derived_cost": null,
+// JSON-NEXT: {"path": ["GPU_HBM", "CPU_DRAM"], "source_device": "Gpu[0]", "edges": [{"from": "GPU_HBM", "to": "CPU_DRAM", "cost": null}], "total_cost": 1, "bytes": 1024, "derived_cost": 102400,
+// JSON-NEXT: {"path": ["CPU_DRAM", "GPU_HBM"], "target_device": "Gpu[0]", "edges": [{"from": "CPU_DRAM", "to": "GPU_HBM", "cost": null}], "total_cost": 1, "bytes": 1024, "derived_cost": 102400,
+// JSON-NEXT: {"path": ["GPU_HBM", "CPU_DRAM"], "source_device": "Gpu[0]", "edges": [{"from": "GPU_HBM", "to": "CPU_DRAM", "cost": null}], "total_cost": 1, "bytes": 1024, "derived_cost": 102400,
+// JSON-NEXT: {"path": ["CPU_DRAM", "GPU_HBM"], "edges": [{"from": "CPU_DRAM", "to": "GPU_HBM", "cost": null}], "total_cost": 1, "bytes": 1024, "derived_cost": 102400,
+// JSON-NEXT: {"path": ["GPU_HBM", "CPU_DRAM"], "edges": [{"from": "GPU_HBM", "to": "CPU_DRAM", "cost": null}], "total_cost": 1, "bytes": 1024, "derived_cost": 102400,
+// JSON-NEXT: {"path": ["CPU_DRAM", "GPU_HBM"], "edges": [{"from": "CPU_DRAM", "to": "GPU_HBM", "cost": null}], "total_cost": 1, "bytes": 1024, "derived_cost": 102400,
+// JSON-NEXT: {"path": ["GPU_HBM", "CPU_DRAM"], "edges": [{"from": "GPU_HBM", "to": "CPU_DRAM", "cost": null}], "total_cost": 1, "bytes": 1024, "derived_cost": 102400,
+// JSON-NEXT: {"path": ["CPU_DRAM", "GPU_HBM"], "target_device": "Gpu[1]", "edges": [{"from": "CPU_DRAM", "to": "GPU_HBM", "cost": null}], "total_cost": 1, "bytes": 1024, "derived_cost": 102400,
+// JSON-NEXT: {"path": ["GPU_HBM", "CPU_DRAM"], "source_device": "Gpu[1]", "edges": [{"from": "GPU_HBM", "to": "CPU_DRAM", "cost": null}], "total_cost": 1, "bytes": 1024, "derived_cost": 102400,
+// JSON: "resident_sets": [
+// JSON: {"space": "GPU_HBM", "device": "Gpu[0]", "total_bytes": 1024, "capacity_bytes": 4096, "utilization": 0.25, "tiles": 1,
+// JSON: {"space": "GPU_HBM", "device": "Gpu[1]", "total_bytes": 1024, "capacity_bytes": 4096, "utilization": 0.25, "tiles": 1,
+
+Memory CPU_DRAM {}
+Memory GPU_HBM {
+  within: Memory::CPU_DRAM, capacity: 4 KiB, bandwidth: 100 GB/s, managed: explicit, scope: device
+}
+Topology Gpu {
+  count: 2,
+  memory: Memory::GPU_HBM,
+  visible: [Memory::GPU_HBM],
+  transfer Memory::CPU_DRAM -> Memory::GPU_HBM : 10 GB/s,
+  transfer Memory::GPU_HBM -> Memory::CPU_DRAM : 10 GB/s,
+  transfer Memory::GPU_HBM -> Memory::GPU_HBM : 450 GB/s
+}
+
+fn move_across_devices() -> f32 {
+  let a = transfer(Tensor<f32, [256]>::fill(1.0), Topology::Gpu[0]);
+  let b = transfer(a, Topology::Gpu[1]);
+  let c = transfer(b, Memory::CPU_DRAM);
+  return c[0];
+}
+
+fn copy_on_same_device() -> f32 {
+  let a = transfer(Tensor<f32, [256]>::fill(2.0), Topology::Gpu[0]);
+  // WARN: Warning[W1022] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: the value is already in GPU_HBM of Gpu[0]; this transfer only makes a copy
+  let b = transfer(a, Topology::Gpu[0]);
+  let c = transfer(b, Memory::CPU_DRAM);
+  return c[0];
+}
+
+fn move_to_runtime_device(i: i32) -> f32 {
+  let a = transfer(Tensor<f32, [256]>::fill(3.0), Topology::Gpu[0]);
+  let b = transfer(a, Topology::Gpu[i]);
+  let c = transfer(b, Memory::CPU_DRAM);
+  return c[0];
+}
+
+fn move_from_unnamed_device() -> f32 {
+  let a = transfer(Tensor<f32, [256]>::fill(4.0), Memory::GPU_HBM);
+  let b = transfer(a, Topology::Gpu[1]);
+  let c = transfer(b, Memory::CPU_DRAM);
+  return c[0];
+}
+
+fn main() -> i32 {
+  let i = 1;
+  print(move_across_devices() + copy_on_same_device() + move_to_runtime_device(i) + move_from_unnamed_device());
+  return 0;
+}

@@ -1,0 +1,17 @@
+// `r6` gets a reference to `x7`, a variable of an inner block. The program does not use `r6`
+// after that block ends. The fuzzer found it (seed 1, program 177).
+//
+// RUST: accepts
+// VX: E3004, E4005
+// DIFFERS: Vx is stricter on purpose, and bug #5192 adds E3004: Vx refuses the assignment by a rule about blocks, and it also reports
+//   the type error E3004. Rust only refuses a use of `r6` after the block.
+fn main() -> i32 {
+  let mut x1 = 2i64;
+  let mut x2 = 1i64;
+  let mut r6 = &x1;
+  if x2 + x1 > 0i64 {
+    let mut x7 = 0i64;
+    r6 = &x7;
+  }
+  return 0;
+}

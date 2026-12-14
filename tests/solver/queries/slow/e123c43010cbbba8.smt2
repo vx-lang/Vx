@@ -1,5 +1,5 @@
 (set-info :status sat)
-(set-option :rlimit 3092)
+(set-option :rlimit 1098)
 (set-logic QF_NIA)
 (declare-const |$call_0| Int)
 (declare-const |$call_1| Int)

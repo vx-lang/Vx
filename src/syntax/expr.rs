@@ -165,9 +165,8 @@ pub struct NumberExpr {
     pub value: Symbol,
     pub ty: Option<ElementType>,
     pub span: Span,
-    /// How and where the program wrote the number, for an error message. `None` for a literal
-    /// the compiler made. Left out of `==`: a parsed `0xA` and a synthesised `10` are the same
-    /// dimension.
+    /// How and where the program wrote the number. `None` for a literal the compiler made.
+    /// Left out of `==`: a parsed `0xA` and a synthesised `10` are the same dimension.
     pub written: Option<WrittenNumber>,
 }
 
@@ -178,6 +177,9 @@ pub struct WrittenNumber {
     pub text: Symbol,
     /// Where the literal is.
     pub span: Span,
+    /// Whether the literal has a type suffix, as `5u64` has. The suffix fixes the type, so an
+    /// argument does not take the type of its parameter.
+    pub has_suffix: bool,
 }
 
 impl PartialEq for NumberExpr {
@@ -194,6 +196,11 @@ impl NumberExpr {
             ty,
             span,
         }
+    }
+
+    /// Whether the program wrote a type suffix on this literal, as in `5u64`.
+    pub fn has_suffix(&self) -> bool {
+        self.written.as_ref().is_some_and(|w| w.has_suffix)
     }
 }
 
@@ -383,6 +390,32 @@ pub struct AsCastExpr {
     pub span: Span,
 }
 
+/// The expression that the binary operator `op` reads for its operand `e`, and whether it is
+/// the tensor `h` of `h as f32`, when `h` holds `f16` or `bf16` values and has rank 1 or more.
+/// The operator converts each element of `h` in its loop, so the cast makes no copy of `h`. A
+/// matmul reads its operands as they are.
+pub fn binary_operand<'e>(e: &'e Expr, op: &BinaryOp) -> (&'e Expr, bool) {
+    match widened_half_tensor(e) {
+        Some(h) if *op != BinaryOp::MatMul => (h, true),
+        _ => (e, false),
+    }
+}
+
+fn widened_half_tensor(e: &Expr) -> Option<&Expr> {
+    let Expr::AsCast(c) = e else {
+        return None;
+    };
+    let source = match c.source_ty.as_ref()? {
+        Type::Borrow { inner, .. } => &**inner,
+        other => other,
+    };
+    let half = matches!(
+        source,
+        Type::Tensor(ElementType::F16 | ElementType::BF16, dims, _) if !dims.is_empty()
+    );
+    (half && c.target_ty == Type::Scalar(ElementType::F32)).then_some(&*c.expr)
+}
+
 #[derive(Debug, PartialEq, Clone)]
 pub struct IndirectCallExpr {
     pub callee: Box<Expr>,
@@ -524,9 +557,9 @@ pub struct BinaryOpExpr {
     pub op: BinaryOp,
     pub rhs: Box<Expr>,
     pub span: Span,
-    /// The operands' element type, filled in by the checker. An MLIR integer carries no
-    /// sign, so `/`, `%` and `>>` cannot be lowered without it. `None` until the checker
-    /// has run, and for an operand that is not a number.
+    /// The operands' element type, filled in by the checker: for two vectors, their lane
+    /// type. An MLIR integer carries no sign, so `/`, `%` and `>>` cannot be lowered without
+    /// it. `None` until the checker has run, and for an operand that is not a number.
     pub operand_ty: Option<ElementType>,
 }
 impl BinaryOpExpr {
@@ -1039,24 +1072,9 @@ pub fn is_abort_or_panic(c: &FunctionCallExpr) -> bool {
     }
 }
 
-/// What a checked `panic(msg, file, line)` prints, as the arguments of an `eprintln!`:
-/// `panic: <msg>`, and `  at <file>:<line>` on the next line.
-pub fn panic_message(c: &FunctionCallExpr) -> Vec<Expr> {
-    assert_eq!(
-        c.args.len(),
-        3,
-        "the checker gives each panic its file and line"
-    );
-    let text = |s: &str| Expr::StringLiteral(StringLiteralExpr::new(s.to_string(), c.span));
-    vec![
-        text("panic: "),
-        c.args[0].clone(),
-        text("\n  at "),
-        c.args[1].clone(),
-        text(":"),
-        c.args[2].clone(),
-    ]
-}
+/// The runtime function that a `panic` in CPU code calls. The name starts with `$`. A name in the
+/// program and a mangled name (such as `vx$panic_at` for a method) start with a letter or `_`.
+pub const PANIC_AT: &str = "$vx_panic_at";
 
 /// The callee of the statement the checker puts before the drops of an exit from a `tasks`
 /// block. No program can name it. It waits for the tasks of the innermost `tasks` block.
@@ -1602,6 +1620,21 @@ fn substitute_mlir_returns(ty: &Type, mapping: &std::collections::HashMap<Symbol
             *is_mut,
         ),
         _ => ty.substitute(mapping),
+    }
+}
+
+/// The checker records the vector type on a built-in `splat`. Calls it adds for vector
+/// arithmetic always use the built-in, even when the program defines its own `splat`.
+pub fn builtin_splat_call(
+    fc: &FunctionCallExpr,
+    user_defined: bool,
+) -> Option<(&ElementType, usize, &Expr)> {
+    if fc.name.as_ref() != "splat" || (user_defined && !fc.by_the_compiler) {
+        return None;
+    }
+    match (fc.type_args.as_deref()?, fc.args.as_slice()) {
+        ([Type::Simd(elem, lanes)], [arg]) => Some((elem, *lanes, arg)),
+        _ => None,
     }
 }
 

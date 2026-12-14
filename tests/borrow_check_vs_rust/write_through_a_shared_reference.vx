@@ -1,0 +1,13 @@
+// A function writes through a `&` parameter.
+//
+// RUST: E0594
+// VX: E4006
+fn set(r : &i64) -> void {
+  *r = 2i64;
+}
+
+fn main() -> i32 {
+  let x = 1i64;
+  set(&x);
+  return 0;
+}
