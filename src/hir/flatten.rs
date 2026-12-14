@@ -2126,11 +2126,9 @@ impl<'r> Lowerer<'r> {
                         what: "a tensor allocation the flat path does not model",
                     });
                 }
-                // `splat(x)`: the checker wrote its vector type as the type argument of the call.
-                if let (true, Some([Type::Simd(elem, lanes)]), [arg]) = (
-                    fc.name.as_ref() == "splat" && !self.registry.fn_sigs.contains_key("splat"),
-                    fc.type_args.as_deref(),
-                    fc.args.as_slice(),
+                if let Some((elem, lanes, arg)) = crate::syntax::expr::builtin_splat_call(
+                    fc,
+                    self.registry.fn_sigs.contains_key("splat"),
                 ) {
                     let x = self.lower_expr(arg)?;
                     if !matches!(x.ty, LoweredTy::Scalar(_)) {
@@ -2144,9 +2142,9 @@ impl<'r> Lowerer<'r> {
                         Register(0),
                         LoweredTy::Vector {
                             elem: elem.clone(),
-                            lanes: *lanes,
+                            lanes,
                         },
-                        *lanes as u64,
+                        lanes as u64,
                     ));
                 }
                 // The `raw::` primitives of a user transfer lowering. The checker allows them
@@ -2749,20 +2747,20 @@ impl<'r> Lowerer<'r> {
                 }
             }
             Expr::BinaryOp(b) => {
-                // Mirror `lower_expr`: the result is the tensor side if either operand is a tensor,
-                // else the left operand's type. A match arm's `r * 3` reads a binding whose type
-                // may not be known here, so the checker's operand type gives the answer there.
-                let Some(l) = self.infer_expr_ty_in(&b.lhs, locals) else {
-                    return b.operand_ty.clone().map(LoweredTy::Scalar);
-                };
-                if matches!(l, LoweredTy::Tensor { .. }) {
-                    return Some(l);
+                // For a vector, `operand_ty` gives only the type of one lane.
+                let l = self.infer_expr_ty_in(&b.lhs, locals);
+                if matches!(l, Some(LoweredTy::Tensor { .. } | LoweredTy::Vector { .. })) {
+                    return l;
                 }
-                let r = self.infer_expr_ty_in(&b.rhs, locals)?;
-                if matches!(r, LoweredTy::Tensor { .. }) {
-                    return Some(r);
+                let r = self.infer_expr_ty_in(&b.rhs, locals);
+                if matches!(r, Some(LoweredTy::Tensor { .. } | LoweredTy::Vector { .. })) {
+                    return r;
                 }
-                Some(l)
+                match (l, r) {
+                    (Some(l), Some(_)) => Some(l),
+                    (None, _) => b.operand_ty.clone().map(LoweredTy::Scalar),
+                    (Some(_), None) => None,
+                }
             }
             Expr::UnaryOp(u) => self.infer_expr_ty_in(&u.expr, locals),
             // A comparison of two vectors or two tensors gives a `bool` for each element.
@@ -2791,13 +2789,19 @@ impl<'r> Lowerer<'r> {
                     _ => LoweredTy::Scalar(elem),
                 })
             }
-            Expr::FunctionCall(fc) => match crate::syntax::task_join_handle(e) {
-                Some(h) => self.infer_expr_ty_in(h, locals),
-                None => {
-                    let ret_ty = self.registry.fn_sigs.get(&fc.name)?.ret_ty.clone();
-                    self.lower_ty_synth(&ret_ty)
+            Expr::FunctionCall(fc) => {
+                if let Some(h) = crate::syntax::task_join_handle(e) {
+                    return self.infer_expr_ty_in(h, locals);
                 }
-            },
+                if let Some((elem, lanes, _)) = crate::syntax::expr::builtin_splat_call(
+                    fc,
+                    self.registry.fn_sigs.contains_key("splat"),
+                ) {
+                    return self.lower_ty_synth(&Type::Simd(elem.clone(), lanes));
+                }
+                let ret_ty = self.registry.fn_sigs.get(&fc.name)?.ret_ty.clone();
+                self.lower_ty_synth(&ret_ty)
+            }
             Expr::Match(m) => {
                 let subj_ast = self.infer_ast_type_in(&m.expr, locals);
                 let subj_lty = self.infer_expr_ty_in(&m.expr, locals);

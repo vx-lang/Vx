@@ -3640,16 +3640,15 @@ impl<'c> MeliorGenerator<'c> {
                 }
             }
             Expr::BinaryOp(b) => {
-                let Some(l) = self.infer_ast_type_in(&b.lhs, locals) else {
-                    return b.operand_ty.clone().map(syntax::Type::Scalar);
-                };
-                if matches!(l, syntax::Type::Tensor(..)) {
-                    return Some(l);
+                let l = self.infer_ast_type_in(&b.lhs, locals);
+                if matches!(l, Some(syntax::Type::Tensor(..) | syntax::Type::Simd(..))) {
+                    return l;
                 }
-                if let Some(r @ syntax::Type::Tensor(..)) = self.infer_ast_type_in(&b.rhs, locals) {
-                    return Some(r);
+                let r = self.infer_ast_type_in(&b.rhs, locals);
+                if matches!(r, Some(syntax::Type::Tensor(..) | syntax::Type::Simd(..))) {
+                    return r;
                 }
-                Some(l)
+                l.or_else(|| b.operand_ty.clone().map(syntax::Type::Scalar))
             }
             Expr::UnaryOp(u) => self.infer_ast_type_in(&u.expr, locals),
             Expr::RelationalOp(_) | Expr::LogicalOp(_) => {
@@ -3821,6 +3820,14 @@ impl<'c> MeliorGenerator<'c> {
                             return Some(syntax::Type::Tensor(el_ty, dims, None));
                         }
                     }
+                }
+                if let Some((elem, lanes, _)) = crate::syntax::expr::builtin_splat_call(
+                    fc,
+                    self.functions.contains_key("splat")
+                        || self.syntax_functions.contains_key("splat")
+                        || self.extern_types.contains_key("splat"),
+                ) {
+                    return Some(syntax::Type::Simd(elem.clone(), lanes));
                 }
                 self.syntax_functions
                     .get(&fc.name)
@@ -4200,6 +4207,62 @@ mod tests {
         context.append_dialect_registry(&registry);
         context.load_all_available_dialects();
         context
+    }
+
+    #[test]
+    fn only_a_call_written_by_the_program_can_use_an_extern_named_splat() {
+        use crate::syntax::{ElementType::U32, Expr, FunctionCallExpr, NumberExpr, Span, Type};
+
+        let context = context();
+        let mut gen = MeliorGenerator::new(&context, String::new());
+        let vector = Type::Simd(U32, 4);
+        let scalar = Type::Scalar(U32);
+        let arg = Expr::Number(NumberExpr::new("5".into(), Some(U32), Span::default()));
+        let mut call = FunctionCallExpr::new(
+            "splat".into(),
+            Some(vec![vector.clone()]),
+            vec![arg],
+            Span::default(),
+        );
+        assert_eq!(
+            gen.infer_ast_type(&Expr::FunctionCall(call.clone())),
+            Some(vector.clone())
+        );
+        gen.extern_types.insert(
+            "splat".into(),
+            Type::Function(vec![scalar.clone()], Box::new(scalar.clone()), false),
+        );
+        assert_eq!(
+            gen.infer_ast_type(&Expr::FunctionCall(call.clone())),
+            Some(scalar)
+        );
+        call.by_the_compiler = true;
+        assert_eq!(gen.infer_ast_type(&Expr::FunctionCall(call)), Some(vector));
+    }
+
+    #[rstest::rstest]
+    #[case("scalar", "vector")]
+    #[case("vector", "unknown")]
+    #[case("unknown", "vector")]
+    fn a_vector_on_either_side_of_a_product_gives_its_type(#[case] lhs: &str, #[case] rhs: &str) {
+        use crate::syntax::{
+            BinaryOp, BinaryOpExpr, ElementType::U32, Expr, IdentifierExpr, Span, Type,
+        };
+
+        let context = context();
+        let mut gen = MeliorGenerator::new(&context, String::new());
+        let vector = Type::Simd(U32, 4);
+        gen.ast_env.insert("vector".into(), vector.clone());
+        gen.ast_env.insert("scalar".into(), Type::Scalar(U32));
+        let id = |name: &str| {
+            Box::new(Expr::Identifier(IdentifierExpr::new(
+                name.into(),
+                Span::default(),
+            )))
+        };
+        let mut product = BinaryOpExpr::new(id(lhs), BinaryOp::Mul, id(rhs), Span::default());
+        product.operand_ty = Some(U32);
+        assert_eq!(gen.infer_ast_type(&Expr::BinaryOp(product)), Some(vector));
     }
 
     /// Each scalar type that the generator builds is the type that MLIR reads from its spelling.
