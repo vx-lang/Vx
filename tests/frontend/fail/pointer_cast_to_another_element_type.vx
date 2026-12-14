@@ -37,12 +37,12 @@ requires valid(raw, 16i64)
 fn main() -> i32 {
   let mut x : i32 = 1;
   let q : *mut i32 = &mut x;
-  // CHECK: Error[E3011] at {{.*}}.vx:[[@LINE+1]]:13: Unsupported cast: cannot cast from `*mut i32` to `*mut R`. A pointer cast can change the element type only to `i8` or `void`, or from `i8`
+  // CHECK: Error[E3011] at {{.*}}.vx:[[@LINE+1]]:13: Unsupported cast: cannot cast from `*mut i32` to `*mut R`. A pointer cast can change the element type only to `i8` or `void`, from `i8`, or to an integer of the same width
   let p = q as *mut R;
   let r : &mut R = unsafe { &mut p[0u64] };
   r.n = 8u64;
   let c : *const i32 = q as *const i32;
-  // CHECK: Error[E3011] at {{.*}}.vx:[[@LINE+1]]:30: Unsupported cast: cannot cast from `*const i32` to `*const i64`. A pointer cast can change the element type only to `i8` or `void`, or from `i8`
+  // CHECK: Error[E3011] at {{.*}}.vx:[[@LINE+1]]:30: Unsupported cast: cannot cast from `*const i32` to `*const i64`. A pointer cast can change the element type only to `i8` or `void`, from `i8`, or to an integer of the same width
   let _wide : *const i64 = c as *const i64;
   let numbers = Tensor<f32, [4]>::fill(1.0);
   let on_gpu = transfer(Tensor<f32, [4]>::fill(2.0), Memory::GPU_HBM);

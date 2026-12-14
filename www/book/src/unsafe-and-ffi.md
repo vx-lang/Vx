@@ -53,8 +53,9 @@ A cast can also change the element type to or from `i8` in the same memory, as a
 with a declared type can. So `raw as *mut R` turns the `*mut i8` from `malloc` into a `*mut R`,
 and `s as *const u8` gives the bytes of a string literal to a function that takes `*const u8`.
 The cast itself is safe. A read or a write through the new pointer needs `unsafe`, as for any
-raw pointer. A cast between two other element types, such as `*const i32` to `*const i64`, is
-error E3011.
+raw pointer. A cast between two integers of the same width, such as `*const i32` to
+`*const u32`, reads the same bytes with the other sign. A cast between two other element types,
+such as `*const i32` to `*const i64`, is error E3011.
 
 ## unsafe functions
 

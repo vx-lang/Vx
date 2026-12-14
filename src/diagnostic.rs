@@ -246,7 +246,8 @@ pub enum DiagnosticCode {
     /// An `as` cast between two types that it does not convert, such as from an integer or a
     /// float to `bool`. Rust refuses the same casts. A comparison such as `x != 0` says which
     /// values count as true. A raw pointer cast can change the element type to or from `i8`,
-    /// as an assignment can, or to `void`. It cannot change the memory that a pointer points into.
+    /// as an assignment can, to `void`, or to an integer of the same width, such as `u8` to `i8`.
+    /// It cannot change the memory that a pointer points into.
     E3011,
     /// Type mismatch in struct field initialization
     E3012,
