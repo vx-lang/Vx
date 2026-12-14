@@ -250,6 +250,30 @@ It prints:
 5 6
 ```
 
+### Reading only a function's declaration
+
+When you read only a function's declaration, without its body, you can use one rule. If the
+declaration has no borrow clause, assume that the returned reference can point into any argument
+taken by reference, or into anything an argument points to. A caller cannot tell which one, so all
+of them stay borrowed while the reference is in use. For `longer`, this rule gives the same answer
+as Rust's `'a` on all three references.
+
+| Declaration | Call | Stays borrowed while `r` is in use |
+| --- | --- | --- |
+| `fn longer(a : &Vec<i64>, b : &Vec<i64>) -> &Vec<i64>` | `let r = longer(&x, &y);` | `x` and `y` |
+| `fn get(v : &Vec<i64>, i : i32) -> &i64` | `let r = get(&x, n);` | Only `x`. The call copies `n`. |
+| `fn find(v : &Vec<i64>, key : &i64) -> &i64 ensures !reaches(return, *key)` | `let r = find(&x, &k);` | Only `x`. The clause rules out `key`, so `k` stays free. |
+
+The compiler reads the body, so it can find fewer borrows than the rule assumes, as it did for
+`pick` and `data`. It never finds more. So code that follows the rule never gets a borrow error
+from what the returned reference borrows.
+
+If a caller instead relies on fewer borrows than the rule assumes, that caller depends on the
+body. The caller of `pick` does this when it assigns to `k`. A later edit to the body can break
+such a caller, as [Safety, stability and limits](#safety-stability-and-limits) explains. To make
+a fact about fewer borrows part of the declaration, write it as a
+[borrow clause](#borrow-clauses).
+
 ## Storing references through parameters
 
 A function need not return a reference to extend a borrow. It can also stash a reference parameter
@@ -357,7 +381,9 @@ find: ensures !reaches(return, *key)
 ```
 
 Paste that line into `find`'s signature so callers can rely on it. Because the compiler checks
-bodies in parallel, callers read only signatures and pre-pass summaries.
+bodies in parallel, callers read only signatures and pre-pass summaries. The printer does not show
+which of its clauses callers already get. On `pick`, it prints the same clause, though callers of
+`pick` already get that fact from the pre-pass.
 
 Vx has three borrow clauses. In the table below, the memory *under* `*p` means `*p` itself plus any
 memory behind its `&mut` or raw pointer fields (such as a `Vec`'s heap buffer). Memory behind a
