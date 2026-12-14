@@ -2215,7 +2215,10 @@ impl<'a> TypeChecker<'a> {
                 let region = place.as_ref().map_or(self.scopes.len(), |(name, _)| {
                     (self.scope_depth_of(name) + 1).min(self.scopes.len())
                 });
-                if let Some((name, path)) = place {
+                if let Some((name, mut path)) = place {
+                    if self.reaches_broadcast(&name) {
+                        crate::hir::places::collapse_indices(&mut path);
+                    }
                     if *is_mut {
                         self.check_two_mut_element_borrows(&name, &path, span);
                     }

@@ -34,11 +34,26 @@ fn reshape_one_range() -> f32 {
   return q[1][1] + q[2][0];
 }
 
+// Two rows of a reference to a reshaped row do not repeat and remain disjoint.
+fn disjoint_rows_through_reshaped_reference() -> f32 {
+  let mut q = Tensor<f32, [4, 2]>::new();
+  let mut s = q.reshape([2, 2, 2]);
+  let mut row = s[0];
+  let r = &mut row;
+  let mut a = r[0];
+  let mut b = r[1];
+  a[0] = 1.0;
+  b[0] = 2.0;
+  return a[0] + b[0];
+}
+
 fn main() -> i32 {
-  return (write_outside_the_range() + read_outside_the_range() + reshape_one_range()) as i32;
+  return (write_outside_the_range() + read_outside_the_range() + reshape_one_range()
+    + disjoint_rows_through_reshaped_reference()) as i32;
 }
 
 // CHECK-LABEL: func.func @main() -> i32
 // CHECK: call @write_outside_the_range
 // CHECK: call @read_outside_the_range
 // CHECK: call @reshape_one_range
+// CHECK: call @disjoint_rows_through_reshaped_reference

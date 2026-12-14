@@ -213,15 +213,13 @@ impl<'a> TypeChecker<'a> {
             let repeats = borrowed
                 .iter()
                 .any(|(o, _)| self.borrow.views.get(o.as_str()).is_some_and(|v| v.repeats));
-            let hides_indices = repeats || borrowed.iter().any(|(_, p)| places::ends_with_whole(p));
             let behind = borrowed
                 .into_iter()
                 .map(|(o, p)| (o, places::join_through_reference(&p, &path)))
                 .collect();
             let mut owner_path = path;
-            if hides_indices {
-                owner_path.clear();
-                places::push_reindex(&mut owner_path, Reindex::Unknown);
+            if repeats {
+                places::collapse_indices(&mut owner_path);
             }
             return View {
                 owners: vec![(root, owner_path)],
@@ -236,11 +234,16 @@ impl<'a> TypeChecker<'a> {
             // whose value is this view.
             None => Some(RefProvenance::Local(self.current_scope_depth() + 1)),
         };
+        let repeats = self.reaches_broadcast(&root);
+        let mut owner_path = path;
+        if repeats {
+            places::collapse_indices(&mut owner_path);
+        }
         View {
-            owners: vec![(root, path)],
+            owners: vec![(root, owner_path)],
             behind: Vec::new(),
             provenance,
-            repeats: false,
+            repeats,
         }
     }
 
@@ -497,6 +500,17 @@ impl<'a> TypeChecker<'a> {
                 Some(crate::diagnostic::SourceSpan::from_ast_span(&arg.span())),
             );
         }
+    }
+
+    /// Does `name` hold a broadcast view or borrow one? A broadcast repeats elements, so
+    /// different indices on `name` can reach the same memory.
+    pub(crate) fn reaches_broadcast(&self, name: &str) -> bool {
+        self.borrow.views.get(name).is_some_and(|v| v.repeats)
+            || self
+                .borrow
+                .borrowed_by(name)
+                .iter()
+                .any(|(o, _)| self.borrow.views.get(o.as_str()).is_some_and(|v| v.repeats))
     }
 
     /// Whether `expr` is a broadcast, or a view made from one, such as a row of it. A broadcast

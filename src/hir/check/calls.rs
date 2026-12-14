@@ -742,7 +742,11 @@ impl<'a> TypeChecker<'a> {
                 // reaches `x`: the call's other arguments must not borrow `x` either. It
                 // reaches `x` mutably only if it is mutable and borrows `x` mutably: `&mut s`,
                 // where `s` holds `&x`, cannot change `x`.
-                let mut places = vec![(base.clone(), path.clone(), *is_mut)];
+                let mut direct_path = path.clone();
+                if self.reaches_broadcast(base) {
+                    crate::hir::places::collapse_indices(&mut direct_path);
+                }
+                let mut places = vec![(base.clone(), direct_path, *is_mut)];
                 for (borrowed, records) in snapshots {
                     for record in records.iter().flatten() {
                         if record.borrower_name.as_deref() == Some(base.as_str()) {

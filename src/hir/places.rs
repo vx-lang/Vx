@@ -176,19 +176,25 @@ pub fn join_paths<T: AsRef<str> + From<String> + Clone>(outer: &[T], inner: &[T]
 
 /// Resolve a path reached through a reference variable whose own borrow path is `outer`.
 /// A reborrow or function return can point inside `outer` without recording the inner offset,
-/// so an index through the reference must not narrow a range or translate a reshape.
+/// so an index through the reference must not narrow a range or translate a reshape, and a
+/// range through the reference stays within `outer`.
 pub fn join_through_reference<T: AsRef<str> + From<String> + Clone>(
     outer: &[T],
     inner: &[T],
 ) -> Vec<T> {
-    let coarse = outer
-        .last()
-        .is_some_and(|last| match Step::parse(last.as_ref()) {
-            Step::Range(_) | Step::Reshape { .. } => true,
-            Step::Index(Rows::Known { start, end }) => end - start > 1,
-            _ => false,
-        });
-    if coarse {
+    let is_interval = |step: Step<'_>| match step {
+        Step::Range(_) => true,
+        Step::Index(Rows::Known { start, end }) => end - start > 1,
+        _ => false,
+    };
+    let outer_coarse = outer.last().is_some_and(|last| {
+        let step = Step::parse(last.as_ref());
+        is_interval(step) || matches!(step, Step::Reshape { .. })
+    });
+    let inner_has_interval = inner
+        .iter()
+        .any(|elem| is_interval(Step::parse(elem.as_ref())));
+    if outer_coarse || inner_has_interval {
         let mut path = outer.to_vec();
         push(&mut path, Step::Whole);
         return path;
@@ -196,10 +202,16 @@ pub fn join_through_reference<T: AsRef<str> + From<String> + Clone>(
     join_paths(outer, inner)
 }
 
-/// Does `path` end with a marker that stops further indexing from telling places apart?
-pub fn ends_with_whole<T: AsRef<str>>(path: &[T]) -> bool {
-    path.last()
-        .is_some_and(|last| matches!(Step::parse(last.as_ref()), Step::Whole))
+/// Replace the first index or range in `path` and everything after it with `[~]`.
+/// Keeps leading field names intact while stopping indices on a broadcast from appearing disjoint.
+pub fn collapse_indices<T: AsRef<str> + From<String>>(path: &mut Vec<T>) {
+    if let Some(pos) = path
+        .iter()
+        .position(|elem| !matches!(Step::parse(elem.as_ref()), Step::Field(_)))
+    {
+        path.truncate(pos);
+        push(path, Step::Whole);
+    }
 }
 
 fn push<T: AsRef<str> + From<String>>(path: &mut Vec<T>, step: Step<'_>) {
@@ -458,12 +470,18 @@ mod tests {
 
         let mut range = path(&["[0..2]"]);
         push_reindex(&mut range, Reindex::Unknown);
-        assert!(ends_with_whole(&range));
-        assert!(!ends_with_whole(&path(&["[0..2]"])));
         assert_eq!(display_place("q", &range), "q[0..2]");
         let row = join_paths(&range, &path(&["[0]"]));
         assert!(!paths_may_alias(&row, &path(&["[2]"])));
         assert_eq!(display_place("s", &["t", "[1]", "_0"]), "s.t[1].0");
+
+        let mut field_range = path(&["r", "[0..2]", "[1]"]);
+        collapse_indices(&mut field_range);
+        assert_eq!(field_range, ["r", "[~]"]);
+        assert!(!paths_may_alias(&field_range, &path(&["other"])));
+        let mut bare_field = path(&["r"]);
+        collapse_indices(&mut bare_field);
+        assert_eq!(bare_field, ["r"]);
     }
 
     #[test]
@@ -494,7 +512,19 @@ mod tests {
 
         assert_eq!(
             join_through_reference(&Vec::<String>::new(), &path(&["[0..2]"])),
-            ["[0..2]"]
+            ["[~]"]
+        );
+        assert_eq!(
+            join_through_reference(&path(&["t"]), &path(&["[0..2]"])),
+            ["t", "[~]"]
+        );
+        assert_eq!(
+            join_through_reference(&path(&["[0]"]), &path(&["[0..2]"])),
+            ["[0]", "[~]"]
+        );
+        assert_eq!(
+            join_through_reference(&Vec::<String>::new(), &path(&["t"])),
+            ["t"]
         );
     }
 
