@@ -174,7 +174,7 @@ ignores a NaN, as the scalar `max` does.
 
 ### 6. One table of operations
 
-Five places choose an MLIR operation for an operator today:
+Five places chose an MLIR operation for an operator:
 
 - the scalar table in `src/codegen/flat.rs`.
 - the vector table in `op_binary` of `src/codegen/flat/emit/arith.rs`.
@@ -183,16 +183,20 @@ Five places choose an MLIR operation for an operator today:
 - the `linalg` region of the legacy generator in `src/codegen/lower/expr.rs`.
 
 The legacy generator chose signed division for unsigned vector lanes because one of these
-places did not get the sign. The proposal is one function that both generators call:
+places did not get the sign. Now all five call one function in `src/codegen/element_op.rs`
+(#4983):
 
 <!-- vx-doctest: skip: Rust code of the compiler -->
 
 ```rust
-fn element_op(op: BinaryOp, elem: &ElementType) -> ElementOp
+fn element_op(op: Operator, kind: NumberKind) -> Option<ElementOp>
+fn comparison(rel: Relation, kind: NumberKind) -> Comparison
 ```
 
-`ElementOp` gives the MLIR operation and the checks of section 3. The same function answers for
-a scalar, a vector lane and a tensor element.
+`NumberKind` is float, signed or unsigned. `ElementOp` gives the `arith` operation and the named
+`linalg` operation. The same function answers for a scalar, a vector lane and a tensor element.
+The operation decides the checks of `/` and `%`: the pass `vx-check-integer-division` checks
+the divisor of each `arith.divsi`, `arith.divui`, `arith.remsi` and `arith.remui`.
 
 ### 7. The rules for a parallel compiler
 
