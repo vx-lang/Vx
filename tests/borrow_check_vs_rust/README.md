@@ -48,6 +48,23 @@ that the map below joins. The `.rs` file starts with `// The Rust twin of name.v
 1. Record what each compiler gives. Do not guess it.
 1. Name the pair for what the program does, such as `move_while_borrowed`.
 
+## Pairs from the tests of rustc
+
+Some pairs come from the borrow tests of rustc 1.95.0, in `tests/ui/borrowck/` and `tests/ui/nll/`
+of rust-lang/rust. The header of such a pair names its test. `rustc_1.95.0_borrow_tests.tsv` lists
+all 808 of those tests, with the codes that each one expects. It puts each test in one group:
+
+| Group | Tests | Meaning |
+| --- | --- | --- |
+| `shared` | 171 | The program uses only what Vx has. |
+| `needs-feature` | 287 | The program needs something that Vx does not have, such as a trait object. |
+| `annotations` | 139 | The test is about lifetime annotations. |
+| `not-borrowck` | 211 | The test checks something other than a borrow error. |
+
+`scripts/tools/borrow_check_vs_rust/sort_rustc_tests.py` wrote the list. It sorts each test by the
+words in it, so a group can be wrong. To compare a later release of Rust, run the script on that
+release and compare the two lists.
+
 To run only this test:
 
 ```text

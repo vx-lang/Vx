@@ -1,0 +1,22 @@
+// The program assigns a whole new struct to a variable while a `&` borrow of one of its fields is
+// still in use.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/borrowck-assign-comp.rs.
+//
+// RUST: E0506
+// VX: E4009
+struct Point {
+  x : i64,
+  y : i64,
+}
+
+fn main() -> i32 {
+  let mut p = Point {
+    x : 3i64, y : 4i64
+  };
+  let q = &p.y;
+  p = Point {
+    x : 5i64, y : 7i64
+  };
+  println!("{} {}", p.x, *q);
+  return 0;
+}

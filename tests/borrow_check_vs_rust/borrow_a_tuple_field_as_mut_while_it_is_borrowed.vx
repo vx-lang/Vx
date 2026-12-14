@@ -1,0 +1,14 @@
+// The program takes a `&mut` borrow of the first field of a tuple while a `&` borrow of the same
+// field is still in use.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/borrow-tuple-fields.rs.
+//
+// RUST: E0502
+// VX: E4003
+fn main() -> i32 {
+  let mut x = (1i64, 2i64);
+  let a = &x.0;
+  let b = &mut x.0;
+  *b = 3i64;
+  println!("{}", *a);
+  return 0;
+}
