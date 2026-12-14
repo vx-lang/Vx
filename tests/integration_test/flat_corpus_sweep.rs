@@ -183,10 +183,12 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "optimizations/pass/functions_generic_over_memory.vx",                // needs --machine
         "optimizations/pass/whole_tensor_assignments_write_into_the_destination.vx", // needs --machine
         "optimizations/pass/a_tensor_from_gpu_memory_is_passed_by_value_and_freed_once.vx", // needs --machine
+        "optimizations/pass/a_gpu_kernel_expands_vector_lookups.vx", // needs --machine
         "optimizations/pass/functions_that_run_where_they_are_called.vx",     // needs --machine
         "optimizations/pass/element_atomics_in_across_loops.vx",              // needs --machine
         "optimizations/pass/float_atomics_in_across_loops.vx",                // needs --machine
         "optimizations/pass/scoped_fences_in_across_loops.vx",                // needs --machine
+        "optimizations/pass/a_gpu_kernel_expands_vector_lookups.vx",          // needs --machine
         "optimizations/pass/reads_only_calls_in_across_loops.vx",             // needs --machine
         "optimizations/pass/lane_own_tensors_borrowed_as_mut_in_across_loops.vx", // needs --machine
         "optimizations/pass/code_after_the_blocks_runs_in_the_last_pass.vx",  // needs --machine
@@ -299,6 +301,10 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "optimizations/pass/apple_gpu_element_atomics_in_metal_shading_language.vx",
         // needs --machine
         "optimizations/pass/apple_gpu_counted_loops_are_for_loops_in_metal_shading_language.vx",
+        // needs --machine
+        "optimizations/pass/apple_gpu_i16_multiplication_in_metal_shading_language.vx",
+        // needs --machine and split-file
+        "optimizations/pass/apple_gpu_usize_multiplication_in_metal_shading_language.vx",
         "optimizations/pass/lane_matmuls_in_metal_shading_language.vx",
         // needs --machine
         "optimizations/pass/lane_matmul_sums_stay_in_simdgroup_matrices.vx",

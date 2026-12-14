@@ -245,7 +245,14 @@ It prints `unsat: 8 cubes`.
 The tasks read the clauses that `add_clause` kept, so call `keep_input_clauses` before the first
 `add_clause`. When a cube has a solution, when each cube has none, or when the task of the whole
 problem has the answer, the other tasks stop. So the solution can depend on the order in which the
-tasks run, but the answer does not. `CubeSolver` writes no proof.
+tasks run, but the answer does not.
+
+After `enable_proof`, an `Unsat` answer of `CubeSolver` has an LRAT proof. Read it with
+`proof_len`, `proof_clause`, `proof_hints` and `write_lrat_step`, as for a `Solver`. The proof of
+each cube becomes a proof of the clause that negates the cube. Then one step for each node of the
+tree joins the clauses of its two children, up to the empty clause at the root. When the task of
+the whole problem has the answer, the proof is the proof of that task.
+`set_whole_problem_task(false)` turns that task off.
 
 ## Reading DIMACS files
 
@@ -270,6 +277,42 @@ not DIMACS at byte 12
 is a complete program that reads a DIMACS file and solves it. The reports in
 [`benchmarks/sat_solver`](https://github.com/vx-lang/Vx/tree/main/benchmarks/sat_solver) compare
 the solver with CaDiCaL and Kissat.
+
+## Clauses on the GPU
+
+A kernel can read the clauses of a `Solver` where they are. `clause_words` gives a pointer to the
+clause store, and `num_clause_words` gives its length. Each clause is `CLAUSE_HEADER` words and
+then its literals. The first word is the number of literals. A literal of variable `v` is
+`2 * (v - 1)`, and its negation is `2 * (v - 1) + 1`. `clause_starts` gives where each clause
+starts. A clause of one literal is not in the store, because the values at level 0 hold it. The
+store stays where it is until the next call that changes the solver.
+
+`count_false_clauses` of `std::algo::sat_gpu` is such a kernel. It counts the clauses that an
+assignment makes false, with one lane for each clause. On a Mac, the CPU and the GPU share one
+memory, so a view of the store reaches the kernel with no copy.
+`tests/optimizations/pass/a_gpu_kernel_counts_the_false_clauses_of_a_sat_solver.vx` is a complete
+program.
+
+### Local search on the GPU
+
+`WalkSolver` of `std::algo::sat_gpu` solves a `Solver` with local search beside the search.
+`WalkSolver::new(walkers, flips)` sets the number of walkers of each walk and the most flips of
+each walker. A walker starts from the phases of the solver. It takes a random false clause, and
+flips one of its variables, as ProbSAT does. A flip that makes fewer clauses false is more likely.
+Each walker runs on a lane of the GPU, so a walk uses no core of the CPU.
+
+`ws.solve(&mut s)` starts the first walk after 1000 conflicts, and the search goes on meanwhile. At
+the next restart point, the walk stops. Each variable then gets its value at the best point of all
+walkers as its phase: the point with the fewest false clauses. The next walk starts from there. The
+gap between two walks grows by 1000 conflicts each time. `ws.walk(&mut s)` runs one walk to its
+end, and sets the phases.
+
+Local search cannot show that a formula has no solution. So a walk changes only the order of the
+search, and the LRAT proof of `Unsat` does not change. The walkers use integers only, so the GPU
+and the CPU copy of the kernels (`VX_METAL=0`) give the same walk.
+`tests/optimizations/pass/local_search_on_the_gpu_gives_a_sat_solver_its_phases.vx` is a complete
+program. The walkers run only with a machine file that has GPU memory, such as
+`fleet/m4-uma.vx`. With no such file, a walk makes no flip.
 
 ## Integers of fixed width
 

@@ -7,7 +7,9 @@
 // When VX_SAT_STEPS holds a number, the search stops after that many steps, with `unknown`.
 // When VX_SAT_CUBES holds a number d above 0, `CubeSolver` of std::algo::sat_cubes splits the
 // formula into at most 2^d cubes and solves them on VX_SAT_TASKS tasks (default: one for each
-// CPU). It writes no proof then, and VX_SAT_STEPS has no effect.
+// CPU). After `unsat`, the proof joins the proofs of the cubes, or it is the proof of the task of
+// the whole problem. VX_SAT_STEPS has no effect then. When VX_SAT_WHOLE is 0, no task solves the
+// whole problem, so the answer comes from the cubes.
 
 import core::convert;
 import core::result;
@@ -121,9 +123,33 @@ fn write_proof(files : &Files, path : &String, s : &Solver) -> bool {
   }
 }
 
+// Writes the proof of `cs` to `path`, as `write_proof` writes the proof of a `Solver`.
+fn write_cube_proof(files : &Files, path : &String, cs : &CubeSolver) -> bool {
+  match File::open(files, path, OpenMode::Write) {
+    Result<File, FileError>::Ok(f) => {
+      let mut file = f;
+      let mut text = Vec<u8>::new();
+      for k in 0..cs.proof_len() {
+        cs.write_lrat_step(k, &mut text);
+        if text.len() > 1000000 {
+          if !write_text(&mut file, &text) {
+            return false;
+          }
+          text.clear();
+        }
+      }
+      return write_text(&mut file, &text);
+    },
+    Result<File, FileError>::Err(_e) => {
+      return false;
+    }
+  }
+}
+
 // Solves the formula at `text` in at most 2^`depth` cubes on `task_count` tasks, prints the result
-// line, and returns the exit code.
-fn run_cubes(text : *const u8, len : i64, depth : i32, task_count : i64) -> i32 {
+// line, and returns the exit code. After `unsat`, it writes the proof to `proof_path` when that
+// name is not empty.
+fn run_cubes(text : *const u8, len : i64, depth : i32, task_count : i64, whole : bool, files : &Files, proof_path : &String) -> i32 {
   let start = Instant::now();
   let mut s = Solver::new();
   s.keep_input_clauses();
@@ -136,6 +162,10 @@ fn run_cubes(text : *const u8, len : i64, depth : i32, task_count : i64) -> i32 
   }
   let read = Instant::now();
   let mut cs = CubeSolver::new();
+  if proof_path.len() > 0 {
+    cs.enable_proof();
+  }
+  cs.set_whole_problem_task(whole);
   let answer = cs.solve(&mut s, depth, task_count);
   let solved = Instant::now();
   let mut code = 0;
@@ -177,6 +207,17 @@ fn run_cubes(text : *const u8, len : i64, depth : i32, task_count : i64) -> i32 
       print!("ok");
     } else {
       print!("wrong");
+      code = 1;
+    }
+  }
+  if code == 20 && proof_path.len() > 0 {
+    let written = write_cube_proof(files, proof_path, &cs);
+    print!(" proof_steps=");
+    print(cs.proof_len());
+    print!(" proof_s=");
+    print(Instant::now().duration_since(&solved).as_secs_f64());
+    if !written {
+      print!(" proof=not_written");
       code = 1;
     }
   }
@@ -223,8 +264,10 @@ fn main(root : Root) -> i32 {
   let depth = env_number(&root, &cubes_name, 0i64);
   let tasks_name = String::from_literal("VX_SAT_TASKS");
   let task_count = env_number(&root, &tasks_name, available_parallelism());
-  if steps < 0i64 || depth < 0i64 || task_count < 1i64 {
-    eprint!("VX_SAT_STEPS, VX_SAT_CUBES and VX_SAT_TASKS must be numbers, and VX_SAT_TASKS above 0\n");
+  let whole_name = String::from_literal("VX_SAT_WHOLE");
+  let whole = env_number(&root, &whole_name, 1i64);
+  if steps < 0i64 || depth < 0i64 || task_count < 1i64 || whole > 1i64 {
+    eprint!("VX_SAT_STEPS, VX_SAT_CUBES and VX_SAT_TASKS must be numbers, VX_SAT_TASKS above 0, and VX_SAT_WHOLE 0 or 1\n");
     return 1;
   }
   let mut code = 1;
@@ -232,7 +275,7 @@ fn main(root : Root) -> i32 {
     Result<String, EnvError>::Ok(path) => {
       match map_file(&root.files, &path) {
         Option<Mapping>::Some(m) => {
-          code = run(&m, &root.files, &proof_path, steps, depth, task_count);
+          code = run(&m, &root.files, &proof_path, steps, depth, task_count, whole == 1i64);
         },
         Option<Mapping>::None() => {
           eprint!("cannot read the file in VX_SAT_CNF\n");
@@ -248,12 +291,13 @@ fn main(root : Root) -> i32 {
 
 // Solves the formula in `m`, prints the result line, and returns the exit code. After `unsat`,
 // it writes the proof to `proof_path` when that name is not empty. A `steps` above 0 limits the
-// search. A `depth` above 0 solves the formula in cubes, on `task_count` tasks.
-fn run(m : &Mapping, files : &Files, proof_path : &String, steps : i64, depth : i64, task_count : i64) -> i32 {
+// search. A `depth` above 0 solves the formula in cubes, on `task_count` tasks, and with a task
+// for the whole problem when `whole` is true.
+fn run(m : &Mapping, files : &Files, proof_path : &String, steps : i64, depth : i64, task_count : i64, whole : bool) -> i32 {
   let text = m.as_ptr();
   let len = m.len();
   if depth > 0i64 {
-    return run_cubes(text, len, depth as i32, task_count);
+    return run_cubes(text, len, depth as i32, task_count, whole, files, proof_path);
   }
   let start = Instant::now();
   let mut s = Solver::new();

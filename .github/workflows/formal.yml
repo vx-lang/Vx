@@ -27,13 +27,14 @@ jobs:
         uses: ocaml/setup-ocaml@v3
         with:
           ocaml-compiler: '5.2'
-          dune-cache: true
 
       - name: Install herd7
         run: opam install -y herdtools7.7.58
 
-      - name: Cache Lean
-        uses: actions/cache@v6
+      # Only main saves this cache, at the end of the job, so pull requests restore main's entry.
+      - name: Restore Lean cache
+        id: lean-cache
+        uses: actions/cache/restore@v6
         with:
           path: |
             ~/.elan
@@ -58,6 +59,16 @@ jobs:
 
       - name: Check that the Lean model agrees with vx.cat
         run: opam exec -- python3 formal/memory_model/run_lean.py
+
+      # run_lean.py builds vxcheck into .lake, so the save comes after it.
+      - name: Save Lean cache
+        if: github.ref == 'refs/heads/main' && steps.lean-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.elan
+            formal/memory_model/lean/.lake
+          key: ${{ steps.lean-cache.outputs.cache-primary-key }}
 
   runtime-protocols:
     name: Check the protocols of the runtime

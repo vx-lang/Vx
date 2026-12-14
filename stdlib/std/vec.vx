@@ -53,7 +53,7 @@ pub fn vec_alloc(elem_size : i64, cap : i64, align : i64) -> *mut i8 {
 /// already that length.
 pub fn vec_push_capacity(cap : i32) -> i32 {
   if cap >= 2147483647 {
-    panic("Vec: push on a Vec of 2147483647 elements, the largest length that an i32 holds");
+    vec_full();
   }
   if cap <= 0 {
     return 4;
@@ -63,6 +63,12 @@ pub fn vec_push_capacity(cap : i32) -> i32 {
     return 2147483647;
   }
   return doubled as i32;
+}
+
+/// Stops the program: a `push` on a `Vec` of the largest length. The message stays in this
+/// function, out of `push`, so that LLVM can inline `push`.
+fn vec_full() -> ! {
+  panic("Vec: push on a Vec of 2147483647 elements, the largest length that an i32 holds");
 }
 
 /// The buffer of `old_cap` elements resized to `new_cap`, keeping its contents and its alignment

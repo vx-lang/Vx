@@ -1,0 +1,65 @@
+//===- nat_large_values_match_lean.vx - Vx Lean frontend ----------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `Nat` values of thousands of digits through lean_core/nat.vx: 1000!, 2^4000, and an RSA key of
+// 1128 bits, made from the primes 2^521 - 1 and 2^607 - 1. nat_large_values_match_lean.lean
+// prints the same lines with Lean's own operations, and the runner compares the two outputs.
+import lean_core::nat;
+import std::string;
+
+// The `Nat` of a decimal literal.
+macro_rules n {
+  ($text : expr) => {
+    nat_of_decimal(&String::from_literal($text))
+  };
+}
+
+fn small(v : u64) -> Nat {
+  return lean_uint64_to_nat(v);
+}
+
+fn r(a : &Nat) -> String {
+  return nat_repr(a);
+}
+
+fn factorial(n : u64) -> Nat {
+  let mut acc = small(1u64);
+  for i in 1u64..(n + 1u64) {
+    acc = lean_nat_mul(&acc, &small(i));
+  }
+  return acc;
+}
+
+fn check_factorial(n : u64) -> void {
+  let f = factorial(n);
+  println!("{}! = {}", n, r(&f));
+  println!("{}! / {}! = {}", n, n - 2u64, r(&lean_nat_div(&f, &factorial(n - 2u64))));
+  let m127 = lean_nat_sub(&lean_nat_pow(&small(2u64), &small(127u64)), &small(1u64));
+  println!("{}! % (2^127 - 1) = {}", n, r(&lean_nat_mod(&f, &m127)));
+  println!("gcd({}!, 2^4000) = {}", n, r(&lean_nat_gcd(&f, &lean_nat_pow(&small(2u64), &small(4000u64)))));
+  println!("log2({}!) = {}", n, r(&lean_nat_log2(&f)));
+}
+
+fn check_powers(e : u64) -> void {
+  let p = lean_nat_pow(&small(2u64), &small(e));
+  println!("2^{} = {}", e, r(&p));
+  println!("1 <<< {} = {}", e, r(&lean_nat_shiftl(&small(1u64), &small(e))));
+  println!("(2^{} - 1) >>> 3000 = {}", e, r(&lean_nat_shiftr(&lean_nat_sub(&p, &small(1u64)), &small(3000u64))));
+}
+
+fn check_rsa(m : &Nat, e : &Nat, d : &Nat, modulus : &Nat) -> void {
+  let c = lean_nat_powmod(m, e, modulus);
+  println!("encrypted = {}", r(&c));
+  println!("decrypted = {}", r(&lean_nat_powmod(&c, d, modulus)));
+}
+
+fn main() -> i32 {
+  check_factorial(1000u64);
+  check_powers(4000u64);
+  check_rsa(&n!("123456789012345678901234567890"), &small(65537u64), &n!("605309440029444797632079365922351903778944636504290628815687804447518401725202045830587428993072200378798732205389608178468869002370652053408838463061590768976059755211666722868590174546762165023955171158423681809701058604934000382033836393559131564093520170601086332978178762009136501271874027235396379522707933355224417396404416034089473"), &n!("3646154850295011369707131011438711095400799139943170490872585628683549034362552065955809589514611470241298944167703929337528884908857116141935206466329731087514964112054543019336536216107629523597606330154669196064144182472739556974502462402438903115845725630946428943768540714098264727068026730424033578827886916761701429264950573899186177"));
+  return 0;
+}
