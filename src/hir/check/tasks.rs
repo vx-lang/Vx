@@ -1193,7 +1193,7 @@ impl TypeChecker<'_> {
 
     /// Whether a value of type `ty` can hold a `&mut`: the reference itself, or a struct, an
     /// enum or a tuple with one in a field, at any depth.
-    fn can_hold_mut_reference(&self, ty: &Type, seen: &mut HashSet<String>) -> bool {
+    pub(crate) fn can_hold_mut_reference(&self, ty: &Type, seen: &mut HashSet<String>) -> bool {
         match ty {
             Type::Borrow { is_mut, .. } => *is_mut,
             Type::Struct(name, _) | Type::Enum(name, _) => {

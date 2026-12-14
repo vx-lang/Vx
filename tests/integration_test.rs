@@ -18,6 +18,7 @@ mod integration_test {
     mod assert_codegen_test;
     mod basic_integration;
     mod benchmarks_report_metrics;
+    mod borrow_check_vs_rust;
     mod borrow_test;
     mod build_commit_in_the_version;
     mod codegen_determinism;

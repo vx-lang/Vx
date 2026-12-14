@@ -1,0 +1,21 @@
+// A function borrows `x`, may return early from an `if`, and then adds to `x` while the borrow is
+// still in use.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/issue-52713-bug.rs.
+//
+// RUST: E0506
+// VX: E4009
+fn foo(flag : bool) -> i64 {
+  let mut x = 22i64;
+  let y = &x;
+  if flag {
+    return x;
+  }
+  x += 1i64;
+  println!("{}", *y);
+  return 0i64;
+}
+
+fn main() -> i32 {
+  println!("{}", foo(false));
+  return 0;
+}

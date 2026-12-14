@@ -1,0 +1,15 @@
+// A closure reads a vector, so it holds a `&` borrow of it. The program moves the vector before it
+// calls the closure.
+// From rust-lang/rust 1.95.0 tests/ui/nll/closure-borrow-spans.rs.
+//
+// RUST: E0505
+// VX: E4007
+import std::vec;
+
+fn main() -> i32 {
+  let x = Vec<i64>::new();
+  let f = || x.len();
+  let y = x;
+  println!("{} {}", f(), y.len());
+  return 0;
+}

@@ -1,0 +1,22 @@
+// The program takes the borrow before the body of a `while` loop, and uses it after the block.
+// Inside the block, it reads `x` while that borrow is still in use.
+//
+// RUST: E0503
+// VX: E4002
+fn f(k : i64) -> i64 {
+  let mut x = 1i64;
+  let mut y = 0i64;
+  let a = &mut x;
+  let mut i = 0i64;
+  while i < k {
+    y = x + 1i64;
+    i = i + 1i64;
+  }
+  *a = 4i64;
+  return x + y;
+}
+
+fn main() -> i32 {
+  println!("{}", f(1i64));
+  return 0;
+}

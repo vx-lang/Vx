@@ -1,0 +1,11 @@
+// The program calls a method that takes `&mut self` on a variable that has no `mut`.
+//
+// RUST: E0596
+// VX: E4010
+import std::vec;
+
+fn main() -> i32 {
+  let v = Vec<i64>::new();
+  v.push(1i64);
+  return 0;
+}

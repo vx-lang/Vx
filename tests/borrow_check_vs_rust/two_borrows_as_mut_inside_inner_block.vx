@@ -1,0 +1,21 @@
+// Inside an inner block, the program takes a second `&mut` borrow of `x` while the first one is
+// still in use.
+//
+// RUST: E0499
+// VX: E4004
+fn f(k : i64) -> i64 {
+  let mut x = 1i64;
+  let mut y = 0i64;
+  if true {
+    let a = &mut x;
+    let m = &mut x;
+    *m = 3i64;
+    *a = 4i64;
+  }
+  return x + y;
+}
+
+fn main() -> i32 {
+  println!("{}", f(1i64));
+  return 0;
+}

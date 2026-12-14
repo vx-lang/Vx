@@ -1,0 +1,35 @@
+// A method returns an `Option` that holds a `&` reference to a vector. A `match` arm moves the
+// vector out through that reference with `*array`.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/issue-54597-reject-move-out-of-borrow-via-pat.rs.
+//
+// RUST: E0507
+// VX: E4008
+import std::vec;
+import core::option;
+
+struct Value {
+  items : Vec<i64>,
+}
+
+impl Value {
+  fn as_array(self : &Self) -> Option<&Vec<i64>> {
+    return Option<&Vec<i64>>::Some(&self.items);
+  }
+}
+
+fn foo(val : Value) -> i32 {
+  let original : Vec<i64> = match val.as_array() {
+    Option<&Vec<i64>>::Some(array) => {
+      *array
+    },
+    Option<&Vec<i64>>::None() => {
+      Vec<i64>::new()
+    }
+  };
+  return original.len();
+}
+
+fn main() -> i32 {
+  println!("{}", foo(Value { items : Vec<i64>::new() }));
+  return 0;
+}
