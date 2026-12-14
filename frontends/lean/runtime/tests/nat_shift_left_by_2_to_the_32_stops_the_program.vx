@@ -1,0 +1,21 @@
+//===- nat_shift_left_by_2_to_the_32_stops_the_program.vx - Vx Lean frontend -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Lean stops the program for `1 <<< 2^32`, with the message below. The largest amount that it
+// takes is `2^32 - 1`. A shift of 0 takes any amount, because the result is 0.
+import lean_core::nat;
+
+fn main() -> i32 {
+  let huge = lean_uint64_to_nat(4294967296u64);
+  println!("0 <<< 2^32 = {}", nat_repr(&lean_nat_shiftl(&lean_uint64_to_nat(0u64), &huge)));
+  println!("1 <<< 2^32 = {}", nat_repr(&lean_nat_shiftl(&lean_uint64_to_nat(1u64), &huge)));
+  return 0;
+}
+
+// EXPECT: 0 <<< 2^32 = 0
+// EXIT: -6
+// STDERR: INTERNAL PANIC: Nat.shiftl exponent is too big
