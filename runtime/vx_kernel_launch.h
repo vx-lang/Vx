@@ -440,16 +440,17 @@ static inline long vx_launch_size(const char **text, void *const *device_args,
   return value;
 }
 
-/* The trip count of a region's grid-strided loop, from the payload's `launch=`
-   entry: a number, or `$j` for launch value j when the loop's bounds are known
-   only at run time. A two-level region gives `B,T`, and then this returns B
-   and writes T to `threads`. Otherwise `threads` is 0. Returns 0 when there is
-   no `launch=` entry, and -1 when launch value j is not an `i32`. */
-static inline long vx_launch_trip(const void *payload, size_t payload_size,
-                                  void *const *device_args,
-                                  const int32_t *arg_tags, int64_t num_args,
-                                  long *threads) {
-  const char *at = vx_payload_field(payload, payload_size, "launch=");
+/* The trip count of a region's grid-strided loop, from the text of its
+   `launch=` entry, or NULL when the payload has none. The text is a number,
+   or `$j` for launch value j when the loop's bounds are known only at run
+   time. A two-level region gives `B,T`, and then this returns B and writes T
+   to `threads`. Otherwise `threads` is 0. Returns 0 when there is no
+   `launch=` entry, and -1 when launch value j is not an `i32`. */
+static inline long vx_launch_trip_from(const char *launch_spec,
+                                       void *const *device_args,
+                                       const int32_t *arg_tags,
+                                       int64_t num_args, long *threads) {
+  const char *at = launch_spec;
   long trip;
   *threads = 0;
   if (!at) {
@@ -462,29 +463,37 @@ static inline long vx_launch_trip(const void *payload, size_t payload_size,
   return trip;
 }
 
-/* The launch shape of a region, from the payload's `grid=` and `block=`
-   entries, which the `across` loops give (#252). Returns 1 and fills `grid` and
-   `block`, 0 when the payload has no shape, or -1 with the reason in `why` when
-   a size is not one a GPU can launch. A smaller launch would skip work, so the
-   caller stops the program on -1. With `grid_loops=1`, a loop of blocks steps
-   over the blocks of the grid, so any grid covers its passes: a grid size below
-   1 is 1, and one above what the GPU launches on that axis is that limit. */
-static inline int vx_launch_shape(const void *payload, size_t payload_size,
+/* vx_launch_trip_from, with the `launch=` entry of `payload`. */
+static inline long vx_launch_trip(const void *payload, size_t payload_size,
                                   void *const *device_args,
                                   const int32_t *arg_tags, int64_t num_args,
-                                  unsigned grid[3], unsigned *block, char *why,
-                                  size_t why_size) {
+                                  long *threads) {
+  return vx_launch_trip_from(vx_payload_field(payload, payload_size, "launch="),
+                             device_args, arg_tags, num_args, threads);
+}
+
+/* The launch shape of a region, from the text of the payload's `grid=` and
+   `block=` entries, which the `across` loops give. Either text is NULL when
+   the payload has no such entry. `grid_loops` is 1 when the payload has
+   a `grid_loops=` entry. Returns 1 and fills `grid` and `block`, 0 when the
+   payload has no shape, or -1 with the reason in `why` when a size is not one
+   a GPU can launch. A smaller launch would skip work, so the caller stops the
+   program on -1. With `grid_loops`, a loop of blocks steps over the blocks of
+   the grid, so any grid covers its passes: a grid size below 1 is 1, and one
+   above what the GPU launches on that axis is that limit. */
+static inline int vx_launch_shape_from(
+    const char *grid_spec, const char *block_spec, int grid_loops,
+    void *const *device_args, const int32_t *arg_tags, int64_t num_args,
+    unsigned grid[3], unsigned *block, char *why, size_t why_size) {
   static const long limits[3] = {2147483647L, 65535L, 65535L};
-  const char *at = vx_payload_field(payload, payload_size, "grid=");
-  const char *block_text = vx_payload_field(payload, payload_size, "block=");
+  const char *at = grid_spec;
+  const char *block_text = block_spec;
   if (!at || !block_text) {
     return 0;
   }
-  const int loops =
-      vx_payload_field(payload, payload_size, "grid_loops=") != NULL;
   for (int axis = 0; axis < 3; ++axis) {
     long n = *at ? vx_launch_size(&at, device_args, arg_tags, num_args) : 1;
-    if (loops) {
+    if (grid_loops) {
       n = n < 1 ? 1 : n > limits[axis] ? limits[axis] : n;
     } else if (n < 1 || n > limits[axis]) {
       snprintf(why, why_size,
@@ -504,6 +513,24 @@ static inline int vx_launch_shape(const void *payload, size_t payload_size,
   }
   *block = (unsigned)threads;
   return 1;
+}
+
+/* vx_launch_shape_from, with the `grid=`, `block=` and `grid_loops=` entries
+   of `payload`. */
+static inline int vx_launch_shape(const void *payload, size_t payload_size,
+                                  void *const *device_args,
+                                  const int32_t *arg_tags, int64_t num_args,
+                                  unsigned grid[3], unsigned *block, char *why,
+                                  size_t why_size) {
+  const char *grid_spec = vx_payload_field(payload, payload_size, "grid=");
+  const char *block_spec = vx_payload_field(payload, payload_size, "block=");
+  if (!grid_spec || !block_spec) {
+    return 0;
+  }
+  return vx_launch_shape_from(
+      grid_spec, block_spec,
+      vx_payload_field(payload, payload_size, "grid_loops=") != NULL,
+      device_args, arg_tags, num_args, grid, block, why, why_size);
 }
 
 #endif /* VX_KERNEL_LAUNCH_H */

@@ -37,18 +37,18 @@ extern {
   /// The Rust core behind `TcpStream::connect_from`. After a failed bind, it gives -7 and
   /// writes the error number of the system to `bind_errno`.
   pkg fn vx_tcp_stream_connect_from(c_addr : *const i8, c_local : *const i8, out : *mut *mut i8,
-  bind_errno : *mut i32) -> i32;
+    bind_errno : *mut i32) -> i32;
   /// The Rust core behind `TcpStream::try_connect` and `try_connect_from`. A null `c_local` is
   /// a connect from no chosen address. After a failure, it writes the local address of the
   /// socket into `local_out` and its length to `local_len`, as `vx_tcp_stream_local_addr` does.
   /// The length is 0 when the socket had no local address.
   pkg fn vx_tcp_stream_try_connect(c_addr : *const i8, c_local : *const i8, out : *mut *mut i8,
-  bind_errno : *mut i32, local_out : *mut u8, cap : u64, local_len : *mut u64) -> i32;
+    bind_errno : *mut i32, local_out : *mut u8, cap : u64, local_len : *mut u64) -> i32;
   /// The Rust core behind `TcpStream::try_connect_on`. As `vx_tcp_stream_try_connect`, with the
   /// socket bound to the network device `c_device` first. A failed device bind gives -8.
   pkg fn vx_tcp_stream_try_connect_on(c_addr : *const i8, c_device : *const i8,
-  c_local : *const i8, out : *mut *mut i8, bind_errno : *mut i32, local_out : *mut u8, cap : u64,
-  local_len : *mut u64) -> i32;
+    c_local : *const i8, out : *mut *mut i8, bind_errno : *mut i32, local_out : *mut u8, cap : u64,
+    local_len : *mut u64) -> i32;
   /// The Rust core behind `TcpStream::local_addr` and `TcpStream::peer_addr`. Each writes the
   /// address as text into `out` and its length to `len`.
   pkg fn vx_tcp_stream_local_addr(ptr : *mut i8, out : *mut u8, cap : u64, len : *mut u64) -> i32;
@@ -66,7 +66,7 @@ extern {
   pub fn vx_udp_socket_recv(ptr : *mut i8, buffer : *mut u8, len : u64, out : *mut u64) -> i32;
   /// The Rust core behind `UdpSocket::send_to_raw`.
   pub fn vx_udp_socket_send_to(ptr : *mut i8, buffer : *const u8, len : u64,
-  c_addr : *const i8, out : *mut u64) -> i32;
+    c_addr : *const i8, out : *mut u64) -> i32;
   /// The Rust core behind dropping a `UdpSocket`.
   pub fn vx_udp_socket_drop(ptr : *mut i8) -> i32;
 
@@ -308,14 +308,14 @@ unsafe fn try_connect_c_str(c_addr : *const i8, c_device : *const i8, c_local : 
   if is_null(c_device) {
     status = unsafe {
       vx_tcp_stream_try_connect(c_addr, c_local, (&mut ptr) as *mut *mut i8,
-      (&mut bind_errno) as *mut i32, buffer.as_mut_ptr(), ADDRESS_LIMIT as u64,
-      (&mut len) as *mut u64)
+        (&mut bind_errno) as *mut i32, buffer.as_mut_ptr(), ADDRESS_LIMIT as u64,
+        (&mut len) as *mut u64)
     };
   } else {
     status = unsafe {
       vx_tcp_stream_try_connect_on(c_addr, c_device, c_local, (&mut ptr) as *mut *mut i8,
-      (&mut bind_errno) as *mut i32, buffer.as_mut_ptr(), ADDRESS_LIMIT as u64,
-      (&mut len) as *mut u64)
+        (&mut bind_errno) as *mut i32, buffer.as_mut_ptr(), ADDRESS_LIMIT as u64,
+        (&mut len) as *mut u64)
     };
   }
   if status == 0 {
@@ -458,7 +458,7 @@ impl TcpStream {
     let mut bind_errno : i32 = 0;
     let status = unsafe {
       vx_tcp_stream_connect_from(c_addr.ptr, c_local.ptr, (&mut ptr) as *mut *mut i8,
-      (&mut bind_errno) as *mut i32)
+        (&mut bind_errno) as *mut i32)
     };
     if status == -7 {
       return Result<TcpStream, NetError>::Err(NetError::CannotBind(bind_errno));
@@ -661,7 +661,7 @@ impl UdpSocket {
   /// Send one datagram of `len` bytes to `addr`, and give how many were sent. Nothing makes
   /// sure that it arrives, or arrives once, or arrives in order.
   pub unsafe fn send_to_raw(self : *mut UdpSocket, buffer : *const u8, len : u64,
-  addr : *const i8)
+    addr : *const i8)
   -> Result<u64, NetError> {
     let mut count : u64 = 0;
     let status = unsafe {

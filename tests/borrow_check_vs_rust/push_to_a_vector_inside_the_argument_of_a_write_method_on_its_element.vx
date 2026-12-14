@@ -1,0 +1,36 @@
+// The receiver of a `&mut` method call is element 0 of a vector. The argument of the call pushes
+// to the same vector.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/two-phase-sneaky.rs.
+//
+// RUST: E0499
+// VX: E4003
+// DIFFERS: bug #5179: both refuse, with another code. Vx treats the receiver `v[0]` of a `&mut self` method as
+//   a `&` borrow (E4003). Rust treats it as a `&mut` borrow (E0499).
+import std::vec;
+
+struct Text {
+  len : i64,
+}
+
+impl Text {
+  fn push_str(self : &mut Self, k : i64) -> void {
+    self.len = self.len + k;
+  }
+}
+
+fn main() -> i32 {
+  let mut v = Vec<Text>::new();
+  v.push(Text {
+    len : 7i64
+  });
+  v[0].push_str(if true {
+    v.push(Text {
+      len : 3i64
+    });
+    6i64
+  } else {
+    6i64
+  });
+  println!("{}", v.len());
+  return 0;
+}

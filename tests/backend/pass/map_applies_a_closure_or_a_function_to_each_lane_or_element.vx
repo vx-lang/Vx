@@ -1,0 +1,76 @@
+//===- map_applies_a_closure_or_a_function_to_each_lane_or_element.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `v.map(f)` on a vector gives a vector with as many lanes, each lane `f` of the lane. `f` is a
+// closure, which can read a variable around it, or the name of a function with one parameter
+// of the lane type. A closure parameter with no written type takes the lane type. The result has the type that `f` returns: a comparison gives a vector of
+// `bool`, and `as f64` a vector of `f64`. `t.map(f)` on a tensor takes the name of a function
+// too, on rank 1 and rank 2. Both code generators run the program, and the default one does not
+// fall back to the legacy one.
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}closure: 1 2 3 4{{$}}
+// CHECK-NEXT: {{^}}captured: 3 6 9 12{{$}}
+// CHECK-NEXT: {{^}}bool: true false true false{{$}}
+// CHECK-NEXT: {{^}}f64: 16777217{{$}}
+// CHECK-NEXT: {{^}}function on a vector: 2 4 6 8{{$}}
+// CHECK-NEXT: {{^}}function on a tensor: 2 8{{$}}
+// CHECK-NEXT: {{^}}function on a matrix: 3 9{{$}}
+// CHECK-NEXT: {{^}}function to bool: false true{{$}}
+import core::num;
+
+fn twice(x : f32) -> f32 {
+  return x * 2.0;
+}
+
+fn is_even(x : i32) -> bool {
+  return x % 2 == 0;
+}
+
+fn floats(a : f32, b : f32, c : f32, d : f32) -> <4 x f32> {
+  let mut v : <4 x f32> = splat(a);
+  v[1] = b;
+  v[2] = c;
+  v[3] = d;
+  return v;
+}
+
+fn ints(a : i32, b : i32, c : i32, d : i32) -> <4 x i32> {
+  let mut v : <4 x i32> = splat(a);
+  v[1] = b;
+  v[2] = c;
+  v[3] = d;
+  return v;
+}
+
+fn main() -> i32 {
+  let squares = floats(1.0, 4.0, 9.0, 16.0);
+  let roots = squares.map(| x : f32 | x.sqrt());
+  println!("closure: {} {} {} {}", roots[0], roots[1], roots[2], roots[3]);
+  let k = 3.0;
+  let scaled = roots.map(| x | x * k);
+  println!("captured: {} {} {} {}", scaled[0], scaled[1], scaled[2], scaled[3]);
+  let signs = ints(5, -1, 7, -3);
+  let positive : <4 x bool> = signs.map(| x : i32 | x > 0);
+  println!("bool: {} {} {} {}", positive[0], positive[1], positive[2], positive[3]);
+  let halves = floats(1.5, 2.5, 3.5, 4.5);
+  let wide : <4 x f64> = halves.map(| x : f32 | (x as f64) + 16777215.5);
+  println!("f64: {}", wide[0]);
+  let doubled = roots.map(twice);
+  println!("function on a vector: {} {} {} {}", doubled[0], doubled[1], doubled[2], doubled[3]);
+  let t : Tensor<f32, [2]> = [1.0, 4.0];
+  let u = t.map(twice);
+  println!("function on a tensor: {} {}", u[0], u[1]);
+  let m : Tensor<f32, [2, 2]> = [[1.5, 2.5], [3.5, 4.5]];
+  let n = m.map(twice);
+  println!("function on a matrix: {} {}", n[0][0], n[1][1]);
+  let counts : Tensor<i32, [2]> = [3, 4];
+  let even : Tensor<bool, [2]> = counts.map(is_even);
+  println!("function to bool: {} {}", even[0], even[1]);
+  return 0;
+}

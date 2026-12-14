@@ -13,7 +13,7 @@
 // RUN: vxc %s --host default --machine fleet/a100-80.vx --action emit-llvm -o /dev/null 2>&1 | FileCheck %s
 // CHECK: .entry vx_npu_kernel_0(
 // CHECK-SAME: .maxntid 1024, 1, 1
-// CHECK-SAME: .entry vx_npu_kernel_1(
+// CHECK: .entry vx_npu_kernel_1(
 // CHECK-NOT: .maxntid
 // CHECK-SAME: \00")
 

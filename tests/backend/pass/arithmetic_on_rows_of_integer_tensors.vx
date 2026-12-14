@@ -1,0 +1,42 @@
+//===- arithmetic_on_rows_of_integer_tensors.vx - Vx Compiler -----*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `+`, `-`, `*` and `/` work on rows of a tensor of integers, as on whole tensors. `/` on rows
+// of `u64` divides without a sign: 18000000000000000000 is above the largest `i64`. Two tensors
+// whose length is known only when the program runs add too. Both code generators run the
+// program, and the default one does not fall back to the legacy one.
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}i32 rows: 41 -52 180 20{{$}}
+// CHECK-NEXT: {{^}}u64 rows: 6000000000000000000 3{{$}}
+// CHECK-NEXT: {{^}}run-time: 11 17{{$}}
+
+fn ramp(n : i32, start : i32) -> Tensor<i32, [?]> {
+  let mut t = Tensor<i32, [?]>::new([n]);
+  for i in 0..n {
+    t[i] = start + i;
+  }
+  return t;
+}
+
+fn main() -> i32 {
+  let m : Tensor<i32, [2, 3]> = [[1, 2, 3], [40, -50, 60]];
+  let s = &m[0] + &m[1];
+  let d = &m[1] - &m[0];
+  let p = &m[0] * &m[1];
+  let q = &m[1] / &m[0];
+  println!("i32 rows: {} {} {} {}", s[0], d[1], p[2], q[2]);
+  let u : Tensor<u64, [2, 2]> = [[18000000000000000000u64, 7u64], [3u64, 2u64]];
+  let r = &u[0] / &u[1];
+  println!("u64 rows: {} {}", r[0], r[1]);
+  let a = ramp(4, 10);
+  let b = ramp(4, 1);
+  let c = &a + &b;
+  println!("run-time: {} {}", c[0], c[3]);
+  return 0;
+}

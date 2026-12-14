@@ -1,0 +1,20 @@
+//===- string_needs_the_solver.vx - Vx Compiler ------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Fixture for missing_solver_test.rs. `String::from_utf8` calls a function of `std` whose
+// `requires` says that a pointer is valid. The proof of that needs the solver.
+
+import core::result;
+import std::string;
+import std::vec;
+
+fn main() -> i32 {
+  let mut v = Vec<u8>::new();
+  v.push(104u8);
+  let _s = String::from_utf8(&v);
+  return 0;
+}

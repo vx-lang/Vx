@@ -370,8 +370,9 @@ When each job keeps a CPU busy, `available_parallelism()` from the same module i
 counts the CPUs that the program may use, so `taskset -c 0-3` makes it 4.
 
 The tasks borrow `jobs` and call `work` at the same time, so both must be `Sync`. A closure is
-`Sync` when each value that it captures is. So a closure that captures a `Receiver` is an error
-at the call. Give the result a type, as the program above does. The compiler does not find the
+`Sync` when each value that it captures is, and a call of it cannot write any of them. So a
+closure that captures a `Receiver`, or that adds to a local that it captures, is an error at the
+call. Give the result a type, as the program above does. The compiler does not find the
 type of the results from the closure.
 
 When the `tasks` block around the call is cancelled, the jobs that did not start do not run, and
@@ -421,6 +422,12 @@ Set these variables when the program starts:
   next run. Try other seeds to find such a bug. A seed cannot go with `VX_TASK_WORKERS` or
   `VX_TASK_MAX_WORKERS`. Only a wait, such as `recv`, `lock` or `sleep`, lets another task run.
   So with a seed, a task that loops with no wait until another task acts never ends.
+
+A program can also choose the shared runtime itself: `use_shared_runtime(n)` of `std::task_runtime`
+runs its tasks on `n` worker threads. Call it before the first `tasks` block. A wait with no time
+limit that blocks, such as a `recv` on an empty channel, also chooses the runtime. A call after that
+returns the error `AlreadyChosen`. The variables above still win, so the user who runs the program
+can change the choice for one run.
 
 ## Pin a task to CPUs
 

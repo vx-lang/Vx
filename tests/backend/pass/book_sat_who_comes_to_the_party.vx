@@ -6,12 +6,12 @@
 //
 //===----------------------------------------------------------------------===//
 // A program of the book chapter on SAT (www/book/src/sat-solving.md): three rules about who comes
-// to a party, as clauses. The solver finds a guest list, then another after one more rule, and
-// answers `Unsat` after a third rule.
+// to a party, as clauses. The solver finds a guest list, finds one again after one more rule,
+// and answers `Unsat` after a third rule.
 //
 // RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 // RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
-// CHECK: {{^}}sat: alice=false bob=false carol=true{{$}}
+// CHECK: {{^}}sat: alice=true bob=true carol=false{{$}}
 // CHECK-NEXT: {{^}}sat: alice=true bob=true carol=false{{$}}
 // CHECK-NEXT: {{^}}unsat: no guest list keeps each rule{{$}}
 

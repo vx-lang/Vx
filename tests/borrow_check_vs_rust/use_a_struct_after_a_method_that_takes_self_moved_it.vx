@@ -1,0 +1,27 @@
+// A method that takes `self` by value moves the struct. The program then reads a field of the
+// struct.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/ownership-struct-update-moved-error.rs.
+//
+// RUST: E0382
+// VX: E4001
+struct Mine {
+  test : i64,
+  other : i64,
+}
+
+impl Mine {
+  fn renamed(self : Self) -> Mine {
+    return Mine {
+      test : 2i64, other : self.other
+    };
+  }
+}
+
+fn main() -> i32 {
+  let start = Mine {
+    test : 1i64, other : 0i64
+  };
+  let end = start.renamed();
+  println!("{} {}", end.test, start.test);
+  return 0;
+}

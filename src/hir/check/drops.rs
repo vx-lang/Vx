@@ -195,8 +195,8 @@ pub(crate) struct GluePart {
 
 #[derive(Clone)]
 pub(crate) struct EnumGlue {
-    /// The enum's type as a pattern names it: `Opt<Noisy>`.
-    name: String,
+    /// The type of the enum: `Opt<Noisy>`.
+    ty: Type,
     /// The variants with something to drop: each payload element's glue, or `None`.
     arms: Vec<(crate::symbol::Symbol, Vec<Option<Vec<GluePart>>>)>,
 }
@@ -921,7 +921,10 @@ fn rename_free_in_expr(e: &mut Expr, from: &str, to: &str) {
 fn pattern_binds(p: &Pattern, name: &str) -> bool {
     match p {
         Pattern::Identifier(n) => n.as_ref() == name,
-        Pattern::EnumVariant(_, _, Some(parts)) => parts.iter().any(|p| pattern_binds(p, name)),
+        Pattern::EnumVariant {
+            payload: Some(parts),
+            ..
+        } => parts.iter().any(|p| pattern_binds(p, name)),
         _ => false,
     }
 }
@@ -1118,11 +1121,7 @@ fn payload_match(name: &str, place: Expr, payload: &EnumGlue) -> Expr {
             }
         }
         arms.push(MatchArm {
-            pattern: Pattern::EnumVariant(
-                payload.name.as_str().into(),
-                variant.clone(),
-                Some(patterns),
-            ),
+            pattern: Pattern::variant_of(&payload.ty, variant.clone(), Some(patterns)),
             body,
             span: Span::default(),
         });
@@ -1479,7 +1478,7 @@ impl<'a> TypeChecker<'a> {
                 call: None,
                 limit: None,
                 payload: Some(EnumGlue {
-                    name: ty.to_string(),
+                    ty: ty.clone(),
                     arms,
                 }),
                 placement: None,
@@ -2591,21 +2590,30 @@ impl<'a> TypeChecker<'a> {
             Expr::Dereference(d) if matches!(*d.expr, Expr::FunctionCall(_)) => Some(&*d.expr),
             _ => None,
         };
+        // `*w.a = v`, where the field `w.a` is a `&mut`: the old value is behind that reference.
+        let field = match root {
+            Expr::Dereference(d) if matches!(*d.expr, Expr::MemberAccess(_)) => Some(&*d.expr),
+            _ => None,
+        };
         let (name, through_reference) = match root {
             Expr::Identifier(id) => (id.name.to_string(), false),
             Expr::Dereference(d) => match &*d.expr {
                 Expr::Identifier(id) => (id.name.to_string(), true),
                 Expr::FunctionCall(f) => (format!("{}(..)", f.name), true),
+                Expr::MemberAccess(_) => match crate::hir::places::base_and_path(&d.expr) {
+                    Some((base, path)) => (crate::hir::places::display_place(&base, &path), true),
+                    None => return,
+                },
                 _ => return,
             },
             _ => return,
         };
-        let root_ty = match call {
-            Some(call) => Some(self.check_expr_type_probe(call)),
+        let root_ty = match call.or(field) {
+            Some(reference) => Some(self.check_expr_type_probe(reference)),
             None => self.lookup(&name).map(|(t, _)| t.clone()),
         };
         let is_mut_borrow = matches!(root_ty, Some(Type::Borrow { is_mut: true, .. }));
-        if call.is_some() && !is_mut_borrow {
+        if (call.is_some() || field.is_some()) && !is_mut_borrow {
             return;
         }
         // The old value lives in a variable this function owns, or behind a `&mut`, which
@@ -3035,12 +3043,12 @@ impl<'a> TypeChecker<'a> {
             }
             // Where the last temporary that can move out is, counted in calls.
             let mut probe = TempScan::new(None, marked(i));
-            let mut copy = stmt.clone();
+            let mut copy = copy_for_the_probe(stmt);
             self.drops_scan_stmt(&mut copy, taken, &mut probe);
             let Some(last_temp) = probe.last_temp else {
                 // Only the right side of a `&&` or `||` made a temporary, and its `if` drops it.
                 if probe.short_circuit_rewritten {
-                    *stmt = copy;
+                    take_the_probe(stmt, copy);
                 }
                 continue;
             };
@@ -3627,6 +3635,45 @@ impl<'a> TypeChecker<'a> {
         if let Some(FrameKind::Block { stmt, edits, .. }) = self.borrow.drops.frames.last_mut() {
             edits.before.entry(*stmt).or_default().extend(dropped);
         }
+    }
+}
+
+/// A copy of `stmt` for the probe of `drops_hoist_temporaries`. The probe of an `if` reads and
+/// changes only its condition, so the copy of an `if` statement has no branches. Otherwise each
+/// link of an `else if` chain would copy the rest of the chain.
+fn copy_for_the_probe(stmt: &Statement) -> Statement {
+    match stmt {
+        Statement::ExprStmt(s) => match &s.expr {
+            Expr::If(i) if !i.is_comptime => Statement::ExprStmt(ExprStmtStmt {
+                expr: Expr::If(IfExpr::new(
+                    false,
+                    i.cond.clone(),
+                    Vec::new(),
+                    i.else_block.as_ref().map(|_| Vec::new()),
+                    i.span,
+                )),
+                has_semi: s.has_semi,
+                span: s.span,
+            }),
+            _ => stmt.clone(),
+        },
+        _ => stmt.clone(),
+    }
+}
+
+/// Puts the probe's changes of `copy` into `stmt`: the condition of an `if` statement, or else
+/// the whole statement.
+fn take_the_probe(stmt: &mut Statement, copy: Statement) {
+    match (stmt, copy) {
+        (
+            Statement::ExprStmt(ExprStmtStmt {
+                expr: Expr::If(i), ..
+            }),
+            Statement::ExprStmt(ExprStmtStmt {
+                expr: Expr::If(c), ..
+            }),
+        ) if !i.is_comptime => i.cond = c.cond,
+        (stmt, copy) => *stmt = copy,
     }
 }
 

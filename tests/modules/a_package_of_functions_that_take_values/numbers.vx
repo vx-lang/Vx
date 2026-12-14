@@ -1,0 +1,21 @@
+//===- numbers.vx - Vx Compiler ---------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Two functions with the same body. Only `says_it` says `writes_only()` in its signature.
+
+pub fn plain(x : i32) -> i32
+requires x >= 0
+ensures return >= 0 {
+  return x;
+}
+
+pub fn says_it(x : i32) -> i32
+requires x >= 0
+ensures return >= 0
+ensures writes_only() {
+  return x;
+}

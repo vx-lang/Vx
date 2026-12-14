@@ -13,7 +13,7 @@
 
 extern "C" {
   fn vx_plugin_alloc_and_transfer(bytes : i64, host_ptr : *mut f32,
-  topology_id : i32, space_access : i32) -> *mut f32;
+    topology_id : i32, space_access : i32) -> *mut f32;
 }
 
 fn main() -> i32 {

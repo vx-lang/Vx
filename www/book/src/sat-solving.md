@@ -40,7 +40,7 @@ and 3 when Carol comes (`book_sat_who_comes_to_the_party.vx`):
 It prints:
 
 ```text
-sat: alice=false bob=false carol=true
+sat: alice=true bob=true carol=false
 sat: alice=true bob=true carol=false
 unsat: no guest list keeps each rule
 ```
@@ -89,14 +89,14 @@ solution, then counts all of them (`book_sat_eight_queens.vx`):
 It prints:
 
 ```text
-. . . . . . . Q
-. Q . . . . . .
-. . . . Q . . .
-. . Q . . . . .
 Q . . . . . . .
-. . . . . . Q .
-. . . Q . . . .
+. . . . Q . . .
+. . . . . . . Q
 . . . . . Q . .
+. . Q . . . . .
+. . . . . . Q .
+. Q . . . . . .
+. . . Q . . . .
 92 solutions
 ```
 
@@ -119,15 +119,21 @@ It prints:
 
 ```text
 3 pigeons, 2 holes: unsat
-9 clauses, 7 proof steps
-10 -2 0 7 8 2 3 6 0
-11 1 0 10 1 0
-12 -3 0 11 4 0
-13 -5 0 11 5 0
-14 4 0 12 2 0
-15 6 0 13 3 0
-16 0 15 14 9 0
-10 pigeons, 9 holes: unknown after 6154 conflicts
+9 clauses, 13 proof steps
+10 2 -3 0 1 4 0
+11 2 -5 0 1 5 0
+12 -3 -4 0 10 7 0
+13 -3 -6 0 10 8 0
+14 -5 -4 0 11 7 0
+15 -5 -6 0 11 8 0
+16 4 -5 0 2 6 0
+17 4 -6 0 2 13 0
+18 -5 -6 0 16 9 0
+19 -5 0 16 14 0
+20 -6 0 17 9 0
+21 -6 -5 0 17 14 0
+22 0 19 20 3 0
+10 pigeons, 9 holes: unknown after 6314 conflicts
 ```
 
 ### A proof of `Unsat`
@@ -147,16 +153,19 @@ id  literals  0  hints  0
   clause, the formula has no solution.
 
 To check a step, assume that its clause is false. Then use each hint in order. Each hint must force
-one more value. The clause of the last hint must become false. Step 10 says `-2`: pigeon 0 is not in
-hole 1. Assume that pigeon 0 is in hole 1. Then variable 2 is true.
+one more value. The clause of the last hint must become false. Step 10 says `2 -3`: pigeon 0 is in
+hole 1, or pigeon 1 is not in hole 0. Assume that both are false. Then variable 2 is false, and
+variable 3 is true.
 
 | Hint | Clause | What it gives |
 |---|---|---|
-| 7 | `-2 -4` | pigeon 1 is not in hole 1 |
-| 8 | `-2 -6` | pigeon 2 is not in hole 1 |
-| 2 | `3 4` | pigeon 1 is in hole 0 |
-| 3 | `5 6` | pigeon 2 is in hole 0 |
-| 6 | `-3 -5` | false: pigeons 1 and 2 are both in hole 0 |
+| 1 | `1 2` | pigeon 0 is in hole 0 |
+| 4 | `-1 -3` | false: pigeons 0 and 1 are both in hole 0 |
+
+Here the simplification before the search finds the answer alone, so the search makes no step.
+Steps 10 to 21 are resolvents of the variables that it eliminates (see below). Steps 19 and 20 give
+`-5` and `-6`: pigeon 2 is in no hole. Then clause 3, `5 6`, is false, and step 22 is the empty
+clause.
 
 A checker needs only this one check, so it can be short and simple. `lrat-check`, in the
 [drat-trim](https://github.com/marijnheule/drat-trim) repository, reads a DIMACS file and an LRAT
@@ -169,8 +178,81 @@ Some formulas need a very long search. A CDCL search that answers `Unsat` builds
 exponentially long in the number of pigeons. `set_step_limit` sets the most steps that one `solve`
 may take. A step is a value that the search gives a variable, or a *conflict*: a clause with each
 literal false. The limit counts steps, not seconds, so the answer is
-the same on each machine. In this run, the limit of 100,000 steps stopped the search after 6154
+the same on each machine. In this run, the limit of 100,000 steps stopped the search after 6314
 conflicts.
+
+## Simplification before the search
+
+Before its first search, `solve` simplifies the clauses, as the SatELite preprocessor of MiniSat
+does:
+
+- *Subsumption* removes a clause that contains all the literals of another clause. When the
+  shorter clause holds, the longer one holds too.
+- *Strengthening* removes a literal from a clause. Take `a b c` and `-a b`. Their resolvent is
+  `b c`, which has the literals of `a b c` but `a`. So `b c` replaces `a b c`.
+- *Variable elimination* removes a variable `v`. Each clause with `v` joins each clause with `-v`
+  into a *resolvent*, a clause without `v`. The resolvents replace the clauses of `v` when they
+  are no more than those clauses.
+
+After `Sat`, `value` gives each eliminated variable a value that makes its removed clauses hold. A
+clause that `add_clause` adds later on an eliminated variable brings back the clauses of the
+variable. `num_eliminated`, `num_subsumed` and `num_strengthened` count the changes, and
+`set_simplify(false)` turns the simplification off. On large formulas, such as those of the SAT
+Competition, the simplification can remove many variables and clauses before the search starts.
+
+## Probing
+
+After 2000 conflicts, and then after each 5000 more, the search *probes* literals. A probe gives one
+literal the value true, with no other decision, and finds the values that follow. A probe can learn
+three things:
+
+- The probe ends in a conflict. Then the literal is false in each solution, and the solver adds
+  that as a clause of one literal. Such a literal is a *failed literal*.
+- The probe of `a` gives `d` its value through a clause of three literals or more. Then `-a d`
+  holds, and the solver adds that clause. This is *hyper-binary resolution*. When the solver
+  deletes learned clauses, it also deletes each such clause that no conflict used since the last
+  deletion.
+- The probe of `a` and the probe of `-a` both give `d` the value true. Then `d` is true in each
+  solution. Only `probe_all` finds this, because a round of the search probes at most one value
+  of a variable.
+
+The solver probes a literal only when a clause of two literals gives another value after it. The
+search also skips `a` when a clause `x a` exists, because the probe of `-x` gives `a` the value
+true and finds more. It probes a variable again only when the values that hold with no decision
+changed since its last probe. A round of probes stops after a tenth of the propagations that the
+search made since the last round. `probe_all` probes each variable once at the time of the call. `num_probes`, `num_failed_probes`,
+`num_hyper_binary` and `num_forced_both_ways` count the probes and what they found, and
+`set_probe(false)` turns probing off. The proof has a step for each clause that a probe adds.
+
+## Solving on several tasks
+
+`CubeSolver` from `std::algo::sat_cubes` solves one problem on several tasks, as
+*cube-and-conquer* solvers do. First, `split_cubes` splits the problem into *cubes*. It builds a
+tree, and each node makes one variable true in one child and false in the other. A cube is the
+list of literals from the root to a leaf, so each assignment makes the literals of exactly one cube
+true. A node takes the variable whose two values force the most literals, as a *lookahead* solver
+measures it. Then each task takes a cube, and solves the problem with the literals of the cube as
+clauses of one literal. The problem has a solution when one cube has one, and no solution when no
+cube has one. One more task solves the whole problem, so a problem that one solver solves fast
+stays fast (`book_sat_solve_in_cubes.vx`):
+
+```rust
+{{#include ../../../tests/backend/pass/book_sat_solve_in_cubes.vx:program}}
+```
+
+It prints `unsat: 8 cubes`.
+
+The tasks read the clauses that `add_clause` kept, so call `keep_input_clauses` before the first
+`add_clause`. When a cube has a solution, when each cube has none, or when the task of the whole
+problem has the answer, the other tasks stop. So the solution can depend on the order in which the
+tasks run, but the answer does not.
+
+After `enable_proof`, an `Unsat` answer of `CubeSolver` has an LRAT proof. Read it with
+`proof_len`, `proof_clause`, `proof_hints` and `write_lrat_step`, as for a `Solver`. The proof of
+each cube becomes a proof of the clause that negates the cube. Then one step for each node of the
+tree joins the clauses of its two children, up to the empty clause at the root. When the task of
+the whole problem has the answer, the proof is the proof of that task.
+`set_whole_problem_task(false)` turns that task off.
 
 ## Reading DIMACS files
 
@@ -196,6 +278,42 @@ is a complete program that reads a DIMACS file and solves it. The reports in
 [`benchmarks/sat_solver`](https://github.com/vx-lang/Vx/tree/main/benchmarks/sat_solver) compare
 the solver with CaDiCaL and Kissat.
 
+## Clauses on the GPU
+
+A kernel can read the clauses of a `Solver` where they are. `clause_words` gives a pointer to the
+clause store, and `num_clause_words` gives its length. Each clause is `CLAUSE_HEADER` words and
+then its literals. The first word is the number of literals. A literal of variable `v` is
+`2 * (v - 1)`, and its negation is `2 * (v - 1) + 1`. `clause_starts` gives where each clause
+starts. A clause of one literal is not in the store, because the values at level 0 hold it. The
+store stays where it is until the next call that changes the solver.
+
+`count_false_clauses` of `std::algo::sat_gpu` is such a kernel. It counts the clauses that an
+assignment makes false, with one lane for each clause. On a Mac, the CPU and the GPU share one
+memory, so a view of the store reaches the kernel with no copy.
+`tests/optimizations/pass/a_gpu_kernel_counts_the_false_clauses_of_a_sat_solver.vx` is a complete
+program.
+
+### Local search on the GPU
+
+`WalkSolver` of `std::algo::sat_gpu` solves a `Solver` with local search beside the search.
+`WalkSolver::new(walkers, flips)` sets the number of walkers of each walk and the most flips of
+each walker. A walker starts from the phases of the solver. It takes a random false clause, and
+flips one of its variables, as ProbSAT does. A flip that makes fewer clauses false is more likely.
+Each walker runs on a lane of the GPU, so a walk uses no core of the CPU.
+
+`ws.solve(&mut s)` starts the first walk after 1000 conflicts, and the search goes on meanwhile. At
+the next restart point, the walk stops. Each variable then gets its value at the best point of all
+walkers as its phase: the point with the fewest false clauses. The next walk starts from there. The
+gap between two walks grows by 1000 conflicts each time. `ws.walk(&mut s)` runs one walk to its
+end, and sets the phases.
+
+Local search cannot show that a formula has no solution. So a walk changes only the order of the
+search, and the LRAT proof of `Unsat` does not change. The walkers use integers only, so the GPU
+and the CPU copy of the kernels (`VX_METAL=0`) give the same walk.
+`tests/optimizations/pass/local_search_on_the_gpu_gives_a_sat_solver_its_phases.vx` is a complete
+program. The walkers run only with a machine file that has GPU memory, such as
+`fleet/m4-uma.vx`. With no such file, a walk makes no flip.
+
 ## Integers of fixed width
 
 Many questions about code are questions about integers of a fixed width: does this bit trick give
@@ -205,8 +323,8 @@ makes one SAT variable for each bit of each number, and solves the clauses with 
 
 The SMT-LIB logic is `QF_BV`. Its numbers are bit-vectors: `(_ BitVec 32)` is a 32-bit number.
 The operators include `bvadd`, `bvsub`, `bvmul`, `bvand`, `bvor`, `bvxor`, `bvnot`, `bvneg`, the
-comparisons (`bvult`, `bvslt` and the others), `concat` and `extract`. Division, remainder and
-shifts are not there yet.
+shifts `bvshl`, `bvlshr` and `bvashr`, the comparisons (`bvult`, `bvslt` and the others), `concat`
+and `extract`. Division and remainder are not there yet.
 
 This program factors 143, and tests two claims about `+`, `|`, `&` and `^`
 (`book_smt_bit_vectors.vx`):
@@ -223,8 +341,8 @@ sat
  (y #x000d))
 unsat
 sat
-((a #x40000000)
- (b #xfffffffe))
+((a #x7ffffffe)
+ (b #x7ffffffe))
 ```
 
 - `get-value` gives values in hexadecimal: `x` is 11 and `y` is 13, and 11 × 13 = 143.
@@ -233,8 +351,9 @@ sat
 - To prove a fact for every value, assert that the fact is false. If the answer is `unsat`, no
   value makes the fact false. So `a + b == (a | b) + (a & b)` holds for each of the 2^64 pairs of
   32-bit numbers.
-- `a + b == a ^ b` does not hold. For the values above, `a + b` is `#x3ffffffe` and `a ^ b` is
-  `#xbffffffe`. Bit 30 is 1 in both numbers, so its carry changes bit 31 of the sum.
+- `a + b == a ^ b` does not hold. For the values above, `a + b` is `#xfffffffc` and `a ^ b` is
+  `#x00000000`. Each bit that is 1 in both numbers gives a carry to the next bit of the sum, and
+  `^` has no carry.
 
 After `(set-option :produce-proofs true)`, `(get-proof)` gives the LRAT proof of an `unsat`
 answer.

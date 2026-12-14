@@ -1,0 +1,13 @@
+// A function returns `&mut 4i64`, a `&mut` reference to a value that exists only during the call.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/return-ref-to-temporary.rs.
+//
+// RUST: E0515
+// VX: E4005
+fn bar() -> &mut i64 {
+  return &mut 4i64;
+}
+
+fn main() -> i32 {
+  *bar() = 5i64;
+  return 0;
+}

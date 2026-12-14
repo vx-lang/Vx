@@ -1,0 +1,16 @@
+// A `for` loop walks over a vector, and its body assigns to an element of the same vector.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/borrowck-for-loop-head-linkage.rs.
+//
+// RUST: E0502
+// VX: E4003
+import std::vec;
+
+fn main() -> i32 {
+  let mut v = Vec<i64>::new();
+  v.push(1i64);
+  v.push(2i64);
+  for x in v.iter() {
+    v[1] = 5i64;
+  }
+  return 0;
+}

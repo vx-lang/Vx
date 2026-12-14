@@ -176,12 +176,14 @@ pub fn channel<T : Send + Owned>(n : i64, at : Caller) -> (Sender<T>, Receiver<T
   for i in 0..n {
     unsafe { words[SLOTS + i] = AtomicI64::new(2 * i); }
   }
-  return (Sender<T> {
-    words : words, data : data, cap : n, made : at.location
-  },
-  Receiver<T> {
-    words : words, data : data, cap : n, made : at.location
-  });
+  return (
+    Sender<T> {
+      words : words, data : data, cap : n, made : at.location
+    },
+    Receiver<T> {
+      words : words, data : data, cap : n, made : at.location
+    }
+  );
 }
 
 /// The word `i` of a channel.
