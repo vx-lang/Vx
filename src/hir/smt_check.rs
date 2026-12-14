@@ -13,7 +13,8 @@
 // - For `unsat`, it makes the clauses of the assertions itself. Each lemma of the simplex in
 //   `get-proof` must follow from its certificate, a tree of Farkas certificates that
 //   src/hir/farkas.rs checks. Each product lemma must be the clause of a tangent plane of a
-//   product. Then the LRAT proof of `get-proof` must refute the clauses and the lemmas.
+//   product, or the clause that makes two products equal when their sums are equal up to their
+//   signs. Then the LRAT proof of `get-proof` must refute the clauses and the lemmas.
 //
 // So a bug in the solver can make a check fail, but it cannot make vxc accept a false answer. The
 // translation follows the rules at the top of stdlib/std/algo/smt.vx, so that the clauses and
@@ -862,6 +863,7 @@ impl Query {
             divisions: FxHashMap::default(),
             products: FxHashMap::default(),
             product_of: FxHashMap::default(),
+            ites: FxHashMap::default(),
         };
         for (&c, fixes) in conjuncts.iter().zip(fixes) {
             if !fixes {
@@ -1246,6 +1248,8 @@ struct Blaster {
     products: FxHashMap<(Sum, Sum), usize>,
     /// The two sums of each product, by its variable `p`.
     product_of: FxHashMap<usize, (Sum, Sum)>,
+    /// The sum of each Int `ite`, by the literal of its condition and its two sums.
+    ites: FxHashMap<(i32, Sum, Sum), Sum>,
 }
 
 /// A sum of integer variables of the simplex plus a constant. The variables are in order, and no
@@ -1679,6 +1683,53 @@ impl Blaster {
         Ok(vec![la, lb, le])
     }
 
+    /// The clause of the equality lemma of form `form`, 1 or 2, of the products with the variables
+    /// `p` and `q`, with the swap `swap` and the signs `u` and `v`, as `Session::add_equality`
+    /// makes it. Makes the atoms that the solver made for it.
+    fn equal_clause(
+        &mut self,
+        p: usize,
+        q: usize,
+        swap: bool,
+        u: i32,
+        v: i32,
+        form: u8,
+    ) -> Result<Vec<i32>, LemmaError> {
+        let sums = |b: &Self, var: usize| {
+            b.product_of
+                .get(&var)
+                .cloned()
+                .ok_or(LemmaError::NotAProduct { var })
+        };
+        let (a, b) = sums(self, p)?;
+        let (c, e) = sums(self, q)?;
+        let (x, y) = if swap { (e, c) } else { (c, e) };
+        let one = BigInt::one();
+        let minus_one = -&one;
+        let zero = BigInt::zero();
+        // `p` is `a * b`, and `q` is `x * y`. So when `a` is `u * x` and `b` is `v * y`, `p` is
+        // `u * v * q`.
+        let d = combine(&a, &one, Some((&x, &BigInt::from(-u))));
+        let f = combine(&b, &one, Some((&y, &BigInt::from(-v))));
+        let g = combine(
+            &var_sum(p),
+            &one,
+            Some((&var_sum(q), &BigInt::from(-u * v))),
+        );
+        let lits = [
+            self.le_literal(&d, &minus_one),
+            -self.le_literal(&d, &zero),
+            self.le_literal(&f, &minus_one),
+            -self.le_literal(&f, &zero),
+            if form == 1 {
+                self.le_literal(&g, &zero)
+            } else {
+                -self.le_literal(&g, &minus_one)
+            },
+        ];
+        Ok(lits.into_iter().filter(|&l| l != FALSE).collect())
+    }
+
     /// The sum of the Int term `(ite c a b)` at `t`, as `Session::int_ite` makes it.
     fn int_ite(&mut self, q: &Query, t: usize) -> Sum {
         let args = &q.terms[t].args;
@@ -1691,10 +1742,16 @@ impl Blaster {
         if c == FALSE {
             return sb;
         }
+        let key = (c, sa, sb);
+        if let Some(s) = self.ites.get(&key) {
+            return s.clone();
+        }
+        let (c, sa, sb) = key.clone();
         let one = BigInt::one();
         let minus_one = -&one;
         let zero = BigInt::zero();
         let sv = var_sum(self.new_int_var());
+        self.ites.insert(key, sv.clone());
         let da = combine(&sv, &one, Some((&sa, &minus_one)));
         let db = combine(&sv, &one, Some((&sb, &minus_one)));
         let a_most = self.le_literal(&da, &zero);
@@ -2015,6 +2072,9 @@ pub enum LemmaError {
     NotAProduct { var: usize },
     /// The literals of a product lemma are not `expected`, the clause of its form at its point.
     NotTheTangent { expected: Vec<i32> },
+    /// The literals of an equality lemma are not `expected`, the clause of its form for its two
+    /// products, swap and signs.
+    NotTheEquality { expected: Vec<i32> },
 }
 
 /// A lemma of `get-proof`: a clause from the simplex, with the tree of certificates that shows
@@ -2041,20 +2101,33 @@ enum ProofLemma {
         t: BigInt,
         form: u8,
     },
+    /// `(product <id> <literals> (equal <p> <q> <w> <u> <v> <form>))`: the equality lemma of form
+    /// `form` of the products with the variables `p` and `q`, with the swap `w` and the signs `u`
+    /// and `v`.
+    Equal {
+        id: usize,
+        clause: Vec<i32>,
+        p: usize,
+        q: usize,
+        swap: bool,
+        u: i32,
+        v: i32,
+        form: u8,
+    },
 }
 
 impl ProofLemma {
     fn id(&self) -> usize {
         match self {
             ProofLemma::Simplex(l) => l.id,
-            ProofLemma::Product { id, .. } => *id,
+            ProofLemma::Product { id, .. } | ProofLemma::Equal { id, .. } => *id,
         }
     }
 
     fn clause(&self) -> &[i32] {
         match self {
             ProofLemma::Simplex(l) => &l.clause,
-            ProofLemma::Product { clause, .. } => clause,
+            ProofLemma::Product { clause, .. } | ProofLemma::Equal { clause, .. } => clause,
         }
     }
 }
@@ -2129,7 +2202,8 @@ fn parse_integer(s: &Sexp<'_>) -> Result<BigInt, String> {
     a.parse().map_err(|_| format!("not an integer: {a}"))
 }
 
-/// Reads one `(product <id> <literals> (tangent <p> <s> <t> <form>))`.
+/// Reads one `(product <id> <literals> (tangent <p> <s> <t> <form>))`, or one
+/// `(product <id> <literals> (equal <p> <q> <w> <u> <v> <form>))`.
 fn parse_product(l: &[Sexp<'_>]) -> Result<ProofLemma, String> {
     let id = parse_index(l.get(1).ok_or("expected (product <id>")?)?;
     let mut clause = Vec::new();
@@ -2139,8 +2213,33 @@ fn parse_product(l: &[Sexp<'_>]) -> Result<ProofLemma, String> {
         i += 1;
     }
     let (Some(Sexp::List(t)), None) = (l.get(i), l.get(i + 1)) else {
-        return Err(format!("product lemma {id} needs one (tangent"));
+        return Err(format!("product lemma {id} needs one (tangent or (equal"));
     };
+    if let [Sexp::Atom("equal"), p, q, w, u, v, form] = t.as_slice() {
+        let sign = |s: &Sexp<'_>| match atom(s)? {
+            "1" => Ok(1),
+            "-1" => Ok(-1),
+            other => Err(format!("equality lemma {id}: no sign {other}")),
+        };
+        return Ok(ProofLemma::Equal {
+            id,
+            clause,
+            p: parse_index(p)?,
+            q: parse_index(q)?,
+            swap: match atom(w)? {
+                "0" => false,
+                "1" => true,
+                other => return Err(format!("equality lemma {id}: no swap {other}")),
+            },
+            u: sign(u)?,
+            v: sign(v)?,
+            form: match atom(form)? {
+                "1" => 1,
+                "2" => 2,
+                other => return Err(format!("equality lemma {id}: no form {other}")),
+            },
+        });
+    }
     let [Sexp::Atom("tangent"), p, s, t, form] = t.as_slice() else {
         return Err(format!(
             "product lemma {id}: expected (tangent <p> <s> <t> <form>)"
@@ -2478,6 +2577,20 @@ impl Query {
                     } => match b.tangent_clause(*p, s, t, *form) {
                         Ok(expected) if expected == *clause => None,
                         Ok(expected) => Some(LemmaError::NotTheTangent { expected }),
+                        Err(e) => Some(e),
+                    },
+                    ProofLemma::Equal {
+                        clause,
+                        p,
+                        q,
+                        swap,
+                        u,
+                        v,
+                        form,
+                        ..
+                    } => match b.equal_clause(*p, *q, *swap, *u, *v, *form) {
+                        Ok(expected) if expected == *clause => None,
+                        Ok(expected) => Some(LemmaError::NotTheEquality { expected }),
                         Err(e) => Some(e),
                     },
                 }
@@ -3410,6 +3523,91 @@ mod tests {
     fn a_product_keeps_its_sums_in_the_order_of_the_query() {
         let query = PRODUCT.replace("(* x y)", "(* y x)");
         assert_eq!(check_unsat(&query, PRODUCT_Y_X_PROOF), Ok(()));
+    }
+
+    /// `x * y + v * x != 0`, where `v` is the `ite` of `y < 0` with `-y` in both branches, and the
+    /// proof of std::algo::smt that no values fit. The product `x * y` is variable 2 of the
+    /// simplex, and `v * x` is variable 5. Each equality lemma swaps the sums of variable 5, so
+    /// its `D` is `x - x`, and the lemma leaves out its two literals. With `F` for `y - v` or
+    /// `y + v`, lemmas 11 and 14 are `(F <= -1) (F >= 1) (p - q <= 0)` and
+    /// `(F <= -1) (F >= 1) (p + q <= 0)`.
+    const EQUAL: &str = "(set-logic QF_NIA)\n(declare-const x Int)\n(declare-const y Int)\n\
+                         (assert (distinct (+ (* x y) (* (ite (< y 0) (- y) (- y)) x)) 0))\n";
+    const EQUAL_PROOF: &str = "(lemma 10 -6 5\n (leaf (1 6) (1 -5)))\n\
+                               (product 11 8 -9 10\n (equal 2 5 1 1 1 1))\n\
+                               (product 12 8 -9 -11\n (equal 2 5 1 1 1 2))\n\
+                               (lemma 13 -11 10\n (leaf (1 11) (1 -10)))\n\
+                               (product 14 4 -3 5\n (equal 2 5 1 1 -1 1))\n\
+                               (product 15 4 -3 -6\n (equal 2 5 1 1 -1 2))\n\
+                               16 6 -5 0 9 8 0\n\
+                               17 3 0 2 4 0\n\
+                               18 -4 0 3 5 0\n\
+                               19 5 0 18 17 14 0\n\
+                               20 6 0 19 16 0\n\
+                               21 0 18 20 17 15 0\n";
+
+    /// The answer of the checker for `EQUAL_PROOF` with `from` replaced by `to`.
+    fn equal_with(from: &str, to: &str) -> Result<(), Rejected> {
+        assert!(EQUAL_PROOF.contains(from), "{from}");
+        check_unsat(EQUAL, &EQUAL_PROOF.replacen(from, to, 1))
+    }
+
+    #[test]
+    fn a_proof_with_equality_lemmas_of_two_products_passes() {
+        assert_eq!(check_unsat(EQUAL, EQUAL_PROOF), Ok(()));
+    }
+
+    #[test]
+    fn each_wrong_equality_lemma_is_rejected() {
+        let lemma_14 = |error| Err(Rejected::Lemma { id: 14, error });
+        // With the sign 1 in place of -1, lemma 14 is the clause of lemma 11.
+        assert_eq!(
+            equal_with("(equal 2 5 1 1 -1 1)", "(equal 2 5 1 1 1 1)"),
+            lemma_14(LemmaError::NotTheEquality {
+                expected: vec![8, -9, 10]
+            })
+        );
+        // Without the swap, `D` is `x - v` and `F` is `y + x`, with the new atoms 12 to 15.
+        assert_eq!(
+            equal_with("(equal 2 5 1 1 -1 1)", "(equal 2 5 0 1 -1 1)"),
+            lemma_14(LemmaError::NotTheEquality {
+                expected: vec![12, -13, 14, -15, 5]
+            })
+        );
+        // Form 2 has `p + q >= 0`, the negation of atom 6.
+        assert_eq!(
+            equal_with("(equal 2 5 1 1 -1 1)", "(equal 2 5 1 1 -1 2)"),
+            lemma_14(LemmaError::NotTheEquality {
+                expected: vec![4, -3, -6]
+            })
+        );
+        // Variable 1 of the simplex is `y`, not a product.
+        assert_eq!(
+            equal_with("(equal 2 5 1 1 -1 1)", "(equal 1 5 1 1 -1 1)"),
+            lemma_14(LemmaError::NotAProduct { var: 1 })
+        );
+        assert_eq!(
+            equal_with("(equal 2 5 1 1 -1 1)", "(equal 2 5 1 1 2 1)"),
+            Err(Rejected::LemmaFormat("equality lemma 14: no sign 2".into()))
+        );
+        assert_eq!(
+            equal_with("(equal 2 5 1 1 -1 1)", "(equal 2 5 2 1 -1 1)"),
+            Err(Rejected::LemmaFormat("equality lemma 14: no swap 2".into()))
+        );
+        assert_eq!(
+            equal_with("(equal 2 5 1 1 -1 1)", "(equal 2 5 1 1 -1 3)"),
+            Err(Rejected::LemmaFormat("equality lemma 14: no form 3".into()))
+        );
+    }
+
+    #[test]
+    fn two_copies_of_an_int_ite_are_one_variable() {
+        // Both sides of `distinct` have the variable of the first `ite`, so the assertion is the
+        // constant false, clause 6, after the four clauses of the `ite`. With a variable for each
+        // copy, clause 6 would be a clause of the second `ite`, and step 7 would fail.
+        let query = "(set-logic QF_LIA)\n(declare-const x Int)\n\
+                     (assert (distinct (ite (< x 0) (- x) x) (ite (< x 0) (- x) x)))\n";
+        assert_eq!(check_unsat(query, "7 0 1 6 0\n"), Ok(()));
     }
 
     #[test]
