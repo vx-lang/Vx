@@ -4494,6 +4494,16 @@ impl<'a> TypeChecker<'a> {
                     Type::Borrow { inner, .. } => inner.as_ref(),
                     ty => ty,
                 };
+                // `v.map(|x| ..)` on a vector: `x` has the lane type.
+                if let Type::Simd(el_ty, _) = tensor_ty {
+                    if _method.as_ref() == "map" && args.len() == 1 {
+                        if let Expr::Closure(c) = &mut args[0] {
+                            if c.params.len() == 1 && c.params[0].1 == Type::Unknown {
+                                c.params[0].1 = Type::Scalar(el_ty.clone());
+                            }
+                        }
+                    }
+                }
                 if let Type::Tensor(el_ty, _, _) = tensor_ty {
                     if _method.as_ref() == "map" && args.len() == 1 {
                         if let Expr::Closure(c) = &mut args[0] {
@@ -5585,6 +5595,58 @@ impl<'a> TypeChecker<'a> {
         target
     }
 
+    /// The element type of `t.map(f)` or `v.map(f)`: what `f` returns for one element of type
+    /// `el`. `f` is a closure, or the name of a function with one parameter of type `el`. A local
+    /// variable that holds a function is refused: the code generators call `f` by its name.
+    fn check_map_function(&mut self, arg: &mut Expr, el: &ElementType) -> ElementType {
+        let named = match &*arg {
+            Expr::Identifier(id) if self.lookup(&id.name).is_none() => Some(id.name.clone()),
+            _ => None,
+        };
+        let arg_ty = self.check_expr_type(arg);
+        let returns = match (&arg_ty, named) {
+            (Type::Struct(name, _), _) if name.starts_with("Closure_") => self
+                .mono
+                .closure_signatures
+                .get(name)
+                .map(|(_, ret)| ret.clone()),
+            (Type::Function(params, ret, unsafe_fn), Some(name)) => {
+                if *unsafe_fn {
+                    self.errors
+                        .push(format!("map cannot call `{name}`, which is an `unsafe fn`"));
+                    None
+                } else if params.as_slice() != [Type::Scalar(el.clone())] {
+                    let shown: Vec<String> = params.iter().map(|p| p.to_string()).collect();
+                    self.errors.push(format!(
+                        "map calls its function with one {el}, but `{name}` takes ({})",
+                        shown.join(", ")
+                    ));
+                    None
+                } else {
+                    Some((**ret).clone())
+                }
+            }
+            _ => {
+                self.errors.push(format!(
+                    "map takes a closure or the name of a function, got {arg_ty}"
+                ));
+                None
+            }
+        };
+        // The result has the receiver's shape and the function's result type.
+        match returns {
+            Some(Type::Scalar(e)) => e,
+            None | Some(Type::Unknown) => el.clone(),
+            Some(ret) => {
+                self.errors.push(format!(
+                    "map builds its result from what its function returns, so the function \
+                     must return a number or a bool, not {ret}"
+                ));
+                el.clone()
+            }
+        }
+    }
+
     pub(crate) fn resolve_intrinsic_method(
         &mut self,
         base_ty: &Type,
@@ -5610,6 +5672,16 @@ impl<'a> TypeChecker<'a> {
                 }
                 return Some((Type::Struct("Option".into(), None), false));
             }
+        }
+        // `v.map(f)` on a vector: a vector with as many lanes, each `f` of the lane.
+        if let (Type::Simd(el_ty, lanes), "map") = (base_ty, _method) {
+            let [arg] = args else {
+                self.errors
+                    .push("map takes one argument: a closure or a function".to_string());
+                return Some((base_ty.clone(), false));
+            };
+            let elem = self.check_map_function(arg, el_ty);
+            return Some((Type::Simd(elem, *lanes), false));
         }
 
         if let Type::Tensor(el_ty, dims, top) = base_ty {
@@ -5639,37 +5711,12 @@ impl<'a> TypeChecker<'a> {
                 }
                 return Some((base_ty.clone(), true));
             } else if _method == "map" {
-                if args.len() != 1 {
+                let [arg] = args else {
                     self.errors
-                        .push("map requires exactly 1 argument (the closure)".to_string());
+                        .push("map takes one argument: a closure or a function".to_string());
                     return Some((base_ty.clone(), false));
-                }
-
-                let arg_ty = self.check_expr_type(&mut args[0]);
-                let returns = match &arg_ty {
-                    Type::Struct(name, _) if name.starts_with("Closure_") => self
-                        .mono
-                        .closure_signatures
-                        .get(name)
-                        .map(|(_, ret)| ret.clone()),
-                    _ => {
-                        self.errors
-                            .push(format!("map expects a closure, got {}", arg_ty));
-                        None
-                    }
                 };
-                // The result has the receiver's shape and the closure's result type.
-                let elem = match returns {
-                    Some(Type::Scalar(e)) => e,
-                    None | Some(Type::Unknown) => el_ty.clone(),
-                    Some(ret) => {
-                        self.errors.push(format!(
-                            "map makes a tensor of what its closure returns, so the closure \
-                             must return a number or a bool, not {ret}"
-                        ));
-                        el_ty.clone()
-                    }
-                };
+                let elem = self.check_map_function(arg, el_ty);
                 return Some((Type::Tensor(elem, dims.clone(), top.clone()), false));
             } else if _method == "reduce" && args.len() == 2 {
                 // The one-argument form is `Iterator::reduce`, which `t.iter()` (rewritten to `t`)

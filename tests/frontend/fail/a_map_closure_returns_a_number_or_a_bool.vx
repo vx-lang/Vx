@@ -17,7 +17,7 @@ struct Pair {
 
 fn main() -> i32 {
   let t : Tensor<f32, [4]> = [1.0, 2.0, 3.0, 4.0];
-  // CHECK: Error at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: map makes a tensor of what its closure returns, so the closure must return a number or a bool, not Pair
+  // CHECK: Error at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: map builds its result from what its function returns, so the function must return a number or a bool, not Pair
   let _pairs = t.map(| x : f32 | Pair {
     a : x, b : x
   });

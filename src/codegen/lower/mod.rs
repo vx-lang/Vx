@@ -1550,58 +1550,120 @@ pub fn generate_match_chain<'c>(
     Ok(block)
 }
 
+/// The function that `t.map(f)` or `v.map(f)` calls for each element, and the argument that
+/// goes before the element. A closure's adapter takes a pointer to the closure, which this
+/// stores on the stack. A named function takes the element alone.
+fn map_callee<'c>(
+    gen: &mut MeliorGenerator<'c>,
+    block: melior::ir::BlockRef<'c, 'c>,
+    f: &Expr,
+) -> Result<(String, Option<Value<'c, 'c>>, melior::ir::BlockRef<'c, 'c>), LowerError> {
+    if let Expr::Identifier(id) = f {
+        if !gen.env.contains_key(&id.name) && gen.functions.contains_key(&id.name) {
+            return Ok((id.name.to_string(), None, block));
+        }
+    }
+    let (closure_val, closure_ty, block) = gen.generate_expr(f, block)?;
+    let i32_ty = gen.i32_ty;
+    let c1_op = OperationBuilder::new("arith.constant", gen.loc())
+        .add_results(&[i32_ty])
+        .add_attributes(&[(
+            Identifier::new(gen.context, "value"),
+            IntegerAttribute::new(i32_ty, 1).into(),
+        )])
+        .build()?;
+    let c1 = block.append_operation(c1_op).result(0)?.into();
+    let alloca_op = OperationBuilder::new("llvm.alloca", gen.loc())
+        .add_operands(&[c1])
+        .add_results(&[gen.ptr_ty])
+        .add_attributes(&[(
+            Identifier::new(gen.context, "elem_type"),
+            TypeAttribute::new(closure_ty).into(),
+        )])
+        .build()?;
+    let alloca_ptr = block.append_operation(alloca_op).result(0)?.into();
+    let store_op = OperationBuilder::new("llvm.store", gen.loc())
+        .add_operands(&[closure_val, alloca_ptr])
+        .build()?;
+    block.append_operation(store_op);
+    let struct_name = crate::codegen::generator::llvm_struct_name(closure_ty)
+        .ok_or_else(|| LowerError::from(format!("map takes a closure, not a {closure_ty}")))?;
+    Ok((format!("{struct_name}_call"), Some(alloca_ptr), block))
+}
+
+/// A call of the function of a `map` on one element `x`, in `block`.
+fn map_call<'c>(
+    gen: &MeliorGenerator<'c>,
+    block: &melior::ir::Block<'c>,
+    callee: &str,
+    env: Option<Value<'c, 'c>>,
+    x: Value<'c, 'c>,
+    out_el: Type<'c>,
+) -> Result<Value<'c, 'c>, LowerError> {
+    let operands: Vec<Value> = env.into_iter().chain([x]).collect();
+    let call_op = OperationBuilder::new("func.call", gen.loc())
+        .add_operands(&operands)
+        .add_attributes(&[(
+            Identifier::new(gen.context, "callee"),
+            FlatSymbolRefAttribute::new(gen.context, callee).into(),
+        )])
+        .add_results(&[out_el])
+        .build()?;
+    Ok(block.append_operation(call_op).result(0)?.into())
+}
+
+/// `t.map(f)` on a tensor is a `linalg.generic` whose body calls `f`. `v.map(f)` on a vector
+/// calls `f` once for each lane. The result has the source's shape and `f`'s result type.
 pub(crate) fn lower_map_call<'c>(
     gen: &mut MeliorGenerator<'c>,
     block: melior::ir::BlockRef<'c, 'c>,
     args: &[Expr],
 ) -> Result<(Value<'c, 'c>, Type<'c>, melior::ir::BlockRef<'c, 'c>), LowerError> {
     let (tensor_val, tensor_ty, block) = gen.generate_expr(&args[0], block)?;
-    // args[1] is the closure
-    // We need to fetch the closure's function and invoke it inside a linalg.generic.
+    let (callee, env, block) = map_callee(gen, block, &args[1])?;
+    let returns = gen.functions.get(callee.as_str()).map(|(ret, _)| *ret);
+    if tensor_ty.is_vector() {
+        let vector = expr::VectorType(tensor_ty);
+        let (Ok(DimSize::Static(lanes)), Some(out_el)) = (vector.dim_size(0), returns) else {
+            return Err(LowerError::from(format!(
+                "map on the vector type {tensor_ty} has no lowering on the AST code generator"
+            )));
+        };
+        let lane_ty = vector.element();
+        let out_ty = Type::vector(&[lanes], out_el);
+        let mut result: Option<Value> = None;
+        for k in 0..lanes {
+            let position = Attribute::parse(gen.context, &format!("array<i64: {k}>"))
+                .ok_or_else(|| LowerError::from("a lane position".to_string()))?;
+            let lane = OperationBuilder::new("vector.extract", gen.loc())
+                .add_operands(&[tensor_val])
+                .add_results(&[lane_ty])
+                .add_attributes(&[(Identifier::new(gen.context, "static_position"), position)])
+                .build()?;
+            let lane: Value = block.append_operation(lane).result(0)?.into();
+            let y = map_call(gen, &block, &callee, env, lane, out_el)?;
+            let next = match result {
+                None => OperationBuilder::new("vector.broadcast", gen.loc())
+                    .add_operands(&[y])
+                    .add_results(&[out_ty])
+                    .build()?,
+                Some(v) => OperationBuilder::new("vector.insert", gen.loc())
+                    .add_operands(&[y, v])
+                    .add_results(&[out_ty])
+                    .add_attributes(&[(Identifier::new(gen.context, "static_position"), position)])
+                    .build()?,
+            };
+            result = Some(block.append_operation(next).result(0)?.into());
+        }
+        let result =
+            result.ok_or_else(|| LowerError::from("a vector with no lanes".to_string()))?;
+        return Ok((result, out_ty, block));
+    }
     if let Ok(memref) = MemRefType::try_from(tensor_ty) {
         let el_ty = memref.element();
         let rank = memref.rank();
-
-        // We need to call the closure!
-        // args[1] is the closure expression (StructInitExpr for Closure_N).
-        let (closure_val, closure_ty, block) = gen.generate_expr(&args[1], block)?;
-
-        // Allocate it on stack to get a pointer
-        let ptr_ty = gen.ptr_ty;
-        let i32_ty = gen.i32_ty;
-        let c1_op = OperationBuilder::new("arith.constant", gen.loc())
-            .add_results(&[i32_ty])
-            .add_attributes(&[(
-                Identifier::new(gen.context, "value"),
-                IntegerAttribute::new(i32_ty, 1).into(),
-            )])
-            .build()?;
-        let c1 = block.append_operation(c1_op).result(0)?.into();
-
-        let alloca_op = OperationBuilder::new("llvm.alloca", gen.loc())
-            .add_operands(&[c1])
-            .add_results(&[ptr_ty])
-            .add_attributes(&[(
-                Identifier::new(gen.context, "elem_type"),
-                TypeAttribute::new(closure_ty).into(),
-            )])
-            .build()?;
-        let alloca_ptr = block.append_operation(alloca_op).result(0)?.into();
-
-        let store_op = OperationBuilder::new("llvm.store", gen.loc())
-            .add_operands(&[closure_val, alloca_ptr])
-            .build()?;
-        block.append_operation(store_op);
-
-        // Extract invoke method name
-        let struct_name = crate::codegen::generator::llvm_struct_name(closure_ty)
-            .ok_or_else(|| LowerError::from(format!("map takes a closure, not a {closure_ty}")))?;
-        let invoke_method = format!("{}_call", struct_name);
-        // The result has the tensor's shape and the closure's result type.
-        let out_el = gen
-            .functions
-            .get(invoke_method.as_str())
-            .map_or(el_ty, |(ret, _)| *ret);
+        // The result has the tensor's shape and the function's result type.
+        let out_el = returns.unwrap_or(el_ty);
         let out_ty: Type = if out_el == el_ty {
             tensor_ty
         } else {
@@ -1648,27 +1710,11 @@ pub(crate) fn lower_map_call<'c>(
         let region = Region::new();
         let block_generic = melior::ir::Block::new(&[(el_ty, gen.loc()), (out_el, gen.loc())]);
 
-        let call_op = OperationBuilder::new("func.call", gen.loc())
-            .add_operands(&[
-                alloca_ptr,
-                block_generic
-                    .argument(0)
-                    .map_err(|_| {
-                        crate::codegen::lower::LowerError::from(format!(
-                            "Missing argument {} block",
-                            0
-                        ))
-                    })?
-                    .into(),
-            ])
-            .add_attributes(&[(
-                Identifier::new(gen.context, "callee"),
-                FlatSymbolRefAttribute::new(gen.context, &invoke_method).into(),
-            )])
-            .add_results(&[out_el])
-            .build()?;
-
-        let call_res = block_generic.append_operation(call_op).result(0)?.into();
+        let element: Value = block_generic
+            .argument(0)
+            .map_err(|_| LowerError::from("a block with no element argument".to_string()))?
+            .into();
+        let call_res = map_call(gen, &block_generic, &callee, env, element, out_el)?;
 
         let yield_op = OperationBuilder::new("linalg.yield", gen.loc())
             .add_operands(&[call_res])
