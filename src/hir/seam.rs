@@ -771,7 +771,7 @@ mod tests {
     fn an_obligation_that_z3_cannot_read_is_an_error_not_a_verdict() {
         // z3 reports an error for the name it does not know. It still answers the
         // `check-sat`, about the assertions that are left.
-        let mut s = Solver::new();
+        let mut s = Solver::z3();
         let verdict = s.query("(assert (= tag_unknown CONST))\n(check-sat)\n");
         assert!(
             matches!(&verdict, Err(e) if e.contains("z3 did not accept the obligation")),
