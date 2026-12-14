@@ -522,6 +522,18 @@ impl SmtProver {
                     BinaryOp::Mul => "*",
                     _ => return Err(format!("the `{:?}` operator", b.op)),
                 };
+                // An operation on two constants is a constant when the type holds the result, so
+                // that the element `a[3 + 1]` has the name of `a[4]`.
+                if let (Some(a), Some(c), Some(t)) = (smt_integer(&lhs), smt_integer(&rhs), &ty) {
+                    let exact = match b.op {
+                        BinaryOp::Add => a.checked_add(c),
+                        BinaryOp::Sub => a.checked_sub(c),
+                        _ => a.checked_mul(c),
+                    };
+                    if let Some(exact) = exact.filter(|e| type_holds(t, *e)) {
+                        return Ok(smt_number(exact));
+                    }
+                }
                 if b.op == BinaryOp::Mul
                     && smt_constant_magnitude(&lhs).is_none()
                     && smt_constant_magnitude(&rhs).is_none()
@@ -671,6 +683,10 @@ impl SmtProver {
                 expect(want, Sort::Int)?;
                 let value =
                     self.lower_expr(&c.expr, type_of, Some(from.clone()), Some(Sort::Int))?;
+                // A constant that `to` holds keeps its value: `3i64 as usize` is 3.
+                if smt_integer(&value).is_some_and(|v| type_holds(&to, v)) {
+                    return Ok(value);
+                }
                 if keeps_every_value(&from, &to) {
                     Ok(value)
                 } else if to == ElementType::USize {
@@ -683,6 +699,13 @@ impl SmtProver {
                     wrap(value, Some(to))
                 }
             }
+            Expr::MethodCall(m) if matches!(m.method_name.as_ref(), "all" | "any") => Err(format!(
+                "`.{}(..)`, which the prover reads only as `range(a, b).{}(..)` with constant \
+                 `a` and `b`, and at most {} numbers in all",
+                m.method_name,
+                m.method_name,
+                crate::hir::check::range_quantifiers::MAX_RANGE_FACTS
+            )),
             _ => Err(format!("a `{}` expression", kind_name(expr))),
         }
     }
@@ -977,6 +1000,37 @@ fn solver_result(result: &str, successful_exit: bool) -> Result<bool, String> {
              {Z3_STEP_LIMIT} steps"
         )),
         _ => Err(format!("Unexpected z3 output: {result}")),
+    }
+}
+
+/// The value of `smt` when it is an integer constant, `5` or `(- 5)`.
+fn smt_integer(smt: &str) -> Option<i128> {
+    match smt.strip_prefix("(- ").and_then(|s| s.strip_suffix(')')) {
+        Some(digits) if is_decimal_digits(digits) => digits.parse::<i128>().ok()?.checked_neg(),
+        _ if is_decimal_digits(smt) => smt.parse().ok(),
+        _ => None,
+    }
+}
+
+/// `value` as an SMT term.
+fn smt_number(value: i128) -> String {
+    match value < 0 {
+        true => format!("(- {})", value.unsigned_abs()),
+        false => value.to_string(),
+    }
+}
+
+/// Whether the integer type `ty` holds `value`. A `usize` holds 0 to `i64::MAX`.
+fn type_holds(ty: &ElementType, value: i128) -> bool {
+    let Some(bits) = ty.int_bits().filter(|_| *ty != ElementType::Bool) else {
+        return false;
+    };
+    match ty {
+        ElementType::USize => (0..=i128::from(i64::MAX)).contains(&value),
+        t if t.is_signed_int() => {
+            bits >= 128 || (-(1i128 << (bits - 1))..1i128 << (bits - 1)).contains(&value)
+        }
+        _ => value >= 0 && (bits >= 127 || value < 1i128 << bits),
     }
 }
 
