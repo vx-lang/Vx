@@ -1763,10 +1763,7 @@ impl<'a> TypeChecker<'a> {
                 self.indexed_name = None;
                 if let Some((name, mut path)) = place {
                     if !self.borrow.skip_borrow_check && !self.speculating {
-                        crate::hir::places::push_path_element(
-                            &mut path,
-                            crate::hir::places::index_element(idx),
-                        );
+                        crate::hir::places::push_index(&mut path, idx);
                         let live = self.borrow.live_borrows(&name).to_vec();
                         let conflict = live.iter().find(|b| {
                             b.is_mut && crate::hir::places::paths_may_alias(&path, &b.path)
@@ -2409,10 +2406,7 @@ impl<'a> TypeChecker<'a> {
             }
             Expr::IndexAccess(i) => {
                 let (root, mut path) = self.reborrow_base_and_path(&i.base)?;
-                crate::hir::places::push_path_element(
-                    &mut path,
-                    crate::hir::places::index_element(&i.index),
-                );
+                crate::hir::places::push_index(&mut path, &i.index);
                 Some((root, path))
             }
             _ => None,

@@ -1,0 +1,99 @@
+//===- ranges_that_may_overlap_are_one_borrow.vx - Vx Compiler ---*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A mutable view needs exclusive access to every row that the range may include.
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+// RUN: not vxc %s 2>&1 | FileCheck %s --check-prefix=COUNT
+// CHECK-DAG: E4004] at {{.*}}ranges_that_may_overlap_are_one_borrow.vx:27:3: Cannot borrow 'q' because it is already borrowed as mutable.
+// CHECK-DAG: E4004] at {{.*}}ranges_that_may_overlap_are_one_borrow.vx:36:3: Cannot borrow 'q' because it is already borrowed as mutable.
+// CHECK-DAG: E4004] at {{.*}}ranges_that_may_overlap_are_one_borrow.vx:45:3: Cannot borrow 'q' because it is already borrowed as mutable.
+// CHECK-DAG: E4004] at {{.*}}ranges_that_may_overlap_are_one_borrow.vx:54:3: Cannot borrow 'q' because it is already borrowed as mutable.
+// CHECK-DAG: E4004] at {{.*}}ranges_that_may_overlap_are_one_borrow.vx:63:3: Cannot borrow 'q' because it is already borrowed as mutable.
+// CHECK-DAG: E4004] at {{.*}}ranges_that_may_overlap_are_one_borrow.vx:72:3: Cannot borrow 'q' because it is already borrowed as mutable.
+// CHECK-DAG: E4004] at {{.*}}ranges_that_may_overlap_are_one_borrow.vx:86:18: Cannot borrow 'a' because it is already borrowed as mutable.
+// CHECK-DAG: E4003] at {{.*}}ranges_that_may_overlap_are_one_borrow.vx:93:3: Cannot borrow 'q' as mutable and as immutable in one call.
+//
+// COUNT-COUNT-8: Error[E400
+// COUNT-NOT: Error[E400
+
+fn overlapping_ranges() -> i32 {
+  let mut q = Tensor<f32, [4, 2]>::new();
+  let mut a = q[0..2];
+  let mut b = q[1..3];
+  a[1][0] = 1.0;
+  b[0][0] = 2.0;
+  return 0;
+}
+
+fn same_range() -> i32 {
+  let mut q = Tensor<f32, [4, 2]>::new();
+  let mut a = q[0..2];
+  let mut b = q[0..2];
+  a[0][0] = 1.0;
+  b[0][0] = 2.0;
+  return 0;
+}
+
+fn row_in_the_range() -> i32 {
+  let mut q = Tensor<f32, [4, 2]>::new();
+  let mut a = q[0..2];
+  let mut b = q[1];
+  a[1][0] = 1.0;
+  b[0] = 2.0;
+  return 0;
+}
+
+fn row_with_unknown_index(i : i32) -> i32 {
+  let mut q = Tensor<f32, [4, 2]>::new();
+  let mut a = q[0..2];
+  let mut b = q[i];
+  a[1][0] = 1.0;
+  b[0] = 2.0;
+  return 0;
+}
+
+fn same_row_through_a_range() -> i32 {
+  let mut q = Tensor<f32, [4, 2]>::new();
+  let mut a = q[1..3][1];
+  let mut b = q[2];
+  a[0] = 1.0;
+  b[0] = 2.0;
+  return 0;
+}
+
+fn unknown_row_of_a_range(i : i32) -> i32 {
+  let mut q = Tensor<f32, [4, 2]>::new();
+  let mut a = q[0..2][i];
+  let mut b = q[1];
+  a[0] = 1.0;
+  b[0] = 2.0;
+  return 0;
+}
+
+fn set<T>(a : &mut Tensor<f32, [2]>, _source : &T) -> void {
+  a[0] = 1.0;
+  return;
+}
+
+fn two_rows_of_one_range(i : i32, j : i32) -> i32 {
+  let mut q = Tensor<f32, [4, 2]>::new();
+  let mut a = q[0..2];
+  set(&mut a[i], &a[j]);
+  return 0;
+}
+
+fn row_and_its_first_element() -> i32 {
+  let mut q = Tensor<f32, [4, 2]>::new();
+  let mut a = q[0..2];
+  set(&mut a[1], &q[1][0]);
+  return 0;
+}
+
+fn main() -> i32 {
+  return 0;
+}
