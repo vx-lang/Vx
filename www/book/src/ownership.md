@@ -95,6 +95,7 @@ let r = &mut y;
 **Shared or exclusive, never both (E4002, E4003, E4004).** While a `&mut` borrow of `x` is still
 going to be used, `x` cannot be read, written or borrowed again. While a `&` borrow is still going
 to be used, `x` cannot be borrowed `&mut`. Two borrows passed to one call count as alive together.
+So do two borrows in one tuple or struct literal: `(&mut x, &x)` is an error (E4003).
 
 ```rust
 let m = &mut x;

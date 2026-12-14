@@ -664,3 +664,12 @@ let z = x + 2;  // OK: x can be used multiple times
 
 > [!NOTE]
 > The `transfer()` primitive uses **non-destructive copy semantics** at the sema level. It creates a DMA copy in the destination memory space without consuming the source variable. The source remains accessible in its original memory space.
+
+### Borrows that are alive together
+
+While a `&mut` borrow of a place is in use, no other borrow of that place can be. The borrows
+that one call passes are in use together, and so are the borrows in one tuple or struct literal.
+So `f(&mut x, &x)`, `(&mut x, &x)` and `Pair { a : &mut t, b : &t }` are errors (E4003), and
+`(&mut x, &mut x)` is E4004. Two fields do not overlap, so `(&mut p.x, &mut p.y)` is valid. So
+are two shared borrows, `(&x, &x)`. The chapter on ownership in the book gives the other borrow
+rules.
