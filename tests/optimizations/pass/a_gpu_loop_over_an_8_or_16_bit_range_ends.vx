@@ -1,0 +1,160 @@
+//===- a_gpu_loop_over_an_8_or_16_bit_range_ends.vx - Vx Compiler -*- Vx -*-===//
+// REQUIRES: nvidia-gpu
+// RUN: vxc %s --host default --machine fleet/h100-sxm.vx --run 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen --host default --machine fleet/h100-sxm.vx --run 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}0u8..200u8 ran 200 steps{{$}}
+// CHECK-NEXT: {{^}}0u8..255u8 ran 255 steps{{$}}
+// CHECK-NEXT: {{^}}3u8..100u8 ran 97 steps{{$}}
+// CHECK-NEXT: {{^}}0u16..65535u16 ran 65535 steps{{$}}
+// CHECK-NEXT: {{^}}65000u16..65535u16 ran 535 steps{{$}}
+// CHECK-NEXT: {{^}}10u16..1000u16 ran 990 steps{{$}}
+// CHECK-NEXT: {{^}}0u16..end with end 65535 ran 65535 steps{{$}}
+// CHECK-NEXT: {{^}}0i8..100i8 ran 100 steps{{$}}
+// CHECK-NEXT: {{^}}0i8..127i8 ran 127 steps{{$}}
+// CHECK-NEXT: {{^}}0i16..30000i16 ran 30000 steps{{$}}
+// CHECK-NEXT: {{^}}32000i16..32767i16 ran 767 steps{{$}}
+
+/// The number of elements of `o` that are 1.0.
+fn count(o : Tensor<f32, [65536], Memory::GPU_HBM>) -> f32 {
+  let back = transfer(o, Memory::CPU_DRAM);
+  let mut s = 0.0;
+  for i in 0..65536 {
+    s = s + back[i];
+  }
+  return s;
+}
+
+fn zeros() -> Tensor<f32, [65536], Memory::GPU_HBM> {
+  let mut o = unsafe { Tensor<f32, [65536], Memory::GPU_HBM>::uninit() };
+  spawn on(Topology::GPU) {
+    for i in 0..65536 {
+      o[i] = 0.0;
+    }
+  }
+  return o;
+}
+
+fn u8_0_to_200() -> f32 {
+  let mut o = zeros();
+  spawn on(Topology::GPU) {
+    for k in 0u8..200u8 {
+      o[k] = 1.0;
+    }
+  }
+  return count(o);
+}
+
+fn u8_0_to_255() -> f32 {
+  let mut o = zeros();
+  spawn on(Topology::GPU) {
+    for k in 0u8..255u8 {
+      o[k] = 1.0;
+    }
+  }
+  return count(o);
+}
+
+fn u8_3_to_100() -> f32 {
+  let mut o = zeros();
+  spawn on(Topology::GPU) {
+    for k in 3u8..100u8 {
+      o[k] = 1.0;
+    }
+  }
+  return count(o);
+}
+
+fn u16_0_to_65535() -> f32 {
+  let mut o = zeros();
+  spawn on(Topology::GPU) {
+    for k in 0u16..65535u16 {
+      o[k] = 1.0;
+    }
+  }
+  return count(o);
+}
+
+fn u16_65000_to_65535() -> f32 {
+  let mut o = zeros();
+  spawn on(Topology::GPU) {
+    for k in 65000u16..65535u16 {
+      o[k] = 1.0;
+    }
+  }
+  return count(o);
+}
+
+fn u16_10_to_1000() -> f32 {
+  let mut o = zeros();
+  spawn on(Topology::GPU) {
+    for k in 10u16..1000u16 {
+      o[k] = 1.0;
+    }
+  }
+  return count(o);
+}
+
+fn u16_0_to_end(end : u16) -> f32 {
+  let mut o = zeros();
+  spawn on(Topology::GPU) {
+    for k in 0u16..end {
+      o[k] = 1.0;
+    }
+  }
+  return count(o);
+}
+
+fn i8_0_to_100() -> f32 {
+  let mut o = zeros();
+  spawn on(Topology::GPU) {
+    for k in 0i8..100i8 {
+      o[k] = 1.0;
+    }
+  }
+  return count(o);
+}
+
+fn i8_0_to_127() -> f32 {
+  let mut o = zeros();
+  spawn on(Topology::GPU) {
+    for k in 0i8..127i8 {
+      o[k] = 1.0;
+    }
+  }
+  return count(o);
+}
+
+fn i16_0_to_30000() -> f32 {
+  let mut o = zeros();
+  spawn on(Topology::GPU) {
+    for k in 0i16..30000i16 {
+      o[k] = 1.0;
+    }
+  }
+  return count(o);
+}
+
+fn i16_32000_to_32767() -> f32 {
+  let mut o = zeros();
+  spawn on(Topology::GPU) {
+    for k in 32000i16..32767i16 {
+      o[k] = 1.0;
+    }
+  }
+  return count(o);
+}
+
+fn main() -> i32 {
+  println!("0u8..200u8 ran {} steps", u8_0_to_200());
+  println!("0u8..255u8 ran {} steps", u8_0_to_255());
+  println!("3u8..100u8 ran {} steps", u8_3_to_100());
+  println!("0u16..65535u16 ran {} steps", u16_0_to_65535());
+  println!("65000u16..65535u16 ran {} steps", u16_65000_to_65535());
+  println!("10u16..1000u16 ran {} steps", u16_10_to_1000());
+  println!("0u16..end with end 65535 ran {} steps", u16_0_to_end(65535u16));
+  println!("0i8..100i8 ran {} steps", i8_0_to_100());
+  println!("0i8..127i8 ran {} steps", i8_0_to_127());
+  println!("0i16..30000i16 ran {} steps", i16_0_to_30000());
+  println!("32000i16..32767i16 ran {} steps", i16_32000_to_32767());
+  return 0;
+}

@@ -235,16 +235,50 @@ def Vx_SubgroupScheduleBarrierOp : Vx_Op<"subgroup_schedule_barrier",
     let assemblyFormat = "attr-dict";
 }
 
+// A table is a fixed-size `vector<16xi8>`. A scalable vector is not accepted.
+def Vx_ByteTable : AllOfType<[FixedVectorOfRankAndType<[1], [I8]>, VectorOfLength<[16]>],
+                             "vector<16xi8>", "::mlir::VectorType">;
+
+// `<16 x u8>.lookup`: lane `k` of the result is lane `idx[k] & 15` of `table`.
+// `vx-to-llvm` writes the byte shuffle of the target where it has one.
+def Vx_LookupOp : Vx_Op<"lookup", [Pure,
+        AllTypesMatch<["table", "idx", "result"]>]> {
+    let summary = "A lookup in a table of 16 bytes for each lane.";
+    let arguments = (ins Vx_ByteTable:$table, Vx_ByteTable:$idx);
+    let results = (outs Vx_ByteTable:$result);
+    let assemblyFormat = "$table `,` $idx attr-dict `:` type($result)";
+}
+
 // `<16 x u8>.lookup_or_zero`: lane `k` of the result is lane `idx[k] & 15` of
 // `table`, or 0 when `idx[k]` is 128 or more. `vx-to-llvm` writes the
 // instruction of the target that does exactly this.
 def Vx_LookupOrZeroOp : Vx_Op<"lookup_or_zero", [Pure,
         AllTypesMatch<["table", "idx", "result"]>]> {
     let summary = "A lookup in a table of 16 bytes for each lane, or 0.";
-    let arguments = (ins VectorOfLengthAndType<[16], [I8]>:$table,
-                         VectorOfLengthAndType<[16], [I8]>:$idx);
-    let results = (outs VectorOfLengthAndType<[16], [I8]>:$result);
+    let arguments = (ins Vx_ByteTable:$table, Vx_ByteTable:$idx);
+    let results = (outs Vx_ByteTable:$result);
     let assemblyFormat = "$table `,` $idx attr-dict `:` type($result)";
+}
+
+// `rsqrt_estimate` of a vector of `f32` or `f64`: an estimate of `1 / sqrt` of
+// each lane. `vx-to-llvm` writes the estimate instruction of the target, or
+// `1 / sqrt(x)` on a target that has none.
+def Vx_RsqrtEstimateOp : Vx_Op<"rsqrt_estimate", [Pure,
+        AllTypesMatch<["x", "result"]>]> {
+    let summary = "An estimate of 1 / sqrt of each lane.";
+    let arguments = (ins VectorOfRankAndType<[1], [F32, F64]>:$x);
+    let results = (outs VectorOfRankAndType<[1], [F32, F64]>:$result);
+    let assemblyFormat = "$x attr-dict `:` type($result)";
+}
+
+// Stops the program when two sizes differ. It writes `message` and both sizes
+// to standard error. `cf.assert` cannot do this, because its message is fixed.
+// The op has no region and is no call, so it does not stop loop fusion or
+// inlining. `vx-lower-host-asserts` lowers it.
+def Vx_CheckSameSizeOp : Vx_Op<"check_same_size", [MemoryEffects<[MemWrite]>]> {
+    let summary = "Stops the program when two sizes differ.";
+    let arguments = (ins Index:$first, Index:$second, StrAttr:$message);
+    let assemblyFormat = "$first `,` $second `,` $message attr-dict";
 }
 
 // The op of a lane routine. Each one has two expansions, and each expansion
@@ -323,7 +357,7 @@ def Vx_LaneMatmulOp : Vx_Op<"lane_matmul", [MemoryEffects<[MemRead, MemWrite]>,
         DeclareOpInterfaceMethods<Vx_LaneOpInterface>]> {
     let summary = "A matmul of tiles with the lanes of a subgroup.";
     let arguments = (ins AnyMemRef:$acc, AnyMemRef:$lhs, AnyMemRef:$rhs,
-                     UnitAttr:$accumulate, UnitAttr:$subgroup,
+                     I64Attr:$lanes, UnitAttr:$accumulate, UnitAttr:$subgroup,
                      UnitAttr:$serial, UnitAttr:$subgroup_row);
 }
 

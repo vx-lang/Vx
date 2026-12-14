@@ -1,0 +1,132 @@
+//===- a_spawn_loop_reads_method_calls_fields_and_match_bindings_in_a_helper.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `spawn` loop splits across threads only when every call in it writes nothing outside its
+// own frame. The compiler reads that from the body of a helper in the same package:
+//
+// - `finite_or_zero` calls `x.is_finite()`, a method of `f64` that says
+//   `ensures writes_only()`. The loop that calls it splits.
+// - `moved_by_one` writes a field of its own `let`. The loop that calls it splits.
+// - In `exp_of_the_bound_name`, a `match` arm binds `x` and hides the parameter `x`. There
+//   `x.exp()` is the `exp` of `Loud`, which prints. The loop that calls it runs on one thread.
+//
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --check-prefix=FLAT --implicit-check-not=W1033
+// RUN: vxc %s --legacy-codegen --action emit-mlir 2>&1 | FileCheck %s --check-prefix=LEGACY --implicit-check-not=W1033
+//
+// FLAT: W1033] at {{.*}}: this `spawn` loop runs on one thread: it calls `exp_of_the_bound_name`, which the compiler cannot show writes nothing
+// FLAT-LABEL: func.func @fill_with_the_bound_name
+// FLAT: vx.spawn topology(500) {
+// FLAT: func.call @exp_of_the_bound_name(
+// FLAT-NOT: vx_parallel_trip
+// FLAT-LABEL: func.func @fill_with_moved_by_one
+// FLAT: vx.spawn topology(500) {
+// FLAT: func.call @moved_by_one(
+// FLAT: vx_parallel_trip = 64 : i64
+// FLAT-LABEL: func.func @fill_with_finite_or_zero
+// FLAT: vx.spawn topology(500) {
+// FLAT: func.call @finite_or_zero(
+// FLAT: vx_parallel_trip = 64 : i64
+// FLAT-LABEL: func.func @finite_or_zero(
+//
+// LEGACY: W1033] at {{.*}}: this `spawn` loop runs on one thread: it calls `exp_of_the_bound_name`, which the compiler cannot show writes nothing
+// LEGACY-LABEL: func.func @fill_with_the_bound_name
+// LEGACY: vx.spawn topology(500) {
+// LEGACY: func.call @exp_of_the_bound_name(
+// LEGACY-NOT: vx_parallel_trip
+// LEGACY-LABEL: func.func @fill_with_moved_by_one
+// LEGACY: vx.spawn topology(500) {
+// LEGACY: func.call @moved_by_one(
+// LEGACY: vx_parallel_trip = 64 : i64
+// LEGACY-LABEL: func.func @fill_with_finite_or_zero
+// LEGACY: vx.spawn topology(500) {
+// LEGACY: func.call @finite_or_zero(
+// LEGACY: vx_parallel_trip = 64 : i64
+// LEGACY-LABEL: func.func @finite_or_zero(
+import core::num;
+
+struct Pair {
+  a : f64,
+  b : f64,
+}
+
+struct Loud {
+  n : f64,
+}
+
+impl Loud {
+  fn exp(self : Loud) -> f64 {
+    println!("{}", self.n);
+    return self.n;
+  }
+}
+
+enum Wrap {
+  A(Loud),
+}
+
+fn finite_or_zero(x : f64) on Topology::GPU -> f64 {
+  if x.is_finite() {
+    return x;
+  }
+  return 0.0;
+}
+
+fn moved_by_one(x : f64) on Topology::GPU -> f64 {
+  let mut p = Pair {
+    a : x, b : 1.0
+  };
+  p.a = p.a + p.b;
+  return p.a;
+}
+
+fn exp_of_the_bound_name(x : f64, w : Wrap) on Topology::GPU -> f64 {
+  match w {
+    Wrap::A(x) => {
+      return x.exp();
+    }
+  }
+  return x;
+}
+
+fn fill_with_finite_or_zero() -> f64 {
+  let mut o = Tensor<f64, [64, 1], Memory::GPU_HBM>::new();
+  spawn on(Topology::GPU) {
+    for r in 0..64 {
+      o[r][0] = finite_or_zero(o[r][0]);
+    }
+  }
+  return transfer(o, Memory::CPU_DRAM)[0][0];
+}
+
+fn fill_with_moved_by_one() -> f64 {
+  let mut o = Tensor<f64, [64, 1], Memory::GPU_HBM>::new();
+  spawn on(Topology::GPU) {
+    for r in 0..64 {
+      o[r][0] = moved_by_one(o[r][0]);
+    }
+  }
+  return transfer(o, Memory::CPU_DRAM)[0][0];
+}
+
+fn fill_with_the_bound_name() -> f64 {
+  let mut o = Tensor<f64, [64, 1], Memory::GPU_HBM>::new();
+  spawn on(Topology::GPU) {
+    for r in 0..64 {
+      o[r][0] = exp_of_the_bound_name(o[r][0], Wrap::A(Loud {
+        n : 1.0
+      }));
+    }
+  }
+  return transfer(o, Memory::CPU_DRAM)[0][0];
+}
+
+fn main() -> i32 {
+  print(fill_with_finite_or_zero());
+  print(fill_with_moved_by_one());
+  print(fill_with_the_bound_name());
+  return 0;
+}

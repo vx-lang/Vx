@@ -1,0 +1,22 @@
+//===- a_macro_that_calls_itself_in_an_expression.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+//
+// Each call of `loops` writes one more call of `loops`, so the calls never end. The
+// compiler stops with an error when the calls nest 128 deep. It must not run out of stack.
+//
+// CHECK: Error[E1014] in a_macro_that_calls_itself_in_an_expression.vx: a call of macro `loops` is inside 128 other macro calls, and 128 is the limit.
+
+macro_rules loops {
+  ($v : expr) => { loops!($v) };
+}
+
+fn main() -> i32 {
+  let x = loops!(1);
+  return x;
+}

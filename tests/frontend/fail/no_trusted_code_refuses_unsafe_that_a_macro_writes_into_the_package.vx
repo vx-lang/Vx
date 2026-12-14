@@ -1,0 +1,37 @@
+//===- no_trusted_code_refuses_unsafe_that_a_macro_writes_into_the_package.vx - Vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc --package tests=tests --package writer=tests/modules/a_package_with_macros_that_write_trusted_code --no-trusted-code tests %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not vxc -j 4 --package tests=tests --package writer=tests/modules/a_package_with_macros_that_write_trusted_code --no-trusted-code tests %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc --package tests=tests --package writer=tests/modules/a_package_with_macros_that_write_trusted_code %s 2>&1 | FileCheck %s --check-prefix=ALLOWED
+// RUN: vxc --package tests=tests --package writer=tests/modules/a_package_with_macros_that_write_trusted_code --audit %s 2>&1 | FileCheck %s --check-prefix=AUDIT
+//
+// `vxc --no-trusted-code tests` refuses trusted code in the package `tests`, and allows it in the
+// package `writer`. The macro `read_unchecked` of `writer` writes an `unsafe` block into a file of
+// `tests`. The flag refuses the block, at the macro call in that file. A note gives the place of
+// the block in the macro. The macro `read_twice` of `tests` gives an `unsafe` block to the macro
+// `twice` of `writer`, and this file calls `read_twice`. The flag refuses that block once, at the
+// call of `twice` in the file of `tests`. The audit lists each block in the file that wrote it.
+import tests::modules::a_module_that_calls_macros_that_write_unsafe;
+
+fn main() -> i32 {
+  let n = 21i64;
+  let p = &n as *const i64;
+  print(first(p) + read_twice!(p));
+  return 0;
+}
+
+// CHECK: Error[E5003] at {{.*}}tests/modules/a_module_that_calls_macros_that_write_unsafe.vx:14:10: `--no-trusted-code tests` refuses trusted code in the package `tests`, and this is an `unsafe` block
+// CHECK-NEXT: note: a macro writes this code at {{.*}}a_package_with_macros_that_write_trusted_code/macros.vx:60:5
+// CHECK-NEXT: Error[E5003] at {{.*}}tests/modules/a_module_that_calls_macros_that_write_unsafe.vx:19:5: {{.*}}and this is an `unsafe` block
+// CHECK-NEXT: Semantic check failed on '{{.*}}no_trusted_code_refuses_unsafe_that_a_macro_writes_into_the_package.vx': 2 error(s) emitted
+
+// ALLOWED: {{^}}63{{$}}
+
+// AUDIT: tests/modules/a_module_that_calls_macros_that_write_unsafe.vx:19:5: trusted code: an `unsafe` block
+// AUDIT-NEXT: a_package_with_macros_that_write_trusted_code/macros.vx:60:5: trusted code: an `unsafe` block
+// AUDIT-NEXT: core and std:

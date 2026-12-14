@@ -28,7 +28,7 @@ looks at what the body does with the local, and chooses one of three ways:
 - The body only reads a number or a `bool`. The closure keeps a copy of the value.
 - The body changes the local. The closure borrows the local as `&mut`, so each call changes the
   local itself, not a copy.
-- The body only reads a struct. The closure borrows the struct as `&`.
+- The body only reads a struct or a tensor. The closure borrows it as `&`.
 
 A borrow lasts until the last use of the closure, and the rules of
 [Ownership and borrowing](ownership.md) apply to it. This program shows the two forms and the three

@@ -73,6 +73,26 @@ impl GenericParam {
     }
 }
 
+/// One side of a `where Reachable<A, B>` clause, as the program wrote it.
+#[derive(Debug, PartialEq, Clone)]
+pub struct ReachableSide {
+    pub topology: Topology,
+    /// The side is a bare name (`D`), not a `Topology::D` reference. A bare name must be a
+    /// topology parameter of the function.
+    pub bare: bool,
+}
+
+impl std::fmt::Display for ReachableSide {
+    /// The side as the program wrote it: `D` or `Topology::CPU`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.bare {
+            f.write_str(&self.topology.display_name())
+        } else {
+            write!(f, "{}", self.topology)
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Clone)]
 pub struct Function {
     pub name: Symbol,
@@ -85,10 +105,11 @@ pub struct Function {
     pub return_type: Type,
     pub requires: Vec<Expr>,
     pub ensures: Vec<Expr>,
-    /// `where Reachable<S, D>` constraints: pairs of topology names (generic topology
-    /// variables or concrete topologies) that must have a transfer path in the cost
-    /// graph. Discharged at each generic call once the variables are bound.
-    pub where_transfers: Vec<(Symbol, Symbol)>,
+    /// `where Reachable<S, D>` constraints: pairs of topologies that must have a transfer path
+    /// in the cost graph. A side is a topology parameter (`D`) or a fixed topology
+    /// (`Topology::CPU`). A clause with a parameter is checked at each call, and a clause with
+    /// two fixed topologies is checked once, at the declaration.
+    pub where_transfers: Vec<(ReachableSide, ReachableSide)>,
     /// `unsafe fn`: the function states a contract its caller must discharge, so a call needs an
     /// unsafe context. The body is not itself one (Rust 2024): an unsafe operation inside still
     /// needs its own `unsafe` block.
@@ -114,6 +135,16 @@ pub struct Function {
 }
 
 impl Function {
+    /// Whether `name` is a topology parameter of the function (`<D : Topology>`).
+    pub fn is_topology_param(&self, name: &str) -> bool {
+        self.generics.iter().any(|g| match g {
+            GenericParam::Type { name: n, bounds } => {
+                n.as_ref() == name && bounds.iter().any(|b| b.trait_name.as_ref() == "Topology")
+            }
+            _ => false,
+        })
+    }
+
     pub fn clone_signature(&self, preserve_body: bool) -> Self {
         Self {
             name: self.name.clone(),
@@ -533,6 +564,11 @@ pub struct Program {
     /// macro whose body wrote the tokens, or `None` for this module. A name has the privileges
     /// of that module (docs/lang/visibility.md, section 4, rule 3).
     pub macro_homes: Vec<Option<Symbol>>,
+    /// For each macro expansion in this module, by its id less 1: a place in the file of the
+    /// module in `macro_homes` that holds the tokens. A macro moves the tokens of an argument to
+    /// where its body uses them, so their place is the macro call that holds them. `None` keeps
+    /// the places in the tokens.
+    pub macro_written_at: Vec<Option<crate::syntax::Span>>,
     /// The package of this module, when `vxc --no-trusted-code` names it. Trusted code in the
     /// module is then an error.
     pub no_trusted_code: Option<Symbol>,
@@ -622,6 +658,7 @@ impl Program {
                 .collect(),
             macro_call_sites: self.macro_call_sites.clone(),
             macro_homes: self.macro_homes.clone(),
+            macro_written_at: self.macro_written_at.clone(),
             no_trusted_code: self.no_trusted_code.clone(),
         }
     }

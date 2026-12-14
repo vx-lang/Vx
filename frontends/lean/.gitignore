@@ -1,0 +1,3 @@
+.lake/
+# The test runner writes the programs and the Vx it builds here.
+tests/out/

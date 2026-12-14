@@ -9,8 +9,9 @@
 // so they end in an order that is not the job order. The results must still come in job order.
 //
 // `square` counts the jobs that run at the same time in `inside`, and keeps the highest count in
-// `most`. It must be 3: never more, and the sleeps let 3 jobs run at the same time. `ran` counts
-// the jobs, so each job ran once.
+// `most`. It must be 3: never more, and never less. The first 3 jobs wait until 3 jobs run, so a
+// task that starts late on a busy machine still meets the other two. `ran` counts the jobs, so
+// each job ran once.
 //
 // `try_run_jobs` with a `fn` that never fails gives its results in job order too.
 //
@@ -47,6 +48,8 @@ struct Counts {
   inside : AtomicI64,
   most : AtomicI64,
   ran : AtomicI64,
+  // The first `wait_for` jobs wait until `wait_for` jobs run.
+  wait_for : i64,
 }
 
 struct Job {
@@ -57,7 +60,13 @@ struct Job {
 fn square(counts : &Counts, job : &Job) -> i64 {
   let now = counts.inside.fetch_add(1, AtomicOrdering::SeqCst) + 1;
   counts.most.fetch_max(now, AtomicOrdering::SeqCst);
-  counts.ran.fetch_add(1, AtomicOrdering::SeqCst);
+  let started = counts.ran.fetch_add(1, AtomicOrdering::SeqCst);
+  // At most 5 seconds, so that a `run_jobs` with too few tasks gives a count, not a hang.
+  let mut waited_ms : i64 = 0;
+  while started < counts.wait_for && counts.inside.load(AtomicOrdering::SeqCst) < counts.wait_for && waited_ms < 5000 {
+    sleep(Duration::from_millis(1));
+    waited_ms = waited_ms + 1;
+  }
   sleep(Duration::from_millis(job.sleep_ms));
   counts.inside.fetch_sub(1, AtomicOrdering::SeqCst);
   return job.number * job.number;
@@ -76,9 +85,9 @@ fn print_all(label : *const i8, values : &Vec<i64>) -> void {
   println!("");
 }
 
-fn new_counts() -> Counts {
+fn new_counts(wait_for : i64) -> Counts {
   return Counts {
-    inside : AtomicI64::new(0), most : AtomicI64::new(0), ran : AtomicI64::new(0)
+    inside : AtomicI64::new(0), most : AtomicI64::new(0), ran : AtomicI64::new(0), wait_for : wait_for
   };
 }
 
@@ -90,9 +99,7 @@ fn main() -> i32 {
       number : i64::from(i), sleep_ms : (13 - i) as u64
     });
   }
-  let counts = Counts {
-    inside : AtomicI64::new(0), most : AtomicI64::new(0), ran : AtomicI64::new(0)
-  };
+  let counts = new_counts(3);
   let squares_result : Result<Vec<i64>, RunJobsError> = run_jobs(&jobs, 3, | job : &Job | -> i64 {
     square(&counts, job)
   });
@@ -114,7 +121,7 @@ fn main() -> i32 {
   });
   println!("results for no jobs: {}", empty_result.unwrap().len());
 
-  let one_task = new_counts();
+  let one_task = new_counts(1);
   let one_task_result : Result<Vec<i64>, RunJobsError> = run_jobs(&jobs, 1, | job : &Job | -> i64 {
     square(&one_task, job)
   });

@@ -1,0 +1,181 @@
+//===- dereference_enum_and_field_borrows_end_after_last_read.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: {{^}}field_ref=5 scalar=5 matched=5 ignored=0 copied=5 loop=5 outer_q=17 view=4 len=8{{$}}
+//
+// Borrows stored through field references, scalar dereferences, enum matches, field copies,
+// loops, and shadowed bindings end once their holder is no longer read and do not leak onto
+// unrelated outer bindings of the same name.
+
+import std::vec;
+
+struct Holder {
+  r : &i64,
+}
+
+struct Entry {
+  r : &i64,
+}
+
+struct Table {
+  entry : Entry,
+}
+
+enum MaybeRef {
+  None,
+  Has(&i64),
+}
+
+// Writing a vector reference through `&mut h.r` keeps `v` borrowed only until `*h.r` is read.
+fn write_field_ref_then_push(v : &mut Vec<i64>) -> i64 {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let fr = &mut h.r;
+  *fr = v.get_ref(0);
+  let val = *h.r;
+  v.push(6i64);
+  return val;
+}
+
+// Storing a dereferenced `i64` through `*nr` copies a scalar, so `v` is free immediately.
+fn write_scalar_deref_then_push(v : &mut Vec<i64>) -> i64 {
+  let mut n = 0i64;
+  let nr = &mut n;
+  *nr = *v.get_ref(0);
+  v.push(6i64);
+  return n;
+}
+
+// Moving an enum's reference payload into `dest.r` keeps `v` borrowed only until `*h.r` ends.
+fn match_enum_then_push(v : &mut Vec<i64>) -> i64 {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let dest = &mut h;
+  let e = MaybeRef::Has(v.get_ref(0));
+  match e {
+    MaybeRef::Has(r) => {
+      dest.r = r;
+    },
+    _ => {}
+  }
+  let val = *h.r;
+  v.push(6i64);
+  return val;
+}
+
+// Ignoring a matched enum payload with `_` drops the temporary borrow inside the arm, so `v`
+// can grow both inside the arm and after the match.
+fn match_ignored_payload_then_push(v : &mut Vec<i64>) -> i64 {
+  let zero = 0i64;
+  let fallback = &zero;
+  let r : &i64 = match MaybeRef::Has(v.get_ref(0)) {
+    MaybeRef::Has(_) => {
+      v.push(6i64);
+      fallback
+    },
+    _ => {
+      fallback
+    }
+  };
+  v.push(7i64);
+  return *r;
+}
+
+// Copying a reference field through `&table.entry` keeps `v` borrowed only until `*h.r` ends.
+fn copy_field_through_ref_then_push(v : &mut Vec<i64>) -> i64 {
+  let table = Table {
+    entry : Entry {
+      r : v.get_ref(0)
+    }
+  };
+  let er = &table.entry;
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  h.r = er.r;
+  let val = *h.r;
+  v.push(6i64);
+  return val;
+}
+
+// Retargeting `dest` to caller parameter `out` inside a loop keeps `v` borrowed until the
+// caller finishes reading `*out.r`.
+fn loop_retarget_to_caller(v : &mut Vec<i64>, out : &mut Holder) -> void {
+  let zero = 0i64;
+  let mut first = Holder {
+    r : &zero
+  };
+  let mut dest = &mut first;
+  for i in 0..2 {
+    dest.r = v.get_ref(0);
+    dest = if i == 0 {
+      out
+    } else {
+      dest
+    };
+  }
+}
+
+// Returning an inner shadowing `let q = &mut x; q` from a branch must not leave a mutable
+// borrow on the outer scalar `q` once the branch ends.
+fn inner_mut_ref_shadow_does_not_borrow_outer_scalar(choose_x : bool) -> i64 {
+  let mut x = 7i64;
+  let mut y = 3i64;
+  let mut q = 10i64;
+  let s : &mut i64 = if choose_x {
+    let q = &mut x;
+    q
+  } else {
+    let r = &mut y;
+    r
+  };
+  let seen = q;
+  q = seen + *s;
+  return q;
+}
+
+// Shadowing a mutable tensor view that is no longer read with a mutable subview of the same
+// name must not collide with the dead outer view's mutable borrow.
+fn shadowed_mut_view_subview(enter : bool) -> i64 {
+  let mut t = Tensor<i64, [2, 2, 4]>::fill(3i64);
+  let mut v = t[1];
+  v[1][0] = 2i64;
+  let mut out = 0i64;
+  if enter {
+    let mut v = v[0];
+    v[0] = 4i64;
+    out = v[0];
+  }
+  return out;
+}
+
+fn main() -> i32 {
+  let mut v = Vec<i64>::new();
+  v.push(5i64);
+  let field_ref = write_field_ref_then_push(&mut v);
+  let scalar = write_scalar_deref_then_push(&mut v);
+  let matched = match_enum_then_push(&mut v);
+  let ignored = match_ignored_payload_then_push(&mut v);
+  let copied = copy_field_through_ref_then_push(&mut v);
+  let zero = 0i64;
+  let mut out = Holder {
+    r : &zero
+  };
+  loop_retarget_to_caller(&mut v, &mut out);
+  let loop_val = *out.r;
+  v.push(6i64);
+  let outer_q = inner_mut_ref_shadow_does_not_borrow_outer_scalar(true);
+  let view = shadowed_mut_view_subview(true);
+  println!("field_ref={} scalar={} matched={} ignored={} copied={} loop={} outer_q={} view={} len={}", field_ref, scalar, matched, ignored, copied, loop_val, outer_q, view, v.len());
+  return 0;
+}

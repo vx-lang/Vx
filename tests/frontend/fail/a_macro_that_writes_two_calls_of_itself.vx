@@ -1,0 +1,27 @@
+//===- a_macro_that_writes_two_calls_of_itself.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+//
+// Each call of `twice` writes two calls of `twice`, so the number of calls doubles at each
+// level. The compiler stops with an error when the macro calls of the file write more than
+// 1,000,000 tokens. It must not run for ever.
+//
+// CHECK: Error[E1014] in a_macro_that_writes_two_calls_of_itself.vx: the macro calls in this file wrote more than 1000000 tokens, and that is the limit. The last call was of macro `twice`.
+
+macro_rules twice {
+  () => {
+    twice!();
+    twice!();
+  };
+}
+
+twice!();
+
+fn main() -> i32 {
+  return 0;
+}

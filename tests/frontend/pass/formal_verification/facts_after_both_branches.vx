@@ -6,7 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 // RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not='Warning[' --implicit-check-not='Error['
-// CHECK: 2 2 3 1 2
+// CHECK: 2 2 3 1 2 7 1 1 1
 //
 // After an `if` or a `match`, the prover knows the facts of one branch or the other. A branch
 // that does not assign a variable keeps its value from before.
@@ -70,9 +70,104 @@ ensures 1i64 <= return && return <= 2i64
   return r;
 }
 
+// The `then` branch never ends, because of the `while true` loop. So the code after the `if` runs
+// only when `x < 0` is false.
+fn after_a_branch_that_never_ends(x : i64) -> i64
+ensures return >= 0i64
+{
+  if x < 0i64 {
+    while true {}
+  }
+  return x;
+}
+
+// The `then` branch always runs a `break`, in one branch or the other of its inner `if`. So the
+// code after the outer `if` runs only after the `else` branch, where `n` is 1. The
+// `if comptime` needs that value.
+fn after_a_branch_whose_inner_if_always_breaks(a : bool, b : bool) -> i64 {
+  loop {
+    let mut n = 0i64;
+    if a {
+      n = 2i64;
+      if b {
+        break;
+      } else {
+        break;
+      }
+    } else {
+      n = 1i64;
+    }
+    if comptime (n == 1i64) {
+      return 1i64;
+    }
+    return 0i64;
+  }
+  return 0i64;
+}
+
+// The same with the branches the other way. The `else` branch always runs a `break`, so the
+// code after the outer `if` runs only after the `then` branch.
+fn after_an_else_branch_whose_inner_if_always_breaks(a : bool, b : bool) -> i64 {
+  loop {
+    let mut n = 0i64;
+    if a {
+      n = 1i64;
+    } else {
+      n = 2i64;
+      if b {
+        break;
+      } else {
+        break;
+      }
+    }
+    if comptime (n == 1i64) {
+      return 1i64;
+    }
+    return 0i64;
+  }
+  return 0i64;
+}
+
+// The same with a `match`: its `true` arm always runs a `break`, so the code after the `match`
+// runs only after the `_` arm.
+fn after_an_arm_whose_inner_if_always_breaks(a : bool, b : bool) -> i64 {
+  loop {
+    let mut n = 0i64;
+    match a {
+      true => {
+        n = 2i64;
+        if b {
+          break;
+        } else {
+          break;
+        }
+      }
+      _ => {
+        n = 1i64;
+      }
+    }
+    if comptime (n == 1i64) {
+      return 1i64;
+    }
+    return 0i64;
+  }
+  return 0i64;
+}
+
 fn main() -> i32 {
   let some = from_an_option(Option<i64>::Some(7i64));
   let none = from_an_option(Option<i64>::None());
-  println!("{} {} {} {} {}", select(5), one_or_two(false), grow(1i64, false), some, none);
+  println!(
+    "{} {} {} {} {} {} {} {} {}",
+    select(5),
+    one_or_two(false),
+    grow(1i64, false),
+    some,
+    none,
+    after_a_branch_that_never_ends(7i64),
+    after_a_branch_whose_inner_if_always_breaks(false, true),
+    after_an_else_branch_whose_inner_if_always_breaks(true, true),
+    after_an_arm_whose_inner_if_always_breaks(false, true)
+  );
   return 0;
 }

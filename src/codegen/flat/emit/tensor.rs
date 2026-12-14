@@ -5,16 +5,6 @@
 
 use super::super::*;
 
-/// The element type of a memref spelling: `memref<8x16xf32>` -> `f32`.
-///
-/// The element is the segment after the last `x`, shorn of the closing `>` and of a memory-space
-/// suffix (`memref<4x4xf32, 3>`). A rank-0 memref has no `x` and is all element.
-fn memref_element(memty: &str) -> Option<&str> {
-    let inner = memty.strip_prefix("memref<")?;
-    let inner = inner.split(',').next()?.trim_end_matches('>');
-    Some(inner.rsplit_once('x').map_or(inner, |(_, el)| el))
-}
-
 impl FnEmit<'_> {
     /// The shared-memory address-space number for the device the surrounding code runs on:
     /// the `arch:` the innermost open `vx.spawn` declared (`EmitCtx::topo_archs`). No open
@@ -31,6 +21,13 @@ impl FnEmit<'_> {
         crate::arch::address_space_for_arch(arch, crate::arch::AddressSpace::Workgroup)
     }
 
+    /// The memory space of `m` when it is shared memory, `None` for any other. A view of shared
+    /// storage stays in its space: dropping the space would make the view a generic pointer,
+    /// and the PTX would address `.shared` data with global loads.
+    fn shared_space_of(&self, m: &MemrefTy) -> Option<i32> {
+        m.space().filter(|&s| s == self.shared_addrspace())
+    }
+
     /// Give `val`, of memref type `src_ty`, the type `dst_ty`, and return the new value's name.
     ///
     /// A `memref.cast` is enough unless `val` is a strided view (a row, `memref<4xf32,
@@ -43,61 +40,56 @@ impl FnEmit<'_> {
         &mut self,
         tag: &str,
         val: &str,
-        src_ty: &str,
-        dst_ty: &str,
+        src_ty: &MemrefTy,
+        dst_ty: &MemrefTy,
     ) -> Lowered<String> {
         if src_ty == dst_ty {
             return Ok(val.to_string());
         }
         // A plain cast cannot change the memory space, so that comes first.
-        use crate::codegen::lower::{memref_in_space_of, memref_space};
         let spaced;
-        let (val, src_ty) = if memref_space(src_ty) != memref_space(dst_ty) {
-            let ty = memref_in_space_of(src_ty, dst_ty).ok_or(crate::emitter_gap!())?;
+        let (val, src_ty) = if src_ty.space() != dst_ty.space() {
+            let ty = src_ty.clone().in_space(dst_ty.space());
             let c = format!("%{tag}_space");
             self.body += &format!("  {c} = memref.memory_space_cast {val} : {src_ty} to {ty}\n");
-            spaced = (c, ty);
-            if spaced.1 == dst_ty {
-                return Ok(spaced.0);
+            if ty == *dst_ty {
+                return Ok(c);
             }
-            (spaced.0.as_str(), spaced.1.as_str())
+            spaced = (c, ty);
+            (spaced.0.as_str(), &spaced.1)
         } else {
             (val, src_ty)
         };
-        if !src_ty.contains("strided<") || dst_ty.contains("strided<") {
+        let Some(layout) = src_ty.layout().filter(|_| dst_ty.layout().is_none()) else {
             let c = format!("%{tag}");
             self.body += &format!("  {c} = memref.cast {val} : {src_ty} to {dst_ty}\n");
             return Ok(c);
-        }
-        if !src_ty.ends_with("offset: ?>>") && !src_ty.ends_with("offset: 0>>") {
+        };
+        if src_ty.space().is_some() || !matches!(layout.offset, None | Some(0)) {
             return Err(crate::emitter_gap!());
         }
-        let (dims_x, et) = memref_lead_dims_and_elem(src_ty).ok_or(crate::emitter_gap!())?;
-        let dims: Vec<&str> = dims_x.split('x').filter(|d| !d.is_empty()).collect();
-        let strides: Vec<&str> = src_ty
-            .split("strided<[")
-            .nth(1)
-            .and_then(|s| s.split(']').next())
-            .ok_or(crate::emitter_gap!())?
-            .split(',')
-            .map(|s| s.trim())
-            .collect();
-        if dims.is_empty() || strides.len() != dims.len() {
+        let dims = src_ty.dims();
+        if dims.is_empty() {
             return Err(crate::emitter_gap!());
         }
-        // Each stride must be the product of the sizes after it. A `?` cannot be checked here;
-        // only a row or a range of rows makes one, and both are contiguous.
+        // Each stride must be the product of the sizes after it. A row or a range of rows has a
+        // last stride of 1, and is contiguous. A broadcast, or a view made from one, has a last
+        // stride known only when the program runs, so the program checks its strides.
         let mut expect = Some(1i64);
         for k in (0..dims.len()).rev() {
-            if let (Some(e), Ok(s)) = (expect, strides[k].parse::<i64>()) {
+            if let (Some(e), Some(s)) = (expect, layout.strides[k]) {
                 if s != e {
                     return Err(crate::emitter_gap!());
                 }
             }
-            expect = expect.zip(dims[k].parse::<i64>().ok()).map(|(e, d)| e * d);
+            expect = expect.zip(dims[k]).map(|(e, d)| e * d);
         }
-        let desc = memref_descriptor_ty(dims.len());
-        let plain = format!("memref<{dims_x}{et}>");
+        if layout.strides.last() == Some(&None) {
+            self.assert_row_major(tag, val, src_ty);
+        }
+        let et = src_ty.elem();
+        let desc = MlirTy::Descriptor(dims.len());
+        let plain = src_ty.without_layout();
         let d = format!("%{tag}_d");
         let al = format!("%{tag}_al");
         let off = format!("%{tag}_off");
@@ -118,12 +110,62 @@ impl FnEmit<'_> {
         self.body += &format!("  {d2} = llvm.insertvalue {z}, {d1}[2] : {desc}\n");
         self.body +=
             &format!("  {r} = builtin.unrealized_conversion_cast {d2} : {desc} to {plain}\n");
-        if plain == dst_ty {
+        if plain == *dst_ty {
             return Ok(r);
         }
         let c = format!("%{tag}");
         self.body += &format!("  {c} = memref.cast {r} : {plain} to {dst_ty}\n");
         Ok(c)
+    }
+
+    /// Stops the program unless the view `val`, of type `ty`, has row-major strides: each stride
+    /// is the product of the sizes after it. An axis of size 1 can have any stride.
+    fn assert_row_major(&mut self, tag: &str, val: &str, ty: &MemrefTy) {
+        let rank = ty.rank();
+        let p = format!("%{tag}_rm");
+        let sizes: Vec<String> = (0..rank).map(|k| format!("{p}size{k}")).collect();
+        let strides: Vec<String> = (0..rank).map(|k| format!("{p}stride{k}")).collect();
+        let results = [
+            vec![format!("{p}base"), format!("{p}offset")],
+            sizes.clone(),
+            strides.clone(),
+        ];
+        let base_ty = MemrefTy::new(Vec::new(), ty.elem()).in_space(ty.space());
+        self.body += &format!(
+            "  {} = memref.extract_strided_metadata {val} : {ty} -> {base_ty}, {}\n",
+            results.concat().join(", "),
+            vec!["index"; 1 + 2 * rank].join(", ")
+        );
+        self.body += &format!("  {p}one = arith.constant 1 : index\n");
+        let mut expect = format!("{p}one");
+        let mut all = String::new();
+        for k in (0..rank).rev() {
+            let (same, single, fine) = (
+                format!("{p}same{k}"),
+                format!("{p}single{k}"),
+                format!("{p}fine{k}"),
+            );
+            self.body += &format!(
+                "  {same} = arith.cmpi eq, {}, {expect} : index\n  \
+                 {single} = arith.cmpi eq, {}, {p}one : index\n  \
+                 {fine} = arith.ori {same}, {single} : i1\n",
+                strides[k], sizes[k]
+            );
+            all = if all.is_empty() {
+                fine
+            } else {
+                let both = format!("{p}all{k}");
+                self.body += &format!("  {both} = arith.andi {all}, {fine} : i1\n");
+                both
+            };
+            let next = format!("{p}expect{k}");
+            self.body += &format!("  {next} = arith.muli {expect}, {} : index\n", sizes[k]);
+            expect = next;
+        }
+        self.body += &format!(
+            "  cf.assert {all}, \"{}\"\n",
+            crate::codegen::VIEW_NOT_IN_ONE_BLOCK
+        );
     }
 
     // `t.clone()`: a new buffer of the source's shape and a `memref.copy` into it. The copy reads
@@ -141,24 +183,17 @@ impl FnEmit<'_> {
             .cloned()
             .flatten()
             .ok_or(crate::emitter_gap!())?;
-        let (dims_x, et) = memref_lead_dims_and_elem(&src_mem).ok_or(crate::emitter_gap!())?;
-        let rank = dims_x.split('x').filter(|d| !d.is_empty()).count();
-        let bytes = crate::codegen::generator::scalar_type_bits(et)
-            .ok_or(crate::emitter_gap!())?
-            .div_ceil(8);
-        let shared = self.shared_addrspace();
-        let space_sfx = if src_mem.ends_with(&format!(", {shared}>")) {
-            format!(", {shared}")
-        } else {
-            String::new()
-        };
+        let rank = src_mem.rank();
+        let bytes = src_mem.elem().bits().div_ceil(8);
+        let base_ty =
+            MemrefTy::new(Vec::new(), src_mem.elem()).in_space(self.shared_space_of(&src_mem));
         let buf = format!("%dp{idx}_b");
         let off = format!("%dp{idx}_o");
         let rest: Vec<String> = (0..2 * rank).map(|k| format!("%dp{idx}_r{k}")).collect();
         let results = [vec![buf, off.clone()], rest].concat().join(", ");
         let index_tys = vec!["index"; 1 + 2 * rank].join(", ");
         self.body += &format!(
-            "  {results} = memref.extract_strided_metadata {src} : {src_mem} -> memref<{et}{space_sfx}>, {index_tys}\n"
+            "  {results} = memref.extract_strided_metadata {src} : {src_mem} -> {base_ty}, {index_tys}\n"
         );
         self.body += &format!(
             "  %dp{idx}_a = memref.extract_aligned_pointer_as_index {src} : {src_mem} -> index\n"
@@ -329,11 +364,7 @@ impl FnEmit<'_> {
                     what: "a tile of run-time size in shared memory",
                 });
             }
-            let smty = format!(
-                "{}, {}>",
-                memty.strip_suffix('>').ok_or(crate::emitter_gap!())?,
-                self.shared_addrspace()
-            );
+            let smty = memty.in_space(Some(self.shared_addrspace()));
             // alignment 16, explicitly. The alloca becomes a `.shared` global under
             // convert-gpu-to-nvvm, and the DRIVER packs those globals by their declared
             // alignment -- an unannotated 4-byte-aligned f32 array landed at offset
@@ -380,7 +411,7 @@ impl FnEmit<'_> {
     }
 
     /// After the fill of a tensor placed on a device: copy it there, and let the copy stand for it.
-    fn copy_filled_to_device(&mut self, reg: usize, memty: &str) {
+    fn copy_filled_to_device(&mut self, reg: usize, memty: &MemrefTy) {
         let Some(device) = self.copy_after_fill.remove(&reg) else {
             return;
         };
@@ -400,8 +431,14 @@ impl FnEmit<'_> {
     /// instruction; a static one is the type's. Nothing here checks the extents against the
     /// memory: that is the caller's claim, which is why the surface form needs `unsafe`.
     // The result tensor of a view-producing op, and the source's name, memref type and static
-    // sizes; a source with a run-time extent or a strided layout is not reinterpreted here.
-    fn view_operands(&self, ins: &HirInstruction) -> Lowered<ViewSource> {
+    // sizes. A strided source, such as a row, first becomes a plain memref that starts at it,
+    // unless `keep_layout`: an op that copies through the source's strides takes it as it is.
+    fn view_operands(
+        &mut self,
+        idx: usize,
+        ins: &HirInstruction,
+        keep_layout: bool,
+    ) -> Lowered<ViewSource> {
         let gid = *self
             .types
             .get(ins.type_idx.0 as usize)
@@ -420,14 +457,16 @@ impl FnEmit<'_> {
             .cloned()
             .flatten()
             .ok_or(crate::emitter_gap!())?;
-        if src_mem.contains("strided") {
-            return Err(crate::emitter_gap!());
-        }
-        let sizes: Vec<i64> = src_mem
-            .trim_start_matches("memref<")
-            .split('x')
-            .map_while(|t| t.parse().ok())
-            .collect();
+        let (src, src_mem) = match src_mem.layout() {
+            Some(_) if !keep_layout => {
+                let plain = src_mem.without_layout();
+                let tag = format!("vs{idx}");
+                (self.cast_memref_value(&tag, &src, &src_mem, &plain)?, plain)
+            }
+            _ => (src, src_mem),
+        };
+        // The static extents before the first one known only at run time.
+        let sizes: Vec<i64> = src_mem.dims().iter().map_while(|d| *d).collect();
         Ok(ViewSource {
             elem,
             shape,
@@ -440,13 +479,16 @@ impl FnEmit<'_> {
     // `TensorReshape`: the source buffer reinterpreted with the result's sizes and contiguous
     // strides, the way the oracle lowers `reshape`.
     pub(crate) fn op_tensor_reshape(&mut self, idx: usize, ins: &HirInstruction) -> Lowered<()> {
+        if ins.imm == crate::bytecode::TENSOR_RESHAPE_BROADCAST {
+            return self.op_tensor_broadcast(idx, ins);
+        }
         let ViewSource {
             elem,
             shape,
             src,
             src_mem,
             ..
-        } = self.view_operands(ins)?;
+        } = self.view_operands(idx, ins, false)?;
         let sizes: Vec<i64> = shape
             .iter()
             .map(|d| d.parse().map_err(|_| crate::emitter_gap!()))
@@ -463,6 +505,98 @@ impl FnEmit<'_> {
         Ok(())
     }
 
+    /// `t.broadcast(shape)`: a view of the source with the result's sizes. The source's own
+    /// strides come from its descriptor, so a row works too. An axis that repeats gets a stride
+    /// of 0, so the view copies nothing. The extents line up from the right. A run-time extent of
+    /// the source must be 1 or the new extent, or the program stops.
+    fn op_tensor_broadcast(&mut self, idx: usize, ins: &HirInstruction) -> Lowered<()> {
+        let gid = *self
+            .types
+            .get(ins.type_idx.0 as usize)
+            .ok_or(crate::emitter_gap!())?;
+        let (elem, shape) = self
+            .ctx
+            .tensors
+            .get(&gid)
+            .ok_or(crate::emitter_gap!())?
+            .clone();
+        let s = ins.operand1.0 as usize;
+        let src = self.names.get(s).ok_or(crate::emitter_gap!())?.clone();
+        let src_mem = self
+            .mem_of
+            .get(s)
+            .cloned()
+            .flatten()
+            .ok_or(crate::emitter_gap!())?;
+        let new_sizes: Vec<i64> = shape
+            .iter()
+            .map(|d| d.parse().map_err(|_| crate::emitter_gap!()))
+            .collect::<Lowered<_>>()?;
+        let rank = src_mem.rank();
+        let skipped = new_sizes
+            .len()
+            .checked_sub(rank)
+            .ok_or(crate::emitter_gap!())?;
+        let el = ScalarTy::of(&elem).ok_or(crate::emitter_gap!())?;
+        let base_ty = MemrefTy::new(Vec::new(), el).in_space(src_mem.space());
+        let p = format!("%bc{idx}");
+        let sizes: Vec<String> = (0..rank).map(|k| format!("{p}size{k}")).collect();
+        let strides: Vec<String> = (0..rank).map(|k| format!("{p}stride{k}")).collect();
+        let mut results = vec![format!("{p}base"), format!("{p}offset")];
+        results.extend(sizes.iter().cloned());
+        results.extend(strides.iter().cloned());
+        let types = vec!["index"; 1 + 2 * rank].join(", ");
+        self.body += &format!(
+            "  {} = memref.extract_strided_metadata {src} : {src_mem} -> {base_ty}, {types}\n",
+            results.join(", ")
+        );
+        self.body += &format!("  {p}zero = arith.constant 0 : index\n");
+        let mut new_strides = Vec::new();
+        for (j, &new) in new_sizes.iter().enumerate() {
+            let Some(k) = j.checked_sub(skipped) else {
+                new_strides.push(format!("{p}zero"));
+                continue;
+            };
+            match src_mem.dims()[k] {
+                Some(1) if new != 1 => new_strides.push(format!("{p}zero")),
+                Some(_) => new_strides.push(strides[k].clone()),
+                None => {
+                    let (one, fits, ok, stride) = (
+                        format!("{p}one{k}"),
+                        format!("{p}fits{k}"),
+                        format!("{p}ok{k}"),
+                        format!("{p}repeat{k}"),
+                    );
+                    self.body += &format!(
+                        "  {p}c1_{k} = arith.constant 1 : index\n  \
+                         {p}new{k} = arith.constant {new} : index\n  \
+                         {one} = arith.cmpi eq, {}, {p}c1_{k} : index\n  \
+                         {fits} = arith.cmpi eq, {}, {p}new{k} : index\n  \
+                         {ok} = arith.ori {one}, {fits} : i1\n  \
+                         cf.assert {ok}, \"broadcast: an extent of the tensor is neither 1 nor \
+                         the extent of the new shape\"\n  \
+                         {stride} = arith.select {one}, {p}zero, {} : index\n",
+                        sizes[k], sizes[k], strides[k]
+                    );
+                    new_strides.push(stride);
+                }
+            }
+        }
+        let memty = MemrefTy::new(new_sizes.iter().copied().map(Some).collect(), el)
+            .strided(vec![None; new_sizes.len()], None)
+            .in_space(src_mem.space());
+        let n = format!("%v{idx}");
+        self.body += &format!(
+            "  {n} = memref.reinterpret_cast {p}base to offset: [{p}offset], sizes: [{}], \
+             strides: [{}] : {base_ty} to {memty}\n",
+            i64_list(&new_sizes),
+            new_strides.join(", ")
+        );
+        self.names[idx] = n;
+        self.mem_of[idx] = Some(memty);
+        Ok(())
+    }
+
     // `TensorTranspose`: a strided view with the axes permuted, copied into a fresh contiguous
     // buffer of the result shape, the way the oracle lowers `transpose`.
     pub(crate) fn op_tensor_transpose(&mut self, idx: usize, ins: &HirInstruction) -> Lowered<()> {
@@ -472,7 +606,7 @@ impl FnEmit<'_> {
             src,
             src_mem,
             src_sizes,
-        } = self.view_operands(ins)?;
+        } = self.view_operands(idx, ins, false)?;
         let rank = shape.len();
         if src_sizes.len() != rank {
             return Err(crate::emitter_gap!());
@@ -486,13 +620,9 @@ impl FnEmit<'_> {
         }
         let view_sizes: Vec<i64> = perm.iter().map(|&p| src_sizes[p]).collect();
         let view_strides: Vec<i64> = perm.iter().map(|&p| src_strides[p]).collect();
-        let el = mlir_scalar(&elem).ok_or(crate::emitter_gap!())?;
-        let dims: Vec<String> = view_sizes.iter().map(|d| d.to_string()).collect();
-        let view_ty = format!(
-            "memref<{}x{el}, strided<[{}], offset: 0>>",
-            dims.join("x"),
-            i64_list(&view_strides)
-        );
+        let el = ScalarTy::of(&elem).ok_or(crate::emitter_gap!())?;
+        let view_ty = MemrefTy::new(view_sizes.iter().copied().map(Some).collect(), el)
+            .strided(view_strides.iter().copied().map(Some).collect(), Some(0));
         let memty = tensor_memref_ty(&elem, &shape).ok_or(crate::emitter_gap!())?;
         let v = format!("%tvw{idx}");
         let n = format!("%v{idx}");
@@ -519,15 +649,18 @@ impl FnEmit<'_> {
     // `TensorPad`: a fresh buffer of the result shape filled with zeros, with the source copied
     // into it, the way the oracle lowers a `PadMode::Pad` reshape and `pad`.
     pub(crate) fn op_tensor_pad(&mut self, idx: usize, ins: &HirInstruction) -> Lowered<()> {
+        // Each axis: the copy reads the source through its own strides. Flat: the source is read
+        // as one block.
+        let each_axis = ins.imm & crate::bytecode::TENSOR_PAD_EACH_AXIS != 0;
         let ViewSource {
             elem,
             shape,
             src,
             src_mem,
             src_sizes,
-        } = self.view_operands(ins)?;
+        } = self.view_operands(idx, ins, each_axis)?;
         let n: i64 = src_sizes.iter().product();
-        let el = mlir_scalar(&elem).ok_or(crate::emitter_gap!())?;
+        let el = ScalarTy::of(&elem).ok_or(crate::emitter_gap!())?;
         let memty = tensor_memref_ty(&elem, &shape).ok_or(crate::emitter_gap!())?;
         let dst = match self.nrvo_slot(idx, &memty) {
             Some(slot) => slot,
@@ -537,15 +670,11 @@ impl FnEmit<'_> {
                 d
             }
         };
-        let zero = if el.starts_with('f') || el.starts_with("bf") {
-            "0.0"
-        } else {
-            "0"
-        };
+        let zero = if el.is_float() { "0.0" } else { "0" };
         // The copy goes from `from` to `to`. Flat: both seen as `n` elements in a row. Each
         // axis: the source as it is, into a view of the new buffer with the source's sizes and
         // the new buffer's strides.
-        let (from, from_ty, to, to_ty) = if ins.imm & crate::bytecode::TENSOR_PAD_EACH_AXIS != 0 {
+        let (from, from_ty, to, to_ty) = if each_axis {
             let tgt_sizes: Vec<i64> = shape
                 .iter()
                 .map(|d| d.parse().map_err(|_| crate::emitter_gap!()))
@@ -554,12 +683,8 @@ impl FnEmit<'_> {
                 return Err(crate::emitter_gap!());
             }
             let strides = contiguous_strides(&tgt_sizes);
-            let dims: Vec<String> = src_sizes.iter().map(|d| d.to_string()).collect();
-            let corner_ty = format!(
-                "memref<{}x{el}, strided<[{}], offset: 0>>",
-                dims.join("x"),
-                i64_list(&strides)
-            );
+            let corner_ty = MemrefTy::new(src_sizes.iter().copied().map(Some).collect(), el)
+                .strided(strides.iter().copied().map(Some).collect(), Some(0));
             self.body += &format!(
                 "  %tpd{idx} = memref.reinterpret_cast {dst} to offset: [0], sizes: [{}], strides: [{}] : {memty} to {corner_ty}\n",
                 i64_list(&src_sizes),
@@ -567,7 +692,7 @@ impl FnEmit<'_> {
             );
             (src, src_mem, format!("%tpd{idx}"), corner_ty)
         } else {
-            let flat_ty = format!("memref<{n}x{el}>");
+            let flat_ty = MemrefTy::new(vec![Some(n)], el);
             self.body += &format!(
                 "  %tps{idx} = memref.reinterpret_cast {src} to offset: [0], sizes: [{n}], strides: [1] : {src_mem} to {flat_ty}\n"
             );
@@ -589,9 +714,10 @@ impl FnEmit<'_> {
         Ok(())
     }
 
-    // `TensorMap`: a fresh buffer of the source's shape, each element the closure adapter
-    // applied to the source's, as a `linalg.generic` over the two, the way the oracle lowers
-    // `map`. A `?` extent is read off the source.
+    // `TensorMap`: a fresh buffer of the source's shape and the function's result type, each
+    // element the closure adapter or the named function applied to the source's, as a
+    // `linalg.generic` over the two, the way the oracle lowers `map`. A `?` extent is read off
+    // the source.
     pub(crate) fn op_tensor_map(&mut self, idx: usize, ins: &HirInstruction) -> Lowered<()> {
         let gid = *self
             .types
@@ -627,12 +753,13 @@ impl FnEmit<'_> {
             .callees
             .get(&callee_gid)
             .ok_or(crate::emitter_gap!())?;
-        let (params, ret) = self
+        let sig = self
             .ctx
             .func_sigs
             .get(&callee_gid)
-            .ok_or(crate::emitter_gap!())?;
-        let (name, params, ret) = (callee.name.clone(), params.join(", "), ret.clone());
+            .ok_or(crate::emitter_gap!())?
+            .clone();
+        let name = callee.name.clone();
         let mut sizes: Vec<String> = Vec::new();
         for (k, d) in shape.iter().enumerate() {
             if d == DYN_DIM {
@@ -659,9 +786,17 @@ impl FnEmit<'_> {
             "  linalg.generic {{indexing_maps = [{map}, {map}], iterator_types = [{}]}} ins({src} : {src_mem}) outs({n} : {memty}) {{\n",
             iters.join(", ")
         );
-        self.body += &format!("  ^bb0(%tmi{idx}: {el}, %tmo{idx}: {el}):\n");
+        // The closure takes an element of the source and returns one of the result. A closure's
+        // adapter takes its environment first. A named function takes the element alone.
+        let in_el = src_mem.elem().to_string();
+        let call_args = if sig.params.len() == 1 {
+            format!("%tmi{idx}")
+        } else {
+            format!("{env}, %tmi{idx}")
+        };
+        self.body += &format!("  ^bb0(%tmi{idx}: {in_el}, %tmo{idx}: {el}):\n");
         self.body += &format!(
-            "    %tmr{idx} = func.call {}({env}, %tmi{idx}) : ({params}) -> {ret}\n",
+            "    %tmr{idx} = func.call {}({call_args}) : {sig}\n",
             sym_ref(&name)
         );
         self.body += &format!("    linalg.yield %tmr{idx} : {el}\n  }}\n");
@@ -697,14 +832,19 @@ impl FnEmit<'_> {
             .cloned()
             .flatten()
             .ok_or(crate::emitter_gap!())?;
-        let src_ty = memref_elem_type(&src_mem)
-            .filter(|e| e.is_float() && !e.is_narrow_float())
+        // The sign of an integer element, which its memref does not keep, comes from the type
+        // of the instruction that made the operand.
+        let src_ty = self
+            .reg_type
+            .get(s)
+            .copied()
+            .flatten()
+            .and_then(|gid| self.ctx.tensors.get(&gid))
+            .map(|(e, _)| e.clone())
+            .or_else(|| Some(src_mem.elem().element()).filter(|e| e.is_float()))
+            .filter(|e| !e.is_narrow_float() && !elem.is_narrow_float())
             .ok_or(crate::emitter_gap!())?;
         let src_el = mlir_scalar(&src_ty).ok_or(crate::emitter_gap!())?;
-        let (src_bits, dst_bits) = (
-            src_ty.bits().ok_or(crate::emitter_gap!())?,
-            elem.bits().ok_or(crate::emitter_gap!())?,
-        );
         let mut sizes: Vec<String> = Vec::new();
         for (k, d) in shape.iter().enumerate() {
             if d == DYN_DIM {
@@ -730,24 +870,10 @@ impl FnEmit<'_> {
             "  linalg.generic {{indexing_maps = [{map}, {map}], iterator_types = [{}]}} ins({src} : {src_mem}) outs({n} : {memty}) {{\n",
             iters.join(", ")
         );
-        let (i, r) = (format!("%tci{idx}"), format!("%tcr{idx}"));
+        let i = format!("%tci{idx}");
         self.body += &format!("  ^bb0({i}: {src_el}, %tco{idx}: {dst}):\n");
-        let out = if src_ty == elem {
-            i
-        } else if src_bits < dst_bits {
-            self.body += &format!("    {r} = arith.extf {i} : {src_el} to {dst}\n");
-            r
-        } else if src_bits > dst_bits {
-            self.body += &format!("    {r} = arith.truncf {i} : {src_el} to {dst}\n");
-            r
-        } else {
-            // Two float types of one width (`f16` and `bf16`): neither `extf` nor `truncf`
-            // converts between them. f32 holds every value of both, so this rounds once.
-            let w = format!("%tcw{idx}");
-            self.body += &format!("    {w} = arith.extf {i} : {src_el} to f32\n");
-            self.body += &format!("    {r} = arith.truncf {w} : f32 to {dst}\n");
-            r
-        };
+        // Each element converts as one number does.
+        let out = element_cast_text(&mut self.body, &format!("%tcx{idx}"), &i, &src_ty, &elem)?;
         self.body += &format!("    linalg.yield {out} : {dst}\n  }}\n");
         self.names[idx] = n;
         self.mem_of[idx] = Some(memty);
@@ -779,7 +905,7 @@ impl FnEmit<'_> {
             .cloned()
             .flatten()
             .ok_or(crate::emitter_gap!())?;
-        let rank = super::aggregate::memref_rank(&src_mem).ok_or(crate::emitter_gap!())?;
+        let rank = src_mem.rank();
         let env = self
             .names
             .get(ins.operand2.0 as usize)
@@ -794,12 +920,13 @@ impl FnEmit<'_> {
             .callees
             .get(&callee_gid)
             .ok_or(crate::emitter_gap!())?;
-        let (params, ret) = self
+        let sig = self
             .ctx
             .func_sigs
             .get(&callee_gid)
-            .ok_or(crate::emitter_gap!())?;
-        let (name, params, ret) = (callee.name.clone(), params.join(", "), ret.clone());
+            .ok_or(crate::emitter_gap!())?
+            .clone();
+        let name = callee.name.clone();
         let acc = format!("%tra{idx}");
         self.body += &format!("  {acc} = memref.alloca() : memref<{el}>\n");
         self.body += &format!("  memref.store {init}, {acc}[] : memref<{el}>\n");
@@ -813,7 +940,7 @@ impl FnEmit<'_> {
         );
         self.body += &format!("  ^bb0(%tri{idx}: {el}, %tro{idx}: {el}):\n");
         self.body += &format!(
-            "    %trr{idx} = func.call {}({env}, %tro{idx}, %tri{idx}) : ({params}) -> {ret}\n",
+            "    %trr{idx} = func.call {}({env}, %tro{idx}, %tri{idx}) : {sig}\n",
             sym_ref(&name)
         );
         self.body += &format!("    linalg.yield %trr{idx} : {el}\n  }}\n");
@@ -863,9 +990,9 @@ impl FnEmit<'_> {
                     .get(r as usize)
                     .ok_or(crate::emitter_gap!())?
                     .clone();
-                let at = mlir_scalar(&self.elem_at(r).ok_or(crate::emitter_gap!())?)
+                let at = ScalarTy::of(&self.elem_at(r).ok_or(crate::emitter_gap!())?)
                     .ok_or(crate::emitter_gap!())?;
-                if at == "i64" {
+                if at == ScalarTy::Int(64) {
                     dims_i64.push(a);
                     continue;
                 }
@@ -935,12 +1062,8 @@ impl FnEmit<'_> {
             .ok_or(crate::emitter_gap!())?
             .clone()
             .ok_or(crate::emitter_gap!())?;
-        let et = memref_element(&memty).ok_or(crate::emitter_gap!())?;
-        let zero = if et.starts_with('f') || et.starts_with("bf") {
-            "0.0"
-        } else {
-            "0"
-        };
+        let et = memty.elem();
+        let zero = if et.is_float() { "0.0" } else { "0" };
         self.body += &format!("  %z{idx} = arith.constant {zero} : {et}\n");
         self.body += &format!("  linalg.fill ins(%z{idx} : {et}) outs({t} : {memty})\n");
         self.copy_filled_to_device(ins.operand1.0 as usize, &memty);
@@ -961,7 +1084,7 @@ impl FnEmit<'_> {
             .ok_or(crate::emitter_gap!())?
             .clone()
             .ok_or(crate::emitter_gap!())?;
-        let et = memref_element(&memty).ok_or(crate::emitter_gap!())?;
+        let et = memty.elem();
         let v = self
             .names
             .get(ins.operand2.0 as usize)
@@ -1020,8 +1143,7 @@ impl FnEmit<'_> {
             .ok_or(crate::emitter_gap!())?
             .clone()
             .ok_or(crate::emitter_gap!())?;
-        let rank0 = memref_lead_dims_and_elem(&memty).is_some_and(|(d, _)| d.is_empty());
-        if !rank0 {
+        if memty.rank() != 0 {
             return Err(crate::emitter_gap!());
         }
         let e = elem_of_gid(
@@ -1060,14 +1182,12 @@ impl FnEmit<'_> {
             .cloned()
             .flatten()
             .ok_or(crate::emitter_gap!())?;
-        let (_, et) =
-            crate::codegen::flat::memref_lead_dims_and_elem(&memty).ok_or(crate::emitter_gap!())?;
-        let et = et.to_string();
-        let bytes = match et.as_str() {
-            "i8" | "i1" => 1,
-            "i16" | "f16" | "bf16" => 2,
-            "i32" | "f32" => 4,
-            "i64" | "f64" => 8,
+        let et = memty.elem();
+        let bytes = match et {
+            ScalarTy::Int(1 | 8) => 1,
+            ScalarTy::Int(16) | ScalarTy::F16 | ScalarTy::BF16 => 2,
+            ScalarTy::Int(32) | ScalarTy::F32 => 4,
+            ScalarTy::Int(64) | ScalarTy::F64 => 8,
             _ => return Err(crate::emitter_gap!()),
         };
         let aligned = format!("%ea{idx}");
@@ -1083,7 +1203,8 @@ impl FnEmit<'_> {
             "  {aligned} = memref.extract_aligned_pointer_as_index {base} : {memty} -> index\n"
         );
         self.body += &format!(
-            "  {meta}:4 = memref.extract_strided_metadata {base} : {memty} -> memref<{et}>, index, index, index\n"
+            "  {meta}:4 = memref.extract_strided_metadata {base} : {memty} -> {}, index, index, index\n",
+            MemrefTy::new(Vec::new(), et)
         );
         self.body += &format!("  {scaled} = arith.muli {ic}, {meta}#3 : index\n");
         self.body += &format!("  {at} = arith.addi {meta}#1, {scaled} : index\n");
@@ -1171,7 +1292,7 @@ impl FnEmit<'_> {
             // A row of a row: the base is already a strided view, so its own offset, sizes and
             // strides come back through `memref.extract_strided_metadata`, and the next row is
             // that offset plus the index times the leading stride.
-            if base_memty.contains("strided") {
+            if base_memty.layout().is_some() {
                 return self.strided_row(idx, &base, &base_memty, &ic);
             }
             let (elem, shape) = self
@@ -1179,14 +1300,13 @@ impl FnEmit<'_> {
                 .tensors
                 .get(&result_gid)
                 .ok_or(crate::emitter_gap!())?;
-            let et = mlir_scalar(elem).ok_or(crate::emitter_gap!())?;
+            let et = ScalarTy::of(elem).ok_or(crate::emitter_gap!())?;
             // A row with a run-time extent anywhere: each `?` size is read off the base with
             // `memref.dim`, the strides are the row-major products, and the offset is the index
             // times the row's element count. A static position stays a literal in the type.
             if shape.iter().any(|d| d == DYN_DIM) {
-                let et = et.to_string();
                 let shape = shape.clone();
-                return self.dynamic_row(idx, &base, &base_memty, &ic, &et, &shape);
+                return self.dynamic_row(idx, &base, &base_memty, &ic, et, &shape);
             }
             let dims: Vec<i64> = shape
                 .iter()
@@ -1211,18 +1331,9 @@ impl FnEmit<'_> {
             };
             let sizes_s = join_i64(&dims);
             let strides_s = join_i64(&strides);
-            let dimx: String = dims.iter().map(|d| format!("{d}x")).collect();
-            // A sub-view of shared storage stays in its space: dropping the `, 3` here
-            // would make the row a generic pointer and the PTX would address `.shared`
-            // data with global loads.
-            let shared = self.shared_addrspace();
-            let space_sfx = if base_memty.ends_with(&format!(", {shared}>")) {
-                format!(", {shared}")
-            } else {
-                String::new()
-            };
-            let result_ty =
-                format!("memref<{dimx}{et}, strided<[{strides_s}], offset: ?>{space_sfx}>");
+            let result_ty = MemrefTy::new(dims.iter().copied().map(Some).collect(), et)
+                .strided(strides.iter().copied().map(Some).collect(), None)
+                .in_space(self.shared_space_of(&base_memty));
             let n = format!("%v{idx}");
             self.body += &format!(
                 "  {n} = memref.reinterpret_cast {base} to offset: [{off}], sizes: [{sizes_s}], strides: [{strides_s}] : {base_memty} to {result_ty}\n"
@@ -1260,13 +1371,8 @@ impl FnEmit<'_> {
             .ok_or(crate::emitter_gap!())?
             .clone()
             .ok_or(crate::emitter_gap!())?;
-        let (dims_x, et) = memref_lead_dims_and_elem(&base_memty).ok_or(crate::emitter_gap!())?;
-        let et = et.to_string();
-        let dims: Vec<String> = dims_x
-            .split('x')
-            .filter(|d| !d.is_empty())
-            .map(str::to_string)
-            .collect();
+        let et = base_memty.elem();
+        let dims = base_memty.dims().to_vec();
         let rank = dims.len();
         let rows = self
             .ctx
@@ -1276,51 +1382,35 @@ impl FnEmit<'_> {
             .ok_or(crate::emitter_gap!())?;
         // The strides of the tensor as its type gives them: from its layout, or row-major when
         // it has none.
-        let layout = base_memty.contains("strided<");
-        let strides: Vec<String> = if layout {
-            base_memty
-                .split("strided<[")
-                .nth(1)
-                .and_then(|s| s.split(']').next())
-                .ok_or(crate::emitter_gap!())?
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .collect()
-        } else {
-            let mut s = vec!["1".to_string(); rank];
-            for k in (0..rank.saturating_sub(1)).rev() {
-                s[k] = match (s[k + 1].parse::<i64>(), dims[k + 1].parse::<i64>()) {
-                    (Ok(a), Ok(b)) => (a * b).to_string(),
-                    _ => DYN_DIM.to_string(),
-                };
+        let layout = base_memty.layout().is_some();
+        let strides: Vec<Option<i64>> = match base_memty.layout() {
+            Some(l) => l.strides.clone(),
+            None => {
+                let mut s = vec![Some(1); rank];
+                for k in (0..rank.saturating_sub(1)).rev() {
+                    s[k] = s[k + 1].zip(dims[k + 1]).map(|(a, b)| a * b);
+                }
+                s
             }
-            s
         };
-        if rank == 0 || strides.len() != rank {
+        if rank == 0 {
             return Err(crate::emitter_gap!());
         }
-        let shared = self.shared_addrspace();
-        let space_sfx = if base_memty.ends_with(&format!(", {shared}>")) {
-            format!(", {shared}")
-        } else {
-            String::new()
-        };
+        let space = self.shared_space_of(&base_memty);
         // The offset of a view, and each size or stride that is `?` in the type, come from the
         // descriptor of the tensor: result 1 is the offset, then the sizes, then the strides.
         let meta = format!("%rgm{idx}");
-        if layout || dims.iter().chain(&strides).any(|d| d == DYN_DIM) {
+        if layout || dims.iter().chain(&strides).any(Option::is_none) {
             self.body += &format!(
-                "  {meta}:{} = memref.extract_strided_metadata {base} : {base_memty} -> memref<{et}{space_sfx}>, {}\n",
+                "  {meta}:{} = memref.extract_strided_metadata {base} : {base_memty} -> {}, {}\n",
                 2 + 2 * rank,
+                MemrefTy::new(Vec::new(), et).in_space(space),
                 vec!["index"; 1 + 2 * rank].join(", ")
             );
         }
-        let value = |txt: &str, result: usize| {
-            if txt == DYN_DIM {
-                format!("{meta}#{result}")
-            } else {
-                txt.to_string()
-            }
+        let value = |n: Option<i64>, result: usize| match n {
+            Some(n) => n.to_string(),
+            None => format!("{meta}#{result}"),
         };
         let ie = self.elem_at(ins.operand2.0).ok_or(crate::emitter_gap!())?;
         let imt = mlir_scalar(&ie).ok_or(crate::emitter_gap!())?;
@@ -1332,12 +1422,13 @@ impl FnEmit<'_> {
             .clone();
         let ic = format!("%ic{idx}");
         self.body += &format!("  {ic} = {icast} {start} : {imt} to index\n");
-        let row_stride = if strides[0] == DYN_DIM {
-            value(&strides[0], 2 + rank)
-        } else {
-            let c = format!("%rgc{idx}");
-            self.body += &format!("  {c} = arith.constant {} : index\n", strides[0]);
-            c
+        let row_stride = match strides[0] {
+            None => value(None, 2 + rank),
+            Some(s) => {
+                let c = format!("%rgc{idx}");
+                self.body += &format!("  {c} = arith.constant {s} : index\n");
+                c
+            }
         };
         let mut off = format!("%rgo{idx}");
         self.body += &format!("  {off} = arith.muli {ic}, {row_stride} : index\n");
@@ -1347,19 +1438,16 @@ impl FnEmit<'_> {
             off = o;
         }
         let sizes: Vec<String> = std::iter::once(rows.clone())
-            .chain((1..rank).map(|k| value(&dims[k], 2 + k)))
+            .chain((1..rank).map(|k| value(dims[k], 2 + k)))
             .collect();
-        let stride_values: Vec<String> = (0..rank)
-            .map(|k| value(&strides[k], 2 + rank + k))
+        let stride_values: Vec<String> =
+            (0..rank).map(|k| value(strides[k], 2 + rank + k)).collect();
+        let result_dims = std::iter::once(rows.parse::<i64>().ok())
+            .chain(dims[1..].iter().copied())
             .collect();
-        let dimx: String = std::iter::once(&rows)
-            .chain(&dims[1..])
-            .map(|d| format!("{d}x"))
-            .collect();
-        let result_ty = format!(
-            "memref<{dimx}{et}, strided<[{}], offset: ?>{space_sfx}>",
-            strides.join(", ")
-        );
+        let result_ty = MemrefTy::new(result_dims, et)
+            .strided(strides, None)
+            .in_space(space);
         let n = format!("%v{idx}");
         self.body += &format!(
             "  {n} = memref.reinterpret_cast {base} to offset: [{off}], sizes: [{}], strides: [{}] : {base_memty} to {result_ty}\n",
@@ -1379,9 +1467,9 @@ impl FnEmit<'_> {
         &mut self,
         idx: usize,
         base: &str,
-        base_memty: &str,
+        base_memty: &MemrefTy,
         ic: &str,
-        et: &str,
+        et: ScalarTy,
         shape: &[String],
     ) -> Lowered<()> {
         // Sizes: a literal stays one; a `?` is `memref.dim` of the base at that position, which
@@ -1409,19 +1497,10 @@ impl FnEmit<'_> {
         // Offset: the index times the row's element count.
         let count = self.mul_extent(&strides[0], &sizes[0], &format!("%rdn{idx}"));
         let off = self.mul_extent(ic, &count, &format!("%rdo{idx}"));
-        let as_ty = |v: &String| {
-            if v.starts_with('%') {
-                "?".to_string()
-            } else {
-                v.clone()
-            }
-        };
-        let dims: String = sizes.iter().map(|s| format!("{}x", as_ty(s))).collect();
-        let stride_tys: Vec<String> = strides.iter().map(as_ty).collect();
-        let result_ty = format!(
-            "memref<{dims}{et}, strided<[{}], offset: ?>>",
-            stride_tys.join(", ")
-        );
+        // A size or a stride is a number, or the name of a value known only at run time.
+        let in_type = |v: &String| v.parse::<i64>().ok();
+        let result_ty = MemrefTy::new(sizes.iter().map(in_type).collect(), et)
+            .strided(strides.iter().map(in_type).collect(), None);
         let n = format!("%v{idx}");
         self.body += &format!(
             "  {n} = memref.reinterpret_cast {base} to offset: [{off}], sizes: [{}], strides: [{}] : {base_memty} to {result_ty}\n",
@@ -1437,25 +1516,21 @@ impl FnEmit<'_> {
     /// strides (`memref<AxBx..xet, strided<[s0, s1, ..], offset: ?>>`), so the result's are
     /// those with the first dropped, a literal staying a literal and a `?` taking the value
     /// `extract_strided_metadata` hands back; the offset is the base's plus `index * s0`.
-    fn strided_row(&mut self, idx: usize, base: &str, base_memty: &str, ic: &str) -> Lowered<()> {
-        let (dims_x, et) = memref_lead_dims_and_elem(base_memty).ok_or(crate::emitter_gap!())?;
-        let dims: Vec<&str> = dims_x.split('x').filter(|d| !d.is_empty()).collect();
-        let strides_txt = base_memty
-            .split("strided<[")
-            .nth(1)
-            .and_then(|s| s.split(']').next())
-            .ok_or(crate::emitter_gap!())?;
-        let strides: Vec<&str> = strides_txt.split(',').map(|s| s.trim()).collect();
+    fn strided_row(
+        &mut self,
+        idx: usize,
+        base: &str,
+        base_memty: &MemrefTy,
+        ic: &str,
+    ) -> Lowered<()> {
+        let dims = base_memty.dims();
+        let strides = &base_memty.layout().ok_or(crate::emitter_gap!())?.strides;
         let rank = dims.len();
-        if rank < 2 || strides.len() != rank {
+        if rank < 2 {
             return Err(crate::emitter_gap!());
         }
-        let shared = self.shared_addrspace();
-        let space_sfx = if base_memty.ends_with(&format!(", {shared}>")) {
-            format!(", {shared}")
-        } else {
-            String::new()
-        };
+        let meta_ty =
+            MemrefTy::new(Vec::new(), base_memty.elem()).in_space(self.shared_space_of(base_memty));
         let buf = format!("%srb{idx}");
         let off = format!("%sro{idx}");
         let sizes: Vec<String> = (0..rank).map(|k| format!("%srs{idx}_{k}")).collect();
@@ -1465,32 +1540,21 @@ impl FnEmit<'_> {
             .join(", ");
         let index_tys = vec!["index"; 1 + 2 * rank].join(", ");
         self.body += &format!(
-            "  {results} = memref.extract_strided_metadata {base} : {base_memty} -> memref<{et}{space_sfx}>, {index_tys}\n"
+            "  {results} = memref.extract_strided_metadata {base} : {base_memty} -> {meta_ty}, {index_tys}\n"
         );
         let step = format!("%srm{idx}");
         let new_off = format!("%srn{idx}");
         self.body += &format!("  {step} = arith.muli {ic}, {} : index\n", strs[0]);
         self.body += &format!("  {new_off} = arith.addi {off}, {step} : index\n");
-        let pick = |txt: &str, ssa: &String| {
-            if txt == "?" {
-                ssa.clone()
-            } else {
-                txt.to_string()
-            }
-        };
+        let pick = |n: Option<i64>, ssa: &String| n.map_or_else(|| ssa.clone(), |n| n.to_string());
         let size_ops: Vec<String> = (1..rank).map(|k| pick(dims[k], &sizes[k])).collect();
         let stride_ops: Vec<String> = (1..rank).map(|k| pick(strides[k], &strs[k])).collect();
-        let result_ty = format!(
-            "memref<{}{et}, strided<[{}], offset: ?>{space_sfx}>",
-            dims[1..]
-                .iter()
-                .map(|d| format!("{d}x"))
-                .collect::<String>(),
-            strides[1..].join(", ")
-        );
+        let result_ty = MemrefTy::new(dims[1..].to_vec(), base_memty.elem())
+            .strided(strides[1..].to_vec(), None)
+            .in_space(meta_ty.space());
         let n = format!("%v{idx}");
         self.body += &format!(
-            "  {n} = memref.reinterpret_cast {buf} to offset: [{new_off}], sizes: [{}], strides: [{}] : memref<{et}{space_sfx}> to {result_ty}\n",
+            "  {n} = memref.reinterpret_cast {buf} to offset: [{new_off}], sizes: [{}], strides: [{}] : {meta_ty} to {result_ty}\n",
             size_ops.join(", "),
             stride_ops.join(", ")
         );
@@ -1567,8 +1631,11 @@ impl FnEmit<'_> {
         let md = tensor_memref_ty(&elem, &shape).ok_or(crate::emitter_gap!())?;
         // Floats only, on the same terms as `MatmulInto`: linalg's integer semantics are not
         // improvised here.
-        let et = mlir_scalar(&elem).ok_or(crate::emitter_gap!())?;
-        if !matches!(et, "f32" | "f64" | "f16" | "bf16") {
+        let et = ScalarTy::of(&elem).ok_or(crate::emitter_gap!())?;
+        if !matches!(
+            et,
+            ScalarTy::F32 | ScalarTy::F64 | ScalarTy::F16 | ScalarTy::BF16
+        ) {
             return Err(crate::emitter_gap!());
         }
         // A `?` extent of the result is read off the operand it comes from: the rows of the
@@ -1641,8 +1708,11 @@ impl FnEmit<'_> {
         // the routed backend runs them through cublasGemmEx with f32 accumulation, and the host
         // fallback's linalg lowers them like any float -- restricting to f32 here silently
         // evicted every f16 program from the flat path, prover and all.
-        let et = memref_element(&md).ok_or(crate::emitter_gap!())?;
-        if et != "f32" && et != "f64" && et != "f16" && et != "bf16" {
+        let et = md.elem();
+        if !matches!(
+            et,
+            ScalarTy::F32 | ScalarTy::F64 | ScalarTy::F16 | ScalarTy::BF16
+        ) {
             return Err(crate::emitter_gap!());
         }
         self.body += &format!("  %mz{idx} = arith.constant 0.0 : {et}\n");
@@ -1672,20 +1742,19 @@ impl FnEmit<'_> {
             // `arith.truncf`, `f32 -> f64` becomes `arith.extf`, etc. The AST path does the
             // same via `coerce_type` before its `memref.store`; without it the store is
             // ill-typed (`f32` value into a `memref<..xbf16>`).
-            if let (Some(src_e), Some(tgt_s)) = (self.elem_at(vreg), memref_elem(&memty)) {
-                if let Some(tgt_e) = elem_from_mlir_scalar(tgt_s) {
-                    match cast_op(&src_e, &tgt_e) {
-                        Some("") => {} // same MLIR type: no conversion
-                        Some(op) => {
-                            let c = format!("%tsc{idx}");
-                            self.body += &format!(
-                                "  {c} = {op} {val} : {} to {tgt_s}\n",
-                                mlir_scalar(&src_e).ok_or(crate::emitter_gap!())?
-                            );
-                            val = c;
-                        }
-                        None => return Err(crate::emitter_gap!()), // unmodelled conversion -> decline (AST oracle)
+            if let Some(src_e) = self.elem_at(vreg) {
+                let tgt_s = memty.elem();
+                match cast_op(&src_e, &tgt_s.element()) {
+                    Some("") => {} // same MLIR type: no conversion
+                    Some(op) => {
+                        let c = format!("%tsc{idx}");
+                        self.body += &format!(
+                            "  {c} = {op} {val} : {} to {tgt_s}\n",
+                            mlir_scalar(&src_e).ok_or(crate::emitter_gap!())?
+                        );
+                        val = c;
                     }
+                    None => return Err(crate::emitter_gap!()), // unmodelled conversion -> decline (AST oracle)
                 }
             }
             // docs/lane_reductions.md: the device copy of a kernel keeps this lane's element in a
@@ -1725,17 +1794,16 @@ impl FnEmit<'_> {
             // A rank-0 tensor (`memref<el>`, no dims): the stored value is the scalar itself,
             // written with an empty index list. Elements are identical by the checker's
             // scalar-into-tensor rule (Vx#396); anything else declines.
-            if memref_lead_dims_and_elem(&rowty).is_some_and(|(d, _)| d.is_empty()) {
+            if rowty.rank() == 0 {
                 let vreg = ins.operand2.0;
                 let val = self
                     .names
                     .get(vreg as usize)
                     .ok_or(crate::emitter_gap!())?
                     .clone();
-                let same_elem = match (self.elem_at(vreg), memref_elem(&rowty)) {
-                    (Some(src_e), Some(tgt_s)) => mlir_scalar(&src_e) == Some(tgt_s),
-                    _ => false,
-                };
+                let same_elem = self
+                    .elem_at(vreg)
+                    .is_some_and(|src_e| ScalarTy::of(&src_e) == Some(rowty.elem()));
                 if !same_elem {
                     return Err(crate::emitter_gap!());
                 }
@@ -1767,24 +1835,13 @@ impl FnEmit<'_> {
                 .ok_or(crate::emitter_gap!())?
                 .clone()
             {
-                // A tile into a row of a larger tensor, `acc[w] = acc[w] + p`: a copy into the
-                // row's view. The checker matched the shapes and the element types.
-                if memref_lead_dims_and_elem(&srcty).is_some_and(|(d, _)| d.len() >= 2) {
-                    self.body += &format!("  memref.copy {vecname}, {dst} : {srcty} to {rowty}\n");
-                    return Ok(());
+                // A tensor into a row of a larger tensor, `acc[w] = acc[w] + p` or `m[0] = [10.0,
+                // ..]`: a copy into the row's view. The checker matched the shapes and the
+                // element types.
+                if srcty.rank() == 0 {
+                    return Err(crate::emitter_gap!());
                 }
-                // The stored value is a rank-1 tensor, not a vector -- `m[0] = [10.0, ..]`, a row
-                // written from an array literal's buffer. Read the whole source row as a vector
-                // and store it; the checker already matched the two lengths.
-                let d = memref_lead_dim(&srcty).ok_or(crate::emitter_gap!())?;
-                let et = memref_elem_type(&srcty).ok_or(crate::emitter_gap!())?;
-                let vecty = VectorTy::new(&et, d as usize).ok_or(crate::emitter_gap!())?;
-                let al = vector_align_attr(&vecty);
-                let v = format!("%svl{idx}");
-                self.body += &format!("  {c0} = arith.constant 0 : index\n");
-                self.body +=
-                    &format!("  {v} = vector.load {vecname}[{c0}]{al} : {srcty}, {vecty}\n");
-                self.body += &format!("  vector.store {v}, {dst}[{c0}]{al} : {rowty}, {vecty}\n");
+                self.body += &format!("  memref.copy {vecname}, {dst} : {srcty} to {rowty}\n");
             } else {
                 return Err(crate::emitter_gap!());
             }
@@ -1801,7 +1858,7 @@ struct ViewSource {
     elem: ElementType,
     shape: Vec<String>,
     src: String,
-    src_mem: String,
+    src_mem: MemrefTy,
     src_sizes: Vec<i64>,
 }
 

@@ -1,0 +1,25 @@
+//===- a_loop_index_stored_through_a_pointer_keeps_the_element_type.vx ----===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A loop index written through a pointer is stored as the type of the element it
+// writes, not as an i64. The buffer holds four i32 values, so an i64 store would
+// write past each element and the last read would not see 3.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}3{{$}}
+
+import std::alloc;
+
+fn main() -> i32 {
+  let p : *mut i32 = alloc(16, 4);
+  for i in 0..4 {
+    unsafe { p[i] = i; }
+  }
+  print(unsafe { p[3] });
+  return 0;
+}

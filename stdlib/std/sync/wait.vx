@@ -45,6 +45,8 @@ extern {
   pub fn vx_lock_taken(holder : *mut i64) -> void;
   /// The Rust core behind `lock_released`.
   pub fn vx_lock_released(holder : *mut i64) -> void;
+  /// The Rust core behind `lock_spins`.
+  pub fn vx_lock_spins() -> i64;
 }
 
 /// What a wait is for, for `waiting_for`.
@@ -81,6 +83,11 @@ pub fn lock_taken(holder : &AtomicI64) -> void {
 /// The lock with the word `holder` is free. Only the code that took it calls this.
 pub fn lock_released(holder : &AtomicI64) -> void {
   unsafe { vx_lock_released(holder.as_ptr()); }
+}
+
+/// How many times a `lock` reads its word before it sleeps, when the lock is free soon.
+pub fn lock_spins() -> i64 {
+  return unsafe { vx_lock_spins() };
 }
 
 /// `waiting_for` an `acquire` at the line `at`, on a `Semaphore` that the line `made` made.

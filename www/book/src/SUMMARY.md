@@ -15,6 +15,7 @@
 - [Control flow](control-flow.md)
 - [Error handling](errors.md)
 - [Ownership and borrowing](ownership.md)
+- [Borrow checking in Vx](borrow-checking.md)
 - [Files, input and time](files-input-time.md)
 - [Tasks and channels](tasks.md)
 - [What Vx guarantees about concurrency](guarantees.md)
@@ -51,6 +52,7 @@
 # Tooling
 
 - [The compiler](tooling.md)
+- [Linking an object file into an executable](linking.md)
 - [Editor support](editors.md)
 
 ______________________________________________________________________

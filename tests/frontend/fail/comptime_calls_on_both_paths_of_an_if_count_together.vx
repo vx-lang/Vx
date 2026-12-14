@@ -1,0 +1,31 @@
+//===- comptime_calls_on_both_paths_of_an_if_count_together.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+//
+// The compiler does not know `argc`, so it runs both paths of the `if`. `f(10)` makes 88,573
+// calls, so each path makes 177,146 calls, under the limit of 200,000. The two paths make
+// 354,292 calls, and the limit is for the whole block. So the block is an error.
+
+fn f(n : i32) -> i32 {
+  if n == 0 {
+    return 1;
+  }
+  return f(n - 1) + f(n - 1) - f(n - 1);
+}
+
+fn main(argc : i32) -> i32 {
+  let value = comptime {
+    // CHECK: Error[E8017] at {{.*}}comptime_calls_on_both_paths_of_an_if_count_together.vx:[[@LINE+1]]:5: compile-time evaluation made more than 200000 calls here, so the compiler stopped it.
+    if argc > 1 {
+      f(10) + f(10)
+    } else {
+      f(10) - f(10)
+    }
+  };
+  return value;
+}

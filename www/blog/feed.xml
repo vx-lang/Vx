@@ -5,8 +5,26 @@
   <link href="https://vxlang.org/blog/feed.xml" rel="self"/>
   <link href="https://vxlang.org/blog/"/>
   <id>https://vxlang.org/blog/</id>
-  <updated>2026-12-02T18:00:00Z</updated>
+  <updated>2026-12-05T18:00:00Z</updated>
   <author><name>Aditya Kumar</name></author>
+
+  <entry>
+    <title>Why we want post-quantum cryptography in Vx</title>
+    <link href="https://vxlang.org/blog/why-we-want-post-quantum-cryptography-in-vx.html"/>
+    <id>https://vxlang.org/blog/why-we-want-post-quantum-cryptography-in-vx.html</id>
+    <updated>2026-12-05T18:00:00Z</updated>
+    <author><name>Aditya Kumar</name></author>
+    <summary>Shor's algorithm will break RSA and elliptic-curve cryptography on a large quantum computer, and an attacker can record traffic today and decrypt it later. NIST published ML-KEM, ML-DSA and SLH-DSA in 2024, OpenSSH 10.0 uses a hybrid ML-KEM key exchange by default, and IR 8547 deprecates RSA and elliptic curves after 2030. Grover's algorithm gives search only a square-root speedup, so SAT stays exponential as far as anyone knows, and a quantum search gives no certificate for an unsat answer. Post-quantum bugs come from the code: KyberSlash leaked keys through a division, and Clang 15 to 18 turned constant-time ML-KEM code into a branch. Vx plans vx_pqc, a library written in Vx with no C code. Its SMT solver will prove the arithmetic for every input with certificates that vxc checks, a Secret&lt;T&gt; type will make a secret branch, division or index a compile error, and one kernel will check signatures in batches on NVIDIA, Apple and Intel GPUs. The library does not exist yet: the design is in #4701 and the work in #4700.</summary>
+  </entry>
+
+  <entry>
+    <title>Supply-chain safety in the compiler</title>
+    <link href="https://vxlang.org/blog/supply-chain-safety-in-the-compiler.html"/>
+    <id>https://vxlang.org/blog/supply-chain-safety-in-the-compiler.html</id>
+    <updated>2026-12-03T18:00:00Z</updated>
+    <author><name>Aditya Kumar</name></author>
+    <summary>Adding a third-party package in C++, Rust, Go or Python hands that package power at run time, and in C++, Rust and Python at build time too. Build scripts and procedural macros run native code on your machine during compilation, and at run time even safe Rust with #[forbid(unsafe_code)] can read environment secrets, open files, connect sockets, and start child processes. Vx closes both paths inside the compiler. Token macros keep their own file's privileges (#4214), and comptime runs inside vxc's interpreter with no files, network, environment variables, or C calls. At run time, only main receives Root, and std::fs narrows a file capability to one Folder (opened with openat and O_NOFOLLOW) or one single-use PendingFile (#4156). From the command line, vxc --no-trusted-code NAME refuses unsafe, extern, unproved mlir!, extern impl, unsafe impl, and exported extern fn preconditions (#4151) in package NAME, while vxc --audit prints every trusted line in a program. The last section lists what remains open: ambient print!, clocks and CPU loops, lockfiles, and bugs inside core and std.</summary>
+  </entry>
 
   <entry>
     <title>A SPIR-V backend for Intel GPUs</title>

@@ -1,0 +1,73 @@
+//===- a_wait_in_a_drop_can_take_up_to_its_time_limit.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A wait in a `drop` can take as long as the time limit of the drop, 10 seconds by default. The
+// `drop` of a `Nap` sleeps for 0.3 seconds, so `sleep` gives `true`: the whole time passed. A
+// time limit that ended too early would make it `false`.
+//
+// The test drops a `Nap` in three places: in the main code, in the `drop` of another value, and
+// in a task of a `tasks` block. The runtime keeps the time limit of each in a different way.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: env VX_TASK_RUNTIME=shared VX_TASK_WORKERS=1 vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}main code: the sleep in the drop gave true{{$}}
+// CHECK-NEXT: {{^}}a drop in a drop: the sleep in the drop gave true{{$}}
+// CHECK-NEXT: {{^}}a task: the sleep in the drop gave true{{$}}
+
+import core::mem;
+import core::time;
+import std::sync::wait;
+import std::time;
+
+struct Nap {
+  place : i64,
+}
+
+impl Drop for Nap {
+  fn drop(self : &mut Nap) -> void {
+    let slept = sleep(Duration::from_millis(300));
+    if self.place == 0 {
+      println!("main code: the sleep in the drop gave {}", slept);
+    } else if self.place == 1 {
+      println!("a drop in a drop: the sleep in the drop gave {}", slept);
+    } else {
+      println!("a task: the sleep in the drop gave {}", slept);
+    }
+  }
+}
+
+// Its `drop` drops a `Nap`.
+struct Outer {
+  n : i64,
+}
+
+impl Drop for Outer {
+  fn drop(self : &mut Outer) -> void {
+    let inner = Nap {
+      place : 1
+    };
+    drop(inner);
+  }
+}
+
+fn main() -> i32 {
+  drop(Nap {
+    place : 0
+  });
+  drop(Outer {
+    n : 1
+  });
+  tasks {
+    spawn {
+      drop(Nap {
+        place : 2
+      });
+    };
+  };
+  return 0;
+}

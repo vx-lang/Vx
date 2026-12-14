@@ -7,8 +7,8 @@
 | Flag | What it does |
 | --- | --- |
 | `--run` | Compile and execute immediately. A program that returns a value other than 0 makes `vxc` exit with status 1 |
+| `-c` | Compile to an object file. [Linking an object file into an executable](linking.md) shows how to link it |
 | `--action emit-exe` | Write the program to a file. It is the program that `--run` runs. Without `-o`, `hello.vx` gives `hello` |
-| `-c` | Compile to an object file |
 | `--emit-mlir` | Emit the MLIR representation |
 | `--emit-llvm` | Emit LLVM IR |
 | `--print-ast` | Parse and typecheck, then print the AST |
@@ -37,6 +37,23 @@ Optimization is `-O0` through `-O3`, defaulting to `-O0`.
 
 For each `-f` feature, the last flag on the command line wins.
 
+## Profile-guided optimization
+
+A profile tells the optimizer which code runs often. With the counts, LLVM inlines the hot calls
+and puts the code that never ran out of the way. The program does not need any marks in its
+source.
+
+1. Build the program with counters: `vxc --profile-generate -O2 --action emit-exe program.vx -o program`.
+1. Run it on typical input. It writes its counts to `default_<n>.profraw` when it ends.
+   `LLVM_PROFILE_FILE` gives another name.
+1. Merge the counts into one profile: `llvm-profdata merge -o program.profdata default_*.profraw`.
+1. Build the program with the profile: `vxc --profile-use=program.profdata -O2 --action emit-exe program.vx -o program`.
+
+Both builds need the same `vxc` and the same flags. When the code changed after you made the
+profile, `vxc` names the functions that changed, and they get no counts. With `-c`, `--profile-generate`
+prints what the link of the object needs: link with `clang -fprofile-generate`, or add LLVM's
+profile runtime to the link.
+
 ## Hardware and machine models
 
 | Flag | What it does |
@@ -61,7 +78,8 @@ other import in two places, in this order:
 1. The standard library. An installed toolchain keeps it in `stdlib/` beside `bin/`, and a
    development build uses the `stdlib/` of the source tree it was built from. `--std-path DIR`
    replaces it. Give the flag once for each directory.
-1. The directory of the file you compile, so `import helper;` reads the `helper.vx` beside it.
+1. The directory of the file you compile, so `import helper;` reads the `helper.vx` beside it. An
+   import that starts with `std` does not look here.
 
 `vxc` never searches the current directory, so a command gives the same result wherever you run it.
 
@@ -79,7 +97,8 @@ vxc --package textkit=../textkit main.vx
 `--no-trusted-code textkit` makes each use of `unsafe`, `mlir!`, `extern`, `extern impl` and
 `unsafe impl` in `textkit` an error (E5003), so the package cannot add code that the compiler does
 not check. A `requires` of an `extern fn` is an error too, because a call from C does not
-prove it.
+prove it. So is a `.vxlib` file in `textkit`, because vxc cannot check the compiled code in it.
+The flag checks each file in the directory of the package, whatever import path reads the file.
 
 ## Separate compilation
 
@@ -93,6 +112,9 @@ compile.
 vxc --emit-interface lib.vx -o lib.vxlib
 vxc --link-interface lib.vxlib main.vx
 ```
+
+An import also reads a `.vxlib` that sits where the `.vx` file would be, in place of the source.
+`vxc --audit` cannot read the code in a `.vxlib`, so it prints a line that names each one.
 
 The `.vxlib` format carries a version tag, and a compiler rejects artifacts written by a different
 one. Regenerate them when you upgrade the toolchain rather than keeping them in a cache.

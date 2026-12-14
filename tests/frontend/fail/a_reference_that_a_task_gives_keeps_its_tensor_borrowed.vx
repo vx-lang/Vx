@@ -1,0 +1,131 @@
+//===- a_reference_that_a_task_gives_keeps_its_tensor_borrowed.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// A task can give a reference as its value, as `spawn { view(&t) }`. The value of `h.join()`,
+// and of a `tasks` block that ends with it, then borrows `t`. So `t` must not move or change
+// while that value is in use, as after `let r = view(&t);`.
+
+import core::option;
+
+fn view(t : &Tensor<i64, [?]>) -> &Tensor<i64, [?]> {
+  return t;
+}
+
+fn view_mut(t : &mut Tensor<i64, [?]>) -> &mut Tensor<i64, [?]> {
+  return t;
+}
+
+fn consume(t : Tensor<i64, [?]>) -> i64 {
+  return t[0];
+}
+
+// CHECK: Error[E4007] at {{.*}}a_reference_that_a_task_gives_keeps_its_tensor_borrowed.vx:[[@LINE+9]]:11: `t` is moved while it is borrowed, and the borrow is used after the move
+fn the_value_of_the_tasks_block() -> void {
+  let t = Tensor<i64, [?]>::fill([4], 1);
+  let r = tasks {
+    let h = spawn {
+      view(&t)
+    };
+    h.join()
+  };
+  consume(t);
+  println!("{}", r[0]);
+}
+
+// CHECK: Error[E4007] at {{.*}}a_reference_that_a_task_gives_keeps_its_tensor_borrowed.vx:[[@LINE+8]]:13: `t` is moved while it is borrowed, and the borrow is used after the move
+fn a_join_in_the_tasks_block() -> void {
+  let t = Tensor<i64, [?]>::fill([4], 1);
+  tasks {
+    let h = spawn {
+      view(&t)
+    };
+    let r = h.join();
+    consume(t);
+    println!("{}", r[0]);
+  };
+}
+
+// CHECK: Error[E4007] at {{.*}}a_reference_that_a_task_gives_keeps_its_tensor_borrowed.vx:[[@LINE+10]]:11: `t` is moved while it is borrowed, and the borrow is used after the move
+fn a_task_that_gives_a_reference_variable() -> void {
+  let t = Tensor<i64, [?]>::fill([4], 1);
+  let rt = &t;
+  let r = tasks {
+    let h = spawn {
+      rt
+    };
+    h.join()
+  };
+  consume(t);
+  println!("{}", r[0]);
+}
+
+// CHECK: Error[E4007] at {{.*}}a_reference_that_a_task_gives_keeps_its_tensor_borrowed.vx:[[@LINE+11]]:11: `t` is moved while it is borrowed, and the borrow is used after the move
+fn an_assignment_of_the_join() -> void {
+  let t = Tensor<i64, [?]>::fill([4], 1);
+  let u = Tensor<i64, [?]>::fill([4], 2);
+  let mut r = &u;
+  tasks {
+    let h = spawn {
+      view(&t)
+    };
+    r = h.join();
+  };
+  consume(t);
+  println!("{}", r[0]);
+}
+
+// CHECK: Error[E4007] at {{.*}}a_reference_that_a_task_gives_keeps_its_tensor_borrowed.vx:[[@LINE+8]]:13: `t` is moved while it is borrowed, and the borrow is used after the move
+fn the_join_in_an_option() -> void {
+  let t = Tensor<i64, [?]>::fill([4], 1);
+  tasks {
+    let h = spawn {
+      view(&t)
+    };
+    let k = Option<&Tensor<i64, [?]>>::Some(h.join());
+    consume(t);
+    println!("{}", k.unwrap()[0]);
+  };
+}
+
+// CHECK: Error[E4009] at {{.*}}a_reference_that_a_task_gives_keeps_its_tensor_borrowed.vx:[[@LINE+9]]:4: `t[0]` is assigned while it is borrowed, and the borrow is used after the assignment.
+fn a_write_while_the_reference_is_in_use() -> void {
+  let mut t = Tensor<i64, [?]>::fill([4], 1);
+  let r = tasks {
+    let h = spawn {
+      view(&t)
+    };
+    h.join()
+  };
+  t[0] = 7;
+  println!("{}", r[0]);
+}
+
+// CHECK: Error[E4002] at {{.*}}a_reference_that_a_task_gives_keeps_its_tensor_borrowed.vx:[[@LINE+8]]:20: Cannot access 't' because it is mutably borrowed.
+fn a_read_while_a_mut_reference_is_in_use() -> void {
+  let mut t = Tensor<i64, [?]>::fill([4], 1);
+  tasks {
+    let h = spawn {
+      view_mut(&mut t)
+    };
+    let r = h.join();
+    println!("{}", t[0]);
+    r[1] = 6;
+  };
+}
+
+fn main() -> i32 {
+  the_value_of_the_tasks_block();
+  a_join_in_the_tasks_block();
+  a_task_that_gives_a_reference_variable();
+  an_assignment_of_the_join();
+  the_join_in_an_option();
+  a_write_while_the_reference_is_in_use();
+  a_read_while_a_mut_reference_is_in_use();
+  return 0;
+}

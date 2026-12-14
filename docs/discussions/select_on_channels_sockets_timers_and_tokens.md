@@ -66,8 +66,9 @@ task.
 - **Channels.** Each channel has a `WAKE` word. Each event adds 1 to it and wakes the sleepers.
   `notify` also adds 1 to one global word, `vx_any_channel_words()`, and `Selector::select` sleeps
   on that word. So each event on any channel of the program wakes each `select`.
-- **Sockets.** A socket wait puts `(fd, events, address of a word)` on the list of one poller thread
-  (`ffi/io.rs`). The poller calls `poll(2)`. When the socket is ready, it sets the word under the
+- **Sockets.** A socket wait puts `(fd, events, address of a word)` on the list of a poller
+  (`ffi/io.rs`): the vx-io thread for a thread, and an idle worker for a task of the shared
+  runtime. The poller calls `poll(2)`. When the socket is ready, it sets the word under the
   lock of the list, and wakes it. A cancelled caller removes its entry from the list, so the poller
   never writes to a word after its wait returned.
 - **Time.** `sleep` waits on a word that nothing sets, with a deadline. A parked task asks the
@@ -283,7 +284,8 @@ change, an event on a channel that no `select` watches costs one more load (`WAT
 - A ready source: `n` calls of `is_ready`, with no lock and no system call. A socket's
   `is_ready` makes one `poll` call with a time limit of 0.
 - A wait: one `watch` and one `unwatch` for each source. A channel watch takes the lock of one
-  shard. A socket watch takes the lock of the poller and writes one byte to its pipe. Programs
+  shard. A socket watch takes the lock of the poller. It writes one byte to its pipe when a thread polls
+  the list at that time. Programs
   that wait on thousands of sockets need epoll or kqueue (section 6 of
   `waiting_tasks_channels_and_task_errors.md`). That change is in the poller, not in `select`.
 - Memory: one word in the frame, and one entry in a table for each watched source.

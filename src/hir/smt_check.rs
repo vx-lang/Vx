@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use num_bigint::BigInt;
 use num_integer::Integer;
 use num_traits::{One, Signed, Zero};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::hir::farkas;
 use crate::hir::lrat;
@@ -55,6 +55,12 @@ enum Op {
     BvAdd,
     BvSub,
     BvMul,
+    /// A shift of the first argument by the second, an unsigned count: to the left, to the right
+    /// with zeros, and to the right with copies of the top bit. A count of the width or more
+    /// gives only zeros, or only copies of the top bit for `bvashr`.
+    BvShl,
+    BvLshr,
+    BvAshr,
     BvUlt,
     BvSlt,
     /// The first argument gives the high bits.
@@ -768,6 +774,16 @@ impl Query {
                 self.bit_vectors(args, 2)?;
                 Ok(self.add(Op::BvComp, 1, args.to_vec()))
             }
+            "bvshl" | "bvlshr" | "bvashr" => {
+                Self::exactly(args, 2)?;
+                let w = self.bit_vectors(args, 2)?;
+                let o = match op {
+                    "bvshl" => Op::BvShl,
+                    "bvlshr" => Op::BvLshr,
+                    _ => Op::BvAshr,
+                };
+                Ok(self.add(o, w, args.to_vec()))
+            }
             "bvult" | "bvule" | "bvugt" | "bvuge" | "bvslt" | "bvsle" | "bvsgt" | "bvsge" => {
                 Self::exactly(args, 2)?;
                 self.bit_vectors(args, 2)?;
@@ -822,9 +838,10 @@ impl Query {
             self.conjuncts(a, &mut conjuncts);
         }
         let mut fixed: Vec<Option<Vec<i32>>> = vec![None; self.names.len()];
+        let mut defs: Vec<Option<usize>> = vec![None; self.names.len()];
         let fixes: Vec<bool> = conjuncts
             .iter()
-            .map(|&c| self.try_fix(c, &mut fixed))
+            .map(|&c| self.try_fix(c, &mut fixed) || self.try_define(c, &mut defs))
             .collect();
         let mut b = Blaster {
             clauses: vec![vec![TRUE]],
@@ -833,6 +850,7 @@ impl Query {
             xors: FxHashMap::default(),
             memo: vec![None; self.terms.len()],
             fixed,
+            defs,
             name_var: vec![None; self.names.len()],
             sums: vec![None; self.terms.len()],
             lia: Vec::new(),
@@ -906,6 +924,48 @@ impl Query {
         }
         fixed[name] = Some(value);
         true
+    }
+
+    /// Whether conjunct `t` defines an Int name, by the rules at the top of stdlib/std/algo/smt.vx:
+    /// `(= x t)` or `(= t x)`, `x` first, with a name `x` that has no definition yet, and a term `t`
+    /// that does not mention `x`, also through the definitions of the names in `t`.
+    fn try_define(&self, t: usize, defs: &mut [Option<usize>]) -> bool {
+        let term = &self.terms[t];
+        if term.op != Op::Eq || self.width(term.args[0]) != INT {
+            return false;
+        }
+        let (a, b) = (term.args[0], term.args[1]);
+        self.define(a, b, defs) || self.define(b, a, defs)
+    }
+
+    /// Defines the name of term `name` as the term `t`, when it has no definition yet and `t` does
+    /// not mention it.
+    fn define(&self, name: usize, t: usize, defs: &mut [Option<usize>]) -> bool {
+        let Op::Name(n) = self.terms[name].op else {
+            return false;
+        };
+        if defs[n].is_some() || self.mentions(t, n, defs) {
+            return false;
+        }
+        defs[n] = Some(t);
+        true
+    }
+
+    /// Whether term `t` mentions the name `n`, also through the definitions `defs`.
+    fn mentions(&self, t: usize, n: usize, defs: &[Option<usize>]) -> bool {
+        let mut seen = FxHashSet::default();
+        let mut stack = vec![t];
+        while let Some(u) = stack.pop() {
+            if !seen.insert(u) {
+                continue;
+            }
+            match self.terms[u].op {
+                Op::Name(m) if m == n => return true,
+                Op::Name(m) => stack.extend(defs[m]),
+                _ => stack.extend(&self.terms[u].args),
+            }
+        }
+        false
     }
 
     /// Whether each assertion holds with the values `model`. Each name of the assertions needs a
@@ -1044,6 +1104,7 @@ impl Query {
                 }
                 acc
             }
+            Op::BvShl | Op::BvLshr | Op::BvAshr => shift(&a[0], &a[1], &term.op),
             Op::BvUlt => vec![unsigned_less(&a[0], &a[1])],
             Op::BvSlt => {
                 let top = a[0].len() - 1;
@@ -1122,6 +1183,31 @@ fn unsigned_less(x: &[bool], y: &[bool]) -> bool {
     false
 }
 
+/// `x` shifted by `s`, an unsigned count, with the SMT-LIB value of `bvshl`, `bvlshr` or `bvashr`.
+/// A count of the width or more moves every bit of `x` out.
+fn shift(x: &[bool], s: &[bool], op: &Op) -> Vec<bool> {
+    let w = x.len();
+    let fill = *op == Op::BvAshr && x[w - 1];
+    // The count, but at most `w`.
+    let mut count = 0usize;
+    for (j, &bit) in s.iter().enumerate() {
+        if bit {
+            count = if j >= 32 {
+                w
+            } else {
+                (count + (1usize << j)).min(w)
+            };
+        }
+    }
+    (0..w)
+        .map(|i| match op {
+            Op::BvShl => i >= count && x[i - count],
+            _ if i + count < w => x[i + count],
+            _ => fill,
+        })
+        .collect()
+}
+
 /// The literals of variable 1, which is always true.
 const TRUE: i32 = 1;
 const FALSE: i32 = -1;
@@ -1138,6 +1224,8 @@ struct Blaster {
     fixed: Vec<Option<Vec<i32>>>,
     /// The variable of the simplex of each Int name, once the translation meets it.
     name_var: Vec<Option<usize>>,
+    /// The term that defines each Int name, or None. A defined name has the sum of its term.
+    defs: Vec<Option<usize>>,
     /// The sum of each Int term, once the translation meets it.
     sums: Vec<Option<Sum>>,
     /// The variables of the simplex, from 0: None for an integer variable, else the terms of a
@@ -1313,6 +1401,37 @@ impl Blaster {
         self.or_gate(x, y)
     }
 
+    /// `x` shifted by the count `s`, with the gates of the rule for shifts at the top of
+    /// stdlib/std/algo/smt.vx: one stage for each `j` with `2^j < w`, then the `ite` gates of `big`.
+    fn shift_bits(&mut self, x: &[i32], s: &[i32], op: &Op) -> Vec<i32> {
+        let w = x.len();
+        let fill = if *op == Op::BvAshr { x[w - 1] } else { FALSE };
+        let mut stage = x.to_vec();
+        let mut j = 0;
+        while (1usize << j) < w {
+            let d = 1usize << j;
+            let mut next = Vec::with_capacity(w);
+            for i in 0..w {
+                let moved = match op {
+                    Op::BvShl if i >= d => stage[i - d],
+                    Op::BvLshr | Op::BvAshr if i + d < w => stage[i + d],
+                    _ => fill,
+                };
+                next.push(self.ite_gate(s[j], moved, stage[i]));
+            }
+            stage = next;
+            j += 1;
+        }
+        let mut big = FALSE;
+        for &bit in &s[j..] {
+            big = self.or_gate(big, bit);
+        }
+        stage
+            .iter()
+            .map(|&kept| self.ite_gate(big, fill, kept))
+            .collect()
+    }
+
     fn add_bits(&mut self, x: &[i32], y: &[i32], carry_in: i32) -> Vec<i32> {
         let w = x.len();
         let mut out = Vec::with_capacity(w);
@@ -1366,17 +1485,15 @@ impl Blaster {
                 terms: Vec::new(),
                 constant: c.clone(),
             },
-            Op::Name(i) => {
-                let v = match self.name_var[*i] {
-                    Some(v) => v,
-                    None => {
-                        let v = self.new_int_var();
-                        self.name_var[*i] = Some(v);
-                        v
-                    }
-                };
-                var_sum(v)
-            }
+            Op::Name(i) => match (self.defs[*i], self.name_var[*i]) {
+                (Some(d), _) => self.linear(q, d),
+                (None, Some(v)) => var_sum(v),
+                (None, None) => {
+                    let v = self.new_int_var();
+                    self.name_var[*i] = Some(v);
+                    var_sum(v)
+                }
+            },
             Op::Add => {
                 let a = self.linear(q, term.args[0]);
                 let b = self.linear(q, term.args[1]);
@@ -1771,6 +1888,7 @@ impl Blaster {
                 }
                 out
             }
+            Op::BvShl | Op::BvLshr | Op::BvAshr => self.shift_bits(&a[0], &a[1], &term.op),
             Op::BvUlt => vec![self.less_bits(&a[0], &a[1])],
             Op::BvSlt => {
                 // As signed numbers, the top bit counts below zero: flip it and compare unsigned.
@@ -2450,6 +2568,108 @@ mod tests {
     }
 
     #[test]
+    fn the_clauses_of_a_shift_follow_the_rules_of_std_algo_smt() {
+        // `x` gets 2 and 3, and `s` gets 4 and 5. In 2 bits there is one stage, by 1 when `s_0`
+        // is set: bit 0 is the `ite` gate of 4, false and 2, which is the AND gate 6 of -4 and 2.
+        // Bit 1 is the `ite` gate of 4, 2 and 3: the AND gates 7 and 8 and the OR gate -9. `big`
+        // is `s_1`, so the result is the AND gates 10 and 11 of -5 with 6 and -9. The equality
+        // with #b10 is the AND gate 12 of -10 and 11, and the assertion is the clause `12`.
+        let q = Query::parse(
+            "(declare-const x (_ BitVec 2))\n(declare-const s (_ BitVec 2))\n\
+             (assert (= (bvshl x s) #b10))\n",
+        )
+        .unwrap();
+        assert_eq!(
+            q.clauses(),
+            vec![
+                vec![1],
+                vec![-6, -4],
+                vec![-6, 2],
+                vec![6, 4, -2],
+                vec![-7, 2],
+                vec![-7, 4],
+                vec![7, -2, -4],
+                vec![-8, -4],
+                vec![-8, 3],
+                vec![8, 4, -3],
+                vec![-9, -8],
+                vec![-9, -7],
+                vec![9, 8, 7],
+                vec![-10, -5],
+                vec![-10, 6],
+                vec![10, 5, -6],
+                vec![-11, -9],
+                vec![-11, -5],
+                vec![11, 9, 5],
+                vec![-12, -10],
+                vec![-12, 11],
+                vec![12, 10, -11],
+                vec![12],
+            ]
+        );
+    }
+
+    #[test]
+    fn a_stored_proof_of_a_shift_fails_after_the_count_changes() {
+        // `s` is 0 or 1, so `x` shifted left by `s + 1` has a 0 in bit 0, and it is not 1. The proof
+        // is the one that std::algo::smt gave for this query.
+        let query = "(declare-const x (_ BitVec 4))\n(declare-const s (_ BitVec 4))\n\
+                     (assert (bvult s #x2))\n(assert (= (bvshl x (bvadd s #x1)) #x1))\n";
+        let proof = "\
+        106 -5 0 8 5 0\n\
+        107 6 0 8 6 0\n\
+        108 -4 0 107 2 0\n\
+        109 -3 0 107 3 0\n\
+        110 -12 2 0 109 9 0\n\
+        111 12 -2 0 109 11 0\n\
+        112 -13 0 109 14 0\n\
+        113 -14 0 108 112 16 0\n\
+        114 -15 0 108 20 0\n\
+        115 -16 0 106 114 23 0\n\
+        116 35 0 115 113 83 0\n\
+        117 36 -27 0 116 86 0\n\
+        118 37 -28 0 116 89 0\n\
+        119 38 31 0 116 92 0\n\
+        120 39 34 0 116 95 0\n\
+        121 -39 0 105 102 0\n\
+        122 41 0 105 103 0\n\
+        123 34 0 121 120 0\n\
+        124 -38 0 122 99 0\n\
+        125 40 0 122 100 0\n\
+        126 -33 0 123 78 0\n\
+        127 -32 0 123 79 0\n\
+        128 31 0 124 119 0\n\
+        129 -37 0 125 96 0\n\
+        130 36 0 125 97 0\n\
+        131 -30 0 128 69 0\n\
+        132 -29 0 128 70 0\n\
+        133 -28 0 129 118 0\n\
+        134 27 0 130 84 0\n\
+        135 -12 0 134 57 0\n\
+        136 17 0 134 58 0\n\
+        137 -2 0 135 111 0\n\
+        138 26 0 135 126 77 0\n\
+        139 23 0 135 131 68 0\n\
+        140 20 0 135 133 62 0\n\
+        141 0 137 136 27 0\n\
+";
+        assert_eq!(check_unsat(query, proof), Ok(()));
+        // A shift by `s` keeps bit 0 when `s` is 0, so `x = 1` and `s = 0` make the query true.
+        let sat = query.replace("(bvadd s #x1)", "(bvadd s #x0)");
+        assert!(
+            matches!(check_unsat(&sat, proof), Err(Rejected::Proof(_))),
+            "a proof passed for a query that has a model"
+        );
+        // A shift by `s + 2` also gives no model, but its clauses differ, so this proof is not its
+        // proof.
+        let other = query.replace("(bvadd s #x1)", "(bvadd s #x2)");
+        assert!(
+            matches!(check_unsat(&other, proof), Err(Rejected::Proof(_))),
+            "the proof of one query passed for another"
+        );
+    }
+
+    #[test]
     fn a_proof_passes_for_its_own_clauses_only() {
         // Clauses: 1 is `1`, 2 is `2 2` (a or a), 3 is `-2` (not (or a a)). `(or a a)` is `a`, but
         // it is not a name, so it fixes nothing.
@@ -2511,6 +2731,22 @@ mod tests {
             ("(bvcomp x x)", 1, 1),
             ("(ite (bvult x y) y x)", 0x3c, 8),
             ("(bvadd x (_ bv300 8))", 0x3b, 8),
+            ("(bvshl x #x04)", 0xf0, 8),
+            ("(bvlshr y #x02)", 0x0f, 8),
+            ("(bvlshr (bvnot x) #x02)", 0x3c, 8),
+            ("(bvashr (bvnot x) #x02)", 0xfc, 8),
+            ("(bvashr y #x02)", 0x0f, 8),
+            // A count of the width or more moves every bit out.
+            ("(bvshl x #x08)", 0x00, 8),
+            ("(bvlshr (bvnot x) #x09)", 0x00, 8),
+            ("(bvashr (bvnot x) #xff)", 0xff, 8),
+            ("(bvashr x #xff)", 0x00, 8),
+            // A width that is not a power of two: z is 0b110110.
+            ("(bvshl z #b000011)", 0b110000, 6),
+            ("(bvlshr z #b000101)", 0b000001, 6),
+            ("(bvashr z #b000101)", 0b111111, 6),
+            ("(bvashr z #b000110)", 0b111111, 6),
+            ("(bvlshr z #b000110)", 0b000000, 6),
         ];
         for (term, value, w) in cases {
             let mut q2 = Query::parse("").unwrap();
@@ -2720,6 +2956,31 @@ mod tests {
 28 -12 0 27 9 0
 29 0 22 25 28 21 0
 ";
+
+    #[test]
+    fn a_defined_name_gives_the_clauses_and_the_variables_of_its_term() {
+        let translate = |asserts: &str| {
+            let text = format!("(declare-const x Int)\n(declare-const y Int)\n{asserts}");
+            let b = Query::parse(&text).unwrap().translate();
+            (b.clauses, b.lia)
+        };
+        // `(= x (+ y 1))` defines `x`, so it adds no clause, and `x` has no variable.
+        assert_eq!(
+            translate("(assert (= x (+ y 1)))\n(assert (<= x 3))\n"),
+            translate("(assert (<= (+ y 1) 3))\n")
+        );
+        // `(= y (- x 1))` would define `y` with a term that mentions `y` through `x`, so it stays
+        // an assertion.
+        assert_eq!(
+            translate("(assert (= x (+ y 1)))\n(assert (= y (- x 1)))\n(assert (<= x 3))\n"),
+            translate("(assert (= y (- (+ y 1) 1)))\n(assert (<= (+ y 1) 3))\n")
+        );
+        // `(= (+ y 1) x)` defines `x` too. A second equality of `x` stays an assertion.
+        assert_eq!(
+            translate("(assert (= (+ y 1) x))\n(assert (= x (* 2 y)))\n(assert (<= x 3))\n"),
+            translate("(assert (= (+ y 1) (* 2 y)))\n(assert (<= (+ y 1) 3))\n")
+        );
+    }
 
     #[test]
     fn the_integer_clauses_follow_the_rules_of_std_algo_smt() {

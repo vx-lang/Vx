@@ -1,0 +1,29 @@
+//===- slice_buf_index_out_of_range.vx - Vx Lean frontend ---------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `SliceBuf::get` checks the bound of every index. A read past the end stops the program, also
+// when Lean has a proof that the index is in range: the proof can come from `sorry`.
+//
+// The index is 2^32 + 2. A `Vec` index is an `i32`, and without the check of `get` the index would
+// convert to 2 and read the last element.
+import lean_core::slice_buf;
+import std::vec;
+
+fn main() -> i32 {
+  let mut v : Vec<i64> = Vec::new();
+  v.push(10i64);
+  v.push(11i64);
+  v.push(12i64);
+  let a = SliceBuf<i64>::from_vec(v);
+  println!("last {}", *a.get(2u64));
+  println!("past the end {}", *a.get(4294967298u64));
+  return 0;
+}
+
+// EXPECT: last 12
+// EXIT: -6
+// STDERR: panic: SliceBuf: index out of range

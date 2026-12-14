@@ -1,0 +1,17 @@
+// RUN: not vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// `compress_1` of `packages/vx_pqc/field.vx` multiplies by 80635, which is floor(2^28 / 3329).
+// With 80636, the result is wrong for one input, 832, and the prover must find it. (80634 gives
+// the right result for each input.)
+
+fn compress_1(x : u32) -> u32
+requires x < 3329u32
+ensures return == ((x * 4u32 + 3329u32) / 6658u32) & 1u32 {
+  // CHECK: Error[E8001]
+  // CHECK-SAME: Function 'compress_1' cannot prove postcondition
+  return ((((x << 1u32) + 1665u32) * 80636u32) >> 28u32) & 1u32;
+}
+
+fn main() -> i32 {
+  return compress_1(5u32) as i32;
+}

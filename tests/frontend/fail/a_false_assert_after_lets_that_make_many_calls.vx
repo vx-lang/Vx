@@ -1,0 +1,43 @@
+//===- a_false_assert_after_lets_that_make_many_calls.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s --action emit-mlir 2>&1 | FileCheck %s
+// RUN: not vxc -j 2 %s --action emit-mlir 2>&1 | FileCheck %s
+//
+// The compiler computes the value of a `let` while compiling when it can. It stops one value
+// after 200,000 calls. `h(16)` makes 131,071 calls. The calls of one `let` must not count for
+// the next one, in the same function or in the next. So the compiler knows `x` and `y`, and
+// it finds both false asserts, in a normal compile and in a parallel compile (`-j 2`).
+// The assert in `main` calls `h`, so the compiler can run `h` while compiling.
+
+fn h(n : i32) -> i32 {
+  if n == 0 {
+    return 1;
+  }
+  return h(n - 1) + h(n - 1);
+}
+
+fn first() -> i32 {
+  let a = h(16);
+  let b = h(16);
+  let x = h(1);
+  // CHECK: Error[E8002] at {{.*}}a_false_assert_after_lets_that_make_many_calls.vx:[[@LINE+1]]:3: Comptime assert failed
+  assert(x == 3);
+  return a + b + x;
+}
+
+fn second() -> i32 {
+  let y = h(1);
+  // CHECK: Error[E8002] at {{.*}}a_false_assert_after_lets_that_make_many_calls.vx:[[@LINE+1]]:3: Comptime assert failed
+  assert(y == 3);
+  return y;
+}
+
+fn main() -> i32 {
+  assert(h(0) == 1);
+  return first() + second();
+}

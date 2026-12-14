@@ -1,0 +1,32 @@
+//===- transfer_between_devices_with_no_path.vx -----------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A copy from Card[0] to Card[1] fails with E6002 when no path leaves CARD_RAM
+// and returns to it through another memory space, and explains why a self-edge
+// on CARD_RAM was not used.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+
+Memory CPU_DRAM {}
+Memory CARD_RAM {
+  within: Memory::CPU_DRAM, capacity: 4 KiB, bandwidth: 100 GB/s, managed: explicit, scope: device
+}
+Topology Card {
+  count: 2,
+  memory: Memory::CARD_RAM,
+  visible: [Memory::CARD_RAM],
+  transfer Memory::CPU_DRAM -> Memory::CARD_RAM : 10 GB/s,
+  transfer Memory::CARD_RAM -> Memory::CARD_RAM : 450 GB/s
+}
+
+fn main() -> i32 {
+  let a = transfer(Tensor<f32, [256]>::fill(1.0), Topology::Card[0]);
+  // CHECK: Error[E6002] at {{.*}}.vx:[[@LINE+2]]:{{[0-9]+}}: Cannot transfer from CARD_RAM of Card[0] to CARD_RAM of Card[1]: no hardware path exists
+  // CHECK: note: a self-edge on 'CARD_RAM' does not declare a peer link between devices yet
+  let _b = transfer(a, Topology::Card[1]);
+  return 0;
+}

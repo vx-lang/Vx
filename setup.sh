@@ -181,4 +181,26 @@ if [ "$LLVM_PATH" = "$OWN_LLVM/bin" ]; then
     echo "'cargo clean' first."
 fi
 
+# A macOS build needs clang. build.rs compiles Objective-C with -fobjc-arc, and the tblgen crate
+# compiles with -stdlib=libc++. GCC accepts neither. A Rust program that GCC links cannot unwind a
+# panic, so every panic aborts with "failed to initiate panic". A shell can set CC and CXX to GCC,
+# or put a GCC named cc first on PATH. So config.local names the compilers that a Mac uses when
+# nothing changes them.
+if [ "$(uname -s)" = "Darwin" ]; then
+    {
+        echo ""
+        echo "# The compilers of a Mac where the shell sets none. setup.sh says why."
+        echo "# build.rs reads CC and CXX, and finds clang and clang++ in the LLVM above."
+        echo "# The cc crate reads CC_<target> and CXX_<target> first. Cargo links with the linker below."
+        echo "# Sourcing this file in a shell replaces the CC and CXX of that shell."
+        echo "export CC=clang"
+        echo "export CXX=clang++"
+        for TRIPLE in aarch64_apple_darwin x86_64_apple_darwin; do
+            echo "export CC_$TRIPLE=/usr/bin/cc"
+            echo "export CXX_$TRIPLE=/usr/bin/c++"
+            echo "export CARGO_TARGET_$(echo "$TRIPLE" | tr '[:lower:]' '[:upper:]')_LINKER=/usr/bin/cc"
+        done
+    } >> config.local
+fi
+
 echo "config.local successfully generated! You can now source config.local to load the toolchain environment."

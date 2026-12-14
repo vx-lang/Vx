@@ -240,7 +240,10 @@ def take_macros(text):
     while m := re.search(r"\bmacro_rules\s+([A-Za-z_]\w*)\s*\{", text):
         name = m.group(1)
         whole, _ = balanced_block(text, m.end() - 1)
-        rule = re.search(r"\(([^)]*)\)\s*=>\s*\{", whole)
+        # The rule with parameters, because a rule for one literal case, such as `(64 , i64)`,
+        # can come first.
+        rules = list(re.finditer(r"\(([^)]*)\)\s*=>\s*\{", whole))
+        rule = next((r for r in rules if re.search(r"\$\w+\s*:", r.group(1))), None)
         if not rule:
             text = text.replace(text[m.start() : m.end() - 1 + len(whole) + 1], "")
             continue

@@ -1,0 +1,62 @@
+// RUN: not vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: not vxc %s --action emit-mlir --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: not vxc %s --action emit-mlir -j 2 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// Each contract here is false, so the prover must refuse each one. The prover reads each shift
+// and each `&` here, so vxc prints no warning that it skipped a condition.
+
+// `>>` rounds down, so -7 >> 1 is -4. Rounding toward zero would give -3.
+fn rounds_toward_zero(x : i32) -> i32
+requires x == -7
+ensures return == -3 {
+  // CHECK: Error[E8001]
+  // CHECK-SAME: Function 'rounds_toward_zero' cannot prove postcondition
+  return x >> 1;
+}
+
+// `<<` drops the bits that do not fit, so the result can be below `x`.
+fn no_wrap(x : u8) -> u8
+ensures return >= x {
+  // CHECK: Error[E8001]
+  // CHECK-SAME: Function 'no_wrap' cannot prove postcondition
+  return x << 1u8;
+}
+
+// `& 255` keeps 8 bits, so the result can be 255.
+fn mask_too_small(x : u32) -> u32
+ensures return < 255u32 {
+  // CHECK: Error[E8001]
+  // CHECK-SAME: Function 'mask_too_small' cannot prove postcondition
+  return x & 255u32;
+}
+
+// A shift by the width of the type or more has no defined value. It is not 0.
+fn shift_by_width(x : u32) -> u32
+ensures return == 0u32 {
+  // CHECK: Error[E8001]
+  // CHECK-SAME: Function 'shift_by_width' cannot prove postcondition
+  return x << 32u32;
+}
+
+// A `usize` shift that does not fit stops the program, so its result has no value. With a value,
+// it would be 2^63, and the prover would prove that it is above `x`.
+fn usize_shift_overflow(x : usize) -> usize
+requires x == 4611686018427387904
+ensures return > x {
+  // CHECK: Error[E8001]
+  // CHECK-SAME: Function 'usize_shift_overflow' cannot prove postcondition
+  return x << 1;
+}
+
+// The compression gives 1 from 833, not from 832.
+fn compress_1_from_832(x : u32) -> u32
+requires x < 3329u32
+ensures (return == 1u32) == (832u32 <= x && x <= 2496u32) {
+  // CHECK: Error[E8001]
+  // CHECK-SAME: Function 'compress_1_from_832' cannot prove postcondition
+  return ((((x << 1u32) + 1665u32) * 80635u32) >> 28u32) & 1u32;
+}
+
+fn main() -> i32 {
+  return 0;
+}

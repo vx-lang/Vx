@@ -1,0 +1,256 @@
+--- a/stdlib/std/algo/sat.vx
++++ b/stdlib/std/algo/sat.vx
+@@ -58,6 +58,7 @@
+ const UNSET : i8 = 0i8;
+ // No clause: the reason of a decision, and the result of `propagate` without a conflict.
+ const NONE : i32 = -1;
++const LANES : i32 = 4;
+ // Learned clauses with an LBD this low stay. Higher LBDs above 64 count as 64.
+ const KEEP_LBD : i32 = 2;
+ const MAX_LBD : i32 = 64;
+@@ -162,6 +163,11 @@
+   // a variable got a value.
+   theory : Vec<bool>,
+   theory_values : i64,
++  lanes : Vec<Vec<i64>>,
++  lane_lit : Vec<i32>,
++  lane_n : Vec<i32>,
++  lane_i : Vec<i32>,
++  lane_j : Vec<i32>,
+ }
+
+ impl Solver {
+@@ -213,7 +219,12 @@
+       stopped_at : 0i64,
+       pending : NONE,
+       theory : Vec<bool>::new(),
+-      theory_values : 0i64
++      theory_values : 0i64,
++      lanes : lane_lists(),
++      lane_lit : lane_ints(),
++      lane_n : lane_ints(),
++      lane_i : lane_ints(),
++      lane_j : lane_ints()
+     };
+   }
+
+@@ -977,89 +988,54 @@
+   fn propagate(self : &mut Solver) -> i32 {
+     let mut conflict = NONE;
+     while self.qhead < self.trail.len() && conflict == NONE {
+-      let p = self.trail.get(self.qhead);
+-      self.qhead += 1;
+-      self.propagations += 1i64;
+-      // Prefetch the watches of the next literal on the trail, which the next pass reads.
++      let mut k = self.trail.len() - self.qhead;
++      if k > LANES {
++        k = LANES;
++      }
++      let mut t = 0;
++      while t < k {
++        let fl = negate(self.trail.get(self.qhead + t));
++        self.lane_lit.set(t, fl);
++        swap(&mut self.watches[fl], &mut self.lanes[t]);
++        self.lane_n.set(t, self.lanes[t].len());
++        self.lane_i.set(t, 0);
++        self.lane_j.set(t, 0);
++        t += 1;
++      }
++      self.qhead += k;
++      self.propagations += k as i64;
+       if self.qhead < self.trail.len() {
+         let next = negate(self.trail.get(self.qhead));
+         prefetch_read(self.watches[next].as_mut_ptr() as *const i64);
+       }
+-      let false_lit = negate(p);
+-      // The watches of `false_lit` go to `spare`, and back after the loop. Each clause that moves
+-      // gets a watch on a literal that is not false, so no push reaches `watches[false_lit]`.
+-      swap(&mut self.watches[false_lit], &mut self.spare);
+-      let n = self.spare.len();
+-      let mut i = 0;
+-      let mut j = 0;
+-      while i < n {
+-        let w = self.spare.get(i);
+-        i += 1;
+-        // Prefetch the clause of the next watch, for the next pass.
+-        if i < n {
+-          let c_next = watch_clause(self.spare.get(i));
+-          prefetch_read(offset(self.arena.as_mut_ptr() as *const i32, c_next as i64));
+-        }
+-        let blocker = watch_blocker(w);
+-        if self.values.get(blocker) == TRUE {
+-          self.spare.set(j, w);
+-          j += 1;
+-          continue;
+-        }
+-        let c = watch_clause(w);
+-        // The watch of a deleted clause goes away here.
+-        if self.is_deleted(c) {
+-          continue;
+-        }
+-        // Put the false literal second.
+-        let lits = c + HEADER;
+-        if self.arena.get(lits) == false_lit {
+-          let other = self.arena.get(lits + 1);
+-          self.arena.set(lits, other);
+-          self.arena.set(lits + 1, false_lit);
+-        }
+-        let first = self.arena.get(lits);
+-        let kept = watch(c, first);
+-        if first != blocker && self.values.get(first) == TRUE {
+-          self.spare.set(j, kept);
+-          j += 1;
+-          continue;
+-        }
+-        // Look for a literal that is not false, and watch it instead.
+-        let size = self.arena.get(c);
+-        let mut k = 2;
+-        let mut moved = false;
+-        while k < size {
+-          let l = self.arena.get(lits + k);
+-          if self.values.get(l) != FALSE {
+-            self.arena.set(lits + 1, l);
+-            self.arena.set(lits + k, false_lit);
+-            self.watches[l].push(kept);
+-            moved = true;
+-            break;
++      let mut busy = true;
++      while busy && conflict == NONE {
++        busy = false;
++        t = 0;
++        while t < k && conflict == NONE {
++          if self.lane_i.get(t) < self.lane_n.get(t) {
++            busy = true;
++            conflict = self.visit_watch(t);
+           }
+-          k += 1;
++          t += 1;
+         }
+-        if moved {
+-          continue;
++      }
++      t = 0;
++      while t < k {
++        let n = self.lane_n.get(t);
++        let mut i = self.lane_i.get(t);
++        let mut j = self.lane_j.get(t);
++        while i < n {
++          let rest = self.lanes[t].get(i);
++          self.lanes[t].set(j, rest);
++          j += 1;
++          i += 1;
+         }
+-        // Each literal but the first is false: the clause forces the first, or it is false.
+-        self.spare.set(j, kept);
+-        j += 1;
+-        if self.values.get(first) == FALSE {
+-          conflict = c;
+-          while i < n {
+-            let rest = self.spare.get(i);
+-            self.spare.set(j, rest);
+-            j += 1;
+-            i += 1;
+-          }
+-        } else {
+-          self.enqueue(first, c, 0);
+-        }
++        self.lanes[t].truncate(j);
++        let fl = self.lane_lit.get(t);
++        swap(&mut self.watches[fl], &mut self.lanes[t]);
++        t += 1;
+       }
+-      self.spare.truncate(j);
+-      swap(&mut self.watches[false_lit], &mut self.spare);
+     }
+     if conflict != NONE {
+       self.qhead = self.trail.len();
+@@ -1067,6 +1043,62 @@
+     return conflict;
+   }
+
++  fn keep_watch(self : &mut Solver, t : i32, w : i64) -> void {
++    let j = self.lane_j.get(t);
++    self.lanes[t].set(j, w);
++    self.lane_j.set(t, j + 1);
++  }
++
++  fn visit_watch(self : &mut Solver, t : i32) -> i32 {
++    let false_lit = self.lane_lit.get(t);
++    let i = self.lane_i.get(t);
++    let w = self.lanes[t].get(i);
++    self.lane_i.set(t, i + 1);
++    if i + 1 < self.lane_n.get(t) {
++      let c_next = watch_clause(self.lanes[t].get(i + 1));
++      prefetch_read(offset(self.arena.as_mut_ptr() as *const i32, c_next as i64));
++    }
++    let blocker = watch_blocker(w);
++    if self.values.get(blocker) == TRUE {
++      self.keep_watch(t, w);
++      return NONE;
++    }
++    let c = watch_clause(w);
++    if self.is_deleted(c) {
++      return NONE;
++    }
++    let lits = c + HEADER;
++    if self.arena.get(lits) == false_lit {
++      let other = self.arena.get(lits + 1);
++      self.arena.set(lits, other);
++      self.arena.set(lits + 1, false_lit);
++    }
++    let first = self.arena.get(lits);
++    let kept = watch(c, first);
++    if first != blocker && self.values.get(first) == TRUE {
++      self.keep_watch(t, kept);
++      return NONE;
++    }
++    let size = self.arena.get(c);
++    let mut k = 2;
++    while k < size {
++      let l = self.arena.get(lits + k);
++      if self.values.get(l) != FALSE {
++        self.arena.set(lits + 1, l);
++        self.arena.set(lits + k, false_lit);
++        self.watches[l].push(kept);
++        return NONE;
++      }
++      k += 1;
++    }
++    self.keep_watch(t, kept);
++    if self.values.get(first) == FALSE {
++      return c;
++    }
++    self.enqueue(first, c, 0);
++    return NONE;
++  }
++
+   // Learns a clause from the conflict in clause `conflict`, goes back to the level where the
+   // clause forces its first literal, and gives that literal its value.
+   fn learn(self : &mut Solver, conflict : i32) -> void {
+@@ -1461,6 +1493,26 @@
+ }
+
+ // The clause of a watch entry.
++fn lane_lists() -> Vec<Vec<i64>> {
++  let mut v = Vec<Vec<i64>>::new();
++  let mut t = 0;
++  while t < LANES {
++    v.push(Vec<i64>::new());
++    t += 1;
++  }
++  return v;
++}
++
++fn lane_ints() -> Vec<i32> {
++  let mut v = Vec<i32>::new();
++  let mut t = 0;
++  while t < LANES {
++    v.push(0);
++    t += 1;
++  }
++  return v;
++}
++
+ fn watch_clause(w : i64) -> i32 {
+   return (w >> 32i64) as i32;
+ }
