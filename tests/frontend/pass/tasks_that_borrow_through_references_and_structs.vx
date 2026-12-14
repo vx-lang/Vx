@@ -1,0 +1,95 @@
+//===- tasks_that_borrow_through_references_and_structs.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// A task that uses a reference, or a struct that holds one, borrows what it points at until the
+// task's join. After the join, the code can use that tensor again. Tasks may also read it
+// together. `main` prints the result of each function.
+//
+// CHECK: {{^}}1{{$}}
+// CHECK-NEXT: {{^}}11{{$}}
+// CHECK-NEXT: {{^}}6{{$}}
+// CHECK-NEXT: {{^}}2{{$}}
+
+fn add_one(t : &mut Tensor<i64, [4]>) -> void {
+  t[0] = t[0] + 1;
+}
+
+fn read0(t : &Tensor<i64, [4]>) -> i64 {
+  return t[0];
+}
+
+struct Reader {
+  tensor : &Tensor<i64, [4]>,
+}
+
+fn use_after_the_tasks_block() -> i64 {
+  let mut t = Tensor<i64, [4]>::fill(0);
+  let r = &mut t;
+  tasks {
+    spawn {
+      add_one(r);
+    };
+  };
+  return t[0];
+}
+
+fn write_after_the_join() -> i64 {
+  let mut t = Tensor<i64, [4]>::fill(0);
+  let r = &mut t;
+  tasks {
+    let h = spawn {
+      add_one(r);
+    };
+    h.join();
+    t[0] = t[0] + 10;
+  };
+  return t[0];
+}
+
+fn two_tasks_and_the_block_read() -> i64 {
+  let t = Tensor<i64, [4]>::fill(2);
+  let rd = Reader {
+    tensor : &t
+  };
+  return tasks {
+    let a = spawn {
+      read0(rd.tensor)
+    };
+    let b = spawn {
+      read0(rd.tensor)
+    };
+    let x = t[0];
+    a.join() + b.join() + x
+  };
+}
+
+fn struct_in_an_inner_block() -> i64 {
+  let t = Tensor<i64, [4]>::fill(2);
+  let mut out : i64 = 0;
+  tasks {
+    if true {
+      let rd = Reader {
+        tensor : &t
+      };
+      spawn {
+        out = read0(rd.tensor);
+      };
+    }
+  };
+  return out;
+}
+
+fn main() -> i32 {
+  println!("{}", use_after_the_tasks_block());
+  println!("{}", write_after_the_join());
+  println!("{}", two_tasks_and_the_block_read());
+  println!("{}", struct_in_an_inner_block());
+  return 0;
+}

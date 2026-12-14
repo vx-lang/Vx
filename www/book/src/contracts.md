@@ -429,6 +429,9 @@ each body.
 function of the file, such as `find: ensures !reaches(return, *key)`. Copy a clause into the
 signature to make it part of the contract.
 
+[Borrow checking in Vx](borrow-checking.md) shows where the checker gets each borrow fact when a
+function has no clause.
+
 ## Diagnostics
 
 Contract failures report under their own codes. The full list is in the

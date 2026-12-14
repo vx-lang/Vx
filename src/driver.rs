@@ -15,7 +15,7 @@ use crate::parser::MacroExpander;
 use crate::syntax_printer::AstPrinter;
 use clap::{Parser, ValueEnum};
 use codegen::MeliorGenerator;
-use melior::ir::attribute::{ArrayAttribute, StringAttribute};
+use melior::ir::attribute::StringAttribute;
 use melior::ir::operation::OperationLike;
 use melior::ir::operation::OperationMutLike;
 use melior::ir::BlockLike;
@@ -258,6 +258,18 @@ pub struct DriverOptions {
     #[arg(long = "sanitize", value_name = "SANITIZER", value_parser = ["thread"])]
     pub sanitize: Option<String>,
 
+    /// `--profile-generate`: build the program with counters for profile-guided optimization.
+    /// The program writes them to `default_<n>.profraw` when it ends. `LLVM_PROFILE_FILE` gives
+    /// another name, and `llvm-profdata merge` makes the file for `--profile-use`.
+    #[arg(long = "profile-generate", conflicts_with = "profile_use")]
+    pub profile_generate: bool,
+
+    /// `--profile-use=FILE`: optimize with the counts in FILE, a `.profdata` file that
+    /// `llvm-profdata merge` made. When the code changed after the profile was made, vxc warns,
+    /// and the functions that changed get no counts.
+    #[arg(long = "profile-use", value_name = "FILE")]
+    pub profile_use: Option<PathBuf>,
+
     /// `-fauto-schedule-levels`: an `across` loop on an arch that cannot launch its levels runs
     /// as a plain `for` that carries its level as metadata for MLIR and LLVM. The default,
     /// `-fno-auto-schedule-levels`, makes such a loop an error.
@@ -302,6 +314,38 @@ struct HostDecl {
     arch: String,
     isa: Option<String>,
     features: Vec<String>,
+    /// The host is the one `--host default` synthesises: the machine that runs vxc.
+    native: bool,
+}
+
+/// The feature flags of `spec` as MLIR text, in their declared order: `["+a", "-b"]`.
+fn feature_text(spec: &crate::arch::TargetSpec) -> Option<String> {
+    let flags = spec.features.as_ref()?.split(',').map(|f| format!("{f:?}"));
+    Some(format!("[{}]", flags.collect::<Vec<_>>().join(", ")))
+}
+
+/// Set the target attributes that dialect lowering reads. `native` is `--host default`.
+fn set_lowering_target<'c>(
+    context: &'c melior::Context,
+    module: &mut melior::ir::Module<'c>,
+    spec: &crate::arch::TargetSpec,
+    native: bool,
+) {
+    let cpu = native.then_some("native").or(spec.cpu.as_deref());
+    let mut op = module.as_operation_mut();
+    for (name, value) in [
+        ("llvm.target_triple", Some(spec.triple)),
+        ("llvm.data_layout", Some(spec.data_layout)),
+        ("vx.cpu", cpu),
+    ] {
+        if let Some(value) = value {
+            op.set_attribute(name, StringAttribute::new(context, value).into());
+        }
+    }
+    if let Some(flags) = feature_text(spec) {
+        let flags = melior::ir::Attribute::parse(context, &flags).expect("feature flags parse");
+        op.set_attribute("vx.cpu_features", flags);
+    }
 }
 
 impl DriverOptions {
@@ -332,6 +376,16 @@ impl DriverOptions {
     /// Whether `--sanitize=thread` is on.
     pub fn thread_sanitizer(&self) -> bool {
         self.sanitize.as_deref() == Some("thread")
+    }
+
+    /// The profile of `--profile-generate` or `--profile-use`.
+    pub fn profile(&self) -> Option<crate::jit::Profile> {
+        match &self.profile_use {
+            Some(file) => Some(crate::jit::Profile::Use(file.clone())),
+            None => self
+                .profile_generate
+                .then_some(crate::jit::Profile::Generate),
+        }
     }
 }
 
@@ -408,6 +462,37 @@ impl CompilerDriver {
         Self { options }
     }
 
+    /// A profile needs an action that makes native code, and `--profile-use` needs its file.
+    fn check_profile(&self) -> Result<(), String> {
+        let Some(profile) = self.options.profile() else {
+            return Ok(());
+        };
+        let flag = match &profile {
+            crate::jit::Profile::Generate => "--profile-generate",
+            crate::jit::Profile::Use(_) => "--profile-use",
+        };
+        if !matches!(
+            self.options.action,
+            Action::RunJit | Action::EmitObj | Action::EmitExe
+        ) {
+            return Err(format!(
+                "{flag} works only when vxc makes native code: with run-jit, emit-obj (-c) or \
+                 emit-exe"
+            ));
+        }
+        if let crate::jit::Profile::Use(file) = &profile {
+            if !file.is_file() {
+                return Err(format!(
+                    "the profile '{}' does not exist. A program that --profile-generate built \
+                     writes default_*.profraw files when it runs. `{}` makes the profile of them.",
+                    file.display(),
+                    crate::jit::merge_command(file)
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn execute(&self) -> Result<(), String> {
         if self.options.inputs.is_empty() {
             return Err("No input files provided".to_string());
@@ -419,6 +504,7 @@ impl CompilerDriver {
                     .to_string(),
             );
         }
+        self.check_profile()?;
         // run-jit builds and runs in one step. It never writes `-o`. Saying nothing
         // made readers think `vxc prog.vx -o out` produced an executable.
         if self.options.action == Action::RunJit {
@@ -824,6 +910,7 @@ impl CompilerDriver {
                 self.options.opt_level,
                 self.options.disable_llvm_optimizations,
                 self.options.thread_sanitizer(),
+                self.options.profile().as_ref(),
                 std::process::Stdio::inherit(),
                 None,
             )
@@ -838,6 +925,7 @@ impl CompilerDriver {
                 &self.program_path(main_file),
                 self.options.opt_level,
                 self.options.disable_llvm_optimizations,
+                self.options.profile().as_ref(),
                 None,
             );
         }
@@ -1636,7 +1724,7 @@ impl CompilerDriver {
     /// One caller walks a `HashMap` and the other a `Vec`, and reading the first match out of
     /// either used to stamp a different target triple on the same program from one run to the
     /// next, and a different one again under `-j`.
-    /// The target the run and object paths build for: what a `--host` file declares.
+    /// The target the lowering, run and object paths build for: what a `--host` file declares.
     ///
     /// `host_decl` can also name a topology the *program* declares -- `host_decl_of`
     /// prefers a declared host over the synthesised native one, and a program that
@@ -1650,15 +1738,29 @@ impl CompilerDriver {
         host_decl: Option<&HostDecl>,
     ) -> Result<Option<crate::arch::TargetSpec>, String> {
         let named = self.options.host.as_deref().is_some_and(|h| h != "default");
-        if named {
-            host_decl
-                .map(|d| {
-                    crate::arch::TargetSpec::from_declared(&d.arch, d.isa.as_deref(), &d.features)
-                })
-                .transpose()
-        } else {
-            Ok(None)
+        match self.options.action {
+            Action::EmitLlvm => (),
+            Action::RunJit | Action::EmitObj | Action::EmitExe if named => (),
+            _ => return Ok(None),
         }
+        let Some(d) = host_decl else {
+            return Ok(None);
+        };
+        let spec = crate::arch::TargetSpec::from_declared(&d.arch, d.isa.as_deref(), &d.features)?;
+        let backend = crate::arch::llvm_backend_for_arch(&d.arch)
+            .expect("an arch that has a triple has an LLVM backend");
+        if !env!("VX_LLVM_TARGETS_BUILT")
+            .split_whitespace()
+            .any(|t| t == backend)
+        {
+            return Err(format!(
+                "the LLVM that vxc uses has no {backend} backend, so vxc cannot build for \
+                 architecture '{}', declared by the host model. Build LLVM again with \
+                 scripts/provision/build_llvm.sh.",
+                d.arch
+            ));
+        }
+        Ok(Some(spec))
     }
 
     /// The architecture the module's code is for, taken from the host's declaration.
@@ -1693,8 +1795,9 @@ impl CompilerDriver {
         // says only "this machine", which is the answer when nothing else was stated. Among
         // declared hosts the module name decides, so the answer never depends on iteration order.
         hosts.sort_by_key(|(module, _)| (*module == NATIVE_HOST_MODULE, *module));
-        hosts.first().and_then(|(_, t)| {
+        hosts.first().and_then(|(module, t)| {
             t.descriptor.arch.as_ref().map(|a| HostDecl {
+                native: *module == NATIVE_HOST_MODULE,
                 arch: a.to_string(),
                 isa: t.descriptor.isa.as_ref().map(|s| s.to_string()),
                 features: t
@@ -1928,6 +2031,16 @@ impl CompilerDriver {
                 | Action::EmitPtx
                 | Action::EmitMsl
         );
+        // The target of the module is what the host model answers: the `--host`
+        // file, or a host the program itself declares. An arch no target has
+        // (`applegpu`, `spirv64`) is refused rather than defaulted to the
+        // native one, with the same message every action that builds for a
+        // declared host gives.
+        let target = self.declared_build_target(host_decl)?;
+        if let Some(spec) = &target {
+            let native = host_decl.is_some_and(|d| d.native);
+            set_lowering_target(context, &mut module, spec, native);
+        }
         let pipeline_str = get_optimization_pipeline(
             self.options.opt_level,
             llvm_lower,
@@ -1998,94 +2111,37 @@ impl CompilerDriver {
                 // tagged the whole module with whatever it was given -- `--target nvptx64`
                 // stamped `nvptx64-nvidia-cuda` onto a module containing `main`, which NVPTX
                 // has no notion of.
-                if self.options.action == Action::EmitLlvm {
-                    // The target of the module is what the host model answers: the `--host`
-                    // file, or a host the program itself declares. An arch no target has
-                    // (`applegpu`, `spirv64`) is refused rather than defaulted to the
-                    // native one, with the same message every action that builds for a
-                    // declared host gives.
-                    if let Some(d) = host_decl {
-                        let spec = crate::arch::TargetSpec::from_declared(
-                            &d.arch,
-                            d.isa.as_deref(),
-                            &d.features,
-                        )?;
-                        module.as_operation_mut().set_attribute(
-                            "llvm.target_triple",
-                            melior::ir::attribute::StringAttribute::new(context, spec.triple)
-                                .into(),
-                        );
-                        module.as_operation_mut().set_attribute(
-                            "llvm.data_layout",
-                            melior::ir::attribute::StringAttribute::new(context, spec.data_layout)
-                                .into(),
-                        );
-
-                        if let Some(features) = &spec.features {
-                            let pair = ArrayAttribute::new(
-                                context,
-                                &[
-                                    StringAttribute::new(context, "target-features").into(),
-                                    StringAttribute::new(context, features).into(),
-                                ],
-                            );
-                            // The same pair in its MLIR text, for splicing into a
-                            // passthrough that already carries attributes.
-                            let pair_text = format!("[\"target-features\", \"{features}\"]");
-                            let triple = spec.triple;
-
-                            let mut next = module.body().first_operation_mut();
-                            while let Some(mut op) = next {
-                                next = op.next_in_block_mut();
-                                if op.name().as_string_ref().as_str() != Ok("llvm.func") {
-                                    continue;
-                                }
-                                match op.attribute("passthrough") {
-                                    Err(_) => {
-                                        op.set_attribute(
-                                            "passthrough",
-                                            ArrayAttribute::new(context, &[pair.into()]).into(),
-                                        );
-                                    }
-                                    Ok(existing) => {
-                                        // melior 0.27's ArrayAttribute::try_from checks
-                                        // `is_dense_i64_array`, so it refuses every real
-                                        // array attribute; the elements cannot be read
-                                        // through it. The attribute renders to its own MLIR
-                                        // text, so splice the pair in before the last `]` of
-                                        // the outermost array and re-parse. One bracket, so
-                                        // a nested pair such as `["probe-stack",
-                                        // "inline-asm"]` stays a pair.
-                                        let text = existing.to_string();
-                                        if !(text.starts_with('[') && text.ends_with(']')) {
-                                            return Err(format!(
-                                                "the passthrough of a function of the module \
-                                                 for {triple} is not an array: {text}"
-                                            ));
-                                        }
-                                        let spliced =
-                                            format!("{}, {}]", &text[..text.len() - 1], pair_text);
-                                        op.set_attribute(
-                                            "passthrough",
-                                            melior::ir::Attribute::parse(context, &spliced)
-                                                .ok_or_else(|| {
-                                                    format!(
-                                                        "could not parse the spliced passthrough \
-                                                         of a function of the module for \
-                                                         {triple}: {spliced}"
-                                                    )
-                                                })?,
-                                        );
-                                    }
-                                }
-                            }
+                // Write the CPU and features on each `llvm.func`, so `llc` builds for them
+                // without extra flags. An intrinsic that the lowering picked for this CPU
+                // needs them. With `--host default`, the lowering uses the features of this
+                // machine and no function gets them, so `llc` needs `-mcpu=native`.
+                if let Some(spec) = target {
+                    let cpu = spec
+                        .cpu
+                        .as_deref()
+                        .map(|cpu| StringAttribute::new(context, cpu));
+                    // melior cannot build this attribute, so it goes through its text.
+                    let features = feature_text(&spec).map(|flags| {
+                        let attr = format!("#llvm.target_features<{flags}>");
+                        melior::ir::Attribute::parse(context, &attr).expect("feature flags parse")
+                    });
+                    let mut next = module.body().first_operation_mut();
+                    while let Some(mut op) = next {
+                        next = op.next_in_block_mut();
+                        if op.name().as_string_ref().as_str() != Ok("llvm.func") {
+                            continue;
+                        }
+                        if let Some(cpu) = cpu {
+                            op.set_attribute("target_cpu", cpu.into());
+                        }
+                        if let Some(features) = features {
+                            op.set_attribute("target_features", features);
                         }
                     }
                 }
                 crate::intern_mode::timed("mlir_print", || println!("{}", module.as_operation()));
             }
             Action::RunJit => {
-                let target = self.declared_build_target(host_decl)?;
                 let out = crate::jit::execute_mlir_module_streams(
                     context,
                     &mut module,
@@ -2093,6 +2149,7 @@ impl CompilerDriver {
                     self.options.opt_level,
                     self.options.disable_llvm_optimizations,
                     self.options.thread_sanitizer(),
+                    self.options.profile().as_ref(),
                     std::process::Stdio::inherit(),
                     target.as_ref(),
                 )
@@ -2141,7 +2198,6 @@ impl CompilerDriver {
                 // each function an exported wrapper `_mlir_<name>`, after the program's symbols
                 // were hidden. The engine's machine code shared stack slots also at `-O0`, as
                 // `llc` does only from `-O1` up, so `llc` runs at `-O2` or higher.
-                let target = self.declared_build_target(host_decl)?;
                 let temp_dir = tempfile::tempdir().map_err(|e| e.to_string())?;
                 let obj = crate::jit::compile_mlir_module_to_object_with_codegen_level(
                     context,
@@ -2151,21 +2207,31 @@ impl CompilerDriver {
                     Some(self.options.opt_level.max(2)),
                     self.options.disable_llvm_optimizations,
                     false,
+                    self.options.profile().as_ref(),
                     true,
                     target.as_ref(),
                 )?;
                 std::fs::copy(&obj, &output_path)
                     .map_err(|e| format!("could not write '{}': {e}", output_path.display()))?;
                 crate::jit::set_macos_minimum_version(output_path.to_str().unwrap())?;
+                if self.options.profile() == Some(crate::jit::Profile::Generate) {
+                    let args = crate::jit::profile_runtime_link_args(&output_path)?;
+                    eprintln!(
+                        "note: '{}' has the counters of --profile-generate. Link the program with \
+                         `clang -fprofile-generate`, or add `{}` to the link.",
+                        output_path.display(),
+                        args.join(" ")
+                    );
+                }
             }
             Action::EmitExe => {
-                let target = self.declared_build_target(host_decl)?;
                 crate::jit::build_program_from_module(
                     context,
                     &mut module,
                     &self.program_path(main_file),
                     self.options.opt_level,
                     self.options.disable_llvm_optimizations,
+                    self.options.profile().as_ref(),
                     target.as_ref(),
                 )?;
             }

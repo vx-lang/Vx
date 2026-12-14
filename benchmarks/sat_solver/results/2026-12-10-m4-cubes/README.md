@@ -20,7 +20,7 @@
 | Limit | 60 s for each run. An unsolved run counts as 120 s (PAR-2) |
 | Files | `files.txt`: the 20 SAT Competition 2025 files of [2026-11-29-m4](../2026-11-29-m4/README.md) |
 | Runs | 3 rounds. Each round and file takes the programs in another order |
-| Load | each run started when the CPU was at least 90% idle over 1 s. The 1-minute load average at the start was 3.58 on average for one, and 6.38 for cubes. It stays high for a minute after a cube run on 8 cores |
+| Load | each run started when the CPU was at least 90% idle over 1 s. The 1-minute load average when the run ended was 3.58 on average for one, and 6.38 for cubes. A cube run on 8 cores raises it for itself |
 
 ## SAT Competition 2025
 
@@ -65,6 +65,6 @@ The lookahead split solved 7 files, with a PAR-2 score of 87.3 s. The split by c
 
 - `env.txt`: the machine, the builds, the times of the rounds and the commands.
 - `files.txt`: the file list of the runs.
-- `runs.csv`: one line for each run of the 3 rounds. `wall_s` is the wall time of the run. `idle` and `load` are the idle CPU (%) and the 1-minute load average at the start. `line` is the last line that `solve.vx` printed.
+- `runs.csv`: one line for each run of the 3 rounds. `wall_s` is the wall time of the run. `idle` is the idle CPU (%) when the run started. `load` is the 1-minute load average when the run ended. `line` is the last line that `solve.vx` printed.
 - `runs-split.csv`: the round of the three programs of [The split](#the-split).
 - `time_runs.py`: the script that ran the programs.
