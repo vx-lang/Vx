@@ -1,0 +1,91 @@
+//===- int_matches_lean.vx - Vx Lean frontend ---------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `Int` through lean_core/int.vx. int_matches_lean.lean prints the same lines with Lean's own
+// operations, and the runner compares the two outputs. The values are around 0, the limits of
+// an `i64`, and 2^100, with both signs. So each division gets every sign of each operand, and
+// a result moves between `Small` and `Big`.
+import lean_core::int;
+import lean_core::nat;
+import std::string;
+import std::vec;
+
+// The `Nat` of a decimal literal.
+macro_rules n {
+  ($text : expr) => {
+    nat_of_decimal(&String::from_literal($text))
+  };
+}
+
+// The `Int` of a decimal literal without a sign.
+macro_rules pos {
+  ($text : expr) => {
+    lean_nat_to_int(&n!($text))
+  };
+}
+
+// The `Int` of minus a decimal literal.
+macro_rules neg {
+  ($text : expr) => {
+    lean_int_neg(&pos!($text))
+  };
+}
+
+fn r(a : &Int) -> String {
+  return int_repr(a);
+}
+
+fn check_pair(a : &Int, b : &Int) -> void {
+  println!("{} {}: {} {} {} {} {} {} {} {} {} {}", r(a), r(b), r(&lean_int_add(a, b)), r(&lean_int_sub(a, b)), r(&lean_int_mul(a, b)), r(&lean_int_div(a, b)), r(&lean_int_mod(a, b)), r(&lean_int_ediv(a, b)), r(&lean_int_emod(a, b)), lean_int_dec_lt(a, b), lean_int_dec_le(a, b), lean_int_dec_eq(a, b));
+}
+
+fn check_one(a : &Int) -> void {
+  println!("{}: {} {} {} {} {} {} {} {}", r(a), r(&lean_int_neg(a)), nat_repr(&lean_nat_abs(a)), lean_int_dec_nonneg(a), lean_int8_of_int(a), lean_int16_of_int(a), lean_int32_of_int(a), lean_int64_of_int(a), lean_isize_of_int(a));
+}
+
+fn check_nat(x : &Nat) -> void {
+  println!("{}: {} {}", nat_repr(x), r(&lean_nat_to_int(x)), r(&lean_int_neg_succ_of_nat(x)));
+}
+
+fn check_fixed(a : i8, b : i16, c : i32, d : i64) -> void {
+  println!("{} {} {} {}", r(&lean_int8_to_int(a)), r(&lean_int16_to_int(b)), r(&lean_int32_to_int(c)), r(&lean_int64_to_int_sint(d)));
+}
+
+fn small(v : i64) -> Int {
+  return lean_int64_to_int_sint(v);
+}
+
+fn main() -> i32 {
+  let mut values = Vec<Int>::new();
+  for v in [0i64, 1i64, -1i64, 2i64, -2i64, 7i64, -7i64, 9223372036854775807i64, -9223372036854775808i64] {
+    values.push(small(v));
+  }
+  values.push(pos!("9223372036854775808"));
+  values.push(neg!("9223372036854775809"));
+  values.push(pos!("1267650600228229401496703205376"));
+  values.push(neg!("1267650600228229401496703205376"));
+  values.push(pos!("717897987691852588770249"));
+  values.push(neg!("717897987691852588770248"));
+
+  for i in 0..values.len() {
+    check_one(values.get_ref(i));
+  }
+  for i in 0..values.len() {
+    for j in 0..values.len() {
+      check_pair(values.get_ref(i), values.get_ref(j));
+    }
+  }
+  check_nat(&lean_uint64_to_nat(0u64));
+  check_nat(&lean_uint64_to_nat(5u64));
+  check_nat(&lean_uint64_to_nat(9223372036854775807u64));
+  check_nat(&lean_uint64_to_nat(9223372036854775808u64));
+  check_nat(&n!("18446744073709551616"));
+  check_nat(&n!("1267650600228229401496703205376"));
+  check_fixed(-128i8, -32768i16, -2147483648i32, -9223372036854775808i64);
+  check_fixed(127i8, 32767i16, 2147483647i32, 9223372036854775807i64);
+  return 0;
+}

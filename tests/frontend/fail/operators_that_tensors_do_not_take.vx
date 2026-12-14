@@ -1,0 +1,24 @@
+// RUN: not vxc %s 2>&1 | FileCheck %s
+//
+// `%`, the bitwise operators, the shifts and `!` take a tensor when its element type takes them
+// as one number. A tensor of floats takes no `&` and no `!`, and a tensor of bools takes no
+// shift. `<<` refuses elements of `usize`, because it does not check them.
+
+fn main() -> i32 {
+  let f : Tensor<f32, [2]> = [1.5, 2.5];
+  let g : Tensor<f32, [2]> = [1.5, 2.5];
+  // CHECK: Error[E3030] at {{.*}}.vx:[[@LINE+1]]:15: `&` takes two integers or bools, got &Tensor<f32, [2]> and &Tensor<f32, [2]>
+  let _a = &f & &g;
+  let b : Tensor<bool, [2]> = [true, false];
+  let c : Tensor<bool, [2]> = [true, false];
+  // CHECK: Error[E3030] at {{.*}}.vx:[[@LINE+1]]:15: `>>` takes two integers, got &Tensor<bool, [2]> and &Tensor<bool, [2]>
+  let _s = &b >> &c;
+  let u : Tensor<usize, [2]> = [1usize, 2usize];
+  let w : Tensor<usize, [2]> = [1usize, 2usize];
+  // CHECK: Error[E3030] at {{.*}}.vx:[[@LINE+1]]:15: `<<` does not take tensors of `usize`: an element could get its top bit set, which a `usize` never has. Use elements of `u64`, got &Tensor<usize, [2]> and &Tensor<usize, [2]>
+  let _l = &u << &w;
+  // CHECK: Error[E3030] at {{.*}}.vx:[[@LINE+1]]:12: `!` takes a bool or an integer, got Tensor<f32, [2]>
+  let _n = !f;
+  return 0;
+}
+// CHECK: 4 error(s) emitted

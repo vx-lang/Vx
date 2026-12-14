@@ -6,12 +6,12 @@
 //
 //===----------------------------------------------------------------------===//
 // A row of `f16` or `bf16` values is multiplied by a scalar and cast with `as`. With an `f32`
-// scalar, the row widens to `f32` and the cast narrows the result. With an `f16` scalar, the
+// scalar, `as f32` widens the row and `as f16` narrows the result. With an `f16` scalar, the
 // product is `f16`, and the last line casts it to `f32`. Each lane has its own value, so a
 // wrong lane order or a broadcast of one element changes the output. Both code generators run
 // it.
 //
-// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 // RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
 // CHECK: {{^}}f16 by f32 0.75 1.25 1.75 2.25{{$}}
 // CHECK: {{^}}f16 by f16 6 8 10 12{{$}}
@@ -31,10 +31,10 @@ fn main() -> i32 {
   }
 
   let s32 : f32 = 0.5;
-  h[0] = (h[0] * s32) as f16;
+  h[0] = ((h[0] as f32) * s32) as f16;
   let s16 : f16 = 2.0;
   h[1] = (h[1] * s16) as f16;
-  b[0] = (b[0] * s32) as bf16;
+  b[0] = ((b[0] as f32) * s32) as bf16;
   f[0] = f[0] * s32;
   f[1] = (h[1] * s16) as f32;
 

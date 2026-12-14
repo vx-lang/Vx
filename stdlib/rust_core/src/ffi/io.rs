@@ -2725,4 +2725,58 @@ mod tests {
         }
         assert_eq!(s.waiter.woke.load(Ordering::SeqCst), 1);
     }
+
+    struct Sleeper {
+        go: AtomicI64,
+        ran: AtomicI64,
+    }
+
+    extern "C" fn wait_to_go(env: *mut u8) {
+        let s = unsafe { &**(env as *const *const Sleeper) };
+        while s.go.load(Ordering::SeqCst) == 0 {
+            unsafe { vx_wait_while(s.go.as_ptr(), 0) };
+        }
+        s.ran.store(1, Ordering::SeqCst);
+    }
+
+    /// A task waits on a word, and then a second task waits for a byte. Both workers sleep before
+    /// each start, and a new task goes to the worker that slept last. So one worker runs both
+    /// tasks. That worker then polls, and the other worker sleeps. A wake of the first task puts
+    /// it on the queue of the worker that polls, so the wake must stop the poll. The worker that
+    /// sleeps cannot take the task, because the worker that polls takes it next.
+    #[test]
+    fn a_wake_stops_the_poll_of_the_worker_that_ran_the_task_last() {
+        let _watchdog = Watchdog::new("a_wake_stops_the_poll_of_the_worker_that_ran_the_task_last");
+        let sched = Scheduler::start(2, 2);
+        let (socket, peer) = unix_pair();
+        let waiter = Waiter {
+            socket,
+            woke: AtomicI64::new(0),
+        };
+        let s = Sleeper {
+            go: AtomicI64::new(0),
+            ran: AtomicI64::new(0),
+        };
+        let group = tasks_begin(Some(sched));
+        unsafe {
+            assert!(
+                eventually(|| sched.sleepers() == 2),
+                "the workers do not sleep"
+            );
+            vx_task_start(group, wait_to_go, env_with(&s as *const Sleeper));
+            let parked = eventually(|| sched.all_parked() && sched.sleepers() == 2);
+            assert!(parked, "the first task does not wait");
+            vx_task_start(group, wait_for_a_byte, env_with(&waiter as *const Waiter));
+            assert!(
+                eventually(|| polls(sched, 1)),
+                "the second task does not wait"
+            );
+            s.go.store(1, Ordering::SeqCst);
+            vx_wake_all(s.go.as_ptr());
+            let ran = eventually(|| s.ran.load(Ordering::SeqCst) == 1);
+            send_byte(&peer);
+            vx_tasks_end(group);
+            assert!(ran, "the task waited while its worker polled");
+        }
+    }
 }

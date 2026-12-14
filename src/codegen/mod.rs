@@ -1,3 +1,4 @@
+pub mod element_op;
 pub mod flat;
 pub mod generator;
 pub mod lower;
@@ -35,6 +36,12 @@ use crate::syntax::*;
 /// The largest tensor that goes on the stack, in bytes. A larger one goes on the heap. It is the
 /// limit that `promoteOwnedBuffers` in `src/dialect/VxLowering.cpp` uses for a local tensor.
 pub const STACK_TENSOR_BYTES: u64 = 4096;
+
+/// What a program prints when a view that repeats elements gets where the elements of a tensor
+/// must be in one block of memory. The checker refuses each case it can see (E4018).
+pub(crate) const VIEW_NOT_IN_ONE_BLOCK: &str = "a view that repeats elements, such as a \
+    broadcast, went where the elements of a tensor must be in one block of memory. Pass a copy, \
+    made with .clone()";
 
 /// Whether a buffer with the extents `dims`, each element `elem_bytes` bytes, is at most
 /// `STACK_TENSOR_BYTES`. An extent known only when the program runs does not fit.
