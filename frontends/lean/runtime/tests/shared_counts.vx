@@ -1,0 +1,199 @@
+//===- shared_counts.vx - Vx Lean frontend ------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Each operation of `Shared<T>` from lean_trusted/shared.vx. A `Noisy` value prints a line when
+// it is dropped, so the output shows when each value is freed. The cases are:
+// - `clone_ref` and drop, with a count above 0,
+// - `take_unique` with one owner, a change in place, and `from_unique`. The value stays at the
+//   same address. This check cannot see a block that is freed and then allocated again at the
+//   same address. An allocation counter can.
+// - `take_unique` and `try_unique` with two owners,
+// - a value that is never freed (count 0),
+// - four tasks that each clone and drop the value 1000 times, and a last drop in another task.
+//   The count ends right. This does not show that the operations are atomic: plain operations
+//   rarely lose an update in so short a run, so they would most likely pass too.
+// - `Unique::into_value`, and a `Shared` inside a `Shared`.
+import core::option;
+import core::ptr;
+import core::result;
+import lean_trusted::shared;
+
+struct Noisy {
+  id : i64,
+}
+
+impl Drop for Noisy {
+  fn drop(self : &mut Noisy) -> void {
+    println!("drop {}", self.id);
+  }
+}
+
+fn set_id(u : &mut Unique<Noisy>, id : i64) -> void {
+  let value = u.get_mut();
+  value.id = id;
+}
+
+fn clone_and_drop() -> void {
+  let a = Shared<Noisy>::new(Noisy {
+    id : 1
+  });
+  let b = a.clone_ref();
+  println!("clone: {} {}", a.count(), b.get().id);
+  drop(b);
+  println!("after drop: {}", a.count());
+  drop(a);
+  println!("end of clone_and_drop");
+}
+
+fn reuse_with_one_owner() -> void {
+  let a = Shared<Noisy>::new(Noisy {
+    id : 2
+  });
+  let before = a.get() as *const Noisy;
+  match a.take_unique() {
+    Option<Unique<Noisy>>::Some(u) => {
+      let mut u = u;
+      set_id(&mut u, 20);
+      let b = Shared<Noisy>::from_unique(u);
+      let same = eq(before, b.get() as *const Noisy);
+      println!("reused: {} {}, same address: {}", b.count(), b.get().id, same);
+    }
+    Option<Unique<Noisy>>::None => {
+      println!("not unique");
+    }
+  }
+  println!("end of reuse_with_one_owner");
+}
+
+fn no_reuse_with_two_owners() -> void {
+  let a = Shared<Noisy>::new(Noisy {
+    id : 3
+  });
+  let b = a.clone_ref();
+  match a.take_unique() {
+    Option<Unique<Noisy>>::Some(_u) => {
+      println!("unique");
+    }
+    Option<Unique<Noisy>>::None => {
+      println!("take_unique: not unique, count {}", b.count());
+    }
+  }
+  let c = b.clone_ref();
+  match b.try_unique() {
+    Result<Unique<Noisy>, Shared<Noisy>>::Ok(_u) => {
+      println!("unique");
+    }
+    Result<Unique<Noisy>, Shared<Noisy>>::Err(back) => {
+      println!("try_unique: not unique, count {} {}", back.count(), back.get().id);
+    }
+  }
+  println!("count {}", c.count());
+  drop(c);
+  println!("end of no_reuse_with_two_owners");
+}
+
+fn never_freed() -> void {
+  let a = Shared<Noisy>::new_persistent(Noisy {
+    id : 4
+  });
+  let b = a.clone_ref();
+  println!("persistent: {} {}", a.count(), b.count());
+  drop(b);
+  match a.take_unique() {
+    Option<Unique<Noisy>>::Some(_u) => {
+      println!("unique");
+    }
+    Option<Unique<Noisy>>::None => {
+      println!("persistent: not unique");
+    }
+  }
+  println!("end of never_freed");
+}
+
+fn clone_and_drop_many(a : &Shared<Noisy>) -> void {
+  for _i in 0i64..1000i64 {
+    let b = a.clone_ref();
+    drop(b);
+  }
+}
+
+fn drop_in_a_task(b : Shared<Noisy>) -> void {
+  drop(b);
+}
+
+fn counts_across_tasks() -> void {
+  let a = Shared<Noisy>::new(Noisy {
+    id : 5
+  });
+  tasks {
+    for _t in 0i64..4i64 {
+      spawn {
+        clone_and_drop_many(&a);
+      };
+    }
+  };
+  println!("after the tasks: {}", a.count());
+  let b = a.clone_ref();
+  drop(a);
+  tasks {
+    spawn {
+      drop_in_a_task(b);
+    };
+  };
+  println!("end of counts_across_tasks");
+}
+
+fn into_value_and_nesting() -> void {
+  let u = Unique<Noisy>::new(Noisy {
+    id : 6
+  });
+  let v : Noisy = u.into_value();
+  println!("into_value: {}", v.id);
+  drop(v);
+  let inner = Shared<Noisy>::new(Noisy {
+    id : 7
+  });
+  let outer = Shared<Shared<Noisy>>::new(inner.clone_ref());
+  drop(inner);
+  println!("inner count: {}", outer.get().count());
+  drop(outer);
+  println!("end of into_value_and_nesting");
+}
+
+fn main() -> i32 {
+  clone_and_drop();
+  reuse_with_one_owner();
+  no_reuse_with_two_owners();
+  never_freed();
+  counts_across_tasks();
+  into_value_and_nesting();
+  return 0;
+}
+
+// EXPECT: clone: 2 1
+// EXPECT: after drop: 1
+// EXPECT: drop 1
+// EXPECT: end of clone_and_drop
+// EXPECT: reused: 1 20, same address: true
+// EXPECT: drop 20
+// EXPECT: end of reuse_with_one_owner
+// EXPECT: take_unique: not unique, count 1
+// EXPECT: try_unique: not unique, count 2 3
+// EXPECT: count 1
+// EXPECT: drop 3
+// EXPECT: end of no_reuse_with_two_owners
+// EXPECT: persistent: 0 0
+// EXPECT: persistent: not unique
+// EXPECT: end of never_freed
+// EXPECT: after the tasks: 1
+// EXPECT: drop 5
+// EXPECT: end of counts_across_tasks
+// EXPECT: into_value: 6
+// EXPECT: drop 6
+// EXPECT: inner count: 1
+// EXPECT: drop 7
+// EXPECT: end of into_value_and_nesting

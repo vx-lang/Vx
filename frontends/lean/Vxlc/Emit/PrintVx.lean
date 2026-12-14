@@ -83,6 +83,9 @@ partial def printExpr : Expr → String
   | .binary op a b => s!"({printExpr a} {printBinOp op} {printExpr b})"
   | .cast e t => s!"({printExpr e} as {printTy t})"
   | .call f args => s!"{f.name}({sepBy ", " (args.map printExpr)})"
+  | .methodCall r@(.tupleField _ _) m args =>
+    s!"({printExpr r}).{m.name}({sepBy ", " (args.map printExpr)})"
+  | .methodCall r m args => s!"{printExpr r}.{m.name}({sepBy ", " (args.map printExpr)})"
   -- After a tuple field, the lexer reads `0.x` as the start of a number, so `t.0.x` does not
   -- parse. A tuple field gets parentheses before any other field: `(t.0).x` and `(t.0).1`.
   | .field e@(.tupleField _ _) n => s!"({printExpr e}).{n.name}"
@@ -194,49 +197,58 @@ def printItem : Item → String
   | .struct s => printStruct s
   | .enum e => printEnum e
   | .const c => printConst c
+  | .implCopy n => s!"impl Copy for {n.name} \{}"
 
-/-! The imports that a tree needs: `core::num` holds `from_bits`, which a float literal uses. -/
+/-! The imports that a tree needs. `core::num` holds `from_bits`, which a float literal uses, and
+the methods of the number types, such as `to_bits`. `core::marker` holds `Copy`. -/
 
 mutual
 
-partial def exprUsesFloat : Expr → Bool
+partial def exprNeedsCoreNum : Expr → Bool
   | .lit (.f32 _) | .lit (.f64 _) => true
   | .lit _ | .var _ => false
-  | .unary _ e | .cast e _ | .field e _ | .tupleField e _ | .ref _ e | .deref e => exprUsesFloat e
-  | .binary _ a b => exprUsesFloat a || exprUsesFloat b
-  | .call _ args | .variant _ _ _ args => args.any exprUsesFloat
-  | .tuple t => t.elems.any exprUsesFloat
-  | .structLit _ fields => fields.any (exprUsesFloat ·.2)
-  | .ifElse c t e => exprUsesFloat c || exprUsesFloat t || exprUsesFloat e
+  | .unary _ e | .cast e _ | .field e _ | .tupleField e _ | .ref _ e | .deref e =>
+    exprNeedsCoreNum e
+  | .binary _ a b => exprNeedsCoreNum a || exprNeedsCoreNum b
+  | .call _ args | .variant _ _ _ args => args.any exprNeedsCoreNum
+  | .methodCall _ _ _ => true
+  | .tuple t => t.elems.any exprNeedsCoreNum
+  | .structLit _ fields => fields.any (exprNeedsCoreNum ·.2)
+  | .ifElse c t e => exprNeedsCoreNum c || exprNeedsCoreNum t || exprNeedsCoreNum e
 
-partial def stmtUsesFloat : Stmt → Bool
-  | .letDecl _ _ _ e | .assign _ e | .expr e | .ret (some e) => exprUsesFloat e
+partial def stmtNeedsCoreNum : Stmt → Bool
+  | .letDecl _ _ _ e | .assign _ e | .expr e | .ret (some e) => exprNeedsCoreNum e
   | .ret none | .brk | .cont => false
-  | .ifElse c t e => exprUsesFloat c || t.any stmtUsesFloat || e.any stmtUsesFloat
-  | .whileLoop c b => exprUsesFloat c || b.any stmtUsesFloat
-  | .loop b => b.any stmtUsesFloat
+  | .ifElse c t e => exprNeedsCoreNum c || t.any stmtNeedsCoreNum || e.any stmtNeedsCoreNum
+  | .whileLoop c b => exprNeedsCoreNum c || b.any stmtNeedsCoreNum
+  | .loop b => b.any stmtNeedsCoreNum
   | .matchOn e arms =>
-    exprUsesFloat e || arms.any fun (_, b) => b.any stmtUsesFloat
+    exprNeedsCoreNum e || arms.any fun (_, b) => b.any stmtNeedsCoreNum
   | .print _ _ parts => parts.any fun
-    | .value e => exprUsesFloat e
+    | .value e => exprNeedsCoreNum e
     | .text _ => false
 
 end
 
-private def itemUsesFloat : Item → Bool
-  | .fn f => f.body.any stmtUsesFloat
+private def itemNeedsCoreNum : Item → Bool
+  | .fn f => f.body.any stmtNeedsCoreNum
   | _ => false
 
-private def coreNum : Option (List Ident) := do
+private def corePath (name : String) : Option (List Ident) := do
   let core ← Ident.ofString? "core"
-  let num ← Ident.ofString? "num"
-  pure [core, num]
+  let n ← Ident.ofString? name
+  pure [core, n]
+
+private def isImplCopy : Item → Bool
+  | .implCopy _ => true
+  | _ => false
 
 /-- The module as Vx source, before `vx-format`. -/
 def printModule (m : Module) : String :=
-  let needed := match coreNum with
-    | some path => if m.items.any itemUsesFloat && !m.imports.contains path then [path] else []
-    | none => []
+  let wanted := [("num", m.items.any itemNeedsCoreNum), ("marker", m.items.any isImplCopy)]
+  let needed := wanted.filterMap fun (name, used) => do
+    let path ← corePath name
+    if used && !m.imports.contains path then some path else none
   let imports := (m.imports ++ needed).map fun path =>
     s!"import {sepBy "::" (path.map (·.name))};"
   let header := if imports.isEmpty then "" else "\n".intercalate imports ++ "\n\n"

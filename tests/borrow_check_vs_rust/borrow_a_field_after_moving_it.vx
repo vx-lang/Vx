@@ -1,0 +1,26 @@
+// The program moves a vector field of a struct into a call, and then takes a reference to that
+// field.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/borrowck-field-sensitivity.rs.
+//
+// RUST: E0382
+// VX: E4001
+import std::vec;
+
+struct A {
+  a : i64,
+  b : Vec<i64>,
+}
+
+fn take(b : Vec<i64>) -> i32 {
+  return b.len();
+}
+
+fn main() -> i32 {
+  let x = A {
+    a : 1i64, b : Vec<i64>::new()
+  };
+  let m = take(x.b);
+  let p = &x.b;
+  println!("{} {} {}", m, p.len(), x.a);
+  return 0;
+}

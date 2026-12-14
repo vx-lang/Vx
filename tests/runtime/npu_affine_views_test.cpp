@@ -1,4 +1,4 @@
-//===- npu_affine_views_test.cpp - The affine model and views ---*- C++ -*-===//
+//===- npu_affine_views_test.cpp - Affine kernels on views ------*- C++ -*-===//
 //
 // Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
 // See LICENSE for license information.
@@ -6,11 +6,10 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// The Mac dispatcher sends out[i] = a[i] * alpha + beta to the CoreML model
-// affine_4, which copies 4 adjacent floats in and 4 out. A vector of 4 with
-// stride 1 can use it, also when it starts at an offset. A view with stride 2
-// and a transposed 4x4 tensor must run on the CPU. Every case must give the
-// right elements.
+// Each kernel below computes out[i] = a[i] * alpha + beta, on vectors of 4 and
+// on views. The Mac dispatcher must run each one on the CPU: no CoreML model
+// may take the place of a kernel because its buffers have the right shapes.
+// Every case must give the right elements.
 //
 // The CPU kernels below stand in for the kernels the compiler generates. They
 // read each tensor through its descriptor, and they count their calls, so the
@@ -101,15 +100,15 @@ int dispatch(const char *payload, size_t payload_size, Desc *out, Desc *a,
   return cpu_calls - before;
 }
 
-void test_a_dense_vector_uses_the_model() {
+void test_a_dense_vector() {
   float a[4] = {0, 1, 2, 3};
   float out[4] = {0, 0, 0, 0};
   Desc1 a_desc = {a, a, 0, {4}, {1}};
   Desc1 out_desc = {out, out, 0, {4}, {1}};
-  check(dispatch(kAffine, sizeof(kAffine), &out_desc, &a_desc, 1) == 0,
-        "a dense vector of 4 runs on the model, not on the CPU");
+  check(dispatch(kAffine, sizeof(kAffine), &out_desc, &a_desc, 1) == 1,
+        "a dense vector of 4 runs on the CPU");
   check(out[0] == 1 && out[1] == 3 && out[2] == 5 && out[3] == 7,
-        "the model computes 2 * a + 1 for a dense vector");
+        "the kernel computes 2 * a + 1 for a dense vector");
 }
 
 void test_an_input_with_an_offset() {
@@ -118,8 +117,8 @@ void test_an_input_with_an_offset() {
   float out[4] = {0, 0, 0, 0};
   Desc1 a_desc = {a, a, 4, {4}, {1}};
   Desc1 out_desc = {out, out, 0, {4}, {1}};
-  check(dispatch(kAffine, sizeof(kAffine), &out_desc, &a_desc, 1) == 0,
-        "an input with an offset runs on the model");
+  check(dispatch(kAffine, sizeof(kAffine), &out_desc, &a_desc, 1) == 1,
+        "an input with an offset runs on the CPU");
   check(out[0] == 21 && out[1] == 23 && out[2] == 25 && out[3] == 27,
         "an input with an offset is read from its offset");
 }
@@ -140,8 +139,8 @@ void test_an_output_with_an_offset() {
   float out[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
   Desc1 a_desc = {a, a, 0, {4}, {1}};
   Desc1 out_desc = {out, out, 4, {4}, {1}};
-  check(dispatch(kAffine, sizeof(kAffine), &out_desc, &a_desc, 1) == 0,
-        "an output with an offset runs on the model");
+  check(dispatch(kAffine, sizeof(kAffine), &out_desc, &a_desc, 1) == 1,
+        "an output with an offset runs on the CPU");
   check(out[0] == -1 && out[1] == -1 && out[2] == -1 && out[3] == -1,
         "the elements before an output's offset are unchanged");
   check(out[4] == 1 && out[5] == 3 && out[6] == 5 && out[7] == 7,
@@ -170,7 +169,7 @@ void test_a_transposed_4x4_tensor() {
 } // namespace
 
 int main() {
-  test_a_dense_vector_uses_the_model();
+  test_a_dense_vector();
   test_an_input_with_an_offset();
   test_an_input_with_stride_2();
   test_an_output_with_an_offset();

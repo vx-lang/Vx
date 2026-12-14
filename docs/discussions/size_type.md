@@ -132,8 +132,8 @@ the checks are:
 - `a * b` uses `arith.mului_extended` and traps if the high word is not zero or the low word has
   its top bit set. The multiply itself is then emitted again with the flags, so loop analysis
   sees `i * stride` as never wrapping.
-- `a << b` traps unless `b < 63` and `a >> (63 - b)` is 0. The check clamps the shift it uses
-  to 63, so it never shifts by the width or more itself.
+- `a << b` first takes `b` modulo 64, as every shift does. It then traps unless `b < 63` and
+  `a >> (63 - b)` is 0. The check clamps the shift it uses to 63.
 
 `nsw` is the flag that carries the range: for two values with the top bit clear, an add that does
 not wrap as signed stays at or below the `size` maximum. `nuw` on that add holds anyway; it adds

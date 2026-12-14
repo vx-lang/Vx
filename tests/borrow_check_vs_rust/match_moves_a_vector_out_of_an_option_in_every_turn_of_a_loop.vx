@@ -1,0 +1,22 @@
+// A `match` inside a loop moves a vector out of an `Option`. The second turn of the loop moves it
+// again.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/issue-41962.rs.
+//
+// RUST: E0382
+// VX: E4001
+import std::vec;
+import core::option;
+
+fn main() -> i32 {
+  let maybe = Option<Vec<i64>>::Some(Vec<i64>::new());
+  for i in 0..3 {
+    match maybe {
+      Option<Vec<i64>>::Some(thing) => {
+        println!("{}", thing.len());
+      },
+      Option<Vec<i64>>::None() => {
+      }
+    }
+  }
+  return 0;
+}

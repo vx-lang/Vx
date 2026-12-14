@@ -1,0 +1,80 @@
+//===- float_to_integer_casts_saturate.vx - Vx Compiler ---------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `x as T` from a float to an integer type rounds toward zero. A value outside `T` gives the
+// nearest end of `T`, and NaN gives 0. Each line casts NaN, both infinities, each end of `T`
+// and the float just past each end. Before, these casts gave a different garbage value in each
+// run at -O2.
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run 2>&1 | FileCheck %s
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run -O2 2>&1 | FileCheck %s
+// RUN: vxc %s --run -O2 --legacy-codegen 2>&1 | FileCheck %s
+
+fn to_u8(x : f64) -> u8 {
+  return x as u8;
+}
+fn to_i8(x : f64) -> i8 {
+  return x as i8;
+}
+fn to_u16(x : f64) -> u16 {
+  return x as u16;
+}
+fn to_i16(x : f64) -> i16 {
+  return x as i16;
+}
+fn to_u32(x : f64) -> u32 {
+  return x as u32;
+}
+fn to_i32(x : f64) -> i32 {
+  return x as i32;
+}
+fn to_u64(x : f64) -> u64 {
+  return x as u64;
+}
+fn to_i64(x : f64) -> i64 {
+  return x as i64;
+}
+fn f32_to_i32(x : f32) -> i32 {
+  return x as i32;
+}
+fn f32_to_u8(x : f32) -> u8 {
+  return x as u8;
+}
+
+// The value of `x`, which the compiler does not know while it compiles `main`.
+fn same(x : f64) -> f64 {
+  return x;
+}
+
+fn main() -> i32 {
+  let zero = same(0.0);
+  let nan = zero / zero;
+  let inf = 1.0 / zero;
+  println!("u8 {} {} {} {} {} {} {}", to_u8(nan), to_u8(-inf), to_u8(inf), to_u8(-1.0), to_u8(255.0), to_u8(256.0), to_u8(3.9));
+  // CHECK: u8 0 0 255 0 255 255 3
+  println!("i8 {} {} {} {} {} {} {} {}", to_i8(nan), to_i8(-inf), to_i8(inf), to_i8(-128.0), to_i8(-129.0), to_i8(127.0), to_i8(128.0), to_i8(-3.9));
+  // CHECK-NEXT: i8 0 -128 127 -128 -128 127 127 -3
+  println!("u16 {} {} {} {}", to_u16(nan), to_u16(-1.0), to_u16(65535.0), to_u16(65536.0));
+  // CHECK-NEXT: u16 0 0 65535 65535
+  println!("i16 {} {} {} {} {}", to_i16(nan), to_i16(-32768.0), to_i16(-32769.0), to_i16(32767.0), to_i16(32768.0));
+  // CHECK-NEXT: i16 0 -32768 -32768 32767 32767
+  println!("u32 {} {} {} {}", to_u32(nan), to_u32(-inf), to_u32(4294967295.0), to_u32(4294967296.0));
+  // CHECK-NEXT: u32 0 0 4294967295 4294967295
+  println!("i32 {} {} {} {} {}", to_i32(nan), to_i32(-2147483648.0), to_i32(-2147483649.0), to_i32(2147483647.0), to_i32(2147483648.0));
+  // CHECK-NEXT: i32 0 -2147483648 -2147483648 2147483647 2147483647
+  // 18446744073709549568.0 is the largest f64 below 2^64. 18446744073709551616.0 is 2^64.
+  println!("u64 {} {} {} {} {}", to_u64(nan), to_u64(-1.5), to_u64(inf), to_u64(18446744073709549568.0), to_u64(18446744073709551616.0));
+  // CHECK-NEXT: u64 0 0 18446744073709551615 18446744073709549568 18446744073709551615
+  // -9223372036854777856.0 is the f64 just below -2^63, and 9223372036854774784.0 the largest below 2^63.
+  println!("i64 {} {} {} {} {} {}", to_i64(nan), to_i64(-9223372036854775808.0), to_i64(-9223372036854777856.0), to_i64(9223372036854774784.0), to_i64(9223372036854775808.0), to_i64(inf));
+  // CHECK-NEXT: i64 0 -9223372036854775808 -9223372036854775808 9223372036854774784 9223372036854775807 9223372036854775807
+  let nan32 = nan as f32;
+  println!("f32 {} {} {} {}", f32_to_i32(nan32), f32_to_i32(3000000000.0), f32_to_i32(-3000000000.0), f32_to_u8(300.0));
+  // CHECK-NEXT: f32 0 2147483647 -2147483648 255
+  return 0;
+}

@@ -11,11 +11,15 @@
 //
 // Each socket of `std::net` is non-blocking. When a call would block, the caller waits here
 // until the socket is ready, and then tries the call again. The caller puts its socket on the
-// list of one poller thread, and waits on a word of its stack (wait.rs): a fiber parks, and a
-// thread sleeps. The poller calls poll(2) on the sockets of the list. When one is ready, it
-// adds 1 to the word and wakes the caller. A `select` puts each of its sockets on the list with
-// the word of its waiter. A connect starts on a non-blocking socket, and waits
-// until the socket is ready to write.
+// list of a poller, and waits on a word of its stack (wait.rs): a fiber parks, and a thread
+// sleeps. The poller calls poll(2) on the sockets of the list. When one is ready, it adds 1 to
+// the word and wakes the caller. A `select` puts each of its sockets on the list with the word
+// of its waiter. A connect starts on a non-blocking socket, and waits until the socket is ready
+// to write.
+//
+// A thread uses the list of the vx-io thread, which polls with no end. A fiber of the shared
+// runtime uses the list of its scheduler. A worker with no ready fiber polls that list itself,
+// in place of a sleep, so that a ready socket needs no other thread (sched.rs).
 //
 // A cancel stops the wait (F4). The caller takes its socket off the list before it returns,
 // and the poller sets a word only under the lock of the list. So the poller cannot write to a
@@ -23,10 +27,18 @@
 // buffer of the caller at that point, so the cancel needs no more (F5).
 //
 // A file is not a socket: poll(2) says that a regular file is always ready, and then a read
-// still waits for the disk. So a fiber runs a file call on a helper thread, and parks until the
-// call ends. A cancel does not stop that wait, because the call still uses the buffer of the
-// caller (F5). The lookup of a host name also waits, for a DNS server, so it runs on a helper
-// thread too.
+// still waits for the disk. So a fiber runs a file call that can wait on a helper thread, and
+// parks until the call ends. A cancel does not stop that wait, because the call still uses the
+// buffer of the caller (F5). The lookup of a host name also waits, for a DNS server, so it runs
+// on a helper thread too.
+//
+// Most calls on a regular file do not wait for the disk, and a helper costs two thread wakes.
+// So a fiber writes and seeks a regular file on its worker: a write goes to the page cache. A
+// read first takes only the bytes that the page cache holds (Linux), and uses a helper only when
+// the cache does not hold them. If the kernel holds a write back, the monitor starts another
+// worker for the ready tasks (W8). Each call on `/dev/null`, `/dev/zero`, `/dev/full` or
+// `/dev/urandom` also runs on the worker, because these devices never wait. An open, and a call
+// on a pipe, a terminal or another device, uses a helper.
 //
 // poll(2) works the same on Linux and on macOS. epoll and kqueue can replace it when a program
 // waits on many sockets.
@@ -36,7 +48,7 @@
 use crate::ffi::{sched, wait};
 use std::collections::VecDeque;
 use std::os::fd::RawFd;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 /// The error of a wait for a socket that a cancel stopped (F4).
@@ -155,7 +167,7 @@ pub fn when_ready<T>(
 fn wait_ready(fd: RawFd, write: bool) -> bool {
     let events = if write { libc::POLLOUT } else { libc::POLLIN };
     let ready = AtomicI64::new(0);
-    let p = poller();
+    let p = poller_here();
     p.add(fd, events, ready.as_ptr() as usize);
     while ready.load(Ordering::SeqCst) == 0 {
         if crate::ffi::tasks::vx_cancelled() != 0 && p.remove(&ready) {
@@ -486,9 +498,16 @@ fn socket_address(addr: std::net::SocketAddr) -> (i32, libc::sockaddr_storage, l
     (family, storage, len as libc::socklen_t)
 }
 
-struct Poller {
+/// A list of sockets that callers wait for, and a pipe that ends a poll of the list.
+pub(crate) struct Poller {
     /// The sockets that callers wait for: the fd, its events, and the address of the word to set.
     waiting: Mutex<Vec<(RawFd, i16, usize)>>,
+    /// The length of `waiting`, to read with no lock.
+    entries: AtomicUsize,
+    /// A thread polls the list now. A new entry then writes to the pipe, so that the poll reads
+    /// the list again. A worker sets it under the lock of the ready queue.
+    polling: AtomicBool,
+    wake_read: RawFd,
     /// A byte on this pipe makes the poller read the list again.
     wake_write: RawFd,
 }
@@ -496,12 +515,58 @@ struct Poller {
 static POLLER: OnceLock<&'static Poller> = OnceLock::new();
 
 impl Poller {
+    /// A poller that lives until the program ends. With `own_thread`, a thread of its own polls
+    /// the list all the time, as the vx-io thread does.
+    pub(crate) fn new(own_thread: bool) -> &'static Poller {
+        let mut pipe = [0; 2];
+        assert_eq!(
+            unsafe { libc::pipe(pipe.as_mut_ptr()) },
+            0,
+            "the system could not make the pipe of the I/O poller"
+        );
+        for fd in pipe {
+            unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) };
+        }
+        Box::leak(Box::new(Poller {
+            waiting: Mutex::new(Vec::new()),
+            entries: AtomicUsize::new(0),
+            polling: AtomicBool::new(own_thread),
+            wake_read: pipe[0],
+            wake_write: pipe[1],
+        }))
+    }
+
     fn waiting(&self) -> MutexGuard<'_, Vec<(RawFd, i16, usize)>> {
         self.waiting.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Whether a caller waits for a socket of the list.
+    pub(crate) fn has_entries(&self) -> bool {
+        self.entries.load(Ordering::SeqCst) > 0
+    }
+
+    pub(crate) fn is_polling(&self) -> bool {
+        self.polling.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn set_polling(&self, polling: bool) {
+        self.polling.store(polling, Ordering::SeqCst);
+    }
+
     fn add(&self, fd: RawFd, events: i16, word: usize) {
-        self.waiting().push((fd, events, word));
+        let mut waiting = self.waiting();
+        waiting.push((fd, events, word));
+        self.entries.store(waiting.len(), Ordering::SeqCst);
+        drop(waiting);
+        // A poller reads the list after it sets `polling`, and this reads `polling` after the
+        // entry is on the list. So the poll sees the entry, or this sees the poll.
+        if self.is_polling() {
+            self.interrupt();
+        }
+    }
+
+    /// Makes the poll that runs now, or the next one, return.
+    pub(crate) fn interrupt(&self) {
         // A full pipe already wakes the poller, so a write that fails loses nothing.
         let byte = 1u8;
         unsafe { libc::write(self.wake_write, (&raw const byte).cast(), 1) };
@@ -513,6 +578,7 @@ impl Poller {
         let mut waiting = self.waiting();
         let before = waiting.len();
         waiting.retain(|&(_, _, w)| w != word.as_ptr() as usize);
+        self.entries.store(waiting.len(), Ordering::SeqCst);
         waiting.len() < before
     }
 
@@ -522,7 +588,84 @@ impl Poller {
         if let Some(i) = waiting.iter().position(|&(f, _, w)| f == fd && w == word) {
             waiting.swap_remove(i);
         }
+        self.entries.store(waiting.len(), Ordering::SeqCst);
     }
+
+    /// Polls the sockets of the list for at most `timeout` milliseconds, or with no end for -1,
+    /// and sets the word of each ready one. Gives the words to wake with `wake_words`.
+    pub(crate) fn poll_once(&self, timeout: i32) -> Vec<usize> {
+        let mut fds = Vec::new();
+        let mut words = Vec::new();
+        fds.push(libc::pollfd {
+            fd: self.wake_read,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        for &(fd, events, word) in self.waiting().iter() {
+            fds.push(libc::pollfd {
+                fd,
+                events,
+                revents: 0,
+            });
+            words.push(word);
+        }
+        if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) } <= 0 {
+            return Vec::new();
+        }
+        if fds[0].revents != 0 {
+            let mut bytes = [0u8; 64];
+            while unsafe { libc::read(self.wake_read, bytes.as_mut_ptr().cast(), bytes.len()) } > 0
+            {
+            }
+        }
+        let fired: Vec<(RawFd, usize)> = (0..words.len())
+            .filter(|&i| fds[i + 1].revents != 0)
+            .map(|i| (fds[i + 1].fd, words[i]))
+            .collect();
+        if fired.is_empty() {
+            return Vec::new();
+        }
+        // A cancelled caller can take its entry off the list during the poll, and then its
+        // word is gone. So only an entry that is still on the list gets its word set, under
+        // the lock. A new entry at the same address gets a spurious wake, and tries again. A
+        // `select` has one entry for each socket, all with one word, so the poller adds 1.
+        let mut woken = Vec::new();
+        let mut waiting = self.waiting();
+        waiting.retain(|&(fd, _, word)| {
+            if !fired.contains(&(fd, word)) {
+                return true;
+            }
+            unsafe { (*(word as *const AtomicI64)).fetch_add(1, Ordering::SeqCst) };
+            woken.push(word);
+            false
+        });
+        self.entries.store(waiting.len(), Ordering::SeqCst);
+        // An entry counts until its wake ended, so `pending` does not see an empty list
+        // before the wake. The count goes up before the lock is let go.
+        WAKING.fetch_add(woken.len(), Ordering::SeqCst);
+        woken
+    }
+}
+
+/// Wakes the words that `poll_once` gave.
+pub(crate) fn wake_words(woken: Vec<usize>) {
+    for &word in &woken {
+        // The wake reads only the address, so the word can be gone by now.
+        unsafe { wait::vx_wake_all(word as *const i64) };
+    }
+    WAKING.fetch_sub(woken.len(), Ordering::SeqCst);
+}
+
+/// The poller of the caller: the list of its scheduler for a fiber that can park, else the list
+/// of the vx-io thread. A scheduler with a seed has no workers to poll, so its fibers use the
+/// vx-io thread too.
+fn poller_here() -> &'static Poller {
+    if !sched::fiber_that_can_park().is_null() {
+        if let Some(p) = sched::current_scheduler().and_then(|s| s.poller()) {
+            return p;
+        }
+    }
+    poller()
 }
 
 /// The status that a call of `std/io.vx` gives for `e`: -1 for a cancel, -2 when the reader of
@@ -783,14 +926,14 @@ pub extern "C" fn vx_fd_can_read(fd: i32) -> i32 {
 /// `waiter` must stay valid until `vx_unwatch_fd` of the same pair returns.
 #[no_mangle]
 pub unsafe extern "C" fn vx_watch_fd(fd: i32, waiter: *mut i64) {
-    poller().add(fd, libc::POLLIN, waiter as usize);
+    poller_here().add(fd, libc::POLLIN, waiter as usize);
 }
 
 /// Undo one `vx_watch_fd` of the same pair. After it returns, the poller does not touch
 /// `waiter`.
 #[no_mangle]
 pub extern "C" fn vx_unwatch_fd(fd: i32, waiter: *mut i64) {
-    poller().remove_one(fd, waiter as usize);
+    poller_here().remove_one(fd, waiter as usize);
 }
 
 /// Runs `call`. A fiber runs it on a helper thread, and parks until it ends, so that its worker
@@ -799,6 +942,8 @@ pub fn off_the_worker<T>(call: impl FnOnce() -> T) -> T {
     if sched::fiber_that_can_park().is_null() {
         return call();
     }
+    #[cfg(test)]
+    HANDED_OFF.with(|n| n.set(n.get() + 1));
     let mut out = None;
     let done = AtomicI64::new(0);
     let job: Box<dyn FnOnce() + '_> = Box::new(|| out = Some(call()));
@@ -829,8 +974,127 @@ pub fn off_the_worker<T>(call: impl FnOnce() -> T) -> T {
     out.expect("the helper ran the call")
 }
 
+/// Runs `call`, a write or a seek of `file`. A fiber runs it on its worker when `file` is a
+/// regular file or a device that never waits, and else on a helper thread, as `off_the_worker`
+/// does.
+pub fn on_the_worker_unless_it_can_wait<T>(
+    file: &mut std::fs::File,
+    call: impl FnOnce(&mut std::fs::File) -> T,
+) -> T {
+    if sched::fiber_that_can_park().is_null() || kind_of(file) != FileKind::Other {
+        return call(file);
+    }
+    off_the_worker(|| call(file))
+}
+
+/// Runs `read`, a read of `file` into the `len` bytes at `buffer`. A fiber reads a device that
+/// never waits on its worker. On Linux, it first takes the bytes of a regular file that the page
+/// cache holds, on its worker. Else it runs `read` on a helper thread, as `off_the_worker` does.
+///
+/// # Safety
+/// `buffer` must be valid for writes of `len` bytes.
+pub unsafe fn read_file(
+    file: &mut std::fs::File,
+    buffer: *mut u8,
+    len: usize,
+    read: impl FnOnce(&mut std::fs::File) -> std::io::Result<usize>,
+) -> std::io::Result<usize> {
+    if sched::fiber_that_can_park().is_null() {
+        return read(file);
+    }
+    match kind_of(file) {
+        FileKind::NoWaitDevice => return read(file),
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        FileKind::Regular => {
+            if let Some(cached) = unsafe { read_from_the_cache(file, buffer, len) } {
+                return cached;
+            }
+        }
+        _ => {}
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    let _ = (buffer, len);
+    off_the_worker(|| read(file))
+}
+
+/// What a call on a file can wait for.
+#[derive(PartialEq)]
+enum FileKind {
+    /// A regular file. A write goes to the page cache, but a read can wait for the disk.
+    Regular,
+    /// `/dev/null`, `/dev/zero`, `/dev/full` or `/dev/urandom`, which answer each call at once.
+    NoWaitDevice,
+    /// A pipe, a terminal, a socket or another device. A call on it can wait with no end.
+    Other,
+}
+
+fn kind_of(file: &std::fs::File) -> FileKind {
+    use std::os::fd::AsRawFd;
+    let mut status: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(file.as_raw_fd(), &mut status) } != 0 {
+        return FileKind::Other;
+    }
+    match status.st_mode & libc::S_IFMT {
+        libc::S_IFREG => FileKind::Regular,
+        libc::S_IFCHR if no_wait_devices().contains(&status.st_rdev) => FileKind::NoWaitDevice,
+        _ => FileKind::Other,
+    }
+}
+
+/// The device numbers of `/dev/null`, `/dev/zero`, `/dev/full` and `/dev/urandom`, where the
+/// system has them. `/dev/random` is not one of them, because a read of it can wait at boot.
+fn no_wait_devices() -> &'static [libc::dev_t] {
+    static DEVICES: OnceLock<Vec<libc::dev_t>> = OnceLock::new();
+    DEVICES.get_or_init(|| {
+        [c"/dev/null", c"/dev/zero", c"/dev/full", c"/dev/urandom"]
+            .iter()
+            .filter_map(|path| {
+                let mut status: libc::stat = unsafe { std::mem::zeroed() };
+                let found = unsafe { libc::stat(path.as_ptr(), &mut status) } == 0
+                    && status.st_mode & libc::S_IFMT == libc::S_IFCHR;
+                found.then_some(status.st_rdev)
+            })
+            .collect()
+    })
+}
+
+/// The read of `file` into `buffer`, when the page cache holds at least one byte at the position
+/// of the file. `None` when the read would wait for the disk, or when the file system cannot read
+/// with no wait.
+///
+/// # Safety
+/// `buffer` must be valid for writes of `len` bytes.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+unsafe fn read_from_the_cache(
+    file: &std::fs::File,
+    buffer: *mut u8,
+    len: usize,
+) -> Option<std::io::Result<usize>> {
+    use std::os::fd::AsRawFd;
+    let part = libc::iovec {
+        iov_base: buffer.cast(),
+        iov_len: len,
+    };
+    // The offset -1 reads at the position of the file and moves it, as read(2) does.
+    let count = unsafe { libc::preadv2(file.as_raw_fd(), &part, 1, -1, libc::RWF_NOWAIT) };
+    if count >= 0 {
+        return Some(Ok(count as usize));
+    }
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::EAGAIN | libc::EOPNOTSUPP | libc::EINVAL | libc::ENOSYS) => None,
+        _ => Some(Err(error)),
+    }
+}
+
 /// The calls that helper threads run now.
 static BUSY: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// The calls that the fibers on this thread gave to a helper thread.
+    static HANDED_OFF: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
 
 /// The entries that the poller took off its list and did not wake yet.
 static WAKING: AtomicUsize = AtomicUsize::new(0);
@@ -898,92 +1162,27 @@ impl Helpers {
 pub(crate) fn pending() -> bool {
     BUSY.load(Ordering::SeqCst) > 0
         || WAKING.load(Ordering::SeqCst) > 0
-        || POLLER.get().is_some_and(|p| !p.waiting().is_empty())
+        || POLLER.get().is_some_and(|p| p.has_entries())
+        || sched::program_scheduler()
+            .and_then(|s| s.poller_if_made())
+            .is_some_and(|p| p.has_entries())
 }
 
+/// The poller of the vx-io thread. The first call starts the thread.
 fn poller() -> &'static Poller {
     POLLER.get_or_init(|| {
-        let mut pipe = [0; 2];
-        assert_eq!(
-            unsafe { libc::pipe(pipe.as_mut_ptr()) },
-            0,
-            "the system could not make the pipe of the I/O poller"
-        );
-        for fd in pipe {
-            unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) };
-        }
-        let p: &'static Poller = Box::leak(Box::new(Poller {
-            waiting: Mutex::new(Vec::new()),
-            wake_write: pipe[1],
-        }));
+        let p = Poller::new(true);
         std::thread::Builder::new()
             .name("vx-io".into())
             .spawn(move || {
                 crate::ffi::crash_report::give_this_thread_a_signal_stack();
-                run(p, pipe[0])
+                loop {
+                    wake_words(p.poll_once(-1));
+                }
             })
             .expect("the system could not start the I/O poller thread");
         p
     })
-}
-
-fn run(p: &'static Poller, wake_read: RawFd) {
-    let mut fds = Vec::new();
-    let mut words = Vec::new();
-    loop {
-        fds.clear();
-        words.clear();
-        fds.push(libc::pollfd {
-            fd: wake_read,
-            events: libc::POLLIN,
-            revents: 0,
-        });
-        for &(fd, events, word) in p.waiting().iter() {
-            fds.push(libc::pollfd {
-                fd,
-                events,
-                revents: 0,
-            });
-            words.push(word);
-        }
-        if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) } < 0 {
-            continue;
-        }
-        if fds[0].revents != 0 {
-            let mut bytes = [0u8; 64];
-            while unsafe { libc::read(wake_read, bytes.as_mut_ptr().cast(), bytes.len()) } > 0 {}
-        }
-        let fired: Vec<(RawFd, usize)> = (0..words.len())
-            .filter(|&i| fds[i + 1].revents != 0)
-            .map(|i| (fds[i + 1].fd, words[i]))
-            .collect();
-        if fired.is_empty() {
-            continue;
-        }
-        // A cancelled caller can take its entry off the list during the poll, and then its
-        // word is gone. So only an entry that is still on the list gets its word set, under
-        // the lock. A new entry at the same address gets a spurious wake, and tries again. A
-        // `select` has one entry for each socket, all with one word, so the poller adds 1.
-        let mut woken = Vec::new();
-        let mut waiting = p.waiting();
-        waiting.retain(|&(fd, _, word)| {
-            if !fired.contains(&(fd, word)) {
-                return true;
-            }
-            unsafe { (*(word as *const AtomicI64)).fetch_add(1, Ordering::SeqCst) };
-            woken.push(word);
-            false
-        });
-        // An entry counts until its wake ended, so `pending` does not see an empty list
-        // before the wake. The count goes up before the lock is let go.
-        WAKING.fetch_add(woken.len(), Ordering::SeqCst);
-        drop(waiting);
-        for &word in &woken {
-            // The wake reads only the address, so the word can be gone by now.
-            unsafe { wait::vx_wake_all(word as *const i64) };
-        }
-        WAKING.fetch_sub(woken.len(), Ordering::SeqCst);
-    }
 }
 
 #[cfg(test)]
@@ -1210,11 +1409,18 @@ mod tests {
         vx_tcp_listener_drop(listener);
     }
 
-    /// Whether a caller waits for `fd`.
-    fn waits_for(fd: i32) -> bool {
-        super::POLLER
-            .get()
-            .is_some_and(|p| p.waiting().iter().any(|&(f, _, _)| f == fd))
+    /// The lists of the vx-io thread and of `sched`, where a caller puts its socket.
+    fn lists(sched: Option<&'static Scheduler>) -> Vec<&'static super::Poller> {
+        let mut lists: Vec<_> = super::POLLER.get().copied().into_iter().collect();
+        lists.extend(sched.and_then(|s| s.poller_if_made()));
+        lists
+    }
+
+    /// Whether a thread, or a task of `sched`, waits for `fd`.
+    fn waits_for(fd: i32, sched: Option<&'static Scheduler>) -> bool {
+        lists(sched)
+            .iter()
+            .any(|p| p.waiting().iter().any(|&(f, _, _)| f == fd))
     }
 
     struct Quiet {
@@ -1247,7 +1453,7 @@ mod tests {
         unsafe {
             vx_task_start(group, read_until_cancelled, env_with(&q as *const Quiet));
             let end = Instant::now() + Duration::from_secs(5);
-            while !waits_for(fd) {
+            while !waits_for(fd, sched) {
                 assert!(Instant::now() < end, "the task did not wait for the socket");
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -1259,7 +1465,10 @@ mod tests {
             -1,
             "the cancelled read did not give the status of Cancelled"
         );
-        assert!(!waits_for(fd), "the poller still waits for the socket");
+        assert!(
+            !waits_for(fd, sched),
+            "the poller still waits for the socket"
+        );
         vx_tcp_stream_drop(q.stream);
     }
 
@@ -1410,7 +1619,7 @@ mod tests {
             vx_watch_fd(b, waiter.as_ptr());
         }
         assert!(
-            waits_for(a) && waits_for(b),
+            waits_for(a, None) && waits_for(b, None),
             "the poller does not watch both sockets"
         );
         client_a.write_all(&[7]).unwrap();
@@ -1420,7 +1629,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(
-            waits_for(b),
+            waits_for(b, None),
             "the poller forgot the socket that did not get ready"
         );
         assert_eq!(
@@ -1430,12 +1639,15 @@ mod tests {
         );
         assert_eq!(vx_fd_can_read(a), 1, "a socket with a byte is not ready");
         assert!(
-            !waits_for(a),
+            !waits_for(a, None),
             "the poller still watches the socket that got ready"
         );
         vx_unwatch_fd(a, waiter.as_ptr());
         vx_unwatch_fd(b, waiter.as_ptr());
-        assert!(!waits_for(b), "the unwatch left the socket on the list");
+        assert!(
+            !waits_for(b, None),
+            "the unwatch left the socket on the list"
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -1460,12 +1672,12 @@ mod tests {
         d.other_ran.store(1, Ordering::SeqCst);
     }
 
-    /// Whether a caller waits to write, as a connect does.
+    /// Whether a task of `sched` waits to write, as a connect does.
     #[cfg(target_os = "linux")]
-    fn waits_to_write() -> bool {
-        super::POLLER
-            .get()
-            .is_some_and(|p| p.waiting().iter().any(|&(_, e, _)| e == libc::POLLOUT))
+    fn waits_to_write(sched: &'static Scheduler) -> bool {
+        lists(Some(sched))
+            .iter()
+            .any(|p| p.waiting().iter().any(|&(_, e, _)| e == libc::POLLOUT))
     }
 
     /// Linux drops a new connection to a listener whose queue of connections is full. So a
@@ -1485,7 +1697,8 @@ mod tests {
             connected: AtomicI64::new(-1),
             other_ran: AtomicI64::new(0),
         };
-        let group = tasks_begin(Some(Scheduler::start(1, 1)));
+        let sched = Scheduler::start(1, 1);
+        let group = tasks_begin(Some(sched));
         unsafe {
             vx_task_start(
                 group,
@@ -1494,7 +1707,7 @@ mod tests {
             );
             vx_task_start(group, note_that_it_ran, env_with(&d as *const Dial));
             let end = Instant::now() + Duration::from_secs(5);
-            while !(waits_to_write() && d.other_ran.load(Ordering::SeqCst) == 1) {
+            while !(waits_to_write(sched) && d.other_ran.load(Ordering::SeqCst) == 1) {
                 assert!(
                     Instant::now() < end,
                     "the connect did not wait, or the other task did not run"
@@ -1509,7 +1722,10 @@ mod tests {
             -1,
             "the cancelled connect did not give the status of Cancelled"
         );
-        assert!(!waits_to_write(), "the poller still waits for the connect");
+        assert!(
+            !waits_to_write(sched),
+            "the poller still waits for the connect"
+        );
     }
 
     /// A connect to a port where nothing listens gives the status of `Refused`, after the wait
@@ -1584,6 +1800,381 @@ mod tests {
         unsafe { libc::unlink(f.path.as_ptr()) };
         assert_eq!(
             f.got.load(Ordering::SeqCst),
+            b'V' as i64,
+            "the reader did not get the byte"
+        );
+    }
+
+    /// The FIFO of `fill_the_fifo` and `drain_the_fifo`, and the bytes that went through.
+    struct FullPipe {
+        path: CString,
+        wrote: AtomicI64,
+        got: AtomicI64,
+    }
+
+    /// More bytes than a pipe holds, so that one write waits for the reader.
+    const PIPE_FILL: usize = 1 << 18;
+
+    extern "C" fn fill_the_fifo(env: *mut u8) {
+        let f = unsafe { &**(env as *const *const FullPipe) };
+        let file = crate::io::vx_file_open(f.path.as_ptr(), 1);
+        let bytes = vec![7u8; PIPE_FILL];
+        let (mut count, mut code, mut has_code) = (0u64, 0i32, false);
+        let status = unsafe {
+            crate::io::_vx_file_try_write(
+                file,
+                bytes.as_ptr(),
+                PIPE_FILL as u64,
+                &mut count,
+                &mut code,
+                &mut has_code,
+            )
+        };
+        f.wrote.store(
+            if status == 0 { count as i64 } else { -1 },
+            Ordering::SeqCst,
+        );
+        crate::io::vx_file_drop(file);
+    }
+
+    extern "C" fn drain_the_fifo(env: *mut u8) {
+        let f = unsafe { &**(env as *const *const FullPipe) };
+        let file = crate::io::vx_file_open(f.path.as_ptr(), 0);
+        let mut part = vec![0u8; 1 << 16];
+        let (mut count, mut code, mut has_code) = (0u64, 0i32, false);
+        loop {
+            let status = unsafe {
+                crate::io::_vx_file_try_read(
+                    file,
+                    part.as_mut_ptr(),
+                    part.len() as u64,
+                    &mut count,
+                    &mut code,
+                    &mut has_code,
+                )
+            };
+            if status != 0 || count == 0 {
+                break;
+            }
+            f.got.fetch_add(count as i64, Ordering::SeqCst);
+        }
+        crate::io::vx_file_drop(file);
+    }
+
+    /// On one worker, a task writes more to a FIFO than a pipe holds, before the reader of the
+    /// FIFO runs. A write to a pipe is not a write to a regular file, so it must not block the
+    /// worker: else the reader never runs.
+    #[test]
+    fn a_task_that_fills_a_pipe_lets_the_reader_run_on_its_worker() {
+        let _watchdog = Watchdog::new("a_task_that_fills_a_pipe_lets_the_reader_run_on_its_worker");
+        let path = std::env::temp_dir().join(format!("vx-io-test-full-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let path = CString::new(path.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let f = FullPipe {
+            path,
+            wrote: AtomicI64::new(0),
+            got: AtomicI64::new(0),
+        };
+        let group = tasks_begin(Some(Scheduler::start(1, 1)));
+        unsafe {
+            vx_task_start(group, fill_the_fifo, env_with(&f as *const FullPipe));
+            vx_task_start(group, drain_the_fifo, env_with(&f as *const FullPipe));
+            vx_tasks_end(group);
+        }
+        unsafe { libc::unlink(f.path.as_ptr()) };
+        assert_eq!(
+            f.wrote.load(Ordering::SeqCst),
+            PIPE_FILL as i64,
+            "the write failed"
+        );
+        assert_eq!(
+            f.got.load(Ordering::SeqCst),
+            PIPE_FILL as i64,
+            "the reader lost bytes"
+        );
+    }
+
+    /// The calls that the fibers on this thread gave to a helper thread so far.
+    fn handed_off() -> i64 {
+        super::HANDED_OFF.with(|n| n.get())
+    }
+
+    /// A regular file that a task writes, seeks and reads, and what the task saw.
+    struct Regular {
+        path: CString,
+        /// The calls that the task gave to a helper thread during the writes and the seek, and
+        /// during the reads.
+        handed_writing: AtomicI64,
+        handed_reading: AtomicI64,
+        /// 1 when each read gave the bytes that the write at that place wrote.
+        same: AtomicI64,
+    }
+
+    const BLOCK: usize = 4096;
+
+    extern "C" fn write_seek_and_read(env: *mut u8) {
+        let r = unsafe { &**(env as *const *const Regular) };
+        let file = crate::io::vx_file_open(r.path.as_ptr(), 2);
+        assert!(!file.is_null(), "the file did not open");
+        let (mut count, mut code, mut has_code) = (0u64, 0i32, false);
+        let before = handed_off();
+        for k in 0..64u8 {
+            let block = [k; BLOCK];
+            let status = unsafe {
+                crate::io::_vx_file_try_write(
+                    file,
+                    block.as_ptr(),
+                    BLOCK as u64,
+                    &mut count,
+                    &mut code,
+                    &mut has_code,
+                )
+            };
+            assert_eq!((status, count), (0, BLOCK as u64), "a write failed");
+        }
+        let mut position = 0u64;
+        let status = unsafe {
+            crate::io::_vx_file_try_seek(file, 0, 0, &mut position, &mut code, &mut has_code)
+        };
+        assert_eq!((status, position), (0, 0), "the seek failed");
+        r.handed_writing
+            .store(handed_off() - before, Ordering::SeqCst);
+        let before = handed_off();
+        let mut same = true;
+        for k in 0..64u8 {
+            let mut block = [0u8; BLOCK];
+            let status = unsafe {
+                crate::io::_vx_file_try_read(
+                    file,
+                    block.as_mut_ptr(),
+                    BLOCK as u64,
+                    &mut count,
+                    &mut code,
+                    &mut has_code,
+                )
+            };
+            same &= status == 0 && count == BLOCK as u64 && block.iter().all(|&b| b == k);
+        }
+        r.handed_reading
+            .store(handed_off() - before, Ordering::SeqCst);
+        r.same.store(same as i64, Ordering::SeqCst);
+        crate::io::vx_file_drop(file);
+    }
+
+    /// Whether this system can read a regular file at `path` with no wait for the disk. Linux
+    /// can, but not on tmpfs, and not under QEMU's user mode.
+    fn reads_with_no_wait(path: &std::path::Path) -> bool {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            use std::os::fd::AsRawFd;
+            std::fs::write(path, [1u8]).unwrap();
+            let file = std::fs::File::open(path).unwrap();
+            let mut byte = 0u8;
+            let part = libc::iovec {
+                iov_base: (&mut byte as *mut u8).cast(),
+                iov_len: 1,
+            };
+            let count = unsafe { libc::preadv2(file.as_raw_fd(), &part, 1, 0, libc::RWF_NOWAIT) };
+            let _ = std::fs::remove_file(path);
+            count == 1
+        }
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        {
+            let _ = path;
+            false
+        }
+    }
+
+    /// On one worker, a task writes 64 blocks to a regular file, seeks to its start, and reads
+    /// the blocks back. The writes and the seek run on the worker. The page cache holds the
+    /// blocks, so the reads run on the worker too where the system can read with no wait. Else
+    /// each read goes to a helper thread. The file is beside the test program and not in the
+    /// temp folder, which can be on tmpfs.
+    #[test]
+    fn a_task_writes_and_reads_a_regular_file_on_its_worker() {
+        let _watchdog = Watchdog::new("a_task_writes_and_reads_a_regular_file_on_its_worker");
+        let beside = std::env::current_exe()
+            .unwrap()
+            .with_file_name(format!("vx-io-test-regular-{}", std::process::id()));
+        let _ = std::fs::remove_file(&beside);
+        let read_handoffs = if reads_with_no_wait(&beside) { 0 } else { 64 };
+        let r = Regular {
+            path: CString::new(beside.to_str().unwrap()).unwrap(),
+            handed_writing: AtomicI64::new(-1),
+            handed_reading: AtomicI64::new(-1),
+            same: AtomicI64::new(0),
+        };
+        let group = tasks_begin(Some(Scheduler::start(1, 1)));
+        unsafe {
+            vx_task_start(group, write_seek_and_read, env_with(&r as *const Regular));
+            vx_tasks_end(group);
+        }
+        let _ = std::fs::remove_file(&beside);
+        assert_eq!(
+            r.same.load(Ordering::SeqCst),
+            1,
+            "a read did not give the bytes that the write wrote there"
+        );
+        let handed = r.handed_writing.load(Ordering::SeqCst);
+        assert_eq!(
+            handed, 0,
+            "the task gave {handed} of 64 writes and a seek to a helper"
+        );
+        let handed = r.handed_reading.load(Ordering::SeqCst);
+        assert_eq!(
+            handed, read_handoffs,
+            "the task gave {handed} of 64 reads to a helper"
+        );
+    }
+
+    /// What a task saw when it wrote to /dev/null and read /dev/zero.
+    struct Devices {
+        /// The calls that the task gave to a helper thread.
+        handed: AtomicI64,
+        /// 1 when each read of /dev/zero gave a whole block of zeros.
+        zeros: AtomicI64,
+    }
+
+    extern "C" fn write_null_and_read_zero(env: *mut u8) {
+        let d = unsafe { &**(env as *const *const Devices) };
+        let null = crate::io::vx_file_open(c"/dev/null".as_ptr(), 1);
+        let zero = crate::io::vx_file_open(c"/dev/zero".as_ptr(), 0);
+        assert!(!null.is_null() && !zero.is_null(), "a device did not open");
+        let (mut count, mut code, mut has_code) = (0u64, 0i32, false);
+        let before = handed_off();
+        let mut zeros = true;
+        for _ in 0..64 {
+            let mut block = [1u8; BLOCK];
+            let status = unsafe {
+                crate::io::_vx_file_try_write(
+                    null,
+                    block.as_ptr(),
+                    BLOCK as u64,
+                    &mut count,
+                    &mut code,
+                    &mut has_code,
+                )
+            };
+            assert_eq!(
+                (status, count),
+                (0, BLOCK as u64),
+                "a write to /dev/null failed"
+            );
+            let status = unsafe {
+                crate::io::_vx_file_try_read(
+                    zero,
+                    block.as_mut_ptr(),
+                    BLOCK as u64,
+                    &mut count,
+                    &mut code,
+                    &mut has_code,
+                )
+            };
+            zeros &= status == 0 && count == BLOCK as u64 && block.iter().all(|&b| b == 0);
+        }
+        d.handed.store(handed_off() - before, Ordering::SeqCst);
+        d.zeros.store(zeros as i64, Ordering::SeqCst);
+        crate::io::vx_file_drop(null);
+        crate::io::vx_file_drop(zero);
+    }
+
+    /// On one worker, a task writes 64 blocks to /dev/null and reads 64 blocks from /dev/zero.
+    /// Neither device waits, so each call runs on the worker.
+    #[test]
+    fn a_task_writes_dev_null_and_reads_dev_zero_on_its_worker() {
+        let _watchdog = Watchdog::new("a_task_writes_dev_null_and_reads_dev_zero_on_its_worker");
+        let d = Devices {
+            handed: AtomicI64::new(-1),
+            zeros: AtomicI64::new(0),
+        };
+        let group = tasks_begin(Some(Scheduler::start(1, 1)));
+        unsafe {
+            vx_task_start(
+                group,
+                write_null_and_read_zero,
+                env_with(&d as *const Devices),
+            );
+            vx_tasks_end(group);
+        }
+        assert_eq!(
+            d.zeros.load(Ordering::SeqCst),
+            1,
+            "a read of /dev/zero did not give a block of zeros"
+        );
+        let handed = d.handed.load(Ordering::SeqCst);
+        assert_eq!(handed, 0, "the task gave {handed} of 128 calls to a helper");
+    }
+
+    /// A pseudo-terminal: the path of the side that a task reads, and the other side.
+    #[cfg(target_os = "linux")]
+    struct Terminal {
+        path: CString,
+        other_side: i32,
+        /// 1 after the reader opened the terminal.
+        opened: AtomicI64,
+        got: AtomicI64,
+    }
+
+    #[cfg(target_os = "linux")]
+    extern "C" fn read_the_terminal(env: *mut u8) {
+        let t = unsafe { &**(env as *const *const Terminal) };
+        let file = crate::io::vx_file_open(t.path.as_ptr(), 0);
+        assert!(!file.is_null(), "the terminal did not open");
+        t.opened.store(1, Ordering::SeqCst);
+        unsafe { vx_wake_all(t.opened.as_ptr()) };
+        let mut line = [0u8; 8];
+        if crate::io::vx_file_read(file, line.as_mut_ptr(), line.len() as u64) >= 1 {
+            t.got.store(line[0] as i64, Ordering::SeqCst);
+        }
+        crate::io::vx_file_drop(file);
+    }
+
+    #[cfg(target_os = "linux")]
+    extern "C" fn write_the_terminal(env: *mut u8) {
+        let t = unsafe { &**(env as *const *const Terminal) };
+        // The write comes after the reader opened, so the read of the reader waits.
+        while t.opened.load(Ordering::SeqCst) == 0 {
+            unsafe { vx_wait_while(t.opened.as_ptr(), 0) };
+        }
+        assert_eq!(
+            unsafe { libc::write(t.other_side, b"V\n".as_ptr().cast(), 2) },
+            2
+        );
+    }
+
+    /// On one worker, a task reads a terminal before the other task writes to it. A terminal is
+    /// a device that can wait, so the read must not block the worker: else the writer never
+    /// runs.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_task_that_waits_for_a_terminal_lets_another_task_run_on_its_worker() {
+        let _watchdog =
+            Watchdog::new("a_task_that_waits_for_a_terminal_lets_another_task_run_on_its_worker");
+        let other_side = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
+        assert!(other_side >= 0, "no pseudo-terminal");
+        assert_eq!(unsafe { libc::grantpt(other_side) }, 0);
+        assert_eq!(unsafe { libc::unlockpt(other_side) }, 0);
+        let mut name = [0 as libc::c_char; 128];
+        assert_eq!(
+            unsafe { libc::ptsname_r(other_side, name.as_mut_ptr(), name.len()) },
+            0
+        );
+        let t = Terminal {
+            path: unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) }.to_owned(),
+            other_side,
+            opened: AtomicI64::new(0),
+            got: AtomicI64::new(0),
+        };
+        let group = tasks_begin(Some(Scheduler::start(1, 1)));
+        unsafe {
+            vx_task_start(group, read_the_terminal, env_with(&t as *const Terminal));
+            vx_task_start(group, write_the_terminal, env_with(&t as *const Terminal));
+            vx_tasks_end(group);
+        }
+        unsafe { libc::close(other_side) };
+        assert_eq!(
+            t.got.load(Ordering::SeqCst),
             b'V' as i64,
             "the reader did not get the byte"
         );
@@ -1730,5 +2321,462 @@ mod tests {
         let mut byte = 0u8;
         assert_eq!(receiver.recv(std::slice::from_mut(&mut byte)).unwrap(), 1);
         assert_eq!(byte, b'V', "the receiver did not get the byte");
+    }
+
+    /// A pair of connected Unix sockets. Both ends block, and a task reads one only when it is
+    /// ready.
+    fn unix_pair() -> (
+        std::os::unix::net::UnixStream,
+        std::os::unix::net::UnixStream,
+    ) {
+        std::os::unix::net::UnixStream::pair().unwrap()
+    }
+
+    fn fd_of(s: &std::os::unix::net::UnixStream) -> i32 {
+        std::os::fd::AsRawFd::as_raw_fd(s)
+    }
+
+    fn send_byte(mut s: &std::os::unix::net::UnixStream) {
+        std::io::Write::write_all(&mut s, &[1]).unwrap();
+    }
+
+    fn take_byte(mut s: &std::os::unix::net::UnixStream) {
+        let mut byte = [0u8];
+        std::io::Read::read_exact(&mut s, &mut byte).unwrap();
+    }
+
+    /// Waits until `what` is true, for at most 5 seconds. Gives what it saw last.
+    fn eventually(what: impl Fn() -> bool) -> bool {
+        let end = Instant::now() + Duration::from_secs(5);
+        while !what() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        what()
+    }
+
+    /// Whether a worker of `sched` polls now, and `entries` sockets are on its list.
+    fn polls(sched: &'static Scheduler, entries: usize) -> bool {
+        sched
+            .poller_if_made()
+            .is_some_and(|p| p.is_polling() && p.waiting().len() == entries)
+    }
+
+    /// One socket that a task waits for, and whether the wait ended.
+    struct Waiter {
+        socket: std::os::unix::net::UnixStream,
+        woke: AtomicI64,
+    }
+
+    extern "C" fn wait_for_a_byte(env: *mut u8) {
+        let w = unsafe { &**(env as *const *const Waiter) };
+        assert!(super::wait_ready(fd_of(&w.socket), false));
+        take_byte(&w.socket);
+        w.woke.store(1, Ordering::SeqCst);
+        unsafe { vx_wake_all(w.woke.as_ptr()) };
+    }
+
+    #[cfg(target_os = "linux")]
+    struct Rally {
+        client: std::os::unix::net::UnixStream,
+        server: std::os::unix::net::UnixStream,
+        rounds: usize,
+        switches: AtomicI64,
+    }
+
+    /// The voluntary context switches of this thread so far.
+    #[cfg(target_os = "linux")]
+    fn switches_of_this_thread() -> i64 {
+        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut usage) },
+            0
+        );
+        usage.ru_nvcsw
+    }
+
+    #[cfg(target_os = "linux")]
+    extern "C" fn rally_client(env: *mut u8) {
+        let r = unsafe { &**(env as *const *const Rally) };
+        let before = switches_of_this_thread();
+        for _ in 0..r.rounds {
+            send_byte(&r.client);
+            assert!(super::wait_ready(fd_of(&r.client), false));
+            take_byte(&r.client);
+        }
+        r.switches
+            .store(switches_of_this_thread() - before, Ordering::SeqCst);
+    }
+
+    #[cfg(target_os = "linux")]
+    extern "C" fn rally_server(env: *mut u8) {
+        let r = unsafe { &**(env as *const *const Rally) };
+        for _ in 0..r.rounds {
+            assert!(super::wait_ready(fd_of(&r.server), false));
+            take_byte(&r.server);
+            send_byte(&r.server);
+        }
+    }
+
+    /// Two tasks on one worker pass a byte back and forth 1,000 times. Each wait finds the other
+    /// task's byte at the next poll of the worker, so the worker thread does not sleep. With a
+    /// poller thread, the worker slept about twice for each round.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_socket_wait_on_one_worker_does_not_sleep_the_worker() {
+        let _watchdog = Watchdog::new("a_socket_wait_on_one_worker_does_not_sleep_the_worker");
+        let (client, server) = unix_pair();
+        let r = Rally {
+            client,
+            server,
+            rounds: 1_000,
+            switches: AtomicI64::new(-1),
+        };
+        let group = tasks_begin(Some(Scheduler::start(1, 1)));
+        unsafe {
+            vx_task_start(group, rally_server, env_with(&r as *const Rally));
+            vx_task_start(group, rally_client, env_with(&r as *const Rally));
+            vx_tasks_end(group);
+        }
+        let switches = r.switches.load(Ordering::SeqCst);
+        assert!(
+            (0..100).contains(&switches),
+            "the worker slept {switches} times in 1,000 rounds"
+        );
+    }
+
+    extern "C" fn send_to_the_waiter(env: *mut u8) {
+        let peer = unsafe { &**(env as *const *const std::os::unix::net::UnixStream) };
+        send_byte(peer);
+    }
+
+    /// One worker polls, because its only task waits for a byte. A task that this thread starts
+    /// then must interrupt the poll and run. It sends the byte.
+    #[test]
+    fn a_new_task_interrupts_the_poll_of_the_worker() {
+        let _watchdog = Watchdog::new("a_new_task_interrupts_the_poll_of_the_worker");
+        let sched = Scheduler::start(1, 1);
+        let (socket, peer) = unix_pair();
+        let w = Waiter {
+            socket,
+            woke: AtomicI64::new(0),
+        };
+        let group = tasks_begin(Some(sched));
+        unsafe {
+            vx_task_start(group, wait_for_a_byte, env_with(&w as *const Waiter));
+            assert!(eventually(|| polls(sched, 1)), "the worker does not poll");
+            vx_task_start(
+                group,
+                send_to_the_waiter,
+                env_with(&peer as *const std::os::unix::net::UnixStream),
+            );
+            vx_tasks_end(group);
+        }
+        assert_eq!(w.woke.load(Ordering::SeqCst), 1);
+    }
+
+    /// Two workers. One task waits for a byte that comes only at the end, so a worker polls.
+    /// A second task then waits on the other worker, for a byte that this thread sends. The new
+    /// socket must interrupt the poll, so that the next poll sees it.
+    #[test]
+    fn a_new_socket_interrupts_the_poll_of_another_worker() {
+        let _watchdog = Watchdog::new("a_new_socket_interrupts_the_poll_of_another_worker");
+        let sched = Scheduler::start(2, 2);
+        let (late, late_peer) = unix_pair();
+        let (soon, soon_peer) = unix_pair();
+        let first = Waiter {
+            socket: late,
+            woke: AtomicI64::new(0),
+        };
+        let second = Waiter {
+            socket: soon,
+            woke: AtomicI64::new(0),
+        };
+        let group = tasks_begin(Some(sched));
+        unsafe {
+            vx_task_start(group, wait_for_a_byte, env_with(&first as *const Waiter));
+            assert!(eventually(|| polls(sched, 1)), "no worker polls");
+            vx_task_start(group, wait_for_a_byte, env_with(&second as *const Waiter));
+            assert!(
+                eventually(|| polls(sched, 2)),
+                "the second socket is not on the list"
+            );
+            send_byte(&soon_peer);
+            let woke = eventually(|| second.woke.load(Ordering::SeqCst) == 1);
+            send_byte(&late_peer);
+            vx_tasks_end(group);
+            assert!(woke, "the poll did not see the second socket");
+        }
+    }
+
+    struct Handoff {
+        first: Waiter,
+        second: Waiter,
+        /// 1 when the first task saw the second one wake while it held its worker.
+        saw_the_second: AtomicI64,
+    }
+
+    /// Holds its worker until the second task woke, for at most 5 seconds.
+    extern "C" fn wake_then_hold_the_worker(env: *mut u8) {
+        let h = unsafe { &**(env as *const *const Handoff) };
+        assert!(super::wait_ready(fd_of(&h.first.socket), false));
+        take_byte(&h.first.socket);
+        h.first.woke.store(1, Ordering::SeqCst);
+        let end = Instant::now() + Duration::from_secs(5);
+        while h.second.woke.load(Ordering::SeqCst) == 0 && Instant::now() < end {
+            std::hint::spin_loop();
+        }
+        h.saw_the_second
+            .store(h.second.woke.load(Ordering::SeqCst), Ordering::SeqCst);
+    }
+
+    extern "C" fn wait_for_the_second_byte(env: *mut u8) {
+        let h = unsafe { &**(env as *const *const Handoff) };
+        wait_for_a_byte(env_with(&h.second as *const Waiter));
+    }
+
+    /// Two workers, and two tasks that wait for a byte. One worker polls, and the other sleeps.
+    /// The first byte wakes a task that then holds the worker that polled. The sleeping worker
+    /// must then poll, so that the second byte wakes the second task.
+    #[test]
+    fn an_idle_worker_polls_when_the_poller_runs_a_task() {
+        let _watchdog = Watchdog::new("an_idle_worker_polls_when_the_poller_runs_a_task");
+        let sched = Scheduler::start(2, 2);
+        let (first, first_peer) = unix_pair();
+        let (second, second_peer) = unix_pair();
+        let h = Handoff {
+            first: Waiter {
+                socket: first,
+                woke: AtomicI64::new(0),
+            },
+            second: Waiter {
+                socket: second,
+                woke: AtomicI64::new(0),
+            },
+            saw_the_second: AtomicI64::new(-1),
+        };
+        let group = tasks_begin(Some(sched));
+        unsafe {
+            vx_task_start(
+                group,
+                wake_then_hold_the_worker,
+                env_with(&h as *const Handoff),
+            );
+            vx_task_start(
+                group,
+                wait_for_the_second_byte,
+                env_with(&h as *const Handoff),
+            );
+            assert!(eventually(|| polls(sched, 2)), "the tasks do not wait");
+            send_byte(&first_peer);
+            assert!(eventually(|| h.first.woke.load(Ordering::SeqCst) == 1));
+            send_byte(&second_peer);
+            vx_tasks_end(group);
+        }
+        assert_eq!(
+            h.saw_the_second.load(Ordering::SeqCst),
+            1,
+            "no worker polled while the first task held its worker"
+        );
+    }
+
+    struct Busy {
+        waiter: Waiter,
+        turn: AtomicI64,
+        /// How many times a player passed the turn.
+        passes: AtomicI64,
+        /// 1 when a player stopped after 5 seconds, before the waiter woke.
+        timed_out: AtomicI64,
+    }
+
+    /// Passes the turn to the other player and waits for it back, until the waiter woke or 5
+    /// seconds passed. So one of the two players is always ready.
+    fn play(b: &Busy, mine: i64) {
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            while b.turn.load(Ordering::SeqCst) != mine {
+                unsafe { vx_wait_while(b.turn.as_ptr(), 1 - mine) };
+            }
+            let late = b.waiter.woke.load(Ordering::SeqCst) == 0 && Instant::now() > end;
+            if late {
+                b.timed_out.store(1, Ordering::SeqCst);
+            }
+            let stop = late || b.waiter.woke.load(Ordering::SeqCst) == 1;
+            b.turn.store(1 - mine, Ordering::SeqCst);
+            b.passes.fetch_add(1, Ordering::SeqCst);
+            unsafe { vx_wake_all(b.turn.as_ptr()) };
+            if stop {
+                return;
+            }
+        }
+    }
+
+    extern "C" fn play_first(env: *mut u8) {
+        play(unsafe { &**(env as *const *const Busy) }, 0);
+    }
+
+    extern "C" fn play_second(env: *mut u8) {
+        play(unsafe { &**(env as *const *const Busy) }, 1);
+    }
+
+    extern "C" fn wait_for_the_byte_of_busy(env: *mut u8) {
+        let b = unsafe { &**(env as *const *const Busy) };
+        wait_for_a_byte(env_with(&b.waiter as *const Waiter));
+    }
+
+    /// One worker, and two tasks that pass a turn back and forth, so a task is always ready. A
+    /// third task waits for a byte. The worker never runs out of ready tasks, so only the poll
+    /// once in a number of switches can see the byte.
+    #[test]
+    fn a_worker_with_ready_tasks_still_polls() {
+        let _watchdog = Watchdog::new("a_worker_with_ready_tasks_still_polls");
+        let sched = Scheduler::start(1, 1);
+        let (socket, peer) = unix_pair();
+        let b = Busy {
+            waiter: Waiter {
+                socket,
+                woke: AtomicI64::new(0),
+            },
+            turn: AtomicI64::new(0),
+            passes: AtomicI64::new(0),
+            timed_out: AtomicI64::new(0),
+        };
+        let group = tasks_begin(Some(sched));
+        unsafe {
+            vx_task_start(
+                group,
+                wait_for_the_byte_of_busy,
+                env_with(&b as *const Busy),
+            );
+            assert!(eventually(|| polls(sched, 1)), "the task does not wait");
+            vx_task_start(group, play_first, env_with(&b as *const Busy));
+            vx_task_start(group, play_second, env_with(&b as *const Busy));
+            // Both players run before the byte comes, so a task is ready at each switch.
+            assert!(eventually(|| b.passes.load(Ordering::SeqCst) > 1_000));
+            send_byte(&peer);
+            vx_tasks_end(group);
+        }
+        assert_eq!(
+            b.timed_out.load(Ordering::SeqCst),
+            0,
+            "the waiter did not wake while the two players ran"
+        );
+    }
+
+    struct Stuck {
+        waiter: Waiter,
+        pipe: [libc::c_int; 2],
+    }
+
+    /// Blocks its worker in a read of a pipe.
+    extern "C" fn read_the_pipe(env: *mut u8) {
+        let s = unsafe { &**(env as *const *const Stuck) };
+        let mut byte = 0u8;
+        assert_eq!(
+            unsafe { libc::read(s.pipe[0], (&raw mut byte).cast(), 1) },
+            1
+        );
+    }
+
+    /// Waits for a byte on its socket, and then writes to the pipe.
+    extern "C" fn wait_then_write_the_pipe(env: *mut u8) {
+        let s = unsafe { &**(env as *const *const Stuck) };
+        wait_for_a_byte(env_with(&s.waiter as *const Waiter));
+        let byte = 1u8;
+        assert_eq!(
+            unsafe { libc::write(s.pipe[1], (&raw const byte).cast(), 1) },
+            1
+        );
+    }
+
+    /// A task waits for a byte, and the only worker then blocks in a read of a pipe. No worker
+    /// polls, so the monitor must. Then the waiter is ready, the monitor starts a second worker
+    /// for it, and its write ends the read.
+    #[test]
+    fn the_monitor_polls_when_each_worker_is_blocked() {
+        let _watchdog = Watchdog::new("the_monitor_polls_when_each_worker_is_blocked");
+        let sched = Scheduler::start(1, 2);
+        let (socket, peer) = unix_pair();
+        let mut pipe = [0; 2];
+        assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
+        let s = Stuck {
+            waiter: Waiter {
+                socket,
+                woke: AtomicI64::new(0),
+            },
+            pipe,
+        };
+        let group = tasks_begin(Some(sched));
+        unsafe {
+            vx_task_start(
+                group,
+                wait_then_write_the_pipe,
+                env_with(&s as *const Stuck),
+            );
+            assert!(eventually(|| polls(sched, 1)), "the task does not wait");
+            vx_task_start(group, read_the_pipe, env_with(&s as *const Stuck));
+            assert!(
+                eventually(|| sched.poller_if_made().is_some_and(|p| !p.is_polling())),
+                "the worker did not stop its poll"
+            );
+            send_byte(&peer);
+            vx_tasks_end(group);
+            libc::close(pipe[0]);
+            libc::close(pipe[1]);
+        }
+        assert_eq!(s.waiter.woke.load(Ordering::SeqCst), 1);
+    }
+
+    struct Sleeper {
+        go: AtomicI64,
+        ran: AtomicI64,
+    }
+
+    extern "C" fn wait_to_go(env: *mut u8) {
+        let s = unsafe { &**(env as *const *const Sleeper) };
+        while s.go.load(Ordering::SeqCst) == 0 {
+            unsafe { vx_wait_while(s.go.as_ptr(), 0) };
+        }
+        s.ran.store(1, Ordering::SeqCst);
+    }
+
+    /// A task waits on a word, and then a second task waits for a byte. Both workers sleep before
+    /// each start, and a new task goes to the worker that slept last. So one worker runs both
+    /// tasks. That worker then polls, and the other worker sleeps. A wake of the first task puts
+    /// it on the queue of the worker that polls, so the wake must stop the poll. The worker that
+    /// sleeps cannot take the task, because the worker that polls takes it next.
+    #[test]
+    fn a_wake_stops_the_poll_of_the_worker_that_ran_the_task_last() {
+        let _watchdog = Watchdog::new("a_wake_stops_the_poll_of_the_worker_that_ran_the_task_last");
+        let sched = Scheduler::start(2, 2);
+        let (socket, peer) = unix_pair();
+        let waiter = Waiter {
+            socket,
+            woke: AtomicI64::new(0),
+        };
+        let s = Sleeper {
+            go: AtomicI64::new(0),
+            ran: AtomicI64::new(0),
+        };
+        let group = tasks_begin(Some(sched));
+        unsafe {
+            assert!(
+                eventually(|| sched.sleepers() == 2),
+                "the workers do not sleep"
+            );
+            vx_task_start(group, wait_to_go, env_with(&s as *const Sleeper));
+            let parked = eventually(|| sched.all_parked() && sched.sleepers() == 2);
+            assert!(parked, "the first task does not wait");
+            vx_task_start(group, wait_for_a_byte, env_with(&waiter as *const Waiter));
+            assert!(
+                eventually(|| polls(sched, 1)),
+                "the second task does not wait"
+            );
+            s.go.store(1, Ordering::SeqCst);
+            vx_wake_all(s.go.as_ptr());
+            let ran = eventually(|| s.ran.load(Ordering::SeqCst) == 1);
+            send_byte(&peer);
+            vx_tasks_end(group);
+            assert!(ran, "the task waited while its worker polled");
+        }
     }
 }

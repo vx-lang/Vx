@@ -1,0 +1,79 @@
+//===- std_algo_sat_unit_clause_after_a_false_clause.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A search in parts gets two clauses while it is stopped: (1 -2), which is false at that stop, and
+// the unit clause (3), which makes the solver go back to level 0. The clauses (1 2), (1 -2) and
+// (3) have a solution, with 1 and 3 true. So the next searches must find it, and not answer
+// `Unsat` because of (1 -2), which is not false at level 0.
+//
+// EXPECT: stop: 1=-1 2=1
+// EXPECT: then: full 1=1 3=1
+
+import std::algo::sat;
+import std::vec;
+
+fn clause(a : i32, b : i32) -> Vec<i32> {
+  let mut c = Vec<i32>::new();
+  c.push(a);
+  if b != 0 {
+    c.push(b);
+  }
+  return c;
+}
+
+fn main() -> i32 {
+  let mut s = Solver::new();
+  s.add_clause(&clause(1, 2));
+  s.watch_value(1);
+  s.watch_value(2);
+  s.start_search();
+  // The search stops each time a watched variable gets a value. It decides 1 = false first, and
+  // (1 2) then makes 2 true.
+  let mut parts = 0;
+  while s.current(1) == 0 && parts < 5 {
+    let _stop = s.search();
+    parts += 1;
+  }
+  print!("stop: 1=");
+  print(s.current(1));
+  print!(" 2=");
+  print(s.current(2));
+  print!("\n");
+  s.add_clause_now(&clause(1, -2));
+  s.add_clause_now(&clause(3, 0));
+  let mut answer = 0;
+  parts = 0;
+  while answer == 0 && parts < 10 {
+    match s.search() {
+      Stop::Full => {
+        answer = 1;
+      },
+      Stop::Partial => {},
+      Stop::Unsat => {
+        answer = 2;
+      },
+      Stop::Unknown => {
+        answer = 3;
+      }
+    }
+    parts += 1;
+  }
+  print!("then: ");
+  if answer == 1 {
+    print!("full 1=");
+    print(s.current(1));
+    print!(" 3=");
+    print(s.current(3));
+  } else if answer == 2 {
+    print!("unsat");
+  } else {
+    print!("no answer");
+  }
+  print!("\n");
+  s.finish();
+  return 0;
+}

@@ -16,7 +16,7 @@
 // RUN: FileCheck --check-prefix=PATH %s < %t.err
 // RUN: (cmp %t.seq %t.j2 && echo "same bytes at -j 2") | FileCheck --check-prefix=J2 %s
 
-import tests::modules::jobs_library_with_a_flaw_that_makes_an_instance;
+import tests::modules::jobs_library_with_a_type_error_that_makes_an_instance;
 
 fn main() -> i32 {
   return add_one(41);

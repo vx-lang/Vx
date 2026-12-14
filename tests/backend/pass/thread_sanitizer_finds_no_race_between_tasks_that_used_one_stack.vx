@@ -1,0 +1,44 @@
+//===- thread_sanitizer_finds_no_race_between_tasks_that_used_one_stack.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Each of two tasks adds to a local variable through its address, so ThreadSanitizer sees each
+// write. The first task ends before the second `spawn`. So the second task can run on the thread
+// of the first task, and then its local variable has the same address. The two tasks share no
+// variable, so ThreadSanitizer must report no race.
+//
+// REQUIRES: thread-sanitizer
+// RUN: vxc --sanitize=thread %s 2>&1 | FileCheck %s --implicit-check-not=ThreadSanitizer
+// CHECK: {{^}}done{{$}}
+
+import core::time;
+import std::time;
+
+fn add(x : &mut i64, i : i64) -> void {
+  *x = *x + i;
+}
+
+fn count(k : i64) -> i64 {
+  let mut x : i64 = k;
+  for i in 0i64..1000i64 {
+    add(&mut x, i);
+  }
+  return x;
+}
+
+fn main() -> i32 {
+  tasks {
+    spawn {
+      let _a = count(1i64);
+    };
+    sleep(Duration::from_millis(100));
+    spawn {
+      let _b = count(2i64);
+    };
+  };
+  println!("done");
+  return 0;
+}

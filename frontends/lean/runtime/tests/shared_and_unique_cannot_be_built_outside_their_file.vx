@@ -1,0 +1,27 @@
+//===- shared_and_unique_cannot_be_built_outside_their_file.vx - Vx Lean frontend -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Only `shared.vx` can build a `Shared` or a `Unique` from its fields. Otherwise safe code could
+// copy the block of a `Shared` into a second owner and leave the count at 1. Then both drops would
+// free the block. A copy into a `Unique` would give `&mut` to a value that others share.
+import core::marker;
+import lean_trusted::shared;
+
+fn main() -> i32 {
+  let a = Shared<i64>::new(1);
+  let b = Shared<i64> {
+    block : a.block, value : PhantomData<i64> {}
+  };
+  let c = Unique<i64> {
+    block : a.block, value : PhantomData<i64> {}
+  };
+  println!("{} {}", b.count(), *c.get());
+  return 0;
+}
+
+// ERROR: `Shared` has an invariant, so only code in `shared.vx` can build it from its fields
+// ERROR: `Unique` has an invariant, so only code in `shared.vx` can build it from its fields

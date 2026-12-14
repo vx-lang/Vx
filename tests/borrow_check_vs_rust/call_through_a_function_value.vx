@@ -1,0 +1,22 @@
+// A call through a function value returns a reference into its first argument. The program then
+// changes the second argument while it uses the result.
+//
+// RUST: accepts
+// VX: E4009
+// DIFFERS: Vx is stricter on purpose. A closure type has no place for a borrow clause, so the
+//   result of a call through a closure borrows each argument. The book chapter "Borrow
+//   checking in Vx" lists this case.
+import std::vec;
+
+fn main() -> i32 {
+  let mut v = Vec<i64>::new();
+  v.push(3i64);
+  let mut k = 3i64;
+  let first = |a : &Vec<i64>, key : &i64| -> &Vec<i64> {
+    a
+  };
+  let r = first(&v, &k);
+  k = 7i64;
+  println!("{} {}", r.len(), k);
+  return 0;
+}

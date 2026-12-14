@@ -1,0 +1,61 @@
+//===- shift_amounts_that_are_negative_or_in_a_compound_assignment.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `x <<= n` and `x >>= n` take the amount `n` modulo the bit width of `x`, as `x << n` and
+// `x >> n` do. A negative amount of a signed type uses its low bits, as Rust's release builds
+// do. So for an `i64`, the amount -1 is 63 and -64 is 0. The amounts are function parameters,
+// so the compiler does not work out the results before code generation.
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run 2>&1 | FileCheck %s
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run -O2 2>&1 | FileCheck %s
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s
+// RUN: vxc %s --run --legacy-codegen -O2 2>&1 | FileCheck %s
+
+// Prints `1 <<= n`, then `255 >>= n` and `-8 >>= n`.
+fn compound_shifts(n : u8) -> void {
+  let mut one : u8 = 1;
+  one <<= n;
+  let mut all_ones : u8 = 255;
+  all_ones >>= n;
+  let mut minus_eight : i8 = -8;
+  minus_eight >>= n as i8;
+  println!("u8 and i8 by {}: {} {} {}", n, one, all_ones, minus_eight);
+}
+
+fn i8_negative_amount(n : i8) -> void {
+  let one : i8 = 1;
+  let minus_eight : i8 = -8;
+  println!("i8 by {}: {} {}", n, one << n, minus_eight >> n);
+}
+
+fn i64_negative_amount(n : i64) -> void {
+  let one : i64 = 1;
+  let minus_eight : i64 = -8;
+  println!("i64 by {}: {} {}", n, one << n, minus_eight >> n);
+}
+
+fn main() -> i32 {
+  // CHECK: u8 and i8 by 7: 128 1 -1{{$}}
+  // CHECK-NEXT: u8 and i8 by 8: 1 255 -8{{$}}
+  // CHECK-NEXT: u8 and i8 by 9: 2 127 -4{{$}}
+  for n in 7..10 {
+    compound_shifts(n as u8);
+  }
+  // CHECK-NEXT: i8 by -1: -128 -1{{$}}
+  // CHECK-NEXT: i8 by -7: 2 -4{{$}}
+  // CHECK-NEXT: i8 by -8: 1 -8{{$}}
+  i8_negative_amount(-1);
+  i8_negative_amount(-7);
+  i8_negative_amount(-8);
+  // CHECK-NEXT: i64 by -1: -9223372036854775808 -1{{$}}
+  // CHECK-NEXT: i64 by -63: 2 -4{{$}}
+  // CHECK-NEXT: i64 by -64: 1 -8{{$}}
+  i64_negative_amount(-1);
+  i64_negative_amount(-63);
+  i64_negative_amount(-64);
+  return 0;
+}

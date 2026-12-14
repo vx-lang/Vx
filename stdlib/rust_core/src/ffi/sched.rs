@@ -9,10 +9,14 @@
 // The shared runtime: many tasks on a few OS threads
 // (docs/discussions/waiting_tasks_channels_and_task_errors.md, W2 and W3).
 //
-// Each task runs on its own stack from the pool in stack.rs. A worker thread takes a ready task
-// from the queue, and switches to its stack. The task runs until it waits or ends, and then
-// switches back to the worker. A wait parks the task: it goes on the list of the bucket of its
-// word in wait.rs, and a wake puts it back on the queue.
+// Each task runs on its own stack from the pool in stack.rs. Each worker thread has a queue of
+// ready tasks. A worker takes a task from its queue, and switches to its stack. The task runs
+// until it waits or ends, and then switches back to the worker. A wait parks the task: it goes
+// on the list of the bucket of its word in wait.rs. A wake puts the task on the queue of the
+// worker that ran it last, because the data of the task is probably in the cache of that CPU.
+//
+// A task that a thread other than a worker starts goes on the shared queue. A worker with an
+// empty queue takes a task from the shared queue, and else the oldest task of another worker.
 //
 // The state that the runtime keeps per thread (the cancel mark and the line that `print` keeps)
 // belongs to the task. So the worker swaps it in before the switch to a task, and out after.
@@ -20,16 +24,30 @@
 // Under ThreadSanitizer, each task is a fiber of ThreadSanitizer too, and tsan.rs tells it of
 // each switch.
 //
-// The runtime is used only when VX_TASK_RUNTIME=shared, with VX_TASK_WORKERS worker threads or
-// one for each CPU.
+// The runtime is used only when VX_TASK_RUNTIME=shared, or when the program calls
+// `use_shared_runtime` of `std::task_runtime` before the runtime is chosen. It starts with
+// VX_TASK_WORKERS worker threads, else the number that the program gives, else one for each CPU.
 //
 // A task that blocks in a foreign call, or runs a long loop with no wait, holds its worker
 // (W8). So a monitor thread looks at the scheduler on each tick. When tasks are ready, no worker
 // is idle, and no worker switched to a task since the last tick, it starts one more worker. The
-// workers stay until the program ends. VX_TASK_MAX_WORKERS limits their count.
+// workers stay until the program ends. VX_TASK_MAX_WORKERS limits their count. The monitor also
+// moves the tasks on the queue of a worker that did not switch since the last tick to the shared
+// queue, so that they do not wait for the task that holds the worker.
+//
+// A task that waits for a socket puts it on the list of the scheduler's poller (io.rs). A worker
+// with no ready task polls that list in place of a sleep, so a ready socket needs no other
+// thread. One worker polls at a time, and the other idle workers sleep. A push of a task, or a
+// new socket on the list, interrupts the poll. A worker with ready tasks also polls once in
+// `POLL_EVERY` switches, with no wait, and so does the monitor on each tick.
+//
+// Only one thread polls the list at a time. A poll holds each socket of its list open until it
+// returns. So if a second poll took the entry of a socket, a close of that socket would not reach
+// the peer while the first poll waits.
 //
 //===----------------------------------------------------------------------===//
 
+use crate::ffi::io::{self, Poller};
 use crate::ffi::stack::{self, Stack, StackPool};
 use crate::ffi::tasks::{CancelMark, VxTaskFn, TASK_STACK_BYTES};
 use crate::ffi::tsan;
@@ -37,11 +55,14 @@ use crate::io::lines;
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 /// How often the monitor looks at the workers.
 const TICK: Duration = Duration::from_millis(10);
+
+/// A worker with ready tasks polls the sockets once in this many switches.
+const POLL_EVERY: u64 = 61;
 
 // The states of a fiber.
 const RUNNING: u8 = 0;
@@ -62,6 +83,7 @@ pub(crate) struct TaskLocals {
     pub(crate) site: Option<crate::ffi::tasks::Site>,
     pub(crate) cancels: u32,
     pub(crate) select_turn: i64,
+    pub(crate) gpu: GpuSwitch,
 }
 
 impl TaskLocals {
@@ -72,6 +94,32 @@ impl TaskLocals {
         crate::ffi::tasks::swap_site(&mut self.site);
         crate::ffi::tasks::swap_cancels(&mut self.cancels);
         crate::ffi::wait::swap_select_turn(&mut self.select_turn);
+        self.gpu.swap_with_thread();
+    }
+}
+
+/// Whether the task sends its kernels to the Apple GPU, as `vx_metal_set_enabled` set it. The
+/// Metal runtime keeps it per thread. A new task starts at -1, which follows `VX_METAL`.
+pub(crate) struct GpuSwitch(i32);
+
+impl Default for GpuSwitch {
+    fn default() -> Self {
+        GpuSwitch(-1)
+    }
+}
+
+impl GpuSwitch {
+    fn swap_with_thread(&mut self) {
+        type Swap = unsafe extern "C" fn(i32) -> i32;
+        // Null when the program has no Metal runtime: on Linux, or with no Apple GPU kernel.
+        static SWAP: OnceLock<Option<Swap>> = OnceLock::new();
+        let swap = SWAP.get_or_init(|| {
+            let f = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"vx_metal_swap_enabled".as_ptr()) };
+            (!f.is_null()).then(|| unsafe { std::mem::transmute::<*mut libc::c_void, Swap>(f) })
+        });
+        if let Some(swap) = swap {
+            self.0 = unsafe { swap(self.0) };
+        }
     }
 }
 
@@ -84,8 +132,10 @@ pub(crate) struct Fiber {
     run: VxTaskFn,
     env: *mut u8,
     state: AtomicU8,
-    /// The fiber is on the ready queue. A fiber that is on it twice runs on two workers at once.
+    /// The fiber is on a ready queue. A fiber that is on one twice runs on two workers at once.
     queued: AtomicBool,
+    /// 1 + the index of the worker that ran the fiber last, or 0 before its first run.
+    home: AtomicUsize,
     locals: TaskLocals,
     /// 0 while the task runs, and 1 after it ended. A join waits on this word.
     pub(crate) done: AtomicI64,
@@ -105,6 +155,9 @@ enum Why {
     Ended,
 }
 
+/// The index of the queue of a thread that runs the tasks of a seed. That thread has no queue.
+const NO_QUEUE: usize = usize::MAX;
+
 /// The state of one worker thread.
 struct Worker {
     /// The stack pointer of the worker loop while a fiber runs.
@@ -113,6 +166,9 @@ struct Worker {
     why: Why,
     /// The fiber of ThreadSanitizer of the worker loop, or null without ThreadSanitizer.
     tsan: *mut std::ffi::c_void,
+    sched: *const Scheduler,
+    /// The index of the worker's queue in `Scheduler::locals`, or `NO_QUEUE`.
+    index: usize,
 }
 
 thread_local! {
@@ -122,25 +178,112 @@ thread_local! {
     static HERE: Cell<Option<&'static Scheduler>> = const { Cell::new(None) };
     /// The Vx functions that foreign code called on this thread and that did not return yet.
     static CALLBACKS: Cell<u32> = const { Cell::new(0) };
+    /// This worker polled with no ready task, and it takes a task next. So the first task that
+    /// its wakes push needs no idle worker.
+    static TAKES_ONE: Cell<bool> = const { Cell::new(false) };
 }
 
-/// The ready queue and its workers.
-pub(crate) struct Scheduler {
+/// One step of `Scheduler::counts` for a queued fiber, in its low 32 bits.
+const ONE_QUEUED: u64 = 1;
+/// One step of `Scheduler::counts` for a running fiber, in its high 32 bits.
+const ONE_RUNNING: u64 = 1 << 32;
+
+/// The ready queue of one worker. Each one fills its own cache lines, so that a worker does not
+/// slow down the others.
+#[repr(align(128))]
+struct Local {
     ready: Mutex<VecDeque<FiberRef>>,
+    /// The length of `ready`, to read with no lock.
+    len: AtomicUsize,
+    /// The fibers that the worker took from a queue. The monitor reads it as the progress of the
+    /// worker.
+    pops: AtomicU64,
+    /// The worker sleeps on this, with the lock of `Scheduler::shared`.
+    wake: Condvar,
+    /// The worker is on the list of sleeping workers. It changes under the lock of
+    /// `Scheduler::shared`.
+    sleeps: AtomicBool,
+    /// The worker runs a fiber now. A worker that runs none takes the first fiber of its queue
+    /// next, so another worker leaves that fiber to it.
+    busy: AtomicBool,
+}
+
+impl Local {
+    fn new() -> Local {
+        Local {
+            ready: Mutex::new(VecDeque::new()),
+            len: AtomicUsize::new(0),
+            pops: AtomicU64::new(0),
+            wake: Condvar::new(),
+            sleeps: AtomicBool::new(false),
+            busy: AtomicBool::new(false),
+        }
+    }
+
+    /// Whether another worker can take a fiber of this queue.
+    fn can_steal(&self) -> bool {
+        self.len.load(Ordering::SeqCst) > usize::from(!self.busy.load(Ordering::SeqCst))
+    }
+
+    fn push(&self, fiber: FiberRef) {
+        let mut ready = self.ready.lock().unwrap();
+        ready.push_back(fiber);
+        self.len.store(ready.len(), Ordering::SeqCst);
+    }
+
+    /// Takes the oldest fiber of the queue.
+    fn take(&self) -> Option<FiberRef> {
+        if self.len.load(Ordering::SeqCst) == 0 {
+            return None;
+        }
+        let mut ready = self.ready.lock().unwrap();
+        let fiber = ready.pop_front();
+        self.len.store(ready.len(), Ordering::SeqCst);
+        fiber
+    }
+
+    fn take_all(&self) -> VecDeque<FiberRef> {
+        let mut ready = self.ready.lock().unwrap();
+        self.len.store(0, Ordering::SeqCst);
+        std::mem::take(&mut *ready)
+    }
+}
+
+/// The shared queue, and the workers that sleep.
+struct Shared {
+    ready: VecDeque<FiberRef>,
+    /// The workers that sleep, with the last one to sleep at the end.
+    sleeping: Vec<usize>,
+}
+
+/// The ready queues and their workers.
+pub(crate) struct Scheduler {
+    /// The shared queue holds the fibers that have no worker yet. With a seed, it holds all
+    /// ready fibers.
+    shared: Mutex<Shared>,
+    /// The length of the shared queue, to read with no lock.
+    shared_len: AtomicUsize,
+    /// With a seed, the thread that runs the tasks waits on this for a ready task.
     has_ready: Condvar,
+    /// The queue of each worker that the scheduler can start.
+    locals: Box<[Local]>,
     stacks: StackPool,
-    /// The count of switches from a worker to a task. The monitor reads it as the progress.
-    switches: AtomicU64,
-    /// The workers that wait for a ready task.
+    /// The fibers on a queue, in steps of `ONE_QUEUED`, and the fibers that a worker runs now, in
+    /// steps of `ONE_RUNNING`. A worker counts its fiber as running from the `pop` until the
+    /// fiber is on a queue or a bucket list again, or ended. One number holds both counts, so a
+    /// fiber that goes from one count to the other is always in one of them.
+    counts: AtomicU64,
+    /// The switches to a task on the thread of a seed. The workers count theirs in `Local::pops`.
+    switches_here: AtomicU64,
+    /// The workers that sleep, or with a seed, the thread that waits on `has_ready`.
     idle: AtomicUsize,
-    /// The fibers that a worker runs now. A worker counts its fiber from the `pop` until the
-    /// fiber is on a queue or a bucket list again, or ended.
-    running: AtomicUsize,
     /// The running fibers that wait on their worker's thread, because foreign code called the Vx
     /// function they are in (W9). Only a wake can let one go on, so `all_parked` counts them.
     blocked: AtomicUsize,
     workers: AtomicUsize,
     max_workers: usize,
+    /// The monitor can start workers, because the scheduler started fewer than `max_workers`.
+    can_grow: bool,
     /// The monitor wrote the message about the limit.
     told_limit: AtomicBool,
     /// With a seed, the scheduler has no workers. The thread that waits runs the ready tasks,
@@ -148,6 +291,10 @@ pub(crate) struct Scheduler {
     random: Option<AtomicU64>,
     /// A thread took the scheduler with a seed as its own.
     has_home: AtomicBool,
+    /// The sockets that the tasks wait for. Made at the first wait.
+    poller: OnceLock<&'static Poller>,
+    /// A worker was woken to poll, and it did not look at the queue yet.
+    poller_called: AtomicBool,
 }
 
 impl Scheduler {
@@ -155,30 +302,43 @@ impl Scheduler {
     /// `max_workers`. It lives until the program ends.
     pub(crate) fn start(workers: usize, max_workers: usize) -> &'static Scheduler {
         assert!(workers > 0 && max_workers >= workers);
-        let sched = Scheduler::without_workers(max_workers, None);
+        let sched = Scheduler::new(max_workers, None, max_workers > workers);
         for _ in 0..workers {
             sched.add_worker();
         }
-        if max_workers > workers {
+        if max_workers > 1 {
             start_thread("vx-monitor".to_string(), move || sched.monitor());
         }
         sched
     }
 
+    #[cfg(test)]
     fn without_workers(max_workers: usize, seed: Option<u64>) -> &'static Scheduler {
+        Scheduler::new(max_workers, seed, false)
+    }
+
+    fn new(max_workers: usize, seed: Option<u64>, can_grow: bool) -> &'static Scheduler {
         Box::leak(Box::new(Scheduler {
-            ready: Mutex::new(VecDeque::new()),
+            shared: Mutex::new(Shared {
+                ready: VecDeque::new(),
+                sleeping: Vec::new(),
+            }),
+            shared_len: AtomicUsize::new(0),
             has_ready: Condvar::new(),
+            locals: (0..max_workers).map(|_| Local::new()).collect(),
             stacks: StackPool::new(TASK_STACK_BYTES),
-            switches: AtomicU64::new(0),
+            counts: AtomicU64::new(0),
+            switches_here: AtomicU64::new(0),
             idle: AtomicUsize::new(0),
-            running: AtomicUsize::new(0),
             blocked: AtomicUsize::new(0),
             workers: AtomicUsize::new(0),
             max_workers,
+            can_grow,
             told_limit: AtomicBool::new(false),
             random: seed.map(AtomicU64::new),
             has_home: AtomicBool::new(false),
+            poller: OnceLock::new(),
+            poller_called: AtomicBool::new(false),
         }))
     }
 
@@ -187,7 +347,7 @@ impl Scheduler {
     /// all of them.
     /// The first thread that starts a `tasks` block on it runs its tasks.
     pub(crate) fn start_with_seed(seed: u64) -> &'static Scheduler {
-        Scheduler::without_workers(0, Some(seed))
+        Scheduler::new(0, Some(seed), false)
     }
 
     /// With a seed: this thread runs the tasks, when no other thread does.
@@ -208,18 +368,57 @@ impl Scheduler {
 
     fn add_worker(&'static self) {
         let i = self.workers.fetch_add(1, Ordering::SeqCst);
-        start_thread(format!("vx-worker-{i}"), move || self.work());
+        start_thread(format!("vx-worker-{i}"), move || self.work(i));
+    }
+
+    /// The count of switches from a worker to a task. The monitor reads it as the progress.
+    fn switches(&self) -> u64 {
+        let started = self.locals[..self.started()].iter();
+        started.map(|l| l.pops.load(Ordering::SeqCst)).sum::<u64>()
+            + self.switches_here.load(Ordering::SeqCst)
+    }
+
+    /// The count of workers whose queue a push can use.
+    fn started(&self) -> usize {
+        self.workers.load(Ordering::SeqCst).min(self.locals.len())
     }
 
     /// The loop of the monitor thread.
     fn monitor(&'static self) {
-        let mut last = self.switches.load(Ordering::SeqCst);
+        let mut last = self.switches();
+        // The `pops` of each worker at the last tick.
+        let mut seen: Vec<u64> = Vec::new();
         loop {
             std::thread::sleep(TICK);
-            let now = self.switches.load(Ordering::SeqCst);
-            let stuck = now == last
-                && self.idle.load(Ordering::SeqCst) == 0
-                && !self.ready.lock().unwrap().is_empty();
+            // When each worker runs a task, no worker polls. A task whose socket is ready then
+            // goes on the queue, and the check below can start a worker for it.
+            if let Some(p) = self.poller_if_made() {
+                let shared = self.shared.lock().unwrap();
+                if p.has_entries() && !p.is_polling() {
+                    // A socket that a task added during the poll waits for a worker to poll.
+                    self.poll(shared, p, None);
+                    self.call_a_poller();
+                }
+            }
+            // A worker that runs a task and did not switch since the last tick runs that task all
+            // that time. The other workers can run the tasks on its queue.
+            for w in 0..self.started() {
+                let local = &self.locals[w];
+                let pops = local.pops.load(Ordering::SeqCst);
+                let held = local.busy.load(Ordering::SeqCst);
+                if seen.get(w) == Some(&pops) && held && local.len.load(Ordering::SeqCst) > 0 {
+                    self.move_to_shared(local);
+                }
+                match seen.get_mut(w) {
+                    Some(s) => *s = pops,
+                    None => seen.push(pops),
+                }
+            }
+            if !self.can_grow {
+                continue;
+            }
+            let now = self.switches();
+            let stuck = now == last && self.idle.load(Ordering::SeqCst) == 0 && self.queued() > 0;
             last = now;
             if !stuck {
                 continue;
@@ -236,51 +435,339 @@ impl Scheduler {
         }
     }
 
-    fn push(&self, fiber: FiberRef) {
+    /// Moves the fibers of `local` to the shared queue, and wakes a worker for each.
+    fn move_to_shared(&self, local: &Local) {
+        let moved = local.take_all();
+        let count = moved.len();
+        let mut shared = self.shared.lock().unwrap();
+        shared.ready.extend(moved);
+        self.shared_len.store(shared.ready.len(), Ordering::SeqCst);
+        drop(shared);
+        for _ in 0..count {
+            self.wake_for(None);
+        }
+    }
+
+    /// The count of fibers on a queue.
+    fn queued(&self) -> u64 {
+        self.counts.load(Ordering::SeqCst) & (ONE_RUNNING - 1)
+    }
+
+    /// Counts `fiber` as queued. The count goes up before the fiber is on a queue, so
+    /// `all_parked` never sees a queued fiber that it does not count.
+    fn will_queue(&self, fiber: FiberRef) {
         let was_queued = unsafe { (*fiber.0).queued.swap(true, Ordering::SeqCst) };
         assert!(!was_queued, "a fiber went on the ready queue a second time");
-        self.ready.lock().unwrap().push_back(fiber);
-        self.has_ready.notify_one();
-        // The thread that runs the tasks of a seed can wait on any word.
+        self.counts.fetch_add(ONE_QUEUED, Ordering::SeqCst);
+    }
+
+    /// Puts `fiber` on the queue of the worker that ran it last. A fiber that did not run yet
+    /// goes on the queue of this thread's worker, or on the shared queue.
+    fn push(&self, fiber: FiberRef) {
+        self.will_queue(fiber);
         if self.random.is_some() {
+            self.push_with_seed(fiber);
+            return;
+        }
+        let here = self.worker_here();
+        let home = unsafe { (*fiber.0).home.load(Ordering::SeqCst) }.checked_sub(1);
+        // A worker that polled with no ready task takes this task, unless a worker that sleeps
+        // ran it last.
+        if let Some(me) = here.filter(|_| TAKES_ONE.with(|t| t.get())) {
+            let home_sleeps =
+                home.is_some_and(|h| h != me && self.locals[h].sleeps.load(Ordering::SeqCst));
+            if !home_sleeps {
+                TAKES_ONE.with(|t| t.set(false));
+                self.locals[me].push(fiber);
+                return;
+            }
+        }
+        match home.or(here) {
+            Some(w) => {
+                self.locals[w].push(fiber);
+                self.wake_for(Some(w));
+            }
+            None => {
+                let mut shared = self.shared.lock().unwrap();
+                shared.ready.push_back(fiber);
+                self.shared_len.store(shared.ready.len(), Ordering::SeqCst);
+                drop(shared);
+                self.wake_for(None);
+            }
+        }
+    }
+
+    /// Puts `fiber` back on the queue of worker `me`, which takes a task next. So no other
+    /// worker needs to wake for it.
+    fn push_here(&self, fiber: FiberRef, me: usize) {
+        if me == NO_QUEUE {
+            self.push(fiber);
+            return;
+        }
+        self.will_queue(fiber);
+        self.locals[me].push(fiber);
+    }
+
+    fn push_with_seed(&self, fiber: FiberRef) {
+        let mut shared = self.shared.lock().unwrap();
+        shared.ready.push_back(fiber);
+        self.shared_len.store(shared.ready.len(), Ordering::SeqCst);
+        // The thread that runs the tasks counts itself in `idle` under this lock before it waits.
+        let idle = self.idle.load(Ordering::SeqCst) > 0;
+        drop(shared);
+        if idle {
+            self.has_ready.notify_one();
+        }
+        // The thread that runs the tasks of a seed can wait on any word, so a push from another
+        // thread wakes each bucket. A push from that thread itself finds it awake.
+        let from_home = HERE.with(|h| h.get().is_some_and(|s| std::ptr::eq(s, self)));
+        if !from_home {
             crate::ffi::wait::wake_every_sleeper();
         }
     }
 
-    fn pop(&self) -> FiberRef {
-        let mut ready = self.ready.lock().unwrap();
-        loop {
-            let next = match &self.random {
-                Some(random) if !ready.is_empty() => {
-                    (Scheduler::next_random(random) % ready.len() as u64) as usize
-                }
-                _ => 0,
+    /// A fiber is on the queue of worker `target`, or on the shared queue for `None`. Wakes
+    /// worker `target` if it sleeps. Wakes another worker that sleeps if worker `target` runs a
+    /// fiber. Else it interrupts the worker that polls.
+    fn wake_for(&self, target: Option<usize>) {
+        // A worker counts itself in `idle` before it looks at the queues for the last time. This
+        // reads the count after the fiber is on a queue. So the worker sees the fiber, or this
+        // sees the worker.
+        if self.idle.load(Ordering::SeqCst) > 0 {
+            let mut shared = self.shared.lock().unwrap();
+            let sleeper = match target.map(|t| (t, &self.locals[t])) {
+                Some((t, local)) if local.sleeps.load(Ordering::SeqCst) => Some(t),
+                // Worker `target` runs no fiber, so it takes this one next. It can poll now.
+                Some((_, local)) if !local.busy.load(Ordering::SeqCst) => None,
+                _ => shared.sleeping.last().copied(),
             };
-            if let Some(fiber) = ready.remove(next) {
-                unsafe { (*fiber.0).queued.store(false, Ordering::SeqCst) };
-                self.switches.fetch_add(1, Ordering::SeqCst);
-                self.running.fetch_add(1, Ordering::SeqCst);
-                return fiber;
+            if let Some(w) = sleeper {
+                self.wake_worker(&mut shared, w);
+                return;
+            }
+        }
+        if let Some(p) = self.poller_if_made().filter(|p| p.is_polling()) {
+            p.interrupt();
+        }
+    }
+
+    /// Takes worker `w` off the list of sleeping workers, and wakes it.
+    fn wake_worker(&self, shared: &mut Shared, w: usize) {
+        shared.sleeping.retain(|&s| s != w);
+        self.locals[w].sleeps.store(false, Ordering::SeqCst);
+        self.idle.store(shared.sleeping.len(), Ordering::SeqCst);
+        self.locals[w].wake.notify_one();
+    }
+
+    /// The index of the queue of this thread's worker, if the thread is a worker of this
+    /// scheduler. Not inlined, so that no caller keeps the address of the thread-local across a
+    /// switch.
+    #[inline(never)]
+    fn worker_here(&self) -> Option<usize> {
+        let worker = WORKER.with(|w| w.get());
+        if worker.is_null() {
+            return None;
+        }
+        let worker = unsafe { &*worker };
+        (std::ptr::eq(worker.sched, self) && worker.index != NO_QUEUE).then_some(worker.index)
+    }
+
+    /// Whether worker `me` has a fiber on its own queue, or can take one from another worker.
+    fn has_a_fiber_for(&self, me: usize) -> bool {
+        let others = self.locals[..self.started()].iter().enumerate();
+        self.locals[me].len.load(Ordering::SeqCst) > 0
+            || others.filter(|&(w, _)| w != me).any(|(_, l)| l.can_steal())
+    }
+
+    /// The next fiber for worker `me`. The worker takes it from its own queue, then from the
+    /// shared queue, then from the queue of another worker. Once in `POLL_EVERY` switches, the
+    /// shared queue goes first, so that its fibers do not wait while the worker's own queue stays
+    /// full.
+    fn pop(&self, me: usize) -> FiberRef {
+        let local = &self.locals[me];
+        let mut polled = false;
+        loop {
+            let now = local
+                .pops
+                .load(Ordering::Relaxed)
+                .is_multiple_of(POLL_EVERY);
+            if now && !polled {
+                if let Some(p) = self
+                    .poller_if_made()
+                    .filter(|p| p.has_entries() && !p.is_polling())
+                {
+                    let shared = self.shared.lock().unwrap();
+                    // Another worker can start a poll before this one has the lock.
+                    if !p.is_polling() {
+                        self.poll(shared, p, None);
+                    }
+                    polled = true;
+                    continue;
+                }
+            }
+            let fiber = if now {
+                self.take_shared().or_else(|| local.take())
+            } else {
+                local.take().or_else(|| self.take_shared())
+            };
+            if let Some(fiber) = fiber.or_else(|| self.steal(me)) {
+                return self.took(fiber, me);
+            }
+            self.wait_for_a_fiber(me, &mut polled);
+        }
+    }
+
+    fn take_shared(&self) -> Option<FiberRef> {
+        if self.shared_len.load(Ordering::SeqCst) == 0 {
+            return None;
+        }
+        let mut shared = self.shared.lock().unwrap();
+        let fiber = shared.ready.pop_front();
+        self.shared_len.store(shared.ready.len(), Ordering::SeqCst);
+        fiber
+    }
+
+    /// Takes the oldest fiber of the queue of another worker.
+    fn steal(&self, me: usize) -> Option<FiberRef> {
+        let n = self.started();
+        (1..n)
+            .map(|k| &self.locals[(me + k) % n])
+            .filter(|l| l.can_steal())
+            .find_map(Local::take)
+    }
+
+    /// Worker `me`, or the thread of a seed for `NO_QUEUE`, took `fiber` off a queue.
+    fn took(&self, fiber: FiberRef, me: usize) -> FiberRef {
+        unsafe { (*fiber.0).queued.store(false, Ordering::SeqCst) };
+        // The fiber was queued, so the low half does not borrow from the high half.
+        let before = self
+            .counts
+            .fetch_add(ONE_RUNNING - ONE_QUEUED, Ordering::SeqCst);
+        match self.locals.get(me) {
+            Some(local) => local.pops.fetch_add(1, Ordering::SeqCst),
+            None => self.switches_here.fetch_add(1, Ordering::SeqCst),
+        };
+        // This worker leaves the sockets to an idle worker, when no other worker runs a task
+        // that will come back for the next one.
+        if before / ONE_RUNNING == 0 {
+            self.call_a_poller();
+        }
+        fiber
+    }
+
+    /// Worker `me` found no fiber. It polls the sockets with a wait when no other worker polls,
+    /// and else it sleeps until a push wakes it.
+    fn wait_for_a_fiber(&self, me: usize, polled: &mut bool) {
+        let mut shared = self.shared.lock().unwrap();
+        if !shared.ready.is_empty() {
+            return;
+        }
+        if let Some(p) = self
+            .poller_if_made()
+            .filter(|p| p.has_entries() && !p.is_polling())
+        {
+            self.poll(shared, p, Some(me));
+            *polled = true;
+            return;
+        }
+        shared.sleeping.push(me);
+        self.locals[me].sleeps.store(true, Ordering::SeqCst);
+        self.idle.store(shared.sleeping.len(), Ordering::SeqCst);
+        // A push reads `idle` after its fiber is on a queue. So this sees the fiber, or the push
+        // sees this worker and wakes it.
+        if self.has_a_fiber_for(me) {
+            shared.sleeping.retain(|&s| s != me);
+            self.locals[me].sleeps.store(false, Ordering::SeqCst);
+            self.idle.store(shared.sleeping.len(), Ordering::SeqCst);
+            return;
+        }
+        while self.locals[me].sleeps.load(Ordering::SeqCst) {
+            shared = self.locals[me].wake.wait(shared).unwrap();
+        }
+        self.poller_called.store(false, Ordering::SeqCst);
+    }
+
+    /// The next fiber on the thread of a seed, at random.
+    fn pop_with_seed(&self) -> FiberRef {
+        let random = self.random.as_ref().unwrap();
+        let mut shared = self.shared.lock().unwrap();
+        loop {
+            if !shared.ready.is_empty() {
+                let next = (Scheduler::next_random(random) % shared.ready.len() as u64) as usize;
+                let fiber = shared.ready.remove(next).unwrap();
+                self.shared_len.store(shared.ready.len(), Ordering::SeqCst);
+                drop(shared);
+                return self.took(fiber, NO_QUEUE);
             }
             self.idle.fetch_add(1, Ordering::SeqCst);
-            ready = self.has_ready.wait(ready).unwrap();
+            shared = self.has_ready.wait(shared).unwrap();
             self.idle.fetch_sub(1, Ordering::SeqCst);
         }
     }
 
-    /// The loop of a worker thread.
-    fn work(&'static self) {
+    /// Polls the sockets of `p` without the lock of the shared queue, and wakes the tasks whose
+    /// socket is ready. For worker `waiter`, which found no fiber, the poll waits until a socket
+    /// is ready or a push interrupts it.
+    fn poll(&self, shared: MutexGuard<'_, Shared>, p: &'static Poller, waiter: Option<usize>) {
+        p.set_polling(true);
+        self.poller_called.store(false, Ordering::SeqCst);
+        drop(shared);
+        // A push to the queue of a worker reads `polling` after its fiber is on the queue. So
+        // this sees the fiber, or the push interrupts the poll.
+        let block = waiter.is_some_and(|me| !self.has_a_fiber_for(me));
+        let woken = p.poll_once(if block { -1 } else { 0 });
+        p.set_polling(false);
+        TAKES_ONE.with(|t| t.set(block));
+        io::wake_words(woken);
+        TAKES_ONE.with(|t| t.set(false));
+    }
+
+    /// Tasks wait for sockets, and no worker polls them. Wakes a worker that sleeps, which polls.
+    fn call_a_poller(&self) {
+        let unpolled = self
+            .poller_if_made()
+            .is_some_and(|p| p.has_entries() && !p.is_polling());
+        if unpolled
+            && self.idle.load(Ordering::SeqCst) > 0
+            && !self.poller_called.swap(true, Ordering::SeqCst)
+        {
+            let mut shared = self.shared.lock().unwrap();
+            match shared.sleeping.last().copied() {
+                Some(w) => self.wake_worker(&mut shared, w),
+                None => self.poller_called.store(false, Ordering::SeqCst),
+            }
+        }
+    }
+
+    /// The poller of the sockets that the tasks wait for. A scheduler with a seed has no
+    /// workers to poll, so it has none.
+    pub(crate) fn poller(&self) -> Option<&'static Poller> {
+        if self.random.is_some() {
+            return None;
+        }
+        Some(self.poller.get_or_init(|| Poller::new(false)))
+    }
+
+    /// The poller, if a task waited for a socket before.
+    pub(crate) fn poller_if_made(&self) -> Option<&'static Poller> {
+        self.poller.get().copied()
+    }
+
+    /// The loop of worker thread `index`.
+    fn work(&'static self, index: usize) {
         let mut worker = Worker {
             sp: std::ptr::null_mut(),
             running: std::ptr::null_mut(),
             why: Why::Ended,
             tsan: tsan::current_fiber(),
+            sched: self,
+            index,
         };
         // The fibers write the worker through this pointer too.
         let worker: *mut Worker = &raw mut worker;
         WORKER.with(|w| w.set(worker));
         loop {
-            let fiber = self.pop();
+            let fiber = self.pop(index);
             unsafe { self.run(worker, fiber) };
         }
     }
@@ -288,10 +775,20 @@ impl Scheduler {
     /// Runs `fiber` on this thread until it parks or ends.
     unsafe fn run(&'static self, worker: *mut Worker, FiberRef(fiber): FiberRef) {
         (*fiber).state.store(RUNNING, Ordering::SeqCst);
+        if (*worker).index != NO_QUEUE {
+            (*fiber).home.store((*worker).index + 1, Ordering::SeqCst);
+        }
+        let local = self.locals.get((*worker).index);
         (*fiber).locals.swap_with_thread();
         (*worker).running = fiber;
+        if let Some(l) = local {
+            l.busy.store(true, Ordering::SeqCst);
+        }
         tsan::switch_to_fiber((*fiber).tsan);
         stack::switch(&raw mut (*worker).sp, (*fiber).sp);
+        if let Some(l) = local {
+            l.busy.store(false, Ordering::SeqCst);
+        }
         (*fiber).locals.swap_with_thread();
         match (*worker).why {
             Why::Parked => {
@@ -303,7 +800,7 @@ impl Scheduler {
                 );
                 // A wake came before the switch, and it left the fiber to this worker.
                 if parked.is_err() {
-                    self.push(FiberRef(fiber));
+                    self.push_here(FiberRef(fiber), (*worker).index);
                 }
             }
             Why::Ended => {
@@ -316,11 +813,11 @@ impl Scheduler {
                 crate::ffi::wait::vx_wake_all(done);
             }
         }
-        self.running.fetch_sub(1, Ordering::SeqCst);
+        self.counts.fetch_sub(ONE_RUNNING, Ordering::SeqCst);
     }
 
     pub(crate) fn has_ready(&self) -> bool {
-        !self.ready.lock().unwrap().is_empty()
+        self.queued() > 0
     }
 
     /// Runs one ready task on this thread, which is not a worker, until the task parks or ends.
@@ -329,12 +826,14 @@ impl Scheduler {
     pub(crate) fn run_one_here(&'static self) {
         assert!(self.random.is_some() && current_fiber().is_null());
         // Only this thread takes tasks off the queue, so it still has one.
-        let fiber = self.pop();
+        let fiber = self.pop_with_seed();
         let mut worker = Worker {
             sp: std::ptr::null_mut(),
             running: std::ptr::null_mut(),
             why: Why::Ended,
             tsan: tsan::current_fiber(),
+            sched: self,
+            index: NO_QUEUE,
         };
         let worker: *mut Worker = &raw mut worker;
         WORKER.with(|w| w.set(worker));
@@ -346,10 +845,16 @@ impl Scheduler {
     /// bucket, parked or blocked on its thread, and only a thread that is not a worker can wake
     /// it. With no fibers, it is true.
     pub(crate) fn all_parked(&self) -> bool {
-        // `pop` counts a fiber as running under this lock, so no fiber is between the two.
-        let ready = self.ready.lock().unwrap();
-        ready.is_empty()
-            && self.running.load(Ordering::SeqCst) == self.blocked.load(Ordering::SeqCst)
+        // One number holds both counts, so no fiber is between the two.
+        let counts = self.counts.load(Ordering::SeqCst);
+        counts & (ONE_RUNNING - 1) == 0
+            && counts / ONE_RUNNING == self.blocked.load(Ordering::SeqCst) as u64
+    }
+
+    /// The count of workers that sleep.
+    #[cfg(test)]
+    pub(crate) fn sleepers(&self) -> usize {
+        self.idle.load(Ordering::SeqCst)
     }
 
     /// Whether a seed chooses the order of the tasks. Then the tasks run on a thread that is
@@ -400,6 +905,7 @@ impl Scheduler {
             env,
             state: AtomicU8::new(RUNNING),
             queued: AtomicBool::new(false),
+            home: AtomicUsize::new(0),
             locals: TaskLocals {
                 mark,
                 put_aside: crate::ffi::tasks::deadlines_for_a_task(),
@@ -445,56 +951,83 @@ fn count_setting(name: &str, default: usize) -> usize {
 /// The most workers that the monitor starts when no VX_TASK_MAX_WORKERS is set.
 const MAX_WORKERS: usize = 256;
 
-/// The scheduler of the program, when VX_TASK_RUNTIME=shared. It starts with VX_TASK_WORKERS
-/// worker threads, or one for each CPU. The monitor adds workers up to VX_TASK_MAX_WORKERS.
+/// The scheduler of the program, or `None` for the runtime with a thread for each task. The first
+/// call of this function or of `vx_use_shared_runtime` chooses it.
+static SCHED: OnceLock<Option<&'static Scheduler>> = OnceLock::new();
+
+/// The scheduler of the program, when VX_TASK_RUNTIME=shared or when the program asked for it
+/// with `vx_use_shared_runtime`. The monitor adds workers up to VX_TASK_MAX_WORKERS.
 ///
 /// With VX_TASK_SEED, the tasks run on the first thread that starts a `tasks` block, in an order
 /// that the seed gives. The deadlock watcher can make the scheduler first, so this is not the
 /// thread that makes it.
 pub(crate) fn program_scheduler() -> Option<&'static Scheduler> {
-    static SCHED: OnceLock<Option<&'static Scheduler>> = OnceLock::new();
-    *SCHED.get_or_init(|| {
-        let shared = match std::env::var("VX_TASK_RUNTIME") {
-            Ok(v) if v == "shared" => true,
-            Ok(v) if v == "threads" => false,
-            Ok(v) => {
-                eprintln!("vx: VX_TASK_RUNTIME must be shared or threads, not '{v}'");
-                std::process::abort();
-            }
-            Err(_) => false,
-        };
-        if let Ok(seed) = std::env::var("VX_TASK_SEED") {
-            let Ok(seed) = seed.parse::<u64>() else {
-                eprintln!("vx: VX_TASK_SEED must be a number, not '{seed}'");
-                std::process::abort();
-            };
-            if std::env::var("VX_TASK_RUNTIME").is_ok() && !shared {
-                eprintln!("vx: VX_TASK_SEED needs VX_TASK_RUNTIME=shared, or no VX_TASK_RUNTIME");
-                std::process::abort();
-            }
-            for other in ["VX_TASK_WORKERS", "VX_TASK_MAX_WORKERS"] {
-                if std::env::var(other).is_ok() {
-                    eprintln!(
-                        "vx: VX_TASK_SEED runs the tasks on one thread, so {other} must not be set"
-                    );
-                    std::process::abort();
-                }
-            }
-            return Some(Scheduler::start_with_seed(seed));
+    *SCHED.get_or_init(|| choose_scheduler(None))
+}
+
+/// The program asks for the shared runtime with `workers` worker threads. Returns 0 when this
+/// call chose the runtime, 1 when the runtime was chosen before, and 2 when `workers` is less
+/// than 1. The environment variables still win over the request.
+#[no_mangle]
+pub extern "C" fn vx_use_shared_runtime(workers: i64) -> i32 {
+    if workers < 1 {
+        return 2;
+    }
+    let mut chosen_here = false;
+    SCHED.get_or_init(|| {
+        chosen_here = true;
+        choose_scheduler(Some(workers as usize))
+    });
+    if chosen_here {
+        0
+    } else {
+        1
+    }
+}
+
+/// The scheduler that the environment variables choose. Without VX_TASK_RUNTIME, `program` is
+/// the number of workers of the shared runtime that the program asked for, if it asked.
+fn choose_scheduler(program: Option<usize>) -> Option<&'static Scheduler> {
+    let shared = match std::env::var("VX_TASK_RUNTIME") {
+        Ok(v) if v == "shared" => true,
+        Ok(v) if v == "threads" => false,
+        Ok(v) => {
+            eprintln!("vx: VX_TASK_RUNTIME must be shared or threads, not '{v}'");
+            std::process::abort();
         }
-        shared.then(|| {
-            let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
-            let workers = count_setting("VX_TASK_WORKERS", cpus);
-            let max_workers = count_setting("VX_TASK_MAX_WORKERS", MAX_WORKERS.max(workers));
-            if max_workers < workers {
+        Err(_) => program.is_some(),
+    };
+    if let Ok(seed) = std::env::var("VX_TASK_SEED") {
+        let Ok(seed) = seed.parse::<u64>() else {
+            eprintln!("vx: VX_TASK_SEED must be a number, not '{seed}'");
+            std::process::abort();
+        };
+        if std::env::var("VX_TASK_RUNTIME").is_ok() && !shared {
+            eprintln!("vx: VX_TASK_SEED needs VX_TASK_RUNTIME=shared, or no VX_TASK_RUNTIME");
+            std::process::abort();
+        }
+        for other in ["VX_TASK_WORKERS", "VX_TASK_MAX_WORKERS"] {
+            if std::env::var(other).is_ok() {
                 eprintln!(
-                    "vx: VX_TASK_MAX_WORKERS ({max_workers}) is less than VX_TASK_WORKERS \
-                     ({workers})"
+                    "vx: VX_TASK_SEED runs the tasks on one thread, so {other} must not be set"
                 );
                 std::process::abort();
             }
-            Scheduler::start(workers, max_workers)
-        })
+        }
+        return Some(Scheduler::start_with_seed(seed));
+    }
+    shared.then(|| {
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let workers = count_setting("VX_TASK_WORKERS", program.unwrap_or(cpus));
+        let max_workers = count_setting("VX_TASK_MAX_WORKERS", MAX_WORKERS.max(workers));
+        if max_workers < workers {
+            eprintln!(
+                "vx: VX_TASK_MAX_WORKERS ({max_workers}) is less than VX_TASK_WORKERS \
+                 ({workers})"
+            );
+            std::process::abort();
+        }
+        Scheduler::start(workers, max_workers)
     })
 }
 
@@ -961,8 +1494,7 @@ mod tests {
             r.passes.fetch_add(1, Ordering::SeqCst);
             if mine == 0 && pass == 100 {
                 let sched = unsafe { (*current_fiber()).sched };
-                r.late_ready
-                    .store(sched.switches.load(Ordering::SeqCst), Ordering::SeqCst);
+                r.late_ready.store(sched.switches(), Ordering::SeqCst);
                 let env = r as *const Rally as *mut u8;
                 *r.late.lock().unwrap() = Some(sched.spawn(start_late, env, None));
             }
@@ -986,8 +1518,7 @@ mod tests {
     extern "C" fn start_late(env: *mut u8) {
         let r = unsafe { &*(env as *const Rally) };
         let sched = unsafe { (*current_fiber()).sched };
-        r.late_start
-            .store(sched.switches.load(Ordering::SeqCst), Ordering::SeqCst);
+        r.late_start.store(sched.switches(), Ordering::SeqCst);
         r.stop.store(1, Ordering::SeqCst);
     }
 
@@ -1029,9 +1560,170 @@ mod tests {
         );
     }
 
+    /// The turn of the test thread in `TwoTasks::turn`.
+    const TEST_TURN: i64 = 2;
+    const TURNS: usize = 100;
+
+    /// Two tasks that wait for the test thread in turn. Each records its worker at its start and
+    /// at each turn.
+    struct TwoTasks {
+        /// The task whose turn it is, 0 or 1, or `TEST_TURN`.
+        turn: AtomicI64,
+        workers: [Mutex<Vec<usize>>; 2],
+        started: AtomicI64,
+        /// Task 0 holds its worker until task 1 starts, so the tasks start on two workers.
+        hold: AtomicI64,
+    }
+
+    fn take_turns(t: &TwoTasks, me: usize) {
+        let sched = unsafe { (*current_fiber()).sched };
+        t.workers[me]
+            .lock()
+            .unwrap()
+            .push(sched.worker_here().unwrap());
+        if me == 0 {
+            open(&t.started);
+            while t.hold.load(Ordering::SeqCst) == 0 {
+                std::hint::spin_loop();
+            }
+        } else {
+            open(&t.hold);
+        }
+        for _ in 0..TURNS {
+            loop {
+                let turn = t.turn.load(Ordering::SeqCst);
+                if turn == me as i64 {
+                    break;
+                }
+                unsafe { vx_wait_while(t.turn.as_ptr(), turn) };
+            }
+            t.workers[me]
+                .lock()
+                .unwrap()
+                .push(sched.worker_here().unwrap());
+            t.turn.store(TEST_TURN, Ordering::SeqCst);
+            unsafe { vx_wake_all(t.turn.as_ptr()) };
+        }
+    }
+
+    extern "C" fn take_turns_first(env: *mut u8) {
+        take_turns(unsafe { &**(env as *const *const TwoTasks) }, 0);
+    }
+
+    extern "C" fn take_turns_second(env: *mut u8) {
+        take_turns(unsafe { &**(env as *const *const TwoTasks) }, 1);
+    }
+
+    /// Runs two tasks that the test thread wakes in turn, and gives how many times a task ran on
+    /// another worker than the time before. With `both_sleep`, the test waits until both workers
+    /// sleep before each wake.
+    fn moves_of_two_tasks(test: &'static str, both_sleep: bool) -> usize {
+        let _watchdog = Watchdog::new(test);
+        let sched = Scheduler::start(2, 2);
+        let t = TwoTasks {
+            turn: AtomicI64::new(TEST_TURN),
+            workers: [Mutex::new(Vec::new()), Mutex::new(Vec::new())],
+            started: AtomicI64::new(0),
+            hold: AtomicI64::new(0),
+        };
+        let group = tasks_begin(Some(sched));
+        unsafe {
+            vx_task_start(group, take_turns_first, env_with(&t as *const TwoTasks));
+            wait_for(&t.started);
+            vx_task_start(group, take_turns_second, env_with(&t as *const TwoTasks));
+            for _ in 0..TURNS {
+                for me in 0..2 {
+                    if both_sleep {
+                        let asleep = eventually(|| sched.idle.load(Ordering::SeqCst) == 2);
+                        assert!(asleep, "a worker with no task did not sleep");
+                    }
+                    t.turn.store(me, Ordering::SeqCst);
+                    vx_wake_all(t.turn.as_ptr());
+                    while t.turn.load(Ordering::SeqCst) == me {
+                        vx_wait_while(t.turn.as_ptr(), me);
+                    }
+                }
+            }
+            vx_tasks_end(group);
+        }
+        let workers = t.workers.map(|w| w.into_inner().unwrap());
+        assert_ne!(
+            workers[0][0], workers[1][0],
+            "the two tasks started on one worker"
+        );
+        workers
+            .iter()
+            .map(|w| w.windows(2).filter(|pair| pair[0] != pair[1]).count())
+            .sum()
+    }
+
+    /// The test thread wakes two tasks in turn, each time after both workers sleep. A wake puts
+    /// the task on the queue of the worker that ran it last, and wakes that worker. The worker
+    /// that slept last ran the other task. So a shared queue, or a wake of the worker that slept
+    /// last, would move the task at each turn.
+    #[test]
+    fn a_woken_task_runs_on_the_worker_that_ran_it_last() {
+        let test = "a_woken_task_runs_on_the_worker_that_ran_it_last";
+        let moves = moves_of_two_tasks(test, true);
+        assert!(
+            moves <= 10,
+            "the tasks moved to another worker {moves} times in {} turns",
+            2 * TURNS
+        );
+    }
+
+    /// The test thread wakes two tasks in turn, with no wait. The worker of the other task can
+    /// still be awake, and its queue is empty. It does not take the woken task, because the
+    /// worker that ran that task last runs no task, and takes it next. The monitor can move a task
+    /// when a wake takes longer than a tick, so the test allows a few moves.
+    #[test]
+    fn a_worker_that_is_awake_leaves_a_woken_task_to_its_last_worker() {
+        let test = "a_worker_that_is_awake_leaves_a_woken_task_to_its_last_worker";
+        let moves = moves_of_two_tasks(test, false);
+        assert!(
+            moves <= 10,
+            "the tasks moved to another worker {moves} times in {} turns",
+            2 * TURNS
+        );
+    }
+
+    extern "C" fn never_runs(_env: *mut u8) {
+        unreachable!("a scheduler with no worker threads ran a task");
+    }
+
+    /// A worker that runs a task and does not switch for a tick runs that task all that time. So
+    /// the monitor moves the other tasks of its queue to the shared queue, where other workers
+    /// find them. This scheduler has no worker threads, so its worker 0 never switches. The test
+    /// marks worker 0 as busy.
+    #[test]
+    fn the_monitor_moves_the_tasks_of_a_worker_that_does_not_switch() {
+        let sched = Scheduler::without_workers(2, None);
+        sched.workers.store(2, Ordering::SeqCst);
+        // A thread that is not a worker puts a new task on the shared queue.
+        let fiber = Box::leak(sched.spawn(never_runs, std::ptr::null_mut(), None));
+        let queued = sched
+            .take_shared()
+            .expect("the task is not on the shared queue");
+        assert!(std::ptr::eq(queued.0, fiber));
+        sched.locals[0].push(queued);
+        sched.locals[0].busy.store(true, Ordering::SeqCst);
+        std::thread::spawn(move || sched.monitor());
+        let moved = eventually(|| {
+            sched.locals[0].len.load(Ordering::SeqCst) == 0
+                && sched.shared_len.load(Ordering::SeqCst) == 1
+        });
+        assert!(
+            moved,
+            "the task stayed on the queue of a worker that did not switch"
+        );
+    }
+
     // Under qemu-aarch64, QEMU itself sometimes aborts in this test, with an assert in its
     // plugin code. `cargo test -- --ignored` still runs it.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     #[test]
     #[cfg_attr(
         target_arch = "aarch64",

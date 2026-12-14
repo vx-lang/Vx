@@ -1,0 +1,58 @@
+//===- a_closure_borrows_the_tensors_that_it_uses.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A closure borrows a tensor that its body reads or changes: `&` for a read, and `&mut` for a
+// change. The function frees the tensor at the end of its own scope, and can use it again after
+// the closure's last use. A closure used to take the tensor, and then nothing freed it.
+//
+// RUN: env VX_PRINT_DROPS=1 vxc %s --action emit-mlir -o /dev/null 2>&1 | FileCheck %s --check-prefix=DROPS
+// RUN: vxc %s --run 2>&1 | FileCheck %s
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s
+// DROPS: drop in read: t, after the statement
+// DROPS: drop in argument: t, after the statement
+// DROPS: drop in change: t, after the statement
+// CHECK: read 8 8 then 4
+// CHECK-NEXT: argument 40
+// CHECK-NEXT: changed 9 then 7
+
+fn apply(g : || -> i32) -> i32 {
+  return g();
+}
+
+fn read() -> void {
+  let t = Tensor<i32, [2048]>::fill(4);
+  let f = || t[0] + t[2047];
+  let a = f();
+  let b = f();
+  println!("read {} {} then {}", a, b, t[1]);
+}
+
+fn argument() -> void {
+  let t = Tensor<i32, [4]>::fill(4);
+  println!("argument {}", apply(|| t[2] * 10));
+}
+
+fn change() -> void {
+  let mut t = Tensor<i32, [4]>::fill(1);
+  let set = || {
+    t[1] = 9;
+  };
+  set();
+  let first = t[1];
+  let replace = || {
+    t = Tensor<i32, [4]>::fill(7);
+  };
+  replace();
+  println!("changed {} then {}", first, t[1]);
+}
+
+fn main() -> i32 {
+  read();
+  argument();
+  change();
+  return 0;
+}
