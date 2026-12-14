@@ -560,6 +560,42 @@ keep the shape: `t as f32` on a `Tensor<i32, [4]>` is a `Tensor<f32, [4]>`. The 
 element type, not the vector or tensor type. A cast of each element to `usize` is refused (E3011),
 because nothing checks yet that each value fits. Cast to `u64` or `i64` instead.
 
+### A function on each element: `map`
+
+`t.map(f)` on a tensor and `v.map(f)` on a vector call `f` once for each element. The result has
+the shape of `t` or `v`, and its element type is the type that `f` returns. `f` is a closure, or
+the name of a function with one parameter of the element type:
+
+<!-- vx-doctest: run -->
+
+```rust
+import core::num;
+
+fn twice(x : f32) -> f32 {
+  return x * 2.0;
+}
+
+fn main() -> i32 {
+  let t : Tensor<f32, [3]> = [1.0, 4.0, 9.0];
+  let roots = t.map(|x| x.sqrt());
+  let large = t.map(|x| x > 2.0);
+  let v : <4 x f32> = splat(8.0f32);
+  let w = v.map(twice);
+  println!("{} {} {}", roots[2], large[0], w[3]);
+  return 0;
+}
+```
+
+It prints:
+
+```text
+3 false 16
+```
+
+A closure parameter with no written type takes the element type. `f` returns a number or a
+`bool`. The checker refuses a local variable that holds a function: write the name of the
+function, or a closure.
+
 ### Arrays and Tensors
 
 - **Arrays**: A fixed-size array is a tensor of rank 1. Vx has no `[T; N]` type: write `Tensor<T, [N]>`. An array literal such as `[1, 2, 3]` is a `Tensor<i32, [3]>`.
