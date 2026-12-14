@@ -1,0 +1,27 @@
+// A function returns a struct that holds two references, each to its own argument. The program
+// then changes the first argument while it uses the second reference.
+//
+// RUST: accepts
+// VX: E4009
+// DIFFERS: Vx is stricter on purpose. A struct value holds one set of borrows, so `y` keeps `a`
+//   borrowed too. The book chapter "Borrow checking in Vx" lists this case.
+struct Pair {
+  x : &i64,
+  y : &i64,
+}
+
+fn pick(a : &i64, b : &i64) -> Pair {
+  return Pair {
+    x : a, y : b
+  };
+}
+
+fn main() -> i32 {
+  let mut a = 1i64;
+  let b = 2i64;
+  let p = pick(&a, &b);
+  let y = p.y;
+  a = 5i64;
+  println!("{} {}", *y, a);
+  return 0;
+}

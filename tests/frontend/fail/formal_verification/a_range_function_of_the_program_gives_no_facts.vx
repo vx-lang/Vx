@@ -1,0 +1,44 @@
+//===- a_range_function_of_the_program_gives_no_facts.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The prover reads `range(a, b).all(..)` only for the `range` of `core::iter`. This program
+// declares its own `range`, whose `all` is always true. So the `requires` of `_first` says nothing
+// about `a`, and the `ensures` cannot be proved.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: Warning at {{.*}}.vx:39:3: the prover ignores a condition here: it cannot reason about `.all(..)`
+// CHECK: Error[E8001] {{.*}} Function '_first' cannot prove postcondition
+
+import core::iter;
+import core::ops;
+
+struct Span {
+  at : i64,
+  end : i64,
+}
+
+impl Span {
+  fn all(self : Span, _f : Closure1<i64, bool>) -> bool {
+    return true;
+  }
+}
+
+fn range(at : i64, end : i64) -> Span {
+  return Span {
+    at : at, end : end
+  };
+}
+
+fn _first(a : &Tensor<i64, [4]>) -> i64
+requires range(0, 4).all(| i : i64 | a[i as usize] < 10)
+ensures return < 10 {
+  return a[0];
+}
+
+fn main() -> i32 {
+  return 0;
+}

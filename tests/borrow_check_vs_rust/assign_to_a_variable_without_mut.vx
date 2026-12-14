@@ -1,0 +1,11 @@
+// The program assigns a second value to a variable that has no `mut`.
+//
+// RUST: E0384
+// VX: E4010
+fn main() -> i32 {
+  let x = 1i64;
+  println!("{}", x);
+  x = 2i64;
+  println!("{}", x);
+  return 0;
+}

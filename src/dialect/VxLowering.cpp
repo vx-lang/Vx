@@ -7781,8 +7781,10 @@ static BufferOrigin originOf(Value v, llvm::SmallPtrSetImpl<void *> &seen,
     return BufferOrigin::Borrowed;
   }
   Operation *def = v.getDefiningOp();
-  // In a task, a heap buffer of the function that started it.
-  if (def && def->hasAttr("vx.task_takes"))
+  // In a task, a heap buffer of the function that started it. In the call of
+  // a closure, a tensor that the closure holds and its body moves.
+  if (def &&
+      (def->hasAttr("vx.task_takes") || def->hasAttr("vx.closure_takes")))
     return BufferOrigin::Heap;
   // A spawn region's value: a buffer made outside the region and handed out.
   if (auto spawn = dyn_cast_or_null<vx::SpawnOp>(def)) {

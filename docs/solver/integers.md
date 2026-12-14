@@ -340,4 +340,4 @@ the median needed 27 steps, and the most 9834. So the limit is twice that.
 ## Not yet
 
 - **Bounds through rows.** A check during the search finds a value of an atom from the bounds of
-  its own sum only. #4392 tracks bounds that follow through the rows of the simplex.
+  its own sum only. #4724 tracks bounds that follow through the rows of the simplex.

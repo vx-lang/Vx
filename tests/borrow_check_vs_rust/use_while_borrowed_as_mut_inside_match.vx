@@ -1,0 +1,24 @@
+// Inside an arm of a `match`, the program reads `x` while a `&mut` borrow of `x` is still in use.
+//
+// RUST: E0503
+// VX: E4002
+fn f(k : i64) -> i64 {
+  let mut x = 1i64;
+  let mut y = 0i64;
+  match k {
+    1 => {
+      let a = &mut x;
+      y = x + 1i64;
+      *a = 4i64;
+    }
+    _ => {
+      y = 1i64;
+    }
+  }
+  return x + y;
+}
+
+fn main() -> i32 {
+  println!("{}", f(1i64));
+  return 0;
+}

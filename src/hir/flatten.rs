@@ -1033,12 +1033,12 @@ impl<'r> Lowerer<'r> {
     /// (+ initializing `Store`) in memory mode.
     /// Emit a `Print` for a value: `type_idx` carries the value's type (scalar or tensor) so codegen
     /// routes to the right `vx_print_*` / `printMemref*` runtime helper.
-    /// A scalar returned from a function whose return type is a dims-less tensor wraps into a
-    /// rank-0 buffer -- the return-position analogue of the let-binding materialization (Vx#396).
+    /// A number where a rank-0 tensor of its type is wanted, `want`, goes into a new one-element
+    /// buffer, as in a `let`. A function returns it, or a call gives it to the function it calls.
     /// Any other value passes through.
-    fn wrap_scalar_in_rank0_ret(&mut self, v: Val) -> Lowered<Val> {
+    fn wrap_scalar_in_rank0(&mut self, v: Val, want: Option<&LoweredTy>) -> Lowered<Val> {
         let wrap = matches!(
-            (self.ret_ty.as_ref(), &v.ty),
+            (want, &v.ty),
             (Some(LoweredTy::Tensor { elem, shape }), LoweredTy::Scalar(se))
                 if shape.is_empty() && elem == se
         );
@@ -1947,7 +1947,11 @@ impl<'r> Lowerer<'r> {
             // nested-aggregate field (`VecMap`'s `f : Closure1`) the whole `!llvm.struct` value (#242).
             Expr::MemberAccess(m) => {
                 let (base_reg, gid) = self.lower_agg_base(&m.base)?;
-                self.load_field(base_reg, &gid, m.member.as_ref())
+                let v = self.load_field(base_reg, &gid, m.member.as_ref())?;
+                if self.closure_moves_field(&m.base, &gid, m.member.as_ref()) {
+                    self.code[v.reg.0 as usize].imm |= crate::bytecode::FIELD_TAKEN_FLAG;
+                }
+                Ok(v)
             }
             // Indexing `base[index]`. A *tensor* base rank-reduces along its outermost dimension (a
             // remaining shape yields a row/sub-view tensor, an empty one the scalar element; chained
@@ -5656,6 +5660,21 @@ impl<'r> Lowerer<'r> {
         self.lower_ty_synth(&ty)
     }
 
+    /// Whether `base.member` is a tensor that a closure's body moves. The closure holds such a
+    /// tensor itself, not a reference to it, and the call of the closure takes it.
+    fn closure_moves_field(&mut self, base: &Expr, gid: &TypeId, member: &str) -> bool {
+        let closure = matches!(
+            self.infer_ast_type(base).as_ref().map(deref_to_pointee),
+            Some(Type::Struct(name, _)) if name.as_ref().starts_with("Closure_")
+        );
+        closure
+            && self.registry.structs.get(gid).is_some_and(|decl| {
+                decl.fields
+                    .iter()
+                    .any(|(n, ty)| n.as_ref() == member && matches!(ty, Type::Tensor(..)))
+            })
+    }
+
     /// The layout GID behind an aggregate base's type, synthesizing a generic struct instance's
     /// (`self : &Pair<i32>`, whose base layout is a stub) the way `lower_ty_synth` does.
     fn agg_gid_synth(&mut self, ty: &Type) -> Option<TypeId> {
@@ -7685,6 +7704,15 @@ impl<'r> Lowerer<'r> {
             } else {
                 v
             };
+            // A tensor taken by value belongs to the function it is given to, so a number for one
+            // goes into a new buffer, which that function frees.
+            let v = match sig.params.get(n) {
+                Some(param @ Type::Tensor(..)) => {
+                    let want = lowered_ty(param, self.registry);
+                    self.wrap_scalar_in_rank0(v, want.as_ref())?
+                }
+                _ => v,
+            };
             let v = self.forget_extents_for_param(v, sig.params.get(n))?;
             if matches!(sig.params.get(n), Some(Type::Tensor(..))) {
                 self.moved_args.insert(v.reg.0);
@@ -8673,7 +8701,8 @@ impl<'r> Lowerer<'r> {
                 if self.block_terminated() {
                     return Ok(());
                 }
-                let v = self.wrap_scalar_in_rank0_ret(v)?;
+                let ret_ty = self.ret_ty.clone();
+                let v = self.wrap_scalar_in_rank0(v, ret_ty.as_ref())?;
                 let v = self.forget_extents_for_return(v)?;
                 self.run_value_drops()?;
                 self.drop_temps_here(Some(v.reg));

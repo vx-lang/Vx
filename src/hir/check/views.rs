@@ -95,6 +95,7 @@ impl<'a> TypeChecker<'a> {
         }
         match expr {
             Expr::Identifier(id) => self.borrow.views.get(id.name.as_ref()).cloned(),
+            Expr::MemberAccess(m) if self.closure_moves_field(m) => None,
             Expr::IndexAccess(_) | Expr::MemberAccess(_) => {
                 let (root, path) = Self::extract_base_and_path(expr)?;
                 Some(self.view_into(root, path))
@@ -123,6 +124,21 @@ impl<'a> TypeChecker<'a> {
             ),
             _ => None,
         }
+    }
+
+    /// `_env.t` in the call of a closure, where the closure holds the tensor `t` itself and not a
+    /// reference to it: its body moves `t`. The call takes `t`, so the variable that the call
+    /// reads it into owns it.
+    pub(crate) fn closure_moves_field(&self, m: &crate::syntax::MemberAccessExpr) -> bool {
+        let Some(Type::Struct(name, _)) = &m.struct_ty else {
+            return false;
+        };
+        matches!(&*m.base, Expr::Identifier(id) if id.name.as_ref() == "_env")
+            && name.as_ref().starts_with("Closure_")
+            && matches!(
+                self.struct_field_type(name, &[], &m.member),
+                Some(Type::Tensor(..))
+            )
     }
 
     /// The views a block's value can be: its last expression, looked into when it is itself
@@ -473,7 +489,13 @@ impl<'a> TypeChecker<'a> {
             Type::Borrow { inner, .. } | Type::Ref(inner, _) => inner.as_ref(),
             t => t,
         };
-        if self.speculating || !matches!(tensor, Type::Tensor(..)) || !self.repeats(expr) {
+        // A `&mut` borrow of a broadcast already got E4019.
+        let mut_borrow = matches!(expr, Expr::Borrow(b) if b.is_mut);
+        if self.speculating
+            || mut_borrow
+            || !matches!(tensor, Type::Tensor(..))
+            || !self.repeats(expr)
+        {
             return;
         }
         self.errors.error_with_code(
@@ -484,6 +506,28 @@ impl<'a> TypeChecker<'a> {
                  copy them. Pass a copy, made with `.clone()`"
             ),
             Some(crate::diagnostic::SourceSpan::from_ast_span(&expr.span())),
+        );
+    }
+
+    /// E4019 when `place`, which `what` changes, is a broadcast or a view made from one. An
+    /// element of a broadcast shows at many indexes, so a write would change all of them.
+    pub(crate) fn check_broadcast_not_written(
+        &mut self,
+        place: &Expr,
+        what: &str,
+        span: &crate::syntax::Span,
+    ) {
+        if self.speculating || !self.repeats(place) {
+            return;
+        }
+        self.errors.error_with_code(
+            crate::diagnostic::DiagnosticCode::E4019,
+            format!(
+                "{what} a broadcast, or a view made from one. A broadcast is read-only, because \
+                 each element of its tensor shows at many indexes. Write to the tensor itself, or \
+                 to a copy made with `.clone()`"
+            ),
+            Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
         );
     }
 

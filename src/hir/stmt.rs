@@ -2550,6 +2550,8 @@ impl<'a> TypeChecker<'a> {
         value: &Expr,
         ty: &Type,
     ) {
+        // `h.join()` gives the value of the task, which the handle `h` holds.
+        let value = crate::syntax::task_join_handle(value).unwrap_or(value);
         if let Expr::Identifier(from) = value {
             if !self.speculating
                 && (self.type_can_hold_reference(ty) || matches!(ty, Type::Pointer(..)))
@@ -2746,6 +2748,10 @@ impl<'a> TypeChecker<'a> {
         self.record_change(lhs);
         if let Some(root) = self.read_only_root(lhs) {
             self.report_read_only(&root, "it cannot be assigned", &lhs.span());
+        }
+        // `wide = t` gives the variable a new value and writes nothing through the view.
+        if !matches!(lhs, Expr::Identifier(_)) {
+            self.check_broadcast_not_written(lhs, "this writes to", &lhs.span());
         }
         // `*v.at_mut(i) = x`, or `v[i] = x` through `IndexMut`, writes through a reference
         // the call returns and nothing keeps, so the borrow it makes ends with the statement.
@@ -3580,6 +3586,8 @@ impl<'a> TypeChecker<'a> {
             at,
         } = assert;
         *at = Some(format!("{}:{}", self.file_name(), span.line));
+        // The check makes a closure the struct of its captures, which the prover cannot read.
+        let written = (**expr).clone();
         let ty = self.check_expr_type_flag(expr, consume);
         if ty != Type::Scalar(ElementType::Bool) {
             self.errors
@@ -3633,7 +3641,16 @@ impl<'a> TypeChecker<'a> {
         } else {
             // It's a standard dynamic assert, add it to our mathematical constraints
             // so we can prove future Verified<T> return conditions!
-            self.consteval.add_fact(*expr.clone());
+            // `range(a, b).all(f)` gives its facts from the condition as the program wrote it. A
+            // variable in scope hides a module `const` of its name in `a` and `b`.
+            let hides = |name: &crate::symbol::Symbol| self.lookup(name.as_ref()).is_some();
+            let expanded = self.expand_range_quantifiers(&written, &hides);
+            let fact = if expanded != written {
+                expanded
+            } else {
+                *expr.clone()
+            };
+            self.consteval.add_fact(fact);
         }
     }
 
@@ -3863,13 +3880,18 @@ impl<'a> TypeChecker<'a> {
 
     /// `contract`, a `requires` or an `ensures` of a function with the parameters `params`, with
     /// the value of each module `const` that it names. A parameter or an extent name with the
-    /// name of a `const` hides the `const`.
+    /// name of a `const` hides the `const`. Each `range(a, b).all(f)` with constant ends is
+    /// written out for each number first, while the contract is as the program wrote it.
     pub(crate) fn with_const_values(
         &self,
         contract: &Expr,
         params: &[(crate::symbol::Symbol, Type)],
     ) -> Expr {
         let extents = crate::syntax::types::extent_names(params);
+        let hides = |name: &crate::symbol::Symbol| {
+            params.iter().any(|(p, _)| p == name) || extents.iter().any(|(n, _, _)| n == name)
+        };
+        let contract = &self.expand_range_quantifiers(contract, &hides);
         let mut values = HashMap::new();
         crate::syntax::visit_expr(contract, &mut |e| {
             let Expr::Identifier(id) = e else {

@@ -1905,8 +1905,11 @@ impl CompilerDriver {
     #[allow(clippy::too_many_arguments)]
     fn run_codegen(
         &self,
-        monomorphized_ast: crate::syntax::Program,
-        module_syntaxes: std::collections::HashMap<crate::symbol::Symbol, crate::syntax::Program>,
+        mut monomorphized_ast: crate::syntax::Program,
+        mut module_syntaxes: std::collections::HashMap<
+            crate::symbol::Symbol,
+            crate::syntax::Program,
+        >,
         filename: &str,
         main_file: &std::path::Path,
         mlir_args: &[String],
@@ -1983,6 +1986,12 @@ impl CompilerDriver {
                 if !self.options.legacy_codegen {
                     eprintln!("[flat-codegen] program outside the flat subset; using the AST path");
                 }
+                Self::check_again(
+                    &mut monomorphized_ast,
+                    &mut module_syntaxes,
+                    spawn_pure,
+                    self.options.auto_schedule_levels(),
+                );
                 let mut codegen =
                     MeliorGenerator::new(&context, monomorphized_ast.module_path.to_string());
                 codegen.emit_seam_certs = self.options.emit_seam_certs;
@@ -2239,6 +2248,38 @@ impl CompilerDriver {
         }
 
         Ok(())
+    }
+
+    /// Check every function again before the AST code generator lowers it, as
+    /// `build_flat_module` does for the default one. The first check makes a function of the
+    /// body of each closure, and only this check adds the drops of that function. The
+    /// diagnostics of this check are discarded: the first check reported them.
+    fn check_again(
+        main_ast: &mut crate::syntax::Program,
+        module_syntaxes: &mut std::collections::HashMap<
+            crate::symbol::Symbol,
+            crate::syntax::Program,
+        >,
+        spawn_pure: &std::collections::HashMap<
+            crate::symbol::Symbol,
+            Option<crate::symbol::Symbol>,
+        >,
+        auto_schedule_levels: bool,
+    ) {
+        let mut env_mods: Vec<crate::syntax::Program> = vec![main_ast.clone()];
+        env_mods.extend(module_syntaxes.values().cloned());
+        let mut env = GlobalAstEnv::build(&env_mods);
+        // The same set as the first check: see `build_flat_module`.
+        env.spawn_pure = spawn_pure.clone();
+        let session =
+            std::sync::Arc::new(GlobalSession::new(1).auto_schedule_levels(auto_schedule_levels));
+        for m in std::iter::once(main_ast).chain(module_syntaxes.values_mut()) {
+            let mut scratch = LocalWorkerState::new(session.clone());
+            let mut checker = TypeChecker::new(&env, &mut scratch);
+            for f in &mut m.functions {
+                checker.check_function(f);
+            }
+        }
     }
 
     /// Build the MLIR module, or return `Ok(None)` if a function needs AST fallback.

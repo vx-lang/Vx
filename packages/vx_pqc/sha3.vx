@@ -213,13 +213,28 @@ impl Keccak {
     if !self.squeezing {
       self.finish();
     }
-    for _k in 0..n {
+    let mut k = 0;
+    while k < n {
       if self.pos == self.rate {
         self.next_block();
       }
-      out.push(self.byte_at(self.pos));
-      self.pos = self.pos + 1;
+      if self.pos % 8 == 0 && n - k >= 8 {
+        push_word(out, self.lanes[self.pos / 8]);
+        self.pos = self.pos + 8;
+        k = k + 8;
+      } else {
+        out.push(self.byte_at(self.pos));
+        self.pos = self.pos + 1;
+        k = k + 1;
+      }
     }
+  }
+}
+
+// Adds the 8 bytes of `w` to `out`, the lowest byte first.
+pkg fn push_word(out : &mut Vec<u8>, w : u64) -> void {
+  for k in 0..8 {
+    out.push(((w >> ((8 * k) as u64)) & 255u64) as u8);
   }
 }
 

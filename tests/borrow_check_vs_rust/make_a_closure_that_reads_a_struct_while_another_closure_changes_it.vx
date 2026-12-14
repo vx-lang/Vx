@@ -1,0 +1,22 @@
+// The first closure changes a struct, and the second closure reads it. The program makes the
+// second closure while the first one is still in use.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/borrowck-closures-mut-and-imm.rs.
+//
+// RUST: E0502
+// VX: E4002
+struct P {
+  n : i64,
+}
+
+fn main() -> i32 {
+  let mut x = P {
+    n : 3i64
+  };
+  let c1 = || -> void {
+    x.n = 4i64;
+  };
+  let c2 = || x.n * 5i64;
+  c1();
+  println!("{}", c2());
+  return 0;
+}

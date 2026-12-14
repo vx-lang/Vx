@@ -1,0 +1,22 @@
+// A function returns a closure that pushes to a vector of the function. The vector ends when the
+// function returns.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/borrowck-escaping-closure-error-2.rs.
+//
+// RUST: E0373
+// VX: E4005
+import std::vec;
+
+fn foo() -> || -> void {
+  let mut books = Vec<i64>::new();
+  books.push(1i64);
+  let c = || -> void {
+    books.push(4i64);
+  };
+  return c as || -> void;
+}
+
+fn main() -> i32 {
+  let f = foo();
+  f();
+  return 0;
+}
