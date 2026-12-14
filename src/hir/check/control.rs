@@ -2501,9 +2501,7 @@ impl<'a> TypeChecker<'a> {
                 // A body that moves a capture can run only once.
                 let moved_capture = captured_vars
                     .iter()
-                    .find(|(name, ty)| {
-                        !matches!(ty, Type::Tensor(..)) && self.is_moved(name.as_ref())
-                    })
+                    .find(|(name, _)| self.is_moved(name.as_ref()))
                     .map(|(name, _)| name.clone());
                 if let Some(moved) = &moved_capture {
                     self.mono
