@@ -733,6 +733,11 @@ impl SmtProver {
                     wrap(value, Some(to))
                 }
             }
+            Expr::FunctionCall(c) if matches!(c.name.as_ref(), "$all" | "$any") => Err(
+                "`range(a, b).all(..)` or `.any(..)` under `||` or `!`, which the prover reads only \
+                 as a whole fact or goal, or under `&&`"
+                    .to_string(),
+            ),
             Expr::MethodCall(m) if matches!(m.method_name.as_ref(), "all" | "any") => Err(format!(
                 "`.{}(..)`, which the prover reads only as `range(a, b).{}(..)` with constant \
                  `a` and `b`, and at most {} numbers in all",
@@ -754,6 +759,7 @@ const NUMBERED_NAMES: &[&str] = &[
     "$body_",
     "$call_",
     "$old_",
+    "$witness_",
     "discarded.",
     "overflow.undefined.",
     "quotient.undefined.",
@@ -1553,6 +1559,15 @@ pub fn to_source(e: &Expr) -> Option<String> {
             to_source(&i.index)?
         ),
         Expr::AsCast(c) => format!("{} as {}", operand_source(&c.expr, UNARY)?, c.target_ty),
+        Expr::FunctionCall(_) => {
+            let q = crate::hir::check::range_quantifiers::quantifier(e)?;
+            let method = if q.all { "all" } else { "any" };
+            format!(
+                "range({}, {}).{method}(..)",
+                to_source(q.at)?,
+                to_source(q.end)?
+            )
+        }
         _ => return None,
     })
 }
