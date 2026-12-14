@@ -147,12 +147,7 @@ The result has the shape of the receiver and the element type of the function's 
 `t.map(|x| x > 0.0)` gives a tensor of `bool`. The function is a closure or a named function,
 with one parameter of the element type.
 
-Today `map` works on tensors only, and it takes only a closure. The work:
-
-- `map` on vectors, and `map` with a named function (#4988).
-- the result takes the function's result type (#5205). Today a closure that returns another type
-  crashes the compiler.
-- a method of a number type as a function value, as in `t.map(f32::sqrt)` (#5206).
+The compiler does all of this (#4988, #5205, #5206).
 
 Code generation: a map on a vector calls the function for each lane, and a map on a tensor calls
 it from the body of a `linalg.generic`. At `-O2`, LLVM inlines a function that is one operation,
@@ -208,8 +203,7 @@ the rules that keep the checker parallel. The proposal keeps them:
   `f` alone: one parameter of the element type. It reads nothing of the body of `f`.
 - **No implicit conversions.** Element types must match, and `as` converts them. A scalar
   operand of a vector or tensor operator is an operand rule. The scalar does not become a vector
-  or tensor value. `docs/lang/types.md` says that vectors have no such operand, and it changes
-  with the implementation.
+  or tensor value. `docs/lang/types.md` gives this operand rule for vectors and tensors.
 
 ## Decisions
 
