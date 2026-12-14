@@ -60,6 +60,10 @@ struct ReborrowPlan {
     generic_args: Vec<(usize, String)>,
     /// The callee is an `extern`, whose body the checker cannot see.
     is_extern: bool,
+    /// The whole borrow table before the arguments, when the result cannot hold a reference.
+    /// The per-argument snapshots key on a base, and a reference argument that is itself a call
+    /// (`BigInt::clone(c.get_ref(0))`) has none. This lets the call release every base it added.
+    borrows_before: Option<HashMap<crate::symbol::Symbol, Vec<BorrowRecord>>>,
 }
 
 /// How an impl block is named in a diagnostic: the trait with its arguments, so two impls of
@@ -589,6 +593,11 @@ impl<'a> TypeChecker<'a> {
                 .as_ref()
                 .map(|(_, ret)| Self::is_ref_type(ret))
                 .unwrap_or(false);
+        // A result that cannot hold a reference ends every borrow its arguments make. Some
+        // arguments are calls themselves, `BigInt::clone(c.get_ref(0))`, and have no base for
+        // the per-argument snapshots. Keep the whole table for those, to release what the call
+        // adds.
+        let mut has_unbased_ref_arg = false;
         // A reborrow's mutability is the *result* reference's, not the parameter's: `found =
         // probe_mut(m)` where `probe_mut(m: &mut Map) -> &i32` yields a *shared* alias of
         // `*m`, so the reborrow is shared. Keying on the return type (rather than the param)
@@ -639,22 +648,26 @@ impl<'a> TypeChecker<'a> {
                             }
                             continue;
                         }
-                        if let Some((base, path)) = Self::arg_reborrow_base(arg) {
-                            base_snapshots
-                                .entry(base.clone())
-                                .or_insert_with(|| self.borrow.snapshot_base(base.as_str()));
-                            if let Some(target) = self.current_assignment_target.borrower() {
-                                if self.borrow.has_borrowed(&base, &target) {
-                                    borrowed_before.insert(base.clone());
+                        match Self::arg_reborrow_base(arg) {
+                            Some((base, path)) => {
+                                base_snapshots
+                                    .entry(base.clone())
+                                    .or_insert_with(|| self.borrow.snapshot_base(base.as_str()));
+                                if let Some(target) = self.current_assignment_target.borrower() {
+                                    if self.borrow.has_borrowed(&base, &target) {
+                                        borrowed_before.insert(base.clone());
+                                    }
                                 }
+                                ref_args.push((
+                                    i,
+                                    base,
+                                    path,
+                                    Self::is_mut_ref(pty),
+                                    matches!(arg, Expr::Borrow(_)),
+                                ));
                             }
-                            ref_args.push((
-                                i,
-                                base,
-                                path,
-                                Self::is_mut_ref(pty),
-                                matches!(arg, Expr::Borrow(_)),
-                            ));
+                            // A reference argument that is itself a call has no base to snapshot.
+                            None => has_unbased_ref_arg = true,
                         }
                     }
                     Some(pty) if self.result_can_hold_reference(pty) => {
@@ -672,6 +685,10 @@ impl<'a> TypeChecker<'a> {
             }
         }
 
+        // Only a call that cannot keep a borrow, and that has a reference argument with no
+        // base, needs the whole table. A call with based arguments uses `base_snapshots`.
+        let borrows_before = (callee_sig.is_some() && !ret_is_ref && has_unbased_ref_arg)
+            .then(|| self.borrow.snapshot());
         ReborrowPlan {
             callee_sig,
             ret_is_ref,
@@ -686,6 +703,7 @@ impl<'a> TypeChecker<'a> {
             ptr_args,
             generic_args,
             is_extern,
+            borrows_before,
         }
     }
 
@@ -1025,6 +1043,20 @@ impl<'a> TypeChecker<'a> {
                 if let Some(target) = self.current_assignment_target.borrower() {
                     self.borrow.forget_borrower(base, &target);
                 }
+            }
+        }
+        // (c) The result cannot hold a reference, so it also ends a borrow that an argument
+        //     made through a call, as in `BigInt::clone(c.get_ref(0))`. Such an argument has
+        //     no base, so (b) does not see it. Release every base this call added.
+        if let Some(before) = &plan.borrows_before {
+            let bases: Vec<crate::symbol::Symbol> = self.borrow.snapshot().into_keys().collect();
+            for base in bases {
+                let prev: &[BorrowRecord] = before.get(&base).map(Vec::as_slice).unwrap_or(&[]);
+                self.borrow.retain_present(
+                    base.as_ref(),
+                    prev,
+                    self.current_assignment_target.borrower().as_deref(),
+                );
             }
         }
     }
