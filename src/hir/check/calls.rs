@@ -1353,6 +1353,8 @@ impl<'a> TypeChecker<'a> {
                 if let Some((params, _)) = &reborrow_plan.callee_sig {
                     let params = params.clone();
                     self.check_views_passed_by_value(resolved_name.as_ref(), &params, args);
+                    let args: Vec<&Expr> = args.iter().collect();
+                    self.check_broadcasts_passed(resolved_name.as_ref(), &params, &args);
                 }
                 self.commit_reference_arg_reborrows(&reborrow_plan, &arg_types, span);
                 for (base, snap) in &lane_bases {
@@ -4716,6 +4718,9 @@ impl<'a> TypeChecker<'a> {
                         Some(crate::diagnostic::SourceSpan::from_ast_span(&method_span)),
                     );
                 }
+                if matches!(_method.as_ref(), "reshape" | "transpose") {
+                    self.check_not_a_broadcast(obj, &base_ty, &format!("`{_method}`"));
+                }
                 if let Some((ty, replace_with_obj)) =
                     self.resolve_intrinsic_method(&base_ty, _method, args, &method_span)
                 {
@@ -4869,6 +4874,11 @@ impl<'a> TypeChecker<'a> {
                         }
                     }
                     let method_params = generic_method.params.clone();
+                    // The receiver is the first operand.
+                    let operands: Vec<&Expr> = std::iter::once(&**obj).chain(args.iter()).collect();
+                    let param_tys: Vec<Type> =
+                        method_params.iter().map(|(_, t)| t.clone()).collect();
+                    self.check_broadcasts_passed(_method.as_ref(), &param_tys, &operands);
                     let (ret_ty, func_call) = self.instantiate_method_call_rewrite(
                         generic_method,
                         mapping,

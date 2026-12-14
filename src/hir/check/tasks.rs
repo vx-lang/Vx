@@ -946,8 +946,9 @@ impl TypeChecker<'_> {
                 continue;
             }
             let moved = self.is_moved(name);
+            // A task that uses a `&mut`, or a value that holds one, can write through it.
             let writes = changed_in_task.contains(name.as_ref())
-                || matches!(var_ty, Type::Borrow { is_mut: true, .. });
+                || self.can_hold_mut_reference(var_ty, &mut HashSet::new());
             // The `spawn` evaluates what the task takes (T4): a `Copy` value that the task only
             // reads is copied into it.
             let take = if moved {
@@ -1188,6 +1189,32 @@ impl TypeChecker<'_> {
             ),
             at,
         );
+    }
+
+    /// Whether a value of type `ty` can hold a `&mut`: the reference itself, or a struct, an
+    /// enum or a tuple with one in a field, at any depth.
+    fn can_hold_mut_reference(&self, ty: &Type, seen: &mut HashSet<String>) -> bool {
+        match ty {
+            Type::Borrow { is_mut, .. } => *is_mut,
+            Type::Struct(name, _) | Type::Enum(name, _) => {
+                seen.insert(name.to_string())
+                    && self
+                        .declared_part_types(name, &[])
+                        .iter()
+                        .any(|t| self.can_hold_mut_reference(t, seen))
+            }
+            Type::GenericInstance(base, args) => match &**base {
+                Type::Struct(name, _) | Type::Enum(name, _) => {
+                    seen.insert(ty.to_string())
+                        && self
+                            .declared_part_types(name, args)
+                            .iter()
+                            .any(|t| self.can_hold_mut_reference(t, seen))
+                }
+                _ => false,
+            },
+            _ => false,
+        }
     }
 
     /// S5: a task that moves or copies a value into itself, or writes a variable, needs its type

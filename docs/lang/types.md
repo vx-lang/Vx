@@ -187,6 +187,35 @@ fn add_to_each_row(m : Tensor<f32, [3, 4]>, row : Tensor<f32, [4]>) -> Tensor<f3
 }
 ```
 
+An operator, an index, `==` and `@` read the view through its strides. A function argument, an
+`mlir!` input, `reshape` and `transpose` need the elements in one block of memory, so a broadcast
+cannot go there (E4018). The program passes a copy, made with `.clone()`:
+
+<!-- vx-doctest: run -->
+
+```rust
+fn last(t : &Tensor<f32, [3, 4]>) -> f32 {
+  return t[2][3];
+}
+
+fn main() -> i32 {
+  let mut row = Tensor<f32, [4]>::new();
+  row[3] = 5.0;
+  let wide = row.broadcast([3, 4]);
+  println!("{}", last(&wide.clone()));
+  return 0;
+}
+```
+
+It prints:
+
+```text
+5
+```
+
+The checker sees a broadcast by its name. A broadcast that it does not see, such as one through
+a reference, is checked when the program runs, and the program stops if the view repeats elements.
+
 ## 3. Hardware-Aware Typestates
 
 Vx models the non-deterministic nature of distributed, heterogeneous execution using typestates. Computations and tasks are typed based on their topological binding and availability.

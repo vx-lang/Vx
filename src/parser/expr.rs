@@ -2285,17 +2285,20 @@ mod tests {
 
     #[test]
     fn a_shift_in_the_arguments_of_a_call_stays_a_shift_inside_a_constant_argument() {
-        for input in [
-            "Grid<twice(8 >> 2)> { n : 2 }",
-            "Grid<twice(8 >> 2)>",
-            "Grid<xs[8 >> 2]>",
-        ] {
+        for input in ["Grid<twice(8 >> 2)> { n : 2 }", "Grid<xs[8 >> 2]>"] {
             let expr = parse_expr(input);
             let text = format!("{expr:?}");
             assert!(
                 text.contains("Shr"),
                 "{input} lost the shift inside the brackets: {text}"
             );
+        }
+        // A bare name keeps its type arguments in its name, which is written from the parsed
+        // shift.
+        let input = "Grid<twice(8 >> 2)>";
+        match parse_expr(input) {
+            Expr::Identifier(id) => assert_eq!(id.name.to_string(), input),
+            other => panic!("{input} is not a name: {other:?}"),
         }
     }
 
