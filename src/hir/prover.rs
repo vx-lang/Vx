@@ -48,6 +48,9 @@ pub struct SmtProver {
     bit_facts: bool,
     /// The goal has a bit-vector form.
     goal_has_bits: bool,
+    /// The name of each element that a fact reads, by its base and the SMT term of its index:
+    /// `|a[i]|` is the element `i` of `|a|`. Two indexes with one value read one element.
+    elements: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
 }
 
 /// Why `SmtProver::prove` gave no answer.
@@ -105,6 +108,7 @@ impl SmtProver {
             bit_goal: false,
             bit_facts: false,
             goal_has_bits: false,
+            elements: std::collections::BTreeMap::new(),
         }
     }
 
@@ -173,7 +177,10 @@ impl SmtProver {
     /// `renumbering`, and the declarations are in the order of their names.
     fn script_body(&self) -> Result<String, String> {
         let sorts = self.resolve_sorts()?;
-        let names = renumbering(&self.declarations, &self.assertions);
+        let assertions: Vec<String> = (self.assertions.iter().cloned())
+            .chain(self.equal_index_facts())
+            .collect();
+        let names = renumbering(&self.declarations, &assertions);
         let mut declarations: Vec<(String, &String)> = self
             .declarations
             .iter()
@@ -191,7 +198,7 @@ impl SmtProver {
                 body.push_str(&format!("(assert (<= {lo} {decl} {hi}))\n"));
             }
         }
-        for assertion in &self.assertions {
+        for assertion in &assertions {
             body.push_str(&format!("(assert {})\n", rename(assertion, &names)));
         }
         Ok(body)
@@ -309,6 +316,26 @@ impl SmtProver {
     /// Whether `smt`, a term that the caller built from `lower_term`, is one of the facts.
     pub fn has_fact(&self, smt: &str) -> bool {
         self.assertions.iter().any(|a| a == smt)
+    }
+
+    /// For each two elements of one base, `i == j => a[i] == a[j]`. A write to a variable ends
+    /// each fact that names it, so the elements of one base in a query are of one value of it.
+    /// Two different constants are never equal, so their elements need no fact.
+    fn equal_index_facts(&self) -> Vec<String> {
+        let mut facts = Vec::new();
+        for elements in self.elements.values() {
+            let elements: Vec<(&String, &String)> = elements.iter().collect();
+            for (k, (i, a)) in elements.iter().enumerate() {
+                for (j, b) in &elements[k + 1..] {
+                    let constants =
+                        smt_constant_magnitude(i).is_some() && smt_constant_magnitude(j).is_some();
+                    if a != b && !constants {
+                        facts.push(format!("(=> (= {i} {j}) (= {a} {b}))"));
+                    }
+                }
+            }
+        }
+        facts
     }
 
     /// `exact`, an integer `+`, `-` or `*`, with the result the machine gives. A `usize` operation
@@ -617,10 +644,17 @@ impl SmtProver {
                 // For now, treat array indexing as a flattened variable (e.g. a_0).
                 // Full theory of arrays would require (select a 0).
                 let want = want.or(type_of(expr).map(|_| Sort::Int));
-                self.name(
+                let name = self.name(
                     &format!("{}[{}]", base.replace('|', ""), index.replace('|', "")),
                     want,
-                )
+                )?;
+                // The elements of one base have one sort, as `equal_index_facts` compares them.
+                let elements = self.elements.entry(base).or_default();
+                if let Some(other) = elements.values().next().filter(|o| **o != name) {
+                    self.same_sort.push((name.clone(), other.clone()));
+                }
+                elements.insert(index, name.clone());
+                Ok(name)
             }
             Expr::Topology(t) => {
                 let name = match &t.top {
