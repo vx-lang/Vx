@@ -258,6 +258,12 @@ taken by reference, or into anything an argument points to. A caller cannot tell
 of them stay borrowed while the reference is in use. For `longer`, this rule gives the same answer
 as Rust's `'a` on all three references.
 
+| Declaration | Call | Stays borrowed while `r` is in use |
+| --- | --- | --- |
+| `fn longer(a : &Vec<i64>, b : &Vec<i64>) -> &Vec<i64>` | `let r = longer(&x, &y);` | `x` and `y` |
+| `fn get(v : &Vec<i64>, i : i32) -> &i64` | `let r = get(&x, n);` | Only `x`. The call copies `n`. |
+| `fn find(v : &Vec<i64>, key : &i64) -> &i64 ensures !reaches(return, *key)` | `let r = find(&x, &k);` | Only `x`. The clause rules out `key`, so `k` stays free. |
+
 The compiler reads the body, so it can find fewer borrows than the rule assumes, as it did for
 `pick` and `data`. It never finds more. So code that follows the rule never gets a borrow error
 from what the returned reference borrows.
