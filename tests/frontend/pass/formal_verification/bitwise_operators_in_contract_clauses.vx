@@ -1,0 +1,64 @@
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc %s --action emit-mlir -j 2 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// The prover proves contracts that use `&`, `|`, `^` and a shift by a value that is not a constant.
+// Linear integer terms cannot express these, so the prover asks a bit-vector query.
+// `bitwise_contracts_that_do_not_hold.vx` has the contracts that it must refuse.
+
+fn xor_twice(x : u32, y : u32) -> u32
+ensures return == x {
+  return (x ^ y) ^ y;
+}
+
+// The goal itself has `|`, so the first query is a bit-vector query.
+fn _or_in_any_order(x : u32, y : u32) -> u32
+ensures return == (y | x) {
+  return x | y;
+}
+
+fn _or_is_at_least_each_side(x : u32, y : u32) -> u32
+ensures return >= x && return >= y {
+  return x | y;
+}
+
+fn _and_is_at_most_each_side(x : u32, y : u32) -> u32
+ensures return <= x && return <= y {
+  return x & y;
+}
+
+// A rotation by 3, and a rotation by 61, give back the value.
+fn _rotate_back(x : u64) -> u64
+ensures ((return >> 3u64) | (return << 61u64)) == x {
+  return (x << 3u64) | (x >> 61u64);
+}
+
+fn _shift_by_a_variable(x : u32, n : u32) -> u32
+requires n < 32u32
+ensures (return >> n) == (x & (4294967295u32 >> n)) {
+  return x << n;
+}
+
+// `^ 1` changes only the lowest bit, so it keeps the sign.
+fn _xor_keeps_the_sign(x : i32) -> i32
+ensures (return < 0) == (x < 0) {
+  return x ^ 1;
+}
+
+fn _pack(lo : u32, hi : u32) -> u32
+requires lo < 65536u32
+ensures return == (lo | (hi << 16u32)) {
+  return lo | (hi << 16u32);
+}
+
+// The prover knows the result of `_pack` from its `ensures`, which has `|`.
+fn _unpack_low(lo : u32, hi : u32) -> u32
+requires lo < 65536u32
+ensures return == lo {
+  return _pack(lo, hi) & 65535u32;
+}
+
+fn main() -> i32 {
+  return (xor_twice(7u32, 9u32) - 7u32) as i32;
+}
+
+// CHECK: func.func @main()

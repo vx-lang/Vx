@@ -1,0 +1,28 @@
+// Inside an inner block, the program moves the struct `s` while a `&` borrow of `s` is still in
+// use.
+//
+// RUST: E0505
+// VX: E4007
+struct S {
+  v : i64,
+}
+
+fn f(k : i64) -> i64 {
+  let mut x = 1i64;
+  let mut y = 0i64;
+  if true {
+    let s = S {
+      v : 1i64
+    };
+    let a = &s;
+    let t = s;
+    y = t.v;
+    y = y + a.v;
+  }
+  return x + y;
+}
+
+fn main() -> i32 {
+  println!("{}", f(1i64));
+  return 0;
+}

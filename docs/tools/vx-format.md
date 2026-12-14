@@ -75,6 +75,10 @@ The base formatting changes only indentation and the line breaks around blocks.
 For example, `function_headers = false` keeps each header's spacing, wrapping, and contract-clause layout.
 Width and colon settings then do not change those headers.
 
+The base formatting indents the lines inside a block one level more than the line with its `{`.
+The lines inside a `(` or a `[` that does not close on its first line also get one more level.
+A line that opens two of them, such as `points.push(point(`, adds only one level.
+
 The Vx repository's root `vx-format.toml` switches off all four rules to keep its existing layout.
 CI and `scripts/pre-commit.sh` both use that file.
 

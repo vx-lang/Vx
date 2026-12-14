@@ -1,0 +1,32 @@
+//===- helper.vx - Vx Compiler -------------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Three helpers for a `spawn` loop in another package. `adds_one` writes only its own frame, but
+// nothing in its signature says so. `adds_one_quietly` says `writes_only()`, and that clause is
+// a fact a call site in another package can trust. `largest_f32` says it too, and computes its
+// answer in an `mlir!` block that takes no memory input.
+
+pub fn adds_one(x : f32) on Topology::GPU -> f32 {
+  return x + 1.0;
+}
+
+pub fn adds_one_quietly(x : f32) on Topology::GPU -> f32
+ensures writes_only()
+{
+  return x + 1.0;
+}
+
+/// Returns the largest `f32`. The block takes no memory input, so the contract has nothing to
+/// refuse: the function's clause is the whole fact, and the block stays one the compiler checks.
+pub fn largest_f32() on Topology::GPU -> f32
+ensures writes_only()
+{
+  return mlir!( inputs : (), returns : f32, dialects : ["arith"]) {
+    %r = arith.constant 0x7F7FFFFF : f32
+    macro.yield %r : f32
+  };
+}

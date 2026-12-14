@@ -14,6 +14,7 @@
 //===----------------------------------------------------------------------===//
 pub mod api_diff;
 pub mod arch;
+pub mod bit_vec;
 pub mod borrow;
 pub mod bytecode;
 pub mod codegen;

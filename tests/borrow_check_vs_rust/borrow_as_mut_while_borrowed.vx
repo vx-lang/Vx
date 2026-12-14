@@ -1,0 +1,14 @@
+// The program pushes to a vector while a `&` borrow of the vector is still in use.
+//
+// RUST: E0502
+// VX: E4003
+import std::vec;
+
+fn main() -> i32 {
+  let mut v = Vec<i64>::new();
+  v.push(1i64);
+  let r = &v;
+  v.push(2i64);
+  println!("{}", r.len());
+  return 0;
+}

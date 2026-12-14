@@ -1,0 +1,38 @@
+// The receiver of a method call is a reference to element 0 of a vector. The argument of the call
+// pushes to the same vector, which can move the elements to a new buffer.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/two-phase-cannot-nest-mut-self-calls.rs.
+//
+// RUST: E0502
+// VX: accepts
+// DIFFERS: bug #5173: the push can move the elements while `v[0]` is in use. A run of the Vx
+//   program printed 7818, not 2.
+import std::vec;
+
+struct S {
+  n : i64,
+}
+
+impl S {
+  fn add(self : &Self, k : i64) -> i64 {
+    return self.n + k;
+  }
+}
+
+fn main() -> i32 {
+  let mut v = Vec<S>::new();
+  v.push(S {
+    n : 1i64
+  });
+  let r = v[0].add(if true {
+    for i in 0..1000 {
+      v.push(S {
+        n : 2i64
+      });
+    }
+    1i64
+  } else {
+    1i64
+  });
+  println!("{}", r);
+  return 0;
+}

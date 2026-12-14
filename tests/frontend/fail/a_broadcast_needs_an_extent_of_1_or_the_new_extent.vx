@@ -1,0 +1,32 @@
+//===- a_broadcast_needs_an_extent_of_1_or_the_new_extent.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `t.broadcast(shape)` repeats only an extent of 1. Each other extent of `t` must be the extent
+// of the new shape, lined up from the right. A broadcast cannot remove an axis, and it takes the
+// shape as an array of sizes. The view borrows the tensor, so the tensor cannot move while the
+// view is used.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+
+fn main() -> i32 {
+  let t = Tensor<f32, [2, 4]>::new();
+  // CHECK: Error[E3047] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: broadcast repeats only an extent of 1: axis 0 of Tensor<f32, [2, 4]> has 2, and the new shape has 3 there
+  let _rows = t.broadcast([3, 4]);
+  // CHECK: Error[E3047] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: broadcast repeats only an extent of 1: axis 1 of Tensor<f32, [2, 4]> has 4, and the new shape has 8 there
+  let _columns = t.broadcast([2, 8]);
+  // CHECK: Error[E3047] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: broadcast cannot remove an axis: Tensor<f32, [2, 4]> has 2, the new shape has 1
+  let _fewer = t.broadcast([4]);
+  // CHECK: Error[E3047] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: broadcast takes the new shape as an array of sizes, such as [3, 4]
+  let _no_shape = t.broadcast(3);
+  let row = Tensor<f32, [4]>::new();
+  let view = row.broadcast([3, 4]);
+  // CHECK: Error[E4007] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: `row` is moved while it is borrowed, and the borrow is used after the move
+  let moved = row;
+  println!("{} {}", view[0][0], moved[0]);
+  return 0;
+}
+// CHECK: 5 error(s) emitted

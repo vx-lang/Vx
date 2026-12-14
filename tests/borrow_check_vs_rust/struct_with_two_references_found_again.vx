@@ -1,0 +1,32 @@
+// `make_r2` returns a struct that holds `&x2` and `&x1`. The program reads through the second
+// field and assigns `x2`. The fuzzer found it (seed 9, program 384, with --rust-two-lifetimes).
+//
+// RUST: accepts
+// VX: E4009
+// DIFFERS: Vx is stricter on purpose. A struct value holds one set of borrows, so each field of
+//   `R2` keeps both borrows. The book chapter "Borrow checking in Vx" lists this case.
+struct R2 {
+  p : &i64,
+  q : &i64,
+}
+
+fn first(a : &i64, b : &i64) -> &i64 {
+  return a;
+}
+
+fn make_r2(x : &i64, y : &i64) -> R2 {
+  return R2 {
+    p : x, q : y
+  };
+}
+
+fn main() -> i32 {
+  let mut x1 = 8i64;
+  let mut x2 = 4i64;
+  let mut d7 = make_r2(&x2, &x1);
+  let mut d8 = d7;
+  let mut r9 = &*d8.q;
+  x2 = *first(&x1, r9);
+  println!("{}", *r9);
+  return 0;
+}

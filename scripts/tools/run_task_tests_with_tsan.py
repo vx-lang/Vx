@@ -15,18 +15,20 @@ from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 TESTS = os.path.join(ROOT, "tests", "backend", "pass")
-# This program has a data race on purpose.
-SKIP = {"thread_sanitizer_reports_a_data_race.vx"}
 STARTS_TASKS = re.compile(r"^\s*(tasks|spawn)\b", re.M)
 # A test for a GPU or for another machine.
 OTHER_MACHINE = re.compile(r"// REQUIRES: (gpu|cuda|macos|aarch64)")
+# A test that checks for the report has a data race on purpose.
+EXPECTS_A_RACE = "// CHECK: WARNING: ThreadSanitizer: data race"
 
 
 def programs():
     for name in sorted(os.listdir(TESTS)):
-        if not name.endswith(".vx") or name in SKIP:
+        if not name.endswith(".vx"):
             continue
         text = open(os.path.join(TESTS, name)).read()
+        if EXPECTS_A_RACE in text:
+            continue
         if STARTS_TASKS.search(text) and not OTHER_MACHINE.search(text):
             yield name
 

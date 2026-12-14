@@ -1,0 +1,36 @@
+// Demo 1C: A 64 KiB shared-memory tile fits on an H100 (228 KiB SMEM),
+//          and fails at compile time on an Apple M4 GPU (32 KiB SMEM).
+//
+// Passes on H100:
+//   ./target/debug/vxc docs/presentations/llvm-social-bangalore-demos/demo1_smem_tile_fit.vx --host default --machine fleet/h100-sxm.vx --emit-ptx -o /tmp/tile_h100.ptx
+//
+// Rejected at compile time on M4 (Error[E6009]):
+//   ./target/debug/vxc docs/presentations/llvm-social-bangalore-demos/demo1_smem_tile_fit.vx --host default --machine fleet/m4-uma.vx --emit-msl -o /tmp/tile_m4.metal
+
+pub fn stage_64k_tile(out : &mut Tensor<f32, [128, 128], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      // 128 * 128 * 4 bytes = 65,536 bytes (64 KiB) in SMEM.
+      let mut tile = unsafe {
+        Tensor<f32, [128, 128], Memory::SMEM>::uninit()
+      };
+      for r in 0..128 across lanes(128) {
+        for c in 0..128 {
+          tile[r][c] = (r + c) as f32;
+        }
+      }
+      for r in 0..128 across lanes(128) {
+        for c in 0..128 {
+          out[r][c] = tile[r][127 - c];
+        }
+      }
+    }
+  }
+  return;
+}
+
+fn main() -> i32 {
+  let mut out = transfer(Tensor<f32, [128, 128]>::fill(0.0), Memory::HBM);
+  stage_64k_tile(&mut out);
+  return 0;
+}

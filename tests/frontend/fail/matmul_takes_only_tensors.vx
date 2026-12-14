@@ -1,0 +1,19 @@
+// RUN: not vxc %s 2>&1 | FileCheck %s
+//
+// `@` multiplies two tensors of rank 2. On two numbers or two vectors it is an error: it used to
+// compile to a plain `*`, which hid the mistake.
+
+fn main() -> i32 {
+  let a = 3i32;
+  let b = 4i32;
+  // CHECK: Error[E7001] at {{.*}}.vx:[[@LINE+1]]:14: `@` multiplies two tensors of rank 2, got i32 and i32. Use `*` to multiply numbers, or vectors lane by lane
+  let _c = a @ b;
+  let v : <4 x f32> = splat(3.0f32);
+  // CHECK: Error[E7001] at {{.*}}.vx:[[@LINE+1]]:14: `@` multiplies two tensors of rank 2, got <4 x f32> and <4 x f32>. Use `*` to multiply numbers, or vectors lane by lane
+  let _w = v @ v;
+  let m : Tensor<f32, [2, 2]> = [[1.0, 2.0], [3.0, 4.0]];
+  // CHECK: Error[E7001] at {{.*}}.vx:[[@LINE+1]]:15: `@` multiplies two tensors of rank 2, got &Tensor<f32, [2, 2]> and f32. Use `*` to multiply numbers, or vectors lane by lane
+  let _p = &m @ 2.0f32;
+  return 0;
+}
+// CHECK: 3 error(s) emitted

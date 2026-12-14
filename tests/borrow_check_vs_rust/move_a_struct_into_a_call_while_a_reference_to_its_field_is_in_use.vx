@@ -1,0 +1,24 @@
+// A function takes a reference to a field of its parameter, moves the parameter into a call, and
+// then reads through the reference.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/borrowck-unary-move.rs.
+//
+// RUST: E0505
+// VX: E4007
+struct S {
+  v : i64,
+}
+
+fn free(x : S) -> void {
+  println!("{}", x.v);
+}
+
+fn foo(x : S) -> i64 {
+  let y = &x.v;
+  free(x);
+  return *y;
+}
+
+fn main() -> i32 {
+  println!("{}", foo(S { v : 1i64 }));
+  return 0;
+}

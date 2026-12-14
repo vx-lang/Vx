@@ -232,7 +232,9 @@ fn sum_two<M: Memory, D: Topology>(t: &Tensor<i32, [?], Memory::M>) on Topology:
 topology variables it must state that a transfer between them is possible. The
 `where Reachable<S, D>` clause is discharged at each call site against the transfer cost graph
 — instantiating `S`/`D` with a pair that has no path is a compile error. Multiple constraints
-are comma-separated.
+are comma-separated. A side can also be a fixed topology, such as `Reachable<D, Topology::CPU>`.
+A bare name that is not a topology parameter of the function is error E6045. A method of an
+`impl` block cannot have the clause yet, because a call of a method does not check it (E6045).
 
 ```rust
 fn move_between<S: Topology, D: Topology>(
@@ -269,11 +271,10 @@ fn dispatch<D: Topology>(x: Pinned<i32, Topology::D>) -> i32 {
   operator's rule about operand types -- `t %= u` on two tensors is refused exactly as
   `t % u` is.
 - Arithmetic: `+`, `-`, `*`, `/`, `%`, and `@` (matrix multiply)
-  - `%` is the remainder, on one number at a time: a shaped tensor or a `bool` operand is
-    refused (E3030). For signed integers the sign follows the dividend, as in Rust and C.
-    It binds like `*` and `/`.
-- Bitwise: `&`, `|`, `^`, on integers and on `bool`. A float or a shaped tensor operand is
-  refused (E3030) -- the mirror image of `%`, which takes any number and refuses `bool`.
+  - `%` is the remainder of two numbers. A `bool` operand is refused (E3030). For signed
+    integers the sign follows the dividend, as in Rust and C. It binds like `*` and `/`.
+- Bitwise: `&`, `|`, `^`, on integers and on `bool`. A float operand is refused (E3030) --
+  the mirror image of `%`, which takes any number and refuses `bool`.
   Precedence follows Rust: `&` binds tightest, then `^`, then `|`, and all three sit
   between the comparisons and `+`. A prefix `&` is still a borrow; only an infix one is
   this operator.
@@ -284,12 +285,27 @@ fn dispatch<D: Topology>(x: Pinned<i32, Topology::D>) -> i32 {
     error, not a shift. This is what lets `>>` keep its other meaning: closing two
     generics at once, as in `Pair<Pair<i32>>`.
   - Both operands have the same type, as for every other binary operator, so the shift
-    count is not a separate width. Shifting by at least the operand's width is undefined
-    and nothing checks it.
+    count is not a separate width.
+  - A shift takes its count modulo the operand's bit width, as Rust's release builds, Java
+    and C# do. So `1u64 << 65` is 2, `1u8 << 9` is 2, `u64::MAX >> 64` is `u64::MAX`,
+    and `-8i64 >> 64` is -8. A negative count of a signed type uses its low bits, so for an
+    `i64` the count -1 is 63. A `comptime` block takes the count modulo the width too.
+  - A `usize` `<<` stops the program when the result does not fit. The check uses the count
+    modulo 64, so `1usize << 64` is 1, and `2usize << 126` stops the program.
+  - Two vectors of integers shift lane by lane, and each lane takes its count modulo the lane
+    width. `<<` refuses lanes of `usize`, because it does not check them.
   - An integer `/` or `%` stops the program when it divides by zero, or when it divides the
     minimum value of its type by -1.
+- `%`, the bitwise operators and the shifts also work on each element of two tensors of the
+  same type, with the rule for two numbers. `<<` refuses elements of `usize`, as it refuses
+  lanes.
 - Relational Operators: `==`, `!=`, `<`, `>`, `<=`, `>=` (Returns a Boolean evaluation)
+  - On two vectors or two tensors of one type, a comparison gives a `bool` for each element: a
+    vector or a tensor of `bool` of the same shape. An `if` takes one `bool`, so ask with
+    `.all()` on a vector, or with `.reduce(true, |all, x| all && x)` on a tensor.
 - Logical Operators: `&&`, `||`, `!` (Requires Boolean operands)
+  - `!` is also the bitwise complement of an integer, as in Rust. On a vector of integers or
+    bools it works lane by lane.
 - Range: `..` (e.g. `0..4`, and inside a topology index such as `NPU[0..4]`)
 
 ## 5. Semantics of Data Movement: `transfer`
@@ -499,6 +515,11 @@ refused, because `x == y` satisfies the precondition and yields `0`:
 ```
 Error[E8001]: Function 'difference' cannot prove postcondition (ensures)
 ```
+
+The prover knows the value of a call only from the `ensures` of the callee, and it reads a call in
+those clauses too. Two calls with the same arguments give one value when the callee writes only
+its own variables and takes only values. So `f(x) - f(x) == 0` is provable for such an `f`. A
+function of another package counts only when it says `ensures writes_only()`.
 
 Two limits worth knowing. The prover reasons over linear integer arithmetic, so contracts involving
 integer division are typically not provable even when they are true. And `--verify-seams`, which

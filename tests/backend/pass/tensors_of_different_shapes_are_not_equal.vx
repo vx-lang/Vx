@@ -1,0 +1,51 @@
+//===- tensors_of_different_shapes_are_not_equal.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `a.compare(&b)` is true when the two tensors are equal. Every element here is 1, so only the
+// shapes differ. The answer is then false, and the program goes on.
+// The size that changes comes from a loop, so that the optimizer does not know it.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s
+// RUN: vxc --legacy-codegen %s 2>&1 | FileCheck %s
+// RUN: vxc -O2 %s 2>&1 | FileCheck %s
+// CHECK: {{^}}4 x 3 and 8 x 3: false{{$}}
+// CHECK-NEXT: {{^}}4 x 3 and 4 x 3: true{{$}}
+// CHECK-NEXT: {{^}}4 x 3 and 2 x 3: false{{$}}
+// CHECK-NEXT: {{^}}4 x 3 and 4 x 6: false{{$}}
+// CHECK-NEXT: {{^}}4 x 3 and 4 x 3: true{{$}}
+// CHECK-NEXT: {{^}}4 x 3 and 4 x 1: false{{$}}
+
+import std::tensor;
+
+fn ones(rows : i64, columns : i64) -> Tensor<f32, [?, ?]> {
+  let mut t : Tensor<f32, [?, ?]> = unsafe {
+    Tensor<f32, [?, ?]>::uninit([rows, columns])
+  };
+  for i in 0..rows {
+    for j in 0..columns {
+      t[i][j] = 1.0;
+    }
+  }
+  return t;
+}
+
+fn main() -> i32 {
+  let a = ones(4, 3);
+  let mut rows : i64 = 8;
+  while rows > 1 {
+    let b = ones(rows, 3);
+    println!("4 x 3 and {} x 3: {}", rows, a.compare(&b));
+    rows = rows / 2;
+  }
+  let mut columns : i64 = 6;
+  while columns > 0 {
+    let b = ones(4, columns);
+    println!("4 x 3 and 4 x {}: {}", columns, a.compare(&b));
+    columns = columns / 2;
+  }
+  return 0;
+}

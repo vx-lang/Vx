@@ -1,0 +1,22 @@
+//===- struct_literal_error_for_a_type_whose_name_starts_with_u.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc --package tests=tests %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not vxc -j 2 --package tests=tests %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// `UserId` has an invariant, and another file declares it, so this struct literal gets E8014.
+// The error must not say "an `UserId`": English picks "a" or "an" by sound, not by letter.
+import tests::modules::a_user_id_with_an_invariant;
+
+fn main() -> i32 {
+  // CHECK: Error[E8014] at {{.*}}.vx:[[@LINE+1]]:11: this struct literal builds a value of the type `UserId`. `UserId` has an invariant, so only code in `a_user_id_with_an_invariant.vx` can build it from its fields{{$}}
+  let u = UserId {
+    number : 1i64
+  };
+  println!("{}", u.number);
+  return 0;
+}

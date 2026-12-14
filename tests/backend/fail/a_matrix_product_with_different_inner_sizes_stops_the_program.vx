@@ -1,0 +1,43 @@
+//===- a_matrix_product_with_different_inner_sizes_stops_the_program.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `a @ b` needs as many columns in `a` as rows in `b`. The type `[?, ?]` does not give the
+// sizes, so the program compares them when it runs. The first product is correct. In the second
+// one, the left matrix has 64 columns and the right matrix has 2 rows. The program must stop
+// there, and not read past the end of the right matrix.
+// The size that changes comes from a loop, so that the optimizer does not know it.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+// RUN: not vxc --legacy-codegen %s 2>&1 | FileCheck %s
+// RUN: not vxc -O2 %s 2>&1 | FileCheck %s
+// CHECK: {{^}}2 x 64 times 64 x 2: 64{{$}}
+// CHECK-NEXT: {{^}}the inner sizes of a matrix product differ: 64 and 2{{$}}
+// CHECK-NOT: 2 x 64 times 2 x 2
+
+fn make(rows : i64, columns : i64) -> Tensor<f32, [?, ?]> {
+  let mut t : Tensor<f32, [?, ?]> = unsafe {
+    Tensor<f32, [?, ?]>::uninit([rows, columns])
+  };
+  for i in 0..rows {
+    for j in 0..columns {
+      t[i][j] = 1.0;
+    }
+  }
+  return t;
+}
+
+fn main() -> i32 {
+  let a = make(2, 64);
+  let mut rows : i64 = 64;
+  while rows > 0 {
+    let b = make(rows, 2);
+    let c = &a @ &b;
+    println!("2 x 64 times {} x 2: {}", rows, c[0][0]);
+    rows = rows / 32;
+  }
+  return 0;
+}

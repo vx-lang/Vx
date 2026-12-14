@@ -1,0 +1,96 @@
+//===- a_loop_that_points_its_local_reference_at_another_holder_keeps_the_vec_borrowed.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// In each loop below, a call stores a reference to an element of `v` through `hr`, a `&mut`
+// reference to a holder. Later the loop makes `hr` point at another holder. The holder that got the
+// reference still has it, so the `push` in the next pass is an error.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+import std::vec;
+
+struct Holder {
+  r : &i64,
+}
+
+// Stores the reference `x` in the holder `h`.
+fn keep(h : &mut Holder, x : &i64) -> bool {
+  h.r = x;
+  return true;
+}
+
+fn id<T>(x : T) -> T {
+  return x;
+}
+
+// `hr` points at `other` after the first pass, but `h` still holds the reference from that pass.
+fn a_local_reference_reassigned_after_the_call(v : &mut Vec<i64>, other : &mut Holder) -> i64 {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut hr = &mut h;
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      keep(hr, v.get_ref(0));
+    }
+    hr = other;
+  }
+  return *h.r;
+}
+
+// `hr` points at `h2` from the second pass on. The call runs in that pass and stores into `h2`.
+fn an_outer_reference_that_the_loop_points_at_another_holder(v : &mut Vec<i64>) -> i64 {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut h2 = Holder {
+    r : &zero
+  };
+  let mut hr = &mut h;
+  for i in 0..9 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 1 {
+      keep(hr, v.get_ref(0));
+    }
+    hr = &mut h2;
+  }
+  return *h2.r;
+}
+
+// The function does not read `p` after the loop, but its caller can read the stored reference.
+fn a_parameter_that_the_function_does_not_read_again(p : &mut Holder, other : &mut Holder, v : &mut Vec<i64>) -> void {
+  let mut hr = &mut *p;
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      keep(hr, v.get_ref(0));
+    }
+    hr = other;
+  }
+}
+
+// `id(other)` gives `hr` a new value after the first pass. The holder of `p` keeps the reference.
+fn a_parameter_that_keeps_the_reference_after_the_local_reference_moves_on(p : &mut Holder, other : &mut Holder, v : &mut Vec<i64>) -> void {
+  let mut hr = &mut *p;
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      keep(hr, v.get_ref(0));
+    }
+    hr = id(other);
+  }
+}
+
+fn main() -> i32 {
+  return 0;
+}

@@ -1,0 +1,35 @@
+//===- a_map_gives_the_type_that_its_closure_returns.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `t.map(f)` gives a tensor with the shape of `t` and the element type that `f` returns. A
+// comparison gives a tensor of `bool`, `as i32` a tensor of `i32`, and `as f64` on a matrix a
+// matrix of `f64`. 16777217 has no `f32` form, so it shows that the result is `f64`. A closure
+// that keeps the element type still works. The checker gives the result that type too, so a
+// `let` can write it. Both code generators run the program, and the default one does not fall
+// back to the legacy one.
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}bool: true false true false{{$}}
+// CHECK-NEXT: {{^}}i32: 1 -4 9 -16{{$}}
+// CHECK-NEXT: {{^}}f64: 1.5 4.5 16777217{{$}}
+// CHECK-NEXT: {{^}}f32: 2 -8{{$}}
+
+fn main() -> i32 {
+  let t : Tensor<f32, [4]> = [1.5, -4.25, 9.0, -16.75];
+  let positive : Tensor<bool, [4]> = t.map(| x : f32 | x > 0.0);
+  println!("bool: {} {} {} {}", positive[0], positive[1], positive[2], positive[3]);
+  let whole = t.map(| x : f32 | x as i32);
+  println!("i32: {} {} {} {}", whole[0], whole[1], whole[2], whole[3]);
+  let m : Tensor<f32, [2, 2]> = [[1.5, 2.5], [3.5, 4.5]];
+  let wide : Tensor<f64, [2, 2]> = m.map(| x : f32 | x as f64);
+  let big = m.map(| x : f32 | (x as f64) + 16777215.5);
+  println!("f64: {} {} {}", wide[0][0], wide[1][1], big[0][0]);
+  let doubled = t.map(| x : f32 | x * 2.0);
+  println!("f32: {} {}", doubled[0] as i32 - 1, doubled[1] as i32);
+  return 0;
+}

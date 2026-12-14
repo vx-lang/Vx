@@ -1,0 +1,72 @@
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --allow-empty --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc %s --action emit-mlir -j 2 2>&1 | FileCheck %s --allow-empty --implicit-check-not=Error --implicit-check-not=Warning
+//
+// `f` writes only its own variables and takes only values, so two calls of `f` with the same
+// arguments give one value, and the prover knows it. It also uses a call in the `ensures` of a
+// callee. `calls_that_may_give_different_values.vx` has the contracts that it must refuse.
+
+fn f(x : i32) -> i32
+requires x >= 0
+ensures return >= 0 {
+  return x;
+}
+
+fn is_small(x : i32) -> bool {
+  return x < 10;
+}
+
+fn same(x : i32) -> i32
+requires x >= 0
+ensures return == 0 {
+  return f(x) - f(x);
+}
+
+// The condition of the `if` and the `return` call `f` with the same argument.
+fn above_five(x : i32) -> i32
+requires x >= 0
+ensures return > 5 {
+  if f(x) > 5 {
+    return f(x);
+  }
+  return 6;
+}
+
+fn small_twice(x : i32) -> i32
+ensures return == 1 {
+  if is_small(x) == is_small(x) {
+    return 1;
+  }
+  return 0;
+}
+
+// The `ensures` of `f_plus_one` calls `f`.
+fn f_plus_one(x : i32) -> i32
+requires x >= 0 && x < 1000
+ensures return == f(x) + 1 {
+  return f(x) + 1;
+}
+
+fn one_more(x : i32) -> i32
+requires x >= 0 && x < 1000
+ensures return == 1 {
+  return f_plus_one(x) - f(x);
+}
+
+// The `ensures` of `count` calls `count` with a smaller argument. The prover follows such calls
+// only a few levels deep, so the compile ends.
+fn count(x : i32) -> i32
+requires x >= 0 && x < 100
+ensures return == x
+ensures x == 0 || return == count(x - 1) + 1 {
+  return x;
+}
+
+fn three_apart(x : i32) -> i32
+requires x >= 5 && x < 100
+ensures return == 3 {
+  return count(x) - count(x - 3);
+}
+
+fn main() -> i32 {
+  return same(4) + above_five(7) + small_twice(1) + one_more(2) + three_apart(7) - 14;
+}
