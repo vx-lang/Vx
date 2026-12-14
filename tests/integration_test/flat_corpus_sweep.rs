@@ -289,6 +289,8 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "frontend/pass/jobs_keeps_an_imported_library_flaw_quiet.vx", // needs --std-path
         // needs --std-path
         "frontend/pass/unused_functions_with_type_errors_in_the_standard_library.vx",
+        // needs --std-path
+        "frontend/pass/jobs_with_legacy_codegen_keeps_the_instances_of_an_unused_library_function.vx",
         // needs --machine
         "optimizations/pass/across_loops_get_a_launch_check_only_when_an_index_may_wrap.vx",
         // needs --machine
