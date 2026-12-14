@@ -152,13 +152,11 @@ Today `map` works on tensors only, and it takes only a closure. The work:
   crashes the compiler.
 - a method of a number type as a function value, as in `t.map(f32::sqrt)` (#5206).
 
-Code generation (#4989):
-
-- If the function is one MLIR operation that takes vectors, such as `math.sqrt`, a map on a
-  vector is that operation on the vector type. A map on a tensor puts it in the body of a
-  `linalg.generic`. A closure whose body is one call of such a function counts too.
-- Otherwise a map on a vector calls the function for each lane, and a map on a tensor calls it
-  from the body of a `linalg.generic`. The libm ports in `core::libm` take this path.
+Code generation: a map on a vector calls the function for each lane, and a map on a tensor calls
+it from the body of a `linalg.generic`. At `-O2`, LLVM inlines a function that is one operation,
+such as `sqrt`, and makes one vector instruction from the calls: `fsqrt.4s` on AArch64. So Vx
+needs no rule of its own for such a function (#4989). The libm ports in `core::libm` have
+branches, and they stay one call for each lane.
 
 `map` reads one element at a time. A function of two tensors, such as the larger of each pair of
 elements, needs a `zip`. This note does not plan it.
