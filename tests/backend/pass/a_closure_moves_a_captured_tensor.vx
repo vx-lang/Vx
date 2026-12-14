@@ -8,9 +8,9 @@
 // A closure whose body moves a tensor that it captures takes the tensor. Its call frees the
 // tensor or passes it on. The body moves the tensor by a call, by a `let`, or on one path of an
 // `if` only. On the other path, the call frees the tensor: the DROPS lines check that the checker
-// adds that drop. The legacy code generator leaves it out. A closure can move one tensor and only
-// read another, which the function frees after the call. Both code generators run the program,
-// and the default one does not fall back to the legacy one.
+// adds that drop for the default code generator. A closure can move one tensor and only read
+// another, which the function frees after the call. Both code generators run the program, and
+// the default one does not fall back to the legacy one.
 //
 // RUN: env VX_PRINT_DROPS=1 vxc %s --action emit-mlir -o /dev/null 2>&1 | FileCheck %s --check-prefix=DROPS
 // RUN: env VX_NO_AST_FALLBACK=1 vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
