@@ -250,6 +250,20 @@ It prints:
 5 6
 ```
 
+### Reading a call without the body
+
+A person who reads only a signature can use one rule. With no borrow clause, assume that a returned
+reference can point into every argument, and into anything that an argument points to. For
+`longer`, this rule gives what Rust's `'a` on all three references says.
+
+The compiler can find fewer borrows in the body, as it did for `pick` and `data`. It never finds
+more. So code that follows the rule never gets a borrow error from what the result borrows.
+
+A caller that relies on fewer borrows depends on the body. The caller of `pick` does this when it
+assigns to `k`. [Safety, stability and limits](#safety-stability-and-limits) says what a later edit
+to such a body can break. To make the fact part of the signature, write it as a
+[borrow clause](#borrow-clauses).
+
 ## Storing references through parameters
 
 A function need not return a reference to extend a borrow. It can also stash a reference parameter
@@ -357,7 +371,9 @@ find: ensures !reaches(return, *key)
 ```
 
 Paste that line into `find`'s signature so callers can rely on it. Because the compiler checks
-bodies in parallel, callers read only signatures and pre-pass summaries.
+bodies in parallel, callers read only signatures and pre-pass summaries. The printer does not show
+which of its clauses callers already get. On `pick`, it prints the same clause, though callers of
+`pick` already get that fact from the pre-pass.
 
 Vx has three borrow clauses. In the table below, the memory *under* `*p` means `*p` itself plus any
 memory behind its `&mut` or raw pointer fields (such as a `Vec`'s heap buffer). Memory behind a
