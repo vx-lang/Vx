@@ -1623,6 +1623,21 @@ fn substitute_mlir_returns(ty: &Type, mapping: &std::collections::HashMap<Symbol
     }
 }
 
+/// The checker records the vector type on a built-in `splat`. Calls it adds for vector
+/// arithmetic always use the built-in, even when the program defines its own `splat`.
+pub fn builtin_splat_call(
+    fc: &FunctionCallExpr,
+    user_defined: bool,
+) -> Option<(&ElementType, usize, &Expr)> {
+    if fc.name.as_ref() != "splat" || (user_defined && !fc.by_the_compiler) {
+        return None;
+    }
+    match (fc.type_args.as_deref()?, fc.args.as_slice()) {
+        ([Type::Simd(elem, lanes)], [arg]) => Some((elem, *lanes, arg)),
+        _ => None,
+    }
+}
+
 /// The rank of the tensor that a view over raw memory has: 1 for `tensor_view_1d(ptr, len)`,
 /// 2 for `tensor_view_2d(ptr, rows, cols)`. `None` for any other function.
 pub fn tensor_view_rank(name: &str) -> Option<usize> {

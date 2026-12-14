@@ -2747,6 +2747,10 @@ impl<'a> TypeChecker<'a> {
         if let Some(root) = self.read_only_root(lhs) {
             self.report_read_only(&root, "it cannot be assigned", &lhs.span());
         }
+        // `wide = t` gives the variable a new value and writes nothing through the view.
+        if !matches!(lhs, Expr::Identifier(_)) {
+            self.check_broadcast_not_written(lhs, "this writes to", &lhs.span());
+        }
         // `*v.at_mut(i) = x`, or `v[i] = x` through `IndexMut`, writes through a reference
         // the call returns and nothing keeps, so the borrow it makes ends with the statement.
         // The check is what turns `v[i]` into that call, so the place is looked at after it.

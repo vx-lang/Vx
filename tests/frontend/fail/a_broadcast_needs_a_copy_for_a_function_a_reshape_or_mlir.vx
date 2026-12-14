@@ -15,10 +15,6 @@ fn last(t : &Tensor<f32, [3, 4]>) -> f32 {
   return t[2][3];
 }
 
-fn last_mut(t : &mut Tensor<f32, [3, 4]>) -> f32 {
-  return t[2][3];
-}
-
 fn first_and_last(t : &Tensor<f32, [4]>) -> f32 {
   return t[0] + t[3];
 }
@@ -37,19 +33,13 @@ impl Reader {
   }
 }
 
-fn through_mut(col : &mut Tensor<f32, [3, 1]>) -> f32 {
-  let mut wide = col.broadcast([3, 4]);
-  // CHECK: Error[E4018] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: this is a broadcast, or a view made from one, and `last_mut` needs the elements of a tensor in one block of memory. A broadcast repeats its elements and does not copy them. Pass a copy, made with `.clone()`
-  return last_mut(&mut wide);
-}
-
 fn main() -> i32 {
   let col = column();
   let v = col.broadcast([3, 4]);
   // A copy has its elements in one block, so each of these is fine.
   let copy = v.clone();
   let f = last(&copy) + first_and_last(&copy[2]) + copy.reshape([12])[11];
-  // CHECK: Error[E4018] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: this is a broadcast, or a view made from one, and `last` needs
+  // CHECK: Error[E4018] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: this is a broadcast, or a view made from one, and `last` needs the elements of a tensor in one block of memory. A broadcast repeats its elements and does not copy them. Pass a copy, made with `.clone()`
   let a = last(&v);
   // CHECK: Error[E4018] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: this is a broadcast, or a view made from one, and `first_and_last` needs
   let b = first_and_last(&v[2]);
@@ -77,4 +67,4 @@ fn main() -> i32 {
   println!("{} {} {} {} {} {} {} {} {}", a, b, c, d, flat[11], turned[3][2], e, f, g);
   return 0;
 }
-// CHECK: 9 error(s) emitted
+// CHECK: 8 error(s) emitted

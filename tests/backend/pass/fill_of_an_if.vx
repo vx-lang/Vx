@@ -1,0 +1,112 @@
+//===- fill_of_an_if.vx - Vx Compiler -------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `Tensor<T, [..]>::fill(v)` lowers `v` as one element. The element type gives
+// the expected type to an `if` in `v`. The old lowering gave the `if` the
+// whole tensor type. It gave `linalg.fill` a tensor instead of a scalar.
+//
+// The constant condition still lowers both branches. The IR checks the else
+// value reaches the fill. The test also checks fill with a shared tile.
+//
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --check-prefix=FLAT # flat-codegen
+// RUN: vxc %s --legacy-codegen --action emit-mlir 2>&1 | FileCheck %s --check-prefix=LEGACY
+// FLAT-LABEL: func.func @main() -> i32
+// FLAT: %[[SLOT:.*]] = memref.alloca() : memref<i64>
+// FLAT: %[[COND:.*]] = arith.constant false
+// FLAT: cf.cond_br %[[COND]], ^[[THEN_BB:bb[0-9]+]], ^[[ELSE_BB:bb[0-9]+]]
+// FLAT: ^[[THEN_BB]]:
+// FLAT: %[[THEN:.*]] = arith.constant 0 : i64
+// FLAT: memref.store %[[THEN]], %[[SLOT]][] : memref<i64>
+// FLAT: cf.br ^[[JOIN:bb[0-9]+]]
+// FLAT: ^[[ELSE_BB]]:
+// FLAT: %[[ELSE:.*]] = arith.constant 5 : i64
+// FLAT: memref.store %[[ELSE]], %[[SLOT]][] : memref<i64>
+// FLAT: cf.br ^[[JOIN]]
+// FLAT: ^[[JOIN]]:
+// FLAT: %[[FILL:.*]] = memref.load %[[SLOT]][] : memref<i64>
+// FLAT: linalg.fill ins(%[[FILL]] : i64) outs(%{{.*}} : memref<4xi64>)
+// LEGACY-LABEL: func.func @main() -> i32
+// LEGACY: memref.alloc
+// LEGACY: memref<?xi64>
+// LEGACY: %[[LEGACY_COND:.*]] = arith.constant false
+// LEGACY: cf.cond_br %[[LEGACY_COND]], ^[[LEGACY_THEN_BB:bb[0-9]+]], ^[[LEGACY_ELSE_BB:bb[0-9]+]]
+// LEGACY: ^[[LEGACY_THEN_BB]]:
+// LEGACY: %[[LEGACY_THEN:.*]] = arith.constant 0 : i64
+// LEGACY: cf.br ^[[LEGACY_JOIN:bb[0-9]+]](%[[LEGACY_THEN]] : i64)
+// LEGACY: ^[[LEGACY_ELSE_BB]]:
+// LEGACY: %[[LEGACY_ELSE:.*]] = arith.constant 5 : i64
+// LEGACY: cf.br ^[[LEGACY_JOIN]](%[[LEGACY_ELSE]] : i64)
+// LEGACY: ^[[LEGACY_JOIN]](%[[LEGACY_FILL:.*]]: i64):
+// LEGACY: linalg.fill ins(%[[LEGACY_FILL]] : i64) outs(%{{.*}} : memref<?xi64>)
+// FLAT-LABEL: func.func @fill_shared
+// FLAT: %[[SHARED_TILE:.*]] = memref.alloca() {alignment = 16 : i64} : memref<4xi64, 3>
+// FLAT: %[[SHARED_SLOT:.*]] = memref.alloca() : memref<i64>
+// FLAT: %[[SHARED_COND:.*]] = arith.constant false
+// FLAT: cf.cond_br %[[SHARED_COND]], ^[[SHARED_THEN_BB:bb[0-9]+]], ^[[SHARED_ELSE_BB:bb[0-9]+]]
+// FLAT: ^[[SHARED_THEN_BB]]:
+// FLAT: %[[SHARED_THEN:.*]] = arith.constant 3 : i64
+// FLAT: memref.store %[[SHARED_THEN]], %[[SHARED_SLOT]][] : memref<i64>
+// FLAT: cf.br ^[[SHARED_JOIN:bb[0-9]+]]
+// FLAT: ^[[SHARED_ELSE_BB]]:
+// FLAT: %[[SHARED_ELSE:.*]] = arith.constant 5 : i64
+// FLAT: memref.store %[[SHARED_ELSE]], %[[SHARED_SLOT]][] : memref<i64>
+// FLAT: cf.br ^[[SHARED_JOIN]]
+// FLAT: ^[[SHARED_JOIN]]:
+// FLAT: %[[SHARED_FILL:.*]] = memref.load %[[SHARED_SLOT]][] : memref<i64>
+// FLAT: linalg.fill ins(%[[SHARED_FILL]] : i64) outs(%[[SHARED_TILE]] : memref<4xi64, 3>)
+// LEGACY-LABEL: func.func @fill_shared
+// LEGACY: memref.alloca() {alignment = 16 : i64} : memref<4xi64, 3>
+// LEGACY: %[[LEGACY_SHARED_COND:.*]] = arith.constant false
+// LEGACY: cf.cond_br %[[LEGACY_SHARED_COND]], ^[[LEGACY_SHARED_THEN_BB:bb[0-9]+]], ^[[LEGACY_SHARED_ELSE_BB:bb[0-9]+]]
+// LEGACY: ^[[LEGACY_SHARED_THEN_BB]]:
+// LEGACY: %[[LEGACY_SHARED_THEN:.*]] = arith.constant 3 : i64
+// LEGACY: cf.br ^[[LEGACY_SHARED_JOIN:bb[0-9]+]](%[[LEGACY_SHARED_THEN]] : i64)
+// LEGACY: ^[[LEGACY_SHARED_ELSE_BB]]:
+// LEGACY: %[[LEGACY_SHARED_ELSE:.*]] = arith.constant 5 : i64
+// LEGACY: cf.br ^[[LEGACY_SHARED_JOIN]](%[[LEGACY_SHARED_ELSE]] : i64)
+// LEGACY: ^[[LEGACY_SHARED_JOIN]](%[[LEGACY_SHARED_FILL:.*]]: i64):
+// LEGACY: linalg.fill ins(%[[LEGACY_SHARED_FILL]] : i64) outs(%{{.*}} : memref<4xi64, 3>)
+//
+// EXPECT: 5
+
+Memory CPU_DRAM {}
+Memory GPU_HBM {
+  within: Memory::CPU_DRAM, capacity: 40 GiB, bandwidth: 3 TB/s
+}
+Memory SMEM {
+  within: Memory::GPU_HBM, capacity: 228 KiB, granule: 16 KiB, scope: sm
+}
+Topology Device {
+  arch: nvptx64,
+  memory: Memory::GPU_HBM,
+  visible: [Memory::GPU_HBM, Memory::SMEM],
+  transfer Memory::CPU_DRAM -> Memory::GPU_HBM : 63 GB/s,
+  transfer Memory::GPU_HBM -> Memory::SMEM
+}
+
+fn fill_shared() on Topology::Device -> void {
+  let mut shared = Tensor<i64, [4], Memory::SMEM>::fill(if false {
+    3i64
+  } else {
+    5i64
+  });
+  shared[0] = 5i64;
+  return;
+}
+
+fn main() -> i32 {
+  let v0: Tensor<i64, [4]> = Tensor<i64, [4]>::fill(if false {
+    0i64
+  } else {
+    5i64
+  });
+  print(v0[1]);
+  spawn on(Topology::Device) {
+    fill_shared();
+  }
+  return 0i32;
+}

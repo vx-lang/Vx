@@ -1,3 +1,4 @@
+pub mod element_op;
 pub mod flat;
 pub mod generator;
 pub mod lower;

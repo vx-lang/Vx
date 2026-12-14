@@ -4559,3 +4559,50 @@ fn missing_enum_fields_keep_the_named_decline(#[case] field_count: usize, #[case
         "a missing enum storage field must keep its named decline"
     );
 }
+
+#[rstest::rstest]
+#[case("scalar", "vector")]
+#[case("vector", "unknown")]
+#[case("unknown", "vector")]
+fn a_vector_on_either_side_of_a_product_gives_its_type(#[case] lhs: &str, #[case] rhs: &str) {
+    let registry = registry_of("");
+    let mut lowerer = Lowerer::new(&registry);
+    let vector = LoweredTy::Vector {
+        elem: ElementType::U32,
+        lanes: 4,
+    };
+    lowerer.scope.insert(
+        "vector".into(),
+        Binding::Reg(Val {
+            reg: Register(0),
+            ty: vector.clone(),
+        }),
+    );
+    lowerer.scope.insert(
+        "scalar".into(),
+        Binding::Reg(Val {
+            reg: Register(1),
+            ty: LoweredTy::Scalar(ElementType::U32),
+        }),
+    );
+    let id = |name: &str| {
+        Box::new(Expr::Identifier(crate::syntax::IdentifierExpr::new(
+            name.into(),
+            crate::syntax::Span::default(),
+        )))
+    };
+    let mut product = crate::syntax::BinaryOpExpr::new(
+        id(lhs),
+        BinaryOp::Mul,
+        id(rhs),
+        crate::syntax::Span::default(),
+    );
+    product.operand_ty = Some(ElementType::U32);
+    assert!(matches!(
+        lowerer.infer_expr_ty(&Expr::BinaryOp(product)),
+        Some(LoweredTy::Vector {
+            elem: ElementType::U32,
+            lanes: 4,
+        })
+    ));
+}
