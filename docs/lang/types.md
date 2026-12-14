@@ -592,7 +592,8 @@ It prints:
 3 false 16
 ```
 
-A closure parameter with no written type takes the element type. `f` returns a number or a
+A closure parameter with no written type takes the element type. A method of a number type is a
+function too, as in Rust: `t.map(f32::sqrt)` needs no closure. `f` returns a number or a
 `bool`. The checker refuses a local variable that holds a function: write the name of the
 function, or a closure.
 
