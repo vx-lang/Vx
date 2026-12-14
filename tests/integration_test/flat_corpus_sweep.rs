@@ -188,7 +188,6 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "optimizations/pass/element_atomics_in_across_loops.vx",              // needs --machine
         "optimizations/pass/float_atomics_in_across_loops.vx",                // needs --machine
         "optimizations/pass/scoped_fences_in_across_loops.vx",                // needs --machine
-        "optimizations/pass/a_gpu_kernel_expands_vector_lookups.vx",          // needs --machine
         "optimizations/pass/reads_only_calls_in_across_loops.vx",             // needs --machine
         "optimizations/pass/lane_own_tensors_borrowed_as_mut_in_across_loops.vx", // needs --machine
         "optimizations/pass/code_after_the_blocks_runs_in_the_last_pass.vx",  // needs --machine
