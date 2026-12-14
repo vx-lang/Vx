@@ -282,19 +282,23 @@ The inner `halve(x)` meets `x > 0` from `twice_halved`'s own `requires`. The out
 from the inner call's `ensures`. A function with no `ensures` promises nothing, so the prover knows
 nothing about what it returns.
 
-**What it can reason about:** whole numbers with `+`, `-`, `*` and `%`, comparisons, `&&`, `||`
-and `!`, fields and elements of those, and calls. A fact that uses anything else, such as division,
-gives the prover nothing, and the compiler warns: "the prover ignores a condition here". A condition
-that the prover must prove is never ignored. If it uses division, the prover cannot prove it, so
-the compiler reports an error.
+**What it can reason about:** whole numbers with `+`, `-`, `*`, `/` and `%`, the bit operators `&`,
+`|` and `^` and shifts, `bool` values, comparisons, `&&`, `||` and `!`, fields and elements of
+those, and calls. A goal with `|`, `^` or a shift by a value that is not a constant gets a query of
+bits, and that query leaves out each fact with `/`. A fact that uses anything else, such as a
+float, gives the prover nothing, and the compiler warns: "the prover ignores a condition here". A
+condition that the prover must prove is never ignored. If it uses a float, the prover cannot prove
+it, so the compiler reports an error.
+
+After a loop, the prover knows the facts that its invariants and its end give. It does not know the
+other facts that the body learned.
 
 **Not yet:**
 
 - An arm of a `match` on an enum does not know which variant matched.
-- After a loop, the prover knows only the facts that its invariants and its end give. It does not
-  know the other facts that the body learned
-  ([Vx#1353](https://github.com/vx-lang/Vx/issues/1353)).
-- The prover knows only numbers, so the `c` of `if c` with `c : bool` gives no fact.
+- A contract cannot state a fact about each element of a range, or name the value that a variable
+  had when the function started. [Vx#5223](https://github.com/vx-lang/Vx/issues/5223) lists these
+  and the other steps to the verification of Lean 4.
 
 ## assert
 
