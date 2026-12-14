@@ -1,0 +1,27 @@
+// RUN: not vxc --package values=tests/modules/a_package_of_functions_that_take_values %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: not vxc -j 2 --package values=tests/modules/a_package_of_functions_that_take_values %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// Two calls with the same arguments give one value only when the callee writes only its own
+// variables. For a function of another package, the program trusts only what its signature
+// says: `plain` says nothing, so the prover refuses `with_plain`. `says_it` says
+// `writes_only()`, so the prover proves `with_says_it`.
+
+import values::numbers;
+
+fn with_plain(x : i32) -> i32
+requires x >= 0
+ensures return == 0 {
+  // CHECK: Error[E8001]
+  // CHECK-SAME: Function 'with_plain' cannot prove postcondition
+  return plain(x) - plain(x);
+}
+
+fn with_says_it(x : i32) -> i32
+requires x >= 0
+ensures return == 0 {
+  return says_it(x) - says_it(x);
+}
+
+fn main() -> i32 {
+  return with_plain(1) + with_says_it(1);
+}

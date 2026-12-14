@@ -38,6 +38,7 @@ import html
 import json
 import re
 import sys
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -64,6 +65,7 @@ DEFAULT_CARD = f"{SITE}/cards/default.png"
 CREDIT = f"{AUTHOR}, {PROJECT} (vxlang.org)"
 
 BOOK_SRC = Path("www/book/src")
+BLOG_FEED = Path("www/blog/feed.xml")
 
 # Identifiers for the schema.org graph, so the separate records on separate pages resolve to
 # one entity rather than to a new publisher per page.
@@ -123,10 +125,28 @@ def chapter_summary(src):
                 break
             continue
         para.append(stripped)
-    text = strip_markdown(" ".join(para))
+    return shorten(strip_markdown(" ".join(para)))
+
+
+def shorten(text):
+    """At most 300 characters, cut at a word."""
     if len(text) > 300:
         text = text[:297].rsplit(" ", 1)[0] + "…"
     return text
+
+
+def blog_posts():
+    """The posts in the blog's Atom feed, newest first, as (title, url, first sentence)."""
+    atom = {"a": "http://www.w3.org/2005/Atom"}
+    out = []
+    for entry in ET.parse(BLOG_FEED).getroot().findall("a:entry", atom):
+        title = entry.findtext("a:title", namespaces=atom).strip()
+        url = entry.find("a:link", atom).get("href")
+        summary = " ".join(entry.findtext("a:summary", "", namespaces=atom).split())
+        first = re.split(r"(?<=[.!?])\s+(?=[A-Z])", summary, maxsplit=1)[0]
+        out.append((title, url, shorten(first)))
+    assert out, f"no posts in {BLOG_FEED}"
+    return out
 
 
 # ---------------------------------------------------------------------------- per page
@@ -471,6 +491,55 @@ back to its source is a language nobody adopts. The full terms are at {POLICY_UR
 Everything here is under {LICENSE_NAME} ({LICENSE_URL}).
 """
 
+# The newest release, and what in it changes code written for an older Vx, which an agent may
+# know from its training data. docs/releasing.md says to update this with every release.
+RELEASE = "v0.0.7"
+RELEASE_CHANGES = [
+    (
+        "Float to integer casts saturate",
+        "docs/quick-reference.html#types",
+        "`x as i32` on a float out of range gives the nearest `i32`, and NaN gives 0, as in"
+        " Rust. `x as usize` stops the program for NaN and for a value out of range.",
+    ),
+    (
+        "Shifts take the amount modulo the width",
+        "docs/quick-reference.html#statements-and-expressions",
+        "`x << n` and `x >> n` shift by `n` modulo the bit width of `x`, as Rust release"
+        " builds do. Before, an amount at or above the width gave no defined value.",
+    ),
+    (
+        "A `match` on a number needs a `_` arm",
+        "docs/control-flow.html#match",
+        "a `match` on a number with no `_` arm cannot end a function or give a value"
+        " (E3020, E3028). Add a `_` arm.",
+    ),
+    (
+        "A suffix keeps its type",
+        "docs/quick-reference.html#types",
+        "a number literal with a suffix keeps its type as an argument. `5u64` for an `i8`"
+        " parameter is error E3003. Write `5i8` or `5`.",
+    ),
+    (
+        "More borrow errors",
+        "docs/ownership.html#owning-and-borrowing",
+        "an argument that moves the receiver of its call is E4007. An argument that assigns or"
+        " changes what its call still uses is E4009, E4003 or E4004. So are two `&mut v[i]` of"
+        " one `Vec` at once.",
+    ),
+    (
+        "New error variants",
+        "docs/files-input-time.html#files",
+        "`FileError::AlreadyExists`, `NetError::CannotBind` and `NetError::CannotBindDevice`"
+        " are new. A `match` that names each variant of these enums needs a new arm.",
+    ),
+    (
+        "Build each `.vxlib` again",
+        "docs/tooling.html#separate-compilation",
+        "the format of `.vxlib` interface files changed. Build each library again with the new"
+        " vxc.",
+    ),
+]
+
 
 def write_llms(site, pages):
     """The llmstxt.org map: what is here and where, with the request stated first."""
@@ -488,6 +557,16 @@ def write_llms(site, pages):
         "",
         f"- [Vx in one page]({SITE}/llms-small.txt): the short reference and the differences"
         " from Rust, with complete programs that compile. Read this before writing Vx.",
+        "",
+        "## The newest release",
+        "",
+        f"- [Vx {RELEASE}]({REPO}/releases/tag/{RELEASE}): the release notes. Install it with"
+        f" `curl -fsSL {SITE}/install.sh | sh`. Code written for an older Vx may need the"
+        " changes below.",
+    ]
+    for title, page, text in RELEASE_CHANGES:
+        lines.append(f"- [{title}]({SITE}/{page}): {text}")
+    lines += [
         "",
         "## Documentation",
         "",
@@ -509,6 +588,9 @@ def write_llms(site, pages):
         "",
         f"- [Blog]({SITE}/blog/): notes on the design and construction of the language.",
         f"- [Atom feed]({SITE}/blog/feed.xml)",
+    ]
+    lines += [f"- [{title}]({url}): {first}" for title, url, first in blog_posts()]
+    lines += [
         "",
         "## Optional",
         "",

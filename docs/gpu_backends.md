@@ -24,7 +24,7 @@ A backend is three pieces. The NVIDIA backend is the worked example for each.
    `gpu.module`, which no vendor owns. From there, `deviceImageOf()` in
    `src/dialect/VxLowering.cpp` runs the NVVM passes and produces PTX. A new
    backend adds a sibling of that function producing its own image format
-   (for example SPIR-V; see "SYCL first" below for the route).
+   (for example SPIR-V; see "SYCL and Level Zero" below for the route).
 1. **A runtime dispatch library.** Compiled programs call a small C interface
    (`include/vx_hardware_runtime.h`): allocate and copy in, launch a kernel,
    wait, copy out, free. `runtime/cuda_dispatch.cpp` is the CUDA
@@ -38,9 +38,9 @@ The language, the type checker, and the placement rules (`transfer`, memory
 spaces, capacity checks) are the same for every backend. Two settled
 decisions:
 
-- **Matmul goes to a vendor library** (cuBLAS today; oneMKL would be the
-  Intel parallel). A hand-tiled GEMM loses to the vendor one, so generated
-  kernels are for everything else.
+- **Matmul goes to a vendor library** (cuBLAS on NVIDIA, oneMKL on Intel). A
+  hand-tiled GEMM loses to the vendor one, so generated kernels are for
+  everything else.
 - **A device limitation is a compile error, never a silent change.** A device
   that lacks f64 declares `dtypes:` without it, and placing an f64 tensor
   there is error E6026 before anything runs (`fleet/m4-uma.vx` already does
@@ -55,7 +55,7 @@ decisions:
 | NVIDIA | `gpu` dialect → NVVM → PTX; cuBLAS for matmul | working for placed kernels; completion tracked in #251 |
 | Apple GPU | `gpu` dialect → structured `scf` → Metal Shading Language, compiled by Metal at run time | working for placed kernels on `fleet/m4-uma.vx`; see "The Apple GPU" below |
 | Apple GPU / ANE, matmul | library routing (MPS, CoreML) | working for the routed patterns |
-| Intel XPU | kernel SPIR-V, SYCL runtime, oneMKL for matmul | the first community backend, offered by a contributor; planning in #1137 |
+| Intel XPU | kernel SPIR-V loaded through Level Zero, and oneMKL on a SYCL queue for matmul | working for placed kernels on `fleet/arc-a770.vx`, the first community backend. The SPIR-V images also run on a CPU through PoCL. Tracked in #1374 |
 | Vulkan | shader SPIR-V | later: the shader model fights a language with raw pointers, and there is no vendor BLAS — see below |
 | AMD | ROCDL | machine file exists (`fleet/mi300x.vx`); no backend yet. Likely the cheapest backend after the shared work — ROCDL sits close to the NVVM path, hipBLASLt parallels cuBLAS — and a maintainer priority when hardware access appears |
 | TPU | — | not planned: there is no native route, since the vendor compiler stack is closed. Emitting StableHLO for a PJRT plugin is a public route, but a different kind of backend than the three pieces above |
@@ -104,9 +104,9 @@ copy. `--emit-msl` writes the MSL and the same manifest as `--emit-ptx`.
   a buffer, and the thread ends. The wait that finishes the launch prints the assert's message and
   stops the program, as a failed assert on NVIDIA stops it at the next wait.
 - The element atomics of `core::sync::atomic` work on `i32` and `u32` tensors in device and
-  shared memory, with the order `Relaxed`. Metal atomics take only `memory_order_relaxed`. So an
-  acquire fence follows each atomic that reads, because Vx makes each `Relaxed` read an
-  `Acquire` read (`docs/lang/semantics.md`, section 2.5). MSL has only a weak compare-and-swap,
+  shared memory, with the order `Relaxed`. Metal atomics take only `memory_order_relaxed`. So a
+  fence follows each atomic that reads, because Vx makes each `Relaxed` read an `Acquire` read
+  (`docs/lang/semantics.md`, section 2.5). MSL has only a weak compare-and-swap,
   so the printed code runs it again after a failure that changed nothing. Another order, an
   atomic on a 64-bit integer or a float, and an atomic on memory of one thread are compile errors
   that give the reason. The Apple GPU has 64-bit atomics only for min and max, and they do not
@@ -148,14 +148,15 @@ directory. Each other kernel runs on the CPU.
   file declares with `arch: x86_64` or `arch: aarch64` is the CPU. Any other declared topology
   counts as a device.
 
-**SYCL first.** The first community backend targets Intel GPUs through the
-SYCL runtime. Vx still compiles each kernel itself, to SPIR-V; the dispatch
-library loads that SPIR-V into a SYCL kernel bundle and launches it on a
-`sycl::queue`. SYCL is the runtime and not a compile target: Vx's checker
-already does the job SYCL's C++ layer does, so Vx does not generate SYCL C++.
-The runtime is chosen over calling Level Zero directly because oneMKL, the
-vendor library that matmul goes to (see above), takes a `sycl::queue`: a backend that calls oneMKL
-uses SYCL either way. Level Zero is what SYCL runs on underneath.
+**SYCL and Level Zero.** The first community backend targets Intel GPUs. Vx
+compiles each kernel itself, to SPIR-V. SYCL is a runtime here and not a
+compile target: Vx's checker already does the job SYCL's C++ layer does, so Vx
+does not generate SYCL C++. The dispatch library (`runtime/xpu_dispatch.cpp`)
+uses two runtimes. oneMKL, the vendor library that matmul goes to (see above),
+takes a `sycl::queue`. But SYCL has no public way to load raw SPIR-V bytes, so
+the library loads each image through Level Zero, the layer SYCL runs on. It
+loads the image into the Level Zero context of its own `sycl::queue`, so the
+kernels, the memory and oneMKL share one context and one device.
 
 Kernel SPIR-V and shader SPIR-V are different dialects, and the difference
 decides which runtimes a kernel can go to:
@@ -177,12 +178,12 @@ decides which runtimes a kernel can go to:
 A Vulkan runtime can come later under the same device-image machinery.
 
 **The route to kernel SPIR-V.** `convert-gpu-to-llvm-spv{use-64bit-index=true}`
-lowers a Vx kernel to the LLVM dialect with SPIR-V calling conventions; with
-`llvm.target_triple = "spirv64-unknown-unknown"`, `llc -mtriple=spirv64`
-turns it into SPIR-V, as text by default, so a test can FileCheck it. This
-gives a SPIR-V module for a real Vx kernel today, but not yet one that
-`spirv-val` accepts: shared-work items 3 and 4 below are what stands between
-the two. Neither of the other two routes gets that far. `convert-gpu-to-spirv`
+lowers a Vx kernel to the LLVM dialect with SPIR-V calling conventions.
+`vxc` then runs LLVM's `spirv64-unknown-unknown` target in its own process
+(`serializeSpirv` in `src/dialect/VxLowering.cpp`) and writes a binary module,
+so it needs no external `llc`. Shared-work items 3 and 4 below stood between
+this route and a module that `spirv-val` accepts, and both are done. Neither
+of the other two routes gets that far. `convert-gpu-to-spirv`
 expects structured control flow where Vx has a CFG, and replaces a memref
 with a runtime array that drops its shape and strides. The XeVM pipeline
 (`--gpu-lower-to-xevm-pipeline`) wraps the kernel body in a region that must
@@ -224,6 +225,14 @@ without the hardware can check. The tiers, modeled on Rust's target tiers:
 These are the places where the compiler currently assumes NVIDIA is the only
 device target. Each gets its own issue; they are vendor-neutral, so they keep
 their value whichever backend lands first.
+
+Status after the Intel backend (#1374): items 2 to 5 are done, in #1918,
+#1473, #2446 and #1474. Item 1 is done for a program whose GPU kernels share
+one architecture: the device pipeline follows the declared `arch:` (#1842).
+Item 6 is still open. For item 7, `scripts/tools/vx_xpu_conformance.sh`
+compares results on the Arc with the CPU, a oneMKL matmul included, and
+`tests/integration_test/spirv_images_on_pocl.rs` compares every SPIR-V image
+with its host copy.
 
 1. **Kernels all land in one module, for one arch.** `materializeGpuKernels`
    in `src/dialect/VxLowering.cpp` only clones kernels whose `arch:` is

@@ -1,0 +1,37 @@
+// A no-write function can call a resolved method with the same contract.
+// RUN: vxc %s --emit-mlir 2>&1 | FileCheck %s --check-prefix=CHECK --implicit-check-not=Error
+// RUN: vxc %s -j 2 --emit-mlir 2>&1 | FileCheck %s --check-prefix=CHECK --implicit-check-not=Error
+// RUN: vxc %s -O3 2>/dev/null | FileCheck %s --check-prefix=ANSWER
+// CHECK: call @{{.*}}twice
+// ANSWER: {{^}}42{{$}}
+
+struct Number {
+  value: i32
+}
+
+fn with_method(value: Number) -> i32
+ensures writes_only()
+{
+  return value.twice();
+}
+
+impl Number {
+  pub fn plus_one(self: Number) -> i32
+  ensures writes_only()
+  {
+    return self.value + 1;
+  }
+
+  pub fn twice(self: Number) -> i32
+  ensures writes_only()
+  {
+    return self.plus_one() * 2;
+  }
+}
+
+fn main() -> i32 {
+  print(with_method(Number {
+    value: 20
+  }));
+  return 0;
+}

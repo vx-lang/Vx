@@ -1,0 +1,23 @@
+// A `for` loop walks over the elements of a vector by reference, and the body moves each element
+// out through the reference.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/borrowck-for-loop-correct-cmt-for-pattern.rs.
+//
+// RUST: E0507
+// VX: E4008
+import std::vec;
+
+struct B {
+  n : Vec<i64>,
+}
+
+fn main() -> i32 {
+  let mut v = Vec<B>::new();
+  v.push(B {
+    n : Vec<i64>::new()
+  });
+  for a in v.iter() {
+    let b = *a;
+    println!("{}", b.n.len());
+  }
+  return 0;
+}

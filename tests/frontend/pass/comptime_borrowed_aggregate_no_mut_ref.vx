@@ -42,7 +42,7 @@ fn main(n : i32) -> i32 {
 // CHECK:     %c7_i32 = arith.constant 7 : i32
 // CHECK:     return %c7_i32 : i32
 // CHECK:   }
-// CHECK:   func.func @read(%arg0: !llvm.ptr {llvm.readonly}) -> i32 {
+// CHECK:   func.func @read(%arg0: !llvm.ptr {llvm.noalias, llvm.readonly}) -> i32 {
 // CHECK:     %0 = llvm.getelementptr %arg0[0, 0] : (!llvm.ptr) -> !llvm.ptr, !llvm.struct<(i32)>
 // CHECK:     %1 = llvm.load %0 : !llvm.ptr -> i32
 // CHECK:     return %1 : i32

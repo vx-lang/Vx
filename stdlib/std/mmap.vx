@@ -1,11 +1,17 @@
-
+import core::ptr;
 
 extern {
   /// C's `mmap`: map `length` bytes of `fd` into memory.
   ///
-  /// Answers `MAP_FAILED` rather than null on failure, which is -1 cast to a pointer and
-  /// which Vx cannot test for (Vx#714). `prot` and `flags` are the platform's.
+  /// On failure it returns `MAP_FAILED`, not null. `MAP_FAILED` is -1 cast to a pointer, and
+  /// `mapping_failed` tests for it. `prot` and `flags` are the platform's.
   pub fn mmap(addr: *mut i8, length: i64, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut i8;
   /// C's `munmap`: unmap a region previously mapped. 0, or -1 on failure.
   pub fn munmap(addr: *mut i8, length: i64) -> i32;
+}
+
+/// True when `p` is `MAP_FAILED`, the value that `mmap` returns when it fails.
+pub fn mapping_failed(p : *mut i8) -> bool {
+  // The -1 must have the width of a pointer. An `i32` -1 does not give the same pointer.
+  return eq(p as *const i8, unsafe { -1i64 as *const i8 });
 }

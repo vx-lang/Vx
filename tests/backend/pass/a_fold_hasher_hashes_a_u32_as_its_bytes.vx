@@ -1,0 +1,74 @@
+//===- a_fold_hasher_hashes_a_u32_as_its_bytes.vx - Vx Compiler ---*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `FoldHasher::write_u32` writes 4 bytes at once, lowest byte first.
+//
+// - prefix: writing a `u32` gives the same hash as writing its 4 bytes after 0 to 7 prior bytes,
+//   both right away and after one more byte follows.
+// - after_word: the same check after a full 8-byte word, covering `write_u64` then `write_u32`.
+//
+// EXPECT: prefix true true true true true true true true | after_word true
+
+import core::hash;
+import core::hash::traits;
+
+fn matches_bytes(prefix_len : i32) -> bool {
+  // 0xf4030201 is the bytes 1, 2, 3, 244, lowest first.
+  let value : u32 = 4093837825u32;
+  let mut by_u32 = FoldHasher::with_seeds(5u64, 7u64);
+  let mut by_bytes = FoldHasher::with_seeds(5u64, 7u64);
+  for b in 0..prefix_len {
+    let byte : u8 = (20 + b) as u8;
+    let _x = by_u32.write_u8(byte);
+    let _y = by_bytes.write_u8(byte);
+  }
+  let _w = by_u32.write_u32(value);
+  let _b0 = by_bytes.write_u8(1u8);
+  let _b1 = by_bytes.write_u8(2u8);
+  let _b2 = by_bytes.write_u8(3u8);
+  let _b3 = by_bytes.write_u8(244u8);
+  let same_now = by_u32.finish() == by_bytes.finish();
+  let _next_u32 = by_u32.write_u8(99u8);
+  let _next_bytes = by_bytes.write_u8(99u8);
+  let same_after = by_u32.finish() == by_bytes.finish();
+  return same_now && same_after;
+}
+
+fn matches_bytes_after_word() -> bool {
+  // 0x0807060504030201 is the bytes 1 to 8, lowest first.
+  let word : u64 = 578437695752307201u64;
+  // 0xf4030201 is the bytes 1, 2, 3, 244, lowest first.
+  let value : u32 = 4093837825u32;
+  let mut by_u32 = FoldHasher::with_seeds(5u64, 7u64);
+  let mut by_bytes = FoldHasher::with_seeds(5u64, 7u64);
+  let _w0 = by_u32.write_u64(word);
+  for b in 1..9 {
+    let _b = by_bytes.write_u8(b as u8);
+  }
+  let _w1 = by_u32.write_u32(value);
+  let _b0 = by_bytes.write_u8(1u8);
+  let _b1 = by_bytes.write_u8(2u8);
+  let _b2 = by_bytes.write_u8(3u8);
+  let _b3 = by_bytes.write_u8(244u8);
+  let same_now = by_u32.finish() == by_bytes.finish();
+  let _next_u32 = by_u32.write_u8(99u8);
+  let _next_bytes = by_bytes.write_u8(99u8);
+  let same_after = by_u32.finish() == by_bytes.finish();
+  return same_now && same_after;
+}
+
+fn main() -> i32 {
+  print!("prefix");
+  for n in 0..8 {
+    print!(" ");
+    print(matches_bytes(n));
+  }
+  print!(" | after_word ");
+  print(matches_bytes_after_word());
+  println!("");
+  return 0;
+}

@@ -1,0 +1,229 @@
+//===- arena.vx - Vx Standard Library ------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `Arena<T>` holds many values of one type that go away together, as the arenas of Rust's
+// `la-arena` and `id-arena` crates do. `alloc` puts a value in the arena and gives its
+// `ArenaRef<T>`, a small index that is `Copy`. A value can hold the `ArenaRef`s of other values,
+// so a tree or a graph lives in one buffer, with no allocation for each value. `clear` drops
+// every value at once and keeps the memory for the next ones.
+//
+// `RefArena<T>` gives a reference `&T` in place of an index, as Rust's `typed-arena` and
+// `bumpalo` do. A value can hold references to other values, so a read follows a pointer, with
+// no index check. Each reference keeps the arena borrowed. So the checker refuses `clear`, a move
+// or a drop of the arena while a reference from it is still in use.
+import core::option;
+import core::ptr;
+import std::alloc;
+import std::vec;
+
+/// The place of a value in an `Arena<T>`. Each `alloc` gives the next one.
+///
+/// An `ArenaRef` is an index, so it holds no borrow of its arena. With another arena, or after
+/// `clear`, it gives the value at the same index, or it stops the program when there is none. It
+/// never reads memory outside an arena.
+struct ArenaRef<T> {
+  index : i32,
+}
+
+impl<T> Copy for ArenaRef<T> {}
+
+impl<T> ArenaRef<T> {
+  /// The index of the value: 0 for the first `alloc` after `new` or `clear`.
+  pub fn index(self : ArenaRef<T>) -> i32 {
+    return self.index;
+  }
+}
+
+/// Stops the program for an `ArenaRef` with no value. The message stays in this function, out of
+/// `get` and `get_mut`, so that LLVM can inline them.
+fn arena_has_no_value(index : i32, len : i32) -> ! {
+  eprintln!("Arena: no value at index {}: the arena holds {} values", index, len);
+  panic("Arena: no value at this ArenaRef");
+}
+
+/// Values of type `T`, in one buffer that grows as it needs.
+struct Arena<T> {
+  values : Vec<T>,
+}
+
+impl<T> Arena<T> {
+  /// An empty arena.
+  pub fn new() -> Arena<T> {
+    return Arena<T> {
+      values : Vec<T>::new()
+    };
+  }
+
+  /// An empty arena with room for `capacity` values before it has to grow.
+  pub fn with_capacity(capacity : i32) -> Arena<T> {
+    return Arena<T> {
+      values : Vec<T>::with_capacity(capacity)
+    };
+  }
+
+  /// Puts `value` in the arena and gives its place.
+  pub fn alloc(self : &mut Arena<T>, value : T) -> ArenaRef<T> {
+    let index = self.values.len();
+    self.values.push(value);
+    return ArenaRef<T> {
+      index : index
+    };
+  }
+
+  /// The value at `r`.
+  ///
+  /// # Panics
+  ///
+  /// When the arena has no value at `r`.
+  pub fn get(self : &Arena<T>, r : ArenaRef<T>) -> &T {
+    if r.index >= self.values.len() {
+      arena_has_no_value(r.index, self.values.len());
+    }
+    return self.values.get_ref(r.index);
+  }
+
+  /// The value at `r`, to change it.
+  ///
+  /// # Panics
+  ///
+  /// When the arena has no value at `r`.
+  pub fn get_mut(self : &mut Arena<T>, r : ArenaRef<T>) -> &mut T {
+    if r.index >= self.values.len() {
+      arena_has_no_value(r.index, self.values.len());
+    }
+    return &mut self.values[r.index];
+  }
+
+  /// How many values the arena holds.
+  pub fn len(self : &Arena<T>) -> i32 {
+    return self.values.len();
+  }
+
+  /// Whether the arena holds no value.
+  pub fn is_empty(self : &Arena<T>) -> bool {
+    return self.values.is_empty();
+  }
+
+  /// Drops every value. The memory stays, so the next values need no allocation until there
+  /// are more of them than before.
+  pub fn clear(self : &mut Arena<T>) -> void {
+    self.values.clear();
+  }
+}
+
+/// The state of a `RefArena<T>`. It is on the heap, so that `alloc` can change it through a
+/// shared reference.
+struct RefArenaState<T> {
+  // The next free place in the chunk in use, and the end of that chunk.
+  next : *mut T,
+  end : *mut T,
+  // Each chunk that the arena allocated. A chunk never moves, so a reference into it stays
+  // valid until `clear` or the drop of the arena.
+  chunks : Vec<*mut T>,
+  // The index of the chunk in use, or -1 before the first `alloc`.
+  chunk : i32,
+}
+
+/// Values of type `T` in chunks of memory that never move. `alloc` gives a reference to the
+/// value, which stays valid while the arena lives and is not cleared.
+///
+/// `T` must be `Copy`, so the arena drops no value. A type with `drop` could read, in its
+/// `drop`, a value of the arena that is already gone.
+///
+/// `alloc` changes the arena through a shared reference, so the arena is not `Sync`: each task
+/// needs an arena of its own.
+struct RefArena<T> {
+  state : *mut RefArenaState<T>,
+}
+
+/// The number of values in chunk `k`: 256 in the first one, twice as many in each next one, and at
+/// most 1048576.
+fn ref_arena_chunk_len(k : i32) -> i64 {
+  if k >= 12 {
+    return 1048576;
+  }
+  return 256i64 << (k as i64);
+}
+
+/// Makes the next chunk the chunk in use. It reuses a chunk from before `clear`, or allocates a
+/// new one. It is out of `alloc`, so that LLVM can inline `alloc`.
+fn ref_arena_next_chunk<T>(s : *mut RefArenaState<T>) -> void {
+  unsafe {
+    let k = (*s).chunk + 1;
+    if k == (*s).chunks.len() {
+      let fresh : *mut T = vec_alloc(sizeof<T>(), ref_arena_chunk_len(k), heap_align<T>());
+      (*s).chunks.push(fresh);
+    }
+    let c : *mut T = (*s).chunks.get(k);
+    (*s).chunk = k;
+    (*s).next = c;
+    (*s).end = add_mut(c, ref_arena_chunk_len(k) as usize);
+  }
+}
+
+impl<T : Copy> RefArena<T> {
+  /// An empty arena. It allocates its first chunk at the first `alloc`.
+  pub fn new() -> RefArena<T> {
+    let p : *mut RefArenaState<T> = alloc(sizeof<RefArenaState<T>>(), 16);
+    if is_null_mut(p) {
+      panic("RefArena: out of memory");
+    }
+    unsafe {
+      write(p, RefArenaState<T> {
+        next : null_mut(), end : null_mut(), chunks : Vec<*mut T>::new(), chunk : -1
+      });
+    }
+    return RefArena<T> {
+      state : p
+    };
+  }
+
+  /// Puts `value` in the arena and gives a reference to it. The reference keeps the arena
+  /// borrowed while it is in use.
+  pub fn alloc(self : &RefArena<T>, value : T) -> &T {
+    let s = self.state;
+    unsafe {
+      // A value of zero bytes needs no place. Each one gets the same aligned address.
+      if sizeof<T>() == 0 {
+        return &*(vec_align() as *mut T);
+      }
+      if eq((*s).next as *const T, (*s).end as *const T) {
+        ref_arena_next_chunk(s);
+      }
+      let p = (*s).next;
+      write(p, value);
+      (*s).next = add_mut(p, 1);
+      return &*p;
+    }
+  }
+
+  /// Makes the arena empty. It keeps the chunks for the next values. A reference from the arena
+  /// must not be in use, so the checker refuses `clear` while one is.
+  pub fn clear(self : &mut RefArena<T>) -> void {
+    let s = self.state;
+    unsafe { (*s).chunk = -1; (*s).next = null_mut(); (*s).end = null_mut(); }
+  }
+}
+
+impl<T> Drop for RefArena<T> {
+  /// Frees each chunk and the state. `T` is `Copy`, so no value needs a drop.
+  fn drop(self : &mut RefArena<T>) -> void {
+    let s = self.state;
+    unsafe {
+      if sizeof<T>() > 0 {
+        for k in 0..(*s).chunks.len() {
+          let c : *mut i8 = (*s).chunks.get(k);
+          dealloc(c, heap_align<T>());
+        }
+      }
+      let state : RefArenaState<T> = read(s as *const RefArenaState<T>);
+      drop(state);
+      let p : *mut i8 = s;
+      dealloc(p, 16);
+    }
+  }
+}

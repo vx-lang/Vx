@@ -23,6 +23,10 @@ lists what to change. Each item shows the Rust form and the Vx form.
 - **`self` has a type.** `fn get(&self)` is `fn get(self : &Self)`, `&mut self` is
   `self : &mut Self`, and `self` is `self : Self`. The type's own name works too:
   `self : &Point`.
+- **No lifetime markers.** `fn first<'a>(v: &'a Vec<i64>) -> &'a i64` is
+  `fn first(v : &Vec<i64>) -> &i64`, and `struct Cursor<'a>` is `struct Cursor`. The compiler
+  finds what a result borrows in the body of the function.
+  [Borrow checking in Vx](borrow-checking.md) explains how.
 - **`#[track_caller]` is a parameter.** End the parameters with `at : Caller`
   (`import core::panic;`). A call that leaves the argument out passes its own place, in
   `at.location`: a `Location` with `file`, `line` and `column`. To report the place of your own
@@ -31,19 +35,27 @@ lists what to change. Each item shows the Rust form and the Vx form.
 - **Closure parameters have types.** `|x| x + 1` is `| x : i64 | x + 1`.
 - **No `async`, and no tokio.** A `tasks` block and `spawn` start tasks, and a function that waits
   is a normal function. [Writing parallel code](writing-parallel-code.md) maps tokio to Vx.
+- **A `Mutex` has no poisoning.** `m.lock().unwrap()` is `m.lock()`. A `panic` stops the program
+  and does not unwind, so no task sees a value that a panic left half changed. There is no
+  `catch_unwind`. [A panic does not unwind](errors.md#a-panic-does-not-unwind) says why.
 - **No `impl Trait` parameters.** `fn show(g : &impl Area)` is `fn show<T : Area>(g : &T)`.
 - **An impl is for the type itself.** `impl Area for &Rect` and `impl Area for *const Rect` are
   errors. Write `impl Area for Rect`.
 
 ## Types and values
 
-- **No turbofish.** `Vec::<i32>::new()` is `Vec<i32>::new()`.
+- **No turbofish.** `Vec::<i32>::new()` is `Vec<i32>::new()`. After the name of a variable or a
+  parameter, `<` is a comparison, so `f(a < b, c > (d))` passes two `bool`s. After any other name,
+  `<` starts the type arguments.
 - **An enum variant is written with its type.** `Some(3)` is `Option<i64>::Some(3)`, and `None` is
   `Option<i64>::None()`. `Option` comes from `import core::option;`.
 - **An integer variable with no written type is `i32`.** Rust reads `let mut total = 0;` as an
   `i64` when `i64`s are added to it later. Vx does not, so write `let mut total : i64 = 0;`.
 - **Arrays are tensors.** `[i32; 4]` is `Tensor<i32, [4]>`. The shape is part of the type, and a
   `?` marks a size known only at run time: `Tensor<f32, [?, ?]>`.
+- **`&v[a..b]` is `v.slice(a, b)`.** It gives a `Slice<T>` (`import core::slice;`), which borrows
+  `v` as a `&[T]` does. `s[i]`, `s.len()`, `==` and hashing work on it, so it can be a `HashMap`
+  key. Vx has no `&[T]` type yet, and an assignment moves a `Slice` instead of copying it.
 - **The atomic orders are `AtomicOrdering`**, because `Ordering` is the result of a comparison.
   A `Relaxed` read is compiled as an `Acquire` read, so no value comes out of thin air.
   `-fweak-relaxed-atomics` gives Rust's `Relaxed`. See

@@ -1,0 +1,103 @@
+//===- an_argument_that_moves_the_receiver_of_its_call.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+//
+// A call uses its receiver after its arguments run, and an index uses the indexed
+// value after the index runs. In `v.push(take(v))`, `take` frees the buffer of `v`,
+// and `push` then writes into the freed buffer. So an argument or an index must not
+// move the value that the call or the index uses.
+
+import std::vec;
+
+struct Holder {
+  v : Vec<i64>,
+}
+
+fn take(v : Vec<i64>) -> i32 {
+  return v.len() - 1;
+}
+
+fn take_holder(h : Holder) -> i64 {
+  return h.v.len() as i64;
+}
+
+fn take_tensor(t : Tensor<i64, [2]>) -> i32 {
+  return 0;
+}
+
+fn take_grid(g : Vec<Vec<i64>>) -> i32 {
+  return g.len() - 1;
+}
+
+fn one() -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(1i64);
+  return v;
+}
+
+fn grid() -> Vec<Vec<i64>> {
+  let mut g = Vec<Vec<i64>>::new();
+  g.push(one());
+  return g;
+}
+
+fn push_moves_its_receiver() -> i64 {
+  let mut v = one();
+  // CHECK: Error[E4007] at {{.*}}.vx:[[@LINE+1]]:3: `v` is moved by an argument of a call on `v`, and the call uses `v` after the move
+  v.push(take(v) as i64);
+  return 0i64;
+}
+
+fn get_moves_its_receiver() -> i64 {
+  let v = one();
+  // CHECK: Error[E4007] at {{.*}}.vx:[[@LINE+1]]:10: `v` is moved by an argument of a call on `v`, and the call uses `v` after the move
+  return v.get(take(v));
+}
+
+fn the_receiver_is_a_field_of_the_moved_struct() -> i64 {
+  let mut h = Holder {
+    v : one()
+  };
+  // CHECK: Error[E4007] at {{.*}}.vx:[[@LINE+1]]:3: `h` is moved by an argument of a call on `h.v`, and the call uses `h.v` after the move
+  h.v.push(take_holder(h));
+  return 0i64;
+}
+
+fn a_mut_index_moves_its_vector() -> i64 {
+  let mut v = one();
+  // CHECK: Error[E4007] at {{.*}}.vx:[[@LINE+1]]:16: `v` is moved by an argument of a call on `v`, and the call uses `v` after the move
+  let r = &mut v[take(v)];
+  *r = 2i64;
+  return 0i64;
+}
+
+fn an_index_write_moves_its_vector() -> i64 {
+  let mut v = one();
+  // CHECK: Error[E4007] at {{.*}}.vx:[[@LINE+1]]:3: `v` is moved by an argument of a call on `v`, and the call uses `v` after the move
+  v[take(v)] = 2i64;
+  return 0i64;
+}
+
+fn an_index_moves_its_tensor() -> i64 {
+  let t : Tensor<i64, [2]> = [1i64, 2i64];
+  // CHECK: Error[E4007] at {{.*}}.vx:[[@LINE+1]]:10: `t` is moved by the index into `t`, and the index uses `t` after the move
+  return t[take_tensor(t)];
+}
+
+// The borrow of `g[0]` already reports this move, so it gets one error, not two.
+fn a_move_under_two_indexes_is_reported_once() -> i64 {
+  let mut g = grid();
+  // CHECK: Error[E4007] at {{.*}}.vx:[[@LINE+2]]:18: `g` is moved while it is borrowed, and the borrow is used after the move
+  // CHECK-NOT: is moved by
+  g[0][take_grid(g)] = 2i64;
+  return 0i64;
+}
+
+fn main() -> i32 {
+  return 0;
+}

@@ -14,7 +14,7 @@ import std::string;
 import std::vec;
 
 fn main() -> i32 {
-  let s = unsafe { String::from_c_str("zero") };
+  let s = String::from_literal("zero");
   // CHECK: {{^}}start{{$}}
   println!("start");
   // CHECK-NEXT: {{^}}zero{{$}}
@@ -22,7 +22,7 @@ fn main() -> i32 {
   // CHECK-NEXT: {{^}}1 zero{{$}}
   println!("{} {}", 1, &s);
   let mut v = Vec<String>::new();
-  v.push(unsafe { String::from_c_str("one") });
+  v.push(String::from_literal("one"));
   // CHECK-NEXT: {{^}}one{{$}}
   println!("{}", v.get_ref(0));
   let r = &s;

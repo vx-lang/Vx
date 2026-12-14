@@ -33,13 +33,13 @@ import std::string;
 import tests::modules::a_package_that_reads_and_builds_strings;
 
 fn main() -> i32 {
-  let accent = unsafe { String::from_c_str("héllo") };
+  let accent = String::from_literal("héllo");
   show_bytes(&accent);
-  let spaced = unsafe { String::from_c_str("a b  c") };
+  let spaced = String::from_literal("a b  c");
   println!("{} spaces", count_spaces(&spaced));
 
-  let hello = unsafe { String::from_c_str("hello") };
-  let world = unsafe { String::from_c_str("world") };
+  let hello = String::from_literal("hello");
+  let world = String::from_literal("world");
   let joined = join(&hello, &world);
   println!("{} bytes", joined.len());
   println!("{}", joined);

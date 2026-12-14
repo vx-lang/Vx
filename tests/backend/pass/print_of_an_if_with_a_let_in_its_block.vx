@@ -1,0 +1,43 @@
+//===- print_of_an_if_with_a_let_in_its_block.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// print of an if whose block has a let must still know the type of the if. The
+// legacy code generator used to fail with ParseType when the if was a direct argument,
+// because a statement-position print(..); had expected type none. Binding the if
+// first, then printing the name, already worked with both code generators. The
+// same fix covers a print of a match whose arm has a let.
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}3{{$}}
+// CHECK-NEXT: {{^}}3{{$}}
+// CHECK-NEXT: {{^}}7{{$}}
+
+fn main() -> i32 {
+  print(if true {
+    let w = 3i64; w
+  } else {
+    0i64
+  });
+  print("\n");
+  let n = if true {
+    let w = 3i64; w
+  } else {
+    0i64
+  };
+  print(n);
+  print("\n");
+  print(match true {
+    true => {
+      let w = 7i64;
+      w
+    }
+    false => 0i64
+  });
+  print("\n");
+  return 0;
+}

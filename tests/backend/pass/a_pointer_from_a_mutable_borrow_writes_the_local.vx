@@ -1,0 +1,26 @@
+//===- a_pointer_from_a_mutable_borrow_writes_the_local.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `&mut x` gives the right to write `x`, so a pointer made from it proves `valid(p, 1)` for a
+// `*mut` parameter. The program compiles with no `unsafe` in `main`, and the call changes `x`.
+//
+// EXPECT: 0 88
+
+// A safe function that writes through `p`. Its `unsafe` block relies on the `requires`.
+fn poke(p : *mut u8, n : i64) -> i32
+requires valid(p, n) {
+  unsafe { p[0] = 88u8; }
+  return 0;
+}
+
+fn main() -> i32 {
+  let mut x : u8 = 1u8;
+  let p : *mut u8 = &mut x;
+  let r = poke(p, 1i64);
+  println!("{} {}", r, x);
+  return 0;
+}

@@ -1,0 +1,25 @@
+//===- no_trusted_code_refuses_a_macro_that_hands_out_every_right.vx - Vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc --package writer=tests/modules/a_package_with_macros_that_write_trusted_code --no-trusted-code writer %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc --package writer=tests/modules/a_package_with_macros_that_write_trusted_code %s 2>&1 | FileCheck %s --check-prefix=ALLOWED
+//
+// The macro `all_rights` of the package `writer` calls `root_of_the_program()` in an `unsafe`
+// block. `main` takes no `Root`, but it gets every right of the program from the macro.
+// `vxc --no-trusted-code writer` refuses the block. Without the flag, the program runs.
+import writer::rights;
+
+fn main() -> i32 {
+  let r = all_rights!();
+  println_s!(&r.stdout, "main printed with a right that it did not take");
+  return 0;
+}
+
+// CHECK: Error[E5003] at {{.*}}a_package_with_macros_that_write_trusted_code/rights.vx:14:5: `--no-trusted-code writer` refuses trusted code in the package `writer`, and this is an `unsafe` block
+// CHECK: Semantic check failed on '{{.*}}no_trusted_code_refuses_a_macro_that_hands_out_every_right.vx': 1 error(s) emitted
+
+// ALLOWED: main printed with a right that it did not take

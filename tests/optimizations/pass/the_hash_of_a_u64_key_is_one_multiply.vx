@@ -1,0 +1,33 @@
+//===- the_hash_of_a_u64_key_is_one_multiply.vx - Vx Compiler --*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The hash of a `u64` key, as `HashMap` makes it, is one multiply with a 128-bit product.
+// `seed1` goes into the multiply unchanged because the byte count wraps its top byte to 0 for an
+// 8-byte key.
+//
+// RUN: vxc %s -O3 --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | opt -passes='default<O3>' -S | FileCheck %s
+// CHECK-LABEL: define {{.*}} @hash_of(
+// CHECK-SAME: i64 %{{[0-9a-zA-Z_.]+}}, i64 %{{[0-9a-zA-Z_.]+}}, i64 %[[SEED1:[0-9a-zA-Z_.]+]])
+// CHECK-NOT: mul {{.*}}i128
+// CHECK: %[[WIDE_SEED1:[0-9a-zA-Z_.]+]] = zext i64 %[[SEED1]] to i128
+// CHECK-NOT: mul {{.*}}i128
+// CHECK: mul nuw i128 {{.*}}%[[WIDE_SEED1]]{{(,|$)}}
+// CHECK-NOT: mul {{.*}}i128
+// CHECK: {{^}}}
+import core::hash;
+import core::hash::traits;
+
+fn hash_of(key : u64, seed0 : u64, seed1 : u64) -> u64 {
+  let mut h = FoldHasher::with_seeds(seed0, seed1);
+  let _w = h.write_u64(key);
+  return h.finish();
+}
+
+fn main() -> i32 {
+  print(hash_of(1u64, 2u64, 3u64));
+  return 0;
+}

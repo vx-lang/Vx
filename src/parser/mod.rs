@@ -1,5 +1,6 @@
 pub mod decl;
 pub mod expr;
+pub(crate) mod formatting;
 pub mod macro_expand;
 pub mod stmt;
 mod tuple_match;
@@ -113,12 +114,28 @@ pub struct Parser<'a> {
     match_is_statement: bool,
     /// Inside an impl block, the type the impl is for: what `Self` means there.
     impl_self: Option<crate::syntax::Type>,
+    /// Where each piece of syntax is, for the formatter. `None` when the compiler parses.
+    recorder: Option<Vec<formatting::SyntaxRecord>>,
     /// The first token of an expression that a block follows, such as the condition of an `if`.
     /// Outside brackets there, a name and `{` are the name and the block, not a struct literal.
     block_follows: Option<usize>,
     /// Set while the parser reads the type of a parameter of a function with a body: only there
     /// can `?n` give a run-time extent a name.
     extent_names_allowed: bool,
+    /// For each token, the number of `{` around it. A `}` has the depth after it.
+    brace_depth: Vec<u32>,
+    /// The variables and parameters that the parser has read: the name, the token where its
+    /// scope starts, and the depth of that scope. `a < b` after such a name is a comparison.
+    locals: Vec<(String, usize, u32)>,
+    /// Set while a constant generic argument is parsed outside parentheses. Two adjacent `>`
+    /// then close the brackets of nested generics, as in `Pair<i64, Grid<4>>`, instead of
+    /// forming a shift. Inside parentheses a shift is still a shift: `Grid<(N >> 1)>`.
+    closing_angles_end_const_arg: bool,
+    /// For each token, how many `(`, `[` and `{` are open in front of it.
+    bracket_depth: Vec<u32>,
+    /// The bracket depth where the constant generic argument being parsed started. Inside
+    /// brackets opened after that, such as the arguments of a call, `>>` is a shift.
+    const_arg_bracket_depth: u32,
 }
 
 impl<'a> Parser<'a> {
@@ -147,9 +164,59 @@ impl<'a> Parser<'a> {
             prefix_stmts: Vec::new(),
             match_is_statement: false,
             impl_self: None,
+            recorder: None,
             block_follows: None,
             extent_names_allowed: false,
+            brace_depth: brace_depths(tokens),
+            locals: Vec::new(),
+            closing_angles_end_const_arg: false,
+            bracket_depth: bracket_depths(tokens),
+            const_arg_bracket_depth: 0,
         }
+    }
+
+    /// `name` is a variable whose scope starts at the token `at` and holds the code `inner`
+    /// levels of braces below that token: 0 for a `let`, 1 for a parameter of the function or
+    /// a `for` loop variable, whose scope is the body that follows.
+    pub(crate) fn note_local(&mut self, name: &str, at: usize, inner: u32) {
+        let depth = self.brace_depth.get(at).copied().unwrap_or(0) + inner;
+        self.locals.push((name.to_string(), at, depth));
+    }
+
+    /// The names of the variables and parameters in scope at the current token.
+    pub(crate) fn locals_in_scope(&self) -> Vec<crate::symbol::Symbol> {
+        let mut names: Vec<crate::symbol::Symbol> = Vec::new();
+        for (name, _, _) in &self.locals {
+            let symbol = crate::symbol::Symbol::from(name.as_str());
+            if !names.contains(&symbol) && self.is_local_in_scope(name) {
+                names.push(symbol);
+            }
+        }
+        names
+    }
+
+    /// `names` are in scope at every token: the parser reads the tokens of a macro call that
+    /// these variables were in scope at.
+    pub(crate) fn seed_locals(&mut self, names: &[crate::symbol::Symbol]) {
+        for name in names {
+            self.locals.push((name.to_string(), 0, 0));
+        }
+    }
+
+    /// Whether `name` is a variable or a parameter in scope at the current token. The scope of
+    /// one starts at its first token at its depth, and ends at the first token above that depth.
+    pub(crate) fn is_local_in_scope(&self, name: &str) -> bool {
+        let here = self.pos.min(self.brace_depth.len().saturating_sub(1));
+        self.locals.iter().rev().any(|(local, at, depth)| {
+            if local != name || *at > here {
+                return false;
+            }
+            let after = &self.brace_depth[*at..=here];
+            match after.iter().position(|d| d >= depth) {
+                Some(start) => after[start..].iter().all(|d| d >= depth),
+                None => false,
+            }
+        })
     }
 
     /// Parse an expression that a block follows, such as the condition of an `if` or a `while`.
@@ -206,8 +273,8 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    /// The macro expansion these tokens came from, or 0 for source code. One parser reads one
-    /// expansion, so every span it makes carries the same id.
+    /// The macro expansion these tokens came from, or 0 for source code. A name keeps the id of
+    /// its own token instead, because the body and the arguments of a macro get different ids.
     pub(crate) fn expansion(&self) -> u32 {
         self.tokens.first().map_or(0, |t| t.expansion)
     }
@@ -342,6 +409,49 @@ impl<'a> Parser<'a> {
             }
         }
     }
+}
+
+/// Part of the parse error for `Grid<8 >> 1>`, so a caller that tries the generic arguments and
+/// backtracks on failure can still report it.
+pub(crate) const SHIFT_IN_CONST_ARG: &str = "a shift in a constant argument needs parentheses";
+
+/// How many `(`, `[` and `{` are open in front of each token.
+fn bracket_depths(tokens: &[Token]) -> Vec<u32> {
+    let mut depth = 0u32;
+    tokens
+        .iter()
+        .map(|t| match t.kind {
+            TokenType::RightParen | TokenType::RightBracket | TokenType::RightBrace => {
+                depth = depth.saturating_sub(1);
+                depth
+            }
+            TokenType::LeftParen | TokenType::LeftBracket | TokenType::LeftBrace => {
+                depth += 1;
+                depth - 1
+            }
+            _ => depth,
+        })
+        .collect()
+}
+
+/// For each token, the number of `{` around it. A `}` has the depth after it, so it is outside
+/// the block that it closes.
+fn brace_depths(tokens: &[Token]) -> Vec<u32> {
+    let mut depth = 0u32;
+    tokens
+        .iter()
+        .map(|t| match t.kind {
+            TokenType::RightBrace => {
+                depth = depth.saturating_sub(1);
+                depth
+            }
+            TokenType::LeftBrace => {
+                depth += 1;
+                depth - 1
+            }
+            _ => depth,
+        })
+        .collect()
 }
 
 #[cfg(test)]

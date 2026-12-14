@@ -38,7 +38,7 @@ impl FnEmit<'_> {
                 .func
                 .params
                 .get(ins.imm as usize)
-                .and_then(|(_, ty)| crate::codegen::flat::ty_mlir(ty, self.ctx).ok())
+                .and_then(|(_, ty)| crate::codegen::flat::ty_memref(ty, self.ctx))
                 .or_else(|| tensor_memref_ty(elem, shape));
         } else if self.ctx.aggs.contains_key(&gid) {
             // A by-value aggregate parameter (`self : Option<i32>` in `Option::unwrap`, a
@@ -59,54 +59,35 @@ impl FnEmit<'_> {
         Ok(())
     }
 
-    // A named local's stack slot. A scalar slot is a rank-0 memref (matching the AST codegen's
-    // scalar locals); an aggregate (struct) slot is an `llvm.alloca` of the `!llvm.struct`
-    // type, its pointer tracked in `agg_of` so field ops can address it.
+    // A named local's stack slot. A struct's slot is an `llvm.alloca` of its `!llvm.struct` type,
+    // its pointer tracked in `agg_of` so field ops can address it. Any other local gets a `Slot`.
     pub(crate) fn op_alloca(&mut self, idx: usize, ins: &HirInstruction) -> Lowered<()> {
         let gid = *self
             .types
             .get(ins.type_idx.0 as usize)
             .ok_or(crate::emitter_gap!())?;
-        if let Some(e) = elem_of_gid(gid) {
-            let mt = mlir_scalar(&e).ok_or(crate::emitter_gap!())?;
-            let n = format!("%v{idx}");
-            if ins.imm == 1 {
-                // An address-taken scalar (`&x`): an `llvm.alloca` of the element type, yielding
-                // a real `!llvm.ptr` the borrow can hand out. Its `Store`/`SlotLoad` go through
-                // `sslot_of` (llvm.store/load); `ptr_of` marks it so `&x` types as a pointer arg
-                // / return. Do *not* set `etypes` — the slot register is a pointer, not a scalar
-                // value (that would mistype `&x` as its element at a call site). (#230)
-                let cnt = format!("%n{idx}");
-                self.emit_slot(&format!("  {cnt} = llvm.mlir.constant(1 : i32) : i32\n"));
-                self.emit_slot(&format!(
-                    "  {n} = llvm.alloca {cnt} x {mt} : (i32) -> !llvm.ptr\n"
-                ));
-                self.names[idx] = n;
-                self.sslot_of[idx] = Some(e);
-                self.ptr_of[idx] = true;
+        // `&x` needs a real `!llvm.ptr`, and a rank-0 memref is not one. (#230)
+        let address_taken = ins.imm == crate::bytecode::IMM_ADDRESS_TAKEN;
+        let place = |value| {
+            if address_taken {
+                Slot::Alloca(value)
             } else {
-                self.emit_slot(&format!("  {n} = memref.alloca() : memref<{mt}>\n"));
-                self.names[idx] = n;
-                self.etypes[idx] = Some(e);
+                Slot::Memref(value)
             }
+        };
+        let slot = if let Some(e) = elem_of_gid(gid) {
+            place(SlotValue::Scalar(e))
         } else if gid == ptr_gid() {
-            // A pointer local (memory mode): an `llvm.alloca` of one `!llvm.ptr` cell, tracked
-            // in `pslot_of` so its `Store`/`SlotLoad` use `llvm.store`/`llvm.load`. (#235)
-            let cnt = format!("%n{idx}");
-            let n = format!("%v{idx}");
-            self.emit_slot(&format!("  {cnt} = llvm.mlir.constant(1 : i32) : i32\n"));
-            self.emit_slot(&format!(
-                "  {n} = llvm.alloca {cnt} x !llvm.ptr : (i32) -> !llvm.ptr\n"
-            ));
-            self.names[idx] = n;
-            self.pslot_of[idx] = true;
+            // A pointer local (memory mode): one `!llvm.ptr` cell. (#235)
+            Slot::Alloca(SlotValue::Pointer)
         } else if let Some((elem, shape)) = self.ctx.tensors.get(&gid) {
-            // A tensor local: a rank-0 memref that holds its memref, as the AST codegen does.
+            // A tensor local holds its memref, as the AST codegen does.
             let mt = tensor_memref_ty(elem, shape).ok_or(crate::emitter_gap!())?;
-            let n = format!("%v{idx}");
-            self.emit_slot(&format!("  {n} = memref.alloca() : memref<{mt}>\n"));
-            self.names[idx] = n;
-            self.tslot_of[idx] = Some(mt);
+            Slot::Memref(SlotValue::Tensor(mt))
+        } else if let Some((e, lanes)) = crate::hir::flatten::vector_of_gid(gid) {
+            place(SlotValue::Vector(
+                VectorTy::new(&e, lanes).ok_or(crate::emitter_gap!())?,
+            ))
         } else {
             let agg = self.ctx.aggs.get(&gid).ok_or(Decline::TypeNotModelled {
                 what: "an aggregate slot with no struct type",
@@ -120,7 +101,38 @@ impl FnEmit<'_> {
             ));
             self.names[idx] = n;
             self.agg_of[idx] = Some(gid);
+            return Ok(());
+        };
+        let n = format!("%v{idx}");
+        let (Slot::Memref(value) | Slot::Alloca(value)) = &slot;
+        let ty = value.mlir()?;
+        // The loads and stores of a vector use its own alignment, up to 64 bytes, which is more
+        // than the default alignment of a slot.
+        let align = match value {
+            SlotValue::Vector(_) => " {alignment = 64 : i64}",
+            _ => "",
+        };
+        match &slot {
+            Slot::Memref(_) => {
+                self.emit_slot(&format!("  {n} = memref.alloca(){align} : memref<{ty}>\n"));
+            }
+            Slot::Alloca(_) => {
+                let cnt = format!("%n{idx}");
+                self.emit_slot(&format!("  {cnt} = llvm.mlir.constant(1 : i32) : i32\n"));
+                self.emit_slot(&format!(
+                    "  {n} = llvm.alloca {cnt} x {ty}{align} : (i32) -> !llvm.ptr\n"
+                ));
+            }
         }
+        self.names[idx] = n;
+        match &slot {
+            Slot::Memref(SlotValue::Scalar(e)) => self.etypes[idx] = Some(e.clone()),
+            // `&x` passes the slot as a pointer. Its register is not a scalar, so `etypes` stays
+            // empty, or a call would take `&x` for its element.
+            Slot::Alloca(SlotValue::Scalar(_) | SlotValue::Vector(_)) => self.ptr_of[idx] = true,
+            _ => {}
+        }
+        self.slot_of[idx] = Some(slot);
         Ok(())
     }
 
@@ -136,8 +148,8 @@ impl FnEmit<'_> {
         Ok(())
     }
 
-    // Store a value into a slot (no result). A scalar slot is a rank-0 `memref`; an aggregate
-    // slot (a struct value spilled from a struct-returning call) is an `llvm.store` (#215).
+    // Store a value into a slot (no result), with the operation that its `Slot` needs. A struct's
+    // slot (a struct value spilled from a struct-returning call) takes an `llvm.store` (#215).
     pub(crate) fn op_store(&mut self, _idx: usize, ins: &HirInstruction) -> Lowered<()> {
         let slot = self
             .names
@@ -153,7 +165,15 @@ impl FnEmit<'_> {
         // text as a discardable attribute -- the marker the device clone offsets by an id
         // (#251 flat grid-stride; Vx#379 block/thread), and the loop bound alongside it,
         // which the host clone moves to give each worker a contiguous range.
+        // `vx.parallel_unsigned` says that the loop counts in an unsigned type, so the trip and
+        // the split over the workers use unsigned arithmetic.
+        let unsigned = self
+            .elem_at(ins.operand2.0)
+            .is_some_and(|e| e.is_unsigned_int());
         let attr = match ins.imm {
+            crate::bytecode::IMM_PARALLEL_INIT if unsigned => {
+                " {vx.parallel_init, vx.parallel_unsigned}"
+            }
             crate::bytecode::IMM_PARALLEL_INIT => " {vx.parallel_init}",
             crate::bytecode::IMM_BLOCK_INIT => " {vx.parallel_binit}",
             crate::bytecode::IMM_THREAD_INIT => " {vx.parallel_tinit}",
@@ -161,20 +181,29 @@ impl FnEmit<'_> {
             crate::bytecode::IMM_BLOCK_BOUND => " {vx.parallel_bbound}",
             _ => "",
         };
-        if let Some(mt) = self
-            .tslot_of
-            .get(ins.operand1.0 as usize)
-            .cloned()
-            .flatten()
-        {
-            let src = self
-                .mem_of
-                .get(ins.operand2.0 as usize)
-                .cloned()
-                .flatten()
-                .ok_or(crate::emitter_gap!())?;
-            let val = self.cast_memref_value(&format!("ts{_idx}"), &val, &src, &mt)?;
-            self.body += &format!("  memref.store {val}, {slot}[] : memref<{mt}>\n");
+        if let Some(slot_kind) = self.slot_of.get(ins.operand1.0 as usize).cloned().flatten() {
+            // A tensor can come in a memref of another layout: cast it to the slot's.
+            let val = if let Slot::Memref(SlotValue::Tensor(mt)) = &slot_kind {
+                let src = self
+                    .mem_of
+                    .get(ins.operand2.0 as usize)
+                    .cloned()
+                    .flatten()
+                    .ok_or(crate::emitter_gap!())?;
+                self.cast_memref_value(&format!("ts{_idx}"), &val, &src, mt)?
+            } else {
+                val
+            };
+            match &slot_kind {
+                Slot::Memref(value) => {
+                    let ty = value.mlir()?;
+                    self.body += &format!("  memref.store {val}, {slot}[]{attr} : memref<{ty}>\n");
+                }
+                Slot::Alloca(value) => {
+                    let ty = value.mlir()?;
+                    self.body += &format!("  llvm.store {val}, {slot}{attr} : {ty}, !llvm.ptr\n");
+                }
+            }
         } else if let Some(&Some(agg_gid)) = self.agg_of.get(ins.operand1.0 as usize) {
             let agg = self.ctx.aggs.get(&agg_gid).ok_or(crate::emitter_gap!())?;
             // A constructed struct is a slot of its own: load its value first.
@@ -189,22 +218,6 @@ impl FnEmit<'_> {
                 "  llvm.store {val}, {slot} : {}, !llvm.ptr\n",
                 agg.struct_ty
             );
-        } else if *self
-            .pslot_of
-            .get(ins.operand1.0 as usize)
-            .ok_or(crate::emitter_gap!())?
-        {
-            // A pointer local: store the `!llvm.ptr` value into its `llvm.alloca` cell. (#235)
-            self.body += &format!("  llvm.store {val}, {slot} : !llvm.ptr, !llvm.ptr\n");
-        } else if let Some(e) = self
-            .sslot_of
-            .get(ins.operand1.0 as usize)
-            .cloned()
-            .flatten()
-        {
-            // An address-taken scalar slot (an `llvm.alloca` of the element): `llvm.store`. (#230)
-            let mt = mlir_scalar(&e).ok_or(crate::emitter_gap!())?;
-            self.body += &format!("  llvm.store {val}, {slot}{attr} : {mt}, !llvm.ptr\n");
         } else {
             let e = self.elem_at(ins.operand1.0).ok_or(crate::emitter_gap!())?;
             let mt = mlir_scalar(&e).ok_or(crate::emitter_gap!())?;
@@ -213,26 +226,34 @@ impl FnEmit<'_> {
         Ok(())
     }
 
-    // Load a value back from a slot; the result type is the slot's element (this
-    // instruction's own `type_idx`).
+    // Load a value back from a slot, with the operation that its `Slot` needs. A struct's slot
+    // loads the whole `!llvm.struct` value (`llvm.load`, #242 Vec<Vec<T>>).
     pub(crate) fn op_slot_load(&mut self, idx: usize, ins: &HirInstruction) -> Lowered<()> {
-        // A pointer slot loads back an `!llvm.ptr` value (`llvm.load`); an aggregate slot loads
-        // the whole `!llvm.struct` value (`llvm.load`, #242 Vec<Vec<T>>); a scalar slot loads
-        // its element from the rank-0 memref (`memref.load`). (#235)
-        if let Some(mt) = self
-            .tslot_of
-            .get(ins.operand1.0 as usize)
-            .cloned()
-            .flatten()
-        {
+        if let Some(slot_kind) = self.slot_of.get(ins.operand1.0 as usize).cloned().flatten() {
             let slot = self
                 .names
                 .get(ins.operand1.0 as usize)
                 .ok_or(crate::emitter_gap!())?;
             let n = format!("%v{idx}");
-            self.body += &format!("  {n} = memref.load {slot}[] : memref<{mt}>\n");
+            let value = match slot_kind {
+                Slot::Memref(value) => {
+                    let ty = value.mlir()?;
+                    self.body += &format!("  {n} = memref.load {slot}[] : memref<{ty}>\n");
+                    value
+                }
+                Slot::Alloca(value) => {
+                    let ty = value.mlir()?;
+                    self.body += &format!("  {n} = llvm.load {slot} : !llvm.ptr -> {ty}\n");
+                    value
+                }
+            };
             self.names[idx] = n;
-            self.mem_of[idx] = Some(mt);
+            match value {
+                SlotValue::Scalar(e) => self.etypes[idx] = Some(e),
+                SlotValue::Vector(v) => self.vec_of[idx] = Some(v),
+                SlotValue::Pointer => self.ptr_of[idx] = true,
+                SlotValue::Tensor(mt) => self.mem_of[idx] = Some(mt),
+            }
         } else if let Some(&Some(agg_gid)) = self.agg_of.get(ins.operand1.0 as usize) {
             let agg = self.ctx.aggs.get(&agg_gid).ok_or(crate::emitter_gap!())?;
             let slot = self
@@ -246,35 +267,6 @@ impl FnEmit<'_> {
             );
             self.names[idx] = n;
             self.agg_val_of[idx] = Some(agg_gid);
-        } else if *self
-            .pslot_of
-            .get(ins.operand1.0 as usize)
-            .ok_or(crate::emitter_gap!())?
-        {
-            let slot = self
-                .names
-                .get(ins.operand1.0 as usize)
-                .ok_or(crate::emitter_gap!())?;
-            let n = format!("%v{idx}");
-            self.body += &format!("  {n} = llvm.load {slot} : !llvm.ptr -> !llvm.ptr\n");
-            self.names[idx] = n;
-            self.ptr_of[idx] = true;
-        } else if let Some(e) = self
-            .sslot_of
-            .get(ins.operand1.0 as usize)
-            .cloned()
-            .flatten()
-        {
-            // An address-taken scalar slot: `llvm.load` the element back from the `!llvm.ptr`. (#230)
-            let mt = mlir_scalar(&e).ok_or(crate::emitter_gap!())?;
-            let slot = self
-                .names
-                .get(ins.operand1.0 as usize)
-                .ok_or(crate::emitter_gap!())?;
-            let n = format!("%v{idx}");
-            self.body += &format!("  {n} = llvm.load {slot} : !llvm.ptr -> {mt}\n");
-            self.names[idx] = n;
-            self.etypes[idx] = Some(e);
         } else {
             let e = self.ty_at(ins.type_idx.0).ok_or(crate::emitter_gap!())?;
             let mt = mlir_scalar(&e).ok_or(crate::emitter_gap!())?;

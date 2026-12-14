@@ -87,6 +87,9 @@ echo "✅ No clippy warnings found!"
 
 # Rule 6: Test Suite
 echo "[6/6] Running Test Suite (cargo test)..."
+# The tests of the solver written in Vx load its library. Only a built vxc can make it.
+cargo build --bin vxc
+scripts/build_solver_library.sh target/debug/vxc
 cargo test
 echo "✅ All tests passed!"
 

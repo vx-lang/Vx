@@ -1,0 +1,36 @@
+//===- a_spawn_loop_over_an_unsigned_run_time_range_passes_its_trip.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s --action emit-llvm 2>&1 | FileCheck %s
+// RUN: vxc %s --legacy-codegen --action emit-llvm 2>&1 | FileCheck %s
+// The bounds of this `spawn` loop are `u8` values known only at run time. The launch computes
+// the trip, and the payload's `launch=$0` names it. In `u8`, 3..200 has 197 passes, but
+// `200 - 3` is negative as a signed `i8`, and a signed `max(hi - lo, 0)` gave a trip of 0. So
+// the trip is `hi - lo` when `hi > lo` as unsigned numbers, else 0, widened with zeros.
+//
+// CHECK: @vx_npu_kernel_0_str("vx_npu_kernel_0\00{{.*}}launch=$0\00
+// CHECK-LABEL: llvm.func hidden @fill(%arg0: i8, %arg1: i8)
+// CHECK: %[[DIFF:[0-9]+]] = llvm.sub %arg1, %arg0 : i8
+// CHECK: %[[AFTER:[0-9]+]] = llvm.icmp "ugt" %arg1, %arg0 : i8
+// CHECK: %[[TRIP:[0-9]+]] = llvm.select %[[AFTER]], %[[DIFF]], %{{[0-9]+}} : i1, i8
+// CHECK: llvm.zext %[[TRIP]] : i8 to i32
+// CHECK: llvm.call @vx_plugin_dispatch_async(
+
+fn fill(lo : u8, hi : u8) -> f32 {
+  let mut o = Tensor<f32, [256, 1], Memory::GPU_HBM>::new();
+  spawn on(Topology::GPU) {
+    for r in lo..hi {
+      o[r][0] = 1.0;
+    }
+  }
+  return transfer(o, Memory::CPU_DRAM)[0][0];
+}
+
+fn main() -> i32 {
+  print(fill(3u8, 200u8));
+  return 0;
+}

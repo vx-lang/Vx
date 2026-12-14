@@ -1,0 +1,11 @@
+// The program assigns to a variable while a `&` borrow of it is still in use.
+//
+// RUST: E0506
+// VX: E4009
+fn main() -> i32 {
+  let mut x = 1i64;
+  let r = &x;
+  x = 2i64;
+  println!("{} {}", *r, x);
+  return 0;
+}

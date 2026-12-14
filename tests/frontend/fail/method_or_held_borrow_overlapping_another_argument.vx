@@ -52,7 +52,7 @@ fn method_and_a_shared_borrow_of_its_field() -> i32 {
 fn kept_reference_and_new_borrow() -> i32 {
   let mut x = 5i32;
   let kept = &mut x;
-  // CHECK: Error[E4004]{{.*}}Cannot borrow 'x' as mutable twice in one call.
+  // CHECK: Error[E4004]{{.*}}Cannot borrow 'x' because it is already borrowed as mutable.
   let _result = set_both(kept, &mut x);
   return x;
 }
@@ -62,7 +62,7 @@ fn kept_reference_as_receiver() -> i32 {
     n: 5i32
   };
   let kept = &mut holder;
-  // CHECK: Error[E4004]{{.*}}Cannot borrow 'holder' as mutable twice in one call.
+  // CHECK: Error[E4004]{{.*}}Cannot borrow 'holder' because it is already borrowed as mutable.
   let _result = kept.set(&mut holder.n);
   return holder.n;
 }

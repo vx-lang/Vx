@@ -1,0 +1,137 @@
+//===- strings.vx - Vx Benchmarks ---------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `c_str_length` and `c_str_compare` from `core::ptr`, C's `strlen` and `strcmp`, and the byte
+// loops that a program writes by hand, on strings of 4 bytes to 64 MiB. The two strings of a
+// compare are equal, so each call reads both up to the NUL. Each call starts at the string or one
+// byte after it in turn, so that the compiler cannot move a call out of its loop.
+//
+// It prints one line for each size, round and routine: `bytes,round,routine,GB/s`. Each round
+// runs the six routines in the other order.
+
+import core::convert;
+import core::ptr;
+import std::libc;
+
+extern {
+  fn strlen(s : *const i8) -> i64;
+  fn strcmp(a : *const i8, b : *const i8) -> i32;
+  fn vx_clock_ns() -> i64;
+}
+
+fn loop_length(s : *const i8) -> i64 {
+  let mut i = 0i64;
+  while unsafe { s[i] } != 0i8 {
+    i = i + 1;
+  }
+  return i;
+}
+
+fn loop_compare(a : *const i8, b : *const i8) -> i32 {
+  let mut i = 0i64;
+  while unsafe { a[i] } == unsafe { b[i] } && unsafe { a[i] } != 0i8 {
+    i = i + 1;
+  }
+  return i32::from(unsafe { a[i] } as u8) - i32::from(unsafe { b[i] } as u8);
+}
+
+fn routine_name(which : i64) -> *const i8 {
+  if which == 0 {
+    return "c_str_length";
+  }
+  if which == 1 {
+    return "strlen";
+  }
+  if which == 2 {
+    return "length_loop";
+  }
+  if which == 3 {
+    return "c_str_compare";
+  }
+  if which == 4 {
+    return "strcmp";
+  }
+  return "compare_loop";
+}
+
+/// Bytes a nanosecond, which is GB/s, of one routine over `reps` calls on strings of `n` and
+/// `n - 1` bytes.
+fn rate(which : i64, a : *const i8, b : *const i8, n : i64, reps : i64) -> f64 {
+  let mut sum = 0i64;
+  let t0 = unsafe { vx_clock_ns() };
+  for r in 0..reps {
+    let x = offset(a, r % 2);
+    let y = offset(b, r % 2);
+    if which == 0 {
+      sum = sum + i64::from(unsafe { c_str_length(x) });
+    } else if which == 1 {
+      sum = sum + unsafe { strlen(x) };
+    } else if which == 2 {
+      sum = sum + loop_length(x);
+    } else if which == 3 {
+      sum = sum + i64::from(unsafe { c_str_compare(x, y) });
+    } else if which == 4 {
+      sum = sum + i64::from(unsafe { strcmp(x, y) });
+    } else {
+      sum = sum + i64::from(loop_compare(x, y));
+    }
+  }
+  let t1 = unsafe { vx_clock_ns() };
+  // Half the lengths are n and half are n - 1. Each compare gives 0.
+  let wrong = if which < 3 {
+    sum != n * reps - reps / 2
+  } else {
+    sum != 0
+  };
+  if wrong {
+    println!("{}: wrong result {}", routine_name(which), sum);
+  }
+  return ((n * reps) as f64) / ((t1 - t0) as f64);
+}
+
+fn main() -> i32 {
+  let big = 67108864i64 + 4096;
+  let a = unsafe { aligned_alloc(4096usize, big as usize) } as *mut i8;
+  let b = unsafe { aligned_alloc(4096usize, big as usize) } as *mut i8;
+  for i in 0..big {
+    unsafe { a[i] = 97i8; }
+    unsafe { b[i] = 97i8; }
+  }
+  // 16 and 48 bytes after the start of a page, so the two strings are 32 bytes apart from a
+  // multiple of 64.
+  let pa = offset(a as *const i8, 16);
+  let pb = offset(b as *const i8, 48);
+  let sizes : Tensor<i64, [12]> = [4i64, 8i64, 16i64, 32i64, 64i64, 256i64, 1024i64, 4096i64, 65536i64, 1048576i64, 8388608i64, 67108864i64];
+  println!("bytes,round,routine,gb_per_s");
+  for k in 0..12 {
+    let n = sizes[k];
+    unsafe { a[16 + n] = 0i8; }
+    unsafe { b[48 + n] = 0i8; }
+    // About 2 GB of reads for each routine, and at most 20 million calls.
+    let mut reps = 2000000000i64 / (n + 64);
+    if reps > 20000000 {
+      reps = 20000000;
+    }
+    if reps < 8 {
+      reps = 8;
+    }
+    for round in 0..3i64 {
+      for j in 0..6i64 {
+        let which = if round % 2 == 0 {
+          j
+        } else {
+          5 - j
+        };
+        let gbs = rate(which, pa, pb, n, reps);
+        println!("{},{},{},{}", n, round, routine_name(which), gbs);
+      }
+    }
+    unsafe { a[16 + n] = 97i8; }
+    unsafe { b[48 + n] = 97i8; }
+  }
+  return 0;
+}

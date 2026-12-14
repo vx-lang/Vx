@@ -1,0 +1,239 @@
+// RUN: vx-opt %s --vx-remove-unseen-drop-scopes | FileCheck %s
+
+// The code generators put `vx_cancel_off` before each call of a `drop`, and `vx_cancel_on` after
+// it. Only the runtime reads what they set. So `vx-remove-unseen-drop-scopes` removes the two
+// calls when no op between them, in the same block, can reach the runtime. Each function below
+// is one such pair around one kind of code.
+
+module {
+  func.func private @vx_cancel_off(i64)
+  func.func private @vx_cancel_on()
+  func.func private @vx_sleep_until(i64) -> i32
+  llvm.func @malloc(i64) -> !llvm.ptr
+  llvm.func @free(!llvm.ptr)
+  func.func private @vx_string_drop(!llvm.ptr)
+
+  func.func @frees(%p: !llvm.ptr) {
+    llvm.call @free(%p) : (!llvm.ptr) -> ()
+    return
+  }
+
+  func.func @sleeps(%t: i64) {
+    %r = call @vx_sleep_until(%t) : (i64) -> i32
+    return
+  }
+
+  func.func @calls_sleeps(%t: i64) {
+    call @sleeps(%t) : (i64) -> ()
+    return
+  }
+
+  // Two functions that call each other and only free memory.
+  func.func @ping(%p: !llvm.ptr, %n: i64) {
+    %c0 = arith.constant 0 : i64
+    %c1 = arith.constant 1 : i64
+    %more = arith.cmpi sgt, %n, %c0 : i64
+    scf.if %more {
+      %m = arith.subi %n, %c1 : i64
+      func.call @pong(%p, %m) : (!llvm.ptr, i64) -> ()
+    } else {
+      llvm.call @free(%p) : (!llvm.ptr) -> ()
+    }
+    return
+  }
+
+  func.func @pong(%p: !llvm.ptr, %n: i64) {
+    call @ping(%p, %n) : (!llvm.ptr, i64) -> ()
+    return
+  }
+
+  func.func @calls_a_value(%f: (i64) -> ()) {
+    %c1 = arith.constant 1 : i64
+    call_indirect %f(%c1) : (i64) -> ()
+    return
+  }
+
+  func.func @has_a_vx_op() {
+    vx.barrier
+    return
+  }
+
+  func.func @has_inline_assembly() {
+    llvm.inline_asm has_side_effects "nop", "" : () -> ()
+    return
+  }
+
+  // A `drop` that drops a field, which only frees memory.
+  func.func @frees_in_a_scope(%p: !llvm.ptr, %limit: i64) {
+    call @vx_cancel_off(%limit) : (i64) -> ()
+    call @frees(%p) : (!llvm.ptr) -> ()
+    call @vx_cancel_on() : () -> ()
+    return
+  }
+
+  // CHECK-LABEL: func.func @frees_in_a_scope(
+  // CHECK-NEXT: call @frees(
+  // CHECK-NEXT: return
+
+  // CHECK-LABEL: func.func @drop_that_frees(
+  // CHECK-NEXT: call @frees(
+  // CHECK-NEXT: return
+  func.func @drop_that_frees(%p: !llvm.ptr, %limit: i64) {
+    call @vx_cancel_off(%limit) : (i64) -> ()
+    call @frees(%p) : (!llvm.ptr) -> ()
+    call @vx_cancel_on() : () -> ()
+    return
+  }
+
+  // The functions that only allocate or free memory do not reach the runtime.
+  // CHECK-LABEL: func.func @drop_that_calls_malloc_and_free(
+  // CHECK-NEXT: arith.constant
+  // CHECK-NEXT: llvm.call @malloc(
+  // CHECK-NEXT: llvm.call @free(
+  // CHECK-NEXT: return
+  func.func @drop_that_calls_malloc_and_free(%limit: i64) {
+    call @vx_cancel_off(%limit) : (i64) -> ()
+    %c8 = arith.constant 8 : i64
+    %p = llvm.call @malloc(%c8) : (i64) -> !llvm.ptr
+    llvm.call @free(%p) : (!llvm.ptr) -> ()
+    call @vx_cancel_on() : () -> ()
+    return
+  }
+
+  // CHECK-LABEL: func.func @drop_of_a_string(
+  // CHECK-NEXT: call @vx_string_drop(
+  // CHECK-NEXT: return
+  func.func @drop_of_a_string(%p: !llvm.ptr, %limit: i64) {
+    call @vx_cancel_off(%limit) : (i64) -> ()
+    call @vx_string_drop(%p) : (!llvm.ptr) -> ()
+    call @vx_cancel_on() : () -> ()
+    return
+  }
+
+  // The pair in `frees_in_a_scope` does not reach the runtime.
+  // CHECK-LABEL: func.func @drop_that_drops_a_field(
+  // CHECK-NEXT: call @frees_in_a_scope(
+  // CHECK-NEXT: return
+  func.func @drop_that_drops_a_field(%p: !llvm.ptr, %limit: i64) {
+    call @vx_cancel_off(%limit) : (i64) -> ()
+    call @frees_in_a_scope(%p, %limit) : (!llvm.ptr, i64) -> ()
+    call @vx_cancel_on() : () -> ()
+    return
+  }
+
+  // A cycle of calls with no call of the runtime.
+  // CHECK-LABEL: func.func @drop_that_calls_a_cycle(
+  // CHECK-NEXT: call @ping(
+  // CHECK-NEXT: return
+  func.func @drop_that_calls_a_cycle(%p: !llvm.ptr, %n: i64, %limit: i64) {
+    call @vx_cancel_off(%limit) : (i64) -> ()
+    call @ping(%p, %n) : (!llvm.ptr, i64) -> ()
+    call @vx_cancel_on() : () -> ()
+    return
+  }
+
+  // CHECK-LABEL: func.func @drop_that_sleeps(
+  // CHECK-NEXT: call @vx_cancel_off(
+  // CHECK-NEXT: call @sleeps(
+  // CHECK-NEXT: call @vx_cancel_on()
+  func.func @drop_that_sleeps(%t: i64, %limit: i64) {
+    call @vx_cancel_off(%limit) : (i64) -> ()
+    call @sleeps(%t) : (i64) -> ()
+    call @vx_cancel_on() : () -> ()
+    return
+  }
+
+  // CHECK-LABEL: func.func @drop_that_calls_a_function_that_sleeps(
+  // CHECK-NEXT: call @vx_cancel_off(
+  // CHECK-NEXT: call @calls_sleeps(
+  // CHECK-NEXT: call @vx_cancel_on()
+  func.func @drop_that_calls_a_function_that_sleeps(%t: i64, %limit: i64) {
+    call @vx_cancel_off(%limit) : (i64) -> ()
+    call @calls_sleeps(%t) : (i64) -> ()
+    call @vx_cancel_on() : () -> ()
+    return
+  }
+
+  // CHECK-LABEL: func.func @drop_that_calls_a_function_value(
+  // CHECK-NEXT: call @vx_cancel_off(
+  // CHECK-NEXT: call @calls_a_value(
+  // CHECK-NEXT: call @vx_cancel_on()
+  func.func @drop_that_calls_a_function_value(%f: (i64) -> (), %limit: i64) {
+    call @vx_cancel_off(%limit) : (i64) -> ()
+    call @calls_a_value(%f) : ((i64) -> ()) -> ()
+    call @vx_cancel_on() : () -> ()
+    return
+  }
+
+  // An op of a dialect that the pass does not know can reach the runtime.
+  // CHECK-LABEL: func.func @drop_with_a_vx_op(
+  // CHECK-NEXT: call @vx_cancel_off(
+  // CHECK-NEXT: call @has_a_vx_op(
+  // CHECK-NEXT: call @vx_cancel_on()
+  func.func @drop_with_a_vx_op(%limit: i64) {
+    call @vx_cancel_off(%limit) : (i64) -> ()
+    call @has_a_vx_op() : () -> ()
+    call @vx_cancel_on() : () -> ()
+    return
+  }
+
+  // CHECK-LABEL: func.func @drop_with_inline_assembly(
+  // CHECK-NEXT: call @vx_cancel_off(
+  // CHECK-NEXT: call @has_inline_assembly(
+  // CHECK-NEXT: call @vx_cancel_on()
+  func.func @drop_with_inline_assembly(%limit: i64) {
+    call @vx_cancel_off(%limit) : (i64) -> ()
+    call @has_inline_assembly() : () -> ()
+    call @vx_cancel_on() : () -> ()
+    return
+  }
+
+  // The call of the runtime is in a region of an op between the two calls.
+  // CHECK-LABEL: func.func @drop_that_sleeps_in_an_if(
+  // CHECK-NEXT: call @vx_cancel_off(
+  // CHECK-NEXT: scf.if
+  // CHECK-NEXT: func.call @sleeps(
+  // CHECK-NEXT: }
+  // CHECK-NEXT: call @vx_cancel_on()
+  func.func @drop_that_sleeps_in_an_if(%t: i64, %c: i1, %limit: i64) {
+    call @vx_cancel_off(%limit) : (i64) -> ()
+    scf.if %c {
+      func.call @sleeps(%t) : (i64) -> ()
+    }
+    call @vx_cancel_on() : () -> ()
+    return
+  }
+
+  // Two pairs in one block: the pass keeps or removes each on its own.
+  // CHECK-LABEL: func.func @two_drops(
+  // CHECK-NEXT: call @frees(
+  // CHECK-NEXT: call @vx_cancel_off(
+  // CHECK-NEXT: call @sleeps(
+  // CHECK-NEXT: call @vx_cancel_on()
+  // CHECK-NEXT: return
+  func.func @two_drops(%p: !llvm.ptr, %t: i64, %limit: i64) {
+    call @vx_cancel_off(%limit) : (i64) -> ()
+    call @frees(%p) : (!llvm.ptr) -> ()
+    call @vx_cancel_on() : () -> ()
+    call @vx_cancel_off(%limit) : (i64) -> ()
+    call @sleeps(%t) : (i64) -> ()
+    call @vx_cancel_on() : () -> ()
+    return
+  }
+
+  // The pass looks at one block at a time, so a pair in two blocks stays.
+  // CHECK-LABEL: func.func @pair_in_two_blocks(
+  // CHECK-NEXT: call @vx_cancel_off(
+  // CHECK-NEXT: call @frees(
+  // CHECK-NEXT: cf.br
+  // CHECK-NEXT: ^bb1:
+  // CHECK-NEXT: call @vx_cancel_on()
+  func.func @pair_in_two_blocks(%p: !llvm.ptr, %limit: i64) {
+    call @vx_cancel_off(%limit) : (i64) -> ()
+    call @frees(%p) : (!llvm.ptr) -> ()
+    cf.br ^next
+  ^next:
+    call @vx_cancel_on() : () -> ()
+    return
+  }
+}

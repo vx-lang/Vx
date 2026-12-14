@@ -1,0 +1,67 @@
+//===- a_generic_call_keeps_only_the_borrows_its_result_can_hold.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The result of `same(x)`, with `fn same<T>(t : T) -> T`, keeps a borrow only when `x` holds
+// one. A number holds none, and a result type without `T` cannot hold `x`. So `v` can change
+// after each call below. `pick(f, g)` returns `g`, so its result keeps only what `g` holds.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s
+// RUN: vxc --legacy-codegen %s 2>&1 | FileCheck %s
+// The flat code generator compiles it, with no fall back to the legacy one.
+// CHECK-NOT: declined
+// CHECK: number 1
+// CHECK-NEXT: length 1
+// CHECK-NEXT: count 3
+// CHECK-NEXT: closure 5
+// CHECK-NEXT: after 3
+// CHECK-NEXT: picked 5 4
+
+import std::vec;
+
+fn same<T>(t : T) -> T {
+  return t;
+}
+
+fn three<T>(_t : T) -> i64 {
+  return 3i64;
+}
+
+fn pick<T, U>(_t : T, u : U) -> U {
+  return u;
+}
+
+fn main() -> i32 {
+  let mut v = Vec<i64>::new();
+  v.push(1i64);
+  let n = same(*v.get_ref(0));
+  v.push(2i64);
+  println!("number {}", n);
+  let mut w = Vec<i64>::new();
+  w.push(4i64);
+  let k = same(w.len());
+  w.push(5i64);
+  println!("length {}", k);
+  let e = v.get_ref(0);
+  let f = || *e;
+  let c = three(f);
+  v.push(3i64);
+  println!("count {}", c);
+  let r = w.get_ref(1);
+  let g = || *r;
+  let h = same(g);
+  println!("closure {}", h());
+  w.push(6i64);
+  println!("after {}", v.len());
+  let p = v.get_ref(0);
+  let f2 = || *p;
+  let q = w.get_ref(1);
+  let g2 = || *q;
+  let picked = pick(f2, g2);
+  v.push(4i64);
+  println!("picked {} {}", picked(), v.len());
+  return 0;
+}

@@ -1,0 +1,568 @@
+//===- a_call_in_a_loop_that_stores_no_reference_lets_the_vec_change.vx - Vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A call in a loop that cannot store a reference must not keep the `Vec` borrowed. Each loop below
+// makes such a call and then changes the `Vec` in the next pass, so the program compiles. For
+// example, the call gets only a number, its function says `!keeps`, or it stores a reference into
+// another `Vec`.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}a number from a function call: 9{{$}}
+// CHECK-NEXT: {{^}}a number from a method call: 9{{$}}
+// CHECK-NEXT: {{^}}a parameter that says !keeps: 15{{$}}
+// CHECK-NEXT: {{^}}a holder passed as &h: 15{{$}}
+// CHECK-NEXT: {{^}}numbers behind a &mut parameter: 6{{$}}
+// CHECK-NEXT: {{^}}a method that takes &self: 15{{$}}
+// CHECK-NEXT: {{^}}a method whose parameter says !keeps: 15{{$}}
+// CHECK-NEXT: {{^}}a push into a &mut Vec<i64>: 5{{$}}
+// CHECK-NEXT: {{^}}an index from a method call: 4{{$}}
+// CHECK-NEXT: {{^}}an index from a field of an element: 3{{$}}
+// CHECK-NEXT: {{^}}an index read through a reference: 3{{$}}
+// CHECK-NEXT: {{^}}an index kept in locals: 3{{$}}
+// CHECK-NEXT: {{^}}a number given to a method through a local reference: 9{{$}}
+// CHECK-NEXT: {{^}}a method that takes &self through a local reference: 15{{$}}
+// CHECK-NEXT: {{^}}a method call on a local reference to an element: 9{{$}}
+// CHECK-NEXT: {{^}}an index from a method call on a local reference: 3{{$}}
+// CHECK-NEXT: {{^}}a local reference given to a closure: 3{{$}}
+// CHECK-NEXT: {{^}}two locals with one name: 6{{$}}
+// CHECK-NEXT: {{^}}a local holder that gets a reference after the copy: 0{{$}}
+// CHECK-NEXT: {{^}}a struct literal whose number field borrows the vec: 4{{$}}
+// CHECK-NEXT: {{^}}an if condition that borrows the vec: 0{{$}}
+// CHECK-NEXT: {{^}}a mutable parameter given only a number: 4{{$}}
+// CHECK-NEXT: {{^}}a generic method given a number: 4{{$}}
+import std::vec;
+
+struct Holder {
+  r : &i64,
+}
+
+struct HolderWithNum {
+  r : &i64,
+  n : i32,
+}
+
+struct Boxed<T> {
+  val : T,
+}
+
+struct Item {
+  at : i32,
+}
+
+impl<T> Boxed<T> {
+  fn put(self : &mut Boxed<T>, x : T) -> void {
+    self.val = x;
+  }
+}
+
+fn len_of(v : &Vec<i64>) -> i32 {
+  return v.len();
+}
+
+fn has_items(v : &Vec<i64>) -> bool {
+  return v.len() > 0;
+}
+
+fn set_num(h : &mut HolderWithNum, n : i32) -> void {
+  h.n = n;
+}
+
+fn length_if_zero(h : &mut Holder, n : i32) -> i32 {
+  if *h.r == 0i64 {
+    return n;
+  }
+  return 0;
+}
+
+// `ensures !keeps(x)` says that the function does not store `x`.
+fn add_without_keeping(h : &mut Holder, x : &i64) -> i64 ensures !keeps(x) {
+  return *h.r + *x;
+}
+
+// Stores the reference `x` in `out`. It can only read `h`.
+fn keep_in(out : &mut Holder, h : &Holder, x : &i64) -> i64 {
+  out.r = x;
+  return *h.r + *x;
+}
+
+// Stores the reference `x` in the holder `h`.
+fn keep(h : &mut Holder, x : &i64) -> bool {
+  h.r = x;
+  return true;
+}
+
+fn mark(seen : &mut Vec<i64>, x : i64, log : &mut Vec<i64>) -> bool {
+  seen.push(x);
+  log.push(x);
+  return true;
+}
+
+impl Holder {
+  fn add_to_own(self : &Holder, x : &i64) -> i64 {
+    return *self.r + *x;
+  }
+
+  fn add_without_keeping(self : &mut Holder, x : &i64) -> i64 ensures !keeps(x) {
+    return *self.r + *x;
+  }
+
+  fn length_if_zero(self : &mut Holder, n : i32) -> i32 {
+    if *self.r == 0i64 {
+      return n;
+    }
+    return 0;
+  }
+}
+
+impl Item {
+  fn position(self : &Item) -> i32 {
+    return self.at;
+  }
+}
+
+fn one() -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(5i64);
+  return v;
+}
+
+// The call gets `&mut h` and the number `v.len()`. A number cannot keep `v` borrowed.
+fn a_number_from_a_function_call() -> i32 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut total = 0;
+  for i in 0..3 {
+    v.push(6i64);
+    total = total + length_if_zero(&mut h, v.len());
+  }
+  return total;
+}
+
+// The same loop, with a method of `h` in place of the function.
+fn a_number_from_a_method_call() -> i32 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut total = 0;
+  for i in 0..3 {
+    v.push(6i64);
+    total = total + h.length_if_zero(v.len());
+  }
+  return total;
+}
+
+// The call gets a reference into `v`, but the signature of `add_without_keeping` says `!keeps(x)`.
+fn a_parameter_that_says_not_kept() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut total = 0i64;
+  for i in 0..3 {
+    v.push(6i64);
+    total = total + add_without_keeping(&mut h, v.get_ref(0));
+  }
+  return total;
+}
+
+// `keep_in` stores the reference in `out`, a holder of the loop body. It gets `h` only as `&h`.
+fn a_holder_passed_as_a_shared_reference() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let h = Holder {
+    r : &zero
+  };
+  let mut total = 0i64;
+  for i in 0..3 {
+    v.push(6i64);
+    let mut out = Holder {
+      r : &zero
+    };
+    total = total + keep_in(&mut out, &h, v.get_ref(0));
+  }
+  return total;
+}
+
+// `seen` is a `&mut Vec<i64>`, which holds numbers. So the call cannot keep `log` borrowed in it.
+fn numbers_behind_a_mut_parameter(seen : &mut Vec<i64>) -> i64 {
+  let mut log = Vec<i64>::new();
+  for i in 0..3 {
+    mark(seen, 6i64, &mut log);
+  }
+  return log.get(0);
+}
+
+// `add_to_own` takes `&self`, so it cannot store `x` in `h`.
+fn a_method_that_takes_shared_self() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let h = Holder {
+    r : &zero
+  };
+  let mut total = 0i64;
+  for i in 0..3 {
+    v.push(6i64);
+    total = total + h.add_to_own(v.get_ref(0));
+  }
+  return total;
+}
+
+// The method takes `&mut self`, but its signature says `!keeps(x)`.
+fn a_method_whose_parameter_says_not_kept() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut total = 0i64;
+  for i in 0..3 {
+    v.push(6i64);
+    total = total + h.add_without_keeping(v.get_ref(0));
+  }
+  return total;
+}
+
+// `out.push` stores the number `v.get(0)`, a copy of the element and not a reference.
+fn a_push_into_a_mut_vec_of_numbers(out : &mut Vec<i64>, v : &mut Vec<i64>) -> i64 {
+  for i in 0..3 {
+    out.push(v.get(0));
+    v.push(6i64);
+  }
+  return out.get(0);
+}
+
+// `h` keeps a reference into `w`. `v` only gives the number that picks the element of `w`.
+fn an_index_from_a_method_call() -> i64 {
+  let mut v = one();
+  let mut w = Vec<i64>::new();
+  let mut k = 0i64;
+  for j in 0..5 {
+    w.push(k);
+    k = k + 1i64;
+  }
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    v.push(6i64);
+    keep(&mut h, w.get_ref(v.len()));
+  }
+  return *h.r;
+}
+
+// Returns a `Vec` with the numbers 0 to 4.
+fn zero_to_four() -> Vec<i64> {
+  let mut w = Vec<i64>::new();
+  let mut k = 0i64;
+  for j in 0..5 {
+    w.push(k);
+    k = k + 1i64;
+  }
+  return w;
+}
+
+// The index is the number field `at` of an element of `items`. `h` keeps a reference into `w`.
+fn an_index_from_a_field_of_an_element() -> i64 {
+  let w = zero_to_four();
+  let mut items = Vec<Item>::new();
+  items.push(Item {
+    at : 3
+  });
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    items.push(Item {
+      at : 1
+    });
+    h.r = w.get_ref(items.get_ref(0).at);
+  }
+  return *h.r;
+}
+
+// The index is the number that `*idx.get_ref(0)` reads. `h` keeps a reference into `w`.
+fn an_index_read_through_a_reference() -> i64 {
+  let w = zero_to_four();
+  let mut idx = Vec<i32>::new();
+  idx.push(3);
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    idx.push(1);
+    h.r = w.get_ref(*idx.get_ref(0));
+  }
+  return *h.r;
+}
+
+// `e` points into `idx`, but only the number `n` that `*e` gives picks the element of `w`.
+fn an_index_kept_in_locals() -> i64 {
+  let w = zero_to_four();
+  let mut idx = Vec<i32>::new();
+  idx.push(3);
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    idx.push(1);
+    let e = idx.get_ref(0);
+    let n = *e;
+    h.r = w.get_ref(n);
+  }
+  return *h.r;
+}
+
+// The method call goes through the local reference `hr`, and it gets only the number `v.len()`.
+fn a_number_given_to_a_method_through_a_local_reference() -> i32 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut total = 0;
+  for i in 0..3 {
+    v.push(6i64);
+    let hr = &mut h;
+    total = total + hr.length_if_zero(v.len());
+  }
+  return total;
+}
+
+// `hr` is a `&mut Holder`, but `add_to_own` takes `&self`, so it cannot store `x` in `h`.
+fn a_method_that_takes_shared_self_through_a_local_reference() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut total = 0i64;
+  for i in 0..3 {
+    v.push(6i64);
+    let hr = &mut h;
+    total = total + hr.add_to_own(v.get_ref(0));
+  }
+  return total;
+}
+
+// `e.position()` is a method call on `e`, a reference into `items`. It only returns a number.
+fn a_method_call_on_a_local_reference_to_an_element() -> i32 {
+  let w = zero_to_four();
+  let mut items = Vec<Item>::new();
+  items.push(Item {
+    at : 3
+  });
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut total = 0;
+  for i in 0..3 {
+    items.push(Item {
+      at : 1
+    });
+    let e = items.get_ref(0);
+    let n = e.at;
+    total = total + e.position();
+    h.r = w.get_ref(n);
+  }
+  return total;
+}
+
+// The index is the number that the method call `e.position()` returns.
+fn an_index_from_a_method_call_on_a_local_reference() -> i64 {
+  let w = zero_to_four();
+  let mut items = Vec<Item>::new();
+  items.push(Item {
+    at : 3
+  });
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    items.push(Item {
+      at : 1
+    });
+    let e = items.get_ref(0);
+    h.r = w.get_ref(e.position());
+  }
+  return *h.r;
+}
+
+// The closure `at_of` only reads a number from `e`, a reference into `items`.
+fn a_local_reference_given_to_a_closure() -> i64 {
+  let w = zero_to_four();
+  let mut items = Vec<Item>::new();
+  items.push(Item {
+    at : 3
+  });
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut total = 0;
+  let at_of = |x : &Item| x.at;
+  for i in 0..3 {
+    items.push(Item {
+      at : 1
+    });
+    let e = items.get_ref(0);
+    total = total + at_of(e);
+    let n = e.at;
+    h.r = w.get_ref(n);
+  }
+  return *h.r;
+}
+
+// Two blocks of the loop body declare a variable `x`. Only the second `x` goes into `h`, and it
+// points into `w`, not into `v`.
+fn two_locals_with_one_name() -> i64 {
+  let mut v = one();
+  let w = zero_to_four();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut total = 0i64;
+  for i in 0..3 {
+    v.push(6i64);
+    if i == 0 {
+      let x = v.get_ref(0);
+      total = total + *x;
+    }
+    if i == 1 {
+      let x = w.get_ref(1);
+      h.r = x;
+    }
+  }
+  return *h.r + total;
+}
+
+// `h.r = g.r` copies `&zero`. The reference into `v` goes into `g` after the copy, and each pass
+// makes a new `g`.
+fn a_local_holder_that_gets_a_reference_after_the_copy() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    v.push(6i64);
+    let mut g = Holder {
+      r : &zero
+    };
+    h.r = g.r;
+    g.r = v.get_ref(0);
+  }
+  return *h.r;
+}
+
+// `len_of(&v)` borrows `v` only to compute the number for the field `n`. `r` points at `zero`.
+fn a_struct_literal_whose_number_field_borrows_the_vec() -> i32 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = HolderWithNum {
+    r : &zero,
+    n : 0
+  };
+  for i in 0..3 {
+    v.push(6i64);
+    h = HolderWithNum {
+      r : &zero,
+      n : len_of(&v)
+    };
+  }
+  return h.n;
+}
+
+// Only the condition of the `if` borrows `v`. Each block gives `z`, which points at `zero`.
+fn an_if_condition_that_borrows_the_vec() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let z : &i64 = &zero;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    v.push(6i64);
+    keep(&mut h, if has_items(&v) {
+      z
+    } else {
+      z
+    });
+  }
+  return *h.r;
+}
+
+// `set_num` gets the `&mut` parameter `h` and the number that `len_of(&v)` returns.
+fn a_mutable_parameter_given_only_a_number(h : &mut HolderWithNum) -> i32 {
+  let mut v = one();
+  for i in 0..3 {
+    v.push(6i64);
+    set_num(h, len_of(&v));
+  }
+  return h.n;
+}
+
+// `T` of `Boxed<T>` is a number type here, so the generic method `put` stores a number.
+fn a_generic_method_given_a_number() -> i32 {
+  let mut v = one();
+  let mut b = Boxed {
+    val : 0
+  };
+  for i in 0..3 {
+    v.push(6i64);
+    b.put(v.len());
+  }
+  return b.val;
+}
+
+fn main() -> i32 {
+  println!("a number from a function call: {}", a_number_from_a_function_call());
+  println!("a number from a method call: {}", a_number_from_a_method_call());
+  println!("a parameter that says !keeps: {}", a_parameter_that_says_not_kept());
+  println!("a holder passed as &h: {}", a_holder_passed_as_a_shared_reference());
+  let mut seen = Vec<i64>::new();
+  println!("numbers behind a &mut parameter: {}", numbers_behind_a_mut_parameter(&mut seen));
+  println!("a method that takes &self: {}", a_method_that_takes_shared_self());
+  println!("a method whose parameter says !keeps: {}", a_method_whose_parameter_says_not_kept());
+  let mut out = Vec<i64>::new();
+  let mut v = one();
+  println!("a push into a &mut Vec<i64>: {}", a_push_into_a_mut_vec_of_numbers(&mut out, &mut v));
+  println!("an index from a method call: {}", an_index_from_a_method_call());
+  println!("an index from a field of an element: {}", an_index_from_a_field_of_an_element());
+  println!("an index read through a reference: {}", an_index_read_through_a_reference());
+  println!("an index kept in locals: {}", an_index_kept_in_locals());
+  println!("a number given to a method through a local reference: {}", a_number_given_to_a_method_through_a_local_reference());
+  println!("a method that takes &self through a local reference: {}", a_method_that_takes_shared_self_through_a_local_reference());
+  println!("a method call on a local reference to an element: {}", a_method_call_on_a_local_reference_to_an_element());
+  println!("an index from a method call on a local reference: {}", an_index_from_a_method_call_on_a_local_reference());
+  println!("a local reference given to a closure: {}", a_local_reference_given_to_a_closure());
+  println!("two locals with one name: {}", two_locals_with_one_name());
+  println!("a local holder that gets a reference after the copy: {}", a_local_holder_that_gets_a_reference_after_the_copy());
+  println!("a struct literal whose number field borrows the vec: {}", a_struct_literal_whose_number_field_borrows_the_vec());
+  println!("an if condition that borrows the vec: {}", an_if_condition_that_borrows_the_vec());
+  let zero = 0i64;
+  let mut hn = HolderWithNum {
+    r : &zero,
+    n : 0
+  };
+  println!("a mutable parameter given only a number: {}", a_mutable_parameter_given_only_a_number(&mut hn));
+  println!("a generic method given a number: {}", a_generic_method_given_a_number());
+  return 0;
+}

@@ -1,0 +1,50 @@
+//===- the_lanes_of_a_vector_have_math_methods.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `core::simd` gives the vector types methods: `abs`, `sqrt`, `min`, `max`, `mul_add` and
+// `sum` for lanes of `f32` and `f64`, and `any`, `all` and `to_bitmask` for lanes of `bool`.
+// `to_bitmask` sets bit `k` of a number when lane `k` is true. A `splat(x)` given
+// to a method, to a function, or beside a comparison, takes the vector type from there.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s
+// RUN: vxc --legacy-codegen %s 2>&1 | FileCheck %s
+// The flat code generator compiles it, with no fall back to the legacy one.
+// CHECK-NOT: declined
+// CHECK: f64 3 4 3.5 4 13
+// CHECK-NEXT: f32 40 2.5
+// CHECK-NEXT: masks true false false true
+// CHECK-NEXT: bits 2 32770
+// CHECK-NEXT: twice 6 8
+
+import core::simd;
+
+fn scale(v : <4 x f64>, k : <4 x f64>) -> <4 x f64> {
+  return v * k;
+}
+
+fn main() -> i32 {
+  let mut v : <4 x f64> = splat(9.0f64);
+  v[1] = -16.0f64;
+  let r = v.abs().sqrt();
+  let low = r.min(splat(3.5f64));
+  let high = r.max(splat(3.5f64));
+  println!("f64 {} {} {} {} {}", r[0], r[1], low[1], high[1], r.sum());
+  let f : <8 x f32> = splat(2.0f32);
+  let g = f.mul_add(f, splat(1.0f32));
+  let half : <8 x f32> = splat(0.5f32);
+  println!("f32 {} {}", g.sum(), g[3] * half[0]);
+  let big = r > splat(3.5f64);
+  let all_set : <4 x bool> = splat(true);
+  println!("masks {} {} {} {}", big.any(), big.all(), (r > splat(9.0f64)).any(), all_set.all());
+  let mut wide : <16 x f32> = splat(0.0f32);
+  wide[1] = 2.0f32;
+  wide[15] = 2.0f32;
+  println!("bits {} {}", big.to_bitmask(), (wide > splat(1.0f32)).to_bitmask());
+  let twice = scale(r, splat(2.0f64));
+  println!("twice {} {}", twice[0], twice[1]);
+  return 0;
+}

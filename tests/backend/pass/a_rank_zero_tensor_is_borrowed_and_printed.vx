@@ -1,0 +1,31 @@
+//===- a_rank_zero_tensor_is_borrowed_and_printed.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// An operator takes borrowed rank-0 tensors, `&a + &b`, and leaves `a` and `b` to use again.
+// `println!` prints the one value of a rank-0 tensor: an `i32`, a `u32` with no sign, and an
+// `f64`. Both code generators run the program, and the default one does not fall back to the
+// legacy one.
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}borrowed 10 1 4, then 7 3{{$}}
+// CHECK-NEXT: {{^}}printed 1 4000000000 2.5{{$}}
+
+fn main() -> i32 {
+  let a : Tensor<i32, []> = 7;
+  let b : Tensor<i32, []> = 3;
+  let sum = &a + &b;
+  let rem = &a % &b;
+  let xor = &a ^ &b;
+  println!("borrowed {} {} {}, then {} {}", sum, rem, xor, a, b);
+
+  let r = a % b;
+  let u : Tensor<u32, []> = 4000000000u32;
+  let f : Tensor<f64, []> = 2.5f64;
+  println!("printed {} {} {}", r, u, f);
+  return 0;
+}

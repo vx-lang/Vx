@@ -30,7 +30,7 @@ fn main() -> i32 {
   print(String::new() == String::new());
   print(" ");
   // Made from a C string, and made from a number.
-  let from_text = unsafe { String::from_c_str("12") };
+  let from_text = String::from_literal("12");
   print(from_text == twelve.to_string());
   print(" ");
   // `!=` is the opposite of `==`.

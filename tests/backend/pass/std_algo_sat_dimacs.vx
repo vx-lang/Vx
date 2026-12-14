@@ -1,0 +1,152 @@
+//===- std_algo_sat_dimacs.vx - Vx Compiler ------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `Solver::add_dimacs` reads formulas in the DIMACS CNF format: comments, the header, clauses
+// that span lines, Windows line ends, the `%` that ends a SATLIB file, and a last clause with
+// no 0. For text that does not fit the format, it gives the offset of the first byte that is
+// wrong.
+//
+// EXPECT: small: clauses=3 vars=5 sat holds=true;
+// EXPECT: satlib: clauses=2 sat x1=false x2=true;
+// EXPECT: no_last_zero: clauses=1 sat x1=false;
+// EXPECT: contradiction: clauses=2 unsat;
+// EXPECT: empty: clauses=0 sat;
+// EXPECT: errors: letter=12 glued=3 minus=1 header=0 short_header=0 large=0 sign=0;
+import core::result;
+import std::algo::sat;
+import std::vec;
+
+// The bytes of the C string `s`, without its NUL.
+fn bytes_of(s : *const i8) -> Vec<u8> {
+  let mut out = Vec<u8>::new();
+  let mut i = 0;
+  loop {
+    let b = unsafe { s[i] };
+    if b == 0i8 {
+      break;
+    }
+    out.push(b as u8);
+    i += 1;
+  }
+  return out;
+}
+
+fn show(a : Answer) -> void {
+  match a {
+    Answer::Sat => {
+      print!("sat");
+    },
+    Answer::Unsat => {
+      print!("unsat");
+    },
+    Answer::Unknown => {
+      print!("unknown");
+    }
+  }
+}
+
+// Reads `text` into `s`, and prints the number of clauses.
+fn read(s : &mut Solver, text : *const i8) -> void {
+  match s.add_dimacs(&bytes_of(text)) {
+    Result<i32, i64>::Ok(n) => {
+      print!("clauses=");
+      print(n);
+    },
+    Result<i32, i64>::Err(at) => {
+      print!("error at ");
+      print(at);
+    }
+  }
+}
+
+// The offset of the first wrong byte of `text`, or -1 when the text fits the format.
+fn error_at(text : *const i8) -> i64 {
+  let mut s = Solver::new();
+  let mut at : i64 = -1i64;
+  match s.add_dimacs(&bytes_of(text)) {
+    Result<i32, i64>::Ok(_n) => {
+      at = -1i64;
+    },
+    Result<i32, i64>::Err(e) => {
+      at = e;
+    }
+  }
+  return at;
+}
+
+fn main() -> i32 {
+  // (1 or not 2), (2 or 3) on two lines, and (not 1 or not 3). Variables 4 and 5 are only in the
+  // header.
+  let mut small = Solver::new();
+  print!("small: ");
+  read(&mut small, "c a comment\r\np cnf 5 3\r\n1 -2 0\r\n2\n3 0 -1 -3 0\n");
+  print!(" vars=");
+  print(small.num_vars());
+  print!(" ");
+  show(small.solve());
+  let x1 = small.value(1);
+  let x2 = small.value(2);
+  let x3 = small.value(3);
+  let holds = (x1 || !x2) && (x2 || x3) && (!x1 || !x3);
+  print!(" holds=");
+  print(holds);
+  print!(";\n");
+
+  // A SATLIB file ends with `%` and a line `0`, which is not a clause.
+  let mut satlib = Solver::new();
+  print!("satlib: ");
+  read(&mut satlib, "p cnf 2 2\n1 2 0\n-1 0\n%\n0\n");
+  print!(" ");
+  show(satlib.solve());
+  print!(" x1=");
+  print(satlib.value(1));
+  print!(" x2=");
+  print(satlib.value(2));
+  print!(";\n");
+
+  let mut last = Solver::new();
+  print!("no_last_zero: ");
+  read(&mut last, "p cnf 1 1\n-1");
+  print!(" ");
+  show(last.solve());
+  print!(" x1=");
+  print(last.value(1));
+  print!(";\n");
+
+  let mut both = Solver::new();
+  print!("contradiction: ");
+  read(&mut both, "p cnf 1 2\n1 0\n-1 0\n");
+  print!(" ");
+  show(both.solve());
+  print!(";\n");
+
+  let mut nothing = Solver::new();
+  print!("empty: ");
+  read(&mut nothing, "");
+  print!(" ");
+  show(nothing.solve());
+  print!(";\n");
+
+  // The header line is bytes 0 to 9, so the `x` is byte 12.
+  print!("errors: letter=");
+  print(error_at("p cnf 2 1\n1 x 0\n"));
+  print!(" glued=");
+  print(error_at("1 2a 0\n"));
+  // `1-2` is not the two literals 1 and -2: a literal ends at a space.
+  print!(" minus=");
+  print(error_at("1-2 0\n"));
+  print!(" header=");
+  print(error_at("p dnf 2 1\n1 0\n"));
+  print!(" short_header=");
+  print(error_at("p cnf 2\n1 0\n"));
+  print!(" large=");
+  print(error_at("99999999999 0\n"));
+  print!(" sign=");
+  print(error_at("- 1 0\n"));
+  print!(";\n");
+  return 0;
+}

@@ -1,0 +1,51 @@
+//===- for_loops_over_unsigned_ranges_that_cross_the_sign_bit.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `for` loop over an unsigned range runs every step when the range crosses the sign bit of
+// its type, as 120u8..130u8 crosses 128. Each loop counts its steps, and some keep the last
+// value. `count_u8` gets its bounds as parameters. The range 250u8..255u8 does not cross 128.
+//
+// EXPECT: u8 10 129 | u16 10 | u32 10 2147483649 | u64 10 9223372036854775809 | top 5 | call 100
+
+fn count_u8(a : u8, b : u8) -> i32 {
+  let mut n = 0i32;
+  for k in a..b {
+    n = n + 1;
+  }
+  return n;
+}
+
+fn main() -> i32 {
+  let mut n8 = 0i32;
+  let mut last8 = 0u8;
+  for k in 120u8..130u8 {
+    n8 = n8 + 1;
+    last8 = k;
+  }
+  let mut n16 = 0i32;
+  for k in 32760u16..32770u16 {
+    n16 = n16 + 1;
+  }
+  let mut n32 = 0i32;
+  let mut last32 = 0u32;
+  for k in 2147483640u32..2147483650u32 {
+    n32 = n32 + 1;
+    last32 = k;
+  }
+  let mut n64 = 0i32;
+  let mut last64 = 0u64;
+  for k in 9223372036854775800u64..9223372036854775810u64 {
+    n64 = n64 + 1;
+    last64 = k;
+  }
+  let mut top = 0i32;
+  for k in 250u8..255u8 {
+    top = top + 1;
+  }
+  println!("u8 {} {} | u16 {} | u32 {} {} | u64 {} {} | top {} | call {}", n8, last8, n16, n32, last32, n64, last64, top, count_u8(100u8, 200u8));
+  return 0;
+}

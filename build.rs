@@ -223,6 +223,7 @@ fn main() {
     println!("cargo:rerun-if-changed=runtime/vx_device_pool.h");
     println!("cargo:rerun-if-changed=runtime/vx_dispatch_plan.h");
     println!("cargo:rerun-if-changed=runtime/vx_host_call.h");
+    println!("cargo:rerun-if-changed=runtime/vx_declared_gpu.h");
     println!("cargo:rerun-if-changed=include/vx_hardware_runtime.h");
 
     // Check if we're on macOS
@@ -323,15 +324,10 @@ fn main() {
                 // Compile the .mlpackage into .mlmodelc
                 // The fp16 512x512 is the one the Neural Engine will actually take:
                 // CoreML prefers the CPU or the GPU for every fp32 matmul, never
-                // the Neural Engine, and the CPU for fp16 below 512. The 4x4 pair
-                // stays because the dispatcher's fp32 matmul and affine routes are
-                // written against it; no test covers the affine route.
-                for model_name in &[
-                    "matmul_4x4",
-                    "affine_4",
-                    "matmul_512x512_fp16",
-                    "matmul_1024x1024_fp16",
-                ] {
+                // the Neural Engine, and the CPU for fp16 below 512. The 4x4 matmul
+                // stays because the dispatcher's fp32 matmul route is written
+                // against it.
+                for model_name in &["matmul_4x4", "matmul_512x512_fp16", "matmul_1024x1024_fp16"] {
                     let pkg_path =
                         PathBuf::from(&out_dir).join(format!("{}.mlpackage", model_name));
                     let modelc_path =
@@ -412,7 +408,10 @@ fn main() {
         let cxx = env::var("CXX").unwrap_or_else(|_| "clang++".to_string());
         let cxxflags_env =
             env::var("CXXFLAGS").unwrap_or_else(|_| "-O3 -Wno-deprecated-declarations".to_string());
-        let cxxflags: Vec<&str> = cxxflags_env.split_whitespace().collect();
+        // The Metal runtime uses macOS 15 APIs. Without this flag, clang can pick a
+        // newer macOS, and then the library does not load on macOS 15.
+        let mut cxxflags = vec!["-mmacosx-version-min=15.0"];
+        cxxflags.extend(cxxflags_env.split_whitespace());
 
         // Compile the Objective-C++ runtime file for AOT (Static Archive)
         let mut clang_cmd = Command::new(&cxx);
@@ -631,9 +630,10 @@ fn main() {
             clang_shared_cmd.arg(format!("-I{}/include", root.display()));
             clang_shared_cmd.arg(format!("-L{}", libdir.display()));
             clang_shared_cmd.arg(format!("-Wl,-rpath,{}", libdir.display()));
-            // No `-lcuda`: the driver API comes from libcuda.so.1 through dlopen,
-            // because only a driver installs that library.
-            clang_shared_cmd.args(["-lcudart", "-lcublas", "-ldl"]);
+            // No `-lcuda`, `-lcudart` or `-lcublas`: the plugin opens these libraries with
+            // dlopen. Only a driver installs libcuda.so.1, and the runtime and cuBLAS can be
+            // those of CUDA 12 or of CUDA 13 (runtime/cuda_dispatch.cpp).
+            clang_shared_cmd.args(["-ldl"]);
         }
 
         let status = clang_shared_cmd
@@ -668,13 +668,7 @@ fn main() {
         }
     }
 
-    // --- Compile MLIR Pass Plugin Loader Wrapper ---
-    println!("cargo:rerun-if-changed=src/plugin_loader.cpp");
-
     let out_dir = env::var("OUT_DIR").unwrap();
-    let plugin_obj_path = PathBuf::from(&out_dir).join("plugin_loader.o");
-    let plugin_lib_path = PathBuf::from(&out_dir).join("libplugin_loader.a");
-
     let cxx = env::var("CXX").unwrap_or_else(|_| "clang++".to_string());
 
     // Get LLVM CXXFLAGS via llvm-config
@@ -687,41 +681,11 @@ fn main() {
         .to_string();
     let llvm_cxxflags_vec: Vec<&str> = llvm_cxxflags.split_whitespace().collect();
 
-    let mut plugin_cmd = Command::new(&cxx);
-    plugin_cmd.args([
-        "-c",
-        "src/plugin_loader.cpp",
-        "-o",
-        plugin_obj_path.to_str().unwrap(),
-        "-std=c++17",
-    ]);
-    plugin_cmd.args(&llvm_cxxflags_vec);
-
-    let status = plugin_cmd
-        .status()
-        .unwrap_or_else(|_| panic!("Failed to execute {} for plugin_loader", cxx));
-    assert!(
-        status.success(),
-        "clang++ compilation failed for plugin_loader"
-    );
-
     let ar = env::var("AR").unwrap_or_else(|_| "ar".to_string());
     let arflags_env = env::var("ARFLAGS").unwrap_or_else(|_| "rcs".to_string());
     let arflags: Vec<&str> = arflags_env.split_whitespace().collect();
 
-    let mut ar_cmd = Command::new(&ar);
-    ar_cmd.args(&arflags);
-    ar_cmd.args([
-        plugin_lib_path.to_str().unwrap(),
-        plugin_obj_path.to_str().unwrap(),
-    ]);
-    let status = ar_cmd
-        .status()
-        .unwrap_or_else(|_| panic!("Failed to archive libplugin_loader.a"));
-    assert!(status.success(), "ar failed for libplugin_loader");
-
     println!("cargo:rustc-link-search=native={}", out_dir);
-    println!("cargo:rustc-link-lib=static=plugin_loader");
 
     // --- Compile Vx MLIR Dialect ---
     println!("cargo:rerun-if-changed=include/VxDialect.td");
@@ -774,6 +738,8 @@ fn main() {
     println!("cargo:rerun-if-changed=src/dialect/vx-opt.cpp");
     println!("cargo:rerun-if-changed=src/dialect/NarrowFloats.cpp");
     println!("cargo:rerun-if-changed=src/dialect/MetalImage.cpp");
+    println!("cargo:rerun-if-changed=src/dialect/CAbi.cpp");
+    println!("cargo:rerun-if-changed=src/dialect/DropScopes.cpp");
 
     // Compile the dialect
     let dialect_obj_path = PathBuf::from(&out_dir).join("VxDialect.o");
@@ -782,6 +748,8 @@ fn main() {
     let vx_opt_obj_path = PathBuf::from(&out_dir).join("vx-opt.o");
     let narrow_floats_obj_path = PathBuf::from(&out_dir).join("NarrowFloats.o");
     let metal_image_obj_path = PathBuf::from(&out_dir).join("MetalImage.o");
+    let c_abi_obj_path = PathBuf::from(&out_dir).join("CAbi.o");
+    let drop_scopes_obj_path = PathBuf::from(&out_dir).join("DropScopes.o");
     let dialect_lib_path = PathBuf::from(&out_dir).join("libvx_dialect.a");
 
     let mut dialect_cmd = Command::new(&cxx);
@@ -810,7 +778,11 @@ fn main() {
         .output()
         .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
         .unwrap_or_default();
-    let llvm_has_spirv_target = llvm_targets_built.split_whitespace().any(|t| t == "SPIRV");
+    // The driver refuses a host whose arch has no backend in this LLVM.
+    println!(
+        "cargo:rustc-env=VX_LLVM_TARGETS_BUILT={}",
+        llvm_targets_built.trim()
+    );
 
     let mut lowering_cmd = Command::new(&cxx);
     lowering_cmd.args([
@@ -822,8 +794,10 @@ fn main() {
         &format!("-I{}", out_dir), // to find the generated .inc files
         "-Iinclude",               // to find VxDialect.h
     ]);
-    if llvm_has_spirv_target {
-        lowering_cmd.arg("-DVX_LLVM_HAS_SPIRV_TARGET");
+    for target in llvm_targets_built.split_whitespace() {
+        if ["SPIRV", "X86", "AArch64", "RISCV", "WebAssembly"].contains(&target) {
+            lowering_cmd.arg(format!("-DVX_LLVM_HAS_{}_TARGET", target.to_uppercase()));
+        }
     }
     lowering_cmd.args(&llvm_cxxflags_vec);
     let status = lowering_cmd
@@ -887,6 +861,35 @@ fn main() {
         "clang++ compilation failed for NarrowFloats"
     );
 
+    let mut c_abi_cmd = Command::new(&cxx);
+    c_abi_cmd.args([
+        "-c",
+        "src/dialect/CAbi.cpp",
+        "-o",
+        c_abi_obj_path.to_str().unwrap(),
+        "-std=c++17",
+    ]);
+    c_abi_cmd.args(&llvm_cxxflags_vec);
+    let status = c_abi_cmd.status().expect("Failed to execute cxx for CAbi");
+    assert!(status.success(), "clang++ compilation failed for CAbi");
+
+    let mut drop_scopes_cmd = Command::new(&cxx);
+    drop_scopes_cmd.args([
+        "-c",
+        "src/dialect/DropScopes.cpp",
+        "-o",
+        drop_scopes_obj_path.to_str().unwrap(),
+        "-std=c++17",
+    ]);
+    drop_scopes_cmd.args(&llvm_cxxflags_vec);
+    let status = drop_scopes_cmd
+        .status()
+        .expect("Failed to execute cxx for DropScopes");
+    assert!(
+        status.success(),
+        "clang++ compilation failed for DropScopes"
+    );
+
     let mut metal_image_cmd = Command::new(&cxx);
     metal_image_cmd.args([
         "-c",
@@ -914,6 +917,8 @@ fn main() {
         vx_opt_obj_path.to_str().unwrap(),
         narrow_floats_obj_path.to_str().unwrap(),
         metal_image_obj_path.to_str().unwrap(),
+        c_abi_obj_path.to_str().unwrap(),
+        drop_scopes_obj_path.to_str().unwrap(),
     ]);
     let status = ar_cmd.status().expect("Failed to archive libvx_dialect.a");
     assert!(status.success(), "ar failed for libvx_dialect");

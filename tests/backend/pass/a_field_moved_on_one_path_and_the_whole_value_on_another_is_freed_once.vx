@@ -1,0 +1,122 @@
+//===- a_field_moved_on_one_path_and_the_whole_value_on_another_is_freed_once.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// One branch moves the field `b` out of `p`, and the other branch moves all of `p` into a Vec.
+// At the end, the function frees what `p` still holds: `p.a` after the field move, and nothing
+// after the whole move. A buffer freed twice stops the program. This checks either order of the
+// two branches, both paths, a `match` arm, and a loop that takes values out of a Vec.
+//
+// EXPECT: field first, field moved: 1 kept 0
+// EXPECT: field first, all moved: 0 kept 1
+// EXPECT: all first, all moved: 0 kept 1
+// EXPECT: all first, field moved: 1 kept 0
+// EXPECT: in a match arm: 0 kept 1
+// EXPECT: in a loop: 1 kept 2
+import core::option;
+import std::vec;
+
+struct Pair {
+  a : Vec<u8>,
+  b : Vec<u8>,
+}
+
+fn pair() -> Pair {
+  let mut a = Vec<u8>::new();
+  a.push(1u8);
+  let mut b = Vec<u8>::new();
+  b.push(2u8);
+  return Pair {
+    a : a, b : b
+  };
+}
+
+fn field_first(p : Pair, move_field : bool, keep : &mut Vec<Pair>) -> i32 {
+  let mut n = 0;
+  if move_field {
+    let b = p.b;
+    n = b.len();
+  } else {
+    keep.push(p);
+  }
+  return n;
+}
+
+fn all_first(p : Pair, move_all : bool, keep : &mut Vec<Pair>) -> i32 {
+  let mut n = 0;
+  if move_all {
+    keep.push(p);
+  } else {
+    let b = p.b;
+    n = b.len();
+  }
+  return n;
+}
+
+fn in_a_match_arm(o : Option<Pair>, keep : &mut Vec<Pair>) -> i32 {
+  let mut n = 0;
+  match o {
+    Option<Pair>::Some(p) => {
+      if n > 0 {
+        let b = p.b;
+        n = b.len();
+      } else {
+        keep.push(p);
+      }
+    },
+    Option<Pair>::None() => {}
+  }
+  return n;
+}
+
+// Takes the `b` of the value at `at` and puts the other values back, as a cache does.
+fn in_a_loop(all : &mut Vec<Pair>, at : i32, keep : &mut Vec<Pair>) -> i32 {
+  let mut n = 0;
+  let mut k = all.len() - 1;
+  loop {
+    match all.pop() {
+      Option<Pair>::Some(p) => {
+        if k == at {
+          let b = p.b;
+          n = b.len();
+        } else {
+          keep.push(p);
+        }
+      },
+      Option<Pair>::None() => {
+        break;
+      }
+    }
+    k = k - 1;
+  }
+  return n;
+}
+
+fn main() -> i32 {
+  let mut k1 = Vec<Pair>::new();
+  let n1 = field_first(pair(), true, &mut k1);
+  println!("field first, field moved: {} kept {}", n1, k1.len());
+  let mut k2 = Vec<Pair>::new();
+  let n2 = field_first(pair(), false, &mut k2);
+  println!("field first, all moved: {} kept {}", n2, k2.len());
+  let mut k3 = Vec<Pair>::new();
+  let n3 = all_first(pair(), true, &mut k3);
+  println!("all first, all moved: {} kept {}", n3, k3.len());
+  let mut k4 = Vec<Pair>::new();
+  let n4 = all_first(pair(), false, &mut k4);
+  println!("all first, field moved: {} kept {}", n4, k4.len());
+  let mut k5 = Vec<Pair>::new();
+  let n5 = in_a_match_arm(Option<Pair>::Some(pair()), &mut k5);
+  println!("in a match arm: {} kept {}", n5, k5.len());
+  let mut all = Vec<Pair>::new();
+  all.push(pair());
+  all.push(pair());
+  all.push(pair());
+  let mut k6 = Vec<Pair>::new();
+  let n6 = in_a_loop(&mut all, 1, &mut k6);
+  println!("in a loop: {} kept {}", n6, k6.len());
+  return 0;
+}

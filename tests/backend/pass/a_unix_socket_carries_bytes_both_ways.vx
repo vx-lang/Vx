@@ -55,6 +55,9 @@ fn kind(e : NetError) -> *const i8 {
     NetError::InUse => {
       return "InUse";
     }
+    NetError::CannotBind(_n) => {
+      return "CannotBind";
+    }
     NetError::Os(_n) => {
       return "an error of the system";
     }

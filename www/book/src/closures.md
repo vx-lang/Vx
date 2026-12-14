@@ -28,7 +28,7 @@ looks at what the body does with the local, and chooses one of three ways:
 - The body only reads a number or a `bool`. The closure keeps a copy of the value.
 - The body changes the local. The closure borrows the local as `&mut`, so each call changes the
   local itself, not a copy.
-- The body only reads a struct. The closure borrows the struct as `&`.
+- The body only reads a struct or a tensor. The closure borrows it as `&`.
 
 A borrow lasts until the last use of the closure, and the rules of
 [Ownership and borrowing](ownership.md) apply to it. This program shows the two forms and the three
@@ -67,8 +67,10 @@ A *closure type* names the parameters and the result of a closure: `|i64| -> i64
 and returns an `i64`. `|| -> i64` takes nothing. A function parameter with a closure type accepts a
 closure, and the function calls it as `f(x)`.
 
-A closure that you write directly as an argument gets the parameter's type. A closure that you keep
-in a variable needs `as` and the closure type: `call_twice(next as || -> i64)`. A generic function
+A closure that you write directly as an argument gets the parameter's type. So does a closure that
+you write directly in a `let` with a closure type, or in a struct field or enum payload of a closure
+type. A closure that you keep in a variable needs `as` and the closure type:
+`call_twice(next as || -> i64)`. A generic function
 can use its type parameters in the closure type, for example `f : |T| -> T`.
 
 The standard library takes closures too. `Option::map`, `Result::map` and the iterator methods such

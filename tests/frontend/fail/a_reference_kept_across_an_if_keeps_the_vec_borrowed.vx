@@ -1,0 +1,90 @@
+//===- a_reference_kept_across_an_if_keeps_the_vec_borrowed.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A borrow that only the condition of an `if` uses ends before the body. A reference that a
+// variable keeps does not end there. So the body cannot change `v` while the reference is used
+// after the `if`.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+import std::vec;
+
+fn one() -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(5i64);
+  return v;
+}
+
+fn a_reference_made_before_the_if() -> i64 {
+  let mut v = one();
+  let r = v.get_ref(0);
+  if *r > 0i64 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+  }
+  return *r;
+}
+
+fn a_reference_that_the_condition_stores_in_a_variable() -> i32 {
+  let mut v = one();
+  let other = one();
+  let mut r = &other;
+  if (if v.len() > 0 {
+    r = &v;
+    true
+  } else {
+    false
+  }) {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+  }
+  return r.len();
+}
+
+// The condition gives `r` no borrow, but the value of the `if` does.
+fn a_reference_that_the_if_gives_a_let() -> i64 {
+  let mut v = one();
+  let r = if *v.get_ref(0) > 0i64 {
+    v.get_ref(0)
+  } else {
+    v.get_ref(0)
+  };
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *r;
+}
+
+fn sum(v : &Vec<i64>) -> i64 {
+  let mut total = 0i64;
+  for i in 0..v.len() {
+    total += v[i];
+  }
+  return total;
+}
+
+// The task still reads `v` when the body of the outer `if` runs.
+fn a_task_that_the_condition_starts() -> i64 {
+  let mut v = one();
+  return tasks {
+    if (if v.len() > 0 {
+      let t = spawn {
+        sum(&v)
+      };
+      true
+    } else {
+      false
+    }) {
+      // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:9: Cannot borrow 'v' as mutable
+      v.push(6i64);
+    }
+    1i64
+  };
+}
+
+// CHECK: 4 error(s) emitted
+fn main() -> i32 {
+  return 0;
+}

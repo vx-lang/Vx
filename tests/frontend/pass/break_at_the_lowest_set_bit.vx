@@ -1,0 +1,20 @@
+// A `while` loop that ends at a `break`, in a program with no contracts. At the `break`, the
+// checker proves whether the loop condition still fails. missing_solver_test.rs compiles this
+// file without z3, and checks that this proof needs no solver.
+
+// The position of the lowest set bit of `v`, or 10 when the low 10 bits are zero.
+fn lowest_bit(v : i32) -> i32 {
+  let mut i = 0;
+  while i < 10 {
+    if ((v >> i) & 1) == 1 {
+      break;
+    }
+    i += 1;
+  }
+  return i;
+}
+
+fn main() -> i32 {
+  print(lowest_bit(12));
+  return 0;
+}

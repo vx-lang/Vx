@@ -67,6 +67,29 @@ pub fn missing_message(reason: &str) -> String {
     )
 }
 
+/// The message shown when the solver written in Vx, the default, could not start.
+pub fn vx_missing_message(reason: &str) -> String {
+    format!(
+        "the solver written in Vx could not start, so this proof obligation could not be \
+         discharged: {reason}. Set {}=z3 to use z3, or set {ALLOW_UNVERIFIED}=1 to compile with \
+         obligations left unverified",
+        crate::hir::vx_solver::SOLVER,
+        reason = reason.trim_end_matches('.')
+    )
+}
+
+/// The message shown when the solver written in Vx, the default, could not start for the prover.
+/// The prover does not read `VX_ALLOW_UNVERIFIED`, so the message does not name it. A compile
+/// shows it once, so it names no condition.
+pub fn prover_vx_missing_message(reason: &str) -> String {
+    format!(
+        "the solver written in Vx could not start, so a condition that needs it could not be \
+         proved: {reason}. Set {}=z3 to use z3",
+        crate::hir::vx_solver::SOLVER,
+        reason = reason.trim_end_matches('.')
+    )
+}
+
 /// The message shown when the SMT prover cannot run because no solver is available.
 ///
 /// Used by every `SmtProver` caller: contracts, loop invariants, `Verified<T>` asserts and
@@ -75,7 +98,7 @@ pub fn missing_message(reason: &str) -> String {
 /// readers to an escape hatch that does nothing for these paths.
 pub fn prover_missing_message(reason: &str) -> String {
     format!(
-        "no SMT solver available, so this condition could not be proved ({reason}). \
+        "no SMT solver available, so a condition that needs one could not be proved ({reason}). \
          Vx runs `z3` to verify contracts, loop invariants, `Verified<T>` asserts and \
          `raw::` bounds; install it (macOS: `brew install z3`, Ubuntu: `apt install z3`)"
     )
@@ -135,6 +158,14 @@ mod tests {
             m.contains("No such file or directory"),
             "must carry the underlying reason: {m}"
         );
+    }
+
+    #[test]
+    fn the_prover_message_of_the_vx_solver_names_the_way_back_to_z3() {
+        let m = prover_vx_missing_message("the library is missing.");
+        assert!(m.contains("could not be proved"), "{m}");
+        assert!(m.contains("is missing. Set VX_SOLVER=z3 to use z3"), "{m}");
+        assert!(!m.contains(ALLOW_UNVERIFIED), "{m}");
     }
 
     /// The opt-out is read from the environment every time, with nothing cached between calls.

@@ -87,7 +87,7 @@ fn kept_by_its_clause(out : &mut Vec<&i64>) -> i64 {
 fn main() -> i32 {
   let mut out = Vec<&i64>::new();
   return (stored_through_a_call() + stored_through_a_method()
-  + stored_where_the_compiler_cannot_follow() + kept_by_its_clause(&mut out)) as i32;
+    + stored_where_the_compiler_cannot_follow() + kept_by_its_clause(&mut out)) as i32;
 }
 
 // CHECK: 4 error(s) emitted

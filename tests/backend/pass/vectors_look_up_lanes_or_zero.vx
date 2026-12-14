@@ -1,0 +1,51 @@
+//===- vectors_look_up_lanes_or_zero.vx - Vx ------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `t.lookup_or_zero(i)` of `core::simd` reads lane `i[k] & 15` of a table `t` of 16 bytes into
+// lane `k`, as `t.lookup(i)` does. But an index of 128 or more gives 0. Lane `k` of the table
+// holds 100 + k, and the indices are 0, 5, 15, 18, 29, 127, 128, 131, 143, 200, 255, 7, 116, 89,
+// 1 and 70.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s
+// RUN: vxc --legacy-codegen %s 2>&1 | FileCheck %s
+// RUN: vxc -O3 %s 2>&1 | FileCheck %s
+// CHECK-NOT: declined
+// CHECK: lanes 100 105 115 102 113 115 0 0 0 0 0 107 104 109 101 106
+
+import core::simd;
+import std::vec;
+
+fn main() -> i32 {
+  let mut bytes : Vec<u8> = Vec::new();
+  for k in 0..16 {
+    bytes.push(100u8 + k as u8);
+  }
+  let table = bytes.lanes16(0);
+  let mut idx : <16 x u8> = splat(0u8);
+  idx[1] = 5u8;
+  idx[2] = 15u8;
+  idx[3] = 18u8;
+  idx[4] = 29u8;
+  idx[5] = 127u8;
+  idx[6] = 128u8;
+  idx[7] = 131u8;
+  idx[8] = 143u8;
+  idx[9] = 200u8;
+  idx[10] = 255u8;
+  idx[11] = 7u8;
+  idx[12] = 116u8;
+  idx[13] = 89u8;
+  idx[14] = 1u8;
+  idx[15] = 70u8;
+  bytes.set_lanes16(0, table.lookup_or_zero(idx));
+  print!("lanes");
+  for k in 0..16 {
+    print!(" {}", bytes[k]);
+  }
+  println!("");
+  return 0;
+}

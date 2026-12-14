@@ -1,0 +1,59 @@
+//===- an_unsigned_index_with_its_top_bit_on_reaches_its_element.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `u8` index of 200 and a `u16` index of 33000 have their top bit on. Each one must name
+// element 200 or 33000, not a negative element before the start of the tensor or the buffer.
+// The program reads and writes a tensor, a 2-D tensor and a raw pointer through such indexes,
+// makes a tensor whose size is a `u8` of 200, and reads through the variable of a `u8` loop.
+// The third RUN line turns the bounds checks on, so an index outside the tensor stops it.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s -fbounds-checks 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}read through u8: 7{{$}}
+// CHECK-NEXT: {{^}}read through u16: 9{{$}}
+// CHECK-NEXT: {{^}}write through u8: 5{{$}}
+// CHECK-NEXT: {{^}}2-D write through u16: 4{{$}}
+// CHECK-NEXT: {{^}}pointer write through u8: 3{{$}}
+// CHECK-NEXT: {{^}}pointer read through u8: 3{{$}}
+// CHECK-NEXT: {{^}}size from u8: 200, last element 8{{$}}
+// CHECK-NEXT: {{^}}read through a u8 loop variable: 5{{$}}
+
+import std::vec;
+
+fn main() -> i32 {
+  let a = 200u8;
+  let b = 33000u16;
+  let mut t : Tensor<i32, [40000]> = Tensor<i32, [40000]>::new();
+  t[200] = 7;
+  t[33000] = 9;
+  println!("read through u8: {}", t[a]);
+  println!("read through u16: {}", t[b]);
+  t[a] = 5;
+  println!("write through u8: {}", t[200]);
+
+  let mut m : Tensor<i32, [2, 40000]> = Tensor<i32, [2, 40000]>::new();
+  m[1u8][b] = 4;
+  println!("2-D write through u16: {}", m[1][33000]);
+
+  let buffer = unsafe { Vec<u8>::zeroed(300) };
+  let p = buffer.as_mut_ptr();
+  unsafe { p[a] = 3u8; }
+  println!("pointer write through u8: {}", buffer.get(200));
+  println!("pointer read through u8: {}", unsafe { p[a] });
+
+  let mut sized = Tensor<i32>([ a ]);
+  sized[199] = 8;
+  println!("size from u8: {}, last element {}", sized.extent(0), sized[199]);
+
+  let mut from_loop = 0;
+  for k in 200u8..201u8 {
+    from_loop = from_loop + t[k];
+  }
+  println!("read through a u8 loop variable: {}", from_loop);
+  return 0;
+}

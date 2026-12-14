@@ -7,6 +7,10 @@
 // value too large for the type gives its largest finite value. f8E8M0FNU holds
 // only powers of two. A conversion to it rounds down, and gives NaN for a
 // value below 0.
+//
+// The pass also writes a conversion from an integer of more than 128 bits to a
+// float of at most 32 bits, such as `u256` to `f32`. LLVM gives a wrong result
+// for a value of 2^128 or more.
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/Builders.h"
@@ -269,6 +273,58 @@ bool isNarrow(Type t) {
   return narrowFormat(et).has_value() || isa<Float8E8M0FNUType>(et);
 }
 
+// An `arith.sitofp` or `arith.uitofp` from an integer of more than 128 bits to
+// a float of at most 32 bits.
+bool isWideIntToSmallFloat(Operation *op) {
+  if (!isa<arith::SIToFPOp, arith::UIToFPOp>(op))
+    return false;
+  auto in =
+      dyn_cast<IntegerType>(getElementTypeOrSelf(op->getOperand(0).getType()));
+  auto out =
+      dyn_cast<FloatType>(getElementTypeOrSelf(op->getResult(0).getType()));
+  return in && out && in.getWidth() > 128 && out.getWidth() <= 32;
+}
+
+// Every value of 2^128 or more is above the largest finite f32, so it gives
+// infinity. A smaller value fits in an i128, which LLVM converts right. A
+// signed value converts its size, and then takes its sign back.
+void expandWideIntToSmallFloat(Operation *op) {
+  OpBuilder b(op);
+  Location loc = op->getLoc();
+  Value in = op->getOperand(0);
+  Type outTy = op->getResult(0).getType();
+  auto intTy = cast<IntegerType>(getElementTypeOrSelf(in.getType()));
+  auto floatTy = cast<FloatType>(getElementTypeOrSelf(outTy));
+  unsigned w = intTy.getWidth();
+  Expander ex{b, loc, in.getType()};
+  Value zero =
+      ex.constant(ex.like(intTy), b.getIntegerAttr(intTy, APInt(w, 0)));
+  Value size = in;
+  Value negative;
+  if (isa<arith::SIToFPOp>(op)) {
+    negative =
+        b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, in, zero);
+    size = b.create<arith::SelectOp>(
+        loc, negative, b.create<arith::SubIOp>(loc, zero, in), in);
+  }
+  Value limit = ex.constant(
+      ex.like(intTy), b.getIntegerAttr(intTy, APInt::getOneBitSet(w, 128)));
+  Value tooLarge =
+      b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::uge, size, limit);
+  Value low =
+      b.create<arith::TruncIOp>(loc, ex.like(b.getIntegerType(128)), size);
+  Value out = b.create<arith::UIToFPOp>(loc, outTy, low);
+  Value inf = ex.constant(
+      outTy,
+      b.getFloatAttr(floatTy, APFloat::getInf(floatTy.getFloatSemantics())));
+  out = b.create<arith::SelectOp>(loc, tooLarge, inf, out);
+  if (negative)
+    out = b.create<arith::SelectOp>(loc, negative,
+                                    b.create<arith::NegFOp>(loc, out), out);
+  op->getResult(0).replaceAllUsesWith(out);
+  op->erase();
+}
+
 struct ExpandNarrowFloatsPass
     : public PassWrapper<ExpandNarrowFloatsPass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ExpandNarrowFloatsPass)
@@ -279,7 +335,8 @@ struct ExpandNarrowFloatsPass
 
   llvm::StringRef getDescription() const override {
     return "Writes conversions to and from f8E4M3FN, f8E5M2, f4E2M1FN and "
-           "f8E8M0FNU as integer operations";
+           "f8E8M0FNU as integer operations, and conversions from an integer "
+           "of more than 128 bits to a float of at most 32 bits";
   }
 
   void getDependentDialects(DialectRegistry &registry) const override {
@@ -333,6 +390,15 @@ struct ExpandNarrowFloatsPass
       op->getResult(0).replaceAllUsesWith(out);
       op->erase();
     }
+    // After the loop above, which converts an integer to a narrow float
+    // through an f32.
+    SmallVector<Operation *> wide;
+    getOperation().walk([&](Operation *op) {
+      if (isWideIntToSmallFloat(op))
+        wide.push_back(op);
+    });
+    for (Operation *op : wide)
+      expandWideIntToSmallFloat(op);
   }
 };
 

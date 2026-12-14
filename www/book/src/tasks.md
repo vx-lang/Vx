@@ -317,6 +317,10 @@ unlocks the `Mutex` (`book_mutex_guards_a_total.vx`):
 It prints `total 20000`. Use an atomic for one number, and a `Mutex` when a change touches more
 than one number.
 
+A `Mutex` in Vx has no poisoning, and `lock()` gives the guard, not a `Result`. A `panic` stops
+the whole program, so no task sees a value that a panic left half changed.
+[A panic does not unwind](errors.md#a-panic-does-not-unwind) says more.
+
 ## `Semaphore`
 
 A `Semaphore` from `std::sync::semaphore` limits how many tasks do a thing at the same time.
@@ -362,10 +366,13 @@ It prints `scaled 10 20 30 40 50 60 70 80`.
 
 `run_jobs` starts its tasks in a `tasks` block, so the call returns only after each task ends.
 Each task takes the next job from a counter, so a slow job does not hold up the other tasks.
+When each job keeps a CPU busy, `available_parallelism()` from the same module is a good `n`. It
+counts the CPUs that the program may use, so `taskset -c 0-3` makes it 4.
 
 The tasks borrow `jobs` and call `work` at the same time, so both must be `Sync`. A closure is
-`Sync` when each value that it captures is. So a closure that captures a `Receiver` is an error
-at the call. Give the result a type, as the program above does. The compiler does not find the
+`Sync` when each value that it captures is, and a call of it cannot write any of them. So a
+closure that captures a `Receiver`, or that adds to a local that it captures, is an error at the
+call. Give the result a type, as the program above does. The compiler does not find the
 type of the results from the closure.
 
 When the `tasks` block around the call is cancelled, the jobs that did not start do not run, and
@@ -414,6 +421,12 @@ Set these variables when the program starts:
   next run. Try other seeds to find such a bug. A seed cannot go with `VX_TASK_WORKERS` or
   `VX_TASK_MAX_WORKERS`. Only a wait, such as `recv`, `lock` or `sleep`, lets another task run.
   So with a seed, a task that loops with no wait until another task acts never ends.
+
+A program can also choose the shared runtime itself: `use_shared_runtime(n)` of `std::task_runtime`
+runs its tasks on `n` worker threads. Call it before the first `tasks` block. A wait with no time
+limit that blocks, such as a `recv` on an empty channel, also chooses the runtime. A call after that
+returns the error `AlreadyChosen`. The variables above still win, so the user who runs the program
+can change the choice for one run.
 
 ## Finding a data race at run time
 

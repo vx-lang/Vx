@@ -188,14 +188,15 @@ each use of the type will get the invariant as a fact
 
 ## What checks these
 
-Conditions are discharged by an SMT solver — z3 — at compile time. If the prover cannot show a
-condition holds, compilation fails with a diagnostic in the `E8xxx` range rather than the program
-being allowed through.
+Conditions are discharged by an SMT solver at compile time: the solver written in Vx, or z3 with
+`VX_SOLVER=z3`. vxc checks each answer of the solver written in Vx before it uses it. If the prover
+cannot show a condition holds, compilation fails with a diagnostic in the `E8xxx` range rather than
+the program being allowed through.
 
 This means two things worth understanding:
 
-- **z3 must be installed** for contracts to be checked. The build instructions in
-  [Building from source](building.md) cover it.
+- **The solver must be there** for contracts to be checked. A release has it. In a source
+  checkout, [Getting started](getting-started.md#the-solver) says how to build it.
 - **The prover can fail to prove something true.** A condition it cannot discharge is reported, not
   assumed. If you hit that, the usual fix is to state an intermediate fact the prover needs, rather
   than to remove the contract.
@@ -253,6 +254,37 @@ runs only when something calls the closure.
 **`ensures` is checked at each `return`,** from what is known there, with `return` standing for that
 value. An error (`E8001`) points at the `return` that fails.
 
+**Each number of a range.** `range(a, b).all(| i : i64 | c)` states `c` for each `i` from `a` up
+to, but not including, `b`. `range(a, b).any(| i : i64 | c)` states `c` for at least one of them.
+These are the methods `all` and `any` of `core::iter`, so the same condition can also run in an
+`assert`. When `a` and `b` are constants, the prover gets one fact for each number. It writes out at
+most 1024 facts for one `requires`, `ensures` or `assert`:
+
+```rust
+import core::iter;
+
+fn sum_two(a : &Tensor<i64, [4]>) -> i64
+    requires range(0, 4).all(| i : i64 | a[i as usize] >= 0 && a[i as usize] < 10)
+    ensures return < 20
+{
+    return a[1] + a[3];
+}
+
+fn main() -> i32 {
+    let mut a = Tensor<i64, [4]>::new();
+    for i in 0..4 {
+        a[i] = 2;
+    }
+    assert(range(0, 4).all(| i : i64 | a[i as usize] == 2), "each element is 2");
+    return (sum_two(&a) - 4) as i32;
+}
+```
+
+The `assert` checks each element when the program runs. After it, the prover knows `a[0] == 2`,
+`a[1] == 2`, `a[2] == 2` and `a[3] == 2`, and these meet the `requires` of `sum_two`. A range whose
+ends are not constants, such as `range(0, n)`, gives no fact yet. Neither does `all` or `any` in a
+loop `invariant` ([Vx#5224](https://github.com/vx-lang/Vx/issues/5224)).
+
 **Calls.** At a call, each `requires` of the called function must follow from what is known there,
 with the call's arguments in place of its parameters. If it does not, the call is an error
 (`E8006`). The call's result is then known through the called function's `ensures`:
@@ -281,19 +313,23 @@ The inner `halve(x)` meets `x > 0` from `twice_halved`'s own `requires`. The out
 from the inner call's `ensures`. A function with no `ensures` promises nothing, so the prover knows
 nothing about what it returns.
 
-**What it can reason about:** whole numbers with `+`, `-`, `*` and `%`, comparisons, `&&`, `||`
-and `!`, fields and elements of those, and calls. A fact that uses anything else, such as division,
-gives the prover nothing, and the compiler warns: "the prover ignores a condition here". A condition
-that the prover must prove is never ignored. If it uses division, the prover cannot prove it, so
-the compiler reports an error.
+**What it can reason about:** whole numbers with `+`, `-`, `*`, `/` and `%`, the bit operators `&`,
+`|` and `^` and shifts, `bool` values, comparisons, `&&`, `||` and `!`, fields and elements of
+those, and calls. A goal with `|`, `^` or a shift by a value that is not a constant gets a query of
+bits, and that query leaves out each fact with `/`. A fact that uses anything else, such as a
+float, gives the prover nothing, and the compiler warns: "the prover ignores a condition here". A
+condition that the prover must prove is never ignored. If it uses a float, the prover cannot prove
+it, so the compiler reports an error.
+
+After a loop, the prover knows the facts that its invariants and its end give. It does not know the
+other facts that the body learned.
 
 **Not yet:**
 
 - An arm of a `match` on an enum does not know which variant matched.
-- After a loop, the prover knows only the facts that its invariants and its end give. It does not
-  know the other facts that the body learned
-  ([Vx#1353](https://github.com/vx-lang/Vx/issues/1353)).
-- The prover knows only numbers, so the `c` of `if c` with `c : bool` gives no fact.
+- A contract cannot state a fact about each element of a range, or name the value that a variable
+  had when the function started. [Vx#5223](https://github.com/vx-lang/Vx/issues/5223) lists these
+  and the other steps to the verification of Lean 4.
 
 ## assert
 
@@ -427,6 +463,9 @@ each body.
 `vxc --print-borrow-clauses file.vx` prints each `!` clause that the compiler can prove for each
 function of the file, such as `find: ensures !reaches(return, *key)`. Copy a clause into the
 signature to make it part of the contract.
+
+[Borrow checking in Vx](borrow-checking.md) shows where the checker gets each borrow fact when a
+function has no clause.
 
 ## Diagnostics
 

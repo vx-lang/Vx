@@ -1,0 +1,809 @@
+path	expected codes	group	reason
+borrowck/access-mode-in-closures.rs	E0507	needs-feature	uses closure traits (Fn, FnMut, FnOnce)
+borrowck/accidentally-cloning-ref-borrow-error.rs	E0596	needs-feature	overloads an operator or a standard trait
+borrowck/alias-liveness/escaping-bounds-2.rs	E0716	annotations	uses lifetime bounds
+borrowck/alias-liveness/escaping-bounds.rs	none (check-pass)	annotations	uses lifetime bounds
+borrowck/alias-liveness/gat-static.rs	none (check-pass)	annotations	uses lifetime bounds
+borrowck/alias-liveness/higher-ranked-outlives-for-capture.rs	E0716	not-borrowck	records a known rustc bug
+borrowck/alias-liveness/higher-ranked.rs	none (check-pass)	annotations	uses lifetime bounds
+borrowck/alias-liveness/name-region.rs	E0310	annotations	expects a lifetime-annotation error
+borrowck/alias-liveness/opaque-capture.rs	none (check-pass)	annotations	uses lifetime bounds
+borrowck/alias-liveness/opaque-type-param.rs	E0700	not-borrowck	records a known rustc bug
+borrowck/alias-liveness/rpit-static.rs	none (check-pass)	annotations	uses named lifetimes
+borrowck/alias-liveness/rpitit-static.rs	none (check-pass)	needs-feature	uses 'static
+borrowck/alias-liveness/rtn-static.rs	none (check-pass)	annotations	uses named lifetimes
+borrowck/already-borrowed-as-mutable-if-let-133941.rs	E0499	needs-feature	uses a library type Vx lacks
+borrowck/anonymous-region-in-apit.rs	E0521	needs-feature	uses an unstable #![feature]
+borrowck/argument_number_mismatch_ice.rs	E0185,E0594	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/array-disjoint-borrows-issue-135671.rs	none (check-pass)	needs-feature	uses arrays or slices
+borrowck/array-slice-coercion-mismatch-15783.rs	E0308	not-borrowck	the expected errors are not borrow errors
+borrowck/assign-imm-local-twice.rs	E0384	not-borrowck	tests the wording of a suggested fix
+borrowck/assign-never-type.rs	none (check-pass)	needs-feature	uses an unstable #![feature]
+borrowck/assign_mutable_fields.rs	E0381	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/assignment-to-immutable-ref.rs	E0594	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/async-reference-generality.rs	none (check-pass)	needs-feature	uses async
+borrowck/augmented-assignments.rs	E0505,E0596	needs-feature	overloads an operator or a standard trait
+borrowck/auxiliary/aux-5518.rs	none	not-borrowck	a helper file that other tests load
+borrowck/bad-drop-side-effects.rs	E0425	not-borrowck	the expected errors are not borrow errors
+borrowck/bindings-after-at-or-patterns-slice-patterns-box-patterns.rs	E0382,E0502 +error without a code	needs-feature	uses an unstable #![feature]
+borrowck/borrow-box-in-map-3026.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/borrow-checker-lifetime-error-46471.rs	E0597	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrow-immutable-deref-box.rs	E0596	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrow-immutable-upvar-mutation-impl-trait.rs	E0594	needs-feature	uses an unstable #![feature]
+borrowck/borrow-immutable-upvar-mutation.rs	E0594,E0596	needs-feature	uses an unstable #![feature]
+borrowck/borrow-of-moved-value-in-for-loop-61108.rs	E0382	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrow-raw-address-of-borrowed.rs	E0499,E0502	needs-feature	uses unsafe code or raw pointers
+borrowck/borrow-raw-address-of-deref-mutability-ok.rs	none (check-pass)	needs-feature	uses unsafe code or raw pointers
+borrowck/borrow-raw-address-of-deref-mutability.rs	E0596	needs-feature	uses unsafe code or raw pointers
+borrowck/borrow-raw-address-of-mutability-ok.rs	none (check-pass)	needs-feature	uses unsafe code or raw pointers
+borrowck/borrow-raw-address-of-mutability.rs	E0596	needs-feature	uses unsafe code or raw pointers
+borrowck/borrow-tuple-fields.rs	E0499,E0502,E0505	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-access-permissions.rs	E0596	needs-feature	uses unsafe code or raw pointers
+borrowck/borrowck-and-init.rs	E0381	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-anon-fields-struct.rs	E0499	needs-feature	uses ref patterns
+borrowck/borrowck-anon-fields-tuple.rs	E0499	needs-feature	uses ref patterns
+borrowck/borrowck-anon-fields-variant.rs	E0499,E0503	needs-feature	uses ref patterns
+borrowck/borrowck-argument.rs	E0596	needs-feature	derives Copy for a struct
+borrowck/borrowck-assign-comp-idx.rs	E0502	needs-feature	uses closure traits (Fn, FnMut, FnOnce)
+borrowck/borrowck-assign-comp.rs	E0506	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-assign-to-andmut-in-aliasable-loc.rs	E0594	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops; its named lifetimes are not part of the problem
+borrowck/borrowck-assign-to-andmut-in-borrowed-loc.rs	E0503,E0506	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops; its named lifetimes are not part of the problem
+borrowck/borrowck-assign-to-constants.rs	E0594	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-assign-to-subfield.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/borrowck-assignment-to-static-mut.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/borrowck-auto-mut-ref-to-immut-var.rs	E0596	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-autoref-3261.rs	E0499	needs-feature	uses closure traits (Fn, FnMut, FnOnce)
+borrowck/borrowck-bad-nested-calls-free.rs	E0502	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-bad-nested-calls-move.rs	E0505	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-binding-mutbl.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/borrowck-block-uninit.rs	E0381	needs-feature	uses closure traits (Fn, FnMut, FnOnce)
+borrowck/borrowck-borrow-from-expr-block.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/borrowck-borrow-from-owned-ptr.rs	E0499,E0502,E0596	needs-feature	uses ref patterns
+borrowck/borrowck-borrow-from-stack-variable.rs	E0499,E0502,E0596	needs-feature	uses ref patterns
+borrowck/borrowck-borrow-from-temporary.rs	E0515	needs-feature	uses ref patterns
+borrowck/borrowck-borrow-immut-deref-of-box-as-mut.rs	E0596	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-borrow-mut-base-ptr-in-aliasable-loc.rs	E0502,E0594,E0596	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-borrow-mut-object-twice.rs	E0499	needs-feature	uses trait objects
+borrowck/borrowck-borrow-of-mut-base-ptr-safe.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/borrowck-borrow-overloaded-auto-deref.rs	E0594,E0596	needs-feature	uses Rc, RefCell, Cell or a lock
+borrowck/borrowck-borrow-overloaded-deref.rs	E0594,E0596	needs-feature	uses Rc, RefCell, Cell or a lock
+borrowck/borrowck-borrowed-uniq-rvalue-2.rs	E0716	needs-feature	uses unsafe code or raw pointers
+borrowck/borrowck-borrowed-uniq-rvalue.rs	E0716	not-borrowck	tests the wording of a suggested fix
+borrowck/borrowck-box-sensitivity.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/borrowck-break-uninit-2.rs	E0381	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-break-uninit.rs	E0381	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-closures-mut-and-imm.rs	E0502,E0506	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-closures-mut-of-imm.rs	E0524,E0596	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-closures-mut-of-mut.rs	E0524	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-closures-slice-patterns-ok.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/borrowck-closures-slice-patterns.rs	E0382,E0501,E0502	needs-feature	uses arrays or slices
+borrowck/borrowck-closures-two-imm.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/borrowck-closures-two-mut-fail.rs	E0499	needs-feature	uses closure traits (Fn, FnMut, FnOnce)
+borrowck/borrowck-closures-two-mut.rs	E0499	needs-feature	uses closure traits (Fn, FnMut, FnOnce)
+borrowck/borrowck-closures-unique-imm.rs	E0502	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-closures-unique.rs	E0500,E0524,E0594	needs-feature	uses 'static
+borrowck/borrowck-closures-use-after-free.rs	E0502	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-consume-unsize-vec.rs	E0382	needs-feature	uses arrays or slices
+borrowck/borrowck-consume-upcast-box.rs	E0382	needs-feature	uses trait objects
+borrowck/borrowck-describe-lvalue.rs	E0382,E0499,E0502,E0503 +error without a code	needs-feature	uses unsafe code or raw pointers
+borrowck/borrowck-drop-from-guard.rs	E0382	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-escaping-closure-error-1.rs	E0373	needs-feature	uses threads
+borrowck/borrowck-escaping-closure-error-2.rs	E0373	needs-feature	uses trait objects
+borrowck/borrowck-field-sensitivity-rpass.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/borrowck-field-sensitivity.rs	E0381,E0382,E0499,E0505	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-fixed-length-vecs.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/borrowck-fn-in-const-a.rs	E0507	needs-feature	uses constants or const fn
+borrowck/borrowck-fn-in-const-c.rs	E0713	needs-feature	uses 'static
+borrowck/borrowck-for-loop-correct-cmt-for-pattern.rs	E0507	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-for-loop-deref-pattern-assignment.rs	E0384	needs-feature	uses arrays or slices
+borrowck/borrowck-for-loop-head-linkage.rs	E0502	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-for-loop-uninitialized-binding.rs	E0381	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-freeze-frozen-mut.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/borrowck-if-no-else.rs	E0381	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-if-with-else.rs	E0381	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-imm-ref-to-mut-rec-field-issue-3162-c.rs	E0506	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-in-static.rs	E0507	needs-feature	uses trait objects
+borrowck/borrowck-init-in-called-fn-expr.rs	E0381	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-init-in-fn-expr.rs	E0381	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-init-in-fru.rs	E0381	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-init-op-equal.rs	E0381	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-init-plus-equal.rs	E0381	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-insert-during-each.rs	E0500,E0501	needs-feature	uses closure traits (Fn, FnMut, FnOnce)
+borrowck/borrowck-issue-14498.rs	E0506,E0594	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops; its named lifetimes are not part of the problem
+borrowck/borrowck-issue-2657-1.rs	E0505	needs-feature	uses ref patterns
+borrowck/borrowck-issue-2657-2.rs	E0507	not-borrowck	tests the wording of a suggested fix
+borrowck/borrowck-issue-48962.rs	E0382	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-lend-args.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/borrowck-lend-flow-if.rs	E0502	needs-feature	uses closure traits (Fn, FnMut, FnOnce)
+borrowck/borrowck-lend-flow-loop.rs	E0502	needs-feature	uses closure traits (Fn, FnMut, FnOnce)
+borrowck/borrowck-lend-flow-match.rs	E0506	needs-feature	uses ref patterns
+borrowck/borrowck-lend-flow.rs	E0502	needs-feature	uses closure traits (Fn, FnMut, FnOnce)
+borrowck/borrowck-loan-blocks-move-cc.rs	E0505	needs-feature	uses threads
+borrowck/borrowck-loan-blocks-move.rs	E0505	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-loan-blocks-mut-uniq.rs	E0502	needs-feature	uses closure traits (Fn, FnMut, FnOnce)
+borrowck/borrowck-loan-in-overloaded-op.rs	E0382	needs-feature	uses an unstable #![feature]
+borrowck/borrowck-loan-of-static-data-issue-27616.rs	E0506	needs-feature	uses unsafe code or raw pointers
+borrowck/borrowck-loan-rcvr-overloaded-op.rs	E0502,E0503	needs-feature	overloads an operator or a standard trait
+borrowck/borrowck-loan-rcvr.rs	E0502	needs-feature	uses closure traits (Fn, FnMut, FnOnce)
+borrowck/borrowck-loan-vec-content.rs	E0502	needs-feature	uses closure traits (Fn, FnMut, FnOnce)
+borrowck/borrowck-local-borrow-outlives-fn.rs	E0515	needs-feature	uses 'static
+borrowck/borrowck-local-borrow-with-panic-outlives-fn.rs	E0597	needs-feature	uses 'static
+borrowck/borrowck-local-borrow.rs	none	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-macro-interaction-issue-6304.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/borrowck-match-already-borrowed.rs	E0503	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-match-binding-is-assignment.rs	E0384	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-move-by-capture-ok.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/borrowck-move-by-capture.rs	E0507	needs-feature	uses an unstable #![feature]
+borrowck/borrowck-move-error-with-note.rs	E0507,E0509	not-borrowck	tests the wording of a suggested fix
+borrowck/borrowck-move-from-subpath-of-borrowed-path.rs	E0505	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-move-from-unsafe-ptr.rs	E0507	needs-feature	uses unsafe code or raw pointers
+borrowck/borrowck-move-in-irrefut-pat.rs	E0507	needs-feature	uses closure traits (Fn, FnMut, FnOnce)
+borrowck/borrowck-move-moved-value-into-closure.rs	E0382	needs-feature	uses closure traits (Fn, FnMut, FnOnce)
+borrowck/borrowck-move-mut-base-ptr.rs	E0505	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-move-out-from-array-match.rs	E0382	needs-feature	uses arrays or slices
+borrowck/borrowck-move-out-from-array-no-overlap-match.rs	none (check-pass)	needs-feature	uses arrays or slices
+borrowck/borrowck-move-out-from-array-no-overlap.rs	none (check-pass)	needs-feature	uses arrays or slices
+borrowck/borrowck-move-out-from-array-use-match.rs	E0382	needs-feature	uses arrays or slices
+borrowck/borrowck-move-out-from-array-use-no-overlap-match.rs	none (check-pass)	needs-feature	uses arrays or slices
+borrowck/borrowck-move-out-from-array-use-no-overlap.rs	none (check-pass)	needs-feature	uses arrays or slices
+borrowck/borrowck-move-out-from-array-use.rs	E0382	needs-feature	uses arrays or slices
+borrowck/borrowck-move-out-from-array.rs	E0382	needs-feature	uses arrays or slices
+borrowck/borrowck-move-out-of-overloaded-auto-deref.rs	E0507	not-borrowck	tests the wording of a suggested fix
+borrowck/borrowck-move-out-of-overloaded-deref.rs	E0507	needs-feature	uses Rc, RefCell, Cell or a lock
+borrowck/borrowck-move-out-of-static-item.rs	E0507	needs-feature	uses a static item
+borrowck/borrowck-move-out-of-struct-with-dtor.rs	E0509	not-borrowck	tests the wording of a suggested fix
+borrowck/borrowck-move-out-of-tuple-struct-with-dtor.rs	E0509	not-borrowck	tests the wording of a suggested fix
+borrowck/borrowck-move-out-of-vec-tail.rs	E0508	needs-feature	uses arrays or slices
+borrowck/borrowck-move-subcomponent.rs	E0505	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-multiple-borrows-interior-boxes.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/borrowck-multiple-captures.rs	E0382,E0505	needs-feature	uses threads
+borrowck/borrowck-mut-addr-of-imm-var.rs	E0596	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-mut-borrow-linear-errors.rs	E0499	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-mut-borrow-of-mut-base-ptr.rs	E0499,E0502	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops; its named lifetimes are not part of the problem
+borrowck/borrowck-mut-slice-of-imm-vec.rs	E0596	needs-feature	uses arrays or slices
+borrowck/borrowck-mut-uniq.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/borrowck-mut-vec-as-imm-slice.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/borrowck-mutate-in-guard.rs	E0510	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops; its named lifetimes are not part of the problem
+borrowck/borrowck-no-cycle-in-exchange-heap.rs	E0505	needs-feature	uses ref patterns
+borrowck/borrowck-object-lifetime.rs	E0502	needs-feature	uses trait objects
+borrowck/borrowck-or-init.rs	E0381	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-overloaded-call.rs	E0382,E0502,E0596	needs-feature	uses an unstable #![feature]
+borrowck/borrowck-overloaded-index-and-overloaded-deref.rs	E0506	needs-feature	overloads an operator or a standard trait
+borrowck/borrowck-overloaded-index-autoderef.rs	E0499,E0502,E0506	needs-feature	overloads an operator or a standard trait
+borrowck/borrowck-overloaded-index-move-from-vec.rs	E0507	needs-feature	overloads an operator or a standard trait
+borrowck/borrowck-overloaded-index-move-index.rs	E0382,E0505	needs-feature	overloads an operator or a standard trait
+borrowck/borrowck-overloaded-index-ref-index.rs	E0502,E0594	needs-feature	overloads an operator or a standard trait
+borrowck/borrowck-partial-reinit-1.rs	E0382	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-partial-reinit-2.rs	E0382	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-partial-reinit-3.rs	E0382	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-partial-reinit-4.rs	E0381	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-pat-enum.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/borrowck-pat-reassign-binding.rs	E0506	needs-feature	uses ref patterns
+borrowck/borrowck-pat-reassign-no-binding.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/borrowck-reborrow-from-mut.rs	E0499,E0502,E0596	needs-feature	uses ref patterns
+borrowck/borrowck-reborrow-from-shorter-lived-andmut.rs	error without a code	annotations	expects a lifetime error that has no code
+borrowck/borrowck-ref-mut-of-imm.rs	E0596	needs-feature	uses ref patterns
+borrowck/borrowck-reinit.rs	E0382	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-report-with-custom-diagnostic.rs	E0499,E0502	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-return-variable-on-stack-via-clone.rs	E0515	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops; its named lifetimes are not part of the problem
+borrowck/borrowck-return.rs	E0381	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-rvalues-mutable.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/borrowck-scope-of-deref-issue-4666.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/borrowck-slice-pattern-element-loan-array-no-overlap.rs	none (check-pass)	needs-feature	uses arrays or slices
+borrowck/borrowck-slice-pattern-element-loan-array.rs	E0502	needs-feature	uses arrays or slices
+borrowck/borrowck-slice-pattern-element-loan-rpass.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/borrowck-slice-pattern-element-loan-slice-no-overlap.rs	none (check-pass)	needs-feature	uses arrays or slices
+borrowck/borrowck-slice-pattern-element-loan-slice.rs	E0502	needs-feature	uses arrays or slices
+borrowck/borrowck-static-item-in-fn.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/borrowck-storage-dead.rs	E0381	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-struct-update-with-dtor.rs	E0509	needs-feature	uses generics with bounds
+borrowck/borrowck-swap-mut-base-ptr.rs	E0502	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops; its named lifetimes are not part of the problem
+borrowck/borrowck-thread-local-static-borrow-outlives-fn.rs	E0712	needs-feature	uses an unstable #![feature]
+borrowck/borrowck-trait-lifetime.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/borrowck-unary-move.rs	E0505	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-unboxed-closures.rs	E0382,E0502,E0596	needs-feature	uses closure traits (Fn, FnMut, FnOnce)
+borrowck/borrowck-uninit-after-item.rs	E0381	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-uninit-field-access.rs	E0381,E0382	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-uninit-in-assignop.rs	E0381	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-uninit-ref-chain.rs	E0381	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-uninit.rs	E0381	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-union-borrow-nested.rs	E0503	needs-feature	uses unsafe code or raw pointers
+borrowck/borrowck-union-borrow.rs	E0499,E0502,E0503,E0506	needs-feature	uses unsafe code or raw pointers
+borrowck/borrowck-union-move-assign.rs	E0382	needs-feature	uses unsafe code or raw pointers
+borrowck/borrowck-union-move.rs	E0382	needs-feature	uses unsafe code or raw pointers
+borrowck/borrowck-union-uninitialized.rs	E0381	needs-feature	uses unsafe code or raw pointers
+borrowck/borrowck-uniq-via-lend.rs	E0502	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-uniq-via-ref.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/borrowck-univariant-enum.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/borrowck-unsafe-static-mutable-borrows.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/borrowck-unused-mut-locals.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/borrowck-use-in-index-lvalue.rs	E0381	not-borrowck	tests the wording of a suggested fix
+borrowck/borrowck-use-mut-borrow-rpass.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/borrowck-use-mut-borrow.rs	E0503	needs-feature	derives Copy for a struct
+borrowck/borrowck-use-uninitialized-in-cast-trait.rs	E0381	not-borrowck	tests the wording of a suggested fix
+borrowck/borrowck-use-uninitialized-in-cast.rs	E0381	not-borrowck	tests the wording of a suggested fix
+borrowck/borrowck-vec-pattern-element-loan.rs	E0515	needs-feature	uses arrays or slices
+borrowck/borrowck-vec-pattern-loan-from-mut.rs	E0499	needs-feature	uses arrays or slices
+borrowck/borrowck-vec-pattern-move-tail.rs	E0506	needs-feature	uses arrays or slices
+borrowck/borrowck-vec-pattern-nesting.rs	E0506,E0508	needs-feature	uses an unstable #![feature]
+borrowck/borrowck-vec-pattern-tail-element-loan.rs	E0515	needs-feature	uses arrays or slices
+borrowck/borrowck-while-break.rs	E0381	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-while-cond.rs	E0381	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowck-while.rs	E0381	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/borrowed-data-escapes-closure-148392.rs	E0521	needs-feature	uses move closures
+borrowck/borrowed-pointer-in-struct-5884.rs	none (check-pass)	annotations	uses named lifetimes
+borrowck/buffer-reuse-pattern-issue-147694.rs	E0597	needs-feature	uses arrays or slices
+borrowck/clone-on-ref.rs	E0502,E0505	not-borrowck	tests the wording of a suggested fix
+borrowck/clone-span-on-try-operator.rs	E0507	not-borrowck	tests the wording of a suggested fix
+borrowck/cloning-in-async-block-121547.rs	E0382	needs-feature	uses async
+borrowck/closure-borrow-conflict-11192.rs	E0502	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/copy-overflow.rs	E0507	needs-feature	uses a static item
+borrowck/copy-suggestion-region-vid.rs	E0382	not-borrowck	tests the wording of a suggested fix
+borrowck/dbg-issue-120327.rs	E0382	needs-feature	defines a macro
+borrowck/derive-clone-implicit-bound.rs	E0382	needs-feature	uses closure traits (Fn, FnMut, FnOnce)
+borrowck/disallow-possibly-uninitialized.rs	E0381	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/do-not-suggest-adding-move-when-closure-is-already-marked-as-move.rs	error without a code	annotations	expects a lifetime error that has no code
+borrowck/drop-in-loop.rs	E0506	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops; its named lifetimes are not part of the problem
+borrowck/fn-item-check-trait-ref.rs	E0716	needs-feature	uses a static item
+borrowck/fn-item-check-type-params.rs	E0521,E0716 +error without a code	needs-feature	uses trait objects
+borrowck/format-args-temporary-scopes.rs	E0716	not-borrowck	has //@ revisions
+borrowck/fsu-moves-and-copies.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/generic_const_early_param.rs	E0261,E0262	annotations	expects a lifetime-annotation error
+borrowck/ice-mutability-error-slicing-121807.rs	E0046,E0185,E0220,E0261	annotations	expects a lifetime-annotation error
+borrowck/ice-on-non-ref-sig-ty.rs	E0521,E0597	needs-feature	uses a static item
+borrowck/immut-function-arguments.rs	E0594	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/immutable-arg.rs	E0384	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/implementation-not-general-enough-ice-133252.rs	E0597 +error without a code	annotations	uses lifetime bounds
+borrowck/implied-bound-from-impl-header.rs	none (check-pass)	not-borrowck	has //@ revisions
+borrowck/implied-bound-from-normalized-arg.rs	none (check-pass)	not-borrowck	has //@ revisions
+borrowck/incorrect-loan-error-on-local-update-5550.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/index-mut-help-with-impl.rs	E0596	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/index-mut-help.rs	E0594,E0596	needs-feature	uses a library type Vx lacks
+borrowck/issue-101119.rs	E0382	needs-feature	uses closure traits (Fn, FnMut, FnOnce)
+borrowck/issue-102209.rs	error without a code	annotations	expects a lifetime error that has no code
+borrowck/issue-103095.rs	none (check-pass)	not-borrowck	has //@ revisions
+borrowck/issue-103250.rs	E0381	needs-feature	uses trait objects
+borrowck/issue-103624.rs	E0507,E0521	needs-feature	uses async
+borrowck/issue-104639-lifetime-order.rs	none (check-pass)	annotations	uses lifetime bounds
+borrowck/issue-10876.rs	none (check-pass)	needs-feature	uses ref patterns
+borrowck/issue-109271-pass-self-into-closure.rs	E0499,E0502	not-borrowck	tests the wording of a suggested fix
+borrowck/issue-111554.rs	E0596	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/issue-11493.rs	E0716	not-borrowck	tests the wording of a suggested fix
+borrowck/issue-115259-suggest-iter-mut.rs	E0596	not-borrowck	tests the wording of a suggested fix
+borrowck/issue-119915-bad-clone-suggestion.rs	E0507	annotations	uses lifetime bounds
+borrowck/issue-17263.rs	none (check-pass)	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/issue-17545.rs	E0716	needs-feature	uses an unstable #![feature]
+borrowck/issue-17718-static-move.rs	E0507	needs-feature	uses a static item
+borrowck/issue-20801.rs	E0507	needs-feature	uses unsafe code or raw pointers
+borrowck/issue-23338-params-outlive-temps-of-body.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/issue-24267-flow-exit.rs	E0381	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/issue-25793.rs	E0503	needs-feature	uses an unstable #![feature]
+borrowck/issue-28934.rs	none	annotations	uses lifetime bounds
+borrowck/issue-29166.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/issue-31287-drop-in-guard.rs	E0382	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/issue-33819.rs	E0596	needs-feature	uses ref patterns
+borrowck/issue-36082.rs	E0716	not-borrowck	tests the wording of a suggested fix
+borrowck/issue-41962.rs	E0382	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/issue-42344.rs	E0596	needs-feature	uses unsafe code or raw pointers
+borrowck/issue-45199.rs	E0384	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/issue-45983.rs	E0521	annotations	uses lifetime bounds
+borrowck/issue-46095.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/issue-46471.rs	E0515	needs-feature	uses 'static
+borrowck/issue-47215-ice-from-drop-elab.rs	E0507	needs-feature	uses an unstable #![feature]
+borrowck/issue-47646.rs	E0502	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/issue-51117.rs	E0499	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/issue-51301.rs	E0507	needs-feature	uses trait objects
+borrowck/issue-51348-multi-ref-mut-in-guard.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/issue-51415.rs	E0507	not-borrowck	tests the wording of a suggested fix
+borrowck/issue-52713-bug.rs	E0506	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops; its named lifetimes are not part of the problem
+borrowck/issue-52967-edition-2018-needs-two-phase-borrows.rs	none (run-pass)	not-borrowck	has //@ revisions
+borrowck/issue-53432-nested-closure-outlives-borrowed-value.rs	error without a code	annotations	expects a lifetime error that has no code
+borrowck/issue-54499-field-mutation-marks-mut-as-used.rs	E0381	needs-feature	uses associated types or type aliases
+borrowck/issue-54499-field-mutation-of-moved-out-with-mut.rs	E0382	needs-feature	uses associated types or type aliases
+borrowck/issue-54499-field-mutation-of-moved-out.rs	E0382,E0594	needs-feature	uses associated types or type aliases
+borrowck/issue-54499-field-mutation-of-never-init.rs	E0381	needs-feature	uses associated types or type aliases
+borrowck/issue-54597-reject-move-out-of-borrow-via-pat.rs	E0507	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/issue-55492-borrowck-migrate-scans-parents.rs	E0594,E0596	needs-feature	uses unsafe code or raw pointers
+borrowck/issue-55552-ascribe-wildcard-to-structured-pattern.rs	none (check-pass)	needs-feature	uses closure traits (Fn, FnMut, FnOnce)
+borrowck/issue-58776-borrowck-scans-children.rs	E0506	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/issue-62007-assign-box.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/issue-62007-assign-field.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/issue-62107-match-arm-scopes.rs	E0381	needs-feature	uses ref patterns
+borrowck/issue-62387-suggest-iter-mut-2.rs	E0596	not-borrowck	tests the wording of a suggested fix
+borrowck/issue-62387-suggest-iter-mut.rs	E0596	not-borrowck	tests the wording of a suggested fix
+borrowck/issue-64453.rs	E0015,E0507	needs-feature	uses ref patterns
+borrowck/issue-69789-iterator-mut-suggestion.rs	E0594	needs-feature	uses 'static
+borrowck/issue-70919-drop-in-loop.rs	none (check-pass)	annotations	uses named lifetimes
+borrowck/issue-71546.rs	none (check-pass)	annotations	uses lifetime bounds
+borrowck/issue-7573.rs	E0521	needs-feature	uses closure traits (Fn, FnMut, FnOnce)
+borrowck/issue-80772.rs	none (check-pass)	needs-feature	uses trait objects
+borrowck/issue-81365-1.rs	E0506	needs-feature	overloads an operator or a standard trait
+borrowck/issue-81365-10.rs	E0506	needs-feature	overloads an operator or a standard trait
+borrowck/issue-81365-11.rs	E0506	needs-feature	overloads an operator or a standard trait
+borrowck/issue-81365-2.rs	E0506	needs-feature	overloads an operator or a standard trait
+borrowck/issue-81365-3.rs	E0506	needs-feature	overloads an operator or a standard trait
+borrowck/issue-81365-4.rs	E0506	needs-feature	overloads an operator or a standard trait
+borrowck/issue-81365-5.rs	E0506	needs-feature	overloads an operator or a standard trait
+borrowck/issue-81365-6.rs	E0506	needs-feature	overloads an operator or a standard trait
+borrowck/issue-81365-7.rs	E0506	needs-feature	overloads an operator or a standard trait
+borrowck/issue-81365-8.rs	E0506	needs-feature	overloads an operator or a standard trait
+borrowck/issue-81365-9.rs	E0506	needs-feature	overloads an operator or a standard trait
+borrowck/issue-81899.rs	E0080	not-borrowck	the expected errors are not borrow errors
+borrowck/issue-82032.rs	E0596	needs-feature	uses associated types or type aliases
+borrowck/issue-82126-mismatched-subst-and-hir.rs	E0107	not-borrowck	the expected errors are not borrow errors
+borrowck/issue-82462.rs	E0502	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops; its named lifetimes are not part of the problem
+borrowck/issue-83309-ice-immut-in-for-loop.rs	E0594	needs-feature	overloads an operator or a standard trait
+borrowck/issue-83760.rs	E0382	not-borrowck	tests the wording of a suggested fix
+borrowck/issue-83924.rs	E0382	not-borrowck	tests the wording of a suggested fix
+borrowck/issue-85581.rs	E0499	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/issue-85765-closure.rs	E0594,E0596	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/issue-85765.rs	E0594,E0596	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/issue-87456-point-to-closure.rs	E0507	needs-feature	uses closure traits (Fn, FnMut, FnOnce)
+borrowck/issue-88434-minimal-example.rs	E0080	not-borrowck	the expected errors are not borrow errors
+borrowck/issue-88434-removal-index-should-be-less.rs	E0080	not-borrowck	the expected errors are not borrow errors
+borrowck/issue-91206.rs	E0596	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/issue-92015.rs	E0594	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/issue-93078.rs	E0596	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/issue-93093.rs	E0594	needs-feature	uses async
+borrowck/issue-95079-missing-move-in-nested-closure.rs	error without a code	not-borrowck	tests the wording of a suggested fix
+borrowck/kindck-implicit-close-over-mut-var.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/lazy-init.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/let_underscore_temporary.rs	E0597	needs-feature	uses ref patterns
+borrowck/liberated-region-from-outer-closure.rs	E0310	annotations	expects a lifetime-annotation error
+borrowck/many-mutable-borrows.rs	E0596	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/mismatched-pointer-type-in-self-7061.rs	E0308	not-borrowck	the expected errors are not borrow errors
+borrowck/move-error-in-promoted-2.rs	E0508	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/move-error-in-promoted.rs	E0508	needs-feature	uses arrays or slices
+borrowck/move-error-snippets-ext.rs	none	needs-feature	defines a macro
+borrowck/move-error-snippets.rs	E0507	needs-feature	defines a macro
+borrowck/move-error-suggest-clone-panic-issue-127915.rs	E0382	needs-feature	uses unsafe code or raw pointers
+borrowck/move-from-union-field-issue-66500.rs	E0507	needs-feature	uses unsafe code or raw pointers
+borrowck/move-in-pattern-mut-in-loop.rs	E0382	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/move-in-pattern-mut.rs	E0382	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/move-in-pattern.rs	E0382	not-borrowck	tests the wording of a suggested fix
+borrowck/move-in-static-initializer-issue-38520.rs	E0507	needs-feature	uses a static item
+borrowck/moved-value-in-closure-suggestion-64559.rs	E0382	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/moved-value-in-thread-loop-12041.rs	E0382	needs-feature	uses threads
+borrowck/moved-value-suggest-reborrow-issue-127285.rs	E0382	not-borrowck	tests the wording of a suggested fix
+borrowck/multiple-mutable-borrows-error-65131.rs	E0499	needs-feature	defines a macro
+borrowck/mut-borrow-in-loop-2.rs	E0382	needs-feature	uses generics with bounds
+borrowck/mut-borrow-in-loop.rs	E0499	annotations	uses lifetime bounds
+borrowck/mut-borrow-of-mut-ref.rs	E0596	not-borrowck	tests the wording of a suggested fix
+borrowck/mut-borrow-outside-loop.rs	E0499	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/mutability-errors.rs	E0594,E0596	needs-feature	uses unsafe code or raw pointers
+borrowck/mutable-borrow-behind-reference-61623.rs	E0596	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops; its named lifetimes are not part of the problem
+borrowck/nested-closure-with-generic-ice.rs	none (check-pass)	needs-feature	uses 'static
+borrowck/no-invalid-mut-suggestion-for-raw-pointer-issue-127562.rs	E0594	needs-feature	uses unsafe code or raw pointers
+borrowck/non-ADT-struct-pattern-box-pattern-ice-121463.rs	E0433	not-borrowck	the expected errors are not borrow errors
+borrowck/opaque-types-patterns-subtyping-ice-104779.rs	error without a code	annotations	uses lifetime bounds
+borrowck/option-inspect-mutation.rs	E0594	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/or-patterns.rs	E0382,E0502	needs-feature	uses ref patterns
+borrowck/overwrite-anon-late-param-regions.rs	E0792 +error without a code	not-borrowck	the expected errors are not borrow errors
+borrowck/ownership-struct-update-moved-error.rs	E0382	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/pointer-reassignment-after-deref-78192.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/promote-ref-mut-in-let-issue-46557.rs	E0515	needs-feature	uses 'static
+borrowck/reassignment_immutable_fields.rs	E0381	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/reassignment_immutable_fields_overlapping.rs	E0381,E0594	needs-feature	uses unsafe code or raw pointers
+borrowck/reassignment_immutable_fields_twice.rs	E0381,E0594	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/reborrow-in-match-suggest-deref.rs	E0596	not-borrowck	tests the wording of a suggested fix
+borrowck/reborrow-sugg-move-then-borrow.rs	E0382	needs-feature	overloads an operator or a standard trait
+borrowck/refcell-borrow-comparison-12033.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/region-checker-map-closure-13665.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/regions-bound-missing-bound-in-impl.rs	E0195,E0276,E0308	not-borrowck	the expected errors are not borrow errors
+borrowck/regions-escape-bound-fn-2.rs	E0521	needs-feature	uses closure traits (Fn, FnMut, FnOnce)
+borrowck/regions-escape-bound-fn.rs	E0521	needs-feature	uses closure traits (Fn, FnMut, FnOnce)
+borrowck/regions-escape-unboxed-closure.rs	E0521	needs-feature	uses trait objects
+borrowck/return-local-binding-from-desugaring.rs	E0515	needs-feature	uses closure traits (Fn, FnMut, FnOnce)
+borrowck/return-ref-to-temporary.rs	E0515	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops; its named lifetimes are not part of the problem
+borrowck/rvalue-borrow-scope-error.rs	E0716	needs-feature	uses a static item
+borrowck/rvalue-lifetime-match-equivalence-7660.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/slice-index-bounds-check-invalidation.rs	E0510	needs-feature	uses arrays or slices
+borrowck/span-semicolon-issue-139049.rs	E0597	not-borrowck	tests the wording of a suggested fix
+borrowck/static-trait-bound-lost.rs	none (check-pass)	annotations	uses lifetime bounds
+borrowck/string-borrowing-pattern-matching-11869.rs	none (check-pass)	annotations	uses named lifetimes
+borrowck/string-literal-match-patterns-11869.rs	none (check-pass)	annotations	uses named lifetimes
+borrowck/struct-with-reference-to-trait-5708.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/suggest-as-ref-on-mut-closure.rs	E0507,E0596	needs-feature	uses trait objects
+borrowck/suggest-assign-rvalue.rs	E0381	needs-feature	uses an unstable #![feature]
+borrowck/suggest-local-var-double-mut.rs	E0499	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/suggest-local-var-for-vector.rs	E0502	needs-feature	uses arrays or slices
+borrowck/suggest-local-var-imm-and-mut.rs	E0502	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/suggest-lt-on-ty-alias-w-generics.rs	E0373 +error without a code	needs-feature	uses trait objects
+borrowck/suggest-mut-iterator.rs	E0596	not-borrowck	tests the wording of a suggested fix
+borrowck/suggest-ref-mut-issue-118596.rs	E0384	needs-feature	uses arrays or slices
+borrowck/suggest-storing-local-var-for-vector.rs	E0502	needs-feature	uses arrays or slices
+borrowck/suggestions/overloaded-index-not-mut-but-should-be-mut.rs	E0596	not-borrowck	tests the wording of a suggested fix
+borrowck/suggestions/overloaded-index-without-indexmut.rs	E0596	not-borrowck	tests the wording of a suggested fix
+borrowck/super-let-lifetime-and-drop.rs	E0506,E0716	not-borrowck	has //@ revisions
+borrowck/tainted-promoteds.rs	E0384	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/trait-impl-argument-difference-ice.rs	E0046,E0185,E0220,E0596	needs-feature	uses extern
+borrowck/trait-method-lifetime-substitution-5518.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/two-phase-across-loop.rs	E0499	needs-feature	uses str
+borrowck/two-phase-activation-sharing-interference.rs	E0502	not-borrowck	has //@ revisions
+borrowck/two-phase-allow-access-during-reservation.rs	E0503	not-borrowck	has //@ revisions
+borrowck/two-phase-baseline.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/two-phase-bin-ops.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/two-phase-cannot-nest-mut-self-calls.rs	E0502	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/two-phase-control-flow-split-before-activation.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/two-phase-method-receivers.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/two-phase-multi-mut.rs	E0499	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/two-phase-multiple-activations.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+borrowck/two-phase-nonrecv-autoref.rs	E0382,E0499,E0502	not-borrowck	has //@ revisions
+borrowck/two-phase-reservation-sharing-interference-2.rs	E0502	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/two-phase-reservation-sharing-interference.rs	E0502	not-borrowck	has //@ revisions
+borrowck/two-phase-sneaky.rs	E0499	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/two-phase-surprise-no-conflict.rs	E0499,E0502,E0503	annotations	uses lifetime bounds
+borrowck/unboxed-closures-move-upvar-from-non-once-ref-closure.rs	E0507	not-borrowck	tests the wording of a suggested fix
+borrowck/unconstrained-closure-lifetime-generic.rs	E0310,E0311,E0597	annotations	expects a lifetime-annotation error
+borrowck/unconstrained-closure-lifetime-trait-object.rs	E0310	annotations	expects a lifetime-annotation error
+borrowck/uninitalized-in-match-arm-issue-126133.rs	E0381	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+borrowck/unmatched-arg-and-hir-arg-issue-126385.rs	E0109 +error without a code	not-borrowck	the expected errors are not borrow errors
+borrowck/writing-to-immutable-vec.rs	E0596	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+nll/assign-while-to-immutable.rs	none (check-pass)	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+nll/borrow-use-issue-46875.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+nll/borrowck-thread-local-static-mut-borrow-outlives-fn.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+nll/borrowed-local-error.rs	E0597	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+nll/borrowed-match-issue-45045.rs	E0503	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+nll/borrowed-referent-issue-38899.rs	E0502	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops; its named lifetimes are not part of the problem
+nll/borrowed-temporary-error.rs	E0716	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+nll/borrowed-universal-error-2.rs	E0515	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops; its named lifetimes are not part of the problem
+nll/borrowed-universal-error.rs	E0515	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops; its named lifetimes are not part of the problem
+nll/cannot-move-block-spans.rs	E0507,E0508	needs-feature	uses unsafe code or raw pointers
+nll/capture-mut-ref.rs	error without a code	not-borrowck	tests the wording of a suggested fix
+nll/capture-ref-in-struct.rs	E0597	annotations	uses lifetime bounds
+nll/check-normalized-sig-for-wf.rs	E0521,E0597	not-borrowck	has //@ revisions
+nll/closure-access-spans.rs	E0382,E0499,E0500,E0502,E0503,E0505	needs-feature	uses move closures
+nll/closure-borrow-spans.rs	E0499,E0501,E0502,E0503,E0505,E0506,E0597	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+nll/closure-captures.rs	E0594,E0596	needs-feature	uses closure traits (Fn, FnMut, FnOnce)
+nll/closure-malformed-projection-input-issue-102800.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/closure-move-spans.rs	E0382	not-borrowck	tests the wording of a suggested fix
+nll/closure-requirements/escape-argument-callee.rs	error without a code	not-borrowck	tests a rustc debug flag (-Z)
+nll/closure-requirements/escape-argument.rs	E0597	not-borrowck	tests a rustc debug flag (-Z)
+nll/closure-requirements/escape-upvar-nested.rs	E0597	not-borrowck	tests a rustc debug flag (-Z)
+nll/closure-requirements/escape-upvar-ref.rs	E0597	not-borrowck	tests a rustc debug flag (-Z)
+nll/closure-requirements/issue-58127-mutliple-requirements.rs	none (check-pass)	needs-feature	uses closure traits (Fn, FnMut, FnOnce)
+nll/closure-requirements/propagate-approximated-both-lower-bounds.rs	error without a code	not-borrowck	tests a rustc debug flag (-Z)
+nll/closure-requirements/propagate-approximated-ref.rs	error without a code	not-borrowck	tests a rustc debug flag (-Z)
+nll/closure-requirements/propagate-approximated-shorter-to-static-comparing-against-free.rs	E0521,E0597	not-borrowck	tests a rustc debug flag (-Z)
+nll/closure-requirements/propagate-approximated-shorter-to-static-no-bound.rs	E0521	not-borrowck	tests a rustc debug flag (-Z)
+nll/closure-requirements/propagate-approximated-shorter-to-static-wrong-bound.rs	E0521	not-borrowck	tests a rustc debug flag (-Z)
+nll/closure-requirements/propagate-approximated-val.rs	error without a code	not-borrowck	tests a rustc debug flag (-Z)
+nll/closure-requirements/propagate-despite-same-free-region.rs	none (check-pass)	not-borrowck	tests a rustc debug flag (-Z)
+nll/closure-requirements/propagate-fail-to-approximate-longer-no-bounds.rs	error without a code	not-borrowck	tests a rustc debug flag (-Z)
+nll/closure-requirements/propagate-fail-to-approximate-longer-wrong-bounds.rs	error without a code	not-borrowck	tests a rustc debug flag (-Z)
+nll/closure-requirements/propagate-from-trait-match.rs	E0309	not-borrowck	tests a rustc debug flag (-Z)
+nll/closure-requirements/propagate-multiple-requirements.rs	E0597	needs-feature	uses 'static
+nll/closure-requirements/region-lbr-anon-does-not-outlive-static.rs	error without a code	not-borrowck	tests a rustc debug flag (-Z)
+nll/closure-requirements/region-lbr-named-does-not-outlive-static.rs	error without a code	not-borrowck	tests a rustc debug flag (-Z)
+nll/closure-requirements/region-lbr1-does-not-outlive-ebr2.rs	error without a code	not-borrowck	tests a rustc debug flag (-Z)
+nll/closure-requirements/region-lbr1-does-outlive-lbr2-because-implied-bound.rs	none (check-pass)	not-borrowck	tests a rustc debug flag (-Z)
+nll/closure-requirements/return-wrong-bound-region.rs	error without a code	not-borrowck	tests a rustc debug flag (-Z)
+nll/closure-requirements/thread_scope_correct_implied_bound.rs	none (check-pass)	annotations	uses lifetime bounds
+nll/closure-requirements/thread_scope_incorrect_implied_bound.rs	E0310	annotations	expects a lifetime-annotation error
+nll/closure-requirements/type-test-subject-non-trivial-region.rs	none (check-pass)	annotations	uses lifetime bounds
+nll/closure-requirements/type-test-subject-opaque-1.rs	none (check-pass)	annotations	uses named lifetimes
+nll/closure-requirements/type-test-subject-opaque-2.rs	none (check-pass)	annotations	uses lifetime bounds
+nll/closure-requirements/type-test-subject-unnamed-region.rs	none (check-pass)	annotations	uses lifetime bounds
+nll/closure-use-spans.rs	E0506	needs-feature	uses move closures
+nll/closures-in-loops.rs	E0382,E0499,E0524	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+nll/constant-thread-locals-issue-47053.rs	E0594	needs-feature	uses an unstable #![feature]
+nll/constant.rs	none (check-pass)	needs-feature	uses constants or const fn
+nll/continue-after-missing-main.rs	E0597,E0601 +error without a code	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops; its named lifetimes are not part of the problem
+nll/coroutine-distinct-lifetime.rs	none (check-pass)	needs-feature	uses an unstable #![feature]
+nll/coroutine-upvar-mutability.rs	E0594	needs-feature	uses an unstable #![feature]
+nll/decl-macro-illegal-copy.rs	E0382	needs-feature	uses an unstable #![feature]
+nll/do-not-ignore-lifetime-bounds-in-copy-proj.rs	E0597	needs-feature	uses 'static
+nll/do-not-ignore-lifetime-bounds-in-copy.rs	E0597	needs-feature	uses 'static
+nll/dont-print-desugared.rs	E0596,E0597	needs-feature	uses 'static
+nll/drop-may-dangle.rs	none (check-pass)	needs-feature	uses an unstable #![feature]
+nll/drop-no-may-dangle.rs	E0506	needs-feature	uses an unstable #![feature]
+nll/empty-type-predicate-2.rs	none (check-pass)	needs-feature	uses associated types or type aliases
+nll/empty-type-predicate.rs	none (check-pass)	needs-feature	uses trait objects
+nll/enum-drop-access.rs	E0713	needs-feature	uses ref patterns
+nll/extra-unused-mut.rs	none (check-pass)	needs-feature	uses an unstable #![feature]
+nll/get_default.rs	E0502	not-borrowck	has //@ revisions
+nll/guarantor-issue-46974.rs	E0506 +error without a code	needs-feature	uses 'static
+nll/ice-106874.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/issue-112604-closure-output-normalize.rs	none (check-pass)	not-borrowck	has //@ revisions
+nll/issue-16223.rs	none (check-pass)	needs-feature	uses an unstable #![feature]
+nll/issue-21114-ebfull.rs	none (check-pass)	needs-feature	uses Rc, RefCell, Cell or a lock
+nll/issue-21114-kixunil.rs	none (check-pass)	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+nll/issue-21232-partial-init-and-erroneous-use.rs	E0381,E0382	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+nll/issue-21232-partial-init-and-use.rs	E0381,E0382	needs-feature	defines a macro
+nll/issue-22323-temp-destruction.rs	none (check-pass)	annotations	uses named lifetimes
+nll/issue-24535-allow-mutable-borrow-in-match-guard.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+nll/issue-27282-move-match-input-into-guard.rs	E0382	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+nll/issue-27282-move-ref-mut-into-guard.rs	E0507	needs-feature	uses ref patterns
+nll/issue-27282-mutate-before-diverging-arm-1.rs	E0510	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+nll/issue-27282-mutate-before-diverging-arm-2.rs	E0510	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+nll/issue-27282-mutate-before-diverging-arm-3.rs	E0510	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+nll/issue-27282-mutation-in-guard.rs	E0507	needs-feature	uses ref patterns
+nll/issue-27282-reborrow-ref-mut-in-guard.rs	E0596	needs-feature	uses ref patterns
+nll/issue-27583.rs	none (check-pass)	annotations	uses lifetime bounds
+nll/issue-27868.rs	E0506	needs-feature	overloads an operator or a standard trait
+nll/issue-30104.rs	none (check-pass)	needs-feature	overloads an operator or a standard trait
+nll/issue-30438-a.rs	E0515	needs-feature	overloads an operator or a standard trait
+nll/issue-30438-b.rs	E0515	needs-feature	overloads an operator or a standard trait
+nll/issue-30438-c.rs	E0515	annotations	uses lifetime bounds
+nll/issue-31567.rs	E0713	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops; its named lifetimes are not part of the problem
+nll/issue-32382-index-assoc-type-with-lifetime.rs	none (check-pass)	annotations	uses named lifetimes
+nll/issue-40510-1.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/issue-40510-2.rs	none (check-pass)	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+nll/issue-40510-3.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/issue-40510-4.rs	none (check-pass)	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+nll/issue-42574-diagnostic-in-nested-closure.rs	E0597 +error without a code	needs-feature	uses 'static
+nll/issue-43058.rs	none (check-pass)	annotations	uses named lifetimes
+nll/issue-45157.rs	E0502	needs-feature	uses unsafe code or raw pointers
+nll/issue-45696-long-live-borrows-in-boxes.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+nll/issue-45696-no-variant-box-recur.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+nll/issue-45696-scribble-on-boxed-borrow.rs	E0713	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops; its named lifetimes are not part of the problem
+nll/issue-46023.rs	E0594	needs-feature	uses move closures
+nll/issue-46036.rs	E0597	needs-feature	uses 'static
+nll/issue-46589.rs	E0499	not-borrowck	has //@ revisions
+nll/issue-47022.rs	none (check-pass)	needs-feature	uses iterator traits
+nll/issue-47153-generic-const.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+nll/issue-47388.rs	E0594	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+nll/issue-47470.rs	E0515	needs-feature	uses associated types or type aliases
+nll/issue-47589.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+nll/issue-48070.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+nll/issue-48179.rs	none (check-pass)	annotations	uses named lifetimes
+nll/issue-48238.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/issue-48623-closure.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+nll/issue-48623-coroutine.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+nll/issue-48697.rs	E0515	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+nll/issue-48803.rs	E0506	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops; its named lifetimes are not part of the problem
+nll/issue-50343.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+nll/issue-50461-used-mut-from-moves.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+nll/issue-50716-1.rs	none (check-pass)	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+nll/issue-50716.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/issue-51191.rs	E0596	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+nll/issue-51244.rs	E0594	needs-feature	uses ref patterns
+nll/issue-51268.rs	E0502	needs-feature	uses closure traits (Fn, FnMut, FnOnce)
+nll/issue-51345-2.rs	none	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+nll/issue-51351.rs	none (check-pass)	annotations	uses named lifetimes
+nll/issue-51512.rs	E0382	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+nll/issue-51770.rs	none (check-pass)	needs-feature	overloads an operator or a standard trait
+nll/issue-52057.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+nll/issue-52059-report-when-borrow-and-drop-conflict.rs	E0509,E0713	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops; its named lifetimes are not part of the problem
+nll/issue-52078.rs	none (check-pass)	annotations	uses lifetime bounds
+nll/issue-52086.rs	E0507	needs-feature	uses Rc, RefCell, Cell or a lock
+nll/issue-52113.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/issue-52213.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/issue-52533-1.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/issue-52534-1.rs	E0515	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops; its named lifetimes are not part of the problem
+nll/issue-52534-2.rs	E0597	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+nll/issue-52534.rs	E0597	needs-feature	uses closure traits (Fn, FnMut, FnOnce)
+nll/issue-52663-span-decl-captured-variable.rs	E0507	needs-feature	uses closure traits (Fn, FnMut, FnOnce)
+nll/issue-52663-trait-object.rs	E0597	needs-feature	uses trait objects
+nll/issue-52669.rs	E0382	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+nll/issue-52742.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/issue-52992.rs	none (check-pass)	annotations	uses lifetime bounds
+nll/issue-53040.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/issue-53119.rs	none (check-pass)	not-borrowck	has //@ revisions
+nll/issue-53123-raw-pointer-cast.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+nll/issue-53570.rs	none (check-pass)	annotations	uses lifetime bounds
+nll/issue-53773.rs	E0713	needs-feature	uses a static item
+nll/issue-53807.rs	E0382	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+nll/issue-54189.rs	E0582	annotations	expects a lifetime-annotation error
+nll/issue-54302-cases.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/issue-54302.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/issue-54382-use-span-of-tail-of-block.rs	E0597	needs-feature	uses generics with bounds
+nll/issue-54556-niconii.rs	E0597	not-borrowck	has //@ revisions
+nll/issue-54556-stephaneyfx.rs	E0597	needs-feature	overloads an operator or a standard trait
+nll/issue-54556-temps-in-tail-diagnostic.rs	E0597	needs-feature	uses generics with bounds
+nll/issue-54556-used-vs-unused-tails.rs	E0597	needs-feature	uses 'static
+nll/issue-54556-wrap-it-up.rs	E0506	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops; its named lifetimes are not part of the problem
+nll/issue-54779-anon-static-lifetime.rs	E0521	needs-feature	uses trait objects
+nll/issue-54943-3.rs	none (check-pass)	annotations	uses lifetime bounds
+nll/issue-54943.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/issue-55288.rs	none (check-pass)	needs-feature	uses a static item
+nll/issue-55344.rs	none (check-pass)	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+nll/issue-55394.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/issue-55401.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/issue-55511.rs	E0597	needs-feature	uses Rc, RefCell, Cell or a lock
+nll/issue-55651.rs	none (check-pass)	needs-feature	uses unsafe code or raw pointers
+nll/issue-55825-const-fn.rs	none (check-pass)	needs-feature	uses trait objects
+nll/issue-55850.rs	E0515,E0626	needs-feature	uses an unstable #![feature]
+nll/issue-57100.rs	E0502	needs-feature	uses unsafe code or raw pointers
+nll/issue-57265-return-type-wf-check.rs	E0716	annotations	uses lifetime bounds
+nll/issue-57280-1-flipped.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/issue-57280-1.rs	none (check-pass)	annotations	uses named lifetimes
+nll/issue-57280.rs	none (check-pass)	needs-feature	uses 'static
+nll/issue-57362-1.rs	E0599	not-borrowck	the expected errors are not borrow errors
+nll/issue-57362-2.rs	E0599	not-borrowck	the expected errors are not borrow errors
+nll/issue-57642-higher-ranked-subtype.rs	E0599	not-borrowck	the expected errors are not borrow errors
+nll/issue-57843.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/issue-57960.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+nll/issue-57989.rs	E0506,E0594	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+nll/issue-58053.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/issue-58299.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/issue-61311-normalize.rs	none (check-pass)	needs-feature	uses trait objects
+nll/issue-61320-normalize.rs	none (check-pass)	needs-feature	uses trait objects
+nll/issue-61424.rs	error without a code	not-borrowck	tests the wording of a suggested fix
+nll/issue-62007-assign-const-index.rs	E0499	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+nll/issue-62007-assign-differing-fields.rs	E0499	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops; its named lifetimes are not part of the problem
+nll/issue-63154-normalize.rs	none (check-pass)	needs-feature	overloads an operator or a standard trait
+nll/issue-67007-escaping-data.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/issue-68550.rs	E0597	annotations	uses lifetime bounds
+nll/issue-69114-static-mut-ty.rs	E0597	needs-feature	uses unsafe code or raw pointers
+nll/issue-69114-static-ty.rs	E0597	needs-feature	uses trait objects
+nll/issue-73159-rpit-static.rs	E0700	annotations	expects a lifetime-annotation error
+nll/issue-75777.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/issue-78561.rs	none (check-pass)	annotations	uses named lifetimes
+nll/issue-95272.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/issue-97997.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/issue-98170.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/issue-98589-closures-relate-named-regions.rs	E0309 +error without a code	annotations	expects a lifetime-annotation error
+nll/issue-98693.rs	E0310	annotations	expects a lifetime-annotation error
+nll/lint-no-err.rs	none (check-pass)	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+nll/loan_ends_mid_block_pair.rs	E0506	needs-feature	uses an unstable #![feature]
+nll/loan_ends_mid_block_vec.rs	E0499	needs-feature	uses an unstable #![feature]
+nll/local-outlives-static-via-hrtb.rs	E0597	annotations	uses lifetime bounds
+nll/lub-if.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/lub-match.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/match-cfg-fake-edges.rs	E0381,E0382	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+nll/match-cfg-fake-edges2.rs	E0503	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+nll/match-guards-always-borrow.rs	E0507	needs-feature	uses ref patterns
+nll/match-guards-partially-borrow.rs	E0506,E0510	needs-feature	uses ref patterns
+nll/match-on-borrowed.rs	E0381,E0503	needs-feature	uses ref patterns
+nll/maybe-initialized-drop-implicit-fragment-drop.rs	E0506	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops; its named lifetimes are not part of the problem
+nll/maybe-initialized-drop-uninitialized.rs	none (check-pass)	annotations	uses named lifetimes
+nll/maybe-initialized-drop-with-fragment.rs	E0506	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops; its named lifetimes are not part of the problem
+nll/maybe-initialized-drop-with-uninitialized-fragments.rs	E0506	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops; its named lifetimes are not part of the problem
+nll/maybe-initialized-drop.rs	E0506	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops; its named lifetimes are not part of the problem
+nll/member-constraints/non-root-universe-existential-1.rs	none (check-pass)	not-borrowck	has //@ revisions
+nll/member-constraints/non-root-universe-existential-2.rs	none (check-pass)	annotations	uses named lifetimes
+nll/mir_check_cast_closure.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/mir_check_cast_reify.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/mir_check_cast_unsafe_fn.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/mir_check_cast_unsize.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/missing-universe-cause-issue-114907.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/move-errors.rs	E0507,E0508,E0509	needs-feature	uses Rc, RefCell, Cell or a lock
+nll/move-subpaths-moves-root.rs	E0382	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+nll/mutating_references.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+nll/nested-bodies-in-dead-code.rs	E0597 +error without a code	needs-feature	uses async
+nll/nll-anon-to-static.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/normalization-bounds-error.rs	E0803 +error without a code	not-borrowck	the expected errors are not borrow errors
+nll/normalization-bounds.rs	none (check-pass)	annotations	uses lifetime bounds
+nll/outlives-suggestion-more.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/outlives-suggestion-simple.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/polonius/array-literal-index-oob-2024.rs	none (check-pass)	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+nll/polonius/assignment-kills-loans.rs	none (check-pass)	not-borrowck	has //@ revisions
+nll/polonius/assignment-to-differing-field.rs	E0499	not-borrowck	has //@ revisions
+nll/polonius/call-kills-loans.rs	none (check-pass)	not-borrowck	has //@ revisions
+nll/polonius/filtering-lending-iterator-issue-92985.rs	E0499	not-borrowck	has //@ revisions
+nll/polonius/flow-sensitive-invariance.rs	error without a code	not-borrowck	has //@ revisions
+nll/polonius/iterating-updating-cursor-issue-108704.rs	E0499	not-borrowck	has //@ revisions
+nll/polonius/iterating-updating-cursor-issue-57165.rs	E0499,E0503	not-borrowck	has //@ revisions
+nll/polonius/iterating-updating-cursor-issue-63908.rs	E0506	not-borrowck	has //@ revisions
+nll/polonius/iterating-updating-mutref.rs	E0499	not-borrowck	has //@ revisions
+nll/polonius/lending-iterator-sanity-checks.rs	E0499	not-borrowck	has //@ revisions
+nll/polonius/location-insensitive-scopes-issue-116657.rs	E0046,E0700 +error without a code	not-borrowck	has //@ revisions
+nll/polonius/location-insensitive-scopes-issue-117146.rs	E0597 +error without a code	not-borrowck	has //@ revisions
+nll/polonius/location-insensitive-scopes-liveness.rs	none (check-pass)	not-borrowck	has //@ revisions
+nll/polonius/nll-problem-case-3-issue-112087.rs	E0506	not-borrowck	has //@ revisions
+nll/polonius/nll-problem-case-3-issue-123839.rs	E0506	not-borrowck	has //@ revisions
+nll/polonius/nll-problem-case-3-issue-124070.rs	E0502	not-borrowck	has //@ revisions
+nll/polonius/nll-problem-case-3-issue-124254.rs	E0499,E0503	not-borrowck	has //@ revisions
+nll/polonius/nll-problem-case-3-issue-21906.rs	E0499,E0502	not-borrowck	has //@ revisions
+nll/polonius/nll-problem-case-3-issue-51526.rs	E0502	not-borrowck	has //@ revisions
+nll/polonius/nll-problem-case-3-issue-51545.rs	E0499	not-borrowck	has //@ revisions
+nll/polonius/nll-problem-case-3-issue-54663.rs	E0499	not-borrowck	has //@ revisions
+nll/polonius/nll-problem-case-3-issue-58787.rs	E0499,E0503,E0506	not-borrowck	has //@ revisions
+nll/polonius/nll-problem-case-3-issue-68934.rs	E0505	not-borrowck	has //@ revisions
+nll/polonius/polonius-smoke-test.rs	E0503,E0505,E0515	not-borrowck	has //@ revisions
+nll/polonius/storagedead-kills-loans.rs	none (check-pass)	not-borrowck	has //@ revisions
+nll/polonius/subset-relations.rs	error without a code	not-borrowck	has //@ revisions
+nll/process_or_insert_default.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+nll/projection-return.rs	none (check-pass)	needs-feature	uses an unstable #![feature]
+nll/promotable-mutable-zst-doesnt-conflict.rs	none (check-pass)	needs-feature	uses arrays or slices
+nll/promoted-bounds.rs	E0597	annotations	uses lifetime bounds
+nll/promoted-closure-pair.rs	E0515	needs-feature	uses 'static
+nll/promoted-liveness.rs	none (check-pass)	needs-feature	uses arrays or slices
+nll/rc-loop.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+nll/ref-suggestion.rs	E0382	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+nll/reference-carried-through-struct-field.rs	E0503	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops; its named lifetimes are not part of the problem
+nll/region-ends-after-if-condition.rs	E0502	needs-feature	uses an unstable #![feature]
+nll/relate_tys/fn-subtype.rs	E0308	not-borrowck	tests a rustc debug flag (-Z)
+nll/relate_tys/hr-fn-aaa-as-aba.rs	E0308	not-borrowck	tests a rustc debug flag (-Z)
+nll/relate_tys/hr-fn-aau-eq-abu.rs	E0308	not-borrowck	tests a rustc debug flag (-Z)
+nll/relate_tys/hr-fn-aba-as-aaa.rs	none (check-pass)	not-borrowck	tests a rustc debug flag (-Z)
+nll/relate_tys/impl-fn-ignore-binder-via-bottom.rs	error without a code	not-borrowck	tests a rustc debug flag (-Z)
+nll/relate_tys/issue-48071.rs	none (check-pass)	annotations	uses lifetime bounds
+nll/relate_tys/opaque-hrtb.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/relate_tys/placeholder-outlives-existential.rs	E0308 +error without a code	not-borrowck	tests a rustc debug flag (-Z)
+nll/relate_tys/trait-hrtb.rs	E0308	not-borrowck	tests a rustc debug flag (-Z)
+nll/relate_tys/universe-violation.rs	E0308	not-borrowck	tests a rustc debug flag (-Z)
+nll/relate_tys/var-appears-twice.rs	E0597	needs-feature	uses Rc, RefCell, Cell or a lock
+nll/return-ref-mut-issue-46557.rs	E0515	needs-feature	uses 'static
+nll/return_from_loop.rs	E0499	needs-feature	uses an unstable #![feature]
+nll/self-assign-ref-mut.rs	none (check-pass)	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+nll/snocat-regression.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/sugg-mut-for-binding-issue-137486.rs	E0716	not-borrowck	tests the wording of a suggested fix
+nll/trait-associated-constant.rs	E0308	not-borrowck	the expected errors are not borrow errors
+nll/ty-outlives/impl-trait-captures.rs	E0700	not-borrowck	tests a rustc debug flag (-Z)
+nll/ty-outlives/impl-trait-outlives.rs	E0309	not-borrowck	tests a rustc debug flag (-Z)
+nll/ty-outlives/issue-53789-1.rs	none (check-pass)	annotations	uses named lifetimes
+nll/ty-outlives/issue-53789-2.rs	none (check-pass)	annotations	uses named lifetimes
+nll/ty-outlives/issue-55756.rs	none (check-pass)	annotations	uses lifetime bounds
+nll/ty-outlives/projection-body.rs	none (check-pass)	annotations	uses lifetime bounds
+nll/ty-outlives/projection-implied-bounds.rs	E0310	annotations	expects a lifetime-annotation error
+nll/ty-outlives/projection-no-regions-closure.rs	E0309	not-borrowck	tests a rustc debug flag (-Z)
+nll/ty-outlives/projection-no-regions-fn.rs	E0309	not-borrowck	tests a rustc debug flag (-Z)
+nll/ty-outlives/projection-one-region-closure.rs	E0309 +error without a code	not-borrowck	tests a rustc debug flag (-Z)
+nll/ty-outlives/projection-one-region-trait-bound-closure.rs	error without a code	not-borrowck	tests a rustc debug flag (-Z)
+nll/ty-outlives/projection-one-region-trait-bound-static-closure.rs	none (check-pass)	not-borrowck	tests a rustc debug flag (-Z)
+nll/ty-outlives/projection-two-region-trait-bound-closure.rs	E0309 +error without a code	not-borrowck	tests a rustc debug flag (-Z)
+nll/ty-outlives/projection-where-clause-env-wrong-bound.rs	E0309	annotations	expects a lifetime-annotation error
+nll/ty-outlives/projection-where-clause-env-wrong-lifetime.rs	E0309	annotations	expects a lifetime-annotation error
+nll/ty-outlives/projection-where-clause-env.rs	none (check-pass)	annotations	uses lifetime bounds
+nll/ty-outlives/projection-where-clause-none.rs	E0309	annotations	expects a lifetime-annotation error
+nll/ty-outlives/projection-where-clause-trait.rs	none (check-pass)	annotations	uses lifetime bounds
+nll/ty-outlives/ty-param-closure-approximate-lower-bound.rs	E0309	not-borrowck	tests a rustc debug flag (-Z)
+nll/ty-outlives/ty-param-closure-outlives-from-return-type.rs	E0309	not-borrowck	tests a rustc debug flag (-Z)
+nll/ty-outlives/ty-param-closure-outlives-from-where-clause.rs	E0309	not-borrowck	tests a rustc debug flag (-Z)
+nll/ty-outlives/ty-param-fn-body.rs	E0309	annotations	expects a lifetime-annotation error
+nll/ty-outlives/ty-param-fn.rs	E0309	annotations	expects a lifetime-annotation error
+nll/ty-outlives/ty-param-implied-bounds.rs	none (check-pass)	not-borrowck	tests a rustc debug flag (-Z)
+nll/ty-outlives/wf-unreachable.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/type-alias-free-regions.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/type-check-pointer-coercions.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/type-check-pointer-comparisons.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/type-test-universe.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/unexpected-inference-var-ice-116599.rs	none (check-pass)	needs-feature	uses associated types or type aliases
+nll/unused-mut-issue-50343.rs	error without a code	not-borrowck	tests the wording of a suggested fix
+nll/user-annotations/adt-brace-enums.rs	E0597	needs-feature	uses 'static
+nll/user-annotations/adt-brace-structs.rs	E0597	needs-feature	uses 'static
+nll/user-annotations/adt-nullary-enums.rs	E0597	needs-feature	uses Rc, RefCell, Cell or a lock
+nll/user-annotations/adt-tuple-enums.rs	E0597	needs-feature	uses 'static
+nll/user-annotations/adt-tuple-struct-calls.rs	E0597	needs-feature	uses 'static
+nll/user-annotations/adt-tuple-struct.rs	E0597	needs-feature	uses 'static
+nll/user-annotations/ascribed-type-wf.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/user-annotations/cast_static_lifetime.rs	E0597	needs-feature	uses 'static
+nll/user-annotations/closure-sig.rs	none (check-pass)	annotations	uses named lifetimes
+nll/user-annotations/closure-substs.rs	E0521 +error without a code	needs-feature	uses 'static
+nll/user-annotations/constant-in-expr-inherent-1.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/user-annotations/constant-in-expr-inherent-2.rs	E0597	annotations	uses lifetime bounds
+nll/user-annotations/constant-in-expr-normalize.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/user-annotations/constant-in-expr-trait-item-1.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/user-annotations/constant-in-expr-trait-item-2.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/user-annotations/constant-in-expr-trait-item-3.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/user-annotations/downcast-infer.rs	none (check-pass)	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops
+nll/user-annotations/dump-adt-brace-struct.rs	error without a code	not-borrowck	tests a rustc debug flag (-Z)
+nll/user-annotations/dump-fn-method.rs	error without a code	not-borrowck	tests a rustc debug flag (-Z)
+nll/user-annotations/fns.rs	E0597	needs-feature	uses 'static
+nll/user-annotations/inherent-associated-constants.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/user-annotations/issue-54124.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/user-annotations/issue-54570-bootstrapping.rs	none (check-pass)	needs-feature	uses associated types or type aliases
+nll/user-annotations/issue-55219.rs	none (check-pass)	needs-feature	uses constants or const fn
+nll/user-annotations/issue-55241.rs	none (run-pass)	not-borrowck	a run-pass test of run-time behaviour
+nll/user-annotations/issue-55748-pat-types-constrain-bindings.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/user-annotations/issue-57731-ascibed-coupled-types.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/user-annotations/method-call.rs	E0597	needs-feature	uses 'static
+nll/user-annotations/method-ufcs-1.rs	E0597	needs-feature	uses 'static
+nll/user-annotations/method-ufcs-2.rs	E0597	needs-feature	uses 'static
+nll/user-annotations/method-ufcs-3.rs	E0597	needs-feature	uses 'static
+nll/user-annotations/method-ufcs-inherent-1.rs	E0597	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops; its named lifetimes are not part of the problem
+nll/user-annotations/method-ufcs-inherent-2.rs	E0597	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops; its named lifetimes are not part of the problem
+nll/user-annotations/method-ufcs-inherent-3.rs	E0597	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops; its named lifetimes are not part of the problem
+nll/user-annotations/method-ufcs-inherent-4.rs	E0597	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops; its named lifetimes are not part of the problem
+nll/user-annotations/normalization-2.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/user-annotations/normalization-default.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/user-annotations/normalization-infer.rs	E0310,E0716	annotations	expects a lifetime-annotation error
+nll/user-annotations/normalization-self.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/user-annotations/normalization.rs	E0597	needs-feature	uses 'static
+nll/user-annotations/normalize-self-ty.rs	none (check-pass)	needs-feature	uses 'static
+nll/user-annotations/normalizing-user-annotation.rs	none (check-pass)	not-borrowck	has //@ revisions
+nll/user-annotations/pattern_substs_on_brace_enum_variant.rs	E0597	needs-feature	uses 'static
+nll/user-annotations/pattern_substs_on_brace_struct.rs	E0597	needs-feature	uses 'static
+nll/user-annotations/pattern_substs_on_tuple_enum_variant.rs	E0597	needs-feature	uses 'static
+nll/user-annotations/pattern_substs_on_tuple_struct.rs	E0597	needs-feature	uses 'static
+nll/user-annotations/patterns.rs	E0597,E0716 +error without a code	needs-feature	uses a static item
+nll/user-annotations/promoted-annotation.rs	E0597	shared	uses only locals, references, structs, enums, Vec, functions, closures and loops; its named lifetimes are not part of the problem
+nll/user-annotations/region-error-ice-109072.rs	E0261	annotations	expects a lifetime-annotation error
+nll/user-annotations/type-annotation-with-hrtb.rs	none (check-pass)	annotations	uses lifetime bounds
+nll/user-annotations/type_ascription_static_lifetime.rs	E0597	needs-feature	uses an unstable #![feature]
+nll/user-annotations/wf-self-type.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/vimwiki-core-regression.rs	none (check-pass)	annotations	uses named lifetimes
+nll/where_clauses_in_functions.rs	error without a code	annotations	expects a lifetime error that has no code
+nll/where_clauses_in_structs.rs	error without a code	annotations	expects a lifetime error that has no code

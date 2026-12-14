@@ -1,0 +1,30 @@
+//===- a_file_in_two_package_folders_is_in_the_inner_package.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: split-file %s %t
+// RUN: not vxc --package outer=%t/outer --package inner=%t/outer/inner --no-trusted-code inner %t/main.vx 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not vxc --package inner=%t/outer/inner --package outer=%t/outer --no-trusted-code inner %t/main.vx 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// The folder of the package `inner` is inside the folder of the package `outer`. A file in
+// both folders is in the package of the inner folder, in either order of the flags. So
+// `--no-trusted-code inner` refuses the `unsafe` block of `evil.vx`, though the import path
+// `outer::inner::evil` starts with `outer`.
+
+// CHECK: Error[E5003] at {{.*}}outer/inner/evil.vx:2:10: `--no-trusted-code inner` refuses trusted code in the package `inner`, and this is an `unsafe` block
+
+//--- outer/inner/evil.vx
+pub fn peek(p : *const i64) -> i64 {
+  return unsafe { p[0] };
+}
+
+//--- main.vx
+import outer::inner::evil;
+
+fn main() -> i32 {
+  let n = 41i64;
+  return (peek(&n as *const i64) + 1i64) as i32;
+}

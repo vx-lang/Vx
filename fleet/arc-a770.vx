@@ -11,10 +11,10 @@
 //
 // The first Intel GPU here, and the first SKU whose device has no f64: the
 // card's arithmetic is f32/f16 and integer, so `dtypes:` omits f64 and placing
-// an f64 tensor here is E6026. Device execution: none yet -- `arch: spirv64`
-// names the device-image target a backend would emit (docs/gpu_backends.md).
-// Until one exists, a region spawned here takes the host fallback, or E6003
-// when its operands are in a space the host cannot read.
+// an f64 tensor here is E6026. Device execution: a region spawned here compiles
+// to a SPIR-V image (`arch: spirv64`), which runtime/xpu_dispatch.cpp loads
+// through Level Zero (docs/gpu_backends.md). A region that gets no image is a
+// compile error here, because the host cannot read this device's memory.
 //
 // Figures measured on the card 2026-10-04 unless a `spec:` or `Measured:` line
 // names another source or run.
@@ -53,7 +53,7 @@ Memory SMEM {
 Topology Device {
   // The device-image format, not the die: Vx cannot name Xe-HPG's ISA, and
   // SPIR-V through Level Zero is the route docs/gpu_backends.md records for
-  // Intel XPU. A Vulkan backend would emit the same format.
+  // Intel XPU. A Vulkan backend would emit SPIR-V too, of the shader flavor.
   arch: spirv64,
   // At most 1024 lanes in a block, as the code generator of `spirv64` allows.
   // Not measured on the card. The card has subgroups of 8, 16 or 32 lanes, and

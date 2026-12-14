@@ -403,17 +403,26 @@ pub fn serialize_metadata_symbols<W: std::io::Write>(
 }
 
 /// Instantly maps a byte array back into a slice of `TypeId`s without allocating
-/// new memory or chasing pointers.
-pub fn deserialize_metadata_symbols(bytes: &[u8]) -> (&[TypeId], &[u8]) {
-    let (len_bytes, remaining) = bytes.split_at(8);
-    let len = u64::from_le_bytes(len_bytes.try_into().unwrap()) as usize;
-
-    let byte_len = len * std::mem::size_of::<TypeId>();
+/// new memory or chasing pointers. The bytes come from a file, so a short file is an error.
+pub fn deserialize_metadata_symbols(bytes: &[u8]) -> Result<(&[TypeId], &[u8]), String> {
+    let Some((len_bytes, remaining)) = bytes.split_first_chunk::<8>() else {
+        return Err(format!(
+            "the file has {} bytes, and its header alone needs 8",
+            bytes.len()
+        ));
+    };
+    let len = u64::from_le_bytes(*len_bytes);
+    let byte_len = usize::try_from(len)
+        .ok()
+        .and_then(|n| n.checked_mul(std::mem::size_of::<TypeId>()))
+        .filter(|&n| n <= remaining.len())
+        .ok_or_else(|| format!("the file is too short for the {len} types that it counts"))?;
     let (dict_bytes, rest) = remaining.split_at(byte_len);
 
     // Cast raw file bytes straight into a Rust slice with zero overhead
-    let types: &[TypeId] = bytemuck::cast_slice(dict_bytes);
-    (types, rest)
+    let types: &[TypeId] = bytemuck::try_cast_slice(dict_bytes)
+        .map_err(|e| format!("the types of the file cannot be read in place: {e}"))?;
+    Ok((types, rest))
 }
 
 #[cfg(test)]
@@ -662,7 +671,7 @@ mod tests {
         // The length header is 8 bytes, plus 2 TypeIds (32 bytes each) = 72 bytes total.
         assert_eq!(buffer.len(), 72);
 
-        let (deserialized, remaining) = deserialize_metadata_symbols(&buffer);
+        let (deserialized, remaining) = deserialize_metadata_symbols(&buffer).unwrap();
         assert_eq!(remaining.len(), 0);
         assert_eq!(deserialized.len(), 2);
 

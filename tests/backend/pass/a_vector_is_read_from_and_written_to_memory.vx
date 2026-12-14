@@ -1,0 +1,46 @@
+//===- a_vector_is_read_from_and_written_to_memory.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `s.lanes4(i)` reads 4 values of a `Slice` from index `i` on as a `<4 x f64>`, after one check
+// of the range, and `v.lanes4(i)` does the same on a `Vec`. `v.set_lanes4(i, x)` writes the
+// lanes of `x` to a `Vec`. The values need no alignment beyond their own: `lanes4(1)` reads
+// from an odd index. Bytes come 16, 32 or 64 at a time.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s
+// RUN: vxc --legacy-codegen %s 2>&1 | FileCheck %s
+// The flat code generator compiles it, with no fall back to the legacy one.
+// CHECK-NOT: declined
+// CHECK: slice 2 5 36 28
+// CHECK-NEXT: bytes 60 105 948
+// CHECK-NEXT: written 5 1.4142135623730951 2 2.23606797749979
+
+import core::convert;
+import core::simd;
+import core::slice;
+import std::vec;
+
+fn main() -> i32 {
+  let mut v = Vec<f64>::new();
+  for i in 0..10 {
+    v.push(f64::from(i));
+  }
+  let s = v.slice(0, v.len());
+  let a = s.lanes4(2);
+  let b = s.lanes8(1);
+  println!("slice {} {} {} {}", a[0], a[3], b.sum(), (a + a).sum());
+  let mut bytes = Vec<u8>::new();
+  for i in 0..80 {
+    bytes.push((i * 3) as u8);
+  }
+  let c = bytes.slice(0, 80).lanes16(20);
+  let d = bytes.lanes64(16);
+  println!("bytes {} {} {}", c[0], c[15], i32::from(d[63]) * 4);
+  let w = v.lanes4(2);
+  v.set_lanes4(6, w.sqrt());
+  println!("written {} {} {} {}", v.get(5), v.get(6), v.get(8), v.get(9));
+  return 0;
+}

@@ -1,0 +1,91 @@
+--- a/stdlib/core/ptr.vx
++++ b/stdlib/core/ptr.vx
+@@ -76,6 +76,16 @@
+       %r = llvm.getelementptr %p[%b] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+       macro.yield %r : !llvm.ptr
+     } };
++}
++
++/// Asks the CPU to load the memory at `p` into its cache, for a read soon. It changes no value,
++/// and an address that is not valid does no harm.
++pub fn prefetch<T>(p : *const T) -> void {
++  let zero = 0i64;
++  let _done : i64 = unsafe { mlir!( inputs : (%p = p : !llvm.ptr, %z = zero : i64), returns : i64, dialects : ["llvm"]) {
++    "llvm.intr.prefetch"(%p) <{cache = 1 : i32, hint = 3 : i32, rw = 0 : i32}> : (!llvm.ptr) -> ()
++    macro.yield %z : i64
++  } };
+ }
+
+ /// Copies `count` values from `src` to `dst`, as C's `memmove` does. The two ranges may overlap.
+--- a/stdlib/std/algo/sat.vx
++++ b/stdlib/std/algo/sat.vx
+@@ -14,6 +14,7 @@
+ import core::mem;
+ import core::option;
+ import core::panic;
++import core::ptr;
+ import core::result;
+ import std::string;
+ import std::vec;
+@@ -59,6 +60,13 @@
+ // Learned clauses with an LBD this low stay. Higher LBDs above 64 count as 64.
+ const KEEP_LBD : i32 = 2;
+ const MAX_LBD : i32 = 64;
++const PREFETCH_MODE : i32 = 0;
++const PF_QUEUE : i32 = 1;
++const PF_NEXT_ALWAYS : i32 = 2;
++const PF_NEXT_IF_OPEN : i32 = 4;
++const PF_QUEUE_2 : i32 = 8;
++const PF_NEXT_2 : i32 = 16;
++const PF_ENQUEUE : i32 = 32;
+
+ // Appends the decimal digits of `v` to `out`, after a `-` when `v` is negative.
+ fn push_decimal(out : &mut Vec<u8>, v : i64) -> void {
+@@ -822,6 +830,9 @@
+     self.reason.set(v, from);
+     self.trail_pos.set(v, place);
+     self.trail.push(l);
++    if (PREFETCH_MODE & PF_ENQUEUE) != 0 {
++      prefetch(offset(self.watches.as_mut_ptr() as *const Vec<i64>, negate(l) as i64));
++    }
+     if self.proof_on && current == 0 {
+       if from == NONE {
+         self.unit_id.set(v, unit);
+@@ -978,6 +989,14 @@
+       let p = self.trail.get(self.qhead);
+       self.qhead += 1;
+       self.propagations += 1i64;
++      if (PREFETCH_MODE & PF_QUEUE) != 0 && self.qhead < self.trail.len() {
++        let ahead = negate(self.trail.get(self.qhead));
++        prefetch(self.watches[ahead].as_mut_ptr() as *const i64);
++      }
++      if (PREFETCH_MODE & PF_QUEUE_2) != 0 && self.qhead + 1 < self.trail.len() {
++        let ahead2 = negate(self.trail.get(self.qhead + 1));
++        prefetch(self.watches[ahead2].as_mut_ptr() as *const i64);
++      }
+       let false_lit = negate(p);
+       // The watches of `false_lit` go to `spare`, and back after the loop. Each clause that moves
+       // gets a watch on a literal that is not false, so no push reaches `watches[false_lit]`.
+@@ -988,6 +1007,22 @@
+       while i < n {
+         let w = self.spare.get(i);
+         i += 1;
++        if (PREFETCH_MODE & PF_NEXT_ALWAYS) != 0 && i < n {
++          let c_next = watch_clause(self.spare.get(i));
++          prefetch(offset(self.arena.as_mut_ptr() as *const i32, c_next as i64));
++        }
++        if (PREFETCH_MODE & PF_NEXT_IF_OPEN) != 0 {
++          let mut d = i;
++          if (PREFETCH_MODE & PF_NEXT_2) != 0 {
++            d = i + 1;
++          }
++          if d < n {
++            let w_next = self.spare.get(d);
++            if self.values.get(watch_blocker(w_next)) != TRUE {
++              prefetch(offset(self.arena.as_mut_ptr() as *const i32, watch_clause(w_next) as i64));
++            }
++          }
++        }
+         let blocker = watch_blocker(w);
+         if self.values.get(blocker) == TRUE {
+           self.spare.set(j, w);

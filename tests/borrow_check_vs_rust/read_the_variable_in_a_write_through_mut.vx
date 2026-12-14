@@ -1,0 +1,18 @@
+// `m7` is a `&mut` borrow of `x1`. The statement `*m7 = x1;` reads `x1` and then writes through
+// `m7`. The fuzzer found it (seed 3, program 43).
+//
+// RUST: E0503
+// VX: accepts
+// DIFFERS: Vx accepts it, see #5190: Vx does not check a read of `x1` against a `&mut` borrow whose last use
+//   comes later in the same statement. The read comes before the write, so this case looks
+//   harmless.
+fn id_mut(a : &mut i64) -> &mut i64 {
+  return a;
+}
+
+fn main() -> i32 {
+  let mut x1 = 4i64;
+  let mut m7 = id_mut(&mut x1);
+  *m7 = x1;
+  return 0;
+}

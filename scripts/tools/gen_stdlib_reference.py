@@ -36,7 +36,11 @@ OUTPUT = Path("www/book/src/stdlib-reference.md")
 # What each module is for. The sources carry implementation notes rather than a summary, and a
 # reference that only lists signatures makes the reader guess which module to open.
 MODULE_BLURB = {
+    "algo::sat": "`Solver`, a SAT solver: values for Boolean variables that make each clause true.",
+    "algo::smt": "`Session`, an SMT solver for bit-vector formulas, which reads SMT-LIB commands.",
+    "algo::simplex": "`Simplex`, linear bounds over the rationals and the integers: values that keep each bound, or a certificate.",
     "alloc": "Raw allocation and deallocation.",
+    "bigint": "`BigInt` and `Rational`, integers and fractions of any size, with exact arithmetic.",
     "box": "`Box<T>`, a single-owner heap allocation. Required for recursive types.",
     "clone": "`Clone`, an explicit duplicate of a value.",
     "cmp": "Ordering and equality: `PartialEq`, `Ord`, `PartialOrd` and `Ordering`.",
@@ -236,7 +240,10 @@ def take_macros(text):
     while m := re.search(r"\bmacro_rules\s+([A-Za-z_]\w*)\s*\{", text):
         name = m.group(1)
         whole, _ = balanced_block(text, m.end() - 1)
-        rule = re.search(r"\(([^)]*)\)\s*=>\s*\{", whole)
+        # The rule with parameters, because a rule for one literal case, such as `(64 , i64)`,
+        # can come first.
+        rules = list(re.finditer(r"\(([^)]*)\)\s*=>\s*\{", whole))
+        rule = next((r for r in rules if re.search(r"\$\w+\s*:", r.group(1))), None)
         if not rule:
             text = text.replace(text[m.start() : m.end() - 1 + len(whole) + 1], "")
             continue

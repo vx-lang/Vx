@@ -1,0 +1,99 @@
+//===- std_algo_smt_defined_names.vx - Vx Compiler ----------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// An assertion `(= x t)` or `(= t x)` at the top level, with an Int name `x`, defines `x` as the
+// term `t`. Then `std::algo::smt` uses `t` wherever `x` is, and the assertion adds no clause. Only
+// the first such assertion of a name defines it, and not when `t` mentions `x`, also through the
+// definitions of the names in `t`. `get-value` gives a defined name the value of its term.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s
+import std::algo::smt;
+import std::string;
+import std::vec;
+
+// The bytes of the C string `s`, without its NUL.
+fn bytes_of(s : *const i8) -> Vec<u8> {
+  let mut out = Vec<u8>::new();
+  let mut i = 0;
+  loop {
+    let b = unsafe { s[i] };
+    if b == 0i8 {
+      break;
+    }
+    out.push(b as u8);
+    i += 1;
+  }
+  return out;
+}
+
+// Runs `text` in `s` and prints the answers.
+fn run(s : &mut Session, text : *const i8) -> void {
+  let mut out = String::new();
+  s.run(&bytes_of(text), &mut out);
+  print!("{}", &out);
+}
+
+fn main() -> i32 {
+  let mut s = Session::new();
+  run(&mut s, "(set-option :produce-proofs true)
+(declare-const x Int)
+(declare-const y Int)
+(declare-const z Int)
+(push 1)
+(assert (= x (+ y 1)))
+(assert (= (* 2 x) z))
+(assert (<= z 10))
+(assert (>= y 4))
+(check-sat)
+(get-value (x y z))
+(pop 1)
+(push 1)
+(assert (= x y))
+(assert (< x 3))
+(assert (not (< y 3)))
+(check-sat)
+(get-proof)
+(pop 1)
+(push 1)
+(assert (= x (+ y 1)))
+(assert (= y (- x 1)))
+(assert (= x 7))
+(check-sat)
+(get-value (x y))
+(pop 1)
+(push 1)
+(assert (= x 3))
+(assert (= y 4))
+(assert (= z (* x y)))
+(check-sat)
+(get-value (x y z))
+(pop 1)
+");
+  // `x` is `y + 1` and `z` is `2x`, so `2y + 2 <= 10` and `y >= 4` leave only `y = 4`.
+  // CHECK: {{^}}sat{{$}}
+  // CHECK-NEXT: {{^}}((x 5){{$}}
+  // CHECK-NEXT: {{^}} (y 4){{$}}
+  // CHECK-NEXT: {{^}} (z 10)){{$}}
+  // `x` is `y`, so `(< x 3)` and `(not (< y 3))` are one atom and its negation: two unit clauses,
+  // and a proof of one step.
+  // CHECK-NEXT: {{^}}unsat{{$}}
+  // CHECK-NEXT: {{^}}(proof{{$}}
+  // CHECK-NEXT: {{^}}4 0 2 3 0{{$}}
+  // CHECK-NEXT: {{^}}){{$}}
+  // `(= y (- x 1))` would define `y` with a term that mentions `y` through `x`, and `(= x 7)`
+  // comes after the definition of `x`. So both are assertions.
+  // CHECK-NEXT: {{^}}sat{{$}}
+  // CHECK-NEXT: {{^}}((x 7){{$}}
+  // CHECK-NEXT: {{^}} (y 6)){{$}}
+  // Each name is defined, so the query has no atoms, and `z` is the product of two constants.
+  // CHECK-NEXT: {{^}}sat{{$}}
+  // CHECK-NEXT: {{^}}((x 3){{$}}
+  // CHECK-NEXT: {{^}} (y 4){{$}}
+  // CHECK-NEXT: {{^}} (z 12)){{$}}
+  return 0;
+}

@@ -24,15 +24,56 @@ struct Box<T> {
 unsafe impl<T : Send> Send for Box<T> {}
 unsafe impl<T : Sync> Sync for Box<T> {}
 
+/// Stops the program. The message stays in this function, out of `Box::new`, so that LLVM can
+/// inline `Box::new`.
+fn box_out_of_memory() -> ! {
+  panic("Box: out of memory");
+}
+
 impl<T>
 Box<T> {
   /// Move a value to the heap. Stops the program when there is no memory.
   pub fn new (val : T)->Box<T> {
-    let p : *mut T = alloc(sizeof<T>(), 16);
+    let p : *mut T = alloc(sizeof<T>(), heap_align<T>());
     if is_null_mut(p) {
-      panic("Box: out of memory");
+      box_out_of_memory();
     }
     unsafe { *p = val; }
+    return Box<T> {
+      ptr : p
+    };
+  }
+
+  /// A reference to the value. It keeps the box borrowed while it is in use.
+  pub fn get(self : &Box<T>) -> &T {
+    return unsafe { &*self.ptr };
+  }
+
+  /// A mutable reference to the value. It keeps the box borrowed while it is in use.
+  pub fn get_mut(self : &mut Box<T>) -> &mut T {
+    return unsafe { &mut *self.ptr };
+  }
+
+  /// The value, moved out of the box. The allocation is freed, and the value is not dropped.
+  pub fn into_inner(self : Box<T>) -> T {
+    let value : T = unsafe { read(self.ptr as *const T) };
+    let ptr_i8 : *mut i8 = self.ptr;
+    unsafe { dealloc(ptr_i8, heap_align<T>()) };
+    forget(self);
+    return value;
+  }
+
+  /// The pointer to the value, for C code to hold. The value is not dropped, and the memory stays
+  /// until `from_raw` makes a box of the pointer again.
+  pub fn into_raw(self : Box<T>) -> *mut T {
+    let p = self.ptr;
+    forget(self);
+    return p;
+  }
+
+  /// The box of `p`, a pointer that `into_raw` gave. The box owns the value again, so it drops
+  /// the value. Give each pointer from `into_raw` to `from_raw` once.
+  pub unsafe fn from_raw(p : *mut T) -> Box<T> {
     return Box<T> {
       ptr : p
     };
@@ -44,6 +85,6 @@ impl<T> Drop for Box<T> {
     let value : T = unsafe { read(self.ptr as *const T) };
     drop(value);
     let ptr_i8 : *mut i8 = self.ptr;
-    unsafe { dealloc(ptr_i8, 16) };
+    unsafe { dealloc(ptr_i8, heap_align<T>()) };
   }
 }

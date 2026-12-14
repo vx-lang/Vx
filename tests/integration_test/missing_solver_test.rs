@@ -84,6 +84,9 @@ fn compile_file(src: &str, extra: &[&str], solver: bool, allow_unverified: bool)
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_vxc"));
     cmd.current_dir(&root).args([src, "--action", "print-ast"]);
     cmd.args(extra);
+    // These tests are about z3. The solver written in Vx is the default, and it needs no z3, so
+    // the tests choose z3.
+    cmd.env("VX_SOLVER", "z3");
     if solver {
         // The inherited PATH, which the suite's own environment provides.
         cmd.env("PATH", std::env::var("PATH").unwrap_or_default());
@@ -287,6 +290,7 @@ fn a_contract_without_z3_does_not_advertise_the_transfer_opt_out() {
         .args([CONTRACTS, "--action", "run-jit"])
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env_remove("VX_ALLOW_UNVERIFIED")
+        .env("VX_SOLVER", "z3")
         .output()
         .expect("failed to run vxc");
     let stdout = format!(
@@ -326,4 +330,83 @@ fn a_program_that_uses_vec_needs_no_solver() {
         "the proofs of `Vec` must not need the solver:\n{}",
         none.stdout
     );
+}
+
+/// A `while` loop that ends at a `break`, in a program with no contracts.
+const BREAK_IN_A_WHILE_LOOP: &str = "tests/frontend/pass/break_at_the_lowest_set_bit.vx";
+
+#[test]
+fn a_break_in_a_while_loop_needs_no_solver() {
+    // At a `break`, the checker proves whether the loop condition still fails. The program did
+    // not ask for that proof, so without z3 it must build with no warning about the solver.
+    let none = compile_file(BREAK_IN_A_WHILE_LOOP, &[], false, false);
+    assert!(
+        none.ok,
+        "without z3, a program with no contracts must build:\n{}",
+        none.stdout
+    );
+    assert!(
+        !none.stdout.contains("SMT solver"),
+        "the proof at a `break` must not warn about the solver:\n{}",
+        none.stdout
+    );
+}
+
+/// Programs with proofs that need the solver: a pointer `requires` in `std`, a `requires` and an
+/// `ensures` at two places, and a `requires` in an imported function.
+const NEED_THE_SOLVER: [&str; 3] = [
+    "tests/integration_test/fixtures/string_needs_the_solver.vx",
+    CONTRACTS,
+    "tests/integration_test/fixtures/imports_a_function_that_needs_the_solver.vx",
+];
+
+#[test]
+fn a_solver_that_cannot_start_is_named_once_with_the_reason() {
+    let dir = std::env::temp_dir().join(format!("vx-bad-solver-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("failed to create the folder of the bad solver");
+    let missing = dir.join("missing").join("libvx_solver.so");
+    // A file that is not a library, so the solver cannot load it.
+    let not_a_library = dir.join("libvx_solver.so");
+    std::fs::write(&not_a_library, "not a library").expect("failed to write the bad solver");
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for (lib, reason) in [
+        (&missing, "which does not exist"),
+        (&not_a_library, "could not load"),
+    ] {
+        for src in NEED_THE_SOLVER {
+            for jobs in [&[][..], &["-j", "2"][..]] {
+                let out = Command::new(env!("CARGO_BIN_EXE_vxc"))
+                    .current_dir(&root)
+                    // `-j` works only for the actions that generate code.
+                    .args([src, "--action", "emit-mlir"])
+                    .args(jobs)
+                    .env_remove("VX_SOLVER")
+                    .env_remove("VX_ALLOW_UNVERIFIED")
+                    .env("VX_SOLVER_LIB", lib)
+                    .output()
+                    .expect("failed to run vxc");
+                let stdout = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                let case = format!("{src} {jobs:?} with {}", lib.display());
+                assert!(
+                    !out.status.success(),
+                    "{case}: with no solver, a proof must fail:\n{stdout}"
+                );
+                assert_eq!(
+                    stdout
+                        .matches("the solver written in Vx could not start")
+                        .count(),
+                    1,
+                    "{case}: the compile must name the solver once:\n{stdout}"
+                );
+                assert!(
+                    stdout.contains(reason),
+                    "{case}: the warning must give the reason `{reason}`:\n{stdout}"
+                );
+            }
+        }
+    }
 }

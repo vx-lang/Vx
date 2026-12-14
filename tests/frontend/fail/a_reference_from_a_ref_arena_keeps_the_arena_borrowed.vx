@@ -1,0 +1,137 @@
+//===- a_reference_from_a_ref_arena_keeps_the_arena_borrowed.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+//
+// `RefArena::alloc` gives a reference into the arena, and the reference keeps the arena
+// borrowed. A node that holds references to other nodes holds their borrows too. So while a tree
+// is in use, the checker refuses `clear`, a move of the arena, and an arena that ends before the
+// tree. The arena is not `Sync`, so two tasks cannot share it.
+import core::option;
+import std::arena;
+
+struct Node {
+  left : Option<&Node>,
+  right : Option<&Node>,
+}
+
+impl Copy for Node {}
+
+fn leaf(a : &RefArena<Node>) -> &Node {
+  return a.alloc(Node {
+    left : Option<&Node>::None(), right : Option<&Node>::None()
+  });
+}
+
+fn pair(a : &RefArena<Node>) -> &Node {
+  let l = leaf(a);
+  let r = leaf(a);
+  return a.alloc(Node {
+    left : Option<&Node>::Some(l), right : Option<&Node>::Some(r)
+  });
+}
+
+fn count(n : &Node) -> i64 {
+  let mut c : i64 = 1;
+  match n.left {
+    Option<&Node>::Some(l) => {
+      c += count(l);
+    },
+    Option<&Node>::None() => {}
+  }
+  match n.right {
+    Option<&Node>::Some(r) => {
+      c += count(r);
+    },
+    Option<&Node>::None() => {}
+  }
+  return c;
+}
+
+fn clear_while_a_tree_is_in_use() -> i64 {
+  let mut a = RefArena<Node>::new();
+  let t = pair(&a);
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:{{.*}}Cannot borrow 'a' as mutable because it is also borrowed as immutable.
+  a.clear();
+  return count(t);
+}
+
+fn clear_through_a_parameter(a : &mut RefArena<Node>) -> i64 {
+  let t = pair(a);
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:{{.*}}Cannot borrow 'a' as mutable because it is also borrowed as immutable.
+  a.clear();
+  return count(t);
+}
+
+struct Holder {
+  root : &Node,
+}
+
+fn clear_while_a_struct_holds_a_tree() -> i64 {
+  let mut a = RefArena<Node>::new();
+  let h = Holder {
+    root : pair(&a)
+  };
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:{{.*}}Cannot borrow 'a' as mutable because it is also borrowed as immutable.
+  a.clear();
+  return count(h.root);
+}
+
+fn move_while_a_tree_is_in_use() -> i64 {
+  let a = RefArena<Node>::new();
+  let t = pair(&a);
+  // CHECK: Error[E4007] at {{.*}}.vx:[[@LINE+1]]:{{.*}}`a` is moved while it is borrowed
+  let b = a;
+  let n = count(t);
+  return n + count(leaf(&b));
+}
+
+fn return_a_tree_of_a_local_arena() -> &Node {
+  let a = RefArena<Node>::new();
+  // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:{{.*}}points into this function's stack frame
+  return pair(&a);
+}
+
+fn keep_a_tree_past_its_arena() -> i64 {
+  let outer = RefArena<Node>::new();
+  let mut t = leaf(&outer);
+  if true {
+    let a = RefArena<Node>::new();
+    // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:{{.*}}`t` is given a value that points at a variable of an inner block
+    t = pair(&a);
+  }
+  return count(t);
+}
+
+fn two_tasks_share_one_arena() -> i64 {
+  let a = RefArena<Node>::new();
+  let mut x : i64 = 0;
+  let mut y : i64 = 0;
+  tasks {
+    // CHECK: Error[E3055] at {{.*}}.vx:[[@LINE+1]]:{{.*}}the task reads 'a'{{.*}}must be `Sync`
+    spawn {
+      x = count(pair(&a));
+    };
+    // CHECK: Error[E3055] at {{.*}}.vx:[[@LINE+1]]:{{.*}}the task reads 'a'{{.*}}must be `Sync`
+    spawn {
+      y = count(pair(&a));
+    };
+  }
+  return x + y;
+}
+
+fn main() -> i32 {
+  let mut a = RefArena<Node>::new();
+  println!("{}", clear_while_a_tree_is_in_use());
+  println!("{}", clear_through_a_parameter(&mut a));
+  println!("{}", clear_while_a_struct_holds_a_tree());
+  println!("{}", move_while_a_tree_is_in_use());
+  println!("{}", count(return_a_tree_of_a_local_arena()));
+  println!("{}", keep_a_tree_past_its_arena());
+  println!("{}", two_tasks_share_one_arena());
+  return 0;
+}

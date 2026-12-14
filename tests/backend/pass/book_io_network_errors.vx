@@ -36,15 +36,10 @@ fn describe(e : NetError) -> void {
   }
 }
 
-// A `String` that holds `text`.
-fn address(text : *const i8) -> String {
-  return unsafe { String::from_c_str(text) };
-}
-
 fn main(root : Root) -> i32 {
   let network = &root.network;
   // An address must be `host:port`. This one has no port.
-  match TcpStream::connect(network, &address("localhost")) {
+  match TcpStream::connect(network, &String::from_literal("localhost")) {
     Result<TcpStream, NetError>::Ok(_stream) => {
       println!("connected");
     }
@@ -53,7 +48,7 @@ fn main(root : Root) -> i32 {
     }
   }
   // Port 0 asks the system for any free port.
-  match UdpSocket::bind(network, &address("127.0.0.1:0")) {
+  match UdpSocket::bind(network, &String::from_literal("127.0.0.1:0")) {
     Result<UdpSocket, NetError>::Ok(_socket) => {
       println!("bound a UDP socket");
     }

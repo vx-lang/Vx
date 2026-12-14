@@ -1,0 +1,92 @@
+//===- a_reference_stored_in_a_loop_with_an_inner_loop_keeps_the_vec_borrowed.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Each outer loop below has an inner loop that stores, copies or replaces a reference to an element
+// of `v`. The reference is still in use at the `push` of the next outer pass, so that `push` is an
+// error.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+import std::vec;
+
+struct Holder {
+  r : &i64,
+}
+
+fn one() -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(5i64);
+  return v;
+}
+
+// The inner loop stores the reference in `g` and copies it into `h`, before `g` gets a new value.
+fn a_reference_copied_out_in_the_same_inner_loop() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut g = Holder {
+    r : &zero
+  };
+  let mut total = 0i64;
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    total = total + *h.r;
+    for j in 0..1 {
+      g.r = v.get_ref(0);
+      h.r = g.r;
+    }
+    g = Holder {
+      r : &zero
+    };
+  }
+  return total;
+}
+
+// `h.r = g.r` comes first, but the second inner pass copies what the first pass stored in `g`.
+fn a_local_holder_that_gets_a_reference_after_the_copy_in_an_inner_loop() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    let mut g = Holder {
+      r : &zero
+    };
+    for j in 0..2 {
+      h.r = g.r;
+      g.r = v.get_ref(0);
+    }
+  }
+  return *h.r;
+}
+
+// When `n` is 0, the inner loop does not run, and `r` keeps the reference into `v`.
+fn a_skipped_inner_loop_does_not_end_an_outer_borrow(n : i64) -> i64 {
+  let zero = 0i64;
+  let mut v = one();
+  let mut r = &zero;
+  let mut sum = 0i64;
+  for i in 0..3 {
+    for j in 0..n {
+      r = &zero;
+    }
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    sum = sum + *r;
+    r = v.get_ref(0);
+  }
+  return sum;
+}
+
+fn main() -> i32 {
+  return 0;
+}

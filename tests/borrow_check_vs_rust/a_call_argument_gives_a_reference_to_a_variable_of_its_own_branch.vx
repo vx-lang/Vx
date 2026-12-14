@@ -1,0 +1,31 @@
+// The argument of a call is an `if` whose first branch gives a reference to a variable of that
+// branch. The call returns a reference into its argument, and the program uses it later.
+// Vx also gives the type error E3007 here, which looks wrong: both branches have the type
+// `&T`.
+// From rust-lang/rust 1.95.0 tests/ui/nll/borrowed-local-error.rs.
+//
+// RUST: E0597
+// VX: E3007, E4005
+struct T {
+  n : i64,
+}
+
+fn gimme(x : &T) -> &i64 {
+  return &x.n;
+}
+
+fn main() -> i32 {
+  let w = T {
+    n : 1i64
+  };
+  let x = gimme(if true {
+    let v = T {
+      n : 22i64
+    };
+    &v
+  } else {
+    &w
+  });
+  println!("{}", *x);
+  return 0;
+}

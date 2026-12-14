@@ -1,0 +1,36 @@
+//===- std_mmap_reports_a_failed_mapping.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `mapping_failed` from `std::mmap` is true for the pointer that a failed `mmap` returns, and
+// false for a mapping that works. A failed `mmap` returns -1 as a pointer, not null.
+//
+// The program imports `std::fs` and `std::mmap` together. Their declarations use different
+// parameter names, but the compiler must generate only one declaration of each C function.
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run 2>&1 | FileCheck %s
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s
+// CHECK: zero bytes: failed true, null false
+// CHECK-NEXT: one page: failed false, null false
+
+import core::ptr;
+import std::fs;
+import std::mmap;
+
+fn main() -> i32 {
+  // A mapping of zero bytes always fails.
+  let bad = unsafe { mmap(null_mut<i8>(), 0, 1, 2, -1, 0) };
+  println!("zero bytes: failed {}, null {}", mapping_failed(bad), is_null_mut(bad));
+
+  // MAP_PRIVATE | MAP_ANONYMOUS is 34 on Linux and 4098 on macOS. Each fails on the other system.
+  let mut good = unsafe { mmap(null_mut<i8>(), 4096, 3, 34, -1, 0) };
+  if mapping_failed(good) {
+    good = unsafe { mmap(null_mut<i8>(), 4096, 3, 4098, -1, 0) };
+  }
+  println!("one page: failed {}, null {}", mapping_failed(good), is_null_mut(good));
+  unsafe { munmap(good, 4096) };
+  return 0;
+}

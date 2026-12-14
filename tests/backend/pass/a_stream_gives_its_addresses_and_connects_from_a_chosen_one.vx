@@ -1,0 +1,85 @@
+//===- a_stream_gives_its_addresses_and_connects_from_a_chosen_one.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `TcpStream::connect_from` binds the socket to a local address and then connects. The client
+// connects from port 21792, so `local_addr` of the client and `peer_addr` of the server both
+// give that port. The kernel finishes the connect before `accept`, so one task does all of it.
+// The server stream closes first, so the client port is free for the next run.
+//
+// A bind to an address that no interface has gives `CannotBind`, with the error number of the
+// system. So does a local IPv6 address for an IPv4 peer. A local address that is not `ip:port`
+// gives `BadAddress`.
+//
+// EXPECT: client local: 127.0.0.1:21792
+// EXPECT: client peer: 127.0.0.1:21791
+// EXPECT: server local: 127.0.0.1:21791
+// EXPECT: server peer: 127.0.0.1:21792
+// EXPECT: from 192.0.2.1: CannotBind with an error number: true
+// EXPECT: from [::1] to an IPv4 peer: CannotBind with an error number: true
+// EXPECT: from a local address with no port: BadAddress
+
+import core::result;
+import std::net;
+import std::root;
+import std::string;
+
+fn text(s : *const i8) -> String {
+  return unsafe { String::from_c_str(s) };
+}
+
+fn show(label : *const i8, address : Result<String, NetError>) -> void {
+  match address {
+    Result::Ok(a) => {
+      println!("{}: {}", label, a);
+    }
+    Result::Err(_e) => {
+      println!("{}: an error", label);
+    }
+  }
+}
+
+fn connect_from(network : &Network, label : *const i8, local : *const i8) -> void {
+  match TcpStream::connect_from(network, &text("127.0.0.1:21791"), &text(local)) {
+    Result::Ok(_stream) => {
+      println!("{}: connected", label);
+    }
+    Result::Err(e) => {
+      match e {
+        NetError::CannotBind(n) => {
+          println!("{}: CannotBind with an error number: {}", label, n > 0);
+        }
+        NetError::BadAddress => {
+          println!("{}: BadAddress", label);
+        }
+        _ => {
+          println!("{}: another error", label);
+        }
+      }
+    }
+  }
+}
+
+/// The server stream closes when this function returns, before the client stream.
+fn show_both_ends(listener : &mut TcpListener, client : &TcpStream) -> void {
+  let server = listener.accept().unwrap();
+  show("client local", client.local_addr());
+  show("client peer", client.peer_addr());
+  show("server local", server.local_addr());
+  show("server peer", server.peer_addr());
+}
+
+fn main(root : Root) -> i32 {
+  let network = &root.network;
+  let mut listener = TcpListener::bind(network, &text("127.0.0.1:21791")).unwrap();
+  let client = TcpStream::connect_from(network, &text("127.0.0.1:21791"), &text("127.0.0.1:21792"))
+  .unwrap();
+  show_both_ends(&mut listener, &client);
+  connect_from(network, "from 192.0.2.1", "192.0.2.1:0");
+  connect_from(network, "from [::1] to an IPv4 peer", "[::1]:0");
+  connect_from(network, "from a local address with no port", "127.0.0.1");
+  return 0;
+}

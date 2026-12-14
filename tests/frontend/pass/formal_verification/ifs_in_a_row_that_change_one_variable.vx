@@ -1,0 +1,272 @@
+//===- ifs_in_a_row_that_change_one_variable.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not='Warning[' --implicit-check-not='Error['
+// CHECK: 13 13 13 1 0 2 3 6
+
+struct Counter {
+  n : i64,
+}
+
+fn twelve_if_else(x : i64) -> i64
+requires x >= 0i64 && x <= 100i64
+ensures return >= x + 12i64 && return <= x + 24i64
+{
+  let mut t : i64 = x;
+  if t < 400i64 {
+    t = t + 1i64;
+  } else {
+    t = t + 2i64;
+  }
+  if t < 400i64 {
+    t = t + 1i64;
+  } else {
+    t = t + 2i64;
+  }
+  if t < 400i64 {
+    t = t + 1i64;
+  } else {
+    t = t + 2i64;
+  }
+  if t < 400i64 {
+    t = t + 1i64;
+  } else {
+    t = t + 2i64;
+  }
+  if t < 400i64 {
+    t = t + 1i64;
+  } else {
+    t = t + 2i64;
+  }
+  if t < 400i64 {
+    t = t + 1i64;
+  } else {
+    t = t + 2i64;
+  }
+  if t < 400i64 {
+    t = t + 1i64;
+  } else {
+    t = t + 2i64;
+  }
+  if t < 400i64 {
+    t = t + 1i64;
+  } else {
+    t = t + 2i64;
+  }
+  if t < 400i64 {
+    t = t + 1i64;
+  } else {
+    t = t + 2i64;
+  }
+  if t < 400i64 {
+    t = t + 1i64;
+  } else {
+    t = t + 2i64;
+  }
+  if t < 400i64 {
+    t = t + 1i64;
+  } else {
+    t = t + 2i64;
+  }
+  if t < 400i64 {
+    t = t + 1i64;
+  } else {
+    t = t + 2i64;
+  }
+  return t;
+}
+
+fn twelve_one_sided_ifs(x : i64) -> i64
+requires x >= 0i64 && x <= 100i64
+ensures return >= x && return <= x + 12i64
+{
+  let mut t : i64 = x;
+  if t < 400i64 {
+    t = t + 1i64;
+  }
+  if t < 400i64 {
+    t = t + 1i64;
+  }
+  if t < 400i64 {
+    t = t + 1i64;
+  }
+  if t < 400i64 {
+    t = t + 1i64;
+  }
+  if t < 400i64 {
+    t = t + 1i64;
+  }
+  if t < 400i64 {
+    t = t + 1i64;
+  }
+  if t < 400i64 {
+    t = t + 1i64;
+  }
+  if t < 400i64 {
+    t = t + 1i64;
+  }
+  if t < 400i64 {
+    t = t + 1i64;
+  }
+  if t < 400i64 {
+    t = t + 1i64;
+  }
+  if t < 400i64 {
+    t = t + 1i64;
+  }
+  if t < 400i64 {
+    t = t + 1i64;
+  }
+  return t;
+}
+
+fn twelve_field_if_else(x : i64) -> i64
+requires x >= 0i64 && x <= 100i64
+ensures return >= x + 12i64 && return <= x + 24i64
+{
+  let mut c = Counter {
+    n: x
+  };
+  if c.n < 400i64 {
+    c.n = c.n + 1i64;
+  } else {
+    c.n = c.n + 2i64;
+  }
+  if c.n < 400i64 {
+    c.n = c.n + 1i64;
+  } else {
+    c.n = c.n + 2i64;
+  }
+  if c.n < 400i64 {
+    c.n = c.n + 1i64;
+  } else {
+    c.n = c.n + 2i64;
+  }
+  if c.n < 400i64 {
+    c.n = c.n + 1i64;
+  } else {
+    c.n = c.n + 2i64;
+  }
+  if c.n < 400i64 {
+    c.n = c.n + 1i64;
+  } else {
+    c.n = c.n + 2i64;
+  }
+  if c.n < 400i64 {
+    c.n = c.n + 1i64;
+  } else {
+    c.n = c.n + 2i64;
+  }
+  if c.n < 400i64 {
+    c.n = c.n + 1i64;
+  } else {
+    c.n = c.n + 2i64;
+  }
+  if c.n < 400i64 {
+    c.n = c.n + 1i64;
+  } else {
+    c.n = c.n + 2i64;
+  }
+  if c.n < 400i64 {
+    c.n = c.n + 1i64;
+  } else {
+    c.n = c.n + 2i64;
+  }
+  if c.n < 400i64 {
+    c.n = c.n + 1i64;
+  } else {
+    c.n = c.n + 2i64;
+  }
+  if c.n < 400i64 {
+    c.n = c.n + 1i64;
+  } else {
+    c.n = c.n + 2i64;
+  }
+  if c.n < 400i64 {
+    c.n = c.n + 1i64;
+  } else {
+    c.n = c.n + 2i64;
+  }
+  return c.n;
+}
+
+fn match_without_wildcard(k : i64) -> i64
+ensures 0i64 <= return && return <= 2i64
+{
+  let mut r : i64 = 0i64;
+  match k {
+    1i64 => {
+      r = 1i64;
+    }
+    2i64 => {
+      r = 2i64;
+    }
+  }
+  return r;
+}
+
+fn else_if_without_else(x : i64) -> i64
+requires x >= 0i64 && x <= 100i64
+ensures return >= x && return <= x + 1i64
+{
+  let mut t : i64 = x;
+  if t < 10i64 {
+    t = t + 1i64;
+  } else if t < 20i64 {
+    t = t + 1i64;
+  } else if t < 30i64 {
+    t = t + 1i64;
+  }
+  return t;
+}
+
+fn nested_if_in_then(x : i64, a : bool, b : bool) -> i64
+requires x >= 0i64 && x <= 100i64
+ensures return >= x + 1i64 && return <= x + 3i64
+{
+  let mut t : i64 = x;
+  if a {
+    if b {
+      t = t + 1i64;
+    } else {
+      t = t + 2i64;
+    }
+  } else {
+    t = t + 3i64;
+  }
+  return t;
+}
+
+fn two_vars_in_one_fact(n : i64, flag : bool) -> i64
+requires n >= 0i64 && n <= 100i64
+ensures return == n + n
+{
+  let mut x : i64 = n;
+  let mut y : i64 = n;
+  let s : i64 = x + y;
+  if flag {
+    x = 0i64;
+  } else {
+    y = 0i64;
+  }
+  return s + x - x + y - y;
+}
+
+fn main() -> i32 {
+  println!(
+  "{} {} {} {} {} {} {} {}",
+  twelve_if_else(1i64),
+  twelve_one_sided_ifs(1i64),
+  twelve_field_if_else(1i64),
+  match_without_wildcard(1i64),
+  match_without_wildcard(9i64),
+  else_if_without_else(1i64),
+  nested_if_in_then(1i64, true, false),
+  two_vars_in_one_fact(3i64, true)
+  );
+  return 0;
+}

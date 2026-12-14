@@ -1,0 +1,119 @@
+//===- vectors_in_a_vec_and_a_box.vx - Vx Compiler --------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `Vec` holds vectors, or structs with vector fields, and a `Box` holds a vector. A load or
+// store of a whole `<4 x f64>` needs an address that is a multiple of 32, and `malloc` gives
+// only 16. So each buffer has the alignment from `heap_align`. The test checks the address of
+// each buffer as a `Vec` grows, of eight buffers in use at once, and of eight boxes.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s
+// RUN: vxc --legacy-codegen %s 2>&1 | FileCheck %s
+// The flat code generator compiles it, with no fall back to the legacy one.
+// CHECK-NOT: declined
+// CHECK: vec 3 4950 true
+// CHECK-NEXT: bodies 2 2 2 true
+// CHECK-NEXT: box 15 true
+// CHECK-NEXT: heap_align 16 16 32 32
+
+import core::convert;
+import core::simd;
+import std::alloc;
+import std::box;
+import std::vec;
+
+struct Body {
+  pos : <4 x f64>,
+  vel : <4 x f64>,
+  mass : f64,
+}
+
+impl Copy for Body {}
+
+// Whether the address `p` is a multiple of 32.
+fn aligned_32(p : *mut i8) -> bool {
+  let low = unsafe { mlir!( inputs : (%p = p : !llvm.ptr), returns : i64, dialects : ["llvm"]) {
+      %a = llvm.ptrtoint %p : !llvm.ptr to i64
+      %m = llvm.mlir.constant(31 : i64) : i64
+      %r = llvm.and %a, %m : i64
+      macro.yield %r : i64
+    } };
+  return low == 0;
+}
+
+// Whether eight buffers of `T` values, all in use at once, start at multiples of 32. `malloc`
+// puts one buffer after the other, so it cannot align all eight by chance.
+fn eight_buffers_aligned<T>() -> bool {
+  let mut all = Vec<Vec<T>>::with_capacity(8);
+  let mut aligned = true;
+  for _ in 0..8 {
+    let one = Vec<T>::with_capacity(1);
+    let p : *mut i8 = one.as_mut_ptr();
+    aligned = aligned && aligned_32(p);
+    all.push(one);
+  }
+  return aligned;
+}
+
+fn main() -> i32 {
+  let mut vs = Vec<<4 x f64>>::new();
+  let mut aligned = true;
+  for i in 0..100 {
+    let x : <4 x f64> = splat(f64::from(i));
+    vs.push(x);
+    let p : *mut i8 = vs.as_mut_ptr();
+    aligned = aligned && aligned_32(p);
+  }
+  let mut total : <4 x f64> = splat(0.0f64);
+  for j in 0..100 {
+    total = total + vs.get(j);
+  }
+  let s = vs.get(1) + vs.get(2);
+  aligned = aligned && eight_buffers_aligned<<4 x f64>>();
+  println!("vec {} {} {}", s[2], total[1], aligned);
+
+  let mut bodies = Vec<Body>::new();
+  let mut bodies_aligned = true;
+  for _ in 0..40 {
+    bodies.push(Body {
+      pos : splat(1.0f64), vel : splat(0.5f64), mass : 2.0
+    });
+    let p : *mut i8 = bodies.as_mut_ptr();
+    bodies_aligned = bodies_aligned && aligned_32(p);
+  }
+  let two : <4 x f64> = splat(2.0f64);
+  for k in 0..40 {
+    let b = &mut bodies[k];
+    b.pos = b.pos + b.vel * two;
+  }
+  bodies_aligned = bodies_aligned && eight_buffers_aligned<Body>();
+  let b7 = bodies.get(7);
+  println!("bodies {} {} {} {}", b7.pos[0], b7.pos[3], b7.mass, bodies_aligned);
+
+  let seven : <4 x f64> = splat(7.5f64);
+  let mut bx = Box<<4 x f64>>::new(seven);
+  let r = bx.get_mut();
+  *r = *r + seven;
+  let inside : <4 x f64> = *bx.get();
+  // Eight boxes at once, so that `malloc` cannot give each one an aligned address by chance.
+  let mut raws = Vec<*mut i8>::new();
+  let mut boxes_aligned = true;
+  for _ in 0..8 {
+    let one = Box<<4 x f64>>::new(seven);
+    let raw : *mut i8 = one.into_raw();
+    boxes_aligned = boxes_aligned && aligned_32(raw);
+    raws.push(raw);
+  }
+  for k in 0..8 {
+    unsafe { dealloc(raws.get(k), heap_align<<4 x f64>>()) };
+  }
+  println!("box {} {}", inside[3], boxes_aligned);
+  println!(
+    "heap_align {} {} {} {}", heap_align<u8>(), heap_align<i64>(), heap_align<<4 x f64>>(),
+    heap_align<Body>()
+  );
+  return 0;
+}

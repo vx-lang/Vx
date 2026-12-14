@@ -1,0 +1,46 @@
+//===- a_loop_that_never_ends_still_never_ends_when_optimized.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Once `j` is 0, the inner loop of `func` never ends, so the program must hang. An optimizer
+// that moves the exit test of the outer loop past the inner loop makes it print `func() = 0`
+// instead. `alarm` ends the program after 2 seconds, so a program that hangs stops with
+// signal 14 (SIGALRM).
+//
+// RUN: not vxc -O1 %s 2>&1 | FileCheck %s --implicit-check-not="func() ="
+// RUN: not vxc -O2 %s 2>&1 | FileCheck %s --implicit-check-not="func() ="
+// RUN: not vxc -O3 %s 2>&1 | FileCheck %s --implicit-check-not="func() ="
+// CHECK: killed by signal 14
+
+extern "C" {
+  fn alarm(seconds : u32) -> u32;
+}
+
+fn func() -> i8 {
+  let mut i : i8 = -5i8;
+  let mut j : i8 = -4i8;
+  loop {
+    let mut x : i8 = 1i8;
+    loop {
+      if j != 0i8 {
+        x = j;
+        break;
+      }
+      j = j * 3i8;
+    }
+    i = i + 1i8;
+    j = j + 1i8;
+    if i == 0i8 {
+      return x;
+    }
+  }
+}
+
+fn main() -> i32 {
+  unsafe { alarm(2u32); }
+  println!("func() = {}", func());
+  return 0;
+}

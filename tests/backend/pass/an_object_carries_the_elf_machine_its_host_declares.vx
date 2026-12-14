@@ -1,0 +1,23 @@
+//===- an_object_carries_the_elf_machine_its_host_declares.vx - Vx Compiler ---------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+
+// RUN: vxc %s --host tests/backend/pass/hosts/host_riscv64.vx --action emit-obj -o %t.rv.o
+// RUN: llvm-readobj -h %t.rv.o | FileCheck %s --check-prefix=RISCV64
+// RUN: vxc %s --host tests/backend/pass/hosts/host_x86_64.vx --action emit-obj -o %t.x86.o
+// RUN: llvm-readobj -h %t.x86.o | FileCheck %s --check-prefix=X86
+// RUN: vxc %s --host tests/backend/pass/hosts/host_aarch64.vx --action emit-obj -o %t.arm.o
+// RUN: llvm-readobj -h %t.arm.o | FileCheck %s --check-prefix=AARCH64
+// RISCV64: Machine: EM_RISCV
+// RISCV64: Flags [ (0x5)
+// X86: Machine: EM_X86_64
+// AARCH64: Machine: EM_AARCH64
+
+fn main() -> i32 {
+  print(6 * 7);
+  return 0;
+}

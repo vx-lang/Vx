@@ -1,0 +1,300 @@
+//===- std_bigint.vx - Vx Compiler ---------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `std::bigint` against numbers that Python computed: a carry into a new limb, the smallest
+// `i64`, products, decimal text, each step of long division, division of negative numbers, gcd,
+// comparison, `clone` and the sign. The last line checks `q * b + r == a` and other rules on
+// random numbers.
+//
+// EXPECT: pow64=18446744073709551616;
+// EXPECT: carry=18446744073709551616;
+// EXPECT: min=-9223372036854775808; negated=9223372036854775808;
+// EXPECT: minus_one=-1;
+// EXPECT: product=1219326311370217952237463801111263526900;
+// EXPECT: signed=-1219326311370217952237463801111263526900;
+// EXPECT: text=-123456789012345678901234567890; zeros=123; minus_zero=0;
+// EXPECT: bad_text=none none none none;
+// EXPECT: one_limb: q=142857142857142857142857142857 r=1;
+// EXPECT: add_back: q=2147483646 r=18446744071562067972;
+// EXPECT: lowered_once: q=1431655764 r=5726623062;
+// EXPECT: lowered_twice: q=3221225470 r=7516192776;
+// EXPECT: small_top: q=12341 r=4239392768;
+// EXPECT: three_limbs: q=99999999999999999993 r=12394;
+// EXPECT: all_ones: q=4294967295 r=18446744060824649730;
+// EXPECT: -7/2: q=-3 r=-1 euclid_q=-4 euclid_r=1;
+// EXPECT: 7/-2: q=-3 r=1 euclid_q=-3 euclid_r=1;
+// EXPECT: -7/-2: q=3 r=-1 euclid_q=4 euclid_r=1;
+// EXPECT: big_euclid: q=-142857142857142857142857142858 r=6;
+// EXPECT: gcd=8589934592 0 6;
+// EXPECT: compare=less less greater greater equal;
+// EXPECT: eq=true false; clone=-9223372036854775808; signum=-1 0 1;
+// EXPECT: to_i64=-9223372036854775808 none 42;
+// EXPECT: random: pairs=300 wrong=0;
+import core::cmp;
+import core::option;
+import core::panic;
+import std::bigint;
+import std::string;
+
+fn parse(s : *const i8) -> BigInt {
+  let mut n = BigInt::zero();
+  match unsafe { BigInt::from_c_str(s) } {
+    Option<BigInt>::Some(v) => {
+      n = v;
+    },
+    Option<BigInt>::None() => {
+      panic("the test could not read a number");
+    }
+  }
+  return n;
+}
+
+// Prints `label=n;`.
+fn show(label : *const i8, n : &BigInt) -> void {
+  print!(label);
+  print!("=");
+  print!(n.to_string().as_c_str());
+  print!(";");
+}
+
+fn show_division(label : *const i8, a : *const i8, b : *const i8) -> void {
+  let (q, r) = parse(a).div_rem(&parse(b));
+  print!(label);
+  print!(": q=");
+  print!(q.to_string().as_c_str());
+  print!(" r=");
+  print!(r.to_string().as_c_str());
+  print!(";\n");
+}
+
+fn show_signed_division(a : i64, b : i64) -> void {
+  let x = BigInt::from_i64(a);
+  let y = BigInt::from_i64(b);
+  let (q, r) = x.div_rem(&y);
+  print(a);
+  print!("/");
+  print(b);
+  print!(": q=");
+  print!(q.to_string().as_c_str());
+  print!(" r=");
+  print!(r.to_string().as_c_str());
+  print!(" euclid_q=");
+  print!(x.div_euclid(&y).to_string().as_c_str());
+  print!(" euclid_r=");
+  print!(x.rem_euclid(&y).to_string().as_c_str());
+  print!(";\n");
+}
+
+fn show_order(o : Ordering) -> void {
+  match o {
+    Ordering::Less => {
+      print!("less");
+    },
+    Ordering::Equal => {
+      print!("equal");
+    },
+    Ordering::Greater => {
+      print!("greater");
+    }
+  }
+}
+
+// Prints the text when it is not a number.
+fn show_bad_text(s : *const i8) -> void {
+  match unsafe { BigInt::from_c_str(s) } {
+    Option<BigInt>::Some(n) => {
+      print!(n.to_string().as_c_str());
+    },
+    Option<BigInt>::None() => {
+      print!("none");
+    }
+  }
+}
+
+fn show_i64(n : &BigInt) -> void {
+  match n.to_i64() {
+    Option<i64>::Some(v) => {
+      print(v);
+    },
+    Option<i64>::None() => {
+      print!("none");
+    }
+  }
+}
+
+// The next number of a linear congruential generator.
+fn next_random(state : &mut u64) -> u64 {
+  *state = *state * 6364136223846793005u64 + 1442695040888963407u64;
+  return *state;
+}
+
+// A number of one to four limbs with a random sign. Some limbs are all zeros or all ones,
+// because those are the edge cases of carries and of long division.
+fn random_bigint(state : &mut u64) -> BigInt {
+  let limbs = (next_random(state) >> 62u64) + 1u64;
+  let base = BigInt::from_u64(4294967296u64);
+  let mut n = BigInt::zero();
+  for _i in 0..(limbs as i32) {
+    let r = next_random(state);
+    let mut limb : u64 = r >> 32u64;
+    if (r >> 61u64) == 0u64 {
+      limb = 0u64;
+    }
+    if (r >> 61u64) == 1u64 {
+      limb = 4294967295u64;
+    }
+    n = n.mul(&base).add(&BigInt::from_u64(limb));
+  }
+  if (next_random(state) >> 63u64) == 1u64 {
+    n = n.negate();
+  }
+  return n;
+}
+
+// The number of rules that fail on `pairs` random pairs of numbers.
+fn check_random_pairs(pairs : i32) -> i32 {
+  let mut state : u64 = 12345u64;
+  let mut wrong = 0;
+  let mut done = 0;
+  while done < pairs {
+    let a = random_bigint(&mut state);
+    let b = random_bigint(&mut state);
+    if b.is_zero() {
+      continue;
+    }
+    done += 1;
+    let (q, r) = a.div_rem(&b);
+    if !q.mul(&b).add(&r).eq(&a) {
+      wrong += 1;
+    }
+    if r.abs().cmp(&b.abs()) != Ordering::Less {
+      wrong += 1;
+    }
+    if !r.is_zero() && r.is_negative() != a.is_negative() {
+      wrong += 1;
+    }
+    let (back, rest) = a.mul(&b).div_rem(&b);
+    if !back.eq(&a) || !rest.is_zero() {
+      wrong += 1;
+    }
+    if !a.add(&b).sub(&b).eq(&a) {
+      wrong += 1;
+    }
+    if !parse(a.to_string().as_c_str()).eq(&a) {
+      wrong += 1;
+    }
+  }
+  return wrong;
+}
+
+fn main() -> i32 {
+  let limb = BigInt::from_u64(4294967296u64);
+  show("pow64", &limb.mul(&limb));
+  print!("\n");
+  show("carry", &BigInt::from_u64(18446744073709551615u64).add(&BigInt::from_i64(1i64)));
+  print!("\n");
+  let min = BigInt::from_i64(-9223372036854775807i64 - 1i64);
+  show("min", &min);
+  print!(" ");
+  show("negated", &min.negate());
+  print!("\n");
+  show("minus_one", &BigInt::zero().sub(&BigInt::from_i64(1i64)));
+  print!("\n");
+
+  let x = parse("12345678901234567890");
+  let y = parse("98765432109876543210");
+  show("product", &x.mul(&y));
+  print!("\n");
+  show("signed", &x.negate().mul(&y));
+  print!("\n");
+  show("text", &parse("-123456789012345678901234567890"));
+  print!(" ");
+  show("zeros", &parse("000123"));
+  print!(" ");
+  show("minus_zero", &parse("-0"));
+  print!("\n");
+  print!("bad_text=");
+  show_bad_text("");
+  print!(" ");
+  show_bad_text("-");
+  print!(" ");
+  show_bad_text("12x");
+  print!(" ");
+  show_bad_text("abc");
+  print!(";\n");
+
+  show_division("one_limb", "1000000000000000000000000000000", "7");
+  show_division("add_back", "39614081238685424723062423554", "18446744073709551617");
+  show_division("lowered_once", "9223372032559808514", "6442450943");
+  show_division("lowered_twice", "27670116110564327426", "8589934595");
+  // The top limb of the divisor is 1. Without the shift that sets its top bit, the estimate of
+  // a digit is lowered more than twice.
+  show_division("small_top", "53021371269120", "4296015872");
+  show_division("three_limbs", "10000000000000000000000000000000000012345", "100000000000000000007");
+  show_division("all_ones", "79228162514264337593543950335", "18446744073709551619");
+  show_signed_division(-7i64, 2i64);
+  show_signed_division(7i64, -2i64);
+  show_signed_division(-7i64, -2i64);
+  let big = parse("-1000000000000000000000000000000");
+  let seven = BigInt::from_i64(7i64);
+  print!("big_euclid: q=");
+  print!(big.div_euclid(&seven).to_string().as_c_str());
+  print!(" r=");
+  print!(big.rem_euclid(&seven).to_string().as_c_str());
+  print!(";\n");
+
+  let pow64 = limb.mul(&limb);
+  let six_limbs = BigInt::from_i64(6i64).mul(&limb);
+  print!("gcd=");
+  print!(pow64.gcd(&six_limbs).to_string().as_c_str());
+  print!(" ");
+  print!(BigInt::zero().gcd(&BigInt::zero()).to_string().as_c_str());
+  print!(" ");
+  print!(BigInt::from_i64(-12i64).gcd(&BigInt::from_i64(18i64)).to_string().as_c_str());
+  print!(";\n");
+
+  print!("compare=");
+  show_order(BigInt::from_i64(-5i64).cmp(&BigInt::from_i64(3i64)));
+  print!(" ");
+  show_order(BigInt::from_i64(-6i64).cmp(&BigInt::from_i64(-5i64)));
+  print!(" ");
+  show_order(BigInt::from_i64(-5i64).cmp(&BigInt::from_i64(-6i64)));
+  print!(" ");
+  show_order(pow64.cmp(&BigInt::from_u64(18446744073709551615u64)));
+  print!(" ");
+  show_order(parse("-42").cmp(&BigInt::from_i64(-42i64)));
+  print!(";\n");
+
+  let five = BigInt::from_i64(5i64);
+  print!("eq=");
+  print(five.eq(&parse("5")));
+  print!(" ");
+  print(five.eq(&five.negate()));
+  print!("; ");
+  show("clone", &min.clone());
+  print!(" signum=");
+  print(min.signum());
+  print!(" ");
+  print(BigInt::zero().signum());
+  print!(" ");
+  print(five.signum());
+  print!(";\n");
+
+  print!("to_i64=");
+  show_i64(&min);
+  print!(" ");
+  show_i64(&min.negate());
+  print!(" ");
+  show_i64(&BigInt::from_i64(42i64));
+  print!(";\n");
+
+  let wrong = check_random_pairs(300);
+  print!("random: pairs=300 wrong=");
+  print(wrong);
+  print!(";\n");
+  return 0;
+}

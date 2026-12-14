@@ -1,0 +1,7 @@
+(set-info :status unsat)
+(set-option :rlimit 1000000)
+(set-logic QF_LIA)
+(declare-const |return| Int)
+(assert (= 0 1))
+(assert (not (= |return| 10)))
+(check-sat)

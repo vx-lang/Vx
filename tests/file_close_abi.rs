@@ -9,7 +9,19 @@ fn run_here<T>(call: impl FnOnce() -> T) -> T {
     call()
 }
 
-instantiate_file_ffi!(run_here);
+fn run_here_on<T>(file: &mut std::fs::File, call: impl FnOnce(&mut std::fs::File) -> T) -> T {
+    call(file)
+}
+unsafe fn read_here(
+    file: &mut std::fs::File,
+    _buffer: *mut u8,
+    _len: usize,
+    read: impl FnOnce(&mut std::fs::File) -> std::io::Result<usize>,
+) -> std::io::Result<usize> {
+    read(file)
+}
+
+instantiate_file_ffi!(run_here, run_here_on, read_here);
 
 #[test]
 fn file_close_has_no_return_value_on_both_sides_of_the_ffi() -> Result<(), String> {

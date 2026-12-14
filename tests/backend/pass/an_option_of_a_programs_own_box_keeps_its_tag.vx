@@ -1,0 +1,37 @@
+//===- an_option_of_a_programs_own_box_keeps_its_tag.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The `Box` of this program is not `std::box::Box`, and its pointer can be null. So an `Option`
+// of it keeps its tag: 16 bytes. `Some` of a `Box` that holds a null pointer is still `Some`.
+//
+// RUN: vxc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}sizes 16 8{{$}}
+// CHECK-NEXT: {{^}}some{{$}}
+
+import core::option;
+import core::ptr;
+
+struct Box<T> {
+  ptr : *mut T,
+}
+
+fn main() -> i32 {
+  println!("sizes {} {}", sizeof<Option<Box<i64>>>(), sizeof<Option<&i64>>());
+  let b = Box<i64> {
+    ptr : null_mut<i64>()
+  };
+  match Option<Box<i64>>::Some(b) {
+    Option<Box<i64>>::Some(_) => {
+      println!("some");
+    },
+    Option<Box<i64>>::None() => {
+      println!("none");
+    }
+  }
+  return 0;
+}

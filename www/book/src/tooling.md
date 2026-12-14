@@ -7,7 +7,8 @@
 | Flag | What it does |
 | --- | --- |
 | `--run` | Compile and execute immediately. A program that returns a value other than 0 makes `vxc` exit with status 1 |
-| `-c` | Compile to an object file |
+| `-c` | Compile to an object file. [Linking an object file into an executable](linking.md) shows how to link it |
+| `--action emit-exe` | Write the program to a file. It is the program that `--run` runs. Without `-o`, `hello.vx` gives `hello` |
 | `--emit-mlir` | Emit the MLIR representation |
 | `--emit-llvm` | Emit LLVM IR |
 | `--print-ast` | Parse and typecheck, then print the AST |
@@ -20,6 +21,7 @@
 
 ```bash
 vxc --run program.vx
+vxc --action emit-exe program.vx -o program
 vxc -c program.vx -o program.o
 vxc --emit-mlir program.vx
 ```
@@ -35,6 +37,23 @@ Optimization is `-O0` through `-O3`, defaulting to `-O0`.
 
 For each `-f` feature, the last flag on the command line wins.
 
+## Profile-guided optimization
+
+A profile tells the optimizer which code runs often. With the counts, LLVM inlines the hot calls
+and puts the code that never ran out of the way. The program does not need any marks in its
+source.
+
+1. Build the program with counters: `vxc --profile-generate -O2 --action emit-exe program.vx -o program`.
+1. Run it on typical input. It writes its counts to `default_<n>.profraw` when it ends.
+   `LLVM_PROFILE_FILE` gives another name.
+1. Merge the counts into one profile: `llvm-profdata merge -o program.profdata default_*.profraw`.
+1. Build the program with the profile: `vxc --profile-use=program.profdata -O2 --action emit-exe program.vx -o program`.
+
+Both builds need the same `vxc` and the same flags. When the code changed after you made the
+profile, `vxc` names the functions that changed, and they get no counts. With `-c`, `--profile-generate`
+prints what the link of the object needs: link with `clang -fprofile-generate`, or add LLVM's
+profile runtime to the link.
+
 ## Hardware and machine models
 
 | Flag | What it does |
@@ -42,7 +61,7 @@ For each `-f` feature, the last flag on the command line wins.
 | `--machine <FILE>` | Compile against a declared machine — see [machine files](machine-files.md) |
 | `--host <FILE\|default>` | Declare the host the program runs on |
 | `--diagnostics-json [PATH]` | Write the admission verdict as one structured JSON record |
-| `--verify-seams` | Discharge asynchronous-visibility obligations with z3 |
+| `--verify-seams` | Discharge asynchronous-visibility obligations with the SMT solver |
 
 `--diagnostics-json` is the one to reach for in a build script or a CI job. The schema is versioned,
 and a capacity rejection carries the space, the requirement, the availability and the margin as
@@ -59,7 +78,8 @@ other import in two places, in this order:
 1. The standard library. An installed toolchain keeps it in `stdlib/` beside `bin/`, and a
    development build uses the `stdlib/` of the source tree it was built from. `--std-path DIR`
    replaces it. Give the flag once for each directory.
-1. The directory of the file you compile, so `import helper;` reads the `helper.vx` beside it.
+1. The directory of the file you compile, so `import helper;` reads the `helper.vx` beside it. An
+   import that starts with `std` does not look here.
 
 `vxc` never searches the current directory, so a command gives the same result wherever you run it.
 
@@ -77,7 +97,8 @@ vxc --package textkit=../textkit main.vx
 `--no-trusted-code textkit` makes each use of `unsafe`, `mlir!`, `extern`, `extern impl` and
 `unsafe impl` in `textkit` an error (E5003), so the package cannot add code that the compiler does
 not check. A `requires` of an `extern fn` is an error too, because a call from C does not
-prove it.
+prove it. So is a `.vxlib` file in `textkit`, because vxc cannot check the compiled code in it.
+The flag checks each file in the directory of the package, whatever import path reads the file.
 
 ## Separate compilation
 
@@ -91,6 +112,9 @@ compile.
 vxc --emit-interface lib.vx -o lib.vxlib
 vxc --link-interface lib.vxlib main.vx
 ```
+
+An import also reads a `.vxlib` that sits where the `.vx` file would be, in place of the source.
+`vxc --audit` cannot read the code in a `.vxlib`, so it prints a line that names each one.
 
 The `.vxlib` format carries a version tag, and a compiler rejects artifacts written by a different
 one. Regenerate them when you upgrade the toolchain rather than keeping them in a cache.
@@ -136,7 +160,8 @@ operating system. `std::<name>` holds the rest. Every type and function is liste
 | --- | --- |
 | **core** | `option`, `result`, `iter`, `ops`, `cmp`, `clone`, `convert`, `default`, `hash`, `marker`, `mem`, `fmt`, `num`, `cell`, `ptr`, `tuple`, `time` |
 | **Collections** | `std::vec`, `std::string`, `std::box`, `std::alloc` |
-| **Numerics** | `std::tensor`, `std::simd`, `std::rand`, `std::nn` |
+| **Numerics** | `std::tensor`, `std::simd`, `std::rand`, `std::nn`, `std::bigint` |
+| **Algorithms** | `std::algo::sat`, `std::algo::smt` |
 | **Tasks** | `std::sync::channel`, `std::sync::mutex`, `std::sync::arc`, `std::sync::jobs`, `std::sync::semaphore`, `std::sync::wait`, `std::collective` |
 | **System** | `std::io`, `std::fs`, `std::net`, `std::mmap`, `std::time`, `std::libc` |
 | **Testing** | `std::googletest` |
@@ -193,6 +218,10 @@ status 1, so a build script or a CI job sees the failure.
 | `VX_DISPATCH_LIB` | The accelerator dispatch backend to load |
 | `ENZYME_LIB` | The Enzyme plugin, for autodiff |
 | `VX_ALLOW_UNVERIFIED` | Downgrade an undischarged seam obligation to a warning |
+| `VX_SOLVER` | The solver of the queries of seams, contracts, loop invariants, `Verified<T>` asserts and `raw::` bounds. By default, and with `vx`, it is the solver written in Vx (`std::algo::smt`), and vxc checks each of its answers. A release has its library in `lib/`. In a source checkout, build it with `scripts/build_solver_library.sh target/<profile>/vxc`. `z3` chooses z3. `both` sends each query to both solvers, uses the answer of z3, and warns when the two disagree |
+| `VX_SOLVER_CACHE` | A folder for the answers of the solver written in Vx, one file for each query. vxc checks each answer from the folder again before it uses it |
+| `VX_SOLVER_LIB` | The library of the solver written in Vx, when it is not beside `vxc` or in `lib/` |
+| `VX_SOLVER_QUERIES` | A folder. vxc writes each integer query of its prover there, with the answer of the solver. `tests/solver/queries/README.md` says more |
 | `VX_TASK_RUNTIME` | `shared` runs many tasks on a few OS threads. `threads`, the default, gives each task an OS thread of its own. Any other value stops the program. See [How tasks run](tasks.md#how-tasks-run) |
 | `VX_TASK_WORKERS` | With `VX_TASK_RUNTIME=shared`, the number of threads at the start. The default is one thread for each CPU |
 | `VX_TASK_MAX_WORKERS` | With `VX_TASK_RUNTIME=shared`, the largest number of threads. The default is 256, or `VX_TASK_WORKERS` when that is larger |

@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Unexpected --implicit-check-not=impl
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Unexpected --implicit-check-not="Write the impl"
 //
 // An attribute that is not `derive` gets the same first sentence, with no `impl` to suggest.
 

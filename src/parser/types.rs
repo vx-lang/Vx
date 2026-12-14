@@ -380,7 +380,13 @@ impl<'a> Parser<'a> {
                 )));
             }
             Ok(Type::Simd(el_ty, n))
-        } else if self.match_token(&TokenType::Fn) {
+        } else if self.check(&TokenType::Fn)
+            || (self.check(&TokenType::Unsafe) && matches!(self.peek_n(1).kind, TokenType::Fn))
+        {
+            // `unsafe fn(..) -> R`: a call through it needs an unsafe block, as a call of an
+            // `unsafe fn` or a C function does.
+            let unsafe_fn = self.match_token(&TokenType::Unsafe);
+            self.consume(&TokenType::Fn, "Expected 'fn'")?;
             self.consume(&TokenType::LeftParen, "Expected '(' after 'fn'")?;
             let mut params = Vec::new();
             while !self.check(&TokenType::RightParen) && !self.check(&TokenType::Eof) {
@@ -395,7 +401,7 @@ impl<'a> Parser<'a> {
             )?;
             self.consume(&TokenType::Arrow, "Expected '->' after function parameters")?;
             let ret = self.parse_type()?;
-            Ok(Type::Function(params, Box::new(ret), false))
+            Ok(Type::Function(params, Box::new(ret), unsafe_fn))
         } else if self.match_token(&TokenType::OrOr) {
             self.consume(&TokenType::Arrow, "Expected '->' after closure parameters")?;
             let ret = self.parse_type()?;
@@ -443,7 +449,23 @@ impl<'a> Parser<'a> {
     /// a greater-than. That leaves arithmetic and the bitwise operators, which is what an
     /// argument in this position is for.
     fn parse_const_arg_expr(&mut self) -> ParseResult<'a, Expr> {
-        self.parse_binary_expr(CONST_ARG_PRECEDENCE)
+        let saved = self.closing_angles_end_const_arg;
+        let saved_depth = self.const_arg_bracket_depth;
+        self.closing_angles_end_const_arg = true;
+        self.const_arg_bracket_depth = self.bracket_depth_here();
+        let expr = self.parse_binary_expr(CONST_ARG_PRECEDENCE);
+        self.closing_angles_end_const_arg = saved;
+        self.const_arg_bracket_depth = saved_depth;
+        let expr = expr?;
+        // `Grid<8 >> 1>`: outside brackets, two adjacent `>` end the generic arguments, so the
+        // `1` is left over and the error pointed at the `{` after it. Say what to write instead.
+        if self.adjacent_right_angles() && self.shift_operand_follows_two_right_angles() {
+            return Err(self.error(&format!(
+                "{}, as in `Grid<(8 >> 1)>`",
+                crate::parser::SHIFT_IN_CONST_ARG
+            )));
+        }
+        Ok(expr)
     }
 
     pub(crate) fn parse_generic_type_args(&mut self) -> ParseResult<'a, Vec<Type>> {
@@ -457,7 +479,7 @@ impl<'a> Parser<'a> {
 
             if is_expr {
                 let expr = self.parse_const_arg_expr()?;
-                type_args.push(Type::Const(Box::new(expr)));
+                type_args.push(Type::Const(crate::syntax::ConstArg::new(expr)));
             } else {
                 // A name parses as a type, so `N - 1` reads as the type `N` and leaves the
                 // rest behind. What tells them apart is what follows: a type argument ends
@@ -472,7 +494,9 @@ impl<'a> Parser<'a> {
                     None => {
                         self.pos = saved_pos;
                         match self.parse_const_arg_expr() {
-                            Ok(expr) => type_args.push(Type::Const(Box::new(expr))),
+                            Ok(expr) => {
+                                type_args.push(Type::Const(crate::syntax::ConstArg::new(expr)))
+                            }
                             Err(_) => {
                                 return Err(self.error(
                                     "Expected type or constant expression in generic arguments",

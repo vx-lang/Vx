@@ -83,8 +83,8 @@ fn main() -> i32 {
   return 0;
 }
 
-// CHECK-DAG: Error[E4003] at {{.*}}struct_holding_a_borrow_passed_next_to_a_conflicting_one.vx:52:10: Cannot borrow 'x' as mutable and as immutable in one call.
-// CHECK-DAG: Error[E4003] at {{.*}}struct_holding_a_borrow_passed_next_to_a_conflicting_one.vx:60:10: Cannot borrow 'x' as mutable and as immutable in one call.
-// CHECK-DAG: Error[E4003] at {{.*}}struct_holding_a_borrow_passed_next_to_a_conflicting_one.vx:68:10: Cannot borrow 'x' as mutable and as immutable in one call.
-// CHECK-DAG: Error[E4003] at {{.*}}struct_holding_a_borrow_passed_next_to_a_conflicting_one.vx:79:12: Cannot borrow 'x' as mutable and as immutable in one call.
+// CHECK-DAG: Error[E4003] at {{.*}}struct_holding_a_borrow_passed_next_to_a_conflicting_one.vx:52:26: Cannot borrow 'x' as mutable because it is also borrowed as immutable.
+// CHECK-DAG: Error[E4003] at {{.*}}struct_holding_a_borrow_passed_next_to_a_conflicting_one.vx:60:29: Cannot borrow 'x' as mutable because it is also borrowed as immutable.
+// CHECK-DAG: Error[E4004] at {{.*}}struct_holding_a_borrow_passed_next_to_a_conflicting_one.vx:68:44: Cannot borrow 'x' because it is already borrowed as mutable.
+// CHECK-DAG: Error[E4003] at {{.*}}struct_holding_a_borrow_passed_next_to_a_conflicting_one.vx:79:28: Cannot borrow 'x' as mutable because it is also borrowed as immutable.
 // CHECK: 4 error(s) emitted

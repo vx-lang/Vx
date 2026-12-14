@@ -54,7 +54,9 @@ function_decl ::= "fn" identifier generic_params? "(" param_list? ")" ( "on" top
 // spelled `Transfer<A, B>` until Vx#353; the old name now names an edge lowering instead
 // (see `transfer_impl_decl`), so the two questions no longer share a word.
 where_clause ::= "where" reachable_constraint ( "," reachable_constraint )*
-reachable_constraint ::= "Reachable" "<" identifier "," identifier ">"
+reachable_constraint ::= "Reachable" "<" reachable_operand "," reachable_operand ">"
+// An identifier must name a topology parameter of the function (`<D : Topology>`).
+reachable_operand ::= identifier | topology
 
 generic_params ::= "<" ( generic_param ","? )* ">"
 generic_param ::= "const" identifier ":" type | identifier ( ":" bound ( "+" bound )* )?
@@ -239,8 +241,8 @@ placement ::= memory_space | topology
 // then resolved; a name that resolves to nothing is E3029 rather than being silently accepted.
 
 element_type ::=
-    | "i4" | "i8" | "i16" | "i32" | "i64" | "i128"
-    | "u4" | "u8" | "u16" | "u32" | "u64" | "u128"
+    | "i4" | "i8" | "i16" | "i32" | "i64" | "i128" | "i256"
+    | "u4" | "u8" | "u16" | "u32" | "u64" | "u128" | "u256"
     | "f16" | "bf16" | "f32" | "f64"
     | "bool"
 
@@ -285,6 +287,7 @@ Internally, the compiler uses a deterministic mangling scheme based on the `$` c
 - Tensors: `Tensor$<element_type>$<rank>` (e.g., `Tensor$f32$2`).
 - Vectors: `Simd$<element_type>$<width>` (e.g., `Simd$f32$4`).
 - Methods: `<struct_name>$<method_name>` (e.g., `Point$distance`).
+- Generic instances: `<name>$<arg1>$<arg2>…`, with the type arguments in the order that the parameters are declared. `fn pair<B, A>` called with an `f32` and an `i32` is `pair$f32$i32`.
 - Shadowed Variables: Appended with `_mangled<index>` starting from `_mangled1` when a local variable shadows an earlier variable in the same scope or parent scope (e.g., `x_mangled1`).
 
 *Note: The user-facing syntax uses `< >` for generics and `::` for paths. The `$` symbol is strictly reserved for backend lowering and internal compiler representation.*

@@ -637,7 +637,7 @@ fn generated_struct_layout_records_nested_values_and_pointer_targets() {
                         size: 1,
                         ty: FieldTy::Scalar(ElementType::I8)
                     },
-                    mlir_type: "i8".into(),
+                    mlir_type: crate::mlir_ty::MlirTy::Scalar(crate::mlir_ty::ScalarTy::Int(8)),
                     aggregate_id: None,
                     pointer_target_id: None,
                 },
@@ -648,7 +648,9 @@ fn generated_struct_layout_records_nested_values_and_pointer_targets() {
                         size: 8,
                         ty: FieldTy::Nominal(inner)
                     },
-                    mlir_type: "!llvm.struct<(i64)>".into(),
+                    mlir_type: crate::mlir_ty::MlirTy::Struct(vec![
+                        crate::mlir_ty::MlirTy::Scalar(crate::mlir_ty::ScalarTy::Int(64))
+                    ]),
                     aggregate_id: Some(inner),
                     pointer_target_id: None,
                 },
@@ -659,12 +661,13 @@ fn generated_struct_layout_records_nested_values_and_pointer_targets() {
                         size: 8,
                         ty: FieldTy::Opaque
                     },
-                    mlir_type: "!llvm.ptr".into(),
+                    mlir_type: crate::mlir_ty::MlirTy::Ptr,
                     aggregate_id: None,
                     pointer_target_id: Some(inner),
                 },
             ],
             variant_payloads: vec![],
+            null_variant: None,
         },
         "the worker must retain the struct's complete generated layout"
     );
@@ -982,7 +985,7 @@ fn generic_struct_borrowed_tensor_storage_matches_the_registry(#[case] precomput
     );
     assert_eq!(
         record.fields[1].mlir_type,
-        crate::codegen::flat::memref_descriptor_ty(1),
+        crate::mlir_ty::MlirTy::Descriptor(1),
         "borrowed tensor storage uses the descriptor LLVM type"
     );
     if let Some(expected) = registry.layouts.get(&gid) {
@@ -1222,7 +1225,8 @@ fn payload_free_enum_fields_retain_scalar_metadata() {
         "a payload-free enum tag must not become an aggregate value"
     );
     assert_eq!(
-        field.mlir_type, "i32",
+        field.mlir_type,
+        crate::mlir_ty::MlirTy::Scalar(crate::mlir_ty::ScalarTy::Int(32)),
         "a payload-free enum retains integer storage"
     );
 }
@@ -1367,19 +1371,21 @@ fn aggregate_identity_ignores_named_expression_source_locations() {
                 vec![Dim::Static(name(text, column))],
                 None,
             ),
-            Type::Const(Box::new(Expr::BinaryOp(crate::syntax::BinaryOpExpr::new(
-                Box::new(name(text, column)),
-                BinaryOp::Mul,
-                Box::new(Expr::Number(NumberExpr::new(
-                    "4".into(),
-                    None,
-                    Span::default(),
-                ))),
-                Span {
-                    column,
-                    ..Span::default()
-                },
-            )))),
+            Type::Const(crate::syntax::ConstArg::new(Expr::BinaryOp(
+                crate::syntax::BinaryOpExpr::new(
+                    Box::new(name(text, column)),
+                    BinaryOp::Mul,
+                    Box::new(Expr::Number(NumberExpr::new(
+                        "4".into(),
+                        None,
+                        Span::default(),
+                    ))),
+                    Span {
+                        column,
+                        ..Span::default()
+                    },
+                ),
+            ))),
             Type::Pointer(
                 Box::new(Type::Scalar(ElementType::I32)),
                 Some(Placement::on(Topology::GPU(Box::new(name(text, column))))),
@@ -1432,7 +1438,7 @@ fn aggregate_identity_ignores_named_expression_source_locations() {
 
 #[test]
 fn aggregate_identity_declines_unsupported_constant_expressions() {
-    let argument = Type::Const(Box::new(Expr::FunctionCall(
+    let argument = Type::Const(crate::syntax::ConstArg::new(Expr::FunctionCall(
         crate::syntax::FunctionCallExpr::new(
             "calculate".into(),
             None,
@@ -1518,7 +1524,7 @@ fn aggregate_identity_preserves_tensor_placement() {
 #[test]
 fn aggregate_identity_uses_constant_values() {
     let constant = |text: &str| {
-        Type::Const(Box::new(Expr::Number(NumberExpr::new(
+        Type::Const(crate::syntax::ConstArg::new(Expr::Number(NumberExpr::new(
             text.into(),
             None,
             crate::syntax::Span::default(),
@@ -1620,7 +1626,7 @@ fn enum_layouts_ignore_constant_argument_source_locations() {
         Type::Pointer(
             Box::new(Type::GenericInstance(
                 Box::new(Type::Struct("Grid".into(), None)),
-                vec![Type::Const(Box::new(Expr::Number(
+                vec![Type::Const(crate::syntax::ConstArg::new(Expr::Number(
                     crate::syntax::NumberExpr::new(
                         value.into(),
                         annotation,
@@ -1785,7 +1791,7 @@ fn generated_enum_layout_keeps_variant_types_separate_from_storage() {
                         size: 4,
                         ty: FieldTy::Scalar(ElementType::I32)
                     },
-                    mlir_type: "i32".into(),
+                    mlir_type: crate::mlir_ty::MlirTy::Scalar(crate::mlir_ty::ScalarTy::Int(32)),
                     aggregate_id: None,
                     pointer_target_id: None,
                 },
@@ -1796,7 +1802,7 @@ fn generated_enum_layout_keeps_variant_types_separate_from_storage() {
                         size: 8,
                         ty: FieldTy::Opaque
                     },
-                    mlir_type: "i64".into(),
+                    mlir_type: crate::mlir_ty::MlirTy::Scalar(crate::mlir_ty::ScalarTy::Int(64)),
                     aggregate_id: None,
                     pointer_target_id: None,
                 },
@@ -1806,6 +1812,7 @@ fn generated_enum_layout_keeps_variant_types_separate_from_storage() {
                 vec![payload(ElementType::U64)],
                 vec![]
             ],
+            null_variant: None,
         },
         "a shared i64 slot must retain the actual i8 and u64 variant types"
     );
@@ -1846,6 +1853,37 @@ fn generated_enum_layout_keeps_each_variants_pointer_target() {
         layout.variant_payloads,
         vec![vec![payload("Left", left)], vec![payload("Right", right)]],
         "variants sharing a pointer slot must retain distinct pointer targets"
+    );
+}
+
+#[test]
+fn an_enum_of_a_reference_or_nothing_has_no_tag() {
+    // A reference is never null, so `None` of `Maybe<&i32>` is a null pointer, with no tag. A
+    // raw pointer can be null. This module's `Box` is not the standard one, so it can be null too.
+    let (did, worker) = lower_with_registry(
+        "struct Box<T> { ptr: *mut T }\n\
+         enum Maybe<T> { None, Some(T) }\n\
+         fn inspect(a: Maybe<&i32>, b: Maybe<*const i32>, c: Maybe<Box<i32>>) -> void {}",
+        "inspect",
+    );
+    assert!(did, "the function with three Maybe parameters must lower");
+    let mut layouts: Vec<String> = worker
+        .local_agg_layouts
+        .iter()
+        .filter(|l| l.name == "Maybe")
+        .map(|l| {
+            let payload = match &l.variant_payloads[1][0].ty {
+                Type::Borrow { .. } => "reference",
+                Type::Pointer(..) => "raw pointer",
+                _ => "box",
+            };
+            format!("{payload} {} {:?}", l.size_bytes, l.null_variant)
+        })
+        .collect();
+    layouts.sort();
+    assert_eq!(
+        layouts,
+        ["box 16 None", "raw pointer 16 None", "reference 8 Some(0)"]
     );
 }
 
@@ -2809,7 +2847,11 @@ fn escaping_borrow_materializes_a_flagged_slot() {
         .iter()
         .find(|i| i.opcode == Opcode::Alloca)
         .expect("the escaping base gets a materialized slot");
-    assert_eq!(alloca.imm, 1, "an addressable `llvm.alloca`, not a memref");
+    assert_eq!(
+        alloca.imm,
+        crate::bytecode::IMM_ADDRESS_TAKEN,
+        "an addressable `llvm.alloca`, not a memref"
+    );
 }
 
 #[test]
@@ -2827,7 +2869,7 @@ fn borrow_inside_a_struct_literal_materializes_its_base() {
     let addressable = w
         .local_hir_stream
         .iter()
-        .any(|i| i.opcode == Opcode::Alloca && i.imm == 1);
+        .any(|i| i.opcode == Opcode::Alloca && i.imm == crate::bytecode::IMM_ADDRESS_TAKEN);
     assert!(
         addressable,
         "`&x` inside the struct literal materializes `x` as an addressable slot"
@@ -3006,7 +3048,11 @@ fn void_call_lowers_and_mutates_through_a_reference() {
         .iter()
         .find(|i| i.opcode == Opcode::Alloca)
         .expect("the address-taken `x` gets a slot");
-    assert_eq!(alloca.imm, 1, "x is an address-taken llvm.alloca slot");
+    assert_eq!(
+        alloca.imm,
+        crate::bytecode::IMM_ADDRESS_TAKEN,
+        "x is an address-taken llvm.alloca slot"
+    );
 }
 
 #[test]
@@ -4116,10 +4162,22 @@ fn reads_of_the_own_row_and_of_unwritten_tensors_still_stride() {
     );
 }
 
+/// A body lowered straight from the parser has not been through the checker, so its `spawn`
+/// carries `SpawnSplit::NotRecorded`, and the code generator asserts that a lowered body has a
+/// recorded decision. These tests are about the lowering, not the decision, so they say so.
+fn mark_splits_recorded(f: &mut crate::syntax::Function) {
+    crate::syntax::visit_exprs_mut(&mut f.body, &mut |e| {
+        if let crate::syntax::Expr::SpawnOn(sp) = e {
+            sp.split = crate::syntax::SpawnSplit::NotOffered;
+        }
+    });
+}
+
 #[test]
 fn spawn_wraps_body_in_region_markers() {
-    let f =
+    let mut f =
         parse_fn("fn k(a: i32) -> i32 { spawn on (Topology::GPU) { let x = a + 1; } return a; }");
+    mark_splits_recorded(&mut f);
     let mut w = worker();
     lower_function_to_hir(&f, &mut w).expect("lowers");
     assert_eq!(count(&w, Opcode::Spawn), 1);
@@ -4147,7 +4205,8 @@ fn value_producing_spawn_yields_through_its_end() {
     // A spawn that yields a value (no trailing `;`): the region's tail is lowered inside
     // it, the `SpawnEnd` carries the value as `operand1` and is typed with it, and that
     // instruction's register is what the function returns.
-    let f = parse_fn("fn k(a: i32) -> i32 { spawn on (Topology::GPU) { a + 1 } }");
+    let mut f = parse_fn("fn k(a: i32) -> i32 { spawn on (Topology::GPU) { a + 1 } }");
+    mark_splits_recorded(&mut f);
     let mut w = worker();
     lower_function_to_hir(&f, &mut w).expect("a value-producing spawn lowers");
     let end = w
@@ -4347,9 +4406,10 @@ fn enum_payload_loads_keep_indices_out_of_register_operands() {
         .filter(|ins| ins.opcode == Opcode::FieldLoad)
         .map(|ins| (ins.operand2.0, ins.imm))
         .collect();
+    // Two loads: the last arm, `Value::Empty`, is the only variant left, so it tests no tag.
     assert_eq!(
         tags,
-        vec![(0, encode_field_index(0)); 3],
+        vec![(0, encode_field_index(0)); 2],
         "enum tags use an explicit field index without a second register"
     );
     verify_hir_stream(&worker);
@@ -4498,4 +4558,51 @@ fn missing_enum_fields_keep_the_named_decline(#[case] field_count: usize, #[case
         ),
         "a missing enum storage field must keep its named decline"
     );
+}
+
+#[rstest::rstest]
+#[case("scalar", "vector")]
+#[case("vector", "unknown")]
+#[case("unknown", "vector")]
+fn a_vector_on_either_side_of_a_product_gives_its_type(#[case] lhs: &str, #[case] rhs: &str) {
+    let registry = registry_of("");
+    let mut lowerer = Lowerer::new(&registry);
+    let vector = LoweredTy::Vector {
+        elem: ElementType::U32,
+        lanes: 4,
+    };
+    lowerer.scope.insert(
+        "vector".into(),
+        Binding::Reg(Val {
+            reg: Register(0),
+            ty: vector.clone(),
+        }),
+    );
+    lowerer.scope.insert(
+        "scalar".into(),
+        Binding::Reg(Val {
+            reg: Register(1),
+            ty: LoweredTy::Scalar(ElementType::U32),
+        }),
+    );
+    let id = |name: &str| {
+        Box::new(Expr::Identifier(crate::syntax::IdentifierExpr::new(
+            name.into(),
+            crate::syntax::Span::default(),
+        )))
+    };
+    let mut product = crate::syntax::BinaryOpExpr::new(
+        id(lhs),
+        BinaryOp::Mul,
+        id(rhs),
+        crate::syntax::Span::default(),
+    );
+    product.operand_ty = Some(ElementType::U32);
+    assert!(matches!(
+        lowerer.infer_expr_ty(&Expr::BinaryOp(product)),
+        Some(LoweredTy::Vector {
+            elem: ElementType::U32,
+            lanes: 4,
+        })
+    ));
 }

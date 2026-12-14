@@ -90,9 +90,12 @@ fn write_program(tmp: &Path) -> PathBuf {
 
 fn run(prog: &Path, path: &str, allow_unverified: bool) -> (bool, String) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_vxc"));
+    // These tests are about z3. The solver written in Vx is the default, and it needs no z3, so
+    // the tests choose z3.
     cmd.arg(prog)
         .args(["--action", "emit-mlir"])
-        .env("PATH", path);
+        .env("PATH", path)
+        .env("VX_SOLVER", "z3");
     if allow_unverified {
         cmd.env("VX_ALLOW_UNVERIFIED", "1");
     } else {

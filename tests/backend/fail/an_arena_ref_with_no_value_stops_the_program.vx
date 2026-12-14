@@ -1,0 +1,25 @@
+//===- an_arena_ref_with_no_value_stops_the_program.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// After `clear`, the arena has no value at an old `ArenaRef`, so `get` stops the program and
+// prints the index and how many values the arena holds.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+// CHECK: Arena: no value at index 1: the arena holds 0 values
+// CHECK-NOT: unreachable
+
+import std::arena;
+
+fn main() -> i32 {
+  let mut a = Arena<i64>::new();
+  let _first = a.alloc(5);
+  let second = a.alloc(6);
+  a.clear();
+  println!("{}", *a.get(second));
+  println!("unreachable");
+  return 0;
+}

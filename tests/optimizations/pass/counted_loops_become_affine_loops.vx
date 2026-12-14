@@ -52,6 +52,7 @@ fn triangle(n: i32) -> i32 {
 // IF-LABEL: func.func @with_if
 // IF: affine.for
 // IF-NEXT: arith.index_cast
+// IF-NEXT: arith.trunci
 // IF-NEXT: scf.execute_region {
 fn with_if(n: i32) -> i32 {
   let mut s = 0;

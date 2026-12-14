@@ -1,0 +1,119 @@
+//===- a_call_in_an_array_range_print_transfer_or_unsafe_value_is_checked_for_escapes.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+//
+// `set(&mut r, &y)` stores `&y` into `r`, and `r` outlives `y`. Each function puts the call in
+// another place: an array, a bound of a `for` range, a `println!` or `print!`, the value of an
+// `unsafe` block, and a `transfer`. The call is refused in each place.
+
+Memory CPU_DRAM {}
+Memory Staging {
+  within: Memory::CPU_DRAM
+}
+
+fn set(slot : &mut &i32, v : &i32) -> i32 {
+  *slot = v;
+  return 0;
+}
+
+fn set_and_make(slot : &mut &i32, v : &i32) -> Tensor<i32, [1]> {
+  *slot = v;
+  return [0];
+}
+
+fn element_of_an_array() -> i32 {
+  let x = 5;
+  let mut r = &x;
+  let mut n = 0;
+  if true {
+    let y = 7;
+    // CHECK-NOT: Error
+    // CHECK: Error[E4005] at {{.*}}a_call_in_an_array_range_print_transfer_or_unsafe_value_is_checked_for_escapes.vx:[[# @LINE + 1]]:14: `r` is given a value that points at a variable of an inner block, and `r` outlives that block.
+    let a = [set(&mut r, &y), 1];
+    n = a[1];
+  }
+  return *r + n;
+}
+
+fn start_of_a_for_range() -> i32 {
+  let x = 5;
+  let mut r = &x;
+  let mut n = 0;
+  if true {
+    let y = 7;
+    // CHECK-NEXT: Error[E4005] at {{.*}}a_call_in_an_array_range_print_transfer_or_unsafe_value_is_checked_for_escapes.vx:[[# @LINE + 1]]:15: `r` is given a value that points at a variable of an inner block, and `r` outlives that block.
+    for _i in set(&mut r, &y)..2 {
+      n = n + 1;
+    }
+  }
+  return *r + n;
+}
+
+fn end_of_a_for_range() -> i32 {
+  let x = 5;
+  let mut r = &x;
+  let mut n = 0;
+  if true {
+    let y = 7;
+    // CHECK-NEXT: Error[E4005] at {{.*}}a_call_in_an_array_range_print_transfer_or_unsafe_value_is_checked_for_escapes.vx:[[# @LINE + 1]]:18: `r` is given a value that points at a variable of an inner block, and `r` outlives that block.
+    for _i in 0..set(&mut r, &y) {
+      n = n + 1;
+    }
+  }
+  return *r + n;
+}
+
+fn argument_of_println() -> i32 {
+  let x = 5;
+  let mut r = &x;
+  if true {
+    let y = 7;
+    // CHECK-NEXT: Error[E4005] at {{.*}}a_call_in_an_array_range_print_transfer_or_unsafe_value_is_checked_for_escapes.vx:[[# @LINE + 1]]:20: `r` is given a value that points at a variable of an inner block, and `r` outlives that block.
+    println!("{}", set(&mut r, &y));
+  }
+  return *r;
+}
+
+fn argument_of_print() -> i32 {
+  let x = 5;
+  let mut r = &x;
+  if true {
+    let y = 7;
+    // CHECK-NEXT: Error[E4005] at {{.*}}a_call_in_an_array_range_print_transfer_or_unsafe_value_is_checked_for_escapes.vx:[[# @LINE + 1]]:18: `r` is given a value that points at a variable of an inner block, and `r` outlives that block.
+    print!("{}", set(&mut r, &y));
+  }
+  return *r;
+}
+
+fn value_of_an_unsafe_block() -> i32 {
+  let x = 5;
+  let mut r = &x;
+  let mut n = 0;
+  if true {
+    let y = 7;
+    // CHECK-NEXT: Error[E4005] at {{.*}}a_call_in_an_array_range_print_transfer_or_unsafe_value_is_checked_for_escapes.vx:[[# @LINE + 1]]:18: `r` is given a value that points at a variable of an inner block, and `r` outlives that block.
+    n = unsafe { set(&mut r, &y) };
+  }
+  return *r + n;
+}
+
+fn argument_of_transfer() -> i32 {
+  let x = 5;
+  let mut r = &x;
+  if true {
+    let y = 7;
+    // CHECK-NEXT: Error[E4005] at {{.*}}a_call_in_an_array_range_print_transfer_or_unsafe_value_is_checked_for_escapes.vx:[[# @LINE + 1]]:23: `r` is given a value that points at a variable of an inner block, and `r` outlives that block.
+    let _t = transfer(set_and_make(&mut r, &y), Memory::Staging);
+  }
+  return *r;
+}
+
+// CHECK-NEXT: 7 error(s) emitted
+fn main() -> i32 {
+  return 0;
+}

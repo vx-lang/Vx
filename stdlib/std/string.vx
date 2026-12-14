@@ -35,12 +35,14 @@ extern {
   pub fn vx_string_len(ptr : *mut i8) -> i32;
   /// The Rust core behind `==` on two strings: 1 when they hold the same bytes.
   pub fn vx_string_eq(a : *mut i8, b : *mut i8) -> i32;
-  /// Allocate a NUL-terminated copy and hand out its raw pointer. The caller owns it and
-  /// releases it with `vx_string_free_c_str`; `String::as_c_str` does not, and leaks.
+  /// The Rust core behind `String::as_c_str`. It allocates a NUL-terminated copy, and the
+  /// caller owns it.
   pub fn vx_string_as_c_str(ptr : *mut i8) -> *const i8;
   /// `vx_string_as_c_str`, but null when the string holds a NUL byte. `std::net` uses it.
   pub fn vx_string_try_as_c_str(ptr : *mut i8) -> *const i8;
-  /// Release what `vx_string_as_c_str` or `vx_string_try_as_c_str` returned.
+  /// The Rust core behind `String::free_c_str`. It releases what `vx_string_as_c_str` or
+  /// `vx_string_try_as_c_str` returned. It always returns 0. The code generators call it
+  /// too, after they print a `String`, and they expect an `i32`.
   pub fn vx_string_free_c_str(ptr : *const i8) -> i32;
   /// The Rust core behind `String::drop`.
   pub fn vx_string_drop(ptr : *mut i8) -> i32;
@@ -48,6 +50,9 @@ extern {
   pub fn vx_string_with_len(len : i64) -> *mut i8;
   /// The bytes of a string made by `vx_string_with_len`, writable.
   pub fn vx_string_as_mut_ptr(ptr : *mut i8) -> *mut i8;
+  /// Adds `n` NUL bytes to the end of a string, and gives the address of the first of them, to
+  /// overwrite with `n` ASCII bytes.
+  pkg fn vx_string_extend_zeroed(ptr : *mut i8, n : i64) -> *mut i8;
   /// The bytes of a string, for reading only.
   pkg fn vx_string_bytes(ptr : *mut i8) -> *const u8;
   /// Append the bytes of `other` to `ptr`. The two may be the same string.
@@ -88,6 +93,18 @@ impl String {
   /// run of bytes. The copy is owned by the new `String`; the argument is not taken.
   pub unsafe fn from_c_str(c_str : *const i8) -> String {
     let ptr = unsafe { vx_string_from_c_str(c_str) };
+    String {
+      ptr:
+      ptr
+    }
+  }
+
+  /// A copy of the text of a string literal, as in `String::from_literal("hello")`.
+  ///
+  /// The argument is a string literal, or a `let` without `mut` whose value is a string literal.
+  /// The compiler refuses any other argument (E3074), so a call needs no `unsafe`.
+  pub fn from_literal(literal : *const i8) -> String {
+    let ptr = unsafe { vx_string_from_c_str(literal) };
     String {
       ptr:
       ptr
@@ -164,6 +181,16 @@ impl String {
     unsafe { vx_string_push_str(self.ptr, other.ptr) };
   }
 
+  /// Append one ASCII byte, such as `32u8` for a space. A byte of 128 or more is not a
+  /// character by itself in UTF-8, so it stops the program.
+  pub fn push_ascii(self : &mut String, b : u8) -> void {
+    if b >= 128u8 {
+      panic("String: push_ascii of a byte that is not ASCII");
+    }
+    let p = unsafe { vx_string_extend_zeroed(self.ptr, 1i64) };
+    unsafe { *p = b as i8; }
+  }
+
   /// A copy of the bytes from `from` up to, not including, `to`, as a new `String`.
   ///
   /// A range outside `0..len()` stops the program. The result is an error when the range cuts a
@@ -188,12 +215,23 @@ impl String {
 
   /// A NUL-terminated copy of the contents.
   ///
-  /// **This allocates and leaks.** The Rust core builds a fresh `CString` and hands out its
-  /// raw pointer, so every call costs a copy that is never released: the matching
-  /// `vx_string_free_c_str` is declared in the extern block and is not wrapped as a method
-  /// here. Calling this in a loop grows the process without bound.
+  /// Each call allocates a new copy, and the caller owns it. Release it with
+  /// `String::free_c_str` when you no longer use it. A copy that you do not release stays
+  /// allocated until the program ends. The copy does not change when the string changes or
+  /// drops, so it stays valid until you release it.
+  ///
+  /// A C string ends at its first NUL byte, so a string that holds a NUL byte has no copy.
+  /// For such a string, the Rust core panics, and the program stops.
   pub fn as_c_str(self : &String) -> *const i8 {
     return unsafe { vx_string_as_c_str(self.ptr) };
+  }
+
+  /// Release a copy that `as_c_str` returned.
+  ///
+  /// Unsafe because nothing here checks that `c_str` came from `as_c_str`, or that it is not
+  /// released yet. After this call, do not read through `c_str`.
+  pub unsafe fn free_c_str(c_str : *const i8) -> void {
+    let _released = unsafe { vx_string_free_c_str(c_str) };
   }
 }
 
@@ -225,9 +263,10 @@ impl Drop for String {
   }
 }
 
-/// Stamps `to_string` for one number type.
+/// Stamps `to_string` and `append_to` for one number type.
 ///
-/// One allocation of the exact length, filled in place by `core::num`'s `write_decimal`.
+/// Each writes the digits in place with `core::num`'s `write_decimal`: `to_string` into one
+/// allocation of the exact length, and `append_to` at the end of a string.
 macro_rules stamp_to_string {
   ($t : ident) => {
     impl $t {
@@ -239,6 +278,13 @@ macro_rules stamp_to_string {
         return String {
           ptr : ptr
         };
+      }
+
+      /// Append this number in decimal to `s`, as `to_string` writes it. It makes no `String`
+      /// of its own, as `s.push_str(&v.to_string())` does.
+      pub fn append_to(self : $t, s : &mut String) -> void {
+        let at = unsafe { vx_string_extend_zeroed(s.ptr, self.decimal_len()) };
+        unsafe { self.write_decimal(at, 0i64) };
       }
     }
   };
