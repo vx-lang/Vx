@@ -2979,9 +2979,17 @@ fn lower_failing_tasks_block<'c>(
         .append_block(melior::ir::Block::new(&[(ty, gen.loc())]));
     gen.tasks_leaves
         .push((&*after as *const _, fails_as.clone()));
+    // A check of the block again, before this code generator, moves a value that nothing uses
+    // into the last statement, with no `;`. It is still the value of the block.
+    let (stmts, ret) = match (this.ret.as_deref(), this.stmts.split_last()) {
+        (None, Some((Statement::ExprStmt(last), rest))) if !last.has_semi => {
+            (rest, Some(&last.expr))
+        }
+        (ret, _) => (&this.stmts[..], ret),
+    };
     let mut current_block = block;
     let mut reached_end = true;
-    for stmt in &this.stmts {
+    for stmt in stmts {
         match gen.generate_statement(stmt, current_block)? {
             Some(b) => current_block = b,
             None => {
@@ -2990,7 +2998,7 @@ fn lower_failing_tasks_block<'c>(
             }
         }
     }
-    if let (true, Some(ret_expr)) = (reached_end, &this.ret) {
+    if let (true, Some(ret_expr)) = (reached_end, ret) {
         let waiting = std::mem::take(&mut gen.queued_drops);
         let (val, _, cur) = gen.generate_expr(ret_expr, current_block)?;
         gen.queued_drops.extend(waiting);
