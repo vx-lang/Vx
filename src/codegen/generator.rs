@@ -3823,9 +3823,7 @@ impl<'c> MeliorGenerator<'c> {
                 }
                 if let Some((elem, lanes, _)) = crate::syntax::expr::builtin_splat_call(
                     fc,
-                    self.functions.contains_key("splat")
-                        || self.syntax_functions.contains_key("splat")
-                        || self.extern_types.contains_key("splat"),
+                    self.functions.contains_key("splat"),
                 ) {
                     return Some(syntax::Type::Simd(elem.clone(), lanes));
                 }
@@ -4228,6 +4226,8 @@ mod tests {
             gen.infer_ast_type(&Expr::FunctionCall(call.clone())),
             Some(vector.clone())
         );
+        gen.functions
+            .insert("splat".into(), (gen.i32_ty, vec![gen.i32_ty]));
         gen.extern_types.insert(
             "splat".into(),
             Type::Function(vec![scalar.clone()], Box::new(scalar.clone()), false),
