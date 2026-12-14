@@ -68,8 +68,9 @@ What stays:
 - **E4005 does not change.** It already treats each closure with a capture as a value that points
   into the frame of its function.
 - **Tasks.** A closure type such as `|| -> T` is not `Send`, so a callee cannot give one to a task.
-  A call of a closure `c` takes `&mut c` (`Closure_N_call(&mut c, ..)`), so two tasks cannot call
-  one closure at once.
+  A call of a closure `c` that can write what it captures borrows `c` as mutable, so two tasks
+  cannot call it at once. A call of any other closure borrows `c` as immutable (S4 in
+  `cpu_tasks_send_sync_and_shared_atomics.md`).
 - **The parallel compiler.** C1 reads only the body of the closure, inside the function that writes
   it. Nothing global depends on it.
 

@@ -1,0 +1,80 @@
+//===- a_deadlock_report_names_the_holder_of_each_channel_end_moved_into_a_task_in_a_loop.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Each pass of a loop makes a channel and moves both of its ends into a task. The task waits in
+// `recv` for a value that only it can send, so each task waits for ever. The report must say
+// that each channel has one wait and one `Sender`. A task that got the ends of another pass
+// would make two waits on one channel.
+//
+// The report must also show three cycles of one task each: each task waits on a channel that
+// only that task can send on. Each `the waits form a cycle:` line must be followed by exactly
+// one wait. One cycle of three tasks would fail this. The cycles come in any order.
+//
+// RUN: not vxc %s --run 2>&1 | FileCheck %s
+// RUN: not vxc %s --run --legacy-codegen 2>&1 | FileCheck %s
+// RUN: env VX_TASK_RUNTIME=shared not vxc %s --run 2>&1 | FileCheck %s
+
+// CHECK: vx: deadlock: each task of the program waits, and nothing can wake one. The program stops.
+// CHECK-NEXT: {{^}}  the main code waits for the end of the task from the `spawn` at {{.*}}.vx:74{{$}}
+// CHECK-NEXT: {{^}}  a task waits in `recv` at {{.*}}.vx:53 on channel 1, made at {{.*}}.vx:70, which only the task from the `spawn` at {{.*}}.vx:74 can send on{{$}}
+// CHECK-NEXT: {{^}}    in the task from the `spawn` at {{.*}}.vx:74{{$}}
+// CHECK-NEXT: {{^}}  a task waits in `recv` at {{.*}}.vx:53 on channel 2, made at {{.*}}.vx:70, which only the task from the `spawn` at {{.*}}.vx:74 can send on{{$}}
+// CHECK-NEXT: {{^}}    in the task from the `spawn` at {{.*}}.vx:74{{$}}
+// CHECK-NEXT: {{^}}  a task waits in `recv` at {{.*}}.vx:53 on channel 3, made at {{.*}}.vx:70, which only the task from the `spawn` at {{.*}}.vx:74 can send on{{$}}
+// CHECK-NEXT: {{^}}    in the task from the `spawn` at {{.*}}.vx:74{{$}}
+// CHECK: {{^}}  the waits form a cycle:{{$}}
+// CHECK-NEXT: {{^}}    the task from the `spawn` at {{.*}}.vx:74 waits in `recv` at {{.*}}.vx:53 on channel {{[123]}}, made at {{.*}}.vx:70, which only the task from the `spawn` at {{.*}}.vx:74 can send on{{$}}
+// CHECK-NEXT: {{^}}  the waits form a cycle:{{$}}
+// CHECK-NEXT: {{^}}    the task from the `spawn` at {{.*}}.vx:74 waits in `recv` at {{.*}}.vx:53 on channel {{[123]}}, made at {{.*}}.vx:70, which only the task from the `spawn` at {{.*}}.vx:74 can send on{{$}}
+// CHECK-NEXT: {{^}}  the waits form a cycle:{{$}}
+// CHECK-NEXT: {{^}}    the task from the `spawn` at {{.*}}.vx:74 waits in `recv` at {{.*}}.vx:53 on channel {{[123]}}, made at {{.*}}.vx:70, which only the task from the `spawn` at {{.*}}.vx:74 can send on{{$}}
+// CHECK-NEXT: {{^}}  the channels of these waits:{{$}}
+// CHECK-NEXT: {{^}}    channel 1, made at {{.*}}.vx:70: 1 wait in `recv` and 0 in `send`. 1 `Sender` is not dropped.{{$}}
+// CHECK-NEXT: {{^}}    channel 2, made at {{.*}}.vx:70: 1 wait in `recv` and 0 in `send`. 1 `Sender` is not dropped.{{$}}
+// CHECK-NEXT: {{^}}    channel 3, made at {{.*}}.vx:70: 1 wait in `recv` and 0 in `send`. 1 `Sender` is not dropped.{{$}}
+
+import std::sync::channel;
+
+// The number of passes of the loop.
+const PASSES : i64 = 3;
+
+struct Ends {
+  tx : Sender<i64>,
+  rx : Receiver<i64>,
+}
+
+// Waits for a value from `e.rx`, and only then sends one on `e.tx`.
+fn wait_then_send(e : Ends) -> void {
+  let mut v : i64 = 0;
+  match e.rx.recv() {
+    Result<i64, RecvError>::Ok(got) => {
+      v = got;
+    }
+    Result<i64, RecvError>::Err(_e) => {
+      return;
+    }
+  }
+  match e.tx.send(v + 1i64) {
+    Result<void, SendError<i64>>::Ok() => {}
+    Result<void, SendError<i64>>::Err(_e) => {}
+  }
+}
+
+fn main() -> i32 {
+  tasks {
+    for _i in 0i64..PASSES {
+      let (tx, rx) = channel<i64>(1);
+      let e = Ends {
+        tx: tx, rx: rx
+      };
+      spawn {
+        wait_then_send(e);
+      };
+    }
+  };
+  return 0;
+}

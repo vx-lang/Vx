@@ -12,7 +12,9 @@
 // The code that faulted can hold any lock, also the lock of the allocator. So the handler must
 // not allocate, and it cannot read symbol tables or DWARF itself. `prepare` runs when the program
 // starts. It finds `llvm-symbolizer` and the loaded images. The handler then starts the
-// symbolizer with `fork` and `execve`, which are safe in a signal handler, and numbers its lines.
+// symbolizer with `_Fork` and `execve`, which are safe in a signal handler, and numbers its lines.
+// `fork` is not safe there: in a program with threads, it takes the lock of each malloc arena,
+// and the code that faulted can hold one.
 // A frame that the symbolizer cannot name gets the line of `backtrace_symbols_fd`.
 //
 //===----------------------------------------------------------------------===//
@@ -28,6 +30,14 @@ const CRASH_FRAMES: usize = 64;
 
 /// The seconds that the report may take before SIGALRM ends the program.
 const CRASH_REPORT_SECONDS: libc::c_uint = 10;
+
+/// The bytes of the stack that the handler runs on: room for the handler and `backtrace`.
+const SIGNAL_STACK_BYTES: usize = 64 * 1024;
+
+/// A fault this close to the stack pointer is a stack overflow. The stack probes of each
+/// function touch the stack one page at a time, so an overflow faults within a page of it.
+#[cfg(target_os = "linux")]
+const OVERFLOW_DISTANCE: usize = 64 * 1024;
 
 /// A file that was loaded when the program started: the program or a shared library.
 struct Image {
@@ -61,14 +71,77 @@ pub(crate) fn prepare() {
         symbolizer: find_symbolizer(),
         images: loaded_images(),
     });
+    give_this_thread_a_signal_stack();
     unsafe {
         let mut action: libc::sigaction = std::mem::zeroed();
         action.sa_sigaction = vx_sigsegv_handler as *const () as libc::sighandler_t;
-        action.sa_flags = libc::SA_SIGINFO;
+        // A stack overflow leaves no room on the stack that faulted, so the handler runs on
+        // the stack of `give_this_thread_a_signal_stack`.
+        action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
         libc::sigemptyset(&mut action.sa_mask);
         libc::sigaction(libc::SIGSEGV, &action, ptr::null_mut());
         libc::sigaction(libc::SIGBUS, &action, ptr::null_mut());
     }
+}
+
+/// The stack that the crash handler runs on in one thread, and the guard page below it.
+struct SignalStack {
+    map: *mut c_void,
+    len: usize,
+}
+
+impl Drop for SignalStack {
+    fn drop(&mut self) {
+        unsafe {
+            let mut off: libc::stack_t = std::mem::zeroed();
+            off.ss_flags = libc::SS_DISABLE;
+            libc::sigaltstack(&off, ptr::null_mut());
+            libc::munmap(self.map, self.len);
+        }
+    }
+}
+
+thread_local! {
+    static SIGNAL_STACK: std::cell::RefCell<Option<SignalStack>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Gives this thread a stack for the crash handler, so that the handler can run after a stack
+/// overflow. A signal stack belongs to one thread, so each thread that the runtime starts calls
+/// this first. The stack is freed when the thread ends.
+pub(crate) fn give_this_thread_a_signal_stack() {
+    if cfg!(target_os = "macos") {
+        return;
+    }
+    SIGNAL_STACK.with(|s| {
+        if s.borrow().is_some() {
+            return;
+        }
+        unsafe {
+            let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+            let len = page + SIGNAL_STACK_BYTES;
+            let map = libc::mmap(
+                ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            if map == libc::MAP_FAILED {
+                return;
+            }
+            libc::mprotect(map, page, libc::PROT_NONE);
+            let mut stack: libc::stack_t = std::mem::zeroed();
+            stack.ss_sp = (map as usize + page) as *mut c_void;
+            stack.ss_size = SIGNAL_STACK_BYTES;
+            if libc::sigaltstack(&stack, ptr::null_mut()) != 0 {
+                libc::munmap(map, len);
+                return;
+            }
+            *s.borrow_mut() = Some(SignalStack { map, len });
+        }
+    });
 }
 
 /// `LLVM_SYMBOLIZER_PATH` when it is set, and `llvm-symbolizer` on the `PATH` when it is not.
@@ -186,6 +259,29 @@ fn loaded_images() -> Vec<Image> {
 }
 
 /// The program counter of the code that faulted, or 0 when it is not known.
+/// The stack pointer of the code that faulted, or 0 when the target is not known.
+#[cfg(target_os = "linux")]
+unsafe fn faulting_sp(context: *mut c_void) -> usize {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        let context = &*(context as *const libc::ucontext_t);
+        context.uc_mcontext.gregs[libc::REG_RSP as usize] as usize
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let context = &*(context as *const libc::ucontext_t);
+        context.uc_mcontext.sp as usize
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    {
+        let _ = context;
+        0
+    }
+}
+
 unsafe fn faulting_pc(context: *mut c_void) -> usize {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
@@ -354,6 +450,13 @@ impl Input {
     }
 }
 
+#[cfg(target_os = "linux")]
+extern "C" {
+    /// `fork` with no `pthread_atfork` handlers and no malloc locks (glibc 2.34). `man 7
+    /// signal-safety` lists it, and not `fork`.
+    fn _Fork() -> libc::pid_t;
+}
+
 /// Starts the symbolizer and writes one request for each frame in `requests`. Gives the process
 /// and the file descriptor of its output.
 unsafe fn start_symbolizer(
@@ -373,6 +476,9 @@ unsafe fn start_symbolizer(
     }
     let argv = [symbolizer.as_ptr(), c"--pretty-print".as_ptr(), ptr::null()];
     let envp: [*const c_char; 1] = [ptr::null()];
+    #[cfg(target_os = "linux")]
+    let pid = _Fork();
+    #[cfg(not(target_os = "linux"))]
     let pid = libc::fork();
     if pid == 0 {
         libc::dup2(input[0], 0);
@@ -423,16 +529,28 @@ unsafe fn in_an_image(address: usize) -> bool {
     known
 }
 
+/// Whether the fault is an access just below the stack pointer, which is where a stack overflow
+/// faults.
+#[cfg(target_os = "linux")]
+unsafe fn is_stack_overflow(info: *mut libc::siginfo_t, context: *mut c_void) -> bool {
+    let sp = faulting_sp(context);
+    let address = (*info).si_addr() as usize;
+    sp != 0 && address < sp.saturating_add(4096) && sp - address.min(sp) <= OVERFLOW_DISTANCE
+}
+
+#[cfg(not(target_os = "linux"))]
+unsafe fn is_stack_overflow(_info: *mut libc::siginfo_t, _context: *mut c_void) -> bool {
+    false
+}
+
 #[no_mangle]
-pub extern "C" fn vx_sigsegv_handler(
-    sig: c_int,
-    _info: *mut libc::siginfo_t,
-    context: *mut c_void,
-) {
+pub extern "C" fn vx_sigsegv_handler(sig: c_int, info: *mut libc::siginfo_t, context: *mut c_void) {
     // A wild memory access can surface as either SIGSEGV (unmapped page) or SIGBUS (e.g. a far
     // out-of-range address on arm64). The alarm ends the program if the report hangs.
     let message: &[u8] = if sig == libc::SIGBUS {
         b"Caught SIGBUS: Bus Error!\nBacktrace:\n"
+    } else if unsafe { is_stack_overflow(info, context) } {
+        b"Caught SIGSEGV: Stack Overflow!\nBacktrace:\n"
     } else {
         b"Caught SIGSEGV: Segmentation Fault!\nBacktrace:\n"
     };

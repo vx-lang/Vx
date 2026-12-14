@@ -7,10 +7,9 @@
 //===----------------------------------------------------------------------===//
 // Storing a widened slice back into half storage has to say so.
 //
-// A half slice is storage: it widens to f32 on load and the arithmetic happens
-// there, so `o[0] * corr` is an f32 slice whatever `corr` is. Assigning that
-// into an f16 row is a narrowing conversion, and Vx has no implicit numeric
-// conversion -- the program writes `as f16`, exactly as a scalar would.
+// `(o[0] as f32) * corr` is an f32 row. Assigning it into an f16 row is a
+// narrowing conversion, and Vx has no implicit numeric conversion: the program
+// writes `as f16`, as for a number.
 //
 // This used to be accepted, and then crashed the emitter: the lowering widened
 // the row, assumed everything else was already f32, and stored a vector<4xf32>
@@ -29,6 +28,6 @@ fn main() -> i32 {
   }
   let corr : f32 = 0.5;
   // CHECK: E3004{{.*}}cannot assign Tensor<f32, [4]> to Tensor<f16, [4]>
-  o[0] = o[0] * corr;
+  o[0] = (o[0] as f32) * corr;
   return 0;
 }

@@ -1,0 +1,18 @@
+//===- a_number_type_has_no_method_of_that_name.vx - Vx Compiler ---*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `f32::sqrt` names a method of `f32`. A name that is no method of the number type is an error
+// that says so.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+import core::num;
+
+fn main() -> i32 {
+  // CHECK: Error at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: `f32` has no method `square_root`
+  let _g = f32::square_root;
+  return 0;
+}

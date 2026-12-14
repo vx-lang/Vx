@@ -165,6 +165,52 @@ fn main() -> i32 {
   // CHECK-NEXT: {{^}} (r_ite #x3c){{$}}
   // CHECK-NEXT: {{^}} (r_decimal #x3b)){{$}}
 
+  // A count of the width or more moves every bit out. The counts of the last two shifts are
+  // terms: `x` and 3 is 3, and `y` shifted right by 4 is 3. So those shifts need the gates of
+  // each stage.
+  run(&mut s, "(declare-const r_shl (_ BitVec 8))
+(declare-const r_lshr (_ BitVec 8))
+(declare-const r_lshr_top (_ BitVec 8))
+(declare-const r_ashr_top (_ BitVec 8))
+(declare-const r_ashr (_ BitVec 8))
+(declare-const r_shl_out (_ BitVec 8))
+(declare-const r_ashr_out (_ BitVec 8))
+(declare-const r_shl6 (_ BitVec 6))
+(declare-const r_lshr6 (_ BitVec 6))
+(declare-const r_ashr6 (_ BitVec 6))
+(declare-const r_lshr_term (_ BitVec 8))
+(declare-const r_shl_term (_ BitVec 8))
+(assert (= r_shl (bvshl x #x04)))
+(assert (= r_lshr (bvlshr y #x02)))
+(assert (= r_lshr_top (bvlshr (bvnot x) #x02)))
+(assert (= r_ashr_top (bvashr (bvnot x) #x02)))
+(assert (= r_ashr (bvashr y #x02)))
+(assert (= r_shl_out (bvshl x #x08)))
+(assert (= r_ashr_out (bvashr (bvnot x) #xff)))
+(assert (= r_shl6 (bvshl z #b000011)))
+(assert (= r_lshr6 (bvlshr z #b000101)))
+(assert (= r_ashr6 (bvashr z #b000101)))
+(assert (= r_lshr_term (bvlshr y (bvand x #x03))))
+(assert (= r_shl_term (bvshl x (bvlshr y #x04))))
+(check-sat)
+(get-value (r_shl r_lshr r_lshr_top r_ashr_top r_ashr r_shl_out r_ashr_out r_shl6 r_lshr6 r_ashr6 r_lshr_term r_shl_term))
+");
+  // CHECK-NEXT: {{^}}sat{{$}}
+  // CHECK-NEXT: {{^}}((r_shl #xf0){{$}}
+  // CHECK-NEXT: {{^}} (r_lshr #x0f){{$}}
+  // `bvnot x` is 0xf0. `bvlshr` fills with zeros, and `bvashr` with copies of the top bit.
+  // CHECK-NEXT: {{^}} (r_lshr_top #x3c){{$}}
+  // CHECK-NEXT: {{^}} (r_ashr_top #xfc){{$}}
+  // CHECK-NEXT: {{^}} (r_ashr #x0f){{$}}
+  // CHECK-NEXT: {{^}} (r_shl_out #x00){{$}}
+  // CHECK-NEXT: {{^}} (r_ashr_out #xff){{$}}
+  // CHECK-NEXT: {{^}} (r_shl6 #b110000){{$}}
+  // CHECK-NEXT: {{^}} (r_lshr6 #b000001){{$}}
+  // CHECK-NEXT: {{^}} (r_ashr6 #b111111){{$}}
+  // 0x3c >> 3 is 0x07, and 0x0f << 3 is 0x78.
+  // CHECK-NEXT: {{^}} (r_lshr_term #x07){{$}}
+  // CHECK-NEXT: {{^}} (r_shl_term #x78)){{$}}
+
   run(&mut s, "(declare-const b_implies Bool)
 (declare-const b_implies3 Bool)
 (declare-const b_xor Bool)

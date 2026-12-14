@@ -1,0 +1,61 @@
+round,idle,load,file,program,answer,wall_s,line
+0,96.2,1.84814453125,00d5a43a,single,timeout,60.006,answer=timeout
+0,96.57,7.19580078125,00d5a43a,look,timeout,60.010,answer=timeout
+0,96.23,8.0087890625,00d5a43a,freq,timeout,60.012,answer=timeout
+0,97.99,8.38623046875,0c0430a6,look,timeout,60.091,answer=timeout
+0,96.98,5.001953125,0c0430a6,freq,timeout,60.044,answer=timeout
+0,97.94,3.02197265625,0c0430a6,single,timeout,60.017,answer=timeout
+0,97.49,4.81201171875,18d41243,freq,unsat,22.973,answer=unsat read_s=0.499213166 solve_s=22.429305584 vars=507004 tasks=8 cubes=32 unsat_cubes=32 conflicts=4247425
+0,97.2,3.93896484375,18d41243,single,unsat,17.347,answer=unsat read_s=0.413282584 simplify_s=0.809143291 solve_s=16.884625083 vars=507004 conflicts=505117 decisions=1292432 propagations=242634683 eliminated=89708 subsumed=222360 strengthened=130410 probes=1432228 failed_probes=485 hyper_binary=4004903 forced_both_ways=0
+0,96.33,6.43115234375,18d41243,look,unsat,36.616,answer=unsat read_s=0.429373541 solve_s=36.142770417 vars=507004 tasks=8 cubes=32 unsat_cubes=22 conflicts=4044552
+0,98.19,3.75390625,22df1827,single,timeout,60.004,answer=timeout
+0,98.12,6.9814453125,22df1827,look,timeout,60.007,answer=timeout
+0,96.75,7.37158203125,22df1827,freq,timeout,60.007,answer=timeout
+0,91.2,6.84814453125,3197b65e,look,unsat,27.884,answer=unsat read_s=0.009808875 solve_s=27.847308833 vars=21782 tasks=8 cubes=32 unsat_cubes=32 conflicts=7815437
+0,97.25,7.0048828125,3197b65e,freq,unsat,34.406,answer=unsat read_s=0.007955 solve_s=34.371092584 vars=21782 tasks=8 cubes=32 unsat_cubes=32 conflicts=8981379
+0,97.61,3.87060546875,3197b65e,single,unsat,51.751,answer=unsat read_s=0.007757 simplify_s=0.028868542 solve_s=51.713232875 vars=21782 conflicts=2646035 decisions=13453020 propagations=463786590 eliminated=14698 subsumed=976 strengthened=516 probes=258442 failed_probes=339 hyper_binary=4707412 forced_both_ways=0
+0,98.63,6.76171875,3ef7fa06,freq,timeout,60.026,answer=timeout
+0,97.3,3.373046875,3ef7fa06,single,timeout,60.012,answer=timeout
+0,97.98,6.03857421875,3ef7fa06,look,timeout,60.030,answer=timeout
+0,97.84,3.4423828125,482295be,single,timeout,60.005,answer=timeout
+0,98.27,6.93212890625,482295be,look,timeout,60.008,answer=timeout
+0,96.14,5.35498046875,482295be,freq,timeout,60.006,answer=timeout
+0,96.7,7.982421875,557d7d4d,look,timeout,60.024,answer=timeout
+0,98.46,8.5341796875,557d7d4d,freq,timeout,60.026,answer=timeout
+0,97.4,4.216796875,557d7d4d,single,timeout,60.007,answer=timeout
+0,96.11,5.56298828125,6147e666,freq,timeout,60.010,answer=timeout
+0,97.4,2.9189453125,6147e666,single,timeout,60.007,answer=timeout
+0,97.71,6.15478515625,6147e666,look,timeout,60.012,answer=timeout
+0,97.1,3.6396484375,6f354fbe,single,timeout,60.007,answer=timeout
+0,97.91,6.720703125,6f354fbe,look,timeout,60.013,answer=timeout
+0,97.56,7.4921875,6f354fbe,freq,timeout,60.015,answer=timeout
+0,98.8,7.69287109375,7a44efe7,look,sat,3.769,answer=sat read_s=0.00802975 solve_s=3.732306667 vars=12845 tasks=8 cubes=32 unsat_cubes=0 conflicts=803809 model=ok
+0,97.65,7.71728515625,7a44efe7,freq,sat,3.741,answer=sat read_s=0.006442292 solve_s=3.706564416 vars=12845 tasks=8 cubes=32 unsat_cubes=0 conflicts=802280 model=ok
+0,98.21,7.71728515625,7a44efe7,single,sat,1.988,answer=sat read_s=0.005958583 simplify_s=0.008903083 solve_s=1.955247417 vars=12845 conflicts=99765 decisions=390900 propagations=36980931 eliminated=791 subsumed=4356 strengthened=0 probes=3759 failed_probes=1 hyper_binary=0 forced_both_ways=0 model=ok
+0,96.59,8.4931640625,88849daa,freq,timeout,60.076,answer=timeout
+0,97.98,4.21044921875,88849daa,single,timeout,60.009,answer=timeout
+0,97.5,6.95947265625,88849daa,look,timeout,60.074,answer=timeout
+0,97.2,3.67138671875,95931bb0,single,timeout,60.011,answer=timeout
+0,97.41,6.9248046875,95931bb0,look,timeout,60.037,answer=timeout
+0,97.62,7.67333984375,95931bb0,freq,timeout,60.040,answer=timeout
+0,97.5,8.03076171875,9d7caee5,look,timeout,60.082,answer=timeout
+0,98.45,7.8759765625,9d7caee5,freq,timeout,60.088,answer=timeout
+0,97.12,3.86474609375,9d7caee5,single,timeout,60.009,answer=timeout
+0,96.89,6.78271484375,ab02c7ef,freq,timeout,60.071,answer=timeout
+0,94.73,3.5146484375,ab02c7ef,single,timeout,60.009,answer=timeout
+0,94.93,4.31884765625,ab02c7ef,look,timeout,60.043,answer=timeout
+0,97.21,2.63427734375,bc5a0687,single,timeout,60.008,answer=timeout
+0,97.81,5.88134765625,bc5a0687,look,sat,49.257,answer=sat read_s=0.084771833 solve_s=49.123963042 vars=207919 tasks=8 cubes=32 unsat_cubes=0 conflicts=1693923 model=ok
+0,97.66,7.314453125,bc5a0687,freq,timeout,60.028,answer=timeout
+0,90.29,7.83203125,ccc66f69,look,timeout,60.009,answer=timeout
+0,98.27,7.529296875,ccc66f69,freq,timeout,60.010,answer=timeout
+0,97.5,3.9931640625,ccc66f69,single,timeout,60.005,answer=timeout
+0,97.3,4.39404296875,d89fc3e9,freq,sat,3.671,answer=sat read_s=0.104401 solve_s=3.522687667 vars=216497 tasks=8 cubes=32 unsat_cubes=0 conflicts=328727 model=ok
+0,96.45,4.2021484375,d89fc3e9,single,sat,3.246,answer=sat read_s=0.086345666 simplify_s=0.283160792 solve_s=3.118605834 vars=216497 conflicts=85795 decisions=3605956 propagations=43422730 eliminated=108348 subsumed=44500 strengthened=85982 probes=122736 failed_probes=107 hyper_binary=130579 forced_both_ways=0 model=ok
+0,97.16,4.5859375,d89fc3e9,look,sat,4.433,answer=sat read_s=0.089573791 solve_s=4.300118542 vars=216497 tasks=8 cubes=32 unsat_cubes=0 conflicts=486798 model=ok
+0,97.1,2.72509765625,e4ac15cf,single,timeout,60.005,answer=timeout
+0,94.9,4.3515625,e4ac15cf,look,sat,18.266,answer=sat read_s=0.003667209 solve_s=18.23525525 vars=5029 tasks=8 cubes=18 unsat_cubes=0 conflicts=1719557 model=ok
+0,91.56,5.1396484375,e4ac15cf,freq,sat,9.734,answer=sat read_s=0.003738375 solve_s=9.703024583 vars=5029 tasks=8 cubes=32 unsat_cubes=7 conflicts=1134151 model=ok
+0,97.75,6.01904296875,f371fb73,look,sat,46.306,answer=sat read_s=0.003170833 solve_s=46.27483925 vars=1000 tasks=8 cubes=32 unsat_cubes=29 conflicts=4488022 model=ok
+0,94.21,6.41748046875,f371fb73,freq,sat,5.152,answer=sat read_s=0.001675167 solve_s=5.123823375 vars=1000 tasks=8 cubes=32 unsat_cubes=21 conflicts=1149513 model=ok
+0,96.74,3.8974609375,f371fb73,single,sat,33.240,answer=sat read_s=0.001593709 simplify_s=0.003298708 solve_s=33.211677708 vars=1000 conflicts=710115 decisions=973867 propagations=107933958 eliminated=2 subsumed=26 strengthened=0 probes=2 failed_probes=0 hyper_binary=0 forced_both_ways=0 model=ok

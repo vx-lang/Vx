@@ -1,5 +1,5 @@
 //! Bounded compatibility formatting. This module has no syntax-specific rule dispatch.
-use super::source::document::{DelimiterKind, OpenDelimiter, RenderState};
+use super::source::document::{DelimiterKind, RenderState};
 use super::source::ownership::OwnershipMap;
 use super::source::SourceFileView;
 use crate::lexer::{Token, TokenType};
@@ -121,8 +121,7 @@ pub(super) fn render(
     let mut unit_index = 0;
     let tokens = adjust_spacing(normalize_and_expand_blocks(
         input,
-        state.column,
-        state.indent_level,
+        state,
         config,
         measure_unit,
     ));
@@ -131,6 +130,7 @@ pub(super) fn render(
     while let Some(token) = tokens.next() {
         if let TokenType::Whitespace(text) = &token.kind {
             if text.contains('\n') {
+                state.line_ends();
                 emit(
                     &"\n".repeat(text.bytes().filter(|byte| *byte == b'\n').count()),
                     state,
@@ -148,24 +148,8 @@ pub(super) fn render(
             unit_index += 1;
             continue;
         }
-        let closing = match token.kind {
-            TokenType::RightParen => Some(DelimiterKind::Parenthesis),
-            TokenType::RightBracket => Some(DelimiterKind::Bracket),
-            TokenType::RightBrace => Some(DelimiterKind::Brace),
-            _ => None,
-        };
-        if let Some(kind) = closing {
-            let open = state
-                .delimiters
-                .pop()
-                .ok_or("Missing enclosing delimiter in legacy handoff")?;
-            if open.kind != kind {
-                return Err("Mismatched legacy delimiter state".into());
-            }
-            state.indent_level = state
-                .indent_level
-                .checked_sub(usize::from(open.adds_indent))
-                .ok_or("Invalid legacy indentation state")?;
+        if let Some(kind) = DelimiterKind::closed_by(&token.kind) {
+            state.close(kind)?;
         }
         if state.column == 0 {
             emit(
@@ -175,20 +159,8 @@ pub(super) fn render(
             );
         }
         emit(&token.kind.to_string(), state, &mut output);
-        let opening = match token.kind {
-            TokenType::LeftParen => Some((DelimiterKind::Parenthesis, false)),
-            TokenType::LeftBrace => Some((DelimiterKind::Brace, true)),
-            TokenType::LeftBracket => Some((
-                DelimiterKind::Bracket,
-                tokens.peek().is_some_and(
-                    |next| matches!(&next.kind, TokenType::Whitespace(text) if text.contains('\n')),
-                ),
-            )),
-            _ => None,
-        };
-        if let Some((kind, adds_indent)) = opening {
-            state.delimiters.push(OpenDelimiter { kind, adds_indent });
-            state.indent_level += usize::from(adds_indent);
+        if let Some(kind) = DelimiterKind::opened_by(&token.kind) {
+            state.open(kind);
         }
     }
     Ok(output)
@@ -199,64 +171,49 @@ fn emit(text: &str, state: &mut RenderState, output: &mut String) {
     state.emitted(text);
 }
 
-/// Counts the indentation level that `render` gives a line, with the same rules: one level for
-/// each open `{`, and for each open `[` whose line ends after it.
+/// Counts the indentation level that `render` gives a line, with the same delimiter rules.
 struct IndentLevel {
     scanned: usize,
-    level: usize,
-    brackets: Vec<bool>,
+    state: RenderState,
 }
 
 impl IndentLevel {
-    /// Counts the brackets in `tokens[self.scanned..end]`. The tokens before `end` must not change.
+    /// Counts the delimiters and the line breaks in `tokens[self.scanned..end]`. The tokens before
+    /// `end` must not change.
     fn advance(&mut self, tokens: &[Token], end: usize) {
         assert!(
             self.scanned <= end,
             "the indentation was counted past this token"
         );
-        for k in self.scanned..end {
-            match tokens[k].kind {
-                TokenType::LeftBrace => self.level += 1,
-                TokenType::RightBrace => self.level = self.level.saturating_sub(1),
-                TokenType::LeftBracket => {
-                    let rows_below = matches!(
-                        tokens.get(k + 1).map(|t| &t.kind),
-                        Some(TokenType::Whitespace(ws)) if ws.contains('\n')
-                    );
-                    self.level += usize::from(rows_below);
-                    self.brackets.push(rows_below);
-                }
-                TokenType::RightBracket => {
-                    let rows_below = self.brackets.pop() == Some(true);
-                    self.level = self.level.saturating_sub(usize::from(rows_below));
-                }
-                _ => {}
+        for token in &tokens[self.scanned..end] {
+            if let Some(kind) = DelimiterKind::opened_by(&token.kind) {
+                self.state.open(kind);
+            } else if let Some(kind) = DelimiterKind::closed_by(&token.kind) {
+                // `render` reports a delimiter that does not match. Here, the count stops
+                // changing, and only the width of a collapsed `unsafe` block can be wrong.
+                let _ = self.state.close(kind);
+            } else if matches!(token.kind, TokenType::Whitespace(ws) if ws.contains('\n')) {
+                self.state.line_ends();
             }
         }
         self.scanned = end;
     }
 
     /// The level of a line that starts with `line`, after `advance` counted the lines above it.
-    /// A line that starts with a `}`, or with the `]` of a multi-line array, is one level out.
     fn level_of_line(&self, line: &[Token]) -> usize {
-        let closes = match line.first().map(|t| &t.kind) {
-            Some(TokenType::RightBrace) => true,
-            Some(TokenType::RightBracket) => self.brackets.last() == Some(&true),
-            _ => false,
-        };
-        self.level.saturating_sub(usize::from(closes))
+        self.state.level_of_line(line.first().map(|t| &t.kind))
     }
 }
 
-/// `start_column` is the column of the first token, where the code before it on the line ended.
-/// `start_indent` is the indentation level there.
+/// `state` is the state of `render` where the first token starts. Its column is where the code
+/// before the first token on the line ended.
 fn normalize_and_expand_blocks<'a>(
     mut tokens: Vec<Token<'a>>,
-    start_column: usize,
-    start_indent: usize,
+    state: &RenderState,
     config: &FormatConfig,
     measure_unit: &MeasureUnit<'_>,
 ) -> Vec<Token<'a>> {
+    let start_column = state.column;
     let max_width = config.max_width;
     // The width of a token on one line. A rule's unit that needs several lines has none.
     let width = |token: &Token| {
@@ -311,8 +268,7 @@ fn normalize_and_expand_blocks<'a>(
     let mut new_tokens: Vec<Token> = Vec::with_capacity(tokens.len() + 20);
     let mut indent = IndentLevel {
         scanned: 0,
-        level: start_indent,
-        brackets: Vec::new(),
+        state: state.clone(),
     };
     let mut i = 0;
     while i < tokens.len() {

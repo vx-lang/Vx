@@ -1,0 +1,61 @@
+// `transfer` moves a GPU tensor to CPU memory. Each function below drops the CPU copy away from
+// the variable that `transfer` gave: a function returns the copy, a struct field holds it, or a
+// function returns a struct that holds it. The program frees such a copy with `free`. So the copy
+// must be memory from `malloc`, also when the Apple GPU made the tensor. Each `dropped` line shows
+// that the drop before it did not stop the program.
+//
+// REQUIRES: macos
+// RUN: vxc %s --host default --machine fleet/m4-uma.vx | FileCheck %s
+// RUN: vxc %s --host default --machine fleet/m4-uma.vx --legacy-codegen | FileCheck %s
+// RUN: env VX_METAL=0 vxc %s --host default --machine fleet/m4-uma.vx | FileCheck %s
+//
+// CHECK: returned tensor: first 0
+// CHECK-NEXT: returned tensor dropped
+// CHECK-NEXT: struct field: first 0
+// CHECK-NEXT: struct field dropped
+// CHECK-NEXT: returned struct: first 0
+// CHECK-NEXT: returned struct dropped
+
+struct HostColumn {
+  values : Tensor<i32, [?]>,
+}
+
+fn back(n : i32) -> Tensor<i32, [?]> {
+  let d = Tensor<i32, [?], Memory::HBM>::new([n]);
+  return transfer(d, Memory::CPU_DRAM);
+}
+
+fn back_in_a_struct(n : i32) -> HostColumn {
+  let d = Tensor<i32, [?], Memory::HBM>::new([n]);
+  return HostColumn {
+    values: transfer(d, Memory::CPU_DRAM)
+  };
+}
+
+fn returned_tensor() -> void {
+  let h = back(1000);
+  println!("returned tensor: first {}", h[0]);
+}
+
+fn struct_field() -> void {
+  let d = Tensor<i32, [?], Memory::HBM>::new([1000]);
+  let c = HostColumn {
+    values: transfer(d, Memory::CPU_DRAM)
+  };
+  println!("struct field: first {}", c.values[0]);
+}
+
+fn returned_struct() -> void {
+  let c = back_in_a_struct(1000);
+  println!("returned struct: first {}", c.values[0]);
+}
+
+fn main() -> i32 {
+  returned_tensor();
+  println!("returned tensor dropped");
+  struct_field();
+  println!("struct field dropped");
+  returned_struct();
+  println!("returned struct dropped");
+  return 0;
+}

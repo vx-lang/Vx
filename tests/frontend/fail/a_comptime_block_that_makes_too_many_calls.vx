@@ -1,0 +1,27 @@
+//===- a_comptime_block_that_makes_too_many_calls.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+//
+// Each call of `f` makes three calls of `f`, so `f(60)` makes about 3 to the power 60 calls.
+// No loop runs, and the calls nest only 61 deep. The compiler stops the block with an error
+// after 200,000 calls. It must not run for years.
+
+fn f(n : i32) -> i32 {
+  if n == 0 {
+    return 1;
+  }
+  return f(n - 1) + f(n - 1) - f(n - 1);
+}
+
+fn main() -> i32 {
+  let value = comptime {
+    // CHECK: Error[E8017] at {{.*}}a_comptime_block_that_makes_too_many_calls.vx:[[@LINE+1]]:5: compile-time evaluation made more than 200000 calls here, so the compiler stopped it.
+    f(60)
+  };
+  return value;
+}

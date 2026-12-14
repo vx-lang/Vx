@@ -1,0 +1,34 @@
+// Two `match` statements each move the same `&mut` reference out of one `Option`. The program
+// then writes through both references.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/move-in-pattern-mut-in-loop.rs.
+//
+// RUST: E0382
+// VX: accepts
+// DIFFERS: bug #5178: a `match` that binds the `&mut` reference inside an `Option` does not move
+//   the `Option`.
+import core::option;
+
+fn main() -> i32 {
+  let mut x = 42i64;
+  let opt = Option<&mut i64>::Some(&mut x);
+  let a = match opt {
+    Option<&mut i64>::Some(r) => {
+      r
+    },
+    Option<&mut i64>::None() => {
+      panic("none")
+    }
+  };
+  let b = match opt {
+    Option<&mut i64>::Some(r) => {
+      r
+    },
+    Option<&mut i64>::None() => {
+      panic("none")
+    }
+  };
+  *a = 1i64;
+  *b = 2i64;
+  println!("{}", *a);
+  return 0;
+}

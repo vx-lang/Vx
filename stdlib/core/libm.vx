@@ -113,7 +113,7 @@ pub fn libm_log_eval(x : f64) -> f64 {
   let i = ((libm_f64_to_bits(x) >> 46u64) & 63u64) as i64;
   let r = LIBM_R_LOG[i];
   let log_r = LIBM_LOG_R[i];
-  return unsafe { mlir!( inputs : (%x = x : f64, %r = r : f64, %log_r = log_r : f64), returns : f64, dialects : ["arith", "math"]) {
+  return unsafe { mlir!( inputs : (%x = x : f64, %r = r : f64, %log_r = log_r : f64), returns : f64, dialects : ["arith", "math"], ensures : [writes_only()]) {
       %x_u = "arith.bitcast"(%x) : (f64) -> i64
       // x_e = ((x_u + 2^46) >> 52) - 1023: the exponent, plus one when the 8 leading bits of the
       // mantissa are all ones

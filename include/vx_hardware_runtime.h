@@ -40,6 +40,9 @@ typedef enum {
 /// `space_access` is a `vx_space_access`. A backend that hands out memory the
 /// host cannot read must refuse, or at least complain, when it is told the
 /// program believes otherwise -- see the note in cuda_dispatch.cpp.
+///
+/// For `VX_TOPO_CPU`, the memory must come from `malloc`. A program can free a
+/// tensor in CPU memory with `free`, for example when a function returns it.
 void *vx_plugin_alloc_and_transfer(size_t bytes, void *host_ptr,
                                    uint32_t topology_id, uint32_t space_access);
 

@@ -1,0 +1,18 @@
+date: 2026-12-06T09:11:31Z
+system: Linux 7.0.0-1014-aws x86_64
+os: Ubuntu 26.04 LTS
+cpu: Intel(R) Xeon(R) 6975P-C, 16 cores
+libc: ldd (Ubuntu GLIBC 2.43-2ubuntu2.7) 2.43
+vxc: vxc 0.0.6, target/release/vxc
+vx commit: 2d68366b675d02aae329b8a2a70e932bb711ae96
+runtime: /home/ubuntu/vx-pr-review/target/release
+clang: Ubuntu clang version 22.1.8 (++20260714015917+ca7933e47d3a-1~exp1~20260714135927.17)
+compile: target/release/vxc -O2 messages.vx --action emit-obj, then clang as in run.sh
+allocator system: the C library's malloc
+allocator glibc_tcache: glibc with GLIBC_TUNABLES=glibc.malloc.tcache_count=1024
+allocator jemalloc: /usr/lib/x86_64-linux-gnu/libjemalloc.so.2, package libjemalloc2 5.3.0-4
+allocator mimalloc: /tmp/claude-1000/-home-ubuntu-Vx/6f8e9b01-920e-4fb2-9863-3e900b17d620/scratchpad/mimalloc/root/usr/lib/x86_64-linux-gnu/libmimalloc.so.3.2
+task runtimes: thread shared
+task counts: 2 8 12 16
+messages: 960000, nodes: 64
+rounds: 5, LOAD_MAX 3

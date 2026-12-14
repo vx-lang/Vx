@@ -346,6 +346,7 @@ fn start_threads(pool: &'static Pool) {
         std::thread::Builder::new()
             .name(format!("vx-copy-{t}"))
             .spawn(move || {
+                crate::ffi::crash_report::give_this_thread_a_signal_stack();
                 if let Some(id) = home {
                     if let Some(node) = machine().nodes.iter().find(|n| n.id == id) {
                         stay_on(&node.cpus);

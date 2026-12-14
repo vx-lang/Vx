@@ -39,6 +39,6 @@ fn main() -> i32 {
 
 // CHECK: Error[E3031] at {{.*}}.vx:19:1: 'Folder' cannot be `Copy`: it has a `Drop` impl, and the drop of a `Copy` value does not run
 // CHECK: Error[E3066] at {{.*}}.vx:19:1: `impl Copy for Folder` is in `the_folder_right_cannot_be_forged.vx`, and `fs.vx` declares `Folder`
-// CHECK: Error[E8014] at {{.*}}.vx:22:10: this struct literal builds a `Folder`. `Folder` has an invariant, so only code in `fs.vx` can build it
+// CHECK: Error[E8014] at {{.*}}.vx:22:10: this struct literal builds a value of the type `Folder`. `Folder` has an invariant, so only code in `fs.vx` can build it
 // CHECK: Error[E8014] at {{.*}}.vx:28:10: this assignment changes the field `dir` of `Folder`. `Folder` has an invariant, so only code in `fs.vx` can change its fields
 // CHECK: Error[E3003] at {{.*}}.vx:32:15: Type mismatch in argument 1 for function 'File::open'. Expected &Files, got &Folder

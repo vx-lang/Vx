@@ -1,0 +1,145 @@
+//===- a_reference_stored_in_a_while_or_loop_statement_keeps_its_source_borrowed.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The loops below are `while` loops and `loop` statements, not `for` loops. A call in one pass
+// stores a reference, and the holder still has it in the next pass or after a `break`. So a later
+// change to `v` or `x` is an error.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+import std::vec;
+
+struct Holder {
+  r : &i64,
+}
+
+// Stores the reference `r` in the holder `h`.
+fn keep(h : &mut Holder, r : &i64) -> void {
+  h.r = r;
+}
+
+fn one() -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(5i64);
+  return v;
+}
+
+// A `while` loop. The first pass stores the reference, and the `push` in the next pass is an error.
+fn a_call_in_a_while_loop() -> i64 {
+  let zero = 0i64;
+  let mut v = one();
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut i = 0i64;
+  while i < 3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      keep(&mut h, v.get_ref(0));
+    }
+    i = i + 1;
+  }
+  return *h.r;
+}
+
+// `h` gets a new value at the end of the pass, but the `continue` after the call skips that.
+fn a_call_before_continue_in_a_while_loop() -> i64 {
+  let zero = 0i64;
+  let mut v = one();
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut i = 0i64;
+  while i < 3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      keep(&mut h, v.get_ref(0));
+      i = i + 1;
+      continue;
+    }
+    h = Holder {
+      r : &zero
+    };
+    i = i + 1;
+  }
+  return *h.r;
+}
+
+// The same store and `push` in a `loop` statement, which a `break` at its start leaves.
+fn a_call_in_a_loop_statement() -> i64 {
+  let zero = 0i64;
+  let mut v = one();
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut i = 0i64;
+  loop {
+    if i >= 3 {
+      break;
+    }
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      keep(&mut h, v.get_ref(0));
+    }
+    i = i + 1;
+  }
+  return *h.r;
+}
+
+// As in the `while` loop above, the `continue` skips the new value for `h` after the call.
+fn a_call_before_continue_in_a_loop_statement() -> i64 {
+  let zero = 0i64;
+  let mut v = one();
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut i = 0i64;
+  loop {
+    if i >= 3 {
+      break;
+    }
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      keep(&mut h, v.get_ref(0));
+      i = i + 1;
+      continue;
+    }
+    h = Holder {
+      r : &zero
+    };
+    i = i + 1;
+  }
+  return *h.r;
+}
+
+// A `break` leaves the loop right after the call. `h` holds `&x` when `x` changes after the loop.
+fn a_while_break_still_borrows_after_the_loop() -> i64 {
+  let zero = 0i64;
+  let mut x = 1i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut n = 0i64;
+  while n < 2 {
+    x = n;
+    if n == 1 {
+      keep(&mut h, &x);
+      break;
+    }
+    n = n + 1;
+  }
+  // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:3: `x` is assigned while it is borrowed
+  x = 99i64;
+  return *h.r;
+}
+
+fn main() -> i32 {
+  return 0;
+}

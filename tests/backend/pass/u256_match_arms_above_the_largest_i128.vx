@@ -1,0 +1,57 @@
+//===- u256_match_arms_above_the_largest_i128.vx - Vx Compiler -----*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A number in a `match` arm has the type of the value matched. The default code generator built
+// such a number as an `i128` first, so 2^127 became negative when it was widened to 256 bits, and
+// the arm was never taken.
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+
+fn unsigned_arm(x : u256) -> i32 {
+  match x {
+    170141183460469231731687303715884105728 => {
+      return 1;
+    },
+    340282366920938463463374607431768211456 => {
+      return 2;
+    },
+    0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff => {
+      return 3;
+    },
+    _ => {
+      return 0;
+    },
+  }
+}
+
+fn signed_arm(x : i256) -> i32 {
+  match x {
+    170141183460469231731687303715884105728 => {
+      return 1;
+    },
+    -170141183460469231731687303715884105729 => {
+      return 2;
+    },
+    -1 => {
+      return 3;
+    },
+    _ => {
+      return 0;
+    },
+  }
+}
+
+fn main() -> i32 {
+  let one : u256 = 1;
+  // CHECK: {{^}}1 2 3 0{{$}}
+  println!("{} {} {} {}", unsigned_arm(one << 127u256), unsigned_arm(one << 128u256), unsigned_arm(0u256 - one), unsigned_arm(one));
+  let small : i256 = 1;
+  // CHECK-NEXT: {{^}}1 2 3 0{{$}}
+  println!("{} {} {} {}", signed_arm(small << 127i256), signed_arm(0i256 - (small << 127i256) - small), signed_arm(0i256 - small), signed_arm(small));
+  return 0;
+}

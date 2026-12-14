@@ -92,12 +92,14 @@ pub fn broadcast<T : Send + Owned + Clone>(n : i64, at : Caller) -> (BroadcastSe
   for i in 0..n {
     unsafe { words[BROADCAST_SLOTS + 2 * i] = AtomicI64::new(2 * i); }
   }
-  return (BroadcastSender<T> {
-    words : words, data : data, cap : n, made : at.location
-  },
-  BroadcastReceiver<T> {
-    words : words, data : data, cap : n, made : at.location, next : new_receiver_word(0)
-  });
+  return (
+    BroadcastSender<T> {
+      words : words, data : data, cap : n, made : at.location
+    },
+    BroadcastReceiver<T> {
+      words : words, data : data, cap : n, made : at.location, next : new_receiver_word(0)
+    }
+  );
 }
 
 /// The number of slot `i`.

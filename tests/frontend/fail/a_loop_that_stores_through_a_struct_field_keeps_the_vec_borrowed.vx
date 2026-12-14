@@ -1,0 +1,103 @@
+//===- a_loop_that_stores_through_a_struct_field_keeps_the_vec_borrowed.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Each loop below stores a reference to an element of `v` in the holder `h`, so the next `push` is
+// an error. The call reaches `h` through `left`, a field of a `Links` struct that points at `h`.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+import std::vec;
+
+struct Holder {
+  r : &i64,
+}
+
+struct Links {
+  left : &mut Holder,
+}
+
+// Stores the reference `r` in the holder `h`.
+fn keep(h : &mut Holder, r : &i64) -> void {
+  h.r = r;
+}
+
+// Stores the reference `r` in the holder that `l.left` points at.
+fn keep_links(mut l : Links, r : &i64) -> void {
+  l.left.r = r;
+}
+
+fn one() -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(5i64);
+  return v;
+}
+
+// The call gets `&mut h` inside a `Links` struct that the argument list makes.
+fn a_target_wrapped_in_a_struct_argument() -> i64 {
+  let zero = 0i64;
+  let mut v = one();
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      keep_links(Links {
+        left : &mut h
+      }, v.get_ref(0));
+    }
+  }
+  return *h.r;
+}
+
+// The loop first keeps the `Links` struct with `&mut h` in the local variable `links`.
+fn a_target_wrapped_in_a_local_struct() -> i64 {
+  let zero = 0i64;
+  let mut v = one();
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      let links = Links {
+        left : &mut h
+      };
+      keep_links(links, v.get_ref(0));
+    }
+  }
+  return *h.r;
+}
+
+// `links.left` first points at `h2`. An assignment makes it point at `h` before the call.
+fn a_struct_field_written_before_the_call() -> i64 {
+  let zero = 0i64;
+  let mut v = one();
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut h2 = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      let mut links = Links {
+        left : &mut h2
+      };
+      links.left = &mut h;
+      keep(links.left, v.get_ref(0));
+    }
+  }
+  return *h.r;
+}
+
+fn main() -> i32 {
+  return 0;
+}

@@ -12,6 +12,26 @@
 
 use super::super::*;
 
+/// Which device of a multi-device topology an endpoint of a transfer names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DeviceEnd {
+    /// Not a multi-device topology, or no device was named.
+    None,
+    /// One known device, such as `Gpu[0]`.
+    Fixed(String),
+    /// A device of the named multi-device topology whose index is only known at run time.
+    Runtime(String),
+}
+
+impl DeviceEnd {
+    pub(crate) fn fixed_name(&self) -> Option<&str> {
+        match self {
+            DeviceEnd::Fixed(name) => Some(name.as_str()),
+            DeviceEnd::None | DeviceEnd::Runtime(_) => None,
+        }
+    }
+}
+
 impl TypeChecker<'_> {
     /// Every placement written in a type names a place the machine has.
     ///
@@ -237,6 +257,33 @@ impl TypeChecker<'_> {
             .and_then(crate::arch::const_topology_index)
             .unwrap_or(0);
         Some(format!("{name}[{i}]"))
+    }
+
+    /// Which device of a multi-device topology `top` names for transfer routing and W1022.
+    /// Keeps a runtime index distinct from device 0 so `Gpu[0] -> Gpu[i]` is not treated as a
+    /// same-device copy.
+    pub(crate) fn device_end(&self, top: &crate::syntax::Topology) -> DeviceEnd {
+        let crate::syntax::Topology::Custom(name, index) = top else {
+            return DeviceEnd::None;
+        };
+        let Some(count) = self
+            .env
+            .topologies
+            .get(name)
+            .and_then(|d| d.descriptor.count)
+        else {
+            return DeviceEnd::None;
+        };
+        if count < 2 {
+            return DeviceEnd::None;
+        }
+        match index.as_deref() {
+            Some(expr) => match crate::arch::const_topology_index(expr) {
+                Some(i) => DeviceEnd::Fixed(format!("{name}[{i}]")),
+                None => DeviceEnd::Runtime(name.as_ref().to_string()),
+            },
+            None => DeviceEnd::None,
+        }
     }
 
     /// Why a tensor cannot be placed on `top`: a tensor is in the memory of one device, so it

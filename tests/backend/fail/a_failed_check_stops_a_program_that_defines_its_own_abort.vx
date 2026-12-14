@@ -1,0 +1,30 @@
+//===- a_failed_check_stops_a_program_that_defines_its_own_abort.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A failed check of the compiler, here an index outside the tensor with `-fbounds-checks`,
+// prints its message and stops the program. It calls C's `abort` to stop it. This program
+// defines a function named `abort` of its own, so the check stops the program with a trap
+// instead, and the compiler does not fail on the two functions of one name.
+// The trap is signal 4 (SIGILL) on x86-64 and signal 5 (SIGTRAP) on arm64.
+//
+// RUN: not vxc -fbounds-checks %s -- x 2>&1 | FileCheck %s --implicit-check-not="t[k] ="
+// RUN: not vxc -fbounds-checks --legacy-codegen %s -- x 2>&1 | FileCheck %s --implicit-check-not="t[k] ="
+// CHECK: index out of bounds: an index is outside the shape of the tensor
+// CHECK: killed by signal {{4|5}}
+
+import std::vec;
+
+fn abort() -> i32 {
+  return 3;
+}
+
+fn main(_root : Root, args : Vec<String>) -> i32 {
+  let t = Tensor<i64, [4]>::fill(1i64);
+  let k = 3i64 + i64::from(args.len()) * 5i64;
+  println!("t[k] = {}", t[k]);
+  return 0;
+}

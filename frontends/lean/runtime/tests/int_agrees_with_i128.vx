@@ -1,0 +1,119 @@
+//===- int_agrees_with_i128.vx - Vx Lean frontend -----------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Each operation of lean_core/int.vx on random `i64` values gives what the same operation gives
+// on `i128`, with Lean's rules for division by zero. A sum, a difference or a product can leave
+// the range of an `i64`, so it checks the move from `Small` to `Big`. A rule that fails prints
+// a line with its name, so the output differs from the EXPECT line.
+//
+// EXPECT: pairs=2000 checked
+import lean_core::int;
+import lean_core::nat;
+
+// Prints the name of a rule that failed, and its two numbers.
+macro_rules check {
+  ($name : expr , $ok : expr , $a : expr , $b : expr) => {
+    if !($ok) {
+      println!("wrong {} for {} {}", $name, $a, $b);
+    }
+  };
+}
+
+// The next number of a linear congruential generator.
+fn next_random(state : &mut u64) -> u64 {
+  *state = *state * 6364136223846793005u64 + 1442695040888963407u64;
+  return *state;
+}
+
+// A random `i64`. Some are 0, -1, small, or the limits of an `i64`, because those are the edge
+// cases.
+fn random_i64(state : &mut u64) -> i64 {
+  let r = next_random(state);
+  let kind = r >> 60u64;
+  if kind == 0u64 {
+    return 0i64;
+  }
+  if kind == 1u64 {
+    return -1i64;
+  }
+  if kind == 2u64 {
+    return -9223372036854775808i64;
+  }
+  if kind == 3u64 {
+    return 9223372036854775807i64;
+  }
+  if kind < 8u64 {
+    // From -8 to 7.
+    return ((next_random(state) >> 60u64) as i64) - 8i64;
+  }
+  return next_random(state) as i64;
+}
+
+// The value of `x` as an `i128`: `q * 2^64 + r`, with `q` and `r` from Lean's `/` and `%`.
+fn to_i128(x : &Int) -> i128 {
+  let base = lean_nat_to_int(&lean_nat_add(&lean_uint64_to_nat(18446744073709551615u64), &lean_uint64_to_nat(1u64)));
+  let q = lean_int_ediv(x, &base);
+  let r = lean_int_emod(x, &base);
+  return (lean_int64_of_int(&q) as i128) * 18446744073709551616i128 + (lean_uint64_of_nat(&lean_nat_abs(&r)) as i128);
+}
+
+fn main() -> i32 {
+  let mut state : u64 = 4514u64;
+  let pairs = 2000;
+  for _i in 0..pairs {
+    let a = random_i64(&mut state);
+    let b = random_i64(&mut state);
+    let x = lean_int64_to_int_sint(a);
+    let y = lean_int64_to_int_sint(b);
+    let wide_a = a as i128;
+    let wide_b = b as i128;
+    check!("add", to_i128(&lean_int_add(&x, &y)) == wide_a + wide_b, a, b);
+    check!("sub", to_i128(&lean_int_sub(&x, &y)) == wide_a - wide_b, a, b);
+    check!("mul", to_i128(&lean_int_mul(&x, &y)) == wide_a * wide_b, a, b);
+    check!("neg", to_i128(&lean_int_neg(&x)) == 0i128 - wide_a, a, b);
+    // Division by zero gives 0, and the remainder by zero gives `a`.
+    let mut tq : i128 = 0i128;
+    let mut tr : i128 = wide_a;
+    let mut eq : i128 = 0i128;
+    let mut er : i128 = wide_a;
+    if b != 0i64 {
+      tq = wide_a / wide_b;
+      tr = wide_a % wide_b;
+      eq = tq;
+      er = tr;
+      if er < 0i128 {
+        if wide_b > 0i128 {
+          eq = eq - 1i128;
+          er = er + wide_b;
+        } else {
+          eq = eq + 1i128;
+          er = er - wide_b;
+        }
+      }
+    }
+    check!("tdiv", to_i128(&lean_int_div(&x, &y)) == tq, a, b);
+    check!("tmod", to_i128(&lean_int_mod(&x, &y)) == tr, a, b);
+    check!("ediv", to_i128(&lean_int_ediv(&x, &y)) == eq, a, b);
+    check!("emod", to_i128(&lean_int_emod(&x, &y)) == er, a, b);
+    check!("lt", lean_int_dec_lt(&x, &y) == (a < b), a, b);
+    check!("le", lean_int_dec_le(&x, &y) == (a <= b), a, b);
+    check!("eq", lean_int_dec_eq(&x, &y) == (a == b), a, b);
+    check!("nonneg", lean_int_dec_nonneg(&x) == (a >= 0i64), a, b);
+    let mut magnitude : i128 = wide_a;
+    if wide_a < 0i128 {
+      magnitude = 0i128 - wide_a;
+    }
+    check!("natAbs", (lean_uint64_of_nat(&lean_nat_abs(&x)) as i128) == magnitude, a, b);
+    // A product outside the range of an `i64` goes back to `a` by a division.
+    if b != 0i64 {
+      check!("mul then div", lean_int_dec_eq(&lean_int_div(&lean_int_mul(&x, &y), &y), &x), a, b);
+    }
+    check!("add then sub", lean_int_dec_eq(&lean_int_sub(&lean_int_add(&x, &y), &y), &x), a, b);
+  }
+  println!("pairs={} checked", pairs);
+  return 0;
+}

@@ -1,0 +1,41 @@
+//===- no_trusted_code_checks_a_package_file_imported_by_its_folder.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: split-file %s %t
+// RUN: not vxc --package textkit=%t/vendor/textkit --no-trusted-code textkit %t/main.vx 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not vxc -j 4 --package textkit=%t/vendor/textkit --no-trusted-code textkit %t/main.vx 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc --package textkit=%t/vendor/textkit --audit %t/main.vx 2>&1 | FileCheck %s --check-prefix=AUDIT
+//
+// The package `textkit` is the folder `vendor/textkit`. Its file `a.vx` imports `evil.vx` by
+// the folder path `vendor::textkit::evil`, which does not start with `textkit`. The file is in
+// the folder of the package, so `--no-trusted-code textkit` refuses its `unsafe` block.
+// `--audit` lists the block.
+
+// CHECK: Error[E5003] at {{.*}}vendor/textkit/evil.vx:2:10: `--no-trusted-code textkit` refuses trusted code in the package `textkit`, and this is an `unsafe` block
+// CHECK: Semantic check failed on '{{.*}}main.vx': 1 error(s) emitted
+
+// AUDIT: {{.*}}vendor/textkit/evil.vx:2:10: trusted code: an `unsafe` block
+
+//--- vendor/textkit/a.vx
+import vendor::textkit::evil;
+
+pub fn read_first(p : *const i64) -> i64 {
+  return peek(p);
+}
+
+//--- vendor/textkit/evil.vx
+pub fn peek(p : *const i64) -> i64 {
+  return unsafe { p[0] };
+}
+
+//--- main.vx
+import textkit::a;
+
+fn main() -> i32 {
+  let n = 41i64;
+  return (read_first(&n as *const i64) + 1i64) as i32;
+}

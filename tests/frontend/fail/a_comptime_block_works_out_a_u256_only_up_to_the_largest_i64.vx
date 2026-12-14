@@ -1,0 +1,29 @@
+//===- a_comptime_block_works_out_a_u256_only_up_to_the_largest_i64.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `comptime` block holds each whole number as an `i64`. So it cannot give a `u256` that is
+// below 0 before it wraps, or above the largest `i64`, and it is an error. It must not give
+// -2 for `3 - 5`, or cut the value to 64 bits.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+
+fn main() -> i32 {
+  let wrapped = comptime {
+    let a : u256 = 3;
+    let b : u256 = 5;
+    // CHECK: Error[E3033] at {{.*}}.vx:[[@LINE+1]]:7: this `comptime` block cannot be evaluated: its value cannot be worked out
+    a - b
+  };
+  let past_i64 = comptime {
+    let c : u256 = 9223372036854775807;
+    // CHECK: Error[E3033] at {{.*}}.vx:[[@LINE+1]]:7: this `comptime` block cannot be evaluated: its value cannot be worked out
+    c + 1u256
+  };
+  println!("{} {}", wrapped, past_i64);
+  return 0;
+}
+// CHECK: 2 error(s) emitted

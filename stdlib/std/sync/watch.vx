@@ -78,12 +78,14 @@ pub fn watch<T : Send + Owned + Clone>(v : T, at : Caller) -> (WatchSender<T>, W
     words[ENDS] = AtomicI64::new(2);
     data[0] = v;
   }
-  return (WatchSender<T> {
-    words : words, data : data, made : at.location
-  },
-  WatchReceiver<T> {
-    words : words, data : data, made : at.location, seen : new_receiver_word(0)
-  });
+  return (
+    WatchSender<T> {
+      words : words, data : data, made : at.location
+    },
+    WatchReceiver<T> {
+      words : words, data : data, made : at.location, seen : new_receiver_word(0)
+    }
+  );
 }
 
 /// A clone of the value, and its version.

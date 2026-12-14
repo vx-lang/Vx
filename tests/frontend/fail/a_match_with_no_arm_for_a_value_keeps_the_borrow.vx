@@ -1,0 +1,34 @@
+//===- a_match_with_no_arm_for_a_value_keeps_the_borrow.vx - Vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Each arm of the `match` gives `r` a new value. But `n` can be a number that has no arm, and then
+// `r` still points at `x`. So the change of `x` after the `match` is an error. The function has no
+// loop.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+
+fn a_number_with_no_arm(n : i64) -> i64 {
+  let zero = 0i64;
+  let mut x = 1i64;
+  let mut r = &x;
+  match n {
+    0 => {
+      r = &zero;
+    }
+    1 => {
+      r = &zero;
+    }
+  }
+  // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:3: `x` is assigned while it is borrowed
+  x = 3i64;
+  return *r + x;
+}
+
+fn main() -> i32 {
+  println!("{}", a_number_with_no_arm(2));
+  return 0;
+}

@@ -1,0 +1,47 @@
+//===- a_closure_that_moves_a_captured_tensor_runs_once.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// A closure whose body moves a tensor that it captures can run only once, as a closure that
+// moves any other value: a second call would free the tensor again. A second call is E4001. A
+// copy of the closure is E4017, and so is the closure as a call argument.
+
+fn last(t : Tensor<i32, [4]>) -> i32 {
+  return t[3];
+}
+
+fn apply(g : || -> i32) -> i32 {
+  return g();
+}
+
+fn called_twice() -> i32 {
+  let t = Tensor<i32, [4]>::fill(6);
+  let f = || last(t);
+  let a = f();
+  return a + f();
+}
+
+fn copied() -> i32 {
+  let t = Tensor<i32, [4]>::fill(6);
+  let f = || last(t);
+  let g = f;
+  return g();
+}
+
+fn passed() -> i32 {
+  let t = Tensor<i32, [4]>::fill(6);
+  return apply(|| last(t));
+}
+
+fn main() -> i32 {
+  return called_twice() + copied() + passed();
+}
+
+// CHECK: Error[E4001] at {{.*}}a_closure_that_moves_a_captured_tensor_runs_once.vx:26:14: `f` already ran. It moves `t`, a value that it captures, so it can run only once
+// CHECK: Error[E4017] at {{.*}}a_closure_that_moves_a_captured_tensor_runs_once.vx:32:11: `f` moves `t`, a value that it captures, so it can run only once. Call `f`, and do not copy, return or pass it
+// CHECK: Error[E4017] at {{.*}}a_closure_that_moves_a_captured_tensor_runs_once.vx:38:16: this closure moves `t`, a value that it captures, so it can run only once. Write it in a `let` with no type, and call it there

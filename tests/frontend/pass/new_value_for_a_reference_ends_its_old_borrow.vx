@@ -33,7 +33,33 @@ fn struct_holding_a_reference() -> i32 {
   return *outer.r + x;
 }
 
+// `r = p` gives `r` the reference to `y` that `p` holds. `r = &z` ends it.
+fn copied_reference() -> i32 {
+  let x = 1;
+  let mut y = 2;
+  let z = 3;
+  let mut r = &x;
+  let p = &y;
+  r = p;
+  r = &z;
+  y = 5;
+  return *r + y;
+}
+
+// `r` points at `first`, which points at `x`. `r = &second` ends both borrows.
+fn reference_to_a_reference() -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let first = &x;
+  let second = &y;
+  let mut r = &first;
+  r = &second;
+  x = 5;
+  return **r + x;
+}
+
 fn main() -> i32 {
   print(reference() + struct_holding_a_reference());
+  print(copied_reference() + reference_to_a_reference());
   return 0;
 }
