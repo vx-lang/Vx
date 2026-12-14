@@ -1298,21 +1298,15 @@ impl<'c> LowerToMelior<'c> for BinaryOpExpr {
                 let va = to_vector(gen, lhs_val, lhs_ty, d, elem, block)?;
                 let vb = to_vector(gen, rhs_val, rhs_ty, d, elem, block)?;
                 let vec_ty = Type::vector(&[d], elem);
-                let op_name = match op {
-                    BinaryOp::Add => "arith.addf",
-                    BinaryOp::Sub => "arith.subf",
-                    BinaryOp::Mul => "arith.mulf",
-                    BinaryOp::Div => "arith.divf",
-                    // Both are excluded by the `matches!` guard above: `@` is a matmul, and
-                    // `%` has no vectorized slice form.
-                    BinaryOp::MatMul
-                    | BinaryOp::Rem
-                    | BinaryOp::BitAnd
-                    | BinaryOp::BitOr
-                    | BinaryOp::BitXor
-                    | BinaryOp::Shl
-                    | BinaryOp::Shr => unreachable!(),
-                };
+                // The `matches!` guard above lets only `+`, `-`, `*` and `/` reach here, on floats.
+                assert!(
+                    matches!(
+                        op,
+                        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div
+                    ),
+                    "a slice of floats takes only `+`, `-`, `*` and `/`, not {op:?}"
+                );
+                let op_name = op.get_op_name(true, false);
                 let arith_op = OperationBuilder::new(op_name, gen.loc())
                     .add_operands(&[va, vb])
                     .add_results(&[vec_ty])

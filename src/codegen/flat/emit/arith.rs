@@ -191,26 +191,11 @@ impl FnEmit<'_> {
             (Some(Some(va)), Some(Some(vb))) if va == vb => Some(va.clone()),
             _ => None,
         } {
-            let op = match (ins.opcode, vecty.elem().is_float()) {
-                (Opcode::Add, true) => "arith.addf",
-                (Opcode::Sub, true) => "arith.subf",
-                (Opcode::Mul, true) => "arith.mulf",
-                (Opcode::Div, true) => "arith.divf",
-                (Opcode::Add, false) => "arith.addi",
-                (Opcode::Sub, false) => "arith.subi",
-                (Opcode::Mul, false) => "arith.muli",
-                (Opcode::Div, false) if vecty.elem().is_signed_int() => "arith.divsi",
-                (Opcode::Div, false) if vecty.elem().is_unsigned_int() => "arith.divui",
-                // The checker allows these on lanes of integers or bools only.
-                (Opcode::BitAnd, false) => "arith.andi",
-                (Opcode::BitOr, false) => "arith.ori",
-                (Opcode::BitXor, false) => "arith.xori",
-                // And the shifts on lanes of integers only.
-                (Opcode::Shl, false) => "arith.shli",
-                (Opcode::Shr, false) if vecty.elem().is_signed_int() => "arith.shrsi",
-                (Opcode::Shr, false) => "arith.shrui",
-                _ => return Err(crate::emitter_gap!()),
-            };
+            // `%` on lanes takes the legacy code generator, which checks each divisor lane.
+            if ins.opcode == Opcode::Rem {
+                return Err(crate::emitter_gap!());
+            }
+            let op = arith_op(ins.opcode, vecty.elem()).ok_or(crate::emitter_gap!())?;
             let a = self.names[ins.operand1.0 as usize].clone();
             let mut b = self.names[ins.operand2.0 as usize].clone();
             if matches!(ins.opcode, Opcode::Shl | Opcode::Shr) {
@@ -299,13 +284,14 @@ impl FnEmit<'_> {
                 &self.vec_of,
                 &self.etypes,
             )?;
-            let op = match ins.opcode {
-                Opcode::Add => "arith.addf",
-                Opcode::Sub => "arith.subf",
-                Opcode::Mul => "arith.mulf",
-                Opcode::Div => "arith.divf",
-                _ => return Err(crate::emitter_gap!()),
-            };
+            // A row of floats: `+`, `-`, `*` or `/` on the vector of its elements.
+            if !matches!(
+                ins.opcode,
+                Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Div
+            ) {
+                return Err(crate::emitter_gap!());
+            }
+            let op = arith_op(ins.opcode, vecty.elem()).ok_or(crate::emitter_gap!())?;
             let n = format!("%v{idx}");
             self.body += &format!("  {n} = {op} {va}, {vb} : {vecty}\n");
             self.names[idx] = n;
@@ -532,15 +518,9 @@ impl FnEmit<'_> {
             }
         };
         if named {
-            let op = match ins.opcode {
-                Opcode::Add => "linalg.add",
-                Opcode::Sub => "linalg.sub",
-                Opcode::Mul => "linalg.mul",
-                // `linalg.div` divides integers with their sign.
-                Opcode::Div if elem.is_unsigned_int() => "linalg.div_unsigned",
-                Opcode::Div => "linalg.div",
-                _ => return Err(crate::emitter_gap!()),
-            };
+            let op = element_op_of(ins.opcode, elem)
+                .and_then(|o| o.linalg)
+                .ok_or(crate::emitter_gap!())?;
             if *elem == ElementType::USize {
                 self.check_usize_elements(idx, ins.opcode, (&a, &ma), (&b, &mb), shape.len());
             }
@@ -608,13 +588,19 @@ impl FnEmit<'_> {
     /// `elementwise_linalg` emits, with `c` as its `outs`.
     pub(crate) fn op_elementwise_into(&mut self, ins: &HirInstruction) -> Lowered<()> {
         let (dst, op) = crate::bytecode::elementwise_into_parts(ins.imm);
-        let op = match op {
-            Some(Opcode::Add) => "linalg.add",
-            Some(Opcode::Sub) => "linalg.sub",
-            Some(Opcode::Mul) => "linalg.mul",
-            Some(Opcode::Div) => "linalg.div",
-            _ => return Err(crate::emitter_gap!()),
-        };
+        // A memref keeps no sign, so the element type comes from the type of `c`.
+        let elem = self
+            .reg_type
+            .get(dst.0 as usize)
+            .copied()
+            .flatten()
+            .and_then(|gid| self.ctx.tensors.get(&gid))
+            .map(|(elem, _)| elem.clone())
+            .ok_or(crate::emitter_gap!())?;
+        let op = op
+            .and_then(|op| element_op_of(op, &elem))
+            .and_then(|o| o.linalg)
+            .ok_or(crate::emitter_gap!())?;
         let operand = |r: usize| -> Lowered<(String, MemrefTy)> {
             let name = self.names.get(r).ok_or(crate::emitter_gap!())?.clone();
             let ty = self

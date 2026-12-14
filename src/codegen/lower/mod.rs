@@ -223,64 +223,33 @@ pub trait MeliorOpInfo {
     fn get_predicate(&self, is_float: bool, is_unsigned: bool) -> Option<i64>;
 }
 
+/// The operator of a `BinaryOp`, as the table of operations names it. `@` on numbers multiplies.
+pub(crate) fn operator_of(op: &BinaryOp) -> crate::codegen::element_op::Operator {
+    use crate::codegen::element_op::Operator;
+    match op {
+        BinaryOp::Add => Operator::Add,
+        BinaryOp::Sub => Operator::Sub,
+        BinaryOp::Mul | BinaryOp::MatMul => Operator::Mul,
+        BinaryOp::Div => Operator::Div,
+        BinaryOp::Rem => Operator::Rem,
+        BinaryOp::BitAnd => Operator::BitAnd,
+        BinaryOp::BitOr => Operator::BitOr,
+        BinaryOp::BitXor => Operator::BitXor,
+        BinaryOp::Shl => Operator::Shl,
+        BinaryOp::Shr => Operator::Shr,
+    }
+}
+
 impl MeliorOpInfo for BinaryOp {
+    /// The `arith` operation, from the table that both code generators read.
     fn get_op_name(&self, is_float: bool, is_unsigned: bool) -> &'static str {
-        match self {
-            BinaryOp::Add => {
-                if is_float {
-                    "arith.addf"
-                } else {
-                    "arith.addi"
-                }
-            }
-            BinaryOp::Sub => {
-                if is_float {
-                    "arith.subf"
-                } else {
-                    "arith.subi"
-                }
-            }
-            BinaryOp::Mul | BinaryOp::MatMul => {
-                if is_float {
-                    "arith.mulf"
-                } else {
-                    "arith.muli"
-                }
-            }
-            BinaryOp::Div => {
-                if is_float {
-                    "arith.divf"
-                } else if is_unsigned {
-                    "arith.divui"
-                } else {
-                    "arith.divsi"
-                }
-            }
-            BinaryOp::Rem => {
-                if is_float {
-                    "arith.remf"
-                } else if is_unsigned {
-                    "arith.remui"
-                } else {
-                    "arith.remsi"
-                }
-            }
-            // One name each: these are bit patterns, so neither signedness nor floatness
-            // enters into the choice. A float operand is refused by the checker (E3030).
-            BinaryOp::BitAnd => "arith.andi",
-            BinaryOp::BitOr => "arith.ori",
-            BinaryOp::BitXor => "arith.xori",
-            BinaryOp::Shl => "arith.shli",
-            // Arithmetic for a signed operand and logical for an unsigned one: the sign bit
-            // is copied only when there is a sign bit to copy.
-            BinaryOp::Shr => {
-                if is_unsigned {
-                    "arith.shrui"
-                } else {
-                    "arith.shrsi"
-                }
-            }
-        }
+        use crate::codegen::element_op::{element_op, NumberKind};
+        element_op(
+            operator_of(self),
+            NumberKind::from_flags(is_float, is_unsigned),
+        )
+        .expect("the checker refuses a bitwise operator or a shift on floats (E3030)")
+        .arith
     }
 
     fn get_predicate(&self, _is_float: bool, _is_unsigned: bool) -> Option<i64> {
@@ -289,46 +258,31 @@ impl MeliorOpInfo for BinaryOp {
 }
 
 impl MeliorOpInfo for RelationalOp {
-    fn get_op_name(&self, is_float: bool, _is_unsigned: bool) -> &'static str {
-        if is_float {
-            "arith.cmpf"
-        } else {
-            "arith.cmpi"
-        }
+    fn get_op_name(&self, is_float: bool, is_unsigned: bool) -> &'static str {
+        comparison_of(self, is_float, is_unsigned).op
     }
 
     fn get_predicate(&self, is_float: bool, is_unsigned: bool) -> Option<i64> {
-        use melior::dialect::arith::{CmpfPredicate as F, CmpiPredicate as I};
-        Some(if is_float {
-            (match self {
-                RelationalOp::Eq => F::Oeq,
-                RelationalOp::Gt => F::Ogt,
-                RelationalOp::Ge => F::Oge,
-                RelationalOp::Lt => F::Olt,
-                RelationalOp::Le => F::Ole,
-                // Unordered: `!=` is the negation of `==`, so a NaN on either side makes it true.
-                RelationalOp::NotEq => F::Une,
-            }) as i64
-        } else if is_unsigned {
-            (match self {
-                RelationalOp::Eq => I::Eq,
-                RelationalOp::NotEq => I::Ne,
-                RelationalOp::Lt => I::Ult,
-                RelationalOp::Le => I::Ule,
-                RelationalOp::Gt => I::Ugt,
-                RelationalOp::Ge => I::Uge,
-            }) as i64
-        } else {
-            (match self {
-                RelationalOp::Eq => I::Eq,
-                RelationalOp::NotEq => I::Ne,
-                RelationalOp::Lt => I::Slt,
-                RelationalOp::Le => I::Sle,
-                RelationalOp::Gt => I::Sgt,
-                RelationalOp::Ge => I::Sge,
-            }) as i64
-        })
+        Some(comparison_of(self, is_float, is_unsigned).code)
     }
+}
+
+/// The comparison for a `RelationalOp`, from the table that both code generators read.
+fn comparison_of(
+    op: &RelationalOp,
+    is_float: bool,
+    is_unsigned: bool,
+) -> crate::codegen::element_op::Comparison {
+    use crate::codegen::element_op::{comparison, NumberKind, Relation};
+    let rel = match op {
+        RelationalOp::Eq => Relation::Eq,
+        RelationalOp::NotEq => Relation::Ne,
+        RelationalOp::Lt => Relation::Lt,
+        RelationalOp::Gt => Relation::Gt,
+        RelationalOp::Le => Relation::Le,
+        RelationalOp::Ge => Relation::Ge,
+    };
+    comparison(rel, NumberKind::from_flags(is_float, is_unsigned))
 }
 
 impl MeliorOpInfo for LogicalOp {
@@ -996,13 +950,13 @@ pub(crate) fn lower_usize_checked<'c>(
     a: melior::ir::Value<'c, 'c>,
     b: melior::ir::Value<'c, 'c>,
 ) -> Result<Option<melior::ir::Value<'c, 'c>>, LowerError> {
-    let name = match op {
-        BinaryOp::Add => "arith.addi",
-        BinaryOp::Sub => "arith.subi",
-        BinaryOp::Mul => "arith.muli",
-        BinaryOp::Shl => "arith.shli",
-        _ => return Ok(None),
-    };
+    if !matches!(
+        op,
+        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Shl
+    ) {
+        return Ok(None);
+    }
+    let name = op.get_op_name(false, true);
     let Some((fits, failure)) = usize_fits(gen, block, op, a, b)? else {
         return Ok(None);
     };
