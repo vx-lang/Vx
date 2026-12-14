@@ -253,8 +253,9 @@ It prints:
 ### Reading only a function's declaration
 
 When you read only a function's declaration, without its body, you can use one rule. If the
-declaration has no borrow clause, assume that the returned reference can point into every
-argument, and into anything an argument points to. For `longer`, this rule gives the same answer
+declaration has no borrow clause, assume that the returned reference can point into any argument
+taken by reference, or into anything an argument points to. A caller cannot tell which one, so all
+of them stay borrowed while the reference is in use. For `longer`, this rule gives the same answer
 as Rust's `'a` on all three references.
 
 The compiler reads the body, so it can find fewer borrows than the rule assumes, as it did for

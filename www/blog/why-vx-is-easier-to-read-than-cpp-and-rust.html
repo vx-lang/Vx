@@ -197,7 +197,8 @@ that the result points into <code>a</code> or <code>b</code>:</p>
 }</code></pre>
 
 <p>A person who reads only the signature can use one rule. With no borrow clause, assume that the
-result can point into every reference argument. For <code>longer</code>, that is what Rust's
+result can point into any argument taken by reference. The caller cannot tell which one, so all of
+them stay borrowed while it uses the result. For <code>longer</code>, that is what Rust's
 <code>'a</code> on all three references says.</p>
 
 <p>The compiler can find fewer borrows in the body. If it sees that a body never returns
@@ -421,7 +422,7 @@ parameters, but not a <code>const</code> of the module. After a <code>const</cod
 <code>&lt;</code> still starts type arguments, so a comparison there needs parentheses.</li>
 <li><strong>No lifetime markers.</strong> The compiler reads a function's body to find what its
 result borrows. After a method call, it cannot follow the borrow, so it assumes that the result
-can point into each argument. A borrow clause then says the rest. A caller can also rely on a fact
+can point into any argument. A borrow clause then says the rest. A caller can also rely on a fact
 that the compiler found in a body but that the signature does not show. An edit to that body can
 then break the caller. A borrow clause puts the fact in the signature, so such an edit fails in the
 function itself.</li>
