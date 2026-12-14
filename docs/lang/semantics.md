@@ -143,6 +143,26 @@ fn main() -> i32 {
 }
 ```
 
+A closure can write what it captures when its body changes a captured local, or when a captured value holds a `&mut`. A call of such a closure borrows the closure as mutable. So two tasks cannot call it at the same time, and no code can call it while a task does. Such a closure is also not `Sync`, so `run_jobs` refuses it:
+
+```vx
+fn main() -> i32 {
+  let mut n : i64 = 0;
+  let g = | | -> void {
+    n += 1;
+  };
+  tasks {
+    spawn {
+      g();
+    };
+    spawn {
+      g(); // E4004: the first task calls `g`
+    };
+  };
+  return 0;
+}
+```
+
 Tasks that must write one place share an atomic, such as `AtomicI32` in `core::sync::atomic`. The rules are T5, S5, S6 and U1 to U4 in [`cpu_tasks_send_sync_and_shared_atomics.md`](../discussions/cpu_tasks_send_sync_and_shared_atomics.md).
 
 ### 2.5 Atomic orders

@@ -1,0 +1,138 @@
+//===- tasks_that_call_closures.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// A task can call a closure that writes a value that it captures, when no other code calls the
+// closure until the task's join. Two tasks can call a closure that only reads what it captures,
+// and so can `run_jobs`. `main` prints the result of each function.
+//
+// CHECK: {{^}}1{{$}}
+// CHECK-NEXT: {{^}}12{{$}}
+// CHECK-NEXT: {{^}}3{{$}}
+// CHECK-NEXT: {{^}}3{{$}}
+// CHECK-NEXT: {{^}}4{{$}}
+// CHECK-NEXT: {{^}}25{{$}}
+
+import core::option;
+import std::sync::jobs;
+import std::vec;
+
+fn one_task_calls_a_closure_that_adds() -> i64 {
+  let mut n : i64 = 0;
+  let g = | | -> void {
+    n += 1;
+  };
+  tasks {
+    spawn {
+      g();
+    };
+  };
+  return n;
+}
+
+fn two_tasks_call_a_closure_that_only_reads() -> i64 {
+  let n : i64 = 5;
+  let t = Tensor<i64, [4]>::fill(1);
+  let g = | | -> i64 {
+    t[0] + n
+  };
+  return tasks {
+    let a = spawn {
+      g()
+    };
+    let b = spawn {
+      g()
+    };
+    a.join() + b.join()
+  };
+}
+
+fn each_pass_joins_its_task() -> i64 {
+  let mut n : i64 = 0;
+  let g = | | -> void {
+    n += 1;
+  };
+  tasks {
+    for _i in 0..3 {
+      let h = spawn {
+        g();
+      };
+      h.join();
+    }
+  };
+  return n;
+}
+
+fn the_block_calls_the_closure_after_the_joins() -> i64 {
+  let mut n : i64 = 0;
+  let g = | | -> void {
+    n += 1;
+  };
+  tasks {
+    let a = spawn {
+      g();
+    };
+    a.join();
+    g();
+  };
+  g();
+  return n;
+}
+
+fn each_task_makes_its_own_closure() -> i64 {
+  return tasks {
+    let a = spawn {
+      let mut n : i64 = 0;
+      let g = | | -> void {
+        n += 1;
+      };
+      g();
+      g();
+      n
+    };
+    let b = spawn {
+      let mut n : i64 = 0;
+      let g = | | -> void {
+        n += 2;
+      };
+      g();
+      n
+    };
+    a.join() + b.join()
+  };
+}
+
+fn run_jobs_with_a_closure_that_only_reads() -> i64 {
+  let mut numbers = Vec<i64>::new();
+  numbers.push(1);
+  numbers.push(2);
+  let base : i64 = 10;
+  let t = Tensor<i64, [4]>::fill(1);
+  let r : Result<Vec<i64>, RunJobsError> = run_jobs(&numbers, 4, | job : &i64 | -> i64 {
+    *job + base + t[0]
+  });
+  match r {
+    Result<Vec<i64>, RunJobsError>::Ok(v) => {
+      return v[0] + v[1];
+    }
+    Result<Vec<i64>, RunJobsError>::Err(_e) => {
+      return -1;
+    }
+  }
+}
+
+fn main() -> i32 {
+  println!("{}", one_task_calls_a_closure_that_adds());
+  println!("{}", two_tasks_call_a_closure_that_only_reads());
+  println!("{}", each_pass_joins_its_task());
+  println!("{}", the_block_calls_the_closure_after_the_joins());
+  println!("{}", each_task_makes_its_own_closure());
+  println!("{}", run_jobs_with_a_closure_that_only_reads());
+  return 0;
+}
