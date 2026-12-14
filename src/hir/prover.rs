@@ -1545,6 +1545,72 @@ pub fn unreachable_fact() -> Expr {
 mod tests {
     use super::*;
 
+    /// Times each query in the folder `VX_BENCH_QUERIES` as `prove` asks it: z3 in a new process,
+    /// and the solver written in Vx in a new session, with the check of vxc and with no cache.
+    /// Prints one `csv,` line for each query and solver: the file, the logic, the solver, the
+    /// microseconds and the answer. `VX_BENCH_ORDER` gives the order of the two solvers.
+    #[test]
+    #[ignore = "timing of z3 and the solver written in Vx; benchmarks/smt_solver/prover_queries.py runs it"]
+    fn bench_queries_against_z3() {
+        use crate::hir::vx_solver::{Answer, Session};
+        let folder = std::env::var("VX_BENCH_QUERIES").expect("set VX_BENCH_QUERIES to a folder");
+        let order = std::env::var("VX_BENCH_ORDER").unwrap_or("z3,vx".into());
+        let mut files: Vec<_> = std::fs::read_dir(&folder)
+            .expect("cannot read the folder of VX_BENCH_QUERIES")
+            .map(|e| {
+                e.expect("cannot read the folder of VX_BENCH_QUERIES")
+                    .path()
+            })
+            .filter(|p| p.extension().is_some_and(|x| x == "smt2"))
+            .collect();
+        files.sort();
+        assert!(!files.is_empty(), "{folder} has no .smt2 file");
+        for path in &files {
+            let text = std::fs::read_to_string(path).expect("cannot read a query");
+            // A query of `VX_SOLVER_QUERIES` has its options and its logic, then its body.
+            let (_, rest) = text
+                .split_once("(set-logic ")
+                .expect("a query has a set-logic");
+            let (logic, rest) = rest.split_once(")\n").expect("a query has a set-logic");
+            let body = rest
+                .split("(check-sat)")
+                .next()
+                .expect("a query has a body");
+            let name = path
+                .file_stem()
+                .expect("a file has a name")
+                .to_string_lossy();
+            for which in order.split(',') {
+                let start = std::time::Instant::now();
+                let answer = if which == "z3" {
+                    let script = format!(
+                        "(set-option :rlimit {Z3_STEP_LIMIT})\n(set-logic {logic})\n{body}(check-sat)\n"
+                    );
+                    match prove_with_z3(&script).expect("z3 did not answer").1 {
+                        Ok(true) => "sat",
+                        Ok(false) => "unsat",
+                        Err(_) => "unknown",
+                    }
+                } else {
+                    let mut session = Session::open().expect("build the library first");
+                    let preamble = vx_preamble(logic);
+                    assert!(
+                        session.run(&preamble).is_empty(),
+                        "{name}: the preamble failed"
+                    );
+                    match session.check_uncached(&preamble, body) {
+                        Ok(Answer::Sat(_)) => "sat",
+                        Ok(Answer::Unsat) => "unsat",
+                        Ok(Answer::Unknown) => "unknown",
+                        Err(_) => "rejected",
+                    }
+                };
+                let us = start.elapsed().as_secs_f64() * 1e6;
+                println!("csv,{name},{logic},{which},{us:.1},{answer}");
+            }
+        }
+    }
+
     #[test]
     fn literal_defaults_do_not_type_unknown_variables() {
         let literal = Expr::Number(NumberExpr::new("255".into(), None, Span::default()));
