@@ -1,0 +1,50 @@
+//===- a_generic_that_holds_another_instance_of_itself_has_a_size.vx - Vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `Pair<Pair<i32>>` holds a `Pair<i32>`, and `Pair<i32>` holds two `i32`. Both are instances
+// of `Pair`, but the size is finite, so the program compiles. `Option<Option<i32>>` and
+// `Wrap<Option<Wrap<i32>>>` also come back to the same struct or enum with a smaller type.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc -j 2 %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: 10
+
+import core::option;
+
+struct Pair<T> {
+  first: T,
+  second: T,
+}
+
+struct Wrap<T> {
+  inner: T,
+}
+
+struct Holder {
+  pairs: Pair<Pair<i32>>,
+  maybe: Option<Option<i32>>,
+  wrapped: Wrap<Option<Wrap<i32>>>,
+}
+
+fn main() -> i32 {
+  let h = Holder {
+    pairs: Pair<Pair<i32>> {
+      first: Pair<i32> {
+        first: 1, second: 2
+      },
+      second: Pair<i32> {
+        first: 3, second: 4
+      }
+    },
+    maybe: Option<Option<i32>>::None,
+    wrapped: Wrap<Option<Wrap<i32>>> {
+      inner: Option<Wrap<i32>>::None
+    }
+  };
+  print!(h.pairs.first.first + h.pairs.first.second + h.pairs.second.first + h.pairs.second.second);
+  return 0;
+}

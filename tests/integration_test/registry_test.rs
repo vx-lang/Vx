@@ -104,11 +104,10 @@ fn test_invalid_cyclic_registry() -> Result<(), String> {
         Err(e) => e,
         _ => return Err("Unexpected match".to_string()),
     };
-    if !(err.contains("Infinite-sized recursive layout detected")) {
-        return Err(
-            "Assertion failed: err.contains(\"Infinite-sized recursive layout detected\")"
-                .to_string(),
-        );
+    if !(err.contains("holds itself by value")) {
+        return Err(format!(
+            "Assertion failed: err.contains(\"holds itself by value\"). Got: {err}"
+        ));
     }
 
     Ok(())
