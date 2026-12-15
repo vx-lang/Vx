@@ -33,14 +33,14 @@ pub fn histogram(counts : &Tensor<u32, [?], Memory::HBM>, keys : &Tensor<u32, [?
   return;
 }
 
-// CHECK-DAG: func.func @count_one(%arg0: memref<?xi32>, %arg1: i32) {
+// CHECK-DAG: func.func @count_one(%arg0: memref<?xi32>, %arg1: i32) attributes {vx.private} {
 fn count_one(counts : &Tensor<u32, [?]>, bin : i32) -> void {
   let _old = atomic_fetch_add_u32(counts, bin, 1u32, AtomicOrdering::Relaxed);
   return;
 }
 
 // It calls a function that changes `counts`, so it changes `counts` too.
-// CHECK-DAG: func.func @count_two(%arg0: memref<?xi32>) {
+// CHECK-DAG: func.func @count_two(%arg0: memref<?xi32>) attributes {vx.private} {
 fn count_two(counts : &Tensor<u32, [?]>) -> void {
   count_one(counts, 0);
   count_one(counts, 1);
@@ -48,7 +48,7 @@ fn count_two(counts : &Tensor<u32, [?]>) -> void {
 }
 
 // It only reads `counts`, so it keeps the mark.
-// CHECK-DAG: func.func @first(%arg0: memref<?xi32> {llvm.readonly}) -> i32 {
+// CHECK-DAG: func.func @first(%arg0: memref<?xi32> {llvm.readonly}) -> i32 attributes {vx.private} {
 fn first(counts : &Tensor<u32, [?]>) -> u32 {
   return counts[0];
 }

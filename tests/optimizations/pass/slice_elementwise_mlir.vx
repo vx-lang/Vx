@@ -21,7 +21,7 @@ fn o_update(mut o : Tensor<f32, [2, 4]>, v : Tensor<f32, [2, 4]>, s : f32) -> i3
 }
 
 // CHECK: module attributes {vx.drops} {
-// CHECK:   func.func @o_update(%arg0: memref<2x4xf32> {vx.owned}, %arg1: memref<2x4xf32> {vx.owned}, %arg2: f32) -> i32 {
+// CHECK:   func.func @o_update(%arg0: memref<2x4xf32> {vx.owned}, %arg1: memref<2x4xf32> {vx.owned}, %arg2: f32) -> i32 attributes {vx.private} {
 // CHECK:     %c0_i32 = arith.constant 0 : i32
 // CHECK:     %0 = arith.index_cast %c0_i32 : i32 to index
 // CHECK:     %c4 = arith.constant 4 : index

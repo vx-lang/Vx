@@ -56,7 +56,7 @@ fn main() -> i32 {
 
 // --emit-llvm stops at the LLVM dialect, where the same function is an llvm.func. The buffer
 // goes to the device runtime, so it is a heap allocation, and the runtime copies it to the NPU.
-// LLVM-LABEL: llvm.func {{(hidden )?}}@test_f32() -> i32
+// LLVM-LABEL: llvm.func internal @test_f32() -> i32
 // LLVM: %[[BUF:.*]] = llvm.call @malloc
 // LLVM: llvm.call @vx_plugin_alloc_and_transfer(%{{.*}}, %[[BUF]],
-// LLVM-LABEL: llvm.func {{(hidden )?}}@test_bf16() -> i32
+// LLVM-LABEL: llvm.func internal @test_bf16() -> i32

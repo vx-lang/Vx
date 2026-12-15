@@ -9,7 +9,8 @@
 // that the parameter is `noalias` and `readonly`. `step_twice` reads `c.step`, calls `print`, and
 // reads `c.step` again. LLVM cannot see into `print`, but it knows that `print` does not change
 // `c.step`, so it loads the field only once. `pass_on` gives its `&` to a function that takes a raw
-// pointer, which can write through it, so the compiler drops both marks of `pass_on`.
+// pointer, which can write through it, so the compiler drops both marks of `pass_on`. `step_twice`
+// is `pub`, so that LLVM keeps it as a function of its own for the checks to read.
 //
 // RUN: vxc %s -O3 --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | opt -passes='default<O3>' -S | FileCheck %s
 // CHECK-LABEL: define {{.*}} @step_twice(ptr noalias {{.*}}readonly
@@ -27,7 +28,7 @@ struct Counter {
   step : i64,
 }
 
-fn step_twice(c : &Counter) -> i64 {
+pub fn step_twice(c : &Counter) -> i64 {
   let first = c.step;
   print(first);
   return first + c.step;
