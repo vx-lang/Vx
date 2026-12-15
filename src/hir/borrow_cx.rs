@@ -194,6 +194,8 @@ pub(crate) struct LoopExits {
     /// `placement_order` when the loop starts. A task that a pass starts runs during the later
     /// passes too.
     pub(crate) order: usize,
+    /// The `transfer`s in the loop that copy a variable from before the loop (W1041).
+    pub(crate) transfers: Vec<crate::hir::check::repeated_transfers::TransferInLoop>,
 }
 
 /// How many borrows the `break` and `continue` statements gave the innermost loop so far.

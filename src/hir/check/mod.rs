@@ -49,6 +49,7 @@ pub mod projection;
 pub mod range_quantifiers;
 pub mod raw;
 pub mod region_traffic;
+pub mod repeated_transfers;
 pub mod safe_mlir;
 pub mod subgroup_registers;
 pub mod tasks;

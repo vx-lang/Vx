@@ -16,7 +16,7 @@ the test suite has one, a program that triggers it.
 
 ## Contents
 
-- [Warnings](#warnings) — `W1001`–`W1040` (31 codes)
+- [Warnings](#warnings) — `W1001`–`W1041` (32 codes)
 - [Parser Errors](#parser-errors) — `E1001`–`E1014` (14 codes)
 - [Name Resolution Errors](#name-resolution-errors) — `E2001`–`E2007` (7 codes)
 - [Type Errors](#type-errors) — `E3001`–`E3075` (73 codes)
@@ -63,6 +63,7 @@ Reported without stopping the compile. A warning means the program is accepted b
 | [`W1038`](/errors/W1038/) | A `tasks` block that can fail, whose value nothing uses. When the block fails, the code after it goes on, and nothing sees the error. |
 | [`W1039`](/errors/W1039/) | `?n` gives an extent the name of a constant or a const parameter. In the function, `n` is the extent, so the function cannot use the constant. |
 | [`W1040`](/errors/W1040/) | The SMT solver could not start, so the compiler could not prove a condition that needs it. The warning gives the reason once for the compile, and each failed proof gives its own error. `VX_SOLVER=z3` uses z3 in place of the solver written in Vx. |
+| [`W1041`](/errors/W1041/) | A `transfer` in a loop of host code copies a variable that the loop does not change, so each pass makes the same copy. A copy from a GPU also waits for the GPU. Put the `transfer` before the loop. A loop that borrows the variable or gives it to a function gets no warning, because a function can change it through a `&`. |
 
 ## Parser Errors
 
@@ -308,4 +309,4 @@ Raised when a `requires`, `ensures` or `invariant` clause cannot be discharged, 
 
 ______________________________________________________________________
 
-217 diagnostics.
+218 diagnostics.

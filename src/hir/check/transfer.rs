@@ -2647,6 +2647,8 @@ impl<'a> TypeChecker<'a> {
                 Some(crate::diagnostic::SourceSpan::from_ast_span(&t.span)),
             );
         }
+        let target = Self::format_memory_place(&edge.target_mem, &edge.target_device);
+        self.note_transfer_in_a_loop(&t.expr, target, &t.span);
         if edge.path.len() > 2 {
             return self.stage_multi_hop(expr, edge, relaxed, consume);
         }
