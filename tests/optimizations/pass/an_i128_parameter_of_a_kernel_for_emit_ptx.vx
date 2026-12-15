@@ -1,0 +1,46 @@
+//===- an_i128_parameter_of_a_kernel_for_emit_ptx.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Another program launches a kernel that `--emit-ptx` writes, and the CUDA driver reads the size
+// of each parameter from the kernel. So the `i128` parameter `m` stays one parameter of 16 bytes.
+// A kernel that a Vx program launches gets `m` in two 64-bit parts.
+//
+// RUN: vxc %s --emit-ptx -o %t.ptx
+// RUN: FileCheck %s --check-prefix=JSON < %t.json
+// RUN: FileCheck %s --check-prefix=PTX < %t.ptx
+// JSON: "element": "i128",
+// JSON-NEXT: "kind": "scalar",
+// JSON-NEXT: "mutable": false,
+// JSON-NEXT: "name": "m",
+// PTX: .entry high_part(
+// PTX: .param .u64 high_part_param_4,
+// PTX-NEXT: .param .align 16 .b8 high_part_param_5[16]
+// PTX-NEXT: )
+
+Memory CPU_DRAM {}
+Memory DEV {
+  within: Memory::CPU_DRAM, capacity: 1 GiB, bandwidth: 100 GB/s, managed: cached, scope: device
+}
+Topology Gpu {
+  arch: nvptx64,
+  levels: [blocks(max_lanes: 1024, memory: cta), lanes(memory: thread)],
+  memory: Memory::DEV,
+  visible: [Memory::DEV],
+  transfer Memory::CPU_DRAM -> Memory::DEV : 10 GB/s,
+  transfer Memory::DEV -> Memory::CPU_DRAM : 10 GB/s
+}
+
+pub fn high_part(y : &mut Tensor<f32, [128], Memory::DEV>, m : i128) -> void {
+  spawn on(Topology::Gpu) {
+    for b in 0..4 across blocks {
+      for l in 0..32 across lanes(32) {
+        y[b * 32 + l] = ((m >> 64) as i64) as f32;
+      }
+    }
+  }
+  return;
+}
