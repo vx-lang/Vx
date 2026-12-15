@@ -1,0 +1,341 @@
+// RUN: env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_pqc --package vx_pqc=packages/vx_pqc %s --run < packages/vx_pqc/tests/acvp/sha2.txt 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning --implicit-check-not=FAIL
+//
+// `vx_pqc::sha2` gives the hashes of NIST's ACVP test vectors for SHA-224, SHA-256, SHA-384,
+// SHA-512, SHA-512/224 and SHA-512/256. The program reads the vectors from standard input, and
+// prints how many passed. packages/vx_pqc/tests/acvp/sha2_vectors.py made sha2.txt from NIST's
+// files. It describes the records, and which vectors sha2.txt keeps.
+// packages/vx_pqc/tests/acvp/run_all_sha2.sh runs every vector.
+//
+// Some messages have a length in bits that is not a whole number of bytes. Their last bits are
+// the high bits of their last byte. The program hashes each such message again, with the other
+// bits of that byte set to 1, and the hash must not change.
+//
+// CHECK: SHA-224: 43 passed, 0 failed. Monte Carlo: 100 passed, 0 failed. Large data: 0 passed, 0 failed.
+// CHECK: SHA-256: 10 passed, 0 failed. Monte Carlo: 100 passed, 0 failed. Large data: 0 passed, 0 failed.
+// CHECK: SHA-384: 49 passed, 0 failed. Monte Carlo: 100 passed, 0 failed. Large data: 0 passed, 0 failed.
+// CHECK: SHA-512: 23 passed, 0 failed. Monte Carlo: 100 passed, 0 failed. Large data: 0 passed, 0 failed.
+// CHECK: SHA-512/224: 53 passed, 0 failed. Monte Carlo: 100 passed, 0 failed. Large data: 0 passed, 0 failed.
+// CHECK: SHA-512/256: 31 passed, 0 failed. Monte Carlo: 100 passed, 0 failed. Large data: 0 passed, 0 failed.
+// CHECK: every vector passed
+
+import core::convert;
+import core::result;
+import core::slice;
+import std::io;
+import std::root;
+import std::vec;
+import vx_pqc::sha2;
+
+const SPACE : u8 = 32u8;
+const NEWLINE : u8 = 10u8;
+
+// The records of the vectors, one on each line.
+struct Records {
+  text : Vec<u8>,
+  at : i32,
+}
+
+fn hex_digit(c : u8) -> u8 {
+  if c >= 97u8 {
+    return c - 87u8;
+  }
+  if c >= 65u8 {
+    return c - 55u8;
+  }
+  return c - 48u8;
+}
+
+impl Records {
+  // Skips the spaces, and gives the start and the end of the next word of the line.
+  fn word(self : &mut Records) -> (i32, i32) {
+    let n = self.text.len();
+    while self.at < n && self.text[self.at] == SPACE {
+      self.at = self.at + 1;
+    }
+    let start = self.at;
+    while self.at < n && self.text[self.at] != SPACE && self.text[self.at] != NEWLINE {
+      self.at = self.at + 1;
+    }
+    return (start, self.at);
+  }
+
+  // The first letter of the next word, or 0 at the end of the line.
+  fn kind(self : &mut Records) -> u8 {
+    let (start, end) = self.word();
+    if end == start {
+      return 0u8;
+    }
+    return self.text[start];
+  }
+
+  fn number(self : &mut Records) -> i64 {
+    let (start, end) = self.word();
+    let mut value : i64 = 0;
+    for i in start..end {
+      value = value * 10 + i64::from(self.text[i] - 48u8);
+    }
+    return value;
+  }
+
+  // The bytes of the next word, in hex. `-` is no bytes.
+  fn bytes(self : &mut Records) -> Vec<u8> {
+    let (start, end) = self.word();
+    let mut out = Vec<u8>::new();
+    let mut i = start;
+    while i + 1 < end {
+      out.push(hex_digit(self.text[i]) * 16u8 + hex_digit(self.text[i + 1]));
+      i = i + 2;
+    }
+    return out;
+  }
+
+  fn next_line(self : &mut Records) -> void {
+    let n = self.text.len();
+    while self.at < n && self.text[self.at] != NEWLINE {
+      self.at = self.at + 1;
+    }
+    if self.at < n {
+      self.at = self.at + 1;
+    }
+  }
+
+  fn at_end(self : &Records) -> bool {
+    return self.at >= self.text.len();
+  }
+}
+
+fn print_name(algorithm : i64) -> void {
+  if algorithm == 1 {
+    print!("SHA-224");
+  } else if algorithm == 2 {
+    print!("SHA-256");
+  } else if algorithm == 3 {
+    print!("SHA-384");
+  } else if algorithm == 4 {
+    print!("SHA-512");
+  } else if algorithm == 5 {
+    print!("SHA-512/224");
+  } else {
+    print!("SHA-512/256");
+  }
+}
+
+// SHA-224 or SHA-256.
+fn small(algorithm : i64) -> Sha256 {
+  if algorithm == 1 {
+    return Sha256::sha224();
+  }
+  return Sha256::sha256();
+}
+
+// SHA-384, SHA-512, SHA-512/224 or SHA-512/256.
+fn large(algorithm : i64) -> Sha512 {
+  if algorithm == 3 {
+    return Sha512::sha384();
+  }
+  if algorithm == 4 {
+    return Sha512::sha512();
+  }
+  if algorithm == 5 {
+    return Sha512::sha512_224();
+  }
+  return Sha512::sha512_256();
+}
+
+// The hash of the first `bits` bits of `message`.
+fn hash(algorithm : i64, message : &Vec<u8>, bits : i64) -> Vec<u8> {
+  let whole = (bits / 8) as i32;
+  let rest = (bits % 8) as i32;
+  let mut last = 0u8;
+  if rest != 0 {
+    last = message[whole];
+  }
+  if algorithm <= 2 {
+    let mut s = small(algorithm);
+    s.absorb(&message.slice(0, whole));
+    return s.finish_bits(last, rest);
+  }
+  let mut s = large(algorithm);
+  s.absorb(&message.slice(0, whole));
+  return s.finish_bits(last, rest);
+}
+
+fn same(a : &Vec<u8>, b : &Vec<u8>) -> bool {
+  if a.len() != b.len() {
+    return false;
+  }
+  for i in 0..a.len() {
+    if a[i] != b[i] {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn append(out : &mut Vec<u8>, v : &Vec<u8>) -> void {
+  for i in 0..v.len() {
+    out.push(v[i]);
+  }
+}
+
+fn copy(v : &Vec<u8>) -> Vec<u8> {
+  let mut out = Vec<u8>::with_capacity(v.len());
+  append(&mut out, v);
+  return out;
+}
+
+// How many vectors of each kind passed and failed, for each algorithm.
+struct Counts {
+  passed : Tensor<i64, [18]>,
+  failed : Tensor<i64, [18]>,
+}
+
+// Where the count of a kind of vector of an algorithm is.
+fn slot(algorithm : i64, kind : i64) -> i32 {
+  return (3 * (algorithm - 1) + kind) as i32;
+}
+
+const ONE_HASH : i64 = 0;
+const MONTE_CARLO : i64 = 1;
+const LARGE_DATA : i64 = 2;
+
+impl Counts {
+  fn add(self : &mut Counts, algorithm : i64, kind : i64, test : i64, ok : bool) -> void {
+    let at = slot(algorithm, kind);
+    if ok {
+      self.passed[at] = self.passed[at] + 1;
+    } else {
+      self.failed[at] = self.failed[at] + 1;
+      print!("FAIL ");
+      print_name(algorithm);
+      println!(" test {}", test);
+    }
+  }
+}
+
+// A Monte Carlo test: each message is the three hashes before it, and each 1000th hash is a
+// result. The alternate test cuts each message to the length of the seed, or adds zero bytes up
+// to it.
+fn monte_carlo(r : &mut Records, counts : &mut Counts, algorithm : i64, test : i64, alternate : bool, seed : Vec<u8>) -> void {
+  let length = seed.len();
+  let mut md = seed;
+  for _j in 0..100 {
+    let mut a = copy(&md);
+    let mut b = copy(&md);
+    let mut c = md;
+    for _i in 0..1000 {
+      let mut message = Vec<u8>::with_capacity(3 * c.len() + length);
+      append(&mut message, &a);
+      append(&mut message, &b);
+      append(&mut message, &c);
+      if alternate {
+        if message.len() > length {
+          message.truncate(length);
+        }
+        while message.len() < length {
+          message.push(0u8);
+        }
+      }
+      let next = hash(algorithm, &message, i64::from(8 * message.len()));
+      a = b;
+      b = c;
+      c = next;
+    }
+    md = c;
+    r.next_line();
+    let _r = r.kind();
+    let want = r.bytes();
+    counts.add(algorithm, MONTE_CARLO, test, same(&md, &want));
+  }
+}
+
+// A large data test: `part` again and again, until the message has `bits` bits.
+fn large_data(algorithm : i64, part : &Vec<u8>, bits : i64) -> Vec<u8> {
+  let mut block = Vec<u8>::with_capacity(1048576);
+  for i in 0..1048576 {
+    block.push(part[i % part.len()]);
+  }
+  let whole = block.slice(0, 1048576);
+  let mut left = bits / 8;
+  if algorithm <= 2 {
+    let mut s = small(algorithm);
+    while left >= 1048576 {
+      s.absorb(&whole);
+      left = left - 1048576;
+    }
+    s.absorb(&block.slice(0, left as i32));
+    return s.finish();
+  }
+  let mut s = large(algorithm);
+  while left >= 1048576 {
+    s.absorb(&whole);
+    left = left - 1048576;
+  }
+  s.absorb(&block.slice(0, left as i32));
+  return s.finish();
+}
+
+fn main(root : Root) -> i32 {
+  let mut input = root.stdin;
+  let mut text = Vec<u8>::new();
+  let _read = input.read_to_end(&mut text).unwrap();
+  let mut r = Records {
+    text : text, at : 0
+  };
+  let mut counts = Counts {
+    passed : Tensor<i64, [18]>::new(), failed : Tensor<i64, [18]>::new()
+  };
+  while !r.at_end() {
+    let kind = r.kind();
+    if kind == 72u8 {
+      // H: one message and its hash.
+      let algorithm = r.number();
+      let test = r.number();
+      let bits = r.number();
+      let message = r.bytes();
+      let want = r.bytes();
+      let mut ok = same(&hash(algorithm, &message, bits), &want);
+      if bits % 8 != 0 {
+        let at = (bits / 8) as i32;
+        let after = (255u32 >> ((bits % 8) as u32)) as u8;
+        let mut other = copy(&message);
+        let _old = other.set(at, message[at] | after);
+        ok = ok && same(&hash(algorithm, &other, bits), &want);
+      }
+      counts.add(algorithm, ONE_HASH, test, ok);
+    } else if kind == 77u8 {
+      // M: a Monte Carlo test, and its 100 results on the next lines.
+      let algorithm = r.number();
+      let test = r.number();
+      let alternate = r.number() == 1;
+      let seed = r.bytes();
+      monte_carlo(&mut r, &mut counts, algorithm, test, alternate, seed);
+    } else if kind == 76u8 {
+      // L: a large data test.
+      let algorithm = r.number();
+      let test = r.number();
+      let part = r.bytes();
+      let bits = r.number();
+      let want = r.bytes();
+      counts.add(algorithm, LARGE_DATA, test, same(&large_data(algorithm, &part, bits), &want));
+    } else if kind != 35u8 && kind != 0u8 {
+      println!("FAIL: a record of an unknown kind, {}", kind);
+    }
+    r.next_line();
+  }
+  let mut failures : i64 = 0;
+  for algorithm in 1..7 {
+    let a = i64::from(algorithm);
+    print_name(a);
+    println!(": {} passed, {} failed. Monte Carlo: {} passed, {} failed. Large data: {} passed, {} failed.",
+    counts.passed[slot(a, ONE_HASH)], counts.failed[slot(a, ONE_HASH)],
+    counts.passed[slot(a, MONTE_CARLO)], counts.failed[slot(a, MONTE_CARLO)],
+    counts.passed[slot(a, LARGE_DATA)], counts.failed[slot(a, LARGE_DATA)]);
+    failures = failures + counts.failed[slot(a, ONE_HASH)] + counts.failed[slot(a, MONTE_CARLO)]
+    + counts.failed[slot(a, LARGE_DATA)];
+  }
+  if failures == 0 {
+    println!("every vector passed");
+  }
+  return 0;
+}
