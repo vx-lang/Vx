@@ -613,6 +613,8 @@ function, or a closure.
 
 Vx uses a **linear type discipline** for resource-owning types. A linear value must be used exactly once — using it consumes it, and any subsequent use is a compile-time error. This statically prevents double-free, use-after-free, and resource leaks.
 
+A value must not move while a borrow of it is in use (E4007). The value of a `let` holds what its earlier parts borrow while its later parts run. So in `let a = keep(&mut t, consume(t));`, the move of `t` is an error. A later part may still read `t`, as in `let a = keep(&mut t, t.len());`.
+
 ### Linear Types (consumed on use)
 
 A tensor's shape is part of its type and is never optional: `Tensor<f32, []>` is a scalar,
