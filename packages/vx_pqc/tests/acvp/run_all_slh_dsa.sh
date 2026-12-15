@@ -1,7 +1,7 @@
 #!/bin/bash
-# Runs every NIST ACVP vector of SLH-DSA with SHAKE, for the internal and the pure interfaces,
-# through vx_pqc::slh_dsa. The test suite runs only the selection in slh_dsa.txt. This script
-# downloads NIST's files, about 70 MB, so it needs the network.
+# Runs every NIST ACVP vector of SLH-DSA with SHAKE, for the internal functions, pure SLH-DSA and
+# HashSLH-DSA, through vx_pqc::slh_dsa. The test suite runs only the selection in slh_dsa.txt.
+# This script downloads NIST's files, about 70 MB, so it needs the network.
 #
 # Usage: packages/vx_pqc/tests/acvp/run_all_slh_dsa.sh [<vxc>]
 #
