@@ -1183,28 +1183,27 @@ impl<'a> TypeChecker<'a> {
         if *op != BinaryOp::Rem && !bitwise && !shift {
             return true;
         }
-        // A vector takes `&`, `|` and `^` lane by lane, on lanes of integers or bools, and the
-        // shifts on lanes of integers. It has no `%` yet. `<<` on a `usize` lane could set the
-        // top bit, and only a scalar `<<` checks for that.
+        // A left shift can set the top bit of a `usize`. Only a scalar shift checks for that.
         let shifts_lanes = |e: &ElementType| {
             e.is_signed_int()
                 || (e.is_unsigned_int() && !(*op == BinaryOp::Shl && *e == ElementType::USize))
         };
-        // A shaped tensor takes them on each element, with the rule for one element.
-        let elements = |t: &Type| match Self::as_tensor_operand(t) {
-            Some((e, dims, _)) if !dims.is_empty() => Some(e.clone()),
-            _ => None,
+        // Vectors and shaped tensors follow the same rule for each element.
+        let elements = |t: &Type| match t {
+            Type::Simd(e, _) => Some(e.clone()),
+            _ => Self::as_tensor_operand(t)
+                .filter(|(_, dims, _)| !dims.is_empty())
+                .map(|(e, _, _)| e.clone()),
         };
-        let admissible = |t: &Type| match (t, Self::single_value_elem(t)) {
-            (Type::Simd(e, _), _) => (bitwise && !e.is_float()) || (shift && shifts_lanes(e)),
-            (_, None) => match elements(t) {
+        let admissible = |t: &Type| match Self::single_value_elem(t) {
+            None => match elements(t) {
                 Some(ElementType::Bool) => bitwise,
                 Some(e) if shift => shifts_lanes(&e),
                 Some(e) => !(bitwise && e.is_float()),
                 None => false,
             },
-            (_, Some(ElementType::Bool)) => bitwise,
-            (_, Some(e)) => !((bitwise || shift) && e.is_float()),
+            Some(ElementType::Bool) => bitwise,
+            Some(e) => !((bitwise || shift) && e.is_float()),
         };
         if admissible(lhs_ty) && admissible(rhs_ty) {
             return true;
@@ -1216,7 +1215,6 @@ impl<'a> TypeChecker<'a> {
         } else {
             "two numbers"
         };
-        let is_vector = |t: &Type| matches!(t, Type::Simd(..));
         let message = if *op == BinaryOp::Shl && matches!(lhs_ty, Type::Simd(ElementType::USize, _))
         {
             format!(
@@ -1229,13 +1227,6 @@ impl<'a> TypeChecker<'a> {
                 "`<<` does not take tensors of `usize`: an element could get its top bit set, \
                  which a `usize` never has. Use elements of `u64`, got {} and {}",
                 lhs_ty, rhs_ty
-            )
-        } else if *op == BinaryOp::Rem && (is_vector(lhs_ty) || is_vector(rhs_ty)) {
-            format!(
-                "`{}` does not take vectors yet, got {} and {}",
-                binary_op_symbol(op),
-                lhs_ty,
-                rhs_ty
             )
         } else {
             format!(

@@ -1,0 +1,85 @@
+// RUN: vx-opt %s --pass-pipeline="builtin.module(vx-check-integer-division)" | FileCheck %s
+// RUN: vx-opt %s --pass-pipeline="builtin.module(vx-check-integer-division,convert-vx-to-standard)" | FileCheck %s --check-prefix=STD
+
+module {
+  // Before folding, a constant divisor can still be a broadcast.
+  // CHECK-LABEL: func.func @safe_broadcast(
+  // CHECK-NOT: cf.assert
+  // CHECK: arith.remsi
+  func.func @safe_broadcast(%a: vector<4xi32>) -> vector<4xi32> {
+    %c3 = arith.constant 3 : i32
+    %b = vector.broadcast %c3 : i32 to vector<4xi32>
+    %r = arith.remsi %a, %b : vector<4xi32>
+    return %r : vector<4xi32>
+  }
+
+  // A CPU spawn checks each element. The same division in a GPU spawn
+  // must stay a named operation, without a loop that checks its inputs.
+  // CHECK-LABEL: func.func @tensor_division(
+  // CHECK: vx.spawn topology(0)
+  // CHECK: scf.for
+  // CHECK: cf.assert {{.*}}, "attempt to divide by zero"
+  // CHECK: linalg.generic
+  // CHECK: vx.spawn topology(979280916)
+  // CHECK-NOT: scf.for
+  // CHECK-NOT: cf.assert
+  // CHECK: linalg.div ins
+  func.func @tensor_division(%a: memref<4xi32>, %b: memref<4xi32>, %out: memref<4xi32>) {
+    vx.spawn topology(0) {
+      linalg.div ins(%a, %b : memref<4xi32>, memref<4xi32>) outs(%out : memref<4xi32>)
+      vx.yield
+    }
+    vx.spawn topology(979280916) {
+      linalg.div ins(%a, %b : memref<4xi32>, memref<4xi32>) outs(%out : memref<4xi32>)
+      vx.yield
+    } {arch = "spirv64", topo_name = "Dev"}
+    return
+  }
+
+  // STD-LABEL: func.func @const_rem_overflow(
+  // STD: cf.assert {{.*}}, "attempt to calculate the remainder with overflow"
+  func.func @const_rem_overflow() -> vector<4xi32> {
+    %a = arith.constant dense<-2147483648> : vector<4xi32>
+    %b = arith.constant dense<-1> : vector<4xi32>
+    %r = arith.remsi %a, %b : vector<4xi32>
+    return %r : vector<4xi32>
+  }
+
+  // The host keeps both checks. The GPU copy keeps only the user's assertion.
+  // STD-LABEL: func.func @gpu_helper(
+  // STD: cf.assert {{.*}}, "attempt to divide by zero"
+  // STD: cf.assert {{.*}}, "attempt to divide with overflow"
+  // STD: arith.divsi
+  func.func @gpu_helper(%a: vector<4xi32>, %b: vector<4xi32>) -> vector<4xi32> {
+    %q = arith.divsi %a, %b : vector<4xi32>
+    return %q : vector<4xi32>
+  }
+
+  // CHECK-LABEL: func.func @gpu_caller(
+  // CHECK: vx.spawn topology(979280916)
+  // CHECK: cf.assert {{.*}}, "user assert stays"
+  // CHECK-NOT: cf.assert
+  // CHECK: arith.remsi
+  func.func @gpu_caller(%a: vector<4xi32>, %b: vector<4xi32>, %cond: i1, %out: memref<4xi32>) {
+    %c0 = arith.constant 0 : index
+    vx.spawn topology(979280916) {
+      cf.assert %cond, "user assert stays"
+      %q = func.call @gpu_helper(%a, %b) : (vector<4xi32>, vector<4xi32>) -> vector<4xi32>
+      %r = arith.remsi %q, %b : vector<4xi32>
+      %e = vector.extract %r[0] : i32 from vector<4xi32>
+      memref.store %e, %out[%c0] : memref<4xi32>
+      vx.yield
+    } {arch = "spirv64", topo_name = "Dev"}
+    return
+  }
+
+  // STD: gpu.module @vx_kernels
+  // STD-LABEL: func.func private @gpu_helper(
+  // STD-NOT: vector.reduction
+  // STD-NOT: cf.assert
+  // STD: arith.divsi
+  // STD-LABEL: gpu.func @vx_npu_kernel_{{[0-9]+}}(
+  // STD: cf.assert {{.*}}, "user assert stays"
+  // STD-NOT: cf.assert
+  // STD: arith.remsi
+}

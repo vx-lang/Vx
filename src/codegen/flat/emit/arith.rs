@@ -191,10 +191,6 @@ impl FnEmit<'_> {
             (Some(Some(va)), Some(Some(vb))) if va == vb => Some(va.clone()),
             _ => None,
         } {
-            // `%` on lanes takes the legacy code generator, which checks each divisor lane.
-            if ins.opcode == Opcode::Rem {
-                return Err(crate::emitter_gap!());
-            }
             let op = arith_op(ins.opcode, vecty.elem()).ok_or(crate::emitter_gap!())?;
             let a = self.names[ins.operand1.0 as usize].clone();
             let mut b = self.names[ins.operand2.0 as usize].clone();

@@ -1,0 +1,386 @@
+// RUN: env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_pqc --package vx_pqc=packages/vx_pqc %s --run < packages/vx_pqc/tests/acvp/slh_dsa.txt 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning --implicit-check-not=FAIL
+//
+// `vx_pqc::slh_dsa` makes the key pairs and the signatures of NIST's ACVP test vectors for
+// SLH-DSA with SHAKE, and gives their results for the signatures to check. The vectors use the
+// internal functions, pure SLH-DSA, and HashSLH-DSA with each of its 12 hash functions. The program
+// reads the vectors from standard input, and prints how many passed.
+// packages/vx_pqc/tests/acvp/slh_dsa_vectors.py made slh_dsa.txt from NIST's files. It describes
+// the records, and which vectors slh_dsa.txt keeps. packages/vx_pqc/tests/acvp/run_all_slh_dsa.sh
+// runs every vector. `--no-trusted-code vx_pqc` stops the compile if the package has trusted
+// code, such as an `unsafe` block, an `mlir!` block or a C function.
+//
+// The program also checks each signature that it makes. The signature must be valid, and it must
+// not be valid after a change to its first byte (in R), to a byte of the FORS signature, to its
+// last byte (in the hypertree signature), or to the message, or when it is one byte shorter.
+//
+// CHECK: SLH-DSA-SHAKE-128s: key pairs 2 passed, 0 failed. Signatures 6 passed, 0 failed. Checks 9 passed, 0 failed.
+// CHECK: SLH-DSA-SHAKE-128f: key pairs 2 passed, 0 failed. Signatures 9 passed, 0 failed. Checks 0 passed, 0 failed.
+// CHECK: SLH-DSA-SHAKE-192s: key pairs 2 passed, 0 failed. Signatures 6 passed, 0 failed. Checks 0 passed, 0 failed.
+// CHECK: SLH-DSA-SHAKE-192f: key pairs 2 passed, 0 failed. Signatures 7 passed, 0 failed. Checks 0 passed, 0 failed.
+// CHECK: SLH-DSA-SHAKE-256s: key pairs 2 passed, 0 failed. Signatures 6 passed, 0 failed. Checks 0 passed, 0 failed.
+// CHECK: SLH-DSA-SHAKE-256f: key pairs 2 passed, 0 failed. Signatures 10 passed, 0 failed. Checks 0 passed, 0 failed.
+// CHECK: Checks of the new signatures: 264 passed, 0 failed.
+// CHECK: every vector passed
+
+import core::convert;
+import core::result;
+import core::slice;
+import std::io;
+import std::root;
+import std::vec;
+import vx_pqc::sha3;
+import vx_pqc::slh_dsa;
+
+const SPACE : u8 = 32u8;
+const NEWLINE : u8 = 10u8;
+
+// The records of the vectors, one on each line.
+struct Records {
+  text : Vec<u8>,
+  at : i32,
+}
+
+fn hex_digit(c : u8) -> u8 {
+  if c >= 97u8 {
+    return c - 87u8;
+  }
+  if c >= 65u8 {
+    return c - 55u8;
+  }
+  return c - 48u8;
+}
+
+impl Records {
+  // Skips the spaces, and gives the start and the end of the next word of the line.
+  fn word(self : &mut Records) -> (i32, i32) {
+    let n = self.text.len();
+    while self.at < n && self.text[self.at] == SPACE {
+      self.at = self.at + 1;
+    }
+    let start = self.at;
+    while self.at < n && self.text[self.at] != SPACE && self.text[self.at] != NEWLINE {
+      self.at = self.at + 1;
+    }
+    return (start, self.at);
+  }
+
+  // The first letter of the next word, or 0 at the end of the line.
+  fn kind(self : &mut Records) -> u8 {
+    let (start, end) = self.word();
+    if end == start {
+      return 0u8;
+    }
+    return self.text[start];
+  }
+
+  fn number(self : &mut Records) -> i64 {
+    let (start, end) = self.word();
+    let mut value : i64 = 0;
+    for i in start..end {
+      value = value * 10 + i64::from(self.text[i] - 48u8);
+    }
+    return value;
+  }
+
+  // The bytes of the next word, in hex. `-` is no bytes.
+  fn bytes(self : &mut Records) -> Vec<u8> {
+    let (start, end) = self.word();
+    let mut out = Vec<u8>::new();
+    let mut i = start;
+    while i + 1 < end {
+      out.push(hex_digit(self.text[i]) * 16u8 + hex_digit(self.text[i + 1]));
+      i = i + 2;
+    }
+    return out;
+  }
+
+  fn next_line(self : &mut Records) -> void {
+    let n = self.text.len();
+    while self.at < n && self.text[self.at] != NEWLINE {
+      self.at = self.at + 1;
+    }
+    if self.at < n {
+      self.at = self.at + 1;
+    }
+  }
+
+  fn at_end(self : &Records) -> bool {
+    return self.at >= self.text.len();
+  }
+}
+
+fn params(set : i64) -> SlhDsa {
+  if set == 1 {
+    return SlhDsa::shake_128s();
+  }
+  if set == 2 {
+    return SlhDsa::shake_128f();
+  }
+  if set == 3 {
+    return SlhDsa::shake_192s();
+  }
+  if set == 4 {
+    return SlhDsa::shake_192f();
+  }
+  if set == 5 {
+    return SlhDsa::shake_256s();
+  }
+  return SlhDsa::shake_256f();
+}
+
+fn print_name(set : i64) -> void {
+  print!("SLH-DSA-SHAKE-");
+  if set == 1 {
+    print!("128s");
+  } else if set == 2 {
+    print!("128f");
+  } else if set == 3 {
+    print!("192s");
+  } else if set == 4 {
+    print!("192f");
+  } else if set == 5 {
+    print!("256s");
+  } else {
+    print!("256f");
+  }
+}
+
+fn same(a : &Vec<u8>, b : &Vec<u8>) -> bool {
+  if a.len() != b.len() {
+    return false;
+  }
+  for i in 0..a.len() {
+    if a[i] != b[i] {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn all(v : &Vec<u8>) -> Slice<u8> {
+  return v.slice(0, v.len());
+}
+
+// Bytes `from` to `to` of `v`.
+fn part(v : &Vec<u8>, from : i32, to : i32) -> Vec<u8> {
+  let mut out = Vec<u8>::with_capacity(to - from + 1);
+  for i in from..to {
+    out.push(v[i]);
+  }
+  return out;
+}
+
+// A copy of `v` with one bit of byte `at` changed.
+fn changed(v : &Vec<u8>, at : i32) -> Vec<u8> {
+  let mut out = part(v, 0, v.len());
+  let _old = out.set(at, v[at] ^ 1u8);
+  return out;
+}
+
+const KEY_PAIR : i64 = 0;
+const SIGNATURE : i64 = 1;
+const CHECK : i64 = 2;
+
+// How many vectors of each kind passed and failed, for each parameter set.
+struct Counts {
+  passed : Tensor<i64, [18]>,
+  failed : Tensor<i64, [18]>,
+  own_passed : i64,
+  own_failed : i64,
+}
+
+fn slot(set : i64, kind : i64) -> i32 {
+  return (3 * (set - 1) + kind) as i32;
+}
+
+impl Counts {
+  fn add(self : &mut Counts, set : i64, kind : i64, test : i64, ok : bool) -> void {
+    let at = slot(set, kind);
+    if ok {
+      self.passed[at] = self.passed[at] + 1;
+    } else {
+      self.failed[at] = self.failed[at] + 1;
+      print!("FAIL ");
+      print_name(set);
+      println!(" test {}", test);
+    }
+  }
+
+  fn add_own(self : &mut Counts, set : i64, test : i64, what : *const i8, ok : bool) -> void {
+    if ok {
+      self.own_passed = self.own_passed + 1;
+    } else {
+      self.own_failed = self.own_failed + 1;
+      print!("FAIL ");
+      print_name(set);
+      println!(" test {}: the check of the new signature {}", test, what);
+    }
+  }
+}
+
+// The hash function of HashSLH-DSA whose OID ends in `n`.
+fn pre_hash_of(n : i64) -> SlhPreHash {
+  if n == 1 {
+    return SlhPreHash::Sha256;
+  }
+  if n == 2 {
+    return SlhPreHash::Sha384;
+  }
+  if n == 3 {
+    return SlhPreHash::Sha512;
+  }
+  if n == 4 {
+    return SlhPreHash::Sha224;
+  }
+  if n == 5 {
+    return SlhPreHash::Sha512_224;
+  }
+  if n == 6 {
+    return SlhPreHash::Sha512_256;
+  }
+  if n == 7 {
+    return SlhPreHash::Sha3_224;
+  }
+  if n == 8 {
+    return SlhPreHash::Sha3_256;
+  }
+  if n == 9 {
+    return SlhPreHash::Sha3_384;
+  }
+  if n == 10 {
+    return SlhPreHash::Sha3_512;
+  }
+  if n == 11 {
+    return SlhPreHash::Shake128;
+  }
+  return SlhPreHash::Shake256;
+}
+
+const INTERNAL : i64 = 0;
+const PURE : i64 = 1;
+
+// The interface of a test, and the hash function of HashSLH-DSA.
+struct Interface {
+  kind : i64,
+  hash : i64,
+}
+
+// Whether `sig` is a signature of `message` with the interface of the test.
+fn check(p : &SlhDsa, how : &Interface, message : &Vec<u8>, ctx : &Vec<u8>, sig : &Vec<u8>, pk : &Vec<u8>) -> bool {
+  if how.kind == INTERNAL {
+    return p.verify_internal(&all(message), &all(sig), &all(pk));
+  }
+  if how.kind == PURE {
+    return p.verify(&all(message), &all(sig), &all(ctx), &all(pk));
+  }
+  return p.hash_verify(&all(message), &all(sig), &all(ctx), &pre_hash_of(how.hash), &all(pk));
+}
+
+// Checks a signature that the program made: it is valid, and a change to it or to the message
+// makes it not valid.
+fn check_own(counts : &mut Counts, set : i64, test : i64, how : &Interface, message : &Vec<u8>, ctx : &Vec<u8>, sig : &Vec<u8>, pk : &Vec<u8>) -> void {
+  let p = params(set);
+  counts.add_own(set, test, "is valid", check(&p, how, message, ctx, sig, pk));
+  counts.add_own(set, test, "with a change to R is not valid", !check(&p, how, message, ctx, &changed(sig, 0), pk));
+  // The FORS signature starts after R, which has n bytes, and n is half of the public key.
+  let fors_byte = pk.len() / 2 + 1;
+  counts.add_own(set, test, "with a change to FORS is not valid", !check(&p, how, message, ctx, &changed(sig, fors_byte), pk));
+  counts.add_own(set, test, "with a change to its last byte is not valid", !check(&p, how, message, ctx, &changed(sig, sig.len() - 1), pk));
+  let mut other = changed(message, 0);
+  if message.len() == 0 {
+    other.push(0u8);
+  }
+  counts.add_own(set, test, "of another message is not valid", !check(&p, how, &other, ctx, sig, pk));
+  let shorter = part(sig, 0, sig.len() - 1);
+  counts.add_own(set, test, "one byte shorter is not valid", !check(&p, how, message, ctx, &shorter, pk));
+}
+
+fn main(root : Root) -> i32 {
+  let mut input = root.stdin;
+  let mut text = Vec<u8>::new();
+  let _read = input.read_to_end(&mut text).unwrap();
+  let mut r = Records {
+    text : text, at : 0
+  };
+  let mut counts = Counts {
+    passed : Tensor<i64, [18]>::new(), failed : Tensor<i64, [18]>::new(), own_passed : 0, own_failed : 0
+  };
+  while !r.at_end() {
+    let kind = r.kind();
+    if kind == 75u8 {
+      // K: a key pair from three seeds.
+      let set = r.number();
+      let test = r.number();
+      let sk_seed = r.bytes();
+      let sk_prf = r.bytes();
+      let pk_seed = r.bytes();
+      let want_sk = r.bytes();
+      let want_pk = r.bytes();
+      let (sk, pk) = params(set).keygen_internal(&all(&sk_seed), &all(&sk_prf), &all(&pk_seed));
+      counts.add(set, KEY_PAIR, test, same(&sk, &want_sk) && same(&pk, &want_pk));
+    } else if kind == 83u8 {
+      // S: a signature, and the hash of the one that NIST gives.
+      let set = r.number();
+      let test = r.number();
+      let how = Interface {
+        kind : r.number(), hash : r.number()
+      };
+      let message = r.bytes();
+      let ctx = r.bytes();
+      let mut addrnd = r.bytes();
+      let sk = r.bytes();
+      let want = r.bytes();
+      let p = params(set);
+      // The secret key is SK.seed, SK.prf, PK.seed and PK.root, n bytes each.
+      let n = sk.len() / 4;
+      if addrnd.len() == 0 {
+        // The deterministic variant uses the public seed.
+        addrnd = part(&sk, 2 * n, 3 * n);
+      }
+      let mut sig = Vec<u8>::new();
+      if how.kind == INTERNAL {
+        sig = p.sign_internal(&all(&message), &all(&sk), &all(&addrnd));
+      } else if how.kind == PURE {
+        sig = p.sign(&all(&message), &all(&ctx), &all(&sk), &all(&addrnd));
+      } else {
+        sig = p.hash_sign(&all(&message), &all(&ctx), &pre_hash_of(how.hash), &all(&sk), &all(&addrnd));
+      }
+      let got = shake256(&all(&sig), 32);
+      counts.add(set, SIGNATURE, test, sig.len() == p.signature_bytes() && same(&got, &want));
+      let pk = part(&sk, 2 * n, 4 * n);
+      check_own(&mut counts, set, test, &how, &message, &ctx, &sig, &pk);
+    } else if kind == 86u8 {
+      // V: a signature to check, and whether it is valid.
+      let set = r.number();
+      let test = r.number();
+      let how = Interface {
+        kind : r.number(), hash : r.number()
+      };
+      let message = r.bytes();
+      let ctx = r.bytes();
+      let pk = r.bytes();
+      let sig = r.bytes();
+      let valid = r.number() == 1;
+      counts.add(set, CHECK, test, check(&params(set), &how, &message, &ctx, &sig, &pk) == valid);
+    } else if kind != 35u8 && kind != 0u8 {
+      println!("FAIL: a record of an unknown kind, {}", kind);
+    }
+    r.next_line();
+  }
+  let mut failures : i64 = counts.own_failed;
+  for set in 1..7 {
+    let s = i64::from(set);
+    print_name(s);
+    println!(": key pairs {} passed, {} failed. Signatures {} passed, {} failed. Checks {} passed, {} failed.",
+    counts.passed[slot(s, KEY_PAIR)], counts.failed[slot(s, KEY_PAIR)],
+    counts.passed[slot(s, SIGNATURE)], counts.failed[slot(s, SIGNATURE)],
+    counts.passed[slot(s, CHECK)], counts.failed[slot(s, CHECK)]);
+    failures = failures + counts.failed[slot(s, KEY_PAIR)] + counts.failed[slot(s, SIGNATURE)]
+    + counts.failed[slot(s, CHECK)];
+  }
+  println!("Checks of the new signatures: {} passed, {} failed.", counts.own_passed, counts.own_failed);
+  if failures == 0 {
+    println!("every vector passed");
+  }
+  return 0;
+}
