@@ -1,6 +1,6 @@
 #!/bin/bash
-# Runs every NIST ACVP vector of SHA3-256, SHA3-512, SHAKE128 and SHAKE256 through vx_pqc::sha3,
-# also the large data tests, which hash 1 to 8 GiB each. The test suite runs only the selection in
+# Runs every NIST ACVP vector of SHA3-224, SHA3-256, SHA3-384, SHA3-512, SHAKE128 and SHAKE256
+# through vx_pqc::sha3, also the large data tests, which hash 1 to 8 GiB each. The test suite runs only the selection in
 # sha3.txt. This script downloads NIST's files, so it needs the network.
 #
 # Usage: packages/vx_pqc/tests/acvp/run_all.sh [<vxc>]
@@ -21,7 +21,7 @@ here=$(dirname "$0")
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-for folder in SHA3-256-2.0 SHA3-512-2.0 SHAKE-128-1.0 SHAKE-256-1.0; do
+for folder in SHA3-224-2.0 SHA3-256-2.0 SHA3-384-2.0 SHA3-512-2.0 SHAKE-128-1.0 SHAKE-256-1.0; do
     mkdir -p "$work/$folder"
     curl -sSfL -o "$work/$folder/internalProjection.json" \
         "https://raw.githubusercontent.com/usnistgov/ACVP-Server/$commit/gen-val/json-files/$folder/internalProjection.json"

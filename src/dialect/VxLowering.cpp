@@ -811,6 +811,53 @@ static Value runTimeTripBeforeSpawn(Operation *spawn, Region &body,
   return trip;
 }
 
+/// Gives `body` the 64-bit pieces of each captured integer wider than 64 bits,
+/// low piece first, and joins them at the start of `body`. The runtime passes
+/// a kernel's scalar arguments with libffi and over the network, and both know
+/// no integer wider than 64 bits.
+static void splitWideIntegerCaptures(Operation *spawn, Region &body,
+                                     PatternRewriter &rewriter) {
+  SetVector<Value> captures;
+  getUsedValuesDefinedAbove(body, captures);
+  Location loc = spawn->getLoc();
+  Type i64 = rewriter.getI64Type();
+  for (Value cap : captures) {
+    auto type = dyn_cast<IntegerType>(cap.getType());
+    if (!type || type.getWidth() <= 64)
+      continue;
+    unsigned count = (type.getWidth() + 63) / 64;
+    SmallVector<Value> pieces;
+    {
+      OpBuilder::InsertionGuard guard(rewriter);
+      rewriter.setInsertionPoint(spawn);
+      for (unsigned k = 0; k < count; ++k) {
+        Value shifted = cap;
+        if (k > 0)
+          shifted = rewriter.create<arith::ShRUIOp>(
+              loc, cap,
+              rewriter.create<arith::ConstantIntOp>(loc, type, 64 * k));
+        pieces.push_back(rewriter.create<arith::TruncIOp>(loc, i64, shifted));
+      }
+    }
+    OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPointToStart(&body.front());
+    Value joined;
+    for (unsigned k = 0; k < count; ++k) {
+      Value piece = rewriter.create<arith::ExtUIOp>(loc, type, pieces[k]);
+      if (k == 0) {
+        joined = piece;
+        continue;
+      }
+      piece = rewriter.create<arith::ShLIOp>(
+          loc, piece, rewriter.create<arith::ConstantIntOp>(loc, type, 64 * k));
+      joined = rewriter.create<arith::OrIOp>(loc, joined, piece);
+    }
+    rewriter.replaceUsesWithIf(cap, joined, [&](OpOperand &use) {
+      return body.isAncestor(use.getOwner()->getParentRegion());
+    });
+  }
+}
+
 /// A launch size as source text, from the parameters of `func` and numbers,
 /// for the `--emit-ptx` manifest: `(rows + 3) / 4`. Empty when the size comes
 /// from anything else.
@@ -1173,6 +1220,10 @@ struct SpawnOpLowering : public OpRewritePattern<SpawnOp> {
               return spawnBody.isAncestor(use.getOwner()->getParentRegion());
             });
       }
+      // A kernel that `--emit-ptx` writes keeps a wide parameter: another
+      // program launches it, and CUDA reads the width from the kernel.
+      if (!op->getParentOfType<ModuleOp>()->hasAttr("vx.export_kernels"))
+        splitWideIntegerCaptures(op, spawnBody, rewriter);
       captures.clear();
       getUsedValuesDefinedAbove(spawnBody, captures);
     }
@@ -10046,7 +10097,7 @@ static int32_t dtypeCode(Type t) {
     case 32:
       return 4;
     default:
-      return 5; // i64, and any wider integer, widened to i64 on the slot
+      return 5; // i64. A wider integer element also gets 5.
     }
   }
   return 0;
@@ -10883,7 +10934,13 @@ struct LaunchOpLowering : public OpRewritePattern<vx::LaunchOp> {
 
         tag = slotBit | (rank << 16) | (dtypeCode(elemTy) << 8);
       } else {
-        // Scalar: device_args[i] points directly to the value.
+        // Scalar: device_args[i] points directly to the value. The outliner
+        // split each wider integer into 64-bit pieces. With `--emit-ptx`, it
+        // did not, and no program runs this launch.
+        if (argTy.isIntOrFloat() && argTy.getIntOrFloatBitWidth() > 64 &&
+            !module->hasAttr("vx.export_kernels"))
+          llvm::report_fatal_error("a kernel scalar argument is wider than "
+                                   "64 bits, and the runtime cannot pass it");
         Value scalarAlloc = rewriter.create<LLVM::AllocaOp>(
             loc, llvmPtrType, argTy, one, /*alignment=*/0);
         rewriter.create<LLVM::StoreOp>(loc, arg, scalarAlloc);
