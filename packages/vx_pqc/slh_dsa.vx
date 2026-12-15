@@ -1,0 +1,712 @@
+//===- slh_dsa.vx - Vx Compiler --------------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// SLH-DSA of FIPS 205 with SHAKE: the parameter sets SHAKE-128s, 128f, 192s, 192f, 256s and 256f.
+// A signature signs the message with a few-time key (FORS). A hypertree of one-time WOTS+ keys
+// signs the public key of FORS, layer after layer, up to the root in the public key. Every step
+// is a SHAKE256 hash, so the security of the scheme rests only on SHAKE256.
+//
+// The functions have the names and the steps of the algorithms of FIPS 205. The number of each
+// algorithm is in the comment above its function.
+//===----------------------------------------------------------------------===//
+import core::convert;
+import core::marker;
+import core::num;
+import core::slice;
+import std::vec;
+import vx_pqc::sha3;
+
+// The types of address of FIPS 205, section 4.2.
+const SLH_WOTS_HASH : u32 = 0u32;
+const SLH_WOTS_PK : u32 = 1u32;
+const SLH_TREE : u32 = 2u32;
+const SLH_FORS_TREE : u32 = 3u32;
+const SLH_FORS_ROOTS : u32 = 4u32;
+const SLH_WOTS_PRF : u32 = 5u32;
+const SLH_FORS_PRF : u32 = 6u32;
+
+/// A parameter set of SLH-DSA, from table 2 of FIPS 205. Make one with `shake_128s` and the
+/// other functions of the same form.
+struct SlhDsa {
+  // The bytes of each hash.
+  n : i32,
+  // The height of the hypertree, its number of layers, and the height of the tree of each layer.
+  h : i32,
+  d : i32,
+  hp : i32,
+  // The height of each FORS tree, and the number of FORS trees.
+  a : i32,
+  k : i32,
+  // The bytes of the message digest.
+  m : i32,
+}
+
+impl Copy for SlhDsa {}
+
+impl SlhDsa {
+  /// SLH-DSA-SHAKE-128s: small signatures (7856 bytes), slow to sign.
+  pub fn shake_128s() -> SlhDsa {
+    return SlhDsa {
+      n : 16, h : 63, d : 7, hp : 9, a : 12, k : 14, m : 30
+    };
+  }
+
+  /// SLH-DSA-SHAKE-128f: fast to sign, larger signatures (17088 bytes).
+  pub fn shake_128f() -> SlhDsa {
+    return SlhDsa {
+      n : 16, h : 66, d : 22, hp : 3, a : 6, k : 33, m : 34
+    };
+  }
+
+  /// SLH-DSA-SHAKE-192s: signatures of 16224 bytes.
+  pub fn shake_192s() -> SlhDsa {
+    return SlhDsa {
+      n : 24, h : 63, d : 7, hp : 9, a : 14, k : 17, m : 39
+    };
+  }
+
+  /// SLH-DSA-SHAKE-192f: signatures of 35664 bytes.
+  pub fn shake_192f() -> SlhDsa {
+    return SlhDsa {
+      n : 24, h : 66, d : 22, hp : 3, a : 8, k : 33, m : 42
+    };
+  }
+
+  /// SLH-DSA-SHAKE-256s: signatures of 29792 bytes.
+  pub fn shake_256s() -> SlhDsa {
+    return SlhDsa {
+      n : 32, h : 64, d : 8, hp : 8, a : 14, k : 22, m : 47
+    };
+  }
+
+  /// SLH-DSA-SHAKE-256f: signatures of 49856 bytes.
+  pub fn shake_256f() -> SlhDsa {
+    return SlhDsa {
+      n : 32, h : 68, d : 17, hp : 4, a : 9, k : 35, m : 49
+    };
+  }
+
+  // The number of hashes in a WOTS+ key: 2n digits of the message and 3 of its checksum.
+  fn wots_len(self : &SlhDsa) -> i32 {
+    return 2 * self.n + 3;
+  }
+
+  /// The bytes of a public key: the public seed and the root of the hypertree.
+  pub fn public_key_bytes(self : &SlhDsa) -> i32 {
+    return 2 * self.n;
+  }
+
+  /// The bytes of a secret key: the secret seed, the secret PRF key and the public key.
+  pub fn secret_key_bytes(self : &SlhDsa) -> i32 {
+    return 4 * self.n;
+  }
+
+  /// The bytes of a signature.
+  pub fn signature_bytes(self : &SlhDsa) -> i32 {
+    return (1 + self.k * (1 + self.a) + self.h + self.d * self.wots_len()) * self.n;
+  }
+
+  // The SHAKE256 hashes of one key pair.
+  fn hashes(self : &SlhDsa, pk_seed : &Slice<u8>) -> SlhHashes {
+    return SlhHashes {
+      p : *self, w : self.n / 8, seed : SlhValue::read(pk_seed, 0, self.n / 8)
+    };
+  }
+
+  /// Algorithm 18: the key pair of three seeds of n bytes. It gives the secret key and the public
+  /// key.
+  pub fn keygen_internal(self : &SlhDsa, sk_seed : &Slice<u8>, sk_prf : &Slice<u8>, pk_seed : &Slice<u8>) -> (Vec<u8>, Vec<u8>) {
+    if sk_seed.len() != self.n || sk_prf.len() != self.n || pk_seed.len() != self.n {
+      panic("SLH-DSA: each seed of a key pair has n bytes");
+    }
+    let hashes = self.hashes(pk_seed);
+    let mut adrs = SlhAddress::zero();
+    adrs.layer = (self.d - 1) as u32;
+    let root = hashes.xmss_node(SlhValue::read(sk_seed, 0, hashes.w), 0u32, self.hp, &mut adrs);
+    let mut sk = Vec<u8>::with_capacity(4 * self.n);
+    append(&mut sk, sk_seed);
+    append(&mut sk, sk_prf);
+    append(&mut sk, pk_seed);
+    root.push(&mut sk, hashes.w);
+    let mut pk = Vec<u8>::with_capacity(2 * self.n);
+    append(&mut pk, pk_seed);
+    root.push(&mut pk, hashes.w);
+    return (sk, pk);
+  }
+
+  // The index of the tree and of the leaf in the digest of a message: steps 7 to 10 of
+  // algorithm 19. The first bytes of the digest are the message of FORS.
+  fn tree_and_leaf(self : &SlhDsa, digest : &Vec<u8>) -> (u64, u32) {
+    let md_bytes = (self.k * self.a + 7) / 8;
+    let tree_bits = self.h - self.hp;
+    let tree_bytes = (tree_bits + 7) / 8;
+    let mut tree = 0u64;
+    for i in 0..tree_bytes {
+      tree = (tree << 8u64) | u64::from(digest[md_bytes + i]);
+    }
+    if tree_bits < 64 {
+      tree = tree & ((1u64 << (tree_bits as u64)) - 1u64);
+    }
+    let mut leaf = 0u32;
+    for i in 0..((self.hp + 7) / 8) {
+      leaf = (leaf << 8u32) | u32::from(digest[md_bytes + tree_bytes + i]);
+    }
+    leaf = leaf & ((1u32 << (self.hp as u32)) - 1u32);
+    return (tree, leaf);
+  }
+
+  // H_msg: SHAKE256(R || PK.seed || PK.root || M), m bytes. `pk` holds PK.seed and PK.root.
+  fn digest(self : &SlhDsa, r : &Slice<u8>, pk : &Slice<u8>, message : &Slice<u8>) -> Vec<u8> {
+    let mut sponge = Keccak::shake256();
+    sponge.absorb(r);
+    sponge.absorb(pk);
+    sponge.absorb(message);
+    let mut out = Vec<u8>::with_capacity(self.m);
+    sponge.squeeze(&mut out, self.m);
+    return out;
+  }
+
+  /// Algorithm 19: the signature of `message` with the secret key `sk`. `addrnd` is n random
+  /// bytes. The deterministic variant of SLH-DSA passes the public seed, `sk[2n..3n]`.
+  pub fn sign_internal(self : &SlhDsa, message : &Slice<u8>, sk : &Slice<u8>, addrnd : &Slice<u8>) -> Vec<u8> {
+    let n = self.n;
+    if sk.len() != 4 * n || addrnd.len() != n {
+      panic("SLH-DSA: a secret key has 4n bytes, and addrnd has n bytes");
+    }
+    let hashes = self.hashes(&sk.slice(2 * n, 3 * n));
+    let sk_seed = SlhValue::read(sk, 0, hashes.w);
+    // R = PRF_msg(SK.prf, addrnd, M) = SHAKE256(SK.prf || addrnd || M), n bytes.
+    let mut sig = Vec<u8>::with_capacity(self.signature_bytes());
+    let mut prf = Keccak::shake256();
+    prf.absorb(&sk.slice(n, 2 * n));
+    prf.absorb(addrnd);
+    prf.absorb(message);
+    prf.squeeze(&mut sig, n);
+    let digest = self.digest(&sig.slice(0, n), &sk.slice(2 * n, 4 * n), message);
+    let (tree, leaf) = self.tree_and_leaf(&digest);
+    let md = digest.slice(0, (self.k * self.a + 7) / 8);
+    let mut adrs = SlhAddress::zero();
+    adrs.tree = tree;
+    adrs.set_type_and_clear(SLH_FORS_TREE);
+    adrs.pair = leaf;
+    hashes.fors_sign(&md, sk_seed, &mut adrs, &mut sig);
+    let pk_fors = hashes.fors_pk_from_sig(&sig.slice(0, sig.len()), n, &md, &mut adrs);
+    hashes.ht_sign(pk_fors, sk_seed, tree, leaf, &mut sig);
+    return sig;
+  }
+
+  /// Algorithm 20: whether `sig` is a signature of `message` for the public key `pk`.
+  pub fn verify_internal(self : &SlhDsa, message : &Slice<u8>, sig : &Slice<u8>, pk : &Slice<u8>) -> bool {
+    let n = self.n;
+    if sig.len() != self.signature_bytes() || pk.len() != 2 * n {
+      return false;
+    }
+    let hashes = self.hashes(pk);
+    let digest = self.digest(&sig.slice(0, n), pk, message);
+    let (tree, leaf) = self.tree_and_leaf(&digest);
+    let md = digest.slice(0, (self.k * self.a + 7) / 8);
+    let mut adrs = SlhAddress::zero();
+    adrs.tree = tree;
+    adrs.set_type_and_clear(SLH_FORS_TREE);
+    adrs.pair = leaf;
+    let pk_fors = hashes.fors_pk_from_sig(sig, n, &md, &mut adrs);
+    let ht_at = n + self.k * (1 + self.a) * n;
+    return hashes.ht_verify(pk_fors, sig, ht_at, tree, leaf, SlhValue::read(pk, n, hashes.w));
+  }
+
+  /// Algorithm 22, pure SLH-DSA: the signature of `message` with the context string `ctx`, of
+  /// at most 255 bytes. `addrnd` is as in `sign_internal`.
+  pub fn sign(self : &SlhDsa, message : &Slice<u8>, ctx : &Slice<u8>, sk : &Slice<u8>, addrnd : &Slice<u8>) -> Vec<u8> {
+    if ctx.len() > 255 {
+      panic("SLH-DSA: a context string has at most 255 bytes");
+    }
+    let full = with_context(message, ctx);
+    return self.sign_internal(&full.slice(0, full.len()), sk, addrnd);
+  }
+
+  /// Algorithm 24, pure SLH-DSA: whether `sig` is a signature of `message` with the context
+  /// string `ctx` for the public key `pk`.
+  pub fn verify(self : &SlhDsa, message : &Slice<u8>, sig : &Slice<u8>, ctx : &Slice<u8>, pk : &Slice<u8>) -> bool {
+    if ctx.len() > 255 {
+      return false;
+    }
+    let full = with_context(message, ctx);
+    return self.verify_internal(&full.slice(0, full.len()), sig, pk);
+  }
+}
+
+// The message that pure SLH-DSA signs: the byte 0, the length of the context, the context and the
+// message.
+fn with_context(message : &Slice<u8>, ctx : &Slice<u8>) -> Vec<u8> {
+  let mut full = Vec<u8>::with_capacity(2 + ctx.len() + message.len());
+  full.push(0u8);
+  full.push(ctx.len() as u8);
+  append(&mut full, ctx);
+  append(&mut full, message);
+  return full;
+}
+
+fn append(out : &mut Vec<u8>, bytes : &Slice<u8>) -> void {
+  for i in 0..bytes.len() {
+    out.push(bytes[i]);
+  }
+}
+
+// A hash of n bytes, in n / 8 words of 8 bytes. The first byte is the lowest byte of w0, as in
+// the lanes of Keccak. The words past n / 8 are 0.
+struct SlhValue {
+  w0 : u64,
+  w1 : u64,
+  w2 : u64,
+  w3 : u64,
+}
+
+impl Copy for SlhValue {}
+
+fn word_at(bytes : &Slice<u8>, at : i32) -> u64 {
+  let mut w = 0u64;
+  for i in 0..8 {
+    w = w | (u64::from(bytes[at + i]) << ((8 * i) as u64));
+  }
+  return w;
+}
+
+impl SlhValue {
+  // The `words` words of `bytes` from `at`.
+  fn read(bytes : &Slice<u8>, at : i32, words : i32) -> SlhValue {
+    let mut v = SlhValue {
+      w0 : word_at(bytes, at), w1 : word_at(bytes, at + 8), w2 : 0u64, w3 : 0u64
+    };
+    if words > 2 {
+      v.w2 = word_at(bytes, at + 16);
+    }
+    if words > 3 {
+      v.w3 = word_at(bytes, at + 24);
+    }
+    return v;
+  }
+
+  // The first `words` lanes of a Keccak state.
+  fn take(s : &Tensor<u64, [25]>, words : i32) -> SlhValue {
+    let mut v = SlhValue {
+      w0 : s[0], w1 : s[1], w2 : 0u64, w3 : 0u64
+    };
+    if words > 2 {
+      v.w2 = s[2];
+    }
+    if words > 3 {
+      v.w3 = s[3];
+    }
+    return v;
+  }
+
+  // Puts the value in lanes `at` to `at + words - 1` of a Keccak state.
+  fn put(self : &SlhValue, s : &mut Tensor<u64, [25]>, at : i32, words : i32) -> void {
+    s[at] = self.w0;
+    s[at + 1] = self.w1;
+    if words > 2 {
+      s[at + 2] = self.w2;
+    }
+    if words > 3 {
+      s[at + 3] = self.w3;
+    }
+  }
+
+  fn push(self : &SlhValue, out : &mut Vec<u8>, words : i32) -> void {
+    push_word(out, self.w0);
+    push_word(out, self.w1);
+    if words > 2 {
+      push_word(out, self.w2);
+    }
+    if words > 3 {
+      push_word(out, self.w3);
+    }
+  }
+
+  // Byte j of the value.
+  fn byte(self : &SlhValue, j : i32) -> i32 {
+    let mut w = self.w0;
+    if j >= 24 {
+      w = self.w3;
+    } else if j >= 16 {
+      w = self.w2;
+    } else if j >= 8 {
+      w = self.w1;
+    }
+    return ((w >> ((8 * (j % 8)) as u64)) & 255u64) as i32;
+  }
+
+  fn same(self : &SlhValue, other : &SlhValue) -> bool {
+    return self.w0 == other.w0 && self.w1 == other.w1 && self.w2 == other.w2 && self.w3 == other.w3;
+  }
+}
+
+/// The address ADRS of FIPS 205, section 4.2: 32 bytes that make each hash of a key pair
+/// different. Each field is written in big-endian order.
+struct SlhAddress {
+  // Bytes 0 to 3: the layer of the hypertree.
+  layer : u32,
+  // Bytes 4 to 15: the tree in its layer. The first 4 bytes are always 0.
+  tree : u64,
+  // Bytes 16 to 19: the type of the address, one of the SLH_ constants.
+  kind : u32,
+  // Bytes 20 to 23: the key pair address.
+  pair : u32,
+  // Bytes 24 to 27: the chain address, or the tree height.
+  chain : u32,
+  // Bytes 28 to 31: the hash address, or the tree index.
+  hash : u32,
+}
+
+impl Copy for SlhAddress {}
+
+impl SlhAddress {
+  fn zero() -> SlhAddress {
+    return SlhAddress {
+      layer : 0u32, tree : 0u64, kind : 0u32, pair : 0u32, chain : 0u32, hash : 0u32
+    };
+  }
+
+  // Sets the type, and clears the last 12 bytes.
+  fn set_type_and_clear(self : &mut SlhAddress, kind : u32) -> void {
+    self.kind = kind;
+    self.pair = 0u32;
+    self.chain = 0u32;
+    self.hash = 0u32;
+  }
+
+  // The 32 bytes as 4 words, as `SlhValue` keeps bytes.
+  fn word(self : &SlhAddress, i : i32) -> u64 {
+    if i == 0 {
+      return u64::from(self.layer.swap_bytes());
+    }
+    if i == 1 {
+      return self.tree.swap_bytes();
+    }
+    if i == 2 {
+      return u64::from(self.kind.swap_bytes()) | (u64::from(self.pair.swap_bytes()) << 32u64);
+    }
+    return u64::from(self.chain.swap_bytes()) | (u64::from(self.hash.swap_bytes()) << 32u64);
+  }
+}
+
+// The hash functions of FIPS 205, section 11.1, for one public seed. Each one is SHAKE256 of the
+// public seed, the address and the input.
+struct SlhHashes {
+  p : SlhDsa,
+  // The words of a hash: n / 8.
+  w : i32,
+  seed : SlhValue,
+}
+
+impl SlhHashes {
+  // SHAKE256(PK.seed || ADRS || x), or with `two`, SHAKE256(PK.seed || ADRS || x || y). This is
+  // F, PRF and H. The input has at most 3n + 32 = 128 bytes, so it is one block of 136 bytes, and
+  // one permutation gives the hash.
+  fn one_block(self : &SlhHashes, adrs : &SlhAddress, x : SlhValue, y : SlhValue, two : bool) -> SlhValue {
+    let w = self.w;
+    let mut s : Tensor<u64, [25]> = Tensor<u64, [25]>::new();
+    self.seed.put(&mut s, 0, w);
+    for i in 0..4 {
+      s[w + i] = adrs.word(i);
+    }
+    x.put(&mut s, w + 4, w);
+    let mut end = 2 * w + 4;
+    if two {
+      y.put(&mut s, end, w);
+      end = end + w;
+    }
+    // The padding of SHAKE: its domain bits after the input, and a 1 in the last bit of the block.
+    s[end] = s[end] ^ u64::from(SHAKE_DOMAIN);
+    s[16] = s[16] ^ 0x8000000000000000u64;
+    keccak_f1600(&mut s);
+    return SlhValue::take(&s, w);
+  }
+
+  fn f(self : &SlhHashes, adrs : &SlhAddress, x : SlhValue) -> SlhValue {
+    return self.one_block(adrs, x, x, false);
+  }
+
+  fn h(self : &SlhHashes, adrs : &SlhAddress, left : SlhValue, right : SlhValue) -> SlhValue {
+    return self.one_block(adrs, left, right, true);
+  }
+
+  // PRF(PK.seed, SK.seed, ADRS) has the same form as F.
+  fn prf(self : &SlhHashes, adrs : &SlhAddress, sk_seed : SlhValue) -> SlhValue {
+    return self.one_block(adrs, sk_seed, sk_seed, false);
+  }
+
+  // T_l: SHAKE256(PK.seed || ADRS || values), where `values` holds l hashes.
+  fn t(self : &SlhHashes, adrs : &SlhAddress, values : &Vec<u8>) -> SlhValue {
+    let mut head = Vec<u8>::with_capacity(self.p.n + 32);
+    self.seed.push(&mut head, self.w);
+    for i in 0..4 {
+      push_word(&mut head, adrs.word(i));
+    }
+    let mut sponge = Keccak::shake256();
+    sponge.absorb(&head.slice(0, head.len()));
+    sponge.absorb(&values.slice(0, values.len()));
+    let mut out = Vec<u8>::with_capacity(self.p.n);
+    sponge.squeeze(&mut out, self.p.n);
+    return SlhValue::read(&out.slice(0, out.len()), 0, self.w);
+  }
+
+  // Algorithm 5: `steps` steps of a WOTS+ hash chain from step `start`.
+  fn chain(self : &SlhHashes, x : SlhValue, start : i32, steps : i32, adrs : &mut SlhAddress) -> SlhValue {
+    let mut t = x;
+    for j in start..(start + steps) {
+      adrs.hash = j as u32;
+      t = self.f(adrs, t);
+    }
+    return t;
+  }
+
+  // Steps 1 to 7 of algorithm 7: the digits of base 16 of the message, then of its checksum.
+  fn wots_digits(self : &SlhHashes, message : SlhValue) -> Vec<i32> {
+    let mut digits = Vec<i32>::with_capacity(self.p.wots_len());
+    let mut csum = 0;
+    for j in 0..self.p.n {
+      let b = message.byte(j);
+      digits.push(b >> 4);
+      digits.push(b & 15);
+      csum = csum + 30 - (b >> 4) - (b & 15);
+    }
+    // The checksum has at most 12 bits. FIPS 205 shifts it left by 4 bits and takes the first 3
+    // digits of its 2 bytes, so the digits are its 3 groups of 4 bits.
+    digits.push((csum >> 8) & 15);
+    digits.push((csum >> 4) & 15);
+    digits.push(csum & 15);
+    return digits;
+  }
+
+  // The secret key address of WOTS+ and FORS, and the address of the public key of WOTS+: the
+  // address with another type, and the same key pair.
+  fn with_type(self : &SlhHashes, adrs : &SlhAddress, kind : u32) -> SlhAddress {
+    let mut other = *adrs;
+    other.set_type_and_clear(kind);
+    other.pair = adrs.pair;
+    return other;
+  }
+
+  // Algorithm 6: the public key of the WOTS+ key at `adrs`.
+  fn wots_pk_gen(self : &SlhHashes, sk_seed : SlhValue, adrs : &mut SlhAddress) -> SlhValue {
+    let mut sk_adrs = self.with_type(adrs, SLH_WOTS_PRF);
+    let pk_adrs = self.with_type(adrs, SLH_WOTS_PK);
+    let len = self.p.wots_len();
+    let mut ends = Vec<u8>::with_capacity(len * self.p.n);
+    for i in 0..len {
+      sk_adrs.chain = i as u32;
+      let sk = self.prf(&sk_adrs, sk_seed);
+      adrs.chain = i as u32;
+      self.chain(sk, 0, 15, adrs).push(&mut ends, self.w);
+    }
+    return self.t(&pk_adrs, &ends);
+  }
+
+  // Algorithm 7: adds the WOTS+ signature of `message` to `sig`.
+  fn wots_sign(self : &SlhHashes, message : SlhValue, sk_seed : SlhValue, adrs : &mut SlhAddress, sig : &mut Vec<u8>) -> void {
+    let digits = self.wots_digits(message);
+    let mut sk_adrs = self.with_type(adrs, SLH_WOTS_PRF);
+    for i in 0..self.p.wots_len() {
+      sk_adrs.chain = i as u32;
+      let sk = self.prf(&sk_adrs, sk_seed);
+      adrs.chain = i as u32;
+      self.chain(sk, 0, digits[i], adrs).push(sig, self.w);
+    }
+  }
+
+  // Algorithm 8: the WOTS+ public key from the signature at `at` in `sig`.
+  fn wots_pk_from_sig(self : &SlhHashes, sig : &Slice<u8>, at : i32, message : SlhValue, adrs : &mut SlhAddress) -> SlhValue {
+    let digits = self.wots_digits(message);
+    let pk_adrs = self.with_type(adrs, SLH_WOTS_PK);
+    let len = self.p.wots_len();
+    let mut ends = Vec<u8>::with_capacity(len * self.p.n);
+    for i in 0..len {
+      adrs.chain = i as u32;
+      let x = SlhValue::read(sig, at + i * self.p.n, self.w);
+      self.chain(x, digits[i], 15 - digits[i], adrs).push(&mut ends, self.w);
+    }
+    return self.t(&pk_adrs, &ends);
+  }
+
+  // Algorithm 9: the node at index `i` and height `z` of the XMSS tree at `adrs`.
+  fn xmss_node(self : &SlhHashes, sk_seed : SlhValue, i : u32, z : i32, adrs : &mut SlhAddress) -> SlhValue {
+    if z == 0 {
+      adrs.set_type_and_clear(SLH_WOTS_HASH);
+      adrs.pair = i;
+      return self.wots_pk_gen(sk_seed, adrs);
+    }
+    let left = self.xmss_node(sk_seed, 2u32 * i, z - 1, adrs);
+    let right = self.xmss_node(sk_seed, 2u32 * i + 1u32, z - 1, adrs);
+    adrs.set_type_and_clear(SLH_TREE);
+    adrs.chain = z as u32;
+    adrs.hash = i;
+    return self.h(adrs, left, right);
+  }
+
+  // Algorithm 10: adds the XMSS signature of `message` with leaf `idx` to `sig`: the WOTS+
+  // signature, then the path of the leaf to the root. FIPS 205 finds the path first, and the
+  // result is the same.
+  fn xmss_sign(self : &SlhHashes, message : SlhValue, sk_seed : SlhValue, idx : u32, adrs : &mut SlhAddress, sig : &mut Vec<u8>) -> void {
+    adrs.set_type_and_clear(SLH_WOTS_HASH);
+    adrs.pair = idx;
+    self.wots_sign(message, sk_seed, adrs, sig);
+    for j in 0..self.p.hp {
+      let sibling = (idx >> (j as u32)) ^ 1u32;
+      self.xmss_node(sk_seed, sibling, j, adrs).push(sig, self.w);
+    }
+  }
+
+  // Algorithm 11: the root of the XMSS tree from the signature at `at` in `sig`.
+  fn xmss_pk_from_sig(self : &SlhHashes, idx : u32, sig : &Slice<u8>, at : i32, message : SlhValue, adrs : &mut SlhAddress) -> SlhValue {
+    adrs.set_type_and_clear(SLH_WOTS_HASH);
+    adrs.pair = idx;
+    let mut node = self.wots_pk_from_sig(sig, at, message, adrs);
+    adrs.set_type_and_clear(SLH_TREE);
+    adrs.hash = idx;
+    let auth_at = at + self.p.wots_len() * self.p.n;
+    for k in 0..self.p.hp {
+      adrs.chain = (k + 1) as u32;
+      let auth = SlhValue::read(sig, auth_at + k * self.p.n, self.w);
+      if ((idx >> (k as u32)) & 1u32) == 0u32 {
+        adrs.hash = adrs.hash / 2u32;
+        node = self.h(adrs, node, auth);
+      } else {
+        adrs.hash = (adrs.hash - 1u32) / 2u32;
+        node = self.h(adrs, auth, node);
+      }
+    }
+    return node;
+  }
+
+  // Algorithm 12: adds the hypertree signature of `message` to `sig`, one XMSS signature for
+  // each layer.
+  fn ht_sign(self : &SlhHashes, message : SlhValue, sk_seed : SlhValue, idx_tree : u64, idx_leaf : u32, sig : &mut Vec<u8>) -> void {
+    let mut tree = idx_tree;
+    let mut leaf = idx_leaf;
+    let mut root = message;
+    let leaf_mask = (1u64 << (self.p.hp as u64)) - 1u64;
+    let mut adrs = SlhAddress::zero();
+    for j in 0..self.p.d {
+      if j > 0 {
+        leaf = (tree & leaf_mask) as u32;
+        tree = tree >> (self.p.hp as u64);
+      }
+      adrs.layer = j as u32;
+      adrs.tree = tree;
+      let at = sig.len();
+      self.xmss_sign(root, sk_seed, leaf, &mut adrs, sig);
+      if j < self.p.d - 1 {
+        root = self.xmss_pk_from_sig(leaf, &sig.slice(0, sig.len()), at, root, &mut adrs);
+      }
+    }
+  }
+
+  // Algorithm 13: whether the hypertree signature at `at` in `sig` leads to `pk_root`.
+  fn ht_verify(self : &SlhHashes, message : SlhValue, sig : &Slice<u8>, at : i32, idx_tree : u64, idx_leaf : u32, pk_root : SlhValue) -> bool {
+    let mut tree = idx_tree;
+    let mut leaf = idx_leaf;
+    let mut node = message;
+    let leaf_mask = (1u64 << (self.p.hp as u64)) - 1u64;
+    let xmss_bytes = (self.p.hp + self.p.wots_len()) * self.p.n;
+    let mut adrs = SlhAddress::zero();
+    for j in 0..self.p.d {
+      if j > 0 {
+        leaf = (tree & leaf_mask) as u32;
+        tree = tree >> (self.p.hp as u64);
+      }
+      adrs.layer = j as u32;
+      adrs.tree = tree;
+      node = self.xmss_pk_from_sig(leaf, sig, at + j * xmss_bytes, node, &mut adrs);
+    }
+    return node.same(&pk_root);
+  }
+
+  // Algorithm 14: the secret value of leaf `idx` of the FORS key at `adrs`.
+  fn fors_sk_gen(self : &SlhHashes, sk_seed : SlhValue, adrs : &SlhAddress, idx : u32) -> SlhValue {
+    let mut sk_adrs = self.with_type(adrs, SLH_FORS_PRF);
+    sk_adrs.hash = idx;
+    return self.prf(&sk_adrs, sk_seed);
+  }
+
+  // Algorithm 15: the node at index `i` and height `z` of the FORS trees at `adrs`.
+  fn fors_node(self : &SlhHashes, sk_seed : SlhValue, i : u32, z : i32, adrs : &mut SlhAddress) -> SlhValue {
+    if z == 0 {
+      let sk = self.fors_sk_gen(sk_seed, adrs, i);
+      adrs.chain = 0u32;
+      adrs.hash = i;
+      return self.f(adrs, sk);
+    }
+    let left = self.fors_node(sk_seed, 2u32 * i, z - 1, adrs);
+    let right = self.fors_node(sk_seed, 2u32 * i + 1u32, z - 1, adrs);
+    adrs.chain = z as u32;
+    adrs.hash = i;
+    return self.h(adrs, left, right);
+  }
+
+  // Algorithm 16: adds the FORS signature of `md` to `sig`. For each tree, it adds the secret
+  // value of the leaf that `md` picks, and the path of that leaf to the root.
+  fn fors_sign(self : &SlhHashes, md : &Slice<u8>, sk_seed : SlhValue, adrs : &mut SlhAddress, sig : &mut Vec<u8>) -> void {
+    let a = self.p.a;
+    let indices = base_2b(md, a, self.p.k);
+    for i in 0..self.p.k {
+      let tree = i as u32;
+      self.fors_sk_gen(sk_seed, adrs, (tree << (a as u32)) + indices[i]).push(sig, self.w);
+      for j in 0..a {
+        let sibling = (indices[i] >> (j as u32)) ^ 1u32;
+        self.fors_node(sk_seed, (tree << ((a - j) as u32)) + sibling, j, adrs).push(sig, self.w);
+      }
+    }
+  }
+
+  // Algorithm 17: the FORS public key from the signature at `at` in `sig`.
+  fn fors_pk_from_sig(self : &SlhHashes, sig : &Slice<u8>, at : i32, md : &Slice<u8>, adrs : &mut SlhAddress) -> SlhValue {
+    let a = self.p.a;
+    let n = self.p.n;
+    let indices = base_2b(md, a, self.p.k);
+    let roots_adrs = self.with_type(adrs, SLH_FORS_ROOTS);
+    let mut roots = Vec<u8>::with_capacity(self.p.k * n);
+    for i in 0..self.p.k {
+      let tree_at = at + i * (a + 1) * n;
+      adrs.chain = 0u32;
+      adrs.hash = ((i as u32) << (a as u32)) + indices[i];
+      let mut node = self.f(adrs, SlhValue::read(sig, tree_at, self.w));
+      for j in 0..a {
+        adrs.chain = (j + 1) as u32;
+        let auth = SlhValue::read(sig, tree_at + (j + 1) * n, self.w);
+        if ((indices[i] >> (j as u32)) & 1u32) == 0u32 {
+          adrs.hash = adrs.hash / 2u32;
+          node = self.h(adrs, node, auth);
+        } else {
+          adrs.hash = (adrs.hash - 1u32) / 2u32;
+          node = self.h(adrs, auth, node);
+        }
+      }
+      node.push(&mut roots, self.w);
+    }
+    return self.t(&roots_adrs, &roots);
+  }
+}
+
+// Algorithm 4: the first `count` numbers of `b` bits each in `x`, the highest bits first.
+fn base_2b(x : &Slice<u8>, b : i32, count : i32) -> Vec<u32> {
+  let mut out = Vec<u32>::with_capacity(count);
+  let mut at = 0;
+  let mut bits = 0;
+  let mut total = 0u32;
+  for _i in 0..count {
+    while bits < b {
+      total = (total << 8u32) | u32::from(x[at]);
+      at = at + 1;
+      bits = bits + 8;
+    }
+    bits = bits - b;
+    // `total` keeps only its low 32 bits, and the number uses only its low `bits + b` bits.
+    out.push((total >> (bits as u32)) & ((1u32 << (b as u32)) - 1u32));
+  }
+  return out;
+}
