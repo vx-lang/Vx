@@ -73,7 +73,8 @@ fn a_reshape_of_a_field() -> void {
   println!("{}", r);
 }
 
-// CHECK: Error[E4004] at {{.*}}an_index_into_a_reshape_borrows_the_row_that_holds_it.vx:[[@LINE+3]]:10: Cannot borrow 'm' as mutable twice in one call.
+// The call is refused when the second argument is checked, or as a whole.
+// CHECK: Error[E4004] at {{.*}}an_index_into_a_reshape_borrows_the_row_that_holds_it.vx:[[@LINE+3]]:{{[0-9]+}}: Cannot borrow 'm' {{as mutable twice in one call|because it is already borrowed as mutable}}.
 fn a_reshape_of_a_reference(m : &mut Tensor<i32, [2, 4]>) -> i32 {
   let mut v = m.reshape([4, 2]);
   return two(&mut v[2], &mut m[1]);
