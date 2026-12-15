@@ -1,0 +1,36 @@
+//===- zeroize.vx - Vx Compiler ----------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Writes that the optimizer keeps, for the `Drop` of a secret key. A key that leaves scope should
+// leave no copy of its bytes in memory. But no code reads memory after its `Drop`, so the
+// optimizer removes a plain write there as a dead store: `write_bytes` of `core::ptr` does not
+// survive. `write_bytes_volatile` makes a volatile write, and then gives the address to an empty
+// assembly statement that may read all memory. The optimizer keeps both.
+//
+// The limits, as in the `zeroize` crate of Rust:
+// - A move copies the bytes of a value, and leaves the old copy on the stack.
+// - A register can keep a secret after the write.
+// - A program that stops with a panic or an abort runs no `Drop`.
+//===----------------------------------------------------------------------===//
+
+/// Sets each byte of `count` values at `dst` to `byte`, as `write_bytes` of `core::ptr` does. The
+/// optimizer keeps the write, also when no code reads the memory afterwards.
+pub unsafe fn write_bytes_volatile<T>(dst : *mut T, byte : u8, count : usize) -> void {
+  let bytes = (count as i64) * sizeof<T>();
+  let _written : i64 = mlir!( inputs : (%d = dst : !llvm.ptr, %v = byte : i8, %b = bytes : i64), returns : i64, dialects : ["llvm"]) {
+    "llvm.intr.memset"(%d, %v, %b) < {
+      isVolatile = true
+    }> : (!llvm.ptr, i8, i64) -> ()
+    llvm.inline_asm has_side_effects "", "r,~{memory}" %d : (!llvm.ptr) -> ()
+    macro.yield %b : i64
+  };
+}
+
+/// Sets `count` values at `dst` to 0 with a write that the optimizer keeps.
+pub unsafe fn zeroize<T>(dst : *mut T, count : usize) -> void {
+  unsafe { write_bytes_volatile(dst, 0u8, count); }
+}

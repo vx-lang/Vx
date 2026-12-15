@@ -1,0 +1,38 @@
+//===- zeroize_sets_count_values_to_zero.vx - Vx Compiler --------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `zeroize(p, count)` sets `count` values at `p` to 0, and leaves the values after them as they
+// were. For `u64` values it writes 8 bytes for each value. `write_bytes_volatile` writes any byte.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: words: 0 0 13 14
+// CHECK-NEXT: bytes: 0 0 0 33 34
+// CHECK-NEXT: written: 171 171 0
+import core::ptr;
+import core::zeroize;
+import std::vec;
+
+fn main() -> i32 {
+  let mut words = Vec<u64>::new();
+  for i in 0..4 {
+    words.push(11u64 + (i as u64));
+  }
+  unsafe { zeroize(words.as_mut_ptr(), 2usize); }
+  println!("words: {} {} {} {}", words[0], words[1], words[2], words[3]);
+
+  let mut bytes = Vec<u8>::new();
+  for i in 0..32 {
+    bytes.push((i + 3) as u8);
+  }
+  unsafe { zeroize(bytes.as_mut_ptr(), 30usize); }
+  println!("bytes: {} {} {} {} {}", bytes[0], bytes[15], bytes[29], bytes[30], bytes[31]);
+
+  unsafe { write_bytes_volatile(bytes.as_mut_ptr(), 171u8, 2usize); }
+  println!("written: {} {} {}", bytes[0], bytes[1], bytes[2]);
+  return 0;
+}
