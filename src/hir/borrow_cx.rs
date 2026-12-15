@@ -91,8 +91,13 @@ pub(crate) struct BorrowCx {
     /// The borrows that `r = v` ended, because `r` took a new value. Reset per function.
     pub(crate) ended_by_assignment: Vec<(Symbol, BorrowRecord)>,
     pub(crate) overwritten_on_branch: Option<Symbol>,
-    /// What each view variable (`let r = q[i]`) borrows. Reset per function.
-    pub(crate) views: HashMap<Symbol, crate::hir::check::views::View>,
+    /// What each view variable (`let r = q[i]`) borrows, one map per lexical scope, kept in step
+    /// with `moved_vars`.
+    pub(crate) views: Vec<HashMap<Symbol, crate::hir::check::views::View>>,
+    /// Tail summaries of `if`, `match`, and `unsafe` blocks, captured before each scope closes.
+    /// Every checked block gets an entry, even when empty, so readers do not re-walk closed scopes.
+    /// Reset per function.
+    pub(crate) expr_tails: HashMap<crate::syntax::Span, crate::hir::check::views::ExprTailSummary>,
     /// The variables bound to a view of memory from a raw pointer (`tensor_view_1d`,
     /// `tensor_view_2d`), with where
     /// that pointer points. Reset per function.
@@ -233,7 +238,8 @@ impl Default for BorrowCx {
             loop_exits: Vec::new(),
             loop_logs: Vec::new(),
             loops_outside_the_closure: 0,
-            views: HashMap::new(),
+            views: vec![HashMap::new()],
+            expr_tails: HashMap::new(),
             foreign_views: HashMap::new(),
             const_views: HashSet::new(),
             view_owners_by_let: HashMap::new(),

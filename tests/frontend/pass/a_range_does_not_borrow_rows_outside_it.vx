@@ -100,11 +100,102 @@ fn ended_broadcast_does_not_affect_later_name(c : bool) -> f32 {
   return r1[0] + r2[0];
 }
 
+// Giving a broadcast variable its own tensor clears its broadcast state.
+fn rows_after_a_new_value() -> f32 {
+  let mut col = Tensor<f32, [3, 1]>::fill(1.0);
+  let mut wide = col.broadcast([3, 4]);
+  let x = wide[0][0];
+  wide = Tensor<f32, [3, 4]>::fill(7.0);
+  let r1 = &wide[0];
+  let r2 = &mut wide[1];
+  r2[0] = 1.0;
+  return x + r1[0] + r2[0];
+}
+
+fn take_row(t : Tensor<f32, [4]>) -> f32 {
+  return t[0];
+}
+
+fn read_grid(t : &Tensor<f32, [3, 4]>) -> f32 {
+  return t[2][3];
+}
+
+// A branch-local owned tensor that reuses an outer view name stays owned.
+fn branch_local_hides_outer_view(c : bool) -> f32 {
+  let q = Tensor<f32, [3, 4]>::fill(1.0);
+  let w = q[0];
+  let x = w[0];
+  let t = if c {
+    let w = Tensor<f32, [4]>::fill(1.0);
+    w
+  } else {
+    let w = Tensor<f32, [4]>::fill(2.0);
+    w
+  };
+  let m = match c {
+    true => {
+      let w = Tensor<f32, [4]>::fill(3.0);
+      w
+    },
+    false => {
+      let w = Tensor<f32, [4]>::fill(4.0);
+      w
+    }
+  };
+  return take_row(t) + m[0] + x;
+}
+
+// A branch-local owned tensor or reference that reuses an outer broadcast name is not a broadcast.
+fn branch_local_hides_outer_broadcast(c : bool) -> f32 {
+  let col = Tensor<f32, [3, 1]>::fill(1.0);
+  let w = col.broadcast([3, 4]);
+  let x = w[0][0];
+  let mut t = if c {
+    let w = Tensor<f32, [3, 4]>::fill(1.0);
+    w
+  } else {
+    let w = Tensor<f32, [3, 4]>::fill(2.0);
+    w
+  };
+  t[0][0] = 5.0;
+  let y = read_grid(if c {
+    let w = Tensor<f32, [3, 4]>::fill(3.0);
+    &w
+  } else {
+    let w = Tensor<f32, [3, 4]>::fill(4.0);
+    &w
+  });
+  return x + t[0][0] + y;
+}
+
+// A branch-local plain reference that reuses an outer broadcast reference name stays disjoint.
+fn branch_local_hides_outer_broadcast_ref(c : bool) -> f32 {
+  let col = Tensor<f32, [1, 2]>::fill(1.0);
+  let b = col.broadcast([4, 2]);
+  let mut other = Tensor<f32, [4, 2]>::fill(2.0);
+  let r_outer = &b;
+  let x = r_outer[0][0];
+  let r = if c {
+    let r_outer = &mut other;
+    r_outer
+  } else {
+    let r_outer = &mut other;
+    r_outer
+  };
+  let mut a = r[0..2];
+  let mut d = r[2..4];
+  a[0][0] = 3.0;
+  d[0][0] = 4.0;
+  return x + a[0][0] + d[0][0];
+}
+
 fn main() -> i32 {
   return (write_outside_the_range() + read_outside_the_range() + reshape_one_range()
     + disjoint_rows_through_reshaped_reference() + range_of_a_field_through_a_reference()
     + struct_with_a_broadcast_field_and_an_owned_tensor()
-    + ended_broadcast_does_not_affect_later_name(false)) as i32;
+    + ended_broadcast_does_not_affect_later_name(false) + rows_after_a_new_value()
+    + branch_local_hides_outer_view(true) + branch_local_hides_outer_broadcast(true)
+    + branch_local_hides_outer_broadcast_ref(true)) as i32;
 }
 
 // CHECK-LABEL: func.func @main() -> i32
@@ -115,3 +206,9 @@ fn main() -> i32 {
 // CHECK: call @range_of_a_field_through_a_reference
 // CHECK: call @struct_with_a_broadcast_field_and_an_owned_tensor
 // CHECK: call @ended_broadcast_does_not_affect_later_name
+// CHECK: call @rows_after_a_new_value
+// CHECK: call @branch_local_hides_outer_view
+// CHECK: call @branch_local_hides_outer_broadcast
+// CHECK: call @branch_local_hides_outer_broadcast_ref
+// CHECK-LABEL: func.func @branch_local_hides_outer_view
+// CHECK: vx.drop {{.*}} : memref<4xf32>

@@ -1800,9 +1800,7 @@ impl<'a> TypeChecker<'a> {
         // `let (a, b) = e` holds `e` in a `$tuple` local and moves each part out of it, so the
         // parts are dropped as `a` and `b`, and the local owns nothing.
         // The same for the `$value` an `unsafe` block's value is moved into.
-        if self.borrow.views.contains_key(name)
-            || name.starts_with("$tuple")
-            || name.starts_with("$value")
+        if self.view_for(name).is_some() || name.starts_with("$tuple") || name.starts_with("$value")
         {
             return;
         }
@@ -2279,7 +2277,7 @@ impl<'a> TypeChecker<'a> {
             return;
         };
         let mut names = vec![root.clone()];
-        if let Some(view) = self.borrow.views.get(root.as_str()) {
+        if let Some(view) = self.view_for(root.as_str()) {
             names.extend(
                 view.owners
                     .iter()

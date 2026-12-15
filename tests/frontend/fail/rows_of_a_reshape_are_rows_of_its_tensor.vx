@@ -9,18 +9,19 @@
 //===----------------------------------------------------------------------===//
 // RUN: not vxc %s 2>&1 | FileCheck %s
 // RUN: not vxc %s 2>&1 | FileCheck %s --check-prefix=COUNT
-// CHECK-DAG: E4004] at {{.*}}rows_of_a_reshape_are_rows_of_its_tensor.vx:31:3: Cannot borrow 'q' because it is already borrowed as mutable.
-// CHECK-DAG: E4004] at {{.*}}rows_of_a_reshape_are_rows_of_its_tensor.vx:42:3: Cannot borrow 'q' because it is already borrowed as mutable.
-// CHECK-DAG: E4003] at {{.*}}rows_of_a_reshape_are_rows_of_its_tensor.vx:52:3: Cannot borrow 'q' as mutable because it is also borrowed as immutable.
-// CHECK-DAG: E4004] at {{.*}}rows_of_a_reshape_are_rows_of_its_tensor.vx:53:3: Cannot borrow 'q' because it is already borrowed as mutable.
-// CHECK-DAG: E4003] at {{.*}}rows_of_a_reshape_are_rows_of_its_tensor.vx:73:10: Cannot borrow 's' as mutable and as immutable in one call.
-// CHECK-DAG: E4009] at {{.*}}rows_of_a_reshape_are_rows_of_its_tensor.vx:80:7: `q[0][0]` is assigned while it is borrowed
-// CHECK-DAG: E4003] at {{.*}}rows_of_a_reshape_are_rows_of_its_tensor.vx:89:3: Cannot borrow 'r' as mutable because it is also borrowed as immutable.
-// CHECK-DAG: E4003] at {{.*}}rows_of_a_reshape_are_rows_of_its_tensor.vx:97:12: Cannot borrow 'b' as mutable because it is also borrowed as immutable.
-// CHECK-DAG: E4003] at {{.*}}rows_of_a_reshape_are_rows_of_its_tensor.vx:107:3: Cannot borrow 'r' as mutable because it is also borrowed as immutable.
-// CHECK-DAG: E4003] at {{.*}}rows_of_a_reshape_are_rows_of_its_tensor.vx:118:3: Cannot borrow 'r' as mutable because it is also borrowed as immutable.
+// CHECK-DAG: E4004] at {{.*}}rows_of_a_reshape_are_rows_of_its_tensor.vx:32:3: Cannot borrow 'q' because it is already borrowed as mutable.
+// CHECK-DAG: E4004] at {{.*}}rows_of_a_reshape_are_rows_of_its_tensor.vx:43:3: Cannot borrow 'q' because it is already borrowed as mutable.
+// CHECK-DAG: E4003] at {{.*}}rows_of_a_reshape_are_rows_of_its_tensor.vx:53:3: Cannot borrow 'q' as mutable because it is also borrowed as immutable.
+// CHECK-DAG: E4004] at {{.*}}rows_of_a_reshape_are_rows_of_its_tensor.vx:54:3: Cannot borrow 'q' because it is already borrowed as mutable.
+// CHECK-DAG: E4003] at {{.*}}rows_of_a_reshape_are_rows_of_its_tensor.vx:74:10: Cannot borrow 's' as mutable and as immutable in one call.
+// CHECK-DAG: E4009] at {{.*}}rows_of_a_reshape_are_rows_of_its_tensor.vx:81:7: `q[0][0]` is assigned while it is borrowed
+// CHECK-DAG: E4003] at {{.*}}rows_of_a_reshape_are_rows_of_its_tensor.vx:90:3: Cannot borrow 'r' as mutable because it is also borrowed as immutable.
+// CHECK-DAG: E4003] at {{.*}}rows_of_a_reshape_are_rows_of_its_tensor.vx:98:12: Cannot borrow 'b' as mutable because it is also borrowed as immutable.
+// CHECK-DAG: E4003] at {{.*}}rows_of_a_reshape_are_rows_of_its_tensor.vx:108:3: Cannot borrow 'r' as mutable because it is also borrowed as immutable.
+// CHECK-DAG: E4003] at {{.*}}rows_of_a_reshape_are_rows_of_its_tensor.vx:119:3: Cannot borrow 'r' as mutable because it is also borrowed as immutable.
+// CHECK-DAG: E4003] at {{.*}}rows_of_a_reshape_are_rows_of_its_tensor.vx:132:3: Cannot borrow 'r' as mutable because it is also borrowed as immutable.
 //
-// COUNT-COUNT-10: Error[E400
+// COUNT-COUNT-11: Error[E400
 // COUNT-NOT: Error[E400
 
 // Rows 0 and 1 of `r` share row 0 of `q`.
@@ -116,6 +117,19 @@ fn reshape_of_a_broadcast_reference() -> i32 {
   let a = v1[0..1];
   let v2 = r.reshape([2, 8]);
   let mut c = v2[1..2];
+  return a[0][0] + c[0][0];
+}
+
+fn broadcast_reference_reassigned_in_branch(cond : bool) -> i32 {
+  let q = Tensor<i32, [1, 4]>::new();
+  let b = q.broadcast([4, 4]);
+  let other = Tensor<i32, [4, 4]>::new();
+  let mut r = &b;
+  if cond {
+    r = &other;
+  }
+  let a = r[0..2];
+  let mut c = r[2..4];
   return a[0][0] + c[0][0];
 }
 

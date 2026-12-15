@@ -46,7 +46,8 @@ impl Rows {
     }
 
     fn pick_index(self, inner: Self) -> Self {
-        // Even an unknown index must select a row within this range.
+        // An in-bounds unknown index selects a row within this range. Two views over disjoint
+        // ranges stay separate only when a run-time check stops an out-of-bounds index.
         match inner {
             Self::Any => self,
             _ => self.pick_range(inner),
