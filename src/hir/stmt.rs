@@ -3158,6 +3158,13 @@ impl<'a> TypeChecker<'a> {
         if changes_an_argument && field_fact.is_some() && !names_the_field_variable {
             self.keep_call_result_ensures_at(lhs, rhs);
         }
+        // A write to one element of a tensor keeps the facts about the other elements.
+        let element_fact = match (&renamed, &field_fact) {
+            (None, None) => {
+                self.keep_facts_over_an_element_write(lhs, &lhs_ty, &assigned, !changes_an_argument)
+            }
+            _ => None,
+        };
 
         // A fact the prover holds about the assigned variable stops being true here. A write to
         // a field, an element or through a pointer drops every fact about the variable.
@@ -3182,12 +3189,13 @@ impl<'a> TypeChecker<'a> {
                 self.note_a_change_behind(root.to_string());
             } else if let Some(names) = &renamed {
                 self.pointer_facts_name_the_old_value(root.as_ref(), names);
-            } else if field_fact.is_none() {
+            } else if field_fact.is_none() && element_fact.is_none() {
                 self.note_a_change_to_variable(root.to_string());
             }
         }
         self.consteval.add_facts(new_fact);
         self.consteval.add_facts(field_fact.flatten());
+        self.consteval.add_facts(element_fact.flatten());
         if let Some((name, value)) = call_result {
             self.keep_call_result_ensures(&name, &value);
         }
