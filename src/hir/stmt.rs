@@ -732,6 +732,7 @@ impl<'a> TypeChecker<'a> {
                 rhs,
                 span,
                 operand_ty,
+                in_place,
             }) => {
                 let op = op.clone();
                 let span = *span;
@@ -762,7 +763,8 @@ impl<'a> TypeChecker<'a> {
                     *stmt = Statement::ExprStmt(ExprStmtStmt::new(call, true, span));
                     self.check_statement(stmt, return_type, consume);
                 } else {
-                    self.check_assign_stmt(lhs, Some(&op), rhs, consume, Some(operand_ty));
+                    *in_place =
+                        self.check_assign_stmt(lhs, Some(&op), rhs, consume, Some(operand_ty));
                 }
             }
             Statement::Return(ret) => {
@@ -2384,6 +2386,80 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// `x`, `x.f.g` or `*r`: a place whose read has no effect, so it can be read twice.
+    /// `place op= rhs` on a whole tensor: whether the operator writes into the elements of
+    /// `place`, which both code generators then do. A broadcast is read-only (E4019). A variable
+    /// that a `let` made a view does not own its elements (E4020). The right side must not be a view
+    /// of the tensor that the operator writes, because it would read elements already written
+    /// (E4009).
+    fn changes_tensor_in_place(
+        &mut self,
+        place: &Expr,
+        op: &BinaryOp,
+        rhs: &Expr,
+        rhs_ty: &Type,
+    ) -> bool {
+        // A row `q[i] op= x` writes through its own path, and `@=` cannot write into an operand.
+        if !Self::names_a_variable_or_its_fields(place) || *op == BinaryOp::MatMul {
+            return false;
+        }
+        let span = place.span();
+        let symbol = crate::hir::check::operators::binary_op_symbol(op);
+        if let Expr::Identifier(id) = place {
+            let name = id.name.as_ref();
+            if self.repeats(place) {
+                self.check_broadcast_not_written(place, "this compound assignment changes", &span);
+                return false;
+            }
+            let declared = (name.to_string(), self.scope_depth_of(name));
+            let view_of = match self.borrow.declared_views.get(&declared) {
+                Some(owner) => Some(format!("A `let` made `{name}` a view of `{owner}`")),
+                None => self
+                    .borrow
+                    .foreign_views
+                    .contains_key(name)
+                    .then(|| format!("`{name}` is a view of memory from a pointer")),
+            };
+            if let Some(view_of) = view_of {
+                if !self.speculating {
+                    self.errors.error_with_code(
+                        crate::diagnostic::DiagnosticCode::E4020,
+                        format!(
+                            "`{name} {symbol}= ..` changes the elements of `{name}` in place. \
+                             {view_of}, so `{name}` does not own its elements. Change the \
+                             tensor that owns them, or give `{name}` a new tensor with \
+                             `{name} = {name} {symbol} ..`"
+                        ),
+                        Some(crate::diagnostic::SourceSpan::from_ast_span(&span)),
+                    );
+                }
+                return false;
+            }
+        }
+        let root = Self::extract_base_and_path(place).map(|(root, _)| root);
+        let reads_place = self.view_of(rhs, rhs_ty).is_some_and(|view| {
+            view.owners
+                .iter()
+                .chain(&view.behind)
+                .any(|(owner, _)| Some(owner) == root.as_ref())
+        });
+        if reads_place {
+            if !self.speculating {
+                self.errors.error_with_code(
+                    crate::diagnostic::DiagnosticCode::E4009,
+                    format!(
+                        "`{symbol}=` changes the elements of `{}` in place, and the right side \
+                         is a view of the same tensor, which it reads at the same time. Use a \
+                         copy of the right side, made with `.clone()`",
+                        root.as_deref().unwrap_or("the left side")
+                    ),
+                    Some(crate::diagnostic::SourceSpan::from_ast_span(&rhs.span())),
+                );
+            }
+            return false;
+        }
+        true
+    }
+
     fn names_a_variable_or_its_fields(place: &Expr) -> bool {
         match place {
             Expr::Identifier(_) => true,
@@ -3047,6 +3123,11 @@ impl<'a> TypeChecker<'a> {
         }
         if let Some(target) = assignment_target {
             self.note_assignment_borrows(&target, &before_rhs, holders);
+        }
+        if let Some(op) = op.filter(|_| matches!(lhs_ty, Type::Tensor(..))) {
+            // `t -= u` moves `u` into the operator, as `t - u` does.
+            self.drops_note_operands(&[(rhs, &rhs_ty)]);
+            in_place = self.changes_tensor_in_place(lhs, op, rhs, &rhs_ty);
         }
         if let Some(op) = op {
             let span = lhs.span();
