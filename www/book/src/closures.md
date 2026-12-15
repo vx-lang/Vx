@@ -53,6 +53,9 @@ The compiler checks each way:
 - Such a closure runs only once, because a second call would move the struct again. A second call,
   or a call in a loop, is E4001. Write it in a `let` with no type, and call it there. A copy of it,
   or such a closure passed to a function or returned, is E4017.
+- A closure that captures a broadcast (`t.broadcast([3, 4])`), or a view made from one, is E4018.
+  The closure borrows the tensor, and that borrow needs the elements in one block of memory. A
+  broadcast repeats its elements instead. Capture a copy, made with `.clone()`.
 
 Inside a closure, `?` needs the return type written:
 `|x : i32| -> Result<i32, E> { .. }`. [Vx for Rust programmers](for-rust-programmers.md) says
