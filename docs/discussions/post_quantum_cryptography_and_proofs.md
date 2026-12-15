@@ -78,7 +78,7 @@ Low-level secret primitives belong in `stdlib/core/` and `stdlib/std/` so every 
 stdlib/
   core/
     ct.vx                  Secret<T>, Choice, CtEq, CtSelect, and value barriers
-    zeroize.vx             Volatile memory wipe trait and Drop helpers
+    reset.vx               Volatile memory wipe trait and Drop helpers
   std/
     entropy.vx             Entropy capability in Root backed by OS CSPRNG
 packages/
@@ -200,7 +200,7 @@ Optimizing compilers break handwritten constant-time masks. LLVM `InstCombine` c
    - `vx.ct_barrier` becomes an empty inline assembly statement that takes the value in a register and gives it back. The optimizer cannot see through it, so it cannot turn a mask into a branch. BoringSSL uses the same `value_barrier`.
    - Other CPU targets use mask arithmetic on a mask that passed through `vx.ct_barrier`.
    - GPU targets get no lowering in v1 (section 7.2).
-1. **Add volatile zeroization (`stdlib/core/zeroize.vx`).** `stdlib/core/ptr.vx` sets `isVolatile = false` on `write_bytes`, which Dead Store Elimination removes inside `Drop::drop`. Add `write_bytes_volatile` using `"llvm.intr.memset"` with `isVolatile = true` followed by an inline assembly memory barrier. Implement `Drop` on `DecapsKey`, `SigningKey`, `SharedSecret`, and `Seed` using `write_bytes_volatile`. A type with `Drop` cannot be `Copy` (`E3031`), so code cannot copy a secret key by assignment. The `Drop` of the key zeroes its memory when its owner leaves scope. This does not reach every copy. A move copies the bytes and leaves the old stack slot as it was. Registers can keep a secret, and an abort skips `Drop`. The Rust `zeroize` crate documents the same limits.
+1. **Add a volatile reset (`stdlib/core/reset.vx`).** `stdlib/core/ptr.vx` sets `isVolatile = false` on `write_bytes`, which Dead Store Elimination removes inside `Drop::drop`. Add `write_bytes_volatile` using `"llvm.intr.memset"` with `isVolatile = true` followed by an inline assembly memory barrier. Implement `Drop` on `DecapsKey`, `SigningKey`, `SharedSecret`, and `Seed` using `write_bytes_volatile`. A type with `Drop` cannot be `Copy` (`E3031`), so code cannot copy a secret key by assignment. The `Drop` of the key zeroes its memory when its owner leaves scope. This does not reach every copy. A move copies the bytes and leaves the old stack slot as it was. Registers can keep a secret, and an abort skips `Drop`. The Rust `zeroize` crate documents the same limits.
 
 ### 5.4 Add `Entropy` capability to `std::root::Root`
 
@@ -359,7 +359,7 @@ The project splits into five workstreams so multiple engineers can build in para
 - **Deliverables:**
   1. Integer `/` in `prover.rs`, plus `bvshl`, `bvlshr`, `bvashr` in `smt.vx` and `smt_check.rs`, plus `QF_BV` lowering in `prover.rs`.
   1. `stdlib/core/ct.vx` (`Secret<T>`, `Choice`), `src/hir/check/constant_time.rs` (`E81xx`), and `vx.ct_select` / `vx.ct_barrier` lowering to target inline assembly (`cmov` on x86-64, `csel` on AArch64).
-  1. `stdlib/core/zeroize.vx` (`write_bytes_volatile`) and `std::entropy::Entropy` in `stdlib/std/root.vx`.
+  1. `stdlib/core/reset.vx` (`write_bytes_volatile`) and `std::entropy::Entropy` in `stdlib/std/root.vx`.
 - **Gate A (4 weeks):**
   - `VX_SOLVER=both` passes 500 random `QF_BV` shift and mask queries with zero disagreements against Z3.
   - Mutation test: `smt_check.rs` rejects the stored LRAT proof of a shift query after the test changes the shift amount in the query.

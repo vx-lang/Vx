@@ -643,15 +643,20 @@ pub enum DiagnosticCode {
     /// it there. A second call of it is E4001.
     E4017,
     /// A broadcast, or a view made from one, where the elements of a tensor must be in one block
-    /// of memory: an argument of a function, an input of an `mlir!` block, or the tensor of
-    /// `reshape` or `transpose`. `t.broadcast([3, 4])` repeats the elements of `t` and does not
-    /// copy them. Pass a copy, made with `.clone()`.
+    /// of memory: an argument of a function, an input of an `mlir!` block, a tensor that a
+    /// closure captures, or the tensor of `reshape` or `transpose`. `t.broadcast([3, 4])`
+    /// repeats the elements of `t` and does not copy them. Pass a copy, made with `.clone()`.
     E4018,
     /// A write through a broadcast, or through a view made from one: an assignment to an element
     /// or a row of it, or a `&mut` borrow of it. Each element of the tensor shows at many indexes
     /// of the broadcast, so one write would change all of them. A broadcast is read-only, as in
     /// NumPy. Write to the tensor itself, or to a copy made with `.clone()`.
     E4019,
+    /// A compound assignment such as `v += x` to a variable that a `let` made a view. Such a view
+    /// is a row `q[i]`, a field `h.t`, `q.reshape(..)`, or a view of memory from a pointer. `+=` changes the
+    /// elements of a tensor in place, and a view does not own its elements. Change the tensor
+    /// that owns them (`q += x`), or give the variable a new tensor with `v = v + x`.
+    E4020,
 
     // --- Safety Errors (E5xxx) ---
     /// Unsafe function call outside unsafe block. `Tensor<..>::uninit()` is one: its elements

@@ -966,6 +966,9 @@ pub struct TypeChecker<'a> {
     /// The integer type of the end of each `for` loop over a range, as `$end_N`. A loop reads its
     /// end once, so the name holds that value also after the body changes the variables of `b`.
     pub(crate) end_values: Vec<ElementType>,
+    /// The integer type of each `$body_N`, the value of a variable of a loop body at the end of a
+    /// pass. It has entries only while the checker proves the invariants for the next pass.
+    pub(crate) body_values: Vec<Option<ElementType>>,
     /// The raw-pointer facts of the body being checked.
     pub(crate) pointer_facts: crate::hir::check::pointer_facts::PointerFacts,
     /// The last id given to a base or a fact. Never saved or restored, so that two branches
@@ -1110,6 +1113,7 @@ impl<'a> TypeChecker<'a> {
             old_values: crate::hir::check::old_values::OldValues::default(),
             exit_values: Vec::new(),
             end_values: Vec::new(),
+            body_values: Vec::new(),
             pointer_facts: Default::default(),
             pointer_fact_ids: 0,
             method_call_written: None,
@@ -2599,6 +2603,7 @@ impl<'a> TypeChecker<'a> {
         let prev_foreign_views = std::mem::take(&mut self.borrow.foreign_views);
         let prev_const_views = std::mem::take(&mut self.borrow.const_views);
         let prev_view_owners = std::mem::take(&mut self.borrow.view_owners_by_let);
+        let prev_declared_views = std::mem::take(&mut self.borrow.declared_views);
         // The borrow table too. A function's body can be checked from inside another's: a
         // generic method is checked when a call first instantiates it. The caller's borrows are
         // not the callee's, and a parameter of the same name (`self` in both) would otherwise
@@ -2856,6 +2861,7 @@ impl<'a> TypeChecker<'a> {
         self.borrow.foreign_views = prev_foreign_views;
         self.borrow.const_views = prev_const_views;
         self.borrow.view_owners_by_let = prev_view_owners;
+        self.borrow.declared_views = prev_declared_views;
         self.borrow.restore(prev_borrows);
         self.borrow.held_by_calls = prev_held_by_calls;
         self.borrow.used_later_by_calls = prev_used_later_by_calls;
