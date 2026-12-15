@@ -1098,6 +1098,37 @@ impl<'a> TypeChecker<'a> {
     }
 
     pub(crate) fn check_functioncall_expr(&mut self, expr: &mut Expr) -> Type {
+        // A body is checked again after the checker made `f()` into `Closure_1_call(&mut f)`.
+        // That call uses up a closure that runs once, as `f()` did.
+        let runs_once = match expr {
+            Expr::FunctionCall(fc) if !self.speculating => self.closure_that_runs_once(fc),
+            _ => None,
+        };
+        let ty = self.check_named_call_expr(expr);
+        if let Some(closure) = runs_once {
+            self.consume(&closure);
+        }
+        ty
+    }
+
+    /// `f` in `Closure_1_call(&mut f)`, when the closure `f` holds a value that its body moves.
+    /// Its struct has a drop just then, and the call takes the value.
+    fn closure_that_runs_once(&mut self, fc: &FunctionCallExpr) -> Option<String> {
+        let struct_name = fc.name.as_ref().strip_suffix("_call")?;
+        if !struct_name.starts_with("Closure_") {
+            return None;
+        }
+        let Some(Expr::Borrow(b)) = fc.args.first() else {
+            return None;
+        };
+        let Expr::Identifier(id) = &*b.expr else {
+            return None;
+        };
+        let ty = Type::Struct(struct_name.into(), None);
+        (b.is_mut && !self.drops_glue(&ty).is_empty()).then(|| id.name.to_string())
+    }
+
+    fn check_named_call_expr(&mut self, expr: &mut Expr) -> Type {
         // `assume e;`: the checker adds the fact, and the call becomes an empty block, so it
         // generates no code.
         if let Expr::FunctionCall(fc) = expr {
@@ -2470,9 +2501,8 @@ impl<'a> TypeChecker<'a> {
         if self.consteval.comptime_depth > 0 {
             return;
         }
-        let env = self.consteval_snapshot();
         let folded = self
-            .eval_expr(expr, &env)
+            .eval_with_known_values(expr)
             .and_then(|value| Self::value_to_expr(&value, span));
         match folded {
             // Left bare, a number literal is an `i32`.
@@ -2658,7 +2688,7 @@ impl<'a> TypeChecker<'a> {
             if matches!(&**expr, Expr::Number(_)) {
                 continue;
             }
-            let mut env = self.consteval_snapshot();
+            let mut env = self.consteval_values_for(expr);
             self.add_const_ints(expr, &mut env);
             let Some(value) = self.eval_expr(expr, &env).and_then(|v| match v {
                 Value::Int(i) => Some(i.to_string()),
@@ -3542,19 +3572,13 @@ impl<'a> TypeChecker<'a> {
             );
             return;
         }
-        let mut env = HashMap::new();
-        for scope in &self.consteval.env {
-            for (k, v) in scope.iter() {
-                env.insert(k.clone(), v.clone());
-            }
-        }
         for (i, (dim, extent)) in dims.iter().zip(&list.elements).enumerate() {
             // An extent of the type that does not evaluate is a run-time value, such as `k` in
             // `Tensor<f32, [?, k]>`, so the checker cannot compare it.
-            let Some(want) = dim.as_static().and_then(|e| self.eval_expr(e, &env)) else {
+            let Some(want) = dim.as_static().and_then(|e| self.eval_with_known_values(e)) else {
                 continue;
             };
-            if self.eval_expr(extent, &env).as_ref() != Some(&want) {
+            if self.eval_with_known_values(extent).as_ref() != Some(&want) {
                 let want = match want {
                     Value::Int(n) => n.to_string(),
                     other => format!("{other:?}"),
@@ -3662,15 +3686,9 @@ impl<'a> TypeChecker<'a> {
             // the type was written down, and handing back a different one is how a shape nobody
             // can read comes to be trusted by a later check. A const generic does evaluate.
             if let (false, Type::Tensor(_, dims, _)) = (dynamic, ty) {
-                let mut env = HashMap::new();
-                for scope in &self.consteval.env {
-                    for (k, v) in scope.iter() {
-                        env.insert(k.clone(), v.clone());
-                    }
-                }
                 if !dims.iter().all(|d| {
                     d.as_static()
-                        .is_some_and(|e| self.eval_expr(e, &env).is_some())
+                        .is_some_and(|e| self.eval_with_known_values(e).is_some())
                 }) {
                     self.errors.push(
                         "a Tensor's shape is part of its type, so every extent has to be known \
@@ -3790,16 +3808,10 @@ impl<'a> TypeChecker<'a> {
             // `?`: recording `[n, 3]` as static would let later checks read an extent that does
             // not exist yet, which is what W1029 warns about. A const-generic dimension does
             // evaluate, so `Tensor<f32, [N, N]>` stays statically shaped. (Vx#399)
-            let mut env = HashMap::new();
-            for scope in &self.consteval.env {
-                for (k, v) in scope.iter() {
-                    env.insert(k.clone(), v.clone());
-                }
-            }
             let dims = dims
                 .into_iter()
                 .map(|d| {
-                    if self.eval_expr(&d, &env).is_some() {
+                    if self.eval_with_known_values(&d).is_some() {
                         Dim::Static(d)
                     } else {
                         Dim::Dyn(None)
@@ -4004,17 +4016,11 @@ impl<'a> TypeChecker<'a> {
                 // applies: a view whose extents evaluate at compile time is statically
                 // shaped, and one over run-time extents has `?` there (Vx#399).
                 Some(e) => {
-                    let mut env = HashMap::new();
-                    for scope in &self.consteval.env {
-                        for (k, v) in scope.iter() {
-                            env.insert(k.clone(), v.clone());
-                        }
-                    }
                     let dims = match args.get(1..rank + 1) {
                         Some(ext) => ext
                             .iter()
                             .map(|a| {
-                                if self.eval_expr(a, &env).is_some() {
+                                if self.eval_with_known_values(a).is_some() {
                                     Dim::Static(a.clone())
                                 } else {
                                     Dim::Dyn(None)
