@@ -592,11 +592,17 @@ impl<'a> TypeChecker<'a> {
         args: &[&Expr],
     ) {
         for (param, arg) in params.iter().zip(args) {
-            let by_value = !matches!(param, Type::Borrow { .. } | Type::Ref(..));
-            if by_value && self.view_of(arg, param).is_some() {
-                continue;
-            }
-            self.check_not_a_broadcast(arg, param, &format!("`{callee}`"));
+            self.check_broadcast_goes_to(arg, param, &format!("`{callee}`"));
         }
+    }
+
+    /// E4018 when `value` goes to `to`, which takes a value of type `ty`, and `value` is a
+    /// broadcast or a view made from one. A view that `to` takes by value already got E4011.
+    pub(crate) fn check_broadcast_goes_to(&mut self, value: &Expr, ty: &Type, to: &str) {
+        let by_value = !matches!(ty, Type::Borrow { .. } | Type::Ref(..));
+        if by_value && self.view_of(value, ty).is_some() {
+            return;
+        }
+        self.check_not_a_broadcast(value, ty, to);
     }
 }
