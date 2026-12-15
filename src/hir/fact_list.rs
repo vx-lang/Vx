@@ -20,7 +20,8 @@
 use crate::hir::check_state::Fact;
 use crate::symbol::Symbol;
 use rustc_hash::FxHashMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::cell::Cell;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 /// The number of facts in each chunk but the last one.
@@ -93,46 +94,43 @@ impl Chunk {
 /// The number of earlier lineages that a lineage remembers.
 const ANCESTORS: usize = 4;
 
-/// The source of the numbers of the lineages. 0 is never a number, so it marks an empty slot of
-/// `Lineage::ancestors`.
-static NEXT_LINEAGE_ID: AtomicU64 = AtomicU64::new(1);
-
 /// A sequence of facts that each list of the lineage is a prefix of. A list of length `len` holds
 /// the first `len` facts of the sequence. The sequence has `high_water` facts, and its first
 /// `high_water` facts never change: a `push` past them only adds a fact. So a `push` at a shorter
 /// length, or any other change, moves the list to a new lineage.
 struct Lineage {
-    id: u64,
-    high_water: AtomicUsize,
-    /// Up to `ANCESTORS` earlier lineages `(id, len)`: the first `len` facts of this lineage are
-    /// the first `len` facts of the lineage `id`. An id of 0 marks an empty slot.
-    ancestors: [(u64, usize); ANCESTORS],
+    high_water: Cell<usize>,
+    /// Up to `ANCESTORS` earlier lineages `(weak, len)`: the first `len` facts of this lineage are
+    /// the first `len` facts of that lineage. Keeping a `Weak` handle reserves its allocation
+    /// address while referenced, so pointer identity never collides across reallocations.
+    ancestors: [Option<(Weak<Lineage>, usize)>; ANCESTORS],
 }
 
 impl Lineage {
-    fn new(high_water: usize, ancestors: [(u64, usize); ANCESTORS]) -> Self {
+    fn new(high_water: usize, ancestors: [Option<(Weak<Lineage>, usize)>; ANCESTORS]) -> Self {
         Lineage {
-            id: NEXT_LINEAGE_ID.fetch_add(1, Ordering::Relaxed),
-            high_water: AtomicUsize::new(high_water),
+            high_water: Cell::new(high_water),
             ancestors,
         }
     }
 
-    /// The number of first facts that this lineage shares with the lineage `id`, as far as it
-    /// knows.
-    fn shared_with(&self, id: u64) -> Option<usize> {
-        if self.id == id {
+    /// The number of first facts that this lineage shares with the lineage at `target`, as far as
+    /// it knows.
+    fn shared_with_ptr(&self, target: *const Lineage) -> Option<usize> {
+        if std::ptr::eq(self, target) {
             return Some(usize::MAX);
         }
-        (self.ancestors.iter())
-            .find(|(a, _)| *a != 0 && *a == id)
+        self.ancestors
+            .iter()
+            .flatten()
+            .find(|(weak, _)| std::ptr::eq(weak.as_ptr(), target))
             .map(|(_, len)| *len)
     }
 }
 
 impl Default for Lineage {
     fn default() -> Self {
-        Lineage::new(0, [(0, 0); ANCESTORS])
+        Lineage::new(0, [const { None }; ANCESTORS])
     }
 }
 
@@ -142,7 +140,7 @@ pub struct FactList {
     /// Each chunk but the last one holds `CHUNK` facts.
     chunks: Vec<Arc<Chunk>>,
     len: usize,
-    lineage: Arc<Lineage>,
+    lineage: Rc<Lineage>,
 }
 
 impl FactList {
@@ -155,10 +153,9 @@ impl FactList {
     }
 
     pub fn push(&mut self, fact: Fact) {
-        let extends_the_lineage = (self.lineage.high_water)
-            .compare_exchange(self.len, self.len + 1, Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok();
-        if !extends_the_lineage {
+        if self.lineage.high_water.get() == self.len {
+            self.lineage.high_water.set(self.len + 1);
+        } else {
             self.fork_at(self.len, self.len + 1);
         }
         if self.len.is_multiple_of(CHUNK) {
@@ -190,14 +187,15 @@ impl FactList {
     /// facts are still the facts of the old lineage.
     fn fork_at(&mut self, valid_prefix: usize, high_water: usize) {
         let old = &self.lineage;
-        let mut ancestors = [(0, 0); ANCESTORS];
-        ancestors[0] = (old.id, valid_prefix);
-        for (slot, &(id, len)) in ancestors[1..].iter_mut().zip(&old.ancestors) {
-            if id != 0 {
-                *slot = (id, len.min(valid_prefix));
+        let mut ancestors: [Option<(Weak<Lineage>, usize)>; ANCESTORS] =
+            [const { None }; ANCESTORS];
+        ancestors[0] = Some((Rc::downgrade(old), valid_prefix));
+        for (slot, anc) in ancestors[1..].iter_mut().zip(&old.ancestors) {
+            if let Some((weak, len)) = anc {
+                *slot = Some((weak.clone(), (*len).min(valid_prefix)));
             }
         }
-        self.lineage = Arc::new(Lineage::new(high_water, ancestors));
+        self.lineage = Rc::new(Lineage::new(high_water, ancestors));
     }
 
     /// A number `k` such that the first `k` facts of `self` and of `other` are equal. It is
@@ -230,12 +228,13 @@ impl FactList {
     fn shared_prefix_by_lineage(&self, other: &FactList) -> Option<usize> {
         let (a, b) = (&self.lineage, &other.lineage);
         let known = a
-            .shared_with(b.id)
-            .or_else(|| b.shared_with(a.id))
+            .shared_with_ptr(Rc::as_ptr(b))
+            .or_else(|| b.shared_with_ptr(Rc::as_ptr(a)))
             .or_else(|| {
-                (a.ancestors.iter())
-                    .filter(|(id, _)| *id != 0)
-                    .filter_map(|&(id, len)| Some(len.min(b.shared_with(id)?)))
+                a.ancestors
+                    .iter()
+                    .flatten()
+                    .filter_map(|(weak, len)| Some((*len).min(b.shared_with_ptr(weak.as_ptr())?)))
                     .max()
             })?;
         Some(known.min(self.len).min(other.len))
@@ -243,7 +242,7 @@ impl FactList {
 
     /// Whether `self` and `other` currently share one lineage.
     pub fn same_lineage(&self, other: &FactList) -> bool {
-        Arc::ptr_eq(&self.lineage, &other.lineage)
+        Rc::ptr_eq(&self.lineage, &other.lineage)
     }
 
     /// Brings `self` to `src`, keeping the full chunks inside the first `keep` facts that the two
@@ -344,7 +343,7 @@ impl FactList {
     pub fn clear(&mut self) {
         self.chunks.clear();
         self.len = 0;
-        self.lineage = Arc::default();
+        self.lineage = Rc::default();
     }
 
     /// Removes the facts from `at` on, and gives them back as a new list.
@@ -657,10 +656,21 @@ mod tests {
         facts.set(10, about("w"));
         check(&facts, &cached, 10);
 
+        // Sibling forks still find their shared prefix through a weak ancestor after the parent
+        // list is dropped.
+        let mut left = facts.clone();
+        let mut right = facts.clone();
+        left.set(40, about("left"));
+        right.set(60, about("right"));
+        drop(facts);
+        drop(cached);
+        check(&left, &right, 40);
+
         // A rewrite that changes nothing keeps the lineage.
+        let mut facts = left;
         let cached = facts.clone();
         facts.rewrite_naming("v20", |_| None);
-        assert!(Arc::ptr_eq(&facts.lineage, &cached.lineage));
+        assert!(Rc::ptr_eq(&facts.lineage, &cached.lineage));
     }
 
     /// Lists with no lineage in common still compare by their facts.
@@ -749,7 +759,7 @@ mod tests {
         assert_eq!(names(&dst), names(&src));
         assert!(Arc::ptr_eq(&dst.chunks[0], &src.chunks[0]));
         assert!(Arc::ptr_eq(&dst.chunks[1], &src.chunks[1]));
-        assert!(Arc::ptr_eq(&dst.lineage, &src.lineage));
+        assert!(Rc::ptr_eq(&dst.lineage, &src.lineage));
     }
 
     /// `names_present` handles empty sets, small candidate sets, large batched candidate sets,
