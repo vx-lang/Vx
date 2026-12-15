@@ -7603,6 +7603,10 @@ enum class BufferOrigin {
   NotFreed,
   // A view of another buffer, or a parameter taken by reference.
   Borrowed,
+  // A heap buffer on some paths, and a view on the others: a variable that
+  // held a view and then got a tensor of its own. Its drop has a moved flag,
+  // which the checker keeps set while the variable holds the view.
+  HeapOrView,
   Unknown,
   // Only inside originOf: no path to the value brings a buffer, as for a loop
   // value whose paths are poison or the loop itself. The other paths decide.
@@ -7754,8 +7758,17 @@ static BufferOrigin commonOrigin(ArrayRef<Value> values,
     BufferOrigin o = originOf(v, seen, here);
     if (o == BufferOrigin::Undecided)
       continue;
-    if ((common && *common != o) || (topology && here && *topology != *here))
+    if (topology && here && *topology != *here)
       return BufferOrigin::Unknown;
+    if (common && *common != o) {
+      auto heapOrView = [](BufferOrigin x) {
+        return x == BufferOrigin::Heap || x == BufferOrigin::Borrowed ||
+               x == BufferOrigin::HeapOrView;
+      };
+      if (!heapOrView(*common) || !heapOrView(o))
+        return BufferOrigin::Unknown;
+      o = BufferOrigin::HeapOrView;
+    }
     common = o;
     if (here)
       topology = here;
@@ -8063,7 +8076,8 @@ static LogicalResult returnOwnedBuffers(ModuleOp module) {
       // A placed buffer goes to the caller, which frees it on its device.
       if (origin == BufferOrigin::Heap || origin == BufferOrigin::Placed)
         continue;
-      if (origin == BufferOrigin::Unknown) {
+      if (origin == BufferOrigin::Unknown ||
+          origin == BufferOrigin::HeapOrView) {
         ret.emitError("returns a buffer whose origin is not known");
         result = failure();
         continue;
@@ -8109,6 +8123,14 @@ static LogicalResult lowerDrops(ModuleOp module) {
     }
     if (d.getOwnedOnly() && origin != BufferOrigin::Heap &&
         origin != BufferOrigin::Placed)
+      origin = BufferOrigin::NotFreed;
+    // A variable that holds a view, and can get a tensor of its own later. The
+    // checker keeps its moved flag set while it holds the view, so the drop
+    // frees only a tensor of its own, and never one that is a view on every
+    // path.
+    if (origin == BufferOrigin::HeapOrView)
+      origin = d.getMoved() ? BufferOrigin::Heap : BufferOrigin::Unknown;
+    else if (origin == BufferOrigin::Borrowed && d.getMoved())
       origin = BufferOrigin::NotFreed;
     if (origin == BufferOrigin::Unknown)
       return d.emitError("vx.drop of a buffer whose origin is not known");

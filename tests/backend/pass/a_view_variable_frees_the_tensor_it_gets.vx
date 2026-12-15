@@ -1,0 +1,72 @@
+//===- a_view_variable_frees_the_tensor_it_gets.vx --------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `let mut v = m.reshape(..)` holds a view, which owns nothing. `v = v + 1.0` gives `v` a tensor
+// of its own, which `v` must free. A flag says which one `v` holds, so each drop of `v` frees
+// only its own tensor: in a loop, after an `if`, and when each pass makes a new view.
+//
+// RUN: env VX_PRINT_DROPS=1 vxc %s --action emit-mlir -o /dev/null 2>&1 | FileCheck %s --check-prefix=DROPS
+// RUN: env VX_PRINT_DROPS=1 vxc %s --legacy-codegen --action emit-mlir -o /dev/null 2>&1 | FileCheck %s --check-prefix=DROPS
+// RUN: vxc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// DROPS-DAG: drop in in_a_loop: v if it was not moved, after the operator it is moved into on line [[@LINE+10]]
+// DROPS-DAG: drop in in_a_loop: v if it was not moved, after the statement on line [[@LINE+11]]
+// DROPS-DAG: drop in after_an_if: v if it was not moved, before the return on line [[@LINE+19]]
+// DROPS-DAG: drop in each_pass: v if it was not moved, after the statement on line [[@LINE+26]]
+// DROPS-NOT: drop in element_write: v
+// CHECK: {{^}}5 2 3 2 12 9 9{{$}}
+
+fn in_a_loop(m : &Tensor<f32, [2, 3]>) -> f32 {
+  let mut v = m.reshape([6]);
+  for _ in 0..3 {
+    v = v + 1.0;
+  }
+  let last = v[5];
+  return last;
+}
+
+fn after_an_if(m : &Tensor<f32, [2, 3]>, change : bool) -> f32 {
+  let mut v = m.reshape([6]);
+  if change {
+    v = v + 1.0;
+  }
+  return v[5];
+}
+
+fn each_pass(m : &Tensor<f32, [2, 3]>) -> f32 {
+  let mut total : f32 = 0.0;
+  for _ in 0..3 {
+    let mut v = m.reshape([6]);
+    v = v * 2.0;
+    total = total + v[0];
+  }
+  return total;
+}
+
+// A write to one element goes through the view, and `v` never owns a tensor.
+fn element_write(n : &mut Tensor<f32, [2, 2]>) -> f32 {
+  let mut v = n.reshape([4]);
+  v[1] = 9.0;
+  return v[1];
+}
+
+fn main() -> i32 {
+  let m = Tensor<f32, [2, 3]>::fill(2.0);
+  let mut n = Tensor<f32, [2, 2]>::fill(1.0);
+  let w = element_write(&mut n);
+  println!(
+    "{} {} {} {} {} {} {}",
+    in_a_loop(&m),
+    m[1][2],
+    after_an_if(&m, true),
+    after_an_if(&m, false),
+    each_pass(&m),
+    w,
+    n[0][1]
+  );
+  return 0;
+}
