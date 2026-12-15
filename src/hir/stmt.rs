@@ -3989,6 +3989,18 @@ impl<'a> TypeChecker<'a> {
     /// The return value is bounded by its operands.
     fn prover_int_type(&self, expr: &Expr) -> Option<(ElementType, bool)> {
         let Expr::Identifier(id) = expr else {
+            // An element of a tensor before a write, `$tensor_N[i]`, has the type of the elements.
+            if let Expr::IndexAccess(access) = expr {
+                if let Expr::Identifier(base) = &*access.base {
+                    if let Some(n) = base.name.strip_prefix("$tensor_") {
+                        let int = n
+                            .parse::<usize>()
+                            .ok()
+                            .and_then(|n| self.tensor_values.get(n));
+                        return Some((int.expect("each `$tensor_N` has a type").clone(), true));
+                    }
+                }
+            }
             return match self.check_expr_type_probe(expr) {
                 Type::Scalar(e) if e.int_bits().is_some() && e != ElementType::Bool => {
                     Some((e, false))
