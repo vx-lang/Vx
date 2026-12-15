@@ -11343,6 +11343,119 @@ struct RsqrtEstimateOpLowering : public OpRewritePattern<vx::RsqrtEstimateOp> {
 };
 
 //===----------------------------------------------------------------------===//
+// Selects with no branch on a secret (`vx.ct_select`, `vx.ct_barrier`)
+//===----------------------------------------------------------------------===//
+
+/// An inline assembly statement with one result. It has no side effects, so
+/// the optimizer may remove it when no code uses the result. But it cannot see
+/// what the statement computes.
+static Value inlineAsmValue(PatternRewriter &rewriter, Location loc, Type type,
+                            ValueRange operands, StringRef text,
+                            StringRef constraints) {
+  return rewriter
+      .create<LLVM::InlineAsmOp>(loc, type, operands, text, constraints,
+                                 /*has_side_effects=*/false,
+                                 /*is_align_stack=*/false,
+                                 LLVM::tailcallkind::TailCallKind::None,
+                                 LLVM::AsmDialectAttr(), ArrayAttr())
+      .getResult(0);
+}
+
+/// `x` through an empty assembly statement that takes it in a register and
+/// gives it back. A value of fewer than 32 bits goes through as 32 bits.
+static Value valueBarrier(PatternRewriter &rewriter, Location loc, Value x) {
+  auto type = cast<IntegerType>(x.getType());
+  if (type.getWidth() >= 32)
+    return inlineAsmValue(rewriter, loc, type, x, "", "=r,0");
+  Type i32 = rewriter.getI32Type();
+  Value wide = LLVM::ZExtOp::create(rewriter, loc, i32, x);
+  Value hidden = inlineAsmValue(rewriter, loc, i32, wide, "", "=r,0");
+  return LLVM::TruncOp::create(rewriter, loc, type, hidden);
+}
+
+/// `vx.ct_barrier`: the value, hidden from the optimizer.
+struct CtBarrierOpLowering : public OpRewritePattern<vx::CtBarrierOp> {
+  using OpRewritePattern<vx::CtBarrierOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(vx::CtBarrierOp op,
+                                PatternRewriter &rewriter) const override {
+    if (cast<IntegerType>(op.getType()).getWidth() > 64)
+      return rewriter.notifyMatchFailure(op,
+                                         "ct_barrier takes at most 64 bits");
+    rewriter.replaceOp(op, valueBarrier(rewriter, op.getLoc(), op.getX()));
+    return success();
+  }
+};
+
+/// `vx.ct_select`: `a` when `cond` is not 0, else `b`, with no branch.
+///
+/// - x86-64: `test` and `cmov`. The result starts as `b`, and `cmovne`
+///   replaces it by `a` when `cond` is not 0.
+/// - AArch64: `tst` and `csel`.
+/// - Other targets: `(a & m) | (b & ~m)`, where `m` is all ones when `cond` is
+///   not 0. `m` goes through `valueBarrier`, so the optimizer cannot know that
+///   it is 0 or all ones, and cannot turn the arithmetic back into a select.
+///
+/// `cmov` and `csel` take 32 or 64 bits, so a narrower value goes through
+/// them as 32 bits.
+struct CtSelectOpLowering : public OpRewritePattern<vx::CtSelectOp> {
+  using OpRewritePattern<vx::CtSelectOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(vx::CtSelectOp op,
+                                PatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto type = cast<IntegerType>(op.getType());
+    if (type.getWidth() > 64)
+      return rewriter.notifyMatchFailure(op, "ct_select takes at most 64 bits");
+    SimdTarget target(op);
+    llvm::Triple::ArchType arch = target.triple.getArch();
+    if (arch == llvm::Triple::x86_64 || arch == llvm::Triple::aarch64) {
+      bool x86 = arch == llvm::Triple::x86_64;
+      bool bits64 = type.getWidth() > 32;
+      Type wide = bits64 ? rewriter.getI64Type() : rewriter.getI32Type();
+      auto widen = [&](Value v) -> Value {
+        return v.getType() == wide
+                   ? v
+                   : LLVM::ZExtOp::create(rewriter, loc, wide, v);
+      };
+      StringRef text;
+      StringRef constraints;
+      if (x86) {
+        text = bits64 ? "testq $1, $1\n\tcmovneq $2, $0"
+                      : "testl $1, $1\n\tcmovnel $2, $0";
+        constraints = "=r,r,r,0,~{flags}";
+      } else {
+        text = bits64 ? "tst $1, $1\n\tcsel $0, $2, $3, ne"
+                      : "tst ${1:w}, ${1:w}\n\tcsel ${0:w}, ${2:w}, ${3:w}, ne";
+        constraints = "=r,r,r,r,~{cc}";
+      }
+      Value result = inlineAsmValue(
+          rewriter, loc, wide,
+          {widen(op.getCond()), widen(op.getA()), widen(op.getB())}, text,
+          constraints);
+      if (wide != type)
+        result = LLVM::TruncOp::create(rewriter, loc, type, result);
+      rewriter.replaceOp(op, result);
+      return success();
+    }
+    Value zero = LLVM::ConstantOp::create(rewriter, loc, type,
+                                          rewriter.getIntegerAttr(type, 0));
+    Value ones = LLVM::ConstantOp::create(rewriter, loc, type,
+                                          rewriter.getIntegerAttr(type, -1));
+    Value set = LLVM::ICmpOp::create(rewriter, loc, LLVM::ICmpPredicate::ne,
+                                     op.getCond(), zero);
+    Value bit = LLVM::ZExtOp::create(rewriter, loc, type, set);
+    Value mask = valueBarrier(rewriter, loc,
+                              LLVM::SubOp::create(rewriter, loc, zero, bit));
+    Value keepA = LLVM::AndOp::create(rewriter, loc, op.getA(), mask);
+    Value notMask = LLVM::XOrOp::create(rewriter, loc, mask, ones);
+    Value keepB = LLVM::AndOp::create(rewriter, loc, op.getB(), notMask);
+    rewriter.replaceOpWithNewOp<LLVM::OrOp>(op, keepA, keepB);
+    return success();
+  }
+};
+
+//===----------------------------------------------------------------------===//
 // The two expansions of each lane op (`LaneOpInterface`)
 //===----------------------------------------------------------------------===//
 
@@ -14785,6 +14898,7 @@ struct ConvertVxToLLVMPass
     target.addIllegalOp<vx::SubgroupScheduleBarrierOp>();
     target.addIllegalOp<vx::LookupOp, vx::LookupOrZeroOp>();
     target.addIllegalOp<vx::RsqrtEstimateOp>();
+    target.addIllegalOp<vx::CtSelectOp, vx::CtBarrierOp>();
 
     LLVMTypeConverter typeConverter(&getContext());
     RewritePatternSet patterns(&getContext());
@@ -14801,6 +14915,7 @@ struct ConvertVxToLLVMPass
         .add<LookupLowering<vx::LookupOp>, LookupLowering<vx::LookupOrZeroOp>>(
             &getContext());
     patterns.add<RsqrtEstimateOpLowering>(&getContext());
+    patterns.add<CtSelectOpLowering, CtBarrierOpLowering>(&getContext());
     patterns.add<LaneOpLowering>(&getContext());
 
     adoptDeclaredRuntimeFns(getOperation());

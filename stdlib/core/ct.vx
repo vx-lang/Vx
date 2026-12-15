@@ -1,0 +1,49 @@
+//===- ct.vx - Vx Compiler ---------------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Operations whose time does not depend on a secret ("ct" means constant time). A branch on a
+// secret takes a time that depends on the secret, so code that handles a key must not branch on
+// it. A select or a mask, such as `(a & m) | (b & !m)`, has no branch. But LLVM can turn them into
+// a branch. `ct_select` and `ct_barrier` stop that: the compiler writes them as assembly that the
+// optimizer cannot change.
+//
+// - x86-64 gets `test` and `cmov`, and AArch64 gets `tst` and `csel`.
+// - Other targets get mask arithmetic on a mask that went through `ct_barrier`.
+//===----------------------------------------------------------------------===//
+
+macro_rules stamp_ct {
+  ($t : ident , $mlir : ident) => {
+    impl $t {
+      /// `a` when `choice` is not 0, else `b`. The time does not depend on `choice`, because the
+      /// code has no branch.
+      pub fn ct_select(choice : $t, a : $t, b : $t) -> $t {
+        return unsafe { mlir!( inputs : (%c = choice : $mlir, %a = a : $mlir, %b = b : $mlir), returns : $t, dialects : ["vx"], ensures : [writes_only()]) {
+            %r = vx.ct_select %c, %a, %b : $mlir
+            macro.yield %r : $mlir
+          } };
+      }
+
+      /// The same value, which the optimizer cannot see. Pass a mask that comes from a secret
+      /// through it, so that the optimizer cannot turn the use of the mask into a branch.
+      pub fn ct_barrier(self : $t) -> $t {
+        return unsafe { mlir!( inputs : (%a = self : $mlir), returns : $t, dialects : ["vx"], ensures : [writes_only()]) {
+            %r = vx.ct_barrier %a : $mlir
+            macro.yield %r : $mlir
+          } };
+      }
+    }
+  };
+}
+
+stamp_ct!(u8 , i8);
+stamp_ct!(u16 , i16);
+stamp_ct!(u32 , i32);
+stamp_ct!(u64 , i64);
+stamp_ct!(i8 , i8);
+stamp_ct!(i16 , i16);
+stamp_ct!(i32 , i32);
+stamp_ct!(i64 , i64);
