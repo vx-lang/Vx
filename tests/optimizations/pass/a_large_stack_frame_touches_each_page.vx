@@ -25,7 +25,7 @@
 // RUN: vxc %s 2>&1 | FileCheck %s --check-prefix=OUT
 //
 // IR-DAG: llvm.func @main() {{.*}}passthrough = [{{.*}}["probe-stack", "inline-asm"]
-// IR-DAG: llvm.func hidden @three_pages({{.*}}passthrough = [{{.*}}["probe-stack", "inline-asm"]
+// IR-DAG: llvm.func internal @three_pages({{.*}}passthrough = [{{.*}}["probe-stack", "inline-asm"]
 //
 // ASM-LABEL: <three_pages>:
 // ASM: subq $0x1000, %rsp
