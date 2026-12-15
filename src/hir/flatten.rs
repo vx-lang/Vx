@@ -2620,6 +2620,13 @@ impl<'r> Lowerer<'r> {
                         return self.lower_expr(&place);
                     }
                 }
+                // `*r` with `r : &Tensor<..>`: a reference to a tensor is the tensor's buffer.
+                if matches!(
+                    self.infer_ast_type(&d.expr),
+                    Some(Type::Borrow { ref inner, .. }) if matches!(**inner, Type::Tensor(..))
+                ) {
+                    return self.lower_expr(&d.expr);
+                }
                 self.lower_ptr_deref(&d.expr, false)
             }
             // Short-circuit `&&` / `||` (#239): a branch skeleton producing a `bool`.

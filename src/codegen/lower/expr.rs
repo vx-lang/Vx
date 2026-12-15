@@ -834,8 +834,11 @@ impl<'c> LowerToMelior<'c> for DereferenceExpr {
             return Ok((ptr_val, ptr_ty, block));
         }
 
-        // A `&mut` to a mutable local holds that local's scalar memref, not a bare pointer.
-        if let Some(elem) = one_value_memref_element(ptr_ty) {
+        // A `&mut` to a mutable local holds that local's scalar memref, not a bare pointer. A
+        // reference to a rank-0 tensor has the same type, but its pointee is the memref itself.
+        if let Some(elem) = one_value_memref_element(ptr_ty)
+            .filter(|elem| elem.is_mem_ref() || !inner_ty.is_mem_ref())
+        {
             // A slot of a reference variable holds that reference's memref.
             let inner_ty = if elem.is_mem_ref() { elem } else { inner_ty };
             let load_op = OperationBuilder::new("memref.load", gen.loc())
