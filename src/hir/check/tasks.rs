@@ -937,6 +937,13 @@ impl TypeChecker<'_> {
             }
         }
 
+        // A reference that the task gives must name the variable, not a copy of it in the task.
+        // So when the value can hold a reference, the task reads each variable it borrows in place.
+        let borrowed = if self.type_can_hold_reference(&ty) {
+            borrowed_variables(expr)
+        } else {
+            HashSet::new()
+        };
         let mut uses = Vec::new();
         // What the task moves or copies. The code generator copies each one into the task at
         // its `spawn`, so the task never reads a slot that the code around it can change.
@@ -958,7 +965,7 @@ impl TypeChecker<'_> {
                 Take::Moves
             } else if writes {
                 Take::Writes
-            } else if self.is_copy(var_ty) {
+            } else if self.is_copy(var_ty) && !borrowed.contains(name) {
                 Take::Copies
             } else {
                 Take::Reads
@@ -1787,6 +1794,26 @@ fn binds_in_expr(e: &Expr, name: &str) -> bool {
     }
 }
 
+/// The variables that the task `expr` borrows with `&` or `&mut`, as `x` in `&x` and `&x.a`. A
+/// borrow through a dereference, as `&*p`, borrows what `p` points to, not `p`.
+fn borrowed_variables(expr: &Expr) -> HashSet<crate::symbol::Symbol> {
+    let mut found = HashSet::new();
+    if let Expr::TaskBlock(tb) = expr {
+        let mut add = |e: &Expr| {
+            if let Expr::Borrow(b) = e {
+                if let Some((root, false)) = TypeChecker::place_root_through(&b.expr) {
+                    found.insert(root);
+                }
+            }
+        };
+        crate::syntax::visit_exprs(&tb.stmts, &mut add);
+        if let Some(tail) = &tb.ret {
+            crate::syntax::visit_expr(tail, &mut add);
+        }
+    }
+    found
+}
+
 fn pattern_binds(p: &crate::syntax::Pattern, name: &str) -> bool {
     use crate::syntax::Pattern;
     match p {
@@ -1936,5 +1963,28 @@ mod tests {
             }}"
         );
         assert_eq!(names_taken_at_spawn(&src), Vec::<String>::new());
+    }
+
+    // A task that gives `&n` gives a reference that must name `n`, not a copy of `n` in the task.
+    // The task still copies `m`, which it only reads.
+    #[test]
+    fn a_task_does_not_take_a_copy_variable_that_its_value_borrows() {
+        let src = format!(
+            "{TYPES}
+            fn main() -> i32 {{
+              let n : i64 = 1;
+              let m : i64 = 2;
+              tasks {{
+                let t = spawn {{
+                  show(m);
+                  &n
+                }};
+                let r = t.join();
+                show(*r);
+              }};
+              return 0;
+            }}"
+        );
+        assert_eq!(names_taken_at_spawn(&src), ["m"]);
     }
 }
