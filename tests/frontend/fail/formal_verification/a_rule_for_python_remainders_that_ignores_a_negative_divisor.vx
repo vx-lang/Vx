@@ -1,0 +1,37 @@
+// RUN: not vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not vxc %s --action emit-mlir -j 2 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not env VX_SOLVER=z3 vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// PyTorch simplified sizes with this rule: Python's `p % q` is `p` when `p < q` and `p / q > 0`.
+// It holds only for `q > 0`. With `q = -3` it turned `(-2 * n - 5) % -3` into `-2 * n - 5`.
+// The prover refuses the rule and that result. The pass test of the same name gives the rule
+// that holds.
+
+// Python's `%`: the result has the sign of `q`. `p / q > 0` is written as "the same sign",
+// because the prover does not reason about division.
+fn python_mod_when_smaller(p : i64, q : i64) -> i64
+requires p > -1000000 && p < 1000000
+requires q > -1000000 && q < 1000000 && q != 0
+requires p < q
+requires (p > 0 && q > 0) || (p < 0 && q < 0)
+ensures return == p {
+  let r = p % q;
+  if (r < 0 && q > 0) || (r > 0 && q < 0) {
+    return r + q;
+  }
+  // CHECK: Error[E8001]
+  // CHECK-SAME: Function 'python_mod_when_smaller' cannot prove postcondition
+  return r;
+}
+
+fn offset_after_the_rule(n : i64) -> i64
+requires n >= 0 && n < 1000000
+ensures return == -2 * n - 5 {
+  // CHECK: Error[E8001]
+  // CHECK-SAME: Function 'offset_after_the_rule' cannot prove postcondition
+  return (-2 * n - 5) % -3;
+}
+
+fn main() -> i32 {
+  return 0;
+}
