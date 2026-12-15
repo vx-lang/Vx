@@ -92,6 +92,16 @@ task here borrows the same counter and adds 1 to it 10000 times (`book_tasks_sha
 It prints `count 40000`. A plain `i64` in place of the atomic does not compile: a task cannot
 write a value that another task can read at the same time.
 
+The element atomics of `core::sync::atomic`, such as `atomic_fetch_add_i32(&t, i, 1, ordering)`,
+change one element of a tensor `t` through a `&`. A task that uses `t` only in such operations
+changes `t`. Until its join, other tasks and the code after the `spawn` may use `t` only in
+atomic operations too. A plain read of `t`, such as `t[0]` or a call that reads `t`, is an error
+(E4002, E4003 or E4004).
+
+A task sees only the signature of a function that it calls. So a function that changes a `&`
+tensor parameter with an atomic operation says so, with `ensures atomic(t)` (E8019). Such a
+function may use `t` only in atomic operations, and may ask for its size with `t.len()`.
+
 ### Memory orders
 
 Each operation on an atomic takes an `AtomicOrdering`: `Relaxed`, `Release`, `Acquire`, `AcqRel`

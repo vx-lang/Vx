@@ -1,0 +1,45 @@
+//===- a_function_that_changes_a_shared_tensor_atomically_says_so.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// A function that changes a `&` tensor parameter with an atomic operation must say
+// `ensures atomic(t)`. A task sees only the signature of `add_one(&t)`, and without the clause
+// the call looks like a read.
+
+import core::sync::atomic;
+
+fn add_many(t : &Tensor<i32, [?]>) -> void
+ensures atomic(t)
+{
+  let _old = atomic_fetch_add_i32(t, 0, 1, AtomicOrdering::Relaxed);
+}
+
+// CHECK: Error[E8019] at {{.*}}a_function_that_changes_a_shared_tensor_atomically_says_so.vx:[[@LINE+2]]:31: `add_one` changes `t` with an atomic operation, but its signature does not say so. Add `ensures atomic(t)` to `add_one`.
+fn add_one(t : &Tensor<i32, [?]>) -> i32 {
+  return atomic_fetch_add_i32(t, 0, 1, AtomicOrdering::Relaxed);
+}
+
+// CHECK: Error[E8019] at {{.*}}a_function_that_changes_a_shared_tensor_atomically_says_so.vx:[[@LINE+2]]:12: `passes_it_on` changes `t` with an atomic operation
+fn passes_it_on(t : &Tensor<i32, [?]>) -> void {
+  add_many(t);
+}
+
+// CHECK: Error[E8019] at {{.*}}a_function_that_changes_a_shared_tensor_atomically_says_so.vx:[[@LINE+3]]:12: `adds_then_reads` changes `t` with an atomic operation
+fn adds_then_reads(t : &Tensor<i32, [?]>) -> i32 {
+  let n = t[0];
+  add_many(t);
+  return n;
+}
+
+fn main() -> i32 {
+  let t = Tensor<i32, [?]>::fill([4], 0);
+  add_one(&t);
+  passes_it_on(&t);
+  println!("{}", adds_then_reads(&t));
+  return 0;
+}

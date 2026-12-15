@@ -163,6 +163,10 @@ fn main() -> i32 {
 }
 ```
 
+An element atomic of `core::sync::atomic` on a tensor `t`, such as `atomic_fetch_add_i32(&t, i, 1, ordering)`, is an atomic access of `t`. So is a call that passes `t` to a parameter that the function names in `ensures atomic(..)`. A task that accesses `t` only atomically writes `t`, but its hold on `t` does not conflict with another atomic access. So two tasks, or a task and the code after its `spawn`, can change `t` with atomic operations at the same time. A plain read of `t` conflicts with them until the join (E4002, E4003, E4004). A task that accesses `t` both atomically and in another way writes `t`, and every other access conflicts with it.
+
+A task sees only the signature of a function that it calls. So a function that changes a `&` tensor parameter with an atomic access says `ensures atomic(t)` (E8019). Such a function may use `t` only in atomic accesses and in the size queries `t.len()` and `t.extent(i)` (E8007).
+
 Tasks that must write one place share an atomic, such as `AtomicI32` in `core::sync::atomic`. The rules are T5, S5, S6 and U1 to U4 in [`cpu_tasks_send_sync_and_shared_atomics.md`](../discussions/cpu_tasks_send_sync_and_shared_atomics.md).
 
 ### 2.5 Atomic orders

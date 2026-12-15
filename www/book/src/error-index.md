@@ -24,7 +24,7 @@ the test suite has one, a program that triggers it.
 - [Safety Errors](#safety-errors) — `E5001`–`E5005` (5 codes)
 - [Topology/Hardware Errors](#topologyhardware-errors) — `E6001`–`E6046` (46 codes)
 - [Tensor/Math Errors](#tensormath-errors) — `E7001`–`E7004` (4 codes)
-- [Contract/Verification Errors](#contractverification-errors) — `E8001`–`E8018` (18 codes)
+- [Contract/Verification Errors](#contractverification-errors) — `E8001`–`E8019` (19 codes)
 
 ## Warnings
 
@@ -293,7 +293,7 @@ Raised when a `requires`, `ensures` or `invariant` clause cannot be discharged, 
 | [`E8004`](/errors/E8004/) | Compile-time evaluation exceeded the call-depth limit |
 | [`E8005`](/errors/E8005/) | Compile-time evaluation ran more loop iterations than the budget allows. A loop whose end condition is never reached is the usual cause; without this it hung the compiler. |
 | [`E8006`](/errors/E8006/) | A call does not meet the called function's precondition (`requires`) |
-| [`E8007`](/errors/E8007/) | An access clause that does not hold: an `atomic(t)` whose body uses `t` without an atomic operation, a `reads_only(t)` whose body may write `t`, or a `writes_only()` whose body may write memory |
+| [`E8007`](/errors/E8007/) | An access clause that does not hold: an `atomic(t)` whose body uses `t` without an atomic operation, other than to ask for its size, a `reads_only(t)` whose body may write `t`, or a `writes_only()` whose body may write memory |
 | [`E8008`](/errors/E8008/) | A loop invariant that the prover cannot show to hold when the loop starts |
 | [`E8009`](/errors/E8009/) | A loop invariant that the prover cannot show to hold in the next pass, after the loop body or after a `continue` |
 | [`E8010`](/errors/E8010/) | An `mlir!` block whose `dialects` list does not match its body: the body uses an operation of a dialect that the list does not name, or the list names something that is not a dialect. The list is what the block says it uses, so it must be right. |
@@ -305,7 +305,8 @@ Raised when a `requires`, `ensures` or `invariant` clause cannot be discharged, 
 | [`E8016`](/errors/E8016/) | An `mlir!` block outside `unsafe` that the compiler cannot verify as safe. The compiler verifies a block whose operations are on a list of `arith` and `math` operations that give a defined result for every input, with no `overflow` or `fastmath` flags, and that takes and gives only numbers. Any other block goes in `unsafe { }`, because the compiler does not verify what its operations do. |
 | [`E8017`](/errors/E8017/) | A `comptime` block, or an assert that the compiler runs while compiling, that makes more than 200,000 calls in all, on every path that it tries. A function that calls itself two or more times at each level is the usual cause. |
 | [`E8018`](/errors/E8018/) | An `mlir!` block that uses a type name that starts with `!vx_fields`. The compiler gives these names to struct types in the MLIR that it generates. The names can change from one program to the next, so the block writes the struct type in full, such as `!llvm.struct<(i64, i64)>`. |
+| [`E8019`](/errors/E8019/) | A function that changes a `&` tensor parameter with an atomic operation, but has no `ensures atomic(t)` for it. An atomic operation is a call whose function says `atomic` for that argument, as the element atomics of `core::sync::atomic` do, or an `mlir!` block with `ensures : [atomic(t)]`. A task sees what a call does to a tensor only in the signature of the function. So the clause tells it that the call changes the tensor, and another task may then use the tensor only in atomic operations. |
 
 ______________________________________________________________________
 
-217 diagnostics.
+218 diagnostics.

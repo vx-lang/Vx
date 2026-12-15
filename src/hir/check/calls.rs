@@ -897,6 +897,7 @@ impl<'a> TypeChecker<'a> {
         &mut self,
         plan: &ReborrowPlan,
         arg_types: &[Type],
+        atomic_params: &[usize],
         span: &Span,
     ) {
         if self.speculating || plan.callee_sig.is_none() {
@@ -935,6 +936,8 @@ impl<'a> TypeChecker<'a> {
             if !*is_borrow_lit {
                 // What the result keeps of an argument behind a `&` is a shared borrow, also
                 // when the result is a `*mut`: nothing mutable comes through a `&`.
+                let outer_operand =
+                    std::mem::replace(&mut self.tasks.atomic_operand, atomic_params.contains(i));
                 self.track_reference_arg_borrow(
                     base,
                     path.clone(),
@@ -943,6 +946,7 @@ impl<'a> TypeChecker<'a> {
                     persists(*i),
                     span,
                 );
+                self.tasks.atomic_operand = outer_operand;
             }
             // `let r = keep(m)`: `r` may point where `m` points, so it holds every borrow
             // `m` holds, as it would after `let r = m`. After `keep(&x)`, it holds what `x`
@@ -1400,10 +1404,17 @@ impl<'a> TypeChecker<'a> {
                 } else {
                     None
                 };
+                let atomic_params = self.atomic_params_of(resolved_name.as_ref());
                 for (i, arg) in args.iter_mut().enumerate() {
                     if i > 0 {
                         self.hold_the_borrows_of_the_operands(held, before_operands.as_ref());
                     }
+                    // A tensor that the function's `atomic` clause names is used in an atomic
+                    // operation.
+                    let atomic_operand = atomic_params.contains(&i)
+                        && crate::hir::check::atomic_contracts::passed_tensor(arg).is_some();
+                    let outer_operand =
+                        std::mem::replace(&mut self.tasks.atomic_operand, atomic_operand);
                     self.next_operand(
                         operands,
                         Self::used_after_operand(&held_names, &arg_names, i),
@@ -1424,6 +1435,7 @@ impl<'a> TypeChecker<'a> {
                     } else {
                         self.check_expr_type_flag(arg, arg_consume)
                     };
+                    self.tasks.atomic_operand = outer_operand;
                     self.hold_the_value(&ty, arg_names.get(i), &mut held_names);
                     arg_types.push(ty);
                 }
@@ -1458,7 +1470,12 @@ impl<'a> TypeChecker<'a> {
                     let args: Vec<&Expr> = args.iter().collect();
                     self.check_broadcasts_passed(resolved_name.as_ref(), &params, &args);
                 }
-                self.commit_reference_arg_reborrows(&reborrow_plan, &arg_types, span);
+                self.commit_reference_arg_reborrows(
+                    &reborrow_plan,
+                    &arg_types,
+                    &atomic_params,
+                    span,
+                );
                 for (base, snap) in &lane_bases {
                     self.borrow.retain_present(
                         base,

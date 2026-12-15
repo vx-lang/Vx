@@ -22,7 +22,9 @@ import std::vec;
 /// Adds to `count[0]` the number of clauses that `values` makes false, with one lane for each
 /// clause. `words` is a view of `Solver::clause_words`, and `starts` holds `Solver::clause_starts`.
 /// `values[v - 1]` is 1 when variable `v` is true, and 0 when it is false.
-pub fn count_false_clauses<M : Memory>(words : &Tensor<i32, [?], Memory::M>, starts : &Tensor<i32, [?], Memory::M>, values : &Tensor<i32, [?], Memory::M>, count : &Tensor<i32, [?], Memory::M>) -> void {
+pub fn count_false_clauses<M : Memory>(words : &Tensor<i32, [?], Memory::M>, starts : &Tensor<i32, [?], Memory::M>, values : &Tensor<i32, [?], Memory::M>, count : &Tensor<i32, [?], Memory::M>) -> void
+ensures atomic(count)
+{
   let n = starts.len();
   if n == 0 {
     return;

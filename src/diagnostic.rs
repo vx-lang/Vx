@@ -941,7 +941,7 @@ pub enum DiagnosticCode {
     /// A call does not meet the called function's precondition (`requires`)
     E8006,
     /// An access clause that does not hold: an `atomic(t)` whose body uses `t` without an atomic
-    /// operation, a `reads_only(t)` whose body may write `t`, or a `writes_only()` whose body may
+    /// operation, other than to ask for its size, a `reads_only(t)` whose body may write `t`, or a `writes_only()` whose body may
     /// write memory
     E8007,
     /// A loop invariant that the prover cannot show to hold when the loop starts
@@ -1001,6 +1001,13 @@ pub enum DiagnosticCode {
     /// program to the next, so the block writes the struct type in full, such as
     /// `!llvm.struct<(i64, i64)>`.
     E8018,
+    /// A function that changes a `&` tensor parameter with an atomic operation, but has no
+    /// `ensures atomic(t)` for it. An atomic operation is a call whose function says `atomic` for
+    /// that argument, as the element atomics of `core::sync::atomic` do, or an `mlir!` block with
+    /// `ensures : [atomic(t)]`. A task sees what a call does to a tensor only in the signature of
+    /// the function. So the clause tells it that the call changes the tensor, and another task
+    /// may then use the tensor only in atomic operations.
+    E8019,
 }
 
 impl std::fmt::Display for DiagnosticCode {
