@@ -1,0 +1,17 @@
+// The program moves a struct while a `&` borrow of it is still in use.
+//
+// RUST: E0505
+// VX: E4007
+struct S {
+  v : i64,
+}
+
+fn main() -> i32 {
+  let a = S {
+    v : 1i64
+  };
+  let r = &a;
+  let b = a;
+  println!("{} {}", r.v, b.v);
+  return 0;
+}

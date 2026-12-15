@@ -1,0 +1,17 @@
+// A function borrows its `&` parameter `x`, and then writes through `x` while that borrow is in
+// use.
+// From rust-lang/rust 1.95.0 tests/ui/nll/issue-57989.rs.
+//
+// RUST: E0506, E0594
+// VX: E4006, E4009
+fn f(x : &i64) -> void {
+  let g = &x;
+  *x = 0i64;
+  println!("{}", **g);
+}
+
+fn main() -> i32 {
+  let a = 1i64;
+  f(&a);
+  return 0;
+}

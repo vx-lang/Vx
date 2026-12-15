@@ -1,0 +1,26 @@
+// A method returns a `&` reference to a vector, and the program calls `clear`, which needs `&mut`,
+// through it.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/issue-91206.rs.
+//
+// RUST: E0596
+// VX: E4006
+import std::vec;
+
+struct Client {
+  inner : Vec<i64>,
+}
+
+impl Client {
+  fn get_inner_ref(self : &Self) -> &Vec<i64> {
+    return &self.inner;
+  }
+}
+
+fn main() -> i32 {
+  let client = Client {
+    inner : Vec<i64>::new()
+  };
+  let inner = client.get_inner_ref();
+  inner.clear();
+  return 0;
+}

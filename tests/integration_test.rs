@@ -18,6 +18,7 @@ mod integration_test {
     mod assert_codegen_test;
     mod basic_integration;
     mod benchmarks_report_metrics;
+    mod borrow_check_vs_rust;
     mod borrow_test;
     mod build_commit_in_the_version;
     mod codegen_determinism;
@@ -31,6 +32,9 @@ mod integration_test {
     mod compile_time_of_vec_calls;
     mod comptime_twins;
     mod cross_call_capacity_test;
+    mod cuda_dispatch_cache_test;
+    #[cfg(target_os = "linux")]
+    mod cuda_plugin_runs_with_cuda_12_or_13;
     mod deep_programs_compile;
     mod device_image_test;
     mod device_pool_test;
@@ -79,6 +83,9 @@ mod integration_test {
     mod smt_answers_pass_the_checker;
     mod smt_integer_queries_agree_with_z3;
     mod solver_answers_are_cached;
+    // Linux only: it reads the dynamic section of an ELF library.
+    #[cfg(target_os = "linux")]
+    mod solver_library_needs_libvx_std_core_by_name;
     mod solver_policy_test;
     mod solver_questions_of_raw_pointer_writes;
     mod solvers_agree_on_random_queries;

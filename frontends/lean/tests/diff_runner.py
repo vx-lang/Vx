@@ -18,7 +18,7 @@ two programs:
 A test can start with these lines:
 
     -- vxlc-fixture: NAME    The Vx side is the syntax tree NAME, written by hand, built with
-                             vxlc-fixture. vxlc does not translate Lean code yet.
+                             vxlc-fixture, for a test that vxlc cannot translate yet.
     -- vxlc-expect: differ   The two programs must differ. This checks that the runner reports
                              a difference.
 

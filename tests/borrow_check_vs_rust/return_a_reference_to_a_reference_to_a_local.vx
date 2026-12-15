@@ -1,0 +1,15 @@
+// A function returns `&&x`, a reference to a reference to its own variable `x`.
+// From rust-lang/rust 1.95.0 tests/ui/nll/issue-52534-1.rs.
+//
+// RUST: E0515
+// VX: E4005
+fn baz(x : &i64) -> &&i64 {
+  let x = 22i64;
+  return &&x;
+}
+
+fn main() -> i32 {
+  let a = 1i64;
+  println!("{}", **baz(&a));
+  return 0;
+}

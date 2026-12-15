@@ -1,0 +1,24 @@
+// A function stores a reference in the first of two vectors. The program then changes the value
+// while it uses the second vector.
+//
+// RUST: accepts
+// VX: E4009
+// DIFFERS: Vx is stricter on purpose. A call can store each reference argument in each `&mut`
+//   argument, so the checker assumes that `b` holds `x`. The book chapter "Borrow checking
+//   in Vx" lists this case.
+import std::vec;
+
+fn put(a : &mut Vec<&i64>, b : &mut Vec<&i64>, x : &i64) -> void {
+  a.push(x);
+  b.len();
+}
+
+fn main() -> i32 {
+  let mut x = 1i64;
+  let mut a = Vec<&i64>::new();
+  let mut b = Vec<&i64>::new();
+  put(&mut a, &mut b, &x);
+  x = 2i64;
+  println!("{} {}", b.len(), x);
+  return 0;
+}

@@ -334,25 +334,169 @@ fn a_matmul_is_left_to_the_vendor_library() {
 
 /// Two kernels that ask for the same device architecture -- one placed on the
 /// built-in GPU topology, which declares no arch, one on a topology whose machine
-/// file says `arch: nvptx64` -- share one image, and both are entry points of it.
+/// file says `arch: nvptx64` -- both compile through the NVPTX pipeline, and each
+/// payload carries a PTX image with only its own kernel.
 ///
-/// Every admitted kernel goes into one device module, and that module becomes one
-/// image, so the kernels in it have to agree on the pipeline that compiles the
-/// image. These two agree. A check on the declared `arch:` text instead of the
-/// pipelines those architectures name would refuse a program that has one answer.
+/// A check on the declared `arch:` text instead of the pipelines those
+/// architectures name would refuse a program that has one answer.
 #[test]
-fn two_kernels_on_one_architecture_share_one_image() {
+fn two_kernels_on_one_architecture_each_get_their_own_image() {
     let ir = emit_llvm("two_kernels_on_one_architecture.vx");
-    assert!(
-        ir.contains("image="),
-        "both kernels ask for nvptx64, so both launches carry an image"
-    );
-    let image = extract_image(&ir);
-    assert_eq!(
-        image.matches(".visible .entry ").count(),
-        2,
-        "the one image must hold both kernels as entry points:\n{image}"
-    );
+    assert_each_payload_holds_only_its_kernel(&ir, ".visible .entry ");
+}
+
+/// Two kernels call `ln`, and so read the same constant tables of `core::libm`.
+/// A constant table can be copied into each image, so each kernel still gets
+/// its own image. Only a global that a kernel can write must not be copied.
+#[test]
+fn two_kernels_that_read_one_constant_table_each_get_their_own_image() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("two_kernels_call_ln.vx");
+    std::fs::write(
+        &source,
+        "import core::num;
+
+fn main() -> i32 {
+  let mut a = transfer(unsafe { Tensor<f32, [4]>::uninit() }, Memory::GPU_HBM);
+  let mut b = transfer(unsafe { Tensor<f32, [4]>::uninit() }, Memory::GPU_HBM);
+  spawn on(Topology::GPU) {
+    for i in 0..4 {
+      a[i] = ((i + 1) as f32).ln();
+    }
+  }
+  spawn on(Topology::GPU) {
+    for i in 0..4 {
+      b[i] = ((i + 2) as f32).ln();
+    }
+  }
+  print(transfer(a, Memory::CPU_DRAM));
+  print(transfer(b, Memory::CPU_DRAM));
+  return 0;
+}
+",
+    )
+    .unwrap();
+    let ir = emit_llvm_of(&source);
+    assert_each_payload_holds_only_its_kernel(&ir, ".visible .entry ");
+    for kernel in ["vx_npu_kernel_0", "vx_npu_kernel_1"] {
+        assert!(
+            payload_image(&ir, kernel).contains("__vx_const_LIBM_COMMON_R"),
+            "the image of {kernel} does not hold the table that `logf` reads"
+        );
+    }
+}
+
+/// Two kernels for one GPU: one averages rows of floats, one brightens bytes.
+const TWO_KERNELS: &str = "
+pub fn blur_rows(dst : &mut Tensor<f32, [?, ?], Memory::HBM>, src : &Tensor<f32, [?, ?], Memory::HBM>, h : i32, w : i32) -> void {
+  spawn on(Topology::Device) {
+    for y in 0..h across blocks {
+      for x in 0..w across lanes(256) {
+        dst[y][x] = (src[y][x] + src[y][w - 1 - x]) / 2.0;
+      }
+    }
+  }
+  return;
+}
+
+pub fn brighten(dst : &mut Tensor<u8, [?, ?], Memory::HBM>, src : &Tensor<u8, [?, ?], Memory::HBM>, h : i32, w : i32, gain : f32) -> void {
+  spawn on(Topology::Device) {
+    for y in 0..h across blocks {
+      for x in 0..w across lanes(256) {
+        let mut v = src[y][x] as f32 * gain;
+        if v > 255.0 {
+          v = 255.0;
+        }
+        dst[y][x] = v as u8;
+      }
+    }
+  }
+  return;
+}
+";
+
+/// Compiles `TWO_KERNELS` for `machine`. Each payload must carry the code of
+/// its own kernel only. A program with N kernels that put one shared image in
+/// every payload would carry N copies of all N kernels. `export` (`--emit-ptx`
+/// or `--emit-msl`) must still write both kernels into one file.
+fn two_kernels_each_get_their_own_image(machine: &str, entry: &str, export: &str) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("kernels.vx");
+    std::fs::write(&source, TWO_KERNELS).unwrap();
+    let vxc = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_vxc"))
+            .args(["--host", "default", "--machine"])
+            .arg(root.join(machine))
+            .arg(&source)
+            .args(args)
+            .output()
+            .unwrap_or_else(|e| panic!("could not run vxc: {e}"));
+        assert!(
+            out.status.success(),
+            "vxc {args:?} failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    assert_each_payload_holds_only_its_kernel(&vxc(&["--emit-llvm"]), entry);
+
+    let file = dir.path().join("kernels.txt");
+    vxc(&[export, "-o", file.to_str().unwrap()]);
+    let exported = std::fs::read_to_string(&file).unwrap();
+    for kernel in ["blur_rows", "brighten"] {
+        assert_eq!(
+            exported.matches(&format!("{entry}{kernel}(")).count(),
+            1,
+            "{export} must write both kernels into one file:\n{exported}"
+        );
+    }
+}
+
+#[test]
+fn two_nvidia_gpu_kernels_each_get_their_own_image() {
+    two_kernels_each_get_their_own_image("fleet/a100-80.vx", ".visible .entry ", "--emit-ptx");
+}
+
+#[test]
+fn two_apple_gpu_kernels_each_get_their_own_image() {
+    two_kernels_each_get_their_own_image("fleet/m4-uma.vx", "kernel void ", "--emit-msl");
+}
+
+/// The payloads of `vx_npu_kernel_0` and `vx_npu_kernel_1` in `ir` each hold
+/// one kernel, found by the text `entry` that starts it: their own.
+fn assert_each_payload_holds_only_its_kernel(ir: &str, entry: &str) {
+    for (kernel, other) in [
+        ("vx_npu_kernel_0", "vx_npu_kernel_1"),
+        ("vx_npu_kernel_1", "vx_npu_kernel_0"),
+    ] {
+        let image = payload_image(ir, kernel);
+        assert_eq!(
+            image.matches(entry).count(),
+            1,
+            "the payload of {kernel} must hold one kernel:\n{image}"
+        );
+        assert!(
+            image.contains(&format!("{entry}{kernel}(")),
+            "the payload of {kernel} does not hold {kernel}:\n{image}"
+        );
+        assert!(
+            !image.contains(other),
+            "the payload of {kernel} also holds {other}:\n{image}"
+        );
+    }
+}
+
+/// The device image in the dispatch payload of `kernel`: the text of its
+/// `image=` entry.
+fn payload_image(ir: &str, kernel: &str) -> String {
+    let payload = payload_bytes(ir, kernel);
+    let entry = payload
+        .split(|&b| b == 0)
+        .find(|e| e.starts_with(b"image="))
+        .unwrap_or_else(|| panic!("the payload of {kernel} has no image= entry"));
+    String::from_utf8_lossy(&entry["image=".len()..]).into_owned()
 }
 
 /// The dispatch payload global's bytes, decoded from the emitted LLVM IR.

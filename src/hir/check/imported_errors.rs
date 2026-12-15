@@ -56,7 +56,8 @@ pub fn used_functions_with_errors<'a>(
 
 /// The errors found in an imported function, with the function and module named in each, since
 /// the line numbers refer to the module's file, not the program's. `used` says whether the
-/// program uses the function, and the message says so too.
+/// program uses the function, and the message says so too. A warning about the whole compile,
+/// such as a solver that could not start, stays as it is.
 pub fn errors_to_report(
     found: Vec<Diagnostic>,
     module: &str,
@@ -70,8 +71,11 @@ pub fn errors_to_report(
     };
     found
         .into_iter()
-        .filter(|d| d.level == DiagnosticLevel::Error)
+        .filter(|d| d.level == DiagnosticLevel::Error || d.is_about_the_compile())
         .map(|mut d| {
+            if d.level != DiagnosticLevel::Error {
+                return d;
+            }
             d.message = Cow::Owned(format!(
                 "in `{function}`, imported from `{module}`{used}: {}",
                 d.message

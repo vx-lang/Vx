@@ -6,18 +6,16 @@
 //
 //===----------------------------------------------------------------------===//
 // Two kernels that ask for the same device architecture by different routes
-// share one device image, and both are entry points of it.
+// both compile through the NVPTX pipeline.
 //
-// Every admitted kernel goes into one `gpu.module`, and that module becomes one
-// image, so the kernels in it have to agree on the pipeline that compiles the
-// image. These two agree: one is placed on the built-in GPU topology, which
-// declares no arch and rides the dispatch-id band, and one is placed on a
-// topology whose machine file says `arch: nvptx64`. Comparing the declared
-// `arch:` text instead of the pipelines those architectures name would refuse
-// this program, which has one answer.
+// Every admitted kernel goes into one `gpu.module`, so the kernels in it have
+// to agree on the pipeline that compiles it. These two agree: one is placed on
+// the built-in GPU topology, which declares no arch and rides the dispatch-id
+// band, and one is placed on a topology whose machine file says
+// `arch: nvptx64`. Comparing the declared `arch:` text instead of the pipelines
+// those architectures name would refuse this program, which has one answer.
 //
-// device_image_test.rs reads the image out of the payload and checks both
-// kernels are in it.
+// device_image_test.rs checks that each payload carries only its own kernel.
 //
 // RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s
 // NO_EXEC

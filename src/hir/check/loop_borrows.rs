@@ -306,6 +306,22 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// `BorrowCx::copy_borrows_through_to`, with a `Copy` event for each variable it reached
+    /// when a variable holds the copy.
+    pub(crate) fn copy_borrows_through_to_tracked(
+        &mut self,
+        from: &HolderKey,
+        to: Option<&HolderKey>,
+        scope_depth: usize,
+    ) {
+        let reached = self.borrow.copy_borrows_through_to(from, to, scope_depth);
+        if let Some(to) = to {
+            for var in reached {
+                self.record_loop_copy(&var, to);
+            }
+        }
+    }
+
     /// Logs that `to` got the borrows of `from`.
     fn record_loop_copy(&mut self, from: &HolderKey, to: &HolderKey) {
         if self.speculating || self.borrow.loop_logs.is_empty() || from == to {

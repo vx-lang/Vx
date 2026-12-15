@@ -1,0 +1,19 @@
+// `r3` borrows `x1`. The program changes `x1` through `bump`, and then gives `r3` a new
+// reference. It never reads the old value of `r3` after the change. The fuzzer found it (seed
+// 2, program 513).
+//
+// RUST: accepts
+// VX: E4003
+// DIFFERS: bug #5191: Vx counts the later assignment `r3 = &x1;` as a use of the old borrow.
+//   Rust ends the old borrow at its last read.
+fn bump(m : &mut i64) -> void {
+  *m = *m + 1i64;
+}
+
+fn main() -> i32 {
+  let mut x1 = 9i64;
+  let mut r3 = &x1;
+  bump(&mut x1);
+  r3 = &x1;
+  return 0;
+}

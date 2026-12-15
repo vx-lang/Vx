@@ -1,0 +1,157 @@
+//===- a_task_holds_the_borrows_of_the_variables_it_uses.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// A task that uses `r`, after `let r = &mut t;`, also holds the borrow of `t` until its join.
+// The same holds for a struct or a tuple that holds `&t`, and for a row of a tensor. So the code
+// after the `spawn` must not use `t` in a way that the borrow forbids, and `t` must not end
+// before the task does.
+
+fn add_one(t : &mut Tensor<f32, [4]>) -> void {
+  t[0] = t[0] + 1.0;
+}
+
+fn read0(t : &Tensor<f32, [4]>) -> f32 {
+  return t[0];
+}
+
+fn bump(x : &mut i64) -> void {
+  *x += 1;
+}
+
+fn consume(t : Tensor<f32, [4]>) -> f32 {
+  return t[0];
+}
+
+struct Reader {
+  tensor : &Tensor<f32, [4]>,
+}
+
+// CHECK: Error[E4002] at {{.*}}a_task_holds_the_borrows_of_the_variables_it_uses.vx:[[@LINE+8]]:5: Cannot access 't' because it is mutably borrowed. The task from the `spawn` at line [[@LINE+5]] borrows it through 'r' at line [[@LINE+6]], and it is not joined yet. A task holds what it uses until its `join()`, or until the end of its `tasks` block.
+fn write_what_a_task_borrows_through_a_reference() -> void {
+  let mut t = Tensor<f32, [4]>::fill(0.0);
+  let r = &mut t;
+  tasks {
+    spawn {
+      add_one(r);
+    };
+    t[0] = 2.0;
+  };
+}
+
+// CHECK: Error[E4002] at {{.*}}a_task_holds_the_borrows_of_the_variables_it_uses.vx:[[@LINE+8]]:5: Cannot access 'n' because it is mutably borrowed. The task from the `spawn` at line [[@LINE+5]] borrows it through 'r' at line [[@LINE+6]], and it is not joined yet. A task holds what it uses until its `join()`, or until the end of its `tasks` block.
+fn add_to_a_number_that_a_task_borrows() -> void {
+  let mut n : i64 = 0;
+  let r = &mut n;
+  tasks {
+    spawn {
+      bump(r);
+    };
+    n += 1;
+  };
+}
+
+// CHECK: Error[E4004] at {{.*}}a_task_holds_the_borrows_of_the_variables_it_uses.vx:[[@LINE+9]]:13: Cannot borrow 't' because it is already borrowed as mutable. The task from the `spawn` at line [[@LINE+5]] borrows it through 'r' at line [[@LINE+6]], and it is not joined yet. A task holds what it uses until its `join()`, or until the end of its `tasks` block.
+fn read_in_another_task() -> void {
+  let mut t = Tensor<f32, [4]>::fill(0.0);
+  let r = &mut t;
+  tasks {
+    spawn {
+      add_one(r);
+    };
+    spawn {
+      read0(&t);
+    };
+  };
+}
+
+// CHECK: Error[E4009] at {{.*}}a_task_holds_the_borrows_of_the_variables_it_uses.vx:[[@LINE+10]]:6: `t[0]` is assigned while it is borrowed, and the borrow is used after the assignment. The task from the `spawn` at line [[@LINE+7]] borrows it through 'rd' at line [[@LINE+8]], and it is not joined yet. A task holds what it uses until its `join()`, or until the end of its `tasks` block.
+fn write_what_a_task_reads_through_a_struct() -> void {
+  let mut t = Tensor<f32, [4]>::fill(1.0);
+  let rd = Reader {
+    tensor : &t
+  };
+  tasks {
+    spawn {
+      read0(rd.tensor);
+    };
+    t[0] = 2.0;
+  };
+}
+
+// CHECK: Error[E4009] at {{.*}}a_task_holds_the_borrows_of_the_variables_it_uses.vx:[[@LINE+8]]:6: `t[0]` is assigned while it is borrowed, and the borrow is used after the assignment. The task from the `spawn` at line [[@LINE+5]] borrows it through 'p' at line [[@LINE+6]], and it is not joined yet. A task holds what it uses until its `join()`, or until the end of its `tasks` block.
+fn write_what_a_task_reads_through_a_tuple() -> void {
+  let mut t = Tensor<f32, [4]>::fill(1.0);
+  let p = (&t, 1);
+  tasks {
+    spawn {
+      read0(p.0);
+    };
+    t[0] = 2.0;
+  };
+}
+
+// CHECK: Error[E4009] at {{.*}}a_task_holds_the_borrows_of_the_variables_it_uses.vx:[[@LINE+11]]:6: `t[0]` is assigned while it is borrowed, and the borrow is used after the assignment. The task from the `spawn` at line [[@LINE+7]] borrows it through 'rd' at line [[@LINE+8]], and it is not joined yet. A task holds what it uses until its `join()`, or until the end of its `tasks` block.
+fn write_what_a_struct_moved_into_a_task_reads() -> void {
+  let mut t = Tensor<f32, [4]>::fill(1.0);
+  let rd = Reader {
+    tensor : &t
+  };
+  tasks {
+    spawn {
+      let mine = rd;
+      read0(mine.tensor);
+    };
+    t[0] = 2.0;
+  };
+}
+
+// CHECK: Error[E4009] at {{.*}}a_task_holds_the_borrows_of_the_variables_it_uses.vx:[[@LINE+8]]:9: `m[0][0]` is assigned while it is borrowed, and the borrow is used after the assignment. The task from the `spawn` at line [[@LINE+5]] borrows it through 'row' at line [[@LINE+6]], and it is not joined yet. A task holds what it uses until its `join()`, or until the end of its `tasks` block.
+fn write_a_row_that_a_task_reads() -> void {
+  let mut m = Tensor<f32, [2, 4]>::fill(0.0);
+  let row = m[0];
+  tasks {
+    spawn {
+      read0(&row);
+    };
+    m[0][0] = 1.0;
+  };
+}
+
+// CHECK: Error[E4007] at {{.*}}a_task_holds_the_borrows_of_the_variables_it_uses.vx:[[@LINE+10]]:13: `t` is moved while it is borrowed, and the borrow is used after the move
+fn move_what_a_task_reads_through_a_struct() -> void {
+  let t = Tensor<f32, [4]>::fill(1.0);
+  let rd = Reader {
+    tensor : &t
+  };
+  tasks {
+    spawn {
+      read0(rd.tensor);
+    };
+    consume(t);
+  };
+}
+
+// CHECK: Error[E4014] at {{.*}}a_task_holds_the_borrows_of_the_variables_it_uses.vx:[[@LINE+8]]:7: the task uses 'rd', which points at 't', but 't' ends before its `tasks` block does, and the task can still run then. Join the task in the block that declares 't': `let h = spawn { .. };` and then `h.join();`
+fn tensor_ends_before_the_task_that_reads_it() -> void {
+  tasks {
+    if true {
+      let t = Tensor<f32, [4]>::fill(1.0);
+      let rd = Reader {
+        tensor : &t
+      };
+      spawn {
+        read0(rd.tensor);
+      };
+    }
+  };
+}
+
+fn main() -> i32 {
+  return 0;
+}

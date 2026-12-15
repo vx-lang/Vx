@@ -40,7 +40,8 @@ impl FnEmit<'_> {
         let p = format!("%p{idx}");
         self.body += &format!(
             "  {p} = llvm.getelementptr {slot}[0, {field_idx}] : (!llvm.ptr) -> !llvm.ptr, {}\n",
-            agg.struct_ty
+            self.ctx
+                .field_access_ty(&gid, agg, self.used_struct_aliases)
         );
         // A tensor value goes in as its descriptor. A rank the field does not have (a rank-0
         // `Tensor<f32>()` for a `[?, ?]` field, which the checker admits) has no descriptor the
@@ -182,7 +183,8 @@ impl FnEmit<'_> {
         let n = format!("%v{idx}");
         self.body += &format!(
             "  {p} = llvm.getelementptr {slot}[0, {field_idx}] : (!llvm.ptr) -> !llvm.ptr, {}\n",
-            agg.struct_ty
+            self.ctx
+                .field_access_ty(&gid, agg, self.used_struct_aliases)
         );
         // Read back at the type this instruction says it produces, for the same reason the
         // store writes at the value's: an enum payload slot holds whichever variant was
@@ -254,8 +256,15 @@ impl FnEmit<'_> {
             let memty = tensor_memref_ty(&elem, &shape).ok_or(crate::emitter_gap!())?;
             let d = self.names[idx].clone();
             let m = format!("%fm{idx}");
-            self.body +=
-                &format!("  {m} = builtin.unrealized_conversion_cast {d} : {fty} to {memty}\n");
+            // A tensor that this function takes out of a closure: it owns the buffer.
+            let takes = if crate::bytecode::field_is_taken(ins.imm) {
+                " {vx.closure_takes}"
+            } else {
+                ""
+            };
+            self.body += &format!(
+                "  {m} = builtin.unrealized_conversion_cast {d} : {fty} to {memty}{takes}\n"
+            );
             self.names[idx] = m;
             self.mem_of[idx] = Some(memty);
             return Ok(());
@@ -276,10 +285,21 @@ impl FnEmit<'_> {
         } else {
             // The instruction's own type keeps the field's signedness, which its MLIR spelling
             // does not (`i64` is both `i64` and `u64`): a comparison reads it from here.
-            self.etypes[idx] = gid_res.and_then(elem_of_gid).or(match fty {
-                MlirTy::Scalar(s) => Some(s.element()),
-                _ => None,
-            });
+            let declared = gid_res.and_then(elem_of_gid);
+            self.etypes[idx] = match &fty {
+                MlirTy::Scalar(s) => {
+                    // The layout stores this field as a scalar, so the flattener must give the
+                    // read a scalar type. Stop here if it does not. A later check would only
+                    // decline the function, with no reason.
+                    assert!(
+                        payload.is_some() || declared.is_some(),
+                        "The read of field {field_idx} has a type that is not a scalar. \
+                         The layout stores this field as {fty}."
+                    );
+                    declared.or(Some(s.element()))
+                }
+                _ => declared,
+            };
         }
         Ok(())
     }
@@ -310,7 +330,8 @@ impl FnEmit<'_> {
         let n = format!("%v{idx}");
         self.body += &format!(
             "  {n} = llvm.getelementptr {slot}[0, {field_idx}] : (!llvm.ptr) -> !llvm.ptr, {}\n",
-            agg.struct_ty
+            self.ctx
+                .field_access_ty(&parent_gid, agg, self.used_struct_aliases)
         );
         self.names[idx] = n;
         // A nested-aggregate field's address is tracked as an aggregate slot, so a chained field

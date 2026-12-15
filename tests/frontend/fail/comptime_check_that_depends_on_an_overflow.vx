@@ -38,10 +38,10 @@ fn negating_the_minimum_overflows() -> i32 {
   return 0;
 }
 
-fn shift_is_too_wide() -> i32 {
+fn shift_loses_high_bits() -> i32 {
   comptime {
     // CHECK: Error[E3033] at {{.*}}.vx:[[@LINE+1]]:5: this `comptime` block cannot be evaluated: this assert has no value, because an operation it depends on gives a result outside its type, such as an overflow{{$}}
-    assert((1i32 << 40i32) > 0i32, "shifted");
+    assert((3i32 << 30i32) > 0i32, "shifted");
   }
   return 0;
 }
@@ -63,5 +63,5 @@ fn uses_a_run_time_value(n : i64) -> i32 {
 }
 
 fn main() -> i32 {
-  return sum_overflows() + sum_in_a_let_overflows() + negating_the_minimum_overflows() + shift_is_too_wide() + divides_by_an_overflow() + uses_a_run_time_value(1i64);
+  return sum_overflows() + sum_in_a_let_overflows() + negating_the_minimum_overflows() + shift_loses_high_bits() + divides_by_an_overflow() + uses_a_run_time_value(1i64);
 }

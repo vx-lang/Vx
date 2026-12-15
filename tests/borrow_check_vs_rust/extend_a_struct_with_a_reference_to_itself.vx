@@ -1,0 +1,29 @@
+// A method takes `self` as `&mut` and a second argument as `&`. The call passes the same struct
+// as both.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/two-phase-reservation-sharing-interference-2.rs.
+//
+// RUST: E0502
+// VX: E4003
+import std::vec;
+
+struct Bag {
+  items : Vec<i64>,
+}
+
+impl Bag {
+  fn extend(self : &mut Self, other : &Bag) -> void {
+    for i in 0..other.items.len() {
+      self.items.push(other.items.get(i));
+    }
+  }
+}
+
+fn main() -> i32 {
+  let mut b = Bag {
+    items : Vec<i64>::new()
+  };
+  b.items.push(1i64);
+  b.extend(&b);
+  println!("{}", b.items.len());
+  return 0;
+}

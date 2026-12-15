@@ -34,7 +34,47 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// `f32::sqrt` with no payload, where `f32` is a number type and not an enum: the method
+    /// `sqrt` of `f32` as a function value, as in Rust. The expression becomes the name of the
+    /// method's instance, `f32$sqrt`, which a call or `t.map(..)` uses as any function name.
+    fn method_of_a_number_as_a_value(&mut self, expr: &mut Expr) -> Option<Type> {
+        let Expr::EnumVariant(ev) = &*expr else {
+            return None;
+        };
+        if ev.payload.is_some()
+            || ev.type_args.as_ref().is_some_and(|args| !args.is_empty())
+            || self.env.enums.contains_key(ev.enum_name.as_ref())
+        {
+            return None;
+        }
+        let elem: ElementType = ev.enum_name.parse().ok()?;
+        let (method, span) = (ev.variant_name.clone(), ev.span);
+        let receiver = Type::Scalar(elem);
+        let mut mapping = HashMap::new();
+        let Some((generic_method, ib)) =
+            self.resolve_method_in_impls(&receiver, &method, &mut mapping)
+        else {
+            if !self.speculating {
+                self.errors
+                    .push(format!("`{receiver}` has no method `{method}`"));
+            }
+            return Some(Type::Unknown);
+        };
+        let (instance, name) =
+            self.instantiate_impl_method(&generic_method, &mapping, &receiver, &ib)?;
+        let params = instance.params.iter().map(|(_, t)| t.clone()).collect();
+        *expr = Expr::Identifier(IdentifierExpr::new(name.as_str().into(), span));
+        Some(Type::Function(
+            params,
+            Box::new(instance.return_type.clone()),
+            instance.is_unsafe,
+        ))
+    }
+
     pub(crate) fn check_enumvariant_expr(&mut self, expr: &mut Expr, consume: bool) -> Type {
+        if let Some(ty) = self.method_of_a_number_as_a_value(expr) {
+            return ty;
+        }
         match expr {
             Expr::EnumVariant(EnumVariantExpr {
                 enum_name,
@@ -121,6 +161,16 @@ impl<'a> TypeChecker<'a> {
                                         let expr_ty = self
                                             .closure_literal_as_value(expr, &expected_ty)
                                             .unwrap_or(expr_ty);
+                                        if self.current_assignment_target.collects_borrows() {
+                                            let stored_ty = if expr_ty == Type::Unknown {
+                                                &expected_ty
+                                            } else {
+                                                &expr_ty
+                                            };
+                                            self.transfer_value_borrows_to_target(
+                                                expr, stored_ty, None,
+                                            );
+                                        }
                                         if Self::is_located_tensor_payload(&expected_ty) {
                                             if !self.speculating {
                                                 self.errors.error_with_code(
@@ -932,8 +982,13 @@ impl<'a> TypeChecker<'a> {
                             .closure_literal_as_value(f_expr, expected_type)
                             .unwrap_or(f_type);
                         self.check_view_stored(&format!("the field `{f_name}`"), f_expr, &f_type);
-                        if let Some(holder) = self.current_assignment_target.clone() {
-                            self.transfer_value_borrows(f_expr, expected_type, &holder, None);
+                        if self.current_assignment_target.collects_borrows() {
+                            let stored_ty = if f_type == Type::Unknown {
+                                expected_type
+                            } else {
+                                &f_type
+                            };
+                            self.transfer_value_borrows_to_target(f_expr, stored_ty, None);
                         }
                         if f_type != Type::Unknown
                             && !self.is_assignable(expected_type, &f_type)

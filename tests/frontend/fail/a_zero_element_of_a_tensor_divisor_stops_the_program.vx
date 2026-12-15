@@ -1,0 +1,23 @@
+//===- a_zero_element_of_a_tensor_divisor_stops_the_program.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+// RUN: not vxc %s --legacy-codegen 2>&1 | FileCheck %s
+// RUN: not vxc %s -O2 2>&1 | FileCheck %s
+//
+// `/` on two tensors of integers stops the program when an element of the divisor is 0, as `/` on
+// two scalars does. Only the last element is 0.
+
+// CHECK: attempt to divide by zero
+// CHECK-NOT: wrong answer
+fn main() -> i32 {
+  let a : Tensor<u32, [3]> = [9u32, 9u32, 9u32];
+  let b : Tensor<u32, [3]> = [3u32, 1u32, 0u32];
+  let c = a / b;
+  println!("{} wrong answer", c[2]);
+  return 0;
+}

@@ -1,0 +1,20 @@
+// A function moves a struct out of the `&` parameter that only borrows it.
+//
+// RUST: E0507
+// VX: E4008
+struct S {
+  v : i64,
+}
+
+fn get(r : &S) -> S {
+  return *r;
+}
+
+fn main() -> i32 {
+  let a = S {
+    v : 1i64
+  };
+  let b = get(&a);
+  println!("{}", b.v);
+  return 0;
+}
