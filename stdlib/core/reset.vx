@@ -1,4 +1,4 @@
-//===- zeroize.vx - Vx Compiler ----------------------------------*- Vx -*-===//
+//===- reset.vx - Vx Compiler ------------------------------------*- Vx -*-===//
 //
 // Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
 // See LICENSE for license information.
@@ -31,6 +31,6 @@ pub unsafe fn write_bytes_volatile<T>(dst : *mut T, byte : u8, count : usize) ->
 }
 
 /// Sets `count` values at `dst` to 0 with a write that the optimizer keeps.
-pub unsafe fn zeroize<T>(dst : *mut T, count : usize) -> void {
+pub unsafe fn reset<T>(dst : *mut T, count : usize) -> void {
   unsafe { write_bytes_volatile(dst, 0u8, count); }
 }

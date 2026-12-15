@@ -8,7 +8,7 @@
 // A key of 32 bytes lives on the stack, and its `Drop` sets its bytes to 0. No code reads the
 // bytes after the `Drop`, so at -O3 the optimizer removes a plain write as a dead store. The
 // PLAIN checks show it: the `memset` of `write_bytes` is gone from `sum_of_plain_key`. The KEY
-// checks show that `zeroize` of `core::zeroize` stays: a volatile `memset` of the 32 bytes, and
+// checks show that `reset` of `core::reset` stays: a volatile `memset` of the 32 bytes, and
 // then an empty assembly statement that gets the address. The OUT check runs the program.
 //
 // RUN: vxc %s -O3 --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | opt -passes='default<O3>' -S | FileCheck %s --check-prefix=KEY
@@ -27,7 +27,7 @@
 // OUT: 12 12
 import core::ops;
 import core::ptr;
-import core::zeroize;
+import core::reset;
 
 // A key of 32 bytes in four words. Its `Drop` sets them to 0 with a write that stays.
 struct Key {
@@ -39,7 +39,7 @@ struct Key {
 
 impl Drop for Key {
   fn drop(self : &mut Key) -> void {
-    unsafe { zeroize(self as *mut Key, 1usize); }
+    unsafe { reset(self as *mut Key, 1usize); }
   }
 }
 
