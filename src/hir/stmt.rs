@@ -32,6 +32,7 @@ pub(crate) struct ProofCache {
     prover: hir::prover::SmtProver,
     calls: CallNames,
     warnings: Vec<String>,
+    ranges: RangeFacts,
 }
 
 impl Default for ProofCache {
@@ -42,9 +43,25 @@ impl Default for ProofCache {
             prover: hir::prover::SmtProver::new(),
             calls: CallNames::default(),
             warnings: Vec::new(),
+            ranges: RangeFacts::default(),
         }
     }
 }
+
+/// The facts about a range whose ends are not constants, which each proof writes out for the
+/// numbers that it reads.
+#[derive(Clone, Default)]
+pub(crate) struct RangeFacts {
+    /// Each fact `$all(a, b, v, c)`.
+    quantified: Vec<Expr>,
+    /// Each element read `a[i]` of the other facts, as `(a, i)`.
+    reads: Vec<(Expr, Expr)>,
+    /// How many names `$witness_N` the facts made.
+    witnesses: usize,
+}
+
+/// The most facts that one proof writes out from the facts `$all(..)`.
+const MAX_RANGE_INSTANCES: usize = 256;
 
 /// How deep the prover follows calls in the `ensures` of a callee. Past this depth a call gets
 /// a name but no facts, so a contract that calls its own function cannot add facts forever.
@@ -1423,6 +1440,7 @@ impl<'a> TypeChecker<'a> {
             across,
         } = floop;
         let loop_span = *loop_span;
+        let invariants = &self.invariants_with_ranges(invariants);
         // The `n` of `across blocks(n)` is a count, as a loop bound is.
         if let Some(a) = across.as_mut() {
             let at = a.span;
@@ -2016,11 +2034,20 @@ impl<'a> TypeChecker<'a> {
         }
         let invariants = lp.invariants.clone();
         let pass_bases = lp.pass_bases.clone();
-        // The new names live only in this proof, so no fact outside it can meet them.
+        // The new names live only in this proof, so no fact outside it can meet them. A name of
+        // an inner block replaces the same name of the body in `renamed`, so the count of the
+        // types gives the number of each new name.
         let mut renamed = HashMap::new();
+        let mut body_values = Vec::new();
         for scope in &self.scopes[lp.scope..] {
-            for name in scope.keys() {
-                let new_name = format!("$body_{}", renamed.len()).into();
+            for (name, (ty, _)) in scope {
+                let new_name = format!("$body_{}", body_values.len()).into();
+                body_values.push(match ty {
+                    Type::Scalar(e) if e.int_bits().is_some() && *e != ElementType::Bool => {
+                        Some(e.clone())
+                    }
+                    _ => None,
+                });
                 renamed.insert(
                     name.clone(),
                     Expr::Identifier(syntax::expr::IdentifierExpr {
@@ -2062,6 +2089,7 @@ impl<'a> TypeChecker<'a> {
                 })
             });
         self.consteval.add_facts(next_fact);
+        self.body_values = body_values;
         for inv in &invariants {
             let holds = match is_pointer_clause(inv) {
                 true => self.pointer_clause_holds_in_the_next_pass(inv, &renamed, &pass_bases),
@@ -2075,6 +2103,7 @@ impl<'a> TypeChecker<'a> {
                 self.report_unproven_invariant(inv, proof, None);
             }
         }
+        self.body_values.clear();
         self.consteval.constraints = facts;
     }
 
@@ -2120,6 +2149,7 @@ impl<'a> TypeChecker<'a> {
             invariants,
         } = lp;
         let loop_span = *loop_span;
+        let invariants = &self.invariants_with_ranges(invariants);
         // Only variables declared before the loop can be used again on its next pass.
         let outer_depth = self.scopes.len();
         self.push_releasing_scope();
@@ -3675,6 +3705,16 @@ impl<'a> TypeChecker<'a> {
     fn abstract_typed_calls(&self, e: &Expr, calls: &mut CallNames, facts: &mut Vec<Expr>) -> Expr {
         let mut sub = |x: &Expr| Box::new(self.abstract_typed_calls(x, calls, facts));
         match e {
+            // The body of a range names its variable. Its calls get names where a proof writes
+            // it out for a number.
+            Expr::FunctionCall(c)
+                if crate::hir::check::range_quantifiers::quantifier(e).is_some() =>
+            {
+                let mut c = c.clone();
+                c.args[0] = *sub(&c.args[0]);
+                c.args[1] = *sub(&c.args[1]);
+                Expr::FunctionCall(c)
+            }
             Expr::FunctionCall(c) => {
                 let result = Expr::Identifier(IdentifierExpr {
                     name: format!("$call_{}", calls.count).into(),
@@ -3949,6 +3989,10 @@ impl<'a> TypeChecker<'a> {
             };
         };
         let n = id.name.as_ref();
+        // A number of a range that a proof names, `$witness_N`, is an `i64`.
+        if n.starts_with("$witness_") {
+            return Some((ElementType::I64, true));
+        }
         // An old value has the type of its variable, and no `let` can hide its name.
         if let Some(int) = self.old_values.type_of(n) {
             return Some((int.clone(), true));
@@ -3960,6 +4004,15 @@ impl<'a> TypeChecker<'a> {
                 .ok()
                 .and_then(|i| self.exit_values.get(i));
             return Some((int.expect("each `$exit_N` has a type").clone(), true));
+        }
+        // The same for the value of a variable of a loop body at the end of a pass.
+        if let Some(body) = n.strip_prefix("$body_") {
+            let int = body
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| self.body_values.get(i))
+                .expect("each `$body_N` has an entry");
+            return int.clone().map(|int| (int, false));
         }
         // The same for the end of a `for` loop over a range.
         if let Some(end) = n.strip_prefix("$end_") {
@@ -4013,10 +4066,15 @@ impl<'a> TypeChecker<'a> {
             let typed = hir::prover::with_integer_types(constraint, &type_of);
             let mut facts = Vec::new();
             let fact = self.abstract_typed_calls(&typed, &mut cache.calls, &mut facts);
-            for fact in std::iter::once(&fact).chain(&facts) {
-                if let Err(what) = cache.prover.add_constraint(fact, &type_of) {
-                    cache.warnings.push(what);
-                }
+            for fact in std::iter::once(fact).chain(facts) {
+                let warnings = self.add_fact_with_ranges(
+                    fact,
+                    &mut cache.prover,
+                    &mut cache.calls,
+                    &mut cache.ranges,
+                    &type_of,
+                );
+                cache.warnings.extend(warnings);
             }
         }
         if warn {
@@ -4029,6 +4087,162 @@ impl<'a> TypeChecker<'a> {
         let result = (cache.prover.clone(), cache.calls.clone());
         self.proof_cache = Some(cache);
         result
+    }
+
+    /// The facts about ranges of the facts that `cached_proof_facts` added last.
+    fn cached_range_facts(&self) -> RangeFacts {
+        (self.proof_cache.as_ref()).map_or_else(RangeFacts::default, |c| c.ranges.clone())
+    }
+
+    /// Adds `fact`, whose calls have names, to `prover`, and returns why each part of it that the
+    /// prover cannot read is left out. A part `$all(..)` goes to `ranges`, for each proof to write
+    /// out at the numbers that it reads. A part `$any(..)` holds for a number with a new name.
+    fn add_fact_with_ranges(
+        &self,
+        fact: Expr,
+        prover: &mut hir::prover::SmtProver,
+        calls: &mut CallNames,
+        ranges: &mut RangeFacts,
+        type_of: hir::prover::IntTypeOf,
+    ) -> Vec<String> {
+        use crate::hir::check::range_quantifiers::{element_reads, quantifier, Candidate};
+        let mut warnings = Vec::new();
+        let mut work = vec![fact];
+        while let Some(fact) = work.pop() {
+            if !crate::hir::check::range_quantifiers::has_a_range(&fact) {
+                element_reads(&fact, &mut ranges.reads, None);
+                if let Err(what) = prover.add_constraint(&fact, type_of) {
+                    warnings.push(what);
+                }
+                continue;
+            }
+            if let Expr::LogicalOp(l) = &fact {
+                if l.op == LogicalOp::And {
+                    work.push(*l.rhs.clone());
+                    work.push(*l.lhs.clone());
+                    continue;
+                }
+            }
+            match quantifier(&fact) {
+                Some(q) if q.all => ranges.quantified.push(fact.clone()),
+                Some(q) => {
+                    let name = format!("$witness_{}", ranges.witnesses);
+                    ranges.witnesses += 1;
+                    if let Some(w) = q.witness(&Candidate::named(&name), false) {
+                        let typed = hir::prover::with_integer_types(&w, type_of);
+                        let mut facts = Vec::new();
+                        work.push(self.abstract_typed_calls(&typed, calls, &mut facts));
+                        work.extend(facts);
+                    }
+                }
+                // A range under `||` or `!`: the prover says why it cannot read it.
+                None => {
+                    if let Err(what) = prover.add_constraint(&fact, type_of) {
+                        warnings.push(what);
+                    }
+                }
+            }
+        }
+        warnings
+    }
+
+    /// `goal` with each `$all(a, b, v, c)` that it needs, at the top or under `&&` or `||`, for
+    /// a number with a new name in `witnesses`: proving it for any number proves it for each one.
+    /// A goal `$any(a, b, v, c)` is `false`, with the fact `$all(a, b, v, !c)` in `ranges`: the
+    /// facts then contradict each other when one number has `c`.
+    fn goal_with_ranges(
+        &self,
+        goal: Expr,
+        ranges: &mut RangeFacts,
+        witnesses: &mut Vec<String>,
+        calls: &mut CallNames,
+        facts: &mut Vec<Expr>,
+        top: bool,
+    ) -> Expr {
+        use crate::hir::check::range_quantifiers::{quantifier, Candidate};
+        match quantifier(&goal) {
+            Some(q) if q.all => {
+                let name = format!("$witness_{}", ranges.witnesses + witnesses.len());
+                witnesses.push(name.clone());
+                let Some(each) = q.instance(&Candidate::named(&name)) else {
+                    return goal;
+                };
+                let typed = hir::prover::with_integer_types(&each, &|e| self.prover_int_type(e));
+                let each = self.abstract_typed_calls(&typed, calls, facts);
+                return self.goal_with_ranges(each, ranges, witnesses, calls, facts, false);
+            }
+            Some(q) if top => {
+                let mut none = goal.clone();
+                if let Expr::FunctionCall(c) = &mut none {
+                    c.name = "$all".into();
+                    c.args[3] = Expr::UnaryOp(UnaryOpExpr {
+                        op: UnaryOp::Not,
+                        expr: Box::new(q.body.clone()),
+                        span: Span::default(),
+                    });
+                }
+                ranges.quantified.push(none);
+                return Expr::Identifier(IdentifierExpr::new("false".into(), Span::default()));
+            }
+            _ => {}
+        }
+        match goal {
+            Expr::LogicalOp(mut l) => {
+                l.lhs =
+                    Box::new(self.goal_with_ranges(*l.lhs, ranges, witnesses, calls, facts, false));
+                l.rhs =
+                    Box::new(self.goal_with_ranges(*l.rhs, ranges, witnesses, calls, facts, false));
+                Expr::LogicalOp(l)
+            }
+            goal => goal,
+        }
+    }
+
+    /// Writes out each fact `$all(a, b, v, c)` of `ranges` for the numbers that the query reads:
+    /// for each `t`, `!(a <= t && t < b) || c(t)`. A fact that this writes out can hold a range
+    /// too, and the proof writes that one out once more.
+    fn write_out_ranges(
+        &self,
+        ranges: RangeFacts,
+        witnesses: &[String],
+        prover: &mut hir::prover::SmtProver,
+        calls: &mut CallNames,
+    ) -> Vec<String> {
+        use crate::hir::check::range_quantifiers::{quantifier, Candidate};
+        let mut warnings = Vec::new();
+        let mut made = 0;
+        let mut level = ranges.quantified;
+        let mut more = RangeFacts {
+            witnesses: ranges.witnesses + witnesses.len(),
+            ..RangeFacts::default()
+        };
+        for _ in 0..2 {
+            for q in level.iter().filter_map(quantifier) {
+                let mut candidates = q.candidates(&ranges.reads);
+                candidates.extend(witnesses.iter().map(|n| Candidate::named(n)));
+                for at in &candidates {
+                    if made == MAX_RANGE_INSTANCES {
+                        return warnings;
+                    }
+                    let Some(fact) = q.instance(at) else {
+                        continue;
+                    };
+                    made += 1;
+                    let typed =
+                        hir::prover::with_integer_types(&fact, &|e| self.prover_int_type(e));
+                    let mut facts = Vec::new();
+                    let fact = self.abstract_typed_calls(&typed, calls, &mut facts);
+                    for fact in std::iter::once(fact).chain(facts) {
+                        let type_of = |e: &Expr| self.prover_int_type(e);
+                        warnings.extend(
+                            self.add_fact_with_ranges(fact, prover, calls, &mut more, &type_of),
+                        );
+                    }
+                }
+            }
+            level = std::mem::take(&mut more.quantified);
+        }
+        warnings
     }
 
     pub(crate) fn prove_expr(&mut self, expr: &Expr) -> bool {
@@ -4061,15 +4275,54 @@ impl<'a> TypeChecker<'a> {
             }
         }
         let (mut prover, mut calls) = self.cached_proof_facts(warn);
+        let mut ranges = self.cached_range_facts();
         let mut facts = Vec::new();
         let goal = self.abstract_calls(expr, &mut calls, &mut facts);
-        for fact in &facts {
-            if let Err(what) = prover.add_constraint(fact, &|n| self.prover_int_type(n)) {
-                if warn {
-                    self.errors.push_warning(format!(
-                        "the prover ignores a condition here: it cannot reason about {what}"
-                    ));
-                }
+        let mut warnings = Vec::new();
+        let type_of = |e: &Expr| self.prover_int_type(e);
+        for fact in facts {
+            let left_out =
+                self.add_fact_with_ranges(fact, &mut prover, &mut calls, &mut ranges, &type_of);
+            warnings.extend(left_out);
+        }
+        let mut witnesses = Vec::new();
+        if crate::hir::check::range_quantifiers::has_a_range(&goal) || !ranges.quantified.is_empty()
+        {
+            let mut facts = Vec::new();
+            let goal = &self.goal_with_ranges(
+                goal.clone(),
+                &mut ranges,
+                &mut witnesses,
+                &mut calls,
+                &mut facts,
+                true,
+            );
+            for fact in facts {
+                let left_out =
+                    self.add_fact_with_ranges(fact, &mut prover, &mut calls, &mut ranges, &type_of);
+                warnings.extend(left_out);
+            }
+            crate::hir::check::range_quantifiers::element_reads(goal, &mut ranges.reads, None);
+            let left_out = self.write_out_ranges(ranges, &witnesses, &mut prover, &mut calls);
+            warnings.extend(left_out);
+            return self.finish_proof(goal.clone(), prover, warnings, warn);
+        }
+        self.finish_proof(goal, prover, warnings, warn)
+    }
+
+    /// Proves `goal` from the facts of `prover`, and reports `warnings` when `warn` is true.
+    fn finish_proof(
+        &mut self,
+        goal: Expr,
+        mut prover: hir::prover::SmtProver,
+        warnings: Vec<String>,
+        warn: bool,
+    ) -> bool {
+        if warn {
+            for what in warnings {
+                self.errors.push_warning(format!(
+                    "the prover ignores a condition here: it cannot reason about {what}"
+                ));
             }
         }
 
