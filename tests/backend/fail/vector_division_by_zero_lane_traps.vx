@@ -1,0 +1,41 @@
+//===- vector_division_by_zero_lane_traps.vx - Vx Compiler -------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A zero divisor stops the program even when the program never reads the result.
+//
+// RUN: split-file %s %t
+// RUN: not env VX_NO_AST_FALLBACK=1 vxc %t/rem_i32.vx 2>&1 | FileCheck %s --check-prefix=REM
+// RUN: not vxc %t/rem_i32.vx --legacy-codegen 2>&1 | FileCheck %s --check-prefix=REM
+// RUN: not env VX_NO_AST_FALLBACK=1 vxc %t/rem_i32.vx -O2 2>&1 | FileCheck %s --check-prefix=REM
+// RUN: not env VX_NO_AST_FALLBACK=1 vxc %t/unused.vx 2>&1 | FileCheck %s --check-prefix=DIV
+// RUN: not vxc %t/unused.vx --legacy-codegen 2>&1 | FileCheck %s --check-prefix=DIV
+// RUN: not env VX_NO_AST_FALLBACK=1 vxc %t/unused.vx -O2 2>&1 | FileCheck %s --check-prefix=DIV
+//
+// REM: attempt to calculate the remainder with a divisor of zero
+// REM-NOT: wrong answer
+// DIV: attempt to divide by zero
+// DIV-NOT: wrong answer
+
+//--- rem_i32.vx
+fn main() -> i32 {
+  let a : <4 x i32> = splat(7i32);
+  let mut b : <4 x i32> = splat(2i32);
+  b[1] = 0i32;
+  let r = a % b;
+  println!("wrong answer {}", r[1]);
+  return 0;
+}
+
+//--- unused.vx
+fn main() -> i32 {
+  let a : <4 x i32> = splat(7i32);
+  let mut b : <4 x i32> = splat(1i32);
+  b[2] = 0i32;
+  let _q = a / b;
+  println!("wrong answer");
+  return 0;
+}

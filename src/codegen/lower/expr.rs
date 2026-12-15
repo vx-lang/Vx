@@ -834,8 +834,11 @@ impl<'c> LowerToMelior<'c> for DereferenceExpr {
             return Ok((ptr_val, ptr_ty, block));
         }
 
-        // A `&mut` to a mutable local holds that local's scalar memref, not a bare pointer.
-        if let Some(elem) = one_value_memref_element(ptr_ty) {
+        // A `&mut` to a mutable local holds that local's scalar memref, not a bare pointer. A
+        // reference to a rank-0 tensor has the same type, but its pointee is the memref itself.
+        if let Some(elem) = one_value_memref_element(ptr_ty)
+            .filter(|elem| elem.is_mem_ref() || !inner_ty.is_mem_ref())
+        {
             // A slot of a reference variable holds that reference's memref.
             let inner_ty = if elem.is_mem_ref() { elem } else { inner_ty };
             let load_op = OperationBuilder::new("memref.load", gen.loc())
@@ -2814,10 +2817,21 @@ fn lower_task_region<'c>(
     let mut body = region.append_block(melior::ir::Block::new(&[]));
     let mut reached_end = true;
     let task = kind == syntax::TaskBlockKind::Spawn;
-    let task_value = match &this.value_ty {
+    let mut task_value = match &this.value_ty {
         Some(ty) if task && wants_value && value_slot.is_none() => Some(gen.lower_type(ty)?),
         _ => None,
     };
+    // A reference to a tensor is a cell that holds the tensor's descriptor. A cell on the task's
+    // stack is gone once the task ends, so the task gives the descriptor, as a function does, and
+    // the code after the `spawn` puts it in a cell of its own.
+    let reference_cell = task_value.filter(|_| {
+        this.value_ty
+            .as_ref()
+            .is_some_and(|ty| crate::codegen::flat::borrowed_tensor_memref(ty).is_some())
+    });
+    if let Some(cell_ty) = reference_cell {
+        task_value = Some(gen.reference_result_ty(cell_ty));
+    }
     if task {
         gen.task_bodies.push(task_body(this, gen, None, task_value));
     }
@@ -2857,6 +2871,9 @@ fn lower_task_region<'c>(
             }
             if let Some(slot) = value_slot {
                 store_to_value_slot(gen, body, val, ty, slot)?;
+            } else if let (Some(_), Some(desc_ty)) = (reference_cell, task_value) {
+                result_types.push(desc_ty);
+                yielded.push(tensor_descriptor(gen, &body, val, ty, desc_ty)?);
             } else if wants_value {
                 result_types.push(ty);
                 yielded.push(val);
@@ -2907,6 +2924,12 @@ fn lower_task_region<'c>(
             .add_results(&result_types)
             .build()?,
     );
+    if let (Some(cell_ty), Some(&desc_ty)) = (reference_cell, result_types.first()) {
+        // The only use of the task's value, so the lowering makes the cell before the task, and
+        // the task stores into it.
+        let cell = tensor_in_a_slot(gen, &block, spawn.result(0)?.into(), desc_ty, cell_ty)?;
+        return Ok((cell, cell_ty, block));
+    }
     if let Some(&ty) = result_types.first() {
         return Ok((spawn.result(0)?.into(), ty, block));
     }
@@ -3672,6 +3695,23 @@ fn retype_tensor_reference<'c>(
     let mut src_ty = from;
     let desc = load_tensor_slot(gen, block, val, &mut src_ty)?;
     tensor_in_a_slot(gen, block, desc, src_ty, to)
+}
+
+/// The descriptor of type `to` of the tensor that `val` names: the descriptor that it holds when
+/// it is a cell, else `val` itself.
+fn tensor_descriptor<'c>(
+    gen: &MeliorGenerator<'c>,
+    block: &melior::ir::BlockRef<'c, 'c>,
+    val: Value<'c, 'c>,
+    from: Type<'c>,
+    to: Type<'c>,
+) -> Result<Value<'c, 'c>, LowerError> {
+    let mut ty = from;
+    let desc = load_tensor_slot(gen, block, val, &mut ty)?;
+    if ty == to {
+        return Ok(desc);
+    }
+    super::cast_memref(gen, block, desc, ty, to)
 }
 
 /// A new slot of type `to`, `memref<memref<B>>`, that holds the tensor `desc` of type `src_ty`.

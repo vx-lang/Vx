@@ -114,7 +114,7 @@ pub fn read_interface_file(path: &Path) -> Result<Vec<u8>, String> {
 const VXLIB_MAGIC: &[u8; 4] = b"VXLB";
 /// Format tag folded into an FNV-1a stamp (`src/hash.rs`) written after the magic. A codec change
 /// bumps this string, so a stale artifact is *detected* (version mismatch on load) rather than misread.
-const VXLIB_FORMAT_TAG: &str = "vxlib-interface-v22";
+const VXLIB_FORMAT_TAG: &str = "vxlib-interface-v23";
 
 /// Append-only little-endian byte writer for the interface codec.
 struct Writer {
@@ -1451,6 +1451,20 @@ mod tests {
             deserialize_registry_interface(&bytes).err(),
             Some("vxlib: format version mismatch (stale or incompatible artifact)".into()),
             "old enum field-load instructions must not be interpreted as ordinary field loads"
+        );
+    }
+
+    #[test]
+    fn library_with_enum_typed_field_reads_is_rejected() {
+        let registry = ImmutableGlobalRegistry::build_and_validate(vec![]).unwrap();
+        let mut bytes = serialize_registry_interface(&registry);
+        bytes[4..12].copy_from_slice(
+            &crate::hash::compute_module_hash("vxlib-interface-v22").to_le_bytes(),
+        );
+        assert_eq!(
+            deserialize_registry_interface(&bytes).err(),
+            Some("vxlib: format version mismatch (stale or incompatible artifact)".into()),
+            "a v22 library reads an enum field with the enum type, not i32, and must be rebuilt"
         );
     }
 

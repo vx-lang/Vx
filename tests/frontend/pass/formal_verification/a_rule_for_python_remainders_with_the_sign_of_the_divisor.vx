@@ -1,0 +1,46 @@
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: env VX_SOLVER=z3 vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// The prover proves the rule for Python's `p % q` that the fail test of the same name refuses,
+// when the rule has the condition it needs: `q > 0`, or more widely, `p` between 0 and `q`.
+
+// Python's `%`: the result has the sign of `q`.
+fn python_mod_when_smaller(p : i64, q : i64) -> i64
+requires p > -1000000 && p < 1000000
+requires q > -1000000 && q < 1000000 && q != 0
+requires p < q
+requires q > 0
+requires (p > 0 && q > 0) || (p < 0 && q < 0)
+ensures return == p {
+  let r = p % q;
+  if (r < 0 && q > 0) || (r > 0 && q < 0) {
+    return r + q;
+  }
+  return r;
+}
+
+fn python_mod_between_zero_and_q(p : i64, q : i64) -> i64
+requires p > -1000000 && p < 1000000
+requires q > -1000000 && q < 1000000 && q != 0
+requires (0 <= p && p < q) || (q < p && p <= 0)
+ensures return == p {
+  let r = p % q;
+  if (r < 0 && q > 0) || (r > 0 && q < 0) {
+    return r + q;
+  }
+  return r;
+}
+
+// What is true of the offset in PyTorch's program: it is -2, -1 or 0.
+fn offset(n : i64) -> i64
+requires n >= 0 && n < 1000000
+ensures return <= 0
+ensures return > -3 {
+  return (-2 * n - 5) % -3;
+}
+
+fn main() -> i32 {
+  // CHECK: 2 -2 -1
+  println!("{} {} {}", python_mod_when_smaller(2, 3), python_mod_between_zero_and_q(-2, -3), offset(13));
+  return 0;
+}

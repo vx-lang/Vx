@@ -2620,6 +2620,13 @@ impl<'r> Lowerer<'r> {
                         return self.lower_expr(&place);
                     }
                 }
+                // `*r` with `r : &Tensor<..>`: a reference to a tensor is the tensor's buffer.
+                if matches!(
+                    self.infer_ast_type(&d.expr),
+                    Some(Type::Borrow { ref inner, .. }) if matches!(**inner, Type::Tensor(..))
+                ) {
+                    return self.lower_expr(&d.expr);
+                }
                 self.lower_ptr_deref(&d.expr, false)
             }
             // Short-circuit `&&` / `||` (#239): a branch skeleton producing a `bool`.
@@ -3447,6 +3454,10 @@ impl<'r> Lowerer<'r> {
         let result_ty = match fty {
             FieldTy::Scalar(e) => LoweredTy::Scalar(e),
             FieldTy::Opaque => LoweredTy::Ptr,
+            // The code generator stores an enum with no payloads as its `i32` tag.
+            FieldTy::Nominal(n) if self.registry.is_payload_free_enum(n) => {
+                LoweredTy::Scalar(ElementType::I32)
+            }
             FieldTy::Nominal(nested_gid) => LoweredTy::Aggregate(nested_gid),
             FieldTy::Vector(elem, lanes) => LoweredTy::Vector { elem, lanes },
             // The layout holds the element and rank; the shape is in the declaration.
