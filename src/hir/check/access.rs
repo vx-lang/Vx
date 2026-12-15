@@ -2226,6 +2226,15 @@ impl<'a> TypeChecker<'a> {
                                 self.record_result_borrow(&owner, owner_path, *is_mut && owner_mut);
                             }
                         }
+                        // `&v[1]` with `v` a view points into what `v` views, and keeps it
+                        // borrowed after the last use of `v`. Conflicts are checked on `v`,
+                        // which holds its own borrow of it.
+                        if self.borrow.views.contains_key(name.as_str()) {
+                            let view = self.view_into(name.clone(), path.clone());
+                            for (owner, owner_path) in view.owners.iter().chain(&view.behind) {
+                                self.record_result_borrow(owner, owner_path.clone(), *is_mut);
+                            }
+                        }
                         self.record_result_borrow(&name, path, *is_mut);
                         // Whoever holds a mutable borrow can write through it, and the
                         // evaluator does not follow that. The variable stops having a

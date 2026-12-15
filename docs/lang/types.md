@@ -133,6 +133,13 @@ fn matmul(A: Tensor<f32, [M, K]>, B: Tensor<f32, [K, N]>) -> Tensor<f32, [M, N]>
 
 If dimensions are statically evaluated to mismatch, the compiler will refuse to compile, effectively removing zero-day out-of-bounds runtime errors for standard tensor operations.
 
+### Views of a tensor
+
+A row `q[i]`, a tensor field `h.t`, a reshape and a broadcast are views: they share the memory of
+their tensor. A view borrows the tensor, as `&q` does, until the last use of the view. A reference
+into a view, as `&v[1]` with `v = q[1]`, borrows the same elements of `q`, until the last use of
+the reference. The chapter on ownership in the book gives the other rules for views.
+
 ### Changing a tensor's shape
 
 For `t : Tensor<f32, [2, 2]>` holding `a b / c d`:

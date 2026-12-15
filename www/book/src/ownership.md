@@ -178,7 +178,9 @@ print(q[1][0]);     // fine: r is not used again
 - A view declared `mut` is a `&mut` borrow, and its owner must be `mut` (E4010). Any other view
   is a `&` borrow, so two of them can be used together.
 - The owner cannot be moved (E4007), assigned (E4009) or, under a `mut` view, read (E4002) while
-  the view is still going to be used. As with `&`, the borrow ends at the view's last use.
+  the view is still going to be used. As with `&`, the borrow ends at the view's last use. A
+  reference into a view, as `&v[1]`, borrows the same elements of the owner, until the last use
+  of the reference.
 - A view of a tensor the function owns, a local or a parameter taken by value, cannot be
   returned (E4005). A view of a tensor taken by reference (`q : &Tensor<..>`) can be returned
   as a reference: `-> &Tensor<..>` or `-> &mut Tensor<..>`, with `return &q[1]`. The result
