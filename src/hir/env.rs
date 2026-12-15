@@ -2687,18 +2687,7 @@ impl<'a> TypeChecker<'a> {
         if !exits && !self.speculating {
             self.prove_pointer_ensures(None, func.span, "at the end of the body");
             // The `ensures` as each `return` reads them.
-            for ens in self.consteval.current_ensures.clone() {
-                if !self.prove_expr(&ens) {
-                    self.errors.error_with_code(
-                        crate::diagnostic::DiagnosticCode::E8001,
-                        format!(
-                            "Function '{}' cannot prove postcondition (ensures) at compile time",
-                            func.name
-                        ),
-                        None,
-                    );
-                }
-            }
+            self.prove_ensures(&func.name, None);
         }
         self.consteval.current_ensures = prev_ensures;
         // The end of the function's scope below must not put back its own `ensures`.

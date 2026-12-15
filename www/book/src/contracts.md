@@ -252,7 +252,8 @@ a closure's parameter. What a closure's body learns holds only inside the body, 
 runs only when something calls the closure.
 
 **`ensures` is checked at each `return`,** from what is known there, with `return` standing for that
-value. An error (`E8001`) points at the `return` that fails.
+value. An error (`E8001`) points at the `return` that fails. When the solver found values for
+which the `ensures` is false, a note gives them, such as `x = 0, return = 0`.
 
 **Each number of a range.** `range(a, b).all(| i : i64 | c)` states `c` for each `i` from `a` up
 to, but not including, `b`. `range(a, b).any(| i : i64 | c)` states `c` for at least one of them.

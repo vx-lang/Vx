@@ -3548,8 +3548,7 @@ impl<'a> TypeChecker<'a> {
                 }
                 _ => false,
             };
-        let ensures = self.consteval.current_ensures.clone();
-        if !ensures.is_empty() && !self.speculating {
+        if !self.consteval.current_ensures.is_empty() && !self.speculating {
             let facts = self.consteval.constraints.len();
             // A struct literal gives the fact of each field, such as `return.n == 0`.
             if !makes_no_value {
@@ -3567,18 +3566,8 @@ impl<'a> TypeChecker<'a> {
                 };
                 self.consteval.add_facts(return_facts);
             }
-            for ens in &ensures {
-                if !self.prove_expr(ens) {
-                    self.errors.error_with_code(
-                        crate::diagnostic::DiagnosticCode::E8001,
-                        format!(
-                            "Function '{}' cannot prove postcondition (ensures) at compile time",
-                            self.current_function
-                        ),
-                        Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
-                    );
-                }
-            }
+            let function = self.current_function.clone();
+            self.prove_ensures(&function, Some(span));
             self.consteval.constraints.truncate(facts);
         }
         crate::syntax::is_never_ty(&ty)
@@ -4032,16 +4021,58 @@ impl<'a> TypeChecker<'a> {
     }
 
     pub(crate) fn prove_expr(&mut self, expr: &Expr) -> bool {
-        self.prove_and_maybe_warn(expr, true)
+        self.prove_and_maybe_warn(expr, true, false).is_ok()
     }
 
     /// `prove_expr` without its warnings, for a proof that the program did not ask for. When such
     /// a proof fails, the checker only loses a fact, and a later proof that needs it warns there.
     fn prove_quietly(&mut self, expr: &Expr) -> bool {
-        self.prove_and_maybe_warn(expr, false)
+        self.prove_and_maybe_warn(expr, false, false).is_ok()
     }
 
-    fn prove_and_maybe_warn(&mut self, expr: &Expr, warn: bool) -> bool {
+    /// `prove_expr`. When the proof fails, the values that the solver found for the names of the
+    /// program, for which each fact is true and `expr` is false. They are empty when the solver
+    /// found none, or when the prover left out a fact, since the values can make that fact false.
+    fn prove_or_find_values(&mut self, expr: &Expr) -> Result<(), hir::prover::Values> {
+        self.prove_and_maybe_warn(expr, true, true)
+    }
+
+    /// Gives E8001 for each `ensures` of the function that the facts do not prove, with the values
+    /// that the solver found for which it is false.
+    pub(crate) fn prove_ensures(&mut self, function: &str, span: Option<&Span>) {
+        for ens in self.consteval.current_ensures.clone() {
+            let Err(values) = self.prove_or_find_values(&ens) else {
+                continue;
+            };
+            let error = self.errors.error_with_code(
+                crate::diagnostic::DiagnosticCode::E8001,
+                format!(
+                    "Function '{function}' cannot prove postcondition (ensures) at compile time"
+                ),
+                span.map(crate::diagnostic::SourceSpan::from_ast_span),
+            );
+            if !values.is_empty() {
+                let values: Vec<String> =
+                    values.iter().map(|(n, v)| format!("{n} = {v}")).collect();
+                error.notes.push(crate::diagnostic::Note {
+                    message: format!(
+                        "the facts that the prover has allow these values, and the postcondition \
+                         is false for them: {}",
+                        values.join(", ")
+                    )
+                    .into(),
+                    span: None,
+                });
+            }
+        }
+    }
+
+    fn prove_and_maybe_warn(
+        &mut self,
+        expr: &Expr,
+        warn: bool,
+        values: bool,
+    ) -> Result<(), hir::prover::Values> {
         // Loop exits often ask for the condition just assumed at the implicit `break`.
         // A quiet proof can finish there without inspecting unrelated facts or copying the cache.
         if !warn {
@@ -4054,17 +4085,22 @@ impl<'a> TypeChecker<'a> {
                 if prover.add_constraint(&fact, &type_of).is_ok() {
                     if let Ok(goal) = prover.lower_term(&goal, &type_of) {
                         if prover.has_fact(&goal) {
-                            return true;
+                            return Ok(());
                         }
                     }
                 }
             }
         }
         let (mut prover, mut calls) = self.cached_proof_facts(warn);
+        let mut all_facts = self
+            .proof_cache
+            .as_ref()
+            .is_some_and(|c| c.warnings.is_empty());
         let mut facts = Vec::new();
         let goal = self.abstract_calls(expr, &mut calls, &mut facts);
         for fact in &facts {
             if let Err(what) = prover.add_constraint(fact, &|n| self.prover_int_type(n)) {
+                all_facts = false;
                 if warn {
                     self.errors.push_warning(format!(
                         "the prover ignores a condition here: it cannot reason about {what}"
@@ -4076,7 +4112,7 @@ impl<'a> TypeChecker<'a> {
         // A goal that is one of the facts needs no solver.
         if let Ok(smt) = prover.lower_term(&goal, &|n| self.prover_int_type(n)) {
             if prover.has_fact(&smt) {
-                return true;
+                return Ok(());
             }
         }
 
@@ -4090,16 +4126,23 @@ impl<'a> TypeChecker<'a> {
             .add_goal(&negated_expr, &|n| self.prover_int_type(n))
             .is_err()
         {
-            return false;
+            return Err(Vec::new());
         }
 
-        match prover.prove() {
-            Ok(is_sat) => !is_sat, // If unsat, then the expression is proven (valid)
+        let answer = if values && all_facts {
+            prover.counterexample()
+        } else {
+            prover.prove().map(|sat| sat.then(Vec::new))
+        };
+        match answer {
+            // `unsat`: the facts and `!expr` have no solution, so `expr` holds.
+            Ok(None) => Ok(()),
+            Ok(Some(values)) => Err(values),
             Err(e) => {
                 if warn {
                     self.warn_about_the_solver(&e);
                 }
-                false
+                Err(Vec::new())
             }
         }
     }

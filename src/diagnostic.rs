@@ -927,7 +927,8 @@ pub enum DiagnosticCode {
     E7004,
 
     // --- Contract/Verification Errors (E8xxx) ---
-    /// Cannot prove postcondition
+    /// Cannot prove postcondition. When the solver found values for which it is false, a note
+    /// gives them.
     E8001,
     /// Comptime assert failed
     E8002,

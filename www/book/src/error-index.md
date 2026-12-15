@@ -287,7 +287,7 @@ Raised when a `requires`, `ensures` or `invariant` clause cannot be discharged, 
 
 | Code | Meaning |
 | --- | --- |
-| [`E8001`](/errors/E8001/) | Cannot prove postcondition |
+| [`E8001`](/errors/E8001/) | Cannot prove postcondition. When the solver found values for which it is false, a note gives them. |
 | [`E8002`](/errors/E8002/) | Comptime assert failed |
 | [`E8003`](/errors/E8003/) | Compile-time index out of range |
 | [`E8004`](/errors/E8004/) | Compile-time evaluation exceeded the call-depth limit |
