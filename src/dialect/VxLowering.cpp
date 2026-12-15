@@ -9013,6 +9013,8 @@ static LogicalResult lowerTasks(ModuleOp module) {
   return failure(stray.wasInterrupted());
 }
 
+constexpr StringLiteral divisionCheckAttr = "vx.division_check";
+
 struct ConvertVxToStandardPass
     : public PassWrapper<ConvertVxToStandardPass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ConvertVxToStandardPass)
@@ -9919,6 +9921,20 @@ struct ConvertVxToStandardPass
         }
       }
     }
+
+    // A kernel can call a host function that checks division. Remove only
+    // those checks and their unused comparisons and reductions from the copy.
+    IRRewriter rewriter(module.getContext());
+    bool removed = false;
+    gpuModule.walk([&](cf::AssertOp op) {
+      if (op->hasAttr(divisionCheckAttr)) {
+        rewriter.eraseOp(op);
+        removed = true;
+      }
+    });
+    if (removed)
+      (void)runRegionDCE(rewriter, gpuModule->getRegions());
+
     // Expand each lookup in the device module. The walk also finds the lookups
     // in the functions that the kernels call, because those were copied into
     // the device module.
@@ -15750,8 +15766,8 @@ struct ReorderableReductionsPass
 // `linalg.generic` that does the same.
 //
 // A divisor that is a constant which cannot fail is not checked. Neither is a
-// division in a GPU module, nor a vector or tensor division in a `vx.kernel`,
-// which can run on a device.
+// division in a GPU module, nor a vector or tensor division in a device
+// spawn or the `vx.kernel` it becomes.
 struct CheckIntegerDivisionPass
     : public PassWrapper<CheckIntegerDivisionPass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(CheckIntegerDivisionPass)
@@ -15800,6 +15816,9 @@ struct CheckIntegerDivisionPass
 
   static Checks checksOf(Operation *div) {
     Value rhs = div->getOperand(1);
+    // Before constant folding, `splat(3)` is still a broadcast of 3.
+    if (auto broadcast = rhs.getDefiningOp<vector::BroadcastOp>())
+      rhs = broadcast.getSource();
     APInt divisor;
     bool constant = matchPattern(rhs, m_ConstantInt(&divisor));
     bool isSigned = isa<arith::DivSIOp, arith::RemSIOp, arith::CeilDivSIOp,
@@ -15856,7 +15875,8 @@ struct CheckIntegerDivisionPass
     }
     Value yes = b.create<arith::ConstantIntOp>(loc, b.getI1Type(), 1);
     Value ok = b.create<arith::XOrIOp>(loc, failed, yes);
-    b.create<cf::AssertOp>(loc, ok, message);
+    auto check = b.create<cf::AssertOp>(loc, ok, message);
+    check->setAttr(divisionCheckAttr, b.getUnitAttr());
   }
 
   // Checks `div`, a division of scalars or of vectors, just before it.
@@ -15969,14 +15989,23 @@ struct CheckIntegerDivisionPass
     return success();
   }
 
+  // Before outlining, a device kernel is still a spawn. CPU spawns and
+  // tasks stay on the host and need the same checks as any other host code.
+  static bool inDeviceKernel(Operation *op) {
+    if (op->getParentOfType<vx::KernelOp>())
+      return true;
+    auto spawn = op->getParentOfType<vx::SpawnOp>();
+    return spawn && spawn.getTopology() != 0 && !isTasksBlock(spawn) &&
+           !isTask(spawn);
+  }
+
   void runOnOperation() override {
     // A named op, such as `linalg.div`, becomes the `linalg.generic` that does
     // the same, so the check can read its body.
     SmallVector<linalg::LinalgOp> named;
     getOperation().walk([&](linalg::LinalgOp op) {
       if (!isa<linalg::GenericOp>(op) &&
-          !op->getParentOfType<gpu::GPUModuleOp>() &&
-          !op->getParentOfType<vx::KernelOp>() &&
+          !op->getParentOfType<gpu::GPUModuleOp>() && !inDeviceKernel(op) &&
           op->walk([](Operation *inner) {
               return isIntegerDivision(inner) ? WalkResult::interrupt()
                                               : WalkResult::advance();
@@ -16000,7 +16029,7 @@ struct CheckIntegerDivisionPass
         return;
       Type ty = op->getResult(0).getType();
       Operation *parent = op->getParentOp();
-      bool inKernel = op->getParentOfType<vx::KernelOp>() != nullptr;
+      bool inKernel = inDeviceKernel(op);
       if (parent->getDialect()->getNamespace() == "linalg") {
         auto generic = dyn_cast<linalg::GenericOp>(parent);
         if (generic && !inKernel && isa<IntegerType>(ty))
