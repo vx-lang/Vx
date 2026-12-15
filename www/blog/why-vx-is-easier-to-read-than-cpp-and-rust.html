@@ -37,7 +37,8 @@
 
 <article class="post">
 <h1>Why Vx is easier to read than C++ and Rust</h1>
-<p class="post-meta">Aditya Kumar &middot; 27 November 2026</p>
+<p class="post-meta">Aditya Kumar &middot; 27 November 2026 &middot; updated 13 December 2026, to say
+how to read a signature that has no lifetime markers</p>
 
 <blockquote class="tldr"><strong>TL;DR</strong> — People read code more often than they write it.
 Vx keeps the parts of C++ and Rust that read well: types after names, trait bounds, and macros
@@ -194,6 +195,15 @@ that the result points into <code>a</code> or <code>b</code>:</p>
   println!(<span class="n">&quot;longer has {}&quot;</span>, l.<span class="f">len</span>());
   <span class="k">return</span> <span class="n">0</span>;
 }</code></pre>
+
+<p>A person who reads only the signature can use one rule. With no borrow clause, assume that the
+result can point into any argument taken by reference. The caller cannot tell which one, so all of
+them stay borrowed while it uses the result. For <code>longer</code>, that is what Rust's
+<code>'a</code> on all three references says.</p>
+
+<p>The compiler can find fewer borrows in the body. If it sees that a body never returns
+<code>b</code>, the call borrows <code>b</code> only while it runs. The compiler never finds more
+borrows than the rule gives. So it accepts every use of the result that the rule allows.</p>
 
 <p>A signature can still say what the result does not borrow. A <em>borrow clause</em>, such as
 <code>ensures !reaches(return, *key)</code>, states that the result never points at
@@ -412,7 +422,10 @@ parameters, but not a <code>const</code> of the module. After a <code>const</cod
 <code>&lt;</code> still starts type arguments, so a comparison there needs parentheses.</li>
 <li><strong>No lifetime markers.</strong> The compiler reads a function's body to find what its
 result borrows. After a method call, it cannot follow the borrow, so it assumes that the result
-can point into each argument. A borrow clause then says the rest.</li>
+can point into any argument. A borrow clause then says the rest. A caller can also rely on a fact
+that the compiler found in a body but that the signature does not show. An edit to that body can
+then break the caller. A borrow clause puts the fact in the signature, so such an edit fails in the
+function itself.</li>
 <li><strong>No attributes.</strong> Vx has no <code>#[derive]</code> yet. A macro writes the
 <code>impl</code>s instead.</li>
 <li><strong><code>if comptime</code>.</strong> As with <code>#ifdef</code>, the branch that is

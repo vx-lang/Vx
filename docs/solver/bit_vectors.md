@@ -11,8 +11,9 @@ The SMT-LIB logic is `QF_BV`: bit-vectors, with no quantifiers. The same session
 integer queries, `QF_LIA`, which [integers.md](integers.md) describes.
 
 - **Commands:** `declare-const`, `declare-fun` and `define-fun` with no parameters, `assert`,
-  `push`, `pop`, `check-sat`, `get-value` of names, `get-proof`, `set-logic`, `set-option`,
-  `set-info`, `echo` and `exit`.
+  `push`, `pop`, `check-sat`, `get-value` of names, `get-proof`, `get-info :steps`, `set-logic`,
+  `set-option`, `set-info`, `echo` and `exit`. `(get-info :steps)` gives the steps of the last
+  `check-sat` as `(:steps n)`: the steps that the step limit `:rlimit` counts.
 - **Sorts:** `Bool` and `(_ BitVec n)`.
 - **Bool operators:** `not`, `and`, `or`, `xor`, `=>`, `=`, `distinct` and `ite`.
 - **Bit-vector operators:** `bvnot`, `bvand`, `bvor`, `bvxor`, `bvnand`, `bvnor`, `bvxnor`,

@@ -27,9 +27,12 @@ pub(crate) fn int_dim_expr(n: usize) -> Expr {
 /// an integer literal takes an integer expected type, a float literal a float expected type. A
 /// `bool`, generic, or non-scalar expected type — or a literal/expected-kind mismatch such as
 /// `let x: f64 = 5` — yields `None`, leaving the literal to its spelling default (#240).
+/// A rank-0 tensor holds one value, so a literal for it takes its element type.
 pub(crate) fn expected_numeric_elem(expected: &Type, value: &str) -> Option<ElementType> {
-    let Type::Scalar(el) = expected else {
-        return None;
+    let el = match expected {
+        Type::Scalar(el) => el,
+        Type::Tensor(el, dims, _) if dims.is_empty() => el,
+        _ => return None,
     };
     if matches!(el, ElementType::Bool | ElementType::Generic(_)) {
         return None;
@@ -194,7 +197,7 @@ impl<'a> TypeChecker<'a> {
                 && i == last
                 && tail.is_none()
                 && !block_unused;
-            let target = self.current_assignment_target.take();
+            let target = std::mem::take(&mut self.current_assignment_target);
             if is_value {
                 self.current_assignment_target = target.clone();
             }
@@ -206,8 +209,7 @@ impl<'a> TypeChecker<'a> {
             {
                 // See the same call in `check_statement`: the values a mutable borrow is
                 // about to drop have to be read before the arguments are checked.
-                let before = self.consteval_snapshot();
-                let scopes = self.consteval_scopes();
+                let before = self.values_before_a_call(expr);
                 let saved_borrows = self.borrows_before_statement();
                 // With a `tail`, the last statement is not the block's value either.
                 self.value_unused = *has_semi || i != last || tail.is_some() || block_unused;
@@ -217,6 +219,9 @@ impl<'a> TypeChecker<'a> {
                 self.allow_spawn_statement(expr);
                 let prev_statement_span = self.errors.enter_statement(*stmt_span);
                 let ty = self.check_expr_type_flag(expr, consume);
+                if is_value && target.collects_borrows() {
+                    self.hold_borrows_of_stored_value_to(target.borrower().as_deref(), expr, &ty);
+                }
                 self.errors.at = prev_statement_span;
                 never_statement |= crate::syntax::is_never_ty(&ty);
                 if !*has_semi {
@@ -237,7 +242,7 @@ impl<'a> TypeChecker<'a> {
                 };
                 self.restore_borrows_keeping_held(saved_borrows);
                 self.borrow.add_back(given);
-                self.settle_mut_borrow_call(expr, &before, &scopes);
+                self.settle_mut_borrow_call(expr, before);
                 // `check_statement` asks this of every other statement.
                 self.check_frame_escape(s);
             } else {
@@ -273,7 +278,12 @@ impl<'a> TypeChecker<'a> {
                 self.expected_type = Some(t);
             }
             let ty = self.check_expr_type_flag(value, consume);
+            if !unused && self.current_assignment_target.collects_borrows() {
+                let holder = self.current_assignment_target.borrower();
+                self.hold_borrows_of_stored_value_to(holder.as_deref(), value, &ty);
+            }
             self.expected_type = outer;
+            self.check_frame_escape_of_a_block_value(value);
             value_expr = Some((value, ty.clone()));
             ty
         });
@@ -542,7 +552,8 @@ impl<'a> TypeChecker<'a> {
             Expr::InlineMlir(e) => {
                 // Typecheck inputs
                 for (_, arg_expr, _) in &mut e.inputs {
-                    self.check_expr_type_flag(arg_expr, consume);
+                    let ty = self.check_expr_type_flag(arg_expr, consume);
+                    self.check_not_a_broadcast(arg_expr, &ty, "an `mlir!` block");
                 }
                 // The indices of `writes_only(t[i][j])`, so the race proof knows their types.
                 for clause in &mut e.ensures {
@@ -568,6 +579,7 @@ impl<'a> TypeChecker<'a> {
                 }
                 self.check_atomic_block(e);
                 self.check_block_dialects(e);
+                self.check_block_names_no_struct_alias(e);
                 self.check_mlir_is_verified(e);
                 // The block can free memory through a pointer that it gets.
                 let frees = !e.clobbers.is_empty()

@@ -154,10 +154,20 @@ pub extern "C" fn vx_cycles() -> u64 {
     count
 }
 
-/// How many ticks of `vx_cycles` there are in one second. On x86-64 the first call measures it
-/// against `vx_clock_ns` for 10 ms. When the thread moved to a core whose counter is behind, the
-/// counter went back. Then it measures again, at most three times.
-#[cfg(target_arch = "x86_64")]
+/// The CPU's counter that ticks at a constant rate: the `time` counter on riscv64, which Linux
+/// lets user code read.
+#[cfg(target_arch = "riscv64")]
+#[no_mangle]
+pub extern "C" fn vx_cycles() -> u64 {
+    let count: u64;
+    unsafe { std::arch::asm!("rdtime {}", out(reg) count, options(nostack)) };
+    count
+}
+
+/// How many ticks of `vx_cycles` there are in one second. On x86-64 and riscv64 the first call
+/// measures it against `vx_clock_ns` for 10 ms. When the thread moved to a core whose counter is
+/// behind, the counter went back. Then it measures again, at most three times.
+#[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
 fn cycles_per_second() -> u64 {
     static RATE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *RATE.get_or_init(|| {
@@ -171,14 +181,14 @@ fn cycles_per_second() -> u64 {
                 return ((c1 - c0) as u128 * 1_000_000_000 / (t1 - t0) as u128) as u64;
             }
         }
-        panic!("vx_cycles: the time stamp counter did not go forward in three tries of 10 ms");
+        panic!("vx_cycles: the counter did not go forward in three tries of 10 ms");
     })
 }
 
 /// A reading of `vx_cycles` and of `vx_clock_ns` at the same moment. The counter is read before
 /// and after the clock, and the middle is taken. Of three tries, the one with the shortest gap
 /// wins, so a thread switch between the reads does not change the rate much.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
 fn cycles_and_clock_ns() -> (u64, i64) {
     let mut best = (u64::MAX, 0, 0);
     for _ in 0..3 {

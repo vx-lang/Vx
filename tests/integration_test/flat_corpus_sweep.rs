@@ -183,6 +183,7 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "optimizations/pass/functions_generic_over_memory.vx",                // needs --machine
         "optimizations/pass/whole_tensor_assignments_write_into_the_destination.vx", // needs --machine
         "optimizations/pass/a_tensor_from_gpu_memory_is_passed_by_value_and_freed_once.vx", // needs --machine
+        "optimizations/pass/a_gpu_kernel_expands_vector_lookups.vx", // needs --machine
         "optimizations/pass/functions_that_run_where_they_are_called.vx",     // needs --machine
         "optimizations/pass/element_atomics_in_across_loops.vx",              // needs --machine
         "optimizations/pass/float_atomics_in_across_loops.vx",                // needs --machine
@@ -280,6 +281,11 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "frontend/pass/packages/import_from_a_package.vx", // needs --package
         "frontend/pass/packages/vx_pqc_field.vx",          // needs --package
         "frontend/pass/packages/vx_pqc_pack.vx",           // needs --package
+        "frontend/pass/packages/vx_pqc_poly.vx",           // needs --package
+        "frontend/pass/packages/vx_pqc_sha2.vx",           // needs --package
+        "frontend/pass/packages/vx_pqc_sha3.vx",           // needs --package
+        "frontend/pass/packages/vx_pqc_shake_x4.vx",       // needs --package
+        "frontend/pass/packages/vx_pqc_slh_dsa.vx",        // needs --package
         // needs --package traits=..
         "frontend/pass/packages/a_package_that_gets_a_default_method_with_unsafe_has_no_trusted_code.vx",
         "frontend/pass/jobs_keeps_an_imported_library_flaw_quiet.vx", // needs --std-path
@@ -297,6 +303,10 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "optimizations/pass/apple_gpu_element_atomics_in_metal_shading_language.vx",
         // needs --machine
         "optimizations/pass/apple_gpu_counted_loops_are_for_loops_in_metal_shading_language.vx",
+        // needs --machine
+        "optimizations/pass/apple_gpu_i16_multiplication_in_metal_shading_language.vx",
+        // needs --machine and split-file
+        "optimizations/pass/apple_gpu_usize_multiplication_in_metal_shading_language.vx",
         "optimizations/pass/lane_matmuls_in_metal_shading_language.vx",
         // needs --machine
         "optimizations/pass/lane_matmul_sums_stay_in_simdgroup_matrices.vx",

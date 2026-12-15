@@ -1,0 +1,21 @@
+// The program takes the borrow before an inner block, and uses it after the block. Inside the
+// block, it takes a `&mut` borrow of `x` while that borrow is still in use.
+//
+// RUST: E0502
+// VX: E4003
+fn f(k : i64) -> i64 {
+  let mut x = 1i64;
+  let mut y = 0i64;
+  let a = &x;
+  if true {
+    let m = &mut x;
+    *m = 3i64;
+  }
+  y = *a;
+  return x + y;
+}
+
+fn main() -> i32 {
+  println!("{}", f(1i64));
+  return 0;
+}

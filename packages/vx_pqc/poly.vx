@@ -1,0 +1,241 @@
+//===- poly.vx - Vx Compiler -----------------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The byte forms of an ML-KEM polynomial of 256 coefficients (FIPS 203): each loop runs the group
+// functions of `pack.vx` on each group of coefficients. The prover checks the `requires` of each
+// call. Barrett reduction gives each coefficient in [0, q), which Compress_d and ByteEncode_12
+// need. Compress_d gives a value below 2^d, which ByteEncode_d needs. A byte is below 256, which
+// ByteDecode_d needs. No loop branches on a coefficient or a byte.
+//
+// A coefficient of a polynomial is an i16 with any value, and the encode functions reduce it
+// modulo q first. tests/frontend/pass/packages/vx_pqc_poly.vx compares each function with FIPS
+// 203 on random polynomials.
+//===----------------------------------------------------------------------===//
+
+import core::convert;
+import vx_pqc::field;
+import vx_pqc::pack;
+
+// A byte as a u32. The prover knows the range of a u8 parameter, but not the range of an element
+// of a tensor, so each byte that a loop reads goes through this function.
+fn byte(x : u8) -> u32
+ensures return < 256u32 {
+  return u32::from(x);
+}
+
+/// ByteEncode_12 of `a` modulo q: 384 bytes.
+pub fn poly_to_bytes(a : &Tensor<i16, [256]>, r : &mut Tensor<u8, [384]>) -> void {
+  for g in 0..128 {
+    let c0 = barrett_reduce(a[2 * g]) as u32;
+    let c1 = barrett_reduce(a[2 * g + 1]) as u32;
+    r[3 * g] = encode_12_byte_0(c0, c1) as u8;
+    r[3 * g + 1] = encode_12_byte_1(c0, c1) as u8;
+    r[3 * g + 2] = encode_12_byte_2(c0, c1) as u8;
+  }
+  return;
+}
+
+/// ByteDecode_12 of 384 bytes, before the reduction modulo q: each coefficient is below 4096.
+pub fn poly_from_bytes(a : &Tensor<u8, [384]>, r : &mut Tensor<i16, [256]>) -> void {
+  for g in 0..128 {
+    let b0 = byte(a[3 * g]);
+    let b1 = byte(a[3 * g + 1]);
+    let b2 = byte(a[3 * g + 2]);
+    r[2 * g] = decode_12_coefficient_0(b0, b1, b2) as i16;
+    r[2 * g + 1] = decode_12_coefficient_1(b0, b1, b2) as i16;
+  }
+  return;
+}
+
+/// ByteEncode_4 of Compress_4 of `a` modulo q: 128 bytes.
+pub fn poly_compress_4(a : &Tensor<i16, [256]>, r : &mut Tensor<u8, [128]>) -> void {
+  for g in 0..128 {
+    let c0 = compress_4(barrett_reduce(a[2 * g]) as u32);
+    let c1 = compress_4(barrett_reduce(a[2 * g + 1]) as u32);
+    r[g] = encode_4_byte_0(c0, c1) as u8;
+  }
+  return;
+}
+
+/// Decompress_4 of ByteDecode_4 of 128 bytes: each coefficient is in [0, q).
+pub fn poly_decompress_4(a : &Tensor<u8, [128]>, r : &mut Tensor<i16, [256]>) -> void {
+  for g in 0..128 {
+    let b0 = byte(a[g]);
+    r[2 * g] = decompress_4(decode_4_coefficient_0(b0)) as i16;
+    r[2 * g + 1] = decompress_4(decode_4_coefficient_1(b0)) as i16;
+  }
+  return;
+}
+
+/// ByteEncode_5 of Compress_5 of `a` modulo q: 160 bytes.
+pub fn poly_compress_5(a : &Tensor<i16, [256]>, r : &mut Tensor<u8, [160]>) -> void {
+  for g in 0..32 {
+    let c0 = compress_5(barrett_reduce(a[8 * g]) as u32);
+    let c1 = compress_5(barrett_reduce(a[8 * g + 1]) as u32);
+    let c2 = compress_5(barrett_reduce(a[8 * g + 2]) as u32);
+    let c3 = compress_5(barrett_reduce(a[8 * g + 3]) as u32);
+    let c4 = compress_5(barrett_reduce(a[8 * g + 4]) as u32);
+    let c5 = compress_5(barrett_reduce(a[8 * g + 5]) as u32);
+    let c6 = compress_5(barrett_reduce(a[8 * g + 6]) as u32);
+    let c7 = compress_5(barrett_reduce(a[8 * g + 7]) as u32);
+    r[5 * g] = encode_5_byte_0(c0, c1, c2, c3, c4, c5, c6, c7) as u8;
+    r[5 * g + 1] = encode_5_byte_1(c0, c1, c2, c3, c4, c5, c6, c7) as u8;
+    r[5 * g + 2] = encode_5_byte_2(c0, c1, c2, c3, c4, c5, c6, c7) as u8;
+    r[5 * g + 3] = encode_5_byte_3(c0, c1, c2, c3, c4, c5, c6, c7) as u8;
+    r[5 * g + 4] = encode_5_byte_4(c0, c1, c2, c3, c4, c5, c6, c7) as u8;
+  }
+  return;
+}
+
+/// Decompress_5 of ByteDecode_5 of 160 bytes: each coefficient is in [0, q).
+pub fn poly_decompress_5(a : &Tensor<u8, [160]>, r : &mut Tensor<i16, [256]>) -> void {
+  for g in 0..32 {
+    let b0 = byte(a[5 * g]);
+    let b1 = byte(a[5 * g + 1]);
+    let b2 = byte(a[5 * g + 2]);
+    let b3 = byte(a[5 * g + 3]);
+    let b4 = byte(a[5 * g + 4]);
+    r[8 * g] = decompress_5(decode_5_coefficient_0(b0, b1, b2, b3, b4)) as i16;
+    r[8 * g + 1] = decompress_5(decode_5_coefficient_1(b0, b1, b2, b3, b4)) as i16;
+    r[8 * g + 2] = decompress_5(decode_5_coefficient_2(b0, b1, b2, b3, b4)) as i16;
+    r[8 * g + 3] = decompress_5(decode_5_coefficient_3(b0, b1, b2, b3, b4)) as i16;
+    r[8 * g + 4] = decompress_5(decode_5_coefficient_4(b0, b1, b2, b3, b4)) as i16;
+    r[8 * g + 5] = decompress_5(decode_5_coefficient_5(b0, b1, b2, b3, b4)) as i16;
+    r[8 * g + 6] = decompress_5(decode_5_coefficient_6(b0, b1, b2, b3, b4)) as i16;
+    r[8 * g + 7] = decompress_5(decode_5_coefficient_7(b0, b1, b2, b3, b4)) as i16;
+  }
+  return;
+}
+
+/// ByteEncode_10 of Compress_10 of `a` modulo q: 320 bytes.
+pub fn poly_compress_10(a : &Tensor<i16, [256]>, r : &mut Tensor<u8, [320]>) -> void {
+  for g in 0..64 {
+    let c0 = compress_10(barrett_reduce(a[4 * g]) as u32);
+    let c1 = compress_10(barrett_reduce(a[4 * g + 1]) as u32);
+    let c2 = compress_10(barrett_reduce(a[4 * g + 2]) as u32);
+    let c3 = compress_10(barrett_reduce(a[4 * g + 3]) as u32);
+    r[5 * g] = encode_10_byte_0(c0, c1, c2, c3) as u8;
+    r[5 * g + 1] = encode_10_byte_1(c0, c1, c2, c3) as u8;
+    r[5 * g + 2] = encode_10_byte_2(c0, c1, c2, c3) as u8;
+    r[5 * g + 3] = encode_10_byte_3(c0, c1, c2, c3) as u8;
+    r[5 * g + 4] = encode_10_byte_4(c0, c1, c2, c3) as u8;
+  }
+  return;
+}
+
+/// Decompress_10 of ByteDecode_10 of 320 bytes: each coefficient is in [0, q).
+pub fn poly_decompress_10(a : &Tensor<u8, [320]>, r : &mut Tensor<i16, [256]>) -> void {
+  for g in 0..64 {
+    let b0 = byte(a[5 * g]);
+    let b1 = byte(a[5 * g + 1]);
+    let b2 = byte(a[5 * g + 2]);
+    let b3 = byte(a[5 * g + 3]);
+    let b4 = byte(a[5 * g + 4]);
+    r[4 * g] = decompress_10(decode_10_coefficient_0(b0, b1, b2, b3, b4)) as i16;
+    r[4 * g + 1] = decompress_10(decode_10_coefficient_1(b0, b1, b2, b3, b4)) as i16;
+    r[4 * g + 2] = decompress_10(decode_10_coefficient_2(b0, b1, b2, b3, b4)) as i16;
+    r[4 * g + 3] = decompress_10(decode_10_coefficient_3(b0, b1, b2, b3, b4)) as i16;
+  }
+  return;
+}
+
+/// ByteEncode_11 of Compress_11 of `a` modulo q: 352 bytes.
+pub fn poly_compress_11(a : &Tensor<i16, [256]>, r : &mut Tensor<u8, [352]>) -> void {
+  for g in 0..32 {
+    let c0 = compress_11(barrett_reduce(a[8 * g]) as u32);
+    let c1 = compress_11(barrett_reduce(a[8 * g + 1]) as u32);
+    let c2 = compress_11(barrett_reduce(a[8 * g + 2]) as u32);
+    let c3 = compress_11(barrett_reduce(a[8 * g + 3]) as u32);
+    let c4 = compress_11(barrett_reduce(a[8 * g + 4]) as u32);
+    let c5 = compress_11(barrett_reduce(a[8 * g + 5]) as u32);
+    let c6 = compress_11(barrett_reduce(a[8 * g + 6]) as u32);
+    let c7 = compress_11(barrett_reduce(a[8 * g + 7]) as u32);
+    r[11 * g] = encode_11_byte_0(c0, c1, c2, c3, c4, c5, c6, c7) as u8;
+    r[11 * g + 1] = encode_11_byte_1(c0, c1, c2, c3, c4, c5, c6, c7) as u8;
+    r[11 * g + 2] = encode_11_byte_2(c0, c1, c2, c3, c4, c5, c6, c7) as u8;
+    r[11 * g + 3] = encode_11_byte_3(c0, c1, c2, c3, c4, c5, c6, c7) as u8;
+    r[11 * g + 4] = encode_11_byte_4(c0, c1, c2, c3, c4, c5, c6, c7) as u8;
+    r[11 * g + 5] = encode_11_byte_5(c0, c1, c2, c3, c4, c5, c6, c7) as u8;
+    r[11 * g + 6] = encode_11_byte_6(c0, c1, c2, c3, c4, c5, c6, c7) as u8;
+    r[11 * g + 7] = encode_11_byte_7(c0, c1, c2, c3, c4, c5, c6, c7) as u8;
+    r[11 * g + 8] = encode_11_byte_8(c0, c1, c2, c3, c4, c5, c6, c7) as u8;
+    r[11 * g + 9] = encode_11_byte_9(c0, c1, c2, c3, c4, c5, c6, c7) as u8;
+    r[11 * g + 10] = encode_11_byte_10(c0, c1, c2, c3, c4, c5, c6, c7) as u8;
+  }
+  return;
+}
+
+/// Decompress_11 of ByteDecode_11 of 352 bytes: each coefficient is in [0, q).
+pub fn poly_decompress_11(a : &Tensor<u8, [352]>, r : &mut Tensor<i16, [256]>) -> void {
+  for g in 0..32 {
+    let b0 = byte(a[11 * g]);
+    let b1 = byte(a[11 * g + 1]);
+    let b2 = byte(a[11 * g + 2]);
+    let b3 = byte(a[11 * g + 3]);
+    let b4 = byte(a[11 * g + 4]);
+    let b5 = byte(a[11 * g + 5]);
+    let b6 = byte(a[11 * g + 6]);
+    let b7 = byte(a[11 * g + 7]);
+    let b8 = byte(a[11 * g + 8]);
+    let b9 = byte(a[11 * g + 9]);
+    let b10 = byte(a[11 * g + 10]);
+    r[8 * g] = decompress_11(decode_11_coefficient_0(b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10)) as i16;
+    r[8 * g + 1] = decompress_11(decode_11_coefficient_1(b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10)) as i16;
+    r[8 * g + 2] = decompress_11(decode_11_coefficient_2(b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10)) as i16;
+    r[8 * g + 3] = decompress_11(decode_11_coefficient_3(b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10)) as i16;
+    r[8 * g + 4] = decompress_11(decode_11_coefficient_4(b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10)) as i16;
+    r[8 * g + 5] = decompress_11(decode_11_coefficient_5(b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10)) as i16;
+    r[8 * g + 6] = decompress_11(decode_11_coefficient_6(b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10)) as i16;
+    r[8 * g + 7] = decompress_11(decode_11_coefficient_7(b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10)) as i16;
+  }
+  return;
+}
+
+/// The message of 32 bytes as a polynomial: Decompress_1 of ByteDecode_1.
+pub fn poly_from_msg(a : &Tensor<u8, [32]>, r : &mut Tensor<i16, [256]>) -> void {
+  for g in 0..32 {
+    let b0 = byte(a[g]);
+    r[8 * g] = decompress_1(decode_1_coefficient_0(b0)) as i16;
+    r[8 * g + 1] = decompress_1(decode_1_coefficient_1(b0)) as i16;
+    r[8 * g + 2] = decompress_1(decode_1_coefficient_2(b0)) as i16;
+    r[8 * g + 3] = decompress_1(decode_1_coefficient_3(b0)) as i16;
+    r[8 * g + 4] = decompress_1(decode_1_coefficient_4(b0)) as i16;
+    r[8 * g + 5] = decompress_1(decode_1_coefficient_5(b0)) as i16;
+    r[8 * g + 6] = decompress_1(decode_1_coefficient_6(b0)) as i16;
+    r[8 * g + 7] = decompress_1(decode_1_coefficient_7(b0)) as i16;
+  }
+  return;
+}
+
+/// The polynomial as a message of 32 bytes: ByteEncode_1 of Compress_1 of `a` modulo q.
+pub fn poly_to_msg(a : &Tensor<i16, [256]>, r : &mut Tensor<u8, [32]>) -> void {
+  for g in 0..32 {
+    let c0 = compress_1(barrett_reduce(a[8 * g]) as u32);
+    let c1 = compress_1(barrett_reduce(a[8 * g + 1]) as u32);
+    let c2 = compress_1(barrett_reduce(a[8 * g + 2]) as u32);
+    let c3 = compress_1(barrett_reduce(a[8 * g + 3]) as u32);
+    let c4 = compress_1(barrett_reduce(a[8 * g + 4]) as u32);
+    let c5 = compress_1(barrett_reduce(a[8 * g + 5]) as u32);
+    let c6 = compress_1(barrett_reduce(a[8 * g + 6]) as u32);
+    let c7 = compress_1(barrett_reduce(a[8 * g + 7]) as u32);
+    r[g] = encode_1_byte_0(c0, c1, c2, c3, c4, c5, c6, c7) as u8;
+  }
+  return;
+}
+
+/// 1 when each coefficient of the 384 bytes is below q, and 0 otherwise: the check of one
+/// polynomial of an encapsulation key in Section 7.2 of FIPS 203.
+pub fn poly_is_reduced(a : &Tensor<u8, [384]>) -> u32
+ensures return <= 1u32 {
+  // The number of groups with both coefficients below q. It is 128 only when each group passes,
+  // and `128 >> 7` is 1.
+  let mut count = 0;
+  for g in 0..128 invariant 0 <= count && count <= g && g <= 128 {
+    count = count + (coefficients_are_reduced(byte(a[3 * g]), byte(a[3 * g + 1]), byte(a[3 * g + 2])) as i32);
+  }
+  return (count >> 7) as u32;
+}

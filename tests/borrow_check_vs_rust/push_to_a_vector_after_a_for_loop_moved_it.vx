@@ -1,0 +1,17 @@
+// A `for` loop over a vector takes the vector by value, so the loop moves it. The program then
+// pushes to the vector.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/borrow-of-moved-value-in-for-loop-61108.rs.
+//
+// RUST: E0382
+// VX: E4001
+import std::vec;
+
+fn main() -> i32 {
+  let mut letters = Vec<i64>::new();
+  letters.push(1i64);
+  for l in letters {
+    println!("{}", l);
+  }
+  letters.push(2i64);
+  return 0;
+}

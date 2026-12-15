@@ -1,0 +1,22 @@
+// A function gets a `&` reference to a struct whose field is a `&mut` reference, and writes
+// through that field.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/borrowck-assign-to-andmut-in-aliasable-loc.rs.
+//
+// RUST: E0594
+// VX: E4006
+struct S {
+  pointer : &mut i64,
+}
+
+fn a(s : &S) -> void {
+  *s.pointer += 1i64;
+}
+
+fn main() -> i32 {
+  let mut x = 1i64;
+  let s = S {
+    pointer : &mut x
+  };
+  a(&s);
+  return 0;
+}

@@ -1,0 +1,51 @@
+//===- a_rank_zero_tensor_is_read_through_a_reference.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `*r` reads the one value of a rank-0 tensor through a reference `r`. The functions compare it
+// with a number, compare two of them, read it after a write through `&mut`, and print it. Both
+// code generators run the program, and the default one does not fall back to the legacy one.
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}compared true false{{$}}
+// CHECK-NEXT: {{^}}compared two true false{{$}}
+// CHECK-NEXT: {{^}}written true, then 42{{$}}
+// CHECK-NEXT: {{^}}printed 200{{$}}
+
+fn is(r : &Tensor<i32, []>, v : i32) -> bool {
+  return *r == v;
+}
+
+fn same(a : &Tensor<f64, []>, b : &Tensor<f64, []>) -> bool {
+  return *a == *b;
+}
+
+fn write_then_read(r : &mut Tensor<i64, []>) -> bool {
+  *r = 42i64;
+  return *r == 42i64;
+}
+
+fn show(r : &Tensor<u8, []>) -> void {
+  println!("printed {}", *r);
+}
+
+fn main() -> i32 {
+  let t : Tensor<i32, []> = 43;
+  println!("compared {} {}", is(&t, 43), is(&t, 44));
+
+  let a : Tensor<f64, []> = 1.5;
+  let b : Tensor<f64, []> = 1.5;
+  let c : Tensor<f64, []> = 2.5;
+  println!("compared two {} {}", same(&a, &b), same(&a, &c));
+
+  let mut w : Tensor<i64, []> = 7i64;
+  println!("written {}, then {}", write_then_read(&mut w), w);
+
+  let d : Tensor<u8, []> = 200u8;
+  show(&d);
+  return 0;
+}

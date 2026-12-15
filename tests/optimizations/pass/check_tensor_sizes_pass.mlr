@@ -21,6 +21,33 @@
 // CHECK-NOT: vx.check_same_size
 // CHECK: linalg.matmul
 //
+// A transpose reads the rows of `%a` as the columns of `%b`. So the pass compares the
+// columns of `%a` with the rows of `%b`, and the rows of `%a` with the columns of `%b`.
+// CHECK-LABEL: func.func @transpose
+// CHECK: %[[A_COLUMNS:.*]] = memref.dim %arg0, %c1
+// CHECK: %[[B_ROWS:.*]] = memref.dim %arg1, %c0
+// CHECK: vx.check_same_size %[[A_COLUMNS]], %[[B_ROWS]], "the sizes of two tensors differ"
+// CHECK: %[[A_ROWS:.*]] = memref.dim %arg0, %c0
+// CHECK: %[[B_COLUMNS:.*]] = memref.dim %arg1, %c1
+// CHECK: vx.check_same_size %[[A_ROWS]], %[[B_COLUMNS]], "the sizes of two tensors differ"
+// CHECK-NOT: vx.check_same_size
+// CHECK: linalg.transpose
+//
+// A broadcast copies one row into every row of `%m`. Only the length of the row and the
+// columns of `%m` must be the same.
+// CHECK-LABEL: func.func @broadcast_a_row
+// CHECK: %[[LENGTH:.*]] = memref.dim %arg0, %c0
+// CHECK: %[[COLUMNS:.*]] = memref.dim %arg1, %c1
+// CHECK: vx.check_same_size %[[LENGTH]], %[[COLUMNS]], "the sizes of two tensors differ"
+// CHECK-NOT: vx.check_same_size
+// CHECK: linalg.broadcast
+//
+// A convolution reads the input at the sum of two loop indices. The pass compares only a
+// size that one loop index reads, so it adds no check here.
+// CHECK-LABEL: func.func @convolution
+// CHECK-NOT: vx.check_same_size
+// CHECK: linalg.conv_1d
+//
 // CHECK-LABEL: func.func @caller
 //
 // CHECK-LABEL: vx.kernel @kernel
@@ -50,6 +77,21 @@ module {
 
   func.func @sizes_that_are_numbers(%a: memref<2x3xf32>, %b: memref<3x4xf32>, %c: memref<2x4xf32>) {
     linalg.matmul ins(%a, %b : memref<2x3xf32>, memref<3x4xf32>) outs(%c : memref<2x4xf32>)
+    return
+  }
+
+  func.func @transpose(%a: memref<?x?xf32>, %b: memref<?x?xf32>) {
+    linalg.transpose ins(%a : memref<?x?xf32>) outs(%b : memref<?x?xf32>) permutation = [1, 0]
+    return
+  }
+
+  func.func @broadcast_a_row(%row: memref<?xf32>, %m: memref<?x?xf32>) {
+    linalg.broadcast ins(%row : memref<?xf32>) outs(%m : memref<?x?xf32>) dimensions = [0]
+    return
+  }
+
+  func.func @convolution(%input: memref<?xf32>, %filter: memref<?xf32>, %output: memref<?xf32>) {
+    linalg.conv_1d ins(%input, %filter : memref<?xf32>, memref<?xf32>) outs(%output : memref<?xf32>)
     return
   }
 

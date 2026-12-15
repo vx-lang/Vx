@@ -1,0 +1,26 @@
+// `get_m(&mut t8)` returns a `&mut` reference through `t8`, and the program stores it in
+// `t8.m`. So `t8` holds a `&mut` borrow of itself. The fuzzer found it (seed 1, program 572).
+//
+// RUST: E0506
+// VX: accepts
+// DIFFERS: bug #5189: Vx accepts an assignment to `t8.m` of a value that borrows `t8`.
+struct M {
+  m : &mut i64,
+}
+
+fn id_mut(a : &mut i64) -> &mut i64 {
+  return a;
+}
+
+fn get_m(t : &mut M) -> &mut i64 {
+  return t.m;
+}
+
+fn main() -> i32 {
+  let mut x2 = 0i64;
+  let mut t8 = M {
+    m : id_mut(&mut x2)
+  };
+  t8.m = get_m(&mut t8);
+  return 0;
+}

@@ -10,9 +10,9 @@
 //    source config.local && ./target/debug/vxc docs/presentations/llvm-social-bangalore-demos/demo1_tile_matmul.vx --host default --machine fleet/a100-80.vx --emit-ptx -o /tmp/demo1.ptx
 
 pub fn tile_gemm(
-out : &mut Tensor<f32, [64, 8], Memory::HBM>,
-a : &Tensor<f16, [64, 16], Memory::HBM>,
-b : &Tensor<f16, [16, 8], Memory::HBM>
+  out : &mut Tensor<f32, [64, 8], Memory::HBM>,
+  a : &Tensor<f16, [64, 16], Memory::HBM>,
+  b : &Tensor<f16, [16, 8], Memory::HBM>
 ) -> void {
   spawn on(Topology::Device) {
     for blk in 0..1 across blocks {

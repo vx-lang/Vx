@@ -1,0 +1,22 @@
+// The program assigns `x2` while `t3.m`, a `&mut` borrow of `x2`, is still in use. The fuzzer
+// found it (seed 1, program 395).
+//
+// RUST: E0506
+// VX: E4002
+struct M {
+  m : &mut i64,
+}
+
+fn first(a : &i64, b : &i64) -> &i64 {
+  return a;
+}
+
+fn main() -> i32 {
+  let mut x2 = 6i64;
+  let mut t3 = M {
+    m : &mut x2
+  };
+  x2 = *first(&*t3.m, &*t3.m);
+  println!("{}", *t3.m);
+  return 0;
+}

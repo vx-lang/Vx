@@ -5,7 +5,8 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// Division, remainder and shifts on Lean's fixed-width integers, with Lean's answers.
+// Division, remainder, shifts and float conversions on Lean's fixed-width integers, with Lean's
+// answers.
 //
 // Each function has the name of the C function in Lean's `lean.h` that it replaces. vxlc calls it
 // where Lean calls that function. Vx stops the program on a division by zero and on the minimum
@@ -16,6 +17,7 @@
 // - A shift takes the amount modulo the width: `1 <<< 65 == 2` on `UInt64`. On a signed type,
 //   Lean takes the amount with `smod`, which is never negative, so `-1` shifts by `width - 1`.
 //   A right shift of a signed value copies the sign bit.
+// - A float converts to an unsigned integer with saturation, and NaN gives 0.
 //===----------------------------------------------------------------------===//
 
 macro_rules lean_unsigned_ops {
@@ -88,3 +90,34 @@ lean_signed_ops!(i8, 8, lean_int8_div, lean_int8_mod, lean_int8_shift_left, lean
 lean_signed_ops!(i16, 16, lean_int16_div, lean_int16_mod, lean_int16_shift_left, lean_int16_shift_right);
 lean_signed_ops!(i32, 32, lean_int32_div, lean_int32_mod, lean_int32_shift_left, lean_int32_shift_right);
 lean_signed_ops!(i64, 64, lean_int64_div, lean_int64_mod, lean_int64_shift_left, lean_int64_shift_right);
+
+// A float to an unsigned integer, as Lean converts it: the value rounds toward zero. A value
+// below 0 or a NaN gives 0, and a value too large gives the largest value of the type.
+macro_rules lean_float_to_unsigned {
+  ($f : ident , $t : ident , $limit : expr , $max : expr , $name : ident) => {
+    pub fn $name(a : $f) -> $t {
+      if a >= 0.0 {
+        if a < $limit {
+          return a as $t;
+        }
+        return $max;
+      }
+      return 0;
+    }
+  };
+}
+
+lean_float_to_unsigned!(f64, u8, 256.0, 255, lean_float_to_uint8);
+lean_float_to_unsigned!(f64, u16, 65536.0, 65535, lean_float_to_uint16);
+lean_float_to_unsigned!(f64, u32, 4294967296.0, 4294967295, lean_float_to_uint32);
+lean_float_to_unsigned!(f64, u64, 18446744073709551616.0, 18446744073709551615, lean_float_to_uint64);
+lean_float_to_unsigned!(f32, u8, 256.0, 255, lean_float32_to_uint8);
+lean_float_to_unsigned!(f32, u16, 65536.0, 65535, lean_float32_to_uint16);
+lean_float_to_unsigned!(f32, u32, 4294967296.0, 4294967295, lean_float32_to_uint32);
+lean_float_to_unsigned!(f32, u64, 18446744073709551616.0, 18446744073709551615, lean_float32_to_uint64);
+
+// Lean proved that this code never runs. vxlc calls this function where Lean's code has
+// `unreachable`.
+pub fn lean_internal_panic_unreachable() -> ! {
+  panic("vxlc: Lean code that Lean proved unreachable ran");
+}

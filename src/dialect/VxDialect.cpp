@@ -1,9 +1,11 @@
 #include "VxDialect.h"
 #include "mlir/CAPI/IR.h"
+#include "mlir/Dialect/LLVMIR/LLVMTypes.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/DialectImplementation.h"
+#include "mlir/IR/OpImplementation.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/Remarks.h"
 #include "mlir/Transforms/InliningUtils.h"
@@ -45,6 +47,29 @@ LogicalResult CheckSameSizeOp::canonicalize(CheckSameSizeOp op,
   return success();
 }
 
+namespace {
+// When MLIR prints a module as text, it asks each loaded dialect for a short
+// name for each type. The LLVM dialect gives none for a struct, so MLIR writes
+// the whole struct at each use. A struct with many fields then makes text that
+// grows with the number of fields times the number of uses. This interface
+// names such a struct `!vx_struct`, and MLIR writes the struct once. A struct
+// with few fields keeps its full type, which is easier to read.
+struct VxOpAsmInterface : public OpAsmDialectInterface {
+  using OpAsmDialectInterface::OpAsmDialectInterface;
+
+  static constexpr size_t kFewestFieldsToName = 17;
+
+  AliasResult getAlias(Type type, raw_ostream &os) const final {
+    auto structTy = dyn_cast<LLVM::LLVMStructType>(type);
+    if (!structTy || structTy.isIdentified() ||
+        structTy.getBody().size() < kFewestFieldsToName)
+      return AliasResult::NoAlias;
+    os << "vx_struct";
+    return AliasResult::FinalAlias;
+  }
+};
+} // namespace
+
 // A function with a size check can be inlined. A function with any other `vx`
 // op cannot.
 struct VxInlinerInterface : public DialectInlinerInterface {
@@ -62,6 +87,7 @@ void VxDialect::initialize() {
 #define GET_OP_LIST
 #include "VxOps.cpp.inc"
       >();
+  addInterfaces<VxOpAsmInterface>();
 }
 
 extern "C" {

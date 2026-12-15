@@ -1445,8 +1445,9 @@ pub(crate) fn const_value_text(e: &crate::syntax::Expr) -> Option<String> {
                     BinaryOp::BitAnd => Some(l & r),
                     BinaryOp::BitOr => Some(l | r),
                     BinaryOp::BitXor => Some(l ^ r),
-                    // A shift by a negative amount, or by the width of `i128` or more, has no
-                    // value. A left shift that pushes out a bit has none either.
+                    // The program takes the amount modulo the operand's width. This fold does
+                    // not know that width, so it leaves a negative or large amount unknown. It
+                    // also leaves a left shift that pushes out a bit unknown.
                     BinaryOp::Shl => u32::try_from(r)
                         .ok()
                         .and_then(|r| l.checked_shl(r))

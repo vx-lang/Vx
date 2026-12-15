@@ -1,0 +1,51 @@
+//===- user_function_named_splat_in_a_match_arm.vx - Vx Compiler --*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Only the call that the program writes uses the function named splat.
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc --legacy-codegen %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}function 15{{$}}
+// CHECK: {{^}}vector 6{{$}}
+
+import core::panic;
+
+fn splat(x : u32, _at : Caller) -> u32 {
+  return x + 10u32;
+}
+
+fn call_splat(k : i32) -> u32 {
+  return match k {
+    0 => {
+      splat(5u32)
+    }
+    _ => {
+      0u32
+    }
+  };
+}
+
+fn scale(v : <4 x u32>, k : i32) -> <4 x u32> {
+  return match k {
+    0 => {
+      3u32 * v
+    }
+    _ => {
+      v
+    }
+  };
+}
+
+fn main() -> i32 {
+  let v = mlir!( inputs : (), returns : <4 x u32>, dialects : ["arith"]) {
+    %v = arith.constant dense<2> : vector<4xi32>
+    macro.yield %v : vector<4xi32>
+  };
+  println!("function {}", call_splat(0));
+  println!("vector {}", scale(v, 0)[3]);
+  return 0;
+}

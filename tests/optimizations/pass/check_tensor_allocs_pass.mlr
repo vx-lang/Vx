@@ -31,6 +31,18 @@
 // CHECK: %[[FALSE:.*]] = arith.constant false
 // CHECK: cf.assert %[[FALSE]], "tensor allocation failed: an extent is negative"
 // CHECK: memref.alloc(%{{.*}}) : memref<?xi64>
+//
+// An alloc in a kernel for the Apple GPU gets the same checks. The product of two dynamic extents
+// uses `arith.mului_extended`, which the Metal code generator prints. Unsigned extents widen
+// directly to `i64` without going back through `index`, which is 32 bits in Metal.
+// CHECK-LABEL: func.func @checks_alloc_in_an_apple_gpu_spawn
+// CHECK: vx.spawn
+// CHECK-NOT: arith.index_cast %{{.*}} : index to i64
+// CHECK: %[[M64:.*]] = arith.extui %arg1 : i32 to i64
+// CHECK-NOT: arith.index_cast %{{.*}} : index to i64
+// CHECK: arith.mului_extended %[[M64]], %arg0 : i64
+// CHECK: cf.assert {{.*}}, "tensor allocation failed: the size is more than 2^63 - 1 bytes"
+// CHECK: memref.alloc(%{{.*}}, %{{.*}}) : memref<?x?xi64>
 
 module {
   func.func @checks_vx_alloc(%n: i64) -> memref<?xi64> {
@@ -66,5 +78,15 @@ module {
     %i = arith.index_cast %c : i64 to index
     %a = memref.alloc(%i) : memref<?xi64>
     return %a : memref<?xi64>
+  }
+
+  func.func @checks_alloc_in_an_apple_gpu_spawn(%n: i64, %m: i32) {
+    vx.spawn topology(1) {
+      %i = arith.index_castui %n : i64 to index
+      %j = arith.index_castui %m : i32 to index
+      %a = memref.alloc(%i, %j) : memref<?x?xi64>
+      vx.yield
+    } {arch = "applegpu"}
+    return
   }
 }

@@ -1,0 +1,21 @@
+// RUN: not vxc %s 2>&1 | FileCheck %s
+//
+// A comparison of two vectors or two tensors gives a `bool` for each element, and an `if` takes
+// one `bool`. The error says how to ask whether each element is true.
+
+fn main() -> i32 {
+  let a : Tensor<i32, [2]> = [1, 2];
+  let b : Tensor<i32, [2]> = [1, 2];
+  // CHECK: Error[E3004] at {{.*}}.vx:[[@LINE+1]]:9: an `if` takes one `bool`, and this condition is a Tensor<bool, [2]>. Write `.reduce(true, |all, x| all && x)` to ask whether each element is true
+  if &a == &b {
+    println!("equal");
+  }
+  let v : <4 x f32> = splat(1.0f32);
+  let w : <4 x f32> = splat(2.0f32);
+  // CHECK: Error[E3004] at {{.*}}.vx:[[@LINE+1]]:8: an `if` takes one `bool`, and this condition is a <4 x bool>. Write `.all()` to ask whether each lane is true, or `.any()` for any lane
+  if v < w {
+    println!("less");
+  }
+  return 0;
+}
+// CHECK: 2 error(s) emitted
