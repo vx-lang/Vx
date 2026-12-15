@@ -2832,6 +2832,23 @@ fn lower_task_region<'c>(
     if let Some(cell_ty) = reference_cell {
         task_value = Some(gen.reference_result_ty(cell_ty));
     }
+    // `&s.b` of a struct that is a value, not in memory, points at a copy of the field on the
+    // task's stack. So a task that gives `&n`, a shared reference to a number, gives the number,
+    // and the code after the `spawn` puts it in a slot of its own. Nothing can write the number
+    // while the reference lives, so the copy has its value. `&mut n` keeps its address.
+    let number_slot = match &this.value_ty {
+        Some(syntax::Type::Borrow {
+            inner,
+            is_mut: false,
+            ..
+        }) if task_value.is_some() && matches!(**inner, syntax::Type::Scalar(_)) => {
+            Some((task_value.expect("matched above"), gen.lower_type(inner)?))
+        }
+        _ => None,
+    };
+    if let Some((_, number_ty)) = number_slot {
+        task_value = Some(number_ty);
+    }
     if task {
         gen.task_bodies.push(task_body(this, gen, None, task_value));
     }
@@ -2871,9 +2888,12 @@ fn lower_task_region<'c>(
             }
             if let Some(slot) = value_slot {
                 store_to_value_slot(gen, body, val, ty, slot)?;
-            } else if let (Some(_), Some(desc_ty)) = (reference_cell, task_value) {
-                result_types.push(desc_ty);
-                yielded.push(tensor_descriptor(gen, &body, val, ty, desc_ty)?);
+            } else if let (true, Some(given_ty)) = (
+                reference_cell.is_some() || number_slot.is_some(),
+                task_value,
+            ) {
+                result_types.push(given_ty);
+                yielded.push(value_a_task_gives(gen, &body, val, ty, given_ty)?);
             } else if wants_value {
                 result_types.push(ty);
                 yielded.push(val);
@@ -2929,6 +2949,12 @@ fn lower_task_region<'c>(
         // the task stores into it.
         let cell = tensor_in_a_slot(gen, &block, spawn.result(0)?.into(), desc_ty, cell_ty)?;
         return Ok((cell, cell_ty, block));
+    }
+    if let (Some((ptr_ty, _)), Some(&number_ty)) = (number_slot, result_types.first()) {
+        // The same for the slot of the number.
+        let slot = make_value_slot(gen, block, number_ty)?;
+        store_to_value_slot(gen, block, spawn.result(0)?.into(), number_ty, slot)?;
+        return Ok((slot, ptr_ty, block));
     }
     if let Some(&ty) = result_types.first() {
         return Ok((spawn.result(0)?.into(), ty, block));
@@ -3695,6 +3721,34 @@ fn retype_tensor_reference<'c>(
     let mut src_ty = from;
     let desc = load_tensor_slot(gen, block, val, &mut src_ty)?;
     tensor_in_a_slot(gen, block, desc, src_ty, to)
+}
+
+/// What a task gives for its value `val` of type `from`, when the task's value has type `to`: the
+/// descriptor in a reference's cell, or the number that a reference points at.
+fn value_a_task_gives<'c>(
+    gen: &MeliorGenerator<'c>,
+    block: &melior::ir::BlockRef<'c, 'c>,
+    val: Value<'c, 'c>,
+    from: Type<'c>,
+    to: Type<'c>,
+) -> Result<Value<'c, 'c>, LowerError> {
+    if is_any_memref(to) {
+        return tensor_descriptor(gen, block, val, from, to);
+    }
+    // A reference to a number is its address, or the cell of a `let mut` number.
+    let load = if from.is_llvm_pointer_type() {
+        OperationBuilder::new("llvm.load", gen.loc())
+    } else {
+        assert!(
+            one_value_memref_element(from) == Some(to),
+            "a task that gives a number gives it from a reference, not from {from}"
+        );
+        OperationBuilder::new("memref.load", gen.loc())
+    }
+    .add_operands(&[val])
+    .add_results(&[to])
+    .build()?;
+    Ok(block.append_operation(load).result(0)?.into())
 }
 
 /// The descriptor of type `to` of the tensor that `val` names: the descriptor that it holds when
