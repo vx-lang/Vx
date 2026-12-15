@@ -2034,11 +2034,20 @@ impl<'a> TypeChecker<'a> {
         }
         let invariants = lp.invariants.clone();
         let pass_bases = lp.pass_bases.clone();
-        // The new names live only in this proof, so no fact outside it can meet them.
+        // The new names live only in this proof, so no fact outside it can meet them. A name of
+        // an inner block replaces the same name of the body in `renamed`, so the count of the
+        // types gives the number of each new name.
         let mut renamed = HashMap::new();
+        let mut body_values = Vec::new();
         for scope in &self.scopes[lp.scope..] {
-            for name in scope.keys() {
-                let new_name = format!("$body_{}", renamed.len()).into();
+            for (name, (ty, _)) in scope {
+                let new_name = format!("$body_{}", body_values.len()).into();
+                body_values.push(match ty {
+                    Type::Scalar(e) if e.int_bits().is_some() && *e != ElementType::Bool => {
+                        Some(e.clone())
+                    }
+                    _ => None,
+                });
                 renamed.insert(
                     name.clone(),
                     Expr::Identifier(syntax::expr::IdentifierExpr {
@@ -2080,6 +2089,7 @@ impl<'a> TypeChecker<'a> {
                 })
             });
         self.consteval.add_facts(next_fact);
+        self.body_values = body_values;
         for inv in &invariants {
             let holds = match is_pointer_clause(inv) {
                 true => self.pointer_clause_holds_in_the_next_pass(inv, &renamed, &pass_bases),
@@ -2093,6 +2103,7 @@ impl<'a> TypeChecker<'a> {
                 self.report_unproven_invariant(inv, proof, None);
             }
         }
+        self.body_values.clear();
         self.consteval.constraints = facts;
     }
 
@@ -3993,6 +4004,15 @@ impl<'a> TypeChecker<'a> {
                 .ok()
                 .and_then(|i| self.exit_values.get(i));
             return Some((int.expect("each `$exit_N` has a type").clone(), true));
+        }
+        // The same for the value of a variable of a loop body at the end of a pass.
+        if let Some(body) = n.strip_prefix("$body_") {
+            let int = body
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| self.body_values.get(i))
+                .expect("each `$body_N` has an entry");
+            return int.clone().map(|int| (int, false));
         }
         // The same for the end of a `for` loop over a range.
         if let Some(end) = n.strip_prefix("$end_") {

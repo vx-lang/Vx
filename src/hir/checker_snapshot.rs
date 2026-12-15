@@ -465,6 +465,7 @@ impl<'a> TypeChecker<'a> {
             old_values,
             exit_values,
             end_values,
+            body_values,
             pointer_facts,
             pointer_fact_ids,
             method_call_written,
@@ -483,6 +484,12 @@ impl<'a> TypeChecker<'a> {
             block_register_tiles,
             across_register_indices,
         } = self;
+        // The names `$body_N` live only in the proof of the invariants for the next pass, which
+        // takes no snapshot.
+        assert!(
+            body_values.is_empty(),
+            "a snapshot during the proof of the invariants for the next pass"
+        );
         CheckerSnapshot {
             worker: (**worker).clone(),
             scopes: scopes.clone(),

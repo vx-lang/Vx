@@ -85,6 +85,17 @@ requires range(0, n as i64).all(| i : i64 | a[i as usize] < 10) {
   return 0;
 }
 
+// The variable of the loop as the end. The proof for the next pass knows the type of `j`.
+fn _the_loop_variable_as_the_end(a : &Tensor<i64, [8]>, n : usize) -> i64
+requires n <= 8
+requires range(0, 8).all(| i : i64 | a[i as usize] < 10) {
+  for j in 0..n
+  invariant range(0, j as i64).all(| i : i64 | a[i as usize] < 10) {
+    _needs_small(a[j]);
+  }
+  return 0;
+}
+
 // The inner range names the number of the outer one.
 fn _each_pair(a : &Tensor<i64, [8]>, n : i64) -> i64
 requires n >= 2 && n <= 8
