@@ -652,6 +652,11 @@ pub enum DiagnosticCode {
     /// of the broadcast, so one write would change all of them. A broadcast is read-only, as in
     /// NumPy. Write to the tensor itself, or to a copy made with `.clone()`.
     E4019,
+    /// A compound assignment such as `v += x` to a variable that a `let` made a view. Such a view
+    /// is a row `q[i]`, a field `h.t`, `q.reshape(..)`, or a view of memory from a pointer. `+=` changes the
+    /// elements of a tensor in place, and a view does not own its elements. Change the tensor
+    /// that owns them (`q += x`), or give the variable a new tensor with `v = v + x`.
+    E4020,
 
     // --- Safety Errors (E5xxx) ---
     /// Unsafe function call outside unsafe block. `Tensor<..>::uninit()` is one: its elements

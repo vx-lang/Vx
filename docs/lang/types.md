@@ -223,6 +223,11 @@ view made from one, is an error (E4019). So is a `&mut` borrow of it. Write to `
 a copy made with `.clone()`. A new value for the variable, `wide = m`, writes nothing through the
 view, so it is fine.
 
+`t += x` and the other compound assignments change the elements of `t` in place, so they are
+writes too. On a broadcast they are E4019. A variable that a `let` made a view does not own its
+elements, so `v += x` is an error (E4020). Change the tensor that owns them, or give `v` a new
+tensor with `v = v + x`.
+
 ## 3. Hardware-Aware Typestates
 
 Vx models the non-deterministic nature of distributed, heterogeneous execution using typestates. Computations and tasks are typed based on their topological binding and availability.
@@ -607,7 +612,7 @@ function, or a closure.
 ### Arrays and Tensors
 
 - **Arrays**: A fixed-size array is a tensor of rank 1. Vx has no `[T; N]` type: write `Tensor<T, [N]>`. An array literal such as `[1, 2, 3]` is a `Tensor<i32, [3]>`.
-- **Tensors**: The built-in `Tensor<T, Shape>` type is a first-class construct that the compiler understands, for high-performance algebraic operations. A matrix is a tensor of rank 2. A `T` on either side of an operator on a tensor of any rank applies to each element: `m * 2.0` doubles each element, and `t += 1` adds 1 to each. A number with no written type takes the element type.
+- **Tensors**: The built-in `Tensor<T, Shape>` type is a first-class construct that the compiler understands, for high-performance algebraic operations. A matrix is a tensor of rank 2. A `T` on either side of an operator on a tensor of any rank applies to each element: `m * 2.0` doubles each element, and `t += 1` adds 1 to each element in place. A number with no written type takes the element type.
 - **Vectors**: `<N x T>` is N lanes of a scalar type `T` (`<4 x f32>`): one value, lowered to `vector<NxT>`. Arithmetic between two `<N x T>` values is lane-wise. A `T` on either side of an operator on a `<N x T>` applies to each lane: `v * 2.0` is `v * splat(2.0)`. A vector is loaded and stored through a pointer to the vector type (`*mut <4 x f32>`). There is no implicit conversion between `<N x T>` and `T`: an `f32` is not a `<1 x f32>`, and a `*mut f32` dereferences to one `f32`.
 
 ## 9. Linear (Affine) Types vs. Copyable Types

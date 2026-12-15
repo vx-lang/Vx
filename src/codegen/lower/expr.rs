@@ -1340,6 +1340,7 @@ impl<'c> LowerToMelior<'c> for BinaryOpExpr {
                     (op, operand_ty.as_ref(), widened),
                     (lhs_val, lhs_ty),
                     (rhs_val, rhs_ty),
+                    nrvo_slot,
                 );
             }
         }
@@ -7480,6 +7481,7 @@ fn lower_mixed_tensor_operation<'c>(
     (op, elem, widened): (&BinaryOp, Option<&syntax::ElementType>, bool),
     (lhs, lhs_ty): (Value<'c, 'c>, Type<'c>),
     (rhs, rhs_ty): (Value<'c, 'c>, Type<'c>),
+    into: Option<Value<'c, 'c>>,
 ) -> Result<(Value<'c, 'c>, Type<'c>, melior::ir::BlockRef<'c, 'c>), LowerError> {
     let elem_of = |t: Type<'c>| tensor_elem(t).unwrap_or(t);
     let (le, re) = (elem_of(lhs_ty), elem_of(rhs_ty));
@@ -7489,7 +7491,15 @@ fn lower_mixed_tensor_operation<'c>(
     } else {
         (rhs, rhs_ty)
     };
-    let (out, out_ty, rank, _) = alloc_like(gen, block, shape, shape_ty, Some(out_elem))?;
+    // The result goes into `into` when that buffer has the result's type, as in `t op= x`.
+    let wanted: Type = MemRefType::new(out_elem, &memref_shape(shape_ty), None, None).into();
+    let (out, out_ty, rank) = match into.filter(|slot| slot.r#type() == wanted) {
+        Some(slot) => (slot, wanted, memref_dims(shape_ty).len()),
+        None => {
+            let (out, out_ty, rank, _) = alloc_like(gen, block, shape, shape_ty, Some(out_elem))?;
+            (out, out_ty, rank)
+        }
+    };
     // One element type: the operation on one element, as for two numbers, with the sign that the
     // checker recorded.
     let body = match elem {

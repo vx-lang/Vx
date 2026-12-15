@@ -100,6 +100,10 @@ pub(crate) struct BorrowCx {
     /// The tensors each view-making `let` may be part of, keyed by the `let`'s position. The
     /// traffic count reads it after the `let`'s scope has closed.
     pub(crate) view_owners_by_let: HashMap<crate::syntax::Span, Vec<String>>,
+    /// Each variable that a `let` made a view, by its name and the depth of its scope,
+    /// with the tensor that the view is of. The variable may still hold the view after it gets
+    /// a new tensor on one path. Reset per function.
+    pub(crate) declared_views: HashMap<(String, usize), String>,
     /// The calls whose arguments the checker is checking now, innermost last.
     pub(crate) held_by_calls: Vec<HeldByCall>,
     /// For each call whose operands the checker is checking now, innermost last: the
@@ -229,6 +233,7 @@ impl Default for BorrowCx {
             foreign_views: HashMap::new(),
             const_views: HashSet::new(),
             view_owners_by_let: HashMap::new(),
+            declared_views: HashMap::new(),
             held_by_calls: Vec::new(),
             used_later_by_calls: Vec::new(),
             shadowed: Vec::new(),

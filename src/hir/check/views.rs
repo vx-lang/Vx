@@ -271,6 +271,8 @@ impl<'a> TypeChecker<'a> {
             return;
         }
         self.borrow.views.remove(name);
+        let declared = (name.to_string(), self.scope_depth_of(name));
+        self.borrow.declared_views.remove(&declared);
         if let Expr::StructInit(s) = expr {
             if s.name.starts_with("Closure_") {
                 for (_, field) in &s.fields {
@@ -304,6 +306,9 @@ impl<'a> TypeChecker<'a> {
             }
         }
         self.borrow_for_view(name, &view, is_mut);
+        self.borrow
+            .declared_views
+            .insert(declared, view.owner().to_string());
         self.borrow.views.insert(name.into(), view);
     }
 
