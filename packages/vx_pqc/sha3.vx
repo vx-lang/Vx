@@ -5,8 +5,8 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// SHA3-256, SHA3-512, SHAKE128 and SHAKE256 of FIPS 202. ML-KEM, ML-DSA and SLH-DSA hash with
-// these. Each one is a sponge over the permutation Keccak-f[1600]: it XORs the input into the
+// SHA3-224, SHA3-256, SHA3-384, SHA3-512, SHAKE128 and SHAKE256 of FIPS 202. ML-KEM, ML-DSA and
+// SLH-DSA hash with these. Each one is a sponge over the permutation Keccak-f[1600]: it XORs the input into the
 // first `rate` bytes of a state of 200 bytes, and permutes the state after each block.
 //
 // FIPS 202 numbers the bits of a byte from the lowest: bit i of byte j is bit 8j + i of a
@@ -90,8 +90,8 @@ pub fn keccak_f1600(a : &mut Tensor<u64, [25]>) -> void {
   }
 }
 
-/// A sponge of FIPS 202 over Keccak-f[1600]. Make one with `sha3_256`, `sha3_512`, `shake128`
-/// or `shake256`. Give it the message with `absorb`, and then read the output with `squeeze`.
+/// A sponge of FIPS 202 over Keccak-f[1600]. Make one with `sha3_224`, `sha3_256`, `sha3_384`,
+/// `sha3_512`, `shake128` or `shake256`. Give it the message with `absorb`, and then read the output with `squeeze`.
 struct Keccak {
   lanes : Tensor<u64, [25]>,
   // The bytes that the sponge takes or gives between two permutations.
@@ -110,9 +110,19 @@ impl Keccak {
     };
   }
 
+  /// SHA3-224: 144 bytes a block, and a hash of 28 bytes.
+  pub fn sha3_224() -> Keccak {
+    return Keccak::with_rate(144, SHA3_DOMAIN);
+  }
+
   /// SHA3-256: 136 bytes a block, and a hash of 32 bytes.
   pub fn sha3_256() -> Keccak {
     return Keccak::with_rate(136, SHA3_DOMAIN);
+  }
+
+  /// SHA3-384: 104 bytes a block, and a hash of 48 bytes.
+  pub fn sha3_384() -> Keccak {
+    return Keccak::with_rate(104, SHA3_DOMAIN);
   }
 
   /// SHA3-512: 72 bytes a block, and a hash of 64 bytes.
@@ -238,12 +248,30 @@ pkg fn push_word(out : &mut Vec<u8>, w : u64) -> void {
   }
 }
 
+/// The SHA3-224 hash of `data`: 28 bytes.
+pub fn sha3_224(data : &Slice<u8>) -> Vec<u8> {
+  let mut k = Keccak::sha3_224();
+  k.absorb(data);
+  let mut out = Vec<u8>::with_capacity(28);
+  k.squeeze(&mut out, 28);
+  return out;
+}
+
 /// The SHA3-256 hash of `data`: 32 bytes.
 pub fn sha3_256(data : &Slice<u8>) -> Vec<u8> {
   let mut k = Keccak::sha3_256();
   k.absorb(data);
   let mut out = Vec<u8>::with_capacity(32);
   k.squeeze(&mut out, 32);
+  return out;
+}
+
+/// The SHA3-384 hash of `data`: 48 bytes.
+pub fn sha3_384(data : &Slice<u8>) -> Vec<u8> {
+  let mut k = Keccak::sha3_384();
+  k.absorb(data);
+  let mut out = Vec<u8>::with_capacity(48);
+  k.squeeze(&mut out, 48);
   return out;
 }
 
