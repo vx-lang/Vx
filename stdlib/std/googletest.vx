@@ -37,8 +37,15 @@ macro_rules stamp_expect_eq {
 /// Compared exactly, so two values a rounding step apart are reported as different.
 stamp_expect_eq!(f32);
 
-/// Compared exactly.
+stamp_expect_eq!(i8);
+stamp_expect_eq!(i16);
 stamp_expect_eq!(i32);
+stamp_expect_eq!(i64);
+
+stamp_expect_eq!(u8);
+stamp_expect_eq!(u16);
+stamp_expect_eq!(u32);
+stamp_expect_eq!(u64);
 
 /// `actual.expect_eq(expected)` written the way a test reads: the value under test first.
 pub fn expect_eq<T : GoogletestEq>(actual : T, expected : T, at : Caller) -> i32 {

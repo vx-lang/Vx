@@ -1,0 +1,263 @@
+import core::num;
+import std::googletest;
+
+// Test i8::cast_unsigned()
+fn check_i8() -> void {
+  let inputs: Tensor<i8, [9]> = [
+    0,
+    1,
+    -1,
+    -2,
+    42,
+    -42,
+    127,
+    -127,
+    -128
+  ];
+  let expected: Tensor<u8, [9]> = [
+    0x0,
+    0x1,
+    0xFF,
+    0xFE,
+    0x2A,
+    0xD6,
+    0x7F,
+    0x81,
+    0x80
+  ];
+
+  expect_eq(inputs.extent(0), expected.extent(0));
+  for i in 0..inputs.extent(0) {
+    expect_eq(inputs[i].cast_unsigned(), expected[i]);
+  }
+}
+
+// Test u8::cast_signed()
+fn check_u8() -> void {
+  let inputs: Tensor<u8, [9]> = [
+    0x0,
+    0x1,
+    0xFF,
+    0xFE,
+    0x2A,
+    0xD6,
+    0x7F,
+    0x81,
+    0x80
+  ];
+  let expected: Tensor<i8, [9]> = [
+    0,
+    1,
+    -1,
+    -2,
+    42,
+    -42,
+    127,
+    -127,
+    -128
+  ];
+
+  expect_eq(inputs.extent(0), expected.extent(0));
+  for i in 0..inputs.extent(0) {
+    expect_eq(inputs[i].cast_signed(), expected[i]);
+  }
+}
+
+// Test i16::cast_unsigned()
+fn check_i16() -> void {
+  let inputs: Tensor<i16, [9]> = [
+    0,
+    1,
+    -1,
+    -2,
+    1234,
+    -1234,
+    32767,
+    -32767,
+    -32768
+  ];
+  let expected: Tensor<u16, [9]> = [
+    0x0000,
+    0x0001,
+    0xFFFF,
+    0xFFFE,
+    0x04D2,
+    0xFB2E,
+    0x7FFF,
+    0x8001,
+    0x8000
+  ];
+
+  expect_eq(inputs.extent(0), expected.extent(0));
+  for i in 0..inputs.extent(0) {
+    expect_eq(inputs[i].cast_unsigned(), expected[i]);
+  }
+}
+
+// Test u16::cast_signed()
+fn check_u16() -> void {
+  let inputs: Tensor<u16, [9]> = [
+    0x0000,
+    0x0001,
+    0xFFFF,
+    0xFFFE,
+    0x04D2,
+    0xFB2E,
+    0x7FFF,
+    0x8001,
+    0x8000
+  ];
+  let expected: Tensor<i16, [9]> = [
+    0,
+    1,
+    -1,
+    -2,
+    1234,
+    -1234,
+    32767,
+    -32767,
+    -32768
+  ];
+
+  expect_eq(inputs.extent(0), expected.extent(0));
+  for i in 0..inputs.extent(0) {
+    expect_eq(inputs[i].cast_signed(), expected[i]);
+  }
+}
+
+// Test i32::cast_unsigned()
+fn check_i32() -> void {
+  let inputs: Tensor<i32, [9]> = [
+    0,
+    1,
+    -1,
+    -2,
+    100000,
+    -100000,
+    2147483647,
+    -2147483647,
+    -2147483648
+  ];
+  let expected: Tensor<u32, [9]> = [
+    0x00000000,
+    0x00000001,
+    0xFFFFFFFF,
+    0xFFFFFFFE,
+    0x000186A0,
+    0xFFFE7960,
+    0x7FFFFFFF,
+    0x80000001,
+    0x80000000
+  ];
+
+  expect_eq(inputs.extent(0), expected.extent(0));
+  for i in 0..inputs.extent(0) {
+    expect_eq(inputs[i].cast_unsigned(), expected[i]);
+  }
+}
+
+// Test u32::cast_signed()
+fn check_u32() -> void {
+  let inputs: Tensor<u32, [9]> = [
+    0x00000000,
+    0x00000001,
+    0xFFFFFFFF,
+    0xFFFFFFFE,
+    0x000186A0,
+    0xFFFE7960,
+    0x7FFFFFFF,
+    0x80000001,
+    0x80000000
+  ];
+  let expected: Tensor<i32, [9]> = [
+    0,
+    1,
+    -1,
+    -2,
+    100000,
+    -100000,
+    2147483647,
+    -2147483647,
+    -2147483648
+  ];
+
+  expect_eq(inputs.extent(0), expected.extent(0));
+  for i in 0..inputs.extent(0) {
+    expect_eq(inputs[i].cast_signed(), expected[i]);
+  }
+}
+
+// Test i64::cast_unsigned()
+fn check_i64() -> void {
+  let inputs: Tensor<i64, [9]> = [
+    0,
+    1,
+    -1,
+    -2,
+    1000000000000,
+    -1000000000000,
+    9223372036854775807,
+    -9223372036854775807,
+    -9223372036854775808
+  ];
+  let expected: Tensor<u64, [9]> = [
+    0x0000000000000000,
+    0x0000000000000001,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFE,
+    0x000000E8D4A51000,
+    0xFFFFFF172B5AF000,
+    0x7FFFFFFFFFFFFFFF,
+    0x8000000000000001,
+    0x8000000000000000
+  ];
+
+  expect_eq(inputs.extent(0), expected.extent(0));
+  for i in 0..inputs.extent(0) {
+    expect_eq(inputs[i].cast_unsigned(), expected[i]);
+  }
+}
+
+// Test u64::cast_signed()
+fn check_u64() -> void {
+  let inputs: Tensor<u64, [9]> = [
+    0x0000000000000000,
+    0x0000000000000001,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFE,
+    0x000000E8D4A51000,
+    0xFFFFFF172B5AF000,
+    0x7FFFFFFFFFFFFFFF,
+    0x8000000000000001,
+    0x8000000000000000
+  ];
+  let expected: Tensor<i64, [9]> = [
+    0,
+    1,
+    -1,
+    -2,
+    1000000000000,
+    -1000000000000,
+    9223372036854775807,
+    -9223372036854775807,
+    -9223372036854775808
+  ];
+
+  expect_eq(inputs.extent(0), expected.extent(0));
+  for i in 0..inputs.extent(0) {
+    expect_eq(inputs[i].cast_signed(), expected[i]);
+  }
+}
+
+fn main() -> i32 {
+  check_i8();
+  check_i16();
+  check_i32();
+  check_i64();
+
+  check_u8();
+  check_u16();
+  check_u32();
+  check_u64();
+  return 0;
+}
