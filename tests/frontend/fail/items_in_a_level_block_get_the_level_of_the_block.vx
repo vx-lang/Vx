@@ -1,13 +1,13 @@
-//===- functions_in_a_level_block_get_the_level_of_the_block.vx - Vx Compiler -*- Vx -*-===//
+//===- items_in_a_level_block_get_the_level_of_the_block.vx - Vx Compiler -*- Vx -*-===//
 //
 // Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
 // See LICENSE for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// Each function in a `pub { }` block is `pub`, and each function in a `pkg { }` block is `pkg`.
-// A function after a block has its own level again. `shapes.vx` has blocks at the top of the
-// file and in an `impl`. `main.vx` is in another package, so it can call only the `pub`
+// Each item in a `pub { }` block is `pub`, and each item in a `pkg { }` block is `pkg`. A
+// function after a block has its own level again. `shapes.vx` has blocks at the top of the file
+// and in an `impl`. `main.vx` is in another package, so it can call only the `pub`
 // functions. `ok.vx` calls only those, and runs.
 //
 // RUN: split-file %s %t
@@ -22,11 +22,11 @@
 // OUT: {{^}}area 9, side 3, area for C 4{{$}}
 
 //--- shapes/shapes.vx
-struct Square {
-  side : i64,
-}
-
 pub {
+  struct Square {
+    side : i64,
+  }
+
   fn area(s : &Square) -> i64 {
     return s.side * s.side;
   }

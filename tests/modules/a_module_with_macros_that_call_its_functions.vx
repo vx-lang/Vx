@@ -19,7 +19,7 @@ pkg fn twenty() -> i64 {
   return 20;
 }
 
-struct Counter {
+pub struct Counter {
   n : i64,
 }
 

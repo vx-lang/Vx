@@ -18,6 +18,7 @@ mod bounds;
 mod conflicts;
 mod copy_impls;
 mod impl_files;
+mod item_levels;
 mod memory;
 mod placement;
 pub(crate) use placement::DeviceEnd;
@@ -52,6 +53,8 @@ impl TypeChecker<'_> {
         self.check_thread_safety_impls();
         // A plain `impl` outside the file of its type, or an `extern impl` in it.
         self.check_impl_files();
+        // A `pub` signature that names a `pkg` or private type.
+        self.check_signatures_name_visible_items();
         // An impl binds every associated type its trait declares. Nothing downstream can catch
         // this: the binding is substituted into the signatures before name resolution runs.
         self.check_associated_type_bindings();

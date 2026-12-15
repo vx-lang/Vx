@@ -264,8 +264,9 @@ impl<'a> Parser<'a> {
     }
 
     /// `pub`, `pkg` or neither, before an item. `pkg` and `ws` are levels only before `fn`,
-    /// `unsafe`, `extern` or `safe`. So a call of a macro with either name can still start an
-    /// item, and a variable in a function body can have either name.
+    /// `unsafe`, `extern`, `safe`, `struct`, `enum`, `trait` or `const`. So a call of a macro
+    /// with either name can still start an item, and a variable in a function body can have
+    /// either name.
     pub(crate) fn parse_visibility(&mut self) -> ParseResult<'a, Visibility> {
         if self.match_token(&TokenType::Pub) {
             if self.check(&TokenType::LeftParen) {
@@ -358,10 +359,26 @@ impl<'a> Parser<'a> {
     /// Whether the level `word`, such as `pkg`, starts an item here.
     pub(crate) fn at_level_word(&self, word: &str) -> bool {
         self.peek().kind == TokenType::Identifier(word)
-            && matches!(
+            && (matches!(
                 self.peek_n(1).kind,
                 TokenType::Fn | TokenType::Unsafe | TokenType::Extern | TokenType::Safe
-            )
+            ) || self.at_type_item(1))
+    }
+
+    /// Whether a struct, an enum, a trait or a constant starts `n` tokens ahead.
+    fn at_type_item(&self, n: usize) -> bool {
+        matches!(
+            self.peek_n(n).kind,
+            TokenType::Struct | TokenType::Enum | TokenType::Trait
+        ) || self.at_const_item_at(n)
+    }
+
+    /// Whether `pub`, `pkg` or `ws` starts a struct, an enum, a trait or a constant here.
+    fn at_type_item_level(&self) -> bool {
+        matches!(
+            self.peek().kind,
+            TokenType::Pub | TokenType::Identifier("pkg") | TokenType::Identifier("ws")
+        ) && self.at_type_item(1)
     }
 
     /// Whether a function declaration starts here: `fn`, or `unsafe fn`.
@@ -1540,6 +1557,7 @@ impl<'a> Parser<'a> {
             generics,
             fields,
             invariants,
+            visibility: Visibility::Private,
             doc_comment: None,
         })
     }
@@ -1629,6 +1647,7 @@ impl<'a> Parser<'a> {
             name: name.into(),
             generics,
             variants,
+            visibility: Visibility::Private,
             doc_comment: None,
         })
     }
@@ -1850,6 +1869,7 @@ impl<'a> Parser<'a> {
             generics,
             methods,
             assoc_types,
+            visibility: Visibility::Private,
         })
     }
 
@@ -2173,9 +2193,14 @@ impl<'a> Parser<'a> {
     /// `const NAME :` at the top level. `const` is not a keyword, because `*const T` spells
     /// a pointer with it, so the name and colon after it are what mark the item.
     fn at_const_item(&self) -> bool {
-        matches!(&self.peek().kind, TokenType::Identifier(s) if &**s == "const")
-            && matches!(self.peek_n(1).kind, TokenType::Identifier(_))
-            && matches!(self.peek_n(2).kind, TokenType::Colon)
+        self.at_const_item_at(0)
+    }
+
+    /// Whether `const NAME :` starts `n` tokens ahead.
+    fn at_const_item_at(&self, n: usize) -> bool {
+        matches!(&self.peek_n(n).kind, TokenType::Identifier(s) if &**s == "const")
+            && matches!(self.peek_n(n + 1).kind, TokenType::Identifier(_))
+            && matches!(self.peek_n(n + 2).kind, TokenType::Colon)
     }
 
     /// `const NAME : T = value;`
@@ -2203,6 +2228,8 @@ impl<'a> Parser<'a> {
                 length: keyword.length,
                 expansion: self.expansion(),
             },
+            visibility: Visibility::Private,
+            file: None,
             doc_comment: None,
         })
     }
@@ -2267,13 +2294,22 @@ impl<'a> Parser<'a> {
                             self.peek_n(1).kind,
                             TokenType::Fn | TokenType::Pub | TokenType::Identifier("pkg")
                         ));
-                if !a_function {
+                if !a_function && !self.at_type_item(0) {
                     return Err(self.error(&format!(
-                        "a `{} {{ }}` block can hold only functions",
+                        "a `{} {{ }}` block can hold only functions, structs, enums, traits and \
+                         constants",
                         level_word(level)
                     )));
                 }
             }
+            // The level of a struct, an enum, a trait or a constant. A function reads its own.
+            let item_start = self.peek().clone();
+            let written = if self.at_type_item_level() {
+                self.parse_visibility()?
+            } else {
+                Visibility::Private
+            };
+            let type_level = self.level_in_block(written, block_level, &item_start)?;
 
             if self.check(&TokenType::Import) {
                 imports.push(self.parse_import_decl()?);
@@ -2307,8 +2343,9 @@ impl<'a> Parser<'a> {
                 externs.extend(block);
             } else if self.check(&TokenType::Trait) {
                 let start = self.peek().clone();
-                let t = self.parse_trait_decl()?;
+                let mut t = self.parse_trait_decl()?;
                 self.declare_type(&mut type_defined_at, &t.name, &start)?;
+                t.visibility = type_level;
                 traits.push(t);
             } else if self.check(&TokenType::Unsafe)
                 && matches!(self.peek_n(1).kind, TokenType::Impl)
@@ -2350,16 +2387,19 @@ impl<'a> Parser<'a> {
                 let start = self.peek().clone();
                 let mut s = self.parse_struct_decl()?;
                 self.declare_type(&mut type_defined_at, &s.name, &start)?;
+                s.visibility = type_level;
                 s.doc_comment = doc_comment;
                 structs.push(s);
             } else if self.check(&TokenType::Enum) {
                 let start = self.peek().clone();
                 let mut e = self.parse_enum_decl()?;
                 self.declare_type(&mut type_defined_at, &e.name, &start)?;
+                e.visibility = type_level;
                 e.doc_comment = doc_comment;
                 enums.push(e);
             } else if self.at_const_item() {
                 let mut c = self.parse_const_item()?;
+                c.visibility = type_level;
                 c.doc_comment = doc_comment;
                 consts.push(c);
             } else if self.at_fn_start()
@@ -2378,8 +2418,10 @@ impl<'a> Parser<'a> {
                 let has_level = written != Visibility::Private;
                 let visibility = self.level_in_block(written, block_level, &start)?;
                 let exported = self.at_extern_fn() && self.match_token(&TokenType::Extern);
-                if (has_level || exported) && !self.at_fn_start() {
-                    return Err(self.error("Expected 'fn' after 'pub', 'pkg' or 'extern'"));
+                if has_level && !self.at_fn_start() {
+                    return Err(self.error(
+                        "Expected `fn`, `struct`, `enum`, `trait` or `const` after a level",
+                    ));
                 }
                 let mut f = self.parse_function()?;
                 // A generic function becomes one copy per type, each with its own name, so

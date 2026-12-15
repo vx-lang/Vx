@@ -177,7 +177,7 @@ macro_rules stamp_rsqrt_approx {
 
 /// A vector type whose lanes a mask `M` with the same count of lanes can choose. A mask calls it
 /// in `m.select(a, b)`.
-trait Choose<M> {
+pub trait Choose<M> {
   /// Lane `k` of `self` where lane `k` of `m` is true, and lane `k` of `other` where it is false.
   fn choose(self : Self, m : M, other : Self) -> Self;
 }

@@ -30,7 +30,7 @@ import std::vec;
 
 /// The capabilities of a program. Only this file can make a `Root`, and the compiler makes one
 /// for a `main` that takes it.
-struct Root {
+pub struct Root {
   // The right to open network connections and to bind network addresses.
   network : Network,
   // The right to open files.

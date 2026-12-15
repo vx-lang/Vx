@@ -1,0 +1,18 @@
+// RUN: not vxc %s 2>&1 | FileCheck %s
+//
+// An impl has no level yet, so `pub` cannot come before it.
+
+struct Point {
+  x : i32,
+}
+
+pub impl Point {
+  fn zero() -> i32 {
+    return 0;
+  }
+}
+// CHECK: Error at {{.*}}a_level_before_an_impl.vx:9:5: Expected `fn`, `struct`, `enum`, `trait` or `const` after a level
+
+fn main() -> i32 {
+  return 0;
+}

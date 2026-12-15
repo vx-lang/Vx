@@ -35,7 +35,7 @@ const SLH_FORS_PRF : u32 = 6u32;
 
 /// A parameter set of SLH-DSA, from table 2 of FIPS 205. Make one with `shake_128s` and the
 /// other functions of the same form.
-struct SlhDsa {
+pub struct SlhDsa {
   // The bytes of each hash.
   n : i32,
   // The height of the hypertree, its number of layers, and the height of the tree of each layer.
@@ -265,7 +265,7 @@ impl SlhDsa {
 
 /// The hash functions that HashSLH-DSA can apply to a message: section 10.2.2 of FIPS 205.
 /// SHAKE128 gives 32 bytes, and SHAKE256 gives 64 bytes.
-enum SlhPreHash {
+pub enum SlhPreHash {
   Sha224,
   Sha256,
   Sha384,
