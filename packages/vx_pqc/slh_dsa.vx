@@ -6,6 +6,9 @@
 //
 //===----------------------------------------------------------------------===//
 // SLH-DSA of FIPS 205 with SHAKE: the parameter sets SHAKE-128s, 128f, 192s, 192f, 256s and 256f.
+// Pure SLH-DSA signs the message itself. HashSLH-DSA signs a hash of the message, which one of
+// twelve hash functions makes.
+//
 // A signature signs the message with a few-time key (FORS). A hypertree of one-time WOTS+ keys
 // signs the public key of FORS, layer after layer, up to the root in the public key. Every step
 // is a SHAKE256 hash, so the security of the scheme rests only on SHAKE256.
@@ -18,6 +21,7 @@ import core::marker;
 import core::num;
 import core::slice;
 import std::vec;
+import vx_pqc::sha2;
 import vx_pqc::sha3;
 
 // The types of address of FIPS 205, section 4.2.
@@ -237,6 +241,107 @@ impl SlhDsa {
     let full = with_context(message, ctx);
     return self.verify_internal(&full.slice(0, full.len()), sig, pk);
   }
+
+  /// Algorithm 23, HashSLH-DSA: the signature of the hash of `message` that `ph` makes, with the
+  /// context string `ctx`, of at most 255 bytes. `addrnd` is as in `sign_internal`.
+  pub fn hash_sign(self : &SlhDsa, message : &Slice<u8>, ctx : &Slice<u8>, ph : &SlhPreHash, sk : &Slice<u8>, addrnd : &Slice<u8>) -> Vec<u8> {
+    if ctx.len() > 255 {
+      panic("SLH-DSA: a context string has at most 255 bytes");
+    }
+    let full = with_pre_hash(message, ctx, ph);
+    return self.sign_internal(&full.slice(0, full.len()), sk, addrnd);
+  }
+
+  /// Algorithm 25, HashSLH-DSA: whether `sig` is a signature of the hash of `message` that `ph`
+  /// makes, with the context string `ctx`, for the public key `pk`.
+  pub fn hash_verify(self : &SlhDsa, message : &Slice<u8>, sig : &Slice<u8>, ctx : &Slice<u8>, ph : &SlhPreHash, pk : &Slice<u8>) -> bool {
+    if ctx.len() > 255 {
+      return false;
+    }
+    let full = with_pre_hash(message, ctx, ph);
+    return self.verify_internal(&full.slice(0, full.len()), sig, pk);
+  }
+}
+
+/// The hash functions that HashSLH-DSA can apply to a message: section 10.2.2 of FIPS 205.
+/// SHAKE128 gives 32 bytes, and SHAKE256 gives 64 bytes.
+enum SlhPreHash {
+  Sha224,
+  Sha256,
+  Sha384,
+  Sha512,
+  Sha512_224,
+  Sha512_256,
+  Sha3_224,
+  Sha3_256,
+  Sha3_384,
+  Sha3_512,
+  Shake128,
+  Shake256,
+}
+
+// The DER encoding of the OIDs 2.16.840.1.101.3.4.2.x of the hash functions, without the last
+// number x.
+const SLH_HASH_OID : Tensor<u8, [10]> = [
+  0x06u8, 0x09u8, 0x60u8, 0x86u8, 0x48u8, 0x01u8, 0x65u8, 0x03u8, 0x04u8, 0x02u8
+];
+
+// The last number of the OID of the hash function, and the hash of the message.
+fn pre_hash(ph : &SlhPreHash, message : &Slice<u8>) -> (u8, Vec<u8>) {
+  match ph {
+    SlhPreHash::Sha256 => {
+      return (1u8, sha256(message));
+    }
+    SlhPreHash::Sha384 => {
+      return (2u8, sha384(message));
+    }
+    SlhPreHash::Sha512 => {
+      return (3u8, sha512(message));
+    }
+    SlhPreHash::Sha224 => {
+      return (4u8, sha224(message));
+    }
+    SlhPreHash::Sha512_224 => {
+      return (5u8, sha512_224(message));
+    }
+    SlhPreHash::Sha512_256 => {
+      return (6u8, sha512_256(message));
+    }
+    SlhPreHash::Sha3_224 => {
+      return (7u8, sha3_224(message));
+    }
+    SlhPreHash::Sha3_256 => {
+      return (8u8, sha3_256(message));
+    }
+    SlhPreHash::Sha3_384 => {
+      return (9u8, sha3_384(message));
+    }
+    SlhPreHash::Sha3_512 => {
+      return (10u8, sha3_512(message));
+    }
+    SlhPreHash::Shake128 => {
+      return (11u8, shake128(message, 32));
+    }
+    SlhPreHash::Shake256 => {
+      return (12u8, shake256(message, 64));
+    }
+  }
+}
+
+// The message that HashSLH-DSA signs: the byte 1, the length of the context, the context, the OID
+// of the hash function, and the hash of the message.
+fn with_pre_hash(message : &Slice<u8>, ctx : &Slice<u8>, ph : &SlhPreHash) -> Vec<u8> {
+  let (last, digest) = pre_hash(ph, message);
+  let mut full = Vec<u8>::with_capacity(13 + ctx.len() + digest.len());
+  full.push(1u8);
+  full.push(ctx.len() as u8);
+  append(&mut full, ctx);
+  for i in 0..10 {
+    full.push(SLH_HASH_OID[i]);
+  }
+  full.push(last);
+  append(&mut full, &digest.slice(0, digest.len()));
+  return full;
 }
 
 // The message that pure SLH-DSA signs: the byte 0, the length of the context, the context and the

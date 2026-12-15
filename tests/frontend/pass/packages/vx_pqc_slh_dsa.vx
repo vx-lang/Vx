@@ -1,8 +1,9 @@
 // RUN: env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_pqc --package vx_pqc=packages/vx_pqc %s --run < packages/vx_pqc/tests/acvp/slh_dsa.txt 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning --implicit-check-not=FAIL
 //
 // `vx_pqc::slh_dsa` makes the key pairs and the signatures of NIST's ACVP test vectors for
-// SLH-DSA with SHAKE, and gives their results for the signatures to check. The program reads the
-// vectors from standard input, and prints how many passed.
+// SLH-DSA with SHAKE, and gives their results for the signatures to check. The vectors use the
+// internal functions, pure SLH-DSA, and HashSLH-DSA with each of its 12 hash functions. The program
+// reads the vectors from standard input, and prints how many passed.
 // packages/vx_pqc/tests/acvp/slh_dsa_vectors.py made slh_dsa.txt from NIST's files. It describes
 // the records, and which vectors slh_dsa.txt keeps. packages/vx_pqc/tests/acvp/run_all_slh_dsa.sh
 // runs every vector. `--no-trusted-code vx_pqc` stops the compile if the package has trusted
@@ -12,13 +13,13 @@
 // not be valid after a change to its first byte (in R), to a byte of the FORS signature, to its
 // last byte (in the hypertree signature), or to the message, or when it is one byte shorter.
 //
-// CHECK: SLH-DSA-SHAKE-128s: key pairs 2 passed, 0 failed. Signatures 4 passed, 0 failed. Checks 7 passed, 0 failed.
-// CHECK: SLH-DSA-SHAKE-128f: key pairs 2 passed, 0 failed. Signatures 5 passed, 0 failed. Checks 0 passed, 0 failed.
-// CHECK: SLH-DSA-SHAKE-192s: key pairs 2 passed, 0 failed. Signatures 4 passed, 0 failed. Checks 0 passed, 0 failed.
-// CHECK: SLH-DSA-SHAKE-192f: key pairs 2 passed, 0 failed. Signatures 4 passed, 0 failed. Checks 0 passed, 0 failed.
-// CHECK: SLH-DSA-SHAKE-256s: key pairs 2 passed, 0 failed. Signatures 4 passed, 0 failed. Checks 0 passed, 0 failed.
-// CHECK: SLH-DSA-SHAKE-256f: key pairs 2 passed, 0 failed. Signatures 4 passed, 0 failed. Checks 0 passed, 0 failed.
-// CHECK: Checks of the new signatures: 150 passed, 0 failed.
+// CHECK: SLH-DSA-SHAKE-128s: key pairs 2 passed, 0 failed. Signatures 6 passed, 0 failed. Checks 9 passed, 0 failed.
+// CHECK: SLH-DSA-SHAKE-128f: key pairs 2 passed, 0 failed. Signatures 9 passed, 0 failed. Checks 0 passed, 0 failed.
+// CHECK: SLH-DSA-SHAKE-192s: key pairs 2 passed, 0 failed. Signatures 6 passed, 0 failed. Checks 0 passed, 0 failed.
+// CHECK: SLH-DSA-SHAKE-192f: key pairs 2 passed, 0 failed. Signatures 7 passed, 0 failed. Checks 0 passed, 0 failed.
+// CHECK: SLH-DSA-SHAKE-256s: key pairs 2 passed, 0 failed. Signatures 6 passed, 0 failed. Checks 0 passed, 0 failed.
+// CHECK: SLH-DSA-SHAKE-256f: key pairs 2 passed, 0 failed. Signatures 10 passed, 0 failed. Checks 0 passed, 0 failed.
+// CHECK: Checks of the new signatures: 264 passed, 0 failed.
 // CHECK: every vector passed
 
 import core::convert;
@@ -217,31 +218,81 @@ impl Counts {
   }
 }
 
+// The hash function of HashSLH-DSA whose OID ends in `n`.
+fn pre_hash_of(n : i64) -> SlhPreHash {
+  if n == 1 {
+    return SlhPreHash::Sha256;
+  }
+  if n == 2 {
+    return SlhPreHash::Sha384;
+  }
+  if n == 3 {
+    return SlhPreHash::Sha512;
+  }
+  if n == 4 {
+    return SlhPreHash::Sha224;
+  }
+  if n == 5 {
+    return SlhPreHash::Sha512_224;
+  }
+  if n == 6 {
+    return SlhPreHash::Sha512_256;
+  }
+  if n == 7 {
+    return SlhPreHash::Sha3_224;
+  }
+  if n == 8 {
+    return SlhPreHash::Sha3_256;
+  }
+  if n == 9 {
+    return SlhPreHash::Sha3_384;
+  }
+  if n == 10 {
+    return SlhPreHash::Sha3_512;
+  }
+  if n == 11 {
+    return SlhPreHash::Shake128;
+  }
+  return SlhPreHash::Shake256;
+}
+
+const INTERNAL : i64 = 0;
+const PURE : i64 = 1;
+
+// The interface of a test, and the hash function of HashSLH-DSA.
+struct Interface {
+  kind : i64,
+  hash : i64,
+}
+
 // Whether `sig` is a signature of `message` with the interface of the test.
-fn check(p : &SlhDsa, pure : bool, message : &Vec<u8>, ctx : &Vec<u8>, sig : &Vec<u8>, pk : &Vec<u8>) -> bool {
-  if pure {
+fn check(p : &SlhDsa, how : &Interface, message : &Vec<u8>, ctx : &Vec<u8>, sig : &Vec<u8>, pk : &Vec<u8>) -> bool {
+  if how.kind == INTERNAL {
+    return p.verify_internal(&all(message), &all(sig), &all(pk));
+  }
+  if how.kind == PURE {
     return p.verify(&all(message), &all(sig), &all(ctx), &all(pk));
   }
-  return p.verify_internal(&all(message), &all(sig), &all(pk));
+  return p.hash_verify(&all(message), &all(sig), &all(ctx), &pre_hash_of(how.hash), &all(pk));
 }
 
 // Checks a signature that the program made: it is valid, and a change to it or to the message
 // makes it not valid.
-fn check_own(counts : &mut Counts, set : i64, test : i64, pure : bool, message : &Vec<u8>, ctx : &Vec<u8>, sig : &Vec<u8>, pk : &Vec<u8>) -> void {
+fn check_own(counts : &mut Counts, set : i64, test : i64, how : &Interface, message : &Vec<u8>, ctx : &Vec<u8>, sig : &Vec<u8>, pk : &Vec<u8>) -> void {
   let p = params(set);
-  counts.add_own(set, test, "is valid", check(&p, pure, message, ctx, sig, pk));
-  counts.add_own(set, test, "with a change to R is not valid", !check(&p, pure, message, ctx, &changed(sig, 0), pk));
+  counts.add_own(set, test, "is valid", check(&p, how, message, ctx, sig, pk));
+  counts.add_own(set, test, "with a change to R is not valid", !check(&p, how, message, ctx, &changed(sig, 0), pk));
   // The FORS signature starts after R, which has n bytes, and n is half of the public key.
   let fors_byte = pk.len() / 2 + 1;
-  counts.add_own(set, test, "with a change to FORS is not valid", !check(&p, pure, message, ctx, &changed(sig, fors_byte), pk));
-  counts.add_own(set, test, "with a change to its last byte is not valid", !check(&p, pure, message, ctx, &changed(sig, sig.len() - 1), pk));
+  counts.add_own(set, test, "with a change to FORS is not valid", !check(&p, how, message, ctx, &changed(sig, fors_byte), pk));
+  counts.add_own(set, test, "with a change to its last byte is not valid", !check(&p, how, message, ctx, &changed(sig, sig.len() - 1), pk));
   let mut other = changed(message, 0);
   if message.len() == 0 {
     other.push(0u8);
   }
-  counts.add_own(set, test, "of another message is not valid", !check(&p, pure, &other, ctx, sig, pk));
+  counts.add_own(set, test, "of another message is not valid", !check(&p, how, &other, ctx, sig, pk));
   let shorter = part(sig, 0, sig.len() - 1);
-  counts.add_own(set, test, "one byte shorter is not valid", !check(&p, pure, message, ctx, &shorter, pk));
+  counts.add_own(set, test, "one byte shorter is not valid", !check(&p, how, message, ctx, &shorter, pk));
 }
 
 fn main(root : Root) -> i32 {
@@ -271,7 +322,9 @@ fn main(root : Root) -> i32 {
       // S: a signature, and the hash of the one that NIST gives.
       let set = r.number();
       let test = r.number();
-      let pure = r.number() == 1;
+      let how = Interface {
+        kind : r.number(), hash : r.number()
+      };
       let message = r.bytes();
       let ctx = r.bytes();
       let mut addrnd = r.bytes();
@@ -285,26 +338,30 @@ fn main(root : Root) -> i32 {
         addrnd = part(&sk, 2 * n, 3 * n);
       }
       let mut sig = Vec<u8>::new();
-      if pure {
+      if how.kind == INTERNAL {
+        sig = p.sign_internal(&all(&message), &all(&sk), &all(&addrnd));
+      } else if how.kind == PURE {
         sig = p.sign(&all(&message), &all(&ctx), &all(&sk), &all(&addrnd));
       } else {
-        sig = p.sign_internal(&all(&message), &all(&sk), &all(&addrnd));
+        sig = p.hash_sign(&all(&message), &all(&ctx), &pre_hash_of(how.hash), &all(&sk), &all(&addrnd));
       }
       let got = shake256(&all(&sig), 32);
       counts.add(set, SIGNATURE, test, sig.len() == p.signature_bytes() && same(&got, &want));
       let pk = part(&sk, 2 * n, 4 * n);
-      check_own(&mut counts, set, test, pure, &message, &ctx, &sig, &pk);
+      check_own(&mut counts, set, test, &how, &message, &ctx, &sig, &pk);
     } else if kind == 86u8 {
       // V: a signature to check, and whether it is valid.
       let set = r.number();
       let test = r.number();
-      let pure = r.number() == 1;
+      let how = Interface {
+        kind : r.number(), hash : r.number()
+      };
       let message = r.bytes();
       let ctx = r.bytes();
       let pk = r.bytes();
       let sig = r.bytes();
       let valid = r.number() == 1;
-      counts.add(set, CHECK, test, check(&params(set), pure, &message, &ctx, &sig, &pk) == valid);
+      counts.add(set, CHECK, test, check(&params(set), &how, &message, &ctx, &sig, &pk) == valid);
     } else if kind != 35u8 && kind != 0u8 {
       println!("FAIL: a record of an unknown kind, {}", kind);
     }

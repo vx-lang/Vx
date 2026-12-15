@@ -1,0 +1,23 @@
+// RUN: not vxc -O2 --package vx_pqc=packages/vx_pqc %s --run 2>&1 | FileCheck %s
+//
+// HashSLH-DSA of `vx_pqc::slh_dsa` signs a context string of at most 255 bytes, because one byte
+// gives its length. Here the context has 256 bytes, so the program stops.
+//
+// CHECK: SLH-DSA: a context string has at most 255 bytes
+
+import core::slice;
+import std::vec;
+import vx_pqc::slh_dsa;
+
+fn main() -> i32 {
+  let p = SlhDsa::shake_128f();
+  let mut bytes = Vec<u8>::with_capacity(256);
+  for i in 0..256 {
+    bytes.push(i as u8);
+  }
+  let sk = bytes.slice(0, p.secret_key_bytes());
+  let addrnd = bytes.slice(0, 16);
+  let sig = p.hash_sign(&bytes.slice(0, 3), &bytes.slice(0, 256), &SlhPreHash::Sha256, &sk, &addrnd);
+  println!("{}", sig.len());
+  return 0;
+}
