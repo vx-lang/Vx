@@ -282,6 +282,7 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "frontend/pass/packages/vx_pqc_field.vx",          // needs --package
         "frontend/pass/packages/vx_pqc_pack.vx",           // needs --package
         "frontend/pass/packages/vx_pqc_poly.vx",           // needs --package
+        "frontend/pass/packages/vx_pqc_sha2.vx",           // needs --package
         "frontend/pass/packages/vx_pqc_sha3.vx",           // needs --package
         "frontend/pass/packages/vx_pqc_shake_x4.vx",       // needs --package
         "frontend/pass/packages/vx_pqc_slh_dsa.vx",        // needs --package
