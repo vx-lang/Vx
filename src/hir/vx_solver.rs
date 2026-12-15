@@ -447,6 +447,17 @@ impl Session {
         Ok(answer)
     }
 
+    /// `check` with no cache, so that each call searches. A benchmark of the prover times it.
+    #[cfg(test)]
+    pub(crate) fn check_uncached(
+        &mut self,
+        earlier: &str,
+        commands: &str,
+    ) -> Result<Answer, String> {
+        self.steps = 0;
+        Ok(self.check_now(earlier, commands)?.to_answer())
+    }
+
     /// The steps that the solver took for the last `check`, as its step limit counts them: 0 when
     /// the answer came from the cache.
     pub fn steps(&self) -> u64 {

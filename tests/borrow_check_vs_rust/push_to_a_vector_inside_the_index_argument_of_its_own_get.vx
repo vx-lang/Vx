@@ -1,0 +1,23 @@
+// The call `v.get(..)` borrows `v` as `&`, and its index argument pushes to `v`.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/two-phase-cannot-nest-mut-self-calls.rs.
+//
+// RUST: E0502
+// VX: accepts
+// DIFFERS: bug #5173: Vx lets an argument change the receiver of the same call. With a vector
+//   element as the receiver, the program can read freed memory: see
+//   call_a_method_on_a_vector_element_while_the_argument_pushes_to_the_vector.
+import std::vec;
+
+fn main() -> i32 {
+  let mut v = Vec<i64>::new();
+  v.push(0i64);
+  v.push(1i64);
+  let n = v.get(if true {
+    v.push(2i64);
+    0
+  } else {
+    0
+  });
+  println!("{}", n);
+  return 0;
+}

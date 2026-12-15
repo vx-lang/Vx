@@ -188,7 +188,6 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "optimizations/pass/element_atomics_in_across_loops.vx",              // needs --machine
         "optimizations/pass/float_atomics_in_across_loops.vx",                // needs --machine
         "optimizations/pass/scoped_fences_in_across_loops.vx",                // needs --machine
-        "optimizations/pass/a_gpu_kernel_expands_vector_lookups.vx",          // needs --machine
         "optimizations/pass/reads_only_calls_in_across_loops.vx",             // needs --machine
         "optimizations/pass/lane_own_tensors_borrowed_as_mut_in_across_loops.vx", // needs --machine
         "optimizations/pass/code_after_the_blocks_runs_in_the_last_pass.vx",  // needs --machine
@@ -284,6 +283,7 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "frontend/pass/packages/vx_pqc_pack.vx",           // needs --package
         "frontend/pass/packages/vx_pqc_poly.vx",           // needs --package
         "frontend/pass/packages/vx_pqc_sha3.vx",           // needs --package
+        "frontend/pass/packages/vx_pqc_shake_x4.vx",       // needs --package
         // needs --package traits=..
         "frontend/pass/packages/a_package_that_gets_a_default_method_with_unsafe_has_no_trusted_code.vx",
         "frontend/pass/jobs_keeps_an_imported_library_flaw_quiet.vx", // needs --std-path

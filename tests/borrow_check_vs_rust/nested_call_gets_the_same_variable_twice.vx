@@ -1,0 +1,21 @@
+// `first` returns its first argument. The inner call returns `&x1`, and the outer call also
+// gets `&x1` as its second argument, which it does not return. The program then assigns `x1`
+// while it uses the result. The fuzzer found it (seed 3, program 129).
+//
+// RUST: E0506
+// VX: accepts
+// DIFFERS: bug #5188: Vx ends the borrow of `x1` after the call, because the second argument
+//   does not reach the result. It drops the borrow that comes back through the inner call
+//   too.
+fn first(a : &i64, b : &i64) -> &i64 {
+  return a;
+}
+
+fn main() -> i32 {
+  let mut x1 = 9i64;
+  let mut x2 = 7i64;
+  let mut r3 = first(first(&x1, &x2), &x1);
+  x1 = x2;
+  println!("{}", *r3);
+  return 0;
+}

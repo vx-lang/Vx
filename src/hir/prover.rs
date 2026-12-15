@@ -522,6 +522,18 @@ impl SmtProver {
                     BinaryOp::Mul => "*",
                     _ => return Err(format!("the `{:?}` operator", b.op)),
                 };
+                // An operation on two constants is a constant when the type holds the result, so
+                // that the element `a[3 + 1]` has the name of `a[4]`.
+                if let (Some(a), Some(c), Some(t)) = (smt_integer(&lhs), smt_integer(&rhs), &ty) {
+                    let exact = match b.op {
+                        BinaryOp::Add => a.checked_add(c),
+                        BinaryOp::Sub => a.checked_sub(c),
+                        _ => a.checked_mul(c),
+                    };
+                    if let Some(exact) = exact.filter(|e| type_holds(t, *e)) {
+                        return Ok(smt_number(exact));
+                    }
+                }
                 if b.op == BinaryOp::Mul
                     && smt_constant_magnitude(&lhs).is_none()
                     && smt_constant_magnitude(&rhs).is_none()
@@ -671,6 +683,10 @@ impl SmtProver {
                 expect(want, Sort::Int)?;
                 let value =
                     self.lower_expr(&c.expr, type_of, Some(from.clone()), Some(Sort::Int))?;
+                // A constant that `to` holds keeps its value: `3i64 as usize` is 3.
+                if smt_integer(&value).is_some_and(|v| type_holds(&to, v)) {
+                    return Ok(value);
+                }
                 if keeps_every_value(&from, &to) {
                     Ok(value)
                 } else if to == ElementType::USize {
@@ -683,6 +699,13 @@ impl SmtProver {
                     wrap(value, Some(to))
                 }
             }
+            Expr::MethodCall(m) if matches!(m.method_name.as_ref(), "all" | "any") => Err(format!(
+                "`.{}(..)`, which the prover reads only as `range(a, b).{}(..)` with constant \
+                 `a` and `b`, and at most {} numbers in all",
+                m.method_name,
+                m.method_name,
+                crate::hir::check::range_quantifiers::MAX_RANGE_FACTS
+            )),
             _ => Err(format!("a `{}` expression", kind_name(expr))),
         }
     }
@@ -977,6 +1000,37 @@ fn solver_result(result: &str, successful_exit: bool) -> Result<bool, String> {
              {Z3_STEP_LIMIT} steps"
         )),
         _ => Err(format!("Unexpected z3 output: {result}")),
+    }
+}
+
+/// The value of `smt` when it is an integer constant, `5` or `(- 5)`.
+fn smt_integer(smt: &str) -> Option<i128> {
+    match smt.strip_prefix("(- ").and_then(|s| s.strip_suffix(')')) {
+        Some(digits) if is_decimal_digits(digits) => digits.parse::<i128>().ok()?.checked_neg(),
+        _ if is_decimal_digits(smt) => smt.parse().ok(),
+        _ => None,
+    }
+}
+
+/// `value` as an SMT term.
+fn smt_number(value: i128) -> String {
+    match value < 0 {
+        true => format!("(- {})", value.unsigned_abs()),
+        false => value.to_string(),
+    }
+}
+
+/// Whether the integer type `ty` holds `value`. A `usize` holds 0 to `i64::MAX`.
+fn type_holds(ty: &ElementType, value: i128) -> bool {
+    let Some(bits) = ty.int_bits().filter(|_| *ty != ElementType::Bool) else {
+        return false;
+    };
+    match ty {
+        ElementType::USize => (0..=i128::from(i64::MAX)).contains(&value),
+        t if t.is_signed_int() => {
+            bits >= 128 || (-(1i128 << (bits - 1))..1i128 << (bits - 1)).contains(&value)
+        }
+        _ => value >= 0 && (bits >= 127 || value < 1i128 << bits),
     }
 }
 
@@ -1544,6 +1598,72 @@ pub fn unreachable_fact() -> Expr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Times each query in the folder `VX_BENCH_QUERIES` as `prove` asks it: z3 in a new process,
+    /// and the solver written in Vx in a new session, with the check of vxc and with no cache.
+    /// Prints one `csv,` line for each query and solver: the file, the logic, the solver, the
+    /// microseconds and the answer. `VX_BENCH_ORDER` gives the order of the two solvers.
+    #[test]
+    #[ignore = "timing of z3 and the solver written in Vx; benchmarks/smt_solver/prover_queries.py runs it"]
+    fn bench_queries_against_z3() {
+        use crate::hir::vx_solver::{Answer, Session};
+        let folder = std::env::var("VX_BENCH_QUERIES").expect("set VX_BENCH_QUERIES to a folder");
+        let order = std::env::var("VX_BENCH_ORDER").unwrap_or("z3,vx".into());
+        let mut files: Vec<_> = std::fs::read_dir(&folder)
+            .expect("cannot read the folder of VX_BENCH_QUERIES")
+            .map(|e| {
+                e.expect("cannot read the folder of VX_BENCH_QUERIES")
+                    .path()
+            })
+            .filter(|p| p.extension().is_some_and(|x| x == "smt2"))
+            .collect();
+        files.sort();
+        assert!(!files.is_empty(), "{folder} has no .smt2 file");
+        for path in &files {
+            let text = std::fs::read_to_string(path).expect("cannot read a query");
+            // A query of `VX_SOLVER_QUERIES` has its options and its logic, then its body.
+            let (_, rest) = text
+                .split_once("(set-logic ")
+                .expect("a query has a set-logic");
+            let (logic, rest) = rest.split_once(")\n").expect("a query has a set-logic");
+            let body = rest
+                .split("(check-sat)")
+                .next()
+                .expect("a query has a body");
+            let name = path
+                .file_stem()
+                .expect("a file has a name")
+                .to_string_lossy();
+            for which in order.split(',') {
+                let start = std::time::Instant::now();
+                let answer = if which == "z3" {
+                    let script = format!(
+                        "(set-option :rlimit {Z3_STEP_LIMIT})\n(set-logic {logic})\n{body}(check-sat)\n"
+                    );
+                    match prove_with_z3(&script).expect("z3 did not answer").1 {
+                        Ok(true) => "sat",
+                        Ok(false) => "unsat",
+                        Err(_) => "unknown",
+                    }
+                } else {
+                    let mut session = Session::open().expect("build the library first");
+                    let preamble = vx_preamble(logic);
+                    assert!(
+                        session.run(&preamble).is_empty(),
+                        "{name}: the preamble failed"
+                    );
+                    match session.check_uncached(&preamble, body) {
+                        Ok(Answer::Sat(_)) => "sat",
+                        Ok(Answer::Unsat) => "unsat",
+                        Ok(Answer::Unknown) => "unknown",
+                        Err(_) => "rejected",
+                    }
+                };
+                let us = start.elapsed().as_secs_f64() * 1e6;
+                println!("csv,{name},{logic},{which},{us:.1},{answer}");
+            }
+        }
+    }
 
     #[test]
     fn literal_defaults_do_not_type_unknown_variables() {

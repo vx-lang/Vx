@@ -95,6 +95,7 @@ impl<'a> TypeChecker<'a> {
         }
         match expr {
             Expr::Identifier(id) => self.borrow.views.get(id.name.as_ref()).cloned(),
+            Expr::MemberAccess(m) if self.closure_moves_field(m) => None,
             Expr::IndexAccess(_) | Expr::MemberAccess(_) => {
                 let (root, path) = Self::extract_base_and_path(expr)?;
                 Some(self.view_into(root, path))
@@ -148,6 +149,21 @@ impl<'a> TypeChecker<'a> {
             _ => None,
         };
         Some((row(&self.check_expr_type_probe(base))?, row(view)?))
+    }
+
+    /// `_env.t` in the call of a closure, where the closure holds the tensor `t` itself and not a
+    /// reference to it: its body moves `t`. The call takes `t`, so the variable that the call
+    /// reads it into owns it.
+    pub(crate) fn closure_moves_field(&self, m: &crate::syntax::MemberAccessExpr) -> bool {
+        let Some(Type::Struct(name, _)) = &m.struct_ty else {
+            return false;
+        };
+        matches!(&*m.base, Expr::Identifier(id) if id.name.as_ref() == "_env")
+            && name.as_ref().starts_with("Closure_")
+            && matches!(
+                self.struct_field_type(name, &[], &m.member),
+                Some(Type::Tensor(..))
+            )
     }
 
     /// The views a block's value can be: its last expression, looked into when it is itself

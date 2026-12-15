@@ -1,0 +1,274 @@
+// RUN: env VX_NO_AST_FALLBACK=1 vxc -O2 --package vx_pqc=packages/vx_pqc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc -O2 --legacy-codegen --package vx_pqc=packages/vx_pqc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// `vx_pqc::shake_x4` hashes four messages at once. Each of its four outputs must be the output
+// of the single SHAKE of `vx_pqc::sha3` for that message. The test of sha3.vx checks the single
+// SHAKE against NIST's vectors. The four messages of each test differ.
+//
+// - Lengths: each message length from 0 bytes to 2 blocks and 9 bytes. Each output is 1 block
+//   and 37 bytes, so it needs a second block and ends with bytes that fill no whole lane.
+// - Parts: a message of 3 blocks and 5 bytes, given to `absorb` in two parts. The first part
+//   ends at each of several points in and between the blocks.
+// - Pieces: 2 blocks and 5 bytes of output, read with `squeeze` in pieces of 1, 7, 8, 13 and
+//   more bytes. The pieces start at points that are not lane boundaries. The single sponge of
+//   sha3.vx is read in the same pieces too, as its test reads each output with one call.
+//
+// The SHAKE of the empty message comes from FIPS 202's examples.
+//
+// CHECK: SHAKE128 of the empty message: 7f9c2ba4e88f827d616045507605853ed73b8093f6efbc88eb1a6eacfa66ef26 in all 4 states
+// CHECK-NEXT: SHAKE128 lengths: 346 tested, 0 differ
+// CHECK-NEXT: SHAKE128 parts: 14 tested, 0 differ
+// CHECK-NEXT: SHAKE128 pieces: 5 tested, 0 differ
+// CHECK-NEXT: SHAKE256 of the empty message: 46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762f in all 4 states
+// CHECK-NEXT: SHAKE256 lengths: 282 tested, 0 differ
+// CHECK-NEXT: SHAKE256 parts: 14 tested, 0 differ
+// CHECK-NEXT: SHAKE256 pieces: 5 tested, 0 differ
+
+import core::convert;
+import core::slice;
+import std::vec;
+import vx_pqc::sha3;
+import vx_pqc::shake_x4;
+
+// A message of `len` bytes. `which` makes the four messages of a test differ.
+fn message(which : i32, len : i32) -> Vec<u8> {
+  let mut m = Vec<u8>::with_capacity(len);
+  for i in 0..len {
+    m.push(((i * 13 + which * 101 + len * 7) % 256) as u8);
+  }
+  return m;
+}
+
+fn same(a : &Vec<u8>, b : &Vec<u8>) -> bool {
+  if a.len() != b.len() {
+    return false;
+  }
+  for i in 0..a.len() {
+    if a[i] != b[i] {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn print_hex(v : &Vec<u8>) -> void {
+  for i in 0..v.len() {
+    let b = i32::from(v[i]);
+    print_hex_digit(b / 16);
+    print_hex_digit(b % 16);
+  }
+}
+
+fn print_hex_digit(d : i32) -> void {
+  if d < 10 {
+    print!("{}", d);
+  } else if d == 10 {
+    print!("a");
+  } else if d == 11 {
+    print!("b");
+  } else if d == 12 {
+    print!("c");
+  } else if d == 13 {
+    print!("d");
+  } else if d == 14 {
+    print!("e");
+  } else {
+    print!("f");
+  }
+}
+
+fn print_name(rate : i32) -> void {
+  if rate == 168 {
+    print!("SHAKE128");
+  } else {
+    print!("SHAKE256");
+  }
+}
+
+// The single SHAKE: SHAKE128 when `rate` is 168, and SHAKE256 when it is 136.
+fn single(rate : i32, m : &Vec<u8>, n : i32) -> Vec<u8> {
+  if rate == 168 {
+    return shake128(&m.slice(0, m.len()), n);
+  }
+  return shake256(&m.slice(0, m.len()), n);
+}
+
+fn sponge(rate : i32) -> Keccak {
+  if rate == 168 {
+    return Keccak::shake128();
+  }
+  return Keccak::shake256();
+}
+
+fn sponges(rate : i32) -> KeccakX4 {
+  if rate == 168 {
+    return KeccakX4::shake128();
+  }
+  return KeccakX4::shake256();
+}
+
+// How many of the four outputs differ from the single SHAKE of their message.
+fn count_differ(
+  rate : i32,
+  m : &Vec<Vec<u8>>,
+  outs : (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>),
+  n : i32
+) -> i32 {
+  let (o0, o1, o2, o3) = outs;
+  let mut differ = 0;
+  if !same(&o0, &single(rate, &m[0], n)) {
+    differ = differ + 1;
+  }
+  if !same(&o1, &single(rate, &m[1], n)) {
+    differ = differ + 1;
+  }
+  if !same(&o2, &single(rate, &m[2], n)) {
+    differ = differ + 1;
+  }
+  if !same(&o3, &single(rate, &m[3], n)) {
+    differ = differ + 1;
+  }
+  return differ;
+}
+
+// The next `n` bytes of output of each of the four sponges of `k`.
+fn squeeze4(k : &mut KeccakX4, n : i32) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+  let mut o0 = Vec<u8>::with_capacity(n);
+  let mut o1 = Vec<u8>::with_capacity(n);
+  let mut o2 = Vec<u8>::with_capacity(n);
+  let mut o3 = Vec<u8>::with_capacity(n);
+  k.squeeze(&mut o0, &mut o1, &mut o2, &mut o3, n);
+  return (o0, o1, o2, o3);
+}
+
+fn four_messages(len : i32) -> Vec<Vec<u8>> {
+  let mut m = Vec<Vec<u8>>::with_capacity(4);
+  for which in 0..4 {
+    m.push(message(which, len));
+  }
+  return m;
+}
+
+fn empty_message(rate : i32) -> void {
+  let m = four_messages(0);
+  let mut k = sponges(rate);
+  let mut o0 = Vec<u8>::with_capacity(32);
+  let mut o1 = Vec<u8>::with_capacity(32);
+  let mut o2 = Vec<u8>::with_capacity(32);
+  let mut o3 = Vec<u8>::with_capacity(32);
+  k.absorb(&m[0].slice(0, 0), &m[1].slice(0, 0), &m[2].slice(0, 0), &m[3].slice(0, 0));
+  k.squeeze(&mut o0, &mut o1, &mut o2, &mut o3, 32);
+  print_name(rate);
+  print!(" of the empty message: ");
+  print_hex(&o0);
+  if same(&o0, &o1) && same(&o0, &o2) && same(&o0, &o3) {
+    println!(" in all 4 states");
+  } else {
+    println!(" in state 0 only");
+  }
+}
+
+fn lengths(rate : i32) -> void {
+  let n = rate + 37;
+  let mut tested = 0;
+  let mut differ = 0;
+  for len in 0..(2 * rate + 10) {
+    let m = four_messages(len);
+    let mut k = sponges(rate);
+    k.absorb(
+      &m[0].slice(0, len), &m[1].slice(0, len), &m[2].slice(0, len), &m[3].slice(0, len)
+    );
+    let mut o0 = Vec<u8>::with_capacity(n);
+    let mut o1 = Vec<u8>::with_capacity(n);
+    let mut o2 = Vec<u8>::with_capacity(n);
+    let mut o3 = Vec<u8>::with_capacity(n);
+    k.squeeze(&mut o0, &mut o1, &mut o2, &mut o3, n);
+    differ = differ + count_differ(rate, &m, (o0, o1, o2, o3), n);
+    tested = tested + 1;
+  }
+  print_name(rate);
+  println!(" lengths: {} tested, {} differ", tested, differ);
+}
+
+fn parts(rate : i32) -> void {
+  let len = 3 * rate + 5;
+  let m = four_messages(len);
+  let mut cuts = Vec<i32>::with_capacity(14);
+  cuts.push(0);
+  cuts.push(1);
+  cuts.push(5);
+  cuts.push(8);
+  cuts.push(9);
+  cuts.push(rate - 3);
+  cuts.push(rate - 1);
+  cuts.push(rate);
+  cuts.push(rate + 1);
+  cuts.push(rate + 8);
+  cuts.push(2 * rate - 4);
+  cuts.push(2 * rate + 3);
+  cuts.push(3 * rate);
+  cuts.push(len);
+  let mut differ = 0;
+  for c in 0..cuts.len() {
+    let cut = cuts[c];
+    let mut k = sponges(rate);
+    k.absorb(
+      &m[0].slice(0, cut), &m[1].slice(0, cut), &m[2].slice(0, cut), &m[3].slice(0, cut)
+    );
+    k.absorb(
+      &m[0].slice(cut, len),
+      &m[1].slice(cut, len),
+      &m[2].slice(cut, len),
+      &m[3].slice(cut, len)
+    );
+    differ = differ + count_differ(rate, &m, squeeze4(&mut k, 64), 64);
+  }
+  print_name(rate);
+  println!(" parts: {} tested, {} differ", cuts.len(), differ);
+}
+
+fn pieces(rate : i32) -> void {
+  let len = rate + 3;
+  let m = four_messages(len);
+  let mut k = sponges(rate);
+  k.absorb(&m[0].slice(0, len), &m[1].slice(0, len), &m[2].slice(0, len), &m[3].slice(0, len));
+  let n = 2 * rate + 5;
+  let mut o0 = Vec<u8>::with_capacity(n);
+  let mut o1 = Vec<u8>::with_capacity(n);
+  let mut o2 = Vec<u8>::with_capacity(n);
+  let mut o3 = Vec<u8>::with_capacity(n);
+  let mut sizes = Vec<i32>::with_capacity(8);
+  sizes.push(1);
+  sizes.push(7);
+  sizes.push(8);
+  sizes.push(13);
+  sizes.push(rate - 40);
+  sizes.push(3);
+  sizes.push(rate + 1);
+  sizes.push(n - (2 * rate - 7));
+  let mut one = sponge(rate);
+  one.absorb(&m[0].slice(0, len));
+  let mut o = Vec<u8>::with_capacity(n);
+  for s in 0..sizes.len() {
+    k.squeeze(&mut o0, &mut o1, &mut o2, &mut o3, sizes[s]);
+    one.squeeze(&mut o, sizes[s]);
+  }
+  let mut differ = count_differ(rate, &m, (o0, o1, o2, o3), n);
+  if !same(&o, &single(rate, &m[0], n)) {
+    differ = differ + 1;
+  }
+  print_name(rate);
+  println!(" pieces: 5 tested, {} differ", differ);
+}
+
+fn main() -> i32 {
+  empty_message(168);
+  lengths(168);
+  parts(168);
+  pieces(168);
+  empty_message(136);
+  lengths(136);
+  parts(136);
+  pieces(136);
+  return 0;
+}

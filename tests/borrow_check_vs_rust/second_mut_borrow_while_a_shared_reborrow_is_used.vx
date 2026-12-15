@@ -1,0 +1,26 @@
+// `m3` is a `&mut` borrow of `x1`, and `r5` is a shared reborrow `&*m3`. The program takes a
+// second `&mut x1` while `r5` is in use. The fuzzer found it (seed 2, program 259).
+//
+// RUST: E0499
+// VX: E4003
+// DIFFERS: see #5190: both refuse the second `&mut` borrow. Rust calls the first borrow a `&mut` borrow
+//   (E0499). Vx calls it a shared borrow (E4003), because only the shared reborrow uses
+//   it.
+struct M {
+  m : &mut i64,
+}
+
+fn id_mut(a : &mut i64) -> &mut i64 {
+  return a;
+}
+
+fn main() -> i32 {
+  let mut x1 = 9i64;
+  let mut m3 = id_mut(&mut x1);
+  let mut r5 = &*m3;
+  let mut t6 = M {
+    m : id_mut(&mut x1)
+  };
+  println!("{}", *r5);
+  return 0;
+}

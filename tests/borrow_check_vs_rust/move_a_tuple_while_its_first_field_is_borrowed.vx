@@ -1,0 +1,14 @@
+// The program moves a tuple while a `&` borrow of its first field is still in use.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/borrow-tuple-fields.rs.
+//
+// RUST: E0505
+// VX: E4007
+import std::vec;
+
+fn main() -> i32 {
+  let x = (Vec<i64>::new(), 2i64);
+  let r = &x.0;
+  let y = x;
+  println!("{} {}", r.len(), y.1);
+  return 0;
+}
