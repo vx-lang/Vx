@@ -1,0 +1,30 @@
+//===- compound_assignment_on_a_whole_tensor_drops_the_old_tensor.vx --*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `m += x` on a whole tensor gives `m` a new tensor, so the old tensor is dropped, as for
+// `m = m + x`. In a loop, nothing else freed the old tensor, so it leaked.
+//
+// RUN: env VX_PRINT_DROPS=1 vxc %s --action emit-mlir -o /dev/null 2>&1 | FileCheck %s --check-prefix=DROPS
+// RUN: env VX_PRINT_DROPS=1 vxc %s --legacy-codegen --action emit-mlir -o /dev/null 2>&1 | FileCheck %s --check-prefix=DROPS
+// RUN: vxc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// DROPS: drop in main: the old value of m, before the assignment on line [[@LINE+8]]
+// DROPS: drop in main: the old value of s, before the assignment on line [[@LINE+10]]
+// CHECK: {{^}}5 8{{$}}
+
+fn main() -> i32 {
+  let mut m = Tensor<f32, [?]>::fill([6], 2.0);
+  let mut s = Tensor<i64, [4]>::fill(2);
+  for _ in 0..3 {
+    m += 1.0;
+  }
+  for _ in 0..2 {
+    s *= 2;
+  }
+  println!("{} {}", m[5], s[0]);
+  return 0;
+}

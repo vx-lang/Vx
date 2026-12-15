@@ -2741,6 +2741,8 @@ impl<'a> TypeChecker<'a> {
                     self.unconsume_field(&root, &path);
                 }
             }
+        } else if let Expr::Identifier(id) = lhs {
+            owner_before = self.drops_owner_state(id.name.as_ref());
         }
 
         let joined = self.tasks_joined_in(rhs);
@@ -3013,6 +3015,12 @@ impl<'a> TypeChecker<'a> {
                     lhs.span().line,
                     &moved_fields_before,
                 );
+            }
+        } else if let Expr::Identifier(id) = lhs {
+            // `t += x` on a whole tensor gives `t` a new tensor, so the old one is dropped as
+            // for `t = t + x`.
+            if matches!(&lhs_ty, Type::Tensor(_, dims, _) if !dims.is_empty()) {
+                self.drops_note_assign(id.name.as_ref(), owner_before, id.span.line, false);
             }
         }
         if let Some(target) = assignment_target {
