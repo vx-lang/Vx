@@ -113,37 +113,6 @@ fn top_level_path_sep(name: &str) -> Option<usize> {
     None
 }
 
-#[cfg(test)]
-mod path_separator_tests {
-    use super::top_level_path_sep;
-
-    #[test]
-    fn return_arrows_do_not_close_generic_arguments() {
-        for receiver in [
-            "Vec<|| -> void>",
-            "Vec<|| -> Vec<i32>>",
-            "Vec<|| -> || -> void>",
-            "Vec<Vec<|| -> void>>",
-            "Vec<|| -> core::option::Option<i32>>",
-        ] {
-            assert_eq!(top_level_path_sep(receiver), None, "{receiver}");
-            let call = format!("{receiver}::new");
-            assert_eq!(top_level_path_sep(&call), Some(receiver.len()), "{call}");
-        }
-    }
-
-    #[test]
-    fn finds_only_the_first_separator_outside_generic_arguments() {
-        assert_eq!(top_level_path_sep("Vec<i32>::new"), Some(8));
-        assert_eq!(top_level_path_sep("Vec<core::option::Option<i32>>"), None);
-        assert_eq!(
-            top_level_path_sep("std::vec::Vec<|| -> void>::new"),
-            Some(3)
-        );
-        assert_eq!(top_level_path_sep("new"), None);
-    }
-}
-
 /// A call `splat(x)` that has no vector type yet, so it takes one from where its value goes.
 fn is_bare_splat(e: &Expr) -> bool {
     matches!(e, Expr::FunctionCall(fc) if fc.name.as_ref() == "splat" && fc.type_args.is_none())
@@ -5992,4 +5961,35 @@ fn instance_generics(
             bounds: Vec::new(),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod path_separator_tests {
+    use super::top_level_path_sep;
+
+    #[test]
+    fn return_arrows_do_not_close_generic_arguments() {
+        for receiver in [
+            "Vec<|| -> void>",
+            "Vec<|| -> Vec<i32>>",
+            "Vec<|| -> || -> void>",
+            "Vec<Vec<|| -> void>>",
+            "Vec<|| -> core::option::Option<i32>>",
+        ] {
+            assert_eq!(top_level_path_sep(receiver), None, "{receiver}");
+            let call = format!("{receiver}::new");
+            assert_eq!(top_level_path_sep(&call), Some(receiver.len()), "{call}");
+        }
+    }
+
+    #[test]
+    fn finds_only_the_first_separator_outside_generic_arguments() {
+        assert_eq!(top_level_path_sep("Vec<i32>::new"), Some(8));
+        assert_eq!(top_level_path_sep("Vec<core::option::Option<i32>>"), None);
+        assert_eq!(
+            top_level_path_sep("std::vec::Vec<|| -> void>::new"),
+            Some(3)
+        );
+        assert_eq!(top_level_path_sep("new"), None);
+    }
 }
