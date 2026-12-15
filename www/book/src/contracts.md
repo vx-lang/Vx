@@ -318,9 +318,48 @@ fn main() -> i32 {
 }
 ```
 
-In each pass, the loop reads `a[j]`, and the prover writes the `requires` out for `j`. A write to an
-element of a tensor ends each fact about the tensor. So a loop that writes the elements cannot keep
-such a fact as its invariant yet ([Vx#5229](https://github.com/vx-lang/Vx/issues/5229)).
+In each pass, the loop reads `a[j]`, and the prover writes the `requires` out for `j`.
+
+A write `a[i] = v` changes only the element `a[i]`. After the write, a fact about `a[t]` still holds
+when `t != i`, and the prover knows that `a[i] == v`. So a loop that writes the elements can keep a
+fact about each element that it wrote:
+
+<!-- vx-doctest: run -->
+
+```rust
+import core::iter;
+
+fn zero(a : &mut Tensor<i64, [8]>, n : usize) -> i64
+    requires n <= 8
+    ensures range(0, n as i64).all(| i : i64 | a[i as usize] == 0)
+{
+    for k in 0..n
+        invariant range(0, k as i64).all(| i : i64 | a[i as usize] == 0)
+    {
+        a[k] = 0;
+    }
+    return 0;
+}
+
+fn main() -> i32 {
+    let mut a = Tensor<i64, [8]>::new();
+    for i in 0..8 {
+        a[i] = 5;
+    }
+    zero(&mut a, 3);
+    println!("{} {}", a[2], a[3]);
+    return 0;
+}
+```
+
+It prints:
+
+```text
+0 5
+```
+
+The prover does this for a tensor with one dimension. When the value of the write reads the same
+tensor, as in `a[i] = a[i] + 1`, the prover does not know the new value of `a[i]`.
 
 **Calls.** At a call, each `requires` of the called function must follow from what is known there,
 with the call's arguments in place of its parameters. If it does not, the call is an error
