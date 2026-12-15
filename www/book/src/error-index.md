@@ -21,7 +21,7 @@ the test suite has one, a program that triggers it.
 - [Name Resolution Errors](#name-resolution-errors) — `E2001`–`E2007` (7 codes)
 - [Type Errors](#type-errors) — `E3001`–`E3075` (73 codes)
 - [Borrow/Ownership Errors](#borrowownership-errors) — `E4001`–`E4019` (19 codes)
-- [Safety Errors](#safety-errors) — `E5001`–`E5005` (5 codes)
+- [Safety Errors](#safety-errors) — `E5001`–`E5006` (6 codes)
 - [Topology/Hardware Errors](#topologyhardware-errors) — `E6001`–`E6046` (46 codes)
 - [Tensor/Math Errors](#tensormath-errors) — `E7001`–`E7004` (4 codes)
 - [Contract/Verification Errors](#contractverification-errors) — `E8001`–`E8018` (18 codes)
@@ -215,7 +215,8 @@ Raised where an operation needs an `unsafe` context and does not have one.
 | [`E5002`](/errors/E5002/) | An operation that only an `unsafe` block allows, outside one. An access through a raw pointer, `*p`, `p[i]`, `p.field` or a method call `p.f()`, is one: the compiler cannot know that the value is still at the address. So is `assume`. |
 | [`E5003`](/errors/E5003/) | Trusted code in a package that `vxc --no-trusted-code NAME` names: an `unsafe` block or `unsafe fn`, an `mlir!` block, an `extern` function, an `extern impl`, an `unsafe impl`, or a `requires` of an `extern fn`, which a call from C does not prove. Code that a macro of the package writes into another file is in the package too. So is code that a macro of another package writes into a file of the package. A `.vxlib` file of the package is an error too, because vxc cannot check the compiled code in it. The program that uses the package gives the flag, so a new version of the package cannot add trusted code without an error. `vxc --audit` lists the trusted code of a program. |
 | [`E5004`](/errors/E5004/) | A call of `main`, or `main` used as a value. Only the runtime starts `main`. A `main` that takes a `Root` makes the capabilities of the program, so a second start would give them to code that did not get them. |
-| [`E5005`](/errors/E5005/) | A call of a private function from another file, or such a function used as a value. A function, an associated function or a method with no `pub` is private to its file, as in Rust. A `pkg` function is visible to the files of its package only. So a library can keep a helper that only its own code may call, such as one that reads through a raw pointer. |
+| [`E5005`](/errors/E5005/) | A call of a private function from another file, or such a function used as a value. A function, an associated function or a method with no `pub` is private to its file, as in Rust. A `pkg` function is visible to the files of its package only. So a library can keep a helper that only its own code may call, such as one that reads through a raw pointer. A struct, an enum, a trait or a constant has a level too, and a file that the level does not reach cannot name it. |
+| [`E5006`](/errors/E5006/) | A signature that names a type, a trait or a constant that is less visible than the signature, such as a `pub fn` that takes a `pkg` struct. A caller could then hold a value of a type that it cannot name. A method of a type is no more visible than the type. |
 
 ## Topology/Hardware Errors
 
@@ -308,4 +309,4 @@ Raised when a `requires`, `ensures` or `invariant` clause cannot be discharged, 
 
 ______________________________________________________________________
 
-217 diagnostics.
+218 diagnostics.

@@ -98,7 +98,7 @@ fn is_callable(ty: &Type) -> bool {
 }
 
 /// The byte index of the first `::` in `name` that is outside angle brackets.
-fn top_level_path_sep(name: &str) -> Option<usize> {
+pub(crate) fn top_level_path_sep(name: &str) -> Option<usize> {
     let mut depth = 0i32;
     let bytes = name.as_bytes();
     for i in 0..bytes.len() {
@@ -5913,7 +5913,7 @@ impl FunctionPlace {
 }
 
 /// The name of the type of an impl block, with no type arguments: `Vec` for `impl<T> Vec<T>`.
-fn impl_type_name(ty: &Type) -> String {
+pub(crate) fn impl_type_name(ty: &Type) -> String {
     match ty {
         Type::Struct(name, _) | Type::Enum(name, _) => name.to_string(),
         Type::GenericInstance(base, _) => impl_type_name(base),

@@ -13,20 +13,20 @@
 // Two to six elements. Nothing here is meant to be named directly.
 
 /// A pair.
-struct Tuple2<A, B> {
+pub struct Tuple2<A, B> {
   _0 : A,
   _1 : B,
 }
 
 /// Three values.
-struct Tuple3<A, B, C> {
+pub struct Tuple3<A, B, C> {
   _0 : A,
   _1 : B,
   _2 : C,
 }
 
 /// Four values.
-struct Tuple4<A, B, C, D> {
+pub struct Tuple4<A, B, C, D> {
   _0 : A,
   _1 : B,
   _2 : C,
@@ -34,7 +34,7 @@ struct Tuple4<A, B, C, D> {
 }
 
 /// Five values.
-struct Tuple5<A, B, C, D, E> {
+pub struct Tuple5<A, B, C, D, E> {
   _0 : A,
   _1 : B,
   _2 : C,
@@ -43,7 +43,7 @@ struct Tuple5<A, B, C, D, E> {
 }
 
 /// Six values.
-struct Tuple6<A, B, C, D, E, F> {
+pub struct Tuple6<A, B, C, D, E, F> {
   _0 : A,
   _1 : B,
   _2 : C,

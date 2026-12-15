@@ -120,7 +120,7 @@ const FALSE_LIT : i32 = -1;
 
 // The core operators, which the bit-blaster knows. A node of the term store has NODE words: the
 // operator, the width (0 for a Bool), three arguments (-1 for none) and two numbers `p` and `q`.
-const NODE : i32 = 7;
+pub const NODE : i32 = 7;
 // A declared name. `p` is its place in `names`.
 const T_NAME : i32 = 0;
 // `true` when `p` is 1, else `false`.
@@ -165,7 +165,7 @@ const T_NEG : i32 = 30;
 const T_MUL : i32 = 31;
 // `(mod a d)` and `(div a d)`, for two Ints.
 const T_MOD : i32 = 32;
-const T_DIV : i32 = 33;
+pub const T_DIV : i32 = 33;
 // `a <= b` and `a < b`, for two Ints.
 const T_LE : i32 = 34;
 const T_LT : i32 = 35;
@@ -197,7 +197,7 @@ const O_GE : i32 = 115;
 const O_GT : i32 = 116;
 
 // The width of an Int term. A Bool has the width 0, and a bit-vector the number of its bits.
-const INT : i32 = -1;
+pub const INT : i32 = -1;
 // What `sort` returns after an error.
 const NO_SORT : i32 = -2;
 
@@ -214,7 +214,7 @@ const SCOPE : i32 = 6;
 /// `set-option`, `set-info`, `echo` and `exit`. `(get-info :steps)` gives the steps of the last
 /// `check-sat` as `(:steps n)`: the steps that the step limit `:rlimit` counts. The terms are those of QF_BV, without division
 /// and remainder.
-struct Session {
+pub struct Session {
   // The text of the commands, the next byte to read, and its line.
   text : Vec<u8>,
   pos : i32,

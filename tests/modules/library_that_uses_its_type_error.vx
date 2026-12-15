@@ -7,7 +7,7 @@
 //===----------------------------------------------------------------------===//
 // A library function without errors, `total`, that calls one with a type error.
 
-struct Point {
+pub struct Point {
   x : i64,
 }
 
