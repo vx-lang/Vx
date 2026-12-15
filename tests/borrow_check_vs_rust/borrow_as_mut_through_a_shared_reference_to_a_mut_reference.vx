@@ -1,0 +1,17 @@
+// A function gets a `&` reference to a `&mut` reference, and takes a new `&mut` borrow through it.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/borrowck-borrow-mut-base-ptr-in-aliasable-loc.rs.
+//
+// RUST: E0596
+// VX: accepts
+// DIFFERS: bug #5177: Vx allows the `&mut` borrow `&mut **t0` through the `&` reference `t0`.
+fn foo4(t0 : &&mut i64) -> void {
+  let x : &mut i64 = &mut **t0;
+  *x += 1i64;
+}
+
+fn main() -> i32 {
+  let mut a = 1i64;
+  let r = &mut a;
+  foo4(&r);
+  return 0;
+}

@@ -141,8 +141,8 @@ def changed_files_from_git(repo_root: Path, base: str | None) -> list[str] | Non
 
 
 def safe_doc_example_paths(paths: tuple[str, ...]) -> list[str]:
-    # check_doc_examples.py drops arguments that start with `--`. Prefix those with `./` so it
-    # still checks a root-level page whose name begins with `--`.
+    # check_doc_examples.py reads arguments that start with `--` as options. Prefix those with
+    # `./` so it still checks a root-level page whose name begins with `--`.
     return [f"./{p}" if p.startswith("--") else p for p in paths]
 
 

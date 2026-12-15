@@ -18,6 +18,13 @@
 //
 // On both, a struct result of more than 16 bytes goes in memory that the
 // caller gives (`sret`), and a smaller one comes back as the arguments go.
+//
+// The code generators mark each `u8`, `u16` and `bool` parameter and result of
+// these functions `llvm.zeroext`, and each `i8` and `i16` one `llvm.signext`,
+// as clang does on x86-64. On AArch64, only Apple's C ABI widens such a number
+// to 32 bits. On other AArch64 systems, clang leaves the marks off, and so does
+// this pass. A mark there lets a function read bits that its caller did not
+// set.
 
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/IR/Builders.h"
@@ -521,11 +528,26 @@ struct CAbiPass : public PassWrapper<CAbiPass, OperationPass<ModuleOp>> {
     return success();
   }
 
+  // Removes the marks that widen a narrow number, as the comment at the top of
+  // this file says.
+  static void dropWidening(LLVM::LLVMFuncOp func) {
+    for (llvm::StringRef mark : {LLVM::LLVMDialect::getZExtAttrName(),
+                                 LLVM::LLVMDialect::getSExtAttrName()}) {
+      for (unsigned i = 0, e = func.getNumArguments(); i < e; ++i)
+        func.removeArgAttr(i, mark);
+      for (unsigned i = 0, e = func.getNumResults(); i < e; ++i)
+        func.removeResultAttr(i, mark);
+    }
+  }
+
   void runOnOperation() override {
     ModuleOp module = getOperation();
     auto named = module->getAttrOfType<StringAttr>(
         LLVM::LLVMDialect::getTargetTripleAttrName());
     triple = llvm::Triple(named ? named.str() : llvm::sys::getProcessTriple());
+    if (triple.getArch() == llvm::Triple::aarch64 && !triple.isOSDarwin())
+      for (auto func : module.getOps<LLVM::LLVMFuncOp>())
+        dropWidening(func);
     llvm::StringMap<llvm::SmallVector<LLVM::CallOp>> callsTo;
     module.walk([&](LLVM::CallOp call) {
       if (auto callee = call.getCallee())

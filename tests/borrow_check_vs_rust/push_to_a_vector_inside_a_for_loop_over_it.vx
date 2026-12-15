@@ -1,0 +1,15 @@
+// A `for` loop walks over a vector, and its body pushes to the same vector.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/borrowck-for-loop-head-linkage.rs.
+//
+// RUST: E0502
+// VX: E4003
+import std::vec;
+
+fn main() -> i32 {
+  let mut v = Vec<i64>::new();
+  v.push(1i64);
+  for x in v.iter() {
+    v.push(*x);
+  }
+  return 0;
+}

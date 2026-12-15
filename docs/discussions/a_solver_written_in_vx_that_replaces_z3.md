@@ -158,6 +158,9 @@ the certificate of that clause.
 - First, bit-blast the products of names whose range is a fact. Each Vx integer type has a fixed
   width, so such a product has a finite range.
 - Then add incremental linearization (Cimatti, Griggio, Irfan, Roveri and Sebastiani, 2018).
+- That paper treats a product as a function, so two products with the same factors are equal. The
+  solver has no functions, so a lemma says it: two products whose factors are equal up to their
+  signs are equal up to their signs.
 
 ## 4. Steps
 

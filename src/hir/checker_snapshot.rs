@@ -357,7 +357,7 @@ pub(crate) struct CheckerSnapshot {
     current_return_type: Option<Type>,
     current_function: String,
     current_package: Option<crate::symbol::Symbol>,
-    current_assignment_target: Option<String>,
+    current_assignment_target: crate::hir::env::AssignmentTarget,
     pending_lets: Vec<(String, usize)>,
     used_vars: std::collections::HashSet<crate::symbol::Symbol>,
     declared_vars: Vec<(crate::symbol::Symbol, crate::syntax::Span)>,

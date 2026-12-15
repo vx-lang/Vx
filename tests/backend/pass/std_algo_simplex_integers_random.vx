@@ -26,7 +26,7 @@
 // from rows too.
 //
 // EXPECT: boxes: sat=77 unsat=223 bad=0 branches=36 cuts=21 unsat_with_cut=0
-// EXPECT: free, with cuts: sat=1101 unsat=685 unsat_with_cut=6 unknown=0 bad=0
+// EXPECT: free, with cuts: sat=1101 unsat=686 unsat_with_cut=5 unknown=0 bad=0
 // EXPECT: free, without cuts: sat=1100 unsat=691 unknown=1 bad=0
 import core::convert;
 import std::algo::sat;

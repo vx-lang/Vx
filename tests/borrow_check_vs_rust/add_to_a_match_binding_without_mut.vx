@@ -1,0 +1,18 @@
+// A `match` arm binds the payload of an enum to `x`, which has no `mut`, and adds to `x`.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/borrowck-match-binding-is-assignment.rs.
+//
+// RUST: E0384
+// VX: E4010
+enum E {
+  Foo(i64),
+}
+
+fn main() -> i32 {
+  match E::Foo(1i64) {
+    E::Foo(x) => {
+      x += 1i64;
+      println!("{}", x);
+    }
+  }
+  return 0;
+}

@@ -1,0 +1,261 @@
+//===- shared.vx - Vx Lean frontend -------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `Shared<T>` is a value on the heap with a count of its owners, as a Lean object is.
+//
+// - Every count is atomic, so a `Shared<T>` can go to another task when `T` is `Send` and
+//   `Sync`. Lean uses plain operations until a value goes to another task. The plan of vxlc
+//   (section 5.2) measures the cost of atomic counts before it tries anything else.
+// - `count == 0`: the value is never freed. A clone and a drop do nothing.
+// - The drop of the last owner drops the value with a nested call. So a value that holds a
+//   `Shared`, which holds a `Shared`, and so on, uses one stack frame for each link when it is
+//   freed. A chain of a million links overflows a stack of 8 MB. Lean's runtime frees from a
+//   work list (`lean_del_core`) and has no such limit. Recursive types must not use `Shared`
+//   until it frees in the same way.
+//
+// The order of the atomic operations is the order of `std::sync::Arc`. A clone adds 1 with
+// `Relaxed`, because it comes from an owner that already holds the value. A drop takes 1 away
+// with `Release`. The drop that takes the count to 0 runs an `Acquire` fence before it drops the
+// value.
+//
+// `take_unique` gives the value back only when the count is 1, as Lean's `lean_is_exclusive`
+// does. Then the caller can change the value in place, and `from_unique` makes it shared again
+// without a new allocation. This is how vxlc reuses a cell where Lean reuses an object.
+//
+// The block on the heap holds the count in bytes 0 to 7, and the value from byte 16.
+//===----------------------------------------------------------------------===//
+import core::clone;
+import core::marker;
+import core::mem;
+import core::option;
+import core::ptr;
+import core::result;
+import core::sync::atomic;
+import std::alloc;
+
+/// A value on the heap with a count of its owners. A clone shares the value, and the drop of
+/// the last owner drops the value.
+struct Shared<T> {
+  block : *mut i64,
+  value : PhantomData<T>,
+
+  // Only this file can build a `Shared`. Other code could copy `block` into a second owner and
+  // leave the count at 1.
+  invariant true,
+}
+
+/// The value of a `Shared<T>` whose count was 1. Only its owner can reach the value, so it can
+/// change it.
+struct Unique<T> {
+  block : *mut i64,
+  value : PhantomData<T>,
+
+  // Only this file can build a `Unique`, for the same reason.
+  invariant true,
+}
+
+// Each owner gives `&T` to the task that holds it, and the last drop can be in any task, as with
+// `Arc`. So a `Shared` can move between tasks, or be shared, only when `T` is `Send` and `Sync`.
+unsafe impl<T : Send + Sync> Send for Shared<T> {}
+unsafe impl<T : Send + Sync> Sync for Shared<T> {}
+// A `Unique` is the only owner, so it moves like a `T`.
+unsafe impl<T : Send> Send for Unique<T> {}
+unsafe impl<T : Owned> Owned for Shared<T> {}
+unsafe impl<T : Owned> Owned for Unique<T> {}
+
+/// The byte where the value starts in the block. It keeps a value aligned to 16 bytes or less.
+fn shared_value_offset() -> i64 {
+  return 16;
+}
+
+/// The most owners a `Shared` can have. A count past it stops the program, as with `Arc`.
+fn shared_max_count() -> i64 {
+  return 4611686018427387904;
+}
+
+/// The count of `block`.
+fn shared_atomic(block : *mut i64) -> &AtomicI64 {
+  let start : *mut i8 = block;
+  let atomic : *mut AtomicI64 = start;
+  return unsafe { &*atomic };
+}
+
+fn shared_value<T>(block : *mut i64) -> *mut T {
+  let start : *mut i8 = block;
+  let value : *mut T = offset_mut(start, shared_value_offset());
+  return value;
+}
+
+/// A new block that holds `v`, with the count `count`.
+fn shared_alloc<T>(v : T, count : i64) -> *mut i64 {
+  // The value starts at byte 16 of a block aligned to 16, so it needs an alignment of 16 or less.
+  assert(heap_align<T>() == 16, "Shared: the value needs an alignment of more than 16 bytes");
+  let block : *mut i64 = alloc(shared_value_offset() + sizeof<T>(), 16);
+  if is_null_mut(block) {
+    panic("Shared: out of memory");
+  }
+  let start : *mut i8 = block;
+  let atomic : *mut AtomicI64 = start;
+  let value : *mut T = shared_value(block);
+  unsafe { *atomic = AtomicI64::new(count); *value = v; }
+  return block;
+}
+
+/// Drop the value in `block` and free the block. The caller is the last owner.
+fn shared_free<T>(block : *mut i64) -> void {
+  let value_at : *mut T = shared_value(block);
+  let value : T = unsafe { read(value_at as *const T) };
+  drop(value);
+  let start : *mut i8 = block;
+  unsafe { dealloc(start, 16) };
+}
+
+impl<T>
+Shared<T> {
+  /// Move `v` to the heap, with a count of 1.
+  pub fn new(v : T) -> Shared<T> {
+    return Shared<T> {
+      block : shared_alloc(v, 1), value : PhantomData<T> {}
+    };
+  }
+
+  /// Move `v` to the heap, with a count of 0, so it is never freed. For the constants of a
+  /// module.
+  pub fn new_persistent(v : T) -> Shared<T> {
+    return Shared<T> {
+      block : shared_alloc(v, 0), value : PhantomData<T> {}
+    };
+  }
+
+  pub fn get(self : &Shared<T>) -> &T {
+    let value : *mut T = shared_value(self.block);
+    return unsafe { &*value };
+  }
+
+  /// The count: the number of owners, and 0 for a value that is never freed. Another task can
+  /// change it at any time.
+  pub fn count(self : &Shared<T>) -> i64 {
+    return shared_atomic(self.block).load(AtomicOrdering::Relaxed);
+  }
+
+  /// Another owner of the value. Adds 1 to the number of owners. A count of 0 stays 0.
+  pub fn clone_ref(self : &Shared<T>) -> Shared<T> {
+    let block = self.block;
+    let atomic = shared_atomic(block);
+    // A count of 0 never changes, and a count above 0 never becomes 0 while `self` owns it.
+    if atomic.load(AtomicOrdering::Relaxed) != 0 {
+      let before = atomic.fetch_add(1, AtomicOrdering::Relaxed);
+      if before > shared_max_count() {
+        panic("Shared: too many owners");
+      }
+    }
+    return Shared<T> {
+      block : block, value : PhantomData<T> {}
+    };
+  }
+
+  /// The value, when `self` is its only owner and the count is 1. Otherwise drops `self` and
+  /// gives `None`.
+  pub fn take_unique(self : Shared<T>) -> Option<Unique<T>> {
+    match self.try_unique() {
+      Result<Unique<T>, Shared<T>>::Ok(u) => {
+        return Option<Unique<T>>::Some(u);
+      }
+      Result<Unique<T>, Shared<T>>::Err(s) => {
+        drop(s);
+        return Option<Unique<T>>::None;
+      }
+    }
+  }
+
+  /// The value, when the count is 1. Otherwise `self` comes back in `Err`. With a count of 1, no
+  /// other owner can add one. `Acquire` makes the uses of the owners that dropped happen before
+  /// the caller changes the value.
+  pub fn try_unique(self : Shared<T>) -> Result<Unique<T>, Shared<T>> {
+    let block = self.block;
+    if shared_atomic(block).load(AtomicOrdering::Acquire) != 1 {
+      return Result<Unique<T>, Shared<T>>::Err(self);
+    }
+    forget(self);
+    return Result<Unique<T>, Shared<T>>::Ok(Unique<T> {
+      block : block, value : PhantomData<T> {}
+    });
+  }
+
+  /// Share the value of `u` again, in the same block, with a count of 1.
+  pub fn from_unique(u : Unique<T>) -> Shared<T> {
+    let block = u.block;
+    forget(u);
+    shared_atomic(block).store(1, AtomicOrdering::Relaxed);
+    return Shared<T> {
+      block : block, value : PhantomData<T> {}
+    };
+  }
+}
+
+/// Another owner of the value, as `clone_ref` gives. So a `SliceBuf` of `Shared` values can copy
+/// its buffer.
+impl<T> Clone for Shared<T> {
+  fn clone(self : &Shared<T>) -> Shared<T> {
+    return self.clone_ref();
+  }
+}
+
+impl<T> Drop for Shared<T> {
+  /// Takes 1 from the number of owners. The drop of the last owner drops the value and frees
+  /// the block.
+  fn drop(self : &mut Shared<T>) -> void {
+    let block = self.block;
+    let atomic = shared_atomic(block);
+    if atomic.load(AtomicOrdering::Relaxed) == 0 {
+      return;
+    }
+    let before = atomic.fetch_sub(1, AtomicOrdering::Release);
+    if before != 1 {
+      return;
+    }
+    fence(AtomicOrdering::Acquire);
+    shared_free<T>(block);
+  }
+}
+
+impl<T>
+Unique<T> {
+  /// Move `v` to the heap, as the only owner. `Shared::from_unique` shares it.
+  pub fn new(v : T) -> Unique<T> {
+    return Unique<T> {
+      block : shared_alloc(v, 1), value : PhantomData<T> {}
+    };
+  }
+
+  pub fn get(self : &Unique<T>) -> &T {
+    let value : *mut T = shared_value(self.block);
+    return unsafe { &*value };
+  }
+
+  pub fn get_mut(self : &mut Unique<T>) -> &mut T {
+    let value : *mut T = shared_value(self.block);
+    return unsafe { &mut *value };
+  }
+
+  /// Move the value out, and free the block.
+  pub fn into_value(self : Unique<T>) -> T {
+    let block = self.block;
+    forget(self);
+    let value_at : *mut T = shared_value(block);
+    let value : T = unsafe { read(value_at as *const T) };
+    let start : *mut i8 = block;
+    unsafe { dealloc(start, 16) };
+    return value;
+  }
+}
+
+impl<T> Drop for Unique<T> {
+  fn drop(self : &mut Unique<T>) -> void {
+    shared_free<T>(self.block);
+  }
+}

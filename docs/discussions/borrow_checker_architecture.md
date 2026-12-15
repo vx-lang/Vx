@@ -88,6 +88,9 @@ innermost out:
 A call ends the borrows of its arguments when it returns, unless its result can hold a reference;
 then the variable that takes the result keeps them. A copy of a reference carries its borrows (§4).
 
+An assignment such as `r = &y` ends the borrows that `r` held, unless its right side reads `r`.
+A variable of an outer block with the same name keeps its borrows.
+
 `tests/frontend/fail/borrow_rule_*_in_every_block.vx` tries each rule in each kind of block.
 
 #### Borrows that one pass of a loop leaves for the next
@@ -117,6 +120,14 @@ So the checker checks the body again, with the borrows that the pass before left
 
 Each check uses the same borrow rules, so there is one copy of them.
 
+A `break` or a `continue` in code that never runs gives the loop no borrow. Such code is the
+statements after a `return`, a `break` or a `continue`, the block of `if false`, and the `else`
+block of `if true`.
+
+A borrow from the pass before ends when its holder gets a new value before any read
+(`BorrowCx::carried_borrow_live`). A `break` or a `continue` before the new value skips it. So the
+borrow stays in use when the code that the jump goes to can read the holder.
+
 A copy such as `b = a` can move a borrow one variable along in each pass. One more check for each
 step of a chain of copies is too slow: a body with 800 such copies took 160 s to check that way
 on a release build, and 0.2 s with no loop. So the first check also writes a log of the copies, the
@@ -132,10 +143,10 @@ Where each level leaves a borrow, depths 2, 6, 8 and 10 took 0.27 s, 0.73 s, 2.1
 
 What it does not model:
 
-- **A use is any statement that names the borrower.** Giving a reference a new value does not end
-  its old borrow: after `let mut r = &x; r = &y;`, `x` stays borrowed for as long as `r` is used.
-  Sound, and stricter than Rust.
 - **A loop body counts every outer variable it names as used again**, even on its last pass.
+- **A jump in the statement that the checker is in counts as after the check**, also when it runs
+  before it: in `f(if c { break; } else { 1 }, g(&mut x))` the `break` cannot run after the call
+  to `g`, but the checker lets the borrows from the pass before reach the code after the loop.
 - **Moves are tracked per variable**, not per field (#1507, #1512).
 - **`q[i]` and `q[j]` overlap** unless both indices are constants (#1513).
 - **No lifetimes across frames**: a reference or closure kept past the frame it points into is

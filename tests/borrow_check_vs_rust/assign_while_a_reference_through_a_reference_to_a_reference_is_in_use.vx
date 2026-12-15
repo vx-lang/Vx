@@ -1,0 +1,19 @@
+// A function takes a reference to a reference and returns the inner reference. The program
+// assigns to the variable that the result points at while the result is still in use.
+// From rust-lang/rust 1.95.0 tests/ui/nll/issue-48803.rs.
+//
+// RUST: E0506
+// VX: E4009
+fn flatten(x : &&i64) -> &i64 {
+  return *x;
+}
+
+fn main() -> i32 {
+  let mut x = 1i64;
+  let y = &x;
+  let z = &y;
+  let w = flatten(z);
+  x = 2i64;
+  println!("{}", *w);
+  return 0;
+}

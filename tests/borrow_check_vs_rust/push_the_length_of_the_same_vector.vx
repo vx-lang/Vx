@@ -1,0 +1,14 @@
+// A call passes the length of a vector to a method that changes the same vector. Rust accepts this
+// with a two-phase borrow: the `&mut` borrow starts after the arguments.
+//
+// RUST: accepts
+// VX: accepts
+import std::vec;
+
+fn main() -> i32 {
+  let mut v = Vec<i32>::new();
+  v.push(1);
+  v.push(v.len());
+  println!("{}", v.len());
+  return 0;
+}

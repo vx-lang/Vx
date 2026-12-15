@@ -1,0 +1,75 @@
+//===- usize_lanes_and_elements_are_checked_then_flagged.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s --action emit-mlir 2>&1 | FileCheck %s
+// RUN: vxc %s --action emit-mlir --legacy-codegen 2>&1 | FileCheck %s
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s 2>&1 | FileCheck %s --check-prefix=OUT
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --check-prefix=OUT
+//
+// A `+`, `-` or `*` on vectors or tensors of `usize` checks each lane or element as a scalar
+// `usize` does. One `cf.assert` comes before the operation. A vector operation is then marked
+// as never wrapping.
+
+// CHECK-LABEL: func.func @lanes(
+// CHECK: arith.cmpi ule, {{.*}} : vector<4xi64>
+// CHECK-NEXT: vector.reduction <and>, {{.*}} : vector<4xi1> into i1
+// CHECK-NEXT: cf.assert {{.*}}"usize addition overflowed"
+// CHECK-NEXT: arith.addi {{.*}} overflow<nsw, nuw> : vector<4xi64>
+// CHECK: arith.cmpi uge, {{.*}} : vector<4xi64>
+// CHECK-NEXT: vector.reduction <and>
+// CHECK-NEXT: cf.assert {{.*}}"usize subtraction went below zero"
+// CHECK-NEXT: arith.subi {{.*}} overflow<nsw, nuw> : vector<4xi64>
+// CHECK: arith.mului_extended {{.*}} : vector<4xi64>
+// CHECK: vector.reduction <and>
+// CHECK-NEXT: cf.assert {{.*}}"usize multiplication overflowed"
+// CHECK-NEXT: arith.muli {{.*}} overflow<nsw, nuw> : vector<4xi64>
+// CHECK: vector.reduction <and>
+// CHECK-NEXT: cf.assert {{.*}}"usize addition overflowed"
+// CHECK-NEXT: arith.addi {{.*}} overflow<nsw, nuw> : vector<4xi64>
+fn lanes(a : <4 x usize>, b : <4 x usize>) -> <4 x usize> {
+  let s = a + b;
+  let d = s - b;
+  let mut m = d * b;
+  m += b;
+  return m;
+}
+
+// CHECK-LABEL: func.func @elements(
+// CHECK: linalg.generic {{.*}}iterator_types = ["reduction", "reduction"]
+// CHECK: arith.cmpi ule
+// CHECK: cf.assert {{.*}}"usize addition overflowed"
+// CHECK-NEXT: linalg.add
+// CHECK: linalg.generic {{.*}}iterator_types = ["reduction", "reduction"]
+// CHECK: arith.cmpi uge
+// CHECK: cf.assert {{.*}}"usize subtraction went below zero"
+// CHECK-NEXT: linalg.sub
+// CHECK: linalg.generic {{.*}}iterator_types = ["reduction", "reduction"]
+// CHECK: arith.mului_extended
+// CHECK: cf.assert {{.*}}"usize multiplication overflowed"
+// CHECK-NEXT: linalg.mul
+fn elements(a : &Tensor<usize, [2, 3]>, b : &Tensor<usize, [2, 3]>) -> Tensor<usize, [2, 3]> {
+  let s = a + b;
+  let d = &s - b;
+  return &d * b;
+}
+
+// Every result fits, and each sum in lane 3 and in the tensor is the largest `usize`. So the
+// checks pass, and the results are right.
+// OUT: {{^}}lanes: 2 9223372036854775807{{$}}
+// OUT-NEXT: {{^}}elements: 9223372036854775806 9223372036854775806{{$}}
+fn main() -> i32 {
+  let mut a : <4 x usize> = splat(1usize);
+  a[3] = 9223372036854775806usize;
+  let one : <4 x usize> = splat(1usize);
+  let v = lanes(a, one);
+  println!("lanes: {} {}", v[0], v[3]);
+  let x = Tensor<usize, [2, 3]>::fill(9223372036854775806usize);
+  let y = Tensor<usize, [2, 3]>::fill(1usize);
+  let t = elements(&x, &y);
+  println!("elements: {} {}", t[0][0], t[1][2]);
+  return 0;
+}

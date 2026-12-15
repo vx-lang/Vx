@@ -1,0 +1,60 @@
+//===- spawn_captures_struct_with_padding.vx --------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Each `spawn` in a loop takes a `Seed`. A `Seed` has padding between its fields. The compiler
+// must allocate a block that is large enough for the task's values. If the block is too small,
+// the task writes past its end, and `malloc` or `free` stops the program.
+//
+// The tasks send 103, 104 and 105, so the program prints `total 312` and returns 0.
+//
+// RUN: vxc %s --run 2>&1 | FileCheck %s --implicit-check-not=signal --implicit-check-not=malloc --implicit-check-not=free
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=signal --implicit-check-not=malloc --implicit-check-not=free
+// RUN: vxc %s --action emit-exe -o %t.exe && %t.exe 2>&1 | FileCheck %s --implicit-check-not=malloc --implicit-check-not=free
+// CHECK: total 312
+
+import core::result;
+import std::sync::channel;
+
+struct Seed {
+  a : bool,
+  id : i64,
+  kind : i32,
+}
+
+fn work(seed : Seed, done : Sender<i64>) -> void {
+  let mut n = seed.id + i64::from(seed.kind);
+  if seed.a {
+    n = n + 100i64;
+  }
+  let _s = done.send(n);
+}
+
+fn main() -> i32 {
+  let (tx, rx) = channel<i64>(3i64);
+  let mut total = 0i64;
+  tasks {
+    for i in 0i64..3i64 {
+      let seed = Seed {
+        a : true, id : i, kind : 3
+      };
+      let done = tx.clone();
+      spawn {
+        work(seed, done)
+      };
+    }
+    for _k in 0..3 {
+      match rx.recv() {
+        Result<i64, RecvError>::Ok(n) => {
+          total = total + n;
+        },
+        Result<i64, RecvError>::Err(_e) => {}
+      }
+    }
+  };
+  println!("total {}", total);
+  return (total - 312i64) as i32;
+}

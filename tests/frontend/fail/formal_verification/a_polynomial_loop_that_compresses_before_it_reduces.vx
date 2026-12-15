@@ -1,0 +1,41 @@
+// RUN: not vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: not vxc %s --action emit-mlir -j 2 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// `poly_compress_4` of `packages/vx_pqc/poly.vx` reduces each coefficient modulo q before
+// Compress_4, which needs a value in [0, q). The copy here leaves out the reduction, so the prover
+// must refuse each call of `compress_4` in the loop. The two callees are short copies of the ones
+// in `vx_pqc`, with the contracts that the loop needs.
+
+import core::convert;
+
+fn compress_4(x : u32) -> u32
+requires x < 3329u32
+ensures return < 16u32 {
+  return ((((x << 4u32) + 1665u32) * 80635u32) >> 28u32) & 15u32;
+}
+
+fn encode_4_byte_0(c0 : u32, c1 : u32) -> u32
+requires c0 < 16u32 && c1 < 16u32
+ensures return < 256u32 {
+  return c0 | (c1 << 4u32);
+}
+
+fn poly_compress_4(a : &Tensor<i16, [256]>, r : &mut Tensor<u8, [128]>) -> void {
+  for g in 0..128 {
+    // CHECK: Error[E8006]
+    // CHECK-SAME: this call to 'compress_4' may not meet its precondition `x < 3329`
+    let c0 = compress_4(a[2 * g] as u32);
+    // CHECK: Error[E8006]
+    // CHECK-SAME: this call to 'compress_4' may not meet its precondition `x < 3329`
+    let c1 = compress_4(a[2 * g + 1] as u32);
+    r[g] = encode_4_byte_0(c0, c1) as u8;
+  }
+  return;
+}
+
+fn main() -> i32 {
+  let a : Tensor<i16, [256]> = Tensor<i16, [256]>::new();
+  let mut r : Tensor<u8, [128]> = Tensor<u8, [128]>::new();
+  poly_compress_4(&a, &mut r);
+  return i32::from(r[0]);
+}

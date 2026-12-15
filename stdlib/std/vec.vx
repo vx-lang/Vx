@@ -48,6 +48,29 @@ pub fn vec_alloc(elem_size : i64, cap : i64, align : i64) -> *mut i8 {
   return p;
 }
 
+/// The capacity that `push` gives a full `Vec` of capacity `cap`: 4 for an empty one, else twice
+/// `cap`, but at most 2147483647, the largest length of a `Vec`. Stops the program when `cap` is
+/// already that length.
+pub fn vec_push_capacity(cap : i32) -> i32 {
+  if cap >= 2147483647 {
+    vec_full();
+  }
+  if cap <= 0 {
+    return 4;
+  }
+  let doubled = (cap as i64) * 2i64;
+  if doubled > 2147483647i64 {
+    return 2147483647;
+  }
+  return doubled as i32;
+}
+
+/// Stops the program: a `push` on a `Vec` of the largest length. The message stays in this
+/// function, out of `push`, so that LLVM can inline `push`.
+fn vec_full() -> ! {
+  panic("Vec: push on a Vec of 2147483647 elements, the largest length that an i32 holds");
+}
+
 /// The buffer of `old_cap` elements resized to `new_cap`, keeping its contents and its alignment
 /// `align`. A buffer of zero bytes is not allocated, so it gets a new one. `ptr` is invalid
 /// afterwards.
@@ -170,14 +193,11 @@ Vec<T> {
   ///
   /// Capacity doubles, from four upwards, so appending n values reallocates about log2(n)
   /// times. Any raw pointer or reference taken from this vector is invalidated by a growth.
+  /// `vec_push_capacity` gives the new capacity.
   pub fn push(self : &mut Vec<T>, val : T) -> i32 {
     if self
     .len == self.capacity {
-      let mut new_cap : i32 = 4;
-      if self
-      .capacity > 0 {
-        new_cap = self.capacity * 2;
-      }
+      let new_cap = vec_push_capacity(self.capacity);
       let ptr : *mut i8 = self.data;
       self.data = vec_grow(ptr, self.capacity as i64, new_cap as i64, sizeof<T>(), heap_align<T>());
       self.capacity = new_cap;

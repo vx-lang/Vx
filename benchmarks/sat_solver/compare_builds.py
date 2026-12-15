@@ -59,7 +59,8 @@ def time_runs(out, rounds, listing, inputs, programs):
     with open(out, "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["round", "load_1min", "file", "steps", "program", "answer", "solve_s",
-                    "conflicts", "decisions", "propagations", "seconds", "limit_s"])
+                    "conflicts", "decisions", "propagations", "seconds", "limit_s", "probes",
+                    "failed_probes", "hyper_binary", "forced_both_ways"])
         for r in range(rounds):
             order = programs[r % len(programs):] + programs[:r % len(programs)]
             for path, steps in files:
@@ -83,7 +84,9 @@ def time_runs(out, rounds, listing, inputs, programs):
                     w.writerow([r, f"{load:.2f}", path, steps, name, d.get("answer", "error"),
                                 d.get("solve_s", ""), d.get("conflicts", ""),
                                 d.get("decisions", ""), d.get("propagations", ""),
-                                f"{seconds:.3f}", f"{limit:g}"])
+                                f"{seconds:.3f}", f"{limit:g}", d.get("probes", ""),
+                                d.get("failed_probes", ""), d.get("hyper_binary", ""),
+                                d.get("forced_both_ways", "")])
                     f.flush()
             print(f"round {r} done {time.strftime('%H:%M:%S')}", flush=True)
 

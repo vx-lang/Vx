@@ -158,6 +158,33 @@ impl TypeChecker<'_> {
             );
         }
     }
+
+    /// E8018: an `mlir!` block that uses a struct type alias of the code generator, in its text
+    /// or in the type of an input. The alias is defined only when generated code uses it.
+    pub(crate) fn check_block_names_no_struct_alias(&mut self, m: &InlineMlirExpr) {
+        if self.speculating {
+            return;
+        }
+        let prefix = crate::codegen::flat::STRUCT_ALIAS_PREFIX;
+        // The block text has no comments: the parser builds it again from the tokens.
+        let inputs = m.inputs.iter().map(|(_, _, ty)| ty.as_str());
+        let Some(text) = inputs
+            .chain(m.block_str.lines())
+            .find(|t| t.contains(prefix))
+        else {
+            return;
+        };
+        self.errors.error_with_code(
+            crate::diagnostic::DiagnosticCode::E8018,
+            format!(
+                "this `mlir!` block uses `{}`. The compiler gives names that start with \
+                 `{prefix}` to struct types, and the names can change. Write the struct type in \
+                 full, such as `!llvm.struct<(i64, i64)>`",
+                text.trim()
+            ),
+            Some(crate::diagnostic::SourceSpan::from_ast_span(&m.span)),
+        );
+    }
 }
 
 #[cfg(test)]

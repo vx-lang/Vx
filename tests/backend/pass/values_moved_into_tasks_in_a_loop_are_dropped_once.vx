@@ -14,6 +14,8 @@
 // - `receiver_moved`: each task moves a struct that holds the `Receiver` of its own channel. Before
 //   each `spawn` copied the values that its task moves, the task started with a read of the
 //   `Receiver` from the slot of the loop, so it could get the struct of a later pass.
+// - `sender_in_a_struct`: each task moves a struct that holds a clone of one `Sender`, and sends
+//   `400 + 10 * pass` on it.
 //
 // The tasks end in any order, so the RUN lines sort the output. Then each line has one
 // `CHECK-NEXT`, and a line that prints twice or never makes the test fail.
@@ -36,6 +38,12 @@
 // CHECK-NEXT: {{^}}dropped 30{{$}}
 // CHECK-NEXT: {{^}}dropped 31{{$}}
 // CHECK-NEXT: {{^}}dropped 32{{$}}
+// CHECK-NEXT: {{^}}dropped 40{{$}}
+// CHECK-NEXT: {{^}}dropped 41{{$}}
+// CHECK-NEXT: {{^}}dropped 42{{$}}
+// CHECK-NEXT: {{^}}sender_in_a_struct got 400{{$}}
+// CHECK-NEXT: {{^}}sender_in_a_struct got 410{{$}}
+// CHECK-NEXT: {{^}}sender_in_a_struct got 420{{$}}
 // CHECK-NEXT: {{^}}task has 0{{$}}
 // CHECK-NEXT: {{^}}task has 1{{$}}
 // CHECK-NEXT: {{^}}task has 10 and reads 20{{$}}
@@ -148,9 +156,55 @@ fn receiver_moved() -> void {
   };
 }
 
+struct LoudSender {
+  id : i64,
+  tx : Sender<i64>,
+}
+
+impl Drop for LoudSender {
+  fn drop(self : &mut LoudSender) -> void {
+    println!("dropped {}", self.id);
+  }
+}
+
+// Sends `10 * l.id`.
+fn send_id(l : LoudSender) -> void {
+  match l.tx.send(10i64 * l.id) {
+    Result<void, SendError<i64>>::Ok() => {}
+    Result<void, SendError<i64>>::Err(_e) => {
+      println!("a send failed");
+    }
+  }
+}
+
+fn sender_in_a_struct() -> void {
+  let (out, results) = channel<i64>(8);
+  tasks {
+    for i in 0i64..PASSES {
+      let l = LoudSender {
+        id: 40i64 + i, tx: out.clone()
+      };
+      spawn {
+        send_id(l);
+      };
+    }
+  };
+  for _k in 0i64..PASSES {
+    match results.recv() {
+      Result<i64, RecvError>::Ok(v) => {
+        println!("sender_in_a_struct got {}", v);
+      }
+      Result<i64, RecvError>::Err(_e) => {
+        println!("sender_in_a_struct got nothing");
+      }
+    }
+  }
+}
+
 fn main() -> i32 {
   moved_whole();
   one_field_moved();
   receiver_moved();
+  sender_in_a_struct();
   return 0;
 }

@@ -1,0 +1,24 @@
+//===- one_instance_for_one_constant_argument_written_twice.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `show<true>` is called from two places. The two calls name one function, so the compiler
+// generates the code of `show` once, with either code generator.
+//
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s
+// RUN: vxc %s --legacy-codegen --action emit-mlir 2>&1 | FileCheck %s
+// CHECK-COUNT-1: func.func @show
+// CHECK-NOT: func.func @show
+
+fn show<const B : bool>(n : i32) -> i32 {
+  return n + 1;
+}
+
+fn main() -> i32 {
+  println!("{}", show<true>(1));
+  println!("{}", show<true>(2));
+  return 0;
+}

@@ -1,0 +1,14 @@
+// A function assigns a new value to its parameter, which has no `mut`.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/immutable-arg.rs.
+//
+// RUST: E0384
+// VX: E4010
+fn foo(x : u32) -> u32 {
+  x = 4u32;
+  return x;
+}
+
+fn main() -> i32 {
+  println!("{}", foo(1u32));
+  return 0;
+}

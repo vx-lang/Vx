@@ -1,0 +1,44 @@
+//===- index_of_a_reference_to_a_number.vx - Vx Compiler -------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// A reference to a number points to one number, so it has no index. Without this error,
+// `r[1]` read the memory next to `x` in safe code. Each function below indexes such a
+// reference, and each gets one type error at that index.
+
+fn second(r : &f32) -> f32 {
+  return r[1];
+}
+
+fn set_second(p : &mut f32) -> i32 {
+  p[1] = 2.0;
+  return 0;
+}
+
+struct Buffers {
+  x : &mut f32,
+}
+
+fn first_of_a_field(b : &Buffers) -> f32 {
+  return b.x[0];
+}
+
+fn second_byte(r : &u8) -> u8 {
+  return r[1];
+}
+
+fn main() -> i32 {
+  let x : f32 = 1.5;
+  print(second(&x));
+  return 0;
+}
+
+// CHECK: Error[E3004] at {{.*}}index_of_a_reference_to_a_number.vx:15:11: Cannot index a value of type &f32: a reference to a number points to one number only
+// CHECK: Error[E3004] at {{.*}}index_of_a_reference_to_a_number.vx:19:4: Cannot index a value of type &mut f32
+// CHECK: Error[E3004] at {{.*}}index_of_a_reference_to_a_number.vx:28:13: Cannot index a value of type &mut f32
+// CHECK: Error[E3004] at {{.*}}index_of_a_reference_to_a_number.vx:32:11: Cannot index a value of type &u8

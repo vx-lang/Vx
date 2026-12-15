@@ -1,0 +1,112 @@
+//===- ensures_about_a_hidden_parameter_that_do_not_hold.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// A `let`, a `for` loop or a `match` arm can make a variable with the name of a parameter. The
+// new variable hides the parameter. An `ensures` that names the parameter is still about the
+// parameter. Each `ensures` below is false, so the compiler must refuse each function.
+
+import core::option;
+
+struct Counter {
+  n : i32,
+  cap : i32,
+}
+
+// `add_one(1)` returns 2.
+fn add_one(x : i32) -> i32
+ensures return == x {
+  let x = x + 1i32;
+  // CHECK: Error[E8001] at {{.*}}.vx:[[@LINE+1]]:3: Function 'add_one' cannot prove postcondition
+  return x;
+}
+
+// The same for a field of a struct parameter.
+fn add_one_to_a_field(c : Counter) -> i32
+ensures return == c.n {
+  let c = Counter {
+    n : c.n + 1i32, cap : c.cap
+  };
+  // CHECK: Error[E8001] at {{.*}}.vx:[[@LINE+1]]:3: Function 'add_one_to_a_field' cannot prove postcondition
+  return c.n;
+}
+
+fn n_of(c : Counter) -> i32
+ensures return == c.n {
+  return c.n;
+}
+
+// The whole struct parameter is an argument of a call in the `ensures`. `whole_struct(c)` with
+// `c.n` at 1 returns 5.
+fn whole_struct(c : Counter) -> i32
+ensures return == n_of(c) {
+  let c = Counter {
+    n : 5i32, cap : 0i32
+  };
+  // CHECK: Error[E8001] at {{.*}}.vx:[[@LINE+1]]:3: Function 'whole_struct' cannot prove postcondition
+  return n_of(c);
+}
+
+// `in_a_branch(3, true)` returns 5.
+fn in_a_branch(x : i32, b : bool) -> i32
+ensures return == x {
+  if b {
+    let x = 5i32;
+    // CHECK: Error[E8001] at {{.*}}.vx:[[@LINE+1]]:5: Function 'in_a_branch' cannot prove postcondition
+    return x;
+  }
+  return x;
+}
+
+// `loop_variable(9)` returns 0.
+fn loop_variable(x : i32) -> i32
+ensures return == x {
+  for x in 0..3 {
+    // CHECK: Error[E8001] at {{.*}}.vx:[[@LINE+1]]:5: Function 'loop_variable' cannot prove postcondition
+    return x;
+  }
+  return x;
+}
+
+// `match_arm(9, Some(4))` returns 4.
+fn match_arm(x : i32, o : Option<i32>) -> i32
+ensures return == x {
+  match o {
+    Option<i32>::Some(x) => {
+      // CHECK: Error[E8001] at {{.*}}.vx:[[@LINE+1]]:7: Function 'match_arm' cannot prove postcondition
+      return x;
+    }
+    Option<i32>::None => {
+      return x;
+    }
+  }
+}
+
+// A function with no `return` proves its `ensures` at its end. `at_the_end(5)` ends with the
+// parameter at 5.
+fn at_the_end(mut x : i32) -> void
+ensures x == 1i32 {
+  let x = 1i32;
+  print(x);
+}
+// CHECK: Error[E8001]{{.*}}Function 'at_the_end' cannot prove postcondition
+
+fn main() -> i32 {
+  print(add_one(1i32));
+  print(add_one_to_a_field(Counter {
+    n : 1i32, cap : 5i32
+  }));
+  print(whole_struct(Counter {
+    n : 1i32, cap : 0i32
+  }));
+  print(in_a_branch(3i32, true));
+  print(loop_variable(9i32));
+  print(match_arm(9i32, Option<i32>::Some(4i32)));
+  at_the_end(5i32);
+  return 0;
+}

@@ -141,16 +141,16 @@ fn the_vx_solver_gives_the_verdicts_of_z3() {
 
 /// A library with the functions of runtime/vx_solver.vx that gives `answer` to each `check-sat`,
 /// with a proof that proves nothing or values that break the query. seam.rs sends `check-sat`,
-/// `get-value`, `get-proof` and `pop` in one call, so the reply has an error for the one of
-/// `get-value` and `get-proof` that does not fit the answer.
+/// `get-info :steps`, `get-value`, `get-proof` and `pop` in one call, so the reply has an error
+/// for the one of `get-value` and `get-proof` that does not fit the answer.
 fn false_library(dir: &Path, answer: &str) -> PathBuf {
     let source = dir.join(format!("{answer}.c"));
     let values = "((tag_buf #b01)\\n (val_buf #x0000000000000007))\\n";
     let proof = "(proof\\n1000000 0 1 0\\n)\\n";
     let reply = if answer == "sat" {
-        format!("sat\\n{values}(error \\\"no proof\\\")\\n")
+        format!("sat\\n(:steps 1)\\n{values}(error \\\"no proof\\\")\\n")
     } else {
-        format!("unsat\\n(error \\\"no values\\\")\\n{proof}")
+        format!("unsat\\n(:steps 1)\\n(error \\\"no values\\\")\\n{proof}")
     };
     std::fs::write(
         &source,

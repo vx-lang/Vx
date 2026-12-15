@@ -1371,19 +1371,21 @@ fn aggregate_identity_ignores_named_expression_source_locations() {
                 vec![Dim::Static(name(text, column))],
                 None,
             ),
-            Type::Const(Box::new(Expr::BinaryOp(crate::syntax::BinaryOpExpr::new(
-                Box::new(name(text, column)),
-                BinaryOp::Mul,
-                Box::new(Expr::Number(NumberExpr::new(
-                    "4".into(),
-                    None,
-                    Span::default(),
-                ))),
-                Span {
-                    column,
-                    ..Span::default()
-                },
-            )))),
+            Type::Const(crate::syntax::ConstArg::new(Expr::BinaryOp(
+                crate::syntax::BinaryOpExpr::new(
+                    Box::new(name(text, column)),
+                    BinaryOp::Mul,
+                    Box::new(Expr::Number(NumberExpr::new(
+                        "4".into(),
+                        None,
+                        Span::default(),
+                    ))),
+                    Span {
+                        column,
+                        ..Span::default()
+                    },
+                ),
+            ))),
             Type::Pointer(
                 Box::new(Type::Scalar(ElementType::I32)),
                 Some(Placement::on(Topology::GPU(Box::new(name(text, column))))),
@@ -1436,7 +1438,7 @@ fn aggregate_identity_ignores_named_expression_source_locations() {
 
 #[test]
 fn aggregate_identity_declines_unsupported_constant_expressions() {
-    let argument = Type::Const(Box::new(Expr::FunctionCall(
+    let argument = Type::Const(crate::syntax::ConstArg::new(Expr::FunctionCall(
         crate::syntax::FunctionCallExpr::new(
             "calculate".into(),
             None,
@@ -1522,7 +1524,7 @@ fn aggregate_identity_preserves_tensor_placement() {
 #[test]
 fn aggregate_identity_uses_constant_values() {
     let constant = |text: &str| {
-        Type::Const(Box::new(Expr::Number(NumberExpr::new(
+        Type::Const(crate::syntax::ConstArg::new(Expr::Number(NumberExpr::new(
             text.into(),
             None,
             crate::syntax::Span::default(),
@@ -1624,7 +1626,7 @@ fn enum_layouts_ignore_constant_argument_source_locations() {
         Type::Pointer(
             Box::new(Type::GenericInstance(
                 Box::new(Type::Struct("Grid".into(), None)),
-                vec![Type::Const(Box::new(Expr::Number(
+                vec![Type::Const(crate::syntax::ConstArg::new(Expr::Number(
                     crate::syntax::NumberExpr::new(
                         value.into(),
                         annotation,
@@ -4556,4 +4558,51 @@ fn missing_enum_fields_keep_the_named_decline(#[case] field_count: usize, #[case
         ),
         "a missing enum storage field must keep its named decline"
     );
+}
+
+#[rstest::rstest]
+#[case("scalar", "vector")]
+#[case("vector", "unknown")]
+#[case("unknown", "vector")]
+fn a_vector_on_either_side_of_a_product_gives_its_type(#[case] lhs: &str, #[case] rhs: &str) {
+    let registry = registry_of("");
+    let mut lowerer = Lowerer::new(&registry);
+    let vector = LoweredTy::Vector {
+        elem: ElementType::U32,
+        lanes: 4,
+    };
+    lowerer.scope.insert(
+        "vector".into(),
+        Binding::Reg(Val {
+            reg: Register(0),
+            ty: vector.clone(),
+        }),
+    );
+    lowerer.scope.insert(
+        "scalar".into(),
+        Binding::Reg(Val {
+            reg: Register(1),
+            ty: LoweredTy::Scalar(ElementType::U32),
+        }),
+    );
+    let id = |name: &str| {
+        Box::new(Expr::Identifier(crate::syntax::IdentifierExpr::new(
+            name.into(),
+            crate::syntax::Span::default(),
+        )))
+    };
+    let mut product = crate::syntax::BinaryOpExpr::new(
+        id(lhs),
+        BinaryOp::Mul,
+        id(rhs),
+        crate::syntax::Span::default(),
+    );
+    product.operand_ty = Some(ElementType::U32);
+    assert!(matches!(
+        lowerer.infer_expr_ty(&Expr::BinaryOp(product)),
+        Some(LoweredTy::Vector {
+            elem: ElementType::U32,
+            lanes: 4,
+        })
+    ));
 }
