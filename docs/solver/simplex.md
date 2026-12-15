@@ -544,6 +544,6 @@ make large numerators and denominators. The design plans a faster path for numbe
 - **More cuts.** A row with a variable that has no bounds gives no Gomory cut. z3 has other cuts
   for such rows, such as the cuts from proofs of Dillig, Dillig and Aiken (CAV 2009).
 - **Bounds from bounds for the SAT solver.** The search uses the bounds that follow from the rows
-  for its splits. The SAT solver needs them too, to set the literals that follow from the bounds
-  (#4392).
+  for its splits. The SAT solver gets the literals that follow from the bounds of one sum: `s <= 3`
+  sets the atom `s <= 5`. It does not get those that follow through a row (#4724).
 - **The `i64` path** for small numbers.

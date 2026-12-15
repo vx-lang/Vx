@@ -1,0 +1,47 @@
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc %s --action emit-mlir -j 2 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// `a[i]` and `a[j]` are one element when `i == j`, so a fact about one is a fact about the other.
+// `elements_at_indexes_that_can_differ.vx` has the proofs that the prover must refuse.
+
+fn _same_index(a : &Tensor<i64, [4]>, i : usize, j : usize) -> i64
+requires i < 4 && j == i
+requires a[i] < 10
+ensures return < 10 {
+  return a[j];
+}
+
+// The index `i + 1` and the variable `j` have one value.
+fn _index_plus_one(a : &Tensor<i64, [4]>, i : usize) -> i64
+requires i < 3
+requires a[i + 1] < 10
+ensures return < 10 {
+  let j : usize = i + 1;
+  return a[j];
+}
+
+// An element of a `bool` tensor is a condition.
+fn _same_flag(a : &Tensor<bool, [4]>, i : usize, j : usize) -> i64
+requires i < 4 && j == i
+requires a[i] == true
+ensures return == 1 {
+  if a[j] == true {
+    return 1;
+  }
+  return 0;
+}
+
+// Only `a[i]` says that the elements are conditions. `a[j]` is one too, so that the prover can
+// compare the two elements.
+fn _one_sort_for_each_element(a : &Tensor<bool, [4]>, i : usize, j : usize, c : bool, x : i64) -> i64
+requires i < 4 && j < 4
+requires a[i] == true
+requires c == a[j]
+requires x > 0 && x < 100
+ensures return > 1 {
+  return x + 1;
+}
+
+fn main() -> i32 {
+  return 0;
+}

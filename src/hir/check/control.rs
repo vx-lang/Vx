@@ -65,16 +65,12 @@ impl<'a> TypeChecker<'a> {
         env
     }
 
-    /// The constant values that `expr` reads. An expression of names, numbers and operators reads
-    /// only the values of its names, so it gets only those, and the check of each statement does
-    /// not copy every value. Any other expression gets every value.
+    /// The constant values that `expr` reads: the values of the names in it. `eval_expr` runs
+    /// the body of a called function with only its parameters, so a call reads no other value.
     pub(crate) fn consteval_values_for(
         &self,
         expr: &Expr,
     ) -> HashMap<crate::symbol::Symbol, Value> {
-        if !calls_nothing(expr) {
-            return self.consteval_snapshot();
-        }
         let mut values = HashMap::new();
         visit_expr(expr, &mut |e| {
             if let Expr::Identifier(id) = e {
@@ -85,6 +81,23 @@ impl<'a> TypeChecker<'a> {
             }
         });
         values
+    }
+
+    /// [`Self::consteval_values_for`] for several expressions that are evaluated together.
+    pub(crate) fn consteval_values_for_all(
+        &self,
+        exprs: &[&Expr],
+    ) -> HashMap<crate::symbol::Symbol, Value> {
+        let mut values = HashMap::new();
+        for expr in exprs {
+            values.extend(self.consteval_values_for(expr));
+        }
+        values
+    }
+
+    /// Evaluate `expr` with the constant values that the checker knows now.
+    pub(crate) fn eval_with_known_values(&self, expr: &Expr) -> Option<Value> {
+        self.eval_expr(expr, &self.consteval_values_for(expr))
     }
 
     /// Run a `comptime` block and answer the constant it produced, if it has one.
@@ -820,15 +833,32 @@ impl<'a> TypeChecker<'a> {
         self.check_frame_escape_of_branch_head(&if_expr.cond);
         self.end_unheld_borrows_since(&borrows_before_cond);
         self.current_assignment_target = target;
-        if cond_ty != Type::Scalar(ElementType::Bool) {
+        // A comparison of two vectors or two tensors gives a `bool` for each element.
+        let each = match &cond_ty {
+            Type::Simd(ElementType::Bool, _) => {
+                Some("Write `.all()` to ask whether each lane is true, or `.any()` for any lane")
+            }
+            Type::Tensor(ElementType::Bool, dims, _) if !dims.is_empty() => {
+                Some("Write `.reduce(true, |all, x| all && x)` to ask whether each element is true")
+            }
+            _ => None,
+        };
+        if let Some(hint) = each {
+            self.errors.error_with_code(
+                crate::diagnostic::DiagnosticCode::E3004,
+                format!("an `if` takes one `bool`, and this condition is a {cond_ty}. {hint}"),
+                Some(crate::diagnostic::SourceSpan::from_ast_span(
+                    &if_expr.cond.span(),
+                )),
+            );
+        } else if cond_ty != Type::Scalar(ElementType::Bool) {
             self.errors
                 .push("Condition in if expression must be of type bool (i1)".to_string());
         }
 
         let mut taken = None;
         if if_expr.is_comptime {
-            let tmp_env = self.consteval_snapshot();
-            if let Some(Value::Bool(b)) = self.eval_expr(&if_expr.cond, &tmp_env) {
+            if let Some(Value::Bool(b)) = self.eval_with_known_values(&if_expr.cond) {
                 taken = Some(b);
                 if b {
                     else_if_uses::forget_the_links_after(if_expr);
@@ -2483,9 +2513,7 @@ impl<'a> TypeChecker<'a> {
                 // A body that moves a capture can run only once.
                 let moved_capture = captured_vars
                     .iter()
-                    .find(|(name, ty)| {
-                        !matches!(ty, Type::Tensor(..)) && self.is_moved(name.as_ref())
-                    })
+                    .find(|(name, _)| self.is_moved(name.as_ref()))
                     .map(|(name, _)| name.clone());
                 if let Some(moved) = &moved_capture {
                     self.mono
@@ -2510,11 +2538,13 @@ impl<'a> TypeChecker<'a> {
                 let borrows: HashMap<crate::symbol::Symbol, bool> = captured_vars
                     .iter()
                     .filter_map(|(name, ty)| {
-                        if matches!(ty, Type::Tensor(..)) || self.is_moved(name.as_ref()) {
+                        if self.is_moved(name.as_ref()) {
                             None
                         } else if changed_in_body.contains(name.as_ref()) {
                             Some((name.clone(), true))
-                        } else if is_struct_like(ty) && !self.is_copy(ty) {
+                        } else if matches!(ty, Type::Tensor(..))
+                            || (is_struct_like(ty) && !self.is_copy(ty))
+                        {
                             Some((name.clone(), false))
                         } else {
                             None
@@ -2538,9 +2568,10 @@ impl<'a> TypeChecker<'a> {
                             self.drops_note_move(name.as_ref(), false);
                         }
                     }
-                    // A tensor is moved into the closure, as before.
+                    // A tensor that the body moves goes into the closure.
                     for (name, ty) in &captured_vars {
                         if matches!(ty, Type::Tensor(_, _, _))
+                            && !borrows.contains_key(name)
                             && (self.is_copy(ty)
                                 || !self.refuse_move_behind_ref(name, name, &e.span))
                         {

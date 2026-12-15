@@ -1,0 +1,15 @@
+// The program takes `b = &mut a`, then a `&` reborrow `c = &*b`, and assigns to `a` while `c` is
+// still in use.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/borrowck-imm-ref-to-mut-rec-field-issue-3162-c.rs.
+//
+// RUST: E0506
+// VX: E4002, E4009
+fn main() -> i32 {
+  let mut a = 3i64;
+  let b = &mut a;
+  let c = &*b;
+  a = 4i64;
+  println!("{}", *c);
+  *b = 5i64;
+  return 0;
+}

@@ -1,0 +1,27 @@
+// A method has a reference parameter `x`. Its body makes a new variable also named `x`, and
+// returns a reference to the new variable.
+// From rust-lang/rust 1.95.0 tests/ui/nll/issue-52534-1.rs.
+//
+// RUST: E0515
+// VX: accepts
+// DIFFERS: bug #5174: Vx takes the returned `&x` for the parameter `x`, but the local `x` hides
+//   the parameter.
+struct Test {
+  n : i64,
+}
+
+impl Test {
+  fn bar(self : &Self, x : &i64) -> &i64 {
+    let x = 22i64;
+    return &x;
+  }
+}
+
+fn main() -> i32 {
+  let t = Test {
+    n : 1i64
+  };
+  let a = 1i64;
+  println!("{}", *t.bar(&a));
+  return 0;
+}

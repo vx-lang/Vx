@@ -4,7 +4,7 @@
 // integers, so `true + true` would be `false`, as for two bools. `&`, `|` and `^` take lanes
 // of integers or bools, not of floats. The shifts take lanes of integers only, and `!` takes
 // lanes of integers or bools. `<<` and `!` refuse lanes of `usize`, because they could set the
-// top bit, which a `usize` never has. `%` does not take vectors yet.
+// top bit, which a `usize` never has. `%` takes only lanes of numbers.
 
 fn main() -> i32 {
   let a : <4 x i32> = splat(1);
@@ -15,8 +15,8 @@ fn main() -> i32 {
   let f : <4 x f32> = splat(1.5f32);
   // CHECK: Error[E3030] at {{.*}}.vx:[[@LINE+1]]:14: `&` takes two integers or bools, got <4 x f32> and <4 x f32>
   let _g = f & f;
-  // CHECK: Error[E3030] at {{.*}}.vx:[[@LINE+1]]:14: `%` does not take vectors yet, got <4 x i32> and <4 x i32>
-  let _r = a % b;
+  // CHECK: Error[E3030] at {{.*}}.vx:[[@LINE+1]]:14: `%` takes two numbers, got <4 x bool> and <4 x bool>
+  let _r = m % m;
   // CHECK: Error[E3030] at {{.*}}.vx:[[@LINE+1]]:14: `<<` takes two integers, got <4 x f32> and <4 x f32>
   let _s = f << f;
   // CHECK: Error[E3030] at {{.*}}.vx:[[@LINE+1]]:14: `>>` takes two integers, got <4 x bool> and <4 x bool>

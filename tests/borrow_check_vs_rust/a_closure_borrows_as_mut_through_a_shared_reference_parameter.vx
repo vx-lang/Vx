@@ -1,0 +1,20 @@
+// A function gets a `&` reference `x`. A closure inside it takes `&mut *x` and passes it to a
+// function that writes through it.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/borrowck-closures-mut-of-imm.rs.
+//
+// RUST: E0596
+// VX: E4006
+fn set(x : &mut i64) -> void {
+  *x = 4i64;
+}
+
+fn a(x : &i64) -> void {
+  let c1 = || set(&mut *x);
+  c1();
+}
+
+fn main() -> i32 {
+  let n = 1i64;
+  a(&n);
+  return 0;
+}

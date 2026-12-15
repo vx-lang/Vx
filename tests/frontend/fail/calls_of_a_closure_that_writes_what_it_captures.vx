@@ -1,0 +1,126 @@
+//===- calls_of_a_closure_that_writes_what_it_captures.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// A closure can write a value that it captures: a local that its body changes, or a `&mut`. A
+// call of such a closure borrows the closure as mutable. So two tasks cannot call it at the same
+// time, and no other code can call it while a task does.
+
+fn add_one(t : &mut Tensor<f32, [4]>) -> void {
+  t[0] = t[0] + 1.0;
+}
+
+// CHECK: Error[E4004] at {{.*}}calls_of_a_closure_that_writes_what_it_captures.vx:[[@LINE+11]]:7: Cannot call 'g' because it is already borrowed as mutable. The task from the `spawn` at line [[@LINE+7]] uses it at line [[@LINE+8]], and it is not joined yet. A task holds what it uses until its `join()`, or until the end of its `tasks` block.
+fn two_tasks_call_a_closure_that_adds() -> void {
+  let mut n : i64 = 0;
+  let g = | | -> void {
+    n += 1;
+  };
+  tasks {
+    spawn {
+      g();
+    };
+    spawn {
+      g();
+    };
+  };
+}
+
+// CHECK: Error[E4004] at {{.*}}calls_of_a_closure_that_writes_what_it_captures.vx:[[@LINE+10]]:5: Cannot call 'g' because it is already borrowed as mutable. The task from the `spawn` at line [[@LINE+7]] uses it at line [[@LINE+8]], and it is not joined yet. A task holds what it uses until its `join()`, or until the end of its `tasks` block.
+fn the_block_calls_the_closure_while_a_task_does() -> void {
+  let mut n : i64 = 0;
+  let g = | | -> void {
+    n += 1;
+  };
+  tasks {
+    spawn {
+      g();
+    };
+    g();
+  };
+}
+
+// CHECK: Error[E4004] at {{.*}}calls_of_a_closure_that_writes_what_it_captures.vx:[[@LINE+11]]:7: Cannot call 'g' because it is already borrowed as mutable. The task from the `spawn` at line [[@LINE+7]] uses it at line [[@LINE+8]], and it is not joined yet. A task holds what it uses until its `join()`, or until the end of its `tasks` block.
+fn two_tasks_call_a_closure_that_writes_a_tensor() -> void {
+  let mut t = Tensor<f32, [4]>::fill(0.0);
+  let g = | | -> void {
+    add_one(&mut t);
+  };
+  tasks {
+    spawn {
+      g();
+    };
+    spawn {
+      g();
+    };
+  };
+}
+
+// CHECK: Error[E4004] at {{.*}}calls_of_a_closure_that_writes_what_it_captures.vx:[[@LINE+12]]:7: Cannot call 'g' because it is already borrowed as mutable. The task from the `spawn` at line [[@LINE+8]] uses it at line [[@LINE+9]], and it is not joined yet. A task holds what it uses until its `join()`, or until the end of its `tasks` block.
+fn two_tasks_call_a_closure_that_holds_a_mut_reference() -> void {
+  let mut t = Tensor<f32, [4]>::fill(0.0);
+  let r = &mut t;
+  let g = | | -> void {
+    add_one(r);
+  };
+  tasks {
+    spawn {
+      g();
+    };
+    spawn {
+      g();
+    };
+  };
+}
+
+// A task copies `h`, a `&` reference to the closure. Two tasks that share a closure through `&`
+// can call it at the same time, so the closure must be `Sync`, and it is not.
+// CHECK: Error[E3055] at {{.*}}calls_of_a_closure_that_writes_what_it_captures.vx:[[@LINE+10]]:5: the task copies 'h' into itself, so its type '&{{Closure_[0-9]+}}' must be `Send`: '&{{Closure_[0-9]+}}' shares a '{{Closure_[0-9]+}}', which is not `Sync`: a call of the closure can write `r`, a value that it captures, so two tasks cannot call it at the same time
+// CHECK: Error[E3055] at {{.*}}calls_of_a_closure_that_writes_what_it_captures.vx:[[@LINE+12]]:5: the task copies 'h' into itself, so its type '&{{Closure_[0-9]+}}' must be `Send`: '&{{Closure_[0-9]+}}' shares a '{{Closure_[0-9]+}}', which is not `Sync`: a call of the closure can write `r`, a value that it captures, so two tasks cannot call it at the same time
+fn two_tasks_share_the_closure_through_a_reference() -> void {
+  let mut t = Tensor<f32, [4]>::fill(0.0);
+  let r = &mut t;
+  let g = | | -> void {
+    add_one(r);
+  };
+  let h = &g;
+  tasks {
+    spawn {
+      h();
+    };
+    spawn {
+      h();
+    };
+  };
+}
+
+// CHECK: Error[E4004] at {{.*}}calls_of_a_closure_that_writes_what_it_captures.vx:[[@LINE+7]]:3: Cannot call 'g' because it is already borrowed as mutable.
+fn a_call_while_a_mut_reference_to_the_closure_is_in_use() -> void {
+  let mut n : i64 = 0;
+  let mut g = | | -> void {
+    n += 1;
+  };
+  let h = &mut g;
+  g();
+  h();
+}
+
+// CHECK: Error[E4003] at {{.*}}calls_of_a_closure_that_writes_what_it_captures.vx:[[@LINE+7]]:3: Cannot call 'g' because it is also borrowed as immutable. The closure can write `n`, a value that it captures, so a call borrows 'g' as mutable.
+fn a_call_while_a_reference_to_the_closure_is_in_use() -> void {
+  let mut n : i64 = 0;
+  let g = | | -> void {
+    n += 1;
+  };
+  let h = &g;
+  g();
+  let _k = h;
+}
+
+fn main() -> i32 {
+  return 0;
+}

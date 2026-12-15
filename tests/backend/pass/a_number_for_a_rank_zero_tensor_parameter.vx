@@ -1,0 +1,64 @@
+//===- a_number_for_a_rank_zero_tensor_parameter.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A rank-0 tensor holds one value. A call can give a number to a function that takes one. The
+// number goes into a new tensor, and the function frees it. Each line checks one call: a number,
+// a variable, a method, and a call in a loop. Both code generators run the program.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s
+// RUN: vxc --legacy-codegen %s 2>&1 | FileCheck %s
+// CHECK-NOT: declined
+// CHECK: number true{{$}}
+// CHECK-NEXT: variable true{{$}}
+// CHECK-NEXT: method true{{$}}
+// CHECK-NEXT: loop 1000{{$}}
+
+fn plus_one(t : Tensor<i32, []>) -> Tensor<i32, []> {
+  return t + 1;
+}
+
+fn doubled(t : Tensor<i64, []>) -> Tensor<i64, []> {
+  let two : i64 = 2;
+  return t * two;
+}
+
+fn twice(t : Tensor<u8, []>) -> Tensor<u8, []> {
+  let two : u8 = 2;
+  return t * two;
+}
+
+struct Scale {
+  by : f32,
+}
+
+impl Scale {
+  fn scaled(self : &Scale, t : Tensor<f32, []>) -> Tensor<f32, []> {
+    return t * self.by;
+  }
+}
+
+fn main() -> i32 {
+  println!("number {}", plus_one(41) == 42);
+  let big : i64 = 3000000000;
+  let want : i64 = 6000000000;
+  println!("variable {}", doubled(big) == want);
+  let half = Scale {
+    by: 0.5
+  };
+  let x : f32 = 3.0;
+  println!("method {}", half.scaled(x) == 1.5);
+  let one : u8 = 1;
+  let two : u8 = 2;
+  let mut count : i32 = 0;
+  for i in 0..1000 {
+    if twice(one) == two {
+      count = count + 1;
+    }
+  }
+  println!("loop {}", count);
+  return 0;
+}

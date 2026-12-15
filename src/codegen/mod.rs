@@ -1,3 +1,4 @@
+pub mod element_op;
 pub mod flat;
 pub mod generator;
 pub mod lower;
@@ -35,6 +36,12 @@ use crate::syntax::*;
 /// The largest tensor that goes on the stack, in bytes. A larger one goes on the heap. It is the
 /// limit that `promoteOwnedBuffers` in `src/dialect/VxLowering.cpp` uses for a local tensor.
 pub const STACK_TENSOR_BYTES: u64 = 4096;
+
+/// What a program prints when a view that repeats elements gets where the elements of a tensor
+/// must be in one block of memory. The checker refuses each case it can see (E4018).
+pub(crate) const VIEW_NOT_IN_ONE_BLOCK: &str = "a view that repeats elements, such as a \
+    broadcast, went where the elements of a tensor must be in one block of memory. Pass a copy, \
+    made with .clone()";
 
 /// Whether a buffer with the extents `dims`, each element `elem_bytes` bytes, is at most
 /// `STACK_TENSOR_BYTES`. An extent known only when the program runs does not fit.
@@ -199,7 +206,7 @@ pub fn lower_to_llvm<'c>(context: &'c Context, module: &mut Module<'c>) -> Resul
     // the note on the copy of this pipeline in src/driver.rs. `vx-expand-narrow-floats` also runs
     // first, before a pass folds a conversion of a constant with MLIR's own rounding.
     let mut pipeline =
-        "builtin.module(vx-expand-narrow-floats,vx-count-callbacks,vx-libc-externs-to-llvm,vx-check-tensor-allocs,convert-vx-to-standard,vx-remove-unseen-drop-scopes,vx-check-integer-division,vx-check-tensor-sizes,vx-reorderable-reductions,vx-expand-narrow-floats,arith-expand{include-f8e8m0=true},vx-to-llvm,arith-expand{include-bf16=true},".to_string();
+        "builtin.module(vx-expand-narrow-floats,vx-count-callbacks,vx-libc-externs-to-llvm,vx-check-tensor-allocs,vx-check-integer-division,convert-vx-to-standard,vx-remove-unseen-drop-scopes,vx-check-tensor-sizes,vx-reorderable-reductions,vx-expand-narrow-floats,arith-expand{include-f8e8m0=true},vx-to-llvm,arith-expand{include-bf16=true},".to_string();
     // `vx-libc-externs-to-llvm` makes a program's `malloc` and `free` the `llvm.func` that
     // the task lowering and finalize-memref-to-llvm reuse, so neither declares a second one.
     // symbol-dce drops the declarations that nothing calls.

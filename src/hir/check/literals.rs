@@ -34,7 +34,47 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// `f32::sqrt` with no payload, where `f32` is a number type and not an enum: the method
+    /// `sqrt` of `f32` as a function value, as in Rust. The expression becomes the name of the
+    /// method's instance, `f32$sqrt`, which a call or `t.map(..)` uses as any function name.
+    fn method_of_a_number_as_a_value(&mut self, expr: &mut Expr) -> Option<Type> {
+        let Expr::EnumVariant(ev) = &*expr else {
+            return None;
+        };
+        if ev.payload.is_some()
+            || ev.type_args.as_ref().is_some_and(|args| !args.is_empty())
+            || self.env.enums.contains_key(ev.enum_name.as_ref())
+        {
+            return None;
+        }
+        let elem: ElementType = ev.enum_name.parse().ok()?;
+        let (method, span) = (ev.variant_name.clone(), ev.span);
+        let receiver = Type::Scalar(elem);
+        let mut mapping = HashMap::new();
+        let Some((generic_method, ib)) =
+            self.resolve_method_in_impls(&receiver, &method, &mut mapping)
+        else {
+            if !self.speculating {
+                self.errors
+                    .push(format!("`{receiver}` has no method `{method}`"));
+            }
+            return Some(Type::Unknown);
+        };
+        let (instance, name) =
+            self.instantiate_impl_method(&generic_method, &mapping, &receiver, &ib)?;
+        let params = instance.params.iter().map(|(_, t)| t.clone()).collect();
+        *expr = Expr::Identifier(IdentifierExpr::new(name.as_str().into(), span));
+        Some(Type::Function(
+            params,
+            Box::new(instance.return_type.clone()),
+            instance.is_unsafe,
+        ))
+    }
+
     pub(crate) fn check_enumvariant_expr(&mut self, expr: &mut Expr, consume: bool) -> Type {
+        if let Some(ty) = self.method_of_a_number_as_a_value(expr) {
+            return ty;
+        }
         match expr {
             Expr::EnumVariant(EnumVariantExpr {
                 enum_name,

@@ -1,0 +1,27 @@
+// A method gets `self` as `&mut`, and takes `&mut self`, a `&mut` borrow of the parameter
+// itself. The parameter has no `mut`.
+// From rust-lang/rust 1.95.0 tests/ui/nll/issue-51191.rs.
+//
+// RUST: E0596
+// VX: E4010
+struct Struct {
+  n : i64,
+}
+
+impl Struct {
+  fn bar(self : &mut Self) -> void {
+    self.n = 1i64;
+  }
+
+  fn mtblref(self : &mut Self) -> void {
+    (&mut self).bar();
+  }
+}
+
+fn main() -> i32 {
+  let mut s = Struct {
+    n : 0i64
+  };
+  s.mtblref();
+  return 0;
+}

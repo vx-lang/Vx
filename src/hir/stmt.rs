@@ -2550,6 +2550,8 @@ impl<'a> TypeChecker<'a> {
         value: &Expr,
         ty: &Type,
     ) {
+        // `h.join()` gives the value of the task, which the handle `h` holds.
+        let value = crate::syntax::task_join_handle(value).unwrap_or(value);
         if let Expr::Identifier(from) = value {
             if !self.speculating
                 && (self.type_can_hold_reference(ty) || matches!(ty, Type::Pointer(..)))
@@ -2747,6 +2749,10 @@ impl<'a> TypeChecker<'a> {
         if let Some(root) = self.read_only_root(lhs) {
             self.report_read_only(&root, "it cannot be assigned", &lhs.span());
         }
+        // `wide = t` gives the variable a new value and writes nothing through the view.
+        if !matches!(lhs, Expr::Identifier(_)) {
+            self.check_broadcast_not_written(lhs, "this writes to", &lhs.span());
+        }
         // `*v.at_mut(i) = x`, or `v[i] = x` through `IndexMut`, writes through a reference
         // the call returns and nothing keeps, so the borrow it makes ends with the statement.
         // The check is what turns `v[i]` into that call, so the place is looked at after it.
@@ -2791,8 +2797,12 @@ impl<'a> TypeChecker<'a> {
 
         // Recorded for code generation, as for a plain binary operator: `/=`, `%=` and
         // `>>=` need the sign that an MLIR integer does not carry.
-        if let (Some(slot), Type::Scalar(e) | Type::Simd(e, _)) = (operand_ty, &lhs_ty) {
-            *slot = Some(e.clone());
+        let element = match &lhs_ty {
+            Type::Scalar(e) | Type::Simd(e, _) => Some(e.clone()),
+            other => Self::as_tensor_operand(other).map(|(e, _, _)| e.clone()),
+        };
+        if let (Some(slot), Some(e)) = (operand_ty, element) {
+            *slot = Some(e);
         }
 
         let base = match &*lhs {
@@ -2928,8 +2938,15 @@ impl<'a> TypeChecker<'a> {
                     .expect("a field with a holder has a root"),
             );
         }
+        // `t += 10` on a tensor: a number with no written type takes the element type.
+        let expected = match Self::shaped_element(&lhs_ty) {
+            Some(e) if op.is_some() && crate::hir::expr::is_untyped_numeric_literal(rhs) => {
+                Type::Scalar(e)
+            }
+            _ => lhs_ty.clone(),
+        };
         let mut rhs_ty = self.check_whole_value(rhs, |c, e| {
-            c.check_expr_expecting(e, Some(lhs_ty.clone()), consume && !copies_into_tensor)
+            c.check_expr_expecting(e, Some(expected.clone()), consume && !copies_into_tensor)
         });
         self.borrow.overwritten_on_branch = prev_overwritten;
         if op.is_none() && projected {
@@ -2951,6 +2968,12 @@ impl<'a> TypeChecker<'a> {
         // `s += r` with `r : &i64` adds the number `r` points at, as `s + r` does.
         if op.is_some() && matches!(lhs_ty, Type::Scalar(_)) {
             if let Some(t) = Self::deref_number_operand(rhs, &rhs_ty) {
+                rhs_ty = t;
+            }
+        }
+        // `v *= 2.0` multiplies each lane of the vector `v`, as `v * 2.0` does.
+        if op.is_some() {
+            if let Some(t) = Self::splat_beside_vector(rhs, &rhs_ty, &lhs_ty) {
                 rhs_ty = t;
             }
         }
@@ -3016,10 +3039,14 @@ impl<'a> TypeChecker<'a> {
                 return false;
             }
         }
+        // `t += 2` on a tensor applies the number to each element, as `t + 2` does.
+        let number_beside_tensor = op.is_some_and(|o| *o != BinaryOp::MatMul)
+            && Self::number_beside_tensor(&lhs_ty, &rhs_ty);
         // A moved variable reads as `Unknown`, and E4001 already reported it. A place of type
         // `Unknown`, such as a lane with an index out of range, has its error too.
         if rhs_ty != Type::Unknown
             && lhs_ty != Type::Unknown
+            && !number_beside_tensor
             && !self.is_assignable(&lhs_ty, &rhs_ty)
         {
             // Named types and a location, like every other type error: this fires on a
@@ -3438,7 +3465,15 @@ impl<'a> TypeChecker<'a> {
         let prev_expected = self.expected_type.take();
         self.expected_type = Some(return_type.clone());
         self.consteval.comptime_return_is_value = matches!(&*expr, Expr::ComptimeBlock(_));
-        let ty = self.check_whole_value(expr, |c, e| c.check_expr_type_flag(e, consume));
+        // The parser writes the last `match` of a function as `return match ..`. A `void`
+        // function reads no value, so an arm can end with an `if` that has no `else`.
+        let unused = crate::syntax::is_void_ty(return_type)
+            && !crate::syntax::is_never_ty(return_type)
+            && self.current_return_type != Some(Type::Unknown);
+        let ty = self.check_whole_value(expr, |c, e| {
+            c.value_unused = unused;
+            c.check_expr_type_flag(e, consume)
+        });
         self.consteval.comptime_return_is_value = false;
         let ty = crate::hir::check::operators::round_narrow_arithmetic(expr, ty, Some(return_type));
         self.expected_type = prev_expected;
@@ -3559,6 +3594,8 @@ impl<'a> TypeChecker<'a> {
             at,
         } = assert;
         *at = Some(format!("{}:{}", self.file_name(), span.line));
+        // The check makes a closure the struct of its captures, which the prover cannot read.
+        let written = (**expr).clone();
         let ty = self.check_expr_type_flag(expr, consume);
         if ty != Type::Scalar(ElementType::Bool) {
             self.errors
@@ -3612,7 +3649,16 @@ impl<'a> TypeChecker<'a> {
         } else {
             // It's a standard dynamic assert, add it to our mathematical constraints
             // so we can prove future Verified<T> return conditions!
-            self.consteval.add_fact(*expr.clone());
+            // `range(a, b).all(f)` gives its facts from the condition as the program wrote it. A
+            // variable in scope hides a module `const` of its name in `a` and `b`.
+            let hides = |name: &crate::symbol::Symbol| self.lookup(name.as_ref()).is_some();
+            let expanded = self.expand_range_quantifiers(&written, &hides);
+            let fact = if expanded != written {
+                expanded
+            } else {
+                *expr.clone()
+            };
+            self.consteval.add_fact(fact);
         }
     }
 
@@ -3842,13 +3888,18 @@ impl<'a> TypeChecker<'a> {
 
     /// `contract`, a `requires` or an `ensures` of a function with the parameters `params`, with
     /// the value of each module `const` that it names. A parameter or an extent name with the
-    /// name of a `const` hides the `const`.
+    /// name of a `const` hides the `const`. Each `range(a, b).all(f)` with constant ends is
+    /// written out for each number first, while the contract is as the program wrote it.
     pub(crate) fn with_const_values(
         &self,
         contract: &Expr,
         params: &[(crate::symbol::Symbol, Type)],
     ) -> Expr {
         let extents = crate::syntax::types::extent_names(params);
+        let hides = |name: &crate::symbol::Symbol| {
+            params.iter().any(|(p, _)| p == name) || extents.iter().any(|(n, _, _)| n == name)
+        };
+        let contract = &self.expand_range_quantifiers(contract, &hides);
         let mut values = HashMap::new();
         crate::syntax::visit_expr(contract, &mut |e| {
             let Expr::Identifier(id) = e else {
@@ -4046,9 +4097,19 @@ impl<'a> TypeChecker<'a> {
             Ok(is_sat) => !is_sat, // If unsat, then the expression is proven (valid)
             Err(e) => {
                 if warn {
-                    self.errors.push_warning(format!("SMT solver error: {}", e));
+                    self.warn_about_the_solver(&e);
                 }
                 false
+            }
+        }
+    }
+
+    /// Warns that the solver gave no answer, for a proof that the program needs.
+    pub(crate) fn warn_about_the_solver(&mut self, e: &hir::prover::ProveError) {
+        match e {
+            hir::prover::ProveError::NoSolver(why) => self.errors.warn_no_solver(why.clone()),
+            hir::prover::ProveError::NoAnswer(why) => {
+                self.errors.push_warning(format!("SMT solver error: {why}"))
             }
         }
     }
@@ -4056,6 +4117,14 @@ impl<'a> TypeChecker<'a> {
     /// Whether the facts prove `goal`, whose sums and comparisons are of exact integers. A
     /// fact that the prover cannot express is left out, and `prove_expr` warns about it.
     pub(crate) fn prove_exact(&mut self, goal: &crate::hir::check::pointer_facts::Exact) -> bool {
+        self.try_prove_exact(goal) == Ok(true)
+    }
+
+    /// `prove_exact`, with the error of the solver when it gave no answer.
+    pub(crate) fn try_prove_exact(
+        &mut self,
+        goal: &crate::hir::check::pointer_facts::Exact,
+    ) -> Result<bool, hir::prover::ProveError> {
         let (mut prover, mut calls) = self.cached_proof_facts(false);
         let mut facts = Vec::new();
         let smt = self.lower_exact(goal, &mut prover, &mut calls, &mut facts);
@@ -4063,13 +4132,13 @@ impl<'a> TypeChecker<'a> {
             let _ = prover.add_constraint(fact, &|n| self.prover_int_type(n));
         }
         let Some(smt) = smt else {
-            return false;
+            return Ok(false);
         };
         if self.holds_by_form(goal, &mut prover, &mut calls, &mut facts) {
-            return true;
+            return Ok(true);
         }
         prover.add_smt(format!("(not {smt})"));
-        matches!(prover.prove(), Ok(false))
+        prover.prove().map(|sat| !sat)
     }
 
     /// Whether `goal` holds by its form, with no solver: each part of an `and`, or one part of an
