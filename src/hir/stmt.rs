@@ -3470,12 +3470,31 @@ impl<'a> TypeChecker<'a> {
         let unused = crate::syntax::is_void_ty(return_type)
             && !crate::syntax::is_never_ty(return_type)
             && self.current_return_type != Some(Type::Unknown);
+        // A `return` in a task gives the value of the task, as its last value does. So what takes
+        // that value holds the borrows of the returned value.
+        let task_value = self.tasks.value_target(self.mono.closure_depths.len());
+        let outer_target = task_value
+            .clone()
+            .map(|t| std::mem::replace(&mut self.current_assignment_target, t));
         let ty = self.check_whole_value(expr, |c, e| {
             c.value_unused = unused;
             c.check_expr_type_flag(e, consume)
         });
         self.consteval.comptime_return_is_value = false;
         let ty = crate::hir::check::operators::round_narrow_arithmetic(expr, ty, Some(return_type));
+        if let Some(outer) = outer_target {
+            if let Some(holder) = self
+                .current_assignment_target
+                .borrower()
+                .filter(|_| self.current_assignment_target.collects_borrows())
+            {
+                self.hold_borrows_of_stored_value_to(Some(holder.as_ref()), expr, &ty);
+                let held = self.borrows_held_by(&[holder.as_ref().into()]);
+                self.tasks
+                    .keep_returned_borrows(self.mono.closure_depths.len(), held);
+            }
+            self.current_assignment_target = outer;
+        }
         self.expected_type = prev_expected;
         self.prove_pointer_ensures(Some(expr), *span, "at this `return`");
         self.check_frame_escape_of_a_return(expr);
@@ -3509,9 +3528,11 @@ impl<'a> TypeChecker<'a> {
         // Any value that can hold a reference is asked, not only a bare one: a `&local`
         // returned inside a struct, or a closure that uses a local, dangles the same way.
         self.check_view_return(expr, &ty, span);
-        // A `return` in a closure ends only the closure's call, not the function around it.
+        // A `return` in a closure ends only the closure's call, not the function around it. The
+        // `let` of a task's handle checks what the value of the task points at.
         let closure_depth = self.mono.closure_depths.last().copied();
         if !self.speculating
+            && task_value.is_none()
             && self.type_can_hold_reference(&ty)
             && matches!(
                 self.ref_provenance_of(expr),
