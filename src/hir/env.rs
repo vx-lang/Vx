@@ -1191,6 +1191,9 @@ impl<'a> TypeChecker<'a> {
         let depth = self.scopes.len();
         let mut declared_here = std::collections::HashSet::new();
         if let Some(vars) = self.scopes.pop() {
+            for name in vars.keys() {
+                self.mark_prover_type_dirty(name);
+            }
             self.pointer_facts_end_scope(&vars);
             // After the scope, the name is an outer variable, or no variable. One pass over the
             // facts ends the facts about every variable of the scope.
@@ -1363,6 +1366,7 @@ impl<'a> TypeChecker<'a> {
         }
         // Nor do the facts about the old one, such as an outer `y == 1` under `Some(y)`.
         self.forget_value_facts_about(&name);
+        self.mark_prover_type_dirty(&name);
         let current_top = self.active_topology.clone();
         if let Some(scope) = self.scopes.last_mut() {
             scope.insert(name.into(), (ty, current_top));
@@ -2834,6 +2838,10 @@ impl<'a> TypeChecker<'a> {
         self.current_package = prev_package;
         self.consteval.constraints = prev_constraints;
         self.proof_cache = prev_proof_cache;
+        // The body changed the scopes and put them back. Check each type the cache read again.
+        if let Some(cache) = &mut self.proof_cache {
+            cache.mark_all_types_dirty();
+        }
         self.declared_names = prev_declared_names;
         self.fact_change_frames = prev_fact_change_frames;
         self.pointer_facts_leave_body(prev_pointer_state);

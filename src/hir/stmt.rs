@@ -24,33 +24,53 @@ pub(crate) struct ValuesBeforeACall {
     scopes: HashMap<crate::symbol::Symbol, usize>,
 }
 
-/// Facts lowered for the current function. Goals only modify a copy of the prover.
-#[derive(Clone)]
+/// The integer type of an expression, and whether its range is a fact, as `prover_int_type`
+/// gives it.
+type ProverIntType = Option<(ElementType, bool)>;
+
+/// The facts of the current function, lowered for the prover. A new fact is lowered once, and a
+/// change of the facts or of a type that a fact used undoes only the facts from that point on. A
+/// goal changes the prover only until `with_cached_proof_facts` rolls it back.
 pub(crate) struct ProofCache {
+    /// The facts that `prover` holds.
     facts: crate::hir::fact_list::FactList,
-    types: Vec<(Expr, Option<(ElementType, bool)>)>,
+    /// For each fact of `facts`, the size of the cache before the fact was lowered.
+    entries: Vec<CachedFactEntry>,
     prover: hir::prover::SmtProver,
     calls: CallNames,
     warnings: Vec<String>,
     ranges: RangeFacts,
+    types: TypeDependencies,
+    /// What the checker held at the last sync, to see a change that `types` does not record.
+    cached_return_type: Option<Type>,
+    cached_declared_names_len: usize,
+    cached_params_len: usize,
+    cached_extent_homes_len: usize,
+    cached_body_values: Vec<Option<ElementType>>,
 }
 
 impl Default for ProofCache {
     fn default() -> Self {
         Self {
             facts: Default::default(),
-            types: Vec::new(),
+            entries: Vec::new(),
             prover: hir::prover::SmtProver::new(),
             calls: CallNames::default(),
             warnings: Vec::new(),
             ranges: RangeFacts::default(),
+            types: TypeDependencies::default(),
+            cached_return_type: None,
+            cached_declared_names_len: 0,
+            cached_params_len: 0,
+            cached_extent_homes_len: 0,
+            cached_body_values: Vec::new(),
         }
     }
 }
 
 /// The facts about a range whose ends are not constants, which each proof writes out for the
 /// numbers that it reads.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Debug, PartialEq)]
 pub(crate) struct RangeFacts {
     /// Each fact `$all(a, b, v, c)`.
     quantified: Vec<Expr>,
@@ -60,8 +80,249 @@ pub(crate) struct RangeFacts {
     witnesses: usize,
 }
 
+/// The size of a `RangeFacts` at one moment. `RangeFacts::rollback` goes back to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RangeFactsCheckpoint {
+    quantified_len: usize,
+    reads_len: usize,
+    witnesses: usize,
+}
+
+impl RangeFacts {
+    fn checkpoint(&self) -> RangeFactsCheckpoint {
+        RangeFactsCheckpoint {
+            quantified_len: self.quantified.len(),
+            reads_len: self.reads.len(),
+            witnesses: self.witnesses,
+        }
+    }
+
+    fn rollback(&mut self, cp: RangeFactsCheckpoint) {
+        self.quantified.truncate(cp.quantified_len);
+        self.reads.truncate(cp.reads_len);
+        self.witnesses = cp.witnesses;
+    }
+}
+
 /// The most facts that one proof writes out from the facts `$all(..)`.
 const MAX_RANGE_INSTANCES: usize = 256;
+
+/// The size of a `ProofCache` before one of its facts was lowered.
+#[derive(Clone, Copy)]
+struct CachedFactEntry {
+    prover_cp: hir::prover::ProverCheckpoint,
+    calls_cp: CallNamesCheckpoint,
+    ranges_cp: RangeFactsCheckpoint,
+    warnings_len: usize,
+    id_dep_log_len: usize,
+    other_deps_len: usize,
+    param_deps_len: usize,
+}
+
+/// A type that the lowering of a fact read, of an expression that is not a name.
+struct OtherDependency {
+    /// The first fact that read it.
+    fact: usize,
+    expr: Expr,
+    ty: ProverIntType,
+    /// Structural key of the parts that `check_expr_type_probe` reads, for O(1) deduplication.
+    key: String,
+    /// The names in `expr` whose bindings `check_expr_type_probe` reads.
+    names: Box<[crate::symbol::Symbol]>,
+}
+
+/// Encodes the parts of `e` that `check_expr_type_probe` inspects, and collects the variable and
+/// callee names whose bindings it reads. Two expressions with one key always get the same type in
+/// one checker state.
+fn write_probe_key(
+    e: &Expr,
+    key: &mut crate::syntax::identity::SemanticKey,
+    names: &mut Vec<crate::symbol::Symbol>,
+) {
+    match e {
+        Expr::Identifier(id) => {
+            names.push(id.name.clone());
+            key.atom("id", &id.name);
+        }
+        Expr::Borrow(b) => {
+            key.begin(if b.is_mut { "mutref" } else { "ref" });
+            write_probe_key(&b.expr, key, names);
+            key.end();
+        }
+        Expr::Dereference(d) => {
+            key.begin("deref");
+            write_probe_key(&d.expr, key, names);
+            key.end();
+        }
+        Expr::MemberAccess(m) => {
+            key.begin("member");
+            write_probe_key(&m.base, key, names);
+            key.atom("field", &m.member);
+            key.end();
+        }
+        Expr::StructInit(s) => {
+            key.atom("struct", &s.name);
+        }
+        Expr::IndexAccess(ix) => {
+            key.begin(if matches!(&*ix.index, Expr::Range(_)) {
+                "slice"
+            } else {
+                "index"
+            });
+            write_probe_key(&ix.base, key, names);
+            key.end();
+        }
+        Expr::AsCast(c) => {
+            key.atom("cast", format_args!("{:?}", c.target_ty));
+        }
+        Expr::FunctionCall(fc) => {
+            names.push(fc.name.clone());
+            key.atom("call", &fc.name);
+        }
+        _ => {
+            key.atom("other", "");
+        }
+    }
+}
+
+/// The types that the lowered facts read. When a type changes, the facts from the first fact
+/// that read it on must be lowered again.
+#[derive(Default)]
+struct TypeDependencies {
+    /// The type of each name that a fact read, and the first fact that read it.
+    id_deps: rustc_hash::FxHashMap<crate::symbol::Symbol, (usize, ProverIntType)>,
+    /// The keys of `id_deps`, in the order they were added, so that a rollback can remove them.
+    id_dep_log: Vec<crate::symbol::Symbol>,
+    /// The parameter names in `id_deps`, whose range depends on `declared_names`.
+    param_deps: Vec<crate::symbol::Symbol>,
+    other_deps: Vec<OtherDependency>,
+    /// Keys of `other_deps`, so repeated expressions deduplicate in O(1).
+    other_keys: rustc_hash::FxHashSet<String>,
+    /// The positions in `other_deps` of the expressions that each name is in.
+    other_by_name: rustc_hash::FxHashMap<crate::symbol::Symbol, Vec<usize>>,
+    /// The names of `id_deps` and `other_by_name` whose type may have changed since the last
+    /// sync.
+    dirty_names: rustc_hash::FxHashSet<crate::symbol::Symbol>,
+    /// Each type may have changed since the last sync.
+    force_recheck_types: bool,
+}
+
+impl TypeDependencies {
+    /// Notes that the fact at `fact` read the type `ty` of `e`. `is_param` says whether a name is
+    /// a parameter.
+    fn record(&mut self, fact: usize, e: &Expr, ty: &ProverIntType, is_param: bool) {
+        match e {
+            Expr::Identifier(id) => {
+                // A type does not change during a sync, so the first read is enough.
+                if self.id_deps.contains_key(&id.name) {
+                    return;
+                }
+                self.id_deps.insert(id.name.clone(), (fact, ty.clone()));
+                self.id_dep_log.push(id.name.clone());
+                if is_param {
+                    self.param_deps.push(id.name.clone());
+                }
+            }
+            // Only these non-identifier forms can get a scope- or table-dependent scalar type
+            // from `check_expr_type_probe`.
+            Expr::Dereference(_)
+            | Expr::MemberAccess(_)
+            | Expr::IndexAccess(_)
+            | Expr::FunctionCall(_) => {
+                let mut key = crate::syntax::identity::SemanticKey::default();
+                let mut names = Vec::new();
+                write_probe_key(e, &mut key, &mut names);
+                // An expression with no names does not depend on any variable or scope.
+                if names.is_empty() {
+                    return;
+                }
+                let key = key.finish();
+                if self.other_keys.contains(&key) {
+                    return;
+                }
+                names.sort();
+                names.dedup();
+                let at = self.other_deps.len();
+                for name in &names {
+                    self.other_by_name.entry(name.clone()).or_default().push(at);
+                }
+                self.other_keys.insert(key.clone());
+                self.other_deps.push(OtherDependency {
+                    fact,
+                    expr: e.clone(),
+                    ty: ty.clone(),
+                    key,
+                    names: names.into_boxed_slice(),
+                });
+            }
+            _ => {
+                debug_assert!(
+                    ty.is_none() || matches!(e, Expr::AsCast(_)),
+                    "a new expression kind in check_expr_type_probe must be tracked here"
+                );
+            }
+        }
+    }
+
+    fn mark_dirty(&mut self, name: &str) {
+        if self.id_deps.contains_key(name) || self.other_by_name.contains_key(name) {
+            self.dirty_names.insert(name.into());
+        }
+    }
+
+    /// Removes the types that the facts from `entry` on read.
+    fn rollback(&mut self, entry: &CachedFactEntry) {
+        for name in self.id_dep_log.drain(entry.id_dep_log_len..) {
+            self.id_deps.remove(&name);
+        }
+        self.param_deps.truncate(entry.param_deps_len);
+        let len = entry.other_deps_len;
+        for dep in self.other_deps.drain(len..) {
+            self.other_keys.remove(&dep.key);
+            for name in dep.names.iter() {
+                // An earlier expression of the rollback may have removed each position already.
+                let Some(positions) = self.other_by_name.get_mut(name) else {
+                    continue;
+                };
+                positions.truncate(positions.partition_point(|&at| at < len));
+                if positions.is_empty() {
+                    self.other_by_name.remove(name);
+                }
+            }
+        }
+    }
+}
+
+impl ProofCache {
+    /// The size of the cache now, for the fact that is lowered next.
+    fn entry(&self) -> CachedFactEntry {
+        CachedFactEntry {
+            prover_cp: self.prover.checkpoint(),
+            calls_cp: self.calls.checkpoint(),
+            ranges_cp: self.ranges.checkpoint(),
+            warnings_len: self.warnings.len(),
+            id_dep_log_len: self.types.id_dep_log.len(),
+            other_deps_len: self.types.other_deps.len(),
+            param_deps_len: self.types.param_deps.len(),
+        }
+    }
+
+    /// Undoes the lowering of each fact from `keep` on.
+    fn rollback_to(&mut self, keep: usize) {
+        let entry = self.entries[keep];
+        self.entries.truncate(keep);
+        self.prover.rollback(entry.prover_cp);
+        self.calls.rollback(entry.calls_cp);
+        self.ranges.rollback(entry.ranges_cp);
+        self.warnings.truncate(entry.warnings_len);
+        self.types.rollback(&entry);
+    }
+
+    /// Each type that a fact read may have changed, such as after a `CheckerSnapshot::restore`.
+    pub(crate) fn mark_all_types_dirty(&mut self) {
+        self.types.force_recheck_types = true;
+    }
+}
 
 /// How deep the prover follows calls in the `ensures` of a callee. Past this depth a call gets
 /// a name but no facts, so a contract that calls its own function cannot add facts forever.
@@ -76,6 +337,36 @@ pub(crate) struct CallNames {
     same_value: HashMap<String, Expr>,
     /// How many callee `ensures` the call being named is inside.
     depth: usize,
+    /// The keys of `same_value`, in the order they were added, so that a rollback can remove them.
+    added_same_value: Vec<String>,
+}
+
+/// The size of a `CallNames` at one moment. `CallNames::rollback` goes back to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CallNamesCheckpoint {
+    count: usize,
+    added_len: usize,
+}
+
+impl CallNames {
+    pub(crate) fn checkpoint(&self) -> CallNamesCheckpoint {
+        CallNamesCheckpoint {
+            count: self.count,
+            added_len: self.added_same_value.len(),
+        }
+    }
+
+    pub(crate) fn rollback(&mut self, cp: CallNamesCheckpoint) {
+        assert_eq!(
+            self.depth, 0,
+            "a rollback of the call names inside a callee `ensures`"
+        );
+        assert!(cp.count <= self.count && cp.added_len <= self.added_same_value.len());
+        self.count = cp.count;
+        for key in self.added_same_value.drain(cp.added_len..) {
+            self.same_value.remove(&key);
+        }
+    }
 }
 
 /// See [`TypeChecker::save_flow_state`].
@@ -832,6 +1123,7 @@ impl<'a> TypeChecker<'a> {
         // Track declared variables for W1001 (unused variable) and W1004 (`mut` never needed)
         self.declared_vars.push((name.clone(), *span));
         self.declared_names.insert(name.clone());
+        self.mark_prover_type_dirty(name);
         if *_is_mut {
             self.declared_mut_vars.push((name.clone(), *span));
         }
@@ -3862,6 +4154,7 @@ impl<'a> TypeChecker<'a> {
                     if let Some(name) = calls.same_value.get(&key) {
                         return name.clone();
                     }
+                    calls.added_same_value.push(key.clone());
                     calls.same_value.insert(key, result.clone());
                 }
                 if let Some((params, return_type, ensures)) =
@@ -4130,26 +4423,107 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Reuse the lowered prefix only while its expressions and type dependencies still agree.
-    fn cached_proof_facts(&mut self, warn: bool) -> (hir::prover::SmtProver, CallNames) {
-        let mut cache = self.proof_cache.take().unwrap_or_default();
-        let valid = self.consteval.constraints.starts_with(&cache.facts)
-            && cache
-                .types
-                .iter()
-                .all(|(e, ty)| self.prover_int_type(e) == *ty);
-        if !valid {
-            cache = ProofCache::default();
+    /// Notes that the type of the name `name` may have changed, so that the proof cache checks
+    /// the facts that read it.
+    pub(crate) fn mark_prover_type_dirty(&mut self, name: &str) {
+        if let Some(cache) = &mut self.proof_cache {
+            cache.types.mark_dirty(name);
         }
-        for constraint in self.consteval.constraints.iter_from(cache.facts.len()) {
-            cache.facts.push(constraint.clone());
+    }
+
+    /// The first fact of `cache` whose lowering read a type that is not the type now, or
+    /// `keep` when there is none before it.
+    fn first_fact_with_a_changed_type(&self, cache: &mut ProofCache, mut keep: usize) -> usize {
+        let name_type = |name: &crate::symbol::Symbol| {
+            self.prover_int_type(&Expr::Identifier(IdentifierExpr::new(
+                name.clone(),
+                Span::default(),
+            )))
+        };
+        let types = &mut cache.types;
+        if cache.cached_return_type != self.current_return_type {
+            types.mark_dirty("return");
+        }
+        if cache.cached_body_values != self.body_values {
+            let len = cache.cached_body_values.len().max(self.body_values.len());
+            for i in 0..len {
+                if cache.cached_body_values.get(i) != self.body_values.get(i) {
+                    types.mark_dirty(&format!("$body_{i}"));
+                }
+            }
+        }
+        if cache.cached_params_len != self.borrow.current_params.len()
+            || cache.cached_extent_homes_len != self.extent_homes.len()
+        {
+            types.force_recheck_types = true;
+        }
+        if std::mem::take(&mut types.force_recheck_types) {
+            types.dirty_names.clear();
+            for (name, (fact, ty)) in &types.id_deps {
+                if *fact < keep && name_type(name) != *ty {
+                    keep = *fact;
+                }
+            }
+            for dep in &types.other_deps {
+                if dep.fact < keep && self.prover_int_type(&dep.expr) != dep.ty {
+                    keep = dep.fact;
+                }
+            }
+            return keep;
+        }
+        for name in std::mem::take(&mut types.dirty_names) {
+            if let Some((fact, ty)) = types.id_deps.get(&name) {
+                if *fact < keep && name_type(&name) != *ty {
+                    keep = *fact;
+                }
+            }
+            for &at in types.other_by_name.get(&name).into_iter().flatten() {
+                let dep = &types.other_deps[at];
+                if dep.fact < keep && self.prover_int_type(&dep.expr) != dep.ty {
+                    keep = dep.fact;
+                }
+            }
+        }
+        // A new name in `declared_names` can hide a parameter, which then has no range.
+        if cache.cached_declared_names_len != self.declared_names.len() {
+            for name in &types.param_deps {
+                let (fact, ty) = &types.id_deps[name];
+                if *fact < keep && name_type(name) != *ty {
+                    keep = *fact;
+                }
+            }
+        }
+        keep
+    }
+
+    /// Brings `cache` to the facts of the checker. It keeps the lowering of the first facts that
+    /// the cache shares with the checker and whose types did not change, and lowers the rest.
+    fn sync_proof_cache(&self, cache: &mut ProofCache) {
+        let constraints = &self.consteval.constraints;
+        let old_len = cache.entries.len();
+        assert_eq!(old_len, cache.facts.len(), "one entry for each cached fact");
+        let keep = constraints.shared_prefix_len(&cache.facts).min(old_len);
+        let keep = self.first_fact_with_a_changed_type(cache, keep);
+        if keep < old_len {
+            cache.rollback_to(keep);
+        }
+        for (at, constraint) in (keep..).zip(constraints.iter_from(keep)) {
+            let entry = cache.entry();
+            cache.entries.push(entry);
             if read_lost_invariant(constraint).is_some() {
                 continue;
             }
             let types = std::cell::RefCell::new(&mut cache.types);
             let type_of = |e: &Expr| {
+                if let Expr::Identifier(id) = e {
+                    if let Some((_, ty)) = types.borrow().id_deps.get(&id.name) {
+                        return ty.clone();
+                    }
+                }
                 let ty = self.prover_int_type(e);
-                types.borrow_mut().push((e.clone(), ty.clone()));
+                let is_param = matches!(e, Expr::Identifier(id)
+                    if self.borrow.current_params.contains_key(&id.name));
+                types.borrow_mut().record(at, e, &ty, is_param);
                 ty
             };
             let typed = hir::prover::with_integer_types(constraint, &type_of);
@@ -4166,6 +4540,28 @@ impl<'a> TypeChecker<'a> {
                 cache.warnings.extend(warnings);
             }
         }
+        if keep < old_len || constraints.len() > old_len || !cache.facts.same_lineage(constraints) {
+            cache.facts.sync_from(constraints, keep);
+        }
+        assert_eq!(cache.entries.len(), constraints.len());
+        cache.cached_return_type = self.current_return_type.clone();
+        cache.cached_declared_names_len = self.declared_names.len();
+        cache.cached_params_len = self.borrow.current_params.len();
+        cache.cached_extent_homes_len = self.extent_homes.len();
+        if cache.cached_body_values != self.body_values {
+            cache.cached_body_values = self.body_values.clone();
+        }
+    }
+
+    /// Runs `f` with the prover, the call names, and the range facts of the checker. What `f` adds
+    /// to them, such as a goal, is gone afterwards.
+    fn with_cached_proof_facts<R>(
+        &mut self,
+        warn: bool,
+        f: impl FnOnce(&mut Self, &mut hir::prover::SmtProver, &mut CallNames, &mut RangeFacts) -> R,
+    ) -> R {
+        let mut cache = self.proof_cache.take().unwrap_or_default();
+        self.sync_proof_cache(&mut cache);
         if warn {
             for what in &cache.warnings {
                 self.errors.push_warning(format!(
@@ -4173,14 +4569,15 @@ impl<'a> TypeChecker<'a> {
                 ));
             }
         }
-        let result = (cache.prover.clone(), cache.calls.clone());
+        let prover_cp = cache.prover.checkpoint();
+        let calls_cp = cache.calls.checkpoint();
+        let ranges_cp = cache.ranges.checkpoint();
+        let result = f(self, &mut cache.prover, &mut cache.calls, &mut cache.ranges);
+        cache.prover.rollback(prover_cp);
+        cache.calls.rollback(calls_cp);
+        cache.ranges.rollback(ranges_cp);
         self.proof_cache = Some(cache);
         result
-    }
-
-    /// The facts about ranges of the facts that `cached_proof_facts` added last.
-    fn cached_range_facts(&self) -> RangeFacts {
-        (self.proof_cache.as_ref()).map_or_else(RangeFacts::default, |c| c.ranges.clone())
     }
 
     /// Adds `fact`, whose calls have names, to `prover`, and returns why each part of it that the
@@ -4292,7 +4689,7 @@ impl<'a> TypeChecker<'a> {
     /// too, and the proof writes that one out once more.
     fn write_out_ranges(
         &self,
-        ranges: RangeFacts,
+        ranges: &RangeFacts,
         witnesses: &[String],
         prover: &mut hir::prover::SmtProver,
         calls: &mut CallNames,
@@ -4300,7 +4697,7 @@ impl<'a> TypeChecker<'a> {
         use crate::hir::check::range_quantifiers::{quantifier, Candidate};
         let mut warnings = Vec::new();
         let mut made = 0;
-        let mut level = ranges.quantified;
+        let mut level = ranges.quantified.clone();
         let mut more = RangeFacts {
             witnesses: ranges.witnesses + witnesses.len(),
             ..RangeFacts::default()
@@ -4363,47 +4760,40 @@ impl<'a> TypeChecker<'a> {
                 }
             }
         }
-        let (mut prover, mut calls) = self.cached_proof_facts(warn);
-        let mut ranges = self.cached_range_facts();
-        let mut facts = Vec::new();
-        let goal = self.abstract_calls(expr, &mut calls, &mut facts);
-        let mut warnings = Vec::new();
-        let type_of = |e: &Expr| self.prover_int_type(e);
-        for fact in facts {
-            let left_out =
-                self.add_fact_with_ranges(fact, &mut prover, &mut calls, &mut ranges, &type_of);
-            warnings.extend(left_out);
-        }
-        let mut witnesses = Vec::new();
-        if crate::hir::check::range_quantifiers::has_a_range(&goal) || !ranges.quantified.is_empty()
-        {
+        self.with_cached_proof_facts(warn, |this, prover, calls, ranges| {
             let mut facts = Vec::new();
-            let goal = &self.goal_with_ranges(
-                goal.clone(),
-                &mut ranges,
-                &mut witnesses,
-                &mut calls,
-                &mut facts,
-                true,
-            );
+            let goal = this.abstract_calls(expr, calls, &mut facts);
+            let mut warnings = Vec::new();
+            let type_of = |e: &Expr| this.prover_int_type(e);
             for fact in facts {
-                let left_out =
-                    self.add_fact_with_ranges(fact, &mut prover, &mut calls, &mut ranges, &type_of);
+                let left_out = this.add_fact_with_ranges(fact, prover, calls, ranges, &type_of);
                 warnings.extend(left_out);
             }
-            crate::hir::check::range_quantifiers::element_reads(goal, &mut ranges.reads, None);
-            let left_out = self.write_out_ranges(ranges, &witnesses, &mut prover, &mut calls);
-            warnings.extend(left_out);
-            return self.finish_proof(goal.clone(), prover, warnings, warn);
-        }
-        self.finish_proof(goal, prover, warnings, warn)
+            let mut witnesses = Vec::new();
+            if crate::hir::check::range_quantifiers::has_a_range(&goal)
+                || !ranges.quantified.is_empty()
+            {
+                let mut facts = Vec::new();
+                let goal =
+                    this.goal_with_ranges(goal, ranges, &mut witnesses, calls, &mut facts, true);
+                for fact in facts {
+                    let left_out = this.add_fact_with_ranges(fact, prover, calls, ranges, &type_of);
+                    warnings.extend(left_out);
+                }
+                crate::hir::check::range_quantifiers::element_reads(&goal, &mut ranges.reads, None);
+                let left_out = this.write_out_ranges(ranges, &witnesses, prover, calls);
+                warnings.extend(left_out);
+                return this.finish_proof(goal, prover, warnings, warn);
+            }
+            this.finish_proof(goal, prover, warnings, warn)
+        })
     }
 
     /// Proves `goal` from the facts of `prover`, and reports `warnings` when `warn` is true.
     fn finish_proof(
         &mut self,
         goal: Expr,
-        mut prover: hir::prover::SmtProver,
+        prover: &mut hir::prover::SmtProver,
         warnings: Vec<String>,
         warn: bool,
     ) -> bool {
@@ -4467,20 +4857,21 @@ impl<'a> TypeChecker<'a> {
         &mut self,
         goal: &crate::hir::check::pointer_facts::Exact,
     ) -> Result<bool, hir::prover::ProveError> {
-        let (mut prover, mut calls) = self.cached_proof_facts(false);
-        let mut facts = Vec::new();
-        let smt = self.lower_exact(goal, &mut prover, &mut calls, &mut facts);
-        for fact in &facts {
-            let _ = prover.add_constraint(fact, &|n| self.prover_int_type(n));
-        }
-        let Some(smt) = smt else {
-            return Ok(false);
-        };
-        if self.holds_by_form(goal, &mut prover, &mut calls, &mut facts) {
-            return Ok(true);
-        }
-        prover.add_smt(format!("(not {smt})"));
-        prover.prove().map(|sat| !sat)
+        self.with_cached_proof_facts(false, |this, prover, calls, _| {
+            let mut facts = Vec::new();
+            let smt = this.lower_exact(goal, prover, calls, &mut facts);
+            for fact in &facts {
+                let _ = prover.add_constraint(fact, &|n| this.prover_int_type(n));
+            }
+            let Some(smt) = smt else {
+                return Ok(false);
+            };
+            if this.holds_by_form(goal, prover, calls, &mut facts) {
+                return Ok(true);
+            }
+            prover.add_smt(format!("(not {smt})"));
+            prover.prove().map(|sat| !sat)
+        })
     }
 
     /// Whether `goal` holds by its form, with no solver: each part of an `and`, or one part of an
@@ -5684,6 +6075,74 @@ mod proof_cache_tests {
         Expr::Identifier(IdentifierExpr::new(name.into(), Span::default()))
     }
 
+    fn compare(lhs: Expr, op: RelationalOp, rhs: Expr) -> Expr {
+        Expr::RelationalOp(RelationalOpExpr::new(
+            Box::new(lhs),
+            op,
+            Box::new(rhs),
+            Span::default(),
+        ))
+    }
+
+    fn number(value: &str) -> Expr {
+        Expr::Number(NumberExpr::new(value.into(), None, Span::default()))
+    }
+
+    fn binary(lhs: Expr, op: BinaryOp, rhs: Expr) -> Expr {
+        Expr::BinaryOp(BinaryOpExpr::new(
+            Box::new(lhs),
+            op,
+            Box::new(rhs),
+            Span::default(),
+        ))
+    }
+
+    /// The prover of the cache, after the cache took the facts of the checker.
+    fn cached_prover(checker: &mut TypeChecker<'_>) -> hir::prover::SmtProver {
+        checker.with_cached_proof_facts(false, |_, prover, _, _| prover.clone())
+    }
+
+    /// Whether the prover of the cache has the fact `name`.
+    fn has_condition(prover: &mut hir::prover::SmtProver, name: &str) -> bool {
+        let smt = prover.lower_term(&condition(name), &|_| None).unwrap();
+        prover.has_fact(&smt)
+    }
+
+    /// Checks that the cache holds the query and range facts that a new cache would build for the
+    /// checker now.
+    fn assert_the_cache_is_up_to_date(checker: &mut TypeChecker<'_>, when: &str) {
+        let cached = cached_prover(checker).query_for_tests();
+        let cached_ranges = checker
+            .proof_cache
+            .as_ref()
+            .expect("a cache")
+            .ranges
+            .clone();
+        let kept = checker.proof_cache.take();
+        let fresh = cached_prover(checker).query_for_tests();
+        let fresh_ranges = checker
+            .proof_cache
+            .as_ref()
+            .expect("a cache")
+            .ranges
+            .clone();
+        checker.proof_cache = kept;
+        assert_eq!(cached, fresh, "{when}");
+        assert_eq!(cached_ranges, fresh_ranges, "{when} (ranges)");
+    }
+
+    /// Adds a warning to the cache. The warning stays only while the cache keeps each fact it
+    /// lowered so far.
+    fn add_marker(checker: &mut TypeChecker<'_>) {
+        let cache = checker.proof_cache.as_mut().expect("a cache");
+        cache.warnings.push("marker".into());
+    }
+
+    fn has_marker(checker: &TypeChecker<'_>) -> bool {
+        let cache = checker.proof_cache.as_ref().expect("a cache");
+        cache.warnings.iter().any(|w| w == "marker")
+    }
+
     #[test]
     fn a_failed_goal_does_not_become_a_fact_of_the_next_proof() {
         with_checker(|checker| {
@@ -5713,26 +6172,27 @@ mod proof_cache_tests {
     fn proof_cache_reuses_appended_facts_and_discards_rewritten_facts() {
         with_checker(|checker| {
             checker.consteval.add_fact(condition("a"));
-            checker.cached_proof_facts(false);
-            // A marker survives only when the existing cache is reused.
-            checker
-                .proof_cache
-                .as_mut()
-                .unwrap()
-                .warnings
-                .push("marker".into());
+            cached_prover(checker);
+            add_marker(checker);
             checker.consteval.add_fact(condition("b"));
-            let (mut prover, _) = checker.cached_proof_facts(false);
-            assert_eq!(checker.proof_cache.as_ref().unwrap().warnings, ["marker"]);
-            let b = prover.lower_term(&condition("b"), &|_| None).unwrap();
-            assert!(prover.has_fact(&b), "the new fact must be lowered");
+            let mut prover = cached_prover(checker);
+            assert!(
+                has_marker(checker),
+                "the cache lowered the first fact again"
+            );
+            assert!(
+                has_condition(&mut prover, "b"),
+                "the new fact must be lowered"
+            );
             checker
                 .consteval
                 .constraints
                 .set(0, Fact::new(condition("c")));
-            let (mut prover, _) = checker.cached_proof_facts(false);
-            let a = prover.lower_term(&condition("a"), &|_| None).unwrap();
-            assert!(!prover.has_fact(&a), "a rewritten fact must be removed");
+            let mut prover = cached_prover(checker);
+            assert!(
+                !has_condition(&mut prover, "a"),
+                "a rewritten fact must be removed"
+            );
         });
     }
 
@@ -5740,11 +6200,122 @@ mod proof_cache_tests {
     fn proof_cache_discards_facts_after_truncation() {
         with_checker(|checker| {
             checker.consteval.add_fact(condition("a"));
-            checker.cached_proof_facts(false);
+            cached_prover(checker);
             checker.consteval.constraints.clear();
-            let (mut prover, _) = checker.cached_proof_facts(false);
-            let a = prover.lower_term(&condition("a"), &|_| None).unwrap();
-            assert!(!prover.has_fact(&a), "a removed fact must not survive");
+            let mut prover = cached_prover(checker);
+            assert!(
+                !has_condition(&mut prover, "a"),
+                "a removed fact must not survive"
+            );
+        });
+    }
+
+    /// The end of a loop takes away the facts of its body. The facts before the loop stay
+    /// lowered.
+    #[test]
+    fn the_end_of_a_loop_keeps_the_facts_before_the_loop() {
+        with_checker(|checker| {
+            checker.consteval.add_fact(condition("before"));
+            cached_prover(checker);
+            add_marker(checker);
+            checker.consteval.add_fact(condition("body"));
+            cached_prover(checker);
+            checker.consteval.constraints.truncate(1);
+            checker.consteval.add_fact(condition("after"));
+            let mut prover = cached_prover(checker);
+            assert!(
+                has_marker(checker),
+                "the cache lowered the facts before the loop again"
+            );
+            assert!(has_condition(&mut prover, "before"));
+            assert!(has_condition(&mut prover, "after"));
+            assert!(
+                !has_condition(&mut prover, "body"),
+                "a fact of the loop body"
+            );
+            assert_the_cache_is_up_to_date(checker, "after the loop");
+        });
+    }
+
+    /// A change of the last fact lowers only the last fact again.
+    #[test]
+    fn a_change_of_the_last_fact_keeps_the_facts_before_it() {
+        with_checker(|checker| {
+            checker.consteval.add_fact(condition("a"));
+            checker.consteval.add_fact(condition("b"));
+            cached_prover(checker);
+            add_marker(checker);
+            checker.consteval.add_fact(condition("c"));
+            cached_prover(checker);
+            checker
+                .consteval
+                .constraints
+                .set(2, Fact::new(condition("d")));
+            let mut prover = cached_prover(checker);
+            assert!(
+                has_marker(checker),
+                "the cache lowered the first two facts again"
+            );
+            assert!(has_condition(&mut prover, "d"));
+            assert!(!has_condition(&mut prover, "c"), "the old last fact");
+            assert_the_cache_is_up_to_date(checker, "after a change of the last fact");
+        });
+    }
+
+    /// A goal changes neither the facts of the cache nor its names of calls: a goal with a call,
+    /// a goal that does not lower, a goal with only a bit-vector form, and an exact goal.
+    #[test]
+    fn a_goal_leaves_the_cache_as_it_was() {
+        with_checker(|checker| {
+            checker.push_scope();
+            for name in ["x", "y"] {
+                checker.insert(name.into(), Type::Scalar(ElementType::I64));
+            }
+            checker
+                .consteval
+                .add_fact(compare(condition("x"), RelationalOp::Ge, number("0")));
+            let before = cached_prover(checker).query_for_tests();
+            let state = |checker: &TypeChecker<'_>| {
+                let cache = checker.proof_cache.as_ref().unwrap();
+                (
+                    cache.prover.query_for_tests(),
+                    cache.prover.checkpoint(),
+                    cache.calls.checkpoint(),
+                )
+            };
+            let start = state(checker);
+
+            let call = Expr::FunctionCall(FunctionCallExpr::new(
+                "f".into(),
+                None,
+                vec![condition("x")],
+                Span::default(),
+            ));
+            let float = Expr::Number(NumberExpr::new("1.5".into(), None, Span::default()));
+            let xor = binary(condition("x"), BinaryOp::BitXor, condition("y"));
+            for (what, goal) in [
+                ("a call", compare(call, RelationalOp::Gt, condition("y"))),
+                (
+                    "no form",
+                    compare(
+                        binary(condition("x"), BinaryOp::Add, condition("y")),
+                        RelationalOp::Lt,
+                        float,
+                    ),
+                ),
+                ("bits", compare(xor, RelationalOp::Eq, number("0"))),
+            ] {
+                checker.prove_quietly(&goal);
+                assert_eq!(state(checker), start, "after a goal with {what}");
+            }
+            use crate::hir::check::pointer_facts::Exact;
+            let exact = Exact::Le(
+                Box::new(Exact::Term(Box::new(condition("y")))),
+                Box::new(Exact::Term(Box::new(condition("x")))),
+            );
+            let _ = checker.try_prove_exact(&exact);
+            assert_eq!(state(checker), start, "after an exact goal");
+            assert_eq!(cached_prover(checker).query_for_tests(), before);
         });
     }
 
@@ -5757,30 +6328,458 @@ mod proof_cache_tests {
                 .borrow
                 .current_params
                 .insert("x".into(), Type::Scalar(ElementType::U8));
-            let fact = Expr::RelationalOp(RelationalOpExpr::new(
-                Box::new(condition("x")),
-                RelationalOp::Ge,
-                Box::new(Expr::Number(NumberExpr::new(
-                    "0".into(),
-                    None,
-                    Span::default(),
-                ))),
-                Span::default(),
-            ));
+            let fact = compare(condition("x"), RelationalOp::Ge, number("0"));
             checker.consteval.add_fact(fact);
-            checker.cached_proof_facts(false);
-            checker
-                .proof_cache
-                .as_mut()
-                .unwrap()
-                .warnings
-                .push("marker".into());
+            cached_prover(checker);
+            add_marker(checker);
             checker.declared_names.insert("x".into());
-            checker.cached_proof_facts(false);
+            cached_prover(checker);
             assert!(
-                checker.proof_cache.as_ref().unwrap().warnings.is_empty(),
+                !has_marker(checker),
                 "shadowing must discard cached parameter ranges"
             );
+            assert_the_cache_is_up_to_date(checker, "after a new name hides the parameter");
+        });
+    }
+
+    /// A fact about `return` uses the return type of the function or closure that it is in.
+    #[test]
+    fn a_new_return_type_lowers_a_fact_about_return_again() {
+        with_checker(|checker| {
+            checker.current_return_type = Some(Type::Scalar(ElementType::I32));
+            let fact = compare(condition("return"), RelationalOp::Ge, number("0"));
+            checker.consteval.add_fact(fact);
+            cached_prover(checker);
+            add_marker(checker);
+            checker.current_return_type = Some(Type::Scalar(ElementType::I64));
+            cached_prover(checker);
+            assert!(!has_marker(checker), "a fact read the old return type");
+            assert_the_cache_is_up_to_date(checker, "after the return type changed");
+        });
+    }
+
+    /// A new variable whose name no fact uses changes nothing that the cache read.
+    #[test]
+    fn a_new_unrelated_variable_keeps_the_cache() {
+        with_checker(|checker| {
+            checker.push_scope();
+            checker.insert("x".into(), Type::Scalar(ElementType::U8));
+            let fact = compare(condition("x"), RelationalOp::Ge, number("0"));
+            checker.consteval.add_fact(fact);
+            cached_prover(checker);
+            add_marker(checker);
+            checker.push_scope();
+            checker.insert("y".into(), Type::Scalar(ElementType::I64));
+            checker.pop_scope();
+            cached_prover(checker);
+            assert!(
+                has_marker(checker),
+                "a variable no fact names emptied the cache"
+            );
+        });
+    }
+
+    /// Shadowing a parameter in an inner scope and leaving that scope keeps the cache matching a
+    /// fresh cache.
+    #[test]
+    fn hiding_and_showing_a_parameter_again_keeps_the_cache_up_to_date() {
+        with_checker(|checker| {
+            checker.push_scope();
+            checker.insert("x".into(), Type::Scalar(ElementType::U8));
+            checker
+                .borrow
+                .current_params
+                .insert("x".into(), Type::Scalar(ElementType::U8));
+            let fact = |name: &str| compare(condition(name), RelationalOp::Ge, number("0"));
+            checker.consteval.add_fact(fact("x"));
+            assert_the_cache_is_up_to_date(checker, "with the parameter");
+            checker.push_scope();
+            checker.insert("x".into(), Type::Scalar(ElementType::I64));
+            checker.consteval.add_fact(fact("x"));
+            assert_the_cache_is_up_to_date(checker, "with a variable that hides the parameter");
+            checker.pop_scope();
+            assert_the_cache_is_up_to_date(checker, "after the scope of the variable");
+        });
+    }
+
+    /// Marking a name dirty invalidates both identifier and index-expression dependencies even
+    /// when the fact list itself did not change. Repeated index expressions are stored once.
+    #[test]
+    fn dirty_name_invalidates_identifier_and_index_dependencies_without_fact_changes() {
+        with_checker(|checker| {
+            checker.push_scope();
+            checker.insert("x".into(), Type::Scalar(ElementType::U8));
+            checker.insert(
+                "a".into(),
+                Type::Tensor(ElementType::I32, vec![Dim::Static(number("4"))], None),
+            );
+            let elem_0 = Expr::IndexAccess(IndexAccessExpr::new(
+                Box::new(condition("a")),
+                Box::new(number("0")),
+                Span::default(),
+            ));
+            let elem_1 = Expr::IndexAccess(IndexAccessExpr::new(
+                Box::new(condition("a")),
+                Box::new(number("1")),
+                Span {
+                    line: 2,
+                    column: 1,
+                    length: 4,
+                    expansion: 0,
+                },
+            ));
+            let x_fact = compare(condition("x"), RelationalOp::Ge, number("0"));
+            let a_fact_1 = compare(elem_0, RelationalOp::Ge, number("0"));
+            let a_fact_2 = compare(elem_1, RelationalOp::Lt, number("10"));
+            checker.consteval.add_fact(x_fact);
+            checker.consteval.add_fact(a_fact_1);
+            checker.consteval.add_fact(a_fact_2);
+            cached_prover(checker);
+            assert_eq!(
+                checker.proof_cache.as_ref().unwrap().types.other_deps.len(),
+                1,
+                "element reads of a at different indices and spans share one probe dependency"
+            );
+            assert_eq!(
+                checker.proof_cache.as_ref().unwrap().types.other_keys.len(),
+                1
+            );
+
+            // Truncating back to before a[0] removes the key from `other_keys` so re-adding it
+            // records the dependency again.
+            checker.consteval.constraints.truncate(1);
+            cached_prover(checker);
+            assert!(checker
+                .proof_cache
+                .as_ref()
+                .unwrap()
+                .types
+                .other_keys
+                .is_empty());
+            let a_fact_again = compare(
+                Expr::IndexAccess(IndexAccessExpr::new(
+                    Box::new(condition("a")),
+                    Box::new(number("2")),
+                    Span::default(),
+                )),
+                RelationalOp::Ge,
+                number("0"),
+            );
+            checker.consteval.add_fact(a_fact_again);
+            cached_prover(checker);
+            assert_eq!(
+                checker.proof_cache.as_ref().unwrap().types.other_deps.len(),
+                1,
+                "re-adding a[2] after rollback must record the dependency again"
+            );
+
+            // Change only the scope type of `a` (facts unchanged), then mark `a` dirty.
+            add_marker(checker);
+            let top = checker.active_topology.clone();
+            checker.scopes.last_mut().unwrap().insert(
+                "a".into(),
+                (
+                    Type::Tensor(ElementType::I64, vec![Dim::Static(number("4"))], None),
+                    top.clone(),
+                ),
+            );
+            checker.mark_prover_type_dirty("a");
+            cached_prover(checker);
+            assert!(
+                !has_marker(checker),
+                "a changed element type of a[0] must invalidate the cached fact"
+            );
+            assert_the_cache_is_up_to_date(checker, "after changing tensor element type");
+
+            // Change only the scope type of `x` (facts unchanged), then mark `x` dirty.
+            add_marker(checker);
+            checker
+                .scopes
+                .last_mut()
+                .unwrap()
+                .insert("x".into(), (Type::Scalar(ElementType::I64), top));
+            checker.mark_prover_type_dirty("x");
+            cached_prover(checker);
+            assert!(
+                !has_marker(checker),
+                "a changed identifier type must invalidate the cached fact"
+            );
+            assert_the_cache_is_up_to_date(checker, "after changing identifier type");
+        });
+    }
+
+    /// Rolling back `CallNames` removes temporary `same_value` entries and restores the counter.
+    #[test]
+    fn call_names_rollback_removes_same_value_entries() {
+        let mut calls = CallNames {
+            count: 1,
+            ..Default::default()
+        };
+        calls.same_value.insert("keep(x)".into(), condition("k"));
+        calls.added_same_value.push("keep(x)".into());
+        let cp = calls.checkpoint();
+
+        calls.count = 3;
+        calls.same_value.insert("tmp(y)".into(), condition("t"));
+        calls.added_same_value.push("tmp(y)".into());
+        assert!(calls.same_value.contains_key("tmp(y)"));
+
+        calls.rollback(cp);
+        assert_eq!(calls.count, 1);
+        assert!(calls.same_value.contains_key("keep(x)"));
+        assert!(!calls.same_value.contains_key("tmp(y)"));
+        assert_eq!(calls.checkpoint(), cp);
+    }
+
+    /// After more forks than a lineage remembers, the next sync re-attaches the cache lineage
+    /// without re-lowering unchanged facts.
+    #[test]
+    fn stale_lineage_reattaches_after_many_forks() {
+        with_checker(|checker| {
+            checker.consteval.add_fact(condition("a"));
+            checker.consteval.add_fact(condition("b"));
+            cached_prover(checker);
+            add_marker(checker);
+
+            // Six push+truncate cycles make five forks, moving past the 4-ancestor window while
+            // leaving the same two facts in place.
+            for i in 0..6 {
+                checker.consteval.add_fact(condition(&format!("tmp_{i}")));
+                checker.consteval.constraints.truncate(2);
+            }
+            assert!(
+                !checker
+                    .proof_cache
+                    .as_ref()
+                    .unwrap()
+                    .facts
+                    .same_lineage(&checker.consteval.constraints),
+                "the lists no longer share a lineage"
+            );
+
+            cached_prover(checker);
+            assert!(
+                has_marker(checker),
+                "unchanged facts must not be lowered again"
+            );
+            assert!(
+                checker
+                    .proof_cache
+                    .as_ref()
+                    .unwrap()
+                    .facts
+                    .same_lineage(&checker.consteval.constraints),
+                "sync must re-attach the current lineage"
+            );
+        });
+    }
+
+    /// A restore puts back the scopes of a snapshot. When no type changed, the cache keeps its
+    /// lowered facts; when a scope changed, the cache matches a fresh cache.
+    #[test]
+    fn a_restore_of_a_snapshot_keeps_the_cache_up_to_date() {
+        with_checker(|checker| {
+            checker.push_scope();
+            checker.insert("x".into(), Type::Scalar(ElementType::U8));
+            let fact = compare(condition("x"), RelationalOp::Ge, number("0"));
+            checker.consteval.add_fact(fact.clone());
+            cached_prover(checker);
+            add_marker(checker);
+            let snapshot = checker.snapshot();
+            checker.restore(snapshot);
+            cached_prover(checker);
+            assert!(
+                has_marker(checker),
+                "a restore that changed no type emptied the cache"
+            );
+
+            let snapshot = checker.snapshot();
+            checker.push_scope();
+            checker.insert("x".into(), Type::Scalar(ElementType::I64));
+            checker.consteval.add_fact(fact);
+            assert_the_cache_is_up_to_date(checker, "before the restore");
+            checker.restore(snapshot);
+            assert_the_cache_is_up_to_date(checker, "after the restore");
+        });
+    }
+
+    /// A restore can change a type and no fact: here the cache read the type of `x` after a
+    /// direct change of its scope, and the restore puts the old type back.
+    #[test]
+    fn a_restore_that_changes_only_a_type_lowers_the_facts_again() {
+        with_checker(|checker| {
+            checker.push_scope();
+            checker.insert("x".into(), Type::Scalar(ElementType::U8));
+            checker
+                .borrow
+                .current_params
+                .insert("x".into(), Type::Scalar(ElementType::U8));
+            let fact = compare(condition("x"), RelationalOp::Ge, number("0"));
+            checker.consteval.add_fact(fact);
+            let snapshot = checker.snapshot();
+            let top = checker.active_topology.clone();
+            let scope = checker.scopes.last_mut().unwrap();
+            scope.insert("x".into(), (Type::Scalar(ElementType::I64), top));
+            checker.proof_cache = None;
+            assert_the_cache_is_up_to_date(checker, "with the new type");
+            checker.restore(snapshot);
+            assert_the_cache_is_up_to_date(checker, "after the restore");
+        });
+    }
+
+    /// A saved loop-exit value cannot be hidden by a `let`, and binary arithmetic expressions
+    /// cannot produce a scope-dependent type in `check_expr_type_probe`. Neither enters
+    /// `param_deps` or `other_deps`.
+    #[test]
+    fn ranged_non_parameters_and_arithmetic_exprs_do_not_grow_type_dependencies() {
+        with_checker(|checker| {
+            checker.push_scope();
+            checker.insert("x".into(), Type::Scalar(ElementType::I64));
+            checker.exit_values.push(ElementType::I64);
+            let sum = binary(condition("x"), BinaryOp::Add, number("1"));
+            let fact = compare(condition("$exit_0"), RelationalOp::Ge, sum);
+            checker.consteval.add_fact(fact);
+            cached_prover(checker);
+            let cache = checker.proof_cache.as_ref().expect("a cache");
+            assert!(
+                cache.types.param_deps.is_empty(),
+                "a non-parameter with a range cannot be hidden by a let"
+            );
+            assert!(
+                cache.types.other_deps.is_empty(),
+                "a binary expression has no scope-dependent probe type"
+            );
+        });
+    }
+
+    /// Quantified range facts, element reads, and witness counts roll back when a goal proof ends
+    /// and when later facts leave the list.
+    #[test]
+    fn range_facts_roll_back_for_goals_and_truncated_facts() {
+        let range_call = |name: &str, bound: &str, body: Expr| {
+            Expr::FunctionCall(FunctionCallExpr::by_the_compiler(
+                name.into(),
+                vec![number("0"), condition("n"), condition(bound), body],
+                Span::default(),
+            ))
+        };
+        let index = |base: &str, idx: &str| {
+            Expr::IndexAccess(IndexAccessExpr::new(
+                Box::new(condition(base)),
+                Box::new(condition(idx)),
+                Span::default(),
+            ))
+        };
+        with_checker(|checker| {
+            checker.push_scope();
+            checker.insert("n".into(), Type::Scalar(ElementType::I64));
+            let read0 = compare(index("a", "i"), RelationalOp::Ge, number("0"));
+            let all0 = range_call(
+                "$all",
+                "$bound_0",
+                compare(index("a", "$bound_0"), RelationalOp::Ge, number("0")),
+            );
+            let any0 = range_call(
+                "$any",
+                "$bound_1",
+                compare(index("a", "$bound_1"), RelationalOp::Eq, number("1")),
+            );
+            checker.consteval.add_fact(read0);
+            checker.consteval.add_fact(all0);
+            checker.consteval.add_fact(any0);
+            cached_prover(checker);
+            let saved_ranges = checker
+                .proof_cache
+                .as_ref()
+                .expect("a cache")
+                .ranges
+                .clone();
+            assert_eq!(saved_ranges.quantified.len(), 1);
+            assert_eq!(saved_ranges.witnesses, 1);
+            assert!(!saved_ranges.reads.is_empty());
+
+            // Goals that push into `ranges.quantified` or `ranges.reads` must not change the
+            // cached range facts after each proof ends.
+            let any_goal = range_call(
+                "$any",
+                "$bound_goal",
+                compare(index("a", "$bound_goal"), RelationalOp::Eq, number("9")),
+            );
+            let _ = checker.prove_quietly(&any_goal);
+            let read_goal = compare(index("a", "j"), RelationalOp::Eq, number("9"));
+            let _ = checker.prove_quietly(&read_goal);
+            assert_eq!(
+                checker.proof_cache.as_ref().expect("a cache").ranges,
+                saved_ranges,
+                "goal range state must roll back"
+            );
+
+            // Adding more range facts and truncating back must restore the earlier range state.
+            let read1 = compare(index("b", "k"), RelationalOp::Ge, number("0"));
+            let all1 = range_call(
+                "$all",
+                "$bound_2",
+                compare(index("b", "$bound_2"), RelationalOp::Ge, number("0")),
+            );
+            let any1 = range_call(
+                "$any",
+                "$bound_3",
+                compare(index("b", "$bound_3"), RelationalOp::Eq, number("2")),
+            );
+            checker.consteval.add_fact(read1);
+            checker.consteval.add_fact(all1);
+            checker.consteval.add_fact(any1);
+            cached_prover(checker);
+            assert_eq!(
+                checker
+                    .proof_cache
+                    .as_ref()
+                    .expect("a cache")
+                    .ranges
+                    .quantified
+                    .len(),
+                2
+            );
+            assert_eq!(
+                checker
+                    .proof_cache
+                    .as_ref()
+                    .expect("a cache")
+                    .ranges
+                    .witnesses,
+                2
+            );
+
+            checker.consteval.constraints.truncate(3);
+            assert_the_cache_is_up_to_date(checker, "after truncating range facts");
+            assert_eq!(
+                checker.proof_cache.as_ref().expect("a cache").ranges,
+                saved_ranges,
+                "truncated range state must roll back"
+            );
+        });
+    }
+
+    /// Changing `body_values` re-lowers a cached `$body_N` fact whose type changed, and clearing
+    /// `body_values` when the `$body_N` facts leave the list does not panic.
+    #[test]
+    fn body_values_change_relowers_cached_body_fact() {
+        with_checker(|checker| {
+            let fact = compare(
+                binary(condition("$body_0"), BinaryOp::Add, number("1")),
+                RelationalOp::Ge,
+                number("0"),
+            );
+            checker.body_values = vec![Some(ElementType::I32)];
+            checker.consteval.add_fact(fact);
+            assert_the_cache_is_up_to_date(checker, "with i32 $body_0");
+
+            checker.body_values = vec![Some(ElementType::I64)];
+            assert_the_cache_is_up_to_date(checker, "after $body_0 changed to i64");
+
+            checker.body_values.clear();
+            checker.consteval.constraints.clear();
+            assert_the_cache_is_up_to_date(checker, "after clearing body_values and facts");
         });
     }
 }
