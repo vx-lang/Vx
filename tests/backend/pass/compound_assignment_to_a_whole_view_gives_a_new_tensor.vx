@@ -1,0 +1,37 @@
+//===- compound_assignment_to_a_whole_view_gives_a_new_tensor.vx ------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `v += x` on a whole view, such as a `reshape` or a broadcast, is `v = v + x`: `v` gets a new
+// tensor, and the tensor that the view showed keeps its values. A later write to `v` changes only
+// the new tensor. `v[i] += x` on one element writes through the view.
+//
+// RUN: vxc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}reshape: 2 9 1 1{{$}}
+// CHECK-NEXT: {{^}}broadcast: 3 3{{$}}
+// CHECK-NEXT: {{^}}row: 1{{$}}
+// CHECK-NEXT: {{^}}one element: 2 2{{$}}
+
+fn main() -> i32 {
+  let mut m = Tensor<f32, [2, 2]>::fill(1.0);
+  let mut flat = m.reshape([4]);
+  flat += 1.0;
+  flat[1] = 9.0;
+  println!("reshape: {} {} {} {}", flat[0], flat[1], m[0][0], m[0][1]);
+
+  let mut row = Tensor<f32, [4]>::fill(1.0);
+  let mut wide = row.broadcast([3, 4]);
+  wide += 2.0;
+  println!("broadcast: {} {}", wide[0][0], wide[2][3]);
+  println!("row: {}", row[3]);
+
+  let mut n = Tensor<f32, [2, 2]>::fill(1.0);
+  let mut g = n.reshape([4]);
+  g[0] += 1.0;
+  println!("one element: {} {}", g[0], n[0][0]);
+  return 0;
+}

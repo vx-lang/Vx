@@ -1570,8 +1570,17 @@ impl<'c> LowerToMelior<'c> for CompoundAssignStmt {
             _ => false,
         };
         // `t += u` on a whole tensor is `t = t + u`: the operator makes a loop over the elements.
-        let whole_tensor = matches!(lhs, Expr::Identifier(_))
-            && matches!(gen.infer_ast_type(lhs), Some(syntax::Type::Tensor(_, dims, _)) if !dims.is_empty());
+        // So `t` gets a new tensor, also when it was a view such as a `reshape`. A view has no
+        // type in `infer_ast_type`, so its tensor in `env` decides: the memref, or its cell.
+        let whole_tensor = match lhs {
+            Expr::Identifier(id) => {
+                matches!(gen.infer_ast_type(lhs), Some(syntax::Type::Tensor(_, dims, _)) if !dims.is_empty())
+                    || gen.env.get(&id.name).is_some_and(|&(_, ty)| {
+                        !memref_dims(memref_in_cell(ty).unwrap_or(ty)).is_empty()
+                    })
+            }
+            _ => false,
+        };
         if field_place.is_none()
             && (matches!(lhs, Expr::Dereference(_) | Expr::MemberAccess(_))
                 || through_raw_pointer
