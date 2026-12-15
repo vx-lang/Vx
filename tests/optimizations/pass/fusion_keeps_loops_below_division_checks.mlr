@@ -1,0 +1,60 @@
+// Loop fusion must not move the loop of a division above the check of its divisor. Otherwise the
+// loop divides by zero before the check stops the program.
+// RUN: vxc %s -x mlir --action emit-mlir -X mlir=--pass-pipeline="builtin.module(vx-check-integer-division,func.func(vx-linalg-to-affine-loops,vx-raise-loop-accesses,vx-fuse-and-tile-loops))" 2>&1 | FileCheck %s --implicit-check-not="memref<i8>"
+
+// Fusion can join the two fills and the division into one loop, where the first fill was. That is
+// above the checks. The loop that divides must come after both checks, also with a read of `%a[0]`
+// between the fills and the division.
+// CHECK-LABEL: func.func @divide_after_a_read
+// CHECK-NOT: arith.divsi
+// CHECK: cf.assert %{{.*}}, "attempt to divide by zero"
+// CHECK-NOT: arith.divsi
+// CHECK: cf.assert %{{.*}}, "attempt to divide with overflow"
+// CHECK: arith.divsi
+func.func @divide_after_a_read(%zero: i32) -> i32 {
+  %one = arith.constant 1 : i32
+  %a = memref.alloc() : memref<64xi32>
+  %b = memref.alloc() : memref<64xi32>
+  %c = memref.alloc() : memref<64xi32>
+  linalg.fill ins(%zero : i32) outs(%b : memref<64xi32>)
+  linalg.fill ins(%one : i32) outs(%a : memref<64xi32>)
+  %first = affine.load %a[0] : memref<64xi32>
+  linalg.generic {indexing_maps = [affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>], iterator_types = ["parallel"]}
+    ins(%a, %b : memref<64xi32>, memref<64xi32>) outs(%c : memref<64xi32>) {
+  ^bb0(%x: i32, %y: i32, %z: i32):
+    %q = arith.divsi %x, %y : i32
+    linalg.yield %q : i32
+  }
+  %r = affine.load %c[63] : memref<64xi32>
+  %t = arith.addi %r, %first : i32
+  memref.dealloc %a : memref<64xi32>
+  memref.dealloc %b : memref<64xi32>
+  memref.dealloc %c : memref<64xi32>
+  return %t : i32
+}
+
+// CHECK-LABEL: func.func @divide_after_fills
+// CHECK-NOT: arith.divsi
+// CHECK: cf.assert %{{.*}}, "attempt to divide by zero"
+// CHECK-NOT: arith.divsi
+// CHECK: cf.assert %{{.*}}, "attempt to divide with overflow"
+// CHECK: arith.divsi
+func.func @divide_after_fills(%zero: i32) -> i32 {
+  %one = arith.constant 1 : i32
+  %a = memref.alloc() : memref<64xi32>
+  %b = memref.alloc() : memref<64xi32>
+  %c = memref.alloc() : memref<64xi32>
+  linalg.fill ins(%zero : i32) outs(%b : memref<64xi32>)
+  linalg.fill ins(%one : i32) outs(%a : memref<64xi32>)
+  linalg.generic {indexing_maps = [affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>], iterator_types = ["parallel"]}
+    ins(%a, %b : memref<64xi32>, memref<64xi32>) outs(%c : memref<64xi32>) {
+  ^bb0(%x: i32, %y: i32, %z: i32):
+    %q = arith.divsi %x, %y : i32
+    linalg.yield %q : i32
+  }
+  %r = affine.load %c[63] : memref<64xi32>
+  memref.dealloc %a : memref<64xi32>
+  memref.dealloc %b : memref<64xi32>
+  memref.dealloc %c : memref<64xi32>
+  return %r : i32
+}
