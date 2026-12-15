@@ -1,0 +1,55 @@
+//===- a_transfer_of_a_borrow_ends_the_borrow.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `transfer(&t, ..)` copies `t` before it returns, so the borrow of `t` ends there. The program
+// can then change or move `t`, and the copy keeps the old values.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+
+Memory CPU_DRAM {}
+Memory HBM {
+  within: Memory::CPU_DRAM, capacity: 4 MiB, managed: explicit, scope: device
+}
+Topology Gpu {
+  arch: nvptx64,
+  memory: Memory::HBM,
+  visible: [Memory::HBM],
+  transfer Memory::CPU_DRAM -> Memory::HBM : 10 GB/s,
+  transfer Memory::HBM -> Memory::CPU_DRAM : 10 GB/s
+}
+
+struct Holder {
+  t : Tensor<i32, [4]>,
+}
+
+fn take(t : Tensor<i32, [4]>) -> i32 {
+  return t[0];
+}
+
+fn main() -> i32 {
+  let mut a = Tensor<i32, [4]>::fill(1);
+  let copy_a = transfer(&a, Memory::HBM);
+  a[0] = 5;
+  let back_a = transfer(copy_a, Memory::CPU_DRAM);
+
+  let mut h = Holder {
+    t : Tensor<i32, [4]>::fill(2)
+  };
+  let copy_h = transfer(&h.t, Memory::HBM);
+  h.t[0] = 6;
+  let back_h = transfer(copy_h, Memory::CPU_DRAM);
+
+  let b = Tensor<i32, [4]>::fill(3);
+  let copy_b = transfer(&b, Memory::HBM);
+  let moved = take(b);
+  let back_b = transfer(copy_b, Memory::CPU_DRAM);
+
+  // CHECK: {{^}}5 1 6 2 3 3{{$}}
+  println!("{} {} {} {} {} {}", a[0], back_a[0], h.t[0], back_h[0], moved, back_b[0]);
+  return 0;
+}
