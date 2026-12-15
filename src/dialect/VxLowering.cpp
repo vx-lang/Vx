@@ -811,17 +811,38 @@ static Value runTimeTripBeforeSpawn(Operation *spawn, Region &body,
   return trip;
 }
 
-/// Gives `body` the 64-bit pieces of each captured integer wider than 64 bits,
-/// low piece first, and joins them at the start of `body`. The runtime passes
-/// a kernel's scalar arguments with libffi and over the network, and both know
-/// no integer wider than 64 bits.
-static void splitWideIntegerCaptures(Operation *spawn, Region &body,
-                                     PatternRewriter &rewriter) {
+/// Gives `body` each captured value in a form that the runtime can pass to a
+/// kernel, and changes it back at the start of `body`. The runtime passes a
+/// kernel's scalar arguments with libffi and over the network, and both know
+/// no integer wider than 64 bits and no 16-bit float. So an integer wider than
+/// 64 bits goes as its 64-bit pieces, low piece first, and an `f16` or a
+/// `bf16` goes as its bits in an `i16`.
+static void makeCapturesPassable(Operation *spawn, Region &body,
+                                 PatternRewriter &rewriter) {
   SetVector<Value> captures;
   getUsedValuesDefinedAbove(body, captures);
   Location loc = spawn->getLoc();
   Type i64 = rewriter.getI64Type();
+  auto useInBody = [&](Value cap, Value inBody) {
+    rewriter.replaceUsesWithIf(cap, inBody, [&](OpOperand &use) {
+      return body.isAncestor(use.getOwner()->getParentRegion());
+    });
+  };
   for (Value cap : captures) {
+    if (isa<Float16Type, BFloat16Type>(cap.getType())) {
+      Value bits;
+      {
+        OpBuilder::InsertionGuard guard(rewriter);
+        rewriter.setInsertionPoint(spawn);
+        bits =
+            rewriter.create<arith::BitcastOp>(loc, rewriter.getI16Type(), cap);
+      }
+      OpBuilder::InsertionGuard guard(rewriter);
+      rewriter.setInsertionPointToStart(&body.front());
+      useInBody(cap,
+                rewriter.create<arith::BitcastOp>(loc, cap.getType(), bits));
+      continue;
+    }
     auto type = dyn_cast<IntegerType>(cap.getType());
     if (!type || type.getWidth() <= 64)
       continue;
@@ -852,9 +873,7 @@ static void splitWideIntegerCaptures(Operation *spawn, Region &body,
           loc, piece, rewriter.create<arith::ConstantIntOp>(loc, type, 64 * k));
       joined = rewriter.create<arith::OrIOp>(loc, joined, piece);
     }
-    rewriter.replaceUsesWithIf(cap, joined, [&](OpOperand &use) {
-      return body.isAncestor(use.getOwner()->getParentRegion());
-    });
+    useInBody(cap, joined);
   }
 }
 
@@ -1220,10 +1239,10 @@ struct SpawnOpLowering : public OpRewritePattern<SpawnOp> {
               return spawnBody.isAncestor(use.getOwner()->getParentRegion());
             });
       }
-      // A kernel that `--emit-ptx` writes keeps a wide parameter: another
+      // A kernel that `--emit-ptx` writes keeps its parameter types: another
       // program launches it, and CUDA reads the width from the kernel.
       if (!op->getParentOfType<ModuleOp>()->hasAttr("vx.export_kernels"))
-        splitWideIntegerCaptures(op, spawnBody, rewriter);
+        makeCapturesPassable(op, spawnBody, rewriter);
       captures.clear();
       getUsedValuesDefinedAbove(spawnBody, captures);
     }
@@ -10929,12 +10948,14 @@ struct LaunchOpLowering : public OpRewritePattern<vx::LaunchOp> {
         tag = slotBit | (rank << 16) | (dtypeCode(elemTy) << 8);
       } else {
         // Scalar: device_args[i] points directly to the value. The outliner
-        // split each wider integer into 64-bit pieces. With `--emit-ptx`, it
-        // did not, and no program runs this launch.
-        if (argTy.isIntOrFloat() && argTy.getIntOrFloatBitWidth() > 64 &&
-            !module->hasAttr("vx.export_kernels"))
-          llvm::report_fatal_error("a kernel scalar argument is wider than "
-                                   "64 bits, and the runtime cannot pass it");
+        // changed each type that the runtime cannot pass. With `--emit-ptx`,
+        // it did not, and no program runs this launch.
+        bool passable =
+            !argTy.isIntOrFloat() || (argTy.getIntOrFloatBitWidth() <= 64 &&
+                                      !isa<Float16Type, BFloat16Type>(argTy));
+        if (!passable && !module->hasAttr("vx.export_kernels"))
+          llvm::report_fatal_error("a kernel scalar argument has a type that "
+                                   "the runtime cannot pass");
         Value scalarAlloc = rewriter.create<LLVM::AllocaOp>(
             loc, llvmPtrType, argTy, one, /*alignment=*/0);
         rewriter.create<LLVM::StoreOp>(loc, arg, scalarAlloc);
