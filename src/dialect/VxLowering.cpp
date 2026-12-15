@@ -7832,10 +7832,11 @@ static BufferOrigin originOf(Value v, llvm::SmallPtrSetImpl<void *> &seen,
     return BufferOrigin::Borrowed;
   }
   Operation *def = v.getDefiningOp();
-  // In a task, a heap buffer of the function that started it. In the call of
-  // a closure, a tensor that the closure holds and its body moves.
-  if (def &&
-      (def->hasAttr("vx.task_takes") || def->hasAttr("vx.closure_takes")))
+  // In a task, a heap buffer of the function that started it. After a join,
+  // the tensor that the task gave. In the call of a closure, a tensor that the
+  // closure holds and its body moves.
+  if (def && (def->hasAttr("vx.task_takes") || def->hasAttr("vx.task_gives") ||
+              def->hasAttr("vx.closure_takes")))
     return BufferOrigin::Heap;
   // A spawn region's value: a buffer made outside the region and handed out.
   if (auto spawn = dyn_cast_or_null<vx::SpawnOp>(def)) {
@@ -8922,9 +8923,14 @@ static LogicalResult lowerTask(vx::SpawnOp task, Value group, ModuleOp module,
           LLVM::GEPOp::create(
               jb, loc, ptrTy, envType, doneEnv,
               ArrayRef<LLVM::GEPArg>{0, int32_t(*resultField)}));
-      if (v.getType() != result.getType())
-        v = UnrealizedConversionCastOp::create(jb, loc, result.getType(), v)
-                .getResult(0);
+      if (v.getType() != result.getType()) {
+        auto cast =
+            UnrealizedConversionCastOp::create(jb, loc, result.getType(), v);
+        // A tensor that the task gives: the function that joins it owns it.
+        if (isa<MemRefType>(result.getType()))
+          cast->setAttr("vx.task_gives", UnitAttr::get(ctx));
+        v = cast.getResult(0);
+      }
       use->set(v);
     }
   }
