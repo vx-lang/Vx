@@ -244,7 +244,7 @@ impl FnEmit<'_> {
                 || !(unit_stride(ins.operand1.0) && unit_stride(ins.operand2.0))
             {
                 let (elem, shape) = (elem.clone(), shape.clone());
-                return self.elementwise_linalg(idx, ins, &elem, &shape);
+                return self.elementwise_linalg(idx, ins, &elem, &shape, None);
             }
             // The vector form below has only float operations, so a row of integers takes the
             // loop too. The loop reads the row through its strides.
@@ -254,7 +254,7 @@ impl FnEmit<'_> {
                     return Err(not_modelled);
                 }
                 let (elem, shape) = (elem.clone(), shape.clone());
-                return self.elementwise_linalg(idx, ins, &elem, &shape);
+                return self.elementwise_linalg(idx, ins, &elem, &shape, None);
             }
             let d = shape[0]
                 .parse::<usize>()
@@ -443,15 +443,15 @@ impl FnEmit<'_> {
     /// is what the oracle emits and what `vx-linalg-to-loops` (or the vectorize pipeline's
     /// affine route) already lowers. A scalar operand (`t * 2.0` on a rank-1 tensor) or a half
     /// operand that widens to f32 needs a `linalg.generic`. A `?` in the result shape is read
-    /// off the first tensor operand.
+    /// off the first tensor operand. With `out`, the result goes into that buffer instead.
     fn elementwise_linalg(
         &mut self,
         idx: usize,
         ins: &HirInstruction,
         elem: &ElementType,
         shape: &[String],
+        out: Option<(String, MemrefTy)>,
     ) -> Lowered<()> {
-        let memty = tensor_memref_ty(elem, shape).ok_or(crate::emitter_gap!())?;
         // Each operand: its name, its MLIR type, its element type, and whether it is a tensor.
         let operand =
             |r: u32| -> Lowered<(String, String, ElementType, bool)> {
@@ -491,26 +491,35 @@ impl FnEmit<'_> {
                 what: "an elementwise op on non-float elements",
             });
         }
-        let (sized, sized_ty) = if ta { (&a, &ma) } else { (&b, &mb) };
-        let mut sizes: Vec<String> = Vec::new();
-        for (k, d) in shape.iter().enumerate() {
-            if d == DYN_DIM {
-                let c = format!("%ewc{idx}_{k}");
-                let s = format!("%ews{idx}_{k}");
-                self.body += &format!("  {c} = arith.constant {k} : index\n");
-                self.body += &format!("  {s} = memref.dim {sized}, {c} : {sized_ty}\n");
-                sizes.push(s);
-            }
-        }
-        // When this result is what the function returns, `outs` is the caller's buffer and no
-        // intermediate is allocated at all -- the elementwise op writes the answer where it is
-        // wanted. Otherwise it needs a buffer of its own.
-        let n = match self.nrvo_slot(idx, &memty) {
-            Some(slot) => slot,
+        let into = out.is_some();
+        let (n, memty) = match out {
+            Some(out) => out,
             None => {
-                let n = format!("%v{idx}");
-                self.body += &format!("  {n} = memref.alloc({}) : {memty}\n", sizes.join(", "));
-                n
+                let memty = tensor_memref_ty(elem, shape).ok_or(crate::emitter_gap!())?;
+                let (sized, sized_ty) = if ta { (&a, &ma) } else { (&b, &mb) };
+                let mut sizes: Vec<String> = Vec::new();
+                for (k, d) in shape.iter().enumerate() {
+                    if d == DYN_DIM {
+                        let c = format!("%ewc{idx}_{k}");
+                        let s = format!("%ews{idx}_{k}");
+                        self.body += &format!("  {c} = arith.constant {k} : index\n");
+                        self.body += &format!("  {s} = memref.dim {sized}, {c} : {sized_ty}\n");
+                        sizes.push(s);
+                    }
+                }
+                // When this result is what the function returns, `outs` is the caller's buffer
+                // and no intermediate is allocated at all -- the elementwise op writes the answer
+                // where it is wanted. Otherwise it needs a buffer of its own.
+                let n = match self.nrvo_slot(idx, &memty) {
+                    Some(slot) => slot,
+                    None => {
+                        let n = format!("%v{idx}");
+                        self.body +=
+                            &format!("  {n} = memref.alloc({}) : {memty}\n", sizes.join(", "));
+                        n
+                    }
+                };
+                (n, memty)
             }
         };
         if named {
@@ -575,43 +584,43 @@ impl FnEmit<'_> {
             self.body += &format!("    {r} = {op} {xa}, {xb} : {et}\n");
             self.body += &format!("    linalg.yield {r} : {et}\n  }}\n");
         }
-        self.names[idx] = n;
-        self.mem_of[idx] = Some(memty);
+        if !into {
+            self.names[idx] = n;
+            self.mem_of[idx] = Some(memty);
+        }
         Ok(())
     }
 
-    /// `c = a + b` written into `c`'s buffer (`Opcode::ElementwiseInto`): the `linalg` op that
-    /// `elementwise_linalg` emits, with `c` as its `outs`.
-    pub(crate) fn op_elementwise_into(&mut self, ins: &HirInstruction) -> Lowered<()> {
+    /// `c = a + b` or `c op= b` written into `c`'s buffer (`Opcode::ElementwiseInto`): the
+    /// `linalg` op that `elementwise_linalg` emits, with `c` as its `outs`.
+    pub(crate) fn op_elementwise_into(&mut self, idx: usize, ins: &HirInstruction) -> Lowered<()> {
         let (dst, op) = crate::bytecode::elementwise_into_parts(ins.imm);
         // A memref keeps no sign, so the element type comes from the type of `c`.
-        let elem = self
+        let (elem, shape) = self
             .reg_type
             .get(dst.0 as usize)
             .copied()
             .flatten()
             .and_then(|gid| self.ctx.tensors.get(&gid))
-            .map(|(elem, _)| elem.clone())
+            .cloned()
             .ok_or(crate::emitter_gap!())?;
-        let op = op
-            .and_then(|op| element_op_of(op, &elem))
-            .and_then(|o| o.linalg)
+        let d = self
+            .names
+            .get(dst.0 as usize)
+            .ok_or(crate::emitter_gap!())?
+            .clone();
+        let md = self
+            .mem_of
+            .get(dst.0 as usize)
+            .cloned()
+            .flatten()
             .ok_or(crate::emitter_gap!())?;
-        let operand = |r: usize| -> Lowered<(String, MemrefTy)> {
-            let name = self.names.get(r).ok_or(crate::emitter_gap!())?.clone();
-            let ty = self
-                .mem_of
-                .get(r)
-                .cloned()
-                .flatten()
-                .ok_or(crate::emitter_gap!())?;
-            Ok((name, ty))
+        let op_ins = HirInstruction {
+            opcode: op.ok_or(crate::emitter_gap!())?,
+            imm: 0,
+            ..*ins
         };
-        let (a, ma) = operand(ins.operand1.0 as usize)?;
-        let (b, mb) = operand(ins.operand2.0 as usize)?;
-        let (d, md) = operand(dst.0 as usize)?;
-        self.body += &format!("  {op} ins({a}, {b} : {ma}, {mb}) outs({d} : {md})\n");
-        Ok(())
+        self.elementwise_linalg(idx, &op_ins, &elem, &shape, Some((d, md)))
     }
 
     // `-t` on a tensor: a new tensor of each element negated. A float uses `arith.negf`, which

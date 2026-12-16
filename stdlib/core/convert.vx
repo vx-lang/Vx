@@ -34,7 +34,7 @@
 //                      needs one until `str` and slices arrive.
 import core::option;
 
-trait From<T> {
+pub trait From<T> {
   /// This type built from a `T`, losing nothing.
   ///
   /// A static method, called through the target: `i32::from(x)`. Only implemented where every
@@ -152,7 +152,7 @@ extern impl<T> From<T> for Option<T> {
 
 /// An enum with no variants, so no value of it can be built. It is the error type of a
 /// conversion that cannot fail.
-enum Infallible {
+pub enum Infallible {
 }
 
 /// Returns its argument. Useful where a function is wanted and nothing should happen.

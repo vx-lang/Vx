@@ -32,7 +32,7 @@ import core::sync::atomic;
 import std::sync::wait;
 
 /// A value that one task at a time can use. Share it with `&` between tasks.
-struct Mutex<T> {
+pub struct Mutex<T> {
   // The next ticket that a `lock` takes.
   next : AtomicI64,
   // The ticket that has the lock.
@@ -111,7 +111,7 @@ impl MutexTurns {
 }
 
 /// The lock on a `Mutex`. Its drop unlocks the `Mutex`.
-struct MutexGuard<T> {
+pub struct MutexGuard<T> {
   serving : &AtomicI64,
   turns : &MutexTurns,
   sleepers : &AtomicI64,

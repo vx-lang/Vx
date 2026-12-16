@@ -50,8 +50,8 @@ extern {
 }
 
 /// What a wait is for, for `waiting_for`.
-const WAIT_IN_SEND : i32 = 1;
-const WAIT_IN_RECV : i32 = 2;
+pub const WAIT_IN_SEND : i32 = 1;
+pub const WAIT_IN_RECV : i32 = 2;
 const WAIT_IN_SELECT : i32 = 4;
 const WAIT_IN_ACQUIRE : i32 = 8;
 
