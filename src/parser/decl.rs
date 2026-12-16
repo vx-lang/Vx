@@ -264,8 +264,9 @@ impl<'a> Parser<'a> {
     }
 
     /// `pub`, `pkg` or neither, before an item. `pkg` and `ws` are levels only before `fn`,
-    /// `unsafe`, `extern` or `safe`. So a call of a macro with either name can still start an
-    /// item, and a variable in a function body can have either name.
+    /// `unsafe`, `extern`, `safe`, `struct`, `enum`, `trait` or `const`. So a call of a macro
+    /// with either name can still start an item, and a variable in a function body can have
+    /// either name.
     pub(crate) fn parse_visibility(&mut self) -> ParseResult<'a, Visibility> {
         if self.match_token(&TokenType::Pub) {
             if self.check(&TokenType::LeftParen) {
@@ -289,13 +290,95 @@ impl<'a> Parser<'a> {
         Ok(Visibility::Private)
     }
 
+    /// Whether `pub {`, `pkg {` or `ws {` starts a block here. Each item in the block gets the
+    /// level of the block.
+    pub(crate) fn at_level_block(&self) -> bool {
+        matches!(
+            self.peek().kind,
+            TokenType::Pub | TokenType::Identifier("pkg") | TokenType::Identifier("ws")
+        ) && self.peek_n(1).kind == TokenType::LeftBrace
+    }
+
+    /// Read `pub {` or `pkg {`, and give the level of the block. `open` is the block that the
+    /// parser is already in.
+    pub(crate) fn parse_level_block_start(
+        &mut self,
+        open: Option<Visibility>,
+        has_doc_comment: bool,
+    ) -> ParseResult<'a, Visibility> {
+        let level = match self.peek().kind {
+            TokenType::Pub => Visibility::Public,
+            TokenType::Identifier("pkg") => Visibility::Package,
+            _ => {
+                return Err(self.error(
+                    "`ws` needs a workspace group, and Vx has no manifest to declare one yet. \
+                     Write `pkg` or `pub`",
+                ))
+            }
+        };
+        if let Some(outer) = open {
+            return Err(self.error(&format!(
+                "a `{} {{ }}` block cannot be in a `{} {{ }}` block",
+                level_word(level),
+                level_word(outer)
+            )));
+        }
+        if has_doc_comment {
+            return Err(
+                self.error("a doc comment cannot be on a block. Write it on an item in the block")
+            );
+        }
+        self.advance();
+        self.consume(&TokenType::LeftBrace, "Expected '{'")?;
+        Ok(level)
+    }
+
+    /// The level of an item: `written`, or the level of the block `open` that holds the item.
+    /// An item in a block cannot write a level of its own.
+    pub(crate) fn level_in_block(
+        &self,
+        written: Visibility,
+        open: Option<Visibility>,
+        at: &Token<'a>,
+    ) -> ParseResult<'a, Visibility> {
+        match open {
+            None => Ok(written),
+            Some(level) if written == Visibility::Private => Ok(level),
+            Some(level) => Err(self.error_at(
+                at,
+                &format!(
+                    "an item in a `{} {{ }}` block gets the level of the block. Remove `{}`, or \
+                     move the item out of the block",
+                    level_word(level),
+                    level_word(written)
+                ),
+            )),
+        }
+    }
+
     /// Whether the level `word`, such as `pkg`, starts an item here.
     pub(crate) fn at_level_word(&self, word: &str) -> bool {
         self.peek().kind == TokenType::Identifier(word)
-            && matches!(
+            && (matches!(
                 self.peek_n(1).kind,
                 TokenType::Fn | TokenType::Unsafe | TokenType::Extern | TokenType::Safe
-            )
+            ) || self.at_type_item(1))
+    }
+
+    /// Whether a struct, an enum, a trait or a constant starts `n` tokens ahead.
+    fn at_type_item(&self, n: usize) -> bool {
+        matches!(
+            self.peek_n(n).kind,
+            TokenType::Struct | TokenType::Enum | TokenType::Trait
+        ) || self.at_const_item_at(n)
+    }
+
+    /// Whether `pub`, `pkg` or `ws` starts a struct, an enum, a trait or a constant here.
+    fn at_type_item_level(&self) -> bool {
+        matches!(
+            self.peek().kind,
+            TokenType::Pub | TokenType::Identifier("pkg") | TokenType::Identifier("ws")
+        ) && self.at_type_item(1)
     }
 
     /// Whether a function declaration starts here: `fn`, or `unsafe fn`.
@@ -1474,6 +1557,7 @@ impl<'a> Parser<'a> {
             generics,
             fields,
             invariants,
+            visibility: Visibility::Private,
             doc_comment: None,
         })
     }
@@ -1563,6 +1647,7 @@ impl<'a> Parser<'a> {
             name: name.into(),
             generics,
             variants,
+            visibility: Visibility::Private,
             doc_comment: None,
         })
     }
@@ -1784,6 +1869,7 @@ impl<'a> Parser<'a> {
             generics,
             methods,
             assoc_types,
+            visibility: Visibility::Private,
         })
     }
 
@@ -1873,7 +1959,11 @@ impl<'a> Parser<'a> {
         let outer_self = self.impl_self.replace(target_type.clone());
         let mut methods = Vec::new();
         let mut assoc_bindings: Vec<(crate::symbol::Symbol, Type)> = Vec::new();
-        while !self.check(&TokenType::RightBrace) && !self.check(&TokenType::Eof) {
+        // The `pub { }` or `pkg { }` block that the parser is in, and its first token.
+        let mut block: Option<(Visibility, Token<'a>)> = None;
+        while (block.is_some() || !self.check(&TokenType::RightBrace))
+            && !self.check(&TokenType::Eof)
+        {
             let mut doc_comment: Option<String> = None;
             while let TokenType::DocComment(c) = &self.peek().kind {
                 let text = c.to_string();
@@ -1884,6 +1974,26 @@ impl<'a> Parser<'a> {
                     doc_comment = Some(text);
                 }
                 self.advance();
+            }
+
+            if block.is_some() && self.match_token(&TokenType::RightBrace) {
+                block = None;
+                continue;
+            }
+            if self.at_level_block() {
+                if trait_name.is_some() {
+                    return Err(self.error(
+                        "a method of a trait impl has the level of the trait, so it cannot be \
+                         in a block with a level",
+                    ));
+                }
+                let open = self.peek().clone();
+                let level = self.parse_level_block_start(
+                    block.as_ref().map(|(level, _)| *level),
+                    doc_comment.is_some(),
+                )?;
+                block = Some((level, open));
+                continue;
             }
 
             // `type Item = i64;` binds one of the trait's associated types.
@@ -1911,7 +2021,11 @@ impl<'a> Parser<'a> {
                 ));
             }
             let mut method = self.parse_function()?;
-            method.visibility = visibility;
+            method.visibility = self.level_in_block(
+                visibility,
+                block.as_ref().map(|(level, _)| *level),
+                &pub_token,
+            )?;
             method.doc_comment = doc_comment;
             // A method of a generic impl block has the block's parameters in scope, so the
             // method is generic too even when it declares none of its own. Saying so here is
@@ -1932,6 +2046,12 @@ impl<'a> Parser<'a> {
             in_scope.append(&mut method.generics);
             method.generics = in_scope;
             methods.push(method);
+        }
+        if let Some((level, open)) = block {
+            return Err(self.error_at(
+                &open,
+                &format!("this `{} {{` block has no `}}`", level_word(level)),
+            ));
         }
         self.consume(&TokenType::RightBrace, "Expected '}'")?;
         self.record(RecordedKind::ImplBlock, block_start);
@@ -2073,9 +2193,14 @@ impl<'a> Parser<'a> {
     /// `const NAME :` at the top level. `const` is not a keyword, because `*const T` spells
     /// a pointer with it, so the name and colon after it are what mark the item.
     fn at_const_item(&self) -> bool {
-        matches!(&self.peek().kind, TokenType::Identifier(s) if &**s == "const")
-            && matches!(self.peek_n(1).kind, TokenType::Identifier(_))
-            && matches!(self.peek_n(2).kind, TokenType::Colon)
+        self.at_const_item_at(0)
+    }
+
+    /// Whether `const NAME :` starts `n` tokens ahead.
+    fn at_const_item_at(&self, n: usize) -> bool {
+        matches!(&self.peek_n(n).kind, TokenType::Identifier(s) if &**s == "const")
+            && matches!(self.peek_n(n + 1).kind, TokenType::Identifier(_))
+            && matches!(self.peek_n(n + 2).kind, TokenType::Colon)
     }
 
     /// `const NAME : T = value;`
@@ -2103,6 +2228,8 @@ impl<'a> Parser<'a> {
                 length: keyword.length,
                 expansion: self.expansion(),
             },
+            visibility: Visibility::Private,
+            file: None,
             doc_comment: None,
         })
     }
@@ -2127,6 +2254,8 @@ impl<'a> Parser<'a> {
         let mut macros = Vec::new();
         let mut transfer_impls = Vec::new();
         let mut item_macros = Vec::new();
+        // The `pub { }` or `pkg { }` block that the parser is in, and its first token.
+        let mut block: Option<(Visibility, Token<'a>)> = None;
         while !self.check(&TokenType::Eof) {
             let mut doc_comment: Option<String> = None;
             while let TokenType::DocComment(c) = &self.peek().kind {
@@ -2139,6 +2268,48 @@ impl<'a> Parser<'a> {
                 }
                 self.advance();
             }
+
+            if block.is_some() && self.match_token(&TokenType::RightBrace) {
+                block = None;
+                continue;
+            }
+            if self.at_level_block() {
+                let open = self.peek().clone();
+                let level = self.parse_level_block_start(
+                    block.as_ref().map(|(level, _)| *level),
+                    doc_comment.is_some(),
+                )?;
+                block = Some((level, open));
+                continue;
+            }
+            let block_level = block.as_ref().map(|(level, _)| *level);
+            if let Some(level) = block_level {
+                let a_function = self.at_fn_start()
+                    || self.at_extern_fn()
+                    || self.check(&TokenType::Pub)
+                    || self.at_level_word("pkg")
+                    || self.at_level_word("ws")
+                    || (self.check(&TokenType::Unsafe)
+                        && matches!(
+                            self.peek_n(1).kind,
+                            TokenType::Fn | TokenType::Pub | TokenType::Identifier("pkg")
+                        ));
+                if !a_function && !self.at_type_item(0) {
+                    return Err(self.error(&format!(
+                        "a `{} {{ }}` block can hold only functions, structs, enums, traits and \
+                         constants",
+                        level_word(level)
+                    )));
+                }
+            }
+            // The level of a struct, an enum, a trait or a constant. A function reads its own.
+            let item_start = self.peek().clone();
+            let written = if self.at_type_item_level() {
+                self.parse_visibility()?
+            } else {
+                Visibility::Private
+            };
+            let type_level = self.level_in_block(written, block_level, &item_start)?;
 
             if self.check(&TokenType::Import) {
                 imports.push(self.parse_import_decl()?);
@@ -2172,8 +2343,9 @@ impl<'a> Parser<'a> {
                 externs.extend(block);
             } else if self.check(&TokenType::Trait) {
                 let start = self.peek().clone();
-                let t = self.parse_trait_decl()?;
+                let mut t = self.parse_trait_decl()?;
                 self.declare_type(&mut type_defined_at, &t.name, &start)?;
+                t.visibility = type_level;
                 traits.push(t);
             } else if self.check(&TokenType::Unsafe)
                 && matches!(self.peek_n(1).kind, TokenType::Impl)
@@ -2215,16 +2387,19 @@ impl<'a> Parser<'a> {
                 let start = self.peek().clone();
                 let mut s = self.parse_struct_decl()?;
                 self.declare_type(&mut type_defined_at, &s.name, &start)?;
+                s.visibility = type_level;
                 s.doc_comment = doc_comment;
                 structs.push(s);
             } else if self.check(&TokenType::Enum) {
                 let start = self.peek().clone();
                 let mut e = self.parse_enum_decl()?;
                 self.declare_type(&mut type_defined_at, &e.name, &start)?;
+                e.visibility = type_level;
                 e.doc_comment = doc_comment;
                 enums.push(e);
             } else if self.at_const_item() {
                 let mut c = self.parse_const_item()?;
+                c.visibility = type_level;
                 c.doc_comment = doc_comment;
                 consts.push(c);
             } else if self.at_fn_start()
@@ -2239,11 +2414,14 @@ impl<'a> Parser<'a> {
                     ))
             {
                 let start = self.peek().clone();
-                let visibility = self.parse_visibility()?;
-                let has_level = visibility != Visibility::Private;
+                let written = self.parse_visibility()?;
+                let has_level = written != Visibility::Private;
+                let visibility = self.level_in_block(written, block_level, &start)?;
                 let exported = self.at_extern_fn() && self.match_token(&TokenType::Extern);
-                if (has_level || exported) && !self.at_fn_start() {
-                    return Err(self.error("Expected 'fn' after 'pub', 'pkg' or 'extern'"));
+                if has_level && !self.at_fn_start() {
+                    return Err(self.error(
+                        "Expected `fn`, `struct`, `enum`, `trait` or `const` after a level",
+                    ));
                 }
                 let mut f = self.parse_function()?;
                 // A generic function becomes one copy per type, each with its own name, so
@@ -2300,6 +2478,12 @@ impl<'a> Parser<'a> {
                     self.peek().kind
                 )));
             }
+        }
+        if let Some((level, open)) = block {
+            return Err(self.error_at(
+                &open,
+                &format!("this `{} {{` block has no `}}`", level_word(level)),
+            ));
         }
         // Tuple syntax stands for `core::tuple`'s structs, so it brings that module with it.
         if self.uses_tuples
@@ -2483,6 +2667,15 @@ impl<'a> Parser<'a> {
 /// Its body becomes the function `main_with_root`. A generated `main` passes it the `Root` and
 /// the words from `std::root`. The generated `unsafe` blocks are not trusted code that a program
 /// wrote, so `vxc --audit` leaves them out. Returns whether `main` takes a `Root`.
+/// The word that writes `level`, for a message.
+fn level_word(level: Visibility) -> &'static str {
+    match level {
+        Visibility::Public => "pub",
+        Visibility::Package => "pkg",
+        Visibility::Private => "private",
+    }
+}
+
 fn give_main_its_root(functions: &mut Vec<Function>) -> bool {
     let takes_a_root = |f: &Function| {
         f.name.as_ref() == "main" && matches!(&f.params[..], [(_, t)] | [(_, t), _] if is_a_root(t))

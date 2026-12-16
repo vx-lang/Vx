@@ -1,0 +1,102 @@
+//===- compound_assignment_changes_a_tensor_in_place.vx ---------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `t += x` on a whole tensor changes the elements of `t` in place and makes no new tensor. The
+// test checks a variable in a loop, a tensor through a `&mut` reference, a field, and a tensor
+// with no dimensions. The MLIR checks show that `change_in_place` allocates no memory.
+// `t -= u` moves `u`, and the program drops `u` after the statement.
+//
+// RUN: env VX_PRINT_DROPS=1 vxc %s --action emit-mlir -o /dev/null 2>&1 | FileCheck %s --check-prefix=DROPS
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --check-prefix=MLIR
+// RUN: vxc %s --legacy-codegen --action emit-mlir 2>&1 | FileCheck %s --check-prefix=MLIR
+// RUN: vxc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// MLIR-LABEL: func.func @change_in_place(
+// MLIR-NOT: memref.alloc(
+// MLIR: return
+// CHECK: {{^}}2 12 7.5 true 3 3 55{{$}}
+
+struct Holder {
+  t : Tensor<i32, [4]>,
+}
+
+// `%` and `<<` have no named `linalg` operation.
+fn change_in_place(t : &mut Tensor<f32, [2, 3]>, h : &mut Holder) -> i32 {
+  *t += 1.0;
+  h.t %= 4;
+  h.t <<= 2;
+  return 0;
+}
+
+fn in_a_loop() -> f32 {
+  let mut t = Tensor<f32, [2, 3]>::fill(1.0);
+  let u = Tensor<f32, [2, 3]>::fill(0.5);
+  for _ in 0..3 {
+    t *= 2.0;
+  }
+  // DROPS: drop in in_a_loop: u, after the operator it is moved into on line [[@LINE+1]]
+  t -= u;
+  return t[1][2];
+}
+
+// A tensor with no dimensions holds one number.
+fn no_dimensions() -> bool {
+  let mut s : Tensor<f32, []> = 1.0;
+  for _ in 0..3 {
+    s += 2.0;
+  }
+  return s == 7.0;
+}
+
+// A second `let` of the name declares a tensor of its own, which `+=` can change.
+fn declared_again(m : &Tensor<f32, [2, 3]>) -> f32 {
+  let v = m.reshape([6]);
+  let mut v = v.clone();
+  v += 1.0;
+  return v[5];
+}
+
+// A view of the same name in an inner block ends with the block. The outer `v` owns its tensor.
+fn after_an_inner_view(m : &Tensor<f32, [2, 3]>) -> f32 {
+  let mut v = Tensor<f32, [6]>::fill(1.0);
+  let mut first : f32 = 0.0;
+  for _ in 0..1 {
+    let v = m.reshape([6]);
+    first = v[0];
+  }
+  v += first;
+  return v[5];
+}
+
+// `transpose` makes a new tensor, so the right side does not read the elements that `+=` writes.
+fn plus_its_transpose() -> f32 {
+  let mut t = Tensor<f32, [2, 2]>::fill(1.0);
+  t[0][1] = 2.0;
+  t[1][0] = 3.0;
+  t += t.transpose([1, 0]);
+  return t[0][1] * 10.0 + t[1][0];
+}
+
+fn main() -> i32 {
+  let mut t = Tensor<f32, [2, 3]>::fill(1.0);
+  let mut h = Holder {
+    t : Tensor<i32, [4]>::fill(7)
+  };
+  let _ = change_in_place(&mut t, &mut h);
+  let m = Tensor<f32, [2, 3]>::fill(2.0);
+  println!(
+    "{} {} {} {} {} {} {}",
+    t[1][2],
+    h.t[3],
+    in_a_loop(),
+    no_dimensions(),
+    declared_again(&m),
+    after_an_inner_view(&m),
+    plus_its_transpose()
+  );
+  return 0;
+}

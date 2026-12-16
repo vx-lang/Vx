@@ -2871,7 +2871,7 @@ impl<'a> FnEmit<'a> {
             // cuBLAS. The destination register rides the imm (see `Opcode::MatmulInto`).
             Opcode::Matmul => self.op_matmul(idx, ins),
             Opcode::MatmulInto => self.op_matmul_into(idx, ins),
-            Opcode::ElementwiseInto => self.op_elementwise_into(ins),
+            Opcode::ElementwiseInto => self.op_elementwise_into(idx, ins),
             Opcode::VectorSplat => self.op_vector_splat(idx, ins),
             Opcode::VectorInsert => self.op_vector_insert(idx, ins),
             // Store into a tensor place (no result). A scalar-element place (an `imm = 1`

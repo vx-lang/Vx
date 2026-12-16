@@ -1,0 +1,53 @@
+//===- borrows_that_a_transfer_of_a_borrow_keeps.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `transfer(&t, ..)` ends its own borrow of `t`, but not the borrow of a reference that the
+// program uses later. A `transfer_async` from GPU memory can read `t` until the `wait`, so its
+// borrow lasts until then.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+
+Memory CPU_DRAM {}
+Memory HBM {
+  within: Memory::CPU_DRAM, capacity: 4 MiB, managed: explicit, scope: device
+}
+Topology Gpu {
+  arch: nvptx64,
+  memory: Memory::HBM,
+  visible: [Memory::HBM],
+  transfer Memory::CPU_DRAM -> Memory::HBM : 10 GB/s,
+  transfer Memory::HBM -> Memory::CPU_DRAM : 10 GB/s
+}
+
+fn a_reference_from_before() -> i32 {
+  let mut t = Tensor<i32, [4]>::fill(1);
+  let r = &t;
+  let copy = transfer(&t, Memory::HBM);
+  // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:4: `t[0]` is assigned while it is borrowed
+  t[0] = 5;
+  let back = transfer(copy, Memory::CPU_DRAM);
+  return r[0] + back[0];
+}
+
+fn an_async_copy_from_gpu_memory() -> i32 {
+  let mut t = transfer(Tensor<i32, [4]>::fill(1), Memory::HBM);
+  let token = transfer_async(&t, Memory::CPU_DRAM);
+  spawn on(Topology::Gpu) {
+    for i in 0..4 {
+      // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: `t[?]` is assigned while it is borrowed
+      t[i] = 7;
+    }
+  }
+  let copy = token.wait();
+  return copy[0];
+}
+
+fn main() -> i32 {
+  return a_reference_from_before() + an_async_copy_from_gpu_memory();
+}
+
+// CHECK: {{^}}Semantic check failed on {{.*}}: 2 error(s) emitted

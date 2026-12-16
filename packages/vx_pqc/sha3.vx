@@ -17,7 +17,7 @@ import core::slice;
 import std::vec;
 
 // The constant of each round of Keccak-f[1600], for the step iota.
-const ROUND_CONSTANTS : Tensor<u64, [24]> = [
+pub const ROUND_CONSTANTS : Tensor<u64, [24]> = [
   0x0000000000000001u64, 0x0000000000008082u64, 0x800000000000808Au64, 0x8000000080008000u64,
   0x000000000000808Bu64, 0x0000000080000001u64, 0x8000000080008081u64, 0x8000000000008009u64,
   0x000000000000008Au64, 0x0000000000000088u64, 0x0000000080008009u64, 0x000000008000000Au64,
@@ -30,7 +30,7 @@ const ROUND_CONSTANTS : Tensor<u64, [24]> = [
 // adds the bits 0 and 1, and SHAKE adds 1, 1, 1 and 1. The highest bit that is set here is the
 // first bit of the padding.
 const SHA3_DOMAIN : u32 = 0x06u32;
-const SHAKE_DOMAIN : u32 = 0x1Fu32;
+pub const SHAKE_DOMAIN : u32 = 0x1Fu32;
 
 // Rotates `x` left by `n` bits, for `n` from 1 to 63.
 fn rol(x : u64, n : u64) -> u64 {
@@ -92,7 +92,7 @@ pub fn keccak_f1600(a : &mut Tensor<u64, [25]>) -> void {
 
 /// A sponge of FIPS 202 over Keccak-f[1600]. Make one with `sha3_224`, `sha3_256`, `sha3_384`,
 /// `sha3_512`, `shake128` or `shake256`. Give it the message with `absorb`, and then read the output with `squeeze`.
-struct Keccak {
+pub struct Keccak {
   lanes : Tensor<u64, [25]>,
   // The bytes that the sponge takes or gives between two permutations.
   rate : i32,

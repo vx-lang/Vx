@@ -1803,7 +1803,21 @@ impl<'a> TypeChecker<'a> {
         // a reader whether or not the binding this chain lands in is ever read.
         let prev_consumed = self.traffic.consumed_by_transfer;
         self.traffic.consumed_by_transfer = true;
+        // `transfer(&x, ..)` copies `x` before it returns, so the borrow ends there. The `let`
+        // that takes the copy holds no borrow of `x`.
+        let copies_a_borrow = !t.is_async && matches!(&*t.expr, Expr::Borrow(_));
+        let before = copies_a_borrow.then(|| {
+            let target = self.current_assignment_target.clone();
+            if let AssignmentTarget::BorrowHolder { name, .. } = &target {
+                self.current_assignment_target = AssignmentTarget::ValueOnly(name.clone());
+            }
+            (target, self.borrow.snapshot())
+        });
         let inner_ty = self.check_expr_type_flag(&mut t.expr, false);
+        if let Some((target, borrows)) = before {
+            self.end_unheld_borrows_since(&borrows);
+            self.current_assignment_target = target;
+        }
         self.traffic.consumed_by_transfer = prev_consumed;
         self.allow_cross_topology = prev;
         if !index_ok {

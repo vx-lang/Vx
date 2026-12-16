@@ -358,8 +358,9 @@ It prints:
 0 5
 ```
 
-The prover does this for a tensor with one dimension. When the value of the write reads the same
-tensor, as in `a[i] = a[i] + 1`, the prover does not know the new value of `a[i]`.
+The prover does this for a tensor with one dimension. The value of the write can read the same
+tensor, as in `a[i] = a[i] + 1`. It reads the elements before the write, and the prover keeps what
+it knew about them. So a loop can add 1 to each element and keep that as its invariant.
 
 **Calls.** At a call, each `requires` of the called function must follow from what is known there,
 with the call's arguments in place of its parameters. If it does not, the call is an error

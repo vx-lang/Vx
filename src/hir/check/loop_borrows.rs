@@ -257,7 +257,7 @@ impl<'a> TypeChecker<'a> {
         before: &HashMap<Symbol, Vec<BorrowRecord>>,
         mark: &[usize],
     ) {
-        let holder_depth = Self::holder_depth(&self.scopes, &self.pending_lets, holder);
+        let holder_depth = Self::holder_depth(&self.scopes, &self.borrow.pending_lets, holder);
         self.borrow
             .forget_new_borrows_of(holder, holder_depth.unwrap_or(0), before);
         if self.speculating || mark.is_empty() {
@@ -342,12 +342,14 @@ impl<'a> TypeChecker<'a> {
         if self.speculating || self.borrow.loop_logs.is_empty() || from == to {
             return;
         }
-        let Some(from_depth) = Self::holder_depth(&self.scopes, &self.pending_lets, from) else {
+        let Some(from_depth) = Self::holder_depth(&self.scopes, &self.borrow.pending_lets, from)
+        else {
             return;
         };
-        let to_depth =
-            Self::holder_depth(&self.scopes, &self.pending_lets, to).unwrap_or(self.scopes.len());
+        let to_depth = Self::holder_depth(&self.scopes, &self.borrow.pending_lets, to)
+            .unwrap_or(self.scopes.len());
         let is_pending = self
+            .borrow
             .pending_lets
             .iter()
             .any(|(n, d)| n == to && *d == to_depth);
@@ -377,7 +379,8 @@ impl<'a> TypeChecker<'a> {
         if self.speculating || self.borrow.loop_logs.is_empty() {
             return;
         }
-        let Some(depth) = Self::holder_depth(&self.scopes, &self.pending_lets, holder) else {
+        let Some(depth) = Self::holder_depth(&self.scopes, &self.borrow.pending_lets, holder)
+        else {
             return;
         };
         let key: HolderKey = (holder.into(), depth);
@@ -468,7 +471,7 @@ impl<'a> TypeChecker<'a> {
         let Some(holder) = record.borrower_name.as_deref() else {
             return false;
         };
-        match Self::holder_depth(&self.scopes, &self.pending_lets, holder) {
+        match Self::holder_depth(&self.scopes, &self.borrow.pending_lets, holder) {
             Some(d) if d <= outer_depth => true,
             Some(_) => record.scope_depth <= outer_depth,
             None => false,

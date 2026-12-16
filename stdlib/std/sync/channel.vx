@@ -64,30 +64,30 @@ extern {
 }
 
 // The number of the next `send`.
-const SENDS : i64 = 0;
+pub const SENDS : i64 = 0;
 // The number of the next `recv`.
-const RECVS : i64 = 1;
+pub const RECVS : i64 = 1;
 // The `Sender`s that are not dropped. At 0 the channel is closed for good: a new `Sender` comes
 // only from another `Sender`.
-const SENDERS : i64 = 2;
+pub const SENDERS : i64 = 2;
 // 1 until the `Receiver` is dropped. A `work_queue`, a `broadcast` and a `watch` count their
 // receivers here.
-const RECEIVER : i64 = 3;
+pub const RECEIVER : i64 = 3;
 // The ends that are not dropped. The last one frees the channel.
-const ENDS : i64 = 4;
+pub const ENDS : i64 = 4;
 // Changes at each event that can end a wait.
-const WAKE : i64 = 5;
+pub const WAKE : i64 = 5;
 // The threads that sleep on `WAKE`, so that an event with no sleeper costs no call.
-const SLEEPERS : i64 = 6;
+pub const SLEEPERS : i64 = 6;
 // The numbers of this channel in the skip set, so that a `recv` with no cancel costs no call.
-const SKIPS : i64 = 7;
+pub const SKIPS : i64 = 7;
 // The `select` calls that watch the channel, so that an event with no watcher costs no call.
-const WATCHERS : i64 = 8;
+pub const WATCHERS : i64 = 8;
 // The number of slot 0. The other slots follow it.
-const SLOTS : i64 = 9;
+pub const SLOTS : i64 = 9;
 
 /// Why a `recv` or a `select` gave no value.
-enum RecvError {
+pub enum RecvError {
   // Each `Sender` was dropped, and no value is left in the channel.
   Closed,
   // The `tasks` block of this task was cancelled.
@@ -97,7 +97,7 @@ enum RecvError {
 }
 
 /// Why a `try_recv` gave no value.
-enum TryRecvError {
+pub enum TryRecvError {
   // No value is in the channel now.
   Empty,
   // Each `Sender` was dropped, and no value is left in the channel.
@@ -105,13 +105,13 @@ enum TryRecvError {
 }
 
 /// The value that `select` received, and the index of its channel in the list.
-struct Selected<T> {
+pub struct Selected<T> {
   index : i32,
   value : T,
 }
 
 /// A `send` that did not send. It gives the value back.
-struct SendError<T> {
+pub struct SendError<T> {
   value : T,
   // True when the `tasks` block of this task was cancelled.
   cancelled : bool,
@@ -121,7 +121,7 @@ struct SendError<T> {
 }
 
 /// The end of a channel that sends. Clone it to send from many tasks.
-struct Sender<T> {
+pub struct Sender<T> {
   words : *mut AtomicI64,
   data : *mut T,
   cap : i64,
@@ -132,7 +132,7 @@ struct Sender<T> {
 }
 
 /// The end of a channel that receives. A channel has one.
-struct Receiver<T> {
+pub struct Receiver<T> {
   words : *mut AtomicI64,
   data : *mut T,
   cap : i64,
@@ -152,8 +152,8 @@ impl<T> HostOnly for Sender<T> {}
 impl<T> HostOnly for Receiver<T> {}
 
 /// The checker finds the ends that a task moves with these, for the deadlock report.
-trait SenderOfAChannel {}
-trait ReceiverOfAChannel {}
+pub trait SenderOfAChannel {}
+pub trait ReceiverOfAChannel {}
 impl<T> SenderOfAChannel for Sender<T> {}
 impl<T> ReceiverOfAChannel for Receiver<T> {}
 
@@ -494,7 +494,7 @@ pkg fn unwatch_channel(words : *mut AtomicI64, w : &Waiter) -> void {
 }
 
 /// A list of receivers to wait on together. `select` takes a value from any of them.
-struct Selector<T> {
+pub struct Selector<T> {
   receivers : Vec<Receiver<T>>,
   // False for a channel that `select` found closed and empty.
   open : Vec<bool>,

@@ -1,0 +1,79 @@
+//===- a_return_in_a_task_gives_a_reference.vx ------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `return` in a task gives the value of the task, as its last value does. So a task can give a
+// reference to a number or a tensor from outside it, with a `return` or with its last value.
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}numbers 7 5 8{{$}}
+// CHECK-NEXT: {{^}}tensors 2 3{{$}}
+// CHECK-NEXT: {{^}}changed 9 1{{$}}
+
+fn main() -> i32 {
+  let x : i64 = 5;
+  let z : i64 = 7;
+  let t = Tensor<f32, [4]>::fill(2.0);
+  let u = Tensor<f32, [4]>::fill(3.0);
+  let mut m = Tensor<f32, [4]>::fill(1.0);
+  let mut n = Tensor<f32, [4]>::fill(1.0);
+  let yes = x > 1;
+  let no = x > 9;
+  tasks {
+    let w : i64 = 8;
+    let returned = spawn {
+      if yes {
+        return &z;
+      }
+      &x
+    };
+    let last = spawn {
+      if no {
+        return &z;
+      }
+      &x
+    };
+    // `w` is a variable of the `tasks` block, and `x` is a variable of `main`.
+    let inner = spawn {
+      if yes {
+        return &w;
+      }
+      &x
+    };
+    let a_tensor = spawn {
+      if yes {
+        return &t;
+      }
+      &u
+    };
+    let other_tensor = spawn {
+      if no {
+        return &t;
+      }
+      &u
+    };
+    let a = returned.join();
+    let b = last.join();
+    let c = inner.join();
+    println!("numbers {} {} {}", *a, *b, *c);
+    let d = a_tensor.join();
+    let e = other_tensor.join();
+    println!("tensors {} {}", d[3], e[3]);
+  };
+  tasks {
+    let changer = spawn {
+      if yes {
+        return &mut m;
+      }
+      &mut n
+    };
+    let r = changer.join();
+    r[0] = 9.0;
+  };
+  println!("changed {} {}", m[0], n[0]);
+  return 0;
+}

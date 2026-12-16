@@ -37,13 +37,13 @@ pub fn available_parallelism() -> i64 {
 }
 
 /// Why `run_jobs` gave no results.
-enum RunJobsError {
+pub enum RunJobsError {
   // The `tasks` block around the call was cancelled. The jobs that did not start do not run.
   Cancelled,
 }
 
 /// Why `try_run_jobs` gave no results.
-enum TryRunJobsError<E> {
+pub enum TryRunJobsError<E> {
   // A job gave this error. The jobs that did not start then do not run.
   Failed(E),
   // The `tasks` block around the call was cancelled. The jobs that did not start do not run.

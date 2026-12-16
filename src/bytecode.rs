@@ -387,7 +387,16 @@ pub enum Opcode {
 pub fn elementwise_into_imm(dst: Register, op: Opcode) -> u64 {
     assert!(matches!(
         op,
-        Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Div
+        Opcode::Add
+            | Opcode::Sub
+            | Opcode::Mul
+            | Opcode::Div
+            | Opcode::Rem
+            | Opcode::BitAnd
+            | Opcode::BitOr
+            | Opcode::BitXor
+            | Opcode::Shl
+            | Opcode::Shr
     ));
     ((op as u64) << 32) | dst.0 as u64
 }

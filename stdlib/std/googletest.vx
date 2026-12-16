@@ -11,7 +11,7 @@
 
 import core::panic;
 
-trait GoogletestEq {
+pub trait GoogletestEq {
   /// Answers 0 when this value equals `expected`. Otherwise prints both and stops the program.
   fn expect_eq(self : Self, expected : Self, at : Caller)->i32;
 }

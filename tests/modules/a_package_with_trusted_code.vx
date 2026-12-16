@@ -8,11 +8,11 @@
 // A module with each kind of trusted code, for the test of `vxc --no-trusted-code`. A macro of
 // the module writes one of the `unsafe` blocks.
 
-trait Size {
+pub trait Size {
   fn size(self : &Self) -> i64;
 }
 
-struct Handle {
+pub struct Handle {
   place : *mut i64,
 }
 
