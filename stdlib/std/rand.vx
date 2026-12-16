@@ -41,7 +41,7 @@ pub fn sqrt_f64(x : f64) -> f64 {
 ///
 /// Its job here is to turn one seed word into the four `Rng` needs, which is what it was
 /// written for. It is a usable generator on its own where 64 bits of state are enough.
-struct SplitMix64 {
+pub struct SplitMix64 {
   state : u64,
 }
 
@@ -69,7 +69,7 @@ impl SplitMix64 {
 ///
 /// `spare` holds the second of the pair `normal` produces, since the polar method makes two
 /// normals at once and handing one back would throw half the work away.
-struct Rng {
+pub struct Rng {
   s0 : u64,
   s1 : u64,
   s2 : u64,

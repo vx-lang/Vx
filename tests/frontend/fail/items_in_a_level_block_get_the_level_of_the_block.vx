@@ -1,0 +1,86 @@
+//===- items_in_a_level_block_get_the_level_of_the_block.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Each item in a `pub { }` block is `pub`, and each item in a `pkg { }` block is `pkg`. A
+// function after a block has its own level again. `shapes.vx` has blocks at the top of the file
+// and in an `impl`. `main.vx` is in another package, so it can call only the `pub`
+// functions. `ok.vx` calls only those, and runs.
+//
+// RUN: split-file %s %t
+// RUN: not vxc --package shapes=%t/shapes %t/main.vx 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc --package shapes=%t/shapes %t/ok.vx 2>&1 | FileCheck %s --check-prefix=OUT
+//
+// CHECK: Error[E5005] at {{.*}}main.vx:6:11: `area_twice` is `pkg` in `shapes.vx`, so only the package `shapes` can call it. Write `pub fn area_twice` there, so that other packages can call it
+// CHECK: Error[E5005] at {{.*}}main.vx:7:11: `after_the_blocks` is private to `shapes.vx`. Write `pub fn after_the_blocks` there, so that other files can call it
+// CHECK: Error[E5005] at {{.*}}main.vx:8:5: `Square::grow` is private to `shapes.vx`. Write `pub fn grow` there, so that other files can call it
+// CHECK: 3 error(s) emitted
+//
+// OUT: {{^}}area 9, side 3, area for C 4{{$}}
+
+//--- shapes/shapes.vx
+pub {
+  struct Square {
+    side : i64,
+  }
+
+  fn area(s : &Square) -> i64 {
+    return s.side * s.side;
+  }
+
+  extern fn area_for_c(side : i64) -> i64 {
+    return side * side;
+  }
+}
+
+pkg {
+  fn area_twice(s : &Square) -> i64 {
+    return area(s) * 2;
+  }
+}
+
+fn after_the_blocks(s : &Square) -> i64 {
+  return area_twice(s) + 1;
+}
+
+impl Square {
+  pub {
+    fn new(side : i64) -> Square {
+      return Square {
+        side : side
+      };
+    }
+
+    fn side(self : &Square) -> i64 {
+      return self.side;
+    }
+  }
+
+  fn grow(self : &mut Square) -> void {
+    self.side = self.side + 1;
+  }
+}
+
+//--- main.vx
+import shapes::shapes;
+
+fn main() -> i32 {
+  let mut s = Square::new(3);
+  let total = area(&s) + area_for_c(2) + s.side();
+  let a = area_twice(&s);
+  let b = after_the_blocks(&s);
+  s.grow();
+  return (total + a + b) as i32;
+}
+
+//--- ok.vx
+import shapes::shapes;
+
+fn main() -> i32 {
+  let s = Square::new(3);
+  println!("area {}, side {}, area for C {}", area(&s), s.side(), area_for_c(2));
+  return 0;
+}

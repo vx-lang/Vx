@@ -940,6 +940,7 @@ mod tests {
             generics: Vec::new(),
             fields: fields.into_iter().map(|(n, t)| (sym(n), t)).collect(),
             invariants: Vec::new(),
+            visibility: crate::gid::Visibility::Public,
             place: Default::default(),
             doc_comment: None,
         }
@@ -1154,6 +1155,7 @@ mod tests {
                 (sym("Green"), None),
                 (sym("Blue"), None),
             ],
+            visibility: crate::gid::Visibility::Public,
             place: Default::default(),
             doc_comment: None,
         };
@@ -1175,6 +1177,7 @@ mod tests {
                 (sym("None"), None),
                 (sym("Some"), Some(vec![scalar(ElementType::I32)])),
             ],
+            visibility: crate::gid::Visibility::Public,
             place: Default::default(),
             doc_comment: None,
         };

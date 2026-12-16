@@ -118,6 +118,10 @@ pub(crate) struct BorrowCx {
     /// variables that the call uses after the current operand. Those are the later arguments,
     /// the receiver and the function that the call calls.
     pub(crate) used_later_by_calls: Vec<HashSet<String>>,
+    /// Each `let` whose value is being checked, with the depth its variable will be held at. A
+    /// borrow made in a block inside the value, `if c { &mut x } else { .. }`, outlives that block.
+    /// The value holds what it borrows while the rest of it is checked.
+    pub(crate) pending_lets: Vec<(String, usize)>,
 }
 
 /// What a call uses after its arguments run, so an argument must not assign it. Each place is
@@ -246,6 +250,7 @@ impl Default for BorrowCx {
             declared_views: HashMap::new(),
             held_by_calls: Vec::new(),
             used_later_by_calls: Vec::new(),
+            pending_lets: Vec::new(),
             shadowed: Vec::new(),
             borrowers_ever: HashMap::new(),
             drops: Default::default(),
@@ -591,6 +596,26 @@ impl BorrowCx {
             .any(|names| names.contains(name))
     }
 
+    /// A `let` starts: its value holds the borrows that it makes while the checker checks it.
+    /// Its variable will be held at `depth`.
+    pub(crate) fn start_let(&mut self, name: &str, depth: usize) {
+        self.pending_lets.push((name.to_string(), depth));
+    }
+
+    /// The checker checked the value of the innermost `let` that [`Self::start_let`] started.
+    pub(crate) fn end_let(&mut self) {
+        self.pending_lets.pop();
+    }
+
+    /// Whether the value of a `let` that the checker checks now holds `record`. The variable of
+    /// the `let` is not declared yet, but its value is in use until the `let` ends.
+    pub(crate) fn held_by_pending_let(&self, record: &BorrowRecord) -> bool {
+        record
+            .borrower_name
+            .as_deref()
+            .is_some_and(|holder| self.pending_lets.iter().any(|(p, _)| p == holder))
+    }
+
     /// NLL dead-borrow cleanup for `base`. Private — folded into `live_borrows` so it is never skipped.
     fn sweep(&mut self, base: &str) {
         let Some(borrows) = self.active_borrows.get(base) else {
@@ -599,6 +624,7 @@ impl BorrowCx {
         let dead: Vec<bool> = borrows
             .iter()
             .map(|b| match (&b.borrower_name, b.carried_from) {
+                _ if self.held_by_pending_let(b) => false,
                 (Some(borrower), _) if self.used_later_in_a_call(borrower) => false,
                 (Some(borrower), Some(root)) => !self.carried_borrow_live(borrower, root),
                 (Some(borrower), None) => match self.hidden_borrower(borrower, b.scope_depth) {

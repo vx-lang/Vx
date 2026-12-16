@@ -267,7 +267,7 @@ impl<'a> TypeChecker<'a> {
 
     /// A view of `path` inside the variable `root`. When `root` is itself a view, or a
     /// reference, the view borrows what `root` borrows.
-    fn view_into(&self, root: String, path: Vec<String>) -> View {
+    pub(crate) fn view_into(&self, root: String, path: Vec<String>) -> View {
         if let Some(outer) = self.view_for(root.as_str()) {
             let extend = |list: &[(String, Vec<String>)]| {
                 list.iter()

@@ -7,11 +7,11 @@
 //===----------------------------------------------------------------------===//
 // A struct and a trait that describe_left.vx and describe_right.vx both implement for it.
 
-struct Point {
+pub struct Point {
   x : i32,
 }
 
-trait Describe {
+pub trait Describe {
   fn describe(self : &Self) -> i32;
 }
 

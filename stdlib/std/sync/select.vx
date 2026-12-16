@@ -55,11 +55,11 @@ extern {
 }
 
 // The kinds of source that the deadlock report names. The key of a channel is its `WAKE` word.
-const SOURCE_CHANNEL : i32 = 1;
-const SOURCE_SEMAPHORE : i32 = 2;
+pub const SOURCE_CHANNEL : i32 = 1;
+pub const SOURCE_SEMAPHORE : i32 = 2;
 
 /// The word that one `select` waits on. A source wakes it.
-struct Waiter {
+pub struct Waiter {
   word : AtomicI64,
 }
 
@@ -111,7 +111,7 @@ pub fn wake_watchers(key : &AtomicI64) -> void {
 }
 
 /// Something that a task can wait on in a `select`.
-trait WaitSource {
+pub trait WaitSource {
   /// True when the operation of the source can go on now with no wait. It must not wait, and it
   /// must not take a value from the source.
   fn is_ready(self : &Self) -> bool;
@@ -126,13 +126,13 @@ trait WaitSource {
 }
 
 /// Why a `select` gave no index.
-enum SelectError {
+pub enum SelectError {
   // The `tasks` block of this task was cancelled, or the time limit of `within` ran out.
   Cancelled,
 }
 
 /// The sources of one `select`, by index.
-trait WaitSources {
+pub trait WaitSources {
   fn count(self : &Self) -> i32;
   fn is_ready_at(self : &Self, i : i32) -> bool;
   fn watch_all(self : &Self, w : &Waiter) -> void;
@@ -513,7 +513,7 @@ pub fn select_list<A : WaitSource>(sources : &Vec<A>, at : Caller) -> Result<i32
 
 /// A source that is ready only when `active` is true and `source` is ready. Use it to turn off
 /// one source of a `select`, for example a closed channel.
-struct When<A> {
+pub struct When<A> {
   active : bool,
   source : &A,
 }
@@ -551,7 +551,7 @@ impl<A : WaitSource> WaitSource for When<A> {
 }
 
 /// A source that gets ready at a time. Give one to a `select` to wait for a limited time.
-struct Deadline {
+pub struct Deadline {
   at : Instant,
 }
 
@@ -608,7 +608,7 @@ impl WaitSource for Deadline {
 /// The end of the copy of a `transfer_async`. `t.copy_end()` gives one for the token `t`. It is
 /// ready when the copy ended. Only a GPU copies in the background, so on the CPU it is always
 /// ready.
-struct CopyEnd {
+pub struct CopyEnd {
   key : i64,
 }
 

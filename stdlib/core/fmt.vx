@@ -29,14 +29,14 @@ import core::marker;
 import core::result;
 
 /// The writer refused a byte, for example because it is full. It carries no detail, as in Rust.
-enum Error {
+pub enum Error {
   Error,
 }
 
 impl Copy for Error {}
 
 /// Where the value goes when the width leaves room to spare.
-enum Alignment {
+pub enum Alignment {
   Left,
   Right,
   Center,
@@ -45,7 +45,7 @@ enum Alignment {
 impl Copy for Alignment {}
 
 /// A byte sink. The functions below write through its `write_u8`.
-trait Write {
+pub trait Write {
   /// Write one byte.
   fn write_u8(self : &mut Self, b : u8) -> Result<i32, Error>;
 }
@@ -73,7 +73,7 @@ requires initialized(p, n)
 
 /// The options of a Rust format spec `{:[fill]align][+][#][0][width]}` that apply to an
 /// integer. Build one with `FormatSpec::new()` and the setters below.
-struct FormatSpec {
+pub struct FormatSpec {
   // The smallest number of bytes to write; 0 means no minimum.
   width : i64,
   // The byte that pads up to `width`; a space unless set.
@@ -414,7 +414,7 @@ stamp_fmt_unsigned!(usize);
 /// A writer over caller-owned memory: `ptr` holds `cap` bytes. The bytes written so far are
 /// always followed by a NUL, so `as_c_str` can be printed; that leaves room for `cap - 1`.
 /// A byte that does not fit is refused with `Error`, and the bytes before it stay.
-struct ByteBuf {
+pub struct ByteBuf {
   ptr : *mut i8,
   cap : i64,
   len : i64,

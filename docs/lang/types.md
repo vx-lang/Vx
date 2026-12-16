@@ -133,6 +133,13 @@ fn matmul(A: Tensor<f32, [M, K]>, B: Tensor<f32, [K, N]>) -> Tensor<f32, [M, N]>
 
 If dimensions are statically evaluated to mismatch, the compiler will refuse to compile, effectively removing zero-day out-of-bounds runtime errors for standard tensor operations.
 
+### Views of a tensor
+
+A row `q[i]`, a tensor field `h.t`, a reshape and a broadcast are views: they share the memory of
+their tensor. A view borrows the tensor, as `&q` does, until the last use of the view. A reference
+into a view, as `&v[1]` with `v = q[1]`, borrows the same elements of `q`, until the last use of
+the reference. The chapter on ownership in the book gives the other rules for views.
+
 ### Changing a tensor's shape
 
 For `t : Tensor<f32, [2, 2]>` holding `a b / c d`:
@@ -619,6 +626,8 @@ function, or a closure.
 
 Vx uses a **linear type discipline** for resource-owning types. A linear value must be used exactly once — using it consumes it, and any subsequent use is a compile-time error. This statically prevents double-free, use-after-free, and resource leaks.
 
+A value must not move while a borrow of it is in use (E4007). The value of a `let` holds what its earlier parts borrow while its later parts run. So in `let a = keep(&mut t, consume(t));`, the move of `t` is an error. A later part may still read `t`, as in `let a = keep(&mut t, t.len());`.
+
 ### Linear Types (consumed on use)
 
 A tensor's shape is part of its type and is never optional: `Tensor<f32, []>` is a scalar,
@@ -670,3 +679,12 @@ let z = x + 2;  // OK: x can be used multiple times
 
 > [!NOTE]
 > The `transfer()` primitive uses **non-destructive copy semantics** at the sema level. It creates a DMA copy in the destination memory space without consuming the source variable. The source remains accessible in its original memory space.
+
+### Borrows that are alive together
+
+While a `&mut` borrow of a place is in use, no other borrow of that place can be. The borrows
+that one call passes are in use together, and so are the borrows in one tuple or struct literal.
+So `f(&mut x, &x)`, `(&mut x, &x)` and `Pair { a : &mut t, b : &t }` are errors (E4003), and
+`(&mut x, &mut x)` is E4004. Two fields do not overlap, so `(&mut p.x, &mut p.y)` is valid. So
+are two shared borrows, `(&x, &x)`. The chapter on ownership in the book gives the other borrow
+rules.
