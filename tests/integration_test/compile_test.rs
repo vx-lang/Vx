@@ -83,6 +83,40 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// Whether QEMU reads `name` from its environment. Names such as `QEMU_VERSION` and `QEMU_CPU`
+/// change or stop a run, so the harness must not forward them by accident.
+fn is_qemu_variable(name: &std::ffi::OsStr) -> bool {
+    name.to_string_lossy().starts_with("QEMU_")
+}
+
+/// Remove every `QEMU_*` variable from `command`'s environment, and pass on `VX_RUN_WITH`.
+///
+/// The test harness runs each RUN line in a child of its own process. The child inherits the
+/// environment, so without this a `QEMU_*` value set for some other tool would reach the
+/// emulator. `VX_RUN_WITH` is the wrapper the corpus runs through (an emulator, for example),
+/// and the harness gives it to every RUN line for the same reason.
+fn prepare_harness_command(command: &mut std::process::Command) {
+    let names: Vec<std::ffi::OsString> = std::env::vars_os()
+        .map(|(name, _)| name)
+        .filter(|name| is_qemu_variable(name))
+        .collect();
+    for name in names {
+        command.env_remove(name);
+    }
+    if let Some(run_with) = std::env::var_os("VX_RUN_WITH") {
+        command.env("VX_RUN_WITH", run_with);
+    }
+}
+
+#[test]
+fn a_qemu_variable_is_one_with_the_qemu_prefix() {
+    use std::ffi::OsStr;
+    assert!(is_qemu_variable(OsStr::new("QEMU_VERSION")));
+    assert!(is_qemu_variable(OsStr::new("QEMU_CPU")));
+    assert!(!is_qemu_variable(OsStr::new("QEMU")));
+    assert!(!is_qemu_variable(OsStr::new("VX_RUN_WITH")));
+}
+
 use rayon::prelude::*;
 
 use vxc::hir::TypeChecker;
@@ -865,9 +899,10 @@ fn run_the_run_lines(path: &Path) -> Result<(), String> {
         } else {
             cmd
         };
-        let out = std::process::Command::new("bash")
-            .arg("-c")
-            .arg(&cmd)
+        let mut command = std::process::Command::new("bash");
+        command.arg("-c").arg(&cmd);
+        prepare_harness_command(&mut command);
+        let out = command
             .output()
             .map_err(|e| format!("{:?}: could not run `{}`: {}", path, run, e))?;
         // A hang is an error even in a file marked XFAIL-RUN.
@@ -1188,6 +1223,7 @@ fn run_lit_test_with_env(path: &Path, env: &[(&str, String)]) -> Result<(), Stri
             }
         }
         command.envs(env.iter().map(|(k, v)| (k, v)));
+        prepare_harness_command(&mut command);
         let output = command.output().expect("Failed to execute RUN line");
 
         if xfail {
