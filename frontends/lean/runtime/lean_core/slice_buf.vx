@@ -19,7 +19,7 @@ import core::result;
 import lean_trusted::shared;
 import std::vec;
 
-struct SliceBuf<T> {
+pub struct SliceBuf<T> {
   buf : Shared<Vec<T>>,
 }
 
