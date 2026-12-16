@@ -352,6 +352,47 @@ total 3500 ms
 
 The program does not print the time that it slept, because that time is different in each run.
 
+## Random bytes
+
+A key, a nonce or the random part of a signature needs bytes that nobody can guess. They come from
+the random number generator of the operating system: `getrandom` on Linux and `getentropy` on
+macOS. Reading them is a right. `main` gets it in `root.entropy`, an `Entropy`, and passes
+`&root.entropy` to the code that needs random bytes. So a function that gets no `&Entropy` gives
+the same result for the same input, and a test can check that result.
+
+- `entropy.bytes(n)` gives `n` random bytes in a new `Vec<u8>`.
+- `entropy.fill(&mut v, n)` adds `n` random bytes to the end of `v`.
+
+The program stops when the operating system gives no random bytes, because a key from a weak
+source looks like any other key.
+
+<!-- vx-doctest: run -->
+
+```vx
+import std::entropy;
+import std::root;
+import std::vec;
+
+// A key of 32 random bytes. A function needs an `&Entropy` to read random bytes.
+fn new_key(entropy : &Entropy) -> Vec<u8> {
+  return entropy.bytes(32);
+}
+
+fn main(root : Root) -> i32 {
+  let key = new_key(&root.entropy);
+  println!("{} bytes", key.len());
+  return 0;
+}
+```
+
+It prints:
+
+```text
+32 bytes
+```
+
+The test is `a_program_reads_random_bytes.vx`.
+
 ## Networks
 
 `std::net` has three types. `TcpListener` waits for TCP connections. `TcpStream` is one TCP

@@ -1,0 +1,119 @@
+//===- two_parts_of_one_literal_borrow_one_variable.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// The parts of one tuple or struct literal live together, as the arguments of one call do.
+// So two parts must not borrow one variable when one of the borrows is `&mut`.
+
+struct S {
+  t : Tensor<i32, [2048]>,
+}
+
+struct Holder {
+  r : &i32,
+}
+
+struct Pair {
+  a : &mut Tensor<i32, [4]>,
+  b : &Tensor<i32, [4]>,
+}
+
+fn write_then_read(mut p : Pair) -> i32 {
+  p.a[0] = 100;
+  return p.b[0];
+}
+
+// CHECK: Error[E4003] at {{.*}}two_parts_of_one_literal_borrow_one_variable.vx:[[@LINE+2]]:10: Cannot borrow 'x' as mutable and as immutable in one tuple.
+fn pair(x : &mut i32) -> (&mut i32, &i32) {
+  return (x, x);
+}
+
+// CHECK: Error[E4003] at {{.*}}two_parts_of_one_literal_borrow_one_variable.vx:[[@LINE+5]]:16: Cannot borrow 's' as mutable and as immutable in one tuple.
+fn a_mut_borrow_and_a_borrow_of_a_field() -> void {
+  let mut s = S {
+    t : Tensor<i32, [2048]>::fill(5)
+  };
+  let (a, b) = (&mut s, &s.t);
+  *a = S {
+    t : Tensor<i32, [2048]>::fill(9)
+  };
+  println!("{}", b[0]);
+}
+
+// CHECK: Error[E4003] at {{.*}}two_parts_of_one_literal_borrow_one_variable.vx:[[@LINE+3]]:11: Cannot borrow 'x' as mutable and as immutable in one tuple.
+fn a_mut_borrow_and_a_borrow() -> void {
+  let mut x : i32 = 1;
+  let p = (&mut x, &x);
+  let (a, b) = p;
+  *a = 100;
+  println!("{}", *b);
+}
+
+// CHECK: Error[E4003] at {{.*}}two_parts_of_one_literal_borrow_one_variable.vx:[[@LINE+3]]:11: Cannot borrow 'x' as mutable and as immutable in one tuple.
+fn a_borrow_and_a_mut_borrow() -> void {
+  let mut x : i32 = 1;
+  let p = (&x, &mut x);
+  let (b, a) = p;
+  *a = 100;
+  println!("{}", *b);
+}
+
+// CHECK: Error[E4004] at {{.*}}two_parts_of_one_literal_borrow_one_variable.vx:[[@LINE+3]]:16: Cannot borrow 'x' as mutable twice in one tuple.
+fn two_mut_borrows() -> void {
+  let mut x : i32 = 1;
+  let (a, b) = (&mut x, &mut x);
+  *a = 100;
+  *b = 200;
+  println!("{}", x);
+}
+
+// CHECK: Error[E4003] at {{.*}}two_parts_of_one_literal_borrow_one_variable.vx:[[@LINE+4]]:11: Cannot borrow 'x' as mutable and as immutable in one tuple.
+fn a_reference_variable_and_a_mut_borrow() -> void {
+  let mut x : i32 = 1;
+  let r = &x;
+  let p = (r, &mut x);
+  let (b, a) = p;
+  *a = 100;
+  println!("{}", *b);
+}
+
+// CHECK: Error[E4003] at {{.*}}two_parts_of_one_literal_borrow_one_variable.vx:[[@LINE+3]]:27: Cannot borrow 't' as mutable and as immutable in one struct literal.
+fn a_struct_literal() -> void {
+  let mut t = Tensor<i32, [4]>::fill(1);
+  let r = write_then_read(Pair {
+    a : &mut t, b : &t
+  });
+  println!("{}", r);
+}
+
+// CHECK: Error[E4003] at {{.*}}two_parts_of_one_literal_borrow_one_variable.vx:[[@LINE+6]]:11: Cannot borrow 'x' as mutable and as immutable in one tuple.
+fn a_struct_that_holds_a_borrow_and_a_mut_borrow() -> void {
+  let mut x : i32 = 1;
+  let h = Holder {
+    r : &x
+  };
+  let p = (h, &mut x);
+  let (g, a) = p;
+  *a = 100;
+  println!("{}", *g.r);
+}
+
+fn main() -> i32 {
+  let mut x : i32 = 1;
+  a_mut_borrow_and_a_borrow_of_a_field();
+  a_mut_borrow_and_a_borrow();
+  a_borrow_and_a_mut_borrow();
+  two_mut_borrows();
+  a_reference_variable_and_a_mut_borrow();
+  a_struct_literal();
+  a_struct_that_holds_a_borrow_and_a_mut_borrow();
+  let (a, b) = pair(&mut x);
+  *a = 100;
+  println!("{}", *b);
+  return 0;
+}

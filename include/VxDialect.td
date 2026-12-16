@@ -271,6 +271,32 @@ def Vx_RsqrtEstimateOp : Vx_Op<"rsqrt_estimate", [Pure,
     let assemblyFormat = "$x attr-dict `:` type($result)";
 }
 
+// A select whose time does not depend on `cond`: `a` when `cond` is not 0, else
+// `b`. LLVM can turn a select into a branch, and the time of a branch on a
+// secret shows the secret. `vx-to-llvm` writes `test` and `cmov` on x86-64,
+// `tst` and `csel` on AArch64, and on other targets the mask arithmetic
+// `(a & m) | (b & ~m)` on a mask `m` that passed through `vx.ct_barrier`.
+def Vx_CtSelectOp : Vx_Op<"ct_select", [Pure,
+        AllTypesMatch<["cond", "a", "b", "result"]>]> {
+    let summary = "A select with no branch on its condition.";
+    let arguments = (ins AnySignlessInteger:$cond, AnySignlessInteger:$a,
+                         AnySignlessInteger:$b);
+    let results = (outs AnySignlessInteger:$result);
+    let assemblyFormat = "$cond `,` $a `,` $b attr-dict `:` type($result)";
+}
+
+// Gives back `x` through an empty assembly statement, so the optimizer knows
+// nothing about the result. Code that makes a mask from a secret passes it
+// through this, and the optimizer cannot turn the use of the mask into a
+// branch. BoringSSL's `value_barrier` does the same.
+def Vx_CtBarrierOp : Vx_Op<"ct_barrier", [Pure,
+        AllTypesMatch<["x", "result"]>]> {
+    let summary = "The same value, hidden from the optimizer.";
+    let arguments = (ins AnySignlessInteger:$x);
+    let results = (outs AnySignlessInteger:$result);
+    let assemblyFormat = "$x attr-dict `:` type($result)";
+}
+
 // Stops the program when two sizes differ. It writes `message` and both sizes
 // to standard error. `cf.assert` cannot do this, because its message is fixed.
 // The op has no region and is no call, so it does not stop loop fusion or
@@ -279,6 +305,7 @@ def Vx_CheckSameSizeOp : Vx_Op<"check_same_size", [MemoryEffects<[MemWrite]>]> {
     let summary = "Stops the program when two sizes differ.";
     let arguments = (ins Index:$first, Index:$second, StrAttr:$message);
     let assemblyFormat = "$first `,` $second `,` $message attr-dict";
+    let hasCanonicalizeMethod = 1;
 }
 
 // The op of a lane routine. Each one has two expansions, and each expansion

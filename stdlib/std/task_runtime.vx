@@ -21,7 +21,7 @@ extern {
 }
 
 /// Why `use_shared_runtime` did not choose the runtime.
-enum TaskRuntimeError {
+pub enum TaskRuntimeError {
   // The runtime was chosen before the call. The first `tasks` block chooses it, and so can a
   // wait with no time limit that blocks.
   AlreadyChosen,

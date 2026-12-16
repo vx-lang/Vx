@@ -12,7 +12,7 @@ import core::result;
 import std::vec;
 
 /// A `Write` that keeps each byte it gets.
-struct Sink {
+pub struct Sink {
   bytes : Vec<u8>,
 }
 

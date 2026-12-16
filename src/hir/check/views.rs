@@ -154,7 +154,7 @@ impl<'a> TypeChecker<'a> {
 
     /// A view of `path` inside the variable `root`. When `root` is itself a view, or a
     /// reference, the view borrows what `root` borrows.
-    fn view_into(&self, root: String, path: Vec<String>) -> View {
+    pub(crate) fn view_into(&self, root: String, path: Vec<String>) -> View {
         if let Some(outer) = self.borrow.views.get(root.as_str()) {
             let extend = |list: &[(String, Vec<String>)]| {
                 list.iter()
@@ -271,6 +271,8 @@ impl<'a> TypeChecker<'a> {
             return;
         }
         self.borrow.views.remove(name);
+        let declared = (name.to_string(), self.scope_depth_of(name));
+        self.borrow.declared_views.remove(&declared);
         if let Expr::StructInit(s) = expr {
             if s.name.starts_with("Closure_") {
                 for (_, field) in &s.fields {
@@ -304,6 +306,9 @@ impl<'a> TypeChecker<'a> {
             }
         }
         self.borrow_for_view(name, &view, is_mut);
+        self.borrow
+            .declared_views
+            .insert(declared, view.owner().to_string());
         self.borrow.views.insert(name.into(), view);
     }
 
@@ -507,6 +512,58 @@ impl<'a> TypeChecker<'a> {
             ),
             Some(crate::diagnostic::SourceSpan::from_ast_span(&expr.span())),
         );
+    }
+
+    /// E4018 for each tensor that a closure captures and that is a broadcast, or a view made from
+    /// one. The closure keeps a reference to the tensor, which needs its elements in one block
+    /// of memory. The error points at the first use of the tensor in `body`. A closure in `body`
+    /// that captures the tensor reported it already.
+    pub(crate) fn check_captures_not_broadcasts(
+        &mut self,
+        captures: &[(crate::symbol::Symbol, Type)],
+        uses: &[(crate::symbol::Symbol, crate::syntax::Span)],
+        body: &Expr,
+        closure: &crate::syntax::Span,
+    ) {
+        if self.speculating {
+            return;
+        }
+        let mut inner_closures = Vec::new();
+        crate::syntax::visit_expr(body, &mut |e| {
+            if let Expr::StructInit(s) = e {
+                if s.made_by_the_compiler && s.name.starts_with("Closure_") {
+                    inner_closures.push(s.span);
+                }
+            }
+        });
+        for (name, ty) in captures {
+            let repeats = self
+                .borrow
+                .views
+                .get(name.as_ref())
+                .is_some_and(|v| v.repeats);
+            if !repeats || !matches!(ty, Type::Tensor(..)) {
+                continue;
+            }
+            let mut used_here = uses.iter().filter(|(used, _)| used == name).peekable();
+            let at = match used_here.peek() {
+                None => *closure,
+                Some(_) => match used_here.find(|(_, span)| !inner_closures.contains(span)) {
+                    Some((_, span)) => *span,
+                    None => continue,
+                },
+            };
+            self.errors.error_with_code(
+                crate::diagnostic::DiagnosticCode::E4018,
+                format!(
+                    "this closure captures `{name}`, which is a broadcast or a view made from \
+                     one. A closure needs the elements of a tensor that it captures in one \
+                     block of memory. A broadcast repeats its elements and does not copy them. \
+                     Capture a copy, made with `.clone()`"
+                ),
+                Some(crate::diagnostic::SourceSpan::from_ast_span(&at)),
+            );
+        }
     }
 
     /// E4019 when `place`, which `what` changes, is a broadcast or a view made from one. An

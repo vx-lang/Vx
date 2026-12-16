@@ -281,9 +281,86 @@ fn main() -> i32 {
 ```
 
 The `assert` checks each element when the program runs. After it, the prover knows `a[0] == 2`,
-`a[1] == 2`, `a[2] == 2` and `a[3] == 2`, and these meet the `requires` of `sum_two`. A range whose
-ends are not constants, such as `range(0, n)`, gives no fact yet. Neither does `all` or `any` in a
-loop `invariant` ([Vx#5224](https://github.com/vx-lang/Vx/issues/5224)).
+`a[1] == 2`, `a[2] == 2` and `a[3] == 2`, and these meet the `requires` of `sum_two`.
+
+When an end is not a constant, as in `range(0, n)`, or the range has more than 1024 numbers, the
+condition stays one fact. Each proof writes it out for the numbers that the proof needs: the index of
+each element that it reads, and the start of the range. A goal `all` holds when it holds for one
+number that nothing else names. This works in a loop `invariant` too:
+
+```rust
+import core::iter;
+
+fn small(x : i64) -> i64
+    requires x < 10
+{
+    return x;
+}
+
+fn sum_small(a : &Tensor<i64, [8]>, n : usize) -> i64
+    requires n <= 8
+    requires range(0, n as i64).all(| i : i64 | a[i as usize] < 10)
+{
+    let mut s : i64 = 0;
+    for j in 0..n {
+        s = s + small(a[j]);
+    }
+    return s;
+}
+
+fn main() -> i32 {
+    let mut a = Tensor<i64, [8]>::new();
+    for i in 0..8 {
+        a[i] = 1;
+    }
+    assert(range(0, 8).all(| i : i64 | a[i as usize] == 1), "each element is 1");
+    return (sum_small(&a, 8) - 8) as i32;
+}
+```
+
+In each pass, the loop reads `a[j]`, and the prover writes the `requires` out for `j`.
+
+A write `a[i] = v` changes only the element `a[i]`. After the write, a fact about `a[t]` still holds
+when `t != i`, and the prover knows that `a[i] == v`. So a loop that writes the elements can keep a
+fact about each element that it wrote:
+
+<!-- vx-doctest: run -->
+
+```rust
+import core::iter;
+
+fn zero(a : &mut Tensor<i64, [8]>, n : usize) -> i64
+    requires n <= 8
+    ensures range(0, n as i64).all(| i : i64 | a[i as usize] == 0)
+{
+    for k in 0..n
+        invariant range(0, k as i64).all(| i : i64 | a[i as usize] == 0)
+    {
+        a[k] = 0;
+    }
+    return 0;
+}
+
+fn main() -> i32 {
+    let mut a = Tensor<i64, [8]>::new();
+    for i in 0..8 {
+        a[i] = 5;
+    }
+    zero(&mut a, 3);
+    println!("{} {}", a[2], a[3]);
+    return 0;
+}
+```
+
+It prints:
+
+```text
+0 5
+```
+
+The prover does this for a tensor with one dimension. The value of the write can read the same
+tensor, as in `a[i] = a[i] + 1`. It reads the elements before the write, and the prover keeps what
+it knew about them. So a loop can add 1 to each element and keep that as its invariant.
 
 **Calls.** At a call, each `requires` of the called function must follow from what is known there,
 with the call's arguments in place of its parameters. If it does not, the call is an error
