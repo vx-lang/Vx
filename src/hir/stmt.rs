@@ -1146,12 +1146,8 @@ impl<'a> TypeChecker<'a> {
             self.consteval.add_facts(copies);
         } else if !crate::hir::check::raw::expr_mentions(&value, name.as_ref()) {
             // A call can change its arguments. Re-evaluating it in a later proof would use
-            // their new values, not the values from when the result was returned. A `&mut`
-            // argument for a `&` parameter becomes a `&`, which the call cannot change.
-            let changes_an_argument = matches!(&value, Expr::FunctionCall(c)
-            if c.args.iter().enumerate().any(|(i, a)| {
-                self.call_may_change_argument(a) && !self.parameter_is_shared(&c.name, i)
-            }));
+            // their new values, not the values from when the result was returned.
+            let changes_an_argument = self.a_call_that_changes_an_argument(&value);
             // A fact reads each variable as it is after the `let`. A variable that the value
             // read before a call in the value changed it had another value at the read.
             let read_before_a_change = self.variables_read_before_a_change(&value);
@@ -1248,6 +1244,15 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// Whether a call can change the value behind the argument `arg`: a `&mut` or a pointer.
+    /// Whether `value` is a call that can change one of its arguments. A `&mut` argument for a
+    /// `&` parameter becomes a `&`, which the call cannot change.
+    pub(crate) fn a_call_that_changes_an_argument(&self, value: &Expr) -> bool {
+        matches!(value, Expr::FunctionCall(c)
+        if c.args.iter().enumerate().any(|(i, a)| {
+            self.call_may_change_argument(a) && !self.parameter_is_shared(&c.name, i)
+        }))
+    }
+
     /// Whether the parameter `i` of the function `name` is a `&`.
     fn parameter_is_shared(&self, name: &crate::symbol::Symbol, i: usize) -> bool {
         self.declared_callee(name)
