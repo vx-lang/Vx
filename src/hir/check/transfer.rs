@@ -1813,6 +1813,10 @@ impl<'a> TypeChecker<'a> {
             }
             (target, self.borrow.snapshot())
         });
+        // `transfer_async(&x, ..)` copies `x` before it returns when `x` is in host memory. The
+        // type of `x` tells that, so the borrow ends after the check, with the token holding none.
+        let async_borrows =
+            (t.is_async && matches!(&*t.expr, Expr::Borrow(_))).then(|| self.borrow.snapshot());
         let inner_ty = self.check_expr_type_flag(&mut t.expr, false);
         if let Some((target, borrows)) = before {
             self.end_unheld_borrows_since(&borrows);
@@ -1863,6 +1867,14 @@ impl<'a> TypeChecker<'a> {
             }
         };
         let source_device = self.source_device_of(&t.expr, &inner_ty);
+        // From GPU memory, or the host memory of another device, the copy can read `x` until the
+        // `wait`, so the token holds the borrow until then.
+        if let Some(borrows) = async_borrows {
+            if source_mem == MemorySpace::CPUDRAM && matches!(source_device, DeviceEnd::None) {
+                let token = self.current_assignment_target.borrower();
+                self.end_borrows_since(&borrows, token.as_deref());
+            }
+        }
         let target_mem = t.space.clone();
         let target_device = t
             .device
