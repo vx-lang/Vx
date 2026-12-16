@@ -2093,7 +2093,10 @@ impl<'a> TypeChecker<'a> {
         let mut renamed = HashMap::new();
         let mut body_values = Vec::new();
         for scope in &self.scopes[lp.scope..] {
-            for (name, (ty, _)) in scope {
+            // In the order of the names, so that each run gives the same names and queries.
+            let mut names: Vec<_> = scope.iter().collect();
+            names.sort_by(|a, b| a.0.as_ref().cmp(b.0.as_ref()));
+            for (name, (ty, _)) in names {
                 let new_name = format!("$body_{}", body_values.len()).into();
                 body_values.push(match ty {
                     Type::Scalar(e) if e.int_bits().is_some() && *e != ElementType::Bool => {
