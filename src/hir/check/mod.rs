@@ -35,6 +35,7 @@ pub mod element_writes;
 pub mod else_if_uses;
 pub mod escape;
 pub mod extent_names;
+pub mod field_levels;
 pub mod host_waits;
 pub mod imported_errors;
 pub mod invariant_proofs;

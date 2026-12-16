@@ -202,7 +202,7 @@ impl Drop for CAddress {
 
 /// An IP address: 4 bytes for IPv4, or 16 bytes for IPv6, in network order.
 pub struct IpAddress {
-  bytes : Vec<u8>,
+  pub get bytes : Vec<u8>,
 }
 
 impl IpAddress {
@@ -277,11 +277,11 @@ fn socket_address(ptr : *mut i8, peer : bool) -> Result<String, NetError> {
 
 /// Why a connect did not work, and the local address that the system gave the socket for it.
 pub struct ConnectFailure {
-  error : NetError,
+  pub get error : NetError,
   // The local address, written as `TcpStream::local_addr` writes it, such as `127.0.0.1:43210`.
   // It is empty when the connect failed before the socket had an address, for example at a
   // failed bind.
-  local : String,
+  pub get local : String,
 }
 
 /// The text of the first `len` bytes of `buffer`.

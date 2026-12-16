@@ -691,6 +691,11 @@ pub enum DiagnosticCode {
     /// signature, such as a `pub fn` that takes a `pkg` struct. A caller could then hold a value
     /// of a type that it cannot name. A method of a type is no more visible than the type.
     E5006,
+    /// A read or a change of a field from code that the level of the field does not reach. A
+    /// field with no level is private to its file. `pub len` lets each file read and change
+    /// it. `pub get len` lets each file read it, and only its own file change it. An assignment,
+    /// a `&mut`, a method that takes `&mut self` and a struct literal each change a field.
+    E5007,
 
     // --- Topology/Hardware Errors (E6xxx) ---
     /// Topology mismatch in function call
@@ -1028,10 +1033,6 @@ pub enum DiagnosticCode {
     /// Only `core::ct` reads that field. Compute both values and pick one with `ct_select`, or use
     /// masks. Call `declassify` first if the value can be public.
     E8101,
-    /// Code outside `core::ct` uses the field of a `Secret<T>` or a `Choice`. The field holds the
-    /// secret value, and only `ct.vx` can use it. Use the methods of the type, or call
-    /// `declassify` to get the value.
-    E8102,
     /// A function of `core::ct` returns a value that depends on a secret as a plain number or a
     /// `bool`. The value then leaves `core::ct` without the type that protects it. Return a
     /// `Secret<T>` or a `Choice`. Only `declassify`, which `vxc --audit` lists, gives the plain

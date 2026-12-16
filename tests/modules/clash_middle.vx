@@ -7,5 +7,5 @@
 //===----------------------------------------------------------------------===//
 // Declares `Point`, as clash_left and clash_right do.
 pub struct Point {
-  w : i64,
+  pub w : i64,
 }

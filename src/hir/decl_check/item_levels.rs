@@ -724,6 +724,27 @@ impl TypeChecker<'_> {
                 skip: parameters(&e.generics).collect(),
             });
         }
+        // A field is no more visible than its struct.
+        for s in self.env.structs.values() {
+            for (field, ty) in &s.fields {
+                let read = s.field_level(field).expect("a field of the struct").read;
+                let level = read.min(s.visibility);
+                if level == Visibility::Private {
+                    continue;
+                }
+                let mut names = Names::default();
+                names.ty(ty, s.place.span);
+                signatures.push(Signature {
+                    what: format!("the field `{field}` of `{}`", s.name),
+                    part: "its type",
+                    level,
+                    file: s.place.file.clone(),
+                    at: s.place.span,
+                    names,
+                    skip: parameters(&s.generics).collect(),
+                });
+            }
+        }
         for c in self.env.consts.values() {
             if c.visibility == Visibility::Private {
                 continue;

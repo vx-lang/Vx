@@ -14,42 +14,42 @@
 
 /// A pair.
 pub struct Tuple2<A, B> {
-  _0 : A,
-  _1 : B,
+  pub _0 : A,
+  pub _1 : B,
 }
 
 /// Three values.
 pub struct Tuple3<A, B, C> {
-  _0 : A,
-  _1 : B,
-  _2 : C,
+  pub _0 : A,
+  pub _1 : B,
+  pub _2 : C,
 }
 
 /// Four values.
 pub struct Tuple4<A, B, C, D> {
-  _0 : A,
-  _1 : B,
-  _2 : C,
-  _3 : D,
+  pub _0 : A,
+  pub _1 : B,
+  pub _2 : C,
+  pub _3 : D,
 }
 
 /// Five values.
 pub struct Tuple5<A, B, C, D, E> {
-  _0 : A,
-  _1 : B,
-  _2 : C,
-  _3 : D,
-  _4 : E,
+  pub _0 : A,
+  pub _1 : B,
+  pub _2 : C,
+  pub _3 : D,
+  pub _4 : E,
 }
 
 /// Six values.
 pub struct Tuple6<A, B, C, D, E, F> {
-  _0 : A,
-  _1 : B,
-  _2 : C,
-  _3 : D,
-  _4 : E,
-  _5 : F,
+  pub _0 : A,
+  pub _1 : B,
+  pub _2 : C,
+  pub _3 : D,
+  pub _4 : E,
+  pub _5 : F,
 }
 
 /// `true`, for a tuple of exactly two elements; any other tuple is a type error. A tuple `let` or

@@ -3475,7 +3475,7 @@ fn main() -> i32 { return 0; }
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let srcs = [
-            ("shapes.vx", "pub struct Point { x: i32, y: i32 }\n"),
+            ("shapes.vx", "pub struct Point { pub x: i32, pub y: i32 }\n"),
             (
                 "user.vx",
                 "import shapes::Point;\n\

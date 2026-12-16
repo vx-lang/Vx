@@ -4381,7 +4381,7 @@ fn pipeline_llvm(tag: &str, files: &[(&str, &str)]) -> Option<String> {
 /// is instantiated from another, so the monomorph is routed to a module that is not its caller's.
 #[test]
 fn pipeline_emits_mlir_for_a_call_to_a_generic_method() {
-    let a = "pub struct Holder<T> { v : T, }\n\
+    let a = "pub struct Holder<T> { pub v : T, }\n\
              impl<T> Holder<T> {\n\
                pub fn bump(self : &mut Holder<T>, x : T) -> i32 { self.v = x; return 1; }\n\
                pub fn get(self : &Holder<T>) -> T { return self.v; }\n\

@@ -9,8 +9,8 @@
 // `without invariant`. `set_count` is `pub`, but only this file can call it.
 
 pub struct Counter {
-  n : i32,
-  cap : i32,
+  pub get n : i32,
+  pub get cap : i32,
 
   invariant 0i32 <= n && n <= cap,
 }

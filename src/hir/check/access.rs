@@ -992,7 +992,7 @@ impl<'a> TypeChecker<'a> {
                 _ => break,
             }
         }
-        self.check_field_change(expr, "this move leaves no value in");
+        self.check_field_move(expr);
         self.consume_field(&root, &path);
     }
 
@@ -1168,6 +1168,7 @@ impl<'a> TypeChecker<'a> {
                     *struct_ty_field = Some(base_ty.clone());
                     for (f_name, f_type) in &decl.fields {
                         if f_name == member {
+                            self.check_field_read(&decl, member, &ma_span);
                             return f_type.substitute(&mapping);
                         }
                     }

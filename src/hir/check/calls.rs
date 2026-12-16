@@ -2076,7 +2076,7 @@ impl<'a> TypeChecker<'a> {
     /// Whether the name at `at` may call a function at `place`: a `pub` function, one of its
     /// own file, or a `pkg` function of its own package. A name that a macro of another file
     /// wrote has the privileges of that file.
-    fn may_call(&self, place: &FunctionPlace, at: &crate::syntax::Span) -> bool {
+    pub(crate) fn may_call(&self, place: &FunctionPlace, at: &crate::syntax::Span) -> bool {
         if place.visibility == Visibility::Public {
             return true;
         }
