@@ -11457,28 +11457,110 @@ static Value valueBarrier(PatternRewriter &rewriter, Location loc, Value x) {
   return LLVM::TruncOp::create(rewriter, loc, type, hidden);
 }
 
+/// The number of bits of an integer or of a vector of integers.
+static unsigned ctBits(Type type) {
+  if (auto vec = dyn_cast<VectorType>(type))
+    return vec.getNumElements() * vec.getElementType().getIntOrFloatBitWidth();
+  return cast<IntegerType>(type).getWidth();
+}
+
+/// Whether the ct ops can take a value of `type`: an integer of at most 64
+/// bits, or a vector of a multiple of 128 bits.
+static bool ctTypeFits(Type type) {
+  unsigned bits = ctBits(type);
+  return isa<VectorType>(type) ? bits % 128 == 0 : bits <= 64;
+}
+
+/// The vector `x` through empty assembly statements, 128 bits at a time. Each
+/// piece goes through a vector register on x86-64 and AArch64, and as two
+/// 64-bit words through general registers on other targets.
+static Value vectorBarrier(PatternRewriter &rewriter, Location loc, Value x,
+                           llvm::Triple::ArchType arch) {
+  auto type = cast<VectorType>(x.getType());
+  unsigned words = ctBits(type) / 64;
+  Type i64 = rewriter.getI64Type();
+  auto wordsType = VectorType::get({words}, i64);
+  auto pieceType = VectorType::get({2}, i64);
+  Value in = LLVM::BitcastOp::create(rewriter, loc, wordsType, x);
+  Value out = LLVM::PoisonOp::create(rewriter, loc, wordsType);
+  auto index = [&](unsigned i) -> Value {
+    return LLVM::ConstantOp::create(rewriter, loc, i64,
+                                    rewriter.getI64IntegerAttr(i));
+  };
+  StringRef constraints = arch == llvm::Triple::x86_64    ? "=x,0"
+                          : arch == llvm::Triple::aarch64 ? "=w,0"
+                                                          : "";
+  for (unsigned first = 0; first < words; first += 2) {
+    if (constraints.empty()) {
+      for (unsigned i = first; i < first + 2; ++i) {
+        Value word =
+            LLVM::ExtractElementOp::create(rewriter, loc, in, index(i));
+        out = LLVM::InsertElementOp::create(
+            rewriter, loc, out, valueBarrier(rewriter, loc, word), index(i));
+      }
+      continue;
+    }
+    Value piece = LLVM::ShuffleVectorOp::create(
+        rewriter, loc, in, in,
+        ArrayRef<int32_t>{static_cast<int32_t>(first),
+                          static_cast<int32_t>(first + 1)});
+    Value hidden =
+        inlineAsmValue(rewriter, loc, pieceType, piece, "", constraints);
+    for (unsigned i = 0; i < 2; ++i) {
+      Value word =
+          LLVM::ExtractElementOp::create(rewriter, loc, hidden, index(i));
+      out = LLVM::InsertElementOp::create(rewriter, loc, out, word,
+                                          index(first + i));
+    }
+  }
+  return LLVM::BitcastOp::create(rewriter, loc, type, out);
+}
+
+/// `x`, an integer or a vector of integers, hidden from the optimizer.
+static Value ctBarrier(PatternRewriter &rewriter, Location loc, Value x,
+                       llvm::Triple::ArchType arch) {
+  if (isa<VectorType>(x.getType()))
+    return vectorBarrier(rewriter, loc, x, arch);
+  return valueBarrier(rewriter, loc, x);
+}
+
+/// The integer `value` of `type`, in each lane when `type` is a vector.
+static Value ctConstant(PatternRewriter &rewriter, Location loc, Type type,
+                        int64_t value) {
+  if (auto vec = dyn_cast<VectorType>(type)) {
+    Attribute lane = rewriter.getIntegerAttr(vec.getElementType(), value);
+    return LLVM::ConstantOp::create(rewriter, loc, type,
+                                    DenseElementsAttr::get(vec, lane));
+  }
+  return LLVM::ConstantOp::create(rewriter, loc, type,
+                                  rewriter.getIntegerAttr(type, value));
+}
+
 /// `vx.ct_barrier`: the value, hidden from the optimizer.
 struct CtBarrierOpLowering : public OpRewritePattern<vx::CtBarrierOp> {
   using OpRewritePattern<vx::CtBarrierOp>::OpRewritePattern;
 
   LogicalResult matchAndRewrite(vx::CtBarrierOp op,
                                 PatternRewriter &rewriter) const override {
-    if (cast<IntegerType>(op.getType()).getWidth() > 64)
-      return rewriter.notifyMatchFailure(op,
-                                         "ct_barrier takes at most 64 bits");
-    rewriter.replaceOp(op, valueBarrier(rewriter, op.getLoc(), op.getX()));
+    if (!ctTypeFits(op.getType()))
+      return rewriter.notifyMatchFailure(
+          op, "ct_barrier takes an integer of at most 64 bits, or a vector of "
+              "a multiple of 128 bits");
+    llvm::Triple::ArchType arch = SimdTarget(op).triple.getArch();
+    rewriter.replaceOp(op, ctBarrier(rewriter, op.getLoc(), op.getX(), arch));
     return success();
   }
 };
 
 /// `vx.ct_select`: `a` when `cond` is not 0, else `b`, with no branch.
 ///
-/// - x86-64: `test` and `cmov`. The result starts as `b`, and `cmovne`
-///   replaces it by `a` when `cond` is not 0.
-/// - AArch64: `tst` and `csel`.
-/// - Other targets: `(a & m) | (b & ~m)`, where `m` is all ones when `cond` is
-///   not 0. `m` goes through `valueBarrier`, so the optimizer cannot know that
-///   it is 0 or all ones, and cannot turn the arithmetic back into a select.
+/// - An integer on x86-64: `test` and `cmov`. The result starts as `b`, and
+///   `cmovne` replaces it by `a` when `cond` is not 0.
+/// - An integer on AArch64: `tst` and `csel`.
+/// - A vector, and an integer on other targets: `(a & m) | (b & ~m)`, where
+///   each lane of `m` is all ones when that lane of `cond` is not 0. `m` goes
+///   through `ctBarrier`, so the optimizer cannot know that its lanes are 0 or
+///   all ones, and cannot turn the arithmetic back into a select.
 ///
 /// `cmov` and `csel` take 32 or 64 bits, so a narrower value goes through
 /// them as 32 bits.
@@ -11488,14 +11570,18 @@ struct CtSelectOpLowering : public OpRewritePattern<vx::CtSelectOp> {
   LogicalResult matchAndRewrite(vx::CtSelectOp op,
                                 PatternRewriter &rewriter) const override {
     Location loc = op.getLoc();
-    auto type = cast<IntegerType>(op.getType());
-    if (type.getWidth() > 64)
-      return rewriter.notifyMatchFailure(op, "ct_select takes at most 64 bits");
+    Type type = op.getType();
+    if (!ctTypeFits(type))
+      return rewriter.notifyMatchFailure(
+          op, "ct_select takes an integer of at most 64 bits, or a vector of "
+              "a multiple of 128 bits");
     SimdTarget target(op);
     llvm::Triple::ArchType arch = target.triple.getArch();
-    if (arch == llvm::Triple::x86_64 || arch == llvm::Triple::aarch64) {
+    bool vector = isa<VectorType>(type);
+    if (!vector &&
+        (arch == llvm::Triple::x86_64 || arch == llvm::Triple::aarch64)) {
       bool x86 = arch == llvm::Triple::x86_64;
-      bool bits64 = type.getWidth() > 32;
+      bool bits64 = ctBits(type) > 32;
       Type wide = bits64 ? rewriter.getI64Type() : rewriter.getI32Type();
       auto widen = [&](Value v) -> Value {
         return v.getType() == wide
@@ -11522,15 +11608,13 @@ struct CtSelectOpLowering : public OpRewritePattern<vx::CtSelectOp> {
       rewriter.replaceOp(op, result);
       return success();
     }
-    Value zero = LLVM::ConstantOp::create(rewriter, loc, type,
-                                          rewriter.getIntegerAttr(type, 0));
-    Value ones = LLVM::ConstantOp::create(rewriter, loc, type,
-                                          rewriter.getIntegerAttr(type, -1));
+    Value zero = ctConstant(rewriter, loc, type, 0);
+    Value ones = ctConstant(rewriter, loc, type, -1);
     Value set = LLVM::ICmpOp::create(rewriter, loc, LLVM::ICmpPredicate::ne,
                                      op.getCond(), zero);
     Value bit = LLVM::ZExtOp::create(rewriter, loc, type, set);
-    Value mask = valueBarrier(rewriter, loc,
-                              LLVM::SubOp::create(rewriter, loc, zero, bit));
+    Value mask = ctBarrier(rewriter, loc,
+                           LLVM::SubOp::create(rewriter, loc, zero, bit), arch);
     Value keepA = LLVM::AndOp::create(rewriter, loc, op.getA(), mask);
     Value notMask = LLVM::XOrOp::create(rewriter, loc, mask, ones);
     Value keepB = LLVM::AndOp::create(rewriter, loc, op.getB(), notMask);

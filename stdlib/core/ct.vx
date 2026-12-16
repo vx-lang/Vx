@@ -13,10 +13,13 @@
 //
 // - x86-64 gets `test` and `cmov`, and AArch64 gets `tst` and `csel`.
 // - Other targets get mask arithmetic on a mask that went through `ct_barrier`.
+// - A vector gets mask arithmetic on each target. Its mask goes through `ct_barrier` in vector
+//   registers on x86-64 and AArch64.
 //
 // `Secret<T>` and `Choice` hold secret values. They have no `==`, `<`, `/`, `%` and no conversion
 // to `bool`, so code cannot branch on them. `declassify` gives the value, and `vxc --audit`
-// lists each call of it.
+// lists each call of it. `Secret` of `<16 x i16>`, `<8 x i32>` or `<4 x u64>` holds a secret
+// vector, as the NTTs and `shake_x4` use.
 //
 // Only this file can use the fields of `Secret<T>` and `Choice` (E8102). The compiler follows
 // each value that this file reads from them. A branch, a division, a shift amount or an index
@@ -134,7 +137,10 @@ impl Not for Choice {
   }
 }
 
-/// A secret integer, from `Secret<u8>` to `Secret<u64>` and from `Secret<i8>` to `Secret<i64>`.
+/// A secret integer, from `Secret<u8>` to `Secret<u64>` and from `Secret<i8>` to `Secret<i64>`,
+/// or a secret vector: `Secret<<16 x i16>>`, `Secret<<8 x i32>>` or `Secret<<4 x u64>>`. Each
+/// operation on a vector takes each lane on its own. `ct_eq` of two vectors gives a mask of the
+/// equal lanes, and `select` on that mask picks lanes.
 /// `secret(x)` makes one. It has `+`, `-` and `*`, which wrap, and `&`, `|`, `^` and `!`. It has
 /// no `==`, `<`, `/` or `%`, and no way to print it. `ct_eq` compares two secrets, and
 /// `Choice::select` picks one. `declassify` gives the value.
@@ -264,3 +270,155 @@ stamp_secret!(i8 , u8);
 stamp_secret!(i16 , u16);
 stamp_secret!(i32 , u32);
 stamp_secret!(i64 , u64);
+
+// `$n` lanes of `$t`, and `$mlir` is the MLIR type of a lane. A vector op takes each lane on its
+// own, and has no branch.
+macro_rules stamp_ct_vector {
+  ($n : expr , $t : ident , $mlir : ident) => {
+    impl <$n x $t> {
+      /// The lane of `a` where the lane of this mask is not 0, else the lane of `b`. The time
+      /// does not depend on the mask, because the code has no branch.
+      pub fn ct_select(self : <$n x $t>, a : <$n x $t>, b : <$n x $t>) -> <$n x $t> {
+        return unsafe { mlir!( inputs : (%c = self : vector<$n x $mlir>, %a = a : vector<$n x $mlir>, %b = b : vector<$n x $mlir>), returns : <$n x $t>, dialects : ["vx"], ensures : [writes_only()]) {
+            %r = vx.ct_select %c, %a, %b : vector<$n x $mlir>
+            macro.yield %r : vector<$n x $mlir>
+          } };
+      }
+
+      /// The same lanes, which the optimizer cannot see.
+      pub fn ct_barrier(self : <$n x $t>) -> <$n x $t> {
+        return unsafe { mlir!( inputs : (%a = self : vector<$n x $mlir>), returns : <$n x $t>, dialects : ["vx"], ensures : [writes_only()]) {
+            %r = vx.ct_barrier %a : vector<$n x $mlir>
+            macro.yield %r : vector<$n x $mlir>
+          } };
+      }
+    }
+
+    impl CtSelect for <$n x $t> {
+      fn ct_pick(self : <$n x $t>, other : <$n x $t>, bit : u8) -> <$n x $t> {
+        let mask : <$n x $t> = splat(bit as $t);
+        return mask.ct_select(self, other);
+      }
+    }
+
+    impl Copy for Secret<<$n x $t>> {}
+
+    impl Secret<<$n x $t>> {
+      /// The lanes, which are public after this call. `vxc --audit` lists each call.
+      pub fn declassify(self : Secret<<$n x $t>>) -> <$n x $t> {
+        return self.value;
+      }
+
+      /// A mask of the lanes where the two secrets are equal: all ones in such a lane, and 0 in
+      /// each other lane. `select` takes the mask.
+      pub fn ct_eq(self : Secret<<$n x $t>>, other : Secret<<$n x $t>>) -> Secret<<$n x $t>> {
+        let x = self.value ^ other.value;
+        let zero : <$n x $t> = splat(0 as $t);
+        let one : <$n x $t> = splat(1 as $t);
+        let top = (sizeof<$t>() * 8 - 1) as $t;
+        // The top bit of `x | -x` is 1 in each lane where `x` is not 0.
+        let different = ((x | (zero - x)) >> top) & one;
+        return Secret {
+          value : (zero - (different ^ one)).ct_barrier()
+        };
+      }
+
+      /// The lane of `a` where the lane of this mask is not 0, else the lane of `b`, with no
+      /// branch. `ct_eq` gives such a mask.
+      pub fn select(self : Secret<<$n x $t>>, a : Secret<<$n x $t>>, b : Secret<<$n x $t>>) -> Secret<<$n x $t>> {
+        return Secret {
+          value : self.value.ct_select(a.value, b.value)
+        };
+      }
+
+      /// Each lane shifted left by `n` modulo the number of bits of a lane, as `<<` does.
+      pub fn shift_left(self : Secret<<$n x $t>>, n : u32) -> Secret<<$n x $t>> {
+        return Secret {
+          value : self.value << (n as $t)
+        };
+      }
+
+      /// Each lane shifted right by `n` modulo the number of bits of a lane, as `>>` does. A
+      /// signed lane copies its sign bit in.
+      pub fn shift_right(self : Secret<<$n x $t>>, n : u32) -> Secret<<$n x $t>> {
+        return Secret {
+          value : self.value >> (n as $t)
+        };
+      }
+
+      /// The bits of each lane rotated left by `n` modulo the number of bits of a lane.
+      pub fn rotate_left(self : Secret<<$n x $t>>, n : u32) -> Secret<<$n x $t>> {
+        let bits = (sizeof<$t>() * 8) as u32;
+        let k = (n % bits) as $t;
+        let one : $t = 1;
+        // A signed lane copies its sign bit in when it shifts right, so the mask clears it. When
+        // `k` is 0, the mask is 0 and the result is `self`.
+        let low_bits : <$n x $t> = splat((one << k) - one);
+        let low = (self.value >> ((bits as $t) - k)) & low_bits;
+        return Secret {
+          value : (self.value << k) | low
+        };
+      }
+
+      /// The bits of each lane rotated right by `n` modulo the number of bits of a lane.
+      pub fn rotate_right(self : Secret<<$n x $t>>, n : u32) -> Secret<<$n x $t>> {
+        let bits = (sizeof<$t>() * 8) as u32;
+        return self.rotate_left(bits - n % bits);
+      }
+    }
+
+    impl Add for Secret<<$n x $t>> {
+      type Output = Secret<<$n x $t>>;
+      fn add(self : Secret<<$n x $t>>, rhs : Secret<<$n x $t>>) -> Secret<<$n x $t>> {
+        return Secret { value : self.value + rhs.value };
+      }
+    }
+
+    impl Sub for Secret<<$n x $t>> {
+      type Output = Secret<<$n x $t>>;
+      fn sub(self : Secret<<$n x $t>>, rhs : Secret<<$n x $t>>) -> Secret<<$n x $t>> {
+        return Secret { value : self.value - rhs.value };
+      }
+    }
+
+    impl Mul for Secret<<$n x $t>> {
+      type Output = Secret<<$n x $t>>;
+      fn mul(self : Secret<<$n x $t>>, rhs : Secret<<$n x $t>>) -> Secret<<$n x $t>> {
+        return Secret { value : self.value * rhs.value };
+      }
+    }
+
+    impl BitAnd for Secret<<$n x $t>> {
+      type Output = Secret<<$n x $t>>;
+      fn bitand(self : Secret<<$n x $t>>, rhs : Secret<<$n x $t>>) -> Secret<<$n x $t>> {
+        return Secret { value : self.value & rhs.value };
+      }
+    }
+
+    impl BitOr for Secret<<$n x $t>> {
+      type Output = Secret<<$n x $t>>;
+      fn bitor(self : Secret<<$n x $t>>, rhs : Secret<<$n x $t>>) -> Secret<<$n x $t>> {
+        return Secret { value : self.value | rhs.value };
+      }
+    }
+
+    impl BitXor for Secret<<$n x $t>> {
+      type Output = Secret<<$n x $t>>;
+      fn bitxor(self : Secret<<$n x $t>>, rhs : Secret<<$n x $t>>) -> Secret<<$n x $t>> {
+        return Secret { value : self.value ^ rhs.value };
+      }
+    }
+
+    impl Not for Secret<<$n x $t>> {
+      type Output = Secret<<$n x $t>>;
+      fn not(self : Secret<<$n x $t>>) -> Secret<<$n x $t>> {
+        return Secret { value : !self.value };
+      }
+    }
+  };
+}
+
+// The lanes of the NTTs of ML-KEM and ML-DSA, and of the four SHAKE states of `shake_x4`.
+stamp_ct_vector!(16 , i16 , i16);
+stamp_ct_vector!(8 , i32 , i32);
+stamp_ct_vector!(4 , u64 , i64);
