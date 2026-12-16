@@ -19,17 +19,17 @@ ensures atomic(t)
   let _old = atomic_fetch_add_i32(t, 0, 1, AtomicOrdering::Relaxed);
 }
 
-// CHECK: Error[E8019] at {{.*}}a_function_that_changes_a_shared_tensor_atomically_says_so.vx:[[@LINE+2]]:31: `add_one` changes `t` with an atomic operation, but its signature does not say so. Add `ensures atomic(t)` to `add_one`.
+// CHECK: Error[E8021] at {{.*}}a_function_that_changes_a_shared_tensor_atomically_says_so.vx:[[@LINE+2]]:31: `add_one` changes `t` with an atomic operation, but its signature does not say so. Add `ensures atomic(t)` to `add_one`.
 fn add_one(t : &Tensor<i32, [?]>) -> i32 {
   return atomic_fetch_add_i32(t, 0, 1, AtomicOrdering::Relaxed);
 }
 
-// CHECK: Error[E8019] at {{.*}}a_function_that_changes_a_shared_tensor_atomically_says_so.vx:[[@LINE+2]]:12: `passes_it_on` changes `t` with an atomic operation
+// CHECK: Error[E8021] at {{.*}}a_function_that_changes_a_shared_tensor_atomically_says_so.vx:[[@LINE+2]]:12: `passes_it_on` changes `t` with an atomic operation
 fn passes_it_on(t : &Tensor<i32, [?]>) -> void {
   add_many(t);
 }
 
-// CHECK: Error[E8019] at {{.*}}a_function_that_changes_a_shared_tensor_atomically_says_so.vx:[[@LINE+3]]:12: `adds_then_reads` changes `t` with an atomic operation
+// CHECK: Error[E8021] at {{.*}}a_function_that_changes_a_shared_tensor_atomically_says_so.vx:[[@LINE+3]]:12: `adds_then_reads` changes `t` with an atomic operation
 fn adds_then_reads(t : &Tensor<i32, [?]>) -> i32 {
   let n = t[0];
   add_many(t);

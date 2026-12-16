@@ -22,7 +22,7 @@
 import core::sync::atomic;
 
 /// The key of an empty slot, and the value that `bulk_hash_find_all` gives for a missing key.
-const BULK_HASH_EMPTY : u32 = 4294967295u32;
+pub const BULK_HASH_EMPTY : u32 = 4294967295u32;
 
 /// The 32-bit finalizer of MurmurHash3. It gives each `u32` a different `u32`.
 pub fn bulk_hash_fmix32(key : u32) on Topology::Any -> u32

@@ -23,7 +23,7 @@
 // CHECK: Error[E6032] at {{.*}}across_lane_loops_that_lanes_may_not_all_reach.vx:147:{{.*}}before the `across` nest of blocks, this reads `y`, which the blocks write
 // CHECK: Error[E6032] at {{.*}}across_lane_loops_that_lanes_may_not_all_reach.vx:165:{{.*}}this lane loop reads `m`, which only lane 0 has
 // CHECK: Error[E6032] at {{.*}}across_lane_loops_that_lanes_may_not_all_reach.vx:180:{{.*}}this condition decides whether the lanes reach {{.*}} but it reads memory
-// CHECK: Error[E8019] at {{.*}}across_lane_loops_that_lanes_may_not_all_reach.vx:203:{{.*}}`if_on_a_shared_tensor_with_an_atomic_add` changes `c` with an atomic operation
+// CHECK: Error[E8021] at {{.*}}across_lane_loops_that_lanes_may_not_all_reach.vx:203:{{.*}}`if_on_a_shared_tensor_with_an_atomic_add` changes `c` with an atomic operation
 // CHECK: Error[E6032] at {{.*}}across_lane_loops_that_lanes_may_not_all_reach.vx:197:{{.*}}the passes of this block loop change `c` with atomic operations
 // CHECK: Error[E6032] at {{.*}}across_lane_loops_that_lanes_may_not_all_reach.vx:214:{{.*}}this condition {{.*}} but `m` is not one of these
 

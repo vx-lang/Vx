@@ -1,0 +1,39 @@
+//===- a_product_of_known_different_sizes_stops_the_program.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// At `-O1` and higher, the compiler copies `ones` into `main` and learns that `a @ b` has a
+// 2 x 3 and a 4 x 2 matrix. The program must still compile, and stop at the product with the
+// sizes. It prints its standard output before the message, so a line printed after the product
+// would come between the two lines that the checks match.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+// RUN: not vxc -O1 %s 2>&1 | FileCheck %s
+// RUN: not vxc -O2 %s 2>&1 | FileCheck %s
+// RUN: not vxc -O3 %s 2>&1 | FileCheck %s
+// CHECK: {{^}}before the product{{$}}
+// CHECK-NEXT: {{^}}the inner sizes of a matrix product differ: 3 and 4{{$}}
+
+fn ones(rows : i64, columns : i64) -> Tensor<f32, [?, ?]> {
+  let mut t : Tensor<f32, [?, ?]> = unsafe {
+    Tensor<f32, [?, ?]>::uninit([rows, columns])
+  };
+  for i in 0..rows {
+    for j in 0..columns {
+      t[i][j] = 1.0;
+    }
+  }
+  return t;
+}
+
+fn main() -> i32 {
+  let a = ones(2, 3);
+  let b = ones(4, 2);
+  println!("before the product");
+  let c = &a @ &b;
+  println!("after the product: {}", c[0][0]);
+  return 0;
+}

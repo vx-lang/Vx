@@ -578,7 +578,7 @@ impl crate::hir::TypeChecker<'_> {
             .map_or_else(Vec::new, |(f, _)| atomic_params(f))
     }
 
-    /// E8019 for each `&` tensor parameter that the body of `f` changes with an atomic
+    /// E8021 for each `&` tensor parameter that the body of `f` changes with an atomic
     /// operation, when `f` has no `atomic` clause for it. A task sees what a call does to a
     /// tensor only in the signature of the function, so the signature must say it.
     pub(crate) fn check_atomic_clause_needed(&mut self, f: &Function) {
@@ -610,7 +610,7 @@ impl crate::hir::TypeChecker<'_> {
             );
             let span = (at != Span::default()).then(|| SourceSpan::from_ast_span(&at));
             self.errors
-                .error_with_code(DiagnosticCode::E8019, message, span);
+                .error_with_code(DiagnosticCode::E8021, message, span);
         }
     }
 

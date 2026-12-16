@@ -6,7 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 // Declares `Point`, as clash_left does, with a different layout.
-struct Point {
+pub struct Point {
   y : i32,
   z : i64,
 }

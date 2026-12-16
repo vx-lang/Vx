@@ -18,6 +18,10 @@ code around it: the locals live longer than the task.
 expression. A `return` in the task ends the task early, and its value is then the value of the
 task. The value of the block is the value of its last expression too.
 
+A task can give a reference to a variable from outside it, with its last value or with a `return`.
+That variable stays borrowed while the value of the `join()` is in use. A reference to a variable
+of the task gets the error E4005, because that variable is gone once the task ends.
+
 This program adds the numbers 1 to 100 with two tasks. Each task borrows the vector `v` from `main`
 and adds one half of it (`book_tasks_split_the_work.vx`):
 
@@ -99,7 +103,7 @@ atomic operations too. A plain read of `t`, such as `t[0]` or a call that reads 
 (E4002, E4003 or E4004).
 
 A task sees only the signature of a function that it calls. So a function that changes a `&`
-tensor parameter with an atomic operation says so, with `ensures atomic(t)` (E8019). Such a
+tensor parameter with an atomic operation says so, with `ensures atomic(t)` (E8021). Such a
 function may use `t` only in atomic operations, and may ask for its size with `t.len()`.
 
 ### Memory orders

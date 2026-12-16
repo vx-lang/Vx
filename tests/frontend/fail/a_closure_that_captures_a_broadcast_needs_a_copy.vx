@@ -1,0 +1,44 @@
+//===- a_closure_that_captures_a_broadcast_needs_a_copy.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A closure keeps a reference to each tensor that it captures, and that reference needs the
+// elements in one block of memory. A broadcast repeats its elements, so a closure that captures
+// one, or a view made from one, gets E4018. A copy and a reshape are fine.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+// RUN: not vxc %s --legacy-codegen 2>&1 | FileCheck %s
+
+fn apply<F>(f : F) -> f32 {
+  return f(2);
+}
+
+fn main() -> i32 {
+  let row = Tensor<f32, [4]>::fill(1.0);
+  let wide = row.broadcast([3, 4]);
+  // CHECK: Error[E4018] at {{.*}}.vx:[[@LINE+1]]:23: this closure captures `wide`, which is a broadcast or a view made from one. A closure needs the elements of a tensor that it captures in one block of memory. A broadcast repeats its elements and does not copy them. Capture a copy, made with `.clone()`
+  let get = |i : i32| wide[i][1];
+  let col = Tensor<f32, [3, 1]>::fill(1.0);
+  let second = col.broadcast([3, 4])[1];
+  // CHECK: Error[E4018] at {{.*}}.vx:[[@LINE+1]]:24: this closure captures `second`, which is
+  let pick = |i : i32| second[i];
+  // CHECK: Error[E4018] at {{.*}}.vx:[[@LINE+1]]:31: this closure captures `wide`, which is
+  let given = apply(|i : i32| wide[i][2]);
+  // Only the inner closure reads `wide`, so only it gets the error.
+  let outer = |i : i32| {
+    // CHECK: Error[E4018] at {{.*}}.vx:[[@LINE+1]]:27: this closure captures `wide`, which is
+    let inner = |j : i32| wide[j][3];
+    inner(i)
+  };
+  // A copy and a reshape have their elements in one block of memory.
+  let copy = wide.clone();
+  let flat = Tensor<f32, [12]>::fill(2.0);
+  let grid = flat.reshape([3, 4]);
+  let fine = |i : i32| copy[i][1] + grid[i][1] + row.broadcast([3, 4])[i][0];
+  println!("{} {} {} {} {}", get(2), pick(2), given, outer(1), fine(0));
+  return 0;
+}
+// CHECK: 4 error(s) emitted

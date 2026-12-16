@@ -926,6 +926,22 @@ impl<'a> TypeChecker<'a> {
                         }
                     }
 
+                    // The parts of one literal are alive together, as the arguments of a call
+                    // are. So two of them must not borrow one place when one borrow is `&mut`.
+                    let check_overlap = !self.speculating;
+                    let errors_before_fields = self.errors.inner.len();
+                    let mut snapshots = HashMap::new();
+                    if check_overlap {
+                        for (_, f_expr) in fields.iter() {
+                            if let Some((base, _)) = Self::arg_reborrow_base(f_expr) {
+                                let records = self.borrow.snapshot_base(&base);
+                                snapshots.entry(base).or_insert(records);
+                            }
+                        }
+                    }
+                    let mut borrows = Vec::new();
+                    let mut held = Vec::new();
+
                     // The fields run in the order the source writes them, so they are checked in
                     // that order. That order must also be the declaration order (E3062).
                     let mut previous: Option<usize> = None;
@@ -980,6 +996,25 @@ impl<'a> TypeChecker<'a> {
                             .closure_literal_as_value(f_expr, expected_type)
                             .unwrap_or(f_type);
                         self.check_view_stored(&format!("the field `{f_name}`"), f_expr, &f_type);
+                        if check_overlap {
+                            let part_ty = match expected_type {
+                                Type::Borrow { .. } => expected_type,
+                                _ => &f_type,
+                            };
+                            match part_ty {
+                                Type::Borrow { is_mut, .. } => {
+                                    if let Some((base, path)) = Self::arg_reborrow_base(f_expr) {
+                                        borrows.push((base, path, *is_mut));
+                                    }
+                                }
+                                ty if self.result_can_hold_reference(ty) => {
+                                    if let Expr::Identifier(id) = f_expr {
+                                        held.push(id.name.to_string());
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
                         if self.current_assignment_target.collects_borrows() {
                             let holder = self.current_assignment_target.borrower();
                             let stored_ty = if f_type == Type::Unknown {
@@ -1002,6 +1037,21 @@ impl<'a> TypeChecker<'a> {
                                 f_name, expected_type, f_type
                             ));
                         }
+                    }
+                    if check_overlap {
+                        Self::add_held_borrows(&mut borrows, &held, &snapshots);
+                        let what = if base_name.as_ref().starts_with("Tuple") {
+                            "tuple"
+                        } else {
+                            "struct literal"
+                        };
+                        self.check_overlapping_borrows(
+                            &borrows,
+                            &snapshots,
+                            errors_before_fields,
+                            &literal_span,
+                            what,
+                        );
                     }
                     for (expected_name, _) in &struct_fields {
                         if !fields.iter().any(|(n, _)| n == expected_name) && !self.speculating {

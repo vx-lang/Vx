@@ -89,7 +89,7 @@ const WALK_UNSAT : i32 = 20;
 /// value at the best point of all walkers: the point with the fewest false clauses. Kissat does the
 /// same with one walker on the CPU. Local search cannot show that a formula has no solution, so a
 /// walk changes only the order of the search. The LRAT proof does not change.
-struct WalkSolver {
+pub struct WalkSolver {
   walkers : i32,
   flips : i32,
   walks : i32,
@@ -123,7 +123,7 @@ struct WalkFormula {
 
 // A walk: the number of false clauses at its start and at its best point, the value of each
 // variable at the best point (1 or 0), and the number of walkers.
-struct WalkResult {
+pub struct WalkResult {
   start : i32,
   fewest : i32,
   values : Vec<i32>,

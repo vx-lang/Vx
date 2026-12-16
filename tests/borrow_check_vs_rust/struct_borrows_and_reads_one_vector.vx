@@ -2,9 +2,7 @@
 // `v[0]` and the length of `v`. The program clears `v` and then reads through the reference.
 //
 // RUST: E0502
-// VX: accepts
-// DIFFERS: bug #5072: Vx accepts a read of freed memory. It forgets the borrow of `v` because
-//   the other field of the same struct literal also uses `v`.
+// VX: E4003
 import std::vec;
 
 struct RV {

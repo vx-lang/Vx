@@ -1,0 +1,52 @@
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc %s --action emit-mlir -j 2 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// The prover knows that a `u8` parameter is between 0 and 255. It knows the same of an element or
+// a field of a parameter: each value of the element type is in that range. The prover proves each
+// `ensures` below. `contracts_about_the_range_of_an_element_or_a_field_that_do_not_hold.vx` has
+// the proofs that it must refuse.
+
+import core::convert;
+import core::iter;
+
+struct Pixel {
+  r : u8,
+  g : u8,
+}
+
+fn _an_element(a : &Tensor<u8, [4]>) -> u32
+ensures return < 256u32 {
+  return u32::from(a[1]);
+}
+
+fn _an_unknown_index(a : &Tensor<u8, [4]>, i : usize) -> u32
+requires i < 4
+ensures return < 256u32 {
+  return u32::from(a[i]);
+}
+
+// `x` gets the value of the element, and so its range.
+fn _a_copy_of_an_element(a : &Tensor<u8, [4]>) -> u32
+ensures return < 256u32 {
+  let x : u8 = a[1];
+  return u32::from(x);
+}
+
+fn _a_signed_element(a : &Tensor<i8, [4]>) -> i64
+ensures return >= -128 && return <= 127 {
+  return i64::from(a[2]);
+}
+
+fn _two_fields(p : &Pixel) -> u32
+ensures return < 511u32 {
+  return u32::from(p.r) + u32::from(p.g);
+}
+
+fn _each_element(a : &Tensor<u8, [4]>) -> i64
+ensures range(0, 4).all(| j : i64 | a[j as usize] <= 255u8) {
+  return 0;
+}
+
+fn main() -> i32 {
+  return 0;
+}

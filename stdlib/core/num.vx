@@ -38,7 +38,7 @@ import core::libm;
 import core::num::float_to_decimal;
 
 /// The five kinds of float value `classify` tells apart.
-enum FpCategory {
+pub enum FpCategory {
   Nan,
   Infinite,
   Zero,
