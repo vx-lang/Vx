@@ -17,6 +17,11 @@
 // `Secret<T>` and `Choice` hold secret values. They have no `==`, `<`, `/`, `%` and no conversion
 // to `bool`, so code cannot branch on them. `declassify` gives the value, and `vxc --audit`
 // lists each call of it.
+//
+// Only this file can use the fields of `Secret<T>` and `Choice` (E8102). The compiler follows
+// each value that this file reads from them. A branch, a division, a shift amount or an index
+// that depends on such a value is an error (E8101). A function of this file returns such a value
+// as a plain number only in `declassify` (E8103).
 //===----------------------------------------------------------------------===//
 
 import core::num;
@@ -134,8 +139,7 @@ impl Not for Choice {
 /// no `==`, `<`, `/` or `%`, and no way to print it. `ct_eq` compares two secrets, and
 /// `Choice::select` picks one. `declassify` gives the value.
 ///
-/// Until a field can be private, code in other files can read the field. The constant-time check
-/// of the compiler will refuse that read.
+/// Code in other files cannot use the field (E8102).
 pub struct Secret<T> {
   value : T,
 }

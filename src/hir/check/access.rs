@@ -1012,6 +1012,7 @@ impl<'a> TypeChecker<'a> {
                 let obj_ty = self.check_expr_type_flag(obj, false);
                 self.checking_field_base = old_field_base;
                 self.borrow.skip_borrow_check = old_skip;
+                self.note_a_field_of_a_secret(&obj_ty, member.as_ref(), ma_span);
                 // Reading a field that was moved out, or one inside it. Writing it gives it a
                 // value again, which the assignment handles.
                 if !self.checking_assign_lhs && !self.speculating {
