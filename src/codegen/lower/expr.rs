@@ -2185,6 +2185,11 @@ pub(crate) fn emit_task_exit<'c>(
     let t = gen.task_bodies.last().expect("an exit leaves an open task");
     let (after, value, fails) = (t.after, t.value, t.fails.is_some());
     let val = match (val, value) {
+        // A task whose value is a reference gives the tensor's descriptor or the number, and a
+        // `return` gives the cell or the address that holds it.
+        (Some(v), Some(ty)) if v.r#type() != ty => {
+            Some(value_a_task_gives(gen, &block, v, v.r#type(), ty)?)
+        }
         (Some(v), Some(_)) => Some(v),
         (None, Some(ty)) => {
             let op = OperationBuilder::new("arith.constant", gen.loc())
