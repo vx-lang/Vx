@@ -1379,15 +1379,7 @@ impl<'a> TypeChecker<'a> {
         let extent_expr = dims.first().and_then(|d| d.as_static());
         // `largest_index_value` also reads the right side of each fact `idx < bound`.
         let mut read: Vec<&Expr> = extent_expr.into_iter().chain([idx]).collect();
-        if let Expr::Identifier(id) = idx {
-            for c in &self.consteval.constraints {
-                if let Expr::RelationalOp(r) = &**c {
-                    if matches!(&*r.lhs, Expr::Identifier(l) if l.name == id.name) {
-                        read.push(&r.rhs);
-                    }
-                }
-            }
-        }
+        read.extend(self.facts_on_index(idx).map(|r| &*r.rhs));
         let env = self.consteval_values_for_all(&read);
         let Some(Value::Int(extent)) = extent_expr.and_then(|e| self.eval_expr(e, &env)) else {
             return false;
@@ -1615,20 +1607,8 @@ impl<'a> TypeChecker<'a> {
         if let Some(Value::Int(i)) = self.eval_expr(idx, env) {
             return Some(i);
         }
-        let Expr::Identifier(id) = idx else {
-            return None;
-        };
         let (mut lo, mut hi) = (None::<i64>, None::<i64>);
-        for c in &self.consteval.constraints {
-            let Expr::RelationalOp(r) = &**c else {
-                continue;
-            };
-            let Expr::Identifier(l) = &*r.lhs else {
-                continue;
-            };
-            if l.name != id.name {
-                continue;
-            }
+        for r in self.facts_on_index(idx) {
             let Some(Value::Int(v)) = self.eval_expr(&r.rhs, env) else {
                 continue;
             };
@@ -1650,6 +1630,27 @@ impl<'a> TypeChecker<'a> {
             (Some(lo), Some(hi)) if lo > hi => None,
             (_, hi) => hi,
         }
+    }
+
+    /// The known facts `idx < bound`, `idx == bound` and so on, with the variable `idx` on
+    /// the left. `largest_index_value` reads the right side of each, so the copy of values
+    /// in `check_tensor_index_in_range` must find the same facts.
+    fn facts_on_index<'s>(
+        &'s self,
+        idx: &'s Expr,
+    ) -> impl Iterator<Item = &'s RelationalOpExpr> + 's {
+        let name = match idx {
+            Expr::Identifier(id) => Some(&id.name),
+            _ => None,
+        };
+        self.consteval.constraints.iter().filter_map(move |c| match &**c {
+            Expr::RelationalOp(r)
+                if matches!(&*r.lhs, Expr::Identifier(l) if Some(&l.name) == name) =>
+            {
+                Some(r)
+            }
+            _ => None,
+        })
     }
 
     /// The type of `q[a..b]`: rows `a` to `b - 1`, so `q`'s dimensions with the first one
