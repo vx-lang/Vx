@@ -15327,49 +15327,67 @@ struct FuseAndTileLoopsPass
     });
   }
 
-  // The loop nest of the linalg op that `check` compares the sizes of, or null.
-  // `vx-linalg-to-affine-loops` put the loops of the op where the op was, and
-  // the checks of the op are right before it.
-  // Other checks and the ops that compute sizes can be between them. Any other
-  // op means that the op became no `affine.for`: an `scf.for`, or no loop.
-  static affine::AffineForOp checkedLoop(vx::CheckSameSizeOp check) {
-    for (Operation *op = check->getNextNode(); op; op = op->getNextNode()) {
-      if (auto loop = dyn_cast<affine::AffineForOp>(op))
-        return loop;
-      if (!isa<vx::CheckSameSizeOp>(op) && !isMemoryEffectFree(op))
-        return {};
-    }
-    return {};
+  // A size check, or any `cf.assert`. The check of an integer division and a
+  // bounds check are each a `cf.assert`. A loop above a bounds check can read
+  // past the end of a tensor, as a loop above a size check can.
+  static bool isCheck(Operation *op) {
+    return isa<vx::CheckSameSizeOp, cf::AssertOp>(op);
   }
 
-  // Fusion moves a loop as high as the ops that it depends on let it. A size
-  // check writes no buffer, so no loop depends on it, and fusion could move the
-  // loop of the checked op above its check. The loop then read past the end of
-  // a tensor before the check stopped the program.
+  // The checks right before `loop`, with ops that have no memory effects
+  // between them, such as the ops that compute sizes. Another loop or any
+  // other op ends them. `vx-linalg-to-affine-loops` put the loops of a linalg
+  // op where the op was, so its checks are among them. A check of other code,
+  // such as a plain `assert`, can be among them too.
+  static SmallVector<Operation *> checksBefore(affine::AffineForOp loop) {
+    SmallVector<Operation *> checks;
+    for (Operation *op = loop->getPrevNode(); op; op = op->getPrevNode()) {
+      if (isCheck(op))
+        checks.push_back(op);
+      else if (isa<affine::AffineForOp>(op) || !isMemoryEffectFree(op))
+        break;
+    }
+    return checks;
+  }
+
+  // Fusion moves a loop as high as the ops that it depends on let it. A check
+  // writes no buffer, so no loop depends on it, and fusion could move the loop
+  // of the checked op above its check. The loop then read past the end of a
+  // tensor, or divided by zero, before the check stopped the program.
   //
   // So each check gets a buffer of its own, a token. A store to the token goes
-  // where the check is, and the innermost loop of the checked op loads the
-  // token. The loop then depends on the store. No other loop uses the token, so
-  // fusion of the other loops does not change. Returns the tokens.
+  // right after the check, and the innermost loop of the loop nest after the
+  // check loads the token. That nest then depends on the store, so fusion
+  // cannot move it above the check. The load also keeps another loop from
+  // joining the nest above the check. Returns the tokens.
   static SmallVector<Value> addTokens(func::FuncOp func) {
-    SmallVector<Value> tokens;
-    func.walk([&](vx::CheckSameSizeOp check) {
-      affine::AffineForOp loop = checkedLoop(check);
-      if (!loop)
+    // Find all the checks first. A store that this function adds after a check
+    // would end the search of the next loop.
+    SmallVector<std::pair<affine::AffineForOp, SmallVector<Operation *>>> found;
+    func.walk([&](affine::AffineForOp loop) {
+      SmallVector<Operation *> checks = checksBefore(loop);
+      if (checks.empty())
         return;
-      OpBuilder b(check);
-      Location loc = check.getLoc();
-      Value token =
-          b.create<memref::AllocaOp>(loc, MemRefType::get({}, b.getI8Type()));
-      Value zero = b.create<arith::ConstantIntOp>(loc, b.getI8Type(), 0);
-      b.create<memref::StoreOp>(loc, zero, token);
       // A load in the innermost loop keeps the nest perfect.
       SmallVector<affine::AffineForOp> nest;
       affine::getPerfectlyNestedLoops(nest, loop);
-      b.setInsertionPointToStart(nest.back().getBody());
-      b.create<affine::AffineLoadOp>(loc, token);
-      tokens.push_back(token);
+      found.push_back({nest.back(), std::move(checks)});
     });
+    SmallVector<Value> tokens;
+    for (auto &[innermost, checks] : found) {
+      for (Operation *check : checks) {
+        OpBuilder b(check->getContext());
+        b.setInsertionPointAfter(check);
+        Location loc = check->getLoc();
+        Value token =
+            b.create<memref::AllocaOp>(loc, MemRefType::get({}, b.getI8Type()));
+        Value zero = b.create<arith::ConstantIntOp>(loc, b.getI8Type(), 0);
+        b.create<memref::StoreOp>(loc, zero, token);
+        b.setInsertionPointToStart(innermost.getBody());
+        b.create<affine::AffineLoadOp>(loc, token);
+        tokens.push_back(token);
+      }
+    }
     return tokens;
   }
 
