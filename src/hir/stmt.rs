@@ -3640,6 +3640,21 @@ impl<'a> TypeChecker<'a> {
             }
             self.prove_pointer_ensures(None, *span, "at this `return`");
             self.prove_invariants_at_return(None, span);
+            // Each `ensures` must hold here, as at the end of the body.
+            if !self.speculating {
+                for ens in self.consteval.current_ensures.clone() {
+                    if !self.prove_expr(&ens) {
+                        self.errors.error_with_code(
+                            crate::diagnostic::DiagnosticCode::E8001,
+                            format!(
+                                "Function '{}' cannot prove postcondition (ensures) at compile time",
+                                self.current_function
+                            ),
+                            Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
+                        );
+                    }
+                }
+            }
             self.drops_exit("return", span, crate::hir::check::drops::ExitTo::Function);
             return false;
         };
@@ -4422,6 +4437,9 @@ impl<'a> TypeChecker<'a> {
         use crate::hir::check::range_quantifiers::{quantifier, Candidate};
         let mut warnings = Vec::new();
         let mut made = 0;
+        // Two candidates can name one number, as `0` and `0 as usize as i64` do. One instance of
+        // each is enough, so a copy does not count toward the limit.
+        let mut written = std::collections::HashSet::new();
         let mut level = ranges.quantified;
         let mut more = RangeFacts {
             witnesses: ranges.witnesses + witnesses.len(),
@@ -4438,9 +4456,14 @@ impl<'a> TypeChecker<'a> {
                     let Some(fact) = q.instance(at) else {
                         continue;
                     };
-                    made += 1;
                     let typed =
                         hir::prover::with_integer_types(&fact, &|e| self.prover_int_type(e));
+                    let type_of = |e: &Expr| self.prover_int_type(e);
+                    let lowered = hir::prover::SmtProver::new().lower_term(&typed, &type_of);
+                    if lowered.is_ok_and(|smt| !written.insert(smt)) {
+                        continue;
+                    }
+                    made += 1;
                     let mut facts = Vec::new();
                     let fact = self.abstract_typed_calls(&typed, calls, &mut facts);
                     for fact in std::iter::once(fact).chain(facts) {
