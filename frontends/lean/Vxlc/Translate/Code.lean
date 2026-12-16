@@ -104,7 +104,8 @@ private def litOf (t : IntTy) (v : Nat) : FnM IntLit :=
   | none => throwError s!"vxlc: {v} does not fit in a {t.name}. This is a bug in vxlc."
 
 /-- A `Nat` with the value `n`. A value above `2^64 - 1` is made from its 64-bit parts, with
-shifts. -/
+shifts. This takes about 2 big-integer operations for each part. Building it from the decimal text
+would take 2 for each digit. -/
 private partial def natLit (n : Nat) : FnM VxExpr := do
   useRuntime "nat"
   let ofU64 (v : Nat) : FnM VxExpr := do
@@ -119,12 +120,14 @@ private def rtExpr (v : Val) : FnM VxExpr := do
   match v with
   | .rt e _ _ => pure e
   | .erased => throwError s!"vxlc: {(← get).fn} uses an erased value. This is a bug in vxlc."
-  | .nat n => natLit n
+  | .nat _ (some name) => pure (.var name)
+  | .nat n none => natLit n
 
 /-- The Vx value of a variable that the code uses as a value: a clone for a `Nat` or an `Int`. -/
 private def ownedExpr (v : Val) : FnM VxExpr := do
   match v with
   | .rt e ty _ => if isShared ty then return .methodCall e (← ident "clone") [] else return e
+  | .nat _ (some name) => return .methodCall (.var name) (← ident "clone") []
   | _ => rtExpr v
 
 /-- The arguments of a call to `callee`, without those for parameters that have no data at run
@@ -326,6 +329,17 @@ partial def lowerCode (scope : Array FVarId) (c : Code .pure) : FnM (List Stmt) 
       setVar d.fvarId (.val (.rt (.var name) ty known))
       modify fun s => { s with locals := s.locals.insert d.fvarId (name, ty) }
       return .letDecl false name ty e :: (← lowerCode (scope.push d.fvarId) k)
+    | .nat n none =>
+      if n < 2 ^ 64 then
+        setVar d.fvarId (.val (.nat n))
+        return ← lowerCode scope k
+      -- Built once here, where Lean binds it, and not again at each use.
+      let name ← freshLocal
+      let some ty ← lowerType (← get).fn (.const ``Nat [])
+        | throwError "vxlc: Nat has no Vx type. This is a bug in vxlc."
+      setVar d.fvarId (.val (.nat n (some name)))
+      modify fun s => { s with locals := s.locals.insert d.fvarId (name, ty) }
+      return .letDecl false name ty (← natLit n) :: (← lowerCode (scope.push d.fvarId) k)
     | v =>
       setVar d.fvarId (.val v)
       lowerCode scope k

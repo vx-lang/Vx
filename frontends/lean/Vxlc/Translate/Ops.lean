@@ -29,8 +29,9 @@ inductive Val where
   | rt (e : VxExpr) (ty : Ty) (known : Option Bool := none)
   /-- No data at run time: a proof, a type, `Unit` or the IO world. -/
   | erased
-  /-- A `Nat` that vxlc knows while it translates. -/
-  | nat (n : Nat)
+  /-- A `Nat` that vxlc knows while it translates. `var` is the Vx variable that holds a value
+  above `2^64 - 1`, so that the program builds it once. -/
+  | nat (n : Nat) (var : Option VxIdent := none)
   deriving Inhabited
 
 /-- A family of fixed-width integer types, such as `UInt8`. -/
@@ -75,7 +76,7 @@ private def prim (name : String) (args : List VxExpr) : TransM VxExpr := do
 private def expr (fn op : Name) : Val → TransM VxExpr
   | .rt e _ _ => pure e
   | .erased => throwError s!"vxlc: {op} in {fn} got an erased value. This is a bug in vxlc."
-  | .nat _ => throwError s!"vxlc: {op} in {fn} got a Nat literal. This is a bug in vxlc."
+  | .nat .. => throwError s!"vxlc: {op} in {fn} got a Nat literal. This is a bug in vxlc."
 
 private def bool (e : VxExpr) (known : Option Bool := none) : Val := .rt e .bool known
 
@@ -115,7 +116,7 @@ private def intOp (fn op : Name) (f : IntFamily) (method : String) (args : Array
   | "decLe" => compare .le
   | "ofNat" =>
     match args[0]? with
-    | some (Val.nat n) => return rt (← intLit fn f.carrier (n % 2 ^ f.bits))
+    | some (Val.nat n _) => return rt (← intLit fn f.carrier (n % 2 ^ f.bits))
     | _ => return none
   | "toFloat" => return some (.rt (.cast (view (← arg 0)) (.float .f64)) (.float .f64))
   | "toFloat32" => return some (.rt (.cast (view (← arg 0)) (.float .f32)) (.float .f32))
@@ -156,14 +157,14 @@ private def floatOp (fn op : Name) (f : FloatFamily) (method : String) (args : A
   | "ofScientific" =>
     -- Lean computes the value. Then the bits are the same as in Lean's program.
     match args[0]?, args[1]?, args[2]? with
-    | some (Val.nat m), some (Val.rt _ _ (some s)), some (Val.nat e) =>
+    | some (Val.nat m _), some (Val.rt _ _ (some s)), some (Val.nat e _) =>
       match f.vx with
       | .f64 => return rt (lit (Float.ofScientific m s e))
       | .f32 => return rt (.lit (.f32 (Float32.ofScientific m s e).toBits))
     | _, _, _ => fail fn s!"{op} takes values known only at run time. vxlc cannot translate it yet."
   | "ofNat" =>
     match args[0]? with
-    | some (Val.nat n) =>
+    | some (Val.nat n _) =>
       match f.vx with
       | .f64 => return rt (lit (Float.ofNat n))
       | .f32 => return rt (.lit (.f32 (Float32.ofNat n).toBits))
