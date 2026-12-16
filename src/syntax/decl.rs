@@ -197,6 +197,9 @@ pub struct StructDecl {
     /// The `invariant` clauses, in which `self` is a value of the type. Only the module that
     /// declares a type with an invariant can change its fields.
     pub invariants: Vec<crate::syntax::Expr>,
+    /// `pub`, `pkg` or neither, as for [`Function::visibility`]. A file that the level does not
+    /// reach cannot name the struct.
+    pub visibility: crate::gid::Visibility,
     pub place: DeclPlace,
     pub doc_comment: Option<String>,
 }
@@ -206,6 +209,9 @@ pub struct EnumDecl {
     pub name: Symbol,
     pub generics: Vec<GenericParam>,
     pub variants: Vec<(Symbol, Option<Vec<Type>>)>,
+    /// `pub`, `pkg` or neither, as for [`Function::visibility`]. A file that the level does not
+    /// reach cannot name the enum.
+    pub visibility: crate::gid::Visibility,
     pub place: DeclPlace,
     pub doc_comment: Option<String>,
 }
@@ -263,6 +269,9 @@ pub struct TraitDecl {
     /// `type Item;`. A name the trait's signatures may write as `Self::Item`, which every
     /// impl binds to a type of its own.
     pub assoc_types: Vec<Symbol>,
+    /// `pub`, `pkg` or neither, as for [`Function::visibility`]. A file that the level does not
+    /// reach cannot name the trait.
+    pub visibility: crate::gid::Visibility,
     pub place: DeclPlace,
 }
 
@@ -513,6 +522,11 @@ pub struct ConstDecl {
     pub ty: Type,
     pub expr: Expr,
     pub span: Span,
+    /// `pub`, `pkg` or neither, as for [`Function::visibility`]. A file that the level does not
+    /// reach cannot name the constant.
+    pub visibility: crate::gid::Visibility,
+    /// The file of the constant, set as for the other items.
+    pub file: Option<Symbol>,
     pub doc_comment: Option<String>,
 }
 
@@ -609,6 +623,9 @@ impl Program {
         for ext in &mut self.externs {
             ext.file = file.clone();
             ext.package = self.package.clone();
+        }
+        for c in &mut self.consts {
+            c.file = file.clone();
         }
     }
 
