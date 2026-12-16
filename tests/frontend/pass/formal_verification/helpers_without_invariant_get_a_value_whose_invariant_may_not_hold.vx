@@ -1,0 +1,55 @@
+//===- helpers_without_invariant_get_a_value_whose_invariant_may_not_hold.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not='Warning' --implicit-check-not='Error'
+// CHECK: 0 0 7
+//
+// A function with `without invariant` does not assume the invariant of its type, and does not
+// give it back. So it can make a value whose invariant does not hold, change a value so that the
+// invariant does not hold, and pass such a value to another function with the clause.
+
+struct Counter {
+  n : i32,
+  cap : i32,
+
+  invariant 0i32 <= n && n <= cap,
+}
+
+fn set_raw(c : &mut Counter, n : i32) -> void
+without invariant {
+  c.n = n;
+}
+
+fn make_raw(n : i32) -> Counter
+without invariant {
+  return Counter {
+    n : n, cap : 0i32
+  };
+}
+
+fn make_raw_in_a_variable(n : i32) -> Counter
+without invariant {
+  let mut d = Counter {
+    n : 0i32, cap : 0i32
+  };
+  d.n = n;
+  return d;
+}
+
+fn set_twice(c : &mut Counter) -> void
+without invariant {
+  set_raw(c, -1i32);
+  set_raw(c, 0i32);
+}
+
+fn main() -> i32 {
+  let mut c = make_raw(-3i32);
+  set_twice(&mut c);
+  let d = make_raw_in_a_variable(7i32);
+  println!("{} {} {}", c.n, c.cap, d.n);
+  return 0;
+}

@@ -140,7 +140,17 @@ Vec<T> {
   }
 
   /// An empty vector with room for `capacity` elements before it has to grow.
-  pub fn with_capacity(capacity : i32) -> Vec<T> {
+  ///
+  /// # Panics
+  ///
+  /// When `capacity` is negative.
+  pub fn with_capacity(capacity : i32) -> Vec<T>
+  ensures return.len == 0i32
+  ensures return.capacity == capacity
+  {
+    if capacity < 0 {
+      panic("Vec: with_capacity got a negative capacity");
+    }
     let ptr : *mut T = vec_alloc(sizeof<T>(), capacity as i64, heap_align<T>());
     return Vec<T> {
       data : ptr, len : 0, capacity : capacity
@@ -198,6 +208,11 @@ Vec<T> {
     if self
     .len == self.capacity {
       let new_cap = vec_push_capacity(self.capacity);
+      // `vec_push_capacity` gives more than `len`. The check shows the prover that `len` stays at
+      // most `capacity`.
+      if new_cap <= self.len {
+        vec_full();
+      }
       let ptr : *mut i8 = self.data;
       self.data = vec_grow(ptr, self.capacity as i64, new_cap as i64, sizeof<T>(), heap_align<T>());
       self.capacity = new_cap;
@@ -573,8 +588,7 @@ impl<T> Drop for VecIntoIter<T> {
         drop(element);
       }
     }
-    let vec : &mut Vec<T> = &mut self.vec;
-    vec.len = 0;
+    self.vec.len = 0;
   }
 }
 

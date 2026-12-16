@@ -1012,6 +1012,17 @@ pub enum DiagnosticCode {
     /// program to the next, so the block writes the struct type in full, such as
     /// `!llvm.struct<(i64, i64)>`.
     E8018,
+    /// The compiler cannot prove the invariant of a type in the file that declares the type. A
+    /// function of that file assumes the invariant for each value of the type that it gets. At
+    /// each `return`, the invariant must hold again for the value that the function returns, and
+    /// for each value behind a `&mut` parameter. Each struct literal of the type must also give a
+    /// value for which the invariant holds. Add a check, such as an `if` that stops the program,
+    /// so that the compiler knows the invariant holds.
+    E8019,
+    /// A call of a function with `without invariant` from another file. Such a function gets and
+    /// gives back values whose invariant may not hold, so only the file that declares it can call
+    /// it. Code in another file calls a function of that file without the clause.
+    E8020,
 }
 
 impl std::fmt::Display for DiagnosticCode {

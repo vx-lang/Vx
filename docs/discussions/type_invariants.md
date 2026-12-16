@@ -156,11 +156,30 @@ Code in the module can break the invariant for a short time, for example to chan
 - **After a call**, the invariant holds for each value of the type that the call returns or can
   change.
 - **At each `return`**, the invariant must hold for each value of the type that the function
-  returns, and for each one behind a `&mut` parameter. The checker proves it, or it reports a new
-  error.
+  returns, and for each one behind a `&mut`, also a `&mut` in a field of a parameter. The checker
+  proves it, or it reports a new error.
 - **Before each call**, the invariant must hold for each value of the type that the call gets. The
   callee assumes it when its body starts.
 - **At a struct literal** of the type, the invariant must hold for the new value.
+- **At a struct literal, a tuple or an enum value** that takes a value of the type, the invariant
+  must hold for that value. A `return` of the literal reads only the literal, and the prover does
+  not follow a value into an enum value.
+
+**A closure** follows the same rules, because a call of a closure gives the invariant back as a
+call of a function does. At the end of its body and at each `return`, the invariant must also hold
+for each captured variable that a call of the closure can change: a variable behind a captured
+`&mut`, and a variable that the body changes.
+
+**Which clauses, and without a solver.** The prover proves the clauses that it models, such as
+`0 <= len && len <= capacity`. A pointer clause, such as `valid(data, capacity)`, stays trusted
+until step 3 of section 9 gives the prover facts about the pointer in a field. `vxc --audit` lists
+each trusted clause, and counts the ones of `core` and `std`, as it does for their trusted code. The
+proofs need a solver. When no solver can start, the compiler does not prove invariants, and it gives
+one warning for each compile. The warning names each type whose invariant it did not prove.
+
+**The invariants of `core` and `std`.** The compiler proves them only with
+`vxc --prove-library-invariants`. A program checks each function of the library that it calls, so
+by default each program that uses `Vec` would prove the invariant of `Vec` again.
 
 A value behind a `&` parameter cannot change, so the function proves nothing for it at a `return`.
 A `SharedCell` field is the exception, and a type with such a field cannot have an invariant in v1.
@@ -178,8 +197,11 @@ again at the `return`.
   change. The caller must still give the invariant back at its own `return`.
 
 Only code in the module can call such a function, so code outside the module never sees a broken
-value. Vx has no functions private to a module yet, because `pub fn` only exports a symbol. So
-the clause itself makes this rule: a call from another module gets an error.
+value. A call from another module gets an error (`E8020`), also when the function is `pub` or
+`pkg`.
+
+A caller learns the invariant again from the `ensures` of the helper, once the prover gives a
+caller the `ensures` about a `&mut` argument (#3829).
 
 ## 5. Facts from an invariant
 
