@@ -50,6 +50,22 @@ together. Vx has no manifest yet, so `ws` waits for it (section 8).
   contains.
 - `main` has no level. The runtime calls it, and a program cannot (E5004).
 - The level comes first: `pub unsafe fn`, `pkg extern fn`. The parser refuses `unsafe pub fn`.
+- A `pub { }` or `pkg { }` block gives its level to each function in it. The block can be at the
+  top of a file or in an inherent `impl`. A function in the block cannot write a level of its
+  own, and blocks do not nest. C++20 has the same form in `export { }`.
+
+```rust
+pub {
+  fn area(side : i64) -> i64 {
+    return side * side;
+  }
+
+  fn perimeter(side : i64) -> i64 {
+    return 4 * side;
+  }
+}
+```
+
 - Structs, enums, traits and constants are visible to each file today. Section 7 gives them levels.
 
 ## 4. The rules

@@ -45,6 +45,28 @@ fn a_header_inside_an_impl_is_indented_with_the_impl() {
 }
 
 #[test]
+fn the_functions_of_a_level_block_are_indented_with_the_block() {
+    let input = "pub {\nfn one() -> i32 {\nreturn 1;\n}\n}\nstruct S { n: i32 }\nimpl S {\npkg {\nfn get(self: &S) -> i32 {\nreturn self.n;\n}\n}\n}";
+    let result = checked(input, 100);
+    assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+    assert!(
+        result
+            .text
+            .contains("pub {\n  fn one() -> i32 {\n    return 1;\n  }\n}"),
+        "{}",
+        result.text
+    );
+    assert!(
+        result
+            .text
+            .contains("  pkg {\n    fn get(self: &S) -> i32 {\n      return self.n;\n    }\n  }"),
+        "{}",
+        result.text
+    );
+    assert_eq!(checked(&result.text, 100).text, result.text);
+}
+
+#[test]
 fn impl_generics_remain_available_to_tensor_parameter_types() {
     let input = "impl<T> Holder<T> {\nfn read(value: Tensor<T, [2, 2]>) -> T {\nvalue[0][0]\n}\n}";
     let result = checked(input, 100);
