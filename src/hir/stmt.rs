@@ -4064,7 +4064,26 @@ impl<'a> TypeChecker<'a> {
             .collect();
     }
 
-    /// The integer type of an expression. Parameters and saved old values have range facts.
+    /// Whether `name` is a parameter that no `let` or match arm hides. Only then is the range of
+    /// its type a fact: a fact about a variable that hides it can break that range.
+    fn is_a_parameter_that_nothing_hides(&self, name: &crate::symbol::Symbol) -> bool {
+        let param = self.borrow.current_params.get(name);
+        self.lookup(name).is_some_and(|(ty, _)| param == Some(ty))
+            && !self.declared_names.contains(name)
+    }
+
+    /// Whether `expr` is a field or an element of such a parameter, as `p.x` or `a[i]`.
+    fn is_a_part_of_a_parameter(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::IndexAccess(i) => self.is_a_part_of_a_parameter(&i.base),
+            Expr::MemberAccess(m) => self.is_a_part_of_a_parameter(&m.base),
+            Expr::Identifier(id) => self.is_a_parameter_that_nothing_hides(&id.name),
+            _ => false,
+        }
+    }
+
+    /// The integer type of an expression. Parameters, their fields and elements, and saved old
+    /// values have range facts.
     /// Other names can hide an earlier binding, so their ranges cannot be assumed.
     /// A range from the wrong binding could contradict valid facts and prove anything.
     /// The return value is bounded by its operands.
@@ -4072,7 +4091,7 @@ impl<'a> TypeChecker<'a> {
         let Expr::Identifier(id) = expr else {
             return match self.check_expr_type_probe(expr) {
                 Type::Scalar(e) if e.int_bits().is_some() && e != ElementType::Bool => {
-                    Some((e, false))
+                    Some((e, self.is_a_part_of_a_parameter(expr)))
                 }
                 _ => None,
             };
@@ -4115,11 +4134,9 @@ impl<'a> TypeChecker<'a> {
             (self.current_return_type.clone()?, false)
         } else {
             let ty = self.lookup(n)?.0.clone();
-            let param = self.borrow.current_params.get(&id.name);
-            let hidden = self.declared_names.contains(&id.name);
             // An extent name is never hidden: no variable can have its name.
-            let ranged =
-                (param.is_some_and(|p| *p == ty) && !hidden) || self.extent_homes.contains_key(n);
+            let ranged = self.is_a_parameter_that_nothing_hides(&id.name)
+                || self.extent_homes.contains_key(n);
             (ty, ranged)
         };
         match ty {
