@@ -450,7 +450,11 @@ impl<'a> TypeChecker<'a> {
                     // semantically dead `&mut x` does not spuriously block reading `x` (#276). `live_borrows`
                     // sweeps first; the `!self.speculating` gate keeps speculative checks from mutating borrow state.
                     for b in &self.borrow.live_borrows(name.as_ref()).to_vec() {
-                        if b.is_mut {
+                        // A part of the value of a `let` may read what an earlier part borrows,
+                        // but not write it.
+                        let read_of_a_reserved_place =
+                            !self.checking_assign_lhs && self.borrow.held_by_pending_let(b);
+                        if b.is_mut && !read_of_a_reserved_place {
                             self.errors.error_with_code(
                                 crate::diagnostic::DiagnosticCode::E4002,
                                 format!(
@@ -1035,7 +1039,14 @@ impl<'a> TypeChecker<'a> {
                         // so reading a field after its `&mut p.x` borrow is dead is accepted — Example B's
                         // `return p.x` after `*r = 42` (#276). Gated on `!self.speculating` like the identifier arm.
                         for b in &self.borrow.live_borrows(&name).to_vec() {
-                            if b.is_mut && crate::hir::places::paths_may_alias(&path, &b.path) {
+                            // A part of the value of a `let` may read a field that an earlier
+                            // part borrows, but not write it.
+                            let read_of_a_reserved_place =
+                                !self.checking_assign_lhs && self.borrow.held_by_pending_let(b);
+                            if b.is_mut
+                                && !read_of_a_reserved_place
+                                && crate::hir::places::paths_may_alias(&path, &b.path)
+                            {
                                 self.errors.error_with_code(
                                     crate::diagnostic::DiagnosticCode::E4002,
                                     format!(
@@ -1365,12 +1376,12 @@ impl<'a> TypeChecker<'a> {
         if self.speculating || !self.mono.closure_captures_stack.is_empty() {
             return false;
         }
-        let env = self.consteval_snapshot();
-        let Some(Value::Int(extent)) = dims
-            .first()
-            .and_then(|d| d.as_static())
-            .and_then(|e| self.eval_expr(e, &env))
-        else {
+        let extent_expr = dims.first().and_then(|d| d.as_static());
+        // `largest_index_value` also reads the right side of each fact `idx < bound`.
+        let mut read: Vec<&Expr> = extent_expr.into_iter().chain([idx]).collect();
+        read.extend(self.facts_on_index(idx).map(|r| &*r.rhs));
+        let env = self.consteval_values_for_all(&read);
+        let Some(Value::Int(extent)) = extent_expr.and_then(|e| self.eval_expr(e, &env)) else {
             return false;
         };
         let Some(largest) = self.largest_index_value(idx, &env) else {
@@ -1483,7 +1494,8 @@ impl<'a> TypeChecker<'a> {
         if self.speculating {
             return;
         }
-        let env = self.consteval_snapshot();
+        // Each name read below is a name in `idx`.
+        let env = self.consteval_values_for(idx);
         if matches!(self.eval_expr(idx, &env), Some(Value::Int(_))) {
             return;
         }
@@ -1595,20 +1607,8 @@ impl<'a> TypeChecker<'a> {
         if let Some(Value::Int(i)) = self.eval_expr(idx, env) {
             return Some(i);
         }
-        let Expr::Identifier(id) = idx else {
-            return None;
-        };
         let (mut lo, mut hi) = (None::<i64>, None::<i64>);
-        for c in &self.consteval.constraints {
-            let Expr::RelationalOp(r) = &**c else {
-                continue;
-            };
-            let Expr::Identifier(l) = &*r.lhs else {
-                continue;
-            };
-            if l.name != id.name {
-                continue;
-            }
+        for r in self.facts_on_index(idx) {
             let Some(Value::Int(v)) = self.eval_expr(&r.rhs, env) else {
                 continue;
             };
@@ -1630,6 +1630,27 @@ impl<'a> TypeChecker<'a> {
             (Some(lo), Some(hi)) if lo > hi => None,
             (_, hi) => hi,
         }
+    }
+
+    /// The known facts `idx < bound`, `idx == bound` and so on, with the variable `idx` on
+    /// the left. `largest_index_value` reads the right side of each, so the copy of values
+    /// in `check_tensor_index_in_range` must find the same facts.
+    fn facts_on_index<'s>(
+        &'s self,
+        idx: &'s Expr,
+    ) -> impl Iterator<Item = &'s RelationalOpExpr> + 's {
+        let name = match idx {
+            Expr::Identifier(id) => Some(&id.name),
+            _ => None,
+        };
+        self.consteval.constraints.iter().filter_map(move |c| match &**c {
+            Expr::RelationalOp(r)
+                if matches!(&*r.lhs, Expr::Identifier(l) if Some(&l.name) == name) =>
+            {
+                Some(r)
+            }
+            _ => None,
+        })
     }
 
     /// The type of `q[a..b]`: rows `a` to `b - 1`, so `q`'s dimensions with the first one
@@ -1759,8 +1780,12 @@ impl<'a> TypeChecker<'a> {
                             crate::hir::places::index_element(idx),
                         );
                         let live = self.borrow.live_borrows(&name).to_vec();
+                        // A part of the value of a `let` may read an element that an earlier
+                        // part borrows, but not write it.
                         let conflict = live.iter().find(|b| {
-                            b.is_mut && crate::hir::places::paths_may_alias(&path, &b.path)
+                            b.is_mut
+                                && (self.checking_assign_lhs || !self.borrow.held_by_pending_let(b))
+                                && crate::hir::places::paths_may_alias(&path, &b.path)
                         });
                         let conflict = conflict.map(|b| self.held_by_note(b, name.as_ref()));
                         if let Some(note) = conflict {
@@ -1938,7 +1963,7 @@ impl<'a> TypeChecker<'a> {
                     }
                 }
                 if !self.speculating && !type_reported {
-                    let tmp_env = self.consteval_snapshot();
+                    let tmp_env = self.consteval_values_for_all(&[&**obj, &**idx]);
                     if let (Some(Value::Array(items)), Some(index_val)) =
                         (self.eval_expr(obj, &tmp_env), self.eval_expr(idx, &tmp_env))
                     {
@@ -2226,6 +2251,15 @@ impl<'a> TypeChecker<'a> {
                                 self.record_result_borrow(&owner, owner_path, *is_mut && owner_mut);
                             }
                         }
+                        // `&v[1]` with `v` a view points into what `v` views, and keeps it
+                        // borrowed after the last use of `v`. Conflicts are checked on `v`,
+                        // which holds its own borrow of it.
+                        if self.borrow.views.contains_key(name.as_str()) {
+                            let view = self.view_into(name.clone(), path.clone());
+                            for (owner, owner_path) in view.owners.iter().chain(&view.behind) {
+                                self.record_result_borrow(owner, owner_path.clone(), *is_mut);
+                            }
+                        }
                         self.record_result_borrow(&name, path, *is_mut);
                         // Whoever holds a mutable borrow can write through it, and the
                         // evaluator does not follow that. The variable stops having a
@@ -2306,9 +2340,11 @@ impl<'a> TypeChecker<'a> {
             })
             .map(|(t, ..)| t.as_ref().to_string())
             .collect();
-        let other_element = self.borrow.live_borrows(name).iter().any(|b| {
+        let live = self.borrow.live_borrows(name).to_vec();
+        let other_element = live.iter().any(|b| {
             // Overlapping borrows are refused by `check_borrow_conflicts` already.
             b.is_mut
+                && !self.borrow.held_by_pending_let(b)
                 && !b
                     .borrower_name
                     .as_ref()
@@ -2351,6 +2387,10 @@ impl<'a> TypeChecker<'a> {
         for b in &self.borrow.live_borrows(name).to_vec() {
             // Split borrows: skip a record whose path is disjoint from this borrow's.
             if !crate::hir::places::paths_may_alias(path, &b.path) {
+                continue;
+            }
+            // The check of a call or a literal compares the borrows of its parts.
+            if self.borrow.held_by_pending_let(b) {
                 continue;
             }
             if b.is_mut {
@@ -3262,6 +3302,10 @@ impl<'a> TypeChecker<'a> {
         for b in &self.borrow.live_borrows(base).to_vec() {
             // Overlapping-path conflict, shared with `check_borrow_expr` (#275 §16.2).
             if !crate::hir::places::paths_may_alias(&path, &b.path) {
+                continue;
+            }
+            // The check of a call or a literal compares the borrows of its parts.
+            if self.borrow.held_by_pending_let(b) {
                 continue;
             }
             if b.is_mut {

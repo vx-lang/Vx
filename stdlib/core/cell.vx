@@ -16,7 +16,7 @@
 // are the safe types built on it.
 
 /// A `T` that a shared reference can write through.
-struct SharedCell<T> {
+pub struct SharedCell<T> {
   v : T,
 }
 

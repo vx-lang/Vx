@@ -18,7 +18,7 @@ import core::option;
 
 /// The numbers from `at` up to but not including `end`.
 /// A half-open span of `i64`, from `at` up to but not including `end`.
-struct Range {
+pub struct Range {
   at : i64,
   end : i64,
 }

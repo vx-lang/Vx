@@ -29,7 +29,7 @@ const VEC_MAX_LEN : u64 = 2147483647u64;
 const DECIMAL_GROUP : u32 = 1000000000u32;
 
 /// An integer of any size.
-struct BigInt {
+pub struct BigInt {
   // A number that fits in an `i64` is `small`, and `limbs` is empty with no buffer, so the number
   // needs no memory of its own. A larger number has its magnitude in `limbs`, in base 2^32, lowest
   // limb first, and its sign in `negative`. Its top limb is never zero. So each number has one
@@ -472,7 +472,7 @@ impl Ord for BigInt {
 }
 
 /// A fraction in lowest terms. The denominator is positive, so each number has one form.
-struct Rational {
+pub struct Rational {
   numerator : BigInt,
   // Positive, and shares no divisor with the numerator except 1.
   denominator : BigInt,

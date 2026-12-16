@@ -48,6 +48,9 @@ pub struct SmtProver {
     bit_facts: bool,
     /// The goal has a bit-vector form.
     goal_has_bits: bool,
+    /// The name of each element that a fact reads, by its base and the SMT term of its index:
+    /// `|a[i]|` is the element `i` of `|a|`. Two indexes with one value read one element.
+    elements: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
 }
 
 /// Why `SmtProver::prove` gave no answer.
@@ -105,6 +108,7 @@ impl SmtProver {
             bit_goal: false,
             bit_facts: false,
             goal_has_bits: false,
+            elements: std::collections::BTreeMap::new(),
         }
     }
 
@@ -173,7 +177,10 @@ impl SmtProver {
     /// `renumbering`, and the declarations are in the order of their names.
     fn script_body(&self) -> Result<String, String> {
         let sorts = self.resolve_sorts()?;
-        let names = renumbering(&self.declarations, &self.assertions);
+        let assertions: Vec<String> = (self.assertions.iter().cloned())
+            .chain(self.equal_index_facts())
+            .collect();
+        let names = renumbering(&self.declarations, &assertions);
         let mut declarations: Vec<(String, &String)> = self
             .declarations
             .iter()
@@ -191,7 +198,7 @@ impl SmtProver {
                 body.push_str(&format!("(assert (<= {lo} {decl} {hi}))\n"));
             }
         }
-        for assertion in &self.assertions {
+        for assertion in &assertions {
             body.push_str(&format!("(assert {})\n", rename(assertion, &names)));
         }
         Ok(body)
@@ -309,6 +316,33 @@ impl SmtProver {
     /// Whether `smt`, a term that the caller built from `lower_term`, is one of the facts.
     pub fn has_fact(&self, smt: &str) -> bool {
         self.assertions.iter().any(|a| a == smt)
+    }
+
+    /// For each two elements of one base, `i == j => a[i] == a[j]`. A write to a variable ends
+    /// each fact that names it, so the elements of one base in a query are of one value of it.
+    /// Two different constants are never equal, so their elements need no fact.
+    fn equal_index_facts(&self) -> Vec<String> {
+        let mut facts = Vec::new();
+        for elements in self.elements.values() {
+            let elements: Vec<(&String, &String)> = elements.iter().collect();
+            for (k, (i, a)) in elements.iter().enumerate() {
+                for (j, b) in &elements[k + 1..] {
+                    let constants =
+                        smt_constant_magnitude(i).is_some() && smt_constant_magnitude(j).is_some();
+                    if a != b && !constants {
+                        facts.push(format!("(=> (= {i} {j}) (= {a} {b}))"));
+                    }
+                }
+            }
+        }
+        facts
+    }
+
+    /// Make the range of `ty` a fact about `name`, when `ty` says that it is one.
+    fn add_range(&mut self, name: &str, ty: Option<(ElementType, bool)>) {
+        if let Some((ty, true)) = ty {
+            self.ranges.insert(name.to_string(), ty);
+        }
     }
 
     /// `exact`, an integer `+`, `-` or `*`, with the result the machine gives. A `usize` operation
@@ -482,17 +516,12 @@ impl SmtProver {
                 Ok(id.name.to_string())
             }
             Expr::Identifier(id) => {
-                let ranged = match type_of(expr) {
-                    Some((ty, ranged)) => {
-                        expect(want, Sort::Int)?;
-                        ranged.then_some(ty)
-                    }
-                    None => None,
-                };
-                let name = self.name(&id.name.replace(".", "_"), want)?;
-                if let Some(ty) = ranged {
-                    self.ranges.insert(name.clone(), ty);
+                let ty = type_of(expr);
+                if ty.is_some() {
+                    expect(want, Sort::Int)?;
                 }
+                let name = self.name(&id.name.replace(".", "_"), want)?;
+                self.add_range(&name, ty);
                 Ok(name)
             }
             Expr::BinaryOp(b) => {
@@ -620,19 +649,31 @@ impl SmtProver {
             // in SMT, so it cannot be the name of a variable: `p_x` was both.
             Expr::MemberAccess(m) => {
                 let base = self.lower_expr(&m.base, type_of, None, None)?;
-                let want = want.or(type_of(expr).map(|_| Sort::Int));
-                self.name(&format!("{}.{}", base.replace('|', ""), m.member), want)
+                let ty = type_of(expr);
+                let want = want.or(ty.as_ref().map(|_| Sort::Int));
+                let name = self.name(&format!("{}.{}", base.replace('|', ""), m.member), want)?;
+                self.add_range(&name, ty);
+                Ok(name)
             }
             Expr::IndexAccess(i) => {
                 let base = self.lower_expr(&i.base, type_of, None, None)?;
                 let index = self.lower_expr(&i.index, type_of, None, Some(Sort::Int))?;
                 // For now, treat array indexing as a flattened variable (e.g. a_0).
                 // Full theory of arrays would require (select a 0).
-                let want = want.or(type_of(expr).map(|_| Sort::Int));
-                self.name(
+                let ty = type_of(expr);
+                let want = want.or(ty.as_ref().map(|_| Sort::Int));
+                let name = self.name(
                     &format!("{}[{}]", base.replace('|', ""), index.replace('|', "")),
                     want,
-                )
+                )?;
+                self.add_range(&name, ty);
+                // The elements of one base have one sort, as `equal_index_facts` compares them.
+                let elements = self.elements.entry(base).or_default();
+                if let Some(other) = elements.values().next().filter(|o| **o != name) {
+                    self.same_sort.push((name.clone(), other.clone()));
+                }
+                elements.insert(index, name.clone());
+                Ok(name)
             }
             Expr::Topology(t) => {
                 let name = match &t.top {
@@ -699,6 +740,11 @@ impl SmtProver {
                     wrap(value, Some(to))
                 }
             }
+            Expr::FunctionCall(c) if matches!(c.name.as_ref(), "$all" | "$any") => Err(
+                "`range(a, b).all(..)` or `.any(..)` under `||` or `!`, which the prover reads only \
+                 as a whole fact or goal, or under `&&`"
+                    .to_string(),
+            ),
             Expr::MethodCall(m) if matches!(m.method_name.as_ref(), "all" | "any") => Err(format!(
                 "`.{}(..)`, which the prover reads only as `range(a, b).{}(..)` with constant \
                  `a` and `b`, and at most {} numbers in all",
@@ -720,6 +766,7 @@ const NUMBERED_NAMES: &[&str] = &[
     "$body_",
     "$call_",
     "$old_",
+    "$witness_",
     "discarded.",
     "overflow.undefined.",
     "quotient.undefined.",
@@ -1519,6 +1566,15 @@ pub fn to_source(e: &Expr) -> Option<String> {
             to_source(&i.index)?
         ),
         Expr::AsCast(c) => format!("{} as {}", operand_source(&c.expr, UNARY)?, c.target_ty),
+        Expr::FunctionCall(_) => {
+            let q = crate::hir::check::range_quantifiers::quantifier(e)?;
+            let method = if q.all { "all" } else { "any" };
+            format!(
+                "range({}, {}).{method}(..)",
+                to_source(q.at)?,
+                to_source(q.end)?
+            )
+        }
         _ => return None,
     })
 }

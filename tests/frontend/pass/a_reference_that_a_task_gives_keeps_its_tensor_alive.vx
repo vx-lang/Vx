@@ -9,12 +9,9 @@
 // borrows `t`, so `t` is dropped after the last read of that value, and not after the `tasks`
 // block. The code can move or change `t` after that last read.
 //
-// The AST code generator cannot read a reference that a task gives yet, so this test needs the
-// flat one.
-//
-// REQUIRES: flat-codegen
 // RUN: env VX_PRINT_DROPS=1 vxc %s --action emit-mlir -o /dev/null 2>&1 | FileCheck %s --check-prefix=DROPS
 // RUN: env VX_NO_AST_FALLBACK=1 vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
 
 fn view(t : &Tensor<i64, [?]>) -> &Tensor<i64, [?]> {
   return t;

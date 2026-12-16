@@ -98,12 +98,13 @@ fn is_callable(ty: &Type) -> bool {
 }
 
 /// The byte index of the first `::` in `name` that is outside angle brackets.
-fn top_level_path_sep(name: &str) -> Option<usize> {
+pub(crate) fn top_level_path_sep(name: &str) -> Option<usize> {
     let mut depth = 0i32;
     let bytes = name.as_bytes();
     for i in 0..bytes.len() {
         match bytes[i] {
             b'<' => depth += 1,
+            b'>' if i > 0 && bytes[i - 1] == b'-' => {}
             b'>' => depth -= 1,
             b':' if depth == 0 && bytes.get(i + 1) == Some(&b':') => return Some(i),
             _ => {}
@@ -702,14 +703,20 @@ impl<'a> TypeChecker<'a> {
             .collect::<Vec<_>>();
         let held: Vec<String> = plan.held_args.iter().map(|(_, v)| v.clone()).collect();
         Self::add_held_borrows(&mut borrows, &held, &plan.base_snapshots);
-        self.check_overlapping_borrows(&borrows, &plan.base_snapshots, errors_before_args, span);
+        self.check_overlapping_borrows(
+            &borrows,
+            &plan.base_snapshots,
+            errors_before_args,
+            span,
+            "call",
+        );
     }
 
     /// A by-value argument that holds a borrow takes part in the overlap check too, as mutable
     /// as the borrow it holds: `f(&mut x, s)`, where `s` holds `&x`, gives the callee `x` twice.
     /// The other argument's snapshot of `x`, taken before the arguments were checked, still has
     /// `s`'s borrow, which may have ended at this call since.
-    fn add_held_borrows(
+    pub(crate) fn add_held_borrows(
         borrows: &mut Vec<(String, Vec<String>, bool)>,
         held: &[String],
         snapshots: &HashMap<String, Option<Vec<BorrowRecord>>>,
@@ -722,15 +729,18 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// The shared part of the check above, also used for a method's receiver and arguments.
-    /// `borrows` holds each borrowed argument's variable, field path and whether it is `&mut`;
-    /// `snapshots` holds the borrows of those variables from before the arguments were checked.
-    fn check_overlapping_borrows(
+    /// The shared part of the check above, also used for a method's receiver and arguments, and
+    /// for the parts of a tuple or struct literal. `borrows` holds each borrowed argument's
+    /// variable, field path and whether it is `&mut`; `snapshots` holds the borrows of those
+    /// variables from before the arguments were checked. `what` names the call or the literal in
+    /// the message.
+    pub(crate) fn check_overlapping_borrows(
         &mut self,
         borrows: &[(String, Vec<String>, bool)],
         snapshots: &HashMap<String, Option<Vec<BorrowRecord>>>,
         errors_before_args: usize,
         span: &Span,
+        what: &str,
     ) {
         if self.speculating {
             return;
@@ -747,7 +757,12 @@ impl<'a> TypeChecker<'a> {
                     for record in records.iter().flatten() {
                         if record.borrower_name.as_deref() == Some(base.as_str()) {
                             let mut through = record.path.clone();
-                            through.extend(path.iter().cloned());
+                            for element in path {
+                                crate::hir::places::push_path_element(
+                                    &mut through,
+                                    element.clone(),
+                                );
+                            }
                             places.push((borrowed.clone(), through, *is_mut && record.is_mut));
                         }
                     }
@@ -776,13 +791,12 @@ impl<'a> TypeChecker<'a> {
                 let (code, message) = match muts {
                     2 => (
                         crate::diagnostic::DiagnosticCode::E4004,
-                        format!("Cannot borrow '{}' as mutable twice in one call.", base),
+                        format!("Cannot borrow '{base}' as mutable twice in one {what}."),
                     ),
                     1 => (
                         crate::diagnostic::DiagnosticCode::E4003,
                         format!(
-                            "Cannot borrow '{}' as mutable and as immutable in one call.",
-                            base
+                            "Cannot borrow '{base}' as mutable and as immutable in one {what}."
                         ),
                     ),
                     _ => continue,
@@ -1093,6 +1107,37 @@ impl<'a> TypeChecker<'a> {
     }
 
     pub(crate) fn check_functioncall_expr(&mut self, expr: &mut Expr) -> Type {
+        // A body is checked again after the checker made `f()` into `Closure_1_call(&mut f)`.
+        // That call uses up a closure that runs once, as `f()` did.
+        let runs_once = match expr {
+            Expr::FunctionCall(fc) if !self.speculating => self.closure_that_runs_once(fc),
+            _ => None,
+        };
+        let ty = self.check_named_call_expr(expr);
+        if let Some(closure) = runs_once {
+            self.consume(&closure);
+        }
+        ty
+    }
+
+    /// `f` in `Closure_1_call(&mut f)`, when the closure `f` holds a value that its body moves.
+    /// Its struct has a drop just then, and the call takes the value.
+    fn closure_that_runs_once(&mut self, fc: &FunctionCallExpr) -> Option<String> {
+        let struct_name = fc.name.as_ref().strip_suffix("_call")?;
+        if !struct_name.starts_with("Closure_") {
+            return None;
+        }
+        let Some(Expr::Borrow(b)) = fc.args.first() else {
+            return None;
+        };
+        let Expr::Identifier(id) = &*b.expr else {
+            return None;
+        };
+        let ty = Type::Struct(struct_name.into(), None);
+        (b.is_mut && !self.drops_glue(&ty).is_empty()).then(|| id.name.to_string())
+    }
+
+    fn check_named_call_expr(&mut self, expr: &mut Expr) -> Type {
         // `assume e;`: the checker adds the fact, and the call becomes an empty block, so it
         // generates no code.
         if let Expr::FunctionCall(fc) = expr {
@@ -2465,9 +2510,8 @@ impl<'a> TypeChecker<'a> {
         if self.consteval.comptime_depth > 0 {
             return;
         }
-        let env = self.consteval_snapshot();
         let folded = self
-            .eval_expr(expr, &env)
+            .eval_with_known_values(expr)
             .and_then(|value| Self::value_to_expr(&value, span));
         match folded {
             // Left bare, a number literal is an `i32`.
@@ -2653,7 +2697,7 @@ impl<'a> TypeChecker<'a> {
             if matches!(&**expr, Expr::Number(_)) {
                 continue;
             }
-            let mut env = self.consteval_snapshot();
+            let mut env = self.consteval_values_for(expr);
             self.add_const_ints(expr, &mut env);
             let Some(value) = self.eval_expr(expr, &env).and_then(|v| match v {
                 Value::Int(i) => Some(i.to_string()),
@@ -3537,19 +3581,13 @@ impl<'a> TypeChecker<'a> {
             );
             return;
         }
-        let mut env = HashMap::new();
-        for scope in &self.consteval.env {
-            for (k, v) in scope.iter() {
-                env.insert(k.clone(), v.clone());
-            }
-        }
         for (i, (dim, extent)) in dims.iter().zip(&list.elements).enumerate() {
             // An extent of the type that does not evaluate is a run-time value, such as `k` in
             // `Tensor<f32, [?, k]>`, so the checker cannot compare it.
-            let Some(want) = dim.as_static().and_then(|e| self.eval_expr(e, &env)) else {
+            let Some(want) = dim.as_static().and_then(|e| self.eval_with_known_values(e)) else {
                 continue;
             };
-            if self.eval_expr(extent, &env).as_ref() != Some(&want) {
+            if self.eval_with_known_values(extent).as_ref() != Some(&want) {
                 let want = match want {
                     Value::Int(n) => n.to_string(),
                     other => format!("{other:?}"),
@@ -3657,15 +3695,9 @@ impl<'a> TypeChecker<'a> {
             // the type was written down, and handing back a different one is how a shape nobody
             // can read comes to be trusted by a later check. A const generic does evaluate.
             if let (false, Type::Tensor(_, dims, _)) = (dynamic, ty) {
-                let mut env = HashMap::new();
-                for scope in &self.consteval.env {
-                    for (k, v) in scope.iter() {
-                        env.insert(k.clone(), v.clone());
-                    }
-                }
                 if !dims.iter().all(|d| {
                     d.as_static()
-                        .is_some_and(|e| self.eval_expr(e, &env).is_some())
+                        .is_some_and(|e| self.eval_with_known_values(e).is_some())
                 }) {
                     self.errors.push(
                         "a Tensor's shape is part of its type, so every extent has to be known \
@@ -3785,16 +3817,10 @@ impl<'a> TypeChecker<'a> {
             // `?`: recording `[n, 3]` as static would let later checks read an extent that does
             // not exist yet, which is what W1029 warns about. A const-generic dimension does
             // evaluate, so `Tensor<f32, [N, N]>` stays statically shaped. (Vx#399)
-            let mut env = HashMap::new();
-            for scope in &self.consteval.env {
-                for (k, v) in scope.iter() {
-                    env.insert(k.clone(), v.clone());
-                }
-            }
             let dims = dims
                 .into_iter()
                 .map(|d| {
-                    if self.eval_expr(&d, &env).is_some() {
+                    if self.eval_with_known_values(&d).is_some() {
                         Dim::Static(d)
                     } else {
                         Dim::Dyn(None)
@@ -3999,17 +4025,11 @@ impl<'a> TypeChecker<'a> {
                 // applies: a view whose extents evaluate at compile time is statically
                 // shaped, and one over run-time extents has `?` there (Vx#399).
                 Some(e) => {
-                    let mut env = HashMap::new();
-                    for scope in &self.consteval.env {
-                        for (k, v) in scope.iter() {
-                            env.insert(k.clone(), v.clone());
-                        }
-                    }
                     let dims = match args.get(1..rank + 1) {
                         Some(ext) => ext
                             .iter()
                             .map(|a| {
-                                if self.eval_expr(a, &env).is_some() {
+                                if self.eval_with_known_values(a).is_some() {
                                     Dim::Static(a.clone())
                                 } else {
                                     Dim::Dyn(None)
@@ -4878,6 +4898,7 @@ impl<'a> TypeChecker<'a> {
                         &borrowed_snapshots,
                         errors_before_args,
                         &method_span,
+                        "call",
                     );
                     // `w.peek()` passes `&w`, which the rewrite adds and checks only
                     // speculatively, so it is checked here, as a written `&w` argument would be.
@@ -5234,7 +5255,7 @@ impl<'a> TypeChecker<'a> {
     /// Can a call's result, of type `ret`, hold a reference to one of the call's arguments? A
     /// type parameter or an unknown type says yes to `type_can_hold_reference`, which would keep
     /// every argument of `fn id<T>(x : &T) -> T` borrowed, so neither counts here.
-    fn result_can_hold_reference(&self, ret: &Type) -> bool {
+    pub(crate) fn result_can_hold_reference(&self, ret: &Type) -> bool {
         !matches!(ret, Type::Generic(..) | Type::Unknown) && self.type_can_hold_reference(ret)
     }
 
@@ -5907,7 +5928,7 @@ impl FunctionPlace {
 }
 
 /// The name of the type of an impl block, with no type arguments: `Vec` for `impl<T> Vec<T>`.
-fn impl_type_name(ty: &Type) -> String {
+pub(crate) fn impl_type_name(ty: &Type) -> String {
     match ty {
         Type::Struct(name, _) | Type::Enum(name, _) => name.to_string(),
         Type::GenericInstance(base, _) => impl_type_name(base),
@@ -5954,4 +5975,35 @@ fn instance_generics(
             bounds: Vec::new(),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod path_separator_tests {
+    use super::top_level_path_sep;
+
+    #[test]
+    fn return_arrows_do_not_close_generic_arguments() {
+        for receiver in [
+            "Vec<|| -> void>",
+            "Vec<|| -> Vec<i32>>",
+            "Vec<|| -> || -> void>",
+            "Vec<Vec<|| -> void>>",
+            "Vec<|| -> core::option::Option<i32>>",
+        ] {
+            assert_eq!(top_level_path_sep(receiver), None, "{receiver}");
+            let call = format!("{receiver}::new");
+            assert_eq!(top_level_path_sep(&call), Some(receiver.len()), "{call}");
+        }
+    }
+
+    #[test]
+    fn finds_only_the_first_separator_outside_generic_arguments() {
+        assert_eq!(top_level_path_sep("Vec<i32>::new"), Some(8));
+        assert_eq!(top_level_path_sep("Vec<core::option::Option<i32>>"), None);
+        assert_eq!(
+            top_level_path_sep("std::vec::Vec<|| -> void>::new"),
+            Some(3)
+        );
+        assert_eq!(top_level_path_sep("new"), None);
+    }
 }

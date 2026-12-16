@@ -10,7 +10,7 @@
 // Each invariant below holds when its loop starts, but not at the start of a later pass. So each
 // one gets E8009. A `for i in a..b` loop starts its next pass with `i + 1`, and a `continue`
 // starts the next pass too. A `let` in the body that hides a variable of the invariant does not
-// prove the invariant.
+// prove the invariant, and neither does a block that hides a variable of the body.
 
 fn for_the_next_i() -> i64 {
   let mut s = 0i64;
@@ -102,6 +102,26 @@ fn a_let_that_hides_the_loop_variable() -> i64 {
     t = t + i;
   }
   return t;
+}
+
+// Each variable of the body gets its own name in the proof, also when a block hides one of them.
+fn a_block_that_hides_a_variable_of_the_body(c : bool) -> i64 {
+  let mut s = 0i64;
+  // CHECK: Error[E8009] at {{.*}}.vx:[[@LINE+1]]:35: this loop invariant `s == 0` may not hold after the `continue` at line [[#@LINE+10]]: the compiler cannot prove it from what it knows there{{$}}
+  for i in 0i64..3i64 invariant s == 0i64 {
+    let t = 1i64;
+    if c {
+      let t = 2i64;
+      let u = 3i64;
+      let v = 4i64;
+      let w = 5i64;
+      let x = 6i64;
+      s = t + u + v + w + x;
+      continue;
+    }
+    s = t - 1i64;
+  }
+  return s;
 }
 
 fn main() -> i32 {

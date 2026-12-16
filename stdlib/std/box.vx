@@ -14,7 +14,7 @@ import std::alloc;
 /// A single-owner heap allocation, which is what makes a recursive type possible.
 ///
 /// Dropping it drops the value, then frees the allocation.
-struct Box<T> {
+pub struct Box<T> {
   ptr : *mut T,
 
   invariant true,

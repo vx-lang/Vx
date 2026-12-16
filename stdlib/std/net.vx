@@ -98,7 +98,7 @@ extern {
 /// The right to open network connections and to bind network addresses. Only this file can
 /// make a `Network`, and a program gets one in its `Root` (`std::root`). A function that gets a
 /// `&Network` uses it during the call and cannot keep it.
-struct Network {
+pub struct Network {
   invariant true,
 }
 
@@ -109,7 +109,7 @@ pkg unsafe fn network_of_the_program() -> Network {
 }
 
 /// Why a network call did not work.
-enum NetError {
+pub enum NetError {
   // The `tasks` block of this task was cancelled while the call waited.
   Cancelled,
   // The address is not `host:port`, holds a NUL byte, or names a host that has no address.
@@ -201,7 +201,7 @@ impl Drop for CAddress {
 }
 
 /// An IP address: 4 bytes for IPv4, or 16 bytes for IPv6, in network order.
-struct IpAddress {
+pub struct IpAddress {
   bytes : Vec<u8>,
 }
 
@@ -276,7 +276,7 @@ fn socket_address(ptr : *mut i8, peer : bool) -> Result<String, NetError> {
 }
 
 /// Why a connect did not work, and the local address that the system gave the socket for it.
-struct ConnectFailure {
+pub struct ConnectFailure {
   error : NetError,
   // The local address, written as `TcpStream::local_addr` writes it, such as `127.0.0.1:43210`.
   // It is empty when the connect failed before the socket had an address, for example at a
@@ -347,7 +347,7 @@ fn failure_before_a_socket(error : NetError) -> Result<TcpStream, ConnectFailure
 /// A connected TCP socket, held by the Rust core behind an opaque pointer.
 ///
 /// Closed when it is dropped.
-struct TcpStream {
+pub struct TcpStream {
   ptr : *mut i8,
 
   invariant true,
@@ -618,7 +618,7 @@ impl Drop for TcpStream {
 }
 
 /// A bound UDP socket, held by the Rust core behind an opaque pointer.
-struct UdpSocket {
+pub struct UdpSocket {
   ptr : *mut i8,
 
   invariant true,
@@ -717,7 +717,7 @@ impl Drop for UdpSocket {
 }
 
 /// A listening TCP socket, held by the Rust core behind an opaque pointer.
-struct TcpListener {
+pub struct TcpListener {
   ptr : *mut i8,
 
   invariant true,
@@ -794,7 +794,7 @@ const NET_BUFFER_SIZE : i32 = 4096;
 
 /// A `TcpStream` with a buffer for reads, so that `read_line` reads many bytes per call of the
 /// system, not one.
-struct TcpBufReader {
+pub struct TcpBufReader {
   stream : TcpStream,
   buffer : Vec<u8>,
   // The next byte of `buffer` to give.
@@ -906,7 +906,7 @@ impl WaitSource for TcpBufReader {
 
 /// A `TcpStream` with a buffer for writes. Small writes go into the buffer, and `flush` sends them
 /// in one write. A drop flushes too, but it cannot report an error, so call `flush` first.
-struct TcpBufWriter {
+pub struct TcpBufWriter {
   stream : TcpStream,
   buffer : Vec<u8>,
   // The number of bytes in `buffer` that are not sent yet.
@@ -965,7 +965,7 @@ impl Drop for TcpBufWriter {
 
 /// A connected Unix-domain stream socket, held by the Rust core behind an opaque pointer. Its
 /// address is the path of a socket file. Closed when it is dropped.
-struct UnixStream {
+pub struct UnixStream {
   ptr : *mut i8,
 
   invariant true,
@@ -1088,7 +1088,7 @@ impl Drop for UnixStream {
 
 /// A Unix-domain socket that waits for connections, held by the Rust core behind an opaque
 /// pointer. Closed when it is dropped. The socket file stays after the drop.
-struct UnixListener {
+pub struct UnixListener {
   ptr : *mut i8,
 
   invariant true,

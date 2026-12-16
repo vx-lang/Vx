@@ -19,7 +19,7 @@ import core::iter::adapters;
 import core::ops;
 import core::option;
 
-trait Iterator {
+pub trait Iterator {
   /// What `next` hands out.
   type Item;
 
@@ -726,7 +726,7 @@ trait Iterator {
 ///
 /// Not a subtrait of `Iterator`, because Vx has no subtraits; `Self::Item` here is the one
 /// the type's `Iterator` impl binds.
-trait DoubleEndedIterator {
+pub trait DoubleEndedIterator {
   /// The last item not yet handed out from either end, or nothing once they meet.
   fn next_back(self : &mut Self) -> Option<Self::Item>;
 
@@ -781,7 +781,7 @@ trait DoubleEndedIterator {
 /// `skip` and `step_by`.
 ///
 /// Not a subtrait of `Iterator`, because Vx has no subtraits.
-trait ExactSizeIterator {
+pub trait ExactSizeIterator {
   /// How many items are left.
   fn len(self : &Self) -> i64;
 
@@ -793,7 +793,7 @@ trait ExactSizeIterator {
 
 /// A value that can be turned into an iterator, which is what a `for` loop does with what it
 /// is given when that is not an iterator already: `for x in v` over a `Vec`.
-trait IntoIterator {
+pub trait IntoIterator {
   /// What the iterator hands out.
   type Item;
 
@@ -805,13 +805,13 @@ trait IntoIterator {
 }
 
 /// A collection that can be built from an iterator's items, which is what `collect` builds.
-trait FromIterator<A> {
+pub trait FromIterator<A> {
   /// A new collection holding every item `iter` has left, in order.
   fn from_iter<I : Iterator>(iter : I) -> Self;
 }
 
 /// A collection that grows by an iterator's items, which is what `partition` and `unzip` fill.
-trait Extend<A> {
+pub trait Extend<A> {
   /// Add every item `iter` has left, in order.
   fn extend<I : Iterator>(self : &mut Self, iter : I) -> i32;
 
@@ -820,14 +820,14 @@ trait Extend<A> {
 }
 
 /// A type whose values can be added up from an iterator's items, which is what `sum` does.
-trait Sum<A> {
+pub trait Sum<A> {
   /// Every item `iter` has left, added up. Zero when it has none.
   fn sum<I : Iterator>(iter : I) -> Self;
 }
 
 /// A type whose values can be multiplied together from an iterator's items, which is what
 /// `product` does.
-trait Product<A> {
+pub trait Product<A> {
   /// Every item `iter` has left, multiplied together. One when it has none.
   fn product<I : Iterator>(iter : I) -> Self;
 }

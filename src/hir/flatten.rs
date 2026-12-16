@@ -2620,6 +2620,13 @@ impl<'r> Lowerer<'r> {
                         return self.lower_expr(&place);
                     }
                 }
+                // `*r` with `r : &Tensor<..>`: a reference to a tensor is the tensor's buffer.
+                if matches!(
+                    self.infer_ast_type(&d.expr),
+                    Some(Type::Borrow { ref inner, .. }) if matches!(**inner, Type::Tensor(..))
+                ) {
+                    return self.lower_expr(&d.expr);
+                }
                 self.lower_ptr_deref(&d.expr, false)
             }
             // Short-circuit `&&` / `||` (#239): a branch skeleton producing a `bool`.
@@ -3447,6 +3454,10 @@ impl<'r> Lowerer<'r> {
         let result_ty = match fty {
             FieldTy::Scalar(e) => LoweredTy::Scalar(e),
             FieldTy::Opaque => LoweredTy::Ptr,
+            // The code generator stores an enum with no payloads as its `i32` tag.
+            FieldTy::Nominal(n) if self.registry.is_payload_free_enum(n) => {
+                LoweredTy::Scalar(ElementType::I32)
+            }
             FieldTy::Nominal(nested_gid) => LoweredTy::Aggregate(nested_gid),
             FieldTy::Vector(elem, lanes) => LoweredTy::Vector { elem, lanes },
             // The layout holds the element and rank; the shape is in the declaration.
@@ -7909,31 +7920,25 @@ impl<'r> Lowerer<'r> {
         Ok(())
     }
 
-    /// Lower `c = a + b` (or `-`, `*`, `/`) into `c`'s own buffer, which the checker chose
-    /// (`AssignStmt::in_place`): both operands are tensors of the shape of `c`.
+    /// Lower `c = a + b` (or `-`, `*`, `/`) or `c op= b` into `c`'s own buffer, which the
+    /// checker chose (`AssignStmt::in_place`, `CompoundAssignStmt::in_place`). Each operand is a
+    /// tensor of the shape of `c`, or for `c op= b` a number in `b`.
     fn lower_elementwise_assign(
         &mut self,
         dst: &Expr,
         bin: &crate::syntax::expr::BinaryOpExpr,
     ) -> Lowered<()> {
-        let op = match bin.op {
-            BinaryOp::Add => Opcode::Add,
-            BinaryOp::Sub => Opcode::Sub,
-            BinaryOp::Mul => Opcode::Mul,
-            BinaryOp::Div => Opcode::Div,
-            _ => unreachable!("the checker writes only `+`, `-`, `*` and `/` in place"),
-        };
+        let op = binop_opcode(&bin.op)
+            .filter(|op| *op != Opcode::Matmul)
+            .expect("the checker writes only an elementwise operator in place");
         let dst = self.lower_expr(dst)?;
         let a = self.lower_expr(&bin.lhs)?;
         let b = self.lower_expr(&bin.rhs)?;
-        let same_shape = match (&dst.ty, &a.ty, &b.ty) {
-            (
-                LoweredTy::Tensor { shape: ds, .. },
-                LoweredTy::Tensor { shape: as_, .. },
-                LoweredTy::Tensor { shape: bs, .. },
-            ) => ds == as_ && ds == bs,
-            _ => false,
+        let fits = |ty: &LoweredTy| match (ty, &dst.ty) {
+            (LoweredTy::Tensor { shape, .. }, LoweredTy::Tensor { shape: ds, .. }) => shape == ds,
+            (ty, _) => matches!(ty, LoweredTy::Scalar(_)),
         };
+        let same_shape = matches!(a.ty, LoweredTy::Tensor { .. }) && fits(&a.ty) && fits(&b.ty);
         if !same_shape {
             return Err(Decline::Unsupported {
                 what: "an elementwise assignment whose operands are not tensors of its shape",
@@ -8714,6 +8719,18 @@ impl<'r> Lowerer<'r> {
             }
             // Read the place, combine its value with the right side, and store the result back.
             Statement::CompoundAssign(a) => {
+                // `t op= x` on a whole tensor writes into the elements of `t`, as the checker
+                // chose (`CompoundAssignStmt::in_place`).
+                if a.in_place {
+                    let bin = crate::syntax::expr::BinaryOpExpr {
+                        lhs: Box::new(a.lhs.clone()),
+                        op: a.op.clone(),
+                        rhs: Box::new(a.rhs.clone()),
+                        span: a.span,
+                        operand_ty: a.operand_ty.clone(),
+                    };
+                    return self.lower_elementwise_assign(&a.lhs, &bin);
+                }
                 // `p.x += n` and `*r += n` are `p.x = p.x + n` and `*r = *r + n`, which
                 // `lower_assign` already handles. The place is named twice, so only a variable
                 // followed by fields and `*`, where naming it twice cannot run anything twice.

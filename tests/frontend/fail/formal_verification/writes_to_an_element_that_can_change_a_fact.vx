@@ -1,0 +1,120 @@
+//===- writes_to_an_element_that_can_change_a_fact.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A write `a[i] = v` can change each fact about an element `a[t]` with `t == i`. The prover must
+// refuse each proof below. `a_write_to_an_element_keeps_the_facts_about_the_others.vx` has the
+// proofs that it makes.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: Error[E8001] {{.*}} Function '_the_index_can_be_one' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_branch_writes_the_element' cannot prove postcondition
+// CHECK: Error[E8009] {{.*}}.vx:50:32: this loop invariant `range(0, k as i64).all(..)` may not hold after a pass
+// CHECK: Error[E8009] {{.*}}.vx:63:32: this loop invariant `range(0, k as i64).all(..)` may not hold after a pass
+// CHECK: Error[E8001] {{.*}} Function '_any_can_be_the_written_element' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_any_with_an_unknown_end' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_call_reads_the_tensor' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_the_value_reads_the_tensor' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_one_side_of_an_or_ends' cannot prove postcondition
+
+import core::iter;
+
+// Nothing says that `i != 1`.
+fn _the_index_can_be_one(a : &mut Tensor<i64, [4]>, i : usize) -> i64
+requires i < 4
+requires a[1] == 2
+ensures return == 2 {
+  a[i] = 5;
+  return a[1];
+}
+
+// The branch writes the element that the function returns.
+fn _a_branch_writes_the_element(a : &mut Tensor<i64, [4]>, c : bool) -> i64
+requires a[0] == 3
+ensures return == 3 {
+  if c {
+    a[0] = 5;
+  }
+  return a[0];
+}
+
+// Each pass writes 1, so the elements are not 0.
+fn _the_loop_writes_a_wrong_value(a : &mut Tensor<i64, [8]>, n : usize) -> i64
+requires n <= 8 {
+  let mut k : usize = 0;
+  while k < n
+  invariant k <= n
+  invariant range(0, k as i64).all(| j : i64 | a[j as usize] == 0) {
+    a[k] = 1;
+    k = k + 1;
+  }
+  return 0;
+}
+
+// Each pass writes 1 to `a[0]` after the loop wrote 0 there.
+fn _the_loop_writes_an_element_again(a : &mut Tensor<i64, [8]>, n : usize) -> i64
+requires n <= 8 {
+  let mut k : usize = 0;
+  while k < n
+  invariant k <= n
+  invariant range(0, k as i64).all(| j : i64 | a[j as usize] == 0) {
+    a[k] = 0;
+    a[0] = 1;
+    k = k + 1;
+  }
+  return 0;
+}
+
+// The element that was 0 can be `a[i]`.
+fn _any_can_be_the_written_element(a : &mut Tensor<i64, [4]>, i : usize) -> i64
+requires i < 4
+requires range(0, 4).any(| j : i64 | a[j as usize] == 0)
+ensures range(0, 4).any(| j : i64 | a[j as usize] == 0) {
+  a[i] = 1;
+  return 0;
+}
+
+// The same with an end that is not a constant.
+fn _any_with_an_unknown_end(a : &mut Tensor<i64, [8]>, i : usize, n : i64) -> i64
+requires i < 8 && n <= 8 && n >= 0
+requires range(0, n).any(| j : i64 | a[j as usize] == 0)
+ensures range(0, n).any(| j : i64 | a[j as usize] == 0) {
+  a[i] = 1;
+  return 0;
+}
+
+fn _first(a : &Tensor<i64, [4]>) -> i64
+ensures return == a[0] {
+  return a[0];
+}
+
+// A call that reads the whole tensor can read the element that the write changed.
+fn _a_call_reads_the_tensor(a : &mut Tensor<i64, [4]>) -> i64
+requires _first(a) == 2
+ensures return == 2 {
+  a[0] = 5;
+  return _first(a);
+}
+
+// The new value is 2. The `a[0]` on the right is the value before the write.
+fn _the_value_reads_the_tensor(a : &mut Tensor<i64, [4]>) -> i64
+requires a[0] == 1
+ensures return == 1 {
+  a[0] = a[0] + 1;
+  return a[0];
+}
+
+// The write ends the fact about `_first(a)`, so nothing says which side of `||` holds.
+fn _one_side_of_an_or_ends(a : &mut Tensor<i64, [4]>) -> i64
+requires a[1] == 2 || _first(a) == 2
+ensures return == 2 {
+  a[0] = 5;
+  return a[1];
+}
+
+fn main() -> i32 {
+  return 0;
+}
