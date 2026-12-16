@@ -18,23 +18,6 @@ use crate::syntax;
 
 type AstLocals = Vec<(crate::symbol::Symbol, Option<syntax::Type>)>;
 
-fn push_unknown_pattern_ast(pat: &syntax::Pattern, locals: &mut AstLocals) {
-    match pat {
-        syntax::Pattern::Identifier(n) => locals.push((n.clone(), None)),
-        syntax::Pattern::EnumVariant {
-            payload: Some(pats),
-            ..
-        } => {
-            for p in pats {
-                push_unknown_pattern_ast(p, locals);
-            }
-        }
-        syntax::Pattern::Wildcard
-        | syntax::Pattern::Literal(_)
-        | syntax::Pattern::EnumVariant { payload: None, .. } => {}
-    }
-}
-
 /// A name a `let` in a block shadows, with everything the generator knew about it before.
 pub(crate) struct Shadowed<'c> {
     name: crate::symbol::Symbol,
@@ -3513,6 +3496,29 @@ impl<'c> MeliorGenerator<'c> {
             syntax::Pattern::Identifier(n) => {
                 locals.push((n.clone(), scrutinee.cloned()));
             }
+            syntax::Pattern::Tuple(parts) => {
+                for (i, part) in parts.iter().enumerate() {
+                    let ty = scrutinee
+                        .and_then(syntax::Type::tuple_elements)
+                        .and_then(|ts| ts.get(i))
+                        .cloned()
+                        .map(|ty| match scrutinee {
+                            Some(syntax::Type::Borrow {
+                                mem_space,
+                                is_mut,
+                                region_id,
+                                ..
+                            }) if binds_references => syntax::Type::Borrow {
+                                inner: Box::new(ty),
+                                mem_space: mem_space.clone(),
+                                is_mut: *is_mut,
+                                region_id: *region_id,
+                            },
+                            _ => ty,
+                        });
+                    self.infer_bind_pattern_ast(part, ty.as_ref(), binds_references, locals);
+                }
+            }
             syntax::Pattern::EnumVariant {
                 enum_name: en,
                 type_args,
@@ -3520,10 +3526,6 @@ impl<'c> MeliorGenerator<'c> {
                 payload: Some(pats),
             } => {
                 for (position, pat) in pats.iter().enumerate() {
-                    let syntax::Pattern::Identifier(n) = pat else {
-                        push_unknown_pattern_ast(pat, locals);
-                        continue;
-                    };
                     let ty = match scrutinee {
                         // A `match` through a reference binds a reference to the payload.
                         Some(syntax::Type::Borrow {
@@ -3556,7 +3558,7 @@ impl<'c> MeliorGenerator<'c> {
                             scrutinee,
                         ),
                     };
-                    locals.push((n.clone(), ty));
+                    self.infer_bind_pattern_ast(pat, ty.as_ref(), binds_references, locals);
                 }
             }
         }

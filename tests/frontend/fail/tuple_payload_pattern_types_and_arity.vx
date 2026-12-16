@@ -46,7 +46,9 @@ fn element_type(value : Value) -> i32 {
       // CHECK-DAG: Error[E3002]{{.*}}Type mismatch on return. Expected i32, got bool
       return flag;
     },
-    _ => { return 0; }
+    _ => {
+      return 0;
+    }
   }
 }
 
@@ -56,7 +58,9 @@ fn reference_element_type(value : &Value) -> i32 {
       // CHECK-DAG: Error[E3002]{{.*}}Type mismatch on return. Expected i32, got &i32
       return number;
     },
-    _ => { return 0; }
+    _ => {
+      return 0;
+    }
   }
 }
 

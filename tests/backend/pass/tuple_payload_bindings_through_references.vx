@@ -1,0 +1,57 @@
+//===- tuple_payload_bindings_through_references.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run 2>&1 | FileCheck %s
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run --legacy-codegen 2>&1 | FileCheck %s
+// CHECK: 47 58 6
+// EXPECT: 47 58 6
+import core::option;
+
+fn read(value : &Option<((i64, i64), i64)>) -> i64 {
+  match value {
+    Option<((i64, i64), i64)>::Some(((a, _), b)) => {
+      return *a * 10 + *b;
+    },
+    Option<((i64, i64), i64)>::None => {
+      return 0;
+    }
+  }
+}
+
+fn change(value : &mut Option<((i64, i64), i64)>) -> void {
+  match value {
+    Option<((i64, i64), i64)>::Some(((a, _), b)) => {
+      *a = *a + 1;
+      *b = *b + 1;
+    },
+    Option<((i64, i64), i64)>::None => {}
+  }
+}
+
+fn first_or(value : &Option<(i64, i64)>, other : &i64) -> &i64 {
+  match value {
+    Option<(i64, i64)>::Some((a, _)) => {
+      return a;
+    },
+    Option<(i64, i64)>::None => {
+      return other;
+    }
+  }
+}
+
+fn main() -> i32 {
+  let mut value = Option<((i64, i64), i64)>::Some(((4i64, 99i64), 7i64));
+  print(read(&value));
+  print!(" ");
+  change(&mut value);
+  print(read(&value));
+  print!(" ");
+  let pair = Option<(i64, i64)>::Some((6i64, 9i64));
+  let zero = 0i64;
+  print(*first_or(&pair, &zero));
+  return 0;
+}

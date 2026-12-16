@@ -2037,7 +2037,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
         match pattern {
             Pattern::Wildcard | Pattern::Identifier(_) => Some(true),
             Pattern::Literal(lit) => Self::literal_matches(lit, value),
-            Pattern::EnumVariant { .. } => Some(false),
+            Pattern::EnumVariant { .. } | Pattern::Tuple(_) => Some(false),
         }
     }
 
@@ -2079,11 +2079,22 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
 
     fn bind_pattern_facts(&mut self, pattern: &Pattern, facts: &ComptimeValueFacts) {
         match pattern {
-            Pattern::Identifier(name) => self.context.declare(name.clone(), facts.clone()),
+            Pattern::Identifier(name) => {
+                self.context.declare(name.clone(), facts.clone());
+                // An unknown component still shadows a concrete value of the same name.
+                self.env.insert(
+                    name.clone(),
+                    ComptimeEvalValue {
+                        facts: facts.clone(),
+                        ..Default::default()
+                    },
+                );
+            }
             Pattern::EnumVariant {
                 payload: Some(payloads),
                 ..
-            } => {
+            }
+            | Pattern::Tuple(payloads) => {
                 for payload in payloads {
                     // Aggregate field precision is an owner of its own. Until it is modelled,
                     // every payload binding receives the scrutinee's may-facts rather than
@@ -2103,7 +2114,8 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
             Pattern::EnumVariant {
                 payload: Some(payloads),
                 ..
-            } => {
+            }
+            | Pattern::Tuple(payloads) => {
                 for payload in payloads {
                     Self::pattern_binding_names(payload, names);
                 }
@@ -2121,6 +2133,20 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
             Pattern::Identifier(name) => {
                 self.context.declare(name.clone(), value.facts.clone());
                 self.env.insert(name.clone(), value.clone());
+            }
+            Pattern::Tuple(parts) => {
+                for (i, part) in parts.iter().enumerate() {
+                    let field = match &value.aggregate {
+                        Some(ComptimeAggregateValue::Struct(fields)) => {
+                            fields.get(&Symbol::from(format!("_{i}")))
+                        }
+                        _ => None,
+                    };
+                    match field {
+                        Some(field) => self.bind_pattern_value(part, field),
+                        None => self.bind_pattern_facts(part, &value.facts),
+                    }
+                }
             }
             // Enum payload components need their own concrete representation. Until that owner
             // exists, keep the existing conservative provenance-only binding for them.
@@ -2187,7 +2213,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
             let mut viable = Vec::new();
             for arm in &match_expr.arms {
                 viable.push(arm);
-                if matches!(arm.pattern, Pattern::Wildcard | Pattern::Identifier(_)) {
+                if arm.pattern.is_binding_pattern() {
                     break;
                 }
             }
@@ -2956,6 +2982,63 @@ fn int_range(ty: &ElementType) -> Option<(i128, i128)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tuple_pattern_bindings_keep_known_nested_components() {
+        let graph = TransferCostGraph::default();
+        let env = HashMap::new();
+        let comptime_bodies = HashMap::new();
+        let syntax_functions = HashMap::new();
+        let mono_functions = Vec::new();
+        let mut interpreter = ComptimeInterpreter::new(
+            &env,
+            ComptimeFunctionBodies::new(
+                &comptime_bodies,
+                &syntax_functions,
+                &mono_functions,
+                &|_| false,
+            ),
+            &graph,
+            Topology::CPU,
+            ComptimeEvalContext::new(Default::default(), Default::default(), Default::default()),
+        );
+        let tuple = |a, b| ComptimeEvalValue {
+            aggregate: Some(ComptimeAggregateValue::Struct(HashMap::from([
+                ("_0".into(), a),
+                ("_1".into(), b),
+            ]))),
+            ..Default::default()
+        };
+        let value = tuple(
+            tuple(
+                ComptimeEvalValue::known(Value::Int(4)),
+                ComptimeEvalValue::known(Value::Int(99)),
+            ),
+            ComptimeEvalValue::known(Value::Int(7)),
+        );
+        let pattern = Pattern::Tuple(vec![
+            Pattern::Tuple(vec![Pattern::Identifier("a".into()), Pattern::Wildcard]),
+            Pattern::Identifier("b".into()),
+        ]);
+        interpreter.bind_pattern_value(&pattern, &value);
+        assert_eq!(interpreter.env["a"].concrete, Some(Value::Int(4)));
+        assert_eq!(interpreter.env["b"].concrete, Some(Value::Int(7)));
+        assert!(!interpreter.env.contains_key("_"));
+        interpreter.bind_pattern_value(&pattern, &ComptimeEvalValue::default());
+        assert_eq!(interpreter.env["a"].concrete, None);
+        assert_eq!(interpreter.env["b"].concrete, None);
+
+        let source = "enum Maybe { Some((i64, i64)), None } \
+            fn test() -> i64 { \
+                let value = Maybe::Some((4i64, 7i64)); \
+                match value { Maybe::Some((a, b)) => { return a + b; }, \
+                    Maybe::None => { return 0i64; } } \
+            }";
+        let tokens = crate::lexer::Lexer::new(source).tokenize();
+        let program = crate::parser::Parser::new(&tokens, source).parse().unwrap();
+        let observation = interpreter.observe_block(&program.functions[0].body, None);
+        assert!(observation.outcome.requires_refusal);
+    }
 
     #[test]
     fn unlowered_closure_refuses_without_executing_its_deferred_body() {

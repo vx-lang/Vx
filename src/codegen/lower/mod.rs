@@ -1127,6 +1127,125 @@ pub(crate) fn integer_constant<'c>(
 /// The address of the matched enum and the enum's type, for a `match` that binds references.
 pub type MatchedReference<'c> = (melior::ir::Value<'c, 'c>, syntax::Type);
 
+fn expand_tuple_payload<'c>(
+    gen: &mut MeliorGenerator<'c>,
+    pattern: &Pattern,
+    root: &crate::symbol::Symbol,
+    block: melior::ir::BlockRef<'c, 'c>,
+    tensors: &mut Vec<crate::symbol::Symbol>,
+) -> Result<(), LowerError> {
+    if !matches!(pattern, Pattern::Tuple(_)) {
+        return Ok(());
+    }
+    let (value, _) = *gen
+        .env
+        .get(root)
+        .ok_or_else(|| LowerError::from("no tuple payload value".to_string()))?;
+    let ty = gen
+        .ast_env
+        .get(root)
+        .cloned()
+        .ok_or_else(|| LowerError::from("no tuple payload type".to_string()))?;
+    bind_tuple_payload(gen, pattern, value, &ty, block, tensors)
+}
+
+fn bind_tuple_payload<'c>(
+    gen: &mut MeliorGenerator<'c>,
+    pattern: &Pattern,
+    value: melior::ir::Value<'c, 'c>,
+    ty: &syntax::Type,
+    block: melior::ir::BlockRef<'c, 'c>,
+    tensors: &mut Vec<crate::symbol::Symbol>,
+) -> Result<(), LowerError> {
+    match pattern {
+        Pattern::Wildcard => {}
+        Pattern::Identifier(name) => {
+            gen.note_shadow(name);
+            gen.ast_env.insert(name.clone(), ty.clone());
+            gen.env.insert(name.clone(), (value, value.r#type()));
+            if matches!(ty, syntax::Type::Tensor(..)) {
+                tensors.push(name.clone());
+            }
+        }
+        Pattern::Tuple(parts) => {
+            let types = ty
+                .tuple_elements()
+                .ok_or_else(|| LowerError::from("no tuple element types".to_string()))?;
+            let tuple_ty = gen.lower_type(ty.behind_refs())?;
+            for (i, part) in parts.iter().enumerate() {
+                if matches!(part, Pattern::Wildcard) {
+                    continue;
+                }
+                let field_ty = types
+                    .get(i)
+                    .ok_or_else(|| LowerError::from("wrong tuple pattern arity".to_string()))?;
+                let (field, field_ast) = if let syntax::Type::Borrow {
+                    mem_space,
+                    is_mut,
+                    region_id,
+                    ..
+                } = ty
+                {
+                    let gep = OperationBuilder::new("llvm.getelementptr", gen.loc())
+                        .add_operands(&[value])
+                        .add_results(&[gen.ptr_ty])
+                        .add_attributes(&[
+                            (
+                                Identifier::new(gen.context, "rawConstantIndices"),
+                                melior::ir::attribute::DenseI32ArrayAttribute::new(
+                                    gen.context,
+                                    &[0, i as i32],
+                                )
+                                .into(),
+                            ),
+                            (
+                                Identifier::new(gen.context, "elem_type"),
+                                melior::ir::attribute::TypeAttribute::new(tuple_ty).into(),
+                            ),
+                        ])
+                        .build()?;
+                    (
+                        block.append_operation(gep).result(0)?.into(),
+                        syntax::Type::Borrow {
+                            inner: Box::new(field_ty.clone()),
+                            mem_space: mem_space.clone(),
+                            is_mut: *is_mut,
+                            region_id: *region_id,
+                        },
+                    )
+                } else {
+                    let storage_ty = gen.field_type(field_ty)?;
+                    let extract = OperationBuilder::new("llvm.extractvalue", gen.loc())
+                        .add_operands(&[value])
+                        .add_results(&[storage_ty])
+                        .add_attributes(&[(
+                            Identifier::new(gen.context, "position"),
+                            melior::ir::attribute::DenseI64ArrayAttribute::new(
+                                gen.context,
+                                &[i as i64],
+                            )
+                            .into(),
+                        )])
+                        .build()?;
+                    let mut field = block.append_operation(extract).result(0)?.into();
+                    if matches!(field_ty, syntax::Type::Tensor(..)) {
+                        let memref = gen.lower_type(field_ty)?;
+                        field = crate::codegen::lower::expr::memref_of(gen, &block, field, memref)?;
+                    }
+                    (field, field_ty.clone())
+                };
+                bind_tuple_payload(gen, part, field, &field_ast, block, tensors)?;
+            }
+        }
+        _ => {
+            return Err(LowerError::from(
+                "a refutable tuple payload pattern".to_string(),
+            ))
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn generate_match_chain<'c>(
     gen: &mut MeliorGenerator<'c>,
@@ -1249,6 +1368,11 @@ pub fn generate_match_chain<'c>(
             );
             cmp_op.result(0)?.into()
         }
+        Pattern::Tuple(_) => {
+            return Err(LowerError::from(
+                "a tuple subject match must be lowered before code generation".to_string(),
+            ));
+        }
         _ => panic!("Unsupported pattern in codegen"),
     };
 
@@ -1275,9 +1399,17 @@ pub fn generate_match_chain<'c>(
     {
         let slots = crate::codegen::lower::expr::enum_payload_slots(_match_ty);
         for (position, pattern) in payloads.iter().enumerate() {
-            let Pattern::Identifier(name) = pattern else {
-                continue;
+            let tuple_name;
+            let name = match pattern {
+                Pattern::Identifier(name) => name,
+                Pattern::Tuple(_) => {
+                    tuple_name = format!("$tuple_payload_{position}").into();
+                    &tuple_name
+                }
+                Pattern::Wildcard => continue,
+                _ => return Err(LowerError::from("a refutable payload pattern".to_string())),
             };
+            gen.note_shadow(name.as_ref());
             // Through a reference, the name is the address of the payload's slot.
             if let Some((
                 address,
@@ -1327,8 +1459,8 @@ pub fn generate_match_chain<'c>(
                         region_id: 0,
                     },
                 );
-                gen.note_shadow(name.as_ref());
                 gen.env.insert(name.to_string().into(), (slot, gen.ptr_ty));
+                expand_tuple_payload(gen, pattern, name, then_block, &mut payload_tensors)?;
                 continue;
             }
             // The Vx type of the name, so a later `transfer` of it knows where its data is, and a
@@ -1419,8 +1551,8 @@ pub fn generate_match_chain<'c>(
                 if tensor.is_some() {
                     payload_tensors.push(name.clone());
                 }
-                gen.note_shadow(name.as_ref());
                 gen.env.insert(name.to_string().into(), (val, ty));
+                expand_tuple_payload(gen, pattern, name, then_block, &mut payload_tensors)?;
                 continue;
             }
 
@@ -1477,9 +1609,9 @@ pub fn generate_match_chain<'c>(
             if tensor.is_some() {
                 payload_tensors.push(name.clone());
             }
-            gen.note_shadow(name.as_ref());
             gen.env
                 .insert(name.to_string().into(), (payload_val, payload_ty));
+            expand_tuple_payload(gen, pattern, name, then_block, &mut payload_tensors)?;
         }
     }
 

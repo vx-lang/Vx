@@ -565,23 +565,6 @@ impl InferLocals {
     }
 }
 
-fn push_unknown_pattern_bindings(pat: &crate::syntax::Pattern, locals: &mut InferLocals) {
-    match pat {
-        crate::syntax::Pattern::Identifier(n) => locals.push(n.clone(), None, None),
-        crate::syntax::Pattern::EnumVariant {
-            payload: Some(pats),
-            ..
-        } => {
-            for p in pats {
-                push_unknown_pattern_bindings(p, locals);
-            }
-        }
-        crate::syntax::Pattern::Wildcard
-        | crate::syntax::Pattern::Literal(_)
-        | crate::syntax::Pattern::EnumVariant { payload: None, .. } => {}
-    }
-}
-
 /// Per-function lowering accumulator. Instructions and their result-type GIDs are built into local
 /// buffers and only committed to the worker on full success, so a partial (aborted) lowering leaves
 /// no trace.
@@ -2914,6 +2897,36 @@ impl<'r> Lowerer<'r> {
             crate::syntax::Pattern::Identifier(n) => {
                 locals.push(n.clone(), subj_lty.cloned(), subj_ast.cloned());
             }
+            crate::syntax::Pattern::Tuple(parts) => {
+                for (i, part) in parts.iter().enumerate() {
+                    let ast = subj_ast
+                        .and_then(Type::tuple_elements)
+                        .and_then(|ts| ts.get(i))
+                        .cloned()
+                        .map(|ty| match subj_ast {
+                            Some(Type::Borrow {
+                                mem_space,
+                                is_mut,
+                                region_id,
+                                ..
+                            }) if binds_references => Type::Borrow {
+                                inner: Box::new(ty),
+                                mem_space: mem_space.clone(),
+                                is_mut: *is_mut,
+                                region_id: *region_id,
+                            },
+                            _ => ty,
+                        });
+                    let lty = ast.as_ref().and_then(|ty| self.lower_ty_synth(ty));
+                    self.infer_bind_pattern(
+                        part,
+                        binds_references,
+                        ast.as_ref(),
+                        lty.as_ref(),
+                        locals,
+                    );
+                }
+            }
             crate::syntax::Pattern::EnumVariant {
                 enum_name,
                 type_args,
@@ -2938,10 +2951,6 @@ impl<'r> Lowerer<'r> {
                     )
                 })();
                 for (idx, pat) in pats.iter().enumerate() {
-                    let crate::syntax::Pattern::Identifier(n) = pat else {
-                        push_unknown_pattern_bindings(pat, locals);
-                        continue;
-                    };
                     let raw_ast = payload_types.as_ref().and_then(|ps| ps.get(idx)).cloned();
                     let (payload_lty, payload_ast) = if binds_references {
                         let (mem_space, is_mut, region_id) = match subj_ast {
@@ -2966,7 +2975,13 @@ impl<'r> Lowerer<'r> {
                         let lty = raw_ast.as_ref().and_then(|ty| self.lower_ty_synth(ty));
                         (lty, raw_ast)
                     };
-                    locals.push(n.clone(), payload_lty, payload_ast);
+                    self.infer_bind_pattern(
+                        pat,
+                        binds_references,
+                        payload_ast.as_ref(),
+                        payload_lty.as_ref(),
+                        locals,
+                    );
                 }
             }
         }
@@ -3225,7 +3240,7 @@ impl<'r> Lowerer<'r> {
     }
 
     /// Bind the names of a match arm's pattern in `locals`. A name with no type
-    /// still hides an outer variable, as `push_unknown_pattern_bindings` does.
+    /// still hides an outer variable.
     fn infer_bind_pattern_ast(
         &self,
         pattern: &crate::syntax::Pattern,
@@ -3239,6 +3254,29 @@ impl<'r> Lowerer<'r> {
             | crate::syntax::Pattern::EnumVariant { payload: None, .. } => {}
             crate::syntax::Pattern::Identifier(n) => {
                 locals.push(n.clone(), None, subj_ast.cloned());
+            }
+            crate::syntax::Pattern::Tuple(parts) => {
+                for (i, part) in parts.iter().enumerate() {
+                    let ast = subj_ast
+                        .and_then(Type::tuple_elements)
+                        .and_then(|ts| ts.get(i))
+                        .cloned()
+                        .map(|ty| match subj_ast {
+                            Some(Type::Borrow {
+                                mem_space,
+                                is_mut,
+                                region_id,
+                                ..
+                            }) if binds_references => Type::Borrow {
+                                inner: Box::new(ty),
+                                mem_space: mem_space.clone(),
+                                is_mut: *is_mut,
+                                region_id: *region_id,
+                            },
+                            _ => ty,
+                        });
+                    self.infer_bind_pattern_ast(part, binds_references, ast.as_ref(), locals);
+                }
             }
             crate::syntax::Pattern::EnumVariant {
                 enum_name,
@@ -3264,10 +3302,6 @@ impl<'r> Lowerer<'r> {
                     )
                 })();
                 for (idx, pat) in pats.iter().enumerate() {
-                    let crate::syntax::Pattern::Identifier(n) = pat else {
-                        push_unknown_pattern_bindings(pat, locals);
-                        continue;
-                    };
                     let raw_ast = payload_types.as_ref().and_then(|ps| ps.get(idx)).cloned();
                     let payload_ast = if binds_references {
                         let (mem_space, is_mut, region_id) = match subj_ast {
@@ -3288,7 +3322,12 @@ impl<'r> Lowerer<'r> {
                     } else {
                         raw_ast
                     };
-                    locals.push(n.clone(), None, payload_ast);
+                    self.infer_bind_pattern_ast(
+                        pat,
+                        binds_references,
+                        payload_ast.as_ref(),
+                        locals,
+                    );
                 }
             }
         }
@@ -3764,6 +3803,11 @@ impl<'r> Lowerer<'r> {
                     );
                     self.lower_guarded_arm(cond.reg, arm, merge, result)?;
                 }
+                crate::syntax::Pattern::Tuple(_) => {
+                    return Err(Decline::Unsupported {
+                        what: "a tuple pattern on a scalar",
+                    });
+                }
                 crate::syntax::Pattern::Wildcard => {
                     self.lower_match_arm(&arm.body, result)?;
                     if !self.block_terminated() {
@@ -3802,6 +3846,99 @@ impl<'r> Lowerer<'r> {
     /// tags the pointer param's pointee with the synthetic enum GID); and `match <value>` (a by-value
     /// enum — a call result or a by-value `self` — spilled to a fresh slot so its fields are addressable).
     /// The `*self`/by-value forms are what let `Option::is_none`/`is_some`/`unwrap` lower on flat. (#242)
+    fn bind_payload_pattern(
+        &mut self,
+        pattern: &crate::syntax::Pattern,
+        value: Val,
+        ty: Type,
+        reference: Option<bool>,
+    ) -> Lowered<()> {
+        match pattern {
+            crate::syntax::Pattern::Wildcard => {}
+            crate::syntax::Pattern::Identifier(name) => {
+                let tensor = matches!(value.ty, LoweredTy::Tensor { .. });
+                self.note_shadow(name);
+                self.ast_types.insert(
+                    name.clone(),
+                    match reference {
+                        Some(is_mut) => Type::Borrow {
+                            inner: Box::new(ty),
+                            mem_space: None,
+                            is_mut,
+                            region_id: 0,
+                        },
+                        None => ty,
+                    },
+                );
+                self.bind_local(name.clone(), value, false, false);
+                if tensor {
+                    let reg = match self.scope.get(name) {
+                        Some(Binding::Reg(v)) => Some(v.reg),
+                        Some(Binding::Slot { reg, .. }) => Some(*reg),
+                        _ => None,
+                    };
+                    if let Some(reg) = reg {
+                        self.payload_tensors.insert(reg.0);
+                    }
+                }
+            }
+            crate::syntax::Pattern::Tuple(parts) => {
+                let types = ty.tuple_elements().ok_or(Decline::TypeNotModelled {
+                    what: "a tuple payload with no element types",
+                })?;
+                let LoweredTy::Aggregate(gid) =
+                    self.lower_ty_synth(&ty).ok_or(Decline::TypeNotModelled {
+                        what: "a tuple payload with no layout",
+                    })?
+                else {
+                    return Err(Decline::TypeNotModelled {
+                        what: "a tuple payload that is not an aggregate",
+                    });
+                };
+                let base = if reference.is_some() {
+                    value.reg
+                } else {
+                    let slot = self.emit_alloca(LoweredTy::Aggregate(gid));
+                    self.emit_effect(Opcode::Store, slot.reg, value.reg, 0);
+                    slot.reg
+                };
+                for (i, part) in parts.iter().enumerate() {
+                    if matches!(part, crate::syntax::Pattern::Wildcard) {
+                        continue;
+                    }
+                    let field_ty = types
+                        .get(i)
+                        .ok_or(Decline::TypeNotModelled {
+                            what: "a tuple pattern with wrong arity",
+                        })?
+                        .clone();
+                    let member = format!("_{i}");
+                    let field = if reference.is_some() {
+                        let (access, _) = self.field_of(&gid, &member)?;
+                        let lty =
+                            self.lower_ty_synth(&field_ty)
+                                .ok_or(Decline::TypeNotModelled {
+                                    what: "a tuple field with no lowered type",
+                                })?;
+                        Val {
+                            reg: self.emit_field_addr(base, lty.gid(), access),
+                            ty: LoweredTy::Ptr,
+                        }
+                    } else {
+                        self.load_field(base, &gid, &member)?
+                    };
+                    self.bind_payload_pattern(part, field, field_ty, reference)?;
+                }
+            }
+            _ => {
+                return Err(Decline::Unsupported {
+                    what: "a refutable payload pattern",
+                })
+            }
+        }
+        Ok(())
+    }
+
     fn lower_data_match_slot(&mut self, subj: &Expr, gid: TypeId) -> Lowered<Register> {
         // `match *self`: the dereferenced pointer *is* the aggregate slot.
         if let Expr::Dereference(d) = subj {
@@ -3913,13 +4050,10 @@ impl<'r> Lowerer<'r> {
                         .ok_or(Decline::TypeNotModelled {
                             what: "a variant not in the enum",
                         })? as u64;
-                    let takes_variant = payload_pats.iter().flatten().all(|p| {
-                        matches!(
-                            p,
-                            crate::syntax::Pattern::Identifier(_)
-                                | crate::syntax::Pattern::Wildcard
-                        )
-                    });
+                    let takes_variant = payload_pats
+                        .iter()
+                        .flatten()
+                        .all(crate::syntax::Pattern::is_binding_pattern);
                     let last_variant = takes_variant
                         && untaken[ordinal as usize]
                         && untaken.iter().filter(|&&u| u).count() == 1;
@@ -3956,7 +4090,7 @@ impl<'r> Lowerer<'r> {
                                 .expect("the pattern has more names than the variant has payloads")
                                 .substitute(&generic_args);
                             if crate::syntax::is_void_ty(&payload_type) {
-                                if let crate::syntax::Pattern::Identifier(pname) = pat {
+                                if !matches!(pat, crate::syntax::Pattern::Wildcard) {
                                     let placeholder = self.emit_value(
                                         Opcode::Const,
                                         Register(0),
@@ -3964,15 +4098,18 @@ impl<'r> Lowerer<'r> {
                                         ElementType::I32,
                                         0,
                                     );
-                                    self.note_shadow(pname);
-                                    self.ast_types.insert(pname.clone(), payload_type);
-                                    self.bind_local(pname.clone(), placeholder, false, false);
+                                    self.bind_payload_pattern(
+                                        pat,
+                                        placeholder,
+                                        payload_type,
+                                        None,
+                                    )?;
                                 }
                                 continue;
                             }
                             let payload_field = field;
                             field += 1;
-                            if let crate::syntax::Pattern::Identifier(pname) = pat {
+                            if !matches!(pat, crate::syntax::Pattern::Wildcard) {
                                 let payloads = self.agg_layouts[layout_index]
                                     .variant_payloads
                                     .get(ordinal as usize)
@@ -3998,25 +4135,15 @@ impl<'r> Lowerer<'r> {
                                         };
                                     let access = self.enum_payload_field(gid, payload_field)?;
                                     let reg = self.emit_field_addr(slot, addr_gid, access);
-                                    self.note_shadow(pname);
-                                    self.ast_types.insert(
-                                        pname.clone(),
-                                        Type::Borrow {
-                                            inner: Box::new(payload_type),
-                                            mem_space: None,
-                                            is_mut: subject_is_mut,
-                                            region_id: 0,
-                                        },
-                                    );
-                                    self.bind_local(
-                                        pname.clone(),
+                                    self.bind_payload_pattern(
+                                        pat,
                                         Val {
                                             reg,
                                             ty: LoweredTy::Ptr,
                                         },
-                                        false,
-                                        false,
-                                    );
+                                        payload_type,
+                                        Some(subject_is_mut),
+                                    )?;
                                     continue;
                                 }
                                 let pval = self.emit_typed(
@@ -4032,21 +4159,7 @@ impl<'r> Lowerer<'r> {
                                     }
                                     .encode(),
                                 );
-                                let tensor = matches!(pval.ty, LoweredTy::Tensor { .. });
-                                self.note_shadow(pname);
-                                self.ast_types.insert(pname.clone(), payload_type);
-                                self.bind_local(pname.clone(), pval, false, false);
-                                if tensor {
-                                    match self.scope.get(pname) {
-                                        Some(Binding::Reg(v)) => {
-                                            self.payload_tensors.insert(v.reg.0);
-                                        }
-                                        Some(Binding::Slot { reg, .. }) => {
-                                            self.payload_tensors.insert(reg.0);
-                                        }
-                                        _ => {}
-                                    }
-                                }
+                                self.bind_payload_pattern(pat, pval, payload_type, None)?;
                             }
                         }
                     }

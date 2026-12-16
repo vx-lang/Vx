@@ -975,7 +975,7 @@ pub fn arms_cover_every_value(arms: &[MatchArm]) -> bool {
         Pattern::Literal(lit) => {
             matches!(&**lit, Expr::Identifier(id) if matches!(id.name.as_ref(), "true" | "false"))
         }
-        Pattern::Wildcard | Pattern::Identifier(_) => false,
+        Pattern::Wildcard | Pattern::Identifier(_) | Pattern::Tuple(_) => false,
     };
     !arms.is_empty()
         && (arms.iter().any(takes_every_value) || arms.iter().all(checked_by_the_type_checker))
