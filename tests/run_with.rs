@@ -96,10 +96,11 @@ fn a_failing_wrapper_fails_the_run() -> Result<(), String> {
     }
 }
 
-/// A program for a machine other than the one running vxc is refused before the wrapper runs.
-/// `--run` links for the machine running vxc, so a wrapper cannot make a foreign executable run.
+/// A foreign target is cross-linked now, so a run without `VX_RUN_WITH` names the missing
+/// emulator instead of refusing the target. The cross-link settings must be present, because a
+/// cross link cannot start without them; the run stops before it compiles anything.
 #[test]
-fn a_cross_target_refuses_even_with_a_wrapper() -> Result<(), String> {
+fn a_cross_target_without_a_wrapper_names_the_missing_emulator() -> Result<(), String> {
     let vxc = Path::new(env!("CARGO_BIN_EXE_vxc"));
     let dir = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
     let host = dir.path().join("host_riscv64.vx");
@@ -114,6 +115,14 @@ fn a_cross_target_refuses_even_with_a_wrapper() -> Result<(), String> {
         "fn main() -> i32 {\n  print(42);\n  return 0;\n}\n",
     )
     .map_err(|e| format!("write the program: {e}"))?;
+    let sysroot = dir.path().join("sysroot");
+    let gcc_toolchain = dir.path().join("gcc");
+    let runtime_dir = dir.path().join("runtime");
+    for path in [&sysroot, &gcc_toolchain, &runtime_dir] {
+        std::fs::create_dir(path).map_err(|e| format!("create {}: {e}", path.display()))?;
+    }
+    std::fs::write(runtime_dir.join("libvx_std_core.so"), "")
+        .map_err(|e| format!("write the runtime: {e}"))?;
     let err = run(
         Command::new(vxc)
             .current_dir(env!("CARGO_MANIFEST_DIR"))
@@ -122,7 +131,10 @@ fn a_cross_target_refuses_even_with_a_wrapper() -> Result<(), String> {
             .arg(&host)
             .arg("--action")
             .arg("run-jit")
-            .env("VX_RUN_WITH", "env"),
+            .env_remove("VX_RUN_WITH")
+            .env("VX_SYSROOT", &sysroot)
+            .env("VX_GCC_TOOLCHAIN", &gcc_toolchain)
+            .env("VX_RUNTIME_LIB_DIR", &runtime_dir),
         "vxc --run",
     )
     .map(|out| format!("the cross-target run succeeded:\n{out}"));
@@ -130,8 +142,10 @@ fn a_cross_target_refuses_even_with_a_wrapper() -> Result<(), String> {
         Err(text) => text,
         Ok(failure) => return Err(failure),
     };
-    if !err.contains("--run links an executable for the machine vxc runs on") {
-        return Err(format!("the refusal does not say what is missing:\n{err}"));
+    if !err.contains("VX_RUN_WITH is not set") {
+        return Err(format!(
+            "the error does not name the emulator variable:\n{err}"
+        ));
     }
     Ok(())
 }
