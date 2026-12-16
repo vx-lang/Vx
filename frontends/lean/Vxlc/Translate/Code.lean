@@ -264,7 +264,7 @@ private partial def usedVars (c : Code .pure) : FnM (Std.HashSet FVarId) := do
   | .unreach _ => pure ()
   return used
 
-/-- Assign `values` to `vars` as if all at once: every value is computed before any variable
+/-- Assign `values` to `vars` as if all at once: vxlc computes every value before any variable
 changes. When a value reads a variable that an earlier assignment changes, each value that reads
 one of `vars` first goes to a new variable. -/
 private def parallelAssign (vars : Array (VxIdent × Ty)) (values : Array VxExpr) :
@@ -272,6 +272,10 @@ private def parallelAssign (vars : Array (VxIdent × Ty)) (values : Array VxExpr
   if vars.size != values.size then
     throwError s!"vxlc: a tail call of {(← get).fn} has {values.size} values for {vars.size} \
       parameters. This is a bug in vxlc."
+  -- The check below finds a read of a variable only when the value is that variable.
+  unless values.all (fun | .var _ | .lit _ => true | _ => false) do
+    throwError s!"vxlc: a tail call of {(← get).fn} has a value that is not a variable or a \
+      literal. This is a bug in vxlc."
   let pairs := vars.zip values
   let changed := pairs.filter fun ((v, _), e) => e != Vxlc.IR.Expr.var v
   let readsEarlier (j : Nat) : Bool :=
@@ -568,9 +572,13 @@ private def lowerGroup (group : Array Name) : TransM Unit := do
       | throwError s!"vxlc: {n} has no Lean code. This is a bug in vxlc."
     -- Each function returns what the others return, so all have the same type.
     let r ← lowerType n (resultTypeOf decl.type decl.params.size)
+    if r.isNone then
+      fail n "it calls other functions in tail position, and returns no value. vxlc cannot \
+        translate that yet."
     if members.isEmpty then ret := r
     else if r != ret then
-      fail n s!"it calls {group[0]!} in tail position, but the two return different types."
+      throwError s!"vxlc: {n} and {group[0]!} call each other in tail position, but they \
+        return different types. This is a bug in vxlc."
     members := members.push (decl, body, ← globalName n)
   let first ← globalName group[0]!
   let enumName ← ident s!"state_{first.name}"
@@ -587,7 +595,7 @@ private def lowerGroup (group : Array Name) : TransM Unit := do
       let params ← freshParams decl
       let call := Vxlc.IR.Expr.call loopName
         [.variant enumName [] variant (params.toList.map (.var ·.name))]
-      let body := if ret.isSome then [Stmt.ret (some call)] else [.expr call]
+      let body := [Stmt.ret (some call)]
       addItem (1, variant.name)
         (.fn { name := variant, params := params.toList, ret := retTy, body })
   discard <| act.run { fn := group[0]!, isMain := false, ret }
@@ -621,20 +629,22 @@ def lowerFn (decl : Decl .pure) : TransM Unit := do
       let init := Vxlc.IR.Expr.variant enumName [] name (params.toList.map (.var ·.name))
       let stmts ← lowerStates enumName #[(decl, body, name)] init
       return { name, params := params.toList, ret := retTy, body := stmts }
+    let changed := changedParams decl.name decl.params body
     let mut params := #[]
     let mut scope := #[]
     let mut vars := #[]
     let mut start := #[]
-    for p in decl.params do
+    for (p, isChanged) in decl.params.zip changed do
       if isMain then
         setVar p.fvarId (.val .erased)
       else if let some (v, ty) ← bindParam p.fvarId p.type then
         scope := scope.push p.fvarId
-        if info.loops then
+        -- A parameter that keeps its value still goes to `parallelAssign`, which skips it.
+        if info.loops then vars := vars.push (v, ty)
+        if info.loops && isChanged then
           -- The loop changes the parameter, so it lives in a `let mut` variable.
           let param ← freshLocal
           params := params.push { name := param, ty : VxParam }
-          vars := vars.push (v, ty)
           start := start.push (Stmt.letDecl true v ty (.var param))
         else
           params := params.push { name := v, ty : VxParam }

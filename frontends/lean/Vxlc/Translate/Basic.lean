@@ -52,9 +52,11 @@ structure State where
   /-- The Lean functions that are translated, or wait in `queue`. -/
   seen : NameSet := {}
   queue : Array Name := #[]
-  /-- The Lean functions that are translated. vxlc translates a tail-call group at once, so a
+  /-- The Lean functions that vxlc translated. vxlc translates a tail-call group at once, so a
   function in `queue` can already be here. -/
   lowered : NameSet := {}
+  /-- The functions that each function calls in tail position (`Loops.lean`). -/
+  tailCallees : NameMap (Array Name) := {}
   /-- True when the code calls a function of `lean_core::prim`. -/
   usesPrim : Bool := false
 

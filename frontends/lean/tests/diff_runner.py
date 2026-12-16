@@ -70,7 +70,7 @@ def directives(test):
 
 
 def opt_levels(found):
-    """The levels that the Vx program is built at."""
+    """The levels that the runner builds the Vx program at."""
     return found.get("opt", "2").split(",")
 
 

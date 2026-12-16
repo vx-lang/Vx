@@ -33,15 +33,24 @@ def tailCall? (d : LetDecl .pure) (k : Code .pure) : Option (Name × Array (Arg 
   | .const n _ args, .return x => if x == d.fvarId then some (n, args) else none
   | _, _ => none
 
-/-- The tail calls in `c`, each with its number of arguments. -/
-partial def tailCalls (c : Code .pure) : Array (Name × Nat) :=
+/-- The tail calls in `c`, each with its arguments. -/
+partial def tailCalls (c : Code .pure) : Array (Name × Array (Arg .pure)) :=
   match c with
   | .let d k => match tailCall? d k with
-    | some (n, args) => #[(n, args.size)]
+    | some call => #[call]
     | none => tailCalls k
   | .fun d k _ | .jp d k => tailCalls d.value ++ tailCalls k
   | .cases cs => cs.alts.foldl (fun acc alt => acc ++ tailCalls alt.getCode) #[]
   | .jmp .. | .return _ | .unreach _ => #[]
+
+/-- For each parameter of `fn`, true when a tail call of `fn` to itself gives it a new value.
+Each other parameter keeps its value in the loop, so it needs no `let mut` variable. -/
+def changedParams (fn : Name) (params : Array (Param .pure)) (body : Code .pure) : Array Bool :=
+  let calls := (tailCalls body).filter (·.1 == fn)
+  params.mapIdx fun i p => calls.any fun (_, args) =>
+    match args[i]? with
+    | some (.fvar x) => x != p.fvarId
+    | _ => true
 
 /-- The loops of one function. -/
 structure LoopInfo where
@@ -76,16 +85,19 @@ def loopInfo (group : Array Name) (c : Code .pure) : LoopInfo :=
   { states, loops }
 
 /-- The functions with compiled code that `fn` calls in tail position with all their arguments.
-`main` is never one: it runs once. -/
+`main` is never one: it runs once. vxlc keeps the answer, because each function that it
+translates looks at the tail calls of the functions it reaches. -/
 private def tailCallees (fn : Name) : TransM (Array Name) := do
-  let some decl ← getMonoDecl? fn | return #[]
-  let .code body := decl.value | return #[]
+  if let some known := (← get).tailCallees.find? fn then return known
   let mut out := #[]
-  for (n, numArgs) in tailCalls body do
-    if n == `main || out.contains n then continue
-    let some callee ← getMonoDecl? n | continue
-    if let .code _ := callee.value then
-      if callee.params.size == numArgs then out := out.push n
+  if let some decl ← getMonoDecl? fn then
+    if let .code body := decl.value then
+      for (n, args) in tailCalls body do
+        if n == `main || out.contains n then continue
+        let some callee ← getMonoDecl? n | continue
+        if let .code _ := callee.value then
+          if callee.params.size == args.size then out := out.push n
+  modify fun s => { s with tailCallees := s.tailCallees.insert fn out }
   return out
 
 /-- The functions that `fn` reaches through tail calls, with `fn` itself. -/
