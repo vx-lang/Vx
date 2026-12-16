@@ -430,15 +430,15 @@ pub enum DiagnosticCode {
     /// in one module or in two. A type has one impl of a trait, so a call could not choose
     /// between them. Remove one.
     E3049,
-    /// A pattern inside a variant's payload that is not a name or `_`, such as the `3` in
+    /// A pattern inside a variant's payload that needs an inner test, such as the `3` in
     /// `Val(3)` or the `Inner::A(v)` in `Wrap(Inner::A(v))`. The compiler does not test such a
     /// pattern when it chooses an arm, so the arm would be taken for any payload. Bind the
     /// payload to a name and test it in the arm, with an `if` or another `match`.
     E3050,
     /// A `match` pattern of another type than the value matched: a variant of another enum, such
     /// as `Other::Red` in a `match` on a `Color`, a variant of an enum in a `match` on a number,
-    /// `true` in a `match` on an `i32`, or `1` in a `match` on a `bool`. Write a pattern of the
-    /// matched value's type.
+    /// `true` in a `match` on an `i32`, or `1` in a `match` on a `bool`. Also a tuple pattern
+    /// with the wrong type or number of elements. Write a pattern of the matched value's type.
     E3051,
     /// Arithmetic on fp8 or fp4 values (`f8e4m3`, `f8e5m2` or `f4e2m1`) with no written result
     /// type, as in `print(a * b)`. The compiler computes in f32 and rounds once to the written

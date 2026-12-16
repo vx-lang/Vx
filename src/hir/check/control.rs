@@ -44,7 +44,8 @@ pub(crate) fn pattern_names(pattern: &Pattern, out: &mut Vec<crate::symbol::Symb
         Pattern::EnumVariant {
             payload: Some(parts),
             ..
-        } => {
+        }
+        | Pattern::Tuple(parts) => {
             for part in parts {
                 pattern_names(part, out);
             }
@@ -1327,6 +1328,12 @@ impl<'a> TypeChecker<'a> {
     fn pattern_moves(&mut self, pattern: &Pattern, ty: &Type) -> bool {
         match pattern {
             Pattern::Identifier(_) => ty.is_linear() && !self.is_copy(ty),
+            Pattern::Tuple(parts) => ty.tuple_elements().is_some_and(|types| {
+                parts.iter().zip(types).any(|(p, t)| {
+                    let part_ty = self.pattern_part_type(ty, t.clone());
+                    self.pattern_moves(p, &part_ty)
+                })
+            }),
             Pattern::EnumVariant {
                 enum_name,
                 variant_name: variant,
@@ -1398,8 +1405,8 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// E3050: a pattern inside a variant's payload other than a name or `_`. Neither code
-    /// generator tests it, so `Val(3)` was taken for every `Val`.
+    /// E3050: a payload pattern that requires an inner test. Tuple bindings need only the
+    /// outer variant test, but `Val(3)` must not be taken for every `Val`.
     fn refuse_payload_subpattern(&mut self, pattern: &Pattern, span: &Span) {
         let Pattern::EnumVariant {
             variant_name: variant,
@@ -1409,14 +1416,12 @@ impl<'a> TypeChecker<'a> {
         else {
             return;
         };
-        let refutable = parts
-            .iter()
-            .any(|p| !matches!(p, Pattern::Identifier(_) | Pattern::Wildcard));
+        let refutable = parts.iter().any(|p| !p.is_binding_pattern());
         if refutable && !self.speculating {
             self.errors.error_with_code(
                 crate::diagnostic::DiagnosticCode::E3050,
                 format!(
-                    "a payload of `{variant}` can be matched only by a name or `_`; a value or \
+                    "a payload of `{variant}` can be matched only by a name or `_`, or a tuple of these; a value or \
                      variant inside it is not tested, so the arm would be taken for any payload. \
                      Bind the payload to a name and test it in the arm"
                 ),
@@ -1695,6 +1700,17 @@ impl<'a> TypeChecker<'a> {
                 self.shadow_borrows(name);
                 self.insert(name.to_string(), expr_ty.clone());
             }
+            Pattern::Tuple(parts) => {
+                let types = expr_ty.tuple_elements();
+                for (i, part) in parts.iter().enumerate() {
+                    let ty = types
+                        .and_then(|types| types.get(i))
+                        .cloned()
+                        .unwrap_or(Type::Unknown);
+                    let ty = self.pattern_part_type(expr_ty, ty);
+                    self.bind_pattern_variables(part, &ty);
+                }
+            }
             Pattern::EnumVariant {
                 enum_name,
                 variant_name,
@@ -1702,36 +1718,96 @@ impl<'a> TypeChecker<'a> {
                 ..
             } => {
                 if self.env.enums.contains_key(enum_name.as_ref()) {
-                    // A pattern inside a payload is refused (E3050), but its names are still
-                    // bound, so that error is the only one.
+                    // Even a refused payload pattern has its names bound, so E3050 does not
+                    // cause further errors about undefined names.
                     let Some(types) = self.payload_types(enum_name, variant_name, expr_ty) else {
                         return;
                     };
                     for (i, p) in payloads.iter().enumerate() {
-                        let mut p_ty = types.get(i).cloned().unwrap_or(Type::Unknown);
-                        // Through a reference, a name binds a reference to its part of the value.
-                        if let Type::Borrow {
-                            mem_space,
-                            is_mut,
-                            region_id,
-                            ..
-                        } = expr_ty
-                        {
-                            p_ty = Type::Borrow {
-                                inner: Box::new(p_ty),
-                                mem_space: mem_space.clone(),
-                                is_mut: *is_mut,
-                                region_id: (*region_id).max(self.scopes.len()),
-                            };
-                        }
+                        let p_ty = self.pattern_part_type(
+                            expr_ty,
+                            types.get(i).cloned().unwrap_or(Type::Unknown),
+                        );
                         self.bind_pattern_variables(p, &p_ty);
                     }
                 } else {
                     for p in payloads {
-                        if let Pattern::Identifier(name) = p {
-                            self.insert(name.to_string(), Type::Unknown);
-                        }
+                        self.bind_pattern_variables(p, &Type::Unknown);
                     }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Through a reference, a pattern binds references to the parts, with the same access.
+    fn pattern_part_type(&self, parent: &Type, part: Type) -> Type {
+        match parent {
+            Type::Borrow {
+                mem_space,
+                is_mut,
+                region_id,
+                ..
+            } => Type::Borrow {
+                inner: Box::new(part),
+                mem_space: mem_space.clone(),
+                is_mut: *is_mut,
+                region_id: (*region_id).max(self.scopes.len()),
+            },
+            _ => part,
+        }
+    }
+
+    /// Validate tuples at every payload position before binding their names. Refutable inner
+    /// patterns are still refused separately by E3050.
+    fn check_tuple_patterns(&mut self, pattern: &Pattern, ty: &Type, span: &Span) {
+        match pattern {
+            Pattern::Tuple(parts) => {
+                let types = ty.tuple_elements();
+                if !self.speculating && *ty.behind_refs() != Type::Unknown {
+                    let message = match types {
+                        None => Some(format!(
+                            "a tuple pattern cannot match a value of type `{ty}`"
+                        )),
+                        Some(types) if types.len() != parts.len() => Some(format!(
+                            "this tuple pattern has {} elements, but the value has {}",
+                            parts.len(),
+                            types.len()
+                        )),
+                        _ => None,
+                    };
+                    if let Some(message) = message {
+                        self.errors.error_with_code(
+                            crate::diagnostic::DiagnosticCode::E3051,
+                            message,
+                            Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
+                        );
+                    }
+                }
+                for (i, part) in parts.iter().enumerate() {
+                    let part_ty = types
+                        .and_then(|types| types.get(i))
+                        .cloned()
+                        .unwrap_or(Type::Unknown);
+                    let part_ty = self.pattern_part_type(ty, part_ty);
+                    self.check_tuple_patterns(part, &part_ty, span);
+                }
+            }
+            Pattern::EnumVariant {
+                enum_name,
+                variant_name,
+                payload: Some(parts),
+                ..
+            } => {
+                let types = self.payload_types(enum_name, variant_name, ty);
+                for (i, part) in parts.iter().enumerate() {
+                    let part_ty = types
+                        .as_ref()
+                        .and_then(|types| types.get(i))
+                        .cloned()
+                        .unwrap_or(Type::Unknown);
+                    let part_ty = self.pattern_part_type(ty, part_ty);
+                    self.check_tuple_patterns(part, &part_ty, span);
                 }
             }
             _ => {}
@@ -1777,6 +1853,13 @@ impl<'a> TypeChecker<'a> {
                 self.insert(name.clone(), expr_ty.clone());
                 *pattern = Pattern::Identifier(name.into());
             }
+            Pattern::Tuple(parts) => {
+                if let Some(types) = expr_ty.tuple_elements() {
+                    for (part, ty) in parts.iter_mut().zip(types) {
+                        self.name_the_parts_to_drop(part, ty);
+                    }
+                }
+            }
             Pattern::EnumVariant {
                 enum_name,
                 variant_name: variant,
@@ -1789,9 +1872,7 @@ impl<'a> TypeChecker<'a> {
                 let written = payloads.is_some();
                 let parts = payloads.get_or_insert_with(|| vec![Pattern::Wildcard; types.len()]);
                 for (part, ty) in parts.iter_mut().zip(&types) {
-                    if matches!(part, Pattern::Wildcard) {
-                        self.name_the_parts_to_drop(part, ty);
-                    }
+                    self.name_the_parts_to_drop(part, ty);
                 }
                 if !written && parts.iter().all(|p| matches!(p, Pattern::Wildcard)) {
                     *payloads = None;
@@ -1869,7 +1950,9 @@ impl<'a> TypeChecker<'a> {
                         span,
                     ))]
                 }
-                Pattern::EnumVariant { .. } => unreachable!("only string, `_` and name arms"),
+                Pattern::EnumVariant { .. } | Pattern::Tuple(_) => {
+                    unreachable!("only string, `_` and name arms")
+                }
             });
         }
         // The first arm is a string literal, so `rest` is one `if`.
@@ -2033,6 +2116,7 @@ impl<'a> TypeChecker<'a> {
                             ..
                         } => covered.push(variant.clone()),
                         Pattern::Literal(lit) => covered.extend(bool_literal(lit)),
+                        Pattern::Tuple(_) => {}
                     }
                     // `_ => {}` and an empty arm for an enum variant or a `bool` are there to make
                     // the match cover every case, so they stay quiet. Every arm the compiler
@@ -2051,6 +2135,7 @@ impl<'a> TypeChecker<'a> {
                     self.refuse_payload_subpattern(&arm.pattern, &arm.span);
                     self.check_variant_pattern(&arm.pattern, &expr_ty, &arm.span);
                     self.check_literal_pattern_kind(&arm.pattern, &expr_ty, &arm.span);
+                    self.check_tuple_patterns(&arm.pattern, &expr_ty, &arm.span);
                     self.pointer_branches
                         .push(Self::pointer_arm_name(&arm.pattern));
                     self.push_scope();
@@ -3356,6 +3441,140 @@ fn is_struct_like(ty: &Type) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn with_pattern_checker(test: impl FnOnce(&mut TypeChecker<'_>)) {
+        let env = GlobalAstEnv::build(&[]);
+        let mut worker = crate::session::LocalWorkerState::new(std::sync::Arc::new(
+            crate::session::GlobalSession::new(1),
+        ));
+        test(&mut TypeChecker::new(&env, &mut worker));
+    }
+
+    fn tuple_binding_pattern() -> Pattern {
+        Pattern::Tuple(vec![
+            Pattern::Tuple(vec![Pattern::Identifier("a".into()), Pattern::Wildcard]),
+            Pattern::Identifier("b".into()),
+        ])
+    }
+
+    #[test]
+    fn tuple_bindings_inherit_field_types_and_reference_access() {
+        let tuple = crate::parser::types::parse_type_text("((i64, bool), i32)").unwrap();
+        for is_mut in [None, Some(false), Some(true)] {
+            with_pattern_checker(|checker| {
+                let ty = match is_mut {
+                    None => tuple.clone(),
+                    Some(is_mut) => Type::Borrow {
+                        inner: Box::new(tuple.clone()),
+                        mem_space: None,
+                        is_mut,
+                        region_id: 5,
+                    },
+                };
+                let pattern = tuple_binding_pattern();
+                checker.check_tuple_patterns(&pattern, &ty, &Span::default());
+                checker.bind_pattern_variables(&pattern, &ty);
+                assert_eq!(checker.errors.error_count(), 0);
+                for (name, field) in [("a", ElementType::I64), ("b", ElementType::I32)] {
+                    let expected = match is_mut {
+                        None => Type::Scalar(field),
+                        Some(is_mut) => Type::Borrow {
+                            inner: Box::new(Type::Scalar(field)),
+                            mem_space: None,
+                            is_mut,
+                            region_id: 5,
+                        },
+                    };
+                    assert_eq!(checker.lookup(name).map(|(ty, _)| ty), Some(&expected));
+                }
+                assert!(checker.lookup("_").is_none());
+            });
+        }
+    }
+
+    #[test]
+    fn tuple_bindings_reject_wrong_types_and_nested_arity() {
+        for text in ["i64", "(i64, i32)", "((i64, bool, i32), i32)"] {
+            with_pattern_checker(|checker| {
+                let ty = crate::parser::types::parse_type_text(text).unwrap();
+                let pattern = tuple_binding_pattern();
+                checker.check_tuple_patterns(&pattern, &ty, &Span::default());
+                assert_eq!(checker.errors.error_count(), 1, "{text}");
+                // An invalid pattern still binds its names to prevent undefined-name errors.
+                checker.bind_pattern_variables(&pattern, &ty);
+                assert!(checker.lookup("a").is_some());
+                assert!(checker.lookup("b").is_some());
+            });
+        }
+    }
+
+    #[test]
+    fn tuple_bindings_move_only_named_owned_fields() {
+        with_pattern_checker(|checker| {
+            let ty = crate::parser::types::parse_type_text("((Owned, bool), i32)").unwrap();
+            let pattern = tuple_binding_pattern();
+            assert!(checker.pattern_moves(&pattern, &ty));
+            let ignored = Pattern::Tuple(vec![Pattern::Wildcard, Pattern::Wildcard]);
+            assert!(!checker.pattern_moves(&ignored, &ty));
+            let borrowed = Type::Borrow {
+                inner: Box::new(ty),
+                mem_space: None,
+                is_mut: false,
+                region_id: 0,
+            };
+            assert!(!checker.pattern_moves(&pattern, &borrowed));
+        });
+    }
+
+    #[test]
+    fn tuple_bindings_name_ignored_owned_parts_for_drops() {
+        with_pattern_checker(|checker| {
+            let tuple =
+                |parts| Type::GenericInstance(Box::new(Type::Struct("Tuple2".into(), None)), parts);
+            let tensor = Type::Tensor(ElementType::I32, Vec::new(), None);
+            let ty = tuple(vec![
+                tuple(vec![Type::Scalar(ElementType::I64), tensor.clone()]),
+                Type::Scalar(ElementType::I32),
+            ]);
+            let mut pattern = tuple_binding_pattern();
+            checker.bind_pattern_variables(&pattern, &ty);
+            checker.name_the_parts_to_drop(&mut pattern, &ty);
+            let mut names = Vec::new();
+            pattern_names(&pattern, &mut names);
+            assert_eq!(names.len(), 3);
+            assert_eq!(names[0].as_ref(), "a");
+            assert!(names[1].starts_with("__vx_rest_"));
+            assert_eq!(names[2].as_ref(), "b");
+            assert_eq!(
+                checker.lookup(names[1].as_ref()).map(|(ty, _)| ty),
+                Some(&tensor)
+            );
+        });
+    }
+
+    #[test]
+    fn tuple_payloads_still_refuse_nested_tests() {
+        for inner in [
+            Pattern::Literal(Box::new(Expr::Number(NumberExpr::new(
+                "3".into(),
+                None,
+                Span::default(),
+            )))),
+            Pattern::variant_of(&Type::Enum("Inner".into(), None), "A".into(), None),
+        ] {
+            with_pattern_checker(|checker| {
+                let pattern = Pattern::variant_of(
+                    &Type::Enum("Outer".into(), None),
+                    "Wrap".into(),
+                    Some(vec![Pattern::Tuple(vec![Pattern::Wildcard, inner])]),
+                );
+                checker.refuse_payload_subpattern(&pattern, &Span::default());
+                assert!(checker
+                    .errors
+                    .has_error(crate::diagnostic::DiagnosticCode::E3050));
+            });
+        }
+    }
 
     fn fact_list<const N: usize>(facts: [Expr; N]) -> FactList {
         facts.into_iter().map(Fact::new).collect()

@@ -133,11 +133,14 @@ fn assigns(stmts: &[Statement], vars: &[String]) -> bool {
 /// Whether an arm with this pattern takes `Cancelled`: `_`, `Err(_)`, or a name that starts with
 /// `_`. An arm that binds the error to a used name can look at it, so it gets no warning.
 fn takes_cancelled(p: &Pattern) -> bool {
-    let ignored = |p: &Pattern| match p {
-        Pattern::Wildcard => true,
-        Pattern::Identifier(n) => n.starts_with('_'),
-        _ => false,
-    };
+    fn ignored(p: &Pattern) -> bool {
+        match p {
+            Pattern::Wildcard => true,
+            Pattern::Identifier(n) => n.starts_with('_'),
+            Pattern::Tuple(parts) => parts.iter().all(ignored),
+            _ => false,
+        }
+    }
     match p {
         Pattern::EnumVariant {
             variant_name: variant,

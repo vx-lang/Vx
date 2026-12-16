@@ -1041,6 +1041,24 @@ pub fn mangle_method(
 }
 
 impl Type {
+    /// The element types of a tuple, also when matched through a reference.
+    pub fn tuple_elements(&self) -> Option<&[Type]> {
+        let Type::GenericInstance(base, args) = self.behind_refs() else {
+            return None;
+        };
+        let Type::Struct(name, _) = base.as_ref() else {
+            return None;
+        };
+        match name.as_ref() {
+            "Tuple2" if args.len() == 2 => Some(args),
+            "Tuple3" if args.len() == 3 => Some(args),
+            "Tuple4" if args.len() == 4 => Some(args),
+            "Tuple5" if args.len() == 5 => Some(args),
+            "Tuple6" if args.len() == 6 => Some(args),
+            _ => None,
+        }
+    }
+
     /// The name of the struct or enum that this type names, and its type arguments: `Vec` and
     /// `[i32]` for `Vec<i32>`. `None` for any other type.
     pub fn nominal_with_args(&self) -> Option<(&Symbol, &[Type])> {

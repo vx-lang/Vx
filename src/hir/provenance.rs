@@ -900,7 +900,8 @@ impl<'a> ProvWalk<'a> {
             Pattern::EnumVariant {
                 payload: Some(parts),
                 ..
-            } => {
+            }
+            | Pattern::Tuple(parts) => {
                 for p in parts {
                     self.bind(p, v);
                 }

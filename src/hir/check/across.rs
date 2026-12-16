@@ -260,7 +260,8 @@ fn bound_names(stmts: &[Statement]) -> HashSet<String> {
             }
             crate::syntax::expr::Pattern::EnumVariant {
                 payload: Some(ps), ..
-            } => {
+            }
+            | crate::syntax::expr::Pattern::Tuple(ps) => {
                 ps.iter().for_each(|p| pattern(p, out));
             }
             _ => {}
