@@ -2345,13 +2345,16 @@ mod tests {
         std::io::Read::read_exact(&mut s, &mut byte).unwrap();
     }
 
-    /// Waits until `what` is true, for at most 5 seconds. Gives what it saw last.
+    /// Waits until `what` is true, for at most 5 seconds. Gives true if a call of `what` gave true.
     fn eventually(what: impl Fn() -> bool) -> bool {
         let end = Instant::now() + Duration::from_secs(5);
-        while !what() && Instant::now() < end {
+        while !what() {
+            if Instant::now() > end {
+                return false;
+            }
             std::thread::sleep(Duration::from_millis(1));
         }
-        what()
+        true
     }
 
     /// Whether a worker of `sched` polls now, and `entries` sockets are on its list.
@@ -2494,16 +2497,17 @@ mod tests {
         let group = tasks_begin(Some(sched));
         unsafe {
             vx_task_start(group, wait_for_a_byte, env_with(&first as *const Waiter));
-            assert!(eventually(|| polls(sched, 1)), "no worker polls");
+            // A failed assert while a task waits drops the socket of the task, and the task then
+            // aborts the process. So the asserts come after the end of the tasks.
+            let polling = eventually(|| polls(sched, 1));
             vx_task_start(group, wait_for_a_byte, env_with(&second as *const Waiter));
-            assert!(
-                eventually(|| polls(sched, 2)),
-                "the second socket is not on the list"
-            );
+            let on_the_list = eventually(|| polls(sched, 2));
             send_byte(&soon_peer);
             let woke = eventually(|| second.woke.load(Ordering::SeqCst) == 1);
             send_byte(&late_peer);
             vx_tasks_end(group);
+            assert!(polling, "no worker polls");
+            assert!(on_the_list, "the second socket is not on the list");
             assert!(woke, "the poll did not see the second socket");
         }
     }
