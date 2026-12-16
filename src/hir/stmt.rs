@@ -805,7 +805,7 @@ impl<'a> TypeChecker<'a> {
             }
             Statement::Drop(_) | Statement::Error(_) => {}
         }
-        self.check_frame_escape(stmt);
+        self.check_frame_escape(stmt, None);
         self.end_moved_tiles();
         self.errors.at = prev_statement_span;
     }
@@ -3676,7 +3676,7 @@ impl<'a> TypeChecker<'a> {
         }
         self.expected_type = prev_expected;
         self.prove_pointer_ensures(Some(expr), *span, "at this `return`");
-        self.check_frame_escape_of_a_return(expr);
+        self.check_frame_escape_of_a_return(expr, &ty);
         self.drops_exit("return", span, crate::hir::check::drops::ExitTo::Function);
 
         let mut expected_ty = return_type.clone();

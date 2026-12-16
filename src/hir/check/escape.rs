@@ -26,13 +26,12 @@ use crate::hir::borrow_cx::StoreHolder;
 use crate::hir::env::RefProvenance;
 
 /// What a statement does with its value, for `check_values_of_ended_blocks`.
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum UseOfTheValue {
-    /// A `let`, an assignment or a `return` keeps the value. Its own check reports a value
-    /// that points into a block that ended.
-    Kept,
-    /// The value of a block: the code around the block gets it.
-    Passed,
+    /// A `let`, an assignment or a `return` keeps the value, of this type. Its own check
+    /// reports a value that can hold a reference into a block that ended.
+    Kept(Type),
+    /// The value of a block, of this type when it is known: the code around the block gets it.
+    Passed(Option<Type>),
     /// The statement uses the value: a call, an `assert`, a loop, a branch or an `op=`.
     Read,
 }
@@ -40,18 +39,24 @@ enum UseOfTheValue {
 impl<'a> TypeChecker<'a> {
     /// Run after a statement has been checked, when its values have types and its closure
     /// literals have become their structs. `return` is handled in `check_return_stmt`.
-    pub(crate) fn check_frame_escape(&mut self, stmt: &Statement) {
+    /// `value_ty` is the type of the statement when it is the value of its block.
+    pub(crate) fn check_frame_escape(&mut self, stmt: &Statement, value_ty: Option<&Type>) {
         if self.speculating {
             return;
         }
         match stmt {
             Statement::LetDecl(decl) => {
                 self.check_escape_in_calls(&decl.expr);
-                self.check_values_of_ended_blocks(&decl.expr, UseOfTheValue::Kept);
+                let kept = match self.lookup(decl.name.as_ref()) {
+                    Some((ty, _)) => ty.clone(),
+                    None => self.check_expr_type_probe(&decl.expr),
+                };
+                self.check_values_of_ended_blocks(&decl.expr, UseOfTheValue::Kept(kept));
             }
             Statement::Assign(AssignStmt { lhs, rhs, .. }) => {
                 self.check_escape_in_calls(rhs);
-                self.check_values_of_ended_blocks(rhs, UseOfTheValue::Kept);
+                let kept = self.stored_type(lhs, rhs);
+                self.check_values_of_ended_blocks(rhs, UseOfTheValue::Kept(kept));
                 // The error points at the place written to.
                 let span = lhs.span();
                 let retargeted = self.retarget_on_assign(lhs, rhs);
@@ -73,7 +78,7 @@ impl<'a> TypeChecker<'a> {
                 let used = if *has_semi {
                     UseOfTheValue::Read
                 } else {
-                    UseOfTheValue::Passed
+                    UseOfTheValue::Passed(value_ty.cloned())
                 };
                 self.check_values_of_ended_blocks(expr, used);
             }
@@ -102,10 +107,10 @@ impl<'a> TypeChecker<'a> {
 
     /// The calls in the value of a `return`. They are checked before the `return` drops what
     /// it leaves, because a call can store a reference in a value that is dropped there.
-    pub(crate) fn check_frame_escape_of_a_return(&mut self, value: &Expr) {
+    pub(crate) fn check_frame_escape_of_a_return(&mut self, value: &Expr, ty: &Type) {
         if !self.speculating {
             self.check_escape_in_calls(value);
-            self.check_values_of_ended_blocks(value, UseOfTheValue::Kept);
+            self.check_values_of_ended_blocks(value, UseOfTheValue::Kept(ty.clone()));
         }
     }
 
@@ -118,10 +123,10 @@ impl<'a> TypeChecker<'a> {
 
     /// The calls in the value of a block, `keep(..)` in `unsafe { keep(..) }`. The value is not
     /// a statement of the block, so `check_frame_escape` does not see it.
-    pub(crate) fn check_frame_escape_of_a_block_value(&mut self, value: &Expr) {
+    pub(crate) fn check_frame_escape_of_a_block_value(&mut self, value: &Expr, ty: &Type) {
         if !self.speculating {
             self.check_escape_in_calls(value);
-            self.check_values_of_ended_blocks(value, UseOfTheValue::Passed);
+            self.check_values_of_ended_blocks(value, UseOfTheValue::Passed(Some(ty.clone())));
         }
     }
 
@@ -131,15 +136,20 @@ impl<'a> TypeChecker<'a> {
         let Some((at, kind)) = self.value_of_an_ended_block_in(value) else {
             return;
         };
-        let reported_by_the_statement = used == UseOfTheValue::Kept
-            && self.type_can_hold_reference(&self.check_expr_type_probe(value))
-            && matches!(
-                self.ref_provenance_of(value),
-                Some(RefProvenance::Local(d)) if d > self.current_scope_depth()
-            );
-        if used == UseOfTheValue::Read
-            || (used == UseOfTheValue::Kept && !reported_by_the_statement)
-        {
+        // `let n = *(if ..)` keeps an `i64`, and the check of the `let` looks only at a value
+        // that can hold a reference. A block value that cannot hold one is read in its block.
+        let report = match used {
+            UseOfTheValue::Read => true,
+            UseOfTheValue::Kept(ty) => {
+                !(self.type_can_hold_reference(&ty)
+                    && matches!(
+                        self.ref_provenance_of(value),
+                        Some(RefProvenance::Local(d)) if d > self.current_scope_depth()
+                    ))
+            }
+            UseOfTheValue::Passed(ty) => ty.is_some_and(|ty| !self.type_can_hold_reference(&ty)),
+        };
+        if report {
             self.report_value_of_an_ended_block(&at, kind);
         }
     }
@@ -223,6 +233,15 @@ impl<'a> TypeChecker<'a> {
         );
     }
 
+    /// The type that `lhs = rhs` stores. The place's type is the value's, and is known more
+    /// often: a variant built inside a generic instance can still read as `Unknown`.
+    fn stored_type(&mut self, lhs: &Expr, rhs: &Expr) -> Type {
+        match self.check_expr_type_probe(lhs) {
+            Type::Unknown => self.check_expr_type_probe(rhs),
+            known => known,
+        }
+    }
+
     /// The escape checks for `lhs = rhs`. Returns the local that now holds a value pointing
     /// into a block, if there is one.
     fn check_store_escape(
@@ -231,12 +250,7 @@ impl<'a> TypeChecker<'a> {
         rhs: &Expr,
         span: &crate::syntax::Span,
     ) -> Option<crate::symbol::Symbol> {
-        // The place's type is the value's, and is known more often: a variant built
-        // inside a generic instance can still read as `Unknown`.
-        let stored_ty = match self.check_expr_type_probe(lhs) {
-            Type::Unknown => self.check_expr_type_probe(rhs),
-            known => known,
-        };
+        let stored_ty = self.stored_type(lhs, rhs);
         let provenance = self.ref_provenance_of(rhs);
         let local_depth = match provenance {
             Some(RefProvenance::Local(depth)) if self.type_can_hold_reference(&stored_ty) => {

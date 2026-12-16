@@ -244,7 +244,8 @@ impl<'a> TypeChecker<'a> {
                 self.borrow.add_back(given);
                 self.settle_mut_borrow_call(expr, before);
                 // `check_statement` asks this of every other statement.
-                self.check_frame_escape(s);
+                let value_ty = (!*has_semi).then(|| ret_ty.clone());
+                self.check_frame_escape(s, value_ty.as_ref());
             } else {
                 let expected_ret = self.current_return_type.clone().unwrap_or(Type::Tensor(
                     ElementType::F32,
@@ -283,7 +284,7 @@ impl<'a> TypeChecker<'a> {
                 self.hold_borrows_of_stored_value_to(holder.as_deref(), value, &ty);
             }
             self.expected_type = outer;
-            self.check_frame_escape_of_a_block_value(value);
+            self.check_frame_escape_of_a_block_value(value, &ty);
             value_expr = Some((value, ty.clone()));
             ty
         });

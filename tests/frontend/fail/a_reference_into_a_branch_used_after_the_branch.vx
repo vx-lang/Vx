@@ -9,8 +9,8 @@
 //
 // `if c { let w = ..; &w } else { .. }` gives a reference to `w`, and `w` is gone once its
 // block ends. So the code after the `if` cannot use the reference. A `let` of such a value got
-// E4005, but a call argument, a method receiver and a `println!` value compiled, and the
-// program read freed memory.
+// E4005. But a call argument, a method receiver, a `println!` value and `let n = *(if ..)`
+// compiled, and the program read freed memory.
 
 struct Grid {
   t : Tensor<f32, [3, 4]>,
@@ -123,6 +123,61 @@ fn a_value_with_no_name(k : bool) -> i64 {
   });
 }
 
+// `*` and `.n` read what the reference points at, after the block of `w` ends. The value kept
+// is a copy, so the check of the `let`, the assignment or the `return` does not report it.
+fn a_let_of_a_dereference(c : bool) -> i64 {
+  // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:13: this `if` gives a value that points into one of its own blocks
+  let y = *(if c {
+    let w : i64 = 1;
+    &w
+  } else {
+    let w : i64 = 2;
+    &w
+  });
+  return y;
+}
+
+fn an_assignment_of_a_dereference(c : bool) -> i64 {
+  let mut y : i64 = 0;
+  // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:9: this `if` gives a value that points into one of its own blocks
+  y = *(if c {
+    let w : i64 = 1;
+    &w
+  } else {
+    let w : i64 = 2;
+    &w
+  });
+  return y;
+}
+
+fn a_return_of_a_field(c : bool) -> i64 {
+  // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:11: this `if` gives a value that points into one of its own blocks
+  return (if c {
+    let w = make(1);
+    &w
+  } else {
+    let w = make(2);
+    &w
+  }).n;
+}
+
+// The outer `if` gives an `i64`, so the `*` reads inside its branch.
+fn a_dereference_as_the_value_of_a_branch(c : bool, k : bool) -> i64 {
+  let y = if k {
+    // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:7: this `if` gives a value that points into one of its own blocks
+    *(if c {
+      let w : i64 = 1;
+      &w
+    } else {
+      let w : i64 = 2;
+      &w
+    })
+  } else {
+    0
+  };
+  return y;
+}
+
 // The `let` keeps its own error, and gets no second one.
 fn a_let_of_a_call(c : bool) -> f32 {
   // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:3: `r` is given a value that points at a variable of an inner block
@@ -197,6 +252,10 @@ fn main() -> i32 {
   println!("{}", a_receiver(true));
   a_printed_element(true);
   println!("{}", a_value_with_no_name(true));
+  println!("{}", a_let_of_a_dereference(true));
+  println!("{}", an_assignment_of_a_dereference(true));
+  println!("{}", a_return_of_a_field(true));
+  println!("{}", a_dereference_as_the_value_of_a_branch(true, true));
   println!("{}", a_let_of_a_call(true));
   println!("{}", outer_values(true, &a, &b));
   println!("{}", variables_before_the_if(true));
