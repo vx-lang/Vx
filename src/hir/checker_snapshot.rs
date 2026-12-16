@@ -357,6 +357,7 @@ pub(crate) struct CheckerSnapshot {
     next_id: u32,
     current_return_type: Option<Type>,
     current_function: String,
+    without_invariant: bool,
     current_package: Option<crate::symbol::Symbol>,
     current_assignment_target: crate::hir::env::AssignmentTarget,
     used_vars: std::collections::HashSet<crate::symbol::Symbol>,
@@ -369,6 +370,8 @@ pub(crate) struct CheckerSnapshot {
     changed_vars: std::collections::HashSet<String>,
     fact_change_frames: Vec<Vec<(String, bool)>>,
     old_values: crate::hir::check::old_values::OldValuesSnapshot,
+    invariant_goals: Vec<crate::hir::check::invariant_proofs::InvariantGoal>,
+    invariants_a_loop_keeps: Vec<String>,
     exit_values: ListSnapshot<ElementType>,
     end_values: ListSnapshot<ElementType>,
     tensor_values: ListSnapshot<ElementType>,
@@ -451,6 +454,7 @@ impl<'a> TypeChecker<'a> {
             next_id,
             current_return_type,
             current_function,
+            without_invariant,
             current_package,
             current_assignment_target,
             used_vars,
@@ -463,6 +467,13 @@ impl<'a> TypeChecker<'a> {
             changed_vars,
             fact_change_frames,
             old_values,
+            invariant_goals,
+            // Whether a solver can start does not change, and the types whose invariants were not
+            // proved stay for the one warning of the compile.
+            solver_found: _,
+            invariants_not_proved: _,
+            prove_library_invariants: _,
+            invariants_a_loop_keeps,
             exit_values,
             end_values,
             tensor_values,
@@ -532,6 +543,7 @@ impl<'a> TypeChecker<'a> {
             next_id: *next_id,
             current_return_type: current_return_type.clone(),
             current_function: current_function.clone(),
+            without_invariant: *without_invariant,
             current_package: current_package.clone(),
             current_assignment_target: current_assignment_target.clone(),
             used_vars: used_vars.clone(),
@@ -544,6 +556,8 @@ impl<'a> TypeChecker<'a> {
             changed_vars: changed_vars.clone(),
             fact_change_frames: fact_change_frames.clone(),
             old_values: old_values.snapshot(before.map(|b| &b.old_values)),
+            invariant_goals: invariant_goals.clone(),
+            invariants_a_loop_keeps: invariants_a_loop_keeps.clone(),
             exit_values: ListSnapshot::capture(exit_values, before.map(|b| &b.exit_values)),
             end_values: ListSnapshot::capture(end_values, before.map(|b| &b.end_values)),
             tensor_values: ListSnapshot::capture(tensor_values, before.map(|b| &b.tensor_values)),
@@ -610,6 +624,7 @@ impl<'a> TypeChecker<'a> {
             next_id,
             current_return_type,
             current_function,
+            without_invariant,
             current_package,
             current_assignment_target,
             used_vars,
@@ -622,6 +637,8 @@ impl<'a> TypeChecker<'a> {
             changed_vars,
             fact_change_frames,
             old_values,
+            invariant_goals,
+            invariants_a_loop_keeps,
             exit_values,
             end_values,
             tensor_values,
@@ -684,6 +701,7 @@ impl<'a> TypeChecker<'a> {
         self.next_id = next_id;
         self.current_return_type = current_return_type;
         self.current_function = current_function;
+        self.without_invariant = without_invariant;
         self.current_package = current_package;
         self.current_assignment_target = current_assignment_target;
         self.used_vars = used_vars;
@@ -696,6 +714,8 @@ impl<'a> TypeChecker<'a> {
         self.changed_vars = changed_vars;
         self.fact_change_frames = fact_change_frames;
         self.old_values.restore(old_values);
+        self.invariant_goals = invariant_goals;
+        self.invariants_a_loop_keeps = invariants_a_loop_keeps;
         exit_values.restore(&mut self.exit_values);
         end_values.restore(&mut self.end_values);
         tensor_values.restore(&mut self.tensor_values);

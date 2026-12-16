@@ -767,6 +767,7 @@ const NUMBERED_NAMES: &[&str] = &[
     "$call_",
     "$old_",
     "$witness_",
+    "$gone_",
     "discarded.",
     "overflow.undefined.",
     "quotient.undefined.",
