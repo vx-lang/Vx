@@ -703,14 +703,20 @@ impl<'a> TypeChecker<'a> {
             .collect::<Vec<_>>();
         let held: Vec<String> = plan.held_args.iter().map(|(_, v)| v.clone()).collect();
         Self::add_held_borrows(&mut borrows, &held, &plan.base_snapshots);
-        self.check_overlapping_borrows(&borrows, &plan.base_snapshots, errors_before_args, span);
+        self.check_overlapping_borrows(
+            &borrows,
+            &plan.base_snapshots,
+            errors_before_args,
+            span,
+            "call",
+        );
     }
 
     /// A by-value argument that holds a borrow takes part in the overlap check too, as mutable
     /// as the borrow it holds: `f(&mut x, s)`, where `s` holds `&x`, gives the callee `x` twice.
     /// The other argument's snapshot of `x`, taken before the arguments were checked, still has
     /// `s`'s borrow, which may have ended at this call since.
-    fn add_held_borrows(
+    pub(crate) fn add_held_borrows(
         borrows: &mut Vec<(String, Vec<String>, bool)>,
         held: &[String],
         snapshots: &HashMap<String, Option<Vec<BorrowRecord>>>,
@@ -723,15 +729,18 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// The shared part of the check above, also used for a method's receiver and arguments.
-    /// `borrows` holds each borrowed argument's variable, field path and whether it is `&mut`;
-    /// `snapshots` holds the borrows of those variables from before the arguments were checked.
-    fn check_overlapping_borrows(
+    /// The shared part of the check above, also used for a method's receiver and arguments, and
+    /// for the parts of a tuple or struct literal. `borrows` holds each borrowed argument's
+    /// variable, field path and whether it is `&mut`; `snapshots` holds the borrows of those
+    /// variables from before the arguments were checked. `what` names the call or the literal in
+    /// the message.
+    pub(crate) fn check_overlapping_borrows(
         &mut self,
         borrows: &[(String, Vec<String>, bool)],
         snapshots: &HashMap<String, Option<Vec<BorrowRecord>>>,
         errors_before_args: usize,
         span: &Span,
+        what: &str,
     ) {
         if self.speculating {
             return;
@@ -777,13 +786,12 @@ impl<'a> TypeChecker<'a> {
                 let (code, message) = match muts {
                     2 => (
                         crate::diagnostic::DiagnosticCode::E4004,
-                        format!("Cannot borrow '{}' as mutable twice in one call.", base),
+                        format!("Cannot borrow '{base}' as mutable twice in one {what}."),
                     ),
                     1 => (
                         crate::diagnostic::DiagnosticCode::E4003,
                         format!(
-                            "Cannot borrow '{}' as mutable and as immutable in one call.",
-                            base
+                            "Cannot borrow '{base}' as mutable and as immutable in one {what}."
                         ),
                     ),
                     _ => continue,
@@ -4885,6 +4893,7 @@ impl<'a> TypeChecker<'a> {
                         &borrowed_snapshots,
                         errors_before_args,
                         &method_span,
+                        "call",
                     );
                     // `w.peek()` passes `&w`, which the rewrite adds and checks only
                     // speculatively, so it is checked here, as a written `&w` argument would be.
@@ -5241,7 +5250,7 @@ impl<'a> TypeChecker<'a> {
     /// Can a call's result, of type `ret`, hold a reference to one of the call's arguments? A
     /// type parameter or an unknown type says yes to `type_can_hold_reference`, which would keep
     /// every argument of `fn id<T>(x : &T) -> T` borrowed, so neither counts here.
-    fn result_can_hold_reference(&self, ret: &Type) -> bool {
+    pub(crate) fn result_can_hold_reference(&self, ret: &Type) -> bool {
         !matches!(ret, Type::Generic(..) | Type::Unknown) && self.type_can_hold_reference(ret)
     }
 
