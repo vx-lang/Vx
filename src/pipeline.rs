@@ -969,6 +969,13 @@ pub fn build_frozen_registry_with(
                     .enum_variants
                     .entry(e.name.clone())
                     .or_insert(variants);
+                registry
+                    .enum_levels
+                    .entry(e.name.clone())
+                    .or_insert(crate::registry::TypeLevel {
+                        visibility: e.visibility,
+                        file: e.place.file.as_ref().map(crate::registry::file_name_only),
+                    });
             }
         }
     }
@@ -1001,6 +1008,10 @@ pub fn build_frozen_registry_with(
                 gid,
                 crate::registry::StructFields {
                     generics: s.generics.iter().map(|g| g.name().into()).collect(),
+                    level: crate::registry::TypeLevel {
+                        visibility: s.visibility,
+                        file: s.place.file.as_ref().map(crate::registry::file_name_only),
+                    },
                     fields: s.fields.clone(),
                 },
             );

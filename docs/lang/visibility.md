@@ -158,11 +158,10 @@ level of the item that a change touches sets what the change needs.
   levels are a partial order, not a line. `b` must still only grow along it.
 
 `src/api_diff.rs` compares the `.vxlib` files of two versions and reports patch, minor or major
-(#2251). The interface file keeps the level of each function and method, and a program that links
-the library through it can call only the `pub` ones. So the comparison counts only those, and a
-function that loses `pub` needs a major release. The interface file does not keep the level of a
-struct or an enum yet. So a program that links the library can name each of them, and the
-comparison counts each one as `pub`.
+(#2251). The interface file keeps the level of each function, method, struct and enum. A program
+that links the library through it can call or name only the `pub` ones (E5005). So the comparison
+counts only those, and a function or a type that loses `pub` needs a major release. The interface
+file does not hold traits or constants yet.
 
 ## 7. Levels for other items
 

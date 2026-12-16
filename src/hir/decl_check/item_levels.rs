@@ -7,7 +7,8 @@
 //===----------------------------------------------------------------------===//
 //
 // A file can name a struct, an enum, a trait or a constant only when the level of the item
-// reaches the file (E5005). A signature names only types that are at least as visible as the
+// reaches the file (E5005). A program that links a library through its `.vxlib` can name only
+// the `pub` types of the library. A signature names only types that are at least as visible as the
 // signature (E5006). docs/lang/visibility.md, section 4, has the rules.
 //
 //===----------------------------------------------------------------------===//
@@ -347,30 +348,61 @@ struct Item<'e> {
     kind: &'static str,
     level: Visibility,
     file: Option<&'e Symbol>,
+    /// The item comes from a library that the program links through its `.vxlib`.
+    linked: bool,
 }
 
-/// The struct, enum or trait `name`.
-fn type_item<'e>(env: &'e GlobalAstEnv, name: &str) -> Option<Item<'e>> {
+/// The struct, enum or trait `name`. A struct or an enum that no file of this compile declares
+/// can come from a `.vxlib`, whose types `registry` holds.
+fn type_item<'e>(
+    env: &'e GlobalAstEnv,
+    registry: &'e crate::registry::ImmutableGlobalRegistry,
+    name: &Symbol,
+) -> Option<Item<'e>> {
+    let linked = |kind, level: &'e crate::registry::TypeLevel| Item {
+        kind,
+        level: level.visibility,
+        file: level.file.as_ref(),
+        linked: true,
+    };
     if let Some(s) = env.structs.get(name) {
         return Some(Item {
             kind: "struct",
             level: s.visibility,
             file: s.place.file.as_ref(),
+            linked: false,
         });
     }
     if let Some(e) = env.enums.get(name) {
+        // The driver declares each enum of a `.vxlib`, with no file.
+        if let Some(level) = registry
+            .enum_levels
+            .get(name)
+            .filter(|_| e.place.file.is_none())
+        {
+            return Some(linked("enum", level));
+        }
         return Some(Item {
             kind: "enum",
             level: e.visibility,
             file: e.place.file.as_ref(),
+            linked: false,
         });
     }
-    let t = env.traits.get(name)?;
-    Some(Item {
-        kind: "trait",
-        level: t.visibility,
-        file: t.place.file.as_ref(),
-    })
+    if let Some(t) = env.traits.get(name) {
+        return Some(Item {
+            kind: "trait",
+            level: t.visibility,
+            file: t.place.file.as_ref(),
+            linked: false,
+        });
+    }
+    let mi: &dyn crate::registry::ModuleInterface = registry;
+    let gid = mi.resolve_unique_nominal(name)?;
+    registry
+        .structs
+        .get(&gid)
+        .map(|s| linked("struct", &s.level))
 }
 
 /// The name of `file`, for a message.
@@ -391,6 +423,7 @@ fn level_word(level: Visibility) -> &'static str {
 /// Finds the names in one module that their items do not let it name.
 struct Reach<'e, 'p> {
     env: &'e GlobalAstEnv<'e>,
+    registry: &'e crate::registry::ImmutableGlobalRegistry,
     file: &'p Symbol,
     found: Vec<(Span, String)>,
 }
@@ -407,7 +440,7 @@ impl Reach<'_, '_> {
             if skip.contains(&w.name) || w.name.starts_with("Self") {
                 continue;
             }
-            if let Some(item) = type_item(self.env, &w.name) {
+            if let Some(item) = type_item(self.env, self.registry, &w.name) {
                 self.refuse(&w, &item);
             }
         }
@@ -420,6 +453,7 @@ impl Reach<'_, '_> {
                     kind: "const",
                     level: c.visibility,
                     file: c.file.as_ref(),
+                    linked: false,
                 };
                 self.refuse(&w, &item);
             }
@@ -440,6 +474,10 @@ impl Reach<'_, '_> {
     /// in code that a macro wrote it may name what either file can name.
     fn refuse(&mut self, w: &Written, item: &Item) {
         if item.level == Visibility::Public || w.at == Span::default() {
+            return;
+        }
+        if item.linked {
+            self.refuse_linked(w, item);
             return;
         }
         let Some(theirs) = item.file else {
@@ -471,6 +509,28 @@ impl Reach<'_, '_> {
             ),
             _ => format!(
                 "`{name}` is private to `{file}`. Write `pub {kind} {name}` there, so that other \
+                 files can name it"
+            ),
+        };
+        self.found.push((w.at, message));
+    }
+
+    /// Records the error for the name `w` of `item`, a type that is not `pub` in a library that
+    /// the program links. The library is another compile, so no file of this one can name it.
+    fn refuse_linked(&mut self, w: &Written, item: &Item) {
+        let (name, kind) = (&w.name, item.kind);
+        let file = match item.file {
+            Some(file) => format!("`{file}`"),
+            None => "its file".to_string(),
+        };
+        let message = match item.level {
+            Visibility::Package => format!(
+                "`{name}` is `pkg` in {file} of a library that this program links, so only that \
+                 library can name it. Write `pub {kind} {name}` there, so that other packages can \
+                 name it"
+            ),
+            _ => format!(
+                "`{name}` is private to {file}. Write `pub {kind} {name}` there, so that other \
                  files can name it"
             ),
         };
@@ -607,6 +667,7 @@ impl TypeChecker<'_> {
             };
             let mut reach = Reach {
                 env: self.env,
+                registry: &self.worker.global.registry,
                 file,
                 found: Vec::new(),
             };
@@ -659,7 +720,9 @@ impl TypeChecker<'_> {
                 continue;
             }
             let ty = crate::hir::check::calls::impl_type_name(&ib.target_type);
-            let type_level = type_item(self.env, &ty).map_or(Visibility::Public, |i| i.level);
+            let registry = &self.worker.global.registry;
+            let type_level = type_item(self.env, registry, &ty.as_str().into())
+                .map_or(Visibility::Public, |i| i.level);
             for f in &ib.methods {
                 let level = f.visibility.min(type_level);
                 if level == Visibility::Private {
@@ -746,10 +809,12 @@ impl TypeChecker<'_> {
                 if sig.skip.contains(&w.name) || w.name.starts_with("Self") {
                     continue;
                 }
-                let Some(item) = type_item(self.env, &w.name) else {
+                // A type of a linked library that is not `pub` is E5005 already.
+                let registry = &self.worker.global.registry;
+                let Some(item) = type_item(self.env, registry, &w.name) else {
                     continue;
                 };
-                if item.level >= sig.level {
+                if item.linked || item.level >= sig.level {
                     continue;
                 }
                 let (what, part, level, name, kind) = (

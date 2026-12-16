@@ -17,6 +17,7 @@ use crate::gid::{deserialize_metadata_symbols, serialize_metadata_symbols, TypeI
 use crate::layout::{FieldLayout, FieldTy};
 use crate::registry::{
     FnBody, FnSig, ImmutableGlobalRegistry, LayoutNameIndex, StructFields, TypeDefinition,
+    TypeLevel,
 };
 use crate::symbol::Symbol;
 use crate::syntax::{Dim, ElementType, Expr, MemorySpace, Placement, Topology, Type};
@@ -114,7 +115,7 @@ pub fn read_interface_file(path: &Path) -> Result<Vec<u8>, String> {
 const VXLIB_MAGIC: &[u8; 4] = b"VXLB";
 /// Format tag folded into an FNV-1a stamp (`src/hash.rs`) written after the magic. A codec change
 /// bumps this string, so a stale artifact is *detected* (version mismatch on load) rather than misread.
-const VXLIB_FORMAT_TAG: &str = "vxlib-interface-v23";
+const VXLIB_FORMAT_TAG: &str = "vxlib-interface-v24";
 
 /// Append-only little-endian byte writer for the interface codec.
 struct Writer {
@@ -881,19 +882,49 @@ fn encode_sig_record(sig: &FnSig) -> Result<Vec<u8>, String> {
             rec.u64(*c as u64);
         }
     }
-    rec.u8(match sig.visibility {
+    write_level(&mut rec, sig.visibility, &sig.file);
+    Ok(rec.buf)
+}
+
+/// The level of an item and the name of its file.
+fn write_level(w: &mut Writer, visibility: crate::gid::Visibility, file: &Option<Symbol>) {
+    w.u8(match visibility {
         crate::gid::Visibility::Private => 0,
         crate::gid::Visibility::Package => 1,
         crate::gid::Visibility::Public => 2,
     });
-    match &sig.file {
-        None => rec.u8(0),
+    match file {
+        None => w.u8(0),
         Some(file) => {
-            rec.u8(1);
-            rec.sym(file);
+            w.u8(1);
+            w.sym(file);
         }
     }
-    Ok(rec.buf)
+}
+
+/// Reads what [`write_level`] wrote for an item of the kind `what`.
+fn read_level(
+    r: &mut Reader,
+    what: &str,
+) -> Result<(crate::gid::Visibility, Option<Symbol>), String> {
+    let visibility = match r.u8()? {
+        0 => crate::gid::Visibility::Private,
+        1 => crate::gid::Visibility::Package,
+        2 => crate::gid::Visibility::Public,
+        tag => return Err(format!("the level of a {what} has the tag {tag}")),
+    };
+    let file = match r.u8()? {
+        0 => None,
+        1 => Some(r.sym()?),
+        tag => return Err(format!("the file of a {what} has the tag {tag}")),
+    };
+    Ok((visibility, file))
+}
+
+/// Reads the level of a struct or an enum.
+fn read_type_level(r: &mut Reader, what: &str) -> Result<TypeLevel, String> {
+    let (visibility, file) = read_level(r, what)?;
+    Ok(TypeLevel { visibility, file })
 }
 
 /// Decode the payload written by [`encode_sig_record`] into the signature of the function `gid`.
@@ -914,17 +945,7 @@ fn read_sig_record(r: &mut Reader, gid: TypeId) -> Result<FnSig, String> {
         2 => Some(Length::Constant(r.u64()? as i64)),
         tag => return Err(format!("the length of a `valid` result has the tag {tag}")),
     };
-    let visibility = match r.u8()? {
-        0 => crate::gid::Visibility::Private,
-        1 => crate::gid::Visibility::Package,
-        2 => crate::gid::Visibility::Public,
-        tag => return Err(format!("the level of a function has the tag {tag}")),
-    };
-    let file = match r.u8()? {
-        0 => None,
-        1 => Some(r.sym()?),
-        tag => return Err(format!("the file of a function has the tag {tag}")),
-    };
+    let (visibility, file) = read_level(r, "function")?;
     Ok(FnSig {
         gid,
         params,
@@ -1140,6 +1161,7 @@ pub fn serialize_registry_interface_reporting(
         for g in &sf.generics {
             rec.sym(g);
         }
+        write_level(&mut rec, sf.level.visibility, &sf.level.file);
         rec.u64(sf.fields.len() as u64);
         let mut failed: Option<(String, String)> = None;
         for (fname, fty) in &sf.fields {
@@ -1172,6 +1194,11 @@ pub fn serialize_registry_interface_reporting(
     w.u64(enums.len() as u64);
     for (name, variants) in &enums {
         w.sym(name);
+        let level = reg
+            .enum_levels
+            .get(*name)
+            .unwrap_or_else(|| panic!("the enum {name} has no level"));
+        write_level(&mut w, level.visibility, &level.file);
         w.u64(variants.len() as u64);
         for (i, v) in variants.iter().enumerate() {
             w.sym(v);
@@ -1276,6 +1303,7 @@ pub fn deserialize_registry_interface(bytes: &[u8]) -> Result<ImmutableGlobalReg
         for _ in 0..n_generics {
             generics.push(r.sym()?);
         }
+        let level = read_type_level(&mut r, "struct")?;
         let n_fields = r.count()?;
         let mut fields = Vec::new();
         for _ in 0..n_fields {
@@ -1283,13 +1311,22 @@ pub fn deserialize_registry_interface(bytes: &[u8]) -> Result<ImmutableGlobalReg
             let fty = read_type(&mut r)?;
             fields.push((fname, fty));
         }
-        structs.insert(gid, StructFields { generics, fields });
+        structs.insert(
+            gid,
+            StructFields {
+                generics,
+                level,
+                fields,
+            },
+        );
     }
 
     let mut enum_variants = FxHashMap::default();
+    let mut enum_levels = FxHashMap::default();
     let n_enums = r.u64()?;
     for _ in 0..n_enums {
         let name = r.sym()?;
+        enum_levels.insert(name.clone(), read_type_level(&mut r, "enum")?);
         let n_variants = r.count()?;
         let mut variants = vec![None; n_variants];
         for _ in 0..n_variants {
@@ -1319,6 +1356,7 @@ pub fn deserialize_registry_interface(bytes: &[u8]) -> Result<ImmutableGlobalReg
         methods,
         bodies,
         enum_variants,
+        enum_levels,
         structs,
         // The writer leaves out each struct with an invariant.
         structs_with_invariants: Default::default(),
@@ -1762,6 +1800,33 @@ mod tests {
             .map(|v| v.as_ref())
             .collect();
         assert_eq!(color, ["Red", "Green", "Blue"]);
+    }
+
+    /// The level of each struct and enum comes back, so a program that links the interface can
+    /// name only the `pub` ones.
+    #[test]
+    fn registry_interface_round_trips_type_levels() {
+        use crate::gid::Visibility::{Package, Private, Public};
+        let m = parse_and_resolve(
+            "crate::m",
+            "struct Hidden { a : i32 }\n\
+             pkg struct Inside { b : i32 }\n\
+             pub enum Color { Red }\n\
+             enum Mood { Calm }\n",
+        );
+        let reg =
+            crate::pipeline::build_frozen_registry(std::slice::from_ref(&m)).expect("acyclic");
+        let round = deserialize_registry_interface(&serialize_registry_interface(&reg)).unwrap();
+        let struct_level = |name: &str| {
+            let mi: &dyn crate::registry::ModuleInterface = &round;
+            let gid = mi.resolve_unique_nominal(&Symbol::from(name)).unwrap();
+            round.structs[&gid].level.visibility
+        };
+        assert_eq!(struct_level("Hidden"), Private);
+        assert_eq!(struct_level("Inside"), Package);
+        assert_eq!(round.enum_levels[&Symbol::from("Color")].visibility, Public);
+        assert_eq!(round.enum_levels[&Symbol::from("Mood")].visibility, Private);
+        assert_eq!(round.enum_levels, reg.enum_levels);
     }
 
     /// A real function's flat-HIR body round-trips: lower `fn add(..)` to flat HIR, stash it as a

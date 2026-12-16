@@ -782,6 +782,10 @@ fn nominal_lookup_resolves_declarations_before_storage(
             id(n),
             crate::registry::StructFields {
                 generics: vec![],
+                level: crate::registry::TypeLevel {
+                    visibility: crate::gid::Visibility::Public,
+                    file: None,
+                },
                 fields: vec![],
             },
         );
@@ -897,6 +901,10 @@ fn generic_struct_layout_uses_its_attached_base_declaration() {
             .unwrap();
     let fields = |extra| crate::registry::StructFields {
         generics: vec!["T".into()],
+        level: crate::registry::TypeLevel {
+            visibility: crate::gid::Visibility::Public,
+            file: None,
+        },
         fields: if extra {
             vec![
                 ("value".into(), Type::Generic("T".into(), None)),
