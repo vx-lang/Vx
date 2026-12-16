@@ -724,6 +724,10 @@ impl SmtProver {
                 expect(want, Sort::Int)?;
                 let value =
                     self.lower_expr(&c.expr, type_of, Some(from.clone()), Some(Sort::Int))?;
+                // The value of a call is `$call_N as T`, and it is a value of the return type `T`.
+                if matches!(&*c.expr, Expr::Identifier(id) if id.name.starts_with("$call_")) {
+                    self.add_range(&value, Some((from.clone(), true)));
+                }
                 // A constant that `to` holds keeps its value: `3i64 as usize` is 3.
                 if smt_integer(&value).is_some_and(|v| type_holds(&to, v)) {
                     return Ok(value);
