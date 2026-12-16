@@ -26,6 +26,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Mutex};
 
 /// One C++ file of the MLIR dialect, and the object file it compiles to.
 struct DialectUnit<'a> {
@@ -34,19 +35,13 @@ struct DialectUnit<'a> {
     extra_args: &'a [&'a str],
 }
 
-/// How many dialect files to compile at the same time. It leaves two cores idle and
-/// stays within Cargo's job limit, so a small CI machine does not run out of memory.
+/// The most dialect files to compile at the same time. It leaves two cores idle, so a
+/// small CI machine does not run out of memory.
 fn dialect_compile_jobs(unit_count: usize) -> usize {
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
-    let core_cap = cores.saturating_sub(2).max(1);
-    let cargo_cap = env::var("NUM_JOBS")
-        .ok()
-        .and_then(|jobs| jobs.parse::<usize>().ok())
-        .filter(|&jobs| jobs > 0)
-        .unwrap_or(usize::MAX);
-    core_cap.min(cargo_cap).min(unit_count).max(1)
+    cores.saturating_sub(2).max(1).min(unit_count)
 }
 
 /// Where a usable CUDA toolkit lives, as (root, library directory), or `None`
@@ -157,6 +152,12 @@ fn xpu_root() -> Option<XpuToolchain> {
 }
 
 fn main() {
+    // Cargo's jobserver holds the job tokens of the `-j` limit. Cargo, rustc and build
+    // scripts take a token for each job they run. It is `None` outside Cargo.
+    // SAFETY: this is the first statement of `main`, so the file descriptors that Cargo
+    // names for the jobserver are not in use for anything else.
+    let cargo_jobserver = unsafe { jobserver::Client::from_env() };
+
     // Ensure llvm-config is in PATH because the `melior` and `tblgen` dependencies require it.
     let llvm_configs = [
         "llvm-config-22",
@@ -840,42 +841,76 @@ fn main() {
     // It comes after the llvm-config flags, so it wins over an -O0 in them.
     let optimize = env::var("OPT_LEVEL").unwrap_or_else(|_| "0".to_string()) != "0";
 
-    // Each worker takes the next file until none remain or one compile fails.
+    // The build script holds one job token from Cargo, and the main thread compiles with it.
+    // Each extra worker waits for one more token, so the `-j` limit also counts clang++.
+    let extra_workers = dialect_compile_jobs(units.len()) - 1;
+    let jobserver = cargo_jobserver.unwrap_or_else(|| {
+        jobserver::Client::new(extra_workers).expect("Failed to create a jobserver")
+    });
+    // A message is `Some` for a job token, and `None` when no files remain to compile.
+    let (message_sender, message_receiver) = mpsc::channel();
+    let token_sender = message_sender.clone();
+    let token_requests = jobserver
+        .into_helper_thread(move |token| {
+            let _ = token_sender.send(Some(token));
+        })
+        .expect("Failed to start the thread that takes job tokens");
+    for _ in 0..extra_workers {
+        token_requests.request_token();
+    }
+    let message_receiver = Mutex::new(message_receiver);
+
+    // Each caller takes the next file until none remain or one compile fails.
     let next_unit = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
+    let compile_units = || {
+        let mut done = Vec::new();
+        while !failed.load(Ordering::Relaxed) {
+            let index = next_unit.fetch_add(1, Ordering::Relaxed);
+            let Some(unit) = units.get(index) else {
+                break;
+            };
+            let mut cmd = Command::new(&cxx);
+            cmd.args(["-c", unit.source, "-o"])
+                .arg(&object_paths[index])
+                .arg("-std=c++17");
+            cmd.args(unit.extra_args);
+            cmd.args(&llvm_cxxflags_vec);
+            if optimize {
+                cmd.arg("-O2");
+            }
+            let result = cmd.output();
+            if !matches!(&result, Ok(out) if out.status.success()) {
+                failed.store(true, Ordering::Relaxed);
+            }
+            done.push((index, result));
+        }
+        done
+    };
     let mut outcomes: Vec<(usize, io::Result<Output>)> = std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..dialect_compile_jobs(units.len()))
+        let workers: Vec<_> = (0..extra_workers)
             .map(|_| {
                 scope.spawn(|| {
-                    let mut done = Vec::new();
-                    while !failed.load(Ordering::Relaxed) {
-                        let index = next_unit.fetch_add(1, Ordering::Relaxed);
-                        let Some(unit) = units.get(index) else {
-                            break;
-                        };
-                        let mut cmd = Command::new(&cxx);
-                        cmd.args(["-c", unit.source, "-o"])
-                            .arg(&object_paths[index])
-                            .arg("-std=c++17");
-                        cmd.args(unit.extra_args);
-                        cmd.args(&llvm_cxxflags_vec);
-                        if optimize {
-                            cmd.arg("-O2");
-                        }
-                        let result = cmd.output();
-                        if !matches!(&result, Ok(out) if out.status.success()) {
-                            failed.store(true, Ordering::Relaxed);
-                        }
-                        done.push((index, result));
-                    }
-                    done
+                    let message = message_receiver.lock().unwrap().recv().unwrap();
+                    let Some(token) = message else {
+                        return Vec::new();
+                    };
+                    let _token = token.expect("Failed to take a job token from Cargo");
+                    compile_units()
                 })
             })
             .collect();
-        workers
-            .into_iter()
-            .flat_map(|worker| worker.join().unwrap())
-            .collect()
+        let mut done = compile_units();
+        // This thread has no more files to compile. Stop the token requests and the
+        // workers that still wait for a token.
+        drop(token_requests);
+        for _ in 0..extra_workers {
+            message_sender.send(None).unwrap();
+        }
+        for worker in workers {
+            done.extend(worker.join().unwrap());
+        }
+        done
     });
     outcomes.sort_by_key(|(index, _)| *index);
 

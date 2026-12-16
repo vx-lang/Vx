@@ -57,6 +57,10 @@ proptest = "1.4"
 rayon = "1.10"
 rstest = "0.19"
 
+[build-dependencies]
+# Takes job tokens from Cargo, so build.rs and rustc share the `-j` limit.
+jobserver = "0.1.36"
+
 [workspace]
 members = ["stdlib/rust_core"
 , "vx-analyzer"
