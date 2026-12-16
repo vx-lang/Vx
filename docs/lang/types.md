@@ -158,6 +158,10 @@ For `t : Tensor<f32, [2, 2]>` holding `a b / c d`:
 - `pad` keeps each element at its index, `big[i][j] == t[i][j]`, and adds zeros at the end of
   every axis. The new shape has the same number of axes, and no axis is smaller.
 - A view borrows `t`. A new tensor does not, so `t` can change or move while it lives.
+- An index into a reshape counts in the new shape. For `m : Tensor<f32, [2, 4]>` and
+  `v = m.reshape([4, 2])`, `v[2]` is in `m[1]`, so it borrows `m[1]`, not `m[2]`. It borrows
+  all of the view when its elements are in two rows of `m`, or when the index or a shape is
+  not known while compiling. An index into a broadcast always borrows all of the view.
 - All sizes must be known while compiling. `PadMode::Pad` and `pad` of a tensor placed in a
   memory space are not supported yet.
 
