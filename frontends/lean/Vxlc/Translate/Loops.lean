@@ -1,0 +1,112 @@
+--===- Loops.lean - Vx Lean frontend ----------------------------*- Lean -*-===--
+--
+-- Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE for license information.
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+--===----------------------------------------------------------------------===--
+/-
+Finds the loops in a Lean function, before `Code.lean` translates it.
+
+Lean's compiled code has no loops. A loop is a tail call: `let r := f args; return r`. Vx does
+not guarantee tail calls, so vxlc turns each tail call into a jump back to the start of a Vx
+`loop`. Without this, a long loop uses one stack frame for each step and overflows the stack.
+
+- A tail-call group is a set of functions that reach each other through tail calls, such as
+  `isEven` and `isOdd`. Most groups hold one function. vxlc merges a group of two or more into
+  one function with a loop.
+- A join point that leads to a tail call of the group becomes a state of the loop. Every other
+  join point becomes a helper function. A helper function cannot continue the loop of its caller.
+
+A Lean join point never jumps to itself or to a later join point. So a cycle between join points
+always goes through a tail call. Lean copies a join point that one place jumps to into that place
+(`shouldInlineLocal`), so vxlc does not see one.
+-/
+import Vxlc.Translate.Basic
+
+namespace Vxlc.Translate
+open Lean Lean.Compiler.LCNF
+
+/-- The function and the arguments, when `let d; k` is a call that `k` returns at once. -/
+def tailCall? (d : LetDecl .pure) (k : Code .pure) : Option (Name × Array (Arg .pure)) :=
+  match d.value, k with
+  | .const n _ args, .return x => if x == d.fvarId then some (n, args) else none
+  | _, _ => none
+
+/-- The tail calls in `c`, each with its number of arguments. -/
+partial def tailCalls (c : Code .pure) : Array (Name × Nat) :=
+  match c with
+  | .let d k => match tailCall? d k with
+    | some (n, args) => #[(n, args.size)]
+    | none => tailCalls k
+  | .fun d k _ | .jp d k => tailCalls d.value ++ tailCalls k
+  | .cases cs => cs.alts.foldl (fun acc alt => acc ++ tailCalls alt.getCode) #[]
+  | .jmp .. | .return _ | .unreach _ => #[]
+
+/-- The loops of one function. -/
+structure LoopInfo where
+  /-- The join points that become states of the loop: they lead to a tail call of the group. -/
+  states : Std.HashSet FVarId := {}
+  /-- True when the body leads to a tail call of the group. -/
+  loops : Bool := false
+
+/-- True when `c` leads to a tail call of `group`, directly or through join points. `jpLoops`
+holds the answer for each join point that `c` can jump to. -/
+private partial def leadsToTailCall (group : Array Name) :
+    Code .pure → StateM (Std.HashMap FVarId Bool) Bool
+  | .let d k => do
+    if let some (n, _) := tailCall? d k then
+      if group.contains n then return true
+    leadsToTailCall group k
+  | .jp d k => do
+    let l ← leadsToTailCall group d.value
+    modify (·.insert d.fvarId l)
+    leadsToTailCall group k
+  | .fun _ k _ => leadsToTailCall group k
+  | .jmp j _ => return (← get).getD j false
+  | .cases cs =>
+    -- Visit every branch, so that each join point inside gets its answer.
+    cs.alts.foldlM (fun acc alt => return (← leadsToTailCall group alt.getCode) || acc) false
+  | .return _ | .unreach _ => pure false
+
+/-- The loops of the function body `c`, in the tail-call group `group`. -/
+def loopInfo (group : Array Name) (c : Code .pure) : LoopInfo :=
+  let (loops, jpLoops) := (leadsToTailCall group c).run {}
+  let states := jpLoops.fold (init := {}) fun acc j l => if l then acc.insert j else acc
+  { states, loops }
+
+/-- The functions with compiled code that `fn` calls in tail position with all their arguments.
+`main` is never one: it runs once. -/
+private def tailCallees (fn : Name) : TransM (Array Name) := do
+  let some decl ← getMonoDecl? fn | return #[]
+  let .code body := decl.value | return #[]
+  let mut out := #[]
+  for (n, numArgs) in tailCalls body do
+    if n == `main || out.contains n then continue
+    let some callee ← getMonoDecl? n | continue
+    if let .code _ := callee.value then
+      if callee.params.size == numArgs then out := out.push n
+  return out
+
+/-- The functions that `fn` reaches through tail calls, with `fn` itself. -/
+private def reachedByTailCalls (fn : Name) : TransM (Array Name) := do
+  let mut seen := #[fn]
+  let mut todo := #[fn]
+  repeat
+    let some g := todo.back? | break
+    todo := todo.pop
+    for n in ← tailCallees g do
+      unless seen.contains n do
+        seen := seen.push n
+        todo := todo.push n
+  return seen
+
+/-- The tail-call group of `fn`: the functions that `fn` reaches through tail calls and that reach
+`fn` back. They are sorted by their Vx names, so that the output is the same each time. -/
+def tailCallGroup (fn : Name) : TransM (Array Name) := do
+  let mut group := #[]
+  for g in ← reachedByTailCalls fn do
+    if g == fn || (← reachedByTailCalls g).contains fn then group := group.push g
+  return group.qsort (fun a b => a.mangle < b.mangle)
+
+end Vxlc.Translate

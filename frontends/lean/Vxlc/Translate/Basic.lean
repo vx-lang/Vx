@@ -15,8 +15,10 @@ made of `let`, `cases`, `return`, join points (`jp`) and jumps to them (`jmp`).
 Names:
 - A Lean function, structure or inductive type gets Lean's own C name (`Name.mangle`), such as
   `l_check__add`. Every such name starts with `l_`.
-- A join point becomes a helper function. Its name starts with `jp_`, so it never equals a name
-  that starts with `l_`.
+- A join point that becomes a helper function, or a state of a loop, gets a name that starts with
+  `jp_`. It never equals a name that starts with `l_`.
+- The state enum of a loop is `state_<f>`, and the function that merges a tail-call group is
+  `loop_<f>`, where `<f>` is the Vx name of the first function of the group.
 - A local variable is `x<n>`. Lean's local names do not matter for the meaning.
 - A field or a constructor keeps its last Lean name when Vx accepts it. Otherwise it gets a `_` in
   front. Lean's mangling writes a `_` as `__`, so a mangled name never starts with one `_`.
@@ -50,6 +52,9 @@ structure State where
   /-- The Lean functions that are translated, or wait in `queue`. -/
   seen : NameSet := {}
   queue : Array Name := #[]
+  /-- The Lean functions that are translated. vxlc translates a tail-call group at once, so a
+  function in `queue` can already be here. -/
+  lowered : NameSet := {}
   /-- True when the code calls a function of `lean_core::prim`. -/
   usesPrim : Bool := false
 
