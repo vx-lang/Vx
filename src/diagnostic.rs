@@ -648,9 +648,10 @@ pub enum DiagnosticCode {
     /// it there. A second call of it is E4001.
     E4017,
     /// A broadcast, or a view made from one, where the elements of a tensor must be in one block
-    /// of memory: an argument of a function, an input of an `mlir!` block, a tensor that a
-    /// closure captures, or the tensor of `reshape` or `transpose`. `t.broadcast([3, 4])`
-    /// repeats the elements of `t` and does not copy them. Pass a copy, made with `.clone()`.
+    /// of memory: an argument of a function, a `&Tensor` part of a struct or tuple literal, an
+    /// input of an `mlir!` block, a tensor that a closure captures, or the tensor of `reshape` or
+    /// `transpose`. `t.broadcast([3, 4])` repeats the elements of `t` and does not copy them. Pass
+    /// a copy, made with `.clone()`.
     E4018,
     /// A write through a broadcast, or through a view made from one: an assignment to an element
     /// or a row of it, or a `&mut` borrow of it. Each element of the tensor shows at many indexes

@@ -795,6 +795,9 @@ impl<'a> TypeChecker<'a> {
                 span: literal_span,
             }) => {
                 let literal_span = *literal_span;
+                let tuple = name
+                    .strip_prefix("Tuple")
+                    .is_some_and(|n| n.parse::<usize>().is_ok());
                 assert!(
                     !name.contains('<'),
                     "the struct literal `{name}` has its type arguments in its name"
@@ -996,6 +999,12 @@ impl<'a> TypeChecker<'a> {
                             .closure_literal_as_value(f_expr, expected_type)
                             .unwrap_or(f_type);
                         self.check_view_stored(&format!("the field `{f_name}`"), f_expr, &f_type);
+                        let part = if tuple {
+                            "a tuple".to_string()
+                        } else {
+                            format!("the field `{f_name}`")
+                        };
+                        self.check_broadcast_goes_to(f_expr, &f_type, &part);
                         if check_overlap {
                             let part_ty = match expected_type {
                                 Type::Borrow { .. } => expected_type,

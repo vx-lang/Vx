@@ -198,10 +198,10 @@ fn add_to_each_row(m : Tensor<f32, [3, 4]>, row : Tensor<f32, [4]>) -> Tensor<f3
 }
 ```
 
-An operator, an index, `==` and `@` read the view through its strides. A function argument, an
-`mlir!` input, a tensor that a closure captures, `reshape` and `transpose` need the elements in one
-block of memory, so a broadcast cannot go there (E4018). The program passes a copy, made with
-`.clone()`:
+An operator, an index, `==` and `@` read the view through its strides. A function argument, a
+`&Tensor` part of a struct or tuple literal, an `mlir!` input, a tensor that a closure captures,
+`reshape` and `transpose` need the elements in one block of memory, so a broadcast cannot go there
+(E4018). The program passes a copy, made with `.clone()`:
 
 <!-- vx-doctest: run -->
 
