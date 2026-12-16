@@ -1,0 +1,266 @@
+//===- a_reference_to_a_broadcast_needs_a_copy.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `&` variable that points to a broadcast gets the errors of the broadcast itself. A function,
+// `reshape` and a closure need the elements of a tensor in one block of memory (E4018). A write
+// through the `&` gets E4006 only. A `&mut` of a broadcast gets E4019 at the borrow only. The
+// functions whose names start with `fine_` have no error.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+
+import core::option;
+
+fn last(t: &Tensor<f32, [3, 4]>) -> f32 {
+  return t[2][3];
+}
+
+fn last_of_row(t: &Tensor<f32, [4]>) -> f32 {
+  return t[3];
+}
+
+fn column() -> Tensor<f32, [3, 1]> {
+  return Tensor<f32, [3, 1]>::fill(1.0);
+}
+
+fn plain() -> Tensor<f32, [3, 4]> {
+  return Tensor<f32, [3, 4]>::fill(2.0);
+}
+
+fn a_reference() -> f32 {
+  let col = column();
+  let wide = col.broadcast([3, 4]);
+  let r = &wide;
+  // CHECK: Error[E4018] at {{.*}}.vx:[[@LINE+1]]:15: this is a broadcast, or a view made from one, and `last` needs the elements of a tensor in one block of memory. A broadcast repeats its elements and does not copy them. Pass a copy, made with `.clone()`
+  return last(r);
+}
+
+fn a_copy_of_the_reference() -> f32 {
+  let col = column();
+  let wide = col.broadcast([3, 4]);
+  let r = &wide;
+  let s = r;
+  // CHECK: Error[E4018] at {{.*}}.vx:[[@LINE+1]]:15: this is a broadcast, or a view made from one, and `last` needs
+  return last(s);
+}
+
+fn a_row_of_the_reference() -> f32 {
+  let col = column();
+  let wide = col.broadcast([3, 4]);
+  let r = &wide;
+  // CHECK: Error[E4018] at {{.*}}.vx:[[@LINE+1]]:22: this is a broadcast, or a view made from one, and `last_of_row` needs
+  return last_of_row(&r[1]);
+}
+
+fn a_row_variable_of_the_reference() -> f32 {
+  let col = column();
+  let wide = col.broadcast([3, 4]);
+  let r = &wide;
+  let row = r[1];
+  // CHECK: Error[E4018] at {{.*}}.vx:[[@LINE+1]]:22: this is a broadcast, or a view made from one, and `last_of_row` needs
+  return last_of_row(&row);
+}
+
+fn one_branch_of_an_if(c: bool) -> f32 {
+  let col = column();
+  let wide = col.broadcast([3, 4]);
+  let t = plain();
+  let r = if c {
+    &wide
+  } else {
+    &t
+  };
+  // CHECK: Error[E4018] at {{.*}}.vx:[[@LINE+1]]:15: this is a broadcast, or a view made from one, and `last` needs
+  return last(r);
+}
+
+fn one_arm_of_a_match(k: i32) -> f32 {
+  let col = column();
+  let wide = col.broadcast([3, 4]);
+  let t = plain();
+  let r = match k {
+    0 => {
+      &wide
+    }
+    _ => {
+      &t
+    }
+  };
+  // CHECK: Error[E4018] at {{.*}}.vx:[[@LINE+1]]:15: this is a broadcast, or a view made from one, and `last` needs
+  return last(r);
+}
+
+fn in_a_loop() -> f32 {
+  let col = column();
+  let wide = col.broadcast([3, 4]);
+  let mut sum = 0.0;
+  for i in 0..2 {
+    let r = &wide;
+    // CHECK: Error[E4018] at {{.*}}.vx:[[@LINE+1]]:22: this is a broadcast, or a view made from one, and `last` needs
+    sum = sum + last(r);
+  }
+  return sum;
+}
+
+fn an_assignment() -> f32 {
+  let col = column();
+  let wide = col.broadcast([3, 4]);
+  let t = plain();
+  let mut r = &t;
+  r = &wide;
+  // CHECK: Error[E4018] at {{.*}}.vx:[[@LINE+1]]:15: this is a broadcast, or a view made from one, and `last` needs
+  return last(r);
+}
+
+fn an_assignment_in_one_branch(c: bool) -> f32 {
+  let col = column();
+  let wide = col.broadcast([3, 4]);
+  let t = plain();
+  let mut r = &t;
+  if c {
+    r = &wide;
+  }
+  // CHECK: Error[E4018] at {{.*}}.vx:[[@LINE+1]]:15: this is a broadcast, or a view made from one, and `last` needs
+  return last(r);
+}
+
+fn the_same_name_in_an_inner_block() -> f32 {
+  let col = column();
+  let wide = col.broadcast([3, 4]);
+  let t = plain();
+  let r = &wide;
+  if true {
+    // This `r` is `t`, so the call is fine.
+    let r = &t;
+    println!("{}", last(r));
+  }
+  // CHECK: Error[E4018] at {{.*}}.vx:[[@LINE+1]]:15: this is a broadcast, or a view made from one, and `last` needs
+  return last(r);
+}
+
+fn a_reshape() -> f32 {
+  let col = column();
+  let wide = col.broadcast([3, 4]);
+  let r = &wide;
+  // CHECK: Error[E4018] at {{.*}}.vx:[[@LINE+1]]:14: this is a broadcast, or a view made from one, and `reshape` needs
+  let flat = r.reshape([12]);
+  return flat[11];
+}
+
+fn a_closure() -> f32 {
+  let col = column();
+  let wide = col.broadcast([3, 4]);
+  let r = &wide;
+  // CHECK: Error[E4018] at {{.*}}.vx:[[@LINE+1]]:17: this closure captures `r`, which refers to a broadcast or a view made from one. A closure needs the elements of a tensor that it captures in one block of memory. A broadcast repeats its elements and does not copy them. Capture a copy, made with `.clone()`
+  let read = || r[2][3];
+  return read();
+}
+
+fn a_write() -> f32 {
+  let col = column();
+  let wide = col.broadcast([3, 4]);
+  let r = &wide;
+  // CHECK: Error[E4006] at {{.*}}.vx:[[@LINE+1]]:7: this assigns through `r`, which is a shared reference (`&`); only a `&mut` reference can be written through
+  r[0][0] = 5.0;
+  return r[2][3];
+}
+
+fn a_mut_borrow() -> f32 {
+  let mut col = column();
+  let mut wide = col.broadcast([3, 4]);
+  // CHECK: Error[E4019] at {{.*}}.vx:[[@LINE+1]]:11: this makes a `&mut` borrow of a broadcast, or a view made from one.
+  let r = &mut wide;
+  r[0][0] = 5.0;
+  return r[2][3];
+}
+
+fn fine_reads() -> f32 {
+  let col = column();
+  let wide = col.broadcast([3, 4]);
+  let r = &wide;
+  return r[2][3] + r[0][1];
+}
+
+fn fine_a_plain_tensor() -> f32 {
+  let t = plain();
+  let r = &t;
+  return last(r);
+}
+
+fn fine_an_assignment_of_a_plain_tensor() -> f32 {
+  let col = column();
+  let wide = col.broadcast([3, 4]);
+  let t = plain();
+  let mut r = &wide;
+  r = &t;
+  return last(r);
+}
+
+fn fine_a_broadcast_in_an_inner_block() -> f32 {
+  let col = column();
+  let wide = col.broadcast([3, 4]);
+  let t = plain();
+  let r = &t;
+  if true {
+    let r = &wide;
+    println!("{}", r[2][3]);
+  }
+  return last(r);
+}
+
+// The `r` of the `match` is a new variable, at the depth of the `r` in the block before it.
+fn fine_a_match_after_a_block() -> f32 {
+  let col = column();
+  let wide = col.broadcast([3, 4]);
+  let t = plain();
+  if true {
+    let r = &wide;
+    println!("{}", r[2][3]);
+  }
+  let found = Option<&Tensor<f32, [3, 4]>>::Some(&t);
+  return match found {
+    Option::Some(r) => {
+      last(r)
+    }
+    Option::None => {
+      0.0
+    }
+  };
+}
+
+fn fine_a_parameter(t: &Tensor<f32, [3, 4]>) -> f32 {
+  return last(t);
+}
+
+// The call makes the checker read the body of `generic_last` while the caller's `r` points to a
+// broadcast. The `r` of `generic_last` is another variable.
+fn generic_last<T>(x: T, r: &Tensor<f32, [3, 4]>) -> f32 {
+  return last(r);
+}
+
+fn fine_a_generic_function() -> f32 {
+  let col = column();
+  let wide = col.broadcast([3, 4]);
+  let t = plain();
+  let r = &wide;
+  println!("{}", r[2][3]);
+  return generic_last(1, &t);
+}
+
+fn main() -> i32 {
+  let t = plain();
+  println!("{} {} {}", a_reference(), a_copy_of_the_reference(), a_row_of_the_reference());
+  println!("{} {}", a_row_variable_of_the_reference(), one_branch_of_an_if(true));
+  println!("{} {} {}", one_arm_of_a_match(0), in_a_loop(), an_assignment());
+  println!("{} {}", an_assignment_in_one_branch(true), the_same_name_in_an_inner_block());
+  println!("{} {} {} {}", a_reshape(), a_closure(), a_write(), a_mut_borrow());
+  println!("{} {}", fine_reads(), fine_a_plain_tensor());
+  println!("{} {}", fine_an_assignment_of_a_plain_tensor(), fine_a_broadcast_in_an_inner_block());
+  println!("{} {}", fine_a_match_after_a_block(), fine_a_parameter(&t));
+  println!("{}", fine_a_generic_function());
+  return 0;
+}
+// CHECK: 14 error(s) emitted

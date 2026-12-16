@@ -225,8 +225,9 @@ It prints:
 5
 ```
 
-The checker sees a broadcast by its name. A broadcast that it does not see, such as one through
-a reference, is checked when the program runs, and the program stops if the view repeats elements.
+The checker sees a broadcast by its name, and through a `&` variable that points to one, such as
+`r` after `let r = &wide`. It does not see a broadcast in a reference that a function returns. The
+program checks such a view when it runs, and stops if the view repeats elements.
 
 A broadcast is read-only, as in NumPy. Each element of `t` shows at many indexes of the view, so
 one write would change all of them. An assignment to an element or a row of a broadcast, or of a
