@@ -16,6 +16,7 @@
 | `--emit-interface` | Serialize this module's import interface to a `.vxlib` |
 | `--audit` | Parse and typecheck, then print each fact that the compiler trusts without a proof, and each use of trusted code such as `unsafe` and `mlir!` |
 | `--audit-library` | `--audit`, and also each use of trusted code in `core` and `std` |
+| `--prove-library-invariants` | Also prove the invariants of the types of `core` and `std`, such as `0 <= len && len <= capacity` of `Vec` ([Contracts and verification](contracts.md#type-invariants)) |
 | `--emit-ptx` | Write the GPU kernels of the program as one PTX file. A `.json` file beside it gives the parameters of each kernel |
 | `--emit-msl` | Write the Apple GPU kernels of the program as one Metal Shading Language file, and a `.json` file beside it |
 
@@ -131,7 +132,7 @@ vx-api diff old/lib.vxlib new/lib.vxlib
 
 Only the `pub` functions and methods count, because a program cannot call the others. So a change
 to a private function is a patch, and a function that loses `pub` needs a major release. Each struct
-and enum counts, because types have no level yet. The tool cannot see traits, data-carrying enums,
+and enum counts, because a `.vxlib` does not keep the level of a type yet. The tool cannot see traits, data-carrying enums,
 constants or the bounds of generic parameters, because a `.vxlib` does not hold them.
 
 ## The other tools

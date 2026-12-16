@@ -12,7 +12,7 @@ import std::string;
 import std::vec;
 
 /// A code point, and the number of bytes of UTF-8 that hold it.
-struct Decoded {
+pub struct Decoded {
   code : u32,
   len : i32,
 }

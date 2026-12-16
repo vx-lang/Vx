@@ -7,7 +7,7 @@
 //===----------------------------------------------------------------------===//
 // A package that may have trusted code. The default method of its trait has an `unsafe` block.
 
-trait Count {
+pub trait Count {
   fn add(self : &mut Self, n : i64) -> void;
 
   /// Add 8, read through a pointer.

@@ -1,0 +1,128 @@
+//===- closures_and_literals_that_break_the_invariant_of_their_type.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// In the file of a type with an invariant, a closure, a struct literal, a tuple and an enum value
+// keep the invariant as a function does (E8019):
+// - `closure_breaks_its_parameter` and `closure_breaks_a_capture`: a call of a closure gives the
+//   invariant back, so the closure proves it at its end. The function around the second closure
+//   also gets E8019, because the `&mut` borrow of `c` by the closure ends the facts about `c`.
+// - `closure_returns_a_broken_value`: at the `return` of the closure.
+// - `broken_value_to_a_closure` and `broken_value_through_a_reference`: before the call, because
+//   a closure assumes the invariant of its parameters.
+// - `broken_value_in_a_struct_literal`, `broken_value_in_a_tuple` and
+//   `broken_value_in_an_enum_value`: at the literal.
+// - `broken_behind_a_mut_field`: the `Counter` behind `w.r` comes back to its owner.
+
+import core::option;
+
+struct Counter {
+  n : i32,
+  cap : i32,
+
+  invariant 0i32 <= n && n <= cap,
+}
+
+struct Holder {
+  counter : Counter,
+}
+
+struct Wrapper {
+  r : &mut Counter,
+}
+
+fn closure_breaks_its_parameter(c : &mut Counter) -> void {
+  let k = |x : &mut Counter| {
+    x.n = -1i32;
+  };
+  k(c);
+}
+
+fn closure_breaks_a_capture(c : &mut Counter) -> void {
+  let mut k = || {
+    c.n = -1i32;
+  };
+  k();
+}
+
+fn closure_returns_a_broken_value(c : Counter) -> Counter {
+  let k = |x : Counter| -> Counter {
+    let mut y = x;
+    y.n = -1i32;
+    return y;
+  };
+  return k(c);
+}
+
+fn broken_value_to_a_closure() -> i32 {
+  let k = |x : Counter| -> i32 {
+    return x.n;
+  };
+  let mut c = Counter {
+    n : 0i32, cap : 0i32
+  };
+  c.n = 5i32;
+  return k(c);
+}
+
+fn broken_value_through_a_reference() -> i32 {
+  let k = |x : Counter| -> i32 {
+    return x.n;
+  };
+  let r = &k;
+  let mut c = Counter {
+    n : 0i32, cap : 0i32
+  };
+  c.n = 5i32;
+  return r(c);
+}
+
+fn broken_value_in_a_struct_literal() -> Holder {
+  let mut c = Counter {
+    n : 0i32, cap : 0i32
+  };
+  c.n = 5i32;
+  return Holder {
+    counter : c
+  };
+}
+
+fn broken_value_in_a_tuple() -> (Counter, i32) {
+  let mut c = Counter {
+    n : 0i32, cap : 0i32
+  };
+  c.n = 5i32;
+  return (c, 1i32);
+}
+
+fn broken_value_in_an_enum_value() -> Option<Counter> {
+  let mut c = Counter {
+    n : 0i32, cap : 0i32
+  };
+  c.n = 5i32;
+  return Option<Counter>::Some(c);
+}
+
+fn broken_behind_a_mut_field(mut w : Wrapper) -> void {
+  w.r.n = -1i32;
+}
+
+fn main() -> i32 {
+  return 0;
+}
+
+// CHECK: Error[E8019] at {{.*}}.vx:40:11: the compiler cannot prove the invariant `(0 <= n) && (n <= cap)` of `Counter` for `x` at this `return`
+// CHECK: Error[E8019] at {{.*}}.vx:47:15: {{.*}} of `Counter` for `c` at this `return`
+// CHECK: Error[E8019] at {{.*}}.vx:46:4: {{.*}} of `Counter` for `c` at this `return`
+// CHECK: Error[E8019] at {{.*}}.vx:57:5: {{.*}} of `Counter` for `y` at this `return`
+// CHECK: Error[E8019] at {{.*}}.vx:70:10: {{.*}} of `Counter` for `c` before this call to `k`
+// CHECK: Error[E8019] at {{.*}}.vx:82:10: {{.*}} of `Counter` for `c` before this call to `r`
+// CHECK: Error[E8019] at {{.*}}.vx:90:10: {{.*}} of `Counter` for `c` in this struct literal
+// CHECK: Error[E8019] at {{.*}}.vx:100:10: {{.*}} of `Counter` for `c` in this tuple
+// CHECK: Error[E8019] at {{.*}}.vx:108:10: {{.*}} of `Counter` for `c` in this enum value
+// CHECK: Error[E8019] at {{.*}}.vx:111:4: {{.*}} of `Counter` for `w.r` at this `return`

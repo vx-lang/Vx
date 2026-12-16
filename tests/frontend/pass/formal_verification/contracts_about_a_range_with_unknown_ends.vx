@@ -1,0 +1,122 @@
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc %s --action emit-mlir -j 2 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// `range(a, b).all(..)` and `.any(..)` whose ends are not constants. The prover keeps each one as
+// one fact, and each proof writes it out for the numbers that the proof reads: the index of each
+// element that it reads, and the start of the range. A goal `all` holds when it holds for one
+// number with a new name. `contracts_about_a_range_with_unknown_ends_that_do_not_hold.vx` has the
+// proofs that the prover must refuse.
+
+import core::iter;
+
+// The element `a[j]` is in the range.
+fn _inside(a : &Tensor<i64, [8]>, n : i64, j : usize) -> i64
+requires range(0, n).all(| i : i64 | a[i as usize] < 10)
+requires (j as i64) < n
+ensures return < 10 {
+  return a[j];
+}
+
+// A parameter as the end. The prover writes the range out for `a[0]`.
+fn _a_parameter_end(a : &Tensor<i64, [4]>, n : i64) -> i64
+requires n == 4
+requires range(0, n).all(| i : i64 | a[i as usize] < 10)
+ensures return < 10 {
+  return a[0];
+}
+
+// 2000 numbers are more than the prover writes out for constant ends, so the range stays one fact.
+fn _many(a : &Tensor<i64, [4]>) -> i64
+requires range(0, 2000).all(| i : i64 | a[0] < 10)
+ensures return < 10 {
+  return a[0];
+}
+
+fn _needs_small(x : i64) -> i64
+requires x < 10 {
+  return x;
+}
+
+// Each pass of the loop reads one element of the range.
+fn _loop_reads(a : &Tensor<i64, [8]>, n : usize) -> i64
+requires n <= 8
+requires range(0, n as i64).all(| i : i64 | a[i as usize] < 10) {
+  for j in 0..n {
+    _needs_small(a[j]);
+  }
+  return 0;
+}
+
+fn _needs_a_prefix(a : &Tensor<i64, [8]>, m : i64) -> i64
+requires range(0, m).all(| i : i64 | a[i as usize] < 10) {
+  return 0;
+}
+
+// The callee needs a shorter range than the caller knows.
+fn _calls_with_a_shorter_range(a : &Tensor<i64, [8]>, n : i64) -> i64
+requires n >= 1 && n <= 8
+requires range(0, n).all(| i : i64 | a[i as usize] < 5) {
+  return _needs_a_prefix(a, n - 1);
+}
+
+// `any` as a goal, from one element.
+fn _some_zero(a : &Tensor<i64, [8]>, n : i64, j : usize) -> i64
+requires (j as i64) < n
+requires a[j] == 0
+ensures range(0, n).any(| i : i64 | a[i as usize] == 0) {
+  return 0;
+}
+
+// `any` as a fact: some number is in the range, so the range is not empty.
+fn _not_empty(a : &Tensor<i64, [8]>, n : i64) -> i64
+requires range(0, n).any(| i : i64 | a[i as usize] < 0)
+ensures n > 0 {
+  return 0;
+}
+
+// An invariant with an unknown end.
+fn _invariant(a : &Tensor<i64, [8]>, n : usize) -> i64
+requires n <= 8
+requires range(0, n as i64).all(| i : i64 | a[i as usize] < 10) {
+  for j in 0..n
+  invariant range(0, n as i64).all(| i : i64 | a[i as usize] < 10) {
+    _needs_small(a[j]);
+  }
+  return 0;
+}
+
+// The variable of the loop as the end. The proof for the next pass knows the type of `j`.
+fn _the_loop_variable_as_the_end(a : &Tensor<i64, [8]>, n : usize) -> i64
+requires n <= 8
+requires range(0, 8).all(| i : i64 | a[i as usize] < 10) {
+  for j in 0..n
+  invariant range(0, j as i64).all(| i : i64 | a[i as usize] < 10) {
+    _needs_small(a[j]);
+  }
+  return 0;
+}
+
+// The inner range names the number of the outer one.
+fn _each_pair(a : &Tensor<i64, [8]>, n : i64) -> i64
+requires n >= 2 && n <= 8
+requires range(0, n).all(| i : i64 | range(0, n).all(| j : i64 | a[i as usize] <= a[j as usize]))
+ensures return <= a[1] {
+  return a[0];
+}
+
+fn _twice(x : i64) -> i64
+ensures return == x + x {
+  return x + x;
+}
+
+// A call in the body gets its name where the proof writes the range out for a number.
+fn _a_call_in_the_range(a : &Tensor<i64, [8]>, n : i64, j : usize) -> i64
+requires range(0, n).all(| i : i64 | _twice(a[i as usize]) < 20)
+requires (j as i64) < n
+ensures return < 20 {
+  return _twice(a[j]);
+}
+
+fn main() -> i32 {
+  return 0;
+}

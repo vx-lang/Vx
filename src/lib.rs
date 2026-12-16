@@ -12,6 +12,12 @@
 // be embedded or tested modularly.
 //
 //===----------------------------------------------------------------------===//
+
+// mimalloc is faster than the system allocator for the many small allocations of a compile. It is
+// here and not in `main.rs`, so every program that uses this library gets it, `intern_bench` too.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 pub mod api_diff;
 pub mod arch;
 pub mod bit_vec;

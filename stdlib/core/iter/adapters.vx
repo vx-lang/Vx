@@ -20,7 +20,7 @@ import core::ops;
 import core::option;
 
 /// An iterator over another one's items with `f` applied to each. Built by `map`.
-struct Map<I, F> {
+pub struct Map<I, F> {
   inner : I,
   f : F,
 }
@@ -61,7 +61,7 @@ impl<I : ExactSizeIterator, U> ExactSizeIterator for Map<I, Closure1<I::Item, U>
   }
 }
 
-struct Filter<I, P> {
+pub struct Filter<I, P> {
   inner : I,
   keep : P,
 }
@@ -107,7 +107,7 @@ impl<I : DoubleEndedIterator> DoubleEndedIterator for Filter<I, Closure1<&I::Ite
 }
 
 /// An iterator over at most `left` items of another. Built by `take`.
-struct Take<I> {
+pub struct Take<I> {
   inner : I,
   left : i64,
 }
@@ -157,7 +157,7 @@ impl<I : DoubleEndedIterator + ExactSizeIterator> DoubleEndedIterator for Take<I
 }
 
 /// An iterator over another's items with the first `drop` of them discarded. Built by `skip`.
-struct Skip<I> {
+pub struct Skip<I> {
   inner : I,
   drop : i64,
 }
@@ -203,7 +203,7 @@ impl<I : DoubleEndedIterator + ExactSizeIterator> DoubleEndedIterator for Skip<I
 }
 
 /// An iterator over every `step`th item of another, starting with its first. Built by `step_by`.
-struct StepBy<I> {
+pub struct StepBy<I> {
   inner : I,
   // How many items to pass over between two handed out: the step less one.
   gap : i64,
@@ -253,7 +253,7 @@ impl<I : DoubleEndedIterator + ExactSizeIterator> DoubleEndedIterator for StepBy
 }
 
 /// An iterator over the items of one iterator, then those of another. Built by `chain`.
-struct Chain<A, B> {
+pub struct Chain<A, B> {
   a : A,
   b : B,
   a_done : bool,
@@ -287,7 +287,7 @@ impl<A : DoubleEndedIterator, B : DoubleEndedIterator> DoubleEndedIterator for C
 }
 
 /// An iterator over another's items for as long as `keep` accepts them. Built by `take_while`.
-struct TakeWhile<I, P> {
+pub struct TakeWhile<I, P> {
   inner : I,
   keep : P,
   done : bool,
@@ -317,7 +317,7 @@ impl<I : Iterator> Iterator for TakeWhile<I, Closure1<&I::Item, bool>> {
 }
 
 /// An iterator over another's items from the first one `skip` refuses. Built by `skip_while`.
-struct SkipWhile<I, P> {
+pub struct SkipWhile<I, P> {
   inner : I,
   skip : P,
   done : bool,
@@ -350,7 +350,7 @@ impl<I : Iterator> Iterator for SkipWhile<I, Closure1<&I::Item, bool>> {
 
 /// An iterator over what `f` answers for another's items, until it answers nothing. Built by
 /// `map_while`.
-struct MapWhile<I, F> {
+pub struct MapWhile<I, F> {
   inner : I,
   f : F,
 }
@@ -371,7 +371,7 @@ impl<I : Iterator, U> Iterator for MapWhile<I, Closure1<I::Item, Option<U>>> {
 }
 
 /// An iterator that hands each of another's items to `f` on its way past. Built by `inspect`.
-struct Inspect<I, F> {
+pub struct Inspect<I, F> {
   inner : I,
   f : F,
 }
@@ -417,7 +417,7 @@ impl<I : ExactSizeIterator> ExactSizeIterator for Inspect<I, Closure1<&I::Item, 
 
 /// An iterator over what `f` answers for another's items while it carries a state between
 /// them, ending where `f` first answers nothing. Built by `scan`.
-struct Scan<I, St, F> {
+pub struct Scan<I, St, F> {
   inner : I,
   state : St,
   f : F,
@@ -442,7 +442,7 @@ impl<I : Iterator, St, B> Iterator for Scan<I, St, Closure2<&mut St, I::Item, Op
 /// `fuse`.
 /// An iterator over copies of the values another iterator's references point at. Built by
 /// `copied`.
-struct Copied<I> {
+pub struct Copied<I> {
   inner : I,
 }
 
@@ -462,7 +462,7 @@ impl<T : Copy, I : Iterator<Item = &T>> Iterator for Copied<I> {
 
 /// An iterator over clones of the values another iterator's references point at. Built by
 /// `cloned`.
-struct Cloned<I> {
+pub struct Cloned<I> {
   inner : I,
 }
 
@@ -480,7 +480,7 @@ impl<T : Clone, I : Iterator<Item = &T>> Iterator for Cloned<I> {
   }
 }
 
-struct Fuse<I> {
+pub struct Fuse<I> {
   inner : I,
   done : bool,
 }
@@ -515,7 +515,7 @@ impl<I : ExactSizeIterator> ExactSizeIterator for Fuse<I> {
 ///
 /// `T` is always `I::Item`: a struct field cannot name `I::Item`, so the item it holds on to
 /// is typed by a parameter of its own, which `peekable` fills in.
-struct Peekable<I, T> {
+pub struct Peekable<I, T> {
   inner : I,
   peeked : Option<T>,
   has_peeked : bool,
@@ -579,7 +579,7 @@ impl<I : ExactSizeIterator> ExactSizeIterator for Peekable<I, I::Item> {
 ///
 /// `U` is what `f` answers, held while its items are handed out, and a parameter of its own
 /// for the reason `Peekable`'s `T` is.
-struct FlatMap<I, F, U> {
+pub struct FlatMap<I, F, U> {
   outer : I,
   f : F,
   front : Option<U>,
@@ -613,7 +613,7 @@ impl<I : Iterator, U : Iterator> Iterator for FlatMap<I, Closure1<I::Item, U>, U
 
 /// An iterator over the items of each of another's items, which are iterators themselves.
 /// Built by `flatten`.
-struct Flatten<I, U> {
+pub struct Flatten<I, U> {
   outer : I,
   front : Option<U>,
 }
@@ -643,7 +643,7 @@ impl<I : Iterator, U : Iterator> Iterator for Flatten<I, U> {
 }
 
 /// An iterator over another's items from the back. Built by `rev`.
-struct Rev<I> {
+pub struct Rev<I> {
   inner : I,
 }
 
@@ -672,7 +672,7 @@ impl<I : DoubleEndedIterator + ExactSizeIterator> ExactSizeIterator for Rev<I> {
 
 /// An iterator over pairs of two others' items, taken in step, ending when either does.
 /// Built by `zip`.
-struct Zip<A, B> {
+pub struct Zip<A, B> {
   a : A,
   b : B,
 }
@@ -729,7 +729,7 @@ DoubleEndedIterator for Zip<A, B> {
 
 /// An iterator over another's items, each paired with how far along it is, counting from zero.
 /// Built by `enumerate`.
-struct Enumerate<I> {
+pub struct Enumerate<I> {
   inner : I,
   count : i64,
 }
@@ -774,7 +774,7 @@ impl<I : DoubleEndedIterator + ExactSizeIterator> DoubleEndedIterator for Enumer
 /// pass starts. The clone is taken here rather than in `cycle`, because a default method of
 /// `Iterator` is checked for every iterator type, and most of them are not `Clone`; this impl
 /// is only checked for the types that are actually cycled.
-struct Cycle<I> {
+pub struct Cycle<I> {
   orig : I,
   cur : Option<I>,
 }

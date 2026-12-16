@@ -43,7 +43,7 @@ import core::default;
 import core::convert;
 
 /// How an atomic operation is ordered with the memory operations around it.
-enum AtomicOrdering {
+pub enum AtomicOrdering {
   // Only the operation itself is atomic, with one exception: a relaxed read is not moved after a
   // write that comes later in its thread, so no value comes out of thin air. The compiler makes
   // each relaxed read an acquire read for this. `-fweak-relaxed-atomics` drops the exception.
@@ -186,7 +186,7 @@ macro_rules stamp_atomic_rmw {
 macro_rules stamp_atomic_int {
   ($name : ident , $t : ident , $mlir : ident , $align : expr) => {
     /// A `$t` that can be read and changed atomically.
-    struct $name {
+    pub struct $name {
       v : SharedCell<$t>,
     }
 
@@ -441,7 +441,7 @@ stamp_atomic_rmw!(AtomicUsize , usize , i64 , fetch_min , umin);
 
 /// A `bool` that can be read and changed atomically. It is held as an `AtomicU8` that is
 /// always 0 or 1, since LLVM has no atomic operation on a single bit.
-struct AtomicBool {
+pub struct AtomicBool {
   v : AtomicU8,
 }
 
@@ -542,7 +542,7 @@ impl From<bool> for AtomicBool {
 
 /// A `*mut T` that can be read and changed atomically. A pointer is `!llvm.ptr` in MLIR
 /// whatever `T` is, so the blocks are those of the atomic integers.
-struct AtomicPtr<T> {
+pub struct AtomicPtr<T> {
   v : SharedCell<*mut T>,
 }
 
@@ -788,7 +788,7 @@ pub fn fence(order : AtomicOrdering) -> void {
 }
 
 /// Which threads a `scoped_fence` orders memory for. A smaller scope is a cheaper fence.
-enum FenceScope {
+pub enum FenceScope {
   // The passes of one block of an `across` loop.
   Block,
   // Every thread on the device, which is what a kernel usually needs.

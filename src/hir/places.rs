@@ -39,10 +39,57 @@ pub const ANY_INDEX: &str = "[?]";
 /// dimension, so an index after it, `q[1..3][1]`, picks a row of `q` again, not a column.
 pub const RANGE_INDEX: &str = "[..]";
 
+/// The path element of a reshape or a broadcast, `q.reshape(..)`: all of `q`, in another shape.
+/// An index into it counts in that shape, not in the shape of `q`, so nothing goes after it.
+pub const OTHER_SHAPE: &str = "[*]";
+
+/// The path element of a reshape whose rows have `view_row` elements, of a tensor whose rows
+/// have `owner_row` elements. A number index into the reshape whose elements are all in one row
+/// of the tensor becomes that row: `v[2]` of `v = m.reshape([4, 2])`, with `m` of shape `[2, 4]`,
+/// is in `m[1]`. Any other element after it makes it [`OTHER_SHAPE`].
+pub fn reshape_element(owner_row: u64, view_row: u64) -> String {
+    format!("[*{owner_row}/{view_row}]")
+}
+
+/// Whether `elem` is [`OTHER_SHAPE`] or a [`reshape_element`].
+fn is_other_shape(elem: &str) -> bool {
+    elem.starts_with("[*")
+}
+
+/// The row of the tensor that the index `index` picks in the reshape `reshape`, a
+/// [`reshape_element`], when the index is a number and its elements are all in one row.
+fn row_of_reshape(reshape: &str, index: &str) -> Option<String> {
+    let (owner, view) = reshape
+        .strip_prefix("[*")?
+        .strip_suffix(']')?
+        .split_once('/')?;
+    let (owner, view) = (owner.parse::<u64>().ok()?, view.parse::<u64>().ok()?);
+    let k = index
+        .strip_prefix('[')?
+        .strip_suffix(']')?
+        .parse::<u64>()
+        .ok()?;
+    let start = k.checked_mul(view)?;
+    let row = start.checked_div(owner)?;
+    (start % owner + view <= owner).then(|| format!("[{row}]"))
+}
+
 /// Add `elem` to the end of `path`. An index after a range is a row of the same dimension, so
-/// it joins the range into [`ANY_INDEX`], and a range after a range stays a range.
+/// it joins the range into [`ANY_INDEX`], and a range after a range stays a range. An index
+/// after a reshape becomes a row of the tensor, as [`reshape_element`] says, and nothing more
+/// goes after it.
 pub fn push_path_element<T: AsRef<str> + From<String>>(path: &mut Vec<T>, elem: String) {
     if let Some(last) = path.last_mut() {
+        if is_other_shape(last.as_ref()) {
+            match row_of_reshape(last.as_ref(), &elem) {
+                Some(row) => {
+                    *last = T::from(row);
+                    path.push(T::from(OTHER_SHAPE.to_string()));
+                }
+                None => *last = T::from(OTHER_SHAPE.to_string()),
+            }
+            return;
+        }
         if last.as_ref() == RANGE_INDEX && elem.starts_with('[') {
             if elem != RANGE_INDEX {
                 *last = T::from(ANY_INDEX.to_string());
@@ -76,13 +123,15 @@ pub fn base_and_path(e: &Expr) -> Option<(Symbol, Vec<Symbol>)> {
 /// Whether two projection paths under the **same** root may name overlapping memory: true when
 /// one is a prefix of the other (`[inner]` vs `[inner, v]`) or they match at every shared level.
 /// Distinct fields (`[x]` vs `[y]`) and distinct constant indices (`[[0]]` vs `[[1]]`) are
-/// disjoint; [`ANY_INDEX`] matches any element. Generic over the path element so the checker's
-/// `[String]` and the lowerer's [`Symbol`] paths share it. Returning `true` for paths that are in
-/// fact disjoint is always the safe direction: it withholds a `noalias` or reports a conflict.
+/// disjoint; [`ANY_INDEX`], [`OTHER_SHAPE`] and a [`reshape_element`] match any element. Generic
+/// over the path element so the checker's `[String]` and the lowerer's [`Symbol`] paths share it.
+/// Returning `true` for paths that are in fact disjoint is always the safe direction: it
+/// withholds a `noalias` or reports a conflict.
 pub fn paths_may_alias<T: AsRef<str>>(a: &[T], b: &[T]) -> bool {
     a.iter().zip(b).all(|(x, y)| {
         let (x, y) = (x.as_ref(), y.as_ref());
-        x == y || [ANY_INDEX, RANGE_INDEX].contains(&x) || [ANY_INDEX, RANGE_INDEX].contains(&y)
+        let any = |e: &str| e == ANY_INDEX || e == RANGE_INDEX || is_other_shape(e);
+        x == y || any(x) || any(y)
     })
 }
 

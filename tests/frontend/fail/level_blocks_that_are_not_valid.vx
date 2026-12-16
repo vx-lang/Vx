@@ -1,0 +1,110 @@
+//===- level_blocks_that_are_not_valid.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Each file has one `pub { }` or `pkg { }` block that is not valid. An item in a block gets the
+// level of the block, so it cannot write its own. Blocks do not nest, and hold no impl. A method
+// of a trait impl has the level of the trait, so it cannot be in a block.
+//
+// RUN: split-file %s %t
+// RUN: not vxc %t/own_level.vx 2>&1 | FileCheck %s --check-prefix=OWN
+// RUN: not vxc %t/own_level_of_a_struct.vx 2>&1 | FileCheck %s --check-prefix=OWNTYPE
+// RUN: not vxc %t/nested.vx 2>&1 | FileCheck %s --check-prefix=NESTED
+// RUN: not vxc %t/an_impl.vx 2>&1 | FileCheck %s --check-prefix=IMPL
+// RUN: not vxc %t/trait_impl.vx 2>&1 | FileCheck %s --check-prefix=TRAIT
+// RUN: not vxc %t/no_end.vx 2>&1 | FileCheck %s --check-prefix=END
+// RUN: not vxc %t/no_end_in_impl.vx 2>&1 | FileCheck %s --check-prefix=INIMPL
+// RUN: not vxc %t/ws.vx 2>&1 | FileCheck %s --check-prefix=WS
+// RUN: not vxc %t/doc.vx 2>&1 | FileCheck %s --check-prefix=DOC
+//
+// OWN: Error at {{.*}}own_level.vx:2:3: an item in a `pub { }` block gets the level of the block. Remove `pkg`, or move the item out of the block
+// OWNTYPE: Error at {{.*}}own_level_of_a_struct.vx:2:3: an item in a `pkg { }` block gets the level of the block. Remove `pub`, or move the item out of the block
+// NESTED: Error at {{.*}}nested.vx:2:3: a `pkg { }` block cannot be in a `pub { }` block
+// IMPL: Error at {{.*}}an_impl.vx:4:3: a `pub { }` block can hold only functions, structs, enums, traits and constants
+// TRAIT: Error at {{.*}}trait_impl.vx:8:3: a method of a trait impl has the level of the trait, so it cannot be in a block with a level
+// END: Error at {{.*}}no_end.vx:1:1: this `pkg {` block has no `}`
+// INIMPL: Error at {{.*}}no_end_in_impl.vx:4:3: this `pub {` block has no `}`
+// WS: Error at {{.*}}ws.vx:1:1: `ws` needs a workspace group, and Vx has no manifest to declare one yet. Write `pkg` or `pub`
+// DOC: Error at {{.*}}doc.vx:2:1: a doc comment cannot be on a block. Write it on an item in the block
+
+//--- own_level.vx
+pub {
+  pkg fn one() -> i64 {
+    return 1;
+  }
+}
+
+//--- nested.vx
+pub {
+  pkg {
+    fn one() -> i64 {
+      return 1;
+    }
+  }
+}
+
+//--- own_level_of_a_struct.vx
+pkg {
+  pub struct Point {
+    x : i64,
+  }
+}
+
+//--- an_impl.vx
+struct Point {}
+
+pub {
+  impl Point {
+    fn zero() -> i64 {
+      return 0;
+    }
+  }
+}
+
+//--- trait_impl.vx
+trait Size {
+  fn size(self : &Self) -> i64;
+}
+
+struct Point {}
+
+impl Size for Point {
+  pub {
+    fn size(self : &Point) -> i64 {
+      return 0;
+    }
+  }
+}
+
+//--- no_end.vx
+pkg {
+  fn one() -> i64 {
+    return 1;
+  }
+
+//--- no_end_in_impl.vx
+struct Point {}
+
+impl Point {
+  pub {
+    fn zero() -> i64 {
+      return 0;
+    }
+
+//--- ws.vx
+ws {
+  fn one() -> i64 {
+    return 1;
+  }
+}
+
+//--- doc.vx
+/// The functions of the API.
+pub {
+  fn one() -> i64 {
+    return 1;
+  }
+}

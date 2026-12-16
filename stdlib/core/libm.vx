@@ -1085,7 +1085,7 @@ pub fn libm_log1p_bf16(x : bf16) -> bf16 {
 
 /// `(-1)^negative * 2^exponent * mantissa`, where the mantissa is the 128-bit integer
 /// `hi * 2^64 + lo`. Normalized when the mantissa is zero or its top bit is set.
-struct LibmDyadic128 {
+pub struct LibmDyadic128 {
   negative : bool,
   exponent : i32,
   hi : u64,
@@ -1873,7 +1873,7 @@ const LIBM_SIN_K_PI_OVER_32 : Tensor<f64, [64]> = [
 /// to 2^45 two of them are enough, and beyond that `small_range_reduction` would lose the
 /// integer bits, so `large_range_reduction` first drops the part of the product that only
 /// adds whole multiples of 64.
-struct LibmTrigReduced {
+pub struct LibmTrigReduced {
   k : i64,
   y : f64,
 }
@@ -1925,7 +1925,7 @@ pub fn libm_trig_reduce(xd : f64, x_abs : u32) -> LibmTrigReduced {
 
 /// `sin(k * pi / 32)`, `cos(k * pi / 32)`, `sin(y * pi / 32)` and `cos(y * pi / 32) - 1` for the
 /// reduced argument: `sincosf_eval` from `sincosf_utils.h`.
-struct LibmSinCosParts {
+pub struct LibmSinCosParts {
   sin_k : f64,
   cos_k : f64,
   sin_y : f64,
@@ -2384,7 +2384,7 @@ pub fn libm_atanf(x : f32) -> f32 {
 
 /// A double-double: `hi + lo`, with `|lo|` at most half a unit in the last place of `hi`.
 /// LLVM libc's `DoubleDouble`, from `FPUtil/double_double.h`.
-struct LibmDoubleDouble {
+pub struct LibmDoubleDouble {
   hi : f64,
   lo : f64,
 }
@@ -3653,7 +3653,7 @@ pub fn libm_sqrt_f32(x : f32) -> f32 {
 // the double-precision logarithms. Every operation wraps modulo 2^128.
 
 /// `hi * 2^64 + lo` read as a signed 128-bit integer.
-struct LibmI128 {
+pub struct LibmI128 {
   hi : u64,
   lo : u64,
 }
@@ -3742,7 +3742,7 @@ pub fn libm_dyadic_from_parts(negative : u64, exponent : u64, hi : u64, lo : u64
 
 /// `RD` from `common_constants.h`: the range reduction factors `r` of the double-precision
 /// logarithms, chosen so that `r * m - 1` is exact.
-const LIBM_COMMON_RD : Tensor<f64, [128]> = [
+pub const LIBM_COMMON_RD : Tensor<f64, [128]> = [
   1.0, 0.9921875, 0.984375, 0.9765625,
   0.96875, 0.9609375, 0.953125, 0.9453125,
   0.9375, 0.93359375, 0.92578125, 0.91796875,
@@ -4550,7 +4550,7 @@ const LIBM_LOG_BIG_COEFFS : Tensor<u64, [12]> = [
 
 /// The result of `libm_log_range_reduction`: the sum of the table values it added, and the
 /// reduced argument.
-struct LibmLogReduced {
+pub struct LibmLogReduced {
   sum : LibmDyadic128,
   v : LibmDyadic128,
 }
@@ -7232,7 +7232,7 @@ pub fn libm_f64_scale(x : f64, hi : i32) -> f64 {
 
 /// The result of `libm_exp_ziv_denorm`: `ok` is false when the error bound does not decide the
 /// rounding.
-struct LibmZivResult {
+pub struct LibmZivResult {
   ok : bool,
   value : f64,
 }
@@ -7386,7 +7386,7 @@ pub fn libm_exp2_128(dx : f64, hi : i32, idx1 : i64, idx2 : i64) -> f64 {
 
 /// The reduction `exp2` and its subnormal path share: `k = round(x * 2^12)`, and the fast
 /// pass's `exp_mid` and `lo`.
-struct LibmExp2Reduced {
+pub struct LibmExp2Reduced {
   hi : i32,
   idx1 : i64,
   idx2 : i64,
@@ -7929,7 +7929,7 @@ pub fn libm_dd_div(a : LibmDoubleDouble, b : LibmDoubleDouble) -> LibmDoubleDoub
 
 /// The result of reducing `x` by multiples of pi/128: `x = k pi / 128 + u`, with `|u|` at most
 /// about pi/256. For a large `x`, the pieces the 128-bit pass needs to redo the reduction.
-struct LibmTrig64Reduced {
+pub struct LibmTrig64Reduced {
   k : i64,
   u : LibmDoubleDouble,
   idx : i64,
@@ -8080,7 +8080,7 @@ pub fn libm_trig64_coeff_f128(which : i32, i : i64) -> LibmDyadic128 {
 
 /// `sin(u)` and `cos(u)` as double-doubles, and the bound on their error: `sincos_eval` from
 /// `sincos_eval.h`, Taylor polynomials in `u.hi` with `u.lo` added to first order.
-struct LibmSinCos {
+pub struct LibmSinCos {
   sin_u : LibmDoubleDouble,
   cos_u : LibmDoubleDouble,
   err : f64,
@@ -8688,7 +8688,7 @@ pub fn libm_pi_f128() -> LibmDyadic128 {
 /// `asin(x) / x` as a double-double for `u = x^2` (or the reduced argument of the larger
 /// range), from row `round(32 u.hi)` of `LIBM_ASIN_COEFFS`: `asin_eval` from `asin_utils.h`.
 /// `err` is the error bound so far, which it scales by the size of the reduced argument.
-struct LibmAsinEval {
+pub struct LibmAsinEval {
   p : LibmDoubleDouble,
   err : f64,
 }
@@ -8742,7 +8742,7 @@ pub fn libm_asin_eval_f128(u : LibmDyadic128, idx : i64) -> LibmDyadic128 {
 
 /// The reduced argument of the 128-bit pass for `|x| < 1/2`: `u = x^2 - idx / 64` with
 /// `idx = round(64 x^2)`, from `x^2` as a double-double. Its `idx` comes back in `k`.
-struct LibmAsinSmall128 {
+pub struct LibmAsinSmall128 {
   u : LibmDyadic128,
   idx : i64,
 }
@@ -8760,7 +8760,7 @@ pub fn libm_asin_small_f128(x_sq : LibmDoubleDouble) -> LibmAsinSmall128 {
 /// For `1/2 <= |x| < 1`, `asin(|x|) = pi/2 - 2 asin(sqrt(u))` with `u = (1 - |x|) / 2`. This
 /// holds the pieces both `asin` and `acos` need: `v = sqrt(u)` as `vh / 2 + vl / 2`, and the
 /// double-double `2 sqrt(u) * asin(sqrt(u)) / sqrt(u)` with its error bound.
-struct LibmAsinLarge {
+pub struct LibmAsinLarge {
   u : f64,
   v_hi : f64,
   h : f64,
@@ -9468,7 +9468,7 @@ pub fn libm_exp10_dd(x : f64, kd : f64, exp_mid : LibmDoubleDouble) -> LibmDoubl
 
 /// The reduction `exp10` and its subnormal path share: `k = round(x * log2(10) * 2^12)`, and
 /// the fast pass's `exp_mid` and `lo`.
-struct LibmExp10Reduced {
+pub struct LibmExp10Reduced {
   kd : f64,
   hi : i32,
   idx1 : i64,
@@ -9947,7 +9947,7 @@ pub fn libm_u64_trailing_zeros(a : u64) -> u64 {
 }
 
 /// A 256-bit unsigned integer as four 64-bit words, `w0` the lowest: LLVM libc's `UInt<256>`.
-struct LibmU256 {
+pub struct LibmU256 {
   w0 : u64,
   w1 : u64,
   w2 : u64,
@@ -9988,7 +9988,7 @@ pub fn libm_u256_word(a : LibmU256, i : i64) -> u64 {
 }
 
 /// The sum of `a` and `b` and whether it carried out of the top word.
-struct LibmU256Carry {
+pub struct LibmU256Carry {
   v : LibmU256,
   carry : bool,
 }
@@ -10144,7 +10144,7 @@ pub fn libm_u256_any_below(a : LibmU256, p : u64) -> bool {
 }
 
 /// The running two-word sum of `quick_mul_hi`, with the carries out of it counted.
-struct LibmMulAcc {
+pub struct LibmMulAcc {
   acc : u128,
   carry : u64,
 }
@@ -10255,7 +10255,7 @@ pub fn libm_dyadic_mantissa(d : LibmDyadic128) -> u128 {
 
 /// `(-1)^negative * 2^exponent * m`, with `m` a 256-bit integer: LLVM libc's
 /// `DyadicFloat<256>`, which the last pass of `pow` uses.
-struct LibmDyadic256 {
+pub struct LibmDyadic256 {
   negative : bool,
   exponent : i32,
   m : LibmU256,
@@ -10470,7 +10470,7 @@ pub fn libm_pow64_ziv_denorm(hi : i32, mid : f64, lo : f64, err0 : f64, negative
 /// What `pow` answers for the inputs `check_special_inputs` of `pow_utils.h` settles: x or y
 /// with mostly zero mantissa bits, such as zeros, ones, powers of two and NaNs. `has` is false
 /// when the general path must answer.
-struct LibmMaybeF64 {
+pub struct LibmMaybeF64 {
   has : bool,
   value : f64,
 }
@@ -10567,7 +10567,7 @@ pub fn libm_pow64_special(x : f64, y : f64) -> LibmMaybeF64 {
 /// The state `pow` carries out of `check_exceptional_cases` in `pow_utils.h`: the answer when it
 /// has one, else `x` and `y` (made positive, or moved in range), `x`'s exponent and mantissa (a
 /// subnormal normalized), and the result's sign.
-struct LibmPow64State {
+pub struct LibmPow64State {
   has : bool,
   value : f64,
   x : f64,
@@ -10662,7 +10662,7 @@ pub fn libm_pow64_exceptional(s0 : LibmPow64State) -> LibmPow64State {
 /// The exact value of `x^y`, as `m * 2^e`, when it has one with at most 54 bits in `m`:
 /// `is_exact_rounding_boundary` from `pow_utils.h`. Such a value can lie exactly halfway between
 /// two doubles, which an error bound can never decide.
-struct LibmPow64Exact {
+pub struct LibmPow64Exact {
   ok : bool,
   m : u64,
   e : i32,
@@ -11272,7 +11272,7 @@ pub fn libm_pow(x0 : f64, y0 : f64) -> f64 {
 /// `e^a` as `2^hi * m`, with `m` a double-double between about 0.7 and 1.5, for `|a|` below about
 /// 745: the reduction and double-double pass of `libm_exp`, without scaling by `2^hi`, so that a
 /// value past the largest double can still be divided.
-struct LibmExpParts {
+pub struct LibmExpParts {
   hi : i32,
   m : LibmDoubleDouble,
 }

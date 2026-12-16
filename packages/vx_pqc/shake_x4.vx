@@ -167,7 +167,7 @@ fn word_at(m : &Slice<u8>, i : i32) -> u64 {
 /// Four SHAKE sponges that take four messages of the same length at once. Make them with
 /// `shake128` or `shake256`. Give them the messages with `absorb`, and then read the four
 /// outputs with `squeeze`.
-struct KeccakX4 {
+pub struct KeccakX4 {
   // Element i holds lane i of the four states.
   lanes : Vec<<4 x u64>>,
   // The bytes that each sponge takes or gives between two permutations.

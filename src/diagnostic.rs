@@ -643,15 +643,20 @@ pub enum DiagnosticCode {
     /// it there. A second call of it is E4001.
     E4017,
     /// A broadcast, or a view made from one, where the elements of a tensor must be in one block
-    /// of memory: an argument of a function, an input of an `mlir!` block, or the tensor of
-    /// `reshape` or `transpose`. `t.broadcast([3, 4])` repeats the elements of `t` and does not
-    /// copy them. Pass a copy, made with `.clone()`.
+    /// of memory: an argument of a function, an input of an `mlir!` block, a tensor that a
+    /// closure captures, or the tensor of `reshape` or `transpose`. `t.broadcast([3, 4])`
+    /// repeats the elements of `t` and does not copy them. Pass a copy, made with `.clone()`.
     E4018,
     /// A write through a broadcast, or through a view made from one: an assignment to an element
     /// or a row of it, or a `&mut` borrow of it. Each element of the tensor shows at many indexes
     /// of the broadcast, so one write would change all of them. A broadcast is read-only, as in
     /// NumPy. Write to the tensor itself, or to a copy made with `.clone()`.
     E4019,
+    /// A compound assignment such as `v += x` to a variable that a `let` made a view. Such a view
+    /// is a row `q[i]`, a field `h.t`, `q.reshape(..)`, or a view of memory from a pointer. `+=` changes the
+    /// elements of a tensor in place, and a view does not own its elements. Change the tensor
+    /// that owns them (`q += x`), or give the variable a new tensor with `v = v + x`.
+    E4020,
 
     // --- Safety Errors (E5xxx) ---
     /// Unsafe function call outside unsafe block. `Tensor<..>::uninit()` is one: its elements
@@ -679,8 +684,13 @@ pub enum DiagnosticCode {
     /// function, an associated function or a method with no `pub` is private to its file, as
     /// in Rust. A `pkg` function is visible to the files of its package only. So a
     /// library can keep a helper that only its own code may call, such as one that reads
-    /// through a raw pointer.
+    /// through a raw pointer. A struct, an enum, a trait or a constant has a level too, and a
+    /// file that the level does not reach cannot name it.
     E5005,
+    /// A signature that names a type, a trait or a constant that is less visible than the
+    /// signature, such as a `pub fn` that takes a `pkg` struct. A caller could then hold a value
+    /// of a type that it cannot name. A method of a type is no more visible than the type.
+    E5006,
 
     // --- Topology/Hardware Errors (E6xxx) ---
     /// Topology mismatch in function call
@@ -1002,6 +1012,17 @@ pub enum DiagnosticCode {
     /// program to the next, so the block writes the struct type in full, such as
     /// `!llvm.struct<(i64, i64)>`.
     E8018,
+    /// The compiler cannot prove the invariant of a type in the file that declares the type. A
+    /// function of that file assumes the invariant for each value of the type that it gets. At
+    /// each `return`, the invariant must hold again for the value that the function returns, and
+    /// for each value behind a `&mut` parameter. Each struct literal of the type must also give a
+    /// value for which the invariant holds. Add a check, such as an `if` that stops the program,
+    /// so that the compiler knows the invariant holds.
+    E8019,
+    /// A call of a function with `without invariant` from another file. Such a function gets and
+    /// gives back values whose invariant may not hold, so only the file that declares it can call
+    /// it. Code in another file calls a function of that file without the clause.
+    E8020,
 }
 
 impl std::fmt::Display for DiagnosticCode {

@@ -87,7 +87,7 @@ const SHA512_STARTS : Tensor<u64, [32]> = [
 
 /// SHA-224 or SHA-256. Make one with `Sha256::sha224` or `Sha256::sha256`. Give it the message with
 /// `absorb`, and then get the hash with `finish`.
-struct Sha256 {
+pub struct Sha256 {
   h : Tensor<u32, [8]>,
   block : Tensor<u8, [64]>,
   // The bytes in `block`.
@@ -229,7 +229,7 @@ impl Sha256 {
 /// SHA-384, SHA-512, SHA-512/224 or SHA-512/256. Make one with `Sha512::sha384` and the other
 /// functions of the same form. Give it the message with `absorb`, and then get the hash with
 /// `finish`.
-struct Sha512 {
+pub struct Sha512 {
   h : Tensor<u64, [8]>,
   block : Tensor<u8, [128]>,
   // The bytes in `block`.

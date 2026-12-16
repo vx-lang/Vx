@@ -1,0 +1,85 @@
+//===- a_program_reads_random_bytes.vx - Vx Compiler -------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `main` gets the right to read random bytes from the operating system in `root.entropy`, and
+// passes `&root.entropy` to the function that makes a key. Two keys of 32 bytes differ.
+// `fill` adds bytes after the ones that a vector holds, and keeps those. A request for 4096
+// bytes gets bytes in each part of 256 bytes, because macOS gives at most 256 bytes a call.
+// The checks of randomness fail by chance with a probability below 2^-200.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: key of 32 bytes
+// CHECK-NEXT: two keys differ: true
+// CHECK-NEXT: fill keeps the old bytes: true, and adds 5: true
+// CHECK-NEXT: fill of 0 bytes adds none: true
+// CHECK-NEXT: 4096 bytes, each part of 256 bytes has a byte that is not 0: true
+// CHECK-NEXT: at least 200 of the 256 values of a byte appear: true
+import std::entropy;
+import std::root;
+import std::vec;
+
+// A key of 32 random bytes. A function needs an `&Entropy` to read random bytes.
+fn new_key(entropy : &Entropy) -> Vec<u8> {
+  return entropy.bytes(32);
+}
+
+fn same(a : &Vec<u8>, b : &Vec<u8>) -> bool {
+  if a.len() != b.len() {
+    return false;
+  }
+  for i in 0..a.len() {
+    if a[i] != b[i] {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn main(root : Root) -> i32 {
+  let first = new_key(&root.entropy);
+  let second = new_key(&root.entropy);
+  println!("key of {} bytes", first.len());
+  println!("two keys differ: {}", !same(&first, &second));
+
+  let mut v = Vec<u8>::new();
+  v.push(7u8);
+  v.push(9u8);
+  root.entropy.fill(&mut v, 5);
+  println!("fill keeps the old bytes: {}, and adds 5: {}", v[0] == 7u8 && v[1] == 9u8, v.len() == 7);
+  root.entropy.fill(&mut v, 0);
+  println!("fill of 0 bytes adds none: {}", v.len() == 7);
+
+  let big = root.entropy.bytes(4096);
+  let mut every_part = big.len() == 4096;
+  for part in 0..16 {
+    let mut any = false;
+    for i in 0..256 {
+      if big[256 * part + i] != 0u8 {
+        any = true;
+      }
+    }
+    every_part = every_part && any;
+  }
+  println!("4096 bytes, each part of 256 bytes has a byte that is not 0: {}", every_part);
+
+  let mut seen = Vec<bool>::new();
+  for _i in 0..256 {
+    seen.push(false);
+  }
+  for i in 0..big.len() {
+    let _old = seen.set(i32::from(big[i]), true);
+  }
+  let mut values = 0;
+  for i in 0..256 {
+    if seen[i] {
+      values = values + 1;
+    }
+  }
+  println!("at least 200 of the 256 values of a byte appear: {}", values >= 200);
+  return 0;
+}

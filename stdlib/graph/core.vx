@@ -17,7 +17,7 @@ pub fn graph_inf() -> i32 {
   return 1000000000;
 }
 
-struct Graph {
+pub struct Graph {
   n: i32,
   adj: Vec<i32>,
 }
