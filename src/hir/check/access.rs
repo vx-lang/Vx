@@ -2132,6 +2132,8 @@ impl<'a> TypeChecker<'a> {
                 path: Vec::new(),
             },
         );
+        // A write through the holder changes what `from` points at, as after `&mut *from`.
+        self.note_a_change_behind(from.to_string());
     }
 
     fn record_result_borrow(&mut self, base: &str, path: Vec<String>, is_mut: bool) {
