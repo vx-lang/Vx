@@ -9,7 +9,8 @@
 // `vxc --audit`: the facts that the compiler trusts without a proof. Each `assume`, each pointer
 // clause that a call in `unsafe` code trusts, each `ensures` of a function in an `extern` block,
 // and each `requires` of an `extern fn`, which C code can call with no proof. A1 in
-// docs/discussions/contracts_for_extern_and_unsafe_code.md has the design.
+// docs/discussions/contracts_for_extern_and_unsafe_code.md has the design. The audit also lists
+// each call of `declassify`, which makes a secret value of `core::ct` public.
 //
 //===----------------------------------------------------------------------===//
 
@@ -163,10 +164,10 @@ pub fn trusted_invariant_clauses(program: &Program) -> Vec<Trusted> {
     found
 }
 
-/// A kind of trusted code: code that the compiler does not check, and that a review reads. Code
-/// with none of these cannot forge a capability. `InvariantClause` is a clause of a type
-/// invariant that the compiler does not prove. The audit counts it, and `--no-trusted-code` does
-/// not refuse it.
+/// A kind of code that a review reads. Each kind but `Declassify` is trusted code: code that the
+/// compiler does not check. Code with none of those cannot forge a capability. `InvariantClause`
+/// is a clause of a type invariant that the compiler does not prove. The audit counts it, and
+/// `--no-trusted-code` does not refuse it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TrustedCode {
     UnsafeBlock,
@@ -176,6 +177,9 @@ pub enum TrustedCode {
     ExternImpl,
     UnsafeImpl,
     InvariantClause,
+    /// A call of `declassify`, which makes a secret value of `core::ct` public. The compiler
+    /// checks it, so `--no-trusted-code` allows it.
+    Declassify,
 }
 
 impl TrustedCode {
@@ -189,14 +193,21 @@ impl TrustedCode {
             TrustedCode::ExternImpl => ("`extern impl`", "`extern impl`"),
             TrustedCode::UnsafeImpl => ("`unsafe impl`", "`unsafe impl`"),
             TrustedCode::InvariantClause => ("`invariant` clause", "`invariant` clauses"),
+            TrustedCode::Declassify => ("call of `declassify`", "calls of `declassify`"),
         };
         format!("{n} {}", if n == 1 { one } else { many })
     }
 }
 
+/// Whether a call of `name` calls `declassify`, as `s.declassify()` or `Secret<u8>::declassify(s)`
+/// does. The audit goes by the name, so it also lists a method of another type with this name.
+fn is_declassify(name: &str) -> bool {
+    name.rsplit("::").next() == Some("declassify")
+}
+
 /// Each use of trusted code in `program`: an `unsafe` block or an `unsafe fn` that the program
-/// wrote, an `mlir!` block, an `extern` function, an `extern impl` and an `unsafe impl`. The
-/// span of each has the expansion id of its first token.
+/// wrote, an `mlir!` block, an `extern` function, an `extern impl` and an `unsafe impl`. Also
+/// each call of `declassify`. The span of each has the expansion id of its first token.
 fn sites(program: &Program) -> Vec<(TrustedCode, Span, String)> {
     let mut found = Vec::new();
     let mut add = |kind: TrustedCode, span: Span, what: String| found.push((kind, span, what));
@@ -262,14 +273,23 @@ fn sites(program: &Program) -> Vec<(TrustedCode, Span, String)> {
             Expr::InlineMlir(m) if crate::hir::check::safe_mlir::unverified(m).is_some() => {
                 add(TrustedCode::MlirBlock, m.span, "an `mlir!` block".into())
             }
+            Expr::MethodCall(m) if is_declassify(&m.method_name) => {
+                add(TrustedCode::Declassify, m.span, DECLASSIFY.into())
+            }
+            Expr::FunctionCall(c) if is_declassify(&c.name) => {
+                add(TrustedCode::Declassify, c.span, DECLASSIFY.into())
+            }
             _ => {}
         });
     }
     found
 }
 
-/// Each use of trusted code in `program`, in the file of the module that wrote it, and that
-/// module. See `sites`.
+/// The line of the audit for a call of `declassify`.
+const DECLASSIFY: &str = "a call of `declassify` makes a secret value public";
+
+/// Each use of trusted code in `program`, and each call of `declassify`, in the file of the
+/// module that wrote it, and that module. See `sites`.
 pub fn trusted_code<'p>(
     program: &'p Program,
     modules: &Modules<'p>,
@@ -278,11 +298,15 @@ pub fn trusted_code<'p>(
     sites
         .map(|(kind, at, what)| {
             let (writer, place) = written(program, at, modules);
+            let what = match kind {
+                TrustedCode::Declassify => what,
+                _ => format!("trusted code: {what}"),
+            };
             let trusted = Trusted {
                 file: file_name(writer),
                 line: place.line,
                 column: place.column,
-                what: format!("trusted code: {what}"),
+                what,
             };
             (kind, trusted, writer)
         })
@@ -315,6 +339,7 @@ pub fn refused_trusted_code(programs: &[Program]) -> Vec<crate::diagnostic::Diag
     let mut found = Vec::new();
     for program in programs {
         let mut sites: Vec<(Span, String)> = (sites(program).into_iter())
+            .filter(|(kind, _, _)| *kind != TrustedCode::Declassify)
             .map(|(_, at, what)| (at, what))
             .collect();
         for (clause, name, at) in exported_requires(program) {

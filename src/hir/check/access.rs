@@ -450,7 +450,11 @@ impl<'a> TypeChecker<'a> {
                     // semantically dead `&mut x` does not spuriously block reading `x` (#276). `live_borrows`
                     // sweeps first; the `!self.speculating` gate keeps speculative checks from mutating borrow state.
                     for b in &self.borrow.live_borrows(name.as_ref()).to_vec() {
-                        if b.is_mut {
+                        // A part of the value of a `let` may read what an earlier part borrows,
+                        // but not write it.
+                        let read_of_a_reserved_place =
+                            !self.checking_assign_lhs && self.borrow.held_by_pending_let(b);
+                        if b.is_mut && !read_of_a_reserved_place {
                             self.errors.error_with_code(
                                 crate::diagnostic::DiagnosticCode::E4002,
                                 format!(
@@ -1035,7 +1039,14 @@ impl<'a> TypeChecker<'a> {
                         // so reading a field after its `&mut p.x` borrow is dead is accepted — Example B's
                         // `return p.x` after `*r = 42` (#276). Gated on `!self.speculating` like the identifier arm.
                         for b in &self.borrow.live_borrows(&name).to_vec() {
-                            if b.is_mut && crate::hir::places::paths_may_alias(&path, &b.path) {
+                            // A part of the value of a `let` may read a field that an earlier
+                            // part borrows, but not write it.
+                            let read_of_a_reserved_place =
+                                !self.checking_assign_lhs && self.borrow.held_by_pending_let(b);
+                            if b.is_mut
+                                && !read_of_a_reserved_place
+                                && crate::hir::places::paths_may_alias(&path, &b.path)
+                            {
                                 self.errors.error_with_code(
                                     crate::diagnostic::DiagnosticCode::E4002,
                                     format!(
@@ -1768,8 +1779,13 @@ impl<'a> TypeChecker<'a> {
                             crate::hir::places::index_element(idx),
                         );
                         let live = self.borrow.live_borrows(&name).to_vec();
+                        // A part of the value of a `let` may read an element that an earlier
+                        // part borrows, but not write it.
                         let conflict = live.iter().find(|b| {
-                            b.is_mut && crate::hir::places::paths_may_alias(&path, &b.path)
+                            b.is_mut
+                                && !(!self.checking_assign_lhs
+                                    && self.borrow.held_by_pending_let(b))
+                                && crate::hir::places::paths_may_alias(&path, &b.path)
                         });
                         let conflict = conflict.map(|b| self.held_by_note(b, name.as_ref()));
                         if let Some(note) = conflict {
@@ -2239,6 +2255,15 @@ impl<'a> TypeChecker<'a> {
                                 self.record_result_borrow(&owner, owner_path, *is_mut && owner_mut);
                             }
                         }
+                        // `&v[1]` with `v` a view points into what `v` views, and keeps it
+                        // borrowed after the last use of `v`. Conflicts are checked on `v`,
+                        // which holds its own borrow of it.
+                        if self.borrow.views.contains_key(name.as_str()) {
+                            let view = self.view_into(name.clone(), path.clone());
+                            for (owner, owner_path) in view.owners.iter().chain(&view.behind) {
+                                self.record_result_borrow(owner, owner_path.clone(), *is_mut);
+                            }
+                        }
                         self.record_result_borrow(&name, path, *is_mut);
                         // Whoever holds a mutable borrow can write through it, and the
                         // evaluator does not follow that. The variable stops having a
@@ -2319,9 +2344,11 @@ impl<'a> TypeChecker<'a> {
             })
             .map(|(t, ..)| t.as_ref().to_string())
             .collect();
-        let other_element = self.borrow.live_borrows(name).iter().any(|b| {
+        let live = self.borrow.live_borrows(name).to_vec();
+        let other_element = live.iter().any(|b| {
             // Overlapping borrows are refused by `check_borrow_conflicts` already.
             b.is_mut
+                && !self.borrow.held_by_pending_let(b)
                 && !b
                     .borrower_name
                     .as_ref()
@@ -2364,6 +2391,10 @@ impl<'a> TypeChecker<'a> {
         for b in &self.borrow.live_borrows(name).to_vec() {
             // Split borrows: skip a record whose path is disjoint from this borrow's.
             if !crate::hir::places::paths_may_alias(path, &b.path) {
+                continue;
+            }
+            // The check of a call or a literal compares the borrows of its parts.
+            if self.borrow.held_by_pending_let(b) {
                 continue;
             }
             if b.is_mut {
@@ -3275,6 +3306,10 @@ impl<'a> TypeChecker<'a> {
         for b in &self.borrow.live_borrows(base).to_vec() {
             // Overlapping-path conflict, shared with `check_borrow_expr` (#275 §16.2).
             if !crate::hir::places::paths_may_alias(&path, &b.path) {
+                continue;
+            }
+            // The check of a call or a literal compares the borrows of its parts.
+            if self.borrow.held_by_pending_let(b) {
                 continue;
             }
             if b.is_mut {

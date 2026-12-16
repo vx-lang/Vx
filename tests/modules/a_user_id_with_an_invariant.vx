@@ -7,7 +7,7 @@
 //===----------------------------------------------------------------------===//
 // Declares `UserId`, a struct with an invariant. Its name starts with "U".
 
-struct UserId {
+pub struct UserId {
   number : i64,
 
   invariant 0i64 < number,

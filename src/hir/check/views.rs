@@ -154,7 +154,7 @@ impl<'a> TypeChecker<'a> {
 
     /// A view of `path` inside the variable `root`. When `root` is itself a view, or a
     /// reference, the view borrows what `root` borrows.
-    fn view_into(&self, root: String, path: Vec<String>) -> View {
+    pub(crate) fn view_into(&self, root: String, path: Vec<String>) -> View {
         if let Some(outer) = self.borrow.views.get(root.as_str()) {
             let extend = |list: &[(String, Vec<String>)]| {
                 list.iter()
@@ -271,6 +271,8 @@ impl<'a> TypeChecker<'a> {
             return;
         }
         self.borrow.views.remove(name);
+        let declared = (name.to_string(), self.scope_depth_of(name));
+        self.borrow.declared_views.remove(&declared);
         if let Expr::StructInit(s) = expr {
             if s.name.starts_with("Closure_") {
                 for (_, field) in &s.fields {
@@ -304,6 +306,9 @@ impl<'a> TypeChecker<'a> {
             }
         }
         self.borrow_for_view(name, &view, is_mut);
+        self.borrow
+            .declared_views
+            .insert(declared, view.owner().to_string());
         self.borrow.views.insert(name.into(), view);
     }
 

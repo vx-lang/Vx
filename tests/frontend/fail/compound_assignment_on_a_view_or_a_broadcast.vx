@@ -1,0 +1,81 @@
+//===- compound_assignment_on_a_view_or_a_broadcast.vx ----------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `+=` and the other compound assignments change the elements of a tensor in place. A variable
+// that a `let` made a view does not own its elements (E4020), and a broadcast is read-only
+// (E4019). The right side must not be a view of the tensor that `+=` changes (E4009).
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+
+extern "C" {
+  fn calloc(count : i64, size : i64) -> *mut f32;
+}
+
+fn on_a_reshape(m : &mut Tensor<f32, [2, 3]>) -> f32 {
+  let mut v = m.reshape([6]);
+  // CHECK: Error[E4020] at {{.*}}:[[@LINE+1]]:3: `v += ..` changes the elements of `v` in place. A `let` made `v` a view of `m`, so `v` does not own its elements.
+  v += 1.0;
+  return v[0];
+}
+
+fn on_a_row(m : &mut Tensor<f32, [2, 3]>) -> f32 {
+  let mut r = m[1];
+  // CHECK: Error[E4020] at {{.*}}:[[@LINE+1]]:3: `r *= ..` changes the elements of `r` in place. A `let` made `r` a view of `m`
+  r *= 2.0;
+  return r[0];
+}
+
+// `v = v + 1.0` gives `v` a tensor of its own on one path only.
+fn after_a_new_tensor(m : &mut Tensor<f32, [2, 3]>, change : bool) -> f32 {
+  let mut v = m.reshape([6]);
+  if change {
+    v = v + 1.0;
+  }
+  // CHECK: Error[E4020] at {{.*}}:[[@LINE+1]]:3: `v -= ..` changes the elements of `v` in place. A `let` made `v` a view of `m`
+  v -= 1.0;
+  return v[0];
+}
+
+// A tensor of the same name in an inner block does not end the outer view.
+fn after_an_inner_tensor(m : &mut Tensor<f32, [2, 3]>) -> f32 {
+  let mut v = m.reshape([6]);
+  for _ in 0..1 {
+    let mut v = Tensor<f32, [6]>::fill(1.0);
+    v += 1.0;
+  }
+  // CHECK: Error[E4020] at {{.*}}:[[@LINE+1]]:3: `v += ..` changes the elements of `v` in place. A `let` made `v` a view of `m`
+  v += 1.0;
+  return v[0];
+}
+
+fn on_raw_memory() -> f32 {
+  let p : *mut f32 = unsafe { calloc(4, 4) };
+  let mut u = unsafe { tensor_view_1d(p, 4) };
+  // CHECK: Error[E4020] at {{.*}}:[[@LINE+1]]:3: `u += ..` changes the elements of `u` in place. `u` is a view of memory from a pointer, so `u` does not own its elements.
+  u += 1.0;
+  return u[0];
+}
+
+fn on_a_broadcast() -> f32 {
+  let mut row = Tensor<f32, [3]>::fill(2.0);
+  let mut wide = row.broadcast([2, 3]);
+  // CHECK: Error[E4019] at {{.*}}:[[@LINE+1]]:3: this compound assignment changes a broadcast, or a view made from one.
+  wide += 1.0;
+  return wide[1][2];
+}
+
+// Row 1 would read row 0 after `+=` changed it.
+fn reads_what_it_writes() -> f32 {
+  let mut t = Tensor<f32, [2, 3]>::fill(1.0);
+  // CHECK: Error[E4009] at {{.*}}:[[@LINE+1]]:13: `+=` changes the elements of `t` in place, and the right side is a view of the same tensor, which it reads at the same time.
+  t += t[0].broadcast([2, 3]);
+  return t[1][2];
+}
+
+fn main() -> i32 {
+  return 0;
+}

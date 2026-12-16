@@ -1339,6 +1339,7 @@ impl CompilerDriver {
                 name: name.clone(),
                 generics: Vec::new(),
                 variants: variants.iter().map(|v| (v.clone(), None)).collect(),
+                visibility: crate::gid::Visibility::Public,
                 place: Default::default(),
                 doc_comment: None,
             })
@@ -1462,6 +1463,8 @@ impl CompilerDriver {
         // body is checked. Shared with the parallel pipeline so the two frontends cannot drift.
         checker.errors.file = whole_program_file;
         checker.check_whole_program_declarations();
+        // Each type, trait and constant that a file names, from the bodies as written.
+        checker.check_names_reach_their_items(std::iter::once(&*ast).chain(other_asts.values()));
         // Found before the checks rename calls to generic instances, reported after them.
         let mut unused_functions = crate::diagnostic::DiagnosticsVec::new();
         crate::hir::check::unused_functions::warn_functions_nothing_calls(

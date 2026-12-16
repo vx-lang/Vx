@@ -11,11 +11,13 @@
 use super::range_quantifiers::{has_a_range, quantifier};
 use crate::hir::check::raw::{expr_mentions, no_fact};
 use crate::hir::check_state::Fact;
-use crate::hir::prover::{is_modelled, to_source};
+use crate::hir::prover::{is_modelled, substitute_names, to_source};
+use crate::hir::stmt::read_lost_invariant;
 use crate::syntax::{
-    ElementType, Expr, LogicalOp, LogicalOpExpr, RelationalOp, RelationalOpExpr, Span, Type,
-    UnaryOp,
+    ElementType, Expr, IdentifierExpr, LogicalOp, LogicalOpExpr, RelationalOp, RelationalOpExpr,
+    Span, Type, UnaryOp,
 };
+use std::collections::HashMap;
 
 /// `fact` after the write `a[i] = ..`, or `None` when the fact must end. A read `a[t]` keeps its
 /// value unless `t == i`, so the fact becomes `t == i || fact`. In a range `$all(..)` or
@@ -163,8 +165,9 @@ fn logical(lhs: Expr, op: LogicalOp, rhs: Expr) -> Expr {
 impl crate::hir::TypeChecker<'_> {
     /// Before the write `place = value`, where `place` is an element `a[i]` of a tensor with one
     /// dimension: changes each fact about `a` to the form that stays true after the write. Returns
-    /// the fact `a[i] == value`, or `None` inside when the prover cannot read it. Returns `None`
-    /// when the write must end each fact about `a`, as other writes do.
+    /// the fact `a[i] == value`, with `$tensor_N` for each `a` that `value` reads, or `None` inside
+    /// when the prover cannot read it. Returns `None` when the write must end each fact about `a`,
+    /// as other writes do.
     pub(crate) fn keep_facts_over_an_element_write(
         &mut self,
         place: &Expr,
@@ -190,16 +193,46 @@ impl crate::hir::TypeChecker<'_> {
             return None;
         }
         self.pointer_facts.forget(a);
+        let int = match ty {
+            Type::Scalar(e) if e.int_bits().is_some() && *e != ElementType::Bool => Some(e),
+            _ => None,
+        };
+        let mut reads = Vec::new();
+        let known = int.is_some()
+            && value_is_known
+            && is_modelled(value)
+            && only_element_reads(value, a, &mut reads);
+        // A value that reads `a`, as in `a[i] = a[i] + 1`, reads it before the write. So that
+        // tensor gets a new name, `$tensor_N`, and each fact about `a` gets a copy about it.
+        let before = match int {
+            Some(int) if known && !reads.is_empty() => {
+                let name = format!("$tensor_{}", self.tensor_values.len());
+                self.tensor_values.push(int.clone());
+                let name = Expr::Identifier(IdentifierExpr::new(name.into(), Span::default()));
+                Some(HashMap::from([(base.name.clone(), name)]))
+            }
+            _ => None,
+        };
+        let mut copies = Vec::new();
         let ended = Fact::new(no_fact());
         self.consteval.constraints.rewrite_naming(a, |fact| {
             if !fact.mentions(a) {
                 return None;
             }
+            if let Some(before) = &before {
+                if read_lost_invariant(fact).is_none()
+                    && only_element_reads(fact, a, &mut Vec::new())
+                {
+                    copies.push(substitute_names(fact, before));
+                }
+            }
             Some(after_a_write(fact, a, index).map_or_else(|| ended.clone(), Fact::new))
         });
-        let int =
-            matches!(ty, Type::Scalar(e) if e.int_bits().is_some() && *e != ElementType::Bool);
-        let known = int && value_is_known && is_modelled(value) && !expr_mentions(value, a);
-        Some(known.then(|| equal(place.clone(), value.clone())))
+        self.consteval.add_facts(copies);
+        let value = match &before {
+            Some(before) => substitute_names(value, before),
+            None => value.clone(),
+        };
+        Some(known.then(|| equal(place.clone(), value)))
     }
 }

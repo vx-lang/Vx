@@ -232,7 +232,7 @@ fn run_frontend_on(
         }
     };
     let warnings = timed("decl_check", || {
-        declaration_check_phase(&session, &env, whole_program_file)
+        declaration_check_phase(&session, &env, &modules, whole_program_file)
     })?;
     // Found before the checks rename calls to generic instances, and reported after them only if
     // they found no error, as in the driver.
@@ -1373,23 +1373,25 @@ fn check_one_function(
 
 /// The whole-program declaration checks, once, before any body is checked.
 ///
-/// Nothing about these is per-function -- they ask whether the machine model is self-consistent,
-/// reading the frozen env and no function at all -- so there is nothing here to distribute. They
-/// are the one part of the frontend this path used to skip entirely: a corpus whose declared
-/// spaces collided onto shared dispatch ids compiled here without a diagnostic while the driver
-/// refused it.
+/// Most of these read only the frozen env, so there is nothing here to distribute. They are the
+/// one part of the frontend this path used to skip entirely: a corpus whose declared spaces
+/// collided onto shared dispatch ids compiled here without a diagnostic while the driver refused
+/// it. The level check also reads `modules`, because it needs each body as the program wrote it.
 ///
 /// `file` is the one file of a one-file program. These checks look at every module at once, so
 /// a position in one of them can only be named when there is only one.
 fn declaration_check_phase(
     global_session: &std::sync::Arc<GlobalSession>,
     global_env: &GlobalAstEnv,
+    modules: &[VxModule],
     file: Option<&str>,
 ) -> Result<Vec<crate::diagnostic::Diagnostic>, PipelineError> {
     let mut worker = LocalWorkerState::new(global_session.clone());
     let mut checker = TypeChecker::new(global_env, &mut worker);
     checker.errors.file = file.map(Into::into);
     checker.check_whole_program_declarations();
+    // Each type, trait and constant that a file names, from the bodies as written.
+    checker.check_names_reach_their_items(modules);
 
     let warnings: Vec<crate::diagnostic::Diagnostic> = checker
         .errors
@@ -3473,7 +3475,7 @@ fn main() -> i32 { return 0; }
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let srcs = [
-            ("shapes.vx", "struct Point { x: i32, y: i32 }\n"),
+            ("shapes.vx", "pub struct Point { x: i32, y: i32 }\n"),
             (
                 "user.vx",
                 "import shapes::Point;\n\

@@ -74,8 +74,9 @@ static inline ffi_type *vx_abi_ffi_type(int32_t tag) {
   case VX_ABI_KIND_F64:
     return &ffi_type_double;
   case VX_ABI_KIND_MEMREF:
-  default:
     return &ffi_type_pointer; /* memref descriptor / fallback */
+  default:
+    return NULL; /* no libffi type, such as for an f16 */
   }
 }
 
@@ -328,6 +329,9 @@ static inline bool vx_host_call_kernel(void *kernel, void **device_args,
   std::vector<ffi_type *> types(num_args > 0 ? (size_t)num_args : 1);
   for (int64_t i = 0; i < num_args; ++i) {
     types[i] = vx_abi_ffi_type(arg_tags[i]);
+    if (!types[i]) {
+      return false;
+    }
   }
 
   ffi_cif cif;

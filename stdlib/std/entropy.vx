@@ -24,7 +24,7 @@ extern {
 /// The right to read random bytes from the operating system. Only this file can make an
 /// `Entropy`, and a program gets one in its `Root` (`std::root`). A function that gets an
 /// `&Entropy` uses it during the call and cannot keep it.
-struct Entropy {
+pub struct Entropy {
   invariant true,
 }
 

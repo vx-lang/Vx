@@ -10,7 +10,7 @@
 import core::result;
 import std::vec;
 
-struct Output {
+pub struct Output {
   parts : Vec<Vec<u8>>,
 }
 

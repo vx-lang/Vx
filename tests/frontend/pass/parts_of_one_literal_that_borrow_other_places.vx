@@ -1,0 +1,71 @@
+//===- parts_of_one_literal_that_borrow_other_places.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// Two parts of one tuple or struct literal can borrow one variable when both borrows are
+// shared, and can borrow two fields of one struct, or two variables, with `&mut`.
+
+struct Point {
+  x : i32,
+  y : i32,
+}
+
+struct Pair {
+  a : &mut Tensor<i32, [4]>,
+  b : &Tensor<i32, [4]>,
+}
+
+fn write_then_read(mut p : Pair) -> i32 {
+  p.a[0] = 100;
+  return p.b[0];
+}
+
+// CHECK: two shared borrows: 1 1{{$}}
+fn two_shared_borrows() -> void {
+  let x : i32 = 1;
+  let (a, b) = (&x, &x);
+  println!("two shared borrows: {} {}", *a, *b);
+}
+
+// CHECK: two fields: 100 200{{$}}
+fn two_fields() -> void {
+  let mut p = Point {
+    x : 1, y : 2
+  };
+  let (a, b) = (&mut p.x, &mut p.y);
+  *a = 100;
+  *b = 200;
+  println!("two fields: {} {}", p.x, p.y);
+}
+
+// CHECK: two variables: 100 2{{$}}
+fn two_variables() -> void {
+  let mut x : i32 = 1;
+  let y : i32 = 2;
+  let (a, b) = (&mut x, &y);
+  *a = 100;
+  println!("two variables: {} {}", x, *b);
+}
+
+// CHECK: a struct literal of two tensors: 1 100{{$}}
+fn a_struct_literal_of_two_tensors() -> void {
+  let mut t = Tensor<i32, [4]>::fill(1);
+  let u = Tensor<i32, [4]>::fill(1);
+  let r = write_then_read(Pair {
+    a : &mut t, b : &u
+  });
+  println!("a struct literal of two tensors: {} {}", r, t[0]);
+}
+
+fn main() -> i32 {
+  two_shared_borrows();
+  two_fields();
+  two_variables();
+  a_struct_literal_of_two_tensors();
+  return 0;
+}

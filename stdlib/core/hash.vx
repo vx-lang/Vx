@@ -12,7 +12,7 @@ import core::marker;
 import core::num;
 
 /// rustc's hasher: fast, not resistant to a chosen-key attack.
-struct FxHasher {
+pub struct FxHasher {
   acc : u64,
 }
 
@@ -36,7 +36,7 @@ impl Hasher for FxHasher {
   }
 }
 
-struct SipState {
+pub struct SipState {
   v0 : u64,
   v1 : u64,
   v2 : u64,
@@ -74,7 +74,7 @@ pub fn sip_round(s : SipState) -> SipState {
 ///
 /// Bytes are gathered into `buf` and a block is mixed in once eight are there, so the
 /// answer depends on how many bytes were written, not on how they were grouped.
-struct SipHasher13 {
+pub struct SipHasher13 {
   v0 : u64,
   v1 : u64,
   v2 : u64,
@@ -167,7 +167,7 @@ pub fn folded_multiply(a : u64, b : u64) -> u64 {
 /// The last full 8 bytes wait, and `finish` mixes them with the bytes after them in one multiply.
 /// So a `u64` key costs one multiply. Writing a `u64` gives the same hash as writing its 8 bytes,
 /// lowest first.
-struct FoldHasher {
+pub struct FoldHasher {
   acc : u64,
   fold : u64,
   // The last full 8 bytes, which are not mixed in yet, and whether there are any.

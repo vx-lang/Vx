@@ -652,6 +652,11 @@ pub enum DiagnosticCode {
     /// of the broadcast, so one write would change all of them. A broadcast is read-only, as in
     /// NumPy. Write to the tensor itself, or to a copy made with `.clone()`.
     E4019,
+    /// A compound assignment such as `v += x` to a variable that a `let` made a view. Such a view
+    /// is a row `q[i]`, a field `h.t`, `q.reshape(..)`, or a view of memory from a pointer. `+=` changes the
+    /// elements of a tensor in place, and a view does not own its elements. Change the tensor
+    /// that owns them (`q += x`), or give the variable a new tensor with `v = v + x`.
+    E4020,
 
     // --- Safety Errors (E5xxx) ---
     /// Unsafe function call outside unsafe block. `Tensor<..>::uninit()` is one: its elements
@@ -679,8 +684,13 @@ pub enum DiagnosticCode {
     /// function, an associated function or a method with no `pub` is private to its file, as
     /// in Rust. A `pkg` function is visible to the files of its package only. So a
     /// library can keep a helper that only its own code may call, such as one that reads
-    /// through a raw pointer.
+    /// through a raw pointer. A struct, an enum, a trait or a constant has a level too, and a
+    /// file that the level does not reach cannot name it.
     E5005,
+    /// A signature that names a type, a trait or a constant that is less visible than the
+    /// signature, such as a `pub fn` that takes a `pkg` struct. A caller could then hold a value
+    /// of a type that it cannot name. A method of a type is no more visible than the type.
+    E5006,
 
     // --- Topology/Hardware Errors (E6xxx) ---
     /// Topology mismatch in function call
