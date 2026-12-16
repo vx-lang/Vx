@@ -32,7 +32,7 @@ import std::bigint;
 import std::string;
 import std::vec;
 
-enum Nat {
+pub enum Nat {
   Small(u64),
   // Above `2^64 - 1`. The number is never negative.
   Big(Shared<BigInt>),
