@@ -32,6 +32,9 @@ pub(crate) struct View {
     pub(crate) provenance: Option<RefProvenance>,
     /// A broadcast, or a view made from one. It repeats elements, so they are not in one block.
     pub(crate) repeats: bool,
+    /// The shared reference (`&`) that the view goes through, as the program names it: `t` for
+    /// `t[2]` with `t : &Tensor<..>`. Such a view only allows reading.
+    pub(crate) through_shared: Option<String>,
 }
 
 /// View borrows resolved from a `let` initializer before the new binding shadows an outer name.
@@ -69,6 +72,7 @@ impl View {
                 (a, b) => a.or(b),
             };
             joined.repeats |= v.repeats;
+            joined.through_shared = joined.through_shared.or(v.through_shared);
         }
         Some(joined)
     }
@@ -98,7 +102,12 @@ impl<'a> TypeChecker<'a> {
             Expr::MemberAccess(m) if self.closure_moves_field(m) => None,
             Expr::IndexAccess(_) | Expr::MemberAccess(_) => {
                 let (root, path) = Self::extract_base_and_path(expr)?;
-                Some(self.view_into(root, path))
+                let mut view = self.view_into(root, path);
+                // `h.r[2]` with `h.r : &Tensor<..>`, or `(*t)[2]`.
+                if view.through_shared.is_none() {
+                    view.through_shared = self.shared_reference_in_named_place(expr);
+                }
+                Some(view)
             }
             Expr::MethodCall(mc)
                 if (mc.method_name.as_ref() == "reshape" && !mc.is_padding_reshape())
@@ -191,6 +200,7 @@ impl<'a> TypeChecker<'a> {
                 behind: extend(&outer.behind),
                 provenance: outer.provenance,
                 repeats: outer.repeats,
+                through_shared: outer.through_shared.clone(),
             };
         }
         let root_ty = self.lookup(&root).map(|(t, _)| t.clone());
@@ -207,11 +217,14 @@ impl<'a> TypeChecker<'a> {
                 .into_iter()
                 .map(|(o, p)| (o, joined_path(&p, &path)))
                 .collect();
+            let through_shared =
+                matches!(root_ty, Some(Type::Borrow { is_mut: false, .. })).then(|| root.clone());
             return View {
                 owners: vec![(root, path)],
                 behind,
                 provenance,
                 repeats: false,
+                through_shared,
             };
         }
         let provenance = match root_ty {
@@ -225,6 +238,7 @@ impl<'a> TypeChecker<'a> {
             behind: Vec::new(),
             provenance,
             repeats: false,
+            through_shared: None,
         }
     }
 
@@ -263,15 +277,27 @@ impl<'a> TypeChecker<'a> {
             }
         }
         let view = self.view_of(expr, ty)?;
-        for (owner, _) in &view.owners {
-            let through_reference = matches!(
-                self.lookup(owner).map(|(t, _)| t),
-                Some(t) if Self::is_ref_type(t)
+        if let (true, Some(shared)) = (is_mut, &view.through_shared) {
+            self.errors.error_with_code(
+                crate::diagnostic::DiagnosticCode::E4006,
+                format!(
+                    "this view is declared `mut`, but it goes through `{shared}`, a shared \
+                     reference (`&`), which only allows reading. Remove the `mut`, or use a \
+                     `&mut` reference"
+                ),
+                Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
             );
-            if is_mut && !through_reference && self.lookup(owner).is_some() {
-                self.changed_vars.insert(owner.to_string());
-                if !self.is_mutable(owner) {
-                    self.report_read_only(owner, "a view of it cannot be declared `mut`", span);
+        } else {
+            for (owner, _) in &view.owners {
+                let through_reference = matches!(
+                    self.lookup(owner).map(|(t, _)| t),
+                    Some(t) if Self::is_ref_type(t)
+                );
+                if is_mut && !through_reference && self.lookup(owner).is_some() {
+                    self.changed_vars.insert(owner.to_string());
+                    if !self.is_mutable(owner) {
+                        self.report_read_only(owner, "a view of it cannot be declared `mut`", span);
+                    }
                 }
             }
         }

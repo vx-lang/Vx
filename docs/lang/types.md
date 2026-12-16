@@ -239,6 +239,11 @@ writes too. On a broadcast they are E4019. A variable that a `let` made a view d
 elements, so `v += x` is an error (E4020). Change the tensor that owns them, or give `v` a new
 tensor with `v = v + x`.
 
+A view through a shared reference only allows reading, as the reference does. With
+`t : &Tensor<..>`, `let mut row = t[2]` is an error (E4006). So are a write to `row`, `&mut t[2]`,
+and a call such as `t[2].scale(2.0)` of a method that takes `&mut self`. Read through the view, or
+write to a copy made with `.clone()`. A view through a `&mut` reference can write.
+
 ## 3. Hardware-Aware Typestates
 
 Vx models the non-deterministic nature of distributed, heterogeneous execution using typestates. Computations and tasks are typed based on their topological binding and availability.
