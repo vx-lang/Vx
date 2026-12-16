@@ -139,6 +139,12 @@ impl<'a> TypeChecker<'a> {
         for arg in args.iter_mut() {
             arg_types.push(self.check_expr_type_flag(arg, true));
         }
+        let named = match &**callee {
+            Expr::Dereference(d) => &*d.expr,
+            callee => callee,
+        };
+        let shown = crate::hir::prover::to_source(named);
+        self.prove_invariants_before_a_closure_call(shown.as_deref(), args, &call_span);
 
         if let Type::Struct(struct_name, _) = callee_ty {
             if struct_name.starts_with("Closure_") {
@@ -757,7 +763,12 @@ impl<'a> TypeChecker<'a> {
                     for record in records.iter().flatten() {
                         if record.borrower_name.as_deref() == Some(base.as_str()) {
                             let mut through = record.path.clone();
-                            through.extend(path.iter().cloned());
+                            for element in path {
+                                crate::hir::places::push_path_element(
+                                    &mut through,
+                                    element.clone(),
+                                );
+                            }
                             places.push((borrowed.clone(), through, *is_mut && record.is_mut));
                         }
                     }
@@ -1034,6 +1045,7 @@ impl<'a> TypeChecker<'a> {
         if self.speculating {
             return;
         }
+        self.prove_invariants_before_a_call(name, shown, args, span);
         let callee = self.env.syntax_functions.get(name).copied().or_else(|| {
             self.mono
                 .functions
@@ -1637,6 +1649,11 @@ impl<'a> TypeChecker<'a> {
                                     }
                                 }
                             }
+                            self.prove_invariants_before_a_closure_call(
+                                Some(resolved_name.as_ref()),
+                                args,
+                                span,
+                            );
 
                             let mut new_args = vec![Expr::Borrow(BorrowExpr {
                                 expr: Box::new(Expr::Identifier(IdentifierExpr::new(
