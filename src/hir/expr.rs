@@ -262,7 +262,10 @@ impl<'a> TypeChecker<'a> {
                     terminated = true;
                     terminated_at = Some(i);
                     type_at_end = Some(ret_ty.clone());
-                    state_at_end = Some(self.save_flow_state());
+                    // With nothing after the exit, the state would be put back unchanged.
+                    if i < last || has_value {
+                        state_at_end = Some(self.save_flow_state());
+                    }
                 }
                 _ => {}
             }

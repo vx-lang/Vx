@@ -25,6 +25,7 @@
 use super::super::*;
 use crate::hir::check::raw::expr_mentions;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 /// Where the memory of a base is.
 #[derive(Clone, Debug, PartialEq)]
@@ -106,7 +107,7 @@ pub(crate) struct OuterPointerState(
     PointerFacts,
     Vec<LoopExit>,
     Vec<String>,
-    PointerFunction,
+    Rc<PointerFunction>,
     Vec<crate::hir::stmt::InvariantLoop>,
 );
 
@@ -119,8 +120,9 @@ pub(crate) struct PointerFunction {
     ensures: Vec<Expr>,
     /// The index of the scope that holds the parameters.
     scope: usize,
-    /// The parameters that the body assigns or takes a `&mut` to.
-    params_changed: std::collections::HashSet<String>,
+    /// The parameters that the body assigns or takes a `&mut` to. A closure or a task body
+    /// shares it with the function around it.
+    params_changed: Rc<std::collections::HashSet<String>>,
     /// The local variables that can be owners (see `PointerFacts::owners`).
     owner_candidates: std::collections::HashSet<String>,
     /// The type of each parameter, and of `return`, as a pointer clause names them.
@@ -673,11 +675,11 @@ impl<'a> TypeChecker<'a> {
                 )
                 .is_ok()
         };
-        self.pointer_function = PointerFunction {
+        self.pointer_function = Rc::new(PointerFunction {
             name: self.clause_owner_name(func),
             ensures: func.ensures.iter().filter(well_formed).cloned().collect(),
             scope: self.scopes.len() - 1,
-            params_changed: crate::hir::check::raw::names_a_body_writes(&func.body),
+            params_changed: Rc::new(crate::hir::check::raw::names_a_body_writes(&func.body)),
             owner_candidates: owner_candidates(&func.body, &func.params),
             types: func
                 .params
@@ -685,7 +687,7 @@ impl<'a> TypeChecker<'a> {
                 .cloned()
                 .chain([("return".into(), func.return_type.clone())])
                 .collect(),
-        };
+        });
         for (name, ty) in &func.params {
             if matches!(ty, Type::Pointer(..)) {
                 let base = self.new_base(Memory::Other);
@@ -1138,20 +1140,21 @@ impl<'a> TypeChecker<'a> {
         };
         let saved = self.pointer_facts.clone();
         for i in (self.pointer_function.scope..self.scopes.len()).rev() {
-            let vars = self.scopes[i].clone();
+            let vars = Rc::clone(&self.scopes[i]);
             self.pointer_facts_end_storage(&vars);
         }
         let mut names = HashMap::new();
         if let Some(v) = value.filter(|v| crate::hir::prover::is_modelled(v)) {
             names.insert(crate::symbol::Symbol::from("return"), v.clone());
         }
+        let function = Rc::clone(&self.pointer_function);
         let PointerFunction {
             name: shown,
             ensures,
             types,
             ..
-        } = self.pointer_function.clone();
-        for clause in &ensures {
+        } = &*function;
+        for clause in ensures {
             let Some((function, pointers, len)) = read_clause(clause) else {
                 continue;
             };
@@ -1167,7 +1170,7 @@ impl<'a> TypeChecker<'a> {
             } else {
                 crate::hir::prover::substitute_names(len, &names)
             };
-            let writable = names_a_mut_pointer(&types, pointers[0]);
+            let writable = names_a_mut_pointer(types, pointers[0]);
             let proved = values.as_ref().is_some_and(|v| {
                 let goal = self.pointer_goal(function, v, &m, None, writable);
                 self.prove_exact(&goal)
@@ -1394,7 +1397,7 @@ impl<'a> TypeChecker<'a> {
     /// The start of a body that starts with no raw-pointer fact, no loop and no branch of the code
     /// around it.
     pub(crate) fn pointer_facts_enter_body(&mut self) -> OuterPointerState {
-        let params_changed = self.pointer_function.params_changed.clone();
+        let params_changed = Rc::clone(&self.pointer_function.params_changed);
         OuterPointerState(
             std::mem::take(&mut self.pointer_facts),
             std::mem::take(&mut self.pointer_loops),
@@ -1403,10 +1406,10 @@ impl<'a> TypeChecker<'a> {
             // apply there.
             std::mem::replace(
                 &mut self.pointer_function,
-                PointerFunction {
+                Rc::new(PointerFunction {
                     params_changed,
                     ..Default::default()
-                },
+                }),
             ),
             std::mem::take(&mut self.invariant_loops),
         )
@@ -1437,7 +1440,7 @@ impl<'a> TypeChecker<'a> {
         };
         let before = self.pointer_facts.clone();
         for i in (depth..self.scopes.len()).rev() {
-            let vars = self.scopes[i].clone();
+            let vars = Rc::clone(&self.scopes[i]);
             self.pointer_facts_end_scope(&vars);
         }
         let state = std::mem::replace(&mut self.pointer_facts, before);

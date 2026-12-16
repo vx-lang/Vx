@@ -1266,8 +1266,10 @@ impl<'a> TypeChecker<'a> {
         match e {
             Expr::StringLiteral(l) => Some(l.value.as_ref().len()),
             Expr::Identifier(id) => {
-                let (depth, len) = self.string_literal_lets.get(id.name.as_ref())?;
-                (*depth == self.scope_depth_of(&id.name)).then_some(*len)
+                let scope = self.scope_of(&id.name)?;
+                self.string_literal_lets[scope]
+                    .get(id.name.as_ref())
+                    .copied()
             }
             _ => None,
         }

@@ -385,7 +385,8 @@ impl<'a> TypeChecker<'a> {
     /// coarser visibility one when the producer's payload is known at compile time.
     pub(crate) fn const_value_of(&self, name: &str) -> Option<u64> {
         let sym = crate::symbol::Symbol::from(name);
-        for env in self.consteval.env.iter().rev() {
+        assert_eq!(self.consteval.env.len(), self.scopes.len());
+        for (env, names) in self.consteval.env.iter().zip(&self.scopes).rev() {
             match env.get(&sym) {
                 // An integer is already exact, so it pins the value field directly.
                 Some(crate::hir::env::Value::Int(i)) => {
@@ -400,7 +401,10 @@ impl<'a> TypeChecker<'a> {
                     }
                     return None;
                 }
-                _ => {}
+                Some(_) => return None,
+                // A variable without a known value hides outer variables with its name.
+                None if names.contains_key(name) => return None,
+                None => {}
             }
         }
         None

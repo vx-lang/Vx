@@ -55,10 +55,19 @@ pub(crate) fn pattern_names(pattern: &Pattern, out: &mut Vec<crate::symbol::Symb
 
 impl<'a> TypeChecker<'a> {
     /// The constant environment as one map, the innermost scope winning.
+    /// A variable without a known value hides the values of outer variables with its name.
     pub(crate) fn consteval_snapshot(&self) -> HashMap<crate::symbol::Symbol, Value> {
-        let mut env = HashMap::new();
-        for scope in &self.consteval.env {
-            for (k, v) in scope.iter() {
+        assert_eq!(self.consteval.env.len(), self.scopes.len());
+        let mut env: HashMap<crate::symbol::Symbol, Value> = HashMap::new();
+        for (values, names) in self.consteval.env.iter().zip(&self.scopes) {
+            if names.len() <= env.len() {
+                for name in names.keys() {
+                    env.remove(name);
+                }
+            } else {
+                env.retain(|name, _| !names.contains_key(name));
+            }
+            for (k, v) in values.iter() {
                 env.insert(k.clone(), v.clone());
             }
         }
@@ -71,12 +80,18 @@ impl<'a> TypeChecker<'a> {
         &self,
         expr: &Expr,
     ) -> HashMap<crate::symbol::Symbol, Value> {
+        assert_eq!(self.consteval.env.len(), self.scopes.len());
         let mut values = HashMap::new();
         visit_expr(expr, &mut |e| {
             if let Expr::Identifier(id) = e {
-                let innermost = self.consteval.env.iter().rev();
-                if let Some(value) = innermost.filter_map(|scope| scope.get(&id.name)).next() {
-                    values.insert(id.name.clone(), value.clone());
+                for (scope_values, names) in self.consteval.env.iter().zip(&self.scopes).rev() {
+                    if let Some(value) = scope_values.get(&id.name) {
+                        values.insert(id.name.clone(), value.clone());
+                        break;
+                    }
+                    if names.contains_key(&id.name) {
+                        break;
+                    }
                 }
             }
         });
@@ -518,7 +533,7 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn branch_end(
         &mut self,
         stmts: &[Statement],
-    ) -> Option<Vec<std::collections::HashSet<String>>> {
+    ) -> Option<Vec<std::rc::Rc<std::collections::HashSet<String>>>> {
         let exit = stmts.iter().find_map(|s| match s {
             // The leave of a failed join goes out of a `tasks` block, not out of a loop.
             Statement::Return(_) => Some(0),
@@ -1349,12 +1364,15 @@ impl<'a> TypeChecker<'a> {
     fn mark_bound_behind_ref(&mut self, pattern: &Pattern) {
         let mut bound = Vec::new();
         pattern_names(pattern, &mut bound);
+        if bound.is_empty() {
+            return;
+        }
         let scope = self
             .borrow
             .bound_behind_ref
             .last_mut()
             .expect("a match arm has a scope");
-        scope.extend(bound.iter().map(|n| n.to_string()));
+        std::rc::Rc::make_mut(scope).extend(bound.iter().map(|n| n.to_string()));
     }
 
     /// E4008 when `place` is, or is part of, a name that a `match` on a reference bound. The
@@ -1976,7 +1994,7 @@ impl<'a> TypeChecker<'a> {
                 let marks_before = self.moved_snapshot();
                 let borrows_before = self.borrow.snapshot();
                 let mut arm_borrows = Vec::new();
-                let mut joined: Option<Vec<std::collections::HashSet<String>>> = None;
+                let mut joined: Option<Vec<std::rc::Rc<std::collections::HashSet<String>>>> = None;
                 // Each arm starts from the facts before the `match`, and the arms join after it.
                 let start = BranchStart {
                     facts: self.consteval.constraints.clone(),
