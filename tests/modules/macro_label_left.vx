@@ -8,7 +8,7 @@
 // Declares a struct `Left` and a macro `label` that gives it a method `label`.
 // macro_label_right.vx declares a macro with the same name.
 
-struct Left {
+pub struct Left {
   x : i64,
 }
 

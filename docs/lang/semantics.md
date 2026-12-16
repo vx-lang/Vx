@@ -115,6 +115,8 @@ fn main() -> i32 {
 
 For the same reason, the code after the `spawn` cannot move `t` (E4007), and `t` must not end before the task does (E4014).
 
+The value of a task is the value of its last expression, or the value of a `return` in it. That value can be a reference to a variable from outside the task. The task's handle, and then the value of its `join()`, hold the borrow of that variable, as a `let` does. A reference to a variable of the task is an error (E4005), because that variable is gone once the task ends.
+
 A task can write through a `&mut` that it uses. So a task that uses a `&mut` local writes that local, also when it only reads through it. A task that uses a struct, an enum or a tuple with a `&mut` in it writes that value too. Until the task's join, no other task and no code after the `spawn` can use that value:
 
 ```vx

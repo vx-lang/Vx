@@ -493,6 +493,17 @@ impl SmtProver {
         facts
     }
 
+    /// Make the range of `ty` a fact about `name`, when `ty` says that it is one.
+    fn add_range(&mut self, name: &str, ty: Option<(ElementType, bool)>) {
+        if let Some((ty, true)) = ty {
+            if self.ranges.get(name) != Some(&ty) {
+                let key = name.to_string();
+                let old = self.ranges.insert(key.clone(), ty);
+                self.range_undo.push((key, old));
+            }
+        }
+    }
+
     /// `exact`, an integer `+`, `-` or `*`, with the result the machine gives. A `usize` operation
     /// stops the program on overflow, so then it has no value. It becomes a name with no facts.
     /// Each other integer type wraps.
@@ -666,20 +677,12 @@ impl SmtProver {
                 Ok(id.name.to_string())
             }
             Expr::Identifier(id) => {
-                let ranged = match type_of(expr) {
-                    Some((ty, ranged)) => {
-                        expect(want, Sort::Int)?;
-                        ranged.then_some(ty)
-                    }
-                    None => None,
-                };
-                let name = self.name(&id.name.replace(".", "_"), want)?;
-                if let Some(ty) = ranged {
-                    let old = self.ranges.insert(name.clone(), ty.clone());
-                    if old.as_ref() != Some(&ty) {
-                        self.range_undo.push((name.clone(), old));
-                    }
+                let ty = type_of(expr);
+                if ty.is_some() {
+                    expect(want, Sort::Int)?;
                 }
+                let name = self.name(&id.name.replace(".", "_"), want)?;
+                self.add_range(&name, ty);
                 Ok(name)
             }
             Expr::BinaryOp(b) => {
@@ -807,19 +810,24 @@ impl SmtProver {
             // in SMT, so it cannot be the name of a variable: `p_x` was both.
             Expr::MemberAccess(m) => {
                 let base = self.lower_expr(&m.base, type_of, None, None)?;
-                let want = want.or(type_of(expr).map(|_| Sort::Int));
-                self.name(&format!("{}.{}", base.replace('|', ""), m.member), want)
+                let ty = type_of(expr);
+                let want = want.or(ty.as_ref().map(|_| Sort::Int));
+                let name = self.name(&format!("{}.{}", base.replace('|', ""), m.member), want)?;
+                self.add_range(&name, ty);
+                Ok(name)
             }
             Expr::IndexAccess(i) => {
                 let base = self.lower_expr(&i.base, type_of, None, None)?;
                 let index = self.lower_expr(&i.index, type_of, None, Some(Sort::Int))?;
                 // For now, treat array indexing as a flattened variable (e.g. a_0).
                 // Full theory of arrays would require (select a 0).
-                let want = want.or(type_of(expr).map(|_| Sort::Int));
+                let ty = type_of(expr);
+                let want = want.or(ty.as_ref().map(|_| Sort::Int));
                 let name = self.name(
                     &format!("{}[{}]", base.replace('|', ""), index.replace('|', "")),
                     want,
                 )?;
+                self.add_range(&name, ty);
                 // The elements of one base have one sort, as `equal_index_facts` compares them.
                 let elements = self.elements.entry(base.clone()).or_default();
                 if let Some(other) = elements.values().next().filter(|o| **o != name) {
@@ -2038,7 +2046,9 @@ mod tests {
     #[test]
     fn a_rollback_gives_back_the_prover_of_its_checkpoint() {
         let i32_names = |e: &Expr| match e {
-            Expr::Identifier(_) => Some((ElementType::I32, true)),
+            Expr::Identifier(_) | Expr::MemberAccess(_) | Expr::IndexAccess(_) => {
+                Some((ElementType::I32, true))
+            }
             _ => None,
         };
         let mut prover = SmtProver::new();
@@ -2076,9 +2086,19 @@ mod tests {
             .unwrap();
         for fact in [element("a", "1"), element("b", "0")] {
             prover
-                .add_constraint(&equal(fact, zero()), &i64_names)
+                .add_constraint(&equal(fact, zero()), &i32_names)
                 .unwrap();
         }
+        let field = Expr::MemberAccess(MemberAccessExpr::new(
+            Box::new(name_expr("p")),
+            "x".into(),
+            Span::default(),
+        ));
+        prover
+            .add_constraint(&equal(field, zero()), &i32_names)
+            .unwrap();
+        assert!(prover.ranges.contains_key("|a[1]|"));
+        assert!(prover.ranges.contains_key("|p.x|"));
         prover
             .add_constraint(&i64_fact("x", BinaryOp::BitXor, "y"), &i64_names)
             .unwrap();

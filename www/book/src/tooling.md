@@ -131,7 +131,7 @@ vx-api diff old/lib.vxlib new/lib.vxlib
 
 Only the `pub` functions and methods count, because a program cannot call the others. So a change
 to a private function is a patch, and a function that loses `pub` needs a major release. Each struct
-and enum counts, because types have no level yet. The tool cannot see traits, data-carrying enums,
+and enum counts, because a `.vxlib` does not keep the level of a type yet. The tool cannot see traits, data-carrying enums,
 constants or the bounds of generic parameters, because a `.vxlib` does not hold them.
 
 ## The other tools

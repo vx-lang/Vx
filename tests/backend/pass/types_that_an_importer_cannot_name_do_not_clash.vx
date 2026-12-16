@@ -1,0 +1,21 @@
+//===- types_that_an_importer_cannot_name_do_not_clash.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Two imports declare `Point`: one with `pub`, and one with no level. This file can name only the
+// `pub` one, so `Point` here is not ambiguous. Each module uses its own `Point`.
+import tests::modules::a_module_with_a_pub_point;
+import tests::modules::a_module_with_a_private_point;
+
+fn main() -> i32 {
+  let p = Point {
+    x : 3
+  };
+  println!("public {}, hidden {}", p.x, hidden_sum());
+  return 0;
+}
+
+// EXPECT: public 3, hidden 20

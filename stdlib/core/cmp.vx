@@ -40,7 +40,7 @@ import core::marker;
 import core::ops;
 import core::option;
 
-enum Ordering {
+pub enum Ordering {
   Less,
   Equal,
   Greater,
@@ -159,7 +159,7 @@ impl Ordering {
   }
 }
 
-trait PartialEq {
+pub trait PartialEq {
   /// Are the two values equal?
   ///
   /// The only required method of this trait. "Partial" means equality need not be
@@ -177,9 +177,9 @@ trait PartialEq {
 /// Equality that is reflexive: every value equals itself. A marker, since Vx has no
 /// supertraits yet to tie it to `PartialEq`. The floats do not implement it, because a NaN
 /// is not equal to itself.
-trait Eq {}
+pub trait Eq {}
 
-trait Ord {
+pub trait Ord {
   /// Where this value sits relative to the other: Less, Equal or Greater.
   ///
   /// The only required method. Every other method of this trait is a default written over it,
@@ -327,7 +327,7 @@ stamp_cmp!(bool);
 
 /// A comparison that may answer with nothing, which is what a float needs: NaN is neither
 /// less than, equal to, nor greater than anything, itself included.
-trait PartialOrd {
+pub trait PartialOrd {
   /// Where this value sits relative to the other, or nothing when they do not compare.
   ///
   /// Nothing is what a float answers against a NaN: it is neither less than, equal to, nor

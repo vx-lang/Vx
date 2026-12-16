@@ -31,7 +31,7 @@ import core::marker;
 import core::panic;
 import core::ops;
 
-enum Option<T> {
+pub enum Option<T> {
   Some(T),
   None,
 }

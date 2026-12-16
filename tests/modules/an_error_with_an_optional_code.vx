@@ -8,7 +8,7 @@
 
 import core::option;
 
-struct Error {
+pub struct Error {
   small: u8,
   code: Option<i64>
 }
