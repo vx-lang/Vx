@@ -3121,7 +3121,13 @@ impl<'a> TypeChecker<'a> {
                 let depth = self.borrow_holder_depth(&id.name);
                 self.reach_borrows_of(&id.name, rhs, depth);
             } else {
-                let broadcast_fields = self.expr_broadcast_fields(rhs);
+                // Only a reference, or a struct that can hold one, keeps a broadcast on place
+                // assignment. `q[0] = wide[0]` copies elements instead.
+                let broadcast_fields = if self.type_can_hold_reference(&lhs_ty) {
+                    self.expr_broadcast_fields(rhs)
+                } else {
+                    Vec::new()
+                };
                 if let Some((root, path)) = Self::extract_base_and_path(lhs) {
                     self.add_broadcast_places(&root, &path, broadcast_fields);
                     self.unconsume_field(&root, &path);

@@ -16,7 +16,7 @@
 // CHECK-DAG: E4004] at {{.*}}ranges_that_may_overlap_are_one_borrow.vx:67:3: Cannot borrow 'q' because it is already borrowed as mutable.
 // CHECK-DAG: E4004] at {{.*}}ranges_that_may_overlap_are_one_borrow.vx:76:3: Cannot borrow 'q' because it is already borrowed as mutable.
 // CHECK-DAG: E4004] at {{.*}}ranges_that_may_overlap_are_one_borrow.vx:90:18: Cannot borrow 'a' because it is already borrowed as mutable.
-// CHECK-DAG: E4003] at {{.*}}ranges_that_may_overlap_are_one_borrow.vx:97:3: Cannot borrow 'q' as mutable and as immutable in one call.
+// CHECK-DAG: E4004] at {{.*}}ranges_that_may_overlap_are_one_borrow.vx:97:18: Cannot borrow 'q' because it is already borrowed as mutable.
 // CHECK-DAG: E4004] at {{.*}}ranges_that_may_overlap_are_one_borrow.vx:106:3: Cannot borrow 'q' because it is already borrowed as mutable.
 // CHECK-DAG: E4004] at {{.*}}ranges_that_may_overlap_are_one_borrow.vx:121:3: Cannot borrow 'q' because it is already borrowed as mutable.
 // CHECK-DAG: E4004] at {{.*}}ranges_that_may_overlap_are_one_borrow.vx:131:3: Cannot borrow 'q' because it is already borrowed as mutable.

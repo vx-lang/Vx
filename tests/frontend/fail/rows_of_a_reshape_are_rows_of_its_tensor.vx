@@ -13,7 +13,7 @@
 // CHECK-DAG: E4004] at {{.*}}rows_of_a_reshape_are_rows_of_its_tensor.vx:43:3: Cannot borrow 'q' because it is already borrowed as mutable.
 // CHECK-DAG: E4003] at {{.*}}rows_of_a_reshape_are_rows_of_its_tensor.vx:53:3: Cannot borrow 'q' as mutable because it is also borrowed as immutable.
 // CHECK-DAG: E4004] at {{.*}}rows_of_a_reshape_are_rows_of_its_tensor.vx:54:3: Cannot borrow 'q' because it is already borrowed as mutable.
-// CHECK-DAG: E4003] at {{.*}}rows_of_a_reshape_are_rows_of_its_tensor.vx:74:10: Cannot borrow 's' as mutable and as immutable in one call.
+// CHECK-DAG: E4004] at {{.*}}rows_of_a_reshape_are_rows_of_its_tensor.vx:74:37: Cannot borrow 's' because it is already borrowed as mutable.
 // CHECK-DAG: E4009] at {{.*}}rows_of_a_reshape_are_rows_of_its_tensor.vx:81:7: `q[0][0]` is assigned while it is borrowed
 // CHECK-DAG: E4003] at {{.*}}rows_of_a_reshape_are_rows_of_its_tensor.vx:90:3: Cannot borrow 'r' as mutable because it is also borrowed as immutable.
 // CHECK-DAG: E4003] at {{.*}}rows_of_a_reshape_are_rows_of_its_tensor.vx:98:12: Cannot borrow 'b' as mutable because it is also borrowed as immutable.

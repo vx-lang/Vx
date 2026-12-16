@@ -158,14 +158,30 @@ fn branch_local_hides_outer_broadcast(c : bool) -> f32 {
     w
   };
   t[0][0] = 5.0;
+  let own_a = Tensor<f32, [3, 4]>::fill(3.0);
+  let own_b = Tensor<f32, [3, 4]>::fill(4.0);
   let y = read_grid(if c {
-    let w = Tensor<f32, [3, 4]>::fill(3.0);
-    &w
+    let w = &own_a;
+    w
   } else {
-    let w = Tensor<f32, [3, 4]>::fill(4.0);
-    &w
+    let w = &own_b;
+    w
   });
   return x + t[0][0] + y;
+}
+
+// Copying a row from a broadcast into another tensor copies elements, not the broadcast.
+fn copy_row_from_broadcast() -> f32 {
+  let col = Tensor<f32, [1, 4]>::fill(3.0);
+  let wide = col.broadcast([4, 4]);
+  let mut q = Tensor<f32, [4, 4]>::fill(0.0);
+  q[0] = wide[0];
+  let mut row = q[0];
+  row[1] = 5.0;
+  let r1 = &q[0][0];
+  let r2 = &mut q[0][1];
+  *r2 = 6.0;
+  return *r1 + *r2 + wide[1][1];
 }
 
 // A branch-local plain reference that reuses an outer broadcast reference name stays disjoint.
@@ -195,7 +211,7 @@ fn main() -> i32 {
     + struct_with_a_broadcast_field_and_an_owned_tensor()
     + ended_broadcast_does_not_affect_later_name(false) + rows_after_a_new_value()
     + branch_local_hides_outer_view(true) + branch_local_hides_outer_broadcast(true)
-    + branch_local_hides_outer_broadcast_ref(true)) as i32;
+    + copy_row_from_broadcast() + branch_local_hides_outer_broadcast_ref(true)) as i32;
 }
 
 // CHECK-LABEL: func.func @main() -> i32
@@ -209,6 +225,7 @@ fn main() -> i32 {
 // CHECK: call @rows_after_a_new_value
 // CHECK: call @branch_local_hides_outer_view
 // CHECK: call @branch_local_hides_outer_broadcast
+// CHECK: call @copy_row_from_broadcast
 // CHECK: call @branch_local_hides_outer_broadcast_ref
 // CHECK-LABEL: func.func @branch_local_hides_outer_view
 // CHECK: vx.drop {{.*}} : memref<4xf32>

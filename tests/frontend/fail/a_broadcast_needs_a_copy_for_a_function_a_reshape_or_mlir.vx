@@ -50,11 +50,11 @@ fn main() -> i32 {
   let c = last(&column().broadcast([3, 4]));
   // CHECK: Error[E4018] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: this is a broadcast, or a view made from one, and `last` needs
   let h = last(if true {
-    let w = col.broadcast([3, 4]);
-    &w
+    let r = &v;
+    r
   } else {
-    let w = col.broadcast([3, 4]);
-    &w
+    let r = &v;
+    r
   });
   let reader = Reader {
     scale: 2.0
