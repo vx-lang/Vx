@@ -2533,11 +2533,28 @@ impl<'a> TypeChecker<'a> {
     /// The expression a written place is reached through when that is a shared `&`
     /// reference: `r` in `*r = v`, `r.f = v` or `r[i] = v` with `r : &T`. `None` when every
     /// step is a variable, a field, an index, a `&mut` or a raw pointer.
-    fn shared_reference_in_place(&self, place: &Expr) -> Option<String> {
+    pub(crate) fn shared_reference_in_place(&self, place: &Expr) -> Option<String> {
+        self.shared_reference_on_the_way(place, true)
+    }
+
+    /// The same, but only for a reference that the program names, such as a parameter `t` or a
+    /// field `h.r`. A reference that a call gives ends the search: `v[i]` on a `Vec` reads
+    /// `*v.get_ref(i)`, but a `&mut self` call on it changes the element through `v`.
+    pub(crate) fn shared_reference_in_named_place(&self, place: &Expr) -> Option<String> {
+        self.shared_reference_on_the_way(place, false)
+    }
+
+    fn shared_reference_on_the_way(&self, place: &Expr, through_calls: bool) -> Option<String> {
         let is_shared = |ty: &Type| matches!(ty, Type::Borrow { is_mut: false, .. });
         let mut place = place;
         loop {
             let base = match place {
+                Expr::Dereference(d)
+                    if !through_calls
+                        && matches!(*d.expr, Expr::FunctionCall(_) | Expr::MethodCall(_)) =>
+                {
+                    return None
+                }
                 Expr::Dereference(d) => &*d.expr,
                 Expr::MemberAccess(m) => &*m.base,
                 Expr::IndexAccess(i) => &*i.base,
@@ -2908,8 +2925,11 @@ impl<'a> TypeChecker<'a> {
         let joined = self.tasks_joined_in(rhs);
         self.check_assign_while_borrowed(lhs, &joined);
         self.record_change(lhs);
-        if let Some(root) = self.read_only_root(lhs) {
-            self.report_read_only(&root, "it cannot be assigned", &lhs.span());
+        // Through a shared reference, E4006 below says why, and a `mut` variable would not help.
+        if self.shared_reference_in_place(lhs).is_none() {
+            if let Some(root) = self.read_only_root(lhs) {
+                self.report_read_only(&root, "it cannot be assigned", &lhs.span());
+            }
         }
         // `wide = t` gives the variable a new value and writes nothing through the view.
         if !matches!(lhs, Expr::Identifier(_)) {

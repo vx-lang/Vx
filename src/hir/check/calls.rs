@@ -4417,8 +4417,18 @@ impl<'a> TypeChecker<'a> {
             let obj_is_ref = matches!(base_ty, Type::Borrow { .. } | Type::Pointer(_, _, _));
             if param_is_ref && is_mut {
                 let method = generic_method.name.to_string();
+                let through_shared = if obj_is_ref {
+                    matches!(base_ty, Type::Borrow { is_mut: false, .. })
+                } else {
+                    // `t[2].scale(..)` with `t : &Tensor<..>`.
+                    self.shared_reference_in_named_place(obj).is_some()
+                };
                 if !obj_is_ref {
-                    if let Some(root) = self.read_only_root(obj) {
+                    // Through a shared reference, a `mut` variable would not help.
+                    let read_only = (!through_shared)
+                        .then(|| self.read_only_root(obj))
+                        .flatten();
+                    if let Some(root) = read_only {
                         let what = format!("`{method}`, which takes `&mut self`, cannot change it");
                         self.report_read_only(&root, &what, &span);
                     }
@@ -4426,8 +4436,8 @@ impl<'a> TypeChecker<'a> {
                     self.check_field_change(obj, &change);
                     let what = format!("`{method}` takes `&mut self`, and this calls it on");
                     self.check_const_pointer_change(obj, &what);
-                } else if matches!(base_ty, Type::Borrow { is_mut: false, .. }) && !self.speculating
-                {
+                }
+                if through_shared && !self.speculating {
                     self.errors.error_with_code(
                         crate::diagnostic::DiagnosticCode::E4006,
                         format!(

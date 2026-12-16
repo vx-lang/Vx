@@ -570,7 +570,9 @@ pub enum DiagnosticCode {
     /// Declare it before the value that holds the reference.
     E4005,
     /// An assignment through a shared reference: `*r = v`, `r.f = v` or `r[i] = v` where
-    /// `r` is a `&T`. A shared reference only reads; writing needs a `&mut T`. The same for a
+    /// `r` is a `&T`. A shared reference only reads; writing needs a `&mut T`. A view through a
+    /// `&`, such as `t[2]` with `t : &Tensor<..>`, only reads too: it cannot be declared `mut`,
+    /// written, borrowed `&mut` or used for a `&mut self` call. The same for a
     /// `*const T` pointer and for a view of memory made from one: a write, a `&mut` borrow or a
     /// `&mut self` call through it. Writing needs a `*mut T`. A call through `f : &F` of a
     /// closure that changes a value it captures is one too. Pass the closure by value or as `&mut`.

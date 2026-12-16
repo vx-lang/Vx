@@ -2202,19 +2202,10 @@ impl<'a> TypeChecker<'a> {
                     );
                 }
                 if *is_mut {
-                    if let Some(root) = self.read_only_root(inner) {
-                        self.report_read_only(&root, "it cannot be borrowed `&mut`", span);
-                    }
-                    self.check_broadcast_not_written(inner, "this makes a `&mut` borrow of", span);
-                    self.check_const_pointer_change(inner, "this makes a `&mut` borrow of");
-                    self.check_field_change(inner, "this `&mut` can change");
-                    // `&mut *r` through a shared `r` would make a `&mut` out of a `&`.
-                    if let Expr::Dereference(d) = &**inner {
-                        if matches!(
-                            self.check_expr_type_probe(&d.expr),
-                            Type::Borrow { is_mut: false, .. }
-                        ) && !self.speculating
-                        {
+                    // `&mut *r`, `&mut r[2]` or `&mut r.f` through a shared `r` would make a
+                    // `&mut` out of a `&`. A `mut` variable would not help then.
+                    if self.shared_reference_in_place(inner).is_some() {
+                        if !self.speculating {
                             self.errors.error_with_code(
                                 crate::diagnostic::DiagnosticCode::E4006,
                                 "this borrows `&mut` through a shared reference (`&`), which only \
@@ -2223,7 +2214,12 @@ impl<'a> TypeChecker<'a> {
                                 Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
                             );
                         }
+                    } else if let Some(root) = self.read_only_root(inner) {
+                        self.report_read_only(&root, "it cannot be borrowed `&mut`", span);
                     }
+                    self.check_broadcast_not_written(inner, "this makes a `&mut` borrow of", span);
+                    self.check_const_pointer_change(inner, "this makes a `&mut` borrow of");
+                    self.check_field_change(inner, "this `&mut` can change");
                 }
 
                 let direct = Self::extract_base_and_path(inner);
@@ -3261,6 +3257,23 @@ impl<'a> TypeChecker<'a> {
             self.errors.error_with_code(
                 crate::diagnostic::DiagnosticCode::E4010,
                 format!("`{name}` is a `const`, so {what}"),
+                Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
+            );
+            return;
+        }
+        // `let mut` does not help a view through a shared reference: it only allows reading.
+        if let Some(shared) = self
+            .borrow
+            .views
+            .get(name)
+            .and_then(|v| v.through_shared.clone())
+        {
+            self.errors.error_with_code(
+                crate::diagnostic::DiagnosticCode::E4006,
+                format!(
+                    "`{name}` is a view through `{shared}`, a shared reference (`&`), so {what}. \
+                     Write to a copy made with `.clone()`, or use a `&mut` reference"
+                ),
                 Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
             );
             return;
