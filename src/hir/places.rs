@@ -71,11 +71,6 @@ enum Step<'a> {
     Field(&'a str),
     Index(Rows),
     Range(Rows),
-    /// The next index selects rows of a different size. Both sizes are positive.
-    Reshape {
-        before: u64,
-        after: u64,
-    },
     /// Further indices cannot narrow the part of the owner that this path borrows.
     Whole,
 }
@@ -106,8 +101,7 @@ impl<'a> Step<'a> {
             Self::Index(Rows::Known { start, end }) => format!("[{start}..{end}][?]"),
             Self::Range(Rows::Any) => "[..]".into(),
             Self::Range(Rows::Known { start, end }) => format!("[{start}..{end}]"),
-            Self::Reshape { before, after } => format!("[~{before}:{after}]"),
-            Self::Whole => "[~]".into(),
+            Self::Whole => "[*]".into(),
         }
     }
 
@@ -115,17 +109,12 @@ impl<'a> Step<'a> {
         match s {
             "[?]" => return Self::Index(Rows::Any),
             "[..]" => return Self::Range(Rows::Any),
-            "[~]" => return Self::Whole,
+            "[*]" => return Self::Whole,
             _ if !s.starts_with('[') => return Self::Field(s),
             _ => {}
         }
         let parse = || {
             let body = s.strip_prefix('[')?.strip_suffix(']')?;
-            if let Some(sizes) = body.strip_prefix('~') {
-                let (before, after) = sizes.split_once(':')?;
-                let (before, after) = (before.parse().ok()?, after.parse().ok()?);
-                return (before > 0 && after > 0).then_some(Self::Reshape { before, after });
-            }
             let bounded = body.strip_suffix("][?");
             if let Some((a, b)) = bounded.unwrap_or(body).split_once("..") {
                 let rows = Rows::known(a.parse().ok()?, b.parse().ok()?);
@@ -141,25 +130,9 @@ impl<'a> Step<'a> {
     }
 }
 
-/// How a view changes the meaning of its next index.
-#[derive(Clone, Copy, Debug)]
-pub enum Reindex {
-    /// The number of elements per row before and after a reshape.
-    Reshape {
-        before: u64,
-        after: u64,
-    },
-    Unknown,
-}
-
-pub fn push_reindex<T: AsRef<str> + From<String>>(path: &mut Vec<T>, reindex: Reindex) {
-    let step = match reindex {
-        Reindex::Reshape { before, after } if before > 0 && after > 0 => {
-            Step::Reshape { before, after }
-        }
-        _ => Step::Whole,
-    };
-    push(path, step);
+/// Mark `path` so later indices cannot narrow the borrowed part of its owner.
+pub fn push_whole<T: AsRef<str> + From<String>>(path: &mut Vec<T>) {
+    push(path, Step::Whole);
 }
 
 pub fn push_index<T: AsRef<str> + From<String>>(path: &mut Vec<T>, index: &Expr) {
@@ -184,7 +157,7 @@ pub fn is_whole<T: AsRef<str>>(path: &[T]) -> bool {
         )
 }
 
-/// Replace the first index or range in `path` and everything after it with `[~]`.
+/// Replace the first index or range in `path` and everything after it with `[*]`.
 /// Keeps leading field names intact while stopping indices on a broadcast from appearing disjoint.
 pub fn collapse_indices<T: AsRef<str> + From<String>>(path: &mut Vec<T>) {
     if let Some(pos) = path
@@ -199,23 +172,6 @@ pub fn collapse_indices<T: AsRef<str> + From<String>>(path: &mut Vec<T>) {
 fn push<T: AsRef<str> + From<String>>(path: &mut Vec<T>, step: Step<'_>) {
     let step = match (path.last().map(|s| Step::parse(s.as_ref())), step) {
         (Some(Step::Whole), _) => return,
-        (Some(Step::Reshape { before, after }), _) => {
-            path.pop();
-            // Cover every original row touched by the reshaped rows. The columns no longer
-            // line up, so a later index cannot narrow this interval.
-            if let Step::Index(Rows::Known { start, end })
-            | Step::Range(Rows::Known { start, end }) = step
-            {
-                if let (Some(a), Some(b)) = (start.checked_mul(after), end.checked_mul(after)) {
-                    push(
-                        path,
-                        Step::Range(Rows::known(a / before, b.div_ceil(before))),
-                    );
-                }
-            }
-            push(path, Step::Whole);
-            return;
-        }
         // A range keeps its dimension. The next index still selects a row of the owner.
         (Some(Step::Range(outer)), Step::Index(inner)) => {
             path.pop();
@@ -252,9 +208,7 @@ pub fn base_and_path(e: &Expr) -> Option<(Symbol, Vec<Symbol>)> {
 pub fn paths_may_alias<T: AsRef<str>>(a: &[T], b: &[T]) -> bool {
     for (x, y) in a.iter().zip(b) {
         match (Step::parse(x.as_ref()), Step::parse(y.as_ref())) {
-            (Step::Whole | Step::Reshape { .. }, _) | (_, Step::Whole | Step::Reshape { .. }) => {
-                return true
-            }
+            (Step::Whole, _) | (_, Step::Whole) => return true,
             (Step::Field(f), Step::Field(g)) => {
                 if f != g {
                     return false;
@@ -281,7 +235,7 @@ pub fn display_place<T: AsRef<str>>(root: &str, path: &[T]) -> String {
     for p in path {
         let p = p.as_ref();
         match Step::parse(p) {
-            Step::Whole | Step::Reshape { .. } => continue,
+            Step::Whole => continue,
             Step::Index(_) | Step::Range(_) => out.push_str(p),
             Step::Field(f) => {
                 out.push('.');
@@ -322,25 +276,12 @@ mod tests {
             (Step::Index(Rows::known(1, 3)), "[1..3][?]"),
             (Step::Range(Rows::Any), "[..]"),
             (Step::Range(Rows::known(1, 3)), "[1..3]"),
-            (
-                Step::Reshape {
-                    before: 4,
-                    after: 2,
-                },
-                "[~4:2]",
-            ),
-            (Step::Whole, "[~]"),
+            (Step::Whole, "[*]"),
         ] {
             assert_eq!(step.spell(), spelling);
             assert_eq!(spelling.starts_with('['), !matches!(step, Step::Field(_)));
             assert_eq!(Step::parse(spelling), step);
         }
-    }
-
-    #[test]
-    #[should_panic(expected = "unknown place path element")]
-    fn a_reshape_cannot_have_zero_elements_per_row() {
-        Step::parse("[~0:2]");
     }
 
     #[test]
@@ -397,61 +338,16 @@ mod tests {
     }
 
     #[test]
-    fn reshaped_rows_borrow_every_original_row_they_touch() {
-        let reshape = |prefix: &[&str], before, after, row| {
-            let mut owner = path(prefix);
-            push_reindex(&mut owner, Reindex::Reshape { before, after });
-            join_paths(&owner, &path(&[row]))
-        };
-        let field = path(&["t", "[1]"]);
-        assert!(!paths_may_alias(&reshape(&["t"], 4, 2, "[0]"), &field));
-        assert!(paths_may_alias(&reshape(&["t"], 4, 2, "[2]"), &field));
-
-        let short = reshape(&["[0..2]"], 2, 1, "[1]");
-        assert!(paths_may_alias(&short, &path(&["[0]"])));
-        assert!(!paths_may_alias(&short, &path(&["[2]"])));
-        assert!(paths_may_alias(
-            &reshape(&["[0..2]"], 2, 1, "[3]"),
-            &path(&["[1]"])
-        ));
-        assert!(paths_may_alias(
-            &reshape(&[], 2, 4, "[0]"),
-            &reshape(&[], 2, 2, "[1]")
-        ));
-        assert!(paths_may_alias(&reshape(&[], 2, 4, "[1]"), &path(&["[2]"])));
-        assert_eq!(reshape(&[], 3, 2, "[1]"), ["[0..2]", "[~]"]);
-        assert_eq!(reshape(&[], 3, u64::MAX, "[1]"), ["[~]"]);
-        assert_eq!(reshape(&[], 3, 2, "[?]"), ["[~]"]);
-    }
-
-    #[test]
-    fn a_broadcast_or_a_second_reshape_keeps_the_whole_view() {
-        let mut owner = Vec::<String>::new();
-        push_reindex(
-            &mut owner,
-            Reindex::Reshape {
-                before: 4,
-                after: 2,
-            },
-        );
-        assert_eq!(display_place("q", &owner), "q");
-        push_reindex(
-            &mut owner,
-            Reindex::Reshape {
-                before: 2,
-                after: 1,
-            },
-        );
-        assert_eq!(owner, ["[~]"]);
-
+    fn a_whole_marker_keeps_the_whole_view() {
         let mut broadcast = Vec::<String>::new();
-        push_reindex(&mut broadcast, Reindex::Unknown);
+        push_whole(&mut broadcast);
+        assert_eq!(display_place("q", &broadcast), "q");
         let first = join_paths(&broadcast, &path(&["[0]"]));
         let second = join_paths(&broadcast, &path(&["[1]"]));
         assert!(paths_may_alias(&first, &second));
 
         let mut range = path(&["[0..2]"]);
-        push_reindex(&mut range, Reindex::Unknown);
+        push_whole(&mut range);
         assert_eq!(display_place("q", &range), "q[0..2]");
         let row = join_paths(&range, &path(&["[0]"]));
         assert!(!paths_may_alias(&row, &path(&["[2]"])));
@@ -459,14 +355,14 @@ mod tests {
 
         let mut field_range = path(&["r", "[0..2]", "[1]"]);
         collapse_indices(&mut field_range);
-        assert_eq!(field_range, ["r", "[~]"]);
+        assert_eq!(field_range, ["r", "[*]"]);
         assert!(!paths_may_alias(&field_range, &path(&["other"])));
         let mut bare_field = path(&["r"]);
         collapse_indices(&mut bare_field);
         assert_eq!(bare_field, ["r"]);
         assert!(is_whole::<&str>(&[]));
-        assert!(is_whole(&["[~]"]));
-        assert!(!is_whole(&["r", "[~]"]));
+        assert!(is_whole(&["[*]"]));
+        assert!(!is_whole(&["r", "[*]"]));
     }
 
     #[test]
@@ -528,11 +424,7 @@ mod tests {
             }
             for after in 1..=cells.len() {
                 if cells.len().is_multiple_of(after) {
-                    let reshape = Step::Reshape {
-                        before: width as u64,
-                        after: after as u64,
-                    };
-                    next(reshape, cells, &[cells.len() / after, after], false);
+                    next(Step::Whole, cells, &[cells.len() / after, after], false);
                 }
             }
         }

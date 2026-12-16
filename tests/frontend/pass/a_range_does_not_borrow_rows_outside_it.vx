@@ -34,19 +34,6 @@ fn reshape_one_range() -> f32 {
   return q[1][1] + q[2][0];
 }
 
-// Two rows of a reference to a reshaped row do not repeat and remain disjoint.
-fn disjoint_rows_through_reshaped_reference() -> f32 {
-  let mut q = Tensor<f32, [4, 2]>::new();
-  let s = q.reshape([2, 2, 2]);
-  let mut row = s[0];
-  let r = &mut row;
-  let mut a = r[0];
-  let mut b = r[1];
-  a[0] = 1.0;
-  b[0] = 2.0;
-  return a[0] + b[0];
-}
-
 struct TwoTensors {
   t : Tensor<f32, [4, 2]>,
   u : Tensor<f32, [4, 2]>,
@@ -207,8 +194,7 @@ fn branch_local_hides_outer_broadcast_ref(c : bool) -> f32 {
 
 fn main() -> i32 {
   return (write_outside_the_range() + read_outside_the_range() + reshape_one_range()
-    + disjoint_rows_through_reshaped_reference() + range_of_a_field_through_a_reference()
-    + struct_with_a_broadcast_field_and_an_owned_tensor()
+    + range_of_a_field_through_a_reference() + struct_with_a_broadcast_field_and_an_owned_tensor()
     + ended_broadcast_does_not_affect_later_name(false) + rows_after_a_new_value()
     + branch_local_hides_outer_view(true) + branch_local_hides_outer_broadcast(true)
     + copy_row_from_broadcast() + branch_local_hides_outer_broadcast_ref(true)) as i32;
@@ -218,7 +204,6 @@ fn main() -> i32 {
 // CHECK: call @write_outside_the_range
 // CHECK: call @read_outside_the_range
 // CHECK: call @reshape_one_range
-// CHECK: call @disjoint_rows_through_reshaped_reference
 // CHECK: call @range_of_a_field_through_a_reference
 // CHECK: call @struct_with_a_broadcast_field_and_an_owned_tensor
 // CHECK: call @ended_broadcast_does_not_affect_later_name

@@ -2249,10 +2249,7 @@ impl<'a> TypeChecker<'a> {
                                 self.borrow.borrowed_by_with_mutability(&name)
                             {
                                 if !path.is_empty() {
-                                    crate::hir::places::push_reindex(
-                                        &mut owner_path,
-                                        crate::hir::places::Reindex::Unknown,
-                                    );
+                                    crate::hir::places::push_whole(&mut owner_path);
                                 }
                                 self.record_result_borrow(&owner, owner_path, *is_mut && owner_mut);
                             }
@@ -3339,7 +3336,7 @@ impl<'a> TypeChecker<'a> {
         }
         if persist {
             let mut path = path;
-            crate::hir::places::push_reindex(&mut path, crate::hir::places::Reindex::Unknown);
+            crate::hir::places::push_whole(&mut path);
             self.record_result_borrow(base, path, record_is_mut);
         }
     }

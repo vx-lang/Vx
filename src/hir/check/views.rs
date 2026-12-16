@@ -18,7 +18,7 @@
 
 use super::super::*;
 use crate::hir::env::RefProvenance;
-use crate::hir::places::{self, Reindex};
+use crate::hir::places;
 
 /// What a view borrows: each tensor it may point into, with the path inside it, and where
 /// those tensors live (`None` when the checker cannot tell). A view chosen by an `if` or a
@@ -170,21 +170,10 @@ impl<'a> TypeChecker<'a> {
                     Expr::Identifier(id) => self.view_into(id.name.to_string(), Vec::new()),
                     base => self.view_of(base, ty)?,
                 };
-                let is_broadcast = mc.method_name.as_ref() == "broadcast";
-                let owner_reindex =
-                    if is_broadcast || view.repeats || matches!(&*mc.base, Expr::MethodCall(_)) {
-                        Reindex::Unknown
-                    } else {
-                        self.reshape_reindex(&mc.base, ty)
-                    };
-                for (_, path) in &mut view.owners {
-                    places::push_reindex(path, owner_reindex);
+                for (_, path) in view.owners.iter_mut().chain(&mut view.behind) {
+                    places::push_whole(path);
                 }
-                // The reference can already point into a view with a different shape.
-                for (_, path) in &mut view.behind {
-                    places::push_reindex(path, Reindex::Unknown);
-                }
-                view.repeats |= is_broadcast;
+                view.repeats |= mc.method_name.as_ref() == "broadcast";
                 Some(view)
             }
             Expr::If(i) => {
@@ -223,35 +212,6 @@ impl<'a> TypeChecker<'a> {
                 self.struct_field_type(name, &[], &m.member),
                 Some(Type::Tensor(..))
             )
-    }
-
-    fn reshape_reindex(&self, base: &Expr, result: &Type) -> Reindex {
-        let base_ty = match self.check_expr_type_probe(base) {
-            Type::Borrow { inner, .. } | Type::Pointer(inner, ..) | Type::Ref(inner, _) => *inner,
-            other => other,
-        };
-        match (
-            Self::elements_per_index(&base_ty),
-            Self::elements_per_index(result),
-        ) {
-            (Some(before), Some(after)) => Reindex::Reshape { before, after },
-            _ => Reindex::Unknown,
-        }
-    }
-
-    fn elements_per_index(ty: &Type) -> Option<u64> {
-        let Type::Tensor(_, dims, _) = ty else {
-            return None;
-        };
-        let (rows, rest) = dims.split_first()?;
-        if rows.literal()?.parse::<u64>().ok()? == 0 {
-            return None;
-        }
-        let mut size = 1u64;
-        for dim in rest {
-            size = size.checked_mul(dim.literal()?.parse().ok()?)?;
-        }
-        (size > 0).then_some(size)
     }
 
     /// The views a block's value can be: its last expression, looked into when it is itself

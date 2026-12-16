@@ -337,7 +337,7 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Same as [`Self::copy_borrows_through_to_tracked`], marking copied paths inexact (`[~]`)
+    /// Same as [`Self::copy_borrows_through_to_tracked`], marking copied paths inexact (`[*]`)
     /// for a reference returned from a call.
     pub(crate) fn copy_borrows_through_to_coarsened_tracked(
         &mut self,

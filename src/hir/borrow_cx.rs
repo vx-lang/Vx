@@ -846,10 +846,7 @@ impl BorrowCx {
             for r in records.iter().filter(|r| held_by_reached(r)) {
                 let mut path = r.path.clone();
                 if coarsen {
-                    crate::hir::places::push_reindex(
-                        &mut path,
-                        crate::hir::places::Reindex::Unknown,
-                    );
+                    crate::hir::places::push_whole(&mut path);
                 }
                 let same = |c: &BorrowRecord| {
                     c.borrower_name.as_deref() == to
@@ -1133,7 +1130,7 @@ impl BorrowCx {
         }
     }
 
-    /// Mark borrows on `base` added by the current call for `call_target` as inexact (`[~]`).
+    /// Mark borrows on `base` added by the current call for `call_target` as inexact (`[*]`).
     /// A call that returns a reference can offset or index inside its argument without recording
     /// that inner offset in the borrow path.
     pub(crate) fn coarsen_new_borrows(
@@ -1145,10 +1142,7 @@ impl BorrowCx {
         if let Some(list) = self.active_borrows.get_mut(base) {
             for r in list.iter_mut() {
                 if !prev.contains(r) && r.borrower_name.as_deref() == call_target {
-                    crate::hir::places::push_reindex(
-                        &mut r.path,
-                        crate::hir::places::Reindex::Unknown,
-                    );
+                    crate::hir::places::push_whole(&mut r.path);
                 }
             }
         }
