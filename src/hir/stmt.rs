@@ -4019,6 +4019,10 @@ impl<'a> TypeChecker<'a> {
         &self,
         name: &crate::symbol::Symbol,
     ) -> Option<(&[(crate::symbol::Symbol, Type)], &Type, &[Expr])> {
+        // A parameter or a `let` of this name hides the function, and the call goes through it.
+        if self.lookup(name).is_some() {
+            return None;
+        }
         self.env
             .syntax_functions
             .get(name.as_ref())
