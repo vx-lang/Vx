@@ -1,0 +1,49 @@
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: Error[E8001] {{.*}} Function '_the_value_can_be_0' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_the_value_can_be_the_largest_u32' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_signed_call_can_be_negative' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_cast_to_i16_can_wrap' cannot prove postcondition
+//
+// The value of a call is in the range of the return type, and the prover knows no smaller range.
+// It must refuse each `ensures` below. `contracts_about_the_range_of_a_call.vx` has the proofs
+// that it makes.
+
+fn _below(y : u32) -> u32
+requires y < 16u32
+ensures return < 3329u32 {
+  return y * 200u32;
+}
+
+fn _any_u32(x : u32) -> u32 {
+  return x;
+}
+
+fn _any_i8(x : i8) -> i8 {
+  return x;
+}
+
+// `_below(0)` is 0.
+fn _the_value_can_be_0(y : u32) -> u32
+ensures return > 0u32 {
+  return _below(y % 16u32);
+}
+
+fn _the_value_can_be_the_largest_u32(x : u32) -> u32
+ensures return < 4294967295u32 {
+  return _any_u32(x);
+}
+
+fn _a_signed_call_can_be_negative(x : i8) -> i8
+ensures return >= 0i8 {
+  return _any_i8(x);
+}
+
+// 32768 and more wrap to a negative `i16`.
+fn _a_cast_to_i16_can_wrap(x : u32) -> i16
+ensures 0i16 <= return {
+  return _any_u32(x) as i16;
+}
+
+fn main() -> i32 {
+  return 0;
+}
