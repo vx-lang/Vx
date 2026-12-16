@@ -963,6 +963,9 @@ pub struct TypeChecker<'a> {
     /// The integer type of the end of each `for` loop over a range, as `$end_N`. A loop reads its
     /// end once, so the name holds that value also after the body changes the variables of `b`.
     pub(crate) end_values: Vec<ElementType>,
+    /// The element type of each `$tensor_N`, a tensor before a write `a[i] = v` whose value `v`
+    /// reads it, as in `a[i] = a[i] + 1`. The facts about `a` before the write get a copy about it.
+    pub(crate) tensor_values: Vec<ElementType>,
     /// The integer type of each `$body_N`, the value of a variable of a loop body at the end of a
     /// pass. It has entries only while the checker proves the invariants for the next pass.
     pub(crate) body_values: Vec<Option<ElementType>>,
@@ -1109,6 +1112,7 @@ impl<'a> TypeChecker<'a> {
             old_values: crate::hir::check::old_values::OldValues::default(),
             exit_values: Vec::new(),
             end_values: Vec::new(),
+            tensor_values: Vec::new(),
             body_values: Vec::new(),
             pointer_facts: Default::default(),
             pointer_fact_ids: 0,

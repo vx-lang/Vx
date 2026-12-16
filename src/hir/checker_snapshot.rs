@@ -10,7 +10,8 @@
 //! back. The second check of a loop body uses it (`check_block_as` in `stmt.rs`).
 //!
 //! Lists and tables that grow with the size of the program (`MonoState`, `TrafficState`,
-//! `old_values`, `exit_values`, `end_values`) are not copied in full when a snapshot starts.
+//! `old_values`, `exit_values`, `end_values`, `tensor_values`) are not copied in full when a
+//! snapshot starts.
 //! A snapshot before a loop keeps only their lengths; a snapshot after the first pass keeps
 //! only the items added past that point.
 
@@ -370,6 +371,7 @@ pub(crate) struct CheckerSnapshot {
     old_values: crate::hir::check::old_values::OldValuesSnapshot,
     exit_values: ListSnapshot<ElementType>,
     end_values: ListSnapshot<ElementType>,
+    tensor_values: ListSnapshot<ElementType>,
     pointer_facts: crate::hir::check::pointer_facts::PointerFacts,
     pointer_fact_ids: usize,
     method_call_written: Option<(crate::symbol::Symbol, crate::syntax::Span)>,
@@ -463,6 +465,7 @@ impl<'a> TypeChecker<'a> {
             old_values,
             exit_values,
             end_values,
+            tensor_values,
             body_values,
             pointer_facts,
             pointer_fact_ids,
@@ -543,6 +546,7 @@ impl<'a> TypeChecker<'a> {
             old_values: old_values.snapshot(before.map(|b| &b.old_values)),
             exit_values: ListSnapshot::capture(exit_values, before.map(|b| &b.exit_values)),
             end_values: ListSnapshot::capture(end_values, before.map(|b| &b.end_values)),
+            tensor_values: ListSnapshot::capture(tensor_values, before.map(|b| &b.tensor_values)),
             pointer_facts: pointer_facts.clone(),
             pointer_fact_ids: *pointer_fact_ids,
             method_call_written: method_call_written.clone(),
@@ -620,6 +624,7 @@ impl<'a> TypeChecker<'a> {
             old_values,
             exit_values,
             end_values,
+            tensor_values,
             pointer_facts,
             pointer_fact_ids,
             method_call_written,
@@ -693,6 +698,7 @@ impl<'a> TypeChecker<'a> {
         self.old_values.restore(old_values);
         exit_values.restore(&mut self.exit_values);
         end_values.restore(&mut self.end_values);
+        tensor_values.restore(&mut self.tensor_values);
         self.pointer_facts = pointer_facts;
         self.pointer_fact_ids = pointer_fact_ids;
         self.method_call_written = method_call_written;
