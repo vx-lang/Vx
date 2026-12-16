@@ -1,0 +1,34 @@
+//===- a_static_read_inside_device_code.vx - Vx Compiler ----------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The global of a `static` lives in the host program, and no code copies it to a device. So
+// a read of a `static` inside device code is an error. A read before the `spawn` is fine,
+// and so is a `const`, whose value is put in place.
+//
+// RUN: not vxc %s --host default --machine fleet/a100-80.vx 2>&1 | FileCheck %s --implicit-check-not=Error
+
+static SCALE : i32 = 3;
+const STEP : i32 = 2;
+
+fn fill(out : &mut Tensor<i32, [8], Memory::HBM>) -> void {
+  let scale = SCALE;
+  spawn on(Topology::Device) {
+    for b in 0..1 across blocks {
+      for l in 0..8 across lanes {
+        // CHECK: Error[E3044] at {{.*}}a_static_read_inside_device_code.vx:[[@LINE+1]]:{{[0-9]+}}: static 'SCALE' cannot be read on {{.*}} yet: its global lives in the host program. Read it into a `let` before the `spawn`
+        out[l] = SCALE + STEP + scale;
+      }
+    }
+  }
+  return;
+}
+
+fn main() -> i32 {
+  let mut out = Tensor<i32, [8], Memory::HBM>::fill(0);
+  fill(&mut out);
+  return 0;
+}
