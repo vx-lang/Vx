@@ -1022,6 +1022,21 @@ pub enum DiagnosticCode {
     /// gives back values whose invariant may not hold, so only the file that declares it can call
     /// it. Code in another file calls a function of that file without the clause.
     E8020,
+    /// A branch, a division, a shift amount or an index depends on a secret value. The time of
+    /// each of these can depend on the value, so the time can show the secret. A value is secret
+    /// when it comes from the field of a `Secret<T>` or a `Choice`, also through local variables.
+    /// Only `core::ct` reads that field. Compute both values and pick one with `ct_select`, or use
+    /// masks. Call `declassify` first if the value can be public.
+    E8101,
+    /// Code outside `core::ct` uses the field of a `Secret<T>` or a `Choice`. The field holds the
+    /// secret value, and only `ct.vx` can use it. Use the methods of the type, or call
+    /// `declassify` to get the value.
+    E8102,
+    /// A function of `core::ct` returns a value that depends on a secret as a plain number or a
+    /// `bool`. The value then leaves `core::ct` without the type that protects it. Return a
+    /// `Secret<T>` or a `Choice`. Only `declassify`, which `vxc --audit` lists, gives the plain
+    /// value.
+    E8103,
 }
 
 impl std::fmt::Display for DiagnosticCode {
