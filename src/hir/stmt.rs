@@ -2094,7 +2094,10 @@ impl<'a> TypeChecker<'a> {
         let mut renamed = HashMap::new();
         let mut body_values = Vec::new();
         for scope in &self.scopes[lp.scope..] {
-            for (name, (ty, _)) in scope {
+            // In the order of the names, so that each run gives the same names and queries.
+            let mut names: Vec<_> = scope.iter().collect();
+            names.sort_by(|a, b| a.0.as_ref().cmp(b.0.as_ref()));
+            for (name, (ty, _)) in names {
                 let new_name = format!("$body_{}", body_values.len()).into();
                 body_values.push(match ty {
                     Type::Scalar(e) if e.int_bits().is_some() && *e != ElementType::Bool => {
@@ -4017,6 +4020,10 @@ impl<'a> TypeChecker<'a> {
         &self,
         name: &crate::symbol::Symbol,
     ) -> Option<(&[(crate::symbol::Symbol, Type)], &Type, &[Expr])> {
+        // A parameter or a `let` of this name hides the function, and the call goes through it.
+        if self.lookup(name).is_some() {
+            return None;
+        }
         self.env
             .syntax_functions
             .get(name.as_ref())

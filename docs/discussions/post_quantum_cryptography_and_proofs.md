@@ -199,6 +199,7 @@ Optimizing compilers break handwritten constant-time masks. LLVM `InstCombine` c
    - `vx.ct_select` becomes `test` and `cmov` on x86-64, and `tst` and `csel` on AArch64.
    - `vx.ct_barrier` becomes an empty inline assembly statement that takes the value in a register and gives it back. The optimizer cannot see through it, so it cannot turn a mask into a branch. BoringSSL uses the same `value_barrier`.
    - Other CPU targets use mask arithmetic on a mask that passed through `vx.ct_barrier`.
+   - A vector uses mask arithmetic on each target. Its mask goes through `vx.ct_barrier` 128 bits at a time, in a vector register on x86-64 and AArch64.
    - GPU targets get no lowering in v1 (section 7.2).
 1. **Add a volatile reset (`stdlib/core/reset.vx`).** `stdlib/core/ptr.vx` sets `isVolatile = false` on `write_bytes`, which Dead Store Elimination removes inside `Drop::drop`. Add `write_bytes_volatile` using `"llvm.intr.memset"` with `isVolatile = true` followed by an inline assembly memory barrier. Implement `Drop` on `DecapsKey`, `SigningKey`, `SharedSecret`, and `Seed` using `write_bytes_volatile`. A type with `Drop` cannot be `Copy` (`E3031`), so code cannot copy a secret key by assignment. The `Drop` of the key zeroes its memory when its owner leaves scope. This does not reach every copy. A move copies the bytes and leaves the old stack slot as it was. Registers can keep a secret, and an abort skips `Drop`. The Rust `zeroize` crate documents the same limits.
 

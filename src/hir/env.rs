@@ -970,6 +970,8 @@ pub struct TypeChecker<'a> {
     pub(crate) invariant_goals: Vec<crate::hir::check::invariant_proofs::InvariantGoal>,
     /// The function that the checker checks has `without invariant`.
     pub(crate) without_invariant: bool,
+    /// The places in the function where `ct.vx` reads the field of a `Secret<T>` or a `Choice`.
+    pub(crate) secret_reads: std::collections::HashSet<crate::syntax::Span>,
     /// Whether the solver can run, found at the first proof of an invariant.
     pub(crate) solver_found: Option<bool>,
     /// The types whose invariants the compiler did not prove, because no solver can run.
@@ -1132,6 +1134,7 @@ impl<'a> TypeChecker<'a> {
             fact_change_frames: Vec::new(),
             old_values: crate::hir::check::old_values::OldValues::default(),
             invariant_goals: Vec::new(),
+            secret_reads: std::collections::HashSet::new(),
             without_invariant: false,
             solver_found: None,
             invariants_not_proved: std::collections::BTreeSet::new(),
@@ -2674,6 +2677,7 @@ impl<'a> TypeChecker<'a> {
             self.consteval.add_fact(req.clone());
         }
         let outer_invariant_goals = self.start_invariant_proofs(func);
+        let outer_secret_reads = std::mem::take(&mut self.secret_reads);
         self.start_pointer_facts(func);
         self.give_consts_their_values_in_the_contracts(&func.params);
 
@@ -2712,6 +2716,7 @@ impl<'a> TypeChecker<'a> {
         // made during a probe is not checked again.
         let speculating = std::mem::replace(&mut self.speculating, false);
         self.check_integer_literals_fit(&func.body);
+        self.check_constant_time(func);
         self.check_no_write_contract(func);
         self.check_borrow_clauses(func);
         self.check_pointer_clauses(func);
@@ -2743,6 +2748,7 @@ impl<'a> TypeChecker<'a> {
         // The end of the function's scope below must not put back its own `ensures`.
         self.consteval.hidden_parameters.clear();
         self.end_invariant_proofs(outer_invariant_goals);
+        self.secret_reads = outer_secret_reads;
 
         // W1009: Unused function parameters. A parameter that only a contract names is used:
         // the contract is about it.

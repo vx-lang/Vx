@@ -27,6 +27,7 @@ pub mod calls;
 pub mod cancel_loops;
 pub mod capacity_fold;
 pub mod closure_copies;
+pub mod constant_time;
 pub mod control;
 pub mod drop_waits;
 pub mod drops;
