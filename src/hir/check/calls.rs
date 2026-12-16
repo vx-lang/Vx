@@ -757,7 +757,12 @@ impl<'a> TypeChecker<'a> {
                     for record in records.iter().flatten() {
                         if record.borrower_name.as_deref() == Some(base.as_str()) {
                             let mut through = record.path.clone();
-                            through.extend(path.iter().cloned());
+                            for element in path {
+                                crate::hir::places::push_path_element(
+                                    &mut through,
+                                    element.clone(),
+                                );
+                            }
                             places.push((borrowed.clone(), through, *is_mut && record.is_mut));
                         }
                     }
