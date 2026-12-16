@@ -191,9 +191,17 @@ In the module of the type, the prover checks the invariant (`E8019`):
 - After a call, it assumes the invariant for the value that the call returns, and for each value
   that the call can change.
 - At each `return`, the invariant must hold for the value that the function returns, and for each
-  value behind a `&mut` parameter.
+  value behind a `&mut`, also in a field of a parameter.
 - Before each call, the invariant must hold for each value of the type that the call gets.
 - Each struct literal of the type must make a value for which the invariant holds.
+- A value of the type that goes into a struct literal, a tuple or an enum value must have its
+  invariant there.
+
+A closure follows the same rules. At the end of its body, the invariant must also hold for each
+captured variable that a call of the closure can change.
+
+So `widen` needs its `if`. Without it, `r.hi + 1` wraps to a negative number when `r.hi` is the
+largest `i64`, and the prover reports `E8019` at the `return` of `widen`.
 
 A helper of the module can get a value whose invariant does not hold. It states `without invariant`
 after its other clauses:
@@ -221,9 +229,6 @@ fn main() -> i32 {
 
 Such a function does not assume the invariant, and does not give it back. Its caller proves nothing
 before the call, and gets no invariant after it. Only code in the module can call it (`E8020`).
-
-So `widen` needs its `if`. Without it, `r.hi + 1` wraps to a negative number when `r.hi` is the
-largest `i64`, and the prover reports `E8019` at the `return` of `widen`.
 
 The prover checks the clauses that it can reason about, such as `lo <= hi`. It does not check a
 pointer clause, such as `valid(data, capacity)`, and `vxc --audit` lists each such clause. When no

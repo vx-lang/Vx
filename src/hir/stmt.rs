@@ -1125,7 +1125,7 @@ impl<'a> TypeChecker<'a> {
             if let Some(ty) = ty {
                 let facts = self.facts_of_a_struct_literal(&place, &ty, &value, name);
                 self.consteval.add_facts(facts);
-                self.assume_invariants_of_calls_in_a_literal(&place, &ty, &value);
+                self.assume_invariants_in_a_literal(&place, &ty, &value);
             }
         } else if let Some(from) = struct_copy {
             // `x` has each fact of `y`, as `x.n == y.n` says.

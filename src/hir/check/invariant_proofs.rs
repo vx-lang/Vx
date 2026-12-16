@@ -34,6 +34,17 @@ pub(crate) struct OuterInvariantProofs(Vec<InvariantGoal>, bool);
 /// The deepest field that the search for values of a type with an invariant reads.
 const MAX_FIELD_DEPTH: usize = 4;
 
+/// What a function can do with a value that it reaches.
+#[derive(Clone, Copy, PartialEq)]
+enum Reach {
+    /// It reads the value through a `&`.
+    Read,
+    /// It owns the value, so a change stays in the function.
+    Own,
+    /// It reaches the value through a `&mut`, so a change comes back to the owner.
+    Back,
+}
+
 impl<'a> TypeChecker<'a> {
     /// The struct with an invariant that `ty` names, also through a reference, when this file
     /// declares it.
@@ -97,14 +108,15 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// Each place at or under `place`, of type `ty`, that holds a value of a type with an
-    /// invariant of this file. `changes` says whether the function can change the value there,
-    /// which it cannot through a `&`. A raw pointer ends the search, because a read through it
-    /// needs `unsafe`.
+    /// invariant of this file. `reach` says what the function can do with the value at `place`.
+    /// The flag of each place says whether a change of the value there comes back to its owner:
+    /// a value behind a `&mut`, with no `&` on the way. A raw pointer ends the search, because a
+    /// read through it needs `unsafe`.
     fn invariant_places(
         &self,
         place: Expr,
         ty: &Type,
-        changes: bool,
+        reach: Reach,
         depth: usize,
         out: &mut Vec<(Expr, &'a StructDecl, bool)>,
     ) {
@@ -112,13 +124,17 @@ impl<'a> TypeChecker<'a> {
             return;
         }
         // Through each reference, as `&&VecMap` for a method called through a reference.
-        let (mut ty, mut changes) = (ty, changes);
+        let (mut ty, mut reach) = (ty, reach);
         loop {
             match ty {
                 Type::Borrow { inner, is_mut, .. } => {
-                    (ty, changes) = (&**inner, changes && *is_mut)
+                    ty = &**inner;
+                    reach = match reach {
+                        Reach::Own | Reach::Back if *is_mut => Reach::Back,
+                        _ => Reach::Read,
+                    };
                 }
-                Type::Ref(inner, _) => (ty, changes) = (&**inner, false),
+                Type::Ref(inner, _) => (ty, reach) = (&**inner, Reach::Read),
                 _ => break,
             }
         }
@@ -134,7 +150,7 @@ impl<'a> TypeChecker<'a> {
             return;
         };
         if let Some(decl) = self.invariant_type_of_this_module(ty) {
-            out.push((place.clone(), decl, changes));
+            out.push((place.clone(), decl, reach == Reach::Back));
         }
         if depth == MAX_FIELD_DEPTH {
             return;
@@ -148,7 +164,7 @@ impl<'a> TypeChecker<'a> {
                 field.clone(),
                 Span::default(),
             ));
-            self.invariant_places(member, &field_ty, changes, depth + 1, out);
+            self.invariant_places(member, &field_ty, reach, depth + 1, out);
         }
     }
 
@@ -174,20 +190,36 @@ impl<'a> TypeChecker<'a> {
     /// `without invariant` gets neither. Returns the state of the function that called this one,
     /// for `end_invariant_proofs`.
     pub(crate) fn start_invariant_proofs(&mut self, func: &Function) -> OuterInvariantProofs {
-        let outer_without = std::mem::replace(&mut self.without_invariant, func.without_invariant);
-        if func.without_invariant {
+        self.start_invariant_proofs_of(&func.params, func.without_invariant)
+    }
+
+    /// At the start of the body of a closure, as for a function. A call of a closure gives the
+    /// invariant back, so its body proves the invariant as the body of a function does.
+    pub(crate) fn start_closure_invariant_proofs(
+        &mut self,
+        params: &[(crate::symbol::Symbol, Type)],
+    ) -> OuterInvariantProofs {
+        self.start_invariant_proofs_of(params, false)
+    }
+
+    fn start_invariant_proofs_of(
+        &mut self,
+        params: &[(crate::symbol::Symbol, Type)],
+        without_invariant: bool,
+    ) -> OuterInvariantProofs {
+        let outer_without = std::mem::replace(&mut self.without_invariant, without_invariant);
+        if without_invariant {
             let goals = std::mem::take(&mut self.invariant_goals);
             return OuterInvariantProofs(goals, outer_without);
         }
         let mut places = Vec::new();
-        for (name, ty) in &func.params {
+        for (name, ty) in params {
             let root = Expr::Identifier(IdentifierExpr {
                 name: name.clone(),
                 span: Span::default(),
             });
-            // Only a value behind a `&mut` parameter comes back to the caller.
-            let comes_back = matches!(ty, Type::Borrow { is_mut: true, .. });
-            self.invariant_places(root, ty, comes_back, 0, &mut places);
+            // Only a value behind a `&mut` comes back to the caller.
+            self.invariant_places(root, ty, Reach::Own, 0, &mut places);
         }
         let mut goals = Vec::new();
         for (place, decl, comes_back) in places {
@@ -286,14 +318,71 @@ impl<'a> TypeChecker<'a> {
             }
             return;
         }
-        for arg in args {
-            let place = crate::hir::prover::without_borrow(arg);
+        let args: Vec<&Expr> = args.iter().collect();
+        let subject = |place: &str| format!("for `{place}` before this call to `{shown}`");
+        self.prove_invariants_of_values(&args, &subject, span);
+    }
+
+    /// Before a call of a closure or of a function value, `shown` when it has a name: the
+    /// invariant of each value of a type of this file that an argument holds. The body of a
+    /// closure assumes it.
+    pub(crate) fn prove_invariants_before_a_closure_call(
+        &mut self,
+        shown: Option<&str>,
+        args: &[Expr],
+        span: &Span,
+    ) {
+        if self.speculating {
+            return;
+        }
+        let args: Vec<&Expr> = args.iter().collect();
+        let subject = |place: &str| match shown {
+            Some(shown) => format!("for `{place}` before this call to `{shown}`"),
+            None => format!("for `{place}` before this call"),
+        };
+        self.prove_invariants_of_values(&args, &subject, span);
+    }
+
+    /// At a struct literal, a tuple or an enum value: the invariant of each value of a type of
+    /// this file that a part holds. A `return` of the literal does not read the values in it,
+    /// and the prover does not follow a value into an enum value.
+    pub(crate) fn prove_invariants_of_parts(&mut self, literal: &Expr) {
+        if self.speculating || self.without_invariant {
+            return;
+        }
+        let (parts, what, span): (Vec<&Expr>, &str, Span) = match literal {
+            Expr::StructInit(si) if si.name.as_ref().starts_with("Tuple") => {
+                (si.fields.iter().map(|(_, e)| e).collect(), "tuple", si.span)
+            }
+            Expr::StructInit(si) => (
+                si.fields.iter().map(|(_, e)| e).collect(),
+                "struct literal",
+                si.span,
+            ),
+            Expr::EnumVariant(v) => (v.payload.iter().flatten().collect(), "enum value", v.span),
+            _ => return,
+        };
+        let subject = |place: &str| format!("for `{place}` in this {what}");
+        self.prove_invariants_of_values(&parts, &subject, &span);
+    }
+
+    /// The invariant of each value of a type of this file that one of `values` holds: a
+    /// variable or a field, also behind `&` or `&mut`. `subject` gives the words of an error
+    /// about a place, as in "for `c` before this call to `bump`".
+    fn prove_invariants_of_values(
+        &mut self,
+        values: &[&Expr],
+        subject: &dyn Fn(&str) -> String,
+        span: &Span,
+    ) {
+        for value in values {
+            let place = crate::hir::prover::without_borrow(crate::syntax::bare_unsafe_value(value));
             if !matches!(place, Expr::Identifier(_) | Expr::MemberAccess(_)) {
                 continue;
             }
             let ty = self.check_expr_type_probe(place);
             let mut places = Vec::new();
-            self.invariant_places(place.clone(), &ty, true, 0, &mut places);
+            self.invariant_places(place.clone(), &ty, Reach::Back, 0, &mut places);
             for (place, decl, _) in places {
                 if !self.invariant_proofs_run(decl) {
                     continue;
@@ -301,8 +390,7 @@ impl<'a> TypeChecker<'a> {
                 let clauses = Self::modelled_invariant_clauses(decl, &place);
                 let name = decl.name.to_string();
                 let place = crate::hir::prover::to_source(&place).unwrap_or_default();
-                let subject = format!("for `{place}` before this call to `{shown}`");
-                self.prove_invariant_clauses(&name, &subject, &clauses, span);
+                self.prove_invariant_clauses(&name, &subject(&place), &clauses, span);
             }
         }
     }
@@ -319,7 +407,7 @@ impl<'a> TypeChecker<'a> {
             span: Span::default(),
         });
         let mut places = Vec::new();
-        self.invariant_places(root, &ty, true, 0, &mut places);
+        self.invariant_places(root, &ty, Reach::Back, 0, &mut places);
         for (place, decl, _) in places {
             if self.invariant_proofs_run(decl) {
                 let clauses = Self::modelled_invariant_clauses(decl, &place);
@@ -330,13 +418,9 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// The facts of the invariant for each field of the struct literal `value` at `place`, of
-    /// type `ty`, whose value is a call: the callee gives the invariant back.
-    pub(crate) fn assume_invariants_of_calls_in_a_literal(
-        &mut self,
-        place: &Expr,
-        ty: &Type,
-        value: &Expr,
-    ) {
+    /// type `ty`, whose value is a call, which gives the invariant back, or a variable or a
+    /// field, whose invariant the literal proved.
+    pub(crate) fn assume_invariants_in_a_literal(&mut self, place: &Expr, ty: &Type, value: &Expr) {
         let Expr::StructInit(si) = value else {
             return;
         };
@@ -358,13 +442,18 @@ impl<'a> TypeChecker<'a> {
                 Span::default(),
             ));
             let e = crate::syntax::bare_unsafe_value(e);
+            let a_place = matches!(
+                crate::hir::prover::without_borrow(e),
+                Expr::Identifier(_) | Expr::MemberAccess(_)
+            );
             if matches!(e, Expr::StructInit(_)) {
-                self.assume_invariants_of_calls_in_a_literal(&member, &field_ty, e);
-            } else if matches!(e, Expr::FunctionCall(_) | Expr::MethodCall(_))
-                && !self.calls_a_function_without_invariant(e)
+                self.assume_invariants_in_a_literal(&member, &field_ty, e);
+            } else if (a_place && !self.without_invariant)
+                || (matches!(e, Expr::FunctionCall(_) | Expr::MethodCall(_))
+                    && !self.calls_a_function_without_invariant(e))
             {
                 let mut places = Vec::new();
-                self.invariant_places(member, &field_ty, true, 0, &mut places);
+                self.invariant_places(member, &field_ty, Reach::Back, 0, &mut places);
                 for (place, decl, _) in places {
                     if self.invariant_proofs_run(decl) {
                         let clauses = Self::modelled_invariant_clauses(decl, &place);
@@ -386,7 +475,7 @@ impl<'a> TypeChecker<'a> {
             span: Span::default(),
         });
         let mut places = Vec::new();
-        self.invariant_places(root, &ty, true, 0, &mut places);
+        self.invariant_places(root, &ty, Reach::Back, 0, &mut places);
         if places.is_empty()
             || !places
                 .iter()
@@ -432,15 +521,23 @@ impl<'a> TypeChecker<'a> {
     /// literal was proved where it is written, and a returned call gives its value back with the
     /// invariant. A returned reference, and a value read through a reference or a raw pointer,
     /// is a value that was there before: its holder keeps the invariant, and unsafe code keeps it
-    /// for a value behind a raw pointer. The value of an `mlir!` block is trusted code too.
+    /// for a value behind a raw pointer. The value of an `mlir!` block is trusted code too. In a
+    /// closure, the goals are the ones of the closure, and each value of a captured variable
+    /// that a call of the closure can change is a goal too.
     pub(crate) fn prove_invariants_at_return(&mut self, returned: Option<&Expr>, span: &Span) {
-        // A `return` in a closure ends only the call of the closure.
-        if self.speculating || !self.mono.closure_depths.is_empty() || self.without_invariant {
+        if self.speculating || self.without_invariant {
             return;
         }
         for goal in self.invariant_goals.clone() {
             let subject = at_a_return(&goal.place);
             self.prove_invariant_clauses(&goal.type_name, &subject, &goal.clauses, span);
+        }
+        for (place, decl) in self.captured_places() {
+            if self.invariant_proofs_run(decl) {
+                let clauses = Self::modelled_invariant_clauses(decl, &place);
+                let name = decl.name.to_string();
+                self.prove_invariant_clauses(&name, &at_a_return(&place), &clauses, span);
+            }
         }
         let Some(value) = returned.map(crate::syntax::bare_unsafe_value) else {
             return;
@@ -471,7 +568,7 @@ impl<'a> TypeChecker<'a> {
             }),
         };
         let mut places = Vec::new();
-        self.invariant_places(root, &ty, true, 0, &mut places);
+        self.invariant_places(root, &ty, Reach::Back, 0, &mut places);
         for (place, decl, _) in places {
             if self.invariant_proofs_run(decl) {
                 let clauses = Self::modelled_invariant_clauses(decl, &place);
@@ -484,10 +581,79 @@ impl<'a> TypeChecker<'a> {
     /// Whether a `return` of this function has an invariant to prove: a goal of a `&mut`
     /// parameter, or a return type that holds a type with an invariant of this file.
     pub(crate) fn invariants_to_prove_at_return(&self) -> bool {
-        if !self.mono.closure_depths.is_empty() {
-            return false;
+        !self.invariant_goals.is_empty()
+            || self.return_type_has_invariants()
+            || !self.captured_places().is_empty()
+    }
+
+    /// In a closure: each place of a captured variable that a call of the closure can change,
+    /// with a type with an invariant of this file. The closure can change a value behind a
+    /// captured `&mut`, and a captured variable that the body changes, which it borrows `&mut`.
+    fn captured_places(&self) -> Vec<(Expr, &'a StructDecl)> {
+        let Some(captures) = self.mono.closure_captures_stack.last() else {
+            return Vec::new();
+        };
+        let mut names: Vec<&crate::symbol::Symbol> = captures.keys().collect();
+        names.sort();
+        let mut out = Vec::new();
+        for name in names {
+            let Some((ty, _)) = self.lookup(name.as_ref()) else {
+                continue;
+            };
+            // The closure borrows a variable that its body changes `&mut`.
+            let reach = if self.changed_vars.contains(name.as_ref()) {
+                Reach::Back
+            } else {
+                Reach::Own
+            };
+            let root = Expr::Identifier(IdentifierExpr {
+                name: name.clone(),
+                span: Span::default(),
+            });
+            let mut places = Vec::new();
+            self.invariant_places(root, ty, reach, 0, &mut places);
+            out.extend(
+                places
+                    .into_iter()
+                    .filter(|(_, _, changes)| *changes)
+                    .map(|(place, decl, _)| (place, decl)),
+            );
         }
-        !self.invariant_goals.is_empty() || self.return_type_has_invariants()
+        out
+    }
+
+    /// At the end of the body of a closure that can reach its end: the invariant of each value
+    /// that the closure gives back, and of `value`, the value of the body, of type `ty`.
+    pub(crate) fn prove_invariants_at_the_end_of_a_closure(
+        &mut self,
+        body: &Expr,
+        ty: &Type,
+        span: &Span,
+    ) {
+        let value = match body {
+            Expr::UnsafeBlock(u) if u.closure_body => {
+                let functions = &self.env.functions;
+                let never = |name: &str| {
+                    functions
+                        .get(name)
+                        .is_some_and(|f| crate::syntax::is_never_ty(&f.0))
+                };
+                if crate::syntax::block_always_exits(&u.stmts, &never) {
+                    return;
+                }
+                u.ret.as_deref()
+            }
+            body => Some(body),
+        };
+        // A closure with no `-> T` and no `return` gets its type from its value.
+        let unknown = self.current_return_type == Some(Type::Unknown);
+        if unknown {
+            self.current_return_type = Some(ty.clone());
+        }
+        self.prove_invariants_at_return(value, span);
+        if unknown {
+            self.current_return_type = Some(Type::Unknown);
+        }
     }
 
     /// Whether the return type holds a type with an invariant of this file. Only then does the
@@ -501,7 +667,7 @@ impl<'a> TypeChecker<'a> {
             name: "return".into(),
             span: Span::default(),
         });
-        self.invariant_places(root, ty, true, 0, &mut places);
+        self.invariant_places(root, ty, Reach::Back, 0, &mut places);
         !places.is_empty()
     }
 

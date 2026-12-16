@@ -156,11 +156,19 @@ Code in the module can break the invariant for a short time, for example to chan
 - **After a call**, the invariant holds for each value of the type that the call returns or can
   change.
 - **At each `return`**, the invariant must hold for each value of the type that the function
-  returns, and for each one behind a `&mut` parameter. The checker proves it, or it reports a new
-  error.
+  returns, and for each one behind a `&mut`, also a `&mut` in a field of a parameter. The checker
+  proves it, or it reports a new error.
 - **Before each call**, the invariant must hold for each value of the type that the call gets. The
   callee assumes it when its body starts.
 - **At a struct literal** of the type, the invariant must hold for the new value.
+- **At a struct literal, a tuple or an enum value** that takes a value of the type, the invariant
+  must hold for that value. A `return` of the literal reads only the literal, and the prover does
+  not follow a value into an enum value.
+
+**A closure** follows the same rules, because a call of a closure gives the invariant back as a
+call of a function does. At the end of its body and at each `return`, the invariant must also hold
+for each captured variable that a call of the closure can change: a variable behind a captured
+`&mut`, and a variable that the body changes.
 
 **Which clauses, and without a solver.** The prover proves the clauses that it models, such as
 `0 <= len && len <= capacity`. A pointer clause, such as `valid(data, capacity)`, stays trusted

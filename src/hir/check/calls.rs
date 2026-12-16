@@ -139,6 +139,12 @@ impl<'a> TypeChecker<'a> {
         for arg in args.iter_mut() {
             arg_types.push(self.check_expr_type_flag(arg, true));
         }
+        let named = match &**callee {
+            Expr::Dereference(d) => &*d.expr,
+            callee => callee,
+        };
+        let shown = crate::hir::prover::to_source(named);
+        self.prove_invariants_before_a_closure_call(shown.as_deref(), args, &call_span);
 
         if let Type::Struct(struct_name, _) = callee_ty {
             if struct_name.starts_with("Closure_") {
@@ -1638,6 +1644,11 @@ impl<'a> TypeChecker<'a> {
                                     }
                                 }
                             }
+                            self.prove_invariants_before_a_closure_call(
+                                Some(resolved_name.as_ref()),
+                                args,
+                                span,
+                            );
 
                             let mut new_args = vec![Expr::Borrow(BorrowExpr {
                                 expr: Box::new(Expr::Identifier(IdentifierExpr::new(
