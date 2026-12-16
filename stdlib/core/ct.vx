@@ -57,7 +57,7 @@ stamp_ct!(i64 , i64);
 
 /// A secret Boolean, as the `Choice` of the Rust crate `subtle`. `ct_eq` gives one, and `select`
 /// uses one. It has `&`, `|`, `^` and `!`. It has no conversion to `bool` except `declassify`.
-struct Choice {
+pub struct Choice {
   // 1 for true and 0 for false. Only this file can build a `Choice`, so the bit is 0 or 1.
   bit : u8,
 
@@ -136,7 +136,7 @@ impl Not for Choice {
 ///
 /// Until a field can be private, code in other files can read the field. The constant-time check
 /// of the compiler will refuse that read.
-struct Secret<T> {
+pub struct Secret<T> {
   value : T,
 }
 
@@ -148,7 +148,7 @@ pub fn secret<T>(x : T) -> Secret<T> {
 }
 
 /// The types whose values `Choice::select` can pick: the integer types.
-trait CtSelect {
+pub trait CtSelect {
   /// `self` when `bit` is 1, else `other`. `bit` is 0 or 1.
   fn ct_pick(self : Self, other : Self, bit : u8) -> Self;
 }
