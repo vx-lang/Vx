@@ -363,7 +363,6 @@ pub(crate) struct CheckerSnapshot {
     used_vars: std::collections::HashSet<crate::symbol::Symbol>,
     declared_vars: Vec<(crate::symbol::Symbol, crate::syntax::Span)>,
     declared_names: std::collections::HashSet<crate::symbol::Symbol>,
-    proof_cache: Option<super::stmt::ProofCache>,
     declared_mut_vars: Vec<(crate::symbol::Symbol, crate::syntax::Span)>,
     literal_typed_lets: std::collections::HashMap<String, usize>,
     string_literal_lets: std::collections::HashMap<String, (usize, usize)>,
@@ -462,7 +461,8 @@ impl<'a> TypeChecker<'a> {
             used_vars,
             declared_vars,
             declared_names,
-            proof_cache,
+            // The proof cache stays with the checker. `restore` marks its types to check again.
+            proof_cache: _,
             declared_mut_vars,
             literal_typed_lets,
             string_literal_lets,
@@ -551,7 +551,6 @@ impl<'a> TypeChecker<'a> {
             used_vars: used_vars.clone(),
             declared_vars: declared_vars.clone(),
             declared_names: declared_names.clone(),
-            proof_cache: proof_cache.clone(),
             declared_mut_vars: declared_mut_vars.clone(),
             literal_typed_lets: literal_typed_lets.clone(),
             string_literal_lets: string_literal_lets.clone(),
@@ -632,7 +631,6 @@ impl<'a> TypeChecker<'a> {
             used_vars,
             declared_vars,
             declared_names,
-            proof_cache,
             declared_mut_vars,
             literal_typed_lets,
             string_literal_lets,
@@ -709,7 +707,6 @@ impl<'a> TypeChecker<'a> {
         self.used_vars = used_vars;
         self.declared_vars = declared_vars;
         self.declared_names = declared_names;
-        self.proof_cache = proof_cache;
         self.declared_mut_vars = declared_mut_vars;
         self.literal_typed_lets = literal_typed_lets;
         self.string_literal_lets = string_literal_lets;
@@ -739,6 +736,11 @@ impl<'a> TypeChecker<'a> {
         self.block_register_tiles = block_register_tiles;
         self.across_register_indices = across_register_indices;
         self.seam.solver = solver;
+        // The scopes, the parameters and the old values may differ from those that the proof
+        // cache read.
+        if let Some(cache) = &mut self.proof_cache {
+            cache.mark_all_types_dirty();
+        }
     }
 }
 
