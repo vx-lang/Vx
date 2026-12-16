@@ -1,0 +1,13 @@
+//===- a_module_with_a_pub_point.vx - Vx Compiler ----------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A module for `types_that_an_importer_cannot_name_do_not_clash.vx`. Any file can name this
+// `Point`.
+
+pub struct Point {
+  x : i64,
+}

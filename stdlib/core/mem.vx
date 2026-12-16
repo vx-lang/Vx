@@ -55,7 +55,7 @@ pub fn drop<T>(_x : T) -> void {
 }
 
 /// Holds a value and never drops it. Its `value` can still be read, and moved out.
-struct ManuallyDrop<T> {
+pub struct ManuallyDrop<T> {
   value : T,
 }
 

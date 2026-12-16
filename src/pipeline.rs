@@ -232,7 +232,7 @@ fn run_frontend_on(
         }
     };
     let warnings = timed("decl_check", || {
-        declaration_check_phase(&session, &env, whole_program_file)
+        declaration_check_phase(&session, &env, &modules, whole_program_file)
     })?;
     // Found before the checks rename calls to generic instances, and reported after them only if
     // they found no error, as in the driver.
@@ -614,6 +614,8 @@ struct FunctionCheck {
     /// Capacity summaries this worker produced (the function, plus any generic it was first
     /// to instantiate) -- the cross-call fold's input, collected after the parallel phase.
     capacity_summaries: Vec<crate::hir::check::capacity_fold::FnCapacitySummary>,
+    /// The types whose invariants the check did not prove, because z3 cannot run.
+    invariants_not_proved: std::collections::BTreeSet<String>,
 }
 
 // ---- Phase 3: lowering AST types to the flat GID stream ------------------------------------
@@ -1352,6 +1354,7 @@ fn check_one_function(
         .collect();
     let gen_structs = checker.mono.generated_structs;
     let capacity_summaries = std::mem::take(&mut checker.traffic.capacity_summaries);
+    let invariants_not_proved = std::mem::take(&mut checker.invariants_not_proved);
 
     // Lower this function's type references to the flat GID stream (Phase 3).
     emit_function_type_gids(func, &mut worker);
@@ -1364,28 +1367,31 @@ fn check_one_function(
         module_idx,
         generated_structs: gen_structs,
         capacity_summaries,
+        invariants_not_proved,
     }
 }
 
 /// The whole-program declaration checks, once, before any body is checked.
 ///
-/// Nothing about these is per-function -- they ask whether the machine model is self-consistent,
-/// reading the frozen env and no function at all -- so there is nothing here to distribute. They
-/// are the one part of the frontend this path used to skip entirely: a corpus whose declared
-/// spaces collided onto shared dispatch ids compiled here without a diagnostic while the driver
-/// refused it.
+/// Most of these read only the frozen env, so there is nothing here to distribute. They are the
+/// one part of the frontend this path used to skip entirely: a corpus whose declared spaces
+/// collided onto shared dispatch ids compiled here without a diagnostic while the driver refused
+/// it. The level check also reads `modules`, because it needs each body as the program wrote it.
 ///
 /// `file` is the one file of a one-file program. These checks look at every module at once, so
 /// a position in one of them can only be named when there is only one.
 fn declaration_check_phase(
     global_session: &std::sync::Arc<GlobalSession>,
     global_env: &GlobalAstEnv,
+    modules: &[VxModule],
     file: Option<&str>,
 ) -> Result<Vec<crate::diagnostic::Diagnostic>, PipelineError> {
     let mut worker = LocalWorkerState::new(global_session.clone());
     let mut checker = TypeChecker::new(global_env, &mut worker);
     checker.errors.file = file.map(Into::into);
     checker.check_whole_program_declarations();
+    // Each type, trait and constant that a file names, from the bodies as written.
+    checker.check_names_reach_their_items(modules);
 
     let warnings: Vec<crate::diagnostic::Diagnostic> = checker
         .errors
@@ -1663,6 +1669,16 @@ fn type_check_phase(
             .filter(|d| d.level == DiagnosticLevel::Warning)
             .cloned(),
     );
+    // One warning for the whole compile when no solver can run.
+    let not_proved: std::collections::BTreeSet<String> = check_results
+        .iter()
+        .flat_map(|c| c.invariants_not_proved.iter().cloned())
+        .collect();
+    if let Some(warning) =
+        crate::hir::check::invariant_proofs::invariants_not_proved_warning(&not_proved)
+    {
+        warnings.push(crate::diagnostic::Diagnostic::warning(warning));
+    }
     let errors: Vec<&crate::diagnostic::Diagnostic> = found()
         .filter(|d| d.level == DiagnosticLevel::Error)
         .collect();
@@ -2202,6 +2218,7 @@ mod gid_stream_tests {
                 module_idx: 0,
                 generated_structs: Vec::new(),
                 capacity_summaries: Vec::new(),
+                invariants_not_proved: Default::default(),
             }];
             let (_s, arena, offsets, slow, gen) = deduplication_phase(&results, &session);
             let mut streams = extract_type_streams(&mut results);
@@ -3458,7 +3475,7 @@ fn main() -> i32 { return 0; }
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let srcs = [
-            ("shapes.vx", "struct Point { x: i32, y: i32 }\n"),
+            ("shapes.vx", "pub struct Point { x: i32, y: i32 }\n"),
             (
                 "user.vx",
                 "import shapes::Point;\n\

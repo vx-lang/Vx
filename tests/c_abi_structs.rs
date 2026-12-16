@@ -7,18 +7,18 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const PROGRAM: &str = r#"
-struct Two { a : u64, b : u64, }
-struct Three { a : u64, b : u64, c : u64, }
-struct Handle { w0 : u64, w1 : u64, w2 : u64, w3 : u64, w4 : u64, w5 : u64, w6 : u64, w7 : u64, }
-struct Ints { a : i32, b : i32, }
-struct Floats { x : f32, y : f32, }
-struct Doubles { x : f64, y : f64, }
-struct Mixed { n : i64, x : f64, }
-struct ThreeFloats { x : f32, y : f32, z : f32, }
-struct FourFloats { a : f32, b : f32, c : f32, d : f32, }
-struct Small { a : u8, b : u16, c : u32, }
-struct Flag { set : bool, n : i32, }
-struct Bytes3 { a : u8, b : u8, c : u8, }
+pub struct Two { a : u64, b : u64, }
+pub struct Three { a : u64, b : u64, c : u64, }
+pub struct Handle { w0 : u64, w1 : u64, w2 : u64, w3 : u64, w4 : u64, w5 : u64, w6 : u64, w7 : u64, }
+pub struct Ints { a : i32, b : i32, }
+pub struct Floats { x : f32, y : f32, }
+pub struct Doubles { x : f64, y : f64, }
+pub struct Mixed { n : i64, x : f64, }
+pub struct ThreeFloats { x : f32, y : f32, z : f32, }
+pub struct FourFloats { a : f32, b : f32, c : f32, d : f32, }
+pub struct Small { a : u8, b : u16, c : u32, }
+pub struct Flag { set : bool, n : i32, }
+pub struct Bytes3 { a : u8, b : u8, c : u8, }
 impl Copy for Two {}
 impl Copy for Three {}
 impl Copy for Handle {}
@@ -464,8 +464,8 @@ fn structs_pass_to_and_from_c_as_the_c_abi_says_with_the_legacy_generator() -> R
 // library function that it calls. A copy of an `extern fn` keeps the C name, so C code in the
 // program calls the copy, and the copy must follow the C ABI too.
 const LIBRARY: &str = r#"
-struct Ints { a : i32, b : i32, }
-struct Three { a : u64, b : u64, c : u64, }
+pub struct Ints { a : i32, b : i32, }
+pub struct Three { a : u64, b : u64, c : u64, }
 impl Copy for Ints {}
 impl Copy for Three {}
 pub extern fn vx_lib_make_ints(a : i32, b : i32) -> Ints {

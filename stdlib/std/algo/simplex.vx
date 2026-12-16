@@ -27,7 +27,7 @@ import std::vec;
 
 /// The number `c + k * d`, where `d` stands for a positive number as small as the bounds need. A
 /// strict bound `x < c` is the bound `x <= c - d`, so each bound is a `<=` or a `>=`.
-struct Delta {
+pub struct Delta {
   c : Rational,
   k : Rational,
 }
@@ -265,7 +265,7 @@ fn integer_equation(form : &Vec<Rational>, value : &Rational) -> (Vec<BigInt>, B
 /// which gives it as a sum of the variables that are not basic. The value of a variable that is
 /// not basic is always inside its bounds. `check` moves the values until each basic variable is
 /// inside its bounds too, or until a row shows that no values exist.
-struct Simplex {
+pub struct Simplex {
   // For each variable: its value, and its bounds with the reason of each. A reason is the number
   // that the caller gave with the bound.
   value : Vec<Delta>,

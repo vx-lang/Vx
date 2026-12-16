@@ -10,7 +10,7 @@
 
 import traits::count;
 
-struct Counter {
+pub struct Counter {
   total : i64,
 }
 

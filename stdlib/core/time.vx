@@ -17,7 +17,7 @@ import core::ops;
 import core::option;
 
 /// A span of time: whole seconds and the nanoseconds past them, always below one second.
-struct Duration {
+pub struct Duration {
   secs : u64,
   nanos : u32,
 }

@@ -1,0 +1,99 @@
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc %s --action emit-mlir -j 2 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// A write `a[i] = v` changes only the element `a[i]`. So a fact about `a[t]` stays true when
+// `t != i`, and the write gives the fact `a[i] == v`. A loop can then keep a fact about each
+// element that it wrote. `writes_to_an_element_that_can_change_a_fact.vx` has the proofs that the
+// prover must refuse.
+
+import core::iter;
+
+// `i` is not 1, so the write does not change `a[1]`.
+fn _another_element(a : &mut Tensor<i64, [4]>, i : usize) -> i64
+requires i < 4 && i != 1
+requires a[1] == 2
+ensures return == 2 {
+  a[i] = 5;
+  return a[1];
+}
+
+// The write gives the value of the element.
+fn _the_written_element(a : &mut Tensor<i64, [4]>, i : usize) -> i64
+requires i < 4
+ensures return == 7 {
+  a[i] = 7;
+  return a[i];
+}
+
+// `j == i`, so `a[j]` is the element that the write changed.
+fn _an_equal_index(a : &mut Tensor<i64, [4]>, i : usize, j : usize) -> i64
+requires i < 4 && j == i
+ensures return == 7 {
+  a[i] = 7;
+  return a[j];
+}
+
+// Each write keeps the facts about the elements at other numbers.
+fn _two_writes(a : &mut Tensor<i64, [4]>) -> i64
+requires a[0] == 1
+ensures return == 6 {
+  a[1] = 2;
+  a[2] = 3;
+  return a[0] + a[1] + a[2];
+}
+
+// A write in one branch keeps the fact about `a[0]` after the branches.
+fn _a_write_in_a_branch(a : &mut Tensor<i64, [4]>, c : bool) -> i64
+requires a[0] == 3
+ensures return == 3 {
+  if c {
+    a[1] = 5;
+  }
+  return a[0];
+}
+
+// Each pass writes 0 to one more element.
+fn _zero_each(a : &mut Tensor<i64, [8]>, n : usize) -> i64
+requires n <= 8
+ensures range(0, n as i64).all(| j : i64 | a[j as usize] == 0) {
+  let mut k : usize = 0;
+  while k < n
+  invariant k <= n
+  invariant range(0, k as i64).all(| j : i64 | a[j as usize] == 0) {
+    a[k] = 0;
+    k = k + 1;
+  }
+  return 0;
+}
+
+// The same with a `for` loop.
+fn _zero_each_with_for(a : &mut Tensor<i64, [8]>, n : usize) -> i64
+requires n <= 8
+ensures range(0, n as i64).all(| j : i64 | a[j as usize] == 0) {
+  for k in 0..n
+  invariant range(0, k as i64).all(| j : i64 | a[j as usize] == 0) {
+    a[k] = 0;
+  }
+  return 0;
+}
+
+// After the write, the element `a[i]` is 0.
+fn _any_after_the_write(a : &mut Tensor<i64, [4]>, i : usize) -> i64
+requires i < 4
+ensures range(0, 4).any(| j : i64 | a[j as usize] == 0) {
+  a[i] = 0;
+  return 0;
+}
+
+// The write is outside the range, so the element that is 0 keeps its value.
+fn _any_of_the_other_elements(a : &mut Tensor<i64, [4]>, n : i64) -> i64
+requires n == 3
+requires range(0, n).any(| j : i64 | a[j as usize] == 0)
+ensures range(0, n).any(| j : i64 | a[j as usize] == 0) {
+  a[3] = 7;
+  return 0;
+}
+
+fn main() -> i32 {
+  return 0;
+}

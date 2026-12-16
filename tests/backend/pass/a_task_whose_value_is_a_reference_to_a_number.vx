@@ -1,0 +1,66 @@
+//===- a_task_whose_value_is_a_reference_to_a_number.vx ---------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A task gives a reference to a number. The reference names the variable outside the task, so
+// it reads the number after the task ends, and a write through `&mut` changes the variable.
+//
+// RUN: vxc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}3 3 4{{$}}
+// CHECK-NEXT: {{^}}9{{$}}
+// CHECK-NEXT: {{^}}30{{$}}
+
+import core::convert;
+
+fn pick(p : &i64) -> &i64 {
+  return p;
+}
+
+fn main() -> i32 {
+  let x : i64 = 3;
+  let y : i64 = 4;
+  let mut m : i64 = 1;
+  let big = x > 1;
+  tasks {
+    let given = spawn {
+      &x
+    };
+    let chosen = spawn {
+      if big {
+        &x
+      } else {
+        &y
+      }
+    };
+    let passed = spawn {
+      pick(&y)
+    };
+    let changed = spawn {
+      &mut m
+    };
+    let a = given.join();
+    let b = chosen.join();
+    let c = passed.join();
+    let d = changed.join();
+    *d = 9;
+    println!("{} {} {}", *a, *b, *c);
+  };
+  println!("{}", m);
+  // A variable of each pass of a loop.
+  let mut total : i64 = 0;
+  for i in 0..3 {
+    let k : i64 = i64::from(i) * 10;
+    tasks {
+      let h = spawn {
+        &k
+      };
+      total = total + *h.join();
+    };
+  }
+  println!("{}", total);
+  return 0;
+}

@@ -20,7 +20,7 @@ import core::ptr;
 /// Making a slice checks its range once. `s[i]` checks `i` against `len` only, so
 /// in `for i in 0..s.len()` the optimizer can remove the check. Two slices are equal when they
 /// hold equal values, and they hash as a `Vec` of the same values does.
-struct Slice<T> {
+pub struct Slice<T> {
   ptr : *const T,
   len : i32,
   borrows : PhantomData<&T>,

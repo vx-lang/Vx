@@ -26,7 +26,7 @@ import core::cmp;
 import core::option;
 import core::result;
 
-trait Clone {
+pub trait Clone {
   /// A duplicate of this value, made explicitly.
   ///
   /// The only required method. A type that can copy itself by a plain read still needs one,

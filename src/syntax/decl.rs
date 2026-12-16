@@ -114,6 +114,9 @@ pub struct Function {
     /// unsafe context. The body is not itself one (Rust 2024): an unsafe operation inside still
     /// needs its own `unsafe` block.
     pub is_unsafe: bool,
+    /// `without invariant`: a helper of the file of a type with an invariant, which gets and gives
+    /// back values whose invariant may not hold. Only code in that file can call it.
+    pub without_invariant: bool,
     /// `pub fn` (any file can call the function), `pkg fn` (any file of its package) or
     /// neither (only its own file). docs/discussions/private_functions.md has the rules.
     pub visibility: crate::gid::Visibility,
@@ -159,6 +162,7 @@ impl Function {
             is_unsafe: self.is_unsafe,
             visibility: self.visibility,
             exported: self.exported,
+            without_invariant: self.without_invariant,
             body: if preserve_body || !self.generics.is_empty() {
                 self.body.clone()
             } else {
@@ -197,6 +201,9 @@ pub struct StructDecl {
     /// The `invariant` clauses, in which `self` is a value of the type. Only the module that
     /// declares a type with an invariant can change its fields.
     pub invariants: Vec<crate::syntax::Expr>,
+    /// `pub`, `pkg` or neither, as for [`Function::visibility`]. A file that the level does not
+    /// reach cannot name the struct.
+    pub visibility: crate::gid::Visibility,
     pub place: DeclPlace,
     pub doc_comment: Option<String>,
 }
@@ -206,6 +213,9 @@ pub struct EnumDecl {
     pub name: Symbol,
     pub generics: Vec<GenericParam>,
     pub variants: Vec<(Symbol, Option<Vec<Type>>)>,
+    /// `pub`, `pkg` or neither, as for [`Function::visibility`]. A file that the level does not
+    /// reach cannot name the enum.
+    pub visibility: crate::gid::Visibility,
     pub place: DeclPlace,
     pub doc_comment: Option<String>,
 }
@@ -263,6 +273,9 @@ pub struct TraitDecl {
     /// `type Item;`. A name the trait's signatures may write as `Self::Item`, which every
     /// impl binds to a type of its own.
     pub assoc_types: Vec<Symbol>,
+    /// `pub`, `pkg` or neither, as for [`Function::visibility`]. A file that the level does not
+    /// reach cannot name the trait.
+    pub visibility: crate::gid::Visibility,
     pub place: DeclPlace,
 }
 
@@ -513,6 +526,11 @@ pub struct ConstDecl {
     pub ty: Type,
     pub expr: Expr,
     pub span: Span,
+    /// `pub`, `pkg` or neither, as for [`Function::visibility`]. A file that the level does not
+    /// reach cannot name the constant.
+    pub visibility: crate::gid::Visibility,
+    /// The file of the constant, set as for the other items.
+    pub file: Option<Symbol>,
     pub doc_comment: Option<String>,
 }
 
@@ -609,6 +627,9 @@ impl Program {
         for ext in &mut self.externs {
             ext.file = file.clone();
             ext.package = self.package.clone();
+        }
+        for c in &mut self.consts {
+            c.file = file.clone();
         }
     }
 

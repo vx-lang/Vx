@@ -1,0 +1,80 @@
+//===- a_later_part_of_a_let_value_reads_what_an_earlier_part_borrows.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// A `&mut x` argument only reserves `x` until the call starts, so a later part of the value of a
+// `let` may read `x` (A2 in docs/discussions/borrow_check_sequence_points_for_calls.md). After the
+// `let`, its variable holds the borrow until its last use.
+
+struct Counter {
+  n : i32,
+}
+
+fn add(a : &mut i32, k : i32) -> i32 {
+  *a = *a + k;
+  return *a;
+}
+
+fn keep(a : &mut i32, k : i32) -> &mut i32 {
+  *a = *a + k;
+  return a;
+}
+
+// CHECK: a read in a call: 3 3{{$}}
+fn a_read_in_a_call() -> void {
+  let mut x : i32 = 1;
+  let r = add(&mut x, x + 1);
+  println!("a read in a call: {} {}", r, x);
+}
+
+// CHECK: a read in a tuple: 7 2{{$}}
+fn a_read_in_a_tuple() -> void {
+  let mut x : i32 = 1;
+  let p = (&mut x, x + 1);
+  let (a, k) = p;
+  *a = 7;
+  println!("a read in a tuple: {} {}", x, k);
+}
+
+// CHECK: a read of an element: 5 2{{$}}
+fn a_read_of_an_element() -> void {
+  let mut t = Tensor<i32, [4]>::fill(1);
+  let p = (&mut t, t[0] + 1);
+  let (a, k) = p;
+  a[0] = 5;
+  println!("a read of an element: {} {}", t[0], k);
+}
+
+// CHECK: a read of a field: 4 2{{$}}
+fn a_read_of_a_field() -> void {
+  let mut c = Counter {
+    n : 1
+  };
+  let p = (&mut c, c.n + 1);
+  let (a, k) = p;
+  a.n = 4;
+  println!("a read of a field: {} {}", c.n, k);
+}
+
+// CHECK: a write after the last use: 9{{$}}
+fn a_write_after_the_last_use() -> void {
+  let mut x : i32 = 1;
+  let a = keep(&mut x, x + 1);
+  *a = 4;
+  x = 9;
+  println!("a write after the last use: {}", x);
+}
+
+fn main() -> i32 {
+  a_read_in_a_call();
+  a_read_in_a_tuple();
+  a_read_of_an_element();
+  a_read_of_a_field();
+  a_write_after_the_last_use();
+  return 0;
+}

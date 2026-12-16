@@ -2538,7 +2538,10 @@ impl<'a> TypeChecker<'a> {
                 let outer_facts = self.consteval.constraints.len();
                 let in_within = self.within_bodies.contains(&e.span);
                 self.within_depth += usize::from(in_within);
+                let outer_invariants = self.start_closure_invariant_proofs(&cloned_params);
                 let expr_ret_ty = self.check_expr_type(&mut b);
+                self.prove_invariants_at_the_end_of_a_closure(&b, &expr_ret_ty, &e.span);
+                self.end_invariant_proofs(outer_invariants);
                 // The body becomes a function of its own, so it reads its extents now.
                 self.rewrite_extent_names_in(&mut b);
                 self.within_depth -= usize::from(in_within);
@@ -2594,6 +2597,7 @@ impl<'a> TypeChecker<'a> {
                 let mut captured_vars: Vec<(crate::symbol::Symbol, Type)> =
                     captured_vars_map.into_iter().collect();
                 captured_vars.sort_by(|a, b| a.0.cmp(&b.0)); // Stable layout
+                self.check_captures_not_broadcasts(&captured_vars, &capture_uses, &b, &e.span);
 
                 // A body that moves a capture can run only once.
                 let moved_capture = captured_vars
@@ -2730,6 +2734,7 @@ impl<'a> TypeChecker<'a> {
                     generics: vec![],
                     fields: env_fields.clone(),
                     invariants: Vec::new(),
+                    visibility: crate::gid::Visibility::Public,
                     place: Default::default(),
                     doc_comment: None,
                 };
@@ -2785,6 +2790,7 @@ impl<'a> TypeChecker<'a> {
                     is_unsafe: false,
                     visibility: crate::gid::Visibility::Private,
                     exported: false,
+                    without_invariant: false,
                     name: func_name.clone().into(),
                     generics: vec![],
                     params: env_params,

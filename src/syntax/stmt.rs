@@ -148,6 +148,9 @@ pub struct CompoundAssignStmt {
     /// The accumulator's element type, filled in by the checker, for the same reason
     /// `BinaryOpExpr` carries one: `/=`, `%=` and `>>=` need the sign.
     pub operand_ty: Option<crate::syntax::ElementType>,
+    /// Set by the checker: the left side is a whole tensor (a variable, a field or `*r`), and
+    /// the operator writes into its elements. Both code generators follow it.
+    pub in_place: bool,
 }
 impl CompoundAssignStmt {
     pub fn new(lhs: Expr, op: BinaryOp, rhs: Expr, span: Span) -> Self {
@@ -157,6 +160,7 @@ impl CompoundAssignStmt {
             rhs,
             span,
             operand_ty: None,
+            in_place: false,
         }
     }
 }
@@ -460,6 +464,7 @@ impl Statement {
                 rhs: e.rhs.substitute(mapping),
                 span: e.span,
                 operand_ty: e.operand_ty.clone(),
+                in_place: e.in_place,
             }),
             Statement::Assert(e) => Statement::Assert(AssertStmt {
                 expr: Box::new(e.expr.substitute(mapping)),
