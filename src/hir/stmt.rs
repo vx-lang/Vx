@@ -858,7 +858,11 @@ impl<'a> TypeChecker<'a> {
                 depth: target_depth,
             }
         };
-        self.pending_lets.push((name.to_string(), target_depth));
+        // The value holds what it borrows while the rest of it runs, as the arguments of a call
+        // do (A2 in borrow_check_sequence_points_for_calls.md): a later part may read the
+        // place, but not move it or write it. The check of a call or a literal compares the
+        // borrows of its parts.
+        self.borrow.start_let(name.as_ref(), target_depth);
         let bare = match &*expr {
             Expr::UnaryOp(u) if u.op == UnaryOp::Neg => &*u.expr,
             e => e,
@@ -887,7 +891,7 @@ impl<'a> TypeChecker<'a> {
         let ty = crate::hir::check::operators::round_narrow_arithmetic(expr, ty, ty_ann.as_ref());
         self.expected_type = prev_expected;
         self.current_assignment_target = AssignmentTarget::None;
-        self.pending_lets.pop();
+        self.borrow.end_let();
 
         if let Some(val) = self.eval_expr(expr, &self.consteval_values_for(expr)) {
             let innermost = self.consteval.env.len() - 1;

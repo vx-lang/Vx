@@ -3,9 +3,7 @@
 // 107).
 //
 // RUST: E0502
-// VX: accepts
-// DIFFERS: bug #5072: Vx forgets the borrow in `p`, because another part of the same struct
-//   literal also uses `x2`. A call `f(&x, x)` and a tuple `(&x, x)` lose the borrow too.
+// VX: E4003
 struct R {
   p : &i64,
   n : i64,

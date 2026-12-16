@@ -111,6 +111,10 @@ let m = &mut x;
 print(x);           // m is not used again
 ```
 
+The value of a `let` holds what its earlier parts borrow while its later parts run. A later part
+may read the place, but may not move it (E4007) or write it (E4002). So
+`let a = keep(&mut t, consume(t));` is an error, and `let a = keep(&mut t, t.len());` is fine.
+
 **Different fields are borrowed separately.** `&mut p.a` and `&mut p.b` can be alive together;
 `&mut p.a` twice, or `&p.a` while `&mut p` is alive, cannot.
 
