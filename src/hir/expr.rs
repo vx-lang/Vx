@@ -413,7 +413,9 @@ impl<'a> TypeChecker<'a> {
             }
             Expr::If(..) => {
                 self.value_unused = value_unused;
-                self.check_if_expr(expr, consume)
+                let ty = self.check_if_expr(expr, consume);
+                self.note_a_value_into_its_own_blocks(expr, &ty);
+                ty
             }
             Expr::SizeOf(..) => Type::Scalar(ElementType::I64),
             // A join that the check already wrote: a read of the handle.
@@ -492,7 +494,9 @@ impl<'a> TypeChecker<'a> {
             Expr::Dereference(..) => self.check_dereference_expr(expr, consume),
             Expr::UnsafeBlock(..) => {
                 self.value_unused = value_unused;
-                self.check_unsafeblock_expr(expr, consume)
+                let ty = self.check_unsafeblock_expr(expr, consume);
+                self.note_a_value_into_its_own_blocks(expr, &ty);
+                ty
             }
             Expr::TaskBlock(..) => {
                 self.value_unused = value_unused;
@@ -510,7 +514,9 @@ impl<'a> TypeChecker<'a> {
             Expr::Range(..) => self.check_range_expr(expr),
             Expr::Match(..) => {
                 self.value_unused = value_unused;
-                self.check_match_expr(expr, consume)
+                let ty = self.check_match_expr(expr, consume);
+                self.note_a_value_into_its_own_blocks(expr, &ty);
+                ty
             }
             Expr::VecMacro(..) => self.check_vecmacro_expr(expr),
             Expr::Closure(..) => {

@@ -97,6 +97,9 @@ pub(crate) struct BorrowCx {
     /// The variables bound to a view of memory from a `*const` pointer. Nothing can write
     /// through them. Reset per function.
     pub(crate) const_views: HashSet<Symbol>,
+    /// The `if`, `match` and `unsafe` blocks, by position, whose value points into one of their
+    /// own blocks. That block ends before any code uses the value.
+    pub(crate) values_into_their_own_blocks: HashSet<crate::syntax::Span>,
     /// The tensors each view-making `let` may be part of, keyed by the `let`'s position. The
     /// traffic count reads it after the `let`'s scope has closed.
     pub(crate) view_owners_by_let: HashMap<crate::syntax::Span, Vec<String>>,
@@ -236,6 +239,7 @@ impl Default for BorrowCx {
             views: HashMap::new(),
             foreign_views: HashMap::new(),
             const_views: HashSet::new(),
+            values_into_their_own_blocks: HashSet::new(),
             view_owners_by_let: HashMap::new(),
             declared_views: HashMap::new(),
             held_by_calls: Vec::new(),

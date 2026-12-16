@@ -25,6 +25,18 @@ use super::super::*;
 use crate::hir::borrow_cx::StoreHolder;
 use crate::hir::env::RefProvenance;
 
+/// What a statement does with its value, for `check_values_of_ended_blocks`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UseOfTheValue {
+    /// A `let`, an assignment or a `return` keeps the value. Its own check reports a value
+    /// that points into a block that ended.
+    Kept,
+    /// The value of a block: the code around the block gets it.
+    Passed,
+    /// The statement uses the value: a call, an `assert`, a loop, a branch or an `op=`.
+    Read,
+}
+
 impl<'a> TypeChecker<'a> {
     /// Run after a statement has been checked, when its values have types and its closure
     /// literals have become their structs. `return` is handled in `check_return_stmt`.
@@ -33,9 +45,13 @@ impl<'a> TypeChecker<'a> {
             return;
         }
         match stmt {
-            Statement::LetDecl(decl) => self.check_escape_in_calls(&decl.expr),
+            Statement::LetDecl(decl) => {
+                self.check_escape_in_calls(&decl.expr);
+                self.check_values_of_ended_blocks(&decl.expr, UseOfTheValue::Kept);
+            }
             Statement::Assign(AssignStmt { lhs, rhs, .. }) => {
                 self.check_escape_in_calls(rhs);
+                self.check_values_of_ended_blocks(rhs, UseOfTheValue::Kept);
                 // The error points at the place written to.
                 let span = lhs.span();
                 let retargeted = self.retarget_on_assign(lhs, rhs);
@@ -49,11 +65,26 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             Statement::CompoundAssign(CompoundAssignStmt { rhs, .. }) => {
-                self.check_escape_in_calls(rhs)
+                self.check_escape_in_calls(rhs);
+                self.check_values_of_ended_blocks(rhs, UseOfTheValue::Read);
             }
-            Statement::ExprStmt(ExprStmtStmt { expr, .. }) => self.check_escape_in_calls(expr),
-            Statement::ForLoop(floop) => self.check_escape_in_calls(&floop.iterable),
-            Statement::Assert(a) => self.check_escape_in_calls(&a.expr),
+            Statement::ExprStmt(ExprStmtStmt { expr, has_semi, .. }) => {
+                self.check_escape_in_calls(expr);
+                let used = if *has_semi {
+                    UseOfTheValue::Read
+                } else {
+                    UseOfTheValue::Passed
+                };
+                self.check_values_of_ended_blocks(expr, used);
+            }
+            Statement::ForLoop(floop) => {
+                self.check_escape_in_calls(&floop.iterable);
+                self.check_values_of_ended_blocks(&floop.iterable, UseOfTheValue::Read);
+            }
+            Statement::Assert(a) => {
+                self.check_escape_in_calls(&a.expr);
+                self.check_values_of_ended_blocks(&a.expr, UseOfTheValue::Read);
+            }
             _ => {}
         }
         // The calls above can record a borrow, so this comes last. The value of a block has
@@ -74,12 +105,14 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn check_frame_escape_of_a_return(&mut self, value: &Expr) {
         if !self.speculating {
             self.check_escape_in_calls(value);
+            self.check_values_of_ended_blocks(value, UseOfTheValue::Kept);
         }
     }
 
     pub(crate) fn check_frame_escape_of_branch_head(&mut self, head: &Expr) {
         if !self.speculating {
             self.check_escape_in_calls(head);
+            self.check_values_of_ended_blocks(head, UseOfTheValue::Read);
         }
     }
 
@@ -88,7 +121,106 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn check_frame_escape_of_a_block_value(&mut self, value: &Expr) {
         if !self.speculating {
             self.check_escape_in_calls(value);
+            self.check_values_of_ended_blocks(value, UseOfTheValue::Passed);
         }
+    }
+
+    /// E4005 for `f(if c { let w = ..; &w } else { .. })`. The value of the `if` points at
+    /// `w`, and the block of `w` ends before the call uses that value.
+    fn check_values_of_ended_blocks(&mut self, value: &Expr, used: UseOfTheValue) {
+        let Some((at, kind)) = self.value_of_an_ended_block_in(value) else {
+            return;
+        };
+        let reported_by_the_statement = used == UseOfTheValue::Kept
+            && self.type_can_hold_reference(&self.check_expr_type_probe(value))
+            && matches!(
+                self.ref_provenance_of(value),
+                Some(RefProvenance::Local(d)) if d > self.current_scope_depth()
+            );
+        if used == UseOfTheValue::Read
+            || (used == UseOfTheValue::Kept && !reported_by_the_statement)
+        {
+            self.report_value_of_an_ended_block(&at, kind);
+        }
+    }
+
+    /// After the check of the `if`, `match` or `unsafe` block `e`, of the type `ty`: whether
+    /// its value points into one of its own blocks. A value with no name that lives to the end
+    /// of the statement, such as `&make()` in `read(unsafe { &make() })`, is still there.
+    pub(crate) fn note_a_value_into_its_own_blocks(&mut self, e: &Expr, ty: &Type) {
+        if self.speculating
+            || e.span() == crate::syntax::Span::default()
+            || !self.type_can_hold_reference(ty)
+        {
+            return;
+        }
+        if matches!(
+            self.ref_provenance_of(e),
+            Some(RefProvenance::Local(d))
+                if d > self.current_scope_depth() && d != RefProvenance::STATEMENT_END
+        ) {
+            self.borrow.values_into_their_own_blocks.insert(e.span());
+        }
+    }
+
+    /// E4005 for each part of `e` that uses the value of a block after the block ends. Returns
+    /// the block, and its kind, when the value of `e` itself still points into it.
+    fn value_of_an_ended_block_in(
+        &mut self,
+        e: &Expr,
+    ) -> Option<(crate::syntax::Span, &'static str)> {
+        let kind = match e {
+            Expr::If(_) => Some("`if`"),
+            Expr::Match(_) => Some("`match`"),
+            Expr::UnsafeBlock(_) => Some("`unsafe` block"),
+            _ => None,
+        };
+        // The statements of the block were checked where they are.
+        if let Some(kind) = kind {
+            let points = self.borrow.values_into_their_own_blocks.contains(&e.span());
+            return points.then(|| (e.span(), kind));
+        }
+        // A part of the value of `e`, and an operand that `e` only reads.
+        let (parts, operands): (Vec<&Expr>, Vec<&Expr>) = match e {
+            Expr::FunctionCall(c) => (c.args.iter().collect(), Vec::new()),
+            Expr::MethodCall(c) => (
+                std::iter::once(&*c.base).chain(c.args.iter()).collect(),
+                Vec::new(),
+            ),
+            Expr::IndirectCall(c) => (c.args.iter().collect(), Vec::new()),
+            Expr::IndexAccess(ix) => (vec![&*ix.base], vec![&*ix.index]),
+            Expr::Range(r) => (Vec::new(), vec![&*r.start, &*r.end]),
+            Expr::Print(p) => (Vec::new(), p.args.iter().collect()),
+            Expr::Println(p) => (Vec::new(), p.args.iter().collect()),
+            _ => (Self::value_parts(e), Vec::new()),
+        };
+        let holds = self.type_can_hold_reference(&self.check_expr_type_probe(e));
+        let mut still_points = None;
+        for part in parts {
+            match self.value_of_an_ended_block_in(part) {
+                Some(found) if holds => still_points = still_points.or(Some(found)),
+                Some((at, kind)) => self.report_value_of_an_ended_block(&at, kind),
+                None => {}
+            }
+        }
+        for operand in operands {
+            if let Some((at, kind)) = self.value_of_an_ended_block_in(operand) {
+                self.report_value_of_an_ended_block(&at, kind);
+            }
+        }
+        still_points
+    }
+
+    fn report_value_of_an_ended_block(&mut self, at: &crate::syntax::Span, kind: &str) {
+        self.errors.error_with_code(
+            crate::diagnostic::DiagnosticCode::E4005,
+            format!(
+                "this {kind} gives a value that points into one of its own blocks, and the code \
+                 after the {kind} uses that value. What it points at is gone once that block \
+                 ends. Put what it points at in a variable before the {kind}"
+            ),
+            Some(crate::diagnostic::SourceSpan::from_ast_span(at)),
+        );
     }
 
     /// The escape checks for `lhs = rhs`. Returns the local that now holds a value pointing
