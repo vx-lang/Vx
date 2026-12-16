@@ -1135,14 +1135,43 @@ impl<'a> TypeChecker<'a> {
         // must be one that the prover can model, so that no new program warns. The `ensures`
         // facts of a call are always ones that it can model.
         let recorded = !*_is_mut || crate::hir::prover::is_modelled(&value);
+        let a_call = matches!(value, Expr::FunctionCall(_) | Expr::MethodCall(_))
+            && !self.calls_a_function_without_invariant(&value);
+        // `let x = y` of a struct copies the facts of `y`. A number has the fact `x == y`.
+        let struct_copy = match &value {
+            Expr::Identifier(from) if from.name != *name && self.is_a_struct_variable(name) => {
+                Some(from.name.clone())
+            }
+            _ => None,
+        };
         if matches!(value, Expr::StructInit(_)) {
             let place = Expr::Identifier(IdentifierExpr {
                 name: name.clone(),
                 span: Span::default(),
             });
             let ty = self.lookup(name.as_ref()).map(|(t, _)| t.clone());
-            let facts = ty.map(|ty| self.facts_of_a_struct_literal(&place, &ty, &value, name));
-            self.consteval.add_facts(facts.unwrap_or_default());
+            if let Some(ty) = ty {
+                let facts = self.facts_of_a_struct_literal(&place, &ty, &value, name);
+                self.consteval.add_facts(facts);
+                self.assume_invariants_in_a_literal(&place, &ty, &value);
+            }
+        } else if let Some(from) = struct_copy {
+            // `x` has each fact of `y`, as `x.n == y.n` says.
+            let names = HashMap::from([(
+                from.clone(),
+                Expr::Identifier(IdentifierExpr {
+                    name: name.clone(),
+                    span: Span::default(),
+                }),
+            )]);
+            let copies: Vec<Expr> = self
+                .consteval
+                .constraints
+                .iter()
+                .filter(|c| c.mentions(from.as_ref()) && crate::hir::prover::is_modelled(c))
+                .map(|c| crate::hir::prover::substitute_names(c, &names))
+                .collect();
+            self.consteval.add_facts(copies);
         } else if !crate::hir::check::raw::expr_mentions(&value, name.as_ref()) {
             // A call can change its arguments. Re-evaluating it in a later proof would use
             // their new values, not the values from when the result was returned.
@@ -1166,6 +1195,10 @@ impl<'a> TypeChecker<'a> {
                 self.consteval.add_fact(eq_expr);
             }
             self.keep_call_result_ensures(name, expr);
+        }
+        // Each function of the file of a type gives back the invariant of the value it returns.
+        if a_call {
+            self.assume_invariants_of(name.as_ref());
         }
     }
 
@@ -1226,6 +1259,17 @@ impl<'a> TypeChecker<'a> {
             }
         }
         facts
+    }
+
+    /// Whether the variable `name` holds a struct, also through a reference.
+    fn is_a_struct_variable(&self, name: &str) -> bool {
+        let ty = match self.lookup(name) {
+            Some((Type::Borrow { inner, .. }, _)) => (**inner).clone(),
+            Some((ty, _)) => ty.clone(),
+            None => return false,
+        };
+        matches!(ty, Type::Struct(..))
+            || matches!(&ty, Type::GenericInstance(base, _) if matches!(**base, Type::Struct(..)))
     }
 
     /// Whether a call can change the value behind the argument `arg`: a `&mut` or a pointer.
@@ -1845,7 +1889,7 @@ impl<'a> TypeChecker<'a> {
                 }
             }
         }
-        let (pass_bases, without_clauses) = self.assume_loop_invariants(invariants, body);
+        let (pass_bases, without_clauses, keeps) = self.assume_loop_invariants(invariants, body);
 
         self.forget_values_a_loop_writes(body);
 
@@ -1920,6 +1964,9 @@ impl<'a> TypeChecker<'a> {
         self.consteval.constraints.truncate(prev_constraints_len);
         // The values are settled without the scope of `iter`, as they were read.
         self.pop_scope();
+        for name in &keeps {
+            self.assume_invariants_of(name);
+        }
         self.settle_values_after_a_loop(values_before, |checker, env| {
             checker.eval_for_loop(iter, iterable, body, env)
         });
@@ -2079,7 +2126,10 @@ impl<'a> TypeChecker<'a> {
         let mut renamed = HashMap::new();
         let mut body_values = Vec::new();
         for scope in &self.scopes[lp.scope..] {
-            for (name, (ty, _)) in scope.iter() {
+            // In the order of the names, so that each run gives the same names and queries.
+            let mut names: Vec<_> = scope.iter().collect();
+            names.sort_by(|a, b| a.0.as_ref().cmp(b.0.as_ref()));
+            for (name, (ty, _)) in names {
                 let new_name = format!("$body_{}", body_values.len()).into();
                 body_values.push(match ty {
                     Type::Scalar(e) if e.int_bits().is_some() && *e != ElementType::Bool => {
@@ -2167,6 +2217,7 @@ impl<'a> TypeChecker<'a> {
     ) -> (
         Vec<(String, usize)>,
         crate::hir::check::pointer_facts::PointerFacts,
+        Vec<String>,
     ) {
         let (clauses, others): (Vec<Expr>, Vec<Expr>) =
             invariants.iter().cloned().partition(is_pointer_clause);
@@ -2175,10 +2226,11 @@ impl<'a> TypeChecker<'a> {
             |this| this.end_pointer_facts_a_loop_can_end(body),
             |this| this.neutralize_facts_a_loop_writes(body),
         );
+        let keeps = std::mem::take(&mut self.invariants_a_loop_keeps);
         let without_clauses = self.pointer_facts.clone();
         self.consteval.add_facts(others);
         let pass_bases = self.pointer_facts_assume_invariants(&clauses, &pointers);
-        (pass_bases, without_clauses)
+        (pass_bases, without_clauses, keeps)
     }
 
     fn check_loop_stmt(&mut self, lp: &mut LoopStmt, return_type: &Type) {
@@ -2195,7 +2247,7 @@ impl<'a> TypeChecker<'a> {
 
         let prev_constraints_len = self.consteval.constraints.len();
         self.prove_invariants_at_the_start(invariants, Vec::new());
-        let (pass_bases, _) = self.assume_loop_invariants(invariants, body);
+        let (pass_bases, _, keeps) = self.assume_loop_invariants(invariants, body);
 
         // See `check_for_loop_stmt`: the single pass the checker makes over the body is not
         // what the program does, so what it folded is settled up once the loop has been run.
@@ -2246,6 +2298,9 @@ impl<'a> TypeChecker<'a> {
         self.report_steps_exceeded(&loop_span);
 
         self.consteval.constraints.truncate(prev_constraints_len);
+        for name in &keeps {
+            self.assume_invariants_of(name);
+        }
         self.pop_scope();
         // A loop with no `break` never ends, so no code after it runs.
         if lp.breaks {
@@ -3303,7 +3358,10 @@ impl<'a> TypeChecker<'a> {
                 self.note_a_change_behind(root.to_string());
             } else if let Some(names) = &renamed {
                 self.pointer_facts_name_the_old_value(root.as_ref(), names);
-            } else if field_fact.is_none() && element_fact.is_none() {
+            } else if field_fact.is_none()
+                && element_fact.is_none()
+                && !self.end_the_facts_of_a_field(lhs)
+            {
                 self.note_a_change_to_variable(root.to_string());
             }
         }
@@ -3673,6 +3731,7 @@ impl<'a> TypeChecker<'a> {
                 );
             }
             self.prove_pointer_ensures(None, *span, "at this `return`");
+            self.prove_invariants_at_return(None, span);
             self.drops_exit("return", span, crate::hir::check::drops::ExitTo::Function);
             return false;
         };
@@ -3785,10 +3844,12 @@ impl<'a> TypeChecker<'a> {
                 _ => false,
             };
         let ensures = self.consteval.current_ensures.clone();
-        if !ensures.is_empty() && !self.speculating {
+        let invariants = !makes_no_value && self.invariants_to_prove_at_return();
+        if (!ensures.is_empty() || invariants) && !self.speculating {
             let facts = self.consteval.constraints.len();
-            // A struct literal gives the fact of each field, such as `return.n == 0`.
-            if !makes_no_value {
+            // A struct literal gives the fact of each field, such as `return.n == 0`. Only an
+            // `ensures`, or the invariant of a returned value, reads `return`.
+            if !makes_no_value && (!ensures.is_empty() || self.return_type_has_invariants()) {
                 let return_facts = match crate::syntax::bare_unsafe_value(expr) {
                     value @ Expr::StructInit(_) => {
                         self.facts_of_a_struct_literal(&return_ident, return_type, value, "return")
@@ -3814,6 +3875,9 @@ impl<'a> TypeChecker<'a> {
                         Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
                     );
                 }
+            }
+            if invariants {
+                self.prove_invariants_at_return(Some(expr), span);
             }
             self.consteval.constraints.truncate(facts);
         }
@@ -4042,6 +4106,10 @@ impl<'a> TypeChecker<'a> {
         &self,
         name: &crate::symbol::Symbol,
     ) -> Option<(&[(crate::symbol::Symbol, Type)], &Type, &[Expr])> {
+        // A parameter or a `let` of this name hides the function, and the call goes through it.
+        if self.lookup(name).is_some() {
+            return None;
+        }
         self.env
             .syntax_functions
             .get(name.as_ref())

@@ -1012,6 +1012,7 @@ impl<'a> TypeChecker<'a> {
                 let obj_ty = self.check_expr_type_flag(obj, false);
                 self.checking_field_base = old_field_base;
                 self.borrow.skip_borrow_check = old_skip;
+                self.note_a_field_of_a_secret(&obj_ty, member.as_ref(), ma_span);
                 // Reading a field that was moved out, or one inside it. Writing it gives it a
                 // value again, which the assignment handles.
                 if !self.checking_assign_lhs && !self.speculating {
@@ -2170,7 +2171,11 @@ impl<'a> TypeChecker<'a> {
                 }
                 if *is_mut {
                     self.record_change(inner);
-                    self.note_a_change_to(inner);
+                    // A borrow of a field, or of the memory behind a field, can change only that
+                    // field or that memory.
+                    if !self.end_the_facts_of_a_field(inner) {
+                        self.note_a_change_to(inner);
+                    }
                 }
                 let old_allow = self.allow_cross_topology;
                 self.allow_cross_topology |= borrows_placed;

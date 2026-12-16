@@ -19,7 +19,7 @@ const POINTER_CLAUSES: [(&str, usize); 3] = [("valid", 2), ("initialized", 2), (
 
 impl<'a> TypeChecker<'a> {
     /// The declaration of the struct that `ty` names, also through a reference or a raw pointer.
-    fn struct_decl_of(&self, ty: &Type) -> Option<&'a StructDecl> {
+    pub(crate) fn struct_decl_of(&self, ty: &Type) -> Option<&'a StructDecl> {
         let ty = match ty {
             Type::Borrow { inner, .. } | Type::Pointer(inner, ..) | Type::Ref(inner, _) => inner,
             ty => ty,
