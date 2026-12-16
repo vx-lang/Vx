@@ -2134,22 +2134,8 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
                 self.context.declare(name.clone(), value.facts.clone());
                 self.env.insert(name.clone(), value.clone());
             }
-            Pattern::Tuple(parts) => {
-                for (i, part) in parts.iter().enumerate() {
-                    let field = match &value.aggregate {
-                        Some(ComptimeAggregateValue::Struct(fields)) => {
-                            fields.get(&Symbol::from(format!("_{i}")))
-                        }
-                        _ => None,
-                    };
-                    match field {
-                        Some(field) => self.bind_pattern_value(part, field),
-                        None => self.bind_pattern_facts(part, &value.facts),
-                    }
-                }
-            }
-            // Enum payload components need their own concrete representation. Until that owner
-            // exists, keep the existing conservative provenance-only binding for them.
+            // Payload patterns keep conservative facts until compile-time enum matching
+            // can supply their component values.
             _ => self.bind_pattern_facts(pattern, &value.facts),
         }
     }
@@ -2984,7 +2970,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tuple_pattern_bindings_keep_known_nested_components() {
+    fn tuple_pattern_bindings_keep_facts_and_refuse_enum_evaluation() {
         let graph = TransferCostGraph::default();
         let env = HashMap::new();
         let comptime_bodies = HashMap::new();
@@ -3002,31 +2988,35 @@ mod tests {
             Topology::CPU,
             ComptimeEvalContext::new(Default::default(), Default::default(), Default::default()),
         );
-        let tuple = |a, b| ComptimeEvalValue {
-            aggregate: Some(ComptimeAggregateValue::Struct(HashMap::from([
-                ("_0".into(), a),
-                ("_1".into(), b),
-            ]))),
+        let value = ComptimeEvalValue {
+            facts: ComptimeValueFacts {
+                reference_origins: std::collections::HashSet::from(["outside".into()]),
+                ..Default::default()
+            },
             ..Default::default()
         };
-        let value = tuple(
-            tuple(
-                ComptimeEvalValue::known(Value::Int(4)),
-                ComptimeEvalValue::known(Value::Int(99)),
-            ),
-            ComptimeEvalValue::known(Value::Int(7)),
-        );
         let pattern = Pattern::Tuple(vec![
             Pattern::Tuple(vec![Pattern::Identifier("a".into()), Pattern::Wildcard]),
             Pattern::Identifier("b".into()),
         ]);
+        interpreter
+            .env
+            .insert("a".into(), ComptimeEvalValue::known(Value::Int(4)));
         interpreter.bind_pattern_value(&pattern, &value);
-        assert_eq!(interpreter.env["a"].concrete, Some(Value::Int(4)));
-        assert_eq!(interpreter.env["b"].concrete, Some(Value::Int(7)));
-        assert!(!interpreter.env.contains_key("_"));
-        interpreter.bind_pattern_value(&pattern, &ComptimeEvalValue::default());
         assert_eq!(interpreter.env["a"].concrete, None);
         assert_eq!(interpreter.env["b"].concrete, None);
+        for name in ["a", "b"] {
+            let facts = interpreter
+                .context
+                .binding_facts(&Symbol::from(name))
+                .unwrap();
+            assert!(facts == &value.facts);
+            assert!(interpreter.env[name].facts == value.facts);
+        }
+        let mut names = Vec::new();
+        ComptimeInterpreter::pattern_binding_names(&pattern, &mut names);
+        assert_eq!(names, vec![Symbol::from("a"), Symbol::from("b")]);
+        assert!(!interpreter.env.contains_key("_"));
 
         let source = "enum Maybe { Some((i64, i64)), None } \
             fn test() -> i64 { \
