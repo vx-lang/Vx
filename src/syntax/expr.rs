@@ -1296,6 +1296,8 @@ pub enum Pattern {
     Wildcard,
     Literal(Box<Expr>), // e.g. Number, StringLiteral
     Identifier(Symbol),
+    /// A tuple's elements, kept as patterns for type checking and field bindings.
+    Tuple(Vec<Pattern>),
     /// `Option<i32>::Some(x)`: a variant, and the patterns of its payload.
     EnumVariant {
         /// The name of the enum, with no type arguments: `Option`.

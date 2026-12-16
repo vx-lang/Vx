@@ -567,6 +567,19 @@ impl<'a> Parser<'a> {
         }
         let token = self.peek().clone();
         match token.kind {
+            TokenType::LeftParen => {
+                self.advance();
+                let mut elements = Vec::new();
+                while !self.check(&TokenType::RightParen) {
+                    elements.push(self.parse_pattern()?);
+                    if !self.match_token(&TokenType::Comma) {
+                        break;
+                    }
+                }
+                self.consume(&TokenType::RightParen, "Expected ')' after a tuple pattern")?;
+                self.tuple_struct(elements.len())?;
+                Ok(Pattern::Tuple(elements))
+            }
             TokenType::Number(_) | TokenType::StringLiteral(_) => {
                 let expr = self.parse_primary_expr()?; // parses number or string
                 Ok(Pattern::Literal(Box::new(expr)))
@@ -2396,6 +2409,120 @@ mod tests {
         assert_eq!(args[1], Type::Scalar(ElementType::I32));
         assert_eq!(variant_name.as_ref(), "Ok");
         assert_eq!(payload, Some(vec![Pattern::Identifier("p".into())]));
+    }
+
+    #[test]
+    fn tuple_payload_pattern_preserves_names_and_wildcards() {
+        let input = "Option<(i64, i64)>::Some((a, _))";
+        let tokens = Lexer::new(input).tokenize();
+        let mut parser = Parser::new(&tokens, input);
+        let pattern = parser.parse_pattern().expect("a tuple payload pattern");
+        let Pattern::EnumVariant { payload, .. } = pattern else {
+            panic!("expected an enum pattern, got {pattern:?}");
+        };
+        assert_eq!(
+            payload,
+            Some(vec![Pattern::Tuple(vec![
+                Pattern::Identifier("a".into()),
+                Pattern::Wildcard,
+            ])])
+        );
+        assert!(parser.uses_tuples);
+        assert!(parser.check(&TokenType::Eof));
+    }
+
+    #[test]
+    fn tuple_payload_pattern_stays_inside_the_match() {
+        let expr =
+            parse_expr("match value { Option::Some((a, b)) => { a + b }, Option::None => { 0 } }");
+        let Expr::Match(MatchExpr { arms, .. }) = expr else {
+            panic!("expected an unchanged match expression, got {expr:?}");
+        };
+        assert_eq!(arms.len(), 2);
+        let Pattern::EnumVariant { payload, .. } = &arms[0].pattern else {
+            panic!("expected an enum pattern");
+        };
+        assert_eq!(
+            payload,
+            &Some(vec![Pattern::Tuple(vec![
+                Pattern::Identifier("a".into()),
+                Pattern::Identifier("b".into()),
+            ])])
+        );
+    }
+
+    #[test]
+    fn tuple_payload_pattern_preserves_nesting_and_other_payloads() {
+        let input = "Packet::Data(tag, ((a, _), b,), tail)";
+        let tokens = Lexer::new(input).tokenize();
+        let mut parser = Parser::new(&tokens, input);
+        let pattern = parser
+            .parse_pattern()
+            .expect("a nested tuple payload pattern");
+        let Pattern::EnumVariant { payload, .. } = pattern else {
+            panic!("expected an enum pattern, got {pattern:?}");
+        };
+        assert_eq!(
+            payload,
+            Some(vec![
+                Pattern::Identifier("tag".into()),
+                Pattern::Tuple(vec![
+                    Pattern::Tuple(vec![Pattern::Identifier("a".into()), Pattern::Wildcard]),
+                    Pattern::Identifier("b".into()),
+                ]),
+                Pattern::Identifier("tail".into()),
+            ])
+        );
+        assert!(parser.check(&TokenType::Eof));
+    }
+
+    #[test]
+    fn tuple_payload_pattern_accepts_the_largest_tuple() {
+        let input = "Packet::Data((a, b, c, d, e, f))";
+        let tokens = Lexer::new(input).tokenize();
+        let mut parser = Parser::new(&tokens, input);
+        let pattern = parser.parse_pattern().expect("a six-element tuple pattern");
+        let Pattern::EnumVariant { payload, .. } = pattern else {
+            panic!("expected an enum pattern, got {pattern:?}");
+        };
+        let parts = payload.expect("a payload");
+        let Pattern::Tuple(elements) = &parts[0] else {
+            panic!("expected a tuple, got {parts:?}");
+        };
+        assert_eq!(elements.len(), Parser::MAX_TUPLE);
+        assert!(parser.check(&TokenType::Eof));
+    }
+
+    #[test]
+    fn tuple_payload_pattern_rejects_unsupported_arities() {
+        for (input, arity) in [
+            ("Packet::Data(())", 0),
+            ("Packet::Data((a))", 1),
+            ("Packet::Data((a,))", 1),
+            ("Packet::Data((a, b, c, d, e, f, g))", 7),
+        ] {
+            let tokens = Lexer::new(input).tokenize();
+            let mut parser = Parser::new(&tokens, input);
+            let error = parser.parse_pattern().expect_err(input);
+            assert!(
+                error.format(input, None).contains(&format!(
+                    "a tuple has 2 to {} elements; this one has {arity}",
+                    Parser::MAX_TUPLE
+                )),
+                "{input}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tuple_payload_pattern_requires_a_closing_parenthesis() {
+        let input = "Packet::Data((a, b";
+        let tokens = Lexer::new(input).tokenize();
+        let mut parser = Parser::new(&tokens, input);
+        let error = parser.parse_pattern().expect_err("an unclosed tuple");
+        assert!(error
+            .format(input, None)
+            .contains("Expected ')' after a tuple pattern"));
     }
 
     #[test]
