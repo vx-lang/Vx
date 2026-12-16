@@ -1966,6 +1966,7 @@ impl<'a> TypeChecker<'a> {
         let changed_in_loop = std::mem::replace(&mut self.changed_vars, exits.changed_before);
         self.changed_vars.extend(changed_in_loop.iter().cloned());
         self.check_tasks_in_loop(outer_depth, &changed_in_loop, span);
+        self.warn_repeated_transfers(exits.transfers, body);
         let next_pass = [end.clone(), exits.at_continue.clone()]
             .into_iter()
             .flatten()

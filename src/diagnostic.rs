@@ -173,6 +173,11 @@ pub enum DiagnosticCode {
     /// The warning gives the reason once for the compile, and each failed proof gives its own
     /// error. `VX_SOLVER=z3` uses z3 in place of the solver written in Vx.
     W1040,
+    /// A `transfer` in a loop of host code copies a variable that the loop does not change, so
+    /// each pass makes the same copy. A copy from a GPU also waits for the GPU. Put the
+    /// `transfer` before the loop. A loop that uses the variable in another way gets no
+    /// warning, because the use can change it, for example in a function that gets a `&`.
+    W1041,
 
     // --- Parser Errors (E1xxx) ---
     /// Unexpected token
