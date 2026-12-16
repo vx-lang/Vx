@@ -1,16 +1,21 @@
 // Loop fusion must not move the loop of a division above the check of its divisor. Otherwise the
 // loop divides by zero before the check stops the program.
 // RUN: vxc %s -x mlir --action emit-mlir -X mlir=--pass-pipeline="builtin.module(vx-check-integer-division,func.func(vx-linalg-to-affine-loops,vx-raise-loop-accesses,vx-fuse-and-tile-loops))" 2>&1 | FileCheck %s --implicit-check-not="memref<i8>"
+// RUN: vxc %s -x mlir --action emit-mlir -X mlir=--pass-pipeline="builtin.module(vx-check-integer-division,func.func(vx-linalg-to-affine-loops,vx-raise-loop-accesses,vx-fuse-and-tile-loops))" 2>&1 | FileCheck %s --check-prefix=FILLS
 
 // Fusion can join the two fills and the division into one loop, where the first fill was. That is
 // above the checks. The loop that divides must come after both checks, also with a read of `%a[0]`
-// between the fills and the division.
+// between the fills and the division. The fills must stay before the loop of the check, which
+// reads `%a` and `%b`.
 // CHECK-LABEL: func.func @divide_after_a_read
 // CHECK-NOT: arith.divsi
 // CHECK: cf.assert %{{.*}}, "attempt to divide by zero"
-// CHECK-NOT: arith.divsi
 // CHECK: cf.assert %{{.*}}, "attempt to divide with overflow"
 // CHECK: arith.divsi
+// FILLS-LABEL: func.func @divide_after_a_read
+// FILLS: affine.store %arg0, %{{.*}} : memref<64xi32>
+// FILLS: affine.store %c1_i32, %{{.*}} : memref<64xi32>
+// FILLS: scf.for
 func.func @divide_after_a_read(%zero: i32) -> i32 {
   %one = arith.constant 1 : i32
   %a = memref.alloc() : memref<64xi32>
@@ -36,9 +41,12 @@ func.func @divide_after_a_read(%zero: i32) -> i32 {
 // CHECK-LABEL: func.func @divide_after_fills
 // CHECK-NOT: arith.divsi
 // CHECK: cf.assert %{{.*}}, "attempt to divide by zero"
-// CHECK-NOT: arith.divsi
 // CHECK: cf.assert %{{.*}}, "attempt to divide with overflow"
 // CHECK: arith.divsi
+// FILLS-LABEL: func.func @divide_after_fills
+// FILLS: affine.store %arg0, %{{.*}} : memref<64xi32>
+// FILLS: affine.store %c1_i32, %{{.*}} : memref<64xi32>
+// FILLS: scf.for
 func.func @divide_after_fills(%zero: i32) -> i32 {
   %one = arith.constant 1 : i32
   %a = memref.alloc() : memref<64xi32>
@@ -57,4 +65,30 @@ func.func @divide_after_fills(%zero: i32) -> i32 {
   memref.dealloc %b : memref<64xi32>
   memref.dealloc %c : memref<64xi32>
   return %r : i32
+}
+
+// A plain `cf.assert`, such as the check of `assert(ok)` in Vx, is a check too. Fusion can join
+// the fill and the multiply into one loop, where the fill was, above the assert.
+// CHECK-LABEL: func.func @multiply_after_a_plain_assert
+// CHECK-NOT: arith.mulf
+// CHECK: cf.assert %arg0, "the value is not ready"
+// CHECK: arith.mulf
+func.func @multiply_after_a_plain_assert(%ok: i1) -> f32 {
+  %one = arith.constant 1.0 : f32
+  %a = memref.alloc() : memref<64xf32>
+  %c = memref.alloc() : memref<64xf32>
+  linalg.fill ins(%one : f32) outs(%a : memref<64xf32>)
+  %first = affine.load %a[0] : memref<64xf32>
+  cf.assert %ok, "the value is not ready"
+  linalg.generic {indexing_maps = [affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>], iterator_types = ["parallel"]}
+    ins(%a : memref<64xf32>) outs(%c : memref<64xf32>) {
+  ^bb0(%x: f32, %z: f32):
+    %m = arith.mulf %x, %x : f32
+    linalg.yield %m : f32
+  }
+  %r = affine.load %c[63] : memref<64xf32>
+  %t = arith.addf %r, %first : f32
+  memref.dealloc %a : memref<64xf32>
+  memref.dealloc %c : memref<64xf32>
+  return %t : f32
 }

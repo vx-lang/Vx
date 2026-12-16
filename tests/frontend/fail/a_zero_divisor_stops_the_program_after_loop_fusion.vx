@@ -5,17 +5,17 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// RUN: not vxc %s 2>&1 | FileCheck %s
-// RUN: not vxc %s --legacy-codegen 2>&1 | FileCheck %s
-// RUN: not vxc %s -O2 2>&1 | FileCheck %s
-// RUN: not vxc %s -O2 --legacy-codegen 2>&1 | FileCheck %s
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not="wrong answer"
+// RUN: not vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not="wrong answer"
+// RUN: not vxc %s -O2 2>&1 | FileCheck %s --implicit-check-not="wrong answer"
+// RUN: not vxc %s -O2 --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not="wrong answer"
 //
-// At `-O2`, loop fusion can join the fills and the division into one loop. That loop must still
-// come after the check of the divisor. The compiler cannot know that the divisor is 0, so LLVM
-// cannot remove the division.
+// At `-O2`, loop fusion must not move the division above the check of the divisor. The compiler
+// cannot know that the divisor is 0, so LLVM cannot remove the division. This test finds the bug
+// only on x86_64, where a division by zero stops the program. On arm64 it gives 0, and the check
+// then stops the program with the same message.
 
 // CHECK: attempt to divide by zero
-// CHECK-NOT: wrong answer
 extern {
   fn getpid() -> i32;
 }
