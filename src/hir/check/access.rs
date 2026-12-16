@@ -1783,8 +1783,7 @@ impl<'a> TypeChecker<'a> {
                         // part borrows, but not write it.
                         let conflict = live.iter().find(|b| {
                             b.is_mut
-                                && !(!self.checking_assign_lhs
-                                    && self.borrow.held_by_pending_let(b))
+                                && (self.checking_assign_lhs || !self.borrow.held_by_pending_let(b))
                                 && crate::hir::places::paths_may_alias(&path, &b.path)
                         });
                         let conflict = conflict.map(|b| self.held_by_note(b, name.as_ref()));
