@@ -1875,9 +1875,6 @@ pub(crate) fn no_fact() -> Expr {
     })
 }
 
-/// Does the expression mention identifier `name` anywhere? Conservative: an expression
-/// shape the walk does not enumerate counts as mentioning it, so an unknown container
-/// neutralizes rather than preserves.
 /// `c.a.n` as the variable `c` and the fields `[a, n]`, and `c` as `c` and no fields. `None` for
 /// any other place.
 pub(crate) fn field_path(e: &Expr) -> Option<(crate::symbol::Symbol, Vec<crate::symbol::Symbol>)> {
@@ -1994,6 +1991,9 @@ fn names_more_than_other_fields(
     }
 }
 
+/// Does the expression mention identifier `name` anywhere? Conservative: an expression
+/// shape the walk does not enumerate counts as mentioning it, so an unknown container
+/// neutralizes rather than preserves.
 pub(crate) fn expr_mentions(e: &Expr, name: &str) -> bool {
     match e {
         Expr::Identifier(id) => id.name.as_ref() == name,
@@ -2002,6 +2002,9 @@ pub(crate) fn expr_mentions(e: &Expr, name: &str) -> bool {
         }
         Expr::EnumVariant(ev) => ev.payload.iter().flatten().any(|a| expr_mentions(a, name)),
         Expr::FunctionCall(fc) => fc.args.iter().any(|a| expr_mentions(a, name)),
+        Expr::MethodCall(m) => {
+            expr_mentions(&m.base, name) || m.args.iter().any(|a| expr_mentions(a, name))
+        }
         Expr::BinaryOp(b) => expr_mentions(&b.lhs, name) || expr_mentions(&b.rhs, name),
         Expr::RelationalOp(r) => expr_mentions(&r.lhs, name) || expr_mentions(&r.rhs, name),
         Expr::LogicalOp(l) => expr_mentions(&l.lhs, name) || expr_mentions(&l.rhs, name),
@@ -2030,6 +2033,7 @@ pub(crate) fn names_in_a_fact(e: &Expr) -> Option<Box<[crate::symbol::Symbol]>> 
             }
             Expr::EnumVariant(ev) => ev.payload.iter().flatten().all(|a| walk(a, names)),
             Expr::FunctionCall(fc) => fc.args.iter().all(|a| walk(a, names)),
+            Expr::MethodCall(m) => walk(&m.base, names) && m.args.iter().all(|a| walk(a, names)),
             Expr::BinaryOp(b) => walk(&b.lhs, names) && walk(&b.rhs, names),
             Expr::RelationalOp(r) => walk(&r.lhs, names) && walk(&r.rhs, names),
             Expr::LogicalOp(l) => walk(&l.lhs, names) && walk(&l.rhs, names),
