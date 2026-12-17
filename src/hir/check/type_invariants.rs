@@ -42,16 +42,27 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// The file name of the module of `decl`, for a message.
-    fn module_file_name(decl: &StructDecl) -> String {
+    pub(crate) fn module_file_name(decl: &StructDecl) -> String {
         let file = decl.place.file.as_deref().unwrap_or("its module");
         let name = std::path::Path::new(file).file_name();
         name.map_or(file.to_string(), |n| n.to_string_lossy().into_owned())
     }
 
     /// E8014 when `place` is a field of a type with an invariant, at any depth, and another
-    /// module declares the type. `change` says what changes the place, as in "this assignment
-    /// changes".
+    /// module declares the type. E5007 when the level of such a field to change does not reach
+    /// this code. `change` says what changes the place, as in "this assignment changes".
     pub(crate) fn check_field_change(&mut self, place: &Expr, change: &str) {
+        self.field_change(place, change, true)
+    }
+
+    /// E8014 when a move takes `place` out of a value of a type with an invariant of another
+    /// module. A move reads the field and does not change it, so the level to change does not
+    /// matter.
+    pub(crate) fn check_field_move(&mut self, place: &Expr) {
+        self.field_change(place, "this move leaves no value in", false)
+    }
+
+    fn field_change(&mut self, place: &Expr, change: &str, levels: bool) {
         if self.speculating {
             return;
         }
@@ -60,6 +71,12 @@ impl<'a> TypeChecker<'a> {
             match place {
                 Expr::MemberAccess(m) => {
                     let base = self.check_expr_type_probe(&m.base);
+                    let decl = self.struct_decl_of(&base);
+                    // A field that this code cannot read has an error from the read already.
+                    let level = decl.and_then(|d| Some((d, d.field_level(&m.member)?)));
+                    if level.is_some_and(|(d, l)| !self.field_level_reaches(d, l.read, &m.span)) {
+                        return;
+                    }
                     if let Some(decl) = self.invariant_type_of_another_module(&base) {
                         let message = format!(
                             "{change} the field `{}` of `{}`. `{}` has an invariant, so only \
@@ -74,6 +91,11 @@ impl<'a> TypeChecker<'a> {
                             message,
                             Some(crate::diagnostic::SourceSpan::from_ast_span(&m.span)),
                         );
+                        return;
+                    }
+                    let write = decl.filter(|_| levels);
+                    if write.is_some_and(|d| self.check_field_write(d, &m.member, &m.span, change))
+                    {
                         return;
                     }
                     place = &m.base;

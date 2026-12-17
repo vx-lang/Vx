@@ -1,0 +1,105 @@
+//===- prover_facts_end_at_a_copy_of_a_mut_reference.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// A write through `c.n` ends the facts about `c`. So does a write through another name for
+// the same memory, such as `r` after `let r = c` or `let r = &mut *c`. The prover kept the old
+// fact `c.n >= 0` for these, so each function below compiled and left `c.n` at -1.
+
+struct Counter {
+  n : i32,
+  m : i32,
+}
+
+struct Holder {
+  r : &mut Counter,
+}
+
+// CHECK: Error[E8001] at {{.*}}.vx:[[@LINE+1]]:4: Function 'through_a_copy' cannot prove postcondition
+fn through_a_copy(c : &mut Counter) -> void
+requires c.n >= 0i32
+ensures c.n >= 0i32 {
+  let r = c;
+  r.n = -1i32;
+}
+
+// CHECK: Error[E8001] at {{.*}}.vx:[[@LINE+1]]:4: Function 'through_a_reborrow' cannot prove postcondition
+fn through_a_reborrow(c : &mut Counter) -> void
+requires c.n >= 0i32
+ensures c.n >= 0i32 {
+  let r : &mut Counter = &mut *c;
+  r.n = -1i32;
+}
+
+// CHECK: Error[E8001] at {{.*}}.vx:[[@LINE+1]]:4: Function 'through_a_field_behind_c' cannot prove postcondition
+fn through_a_field_behind_c(c : &mut Counter) -> void
+requires c.n >= 0i32
+ensures c.n >= 0i32 {
+  let r = &mut (*c).n;
+  *r = -1i32;
+}
+
+// CHECK: Error[E8001] at {{.*}}.vx:[[@LINE+1]]:4: Function 'through_an_assignment' cannot prove postcondition
+fn through_an_assignment(c : &mut Counter, d : &mut Counter) -> void
+requires c.n >= 0i32
+ensures c.n >= 0i32 {
+  let mut r = d;
+  r = c;
+  r.n = -1i32;
+}
+
+// CHECK: Error[E8001] at {{.*}}.vx:[[@LINE+1]]:4: Function 'through_an_if' cannot prove postcondition
+fn through_an_if(c : &mut Counter, d : &mut Counter, k : bool) -> void
+requires c.n >= 0i32
+ensures c.n >= 0i32 {
+  let r = if k {
+    c
+  } else {
+    d
+  };
+  r.n = -1i32;
+}
+
+// CHECK: Error[E8001] at {{.*}}.vx:[[@LINE+1]]:4: Function 'through_a_struct' cannot prove postcondition
+fn through_a_struct(c : &mut Counter) -> void
+requires c.n >= 0i32
+ensures c.n >= 0i32 {
+  let mut h = Holder {
+    r : c
+  };
+  h.r.n = -1i32;
+}
+
+// These compile. A write to `(*c).n` changes only that field, so the fact about `c.m` holds.
+fn a_write_to_another_field(c : &mut Counter) -> void
+requires c.m >= 0i32
+ensures c.m >= 0i32 {
+  let r = &mut (*c).n;
+  *r = -1i32;
+}
+
+// No write reaches `c`, so its fact holds at the end.
+fn a_write_to_another_counter(c : &mut Counter, d : &mut Counter) -> void
+requires c.n >= 0i32
+ensures c.n >= 0i32 {
+  let r = d;
+  r.n = -1i32;
+}
+
+fn main() -> i32 {
+  let mut c = Counter {
+    n : 0i32, m : 0i32
+  };
+  let mut d = Counter {
+    n : 0i32, m : 0i32
+  };
+  a_write_to_another_field(&mut d);
+  a_write_to_another_counter(&mut c, &mut d);
+  println!("{}", c.n);
+  return 0;
+}

@@ -140,4 +140,13 @@ the program runs, not when it compiles, even when the two shapes are in the type
 stops the program with the message
 `matmul needs as many columns on the left as rows on the right`.
 
+## A broadcast repeats elements
+
+`row.broadcast([3, 4])` gives a 3 by 4 view of the 4 elements of `row`. It repeats them and does
+not copy them. An operator, an index, `==` and `@` read a broadcast in place. Some places need the
+elements of a tensor in one block of memory: an argument of a function, a struct or a tuple that
+holds `&Tensor`, a tensor that a closure captures, an `mlir!` input, `reshape` and `transpose`. A
+broadcast there is error E4018. Give them a copy, made with `.clone()`. A broadcast is read-only,
+so a write to it is error E4019.
+
 For code on a GPU, see [Parallel code on a GPU](gpu.md).

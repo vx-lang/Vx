@@ -5,8 +5,9 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// `transfer(&t, ..)` copies `t` before it returns, so the borrow of `t` ends there. The program
-// can then change or move `t`, and the copy keeps the old values.
+// `transfer(&t, ..)` copies `t` before it returns, so the borrow of `t` ends there. When `t` is in
+// host memory, `transfer_async(&t, ..)` also copies `t` before it returns. The program can then
+// change or move `t`, and the copy keeps the old values.
 //
 // RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 // RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
@@ -49,7 +50,19 @@ fn main() -> i32 {
   let moved = take(b);
   let back_b = transfer(copy_b, Memory::CPU_DRAM);
 
+  let mut c = Tensor<i32, [4]>::fill(4);
+  let token_c = transfer_async(&c, Memory::HBM);
+  c[0] = 7;
+  let back_c = transfer(token_c.wait(), Memory::CPU_DRAM);
+
+  let e = Tensor<i32, [4]>::fill(8);
+  let token_e = transfer_async(&e, Memory::HBM);
+  let moved_e = take(e);
+  let back_e = transfer(token_e.wait(), Memory::CPU_DRAM);
+
   // CHECK: {{^}}5 1 6 2 3 3{{$}}
   println!("{} {} {} {} {} {}", a[0], back_a[0], h.t[0], back_h[0], moved, back_b[0]);
+  // CHECK: {{^}}7 4 8 8{{$}}
+  println!("{} {} {} {}", c[0], back_c[0], moved_e, back_e[0]);
   return 0;
 }

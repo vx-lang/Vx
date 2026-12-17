@@ -13,8 +13,8 @@
 // Items are matched by name. An item's GID includes a hash of the path the library was compiled
 // from, so one library built in two directories has two sets of GIDs.
 //
-// Only a `pub` function or method is API, because a program can call no other function through
-// a `.vxlib`. A change to any other function is no change to the interface.
+// Only a `pub` function, method, struct or enum is API, because a program can call or name no
+// other item through a `.vxlib`. A change to any other item is no change to the interface.
 //
 //===----------------------------------------------------------------------===//
 
@@ -116,10 +116,18 @@ fn structs(r: &ImmutableGlobalRegistry) -> BTreeMap<String, &StructFields> {
         .collect()
 }
 
-fn enums(r: &ImmutableGlobalRegistry) -> BTreeMap<String, &Vec<Symbol>> {
+/// Each enum, with its variants and whether it is `pub`.
+fn enums(r: &ImmutableGlobalRegistry) -> BTreeMap<String, (&Vec<Symbol>, bool)> {
     r.enum_variants
         .iter()
-        .map(|(name, variants)| (name.to_string(), variants))
+        .map(|(name, variants)| {
+            let level = r
+                .enum_levels
+                .get(name)
+                .unwrap_or_else(|| panic!("the enum {name} has no level"));
+            let public = level.visibility == Visibility::Public;
+            (name.to_string(), (variants, public))
+        })
         .collect()
 }
 
@@ -228,11 +236,16 @@ fn compare_structs(
             .map(|(name, ty)| (name.to_string(), ty.to_string()))
             .collect()
     };
-    for (name, old_struct) in old {
+    let public = |s: &StructFields| s.level.visibility == Visibility::Public;
+    for (name, old_struct) in old.iter().filter(|(_, s)| public(s)) {
         let Some(new_struct) = new.get(name) else {
             diff.push(Bump::Major, format!("struct `{name}` was removed"));
             continue;
         };
+        if !public(new_struct) {
+            diff.push(Bump::Major, format!("struct `{name}` is no longer `pub`"));
+            continue;
+        }
         if old_struct.generics != new_struct.generics {
             let list = |s: &StructFields| {
                 s.generics
@@ -274,21 +287,31 @@ fn compare_structs(
             );
         }
     }
-    for name in new.keys().filter(|name| !old.contains_key(*name)) {
-        diff.push(Bump::Minor, format!("struct `{name}` was added"));
+    for (name, _) in new.iter().filter(|(_, s)| public(s)) {
+        match old.get(name) {
+            None => diff.push(Bump::Minor, format!("struct `{name}` was added")),
+            Some(old_struct) if !public(old_struct) => {
+                diff.push(Bump::Minor, format!("struct `{name}` became `pub`"))
+            }
+            Some(_) => {}
+        }
     }
 }
 
 fn compare_enums(
     diff: &mut ApiDiff,
-    old: &BTreeMap<String, &Vec<Symbol>>,
-    new: &BTreeMap<String, &Vec<Symbol>>,
+    old: &BTreeMap<String, (&Vec<Symbol>, bool)>,
+    new: &BTreeMap<String, (&Vec<Symbol>, bool)>,
 ) {
-    for (name, old_variants) in old {
-        let Some(new_variants) = new.get(name) else {
+    for (name, (old_variants, _)) in old.iter().filter(|(_, (_, public))| *public) {
+        let Some((new_variants, new_public)) = new.get(name) else {
             diff.push(Bump::Major, format!("enum `{name}` was removed"));
             continue;
         };
+        if !new_public {
+            diff.push(Bump::Major, format!("enum `{name}` is no longer `pub`"));
+            continue;
+        }
         for variant in old_variants.iter().filter(|v| !new_variants.contains(v)) {
             diff.push(
                 Bump::Major,
@@ -312,7 +335,11 @@ fn compare_enums(
             );
         }
     }
-    for name in new.keys().filter(|name| !old.contains_key(*name)) {
-        diff.push(Bump::Minor, format!("enum `{name}` was added"));
+    for (name, _) in new.iter().filter(|(_, (_, public))| *public) {
+        match old.get(name) {
+            None => diff.push(Bump::Minor, format!("enum `{name}` was added")),
+            Some((_, false)) => diff.push(Bump::Minor, format!("enum `{name}` became `pub`")),
+            Some(_) => {}
+        }
     }
 }

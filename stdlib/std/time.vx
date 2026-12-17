@@ -142,7 +142,7 @@ pub struct Interval {
   start : Instant,
   period_ns : i64,
   // The number of the last tick that `tick` gave, or 0 before the first.
-  last : i64,
+  pkg last : i64,
 }
 
 impl Interval {

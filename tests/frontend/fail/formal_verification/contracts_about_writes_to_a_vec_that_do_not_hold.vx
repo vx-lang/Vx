@@ -1,0 +1,31 @@
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not vxc -j 2 %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: Error[E8001] {{.*}} Function '_another_element_at_the_same_index' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_one_more_than_the_write_gives' cannot prove postcondition
+//
+// A write `v[i] = x` changes the element `v[i]`. Each `ensures` below asks for more than the
+// writes give, so the prover refuses it.
+
+import core::iter;
+import std::vec;
+
+// `j` can be `i`, and then the write changes `v[j]` to 5.
+fn _another_element_at_the_same_index(v : &mut Vec<i64>, i : i32, j : i32) -> i64
+requires 0i32 <= i && i < v.len() && 0i32 <= j && j < v.len() && v[j] == 1i64
+ensures return == 1i64 {
+  v[i] = 5i64;
+  return v[j];
+}
+
+fn _one_more_than_the_write_gives(v : &mut Vec<i64>, i : i32) -> i64
+requires 0i32 <= i && i < v.len() && v.len() == 4i32
+requires range(0, 4).all(| j : i64 | v[j as i32] < 1000i64)
+ensures return == 2i64 {
+  let a = v[i];
+  v[i] = v[i] + 1i64;
+  return v[i] - a;
+}
+
+fn main() -> i32 {
+  return 0;
+}

@@ -173,6 +173,11 @@ pub enum DiagnosticCode {
     /// The warning gives the reason once for the compile, and each failed proof gives its own
     /// error. `VX_SOLVER=z3` uses z3 in place of the solver written in Vx.
     W1040,
+    /// A `transfer` in a loop of host code copies a variable that the loop does not change, so
+    /// each pass makes the same copy. A copy from a GPU also waits for the GPU. Put the
+    /// `transfer` before the loop. A loop that uses the variable in another way gets no
+    /// warning, because the use can change it, for example in a function that gets a `&`.
+    W1041,
 
     // --- Parser Errors (E1xxx) ---
     /// Unexpected token
@@ -570,7 +575,9 @@ pub enum DiagnosticCode {
     /// Declare it before the value that holds the reference.
     E4005,
     /// An assignment through a shared reference: `*r = v`, `r.f = v` or `r[i] = v` where
-    /// `r` is a `&T`. A shared reference only reads; writing needs a `&mut T`. The same for a
+    /// `r` is a `&T`. A shared reference only reads; writing needs a `&mut T`. A view through a
+    /// `&`, such as `t[2]` with `t : &Tensor<..>`, only reads too: it cannot be declared `mut`,
+    /// written, borrowed `&mut` or used for a `&mut self` call. The same for a
     /// `*const T` pointer and for a view of memory made from one: a write, a `&mut` borrow or a
     /// `&mut self` call through it. Writing needs a `*mut T`. A call through `f : &F` of a
     /// closure that changes a value it captures is one too. Pass the closure by value or as `&mut`.
@@ -643,10 +650,11 @@ pub enum DiagnosticCode {
     /// it there. A second call of it is E4001.
     E4017,
     /// A broadcast, or a view made from one, where the elements of a tensor must be in one block
-    /// of memory: an argument of a function, an input of an `mlir!` block, a tensor that a
-    /// closure captures, or the tensor of `reshape` or `transpose`. `t.broadcast([3, 4])`
-    /// repeats the elements of `t` and does not copy them. A `&` variable that points to a
-    /// broadcast, as `r` after `let r = &wide`, is one too. Pass a copy, made with `.clone()`.
+    /// of memory: an argument of a function, a `&Tensor` part of a struct or tuple literal, an
+    /// input of an `mlir!` block, a tensor that a closure captures, or the tensor of `reshape` or
+    /// `transpose`. `t.broadcast([3, 4])` repeats the elements of `t` and does not copy them. A `&`
+    /// variable that points to a broadcast, as `r` after `let r = &wide`, is one too. Pass a copy,
+    /// made with `.clone()`.
     E4018,
     /// A write through a broadcast, or through a view made from one: an assignment to an element
     /// or a row of it, or a `&mut` borrow of it. Each element of the tensor shows at many indexes
@@ -692,6 +700,11 @@ pub enum DiagnosticCode {
     /// signature, such as a `pub fn` that takes a `pkg` struct. A caller could then hold a value
     /// of a type that it cannot name. A method of a type is no more visible than the type.
     E5006,
+    /// A read or a change of a field from code that the level of the field does not reach. A
+    /// field with no level is private to its file. `pub len` lets each file read and change
+    /// it. `pub get len` lets each file read it, and only its own file change it. An assignment,
+    /// a `&mut`, a method that takes `&mut self` and a struct literal each change a field.
+    E5007,
 
     // --- Topology/Hardware Errors (E6xxx) ---
     /// Topology mismatch in function call
@@ -1029,10 +1042,6 @@ pub enum DiagnosticCode {
     /// Only `core::ct` reads that field. Compute both values and pick one with `ct_select`, or use
     /// masks. Call `declassify` first if the value can be public.
     E8101,
-    /// Code outside `core::ct` uses the field of a `Secret<T>` or a `Choice`. The field holds the
-    /// secret value, and only `ct.vx` can use it. Use the methods of the type, or call
-    /// `declassify` to get the value.
-    E8102,
     /// A function of `core::ct` returns a value that depends on a secret as a plain number or a
     /// `bool`. The value then leaves `core::ct` without the type that protects it. Return a
     /// `Secret<T>` or a `Choice`. Only `declassify`, which `vxc --audit` lists, gives the plain

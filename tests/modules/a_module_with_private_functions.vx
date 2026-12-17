@@ -15,7 +15,7 @@ extern {
 }
 
 pub struct Counter {
-  n : i64,
+  pub n : i64,
 }
 
 pub trait Describe {

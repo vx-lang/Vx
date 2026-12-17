@@ -15,7 +15,7 @@ import std::alloc;
 ///
 /// Dropping it drops the value, then frees the allocation.
 pub struct Box<T> {
-  ptr : *mut T,
+  pub get ptr : *mut T,
 
   invariant true,
 }
