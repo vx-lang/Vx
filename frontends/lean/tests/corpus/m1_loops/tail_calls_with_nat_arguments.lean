@@ -11,7 +11,7 @@
 -- vxlc-opt: 0,2
 
 -- Calls itself 10^7 times. Without the Vx loop, the program at -O0 overflows the stack.
-def sumTo : Nat → Nat → Nat
+@[noinline] def sumTo : Nat → Nat → Nat
   | 0, acc => acc
   | n + 1, acc => sumTo n (acc + n + 1)
 
