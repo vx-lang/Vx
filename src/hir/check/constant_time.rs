@@ -80,30 +80,25 @@ impl<'a> TypeChecker<'a> {
         (in_ct && matches!(decl.name.as_ref(), "Secret" | "Choice")).then_some(decl)
     }
 
-    /// A use of the field `member` of a value of type `base`. Code outside `ct.vx` cannot use the
-    /// field of a `Secret<T>` or a `Choice` (E8102). In `ct.vx`, a read of the field gives a
-    /// secret value, which `check_constant_time` follows.
+    /// A use of the field `member` of a value of type `base`. The field of a `Secret<T>` or a
+    /// `Choice` is private to `ct.vx` (E5007). A read that its level lets through gives a secret
+    /// value, which `check_constant_time` follows.
     pub(crate) fn note_a_field_of_a_secret(&mut self, base: &Type, member: &str, span: Span) {
         let Some(decl) = self.secret_type_of(base) else {
             return;
         };
-        if decl.place.file == self.errors.file {
-            self.secret_reads.insert(span);
-            return;
-        }
-        if self.speculating {
-            return;
-        }
-        let name = &decl.name;
-        self.errors.error_with_code(
-            crate::diagnostic::DiagnosticCode::E8102,
-            format!(
-                "`{member}` is the field of `{name}` that holds the secret value, and only code \
-                 in `ct.vx` can use it. Use the methods of `{name}`, or call `declassify` to get \
-                 the value"
-            ),
-            Some(crate::diagnostic::SourceSpan::from_ast_span(&span)),
+        let level = decl
+            .field_level(member)
+            .expect("a field of the secret type");
+        assert_eq!(
+            level.read,
+            crate::gid::Visibility::Private,
+            "the field `{member}` of `{}` holds a secret, so it stays private",
+            decl.name
         );
+        if self.field_level_reaches(decl, level.read, &span) {
+            self.secret_reads.insert(span);
+        }
     }
 
     /// E8101 for each branch, division, variable shift and index that depends on a secret

@@ -13,8 +13,8 @@ import std::vec;
 
 /// A code point, and the number of bytes of UTF-8 that hold it.
 pub struct Decoded {
-  code : u32,
-  len : i32,
+  pub get code : u32,
+  pub get len : i32,
 }
 
 /// Byte `k` of `bytes`, or -1 when `bytes` has no byte `k`.

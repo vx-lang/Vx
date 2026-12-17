@@ -938,6 +938,7 @@ mod tests {
         StructDecl {
             name: sym(name),
             generics: Vec::new(),
+            field_levels: vec![crate::syntax::decl::FieldLevel::PUBLIC; fields.len()],
             fields: fields.into_iter().map(|(n, t)| (sym(n), t)).collect(),
             invariants: Vec::new(),
             visibility: crate::gid::Visibility::Public,

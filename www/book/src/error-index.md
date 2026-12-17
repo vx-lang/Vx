@@ -21,10 +21,10 @@ the test suite has one, a program that triggers it.
 - [Name Resolution Errors](#name-resolution-errors) — `E2001`–`E2007` (7 codes)
 - [Type Errors](#type-errors) — `E3001`–`E3075` (73 codes)
 - [Borrow/Ownership Errors](#borrowownership-errors) — `E4001`–`E4020` (20 codes)
-- [Safety Errors](#safety-errors) — `E5001`–`E5006` (6 codes)
+- [Safety Errors](#safety-errors) — `E5001`–`E5007` (7 codes)
 - [Topology/Hardware Errors](#topologyhardware-errors) — `E6001`–`E6046` (46 codes)
 - [Tensor/Math Errors](#tensormath-errors) — `E7001`–`E7004` (4 codes)
-- [Contract/Verification Errors](#contractverification-errors) — `E8001`–`E8103` (23 codes)
+- [Contract/Verification Errors](#contractverification-errors) — `E8001`–`E8103` (22 codes)
 
 ## Warnings
 
@@ -219,6 +219,7 @@ Raised where an operation needs an `unsafe` context and does not have one.
 | [`E5004`](/errors/E5004/) | A call of `main`, or `main` used as a value. Only the runtime starts `main`. A `main` that takes a `Root` makes the capabilities of the program, so a second start would give them to code that did not get them. |
 | [`E5005`](/errors/E5005/) | A call of a private function from another file, or such a function used as a value. A function, an associated function or a method with no `pub` is private to its file, as in Rust. A `pkg` function is visible to the files of its package only. So a library can keep a helper that only its own code may call, such as one that reads through a raw pointer. A struct, an enum, a trait or a constant has a level too, and a file that the level does not reach cannot name it. |
 | [`E5006`](/errors/E5006/) | A signature that names a type, a trait or a constant that is less visible than the signature, such as a `pub fn` that takes a `pkg` struct. A caller could then hold a value of a type that it cannot name. A method of a type is no more visible than the type. |
+| [`E5007`](/errors/E5007/) | A read or a change of a field from code that the level of the field does not reach. A field with no level is private to its file. `pub len` lets each file read and change it. `pub get len` lets each file read it, and only its own file change it. An assignment, a `&mut`, a method that takes `&mut self` and a struct literal each change a field. |
 
 ## Topology/Hardware Errors
 
@@ -311,7 +312,6 @@ Raised when a `requires`, `ensures` or `invariant` clause cannot be discharged, 
 | [`E8019`](/errors/E8019/) | The compiler cannot prove the invariant of a type in the file that declares the type. A function of that file assumes the invariant for each value of the type that it gets. At each `return`, the invariant must hold again for the value that the function returns, and for each value behind a `&mut` parameter. Each struct literal of the type must also give a value for which the invariant holds. Add a check, such as an `if` that stops the program, so that the compiler knows the invariant holds. |
 | [`E8020`](/errors/E8020/) | A call of a function with `without invariant` from another file. Such a function gets and gives back values whose invariant may not hold, so only the file that declares it can call it. Code in another file calls a function of that file without the clause. |
 | [`E8101`](/errors/E8101/) | A branch, a division, a shift amount or an index depends on a secret value. The time of each of these can depend on the value, so the time can show the secret. A value is secret when it comes from the field of a `Secret<T>` or a `Choice`, also through local variables. Only `core::ct` reads that field. Compute both values and pick one with `ct_select`, or use masks. Call `declassify` first if the value can be public. |
-| [`E8102`](/errors/E8102/) | Code outside `core::ct` uses the field of a `Secret<T>` or a `Choice`. The field holds the secret value, and only `ct.vx` can use it. Use the methods of the type, or call `declassify` to get the value. |
 | [`E8103`](/errors/E8103/) | A function of `core::ct` returns a value that depends on a secret as a plain number or a `bool`. The value then leaves `core::ct` without the type that protects it. Return a `Secret<T>` or a `Choice`. Only `declassify`, which `vxc --audit` lists, gives the plain value. |
 
 ______________________________________________________________________
