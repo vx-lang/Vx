@@ -333,36 +333,44 @@ private partial def usedVars (c : Code .pure) : FnM (Std.HashSet FVarId) := do
   | .unreach _ => pure ()
   return used
 
+/-- True when `e` reads no variable, such as a `Nat` literal made of calls. -/
+private partial def readsNoVariable : VxExpr → Bool
+  | .lit _ => true
+  | .call _ args => args.all readsNoVariable
+  | .ref _ e => readsNoVariable e
+  | _ => false
+
+/-- The variable that the value `e` of a tail call reads: `x` for `x` or `x.clone()`. Returns
+`none` when `e` reads no variable. -/
+private def tailCallRead (e : VxExpr) : FnM (Option VxIdent) := do
+  match e with
+  | .var v => return some v
+  | .methodCall (.var v) m [] => if m == (← ident "clone") then return some v
+  | _ => if readsNoVariable e then return none
+  throwError s!"vxlc: a tail call of {(← get).fn} has a value that is not a variable, a clone of \
+    a variable or a literal. This is a bug in vxlc."
+
 /-- Assign `values` to `vars` as if all at once: vxlc computes every value before any variable
-changes. When a value reads a variable that an earlier assignment changes, each value that reads
-one of `vars` first goes to a new variable. -/
+changes. A value that reads a variable that an earlier assignment changes first goes to a new
+variable. A value that is its own variable, or a clone of it, changes nothing. -/
 private def parallelAssign (vars : Array (VxIdent × Ty)) (values : Array VxExpr) :
     FnM (List Stmt) := do
   if vars.size != values.size then
     throwError s!"vxlc: a tail call of {(← get).fn} has {values.size} values for {vars.size} \
       parameters. This is a bug in vxlc."
-  -- The check below finds a read of a variable only when the value is that variable.
-  unless values.all (fun | .var _ | .lit _ => true | _ => false) do
-    throwError s!"vxlc: a tail call of {(← get).fn} has a value that is not a variable or a \
-      literal. This is a bug in vxlc."
-  let pairs := vars.zip values
-  let changed := pairs.filter fun ((v, _), e) => e != Vxlc.IR.Expr.var v
-  let readsEarlier (j : Nat) : Bool :=
-    (List.range j).any fun i => match vars[i]?, values[j]? with
-      | some (v, _), some e => e == Vxlc.IR.Expr.var v
-      | _, _ => false
-  if !(List.range pairs.size).any readsEarlier then
-    return changed.toList.map fun ((v, _), e) => .assign (.var v) e
-  let readsVar (e : VxExpr) : Bool := vars.any fun (v, _) => e == Vxlc.IR.Expr.var v
+  let reads ← values.mapM tailCallRead
   let mut copies := #[]
   let mut assigns := #[]
-  for ((v, ty), e) in changed do
-    if readsVar e then
+  let mut assigned : Array VxIdent := #[]
+  for ((v, ty), e, read) in vars.zip (values.zip reads) do
+    if read == some v then continue
+    if read.any assigned.contains then
       let t ← freshLocal
       copies := copies.push (.letDecl false t ty e)
       assigns := assigns.push (.assign (.var v) (.var t))
     else
       assigns := assigns.push (.assign (.var v) e)
+    assigned := assigned.push v
   return (copies ++ assigns).toList
 
 /-- Set the variable `state` to the variant `variant` with `values`, and continue the loop. -/
