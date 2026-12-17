@@ -132,7 +132,10 @@ vx-api diff old/lib.vxlib new/lib.vxlib
 
 Only the `pub` functions, methods, structs and enums count, because a program cannot call or name
 the others. So a change to a private function or struct is a patch, and an item that loses `pub`
-needs a major release. The tool cannot see traits, data-carrying enums, constants or the bounds of
+needs a major release. A field of a `pub` struct counts for each thing that its level lets other
+packages do: read it and change it. A field that other packages can no longer read or change needs a
+major release. Any other change to a field of a `pub` struct, also to a private one, needs a major
+release too, because it changes the layout of the struct. The tool cannot see traits, data-carrying enums, constants or the bounds of
 generic parameters, because a `.vxlib` does not hold them.
 
 ## The other tools

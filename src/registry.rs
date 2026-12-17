@@ -108,6 +108,21 @@ pub struct StructFields {
     pub level: TypeLevel,
     /// Each field's name and *declared* (possibly generic) AST type, in declaration order.
     pub fields: Vec<(crate::symbol::Symbol, crate::syntax::Type)>,
+    /// The level of each field, in the order of `fields`.
+    pub field_levels: Vec<crate::syntax::FieldLevel>,
+}
+
+impl StructFields {
+    /// The level of the field `name`, when the struct has that field.
+    pub fn field_level(&self, name: &str) -> Option<crate::syntax::FieldLevel> {
+        assert_eq!(
+            self.fields.len(),
+            self.field_levels.len(),
+            "a struct has a level for each field"
+        );
+        let i = self.fields.iter().position(|(f, _)| f.as_ref() == name)?;
+        Some(self.field_levels[i])
+    }
 }
 
 /// The level of a struct or an enum, and the name of its file with no folder. A program that
@@ -1147,6 +1162,7 @@ mod tests {
                     )
                 })
                 .collect(),
+            field_levels: vec![crate::syntax::FieldLevel::PUBLIC; field_names.len()],
         }
     }
 
@@ -1182,6 +1198,7 @@ mod tests {
         let plain = named("Plain", 4);
         let mut reg = ImmutableGlobalRegistry::build_and_validate(vec![]).unwrap();
         let mut add = |w1: u64, generics: &[&str], fields: Vec<Type>| {
+            let field_levels = vec![crate::syntax::FieldLevel::PUBLIC; fields.len()];
             reg.structs.insert(
                 TypeId::new(1, w1, 0, 0),
                 StructFields {
@@ -1191,6 +1208,7 @@ mod tests {
                         file: None,
                     },
                     fields: fields.into_iter().map(|f| (Symbol::from("f"), f)).collect(),
+                    field_levels,
                 },
             );
         };

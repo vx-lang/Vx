@@ -15,8 +15,108 @@
 use super::super::*;
 use super::calls::FunctionPlace;
 use crate::gid::Visibility;
+use crate::syntax::FieldLevel;
+
+/// A field of a struct of a library that the program links through its `.vxlib`. The library is
+/// another compile, so only a `pub` level of the field reaches the code of this one.
+pub(crate) struct LinkedField {
+    struct_name: crate::symbol::Symbol,
+    member: crate::symbol::Symbol,
+    file: Option<crate::symbol::Symbol>,
+    pub(crate) level: FieldLevel,
+}
+
+impl LinkedField {
+    /// Where the field is, for a message: "in `lib.vx` of a library that this program links".
+    fn place(&self) -> String {
+        let file = match &self.file {
+            Some(file) => format!("`{file}`"),
+            None => "its file".to_string(),
+        };
+        format!("in {file} of a library that this program links")
+    }
+}
 
 impl<'a> TypeChecker<'a> {
+    /// The field `member` of `ty`, also through a reference or a raw pointer, when `ty` is a
+    /// struct that no file of this compile declares. Such a struct comes from a `.vxlib`.
+    pub(crate) fn linked_field(&self, ty: &Type, member: &str) -> Option<LinkedField> {
+        let ty = match ty {
+            Type::Borrow { inner, .. } | Type::Pointer(inner, ..) | Type::Ref(inner, _) => inner,
+            ty => ty,
+        };
+        let name = match ty {
+            Type::Struct(name, _) => name,
+            Type::GenericInstance(base, _) => match &**base {
+                Type::Struct(name, _) => name,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let generated = self.mono.generated_structs.iter().any(|s| s.name == *name);
+        if self.env.structs.contains_key(name) || generated {
+            return None;
+        }
+        let fields = self.worker.global.registry.struct_fields_of(ty)?;
+        Some(LinkedField {
+            struct_name: name.clone(),
+            member: member.into(),
+            file: fields.level.file.clone(),
+            level: fields.field_level(member)?,
+        })
+    }
+
+    /// E5007 when the code at `at` uses `field` of a linked library, and its level to read is
+    /// not `pub`.
+    pub(crate) fn check_linked_field_read(&mut self, field: &LinkedField, at: &Span) {
+        if self.speculating || *at == Span::default() || field.level.read == Visibility::Public {
+            return;
+        }
+        let (member, name) = (&field.member, &field.struct_name);
+        let fix = match field.level.write {
+            Visibility::Package => format!("pub get pkg set {member}"),
+            _ => format!("pub get {member}"),
+        };
+        let message = format!(
+            "the field `{member}` of `{name}` is {} {}, so only that library can use it. Write \
+             `{fix}` there, so that other packages can read it",
+            field.level.written(),
+            field.place(),
+        );
+        self.errors.error_with_code(
+            crate::diagnostic::DiagnosticCode::E5007,
+            message,
+            Some(crate::diagnostic::SourceSpan::from_ast_span(at)),
+        );
+    }
+
+    /// E5007 when the code at `at` changes `field` of a linked library, and its level to change
+    /// is not `pub`. Returns whether it reported.
+    pub(crate) fn check_linked_field_write(
+        &mut self,
+        field: &LinkedField,
+        at: &Span,
+        change: &str,
+    ) -> bool {
+        if self.speculating || *at == Span::default() || field.level.write == Visibility::Public {
+            return false;
+        }
+        let message = format!(
+            "{change} the field `{}` of `{}`. The field is {} {}, so only that library can \
+             change it",
+            field.member,
+            field.struct_name,
+            field.level.written(),
+            field.place(),
+        );
+        self.errors.error_with_code(
+            crate::diagnostic::DiagnosticCode::E5007,
+            message,
+            Some(crate::diagnostic::SourceSpan::from_ast_span(at)),
+        );
+        true
+    }
+
     /// Whether the code at `at` may use a field of `decl` whose level is `level`.
     pub(crate) fn field_level_reaches(
         &self,
@@ -121,6 +221,15 @@ impl<'a> TypeChecker<'a> {
         at: &Span,
     ) {
         let Some(decl) = self.env.structs.get(name).copied() else {
+            let ty = Type::Struct(name.into(), None);
+            for field in fields {
+                let linked = self.linked_field(&ty, field);
+                if linked.is_some_and(|f| {
+                    self.check_linked_field_write(&f, at, "this struct literal sets")
+                }) {
+                    return;
+                }
+            }
             return;
         };
         // E8014 already refuses the literal of a type with an invariant of another file.

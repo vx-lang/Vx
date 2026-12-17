@@ -115,7 +115,7 @@ pub fn read_interface_file(path: &Path) -> Result<Vec<u8>, String> {
 const VXLIB_MAGIC: &[u8; 4] = b"VXLB";
 /// Format tag folded into an FNV-1a stamp (`src/hash.rs`) written after the magic. A codec change
 /// bumps this string, so a stale artifact is *detected* (version mismatch on load) rather than misread.
-const VXLIB_FORMAT_TAG: &str = "vxlib-interface-v24";
+const VXLIB_FORMAT_TAG: &str = "vxlib-interface-v25";
 
 /// Append-only little-endian byte writer for the interface codec.
 struct Writer {
@@ -888,11 +888,7 @@ fn encode_sig_record(sig: &FnSig) -> Result<Vec<u8>, String> {
 
 /// The level of an item and the name of its file.
 fn write_level(w: &mut Writer, visibility: crate::gid::Visibility, file: &Option<Symbol>) {
-    w.u8(match visibility {
-        crate::gid::Visibility::Private => 0,
-        crate::gid::Visibility::Package => 1,
-        crate::gid::Visibility::Public => 2,
-    });
+    write_visibility(w, visibility);
     match file {
         None => w.u8(0),
         Some(file) => {
@@ -902,17 +898,31 @@ fn write_level(w: &mut Writer, visibility: crate::gid::Visibility, file: &Option
     }
 }
 
+/// A level: of an item, or of a field to read or to change it.
+fn write_visibility(w: &mut Writer, visibility: crate::gid::Visibility) {
+    w.u8(match visibility {
+        crate::gid::Visibility::Private => 0,
+        crate::gid::Visibility::Package => 1,
+        crate::gid::Visibility::Public => 2,
+    });
+}
+
+/// Reads what [`write_visibility`] wrote for an item of the kind `what`.
+fn read_visibility(r: &mut Reader, what: &str) -> Result<crate::gid::Visibility, String> {
+    match r.u8()? {
+        0 => Ok(crate::gid::Visibility::Private),
+        1 => Ok(crate::gid::Visibility::Package),
+        2 => Ok(crate::gid::Visibility::Public),
+        tag => Err(format!("the level of a {what} has the tag {tag}")),
+    }
+}
+
 /// Reads what [`write_level`] wrote for an item of the kind `what`.
 fn read_level(
     r: &mut Reader,
     what: &str,
 ) -> Result<(crate::gid::Visibility, Option<Symbol>), String> {
-    let visibility = match r.u8()? {
-        0 => crate::gid::Visibility::Private,
-        1 => crate::gid::Visibility::Package,
-        2 => crate::gid::Visibility::Public,
-        tag => return Err(format!("the level of a {what} has the tag {tag}")),
-    };
+    let visibility = read_visibility(r, what)?;
     let file = match r.u8()? {
         0 => None,
         1 => Some(r.sym()?),
@@ -1173,6 +1183,9 @@ pub fn serialize_registry_interface_reporting(
                 ));
                 break;
             }
+            let level = sf.field_level(fname).expect("the field is in the struct");
+            write_visibility(&mut rec, level.read);
+            write_visibility(&mut rec, level.write);
         }
         match failed {
             None => {
@@ -1306,10 +1319,19 @@ pub fn deserialize_registry_interface(bytes: &[u8]) -> Result<ImmutableGlobalReg
         let level = read_type_level(&mut r, "struct")?;
         let n_fields = r.count()?;
         let mut fields = Vec::new();
+        let mut field_levels = Vec::new();
         for _ in 0..n_fields {
             let fname = r.sym()?;
             let fty = read_type(&mut r)?;
+            let read = read_visibility(&mut r, "field")?;
+            let write = read_visibility(&mut r, "field")?;
+            if write > read {
+                return Err(format!(
+                    "the field `{fname}` has a level to change it above its level to read it"
+                ));
+            }
             fields.push((fname, fty));
+            field_levels.push(crate::syntax::FieldLevel { read, write });
         }
         structs.insert(
             gid,
@@ -1317,6 +1339,7 @@ pub fn deserialize_registry_interface(bytes: &[u8]) -> Result<ImmutableGlobalReg
                 generics,
                 level,
                 fields,
+                field_levels,
             },
         );
     }
@@ -1827,6 +1850,49 @@ mod tests {
         assert_eq!(round.enum_levels[&Symbol::from("Color")].visibility, Public);
         assert_eq!(round.enum_levels[&Symbol::from("Mood")].visibility, Private);
         assert_eq!(round.enum_levels, reg.enum_levels);
+    }
+
+    /// The levels to read and to change each field come back, so a program that links the
+    /// interface can use only the fields that a `pub` level reaches.
+    #[test]
+    fn registry_interface_round_trips_field_levels() {
+        use crate::gid::Visibility::{Package, Private, Public};
+        let m = parse_and_resolve(
+            "crate::m",
+            "pub struct Stream {\n  pub len : i32,\n  pub get pkg set cursor : i32,\n  \
+             pkg get buf : i32,\n  secret : i32,\n}\n",
+        );
+        let reg =
+            crate::pipeline::build_frozen_registry(std::slice::from_ref(&m)).expect("acyclic");
+        let round = deserialize_registry_interface(&serialize_registry_interface(&reg)).unwrap();
+        let mi: &dyn crate::registry::ModuleInterface = &round;
+        let gid = mi.resolve_unique_nominal(&Symbol::from("Stream")).unwrap();
+        let level = |field: &str| {
+            let level = round.structs[&gid].field_level(field).unwrap();
+            (level.read, level.write)
+        };
+        assert_eq!(level("len"), (Public, Public));
+        assert_eq!(level("cursor"), (Public, Package));
+        assert_eq!(level("buf"), (Package, Private));
+        assert_eq!(level("secret"), (Private, Private));
+        assert_eq!(round.structs[&gid], reg.structs[&gid]);
+    }
+
+    /// A field whose level to change is above its level to read it cannot come from source, so
+    /// an interface file that says so is broken.
+    #[test]
+    fn a_field_that_can_be_changed_but_not_read_is_a_broken_interface() {
+        let m = parse_and_resolve("crate::m", "pub struct Cell {\n  value : i32,\n}\n");
+        let mut reg =
+            crate::pipeline::build_frozen_registry(std::slice::from_ref(&m)).expect("acyclic");
+        for fields in reg.structs.values_mut() {
+            fields.field_levels[0].write = crate::gid::Visibility::Public;
+        }
+        let err = deserialize_registry_interface(&serialize_registry_interface(&reg)).unwrap_err();
+        assert!(
+            err.contains("the field `value` has a level to change it above"),
+            "{err}"
+        );
     }
 
     /// A real function's flat-HIR body round-trips: lower `fn add(..)` to flat HIR, stash it as a

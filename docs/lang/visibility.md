@@ -97,8 +97,9 @@ pub {
    `pkg` type cannot be in the signature of a `pub` function (E5006). A method of a type is no
    more visible than the type, so a `pub fn` of a private struct can name the private types of
    its file. The signatures are those of functions, methods, traits and constants, and the
-   payloads of an enum. A field has no level yet, so the rule does not check fields. An opaque
-   return type, such as `-> impl Trait`, is the exception.
+   payloads of an enum. The type of a field counts at the level to read the field, and a field is
+   no more visible than its struct. An opaque return type, such as `-> impl Trait`, is the
+   exception.
 1. Visibility is separate from placement. A `pkg` kernel can start from the host, as a `pub`
    kernel can.
 
@@ -158,10 +159,12 @@ level of the item that a change touches sets what the change needs.
   levels are a partial order, not a line. `b` must still only grow along it.
 
 `src/api_diff.rs` compares the `.vxlib` files of two versions and reports patch, minor or major
-(#2251). The interface file keeps the level of each function, method, struct and enum. A program
-that links the library through it can call or name only the `pub` ones (E5005). So the comparison
-counts only those, and a function or a type that loses `pub` needs a major release. The interface
-file does not hold traits or constants yet.
+(#2251). The interface file keeps the level of each function, method, struct and enum, and the
+levels to read and to change each field. A program that links the library through it can call or
+name only the `pub` ones (E5005), and use a field only as its `pub` levels allow (E5007). So the
+comparison counts only those. A function or a type that loses `pub` needs a major release, and so
+does a field that other packages can no longer read or change. The interface file does not hold
+traits or constants yet.
 
 ## 7. Levels for other items
 
@@ -182,7 +185,8 @@ An assignment, a `&mut`, and a call of a method that takes `&mut self` each chan
 struct literal sets each field, so only code that can change each field can build a value with
 one. A move out of a field reads it. The error is E5007. The type of a field names only types that
 are at least as visible as the field (rule 6). A program that links a library through its `.vxlib`
-file does not see the levels of fields yet.
+file is another package. So it can read a field of the library only when the level to read is
+`pub`, and change it only when the level to change is `pub`.
 
 The other items:
 
