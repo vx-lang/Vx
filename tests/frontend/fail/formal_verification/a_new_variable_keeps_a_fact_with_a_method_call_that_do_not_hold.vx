@@ -1,0 +1,20 @@
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not vxc -j 2 %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: Error[E8001] {{.*}} Function '_a_push_after_a_let' cannot prove postcondition
+//
+// A fact that calls a method names its receiver. So a change of the receiver ends the fact, and
+// the prover refuses the `ensures` below.
+
+import std::vec;
+
+fn _a_push_after_a_let(v : &mut Vec<i64>) -> i32
+requires v.len() == 8i32
+ensures return == 8i32 {
+  let x = 1i32;
+  v.push(1i64);
+  return v.len() + x - 1i32;
+}
+
+fn main() -> i32 {
+  return 0;
+}

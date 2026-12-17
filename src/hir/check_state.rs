@@ -1296,20 +1296,21 @@ mod tests {
         }
     }
 
-    /// The facts of a variable end when it changes. A fact with a method call may read any
-    /// variable, so it names each one.
+    /// The facts of a variable end when it changes. A fact with a method call names the variables
+    /// in its receiver and its arguments, as a function call names those in its arguments.
     #[test]
-    fn a_fact_with_a_method_call_names_every_variable() {
+    fn a_fact_with_a_method_call_names_its_receiver_and_arguments() {
         let call = MethodCallExpr::new(
             Box::new(name("v")),
-            "len".into(),
+            "get".into(),
             None,
-            vec![],
+            vec![name("i")],
             Span::default(),
         );
         let fact = less_than(name("a"), Expr::MethodCall(call));
-        for variable in ["a", "v", "b"] {
-            assert!(fact.mentions(variable), "`a < v.len()` and `{variable}`");
+        for variable in ["a", "v", "i"] {
+            assert!(fact.mentions(variable), "`a < v.get(i)` and `{variable}`");
         }
+        assert!(!fact.mentions("b"), "`a < v.get(i)` and `b`");
     }
 }
