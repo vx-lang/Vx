@@ -100,25 +100,31 @@ private def tailCallees (fn : Name) : TransM (Array Name) := do
   modify fun s => { s with tailCallees := s.tailCallees.insert fn out }
   return out
 
-/-- The functions that `fn` reaches through tail calls, with `fn` itself. -/
-private def reachedByTailCalls (fn : Name) : TransM (Array Name) := do
-  let mut seen := #[fn]
-  let mut todo := #[fn]
+/-- The functions that `start` reaches through the edges `next`, with `start` itself. -/
+private def reachable (start : Name) (next : Name → TransM (Array Name)) :
+    TransM (Std.HashSet Name) := do
+  let mut seen : Std.HashSet Name := ({} : Std.HashSet Name).insert start
+  let mut todo := #[start]
   repeat
     let some g := todo.back? | break
     todo := todo.pop
-    for n in ← tailCallees g do
+    for n in ← next g do
       unless seen.contains n do
-        seen := seen.push n
+        seen := seen.insert n
         todo := todo.push n
   return seen
 
 /-- The tail-call group of `fn`: the functions that `fn` reaches through tail calls and that reach
 `fn` back. They are sorted by their Vx names, so that the output is the same each time. -/
 def tailCallGroup (fn : Name) : TransM (Array Name) := do
-  let mut group := #[]
-  for g in ← reachedByTailCalls fn do
-    if g == fn || (← reachedByTailCalls g).contains fn then group := group.push g
-  return group.qsort (fun a b => a.mangle < b.mangle)
+  let reached ← reachable fn tailCallees
+  -- A function that reaches `fn` back is in `reached`, and so is each function on its way to `fn`.
+  -- So the search back from `fn` needs only the tail calls of the functions in `reached`.
+  let mut callers : Std.HashMap Name (Array Name) := {}
+  for g in reached do
+    for n in ← tailCallees g do
+      callers := callers.insert n ((callers.getD n #[]).push g)
+  let group ← reachable fn fun g => pure (callers.getD g #[])
+  return group.toArray.qsort (fun a b => a.mangle < b.mangle)
 
 end Vxlc.Translate
