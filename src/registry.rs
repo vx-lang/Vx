@@ -104,8 +104,18 @@ pub fn file_name_only(path: &crate::symbol::Symbol) -> crate::symbol::Symbol {
 pub struct StructFields {
     /// Generic parameter names in declaration order (`[T]` for `Vec<T>`) — the substitution keys.
     pub generics: Vec<crate::symbol::Symbol>,
+    /// Which files can name the struct.
+    pub level: TypeLevel,
     /// Each field's name and *declared* (possibly generic) AST type, in declaration order.
     pub fields: Vec<(crate::symbol::Symbol, crate::syntax::Type)>,
+}
+
+/// The level of a struct or an enum, and the name of its file with no folder. A program that
+/// links the type through a `.vxlib` is another compile, so it can name only a `pub` type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeLevel {
+    pub visibility: crate::gid::Visibility,
+    pub file: Option<crate::symbol::Symbol>,
 }
 
 /// A data-carrying enum's declaration for the flat path: its generic parameter names and each
@@ -162,6 +172,8 @@ pub struct ImmutableGlobalRegistry {
     /// data-carrying (tagged-union) enum is omitted, so constructing/matching one declines to the AST
     /// path (#227). Populated by `build_frozen_registry` and when deserialized from a `.vxlib`.
     pub enum_variants: FxHashMap<crate::symbol::Symbol, Vec<crate::symbol::Symbol>>,
+    /// The level of each enum of `enum_variants`, by name.
+    pub enum_levels: FxHashMap<crate::symbol::Symbol, TypeLevel>,
     /// Base struct declarations keyed by name, carrying each field's *declared* (possibly generic)
     /// AST type — the field `Type`s the frozen `layouts` erase (a pointer field becomes `Opaque`).
     /// The flat path substitutes a monomorphized instance's type arguments into these to recover a
@@ -541,6 +553,7 @@ impl ImmutableGlobalRegistry {
             methods: FxHashMap::default(),
             bodies: FxHashMap::default(),
             enum_variants: FxHashMap::default(),
+            enum_levels: FxHashMap::default(),
             structs: FxHashMap::default(),
             structs_with_invariants: Default::default(),
             enum_data: FxHashMap::default(),
@@ -692,6 +705,20 @@ impl ImmutableGlobalRegistry {
             &mut self.merge_state.poisoned_enums,
             other.enum_variants,
         );
+        // An enum that two interfaces declare with the same variants keeps the lower level.
+        for (name, level) in other.enum_levels {
+            if !self.merge_state.imported_enums.contains(&name) {
+                continue;
+            }
+            match self.enum_levels.get(&name) {
+                Some(kept) if kept.visibility <= level.visibility => {}
+                _ => {
+                    self.enum_levels.insert(name, level);
+                }
+            }
+        }
+        let poisoned = &self.merge_state.poisoned_enums;
+        self.enum_levels.retain(|name, _| !poisoned.contains(name));
         // Imported structs' declared field types, GID-keyed (#291), so member access on an
         // imported struct resolves from the registry with no AST (#219).
         for (gid, fields) in other.structs {
@@ -1107,6 +1134,10 @@ mod tests {
     fn point_fields(field_names: &[&str]) -> StructFields {
         StructFields {
             generics: Vec::new(),
+            level: crate::registry::TypeLevel {
+                visibility: crate::gid::Visibility::Public,
+                file: None,
+            },
             fields: field_names
                 .iter()
                 .map(|f| {
@@ -1155,6 +1186,10 @@ mod tests {
                 TypeId::new(1, w1, 0, 0),
                 StructFields {
                     generics: generics.iter().map(|g| Symbol::from(*g)).collect(),
+                    level: crate::registry::TypeLevel {
+                        visibility: crate::gid::Visibility::Public,
+                        file: None,
+                    },
                     fields: fields.into_iter().map(|f| (Symbol::from("f"), f)).collect(),
                 },
             );
@@ -1276,5 +1311,34 @@ mod tests {
             .fn_sigs
             .contains_key(&crate::symbol::Symbol::from("helper")));
         assert_eq!(reg.structs.len(), 1);
+    }
+
+    /// An enum that two interfaces declare with the same variants keeps the lower of its two
+    /// levels. An enum that they declare with different variants keeps no level.
+    #[test]
+    fn merge_keeps_the_lower_level_of_an_enum() {
+        use crate::gid::Visibility::{Private, Public};
+        use crate::symbol::Symbol;
+        let color = Symbol::from("Color");
+        let with_enum = |variant: &str, visibility| {
+            let mut reg = ImmutableGlobalRegistry::build_and_validate(vec![]).unwrap();
+            reg.enum_variants
+                .insert(color.clone(), vec![Symbol::from(variant)]);
+            let file = None;
+            reg.enum_levels
+                .insert(color.clone(), TypeLevel { visibility, file });
+            reg
+        };
+        for (first, second) in [(Public, Private), (Private, Public)] {
+            let mut reg = ImmutableGlobalRegistry::build_and_validate(vec![]).unwrap();
+            reg.merge_from(with_enum("Red", first));
+            reg.merge_from(with_enum("Red", second));
+            assert_eq!(reg.enum_levels[&color].visibility, Private);
+        }
+        let mut reg = ImmutableGlobalRegistry::build_and_validate(vec![]).unwrap();
+        reg.merge_from(with_enum("Red", Public));
+        reg.merge_from(with_enum("Green", Public));
+        assert!(!reg.enum_variants.contains_key(&color));
+        assert!(!reg.enum_levels.contains_key(&color));
     }
 }

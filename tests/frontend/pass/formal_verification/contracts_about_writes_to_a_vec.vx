@@ -1,0 +1,74 @@
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc %s --action emit-mlir -j 2 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// A write `v[i] = x` to a `Vec` is a write of one element, as for a tensor. After it, `v[i]` is
+// `x`, and the prover still knows the other elements and `v.len()`. The prover proves each
+// `ensures` below. `contracts_about_writes_to_a_vec_that_do_not_hold.vx` has the proofs that it
+// must refuse.
+
+import core::iter;
+import std::vec;
+
+fn _a_write_then_a_read(v : &mut Vec<i64>, i : i32) -> i64
+requires 0i32 <= i && i < v.len()
+ensures return == 5i64 {
+  v[i] = 5i64;
+  return v[i];
+}
+
+fn _set_then_get(v : &mut Vec<i64>, i : i32) -> i64
+requires 0i32 <= i && i < v.len()
+ensures return == 5i64 {
+  v.set(i, 5i64);
+  return v.get(i);
+}
+
+fn _the_other_elements_stay(v : &mut Vec<i64>) -> i64
+requires v.len() > 1i32 && v[0] == 1i64
+ensures return == 1i64 {
+  v[1] = 5i64;
+  return v[0];
+}
+
+fn _the_length_stays(v : &mut Vec<i64>, i : i32) -> i32
+requires 0i32 <= i && i < v.len()
+ensures return == 1i32 {
+  let n = v.len();
+  v[i] = 5i64;
+  if v.len() == n {
+    return 1i32;
+  }
+  return 0i32;
+}
+
+fn _a_write_that_reads_the_element(v : &mut Vec<i64>, i : i32) -> i64
+requires 0i32 <= i && i < v.len() && v.len() == 4i32
+requires range(0, 4).all(| j : i64 | v[j as i32] < 1000i64)
+ensures return == 1i64 {
+  let a = v[i];
+  v[i] = v[i] + 1i64;
+  return v[i] - a;
+}
+
+fn _a_loop_that_fills_a_vec(v : &mut Vec<i64>, n : i32) -> i32
+requires 0i32 <= n && n <= v.len()
+ensures range(0, n as i64).all(| j : i64 | v[j as i32] == 0i64) {
+  for k in 0..n
+  invariant range(0, k as i64).all(| j : i64 | v[j as i32] == 0i64) {
+    v[k] = 0i64;
+  }
+  return 0i32;
+}
+
+fn _a_local_vec() -> i64
+ensures return == 7i64 {
+  let mut w = Vec<i64>::new();
+  w.push(1i64);
+  w.push(2i64);
+  w[0] = 7i64;
+  return w[0];
+}
+
+fn main() -> i32 {
+  return 0;
+}

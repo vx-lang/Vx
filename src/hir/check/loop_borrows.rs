@@ -338,7 +338,7 @@ impl<'a> TypeChecker<'a> {
         if self
             .type_at_key(to)
             .is_some_and(|t| !self.type_can_hold_reference(t))
-            && !self.pending_lets.contains(to)
+            && !self.borrow.pending_lets.contains(to)
         {
             return;
         }

@@ -1546,7 +1546,24 @@ impl<'c> LowerToMelior<'c> for CompoundAssignStmt {
             rhs,
             span,
             operand_ty,
+            in_place,
         } = self;
+        // `t op= x` on a whole tensor writes into the elements of `t`, as the checker chose.
+        if *in_place {
+            let assign = AssignStmt {
+                lhs: lhs.clone(),
+                rhs: Expr::BinaryOp(syntax::BinaryOpExpr {
+                    lhs: Box::new(lhs.clone()),
+                    op: op.clone(),
+                    rhs: Box::new(rhs.clone()),
+                    span: *span,
+                    operand_ty: operand_ty.clone(),
+                }),
+                span: *span,
+                in_place: true,
+            };
+            return assign.lower(gen, block);
+        }
         // `(*v.index_mut(i)).n op= x`, from `v[i].n op= x`: the call runs once, and the field
         // is read and written at the address that it gives.
         let mut block = block;

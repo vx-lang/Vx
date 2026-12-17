@@ -1,0 +1,570 @@
+// RUN: env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_pqc --package vx_pqc=packages/vx_pqc %s --run < packages/vx_pqc/tests/acvp/fn_dsa.txt 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning --implicit-check-not=FAIL
+// RUN: vxc --audit --package vx_pqc=packages/vx_pqc %s 2>&1 | FileCheck %s --check-prefix=AUDIT
+//
+// `vx_pqc::fn_dsa_check` checks the signed messages of the test vectors of round 3 of Falcon,
+// for FN-DSA-512 and FN-DSA-1024. The program reads the vectors from standard input.
+// packages/vx_pqc/tests/acvp/fn_dsa_vectors.py made fn_dsa.txt from the files of round 3, and
+// says which vectors it keeps. packages/vx_pqc/tests/acvp/run_all_fn_dsa.sh runs every vector.
+// `--no-trusted-code vx_pqc` stops the compile if the package has trusted code, such as an
+// `unsafe` block, an `mlir!` block or a C function. The audit lists no `assume` in the package
+// either: it lists each fact that the compiler trusts, and the last line counts those of core and
+// std.
+//
+// AUDIT-NOT: packages/vx_pqc/
+// AUDIT: core and std:
+//
+// `open` takes the format of the vectors. `verify` takes the format of the specification, so the
+// program also moves the nonce into each signature and checks it with `verify`. Then it changes
+// each signed message in ten ways, and each change must make the signature not valid.
+//
+// Last, the program checks the rules of the encodings and the bound on the norm, with polynomials
+// that it makes itself.
+//
+// CHECK: FN-DSA-512: 6 signed messages opened, 0 did not.
+// CHECK: FN-DSA-1024: 6 signed messages opened, 0 did not.
+// CHECK: verify accepted the format of the specification: 12 times, and refused it 0 times.
+// CHECK: a changed byte of the message: refused 12 times, and accepted 0 times.
+// CHECK: a changed byte of the nonce: refused 12 times, and accepted 0 times.
+// CHECK: a changed last byte of the signature: refused 12 times, and accepted 0 times.
+// CHECK: the header byte of the format of the specification: refused 12 times, and accepted 0 times.
+// CHECK: a signature one byte shorter: refused 12 times, and accepted 0 times.
+// CHECK: a signature with one more byte 0: refused 12 times, and accepted 0 times.
+// CHECK: a changed header byte of the public key: refused 12 times, and accepted 0 times.
+// CHECK: the public key of another vector: refused 10 times, and accepted 0 times.
+// CHECK: a signature length longer than the signed message: refused 12 times, and accepted 0 times.
+// CHECK: the header byte of the format of the vectors, to verify: refused 12 times, and accepted 0 times.
+// CHECK: PASS: n coefficients 0 decode to 0
+// CHECK: PASS: -2047 decodes
+// CHECK: PASS: a 0 with the minus sign is refused
+// CHECK: PASS: a size of 2048 is refused
+// CHECK: PASS: a last byte with bits 0 after the last coefficient decodes
+// CHECK: PASS: a 1 bit after the last coefficient is refused
+// CHECK: PASS: a byte after the last coefficient is refused
+// CHECK: PASS: a signature one byte short is refused
+// CHECK: PASS: a public key with the coefficient q - 1 decodes
+// CHECK: PASS: a public key with the coefficient q is refused
+// CHECK: PASS: FN-DSA-512 accepts a sum of squares equal to the bound
+// CHECK: PASS: FN-DSA-512 refuses a sum of squares one above the bound
+// CHECK: PASS: FN-DSA-1024 accepts a sum of squares equal to the bound
+// CHECK: PASS: FN-DSA-1024 refuses a sum of squares one above the bound
+// CHECK: PASS: FN-DSA-1024 counts q/2 as q/2, at the bound
+// CHECK: PASS: s1 and s2 both count in the sum, at the bound
+// CHECK: PASS: s1 and s2 both count in the sum, one above the bound
+// CHECK: every check passed
+
+import core::convert;
+import core::option;
+import core::result;
+import core::slice;
+import std::io;
+import std::root;
+import std::vec;
+import vx_pqc::fn_dsa_check;
+
+const SPACE : u8 = 32u8;
+const NEWLINE : u8 = 10u8;
+
+// The records of the vectors, one on each line.
+struct Records {
+  text : Vec<u8>,
+  at : i32,
+}
+
+fn hex_digit(c : u8) -> u8 {
+  if c >= 97u8 {
+    return c - 87u8;
+  }
+  if c >= 65u8 {
+    return c - 55u8;
+  }
+  return c - 48u8;
+}
+
+impl Records {
+  // Skips the spaces, and gives the start and the end of the next word of the line.
+  fn word(self : &mut Records) -> (i32, i32) {
+    let n = self.text.len();
+    while self.at < n && self.text[self.at] == SPACE {
+      self.at = self.at + 1;
+    }
+    let start = self.at;
+    while self.at < n && self.text[self.at] != SPACE && self.text[self.at] != NEWLINE {
+      self.at = self.at + 1;
+    }
+    return (start, self.at);
+  }
+
+  // The first letter of the next word, or 0 at the end of the line.
+  fn kind(self : &mut Records) -> u8 {
+    let (start, end) = self.word();
+    if end == start {
+      return 0u8;
+    }
+    return self.text[start];
+  }
+
+  fn number(self : &mut Records) -> i64 {
+    let (start, end) = self.word();
+    let mut value : i64 = 0;
+    for i in start..end {
+      value = value * 10 + i64::from(self.text[i] - 48u8);
+    }
+    return value;
+  }
+
+  // The bytes of the next word, in hex.
+  fn bytes(self : &mut Records) -> Vec<u8> {
+    let (start, end) = self.word();
+    let mut out = Vec<u8>::new();
+    let mut i = start;
+    while i + 1 < end {
+      out.push(hex_digit(self.text[i]) * 16u8 + hex_digit(self.text[i + 1]));
+      i = i + 2;
+    }
+    return out;
+  }
+
+  fn next_line(self : &mut Records) -> void {
+    let n = self.text.len();
+    while self.at < n && self.text[self.at] != NEWLINE {
+      self.at = self.at + 1;
+    }
+    if self.at < n {
+      self.at = self.at + 1;
+    }
+  }
+
+  fn at_end(self : &Records) -> bool {
+    return self.at >= self.text.len();
+  }
+}
+
+fn all(v : &Vec<u8>) -> Slice<u8> {
+  return v.slice(0, v.len());
+}
+
+// Bytes `from` to `to` of `v`.
+fn part(v : &Vec<u8>, from : i32, to : i32) -> Vec<u8> {
+  let mut out = Vec<u8>::with_capacity(to - from + 1);
+  for i in from..to {
+    out.push(v[i]);
+  }
+  return out;
+}
+
+fn same(a : &Vec<u8>, b : &Vec<u8>) -> bool {
+  if a.len() != b.len() {
+    return false;
+  }
+  for i in 0..a.len() {
+    if a[i] != b[i] {
+      return false;
+    }
+  }
+  return true;
+}
+
+// A copy of `v` with byte `at` changed to `value`.
+fn with_byte(v : &Vec<u8>, at : i32, value : u8) -> Vec<u8> {
+  let mut out = part(v, 0, v.len());
+  out[at] = value;
+  return out;
+}
+
+// A copy of the signed message `sm` with `delta` bytes more or fewer at the end of its
+// signature, and the length of the signature changed to match. A new byte is 0.
+fn resized(sm : &Vec<u8>, delta : i32) -> Vec<u8> {
+  let sig_bytes = i32::from(sm[0]) * 256 + i32::from(sm[1]) + delta;
+  let mut keep = sm.len();
+  if delta < 0 {
+    keep = keep + delta;
+  }
+  let mut out = part(sm, 0, keep);
+  for _ in 0..delta {
+    out.push(0u8);
+  }
+  out[0] = (sig_bytes / 256) as u8;
+  out[1] = (sig_bytes % 256) as u8;
+  return out;
+}
+
+fn params(set : i64) -> FnDsa {
+  if set == 1 {
+    return FnDsa::fn_dsa_512();
+  }
+  return FnDsa::fn_dsa_1024();
+}
+
+// How many times a check refused a change, and how many times it accepted it.
+struct Tally {
+  refused : Vec<i64>,
+  accepted : Vec<i64>,
+}
+
+const CHANGES : i32 = 10;
+
+impl Tally {
+  fn add(self : &mut Tally, change : i32, refused : bool) -> void {
+    if refused {
+      self.refused[change] = self.refused[change] + 1;
+    } else {
+      self.accepted[change] = self.accepted[change] + 1;
+    }
+  }
+}
+
+fn change_name(change : i32) -> void {
+  if change == 0 {
+    print!("a changed byte of the message");
+  } else if change == 1 {
+    print!("a changed byte of the nonce");
+  } else if change == 2 {
+    print!("a changed last byte of the signature");
+  } else if change == 3 {
+    print!("the header byte of the format of the specification");
+  } else if change == 4 {
+    print!("a signature one byte shorter");
+  } else if change == 5 {
+    print!("a signature with one more byte 0");
+  } else if change == 6 {
+    print!("a changed header byte of the public key");
+  } else if change == 7 {
+    print!("the public key of another vector");
+  } else if change == 8 {
+    print!("a signature length longer than the signed message");
+  } else {
+    print!("the header byte of the format of the vectors, to verify");
+  }
+}
+
+// Writes bits into bytes, the highest bit of each byte first.
+struct Bits {
+  bytes : Vec<u8>,
+  count : i32,
+}
+
+impl Bits {
+  fn new() -> Bits {
+    return Bits {
+      bytes : Vec<u8>::new(), count : 0
+    };
+  }
+
+  fn bit(self : &mut Bits, b : u32) -> void {
+    if self.count % 8 == 0 {
+      self.bytes.push(0u8);
+    }
+    if b == 1u32 {
+      let last = self.bytes.len() - 1;
+      self.bytes[last] = self.bytes[last] | (128u8 >> ((self.count % 8) as u8));
+    }
+    self.count = self.count + 1;
+  }
+
+  // The sign bit, the low 7 bits of the size, a 0 bit for each 128 in the size, and a 1 bit.
+  fn coefficient(self : &mut Bits, negative : bool, size : u32) -> void {
+    if negative {
+      self.bit(1u32);
+    } else {
+      self.bit(0u32);
+    }
+    for i in 0..7 {
+      self.bit((size >> ((6 - i) as u32)) & 1u32);
+    }
+    for _ in 0..(size / 128u32) as i32 {
+      self.bit(0u32);
+    }
+    self.bit(1u32);
+  }
+
+  // n - 1 coefficients 0.
+  fn zeros_after_first(self : &mut Bits, n : i32) -> void {
+    for _ in 1..n {
+      self.coefficient(false, 0u32);
+    }
+  }
+}
+
+fn report(name : *const i8, ok : bool) -> bool {
+  if ok {
+    print!("PASS: ");
+  } else {
+    print!("FAIL: ");
+  }
+  println!("{}", name);
+  return ok;
+}
+
+// The coefficients in `s2`, or no coefficient when it is None.
+fn coefficients(s2 : Option<Vec<i16>>) -> Vec<i16> {
+  match s2 {
+    Option<Vec<i16>>::Some(v) => {
+      return v;
+    }
+    Option<Vec<i16>>::None() => {
+      return Vec<i16>::new();
+    }
+  }
+}
+
+// Whether `s2` has 512 coefficients, `first` and then 0.
+fn starts_with(s2 : Option<Vec<i16>>, first : i32) -> bool {
+  let v = coefficients(s2);
+  if v.len() != 512 || i32::from(v[0]) != first {
+    return false;
+  }
+  for i in 1..v.len() {
+    if v[i] != 0i16 {
+      return false;
+    }
+  }
+  return true;
+}
+
+// The rules of the compressed encoding of s2, and of the encoding of a public key, for FN-DSA-512.
+fn check_encodings(p : &FnDsa) -> bool {
+  let n = 512;
+  let mut ok = true;
+
+  let mut zeros = Bits::new();
+  zeros.coefficient(false, 0u32);
+  zeros.zeros_after_first(n);
+  ok = report("n coefficients 0 decode to 0", starts_with(p.decompress_s2(&all(&zeros.bytes)), 0)) && ok;
+
+  let mut largest = Bits::new();
+  largest.coefficient(true, 2047u32);
+  largest.zeros_after_first(n);
+  ok = report("-2047 decodes", starts_with(p.decompress_s2(&all(&largest.bytes)), -2047)) && ok;
+
+  let mut minus_zero = Bits::new();
+  minus_zero.coefficient(true, 0u32);
+  minus_zero.zeros_after_first(n);
+  ok = report("a 0 with the minus sign is refused", p.decompress_s2(&all(&minus_zero.bytes)).is_none()) && ok;
+
+  let mut too_large = Bits::new();
+  too_large.coefficient(false, 2048u32);
+  too_large.zeros_after_first(n);
+  ok = report("a size of 2048 is refused", p.decompress_s2(&all(&too_large.bytes)).is_none()) && ok;
+
+  // 128 takes 10 bits, so 7 bits follow the last coefficient in the last byte.
+  let mut padded = Bits::new();
+  padded.coefficient(false, 128u32);
+  padded.zeros_after_first(n);
+  let padded_s2 = p.decompress_s2(&all(&padded.bytes));
+  ok = report("a last byte with bits 0 after the last coefficient decodes", starts_with(padded_s2, 128)) && ok;
+  let last = padded.bytes.len() - 1;
+  let one_bit = with_byte(&padded.bytes, last, padded.bytes[last] | 1u8);
+  ok = report("a 1 bit after the last coefficient is refused", p.decompress_s2(&all(&one_bit)).is_none()) && ok;
+
+  let mut longer = part(&zeros.bytes, 0, zeros.bytes.len());
+  longer.push(0u8);
+  ok = report("a byte after the last coefficient is refused", p.decompress_s2(&all(&longer)).is_none()) && ok;
+  let shorter = part(&zeros.bytes, 0, zeros.bytes.len() - 1);
+  ok = report("a signature one byte short is refused", p.decompress_s2(&all(&shorter)).is_none()) && ok;
+
+  // A public key is the byte log2(n) and 14 bits for each coefficient. 12288 is 0xC000 >> 2.
+  let mut pk = Vec<u8>::new();
+  pk.push(9u8);
+  for _ in 0..896 {
+    pk.push(0u8);
+  }
+  pk[1] = 192u8;
+  let h = p.decode_public_key(&all(&pk));
+  let mut decoded = false;
+  match h {
+    Option<Vec<u32>>::Some(v) => {
+      decoded = v.len() == n && v[0] == 12288u32 && v[1] == 0u32;
+    }
+    Option<Vec<u32>>::None() => {}
+  }
+  ok = report("a public key with the coefficient q - 1 decodes", decoded) && ok;
+  pk[2] = 4u8;
+  ok = report("a public key with the coefficient q is refused", p.decode_public_key(&all(&pk)).is_none()) && ok;
+  return ok;
+}
+
+// A polynomial of n coefficients, with `first` at its start and 0 after them.
+fn poly_u32(n : i32, first : &Vec<u32>) -> Vec<u32> {
+  let mut out = Vec<u32>::with_capacity(n);
+  for i in 0..n {
+    if i < first.len() {
+      out.push(first[i]);
+    } else {
+      out.push(0u32);
+    }
+  }
+  return out;
+}
+
+fn poly_i16(n : i32, first : &Vec<i16>) -> Vec<i16> {
+  let mut out = Vec<i16>::with_capacity(n);
+  for i in 0..n {
+    if i < first.len() {
+      out.push(first[i]);
+    } else {
+      out.push(0i16);
+    }
+  }
+  return out;
+}
+
+// With h = 0, s1 = c, so the sum is the squares of c and of s2.
+fn norm_check(p : &FnDsa, n : i32, c : &Vec<u32>, s2 : &Vec<i16>) -> bool {
+  let zero = Vec<u32>::new();
+  return p.check(&poly_u32(n, c), &poly_i16(n, s2), &poly_u32(n, &zero));
+}
+
+fn check_bounds() -> bool {
+  let mut ok = true;
+  let none = Vec<i16>::new();
+  let p512 = FnDsa::fn_dsa_512();
+  // 5833^2 + 104^2 + 4^2 + 2^2 + 1^2 = 34034726, the bound of FN-DSA-512. q - 104 is -104.
+  let mut c = Vec<u32>::new();
+  c.push(5833u32);
+  c.push(12185u32);
+  c.push(4u32);
+  c.push(2u32);
+  c.push(1u32);
+  ok = report("FN-DSA-512 accepts a sum of squares equal to the bound", norm_check(&p512, 512, &c, &none)) && ok;
+  c.push(1u32);
+  ok = report("FN-DSA-512 refuses a sum of squares one above the bound", !norm_check(&p512, 512, &c, &none)) && ok;
+
+  let p1024 = FnDsa::fn_dsa_1024();
+  // 6144^2 + 5702^2 + 60^2 + 10^2 + 1^2 + 1^2 = 70265242, the bound of FN-DSA-1024.
+  let mut d = Vec<u32>::new();
+  d.push(6144u32);
+  d.push(5702u32);
+  d.push(60u32);
+  d.push(10u32);
+  d.push(1u32);
+  d.push(1u32);
+  ok = report("FN-DSA-1024 accepts a sum of squares equal to the bound", norm_check(&p1024, 1024, &d, &none)) && ok;
+  d.push(1u32);
+  ok = report("FN-DSA-1024 refuses a sum of squares one above the bound", !norm_check(&p1024, 1024, &d, &none)) && ok;
+  // s1 is -c. -6144 is q - 6144 = 6145 modulo q, which is above q/2, so it counts as -6144. -6145
+  // is 6144 modulo q, which is q/2, so it counts as 6144, not as -6145.
+  d.pop();
+  d[0] = 6145u32;
+  ok = report("FN-DSA-1024 counts q/2 as q/2, at the bound", norm_check(&p1024, 1024, &d, &none)) && ok;
+
+  // The same sum as the first, with three of its squares in s2.
+  let mut c2 = Vec<u32>::new();
+  c2.push(5833u32);
+  c2.push(104u32);
+  let mut s2 = Vec<i16>::new();
+  s2.push(4i16);
+  s2.push(-2i16);
+  s2.push(1i16);
+  ok = report("s1 and s2 both count in the sum, at the bound", norm_check(&p512, 512, &c2, &s2)) && ok;
+  s2.push(-1i16);
+  ok = report("s1 and s2 both count in the sum, one above the bound", !norm_check(&p512, 512, &c2, &s2)) && ok;
+  return ok;
+}
+
+fn main(root : Root) -> i32 {
+  let mut input = root.stdin;
+  let mut text = Vec<u8>::new();
+  let _read = input.read_to_end(&mut text).unwrap();
+  let mut r = Records {
+    text : text, at : 0
+  };
+  let mut opened = Vec<i64>::new();
+  let mut not_opened = Vec<i64>::new();
+  for _ in 0..3 {
+    opened.push(0);
+    not_opened.push(0);
+  }
+  let mut verified : i64 = 0;
+  let mut not_verified : i64 = 0;
+  let mut tally = Tally {
+    refused : Vec<i64>::new(), accepted : Vec<i64>::new()
+  };
+  for _ in 0..CHANGES {
+    tally.refused.push(0);
+    tally.accepted.push(0);
+  }
+  // The public key of the last vector of each set.
+  let mut last_pk = Vec<Vec<u8>>::new();
+  for _ in 0..3 {
+    last_pk.push(Vec<u8>::new());
+  }
+  while !r.at_end() {
+    let kind = r.kind();
+    if kind == 86u8 {
+      let set = r.number();
+      let vector = r.number();
+      let pk = r.bytes();
+      let sm = r.bytes();
+      let p = params(set);
+      let logn = 8 + set as i32;
+      let sig_bytes = i32::from(sm[0]) * 256 + i32::from(sm[1]);
+      let message_end = sm.len() - sig_bytes;
+      let message = part(&sm, 2 + NONCE_BYTES, message_end);
+      let s = set as i32;
+      match p.open(&all(&sm), &all(&pk)) {
+        Option<Vec<u8>>::Some(m) => {
+          if same(&m, &message) {
+            opened[s] = opened[s] + 1;
+          } else {
+            println!("FAIL: vector {} opened to another message", vector);
+            not_opened[s] = not_opened[s] + 1;
+          }
+        }
+        Option<Vec<u8>>::None() => {
+          println!("FAIL: vector {} did not open", vector);
+          not_opened[s] = not_opened[s] + 1;
+        }
+      }
+
+      // The format of the specification: the header byte 0x30 + log2(n), the nonce, and s2.
+      let mut sig = Vec<u8>::new();
+      sig.push((48 + logn) as u8);
+      for i in 2..2 + NONCE_BYTES {
+        sig.push(sm[i]);
+      }
+      for i in message_end + 1..sm.len() {
+        sig.push(sm[i]);
+      }
+      if p.verify(&all(&message), &all(&sig), &all(&pk)) {
+        verified = verified + 1;
+      } else {
+        println!("FAIL: vector {} in the format of the specification", vector);
+        not_verified = not_verified + 1;
+      }
+
+      let at_message = 2 + NONCE_BYTES;
+      tally.add(0, p.open(&all(&with_byte(&sm, at_message, sm[at_message] ^ 1u8)), &all(&pk)).is_none());
+      tally.add(1, p.open(&all(&with_byte(&sm, 2, sm[2] ^ 1u8)), &all(&pk)).is_none());
+      let at_last = sm.len() - 1;
+      tally.add(2, p.open(&all(&with_byte(&sm, at_last, sm[at_last] ^ 1u8)), &all(&pk)).is_none());
+      tally.add(3, p.open(&all(&with_byte(&sm, message_end, (48 + logn) as u8)), &all(&pk)).is_none());
+      tally.add(4, p.open(&all(&resized(&sm, -1)), &all(&pk)).is_none());
+      tally.add(5, p.open(&all(&resized(&sm, 1)), &all(&pk)).is_none());
+      tally.add(6, p.open(&all(&sm), &all(&with_byte(&pk, 0, pk[0] ^ 1u8))).is_none());
+      if last_pk[s].len() > 0 {
+        tally.add(7, p.open(&all(&sm), &all(&last_pk[s])).is_none());
+      }
+      tally.add(8, p.open(&all(&with_byte(&sm, 0, 255u8)), &all(&pk)).is_none());
+      tally.add(9, !p.verify(&all(&message), &all(&with_byte(&sig, 0, (32 + logn) as u8)), &all(&pk)));
+      last_pk[s] = pk;
+    } else if kind != 35u8 && kind != 0u8 {
+      println!("FAIL: a record of an unknown kind, {}", kind);
+    }
+    r.next_line();
+  }
+  let mut failures = not_opened[1] + not_opened[2] + not_verified;
+  println!("FN-DSA-512: {} signed messages opened, {} did not.", opened[1], not_opened[1]);
+  println!("FN-DSA-1024: {} signed messages opened, {} did not.", opened[2], not_opened[2]);
+  println!("verify accepted the format of the specification: {} times, and refused it {} times.", verified, not_verified);
+  for change in 0..CHANGES {
+    change_name(change);
+    println!(": refused {} times, and accepted {} times.", tally.refused[change], tally.accepted[change]);
+    failures = failures + tally.accepted[change];
+  }
+  let encodings = check_encodings(&FnDsa::fn_dsa_512());
+  let bounds = check_bounds();
+  if failures == 0 && encodings && bounds {
+    println!("every check passed");
+  }
+  return 0;
+}

@@ -1,0 +1,76 @@
+//===- a_signature_names_a_less_visible_type.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A signature names only types and traits that are at least as visible as the signature. Else a
+// caller could hold a value of a type that it cannot name. The functions, trait, enum and
+// constant below name a private or `pkg` type in their signatures. A method of a private struct
+// is no more visible than the struct, so `Point::new` can be `pub`.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+
+struct Point {
+  x : i64,
+}
+
+pkg struct Line {
+  length : i64,
+}
+
+trait Secret {
+  fn secret(self : &Self) -> i64;
+}
+
+impl Point {
+  pub fn new(x : i64) -> Point {
+    return Point {
+      x : x
+    };
+  }
+}
+
+// CHECK: Error[E5006] at {{.*}}.vx:[[@LINE+1]]:8: `origin` is `pub`, so its signature cannot name `Point`, which is private. Write `pub struct Point`, or give `origin` a lower level
+pub fn origin() -> Point {
+  return Point::new(0);
+}
+
+// CHECK: Error[E5006] at {{.*}}.vx:[[@LINE+1]]:8: `line` is `pub`, so its signature cannot name `Line`, which is `pkg`. Write `pub struct Line`, or give `line` a lower level
+pub fn line() -> Line {
+  return Line {
+    length : 1
+  };
+}
+
+// CHECK: Error[E5006] at {{.*}}.vx:[[@LINE+1]]:8: `point_of` is `pkg`, so its signature cannot name `Point`, which is private. Write `pkg struct Point`, or give `point_of` a lower level
+pkg fn point_of(l : &Line) -> Point {
+  return Point::new(l.length);
+}
+
+pkg fn length_of(l : &Line) -> i64 {
+  return l.length;
+}
+
+// CHECK: Error[E5006] at {{.*}}.vx:[[@LINE+1]]:8: `secret_of` is `pub`, so its signature cannot name `Secret`, which is private. Write `pub trait Secret`, or give `secret_of` a lower level
+pub fn secret_of<T : Secret>(t : &T) -> i64 {
+  return t.secret();
+}
+
+// CHECK: Error[E5006] at {{.*}}.vx:[[@LINE+1]]:11: the trait `Shape` is `pub`, so the signatures of its methods cannot name `Point`, which is private
+pub trait Shape {
+  fn corner(self : &Self) -> Point;
+}
+
+// CHECK: Error[E5006] at {{.*}}.vx:[[@LINE+1]]:10: the enum `Wrapped` is `pub`, so its variants cannot name `Line`, which is `pkg`
+pub enum Wrapped {
+  Line(Line),
+  Empty,
+}
+
+fn main() -> i32 {
+  let l = line();
+  return (origin().x + point_of(&l).x + length_of(&l)) as i32;
+}
+// CHECK: 6 error(s) emitted

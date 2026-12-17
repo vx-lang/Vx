@@ -1507,7 +1507,12 @@ impl<'a> Parser<'a> {
                                         .collect(),
                                     type_id: None,
                                     made_by_the_compiler: false,
-                                    span: Span::default(),
+                                    span: Span {
+                                        line: token.line,
+                                        column: token.column,
+                                        length: token.length,
+                                        expansion: token.expansion,
+                                    },
                                 }))
                             } else {
                                 self.consume(

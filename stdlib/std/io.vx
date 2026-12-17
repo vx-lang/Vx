@@ -52,19 +52,19 @@ pub unsafe fn stdin_read(buffer : *mut u8, len : u64)
 
 /// The right to read standard input. A program gets it in its `Root`, and only `std` can make
 /// one.
-struct Stdin {
+pub struct Stdin {
   invariant true,
 }
 
 /// The right to write to standard output. A program gets it in its `Root`, and only `std` can
 /// make one.
-struct Stdout {
+pub struct Stdout {
   invariant true,
 }
 
 /// The right to write to standard error. A program gets it in its `Root`, and only `std` can
 /// make one.
-struct Stderr {
+pub struct Stderr {
   invariant true,
 }
 
@@ -85,7 +85,7 @@ pkg unsafe fn stderr_of_the_program() -> Stderr {
 }
 
 /// Why a read of standard input or a write to standard output or error did not work.
-enum StdioError {
+pub enum StdioError {
   // The `tasks` block of this task was cancelled while the read waited.
   Cancelled,
   // The input ended before `read_exact` filled the buffer.

@@ -797,6 +797,9 @@ impl<'a> TypeChecker<'a> {
                 span: literal_span,
             }) => {
                 let literal_span = *literal_span;
+                let tuple = name
+                    .strip_prefix("Tuple")
+                    .is_some_and(|n| n.parse::<usize>().is_ok());
                 assert!(
                     !name.contains('<'),
                     "the struct literal `{name}` has its type arguments in its name"
@@ -819,6 +822,8 @@ impl<'a> TypeChecker<'a> {
                 };
                 if !*made_by_the_compiler {
                     self.check_struct_literal_module(base_name.as_ref(), &literal_span);
+                    let written: Vec<_> = fields.iter().map(|(f, _)| f.clone()).collect();
+                    self.check_struct_literal_levels(base_name.as_ref(), &written, &literal_span);
                 }
 
                 // Attach the struct's resolved GID so downstream consumers (the flat-HIR lowerer)
@@ -928,6 +933,22 @@ impl<'a> TypeChecker<'a> {
                         }
                     }
 
+                    // The parts of one literal are alive together, as the arguments of a call
+                    // are. So two of them must not borrow one place when one borrow is `&mut`.
+                    let check_overlap = !self.speculating;
+                    let errors_before_fields = self.errors.inner.len();
+                    let mut snapshots = HashMap::new();
+                    if check_overlap {
+                        for (_, f_expr) in fields.iter() {
+                            if let Some((base, _)) = Self::arg_reborrow_base(f_expr) {
+                                let records = self.borrow.snapshot_base(&self.base_key(&base));
+                                snapshots.entry(base).or_insert(records);
+                            }
+                        }
+                    }
+                    let mut borrows = Vec::new();
+                    let mut held = Vec::new();
+
                     // The fields run in the order the source writes them, so they are checked in
                     // that order. That order must also be the declaration order (E3062).
                     let mut previous: Option<usize> = None;
@@ -982,6 +1003,31 @@ impl<'a> TypeChecker<'a> {
                             .closure_literal_as_value(f_expr, expected_type)
                             .unwrap_or(f_type);
                         self.check_view_stored(&format!("the field `{f_name}`"), f_expr, &f_type);
+                        let part = if tuple {
+                            "a tuple".to_string()
+                        } else {
+                            format!("the field `{f_name}`")
+                        };
+                        self.check_broadcast_goes_to(f_expr, &f_type, &part);
+                        if check_overlap {
+                            let part_ty = match expected_type {
+                                Type::Borrow { .. } => expected_type,
+                                _ => &f_type,
+                            };
+                            match part_ty {
+                                Type::Borrow { is_mut, .. } => {
+                                    if let Some((base, path)) = Self::arg_reborrow_base(f_expr) {
+                                        borrows.push((base, path, *is_mut));
+                                    }
+                                }
+                                ty if self.result_can_hold_reference(ty) => {
+                                    if let Expr::Identifier(id) = f_expr {
+                                        held.push(id.name.to_string());
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
                         if self.current_assignment_target.collects_borrows() {
                             let stored_ty = if f_type == Type::Unknown {
                                 expected_type
@@ -999,6 +1045,21 @@ impl<'a> TypeChecker<'a> {
                                 f_name, expected_type, f_type
                             ));
                         }
+                    }
+                    if check_overlap {
+                        Self::add_held_borrows(&mut borrows, &held, &snapshots);
+                        let what = if base_name.as_ref().starts_with("Tuple") {
+                            "tuple"
+                        } else {
+                            "struct literal"
+                        };
+                        self.check_overlapping_borrows(
+                            &borrows,
+                            &snapshots,
+                            errors_before_fields,
+                            &literal_span,
+                            what,
+                        );
                     }
                     for (expected_name, _) in &struct_fields {
                         if !fields.iter().any(|(n, _)| n == expected_name) && !self.speculating {

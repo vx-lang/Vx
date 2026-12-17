@@ -97,6 +97,14 @@ enum Frame {
         used_at: BTreeMap<crate::symbol::Symbol, Span>,
         /// The error type and the place of each `?` that passes an error up to the task.
         passed_up: Vec<(Type, Span)>,
+        /// What takes the value of the task, as `h` in `let h = spawn { .. }`.
+        value_target: crate::hir::env::AssignmentTarget,
+        /// The borrows that a `return` gives to `value_target`. `h` is not declared until the
+        /// body ends, so they are added back then.
+        returned_borrows: Vec<(
+            crate::hir::borrow_cx::BorrowKey,
+            crate::hir::env::BorrowRecord,
+        )>,
     },
 }
 
@@ -246,6 +254,43 @@ impl TaskCx {
             .filter(|h| h.task == task)
             .map(|h| h.name.to_string())
             .collect()
+    }
+
+    /// What takes the value of the task that the code is in, if no closure starts between them.
+    pub(crate) fn value_target(
+        &self,
+        closures: usize,
+    ) -> Option<crate::hir::env::AssignmentTarget> {
+        match self.innermost_spawn(closures)? {
+            Frame::Spawn { value_target, .. } => Some(value_target.clone()),
+            Frame::Tasks { .. } => None,
+        }
+    }
+
+    /// Keep `held`, the borrows that a `return` in the task gives to what takes its value.
+    pub(crate) fn keep_returned_borrows(
+        &mut self,
+        closures: usize,
+        held: Vec<(
+            crate::hir::borrow_cx::BorrowKey,
+            crate::hir::env::BorrowRecord,
+        )>,
+    ) {
+        let spawn = self
+            .frames
+            .iter_mut()
+            .rev()
+            .find(|f| matches!(f, Frame::Spawn { .. }));
+        if let Some(Frame::Spawn {
+            closures: c,
+            returned_borrows,
+            ..
+        }) = spawn
+        {
+            if *c == closures {
+                returned_borrows.extend(held);
+            }
+        }
     }
 
     /// The innermost task body, if no closure starts between it and the code being checked.
@@ -486,7 +531,18 @@ impl TypeChecker<'_> {
         let Expr::TaskBlock(tb) = expr else {
             unreachable!("only a task block reaches here")
         };
-        let stmts = std::mem::take(&mut tb.stmts);
+        let mut stmts = std::mem::take(&mut tb.stmts);
+        // A new value replaces the last expression, which must still run.
+        if ret.is_some() {
+            if let Some(last) = tb.ret.take() {
+                let span = last.span();
+                stmts.push(Statement::ExprStmt(ExprStmtStmt {
+                    expr: *last,
+                    has_semi: true,
+                    span,
+                }));
+            }
+        }
         let ret = ret.map(Box::new).or_else(|| tb.ret.take());
         *expr = Expr::UnsafeBlock(UnsafeBlockExpr {
             stmts,
@@ -893,6 +949,8 @@ impl TypeChecker<'_> {
             used: BTreeMap::new(),
             used_at: BTreeMap::new(),
             passed_up: Vec::new(),
+            value_target: self.current_assignment_target.clone(),
+            returned_borrows: Vec::new(),
         });
         // A `return` in the body leaves the task, and its value is the value of the task. The
         // first `return` gives the type that the others must have, as in a closure.
@@ -911,11 +969,13 @@ impl TypeChecker<'_> {
             mut used,
             used_at,
             passed_up,
+            returned_borrows,
             ..
         }) = self.tasks.frames.pop()
         else {
             unreachable!("pushed above")
         };
+        self.borrow.add_back(returned_borrows);
         self.tasks.sites.insert(
             id.clone(),
             TaskSite {
@@ -1086,7 +1146,25 @@ impl TypeChecker<'_> {
             }
             return;
         }
-        if let Some(returned) = returned.filter(|t| !self.is_assignable(ty, t)) {
+        // What a reference borrows is not part of its type here. The borrows that the task's
+        // handle holds check it.
+        let any_region = |t: &Type| match t {
+            Type::Borrow {
+                inner,
+                mem_space,
+                is_mut,
+                ..
+            } => Type::Borrow {
+                inner: inner.clone(),
+                mem_space: mem_space.clone(),
+                is_mut: *is_mut,
+                region_id: 0,
+            },
+            t => t.clone(),
+        };
+        if let Some(returned) =
+            returned.filter(|t| !self.is_assignable(&any_region(ty), &any_region(t)))
+        {
             self.task_error(
                 DiagnosticCode::E3002,
                 format!(

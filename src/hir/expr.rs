@@ -397,7 +397,11 @@ impl<'a> TypeChecker<'a> {
         }
         let ty = match expr {
             Expr::Identifier(..) => self.check_identifier_expr(expr, consume),
-            Expr::EnumVariant(..) => self.check_enumvariant_expr(expr, consume),
+            Expr::EnumVariant(..) => {
+                let ty = self.check_enumvariant_expr(expr, consume);
+                self.prove_invariants_of_parts(expr);
+                ty
+            }
             Expr::Number(n) => self.check_number_literal(n),
             Expr::StringLiteral(StringLiteralExpr { .. }) => Type::Pointer(
                 Box::new(Type::Scalar(ElementType::I8)),
@@ -506,7 +510,12 @@ impl<'a> TypeChecker<'a> {
                 self.value_unused = value_unused;
                 self.check_task_block_expr(expr, consume)
             }
-            Expr::StructInit(..) => self.check_structinit_expr(expr, consume),
+            Expr::StructInit(..) => {
+                let ty = self.check_structinit_expr(expr, consume);
+                self.prove_invariant_of_a_struct_literal(expr, &ty);
+                self.prove_invariants_of_parts(expr);
+                ty
+            }
             Expr::Grad(..) => self.check_grad_expr(expr),
             Expr::Vjp(..) => self.check_vjp_expr(expr),
             Expr::Jvp(..) => self.check_jvp_expr(expr),

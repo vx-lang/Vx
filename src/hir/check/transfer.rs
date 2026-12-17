@@ -1803,7 +1803,25 @@ impl<'a> TypeChecker<'a> {
         // a reader whether or not the binding this chain lands in is ever read.
         let prev_consumed = self.traffic.consumed_by_transfer;
         self.traffic.consumed_by_transfer = true;
+        // `transfer(&x, ..)` copies `x` before it returns, so the borrow ends there. The `let`
+        // that takes the copy holds no borrow of `x`.
+        let copies_a_borrow = !t.is_async && matches!(&*t.expr, Expr::Borrow(_));
+        let before = copies_a_borrow.then(|| {
+            let target = self.current_assignment_target.clone();
+            if let AssignmentTarget::BorrowHolder(key) = &target {
+                self.current_assignment_target = AssignmentTarget::ValueOnly(key.name.clone());
+            }
+            (target, self.borrow.snapshot())
+        });
+        // `transfer_async(&x, ..)` copies `x` before it returns when `x` is in host memory. The
+        // type of `x` tells that, so the borrow ends after the check, with the token holding none.
+        let async_borrows =
+            (t.is_async && matches!(&*t.expr, Expr::Borrow(_))).then(|| self.borrow.snapshot());
         let inner_ty = self.check_expr_type_flag(&mut t.expr, false);
+        if let Some((target, borrows)) = before {
+            self.end_unheld_borrows_since(&borrows);
+            self.current_assignment_target = target;
+        }
         self.traffic.consumed_by_transfer = prev_consumed;
         self.allow_cross_topology = prev;
         if !index_ok {
@@ -1849,6 +1867,14 @@ impl<'a> TypeChecker<'a> {
             }
         };
         let source_device = self.source_device_of(&t.expr, &inner_ty);
+        // From GPU memory, or the host memory of another device, the copy can read `x` until the
+        // `wait`, so the token holds the borrow until then.
+        if let Some(borrows) = async_borrows {
+            if source_mem == MemorySpace::CPUDRAM && matches!(source_device, DeviceEnd::None) {
+                let token = self.current_assignment_target.holder().cloned();
+                self.end_borrows_since(&borrows, token.as_ref());
+            }
+        }
         let target_mem = t.space.clone();
         let target_device = t
             .device
@@ -2646,6 +2672,8 @@ impl<'a> TypeChecker<'a> {
                 Some(crate::diagnostic::SourceSpan::from_ast_span(&t.span)),
             );
         }
+        let target = Self::format_memory_place(&edge.target_mem, &edge.target_device);
+        self.note_transfer_in_a_loop(&t.expr, target, &t.span);
         if edge.path.len() > 2 {
             return self.stage_multi_hop(expr, edge, relaxed, consume);
         }

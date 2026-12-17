@@ -190,6 +190,12 @@ fn run_frontend_test(path: &Path, expect_pass: bool) -> Result<(), String> {
         }
         return Err(format!("Macro expansion failed on {:?}: {}", path, e));
     }
+    // As the driver does: each function and each type names its file, before the env takes its
+    // clones. The proofs and the facts of a type invariant depend on the file.
+    program.name_file_on_items();
+    for p in &mut program_arr {
+        p.name_file_on_items();
+    }
 
     let global_session = std::sync::Arc::new(vxc::session::GlobalSession::new(1));
     let mut all_programs = program_arr.clone();
@@ -355,6 +361,7 @@ fn run_middle_end_test(path: &Path) -> Result<(), String> {
     // tests passed vacuously until topology coherence was added back, and a later check went
     // missing the same way. Calling the method means it cannot drift a third time.
     checker.check_whole_program_declarations();
+    checker.check_names_reach_their_items(&all_programs);
     if checker
         .errors
         .iter()

@@ -7,12 +7,12 @@
 //===----------------------------------------------------------------------===//
 // Declares a function `double`, and a macro that writes an `impl` with a method `double`.
 
-trait Double {
+pub trait Double {
   fn double(self : Self) -> i64;
 }
 
-struct Amount {
-  value : i64,
+pub struct Amount {
+  pub value : i64,
 }
 
 macro_rules stamp_double {

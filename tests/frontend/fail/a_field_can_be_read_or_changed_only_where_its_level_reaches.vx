@@ -1,0 +1,188 @@
+//===- a_field_can_be_read_or_changed_only_where_its_level_reaches.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A field has a level to read it and a level to change it. A field with no level is private to
+// its file. `pub get len` lets each file read `len`, and only `stream.vx` change it. `inside.vx`
+// is in the package `shapes`, so it can read and change the `pkg` fields. `main.vx` is in the
+// program, so it can read only the `pub` fields, and change only the `pub` ones that have no
+// `get`. An assignment, a `&mut`, a method that takes `&mut self` and a struct literal each
+// change a field. A move out of a field only reads it. A field that a macro of `stream.vx` reads
+// has the privileges of `stream.vx`. A field that `main.vx` cannot read gets one error, also when
+// `main.vx` changes it.
+// A normal compile and a parallel compile (`-j`) give the same errors. `ok.vx` uses only what it
+// may, and runs. The type of a `pub` field cannot be a private type (E5006), as `leaks.vx` shows.
+//
+// RUN: split-file %s %t
+// RUN: not vxc --package shapes=%t/shapes %t/main.vx 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not vxc -j 4 --package shapes=%t/shapes %t/main.vx 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc --package shapes=%t/shapes %t/ok.vx 2>&1 | FileCheck %s --check-prefix=OUT
+// RUN: not vxc --package shapes=%t/shapes %t/leaks.vx 2>&1 | FileCheck %s --check-prefix=LEAK
+// RUN: not vxc -j 4 --package shapes=%t/shapes %t/leaks.vx 2>&1 | FileCheck %s --check-prefix=LEAK
+//
+// CHECK: Error[E5007] at {{.*}}main.vx:8:5: this assignment changes the field `cursor` of `Stream`. The field is `pub get pkg set` in `stream.vx`, so only the package `shapes` can change it
+// CHECK: Error[E5007] at {{.*}}main.vx:9:13: the field `buf` of `Stream` is `pkg` in `stream.vx`, so only the package `shapes` can use it. Write `pub get pkg set buf` there, so that other code can read it
+// CHECK: Error[E5007] at {{.*}}main.vx:10:18: this `&mut` can change the field `len` of `Stream`. The field is `pub get` in `stream.vx`, so only code in `stream.vx` can change it
+// CHECK: Error[E5007] at {{.*}}main.vx:11:5: this assignment changes the field `len` of `Stream`
+// CHECK: Error[E5007] at {{.*}}main.vx:12:11: this struct literal sets the field `len` of `Stream`. The field is `pub get` in `stream.vx`, so only code in `stream.vx` can change it
+// CHECK: Error[E5007] at {{.*}}main.vx:20:5: `bump` takes `&mut self`, so it can change the field `counter` of `Holder`. The field is `pub get` in `stream.vx`, so only code in `stream.vx` can change it
+// CHECK: Error[E5007] at {{.*}}main.vx:21:5: this assignment changes the field `counter` of `Holder`
+// CHECK: Error[E5007] at {{.*}}main.vx:23:5: the field `secret` of `Stream` is private in `stream.vx`, so only code in `stream.vx` can use it
+// CHECK: Error[E5007] at {{.*}}inside.vx:6:18: {{.*}}the field `secret` of `Stream` is private in `stream.vx`, so only code in `stream.vx` can use it. Write `pub get secret` there
+// CHECK: Error[E5007] at {{.*}}inside.vx:7:5: {{.*}}this assignment changes the field `len` of `Stream`
+// CHECK: 10 error(s) emitted
+//
+// OUT: {{^}}len 3, open 2, count 1, secret 9{{$}}
+// OUT-NEXT: {{^}}items 1{{$}}
+//
+// LEAK: Error[E5006] at {{.*}}leak.vx:5:12: the field `hidden` of `Leak` is `pub`, so its type cannot name `Hidden`, which is private. Write `pub struct Hidden`, or give the field `hidden` of `Leak` a lower level
+// LEAK-NOT: Error
+
+//--- shapes/stream.vx
+import std::vec;
+
+pub struct Stream {
+  pub get len : u64,
+  pub get pkg set cursor : u64,
+  pkg buf : u64,
+  secret : u64,
+  pub open : u64,
+}
+
+pub struct Counter {
+  pub n : u64,
+}
+
+pub struct Holder {
+  pub get counter : Counter,
+}
+
+pub struct Bag {
+  pub get items : Vec<u64>,
+}
+
+impl Stream {
+  pub fn new() -> Stream {
+    return Stream {
+      len : 3,
+      cursor : 0,
+      buf : 7,
+      secret : 9,
+      open : 1
+    };
+  }
+}
+
+impl Counter {
+  pub fn bump(self : &mut Counter) -> void {
+    self.n = self.n + 1;
+  }
+}
+
+impl Holder {
+  pub fn new() -> Holder {
+    return Holder {
+      counter : Counter {
+        n : 0
+      }
+    };
+  }
+
+  pub fn bump(self : &mut Holder) -> void {
+    self.counter.bump();
+  }
+}
+
+impl Bag {
+  pub fn new() -> Bag {
+    let mut items = Vec<u64>::new();
+    items.push(5u64);
+    return Bag {
+      items : items
+    };
+  }
+}
+
+// The body reads `secret`, so it has the privileges of this file.
+macro_rules secret_of {
+  ($s : expr) => {
+    $s.secret
+  };
+}
+
+//--- shapes/inside.vx
+import shapes::stream;
+
+pub fn inside(s : &mut Stream) -> u64 {
+  s.cursor = 5;
+  s.buf = s.buf + 1;
+  let secret = s.secret;
+  s.len = 1;
+  return secret;
+}
+
+//--- shapes/leak.vx
+struct Hidden {
+  x : u64,
+}
+
+pub struct Leak {
+  pub hidden : Hidden,
+}
+
+pub struct Kept {
+  hidden : Hidden,
+}
+
+//--- main.vx
+import shapes::stream;
+import shapes::inside;
+
+fn main() -> i32 {
+  let mut s = Stream::new();
+  let a = s.len;
+  s.open = 2;
+  s.cursor = 1;
+  let b = s.buf;
+  let r = &mut s.len;
+  s.len += 1;
+  let t = Stream {
+    len : 0,
+    cursor : 0,
+    buf : 0,
+    secret : 0,
+    open : 0
+  };
+  let mut h = Holder::new();
+  h.counter.bump();
+  h.counter.n = 3;
+  let n = h.counter.n;
+  s.secret = 4;
+  let x = secret_of!(s);
+  return (a + b + n + x + inside(&mut s)) as i32;
+}
+
+//--- leaks.vx
+import shapes::leak;
+
+fn main() -> i32 {
+  return 0;
+}
+
+//--- ok.vx
+import shapes::stream;
+
+fn main() -> i32 {
+  let mut s = Stream::new();
+  s.open = 2;
+  let mut h = Holder::new();
+  h.bump();
+  println!("len {}, open {}, count {}, secret {}", s.len, s.open, h.counter.n, secret_of!(s));
+  let bag = Bag::new();
+  let items = bag.items;
+  println!("items {}", items.len());
+  return 0;
+}

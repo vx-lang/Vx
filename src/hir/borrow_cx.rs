@@ -140,12 +140,20 @@ pub(crate) struct BorrowCx {
     /// The tensors each view-making `let` may be part of, keyed by the `let`'s position. The
     /// traffic count reads it after the `let`'s scope has closed.
     pub(crate) view_owners_by_let: HashMap<crate::syntax::Span, Vec<String>>,
+    /// Each variable that a `let` made a view, by its name and the depth of its scope,
+    /// with the tensor that the view is of. The variable may still hold the view after it gets
+    /// a new tensor on one path. Reset per function.
+    pub(crate) declared_views: HashMap<(String, usize), String>,
     /// The calls whose arguments the checker is checking now, innermost last.
     pub(crate) held_by_calls: Vec<HeldByCall>,
     /// For each call whose operands the checker is checking now, innermost last: the
     /// variables that the call uses after the current operand. Those are the later arguments,
     /// the receiver and the function that the call calls.
     pub(crate) used_later_by_calls: Vec<HashSet<String>>,
+    /// Each `let` whose value is being checked, with the depth its variable will be held at. A
+    /// borrow made in a block inside the value, `if c { &mut x } else { .. }`, outlives that block.
+    /// The value holds what it borrows while the rest of it is checked.
+    pub(crate) pending_lets: Vec<BorrowKey>,
 }
 
 /// What a call uses after its arguments run, so an argument must not assign it. Each place is
@@ -302,6 +310,8 @@ pub(crate) struct LoopExits {
     /// `placement_order` when the loop starts. A task that a pass starts runs during the later
     /// passes too.
     pub(crate) order: usize,
+    /// The `transfer`s in the loop that copy a variable from before the loop (W1041).
+    pub(crate) transfers: Vec<crate::hir::check::repeated_transfers::TransferInLoop>,
 }
 
 /// How many borrows the `break` and `continue` statements gave the innermost loop so far.
@@ -337,8 +347,10 @@ impl Default for BorrowCx {
             foreign_views: HashMap::new(),
             const_views: HashSet::new(),
             view_owners_by_let: HashMap::new(),
+            declared_views: HashMap::new(),
             held_by_calls: Vec::new(),
             used_later_by_calls: Vec::new(),
+            pending_lets: Vec::new(),
             borrowers_ever: HashMap::new(),
             drops: Default::default(),
             running_tasks: HashSet::new(),
@@ -702,6 +714,24 @@ impl BorrowCx {
             .any(|names| names.contains(name))
     }
 
+    /// A `let` starts: its value holds the borrows that it makes while the checker checks it.
+    pub(crate) fn start_let(&mut self, key: BorrowKey) {
+        self.pending_lets.push(key);
+    }
+
+    /// The checker checked the value of the innermost `let` that [`Self::start_let`] started.
+    pub(crate) fn end_let(&mut self) -> Option<BorrowKey> {
+        self.pending_lets.pop()
+    }
+
+    /// Whether the value of a `let` that the checker checks now holds `record`. The variable of
+    /// the `let` is not declared yet, but its value is in use until the `let` ends.
+    pub(crate) fn held_by_pending_let(&self, record: &BorrowRecord) -> bool {
+        record
+            .holder_key()
+            .is_some_and(|holder| self.pending_lets.contains(&holder))
+    }
+
     /// NLL dead-borrow cleanup for `base`. Private — folded into `live_borrows` so it is never skipped.
     fn sweep(&mut self, base: &BorrowKey) {
         let Some(borrows) = self.active_borrows.get(base) else {
@@ -712,6 +742,7 @@ impl BorrowCx {
             .map(|b| match (b.holder_key(), b.carried_from) {
                 // The value of a block holds its borrows until the block ends.
                 (Some(holder), _) if holder.name.as_ref() == BLOCK_VALUE => false,
+                _ if self.held_by_pending_let(b) => false,
                 (Some(holder), _) if self.used_later_in_a_call(holder.name.as_ref()) => false,
                 (Some(holder), Some(root)) => !self.carried_borrow_live(&holder, root),
                 (Some(holder), None) => !self.is_variable_used_after(&holder),
@@ -725,6 +756,17 @@ impl BorrowCx {
         if let Some(borrows) = self.active_borrows.get_mut(base) {
             borrows.retain(|_| !dead.next().unwrap_or(false));
         }
+    }
+
+    /// Each borrow that `holder` holds now.
+    pub(crate) fn borrows_held_by(&self, holder: &BorrowKey) -> Vec<(BorrowKey, BorrowRecord)> {
+        let mut held = Vec::new();
+        for (base, list) in &self.active_borrows {
+            for r in list.iter().filter(|r| r.matches_holder(holder)) {
+                held.push((base.clone(), r.clone()));
+            }
+        }
+        held
     }
 
     /// Each variable `holder` holds a borrow of, with the path inside it: what `rq` points

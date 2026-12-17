@@ -608,6 +608,7 @@ fn disjoint_branch_ref_view_promotes_uncovered_subpath(c : bool, c2 : bool) -> i
   let mut t = Tensor<i64, [2, 2, 2]>::new();
   let rq = &mut t[0];
   let s = &t[1];
+  // CHECK: Error[E4006] at {{.*}}.vx:[[@LINE+2]]:3: this view is declared `mut`, but it goes through `local_r`
   // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:3: Cannot borrow 't' as mutable
   let mut v = if c {
     let local_r = &t[1];
@@ -623,7 +624,7 @@ fn disjoint_branch_ref_view_promotes_uncovered_subpath(c : bool, c2 : bool) -> i
   return (*s)[0][0];
 }
 
-// CHECK: 36 error(s) emitted
+// CHECK: 37 error(s) emitted
 fn main() -> i32 {
   return 0;
 }
