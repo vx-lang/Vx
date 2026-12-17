@@ -17,6 +17,7 @@
 // WRAP: icmp ule i64 %{{[0-9]+}}, 4294967295
 // WRAP: call ptr @malloc(i32
 // WRAP: ret ptr null
+// WRAP-LABEL: }
 // WRAP: call ptr @invoke(ptr @__vx_wasm_malloc,
 // LLVM verifies the module when it builds the object file. The tensor size check must not
 // need compiler-rt's __multi3, which a plain wasm32 link does not have.
