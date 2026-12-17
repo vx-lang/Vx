@@ -1506,7 +1506,9 @@ impl<'a> TypeChecker<'a> {
             Expr::Dereference(d) => (&*d.expr, true),
             place => (place, false),
         };
-        let Some((root, path)) = field_path(field).filter(|(_, path)| !path.is_empty()) else {
+        let Some((root, path)) =
+            field_path_through_derefs(field).filter(|(_, path)| !path.is_empty())
+        else {
             return false;
         };
         if !self.fact_change_frames.is_empty()
@@ -1676,6 +1678,9 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn note_a_change_to(&mut self, place: &Expr) {
         if let Some((root, _)) = Self::arg_reborrow_base(place) {
             self.note_a_change_to_variable(root);
+        } else if let Some((root, true)) = Self::place_root_through(place) {
+            // `&mut *c` and `&mut (*c).n` change what `c` points at.
+            self.note_a_change_behind(root.to_string());
         }
     }
 
@@ -1883,6 +1888,23 @@ pub(crate) fn field_path(e: &Expr) -> Option<(crate::symbol::Symbol, Vec<crate::
             path.push(m.member.clone());
             Some((root, path))
         }
+        _ => None,
+    }
+}
+
+/// `field_path`, with `(*r).f` read as `r.f`. A fact names a field behind a reference without
+/// the `*`.
+fn field_path_through_derefs(
+    e: &Expr,
+) -> Option<(crate::symbol::Symbol, Vec<crate::symbol::Symbol>)> {
+    match e {
+        Expr::Dereference(d) => field_path_through_derefs(&d.expr),
+        Expr::MemberAccess(m) => {
+            let (root, mut path) = field_path_through_derefs(&m.base)?;
+            path.push(m.member.clone());
+            Some((root, path))
+        }
+        Expr::Identifier(id) => Some((id.name.clone(), Vec::new())),
         _ => None,
     }
 }
