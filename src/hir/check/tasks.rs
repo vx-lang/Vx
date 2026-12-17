@@ -59,6 +59,9 @@ pub(crate) struct TaskCx {
 struct TaskSite {
     spawn: Span,
     used_at: BTreeMap<crate::symbol::Symbol, Span>,
+    /// For a variable that the task borrows through another one, that other one: `t` gives `r`
+    /// after `let r = &mut t;`.
+    through: BTreeMap<String, crate::symbol::Symbol>,
 }
 
 #[derive(Clone)]
@@ -91,6 +94,11 @@ enum Frame {
         used_at: BTreeMap<crate::symbol::Symbol, Span>,
         /// The error type and the place of each `?` that passes an error up to the task.
         passed_up: Vec<(Type, Span)>,
+        /// What takes the value of the task, as `h` in `let h = spawn { .. }`.
+        value_target: crate::hir::env::AssignmentTarget,
+        /// The borrows that a `return` gives to `value_target`. `h` is not declared until the
+        /// body ends, so they are added back then.
+        returned_borrows: Vec<(crate::symbol::Symbol, crate::hir::env::BorrowRecord)>,
     },
 }
 
@@ -242,6 +250,40 @@ impl TaskCx {
             .collect()
     }
 
+    /// What takes the value of the task that the code is in, if no closure starts between them.
+    pub(crate) fn value_target(
+        &self,
+        closures: usize,
+    ) -> Option<crate::hir::env::AssignmentTarget> {
+        match self.innermost_spawn(closures)? {
+            Frame::Spawn { value_target, .. } => Some(value_target.clone()),
+            Frame::Tasks { .. } => None,
+        }
+    }
+
+    /// Keep `held`, the borrows that a `return` in the task gives to what takes its value.
+    pub(crate) fn keep_returned_borrows(
+        &mut self,
+        closures: usize,
+        held: Vec<(crate::symbol::Symbol, crate::hir::env::BorrowRecord)>,
+    ) {
+        let spawn = self
+            .frames
+            .iter_mut()
+            .rev()
+            .find(|f| matches!(f, Frame::Spawn { .. }));
+        if let Some(Frame::Spawn {
+            closures: c,
+            returned_borrows,
+            ..
+        }) = spawn
+        {
+            if *c == closures {
+                returned_borrows.extend(held);
+            }
+        }
+    }
+
     /// The innermost task body, if no closure starts between it and the code being checked.
     fn innermost_spawn(&self, closures: usize) -> Option<&Frame> {
         self.frames
@@ -276,10 +318,15 @@ impl TypeChecker<'_> {
             Some(site) => format!("The task from the `spawn` at line {}", site.spawn.line),
             None => "A task".to_string(),
         };
+        let through = site.and_then(|s| s.through.get(var));
         let used_at = site
-            .and_then(|s| s.used_at.get(var))
+            .and_then(|s| s.used_at.get(through.map_or(var, |t| t.as_ref())))
             .map(|at| format!(" at line {}", at.line))
             .unwrap_or_default();
+        let uses = match through {
+            Some(name) => format!("borrows it through '{name}'{used_at}"),
+            None => format!("uses it{used_at}"),
+        };
         let join = match self.tasks.handles.iter().find(|h| h.task == task) {
             Some(h) => format!(" Call `{}.join()` before this line.", h.name),
             None => String::new(),
@@ -293,7 +340,7 @@ impl TypeChecker<'_> {
             )
         } else {
             format!(
-                " {which} uses it{used_at}, and it is not joined yet. A task holds what it uses \
+                " {which} {uses}, and it is not joined yet. A task holds what it uses \
                  until its `join()`, or until the end of its `tasks` block.{join}"
             )
         }
@@ -475,7 +522,18 @@ impl TypeChecker<'_> {
         let Expr::TaskBlock(tb) = expr else {
             unreachable!("only a task block reaches here")
         };
-        let stmts = std::mem::take(&mut tb.stmts);
+        let mut stmts = std::mem::take(&mut tb.stmts);
+        // A new value replaces the last expression, which must still run.
+        if ret.is_some() {
+            if let Some(last) = tb.ret.take() {
+                let span = last.span();
+                stmts.push(Statement::ExprStmt(ExprStmtStmt {
+                    expr: *last,
+                    has_semi: true,
+                    span,
+                }));
+            }
+        }
         let ret = ret.map(Box::new).or_else(|| tb.ret.take());
         *expr = Expr::UnsafeBlock(UnsafeBlockExpr {
             stmts,
@@ -882,6 +940,8 @@ impl TypeChecker<'_> {
             used: BTreeMap::new(),
             used_at: BTreeMap::new(),
             passed_up: Vec::new(),
+            value_target: self.current_assignment_target.clone(),
+            returned_borrows: Vec::new(),
         });
         // A `return` in the body leaves the task, and its value is the value of the task. The
         // first `return` gives the type that the others must have, as in a closure.
@@ -900,16 +960,19 @@ impl TypeChecker<'_> {
             mut used,
             used_at,
             passed_up,
+            returned_borrows,
             ..
         }) = self.tasks.frames.pop()
         else {
             unreachable!("pushed above")
         };
+        self.borrow.add_back(returned_borrows);
         self.tasks.sites.insert(
             id.clone(),
             TaskSite {
                 spawn: span,
                 used_at,
+                through: BTreeMap::new(),
             },
         );
         self.check_task_exits(&ty, returned, &passed_up, place, &span);
@@ -925,6 +988,13 @@ impl TypeChecker<'_> {
             }
         }
 
+        // A reference that the task gives must name the variable, not a copy of it in the task.
+        // So when the value can hold a reference, the task reads each variable it borrows in place.
+        let borrowed = if self.type_can_hold_reference(&ty) {
+            borrowed_variables(expr)
+        } else {
+            HashSet::new()
+        };
         let mut uses = Vec::new();
         // What the task moves or copies. The code generator copies each one into the task at
         // its `spawn`, so the task never reads a slot that the code around it can change.
@@ -937,15 +1007,16 @@ impl TypeChecker<'_> {
                 continue;
             }
             let moved = self.is_moved(name);
+            // A task that uses a `&mut`, or a value that holds one, can write through it.
             let writes = changed_in_task.contains(name.as_ref())
-                || matches!(var_ty, Type::Borrow { is_mut: true, .. });
+                || self.can_hold_mut_reference(var_ty, &mut HashSet::new());
             // The `spawn` evaluates what the task takes (T4): a `Copy` value that the task only
             // reads is copied into it.
             let take = if moved {
                 Take::Moves
             } else if writes {
                 Take::Writes
-            } else if self.is_copy(var_ty) {
+            } else if self.is_copy(var_ty) && !borrowed.contains(name) {
                 Take::Copies
             } else {
                 Take::Reads
@@ -958,17 +1029,11 @@ impl TypeChecker<'_> {
                 takes.push(name.clone());
             }
             if take == Take::Moves {
+                self.task_holds_borrows_of(name, &id, tasks_scope_len, ended_by_join, &span);
                 continue;
             }
             if take == Take::Copies {
-                // A copied reference keeps what it points at borrowed until the task ends.
-                for (base, _) in self.borrow.borrowed_by(name) {
-                    let base_depth = self.lookup_with_depth(&base).map(|(_, _, d)| d);
-                    if base_depth.is_some_and(|d| d + 1 > tasks_scope_len) && !ended_by_join {
-                        self.report_ends_before_task(name, Some(&base), &span);
-                    }
-                }
-                self.borrow.copy_borrows(name, &id, tasks_scope_len);
+                self.task_holds_borrows_of(name, &id, tasks_scope_len, ended_by_join, &span);
                 // The code around the task must not write the variable until the task ends, so
                 // the copy is always the current value. The variable may end first.
                 self.borrow.record(
@@ -990,6 +1055,7 @@ impl TypeChecker<'_> {
                 self.report_ends_before_task(name, None, &span);
                 continue;
             }
+            self.task_holds_borrows_of(name, &id, tasks_scope_len, ended_by_join, &span);
             self.borrow.record(
                 name,
                 crate::hir::env::BorrowRecord {
@@ -1070,7 +1136,25 @@ impl TypeChecker<'_> {
             }
             return;
         }
-        if let Some(returned) = returned.filter(|t| !self.is_assignable(ty, t)) {
+        // What a reference borrows is not part of its type here. The borrows that the task's
+        // handle holds check it.
+        let any_region = |t: &Type| match t {
+            Type::Borrow {
+                inner,
+                mem_space,
+                is_mut,
+                ..
+            } => Type::Borrow {
+                inner: inner.clone(),
+                mem_space: mem_space.clone(),
+                is_mut: *is_mut,
+                region_id: 0,
+            },
+            t => t.clone(),
+        };
+        if let Some(returned) =
+            returned.filter(|t| !self.is_assignable(&any_region(ty), &any_region(t)))
+        {
             self.task_error(
                 DiagnosticCode::E3002,
                 format!(
@@ -1145,6 +1229,28 @@ impl TypeChecker<'_> {
         tb.stmts.splice(0..0, moves);
     }
 
+    /// The task holds each borrow that `name` holds until its join, whether it moves, copies,
+    /// writes or reads `name`: `t` after `let r = &mut t;`, or after `let rd = Reader { r : &t };`.
+    fn task_holds_borrows_of(
+        &mut self,
+        name: &str,
+        task: &str,
+        tasks_scope_len: usize,
+        ended_by_join: bool,
+        at: &Span,
+    ) {
+        for (base, _) in self.borrow.borrowed_by(name) {
+            let base_depth = self.lookup_with_depth(&base).map(|(_, _, d)| d);
+            if base_depth.is_some_and(|d| d + 1 > tasks_scope_len) && !ended_by_join {
+                self.report_ends_before_task(name, Some(&base), at);
+            }
+            if let Some(site) = self.tasks.sites.get_mut(task) {
+                site.through.entry(base).or_insert_with(|| name.into());
+            }
+        }
+        self.borrow.copy_borrows(name, task, tasks_scope_len);
+    }
+
     /// E4014: the task borrows `name`, or what the reference `name` points at, `base`. That
     /// variable ends before the `tasks` block does.
     fn report_ends_before_task(&mut self, name: &str, base: Option<&str>, at: &Span) {
@@ -1162,6 +1268,32 @@ impl TypeChecker<'_> {
             ),
             at,
         );
+    }
+
+    /// Whether a value of type `ty` can hold a `&mut`: the reference itself, or a struct, an
+    /// enum or a tuple with one in a field, at any depth.
+    pub(crate) fn can_hold_mut_reference(&self, ty: &Type, seen: &mut HashSet<String>) -> bool {
+        match ty {
+            Type::Borrow { is_mut, .. } => *is_mut,
+            Type::Struct(name, _) | Type::Enum(name, _) => {
+                seen.insert(name.to_string())
+                    && self
+                        .declared_part_types(name, &[])
+                        .iter()
+                        .any(|t| self.can_hold_mut_reference(t, seen))
+            }
+            Type::GenericInstance(base, args) => match &**base {
+                Type::Struct(name, _) | Type::Enum(name, _) => {
+                    seen.insert(ty.to_string())
+                        && self
+                            .declared_part_types(name, args)
+                            .iter()
+                            .any(|t| self.can_hold_mut_reference(t, seen))
+                }
+                _ => false,
+            },
+            _ => false,
+        }
     }
 
     /// S5: a task that moves or copies a value into itself, or writes a variable, needs its type
@@ -1727,6 +1859,26 @@ fn binds_in_expr(e: &Expr, name: &str) -> bool {
     }
 }
 
+/// The variables that the task `expr` borrows with `&` or `&mut`, as `x` in `&x` and `&x.a`. A
+/// borrow through a dereference, as `&*p`, borrows what `p` points to, not `p`.
+fn borrowed_variables(expr: &Expr) -> HashSet<crate::symbol::Symbol> {
+    let mut found = HashSet::new();
+    if let Expr::TaskBlock(tb) = expr {
+        let mut add = |e: &Expr| {
+            if let Expr::Borrow(b) = e {
+                if let Some((root, false)) = TypeChecker::place_root_through(&b.expr) {
+                    found.insert(root);
+                }
+            }
+        };
+        crate::syntax::visit_exprs(&tb.stmts, &mut add);
+        if let Some(tail) = &tb.ret {
+            crate::syntax::visit_expr(tail, &mut add);
+        }
+    }
+    found
+}
+
 fn pattern_binds(p: &crate::syntax::Pattern, name: &str) -> bool {
     use crate::syntax::Pattern;
     match p {
@@ -1876,5 +2028,28 @@ mod tests {
             }}"
         );
         assert_eq!(names_taken_at_spawn(&src), Vec::<String>::new());
+    }
+
+    // A task that gives `&n` gives a reference that must name `n`, not a copy of `n` in the task.
+    // The task still copies `m`, which it only reads.
+    #[test]
+    fn a_task_does_not_take_a_copy_variable_that_its_value_borrows() {
+        let src = format!(
+            "{TYPES}
+            fn main() -> i32 {{
+              let n : i64 = 1;
+              let m : i64 = 2;
+              tasks {{
+                let t = spawn {{
+                  show(m);
+                  &n
+                }};
+                let r = t.join();
+                show(*r);
+              }};
+              return 0;
+            }}"
+        );
+        assert_eq!(names_taken_at_spawn(&src), ["m"]);
     }
 }

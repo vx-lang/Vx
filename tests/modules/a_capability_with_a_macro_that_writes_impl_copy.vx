@@ -7,7 +7,7 @@
 //===----------------------------------------------------------------------===//
 // Declares a capability, `AdminCap`, and a macro that writes `impl Copy` for a type.
 
-struct AdminCap {
+pub struct AdminCap {
   invariant true,
 }
 

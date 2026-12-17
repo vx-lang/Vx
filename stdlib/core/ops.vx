@@ -16,26 +16,26 @@
 import core::marker;
 import core::time;
 
-struct Closure0<Ret> {
-  env : *mut i8, func : fn(*mut i8)->Ret,
+pub struct Closure0<Ret> {
+  pub get env : *mut i8, pub get func : fn(*mut i8)->Ret,
 
   invariant true,
 }
 
-struct Closure1<Arg, Ret> {
-  env : *mut i8, func : fn(*mut i8, Arg)->Ret,
+pub struct Closure1<Arg, Ret> {
+  pub get env : *mut i8, pub get func : fn(*mut i8, Arg)->Ret,
 
   invariant true,
 }
 
-struct Closure2<Arg1, Arg2, Ret> {
-  env : *mut i8, func : fn(*mut i8, Arg1, Arg2)->Ret,
+pub struct Closure2<Arg1, Arg2, Ret> {
+  pub get env : *mut i8, pub get func : fn(*mut i8, Arg1, Arg2)->Ret,
 
   invariant true,
 }
 
-struct Closure3<Arg1, Arg2, Arg3, Ret> {
-  env : *mut i8, func : fn(*mut i8, Arg1, Arg2, Arg3)->Ret,
+pub struct Closure3<Arg1, Arg2, Arg3, Ret> {
+  pub get env : *mut i8, pub get func : fn(*mut i8, Arg1, Arg2, Arg3)->Ret,
 
   invariant true,
 }
@@ -50,7 +50,7 @@ impl<Arg1, Arg2, Arg3, Ret> Copy for Closure3<Arg1, Arg2, Arg3, Ret> {}
 /// `Iterator::try_fold` reads from its closure's answers, and `Option` and `Result` implement
 /// it: `Some` and `Ok` carry on, `None` and `Err` stop. Only what those two need: no
 /// residual type and no `?`.
-trait Try {
+pub trait Try {
   /// What one that carries on holds.
   type Output;
 
@@ -72,7 +72,7 @@ trait Try {
 /// `drop` runs with cancellation off, so a wait in it cannot be cancelled. `wait_limit` says how
 /// long its waits can take. After it, each wait in the `drop` that can be cancelled gives up, as
 /// in a cancelled block. A type whose cleanup needs longer writes its own.
-trait Drop {
+pub trait Drop {
   fn drop(self : &mut Self) -> void;
   /// How long the waits in `drop` can take.
   fn wait_limit(self : &Self) -> Duration {
@@ -90,73 +90,73 @@ trait Drop {
 // the same type as the left one: there is no `Rhs` parameter yet.
 
 /// `a + b`.
-trait Add {
+pub trait Add {
   type Output;
   fn add(self : Self, rhs : Self) -> Self::Output;
 }
 
 /// `a - b`.
-trait Sub {
+pub trait Sub {
   type Output;
   fn sub(self : Self, rhs : Self) -> Self::Output;
 }
 
 /// `a * b`.
-trait Mul {
+pub trait Mul {
   type Output;
   fn mul(self : Self, rhs : Self) -> Self::Output;
 }
 
 /// `a / b`.
-trait Div {
+pub trait Div {
   type Output;
   fn div(self : Self, rhs : Self) -> Self::Output;
 }
 
 /// `a % b`.
-trait Rem {
+pub trait Rem {
   type Output;
   fn rem(self : Self, rhs : Self) -> Self::Output;
 }
 
 /// `-a`.
-trait Neg {
+pub trait Neg {
   type Output;
   fn neg(self : Self) -> Self::Output;
 }
 
 /// `!a`.
-trait Not {
+pub trait Not {
   type Output;
   fn not(self : Self) -> Self::Output;
 }
 
 /// `a & b`.
-trait BitAnd {
+pub trait BitAnd {
   type Output;
   fn bitand(self : Self, rhs : Self) -> Self::Output;
 }
 
 /// `a | b`.
-trait BitOr {
+pub trait BitOr {
   type Output;
   fn bitor(self : Self, rhs : Self) -> Self::Output;
 }
 
 /// `a ^ b`.
-trait BitXor {
+pub trait BitXor {
   type Output;
   fn bitxor(self : Self, rhs : Self) -> Self::Output;
 }
 
 /// `a << b`.
-trait Shl {
+pub trait Shl {
   type Output;
   fn shl(self : Self, rhs : Self) -> Self::Output;
 }
 
 /// `a >> b`.
-trait Shr {
+pub trait Shr {
   type Output;
   fn shr(self : Self, rhs : Self) -> Self::Output;
 }
@@ -303,13 +303,13 @@ stamp_shift!(u32);
 stamp_shift!(u64);
 
 /// `a[i]`, read: a reference to the element at `index`.
-trait Index {
+pub trait Index {
   type Output;
   fn index(self : &Self, index : i32) -> &Self::Output;
 }
 
 /// `a[i] = x`: a mutable reference to the element at `index`.
-trait IndexMut {
+pub trait IndexMut {
   type Output;
   fn index_mut(self : &mut Self, index : i32) -> &mut Self::Output;
 }

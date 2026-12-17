@@ -9,8 +9,9 @@
 // the parameter of `main`, `fn main(root : Root) -> i32`, and passes each one on to the code that
 // needs it. A library gets only the capabilities that its caller passes. So a library that gets
 // no `&Files` cannot open a file, a library that gets no `&Network` cannot open a connection, a
-// library that gets no `&Environment` cannot read an environment variable, and a library that gets
-// no `&Processes` cannot start another program.
+// library that gets no `&Environment` cannot read an environment variable, a library that gets
+// no `&Processes` cannot start another program, and a library that gets no `&Entropy` cannot read
+// random bytes.
 // `docs/discussions/capability_types.md` explains the design.
 //
 // The command line is data, not a right. So it is not in `Root`. A `main` that wants it takes a
@@ -18,6 +19,7 @@
 //===----------------------------------------------------------------------===//
 
 import core::ptr;
+import std::entropy;
 import std::env;
 import std::fs;
 import std::io;
@@ -28,19 +30,21 @@ import std::vec;
 
 /// The capabilities of a program. Only this file can make a `Root`, and the compiler makes one
 /// for a `main` that takes it.
-struct Root {
+pub struct Root {
   // The right to open network connections and to bind network addresses.
-  network : Network,
+  pub get network : Network,
   // The right to open files.
-  files : Files,
+  pub get files : Files,
   // The right to read the environment variables.
-  env : Environment,
+  pub get env : Environment,
   // The right to start other programs.
-  processes : Processes,
+  pub get processes : Processes,
   // The rights to read standard input, and to write to standard output and error.
-  stdin : Stdin,
-  stdout : Stdout,
-  stderr : Stderr,
+  pub get stdin : Stdin,
+  pub get stdout : Stdout,
+  pub get stderr : Stderr,
+  // The right to read random bytes from the operating system.
+  pub get entropy : Entropy,
   invariant true,
 }
 
@@ -54,7 +58,8 @@ pub unsafe fn root_of_the_program() -> Root {
     processes : unsafe { processes_of_the_program() },
     stdin : unsafe { stdin_of_the_program() },
     stdout : unsafe { stdout_of_the_program() },
-    stderr : unsafe { stderr_of_the_program() }
+    stderr : unsafe { stderr_of_the_program() },
+    entropy : unsafe { entropy_of_the_program() }
   };
 }
 

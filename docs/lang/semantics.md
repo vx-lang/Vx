@@ -93,7 +93,79 @@ A data race is two accesses to one place from two tasks at the same time. At lea
 - Safe code has no data races. The borrow checker and the `Send` and `Sync` rules refuse a program that can have one.
 - A data race in `unsafe` code is undefined behavior. The compiler may assume that it does not occur, so the program can give any result.
 
-Tasks that must write one place share an atomic, such as `AtomicI32` in `core::sync::atomic`. The rules are S5, S6 and U1 to U4 in [`cpu_tasks_send_sync_and_shared_atomics.md`](../discussions/cpu_tasks_send_sync_and_shared_atomics.md).
+A task borrows each variable that it uses from outside it, until its `join()` or the end of its `tasks` block. When that variable holds a borrow, the task holds that borrow too. A reference holds one, and so do a struct or a tuple that holds `&t` and a row of a tensor. So the code after the `spawn` cannot write `t` here:
+
+```vx
+fn add_one(t : &mut Tensor<f32, [4]>) -> void {
+  t[0] = t[0] + 1.0;
+}
+
+fn main() -> i32 {
+  let mut t = Tensor<f32, [4]>::fill(0.0);
+  let r = &mut t;
+  tasks {
+    spawn {
+      add_one(r);
+    };
+    t[0] = 2.0; // E4002: the task borrows `t` through `r`
+  };
+  return 0;
+}
+```
+
+For the same reason, the code after the `spawn` cannot move `t` (E4007), and `t` must not end before the task does (E4014).
+
+The value of a task is the value of its last expression, or the value of a `return` in it. That value can be a reference to a variable from outside the task. The task's handle, and then the value of its `join()`, hold the borrow of that variable, as a `let` does. A reference to a variable of the task is an error (E4005), because that variable is gone once the task ends.
+
+A task can write through a `&mut` that it uses. So a task that uses a `&mut` local writes that local, also when it only reads through it. A task that uses a struct, an enum or a tuple with a `&mut` in it writes that value too. Until the task's join, no other task and no code after the `spawn` can use that value:
+
+```vx
+struct Writer {
+  tensor : &mut Tensor<f32, [4]>,
+}
+
+fn add_one(t : &mut Tensor<f32, [4]>) -> void {
+  t[0] = t[0] + 1.0;
+}
+
+fn main() -> i32 {
+  let mut t = Tensor<f32, [4]>::fill(0.0);
+  let w = Writer {
+    tensor : &mut t
+  };
+  tasks {
+    spawn {
+      add_one(w.tensor);
+    };
+    spawn {
+      add_one(w.tensor); // E4004: the first task writes `w`
+    };
+  };
+  return 0;
+}
+```
+
+A closure can write what it captures when its body changes a captured local, or when a captured value holds a `&mut`. A call of such a closure borrows the closure as mutable. So two tasks cannot call it at the same time, and no code can call it while a task does. Such a closure is also not `Sync`, so `run_jobs` refuses it:
+
+```vx
+fn main() -> i32 {
+  let mut n : i64 = 0;
+  let g = | | -> void {
+    n += 1;
+  };
+  tasks {
+    spawn {
+      g();
+    };
+    spawn {
+      g(); // E4004: the first task calls `g`
+    };
+  };
+  return 0;
+}
+```
+
+Tasks that must write one place share an atomic, such as `AtomicI32` in `core::sync::atomic`. The rules are T5, S5, S6 and U1 to U4 in [`cpu_tasks_send_sync_and_shared_atomics.md`](../discussions/cpu_tasks_send_sync_and_shared_atomics.md).
 
 ### 2.5 Atomic orders
 

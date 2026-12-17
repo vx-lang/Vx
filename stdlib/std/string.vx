@@ -62,15 +62,15 @@ extern {
 /// A growable, owned string, held by the Rust core behind an opaque pointer.
 ///
 /// Released when it is dropped.
-struct String {
-  ptr : *mut i8,
+pub struct String {
+  pkg ptr : *mut i8,
 
   invariant true,
 }
 
 /// Why bytes are not a `String`: the bytes from `valid_up_to` on are not UTF-8.
-struct Utf8Error {
-  valid_up_to : i32,
+pub struct Utf8Error {
+  pub get pkg set valid_up_to : i32,
 }
 
 // The Rust core owns the text, and no method changes it through `&String`.
@@ -302,7 +302,7 @@ stamp_to_string!(f32);
 stamp_to_string!(f64);
 
 /// Why bytes are not a number of the type that `parse` makes.
-enum ParseNumberError {
+pub enum ParseNumberError {
   // There are no bytes.
   Empty,
   // A byte is not part of a number of the type, or a sign has no digits after it.

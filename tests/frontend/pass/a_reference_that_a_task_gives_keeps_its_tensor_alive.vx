@@ -1,0 +1,101 @@
+//===- a_reference_that_a_task_gives_keeps_its_tensor_alive.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A task can give a reference as its value, as `spawn { view(&t) }`. The value of `h.join()`
+// borrows `t`, so `t` is dropped after the last read of that value, and not after the `tasks`
+// block. The code can move or change `t` after that last read.
+//
+// RUN: env VX_PRINT_DROPS=1 vxc %s --action emit-mlir -o /dev/null 2>&1 | FileCheck %s --check-prefix=DROPS
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+
+fn view(t : &Tensor<i64, [?]>) -> &Tensor<i64, [?]> {
+  return t;
+}
+
+fn view_mut(t : &mut Tensor<i64, [?]>) -> &mut Tensor<i64, [?]> {
+  return t;
+}
+
+fn consume(t : Tensor<i64, [?]>) -> i64 {
+  return t[0];
+}
+
+// Makes and frees tensors of the size of `t`, so that a read of a freed `t` sees other values.
+fn scribble() -> i64 {
+  let mut s : i64 = 0;
+  for _ in 0..2000 {
+    let u = Tensor<i64, [?]>::fill([4], 1000);
+    s += u[1];
+  }
+  return s;
+}
+
+// CHECK: the tensor lives until the last read: 1{{$}}
+// DROPS: drop in the_tensor_lives_until_the_last_read: t, after the statement on line [[@LINE+10]]
+fn the_tensor_lives_until_the_last_read() -> void {
+  let t = Tensor<i64, [?]>::fill([4], 1);
+  let r = tasks {
+    let h = spawn {
+      view(&t)
+    };
+    h.join()
+  };
+  let s = scribble();
+  if s > 0 {
+    println!("the tensor lives until the last read: {}", r[0]);
+  }
+}
+
+// CHECK: a move after the last read: 1 1{{$}}
+fn a_move_after_the_last_read() -> void {
+  let t = Tensor<i64, [?]>::fill([4], 1);
+  let r = tasks {
+    let h = spawn {
+      view(&t)
+    };
+    h.join()
+  };
+  let first = r[0];
+  println!("a move after the last read: {} {}", first, consume(t));
+}
+
+// CHECK: two reads in the tasks block: 2{{$}}
+fn two_reads_in_the_tasks_block() -> void {
+  let t = Tensor<i64, [?]>::fill([4], 1);
+  let s = tasks {
+    let h = spawn {
+      view(&t)
+    };
+    let k = h.join();
+    k[0] + k[1]
+  };
+  consume(t);
+  println!("two reads in the tasks block: {}", s);
+}
+
+// CHECK: a write through the reference, then a write of t: 5 6{{$}}
+fn a_write_through_the_reference_then_a_write_of_t() -> void {
+  let mut t = Tensor<i64, [?]>::fill([4], 1);
+  tasks {
+    let h = spawn {
+      view_mut(&mut t)
+    };
+    let r = h.join();
+    r[1] = 6;
+  };
+  t[0] = 5;
+  println!("a write through the reference, then a write of t: {} {}", t[0], t[1]);
+}
+
+fn main() -> i32 {
+  the_tensor_lives_until_the_last_read();
+  a_move_after_the_last_read();
+  two_reads_in_the_tasks_block();
+  a_write_through_the_reference_then_a_write_of_t();
+  return 0;
+}

@@ -1,0 +1,26 @@
+// The program moves a `&mut` reference to an enum into a second variable, matches on the enum, and
+// then writes through the second variable.
+// From rust-lang/rust 1.95.0 tests/ui/nll/borrowed-match-issue-45045.rs.
+//
+// RUST: E0503
+// VX: E4002
+enum Xyz {
+  A,
+  B,
+}
+
+fn main() -> i32 {
+  let mut e = Xyz::A;
+  let f = &mut e;
+  let g = f;
+  match e {
+    Xyz::A => {
+      println!("a");
+    },
+    Xyz::B => {
+      println!("b");
+    }
+  }
+  *g = Xyz::B;
+  return 0;
+}

@@ -1,0 +1,17 @@
+// An outer closure makes an inner closure, and the inner closure reads a vector. Nothing changes
+// the vector, so this is correct.
+// From rust-lang/rust 1.95.0 tests/ui/nll/issue-40510-4.rs.
+//
+// RUST: accepts
+// VX: accepts
+import std::vec;
+
+fn main() -> i32 {
+  let x = Vec<i64>::new();
+  let outer = || -> i32 {
+    let inner = || x.len();
+    inner()
+  };
+  println!("{} {}", outer(), x.len());
+  return 0;
+}

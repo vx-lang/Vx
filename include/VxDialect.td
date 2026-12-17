@@ -235,15 +235,28 @@ def Vx_SubgroupScheduleBarrierOp : Vx_Op<"subgroup_schedule_barrier",
     let assemblyFormat = "attr-dict";
 }
 
+// A table is a fixed-size `vector<16xi8>`. A scalable vector is not accepted.
+def Vx_ByteTable : AllOfType<[FixedVectorOfRankAndType<[1], [I8]>, VectorOfLength<[16]>],
+                             "vector<16xi8>", "::mlir::VectorType">;
+
+// `<16 x u8>.lookup`: lane `k` of the result is lane `idx[k] & 15` of `table`.
+// `vx-to-llvm` writes the byte shuffle of the target where it has one.
+def Vx_LookupOp : Vx_Op<"lookup", [Pure,
+        AllTypesMatch<["table", "idx", "result"]>]> {
+    let summary = "A lookup in a table of 16 bytes for each lane.";
+    let arguments = (ins Vx_ByteTable:$table, Vx_ByteTable:$idx);
+    let results = (outs Vx_ByteTable:$result);
+    let assemblyFormat = "$table `,` $idx attr-dict `:` type($result)";
+}
+
 // `<16 x u8>.lookup_or_zero`: lane `k` of the result is lane `idx[k] & 15` of
 // `table`, or 0 when `idx[k]` is 128 or more. `vx-to-llvm` writes the
 // instruction of the target that does exactly this.
 def Vx_LookupOrZeroOp : Vx_Op<"lookup_or_zero", [Pure,
         AllTypesMatch<["table", "idx", "result"]>]> {
     let summary = "A lookup in a table of 16 bytes for each lane, or 0.";
-    let arguments = (ins VectorOfLengthAndType<[16], [I8]>:$table,
-                         VectorOfLengthAndType<[16], [I8]>:$idx);
-    let results = (outs VectorOfLengthAndType<[16], [I8]>:$result);
+    let arguments = (ins Vx_ByteTable:$table, Vx_ByteTable:$idx);
+    let results = (outs Vx_ByteTable:$result);
     let assemblyFormat = "$table `,` $idx attr-dict `:` type($result)";
 }
 
@@ -258,6 +271,40 @@ def Vx_RsqrtEstimateOp : Vx_Op<"rsqrt_estimate", [Pure,
     let assemblyFormat = "$x attr-dict `:` type($result)";
 }
 
+// An integer, or a vector of integers. The ops below take each lane of a vector
+// on its own.
+def Vx_CtValue : AnyTypeOf<[AnySignlessInteger,
+                            VectorOfRankAndType<[1], [AnySignlessInteger]>]>;
+
+// A select whose time does not depend on `cond`: `a` when `cond` is not 0, else
+// `b`. For vectors, each lane of the result is the lane of `a` when that lane
+// of `cond` is not 0, else the lane of `b`. LLVM can turn a select into a
+// branch, and the time of a branch on a secret shows the secret. `vx-to-llvm`
+// writes `test` and `cmov` on x86-64 and `tst` and `csel` on AArch64 for an
+// integer. For a vector, and for an integer on other targets, it writes the
+// mask arithmetic `(a & m) | (b & ~m)` on a mask `m` that passed through
+// `vx.ct_barrier`.
+def Vx_CtSelectOp : Vx_Op<"ct_select", [Pure,
+        AllTypesMatch<["cond", "a", "b", "result"]>]> {
+    let summary = "A select with no branch on its condition.";
+    let arguments = (ins Vx_CtValue:$cond, Vx_CtValue:$a, Vx_CtValue:$b);
+    let results = (outs Vx_CtValue:$result);
+    let assemblyFormat = "$cond `,` $a `,` $b attr-dict `:` type($result)";
+}
+
+// Gives back `x` through an empty assembly statement, so the optimizer knows
+// nothing about the result. Code that makes a mask from a secret passes it
+// through this, and the optimizer cannot turn the use of the mask into a
+// branch. BoringSSL's `value_barrier` does the same. A vector goes through
+// vector registers on x86-64 and AArch64.
+def Vx_CtBarrierOp : Vx_Op<"ct_barrier", [Pure,
+        AllTypesMatch<["x", "result"]>]> {
+    let summary = "The same value, hidden from the optimizer.";
+    let arguments = (ins Vx_CtValue:$x);
+    let results = (outs Vx_CtValue:$result);
+    let assemblyFormat = "$x attr-dict `:` type($result)";
+}
+
 // Stops the program when two sizes differ. It writes `message` and both sizes
 // to standard error. `cf.assert` cannot do this, because its message is fixed.
 // The op has no region and is no call, so it does not stop loop fusion or
@@ -266,6 +313,7 @@ def Vx_CheckSameSizeOp : Vx_Op<"check_same_size", [MemoryEffects<[MemWrite]>]> {
     let summary = "Stops the program when two sizes differ.";
     let arguments = (ins Index:$first, Index:$second, StrAttr:$message);
     let assemblyFormat = "$first `,` $second `,` $message attr-dict";
+    let hasCanonicalizeMethod = 1;
 }
 
 // The op of a lane routine. Each one has two expansions, and each expansion

@@ -1,0 +1,98 @@
+//===- closures_and_literals_that_keep_the_invariant_of_their_type.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not='Warning' --implicit-check-not='Error'
+// CHECK: 3 1 1 1 1
+//
+// A closure in the file of a type with an invariant assumes the invariant of its parameters, as
+// a function does. A value that goes into a struct literal, a tuple or an enum value keeps its
+// invariant, so the new value has it too. A value behind a `&mut` field comes back to its owner.
+
+import core::option;
+
+struct Counter {
+  n : i32,
+  cap : i32,
+
+  invariant 0i32 <= n && n <= cap,
+}
+
+struct Holder {
+  counter : Counter,
+}
+
+struct Wrapper {
+  r : &mut Counter,
+}
+
+fn make(cap : i32) -> Counter {
+  if cap < 0i32 {
+    panic("make: a negative capacity");
+  }
+  return Counter {
+    n : 0i32, cap : cap
+  };
+}
+
+fn bump_with_a_closure(c : &mut Counter) -> void {
+  let k = |x : &mut Counter| {
+    if x.n < x.cap {
+      x.n = x.n + 1i32;
+    }
+    return;
+  };
+  k(c);
+  k(c);
+}
+
+fn hold(c : Counter) -> Holder {
+  let h = Holder {
+    counter : c
+  };
+  return h;
+}
+
+fn hold_directly(c : Counter) -> Holder {
+  return Holder {
+    counter : c
+  };
+}
+
+fn pair(c : Counter) -> (Counter, i32) {
+  return (c, 1i32);
+}
+
+fn some(c : Counter) -> Option<Counter> {
+  return Option<Counter>::Some(c);
+}
+
+fn bump_behind(mut w : Wrapper) -> void {
+  if w.r.n < w.r.cap {
+    w.r.n = w.r.n + 1i32;
+  }
+}
+
+fn main() -> i32 {
+  let mut c = make(4i32);
+  bump_with_a_closure(&mut c);
+  let h = hold(make(1i32));
+  let d = hold_directly(make(1i32));
+  let p = pair(make(1i32));
+  let s = match some(make(1i32)) {
+    Option::Some(e) => {
+      e.cap
+    }
+    Option::None => {
+      0i32
+    }
+  };
+  bump_behind(Wrapper {
+    r : &mut c
+  });
+  println!("{} {} {} {} {}", c.n, h.counter.cap, d.counter.cap, p.1, s);
+  return 0;
+}

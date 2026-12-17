@@ -106,8 +106,11 @@ pub(crate) struct ThreadCache {
     most_waiting: usize,
     /// The threads that spin now.
     spinning: AtomicUsize,
-    /// The most threads that spin at once. A thread that ends its task when this many spin
-    /// sleeps at once, so that the threads that spin do not take the CPUs of the threads that work.
+    /// The threads that run a task now, also when the task waits.
+    running: AtomicUsize,
+    /// The CPUs for the tasks and the threads that spin. A thread spins only while the threads
+    /// that run a task and the threads that spin are fewer, so that the threads that spin do not
+    /// take the CPUs of the tasks. A thread that cannot spin sleeps at once.
     most_spinning: fn() -> usize,
 }
 
@@ -131,6 +134,7 @@ impl ThreadCache {
             keep,
             most_waiting,
             spinning: AtomicUsize::new(0),
+            running: AtomicUsize::new(0),
             most_spinning,
         }
     }
@@ -193,8 +197,10 @@ impl ThreadCache {
             // Each task starts on a new stack, as on a new thread. Else ThreadSanitizer takes the
             // local variables of two tasks that ran here one after the other for a race.
             crate::ffi::tsan::start_a_new_stack(stack_bottom, stack_top);
+            self.running.fetch_add(1, Ordering::Relaxed);
             // A Vx panic stops the program (T6). A Rust panic in a task is a bug of the runtime.
             let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&ready)));
+            self.running.fetch_sub(1, Ordering::Relaxed);
             crate::ffi::tsan::end_the_stack(stack_bottom, stack_top);
             if ran.is_err() {
                 eprintln!("vx: a task stopped with a panic of the runtime");
@@ -224,7 +230,7 @@ impl ThreadCache {
 
     fn next_job(&self, me: &Arc<Idle>) -> Option<Job> {
         let start = Instant::now();
-        let most = (self.most_spinning)();
+        let most = (self.most_spinning)().saturating_sub(self.running.load(Ordering::Relaxed));
         let mut now = self.spinning.load(Ordering::Relaxed);
         let spins = loop {
             if now >= most {
@@ -487,6 +493,60 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(jobs_meet(cache, 2));
+    }
+
+    #[test]
+    fn a_thread_spins_only_on_a_cpu_that_no_task_uses() {
+        // Two CPUs, and a spin of 300 ms. Two jobs hold both CPUs while a third job ends, so the
+        // thread of the third job sleeps at once. Then one of the two jobs ends. That frees a
+        // CPU, and its thread spins.
+        let cache: &'static ThreadCache = Box::leak(Box::new(ThreadCache::new(
+            Duration::from_millis(300),
+            Duration::from_secs(10),
+            4,
+            || 2,
+        )));
+        let ended = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(AtomicUsize::new(0));
+        for i in 1..=2 {
+            let (e, s) = (ended.clone(), started.clone());
+            let job = move |_: &dyn Fn()| {
+                s.fetch_add(1, Ordering::SeqCst);
+                while e.load(Ordering::SeqCst) < i {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            };
+            cache.run(Box::new(job), 1 << 20).unwrap();
+        }
+        let start = Instant::now();
+        while started.load(Ordering::SeqCst) < 2 {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "the jobs did not start"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        thread_of_a_job(cache);
+        wait_until_waiting(cache, 1);
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(100) {
+            let n = cache.spinning_count();
+            assert_eq!(n, 0, "a thread spins while two tasks have the two CPUs");
+            std::thread::yield_now();
+        }
+        ended.store(1, Ordering::SeqCst);
+        wait_until_waiting(cache, 2);
+        let start = Instant::now();
+        while cache.spinning_count() == 0 && start.elapsed() < Duration::from_millis(200) {
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            cache.spinning_count(),
+            1,
+            "the thread of the task that ended does not spin on its free CPU"
+        );
+        ended.store(2, Ordering::SeqCst);
+        wait_until_waiting(cache, 3);
     }
 
     #[test]

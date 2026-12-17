@@ -17,6 +17,7 @@
 // RUN: vxc --legacy-codegen %s 2>&1 | FileCheck %s
 // CHECK-NOT: declined
 // CHECK: reverse 25 11 10 | 8 1 | 1.5 0.5
+// CHECK-NEXT: reverse wide 41 11 10 | 73 11 10
 // CHECK-NEXT: lookup 105 115 100 115
 // CHECK-NEXT: select 10 15 255 | 7 9 | 2.5 1
 
@@ -36,6 +37,18 @@ fn main() -> i32 {
   c[0] = 0.5f64;
   let rc = c.reverse();
   println!("reverse {} {} {} | {} {} | {} {}", ra[0], ra[14], ra[15], rb[0], rb[7], rc[0], rc[3]);
+
+  let mut w32 : <32 x u8> = splat(0u8);
+  w32[0] = 10u8;
+  w32[1] = 11u8;
+  w32[31] = 41u8;
+  let rw32 = w32.reverse();
+  let mut w64 : <64 x u8> = splat(0u8);
+  w64[0] = 10u8;
+  w64[1] = 11u8;
+  w64[63] = 73u8;
+  let rw64 = w64.reverse();
+  println!("reverse wide {} {} {} | {} {} {}", rw32[0], rw32[30], rw32[31], rw64[0], rw64[62], rw64[63]);
 
   let mut table : <16 x u8> = splat(0u8);
   table[0] = 100u8;

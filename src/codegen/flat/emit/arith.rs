@@ -191,26 +191,7 @@ impl FnEmit<'_> {
             (Some(Some(va)), Some(Some(vb))) if va == vb => Some(va.clone()),
             _ => None,
         } {
-            let op = match (ins.opcode, vecty.elem().is_float()) {
-                (Opcode::Add, true) => "arith.addf",
-                (Opcode::Sub, true) => "arith.subf",
-                (Opcode::Mul, true) => "arith.mulf",
-                (Opcode::Div, true) => "arith.divf",
-                (Opcode::Add, false) => "arith.addi",
-                (Opcode::Sub, false) => "arith.subi",
-                (Opcode::Mul, false) => "arith.muli",
-                (Opcode::Div, false) if vecty.elem().is_signed_int() => "arith.divsi",
-                (Opcode::Div, false) if vecty.elem().is_unsigned_int() => "arith.divui",
-                // The checker allows these on lanes of integers or bools only.
-                (Opcode::BitAnd, false) => "arith.andi",
-                (Opcode::BitOr, false) => "arith.ori",
-                (Opcode::BitXor, false) => "arith.xori",
-                // And the shifts on lanes of integers only.
-                (Opcode::Shl, false) => "arith.shli",
-                (Opcode::Shr, false) if vecty.elem().is_signed_int() => "arith.shrsi",
-                (Opcode::Shr, false) => "arith.shrui",
-                _ => return Err(crate::emitter_gap!()),
-            };
+            let op = arith_op(ins.opcode, vecty.elem()).ok_or(crate::emitter_gap!())?;
             let a = self.names[ins.operand1.0 as usize].clone();
             let mut b = self.names[ins.operand2.0 as usize].clone();
             if matches!(ins.opcode, Opcode::Shl | Opcode::Shr) {
@@ -236,8 +217,10 @@ impl FnEmit<'_> {
             let not_modelled = Decline::TypeNotModelled {
                 what: "an elementwise op on non-float elements",
             };
-            // Integer elements take only the named linalg op of two whole tensors.
-            let integer = elem.is_signed_int() || elem.is_unsigned_int();
+            // Integer and bool elements take only a loop over two whole tensors. The checker
+            // lets bool elements reach only `&`, `|` and `^`.
+            let integer =
+                elem.is_signed_int() || elem.is_unsigned_int() || *elem == ElementType::Bool;
             if !elem.is_float() && !integer {
                 return Err(not_modelled);
             }
@@ -248,12 +231,30 @@ impl FnEmit<'_> {
                 matches!(self.vec_of.get(r as usize), Some(Some(_)))
                     || matches!(self.mem_of.get(r as usize), Some(Some(m)) if m.layout().is_some())
             };
-            if shape.len() != 1 || !(row(ins.operand1.0) || row(ins.operand2.0)) {
+            // A view whose last axis does not have a stride of 1, such as a broadcast, has no
+            // vector load, so it takes the loop.
+            let unit_stride = |r: u32| match self.mem_of.get(r as usize) {
+                Some(Some(m)) => m
+                    .layout()
+                    .is_none_or(|l| l.strides.last() == Some(&Some(1))),
+                _ => true,
+            };
+            if shape.len() != 1
+                || !(row(ins.operand1.0) || row(ins.operand2.0))
+                || !(unit_stride(ins.operand1.0) && unit_stride(ins.operand2.0))
+            {
                 let (elem, shape) = (elem.clone(), shape.clone());
-                return self.elementwise_linalg(idx, ins, &elem, &shape);
+                return self.elementwise_linalg(idx, ins, &elem, &shape, None);
             }
+            // The vector form below has only float operations, so a row of integers takes the
+            // loop too. The loop reads the row through its strides.
             if integer {
-                return Err(not_modelled);
+                let vector = |r: u32| matches!(self.vec_of.get(r as usize), Some(Some(_)));
+                if vector(ins.operand1.0) || vector(ins.operand2.0) {
+                    return Err(not_modelled);
+                }
+                let (elem, shape) = (elem.clone(), shape.clone());
+                return self.elementwise_linalg(idx, ins, &elem, &shape, None);
             }
             let d = shape[0]
                 .parse::<usize>()
@@ -279,13 +280,14 @@ impl FnEmit<'_> {
                 &self.vec_of,
                 &self.etypes,
             )?;
-            let op = match ins.opcode {
-                Opcode::Add => "arith.addf",
-                Opcode::Sub => "arith.subf",
-                Opcode::Mul => "arith.mulf",
-                Opcode::Div => "arith.divf",
-                _ => return Err(crate::emitter_gap!()),
-            };
+            // A row of floats: `+`, `-`, `*` or `/` on the vector of its elements.
+            if !matches!(
+                ins.opcode,
+                Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Div
+            ) {
+                return Err(crate::emitter_gap!());
+            }
+            let op = arith_op(ins.opcode, vecty.elem()).ok_or(crate::emitter_gap!())?;
             let n = format!("%v{idx}");
             self.body += &format!("  {n} = {op} {va}, {vb} : {vecty}\n");
             self.names[idx] = n;
@@ -441,15 +443,15 @@ impl FnEmit<'_> {
     /// is what the oracle emits and what `vx-linalg-to-loops` (or the vectorize pipeline's
     /// affine route) already lowers. A scalar operand (`t * 2.0` on a rank-1 tensor) or a half
     /// operand that widens to f32 needs a `linalg.generic`. A `?` in the result shape is read
-    /// off the first tensor operand.
+    /// off the first tensor operand. With `out`, the result goes into that buffer instead.
     fn elementwise_linalg(
         &mut self,
         idx: usize,
         ins: &HirInstruction,
         elem: &ElementType,
         shape: &[String],
+        out: Option<(String, MemrefTy)>,
     ) -> Lowered<()> {
-        let memty = tensor_memref_ty(elem, shape).ok_or(crate::emitter_gap!())?;
         // Each operand: its name, its MLIR type, its element type, and whether it is a tensor.
         let operand =
             |r: u32| -> Lowered<(String, String, ElementType, bool)> {
@@ -475,56 +477,63 @@ impl FnEmit<'_> {
         // comes from `elem`, the type of the result.
         let same =
             |e: &ElementType| mlir_scalar(e).is_some() && mlir_scalar(e) == mlir_scalar(elem);
-        let named = ta && tb && same(&ea) && same(&eb);
-        if !named && !elem.is_float() {
+        let whole = ta && tb && same(&ea) && same(&eb);
+        let named = whole
+            && matches!(
+                ins.opcode,
+                Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Div
+            );
+        // Integer and bool elements take two operands of one type: two tensors, or a tensor and
+        // a number.
+        let one_type = same(&ea) && same(&eb);
+        if !elem.is_float() && !one_type {
             return Err(Decline::TypeNotModelled {
                 what: "an elementwise op on non-float elements",
             });
         }
-        let (sized, sized_ty) = if ta { (&a, &ma) } else { (&b, &mb) };
-        let mut sizes: Vec<String> = Vec::new();
-        for (k, d) in shape.iter().enumerate() {
-            if d == DYN_DIM {
-                let c = format!("%ewc{idx}_{k}");
-                let s = format!("%ews{idx}_{k}");
-                self.body += &format!("  {c} = arith.constant {k} : index\n");
-                self.body += &format!("  {s} = memref.dim {sized}, {c} : {sized_ty}\n");
-                sizes.push(s);
-            }
-        }
-        // When this result is what the function returns, `outs` is the caller's buffer and no
-        // intermediate is allocated at all -- the elementwise op writes the answer where it is
-        // wanted. Otherwise it needs a buffer of its own.
-        let n = match self.nrvo_slot(idx, &memty) {
-            Some(slot) => slot,
+        let into = out.is_some();
+        let (n, memty) = match out {
+            Some(out) => out,
             None => {
-                let n = format!("%v{idx}");
-                self.body += &format!("  {n} = memref.alloc({}) : {memty}\n", sizes.join(", "));
-                n
+                let memty = tensor_memref_ty(elem, shape).ok_or(crate::emitter_gap!())?;
+                let (sized, sized_ty) = if ta { (&a, &ma) } else { (&b, &mb) };
+                let mut sizes: Vec<String> = Vec::new();
+                for (k, d) in shape.iter().enumerate() {
+                    if d == DYN_DIM {
+                        let c = format!("%ewc{idx}_{k}");
+                        let s = format!("%ews{idx}_{k}");
+                        self.body += &format!("  {c} = arith.constant {k} : index\n");
+                        self.body += &format!("  {s} = memref.dim {sized}, {c} : {sized_ty}\n");
+                        sizes.push(s);
+                    }
+                }
+                // When this result is what the function returns, `outs` is the caller's buffer
+                // and no intermediate is allocated at all -- the elementwise op writes the answer
+                // where it is wanted. Otherwise it needs a buffer of its own.
+                let n = match self.nrvo_slot(idx, &memty) {
+                    Some(slot) => slot,
+                    None => {
+                        let n = format!("%v{idx}");
+                        self.body +=
+                            &format!("  {n} = memref.alloc({}) : {memty}\n", sizes.join(", "));
+                        n
+                    }
+                };
+                (n, memty)
             }
         };
         if named {
-            let op = match ins.opcode {
-                Opcode::Add => "linalg.add",
-                Opcode::Sub => "linalg.sub",
-                Opcode::Mul => "linalg.mul",
-                // `linalg.div` divides integers with their sign.
-                Opcode::Div if elem.is_unsigned_int() => "linalg.div_unsigned",
-                Opcode::Div => "linalg.div",
-                _ => return Err(crate::emitter_gap!()),
-            };
+            let op = element_op_of(ins.opcode, elem)
+                .and_then(|o| o.linalg)
+                .ok_or(crate::emitter_gap!())?;
             if *elem == ElementType::USize {
                 self.check_usize_elements(idx, ins.opcode, (&a, &ma), (&b, &mb), shape.len());
             }
             self.body += &format!("  {op} ins({a}, {b} : {ma}, {mb}) outs({n} : {memty})\n");
         } else {
-            let op = match ins.opcode {
-                Opcode::Add => "arith.addf",
-                Opcode::Sub => "arith.subf",
-                Opcode::Mul => "arith.mulf",
-                Opcode::Div => "arith.divf",
-                _ => return Err(crate::emitter_gap!()),
-            };
+            // The operation on one element, as on two numbers: `%`, the bitwise operators and
+            // the shifts have no named `linalg` op.
+            let op = arith_op(ins.opcode, elem).ok_or(crate::emitter_gap!())?;
             let et = mlir_scalar(elem).ok_or(crate::emitter_gap!())?;
             let dims: Vec<String> = (0..shape.len()).map(|i| format!("d{i}")).collect();
             let whole = format!("affine_map<({0}) -> ({0})>", dims.join(", "));
@@ -546,7 +555,7 @@ impl FnEmit<'_> {
             self.body += &format!("  ^bb0({xa}: {sa}, {xb}: {sb}, %ewo{idx}: {et}):\n");
             // A half operand widens to the f32 the op computes in, as on the vector path.
             let mut widen = |x: String, e: &ElementType, s: &str| -> Lowered<String> {
-                if e == elem {
+                if same(e) {
                     Ok(x)
                 } else if e.is_half() && *elem == ElementType::F32 {
                     let w = format!("{x}w");
@@ -559,47 +568,65 @@ impl FnEmit<'_> {
                 }
             };
             let xa = widen(xa, &ea, sa)?;
-            let xb = widen(xb, &eb, sb)?;
+            let mut xb = widen(xb, &eb, sb)?;
+            // A shift takes each count modulo the element width, as for one number.
+            if matches!(ins.opcode, Opcode::Shl | Opcode::Shr) {
+                let width = int_bits(elem).expect("a shift of integers");
+                let (mask, count) = (format!("%ewm{idx}"), format!("%ewk{idx}"));
+                self.body += &format!(
+                    "    {mask} = arith.constant {} : {et}\n    \
+                     {count} = arith.andi {xb}, {mask} : {et}\n",
+                    width - 1
+                );
+                xb = count;
+            }
             let r = format!("%ewr{idx}");
             self.body += &format!("    {r} = {op} {xa}, {xb} : {et}\n");
             self.body += &format!("    linalg.yield {r} : {et}\n  }}\n");
         }
-        self.names[idx] = n;
-        self.mem_of[idx] = Some(memty);
+        if !into {
+            self.names[idx] = n;
+            self.mem_of[idx] = Some(memty);
+        }
         Ok(())
     }
 
-    /// `c = a + b` written into `c`'s buffer (`Opcode::ElementwiseInto`): the `linalg` op that
-    /// `elementwise_linalg` emits, with `c` as its `outs`.
-    pub(crate) fn op_elementwise_into(&mut self, ins: &HirInstruction) -> Lowered<()> {
+    /// `c = a + b` or `c op= b` written into `c`'s buffer (`Opcode::ElementwiseInto`): the
+    /// `linalg` op that `elementwise_linalg` emits, with `c` as its `outs`.
+    pub(crate) fn op_elementwise_into(&mut self, idx: usize, ins: &HirInstruction) -> Lowered<()> {
         let (dst, op) = crate::bytecode::elementwise_into_parts(ins.imm);
-        let op = match op {
-            Some(Opcode::Add) => "linalg.add",
-            Some(Opcode::Sub) => "linalg.sub",
-            Some(Opcode::Mul) => "linalg.mul",
-            Some(Opcode::Div) => "linalg.div",
-            _ => return Err(crate::emitter_gap!()),
+        // A memref keeps no sign, so the element type comes from the type of `c`.
+        let (elem, shape) = self
+            .reg_type
+            .get(dst.0 as usize)
+            .copied()
+            .flatten()
+            .and_then(|gid| self.ctx.tensors.get(&gid))
+            .cloned()
+            .ok_or(crate::emitter_gap!())?;
+        let d = self
+            .names
+            .get(dst.0 as usize)
+            .ok_or(crate::emitter_gap!())?
+            .clone();
+        let md = self
+            .mem_of
+            .get(dst.0 as usize)
+            .cloned()
+            .flatten()
+            .ok_or(crate::emitter_gap!())?;
+        let op_ins = HirInstruction {
+            opcode: op.ok_or(crate::emitter_gap!())?,
+            imm: 0,
+            ..*ins
         };
-        let operand = |r: usize| -> Lowered<(String, MemrefTy)> {
-            let name = self.names.get(r).ok_or(crate::emitter_gap!())?.clone();
-            let ty = self
-                .mem_of
-                .get(r)
-                .cloned()
-                .flatten()
-                .ok_or(crate::emitter_gap!())?;
-            Ok((name, ty))
-        };
-        let (a, ma) = operand(ins.operand1.0 as usize)?;
-        let (b, mb) = operand(ins.operand2.0 as usize)?;
-        let (d, md) = operand(dst.0 as usize)?;
-        self.body += &format!("  {op} ins({a}, {b} : {ma}, {mb}) outs({d} : {md})\n");
-        Ok(())
+        self.elementwise_linalg(idx, &op_ins, &elem, &shape, Some((d, md)))
     }
 
     // `-t` on a tensor: a new tensor of each element negated. A float uses `arith.negf`, which
     // keeps the sign of zero right (`0 - x` would not); an integer is `0 - x`.
-    fn op_neg_tensor(&mut self, idx: usize, ins: &HirInstruction, ma: &MemrefTy) -> Lowered<()> {
+    /// `-t` or `!t` on a tensor: a new tensor of each element negated, or flipped.
+    fn op_unary_tensor(&mut self, idx: usize, ins: &HirInstruction, ma: &MemrefTy) -> Lowered<()> {
         let gid = *self
             .types
             .get(ins.type_idx.0 as usize)
@@ -638,7 +665,10 @@ impl FnEmit<'_> {
         let dims: Vec<String> = (0..shape.len()).map(|k| format!("d{k}")).collect();
         let map = format!("affine_map<({0}) -> ({0})>", dims.join(", "));
         let iters = vec!["\"parallel\""; shape.len()].join(", ");
-        let body = if elem.is_float() {
+        let body = if ins.opcode == Opcode::Not {
+            let ones = if elem == ElementType::Bool { "1" } else { "-1" };
+            format!("    %z = arith.constant {ones} : {et}\n    %r = arith.xori %x, %z : {et}\n")
+        } else if elem.is_float() {
             format!("    %r = arith.negf %x : {et}\n")
         } else {
             format!("    %z = arith.constant 0 : {et}\n    %r = arith.subi %z, %x : {et}\n")
@@ -683,6 +713,13 @@ impl FnEmit<'_> {
             self.etypes[idx] = Some(ElementType::Bool);
             return Ok(());
         }
+        // Two tensors compare element by element, and give a tensor of `i1`.
+        if let (Some(Some(ma)), Some(Some(mb))) = (
+            self.mem_of.get(ins.operand1.0 as usize).cloned(),
+            self.mem_of.get(ins.operand2.0 as usize).cloned(),
+        ) {
+            return self.op_cmp_tensor(idx, ins, &ma, &mb);
+        }
         // Two vectors compare lane by lane, and give a vector of `i1`.
         if let Some(Some(v)) = self.vec_of.get(ins.operand1.0 as usize).cloned() {
             let (op, pred) = cmp_op(ins.imm, v.elem()).ok_or(crate::emitter_gap!())?;
@@ -718,11 +755,80 @@ impl FnEmit<'_> {
         Ok(())
     }
 
+    /// `a < b` on two tensors: a new tensor of `bool`, one for each pair of elements.
+    fn op_cmp_tensor(
+        &mut self,
+        idx: usize,
+        ins: &HirInstruction,
+        ma: &MemrefTy,
+        mb: &MemrefTy,
+    ) -> Lowered<()> {
+        let gid = *self
+            .types
+            .get(ins.type_idx.0 as usize)
+            .ok_or(crate::emitter_gap!())?;
+        let (_, shape) = self
+            .ctx
+            .tensors
+            .get(&gid)
+            .ok_or(crate::emitter_gap!())?
+            .clone();
+        // The sign of the elements, which their memref does not keep, from the type of the
+        // instruction that made the first operand.
+        let operand = self
+            .reg_type
+            .get(ins.operand1.0 as usize)
+            .copied()
+            .flatten()
+            .ok_or(crate::emitter_gap!())?;
+        let (elem, _) = self
+            .ctx
+            .tensors
+            .get(&operand)
+            .ok_or(crate::emitter_gap!())?
+            .clone();
+        let (op, pred) = cmp_op(ins.imm, &elem).ok_or(crate::emitter_gap!())?;
+        let et = mlir_scalar(&elem).ok_or(crate::emitter_gap!())?;
+        let memty = tensor_memref_ty(&ElementType::Bool, &shape).ok_or(crate::emitter_gap!())?;
+        let a = self.names[ins.operand1.0 as usize].clone();
+        let b = self.names[ins.operand2.0 as usize].clone();
+        let mut sizes = Vec::new();
+        for (k, d) in shape.iter().enumerate() {
+            if d == DYN_DIM {
+                let c = format!("%cmc{idx}_{k}");
+                let s = format!("%cms{idx}_{k}");
+                self.body += &format!("  {c} = arith.constant {k} : index\n");
+                self.body += &format!("  {s} = memref.dim {a}, {c} : {ma}\n");
+                sizes.push(s);
+            }
+        }
+        let n = match self.nrvo_slot(idx, &memty) {
+            Some(slot) => slot,
+            None => {
+                let n = format!("%v{idx}");
+                self.body += &format!("  {n} = memref.alloc({}) : {memty}\n", sizes.join(", "));
+                n
+            }
+        };
+        let dims: Vec<String> = (0..shape.len()).map(|k| format!("d{k}")).collect();
+        let map = format!("affine_map<({0}) -> ({0})>", dims.join(", "));
+        let iters = vec!["\"parallel\""; shape.len()].join(", ");
+        self.body += &format!(
+            "  linalg.generic {{indexing_maps = [{map}, {map}, {map}], iterator_types = [{iters}]}} \
+             ins({a}, {b} : {ma}, {mb}) outs({n} : {memty}) {{\n  \
+             ^bb0(%x: {et}, %y: {et}, %o: i1):\n    %r = {op} {pred}, %x, %y : {et}\n    \
+             linalg.yield %r : i1\n  }}\n"
+        );
+        self.names[idx] = n;
+        self.mem_of[idx] = Some(memty);
+        Ok(())
+    }
+
     // Arithmetic negation `-x` (#214). `type_idx` is the result (= operand) scalar type. Float
     // → `arith.negf`; integers have no `negi`, so `0 - x` via `arith.subi`.
     pub(crate) fn op_neg(&mut self, idx: usize, ins: &HirInstruction) -> Lowered<()> {
         if let Some(Some(ma)) = self.mem_of.get(ins.operand1.0 as usize).cloned() {
-            return self.op_neg_tensor(idx, ins, &ma);
+            return self.op_unary_tensor(idx, ins, &ma);
         }
         if let Some(Some(vecty)) = self.vec_of.get(ins.operand1.0 as usize).cloned() {
             return self.op_vector_unary(idx, ins, &vecty);
@@ -755,6 +861,9 @@ impl FnEmit<'_> {
 
     // Logical / bitwise not `!x` (#214): `x ^ all-ones` (`1` for a bool `i1`, `-1` for ints).
     pub(crate) fn op_not(&mut self, idx: usize, ins: &HirInstruction) -> Lowered<()> {
+        if let Some(Some(ma)) = self.mem_of.get(ins.operand1.0 as usize).cloned() {
+            return self.op_unary_tensor(idx, ins, &ma);
+        }
         if let Some(Some(vecty)) = self.vec_of.get(ins.operand1.0 as usize).cloned() {
             return self.op_vector_unary(idx, ins, &vecty);
         }
@@ -797,11 +906,6 @@ impl FnEmit<'_> {
         elem: &ElementType,
         src_vec: &VectorTy,
     ) -> Lowered<()> {
-        if !elem.is_float() {
-            return Err(Decline::TypeNotModelled {
-                what: "a slice cast to a non-float element type",
-            });
-        }
         let dst_vec = src_vec.with_elem(elem).ok_or(crate::emitter_gap!())?;
         let a = self
             .names
@@ -812,6 +916,10 @@ impl FnEmit<'_> {
             self.names[idx] = a;
             self.vec_of[idx] = Some(dst_vec);
             return Ok(());
+        }
+        let floats = src_vec.elem().is_float() && elem.is_float();
+        if !floats || src_vec.elem().bits() == elem.bits() {
+            return self.cast_lanes(idx, &a, elem, src_vec, &dst_vec);
         }
         if !src_vec.elem().is_float() || src_vec.elem().is_narrow_float() {
             return Err(Decline::TypeNotModelled {
@@ -865,9 +973,11 @@ impl FnEmit<'_> {
             .ok_or(crate::emitter_gap!())?
             .clone()
         {
-            // `as f16` names an element type, so the target GID is the scalar; the lane
-            // count comes from the operand it is applied to.
-            let elem = elem_of_gid(gid).ok_or(crate::emitter_gap!())?;
+            // `as f16` names an element type. The target GID is that scalar, or a vector of it,
+            // and the lane count comes from the operand.
+            let elem = elem_of_gid(gid)
+                .or_else(|| crate::hir::flatten::vector_of_gid(gid).map(|(e, _)| e))
+                .ok_or(crate::emitter_gap!())?;
             return self.cast_vector(idx, ins, &elem, &src_vec);
         }
         // A tensor target: the two memref types differ only in which extents are known, so this
@@ -954,6 +1064,43 @@ impl FnEmit<'_> {
         Ok(())
     }
 
+    /// `v as T` on a vector, one lane at a time, as one number converts: each lane is taken
+    /// out, converted and put back.
+    fn cast_lanes(
+        &mut self,
+        idx: usize,
+        a: &str,
+        elem: &ElementType,
+        src_vec: &VectorTy,
+        dst_vec: &VectorTy,
+    ) -> Lowered<()> {
+        if src_vec.elem().is_narrow_float() || elem.is_narrow_float() {
+            return Err(Decline::TypeNotModelled {
+                what: "a cast of a vector of fp8 or fp4 lanes",
+            });
+        }
+        let from = mlir_scalar(src_vec.elem()).ok_or(crate::emitter_gap!())?;
+        let to = mlir_scalar(elem).ok_or(crate::emitter_gap!())?;
+        let mut result: Option<String> = None;
+        for k in 0..src_vec.lanes() {
+            let lane = format!("%vcl{idx}_{k}");
+            self.body += &format!("  {lane} = vector.extract {a}[{k}] : {from} from {src_vec}\n");
+            let p = format!("%vcx{idx}_{k}");
+            let c = element_cast_text(&mut self.body, &p, &lane, src_vec.elem(), elem)?;
+            let next = format!("%vcv{idx}_{k}");
+            self.body += &match &result {
+                None => format!("  {next} = vector.broadcast {c} : {to} to {dst_vec}\n"),
+                Some(v) => {
+                    format!("  {next} = vector.insert {c}, {v} [{k}] : {to} into {dst_vec}\n")
+                }
+            };
+            result = Some(next);
+        }
+        self.names[idx] = result.ok_or(crate::emitter_gap!())?;
+        self.vec_of[idx] = Some(dst_vec.clone());
+        Ok(())
+    }
+
     /// `x as T` from a float to an integer type, as `docs/lang/types.md` says. A cast to `usize`
     /// stops the program for NaN and for a value outside 0 to `i64::MAX`. Any other cast saturates:
     /// NaN gives 0, and a value outside `T` gives the nearest end of `T`. `arith.fptosi` alone gives
@@ -965,85 +1112,8 @@ impl FnEmit<'_> {
         src: &ElementType,
         tgt: &ElementType,
     ) -> Lowered<()> {
-        let s = mlir_scalar(src).ok_or(crate::emitter_gap!())?;
-        let t = mlir_scalar(tgt).ok_or(crate::emitter_gap!())?;
-        let bits = tgt.int_bits().ok_or(crate::emitter_gap!())?;
-        let p = format!("%cast{idx}");
-        // The compares are in f32, which holds each value of the narrower floats and each bound
-        // below up to 2^64. An f64 source, or a target wider than 64 bits, needs f64. A GPU such
-        // as Apple's has no f64.
-        let w = if s == "f64" || bits > 64 {
-            "f64"
-        } else {
-            "f32"
-        };
-        let mut x = a.to_string();
-        if s != "f32" && s != "f64" {
-            self.body += &format!("  {p}f32 = arith.extf {x} : {s} to f32\n");
-            x = format!("{p}f32");
-        }
-        if w == "f64" && s != "f64" {
-            self.body += &format!("  {p}f64 = arith.extf {x} : f32 to f64\n");
-            x = format!("{p}f64");
-        }
-        // The bit pattern of a bound, which MLIR reads back without rounding. Each bound is a power
-        // of two, so f32 holds it exactly too.
-        let float = |v: f64| match w {
-            "f64" => format!("0x{:016X}", v.to_bits()),
-            _ => format!("0x{:08X}", (v as f32).to_bits()),
-        };
         let n = format!("%v{idx}");
-        if *tgt == ElementType::USize {
-            self.body += &format!(
-                "  {p}zero = arith.constant {} : {w}\n  \
-                 {p}end = arith.constant {} : {w}\n  \
-                 {p}nonnegative = arith.cmpf oge, {x}, {p}zero : {w}\n  \
-                 {p}below = arith.cmpf olt, {x}, {p}end : {w}\n  \
-                 {p}fits = arith.andi {p}nonnegative, {p}below : i1\n  \
-                 cf.assert {p}fits, \"cast to usize is out of range\"\n  \
-                 {n} = arith.fptoui {x} : {w} to {t}\n",
-                float(0.0),
-                float(2f64.powi(63)),
-            );
-        } else {
-            let signed = tgt.is_signed_int();
-            let (low, high, op) = if signed {
-                let end = 2f64.powi(bits as i32 - 1);
-                (-end, end, "arith.fptosi")
-            } else {
-                (0.0, 2f64.powi(bits as i32), "arith.fptoui")
-            };
-            // The ends of `T`: all ones, and for a signed type all ones shifted right by one.
-            let (min, max) = if signed {
-                (format!("{p}min"), format!("{p}max"))
-            } else {
-                (format!("{p}zero"), format!("{p}ones"))
-            };
-            self.body += &format!(
-                "  {p}low = arith.constant {} : {w}\n  \
-                 {p}high = arith.constant {} : {w}\n  \
-                 {p}nan = arith.cmpf uno, {x}, {x} : {w}\n  \
-                 {p}under = arith.cmpf olt, {x}, {p}low : {w}\n  \
-                 {p}over = arith.cmpf oge, {x}, {p}high : {w}\n  \
-                 {p}in = {op} {x} : {w} to {t}\n  \
-                 {p}zero = arith.constant 0 : {t}\n  \
-                 {p}ones = arith.constant -1 : {t}\n",
-                float(low),
-                float(high),
-            );
-            if signed {
-                self.body += &format!(
-                    "  {p}one = arith.constant 1 : {t}\n  \
-                     {p}max = arith.shrui {p}ones, {p}one : {t}\n  \
-                     {p}min = arith.xori {p}max, {p}ones : {t}\n"
-                );
-            }
-            self.body += &format!(
-                "  {p}top = arith.select {p}over, {max}, {p}in : {t}\n  \
-                 {p}ends = arith.select {p}under, {min}, {p}top : {t}\n  \
-                 {n} = arith.select {p}nan, {p}zero, {p}ends : {t}\n"
-            );
-        }
+        float_to_integer_text(&mut self.body, &format!("%cast{idx}"), a, &n, src, tgt)?;
         self.names[idx] = n;
         self.etypes[idx] = Some(tgt.clone());
         Ok(())

@@ -49,6 +49,8 @@ num-traits = "0.2.19"
 # The commit for `vxc --version`. A crate of its own, so a new commit does not rerun build.rs.
 vx-build-commit = { path = "vx-build-commit", version = "0.1.0" }
 vx-config = { path = "vx-config", version = "0.1.0" }
+# The memory allocator of vxc. See `src/lib.rs`.
+mimalloc = "0.1"
 
 [dev-dependencies]
 

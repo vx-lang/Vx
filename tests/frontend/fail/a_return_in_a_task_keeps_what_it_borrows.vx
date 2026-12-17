@@ -1,0 +1,77 @@
+//===- a_return_in_a_task_keeps_what_it_borrows.vx --------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `return` in a task gives the value of the task, as its last value does. So the reference that
+// it gives keeps its variable borrowed after the join, and it cannot point at a variable of the
+// task, which is gone once the task ends.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+
+fn main() -> i32 {
+  let mut x : i64 = 5;
+  let mut z : i64 = 3;
+  let y : i64 = 6;
+  let mut t = Tensor<f32, [4]>::fill(2.0);
+  let u = Tensor<f32, [4]>::fill(3.0);
+  let mut m = Tensor<f32, [4]>::fill(1.0);
+  let mut n = Tensor<f32, [4]>::fill(1.0);
+  let yes = x > 1;
+  tasks {
+    // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:5: `own` is given a value that points at a variable of an inner block
+    let own = spawn {
+      let mine : i64 = 1;
+      if yes {
+        return &mine;
+      }
+      &y
+    };
+    // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:5: `p` is given a value that points at a variable of an inner block
+    let p = own.join();
+    let number = spawn {
+      if yes {
+        return &x;
+      }
+      &y
+    };
+    let r = number.join();
+    // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:5: `x` is assigned while it is borrowed
+    x = 7;
+    // The task returns a variable that holds a reference.
+    let held = spawn {
+      let q = &z;
+      if yes {
+        return q;
+      }
+      &y
+    };
+    let v = held.join();
+    // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:5: `z` is assigned while it is borrowed
+    z = 8;
+    let tensor = spawn {
+      if yes {
+        return &t;
+      }
+      &u
+    };
+    let s = tensor.join();
+    // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:6: `t[3]` is assigned while it is borrowed
+    t[3] = 9.0;
+    let changer = spawn {
+      if yes {
+        return &mut m;
+      }
+      &mut n
+    };
+    let c = changer.join();
+    // CHECK: Error[E4002] at {{.*}}.vx:[[@LINE+1]]:20: Cannot access 'm' because it is mutably borrowed
+    println!("{}", m[0]);
+    c[0] = 4.0;
+    println!("{} {} {} {} {}", *p, *r, *v, s[3], c[0]);
+  };
+  return 0;
+}
+// CHECK: 6 error(s) emitted

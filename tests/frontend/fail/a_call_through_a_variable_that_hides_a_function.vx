@@ -1,0 +1,48 @@
+//===- a_call_through_a_variable_that_hides_a_function.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// A parameter or a `let` named `f` hides the function `f`, so `f(x)` calls the value that the
+// variable holds. That value can return 200, so the `ensures` of the function `f` says nothing
+// about it. The prover used the `ensures` of the function, so both functions below compiled.
+
+fn f(x : u32) -> u8
+ensures return < 10u8 {
+  return 1u8;
+}
+
+fn big(x : u32) -> u8 {
+  return 200u8;
+}
+
+// `through_a_parameter(big, 1u32)` returns 200.
+fn through_a_parameter(f : fn(u32) -> u8, x : u32) -> u8
+ensures return < 10u8 {
+  // CHECK: Error[E8001] at {{.*}}a_call_through_a_variable_that_hides_a_function.vx:[[@LINE+1]]:3: Function 'through_a_parameter' cannot prove postcondition
+  return f(x);
+}
+
+fn through_a_let(x : u32) -> u8
+ensures return < 10u8 {
+  let f : fn(u32) -> u8 = big;
+  // CHECK: Error[E8001] at {{.*}}a_call_through_a_variable_that_hides_a_function.vx:[[@LINE+1]]:3: Function 'through_a_let' cannot prove postcondition
+  return f(x);
+}
+
+// Nothing hides `f` here, so the call gets its `ensures` and the proof holds.
+fn through_the_function(x : u32) -> u8
+ensures return < 10u8 {
+  return f(x);
+}
+
+fn main() -> i32 {
+  println!("{}", through_a_parameter(big, 1u32));
+  println!("{}", through_a_let(1u32));
+  println!("{}", through_the_function(1u32));
+  return 0;
+}

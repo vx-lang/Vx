@@ -169,6 +169,15 @@ pub enum DiagnosticCode {
     /// `?n` gives an extent the name of a constant or a const parameter. In the function, `n`
     /// is the extent, so the function cannot use the constant.
     W1039,
+    /// The SMT solver could not start, so the compiler could not prove a condition that needs it.
+    /// The warning gives the reason once for the compile, and each failed proof gives its own
+    /// error. `VX_SOLVER=z3` uses z3 in place of the solver written in Vx.
+    W1040,
+    /// A `transfer` in a loop of host code copies a variable that the loop does not change, so
+    /// each pass makes the same copy. A copy from a GPU also waits for the GPU. Put the
+    /// `transfer` before the loop. A loop that uses the variable in another way gets no
+    /// warning, because the use can change it, for example in a function that gets a `&`.
+    W1041,
 
     // --- Parser Errors (E1xxx) ---
     /// Unexpected token
@@ -414,7 +423,9 @@ pub enum DiagnosticCode {
     /// A `reshape` call the compiler cannot check: the new shape has a different number of
     /// elements than the tensor (without `PadMode::Pad` or `PadMode::Trim`), a size is not known
     /// while compiling, or the arguments are not a shape such as `[4, 4]` and an optional
-    /// `PadMode`.
+    /// `PadMode`. Also a `broadcast` whose new shape does not fit the tensor: an extent of the
+    /// tensor is neither 1 nor the extent of the new shape, lined up from the right, or the new
+    /// shape has fewer axes.
     E3047,
     /// An `if` with no `else` whose value is used, as in `let u = if c { .. };`. When the
     /// condition is false there is no branch to give a value. Add an `else`, or use the `if`
@@ -564,7 +575,9 @@ pub enum DiagnosticCode {
     /// Declare it before the value that holds the reference.
     E4005,
     /// An assignment through a shared reference: `*r = v`, `r.f = v` or `r[i] = v` where
-    /// `r` is a `&T`. A shared reference only reads; writing needs a `&mut T`. The same for a
+    /// `r` is a `&T`. A shared reference only reads; writing needs a `&mut T`. A view through a
+    /// `&`, such as `t[2]` with `t : &Tensor<..>`, only reads too: it cannot be declared `mut`,
+    /// written, borrowed `&mut` or used for a `&mut self` call. The same for a
     /// `*const T` pointer and for a view of memory made from one: a write, a `&mut` borrow or a
     /// `&mut self` call through it. Writing needs a `*mut T`. A call through `f : &F` of a
     /// closure that changes a value it captures is one too. Pass the closure by value or as `&mut`.
@@ -636,6 +649,22 @@ pub enum DiagnosticCode {
     /// call would move the value again. Write such a closure in a `let` with no type, and call
     /// it there. A second call of it is E4001.
     E4017,
+    /// A broadcast, or a view made from one, where the elements of a tensor must be in one block
+    /// of memory: an argument of a function, a `&Tensor` part of a struct or tuple literal, an
+    /// input of an `mlir!` block, a tensor that a closure captures, or the tensor of `reshape` or
+    /// `transpose`. `t.broadcast([3, 4])` repeats the elements of `t` and does not copy them. Pass
+    /// a copy, made with `.clone()`.
+    E4018,
+    /// A write through a broadcast, or through a view made from one: an assignment to an element
+    /// or a row of it, or a `&mut` borrow of it. Each element of the tensor shows at many indexes
+    /// of the broadcast, so one write would change all of them. A broadcast is read-only, as in
+    /// NumPy. Write to the tensor itself, or to a copy made with `.clone()`.
+    E4019,
+    /// A compound assignment such as `v += x` to a variable that a `let` made a view. Such a view
+    /// is a row `q[i]`, a field `h.t`, `q.reshape(..)`, or a view of memory from a pointer. `+=` changes the
+    /// elements of a tensor in place, and a view does not own its elements. Change the tensor
+    /// that owns them (`q += x`), or give the variable a new tensor with `v = v + x`.
+    E4020,
 
     // --- Safety Errors (E5xxx) ---
     /// Unsafe function call outside unsafe block. `Tensor<..>::uninit()` is one: its elements
@@ -663,8 +692,18 @@ pub enum DiagnosticCode {
     /// function, an associated function or a method with no `pub` is private to its file, as
     /// in Rust. A `pkg` function is visible to the files of its package only. So a
     /// library can keep a helper that only its own code may call, such as one that reads
-    /// through a raw pointer.
+    /// through a raw pointer. A struct, an enum, a trait or a constant has a level too, and a
+    /// file that the level does not reach cannot name it.
     E5005,
+    /// A signature that names a type, a trait or a constant that is less visible than the
+    /// signature, such as a `pub fn` that takes a `pkg` struct. A caller could then hold a value
+    /// of a type that it cannot name. A method of a type is no more visible than the type.
+    E5006,
+    /// A read or a change of a field from code that the level of the field does not reach. A
+    /// field with no level is private to its file. `pub len` lets each file read and change
+    /// it. `pub get len` lets each file read it, and only its own file change it. An assignment,
+    /// a `&mut`, a method that takes `&mut self` and a struct literal each change a field.
+    E5007,
 
     // --- Topology/Hardware Errors (E6xxx) ---
     /// Topology mismatch in function call
@@ -980,6 +1019,33 @@ pub enum DiagnosticCode {
     /// than 200,000 calls in all, on every path that it tries. A function that calls itself two or
     /// more times at each level is the usual cause.
     E8017,
+    /// An `mlir!` block that uses a type name that starts with `!vx_fields`. The compiler gives
+    /// these names to struct types in the MLIR that it generates. The names can change from one
+    /// program to the next, so the block writes the struct type in full, such as
+    /// `!llvm.struct<(i64, i64)>`.
+    E8018,
+    /// The compiler cannot prove the invariant of a type in the file that declares the type. A
+    /// function of that file assumes the invariant for each value of the type that it gets. At
+    /// each `return`, the invariant must hold again for the value that the function returns, and
+    /// for each value behind a `&mut` parameter. Each struct literal of the type must also give a
+    /// value for which the invariant holds. Add a check, such as an `if` that stops the program,
+    /// so that the compiler knows the invariant holds.
+    E8019,
+    /// A call of a function with `without invariant` from another file. Such a function gets and
+    /// gives back values whose invariant may not hold, so only the file that declares it can call
+    /// it. Code in another file calls a function of that file without the clause.
+    E8020,
+    /// A branch, a division, a shift amount or an index depends on a secret value. The time of
+    /// each of these can depend on the value, so the time can show the secret. A value is secret
+    /// when it comes from the field of a `Secret<T>` or a `Choice`, also through local variables.
+    /// Only `core::ct` reads that field. Compute both values and pick one with `ct_select`, or use
+    /// masks. Call `declassify` first if the value can be public.
+    E8101,
+    /// A function of `core::ct` returns a value that depends on a secret as a plain number or a
+    /// `bool`. The value then leaves `core::ct` without the type that protects it. Return a
+    /// `Secret<T>` or a `Choice`. Only `declassify`, which `vxc --audit` lists, gives the plain
+    /// value.
+    E8103,
 }
 
 impl std::fmt::Display for DiagnosticCode {
@@ -1349,6 +1415,22 @@ impl DiagnosticsVec {
         self.report(DiagnosticLevel::Warning, message);
     }
 
+    /// Adds W1040, a solver that could not start. It is about the whole compile, so it has no
+    /// place and no file, and `drop_repeats` keeps one copy.
+    pub fn warn_no_solver(&mut self, message: String) {
+        self.inner.push(Diagnostic {
+            level: DiagnosticLevel::Warning,
+            code: Some(DiagnosticCode::W1040),
+            message: message.into(),
+            span: None,
+            source_span: None,
+            file: None,
+            notes: Vec::new(),
+            fix_its: Vec::new(),
+            facts: None,
+        });
+    }
+
     pub fn is_empty(&self) -> bool {
         self.inner.is_empty()
     }
@@ -1418,16 +1500,27 @@ pub type RepeatKey = (
 
 impl Diagnostic {
     /// `None` for a diagnostic with no position: two of them with one message can be about two
-    /// places, such as two casts that each need `unsafe`.
+    /// places, such as two casts that each need `unsafe`. A diagnostic about the whole compile
+    /// has one key for the compile.
     pub fn repeat_key(&self) -> Option<RepeatKey> {
-        let at = self.source_span.as_ref().filter(|s| s.line > 0)?;
+        let at = match &self.source_span {
+            _ if self.is_about_the_compile() => (0, 0, 0),
+            Some(s) if s.line > 0 => (s.line, s.column, s.length),
+            _ => return None,
+        };
         Some((
             self.level == DiagnosticLevel::Error,
             self.code,
             self.file.clone(),
-            (at.line, at.column, at.length),
+            at,
             self.message.to_string(),
         ))
+    }
+
+    /// Whether the diagnostic is about the whole compile, not one place: W1040, a solver that
+    /// could not start.
+    pub fn is_about_the_compile(&self) -> bool {
+        self.code == Some(DiagnosticCode::W1040)
     }
 }
 

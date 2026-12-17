@@ -242,7 +242,8 @@ pub enum Opcode {
     /// `Arg`s before it, and the type is the block's declared result (a placeholder for void).
     InlineMlir = 48,
     /// `t.reshape([..])`: `operand1` reinterpreted with the result type's sizes and contiguous
-    /// strides, over the same buffer.
+    /// strides, over the same buffer. With `TENSOR_RESHAPE_BROADCAST` in `imm` it is
+    /// `t.broadcast([..])`.
     TensorReshape = 49,
     /// `t.transpose([..])`: `operand1` viewed with its axes permuted and copied into a fresh
     /// buffer of the result type. `imm` packs the permutation, 4 bits per result axis, axis 0
@@ -376,13 +377,26 @@ pub enum Opcode {
     /// because it moves or copies the variable. The task then works on a slot of its own. It
     /// never reads the slot outside, which the code around the task can use for a new value.
     TaskTakes = 90,
+    /// `panic(msg)` in CPU code: one call to the runtime's `$vx_panic_at`, which prints the message
+    /// and stops the program. `operand1` = the message, `operand2` = the file. As for
+    /// `MatmulInto`, `imm` holds a register: the line. An `Abort` follows, to end the block.
+    Panic = 91,
 }
 
 /// The `imm` of an `ElementwiseInto` that writes `op` of its operands into `dst`.
 pub fn elementwise_into_imm(dst: Register, op: Opcode) -> u64 {
     assert!(matches!(
         op,
-        Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Div
+        Opcode::Add
+            | Opcode::Sub
+            | Opcode::Mul
+            | Opcode::Div
+            | Opcode::Rem
+            | Opcode::BitAnd
+            | Opcode::BitOr
+            | Opcode::BitXor
+            | Opcode::Shl
+            | Opcode::Shr
     ));
     ((op as u64) << 32) | dst.0 as u64
 }
@@ -402,6 +416,10 @@ pub struct EnumPayloadIndex {
 /// Mark explicit field indices in field instructions.
 pub const FIELD_INDEX_FLAG: u64 = 1 << 63;
 
+/// Mark a field read whose value the function takes, and so must free or pass on: a tensor that
+/// the body of a closure moves out of the closure.
+pub const FIELD_TAKEN_FLAG: u64 = 1 << 62;
+
 /// Field identity belongs in the immediate, never in a register operand.
 pub fn encode_field_index(index: usize) -> u64 {
     FIELD_INDEX_FLAG | u64::from(u32::try_from(index).expect("a field index must fit in u32"))
@@ -414,7 +432,13 @@ pub fn decode_field_index(imm: u64) -> usize {
         0,
         "a field instruction must carry FIELD_INDEX_FLAG"
     );
-    usize::try_from(imm & !FIELD_INDEX_FLAG).expect("a field index must fit in usize")
+    usize::try_from(imm & !(FIELD_INDEX_FLAG | FIELD_TAKEN_FLAG))
+        .expect("a field index must fit in usize")
+}
+
+/// Whether a field read takes the value it reads (`FIELD_TAKEN_FLAG`).
+pub fn field_is_taken(imm: u64) -> bool {
+    imm & FIELD_TAKEN_FLAG != 0
 }
 
 impl EnumPayloadIndex {
@@ -568,6 +592,10 @@ pub const TRANSFER_SOURCE_BORROWED_FOR_CALL: u32 = 1 << 28;
 /// `Opcode::TensorPad`'s `imm`: pad each axis (`t.pad(shape)`), not the flat row order.
 pub const TENSOR_PAD_EACH_AXIS: u64 = 1;
 
+/// `Opcode::TensorReshape`'s `imm`: `t.broadcast(shape)`, a view whose repeated axes have a
+/// stride of 0.
+pub const TENSOR_RESHAPE_BROADCAST: u64 = 1;
+
 /// `Opcode::TensorDrop`'s `imm`: `operand2` is the moved flag.
 pub const TENSOR_DROP_FLAG: u64 = 1;
 /// `Opcode::TensorDrop`'s `imm`: the tensor is a field of a struct being dropped.
@@ -626,6 +654,7 @@ impl Opcode {
             88 => VectorSplat,
             89 => VectorInsert,
             90 => TaskTakes,
+            91 => Panic,
             8 => Call,
             9 => Ret,
             10 => Matmul,

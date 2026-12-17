@@ -1,0 +1,25 @@
+// Field `b` of `s3` gets an `i64` that the program reads through `id(&x2)`. The program then
+// borrows `x2` as `&mut` and prints `s3.b`. The fuzzer found it (seed 3, program 543).
+//
+// RUST: accepts
+// VX: E4003
+// DIFFERS: bug #5191: Vx says that `s3` borrows `x2`, but `s3` holds only `i64` values. A
+//   plain `let k = *id(&x2);` does not keep the borrow.
+struct S {
+  a : i64,
+  b : i64,
+}
+
+fn id(a : &i64) -> &i64 {
+  return a;
+}
+
+fn main() -> i32 {
+  let mut x2 = 6i64;
+  let mut s3 = S {
+    a : 8i64, b : *id(&x2)
+  };
+  let mut m5 = &mut x2;
+  println!("{}", s3.b);
+  return 0;
+}

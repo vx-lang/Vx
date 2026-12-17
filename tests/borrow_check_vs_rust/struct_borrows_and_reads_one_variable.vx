@@ -1,0 +1,20 @@
+// A struct value borrows `x2` in field `p` and copies `x2` into field `n`. The program then
+// takes a `&mut` borrow of `x2` and reads through `p`. The fuzzer found it (seed 2, program
+// 107).
+//
+// RUST: E0502
+// VX: E4003
+struct R {
+  p : &i64,
+  n : i64,
+}
+
+fn main() -> i32 {
+  let mut x2 = 3i64;
+  let mut q3 = R {
+    p : &x2, n : x2
+  };
+  let mut m4 = &mut x2;
+  println!("{}", *q3.p);
+  return 0;
+}

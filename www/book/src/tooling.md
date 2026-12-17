@@ -16,6 +16,7 @@
 | `--emit-interface` | Serialize this module's import interface to a `.vxlib` |
 | `--audit` | Parse and typecheck, then print each fact that the compiler trusts without a proof, and each use of trusted code such as `unsafe` and `mlir!` |
 | `--audit-library` | `--audit`, and also each use of trusted code in `core` and `std` |
+| `--prove-library-invariants` | Also prove the invariants of the types of `core` and `std`, such as `0 <= len && len <= capacity` of `Vec` ([Contracts and verification](contracts.md#type-invariants)) |
 | `--emit-ptx` | Write the GPU kernels of the program as one PTX file. A `.json` file beside it gives the parameters of each kernel |
 | `--emit-msl` | Write the Apple GPU kernels of the program as one Metal Shading Language file, and a `.json` file beside it |
 
@@ -36,6 +37,23 @@ Optimization is `-O0` through `-O3`, defaulting to `-O0`.
 | `--legacy-codegen` | Generate code with the second code generator, which walks the syntax tree. The tests check that both code generators print the same |
 
 For each `-f` feature, the last flag on the command line wins.
+
+## Profile-guided optimization
+
+A profile tells the optimizer which code runs often. With the counts, LLVM inlines the hot calls
+and puts the code that never ran out of the way. The program does not need any marks in its
+source.
+
+1. Build the program with counters: `vxc --profile-generate -O2 --action emit-exe program.vx -o program`.
+1. Run it on typical input. It writes its counts to `default_<n>.profraw` when it ends.
+   `LLVM_PROFILE_FILE` gives another name.
+1. Merge the counts into one profile: `llvm-profdata merge -o program.profdata default_*.profraw`.
+1. Build the program with the profile: `vxc --profile-use=program.profdata -O2 --action emit-exe program.vx -o program`.
+
+Both builds need the same `vxc` and the same flags. When the code changed after you made the
+profile, `vxc` names the functions that changed, and they get no counts. With `-c`, `--profile-generate`
+prints what the link of the object needs: link with `clang -fprofile-generate`, or add LLVM's
+profile runtime to the link.
 
 ## Hardware and machine models
 
@@ -112,10 +130,10 @@ needs a major one. Anything else is a patch.
 vx-api diff old/lib.vxlib new/lib.vxlib
 ```
 
-Only the `pub` functions and methods count, because a program cannot call the others. So a change
-to a private function is a patch, and a function that loses `pub` needs a major release. Each struct
-and enum counts, because types have no level yet. The tool cannot see traits, data-carrying enums,
-constants or the bounds of generic parameters, because a `.vxlib` does not hold them.
+Only the `pub` functions, methods, structs and enums count, because a program cannot call or name
+the others. So a change to a private function or struct is a patch, and an item that loses `pub`
+needs a major release. The tool cannot see traits, data-carrying enums, constants or the bounds of
+generic parameters, because a `.vxlib` does not hold them.
 
 ## The other tools
 

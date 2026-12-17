@@ -181,7 +181,7 @@ impl FnEmit<'_> {
             crate::bytecode::IMM_BLOCK_BOUND => " {vx.parallel_bbound}",
             _ => "",
         };
-        if let Some(slot_kind) = self.slot_of.get(ins.operand1.0 as usize).cloned().flatten() {
+        if let Some(mut slot_kind) = self.slot_of.get(ins.operand1.0 as usize).cloned().flatten() {
             // A tensor can come in a memref of another layout: cast it to the slot's.
             let val = if let Slot::Memref(SlotValue::Tensor(mt)) = &slot_kind {
                 let src = self
@@ -190,7 +190,14 @@ impl FnEmit<'_> {
                     .cloned()
                     .flatten()
                     .ok_or(crate::emitter_gap!())?;
-                self.cast_memref_value(&format!("ts{_idx}"), &val, &src, mt)?
+                let mt = match self.slot_for_a_broadcast(ins.operand1.0 as usize, &slot, mt, &src) {
+                    Some(viewed) => {
+                        slot_kind = Slot::Memref(SlotValue::Tensor(viewed.clone()));
+                        viewed
+                    }
+                    None => mt.clone(),
+                };
+                self.cast_memref_value(&format!("ts{_idx}"), &val, &src, &mt)?
             } else {
                 val
             };
@@ -224,6 +231,40 @@ impl FnEmit<'_> {
             self.body += &format!("  memref.store {val}, {slot}[]{attr} : memref<{mt}>\n");
         }
         Ok(())
+    }
+
+    /// The type that the slot `r` of a tensor, `slot` in the MLIR, takes for `src`, when `src`
+    /// is a broadcast or a view made from one. Such a view has strides known only when the
+    /// program runs, and a slot of a plain tensor cannot hold it. So a slot that nothing has read
+    /// or written yet takes the view's layout, with its own extents. A plain tensor stored into it
+    /// later goes in with a `memref.cast`.
+    fn slot_for_a_broadcast(
+        &mut self,
+        r: usize,
+        slot: &str,
+        mt: &MemrefTy,
+        src: &MemrefTy,
+    ) -> Option<MemrefTy> {
+        let layout = src.layout()?;
+        if mt.layout().is_some()
+            || layout.strides.last() != Some(&None)
+            || src.space() != mt.space()
+            || self.body.contains(&format!("{slot}[]"))
+        {
+            return None;
+        }
+        let viewed = mt.clone().strided(vec![None; mt.dims().len()], None);
+        let plain = format!("  {slot} = memref.alloca() : memref<{mt}>\n");
+        let with_layout = format!("  {slot} = memref.alloca() : memref<{viewed}>\n");
+        if self.entry.contains(&plain) {
+            self.entry = self.entry.replacen(&plain, &with_layout, 1);
+        } else if self.body.contains(&plain) {
+            self.body = self.body.replacen(&plain, &with_layout, 1);
+        } else {
+            return None;
+        }
+        self.slot_of[r] = Some(Slot::Memref(SlotValue::Tensor(viewed.clone())));
+        Some(viewed)
     }
 
     // Load a value back from a slot, with the operation that its `Slot` needs. A struct's slot

@@ -9,11 +9,14 @@ lists what to change. Each item shows the Rust form and the Vx form.
   everything the module declares.
 - **`extern fn` exports a symbol.** An `extern fn` is exported from the object file, so C can call
   it. `pub` does not export.
-- **A function without `pub` is private to its file**, as in Rust. Write `pub fn` for a function
-  or method that another file calls. A method of a trait impl is public and takes no `pub`.
-  `pkg fn` is visible to each file of the same package, such as `std`, as `pub(crate)` is in
-  Rust. Vx has no `pub(..)`.
-  Structs, enums and traits take no `pub`: a module that imports them sees them all.
+- **An item without `pub` is private to its file**, as in Rust. Write `pub fn`, `pub struct`,
+  `pub enum`, `pub trait` or `pub const` for an item that another file names. A method of a
+  trait impl is public and takes no `pub`. `pkg` makes an item visible to each file of the same
+  package, such as `std`, as `pub(crate)` is in Rust. Vx has no `pub(..)`. A `pub { }` or
+  `pkg { }` block gives its level to each item in it, at the top of a file or in an `impl`.
+  A field without `pub` is private to its file too. `pub get len : u64` lets each file read
+  `len`, and only its own file change it. `pub get pkg set len` lets each file of the package
+  change it.
 - **No attributes.** There is no `#[derive(..)]`, `#[test]` or `#[inline]`.
 
 ## Functions and methods
@@ -23,6 +26,10 @@ lists what to change. Each item shows the Rust form and the Vx form.
 - **`self` has a type.** `fn get(&self)` is `fn get(self : &Self)`, `&mut self` is
   `self : &mut Self`, and `self` is `self : Self`. The type's own name works too:
   `self : &Point`.
+- **No lifetime markers.** `fn first<'a>(v: &'a Vec<i64>) -> &'a i64` is
+  `fn first(v : &Vec<i64>) -> &i64`, and `struct Cursor<'a>` is `struct Cursor`. The compiler
+  finds what a result borrows in the body of the function.
+  [Borrow checking in Vx](borrow-checking.md) explains how.
 - **`#[track_caller]` is a parameter.** End the parameters with `at : Caller`
   (`import core::panic;`). A call that leaves the argument out passes its own place, in
   `at.location`: a `Location` with `file`, `line` and `column`. To report the place of your own

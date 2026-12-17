@@ -8,7 +8,7 @@
 // Declares `Token`, a struct with an invariant. An `mlir!` block in this file can make a value of
 // `Token`.
 
-struct Token {
+pub struct Token {
   number : i64,
 
   invariant 0i64 <= number,

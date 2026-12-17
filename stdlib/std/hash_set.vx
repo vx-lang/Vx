@@ -27,7 +27,7 @@ extern {
 
 /// A set of values, as Rust's `HashSet`: a `HashMap` from each value to `true`. A value type
 /// needs `Hash` and `Eq`.
-struct HashSet<T> {
+pub struct HashSet<T> {
   map : HashMap<T, bool>,
 }
 

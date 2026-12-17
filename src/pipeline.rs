@@ -231,8 +231,8 @@ fn run_frontend_on(
             _ => None,
         }
     };
-    let mut warnings = timed("decl_check", || {
-        declaration_check_phase(&session, &env, whole_program_file)
+    let warnings = timed("decl_check", || {
+        declaration_check_phase(&session, &env, &modules, whole_program_file)
     })?;
     // Found before the checks rename calls to generic instances, and reported after them only if
     // they found no error, as in the driver.
@@ -246,11 +246,10 @@ fn run_frontend_on(
 
     let Checked {
         mut checks,
-        warnings: body_warnings,
+        mut warnings,
     } = timed("type_check", || {
-        type_check_phase(&mut modules, &session, &env, sched, &reported)
+        type_check_phase(&mut modules, &session, &env, sched, &reported, warnings)
     })?;
-    warnings.extend(body_warnings);
     warnings.extend(unused_functions.inner);
     let (merged_slow, merged_gen, merged_off, slow_mappings, gen_mappings) =
         timed("dedup_barrier", || deduplication_phase(&checks, &session));
@@ -615,6 +614,8 @@ struct FunctionCheck {
     /// Capacity summaries this worker produced (the function, plus any generic it was first
     /// to instantiate) -- the cross-call fold's input, collected after the parallel phase.
     capacity_summaries: Vec<crate::hir::check::capacity_fold::FnCapacitySummary>,
+    /// The types whose invariants the check did not prove, because z3 cannot run.
+    invariants_not_proved: std::collections::BTreeSet<String>,
 }
 
 // ---- Phase 3: lowering AST types to the flat GID stream ------------------------------------
@@ -968,6 +969,13 @@ pub fn build_frozen_registry_with(
                     .enum_variants
                     .entry(e.name.clone())
                     .or_insert(variants);
+                registry
+                    .enum_levels
+                    .entry(e.name.clone())
+                    .or_insert(crate::registry::TypeLevel {
+                        visibility: e.visibility,
+                        file: e.place.file.as_ref().map(crate::registry::file_name_only),
+                    });
             }
         }
     }
@@ -1000,6 +1008,10 @@ pub fn build_frozen_registry_with(
                 gid,
                 crate::registry::StructFields {
                     generics: s.generics.iter().map(|g| g.name().into()).collect(),
+                    level: crate::registry::TypeLevel {
+                        visibility: s.visibility,
+                        file: s.place.file.as_ref().map(crate::registry::file_name_only),
+                    },
                     fields: s.fields.clone(),
                 },
             );
@@ -1353,6 +1365,7 @@ fn check_one_function(
         .collect();
     let gen_structs = checker.mono.generated_structs;
     let capacity_summaries = std::mem::take(&mut checker.traffic.capacity_summaries);
+    let invariants_not_proved = std::mem::take(&mut checker.invariants_not_proved);
 
     // Lower this function's type references to the flat GID stream (Phase 3).
     emit_function_type_gids(func, &mut worker);
@@ -1365,54 +1378,65 @@ fn check_one_function(
         module_idx,
         generated_structs: gen_structs,
         capacity_summaries,
+        invariants_not_proved,
     }
 }
 
 /// The whole-program declaration checks, once, before any body is checked.
 ///
-/// Nothing about these is per-function -- they ask whether the machine model is self-consistent,
-/// reading the frozen env and no function at all -- so there is nothing here to distribute. They
-/// are the one part of the frontend this path used to skip entirely: a corpus whose declared
-/// spaces collided onto shared dispatch ids compiled here without a diagnostic while the driver
-/// refused it.
+/// Most of these read only the frozen env, so there is nothing here to distribute. They are the
+/// one part of the frontend this path used to skip entirely: a corpus whose declared spaces
+/// collided onto shared dispatch ids compiled here without a diagnostic while the driver refused
+/// it. The level check also reads `modules`, because it needs each body as the program wrote it.
 ///
 /// `file` is the one file of a one-file program. These checks look at every module at once, so
 /// a position in one of them can only be named when there is only one.
 fn declaration_check_phase(
     global_session: &std::sync::Arc<GlobalSession>,
     global_env: &GlobalAstEnv,
+    modules: &[VxModule],
     file: Option<&str>,
 ) -> Result<Vec<crate::diagnostic::Diagnostic>, PipelineError> {
     let mut worker = LocalWorkerState::new(global_session.clone());
     let mut checker = TypeChecker::new(global_env, &mut worker);
     checker.errors.file = file.map(Into::into);
     checker.check_whole_program_declarations();
+    // Each type, trait and constant that a file names, from the bodies as written.
+    checker.check_names_reach_their_items(modules);
 
-    let found: Vec<&crate::diagnostic::Diagnostic> = checker.errors.iter().collect();
-    let errors = report_errors(&found);
-    if errors > 0 {
-        return Err(PipelineError::Failed {
-            count: errors,
-            in_declarations: true,
-        });
-    }
-    Ok(found
-        .into_iter()
+    let warnings: Vec<crate::diagnostic::Diagnostic> = checker
+        .errors
+        .iter()
         .filter(|d| d.level == DiagnosticLevel::Warning)
         .cloned()
-        .collect())
+        .collect();
+    let errors: Vec<&crate::diagnostic::Diagnostic> = checker
+        .errors
+        .iter()
+        .filter(|d| d.level == DiagnosticLevel::Error)
+        .collect();
+    if !errors.is_empty() {
+        return Err(report_failed_check(&warnings, &errors, true));
+    }
+    Ok(warnings)
 }
 
-/// Report a phase's diagnostics the way the sequential driver does: warnings first, then errors,
-/// each rendered with its code and location, on stderr, so stdout stays free for the MLIR.
-/// Returns the error count.
-fn report_errors(diags: &[&crate::diagnostic::Diagnostic]) -> usize {
-    let mut errors = 0;
-    for diag in diags.iter().filter(|d| d.level == DiagnosticLevel::Error) {
-        errors += 1;
+/// Prints the diagnostics of a check that found errors, as a normal compile does: the warnings
+/// first, then the errors. They go to stderr, so that stdout stays free for the MLIR. The compile
+/// stops here, so no second compile prints the warnings again.
+fn report_failed_check(
+    warnings: &[crate::diagnostic::Diagnostic],
+    errors: &[&crate::diagnostic::Diagnostic],
+    in_declarations: bool,
+) -> PipelineError {
+    report_warnings(warnings);
+    for diag in errors {
         eprintln!("{diag}");
     }
-    errors
+    PipelineError::Failed {
+        count: errors.len(),
+        in_declarations,
+    }
 }
 
 /// Print warnings the frontend held back.
@@ -1488,13 +1512,15 @@ fn imported_errors_to_report(
 }
 
 /// Per-function checks. The whole-program declaration checks run once in
-/// [`declaration_check_phase`] before this.
+/// [`declaration_check_phase`] before this, and `warnings` holds the warnings they found. A failed
+/// check prints them with its own.
 fn type_check_phase(
     parsed_modules: &mut Vec<VxModule>,
     global_session: &std::sync::Arc<GlobalSession>,
     global_env: &GlobalAstEnv,
     sched: Schedule,
     reported: &Reported,
+    mut warnings: Vec<crate::diagnostic::Diagnostic>,
 ) -> Result<Checked, PipelineError> {
     // Resolved before the checks run, while the modules can still be read by name.
     let reported_module: Option<usize> = match reported {
@@ -1635,49 +1661,49 @@ fn type_check_phase(
         .into_iter()
         .filter(|d| d.repeat_key().is_none_or(|key| seen.insert(key)))
         .collect();
-    let mut warnings: Vec<crate::diagnostic::Diagnostic> = reported
-        .iter()
-        .filter(|d| d.level == DiagnosticLevel::Warning)
-        .map(|d| (*d).clone())
-        .collect();
-    let mut total_errors = report_errors(&reported);
-
     // The cross-call capacity fold: the one whole-program step, after the parallel phase and
     // reading only what it exported. Same core as the sequential driver, so the two frontends
     // cannot drift on what they refuse.
+    let summaries: Vec<crate::hir::check::capacity_fold::FnCapacitySummary> = check_results
+        .iter()
+        .flat_map(|c| c.capacity_summaries.iter().cloned())
+        .collect();
+    let mut fold_diags = crate::diagnostic::DiagnosticsVec::new();
+    crate::hir::check::capacity_fold::fold_cross_call_capacity(
+        &summaries,
+        global_env,
+        &mut fold_diags,
+    );
+    let found = || reported.iter().copied().chain(fold_diags.iter());
+    warnings.extend(
+        found()
+            .filter(|d| d.level == DiagnosticLevel::Warning)
+            .cloned(),
+    );
+    // One warning for the whole compile when no solver can run.
+    let not_proved: std::collections::BTreeSet<String> = check_results
+        .iter()
+        .flat_map(|c| c.invariants_not_proved.iter().cloned())
+        .collect();
+    if let Some(warning) =
+        crate::hir::check::invariant_proofs::invariants_not_proved_warning(&not_proved)
     {
-        let summaries: Vec<crate::hir::check::capacity_fold::FnCapacitySummary> = check_results
-            .iter()
-            .flat_map(|c| c.capacity_summaries.iter().cloned())
-            .collect();
-        let mut fold_diags = crate::diagnostic::DiagnosticsVec::new();
-        crate::hir::check::capacity_fold::fold_cross_call_capacity(
-            &summaries,
-            global_env,
-            &mut fold_diags,
-        );
-        let fold: Vec<&crate::diagnostic::Diagnostic> = fold_diags.iter().collect();
-        warnings.extend(
-            fold.iter()
-                .filter(|d| d.level == DiagnosticLevel::Warning)
-                .map(|d| (*d).clone()),
-        );
-        total_errors += report_errors(&fold);
+        warnings.push(crate::diagnostic::Diagnostic::warning(warning));
     }
+    let errors: Vec<&crate::diagnostic::Diagnostic> = found()
+        .filter(|d| d.level == DiagnosticLevel::Error)
+        .collect();
 
     let total_monomorphized: usize = check_results.iter().map(|c| c.monomorphs.len()).sum();
 
     chatter!(
         "Type checked bodies in parallel: {} errors, {} monomorphized variants generated",
-        total_errors,
+        errors.len(),
         total_monomorphized
     );
 
-    if total_errors > 0 {
-        return Err(PipelineError::Failed {
-            count: total_errors,
-            in_declarations: false,
-        });
+    if !errors.is_empty() {
+        return Err(report_failed_check(&warnings, &errors, false));
     }
 
     #[cfg(debug_assertions)]
@@ -1693,8 +1719,8 @@ fn type_check_phase(
     })
 }
 
-/// What the per-function checks produced: the checks themselves, and the warnings that were held
-/// back rather than printed. See [`report_warnings`].
+/// What the per-function checks produced: the checks themselves, and the warnings of all the
+/// checks, held rather than printed. See [`report_warnings`].
 struct Checked {
     checks: Vec<FunctionCheck>,
     warnings: Vec<crate::diagnostic::Diagnostic>,
@@ -2203,6 +2229,7 @@ mod gid_stream_tests {
                 module_idx: 0,
                 generated_structs: Vec::new(),
                 capacity_summaries: Vec::new(),
+                invariants_not_proved: Default::default(),
             }];
             let (_s, arena, offsets, slow, gen) = deduplication_phase(&results, &session);
             let mut streams = extract_type_streams(&mut results);
@@ -2848,6 +2875,7 @@ mod gid_stream_tests {
             &env,
             Schedule::Parallel,
             &Reported::EveryModule,
+            Vec::new(),
         )
         .expect("type check ok")
         .checks;
@@ -2888,8 +2916,14 @@ fn main() -> i32 { return 0; }
                 let session = Arc::new(GlobalSession::with_registry(1, registry));
                 let env_mods: Vec<VxModule> = modules.iter().map(|m| m.clone_signature()).collect();
                 let env = GlobalAstEnv::build(&env_mods);
-                let result =
-                    type_check_phase(&mut modules, &session, &env, sched, &Reported::EveryModule);
+                let result = type_check_phase(
+                    &mut modules,
+                    &session,
+                    &env,
+                    sched,
+                    &Reported::EveryModule,
+                    Vec::new(),
+                );
                 let outcome = match &result {
                     Ok(_) => "Ok".to_string(),
                     Err(e) => format!("{e:?}"),
@@ -3452,7 +3486,7 @@ fn main() -> i32 { return 0; }
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let srcs = [
-            ("shapes.vx", "struct Point { x: i32, y: i32 }\n"),
+            ("shapes.vx", "pub struct Point { pub x: i32, pub y: i32 }\n"),
             (
                 "user.vx",
                 "import shapes::Point;\n\
@@ -3548,6 +3582,7 @@ fn main() -> i32 { return 0; }
                     &env,
                     Schedule::Parallel,
                     &Reported::EveryModule,
+                    Vec::new(),
                 )
                 .expect("type check")
                 .checks;
