@@ -16,7 +16,9 @@ use std::rc::Rc;
 use super::*;
 
 use crate::hir;
-use crate::hir::borrow_cx::{BlockUses, StoreHolder};
+use crate::hir::borrow_cx::{
+    insert_map_shared, insert_shared, remove_map_shared, remove_shared, BlockUses, StoreHolder,
+};
 use crate::hir::env::{AssignmentTarget, BorrowRecord};
 
 /// The constant values and the scope of each, read before a statement that is a call.
@@ -443,8 +445,7 @@ impl<'a> TypeChecker<'a> {
                 {
                     terminated = true;
                     terminated_at = Some(i);
-                    // With nothing after the exit, the state would be put back unchanged.
-                    if i + 1 < body.len() {
+                    if Self::exit_leaves_code_after(i, body.len(), false) {
                         state_at_end = Some(self.save_flow_state());
                     }
                 }
@@ -465,6 +466,12 @@ impl<'a> TypeChecker<'a> {
         self.speculating = saved_speculating;
         self.borrow.exit_block();
         pass_end
+    }
+
+    /// Whether code that is checked after the exit at `index` follows it: a later statement or
+    /// the block's value. With none, the saved state would be put back unchanged.
+    pub(crate) fn exit_leaves_code_after(index: usize, stmt_count: usize, has_value: bool) -> bool {
+        index + 1 < stmt_count || has_value
     }
 
     /// What the checks after a `return`, `break` or `continue` change, but code that runs
@@ -1014,11 +1021,9 @@ impl<'a> TypeChecker<'a> {
                 .last_mut()
                 .expect("a `let` is in a scope");
             if from_literal {
-                if !here.contains(name.as_ref()) {
-                    Rc::make_mut(here).insert(name.to_string());
-                }
-            } else if here.contains(name.as_ref()) {
-                Rc::make_mut(here).remove(name.as_ref());
+                insert_shared(here, name.as_ref());
+            } else {
+                remove_shared(here, name.as_ref());
             }
             ty
         };
@@ -1031,11 +1036,9 @@ impl<'a> TypeChecker<'a> {
             .last_mut()
             .expect("a `let` is in a scope");
         if let Some(len) = text_len {
-            if here.get(name.as_ref()) != Some(&len) {
-                Rc::make_mut(here).insert(name.to_string(), len);
-            }
-        } else if here.contains_key(name.as_ref()) {
-            Rc::make_mut(here).remove(name.as_ref());
+            insert_map_shared(here, name.as_ref(), len);
+        } else {
+            remove_map_shared(here, name.as_ref());
         }
 
         // The region's device has to represent what the body builds. A type annotation, or a
@@ -1962,11 +1965,11 @@ impl<'a> TypeChecker<'a> {
         let lp = self.invariant_loops.pop().expect("pushed above");
 
         self.consteval.constraints.truncate(prev_constraints_len);
-        // The values are settled without the scope of `iter`, as they were read.
-        self.pop_scope();
         for name in &keeps {
             self.assume_invariants_of(name);
         }
+        // The values are settled without the scope of `iter`, as they were read.
+        self.pop_scope();
         self.settle_values_after_a_loop(values_before, |checker, env| {
             checker.eval_for_loop(iter, iterable, body, env)
         });
@@ -3456,21 +3459,11 @@ impl<'a> TypeChecker<'a> {
     /// the name is gone from every scope, which is exactly the case that matters.
     /// A variable without a known value hides outer variables with its name.
     pub(crate) fn consteval_scopes(&self) -> HashMap<crate::symbol::Symbol, usize> {
-        assert_eq!(self.consteval.env.len(), self.scopes.len());
-        let mut scopes: HashMap<crate::symbol::Symbol, usize> = HashMap::new();
-        for (index, (values, names)) in self.consteval.env.iter().zip(&self.scopes).enumerate() {
-            if names.len() <= scopes.len() {
-                for name in names.keys() {
-                    scopes.remove(name);
-                }
-            } else {
-                scopes.retain(|name, _| !names.contains_key(name));
-            }
+        self.fold_consteval_scopes(|scopes, index, values| {
             for name in values.keys() {
                 scopes.insert(name.clone(), index);
             }
-        }
-        scopes
+        })
     }
 
     /// Drop the compile-time value of each variable that a loop body writes, before the body
@@ -3662,23 +3655,7 @@ impl<'a> TypeChecker<'a> {
     /// The innermost constant scope holding `name`, if any. A variable without a known value
     /// hides outer variables with its name.
     fn consteval_scope_of(&self, name: &str) -> Option<usize> {
-        assert_eq!(self.consteval.env.len(), self.scopes.len());
-        for (index, (values, names)) in self
-            .consteval
-            .env
-            .iter()
-            .zip(&self.scopes)
-            .enumerate()
-            .rev()
-        {
-            if values.contains_key(name) {
-                return Some(index);
-            }
-            if names.contains_key(name) {
-                return None;
-            }
-        }
-        None
+        Self::consteval_lookup(&self.consteval.env, &self.scopes, name).map(|(index, _)| index)
     }
 
     /// Drop a variable's compile-time value. Used where something happened that the
@@ -6258,6 +6235,8 @@ fn ends_with_break() -> i32 {{
   return v;
 }
 fn caller(c : bool) -> i32 {
+  let unused_outer = 9;
+  let mut only_read = 3;
   let a = 1;
   let b = 2;
   let mut r = &a;
@@ -6267,10 +6246,99 @@ fn caller(c : bool) -> i32 {
     acc = acc + local + *r;
     r = &b;
   }
-  return acc;
+  return acc + only_read;
 }";
+        // Check the four caller tables directly right after the multi-pass `while` loop runs.
+        let tokens = crate::lexer::Lexer::new(src).tokenize();
+        let mut parsed = crate::parser::Parser::new(&tokens, src)
+            .parse()
+            .expect("the program parses");
+        let programs = vec![parsed.clone()];
+        let env = GlobalAstEnv::build(&programs);
+        let mut worker = crate::session::LocalWorkerState::new(std::sync::Arc::new(
+            crate::session::GlobalSession::new(1),
+        ));
+        let mut checker = TypeChecker::new(&env, &mut worker);
+        checker.push_scope();
+        checker.insert("c".into(), Type::Scalar(ElementType::Bool));
+        let caller_body = &mut parsed.functions[1].body;
+        // Statements 0..=6 are the six `let`s and the `while c` loop; stop before `return`.
+        for stmt in &mut caller_body[..7] {
+            checker.check_statement(stmt, &Type::Scalar(ElementType::I32), false);
+        }
+        assert!(
+            checker
+                .errors
+                .inner
+                .iter()
+                .all(|d| d.level != crate::diagnostic::DiagnosticLevel::Error),
+            "{:#?}",
+            checker.errors.inner
+        );
+
+        let declared_vars: HashSet<&str> = checker
+            .declared_vars
+            .iter()
+            .map(|(n, _)| n.as_ref())
+            .collect();
+        for expected in ["unused_outer", "only_read", "a", "b", "r", "acc", "local"] {
+            assert!(
+                declared_vars.contains(expected),
+                "missing `{expected}` in declared_vars: {declared_vars:?}"
+            );
+        }
+        assert!(!declared_vars.contains("k") && !declared_vars.contains("v"));
+
+        let declared_mut: HashSet<&str> = checker
+            .declared_mut_vars
+            .iter()
+            .map(|(n, _)| n.as_ref())
+            .collect();
+        for expected in ["only_read", "r", "acc"] {
+            assert!(
+                declared_mut.contains(expected),
+                "missing `{expected}` in declared_mut_vars: {declared_mut:?}"
+            );
+        }
+        assert!(!declared_mut.contains("k"));
+
+        for expected in ["unused_outer", "only_read", "a", "b", "r", "acc", "local"] {
+            assert!(
+                checker.declared_names.contains(expected),
+                "missing `{expected}` in declared_names"
+            );
+        }
+        assert!(!checker.declared_names.contains("k") && !checker.declared_names.contains("v"));
+
+        for expected in ["c", "a", "b", "r", "acc", "local"] {
+            assert!(
+                checker.used_vars.contains(expected),
+                "missing `{expected}` in used_vars"
+            );
+        }
+        assert!(
+            !checker.used_vars.contains("unused_outer")
+                && !checker.used_vars.contains("only_read")
+                && !checker.used_vars.contains("k")
+                && !checker.used_vars.contains("v")
+        );
+
+        // End-to-end check through `check_function`: only `unused_outer` (W1001) and `only_read`
+        // (W1004) warn, confirming the restored tables reach function-exit checks intact.
         let diagnostics = diagnostics_of(&[src]);
-        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        assert_eq!(diagnostics.len(), 2, "{diagnostics:#?}");
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.starts_with("Some(W1001)") && d.contains("unused_outer")),
+            "{diagnostics:#?}"
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.starts_with("Some(W1004)") && d.contains("only_read")),
+            "{diagnostics:#?}"
+        );
     }
 
     /// End-to-end check through `check_let_decl_stmt`: an inner block that shadows a literal

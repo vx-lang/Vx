@@ -1782,6 +1782,7 @@ impl<'a> TypeChecker<'a> {
         let d = &mut self.borrow.drops;
         d.moved_now = match d.frames.last_mut() {
             Some(FrameKind::Block(block)) => {
+                // Copy a shared frame only when the assignment below changes `stmt`.
                 if block.stmt != i {
                     Rc::make_mut(block).stmt = i;
                 }
@@ -1942,6 +1943,8 @@ impl<'a> TypeChecker<'a> {
                     .late_borrows
                     .iter()
                     .any(|l| l.holder == h && l.borrowed == j);
+                // Keep in step with the changes below: the skip is right only when setting
+                // `to_block_end` and pushing a `LateBorrow` would change nothing.
                 if block.owners[j].to_block_end && (j <= h || known) {
                     continue;
                 }
@@ -2180,6 +2183,8 @@ impl<'a> TypeChecker<'a> {
                     .insert((name.to_string(), owner_scope, path.to_vec())),
             };
         }
+        // Keep in step with the code below: a value given again to an owner that is not moved
+        // leaves `moved` at `Moved::No`, changes no field, and returns before any flag.
         if again && field.is_none() {
             if let FrameKind::Block(block) = &self.borrow.drops.frames[k] {
                 if block.owners[idx].moved == Moved::No {
@@ -2353,6 +2358,7 @@ impl<'a> TypeChecker<'a> {
                 FrameKind::Block(block) => {
                     let changes =
                         |o: &Owner| !o.hidden && !o.to_block_end && names.contains(&o.name);
+                    // The same `changes` picks the owners that the loop below changes.
                     if !block.owners.iter().any(changes) {
                         continue;
                     }
@@ -2421,6 +2427,7 @@ impl<'a> TypeChecker<'a> {
             return;
         };
         if let FrameKind::Block(block) = &mut self.borrow.drops.frames[k] {
+            // Copy a shared frame only when the `clear` below changes `fields`.
             if !block.owners[i].fields.is_empty() {
                 Rc::make_mut(block).owners[i].fields.clear();
             }
@@ -2533,6 +2540,7 @@ impl<'a> TypeChecker<'a> {
                 .iter()
                 .any(|s| matches!(s, Statement::Drop(d) if d.name.as_ref() == name))
         });
+        // `has_drop` matches the same drops that the `retain` below removes.
         if has_drop {
             if let Some(drops) = Rc::make_mut(block).edits.after.get_mut(&stmt) {
                 drops.retain(|s| !matches!(s, Statement::Drop(d) if d.name.as_ref() == name));
@@ -2816,6 +2824,7 @@ impl<'a> TypeChecker<'a> {
                 after.push(drop);
             }
         }
+        // Copy a shared frame only when the `extend` calls below add a drop.
         if rewriting && (!before.is_empty() || !after.is_empty()) {
             if let Some(BlockFrame { edits, .. }) = self
                 .borrow
@@ -3708,6 +3717,7 @@ impl<'a> TypeChecker<'a> {
         }
         for (at, s) in marked {
             if let FrameKind::Block(block) = &mut self.borrow.drops.frames[at] {
+                // Copy a shared frame only when the `insert` below adds `s`.
                 if !block.exits_in.contains(&s) {
                     Rc::make_mut(block).exits_in.insert(s);
                 }
@@ -3721,6 +3731,7 @@ impl<'a> TypeChecker<'a> {
         if tasks_blocks <= 1 {
             dropped.extend(lifetime_ends);
         }
+        // Copy a shared frame only when the `extend` below adds a drop.
         if !dropped.is_empty() {
             if let Some(BlockFrame { stmt, edits, .. }) = self
                 .borrow

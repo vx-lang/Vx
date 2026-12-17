@@ -16,6 +16,7 @@
 use super::super::*;
 use super::old_values::{OldValues, Place};
 use super::raw::expr_mentions;
+use crate::hir::borrow_cx::insert_shared;
 use crate::hir::check::else_if_uses;
 use crate::hir::check_state::{
     ComptimeCheck, ComptimeCheckProblem, ComptimeCheckProblemKind, ComptimeEvalFlow, Fact,
@@ -57,21 +58,11 @@ impl<'a> TypeChecker<'a> {
     /// The constant environment as one map, the innermost scope winning.
     /// A variable without a known value hides the values of outer variables with its name.
     pub(crate) fn consteval_snapshot(&self) -> HashMap<crate::symbol::Symbol, Value> {
-        assert_eq!(self.consteval.env.len(), self.scopes.len());
-        let mut env: HashMap<crate::symbol::Symbol, Value> = HashMap::new();
-        for (values, names) in self.consteval.env.iter().zip(&self.scopes) {
-            if names.len() <= env.len() {
-                for name in names.keys() {
-                    env.remove(name);
-                }
-            } else {
-                env.retain(|name, _| !names.contains_key(name));
-            }
+        self.fold_consteval_scopes(|env, _, values| {
             for (k, v) in values.iter() {
                 env.insert(k.clone(), v.clone());
             }
-        }
-        env
+        })
     }
 
     /// The constant values that `expr` reads: the values of the names in it. `eval_expr` runs
@@ -80,18 +71,11 @@ impl<'a> TypeChecker<'a> {
         &self,
         expr: &Expr,
     ) -> HashMap<crate::symbol::Symbol, Value> {
-        assert_eq!(self.consteval.env.len(), self.scopes.len());
         let mut values = HashMap::new();
         visit_expr(expr, &mut |e| {
             if let Expr::Identifier(id) = e {
-                for (scope_values, names) in self.consteval.env.iter().zip(&self.scopes).rev() {
-                    if let Some(value) = scope_values.get(&id.name) {
-                        values.insert(id.name.clone(), value.clone());
-                        break;
-                    }
-                    if names.contains_key(&id.name) {
-                        break;
-                    }
+                if let Some(value) = self.known_value(&id.name) {
+                    values.insert(id.name.clone(), value.clone());
                 }
             }
         });
@@ -1364,15 +1348,14 @@ impl<'a> TypeChecker<'a> {
     fn mark_bound_behind_ref(&mut self, pattern: &Pattern) {
         let mut bound = Vec::new();
         pattern_names(pattern, &mut bound);
-        if bound.is_empty() {
-            return;
-        }
         let scope = self
             .borrow
             .bound_behind_ref
             .last_mut()
             .expect("a match arm has a scope");
-        std::rc::Rc::make_mut(scope).extend(bound.iter().map(|n| n.to_string()));
+        for name in &bound {
+            insert_shared(scope, name);
+        }
     }
 
     /// E4008 when `place` is, or is part of, a name that a `match` on a reference bound. The

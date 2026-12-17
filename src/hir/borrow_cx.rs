@@ -191,6 +191,34 @@ pub(crate) fn insert_shared(set: &mut Rc<HashSet<String>>, name: &str) {
     }
 }
 
+/// Removes `name` from a set that copies of the checker state can share. The set is made
+/// unshared only when it changes.
+pub(crate) fn remove_shared(set: &mut Rc<HashSet<String>>, name: &str) {
+    if set.contains(name) {
+        Rc::make_mut(set).remove(name);
+    }
+}
+
+/// Maps `name` to `value` in a map that copies of the checker state can share. The map is made
+/// unshared only when it changes.
+pub(crate) fn insert_map_shared<V: PartialEq + Clone>(
+    map: &mut Rc<HashMap<String, V>>,
+    name: &str,
+    value: V,
+) {
+    if map.get(name) != Some(&value) {
+        Rc::make_mut(map).insert(name.to_string(), value);
+    }
+}
+
+/// Removes `name` from a map that copies of the checker state can share. The map is made
+/// unshared only when it changes.
+pub(crate) fn remove_map_shared<V: Clone>(map: &mut Rc<HashMap<String, V>>, name: &str) {
+    if map.contains_key(name) {
+        Rc::make_mut(map).remove(name);
+    }
+}
+
 /// Keeps only the names of a shared set that `keep` accepts. The set is made unshared only when
 /// it changes.
 pub(crate) fn retain_shared(set: &mut Rc<HashSet<String>>, keep: impl Fn(&String) -> bool) {

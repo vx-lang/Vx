@@ -174,6 +174,7 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "optimizations/pass/gpu_kernel_in_main_on_the_ast_code_generator.vx", // needs --machine
         "optimizations/pass/gpu_register_tensor_stays_in_registers.vx",       // needs --machine
         "optimizations/pass/register_tensor_loops_are_unrolled.vx",           // needs --machine
+        "optimizations/pass/for_loop_range_bound_shadowed_by_loop_variable_unrolls.vx", // needs --machine
         "optimizations/pass/gpu_kernel_stack_slots_keep_their_order.vx",      // needs --machine
         "optimizations/pass/across_loops_run_in_order_on_the_cpu.vx",         // needs --machine
         "optimizations/pass/block_matmul.vx",                                 // needs --machine

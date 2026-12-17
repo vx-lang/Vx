@@ -22,7 +22,7 @@
 // parameter that threaded through ~36 checker signatures (#279 R3).
 //
 //===----------------------------------------------------------------------===//
-use crate::hir::borrow_cx::{insert_shared, retain_shared};
+use crate::hir::borrow_cx::{insert_shared, remove_shared, retain_shared};
 use crate::syntax::*;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -1273,6 +1273,71 @@ impl<'a> TypeChecker<'a> {
             depth,
             "the compile-time values lost step with the scopes"
         );
+        assert_eq!(
+            self.borrow.moved_vars.len(),
+            depth,
+            "the moved marks lost step with the scopes"
+        );
+        assert_eq!(
+            self.borrow.mutable_vars.len(),
+            depth,
+            "the `mut` bindings lost step with the scopes"
+        );
+        assert_eq!(
+            self.borrow.bound_behind_ref.len(),
+            depth,
+            "the names bound behind a reference lost step with the scopes"
+        );
+    }
+
+    /// The compile-time value of `name` and the index of its scope, innermost scope first.
+    /// A variable without a known value hides the values of outer variables with its name.
+    pub(crate) fn consteval_lookup<'v>(
+        values: &'v [crate::hir::scope_values::ScopeValues],
+        scopes: &[Rc<HashMap<crate::symbol::Symbol, (Type, Topology)>>],
+        name: &str,
+    ) -> Option<(usize, &'v Value)> {
+        assert_eq!(values.len(), scopes.len());
+        for (index, (scope_values, names)) in values.iter().zip(scopes).enumerate().rev() {
+            if let Some(value) = scope_values.get(name) {
+                return Some((index, value));
+            }
+            if names.contains_key(name) {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// The compile-time value of `name`, if the checker knows it.
+    pub(crate) fn known_value(&self, name: &str) -> Option<&Value> {
+        Self::consteval_lookup(&self.consteval.env, &self.scopes, name).map(|(_, value)| value)
+    }
+
+    /// One map over every scope, outermost first. Before `on_scope` sees a scope, the map loses
+    /// the names that the scope declares: a variable without a known value hides outer ones.
+    pub(crate) fn fold_consteval_scopes<T>(
+        &self,
+        mut on_scope: impl FnMut(
+            &mut HashMap<crate::symbol::Symbol, T>,
+            usize,
+            &crate::hir::scope_values::ScopeValues,
+        ),
+    ) -> HashMap<crate::symbol::Symbol, T> {
+        assert_eq!(self.consteval.env.len(), self.scopes.len());
+        let mut out = HashMap::new();
+        for (index, (values, names)) in self.consteval.env.iter().zip(&self.scopes).enumerate() {
+            // Walk the smaller of the two maps.
+            if names.len() <= out.len() {
+                for name in names.keys() {
+                    out.remove(name);
+                }
+            } else {
+                out.retain(|name, _| !names.contains_key(name));
+            }
+            on_scope(&mut out, index, values);
+        }
+        out
     }
 
     /// The depth to which a borrow held by `name` lasts: one past the innermost scope that
@@ -1413,9 +1478,7 @@ impl<'a> TypeChecker<'a> {
             retain_shared(moved, |place| *place != name && !place.starts_with(&prefix));
         }
         if let Some(bound) = self.borrow.bound_behind_ref.last_mut() {
-            if bound.contains(&name) {
-                Rc::make_mut(bound).remove(&name);
-            }
+            remove_shared(bound, &name);
         }
         // Nor do the facts about the old one, such as an outer `y == 1` under `Some(y)`.
         self.forget_value_facts_about(&name);
@@ -1769,8 +1832,8 @@ impl<'a> TypeChecker<'a> {
         if let Some(set) = self.borrow.mutable_vars.get_mut(scope) {
             if is_mut {
                 insert_shared(set, name);
-            } else if set.contains(name) {
-                Rc::make_mut(set).remove(name);
+            } else {
+                remove_shared(set, name);
             }
         }
     }
@@ -2593,11 +2656,6 @@ impl<'a> TypeChecker<'a> {
         let prev_declared_vars = std::mem::take(&mut self.declared_vars);
         let prev_declared_mut_vars = std::mem::take(&mut self.declared_mut_vars);
         self.assert_scope_tables_in_step();
-        // The body starts with only the base scope, and sees none of the caller's `let`s.
-        let prev_literal_typed_lets =
-            std::mem::replace(&mut self.literal_typed_lets, vec![Rc::default()]);
-        let prev_string_literal_lets =
-            std::mem::replace(&mut self.string_literal_lets, vec![Rc::default()]);
         let prev_changed_vars = std::mem::take(&mut self.changed_vars);
         // The same for `unsafe`: a generic body is checked at the call that needs it, which may
         // be inside the caller's `unsafe` block, but the body is not inside that block.
@@ -2612,6 +2670,13 @@ impl<'a> TypeChecker<'a> {
         let outer_mutable = self.borrow.mutable_vars.split_off(1);
         let outer_bound = self.borrow.bound_behind_ref.split_off(1);
         let outer_consteval = self.consteval.env.split_off(1);
+        // A `let` is only in a function body, so the base scope holds none to show the body.
+        assert!(
+            self.literal_typed_lets[0].is_empty() && self.string_literal_lets[0].is_empty(),
+            "a `let` is in the base scope"
+        );
+        let outer_literal_typed = self.literal_typed_lets.split_off(1);
+        let outer_string_literal = self.string_literal_lets.split_off(1);
         // Nor is the body inside a closure of the caller, so its variables are not captures.
         let outer_closure_depths = std::mem::take(&mut self.mono.closure_depths);
         let outer_captures = std::mem::take(&mut self.mono.closure_captures_stack);
@@ -2632,17 +2697,11 @@ impl<'a> TypeChecker<'a> {
                 Rc::make_mut(self.scopes.last_mut().unwrap()).insert(name.clone(), v.clone());
             }
             // A variable of the caller without a known value hides an outer constant.
-            for (values, scope) in outer_consteval.iter().zip(&outer_scopes).rev() {
-                if let Some(v) = values.get(&name) {
-                    let innermost = self.consteval.env.len() - 1;
-                    self.consteval
-                        .scope_values_mut(innermost)
-                        .insert(name, v.clone());
-                    break;
-                }
-                if scope.contains_key(&name) {
-                    break;
-                }
+            if let Some((_, v)) = Self::consteval_lookup(&outer_consteval, &outer_scopes, &name) {
+                let innermost = self.consteval.env.len() - 1;
+                self.consteval
+                    .scope_values_mut(innermost)
+                    .insert(name, v.clone());
             }
         }
 
@@ -2893,8 +2952,8 @@ impl<'a> TypeChecker<'a> {
         self.borrow.mutable_vars.extend(outer_mutable);
         self.borrow.bound_behind_ref.extend(outer_bound);
         self.consteval.env.extend(outer_consteval);
-        self.literal_typed_lets = prev_literal_typed_lets;
-        self.string_literal_lets = prev_string_literal_lets;
+        self.literal_typed_lets.extend(outer_literal_typed);
+        self.string_literal_lets.extend(outer_string_literal);
         self.assert_scope_tables_in_step();
         self.mono.closure_depths = outer_closure_depths;
         self.mono.closure_captures_stack = outer_captures;
