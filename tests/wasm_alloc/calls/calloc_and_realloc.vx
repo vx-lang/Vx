@@ -1,0 +1,17 @@
+import std::libc;
+
+extern fn take_calloc(n : usize, size : usize) -> *mut i8 {
+  return unsafe { calloc(n, size) };
+}
+
+extern fn take_realloc(p : *mut i8, n : usize) -> *mut i8 {
+  return unsafe { realloc(p, n) };
+}
+
+extern fn take_aligned(align : usize, n : usize) -> *mut i8 {
+  return unsafe { aligned_alloc(align, n) };
+}
+
+extern fn take_free(p : *mut i8) -> void {
+  unsafe { free(p); }
+}

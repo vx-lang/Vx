@@ -1,0 +1,9 @@
+// The wasm32 sizes do not change x86-64, where C's size_t has 64 bits.
+// RUN: cat tests/wasm_alloc/calls/*.vx > %t.vx
+// RUN: vxc %t.vx --host tests/backend/pass/hosts/host_x86_64.vx --emit-llvm | mlir-translate --mlir-to-llvmir | FileCheck %s
+// CHECK-DAG: declare ptr @malloc(i64
+// CHECK-DAG: declare ptr @calloc(i64{{[^,]*}}, i64
+// CHECK-DAG: declare ptr @realloc(ptr{{[^,]*}}, i64
+// CHECK-DAG: declare ptr @aligned_alloc(i64{{[^,]*}}, i64
+// CHECK-DAG: declare void @free(ptr
+// CHECK-DAG: declare i64 @write(i32{{[^,]*}}, ptr{{[^,]*}}, i64
