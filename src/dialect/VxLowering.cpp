@@ -8374,14 +8374,26 @@ static Value allocateHostBlock(OpBuilder &b, Location loc, ModuleOp module,
     Value one = b.create<arith::ConstantIntOp>(loc, i64, 1);
     Value allOnes = b.create<arith::ConstantIntOp>(loc, i64, -1);
     Value mask = b.create<arith::SubIOp>(loc, align, one);
-    // A size near 2^64, such as -1, must not wrap to 0 and get a small block.
-    // A saturated size is too large, so aligned_alloc gives null.
-    Value sum = LLVM::UAddSat::create(b, loc, bytes, mask);
-    Value rounded = b.create<arith::AndIOp>(
-        loc, sum, b.create<arith::XOrIOp>(loc, mask, allOnes));
-    return callCFunction(b, loc,
-                         LLVM::lookupOrCreateAlignedAllocFn(b, module, i64),
-                         {align, rounded});
+    // ~mask is the largest aligned size. Reject larger requests before
+    // rounding can wrap them to zero.
+    Value limit = b.create<arith::XOrIOp>(loc, mask, allOnes);
+    Value fits =
+        b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ule, bytes, limit);
+    auto choice = b.create<scf::IfOp>(
+        loc, fits,
+        [&](OpBuilder &b, Location loc) {
+          Value sum = b.create<arith::AddIOp>(loc, bytes, mask);
+          Value rounded = b.create<arith::AndIOp>(loc, sum, limit);
+          auto fn = LLVM::lookupOrCreateAlignedAllocFn(b, module, i64);
+          b.create<scf::YieldOp>(loc,
+                                 callCFunction(b, loc, fn, {align, rounded}));
+        },
+        [&](OpBuilder &b, Location loc) {
+          Type ptr = LLVM::LLVMPointerType::get(b.getContext());
+          Value null = LLVM::ZeroOp::create(b, loc, ptr);
+          b.create<scf::YieldOp>(loc, null);
+        });
+    return choice.getResult(0);
   };
   return chooseByAlignment(b, loc, align, withMalloc, withAlignedAlloc);
 }
