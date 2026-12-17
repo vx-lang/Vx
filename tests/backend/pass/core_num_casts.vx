@@ -1,3 +1,15 @@
+//===- core_num_casts.vx - Vx Compiler ----------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Signed and unsigned integers have cast_unsigned and cast_signed methods
+// that match Rust behavior.
+//
+// EXPECT: done
+
 import core::num;
 import std::googletest;
 
@@ -259,5 +271,6 @@ fn main() -> i32 {
   check_u16();
   check_u32();
   check_u64();
+  print("done");
   return 0;
 }
