@@ -1152,15 +1152,16 @@ impl<'a> TypeChecker<'a> {
                         return true;
                     }
                     let not_kept = self.not_kept_by(fc.name.as_ref());
+                    let held_flow = match flow {
+                        ValuePart::Stored => ValuePart::Stored,
+                        _ => ValuePart::HeldOnly,
+                    };
                     for (i, arg) in fc.args.iter().enumerate() {
                         match summary.flow_of(i) {
                             ArgFlow::Into => self.visit_value_parts_with(arg, flow, visit, skipped),
-                            ArgFlow::HeldOnly => self.visit_value_parts_with(
-                                arg,
-                                ValuePart::HeldOnly,
-                                visit,
-                                skipped,
-                            ),
+                            ArgFlow::HeldOnly => {
+                                self.visit_value_parts_with(arg, held_flow, visit, skipped)
+                            }
                             ArgFlow::NotInResult if i < 32 && (not_kept & (1u32 << i)) != 0 => {
                                 skipped(arg);
                             }
