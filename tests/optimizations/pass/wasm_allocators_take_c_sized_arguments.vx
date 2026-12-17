@@ -2,6 +2,8 @@
 // REQUIRES: llvm-webassembly
 // RUN: cat tests/wasm_alloc/calls/*.vx > %t.vx
 // RUN: vxc %t.vx --host tests/wasm_alloc/host.vx --emit-llvm | mlir-translate --mlir-to-llvmir | FileCheck %s --implicit-check-not=vx_stderr_write
+// LLVM checks the checked wrappers when it builds the object file.
+// RUN: vxc %t.vx --host tests/wasm_alloc/host.vx --action emit-obj -o %t.o
 // RUN: vxc tests/optimizations/pass/gpu_only_function_gets_a_host_stub.vx --host tests/wasm_alloc/host.vx --machine fleet/a100-40.vx --emit-llvm | mlir-translate --mlir-to-llvmir | FileCheck %s --check-prefix=GPU # flat-codegen
 // GPU-DAG: declare i32 @write(i32{{[^,]*}}, ptr{{[^,]*}}, i32
 // CHECK-DAG: declare ptr @malloc(i32
