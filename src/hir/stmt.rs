@@ -1146,9 +1146,12 @@ impl<'a> TypeChecker<'a> {
             self.consteval.add_facts(copies);
         } else if !crate::hir::check::raw::expr_mentions(&value, name.as_ref()) {
             // A call can change its arguments. Re-evaluating it in a later proof would use
-            // their new values, not the values from when the result was returned.
+            // their new values, not the values from when the result was returned. A `&mut`
+            // argument for a `&` parameter becomes a `&`, which the call cannot change.
             let changes_an_argument = matches!(&value, Expr::FunctionCall(c)
-                if c.args.iter().any(|a| self.call_may_change_argument(a)));
+            if c.args.iter().enumerate().any(|(i, a)| {
+                self.call_may_change_argument(a) && !self.parameter_is_shared(&c.name, i)
+            }));
             // A fact reads each variable as it is after the `let`. A variable that the value
             // read before a call in the value changed it had another value at the read.
             let read_before_a_change = self.variables_read_before_a_change(&value);
@@ -1245,6 +1248,13 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// Whether a call can change the value behind the argument `arg`: a `&mut` or a pointer.
+    /// Whether the parameter `i` of the function `name` is a `&`.
+    fn parameter_is_shared(&self, name: &crate::symbol::Symbol, i: usize) -> bool {
+        self.declared_callee(name)
+            .and_then(|(params, _, _)| params.get(i))
+            .is_some_and(|(_, ty)| matches!(ty, Type::Borrow { is_mut: false, .. }))
+    }
+
     fn call_may_change_argument(&self, arg: &Expr) -> bool {
         matches!(arg, Expr::Borrow(b) if b.is_mut)
             || matches!(
@@ -3914,6 +3924,19 @@ impl<'a> TypeChecker<'a> {
                 c.args[1] = *sub(&c.args[1]);
                 Expr::FunctionCall(c)
             }
+            // A read `v[i]` of a `Vec` is a call of `get`, and it reads the element `v[i]`, as a
+            // read of a tensor does.
+            Expr::FunctionCall(c) if self.vec_element_read(c).is_some() => {
+                let Some(Expr::IndexAccess(mut read)) = self.vec_element_read(c) else {
+                    unreachable!("the guard found an element read");
+                };
+                read.index = sub(&read.index);
+                Expr::IndexAccess(read)
+            }
+            // `v.len()` in a `requires` is the field `v.len`, as the `ensures` of `len` says.
+            Expr::MethodCall(m) if self.vec_len_of_a_method(m).is_some() => {
+                self.vec_len_of_a_method(m).expect("the guard found it")
+            }
             Expr::FunctionCall(c) => {
                 let result = Expr::Identifier(IdentifierExpr {
                     name: format!("$call_{}", calls.count).into(),
@@ -4215,7 +4238,12 @@ impl<'a> TypeChecker<'a> {
                     }
                 }
             }
-            return match self.check_expr_type_probe(expr) {
+            // An element of a `Vec` has the type of its elements, as for a tensor.
+            let vec_element = match expr {
+                Expr::IndexAccess(access) => self.vec_element_type(&access.base),
+                _ => None,
+            };
+            return match vec_element.unwrap_or_else(|| self.check_expr_type_probe(expr)) {
                 Type::Scalar(e) if e.int_bits().is_some() && e != ElementType::Bool => {
                     Some((e, self.is_a_part_of_a_parameter(expr)))
                 }

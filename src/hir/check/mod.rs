@@ -59,4 +59,5 @@ pub mod thread_safety;
 pub mod transfer;
 pub mod type_invariants;
 pub mod unused_functions;
+pub mod vec_elements;
 pub mod views;
