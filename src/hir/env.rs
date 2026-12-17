@@ -1220,7 +1220,13 @@ impl<'a> TypeChecker<'a> {
         }
         let depth = self.scopes.len();
         let mut declared_here = std::collections::HashSet::new();
-        if let Some(vars) = self.scopes.pop() {
+        let popped = self.scopes.pop();
+        // Every stack of scopes ends the scope together, before a drop at its end is checked.
+        self.borrow.moved_vars.pop();
+        self.borrow.mutable_vars.pop();
+        self.borrow.bound_behind_ref.pop();
+        self.consteval.env.pop();
+        if let Some(vars) = popped {
             self.pointer_facts_end_scope(&vars);
             // After the scope, the name is an outer variable, or no variable. The value of an
             // integer variable keeps its facts under a new name. Then one pass over the facts
@@ -1232,10 +1238,6 @@ impl<'a> TypeChecker<'a> {
             declared_here = vars.into_keys().collect();
         }
         self.show_hidden_parameters_again(depth);
-        self.borrow.moved_vars.pop();
-        self.borrow.mutable_vars.pop();
-        self.borrow.bound_behind_ref.pop();
-        self.consteval.env.pop();
         self.literal_typed_lets.retain(|_, d| *d + 1 < depth);
         self.string_literal_lets.retain(|_, (d, _)| *d + 1 < depth);
         self.borrow.unshadow(depth);
@@ -2584,6 +2586,7 @@ impl<'a> TypeChecker<'a> {
         let prev_unsafe_op_seen = std::mem::take(&mut self.unsafe_op_seen);
         // A generic body is checked at its first call, inside the caller's scopes. The body must
         // not see the caller's variables, so only the base scope stays.
+        assert_eq!(self.consteval.env.len(), self.scopes.len());
         let outer_scopes = self.scopes.split_off(1);
         let outer_moved = self.borrow.moved_vars.split_off(1);
         let outer_mutable = self.borrow.mutable_vars.split_off(1);
@@ -2611,7 +2614,8 @@ impl<'a> TypeChecker<'a> {
                     .unwrap()
                     .insert(name.clone(), v.clone());
             }
-            if let Some(v) = outer_consteval.iter().rev().find_map(|s| s.get(&name)) {
+            if let Some((_, v)) = Self::consteval_lookup_in(&outer_consteval, &outer_scopes, &name)
+            {
                 let innermost = self.consteval.env.len() - 1;
                 self.consteval
                     .scope_values_mut(innermost)

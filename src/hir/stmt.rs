@@ -893,11 +893,13 @@ impl<'a> TypeChecker<'a> {
         self.current_assignment_target = AssignmentTarget::None;
         self.borrow.end_let();
 
+        let innermost = self.consteval.env.len() - 1;
         if let Some(val) = self.eval_expr(expr, &self.consteval_values_for(expr)) {
-            let innermost = self.consteval.env.len() - 1;
             self.consteval
                 .scope_values_mut(innermost)
                 .insert(name.to_string().into(), val);
+        } else {
+            self.consteval.forget_value(innermost, name.as_ref());
         }
 
         // The binding records no tile when its memory is already recorded. A `transfer(..)`
@@ -1762,6 +1764,12 @@ impl<'a> TypeChecker<'a> {
         if next_fn.is_some() {
             self.drops_bind_loop_item(iter, body, &iter_ty);
         }
+        // What is known before the body is walked, and where each name lives. Both are
+        // needed after: the walk folds one iteration's worth of assignments into the
+        // environment, and settling that up requires the state it started from. They are
+        // taken before `iter` exists, so the bounds of `for i in 0..i` read the outer `i`.
+        let before = self.consteval_snapshot();
+        let scopes = self.consteval_scopes();
         self.insert(iter.clone(), iter_ty); // Still assuming i64 for most things, but it works for our current test cases.
 
         // A range loop constrains its induction variable: `for i in a..b` gives
@@ -1862,11 +1870,6 @@ impl<'a> TypeChecker<'a> {
         }
         let (pass_bases, without_clauses, keeps) = self.assume_loop_invariants(invariants, body);
 
-        // What is known before the body is walked, and where each name lives. Both are
-        // needed after: the walk folds one iteration's worth of assignments into the
-        // environment, and settling that up requires the state it started from.
-        let before = self.consteval_snapshot();
-        let scopes = self.consteval_scopes();
         self.forget_values_a_loop_writes(body);
 
         let marks_before = self.moved_snapshot();
@@ -1945,18 +1948,18 @@ impl<'a> TypeChecker<'a> {
         }
         let lp = self.invariant_loops.pop().expect("pushed above");
 
+        // The scope of the loop ends first. Its variables hide no outer variable after it.
+        self.consteval.constraints.truncate(prev_constraints_len);
+        self.pop_scope();
         let mut after = before.clone();
         let ran = self.run_loop_for_consteval(&mut after, |checker, env| {
             checker.eval_for_loop(iter, iterable, body, env)
         });
         self.settle_loop_consteval(&before, &scopes, ran, &after);
         self.report_steps_exceeded(&loop_span);
-
-        self.consteval.constraints.truncate(prev_constraints_len);
         for name in &keeps {
             self.assume_invariants_of(name);
         }
-        self.pop_scope();
         self.borrow.forget(&iterable_borrows);
         if let (true, Some(exit), Some((lo, hi))) = (ordered, exit, exit_range) {
             self.add_facts_after_a_for_loop(&lp, iter, exit, lo, hi);
@@ -2278,17 +2281,17 @@ impl<'a> TypeChecker<'a> {
         }
         let lp = self.invariant_loops.pop().expect("pushed above");
 
+        // The scope of the loop ends first. Its variables hide no outer variable after it.
+        self.consteval.constraints.truncate(prev_constraints_len);
+        self.pop_scope();
         let mut after = before.clone();
         let ran =
             self.run_loop_for_consteval(&mut after, |checker, env| checker.eval_loop(body, env));
         self.settle_loop_consteval(&before, &scopes, ran, &after);
         self.report_steps_exceeded(&loop_span);
-
-        self.consteval.constraints.truncate(prev_constraints_len);
         for name in &keeps {
             self.assume_invariants_of(name);
         }
-        self.pop_scope();
         // A loop with no `break` never ends, so no code after it runs.
         if lp.breaks {
             self.add_facts_after_a_loop(&lp, &HashMap::new());
@@ -3456,15 +3459,24 @@ impl<'a> TypeChecker<'a> {
         in_place
     }
 
-    /// Which constant scope each known name currently lives in, innermost winning.
+    /// Which constant scope each known name currently lives in, innermost winning. An inner
+    /// variable with no known value hides the outer ones.
     ///
     /// Taken before a loop body is type checked, so that a variable the single pass drops
     /// can still be put back afterwards. `consteval_scope_of` could not find it by then:
     /// the name is gone from every scope, which is exactly the case that matters.
     pub(crate) fn consteval_scopes(&self) -> HashMap<crate::symbol::Symbol, usize> {
+        assert_eq!(self.consteval.env.len(), self.scopes.len());
         let mut scopes = HashMap::new();
-        for (index, scope) in self.consteval.env.iter().enumerate() {
-            for name in scope.keys() {
+        for (index, (values, names)) in self.consteval.env.iter().zip(&self.scopes).enumerate() {
+            if names.len() <= scopes.len() {
+                for name in names.keys() {
+                    scopes.remove(name);
+                }
+            } else {
+                scopes.retain(|name, _| !names.contains_key(name));
+            }
+            for name in values.keys() {
                 scopes.insert(name.clone(), index);
             }
         }
@@ -3617,12 +3629,10 @@ impl<'a> TypeChecker<'a> {
         );
     }
 
-    /// The innermost constant scope holding `name`, if any.
+    /// The scope that holds the known value of `name`, if it has one. An inner variable with
+    /// the same name and no known value hides the outer ones.
     fn consteval_scope_of(&self, name: &str) -> Option<usize> {
-        self.consteval
-            .env
-            .iter()
-            .rposition(|env| env.contains_key(name))
+        self.consteval_lookup(name).map(|(scope, _)| scope)
     }
 
     /// Drop a variable's compile-time value. Used where something happened that the
@@ -3867,12 +3877,7 @@ impl<'a> TypeChecker<'a> {
         if self.consteval.comptime_depth > 0 && !is_verified {
             return;
         }
-        let mut tmp_env = HashMap::new();
-        for env in &self.consteval.env {
-            for (k, v) in env.iter() {
-                tmp_env.insert(k.clone(), v.clone());
-            }
-        }
+        let tmp_env = self.consteval_snapshot();
         // Each assert has its own loop budget. Each evaluation has its own call budget.
         let outer_steps = self.consteval.loop_steps.replace(0);
         let eval_res = self.eval_expr(expr, &tmp_env);
@@ -5981,5 +5986,148 @@ mod proof_cache_tests {
                 "shadowing must discard cached parameter ranges"
             );
         });
+    }
+}
+
+#[cfg(test)]
+mod hidden_constant_tests {
+    use super::*;
+    use crate::lexer::Lexer;
+    use crate::parser::Parser;
+
+    fn with_checker(test: impl FnOnce(&mut TypeChecker<'_>)) {
+        let env = GlobalAstEnv::build(&[]);
+        let mut worker = crate::session::LocalWorkerState::new(std::sync::Arc::new(
+            crate::session::GlobalSession::new(1),
+        ));
+        test(&mut TypeChecker::new(&env, &mut worker));
+    }
+
+    fn name(n: &str) -> Expr {
+        Expr::Identifier(IdentifierExpr::new(n.into(), Span::default()))
+    }
+
+    /// `let n = <value>;` in the innermost scope. `None` is a value known only at run time.
+    fn declare(checker: &mut TypeChecker<'_>, n: &str, value: Option<Value>) {
+        checker.insert(n.to_string(), Type::Scalar(ElementType::I32));
+        let innermost = checker.consteval.env.len() - 1;
+        match value {
+            Some(v) => checker
+                .consteval
+                .scope_values_mut(innermost)
+                .insert(n.into(), v),
+            None => checker.consteval.forget_value(innermost, n),
+        }
+    }
+
+    /// What each way of reading a compile-time value gives for `n`.
+    fn reads(checker: &TypeChecker<'_>) -> [Option<String>; 6] {
+        let show = |v: Option<&Value>| v.map(|v| format!("{v:?}"));
+        [
+            show(checker.consteval_values_for(&name("n")).get("n")),
+            show(checker.eval_with_known_values(&name("n")).as_ref()),
+            show(checker.consteval_snapshot().get("n")),
+            checker.consteval_scopes().get("n").map(|s| s.to_string()),
+            checker.consteval_scope_of("n").map(|s| s.to_string()),
+            checker.const_value_of("n").map(|v| v.to_string()),
+        ]
+    }
+
+    #[test]
+    fn a_variable_with_an_unknown_value_hides_an_outer_constant() {
+        with_checker(|checker| {
+            declare(checker, "n", Some(Value::Int(5)));
+            let outer = reads(checker);
+            assert!(outer.iter().all(Option::is_some), "{outer:?}");
+
+            checker.push_scope();
+            declare(checker, "n", None);
+            assert_eq!(reads(checker), [None, None, None, None, None, None]);
+
+            checker.pop_scope();
+            assert_eq!(reads(checker), outer, "the outer `n` is visible again");
+        });
+    }
+
+    #[test]
+    fn an_inner_constant_that_is_not_an_integer_hides_an_outer_integer() {
+        with_checker(|checker| {
+            declare(checker, "n", Some(Value::Int(5)));
+            assert_eq!(checker.const_value_of("n"), Some(5));
+            checker.push_scope();
+            declare(checker, "n", Some(Value::Bool(true)));
+            assert_eq!(checker.const_value_of("n"), None);
+        });
+    }
+
+    /// In `for i in 0..i`, the bound `i` is the outer `i`. So the loop has known bounds, and the
+    /// compiler can unroll it for an index into a register tensor.
+    #[test]
+    fn the_bound_of_for_i_in_0_to_i_reads_the_outer_i() {
+        let input = r#"
+Memory REG {
+  capacity: 1020 B, managed: explicit, scope: thread
+}
+
+fn fill(acc : &mut Tensor<f32, [32], Memory::REG>) -> void {
+  let i = 4;
+  for i in 0..i {
+    acc[i] = 1.0;
+  }
+  return;
+}
+"#;
+        let tokens = Lexer::new(input).tokenize();
+        let mut program = Parser::new(&tokens, input).parse().unwrap();
+        let programs = [program.clone()];
+        let env = GlobalAstEnv::build(&programs);
+        let mut worker = crate::session::LocalWorkerState::new(std::sync::Arc::new(
+            crate::session::GlobalSession::new(1),
+        ));
+        let mut checker = TypeChecker::new(&env, &mut worker);
+        checker.check_function(&mut program.functions[0]);
+        assert_eq!(checker.errors.error_count(), 0);
+        let unroll = program.functions[0].body.iter().find_map(|s| match s {
+            Statement::ForLoop(f) => Some(f.unroll),
+            _ => None,
+        });
+        assert_eq!(unroll, Some(Some((0, 4))));
+    }
+
+    /// Leaving a scope whose variable drops through a generic `Drop` checks that `drop` function
+    /// while `pop_scope` runs. The constant scope stack must already match `scopes`.
+    #[test]
+    fn a_generic_drop_checked_at_scope_exit_keeps_consteval_in_step() {
+        let input = r#"
+struct Boxed<T> { v : T, }
+impl<T> Drop for Boxed<T> {
+  fn drop(self : &mut Boxed<T>) -> void {
+    return;
+  }
+}
+enum Wrap<T> { One(T), Empty }
+fn f() -> i32 {
+  let x = match make() {
+    Wrap<Boxed<i32>>::One(b) => { 1 },
+    Wrap<Boxed<i32>>::Empty => { 0 },
+  } + 1;
+  return x;
+}
+fn make() -> Wrap<Boxed<i32>> {
+  return Wrap<Boxed<i32>>::Empty;
+}
+"#;
+        let tokens = Lexer::new(input).tokenize();
+        let mut program = Parser::new(&tokens, input).parse().unwrap();
+        let programs = [program.clone()];
+        let env = GlobalAstEnv::build(&programs);
+        let mut worker = crate::session::LocalWorkerState::new(std::sync::Arc::new(
+            crate::session::GlobalSession::new(1),
+        ));
+        let mut checker = TypeChecker::new(&env, &mut worker);
+        for f in &mut program.functions {
+            checker.check_function(f);
+        }
+        assert_eq!(checker.errors.error_count(), 0);
     }
 }

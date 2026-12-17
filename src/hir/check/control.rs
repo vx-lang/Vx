@@ -54,11 +54,44 @@ pub(crate) fn pattern_names(pattern: &Pattern, out: &mut Vec<crate::symbol::Symb
 }
 
 impl<'a> TypeChecker<'a> {
-    /// The constant environment as one map, the innermost scope winning.
+    /// The constant value of `name` and the index of its scope. A variable without a known
+    /// value hides the value of an outer variable with the same name.
+    pub(crate) fn consteval_lookup_in<'v>(
+        env: &'v [crate::hir::scope_values::ScopeValues],
+        scopes: &[HashMap<crate::symbol::Symbol, (Type, Topology)>],
+        name: &str,
+    ) -> Option<(usize, &'v Value)> {
+        assert_eq!(env.len(), scopes.len());
+        for (index, (values, names)) in env.iter().zip(scopes).enumerate().rev() {
+            if let Some(value) = values.get(name) {
+                return Some((index, value));
+            }
+            if names.contains_key(name) {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// [`Self::consteval_lookup_in`] in the scopes that are open now.
+    pub(crate) fn consteval_lookup(&self, name: &str) -> Option<(usize, &Value)> {
+        Self::consteval_lookup_in(&self.consteval.env, &self.scopes, name)
+    }
+
+    /// The constant environment as one map. A variable of an inner scope hides the outer
+    /// variables with the same name, also when its value is not known.
     pub(crate) fn consteval_snapshot(&self) -> HashMap<crate::symbol::Symbol, Value> {
+        assert_eq!(self.consteval.env.len(), self.scopes.len());
         let mut env = HashMap::new();
-        for scope in &self.consteval.env {
-            for (k, v) in scope.iter() {
+        for (values, names) in self.consteval.env.iter().zip(&self.scopes) {
+            if names.len() <= env.len() {
+                for name in names.keys() {
+                    env.remove(name);
+                }
+            } else {
+                env.retain(|name, _| !names.contains_key(name));
+            }
+            for (k, v) in values.iter() {
                 env.insert(k.clone(), v.clone());
             }
         }
@@ -74,8 +107,7 @@ impl<'a> TypeChecker<'a> {
         let mut values = HashMap::new();
         visit_expr(expr, &mut |e| {
             if let Expr::Identifier(id) = e {
-                let innermost = self.consteval.env.iter().rev();
-                if let Some(value) = innermost.filter_map(|scope| scope.get(&id.name)).next() {
+                if let Some((_, value)) = self.consteval_lookup(id.name.as_ref()) {
                     values.insert(id.name.clone(), value.clone());
                 }
             }
