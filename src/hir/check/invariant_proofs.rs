@@ -7,9 +7,10 @@
 //===----------------------------------------------------------------------===//
 //! The proofs of a type invariant in the file that declares the type, as section 4 of
 //! `docs/discussions/type_invariants.md` describes. A function of the file assumes the invariant
-//! when its body starts and after a call, and gives it back at each `return`. Only the clauses
-//! that the prover models take part. A pointer clause, such as `valid(data, capacity)`, stays
-//! trusted.
+//! when its body starts and after a call, and gives it back at each `return`. Code in another
+//! file cannot break the invariant, so it gets the same facts and proves nothing (section 5).
+//! Only the clauses that the prover models take part. A pointer clause, such as
+//! `valid(data, capacity)`, stays trusted.
 
 use super::super::*;
 use crate::syntax::{MemberAccessExpr, StructDecl};
@@ -45,13 +46,25 @@ enum Reach {
     Back,
 }
 
+/// Why the checker looks for values of a type with an invariant.
+#[derive(Clone, Copy, PartialEq)]
+enum Purpose {
+    /// To prove the invariant: only a type of this file.
+    Proof,
+    /// To add the invariant as facts: also a type of another file.
+    Facts,
+}
+
 impl<'a> TypeChecker<'a> {
     /// The struct with an invariant that `ty` names, also through a reference, when this file
     /// declares it.
     fn invariant_type_of_this_module(&self, ty: &Type) -> Option<&'a StructDecl> {
-        if !self.invariants_matter_here() {
-            return None;
-        }
+        self.invariant_type_for(ty, Purpose::Proof)
+    }
+
+    /// The struct with an invariant that `ty` names, also through a reference, when its
+    /// invariant takes part here for `purpose`.
+    fn invariant_type_for(&self, ty: &Type, purpose: Purpose) -> Option<&'a StructDecl> {
         let ty = match ty {
             Type::Borrow { inner, .. } | Type::Ref(inner, _) => inner,
             ty => ty,
@@ -65,9 +78,35 @@ impl<'a> TypeChecker<'a> {
             _ => return None,
         };
         let decl = self.env.structs.get(name).copied()?;
-        // A check that does not know the file of the code proves nothing.
-        let here = decl.place.file.is_some() && decl.place.file == self.errors.file;
-        (!decl.invariants.is_empty() && here).then_some(decl)
+        if decl.invariants.is_empty() {
+            return None;
+        }
+        let takes_part = if self.is_of_this_file(decl) {
+            self.invariants_matter_here()
+        } else {
+            // A type with only `invariant true`, as each capability type has, gives no fact.
+            purpose == Purpose::Facts
+                && decl.place.file.is_some()
+                && has_a_clause_to_prove(decl)
+                && self.facts_of_other_files_here()
+        };
+        takes_part.then_some(decl)
+    }
+
+    /// Whether this file declares `decl`. A check that does not know the file of the code proves
+    /// nothing.
+    fn is_of_this_file(&self, decl: &StructDecl) -> bool {
+        decl.place.file.is_some() && decl.place.file == self.errors.file
+    }
+
+    /// Whether code here gets the facts of the invariant of a type of another file. A file of
+    /// `core` and `std` gets them only when the compile proves their invariants too.
+    fn facts_of_other_files_here(&self) -> bool {
+        let Some(file) = self.errors.file.as_ref() else {
+            return false;
+        };
+        !self.env.files_with_invariants.is_empty()
+            && (self.prove_library_invariants || !self.env.library_files.contains(file))
     }
 
     /// The clauses of the invariant of `decl` that the prover models, about the value at
@@ -107,20 +146,24 @@ impl<'a> TypeChecker<'a> {
             && (self.prove_library_invariants || !self.env.library_files.contains(file))
     }
 
-    /// Each place at or under `place`, of type `ty`, that holds a value of a type with an
-    /// invariant of this file. `reach` says what the function can do with the value at `place`.
-    /// The flag of each place says whether a change of the value there comes back to its owner:
-    /// a value behind a `&mut`, with no `&` on the way. A raw pointer ends the search, because a
-    /// read through it needs `unsafe`.
+    /// Each place at or under `place`, of type `ty`, that holds a value of a type whose
+    /// invariant takes part here for `purpose`. `reach` says what the function can do with the
+    /// value at `place`. The flag of each place says whether a change of the value there comes
+    /// back to its owner: a value behind a `&mut`, with no `&` on the way. A raw pointer ends the
+    /// search, because a read through it needs `unsafe`.
     fn invariant_places(
         &self,
         place: Expr,
         ty: &Type,
         reach: Reach,
+        purpose: Purpose,
         depth: usize,
         out: &mut Vec<(Expr, &'a StructDecl, bool)>,
     ) {
-        if depth == 0 && !self.invariants_matter_here() {
+        if depth == 0
+            && !self.invariants_matter_here()
+            && !(purpose == Purpose::Facts && self.facts_of_other_files_here())
+        {
             return;
         }
         // Through each reference, as `&&VecMap` for a method called through a reference.
@@ -149,7 +192,7 @@ impl<'a> TypeChecker<'a> {
         let Some(decl) = self.env.structs.get(&name).copied() else {
             return;
         };
-        if let Some(decl) = self.invariant_type_of_this_module(ty) {
+        if let Some(decl) = self.invariant_type_for(ty, purpose) {
             out.push((place.clone(), decl, reach == Reach::Back));
         }
         if depth == MAX_FIELD_DEPTH {
@@ -164,7 +207,7 @@ impl<'a> TypeChecker<'a> {
                 field.clone(),
                 Span::default(),
             ));
-            self.invariant_places(member, &field_ty, reach, depth + 1, out);
+            self.invariant_places(member, &field_ty, reach, purpose, depth + 1, out);
         }
     }
 
@@ -183,6 +226,17 @@ impl<'a> TypeChecker<'a> {
             self.invariants_not_proved.insert(decl.name.to_string());
         }
         found
+    }
+
+    /// Whether the facts of the invariant of `decl` count. In the file of the type, they count
+    /// when the proofs run. Another file proves nothing, and its facts need only a solver.
+    fn invariant_facts_count(&mut self, decl: &StructDecl) -> bool {
+        if self.is_of_this_file(decl) {
+            return self.invariant_proofs_run(decl);
+        }
+        *self
+            .solver_found
+            .get_or_insert_with(crate::hir::solver::solver_found)
     }
 
     /// At the start of the body of `func`: the facts of the invariant for each value that a
@@ -219,17 +273,17 @@ impl<'a> TypeChecker<'a> {
                 span: Span::default(),
             });
             // Only a value behind a `&mut` comes back to the caller.
-            self.invariant_places(root, ty, Reach::Own, 0, &mut places);
+            self.invariant_places(root, ty, Reach::Own, Purpose::Facts, 0, &mut places);
         }
         let mut goals = Vec::new();
         for (place, decl, comes_back) in places {
-            if !self.invariant_proofs_run(decl) {
+            if !self.invariant_facts_count(decl) {
                 continue;
             }
             let clauses = Self::modelled_invariant_clauses(decl, &place);
             self.consteval
                 .add_facts(clauses.iter().map(|(c, _)| c.clone()));
-            if comes_back {
+            if comes_back && self.is_of_this_file(decl) {
                 goals.push(InvariantGoal {
                     type_name: decl.name.to_string(),
                     place,
@@ -382,7 +436,14 @@ impl<'a> TypeChecker<'a> {
             }
             let ty = self.check_expr_type_probe(place);
             let mut places = Vec::new();
-            self.invariant_places(place.clone(), &ty, Reach::Back, 0, &mut places);
+            self.invariant_places(
+                place.clone(),
+                &ty,
+                Reach::Back,
+                Purpose::Proof,
+                0,
+                &mut places,
+            );
             for (place, decl, _) in places {
                 if !self.invariant_proofs_run(decl) {
                     continue;
@@ -407,9 +468,9 @@ impl<'a> TypeChecker<'a> {
             span: Span::default(),
         });
         let mut places = Vec::new();
-        self.invariant_places(root, &ty, Reach::Back, 0, &mut places);
+        self.invariant_places(root, &ty, Reach::Back, Purpose::Facts, 0, &mut places);
         for (place, decl, _) in places {
-            if self.invariant_proofs_run(decl) {
+            if self.invariant_facts_count(decl) {
                 let clauses = Self::modelled_invariant_clauses(decl, &place);
                 self.consteval
                     .add_facts(clauses.into_iter().map(|(c, _)| c));
@@ -453,9 +514,16 @@ impl<'a> TypeChecker<'a> {
                     && !self.calls_a_function_without_invariant(e))
             {
                 let mut places = Vec::new();
-                self.invariant_places(member, &field_ty, Reach::Back, 0, &mut places);
+                self.invariant_places(
+                    member,
+                    &field_ty,
+                    Reach::Back,
+                    Purpose::Facts,
+                    0,
+                    &mut places,
+                );
                 for (place, decl, _) in places {
-                    if self.invariant_proofs_run(decl) {
+                    if self.invariant_facts_count(decl) {
                         let clauses = Self::modelled_invariant_clauses(decl, &place);
                         self.consteval
                             .add_facts(clauses.into_iter().map(|(c, _)| c));
@@ -465,7 +533,8 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Whether the invariant of each value that `name` holds can be proved now.
+    /// Whether the invariant of each value that `name` holds can be proved now. The invariant of
+    /// a type of another file always holds here.
     pub(crate) fn invariants_of_hold(&mut self, name: &str) -> bool {
         let Some(ty) = self.lookup(name).map(|(t, _)| t.clone()) else {
             return false;
@@ -475,16 +544,17 @@ impl<'a> TypeChecker<'a> {
             span: Span::default(),
         });
         let mut places = Vec::new();
-        self.invariant_places(root, &ty, Reach::Back, 0, &mut places);
+        self.invariant_places(root, &ty, Reach::Back, Purpose::Facts, 0, &mut places);
         if places.is_empty()
             || !places
                 .iter()
-                .all(|(_, decl, _)| self.invariant_proofs_run(decl))
+                .all(|(_, decl, _)| self.invariant_facts_count(decl))
         {
             return false;
         }
         let clauses: Vec<Clause> = places
             .iter()
+            .filter(|(_, decl, _)| self.is_of_this_file(decl))
             .flat_map(|(place, decl, _)| Self::modelled_invariant_clauses(decl, place))
             .collect();
         clauses.iter().all(|(c, _)| self.prove_expr(c))
@@ -568,7 +638,7 @@ impl<'a> TypeChecker<'a> {
             }),
         };
         let mut places = Vec::new();
-        self.invariant_places(root, &ty, Reach::Back, 0, &mut places);
+        self.invariant_places(root, &ty, Reach::Back, Purpose::Proof, 0, &mut places);
         for (place, decl, _) in places {
             if self.invariant_proofs_run(decl) {
                 let clauses = Self::modelled_invariant_clauses(decl, &place);
@@ -611,7 +681,7 @@ impl<'a> TypeChecker<'a> {
                 span: Span::default(),
             });
             let mut places = Vec::new();
-            self.invariant_places(root, ty, reach, 0, &mut places);
+            self.invariant_places(root, ty, reach, Purpose::Proof, 0, &mut places);
             out.extend(
                 places
                     .into_iter()
@@ -667,7 +737,7 @@ impl<'a> TypeChecker<'a> {
             name: "return".into(),
             span: Span::default(),
         });
-        self.invariant_places(root, ty, Reach::Back, 0, &mut places);
+        self.invariant_places(root, ty, Reach::Back, Purpose::Proof, 0, &mut places);
         !places.is_empty()
     }
 

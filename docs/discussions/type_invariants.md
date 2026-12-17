@@ -210,7 +210,10 @@ where section 4 says, until code writes a field. At each read of a field of a va
 invariant holds, the checker adds the invariant as facts. Each field `len` becomes the field of
 that value, as in `v.len`:
 
-- The prover gets each invariant that it models, such as `v.len <= v.capacity`.
+- The prover gets each invariant that it models, such as `v.len <= v.capacity`. A read of
+  `v.len` through `v.len()` reads no field in the code, only in an `ensures`. So the prover gets
+  these facts where section 4 gives them inside the module: when a body starts, for the result of
+  a call, and after a call that can change a value. Outside the module the checker proves nothing.
 - For a pointer clause about the field that the code reads, the tracker gives the new base of the
   pointer the facts of the clause. After `let p = v.data;`, `p` has
   `Valid(b, 0, v.capacity as i64)` and `Init(b, 0, v.len as i64)`.
