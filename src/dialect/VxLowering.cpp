@@ -6232,7 +6232,9 @@ expandLaneMatmulWithoutTile(gpu::GPUFuncOp func, vx::LaneMatmulOp op, Type elem,
         [&](Value slot, Value row, Value col) {
           Value in;
           SmallVector<Value> at;
-          for (auto [d, i] : llvm::enumerate(ValueRange{row, col})) {
+          // A ValueRange does not own its values. A local array keeps them.
+          Value coords[] = {row, col};
+          for (auto [d, i] : llvm::enumerate(coords)) {
             Value index = cb.create<arith::AddIOp>(
                 l,
                 cb.create<arith::IndexCastOp>(l, cb.getIndexType(),
