@@ -162,11 +162,13 @@ impl<'a> TypeChecker<'a> {
                                             .closure_literal_as_value(expr, &expected_ty)
                                             .unwrap_or(expr_ty);
                                         if self.current_assignment_target.collects_borrows() {
-                                            let holder = self.current_assignment_target.borrower();
-                                            self.hold_borrows_of_stored_value_to(
-                                                holder.as_deref(),
-                                                expr,
-                                                &expr_ty,
+                                            let stored_ty = if expr_ty == Type::Unknown {
+                                                &expected_ty
+                                            } else {
+                                                &expr_ty
+                                            };
+                                            self.transfer_value_borrows_to_target(
+                                                expr, stored_ty, None,
                                             );
                                         }
                                         if Self::is_located_tensor_payload(&expected_ty) {
@@ -939,7 +941,7 @@ impl<'a> TypeChecker<'a> {
                     if check_overlap {
                         for (_, f_expr) in fields.iter() {
                             if let Some((base, _)) = Self::arg_reborrow_base(f_expr) {
-                                let records = self.borrow.snapshot_base(&base);
+                                let records = self.borrow.snapshot_base(&self.base_key(&base));
                                 snapshots.entry(base).or_insert(records);
                             }
                         }
@@ -1027,17 +1029,12 @@ impl<'a> TypeChecker<'a> {
                             }
                         }
                         if self.current_assignment_target.collects_borrows() {
-                            let holder = self.current_assignment_target.borrower();
                             let stored_ty = if f_type == Type::Unknown {
                                 expected_type
                             } else {
                                 &f_type
                             };
-                            self.hold_borrows_of_stored_value_to(
-                                holder.as_deref(),
-                                f_expr,
-                                stored_ty,
-                            );
+                            self.transfer_value_borrows_to_target(f_expr, stored_ty, None);
                         }
                         if f_type != Type::Unknown
                             && !self.is_assignable(expected_type, &f_type)

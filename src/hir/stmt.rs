@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use super::*;
 
 use crate::hir;
-use crate::hir::borrow_cx::{BlockUses, StoreHolder};
+use crate::hir::borrow_cx::{BlockScope, BlockUses, BorrowKey, BorrowTable, DeclSite, StoreHolder};
 use crate::hir::env::{AssignmentTarget, BorrowRecord};
 
 /// The constant values and the scope of each, read before a statement that is a call.
@@ -81,7 +81,7 @@ pub(crate) struct CallNames {
 /// See [`TypeChecker::save_flow_state`].
 pub(crate) struct FlowState {
     moved: Vec<HashSet<String>>,
-    borrows: HashMap<crate::symbol::Symbol, Vec<crate::hir::env::BorrowRecord>>,
+    borrows: crate::hir::borrow_cx::BorrowTable,
     drops: crate::hir::check::drops::DropFrames,
     loop_exit_borrows: crate::hir::borrow_cx::LoopExitBorrowCount,
 }
@@ -90,6 +90,13 @@ use crate::hir::comptime_interpreter::{
     ComptimeFunctionBodies, ComptimeInterpreter, ComptimeObservation,
 };
 use crate::syntax;
+
+/// A block whose value is being checked: the holder that takes what the value borrows. See
+/// [`TypeChecker::start_block_value`].
+#[must_use = "give it to `give_block_value_borrows` when the block ends"]
+pub(crate) struct BlockValue {
+    probe: BorrowKey,
+}
 
 /// What a loop's header names for its body. The header runs before every pass.
 #[derive(Clone, Copy)]
@@ -363,20 +370,17 @@ impl<'a> TypeChecker<'a> {
 
         // 1. Liveness Analysis Pass
         self.hoist_spawn_allocations(body);
-        let mut uses = Self::block_uses(body, None);
+        let mut uses = Self::block_uses(body, None, self.scopes.len());
         if let Some(LoopHeader { binds, evaluates }) = header {
             uses.is_loop = true;
-            if let Some(name) = binds {
-                uses.declared_from.insert(name.into(), 0);
+            if let Some(iter) = binds {
+                uses.decl_at.insert(iter.into(), DeclSite::Header);
+                uses.last_use_before_decl.remove(iter);
             }
             if let Some(evaluates) = evaluates {
                 let mut names = HashSet::new();
                 Self::extract_uses_expr(evaluates, &mut names);
-                for name in names {
-                    let sym: crate::symbol::Symbol = name.into();
-                    uses.header_reads.insert(sym.clone());
-                    uses.last_use.entry(sym).or_insert(0);
-                }
+                uses.header_uses = names.into_iter().map(Into::into).collect();
             }
         }
 
@@ -519,20 +523,35 @@ impl<'a> TypeChecker<'a> {
     /// that names each variable, and the variables `body` declares. `tail` is a value the block
     /// ends with after its statements, such as an `unsafe` block's result; it counts as one more
     /// statement.
-    pub(crate) fn block_uses(body: &[Statement], tail: Option<&Expr>) -> BlockUses {
-        let mut last_use = Self::compute_block_liveness(body);
-        if let Some(tail) = tail {
-            let mut names = HashSet::new();
-            Self::extract_uses_expr(tail, &mut names);
-            for name in names {
-                last_use.insert(name.into(), body.len());
+    pub(crate) fn block_uses(
+        body: &[Statement],
+        tail: Option<&Expr>,
+        scope_depth: usize,
+    ) -> BlockUses {
+        let mut last_use = HashMap::new();
+        let mut decl_at = HashMap::new();
+        let mut last_use_before_decl = HashMap::new();
+        let mut note_uses = |i: usize, uses: HashSet<String>, decl_at: &HashMap<_, _>| {
+            for var in uses {
+                let var: crate::symbol::Symbol = var.into();
+                if !decl_at.contains_key(&var) {
+                    last_use_before_decl.insert(var.clone(), i);
+                }
+                last_use.insert(var, i);
+            }
+        };
+        for (i, stmt) in body.iter().enumerate() {
+            let mut uses = HashSet::new();
+            Self::extract_uses_stmt(stmt, &mut uses);
+            note_uses(i, uses, &decl_at);
+            if let Statement::LetDecl(l) = stmt {
+                decl_at.entry(l.name.clone()).or_insert(DeclSite::Stmt(i));
             }
         }
-        let mut declared_from = HashMap::new();
-        for (i, stmt) in body.iter().enumerate() {
-            if let Statement::LetDecl(l) = stmt {
-                declared_from.entry(l.name.clone()).or_insert(i + 1);
-            }
+        if let Some(tail) = tail {
+            let mut uses = HashSet::new();
+            Self::extract_uses_expr(tail, &mut uses);
+            note_uses(body.len(), uses, &decl_at);
         }
         let (mut reads, mut assigns): (Vec<_>, Vec<_>) =
             body.iter().map(Self::reads_and_assigns).unzip();
@@ -560,9 +579,11 @@ impl<'a> TypeChecker<'a> {
         assert_eq!(continues.len(), reads.len());
         assert_eq!(bare_block.len(), reads.len());
         BlockUses {
+            scope: BlockScope::Lexical(scope_depth),
             last_use,
-            declared_from,
-            header_reads: HashSet::new(),
+            decl_at,
+            last_use_before_decl,
+            header_uses: HashSet::new(),
             is_loop: false,
             reads,
             assigns,
@@ -595,7 +616,8 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// What `stmt` reads, and the variable it gives a new value without reading it first.
+    /// What `stmt` reads, and the variable it gives a new value without reading it first. A
+    /// `let` declares a new variable, so it gives no variable a new value.
     fn reads_and_assigns(
         stmt: &Statement,
     ) -> (
@@ -607,7 +629,6 @@ impl<'a> TypeChecker<'a> {
                 Expr::Identifier(id) => (Some(id.name.clone()), Some(&a.rhs)),
                 _ => (None, None),
             },
-            Statement::LetDecl(l) => (Some(l.name.clone()), Some(&l.expr)),
             _ => (None, None),
         };
         let mut names = HashSet::new();
@@ -622,6 +643,9 @@ impl<'a> TypeChecker<'a> {
         (names.into_iter().map(Into::into).collect(), target)
     }
 
+    /// The last statement that uses each variable. Only the tests call it now: the checker
+    /// uses `block_uses`, which also knows where the block declares each name.
+    #[cfg(test)]
     pub(crate) fn compute_block_liveness(
         body: &[Statement],
     ) -> HashMap<crate::symbol::Symbol, usize> {
@@ -836,33 +860,26 @@ impl<'a> TypeChecker<'a> {
             self.declared_mut_vars.push((name.clone(), *span));
         }
 
-        // The borrows of an outer variable of this name stay its own: they last for its scope,
-        // and do not end with the scope of the new variable.
-        if let Some(i) = self.scopes.iter().rposition(|s| s.contains_key(&*name)) {
-            self.borrow.hold_at_least_to(name.as_ref(), i + 1);
-        }
         // Forward the annotation as an expected-type hint so a generic call can
         // deduce a return-only topology/type variable from it.
         if let Some(ann) = ty_ann.as_mut() {
             self.fold_extents(ann);
         }
-        let target_depth = self.scopes.len();
+        // The variable is declared into the innermost scope, so it holds its borrows there.
+        let key = BorrowKey::new(name.clone(), self.scopes.len());
         self.current_assignment_target = if ty_ann
             .as_ref()
             .is_some_and(|ann| matches!(ann, Type::Scalar(_)))
         {
             AssignmentTarget::ValueOnly(name.clone())
         } else {
-            AssignmentTarget::BorrowHolder {
-                name: name.clone(),
-                depth: target_depth,
-            }
+            AssignmentTarget::BorrowHolder(key.clone())
         };
         // The value holds what it borrows while the rest of it runs, as the arguments of a call
         // do (A2 in borrow_check_sequence_points_for_calls.md): a later part may read the
         // place, but not move it or write it. The check of a call or a literal compares the
         // borrows of its parts.
-        self.borrow.start_let(name.as_ref(), target_depth);
+        self.borrow.start_let(key.clone());
         let bare = match &*expr {
             Expr::UnaryOp(u) if u.op == UnaryOp::Neg => &*u.expr,
             e => e,
@@ -908,9 +925,8 @@ impl<'a> TypeChecker<'a> {
         let memory_already_recorded =
             matches!(expr, Expr::Transfer(_)) || self.view_of(expr, &ty).is_some();
         let context = format!("variable '{}'", name);
-        let prepared_view = self.prepare_view(expr, ty_ann.as_ref().unwrap_or(&ty), *_is_mut, span);
         let hidden_before = self.consteval.hidden_parameters.len();
-        let binding_ty = if let Some(ann) = ty_ann {
+        let (binding_ty, inserted_ty) = if let Some(ann) = ty_ann {
             let ty = self.closure_literal_as_value(expr, ann).unwrap_or(ty);
             // `Unknown` is the poison type of an already-reported failure (an unresolved call, a
             // type parameter nothing binds); a mismatch against it would report that twice.
@@ -961,9 +977,7 @@ impl<'a> TypeChecker<'a> {
             if !memory_already_recorded {
                 self.place_for_let(name, ann, &context, span);
             }
-            self.shadow_borrows(name);
-            self.insert(name.to_string(), ann.clone());
-            ann.clone()
+            (ann.clone(), ann.clone())
         } else {
             // A placement is in the type whether or not the binding repeats it as an annotation,
             // so the inferred type gets the same check. Without this, every placement written
@@ -972,7 +986,6 @@ impl<'a> TypeChecker<'a> {
             if !memory_already_recorded {
                 self.place_for_let(name, &ty, &context, span);
             }
-            self.shadow_borrows(name);
             // A reference is valid no longer than the variable that holds it. So `alias` in
             // `let mut alias = &mut outside` in an inner block can later take a borrow there.
             let held = match ty.clone() {
@@ -989,17 +1002,39 @@ impl<'a> TypeChecker<'a> {
                 },
                 other => other,
             };
-            self.insert(name.to_string(), held);
             let depth = self.current_scope_depth();
             if from_literal {
                 self.literal_typed_lets.insert(name.to_string(), depth);
             } else if self.literal_typed_lets.get(name.as_ref()) == Some(&depth) {
                 self.literal_typed_lets.remove(name.as_ref());
             }
-            ty
+            (ty, held)
         };
+        // What the value borrows and where it points are worked out before the new variable
+        // exists: in `let v = v.get_ref(0)`, the `v` on the right is the outer variable.
+        let can_hold_reference = self.type_can_hold_reference(&binding_ty);
+        let provenance = can_hold_reference.then(|| self.ref_provenance_of(expr));
+        let store_target = can_hold_reference.then(|| self.store_target_of(expr));
+        // A view of a `*const` pointer stays read-only also when another name takes it.
+        let read_only_view = match crate::syntax::expr::bare_unsafe_value(expr) {
+            Expr::Identifier(id) => self.is_const_view(id.name.as_ref()),
+            e => Self::foreign_view_pointer(e).is_some_and(|p| self.is_const_pointer(p)),
+        };
+        let foreign_view = Self::foreign_view_pointer(expr).map(|p| self.ref_provenance_of(p));
+        self.bind_view(&key, *_is_mut, expr, &binding_ty, span);
+        self.transfer_value_borrows(expr, &binding_ty, &key, None);
+        // `let v` again in the same block: the old `v` has the same key. A borrow of the old `v`
+        // must not make the new `v` look borrowed.
+        if self
+            .scopes
+            .last()
+            .is_some_and(|s| s.contains_key(name.as_ref()))
+        {
+            self.borrow.hide_borrows_of(&key);
+        }
+        self.insert(name.to_string(), inserted_ty);
         if matches!(binding_ty, Type::Scalar(_)) && !self.speculating {
-            self.forget_new_borrows_of_tracked(name.as_ref(), &borrows_before, &log_mark);
+            self.forget_new_borrows_of_tracked(&key, &borrows_before, &log_mark);
             self.end_unheld_borrows_since(&borrows_before);
         }
         let depth = self.current_scope_depth();
@@ -1017,44 +1052,28 @@ impl<'a> TypeChecker<'a> {
             self.check_type_element_types_in_active_region(&binding_ty, &context, span, span);
         }
 
-        self.bind_view(name.as_ref(), *_is_mut, expr, prepared_view, span);
-        if !self.borrow.views.contains_key(name.as_ref()) {
+        if !self.borrow.views.contains_key(&key) {
             self.check_spawn_capture_moved(expr);
         }
-        // A view of a `*const` pointer stays read-only also when another name takes it.
-        let read_only_view = match crate::syntax::expr::bare_unsafe_value(expr) {
-            Expr::Identifier(id) => self.borrow.const_views.contains(&id.name),
-            e => Self::foreign_view_pointer(e).is_some_and(|p| self.is_const_pointer(p)),
-        };
         if read_only_view {
-            self.borrow.const_views.insert(name.clone());
+            self.borrow.const_views.insert(key.clone());
         } else {
-            self.borrow.const_views.remove(name);
+            self.borrow.const_views.remove(&key);
         }
-        if let Some(p) = Self::foreign_view_pointer(expr) {
-            let provenance = self.ref_provenance_of(p);
-            self.borrow.foreign_views.insert(name.clone(), provenance);
+        if let Some(provenance) = foreign_view {
+            self.borrow.foreign_views.insert(key.clone(), provenance);
         } else {
-            self.borrow.foreign_views.remove(name);
+            self.borrow.foreign_views.remove(&key);
             if !self.speculating {
                 self.drops_note_owner(name.as_ref(), &binding_ty);
             }
         }
-        // `let r = if c { a } else { b }` holds what `a` and `b` hold.
-        if !self.speculating {
-            for from in Self::value_variables(expr) {
-                self.copy_borrows_tracked(from.as_ref(), name.as_ref(), self.scopes.len());
-                self.reborrow_mut_variable(from.as_ref(), name.as_ref());
-            }
-        }
-        self.hold_borrows_of_a_field_read(name.as_ref(), expr, &binding_ty);
-
         // Record where a binding points, so a later `return` of it can be checked for
         // escape (#243): a reference, or any value that can hold one -- a `View { r : &x }`
         // or a closure that uses a local. A binding whose provenance we can't determine is
         // left unrecorded rather than assumed safe-or-unsafe.
-        if self.type_can_hold_reference(&binding_ty) {
-            if let Some(prov) = self.ref_provenance_of(expr) {
+        if let (Some(provenance), Some(store_target)) = (provenance, store_target) {
+            if let Some(prov) = provenance {
                 // `let r = if c { let t = 1; &t } else { .. }`: `t`'s block has ended.
                 if let crate::hir::env::RefProvenance::Local(depth) = prov {
                     if depth > self.current_scope_depth() && !self.speculating {
@@ -1066,7 +1085,7 @@ impl<'a> TypeChecker<'a> {
                 // A new binding of the name holds something else now.
                 self.borrow.ref_provenance.remove(name.as_ref());
             }
-            match self.store_target_of(expr) {
+            match store_target {
                 Some(target) => {
                     self.borrow.store_targets.insert(name.clone(), target);
                 }
@@ -1080,7 +1099,6 @@ impl<'a> TypeChecker<'a> {
             .store_target_vars
             .retain(|_, target| target.variable != *name);
         self.set_store_target_var(name, expr, self.current_scope_depth(), true);
-        self.reach_borrows_of(name, expr, self.scopes.len());
 
         // Shadowing: this binding hides any earlier one with the same name, so earlier
         // facts about the name are now about a dead binding and must not participate in
@@ -2489,9 +2507,8 @@ impl<'a> TypeChecker<'a> {
             let view_of = match self.borrow.declared_views.get(&declared) {
                 Some(owner) => Some(format!("A `let` made `{name}` a view of `{owner}`")),
                 None => self
-                    .borrow
-                    .foreign_views
-                    .contains_key(name)
+                    .foreign_view_of(name)
+                    .is_some()
                     .then(|| format!("`{name}` is a view of memory from a pointer")),
             };
             if let Some(view_of) = view_of {
@@ -2511,11 +2528,12 @@ impl<'a> TypeChecker<'a> {
             }
         }
         let root = Self::extract_base_and_path(place).map(|(root, _)| root);
+        let root_key = root.as_deref().map(|r| self.base_key(r));
         let reads_place = self.view_of(rhs, rhs_ty).is_some_and(|view| {
             view.owners
                 .iter()
                 .chain(&view.behind)
-                .any(|(owner, _)| Some(owner) == root.as_ref())
+                .any(|(owner, _)| Some(owner) == root_key.as_ref())
         });
         if reads_place {
             if !self.speculating {
@@ -2606,7 +2624,7 @@ impl<'a> TypeChecker<'a> {
         let mut place = crate::syntax::expr::bare_unsafe_value(place);
         loop {
             if let Expr::Identifier(id) = place {
-                if self.borrow.const_views.contains(&id.name) {
+                if self.is_const_view(id.name.as_ref()) {
                     return Some((id.name.to_string(), true));
                 }
             }
@@ -2683,124 +2701,244 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// `holder = h.r`, `holder.f = h.r` or `Holder { f : h.r }`: the value copies a reference
-    /// out of the variable `h`, so `holder` holds the borrows that `h` holds. `ty` is the type
-    /// of the value. An `if`, a `match` or an `unsafe` block can give the value: then `holder`
-    /// holds the borrows of each field read or variable that a branch ends with.
-    pub(crate) fn hold_borrows_of_a_field_read(&mut self, holder: &str, value: &Expr, ty: &Type) {
-        self.hold_borrows_of_a_field_read_to(Some(holder), value, ty);
-    }
-
-    pub(crate) fn hold_borrows_of_a_field_read_to(
+    /// `let target = value`, `target = value`, or `value` as a part of a struct or an enum that
+    /// `target` takes: `target` holds the borrows that `value` holds. `ty` is the type of
+    /// `value`. A field read `h.r` holds what `h` holds, and a struct or an enum holds what its
+    /// parts hold. With `closing_depth`, `value` is the last value of a block of that depth that
+    /// ends now, so a variable of the block gives its borrows but no borrow of itself.
+    pub(crate) fn transfer_value_borrows(
         &mut self,
-        holder: Option<&str>,
         value: &Expr,
         ty: &Type,
+        target: &BorrowKey,
+        closing_depth: Option<usize>,
     ) {
-        if self.speculating || !self.type_can_hold_reference(ty) {
-            return;
-        }
-        if let Some(values) = crate::syntax::branch_values(value) {
-            for value in values {
-                match value {
-                    Expr::Identifier(id) if holder != Some(id.name.as_ref()) => {
-                        let depth = self.target_borrow_depth(holder);
-                        self.copy_borrows_through_to_tracked(&id.name, holder, depth);
-                    }
-                    _ => self.hold_borrows_of_a_field_read_to(holder, value, ty),
-                }
+        self.transfer_value_borrows_inner(
+            value,
+            ty,
+            Some(target),
+            target.scope_depth,
+            closing_depth,
+        );
+    }
+
+    /// [`Self::transfer_value_borrows`] to the current assignment target or `match` scrutinee.
+    pub(crate) fn transfer_value_borrows_to_target(
+        &mut self,
+        value: &Expr,
+        ty: &Type,
+        closing_depth: Option<usize>,
+    ) {
+        match self.current_assignment_target.clone() {
+            AssignmentTarget::BorrowHolder(target) => {
+                self.transfer_value_borrows_inner(
+                    value,
+                    ty,
+                    Some(&target),
+                    target.scope_depth,
+                    closing_depth,
+                );
             }
-            return;
-        }
-        if !matches!(value, Expr::MemberAccess(_) | Expr::Dereference(_)) {
-            return;
-        }
-        let Some((root, path)) =
-            Self::extract_base_and_path(value).or_else(|| self.reborrow_base_and_path(value))
-        else {
-            return;
-        };
-        let depth = self.target_borrow_depth(holder);
-        self.copy_borrows_through_to_tracked(&root, holder, depth);
-        if holder != Some(root.as_str()) && matches!(ty, Type::Borrow { is_mut: true, .. }) {
-            self.borrow.record(
-                &root,
-                crate::hir::env::BorrowRecord {
-                    carried_from: None,
-                    is_mut: true,
-                    scope_depth: depth,
-                    borrower_name: holder.map(str::to_string),
-                    path,
-                },
-            );
+            AssignmentTarget::Scrutinee(depth) => {
+                self.transfer_value_borrows_inner(value, ty, None, depth, closing_depth);
+            }
+            AssignmentTarget::None | AssignmentTarget::ValueOnly(_) => {}
         }
     }
 
-    /// Copy the borrows held by a value being stored into `holder` (a local variable, field, or
-    /// dereference).
-    pub(crate) fn hold_borrows_of_stored_value(&mut self, holder: &str, value: &Expr, ty: &Type) {
-        self.hold_borrows_of_stored_value_to(Some(holder), value, ty);
-    }
-
-    pub(crate) fn hold_borrows_of_stored_value_to(
+    fn transfer_value_borrows_inner(
         &mut self,
-        holder: Option<&str>,
         value: &Expr,
         ty: &Type,
+        target: Option<&BorrowKey>,
+        target_depth: usize,
+        closing_depth: Option<usize>,
     ) {
+        if self.speculating {
+            return;
+        }
+        let outlives = |key: &BorrowKey| closing_depth.is_none_or(|d| key.scope_depth < d);
         // `h.join()` gives the value of the task, which the handle `h` holds.
         let value = crate::syntax::task_join_handle(value).unwrap_or(value);
-        if let Expr::Identifier(from) = value {
-            if !self.speculating
-                && (self.type_can_hold_reference(ty) || matches!(ty, Type::Pointer(..)))
-            {
-                let depth = self.target_borrow_depth(holder);
-                self.copy_borrows_through_to_tracked(&from.name, holder, depth);
-                if holder != Some(from.name.as_ref()) {
-                    self.reborrow_mut_variable_to(&from.name, holder);
+        // A copy of a variable holds what it holds, whatever its type: a tensor view too.
+        if let Expr::Identifier(id) = value {
+            if let Some(from) = self.var_key(id.name.as_ref()) {
+                if target != Some(&from) {
+                    self.copy_borrows_through_to_tracked(&from, target, target_depth);
+                    // `alias = p`, with `p : &mut Holder`, makes `alias` point where `p` does.
+                    if outlives(&from) {
+                        self.reborrow_mut_variable_to(&from, target);
+                    }
                 }
             }
-        } else {
-            self.hold_borrows_of_a_field_read_to(holder, value, ty);
+            return;
+        }
+        if !self.type_can_hold_borrow(ty) {
+            return;
+        }
+        match value {
+            Expr::MemberAccess(m) => match Self::extract_base_and_path(value)
+                .or_else(|| self.reborrow_base_and_path(value))
+            {
+                Some((root, path)) => {
+                    let Some(from) = self.var_key(&root) else {
+                        return;
+                    };
+                    if target == Some(&from) {
+                        return;
+                    }
+                    self.copy_borrows_through_to_tracked(&from, target, target_depth);
+                    // When `h.r` is a `&mut`, `target` also borrows `h.r`, so a store through
+                    // `target` reaches what `h` reaches.
+                    if matches!(ty, Type::Borrow { is_mut: true, .. }) && outlives(&from) {
+                        let record = match target {
+                            Some(holder) => BorrowRecord::held_by(holder, true, path),
+                            None => BorrowRecord {
+                                is_mut: true,
+                                scope_depth: target_depth,
+                                borrower_name: None,
+                                path,
+                                carried_from: None,
+                            },
+                        };
+                        self.borrow.record(&from, record);
+                    }
+                }
+                None => {
+                    let base_ty = self.check_expr_type_probe(&m.base);
+                    self.transfer_value_borrows_inner(
+                        &m.base,
+                        &base_ty,
+                        target,
+                        target_depth,
+                        closing_depth,
+                    );
+                }
+            },
+            Expr::AsCast(c) => {
+                let inner_ty = self.check_expr_type_probe(&c.expr);
+                self.transfer_value_borrows_inner(
+                    &c.expr,
+                    &inner_ty,
+                    target,
+                    target_depth,
+                    closing_depth,
+                );
+            }
+            // `&v` and `&h.r` reach what `v` and `h` borrow, so `target` holds those borrows too.
+            // `&r.f` with `r` a reference is a reborrow of `r`, which is tracked elsewhere.
+            Expr::Borrow(b) => {
+                let root = match &*b.expr {
+                    Expr::Identifier(v) => Some(v.name.to_string()),
+                    place => Self::extract_base_and_path(place)
+                        .map(|(root, _)| root)
+                        .filter(|root| !self.is_reference_variable(&root.as_str().into())),
+                };
+                if let Some(root) = root {
+                    if let Some(from) = self.var_key(&root) {
+                        if target != Some(&from) {
+                            self.copy_borrows_through_to_tracked(&from, target, target_depth);
+                        }
+                    }
+                }
+                match target {
+                    Some(holder) => self.apply_branch_values(&b.expr, holder),
+                    None => {
+                        for value in self.branch_values_in(&b.expr) {
+                            self.apply_expr_borrows_unheld(value, target_depth);
+                        }
+                    }
+                }
+            }
+            // A closure holds what the variables it uses hold.
+            Expr::StructInit(s) if s.name.starts_with("Closure_") => {
+                for (_, field) in &s.fields {
+                    let captured = match field {
+                        Expr::Borrow(b) => &*b.expr,
+                        e => e,
+                    };
+                    let Expr::Identifier(id) = captured else {
+                        continue;
+                    };
+                    if let Some(from) = self.var_key(id.name.as_ref()) {
+                        if target != Some(&from) {
+                            self.copy_borrows_through_to_tracked(&from, target, target_depth);
+                        }
+                    }
+                }
+            }
+            Expr::StructInit(s) => {
+                for (_, field) in &s.fields {
+                    let field_ty = self.check_expr_type_probe(field);
+                    self.transfer_value_borrows_inner(
+                        field,
+                        &field_ty,
+                        target,
+                        target_depth,
+                        closing_depth,
+                    );
+                }
+            }
+            Expr::EnumVariant(v) => {
+                for part in v.payload.iter().flatten() {
+                    let part_ty = self.check_expr_type_probe(part);
+                    self.transfer_value_borrows_inner(
+                        part,
+                        &part_ty,
+                        target,
+                        target_depth,
+                        closing_depth,
+                    );
+                }
+            }
+            // The branches kept what their values borrow when their blocks ended.
+            Expr::If(_) | Expr::Match(_) | Expr::UnsafeBlock(_) => match target {
+                Some(holder) => {
+                    self.apply_expr_borrows(value.span(), holder);
+                }
+                None => {
+                    self.apply_expr_borrows_unheld(value.span(), target_depth);
+                }
+            },
+            // A call or a method gave its result the borrows of its arguments while it was
+            // checked.
+            _ => {}
         }
     }
 
     fn note_assignment_borrows(
         &mut self,
-        target: &str,
-        before_rhs: &HashMap<crate::symbol::Symbol, Vec<BorrowRecord>>,
+        target: &BorrowKey,
+        before_rhs: &BorrowTable,
         holders: Vec<StoreHolder>,
     ) {
         let mut stored: Vec<_> = self
             .borrow
             .added_copies_since(before_rhs)
             .into_iter()
-            .filter(|(_, r)| r.borrower_name.as_deref() == Some(target))
+            .filter(|(_, r)| r.matches_holder(target))
             .collect();
         if stored.is_empty() {
             return;
         }
         let mut copies = Vec::new();
         for StoreHolder {
-            name: holder,
-            depth,
+            key: holder,
             for_caller,
             ..
         } in holders
         {
             if for_caller {
-                self.borrow.held_until_return.insert(holder.to_string());
+                self.borrow.held_until_return.insert(holder.clone());
             }
-            if holder.as_ref() == target {
+            if holder == *target {
                 continue;
             }
             for (base, record) in &stored {
                 if base != &holder {
                     let held = BorrowRecord {
-                        borrower_name: Some(holder.to_string()),
-                        scope_depth: depth,
                         carried_from: None,
-                        ..record.clone()
+                        ..BorrowRecord::held_by(&holder, record.is_mut, record.path.clone())
                     };
                     self.borrow.record(base, held.clone());
                     copies.push((base.clone(), held));
@@ -2811,15 +2949,119 @@ impl<'a> TypeChecker<'a> {
         self.borrow.note_stored(stored);
     }
 
-    /// `name = &v` or `&mut v`: a use of `name` reaches what `v` borrows, so `name` holds
-    /// those borrows too.
-    fn reach_borrows_of(&mut self, name: &crate::symbol::Symbol, value: &Expr, depth: usize) {
-        if let Expr::Borrow(b) = value {
-            if let Expr::Identifier(v) = &*b.expr {
-                if !self.speculating {
-                    self.copy_borrows_tracked(v.name.as_ref(), name.as_ref(), depth);
+    /// Starts the block of a branch of an `if` or a `match`, or of an `unsafe` block, whose
+    /// scope was just pushed. Until [`Self::give_block_value_borrows`], a holder of its own
+    /// takes what the value of the block borrows, not the variable that takes the value of the
+    /// whole expression. That variable may take only a part of it, as in `let n = f(if ..)`.
+    pub(crate) fn start_block_value(&mut self) -> BlockValue {
+        let probe = BorrowKey::new(crate::hir::borrow_cx::BLOCK_VALUE, self.scopes.len());
+        self.borrow.start_let(probe.clone());
+        let outer_target = std::mem::replace(
+            &mut self.current_assignment_target,
+            AssignmentTarget::BorrowHolder(probe.clone()),
+        );
+        self.block_value_targets.push(outer_target);
+        BlockValue { probe }
+    }
+
+    /// The last value of a block from [`Self::start_block_value`], before its scope ends. Keeps
+    /// what the value borrows and the views it can be for the expression at `span`, so the code
+    /// that takes the value gives them to its holder. A variable of the block gives its borrows
+    /// but no borrow of itself.
+    pub(crate) fn give_block_value_borrows(
+        &mut self,
+        value: Option<&Expr>,
+        ty: &Type,
+        span: Span,
+        block: BlockValue,
+    ) {
+        let BlockValue { probe } = block;
+        let closing_depth = self.scopes.len();
+        assert_eq!(
+            probe.scope_depth, closing_depth,
+            "the block of the value ends with the scope that was pushed for it"
+        );
+        let value = value.filter(|_| !self.speculating);
+        if let Some(v) = value {
+            let view = self
+                .view_of(v, ty)
+                .map(|view| self.close_branch_view(view, closing_depth));
+            let views = self.borrow.expr_views.entry(span).or_default();
+            if let Some(view) = view.filter(|v| !views.contains(v)) {
+                views.push(view);
+            }
+        }
+        let holds_borrows = value.is_some() && self.type_can_hold_borrow(ty);
+        if let Some(value) = value.filter(|_| holds_borrows) {
+            self.transfer_value_borrows(value, ty, &probe, Some(closing_depth));
+        }
+        let taken = self.borrow.take_borrows_of(&probe);
+        let loop_sources = self.take_loop_copies_to(&probe);
+        self.borrow
+            .drops
+            .given
+            .retain(|(_, holder)| *holder != probe);
+        let popped = self.borrow.end_let();
+        assert_eq!(popped.as_ref(), Some(&probe), "each block value ends once");
+        self.current_assignment_target = self
+            .block_value_targets
+            .pop()
+            .expect("each block value ends once");
+        if !holds_borrows {
+            return;
+        }
+        let saved = self.borrow.expr_borrows.entry(span).or_default();
+        for (base, record) in taken {
+            if base.scope_depth < closing_depth {
+                let entry = (base, record.path, record.is_mut, record.carried_from);
+                if !saved.borrows.contains(&entry) {
+                    saved.borrows.push(entry);
                 }
             }
+        }
+        for from in loop_sources {
+            if !saved.loop_sources.contains(&from) {
+                saved.loop_sources.push(from);
+            }
+        }
+    }
+
+    /// `target` takes the value of the `if`, `match` or `unsafe` block at `span`, so it holds
+    /// the borrows of that value. Gives whether the value has a borrow.
+    pub(crate) fn apply_expr_borrows(&mut self, span: Span, target: &BorrowKey) -> bool {
+        let Some(saved) = self.borrow.expr_borrows.get(&span).cloned() else {
+            return false;
+        };
+        for (base, path, is_mut, carried_from) in &saved.borrows {
+            if base != target {
+                let record = BorrowRecord {
+                    carried_from: *carried_from,
+                    ..BorrowRecord::held_by(target, *is_mut, path.clone())
+                };
+                self.borrow.record(base, record);
+            }
+        }
+        for from in &saved.loop_sources {
+            self.record_loop_copy_from_block(from, target);
+        }
+        !saved.borrows.is_empty()
+    }
+
+    /// Records the borrows of the `if`, `match` or `unsafe` block at `span` as unheld borrows at
+    /// `scope_depth` (for a `match` scrutinee).
+    pub(crate) fn apply_expr_borrows_unheld(&mut self, span: Span, scope_depth: usize) {
+        let Some(saved) = self.borrow.expr_borrows.get(&span).cloned() else {
+            return;
+        };
+        for (base, path, is_mut, carried_from) in &saved.borrows {
+            let record = BorrowRecord {
+                is_mut: *is_mut,
+                scope_depth,
+                borrower_name: None,
+                path: path.clone(),
+                carried_from: *carried_from,
+            };
+            self.borrow.record(base, record);
         }
     }
 
@@ -2828,7 +3070,11 @@ impl<'a> TypeChecker<'a> {
     /// use what `target` borrowed, because `target` gets a new value there. `held` has the
     /// variables that `target` borrows. The condition, or the value that the `match` tests, runs
     /// while `target` can still keep them, so it must not name one of them.
-    fn only_keeps_the_target_in_a_branch(value: &Expr, target: &str, held: &[String]) -> bool {
+    fn only_keeps_the_target_in_a_branch(
+        value: &Expr,
+        target: &str,
+        held: &[(BorrowKey, Vec<String>)],
+    ) -> bool {
         let (head, branches): (&Expr, Vec<&[Statement]>) = match value {
             Expr::If(i) => {
                 let Some(else_block) = &i.else_block else {
@@ -2846,8 +3092,8 @@ impl<'a> TypeChecker<'a> {
         let mut head_is_apart = true;
         crate::syntax::visit_expr(head, &mut |e| {
             if let Expr::Identifier(id) = e {
-                head_is_apart &=
-                    id.name.as_ref() != target && !held.iter().any(|b| b == id.name.as_ref());
+                head_is_apart &= id.name.as_ref() != target
+                    && !held.iter().any(|(base, _)| base.name == id.name);
             }
         });
         let keeps_or_does_not_read = |block: &[Statement]| {
@@ -2874,7 +3120,7 @@ impl<'a> TypeChecker<'a> {
         let Some((root, path)) = direct.or_else(|| self.reborrow_base_and_path(lhs)) else {
             return;
         };
-        let live = self.borrow.live_borrows(&root).to_vec();
+        let live = self.live_borrows_of(&root);
         let shared = live
             .iter()
             // A borrow with no borrower is a temporary, `f(&x)`, over by the end of its statement.
@@ -3006,6 +3252,9 @@ impl<'a> TypeChecker<'a> {
             *slot = Some(e);
         }
 
+        // The variable that holds what the value borrows. An assignment in the value of a
+        // `let` gives its borrows to the variable it assigns, not to the `let`.
+        let prev_target = std::mem::take(&mut self.current_assignment_target);
         let base = match &*lhs {
             Expr::MemberAccess(field) => Some(&*field.base),
             Expr::Dereference(d)
@@ -3026,13 +3275,7 @@ impl<'a> TypeChecker<'a> {
             self.current_assignment_target = if scalar_id {
                 AssignmentTarget::ValueOnly(id.name.clone())
             } else {
-                let depth = self
-                    .declared_holder_depth(&id.name)
-                    .unwrap_or(self.scopes.len());
-                AssignmentTarget::BorrowHolder {
-                    name: id.name.clone(),
-                    depth,
-                }
+                AssignmentTarget::BorrowHolder(self.holder_key_here(id.name.as_ref()))
             };
         } else if let Some((base, root)) =
             base.and_then(|base| Some((base, Self::place_root_through(base)?.0)))
@@ -3046,14 +3289,11 @@ impl<'a> TypeChecker<'a> {
                 self.current_assignment_target =
                     name.map(AssignmentTarget::ValueOnly).unwrap_or_default();
             } else {
+                let root_key = self.holder_key_here(root.as_ref());
                 if !self.speculating && op.is_none() {
-                    holders = self.store_holders_through(base, &root);
+                    holders = self.store_holders_through(base, &root_key);
                 }
-                let depth = self
-                    .declared_holder_depth(&root)
-                    .unwrap_or(self.scopes.len());
-                self.current_assignment_target =
-                    AssignmentTarget::BorrowHolder { name: root, depth };
+                self.current_assignment_target = AssignmentTarget::BorrowHolder(root_key);
             }
         } else if matches!(&*lhs, Expr::MemberAccess(_)) {
             // In `first(&mut a, &mut b).r = &x`, a call gives the `&mut` reference. An `if`, a
@@ -3069,13 +3309,10 @@ impl<'a> TypeChecker<'a> {
                 .first()
                 .and_then(|(e, _)| Self::place_root_through(e))
             {
-                let depth = self
-                    .declared_holder_depth(&root)
-                    .unwrap_or(self.scopes.len());
                 self.current_assignment_target = if reference_free {
                     AssignmentTarget::ValueOnly(root)
                 } else {
-                    AssignmentTarget::BorrowHolder { name: root, depth }
+                    AssignmentTarget::BorrowHolder(self.holder_key_here(root.as_ref()))
                 };
             }
         }
@@ -3111,33 +3348,28 @@ impl<'a> TypeChecker<'a> {
             crate::syntax::visit_expr(rhs, &mut |e| {
                 reads_target |= matches!(e, Expr::Identifier(i) if i.name == id.name);
             });
-            let held_until_return = self.borrow.held_until_return.contains(id.name.as_ref());
+            let lhs_key = self.holder_key_here(id.name.as_ref());
+            let held_until_return = self.borrow.held_until_return.contains(&lhs_key);
             if !held_until_return && !self.speculating {
                 if !reads_target {
-                    self.borrow
-                        .end_reassigned_borrows(&id.name, self.declared_once(&id.name));
-                    self.record_loop_kill_holder(id.name.as_ref());
+                    self.borrow.end_reassigned_borrows(&lhs_key, true);
+                    self.record_loop_kill_holder(&lhs_key);
                 } else {
-                    let held: Vec<String> = self
-                        .borrow
-                        .borrowed_by(&id.name)
-                        .into_iter()
-                        .map(|(base, _)| base)
-                        .collect();
-                    if Self::only_keeps_the_target_in_a_branch(rhs, &id.name, &held) {
-                        self.borrow.overwritten_on_branch = Some(id.name.clone());
+                    let held = self.borrow.borrowed_by(&lhs_key);
+                    if Self::only_keeps_the_target_in_a_branch(rhs, id.name.as_ref(), &held) {
+                        self.borrow.overwritten_on_branch = Some(lhs_key);
                     }
                 }
             }
         }
         let before_rhs = self.borrow.snapshot();
         if !holders.is_empty() {
-            self.borrow.begin_field_value(
-                self.current_assignment_target
-                    .borrower()
-                    .as_deref()
-                    .expect("a field with a holder has a root"),
-            );
+            let field_target = self
+                .current_assignment_target
+                .holder()
+                .expect("a field with a holder has a root")
+                .clone();
+            self.borrow.begin_field_value(field_target);
         }
         // `t += 10` on a tensor: a number with no written type takes the element type.
         let expected = match Self::shaped_element(&lhs_ty) {
@@ -3150,16 +3382,18 @@ impl<'a> TypeChecker<'a> {
             c.check_expr_expecting(e, Some(expected.clone()), consume && !copies_into_tensor)
         });
         self.borrow.overwritten_on_branch = prev_overwritten;
-        if op.is_none() && projected {
-            if let Some(target) = self.current_assignment_target.borrower() {
-                self.hold_borrows_of_stored_value(&target, rhs, &lhs_ty);
+        let assignment_target = self.current_assignment_target.holder().cloned();
+        if op.is_none() {
+            self.check_view_assign(lhs, rhs, &rhs_ty);
+            if let Some(target) = &assignment_target {
+                self.transfer_value_borrows(rhs, &lhs_ty, target, None);
             }
         }
         if !holders.is_empty() {
             self.borrow.end_field_value();
         }
         rhs_ty = crate::hir::check::operators::round_narrow_arithmetic(rhs, rhs_ty, Some(&lhs_ty));
-        let assignment_target = std::mem::take(&mut self.current_assignment_target).borrower();
+        self.current_assignment_target = prev_target;
         if reference_free && !self.speculating {
             self.end_unheld_borrows_since(&before_rhs);
         }
@@ -3183,28 +3417,19 @@ impl<'a> TypeChecker<'a> {
         // assigned: in `w = transform(w)` the call consumes `w` and the result is then put
         // back under the same name, which leaves it perfectly usable.
         if op.is_none() {
-            self.check_view_assign(lhs, rhs, &rhs_ty);
             if let Expr::Identifier(id) = lhs {
                 in_place = holds_its_buffer && self.writes_in_place(id.name.as_ref(), rhs);
                 self.drops_note_assign(id.name.as_ref(), owner_before, id.span.line, in_place);
                 self.unconsume(id.name.as_ref());
-                self.borrow.views.remove(id.name.as_ref());
-                if !self.speculating {
-                    let depth = self.borrow_holder_depth(&id.name);
-                    for from in Self::value_variables(rhs) {
-                        self.copy_borrows_tracked(from.as_ref(), id.name.as_ref(), depth);
-                        // `alias = p`, with `p : &mut Holder`, makes `alias` point where `p` does.
-                        self.reborrow_mut_variable(from.as_ref(), id.name.as_ref());
-                    }
+                if let Some(key) = self.var_key(id.name.as_ref()) {
+                    self.borrow.views.remove(&key);
                 }
-                self.hold_borrows_of_a_field_read(id.name.as_ref(), rhs, &lhs_ty);
-                let depth = self.borrow_holder_depth(&id.name);
-                self.reach_borrows_of(&id.name, rhs, depth);
             } else {
                 if let Some((root, path)) = Self::extract_base_and_path(lhs) {
                     self.unconsume_field(&root, &path);
                     if !projected {
-                        self.hold_borrows_of_stored_value(&root, rhs, &lhs_ty);
+                        let root_key = self.holder_key_here(&root);
+                        self.transfer_value_borrows(rhs, &lhs_ty, &root_key, None);
                     }
                 }
                 self.drops_note_place_assign(
@@ -3216,8 +3441,8 @@ impl<'a> TypeChecker<'a> {
                 );
             }
         }
-        if let Some(target) = assignment_target {
-            self.note_assignment_borrows(&target, &before_rhs, holders);
+        if let Some(target) = &assignment_target {
+            self.note_assignment_borrows(target, &before_rhs, holders);
         }
         if let Some(op) = op.filter(|_| matches!(lhs_ty, Type::Tensor(..))) {
             // `t -= u` moves `u` into the operator, as `t - u` does.
@@ -3716,13 +3941,9 @@ impl<'a> TypeChecker<'a> {
         self.consteval.comptime_return_is_value = false;
         let ty = crate::hir::check::operators::round_narrow_arithmetic(expr, ty, Some(return_type));
         if let Some(outer) = outer_target {
-            if let Some(holder) = self
-                .current_assignment_target
-                .borrower()
-                .filter(|_| self.current_assignment_target.collects_borrows())
-            {
-                self.hold_borrows_of_stored_value_to(Some(holder.as_ref()), expr, &ty);
-                let held = self.borrows_held_by(&[holder.as_ref().into()]);
+            if let Some(holder) = self.current_assignment_target.holder().cloned() {
+                self.transfer_value_borrows(expr, &ty, &holder, None);
+                let held = self.borrow.borrows_held_by(&holder);
                 self.tasks
                     .keep_returned_borrows(self.mono.closure_depths.len(), held);
             }

@@ -941,7 +941,7 @@ impl<'a> TypeChecker<'a> {
                 "@{}:{}:{}:{}",
                 span.line, span.column, span.length, span.expansion
             )
-        } else if let Some(name) = self.current_assignment_target.name() {
+        } else if let Some(name) = self.value_target_name() {
             // A synthesized placement carrying no position: fall back to the binding, which is
             // what this keyed on before and is stable across the second visit. Two shadowed
             // placements that *both* lack a position still collapse, exactly as they did before.
@@ -957,7 +957,7 @@ impl<'a> TypeChecker<'a> {
         // anything placed after it. Giving it a scope of its own says exactly that: no later
         // placement has this chain as a prefix, so no later peak counts it.
         let never_read = !self.traffic.consumed_by_transfer
-            && match self.current_assignment_target.name() {
+            && match self.value_target_name() {
                 Some(name) => !self.borrow.is_variable_ever_read(name),
                 None => false,
             };
@@ -1808,8 +1808,8 @@ impl<'a> TypeChecker<'a> {
         let copies_a_borrow = !t.is_async && matches!(&*t.expr, Expr::Borrow(_));
         let before = copies_a_borrow.then(|| {
             let target = self.current_assignment_target.clone();
-            if let AssignmentTarget::BorrowHolder { name, .. } = &target {
-                self.current_assignment_target = AssignmentTarget::ValueOnly(name.clone());
+            if let AssignmentTarget::BorrowHolder(key) = &target {
+                self.current_assignment_target = AssignmentTarget::ValueOnly(key.name.clone());
             }
             (target, self.borrow.snapshot())
         });
@@ -1871,8 +1871,8 @@ impl<'a> TypeChecker<'a> {
         // `wait`, so the token holds the borrow until then.
         if let Some(borrows) = async_borrows {
             if source_mem == MemorySpace::CPUDRAM && matches!(source_device, DeviceEnd::None) {
-                let token = self.current_assignment_target.borrower();
-                self.end_borrows_since(&borrows, token.as_deref());
+                let token = self.current_assignment_target.holder().cloned();
+                self.end_borrows_since(&borrows, token.as_ref());
             }
         }
         let target_mem = t.space.clone();
@@ -2566,8 +2566,7 @@ impl<'a> TypeChecker<'a> {
         // is the boundary contract's conclusion; fall back to the producer's
         // own statically-known constant, else the coarse visibility check.
         let asserted_val = self
-            .current_assignment_target
-            .name()
+            .value_target_name()
             .and_then(|tgt| self.seam.contracts.get(tgt).copied());
         let known_val = asserted_val.or_else(|| self.const_value_of(&buffer));
         // A hop over a *declared* `relaxed` edge is relaxed too, not just the caller's

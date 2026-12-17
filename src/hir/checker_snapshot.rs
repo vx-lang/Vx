@@ -360,6 +360,7 @@ pub(crate) struct CheckerSnapshot {
     without_invariant: bool,
     current_package: Option<crate::symbol::Symbol>,
     current_assignment_target: crate::hir::env::AssignmentTarget,
+    block_value_targets: Vec<crate::hir::env::AssignmentTarget>,
     used_vars: std::collections::HashSet<crate::symbol::Symbol>,
     declared_vars: Vec<(crate::symbol::Symbol, crate::syntax::Span)>,
     declared_names: std::collections::HashSet<crate::symbol::Symbol>,
@@ -459,6 +460,7 @@ impl<'a> TypeChecker<'a> {
             without_invariant,
             current_package,
             current_assignment_target,
+            block_value_targets,
             used_vars,
             declared_vars,
             declared_names,
@@ -548,6 +550,7 @@ impl<'a> TypeChecker<'a> {
             without_invariant: *without_invariant,
             current_package: current_package.clone(),
             current_assignment_target: current_assignment_target.clone(),
+            block_value_targets: block_value_targets.clone(),
             used_vars: used_vars.clone(),
             declared_vars: declared_vars.clone(),
             declared_names: declared_names.clone(),
@@ -629,6 +632,7 @@ impl<'a> TypeChecker<'a> {
             without_invariant,
             current_package,
             current_assignment_target,
+            block_value_targets,
             used_vars,
             declared_vars,
             declared_names,
@@ -706,6 +710,7 @@ impl<'a> TypeChecker<'a> {
         self.without_invariant = without_invariant;
         self.current_package = current_package;
         self.current_assignment_target = current_assignment_target;
+        self.block_value_targets = block_value_targets;
         self.used_vars = used_vars;
         self.declared_vars = declared_vars;
         self.declared_names = declared_names;
