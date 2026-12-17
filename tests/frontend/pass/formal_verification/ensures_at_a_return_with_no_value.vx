@@ -1,0 +1,47 @@
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc %s --action emit-mlir -j 2 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// A `return;` in a function that returns `void` ends the function, so each `ensures` must hold
+// there. The prover proves each `ensures` below at each `return;`.
+// `ensures_at_a_return_with_no_value_that_do_not_hold.vx` has the ones that it must refuse.
+
+import core::iter;
+
+fn _a_write(t : &mut Tensor<i64, [4]>) -> void
+ensures t[0] == 5i64 {
+  t[0] = 5i64;
+  return;
+}
+
+fn _a_return_in_each_branch(t : &mut Tensor<i64, [4]>, c : bool) -> void
+ensures t[1] >= 0i64 {
+  if c {
+    t[1] = 1i64;
+    return;
+  }
+  t[1] = 2i64;
+  return;
+}
+
+fn _a_loop_and_its_invariant(t : &mut Tensor<i64, [8]>) -> void
+ensures range(0, 8).all(| j : i64 | t[j as usize] == 0i64) {
+  for k in 0..8
+  invariant range(0, k as i64).all(| j : i64 | t[j as usize] == 0i64) {
+    t[k] = 0i64;
+  }
+  return;
+}
+
+// The `ensures` reads 256 elements, and the proof writes the invariant out once for each of them.
+fn _a_loop_that_writes_256_elements(t : &mut Tensor<i64, [256]>) -> void
+ensures range(0, 256).all(| j : i64 | t[j as usize] == 0i64) {
+  for k in 0..256
+  invariant range(0, k as i64).all(| j : i64 | t[j as usize] == 0i64) {
+    t[k] = 0i64;
+  }
+  return;
+}
+
+fn main() -> i32 {
+  return 0;
+}
