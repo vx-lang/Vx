@@ -497,6 +497,41 @@ impl<'a> TypeChecker<'a> {
         Some(closure_ty)
     }
 
+    /// Where the result of the call `fc` may point, by argument. A call through a closure or
+    /// through a variable that hides a function gives `AnyParam`.
+    pub(crate) fn call_summary(
+        &self,
+        fc: &FunctionCallExpr,
+    ) -> crate::hir::provenance::ReturnProvenance {
+        use crate::hir::provenance::ReturnProvenance;
+        let name = fc.name.as_ref();
+        if self.lookup(name).is_some() || (name.starts_with("Closure_") && name.ends_with("_call"))
+        {
+            return ReturnProvenance::AnyParam;
+        }
+        if let Some(&prov) = self.mono.return_provenances.get(&fc.name) {
+            if prov != ReturnProvenance::AnyParam {
+                return prov;
+            }
+        }
+        // A generic function is summarized under its own name: `first` for `first<i64>`.
+        let base = match name.find('<') {
+            Some(i) if name.ends_with('>') => &name[..i],
+            _ => name,
+        };
+        if let Some(&prov) = self.env.return_provenances.get(base) {
+            return prov;
+        }
+        self.worker
+            .global
+            .registry
+            .fn_sigs
+            .get(&crate::symbol::Symbol::from(base))
+            .map_or(ReturnProvenance::AnyParam, |sig| {
+                ReturnProvenance::from_inline_code(sig.ret_prov)
+            })
+    }
+
     /// Compute, *before* the argument loop, everything the post-call reborrow revert needs (#243):
     /// the callee signature, whether it returns a (mutable) reference, the parameter slots the
     /// return derives from (in-compilation summary + imported inline code), and — per reference

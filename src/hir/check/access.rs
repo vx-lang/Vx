@@ -2610,10 +2610,26 @@ impl<'a> TypeChecker<'a> {
                             )
                         });
                 if skip_env {
-                    self.join_arg_provenance(&fc.args[1..])
-                } else {
-                    self.join_arg_provenance(&fc.args)
+                    return self.join_arg_provenance(&fc.args[1..]);
                 }
+                // The callee's summary says which arguments the result can point through.
+                use crate::hir::provenance::{ArgFlow, ReturnProvenance};
+                let summary = self.call_summary(fc);
+                if !matches!(summary, ReturnProvenance::FromParams { .. }) {
+                    return self.join_arg_provenance(&fc.args);
+                }
+                let mut joined = RefProvenance::External;
+                for (i, arg) in fc.args.iter().enumerate() {
+                    let part = match summary.flow_of(i) {
+                        ArgFlow::Into => self.ref_provenance_of(arg),
+                        ArgFlow::HeldOnly => self.held_provenance_of(arg),
+                        ArgFlow::NotInResult => None,
+                    };
+                    if let Some(part) = part {
+                        joined = RefProvenance::join(joined, part);
+                    }
+                }
+                Some(joined)
             }
             Expr::MethodCall(mc) => {
                 let mut provs: Vec<&Expr> = vec![mc.base.as_ref()];
@@ -2673,6 +2689,17 @@ impl<'a> TypeChecker<'a> {
             }
             _ => None,
         }
+    }
+
+    /// Where the references that `arg` holds point. For `&v` that is what `v` holds, when the
+    /// checker knows it. Otherwise it is where `arg` itself points, which is never less.
+    fn held_provenance_of(&mut self, arg: &Expr) -> Option<crate::hir::env::RefProvenance> {
+        if let Expr::Borrow(b) = arg {
+            if let Some(p) = self.ref_provenance_of(&b.expr) {
+                return Some(p);
+            }
+        }
+        self.ref_provenance_of(arg)
     }
 
     /// Join the provenance of the parts of one value: local if any part is local, external
