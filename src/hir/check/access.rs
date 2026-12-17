@@ -3166,18 +3166,42 @@ impl<'a> TypeChecker<'a> {
             .collect()
     }
 
-    /// The call holds the value of an argument until it runs. When the value, of type `ty`,
-    /// can hold a borrow, add the variables in the argument, `names`, to `held`. Then they stay
-    /// in use while the later arguments run.
+    /// The call holds the value of an argument until it runs. When the value of `arg`, of type
+    /// `ty`, can hold a borrow, add the variables in the argument, `names`, to `held`. Then they
+    /// stay in use while the later arguments run. A variable used only in parts that the value
+    /// cannot hold, such as `*m == 5`, is left out.
     pub(crate) fn hold_the_value(
         &self,
+        arg: &Expr,
         ty: &Type,
         names: Option<&std::collections::HashSet<String>>,
         held: &mut std::collections::HashSet<String>,
     ) {
-        if let Some(names) = names.filter(|_| self.can_hold_a_borrow(ty)) {
-            held.extend(names.iter().cloned());
-        }
+        let Some(names) = names.filter(|_| self.can_hold_a_borrow(ty)) else {
+            return;
+        };
+        let mut kept = std::collections::HashSet::new();
+        let mut cut = std::collections::HashSet::new();
+        self.visit_value_parts(
+            arg,
+            &mut |e, _| {
+                match e {
+                    Expr::Identifier(id) => {
+                        kept.insert(id.name.to_string());
+                    }
+                    Expr::MacroCall(_) => Self::extract_uses_expr(e, &mut kept),
+                    _ => {}
+                }
+                true
+            },
+            &mut |e| Self::extract_uses_expr(e, &mut cut),
+        );
+        held.extend(
+            names
+                .iter()
+                .filter(|name| kept.contains(*name) || !cut.contains(*name))
+                .cloned(),
+        );
     }
 
     /// Start to check the operands of a call. Until [`Self::end_the_operands`], a borrow that a

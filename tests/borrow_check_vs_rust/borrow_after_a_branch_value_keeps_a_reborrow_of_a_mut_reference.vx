@@ -1,0 +1,24 @@
+// `m8` is a `&mut` borrow of `x2`. The value `if *m8 == 5 { &*m8 } else { &x1 }` can be `&*m8`, so
+// the call holds `m8` when its last argument borrows `&x2`.
+//
+// RUST: E0502
+// VX: E4004
+fn pick(c : bool, a : &i64, b : &i64) -> &i64 {
+  if c {
+    return a;
+  }
+  return b;
+}
+
+fn main() -> i32 {
+  let mut x1 = 9i64;
+  let mut x2 = 5i64;
+  let mut m8 = &mut x2;
+  let mut r9 = pick(true, if *m8 == 5i64 {
+    &*m8
+  } else {
+    &x1
+  }, &x2);
+  println!("{}", *r9);
+  return 0;
+}

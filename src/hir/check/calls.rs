@@ -1537,7 +1537,7 @@ impl<'a> TypeChecker<'a> {
                     } else {
                         self.check_expr_type_flag(arg, arg_consume)
                     };
-                    self.hold_the_value(&ty, arg_names.get(i), &mut held_names);
+                    self.hold_the_value(arg, &ty, arg_names.get(i), &mut held_names);
                     arg_types.push(ty);
                 }
                 self.release_the_arguments(held);
@@ -4783,7 +4783,7 @@ impl<'a> TypeChecker<'a> {
                             self.forget_new_borrows_of_tracked(&target, before, mark);
                         }
                     }
-                    self.hold_the_value(&ty, arg_names.get(i), &mut held_names);
+                    self.hold_the_value(arg, &ty, arg_names.get(i), &mut held_names);
                     checked_arg_types.push(ty);
                 }
                 self.release_the_arguments(held);
