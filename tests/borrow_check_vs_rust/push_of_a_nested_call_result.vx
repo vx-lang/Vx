@@ -2,9 +2,7 @@
 // and then assigns `x3`. The fuzzer found it (seed 9, program 138, with --rust-two-lifetimes).
 //
 // RUST: accepts
-// VX: E4009
-// DIFFERS: bug #5191: Vx says that `w4` keeps `&x3`. It does not when the program stores the
-//   result in a variable first and then pushes the variable.
+// VX: accepts
 import std::vec;
 
 fn first(a : &i64, b : &i64) -> &i64 {

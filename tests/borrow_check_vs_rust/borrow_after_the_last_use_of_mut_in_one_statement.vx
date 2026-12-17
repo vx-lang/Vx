@@ -2,9 +2,7 @@
 // `m8` has no use after its read. The fuzzer found it (seed 4, program 433).
 //
 // RUST: accepts
-// VX: E4004
-// DIFFERS: bug #5191: Vx keeps `m8` in use until the end of the statement. Rust ends it at its
-//   last use inside the statement.
+// VX: accepts
 fn pick(c : bool, a : &i64, b : &i64) -> &i64 {
   if c {
     return a;
