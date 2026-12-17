@@ -1147,8 +1147,7 @@ impl<'a> TypeChecker<'a> {
         } else if !crate::hir::check::raw::expr_mentions(&value, name.as_ref()) {
             // A call can change its arguments. Re-evaluating it in a later proof would use
             // their new values, not the values from when the result was returned.
-            let changes_an_argument = matches!(&value, Expr::FunctionCall(c)
-                if c.args.iter().any(|a| self.call_may_change_argument(a)));
+            let changes_an_argument = self.a_call_that_changes_an_argument(&value);
             // A fact reads each variable as it is after the `let`. A variable that the value
             // read before a call in the value changed it had another value at the read.
             let read_before_a_change = self.variables_read_before_a_change(&value);
@@ -1245,6 +1244,22 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// Whether a call can change the value behind the argument `arg`: a `&mut` or a pointer.
+    /// Whether `value` is a call that can change one of its arguments. A `&mut` argument for a
+    /// `&` parameter becomes a `&`, which the call cannot change.
+    pub(crate) fn a_call_that_changes_an_argument(&self, value: &Expr) -> bool {
+        matches!(value, Expr::FunctionCall(c)
+        if c.args.iter().enumerate().any(|(i, a)| {
+            self.call_may_change_argument(a) && !self.parameter_is_shared(&c.name, i)
+        }))
+    }
+
+    /// Whether the parameter `i` of the function `name` is a `&`.
+    fn parameter_is_shared(&self, name: &crate::symbol::Symbol, i: usize) -> bool {
+        self.declared_callee(name)
+            .and_then(|(params, _, _)| params.get(i))
+            .is_some_and(|(_, ty)| matches!(ty, Type::Borrow { is_mut: false, .. }))
+    }
+
     fn call_may_change_argument(&self, arg: &Expr) -> bool {
         matches!(arg, Expr::Borrow(b) if b.is_mut)
             || matches!(
@@ -1966,6 +1981,7 @@ impl<'a> TypeChecker<'a> {
         let changed_in_loop = std::mem::replace(&mut self.changed_vars, exits.changed_before);
         self.changed_vars.extend(changed_in_loop.iter().cloned());
         self.check_tasks_in_loop(outer_depth, &changed_in_loop, span);
+        self.warn_repeated_transfers(exits.transfers, body);
         let next_pass = [end.clone(), exits.at_continue.clone()]
             .into_iter()
             .flatten()
@@ -2536,11 +2552,28 @@ impl<'a> TypeChecker<'a> {
     /// The expression a written place is reached through when that is a shared `&`
     /// reference: `r` in `*r = v`, `r.f = v` or `r[i] = v` with `r : &T`. `None` when every
     /// step is a variable, a field, an index, a `&mut` or a raw pointer.
-    fn shared_reference_in_place(&self, place: &Expr) -> Option<String> {
+    pub(crate) fn shared_reference_in_place(&self, place: &Expr) -> Option<String> {
+        self.shared_reference_on_the_way(place, true)
+    }
+
+    /// The same, but only for a reference that the program names, such as a parameter `t` or a
+    /// field `h.r`. A reference that a call gives ends the search: `v[i]` on a `Vec` reads
+    /// `*v.get_ref(i)`, but a `&mut self` call on it changes the element through `v`.
+    pub(crate) fn shared_reference_in_named_place(&self, place: &Expr) -> Option<String> {
+        self.shared_reference_on_the_way(place, false)
+    }
+
+    fn shared_reference_on_the_way(&self, place: &Expr, through_calls: bool) -> Option<String> {
         let is_shared = |ty: &Type| matches!(ty, Type::Borrow { is_mut: false, .. });
         let mut place = place;
         loop {
             let base = match place {
+                Expr::Dereference(d)
+                    if !through_calls
+                        && matches!(*d.expr, Expr::FunctionCall(_) | Expr::MethodCall(_)) =>
+                {
+                    return None
+                }
                 Expr::Dereference(d) => &*d.expr,
                 Expr::MemberAccess(m) => &*m.base,
                 Expr::IndexAccess(i) => &*i.base,
@@ -2911,8 +2944,11 @@ impl<'a> TypeChecker<'a> {
         let joined = self.tasks_joined_in(rhs);
         self.check_assign_while_borrowed(lhs, &joined);
         self.record_change(lhs);
-        if let Some(root) = self.read_only_root(lhs) {
-            self.report_read_only(&root, "it cannot be assigned", &lhs.span());
+        // Through a shared reference, E4006 below says why, and a `mut` variable would not help.
+        if self.shared_reference_in_place(lhs).is_none() {
+            if let Some(root) = self.read_only_root(lhs) {
+                self.report_read_only(&root, "it cannot be assigned", &lhs.span());
+            }
         }
         // `wide = t` gives the variable a new value and writes nothing through the view.
         if !matches!(lhs, Expr::Identifier(_)) {
@@ -3640,6 +3676,21 @@ impl<'a> TypeChecker<'a> {
             }
             self.prove_pointer_ensures(None, *span, "at this `return`");
             self.prove_invariants_at_return(None, span);
+            // Each `ensures` must hold here, as at the end of the body.
+            if !self.speculating {
+                for ens in self.consteval.current_ensures.clone() {
+                    if !self.prove_expr(&ens) {
+                        self.errors.error_with_code(
+                            crate::diagnostic::DiagnosticCode::E8001,
+                            format!(
+                                "Function '{}' cannot prove postcondition (ensures) at compile time",
+                                self.current_function
+                            ),
+                            Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
+                        );
+                    }
+                }
+            }
             self.drops_exit("return", span, crate::hir::check::drops::ExitTo::Function);
             return false;
         };
@@ -3892,6 +3943,19 @@ impl<'a> TypeChecker<'a> {
                 c.args[0] = *sub(&c.args[0]);
                 c.args[1] = *sub(&c.args[1]);
                 Expr::FunctionCall(c)
+            }
+            // A read `v[i]` of a `Vec` is a call of `get`, and it reads the element `v[i]`, as a
+            // read of a tensor does.
+            Expr::FunctionCall(c) if self.vec_element_read(c).is_some() => {
+                let Some(Expr::IndexAccess(mut read)) = self.vec_element_read(c) else {
+                    unreachable!("the guard found an element read");
+                };
+                read.index = sub(&read.index);
+                Expr::IndexAccess(read)
+            }
+            // `v.len()` in a `requires` is the field `v.len`, as the `ensures` of `len` says.
+            Expr::MethodCall(m) if self.vec_len_of_a_method(m).is_some() => {
+                self.vec_len_of_a_method(m).expect("the guard found it")
             }
             Expr::FunctionCall(c) => {
                 let result = Expr::Identifier(IdentifierExpr {
@@ -4194,7 +4258,12 @@ impl<'a> TypeChecker<'a> {
                     }
                 }
             }
-            return match self.check_expr_type_probe(expr) {
+            // An element of a `Vec` has the type of its elements, as for a tensor.
+            let vec_element = match expr {
+                Expr::IndexAccess(access) => self.vec_element_type(&access.base),
+                _ => None,
+            };
+            return match vec_element.unwrap_or_else(|| self.check_expr_type_probe(expr)) {
                 Type::Scalar(e) if e.int_bits().is_some() && e != ElementType::Bool => {
                     Some((e, self.is_a_part_of_a_parameter(expr)))
                 }
@@ -4422,6 +4491,9 @@ impl<'a> TypeChecker<'a> {
         use crate::hir::check::range_quantifiers::{quantifier, Candidate};
         let mut warnings = Vec::new();
         let mut made = 0;
+        // Two candidates can name one number, as `0` and `0 as usize as i64` do. One instance of
+        // each is enough, so a copy does not count toward the limit.
+        let mut written = std::collections::HashSet::new();
         let mut level = ranges.quantified;
         let mut more = RangeFacts {
             witnesses: ranges.witnesses + witnesses.len(),
@@ -4438,9 +4510,14 @@ impl<'a> TypeChecker<'a> {
                     let Some(fact) = q.instance(at) else {
                         continue;
                     };
-                    made += 1;
                     let typed =
                         hir::prover::with_integer_types(&fact, &|e| self.prover_int_type(e));
+                    let type_of = |e: &Expr| self.prover_int_type(e);
+                    let lowered = hir::prover::SmtProver::new().lower_term(&typed, &type_of);
+                    if lowered.is_ok_and(|smt| !written.insert(smt)) {
+                        continue;
+                    }
+                    made += 1;
                     let mut facts = Vec::new();
                     let fact = self.abstract_typed_calls(&typed, calls, &mut facts);
                     for fact in std::iter::once(fact).chain(facts) {

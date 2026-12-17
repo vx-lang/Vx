@@ -142,6 +142,9 @@ print(*r);
 **Only a `&mut` can be written through (E4006).** `*r = v`, `r.f = v` and `r[i] = v` need `r` to be
 a `&mut`. So does a `&mut` field reached through a `&`. A `&` cannot be turned into a `&mut` either:
 `&mut *r`, or calling a method that takes `&mut self` through `r`, needs `r` to be a `&mut`.
+A view through a `&` only reads too. With `t : &Tensor<..>`, `let mut row = t[2]` is an error, and
+so are a write to `row`, `&mut t[2]` and `t[2].scale(2.0)`. This holds for a view through a `&`
+field, of `(*t)`, of a view of `t`, and of `t.reshape(..)`.
 
 **A reference cannot outlive what it points at (E4005).** A reference to a local, or a value or
 closure holding one, cannot be returned, stored through a reference, or passed to a call that could
@@ -188,7 +191,8 @@ print(q[1][0]);     // fine: r is not used again
   number, a shape that is not known while compiling, or a row of the view in two rows of the
   tensor. An index into a broadcast always borrows all of it.
 - A view declared `mut` is a `&mut` borrow, and its owner must be `mut` (E4010). Any other view
-  is a `&` borrow, so two of them can be used together.
+  is a `&` borrow, so two of them can be used together. A view through a `&` reference cannot be
+  declared `mut` (E4006).
 - The owner cannot be moved (E4007), assigned (E4009) or, under a `mut` view, read (E4002) while
   the view is still going to be used. As with `&`, the borrow ends at the view's last use. A
   reference into a view, as `&v[1]`, borrows the same elements of the owner, until the last use

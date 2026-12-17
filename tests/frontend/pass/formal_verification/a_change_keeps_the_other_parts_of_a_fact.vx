@@ -1,0 +1,26 @@
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc %s --action emit-mlir -j 2 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// A change of a variable ends each fact about it. When a fact is an `&&`, only its parts that
+// name the variable end, and the other parts stay. The prover proves each `ensures` below.
+// `a_change_keeps_the_other_parts_of_a_fact_that_do_not_hold.vx` has the proofs that it must
+// refuse.
+
+struct Counter {
+  n : i64,
+}
+
+fn _bump(c : &mut Counter) -> void {
+  c.n = 0i64;
+}
+
+fn _a_call_that_changes_one_part(c : &mut Counter, k : i64) -> i64
+requires 0i64 <= k && k < 100i64 && c.n == 5i64
+ensures return >= 0i64 {
+  _bump(c);
+  return k;
+}
+
+fn main() -> i32 {
+  return 0;
+}

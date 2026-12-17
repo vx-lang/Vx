@@ -1362,9 +1362,19 @@ impl<'a> TypeChecker<'a> {
         &mut self,
         before: &HashMap<crate::symbol::Symbol, Vec<BorrowRecord>>,
     ) {
+        self.end_borrows_since(before, None);
+    }
+
+    /// `end_unheld_borrows_since`, and the borrows that the variable `holder` holds end too.
+    pub(crate) fn end_borrows_since(
+        &mut self,
+        before: &HashMap<crate::symbol::Symbol, Vec<BorrowRecord>>,
+        holder: Option<&str>,
+    ) {
         let held = |n: &str| {
-            self.borrow.is_running_task(n)
-                || Self::holder_depth(&self.scopes, &self.borrow.pending_lets, n).is_some()
+            holder != Some(n)
+                && (self.borrow.is_running_task(n)
+                    || Self::holder_depth(&self.scopes, &self.borrow.pending_lets, n).is_some())
         };
         let unheld: Vec<_> = self
             .borrow

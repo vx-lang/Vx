@@ -14,7 +14,9 @@ lists what to change. Each item shows the Rust form and the Vx form.
   trait impl is public and takes no `pub`. `pkg` makes an item visible to each file of the same
   package, such as `std`, as `pub(crate)` is in Rust. Vx has no `pub(..)`. A `pub { }` or
   `pkg { }` block gives its level to each item in it, at the top of a file or in an `impl`.
-  A field has no level yet: a file that can name a struct can use each of its fields.
+  A field without `pub` is private to its file too. `pub get len : u64` lets each file read
+  `len`, and only its own file change it. `pub get pkg set len` lets each file of the package
+  change it.
 - **No attributes.** There is no `#[derive(..)]`, `#[test]` or `#[inline]`.
 
 ## Functions and methods

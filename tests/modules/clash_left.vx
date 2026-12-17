@@ -9,7 +9,7 @@
 import core::iter;
 
 pub struct Point {
-  x : i64,
+  pub x : i64,
 }
 
 fn left_point() -> Point {
@@ -24,7 +24,7 @@ pub fn left_x() -> i64 {
 
 // Also `Range`, which core::iter declares too. This module and its importers see this one.
 pub struct Range {
-  lo : i64,
+  pub lo : i64,
 }
 
 pub fn left_count() -> i64 {

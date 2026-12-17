@@ -57,8 +57,8 @@ structure State where
   lowered : NameSet := {}
   /-- The functions that each function calls in tail position (`Loops.lean`). -/
   tailCallees : NameMap (Array Name) := {}
-  /-- True when the code calls a function of `lean_core::prim`. -/
-  usesPrim : Bool := false
+  /-- The modules of `lean_core` that the code uses, such as `prim` and `nat`. -/
+  runtime : NameSet := {}
 
 abbrev TransM := StateRefT State CoreM
 
@@ -92,6 +92,10 @@ def memberName (n : Name) : TransM VxIdent := do
 def enqueue (n : Name) : TransM Unit := do
   unless (← get).seen.contains n do
     modify fun s => { s with seen := s.seen.insert n, queue := s.queue.push n }
+
+/-- Import the module `m` of `lean_core`, such as `nat`. -/
+def useRuntime (m : String) : TransM Unit :=
+  modify fun s => { s with runtime := s.runtime.insert (Name.mkSimple m) }
 
 def addItem (sortKey : Nat × String) (item : Item) : TransM Unit :=
   modify fun s => { s with items := s.items.push (sortKey, item) }

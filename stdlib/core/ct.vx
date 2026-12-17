@@ -21,7 +21,7 @@
 // lists each call of it. `Secret` of `<16 x i16>`, `<8 x i32>` or `<4 x u64>` holds a secret
 // vector, as the NTTs and `shake_x4` use.
 //
-// Only this file can use the fields of `Secret<T>` and `Choice` (E8102). The compiler follows
+// The fields of `Secret<T>` and `Choice` are private to this file (E5007). The compiler follows
 // each value that this file reads from them. A branch, a division, a shift amount or an index
 // that depends on such a value is an error (E8101). A function of this file returns such a value
 // as a plain number only in `declassify` (E8103).
@@ -145,7 +145,7 @@ impl Not for Choice {
 /// no `==`, `<`, `/` or `%`, and no way to print it. `ct_eq` compares two secrets, and
 /// `Choice::select` picks one. `declassify` gives the value.
 ///
-/// Code in other files cannot use the field (E8102).
+/// The field is private, so code in other files cannot use it (E5007).
 pub struct Secret<T> {
   value : T,
 }

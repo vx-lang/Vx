@@ -239,7 +239,10 @@ The compiler checks the invariants of the types of `core` and `std`, such as the
 `Vec`, only with `vxc --prove-library-invariants`. The library has its own tests for them, so a
 program does not need to check them again.
 
-Code outside the module does not get the invariant as a fact yet
+Code outside the module cannot break the invariant, so it gets the invariant as facts and proves
+nothing. It gets them where a function of the module does: when its body starts, and after a call.
+So code that uses a `Vec` knows that `v.len()` is at least 0. It gets only the clauses that the
+prover can reason about. A pointer clause does not give a fact outside the module yet
 ([Vx#2832](https://github.com/vx-lang/Vx/issues/2832)).
 
 ## What checks these

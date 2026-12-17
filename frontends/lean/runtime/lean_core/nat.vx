@@ -12,8 +12,9 @@
 // never `Big`. So two equal values have the same form, and a `Big` is larger than every `Small`.
 //
 // Each function that Lean writes in C has the name of that function in `lean.h`, such as
-// `lean_nat_add`. vxlc calls it where Lean calls that function. `nat_repr` and `nat_of_decimal`
-// are not in `lean.h`: they are the Vx side of `Nat.repr` and of a large literal. Lean's rules:
+// `lean_nat_add`. vxlc calls it where Lean calls that function. `nat_repr` is not in `lean.h`: it
+// is the Vx side of `Nat.repr`. `nat_of_decimal` makes a `Nat` from a decimal `String`. vxlc does
+// not call it for a large literal. vxlc builds the literal from 64-bit parts. Lean's rules:
 //
 // - `a - b == 0` when `b > a`, and `pred 0 == 0`.
 // - `a / 0 == 0` and `a % 0 == a`.
@@ -31,7 +32,7 @@ import std::bigint;
 import std::string;
 import std::vec;
 
-enum Nat {
+pub enum Nat {
   Small(u64),
   // Above `2^64 - 1`. The number is never negative.
   Big(Shared<BigInt>),
