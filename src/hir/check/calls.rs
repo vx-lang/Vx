@@ -718,6 +718,63 @@ impl<'a> TypeChecker<'a> {
         );
     }
 
+    /// `q.set(q.p)`, with `p : &T` and `q` not a reference, copies the reference in `q.p` before
+    /// the call borrows `q`, as in Rust. So the argument reaches what `q.p` points at, not `q`.
+    fn copies_out_of_the_receiver(
+        &self,
+        receiver: &Expr,
+        args: &[Expr],
+        params: &[(crate::symbol::Symbol, Type)],
+        checked_arg_types: &[Type],
+        snapshots: &HashMap<String, Option<Vec<BorrowRecord>>>,
+        borrows: &mut Vec<(String, Vec<String>, bool)>,
+    ) {
+        if !matches!(params.first(), Some((_, Type::Borrow { .. }))) {
+            return;
+        }
+        let Some((root, root_path)) = Self::arg_reborrow_base(receiver) else {
+            return;
+        };
+        if self.is_reference_variable(&root.as_str().into()) {
+            return;
+        }
+        for (arg, ty) in args.iter().zip(checked_arg_types) {
+            // A `&mut` field is reborrowed, not copied.
+            if !matches!(ty, Type::Borrow { is_mut: false, .. }) {
+                continue;
+            }
+            let Some((base, path)) = Self::extract_base_and_path(arg) else {
+                continue;
+            };
+            if base != root || !path.starts_with(&root_path) {
+                continue;
+            }
+            let field = (base, path, false);
+            if let Some(at) = borrows.iter().position(|b| *b == field) {
+                borrows.remove(at);
+                borrows.extend(Self::places_held_by(&root, snapshots));
+            }
+        }
+    }
+
+    /// Each place that `holder` holds a borrow of in `snapshots`, as a shared borrow.
+    fn places_held_by(
+        holder: &str,
+        snapshots: &HashMap<String, Option<Vec<BorrowRecord>>>,
+    ) -> Vec<(String, Vec<String>, bool)> {
+        let mut places = Vec::new();
+        for (borrowed, records) in snapshots {
+            for record in records.iter().flatten() {
+                if record.borrower_name.as_deref() == Some(holder) {
+                    places.push((borrowed.clone(), record.path.clone(), false));
+                }
+            }
+        }
+        // The same order in each run, so the same error comes first.
+        places.sort();
+        places
+    }
+
     /// A by-value argument that holds a borrow takes part in the overlap check too, as mutable
     /// as the borrow it holds: `f(&mut x, s)`, where `s` holds `&x`, gives the callee `x` twice.
     /// The other argument's snapshot of `x`, taken before the arguments were checked, still has
@@ -4904,6 +4961,14 @@ impl<'a> TypeChecker<'a> {
                             _ => None,
                         })
                         .collect::<Vec<_>>();
+                    self.copies_out_of_the_receiver(
+                        obj,
+                        args,
+                        &generic_method.params,
+                        &checked_arg_types,
+                        &borrowed_snapshots,
+                        &mut borrows,
+                    );
                     Self::add_held_borrows(&mut borrows, &held, &borrowed_snapshots);
                     self.check_overlapping_borrows(
                         &borrows,
