@@ -877,6 +877,7 @@ impl BorrowCx {
                         && c.scope_depth == scope_depth
                         && c.is_mut == r.is_mut
                         && c.path == r.path
+                        && c.through_reference == r.through_reference
                 };
                 if (field_value || !records.iter().any(same)) && !copies.iter().any(same) {
                     copies.push(BorrowRecord {
@@ -1136,9 +1137,7 @@ impl BorrowCx {
                 {
                     return true;
                 }
-                let same = |s: &&BorrowRecord| {
-                    s.borrower_name == r.borrower_name && s.path == r.path && s.is_mut == r.is_mut
-                };
+                let same = |s: &&BorrowRecord| s.same_borrow(r);
                 match stored.iter().position(same) {
                     Some(i) => {
                         stored.swap_remove(i);
@@ -1298,6 +1297,26 @@ impl BorrowCx {
         });
     }
 
+    /// `holder = v` gives the reference `holder` a new value. Each borrow of what it pointed at
+    /// through it, as in `&*holder`, is no longer a borrow of `holder`. The borrower still holds
+    /// its own borrow of that place.
+    pub(crate) fn end_borrows_through(&mut self, holder: &str, remember: bool) {
+        let Some(records) = self.active_borrows.get_mut(holder) else {
+            return;
+        };
+        let (ended, kept): (Vec<_>, Vec<_>) = std::mem::take(records)
+            .into_iter()
+            .partition(|r| r.through_reference);
+        *records = kept;
+        if records.is_empty() {
+            self.active_borrows.remove(holder);
+        }
+        if remember {
+            self.ended_by_assignment
+                .extend(ended.into_iter().map(|r| (holder.into(), r)));
+        }
+    }
+
     /// Ends the borrows that `holder` took at or below `depth` since `before`, except any borrow
     /// stored into it. A variable of a number type holds no borrow, so in `let x = q[0].a` the
     /// borrow of `q` ends with the read.
@@ -1320,12 +1339,7 @@ impl BorrowCx {
                 if r.borrower_name.as_deref() != Some(holder) || r.scope_depth < depth {
                     return false;
                 }
-                let same = |(sb, sr): &(Symbol, BorrowRecord)| {
-                    sb == base
-                        && sr.borrower_name == r.borrower_name
-                        && sr.path == r.path
-                        && sr.is_mut == r.is_mut
-                };
+                let same = |(sb, sr): &(Symbol, BorrowRecord)| sb == base && sr.same_borrow(r);
                 match stored.iter().position(same) {
                     Some(i) => {
                         stored.swap_remove(i);

@@ -869,6 +869,7 @@ impl<'a> TypeChecker<'a> {
                 borrower_name: Some(holder.to_string()),
                 path,
                 carried_from: None,
+                through_reference: false,
             };
             for (j, other) in all.iter().enumerate() {
                 if (j == i && is_direct) || !kept(j) {
