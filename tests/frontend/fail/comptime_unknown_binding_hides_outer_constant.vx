@@ -1,0 +1,87 @@
+//===- comptime_unknown_binding_hides_outer_constant.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A new variable hides an older variable with the same name. When the value of the new
+// variable is known only when the program runs, a `comptime` block that reads the name
+// cannot be evaluated (E3033). It must not use the value of the hidden variable.
+//
+// Each function hides `n` or `i` in a different way: a second `let` in the same block, a
+// `let` in an `if` block, a `for` loop variable, a `match` arm, and a mutable variable that
+// gets a value from a parameter.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+
+import core::option;
+
+fn second_let(v : i32) -> i32 {
+  let n = 5;
+  let n = v;
+  // CHECK: Error[E3033] at {{.*}}comptime_unknown_binding_hides_outer_constant.vx:[[@LINE+2]]:5: this `comptime` block cannot be evaluated: its value cannot be worked out
+  return comptime {
+    n
+  };
+}
+
+fn let_in_if_block(v : i32) -> i32 {
+  let n = 5;
+  if v > 0 {
+    let n = v;
+    // CHECK: Error[E3033] at {{.*}}comptime_unknown_binding_hides_outer_constant.vx:[[@LINE+2]]:7: this `comptime` block cannot be evaluated: its value cannot be worked out
+    return comptime {
+      n
+    };
+  }
+  return n;
+}
+
+fn for_loop_variable() -> i32 {
+  let i = 4;
+  for i in 0..i {
+    // CHECK: Error[E3033] at {{.*}}comptime_unknown_binding_hides_outer_constant.vx:[[@LINE+2]]:7: this `comptime` block cannot be evaluated: its value cannot be worked out
+    return comptime {
+      i
+    };
+  }
+  return i;
+}
+
+fn match_arm(o : Option<i32>) -> i32 {
+  let n = 5;
+  match o {
+    Option<i32>::Some(n) => {
+      // CHECK: Error[E3033] at {{.*}}comptime_unknown_binding_hides_outer_constant.vx:[[@LINE+2]]:9: this `comptime` block cannot be evaluated: its value cannot be worked out
+      return comptime {
+        n
+      };
+    }
+    Option<i32>::None => {
+      return n;
+    }
+  }
+}
+
+fn mutable_variable_set_from_parameter(v : i32) -> i32 {
+  let n = 5;
+  if v > 0 {
+    let mut n = 10;
+    n = v;
+    // CHECK: Error[E3033] at {{.*}}comptime_unknown_binding_hides_outer_constant.vx:[[@LINE+2]]:7: this `comptime` block cannot be evaluated: its value cannot be worked out
+    return comptime {
+      n
+    };
+  }
+  return n;
+}
+
+fn main() -> i32 {
+  let a = second_let(9);
+  let b = let_in_if_block(9);
+  let c = for_loop_variable();
+  let d = match_arm(Option<i32>::Some(9));
+  let e = mutable_variable_set_from_parameter(9);
+  return a + b + c + d + e;
+}
