@@ -1,6 +1,7 @@
 // `alloc` from `std::alloc` gives null for a size of -1, at any alignment. Above 16 bytes of
 // alignment, the size is rounded up to a multiple of the alignment for `aligned_alloc`. The
 // round-up must not wrap -1 to 0, because `aligned_alloc` can give a real block for 0 bytes.
+// Run it without -O: LLVM removes an allocation that only a null check uses.
 import core::ptr;
 import std::alloc;
 

@@ -252,7 +252,7 @@ LogicalResult adaptWasmSizes(ModuleOp module, SymbolTable &symbols,
                                           vxType, LLVM::Linkage::Internal);
   StringAttr wrapperName = symbols.insert(wrapper);
   if (failed(SymbolTable::replaceAllSymbolUses(fn, wrapperName, module)))
-    return fn.emitError("cannot adapt all uses of this C function to Wasm32");
+    return fn.emitError("cannot adapt all uses of this C function to wasm32");
   wrapper.setAlwaysInline(true);
   SmallVector<Type> params(vxType.getParams());
   for (Type &param : params)

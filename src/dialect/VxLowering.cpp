@@ -8308,7 +8308,7 @@ static void writeHostError(OpBuilder &b, Location loc, ModuleOp module,
                                         LLVM::Linkage::Internal);
   Type ptr = text.getType(), i32 = b.getI32Type(), i64 = b.getI64Type();
   // Use C's size directly when possible. The ABI pass adapts an existing
-  // declaration with Vx's 64-bit sizes on Wasm32.
+  // declaration with Vx's 64-bit sizes on wasm32.
   auto cType = LLVM::LLVMFunctionType::get(i32, {i32, ptr, i32});
   bool use32 = isWasm32Host(module) && canCallLibc(module, "write", cType);
   Type size = use32 ? i32 : i64;
@@ -16706,7 +16706,7 @@ struct CheckTensorAllocsPass
                                                     number(*factor.constant));
         }
       } else if (wasm32) {
-        // A wide multiply on Wasm would require compiler-rt's __multi3.
+        // A 128-bit multiply on wasm32 needs compiler-rt's __multi3, so divide.
         Value divisor = b.create<arith::MaxUIOp>(factor.runtime, number(1));
         check(product.runtime,
               b.create<arith::DivUIOp>(number(kMaxBytes), divisor));
@@ -16800,7 +16800,7 @@ struct CheckHeapAllocsPass
       "tensor allocation failed: out of memory";
 
   // finalize-memref-to-llvm computes byte sizes with a GEP from null. On
-  // Wasm32 that GEP wraps at 4 GiB before malloc sees the 64-bit Vx size.
+  // wasm32 that GEP wraps at 4 GiB before malloc sees the 64-bit Vx size.
   // Check the element count before lowering, using LLVM's actual padded
   // element size (including vector, struct and descriptor layout).
   static LogicalResult checkWasmSize(memref::AllocOp alloc,
@@ -16818,7 +16818,7 @@ struct CheckHeapAllocsPass
     llvm::TypeSize size = layout.getTypeAllocSize(lowered);
     if (size.isScalable())
       return alloc.emitOpError(
-          "cannot allocate scalable vector elements on Wasm32");
+          "cannot allocate scalable vector elements on wasm32");
     if (!size.getFixedValue())
       return success();
     // MLIR adds one element for non-scalars without explicit alignment.
@@ -16837,9 +16837,10 @@ struct CheckHeapAllocsPass
     for (Value dim : alloc.getDynamicSizes())
       dims.push_back(
           {std::nullopt, b.create<arith::IndexCastUIOp>(b.getI64Type(), dim)});
-    CheckTensorAllocsPass::checkProduct(
-        b, dims, limit, "tensor allocation exceeds the Wasm32 address space",
-        true);
+    CheckTensorAllocsPass::checkProduct(b, dims, limit,
+                                        "tensor allocation failed: the size is "
+                                        "more than 2^32 - 1 bytes on wasm32",
+                                        true);
     return success();
   }
 
@@ -16872,7 +16873,7 @@ struct CheckHeapAllocsPass
       auto attr = getOperation()->getAttrOfType<StringAttr>("llvm.data_layout");
       if (!attr) {
         getOperation().emitError(
-            "the Wasm32 allocation check requires the target's data layout");
+            "the wasm32 allocation check requires the target's data layout");
         return signalPassFailure();
       }
       llvm::DataLayout layout(attr.getValue());

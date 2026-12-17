@@ -6,25 +6,39 @@ module attributes {llvm.target_triple = "wasm32-unknown-unknown", llvm.data_layo
     // LLVM pads the three i32 lanes to a 16-byte stride and adds one stride for alignment.
     // CHECK: %[[V:.*]] = arith.constant 268435454 : i64
     // CHECK: %[[VFITS:.*]] = arith.cmpi ule, {{.*}}, %[[V]] : i64
-    // CHECK: cf.assert %[[VFITS]], "{{.*}}Wasm32{{.*}}"
+    // CHECK: cf.assert %[[VFITS]], "tensor allocation failed: the size is more than 2^32 - 1 bytes on wasm32"
     // CHECK: memref.alloc
     %vector = memref.alloc(%n) : memref<?xvector<3xi32>>
 
     // A descriptor uses two pointers and three indices, plus one descriptor for alignment.
     // CHECK: %[[D:.*]] = arith.constant 134217726 : i64
     // CHECK: %[[DFITS:.*]] = arith.cmpi ule, {{.*}}, %[[D]] : i64
-    // CHECK: cf.assert %[[DFITS]], "{{.*}}Wasm32{{.*}}"
+    // CHECK: cf.assert %[[DFITS]], "{{.*}}2^32 - 1 bytes on wasm32"
     // CHECK: memref.alloc
     %descriptor = memref.alloc(%n) : memref<?xmemref<?xi32>>
 
     // Reserve explicit alignment padding before 32-bit pointer math can wrap.
     // CHECK: %[[A:.*]] = arith.constant 4294967231 : i64
     // CHECK: %[[AFITS:.*]] = arith.cmpi ule, {{.*}}, %[[A]] : i64
-    // CHECK: cf.assert %[[AFITS]], "{{.*}}Wasm32{{.*}}"
+    // CHECK: cf.assert %[[AFITS]], "{{.*}}2^32 - 1 bytes on wasm32"
     // CHECK: memref.alloc
     %aligned = memref.alloc(%n) {alignment = 64 : i64} : memref<?xi8>
 
-    // CHECK-NOT: Wasm32
+    // Two run-time extents: a division checks that their product fits in 64 bits. A 128-bit
+    // multiply would need compiler-rt, which a plain wasm32 link does not have. Then the
+    // product of 4-byte elements must be at most (2^32 - 1) / 4.
+    // CHECK-NOT: arith.mului_extended
+    // CHECK: %[[Q:.*]] = arith.divui
+    // CHECK: %[[QFITS:.*]] = arith.cmpi ule, {{.*}}, %[[Q]] : i64
+    // CHECK: cf.assert %[[QFITS]], "{{.*}}2^32 - 1 bytes on wasm32"
+    // CHECK: %[[G:.*]] = arith.constant 1073741823 : i64
+    // CHECK: %[[GFITS:.*]] = arith.cmpi ule, {{.*}}, %[[G]] : i64
+    // CHECK: cf.assert %[[GFITS]], "{{.*}}2^32 - 1 bytes on wasm32"
+    // CHECK-NOT: arith.mului_extended
+    // CHECK: memref.alloc({{.*}}) : memref<?x?xi32>
+    %grid = memref.alloc(%n, %n) : memref<?x?xi32>
+
+    // CHECK-NOT: wasm32
     // CHECK: memref.alloc({{.*}}) : memref<?x0xi32>
     %empty = memref.alloc(%n) : memref<?x0xi32>
     return
