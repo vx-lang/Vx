@@ -2514,6 +2514,11 @@ impl<'a> TypeChecker<'a> {
                 loop {
                     match place {
                         Expr::Dereference(d) => return self.ref_provenance_of(&d.expr),
+                        Expr::MemberAccess(m)
+                            if Self::is_ref_type(&self.check_expr_type_probe(&m.base)) =>
+                        {
+                            return self.ref_provenance_of(&m.base);
+                        }
                         Expr::MemberAccess(m) => place = &m.base,
                         Expr::IndexAccess(i) => place = &i.base,
                         _ => break,
