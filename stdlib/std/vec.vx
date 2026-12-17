@@ -299,6 +299,7 @@ Vec<T> {
 
   /// How many elements the buffer has room for before it has to grow.
   pub fn capacity(self : &Vec<T>) -> i32
+  ensures return == self.capacity
   ensures !frees(self)
   {
     return self.capacity;

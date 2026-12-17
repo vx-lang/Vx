@@ -38,7 +38,7 @@ ensures return >= 0i32 {
 
 fn _len_at_most_capacity(v : &Vec<i64>) -> i32
 ensures return == 1i32 {
-  if v.len <= v.capacity {
+  if v.len() <= v.capacity() {
     return 1i32;
   }
   return 0i32;
