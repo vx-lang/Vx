@@ -532,6 +532,24 @@ impl<'a> TypeChecker<'a> {
             })
     }
 
+    /// What a call's result can keep of argument `slot`, combining its return summary with its
+    /// `!keeps` bits. An argument that the summary omits can still reach the result when the
+    /// call stores it into another argument that it returns.
+    pub(crate) fn call_arg_flow(
+        summary: crate::hir::provenance::ReturnProvenance,
+        not_kept: u32,
+        slot: usize,
+    ) -> crate::hir::provenance::ArgFlow {
+        use crate::hir::provenance::ArgFlow;
+        match summary.flow_of(slot) {
+            ArgFlow::NotInResult if slot < 32 && (not_kept & (1u32 << slot)) != 0 => {
+                ArgFlow::NotInResult
+            }
+            ArgFlow::NotInResult => ArgFlow::Into,
+            other => other,
+        }
+    }
+
     /// Compute, *before* the argument loop, everything the post-call reborrow revert needs (#243):
     /// the callee signature, whether it returns a (mutable) reference, the parameter slots the
     /// return derives from (in-compilation summary + imported inline code), and — per reference

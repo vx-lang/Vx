@@ -26,6 +26,17 @@ use crate::hir::borrow_cx::StoreHolder;
 use crate::hir::env::RefProvenance;
 use crate::hir::provenance::{ArgFlow, ReturnProvenance};
 
+/// How an outer value keeps a part visited by [`TypeChecker::visit_value_parts`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ValuePart {
+    /// The outer value may point where this part points.
+    Into,
+    /// The outer value may point only where a reference held by this part points.
+    HeldOnly,
+    /// A call may store this part inside another value that it returns.
+    Stored,
+}
+
 impl<'a> TypeChecker<'a> {
     /// Run after a statement has been checked, when its values have types and its closure
     /// literals have become their structs. `return` is handled in `check_return_stmt`.
@@ -1002,8 +1013,9 @@ impl<'a> TypeChecker<'a> {
             }
             Expr::FunctionCall(c) => {
                 let summary = self.call_summary(c);
+                let not_kept = self.not_kept_by(c.name.as_ref());
                 for (i, a) in c.args.iter().enumerate() {
-                    if summary.flow_of(i) != ArgFlow::NotInResult
+                    if Self::call_arg_flow(summary, not_kept, i) != ArgFlow::NotInResult
                         && self.type_can_hold_reference(&self.check_expr_type_probe(a))
                     {
                         self.collect_passed_on_vars(a, out);
@@ -1091,23 +1103,23 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// Walks the parts of `expr` whose references its value can hold, and calls `visit` on each
-    /// with what the value keeps of that part. `visit` returns false to skip the inside of a
-    /// part. `skipped` gets each part that the value cannot hold: a value with no reference,
-    /// the condition of an `if`, and an argument that the result of its call does not keep.
+    /// with how the value keeps that part. `visit` returns false to skip the inside of a part.
+    /// `skipped` gets each part that the value cannot hold: a value with no reference, the
+    /// condition of an `if`, and an argument that the call neither returns nor stores.
     pub(crate) fn visit_value_parts<'e>(
         &self,
         expr: &'e Expr,
-        visit: &mut dyn FnMut(&'e Expr, ArgFlow) -> bool,
+        visit: &mut dyn FnMut(&'e Expr, ValuePart) -> bool,
         skipped: &mut dyn FnMut(&'e Expr),
     ) {
-        self.visit_value_parts_with(expr, ArgFlow::Into, visit, skipped);
+        self.visit_value_parts_with(expr, ValuePart::Into, visit, skipped);
     }
 
     fn visit_value_parts_with<'e>(
         &self,
         expr: &'e Expr,
-        flow: ArgFlow,
-        visit: &mut dyn FnMut(&'e Expr, ArgFlow) -> bool,
+        flow: ValuePart,
+        visit: &mut dyn FnMut(&'e Expr, ValuePart) -> bool,
         skipped: &mut dyn FnMut(&'e Expr),
     ) {
         crate::syntax::visit_expr_pruned(expr, &mut |e| {
@@ -1116,8 +1128,8 @@ impl<'a> TypeChecker<'a> {
                 return false;
             }
             // The references that `&place` holds are the value of `place`.
-            if let (Expr::Borrow(b), ArgFlow::HeldOnly) = (e, flow) {
-                self.visit_value_parts_with(&b.expr, ArgFlow::Into, visit, skipped);
+            if let (Expr::Borrow(b), ValuePart::HeldOnly) = (e, flow) {
+                self.visit_value_parts_with(&b.expr, ValuePart::Into, visit, skipped);
                 return false;
             }
             if !visit(e, flow) {
@@ -1139,13 +1151,24 @@ impl<'a> TypeChecker<'a> {
                     if !matches!(summary, ReturnProvenance::FromParams { .. }) {
                         return true;
                     }
+                    let not_kept = self.not_kept_by(fc.name.as_ref());
                     for (i, arg) in fc.args.iter().enumerate() {
                         match summary.flow_of(i) {
                             ArgFlow::Into => self.visit_value_parts_with(arg, flow, visit, skipped),
-                            ArgFlow::HeldOnly => {
-                                self.visit_value_parts_with(arg, ArgFlow::HeldOnly, visit, skipped)
+                            ArgFlow::HeldOnly => self.visit_value_parts_with(
+                                arg,
+                                ValuePart::HeldOnly,
+                                visit,
+                                skipped,
+                            ),
+                            ArgFlow::NotInResult if i < 32 && (not_kept & (1u32 << i)) != 0 => {
+                                skipped(arg);
                             }
-                            ArgFlow::NotInResult => skipped(arg),
+                            // The call may store this argument into another argument that it
+                            // returns, so the returned value holds the argument directly.
+                            ArgFlow::NotInResult => {
+                                self.visit_value_parts_with(arg, ValuePart::Stored, visit, skipped)
+                            }
                         }
                     }
                     false

@@ -2619,8 +2619,9 @@ impl<'a> TypeChecker<'a> {
                     return self.join_arg_provenance(&fc.args);
                 }
                 let mut joined = RefProvenance::External;
+                let not_kept = self.not_kept_by(fc.name.as_ref());
                 for (i, arg) in fc.args.iter().enumerate() {
-                    let part = match summary.flow_of(i) {
+                    let part = match Self::call_arg_flow(summary, not_kept, i) {
                         ArgFlow::Into => self.ref_provenance_of(arg),
                         ArgFlow::HeldOnly => self.held_provenance_of(arg),
                         ArgFlow::NotInResult => None,
@@ -3481,6 +3482,7 @@ impl<'a> TypeChecker<'a> {
         value: &Expr,
         before: &HashMap<crate::symbol::Symbol, Vec<crate::hir::env::BorrowRecord>>,
     ) {
+        use crate::hir::check::escape::ValuePart;
         use crate::hir::provenance::ReturnProvenance;
         let Some(holder) = self.current_assignment_target.borrower() else {
             return;
@@ -3488,15 +3490,18 @@ impl<'a> TypeChecker<'a> {
         let mut places = Vec::new();
         self.visit_value_parts(
             value,
-            &mut |e, _| match e {
+            &mut |e, part| match e {
                 Expr::FunctionCall(fc) => {
                     matches!(self.call_summary(fc), ReturnProvenance::FromParams { .. })
                 }
                 Expr::MethodCall(_) => false,
                 Expr::Borrow(b) => {
-                    if let Some((root, path)) = Self::extract_base_and_path(&b.expr) {
-                        if path.is_empty() || !self.is_reference_variable(&root.as_str().into()) {
-                            places.push((root, path));
+                    if part == ValuePart::Into {
+                        if let Some((root, path)) = Self::extract_base_and_path(&b.expr) {
+                            if path.is_empty() || !self.is_reference_variable(&root.as_str().into())
+                            {
+                                places.push((root, path));
+                            }
                         }
                     }
                     false

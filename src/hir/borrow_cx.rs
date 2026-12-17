@@ -419,8 +419,15 @@ impl BorrowCx {
             let end = block.reads.len();
             match block.next_use(name, (current_idx + 1).min(end)..end) {
                 NextUse::Read => return true,
-                // The old value is dead, unless a `break` or a `continue` can skip the new one.
-                NextUse::NewValue(j) => return !declares && block.jumps_in(current_idx..=j),
+                // The old value is dead, unless this statement still reads it or a `break` or a
+                // `continue` can skip the new one.
+                NextUse::NewValue(j) => {
+                    return block
+                        .reads
+                        .get(current_idx)
+                        .is_some_and(|r| r.contains(name))
+                        || (!declares && block.jumps_in(current_idx..=j));
+                }
                 NextUse::Neither => {}
             }
             if declares {
