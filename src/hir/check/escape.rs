@@ -24,6 +24,7 @@
 use super::super::*;
 use crate::hir::borrow_cx::StoreHolder;
 use crate::hir::env::RefProvenance;
+use crate::hir::provenance::{ArgFlow, ReturnProvenance};
 
 impl<'a> TypeChecker<'a> {
     /// Run after a statement has been checked, when its values have types and its closure
@@ -884,26 +885,27 @@ impl<'a> TypeChecker<'a> {
                 // A `&mut` variable that the argument reads, as in `v.get_ref(0)`: the call can
                 // store a reference to what `v` points at.
                 let mut read: Vec<String> = Vec::new();
-                crate::syntax::visit_expr_pruned(other, &mut |e| {
-                    if self.gives_a_value_with_no_reference(e) {
-                        return false;
-                    }
-                    match e {
-                        Expr::Borrow(b) => made.push(((*b.expr).clone(), b.is_mut)),
-                        Expr::Identifier(id) => {
-                            let is_mut_ref = matches!(
-                                self.lookup(id.name.as_ref()).map(|(t, _)| t),
-                                Some(Type::Borrow { is_mut: true, .. })
-                            );
-                            let name = id.name.to_string();
-                            if is_mut_ref && name != holder.as_ref() && !read.contains(&name) {
-                                read.push(name);
+                self.visit_value_parts(
+                    other,
+                    &mut |e, _| {
+                        match e {
+                            Expr::Borrow(b) => made.push(((*b.expr).clone(), b.is_mut)),
+                            Expr::Identifier(id) => {
+                                let is_mut_ref = matches!(
+                                    self.lookup(id.name.as_ref()).map(|(t, _)| t),
+                                    Some(Type::Borrow { is_mut: true, .. })
+                                );
+                                let name = id.name.to_string();
+                                if is_mut_ref && name != holder.as_ref() && !read.contains(&name) {
+                                    read.push(name);
+                                }
                             }
+                            _ => {}
                         }
-                        _ => {}
-                    }
-                    true
-                });
+                        true
+                    },
+                    &mut |_| {},
+                );
                 let mut passed_on: Vec<String> = Vec::new();
                 self.collect_passed_on_vars(other, &mut passed_on);
                 let read_is_mut = matches!(other_ty, Type::Borrow { is_mut: true, .. })
@@ -999,8 +1001,11 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             Expr::FunctionCall(c) => {
-                for a in &c.args {
-                    if self.type_can_hold_reference(&self.check_expr_type_probe(a)) {
+                let summary = self.call_summary(c);
+                for (i, a) in c.args.iter().enumerate() {
+                    if summary.flow_of(i) != ArgFlow::NotInResult
+                        && self.type_can_hold_reference(&self.check_expr_type_probe(a))
+                    {
                         self.collect_passed_on_vars(a, out);
                     }
                 }
@@ -1083,6 +1088,71 @@ impl<'a> TypeChecker<'a> {
             Expr::BinaryOp(_) | Expr::UnaryOp(_) | Expr::RelationalOp(_) | Expr::LogicalOp(_)
         ) || (matches!(e, Expr::FunctionCall(_) | Expr::MethodCall(_))
             && !self.type_can_hold_reference(&self.check_expr_type_probe(e)))
+    }
+
+    /// Walks the parts of `expr` whose references its value can hold, and calls `visit` on each
+    /// with what the value keeps of that part. `visit` returns false to skip the inside of a
+    /// part. `skipped` gets each part that the value cannot hold: a value with no reference,
+    /// the condition of an `if`, and an argument that the result of its call does not keep.
+    pub(crate) fn visit_value_parts<'e>(
+        &self,
+        expr: &'e Expr,
+        visit: &mut dyn FnMut(&'e Expr, ArgFlow) -> bool,
+        skipped: &mut dyn FnMut(&'e Expr),
+    ) {
+        self.visit_value_parts_with(expr, ArgFlow::Into, visit, skipped);
+    }
+
+    fn visit_value_parts_with<'e>(
+        &self,
+        expr: &'e Expr,
+        flow: ArgFlow,
+        visit: &mut dyn FnMut(&'e Expr, ArgFlow) -> bool,
+        skipped: &mut dyn FnMut(&'e Expr),
+    ) {
+        crate::syntax::visit_expr_pruned(expr, &mut |e| {
+            if self.gives_a_value_with_no_reference(e) {
+                skipped(e);
+                return false;
+            }
+            // The references that `&place` holds are the value of `place`.
+            if let (Expr::Borrow(b), ArgFlow::HeldOnly) = (e, flow) {
+                self.visit_value_parts_with(&b.expr, ArgFlow::Into, visit, skipped);
+                return false;
+            }
+            if !visit(e, flow) {
+                return false;
+            }
+            match e {
+                Expr::If(i) => {
+                    skipped(&i.cond);
+                    for block in std::iter::once(&i.then_block).chain(&i.else_block) {
+                        crate::syntax::visit_exprs_pruned(block, &mut |part| {
+                            self.visit_value_parts_with(part, flow, visit, skipped);
+                            false
+                        });
+                    }
+                    false
+                }
+                Expr::FunctionCall(fc) => {
+                    let summary = self.call_summary(fc);
+                    if !matches!(summary, ReturnProvenance::FromParams { .. }) {
+                        return true;
+                    }
+                    for (i, arg) in fc.args.iter().enumerate() {
+                        match summary.flow_of(i) {
+                            ArgFlow::Into => self.visit_value_parts_with(arg, flow, visit, skipped),
+                            ArgFlow::HeldOnly => {
+                                self.visit_value_parts_with(arg, ArgFlow::HeldOnly, visit, skipped)
+                            }
+                            ArgFlow::NotInResult => skipped(arg),
+                        }
+                    }
+                    false
+                }
+                _ => true,
+            }
+        });
     }
 
     pub(crate) fn wrapped_mutable_references<'e>(
