@@ -131,8 +131,8 @@ vx-api diff old/lib.vxlib new/lib.vxlib
 ```
 
 Only the `pub` functions, methods, structs and enums count, because a program cannot call or name
-the others. So a change to a private function or struct is a patch, and an item that loses `pub`
-needs a major release. The tool cannot see traits, data-carrying enums, constants or the bounds of
+the others. A method of a trait impl counts only when its trait is `pub`. So a change to a private
+function or struct is a patch, and an item that loses `pub` needs a major release. The tool cannot see traits, data-carrying enums, constants or the bounds of
 generic parameters, because a `.vxlib` does not hold them.
 
 ## The other tools

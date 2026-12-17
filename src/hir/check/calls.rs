@@ -2007,6 +2007,58 @@ impl<'a> TypeChecker<'a> {
         );
     }
 
+    /// E5005 when the current function calls `shown`, a method of an impl of the trait
+    /// `trait_name`, and the level of the trait does not reach it. The method has that level.
+    pub(crate) fn refuse_a_private_trait_method(
+        &mut self,
+        shown: &str,
+        trait_name: &str,
+        at: &crate::syntax::Span,
+    ) {
+        let Some(t) = self.env.traits.get(trait_name) else {
+            return;
+        };
+        let file = t.place.file.clone();
+        let place = FunctionPlace {
+            package: file
+                .as_ref()
+                .and_then(|f| self.env.file_packages.get(f))
+                .cloned(),
+            file,
+            visibility: t.visibility,
+        };
+        if self.speculating || self.may_call(&place, at) {
+            return;
+        }
+        let Some(theirs) = &place.file else {
+            return;
+        };
+        let file = std::path::Path::new(theirs.as_ref())
+            .file_name()
+            .map_or_else(|| theirs.to_string(), |n| n.to_string_lossy().to_string());
+        let message = match (place.visibility, &place.package) {
+            (Visibility::Package, Some(package)) => format!(
+                "`{shown}` is a method of the trait `{trait_name}`, which is `pkg` in `{file}`. So \
+                 only the package `{}` can call it. Write `pub trait {trait_name}` there, so that \
+                 other packages can call its methods",
+                if package.is_empty() {
+                    "of the program"
+                } else {
+                    package.as_ref()
+                }
+            ),
+            _ => format!(
+                "`{shown}` is a method of the trait `{trait_name}`, which is private to `{file}`. \
+                 Write `pub trait {trait_name}` there, so that other files can call its methods"
+            ),
+        };
+        self.errors.error_with_code(
+            crate::diagnostic::DiagnosticCode::E5005,
+            message,
+            Some(crate::diagnostic::SourceSpan::from_ast_span(at)),
+        );
+    }
+
     /// E5005 for a call of `name`, a function of a library that this program links through its
     /// `.vxlib` interface. The library is another compile, with its own files and package, so the
     /// program can call only its `pub` functions.
@@ -2041,7 +2093,8 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// E5005 for a call of `name`, a function or `Type::method`, that the current function may
-    /// not call. A method of a trait impl is public, because the trait is.
+    /// not call. A method of a trait impl has the level of its trait, which
+    /// `check_static_method_call` checks when it finds the impl.
     pub(crate) fn refuse_a_call_of_a_private_function(
         &mut self,
         name: &str,
@@ -2929,6 +2982,12 @@ impl<'a> TypeChecker<'a> {
         } else {
             from_traits.first().map(|(_, ib)| *ib)
         };
+        // `Trait::method(&x)` names the trait, and the name has its own check.
+        let from_a_trait = from_traits.first().filter(|_| inherent.is_empty());
+        if let (Some((t, _)), None) = (from_a_trait, &only_trait) {
+            let shown = format!("{struct_name}::{method_name}");
+            self.refuse_a_private_trait_method(&shown, t, span);
+        }
         // Computed here, while both lists are still in scope: an inherent impl cannot collide, so
         // it keeps the bare `Type::method` spelling it has always had.
         let chosen_seg = if inherent.is_empty() {
@@ -4858,14 +4917,15 @@ impl<'a> TypeChecker<'a> {
                 let mut mapping = HashMap::new();
                 let found_method = self.resolve_method_in_impls(&base_ty, _method, &mut mapping);
                 if let Some((generic_method, ib)) = found_method {
-                    if ib.trait_name.is_none() {
-                        let shown = format!("{}::{}", impl_type_name(&ib.target_type), _method);
-                        self.refuse_a_private_function(
+                    let shown = format!("{}::{}", impl_type_name(&ib.target_type), _method);
+                    match &ib.trait_name {
+                        None => self.refuse_a_private_function(
                             &shown,
                             _method.as_ref(),
                             &FunctionPlace::of(&generic_method),
                             &method_span,
-                        );
+                        ),
+                        Some(t) => self.refuse_a_private_trait_method(&shown, t, &method_span),
                     }
                     let after_self: Vec<Type> = generic_method
                         .params
