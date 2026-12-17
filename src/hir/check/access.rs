@@ -3473,10 +3473,73 @@ impl<'a> TypeChecker<'a> {
         );
     }
 
+    /// `*value` copies a reference out of each place that `value` borrows, as `*v.get_ref(0)`
+    /// copies an element of `v`. The holder of the copy then holds what the place holds, and
+    /// not the place. Ends the borrow of each such place that `value` made since `before`.
+    fn read_out_of_borrowed_places(
+        &mut self,
+        value: &Expr,
+        before: &HashMap<crate::symbol::Symbol, Vec<crate::hir::env::BorrowRecord>>,
+    ) {
+        use crate::hir::provenance::ReturnProvenance;
+        let Some(holder) = self.current_assignment_target.borrower() else {
+            return;
+        };
+        let mut places = Vec::new();
+        self.visit_value_parts(
+            value,
+            &mut |e, _| match e {
+                Expr::FunctionCall(fc) => {
+                    matches!(self.call_summary(fc), ReturnProvenance::FromParams { .. })
+                }
+                Expr::MethodCall(_) => false,
+                Expr::Borrow(b) => {
+                    if let Some((root, path)) = Self::extract_base_and_path(&b.expr) {
+                        if path.is_empty() || !self.is_reference_variable(&root.as_str().into()) {
+                            places.push((root, path));
+                        }
+                    }
+                    false
+                }
+                _ => true,
+            },
+            &mut |_| {},
+        );
+        let mut added = self.borrow.added_copies_since(before);
+        let mut ended = Vec::new();
+        for (root, path) in places {
+            let Some(at) = added.iter().position(|(base, r)| {
+                base.as_ref() == root
+                    && r.borrower_name.as_deref() == Some(holder.as_ref())
+                    && r.path == path
+                    && r.carried_from.is_none()
+                    && !r.through_reference
+            }) else {
+                continue;
+            };
+            ended.push(added.swap_remove(at));
+            let depth = self.target_borrow_depth(Some(holder.as_ref()));
+            self.copy_borrows_through_to_tracked(&root, Some(holder.as_ref()), depth);
+        }
+        self.borrow.forget_one_copy_each(ended);
+    }
+
     pub(crate) fn check_dereference_expr(&mut self, expr: &mut Expr, consume: bool) -> Type {
         match expr {
             Expr::Dereference(e) => {
+                // `*f(&x)` copies the value out, so the borrows that `f(&x)` made for the
+                // value end here, unless the copy holds them.
+                let value_read = consume
+                    && !self.checking_assign_lhs
+                    && !self.speculating
+                    && !matches!(
+                        self.current_assignment_target,
+                        AssignmentTarget::Scrutinee(_)
+                    )
+                    && Self::extract_base_and_path(&e.expr).is_none();
+                let before = value_read.then(|| (self.borrow.snapshot(), self.loop_log_mark()));
                 let inner_ty = self.check_expr_type_flag(&mut e.expr, false);
+                let before = before.filter(|_| matches!(inner_ty, Type::Borrow { .. }));
                 if matches!(*e.expr, Expr::Borrow(_)) && !self.speculating {
                     self.errors.warn(
                         crate::diagnostic::DiagnosticCode::W1020,
@@ -3525,6 +3588,18 @@ impl<'a> TypeChecker<'a> {
                         inner_ty
                     }
                 };
+                if let Some((before, mark)) = &before {
+                    if !self.type_can_hold_reference(&resolved_ty)
+                        && !matches!(resolved_ty, Type::Pointer(..))
+                    {
+                        if let Some(target) = self.current_assignment_target.borrower() {
+                            self.forget_new_borrows_of_tracked(&target, before, mark);
+                        }
+                        self.end_unheld_borrows_since(before);
+                    } else if self.is_copy(&resolved_ty) {
+                        self.read_out_of_borrowed_places(&e.expr, before);
+                    }
+                }
                 e.ty = Some(resolved_ty.clone());
                 resolved_ty
             }
