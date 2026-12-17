@@ -1358,13 +1358,22 @@ impl<'a> TypeChecker<'a> {
     /// Overwrite each prover fact that names `name`, as `neutralize_facts_mentioning` does, but
     /// keep the pointer facts.
     pub(crate) fn forget_value_facts_about(&mut self, name: &str) {
+        // In `0 <= n && n <= v.len()`, a change of `v` leaves `0 <= n` true.
+        self.end_the_parts_of_facts_about(name, &|part| !expr_mentions(part, name));
+    }
+
+    /// Ends each part of an `&&` of a fact about `name` for which `stays` is false.
+    pub(crate) fn end_the_parts_of_facts_about(
+        &mut self,
+        name: &str,
+        stays: &dyn Fn(&Expr) -> bool,
+    ) {
         let mut ended = None;
         self.consteval.constraints.rewrite_naming(name, |fact| {
             if !fact.mentions(name) {
                 return None;
             }
-            // In `0 <= n && n <= v.len()`, a change of `v` leaves `0 <= n` true.
-            Some(match parts_without(fact, name) {
+            Some(match parts_that_stay(fact, stays) {
                 Some(kept) => Fact::new(kept),
                 None => ended.get_or_insert_with(|| Fact::new(no_fact())).clone(),
             })
@@ -1560,14 +1569,19 @@ impl<'a> TypeChecker<'a> {
     /// makes one pass over the body, so a fact may stay only when it holds at the start of each
     /// pass.
     /// A write through a raw pointer, as in `p[i] = x`, changes the memory behind `p`, and `p`
-    /// keeps its value, as at a write outside a loop.
+    /// keeps its value, as at a write outside a loop. A loop that changes a `Vec` only by writes
+    /// `v[i] = x` keeps the facts about `v.len`.
     pub(crate) fn neutralize_facts_a_loop_writes(&mut self, body: &[Statement]) {
         let is_pointer =
             |this: &Self, name: &str| matches!(this.lookup(name), Some((Type::Pointer(..), _)));
         let mut changed = std::collections::HashSet::new();
         let mut behind = std::collections::HashSet::new();
         let mut direct = std::collections::HashSet::new();
-        for (name, through) in writes_in_a_body(body) {
+        let mut not_only_elements = std::collections::HashSet::new();
+        for (name, through, place) in writes_in_a_body(body) {
+            if !place.is_some_and(|p| self.is_an_element_of_a_vec(p)) {
+                not_only_elements.insert(name.clone());
+            }
             direct.insert(name.clone());
             if through && is_pointer(self, &name) {
                 behind.insert(name);
@@ -1575,7 +1589,10 @@ impl<'a> TypeChecker<'a> {
                 changed.insert(name);
             }
         }
-        let (calls_change, calls_write_behind) = self.names_calls_in_a_body_can_change(body);
+        let (calls_change, calls_write_behind, calls_change_otherwise) =
+            self.names_calls_in_a_body_can_change(body);
+        not_only_elements.extend(calls_change_otherwise);
+        not_only_elements.extend(calls_write_behind.iter().cloned());
         // A variable that only calls change keeps its invariant at each pass, when the invariant
         // holds where the loop starts: each call gives it back.
         let only_calls: std::collections::BTreeSet<String> = calls_change
@@ -1596,7 +1613,11 @@ impl<'a> TypeChecker<'a> {
             self.neutralize_facts_behind(name);
         }
         for name in changed {
-            self.neutralize_facts_mentioning(&name);
+            if not_only_elements.contains(&name) {
+                self.neutralize_facts_mentioning(&name);
+            } else {
+                self.end_the_element_facts_of(&name);
+            }
         }
         for name in &keep {
             self.assume_invariants_of(name);
@@ -1608,11 +1629,13 @@ impl<'a> TypeChecker<'a> {
     /// The variables that a call in `body` can change, among those that a fact names: the root
     /// of a receiver whose method takes `&mut self`. A method that the checker cannot find counts
     /// as one that takes `&mut self`. Then the root of each argument that the callee can write
-    /// through, which keeps its value.
+    /// through, which keeps its value. Then the receivers of a call other than `v.set(i, x)` on a
+    /// `Vec`, which writes only an element.
     fn names_calls_in_a_body_can_change(
         &mut self,
         body: &[Statement],
     ) -> (
+        std::collections::HashSet<String>,
         std::collections::HashSet<String>,
         std::collections::HashSet<String>,
     ) {
@@ -1645,13 +1668,15 @@ impl<'a> TypeChecker<'a> {
                 if let Some((root, _)) = Self::arg_reborrow_base(&m.base) {
                     if in_facts.contains(&root) {
                         let ty = self.check_expr_type_probe(&m.base);
-                        receivers.push((ty, m.method_name.clone(), root));
+                        let sets_an_element = self.vec_element_write(e).is_some();
+                        receivers.push((ty, m.method_name.clone(), root, sets_an_element));
                     }
                 }
             }
         });
+        let mut otherwise = std::collections::HashSet::new();
         let speculating = std::mem::replace(&mut self.speculating, true);
-        for (ty, method, root) in receivers {
+        for (ty, method, root, sets_an_element) in receivers {
             let mut mapping = std::collections::HashMap::new();
             let takes_mut_self = match self.resolve_method_in_impls(&ty, &method, &mut mapping) {
                 Some((f, _)) => matches!(
@@ -1664,11 +1689,14 @@ impl<'a> TypeChecker<'a> {
                 None => true,
             };
             if takes_mut_self {
+                if !sets_an_element {
+                    otherwise.insert(root.clone());
+                }
                 changed.insert(root);
             }
         }
         self.speculating = speculating;
-        (changed, behind)
+        (changed, behind, otherwise)
     }
 
     /// Code can change `place`, so the facts about its variable end. Inside a call they end after
@@ -1823,6 +1851,10 @@ impl<'a> TypeChecker<'a> {
         let ty = match arg {
             Expr::Borrow(_) => return false,
             Expr::AsCast(cast) => cast.target_ty.clone(),
+            // A loop reads its body before the checker turns `v[i]` on a `Vec` into a call of `get`.
+            Expr::IndexAccess(i) => self
+                .vec_element_type(&i.base)
+                .unwrap_or_else(|| self.check_expr_type_probe(arg)),
             _ => self.check_expr_type_probe(arg),
         };
         match ty {
@@ -1833,10 +1865,9 @@ impl<'a> TypeChecker<'a> {
     }
 }
 
-/// `0 == 0`, which takes the place of a fact that ends, so the index of each later fact stays.
-/// The parts of the `&&` of `fact` that do not name `name`, or `None` when each part names it.
-fn parts_without(fact: &Expr, name: &str) -> Option<Expr> {
-    if !expr_mentions(fact, name) {
+/// The parts of the `&&` of `fact` for which `stays` is true, or `None` when no part stays.
+fn parts_that_stay(fact: &Expr, stays: &dyn Fn(&Expr) -> bool) -> Option<Expr> {
+    if stays(fact) {
         return Some(fact.clone());
     }
     let Expr::LogicalOp(l) = fact else {
@@ -1845,7 +1876,10 @@ fn parts_without(fact: &Expr, name: &str) -> Option<Expr> {
     if l.op != LogicalOp::And {
         return None;
     }
-    match (parts_without(&l.lhs, name), parts_without(&l.rhs, name)) {
+    match (
+        parts_that_stay(&l.lhs, stays),
+        parts_that_stay(&l.rhs, stays),
+    ) {
         (Some(lhs), Some(rhs)) => Some(Expr::LogicalOp(LogicalOpExpr {
             lhs: Box::new(lhs),
             op: LogicalOp::And,
@@ -1857,6 +1891,7 @@ fn parts_without(fact: &Expr, name: &str) -> Option<Expr> {
     }
 }
 
+/// `0 == 0`, which takes the place of a fact that ends, so the index of each later fact stays.
 pub(crate) fn no_fact() -> Expr {
     let zero = || {
         Box::new(Expr::Number(NumberExpr {
@@ -2232,13 +2267,13 @@ pub(crate) fn body_reassigns(body: &[Statement], name: &str) -> bool {
 pub(crate) fn names_a_body_writes(body: &[Statement]) -> std::collections::HashSet<String> {
     writes_in_a_body(body)
         .into_iter()
-        .map(|(name, _)| name)
+        .map(|(name, ..)| name)
         .collect()
 }
 
 /// The roots of `names_a_body_writes`, each with whether the write goes through its root first
-/// with an index or a `*`, as in `p[i] = ..` and `(*p).f = ..`.
-fn writes_in_a_body(body: &[Statement]) -> Vec<(String, bool)> {
+/// with an index or a `*`, as in `p[i] = ..` and `(*p).f = ..`, and the place of an assignment.
+fn writes_in_a_body(body: &[Statement]) -> Vec<(String, bool, Option<&Expr>)> {
     fn root(e: &Expr) -> Option<(String, bool)> {
         let through = |base: &Expr| matches!(base, Expr::Identifier(_));
         match e {
@@ -2251,11 +2286,12 @@ fn writes_in_a_body(body: &[Statement]) -> Vec<(String, bool)> {
     }
     // The statements of one block and of the loops in it. `visit_exprs` finds the blocks that
     // are inside expressions.
-    fn own(stmts: &[Statement], out: &mut Vec<(String, bool)>) {
+    fn own<'a>(stmts: &'a [Statement], out: &mut Vec<(String, bool, Option<&'a Expr>)>) {
+        let assigned = |lhs: &'a Expr| root(lhs).map(|(name, through)| (name, through, Some(lhs)));
         for s in stmts {
             match s {
-                Statement::Assign(a) => out.extend(root(&a.lhs)),
-                Statement::CompoundAssign(c) => out.extend(root(&c.lhs)),
+                Statement::Assign(a) => out.extend(assigned(&a.lhs)),
+                Statement::CompoundAssign(c) => out.extend(assigned(&c.lhs)),
                 Statement::ForLoop(l) => own(&l.body, out),
                 Statement::Loop(l) => own(&l.body, out),
                 _ => {}
@@ -2280,9 +2316,11 @@ fn writes_in_a_body(body: &[Statement]) -> Vec<(String, bool)> {
             m.clobbers
                 .iter()
                 .filter_map(root)
-                .map(|(name, _)| (name, false)),
+                .map(|(name, _)| (name, false, None)),
         ),
-        Expr::Borrow(b) if b.is_mut => out.extend(root(&b.expr).map(|(name, _)| (name, false))),
+        Expr::Borrow(b) if b.is_mut => {
+            out.extend(root(&b.expr).map(|(name, _)| (name, false, None)))
+        }
         _ => {}
     });
     out

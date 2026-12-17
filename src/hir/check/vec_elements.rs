@@ -12,6 +12,7 @@
 //! and about `v.len`, as for a write of an element of a tensor.
 
 use super::super::*;
+use super::element_writes::reads_only_the_fields_of;
 use crate::syntax::MemberAccessExpr;
 
 impl TypeChecker<'_> {
@@ -178,11 +179,30 @@ impl TypeChecker<'_> {
         let ty = self.vec_element_type(&place)?;
         let index = self.vec_reads_as_elements(index);
         let value = self.vec_reads_as_elements(value);
+        self.facts_about_a_vec_as_elements(v.as_ref());
+        self.keep_facts_over_a_write_to(v, &index, &ty, &value, value_is_known, true)
+    }
+
+    /// At the start of a loop that changes the `Vec` `v` only by writes `v[i] = x`: each part of
+    /// a fact that reads an element of `v` ends, and the facts about `v.len` stay.
+    pub(crate) fn end_the_element_facts_of(&mut self, v: &str) {
+        self.facts_about_a_vec_as_elements(v);
+        self.end_the_parts_of_facts_about(v, &|part| reads_only_the_fields_of(part, v));
+    }
+
+    /// Whether `place`, the place of an assignment, is an element `v[i]` of a `Vec` of the
+    /// standard library.
+    pub(crate) fn is_an_element_of_a_vec(&self, place: &Expr) -> bool {
+        matches!(place, Expr::IndexAccess(i) if self.is_the_vec_of_std(&i.base))
+    }
+
+    /// Puts each fact about the `Vec` `v` in the form of reads of a tensor, `v[t]` and `v.len`.
+    fn facts_about_a_vec_as_elements(&mut self, v: &str) {
         for at in 0..self.consteval.constraints.len() {
             let Some(fact) = self.consteval.constraints.get(at).cloned() else {
                 continue;
             };
-            if !fact.mentions(v.as_ref()) {
+            if !fact.mentions(v) {
                 continue;
             }
             let elements = self.vec_reads_as_elements(&fact);
@@ -190,7 +210,6 @@ impl TypeChecker<'_> {
                 (self.consteval.constraints).set(at, crate::hir::check_state::Fact::new(elements));
             }
         }
-        self.keep_facts_over_a_write_to(v, &index, &ty, &value, value_is_known, true)
     }
 
     /// The field `v.len` for `v.len()` on a `Vec` of the standard library, as the `ensures` of

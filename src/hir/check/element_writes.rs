@@ -140,6 +140,12 @@ fn only_element_reads(e: &Expr, a: &str, indexes: &mut Vec<Expr>, fields_stay: b
     }
 }
 
+/// Whether `e` reads `a` only as the values of its fields, such as `a.len`.
+pub(crate) fn reads_only_the_fields_of(e: &Expr, a: &str) -> bool {
+    let mut indexes = Vec::new();
+    only_element_reads(e, a, &mut indexes, true) && indexes.is_empty()
+}
+
 /// Whether the index `e` of a write reads only variables, numbers and arithmetic, so that the
 /// facts can name it again after the write.
 fn is_a_plain_index(e: &Expr) -> bool {
