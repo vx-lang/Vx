@@ -2,6 +2,10 @@
 // `r.set_with(&mut x1, r.p)`, so `set_with` gets a `&mut` borrow of `x1` and a `&` borrow of `x1`
 // at the same time.
 //
+// `vxc` reports E4003 on `x1`, plus an extra E4003 on `r` and E4005 from #5434 (which also fire
+// for `r.set_with(&mut y, r.p)` with a separate `y`). The header matches because E4003 maps to
+// E0502. When #5434 is fixed, E4005 goes away and the expected Vx result becomes E4003.
+//
 // RUST: E0502
 // VX: E4003, E4005
 struct R {
