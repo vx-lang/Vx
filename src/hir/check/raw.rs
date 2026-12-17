@@ -1360,8 +1360,14 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn forget_value_facts_about(&mut self, name: &str) {
         let mut ended = None;
         self.consteval.constraints.rewrite_naming(name, |fact| {
-            let ended = ended.get_or_insert_with(|| Fact::new(no_fact()));
-            fact.mentions(name).then(|| ended.clone())
+            if !fact.mentions(name) {
+                return None;
+            }
+            // In `0 <= n && n <= v.len()`, a change of `v` leaves `0 <= n` true.
+            Some(match parts_without(fact, name) {
+                Some(kept) => Fact::new(kept),
+                None => ended.get_or_insert_with(|| Fact::new(no_fact())).clone(),
+            })
         });
     }
 
@@ -1756,7 +1762,28 @@ impl<'a> TypeChecker<'a> {
             let mut changes = this.fact_change_frames.pop().unwrap_or_default();
             changes.extend(written);
             let gives_back = !this.calls_a_function_without_invariant(expr);
+            // `v.set(i, x)` writes one element of a `Vec`, as `a[i] = x` writes one element of a
+            // tensor. The other facts about `v` stay. A call can note `v` more than once.
+            let mut element_write = this.vec_element_write(expr);
+            let mut written_element_of = None;
             for (name, behind) in changes {
+                if written_element_of.as_ref() == Some(&name) {
+                    continue;
+                }
+                if let Some((v, index, value)) =
+                    element_write.take_if(|(v, ..)| v.as_ref() == name.as_str())
+                {
+                    let known = !this.a_call_that_changes_an_argument(&value);
+                    let kept = this.keep_facts_over_a_vec_element_write(&v, &index, &value, known);
+                    if let Some(fact) = kept {
+                        this.consteval.add_facts(fact);
+                        if gives_back {
+                            this.assume_invariants_of(&name);
+                        }
+                        written_element_of = Some(name);
+                        continue;
+                    }
+                }
                 if behind {
                     this.neutralize_facts_behind(&name);
                 } else {
@@ -1802,6 +1829,29 @@ impl<'a> TypeChecker<'a> {
 }
 
 /// `0 == 0`, which takes the place of a fact that ends, so the index of each later fact stays.
+/// The parts of the `&&` of `fact` that do not name `name`, or `None` when each part names it.
+fn parts_without(fact: &Expr, name: &str) -> Option<Expr> {
+    if !expr_mentions(fact, name) {
+        return Some(fact.clone());
+    }
+    let Expr::LogicalOp(l) = fact else {
+        return None;
+    };
+    if l.op != LogicalOp::And {
+        return None;
+    }
+    match (parts_without(&l.lhs, name), parts_without(&l.rhs, name)) {
+        (Some(lhs), Some(rhs)) => Some(Expr::LogicalOp(LogicalOpExpr {
+            lhs: Box::new(lhs),
+            op: LogicalOp::And,
+            rhs: Box::new(rhs),
+            span: l.span,
+        })),
+        (Some(one), None) | (None, Some(one)) => Some(one),
+        (None, None) => None,
+    }
+}
+
 pub(crate) fn no_fact() -> Expr {
     let zero = || {
         Box::new(Expr::Number(NumberExpr {

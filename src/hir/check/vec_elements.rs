@@ -8,6 +8,8 @@
 //! The prover reasons about the elements of a `Vec` as it reasons about the elements of a
 //! tensor. The checker turns a read `v[i]` of a `Vec` into a call of `get`, so the prover takes
 //! the element `v[i]` back from that call. Two reads with equal indices then give equal values.
+//! A write `v[i] = x` is a call of `set`, and the prover keeps the facts about the other elements
+//! and about `v.len`, as for a write of an element of a tensor.
 
 use super::super::*;
 use crate::syntax::MemberAccessExpr;
@@ -19,48 +21,176 @@ impl TypeChecker<'_> {
         let [receiver, index] = &call.args[..] else {
             return None;
         };
-        // A parameter or a `let` of this name hides the function.
-        if self.lookup(call.name.as_ref()).is_some() {
+        self.calls_a_vec_method(call, "get").then(|| {
+            Expr::IndexAccess(IndexAccessExpr::new(
+                Box::new(vec_place(receiver).clone()),
+                Box::new(index.clone()),
+                call.span,
+            ))
+        })
+    }
+
+    /// The field `v.len` for a call of `len` of the `Vec` of the standard library, as the
+    /// `ensures` of `len` says.
+    fn vec_len_read(&self, call: &FunctionCallExpr) -> Option<Expr> {
+        let [receiver] = &call.args[..] else {
             return None;
-        }
-        let callee =
-            (self.env.syntax_functions.get(call.name.as_ref()).copied()).or_else(|| {
-                (self.mono.functions.iter())
-                    .find(|(f, _)| f.name == call.name)
-                    .map(|(f, _)| f)
-            })?;
-        let (_, receiver_ty) = callee.params.first()?;
-        let vec_ty = match receiver_ty {
-            Type::Borrow { inner, .. } | Type::Ref(inner, _) => &**inner,
+        };
+        self.calls_a_vec_method(call, "len").then(|| {
+            Expr::MemberAccess(MemberAccessExpr::new(
+                Box::new(vec_place(receiver).clone()),
+                "len".into(),
+                call.span,
+            ))
+        })
+    }
+
+    /// The variable `v`, the index `i` and the value `x` of `call`, when it is `v.set(i, x)` on
+    /// the `Vec` of the standard library: the write `v[i] = x`. The check of a method call ends
+    /// the facts of the call in its own form, before the call of its instance.
+    pub(crate) fn vec_element_write(
+        &self,
+        call: &Expr,
+    ) -> Option<(crate::symbol::Symbol, Expr, Expr)> {
+        let (receiver, index, value) = match call {
+            Expr::FunctionCall(c) => match &c.args[..] {
+                [receiver, index, value] if self.calls_a_vec_method(c, "set") => {
+                    (receiver, index, value)
+                }
+                _ => return None,
+            },
+            Expr::MethodCall(m) => match &m.args[..] {
+                [index, value]
+                    if m.method_name.as_ref() == "set" && self.is_the_vec_of_std(&m.base) =>
+                {
+                    (&*m.base, index, value)
+                }
+                _ => return None,
+            },
             _ => return None,
         };
-        let (name, _) = vec_ty.nominal_with_args()?;
-        let decl = self.env.structs.get(name).copied()?;
-        let file = decl.place.file.as_ref()?;
+        let Expr::Identifier(v) = vec_place(receiver) else {
+            return None;
+        };
+        Some((v.name.clone(), index.clone(), value.clone()))
+    }
+
+    /// Whether `call` calls the method `method` of the `Vec` of the standard library.
+    fn calls_a_vec_method(&self, call: &FunctionCallExpr, method: &str) -> bool {
+        // A parameter or a `let` of this name hides the function.
+        if self.lookup(call.name.as_ref()).is_some() {
+            return false;
+        }
+        let callee = (self.env.syntax_functions.get(call.name.as_ref()).copied()).or_else(|| {
+            (self.mono.functions.iter())
+                .find(|(f, _)| f.name == call.name)
+                .map(|(f, _)| f)
+        });
+        let Some(callee) = callee else {
+            return false;
+        };
+        let vec_ty = match callee.params.first() {
+            Some((_, Type::Borrow { inner, .. } | Type::Ref(inner, _))) => &**inner,
+            _ => return false,
+        };
+        let Some((name, _)) = vec_ty.nominal_with_args() else {
+            return false;
+        };
+        let file = (self.env.structs.get(name)).and_then(|decl| decl.place.file.as_ref());
+        let Some(file) = file else {
+            return false;
+        };
         if name.as_ref() != "Vec"
             || callee.file.as_ref() != Some(file)
             || !self.env.library_files.contains(file)
         {
-            return None;
+            return false;
         }
         // An instance of a method is named for the receiver type at the call, the method and the
         // type arguments of the impl: `Vec$i64$get$i64` for a `Vec`, and
         // `ref$const$Vec$i64$get$i64` for a `&Vec`.
-        let get = crate::syntax::types::mangle_method(vec_ty, None, &[], "get");
+        let prefix = crate::syntax::types::mangle_method(vec_ty, None, &[], method);
         let name = call.name.as_ref();
         let name = ["ref$const$", "ref$mut$", "ref$"]
             .iter()
             .find_map(|r| name.strip_prefix(r))
             .unwrap_or(name);
-        let rest = name.strip_prefix(get.as_str())?;
-        if !(rest.is_empty() || rest.starts_with('$')) {
-            return None;
+        name.strip_prefix(prefix.as_str())
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('$'))
+    }
+
+    /// `e` with each read of a `Vec` of the standard library in the form of a read of a tensor:
+    /// `v[i]` for a call of `get`, and `v.len` for a call of `len`.
+    pub(crate) fn vec_reads_as_elements(&self, e: &Expr) -> Expr {
+        let mut e = e.clone();
+        self.rewrite_vec_reads(&mut e);
+        e
+    }
+
+    fn rewrite_vec_reads(&self, e: &mut Expr) {
+        let read = match &*e {
+            Expr::FunctionCall(c) => self.vec_element_read(c).or_else(|| self.vec_len_read(c)),
+            Expr::MethodCall(m) => self.vec_len_of_a_method(m),
+            _ => None,
+        };
+        if let Some(read) = read {
+            *e = read;
         }
-        Some(Expr::IndexAccess(IndexAccessExpr::new(
-            Box::new(vec_place(receiver).clone()),
-            Box::new(index.clone()),
-            call.span,
-        )))
+        match e {
+            Expr::BinaryOp(b) => {
+                self.rewrite_vec_reads(&mut b.lhs);
+                self.rewrite_vec_reads(&mut b.rhs);
+            }
+            Expr::RelationalOp(r) => {
+                self.rewrite_vec_reads(&mut r.lhs);
+                self.rewrite_vec_reads(&mut r.rhs);
+            }
+            Expr::LogicalOp(l) => {
+                self.rewrite_vec_reads(&mut l.lhs);
+                self.rewrite_vec_reads(&mut l.rhs);
+            }
+            Expr::UnaryOp(u) => self.rewrite_vec_reads(&mut u.expr),
+            Expr::AsCast(c) => self.rewrite_vec_reads(&mut c.expr),
+            Expr::MemberAccess(m) => self.rewrite_vec_reads(&mut m.base),
+            Expr::IndexAccess(i) => {
+                self.rewrite_vec_reads(&mut i.base);
+                self.rewrite_vec_reads(&mut i.index);
+            }
+            Expr::FunctionCall(c) => c.args.iter_mut().for_each(|a| self.rewrite_vec_reads(a)),
+            Expr::Borrow(b) => self.rewrite_vec_reads(&mut b.expr),
+            _ => {}
+        }
+    }
+
+    /// Before the write `v[index] = value` of an element of the `Vec` `v`, which a call of `set`
+    /// makes: each fact about `v` takes the form that stays true after the write, as for a tensor.
+    /// The facts about `v.len` and the other fields stay. Returns the fact `v[index] == value`, or
+    /// `None` inside when the prover cannot read the value. Returns `None` when the write must end
+    /// each fact about `v`.
+    pub(crate) fn keep_facts_over_a_vec_element_write(
+        &mut self,
+        v: &crate::symbol::Symbol,
+        index: &Expr,
+        value: &Expr,
+        value_is_known: bool,
+    ) -> Option<Option<Expr>> {
+        let place = Expr::Identifier(IdentifierExpr::new(v.clone(), Span::default()));
+        let ty = self.vec_element_type(&place)?;
+        let index = self.vec_reads_as_elements(index);
+        let value = self.vec_reads_as_elements(value);
+        for at in 0..self.consteval.constraints.len() {
+            let Some(fact) = self.consteval.constraints.get(at).cloned() else {
+                continue;
+            };
+            if !fact.mentions(v.as_ref()) {
+                continue;
+            }
+            let elements = self.vec_reads_as_elements(&fact);
+            if elements != *fact {
+                (self.consteval.constraints).set(at, crate::hir::check_state::Fact::new(elements));
+            }
+        }
+        self.keep_facts_over_a_write_to(v, &index, &ty, &value, value_is_known, true)
     }
 
     /// The field `v.len` for `v.len()` on a `Vec` of the standard library, as the `ensures` of
