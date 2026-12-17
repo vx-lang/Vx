@@ -1,10 +1,13 @@
 // C's size_t has 32 bits on wasm32. A Vx program still passes a 64-bit size.
 // REQUIRES: llvm-webassembly
 // RUN: cat tests/wasm_alloc/calls/*.vx > %t.vx
-// RUN: vxc %t.vx --host tests/wasm_alloc/host.vx --emit-llvm | mlir-translate --mlir-to-llvmir | FileCheck %s --implicit-check-not=vx_stderr_write
+// RUN: vxc %t.vx --host tests/wasm_alloc/host.vx --emit-llvm | mlir-translate --mlir-to-llvmir > %t.ll
+// RUN: FileCheck %s < %t.ll
+// RUN: FileCheck %s --check-prefix=STDERR < %t.ll
+// STDERR-NOT: vx_stderr_write
 // A size above 2^32 - 1 gives -1 or null with no call to C. A function pointer to malloc
 // points at the check, not at C's malloc.
-// RUN: vxc %t.vx --host tests/wasm_alloc/host.vx --emit-llvm | mlir-translate --mlir-to-llvmir | FileCheck %s --check-prefix=WRAP
+// RUN: FileCheck %s --check-prefix=WRAP < %t.ll
 // WRAP-LABEL: define internal i64 @__vx_wasm_write(
 // WRAP: icmp ule i64 %{{[0-9]+}}, 4294967295
 // WRAP: call i32 @write(
