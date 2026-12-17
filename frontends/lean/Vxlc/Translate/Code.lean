@@ -639,23 +639,29 @@ private def lowerStates (enumName : VxIdent) (members : Array (Decl .pure × Cod
     variants := variants.push (variant, types.toList)
     arms := arms.push (.variant enumName [] variant binds.toList, stmts)
   let st ← get
-  -- A variant can hold a `Nat`, so the enum is not `Copy`, and the `match` moves the state.
-  -- Each pass takes the state into `current` and leaves `taken` in `state`. Without that, the
-  -- move check of vxc sees `state` moved after an `if` whose branches end in `return` or
-  -- `continue`. The `taken` arm never runs.
-  let taken ← ident "taken"
-  let allVariants := (variants ++ st.stateVariants).toList ++ [(taken, [])]
-  addItem (0, enumName.name) (.enum { name := enumName, variants := allVariants })
+  let allVariants := (variants ++ st.stateVariants).toList
   let state ← ident "state"
-  let current ← ident "current"
   let stateTy := Ty.named enumName []
+  let allArms := (arms ++ st.stateArms).toList
+  unless allVariants.any (·.2.any isShared) do
+    addItem (0, enumName.name) (.enum { name := enumName, variants := allVariants })
+    addItem (0, enumName.name ++ " copy") (.implCopy enumName)
+    return [.letDecl true state stateTy init, .loop [.matchOn (.var state) allArms]]
+  -- A variant holds a `Nat` or an `Int`, so the enum is not `Copy`, and the `match` moves the
+  -- state. Each pass takes the state into `current` and leaves `taken` in `state`. Without that,
+  -- the move check of vxc sees `state` moved after an `if` whose branches end in `return` or
+  -- `continue`. The `taken` arm never runs. An enum with no `Nat` and no `Int` keeps the shape
+  -- above, because the extra copy makes the loop slower at -O0.
+  let taken ← ident "taken"
+  addItem (0, enumName.name) (.enum { name := enumName, variants := allVariants ++ [(taken, [])] })
+  let current ← ident "current"
   useRuntime "prim"
   let takenArm := (.variant enumName [] taken [],
     [.expr (.call (← ident "lean_internal_panic_unreachable") [])])
   return [.letDecl true state stateTy init,
           .loop [.letDecl false current stateTy (.var state),
                  .assign (.var state) (.variant enumName [] taken []),
-                 .matchOn (.var current) ((arms ++ st.stateArms).toList ++ [takenArm])]]
+                 .matchOn (.var current) (allArms ++ [takenArm])]]
 
 /-- Translate a tail-call group of two or more functions. One function `loop_<f>` holds the
 loop, and each function of the group calls it with its own state. -/
