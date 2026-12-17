@@ -617,7 +617,7 @@ private def freshParams (decl : Decl .pure) : FnM (Array VxParam) := do
       params := params.push { name := ← freshLocal, ty }
   return params
 
-/-- The statements of a `loop` over a `match` on the variable `state`, which starts as `init`.
+/-- The statements of a `loop` over a `match` on the state, which starts as `init`.
 `members` holds each function of the group with its body and its variant. Also declares the
 state enum. -/
 private def lowerStates (enumName : VxIdent) (members : Array (Decl .pure × Code .pure × VxIdent))
@@ -639,12 +639,23 @@ private def lowerStates (enumName : VxIdent) (members : Array (Decl .pure × Cod
     variants := variants.push (variant, types.toList)
     arms := arms.push (.variant enumName [] variant binds.toList, stmts)
   let st ← get
-  let allVariants := (variants ++ st.stateVariants).toList
+  -- A variant can hold a `Nat`, so the enum is not `Copy`, and the `match` moves the state.
+  -- Each pass takes the state into `current` and leaves `taken` in `state`. Without that, the
+  -- move check of vxc sees `state` moved after an `if` whose branches end in `return` or
+  -- `continue`. The `taken` arm never runs.
+  let taken ← ident "taken"
+  let allVariants := (variants ++ st.stateVariants).toList ++ [(taken, [])]
   addItem (0, enumName.name) (.enum { name := enumName, variants := allVariants })
-  addItem (0, enumName.name ++ " copy") (.implCopy enumName)
   let state ← ident "state"
-  return [.letDecl true state (.named enumName []) init,
-          .loop [.matchOn (.var state) (arms ++ st.stateArms).toList]]
+  let current ← ident "current"
+  let stateTy := Ty.named enumName []
+  useRuntime "prim"
+  let takenArm := (.variant enumName [] taken [],
+    [.expr (.call (← ident "lean_internal_panic_unreachable") [])])
+  return [.letDecl true state stateTy init,
+          .loop [.letDecl false current stateTy (.var state),
+                 .assign (.var state) (.variant enumName [] taken []),
+                 .matchOn (.var current) ((arms ++ st.stateArms).toList ++ [takenArm])]]
 
 /-- Translate a tail-call group of two or more functions. One function `loop_<f>` holds the
 loop, and each function of the group calls it with its own state. -/

@@ -46,7 +46,10 @@ OUT = TESTS / "out"
 # A program that runs longer than this is stopped, and its test fails.
 RUN_SECONDS = 120
 
-DIRECTIVE = re.compile(r"^--\s*vxlc-(fixture|expect|opt):\s*(\S+)\s*$")
+# A line that starts with `-- vxlc-` is a directive. The runner stops on one that it cannot read,
+# so that a typing mistake does not change what the test checks.
+DIRECTIVE_START = re.compile(r"^--\s*vxlc-")
+DIRECTIVE = re.compile(r"^--\s*vxlc-(fixture|expect|opt):\s*(\S.*?)\s*$")
 
 
 class Failure(Exception):
@@ -59,9 +62,15 @@ def directives(test):
     for line in test.read_text().splitlines():
         if not line.startswith("--"):
             break
+        if not DIRECTIVE_START.match(line):
+            continue
         match = DIRECTIVE.match(line)
-        if match:
-            found[match.group(1)] = match.group(2)
+        if not match:
+            raise Failure(
+                f"the runner cannot read '{line}'. Write vxlc-fixture, vxlc-expect or "
+                "vxlc-opt, then ':' and a value"
+            )
+        found[match.group(1)] = match.group(2)
     if found.get("expect", "same") not in ("same", "differ"):
         raise Failure(f"'-- vxlc-expect: {found['expect']}' must be 'same' or 'differ'")
     if not all(level in ("0", "1", "2", "3") for level in opt_levels(found)):
@@ -71,7 +80,7 @@ def directives(test):
 
 def opt_levels(found):
     """The levels that the runner builds the Vx program at."""
-    return found.get("opt", "2").split(",")
+    return [level.strip() for level in found.get("opt", "2").split(",")]
 
 
 def step(what, args, cwd=None, env=None):
