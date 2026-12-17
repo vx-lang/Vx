@@ -1,0 +1,33 @@
+//===- an_enum_payload_rejects_a_view_by_value.vx - Vx Compiler ----*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+// CHECK: Error[E4011] at {{.*}}an_enum_payload_rejects_a_view_by_value.vx:[[@LINE+14]]:25: this stores a view of `m` in the payload of `RowEnum::Row`
+//
+// An enum payload that holds a tensor by value cannot store a row view of
+// another tensor.
+
+enum RowEnum {
+  Row(Tensor<f32, [4]>),
+  Empty,
+}
+
+fn main() -> i32 {
+  let mut m = Tensor<f32, [3, 4]>::fill(1.0);
+
+  // A row view is being stored by value in the enum payload.
+  let e = RowEnum::Row(m[1]);
+
+  m[1][0] = 5.0;
+
+  match e {
+    RowEnum::Row(t) => println!("{}", t[0]),
+    RowEnum::Empty => println!("empty"),
+  }
+
+  return 0;
+}
