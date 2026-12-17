@@ -157,7 +157,8 @@ pub fn secret<T>(x : T) -> Secret<T> {
   };
 }
 
-/// The types whose values `Choice::select` can pick: the integer types.
+/// The types whose values `Choice::select` can pick: the integer types, and the vector types
+/// `<16 x i16>`, `<8 x i32>` and `<4 x u64>`.
 pub trait CtSelect {
   /// `self` when `bit` is 1, else `other`. `bit` is 0 or 1.
   fn ct_pick(self : Self, other : Self, bit : u8) -> Self;
