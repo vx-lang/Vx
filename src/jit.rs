@@ -1296,36 +1296,40 @@ fn link_program(
     clang_cmd.args([obj, "-o", exe]);
 
     // Libraries
+    let target_os = target
+        .map(|spec| triple_arch_and_os(spec.triple).1)
+        .unwrap_or(std::env::consts::OS);
+    let target_is_linux = target_os == "linux";
     if !is_cross_link {
-        clang_cmd.args([
-            &format!(
-                "{}/libmlir_c_runner_utils{}",
-                llvm_libdir,
-                std::env::consts::DLL_SUFFIX
-            ),
-            &format!(
-                "{}/libmlir_runner_utils{}",
-                llvm_libdir,
-                std::env::consts::DLL_SUFFIX
-            ),
-        ]);
+        let runner_c = format!(
+            "{}/libmlir_c_runner_utils{}",
+            llvm_libdir,
+            std::env::consts::DLL_SUFFIX
+        );
+        let runner = format!(
+            "{}/libmlir_runner_utils{}",
+            llvm_libdir,
+            std::env::consts::DLL_SUFFIX
+        );
+        // The plain half-precision printers MLIR exports only packed. Linked here as well as
+        // handed to the execution engine, because this path builds a native executable with
+        // clang rather than loading shared libraries into a JIT. Its rpath went in with the
+        // others above.
+        clang_cmd.args(mlir_runner_link_args(
+            target_os,
+            &shims,
+            &runner_c,
+            &runner,
+            &runtime_lib,
+        ));
+    } else {
+        clang_cmd.arg(&runtime_lib);
     }
-    clang_cmd.arg(&runtime_lib);
     // libmlir_c_runner_utils needs libMLIR and libLLVM, and GNU ld reads all of their symbols to
     // check the library, which took most of the time of a link. The loader still checks each
     // symbol when the program starts, and the symbols of the program are still checked here.
-    let target_is_linux = target
-        .map(|spec| triple_arch_and_os(spec.triple).1 == "linux")
-        .unwrap_or(cfg!(target_os = "linux"));
     if target_is_linux {
         clang_cmd.arg("-Wl,--allow-shlib-undefined");
-    }
-
-    // The plain half-precision printers MLIR exports only packed. Linked here as well as handed to
-    // the execution engine, because this path builds a native executable with clang rather than
-    // loading shared libraries into a JIT. Its rpath went in with the others above.
-    if !shims.is_empty() {
-        clang_cmd.arg(&shims);
     }
 
     // The dispatch runtime provides vx_plugin_dispatch_async, which any program
@@ -1354,7 +1358,6 @@ fn link_program(
             std::env::consts::OS,
             lib_npu.as_str(),
         ));
-        clang_cmd.arg("-lffi");
 
         // The dispatcher resolves the outlined kernel with
         // dlsym(RTLD_DEFAULT, "_vx_ciface_..."), which searches the running
@@ -1591,21 +1594,66 @@ fn execute_streams(
     })
 }
 
+/// The arguments that link the MLIR runner libraries and the shims.
+///
+/// On Linux the runner libraries and the shims are optional: a program that
+/// prints no tensors never calls them, and GNU ld would otherwise record all of
+/// them in `DT_NEEDED`, loading libMLIR and libLLVM before `main`. `--as-needed`
+/// keeps them only for a program that calls them. The shims must come before the
+/// runner libraries: the linker only keeps a library that satisfies an
+/// undefined symbol from an already-needed library, and the shims call into the
+/// runners.
+///
+/// macOS takes no flag: the Apple linker knows no `--as-needed`, and
+/// `-dead_strip_dylibs` would also drop the runner utils the shims call into.
+fn mlir_runner_link_args(
+    target_os: &str,
+    shims: &str,
+    runner_c: &str,
+    runner: &str,
+    runtime_lib: &str,
+) -> Vec<String> {
+    if target_os == "linux" {
+        let mut args = vec!["-Wl,--as-needed".to_string()];
+        if !shims.is_empty() {
+            args.push(shims.to_string());
+        }
+        args.push(runner_c.to_string());
+        args.push(runner.to_string());
+        args.push("-Wl,--no-as-needed".to_string());
+        args.push(runtime_lib.to_string());
+        args
+    } else {
+        let mut args = vec![
+            runner_c.to_string(),
+            runner.to_string(),
+            runtime_lib.to_string(),
+        ];
+        if !shims.is_empty() {
+            args.push(shims.to_string());
+        }
+        args
+    }
+}
+
 /// The arguments that put the dispatch backend on the link line.
 ///
 /// Only Linux links libsycl, so only Linux needs `--as-needed` to keep an
 /// unused backend's initializer out of a program that defines `read`. macOS
 /// takes no flag: the Apple linker knows no `--as-needed`, and
 /// `-dead_strip_dylibs` would also drop the runner utils the shims call into.
+/// `-lffi` is only called by a dispatch backend, so it belongs in the same
+/// `--as-needed` group rather than adding libffi to every program.
 fn dispatch_backend_link_args(target_os: &str, lib_npu: &str) -> Vec<String> {
     if target_os == "linux" {
         vec![
             "-Wl,--as-needed".to_string(),
             lib_npu.to_string(),
+            "-lffi".to_string(),
             "-Wl,--no-as-needed".to_string(),
         ]
     } else {
-        vec![lib_npu.to_string()]
+        vec![lib_npu.to_string(), "-lffi".to_string()]
     }
 }
 
@@ -1817,7 +1865,7 @@ mod tests {
     fn macos_links_the_dispatch_backend_with_no_linker_flag() {
         assert_eq!(
             dispatch_backend_link_args("macos", "/lib/libvx_dispatch.dylib"),
-            ["/lib/libvx_dispatch.dylib"]
+            ["/lib/libvx_dispatch.dylib", "-lffi"]
         );
     }
 
@@ -1830,7 +1878,71 @@ mod tests {
             [
                 "-Wl,--as-needed",
                 "/lib/libvx_dispatch.so",
+                "-lffi",
                 "-Wl,--no-as-needed"
+            ]
+        );
+    }
+
+    /// Linux must not record the MLIR runner utils or the shims for a program that
+    /// never calls them: they load libMLIR and libLLVM before `main`. The shims
+    /// come before the runner utils so GNU ld keeps the runners when the shims
+    /// need them.
+    #[test]
+    fn linux_links_the_mlir_runners_only_as_needed() {
+        assert_eq!(
+            mlir_runner_link_args(
+                "linux",
+                "/out/libvx_mlir_shims.so",
+                "/llvm/libmlir_c_runner_utils.so",
+                "/llvm/libmlir_runner_utils.so",
+                "/target/libvx_std_core.so",
+            ),
+            [
+                "-Wl,--as-needed",
+                "/out/libvx_mlir_shims.so",
+                "/llvm/libmlir_c_runner_utils.so",
+                "/llvm/libmlir_runner_utils.so",
+                "-Wl,--no-as-needed",
+                "/target/libvx_std_core.so",
+            ]
+        );
+        assert_eq!(
+            mlir_runner_link_args(
+                "linux",
+                "",
+                "/llvm/libmlir_c_runner_utils.so",
+                "/llvm/libmlir_runner_utils.so",
+                "/target/libvx_std_core.so",
+            ),
+            [
+                "-Wl,--as-needed",
+                "/llvm/libmlir_c_runner_utils.so",
+                "/llvm/libmlir_runner_utils.so",
+                "-Wl,--no-as-needed",
+                "/target/libvx_std_core.so",
+            ]
+        );
+    }
+
+    /// The Apple linker rejects `--as-needed`, so macOS keeps the plain library
+    /// list and order. `-dead_strip_dylibs` would also drop the runners the shims
+    /// call into.
+    #[test]
+    fn macos_links_the_mlir_runners_with_no_linker_flag() {
+        assert_eq!(
+            mlir_runner_link_args(
+                "macos",
+                "/out/libvx_mlir_shims.dylib",
+                "/llvm/libmlir_c_runner_utils.dylib",
+                "/llvm/libmlir_runner_utils.dylib",
+                "/target/libvx_std_core.dylib",
+            ),
+            [
+                "/llvm/libmlir_c_runner_utils.dylib",
+                "/llvm/libmlir_runner_utils.dylib",
+                "/target/libvx_std_core.dylib",
+                "/out/libvx_mlir_shims.dylib",
             ]
         );
     }
