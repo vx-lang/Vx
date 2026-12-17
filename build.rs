@@ -195,6 +195,14 @@ fn main() {
             // Otherwise the library records this OUT_DIR as the path it lives at, and every
             // program linked against it looks for the build machine's directory.
             cmd.arg("-Wl,-install_name,@rpath/libvx_mlir_shims.dylib");
+        } else if cfg!(target_os = "linux") {
+            // Without a SONAME, GNU ld records the link path (a relative build
+            // directory) in every program's DT_NEEDED entry.
+            cmd.arg(format!(
+                "-Wl,-soname,{}vx_mlir_shims{}",
+                std::env::consts::DLL_PREFIX,
+                std::env::consts::DLL_SUFFIX
+            ));
         }
         cmd.args(["-o", shim_path.to_str().unwrap()]);
         match cmd.status() {
