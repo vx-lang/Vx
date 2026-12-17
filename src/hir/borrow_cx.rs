@@ -193,10 +193,10 @@ enum NextUse {
 impl BlockUses {
     fn next_use(&self, name: &str, range: std::ops::Range<usize>) -> NextUse {
         for i in range {
-            if self.reads.get(i).is_some_and(|r| r.contains(name)) {
+            if self.reads[i].contains(name) {
                 return NextUse::Read;
             }
-            if self.assigns.get(i).and_then(|a| a.as_deref()) == Some(name) {
+            if self.assigns[i].as_deref() == Some(name) {
                 return NextUse::NewValue(i);
             }
         }
@@ -206,10 +206,9 @@ impl BlockUses {
     /// Whether a statement in `range` can `break` or `continue`, and so skip the statements
     /// after it.
     fn jumps_in(&self, range: std::ops::RangeInclusive<usize>) -> bool {
-        range.into_iter().any(|i| {
-            self.breaks.get(i).copied().unwrap_or(false)
-                || self.continues.get(i).copied().unwrap_or(false)
-        })
+        range
+            .into_iter()
+            .any(|i| self.breaks[i] || self.continues[i])
     }
 }
 

@@ -446,12 +446,12 @@ impl<'a> TypeChecker<'a> {
                 self.note_task_use(name.as_ref(), &span);
 
                 if !self.borrow.skip_borrow_check && !self.speculating {
-                    // NLL: a borrow whose borrower is dead past this access no longer conflicts, so a
-                    // semantically dead `&mut x` does not spuriously block reading `x` (#276). `live_borrows`
-                    // sweeps first; the `!self.speculating` gate keeps speculative checks from mutating borrow state.
                     // `m = &mut y` does not change what `&mut *m` borrowed.
                     let writes_whole_variable =
                         self.checking_assign_lhs && self.whole_value_name == Some(span);
+                    // NLL: a borrow whose borrower is dead past this access no longer conflicts, so a
+                    // semantically dead `&mut x` does not spuriously block reading `x` (#276). `live_borrows`
+                    // sweeps first; the `!self.speculating` gate keeps speculative checks from mutating borrow state.
                     for b in &self.borrow.live_borrows(name.as_ref()).to_vec() {
                         // A part of the value of a `let` may read what an earlier part borrows,
                         // but not write it.

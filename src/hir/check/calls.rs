@@ -505,8 +505,7 @@ impl<'a> TypeChecker<'a> {
     ) -> crate::hir::provenance::ReturnProvenance {
         use crate::hir::provenance::ReturnProvenance;
         let name = fc.name.as_ref();
-        if self.lookup(name).is_some() || (name.starts_with("Closure_") && name.ends_with("_call"))
-        {
+        if self.lookup(name).is_some() || Self::is_closure_body(name) {
             return ReturnProvenance::AnyParam;
         }
         if let Some(&prov) = self.mono.return_provenances.get(&fc.name) {
@@ -532,6 +531,11 @@ impl<'a> TypeChecker<'a> {
             })
     }
 
+    /// Whether `not_kept` says the call never stores argument `slot`.
+    pub(crate) fn param_not_kept(not_kept: u32, slot: usize) -> bool {
+        slot < 32 && (not_kept & (1u32 << slot)) != 0
+    }
+
     /// What a call's result can keep of argument `slot`, combining its return summary with its
     /// `!keeps` bits. An argument that the summary omits can still reach the result when the
     /// call stores it into another argument that it returns.
@@ -542,9 +546,7 @@ impl<'a> TypeChecker<'a> {
     ) -> crate::hir::provenance::ArgFlow {
         use crate::hir::provenance::ArgFlow;
         match summary.flow_of(slot) {
-            ArgFlow::NotInResult if slot < 32 && (not_kept & (1u32 << slot)) != 0 => {
-                ArgFlow::NotInResult
-            }
+            ArgFlow::NotInResult if Self::param_not_kept(not_kept, slot) => ArgFlow::NotInResult,
             ArgFlow::NotInResult => ArgFlow::Into,
             other => other,
         }

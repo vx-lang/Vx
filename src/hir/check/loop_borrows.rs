@@ -42,7 +42,8 @@ type HolderKey = (Symbol, usize);
 /// is the borrowed variable and the record of the borrow.
 type ActiveCarried = HashMap<HolderKey, Vec<(Symbol, BorrowRecord)>>;
 /// What makes two carried borrows the same one: the borrowed variable, the holder, whether the
-/// borrow is mutable, and the path inside the borrowed variable.
+/// borrow is mutable, the path inside the borrowed variable, and whether it goes through a
+/// reference.
 type CarriedKey = (Symbol, Option<String>, bool, Vec<String>, bool);
 
 /// One entry of a [`LoopBorrowLog`], in the order in which the checker checked the body.

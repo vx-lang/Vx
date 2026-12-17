@@ -1162,7 +1162,7 @@ impl<'a> TypeChecker<'a> {
                             ArgFlow::HeldOnly => {
                                 self.visit_value_parts_with(arg, held_flow, visit, skipped)
                             }
-                            ArgFlow::NotInResult if i < 32 && (not_kept & (1u32 << i)) != 0 => {
+                            ArgFlow::NotInResult if Self::param_not_kept(not_kept, i) => {
                                 skipped(arg);
                             }
                             // The call may store this argument into another argument that it
