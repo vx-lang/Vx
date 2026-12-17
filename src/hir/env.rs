@@ -1214,8 +1214,17 @@ impl<'a> TypeChecker<'a> {
             self.traffic.scope_chain.pop();
         }
         let depth = self.scopes.len();
+        // Pop every per-scope table together before `pointer_facts_end_scope`: its `drops_glue`
+        // call can instantiate and check a generic `Drop::drop` through `check_function`.
+        let popped = self.scopes.pop();
+        self.borrow.moved_vars.pop();
+        self.borrow.mutable_vars.pop();
+        self.borrow.bound_behind_ref.pop();
+        self.consteval.env.pop();
+        self.literal_typed_lets.pop();
+        self.string_literal_lets.pop();
         let mut declared_here = std::collections::HashSet::new();
-        if let Some(vars) = self.scopes.pop() {
+        if let Some(vars) = popped {
             self.pointer_facts_end_scope(&vars);
             // After the scope, the name is an outer variable, or no variable. The value of an
             // integer variable keeps its facts under a new name. Then one pass over the facts
@@ -1230,12 +1239,6 @@ impl<'a> TypeChecker<'a> {
             );
         }
         self.show_hidden_parameters_again(depth);
-        self.borrow.moved_vars.pop();
-        self.borrow.mutable_vars.pop();
-        self.borrow.bound_behind_ref.pop();
-        self.consteval.env.pop();
-        self.literal_typed_lets.pop();
-        self.string_literal_lets.pop();
         self.borrow.unshadow(depth);
 
         // Lexical Lifetime cleanup: Remove borrows originating in this scope. A borrow

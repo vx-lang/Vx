@@ -6533,4 +6533,30 @@ fn main() -> i32 { return f(9); }";
             other => panic!("expected a return statement, got {other:?}"),
         }
     }
+
+    /// Leaving a scope whose variable drops through a generic `Drop` implementation can check that
+    /// `drop` function while `pop_scope` is running. Every per-scope table must already be popped
+    /// so the nested `check_function` sees them in step with `scopes`.
+    #[test]
+    fn a_generic_drop_checked_at_scope_exit_keeps_the_scope_tables_in_step() {
+        let src = "struct Boxed<T> { v : T, }
+impl<T> Drop for Boxed<T> {
+  fn drop(self : &mut Boxed<T>) -> void {
+    return;
+  }
+}
+enum Wrap<T> { One(T), Empty }
+fn f() -> i32 {
+  let x = match make() {
+    Wrap<Boxed<i32>>::One(b) => { 1 },
+    Wrap<Boxed<i32>>::Empty => { 0 },
+  } + 1;
+  return x;
+}
+fn make() -> Wrap<Boxed<i32>> {
+  return Wrap<Boxed<i32>>::Empty;
+}";
+        let (_, diagnostics) = check_program(src);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    }
 }
