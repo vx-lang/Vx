@@ -96,9 +96,22 @@ fn number(e: &Expr) -> Option<u128> {
 }
 
 /// Pushes the index of each read `a[t]` of `e` onto `indexes`. Returns `false` when `e` names `a`
-/// in another way, as `f(a)` and `a[a[0]]` do. With `fields_stay`, a field `a.f` is not such a
-/// name.
+/// in another way, as `f(a)` and `a[a[0]]` do. With `fields_stay`, the value of a field `a.f` is
+/// not such a name. A read behind the field, as in `a.f[0]` or `a.f.g`, is.
 fn only_element_reads(e: &Expr, a: &str, indexes: &mut Vec<Expr>, fields_stay: bool) -> bool {
+    let is_a_field = |x: &Expr| {
+        fields_stay
+            && matches!(x, Expr::MemberAccess(m)
+                if matches!(&*m.base, Expr::Identifier(b) if b.name.as_ref() == a))
+    };
+    let reads_behind_a_field = match e {
+        Expr::IndexAccess(i) => is_a_field(&i.base),
+        Expr::MemberAccess(m) => is_a_field(&m.base),
+        _ => false,
+    };
+    if reads_behind_a_field {
+        return false;
+    }
     let mut each = |x: &Expr| only_element_reads(x, a, indexes, fields_stay);
     match e {
         Expr::MemberAccess(m)
