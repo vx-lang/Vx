@@ -27,6 +27,9 @@
 //
 //===----------------------------------------------------------------------===//
 use crate::bytecode::{HirInstruction, Opcode, AFFINE_FOR_BRANCHES};
+use crate::codegen::element_op::{
+    comparison, element_op, ElementOp, NumberKind, Operator, Relation,
+};
 use crate::decline::{Decline, Lowered};
 use crate::gid::TypeId;
 use crate::hir::flatten::{ptr_gid, tensor_gid_of, DYN_DIM};
@@ -646,122 +649,49 @@ fn alias_store_attrs(own: u32, siblings: &[u32]) -> String {
     }
 }
 
-/// The arith op mnemonic for a binary opcode at a given element type.
-fn arith_op(op: Opcode, e: &ElementType) -> Option<&'static str> {
-    let f = e.is_float();
+/// The operator of a binary opcode, as the table of operations names it.
+fn operator_of(op: Opcode) -> Option<Operator> {
     Some(match op {
-        Opcode::Add => {
-            if f {
-                "arith.addf"
-            } else {
-                "arith.addi"
-            }
-        }
-        Opcode::Sub => {
-            if f {
-                "arith.subf"
-            } else {
-                "arith.subi"
-            }
-        }
-        Opcode::Mul => {
-            if f {
-                "arith.mulf"
-            } else {
-                "arith.muli"
-            }
-        }
-        Opcode::Div => {
-            if f {
-                "arith.divf"
-            } else if is_signed(e) {
-                "arith.divsi"
-            } else {
-                "arith.divui"
-            }
-        }
-        Opcode::Rem => {
-            if f {
-                "arith.remf"
-            } else if is_signed(e) {
-                "arith.remsi"
-            } else {
-                "arith.remui"
-            }
-        }
-        // No float form, and none needed: the checker refuses a float operand (E3030).
-        // Signedness does not enter into it -- these are bit patterns.
-        Opcode::BitAnd => "arith.andi",
-        Opcode::BitOr => "arith.ori",
-        Opcode::BitXor => "arith.xori",
-        Opcode::Shl => "arith.shli",
-        // Arithmetic for a signed operand and logical for an unsigned one: the sign bit
-        // is copied only when there is a sign bit to copy.
-        Opcode::Shr => {
-            if is_signed(e) {
-                "arith.shrsi"
-            } else {
-                "arith.shrui"
-            }
-        }
+        Opcode::Add => Operator::Add,
+        Opcode::Sub => Operator::Sub,
+        Opcode::Mul => Operator::Mul,
+        Opcode::Div => Operator::Div,
+        Opcode::Rem => Operator::Rem,
+        Opcode::BitAnd => Operator::BitAnd,
+        Opcode::BitOr => Operator::BitOr,
+        Opcode::BitXor => Operator::BitXor,
+        Opcode::Shl => Operator::Shl,
+        Opcode::Shr => Operator::Shr,
         _ => return None,
     })
 }
 
-/// The `arith.cmp{i,f}` op + textual predicate for a `Cmp` on operands of element type `e`, given
-/// the relation code stored in the instruction's `imm` (0=Eq,1=Ne,2=Lt,3=Gt,4=Le,5=Ge — kept in
-/// sync with `flatten::rel_code`). Integers use signed vs. unsigned predicates by the element's
-/// signedness. Floats use the ordered predicates, except `!=`: it is the negation of `==`, so it
-/// holds when either side is a NaN, which is `une`. The ordered `one` is false there.
+/// The operations for a binary opcode on elements of type `e`, from the table that both code
+/// generators read.
+fn element_op_of(op: Opcode, e: &ElementType) -> Option<ElementOp> {
+    element_op(operator_of(op)?, NumberKind::of(e))
+}
+
+/// The `arith` operation for a binary opcode on numbers of type `e`.
+fn arith_op(op: Opcode, e: &ElementType) -> Option<&'static str> {
+    element_op_of(op, e).map(|o| o.arith)
+}
+
+/// The `arith.cmp{i,f}` operation and its predicate for a `Cmp` on operands of type `e`. The
+/// relation code is the instruction's `imm`: 0=Eq, 1=Ne, 2=Lt, 3=Gt, 4=Le, 5=Ge, as
+/// `flatten::rel_code` writes it.
 fn cmp_op(rel: u64, e: &ElementType) -> Option<(&'static str, &'static str)> {
-    if e.is_float() {
-        let pred = match rel {
-            0 => "oeq",
-            1 => "une",
-            2 => "olt",
-            3 => "ogt",
-            4 => "ole",
-            5 => "oge",
-            _ => return None,
-        };
-        Some(("arith.cmpf", pred))
-    } else {
-        let s = is_signed(e);
-        let pred = match rel {
-            0 => "eq",
-            1 => "ne",
-            2 => {
-                if s {
-                    "slt"
-                } else {
-                    "ult"
-                }
-            }
-            3 => {
-                if s {
-                    "sgt"
-                } else {
-                    "ugt"
-                }
-            }
-            4 => {
-                if s {
-                    "sle"
-                } else {
-                    "ule"
-                }
-            }
-            5 => {
-                if s {
-                    "sge"
-                } else {
-                    "uge"
-                }
-            }
-            _ => return None,
-        };
-        Some(("arith.cmpi", pred))
-    }
+    let rel = match rel {
+        0 => Relation::Eq,
+        1 => Relation::Ne,
+        2 => Relation::Lt,
+        3 => Relation::Gt,
+        4 => Relation::Le,
+        5 => Relation::Ge,
+        _ => return None,
+    };
+    let c = comparison(rel, NumberKind::of(e));
+    Some((c.op, c.predicate))
 }
 
 /// A resolved callee for the flat emitter: the MLIR symbol name to `func.call`, and its scalar
@@ -2945,7 +2875,7 @@ impl<'a> FnEmit<'a> {
             // cuBLAS. The destination register rides the imm (see `Opcode::MatmulInto`).
             Opcode::Matmul => self.op_matmul(idx, ins),
             Opcode::MatmulInto => self.op_matmul_into(idx, ins),
-            Opcode::ElementwiseInto => self.op_elementwise_into(ins),
+            Opcode::ElementwiseInto => self.op_elementwise_into(idx, ins),
             Opcode::VectorSplat => self.op_vector_splat(idx, ins),
             Opcode::VectorInsert => self.op_vector_insert(idx, ins),
             // Store into a tensor place (no result). A scalar-element place (an `imm = 1`

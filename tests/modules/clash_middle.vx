@@ -6,6 +6,6 @@
 //
 //===----------------------------------------------------------------------===//
 // Declares `Point`, as clash_left and clash_right do.
-struct Point {
-  w : i64,
+pub struct Point {
+  pub w : i64,
 }

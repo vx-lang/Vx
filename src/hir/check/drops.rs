@@ -1300,11 +1300,9 @@ impl<'a> TypeChecker<'a> {
                 if self.is_copy(ty) {
                     return Vec::new();
                 }
-                // A closure's environment holds what it captured, views among them, and the
-                // function that made it still owns those: nothing to drop.
-                if ty.to_string().starts_with("Closure_") {
-                    return Vec::new();
-                }
+                // A closure's environment holds references and copies, which need no drop, and
+                // each value that its body moves. A call of the closure takes those values, so
+                // the closure frees them only when no call ran. Its fields give that glue.
                 // `core::mem::ManuallyDrop` is the one struct whose value is never dropped:
                 // `forget` is built on it, as in Rust.
                 let name = ty.to_string();

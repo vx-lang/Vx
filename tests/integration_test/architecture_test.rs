@@ -111,7 +111,7 @@ fn compile_pipeline_gid_stream_is_deterministic() -> Result<(), String> {
         (
             "alpha.vx",
             r#"
-            struct Widget { id: i32, active: bool }
+            pub struct Widget { pub id: i32, pub active: bool }
             fn identity<T>(v: T) -> T { return v; }
             fn run_alpha() -> Widget {
                 let w = Widget { id: 1i32, active: true };
@@ -123,7 +123,7 @@ fn compile_pipeline_gid_stream_is_deterministic() -> Result<(), String> {
         (
             "beta.vx",
             r#"
-            struct Widget { id: i32, active: bool }
+            pub struct Widget { pub id: i32, pub active: bool }
             fn combine(a: i32, b: i32, c: i32, d: i32, e: i32, f: u64) -> i32 { return a; }
             fn run_beta() -> i32 { return combine(1i32, 2i32, 3i32, 4i32, 5i32, 6u64); }
             "#,

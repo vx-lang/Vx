@@ -1,10 +1,10 @@
 // RUN: vxc -O2 --package vx_pqc=packages/vx_pqc %s --run < packages/vx_pqc/tests/acvp/sha3.txt 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning --implicit-check-not=FAIL
 //
-// `vx_pqc::sha3` gives the outputs of NIST's ACVP test vectors for SHA3-256, SHA3-512, SHAKE128
-// and SHAKE256. The program reads the vectors from standard input, and prints how many passed.
-// packages/vx_pqc/tests/acvp/sha3_vectors.py made sha3.txt from NIST's files. It describes the
-// records, and which vectors sha3.txt keeps. packages/vx_pqc/tests/acvp/run_all.sh runs every
-// vector.
+// `vx_pqc::sha3` gives the outputs of NIST's ACVP test vectors for SHA3-224, SHA3-256, SHA3-384,
+// SHA3-512, SHAKE128 and SHAKE256. The program reads the vectors from standard input, and prints
+// how many passed. packages/vx_pqc/tests/acvp/sha3_vectors.py made sha3.txt from NIST's files. It
+// describes the records, and which vectors sha3.txt keeps. packages/vx_pqc/tests/acvp/run_all.sh
+// runs every vector.
 //
 // Most messages have a length in bits that is not a whole number of bytes. ACVP puts the last
 // bits of such a message in the high bits of its last byte. An output of SHAKE that is not a
@@ -14,6 +14,8 @@
 // CHECK: SHA3-512: 86 passed, 0 failed. Monte Carlo: 100 passed, 0 failed. Large data: 0 passed, 0 failed.
 // CHECK: SHAKE128: 121 passed, 0 failed. Monte Carlo: 100 passed, 0 failed. Large data: 0 passed, 0 failed.
 // CHECK: SHAKE256: 131 passed, 0 failed. Monte Carlo: 100 passed, 0 failed. Large data: 0 passed, 0 failed.
+// CHECK: SHA3-224: 88 passed, 0 failed. Monte Carlo: 100 passed, 0 failed. Large data: 0 passed, 0 failed.
+// CHECK: SHA3-384: 89 passed, 0 failed. Monte Carlo: 100 passed, 0 failed. Large data: 0 passed, 0 failed.
 // CHECK: every vector passed
 
 import core::convert;
@@ -103,6 +105,12 @@ impl Records {
 }
 
 fn sponge(algorithm : i64) -> Keccak {
+  if algorithm == 5 {
+    return Keccak::sha3_224();
+  }
+  if algorithm == 6 {
+    return Keccak::sha3_384();
+  }
   if algorithm == 1 {
     return Keccak::sha3_256();
   }
@@ -122,6 +130,10 @@ fn print_name(algorithm : i64) -> void {
     print!("SHA3-512");
   } else if algorithm == 3 {
     print!("SHAKE128");
+  } else if algorithm == 5 {
+    print!("SHA3-224");
+  } else if algorithm == 6 {
+    print!("SHA3-384");
   } else {
     print!("SHAKE256");
   }
@@ -163,8 +175,8 @@ fn same(a : &Vec<u8>, b : &Vec<u8>) -> bool {
 
 // How many vectors of each kind passed and failed, for each algorithm.
 struct Counts {
-  passed : Tensor<i64, [15]>,
-  failed : Tensor<i64, [15]>,
+  passed : Tensor<i64, [18]>,
+  failed : Tensor<i64, [18]>,
 }
 
 // Where the count of a kind of vector of an algorithm is.
@@ -190,8 +202,8 @@ impl Counts {
   }
 }
 
-// A Monte Carlo test of SHA3-256 or SHA3-512: each output is the hash of the output before it,
-// and each 1000th output is a result.
+// A Monte Carlo test of SHA3-224, SHA3-256, SHA3-384 or SHA3-512: each output is the hash of the
+// output before it, and each 1000th output is a result.
 fn monte_carlo_sha3(r : &mut Records, counts : &mut Counts, algorithm : i64, test : i64, seed : Vec<u8>) -> void {
   let mut md = seed;
   for _j in 0..100 {
@@ -265,7 +277,7 @@ fn main(root : Root) -> i32 {
     text : text, at : 0
   };
   let mut counts = Counts {
-    passed : Tensor<i64, [15]>::new(), failed : Tensor<i64, [15]>::new()
+    passed : Tensor<i64, [18]>::new(), failed : Tensor<i64, [18]>::new()
   };
   while !r.at_end() {
     let kind = r.kind();
@@ -286,7 +298,7 @@ fn main(root : Root) -> i32 {
       let seed = r.bytes();
       let least = r.number();
       let most = r.number();
-      if algorithm <= 2 {
+      if algorithm <= 2 || algorithm >= 5 {
         monte_carlo_sha3(&mut r, &mut counts, algorithm, test, seed);
       } else {
         monte_carlo_shake(&mut r, &mut counts, algorithm, test, seed, least, most);
@@ -306,7 +318,7 @@ fn main(root : Root) -> i32 {
     r.next_line();
   }
   let mut failures : i64 = 0;
-  for algorithm in 1..5 {
+  for algorithm in 1..7 {
     let a = i64::from(algorithm);
     print_name(a);
     println!(": {} passed, {} failed. Monte Carlo: {} passed, {} failed. Large data: {} passed, {} failed.",

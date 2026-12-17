@@ -1,0 +1,13 @@
+// `unwrap` takes a `&` reference out of an `Option`, and the program writes through it.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/issue-92015.rs.
+//
+// RUST: E0594
+// VX: E4006
+import core::option;
+
+fn main() -> i32 {
+  let zero = 0i64;
+  let foo = Option<&i64>::Some(&zero).unwrap();
+  *foo = 1i64;
+  return 0;
+}

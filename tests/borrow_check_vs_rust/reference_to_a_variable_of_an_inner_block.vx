@@ -1,0 +1,15 @@
+// A variable of the outer block gets a reference to a variable of the block of an `if`, and the
+// program reads it after that block ends.
+//
+// RUST: E0597
+// VX: E4005
+fn main() -> i32 {
+  let w = 1i64;
+  let mut r = &w;
+  if true {
+    let x = 5i64;
+    r = &x;
+  }
+  println!("{}", *r);
+  return 0;
+}

@@ -1,0 +1,20 @@
+// Two `&mut` borrows of two different fields of one struct are in use at the same time.
+//
+// RUST: accepts
+// VX: accepts
+struct P {
+  a : i64,
+  b : i64,
+}
+
+fn main() -> i32 {
+  let mut p = P {
+    a : 1i64, b : 2i64
+  };
+  let x = &mut p.a;
+  let y = &mut p.b;
+  *x = 3i64;
+  *y = 4i64;
+  println!("{} {}", p.a, p.b);
+  return 0;
+}

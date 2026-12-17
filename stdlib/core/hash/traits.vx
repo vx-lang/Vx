@@ -16,7 +16,7 @@
 import core::marker;
 import core::time;
 
-trait Hasher {
+pub trait Hasher {
   fn write_u8(self : &mut Self, b : u8) -> i32;
 
   fn finish(self : &Self) -> u64;
@@ -92,7 +92,7 @@ trait Hasher {
   }
 }
 
-trait Hash {
+pub trait Hash {
   fn hash<H : Hasher>(self : &Self, state : &mut H) -> i32;
 }
 

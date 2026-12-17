@@ -65,16 +65,12 @@ impl<'a> TypeChecker<'a> {
         env
     }
 
-    /// The constant values that `expr` reads. An expression of names, numbers and operators reads
-    /// only the values of its names, so it gets only those, and the check of each statement does
-    /// not copy every value. Any other expression gets every value.
+    /// The constant values that `expr` reads: the values of the names in it. `eval_expr` runs
+    /// the body of a called function with only its parameters, so a call reads no other value.
     pub(crate) fn consteval_values_for(
         &self,
         expr: &Expr,
     ) -> HashMap<crate::symbol::Symbol, Value> {
-        if !calls_nothing(expr) {
-            return self.consteval_snapshot();
-        }
         let mut values = HashMap::new();
         visit_expr(expr, &mut |e| {
             if let Expr::Identifier(id) = e {
@@ -85,6 +81,23 @@ impl<'a> TypeChecker<'a> {
             }
         });
         values
+    }
+
+    /// [`Self::consteval_values_for`] for several expressions that are evaluated together.
+    pub(crate) fn consteval_values_for_all(
+        &self,
+        exprs: &[&Expr],
+    ) -> HashMap<crate::symbol::Symbol, Value> {
+        let mut values = HashMap::new();
+        for expr in exprs {
+            values.extend(self.consteval_values_for(expr));
+        }
+        values
+    }
+
+    /// Evaluate `expr` with the constant values that the checker knows now.
+    pub(crate) fn eval_with_known_values(&self, expr: &Expr) -> Option<Value> {
+        self.eval_expr(expr, &self.consteval_values_for(expr))
     }
 
     /// Run a `comptime` block and answer the constant it produced, if it has one.
@@ -845,8 +858,7 @@ impl<'a> TypeChecker<'a> {
 
         let mut taken = None;
         if if_expr.is_comptime {
-            let tmp_env = self.consteval_snapshot();
-            if let Some(Value::Bool(b)) = self.eval_expr(&if_expr.cond, &tmp_env) {
+            if let Some(Value::Bool(b)) = self.eval_with_known_values(&if_expr.cond) {
                 taken = Some(b);
                 if b {
                     else_if_uses::forget_the_links_after(if_expr);
@@ -2441,7 +2453,10 @@ impl<'a> TypeChecker<'a> {
                 let outer_facts = self.consteval.constraints.len();
                 let in_within = self.within_bodies.contains(&e.span);
                 self.within_depth += usize::from(in_within);
+                let outer_invariants = self.start_closure_invariant_proofs(&cloned_params);
                 let expr_ret_ty = self.check_expr_type(&mut b);
+                self.prove_invariants_at_the_end_of_a_closure(&b, &expr_ret_ty, &e.span);
+                self.end_invariant_proofs(outer_invariants);
                 // The body becomes a function of its own, so it reads its extents now.
                 self.rewrite_extent_names_in(&mut b);
                 self.within_depth -= usize::from(in_within);
@@ -2497,13 +2512,12 @@ impl<'a> TypeChecker<'a> {
                 let mut captured_vars: Vec<(crate::symbol::Symbol, Type)> =
                     captured_vars_map.into_iter().collect();
                 captured_vars.sort_by(|a, b| a.0.cmp(&b.0)); // Stable layout
+                self.check_captures_not_broadcasts(&captured_vars, &capture_uses, &b, &e.span);
 
                 // A body that moves a capture can run only once.
                 let moved_capture = captured_vars
                     .iter()
-                    .find(|(name, ty)| {
-                        !matches!(ty, Type::Tensor(..)) && self.is_moved(name.as_ref())
-                    })
+                    .find(|(name, _)| self.is_moved(name.as_ref()))
                     .map(|(name, _)| name.clone());
                 if let Some(moved) = &moved_capture {
                     self.mono
@@ -2633,8 +2647,10 @@ impl<'a> TypeChecker<'a> {
                 let struct_decl = decl::StructDecl {
                     name: struct_name.clone().into(),
                     generics: vec![],
+                    field_levels: vec![decl::FieldLevel::PUBLIC; env_fields.len()],
                     fields: env_fields.clone(),
                     invariants: Vec::new(),
+                    visibility: crate::gid::Visibility::Public,
                     place: Default::default(),
                     doc_comment: None,
                 };
@@ -2690,6 +2706,7 @@ impl<'a> TypeChecker<'a> {
                     is_unsafe: false,
                     visibility: crate::gid::Visibility::Private,
                     exported: false,
+                    without_invariant: false,
                     name: func_name.clone().into(),
                     generics: vec![],
                     params: env_params,

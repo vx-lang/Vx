@@ -8,8 +8,8 @@
 // Declares `Point`, as clash_right does.
 import core::iter;
 
-struct Point {
-  x : i64,
+pub struct Point {
+  pub x : i64,
 }
 
 fn left_point() -> Point {
@@ -23,8 +23,8 @@ pub fn left_x() -> i64 {
 }
 
 // Also `Range`, which core::iter declares too. This module and its importers see this one.
-struct Range {
-  lo : i64,
+pub struct Range {
+  pub lo : i64,
 }
 
 pub fn left_count() -> i64 {

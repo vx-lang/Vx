@@ -124,6 +124,12 @@ pub struct DriverOptions {
     #[arg(long = "audit-library")]
     pub audit_library: bool,
 
+    /// Also prove the invariants of the types of `core` and `std`, such as
+    /// `0 <= len && len <= capacity` of `Vec`. Without it, the compiler proves only the
+    /// invariants of the types of the program and its packages.
+    #[arg(long = "prove-library-invariants")]
+    pub prove_library_invariants: bool,
+
     /// Link a precompiled `.vxlib` module interface: its function signatures resolve imported calls in
     /// the frontend (type + borrow check, incl. cross-module return provenance) and its portable
     /// flat-HIR bodies link in the flat codegen — all without parsing the library's source (#265 step
@@ -720,6 +726,10 @@ impl CompilerDriver {
             (self.options.verify_seams, "--verify-seams"),
             (self.options.emit_seam_certs, "--emit-seam-certs"),
             (self.options.print_borrow_clauses, "--print-borrow-clauses"),
+            (
+                self.options.prove_library_invariants,
+                "--prove-library-invariants",
+            ),
         ];
         if let Some((_, flag)) = unsupported.iter().find(|(given, _)| *given) {
             return Err(format!(
@@ -1312,7 +1322,8 @@ impl CompilerDriver {
 
     /// The enums of the loaded `.vxlib` files, as declarations the type checker can look up. A
     /// `.vxlib` is never parsed, so without these `Color::Green` is an unknown enum. A `.vxlib`
-    /// saves only enums whose variants hold no data.
+    /// saves only enums whose variants hold no data. The level of each enum stays in the
+    /// registry's `enum_levels`, where the check of names reads it.
     fn interface_enums(
         registry: &crate::registry::ImmutableGlobalRegistry,
         programs: &[crate::syntax::Program],
@@ -1329,6 +1340,7 @@ impl CompilerDriver {
                 name: name.clone(),
                 generics: Vec::new(),
                 variants: variants.iter().map(|v| (v.clone(), None)).collect(),
+                visibility: crate::gid::Visibility::Public,
                 place: Default::default(),
                 doc_comment: None,
             })
@@ -1417,6 +1429,7 @@ impl CompilerDriver {
         let mut worker = LocalWorkerState::new(global_session.clone());
         let mut checker = TypeChecker::new(&env, &mut worker);
         checker.seam.verify = self.options.verify_seams;
+        checker.prove_library_invariants = self.options.prove_library_invariants;
         if self.options.print_borrow_clauses {
             checker.print_borrow_clauses = ast.file.clone();
         }
@@ -1451,6 +1464,8 @@ impl CompilerDriver {
         // body is checked. Shared with the parallel pipeline so the two frontends cannot drift.
         checker.errors.file = whole_program_file;
         checker.check_whole_program_declarations();
+        // Each type, trait and constant that a file names, from the bodies as written.
+        checker.check_names_reach_their_items(std::iter::once(&*ast).chain(other_asts.values()));
         // Found before the checks rename calls to generic instances, reported after them.
         let mut unused_functions = crate::diagnostic::DiagnosticsVec::new();
         crate::hir::check::unused_functions::warn_functions_nothing_calls(
@@ -1601,6 +1616,13 @@ impl CompilerDriver {
         if !has_errors {
             checker.errors.inner.extend(unused_functions.inner);
         }
+        let not_proved = std::mem::take(&mut checker.invariants_not_proved);
+        if let Some(warning) =
+            crate::hir::check::invariant_proofs::invariants_not_proved_warning(&not_proved)
+        {
+            checker.errors.file = None;
+            checker.errors.push_warning(warning);
+        }
         checker.errors.drop_repeats();
 
         // The machine-readable verdict, before the human-readable rendering below: one record on
@@ -1672,10 +1694,18 @@ impl CompilerDriver {
             let mut library = std::collections::BTreeMap::new();
             let programs = || std::iter::once(&*ast).chain(other_asts.values());
             let modules = audit::modules(programs());
+            let mut clauses = Vec::new();
             for p in programs() {
                 trusted.extend(audit::trusted_declarations(p, &modules));
+                clauses.extend(audit::trusted_invariant_clauses(p).into_iter().map(|item| {
+                    (
+                        audit::is_library(p),
+                        audit::TrustedCode::InvariantClause,
+                        item,
+                    )
+                }));
             }
-            for (in_library, kind, item) in trusted_code {
+            for (in_library, kind, item) in trusted_code.into_iter().chain(clauses) {
                 if in_library && !self.options.audit_library {
                     *library.entry(kind).or_insert(0) += 1;
                 } else {
@@ -1905,8 +1935,11 @@ impl CompilerDriver {
     #[allow(clippy::too_many_arguments)]
     fn run_codegen(
         &self,
-        monomorphized_ast: crate::syntax::Program,
-        module_syntaxes: std::collections::HashMap<crate::symbol::Symbol, crate::syntax::Program>,
+        mut monomorphized_ast: crate::syntax::Program,
+        mut module_syntaxes: std::collections::HashMap<
+            crate::symbol::Symbol,
+            crate::syntax::Program,
+        >,
         filename: &str,
         main_file: &std::path::Path,
         mlir_args: &[String],
@@ -1983,6 +2016,12 @@ impl CompilerDriver {
                 if !self.options.legacy_codegen {
                     eprintln!("[flat-codegen] program outside the flat subset; using the AST path");
                 }
+                Self::check_again(
+                    &mut monomorphized_ast,
+                    &mut module_syntaxes,
+                    spawn_pure,
+                    self.options.auto_schedule_levels(),
+                );
                 let mut codegen =
                     MeliorGenerator::new(&context, monomorphized_ast.module_path.to_string());
                 codegen.emit_seam_certs = self.options.emit_seam_certs;
@@ -2241,6 +2280,38 @@ impl CompilerDriver {
         Ok(())
     }
 
+    /// Check every function again before the AST code generator lowers it, as
+    /// `build_flat_module` does for the default one. The first check makes a function of the
+    /// body of each closure, and only this check adds the drops of that function. The
+    /// diagnostics of this check are discarded: the first check reported them.
+    fn check_again(
+        main_ast: &mut crate::syntax::Program,
+        module_syntaxes: &mut std::collections::HashMap<
+            crate::symbol::Symbol,
+            crate::syntax::Program,
+        >,
+        spawn_pure: &std::collections::HashMap<
+            crate::symbol::Symbol,
+            Option<crate::symbol::Symbol>,
+        >,
+        auto_schedule_levels: bool,
+    ) {
+        let mut env_mods: Vec<crate::syntax::Program> = vec![main_ast.clone()];
+        env_mods.extend(module_syntaxes.values().cloned());
+        let mut env = GlobalAstEnv::build(&env_mods);
+        // The same set as the first check: see `build_flat_module`.
+        env.spawn_pure = spawn_pure.clone();
+        let session =
+            std::sync::Arc::new(GlobalSession::new(1).auto_schedule_levels(auto_schedule_levels));
+        for m in std::iter::once(main_ast).chain(module_syntaxes.values_mut()) {
+            let mut scratch = LocalWorkerState::new(session.clone());
+            let mut checker = TypeChecker::new(&env, &mut scratch);
+            for f in &mut m.functions {
+                checker.check_function(f);
+            }
+        }
+    }
+
     /// Build the MLIR module, or return `Ok(None)` if a function needs AST fallback.
     /// Conflicting generated layouts return an error and stop compilation.
     /// Resolves names, freezes the registry,
@@ -2458,6 +2529,7 @@ impl CompilerDriver {
                 is_unsafe: false,
                 visibility: crate::gid::Visibility::Private,
                 exported: body.exported,
+                without_invariant: false,
                 name: body.name.clone(),
                 generics: vec![],
                 params: body
@@ -2611,12 +2683,13 @@ fn get_optimization_pipeline(
         // Before `convert-vx-to-standard`, so pattern folding does not truncate a wide
         // `index_cast` into a constant before the pass checks it.
         passes.push("vx-check-tensor-allocs".to_string());
+        // Before `convert-vx-to-standard`, so pattern folding does not fold `MIN % -1`
+        // to 0 or drop an unused division before the pass checks it.
+        passes.push("vx-check-integer-division".to_string());
         passes.push("convert-vx-to-standard".to_string());
         // After the heap ops become calls of `malloc` and `free`, and before inlining, while each
         // `drop` is still a call between `vx_cancel_off` and `vx_cancel_on`. See the pass.
         passes.push("vx-remove-unseen-drop-scopes".to_string());
-        // Before any optimization, so none can remove or move a division before it is checked.
-        passes.push("vx-check-integer-division".to_string());
         // While `a @ b` is still one `linalg` op, and after the kernels got their labels.
         passes.push("vx-check-tensor-sizes".to_string());
         // Before inlining, while each row of a tensor is still its own view.

@@ -267,9 +267,8 @@ fn dispatch<D: Topology>(x: Pinned<i32, Topology::D>) -> i32 {
 ## 4. Logical and Relational Operators
 
 - Compound assignment: `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`. Each
-  means the binary operator of the same name applied to the two sides, and obeys that
-  operator's rule about operand types -- `t %= u` on two tensors is refused exactly as
-  `t % u` is.
+  applies the corresponding binary operator to both sides. For example, `v %= w` takes
+  the same operands as `v % w`.
 - Arithmetic: `+`, `-`, `*`, `/`, `%`, and `@` (matrix multiply)
   - `%` is the remainder of two numbers. A `bool` operand is refused (E3030). For signed
     integers the sign follows the dividend, as in Rust and C. It binds like `*` and `/`.
@@ -295,10 +294,10 @@ fn dispatch<D: Topology>(x: Pinned<i32, Topology::D>) -> i32 {
   - Two vectors of integers shift lane by lane, and each lane takes its count modulo the lane
     width. `<<` refuses lanes of `usize`, because it does not check them.
   - An integer `/` or `%` stops the program when it divides by zero, or when it divides the
-    minimum value of its type by -1.
-- `%`, the bitwise operators and the shifts also work on each element of two tensors of the
-  same type, with the rule for two numbers. `<<` refuses elements of `usize`, as it refuses
-  lanes.
+    minimum value of its type by -1. On vectors, these checks apply to every lane.
+- `%`, the bitwise operators and the shifts also work on each element of two vectors or two
+  tensors of the same type. Each element follows the rule for two numbers. `<<` refuses
+  elements of `usize`, as it refuses lanes.
 - Relational Operators: `==`, `!=`, `<`, `>`, `<=`, `>=` (Returns a Boolean evaluation)
   - On two vectors or two tensors of one type, a comparison gives a `bool` for each element: a
     vector or a tensor of `bool` of the same shape. An `if` takes one `bool`, so ask with

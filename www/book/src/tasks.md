@@ -18,6 +18,10 @@ code around it: the locals live longer than the task.
 expression. A `return` in the task ends the task early, and its value is then the value of the
 task. The value of the block is the value of its last expression too.
 
+A task can give a reference to a variable from outside it, with its last value or with a `return`.
+That variable stays borrowed while the value of the `join()` is in use. A reference to a variable
+of the task gets the error E4005, because that variable is gone once the task ends.
+
 This program adds the numbers 1 to 100 with two tasks. Each task borrows the vector `v` from `main`
 and adds one half of it (`book_tasks_split_the_work.vx`):
 
@@ -370,8 +374,9 @@ When each job keeps a CPU busy, `available_parallelism()` from the same module i
 counts the CPUs that the program may use, so `taskset -c 0-3` makes it 4.
 
 The tasks borrow `jobs` and call `work` at the same time, so both must be `Sync`. A closure is
-`Sync` when each value that it captures is. So a closure that captures a `Receiver` is an error
-at the call. Give the result a type, as the program above does. The compiler does not find the
+`Sync` when each value that it captures is, and a call of it cannot write any of them. So a
+closure that captures a `Receiver`, or that adds to a local that it captures, is an error at the
+call. Give the result a type, as the program above does. The compiler does not find the
 type of the results from the closure.
 
 When the `tasks` block around the call is cancelled, the jobs that did not start do not run, and

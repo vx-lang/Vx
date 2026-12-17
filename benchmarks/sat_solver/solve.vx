@@ -7,9 +7,9 @@
 // When VX_SAT_STEPS holds a number, the search stops after that many steps, with `unknown`.
 // When VX_SAT_CUBES holds a number d above 0, `CubeSolver` of std::algo::sat_cubes splits the
 // formula into at most 2^d cubes and solves them on VX_SAT_TASKS tasks (default: one for each
-// CPU). After `unsat`, the proof joins the clauses of the cubes, or it is the proof of a task that
-// found that the whole problem has no solution. VX_SAT_STEPS has no effect then. When VX_SAT_WHOLE
-// is 0, no job solves the whole problem without assumptions.
+// CPU). After `unsat`, the proof joins the proofs of the cubes, or it is the proof of the task of
+// the whole problem. VX_SAT_STEPS has no effect then. When VX_SAT_WHOLE is 0, no task solves the
+// whole problem, so the answer comes from the cubes.
 
 import core::convert;
 import core::result;
@@ -195,8 +195,6 @@ fn run_cubes(text : *const u8, len : i64, depth : i32, task_count : i64, whole :
   print(cs.num_cubes());
   print!(" unsat_cubes=");
   print(cs.num_unsat_cubes());
-  print!(" skipped_cubes=");
-  print(cs.num_skipped_cubes());
   print!(" conflicts=");
   print(cs.num_conflicts());
   if code == 10 {

@@ -1033,12 +1033,12 @@ impl<'r> Lowerer<'r> {
     /// (+ initializing `Store`) in memory mode.
     /// Emit a `Print` for a value: `type_idx` carries the value's type (scalar or tensor) so codegen
     /// routes to the right `vx_print_*` / `printMemref*` runtime helper.
-    /// A scalar returned from a function whose return type is a dims-less tensor wraps into a
-    /// rank-0 buffer -- the return-position analogue of the let-binding materialization (Vx#396).
+    /// A number where a rank-0 tensor of its type is wanted, `want`, goes into a new one-element
+    /// buffer, as in a `let`. A function returns it, or a call gives it to the function it calls.
     /// Any other value passes through.
-    fn wrap_scalar_in_rank0_ret(&mut self, v: Val) -> Lowered<Val> {
+    fn wrap_scalar_in_rank0(&mut self, v: Val, want: Option<&LoweredTy>) -> Lowered<Val> {
         let wrap = matches!(
-            (self.ret_ty.as_ref(), &v.ty),
+            (want, &v.ty),
             (Some(LoweredTy::Tensor { elem, shape }), LoweredTy::Scalar(se))
                 if shape.is_empty() && elem == se
         );
@@ -1951,7 +1951,11 @@ impl<'r> Lowerer<'r> {
             // nested-aggregate field (`VecMap`'s `f : Closure1`) the whole `!llvm.struct` value (#242).
             Expr::MemberAccess(m) => {
                 let (base_reg, gid) = self.lower_agg_base(&m.base)?;
-                self.load_field(base_reg, &gid, m.member.as_ref())
+                let v = self.load_field(base_reg, &gid, m.member.as_ref())?;
+                if self.closure_moves_field(&m.base, &gid, m.member.as_ref()) {
+                    self.code[v.reg.0 as usize].imm |= crate::bytecode::FIELD_TAKEN_FLAG;
+                }
+                Ok(v)
             }
             // Indexing `base[index]`. A *tensor* base rank-reduces along its outermost dimension (a
             // remaining shape yields a row/sub-view tensor, an empty one the scalar element; chained
@@ -2130,11 +2134,9 @@ impl<'r> Lowerer<'r> {
                         what: "a tensor allocation the flat path does not model",
                     });
                 }
-                // `splat(x)`: the checker wrote its vector type as the type argument of the call.
-                if let (true, Some([Type::Simd(elem, lanes)]), [arg]) = (
-                    fc.name.as_ref() == "splat" && !self.registry.fn_sigs.contains_key("splat"),
-                    fc.type_args.as_deref(),
-                    fc.args.as_slice(),
+                if let Some((elem, lanes, arg)) = crate::syntax::expr::builtin_splat_call(
+                    fc,
+                    self.registry.fn_sigs.contains_key("splat"),
                 ) {
                     let x = self.lower_expr(arg)?;
                     if !matches!(x.ty, LoweredTy::Scalar(_)) {
@@ -2148,9 +2150,9 @@ impl<'r> Lowerer<'r> {
                         Register(0),
                         LoweredTy::Vector {
                             elem: elem.clone(),
-                            lanes: *lanes,
+                            lanes,
                         },
-                        *lanes as u64,
+                        lanes as u64,
                     ));
                 }
                 // The `raw::` primitives of a user transfer lowering. The checker allows them
@@ -2622,6 +2624,13 @@ impl<'r> Lowerer<'r> {
                         return self.lower_expr(&place);
                     }
                 }
+                // `*r` with `r : &Tensor<..>`: a reference to a tensor is the tensor's buffer.
+                if matches!(
+                    self.infer_ast_type(&d.expr),
+                    Some(Type::Borrow { ref inner, .. }) if matches!(**inner, Type::Tensor(..))
+                ) {
+                    return self.lower_expr(&d.expr);
+                }
                 self.lower_ptr_deref(&d.expr, false)
             }
             // Short-circuit `&&` / `||` (#239): a branch skeleton producing a `bool`.
@@ -2753,20 +2762,20 @@ impl<'r> Lowerer<'r> {
                 }
             }
             Expr::BinaryOp(b) => {
-                // Mirror `lower_expr`: the result is the tensor side if either operand is a tensor,
-                // else the left operand's type. A match arm's `r * 3` reads a binding whose type
-                // may not be known here, so the checker's operand type gives the answer there.
-                let Some(l) = self.infer_expr_ty_in(&b.lhs, locals) else {
-                    return b.operand_ty.clone().map(LoweredTy::Scalar);
-                };
-                if matches!(l, LoweredTy::Tensor { .. }) {
-                    return Some(l);
+                // For a vector, `operand_ty` gives only the type of one lane.
+                let l = self.infer_expr_ty_in(&b.lhs, locals);
+                if matches!(l, Some(LoweredTy::Tensor { .. } | LoweredTy::Vector { .. })) {
+                    return l;
                 }
-                let r = self.infer_expr_ty_in(&b.rhs, locals)?;
-                if matches!(r, LoweredTy::Tensor { .. }) {
-                    return Some(r);
+                let r = self.infer_expr_ty_in(&b.rhs, locals);
+                if matches!(r, Some(LoweredTy::Tensor { .. } | LoweredTy::Vector { .. })) {
+                    return r;
                 }
-                Some(l)
+                match (l, r) {
+                    (Some(l), Some(_)) => Some(l),
+                    (None, _) => b.operand_ty.clone().map(LoweredTy::Scalar),
+                    (Some(_), None) => None,
+                }
             }
             Expr::UnaryOp(u) => self.infer_expr_ty_in(&u.expr, locals),
             // A comparison of two vectors or two tensors gives a `bool` for each element.
@@ -2795,13 +2804,19 @@ impl<'r> Lowerer<'r> {
                     _ => LoweredTy::Scalar(elem),
                 })
             }
-            Expr::FunctionCall(fc) => match crate::syntax::task_join_handle(e) {
-                Some(h) => self.infer_expr_ty_in(h, locals),
-                None => {
-                    let ret_ty = self.registry.fn_sigs.get(&fc.name)?.ret_ty.clone();
-                    self.lower_ty_synth(&ret_ty)
+            Expr::FunctionCall(fc) => {
+                if let Some(h) = crate::syntax::task_join_handle(e) {
+                    return self.infer_expr_ty_in(h, locals);
                 }
-            },
+                if let Some((elem, lanes, _)) = crate::syntax::expr::builtin_splat_call(
+                    fc,
+                    self.registry.fn_sigs.contains_key("splat"),
+                ) {
+                    return self.lower_ty_synth(&Type::Simd(elem.clone(), lanes));
+                }
+                let ret_ty = self.registry.fn_sigs.get(&fc.name)?.ret_ty.clone();
+                self.lower_ty_synth(&ret_ty)
+            }
             Expr::Match(m) => {
                 let subj_ast = self.infer_ast_type_in(&m.expr, locals);
                 let subj_lty = self.infer_expr_ty_in(&m.expr, locals);
@@ -3443,6 +3458,10 @@ impl<'r> Lowerer<'r> {
         let result_ty = match fty {
             FieldTy::Scalar(e) => LoweredTy::Scalar(e),
             FieldTy::Opaque => LoweredTy::Ptr,
+            // The code generator stores an enum with no payloads as its `i32` tag.
+            FieldTy::Nominal(n) if self.registry.is_payload_free_enum(n) => {
+                LoweredTy::Scalar(ElementType::I32)
+            }
             FieldTy::Nominal(nested_gid) => LoweredTy::Aggregate(nested_gid),
             FieldTy::Vector(elem, lanes) => LoweredTy::Vector { elem, lanes },
             // The layout holds the element and rank; the shape is in the declaration.
@@ -5649,6 +5668,21 @@ impl<'r> Lowerer<'r> {
         self.lower_ty_synth(&ty)
     }
 
+    /// Whether `base.member` is a tensor that a closure's body moves. The closure holds such a
+    /// tensor itself, not a reference to it, and the call of the closure takes it.
+    fn closure_moves_field(&mut self, base: &Expr, gid: &TypeId, member: &str) -> bool {
+        let closure = matches!(
+            self.infer_ast_type(base).as_ref().map(deref_to_pointee),
+            Some(Type::Struct(name, _)) if name.as_ref().starts_with("Closure_")
+        );
+        closure
+            && self.registry.structs.get(gid).is_some_and(|decl| {
+                decl.fields
+                    .iter()
+                    .any(|(n, ty)| n.as_ref() == member && matches!(ty, Type::Tensor(..)))
+            })
+    }
+
     /// The layout GID behind an aggregate base's type, synthesizing a generic struct instance's
     /// (`self : &Pair<i32>`, whose base layout is a stub) the way `lower_ty_synth` does.
     fn agg_gid_synth(&mut self, ty: &Type) -> Option<TypeId> {
@@ -6878,46 +6912,112 @@ impl<'r> Lowerer<'r> {
         Ok(self.emit_typed(Opcode::TensorClone, src.reg, Register(0), ty, 0))
     }
 
-    /// `t.map(|v| ..)`: a fresh tensor of the source's shape, each element the closure applied
-    /// to the source's. The closure lowers to its environment slot, and the body of the
-    /// emitter's `linalg.generic` calls the closure's generated adapter with it, as the oracle
-    /// does.
+    /// `t.map(f)` and `v.map(f)`: a fresh tensor or vector of the source's shape and `f`'s result
+    /// type, each element `f` of the source's. `f` is a closure or the name of a function. On a
+    /// tensor it is one `TensorMap`, whose `linalg.generic` calls the closure's adapter with the
+    /// closure's environment, or the function with the element alone. On a vector it calls `f`
+    /// once for each lane.
     fn lower_tensor_map(&mut self, mc: &crate::syntax::MethodCallExpr) -> Lowered<Val> {
         let src = self.lower_expr(&mc.base)?;
-        if !matches!(src.ty, LoweredTy::Tensor { .. }) {
+        let [arg] = mc.args.as_slice() else {
             return Err(Decline::TypeNotModelled {
-                what: "a map over something that is not a tensor",
-            });
-        }
-        let Some(arg) = mc.args.first() else {
-            return Err(Decline::TypeNotModelled {
-                what: "a map with no closure",
+                what: "a map with no function",
             });
         };
-        let cn_name = match self.infer_ast_type(arg) {
-            Some(Type::Struct(name, _)) if name.as_ref().starts_with("Closure_") => {
-                name.as_ref().to_string()
+        // The callee, and the closure's environment when `f` is a closure.
+        let (call_name, env) = match (self.infer_ast_type(arg), arg) {
+            (Some(Type::Struct(name, _)), _) if name.as_ref().starts_with("Closure_") => {
+                let (env_ptr, _) = self.lower_agg_base(arg)?;
+                (format!("{name}_call"), Some(env_ptr))
+            }
+            (None | Some(Type::Function(..)), Expr::Identifier(id))
+                if self.registry.fn_sigs.contains_key(id.name.as_ref()) =>
+            {
+                (id.name.to_string(), None)
             }
             _ => {
                 return Err(Decline::TypeNotModelled {
-                    what: "a map whose argument is not a closure",
+                    what: "a map whose argument is not a closure or a function name",
                 })
             }
         };
-        let (env_ptr, _) = self.lower_agg_base(arg)?;
-        let call_name = format!("{cn_name}_call");
-        let gid = self
+        let (gid, ret_ty) = self
             .registry
             .fn_sigs
             .get(call_name.as_str())
+            .map(|sig| (sig.gid, sig.ret_ty.clone()))
             .ok_or(Decline::TypeNotModelled {
-                what: "a closure adapter that is not a known function",
-            })?
-            .gid;
-        let imm = self.types.len() as u64;
-        self.types.push(gid);
-        let ty = src.ty.clone();
-        Ok(self.emit_typed(Opcode::TensorMap, src.reg, env_ptr, ty, imm))
+                what: "a map whose function is not a known function",
+            })?;
+        let Some(LoweredTy::Scalar(elem)) = self.lower_ty_synth(&ret_ty) else {
+            return Err(Decline::TypeNotModelled {
+                what: "a map whose function does not return a number",
+            });
+        };
+        match src.ty.clone() {
+            // The result has the source's shape and the function's result type. A function has
+            // no environment, so the emitter calls it with the element alone and reads nothing
+            // from `operand2`.
+            LoweredTy::Tensor { shape, .. } => {
+                let ty = LoweredTy::Tensor { elem, shape };
+                let imm = self.types.len() as u64;
+                self.types.push(gid);
+                let env = env.unwrap_or(src.reg);
+                Ok(self.emit_typed(Opcode::TensorMap, src.reg, env, ty, imm))
+            }
+            LoweredTy::Vector { elem: lane, lanes } => {
+                let ty = LoweredTy::Vector { elem, lanes };
+                let mut vector: Option<Val> = None;
+                for k in 0..lanes {
+                    let index = self.emit_value(
+                        Opcode::Const,
+                        Register(0),
+                        Register(0),
+                        ElementType::I32,
+                        k as u64,
+                    );
+                    let x = self.emit_typed(
+                        Opcode::TensorIndex,
+                        src.reg,
+                        index.reg,
+                        LoweredTy::Scalar(lane.clone()),
+                        0,
+                    );
+                    let args: Vec<Register> = env.into_iter().chain([x.reg]).collect();
+                    for reg in &args {
+                        self.emit_effect(Opcode::Arg, *reg, Register(0), 0);
+                    }
+                    let type_idx = TypeIdx(self.types.len() as u32);
+                    self.types.push(gid);
+                    let call = Register(self.code.len() as u32);
+                    self.code.push(HirInstruction::new(
+                        Opcode::Call,
+                        Register(0),
+                        Register(0),
+                        type_idx,
+                        args.len() as u64,
+                    ));
+                    vector = Some(match vector {
+                        None => self.emit_typed(
+                            Opcode::VectorSplat,
+                            call,
+                            Register(0),
+                            ty.clone(),
+                            lanes as u64,
+                        ),
+                        Some(v) => {
+                            self.emit_typed(Opcode::VectorInsert, v.reg, call, ty.clone(), k as u64)
+                        }
+                    });
+                }
+                vector.ok_or(Decline::TypeNotModelled {
+                    what: "a map over a vector with no lanes",
+                })
+            }
+            _ => Err(Decline::TypeNotModelled {
+                what: "a map over something that is not a tensor or a vector",
+            }),
+        }
     }
 
     /// `t.reduce(init, |acc, x| ..)`: every element combined with the closure into one value of
@@ -7612,6 +7712,15 @@ impl<'r> Lowerer<'r> {
             } else {
                 v
             };
+            // A tensor taken by value belongs to the function it is given to, so a number for one
+            // goes into a new buffer, which that function frees.
+            let v = match sig.params.get(n) {
+                Some(param @ Type::Tensor(..)) => {
+                    let want = lowered_ty(param, self.registry);
+                    self.wrap_scalar_in_rank0(v, want.as_ref())?
+                }
+                _ => v,
+            };
             let v = self.forget_extents_for_param(v, sig.params.get(n))?;
             if matches!(sig.params.get(n), Some(Type::Tensor(..))) {
                 self.moved_args.insert(v.reg.0);
@@ -7815,31 +7924,25 @@ impl<'r> Lowerer<'r> {
         Ok(())
     }
 
-    /// Lower `c = a + b` (or `-`, `*`, `/`) into `c`'s own buffer, which the checker chose
-    /// (`AssignStmt::in_place`): both operands are tensors of the shape of `c`.
+    /// Lower `c = a + b` (or `-`, `*`, `/`) or `c op= b` into `c`'s own buffer, which the
+    /// checker chose (`AssignStmt::in_place`, `CompoundAssignStmt::in_place`). Each operand is a
+    /// tensor of the shape of `c`, or for `c op= b` a number in `b`.
     fn lower_elementwise_assign(
         &mut self,
         dst: &Expr,
         bin: &crate::syntax::expr::BinaryOpExpr,
     ) -> Lowered<()> {
-        let op = match bin.op {
-            BinaryOp::Add => Opcode::Add,
-            BinaryOp::Sub => Opcode::Sub,
-            BinaryOp::Mul => Opcode::Mul,
-            BinaryOp::Div => Opcode::Div,
-            _ => unreachable!("the checker writes only `+`, `-`, `*` and `/` in place"),
-        };
+        let op = binop_opcode(&bin.op)
+            .filter(|op| *op != Opcode::Matmul)
+            .expect("the checker writes only an elementwise operator in place");
         let dst = self.lower_expr(dst)?;
         let a = self.lower_expr(&bin.lhs)?;
         let b = self.lower_expr(&bin.rhs)?;
-        let same_shape = match (&dst.ty, &a.ty, &b.ty) {
-            (
-                LoweredTy::Tensor { shape: ds, .. },
-                LoweredTy::Tensor { shape: as_, .. },
-                LoweredTy::Tensor { shape: bs, .. },
-            ) => ds == as_ && ds == bs,
-            _ => false,
+        let fits = |ty: &LoweredTy| match (ty, &dst.ty) {
+            (LoweredTy::Tensor { shape, .. }, LoweredTy::Tensor { shape: ds, .. }) => shape == ds,
+            (ty, _) => matches!(ty, LoweredTy::Scalar(_)),
         };
+        let same_shape = matches!(a.ty, LoweredTy::Tensor { .. }) && fits(&a.ty) && fits(&b.ty);
         if !same_shape {
             return Err(Decline::Unsupported {
                 what: "an elementwise assignment whose operands are not tensors of its shape",
@@ -8600,7 +8703,8 @@ impl<'r> Lowerer<'r> {
                 if self.block_terminated() {
                     return Ok(());
                 }
-                let v = self.wrap_scalar_in_rank0_ret(v)?;
+                let ret_ty = self.ret_ty.clone();
+                let v = self.wrap_scalar_in_rank0(v, ret_ty.as_ref())?;
                 let v = self.forget_extents_for_return(v)?;
                 self.run_value_drops()?;
                 self.drop_temps_here(Some(v.reg));
@@ -8619,6 +8723,18 @@ impl<'r> Lowerer<'r> {
             }
             // Read the place, combine its value with the right side, and store the result back.
             Statement::CompoundAssign(a) => {
+                // `t op= x` on a whole tensor writes into the elements of `t`, as the checker
+                // chose (`CompoundAssignStmt::in_place`).
+                if a.in_place {
+                    let bin = crate::syntax::expr::BinaryOpExpr {
+                        lhs: Box::new(a.lhs.clone()),
+                        op: a.op.clone(),
+                        rhs: Box::new(a.rhs.clone()),
+                        span: a.span,
+                        operand_ty: a.operand_ty.clone(),
+                    };
+                    return self.lower_elementwise_assign(&a.lhs, &bin);
+                }
                 // `p.x += n` and `*r += n` are `p.x = p.x + n` and `*r = *r + n`, which
                 // `lower_assign` already handles. The place is named twice, so only a variable
                 // followed by fields and `*`, where naming it twice cannot run anything twice.

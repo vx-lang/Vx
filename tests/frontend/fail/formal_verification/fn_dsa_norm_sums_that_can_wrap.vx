@@ -1,0 +1,51 @@
+// RUN: not vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// The FN-DSA check in `packages/vx_pqc/fn_dsa_check.vx` adds the squares of the coefficients in a
+// u32. It stops when the sum passes the bound, so the sum never wraps. Each function below breaks
+// one part of that, and the prover must find it.
+
+import core::convert;
+import std::vec;
+
+// A sum of 4,000,000,000 plus a square of up to 2^30 wraps.
+fn add_square(sum : u32, z : i16) -> u32
+requires sum <= 4000000000u32
+ensures (return as i64) == (sum as i64) + (z as i64) * (z as i64) {
+  let w = i32::from(z);
+  // CHECK: Error[E8001]
+  // CHECK-SAME: Function 'add_square' cannot prove postcondition
+  return sum + ((w * w) as u32);
+}
+
+fn add_square_to_a_small_sum(sum : u32, z : i16) -> u32
+requires sum <= 70265242u32
+ensures (return as i64) == (sum as i64) + (z as i64) * (z as i64) {
+  let w = i32::from(z);
+  return sum + ((w * w) as u32);
+}
+
+// This loop does not test the sum after the square of s1, so the sum can pass the bound before
+// the next call.
+fn is_short(s1 : &Vec<i16>, s2 : &Vec<i16>, bound : u32) -> bool
+requires bound <= 70265242u32 {
+  let mut sum = 0u32;
+  for i in 0..s1.len() invariant sum <= bound {
+    sum = add_square_to_a_small_sum(sum, s1[i]);
+    // CHECK: Error[E8006]
+    // CHECK-SAME: this call to 'add_square_to_a_small_sum' may not meet its precondition
+    sum = add_square_to_a_small_sum(sum, s2[i]);
+    if sum > bound {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn main() -> i32 {
+  let mut v = Vec<i16>::new();
+  v.push(3i16);
+  if is_short(&v, &v, 100u32) {
+    return add_square(0u32, 2i16) as i32;
+  }
+  return 0;
+}

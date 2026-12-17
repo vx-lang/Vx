@@ -1,0 +1,39 @@
+// RUN: vx-opt %s --pass-pipeline="builtin.module(convert-vx-to-standard)" | FileCheck %s
+
+// A task makes a tensor and gives it as its value. After the join, `main` owns the tensor, so
+// the drop of the joined value becomes a `memref.dealloc`. The task does not free the tensor.
+
+module attributes {vx.drops} {
+  func.func private @use(i64)
+
+  // CHECK-LABEL: func.func @main
+  // CHECK: llvm.call @vx_task_start_at
+  // CHECK: call @use
+  // CHECK: llvm.call @vx_task_join
+  // CHECK: %[[TENSOR:.*]] = builtin.unrealized_conversion_cast %{{.*}} to memref<?xi64>
+  // CHECK-NEXT: memref.dealloc %[[TENSOR]] : memref<?xi64>
+  // CHECK-NEXT: llvm.call @vx_tasks_end
+
+  // CHECK-LABEL: func.func private @vx_task_
+  // CHECK: memref.alloc
+  // CHECK-NOT: memref.dealloc
+  // CHECK: return
+  func.func @main() {
+    vx.spawn topology(10) {
+      %0 = vx.spawn topology(11) {
+        %c4 = arith.constant 4 : index
+        %alloc = memref.alloc(%c4) : memref<?xi64>
+        %c5 = arith.constant 5 : i64
+        linalg.fill ins(%c5 : i64) outs(%alloc : memref<?xi64>)
+        vx.yield %alloc : memref<?xi64>
+      } : memref<?xi64>
+      vx.task_join %0 : memref<?xi64>
+      %c0 = arith.constant 0 : index
+      %v = memref.load %0[%c0] : memref<?xi64>
+      func.call @use(%v) : (i64) -> ()
+      vx.drop %0 : memref<?xi64>
+      vx.yield
+    }
+    return
+  }
+}

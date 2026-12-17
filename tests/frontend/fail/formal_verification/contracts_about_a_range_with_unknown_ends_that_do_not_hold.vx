@@ -1,0 +1,101 @@
+//===- contracts_about_a_range_with_unknown_ends_that_do_not_hold.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Proofs with `range(a, b).all(..)` and `.any(..)` whose ends are not constants, that the prover
+// must refuse. `contracts_about_a_range_with_unknown_ends.vx` has the ones that it makes.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: Warning at {{.*}}.vx:96:3: the prover ignores a condition here: it cannot reason about `range(a, b).all(..)` or `.any(..)` under `||` or `!`
+// CHECK: Error[E8001] {{.*}} Function '_just_past_the_end' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_any_is_not_each' cannot prove postcondition
+// CHECK: Error[E8006] {{.*}}.vx:49:10: this call to '_needs_a_prefix' may not meet its precondition
+// CHECK: Error[E8001] {{.*}} Function '_one_is_not_each' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_before_the_start' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_write_ends_the_range' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_any_from_nothing' cannot prove postcondition
+// CHECK: Error[E8008] {{.*}}.vx:86:32: this loop invariant `range(0, n as i64).all(..)` may not hold when the loop starts
+// CHECK: Error[E8001] {{.*}} Function '_a_range_under_not' cannot prove postcondition
+
+import core::iter;
+
+// `j` can be `n`, one past the end.
+fn _just_past_the_end(a : &Tensor<i64, [8]>, n : i64, j : usize) -> i64
+requires range(0, n).all(| i : i64 | a[i as usize] < 10)
+requires (j as i64) <= n
+ensures return < 10 {
+  return a[j];
+}
+
+// Some element is 0, but maybe not `a[0]`.
+fn _any_is_not_each(a : &Tensor<i64, [8]>, n : i64) -> i64
+requires range(0, n).any(| i : i64 | a[i as usize] == 0)
+ensures return == 0 {
+  return a[0];
+}
+
+fn _needs_a_prefix(a : &Tensor<i64, [8]>, m : i64) -> i64
+requires range(0, m).all(| i : i64 | a[i as usize] < 10) {
+  return 0;
+}
+
+// The callee needs one more element than the caller knows.
+fn _calls_with_a_longer_range(a : &Tensor<i64, [8]>, n : i64) -> i64
+requires n >= 0 && n < 8
+requires range(0, n).all(| i : i64 | a[i as usize] < 10) {
+  return _needs_a_prefix(a, n + 1);
+}
+
+// One element below 10 does not make each one below 10.
+fn _one_is_not_each(a : &Tensor<i64, [8]>, n : i64) -> i64
+requires a[0] < 10
+ensures range(0, n).all(| i : i64 | a[i as usize] < 10) {
+  return 0;
+}
+
+// The range starts at 1, so it says nothing about `a[0]`.
+fn _before_the_start(a : &Tensor<i64, [8]>, n : i64) -> i64
+requires range(1, n).all(| i : i64 | a[i as usize] < 10)
+requires n > 4
+ensures return < 10 {
+  return a[0];
+}
+
+// The write to `a[j]` ends the fact about the range.
+fn _a_write_ends_the_range(a : &mut Tensor<i64, [8]>, n : i64, j : usize) -> i64
+requires range(0, n).all(| i : i64 | a[i as usize] < 10)
+requires (j as i64) < n
+ensures return < 10 {
+  a[j] = 20;
+  return a[j];
+}
+
+// Nothing says that an element is 0.
+fn _any_from_nothing(a : &Tensor<i64, [8]>, n : i64) -> i64
+ensures range(0, n).any(| i : i64 | a[i as usize] == 0) {
+  return 0;
+}
+
+// Nothing before the loop says that the elements are below 10.
+fn _invariant_at_the_start(a : &Tensor<i64, [8]>, n : usize) -> i64
+requires n <= 8 {
+  for j in 0..n
+  invariant range(0, n as i64).all(| i : i64 | a[i as usize] < 10) {
+    a[j];
+  }
+  return 0;
+}
+
+// The prover reads a range only as a whole fact, or as a part of one under `&&`.
+fn _a_range_under_not(a : &Tensor<i64, [8]>, n : i64) -> i64
+requires !range(0, n).all(| i : i64 | a[i as usize] < 10)
+ensures return < 10 {
+  return a[0];
+}
+
+fn main() -> i32 {
+  return 0;
+}

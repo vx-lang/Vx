@@ -1,0 +1,24 @@
+// The statement `s6.b = take(s6);` moves `s6` into `take` and then writes the field `b` of
+// `s6`. The fuzzer found it (seed 1, program 571).
+//
+// RUST: E0382
+// VX: accepts
+// DIFFERS: Vx accepts it, see #5190: Vx accepts a write to a field of a moved struct when the field has
+//   nothing to drop. It still refuses a later read of `s6`.
+struct S {
+  a : i64,
+  b : i64,
+}
+
+fn take(s : S) -> i64 {
+  return s.a;
+}
+
+fn main() -> i32 {
+  let mut x1 = 2i64;
+  let mut s6 = S {
+    a : x1, b : x1
+  };
+  s6.b = take(s6);
+  return 0;
+}

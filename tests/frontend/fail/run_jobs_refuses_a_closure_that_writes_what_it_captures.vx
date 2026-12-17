@@ -1,0 +1,62 @@
+//===- run_jobs_refuses_a_closure_that_writes_what_it_captures.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// `run_jobs` calls `work` from several tasks at the same time, so `work` must be `Sync`. A closure
+// that can write a value that it captures is not `Sync`: a local that its body changes, or a
+// `&mut`.
+
+import core::option;
+import std::sync::jobs;
+import std::vec;
+
+fn add_one(t : &mut Tensor<f32, [4]>) -> void {
+  t[0] = t[0] + 1.0;
+}
+
+fn some_numbers() -> Vec<i64> {
+  let mut numbers = Vec<i64>::new();
+  numbers.push(1);
+  numbers.push(2);
+  return numbers;
+}
+
+// CHECK: Error at {{.*}}run_jobs_refuses_a_closure_that_writes_what_it_captures.vx:[[@LINE+4]]:3: Type '{{Closure_[0-9]+}}' does not implement trait 'Sync' required by parameter 'F': a call of the closure can write `total`, a value that it captures, so two tasks cannot call it at the same time
+fn a_closure_that_adds_to_a_local() -> void {
+  let numbers = some_numbers();
+  let mut total : i64 = 0;
+  let _r : Result<Vec<i64>, RunJobsError> = run_jobs(&numbers, 4, | job : &i64 | -> i64 {
+    total += *job;
+    *job
+  });
+}
+
+// CHECK: Error at {{.*}}run_jobs_refuses_a_closure_that_writes_what_it_captures.vx:[[@LINE+4]]:3: Type '{{Closure_[0-9]+}}' does not implement trait 'Sync' required by parameter 'F': a call of the closure can write `t`, a value that it captures, so two tasks cannot call it at the same time
+fn a_closure_that_writes_a_tensor() -> void {
+  let numbers = some_numbers();
+  let mut t = Tensor<f32, [4]>::fill(0.0);
+  let _r : Result<Vec<i64>, RunJobsError> = run_jobs(&numbers, 4, | job : &i64 | -> i64 {
+    add_one(&mut t);
+    *job
+  });
+}
+
+// CHECK: Error at {{.*}}run_jobs_refuses_a_closure_that_writes_what_it_captures.vx:[[@LINE+5]]:3: Type '{{Closure_[0-9]+}}' does not implement trait 'Sync' required by parameter 'F': a call of the closure can write `r`, a value that it captures, so two tasks cannot call it at the same time
+fn a_closure_that_holds_a_mut_reference() -> void {
+  let numbers = some_numbers();
+  let mut t = Tensor<f32, [4]>::fill(0.0);
+  let r = &mut t;
+  let _r : Result<Vec<i64>, RunJobsError> = run_jobs(&numbers, 4, | job : &i64 | -> i64 {
+    add_one(r);
+    *job
+  });
+}
+
+fn main() -> i32 {
+  return 0;
+}

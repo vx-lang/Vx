@@ -8,8 +8,8 @@
 // A type with an invariant, for the fixtures that use its fields from another file.
 import std::vec;
 
-struct Counter {
-  value : i64,
+pub struct Counter {
+  pub value : i64,
 }
 
 impl Counter {
@@ -19,11 +19,11 @@ impl Counter {
   }
 }
 
-struct Interval {
-  lo : i64,
-  hi : i64,
-  count : Counter,
-  items : Vec<i64>,
+pub struct Interval {
+  pub get lo : i64,
+  pub get hi : i64,
+  pub get count : Counter,
+  pub get items : Vec<i64>,
 
   invariant 0i64 <= lo && lo <= hi,
 }

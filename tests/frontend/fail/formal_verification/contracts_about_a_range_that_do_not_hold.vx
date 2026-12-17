@@ -1,0 +1,81 @@
+//===- contracts_about_a_range_that_do_not_hold.vx - Vx Compiler ----*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Contracts about each number of a range, `range(a, b).all(..)`, that the prover must refuse.
+// `contracts_about_each_number_of_a_range.vx` has the ones that it proves.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: Error[E8001] {{.*}} Function '_outside' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_any_is_not_each' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_parameter_hides_a_const' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_variable_hides_a_const' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_inner_hides_outer' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_empty_gives_no_fact' cannot prove postcondition
+// CHECK: Error[E8006] {{.*}}.vx:76:10: this call to '_needs' may not meet its precondition
+
+import core::iter;
+
+const M : i64 = 4;
+
+// The range ends before `a[3]`.
+fn _outside(a : &Tensor<i64, [4]>) -> i64
+requires range(0, 3).all(| i : i64 | a[i as usize] < 10)
+ensures return < 10 {
+  return a[3];
+}
+
+// Some element is 0, but not each one.
+fn _any_is_not_each(a : &Tensor<i64, [4]>) -> i64
+requires range(0, 4).any(| i : i64 | a[i as usize] == 0)
+ensures return == 0 {
+  return a[0];
+}
+
+// The parameter `M` hides the `const` of that name, so the range has only 2 numbers.
+fn _parameter_hides_a_const(a : &Tensor<i64, [4]>, M : i64) -> i64
+requires M == 2
+requires range(0, M).all(| i : i64 | a[i as usize] < 10)
+ensures return < 10 {
+  return a[3];
+}
+
+// In a body, a variable hides the `const` of its name too.
+fn _variable_hides_a_const(a : &Tensor<i64, [4]>) -> i64
+ensures return < 10 {
+  let M : i64 = 2;
+  assert(range(0, M).all(| i : i64 | a[i as usize] < 10), "the first M elements are below 10");
+  return a[3];
+}
+
+// The inner `i` hides the outer one, so no fact is about `a[0]`.
+fn _inner_hides_outer(a : &Tensor<i64, [8]>) -> i64
+requires range(0, 2).all(| i : i64 | range(5, 6).all(| i : i64 | a[i as usize] < 10))
+ensures return < 10 {
+  return a[0];
+}
+
+// A range with no numbers gives no fact.
+fn _empty_gives_no_fact(a : &Tensor<i64, [4]>) -> i64
+requires range(2, 2).all(| i : i64 | a[i as usize] == 1)
+ensures return == 1 {
+  return a[2];
+}
+
+fn _needs(a : &Tensor<i64, [4]>) -> i64
+requires range(0, 4).all(| i : i64 | a[i as usize] < 10) {
+  return 0;
+}
+
+// The caller knows nothing about `a[3]`.
+fn _calls_needs(a : &Tensor<i64, [4]>) -> i64
+requires range(0, 3).all(| i : i64 | a[i as usize] < 10) {
+  return _needs(a);
+}
+
+fn main() -> i32 {
+  return 0;
+}

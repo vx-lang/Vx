@@ -9,11 +9,11 @@
 // uses each name where only a top-level use should be renamed.
 import core::iter;
 
-struct Count {
+pub struct Count {
   count : i64,
 }
 
-enum Kind {
+pub enum Kind {
   Count,
   Other,
 }

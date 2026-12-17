@@ -48,6 +48,9 @@ pub struct SmtProver {
     bit_facts: bool,
     /// The goal has a bit-vector form.
     goal_has_bits: bool,
+    /// The name of each element that a fact reads, by its base and the SMT term of its index:
+    /// `|a[i]|` is the element `i` of `|a|`. Two indexes with one value read one element.
+    elements: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
 }
 
 /// Why `SmtProver::prove` gave no answer.
@@ -105,6 +108,7 @@ impl SmtProver {
             bit_goal: false,
             bit_facts: false,
             goal_has_bits: false,
+            elements: std::collections::BTreeMap::new(),
         }
     }
 
@@ -173,7 +177,10 @@ impl SmtProver {
     /// `renumbering`, and the declarations are in the order of their names.
     fn script_body(&self) -> Result<String, String> {
         let sorts = self.resolve_sorts()?;
-        let names = renumbering(&self.declarations, &self.assertions);
+        let assertions: Vec<String> = (self.assertions.iter().cloned())
+            .chain(self.equal_index_facts())
+            .collect();
+        let names = renumbering(&self.declarations, &assertions);
         let mut declarations: Vec<(String, &String)> = self
             .declarations
             .iter()
@@ -191,7 +198,7 @@ impl SmtProver {
                 body.push_str(&format!("(assert (<= {lo} {decl} {hi}))\n"));
             }
         }
-        for assertion in &self.assertions {
+        for assertion in &assertions {
             body.push_str(&format!("(assert {})\n", rename(assertion, &names)));
         }
         Ok(body)
@@ -309,6 +316,33 @@ impl SmtProver {
     /// Whether `smt`, a term that the caller built from `lower_term`, is one of the facts.
     pub fn has_fact(&self, smt: &str) -> bool {
         self.assertions.iter().any(|a| a == smt)
+    }
+
+    /// For each two elements of one base, `i == j => a[i] == a[j]`. A write to a variable ends
+    /// each fact that names it, so the elements of one base in a query are of one value of it.
+    /// Two different constants are never equal, so their elements need no fact.
+    fn equal_index_facts(&self) -> Vec<String> {
+        let mut facts = Vec::new();
+        for elements in self.elements.values() {
+            let elements: Vec<(&String, &String)> = elements.iter().collect();
+            for (k, (i, a)) in elements.iter().enumerate() {
+                for (j, b) in &elements[k + 1..] {
+                    let constants =
+                        smt_constant_magnitude(i).is_some() && smt_constant_magnitude(j).is_some();
+                    if a != b && !constants {
+                        facts.push(format!("(=> (= {i} {j}) (= {a} {b}))"));
+                    }
+                }
+            }
+        }
+        facts
+    }
+
+    /// Make the range of `ty` a fact about `name`, when `ty` says that it is one.
+    fn add_range(&mut self, name: &str, ty: Option<(ElementType, bool)>) {
+        if let Some((ty, true)) = ty {
+            self.ranges.insert(name.to_string(), ty);
+        }
     }
 
     /// `exact`, an integer `+`, `-` or `*`, with the result the machine gives. A `usize` operation
@@ -482,17 +516,12 @@ impl SmtProver {
                 Ok(id.name.to_string())
             }
             Expr::Identifier(id) => {
-                let ranged = match type_of(expr) {
-                    Some((ty, ranged)) => {
-                        expect(want, Sort::Int)?;
-                        ranged.then_some(ty)
-                    }
-                    None => None,
-                };
-                let name = self.name(&id.name.replace(".", "_"), want)?;
-                if let Some(ty) = ranged {
-                    self.ranges.insert(name.clone(), ty);
+                let ty = type_of(expr);
+                if ty.is_some() {
+                    expect(want, Sort::Int)?;
                 }
+                let name = self.name(&id.name.replace(".", "_"), want)?;
+                self.add_range(&name, ty);
                 Ok(name)
             }
             Expr::BinaryOp(b) => {
@@ -522,6 +551,18 @@ impl SmtProver {
                     BinaryOp::Mul => "*",
                     _ => return Err(format!("the `{:?}` operator", b.op)),
                 };
+                // An operation on two constants is a constant when the type holds the result, so
+                // that the element `a[3 + 1]` has the name of `a[4]`.
+                if let (Some(a), Some(c), Some(t)) = (smt_integer(&lhs), smt_integer(&rhs), &ty) {
+                    let exact = match b.op {
+                        BinaryOp::Add => a.checked_add(c),
+                        BinaryOp::Sub => a.checked_sub(c),
+                        _ => a.checked_mul(c),
+                    };
+                    if let Some(exact) = exact.filter(|e| type_holds(t, *e)) {
+                        return Ok(smt_number(exact));
+                    }
+                }
                 if b.op == BinaryOp::Mul
                     && smt_constant_magnitude(&lhs).is_none()
                     && smt_constant_magnitude(&rhs).is_none()
@@ -608,19 +649,31 @@ impl SmtProver {
             // in SMT, so it cannot be the name of a variable: `p_x` was both.
             Expr::MemberAccess(m) => {
                 let base = self.lower_expr(&m.base, type_of, None, None)?;
-                let want = want.or(type_of(expr).map(|_| Sort::Int));
-                self.name(&format!("{}.{}", base.replace('|', ""), m.member), want)
+                let ty = type_of(expr);
+                let want = want.or(ty.as_ref().map(|_| Sort::Int));
+                let name = self.name(&format!("{}.{}", base.replace('|', ""), m.member), want)?;
+                self.add_range(&name, ty);
+                Ok(name)
             }
             Expr::IndexAccess(i) => {
                 let base = self.lower_expr(&i.base, type_of, None, None)?;
                 let index = self.lower_expr(&i.index, type_of, None, Some(Sort::Int))?;
                 // For now, treat array indexing as a flattened variable (e.g. a_0).
                 // Full theory of arrays would require (select a 0).
-                let want = want.or(type_of(expr).map(|_| Sort::Int));
-                self.name(
+                let ty = type_of(expr);
+                let want = want.or(ty.as_ref().map(|_| Sort::Int));
+                let name = self.name(
                     &format!("{}[{}]", base.replace('|', ""), index.replace('|', "")),
                     want,
-                )
+                )?;
+                self.add_range(&name, ty);
+                // The elements of one base have one sort, as `equal_index_facts` compares them.
+                let elements = self.elements.entry(base).or_default();
+                if let Some(other) = elements.values().next().filter(|o| **o != name) {
+                    self.same_sort.push((name.clone(), other.clone()));
+                }
+                elements.insert(index, name.clone());
+                Ok(name)
             }
             Expr::Topology(t) => {
                 let name = match &t.top {
@@ -671,6 +724,14 @@ impl SmtProver {
                 expect(want, Sort::Int)?;
                 let value =
                     self.lower_expr(&c.expr, type_of, Some(from.clone()), Some(Sort::Int))?;
+                // The value of a call is `$call_N as T`, and it is a value of the return type `T`.
+                if matches!(&*c.expr, Expr::Identifier(id) if id.name.starts_with("$call_")) {
+                    self.add_range(&value, Some((from.clone(), true)));
+                }
+                // A constant that `to` holds keeps its value: `3i64 as usize` is 3.
+                if smt_integer(&value).is_some_and(|v| type_holds(&to, v)) {
+                    return Ok(value);
+                }
                 if keeps_every_value(&from, &to) {
                     Ok(value)
                 } else if to == ElementType::USize {
@@ -683,6 +744,18 @@ impl SmtProver {
                     wrap(value, Some(to))
                 }
             }
+            Expr::FunctionCall(c) if matches!(c.name.as_ref(), "$all" | "$any") => Err(
+                "`range(a, b).all(..)` or `.any(..)` under `||` or `!`, which the prover reads only \
+                 as a whole fact or goal, or under `&&`"
+                    .to_string(),
+            ),
+            Expr::MethodCall(m) if matches!(m.method_name.as_ref(), "all" | "any") => Err(format!(
+                "`.{}(..)`, which the prover reads only as `range(a, b).{}(..)` with constant \
+                 `a` and `b`, and at most {} numbers in all",
+                m.method_name,
+                m.method_name,
+                crate::hir::check::range_quantifiers::MAX_RANGE_FACTS
+            )),
             _ => Err(format!("a `{}` expression", kind_name(expr))),
         }
     }
@@ -697,6 +770,8 @@ const NUMBERED_NAMES: &[&str] = &[
     "$body_",
     "$call_",
     "$old_",
+    "$witness_",
+    "$gone_",
     "discarded.",
     "overflow.undefined.",
     "quotient.undefined.",
@@ -977,6 +1052,37 @@ fn solver_result(result: &str, successful_exit: bool) -> Result<bool, String> {
              {Z3_STEP_LIMIT} steps"
         )),
         _ => Err(format!("Unexpected z3 output: {result}")),
+    }
+}
+
+/// The value of `smt` when it is an integer constant, `5` or `(- 5)`.
+fn smt_integer(smt: &str) -> Option<i128> {
+    match smt.strip_prefix("(- ").and_then(|s| s.strip_suffix(')')) {
+        Some(digits) if is_decimal_digits(digits) => digits.parse::<i128>().ok()?.checked_neg(),
+        _ if is_decimal_digits(smt) => smt.parse().ok(),
+        _ => None,
+    }
+}
+
+/// `value` as an SMT term.
+fn smt_number(value: i128) -> String {
+    match value < 0 {
+        true => format!("(- {})", value.unsigned_abs()),
+        false => value.to_string(),
+    }
+}
+
+/// Whether the integer type `ty` holds `value`. A `usize` holds 0 to `i64::MAX`.
+fn type_holds(ty: &ElementType, value: i128) -> bool {
+    let Some(bits) = ty.int_bits().filter(|_| *ty != ElementType::Bool) else {
+        return false;
+    };
+    match ty {
+        ElementType::USize => (0..=i128::from(i64::MAX)).contains(&value),
+        t if t.is_signed_int() => {
+            bits >= 128 || (-(1i128 << (bits - 1))..1i128 << (bits - 1)).contains(&value)
+        }
+        _ => value >= 0 && (bits >= 127 || value < 1i128 << bits),
     }
 }
 
@@ -1465,6 +1571,15 @@ pub fn to_source(e: &Expr) -> Option<String> {
             to_source(&i.index)?
         ),
         Expr::AsCast(c) => format!("{} as {}", operand_source(&c.expr, UNARY)?, c.target_ty),
+        Expr::FunctionCall(_) => {
+            let q = crate::hir::check::range_quantifiers::quantifier(e)?;
+            let method = if q.all { "all" } else { "any" };
+            format!(
+                "range({}, {}).{method}(..)",
+                to_source(q.at)?,
+                to_source(q.end)?
+            )
+        }
         _ => return None,
     })
 }
@@ -1544,6 +1659,72 @@ pub fn unreachable_fact() -> Expr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Times each query in the folder `VX_BENCH_QUERIES` as `prove` asks it: z3 in a new process,
+    /// and the solver written in Vx in a new session, with the check of vxc and with no cache.
+    /// Prints one `csv,` line for each query and solver: the file, the logic, the solver, the
+    /// microseconds and the answer. `VX_BENCH_ORDER` gives the order of the two solvers.
+    #[test]
+    #[ignore = "timing of z3 and the solver written in Vx; benchmarks/smt_solver/prover_queries.py runs it"]
+    fn bench_queries_against_z3() {
+        use crate::hir::vx_solver::{Answer, Session};
+        let folder = std::env::var("VX_BENCH_QUERIES").expect("set VX_BENCH_QUERIES to a folder");
+        let order = std::env::var("VX_BENCH_ORDER").unwrap_or("z3,vx".into());
+        let mut files: Vec<_> = std::fs::read_dir(&folder)
+            .expect("cannot read the folder of VX_BENCH_QUERIES")
+            .map(|e| {
+                e.expect("cannot read the folder of VX_BENCH_QUERIES")
+                    .path()
+            })
+            .filter(|p| p.extension().is_some_and(|x| x == "smt2"))
+            .collect();
+        files.sort();
+        assert!(!files.is_empty(), "{folder} has no .smt2 file");
+        for path in &files {
+            let text = std::fs::read_to_string(path).expect("cannot read a query");
+            // A query of `VX_SOLVER_QUERIES` has its options and its logic, then its body.
+            let (_, rest) = text
+                .split_once("(set-logic ")
+                .expect("a query has a set-logic");
+            let (logic, rest) = rest.split_once(")\n").expect("a query has a set-logic");
+            let body = rest
+                .split("(check-sat)")
+                .next()
+                .expect("a query has a body");
+            let name = path
+                .file_stem()
+                .expect("a file has a name")
+                .to_string_lossy();
+            for which in order.split(',') {
+                let start = std::time::Instant::now();
+                let answer = if which == "z3" {
+                    let script = format!(
+                        "(set-option :rlimit {Z3_STEP_LIMIT})\n(set-logic {logic})\n{body}(check-sat)\n"
+                    );
+                    match prove_with_z3(&script).expect("z3 did not answer").1 {
+                        Ok(true) => "sat",
+                        Ok(false) => "unsat",
+                        Err(_) => "unknown",
+                    }
+                } else {
+                    let mut session = Session::open().expect("build the library first");
+                    let preamble = vx_preamble(logic);
+                    assert!(
+                        session.run(&preamble).is_empty(),
+                        "{name}: the preamble failed"
+                    );
+                    match session.check_uncached(&preamble, body) {
+                        Ok(Answer::Sat(_)) => "sat",
+                        Ok(Answer::Unsat) => "unsat",
+                        Ok(Answer::Unknown) => "unknown",
+                        Err(_) => "rejected",
+                    }
+                };
+                let us = start.elapsed().as_secs_f64() * 1e6;
+                println!("csv,{name},{logic},{which},{us:.1},{answer}");
+            }
+        }
+    }
 
     #[test]
     fn literal_defaults_do_not_type_unknown_variables() {

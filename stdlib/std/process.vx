@@ -28,7 +28,7 @@ extern {
 /// The right to start other programs. Only this file can make a `Processes`, and a program gets
 /// one in its `Root` (`std::root`). A function that gets a `&Processes` uses it during the call
 /// and cannot keep it.
-struct Processes {
+pub struct Processes {
   invariant true,
 }
 
@@ -39,7 +39,7 @@ pkg unsafe fn processes_of_the_program() -> Processes {
 }
 
 /// Why `Processes::run` gave no exit code.
-enum ProcessError {
+pub enum ProcessError {
   // The program did not start. No program has the name, the file is not a program, or the name
   // or an argument holds a NUL byte.
   NotStarted,

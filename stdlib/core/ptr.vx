@@ -206,7 +206,7 @@ pub fn is_null_mut<T>(p : *mut T) -> bool {
 
 /// A `*mut T` that is never null. It copies, as a raw pointer does. It has an invariant, so only
 /// code in this file can build one from its field. That keeps a null pointer out of it.
-struct NonNull<T> {
+pub struct NonNull<T> {
   ptr : *mut T,
 
   invariant true,

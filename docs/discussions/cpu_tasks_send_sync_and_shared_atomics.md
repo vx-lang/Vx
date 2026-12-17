@@ -46,9 +46,14 @@ fork to the join (C3). So:
 - a task that writes a local, or holds `&mut` to it, excludes every other access to it until the
   join. That includes the code of the `tasks` block after the `spawn`. A task that uses a `&mut`
   local, or a struct or a tuple that holds a `&mut`, can write through it, so it writes the local.
+  A task that calls a closure that can write what it captures writes the closure (S4).
 - a task in a loop is a new part on each pass. A `&mut` that it takes conflicts with the task of
   the next pass, so it is an error. A value that each pass moves into its own task is valid.
 - a task may move a value of the function into itself. The function cannot use it again.
+- a task that uses a reference, or a value that holds one, also borrows what it points at until
+  the join: `t` after `let r = &mut t;`.
+- the value of a task can hold a reference, as in `spawn { view(&t) }`. Then the value of
+  `join()`, and of a `tasks` block that ends with it, borrows `t`, as the value of a call does.
 - a task copies a `Copy` value that it only reads, at the fork (T4). Then the copy needs `Send`,
   and the variable may end before the task does. So this is valid:
   `for i in 0..n { spawn { work(i) }; }`. A copied reference keeps what it points at borrowed
@@ -98,8 +103,11 @@ unsafe impl<T : Sync> Sync for Vec<T> {}
 `unsafe` says that the compiler cannot check the claim. Vx needs no opt-out (`impl !Send`): a type
 that must not cross tasks holds a raw pointer, and does not opt in.
 
-**S4. Closures.** A closure is `Send` when every value that it captures is `Send`. The body that
-writes the closure knows its captures, so this is a local fact. A closure type in a signature
+**S4. Closures.** A closure is `Send` when every value that it captures is `Send`. A closure can
+write what it captures when its body changes a captured local, or when a captured value holds a
+`&mut`. A call of such a closure borrows it as mutable, and such a closure is not `Sync`. Any other
+closure is `Sync` when every value that it captures is `Sync`. The body that writes the closure
+knows its captures, so this is a local fact. A closure type in a signature
 (`|i32| -> i32`) is neither `Send` nor `Sync`, because the signature does not say what it
 captures. This keeps the rule that a signature is the whole contract.
 
