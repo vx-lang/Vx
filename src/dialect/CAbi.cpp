@@ -279,6 +279,7 @@ LogicalResult adaptWasmSizes(ModuleOp module, SymbolTable &symbols,
     }
     args.push_back(arg);
   }
+  assert(fits && "each adapted C function takes at least one size");
   LLVM::CondBrOp::create(b, fits, call, ValueRange{}, overflow, ValueRange{});
   b.setInsertionPointToEnd(overflow);
   Value error =

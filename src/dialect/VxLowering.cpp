@@ -8374,11 +8374,9 @@ static Value allocateHostBlock(OpBuilder &b, Location loc, ModuleOp module,
     Value one = b.create<arith::ConstantIntOp>(loc, i64, 1);
     Value allOnes = b.create<arith::ConstantIntOp>(loc, i64, -1);
     Value mask = b.create<arith::SubIOp>(loc, align, one);
-    // Keep an overflowing round-up above UINT32_MAX until the checked
-    // allocator adapter sees it. Wrapping it to zero would allocate too little.
-    Value sum = isWasm32Host(module)
-                    ? LLVM::UAddSat::create(b, loc, bytes, mask).getResult()
-                    : arith::AddIOp::create(b, loc, bytes, mask).getResult();
+    // A size near 2^64, such as -1, must not wrap to 0 and get a small block.
+    // A saturated size is too large, so aligned_alloc gives null.
+    Value sum = LLVM::UAddSat::create(b, loc, bytes, mask);
     Value rounded = b.create<arith::AndIOp>(
         loc, sum, b.create<arith::XOrIOp>(loc, mask, allOnes));
     return callCFunction(b, loc,
@@ -17181,6 +17179,8 @@ struct LibcExternsToLLVMPass
               b, op->getLoc(), address.getType(), ptr);
           address.replaceAllUsesWith(cast.getResult(0));
         } else {
+          // An llvm.mlir.addressof names the symbol, so it finds the new
+          // function once the old declaration is gone.
           continue;
         }
         op->erase();

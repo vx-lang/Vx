@@ -1,0 +1,14 @@
+// `alloc` from `std::alloc` gives null for a size of -1, at any alignment. Above 16 bytes of
+// alignment, the size is rounded up to a multiple of the alignment for `aligned_alloc`. The
+// round-up must not wrap -1 to 0, because `aligned_alloc` can give a real block for 0 bytes.
+import core::ptr;
+import std::alloc;
+
+fn main() -> i32 {
+  let small : *mut i8 = alloc(-1, 8);
+  let large : *mut i8 = alloc(-1, 64);
+  println!("{} {}", is_null_mut(small), is_null_mut(large));
+  return 0;
+}
+
+// EXPECT: true true
