@@ -559,7 +559,7 @@ impl<'a> TypeChecker<'a> {
         assert_eq!(breaks.len(), reads.len());
         assert_eq!(continues.len(), reads.len());
         assert_eq!(bare_block.len(), reads.len());
-        BlockUses {
+        let mut uses = BlockUses {
             last_use,
             declared_from,
             header_reads: HashSet::new(),
@@ -569,7 +569,10 @@ impl<'a> TypeChecker<'a> {
             breaks,
             continues,
             bare_block,
-        }
+            ..Default::default()
+        };
+        uses.index();
+        uses
     }
 
     /// Whether `expr` is a bare block or branch with no sibling expression around it.

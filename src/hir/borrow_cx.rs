@@ -179,6 +179,13 @@ pub(crate) struct BlockUses {
     pub(crate) breaks: Vec<bool>,
     pub(crate) continues: Vec<bool>,
     pub(crate) bare_block: Vec<bool>,
+    /// Indexes of the same, so that a query does not scan the block. For each variable, the
+    /// statements in `reads` that read it and the statements in `assigns` that give it a new
+    /// value, in order. For each statement, the first statement at or after it that can
+    /// `break` or `continue`, or `usize::MAX`.
+    pub(crate) read_at: HashMap<Symbol, Vec<usize>>,
+    pub(crate) assign_at: HashMap<Symbol, Vec<usize>>,
+    pub(crate) next_jump: Vec<usize>,
 }
 
 /// The first statement in a range of a block that names a variable.
@@ -191,24 +198,51 @@ enum NextUse {
 }
 
 impl BlockUses {
-    fn next_use(&self, name: &str, range: std::ops::Range<usize>) -> NextUse {
-        for i in range {
-            if self.reads[i].contains(name) {
-                return NextUse::Read;
-            }
-            if self.assigns[i].as_deref() == Some(name) {
-                return NextUse::NewValue(i);
+    /// Fill `read_at`, `assign_at` and `next_jump` from `reads`, `assigns`, `breaks` and
+    /// `continues`.
+    pub(crate) fn index(&mut self) {
+        for (i, names) in self.reads.iter().enumerate() {
+            for name in names {
+                self.read_at.entry(name.clone()).or_default().push(i);
             }
         }
-        NextUse::Neither
+        for (i, name) in self.assigns.iter().enumerate() {
+            if let Some(name) = name {
+                self.assign_at.entry(name.clone()).or_default().push(i);
+            }
+        }
+        self.next_jump = vec![usize::MAX; self.reads.len()];
+        for i in (0..self.reads.len()).rev() {
+            self.next_jump[i] = if self.breaks[i] || self.continues[i] {
+                i
+            } else {
+                self.next_jump.get(i + 1).copied().unwrap_or(usize::MAX)
+            };
+        }
+    }
+
+    fn next_use(&self, name: &str, range: std::ops::Range<usize>) -> NextUse {
+        let first_in = |at: Option<&Vec<usize>>| {
+            let at = at?;
+            at.get(at.partition_point(|&i| i < range.start))
+                .copied()
+                .filter(|&i| i < range.end)
+        };
+        match (
+            first_in(self.read_at.get(name)),
+            first_in(self.assign_at.get(name)),
+        ) {
+            (Some(read), assign) if assign.is_none_or(|a| read <= a) => NextUse::Read,
+            (_, Some(assign)) => NextUse::NewValue(assign),
+            _ => NextUse::Neither,
+        }
     }
 
     /// Whether a statement in `range` can `break` or `continue`, and so skip the statements
     /// after it.
     fn jumps_in(&self, range: std::ops::RangeInclusive<usize>) -> bool {
-        range
-            .into_iter()
-            .any(|i| self.breaks[i] || self.continues[i])
+        let (start, end) = range.into_inner();
+        start <= end && self.next_jump.get(start).is_some_and(|&k| k <= end)
     }
 }
 
@@ -1381,6 +1415,127 @@ impl BorrowCx {
                     self.active_borrows.remove(base);
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A block where statement `i` reads the names in `reads[i]`, gives a new value to
+    /// `assigns[i]`, and can `break` when `jumps[i]` is true.
+    fn block(reads: &[&[&str]], assigns: &[Option<&str>], jumps: &[bool]) -> BlockUses {
+        let mut uses = BlockUses {
+            reads: reads
+                .iter()
+                .map(|names| names.iter().map(|&n| n.into()).collect())
+                .collect(),
+            assigns: assigns.iter().map(|a| a.map(Into::into)).collect(),
+            breaks: jumps.to_vec(),
+            continues: vec![false; jumps.len()],
+            ..Default::default()
+        };
+        uses.index();
+        uses
+    }
+
+    /// The answer of `next_use` from a scan of every statement in `range`.
+    fn next_use_by_scan(uses: &BlockUses, name: &str, range: std::ops::Range<usize>) -> NextUse {
+        for i in range {
+            if uses.reads[i].contains(name) {
+                return NextUse::Read;
+            }
+            if uses.assigns[i].as_deref() == Some(name) {
+                return NextUse::NewValue(i);
+            }
+        }
+        NextUse::Neither
+    }
+
+    /// Checks `next_use` and `jumps_in` against a scan for every range in `uses`.
+    fn agrees_with_a_scan(uses: &BlockUses) {
+        let len = uses.reads.len();
+        for start in 0..=len {
+            for end in 0..=len {
+                for name in ["r", "x", "unused"] {
+                    if start <= end {
+                        assert!(
+                            uses.next_use(name, start..end)
+                                == next_use_by_scan(uses, name, start..end),
+                            "next_use({name}, {start}..{end})"
+                        );
+                    }
+                }
+                if end < len {
+                    let scan = (start..=end).any(|i| uses.breaks[i] || uses.continues[i]);
+                    assert_eq!(
+                        uses.jumps_in(start..=end),
+                        scan,
+                        "jumps_in({start}..={end})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn next_use_and_jumps_in_agree_with_a_scan_of_the_block() {
+        // Statement 1 reads `r` and gives it a new value, so the read comes first.
+        agrees_with_a_scan(&block(
+            &[&["x"], &["r"], &[], &["x", "r"], &[], &["r"]],
+            &[Some("r"), Some("r"), Some("x"), None, Some("r"), None],
+            &[true, false, false, true, false, true],
+        ));
+        // No statement can jump, and none reads or assigns `r`.
+        agrees_with_a_scan(&block(&[&["x"], &[]], &[None, Some("x")], &[false, false]));
+        // An empty block.
+        agrees_with_a_scan(&block(&[], &[], &[]));
+        // Blocks made from a fixed sequence of numbers, so each run checks the same blocks.
+        let mut seed = 12345u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
+            (seed >> 16) % 4
+        };
+        for _ in 0..50 {
+            let len = 9;
+            let names: Vec<&[&str]> = (0..len)
+                .map(|_| match next() {
+                    0 => &[][..],
+                    1 => &["r"][..],
+                    2 => &["x"][..],
+                    _ => &["r", "x"][..],
+                })
+                .collect();
+            let assigns: Vec<Option<&str>> = (0..len)
+                .map(|_| match next() {
+                    0 => Some("r"),
+                    1 => Some("x"),
+                    _ => None,
+                })
+                .collect();
+            let jumps: Vec<bool> = (0..len).map(|_| next() == 0).collect();
+            agrees_with_a_scan(&block(&names, &assigns, &jumps));
+        }
+    }
+
+    #[test]
+    fn queries_on_a_long_block_with_one_late_read() {
+        // `r = &x` at statement 0, then reads of `x`, then one read of `r` at the end. The
+        // checker asks whether `r` is used later at each read of `x`. A scan of the block for
+        // each query makes this quadratic in the length of the block.
+        let len = 20_000;
+        let mut reads: Vec<&[&str]> = vec![&["x"]; len];
+        reads[len - 1] = &["r"];
+        let mut assigns = vec![None; len];
+        assigns[0] = Some("r");
+        let mut jumps = vec![false; len];
+        jumps[len / 2] = true;
+        let uses = block(&reads, &assigns, &jumps);
+        for i in 1..len - 1 {
+            assert!(uses.next_use("r", i..len) == NextUse::Read, "{i}");
+            assert!(uses.next_use("r", 0..i) == NextUse::NewValue(0), "{i}");
+            assert_eq!(uses.jumps_in(i..=len - 1), i <= len / 2, "{i}");
         }
     }
 }
