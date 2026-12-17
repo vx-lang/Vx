@@ -45,7 +45,9 @@ fn main() -> i32 {
   let mut v = Vec<Item>::new();
   let mut a = Vec<i32>::new();
   let _x = a.push(7);
-  let _pushed = v.push(Item { a: a, b: 7 });
+  let _pushed = v.push(Item {
+    a: a, b: 7
+  });
   println!(
     "{} {} {} {} {}",
     item(&v, 0).a.get(0),
