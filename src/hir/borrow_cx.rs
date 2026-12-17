@@ -181,6 +181,38 @@ pub(crate) struct BlockUses {
     pub(crate) bare_block: Vec<bool>,
 }
 
+/// The first statement in a range of a block that names a variable.
+#[derive(PartialEq, Eq)]
+enum NextUse {
+    Read,
+    /// The statement at this index gives the variable a new value without reading it.
+    NewValue(usize),
+    Neither,
+}
+
+impl BlockUses {
+    fn next_use(&self, name: &str, range: std::ops::Range<usize>) -> NextUse {
+        for i in range {
+            if self.reads.get(i).is_some_and(|r| r.contains(name)) {
+                return NextUse::Read;
+            }
+            if self.assigns.get(i).and_then(|a| a.as_deref()) == Some(name) {
+                return NextUse::NewValue(i);
+            }
+        }
+        NextUse::Neither
+    }
+
+    /// Whether a statement in `range` can `break` or `continue`, and so skip the statements
+    /// after it.
+    fn jumps_in(&self, range: std::ops::RangeInclusive<usize>) -> bool {
+        range.into_iter().any(|i| {
+            self.breaks.get(i).copied().unwrap_or(false)
+                || self.continues.get(i).copied().unwrap_or(false)
+        })
+    }
+}
+
 /// What a loop's `break`s carry out of it and its `continue`s carry into its next pass: the
 /// moved marks, joined over every such statement.
 #[derive(Default, Clone)]
@@ -309,10 +341,12 @@ impl BorrowCx {
     /// Whether `name` is still used after the statement being checked. The NLL predicate the
     /// dead-borrow sweep turns on.
     ///
-    /// The blocks are searched from the innermost out. A block that names `name` in a later
-    /// statement answers yes. A block that declares `name` ends the search, since no block
-    /// around it can see that variable. A loop body that names a variable from outside it
-    /// answers yes too, because its next pass names it again.
+    /// The blocks are searched from the innermost out. A block that reads `name` in a later
+    /// statement answers yes. A later statement that gives `name` a new value first answers no,
+    /// unless a `break` or a `continue` can skip it. A block that declares `name` ends the
+    /// search, since no block around it can see that variable. A loop body that reads a
+    /// variable from outside it before giving it a new value answers yes too, because its next
+    /// pass reads it again.
     pub(crate) fn is_variable_used_after(&self, name: &str) -> bool {
         self.variable_used_after_in(name, self.block_count())
     }
@@ -353,10 +387,7 @@ impl BorrowCx {
             .zip(&self.current_stmt_idx);
         for (block, &current_idx) in blocks.rev() {
             let declared_from = block.declared_from.get(name).copied();
-            if declared_from.is_some_and(|from| current_idx >= from) {
-                return block.last_use.get(name).is_some_and(|&u| u > current_idx);
-            }
-            if let Some(limit) = declared_from {
+            if let Some(limit) = declared_from.filter(|&from| current_idx < from) {
                 let limit = limit.min(block.reads.len());
                 let from = (current_idx + 1).min(limit);
                 if block.reads[from..limit].iter().any(|r| r.contains(name)) {
@@ -370,11 +401,37 @@ impl BorrowCx {
                 }
                 continue;
             }
-            let last_use = block.last_use.get(name);
-            if last_use.is_some_and(|&u| u > current_idx) {
-                return true;
+            let declares = declared_from.is_some();
+            if block.reads.is_empty() {
+                // A block with no statements, such as the head of an `if` or a `match`.
+                let last_use = block.last_use.get(name);
+                if last_use.is_some_and(|&u| u > current_idx) {
+                    return true;
+                }
+                if declares {
+                    return false;
+                }
+                if block.is_loop && last_use.is_some() {
+                    return true;
+                }
+                continue;
             }
-            if block.is_loop && last_use.is_some() {
+            let end = block.reads.len();
+            match block.next_use(name, (current_idx + 1).min(end)..end) {
+                NextUse::Read => return true,
+                // The old value is dead, unless a `break` or a `continue` can skip the new one.
+                NextUse::NewValue(j) => return !declares && block.jumps_in(current_idx..=j),
+                NextUse::Neither => {}
+            }
+            if declares {
+                return false;
+            }
+            // The next pass of the loop reads it before it gets a new value.
+            if block.is_loop
+                && block.last_use.contains_key(name)
+                && (block.header_reads.contains(name)
+                    || block.next_use(name, 0..(current_idx + 1).min(end)) == NextUse::Read)
+            {
                 return true;
             }
         }
