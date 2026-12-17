@@ -121,7 +121,7 @@ pub unsafe fn vec_take<T>(data : *mut T, index : i32) -> T {
 pub struct Vec<T> {
   pub get data : *mut T,
   pub get len : i32,
-  capacity : i32,
+  pub get capacity : i32,
 
   invariant 0i32 <= len && len <= capacity,
   invariant valid(data, capacity as i64),
