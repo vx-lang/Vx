@@ -1152,14 +1152,18 @@ impl<'a> TypeChecker<'a> {
                         return true;
                     }
                     let not_kept = self.not_kept_by(fc.name.as_ref());
-                    let held_flow = match flow {
-                        ValuePart::Stored => ValuePart::Stored,
-                        _ => ValuePart::HeldOnly,
-                    };
                     for (i, arg) in fc.args.iter().enumerate() {
                         match summary.flow_of(i) {
                             ArgFlow::Into => self.visit_value_parts_with(arg, flow, visit, skipped),
+                            // Only a reference argument has an outer `&` that the result does
+                            // not keep. Every borrow inside an owned argument is a held one.
                             ArgFlow::HeldOnly => {
+                                let held_flow = match self.check_expr_type_probe(arg) {
+                                    Type::Borrow { .. } if flow != ValuePart::Stored => {
+                                        ValuePart::HeldOnly
+                                    }
+                                    _ => flow,
+                                };
                                 self.visit_value_parts_with(arg, held_flow, visit, skipped)
                             }
                             ArgFlow::NotInResult if Self::param_not_kept(not_kept, i) => {

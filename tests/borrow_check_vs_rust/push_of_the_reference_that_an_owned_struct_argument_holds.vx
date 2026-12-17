@@ -1,0 +1,25 @@
+// `get_p` takes an `R` by value and returns its field `p`. The program pushes
+// `get_p(R { p : &x })` to `v`, so `v` keeps `&x`. The program then assigns `x` and uses `v`.
+//
+// RUST: E0506
+// VX: E4009
+import std::vec;
+
+struct R {
+  p : &i64,
+}
+
+fn get_p(q : R) -> &i64 {
+  return q.p;
+}
+
+fn main() -> i32 {
+  let mut x = 1i64;
+  let mut v = Vec<&i64>::new();
+  v.push(get_p(R {
+    p : &x
+  }));
+  x = 2i64;
+  println!("{}", v.len());
+  return 0;
+}
