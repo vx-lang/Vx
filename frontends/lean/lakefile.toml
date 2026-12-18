@@ -20,7 +20,7 @@ root = "Main"
 supportInterpreter = true
 
 # Builds a program from a syntax tree written by hand, for the tests of the printer and of the
-# build. It goes away when vxlc translates loops.
+# build. It goes away when vxlc translates the tests that use it.
 [[lean_exe]]
 name = "vxlc-fixture"
 root = "FixtureMain"

@@ -1086,10 +1086,10 @@ pub fn libm_log1p_bf16(x : bf16) -> bf16 {
 /// `(-1)^negative * 2^exponent * mantissa`, where the mantissa is the 128-bit integer
 /// `hi * 2^64 + lo`. Normalized when the mantissa is zero or its top bit is set.
 pub struct LibmDyadic128 {
-  negative : bool,
-  exponent : i32,
-  hi : u64,
-  lo : u64,
+  pub negative : bool,
+  pub exponent : i32,
+  pub hi : u64,
+  pub lo : u64,
 }
 
 impl Copy for LibmDyadic128 {}
@@ -7387,12 +7387,12 @@ pub fn libm_exp2_128(dx : f64, hi : i32, idx1 : i64, idx2 : i64) -> f64 {
 /// The reduction `exp2` and its subnormal path share: `k = round(x * 2^12)`, and the fast
 /// pass's `exp_mid` and `lo`.
 pub struct LibmExp2Reduced {
-  hi : i32,
-  idx1 : i64,
-  idx2 : i64,
-  dx : f64,
-  exp_mid : LibmDoubleDouble,
-  lo : f64,
+  pub hi : i32,
+  pub idx1 : i64,
+  pub idx2 : i64,
+  pub dx : f64,
+  pub exp_mid : LibmDoubleDouble,
+  pub lo : f64,
 }
 
 impl Copy for LibmExp2Reduced {}
@@ -9469,12 +9469,12 @@ pub fn libm_exp10_dd(x : f64, kd : f64, exp_mid : LibmDoubleDouble) -> LibmDoubl
 /// The reduction `exp10` and its subnormal path share: `k = round(x * log2(10) * 2^12)`, and
 /// the fast pass's `exp_mid` and `lo`.
 pub struct LibmExp10Reduced {
-  kd : f64,
-  hi : i32,
-  idx1 : i64,
-  idx2 : i64,
-  exp_mid : LibmDoubleDouble,
-  lo : f64,
+  pub kd : f64,
+  pub hi : i32,
+  pub idx1 : i64,
+  pub idx2 : i64,
+  pub exp_mid : LibmDoubleDouble,
+  pub lo : f64,
 }
 
 impl Copy for LibmExp10Reduced {}

@@ -1,0 +1,33 @@
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not vxc -j 2 %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: Error[E8001] at {{.*}}.vx:[[@LINE+10]]:3: Function '_a_false_ensures' cannot prove postcondition
+// CHECK: Error[E8001] at {{.*}}.vx:[[@LINE+16]]:5: Function '_a_return_in_a_branch' cannot prove postcondition
+// CHECK: Error[E8001] at {{.*}}.vx:[[@LINE+23]]:3: Function '_a_write_that_does_not_give_the_ensures' cannot prove postcondition
+//
+// A `return;` in a function that returns `void` ends the function, so each `ensures` must hold
+// there, as at the end of the body. The prover reports each `return;` where an `ensures` does
+// not hold. `ensures_at_a_return_with_no_value.vx` has the ones that hold.
+
+fn _a_false_ensures(x : i64) -> void
+ensures x == 5i64 {
+  return;
+}
+
+fn _a_return_in_a_branch(x : i64, c : bool) -> void
+requires x > 0i64
+ensures x > 10i64 {
+  if c {
+    return;
+  }
+  assert(x > 10i64, "x is big");
+}
+
+fn _a_write_that_does_not_give_the_ensures(t : &mut Tensor<i64, [4]>) -> void
+ensures t[0] == 5i64 {
+  t[0] = 4i64;
+  return;
+}
+
+fn main() -> i32 {
+  return 0;
+}

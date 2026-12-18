@@ -1,0 +1,83 @@
+// RUN: not vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not vxc %s --action emit-mlir -j 2 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not env VX_SOLVER=z3 vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// When the prover cannot prove an `ensures`, E8001 gives the values that the solver found: each
+// fact is true for them, and the `ensures` is false. The `requires` here allow only one set of
+// such values, so both solvers give the same values.
+
+fn positive_part(x : i32) -> i32
+requires x >= -1 && x <= 0
+ensures return > 0 {
+  if x < 0 {
+    return -x;
+  }
+  // CHECK: Error[E8001]
+  // CHECK-SAME: Function 'positive_part' cannot prove postcondition
+  // CHECK-NEXT: note: the facts that the prover has allow these values, and the postcondition is false for them: x = 0, return = 0{{$}}
+  return x;
+}
+
+// The rule for Python's `%` from the pass test a_rule_for_python_remainders_with_the_sign_of_the_divisor.vx,
+// without `q > 0`. The note leaves out the names that vxc made, such as the value of `p % 0`.
+fn python_mod_when_smaller(p : i64, q : i64) -> i64
+requires q == -2
+requires p >= -3 && p < q
+requires (p > 0 && q > 0) || (p < 0 && q < 0)
+ensures return == p {
+  let r = p % q;
+  if (r < 0 && q > 0) || (r > 0 && q < 0) {
+    return r + q;
+  }
+  // CHECK: Error[E8001]
+  // CHECK-SAME: Function 'python_mod_when_smaller' cannot prove postcondition
+  // CHECK-NEXT: note: the facts that the prover has allow these values, and the postcondition is false for them: q = -2, p = -3, r = -1, return = -1{{$}}
+  return r;
+}
+
+struct Pair {
+  a : i32,
+  b : i32,
+}
+
+fn pair_of(x : i32) -> Pair
+requires x == 2
+ensures return.a < return.b {
+  // CHECK: Error[E8001]
+  // CHECK-SAME: Function 'pair_of' cannot prove postcondition
+  // CHECK-NEXT: note: the facts that the prover has allow these values, and the postcondition is false for them: x = 2, return.a = 2, return.b = 2{{$}}
+  return Pair {
+    a: x, b: x
+  };
+}
+
+// The prover leaves out the condition `x > 0.0`. Values that make it false do not show what the
+// program does, so E8001 gives no values.
+fn above_zero(n : i64, x : f32) -> i64
+requires n == 0
+ensures return > 0 {
+  if x > 0.0 {
+    // CHECK: Error[E8001]
+    // CHECK-SAME: Function 'above_zero' cannot prove postcondition
+    // CHECK-NOT: note:
+    return n;
+  }
+  return 1;
+}
+
+// The fact `y == x ^ 1` has a bit-vector form only, and the query with integers leaves it out. Its
+// values can give `y = 200`, so E8001 gives no values.
+fn flip_low_bit(x : u8) -> u8
+requires x < 4
+ensures return < 4 {
+  let y = x ^ 1;
+  // CHECK: Error[E8001]
+  // CHECK-SAME: Function 'flip_low_bit' cannot prove postcondition
+  // CHECK-NOT: note:
+  return y + 1;
+}
+
+// CHECK: Semantic check failed
+fn main() -> i32 {
+  return 0;
+}

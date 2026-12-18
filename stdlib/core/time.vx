@@ -18,8 +18,8 @@ import core::option;
 
 /// A span of time: whole seconds and the nanoseconds past them, always below one second.
 pub struct Duration {
-  secs : u64,
-  nanos : u32,
+  pkg secs : u64,
+  pkg nanos : u32,
 }
 
 impl Copy for Duration {}

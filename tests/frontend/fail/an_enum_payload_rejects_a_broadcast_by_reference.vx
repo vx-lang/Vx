@@ -1,0 +1,32 @@
+//===- an_enum_payload_rejects_a_broadcast_by_reference.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+// CHECK: Error[E4018] at {{.*}}an_enum_payload_rejects_a_broadcast_by_reference.vx:[[@LINE+15]]:22: this is a broadcast, or a view made from one, and the payload of `Grid::Rows` needs the elements of a tensor in one block of memory
+//
+// An enum payload that holds a reference to a tensor cannot store a broadcast.
+
+enum Grid {
+  Rows(&Tensor<f32, [3, 4]>),
+  Empty,
+}
+
+fn main() -> i32 {
+  let row = Tensor<f32, [4]>::fill(1.0);
+
+  let wide = row.broadcast([3, 4]);
+
+  // The payload stores a broadcast by reference.
+  let g = Grid::Rows(&wide);
+
+  match g {
+    Grid::Rows(t) => println!("{}", t[2][1]),
+    Grid::Empty => println!("empty"),
+  }
+
+  return 0;
+}

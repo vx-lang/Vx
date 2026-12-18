@@ -21,6 +21,12 @@
 // but on riscv64 it becomes a branch (`bnez`). `barrier64` shows that `vx.ct_barrier` is an empty
 // assembly statement. A value of 8 bits goes through the 32-bit instructions.
 //
+// A vector takes each lane on its own. On each target it is `(a & m) | (b & ~m)`, and the mask goes
+// through `vx.ct_barrier` 128 bits at a time. On x86-64 and AArch64 each 128 bits go through one
+// vector register. On other targets they go through two general registers of 64 bits each.
+// `select_lanes` has vectors of 128 bits. `barrier_lanes` has a vector of 256 bits, which takes two
+// assembly statements on x86-64 and AArch64, and four on riscv64.
+//
 // RUN: split-file %s %t
 // RUN: vx-opt %t/x86_64.mlir --pass-pipeline="builtin.module(vx-to-llvm)" | mlir-translate --mlir-to-llvmir | llc -O3 | FileCheck %s --check-prefix=X86
 // RUN: vx-opt %t/aarch64.mlir --pass-pipeline="builtin.module(vx-to-llvm)" | mlir-translate --mlir-to-llvmir | llc -O3 | FileCheck %s --check-prefix=ARM
@@ -46,6 +52,20 @@
 // X86: #APP
 // X86-NEXT: #NO_APP
 // X86-NEXT: retq
+// X86-LABEL: select_lanes:
+// X86-NOT: {{^[[:space:]]+j[a-z]*[[:space:]]}}
+// X86: #APP
+// X86-NEXT: #NO_APP
+// X86-NOT: {{^[[:space:]]+j[a-z]*[[:space:]]}}
+// X86: {{^[[:space:]]+v?p?andnp?s?[[:space:]]}}
+// X86-NOT: {{^[[:space:]]+j[a-z]*[[:space:]]}}
+// X86: retq
+// X86-LABEL: barrier_lanes:
+// X86: #APP
+// X86-NEXT: #NO_APP
+// X86-NEXT: #APP
+// X86-NEXT: #NO_APP
+// X86-NEXT: retq
 //
 // ARM-LABEL: select64:
 // ARM-NOT: {{^[[:space:]]+(b|b\.[a-z]+|cbn?z|tbn?z)[[:space:]]}}
@@ -63,6 +83,19 @@
 // ARM-NEXT: //NO_APP
 // ARM-NOT: {{^[[:space:]]+(b|b\.[a-z]+|cbn?z|tbn?z)[[:space:]]}}
 // ARM: ret
+// ARM-LABEL: select_lanes:
+// ARM-NOT: {{^[[:space:]]+(b|b\.[a-z]+|cbn?z|tbn?z)[[:space:]]}}
+// ARM: cmtst
+// ARM-NEXT: //APP
+// ARM-NEXT: //NO_APP
+// ARM-NEXT: bsl
+// ARM-NEXT: ret
+// ARM-LABEL: barrier_lanes:
+// ARM: //APP
+// ARM-NEXT: //NO_APP
+// ARM-NEXT: //APP
+// ARM-NEXT: //NO_APP
+// ARM-NEXT: ret
 //
 // RISCV-LABEL: select64:
 // RISCV-NOT: {{^[[:space:]]+(b[a-z]*|j)[[:space:]]}}
@@ -85,6 +118,25 @@
 // RISCV-NEXT: and
 // RISCV-NEXT: xor
 // RISCV-NEXT: ret
+// RISCV-LABEL: select_lanes:
+// RISCV-NOT: {{^[[:space:]]+(b[a-z]*|j)[[:space:]]}}
+// RISCV: #APP
+// RISCV-NEXT: #NO_APP
+// RISCV-NEXT: #APP
+// RISCV-NEXT: #NO_APP
+// RISCV-NOT: {{^[[:space:]]+(b[a-z]*|j)[[:space:]]}}
+// RISCV: ret
+// RISCV-LABEL: barrier_lanes:
+// RISCV: #APP
+// RISCV-NEXT: #NO_APP
+// RISCV-NEXT: #APP
+// RISCV-NEXT: #NO_APP
+// RISCV-NEXT: #APP
+// RISCV-NEXT: #NO_APP
+// RISCV-NEXT: #APP
+// RISCV-NEXT: #NO_APP
+// RISCV-NOT: {{^[[:space:]]+(b[a-z]*|j)[[:space:]]}}
+// RISCV: ret
 
 //--- x86_64.mlir
 module attributes {llvm.target_triple = "x86_64-unknown-linux-gnu"} {
@@ -100,6 +152,14 @@ module attributes {llvm.target_triple = "x86_64-unknown-linux-gnu"} {
     %r = vx.ct_barrier %x : i64
     llvm.return %r : i64
   }
+  llvm.func @select_lanes(%c: vector<8xi16>, %a: vector<8xi16>, %b: vector<8xi16>) -> vector<8xi16> {
+    %r = vx.ct_select %c, %a, %b : vector<8xi16>
+    llvm.return %r : vector<8xi16>
+  }
+  llvm.func @barrier_lanes(%x: vector<16xi16>) -> vector<16xi16> {
+    %r = vx.ct_barrier %x : vector<16xi16>
+    llvm.return %r : vector<16xi16>
+  }
 }
 
 //--- aarch64.mlir
@@ -111,6 +171,14 @@ module attributes {llvm.target_triple = "aarch64-unknown-linux-gnu"} {
   llvm.func @select8(%c: i8, %a: i8, %b: i8) -> i8 {
     %r = vx.ct_select %c, %a, %b : i8
     llvm.return %r : i8
+  }
+  llvm.func @select_lanes(%c: vector<8xi16>, %a: vector<8xi16>, %b: vector<8xi16>) -> vector<8xi16> {
+    %r = vx.ct_select %c, %a, %b : vector<8xi16>
+    llvm.return %r : vector<8xi16>
+  }
+  llvm.func @barrier_lanes(%x: vector<16xi16>) -> vector<16xi16> {
+    %r = vx.ct_barrier %x : vector<16xi16>
+    llvm.return %r : vector<16xi16>
   }
 }
 
@@ -124,4 +192,13 @@ module attributes {llvm.target_triple = "riscv64-unknown-linux-gnu"} {
     %r = vx.ct_select %c, %a, %b : i8
     llvm.return %r : i8
   }
+  llvm.func @select_lanes(%c: vector<8xi16>, %a: vector<8xi16>, %b: vector<8xi16>) -> vector<8xi16> {
+    %r = vx.ct_select %c, %a, %b : vector<8xi16>
+    llvm.return %r : vector<8xi16>
+  }
+  llvm.func @barrier_lanes(%x: vector<16xi16>) -> vector<16xi16> {
+    %r = vx.ct_barrier %x : vector<16xi16>
+    llvm.return %r : vector<16xi16>
+  }
 }
+
