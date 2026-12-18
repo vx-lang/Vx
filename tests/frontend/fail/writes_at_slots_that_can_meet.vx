@@ -13,7 +13,9 @@
 import core::sync::atomic;
 
 // Each block has its own counter, so two blocks get the same slots.
-fn a_counter_for_each_block(out : &mut Tensor<i32, [?], Memory::HBM>, count : &Tensor<u32, [?], Memory::HBM>) -> void {
+fn a_counter_for_each_block(out : &mut Tensor<i32, [?], Memory::HBM>, count : &Tensor<u32, [?], Memory::HBM>) -> void
+ensures atomic(count)
+{
   spawn on(Topology::Device) {
     for b in 0..4 across blocks {
       for l in 0..32 across lanes {
@@ -27,7 +29,9 @@ fn a_counter_for_each_block(out : &mut Tensor<i32, [?], Memory::HBM>, count : &T
 }
 
 // An increment that is not a number can be 0, and then every call gets the same slot.
-fn an_increment_that_can_be_0(out : &mut Tensor<i32, [?], Memory::HBM>, count : &Tensor<u32, [?], Memory::HBM>, k : u32) -> void {
+fn an_increment_that_can_be_0(out : &mut Tensor<i32, [?], Memory::HBM>, count : &Tensor<u32, [?], Memory::HBM>, k : u32) -> void
+ensures atomic(count)
+{
   spawn on(Topology::Device) {
     for b in 0..4 across blocks {
       for l in 0..32 across lanes {
@@ -41,7 +45,9 @@ fn an_increment_that_can_be_0(out : &mut Tensor<i32, [?], Memory::HBM>, count : 
 }
 
 // A store to the counter can set it back, so two calls can get the same slot.
-fn a_store_to_the_counter(out : &mut Tensor<i32, [?], Memory::HBM>, count : &Tensor<u32, [?], Memory::HBM>) -> void {
+fn a_store_to_the_counter(out : &mut Tensor<i32, [?], Memory::HBM>, count : &Tensor<u32, [?], Memory::HBM>) -> void
+ensures atomic(count)
+{
   spawn on(Topology::Device) {
     for b in 0..4 across blocks {
       for l in 0..32 across lanes {
@@ -56,7 +62,9 @@ fn a_store_to_the_counter(out : &mut Tensor<i32, [?], Memory::HBM>, count : &Ten
 }
 
 // With an increment of 1, `at + 1` is the slot of the next call.
-fn past_the_slot(out : &mut Tensor<i32, [?], Memory::HBM>, count : &Tensor<u32, [?], Memory::HBM>) -> void {
+fn past_the_slot(out : &mut Tensor<i32, [?], Memory::HBM>, count : &Tensor<u32, [?], Memory::HBM>) -> void
+ensures atomic(count)
+{
   spawn on(Topology::Device) {
     for b in 0..4 across blocks {
       for l in 0..32 across lanes {
@@ -70,7 +78,10 @@ fn past_the_slot(out : &mut Tensor<i32, [?], Memory::HBM>, count : &Tensor<u32, 
 }
 
 // Two counters give the same slots, so writes at slots of both can meet.
-fn two_counters(out : &mut Tensor<i32, [?], Memory::HBM>, first : &Tensor<u32, [?], Memory::HBM>, second : &Tensor<u32, [?], Memory::HBM>) -> void {
+fn two_counters(out : &mut Tensor<i32, [?], Memory::HBM>, first : &Tensor<u32, [?], Memory::HBM>, second : &Tensor<u32, [?], Memory::HBM>) -> void
+ensures atomic(first)
+ensures atomic(second)
+{
   spawn on(Topology::Device) {
     for b in 0..4 across blocks {
       for l in 0..32 across lanes {
@@ -86,7 +97,9 @@ fn two_counters(out : &mut Tensor<i32, [?], Memory::HBM>, first : &Tensor<u32, [
 }
 
 // A slot can be any element, so it can meet a write at an index that the pass number fixes.
-fn a_slot_and_a_fixed_index(out : &mut Tensor<i32, [?], Memory::HBM>, count : &Tensor<u32, [?], Memory::HBM>) -> void {
+fn a_slot_and_a_fixed_index(out : &mut Tensor<i32, [?], Memory::HBM>, count : &Tensor<u32, [?], Memory::HBM>) -> void
+ensures atomic(count)
+{
   spawn on(Topology::Device) {
     for b in 0..4 across blocks {
       for l in 0..32 across lanes {

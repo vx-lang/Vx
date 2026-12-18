@@ -967,7 +967,7 @@ pub enum DiagnosticCode {
     /// A call does not meet the called function's precondition (`requires`)
     E8006,
     /// An access clause that does not hold: an `atomic(t)` whose body uses `t` without an atomic
-    /// operation, a `reads_only(t)` whose body may write `t`, or a `writes_only()` whose body may
+    /// operation, other than to ask for its size, a `reads_only(t)` whose body may write `t`, or a `writes_only()` whose body may
     /// write memory
     E8007,
     /// A loop invariant that the prover cannot show to hold when the loop starts
@@ -1038,6 +1038,13 @@ pub enum DiagnosticCode {
     /// gives back values whose invariant may not hold, so only the file that declares it can call
     /// it. Code in another file calls a function of that file without the clause.
     E8020,
+    /// A function that changes a `&` tensor parameter with an atomic operation, but has no
+    /// `ensures atomic(t)` for it. An atomic operation is a call whose function says `atomic` for
+    /// that argument, as the element atomics of `core::sync::atomic` do, or an `mlir!` block with
+    /// `ensures : [atomic(t)]`. A task sees what a call does to a tensor only in the signature of
+    /// the function. So the clause tells it that the call changes the tensor, and another task
+    /// may then use the tensor only in atomic operations.
+    E8021,
     /// A branch, a division, a shift amount or an index depends on a secret value. The time of
     /// each of these can depend on the value, so the time can show the secret. A value is secret
     /// when it comes from the field of a `Secret<T>` or a `Choice`, also through local variables.

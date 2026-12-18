@@ -767,6 +767,16 @@ impl BorrowCx {
         }
     }
 
+    /// Makes every borrow that `holder` holds a `&mut` one: the hold of a task that changes what
+    /// it borrows with atomic operations.
+    pub(crate) fn make_borrows_mut(&mut self, holder: &str) {
+        for r in self.active_borrows.values_mut().flatten() {
+            if r.borrower_name.as_deref() == Some(holder) {
+                r.is_mut = true;
+            }
+        }
+    }
+
     /// `to` may point where anything that `from` reaches points: `to` holds every borrow that
     /// `from` holds, and every borrow that a variable `from` borrows holds, and so on. After
     /// `let x = it.next()`, `x` holds the borrow of the vector that `it` holds.
