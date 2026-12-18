@@ -4181,7 +4181,15 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
             (name.as_ref(), args.as_slice())
         {
             let (v_val, v_ty, block) = gen.generate_expr(v, block)?;
-            let (x_val, _, block) = gen.generate_expr(x, block)?;
+            // `x` is one lane, so it is lowered with the element type as the expected type.
+            // An `if` whose arms are scalars would otherwise take the whole vector type.
+            let elem_ty = shaped_element(v_ty).ok_or_else(|| {
+                LowerError::from("a lane write to a value that is not a vector".to_string())
+            })?;
+            let prev_expected = gen.expected_type.replace(elem_ty);
+            let lowered = gen.generate_expr(x, block);
+            gen.expected_type = prev_expected;
+            let (x_val, _, block) = lowered?;
             let lane =
                 lane.value.as_ref().parse::<i64>().map_err(|_| {
                     LowerError::from("a lane index that is not a number".to_string())

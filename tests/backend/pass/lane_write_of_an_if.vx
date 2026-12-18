@@ -1,0 +1,35 @@
+//===- lane_write_of_an_if.vx - Vx Compiler -------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `v[i] = x` on a vector lowers to `vector.insert` of one lane. The value `x`
+// is lowered with the element type as the expected type. An `if` whose arms
+// are scalars takes its type from the expected type; when the enclosing
+// assignment expected the whole vector, the `if` yielded a vector and
+// `vector.insert` rejected it because the source rank was too large (Vx#5076).
+//
+// The condition is a constant so that the `if` still has to be lowered: it is
+// the expected type, not run-time branching, that this pins down.
+//
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s # flat-codegen
+// CHECK-LABEL: func.func @main() -> i32
+// CHECK: %[[FIVE:.*]] = arith.constant 5 : i64
+// CHECK: cf.cond_br
+// CHECK: vector.insert %{{.*}}, %{{.*}}[0] : i64 into vector<2xi64>
+//
+// EXPECT: 5
+
+fn main() -> i32 {
+  let mut v: <2 x i64> = splat(1i64);
+  let a: i64 = 5i64;
+  v[0] = if false {
+    a
+  } else {
+    a
+  };
+  print(v[0]);
+  return 0i32;
+}
