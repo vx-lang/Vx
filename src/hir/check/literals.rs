@@ -161,6 +161,14 @@ impl<'a> TypeChecker<'a> {
                                         let expr_ty = self
                                             .closure_literal_as_value(expr, &expected_ty)
                                             .unwrap_or(expr_ty);
+
+                                        let part = format!(
+                                            "the payload of `{actual_enum_name}::{variant}`"
+                                        );
+
+                                        self.check_view_stored(&part, expr, &expr_ty);
+
+                                        self.check_broadcast_goes_to(expr, &expr_ty, &part);
                                         if self.current_assignment_target.collects_borrows() {
                                             let holder = self.current_assignment_target.borrower();
                                             self.hold_borrows_of_stored_value_to(
