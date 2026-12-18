@@ -9,8 +9,8 @@
 import core::option;
 
 pub struct Error {
-  small: u8,
-  code: Option<i64>
+  pub small : u8,
+  pub code : Option<i64>
 }
 
 pub fn make_error(code: i64) -> Error {

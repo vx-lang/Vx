@@ -1,0 +1,54 @@
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not vxc -j 2 %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: Error[E8001] {{.*}} Function '_another_element_at_the_same_index' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_one_more_than_the_write_gives' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_an_element_read_through_the_data_field' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_field_read_through_the_data_field' cannot prove postcondition
+//
+// A write `v[i] = x` changes the element `v[i]`. Each `ensures` below asks for more than the
+// writes give, so the prover refuses it.
+
+import core::iter;
+import std::vec;
+
+struct Point {
+  x : i64,
+}
+
+// `j` can be `i`, and then the write changes `v[j]` to 5.
+fn _another_element_at_the_same_index(v : &mut Vec<i64>, i : i32, j : i32) -> i64
+requires 0i32 <= i && i < v.len() && 0i32 <= j && j < v.len() && v[j] == 1i64
+ensures return == 1i64 {
+  v[i] = 5i64;
+  return v[j];
+}
+
+fn _one_more_than_the_write_gives(v : &mut Vec<i64>, i : i32) -> i64
+requires 0i32 <= i && i < v.len() && v.len() == 4i32
+requires range(0, 4).all(| j : i64 | v[j as i32] < 1000i64)
+ensures return == 2i64 {
+  let a = v[i];
+  v[i] = v[i] + 1i64;
+  return v[i] - a;
+}
+
+// The write changes the memory that `v.data` points at, so the facts about that memory end.
+fn _an_element_read_through_the_data_field(v : &mut Vec<i64>) -> i32
+requires v.len() > 3i32 && v.data[3] == 5i64
+ensures v.data[3] == 5i64 {
+  v[3] = 7i64;
+  return 0i32;
+}
+
+fn _a_field_read_through_the_data_field(v : &mut Vec<Point>) -> i32
+requires v.len() > 0i32 && v.data.x == 5i64
+ensures v.data.x == 5i64 {
+  v[0] = Point {
+    x: 7i64
+  };
+  return 0i32;
+}
+
+fn main() -> i32 {
+  return 0;
+}

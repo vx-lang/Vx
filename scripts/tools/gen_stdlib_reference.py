@@ -270,7 +270,9 @@ def parse_impl_groups(text):
     # a free function written *after* an impl block was filed as one of its methods --
     # `core::convert`'s `identity` was listed under `From<T> for Option<T>`.
     impls = []
-    for m in re.finditer(r"\bimpl\b\s*(?:<[^>]*>)?\s*([^{]+?)\{", text):
+    # `impl<T> Vec<T>` has generic parameters, and `impl <16 x i16>` is an impl on a vector
+    # type: the brace that follows tells them apart.
+    for m in re.finditer(r"\bimpl\b\s*(?:<[^>]*>(?=\s*[^\s{]))?\s*([^{]+?)\{", text):
         brace = text.index("{", m.start())
         _, end = balanced_block(text, brace)
         impls.append((m.start(), end, normalise(m.group(1))))
@@ -327,7 +329,7 @@ def parse_module(path):
         for a in args:
             picked = [a[i] for i in used if i < len(a)]
             if picked:
-                tuples.append(" → ".join(picked) if len(picked) > 1 else picked[0])
+                tuples.append(picked)
         stamped.append(([subst[params[i]] for i in used], groups, tuples))
 
     externs = [(sig, doc_above(extern_text, pos)) for pos, sig in signatures(extern_text)]
@@ -347,6 +349,23 @@ def render_items(out, items):
         else:
             out.append(f"- `{sig}`")
     out.append("")
+
+
+def instantiations(letters, owner, tuples):
+    """The line that lists the instantiations of a stamped impl. With one parameter it reads
+    "T = `u8`, `u16`". With more, each instantiation is the owner with its values in place, such
+    as `From<i8> for i16` or `<16 x i16>`, and a tuple when the owner lacks a parameter."""
+    if len(letters) == 1:
+        return f"{letters[0]} = ", [t[0] for t in tuples]
+    if owner and all(re.search(rf"\b{l}\b", owner) for l in letters):
+        shown = []
+        for t in tuples:
+            text = owner
+            for letter, value in zip(letters, t):
+                text = re.sub(rf"\b{letter}\b", value, text)
+            shown.append(text)
+        return "For ", shown
+    return f"({', '.join(letters)}) = ", [f"({', '.join(t)})" for t in tuples]
 
 
 def render(modules):
@@ -385,9 +404,9 @@ def render(modules):
                 label = f"`{owner}` methods" if owner else "Functions"
                 out.append(f"**{label}**, stamped for {len(tuples)} instantiations\n")
                 render_items(out, items)
-                joined = ", ".join(f"`{t}`" for t in tuples)
-                pair = "".join(letters) if len(letters) == 1 else f"({', '.join(letters)})"
-                out.append(f"{pair} = {joined}\n")
+                lead, shown = instantiations(letters, owner, tuples)
+                joined = ", ".join(f"`{t}`" for t in shown)
+                out.append(f"{lead}{joined}\n")
 
         if externs:
             total_fns += len(externs)

@@ -1,0 +1,179 @@
+//===- a_transfer_in_a_loop_that_copies_the_same_values.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `transfer` in a loop copies its source on each pass. When the loop does not change the
+// source, each pass makes the same copy, so vxc warns (W1041). There is no warning when the loop
+// assigns the source, a region in the loop writes it, or a function gets a `&` to it, also
+// through a reference from before the loop. An atomic in such a function can change the source.
+// There is also no warning for a variable declared in the loop or a closure. The printed sums
+// show which sources changed.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not='Warning[' --implicit-check-not='Error['
+
+import core::sync::atomic;
+
+Memory CPU_DRAM {}
+Memory HBM {
+  within: Memory::CPU_DRAM, capacity: 4 MiB, managed: explicit, scope: device
+}
+Topology Gpu {
+  arch: nvptx64,
+  memory: Memory::HBM,
+  visible: [Memory::HBM],
+  transfer Memory::CPU_DRAM -> Memory::HBM : 10 GB/s,
+  transfer Memory::HBM -> Memory::CPU_DRAM : 10 GB/s
+}
+
+// CHECK: Warning[W1041] at {{.*}}.vx:[[@LINE+4]]:16: the loop does not change `map`, so this `transfer` copies the same values to CPU_DRAM on each pass. Put the `transfer` before the loop.
+fn lookups(map : &Tensor<i32, [8], Memory::HBM>) -> i32 {
+  let mut sum = 0;
+  for g in 0..8 {
+    let host = transfer(map, Memory::CPU_DRAM);
+    sum = sum + host[g];
+  }
+  return sum;
+}
+
+// CHECK: Warning[W1041] at {{.*}}.vx:[[@LINE+5]]:16: the loop does not change `map`, so this `transfer` copies the same values to CPU_DRAM on each pass.
+fn lookups_of_a_local() -> i32 {
+  let map = transfer(Tensor<i32, [8]>::fill(5), Memory::HBM);
+  let mut sum = 0;
+  for g in 0..8 {
+    let host = transfer(&map, Memory::CPU_DRAM);
+    sum = sum + host[g];
+  }
+  return sum;
+}
+
+// CHECK: Warning[W1041] at {{.*}}.vx:[[@LINE+5]]:13: the loop does not change `weights`, so this `transfer` copies the same values to HBM on each pass.
+fn uploads(weights : Tensor<i32, [4]>) -> i32 {
+  let mut sum = 0;
+  let mut step = 0;
+  while step < 3 {
+    let w = transfer(weights.clone(), Memory::HBM);
+    let back = transfer(w, Memory::CPU_DRAM);
+    sum = sum + back[step];
+    step = step + 1;
+  }
+  return sum;
+}
+
+struct Experts {
+  map : Tensor<i32, [8], Memory::HBM>,
+}
+
+impl Experts {
+  // CHECK: Warning[W1041] at {{.*}}.vx:[[@LINE+4]]:18: the loop does not change `self.map`, so this `transfer` copies the same values to CPU_DRAM on each pass.
+  fn local_ids(self : &Experts) -> i32 {
+    let mut sum = 0;
+    for g in 0..8 {
+      let host = transfer(&self.map, Memory::CPU_DRAM);
+      sum = sum + host[g];
+    }
+    return sum;
+  }
+}
+
+fn assigns() -> i32 {
+  let mut map = transfer(Tensor<i32, [8]>::fill(1), Memory::HBM);
+  let mut sum = 0;
+  for g in 0..8 {
+    let host = transfer(&map, Memory::CPU_DRAM);
+    sum = sum + host[g];
+    map = transfer(Tensor<i32, [8]>::fill(g), Memory::HBM);
+  }
+  return sum;
+}
+
+fn a_region_writes() -> i32 {
+  let mut map = transfer(Tensor<i32, [8]>::fill(1), Memory::HBM);
+  let mut sum = 0;
+  for g in 0..8 {
+    spawn on(Topology::Gpu) {
+      for i in 0..8 {
+        map[i] = map[i] + 1;
+      }
+    }
+    let host = transfer(&map, Memory::CPU_DRAM);
+    sum = sum + host[g];
+  }
+  return sum;
+}
+
+fn bump(t : &Tensor<u32, [4]>) -> void {
+  let _old = atomic_fetch_add_u32(t, 0, 1u32, AtomicOrdering::Relaxed);
+  return;
+}
+
+fn a_function_gets_a_reference() -> u32 {
+  let counts = Tensor<u32, [4]>::fill(0u32);
+  let mut sum = 0u32;
+  for _g in 0..3 {
+    bump(&counts);
+    let d = transfer(&counts, Memory::HBM);
+    let back = transfer(d, Memory::CPU_DRAM);
+    sum = sum + back[0];
+  }
+  return sum;
+}
+
+fn a_reference_from_before_the_loop() -> u32 {
+  let counts = Tensor<u32, [4]>::fill(0u32);
+  let r = &counts;
+  let mut sum = 0u32;
+  for _g in 0..3 {
+    bump(r);
+    let d = transfer(&counts, Memory::HBM);
+    let back = transfer(d, Memory::CPU_DRAM);
+    sum = sum + back[0];
+  }
+  return sum;
+}
+
+fn declared_in_the_loop() -> i32 {
+  let mut sum = 0;
+  for g in 0..8 {
+    let map = transfer(Tensor<i32, [8]>::fill(g), Memory::HBM);
+    let host = transfer(&map, Memory::CPU_DRAM);
+    sum = sum + host[g];
+  }
+  return sum;
+}
+
+fn in_a_closure(map : &Tensor<i32, [8], Memory::HBM>) -> i32 {
+  let mut sum = 0;
+  for g in 0..8 {
+    let read = |i : i32| -> i32 {
+      let host = transfer(map, Memory::CPU_DRAM);
+      return host[i];
+    };
+    sum = sum + read(g);
+  }
+  return sum;
+}
+
+fn main() -> i32 {
+  let map = transfer(Tensor<i32, [8]>::fill(3), Memory::HBM);
+  let experts = Experts {
+    map : transfer(Tensor<i32, [8]>::fill(1), Memory::HBM)
+  };
+  // CHECK: {{^}}24 40 6 8 22 44 6 6 28 24{{$}}
+  println!(
+    "{} {} {} {} {} {} {} {} {} {}",
+    lookups(&map),
+    lookups_of_a_local(),
+    uploads(Tensor<i32, [4]>::fill(2)),
+    experts.local_ids(),
+    assigns(),
+    a_region_writes(),
+    a_function_gets_a_reference(),
+    a_reference_from_before_the_loop(),
+    declared_in_the_loop(),
+    in_a_closure(&map)
+  );
+  return 0;
+}

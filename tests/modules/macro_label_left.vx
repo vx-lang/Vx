@@ -9,7 +9,7 @@
 // macro_label_right.vx declares a macro with the same name.
 
 pub struct Left {
-  x : i64,
+  pub x : i64,
 }
 
 macro_rules label {

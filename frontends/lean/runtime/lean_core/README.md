@@ -8,7 +8,7 @@ cannot hold `unsafe` code. The steps of #4505 write it.
   function that Lean writes in C keeps its name in `lean.h`, such as `lean_nat_add`. Lean writes
   `Nat.repr` and `Int.repr` in Lean, so `nat_repr` and `int_repr` are the Vx functions that
   vxlc calls for them, like an `[implemented_by]` target. `nat_of_decimal` makes a `Nat` from a
-  literal that does not fit in a `u64`.
+  decimal `String`. vxlc builds a literal that does not fit in a `u64` from 64-bit parts.
 - `prim.vx`: division, remainder, shifts and float conversions on Lean's fixed-width integers,
   with Lean's answers where Vx would stop the program or give an undefined value. Each function
   has the name of the C function in Lean's `lean.h` that it replaces, such as `lean_uint64_div`.

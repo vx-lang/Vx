@@ -29,7 +29,7 @@ import lean_trusted::shared;
 import std::bigint;
 import std::string;
 
-enum Int {
+pub enum Int {
   Small(i64),
   // Below `-2^63` or above `2^63 - 1`.
   Big(Shared<BigInt>),

@@ -139,6 +139,12 @@ impl<'a> TypeChecker<'a> {
         for arg in args.iter_mut() {
             arg_types.push(self.check_expr_type_flag(arg, true));
         }
+        let named = match &**callee {
+            Expr::Dereference(d) => &*d.expr,
+            callee => callee,
+        };
+        let shown = crate::hir::prover::to_source(named);
+        self.prove_invariants_before_a_closure_call(shown.as_deref(), args, &call_span);
 
         if let Type::Struct(struct_name, _) = callee_ty {
             if struct_name.starts_with("Closure_") {
@@ -1045,6 +1051,7 @@ impl<'a> TypeChecker<'a> {
         if self.speculating {
             return;
         }
+        self.prove_invariants_before_a_call(name, shown, args, span);
         let callee = self.env.syntax_functions.get(name).copied().or_else(|| {
             self.mono
                 .functions
@@ -1648,6 +1655,11 @@ impl<'a> TypeChecker<'a> {
                                     }
                                 }
                             }
+                            self.prove_invariants_before_a_closure_call(
+                                Some(resolved_name.as_ref()),
+                                args,
+                                span,
+                            );
 
                             let mut new_args = vec![Expr::Borrow(BorrowExpr {
                                 expr: Box::new(Expr::Identifier(IdentifierExpr::new(
@@ -2070,7 +2082,7 @@ impl<'a> TypeChecker<'a> {
     /// Whether the name at `at` may call a function at `place`: a `pub` function, one of its
     /// own file, or a `pkg` function of its own package. A name that a macro of another file
     /// wrote has the privileges of that file.
-    fn may_call(&self, place: &FunctionPlace, at: &crate::syntax::Span) -> bool {
+    pub(crate) fn may_call(&self, place: &FunctionPlace, at: &crate::syntax::Span) -> bool {
         if place.visibility == Visibility::Public {
             return true;
         }
@@ -4411,8 +4423,18 @@ impl<'a> TypeChecker<'a> {
             let obj_is_ref = matches!(base_ty, Type::Borrow { .. } | Type::Pointer(_, _, _));
             if param_is_ref && is_mut {
                 let method = generic_method.name.to_string();
+                let through_shared = if obj_is_ref {
+                    matches!(base_ty, Type::Borrow { is_mut: false, .. })
+                } else {
+                    // `t[2].scale(..)` with `t : &Tensor<..>`.
+                    self.shared_reference_in_named_place(obj).is_some()
+                };
                 if !obj_is_ref {
-                    if let Some(root) = self.read_only_root(obj) {
+                    // Through a shared reference, a `mut` variable would not help.
+                    let read_only = (!through_shared)
+                        .then(|| self.read_only_root(obj))
+                        .flatten();
+                    if let Some(root) = read_only {
                         let what = format!("`{method}`, which takes `&mut self`, cannot change it");
                         self.report_read_only(&root, &what, &span);
                     }
@@ -4420,8 +4442,8 @@ impl<'a> TypeChecker<'a> {
                     self.check_field_change(obj, &change);
                     let what = format!("`{method}` takes `&mut self`, and this calls it on");
                     self.check_const_pointer_change(obj, &what);
-                } else if matches!(base_ty, Type::Borrow { is_mut: false, .. }) && !self.speculating
-                {
+                }
+                if through_shared && !self.speculating {
                     self.errors.error_with_code(
                         crate::diagnostic::DiagnosticCode::E4006,
                         format!(

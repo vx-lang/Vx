@@ -1,0 +1,167 @@
+//===- a_view_through_a_shared_reference_only_reads.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A shared reference (`&`) only allows reading, so a view through it only allows reading too.
+// Each way to write through such a view is error E4006: a `mut` view, a write to a view, a
+// `&mut` borrow, and a call of a method that takes `&mut self`.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+
+import std::tensor;
+
+struct Holder {
+  r : &Tensor<f32, [4, 4]>,
+}
+
+struct Grid {
+  cells : Tensor<f32, [4, 4]>,
+}
+
+fn add_one(a : &mut Tensor<f32, [4]>) -> void {
+  a[0] = a[0] + 1.0;
+}
+
+fn a_row_of_a_parameter(t : &Tensor<f32, [4, 4]>) -> f32 {
+  // CHECK: Error[E4006] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: this view is declared `mut`, but it goes through `t`, a shared reference (`&`), which only allows reading. Remove the `mut`, or use a `&mut` reference
+  let mut row = t[2];
+  row[0] = 7.0;
+  return row[0];
+}
+
+fn rows_of_a_local_reference() -> f32 {
+  let q = Tensor<f32, [4, 4]>::fill(1.0);
+  let r = &q;
+  // CHECK: Error[E4006] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: this view is declared `mut`, but it goes through `r`,
+  let mut rows = r[2..4];
+  rows[0][0] = 7.0;
+  return q[2][0];
+}
+
+fn a_row_through_a_field() -> f32 {
+  let q = Tensor<f32, [4, 4]>::fill(1.0);
+  let h = Holder {
+    r : &q
+  };
+  // CHECK: Error[E4006] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: this view is declared `mut`, but it goes through `h.r`,
+  let mut row = h.r[2];
+  row[0] = 7.0;
+  return q[2][0];
+}
+
+fn a_row_of_a_dereference(t : &Tensor<f32, [4, 4]>) -> f32 {
+  // CHECK: Error[E4006] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: this view is declared `mut`, but it goes through `t`,
+  let mut row = (*t)[2];
+  row[0] = 7.0;
+  return row[0];
+}
+
+fn a_view_of_a_view(t : &Tensor<f32, [4, 4]>) -> f32 {
+  let rows = t[2..4];
+  // CHECK: Error[E4006] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: this view is declared `mut`, but it goes through `t`,
+  let mut row = rows[0];
+  row[0] = 7.0;
+  return row[0];
+}
+
+fn a_reshape(t : &Tensor<f32, [4, 4]>) -> f32 {
+  // CHECK: Error[E4006] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: this view is declared `mut`, but it goes through `t`,
+  let mut flat = t.reshape([16]);
+  flat[0] = 7.0;
+  return flat[0];
+}
+
+fn one_branch_of_an_if(t : &Tensor<f32, [4, 4]>, c : bool) -> f32 {
+  let q = Tensor<f32, [4, 4]>::fill(1.0);
+  // CHECK: Error[E4006] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: this view is declared `mut`, but it goes through `t`,
+  let mut row = if c {
+    q[0]
+  } else {
+    t[0]
+  };
+  row[0] = 7.0;
+  return row[0];
+}
+
+fn writes_to_a_view_without_mut(t : &Tensor<f32, [4, 4]>) -> f32 {
+  let row = t[2];
+  // CHECK: Error[E4006] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: `row` is a view through `t`, a shared reference (`&`), so it cannot be assigned. Write to a copy made with `.clone()`, or use a `&mut` reference
+  row[0] = 7.0;
+  // CHECK: Error[E4006] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: `row` is a view through `t`, a shared reference (`&`), so `scale`, which takes `&mut self`, cannot change it.
+  row.scale(2.0);
+  // CHECK: Error[E4006] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: `row` is a view through `t`, a shared reference (`&`), so it cannot be borrowed `&mut`.
+  add_one(&mut row);
+  return row[0];
+}
+
+fn a_mut_borrow_of_a_row(t : &Tensor<f32, [4, 4]>) -> f32 {
+  // CHECK: Error[E4006] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: this borrows `&mut` through a shared reference (`&`), which only allows reading
+  add_one(&mut t[2]);
+  return t[2][0];
+}
+
+fn a_method_on_a_row(t : &Tensor<f32, [4, 4]>) -> f32 {
+  // CHECK: Error[E4006] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: `scale` takes `&mut self`, and this calls it through a shared reference (`&`), which only allows reading
+  t[2].scale(2.0);
+  return t[2][0];
+}
+
+fn a_method_on_a_row_through_a_field() -> f32 {
+  let q = Tensor<f32, [4, 4]>::fill(1.0);
+  let h = Holder {
+    r : &q
+  };
+  // CHECK: Error[E4006] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: `scale` takes `&mut self`, and this calls it through a shared reference (`&`)
+  h.r[2].scale(2.0);
+  return q[2][0];
+}
+
+// `h` is not `mut`, but only the shared reference `h.r` is reported: a `mut` `h` would not help.
+fn a_mut_borrow_through_a_field() -> f32 {
+  let q = Tensor<f32, [4, 4]>::fill(1.0);
+  let h = Holder {
+    r : &q
+  };
+  // CHECK: Error[E4006] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: this borrows `&mut` through a shared reference (`&`)
+  add_one(&mut h.r[2]);
+  return q[2][0];
+}
+
+fn an_assignment_through_a_field() -> f32 {
+  let q = Tensor<f32, [4, 4]>::fill(1.0);
+  let h = Holder {
+    r : &q
+  };
+  // CHECK: Error[E4006] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: this assigns through `h.r`, which is a shared reference (`&`)
+  h.r[2][0] = 7.0;
+  return q[2][0];
+}
+
+fn main() -> i32 {
+  let t = Tensor<f32, [4, 4]>::fill(1.0);
+  let g = Grid {
+    cells : Tensor<f32, [4, 4]>::fill(1.0)
+  };
+  let sum = a_row_of_a_parameter(&t) + rows_of_a_local_reference() + a_row_through_a_field()
+  + a_row_of_a_dereference(&t) + a_view_of_a_view(&t) + a_reshape(&t)
+  + one_branch_of_an_if(&t, true) + writes_to_a_view_without_mut(&t) + a_mut_borrow_of_a_row(&t)
+  + a_method_on_a_row(&t) + a_method_on_a_row_through_a_field() + a_mut_borrow_through_a_field()
+  + an_assignment_through_a_field() + g.change_a_row();
+  println!("{}", sum);
+  return 0;
+}
+
+// The checker reports the errors of methods after those of plain functions.
+impl Grid {
+  fn change_a_row(self : &Grid) -> f32 {
+    // CHECK: Error[E4006] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: this view is declared `mut`, but it goes through `self`,
+    let mut row = self.cells[1];
+    row[0] = 7.0;
+    return row[0];
+  }
+}
+
+// CHECK: 16 error(s) emitted

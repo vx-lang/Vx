@@ -2471,7 +2471,10 @@ impl<'a> TypeChecker<'a> {
                 let outer_facts = self.consteval.constraints.len();
                 let in_within = self.within_bodies.contains(&e.span);
                 self.within_depth += usize::from(in_within);
+                let outer_invariants = self.start_closure_invariant_proofs(&cloned_params);
                 let expr_ret_ty = self.check_expr_type(&mut b);
+                self.prove_invariants_at_the_end_of_a_closure(&b, &expr_ret_ty, &e.span);
+                self.end_invariant_proofs(outer_invariants);
                 // The body becomes a function of its own, so it reads its extents now.
                 self.rewrite_extent_names_in(&mut b);
                 self.within_depth -= usize::from(in_within);
@@ -2662,6 +2665,7 @@ impl<'a> TypeChecker<'a> {
                 let struct_decl = decl::StructDecl {
                     name: struct_name.clone().into(),
                     generics: vec![],
+                    field_levels: vec![decl::FieldLevel::PUBLIC; env_fields.len()],
                     fields: env_fields.clone(),
                     invariants: Vec::new(),
                     visibility: crate::gid::Visibility::Public,
@@ -2720,6 +2724,7 @@ impl<'a> TypeChecker<'a> {
                     is_unsafe: false,
                     visibility: crate::gid::Visibility::Private,
                     exported: false,
+                    without_invariant: false,
                     name: func_name.clone().into(),
                     generics: vec![],
                     params: env_params,

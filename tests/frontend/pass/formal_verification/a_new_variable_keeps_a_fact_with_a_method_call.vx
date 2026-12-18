@@ -1,0 +1,31 @@
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc %s --action emit-mlir -j 2 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// A fact that calls a method, such as `v.len() == 8i32`, names the receiver and the arguments.
+// A new variable, from a `let` or a loop, does not end it. The prover proves each `ensures`
+// below. `a_new_variable_keeps_a_fact_with_a_method_call_that_do_not_hold.vx` has the proofs
+// that it must refuse.
+
+import core::iter;
+import std::vec;
+
+fn _a_let_after_the_requires(v : &Vec<i64>) -> i32
+requires v.len() == 8i32
+ensures return == 8i32 {
+  let x = 1i32;
+  return v.len() + x - 1i32;
+}
+
+fn _a_loop_after_the_requires(v : &Vec<i64>) -> i32
+requires v.len() == 8i32
+ensures return == 8i32 {
+  let mut total = 0i32;
+  for k in 0..4i32 {
+    total = total + k;
+  }
+  return v.len();
+}
+
+fn main() -> i32 {
+  return 0;
+}

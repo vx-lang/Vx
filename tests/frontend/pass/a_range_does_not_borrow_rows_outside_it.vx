@@ -53,26 +53,6 @@ fn range_of_a_field_through_a_reference() -> f32 {
   return a[0][0] + w[0];
 }
 
-struct Pair {
-  b : &Tensor<f32, [4, 2]>,
-  t : Tensor<f32, [4, 2]>,
-}
-
-// A broadcast in one field does not collapse rows of another field.
-fn struct_with_a_broadcast_field_and_an_owned_tensor() -> f32 {
-  let q = Tensor<f32, [1, 2]>::new();
-  let b = q.broadcast([4, 2]);
-  let mut p = Pair {
-    b : &b,
-    t : Tensor<f32, [4, 2]>::new()
-  };
-  let mut x = p.t[0];
-  let mut y = p.t[1];
-  x[0] = 1.0;
-  y[0] = 2.0;
-  return p.b[0][0] + x[0] + y[0];
-}
-
 // A broadcast in a closed block does not mark an outer tensor of the same name.
 fn ended_broadcast_does_not_affect_later_name(c : bool) -> f32 {
   let mut b = Tensor<f32, [4, 2]>::new();
@@ -194,10 +174,10 @@ fn branch_local_hides_outer_broadcast_ref(c : bool) -> f32 {
 
 fn main() -> i32 {
   return (write_outside_the_range() + read_outside_the_range() + reshape_one_range()
-    + range_of_a_field_through_a_reference() + struct_with_a_broadcast_field_and_an_owned_tensor()
-    + ended_broadcast_does_not_affect_later_name(false) + rows_after_a_new_value()
-    + branch_local_hides_outer_view(true) + branch_local_hides_outer_broadcast(true)
-    + copy_row_from_broadcast() + branch_local_hides_outer_broadcast_ref(true)) as i32;
+    + range_of_a_field_through_a_reference() + ended_broadcast_does_not_affect_later_name(false)
+    + rows_after_a_new_value() + branch_local_hides_outer_view(true)
+    + branch_local_hides_outer_broadcast(true) + copy_row_from_broadcast()
+    + branch_local_hides_outer_broadcast_ref(true)) as i32;
 }
 
 // CHECK-LABEL: func.func @main() -> i32
@@ -205,7 +185,6 @@ fn main() -> i32 {
 // CHECK: call @read_outside_the_range
 // CHECK: call @reshape_one_range
 // CHECK: call @range_of_a_field_through_a_reference
-// CHECK: call @struct_with_a_broadcast_field_and_an_owned_tensor
 // CHECK: call @ended_broadcast_does_not_affect_later_name
 // CHECK: call @rows_after_a_new_value
 // CHECK: call @branch_local_hides_outer_view

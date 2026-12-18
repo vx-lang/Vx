@@ -35,15 +35,15 @@
 
 //--- shapes/shapes.vx
 pub struct Square {
-  side : i64,
+  pub side : i64,
 }
 
 pkg struct Circle {
-  radius : i64,
+  pub radius : i64,
 }
 
 struct Corner {
-  x : i64,
+  pub x : i64,
 }
 
 pub enum Kind {

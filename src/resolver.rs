@@ -349,6 +349,7 @@ pub fn fill_trait_defaults_in(program: &mut crate::syntax::Program, defaults: &T
                 is_unsafe: false,
                 visibility: crate::gid::Visibility::Private,
                 exported: false,
+                without_invariant: false,
                 body,
                 doc_comment: None,
                 span: crate::syntax::Span::default(),

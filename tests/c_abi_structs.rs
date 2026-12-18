@@ -464,8 +464,8 @@ fn structs_pass_to_and_from_c_as_the_c_abi_says_with_the_legacy_generator() -> R
 // library function that it calls. A copy of an `extern fn` keeps the C name, so C code in the
 // program calls the copy, and the copy must follow the C ABI too.
 const LIBRARY: &str = r#"
-pub struct Ints { a : i32, b : i32, }
-pub struct Three { a : u64, b : u64, c : u64, }
+pub struct Ints { pub a : i32, pub b : i32, }
+pub struct Three { pub a : u64, pub b : u64, pub c : u64, }
 impl Copy for Ints {}
 impl Copy for Three {}
 pub extern fn vx_lib_make_ints(a : i32, b : i32) -> Ints {
