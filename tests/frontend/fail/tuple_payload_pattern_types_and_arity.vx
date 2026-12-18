@@ -1,0 +1,77 @@
+//===- tuple_payload_pattern_types_and_arity.vx - Vx Compiler ----*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not env VX_NO_AST_FALLBACK=1 vxc %s 2>&1 | FileCheck %s
+// RUN: not env VX_NO_AST_FALLBACK=1 vxc %s --legacy-codegen 2>&1 | FileCheck %s
+
+enum Value {
+  Number(i32),
+  Triple((i32, i32, i32)),
+  Nested((i32, (i32, i32))),
+  Pair((i32, bool)),
+  Empty,
+}
+
+fn not_a_tuple(value : Value) -> void {
+  match value {
+    // CHECK-DAG: Error[E3051]{{.*}}a tuple pattern cannot match a value of type `i32`
+    Value::Number((_, _)) => {},
+    _ => {}
+  }
+}
+
+fn too_few_elements(value : Value) -> void {
+  match value {
+    // CHECK-DAG: Error[E3051]{{.*}}this tuple pattern has 2 elements, but the value has 3
+    Value::Triple((_, _)) => {},
+    _ => {}
+  }
+}
+
+fn too_many_nested_elements(value : Value) -> void {
+  match value {
+    // CHECK-DAG: Error[E3051]{{.*}}this tuple pattern has 3 elements, but the value has 2
+    Value::Nested((_, (_, _, _))) => {},
+    _ => {}
+  }
+}
+
+fn element_type(value : Value) -> i32 {
+  match value {
+    Value::Pair((_, flag)) => {
+      // CHECK-DAG: Error[E3002]{{.*}}Type mismatch on return. Expected i32, got bool
+      return flag;
+    },
+    _ => {
+      return 0;
+    }
+  }
+}
+
+fn reference_element_type(value : &Value) -> i32 {
+  match value {
+    Value::Pair((number, _)) => {
+      // CHECK-DAG: Error[E3002]{{.*}}Type mismatch on return. Expected i32, got &i32
+      return number;
+    },
+    _ => {
+      return 0;
+    }
+  }
+}
+
+fn still_refuses_inner_tests(value : Value) -> void {
+  match value {
+    // CHECK-DAG: Error[E3050]{{.*}}a payload of `Pair` can be matched only by a name or `_`
+    Value::Pair((3, _)) => {},
+    _ => {}
+  }
+}
+
+fn main() -> i32 {
+  return 0;
+}

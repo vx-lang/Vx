@@ -1,0 +1,94 @@
+//===- tuple_bindings_in_variant_payloads.vx - Vx Compiler -------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Tuple payload bindings keep the tuple's structure, including nested tuples and `_`.
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run 2>&1 | FileCheck %s
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run --legacy-codegen 2>&1 | FileCheck %s
+// CHECK: 45 0 47 25 9 10
+// EXPECT: 45 0 47 25 9 10
+
+import core::option;
+
+fn pair(value : Option<(i64, i64)>) -> i64 {
+  match value {
+    Option<(i64, i64)>::Some((a, b)) => {
+      return a * 10 + b;
+    },
+    Option<(i64, i64)>::None => {
+      return 0;
+    }
+  }
+}
+
+fn nested(value : Option<((i64, i64), i64)>) -> i64 {
+  match value {
+    Option<((i64, i64), i64)>::Some(((a, _), b)) => {
+      return a * 10 + b;
+    },
+    Option<((i64, i64), i64)>::None => {
+      return 0;
+    }
+  }
+}
+
+enum Packet {
+  Data(i64, (i64, i64), i64),
+  Empty,
+}
+
+fn packet(value : Packet) -> i64 {
+  match value {
+    Packet::Data(tag, (a, _), tail) => {
+      return tag + a + tail;
+    },
+    Packet::Empty => {
+      return 0;
+    }
+  }
+}
+
+fn arm_value(value : Option<(i64, i64)>) -> i64 {
+  let a = true;
+  let result = match value {
+    Option<(i64, i64)>::Some((a, b)) => {
+      a + b
+    },
+    Option<(i64, i64)>::None => {
+      0i64
+    }
+  };
+  if a {
+    return result;
+  }
+  return 0;
+}
+
+fn tuple_subject(value : Option<(i64, i64)>) -> i64 {
+  match (value, 1i64) {
+    (Option<(i64, i64)>::Some((a, b)), n) => {
+      return a + b + n;
+    },
+    _ => {
+      return 0;
+    }
+  }
+}
+
+fn main() -> i32 {
+  print(pair(Option<(i64, i64)>::Some((4i64, 5i64))));
+  print!(" ");
+  print(pair(Option<(i64, i64)>::None()));
+  print!(" ");
+  print(nested(Option<((i64, i64), i64)>::Some(((4i64, 99i64), 7i64))));
+  print!(" ");
+  print(packet(Packet::Data(2i64, (3i64, 99i64), 20i64)));
+  print!(" ");
+  print(arm_value(Option<(i64, i64)>::Some((4i64, 5i64))));
+  print!(" ");
+  print(tuple_subject(Option<(i64, i64)>::Some((4i64, 5i64))));
+  return 0;
+}

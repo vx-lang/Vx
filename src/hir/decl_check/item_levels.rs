@@ -123,6 +123,7 @@ impl Names {
             Pattern::Identifier(name) => {
                 self.locals.insert(name.clone());
             }
+            Pattern::Tuple(parts) => parts.iter().for_each(|part| self.pattern(part, at)),
             Pattern::EnumVariant {
                 enum_name,
                 type_args,

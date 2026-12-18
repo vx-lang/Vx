@@ -1990,7 +1990,8 @@ fn pattern_binds(p: &crate::syntax::Pattern, name: &str) -> bool {
         Pattern::Identifier(n) => n.as_ref() == name,
         Pattern::EnumVariant {
             payload: Some(ps), ..
-        } => ps.iter().any(|p| pattern_binds(p, name)),
+        }
+        | Pattern::Tuple(ps) => ps.iter().any(|p| pattern_binds(p, name)),
         _ => false,
     }
 }

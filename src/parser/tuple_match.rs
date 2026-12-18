@@ -178,6 +178,16 @@ impl<'a> Parser<'a> {
                 }
             }
             ArmPattern::Plain(plain) => match plain.as_ref() {
+                Pattern::Tuple(parts) => {
+                    for (i, part) in parts.iter().enumerate() {
+                        self.arm_steps(
+                            &ArmPattern::Plain(Box::new(part.clone())),
+                            &element(value, i),
+                            steps,
+                            binds,
+                        );
+                    }
+                }
                 Pattern::Wildcard => {}
                 Pattern::Literal(lit) => steps.push(Step::Test(equals(value, lit))),
                 Pattern::Identifier(name) => binds.push(Statement::LetDecl(LetDeclStmt {
@@ -202,6 +212,8 @@ impl<'a> Parser<'a> {
                             .map(|p| match p {
                                 Pattern::Wildcard => Pattern::Wildcard,
                                 Pattern::Identifier(_) => p.clone(),
+                                // Keep tuple payload bindings for the checker and code generators.
+                                Pattern::Tuple(_) => p.clone(),
                                 _ => {
                                     let temp = format!("$payload{}", self.tuple_lets);
                                     self.tuple_lets += 1;
