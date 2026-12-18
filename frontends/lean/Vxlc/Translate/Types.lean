@@ -18,9 +18,9 @@ made every type concrete, so a type such as `List UInt64` has no variable.
   so these types implement `Clone`, not `Copy`. vxlc clones such a value at each use.
 - A structure or an inductive type becomes a struct (one constructor) or an enum (several), one
   for each list of type arguments: `List UInt64` and `List Nat` are two enums.
-- A recursive type, such as `List` or a tree, is an enum. Each constructor with data holds its
-  fields in a struct inside a `Shared` of `lean_trusted`, so that the enum has a finite size. A
-  constructor with no data, such as `List.nil`, allocates nothing.
+- A recursive type, such as `List` or a tree, is an enum. Each constructor with a field that can
+  hold the type again holds its fields in a struct inside a `Shared` of `lean_trusted`, so that
+  the enum has a finite size. Another constructor, such as `List.nil`, allocates nothing.
 - A type implements `Copy` when all its fields do. Otherwise vxlc generates its `Clone`, and
   clones a value at each use. A clone of a `Shared` shares the value.
 - A proof, a type, `Unit` and the IO world have no data at run time. They have no Vx type.
@@ -101,9 +101,8 @@ def fieldTypesOf (t : Expr) : CoreM (Array Expr) := do
     out := out ++ (← ctorFieldTypes c args)
   return out
 
-/-- True when a value of type `t` can hold another value of type `t`, so that `t` is recursive.
-Two types that hold each other are both recursive. -/
-partial def isRecursive (t : Expr) : CoreM Bool := do
+/-- True when a value of type `u` can hold a value of type `t`, or is one. -/
+partial def reaches (u t : Expr) : CoreM Bool := do
   let rec go (todo : List Expr) (seen : Std.HashSet Expr) : CoreM Bool := do
     match todo with
     | [] => return false
@@ -111,7 +110,12 @@ partial def isRecursive (t : Expr) : CoreM Bool := do
       if u == t then return true
       if seen.contains u then return ← go rest seen
       go ((← fieldTypesOf u).toList ++ rest) (seen.insert u)
-  go (← fieldTypesOf t).toList {}
+  go [u] {}
+
+/-- True when a value of type `t` can hold another value of type `t`, so that `t` is recursive.
+Two types that hold each other are both recursive. -/
+def isRecursive (t : Expr) : CoreM Bool := do
+  (← fieldTypesOf t).anyM (reaches · t)
 
 /-- The text of a type in the name of a Vx type, such as `UInt64` for `List UInt64`. -/
 partial def typeText (t : Expr) : String :=
@@ -171,7 +175,9 @@ partial def declareType (fn : Name) (t : Expr) : TransM Ty := do
       | throwError s!"vxlc: {ctor} is not a constructor. This is a bug in vxlc."
     return c
   let fieldName (i : Nat) : TransM VxIdent := do
-    match (getStructureFields (← getEnv) n)[i]? with
+    let env ← getEnv
+    let names := if isStructure env n then getStructureFields env n else #[]
+    match names[i]? with
     | some f => if info.ctors.length == 1 then memberName f else ident s!"f{i}"
     | none => ident s!"f{i}"
   let decl ← match recursive, ctorInfos with
@@ -183,9 +189,12 @@ partial def declareType (fn : Name) (t : Expr) : TransM Ty := do
       pure (TypeDecl.struct name ctor.name fields)
     | _, ctors =>
       let layouts ← ctors.mapM fun ctor => do
-        let types ← (← ctorFieldTypes ctor args).mapM (lowerType fn)
+        let leanTypes ← ctorFieldTypes ctor args
+        let types ← leanTypes.mapM (lowerType fn)
         let variant ← memberName ctor.name
-        if !recursive || types.all Option.isNone then
+        -- Only a constructor with a field that can hold this type again goes on the heap.
+        let cyclic ← leanTypes.anyM (reaches · t)
+        if !recursive || !cyclic then
           return { ctor := ctor.name, variant, fields := types : CtorLayout }
         let boxName ← ident s!"{name.name}_{variant.name}"
         let names ← types.mapIdxM fun i ty => do

@@ -24,6 +24,14 @@ def translateProgram : TransM Vxlc.IR.Module := do
   unless (← getMonoDecl? `main).isSome do throwError "vxlc: the program has no main function"
   let pass2 ← Vxlc.Specialize.specializeProgram
   modify fun s => { s with copies := pass2.decls, failedCopies := pass2.failed }
+  -- `VXLC_DUMP=1` prints the copies, and the Lean code of each copy that pass 2 could not make.
+  if (← IO.getEnv "VXLC_DUMP").isSome then
+    for (_, d) in pass2.decls do IO.eprintln s!"{← ppDecl' d .mono}"
+    for (n, msg) in pass2.failed do
+      IO.eprintln s!"-- no copy {n}: {msg}"
+      if let some d ← getMonoDecl? n then IO.eprintln s!"{← ppDecl' d .mono}"
+      for c in Vxlc.Specialize.calledFunctions n (← getMonoDecl? n) do
+        if let some s ← Vxlc.Specialize.schemeText c then IO.eprintln s!"--   {c} : {s}"
   let some main ← getDecl? `main
     | throwError "vxlc: the program has no main function"
   modify fun s => { s with seen := s.seen.insert `main }

@@ -608,10 +608,10 @@ partial def lowerCases (scope : Array FVarId) (cs : Cases .pure) : FnM (List Stm
       return stmts.toList ++ (← lowerCode inner code)
     | _ => unreachable!
   | .enum name ctors =>
-    -- A value that is not `Copy` stays where it is: the `match` is on a reference, so each
-    -- pattern binds a reference, and the branch copies the fields that it uses.
+    -- A value that is not `Copy` stays where it is: the `match` is on a clone. A pattern cannot
+    -- bind a reference instead, because a loop can assign the variable inside the `match`.
     let .rt _ discrTy _ := discrVal | unreachable!
-    let byRef ← needsClone discrTy
+    let byClone ← needsClone discrTy
     let mut arms := #[]
     for alt in cs.alts do
       match alt with
@@ -636,19 +636,14 @@ partial def lowerCases (scope : Array FVarId) (cs : Cases .pure) : FnM (List Stm
         | none =>
           for p in params do
             match ← bindParam p.fvarId p.type with
-            | some (x, ty) =>
-              if byRef then
-                let r ← freshLocal
-                binds := binds.push (Pattern.bind r)
-                let value ← if ← needsClone ty then copyOf (.var r) ty else pure (.deref (.var r))
-                stmts := stmts.push (.letDecl false x ty value)
-              else binds := binds.push (Pattern.bind x)
+            | some (x, _) =>
+              binds := binds.push (Pattern.bind x)
               inner := inner.push p.fvarId
             | none => pure ()
         let body ← lowerCode inner code
         arms := arms.push (.variant name [] c.variant binds.toList, stmts.toList ++ body)
       | _ => unreachable!
-    return [.matchOn (if byRef then .ref false d else d) arms.toList]
+    return [.matchOn (← if byClone then copyOf d discrTy else pure d) arms.toList]
 
 end
 

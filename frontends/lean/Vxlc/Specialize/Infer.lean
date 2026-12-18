@@ -46,6 +46,11 @@ structure InferState where
   /-- The type variables of the callee at each call of the body that `inferBody` reads, by the
   variable that holds the result. Pass 2 makes the copy of the callee for these types. -/
   callVars : Std.HashMap FVarId (Array MTy) := {}
+  /-- True when each use of a generic value, such as `[]`, gets its own type (`Env.poly`). Pass 2
+  turns it off: it gives each use its own value first (`unshareGeneric`). -/
+  polyValues : Bool := true
+  /-- The number of variables that `unshareGeneric` made. -/
+  nextCopy : Nat := 0
 
 abbrev InferM := StateRefT InferState UnifyM
 
@@ -208,7 +213,11 @@ partial def computeScheme (f : Name) : InferM (Option (Scheme × SchemeSource)) 
       let params := (gs.params.zip mask).filterMap fun (p, keep) => if keep then some p else none
       return some ({ gs with params }, .redArg)
   if let some d ← getBaseDecl? f then
-    return some (← schemeOfBaseType d.type d.params.size, .base)
+    -- The mono form can take more parameters, such as the IO world of `main`.
+    let n := match ← getMonoDecl? f with
+      | some m => max m.params.size d.params.size
+      | none => d.params.size
+    return some (← schemeOfBaseType d.type n, .base)
   if let some info := (← getEnv).find? f then
     if let .ctorInfo ctor := info then return some (← ctorScheme ctor, .kernel)
     let ty ← getOtherDeclBaseType f []
@@ -302,7 +311,7 @@ partial def inferCode (code : Code .pure) (ret : MTy) (env : Env) (stats : BodyS
     let x ← ofExpr .fresh (fun _ => .dyn .other) decl.type
     let env := { env with vars := env.vars.insert decl.fvarId x }
     let stats ← inferLet env stats decl
-    let isPoly ← match decl.value with
+    let isPoly ← if !(← get).polyValues then pure false else match decl.value with
       | .const c _ args =>
         let constArgs := args.all fun
           | .fvar a => env.lits.contains a

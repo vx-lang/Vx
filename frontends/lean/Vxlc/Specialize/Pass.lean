@@ -138,10 +138,79 @@ partial def collectCalls : Code .pure → Std.HashMap FVarId Name → Std.HashMa
   | .cases cs, m => cs.alts.foldl (fun m alt => collectCalls alt.getCode m) m
   | _, m => m
 
+/-- The variables that `v` reads. -/
+def letValueVars : LetValue .pure → Array FVarId
+  | .proj _ _ x => #[x]
+  | .fvar f args => #[f] ++ args.filterMap fun | .fvar x => some x | _ => none
+  | .const _ _ args => args.filterMap fun | .fvar x => some x | _ => none
+  | _ => #[]
+
+/-- `c` with a new `let` for each use of a generic value, such as `[]`. CSE can share one such
+value between uses at different types, such as a `List Nat` and a `List Bool`. After this, each use
+has its own value, with its own type. The value reads only literals, which are still in scope at
+each use. -/
+partial def unshareGeneric (c : Code .pure) (generic : Std.HashMap FVarId (LetDecl .pure) := {}) :
+    InferM (Code .pure) := do
+  -- New `let`s for the generic values that `xs` reads, and the renaming of `xs`.
+  let copies (xs : Array FVarId) : InferM (Array (LetDecl .pure) × Std.HashMap FVarId FVarId) := do
+    let mut lets := #[]
+    let mut renames := {}
+    for x in xs do
+      if let some d := generic[x]? then
+        unless renames.contains x do
+          -- Not `mkFreshFVarId`: its names can equal those of the code that Lean saved.
+          let k := (← get).nextCopy
+          modify fun st => { st with nextCopy := k + 1 }
+          let y : FVarId := ⟨.num `_vxlc_copy k⟩
+          -- Its use decides its type, not the type that CSE kept.
+          lets := lets.push { d with fvarId := y, type := anyExpr }
+          renames := renames.insert x y
+    return (lets, renames)
+  let ren (m : Std.HashMap FVarId FVarId) (x : FVarId) : FVarId := m.getD x x
+  let renArg (m : Std.HashMap FVarId FVarId) : Arg .pure → Arg .pure
+    | .fvar x => .fvar (ren m x)
+    | a => a
+  let wrap (lets : Array (LetDecl .pure)) (k : Code .pure) : Code .pure :=
+    lets.foldr (fun d k => .let d k) k
+  match c with
+  | .let d k =>
+    if let .const callee _ args := d.value then
+      let literals := args.all fun | .fvar _ => false | _ => true
+      if literals && (← getScheme callee).any (isGeneric ·.1) then
+        return ← unshareGeneric k (generic.insert d.fvarId d)
+    let (lets, m) ← copies (letValueVars d.value)
+    let value := match d.value with
+      | .proj t i x => .proj t i (ren m x)
+      | .fvar f args => .fvar (ren m f) (args.map (renArg m))
+      | .const n us args => .const n us (args.map (renArg m))
+      | v => v
+    return wrap lets (.let { d with value } (← unshareGeneric k generic))
+  | .jp d k =>
+    let .mk fvarId binderName params type value := d
+    return .jp (.mk fvarId binderName params type (← unshareGeneric value generic))
+      (← unshareGeneric k generic)
+  | .jmp j args =>
+    let (lets, m) ← copies (args.filterMap fun | .fvar x => some x | _ => none)
+    return wrap lets (.jmp j (args.map (renArg m)))
+  | .return x =>
+    let (lets, m) ← copies #[x]
+    return wrap lets (.return (ren m x))
+  | .cases cs =>
+    let .mk typeName resultType discr alts := cs
+    let (lets, m) ← copies #[discr]
+    let alts ← alts.mapM fun
+      | .alt ctor ps k h => return .alt ctor ps (← unshareGeneric k generic) h
+      | .default k => return .default (← unshareGeneric k generic)
+      | alt => return alt
+    return wrap lets (.cases (.mk typeName resultType (ren m discr) alts))
+  | c => return c
+
 /-- Make the copy `name` of `f` for the types `tys`. -/
 def makeCopy (name f : Name) (tys : Array MTy) : PassM Unit := do
   let some d ← getMonoDecl? f | throwError s!"{f} has no compiled form."
   let .code code := d.value | throwError s!"{f} has no Lean code."
+  let code ← unshareGeneric code
+  let d := { d with value := .code code }
   let some (s, _) ← getScheme f | throwError s!"vxlc finds no signature for {f}."
   -- A root, such as `main`, has no caller to give its flexible variables a type.
   if tys.size > s.numVars || (tys.size < s.numVars && !tys.isEmpty) then
@@ -155,9 +224,10 @@ def makeCopy (name f : Name) (tys : Array MTy) : PassM Unit := do
     let ret := s.ret.instantiate tys
     let (env, _) ← inferBody d params ret
     let u ← getThe UnifyState
-    if let some m := u.mismatches[0]? then
-      throwError s!"its types do not agree: {m.site}: {← zonk m.left} and {← zonk m.right}. \
-        This is a bug in vxlc."
+    if !u.mismatches.isEmpty then
+      let lines ← u.mismatches.toList.mapM fun m => do
+        return s!"{m.site}: {← zonk m.left} and {← zonk m.right}"
+      throwError s!"its types do not agree. This is a bug in vxlc.\n  {"\n  ".intercalate lines}"
     if u.conversions > 0 || u.higherKinded > 0 then
       throwError "a value of this function has a type that vxlc does not know. It needs a \
         DynVal, which comes later."
@@ -178,6 +248,20 @@ def makeCopy (name f : Name) (tys : Array MTy) : PassM Unit := do
   let body ← rewriteCode types callees code
   modify fun st => { st with decls := st.decls.insert name { copy with value := .code body } }
 
+/-- The functions that the Lean code of `d` calls, for `VXLC_DUMP`. -/
+def calledFunctions (_ : Name) : Option (Decl .pure) → Array Name
+  | some { value := .code c, .. } => (collectCalls c {}).fold (fun acc _ n =>
+      if acc.contains n then acc else acc.push n) #[]
+  | _ => #[]
+
+/-- The signature of `f` as text, for `VXLC_DUMP`. -/
+def schemeText (f : Name) : CoreM (Option String) := do
+  let act : InferM (Option String) := do
+    let some (s, src) ← getScheme f | return none
+    return some s!"[{src.name}] {s.params} -> {s.ret}"
+  let ((r, _), _) ← (act.run {}).run {}
+  return r
+
 /-- Run pass 2 from `main`. -/
 def specializeProgram : CoreM PassState := do
   let act : PassM Unit := do
@@ -190,7 +274,7 @@ def specializeProgram : CoreM PassState := do
       catch e =>
         let msg ← e.toMessageData.toString
         modify fun s => { s with failed := s.failed.insert name msg }
-  let ((((), st), _), _) ← ((act.run {}).run {}).run {}
+  let ((((), st), _), _) ← ((act.run {}).run { polyValues := false }).run {}
   return st
 
 end Vxlc.Specialize

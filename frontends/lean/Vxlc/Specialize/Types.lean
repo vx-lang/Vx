@@ -442,6 +442,16 @@ where
       return .con n out
     | _ => return .dyn .other
 
+/-- `ty`, with the type definitions at its head unfolded until it is a function type. Lean's code
+can take more parameters than the declared type shows: a function of type `IO Unit` takes the
+IO world, because `IO Unit` unfolds to a function type. -/
+partial def unfoldToForall (ty : Expr) (fuel : Nat := 16) : CoreM Expr := do
+  let ty := ty.headBeta
+  if ty.isForall || fuel == 0 then return ty
+  let .const n us := ty.getAppFn | return ty
+  let some value ← typeDefinition? n us | return ty
+  unfoldToForall (value.beta ty.getAppArgs) (fuel - 1)
+
 /-- The scheme of a closed base-phase type `∀ (a₁ : A₁) ... (aₙ : Aₙ), B`, with `n` parameters.
 Each of the first `numTypeParams` parameters that is a type becomes a type variable. A later
 parameter that is a type, such as the type field of a structure, is not a variable: a value whose
@@ -454,6 +464,7 @@ partial def schemeOfBaseType (ty : Expr) (n : Nat) (numTypeParams : Nat := n) : 
   let savedBound := (← get).nextBound
   modify fun s => { s with nextBound := 0 }
   for i in [:n] do
+    ty ← unfoldToForall ty
     let .forallE _ d b _ := ty.headBeta
       | throwError s!"vxlc: the type {ty} has fewer than {n} parameters. This is a bug in vxlc."
     if isTypeFormerType d && i < numTypeParams then
