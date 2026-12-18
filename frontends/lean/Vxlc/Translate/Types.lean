@@ -77,9 +77,13 @@ def ctorFieldTypes (ctor : ConstructorVal) (args : Array Expr) : CoreM (Array Ex
   let args := args.map (·.replace fun e => if isDynVal e then some anyExpr else none)
   let mut ty ← getOtherDeclBaseType ctor.name []
   for i in [:ctor.numParams] do
-    let .forallE _ _ b _ := ty.headBeta
+    let .forallE _ d b _ := ty.headBeta
       | throwError s!"vxlc: {ctor.name} has fewer parameters than its type. This is a bug in vxlc."
-    ty := b.instantiate1 (args.getD i (mkConst ``lcErased))
+    -- Lean erases a parameter that is a function on types, such as `β : α → Type` of `Sigma`. A
+    -- field of type `β fst` depends on a value, so it is a `DynVal`.
+    let arg := args.getD i erasedExpr
+    let arg := if arg.isErased && d.headBeta.isForall then anyExpr else arg
+    ty := b.instantiate1 arg
   let mut out := #[]
   for _ in [:ctor.numFields] do
     let .forallE _ d b _ := ty.headBeta

@@ -152,7 +152,16 @@ def redArgMask (g r : Decl .pure) : Option (Array Bool) := Id.run do
 variables. -/
 def ctorScheme (ctor : ConstructorVal) : InferM Scheme := do
   let ty ← getOtherDeclBaseType ctor.name []
-  schemeOfBaseType ty (ctor.numParams + ctor.numFields) ctor.numParams
+  let mut s ← schemeOfBaseType ty (ctor.numParams + ctor.numFields) ctor.numParams
+  -- A field whose type depends on a value, such as `value : Payload isNum` or the field `snd` of
+  -- `Sigma`, is a `DynVal`. Lean writes `lcAny` for the first and `β fst` for the second.
+  for i in [ctor.numParams:s.params.size] do
+    match s.params[i]! with
+    | .bound v => if s.flexible.getD v false then s := s.withDyn v
+    | .app (.bound _) args =>
+      if args.all (· == .erased) then s := { s with params := s.params.set! i (.dyn .dependent) }
+    | _ => pure ()
+  return s
 
 /-- The number of parameters of a base-phase type. -/
 partial def arity (ty : Expr) : Nat :=

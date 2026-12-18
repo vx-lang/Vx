@@ -184,71 +184,98 @@ partial def collectCalls : Code .pure → Std.HashMap FVarId Name → Std.HashMa
   | .cases cs, m => cs.alts.foldl (fun m alt => collectCalls alt.getCode m) m
   | _, m => m
 
-/-- The variables that `v` reads. -/
-def letValueVars : LetValue .pure → Array FVarId
-  | .proj _ _ x => #[x]
-  | .fvar f args => #[f] ++ args.filterMap fun | .fvar x => some x | _ => none
-  | .const _ _ args => args.filterMap fun | .fvar x => some x | _ => none
-  | _ => #[]
+/-- A new variable for a copy that `unshareGeneric` makes. Not `mkFreshFVarId`: its names can
+equal those of the code that Lean saved. -/
+def copyVar : InferM FVarId := do
+  let k := (← get).nextCopy
+  modify fun st => { st with nextCopy := k + 1 }
+  return ⟨.num `_vxlc_copy k⟩
+
+/-- New `let`s that copy the generic value `x`, and the values it reads that are generic too.
+Returns the `let`s in order, and the variable of the copy of `x`. -/
+partial def copyGeneric (generic : Std.HashMap FVarId (LetDecl .pure)) (x : FVarId) :
+    InferM (Array (LetDecl .pure) × FVarId) := do
+  let some d := generic[x]? | return (#[], x)
+  let .const n us args := d.value | return (#[], x)
+  let mut lets := #[]
+  let mut newArgs := #[]
+  for a in args do
+    match a with
+    | .fvar y =>
+      let (ls, y') ← copyGeneric generic y
+      lets := lets ++ ls
+      newArgs := newArgs.push (Arg.fvar y')
+    | a => newArgs := newArgs.push a
+  -- Its use decides its type, not the type that CSE kept.
+  let y ← copyVar
+  return (lets.push { d with fvarId := y, type := anyExpr, value := .const n us newArgs }, y)
 
 /-- `c` with a new `let` for each use of a generic value, such as `[]`. CSE can share one such
-value between uses at different types, such as a `List Nat` and a `List Bool`. After this, each use
-has its own value, with its own type. The value reads only literals, which are still in scope at
-each use. -/
+value between uses at different types, such as a `List Nat` and a `List Bool`, and even between
+two arguments of one call. After this, each use has its own value, with its own type. A
+constructor that holds a generic value, such as `Bag.mk [] 0`, is generic too. The values that a
+copy reads are still in scope at each use, because the copy comes after the original. -/
 partial def unshareGeneric (c : Code .pure) (generic : Std.HashMap FVarId (LetDecl .pure) := {}) :
     InferM (Code .pure) := do
-  -- New `let`s for the generic values that `xs` reads, and the renaming of `xs`.
-  let copies (xs : Array FVarId) : InferM (Array (LetDecl .pure) × Std.HashMap FVarId FVarId) := do
+  -- New `let`s for the generic values that `xs` reads, and the new variable for each of `xs`.
+  let copies (xs : Array FVarId) : InferM (Array (LetDecl .pure) × Array FVarId) := do
     let mut lets := #[]
-    let mut renames := {}
+    let mut out := #[]
     for x in xs do
-      if let some d := generic[x]? then
-        unless renames.contains x do
-          -- Not `mkFreshFVarId`: its names can equal those of the code that Lean saved.
-          let k := (← get).nextCopy
-          modify fun st => { st with nextCopy := k + 1 }
-          let y : FVarId := ⟨.num `_vxlc_copy k⟩
-          -- Its use decides its type, not the type that CSE kept.
-          lets := lets.push { d with fvarId := y, type := anyExpr }
-          renames := renames.insert x y
-    return (lets, renames)
-  let ren (m : Std.HashMap FVarId FVarId) (x : FVarId) : FVarId := m.getD x x
-  let renArg (m : Std.HashMap FVarId FVarId) : Arg .pure → Arg .pure
-    | .fvar x => .fvar (ren m x)
-    | a => a
+      let (ls, y) ← copyGeneric generic x
+      lets := lets ++ ls
+      out := out.push y
+    return (lets, out)
+  let copyArgs (args : Array (Arg .pure)) : InferM (Array (LetDecl .pure) × Array (Arg .pure)) := do
+    let mut lets := #[]
+    let mut out := #[]
+    for a in args do
+      match a with
+      | .fvar x =>
+        let (ls, y) ← copyGeneric generic x
+        lets := lets ++ ls
+        out := out.push (Arg.fvar y)
+      | a => out := out.push a
+    return (lets, out)
   let wrap (lets : Array (LetDecl .pure)) (k : Code .pure) : Code .pure :=
     lets.foldr (fun d k => .let d k) k
   match c with
   | .let d k =>
     if let .const callee _ args := d.value then
-      let literals := args.all fun | .fvar _ => false | _ => true
-      if literals && (← getScheme callee).any (isGeneric ·.1) then
+      let readsGeneric := args.any fun | .fvar x => generic.contains x | _ => false
+      let isCtor := (← getEnv).find? callee matches some (.ctorInfo _)
+      if (isCtor && readsGeneric) || (← getScheme callee).any (isGeneric ·.1) then
         return ← unshareGeneric k (generic.insert d.fvarId d)
-    let (lets, m) ← copies (letValueVars d.value)
-    let value := match d.value with
-      | .proj t i x => .proj t i (ren m x)
-      | .fvar f args => .fvar (ren m f) (args.map (renArg m))
-      | .const n us args => .const n us (args.map (renArg m))
-      | v => v
-    return wrap lets (.let { d with value } (← unshareGeneric k generic))
+    match d.value with
+    | .const n us args =>
+      let (lets, args) ← copyArgs args
+      return wrap lets (.let { d with value := .const n us args } (← unshareGeneric k generic))
+    | .fvar f args =>
+      let (fl, fs) ← copies #[f]
+      let (lets, args) ← copyArgs args
+      return wrap (fl ++ lets) (.let { d with value := .fvar fs[0]! args } (← unshareGeneric k generic))
+    | .proj t i x =>
+      let (lets, xs) ← copies #[x]
+      return wrap lets (.let { d with value := .proj t i xs[0]! } (← unshareGeneric k generic))
+    | _ => return .let d (← unshareGeneric k generic)
   | .jp d k =>
     let .mk fvarId binderName params type value := d
     return .jp (.mk fvarId binderName params type (← unshareGeneric value generic))
       (← unshareGeneric k generic)
   | .jmp j args =>
-    let (lets, m) ← copies (args.filterMap fun | .fvar x => some x | _ => none)
-    return wrap lets (.jmp j (args.map (renArg m)))
+    let (lets, args) ← copyArgs args
+    return wrap lets (.jmp j args)
   | .return x =>
-    let (lets, m) ← copies #[x]
-    return wrap lets (.return (ren m x))
+    let (lets, xs) ← copies #[x]
+    return wrap lets (.return xs[0]!)
   | .cases cs =>
     let .mk typeName resultType discr alts := cs
-    let (lets, m) ← copies #[discr]
+    let (lets, xs) ← copies #[discr]
     let alts ← alts.mapM fun
       | .alt ctor ps k h => return .alt ctor ps (← unshareGeneric k generic) h
       | .default k => return .default (← unshareGeneric k generic)
       | alt => return alt
-    return wrap lets (.cases (.mk typeName resultType (ren m discr) alts))
+    return wrap lets (.cases (.mk typeName resultType xs[0]! alts))
   | c => return c
 
 /-- Make the copy `name` of `f` for the types `tys`. -/
