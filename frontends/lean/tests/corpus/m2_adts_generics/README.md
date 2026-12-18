@@ -11,3 +11,5 @@ apply: each function that a test checks is `@[noinline]`, and `main` prints numb
 - A recursive type holds the fields of a recursive constructor on the heap. A long list overflows
   the stack when the program frees it (see `runtime/lean_trusted/shared.vx`), so the lists here
   are short.
+- A value whose type depends on a value, such as `Tuple n`, is a `DynVal`. These tests pass such
+  values between functions, and read numbers, pairs and lists from them.

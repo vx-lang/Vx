@@ -43,6 +43,7 @@ def translateProgram : TransM Vxlc.IR.Module := do
     let some decl ← getDecl? n
       | throwError s!"vxlc: {n} has no compiled form. This is a bug in vxlc."
     lowerFn decl
+  declareDynVal
   let st ← get
   let before (a b : Nat × String) : Bool := a.1 < b.1 || (a.1 == b.1 && a.2 < b.2)
   let items := st.items.qsort (fun a b => before a.1 b.1) |>.map (·.2)

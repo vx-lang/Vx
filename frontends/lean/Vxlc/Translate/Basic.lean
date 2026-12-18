@@ -80,6 +80,14 @@ structure State where
   runtime : NameSet := {}
   /-- The modules of `lean_trusted` that the code uses, such as `shared`. -/
   trusted : NameSet := {}
+  /-- True when the code uses `DynVal`. Then vxlc declares it at the end, with one variant for
+  each erased form in `dynVariants`, in order. -/
+  dynUsed : Bool := false
+  dynVariants : Array (VxIdent × Option Ty) := #[]
+  /-- The variant of `DynVal` for each erased form, by its Lean type. -/
+  dynVariantOf : Std.HashMap Expr (VxIdent × Option Ty) := {}
+  /-- The conversion functions that vxlc generated, by name. -/
+  converters : Std.HashSet String := {}
 
 abbrev TransM := StateRefT State CoreM
 

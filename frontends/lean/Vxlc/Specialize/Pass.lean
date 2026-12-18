@@ -17,7 +17,9 @@ So the translator sees no `lcAny`.
   named after the function and its types, such as `List.reverse._vx_UInt64`.
 - A type that nothing constrains, such as the element type of a `[]` that the code only measures,
   becomes `lcErased`. Such a value is never read.
-- A copy that vxlc cannot make, such as one that needs a `DynVal`, does not stop the pass. The
+- A value whose type vxlc does not know, such as a value of `Tuple n` for `Tuple : Nat → Type`,
+  has the type `DynVal`. The translator converts between `DynVal` and the known types.
+- A copy that vxlc cannot make does not stop the pass. The
   translator reports its error when it needs the copy. The translator itself handles some calls,
   such as `IO.println` in `main`, and never needs their copies.
 -/
@@ -30,7 +32,18 @@ open Lean Lean.Compiler.LCNF
 either limit, the program uses polymorphic recursion, such as `f` at `List α` calling `f` at
 `List (List α)`. -/
 def maxTypeDepth : Nat := 8
+def maxTypeSize : Nat := 32
 def maxCopies : Nat := 64
+
+/-- The Lean type of a value whose type vxlc does not know. The translator makes it the
+generated enum `DynVal` (section 3.4 of the plan). -/
+def dynValName : Name := `_vxlc.DynVal
+
+def dynValTy : MTy := .con dynValName #[]
+
+def dynValExpr : Expr := mkConst dynValName
+
+def isDynVal (t : Expr) : Bool := t.isConstOf dynValName
 
 structure PassState where
   /-- The copies, by name. -/
@@ -42,6 +55,9 @@ structure PassState where
   queue : Array (Name × Name × Array MTy) := #[]
   /-- The number of copies of each function. -/
   copies : NameMap Nat := {}
+  /-- The functions that reached a limit. A type of their copies that holds `DynVal` is `DynVal`,
+  so that their polymorphic recursion ends. -/
+  limited : NameSet := {}
 
 abbrev PassM := StateRefT PassState InferM
 
@@ -50,14 +66,39 @@ partial def MTy.depth : MTy → Nat
   | .arrow d c => 1 + max d.depth c.depth
   | _ => 0
 
+/-- The number of type constants in `t`. -/
+partial def MTy.size : MTy → Nat
+  | .con _ args | .app _ args => 1 + args.foldl (fun n a => n + a.size) 0
+  | .arrow d c => 1 + d.size + c.size
+  | _ => 0
+
+partial def MTy.hasDynVal : MTy → Bool
+  | .con n args => n == dynValName || args.any MTy.hasDynVal
+  | .arrow d c => d.hasDynVal || c.hasDynVal
+  | _ => false
+
+/-- `t` with `DynVal` as `dyn` again, for the unification in a copy. -/
+partial def MTy.unground : MTy → MTy
+  | .con n args => if n == dynValName then .dyn .other else .con n (args.map MTy.unground)
+  | .arrow d c => .arrow d.unground c.unground
+  | t => t
+
 /-- The text of a concrete type in the name of a copy. -/
 partial def MTy.nameText : MTy → String
   | .con n args =>
+    if n == dynValName then "DynVal" else
     if args.isEmpty then n.toString else
       s!"{n}({",".intercalate (args.toList.map MTy.nameText)})"
   | .arrow d c => s!"({d.nameText}->{c.nameText})"
   | .erased => "_"
   | t => t.format
+
+/-- The text of a concrete type, as a person writes it, for messages. -/
+partial def MTy.text : MTy → String
+  | .con n args =>
+    let n := if n == dynValName then "DynVal" else n.toString
+    if args.isEmpty then n else s!"({n} {" ".intercalate (args.toList.map MTy.text)})"
+  | t => t.nameText
 
 /-- The name of the copy of `f` for the types `tys`. -/
 def copyName (f : Name) (tys : Array MTy) : Name :=
@@ -65,16 +106,15 @@ def copyName (f : Name) (tys : Array MTy) : Name :=
   if tys.all (· == .erased) then f else
     .str f s!"_vx_{"_".intercalate (tys.toList.map MTy.nameText)}"
 
-/-- The concrete type of `t`: every solved variable replaced, and every variable that nothing
-constrains replaced by `erased`. Fails for a type that is not concrete, such as `dyn`. -/
+/-- The concrete type of `t`: every solved variable replaced, every variable that nothing
+constrains replaced by `erased`, and `dyn` replaced by `DynVal`. -/
 partial def ground (t : MTy) : UnifyM MTy := do
   match ← zonk t with
   | .var _ => return .erased
   | .con n args => return .con n (← args.mapM ground)
   | .arrow d c => return .arrow (← ground d) (← ground c)
   | .erased => return .erased
-  | .dyn c => throwError s!"a value of this function has a type that vxlc does not know \
-      ({c.name}). It needs a DynVal, which comes later."
+  | .dyn _ => return dynValTy
   | t => throwError s!"a value of this function has the type {t}, which is not concrete. \
       This is a bug in vxlc."
 
@@ -92,15 +132,21 @@ def hasCode (c : Name) : CoreM Bool := do
 
 /-- Ask for the copy of `f` for `tys`, and return its name. -/
 def request (f : Name) (tys : Array MTy) : PassM Name := do
+  -- Past a limit, the program uses polymorphic recursion, such as `f` at `α` calling `f` at
+  -- `α × α`. Such a type becomes `DynVal`, and the caller converts its value.
+  let n := ((← get).copies.find? f).getD 0
+  let big (t : MTy) := t.depth > maxTypeDepth || t.size > maxTypeSize
+  if n ≥ maxCopies || tys.any big then
+    modify fun s => { s with limited := s.limited.insert f }
+  let limited := (← get).limited.contains f
+  let tys := tys.map fun t =>
+    if t == .erased then t
+    else if n ≥ maxCopies || big t || (limited && t.hasDynVal) then dynValTy
+    else t
   let name := copyName f tys
   unless (← get).seen.contains name do
-    let n := ((← get).copies.find? f).getD 0
-    modify fun s => { s with seen := s.seen.insert name, copies := s.copies.insert f (n + 1) }
-    if n ≥ maxCopies || tys.any (·.depth > maxTypeDepth) then
-      modify fun s => { s with failed := s.failed.insert name s!"{f} calls itself at ever larger \
-        types (polymorphic recursion). Such a call needs a DynVal, which comes later." }
-    else
-      modify fun s => { s with queue := s.queue.push (name, f, tys) }
+    modify fun s => { s with seen := s.seen.insert name, copies := s.copies.insert f (n + 1),
+                             queue := s.queue.push (name, f, tys) }
   return name
 
 /-- The body `c` of a copy: each variable with its concrete type, and each call naming the copy
@@ -218,7 +264,7 @@ def makeCopy (name f : Name) (tys : Array MTy) : PassM Unit := do
       This is a bug in vxlc."
   modifyThe InferState fun st => { st with callVars := {} }
   let (copy, requests, types) ← withFreshUnify do
-    let mut tys := tys
+    let mut tys := tys.map MTy.unground
     while tys.size < s.numVars do tys := tys.push (← freshVar)
     let params := s.params.map (·.instantiate tys)
     let ret := s.ret.instantiate tys
@@ -228,9 +274,9 @@ def makeCopy (name f : Name) (tys : Array MTy) : PassM Unit := do
       let lines ← u.mismatches.toList.mapM fun m => do
         return s!"{m.site}: {← zonk m.left} and {← zonk m.right}"
       throwError s!"its types do not agree. This is a bug in vxlc.\n  {"\n  ".intercalate lines}"
-    if u.conversions > 0 || u.higherKinded > 0 then
-      throwError "a value of this function has a type that vxlc does not know. It needs a \
-        DynVal, which comes later."
+    if u.higherKinded > 0 then
+      throwError "it uses a type variable applied to types, such as `m α` in monadic code, in a \
+        way that vxlc cannot translate yet."
     let mut types : Std.HashMap FVarId Expr := {}
     for (x, t) in env.vars do types := types.insert x (toExpr (← ground t))
     let mut requests := #[]

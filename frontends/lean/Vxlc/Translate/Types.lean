@@ -29,6 +29,7 @@ import Vxlc.Translate.Basic
 
 namespace Vxlc.Translate
 open Lean Lean.Compiler.LCNF
+open Vxlc.Specialize (dynValName dynValExpr isDynVal)
 open Vxlc.IR hiding Expr Ident Param
 
 /-- The Vx type of a Lean type with built-in support, such as `UInt8`. The outer `none` means
@@ -71,6 +72,9 @@ def needsClone (ty : Ty) : TransM Bool := do
 /-- The Lean types of the fields of the constructor `ctor`, for the type arguments `args`. A field
 whose type depends on an earlier field gets `lcAny`, as `toMonoType` does. -/
 def ctorFieldTypes (ctor : ConstructorVal) (args : Array Expr) : CoreM (Array Expr) := do
+  -- `toMonoType` looks up each type constant, and `DynVal` is not one of Lean. It keeps `lcAny`.
+  -- A field of a type that vxlc does not know is a `DynVal`.
+  let args := args.map (·.replace fun e => if isDynVal e then some anyExpr else none)
   let mut ty ← getOtherDeclBaseType ctor.name []
   for i in [:ctor.numParams] do
     let .forallE _ _ b _ := ty.headBeta
@@ -80,7 +84,8 @@ def ctorFieldTypes (ctor : ConstructorVal) (args : Array Expr) : CoreM (Array Ex
   for _ in [:ctor.numFields] do
     let .forallE _ d b _ := ty.headBeta
       | throwError s!"vxlc: {ctor.name} has fewer fields than its type. This is a bug in vxlc."
-    out := out.push (← toMonoType d)
+    let field ← toMonoType d
+    out := out.push (field.replace fun e => if e.isConstOf ``lcAny then some dynValExpr else none)
     ty := b.instantiate1 anyExpr
   return out
 
@@ -122,6 +127,7 @@ partial def typeText (t : Expr) : String :=
   match t.getAppFn with
   | .const n _ =>
     let args := t.getAppArgs
+    if n == dynValName then "DynVal" else
     if args.isEmpty then n.toString else s!"{n}({",".intercalate (args.toList.map typeText)})"
   | _ => "_"
 
@@ -132,6 +138,9 @@ mutual
 partial def lowerType (fn : Name) (t : Expr) : TransM (Option Ty) := do
   match t with
   | .const n _ =>
+    if n == dynValName then
+      modify fun s => { s with dynUsed := true, cloneTypes := s.cloneTypes.insert "DynVal" }
+      return some (.named (← ident "DynVal") [])
     if let some (module, name) := runtimeType? n then
       useRuntime module
       return some (.named (← ident name) [])
@@ -160,8 +169,8 @@ partial def declareType (fn : Name) (t : Expr) : TransM Ty := do
   if info.numIndices != 0 then
     fail fn s!"it uses the type {n}, which has indices. Types with indices come later."
   if args.any fun a => a.isConstOf ``lcAny then
-    fail fn s!"it uses the type {t}, whose type argument vxlc does not know. It needs a DynVal, \
-      which comes later."
+    throwError s!"vxlc: {fn} uses the type {t}, whose type argument is not known. Pass 2 gives \
+      each such type DynVal, so this is a bug in vxlc."
   let name ← if args.isEmpty then globalName n
     else ident (Name.str n s!"_vx_{",".intercalate (args.toList.map typeText)}").mangle
   let recursive ← isRecursive t

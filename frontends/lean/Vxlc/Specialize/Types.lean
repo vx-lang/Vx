@@ -204,6 +204,10 @@ partial def unify (a b : MTy) : UnifyM Unit := do
   | .var i, .var j => if i != j then bind i b
   | .var i, t | t, .var i => bind i t
   | .dyn _, .dyn _ | .erased, .erased => pure ()
+  | .dyn c, .con _ args | .con _ args, .dyn c =>
+    -- The erased form of `T α` is `T DynVal`: each type argument that is not known is `dyn` too.
+    modify fun s => { s with conversions := s.conversions + 1 }
+    for x in args do unify x (.dyn c)
   | .dyn _, _ | _, .dyn _ => modify fun s => { s with conversions := s.conversions + 1 }
   | .rigid i, .rigid j => if i != j then mismatch a b
   | .param i, .param j => if i != j then mismatch a b
@@ -290,6 +294,11 @@ def Scheme.instantiateVars (s : Scheme) : UnifyM (Array MTy × Array MTy × MTy)
 def Scheme.instantiate (s : Scheme) : UnifyM (Array MTy × MTy) := do
   let (_, ps, r) ← s.instantiateVars
   return (ps, r)
+
+/-- The scheme `s` with its type variable `i` replaced by `dyn`. -/
+def Scheme.withDyn (s : Scheme) (i : Nat) : Scheme :=
+  let vars := (List.range s.numVars).toArray.map fun j => if j == i then .dyn .baseAny else .bound j
+  { s with params := s.params.map (·.instantiate vars), ret := s.ret.instantiate vars }
 
 /-- The scheme `s` with its type variables rigid, to check the body of its function. A flexible
 variable gets a new variable. -/

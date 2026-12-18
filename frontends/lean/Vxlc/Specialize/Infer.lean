@@ -200,6 +200,36 @@ partial def getScheme (f : Name) : InferM (Option (Scheme × SchemeSource)) := d
   if (← get).inProgress.contains f then return none
   let s ← computeScheme f
   modify fun st => { st with schemes := st.schemes.insert f s }
+  let some (sch, .base) := s | return s
+  -- A recursive call in the body sees the signature before this step.
+  let s := some (← settleFlexible f sch, SchemeSource.base)
+  modify fun st => { st with schemes := st.schemes.insert f s }
+  return s
+
+/-- `s` with each flexible variable that the body of `f` gives two types replaced by `dyn`, such
+as the result of `build : (n : Nat) → Tuple n`, which is `Unit` or a pair. -/
+partial def settleFlexible (f : Name) (s : Scheme) : InferM Scheme := do
+  unless s.flexible.any id do return s
+  let some d ← getMonoDecl? f | return s
+  let .code _ := d.value | return s
+  -- `callVars` belongs to the body that pass 2 copies now, and the ids of two bodies can be equal.
+  let count (s : Scheme) : InferM Nat := withFreshUnify do
+    let (params, ret) ← s.rigid
+    if params.size != d.params.size then return 0
+    let saved := (← get).callVars
+    discard <| inferBody d params ret
+    modify fun st => { st with callVars := saved }
+    return (← getThe UnifyState).mismatches.size
+  let mut best ← count s
+  let mut s := s
+  for i in [:s.numVars] do
+    if best == 0 then break
+    if s.flexible.getD i false then
+      let s' := s.withDyn i
+      let n ← count s'
+      if n < best then
+        s := s'
+        best := n
   return s
 
 partial def computeScheme (f : Name) : InferM (Option (Scheme × SchemeSource)) := do
