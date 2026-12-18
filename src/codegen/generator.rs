@@ -865,6 +865,27 @@ impl<'c> MeliorGenerator<'c> {
             }
         }
 
+        // Two memrefs in the same memory space, with one element type and rank, are the same
+        // buffer; only the static extents differ. `Tensor::fill` on a static type lowers to the
+        // dynamic form, while a match merge block takes its type from the annotation.
+        if is_any_memref(from_ty) && is_any_memref(to_ty) {
+            if let (Ok(from), Ok(to)) = (MemRefType::try_from(from_ty), MemRefType::try_from(to_ty))
+            {
+                if from.element() == to.element()
+                    && from.rank() == to.rank()
+                    && memory_space(from_ty) == memory_space(to_ty)
+                {
+                    let cast_op =
+                        melior::ir::operation::OperationBuilder::new("memref.cast", self.loc())
+                            .add_operands(&[val])
+                            .add_results(&[to_ty])
+                            .build()
+                            .unwrap();
+                    return Ok(block.append_operation(cast_op).result(0)?.into());
+                }
+            }
+        }
+
         if from_ty == self.i32_ty && to_ty == self.i64_ty {
             let cast_op = melior::ir::operation::OperationBuilder::new("arith.extsi", self.loc())
                 .add_operands(&[val])
@@ -3601,6 +3622,31 @@ impl<'c> MeliorGenerator<'c> {
             Expr::If(i) => self
                 .infer_ast_block_in(&i.then_block, locals)
                 .or_else(|| self.infer_ast_block_in(i.else_block.as_deref()?, locals)),
+            // A bare array literal is a rank-1 tensor of scalar elements, and a nested
+            // initializer list has one dimension per level. The checker types both as
+            // `Tensor`, so recovering that here lets an arm or an unannotated binding name
+            // the type its value has.
+            Expr::Array(arr) => {
+                let first = arr.initializer_values().first().copied()?;
+                let syntax::Type::Scalar(elem) = self.infer_ast_type_in(first, locals)? else {
+                    return None;
+                };
+                let shape = arr
+                    .initializer_shape()
+                    .unwrap_or_else(|| vec![arr.elements.len()]);
+                let dims: Vec<syntax::Dim> = shape
+                    .into_iter()
+                    .map(|n| {
+                        syntax::Dim::Static(Expr::Number(syntax::NumberExpr {
+                            written: None,
+                            value: n.to_string().into(),
+                            ty: Some(syntax::ElementType::I32),
+                            span: syntax::Span::default(),
+                        }))
+                    })
+                    .collect();
+                Some(syntax::Type::Tensor(elem, dims, None))
+            }
             // A `match` that gives a value has the type of an arm's last expression.
             Expr::Match(m) => {
                 let scrutinee = self.infer_ast_type_in(&m.expr, locals);
