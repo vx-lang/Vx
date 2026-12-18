@@ -191,8 +191,36 @@ fn a_let_of_a_call(c : bool) -> f32 {
   return r[0][0];
 }
 
-// These compile: the reference points outside the `if`, the call runs inside the block, or the
-// value is a copy.
+// A variable of an `unsafe` block is gone once the block ends, as in an `if`.
+fn an_unsafe_block_with_a_named_variable() -> i64 {
+  // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:15: this `unsafe` block gives a value that points into one of its own blocks
+  return show(unsafe { let w = make(7); &w });
+}
+
+// Rust keeps `make(7)` as long as `r`. Vx refuses the `let`.
+fn a_let_of_an_if_with_values_with_no_name(k : bool) -> i64 {
+  // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:3: `r` is given a value that points
+  let r = if k {
+    &make(7)
+  } else {
+    &make(8)
+  };
+  return show(r);
+}
+
+// A value with no name in an `unsafe` block lives to the end of the `let`, but not as long as `r`.
+fn a_let_of_an_unsafe_block_with_a_value_with_no_name() -> i64 {
+  // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:3: `r` is given a reference into a value with no name
+  let r = unsafe { &make(7) };
+  return show(r);
+}
+
+// These compile: the reference points outside the `if`, the call runs inside the block, the
+// value is a copy, or a value with no name in an `unsafe` block lives to the end of the call.
+fn an_unsafe_block_with_a_value_with_no_name() -> i64 {
+  return show(unsafe { &make(7) });
+}
+
 fn outer_values(c : bool, a : &Tensor<f32, [3, 4]>, b : &Tensor<f32, [3, 4]>) -> f32 {
   return read_grid(if c {
     a
@@ -257,6 +285,10 @@ fn main() -> i32 {
   println!("{}", a_return_of_a_field(true));
   println!("{}", a_dereference_as_the_value_of_a_branch(true, true));
   println!("{}", a_let_of_a_call(true));
+  println!("{}", an_unsafe_block_with_a_named_variable());
+  println!("{}", a_let_of_an_if_with_values_with_no_name(true));
+  println!("{}", a_let_of_an_unsafe_block_with_a_value_with_no_name());
+  println!("{}", an_unsafe_block_with_a_value_with_no_name());
   println!("{}", outer_values(true, &a, &b));
   println!("{}", variables_before_the_if(true));
   println!("{}", a_call_in_the_branch(true));
