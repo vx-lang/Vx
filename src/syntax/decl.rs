@@ -325,6 +325,8 @@ pub struct TraitDecl {
     /// `pub`, `pkg` or neither, as for [`Function::visibility`]. A file that the level does not
     /// reach cannot name the trait.
     pub visibility: crate::gid::Visibility,
+    /// `pub sealed trait`: each file can use the trait, and only its own package can implement it.
+    pub sealed: bool,
     pub place: DeclPlace,
 }
 

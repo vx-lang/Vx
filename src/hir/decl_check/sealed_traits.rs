@@ -1,0 +1,68 @@
+//===- decl_check submodule - Vx Compiler -----------------------*- Rust -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// Each file can use a `pub sealed trait`, and only the package of the trait can implement it
+// (E5008). docs/lang/visibility.md, section 7, has the rule.
+//
+//===----------------------------------------------------------------------===//
+
+use super::super::*;
+
+/// The file name of `file`, for a message.
+fn file_name(file: &str) -> String {
+    let name = std::path::Path::new(file).file_name();
+    name.map_or(file.to_string(), |n| n.to_string_lossy().into_owned())
+}
+
+impl TypeChecker<'_> {
+    /// E5008 for an impl of a sealed trait outside the package of the trait. An impl that a
+    /// macro writes belongs to the file that calls the macro, as for E3066.
+    pub fn check_sealed_trait_impls(&mut self) {
+        let mut found: Vec<(&ImplBlock, String)> = Vec::new();
+        for ib in self.env.impls.values().flatten() {
+            if let Some(message) = self.sealed_impl_error(ib) {
+                found.push((ib, message));
+            }
+        }
+        // The impl table is a hash map. Sorted, the errors come in the same order each time.
+        found.sort_by_key(|(ib, _)| {
+            (
+                ib.place.file.clone(),
+                ib.place.span.line,
+                ib.place.span.column,
+            )
+        });
+        let outside = self.errors.here();
+        for (ib, message) in found {
+            self.errors.point_at(&ib.place, &outside);
+            self.errors
+                .error_with_code(crate::diagnostic::DiagnosticCode::E5008, message, None);
+        }
+        self.errors.point_back(outside);
+    }
+
+    fn sealed_impl_error(&self, ib: &ImplBlock) -> Option<String> {
+        let name = ib.trait_name.as_ref()?;
+        let decl = self.env.traits.get(name).filter(|t| t.sealed)?;
+        let (theirs, ours) = (decl.place.file.as_ref()?, ib.place.file.as_ref()?);
+        let package = self.env.file_packages.get(theirs);
+        if theirs == ours || (package.is_some() && package == self.env.file_packages.get(ours)) {
+            return None;
+        }
+        let file = file_name(theirs);
+        let who = match package {
+            Some(p) if !p.is_empty() => format!("the package `{p}`"),
+            Some(_) => "the files of the program".to_string(),
+            None => format!("`{file}`"),
+        };
+        Some(format!(
+            "`{name}` is a sealed trait in `{file}`, so only {who} can implement it. Write \
+             `pub trait {name}` there, so that other packages can implement it"
+        ))
+    }
+}

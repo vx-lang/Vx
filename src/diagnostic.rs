@@ -706,6 +706,10 @@ pub enum DiagnosticCode {
     /// program that links a library through its `.vxlib` is another package, so it can use a
     /// field of the library only where the level is `pub`.
     E5007,
+    /// An impl of a sealed trait outside the package of the trait. Each file can use a
+    /// `pub sealed trait`, but only its own package can implement it. So the package knows each
+    /// impl of the trait, and it can add a method to the trait without breaking other packages.
+    E5008,
 
     // --- Topology/Hardware Errors (E6xxx) ---
     /// Topology mismatch in function call

@@ -191,7 +191,17 @@ file is another package. So it can read a field of the library only when the lev
 The other items:
 
 - **Traits** can be `sealed`. Any file can use a `pub sealed trait`, but only its own package can
-  implement it.
+  implement it (E5008). So the package knows each impl, and it can add a method to the trait
+  without breaking other packages. `sealed` needs `pub`, because a file that cannot name a trait
+  cannot implement it either. An impl that a macro writes belongs to the file that calls the
+  macro. So a macro of the package cannot implement the trait in another package. The `.vxlib`
+  file does not hold traits yet, so it does not keep `sealed` either.
+
+  ```rust
+  pub sealed trait Shape {
+    fn sides(self : &Self) -> i64;
+  }
+  ```
 
 - **Impls** can have a level. Only the package can use a `pkg impl Debug for Plan`. The impl still
   holds its place for coherence in the whole program, so no other package can write a second one.
