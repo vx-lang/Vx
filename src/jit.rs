@@ -1599,10 +1599,9 @@ fn execute_streams(
 /// On Linux the runner libraries and the shims are optional: a program that
 /// prints no tensors never calls them, and GNU ld would otherwise record all of
 /// them in `DT_NEEDED`, loading libMLIR and libLLVM before `main`. `--as-needed`
-/// keeps them only for a program that calls them. The shims must come before the
-/// runner libraries: the linker only keeps a library that satisfies an
-/// undefined symbol from an already-needed library, and the shims call into the
-/// runners.
+/// keeps them only for a program that calls them. The shim records its own
+/// dependency on `libmlir_runner_utils`, so lld and GNU ld both keep the runner
+/// where the shim needs it.
 ///
 /// macOS takes no flag: the Apple linker knows no `--as-needed`, and
 /// `-dead_strip_dylibs` would also drop the runner utils the shims call into.
@@ -1885,9 +1884,9 @@ mod tests {
     }
 
     /// Linux must not record the MLIR runner utils or the shims for a program that
-    /// never calls them: they load libMLIR and libLLVM before `main`. The shims
-    /// come before the runner utils so GNU ld keeps the runners when the shims
-    /// need them.
+    /// never calls them: they load libMLIR and libLLVM before `main`. The shim
+    /// records its own dependency on the runner utils, so a program loads them
+    /// through the shim without relying on GNU ld's transitive resolution.
     #[test]
     fn linux_links_the_mlir_runners_only_as_needed() {
         assert_eq!(

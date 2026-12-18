@@ -132,6 +132,18 @@ fn xpu_root() -> Option<XpuToolchain> {
     None
 }
 
+/// The directory LLVM installs its runtime libraries in, or `None` if `llvm-config` cannot say.
+fn llvm_libdir() -> Option<PathBuf> {
+    let llvm_config = env::var("LLVM_CONFIG_PATH").unwrap_or_else(|_| "llvm-config".to_string());
+    let out = Command::new(&llvm_config).arg("--libdir").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let dir = String::from_utf8(out.stdout).ok()?;
+    let dir = dir.trim();
+    (!dir.is_empty()).then(|| PathBuf::from(dir))
+}
+
 fn main() {
     // Ensure llvm-config is in PATH because the `melior` and `tblgen` dependencies require it.
     let llvm_configs = [
@@ -203,6 +215,26 @@ fn main() {
                 std::env::consts::DLL_PREFIX,
                 std::env::consts::DLL_SUFFIX
             ));
+            // The shim calls the half-precision printers in the runner utils. lld does not
+            // resolve a needed shared library's undefined symbols through another library on
+            // the executable's link line, so record the dependency in the shim itself. The
+            // executable's RUNPATH does not apply to the shim's DT_NEEDED entry, so the shim
+            // gets its own rpath: the LLVM directory in a checkout, or the bundled directory
+            // in an installed toolchain.
+            if let Some(libdir) = llvm_libdir() {
+                let runner = libdir.join(format!(
+                    "{}mlir_runner_utils{}",
+                    std::env::consts::DLL_PREFIX,
+                    std::env::consts::DLL_SUFFIX
+                ));
+                if runner.exists() {
+                    cmd.args(["-Wl,--no-as-needed", "-Wl,--allow-shlib-undefined"]);
+                    cmd.arg(&runner);
+                    cmd.arg(format!("-Wl,-rpath,{}", libdir.display()));
+                    cmd.arg("-Wl,-rpath,$ORIGIN/../llvm/lib");
+                    cmd.arg("-Wl,--as-needed");
+                }
+            }
         }
         cmd.args(["-o", shim_path.to_str().unwrap()]);
         match cmd.status() {
