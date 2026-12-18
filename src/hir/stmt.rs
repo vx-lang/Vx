@@ -11,11 +11,14 @@
 //===----------------------------------------------------------------------===//
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use super::*;
 
 use crate::hir;
-use crate::hir::borrow_cx::{BlockUses, StoreHolder};
+use crate::hir::borrow_cx::{
+    insert_map_shared, insert_shared, remove_map_shared, remove_shared, BlockUses, StoreHolder,
+};
 use crate::hir::env::{AssignmentTarget, BorrowRecord};
 
 /// The constant values and the scope of each, read before a statement that is a call.
@@ -78,9 +81,21 @@ pub(crate) struct CallNames {
     depth: usize,
 }
 
+/// The compile-time values before a loop body.
+pub(crate) enum ValuesBeforeALoop {
+    /// Inside a `comptime` block, where the loop runs: all the values as one map, and the
+    /// scope of each name.
+    Comptime {
+        values: HashMap<crate::symbol::Symbol, Value>,
+        scopes: HashMap<crate::symbol::Symbol, usize>,
+    },
+    /// A run-time loop: the scopes as they were. A copy shares the shards of the values.
+    RunTime(Vec<crate::hir::scope_values::ScopeValues>),
+}
+
 /// See [`TypeChecker::save_flow_state`].
 pub(crate) struct FlowState {
-    moved: Vec<HashSet<String>>,
+    moved: Vec<Rc<HashSet<String>>>,
     borrows: HashMap<crate::symbol::Symbol, Vec<crate::hir::env::BorrowRecord>>,
     drops: crate::hir::check::drops::DropFrames,
     loop_exit_borrows: crate::hir::borrow_cx::LoopExitBorrowCount,
@@ -218,7 +233,7 @@ impl<'a> TypeChecker<'a> {
         let mut outer_reference_bindings = HashSet::new();
         let mut outer_callable_bindings = HashSet::new();
         for scope in &self.scopes {
-            for (name, (ty, _)) in scope {
+            for (name, (ty, _)) in scope.iter() {
                 outer_bindings.insert(name.clone());
                 if self.type_can_carry_mut_reference(ty) {
                     outer_reference_bindings.insert(name.clone());
@@ -430,7 +445,9 @@ impl<'a> TypeChecker<'a> {
                 {
                     terminated = true;
                     terminated_at = Some(i);
-                    state_at_end = Some(self.save_flow_state());
+                    if Self::exit_leaves_code_after(i, body.len(), false) {
+                        state_at_end = Some(self.save_flow_state());
+                    }
                 }
                 _ => {}
             }
@@ -449,6 +466,12 @@ impl<'a> TypeChecker<'a> {
         self.speculating = saved_speculating;
         self.borrow.exit_block();
         pass_end
+    }
+
+    /// Whether code that is checked after the exit at `index` follows it: a later statement or
+    /// the block's value. With none, the saved state would be put back unchanged.
+    pub(crate) fn exit_leaves_code_after(index: usize, stmt_count: usize, has_value: bool) -> bool {
+        index + 1 < stmt_count || has_value
     }
 
     /// What the checks after a `return`, `break` or `continue` change, but code that runs
@@ -893,11 +916,14 @@ impl<'a> TypeChecker<'a> {
         self.current_assignment_target = AssignmentTarget::None;
         self.borrow.end_let();
 
+        let innermost = self.consteval.env.len() - 1;
         if let Some(val) = self.eval_expr(expr, &self.consteval_values_for(expr)) {
-            let innermost = self.consteval.env.len() - 1;
             self.consteval
                 .scope_values_mut(innermost)
                 .insert(name.to_string().into(), val);
+        } else {
+            // `let n = v` after `let n = 5` in the same scope: `n` is no longer known.
+            self.consteval.forget_value(innermost, name.as_ref());
         }
 
         // The binding records no tile when its memory is already recorded. A `transfer(..)`
@@ -990,11 +1016,14 @@ impl<'a> TypeChecker<'a> {
                 other => other,
             };
             self.insert(name.to_string(), held);
-            let depth = self.current_scope_depth();
+            let here = self
+                .literal_typed_lets
+                .last_mut()
+                .expect("a `let` is in a scope");
             if from_literal {
-                self.literal_typed_lets.insert(name.to_string(), depth);
-            } else if self.literal_typed_lets.get(name.as_ref()) == Some(&depth) {
-                self.literal_typed_lets.remove(name.as_ref());
+                insert_shared(here, name.as_ref());
+            } else {
+                remove_shared(here, name.as_ref());
             }
             ty
         };
@@ -1002,12 +1031,14 @@ impl<'a> TypeChecker<'a> {
             self.forget_new_borrows_of_tracked(name.as_ref(), &borrows_before, &log_mark);
             self.end_unheld_borrows_since(&borrows_before);
         }
-        let depth = self.current_scope_depth();
+        let here = self
+            .string_literal_lets
+            .last_mut()
+            .expect("a `let` is in a scope");
         if let Some(len) = text_len {
-            self.string_literal_lets
-                .insert(name.to_string(), (depth, len));
-        } else if self.string_literal_lets.get(name.as_ref()).map(|(d, _)| *d) == Some(depth) {
-            self.string_literal_lets.remove(name.as_ref());
+            insert_map_shared(here, name.as_ref(), len);
+        } else {
+            remove_map_shared(here, name.as_ref());
         }
 
         // The region's device has to represent what the body builds. A type annotation, or a
@@ -1762,6 +1793,22 @@ impl<'a> TypeChecker<'a> {
         if next_fn.is_some() {
             self.drops_bind_loop_item(iter, body, &iter_ty);
         }
+        // The values before the loop and the bounds of the range are read before `iter` exists.
+        // In `for i in 0..i`, the end is the outer `i`, which `iter` hides from here on.
+        let mut values_before = self.values_before_a_loop();
+        if let ValuesBeforeALoop::RunTime(env) = &mut values_before {
+            // The values are settled after the scope of the loop ends.
+            assert_eq!(env.len(), outer_depth + 1);
+            env.truncate(outer_depth);
+        }
+        let reassigns_iter = crate::hir::check::raw::body_reassigns(body, iter);
+        let range_bounds = match &**iterable {
+            Expr::Range(r) if !reassigns_iter => Some((
+                self.eval_with_known_values(&r.start),
+                self.eval_with_known_values(&r.end),
+            )),
+            _ => None,
+        };
         self.insert(iter.clone(), iter_ty); // Still assuming i64 for most things, but it works for our current test cases.
 
         // A range loop constrains its induction variable: `for i in a..b` gives
@@ -1862,11 +1909,6 @@ impl<'a> TypeChecker<'a> {
         }
         let (pass_bases, without_clauses, keeps) = self.assume_loop_invariants(invariants, body);
 
-        // What is known before the body is walked, and where each name lives. Both are
-        // needed after: the walk folds one iteration's worth of assignments into the
-        // environment, and settling that up requires the state it started from.
-        let before = self.consteval_snapshot();
-        let scopes = self.consteval_scopes();
         self.forget_values_a_loop_writes(body);
 
         let marks_before = self.moved_snapshot();
@@ -1874,7 +1916,7 @@ impl<'a> TypeChecker<'a> {
         self.borrow
             .loop_exits
             .push(crate::hir::borrow_cx::LoopExits {
-                changed_before: std::mem::take(&mut self.changed_vars),
+                changed_before: Rc::new(std::mem::take(&mut self.changed_vars)),
                 passes,
                 outer_depth,
                 order: self.traffic.placement_order,
@@ -1885,16 +1927,8 @@ impl<'a> TypeChecker<'a> {
             binds: Some(iter.as_str()),
             evaluates: Some(&**iterable),
         };
-        let bounds = match &**iterable {
-            Expr::Range(r) if !crate::hir::check::raw::body_reassigns(body, iter) => {
-                match (
-                    self.eval_expr(&r.start, &before),
-                    self.eval_expr(&r.end, &before),
-                ) {
-                    (Some(Value::Int(lo)), Some(Value::Int(hi))) => Some((lo, hi)),
-                    _ => None,
-                }
-            }
+        let bounds = match range_bounds {
+            Some((Some(Value::Int(lo)), Some(Value::Int(hi)))) => Some((lo, hi)),
             _ => None,
         };
         self.unroll_candidates
@@ -1945,18 +1979,16 @@ impl<'a> TypeChecker<'a> {
         }
         let lp = self.invariant_loops.pop().expect("pushed above");
 
-        let mut after = before.clone();
-        let ran = self.run_loop_for_consteval(&mut after, |checker, env| {
-            checker.eval_for_loop(iter, iterable, body, env)
-        });
-        self.settle_loop_consteval(&before, &scopes, ran, &after);
-        self.report_steps_exceeded(&loop_span);
-
         self.consteval.constraints.truncate(prev_constraints_len);
         for name in &keeps {
             self.assume_invariants_of(name);
         }
+        // The values are settled without the scope of `iter`, as they were read.
         self.pop_scope();
+        self.settle_values_after_a_loop(values_before, |checker, env| {
+            checker.eval_for_loop(iter, iterable, body, env)
+        });
+        self.report_steps_exceeded(&loop_span);
         self.borrow.forget(&iterable_borrows);
         if let (true, Some(exit), Some((lo, hi))) = (ordered, exit, exit_range) {
             self.add_facts_after_a_for_loop(&lp, iter, exit, lo, hi);
@@ -1970,7 +2002,7 @@ impl<'a> TypeChecker<'a> {
     /// variable is moved if any path out of it moved it.
     fn settle_loop_moves(
         &mut self,
-        marks_before: Vec<std::collections::HashSet<String>>,
+        marks_before: Vec<Rc<std::collections::HashSet<String>>>,
         outer_depth: usize,
         body: &[Statement],
         span: &syntax::Span,
@@ -1978,7 +2010,10 @@ impl<'a> TypeChecker<'a> {
         let end = self.branch_end(body);
         let exits = self.borrow.loop_exits.pop().expect("pushed by the loop");
         self.borrow.add_back(exits.borrows_at_break);
-        let changed_in_loop = std::mem::replace(&mut self.changed_vars, exits.changed_before);
+        let changed_in_loop = std::mem::replace(
+            &mut self.changed_vars,
+            Rc::unwrap_or_clone(exits.changed_before),
+        );
         self.changed_vars.extend(changed_in_loop.iter().cloned());
         self.check_tasks_in_loop(outer_depth, &changed_in_loop, span);
         self.warn_repeated_transfers(exits.transfers, body);
@@ -1991,6 +2026,7 @@ impl<'a> TypeChecker<'a> {
                 .iter()
                 .zip(&marks_before)
                 .take(outer_depth)
+                .filter(|(after, before)| !Rc::ptr_eq(after, before))
                 .flat_map(|(after, before)| after.difference(before).cloned())
                 .collect();
             moved.sort();
@@ -2234,15 +2270,14 @@ impl<'a> TypeChecker<'a> {
 
         // See `check_for_loop_stmt`: the single pass the checker makes over the body is not
         // what the program does, so what it folded is settled up once the loop has been run.
-        let before = self.consteval_snapshot();
-        let scopes = self.consteval_scopes();
+        let values_before = self.values_before_a_loop();
         self.forget_values_a_loop_writes(body);
 
         let marks_before = self.moved_snapshot();
         self.borrow
             .loop_exits
             .push(crate::hir::borrow_cx::LoopExits {
-                changed_before: std::mem::take(&mut self.changed_vars),
+                changed_before: Rc::new(std::mem::take(&mut self.changed_vars)),
                 outer_depth,
                 order: self.traffic.placement_order,
                 ..Default::default()
@@ -2278,10 +2313,7 @@ impl<'a> TypeChecker<'a> {
         }
         let lp = self.invariant_loops.pop().expect("pushed above");
 
-        let mut after = before.clone();
-        let ran =
-            self.run_loop_for_consteval(&mut after, |checker, env| checker.eval_loop(body, env));
-        self.settle_loop_consteval(&before, &scopes, ran, &after);
+        self.settle_values_after_a_loop(values_before, |checker, env| checker.eval_loop(body, env));
         self.report_steps_exceeded(&loop_span);
 
         self.consteval.constraints.truncate(prev_constraints_len);
@@ -3461,14 +3493,13 @@ impl<'a> TypeChecker<'a> {
     /// Taken before a loop body is type checked, so that a variable the single pass drops
     /// can still be put back afterwards. `consteval_scope_of` could not find it by then:
     /// the name is gone from every scope, which is exactly the case that matters.
+    /// A variable without a known value hides outer variables with its name.
     pub(crate) fn consteval_scopes(&self) -> HashMap<crate::symbol::Symbol, usize> {
-        let mut scopes = HashMap::new();
-        for (index, scope) in self.consteval.env.iter().enumerate() {
-            for name in scope.keys() {
+        self.fold_consteval_scopes(|scopes, index, values| {
+            for name in values.keys() {
                 scopes.insert(name.clone(), index);
             }
-        }
-        scopes
+        })
     }
 
     /// Drop the compile-time value of each variable that a loop body writes, before the body
@@ -3480,6 +3511,46 @@ impl<'a> TypeChecker<'a> {
             // place of the dropped one.
             for scope in 0..self.consteval.env.len() {
                 self.consteval.forget_value(scope, name.as_str());
+            }
+        }
+    }
+
+    /// The compile-time values before a loop body, for [`Self::settle_values_after_a_loop`].
+    fn values_before_a_loop(&self) -> ValuesBeforeALoop {
+        if self.consteval.comptime_depth > 0 {
+            ValuesBeforeALoop::Comptime {
+                values: self.consteval_snapshot(),
+                scopes: self.consteval_scopes(),
+            }
+        } else {
+            ValuesBeforeALoop::RunTime(self.consteval.env.clone())
+        }
+    }
+
+    /// After a loop body: each value that the body changed gets the value that the loop
+    /// leaves, or no value. `run` runs the loop, inside a `comptime` block only.
+    fn settle_values_after_a_loop(
+        &mut self,
+        before: ValuesBeforeALoop,
+        run: impl FnOnce(&Self, &mut HashMap<crate::symbol::Symbol, Value>) -> EvalFlow,
+    ) {
+        match before {
+            ValuesBeforeALoop::Comptime { values, scopes } => {
+                let mut after = values.clone();
+                let ran = self.run_loop_for_consteval(&mut after, run);
+                self.settle_loop_consteval(&values, &scopes, ran, &after);
+            }
+            // The loop does not run now, so a value stays only when the body left it as it
+            // was. A shard that the body did not change is not visited.
+            ValuesBeforeALoop::RunTime(before) => {
+                assert_eq!(
+                    self.consteval.env.len(),
+                    before.len(),
+                    "a loop body left a scope of compile-time values open"
+                );
+                for (scope, before) in self.consteval.env.iter_mut().zip(&before) {
+                    scope.keep_the_values_of_both(before);
+                }
             }
         }
     }
@@ -3617,12 +3688,10 @@ impl<'a> TypeChecker<'a> {
         );
     }
 
-    /// The innermost constant scope holding `name`, if any.
+    /// The innermost constant scope holding `name`, if any. A variable without a known value
+    /// hides outer variables with its name.
     fn consteval_scope_of(&self, name: &str) -> Option<usize> {
-        self.consteval
-            .env
-            .iter()
-            .rposition(|env| env.contains_key(name))
+        Self::consteval_lookup(&self.consteval.env, &self.scopes, name).map(|(index, _)| index)
     }
 
     /// Drop a variable's compile-time value. Used where something happened that the
@@ -3857,12 +3926,7 @@ impl<'a> TypeChecker<'a> {
         if self.consteval.comptime_depth > 0 && !is_verified {
             return;
         }
-        let mut tmp_env = HashMap::new();
-        for env in &self.consteval.env {
-            for (k, v) in env.iter() {
-                tmp_env.insert(k.clone(), v.clone());
-            }
-        }
+        let tmp_env = self.consteval_snapshot();
         // Each assert has its own loop budget. Each evaluation has its own call budget.
         let outer_steps = self.consteval.loop_steps.replace(0);
         let eval_res = self.eval_expr(expr, &tmp_env);
@@ -6029,5 +6093,663 @@ mod proof_cache_tests {
                 "shadowing must discard cached parameter ranges"
             );
         });
+    }
+}
+
+#[cfg(test)]
+mod exit_and_loop_state_tests {
+    use super::*;
+
+    /// Checks each function of the last of `modules`, and gives the message of each error and
+    /// warning. The modules before it are declarations, such as a machine.
+    fn diagnostics_of(modules: &[&str]) -> Vec<String> {
+        check_modules(modules).1
+    }
+
+    /// Checks each function of the last of `modules`, and gives that module after the check, with
+    /// the code and message of each diagnostic. The modules before it are declarations.
+    fn check_modules(modules: &[&str]) -> (crate::syntax::Program, Vec<String>) {
+        let mut programs: Vec<crate::syntax::Program> = modules
+            .iter()
+            .map(|src| {
+                let tokens = crate::lexer::Lexer::new(src).tokenize();
+                crate::parser::Parser::new(&tokens, src)
+                    .parse()
+                    .expect("the program parses")
+            })
+            .collect();
+        let mut checked = programs.pop().expect("one module at least");
+        programs.push(checked.clone());
+        let env = GlobalAstEnv::build(&programs);
+        let mut worker = crate::session::LocalWorkerState::new(std::sync::Arc::new(
+            crate::session::GlobalSession::new(1),
+        ));
+        let mut checker = TypeChecker::new(&env, &mut worker);
+        for f in &mut checked.functions {
+            checker.check_function(f);
+        }
+        let diagnostics = checker
+            .errors
+            .inner
+            .iter()
+            .map(|d| format!("{:?}: {}", d.code, d.message))
+            .collect();
+        (checked, diagnostics)
+    }
+
+    const ITEM: &str = "struct Item { v : i32 }
+fn take(i : Item) -> i32 { return i.v; }
+";
+
+    fn moves_after_a_move(diagnostics: &[String]) -> Vec<&String> {
+        diagnostics
+            .iter()
+            .filter(|d| d.starts_with("Some(E4001)"))
+            .collect()
+    }
+
+    /// The control: a second move of `a` is an error.
+    #[test]
+    fn a_second_move_is_an_error() {
+        let src = format!(
+            "{ITEM}fn twice() -> i32 {{ let a = Item {{ v : 1 }}; let x = take(a); return take(a) + x; }}"
+        );
+        assert_eq!(moves_after_a_move(&diagnostics_of(&[&src])).len(), 1);
+    }
+
+    /// A block that ends with its `return` or `break` has no code after the exit. The code after
+    /// the block still has `a`.
+    #[test]
+    fn a_block_that_ends_with_an_exit_leaves_a_in_place() {
+        let src = format!(
+            "{ITEM}fn ends_with_return(c : bool) -> i32 {{
+  let a = Item {{ v : 1 }};
+  if c {{ return 0; }}
+  return take(a);
+}}
+fn ends_with_break() -> i32 {{
+  let a = Item {{ v : 1 }};
+  loop {{ break; }}
+  return take(a);
+}}"
+        );
+        let diagnostics = diagnostics_of(&[&src]);
+        assert!(
+            moves_after_a_move(&diagnostics).is_empty(),
+            "{diagnostics:#?}"
+        );
+    }
+
+    /// The statement after the `return` never runs, so its move of `a` must not reach the code
+    /// after the block.
+    #[test]
+    fn a_move_after_a_return_does_not_reach_the_code_after_the_block() {
+        let src = format!(
+            "{ITEM}fn move_after_return() -> i32 {{
+  let a = Item {{ v : 1 }};
+  unsafe {{ return 1; take(a); }}
+  return take(a);
+}}"
+        );
+        let diagnostics = diagnostics_of(&[&src]);
+        assert!(
+            moves_after_a_move(&diagnostics).is_empty(),
+            "{diagnostics:#?}"
+        );
+    }
+
+    /// The same when the move is in the value of the block, after the `return`: the value is
+    /// checked after the last statement, so the state must be kept also when the `return` is
+    /// the last statement.
+    #[test]
+    fn a_move_in_the_value_after_a_return_does_not_reach_the_code_after_the_block() {
+        let src = format!(
+            "{ITEM}fn move_in_value_after_return() -> i32 {{
+  let a = Item {{ v : 1 }};
+  let x = unsafe {{ return 1; take(a) }};
+  return take(a) + x;
+}}"
+        );
+        let diagnostics = diagnostics_of(&[&src]);
+        assert!(
+            moves_after_a_move(&diagnostics).is_empty(),
+            "{diagnostics:#?}"
+        );
+    }
+
+    /// A loop body checks its statements after a `break` too. The borrow that the second
+    /// `break` takes out of the loop never happens, so `x` is free to change after the loop.
+    #[test]
+    fn a_borrow_after_a_break_does_not_leave_the_loop() {
+        let src = "fn borrow_after_break() -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let mut r = &y;
+  loop {
+    break;
+    r = &x;
+    break;
+  }
+  x = 5;
+  return *r + x;
+}";
+        let diagnostics = diagnostics_of(&[src]);
+        let errors: Vec<&String> = diagnostics
+            .iter()
+            .filter(|d| d.starts_with("Some(E"))
+            .collect();
+        assert!(errors.is_empty(), "{diagnostics:#?}");
+    }
+
+    /// A run-time loop is not run when compiling. After it, a value that its body did not change
+    /// stays known, and its scope shares its shards with the copy from before the loop. A
+    /// value that the body changed is not known.
+    #[test]
+    fn a_run_time_loop_keeps_only_the_values_that_its_body_left_alone() {
+        let env = GlobalAstEnv::build(&[]);
+        let mut worker = crate::session::LocalWorkerState::new(std::sync::Arc::new(
+            crate::session::GlobalSession::new(1),
+        ));
+        let mut checker = TypeChecker::new(&env, &mut worker);
+        checker.push_scope();
+        let far = checker.consteval.env.len() - 1;
+        checker
+            .consteval
+            .scope_values_mut(far)
+            .insert("far".into(), Value::Int(7));
+        checker.push_scope();
+        let near = checker.consteval.env.len() - 1;
+        checker
+            .consteval
+            .scope_values_mut(near)
+            .insert("kept".into(), Value::Int(1));
+        checker
+            .consteval
+            .scope_values_mut(near)
+            .insert("written".into(), Value::Int(2));
+        checker.push_releasing_scope();
+        let far_before = checker.consteval.env[far].clone();
+        assert_eq!(checker.consteval.comptime_depth, 0);
+        let before = checker.values_before_a_loop();
+        assert!(matches!(before, ValuesBeforeALoop::RunTime(_)));
+
+        // The body: `written = 3`, and a `let` in the scope of the loop.
+        checker
+            .consteval
+            .scope_values_mut(near)
+            .insert("written".into(), Value::Int(3));
+        let body = checker.consteval.env.len() - 1;
+        checker
+            .consteval
+            .scope_values_mut(body)
+            .insert("in_body".into(), Value::Int(4));
+        checker.settle_values_after_a_loop(before, |_, _| {
+            unreachable!("a run-time loop is not run when compiling")
+        });
+
+        let values = &checker.consteval.env;
+        assert_eq!(values[far].get("far"), Some(&Value::Int(7)));
+        assert!(values[far].shares_every_shard_with(&far_before));
+        assert_eq!(values[near].get("kept"), Some(&Value::Int(1)));
+        assert_eq!(values[near].get("written"), None);
+        assert_eq!(values[body].get("in_body"), None);
+    }
+
+    /// The bounds of a run-time `for` loop are still read from the known values before the body's
+    /// writes are forgotten: `n` is 2000 at loop entry even though the body reassigns `n`, so the
+    /// loop has 2000 passes, too many to unroll for a register tensor.
+    #[test]
+    fn the_bounds_of_a_run_time_loop_come_from_the_known_values() {
+        let machine =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/fleet/a100-40.vx"))
+                .expect("the machine file can be read");
+        let src = "fn known_bound(acc : &mut Tensor<f32, [32], Memory::REG>) on Topology::Device -> void {
+  let mut n = 2000;
+  for i in 0..n {
+    n = 1;
+    acc[i % 32] = 1.0;
+  }
+  return;
+}";
+        let diagnostics = diagnostics_of(&[&machine, src]);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.contains("the loop of 'i' has 2000 passes")),
+            "{diagnostics:#?}"
+        );
+    }
+
+    /// A `let` in a run-time loop body that hides an outer known constant leaves the outer
+    /// constant known after the loop.
+    #[test]
+    fn a_run_time_loop_body_that_shadows_a_known_value_keeps_the_outer_value() {
+        let machine =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/fleet/a100-40.vx"))
+                .expect("the machine file can be read");
+        let src = "fn shadow_in_loop(acc : &mut Tensor<f32, [32], Memory::REG>) on Topology::Device -> void {
+  let n = 2000;
+  for k in 0..2 {
+    let n = 1;
+    let _u = k + n;
+  }
+  for i in 0..n {
+    acc[i % 32] = 1.0;
+  }
+  return;
+}";
+        let diagnostics = diagnostics_of(&[&machine, src]);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.contains("the loop of 'i' has 2000 passes")),
+            "{diagnostics:#?}"
+        );
+    }
+
+    /// Checking a generic function (which has its own loop) from inside a multi-pass loop body
+    /// restores `declared_vars`, `declared_mut_vars`, `declared_names`, and `used_vars` cleanly
+    /// across both passes.
+    #[test]
+    fn a_generic_call_with_a_loop_inside_a_multi_pass_loop_keeps_snapshots_in_step() {
+        let src = "fn id<T>(v : T) -> T {
+  let mut k = 0;
+  while k < 1 {
+    k = k + 1;
+  }
+  return v;
+}
+fn caller(c : bool) -> i32 {
+  let unused_outer = 9;
+  let mut only_read = 3;
+  let a = 1;
+  let b = 2;
+  let mut r = &a;
+  let mut acc = 0;
+  while c {
+    let local = id(acc);
+    acc = acc + local + *r;
+    r = &b;
+  }
+  return acc + only_read;
+}";
+        // Check the four caller tables directly right after the multi-pass `while` loop runs.
+        let tokens = crate::lexer::Lexer::new(src).tokenize();
+        let mut parsed = crate::parser::Parser::new(&tokens, src)
+            .parse()
+            .expect("the program parses");
+        let programs = vec![parsed.clone()];
+        let env = GlobalAstEnv::build(&programs);
+        let mut worker = crate::session::LocalWorkerState::new(std::sync::Arc::new(
+            crate::session::GlobalSession::new(1),
+        ));
+        let mut checker = TypeChecker::new(&env, &mut worker);
+        checker.push_scope();
+        checker.insert("c".into(), Type::Scalar(ElementType::Bool));
+        let caller_body = &mut parsed.functions[1].body;
+        // Statements 0..=6 are the six `let`s and the `while c` loop; stop before `return`.
+        for stmt in &mut caller_body[..7] {
+            checker.check_statement(stmt, &Type::Scalar(ElementType::I32), false);
+        }
+        assert!(
+            checker
+                .errors
+                .inner
+                .iter()
+                .all(|d| d.level != crate::diagnostic::DiagnosticLevel::Error),
+            "{:#?}",
+            checker.errors.inner
+        );
+
+        let declared_vars: HashSet<&str> = checker
+            .declared_vars
+            .iter()
+            .map(|(n, _)| n.as_ref())
+            .collect();
+        for expected in ["unused_outer", "only_read", "a", "b", "r", "acc", "local"] {
+            assert!(
+                declared_vars.contains(expected),
+                "missing `{expected}` in declared_vars: {declared_vars:?}"
+            );
+        }
+        assert!(!declared_vars.contains("k") && !declared_vars.contains("v"));
+
+        let declared_mut: HashSet<&str> = checker
+            .declared_mut_vars
+            .iter()
+            .map(|(n, _)| n.as_ref())
+            .collect();
+        for expected in ["only_read", "r", "acc"] {
+            assert!(
+                declared_mut.contains(expected),
+                "missing `{expected}` in declared_mut_vars: {declared_mut:?}"
+            );
+        }
+        assert!(!declared_mut.contains("k"));
+
+        for expected in ["unused_outer", "only_read", "a", "b", "r", "acc", "local"] {
+            assert!(
+                checker.declared_names.contains(expected),
+                "missing `{expected}` in declared_names"
+            );
+        }
+        assert!(!checker.declared_names.contains("k") && !checker.declared_names.contains("v"));
+
+        for expected in ["c", "a", "b", "r", "acc", "local"] {
+            assert!(
+                checker.used_vars.contains(expected),
+                "missing `{expected}` in used_vars"
+            );
+        }
+        assert!(
+            !checker.used_vars.contains("unused_outer")
+                && !checker.used_vars.contains("only_read")
+                && !checker.used_vars.contains("k")
+                && !checker.used_vars.contains("v")
+        );
+
+        // End-to-end check through `check_function`: only `unused_outer` (W1001) and `only_read`
+        // (W1004) warn, confirming the restored tables reach function-exit checks intact.
+        let diagnostics = diagnostics_of(&[src]);
+        assert_eq!(diagnostics.len(), 2, "{diagnostics:#?}");
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.starts_with("Some(W1001)") && d.contains("unused_outer")),
+            "{diagnostics:#?}"
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.starts_with("Some(W1004)") && d.contains("only_read")),
+            "{diagnostics:#?}"
+        );
+    }
+
+    /// End-to-end check through `check_let_decl_stmt`: an inner block that shadows a literal
+    /// `let` restores the outer number-literal default note and string-literal length after it
+    /// closes.
+    #[test]
+    fn inner_literal_shadowing_restores_outer_literal_tables_end_to_end() {
+        let src = "fn c_str_equals(_a : *const u8, _b : *const u8, _n : i64) -> bool {
+  return true;
+}
+fn literal_note_after_shadow(c : bool, y : i64) -> i32 {
+  let x = 0;
+  if c {
+    let x = 1;
+    let _u = x;
+  }
+  return x + y;
+}
+fn string_compare_after_shadow(c : bool, other : *const u8) -> bool {
+  let s = \"ab\";
+  if c {
+    let s = \"xyz\";
+    let _u = s;
+  }
+  return s == other;
+}";
+        let tokens = crate::lexer::Lexer::new(src).tokenize();
+        let mut checked = crate::parser::Parser::new(&tokens, src)
+            .parse()
+            .expect("the program parses");
+        let programs = vec![checked.clone()];
+        let env = GlobalAstEnv::build(&programs);
+        let mut worker = crate::session::LocalWorkerState::new(std::sync::Arc::new(
+            crate::session::GlobalSession::new(1),
+        ));
+        let mut checker = TypeChecker::new(&env, &mut worker);
+        for f in &mut checked.functions {
+            checker.check_function(f);
+        }
+        assert!(
+            checker.errors.inner.iter().any(|d| d
+                .message
+                .contains("`x` is i32 because its `let` has no type and starts from a literal")),
+            "{:#?}",
+            checker.errors.inner
+        );
+        let errors: Vec<_> = checker
+            .errors
+            .inner
+            .iter()
+            .filter(|d| d.level == crate::diagnostic::DiagnosticLevel::Error)
+            .collect();
+        assert_eq!(errors.len(), 1, "{:#?}", checker.errors.inner);
+        let ret_expr = match checked.functions[2].body.last() {
+            Some(Statement::Return(r)) => r.expr.as_ref().expect("return has expression"),
+            other => panic!("expected return statement, got {other:?}"),
+        };
+        match ret_expr {
+            Expr::FunctionCall(call) => {
+                assert_eq!(call.name.as_ref(), "c_str_equals");
+                assert_eq!(call.args.len(), 3);
+                match &call.args[2] {
+                    Expr::Number(n) => assert_eq!(
+                        n.value.as_ref(),
+                        "3",
+                        "outer `s` has length 2, so bound must be 3 (not inner 4)"
+                    ),
+                    other => panic!("expected bound number, got {other:?}"),
+                }
+            }
+            other => panic!("expected `s == other` to rewrite to `c_str_equals`, got {other:?}"),
+        }
+    }
+
+    /// Checks `src` and gives the program after the check, with the code and message of each
+    /// diagnostic.
+    fn check_program(src: &str) -> (crate::syntax::Program, Vec<String>) {
+        check_modules(&[src])
+    }
+
+    fn has_e3033(diagnostics: &[String]) -> bool {
+        diagnostics.iter().any(|d| d.starts_with("Some(E3033)"))
+    }
+
+    /// The last statement of the first function is `return 5` after the check folded it.
+    fn assert_returns_five(checked: &crate::syntax::Program) {
+        match checked.functions[0].body.last() {
+            Some(Statement::Return(r)) => match r.expr.as_ref() {
+                Some(Expr::Number(n)) => assert_eq!(n.value.as_ref(), "5"),
+                other => panic!("expected `comptime {{ n }}` to fold to 5, got {other:?}"),
+            },
+            other => panic!("expected a return statement, got {other:?}"),
+        }
+    }
+
+    /// `let n = v` hides the outer `let n = 5`. A loop with its own `let n = 1` after it must not
+    /// make the outer 5 show through, so `comptime { n }` cannot be evaluated.
+    #[test]
+    fn an_unknown_inner_let_hides_an_outer_constant_after_a_loop() {
+        let src = "fn f(v : i32) -> i32 {
+  let n = 5;
+  if v > 0 {
+    let n = v;
+    for i in 0..2 { let n = 1; let _u = i + n; }
+    return comptime { n };
+  }
+  return n;
+}
+fn main() -> i32 { return f(9); }";
+        let (_, diagnostics) = check_program(src);
+        assert!(has_e3033(&diagnostics), "{diagnostics:#?}");
+    }
+
+    /// The inner `let n = v` ends with its block. After the block, `comptime { n }` reads the
+    /// outer `n` and gives 5.
+    #[test]
+    fn an_outer_constant_is_known_again_after_the_block_that_hides_it() {
+        let src = "fn f(v : i32) -> i32 {
+  let n = 5;
+  if v > 0 {
+    let n = v;
+    for i in 0..2 { let n = 1; let _u = i + n; }
+    let _r = n;
+  }
+  return comptime { n };
+}";
+        let (checked, diagnostics) = check_program(src);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        assert_returns_five(&checked);
+    }
+
+    /// `let n = v` in the same scope as `let n = 5` replaces it, so `n` is not known.
+    #[test]
+    fn an_unknown_let_in_the_same_scope_hides_an_earlier_constant() {
+        let src = "fn f(v : i32) -> i32 {
+  let n = 5;
+  let n = v;
+  return comptime { n };
+}";
+        let (_, diagnostics) = check_program(src);
+        assert!(has_e3033(&diagnostics), "{diagnostics:#?}");
+    }
+
+    /// `n = 10` writes the inner `n`. The outer `n` keeps the value 5.
+    #[test]
+    fn an_assignment_to_an_inner_variable_keeps_the_outer_constant() {
+        let src = "fn f(v : i32) -> i32 {
+  let n = 5;
+  if v > 0 {
+    let mut n = v;
+    n = 10;
+    let _r = n;
+  }
+  assert(comptime { n } == 5);
+  return comptime { n };
+}";
+        let (checked, diagnostics) = check_program(src);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        assert_returns_five(&checked);
+    }
+
+    /// A scope declares `n` with no known value, inside a scope where `n` is 5. Each way to read
+    /// the known values finds no value for `n`.
+    #[test]
+    fn the_known_values_skip_an_outer_constant_behind_an_unknown_variable() {
+        let env = GlobalAstEnv::build(&[]);
+        let mut worker = crate::session::LocalWorkerState::new(std::sync::Arc::new(
+            crate::session::GlobalSession::new(1),
+        ));
+        let mut checker = TypeChecker::new(&env, &mut worker);
+        let i32_type = (
+            Type::Scalar(ElementType::I32),
+            crate::syntax::types::Topology::Current,
+        );
+        checker.push_scope();
+        let outer = checker.scopes.len() - 1;
+        Rc::make_mut(&mut checker.scopes[outer]).insert("n".into(), i32_type.clone());
+        checker
+            .consteval
+            .scope_values_mut(outer)
+            .insert("n".into(), Value::Int(5));
+        assert_eq!(checker.const_value_of("n"), Some(5));
+
+        // `let n = v`: the name is in the scope, with no compile-time value.
+        checker.push_scope();
+        let inner = checker.scopes.len() - 1;
+        Rc::make_mut(&mut checker.scopes[inner]).insert("n".into(), i32_type);
+
+        let n = Expr::Identifier(IdentifierExpr {
+            name: "n".into(),
+            span: Span::default(),
+        });
+        assert!(checker.consteval_values_for(&n).is_empty());
+        assert_eq!(checker.eval_with_known_values(&n), None);
+        assert!(!checker.consteval_snapshot().contains_key("n"));
+        assert!(!checker.consteval_scopes().contains_key("n"));
+        assert_eq!(checker.consteval_scope_of("n"), None);
+        assert_eq!(checker.const_value_of("n"), None);
+    }
+
+    /// In `for i in 0..i`, the end of the range is the outer `i`, which is 4. The loop variable
+    /// hides the outer `i` only in the body, so the loop has the known bounds 0 and 4 and unrolls.
+    #[test]
+    fn the_end_of_a_range_can_name_an_outer_variable_with_the_name_of_the_loop_variable() {
+        let machine =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/fleet/a100-40.vx"))
+                .expect("the machine file can be read");
+        let src = "fn test(acc : &mut Tensor<f32, [32], Memory::REG>) on Topology::Device -> void {
+  let i = 4;
+  for i in 0..i {
+    for k in 0..2 { let i = 1; let _u = i + k; }
+    acc[i] = 1.0;
+  }
+  return;
+}";
+        let (checked, diagnostics) = check_modules(&[&machine, src]);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        match &checked.functions[0].body[1] {
+            Statement::ForLoop(f) => assert_eq!(f.unroll, Some((0, 4))),
+            other => panic!("expected the `for` loop, got {other:?}"),
+        }
+    }
+
+    /// In the body of `for i in 0..i`, the name `i` is the loop variable, which has no known
+    /// value. So `comptime { i }` cannot use the outer `i`, which is 4.
+    #[test]
+    fn the_loop_variable_hides_an_outer_constant_in_the_body() {
+        let src = "fn f() -> i32 {
+  let i = 4;
+  for i in 0..i {
+    return comptime { i };
+  }
+  return 0;
+}";
+        let (_, diagnostics) = check_program(src);
+        assert!(has_e3033(&diagnostics), "{diagnostics:#?}");
+    }
+
+    /// In a `comptime` block, `for i in 0..i` runs from 0 to the outer `i`, which is 4. So the
+    /// checker knows that `s` is 0 + 1 + 2 + 3 = 6 after the loop, and it can decide
+    /// `if comptime s == 6`. After the loop, `i` is the outer `i` again, so the block gives 10.
+    #[test]
+    fn a_comptime_loop_reads_an_outer_variable_with_the_name_of_the_loop_variable() {
+        let src = "fn f() -> i32 {
+  return comptime {
+    let i = 4;
+    let mut s = 0;
+    for i in 0..i { s = s + i; }
+    let t = if comptime s == 6 { s } else { 0 };
+    i + t
+  };
+}";
+        let (checked, diagnostics) = check_program(src);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        match checked.functions[0].body.last() {
+            Some(Statement::Return(r)) => match r.expr.as_ref() {
+                Some(Expr::Number(n)) => assert_eq!(n.value.as_ref(), "10"),
+                other => panic!("expected the `comptime` block to fold to 10, got {other:?}"),
+            },
+            other => panic!("expected a return statement, got {other:?}"),
+        }
+    }
+
+    /// Leaving a scope whose variable drops through a generic `Drop` implementation can check that
+    /// `drop` function while `pop_scope` is running. Every per-scope table must already be popped
+    /// so the nested `check_function` sees them in step with `scopes`.
+    #[test]
+    fn a_generic_drop_checked_at_scope_exit_keeps_the_scope_tables_in_step() {
+        let src = "struct Boxed<T> { v : T, }
+impl<T> Drop for Boxed<T> {
+  fn drop(self : &mut Boxed<T>) -> void {
+    return;
+  }
+}
+enum Wrap<T> { One(T), Empty }
+fn f() -> i32 {
+  let x = match make() {
+    Wrap<Boxed<i32>>::One(b) => { 1 },
+    Wrap<Boxed<i32>>::Empty => { 0 },
+  } + 1;
+  return x;
+}
+fn make() -> Wrap<Boxed<i32>> {
+  return Wrap<Boxed<i32>>::Empty;
+}";
+        let (_, diagnostics) = check_program(src);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
     }
 }

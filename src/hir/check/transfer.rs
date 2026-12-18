@@ -384,26 +384,27 @@ impl<'a> TypeChecker<'a> {
     /// This is what lets a seam be checked with a *value* contract rather than the
     /// coarser visibility one when the producer's payload is known at compile time.
     pub(crate) fn const_value_of(&self, name: &str) -> Option<u64> {
-        let sym = crate::symbol::Symbol::from(name);
-        for env in self.consteval.env.iter().rev() {
-            match env.get(&sym) {
-                // An integer is already exact, so it pins the value field directly.
-                Some(crate::hir::env::Value::Int(i)) => {
-                    return if *i >= 0 { Some(*i as u64) } else { None };
+        match self.known_value(name)? {
+            // An integer is already exact, so it pins the value field directly.
+            crate::hir::env::Value::Int(i) => {
+                if *i >= 0 {
+                    Some(*i as u64)
+                } else {
+                    None
                 }
-                // A float has to be a whole number, and only up to 2^53, past which it may
-                // already be a rounded stand-in for the value the program wrote.
-                Some(crate::hir::env::Value::Number(n)) => {
-                    const F64_EXACT_INT_MAX: f64 = (1u64 << 53) as f64;
-                    if n.fract() == 0.0 && *n >= 0.0 && *n <= F64_EXACT_INT_MAX {
-                        return Some(*n as u64);
-                    }
-                    return None;
-                }
-                _ => {}
             }
+            // A float has to be a whole number, and only up to 2^53, past which it may
+            // already be a rounded stand-in for the value the program wrote.
+            crate::hir::env::Value::Number(n) => {
+                const F64_EXACT_INT_MAX: f64 = (1u64 << 53) as f64;
+                if n.fract() == 0.0 && *n >= 0.0 && *n <= F64_EXACT_INT_MAX {
+                    Some(*n as u64)
+                } else {
+                    None
+                }
+            }
+            _ => None,
         }
-        None
     }
 
     /// Whether `device` can represent `elem` at all, per its `dtypes:` list. E6026.
