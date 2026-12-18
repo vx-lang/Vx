@@ -1511,6 +1511,7 @@ impl<'a> Parser<'a> {
 
         self.consume(&TokenType::LeftBrace, "Expected '{'")?;
         let mut fields: Vec<(crate::symbol::Symbol, crate::syntax::types::Type)> = Vec::new();
+        let mut field_levels = Vec::new();
         let mut field_at = std::collections::HashMap::new();
         let mut invariants = Vec::new();
         while !self.check(&TokenType::RightBrace) && !self.check(&TokenType::Eof) {
@@ -1525,6 +1526,7 @@ impl<'a> Parser<'a> {
                          before its first invariant."
                     )));
                 }
+                field_levels.push(self.parse_field_level()?);
                 let at = self.peek().clone();
                 let f_name = self.expect_identifier("Expected field name")?;
                 self.refuse_second_name(&mut field_at, &f_name, &at, "field", &name)?;
@@ -1567,8 +1569,75 @@ impl<'a> Parser<'a> {
             fields,
             invariants,
             visibility: Visibility::Private,
+            field_levels,
             doc_comment: None,
         })
+    }
+
+    /// The level of a field, before its name: nothing for a private field, `pub` or `pkg` for
+    /// both levels, `pub get` to read with `pub` and change with private, and `pub get pkg set`.
+    /// `get`, `set` and `pkg` can still name a field, as in `pub get : u64`.
+    fn parse_field_level(&mut self) -> ParseResult<'a, crate::syntax::decl::FieldLevel> {
+        use crate::syntax::decl::FieldLevel;
+        let word_then_name = |p: &Self, word: &str| {
+            p.peek().kind == TokenType::Identifier(word)
+                && matches!(p.peek_n(1).kind, TokenType::Identifier(_) | TokenType::Pub)
+        };
+        let at_level = |p: &Self| {
+            p.check(&TokenType::Pub) || word_then_name(p, "pkg") || word_then_name(p, "ws")
+        };
+        for word in ["get", "set"] {
+            if word_then_name(self, word) {
+                return Err(self.error(&format!(
+                    "`{word}` comes after a level, as in `pub get pkg set len : u64`"
+                )));
+            }
+        }
+        if !at_level(self) {
+            return Ok(FieldLevel {
+                read: Visibility::Private,
+                write: Visibility::Private,
+            });
+        }
+        let read = self.parse_field_level_word()?;
+        if !word_then_name(self, "get") {
+            return Ok(FieldLevel { read, write: read });
+        }
+        self.advance();
+        let mut write = Visibility::Private;
+        if at_level(self) && self.peek_n(1).kind == TokenType::Identifier("set") {
+            write = self.parse_field_level_word()?;
+            self.advance();
+            let (r, w) = (level_word(read), level_word(write));
+            if write == read {
+                return Err(self.error(&format!(
+                    "`{r} get {w} set` is the same as `{r}`. Write `{r}` alone"
+                )));
+            }
+            if write > read {
+                return Err(self.error(&format!(
+                    "the level to change a field cannot be higher than the level to read it, \
+                     and `{w}` is higher than `{r}`"
+                )));
+            }
+        }
+        Ok(FieldLevel { read, write })
+    }
+
+    /// `pub` or `pkg` in the level of a field.
+    fn parse_field_level_word(&mut self) -> ParseResult<'a, Visibility> {
+        let level = match self.peek().kind {
+            TokenType::Pub => Visibility::Public,
+            TokenType::Identifier("pkg") => Visibility::Package,
+            _ => {
+                return Err(self.error(
+                    "`ws` needs a workspace group, and Vx has no manifest to declare one yet. \
+                     Write `pkg` or `pub`",
+                ))
+            }
+        };
+        self.advance();
+        Ok(level)
     }
 
     /// An invariant names the fields of its struct, so a written `self` is an error. `start` is
@@ -2671,11 +2740,6 @@ impl<'a> Parser<'a> {
         })
     }
 }
-/// `fn main(root : Root) -> i32` gets the capabilities of the program, and
-/// `fn main(root : Root, args : Vec<String>) -> i32` also gets the words of the command line.
-/// Its body becomes the function `main_with_root`. A generated `main` passes it the `Root` and
-/// the words from `std::root`. The generated `unsafe` blocks are not trusted code that a program
-/// wrote, so `vxc --audit` leaves them out. Returns whether `main` takes a `Root`.
 /// The word that writes `level`, for a message.
 fn level_word(level: Visibility) -> &'static str {
     match level {
@@ -2685,6 +2749,11 @@ fn level_word(level: Visibility) -> &'static str {
     }
 }
 
+/// `fn main(root : Root) -> i32` gets the capabilities of the program, and
+/// `fn main(root : Root, args : Vec<String>) -> i32` also gets the words of the command line.
+/// Its body becomes the function `main_with_root`. A generated `main` passes it the `Root` and
+/// the words from `std::root`. The generated `unsafe` blocks are not trusted code that a program
+/// wrote, so `vxc --audit` leaves them out. Returns whether `main` takes a `Root`.
 fn give_main_its_root(functions: &mut Vec<Function>) -> bool {
     let takes_a_root = |f: &Function| {
         f.name.as_ref() == "main" && matches!(&f.params[..], [(_, t)] | [(_, t), _] if is_a_root(t))
@@ -3536,5 +3605,46 @@ fn stderr_write(buffer: *const u8, len: i64) -> i64 {
         } else {
             panic!("Expected ExprStmt with semicolon");
         }
+    }
+
+    /// The level of a field to read and to change. `get`, `set` and `pkg` can still name a
+    /// field. `Err` holds a part of the error for a field that the parser refuses.
+    #[rstest]
+    #[case("x : u64", Ok(("x", Visibility::Private, Visibility::Private)))]
+    #[case("pub x : u64", Ok(("x", Visibility::Public, Visibility::Public)))]
+    #[case("pkg x : u64", Ok(("x", Visibility::Package, Visibility::Package)))]
+    #[case("pub get x : u64", Ok(("x", Visibility::Public, Visibility::Private)))]
+    #[case("pkg get x : u64", Ok(("x", Visibility::Package, Visibility::Private)))]
+    #[case("pub get pkg set x : u64", Ok(("x", Visibility::Public, Visibility::Package)))]
+    #[case("pub get : u64", Ok(("get", Visibility::Public, Visibility::Public)))]
+    #[case("pkg : u64", Ok(("pkg", Visibility::Private, Visibility::Private)))]
+    #[case("set : u64", Ok(("set", Visibility::Private, Visibility::Private)))]
+    #[case("pub get pub set x : u64", Err("is the same as `pub`"))]
+    #[case(
+        "pkg get pub set x : u64",
+        Err("cannot be higher than the level to read it")
+    )]
+    #[case("get x : u64", Err("`get` comes after a level"))]
+    #[case("ws x : u64", Err("needs a workspace group"))]
+    fn a_field_has_a_level_to_read_and_one_to_change(
+        #[case] field: &str,
+        #[case] expected: Result<(&str, Visibility, Visibility), &str>,
+    ) {
+        let input = format!("struct S {{ {field} }}");
+        let tokens = Lexer::new(&input).tokenize();
+        let parsed = Parser::new(&tokens, &input).parse();
+        let (name, read, write) = match expected {
+            Ok(level) => level,
+            Err(part) => {
+                let error = format!("{:?}", parsed.expect_err(&input));
+                assert!(error.contains(part), "{input}: {error}");
+                return;
+            }
+        };
+        let program = parsed.unwrap_or_else(|e| panic!("{input}: {e:?}"));
+        let s = &program.structs[0];
+        assert_eq!(s.fields[0].0.as_ref(), name, "{input}");
+        let level = crate::syntax::decl::FieldLevel { read, write };
+        assert_eq!(s.field_levels, vec![level], "{input}");
     }
 }

@@ -415,6 +415,8 @@ impl<'a> TypeChecker<'a> {
             worker,
             env: _,
             transfer_cost_graph: _,
+            // A second check of the code adds the same places again, so the set needs no copy.
+            secret_reads: _,
             scopes,
             allow_cross_topology,
             print_borrow_clauses,

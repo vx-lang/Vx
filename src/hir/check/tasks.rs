@@ -575,7 +575,18 @@ impl TypeChecker<'_> {
         let Expr::TaskBlock(tb) = expr else {
             unreachable!("only a task block reaches here")
         };
-        let stmts = std::mem::take(&mut tb.stmts);
+        let mut stmts = std::mem::take(&mut tb.stmts);
+        // A new value replaces the last expression, which must still run.
+        if ret.is_some() {
+            if let Some(last) = tb.ret.take() {
+                let span = last.span();
+                stmts.push(Statement::ExprStmt(ExprStmtStmt {
+                    expr: *last,
+                    has_semi: true,
+                    span,
+                }));
+            }
+        }
         let ret = ret.map(Box::new).or_else(|| tb.ret.take());
         *expr = Expr::UnsafeBlock(UnsafeBlockExpr {
             stmts,

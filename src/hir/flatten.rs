@@ -1085,12 +1085,16 @@ impl<'r> Lowerer<'r> {
         }
     }
 
-    /// A `print` operand without the cast the checker puts on a tensor of `u32` or `u64` for
-    /// the AST code generator. Here the print reads the element type from the tensor's own type.
+    /// Skip the cast that marks an unsigned tensor for the AST code generator, even inside
+    /// a borrow. The flat code generator reads the element type from the tensor itself.
     fn print_operand(arg: &Expr) -> &Expr {
-        match arg {
-            Expr::AsCast(c) if matches!(c.target_ty, Type::Tensor(..)) => &c.expr,
-            other => other,
+        let value = match arg {
+            Expr::Borrow(b) => &*b.expr,
+            _ => arg,
+        };
+        match value {
+            Expr::AsCast(c) if c.target_ty.peel_tensor_element().is_some() => &c.expr,
+            _ => arg,
         }
     }
 

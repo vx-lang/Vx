@@ -198,10 +198,10 @@ fn add_to_each_row(m : Tensor<f32, [3, 4]>, row : Tensor<f32, [4]>) -> Tensor<f3
 }
 ```
 
-An operator, an index, `==` and `@` read the view through its strides. A function argument, an
-`mlir!` input, a tensor that a closure captures, `reshape` and `transpose` need the elements in one
-block of memory, so a broadcast cannot go there (E4018). The program passes a copy, made with
-`.clone()`:
+An operator, an index, `==` and `@` read the view through its strides. A function argument, a
+`&Tensor` part of a struct or tuple literal, an `mlir!` input, a tensor that a closure captures,
+`reshape` and `transpose` need the elements in one block of memory, so a broadcast cannot go there
+(E4018). The program passes a copy, made with `.clone()`:
 
 <!-- vx-doctest: run -->
 
@@ -238,6 +238,11 @@ view, so it is fine.
 writes too. On a broadcast they are E4019. A variable that a `let` made a view does not own its
 elements, so `v += x` is an error (E4020). Change the tensor that owns them, or give `v` a new
 tensor with `v = v + x`.
+
+A view through a shared reference only allows reading, as the reference does. With
+`t : &Tensor<..>`, `let mut row = t[2]` is an error (E4006). So are a write to `row`, `&mut t[2]`,
+and a call such as `t[2].scale(2.0)` of a method that takes `&mut self`. Read through the view, or
+write to a copy made with `.clone()`. A view through a `&mut` reference can write.
 
 ## 3. Hardware-Aware Typestates
 

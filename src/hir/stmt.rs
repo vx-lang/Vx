@@ -1147,8 +1147,7 @@ impl<'a> TypeChecker<'a> {
         } else if !crate::hir::check::raw::expr_mentions(&value, name.as_ref()) {
             // A call can change its arguments. Re-evaluating it in a later proof would use
             // their new values, not the values from when the result was returned.
-            let changes_an_argument = matches!(&value, Expr::FunctionCall(c)
-                if c.args.iter().any(|a| self.call_may_change_argument(a)));
+            let changes_an_argument = self.a_call_that_changes_an_argument(&value);
             // A fact reads each variable as it is after the `let`. A variable that the value
             // read before a call in the value changed it had another value at the read.
             let read_before_a_change = self.variables_read_before_a_change(&value);
@@ -1245,6 +1244,22 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// Whether a call can change the value behind the argument `arg`: a `&mut` or a pointer.
+    /// Whether `value` is a call that can change one of its arguments. A `&mut` argument for a
+    /// `&` parameter becomes a `&`, which the call cannot change.
+    pub(crate) fn a_call_that_changes_an_argument(&self, value: &Expr) -> bool {
+        matches!(value, Expr::FunctionCall(c)
+        if c.args.iter().enumerate().any(|(i, a)| {
+            self.call_may_change_argument(a) && !self.parameter_is_shared(&c.name, i)
+        }))
+    }
+
+    /// Whether the parameter `i` of the function `name` is a `&`.
+    fn parameter_is_shared(&self, name: &crate::symbol::Symbol, i: usize) -> bool {
+        self.declared_callee(name)
+            .and_then(|(params, _, _)| params.get(i))
+            .is_some_and(|(_, ty)| matches!(ty, Type::Borrow { is_mut: false, .. }))
+    }
+
     fn call_may_change_argument(&self, arg: &Expr) -> bool {
         matches!(arg, Expr::Borrow(b) if b.is_mut)
             || matches!(
@@ -1966,6 +1981,7 @@ impl<'a> TypeChecker<'a> {
         let changed_in_loop = std::mem::replace(&mut self.changed_vars, exits.changed_before);
         self.changed_vars.extend(changed_in_loop.iter().cloned());
         self.check_tasks_in_loop(outer_depth, &changed_in_loop, span);
+        self.warn_repeated_transfers(exits.transfers, body);
         let next_pass = [end.clone(), exits.at_continue.clone()]
             .into_iter()
             .flatten()
@@ -2093,7 +2109,10 @@ impl<'a> TypeChecker<'a> {
         let mut renamed = HashMap::new();
         let mut body_values = Vec::new();
         for scope in &self.scopes[lp.scope..] {
-            for (name, (ty, _)) in scope {
+            // In the order of the names, so that each run gives the same names and queries.
+            let mut names: Vec<_> = scope.iter().collect();
+            names.sort_by(|a, b| a.0.as_ref().cmp(b.0.as_ref()));
+            for (name, (ty, _)) in names {
                 let new_name = format!("$body_{}", body_values.len()).into();
                 body_values.push(match ty {
                     Type::Scalar(e) if e.int_bits().is_some() && *e != ElementType::Bool => {
@@ -2533,11 +2552,28 @@ impl<'a> TypeChecker<'a> {
     /// The expression a written place is reached through when that is a shared `&`
     /// reference: `r` in `*r = v`, `r.f = v` or `r[i] = v` with `r : &T`. `None` when every
     /// step is a variable, a field, an index, a `&mut` or a raw pointer.
-    fn shared_reference_in_place(&self, place: &Expr) -> Option<String> {
+    pub(crate) fn shared_reference_in_place(&self, place: &Expr) -> Option<String> {
+        self.shared_reference_on_the_way(place, true)
+    }
+
+    /// The same, but only for a reference that the program names, such as a parameter `t` or a
+    /// field `h.r`. A reference that a call gives ends the search: `v[i]` on a `Vec` reads
+    /// `*v.get_ref(i)`, but a `&mut self` call on it changes the element through `v`.
+    pub(crate) fn shared_reference_in_named_place(&self, place: &Expr) -> Option<String> {
+        self.shared_reference_on_the_way(place, false)
+    }
+
+    fn shared_reference_on_the_way(&self, place: &Expr, through_calls: bool) -> Option<String> {
         let is_shared = |ty: &Type| matches!(ty, Type::Borrow { is_mut: false, .. });
         let mut place = place;
         loop {
             let base = match place {
+                Expr::Dereference(d)
+                    if !through_calls
+                        && matches!(*d.expr, Expr::FunctionCall(_) | Expr::MethodCall(_)) =>
+                {
+                    return None
+                }
                 Expr::Dereference(d) => &*d.expr,
                 Expr::MemberAccess(m) => &*m.base,
                 Expr::IndexAccess(i) => &*i.base,
@@ -2908,8 +2944,11 @@ impl<'a> TypeChecker<'a> {
         let joined = self.tasks_joined_in(rhs);
         self.check_assign_while_borrowed(lhs, &joined);
         self.record_change(lhs);
-        if let Some(root) = self.read_only_root(lhs) {
-            self.report_read_only(&root, "it cannot be assigned", &lhs.span());
+        // Through a shared reference, E4006 below says why, and a `mut` variable would not help.
+        if self.shared_reference_in_place(lhs).is_none() {
+            if let Some(root) = self.read_only_root(lhs) {
+                self.report_read_only(&root, "it cannot be assigned", &lhs.span());
+            }
         }
         // `wide = t` gives the variable a new value and writes nothing through the view.
         if !matches!(lhs, Expr::Identifier(_)) {
@@ -3637,6 +3676,21 @@ impl<'a> TypeChecker<'a> {
             }
             self.prove_pointer_ensures(None, *span, "at this `return`");
             self.prove_invariants_at_return(None, span);
+            // Each `ensures` must hold here, as at the end of the body.
+            if !self.speculating {
+                for ens in self.consteval.current_ensures.clone() {
+                    if !self.prove_expr(&ens) {
+                        self.errors.error_with_code(
+                            crate::diagnostic::DiagnosticCode::E8001,
+                            format!(
+                                "Function '{}' cannot prove postcondition (ensures) at compile time",
+                                self.current_function
+                            ),
+                            Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
+                        );
+                    }
+                }
+            }
             self.drops_exit("return", span, crate::hir::check::drops::ExitTo::Function);
             return false;
         };
@@ -3748,13 +3802,13 @@ impl<'a> TypeChecker<'a> {
                 }
                 _ => false,
             };
-        let ensures = self.consteval.current_ensures.clone();
+        let ensures = !self.consteval.current_ensures.is_empty();
         let invariants = !makes_no_value && self.invariants_to_prove_at_return();
-        if (!ensures.is_empty() || invariants) && !self.speculating {
+        if (ensures || invariants) && !self.speculating {
             let facts = self.consteval.constraints.len();
             // A struct literal gives the fact of each field, such as `return.n == 0`. Only an
             // `ensures`, or the invariant of a returned value, reads `return`.
-            if !makes_no_value && (!ensures.is_empty() || self.return_type_has_invariants()) {
+            if !makes_no_value && (ensures || self.return_type_has_invariants()) {
                 let return_facts = match crate::syntax::bare_unsafe_value(expr) {
                     value @ Expr::StructInit(_) => {
                         self.facts_of_a_struct_literal(&return_ident, return_type, value, "return")
@@ -3769,18 +3823,8 @@ impl<'a> TypeChecker<'a> {
                 };
                 self.consteval.add_facts(return_facts);
             }
-            for ens in &ensures {
-                if !self.prove_expr(ens) {
-                    self.errors.error_with_code(
-                        crate::diagnostic::DiagnosticCode::E8001,
-                        format!(
-                            "Function '{}' cannot prove postcondition (ensures) at compile time",
-                            self.current_function
-                        ),
-                        Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
-                    );
-                }
-            }
+            let function = self.current_function.clone();
+            self.prove_ensures(&function, Some(span));
             if invariants {
                 self.prove_invariants_at_return(Some(expr), span);
             }
@@ -3889,6 +3933,19 @@ impl<'a> TypeChecker<'a> {
                 c.args[0] = *sub(&c.args[0]);
                 c.args[1] = *sub(&c.args[1]);
                 Expr::FunctionCall(c)
+            }
+            // A read `v[i]` of a `Vec` is a call of `get`, and it reads the element `v[i]`, as a
+            // read of a tensor does.
+            Expr::FunctionCall(c) if self.vec_element_read(c).is_some() => {
+                let Some(Expr::IndexAccess(mut read)) = self.vec_element_read(c) else {
+                    unreachable!("the guard found an element read");
+                };
+                read.index = sub(&read.index);
+                Expr::IndexAccess(read)
+            }
+            // `v.len()` in a `requires` is the field `v.len`, as the `ensures` of `len` says.
+            Expr::MethodCall(m) if self.vec_len_of_a_method(m).is_some() => {
+                self.vec_len_of_a_method(m).expect("the guard found it")
             }
             Expr::FunctionCall(c) => {
                 let result = Expr::Identifier(IdentifierExpr {
@@ -4016,6 +4073,10 @@ impl<'a> TypeChecker<'a> {
         &self,
         name: &crate::symbol::Symbol,
     ) -> Option<(&[(crate::symbol::Symbol, Type)], &Type, &[Expr])> {
+        // A parameter or a `let` of this name hides the function, and the call goes through it.
+        if self.lookup(name).is_some() {
+            return None;
+        }
         self.env
             .syntax_functions
             .get(name.as_ref())
@@ -4187,7 +4248,12 @@ impl<'a> TypeChecker<'a> {
                     }
                 }
             }
-            return match self.check_expr_type_probe(expr) {
+            // An element of a `Vec` has the type of its elements, as for a tensor.
+            let vec_element = match expr {
+                Expr::IndexAccess(access) => self.vec_element_type(&access.base),
+                _ => None,
+            };
+            return match vec_element.unwrap_or_else(|| self.check_expr_type_probe(expr)) {
                 Type::Scalar(e) if e.int_bits().is_some() && e != ElementType::Bool => {
                     Some((e, self.is_a_part_of_a_parameter(expr)))
                 }
@@ -4415,6 +4481,9 @@ impl<'a> TypeChecker<'a> {
         use crate::hir::check::range_quantifiers::{quantifier, Candidate};
         let mut warnings = Vec::new();
         let mut made = 0;
+        // Two candidates can name one number, as `0` and `0 as usize as i64` do. One instance of
+        // each is enough, so a copy does not count toward the limit.
+        let mut written = std::collections::HashSet::new();
         let mut level = ranges.quantified;
         let mut more = RangeFacts {
             witnesses: ranges.witnesses + witnesses.len(),
@@ -4431,9 +4500,14 @@ impl<'a> TypeChecker<'a> {
                     let Some(fact) = q.instance(at) else {
                         continue;
                     };
-                    made += 1;
                     let typed =
                         hir::prover::with_integer_types(&fact, &|e| self.prover_int_type(e));
+                    let type_of = |e: &Expr| self.prover_int_type(e);
+                    let lowered = hir::prover::SmtProver::new().lower_term(&typed, &type_of);
+                    if lowered.is_ok_and(|smt| !written.insert(smt)) {
+                        continue;
+                    }
+                    made += 1;
                     let mut facts = Vec::new();
                     let fact = self.abstract_typed_calls(&typed, calls, &mut facts);
                     for fact in std::iter::once(fact).chain(facts) {
@@ -4450,16 +4524,59 @@ impl<'a> TypeChecker<'a> {
     }
 
     pub(crate) fn prove_expr(&mut self, expr: &Expr) -> bool {
-        self.prove_and_maybe_warn(expr, true)
+        self.prove_and_maybe_warn(expr, true, false).is_ok()
     }
 
     /// `prove_expr` without its warnings, for a proof that the program did not ask for. When such
     /// a proof fails, the checker only loses a fact, and a later proof that needs it warns there.
     fn prove_quietly(&mut self, expr: &Expr) -> bool {
-        self.prove_and_maybe_warn(expr, false)
+        self.prove_and_maybe_warn(expr, false, false).is_ok()
     }
 
-    fn prove_and_maybe_warn(&mut self, expr: &Expr, warn: bool) -> bool {
+    /// `prove_expr`. When the proof fails, the values that the solver found for the names of the
+    /// program, for which each fact is true and `expr` is false. They are empty when the solver
+    /// found none, or when the prover does not have every fact, since the values can make a missing
+    /// fact false. A fact about a range is not complete: the prover has it only at some numbers.
+    fn prove_or_find_values(&mut self, expr: &Expr) -> Result<(), hir::prover::Values> {
+        self.prove_and_maybe_warn(expr, true, true)
+    }
+
+    /// Gives E8001 for each `ensures` of the function that the facts do not prove, with the values
+    /// that the solver found for which it is false.
+    pub(crate) fn prove_ensures(&mut self, function: &str, span: Option<&Span>) {
+        for ens in self.consteval.current_ensures.clone() {
+            let Err(values) = self.prove_or_find_values(&ens) else {
+                continue;
+            };
+            let error = self.errors.error_with_code(
+                crate::diagnostic::DiagnosticCode::E8001,
+                format!(
+                    "Function '{function}' cannot prove postcondition (ensures) at compile time"
+                ),
+                span.map(crate::diagnostic::SourceSpan::from_ast_span),
+            );
+            if !values.is_empty() {
+                let values: Vec<String> =
+                    values.iter().map(|(n, v)| format!("{n} = {v}")).collect();
+                error.notes.push(crate::diagnostic::Note {
+                    message: format!(
+                        "the facts that the prover has allow these values, and the postcondition \
+                         is false for them: {}",
+                        values.join(", ")
+                    )
+                    .into(),
+                    span: None,
+                });
+            }
+        }
+    }
+
+    fn prove_and_maybe_warn(
+        &mut self,
+        expr: &Expr,
+        warn: bool,
+        values: bool,
+    ) -> Result<(), hir::prover::Values> {
         // Loop exits often ask for the condition just assumed at the implicit `break`.
         // A quiet proof can finish there without inspecting unrelated facts or copying the cache.
         if !warn {
@@ -4472,13 +4589,17 @@ impl<'a> TypeChecker<'a> {
                 if prover.add_constraint(&fact, &type_of).is_ok() {
                     if let Ok(goal) = prover.lower_term(&goal, &type_of) {
                         if prover.has_fact(&goal) {
-                            return true;
+                            return Ok(());
                         }
                     }
                 }
             }
         }
         let (mut prover, mut calls) = self.cached_proof_facts(warn);
+        let cached_facts_complete = self
+            .proof_cache
+            .as_ref()
+            .is_some_and(|c| c.warnings.is_empty());
         let mut ranges = self.cached_range_facts();
         let mut facts = Vec::new();
         let goal = self.abstract_calls(expr, &mut calls, &mut facts);
@@ -4509,19 +4630,23 @@ impl<'a> TypeChecker<'a> {
             crate::hir::check::range_quantifiers::element_reads(goal, &mut ranges.reads, None);
             let left_out = self.write_out_ranges(ranges, &witnesses, &mut prover, &mut calls);
             warnings.extend(left_out);
-            return self.finish_proof(goal.clone(), prover, warnings, warn);
+            // The prover has a fact about a range only at the numbers that the proof reads.
+            return self.finish_proof(goal.clone(), prover, warnings, warn, false);
         }
-        self.finish_proof(goal, prover, warnings, warn)
+        let values = values && cached_facts_complete && warnings.is_empty();
+        self.finish_proof(goal, prover, warnings, warn, values)
     }
 
-    /// Proves `goal` from the facts of `prover`, and reports `warnings` when `warn` is true.
+    /// Proves `goal` from the facts of `prover`, and reports `warnings` when `warn` is true. When
+    /// `values` is true and the proof fails, gives the values that the solver found.
     fn finish_proof(
         &mut self,
         goal: Expr,
         mut prover: hir::prover::SmtProver,
         warnings: Vec<String>,
         warn: bool,
-    ) -> bool {
+        values: bool,
+    ) -> Result<(), hir::prover::Values> {
         if warn {
             for what in warnings {
                 self.errors.push_warning(format!(
@@ -4533,7 +4658,7 @@ impl<'a> TypeChecker<'a> {
         // A goal that is one of the facts needs no solver.
         if let Ok(smt) = prover.lower_term(&goal, &|n| self.prover_int_type(n)) {
             if prover.has_fact(&smt) {
-                return true;
+                return Ok(());
             }
         }
 
@@ -4547,16 +4672,23 @@ impl<'a> TypeChecker<'a> {
             .add_goal(&negated_expr, &|n| self.prover_int_type(n))
             .is_err()
         {
-            return false;
+            return Err(Vec::new());
         }
 
-        match prover.prove() {
-            Ok(is_sat) => !is_sat, // If unsat, then the expression is proven (valid)
+        let answer = if values {
+            prover.counterexample()
+        } else {
+            prover.prove().map(|sat| sat.then(Vec::new))
+        };
+        match answer {
+            // `unsat`: the facts and `!expr` have no solution, so `expr` holds.
+            Ok(None) => Ok(()),
+            Ok(Some(values)) => Err(values),
             Err(e) => {
                 if warn {
                     self.warn_about_the_solver(&e);
                 }
-                false
+                Err(Vec::new())
             }
         }
     }

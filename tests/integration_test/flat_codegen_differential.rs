@@ -3651,7 +3651,7 @@ fn driver_import_constructs_a_struct_from_a_vxlib() {
         dir.join("ctorapp.vx"),
         dir.join("shapes.vxlib"),
     );
-    std::fs::write(&lib, "struct Point { x : i32, y : i32 }\n").unwrap();
+    std::fs::write(&lib, "pub struct Point { x : i32, y : i32 }\n").unwrap();
     std::fs::write(
         &app,
         "import shapes;\nfn main() -> i32 { let p = Point { x : 5, y : 9 }; return p.x; }\n",
@@ -4381,7 +4381,7 @@ fn pipeline_llvm(tag: &str, files: &[(&str, &str)]) -> Option<String> {
 /// is instantiated from another, so the monomorph is routed to a module that is not its caller's.
 #[test]
 fn pipeline_emits_mlir_for_a_call_to_a_generic_method() {
-    let a = "pub struct Holder<T> { v : T, }\n\
+    let a = "pub struct Holder<T> { pub v : T, }\n\
              impl<T> Holder<T> {\n\
                pub fn bump(self : &mut Holder<T>, x : T) -> i32 { self.v = x; return 1; }\n\
                pub fn get(self : &Holder<T>) -> T { return self.v; }\n\

@@ -1,0 +1,60 @@
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc %s --action emit-mlir -j 2 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// The value of a call is a value of the return type: a `u32` call gives a value from 0 to
+// 4294967295. The prover proves each `ensures` below. `contracts_about_the_range_of_a_call_that_do_not_hold.vx`
+// has the proofs that it must refuse.
+
+import core::convert;
+import core::iter;
+
+fn _below(y : u32) -> u32
+requires y < 16u32
+ensures return < 3329u32 {
+  return y * 200u32;
+}
+
+fn _low(b : u32) -> u32
+requires b < 256u32
+ensures return < 16u32 {
+  return b % 16u32;
+}
+
+fn _any_i8(x : i8) -> i8 {
+  return x;
+}
+
+fn _at_least_0(y : u32) -> u32
+ensures return >= 0u32 {
+  return _below(y % 16u32);
+}
+
+// The value is below 3329 and at least 0, so the cast to `i16` keeps it.
+fn _a_cast_that_keeps_the_value(y : u32) -> i16
+requires y < 16u32
+ensures 0i16 <= return && return < 3329i16 {
+  return _below(y) as i16;
+}
+
+fn _a_signed_call_through_a_let(x : i8) -> i16
+ensures -128i16 <= return && return <= 127i16 {
+  let v : i8 = _any_i8(x);
+  return i16::from(v);
+}
+
+// Each coefficient that the loop writes is in [0, 3329), as a decompress function of ML-KEM
+// gives.
+fn _each_written_element(a : &Tensor<u8, [128]>, r : &mut Tensor<i16, [256]>) -> void
+ensures range(0, 256).all(| j : i64 | 0i16 <= r[j as usize] && r[j as usize] < 3329i16) {
+  for g in 0..128
+  invariant range(0, 2 * g as i64).all(| j : i64 | 0i16 <= r[j as usize] && r[j as usize] < 3329i16) {
+    let b = u32::from(a[g]);
+    r[2 * g] = _below(_low(b)) as i16;
+    r[2 * g + 1] = _below(_low(b / 16u32)) as i16;
+  }
+  return;
+}
+
+fn main() -> i32 {
+  return 0;
+}
