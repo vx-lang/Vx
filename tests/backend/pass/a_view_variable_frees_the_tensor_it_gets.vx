@@ -5,9 +5,9 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// `let mut v = m.reshape(..)` holds a view, which owns nothing. `v = v + 1.0` gives `v` a tensor
-// of its own, which `v` must free. A flag says which one `v` holds, so each drop of `v` frees
-// only its own tensor: in a loop, after an `if`, and when each pass makes a new view.
+// `let mut v = m[1]` holds a row of `m`, a view, which owns nothing. `v = v + 1` gives `v` a
+// tensor of its own, which `v` must free. A flag says which one `v` holds, so each drop of `v`
+// frees only its own tensor: in a loop, after an `if`, and when each pass makes a new view.
 //
 // RUN: env VX_PRINT_DROPS=1 vxc %s --action emit-mlir -o /dev/null 2>&1 | FileCheck %s --check-prefix=DROPS
 // RUN: env VX_PRINT_DROPS=1 vxc %s --legacy-codegen --action emit-mlir -o /dev/null 2>&1 | FileCheck %s --check-prefix=DROPS
@@ -20,51 +20,51 @@
 // DROPS-NOT: drop in element_write: v
 // CHECK: {{^}}5 2 3 2 12 9 9{{$}}
 
-fn in_a_loop(m : &Tensor<f32, [2, 3]>) -> f32 {
-  let mut v = m.reshape([6]);
+fn in_a_loop(m : &mut Tensor<i32, [2, 3]>) -> i32 {
+  let mut v = m[1];
   for _ in 0..3 {
-    v = v + 1.0;
+    v = v + 1;
   }
-  let last = v[5];
+  let last = v[2];
   return last;
 }
 
-fn after_an_if(m : &Tensor<f32, [2, 3]>, change : bool) -> f32 {
-  let mut v = m.reshape([6]);
+fn after_an_if(m : &mut Tensor<i32, [2, 3]>, change : bool) -> i32 {
+  let mut v = m[1];
   if change {
-    v = v + 1.0;
+    v = v + 1;
   }
-  return v[5];
+  return v[2];
 }
 
-fn each_pass(m : &Tensor<f32, [2, 3]>) -> f32 {
-  let mut total : f32 = 0.0;
+fn each_pass(m : &mut Tensor<i32, [2, 3]>) -> i32 {
+  let mut total = 0;
   for _ in 0..3 {
-    let mut v = m.reshape([6]);
-    v = v * 2.0;
+    let mut v = m[1];
+    v = v * 2;
     total = total + v[0];
   }
   return total;
 }
 
 // A write to one element goes through the view, and `v` never owns a tensor.
-fn element_write(n : &mut Tensor<f32, [2, 2]>) -> f32 {
-  let mut v = n.reshape([4]);
-  v[1] = 9.0;
+fn element_write(n : &mut Tensor<i32, [2, 2]>) -> i32 {
+  let mut v = n[0];
+  v[1] = 9;
   return v[1];
 }
 
 fn main() -> i32 {
-  let m = Tensor<f32, [2, 3]>::fill(2.0);
-  let mut n = Tensor<f32, [2, 2]>::fill(1.0);
+  let mut m = Tensor<i32, [2, 3]>::fill(2);
+  let mut n = Tensor<i32, [2, 2]>::fill(1);
   let w = element_write(&mut n);
   println!(
     "{} {} {} {} {} {} {}",
-    in_a_loop(&m),
+    in_a_loop(&mut m),
     m[1][2],
-    after_an_if(&m, true),
-    after_an_if(&m, false),
-    each_pass(&m),
+    after_an_if(&mut m, true),
+    after_an_if(&mut m, false),
+    each_pass(&mut m),
     w,
     n[0][1]
   );
