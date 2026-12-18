@@ -909,6 +909,7 @@ impl<'a> TypeChecker<'a> {
             matches!(expr, Expr::Transfer(_)) || self.view_of(expr, &ty).is_some();
         let context = format!("variable '{}'", name);
         let prepared_view = self.prepare_view(expr, ty_ann.as_ref().unwrap_or(&ty), *_is_mut, span);
+        let broadcast_fields = self.expr_broadcast_fields(expr);
         let hidden_before = self.consteval.hidden_parameters.len();
         let binding_ty = if let Some(ann) = ty_ann {
             let ty = self.closure_literal_as_value(expr, ann).unwrap_or(ty);
@@ -1018,7 +1019,8 @@ impl<'a> TypeChecker<'a> {
         }
 
         self.bind_view(name.as_ref(), *_is_mut, expr, prepared_view, span);
-        if !self.borrow.views.contains_key(name.as_ref()) {
+        self.record_broadcast_places(name.as_ref(), broadcast_fields);
+        if self.view_for(name.as_ref()).is_none() {
             self.check_spawn_capture_moved(expr);
         }
         // A view of a `*const` pointer stays read-only also when another name takes it.
@@ -3185,10 +3187,19 @@ impl<'a> TypeChecker<'a> {
         if op.is_none() {
             self.check_view_assign(lhs, rhs, &rhs_ty);
             if let Expr::Identifier(id) = lhs {
+                let broadcast_fields = self.expr_broadcast_fields(rhs);
                 in_place = holds_its_buffer && self.writes_in_place(id.name.as_ref(), rhs);
                 self.drops_note_assign(id.name.as_ref(), owner_before, id.span.line, in_place);
                 self.unconsume(id.name.as_ref());
-                self.borrow.views.remove(id.name.as_ref());
+                self.remove_view(id.name.as_ref());
+                if self
+                    .scope_of(id.name.as_ref())
+                    .is_some_and(|scope| scope + 1 == self.scopes.len())
+                {
+                    self.record_broadcast_places(id.name.as_ref(), broadcast_fields);
+                } else {
+                    self.add_broadcast_places(id.name.as_ref(), &[], broadcast_fields);
+                }
                 if !self.speculating {
                     let depth = self.borrow_holder_depth(&id.name);
                     for from in Self::value_variables(rhs) {
@@ -3201,7 +3212,15 @@ impl<'a> TypeChecker<'a> {
                 let depth = self.borrow_holder_depth(&id.name);
                 self.reach_borrows_of(&id.name, rhs, depth);
             } else {
+                // Only a reference, or a struct that can hold one, keeps a broadcast on place
+                // assignment. `q[0] = wide[0]` copies elements instead.
+                let broadcast_fields = if self.type_can_hold_reference(&lhs_ty) {
+                    self.expr_broadcast_fields(rhs)
+                } else {
+                    Vec::new()
+                };
                 if let Some((root, path)) = Self::extract_base_and_path(lhs) {
+                    self.add_broadcast_places(&root, &path, broadcast_fields);
                     self.unconsume_field(&root, &path);
                     if !projected {
                         self.hold_borrows_of_stored_value(&root, rhs, &lhs_ty);

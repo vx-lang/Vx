@@ -929,6 +929,8 @@ impl<'a> TypeChecker<'a> {
             }
             self.consteval.uncertain_branch_depth -= uncertain;
         }
+        let mut branch_tail = crate::hir::check::views::ExprTailSummary::default();
+        self.capture_block_tail(&if_expr.then_block, &then_ty, &mut branch_tail);
         self.pop_branch_scope(&if_expr.then_block);
         let then_ends = self.no_path_reaches_the_end(&if_expr.then_block, false);
         self.record_loop_branch_next(then_ends);
@@ -972,6 +974,7 @@ impl<'a> TypeChecker<'a> {
                     }
                     self.consteval.uncertain_branch_depth -= uncertain;
                 }
+                self.capture_block_tail(else_b, &else_ty, &mut branch_tail);
                 self.pop_branch_scope(else_b);
                 if named {
                     self.pointer_branches.pop();
@@ -1050,6 +1053,7 @@ impl<'a> TypeChecker<'a> {
                 then_ty = Type::Struct("void".into(), None);
             }
         }
+        self.record_expr_tail_summary(if_expr.span, branch_tail);
         let else_facts = self.consteval.constraints.split_off(facts_before);
         let pointers_else = std::mem::take(&mut self.pointer_facts);
         // When one branch ends early, the code after the `if` is reached only through the other,
@@ -1200,7 +1204,18 @@ impl<'a> TypeChecker<'a> {
                     None => self.check_expr_block(stmts, None, consume),
                 };
                 self.closure_body_next = false;
+                let mut block_tail = crate::hir::check::views::ExprTailSummary::default();
+                if let Some(r) = ret_expr.as_deref() {
+                    block_tail.broadcasts.extend(self.expr_broadcast_fields(r));
+                } else if let Some(Statement::ExprStmt(e)) = stmts.last() {
+                    if !e.has_semi {
+                        block_tail
+                            .broadcasts
+                            .extend(self.expr_broadcast_fields(&e.expr));
+                    }
+                }
                 self.pop_scope();
+                self.record_expr_tail_summary(block_span, block_tail);
                 if written {
                     // An error inside may hide the operation that needed `unsafe`, so only a
                     // block with no errors in it warns.
@@ -1610,7 +1625,7 @@ impl<'a> TypeChecker<'a> {
             for (base, record) in scrutinee_borrows {
                 // `&r.f` with `r` a reference points where `r` points, which the copy above gives.
                 let through_a_reference =
-                    !record.path.is_empty() && self.is_reference_variable(base);
+                    !crate::hir::places::is_whole(&record.path) && self.is_reference_variable(base);
                 if base != &name && !through_a_reference {
                     self.borrow.record(
                         base,
@@ -1672,7 +1687,7 @@ impl<'a> TypeChecker<'a> {
             for (base, record) in scrutinee_borrows {
                 // `&r.f` with `r` a reference points where `r` points, which the copy above gives.
                 let through_a_reference =
-                    !record.path.is_empty() && self.is_reference_variable(base);
+                    !crate::hir::places::is_whole(&record.path) && self.is_reference_variable(base);
                 if base != &name && !through_a_reference {
                     self.borrow.record(
                         base,
@@ -2007,6 +2022,7 @@ impl<'a> TypeChecker<'a> {
                 let mut arms_that_can_end: Vec<Span> = Vec::new();
                 let uncertain = (arms.len() > 1) as u32;
                 let mut prev_arm_ended_early = false;
+                let mut arm_tail = crate::hir::check::views::ExprTailSummary::default();
                 if !arms.is_empty() {
                     self.record_loop_branch_start();
                 }
@@ -2146,6 +2162,7 @@ impl<'a> TypeChecker<'a> {
                     {
                         arms_that_can_end.push(arm.span);
                     }
+                    self.capture_block_tail(&arm.body, &arm_ty, &mut arm_tail);
                     self.pop_branch_scope(&arm.body);
                     self.pointer_branches.pop();
                     prev_arm_ended_early = self.no_path_reaches_the_end(&arm.body, false);
@@ -2221,6 +2238,7 @@ impl<'a> TypeChecker<'a> {
                 for arm in arm_borrows {
                     self.borrow.add_back_branch(arm);
                 }
+                self.record_expr_tail_summary(*match_span, arm_tail);
                 // With no `_` arm, the value may match no arm at all.
                 if !has_wildcard || values_after_arms.is_empty() {
                     values_after_arms.push(values_before);

@@ -183,13 +183,9 @@ print(q[1][0]);     // fine: r is not used again
   every tensor it may come from, and a view taken through a reference (`rq[1]` with `rq = &q`)
   borrows the tensor behind the reference. A closure that uses a view keeps the view's tensor
   borrowed for as long as the closure is used.
-- An index into a reshape counts in the shape of the view, not in the shape of its tensor.
-  After `let mut v = m.reshape([4, 2])`, with `m` of shape `[2, 4]`, the row `v[2]` is the
-  elements 4 and 5 of `m`, which are in `m[1]`. So `v[2]` borrows `m[1]`, and
-  `f(&mut v[2], &mut m[1])` is an error (E4004). An index borrows all of what the view shows
-  when the checker cannot find one row of the tensor that holds it: an index that is not a
-  number, a shape that is not known while compiling, or a row of the view in two rows of the
-  tensor. An index into a broadcast always borrows all of it.
+- An index into a reshape or a broadcast borrows all of what the view shows. After
+  `let mut v = m.reshape([4, 2])`, `f(&mut v[2], &mut m[1])` is an error (E4004). For
+  `w = m[0].reshape([2, 2])`, the view borrows `m[0]` only, so `m[1]` stays free.
 - A view declared `mut` is a `&mut` borrow, and its owner must be `mut` (E4010). Any other view
   is a `&` borrow, so two of them can be used together. A view through a `&` reference cannot be
   declared `mut` (E4006).
