@@ -97,6 +97,9 @@ pub(crate) struct BorrowCx {
     /// The variables bound to a view of memory from a `*const` pointer. Nothing can write
     /// through them. Reset per function.
     pub(crate) const_views: HashSet<Symbol>,
+    /// The `if`, `match` and `unsafe` blocks, by position, whose value points into one of their
+    /// own blocks. That block ends before any code uses the value.
+    pub(crate) values_into_their_own_blocks: HashSet<crate::syntax::Span>,
     /// Each `&` variable that may point to a broadcast, or to a view made from one, by its
     /// name and the index of its scope: `r` after `let r = &b`. Reset per function.
     pub(crate) refs_to_broadcasts: HashSet<(String, usize)>,
@@ -241,6 +244,7 @@ impl Default for BorrowCx {
             views: HashMap::new(),
             foreign_views: HashMap::new(),
             const_views: HashSet::new(),
+            values_into_their_own_blocks: HashSet::new(),
             refs_to_broadcasts: HashSet::new(),
             view_owners_by_let: HashMap::new(),
             declared_views: HashMap::new(),
