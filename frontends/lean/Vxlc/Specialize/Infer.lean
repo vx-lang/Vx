@@ -43,6 +43,9 @@ structure InferState where
   /-- The functions whose signature vxlc infers from the body right now. A recursive call of one
   of them has no signature yet. -/
   inProgress : NameSet := {}
+  /-- The type variables of the callee at each call of the body that `inferBody` reads, by the
+  variable that holds the result. Pass 2 makes the copy of the callee for these types. -/
+  callVars : Std.HashMap FVarId (Array MTy) := {}
 
 abbrev InferM := StateRefT InferState UnifyM
 
@@ -239,7 +242,9 @@ partial def inferBody (d : Decl .pure) (params : Array MTy) (ret : MTy) :
     env := { env with vars := env.vars.insert p.fvarId t }
   modifyThe UnifyState fun s => { s with site := "result type" }
   unify ret (← ofExpr .fresh (fun _ => .dyn .other) (monoResultType d.type d.params.size))
-  inferCode code ret env {}
+  let r ← inferCode code ret env {}
+  solveDeferred
+  return r
 
 partial def argType (env : Env) : Arg .pure → InferM MTy
   | .fvar x => if env.poly.contains x then freshVar else match env.vars[x]? with
@@ -280,7 +285,8 @@ partial def inferLet (env : Env) (stats : BodyStats) (decl : LetDecl .pure) :
     if c == ``lcCast || c == ``unsafeCast then return { stats with casts := stats.casts + 1 }
     setSite s!"call {c}"
     let some (s, _) ← getScheme c | return { stats with unknownCallees := stats.unknownCallees + 1 }
-    let (ps, r) ← s.instantiate
+    let (vars, ps, r) ← s.instantiateVars
+    modify fun st => { st with callVars := st.callVars.insert decl.fvarId vars }
     apply env ps r args x
     return stats
   | .fvar f args =>

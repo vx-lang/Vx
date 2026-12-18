@@ -12,4 +12,4 @@ import Vxlc.Cli
 import Vxlc.Fixtures
 import Vxlc.SyntaxSamples
 import Vxlc.Translate.Program
-import Vxlc.Specialize.Infer
+import Vxlc.Specialize.Pass

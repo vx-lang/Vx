@@ -60,9 +60,13 @@ inductive MTy where
   | con (name : Name) (args : Array MTy)
   | app (head : MTy) (args : Array MTy)
   | arrow (dom cod : MTy)
+  /-- A function on types, such as `fun α => σ → α` for `StateT σ Id`, with `arity` parameters.
+  Its body writes parameter `i` as `param i`. -/
+  | tlam (arity : Nat) (body : MTy)
+  | param (idx : Nat)
   | erased
   | dyn (cause : DynCause)
-  deriving Inhabited, BEq, Repr
+  deriving Inhabited, BEq, Hashable, Repr
 
 partial def MTy.format : MTy → String
   | .var i => s!"?{i}"
@@ -72,6 +76,8 @@ partial def MTy.format : MTy → String
       s!"({n} {" ".intercalate (args.toList.map MTy.format)})"
   | .app h args => s!"({h.format} {" ".intercalate (args.toList.map MTy.format)})"
   | .arrow d c => s!"({d.format} → {c.format})"
+  | .tlam n b => s!"(fun/{n} => {b.format})"
+  | .param i => s!"${i}"
   | .erased => "◾"
   | .dyn _ => "dyn"
 
@@ -93,9 +99,7 @@ structure Mismatch where
   right : MTy
   /-- What the code did there, such as `call List.map` or `return`. -/
   site : String
-  /-- True when the mismatch is inside a type variable applied to arguments, such as `m α`. The
-  unification may have chosen the wrong `m`, because `m` can be a function on types, such as
-  `Id`. -/
+  /-- True when the mismatch is inside a type variable applied to arguments, such as `m α`. -/
   underApp : Bool := false
   deriving Inhabited
 
@@ -105,9 +109,8 @@ structure UnifyState where
   /-- The places where a `dyn` value meets a known type. Each one is a conversion to or from
   `DynVal`. -/
   conversions : Nat := 0
-  /-- The places where a type variable applied to arguments, such as `m α`, meets a type that is
-  not a type constant with arguments. `m` is then a function on types, such as `fun α => σ → α`,
-  and first-order unification cannot solve it. Such a value is a `DynVal`. -/
+  /-- The places where a type applied to arguments meets a type that it cannot equal, such as a
+  rigid `m` in `m Bool` against `Bool`. Such a value is a `DynVal`. -/
   higherKinded : Nat := 0
   mismatches : Array Mismatch := #[]
   /-- What the code does at the current equation, for a mismatch. -/
@@ -116,6 +119,11 @@ structure UnifyState where
   nextBound : Nat := 0
   /-- True while `unify` works inside a type variable applied to arguments. -/
   inApp : Bool := false
+  /-- Equations `m α = t` with an unknown `m`, and the site of each. They wait until `m` is known,
+  because `m` can be a function on types, such as `Id`. -/
+  deferred : Array (MTy × MTy × String) := #[]
+  /-- True when `unify` must solve `m α = t` at once: `m` becomes a type constant. -/
+  forcing : Bool := false
 
 abbrev UnifyM := StateRefT UnifyState CoreM
 
@@ -136,12 +144,36 @@ partial def resolve (t : MTy) : UnifyM MTy := do
     | none => return t
   | _ => return t
 
+/-- Replace the parameters of a function on types with `args`. -/
+partial def MTy.substParams (args : Array MTy) : MTy → MTy
+  | .param i => args[i]!
+  | .con n as => .con n (as.map (MTy.substParams args))
+  | .app h as => .app (h.substParams args) (as.map (MTy.substParams args))
+  | .arrow d c => .arrow (d.substParams args) (c.substParams args)
+  | t => t
+
+/-- `t` with its head reduced. A function on types applied to enough arguments becomes its body,
+and a type constant applied to more arguments takes them. -/
+partial def whnf (t : MTy) : UnifyM MTy := do
+  match ← resolve t with
+  | .app h args =>
+    if args.isEmpty then return ← whnf h
+    match ← whnf h with
+    | .tlam n body =>
+      if args.size < n then return .app (.tlam n body) args
+      whnf (.app (body.substParams args[:n]) args[n:])
+    | .con c as => return .con c (as ++ args)
+    | .app g as => return .app g (as ++ args)
+    | h => return .app h args
+  | t => return t
+
 /-- `t` with every solved variable replaced by its solution. -/
 partial def zonk (t : MTy) : UnifyM MTy := do
-  match ← resolve t with
+  match ← whnf t with
   | .con n args => return .con n (← args.mapM zonk)
   | .app h args => return .app (← zonk h) (← args.mapM zonk)
   | .arrow d c => return .arrow (← zonk d) (← zonk c)
+  | .tlam n b => return .tlam n (← zonk b)
   | t => return t
 
 partial def occurs (i : Nat) (t : MTy) : UnifyM Bool := do
@@ -150,6 +182,7 @@ partial def occurs (i : Nat) (t : MTy) : UnifyM Bool := do
   | .con _ args => args.anyM (occurs i)
   | .app h args => return (← occurs i h) || (← args.anyM (occurs i))
   | .arrow d c => return (← occurs i d) || (← occurs i c)
+  | .tlam _ b => occurs i b
   | _ => return false
 
 private def mismatch (a b : MTy) : UnifyM Unit := do
@@ -159,42 +192,83 @@ private def mismatch (a b : MTy) : UnifyM Unit := do
   let m : Mismatch := { left := a, right := b, site := st.site, underApp := st.inApp }
   modify fun s => { s with mismatches := s.mismatches.push m }
 
+private def bind (i : Nat) (t : MTy) : UnifyM Unit := do
+  if ← occurs i t then mismatch (.var i) t
+  else modify fun s => { s with subst := s.subst.insert i t }
+
 /-- Make `a` and `b` equal, or record a mismatch. A `dyn` meets a known type at a conversion. -/
 partial def unify (a b : MTy) : UnifyM Unit := do
-  let a ← resolve a
-  let b ← resolve b
+  let a ← whnf a
+  let b ← whnf b
   match a, b with
-  | .var i, .var j => if i != j then modify fun s => { s with subst := s.subst.insert i b }
-  | .var i, t | t, .var i =>
-    if ← occurs i t then mismatch a b
-    else modify fun s => { s with subst := s.subst.insert i t }
+  | .var i, .var j => if i != j then bind i b
+  | .var i, t | t, .var i => bind i t
   | .dyn _, .dyn _ | .erased, .erased => pure ()
   | .dyn _, _ | _, .dyn _ => modify fun s => { s with conversions := s.conversions + 1 }
   | .rigid i, .rigid j => if i != j then mismatch a b
+  | .param i, .param j => if i != j then mismatch a b
   | .con n as, .con m bs =>
-    if n == m && as.size == bs.size then
+    -- A value argument is `◾`, and one side may leave it out at the end.
+    let k := min as.size bs.size
+    if n == m && (as[k:].all (· == .erased)) && (bs[k:].all (· == .erased)) then
       for x in as, y in bs do unify x y
     else mismatch a b
-  | .app h as, .con n bs | .con n bs, .app h as =>
-    -- `m α` against `StateT σ Id α`: `m` is the constant with all but the last arguments.
-    if as.size ≤ bs.size then
-      let k := bs.size - as.size
-      let saved := (← get).inApp
-      modify fun s => { s with inApp := true }
-      unify h (.con n bs[:k])
-      for x in as, y in bs[k:] do unify x y
-      modify fun s => { s with inApp := saved }
-    else
-      -- `m Bool` against `Bool`: `m` is a function on types, such as `Id`.
-      modify fun s => { s with higherKinded := s.higherKinded + 1 }
-  | .app h as, .app g bs =>
-    if as.size == bs.size then
-      unify h g
-      for x in as, y in bs do unify x y
-    else mismatch a b
-  | .app .., _ | _, .app .. => modify fun s => { s with higherKinded := s.higherKinded + 1 }
+  | .tlam n x, .tlam m y => if n == m then unify x y else mismatch a b
   | .arrow d c, .arrow d' c' => unify d d'; unify c c'
+  | .app h as, t | t, .app h as =>
+    let h ← whnf h
+    if h matches .var _ && !(← get).forcing then
+      modify fun s => { s with deferred := s.deferred.push (.app h as, t, s.site) }
+      return
+    match h, t with
+    | .var i, t =>
+      if as.all (· == .erased) then
+        -- `motive t` against `T`: `motive` ignores its value argument.
+        bind i (.tlam as.size t)
+      else unifyApp h as t
+    | _, t => unifyApp h as t
   | _, _ => mismatch a b
+where
+  /-- `h as = t`, where `h` is not a function on types. -/
+  unifyApp (h : MTy) (as : Array MTy) (t : MTy) : UnifyM Unit := do
+    match t with
+    | .app g bs =>
+      if as.size == bs.size then
+        unify h g
+        for x in as, y in bs do unify x y
+      else mismatch (.app h as) t
+    | .con n bs =>
+      -- `m α` against `StateT σ Id α`: `m` is the constant with all but the last arguments.
+      if as.size ≤ bs.size then
+        let k := bs.size - as.size
+        let saved := (← get).inApp
+        modify fun s => { s with inApp := true }
+        unify h (.con n bs[:k])
+        for x in as, y in bs[k:] do unify x y
+        modify fun s => { s with inApp := saved }
+      else modify fun s => { s with higherKinded := s.higherKinded + 1 }
+    | _ => modify fun s => { s with higherKinded := s.higherKinded + 1 }
+
+/-- Solve the equations that wait for an unknown `m`. First retry them while that solves some.
+Then solve each one that is left as a type constant applied to arguments. -/
+partial def solveDeferred : UnifyM Unit := do
+  let mut rounds := 0
+  repeat
+    let ds := (← get).deferred
+    if ds.isEmpty then return
+    modify fun s => { s with deferred := #[] }
+    for (a, b, site) in ds do
+      modify fun s => { s with site }
+      unify a b
+    let left := (← get).deferred.size
+    rounds := rounds + 1
+    if left == ds.size || rounds > 64 then break
+  let ds := (← get).deferred
+  modify fun s => { s with deferred := #[], forcing := true }
+  for (a, b, site) in ds do
+    modify fun s => { s with site }
+    unify a b
+  modify fun s => { s with forcing := false }
 
 /-- Replace the bound variables of `t` with `vars`. -/
 partial def MTy.instantiate (vars : Array MTy) : MTy → MTy
@@ -202,13 +276,20 @@ partial def MTy.instantiate (vars : Array MTy) : MTy → MTy
   | .con n args => .con n (args.map (MTy.instantiate vars))
   | .app h args => .app (h.instantiate vars) (args.map (MTy.instantiate vars))
   | .arrow d c => .arrow (d.instantiate vars) (c.instantiate vars)
+  | .tlam n b => .tlam n (b.instantiate vars)
   | t => t
+
+/-- A use of the scheme `s`, with a new variable for each of its type variables. Returns the
+variables too. -/
+def Scheme.instantiateVars (s : Scheme) : UnifyM (Array MTy × Array MTy × MTy) := do
+  let mut vars := #[]
+  for _ in [:s.numVars] do vars := vars.push (← freshVar)
+  return (vars, s.params.map (·.instantiate vars), s.ret.instantiate vars)
 
 /-- A use of the scheme `s`, with a new variable for each of its type variables. -/
 def Scheme.instantiate (s : Scheme) : UnifyM (Array MTy × MTy) := do
-  let mut vars := #[]
-  for _ in [:s.numVars] do vars := vars.push (← freshVar)
-  return (s.params.map (·.instantiate vars), s.ret.instantiate vars)
+  let (_, ps, r) ← s.instantiateVars
+  return (ps, r)
 
 /-- The scheme `s` with its type variables rigid, to check the body of its function. A flexible
 variable gets a new variable. -/
@@ -229,6 +310,9 @@ every unknown type as `lcAny`. Both go through `ofExpr`, which follows `toMonoTy
 /-- The fvar that stands for the type variable `i` while `ofExpr` reads a base-phase type. -/
 def tyVarFVar (i : Nat) : Expr := .fvar ⟨.num `_vxlc_tyvar i⟩
 
+/-- The fvar that stands for parameter `i` of a function on types. -/
+def tyParamFVar (i : Nat) : Expr := .fvar ⟨.num `_vxlc_typaram i⟩
+
 /-- The fvar that stands for a value in a dependent type. -/
 def valueFVar : Expr := .fvar ⟨`_vxlc_value⟩
 
@@ -240,6 +324,10 @@ def rank2FVar : Expr := .fvar ⟨`_vxlc_rank2⟩
 
 def tyVarOf? : Expr → Option Nat
   | .fvar ⟨.num `_vxlc_tyvar i⟩ => some i
+  | _ => none
+
+def tyParamOf? : Expr → Option Nat
+  | .fvar ⟨.num `_vxlc_typaram i⟩ => some i
   | _ => none
 
 def fvarCause : Expr → DynCause
@@ -265,12 +353,21 @@ inductive AnyMode where
   /-- In a mono-phase type, `lcAny` is an unknown type: a new variable. -/
   | fresh
 
+/-- The definition of the type constant `n`, such as `fun σ m α => σ → m (α × σ)` for `StateT`,
+when it is a function on types and not an inductive type. -/
+def typeDefinition? (n : Name) (us : List Level) : CoreM (Option Expr) := do
+  let some (.defnInfo info) := (← getEnv).find? n | return none
+  unless isTypeFormerType (← getOtherDeclBaseType n us) do return none
+  return some (info.value.instantiateLevelParams info.levelParams us)
+
 /-- The type of a Lean type. `bound` turns the type variable `i` of a scheme into a type. `masks i`
 is `typeArgMask` of the kind of variable `i`: an argument of the variable that is a value, such as
-`t` in `motive t`, is left out. Compiled code uses a motive that does not depend on its value. -/
+`t` in `motive t`, is left out. Compiled code uses a motive that does not depend on its value.
+`fuel` limits how many type definitions, such as `StateT`, `ofExpr` unfolds. -/
 partial def ofExpr (mode : AnyMode) (bound : Nat → MTy) (e : Expr)
-    (masks : Nat → Array Bool := fun _ => #[]) : UnifyM MTy := do
-  let ofExpr mode bound e := ofExpr mode bound e masks
+    (masks : Nat → Array Bool := fun _ => #[]) (fuel : Nat := 64) (inLam : Bool := false) :
+    UnifyM MTy := do
+  let ofExpr mode bound e := ofExpr mode bound e masks fuel inLam
   let e := e.headBeta
   match e with
   | .const .. | .app .. => e.withApp visitApp
@@ -286,10 +383,23 @@ partial def ofExpr (mode : AnyMode) (bound : Nat → MTy) (e : Expr)
     return .arrow (← ofExpr mode bound d) cod
   | .sort _ => return .erased
   | .mdata _ b => ofExpr mode bound b
-  | .lam .. => return .dyn .typeFunction
+  | .lam .. =>
+    -- A function on types. vxlc keeps only one level of them.
+    if inLam then return .dyn .typeFunction
+    let mut body := e
+    let mut n := 0
+    while body matches .lam .. do
+      let .lam _ _ b _ := body | unreachable!
+      body := b.instantiate1 (tyParamFVar n)
+      n := n + 1
+    return .tlam n (← Vxlc.Specialize.ofExpr mode bound body masks fuel true)
   | _ => return .dyn .other
 where
   visitApp (f : Expr) (args : Array Expr) : UnifyM MTy := do
+    let ofExpr mode bound e := ofExpr mode bound e masks fuel inLam
+    let applied (h : MTy) : UnifyM MTy := do
+      if args.isEmpty then return h
+      return .app h (← args.mapM (ofExpr mode bound))
     match f with
     | .const ``lcErased _ | .const ``lcVoid _ => return .erased
     | .const ``lcAny _ =>
@@ -300,12 +410,13 @@ where
         return .bound i
       | .fresh => freshVar
     | .fvar _ =>
+      if let some i := tyParamOf? f then return ← applied (.param i)
       match tyVarOf? f with
       | some i =>
         let mask := masks i
         let mut tys := #[]
         for arg in args, j in [:args.size] do
-          if mask.getD j true then tys := tys.push (← ofExpr mode bound arg)
+          tys := tys.push (← if mask.getD j true then ofExpr mode bound arg else pure .erased)
         if tys.isEmpty then return bound i
         return .app (bound i) tys
       | none => return .dyn (fvarCause f)
@@ -316,7 +427,11 @@ where
         let ctorType ← getOtherDeclBaseType info.ctorName []
         let fieldTy := (getParamTypes (← instantiateForall ctorType args[*...info.numParams]))
         return ← ofExpr mode bound fieldTy[info.fieldIdx]!
-      let some (.inductInfo _) := (← getEnv).find? n | return .dyn .typeFunction
+      let some (.inductInfo _) := (← getEnv).find? n | do
+        if fuel > 0 then
+          if let some value ← typeDefinition? n us then
+            return ← Vxlc.Specialize.ofExpr mode bound (value.beta args) masks (fuel - 1) inLam
+        return .dyn .typeFunction
       let ty ← getOtherDeclBaseType n us
       if ty.isErased then return .erased
       let mask := typeArgMask ty
