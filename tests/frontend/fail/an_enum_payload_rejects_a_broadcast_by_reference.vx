@@ -20,7 +20,7 @@ fn main() -> i32 {
 
   let wide = row.broadcast([3, 4]);
 
-  // A broadcast is being stored in a reference payload.
+  // The payload stores a broadcast by reference.
   let g = Grid::Rows(&wide);
 
   match g {
