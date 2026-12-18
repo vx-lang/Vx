@@ -694,7 +694,8 @@ pub enum DiagnosticCode {
     /// in Rust. A `pkg` function is visible to the files of its package only. So a
     /// library can keep a helper that only its own code may call, such as one that reads
     /// through a raw pointer. A struct, an enum, a trait or a constant has a level too, and a
-    /// file that the level does not reach cannot name it.
+    /// file that the level does not reach cannot name it. A method of a trait impl has the level
+    /// of its trait.
     E5005,
     /// A signature that names a type, a trait or a constant that is less visible than the
     /// signature, such as a `pub fn` that takes a `pkg` struct. A caller could then hold a value

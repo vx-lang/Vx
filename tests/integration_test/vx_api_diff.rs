@@ -443,6 +443,40 @@ fn a_trait_method_with_a_new_return_type_needs_a_major_release() {
 }
 
 #[test]
+fn a_trait_that_loses_pub_needs_a_major_release() {
+    let new = changed("pub trait Measure", "trait Measure");
+    let output = api_diff("trait_loses_pub", LIBRARY, &new);
+    assert_reports(
+        &output,
+        "major",
+        "major  method `Point::size` is no longer `pub`",
+    );
+}
+
+/// A program cannot call a method of a private trait, so its return type is not API.
+#[test]
+fn a_method_of_a_private_trait_with_a_new_return_type_needs_a_patch() {
+    let private = changed("pub trait Measure", "trait Measure");
+    let new = private
+        .replacen(
+            "  fn size(self : &Self) -> i32;",
+            "  fn size(self : &Self) -> i64;",
+            1,
+        )
+        .replacen(
+            "fn size(self : &Point) -> i32 {\n    return self.x;",
+            "fn size(self : &Point) -> i64 {\n    return self.x as i64;",
+            1,
+        );
+    assert!(
+        !new.contains("-> i32 {\n    return self.x;"),
+        "the method did not change"
+    );
+    let output = api_diff("private_trait_method", &private, &new);
+    assert_reports(&output, "patch", "no change to the interface");
+}
+
+#[test]
 fn a_file_that_is_not_an_interface_is_refused() {
     let file = std::env::temp_dir().join(format!("vx_api_diff_bad_{}.vxlib", std::process::id()));
     std::fs::write(&file, "abc").unwrap();

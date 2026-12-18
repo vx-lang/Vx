@@ -10,9 +10,9 @@ lists what to change. Each item shows the Rust form and the Vx form.
 - **`extern fn` exports a symbol.** An `extern fn` is exported from the object file, so C can call
   it. `pub` does not export.
 - **An item without `pub` is private to its file**, as in Rust. Write `pub fn`, `pub struct`,
-  `pub enum`, `pub trait` or `pub const` for an item that another file names. A method of a
-  trait impl is public and takes no `pub`. `pkg` makes an item visible to each file of the same
-  package, such as `std`, as `pub(crate)` is in Rust. Vx has no `pub(..)`. A `pub { }` or
+  `pub enum`, `pub trait` or `pub const` for an item that another file names. A method of a trait
+  impl takes no `pub`: it has the level of its trait. `pkg` makes an item visible to each file of
+  the same package, such as `std`, as `pub(crate)` is in Rust. Vx has no `pub(..)`. A `pub { }` or
   `pkg { }` block gives its level to each item in it, at the top of a file or in an `impl`.
   A field without `pub` is private to its file too. `pub get len : u64` lets each file read
   `len`, and only its own file change it. `pub get pkg set len` lets each file of the package

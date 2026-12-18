@@ -1878,7 +1878,9 @@ impl<'a> Parser<'a> {
                 return Err(self.error("`unsafe fn` on a trait method is not supported yet"));
             }
             if self.check(&TokenType::Pub) {
-                return Err(self.error("a method of a trait needs no `pub`: each one is public"));
+                return Err(
+                    self.error("a method of a trait needs no `pub`: it has the level of the trait")
+                );
             }
             let start = self.pos;
             self.consume(&TokenType::Fn, "Expected 'fn' in trait")?;
