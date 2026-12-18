@@ -3469,13 +3469,7 @@ impl<'a> TypeChecker<'a> {
         assert_eq!(self.consteval.env.len(), self.scopes.len());
         let mut scopes = HashMap::new();
         for (index, (values, names)) in self.consteval.env.iter().zip(&self.scopes).enumerate() {
-            if names.len() <= scopes.len() {
-                for name in names.keys() {
-                    scopes.remove(name);
-                }
-            } else {
-                scopes.retain(|name, _| !names.contains_key(name));
-            }
+            Self::remove_scope_names(&mut scopes, names);
             for name in values.keys() {
                 scopes.insert(name.clone(), index);
             }
@@ -3488,11 +3482,7 @@ impl<'a> TypeChecker<'a> {
     /// variable does not hold the value that it had before the loop.
     fn forget_values_a_loop_writes(&mut self, body: &[Statement]) {
         for name in crate::hir::check::raw::names_a_body_writes(body) {
-            // Every scope: the value of an outer variable of the same name must not show in
-            // place of the dropped one.
-            for scope in 0..self.consteval.env.len() {
-                self.consteval.forget_value(scope, name.as_str());
-            }
+            self.consteval_forget(name.as_str());
         }
     }
 
@@ -3529,8 +3519,8 @@ impl<'a> TypeChecker<'a> {
 
         for name in touched {
             let Some(&scope) = scopes.get(name.as_ref()) else {
-                // Declared inside the body. Its scope is about to be popped, so there is
-                // nothing outside the loop that could read it.
+                // Not known before the loop (for example, declared in the loop body, whose scope
+                // is already closed).
                 continue;
             };
             match after.get(name.as_ref()).filter(|_| ran) {
@@ -6060,6 +6050,21 @@ mod hidden_constant_tests {
         });
     }
 
+    fn check_program(input: &str) -> (crate::syntax::Program, usize) {
+        let tokens = Lexer::new(input).tokenize();
+        let mut program = Parser::new(&tokens, input).parse().unwrap();
+        let programs = [program.clone()];
+        let env = GlobalAstEnv::build(&programs);
+        let mut worker = crate::session::LocalWorkerState::new(std::sync::Arc::new(
+            crate::session::GlobalSession::new(1),
+        ));
+        let mut checker = TypeChecker::new(&env, &mut worker);
+        for f in &mut program.functions {
+            checker.check_function(f);
+        }
+        (program, checker.errors.error_count())
+    }
+
     /// In `for i in 0..i`, the bound `i` is the outer `i`. So the loop has known bounds, and the
     /// compiler can unroll it for an index into a register tensor.
     #[test]
@@ -6077,16 +6082,8 @@ fn fill(acc : &mut Tensor<f32, [32], Memory::REG>) -> void {
   return;
 }
 "#;
-        let tokens = Lexer::new(input).tokenize();
-        let mut program = Parser::new(&tokens, input).parse().unwrap();
-        let programs = [program.clone()];
-        let env = GlobalAstEnv::build(&programs);
-        let mut worker = crate::session::LocalWorkerState::new(std::sync::Arc::new(
-            crate::session::GlobalSession::new(1),
-        ));
-        let mut checker = TypeChecker::new(&env, &mut worker);
-        checker.check_function(&mut program.functions[0]);
-        assert_eq!(checker.errors.error_count(), 0);
+        let (program, errors) = check_program(input);
+        assert_eq!(errors, 0);
         let unroll = program.functions[0].body.iter().find_map(|s| match s {
             Statement::ForLoop(f) => Some(f.unroll),
             _ => None,
@@ -6117,17 +6114,7 @@ fn make() -> Wrap<Boxed<i32>> {
   return Wrap<Boxed<i32>>::Empty;
 }
 "#;
-        let tokens = Lexer::new(input).tokenize();
-        let mut program = Parser::new(&tokens, input).parse().unwrap();
-        let programs = [program.clone()];
-        let env = GlobalAstEnv::build(&programs);
-        let mut worker = crate::session::LocalWorkerState::new(std::sync::Arc::new(
-            crate::session::GlobalSession::new(1),
-        ));
-        let mut checker = TypeChecker::new(&env, &mut worker);
-        for f in &mut program.functions {
-            checker.check_function(f);
-        }
-        assert_eq!(checker.errors.error_count(), 0);
+        let (_, errors) = check_program(input);
+        assert_eq!(errors, 0);
     }
 }

@@ -78,19 +78,27 @@ impl<'a> TypeChecker<'a> {
         Self::consteval_lookup_in(&self.consteval.env, &self.scopes, name)
     }
 
+    /// Remove from `map` every name declared in `names`, walking the smaller map.
+    pub(crate) fn remove_scope_names<V>(
+        map: &mut HashMap<crate::symbol::Symbol, V>,
+        names: &HashMap<crate::symbol::Symbol, (Type, Topology)>,
+    ) {
+        if names.len() <= map.len() {
+            for name in names.keys() {
+                map.remove(name);
+            }
+        } else {
+            map.retain(|name, _| !names.contains_key(name));
+        }
+    }
+
     /// The constant environment as one map. A variable of an inner scope hides the outer
     /// variables with the same name, also when its value is not known.
     pub(crate) fn consteval_snapshot(&self) -> HashMap<crate::symbol::Symbol, Value> {
         assert_eq!(self.consteval.env.len(), self.scopes.len());
         let mut env = HashMap::new();
         for (values, names) in self.consteval.env.iter().zip(&self.scopes) {
-            if names.len() <= env.len() {
-                for name in names.keys() {
-                    env.remove(name);
-                }
-            } else {
-                env.retain(|name, _| !names.contains_key(name));
-            }
+            Self::remove_scope_names(&mut env, names);
             for (k, v) in values.iter() {
                 env.insert(k.clone(), v.clone());
             }
