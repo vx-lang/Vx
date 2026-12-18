@@ -1104,6 +1104,9 @@ pub struct MonoState {
     /// only after its body is checked, so a method that calls itself looks here to avoid
     /// checking its own body again, without end.
     pub being_checked: HashSet<Symbol>,
+    /// The names of the type arguments of each instance whose body is being checked, innermost
+    /// last. The call that chose them checked the levels of their impls for its bounds.
+    pub instance_type_args: Vec<Vec<String>>,
     /// Instances that a `Type::method(..)` call made, such as `f32::from_bits`.
     pub static_method_instances: TrackedSet<Symbol>,
     /// The warnings already given in each generic function's body, keyed by

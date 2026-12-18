@@ -2108,6 +2108,97 @@ impl<'a> TypeChecker<'a> {
         );
     }
 
+    /// Whether some impl of the trait `name` is a `pkg impl`.
+    fn trait_has_a_pkg_impl(&self, name: &str) -> bool {
+        (self.env.impls.get(name))
+            .is_some_and(|all| all.iter().any(|ib| ib.visibility != Visibility::Public))
+    }
+
+    /// E5009 for each bound on the parameters of `ib` that a `pkg impl` meets for the code at
+    /// `at`, which calls `shown`. `impl<T : Clone> Clone for Option<T>` uses the impl of `Clone`
+    /// for the `T` of the call.
+    fn refuse_pkg_impls_for_impl_bounds(
+        &mut self,
+        ib: &decl::ImplBlock,
+        mapping: &HashMap<crate::symbol::Symbol, Type>,
+        shown: &str,
+        at: &crate::syntax::Span,
+    ) {
+        for param in &ib.generics {
+            let decl::GenericParam::Type { bounds, .. } = param else {
+                continue;
+            };
+            let Some(ty) = mapping.get(param.name()) else {
+                continue;
+            };
+            for bound in bounds {
+                if !self.trait_has_a_pkg_impl(&bound.trait_name) {
+                    continue;
+                }
+                let bound = self.substitute_bound(bound, mapping);
+                if let Some(found) = self.impl_for_bound(&bound, ty) {
+                    self.refuse_a_pkg_impl(found, ty, ImplUse::Bound(shown), at);
+                }
+            }
+        }
+    }
+
+    /// E5009 when the current function uses `ib`, a `pkg impl`, for `ty` outside the package of
+    /// the impl. In the body of a generic function, a type argument does not count: the call
+    /// that chose it checked the impls that its bounds need.
+    pub(crate) fn refuse_a_pkg_impl(
+        &mut self,
+        ib: &decl::ImplBlock,
+        ty: &Type,
+        how: ImplUse<'_>,
+        at: &crate::syntax::Span,
+    ) {
+        let ty = without_refs(ty);
+        let name = impl_type_name(ty);
+        let from_a_type_argument =
+            (self.mono.instance_type_args.last()).is_some_and(|args| args.contains(&name));
+        if ib.visibility == Visibility::Public || self.speculating || from_a_type_argument {
+            return;
+        }
+        let (Some(trait_name), Some(theirs)) = (&ib.trait_name, &ib.place.file) else {
+            return;
+        };
+        let package = self.env.file_packages.get(theirs).cloned();
+        let place = FunctionPlace {
+            file: Some(theirs.clone()),
+            package: package.clone(),
+            visibility: ib.visibility,
+        };
+        if self.may_call(&place, at) {
+            return;
+        }
+        let file = std::path::Path::new(theirs.as_ref())
+            .file_name()
+            .map_or_else(|| theirs.to_string(), |n| n.to_string_lossy().to_string());
+        let named = format!("`pkg impl {trait_name} for {}` in `{file}`", ib.target_type);
+        let who = match package.as_ref().map(|p| p.to_string()) {
+            Some(p) if p.is_empty() => "the files of the program".to_string(),
+            Some(p) => format!("the package `{p}`"),
+            None => format!("`{file}`"),
+        };
+        let message = match how {
+            ImplUse::Method(shown) => format!(
+                "`{shown}` is a method of {named}. So only {who} can call it. Remove `pkg` from \
+                 the impl, so that other packages can call its methods"
+            ),
+            ImplUse::Bound(callee) => format!(
+                "`{callee}` needs `{ty} : {trait_name}`, which {named} gives. So only {who} can \
+                 call `{callee}` with `{ty}`. Remove `pkg` from the impl, so that other packages \
+                 can use the impl"
+            ),
+        };
+        self.errors.error_with_code(
+            crate::diagnostic::DiagnosticCode::E5009,
+            message,
+            Some(crate::diagnostic::SourceSpan::from_ast_span(at)),
+        );
+    }
+
     /// E5005 for a call of `name`, a function of a library that this program links through its
     /// `.vxlib` interface. The library is another compile, with its own files and package, so the
     /// program can call only its `pub` functions.
@@ -3033,9 +3124,13 @@ impl<'a> TypeChecker<'a> {
         };
         // `Trait::method(&x)` names the trait, and the name has its own check.
         let from_a_trait = from_traits.first().filter(|_| inherent.is_empty());
+        let shown = format!("{struct_name}::{method_name}");
         if let (Some((t, _)), None) = (from_a_trait, &only_trait) {
-            let shown = format!("{struct_name}::{method_name}");
             self.refuse_a_private_trait_method(&shown, t, span);
+        }
+        if let Some((_, ib)) = from_a_trait {
+            let how = ImplUse::Method(&shown);
+            self.refuse_a_pkg_impl(ib, &ib.target_type, how, span);
         }
         // Computed here, while both lists are still in scope: an inherent impl cannot collide, so
         // it keeps the bare `Type::method` spelling it has always had.
@@ -3134,6 +3229,9 @@ impl<'a> TypeChecker<'a> {
             ) {
                 return Type::Unknown;
             }
+            if let Some(ib) = chosen {
+                self.refuse_pkg_impls_for_impl_bounds(ib, &found_mapping, &shown, span);
+            }
 
             let mut modified_func = generic_func.clone();
             modified_func.name = format!("{}::{}{}", struct_name, chosen_seg, method_name).into();
@@ -3160,7 +3258,7 @@ impl<'a> TypeChecker<'a> {
                 && self.mono.being_checked.insert(inst_name.clone())
             {
                 let saved_edge = self.seam.lowering_edge.take();
-                self.check_instance(&generic_func, &mut inst_func);
+                self.check_instance(&generic_func, &mut inst_func, &found_mapping);
                 self.seam.lowering_edge = saved_edge;
                 self.mono.being_checked.remove(&inst_name);
                 self.mono.static_method_instances.insert(inst_name.clone());
@@ -3422,6 +3520,11 @@ impl<'a> TypeChecker<'a> {
                                 ));
                             }
                             success = false;
+                        } else if self.trait_has_a_pkg_impl(&bound.trait_name) {
+                            if let Some(ib) = self.impl_for_bound(&bound, &concrete_ty) {
+                                let how = ImplUse::Bound(&generic_func.name);
+                                self.refuse_a_pkg_impl(ib, &concrete_ty, how, span);
+                            }
                         }
                     }
                 }
@@ -3513,7 +3616,7 @@ impl<'a> TypeChecker<'a> {
                 // An instantiated generic is ordinary code even when the call site sits in
                 // a transfer lowering; the raw:: primitives must not resolve inside it.
                 let saved_edge = self.seam.lowering_edge.take();
-                self.check_instance(generic_func, &mut inst_func);
+                self.check_instance(generic_func, &mut inst_func, &mapping);
                 self.seam.lowering_edge = saved_edge;
                 self.mono.being_checked.remove(&inst_name);
                 self.summarize_instance(&inst_func, true);
@@ -4382,9 +4485,19 @@ impl<'a> TypeChecker<'a> {
 
     /// Checks one instance of the generic function `template`. Every instance checks the same
     /// body, so a warning an earlier instance already gave is not given again.
-    fn check_instance(&mut self, template: &Function, inst: &mut Function) {
+    fn check_instance(
+        &mut self,
+        template: &Function,
+        inst: &mut Function,
+        type_args: &HashMap<crate::symbol::Symbol, Type>,
+    ) {
         let start = self.errors.len();
+        let type_args = (type_args.values())
+            .map(|t| impl_type_name(without_refs(t)))
+            .collect();
+        self.mono.instance_type_args.push(type_args);
         self.check_function(inst);
+        self.mono.instance_type_args.pop();
         let given = self
             .mono
             .warnings_given
@@ -4453,7 +4566,7 @@ impl<'a> TypeChecker<'a> {
             let saved_edge = self.seam.lowering_edge.take();
             // The body's own `let`s overwrite it, and the caller's `let` still needs it.
             let saved_target = std::mem::take(&mut self.current_assignment_target);
-            self.check_instance(generic_method, &mut func_to_check);
+            self.check_instance(generic_method, &mut func_to_check, mapping);
             self.current_assignment_target = saved_target;
             self.seam.lowering_edge = saved_edge;
             self.mono.being_checked.remove(&mangled_sym);
@@ -4974,8 +5087,13 @@ impl<'a> TypeChecker<'a> {
                             &FunctionPlace::of(&generic_method),
                             &method_span,
                         ),
-                        Some(t) => self.refuse_a_private_trait_method(&shown, t, &method_span),
+                        Some(t) => {
+                            self.refuse_a_private_trait_method(&shown, t, &method_span);
+                            let how = ImplUse::Method(&shown);
+                            self.refuse_a_pkg_impl(&ib, &base_ty, how, &method_span);
+                        }
                     }
+                    self.refuse_pkg_impls_for_impl_bounds(&ib, &mapping, &shown, &method_span);
                     let after_self: Vec<Type> = generic_method
                         .params
                         .iter()
@@ -6056,6 +6174,22 @@ impl FunctionPlace {
             visibility: f.visibility,
         }
     }
+}
+
+/// How code uses an impl, for the error E5009.
+pub(crate) enum ImplUse<'s> {
+    /// A call of the method `Type::method`.
+    Method(&'s str),
+    /// A call of the generic function `name`, with a bound that the impl satisfies.
+    Bound(&'s str),
+}
+
+/// `ty` without its `&` and `&mut`.
+pub(crate) fn without_refs(mut ty: &Type) -> &Type {
+    while let Type::Borrow { inner, .. } | Type::Ref(inner, _) = ty {
+        ty = inner;
+    }
+    ty
 }
 
 /// The name of the type of an impl block, with no type arguments: `Vec` for `impl<T> Vec<T>`.

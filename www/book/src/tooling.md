@@ -131,7 +131,7 @@ vx-api diff old/lib.vxlib new/lib.vxlib
 ```
 
 Only the `pub` functions, methods, structs and enums count, because a program cannot call or name
-the others. A method of a trait impl counts only when its trait is `pub`. So a change to a private
+the others. A method of a trait impl counts only when its trait is `pub` and its impl is not `pkg`. So a change to a private
 function or struct is a patch, and an item that loses `pub` needs a major release. A field of a
 `pub` struct counts for each thing that its level lets other packages do: read it and change it. A
 field that other packages can no longer read or change needs a major release. Any other change to a
