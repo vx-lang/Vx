@@ -12,10 +12,18 @@ Translates the body of one Lean function, in Lean's compiled form, into Vx state
 - `cases` on a `Bool` becomes `if`. On an enum it becomes `match`. On a struct it reads the
   fields.
 - A join point is the code after an `if` or a `match` that several branches continue with. Lean
-  writes `jp j (q) := J; K`, and each branch of `K` that continues ends with `jmp j (a)`. vxlc
-  makes `J` a helper function that takes the variables `J` uses and `q`. Each `jmp j (a)`
-  becomes `return helper(..., a);`. A join point that jumps to itself is a loop, and loops come
-  later.
+  writes `jp j (q) := J; K`, and each branch of `K` that continues ends with `jmp j (a)`.
+  - vxlc makes `J` a helper function that takes the variables `J` uses and `q`. Each
+    `jmp j (a)` becomes `return helper(..., a);`.
+  - When `J` leads to a tail call of the loop, `J` becomes a state of the loop instead (below).
+- A tail call (`Loops.lean`) becomes a jump back to the start of a `loop`:
+  - When the function calls only itself, its parameters become `let mut` variables. The tail
+    call computes all the new values first, then assigns them, then continues the loop. So
+    `f b a` swaps the two values.
+  - Otherwise the loop holds a `match` on a state enum. Each function of the tail-call group and
+    each join point that is a state has a variant, which holds its arguments. A tail call or a
+    jump sets the state and continues the loop. A group of two or more functions becomes one
+    function `loop_<f>`, and each function of the group calls it.
 - A `Nat` or an `Int` that the code uses as a value is cloned, because the code may use the
   variable again. A function of `lean_core` takes it by reference instead.
 - A function that Lean writes in C becomes a call of its `lean_core` function, from
@@ -26,15 +34,19 @@ Translates the body of one Lean function, in Lean's compiled form, into Vx state
 -/
 import Vxlc.Translate.Types
 import Vxlc.Translate.Ops
+import Vxlc.Translate.Loops
 import Vxlc.Extern.InitTable
 
 namespace Vxlc.Translate
 open Lean Lean.Compiler.LCNF
 open Vxlc.IR hiding Expr Ident Param
 
-/-- A join point that became a helper function. -/
+/-- A join point that became a helper function, or a state of the loop. -/
 structure JoinPoint where
+  /-- The name of the helper function, or of the variant of the state enum. -/
   helper : VxIdent
+  /-- True when the join point is a state of the loop. -/
+  isState : Bool
   /-- The variables of the enclosing code that the helper takes, before the join point's own
   parameters. -/
   captured : Array FVarId
@@ -47,6 +59,17 @@ inductive Var where
   | val (v : Val)
   /-- In `main`: the result of an IO action that cannot fail, such as `IO.println`. -/
   | ioResult
+
+/-- How the function runs its tail calls. -/
+inductive LoopForm where
+  /-- The function has no tail call of its group. -/
+  | none
+  /-- The function calls only itself in tail position. `vars` are the `let mut` variables that
+  hold the parameters with data at run time, in order. -/
+  | selfLoop (vars : Array (VxIdent × Ty))
+  /-- A `loop` over a `match` on the variable `state`, of the enum `enumName`. `entries` holds
+  the variant of each function of the group. -/
+  | states (enumName : VxIdent) (entries : Array (Name × VxIdent))
 
 structure FnState where
   /-- The Lean function, for error messages. -/
@@ -61,6 +84,16 @@ structure FnState where
   locals : Std.HashMap FVarId (VxIdent × Ty) := {}
   nextLocal : Nat := 0
   nextJoinPoint : Nat := 0
+  /-- The tail-call group of the function. Empty for `main`. -/
+  group : Array Name := #[]
+  loop : LoopForm := .none
+  info : LoopInfo := {}
+  /-- True while vxlc translates the body of a helper function, which cannot continue the loop. -/
+  inHelper : Bool := false
+  /-- The join points that are states of the loop: the variant of each one with the types it
+  holds, and its arm of the `match`. -/
+  stateVariants : Array (VxIdent × List Ty) := #[]
+  stateArms : Array (Pattern × List Stmt) := #[]
 
 abbrev FnM := StateRefT FnState TransM
 
@@ -273,16 +306,7 @@ private def printStmt (t : Name) (v : Val) : FnM Stmt := do
           copy yet. Print a number, a Bool, a Nat or an Int, such as Float.toBits of a Float."
   return .print .stdout true [.value shown]
 
-/-- True when the code `c` jumps to the join point `j`. -/
-private partial def jumpsTo (j : FVarId) : Code .pure → Bool
-  | .let _ k => jumpsTo j k
-  | .fun d k _ => jumpsTo j d.value || jumpsTo j k
-  | .jp d k => jumpsTo j d.value || jumpsTo j k
-  | .jmp x _ => x == j
-  | .cases c => c.alts.any (jumpsTo j ·.getCode)
-  | .return _ | .unreach _ => false
-
-/-- The variables that the code `c` uses, with those that the join points it jumps to take. -/
+/-- The variables that the code `c` uses, with those that the join points it jumps to use. -/
 private partial def usedVars (c : Code .pure) : FnM (Std.HashSet FVarId) := do
   let mut used : Std.HashSet FVarId := {}
   let argVars (args : Array (Arg .pure)) : List FVarId :=
@@ -309,6 +333,82 @@ private partial def usedVars (c : Code .pure) : FnM (Std.HashSet FVarId) := do
   | .unreach _ => pure ()
   return used
 
+/-- True when `e` reads no variable, such as a `Nat` literal made of calls. -/
+private partial def readsNoVariable : VxExpr → Bool
+  | .lit _ => true
+  | .call _ args => args.all readsNoVariable
+  | .ref _ e => readsNoVariable e
+  | _ => false
+
+/-- The variable that the value `e` of a tail call reads: `x` for `x` or `x.clone()`. Returns
+`none` when `e` reads no variable. -/
+private def tailCallRead (e : VxExpr) : FnM (Option VxIdent) := do
+  match e with
+  | .var v => return some v
+  | .methodCall (.var v) m [] => if m == (← ident "clone") then return some v
+  | _ => if readsNoVariable e then return none
+  throwError s!"vxlc: a tail call of {(← get).fn} has a value that is not a variable, a clone of \
+    a variable or a literal. This is a bug in vxlc."
+
+/-- Assign `values` to `vars` as if all at once: vxlc computes every value before any variable
+changes. A value that reads a variable that an earlier assignment changes first goes to a new
+variable. A value that is its own variable, or a clone of it, changes nothing. -/
+private def parallelAssign (vars : Array (VxIdent × Ty)) (values : Array VxExpr) :
+    FnM (List Stmt) := do
+  if vars.size != values.size then
+    throwError s!"vxlc: a tail call of {(← get).fn} has {values.size} values for {vars.size} \
+      parameters. This is a bug in vxlc."
+  let reads ← values.mapM tailCallRead
+  let mut copies := #[]
+  let mut assigns := #[]
+  let mut assigned : Array VxIdent := #[]
+  for ((v, ty), e, read) in vars.zip (values.zip reads) do
+    if read == some v then continue
+    if read.any assigned.contains then
+      let t ← freshLocal
+      copies := copies.push (.letDecl false t ty e)
+      assigns := assigns.push (.assign (.var v) (.var t))
+    else
+      assigns := assigns.push (.assign (.var v) e)
+    assigned := assigned.push v
+  return (copies ++ assigns).toList
+
+/-- Set the variable `state` to the variant `variant` with `values`, and continue the loop. -/
+private def setState (variant : VxIdent) (values : List VxExpr) : FnM (List Stmt) := do
+  let st ← get
+  let .states enumName _ := st.loop
+    | throwError s!"vxlc: {st.fn} sets the state of a loop that has none. This is a bug in vxlc."
+  if st.inHelper then
+    throwError s!"vxlc: a helper function of {st.fn} sets the state of the loop. This is a bug \
+      in vxlc."
+  return [.assign (.var (← ident "state")) (.variant enumName [] variant values), .cont]
+
+/-- The statements of a tail call of `n`, a function of the tail-call group: give the parameters
+their new values, and continue the loop. -/
+private def lowerTailCall (n : Name) (args : Array (Arg .pure)) : FnM (List Stmt) := do
+  let st ← get
+  if st.inHelper then
+    throwError s!"vxlc: a helper function of {st.fn} has a tail call of {n}. This is a bug in \
+      vxlc."
+  let some callee ← getMonoDecl? n
+    | throwError s!"vxlc: {n} has no compiled form. This is a bug in vxlc."
+  let values ← callArgs n callee.params args
+  match st.loop with
+  | .none =>
+    throwError s!"vxlc: {st.fn} has a tail call of {n}, but no loop. This is a bug in vxlc."
+  | .selfLoop vars => return (← parallelAssign vars values.toArray) ++ [.cont]
+  | .states _ entries =>
+    let some (_, variant) := entries.find? (·.1 == n)
+      | throwError s!"vxlc: {n} has no state in the loop of {st.fn}. This is a bug in vxlc."
+    setState variant values
+
+/-- What a function returns in Vx. `main` returns an exit code. -/
+private def retTyOf (isMain : Bool) (ret : Option Ty) : RetTy :=
+  if isMain then .value (.int .i32) else
+    match ret with
+    | some ty => .value ty
+    | none => .void
+
 mutual
 
 /-- The statements of `c`. `scope` holds the variables with a Vx value that `c` can use, in the
@@ -323,6 +423,8 @@ partial def lowerCode (scope : Array FVarId) (c : Code .pure) : FnM (List Stmt) 
           let stmt ← printStmt (← printedType n) (← argVal (.fvar x))
           setVar d.fvarId .ioResult
           return stmt :: (← lowerCode scope k)
+    if let some (n, args) := tailCall? d k then
+      if (← get).group.contains n then return ← lowerTailCall n args
     match ← letValue d.value with
     | .rt e ty known =>
       let name ← freshLocal
@@ -353,6 +455,7 @@ partial def lowerCode (scope : Array FVarId) (c : Code .pure) : FnM (List Stmt) 
     for x in jp.captured do values := values.push (← ownedExpr (← argVal (.fvar x)))
     for (keep, a) in jp.passed.zip args do
       if keep then values := values.push (← ownedExpr (← argVal a))
+    if jp.isState then return ← setState jp.helper values.toList
     let call := Vxlc.IR.Expr.call jp.helper values.toList
     return [← returnStmt call]
   | .cases cs => lowerCases scope cs
@@ -380,13 +483,16 @@ where
     if (← get).ret.isSome || (← get).isMain then return .ret (some call)
     return .expr call
 
-/-- Make the join point `d` a helper function, and remember it for the jumps to it. -/
+/-- Make the join point `d` a state of the loop or a helper function, and remember it for the
+jumps to it. -/
 partial def lowerJoinPoint (scope : Array FVarId) (d : FunDecl .pure) : FnM Unit := do
-  if jumpsTo d.fvarId d.value then
-    fnFail "it has a loop (a join point that jumps to itself). Loops come later."
+  let st ← get
+  let isState := st.info.states.contains d.fvarId
+  if isState && st.inHelper then
+    throwError s!"vxlc: a helper function of {st.fn} holds a state of the loop. This is a bug in \
+      vxlc."
   let used ← usedVars d.value
   let captured := scope.filter used.contains
-  let st ← get
   let fnName ← globalName st.fn
   let helper ← ident s!"jp_{(fnName.name.drop 2).toString}_{st.nextJoinPoint}"
   modify fun s => { s with nextJoinPoint := s.nextJoinPoint + 1 }
@@ -404,13 +510,22 @@ partial def lowerJoinPoint (scope : Array FVarId) (d : FunDecl .pure) : FnM Unit
       passed := passed.push true
       inner := inner.push p.fvarId
     | none => passed := passed.push false
-  let body ← lowerCode inner d.value
-  let ret : RetTy := if st.isMain then .value (.int .i32) else
-    match st.ret with
-    | some ty => .value ty
-    | none => .void
-  addItem (1, helper.name) (.fn { name := helper, params := params.toList, ret, body })
-  modify fun s => { s with joinPoints := s.joinPoints.insert d.fvarId { helper, captured, passed } }
+  if isState then
+    let body ← lowerCode inner d.value
+    let .states enumName _ := (← get).loop
+      | throwError s!"vxlc: {st.fn} has a state of a loop, but no loop. This is a bug in vxlc."
+    let binds := params.toList.map (Pattern.bind ·.name)
+    modify fun s => { s with
+      stateVariants := s.stateVariants.push (helper, params.toList.map (·.ty))
+      stateArms := s.stateArms.push (.variant enumName [] helper binds, body) }
+  else
+    modify fun s => { s with inHelper := true }
+    let body ← lowerCode inner d.value
+    modify fun s => { s with inHelper := st.inHelper }
+    addItem (1, helper.name)
+      (.fn { name := helper, params := params.toList, ret := retTyOf st.isMain st.ret, body })
+  modify fun s => { s with
+    joinPoints := s.joinPoints.insert d.fvarId { helper, isState, captured, passed } }
 
 /-- The statements of a `cases`. -/
 partial def lowerCases (scope : Array FVarId) (cs : Cases .pure) : FnM (List Stmt) := do
@@ -487,8 +602,112 @@ partial def lowerCases (scope : Array FVarId) (cs : Cases .pure) : FnM (List Stm
 
 end
 
-/-- Translate the Lean function `decl`. -/
+/-- Get ready to translate the body `body` of `decl`, in the tail-call group `group`. The
+variables of an earlier function of the group are forgotten, but the numbers of the Vx names go
+on, so that each name stays unique in the merged function. -/
+private def startBody (decl : Decl .pure) (group : Array Name) (body : Code .pure) : FnM Unit :=
+  modify fun s => { s with fn := decl.name, vars := {}, joinPoints := {}, locals := {},
+                           nextJoinPoint := 0, group, info := loopInfo group body }
+
+/-- New Vx parameters for the parameters of `decl` that have data at run time. -/
+private def freshParams (decl : Decl .pure) : FnM (Array VxParam) := do
+  let mut params := #[]
+  for p in decl.params do
+    if let some ty ← lowerType decl.name p.type then
+      params := params.push { name := ← freshLocal, ty }
+  return params
+
+/-- The statements of a `loop` over a `match` on the state, which starts as `init`.
+`members` holds each function of the group with its body and its variant. Also declares the
+state enum. -/
+private def lowerStates (enumName : VxIdent) (members : Array (Decl .pure × Code .pure × VxIdent))
+    (init : VxExpr) : FnM (List Stmt) := do
+  let group := members.map (·.1.name)
+  let mut variants := #[]
+  let mut arms := #[]
+  for (decl, body, variant) in members do
+    startBody decl group body
+    let mut binds := #[]
+    let mut types := #[]
+    let mut scope := #[]
+    for p in decl.params do
+      if let some (name, ty) ← bindParam p.fvarId p.type then
+        binds := binds.push (Pattern.bind name)
+        types := types.push ty
+        scope := scope.push p.fvarId
+    let stmts ← lowerCode scope body
+    variants := variants.push (variant, types.toList)
+    arms := arms.push (.variant enumName [] variant binds.toList, stmts)
+  let st ← get
+  let allVariants := (variants ++ st.stateVariants).toList
+  let state ← ident "state"
+  let stateTy := Ty.named enumName []
+  let allArms := (arms ++ st.stateArms).toList
+  unless allVariants.any (·.2.any isShared) do
+    addItem (0, enumName.name) (.enum { name := enumName, variants := allVariants })
+    addItem (0, enumName.name ++ " copy") (.implCopy enumName)
+    return [.letDecl true state stateTy init, .loop [.matchOn (.var state) allArms]]
+  -- A variant holds a `Nat` or an `Int`, so the enum is not `Copy`, and the `match` moves the
+  -- state. Each pass takes the state into `current` and leaves `taken` in `state`. Without that,
+  -- the move check of vxc sees `state` moved after an `if` whose branches end in `return` or
+  -- `continue`. The `taken` arm never runs. An enum with no `Nat` and no `Int` keeps the shape
+  -- above, because the extra copy makes the loop slower at -O0.
+  let taken ← ident "taken"
+  addItem (0, enumName.name) (.enum { name := enumName, variants := allVariants ++ [(taken, [])] })
+  let current ← ident "current"
+  useRuntime "prim"
+  let takenArm := (.variant enumName [] taken [],
+    [.expr (.call (← ident "lean_internal_panic_unreachable") [])])
+  return [.letDecl true state stateTy init,
+          .loop [.letDecl false current stateTy (.var state),
+                 .assign (.var state) (.variant enumName [] taken []),
+                 .matchOn (.var current) (allArms ++ [takenArm])]]
+
+/-- Translate a tail-call group of two or more functions. One function `loop_<f>` holds the
+loop, and each function of the group calls it with its own state. -/
+private def lowerGroup (group : Array Name) : TransM Unit := do
+  modify fun s => { s with lowered := group.foldl (·.insert ·) s.lowered,
+                           seen := group.foldl (·.insert ·) s.seen }
+  let mut members := #[]
+  let mut ret := none
+  for n in group do
+    let some decl ← getMonoDecl? n
+      | throwError s!"vxlc: {n} has no compiled form. This is a bug in vxlc."
+    let .code body := decl.value
+      | throwError s!"vxlc: {n} has no Lean code. This is a bug in vxlc."
+    -- Each function returns what the others return, so all have the same type.
+    let r ← lowerType n (resultTypeOf decl.type decl.params.size)
+    if r.isNone then
+      fail n "it calls other functions in tail position, and returns no value. vxlc cannot \
+        translate that yet."
+    if members.isEmpty then ret := r
+    else if r != ret then
+      throwError s!"vxlc: {n} and {group[0]!} call each other in tail position, but they \
+        return different types. This is a bug in vxlc."
+    members := members.push (decl, body, ← globalName n)
+  let first ← globalName group[0]!
+  let enumName ← ident s!"state_{first.name}"
+  let loopName ← ident s!"loop_{first.name}"
+  let retTy := retTyOf false ret
+  let act : FnM Unit := do
+    let start ← freshLocal
+    modify fun s => { s with loop := .states enumName (members.map fun (d, _, v) => (d.name, v)) }
+    let stmts ← lowerStates enumName members (.var start)
+    let startParam : VxParam := { name := start, ty := .named enumName [] }
+    addItem (1, loopName.name)
+      (.fn { name := loopName, params := [startParam], ret := retTy, body := stmts })
+    for (decl, _, variant) in members do
+      let params ← freshParams decl
+      let call := Vxlc.IR.Expr.call loopName
+        [.variant enumName [] variant (params.toList.map (.var ·.name))]
+      let body := [Stmt.ret (some call)]
+      addItem (1, variant.name)
+        (.fn { name := variant, params := params.toList, ret := retTy, body })
+  discard <| act.run { fn := group[0]!, isMain := false, ret }
+
+/-- Translate the Lean function `decl`, or its whole tail-call group. -/
 def lowerFn (decl : Decl .pure) : TransM Unit := do
+  if (← get).lowered.contains decl.name then return
   let isMain := decl.name == `main
   let .code body := decl.value
     | fail decl.name "Lean implements it in C. vxlc cannot translate it yet."
@@ -497,24 +716,49 @@ def lowerFn (decl : Decl .pure) : TransM Unit := do
     let ty := (← getConstInfo decl.name).type
     unless ty.isAppOfArity ``IO 1 && (ty.appArg!.isConstOf ``Unit || ty.appArg!.isConstOf ``PUnit) do
       fail decl.name s!"main has the type {ty}. Only `main : IO Unit` works yet."
+  let group ← if isMain then pure #[] else tailCallGroup decl.name
+  if group.size > 1 then return ← lowerGroup group
+  modify fun s => { s with lowered := s.lowered.insert decl.name }
   let ret ← if isMain then pure none
     else lowerType decl.name (resultTypeOf decl.type decl.params.size)
+  let name ← if isMain then ident "main" else globalName decl.name
   let act : FnM FnDecl := do
+    startBody decl group body
+    let info := (← get).info
+    let retTy := retTyOf isMain ret
+    if !info.states.isEmpty then
+      -- A join point leads to a tail call, so the loop needs a state for it.
+      let params ← freshParams decl
+      let enumName ← ident s!"state_{name.name}"
+      modify fun s => { s with loop := .states enumName #[(decl.name, name)] }
+      let init := Vxlc.IR.Expr.variant enumName [] name (params.toList.map (.var ·.name))
+      let stmts ← lowerStates enumName #[(decl, body, name)] init
+      return { name, params := params.toList, ret := retTy, body := stmts }
+    let changed := changedParams decl.name decl.params body
     let mut params := #[]
     let mut scope := #[]
-    for p in decl.params do
+    let mut vars := #[]
+    let mut start := #[]
+    for (p, isChanged) in decl.params.zip changed do
       if isMain then
         setVar p.fvarId (.val .erased)
-      else if let some (name, ty) ← bindParam p.fvarId p.type then
-        params := params.push { name, ty : VxParam }
+      else if let some (v, ty) ← bindParam p.fvarId p.type then
         scope := scope.push p.fvarId
+        -- A parameter that keeps its value still goes to `parallelAssign`, which skips it.
+        if info.loops then vars := vars.push (v, ty)
+        if info.loops && isChanged then
+          -- The loop changes the parameter, so it lives in a `let mut` variable.
+          let param ← freshLocal
+          params := params.push { name := param, ty : VxParam }
+          start := start.push (Stmt.letDecl true v ty (.var param))
+        else
+          params := params.push { name := v, ty : VxParam }
+    if info.loops then
+      modify fun s => { s with loop := .selfLoop vars }
+      let stmts ← lowerCode scope body
+      return { name, params := params.toList, ret := retTy, body := start.toList ++ [.loop stmts] }
     let stmts ← lowerCode scope body
-    let retTy : RetTy := if isMain then .value (.int .i32) else
-      match ret with
-      | some ty => .value ty
-      | none => .void
-    return { name := ← (if isMain then ident "main" else globalName decl.name),
-             params := params.toList, ret := retTy, body := stmts }
+    return { name, params := params.toList, ret := retTy, body := stmts }
   let (fnDecl, _) ← act.run { fn := decl.name, isMain, ret }
   addItem (1, fnDecl.name.name) (.fn fnDecl)
 
