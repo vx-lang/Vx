@@ -703,7 +703,9 @@ pub enum DiagnosticCode {
     /// A read or a change of a field from code that the level of the field does not reach. A
     /// field with no level is private to its file. `pub len` lets each file read and change
     /// it. `pub get len` lets each file read it, and only its own file change it. An assignment,
-    /// a `&mut`, a method that takes `&mut self` and a struct literal each change a field.
+    /// a `&mut`, a method that takes `&mut self` and a struct literal each change a field. A
+    /// program that links a library through its `.vxlib` is another package, so it can use a
+    /// field of the library only where the level is `pub`.
     E5007,
 
     // --- Topology/Hardware Errors (E6xxx) ---
@@ -951,7 +953,8 @@ pub enum DiagnosticCode {
     E7004,
 
     // --- Contract/Verification Errors (E8xxx) ---
-    /// Cannot prove postcondition
+    /// Cannot prove postcondition. When the solver found values for which it is false, a note
+    /// gives them.
     E8001,
     /// Comptime assert failed
     E8002,

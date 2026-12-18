@@ -279,6 +279,32 @@ fn compare_structs(
                 Some(_) => {}
             }
         }
+        // Other packages can read or change a field only when its level to do so is `pub`. A
+        // field that no other package can use still sets the layout, so the checks above count
+        // every field.
+        for (field, _) in old_struct.fields.iter() {
+            let (Some(was), Some(is)) =
+                (old_struct.field_level(field), new_struct.field_level(field))
+            else {
+                continue;
+            };
+            let public = |v| v == Visibility::Public;
+            for (what, before, after) in
+                [("read", was.read, is.read), ("change", was.write, is.write)]
+            {
+                match (public(before), public(after)) {
+                    (true, false) => diff.push(
+                        Bump::Major,
+                        format!("other packages can no longer {what} field `{field}` of struct `{name}`"),
+                    ),
+                    (false, true) => diff.push(
+                        Bump::Minor,
+                        format!("other packages can now {what} field `{field}` of struct `{name}`"),
+                    ),
+                    _ => {}
+                }
+            }
+        }
         // A struct literal must give every field, so a new field breaks the code that builds one.
         for field in new_fields.keys().filter(|f| !old_fields.contains_key(*f)) {
             diff.push(

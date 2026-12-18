@@ -11,7 +11,7 @@
 // `pub` types runs: `Open` and `Color` give 3 + 4.
 //
 // RUN: mkdir -p %t.d/src
-// RUN: printf 'struct Hidden {\n  a : i32,\n}\n\npkg struct Inside {\n  b : i32,\n}\n\npub struct Open {\n  c : i32,\n}\n\nenum Mood {\n  Calm,\n}\n\npub enum Color {\n  Red,\n  Green,\n}\n\npub fn make_open() -> Open {\n  return Open { c : 3 };\n}\n\npub fn green() -> Color {\n  return Color::Green;\n}\n' > %t.d/src/lib.vx
+// RUN: printf 'struct Hidden {\n  pub a : i32,\n}\n\npkg struct Inside {\n  pub b : i32,\n}\n\npub struct Open {\n  pub c : i32,\n}\n\nenum Mood {\n  Calm,\n}\n\npub enum Color {\n  Red,\n  Green,\n}\n\npub fn make_open() -> Open {\n  return Open { c : 3 };\n}\n\npub fn green() -> Color {\n  return Color::Green;\n}\n' > %t.d/src/lib.vx
 // RUN: vxc %t.d/src/lib.vx --action emit-interface -o %t.d/lib.vxlib
 // RUN: not vxc --link-interface %t.d/lib.vxlib %s 2>&1 | FileCheck %s --implicit-check-not=Error
 // RUN: printf 'import lib;\n\nfn main() -> i32 {\n  let h = Hidden { a : 1 };\n  return h.a;\n}\n' > %t.d/app_import.vx

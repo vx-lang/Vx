@@ -292,6 +292,47 @@ fn a_new_field_type_needs_a_major_release() {
 }
 
 #[test]
+fn a_field_that_other_packages_can_no_longer_read_needs_a_major_release() {
+    let old = changed("  x : i32,\n", "  pub x : i32,\n");
+    let output = api_diff("field_read_lost", &old, LIBRARY);
+    assert_reports(
+        &output,
+        "major",
+        "major  other packages can no longer read field `x` of struct `Point`",
+    );
+}
+
+#[test]
+fn a_field_that_other_packages_can_no_longer_change_needs_a_major_release() {
+    let old = changed("  x : i32,\n", "  pub x : i32,\n");
+    let new = changed("  x : i32,\n", "  pub get x : i32,\n");
+    let output = api_diff("field_write_lost", &old, &new);
+    assert_reports(
+        &output,
+        "major",
+        "major  other packages can no longer change field `x` of struct `Point`",
+    );
+}
+
+#[test]
+fn a_field_that_other_packages_can_now_read_needs_a_minor_release() {
+    let new = changed("  x : i32,\n", "  pub get x : i32,\n");
+    let output = api_diff("field_read_added", LIBRARY, &new);
+    assert_reports(
+        &output,
+        "minor",
+        "minor  other packages can now read field `x` of struct `Point`",
+    );
+}
+
+#[test]
+fn a_field_that_becomes_pkg_needs_a_patch() {
+    let new = changed("  x : i32,\n", "  pkg x : i32,\n");
+    let output = api_diff("field_pkg", LIBRARY, &new);
+    assert!(output.lines().any(|l| l == "bump: patch"), "{output}");
+}
+
+#[test]
 fn a_new_enum_variant_needs_a_major_release() {
     let new = changed("  Green,\n", "  Green,\n  Blue,\n");
     let output = api_diff("variant_added", LIBRARY, &new);

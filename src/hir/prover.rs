@@ -20,6 +20,9 @@ use std::process::{Command, Stdio};
 /// The integer type of an expression, and whether its range is a fact.
 pub type IntTypeOf<'a> = &'a dyn Fn(&Expr) -> Option<(ElementType, bool)>;
 
+/// The value of each name of the program that a solver found, such as `("p", "-3")`.
+pub type Values = Vec<(String, String)>;
+
 #[derive(Clone)]
 pub struct SmtProver {
     assertions: Vec<String>,
@@ -51,6 +54,9 @@ pub struct SmtProver {
     /// The name of each element that a fact reads, by its base and the SMT term of its index:
     /// `|a[i]|` is the element `i` of `|a|`. Two indexes with one value read one element.
     elements: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+    /// The names that the program wrote, such as `|p|`, `|s.len|` or `|a[i]|`. The names that vxc
+    /// made, such as `|$call_0|` or `|remainder.undefined.0|`, are not in it.
+    program_names: std::collections::BTreeSet<String>,
 }
 
 /// Why `SmtProver::prove` gave no answer.
@@ -109,6 +115,7 @@ impl SmtProver {
             bit_facts: false,
             goal_has_bits: false,
             elements: std::collections::BTreeMap::new(),
+            program_names: std::collections::BTreeSet::new(),
         }
     }
 
@@ -157,20 +164,59 @@ impl SmtProver {
         }
     }
 
+    /// Whether the facts and the negation of the goal have a solution (`sat`). Then the goal of the
+    /// proof does not hold.
     pub fn prove(&self) -> Result<bool, ProveError> {
+        Ok(self.solve(false)?.is_some())
+    }
+
+    /// `prove`, for a goal that the program needs: `None` when the goal holds. For `sat`, the
+    /// values that the solver found for the names of the program. vxc checked that they make each
+    /// fact true and the goal false.
+    pub fn counterexample(&self) -> Result<Option<Values>, ProveError> {
+        self.solve(true)
+    }
+
+    /// `None` for `unsat`. For `sat`, with `values`, the values of the names of the program.
+    fn solve(&self, values: bool) -> Result<Option<Values>, ProveError> {
         let folder = std::env::var_os(QUERIES_FOLDER);
         let folder = folder.as_deref().map(std::path::Path::new);
+        // The values of a bit-vector query are bits, which do not tell their sign.
         if self.bit_goal {
-            return self.prove_and_save(folder, true);
+            return self.prove_and_save(folder, true, false);
         }
-        let answer = self.prove_and_save(folder, false);
-        // The integer query left out each fact that has only a bit-vector form.
-        if self.bit_facts && self.goal_has_bits && answer != Ok(false) {
-            if let Ok(false) = self.prove_and_save(folder, true) {
-                return Ok(false);
+        // The integer query left out each fact that has only a bit-vector form, so its values can
+        // make such a fact false.
+        let answer = self.prove_and_save(folder, false, values && !self.bit_facts);
+        if self.bit_facts && self.goal_has_bits && answer != Ok(None) {
+            if let Ok(None) = self.prove_and_save(folder, true, false) {
+                return Ok(None);
             }
         }
         answer
+    }
+
+    /// The names of the program in `get_value`, the reply to `get-value`, with their values, in
+    /// the order in which the facts first use them.
+    fn program_values(&self, get_value: &str) -> Values {
+        use crate::hir::smt_check::{parse_values, Value};
+        let model = parse_values(get_value)
+            .unwrap_or_else(|e| panic!("vxc checked these values, and cannot read them: {e}"));
+        let mut seen = std::collections::BTreeSet::new();
+        let mut values = Values::new();
+        for symbol in self.assertions.iter().flat_map(|a| quoted_symbols(a)) {
+            if !self.program_names.contains(symbol) || !seen.insert(symbol) {
+                continue;
+            }
+            let name = &symbol[1..symbol.len() - 1];
+            let value = match model.get(name) {
+                Some(Value::Int(v)) => v.to_string(),
+                Some(Value::Bits(b)) if b.len() == 1 => b[0].to_string(),
+                _ => continue,
+            };
+            values.push((name.to_string(), value));
+        }
+        values
     }
 
     /// The declarations and the assertions of the query. Each numbered name gets the number of
@@ -204,12 +250,14 @@ impl SmtProver {
         Ok(body)
     }
 
-    /// `prove`, which also writes the query to `folder` when there is one.
+    /// `solve`, which also writes the query to `folder` when there is one. For `sat` with
+    /// `values`, the values of the names of the program, and an empty list without `values`.
     fn prove_and_save(
         &self,
         folder: Option<&std::path::Path>,
         bits: bool,
-    ) -> Result<bool, ProveError> {
+        values: bool,
+    ) -> Result<Option<Values>, ProveError> {
         let body = if bits {
             self.bits.body()
         } else {
@@ -225,9 +273,9 @@ impl SmtProver {
         let z3_script = format!(
             "(set-option :rlimit {Z3_STEP_LIMIT})\n(set-logic {logic})\n{body}(check-sat)\n"
         );
-        let status = |answer: &Result<bool, String>| match answer {
-            Ok(true) => "sat",
-            Ok(false) => "unsat",
+        let status = |answer: &Result<Option<String>, String>| match answer {
+            Ok(Some(_)) => "sat",
+            Ok(None) => "unsat",
             Err(_) => "unknown",
         };
         let start = std::time::Instant::now();
@@ -236,7 +284,7 @@ impl SmtProver {
             Choice::Vx => prove_with_vx(logic, &body)?,
             Choice::Z3 | Choice::Both => {
                 let (script, answer) = prove_with_z3(&z3_script)?;
-                (script, answer, None)
+                (script, answer.map(|sat| sat.then(String::new)), None)
             }
         };
         let time = start.elapsed();
@@ -248,7 +296,7 @@ impl SmtProver {
             let vx_time = start.elapsed();
             if let Some(report) = crate::hir::vx_solver::disagreement(
                 "the prover",
-                answer.as_ref().ok().copied(),
+                answer.as_ref().ok().map(Option::is_some),
                 &vx,
             ) {
                 crate::hir::vx_solver::report_disagreement(&report, &vx_script);
@@ -264,7 +312,19 @@ impl SmtProver {
         if let Some(folder) = folder {
             save_query(folder, &script, status(&answer), time, steps, vx_call);
         }
-        answer.map_err(ProveError::NoAnswer)
+        let Some(get_value) = answer.map_err(ProveError::NoAnswer)? else {
+            return Ok(None);
+        };
+        if !values {
+            return Ok(Some(Values::new()));
+        }
+        let get_value = match choice {
+            Choice::Vx => Some(get_value),
+            Choice::Z3 | Choice::Both => z3_values(&z3_script, logic, &body)?,
+        };
+        Ok(Some(
+            get_value.map_or_else(Values::new, |v| self.program_values(&v)),
+        ))
     }
 
     /// Add `expr` as a fact. `type_of` gives an expression's integer type, so that the prover knows
@@ -522,6 +582,9 @@ impl SmtProver {
                 }
                 let name = self.name(&id.name.replace(".", "_"), want)?;
                 self.add_range(&name, ty);
+                if !id.name.starts_with('$') && &*id.name != "_" {
+                    self.program_names.insert(name.clone());
+                }
                 Ok(name)
             }
             Expr::BinaryOp(b) => {
@@ -653,6 +716,9 @@ impl SmtProver {
                 let want = want.or(ty.as_ref().map(|_| Sort::Int));
                 let name = self.name(&format!("{}.{}", base.replace('|', ""), m.member), want)?;
                 self.add_range(&name, ty);
+                if self.program_names.contains(&base) {
+                    self.program_names.insert(name.clone());
+                }
                 Ok(name)
             }
             Expr::IndexAccess(i) => {
@@ -667,6 +733,11 @@ impl SmtProver {
                     want,
                 )?;
                 self.add_range(&name, ty);
+                if self.program_names.contains(&base)
+                    && (self.program_names.contains(&index) || is_decimal_digits(&index))
+                {
+                    self.program_names.insert(name.clone());
+                }
                 // The elements of one base have one sort, as `equal_index_facts` compares them.
                 let elements = self.elements.entry(base).or_default();
                 if let Some(other) = elements.values().next().filter(|o| **o != name) {
@@ -884,6 +955,37 @@ type Asked = Result<(String, Result<bool, String>), ProveError>;
 
 /// Sends `script` to a new z3 process. Returns `script` and the answer of z3.
 fn prove_with_z3(script: &str) -> Asked {
+    let (output, success) = run_z3(script)?;
+    let answer = solver_result(&output, success);
+    Ok((script.to_string(), answer))
+}
+
+/// The values that z3 finds for the names of `body`, the query that it answered `sat` as
+/// `z3_script`, in the form of a reply to `get-value`. `None` when vxc cannot read the query, or
+/// the values do not pass its check: it can read a term in another way than z3, as a remainder
+/// by 0.
+fn z3_values(z3_script: &str, logic: &str, body: &str) -> Result<Option<String>, ProveError> {
+    let Ok(query) = crate::hir::smt_check::Query::parse(&format!("{}{body}", vx_preamble(logic)))
+    else {
+        return Ok(None);
+    };
+    let names: Vec<String> = query.names().map(|n| format!("|{n}|")).collect();
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let (output, _) = run_z3(&format!("{z3_script}(get-value ({}))\n", names.join(" ")))?;
+    let Some(get_value) = output.strip_prefix("sat\n") else {
+        return Ok(None);
+    };
+    Ok(query
+        .check_values(get_value)
+        .is_ok()
+        .then(|| get_value.to_string()))
+}
+
+/// Sends `script` to a new z3 process. Returns what z3 wrote, and whether it ended without an
+/// error.
+fn run_z3(script: &str) -> Result<(String, bool), ProveError> {
     let mut child = match Command::new("z3")
         .arg("-in")
         .arg("-smt2")
@@ -922,8 +1024,7 @@ fn prove_with_z3(script: &str) -> Asked {
         "z3 rejected part of a query of the prover. This is a bug in the compiler.\n\
          The query:\n{script}\nThe answer of z3:\n{result_str}"
     );
-    let answer = solver_result(&result_str, output.status.success());
-    Ok((script.to_string(), answer))
+    Ok((result_str, output.status.success()))
 }
 
 /// The most work the solver written in Vx may do on one query of the logic `logic`. A step is a
@@ -972,17 +1073,17 @@ fn ask_vx(
     Ok((script, answer, session.steps()))
 }
 
-/// The query that a solver answered, its answer as [`Asked`] has it, and the steps of the solver
-/// written in Vx: `None` for z3.
-type AskedWithSteps = Result<(String, Result<bool, String>, Option<u64>), ProveError>;
+/// The query that a solver answered, its answer, and the steps of the solver written in Vx: `None`
+/// for z3. The answer is `None` for `unsat`, and for `sat` the reply to `get-value`: empty for z3.
+type AskedWithSteps = Result<(String, Result<Option<String>, String>, Option<u64>), ProveError>;
 
 /// `ask_vx`, with an answer of `unknown` as an error.
 fn prove_with_vx(logic: &str, body: &str) -> AskedWithSteps {
     use crate::hir::vx_solver::Answer;
     let (script, answer, steps) = ask_vx(logic, body)?;
     let answer = match answer {
-        Ok(Answer::Sat(_)) => Ok(true),
-        Ok(Answer::Unsat) => Ok(false),
+        Ok(Answer::Sat(values)) => Ok(Some(values)),
+        Ok(Answer::Unsat) => Ok(None),
         Ok(Answer::Unknown) => Err(format!(
             "the solver written in Vx found neither a proof nor a counterexample. It may have \
              reached its limit of {} steps",
@@ -2083,12 +2184,38 @@ mod tests {
     }
 
     #[test]
+    fn values_name_the_program_names_in_the_order_of_the_facts() {
+        let mut prover = SmtProver::new();
+        prover.add_smt("(= |r| (+ |p| |remainder.undefined.0|))".to_string());
+        prover.add_smt("(not |b|)".to_string());
+        prover.add_smt("(< |p| |$call_0|)".to_string());
+        for name in ["|p|", "|r|", "|b|"] {
+            prover.program_names.insert(name.to_string());
+        }
+        let get_value =
+            "((|b| false) (|p| (- 3)) (|r| 4) (|remainder.undefined.0| 7) (|$call_0| 0))";
+        let values = prover.program_values(get_value);
+        let values: Vec<(&str, &str)> = values.iter().map(|(n, v)| (&**n, &**v)).collect();
+        assert_eq!(values, [("r", "4"), ("p", "-3"), ("b", "false")]);
+    }
+
+    #[test]
+    fn z3_gives_values_that_pass_the_check_of_vxc() {
+        let body = "(declare-const |x| Int)\n(assert (> |x| 5))\n(assert (< |x| 7))\n";
+        let script = format!("(set-logic QF_LIA)\n{body}(check-sat)\n");
+        assert_eq!(
+            z3_values(&script, "QF_LIA", body),
+            Ok(Some("((|x| 6))".to_string()))
+        );
+    }
+
+    #[test]
     fn prove_writes_its_query_with_the_answer_of_z3() {
         let folder = std::env::temp_dir().join(format!("vx-prover-query-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         let mut prover = SmtProver::new();
         prover.add_smt("(< 2 1)".to_string());
-        assert_eq!(prover.prove_and_save(Some(&folder), false), Ok(false));
+        assert_eq!(prover.prove_and_save(Some(&folder), false, false), Ok(None));
         let calls = std::fs::read_to_string(folder.join("calls.txt")).unwrap();
         let hash = calls.split(' ').next().unwrap();
         let query = std::fs::read_to_string(folder.join(format!("{hash}.smt2"))).unwrap();

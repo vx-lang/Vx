@@ -21,6 +21,8 @@ A test can start with these lines:
                              vxlc-fixture, for a test that vxlc cannot translate yet.
     -- vxlc-expect: differ   The two programs must differ. This checks that the runner reports
                              a difference.
+    -- vxlc-opt: 0,2         Build the Vx program at each of these levels (-O0 and -O2), and
+                             compare each one with Lean's program. The default is 2.
 
 The runner writes the programs to `frontends/lean/tests/out/`. It exits with 1 when a test fails.
 
@@ -44,7 +46,10 @@ OUT = TESTS / "out"
 # A program that runs longer than this is stopped, and its test fails.
 RUN_SECONDS = 120
 
-DIRECTIVE = re.compile(r"^--\s*vxlc-(fixture|expect):\s*(\S+)\s*$")
+# A line that starts with `-- vxlc-` is a directive. The runner stops on one that it cannot read,
+# so that a typing mistake does not change what the test checks.
+DIRECTIVE_START = re.compile(r"^--\s*vxlc-")
+DIRECTIVE = re.compile(r"^--\s*vxlc-(fixture|expect|opt):\s*(\S.*?)\s*$")
 
 
 class Failure(Exception):
@@ -57,12 +62,25 @@ def directives(test):
     for line in test.read_text().splitlines():
         if not line.startswith("--"):
             break
+        if not DIRECTIVE_START.match(line):
+            continue
         match = DIRECTIVE.match(line)
-        if match:
-            found[match.group(1)] = match.group(2)
+        if not match:
+            raise Failure(
+                f"the runner cannot read '{line}'. Write vxlc-fixture, vxlc-expect or "
+                "vxlc-opt, then ':' and a value"
+            )
+        found[match.group(1)] = match.group(2)
     if found.get("expect", "same") not in ("same", "differ"):
         raise Failure(f"'-- vxlc-expect: {found['expect']}' must be 'same' or 'differ'")
+    if not all(level in ("0", "1", "2", "3") for level in opt_levels(found)):
+        raise Failure(f"'-- vxlc-opt: {found['opt']}' must list levels from 0 to 3, such as 0,2")
     return found
+
+
+def opt_levels(found):
+    """The levels that the runner builds the Vx program at."""
+    return [level.strip() for level in found.get("opt", "2").split(",")]
 
 
 def step(what, args, cwd=None, env=None):
@@ -93,14 +111,14 @@ def build_lean(test, work):
     return program
 
 
-def build_vx(test, work, found, vxc):
+def build_vx(test, work, found, vxc, level):
     """Build the test with vxlc, or with vxlc-fixture when the test names a fixture."""
-    program = work / "vx_program"
+    program = work / f"vx_program_O{level}"
     if "fixture" in found:
         args = [str(BIN / "vxlc-fixture"), found["fixture"]]
     else:
         args = [str(BIN / "vxlc"), str(test)]
-    args += ["-O2", "-o", str(program)]
+    args += [f"-O{level}", "-o", str(program)]
     if vxc:
         args += ["--vxc", str(vxc)]
     step("vxlc", args)
@@ -124,13 +142,17 @@ def run_test(test, vxc):
     try:
         found = directives(test)
         lean = run_program(build_lean(test, work))
-        vx = run_program(build_vx(test, work, found, vxc))
+        for level in opt_levels(found):
+            vx = run_program(build_vx(test, work, found, vxc, level))
+            diff = differences(lean, vx)
+            if found.get("expect", "same") == "differ":
+                if not diff:
+                    return f"at -O{level}, the programs agree, but the test expects a difference"
+            elif diff:
+                return "\n".join([f"the two programs differ (Vx at -O{level}):"] + diff)
     except Failure as e:
         return str(e)
-    diff = differences(lean, vx)
-    if found.get("expect", "same") == "differ":
-        return None if diff else "the two programs agree, but the test expects them to differ"
-    return "\n".join(["the two programs differ:"] + diff) if diff else None
+    return None
 
 
 def main():

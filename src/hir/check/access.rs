@@ -1154,6 +1154,9 @@ impl<'a> TypeChecker<'a> {
                             *struct_ty_field = Some(base_ty.clone());
                             for (f_name, f_type) in &fields {
                                 if f_name == member {
+                                    if let Some(field) = self.linked_field(&base_ty, member) {
+                                        self.check_linked_field_read(&field, &ma_span);
+                                    }
                                     return f_type.substitute(&mapping);
                                 }
                             }

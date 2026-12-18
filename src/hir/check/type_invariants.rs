@@ -72,9 +72,16 @@ impl<'a> TypeChecker<'a> {
                 Expr::MemberAccess(m) => {
                     let base = self.check_expr_type_probe(&m.base);
                     let decl = self.struct_decl_of(&base);
+                    let linked = (decl.is_none())
+                        .then(|| self.linked_field(&base, &m.member))
+                        .flatten();
                     // A field that this code cannot read has an error from the read already.
                     let level = decl.and_then(|d| Some((d, d.field_level(&m.member)?)));
-                    if level.is_some_and(|(d, l)| !self.field_level_reaches(d, l.read, &m.span)) {
+                    if level.is_some_and(|(d, l)| !self.field_level_reaches(d, l.read, &m.span))
+                        || linked
+                            .as_ref()
+                            .is_some_and(|f| f.level.read != crate::gid::Visibility::Public)
+                    {
                         return;
                     }
                     if let Some(decl) = self.invariant_type_of_another_module(&base) {
@@ -96,6 +103,10 @@ impl<'a> TypeChecker<'a> {
                     let write = decl.filter(|_| levels);
                     if write.is_some_and(|d| self.check_field_write(d, &m.member, &m.span, change))
                     {
+                        return;
+                    }
+                    let linked = linked.filter(|_| levels);
+                    if linked.is_some_and(|f| self.check_linked_field_write(&f, &m.span, change)) {
                         return;
                     }
                     place = &m.base;

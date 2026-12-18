@@ -1013,6 +1013,7 @@ pub fn build_frozen_registry_with(
                         file: s.place.file.as_ref().map(crate::registry::file_name_only),
                     },
                     fields: s.fields.clone(),
+                    field_levels: s.field_levels.clone(),
                 },
             );
             if !s.invariants.is_empty() {
