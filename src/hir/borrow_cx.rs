@@ -643,6 +643,16 @@ impl BorrowCx {
         }
     }
 
+    /// Each borrow that `holder` holds, with the variable it borrows.
+    pub(crate) fn records_held_by(&self, holder: &str) -> Vec<(Symbol, BorrowRecord)> {
+        self.active_borrows
+            .iter()
+            .flat_map(|(base, records)| records.iter().map(move |r| (base, r)))
+            .filter(|(_, r)| r.borrower_name.as_deref() == Some(holder))
+            .map(|(base, r)| (base.clone(), r.clone()))
+            .collect()
+    }
+
     /// Each variable `borrower` holds a borrow of, with the path inside it: what `rq` points
     /// at after `let rq = &q.f`.
     pub(crate) fn borrowed_by(&self, borrower: &str) -> Vec<(String, Vec<String>)> {
