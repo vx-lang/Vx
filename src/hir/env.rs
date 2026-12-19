@@ -2649,6 +2649,7 @@ impl<'a> TypeChecker<'a> {
         // return-escape analysis (#243). Saved/restored so nested checks (closures) don't
         // clobber the enclosing function's view.
         let prev_params = std::mem::take(&mut self.borrow.current_params);
+        let prev_hidden_params = std::mem::take(&mut self.borrow.hidden_params);
         let prev_provenance = std::mem::take(&mut self.borrow.ref_provenance);
         let prev_store_targets = std::mem::take(&mut self.borrow.store_targets);
         let prev_held_until_return = std::mem::take(&mut self.borrow.held_until_return);
@@ -2670,7 +2671,6 @@ impl<'a> TypeChecker<'a> {
         let prev_held_by_calls = std::mem::take(&mut self.borrow.held_by_calls);
         let prev_used_later_by_calls = std::mem::take(&mut self.borrow.used_later_by_calls);
         let prev_pending_lets = std::mem::take(&mut self.borrow.pending_lets);
-        let prev_hidden_params = std::mem::take(&mut self.borrow.hidden_params);
         let prev_shadowed = self.borrow.take_shadowed();
         let prev_closure_copies = std::mem::take(&mut self.closure_copies);
         let prev_cancel_loops = std::mem::take(&mut self.cancel_loops);
@@ -2904,6 +2904,7 @@ impl<'a> TypeChecker<'a> {
         self.pointer_facts_leave_body(prev_pointer_state);
         self.set_active_topology(prev_top);
         self.borrow.current_params = prev_params;
+        self.borrow.hidden_params = prev_hidden_params;
         self.borrow.ref_provenance = prev_provenance;
         self.borrow.store_targets = prev_store_targets;
         self.borrow.held_until_return = prev_held_until_return;
@@ -2920,7 +2921,6 @@ impl<'a> TypeChecker<'a> {
         self.borrow.held_by_calls = prev_held_by_calls;
         self.borrow.used_later_by_calls = prev_used_later_by_calls;
         self.borrow.pending_lets = prev_pending_lets;
-        self.borrow.hidden_params = prev_hidden_params;
         self.borrow.restore_shadowed(prev_shadowed);
         self.closure_copies = prev_closure_copies;
         self.cancel_loops = prev_cancel_loops;

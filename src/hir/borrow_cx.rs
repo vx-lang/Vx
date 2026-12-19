@@ -59,6 +59,10 @@ pub(crate) struct BorrowCx {
     /// function; lets the return-escape analysis tell a caller-owned reference parameter apart from a
     /// local binding of the same reference type.
     pub(crate) current_params: HashMap<Symbol, Type>,
+    /// Each parameter that a variable of the same name hides now, with the depth of the
+    /// variable's scope (`scopes.len()` at its declaration). `&x` then borrows the variable,
+    /// which is local, and not the value of the caller.
+    pub(crate) hidden_params: Vec<(Symbol, usize)>,
     /// The moves at each `break` and `continue` of the loops being checked, innermost last.
     pub(crate) loop_exits: Vec<LoopExits>,
     /// The log of each loop body being checked, innermost last. See `check/loop_borrows.rs`.
@@ -120,10 +124,6 @@ pub(crate) struct BorrowCx {
     /// borrow made in a block inside the value, `if c { &mut x } else { .. }`, outlives that block.
     /// The value holds what it borrows while the rest of it is checked.
     pub(crate) pending_lets: Vec<(String, usize)>,
-    /// Each parameter that a variable of the same name hides now, with the depth of the
-    /// variable's scope (`scopes.len()` at its declaration). `&x` then borrows the variable,
-    /// which is local, and not the value of the caller.
-    pub(crate) hidden_params: Vec<(Symbol, usize)>,
 }
 
 /// What a call uses after its arguments run, so an argument must not assign it. Each place is
@@ -242,6 +242,7 @@ impl Default for BorrowCx {
             store_targets: HashMap::new(),
             store_target_vars: HashMap::new(),
             current_params: HashMap::new(),
+            hidden_params: Vec::new(),
             loop_exits: Vec::new(),
             loop_logs: Vec::new(),
             loops_outside_the_closure: 0,
@@ -255,7 +256,6 @@ impl Default for BorrowCx {
             held_by_calls: Vec::new(),
             used_later_by_calls: Vec::new(),
             pending_lets: Vec::new(),
-            hidden_params: Vec::new(),
             shadowed: Vec::new(),
             borrowers_ever: HashMap::new(),
             drops: Default::default(),
