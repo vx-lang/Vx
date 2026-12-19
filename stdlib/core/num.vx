@@ -145,7 +145,8 @@ macro_rules stamp_signed_int {
         return self - other;
       }
 
-      /// The value bitcast to an unsigned value
+      /// The same bits, read as the unsigned type of the same width. So -1
+      /// gives the largest value.
       pub fn cast_unsigned(self : $t) -> $ut {
         return self as $ut;
       }
@@ -819,7 +820,8 @@ macro_rules stamp_unsigned_int {
         return self - other;
       }
 
-      /// The value bitcast to a signed value
+      /// The same bits, read as the signed type of the same width. So the
+      /// largest value gives -1.
       pub fn cast_signed(self : $t) -> $st {
         return self as $st;
       }
