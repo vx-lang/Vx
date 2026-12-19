@@ -7651,6 +7651,15 @@ static bool takesOwnership(func::CallOp call, unsigned i) {
   return callee && callee.getArgAttr(i, "vx.owned");
 }
 
+// The same for a call through a function value, whose operand 0 is the
+// function. The code generators list in `vx.owned_args` the arguments that
+// its type takes by value.
+static bool takesOwnership(func::CallIndirectOp call, unsigned i) {
+  auto owned = call->getAttrOfType<DenseI32ArrayAttr>("vx.owned_args");
+  return owned && i > 0 &&
+         llvm::is_contained(owned.asArrayRef(), static_cast<int32_t>(i - 1));
+}
+
 // Whether parameter `i` of the function `call` reaches takes a placed tensor
 // by value, which that function then frees through its plugin.
 static bool takesPlaced(func::CallOp call, unsigned i) {
@@ -7706,6 +7715,8 @@ static void promoteOwnedBuffers(Region &region, RewriterBase &rewriter) {
         } else if (auto call = dyn_cast<func::CallOp>(user)) {
           escapes |= takesOwnership(call, use.getOperandNumber()) ||
                      takesPlaced(call, use.getOperandNumber());
+        } else if (auto call = dyn_cast<func::CallIndirectOp>(user)) {
+          escapes |= takesOwnership(call, use.getOperandNumber());
         } else if (isa<func::ReturnOp, BranchOpInterface,
                        RegionBranchTerminatorOpInterface,
                        memref::ExtractAlignedPointerAsIndexOp>(user) ||
@@ -7970,6 +7981,11 @@ static LogicalResult giveMovedResultsHeapSlots(ModuleOp module) {
         if (takesOwnership(call, i))
           if (auto slot = slotOf(call.getOperand(i)))
             slots.insert(slot);
+    } else if (auto call = dyn_cast<func::CallIndirectOp>(op)) {
+      for (unsigned i = 0; i < call->getNumOperands(); ++i)
+        if (takesOwnership(call, i))
+          if (auto slot = slotOf(call->getOperand(i)))
+            slots.insert(slot);
     } else if (auto store = dyn_cast<memref::StoreOp>(op)) {
       if (isa<MemRefType>(store.getValueToStore().getType()))
         if (auto slot = slotOf(store.getValueToStore()))
@@ -8048,16 +8064,18 @@ static void copyPlacedArgumentsToTheHeap(ModuleOp module) {
 // it frees it.
 static LogicalResult checkMovedArguments(ModuleOp module) {
   LogicalResult result = success();
-  module.walk([&](func::CallOp call) {
-    for (unsigned i = 0; i < call.getNumOperands(); ++i)
+  auto check = [&](auto call) {
+    for (unsigned i = 0; i < call->getNumOperands(); ++i)
       if (takesOwnership(call, i) &&
-          originOf(call.getOperand(i)) != BufferOrigin::Heap) {
+          originOf(call->getOperand(i)) != BufferOrigin::Heap) {
         call.emitError("argument ")
             << i << " is passed by value but is not a heap buffer this "
             << "function owns";
         result = failure();
       }
-  });
+  };
+  module.walk([&](func::CallOp call) { check(call); });
+  module.walk([&](func::CallIndirectOp call) { check(call); });
   return result;
 }
 
@@ -8226,6 +8244,8 @@ static void freeTemporaries(ModuleOp module) {
         } else if (auto call = dyn_cast<func::CallOp>(user)) {
           keep = takesOwnership(call, use.getOperandNumber()) ||
                  takesPlaced(call, use.getOperandNumber());
+        } else if (auto call = dyn_cast<func::CallIndirectOp>(user)) {
+          keep = takesOwnership(call, use.getOperandNumber());
         } else if (isa<vx::TransferOp>(user)) {
           // A transfer copies the buffer, so it is only a read.
         } else if (isa<func::ReturnOp, BranchOpInterface,

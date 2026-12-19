@@ -4963,6 +4963,13 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
                 for a in &arg_vals {
                     builder = builder.add_operands(&[*a]);
                 }
+                if let Some(syntax::Type::Function(params, ..) | syntax::Type::Closure(params, _)) =
+                    gen.ast_env.get(name)
+                {
+                    if let Some(owned) = gen.owned_args_attr(params, arg_offset) {
+                        builder = builder.add_attributes(&[owned]);
+                    }
+                }
 
                 if !ret_ty.is_none() {
                     builder = builder.add_results(&[ret_ty]);
@@ -5082,6 +5089,9 @@ impl<'c> LowerToMelior<'c> for IndirectCallExpr {
         }
         for a_val in &arg_vals {
             builder = builder.add_operands(&[*a_val]);
+        }
+        if let Some(owned) = gen.owned_args_attr(func_args, usize::from(env_ptr.is_some())) {
+            builder = builder.add_attributes(&[owned]);
         }
 
         if !ret_ty.is_none() {
