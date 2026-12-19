@@ -1367,8 +1367,11 @@ fn link_program(
     // Libraries
     clang_cmd.args(&mlir_runner_libs);
     clang_cmd.arg(&runtime_lib);
-    // Some MLIR runner builds leave references for the loader to resolve at program start.
-    // GNU ld checks object symbols here, but it can skip unresolved shared-library symbols.
+    // libmlir_c_runner_utils needs libMLIR and libLLVM, and GNU ld reads all of their symbols to
+    // check the library, which took most of the time of a link. The loader still checks each
+    // symbol when the program starts, and the symbols of the program are still checked here.
+    // A cross link names target runner libraries. They can leave references for the target
+    // loader to resolve at program start.
     let target_is_linux = target
         .map(|spec| triple_arch_and_os(spec.triple).1 == "linux")
         .unwrap_or(cfg!(target_os = "linux"));
@@ -1376,7 +1379,9 @@ fn link_program(
         clang_cmd.arg("-Wl,--allow-shlib-undefined");
     }
 
-    // The shim provides the plain half-precision printer names used by generated code.
+    // The plain half-precision printers MLIR exports only packed. Linked here as well as handed to
+    // the execution engine, because this path builds an executable with clang rather than loading
+    // shared libraries into a JIT. For a native link, its rpath went in with the others above.
     if let Some(shims) = &shims {
         clang_cmd.arg(shims);
     }
