@@ -325,8 +325,8 @@ impl TypeId {
     }
 }
 
-/// Which files can call a function.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Which files can name an item. The order is the order of the levels: private < `pkg` < `pub`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Visibility {
     /// No `pub`: only the file that declares it.
     Private,

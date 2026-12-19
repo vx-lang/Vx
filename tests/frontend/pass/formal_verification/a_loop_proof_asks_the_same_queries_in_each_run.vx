@@ -1,0 +1,29 @@
+// RUN: rm -rf %t && for i in 1 2 3 4 5 6; do VX_SOLVER_QUERIES=%t/$i vxc %s --action emit-mlir > /dev/null 2>&1 && cut -d ' ' -f 1 %t/$i/calls.txt | sort -u > %t/$i.txt && cmp %t/1.txt %t/$i.txt || exit 1; done
+//
+// The prover gives each variable of a loop body a new name at the end of the body. Each run of
+// vxc must give the same names, so that it asks the solver the same queries. Then a proof takes
+// the same number of solver steps in each run. The RUN line compiles this file 6 times, and
+// compares the queries of each run with the queries of the first.
+
+import core::convert;
+import core::iter;
+
+fn _copy_each(a : &Tensor<u8, [64]>, r : &mut Tensor<i64, [64]>) -> void
+ensures range(0, 64).all(| j : i64 | r[j as usize] >= 0) {
+  for g in 0..16
+  invariant range(0, 4 * g as i64).all(| j : i64 | r[j as usize] >= 0) {
+    let b0 = i64::from(a[4 * g]);
+    let b1 = i64::from(a[4 * g + 1]);
+    let b2 = i64::from(a[4 * g + 2]);
+    let b3 = i64::from(a[4 * g + 3]);
+    r[4 * g] = b0;
+    r[4 * g + 1] = b1;
+    r[4 * g + 2] = b2;
+    r[4 * g + 3] = b3;
+  }
+  return;
+}
+
+fn main() -> i32 {
+  return 0;
+}

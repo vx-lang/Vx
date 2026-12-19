@@ -17,12 +17,12 @@ use std::process::Command;
 
 /// Version 1 of the library. Each test changes one thing in it.
 const LIBRARY: &str = "\
-struct Point {
+pub struct Point {
   x : i32,
   y : i32,
 }
 
-enum Color {
+pub enum Color {
   Red,
   Green,
 }
@@ -33,7 +33,7 @@ impl Point {
   }
 }
 
-trait Measure {
+pub trait Measure {
   fn size(self : &Self) -> i32;
 }
 
@@ -292,6 +292,47 @@ fn a_new_field_type_needs_a_major_release() {
 }
 
 #[test]
+fn a_field_that_other_packages_can_no_longer_read_needs_a_major_release() {
+    let old = changed("  x : i32,\n", "  pub x : i32,\n");
+    let output = api_diff("field_read_lost", &old, LIBRARY);
+    assert_reports(
+        &output,
+        "major",
+        "major  other packages can no longer read field `x` of struct `Point`",
+    );
+}
+
+#[test]
+fn a_field_that_other_packages_can_no_longer_change_needs_a_major_release() {
+    let old = changed("  x : i32,\n", "  pub x : i32,\n");
+    let new = changed("  x : i32,\n", "  pub get x : i32,\n");
+    let output = api_diff("field_write_lost", &old, &new);
+    assert_reports(
+        &output,
+        "major",
+        "major  other packages can no longer change field `x` of struct `Point`",
+    );
+}
+
+#[test]
+fn a_field_that_other_packages_can_now_read_needs_a_minor_release() {
+    let new = changed("  x : i32,\n", "  pub get x : i32,\n");
+    let output = api_diff("field_read_added", LIBRARY, &new);
+    assert_reports(
+        &output,
+        "minor",
+        "minor  other packages can now read field `x` of struct `Point`",
+    );
+}
+
+#[test]
+fn a_field_that_becomes_pkg_needs_a_patch() {
+    let new = changed("  x : i32,\n", "  pkg x : i32,\n");
+    let output = api_diff("field_pkg", LIBRARY, &new);
+    assert!(output.lines().any(|l| l == "bump: patch"), "{output}");
+}
+
+#[test]
 fn a_new_enum_variant_needs_a_major_release() {
     let new = changed("  Green,\n", "  Green,\n  Blue,\n");
     let output = api_diff("variant_added", LIBRARY, &new);
@@ -326,11 +367,44 @@ fn enum_variants_in_a_new_order_need_a_major_release() {
 
 #[test]
 fn an_added_struct_and_enum_need_a_minor_release() {
-    let new =
-        format!("{LIBRARY}\nstruct Size {{\n  w : i32,\n}}\n\nenum Shape {{\n  Square,\n}}\n");
+    let new = format!(
+        "{LIBRARY}\npub struct Size {{\n  w : i32,\n}}\n\npub enum Shape {{\n  Square,\n}}\n"
+    );
     let output = api_diff("types_added", LIBRARY, &new);
     assert_reports(&output, "minor", "minor  struct `Size` was added");
     assert_reports(&output, "minor", "minor  enum `Shape` was added");
+}
+
+/// A program can name only the `pub` types of a library that it links, so the other types are
+/// not API.
+#[test]
+fn private_and_pkg_types_need_a_patch() {
+    let types = |n: &str| {
+        format!("{LIBRARY}\nstruct Cache {{\n  n : {n},\n}}\n\npkg enum Mode {{\n  Fast,\n}}\n")
+    };
+    let output = api_diff("private_types", LIBRARY, &types("i32"));
+    assert_reports(&output, "patch", "no change to the interface");
+    let new = types("i64").replacen("  Fast,\n", "  Fast,\n  Slow,\n", 1);
+    let output = api_diff("private_types_changed", &types("i32"), &new);
+    assert_reports(&output, "patch", "no change to the interface");
+    let output = api_diff("private_types_removed", &types("i32"), LIBRARY);
+    assert_reports(&output, "patch", "no change to the interface");
+}
+
+#[test]
+fn a_struct_or_enum_that_loses_pub_needs_a_major_release() {
+    let new = changed("pub struct Point", "struct Point").replacen("pub enum", "pkg enum", 1);
+    let output = api_diff("types_not_pub", LIBRARY, &new);
+    assert_reports(&output, "major", "major  struct `Point` is no longer `pub`");
+    assert_reports(&output, "major", "major  enum `Color` is no longer `pub`");
+}
+
+#[test]
+fn a_struct_or_enum_that_becomes_pub_needs_a_minor_release() {
+    let old = changed("pub struct Point", "struct Point").replacen("pub enum", "enum", 1);
+    let output = api_diff("types_now_pub", &old, LIBRARY);
+    assert_reports(&output, "minor", "minor  struct `Point` became `pub`");
+    assert_reports(&output, "minor", "minor  enum `Color` became `pub`");
 }
 
 #[test]
@@ -347,8 +421,8 @@ fn a_method_with_a_new_return_type_needs_a_major_release() {
     );
 }
 
-/// A method of a trait impl has the level of the trait, and each trait is public, so the method
-/// is API with no `pub`.
+/// A method of a trait impl has the level of the trait. So a method of a `pub` trait is API with
+/// no `pub` of its own.
 #[test]
 fn a_trait_method_with_a_new_return_type_needs_a_major_release() {
     let new = changed(
@@ -366,6 +440,53 @@ fn a_trait_method_with_a_new_return_type_needs_a_major_release() {
         "major",
         "major  method `Point::size` changed from `fn(&Point) -> i32` to `fn(&Point) -> i64`",
     );
+}
+
+#[test]
+fn a_trait_that_loses_pub_needs_a_major_release() {
+    let new = changed("pub trait Measure", "trait Measure");
+    let output = api_diff("trait_loses_pub", LIBRARY, &new);
+    assert_reports(
+        &output,
+        "major",
+        "major  method `Point::size` is no longer `pub`",
+    );
+}
+
+/// Only the package of a `pkg impl` can call its methods, so an impl that becomes `pkg` breaks
+/// each program that calls them.
+#[test]
+fn an_impl_that_becomes_pkg_needs_a_major_release() {
+    let new = changed("impl Measure for Point", "pkg impl Measure for Point");
+    let output = api_diff("impl_becomes_pkg", LIBRARY, &new);
+    assert_reports(
+        &output,
+        "major",
+        "major  method `Point::size` is no longer `pub`",
+    );
+}
+
+/// A program cannot call a method of a private trait, so its return type is not API.
+#[test]
+fn a_method_of_a_private_trait_with_a_new_return_type_needs_a_patch() {
+    let private = changed("pub trait Measure", "trait Measure");
+    let new = private
+        .replacen(
+            "  fn size(self : &Self) -> i32;",
+            "  fn size(self : &Self) -> i64;",
+            1,
+        )
+        .replacen(
+            "fn size(self : &Point) -> i32 {\n    return self.x;",
+            "fn size(self : &Point) -> i64 {\n    return self.x as i64;",
+            1,
+        );
+    assert!(
+        !new.contains("-> i32 {\n    return self.x;"),
+        "the method did not change"
+    );
+    let output = api_diff("private_trait_method", &private, &new);
+    assert_reports(&output, "patch", "no change to the interface");
 }
 
 #[test]

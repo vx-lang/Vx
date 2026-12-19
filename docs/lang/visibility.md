@@ -48,14 +48,41 @@ together. Vx has no manifest yet, so `ws` waits for it (section 8).
 - A method of a trait, and a method of a trait impl, have no level of their own. They have the
   level of the trait. Otherwise an implementor and a caller could disagree about what the trait
   contains.
+- A trait impl can be `pkg`: `pkg impl Debug for Plan` (section 7). An impl with no level has the
+  level of its trait. An inherent impl takes no level. Nor does an impl of a trait that the
+  compiler uses by itself, such as `Drop`, `Copy` or `Iterator`.
 - `main` has no level. The runtime calls it, and a program cannot (E5004).
+- A struct, an enum, a trait and a constant have a level too: `pub struct Point`,
+  `pkg const LIMIT : i64 = 8;`. With no level, each is private to its file.
 - The level comes first: `pub unsafe fn`, `pkg extern fn`. The parser refuses `unsafe pub fn`.
-- Structs, enums, traits and constants are visible to each file today. Section 7 gives them levels.
+- A `pub { }` or `pkg { }` block gives its level to each item in it. The block can be at the top
+  of a file, where it holds functions, structs, enums, traits and constants. It can also be in an
+  inherent `impl`, where it holds methods. An item in the block cannot write a level of its own,
+  and blocks do not nest. C++20 has the same form in `export { }`.
+
+```rust
+pub {
+  struct Square {
+    side : i64,
+  }
+
+  fn area(s : &Square) -> i64 {
+    return s.side * s.side;
+  }
+
+  fn perimeter(s : &Square) -> i64 {
+    return 4 * s.side;
+  }
+}
+```
+
+- An `impl`, and a field of a struct, have no level yet (section 7).
 
 ## 4. The rules
 
-1. A call of a function, or its use as a value, must be in code that can name the function.
-   Otherwise the call is the error E5005, which names the function and its file.
+1. A name of an item must be in code that the level of the item reaches. The item can be a
+   function that the code calls or uses as a value, a type, a trait or a constant. Otherwise the
+   name is the error E5005, which names the item and its file.
 1. The body of a generic function belongs to the file that declares it, in each copy that the
    compiler makes for a type. So a `pub` generic function can call the private functions of its
    file, wherever a program uses it.
@@ -69,9 +96,13 @@ together. Vx has no manifest yet, so `ws` waits for it (section 8).
 1. A `pub` item must be reachable from outside its package. Today each module of a package can be
    imported, so each `pub` item is reachable. If Vx gets a module that only its own package can
    import, a `pub` item in it is an error.
-1. A signature names only types that are at least as visible as the signature. A `pkg` type
-   cannot be in the signature of a `pub` function. An opaque return type, such as `-> impl Trait`,
-   is the exception. Today each type is public, so the rule holds for each signature.
+1. A signature names only types and traits that are at least as visible as the signature. A
+   `pkg` type cannot be in the signature of a `pub` function (E5006). A method of a type is no
+   more visible than the type, so a `pub fn` of a private struct can name the private types of
+   its file. The signatures are those of functions, methods, traits and constants, and the
+   payloads of an enum. The type of a field counts at the level to read the field, and a field is
+   no more visible than its struct. An opaque return type, such as `-> impl Trait`, is the
+   exception.
 1. Visibility is separate from placement. A `pkg` kernel can start from the host, as a `pub`
    kernel can.
 
@@ -131,18 +162,20 @@ level of the item that a change touches sets what the change needs.
   levels are a partial order, not a line. `b` must still only grow along it.
 
 `src/api_diff.rs` compares the `.vxlib` files of two versions and reports patch, minor or major
-(#2251). The interface file keeps the level of each function and method, and a program that links
-the library through it can call only the `pub` ones. So the comparison counts only those, and a
-function that loses `pub` needs a major release. Types have no level yet (section 7), so it counts
-each struct and enum as `pub`.
+(#2251). The interface file keeps the level of each function, method, struct and enum, and the
+levels to read and to change each field. A method of a trait impl gets the lower level of its trait
+and its impl. A
+program that links the library through it can call or name only the `pub` ones (E5005), and use a
+field only as its `pub` levels allow (E5007). So the comparison counts only those. A function or a
+type that loses `pub` needs a major release, and so does a field that other packages can no longer
+read or change. The interface file does not hold traits or constants yet.
 
 ## 7. Levels for other items
 
-**Fields** get one level to read and one to write. The level to write is never more than the level
-to read. Any file can read `len` below, and only this file can write it. Any file can read
-`cursor`, and each file of the package can write it.
-
-<!-- vx-doctest: skip (the syntax of a later step: a field has no level yet) -->
+**Fields** get one level to read and one to change. A field with no level is private to its file.
+`pub` or `pkg` gives a field one level for both. The level to change is never more than the level
+to read. Any file can read `len` below, and only this file can change it. Any file can read
+`cursor`, and each file of the package can change it.
 
 ```rust
 struct Stream {
@@ -152,15 +185,29 @@ struct Stream {
 }
 ```
 
+An assignment, a `&mut`, and a call of a method that takes `&mut self` each change a field. A
+struct literal sets each field, so only code that can change each field can build a value with
+one. A move out of a field reads it. The error is E5007. The type of a field names only types that
+are at least as visible as the field (rule 6). A program that links a library through its `.vxlib`
+file is another package. So it can read a field of the library only when the level to read is
+`pub`, and change it only when the level to change is `pub`.
+
 The other items:
 
 - **Traits** can be `sealed`. Any file can use a `pub sealed trait`, but only its own package can
   implement it.
 
-- **Impls** can have a level. Only the package can use a `pkg impl Debug for Plan`. The impl still
-  holds its place for coherence in the whole program, so no other package can write a second one.
+- **Impls** can be `pkg`. Only the package of a `pkg impl Debug for Plan` can use the impl. A call
+  of a method of the impl uses it, and so does an operator that the impl gives. A call of a
+  generic function with the bound `T : Debug` uses it when `T` is `Plan`. So does a call of a
+  method that `impl<T : Debug> Debug for Option<T>` gives for `Option<Plan>`. The error is E5009.
+  The impl still holds its place for coherence in the whole program, so no other package can write
+  a second one.
 
-- **Types and constants** get the four levels, and rule 6 of section 4 applies to them.
+  The checker checks the body of a generic function once for each type that the function gets.
+  There, a use of an impl for a type argument gets no check, because the call that chose the type
+  checked the bounds. A body can also call a method that no bound gives. So today another package
+  can still use a `pkg impl` through such a body (#5462).
 
 A capability type then needs only a private field, and no `invariant true`.
 
@@ -173,7 +220,8 @@ A capability type then needs only a private field, and no `invariant true`.
 1. Macros get the privileges of the file that defines them (rule 3).
 1. The interface file keeps the level of each item (#3900). The API diff then uses it (#2251).
 1. Private functions get internal linkage.
-1. Types, constants, fields, traits and impls get levels, with rule 6 of section 4.
+1. Types, constants, fields, traits and impls get levels, with rule 6 of section 4. Structs,
+   enums, traits and constants come first. Fields, sealed traits and impls follow.
 1. A manifest declares workspace groups. `ws` and its fingerprint follow.
 1. A shared library built from Vx exports its `pub` symbols, with version tags.
 

@@ -38,7 +38,7 @@ const NO_CUBE : i32 = -1;
 
 /// Solves a SAT problem in cubes, on several tasks. After `solve`, `value` reads the solution,
 /// and the counts tell what the solvers of the cubes did.
-struct CubeSolver {
+pub struct CubeSolver {
   // After `Sat`, the value of each variable: variable `v` is at `v - 1`.
   values : Vec<bool>,
   cubes : i32,

@@ -811,6 +811,72 @@ static Value runTimeTripBeforeSpawn(Operation *spawn, Region &body,
   return trip;
 }
 
+/// Gives `body` each captured value in a form that the runtime can pass to a
+/// kernel, and changes it back at the start of `body`. The runtime passes a
+/// kernel's scalar arguments with libffi and over the network, and both know
+/// no integer wider than 64 bits and no 16-bit float. So an integer wider than
+/// 64 bits goes as its 64-bit pieces, low piece first, and an `f16` or a
+/// `bf16` goes as its bits in an `i16`.
+static void makeCapturesPassable(Operation *spawn, Region &body,
+                                 PatternRewriter &rewriter) {
+  SetVector<Value> captures;
+  getUsedValuesDefinedAbove(body, captures);
+  Location loc = spawn->getLoc();
+  Type i64 = rewriter.getI64Type();
+  auto useInBody = [&](Value cap, Value inBody) {
+    rewriter.replaceUsesWithIf(cap, inBody, [&](OpOperand &use) {
+      return body.isAncestor(use.getOwner()->getParentRegion());
+    });
+  };
+  for (Value cap : captures) {
+    if (isa<Float16Type, BFloat16Type>(cap.getType())) {
+      Value bits;
+      {
+        OpBuilder::InsertionGuard guard(rewriter);
+        rewriter.setInsertionPoint(spawn);
+        bits =
+            rewriter.create<arith::BitcastOp>(loc, rewriter.getI16Type(), cap);
+      }
+      OpBuilder::InsertionGuard guard(rewriter);
+      rewriter.setInsertionPointToStart(&body.front());
+      useInBody(cap,
+                rewriter.create<arith::BitcastOp>(loc, cap.getType(), bits));
+      continue;
+    }
+    auto type = dyn_cast<IntegerType>(cap.getType());
+    if (!type || type.getWidth() <= 64)
+      continue;
+    unsigned count = (type.getWidth() + 63) / 64;
+    SmallVector<Value> pieces;
+    {
+      OpBuilder::InsertionGuard guard(rewriter);
+      rewriter.setInsertionPoint(spawn);
+      for (unsigned k = 0; k < count; ++k) {
+        Value shifted = cap;
+        if (k > 0)
+          shifted = rewriter.create<arith::ShRUIOp>(
+              loc, cap,
+              rewriter.create<arith::ConstantIntOp>(loc, type, 64 * k));
+        pieces.push_back(rewriter.create<arith::TruncIOp>(loc, i64, shifted));
+      }
+    }
+    OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPointToStart(&body.front());
+    Value joined;
+    for (unsigned k = 0; k < count; ++k) {
+      Value piece = rewriter.create<arith::ExtUIOp>(loc, type, pieces[k]);
+      if (k == 0) {
+        joined = piece;
+        continue;
+      }
+      piece = rewriter.create<arith::ShLIOp>(
+          loc, piece, rewriter.create<arith::ConstantIntOp>(loc, type, 64 * k));
+      joined = rewriter.create<arith::OrIOp>(loc, joined, piece);
+    }
+    useInBody(cap, joined);
+  }
+}
+
 /// A launch size as source text, from the parameters of `func` and numbers,
 /// for the `--emit-ptx` manifest: `(rows + 3) / 4`. Empty when the size comes
 /// from anything else.
@@ -1173,6 +1239,10 @@ struct SpawnOpLowering : public OpRewritePattern<SpawnOp> {
               return spawnBody.isAncestor(use.getOwner()->getParentRegion());
             });
       }
+      // A kernel that `--emit-ptx` writes keeps its parameter types: another
+      // program launches it, and CUDA reads the width from the kernel.
+      if (!op->getParentOfType<ModuleOp>()->hasAttr("vx.export_kernels"))
+        makeCapturesPassable(op, spawnBody, rewriter);
       captures.clear();
       getUsedValuesDefinedAbove(spawnBody, captures);
     }
@@ -6162,7 +6232,9 @@ expandLaneMatmulWithoutTile(gpu::GPUFuncOp func, vx::LaneMatmulOp op, Type elem,
         [&](Value slot, Value row, Value col) {
           Value in;
           SmallVector<Value> at;
-          for (auto [d, i] : llvm::enumerate(ValueRange{row, col})) {
+          // A ValueRange does not own its values. A local array keeps them.
+          Value coords[] = {row, col};
+          for (auto [d, i] : llvm::enumerate(coords)) {
             Value index = cb.create<arith::AddIOp>(
                 l,
                 cb.create<arith::IndexCastOp>(l, cb.getIndexType(),
@@ -7781,10 +7853,11 @@ static BufferOrigin originOf(Value v, llvm::SmallPtrSetImpl<void *> &seen,
     return BufferOrigin::Borrowed;
   }
   Operation *def = v.getDefiningOp();
-  // In a task, a heap buffer of the function that started it. In the call of
-  // a closure, a tensor that the closure holds and its body moves.
-  if (def &&
-      (def->hasAttr("vx.task_takes") || def->hasAttr("vx.closure_takes")))
+  // In a task, a heap buffer of the function that started it. After a join,
+  // the tensor that the task gave. In the call of a closure, a tensor that the
+  // closure holds and its body moves.
+  if (def && (def->hasAttr("vx.task_takes") || def->hasAttr("vx.task_gives") ||
+              def->hasAttr("vx.closure_takes")))
     return BufferOrigin::Heap;
   // A spawn region's value: a buffer made outside the region and handed out.
   if (auto spawn = dyn_cast_or_null<vx::SpawnOp>(def)) {
@@ -8871,9 +8944,14 @@ static LogicalResult lowerTask(vx::SpawnOp task, Value group, ModuleOp module,
           LLVM::GEPOp::create(
               jb, loc, ptrTy, envType, doneEnv,
               ArrayRef<LLVM::GEPArg>{0, int32_t(*resultField)}));
-      if (v.getType() != result.getType())
-        v = UnrealizedConversionCastOp::create(jb, loc, result.getType(), v)
-                .getResult(0);
+      if (v.getType() != result.getType()) {
+        auto cast =
+            UnrealizedConversionCastOp::create(jb, loc, result.getType(), v);
+        // A tensor that the task gives: the function that joins it owns it.
+        if (isa<MemRefType>(result.getType()))
+          cast->setAttr("vx.task_gives", UnitAttr::get(ctx));
+        v = cast.getResult(0);
+      }
       use->set(v);
     }
   }
@@ -10040,7 +10118,7 @@ static int32_t dtypeCode(Type t) {
     case 32:
       return 4;
     default:
-      return 5; // i64, and any wider integer, widened to i64 on the slot
+      return 5; // i64. A wider integer element also gets 5.
     }
   }
   return 0;
@@ -10877,7 +10955,15 @@ struct LaunchOpLowering : public OpRewritePattern<vx::LaunchOp> {
 
         tag = slotBit | (rank << 16) | (dtypeCode(elemTy) << 8);
       } else {
-        // Scalar: device_args[i] points directly to the value.
+        // Scalar: device_args[i] points directly to the value. The outliner
+        // changed each type that the runtime cannot pass. With `--emit-ptx`,
+        // it did not, and no program runs this launch.
+        bool passable =
+            !argTy.isIntOrFloat() || (argTy.getIntOrFloatBitWidth() <= 64 &&
+                                      !isa<Float16Type, BFloat16Type>(argTy));
+        if (!passable && !module->hasAttr("vx.export_kernels"))
+          llvm::report_fatal_error("a kernel scalar argument has a type that "
+                                   "the runtime cannot pass");
         Value scalarAlloc = rewriter.create<LLVM::AllocaOp>(
             loc, llvmPtrType, argTy, one, /*alignment=*/0);
         rewriter.create<LLVM::StoreOp>(loc, arg, scalarAlloc);
@@ -11338,6 +11424,203 @@ struct RsqrtEstimateOpLowering : public OpRewritePattern<vx::RsqrtEstimateOp> {
         DenseElementsAttr::get(type, rewriter.getFloatAttr(element, 1.0)));
     Value root = LLVM::SqrtOp::create(rewriter, loc, x);
     rewriter.replaceOpWithNewOp<LLVM::FDivOp>(op, one, root);
+    return success();
+  }
+};
+
+//===----------------------------------------------------------------------===//
+// Selects with no branch on a secret (`vx.ct_select`, `vx.ct_barrier`)
+//===----------------------------------------------------------------------===//
+
+/// An inline assembly statement with one result. It has no side effects, so
+/// the optimizer may remove it when no code uses the result. But it cannot see
+/// what the statement computes.
+static Value inlineAsmValue(PatternRewriter &rewriter, Location loc, Type type,
+                            ValueRange operands, StringRef text,
+                            StringRef constraints) {
+  return rewriter
+      .create<LLVM::InlineAsmOp>(loc, type, operands, text, constraints,
+                                 /*has_side_effects=*/false,
+                                 /*is_align_stack=*/false,
+                                 LLVM::tailcallkind::TailCallKind::None,
+                                 LLVM::AsmDialectAttr(), ArrayAttr())
+      .getResult(0);
+}
+
+/// `x` through an empty assembly statement that takes it in a register and
+/// gives it back. A value of fewer than 32 bits goes through as 32 bits.
+static Value valueBarrier(PatternRewriter &rewriter, Location loc, Value x) {
+  auto type = cast<IntegerType>(x.getType());
+  if (type.getWidth() >= 32)
+    return inlineAsmValue(rewriter, loc, type, x, "", "=r,0");
+  Type i32 = rewriter.getI32Type();
+  Value wide = LLVM::ZExtOp::create(rewriter, loc, i32, x);
+  Value hidden = inlineAsmValue(rewriter, loc, i32, wide, "", "=r,0");
+  return LLVM::TruncOp::create(rewriter, loc, type, hidden);
+}
+
+/// The number of bits of an integer or of a vector of integers.
+static unsigned ctBits(Type type) {
+  if (auto vec = dyn_cast<VectorType>(type))
+    return vec.getNumElements() * vec.getElementType().getIntOrFloatBitWidth();
+  return cast<IntegerType>(type).getWidth();
+}
+
+/// Whether the ct ops can take a value of `type`: an integer of at most 64
+/// bits, or a vector of a multiple of 128 bits.
+static bool ctTypeFits(Type type) {
+  unsigned bits = ctBits(type);
+  return isa<VectorType>(type) ? bits % 128 == 0 : bits <= 64;
+}
+
+/// The vector `x` through empty assembly statements, 128 bits at a time. Each
+/// piece goes through a vector register on x86-64 and AArch64, and as two
+/// 64-bit words through general registers on other targets.
+static Value vectorBarrier(PatternRewriter &rewriter, Location loc, Value x,
+                           llvm::Triple::ArchType arch) {
+  auto type = cast<VectorType>(x.getType());
+  unsigned words = ctBits(type) / 64;
+  Type i64 = rewriter.getI64Type();
+  auto wordsType = VectorType::get({words}, i64);
+  auto pieceType = VectorType::get({2}, i64);
+  Value in = LLVM::BitcastOp::create(rewriter, loc, wordsType, x);
+  Value out = LLVM::PoisonOp::create(rewriter, loc, wordsType);
+  auto index = [&](unsigned i) -> Value {
+    return LLVM::ConstantOp::create(rewriter, loc, i64,
+                                    rewriter.getI64IntegerAttr(i));
+  };
+  StringRef constraints = arch == llvm::Triple::x86_64    ? "=x,0"
+                          : arch == llvm::Triple::aarch64 ? "=w,0"
+                                                          : "";
+  for (unsigned first = 0; first < words; first += 2) {
+    if (constraints.empty()) {
+      for (unsigned i = first; i < first + 2; ++i) {
+        Value word =
+            LLVM::ExtractElementOp::create(rewriter, loc, in, index(i));
+        out = LLVM::InsertElementOp::create(
+            rewriter, loc, out, valueBarrier(rewriter, loc, word), index(i));
+      }
+      continue;
+    }
+    Value piece = LLVM::ShuffleVectorOp::create(
+        rewriter, loc, in, in,
+        ArrayRef<int32_t>{static_cast<int32_t>(first),
+                          static_cast<int32_t>(first + 1)});
+    Value hidden =
+        inlineAsmValue(rewriter, loc, pieceType, piece, "", constraints);
+    for (unsigned i = 0; i < 2; ++i) {
+      Value word =
+          LLVM::ExtractElementOp::create(rewriter, loc, hidden, index(i));
+      out = LLVM::InsertElementOp::create(rewriter, loc, out, word,
+                                          index(first + i));
+    }
+  }
+  return LLVM::BitcastOp::create(rewriter, loc, type, out);
+}
+
+/// `x`, an integer or a vector of integers, hidden from the optimizer.
+static Value ctBarrier(PatternRewriter &rewriter, Location loc, Value x,
+                       llvm::Triple::ArchType arch) {
+  if (isa<VectorType>(x.getType()))
+    return vectorBarrier(rewriter, loc, x, arch);
+  return valueBarrier(rewriter, loc, x);
+}
+
+/// The integer `value` of `type`, in each lane when `type` is a vector.
+static Value ctConstant(PatternRewriter &rewriter, Location loc, Type type,
+                        int64_t value) {
+  if (auto vec = dyn_cast<VectorType>(type)) {
+    Attribute lane = rewriter.getIntegerAttr(vec.getElementType(), value);
+    return LLVM::ConstantOp::create(rewriter, loc, type,
+                                    DenseElementsAttr::get(vec, lane));
+  }
+  return LLVM::ConstantOp::create(rewriter, loc, type,
+                                  rewriter.getIntegerAttr(type, value));
+}
+
+/// `vx.ct_barrier`: the value, hidden from the optimizer.
+struct CtBarrierOpLowering : public OpRewritePattern<vx::CtBarrierOp> {
+  using OpRewritePattern<vx::CtBarrierOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(vx::CtBarrierOp op,
+                                PatternRewriter &rewriter) const override {
+    if (!ctTypeFits(op.getType()))
+      return rewriter.notifyMatchFailure(
+          op, "ct_barrier takes an integer of at most 64 bits, or a vector of "
+              "a multiple of 128 bits");
+    llvm::Triple::ArchType arch = SimdTarget(op).triple.getArch();
+    rewriter.replaceOp(op, ctBarrier(rewriter, op.getLoc(), op.getX(), arch));
+    return success();
+  }
+};
+
+/// `vx.ct_select`: `a` when `cond` is not 0, else `b`, with no branch.
+///
+/// - An integer on x86-64: `test` and `cmov`. The result starts as `b`, and
+///   `cmovne` replaces it by `a` when `cond` is not 0.
+/// - An integer on AArch64: `tst` and `csel`.
+/// - A vector, and an integer on other targets: `(a & m) | (b & ~m)`, where
+///   each lane of `m` is all ones when that lane of `cond` is not 0. `m` goes
+///   through `ctBarrier`, so the optimizer cannot know that its lanes are 0 or
+///   all ones, and cannot turn the arithmetic back into a select.
+///
+/// `cmov` and `csel` take 32 or 64 bits, so a narrower value goes through
+/// them as 32 bits.
+struct CtSelectOpLowering : public OpRewritePattern<vx::CtSelectOp> {
+  using OpRewritePattern<vx::CtSelectOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(vx::CtSelectOp op,
+                                PatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    Type type = op.getType();
+    if (!ctTypeFits(type))
+      return rewriter.notifyMatchFailure(
+          op, "ct_select takes an integer of at most 64 bits, or a vector of "
+              "a multiple of 128 bits");
+    SimdTarget target(op);
+    llvm::Triple::ArchType arch = target.triple.getArch();
+    bool vector = isa<VectorType>(type);
+    if (!vector &&
+        (arch == llvm::Triple::x86_64 || arch == llvm::Triple::aarch64)) {
+      bool x86 = arch == llvm::Triple::x86_64;
+      bool bits64 = ctBits(type) > 32;
+      Type wide = bits64 ? rewriter.getI64Type() : rewriter.getI32Type();
+      auto widen = [&](Value v) -> Value {
+        return v.getType() == wide
+                   ? v
+                   : LLVM::ZExtOp::create(rewriter, loc, wide, v);
+      };
+      StringRef text;
+      StringRef constraints;
+      if (x86) {
+        text = bits64 ? "testq $1, $1\n\tcmovneq $2, $0"
+                      : "testl $1, $1\n\tcmovnel $2, $0";
+        constraints = "=r,r,r,0,~{flags}";
+      } else {
+        text = bits64 ? "tst $1, $1\n\tcsel $0, $2, $3, ne"
+                      : "tst ${1:w}, ${1:w}\n\tcsel ${0:w}, ${2:w}, ${3:w}, ne";
+        constraints = "=r,r,r,r,~{cc}";
+      }
+      Value result = inlineAsmValue(
+          rewriter, loc, wide,
+          {widen(op.getCond()), widen(op.getA()), widen(op.getB())}, text,
+          constraints);
+      if (wide != type)
+        result = LLVM::TruncOp::create(rewriter, loc, type, result);
+      rewriter.replaceOp(op, result);
+      return success();
+    }
+    Value zero = ctConstant(rewriter, loc, type, 0);
+    Value ones = ctConstant(rewriter, loc, type, -1);
+    Value set = LLVM::ICmpOp::create(rewriter, loc, LLVM::ICmpPredicate::ne,
+                                     op.getCond(), zero);
+    Value bit = LLVM::ZExtOp::create(rewriter, loc, type, set);
+    Value mask = ctBarrier(rewriter, loc,
+                           LLVM::SubOp::create(rewriter, loc, zero, bit), arch);
+    Value keepA = LLVM::AndOp::create(rewriter, loc, op.getA(), mask);
+    Value notMask = LLVM::XOrOp::create(rewriter, loc, mask, ones);
+    Value keepB = LLVM::AndOp::create(rewriter, loc, op.getB(), notMask);
+    rewriter.replaceOpWithNewOp<LLVM::OrOp>(op, keepA, keepB);
     return success();
   }
 };
@@ -14785,6 +15068,7 @@ struct ConvertVxToLLVMPass
     target.addIllegalOp<vx::SubgroupScheduleBarrierOp>();
     target.addIllegalOp<vx::LookupOp, vx::LookupOrZeroOp>();
     target.addIllegalOp<vx::RsqrtEstimateOp>();
+    target.addIllegalOp<vx::CtSelectOp, vx::CtBarrierOp>();
 
     LLVMTypeConverter typeConverter(&getContext());
     RewritePatternSet patterns(&getContext());
@@ -14801,6 +15085,7 @@ struct ConvertVxToLLVMPass
         .add<LookupLowering<vx::LookupOp>, LookupLowering<vx::LookupOrZeroOp>>(
             &getContext());
     patterns.add<RsqrtEstimateOpLowering>(&getContext());
+    patterns.add<CtSelectOpLowering, CtBarrierOpLowering>(&getContext());
     patterns.add<LaneOpLowering>(&getContext());
 
     adoptDeclaredRuntimeFns(getOperation());
@@ -15044,49 +15329,67 @@ struct FuseAndTileLoopsPass
     });
   }
 
-  // The loop nest of the linalg op that `check` compares the sizes of, or null.
-  // `vx-linalg-to-affine-loops` put the loops of the op where the op was, and
-  // the checks of the op are right before it.
-  // Other checks and the ops that compute sizes can be between them. Any other
-  // op means that the op became no `affine.for`: an `scf.for`, or no loop.
-  static affine::AffineForOp checkedLoop(vx::CheckSameSizeOp check) {
-    for (Operation *op = check->getNextNode(); op; op = op->getNextNode()) {
-      if (auto loop = dyn_cast<affine::AffineForOp>(op))
-        return loop;
-      if (!isa<vx::CheckSameSizeOp>(op) && !isMemoryEffectFree(op))
-        return {};
-    }
-    return {};
+  // A size check, or any `cf.assert`. The check of an integer division and a
+  // bounds check are each a `cf.assert`. A loop above a bounds check can read
+  // past the end of a tensor, as a loop above a size check can.
+  static bool isCheck(Operation *op) {
+    return isa<vx::CheckSameSizeOp, cf::AssertOp>(op);
   }
 
-  // Fusion moves a loop as high as the ops that it depends on let it. A size
-  // check writes no buffer, so no loop depends on it, and fusion could move the
-  // loop of the checked op above its check. The loop then read past the end of
-  // a tensor before the check stopped the program.
+  // The checks right before `loop`, with ops that have no memory effects
+  // between them, such as the ops that compute sizes. Another loop or any
+  // other op ends them. `vx-linalg-to-affine-loops` put the loops of a linalg
+  // op where the op was, so its checks are among them. A check of other code,
+  // such as a plain `assert`, can be among them too.
+  static SmallVector<Operation *> checksBefore(affine::AffineForOp loop) {
+    SmallVector<Operation *> checks;
+    for (Operation *op = loop->getPrevNode(); op; op = op->getPrevNode()) {
+      if (isCheck(op))
+        checks.push_back(op);
+      else if (isa<affine::AffineForOp>(op) || !isMemoryEffectFree(op))
+        break;
+    }
+    return checks;
+  }
+
+  // Fusion moves a loop as high as the ops that it depends on let it. A check
+  // writes no buffer, so no loop depends on it, and fusion could move the loop
+  // of the checked op above its check. The loop then read past the end of a
+  // tensor, or divided by zero, before the check stopped the program.
   //
   // So each check gets a buffer of its own, a token. A store to the token goes
-  // where the check is, and the innermost loop of the checked op loads the
-  // token. The loop then depends on the store. No other loop uses the token, so
-  // fusion of the other loops does not change. Returns the tokens.
+  // right after the check, and the innermost loop of the loop nest after the
+  // check loads the token. That nest then depends on the store, so fusion
+  // cannot move it above the check. The load also keeps another loop from
+  // joining the nest above the check. Returns the tokens.
   static SmallVector<Value> addTokens(func::FuncOp func) {
-    SmallVector<Value> tokens;
-    func.walk([&](vx::CheckSameSizeOp check) {
-      affine::AffineForOp loop = checkedLoop(check);
-      if (!loop)
+    // Find all the checks first. A store that this function adds after a check
+    // would end the search of the next loop.
+    SmallVector<std::pair<affine::AffineForOp, SmallVector<Operation *>>> found;
+    func.walk([&](affine::AffineForOp loop) {
+      SmallVector<Operation *> checks = checksBefore(loop);
+      if (checks.empty())
         return;
-      OpBuilder b(check);
-      Location loc = check.getLoc();
-      Value token =
-          b.create<memref::AllocaOp>(loc, MemRefType::get({}, b.getI8Type()));
-      Value zero = b.create<arith::ConstantIntOp>(loc, b.getI8Type(), 0);
-      b.create<memref::StoreOp>(loc, zero, token);
       // A load in the innermost loop keeps the nest perfect.
       SmallVector<affine::AffineForOp> nest;
       affine::getPerfectlyNestedLoops(nest, loop);
-      b.setInsertionPointToStart(nest.back().getBody());
-      b.create<affine::AffineLoadOp>(loc, token);
-      tokens.push_back(token);
+      found.push_back({nest.back(), std::move(checks)});
     });
+    SmallVector<Value> tokens;
+    for (auto &[innermost, checks] : found) {
+      for (Operation *check : checks) {
+        OpBuilder b(check->getContext());
+        b.setInsertionPointAfter(check);
+        Location loc = check->getLoc();
+        Value token =
+            b.create<memref::AllocaOp>(loc, MemRefType::get({}, b.getI8Type()));
+        Value zero = b.create<arith::ConstantIntOp>(loc, b.getI8Type(), 0);
+        b.create<memref::StoreOp>(loc, zero, token);
+        b.setInsertionPointToStart(innermost.getBody());
+        b.create<affine::AffineLoadOp>(loc, token);
+        tokens.push_back(token);
+      }
+    }
     return tokens;
   }
 

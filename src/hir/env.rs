@@ -184,6 +184,9 @@ pub struct GlobalAstEnv<'a> {
     pub macro_written_at: HashMap<crate::symbol::Symbol, Vec<Option<crate::syntax::Span>>>,
     /// The files in the folders of `core` and `std`, which declare the built-in types.
     pub library_files: std::collections::HashSet<crate::symbol::Symbol>,
+    /// The files that declare a struct with an invariant clause that the prover proves. Only a
+    /// function of such a file has an invariant to prove.
+    pub files_with_invariants: std::collections::HashSet<crate::symbol::Symbol>,
 }
 
 /// The functions that write only their own frame, by the name a call site uses, each with the
@@ -259,12 +262,18 @@ impl<'a> GlobalAstEnv<'a> {
             macro_homes: HashMap::new(),
             macro_written_at: HashMap::new(),
             library_files: Default::default(),
+            files_with_invariants: Default::default(),
         };
         let mut macro_call_sites = HashMap::new();
         for module in modules {
             if let Some(file) = &module.file {
                 if crate::hir::check::audit::is_library(module) {
                     env.library_files.insert(file.clone());
+                }
+                let has_invariants = (module.structs.iter())
+                    .any(crate::hir::check::invariant_proofs::has_a_clause_to_prove);
+                if has_invariants {
+                    env.files_with_invariants.insert(file.clone());
                 }
                 if module.macro_call_sites.iter().any(Option::is_some) {
                     macro_call_sites.insert(file.clone(), module.macro_call_sites.clone());
@@ -932,9 +941,6 @@ pub struct TypeChecker<'a> {
     /// `current_function`.
     pub(crate) current_package: Option<crate::symbol::Symbol>,
     pub(crate) current_assignment_target: AssignmentTarget,
-    /// Each `let` whose value is being checked, with the depth its variable will be held at. A
-    /// borrow made in a block inside the value, `if c { &mut x } else { .. }`, outlives that block.
-    pub(crate) pending_lets: Vec<(String, usize)>,
     /// Tracks which variables have been read during the current function check.
     pub(crate) used_vars: std::collections::HashSet<crate::symbol::Symbol>,
     /// Tracks declared variables with their spans (for unused variable warnings).
@@ -960,12 +966,32 @@ pub struct TypeChecker<'a> {
     pub(crate) fact_change_frames: Vec<Vec<(String, bool)>>,
     /// The type and place for each old value that the prover names, such as `$old_N`.
     pub(crate) old_values: crate::hir::check::old_values::OldValues,
+    /// The values that the function must give back with their invariant, at each `return`.
+    pub(crate) invariant_goals: Vec<crate::hir::check::invariant_proofs::InvariantGoal>,
+    /// The function that the checker checks has `without invariant`.
+    pub(crate) without_invariant: bool,
+    /// The places in the function where `ct.vx` reads the field of a `Secret<T>` or a `Choice`.
+    pub(crate) secret_reads: std::collections::HashSet<crate::syntax::Span>,
+    /// Whether the solver can run, found at the first proof of an invariant.
+    pub(crate) solver_found: Option<bool>,
+    /// The types whose invariants the compiler did not prove, because no solver can run.
+    pub invariants_not_proved: std::collections::BTreeSet<String>,
+    /// The variables whose invariant the last loop that the checker started keeps.
+    pub(crate) invariants_a_loop_keeps: Vec<String>,
+    /// `--prove-library-invariants`: prove the invariants of the types of `core` and `std` too.
+    pub prove_library_invariants: bool,
     /// The integer type of each value of the variable of a `for` loop where the loop ends, as
     /// `$exit_N`. Each loop gets its own name, so the facts of two loops over `i` do not meet.
     pub(crate) exit_values: Vec<ElementType>,
     /// The integer type of the end of each `for` loop over a range, as `$end_N`. A loop reads its
     /// end once, so the name holds that value also after the body changes the variables of `b`.
     pub(crate) end_values: Vec<ElementType>,
+    /// The element type of each `$tensor_N`, a tensor before a write `a[i] = v` whose value `v`
+    /// reads it, as in `a[i] = a[i] + 1`. The facts about `a` before the write get a copy about it.
+    pub(crate) tensor_values: Vec<ElementType>,
+    /// The integer type of each `$body_N`, the value of a variable of a loop body at the end of a
+    /// pass. It has entries only while the checker proves the invariants for the next pass.
+    pub(crate) body_values: Vec<Option<ElementType>>,
     /// The raw-pointer facts of the body being checked.
     pub(crate) pointer_facts: crate::hir::check::pointer_facts::PointerFacts,
     /// The last id given to a base or a fact. Never saved or restored, so that two branches
@@ -1097,7 +1123,6 @@ impl<'a> TypeChecker<'a> {
             current_function: String::new(),
             current_package: None,
             current_assignment_target: AssignmentTarget::None,
-            pending_lets: Vec::new(),
             used_vars: std::collections::HashSet::new(),
             declared_vars: Vec::new(),
             declared_names: std::collections::HashSet::new(),
@@ -1108,8 +1133,17 @@ impl<'a> TypeChecker<'a> {
             changed_vars: std::collections::HashSet::new(),
             fact_change_frames: Vec::new(),
             old_values: crate::hir::check::old_values::OldValues::default(),
+            invariant_goals: Vec::new(),
+            secret_reads: std::collections::HashSet::new(),
+            without_invariant: false,
+            solver_found: None,
+            invariants_not_proved: std::collections::BTreeSet::new(),
+            invariants_a_loop_keeps: Vec::new(),
+            prove_library_invariants: false,
             exit_values: Vec::new(),
             end_values: Vec::new(),
+            tensor_values: Vec::new(),
+            body_values: Vec::new(),
             pointer_facts: Default::default(),
             pointer_fact_ids: 0,
             method_call_written: None,
@@ -1188,9 +1222,11 @@ impl<'a> TypeChecker<'a> {
         let mut declared_here = std::collections::HashSet::new();
         if let Some(vars) = self.scopes.pop() {
             self.pointer_facts_end_scope(&vars);
-            // After the scope, the name is an outer variable, or no variable. One pass over the
-            // facts ends the facts about every variable of the scope.
+            // After the scope, the name is an outer variable, or no variable. The value of an
+            // integer variable keeps its facts under a new name. Then one pass over the facts
+            // ends the other facts about every variable of the scope.
             if !vars.is_empty() {
+                self.rename_the_integers_of_a_scope(vars.iter().map(|(n, (ty, _))| (n, ty)));
                 self.forget_value_facts_naming_any(|n| vars.contains_key(n));
             }
             declared_here = vars.into_keys().collect();
@@ -1202,18 +1238,22 @@ impl<'a> TypeChecker<'a> {
         self.consteval.env.pop();
         self.literal_typed_lets.retain(|_, d| *d + 1 < depth);
         self.string_literal_lets.retain(|_, (d, _)| *d + 1 < depth);
+        self.borrow
+            .refs_to_broadcasts
+            .retain(|(_, scope)| *scope + 1 < depth);
         self.borrow.unshadow(depth);
 
         // Lexical Lifetime cleanup: Remove borrows originating in this scope. A borrow
         // recorded at depth `d` was made when `scopes.len()` was `d`, so a variable of scope
         // `i` is held at depth `i + 1`. A borrow that a variable of this scope holds ends with it,
         // even when an outer variable has the same name.
-        let (scopes, pending) = (&self.scopes, &self.pending_lets);
+        let pending = self.borrow.pending_lets.clone();
+        let scopes = &self.scopes;
         self.borrow.retain_scope(depth, |name| {
             if declared_here.contains(name) {
                 return None;
             }
-            Self::holder_depth(scopes, pending, name)
+            Self::holder_depth(scopes, &pending, name)
         });
     }
 
@@ -1310,7 +1350,7 @@ impl<'a> TypeChecker<'a> {
             let Some(held_at) = record
                 .borrower_name
                 .as_deref()
-                .and_then(|n| Self::holder_depth(&self.scopes, &self.pending_lets, n))
+                .and_then(|n| Self::holder_depth(&self.scopes, &self.borrow.pending_lets, n))
             else {
                 continue;
             };
@@ -1325,9 +1365,19 @@ impl<'a> TypeChecker<'a> {
         &mut self,
         before: &HashMap<crate::symbol::Symbol, Vec<BorrowRecord>>,
     ) {
+        self.end_borrows_since(before, None);
+    }
+
+    /// `end_unheld_borrows_since`, and the borrows that the variable `holder` holds end too.
+    pub(crate) fn end_borrows_since(
+        &mut self,
+        before: &HashMap<crate::symbol::Symbol, Vec<BorrowRecord>>,
+        holder: Option<&str>,
+    ) {
         let held = |n: &str| {
-            self.borrow.is_running_task(n)
-                || Self::holder_depth(&self.scopes, &self.pending_lets, n).is_some()
+            holder != Some(n)
+                && (self.borrow.is_running_task(n)
+                    || Self::holder_depth(&self.scopes, &self.borrow.pending_lets, n).is_some())
         };
         let unheld: Vec<_> = self
             .borrow
@@ -2302,6 +2352,7 @@ impl<'a> TypeChecker<'a> {
             is_unsafe: generic_func.is_unsafe,
             visibility: generic_func.visibility,
             exported: generic_func.exported,
+            without_invariant: generic_func.without_invariant,
             name: mangled_name.into(),
             generics: Vec::new(),
             params: new_params,
@@ -2491,6 +2542,7 @@ impl<'a> TypeChecker<'a> {
         let prev_fact_change_frames = std::mem::take(&mut self.fact_change_frames);
         let prev_pointer_state = self.pointer_facts_enter_body();
         self.check_atomic_contract(func);
+        self.check_atomic_clause_needed(func);
         // An atomic clause is for the race proof, not for the prover.
         let proved: Vec<Expr> = func
             .ensures
@@ -2587,7 +2639,9 @@ impl<'a> TypeChecker<'a> {
         let prev_views = std::mem::take(&mut self.borrow.views);
         let prev_foreign_views = std::mem::take(&mut self.borrow.foreign_views);
         let prev_const_views = std::mem::take(&mut self.borrow.const_views);
+        let prev_refs_to_broadcasts = std::mem::take(&mut self.borrow.refs_to_broadcasts);
         let prev_view_owners = std::mem::take(&mut self.borrow.view_owners_by_let);
+        let prev_declared_views = std::mem::take(&mut self.borrow.declared_views);
         // The borrow table too. A function's body can be checked from inside another's: a
         // generic method is checked when a call first instantiates it. The caller's borrows are
         // not the callee's, and a parameter of the same name (`self` in both) would otherwise
@@ -2596,6 +2650,7 @@ impl<'a> TypeChecker<'a> {
         let prev_borrows = self.borrow.take();
         let prev_held_by_calls = std::mem::take(&mut self.borrow.held_by_calls);
         let prev_used_later_by_calls = std::mem::take(&mut self.borrow.used_later_by_calls);
+        let prev_pending_lets = std::mem::take(&mut self.borrow.pending_lets);
         let prev_shadowed = self.borrow.take_shadowed();
         let prev_closure_copies = std::mem::take(&mut self.closure_copies);
         let prev_cancel_loops = std::mem::take(&mut self.cancel_loops);
@@ -2636,6 +2691,8 @@ impl<'a> TypeChecker<'a> {
         {
             self.consteval.add_fact(req.clone());
         }
+        let outer_invariant_goals = self.start_invariant_proofs(func);
+        let outer_secret_reads = std::mem::take(&mut self.secret_reads);
         self.start_pointer_facts(func);
         self.give_consts_their_values_in_the_contracts(&func.params);
 
@@ -2674,6 +2731,7 @@ impl<'a> TypeChecker<'a> {
         // made during a probe is not checked again.
         let speculating = std::mem::replace(&mut self.speculating, false);
         self.check_integer_literals_fit(&func.body);
+        self.check_constant_time(func);
         self.check_no_write_contract(func);
         self.check_borrow_clauses(func);
         self.check_pointer_clauses(func);
@@ -2686,23 +2744,15 @@ impl<'a> TypeChecker<'a> {
         // without one is checked here, from what is known at the end.
         if !exits && !self.speculating {
             self.prove_pointer_ensures(None, func.span, "at the end of the body");
+            self.prove_invariants_at_return(None, &func.span);
             // The `ensures` as each `return` reads them.
-            for ens in self.consteval.current_ensures.clone() {
-                if !self.prove_expr(&ens) {
-                    self.errors.error_with_code(
-                        crate::diagnostic::DiagnosticCode::E8001,
-                        format!(
-                            "Function '{}' cannot prove postcondition (ensures) at compile time",
-                            func.name
-                        ),
-                        None,
-                    );
-                }
-            }
+            self.prove_ensures(&func.name, None);
         }
         self.consteval.current_ensures = prev_ensures;
         // The end of the function's scope below must not put back its own `ensures`.
         self.consteval.hidden_parameters.clear();
+        self.end_invariant_proofs(outer_invariant_goals);
+        self.secret_reads = outer_secret_reads;
 
         // W1009: Unused function parameters. A parameter that only a contract names is used:
         // the contract is about it.
@@ -2843,10 +2893,13 @@ impl<'a> TypeChecker<'a> {
         self.borrow.views = prev_views;
         self.borrow.foreign_views = prev_foreign_views;
         self.borrow.const_views = prev_const_views;
+        self.borrow.refs_to_broadcasts = prev_refs_to_broadcasts;
         self.borrow.view_owners_by_let = prev_view_owners;
+        self.borrow.declared_views = prev_declared_views;
         self.borrow.restore(prev_borrows);
         self.borrow.held_by_calls = prev_held_by_calls;
         self.borrow.used_later_by_calls = prev_used_later_by_calls;
+        self.borrow.pending_lets = prev_pending_lets;
         self.borrow.restore_shadowed(prev_shadowed);
         self.closure_copies = prev_closure_copies;
         self.cancel_loops = prev_cancel_loops;

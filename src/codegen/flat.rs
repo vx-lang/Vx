@@ -1270,7 +1270,7 @@ pub struct SubspaceInfo {
 /// `func.func private` declaration prepended. Order is load-bearing — the emit records which of
 /// these a function called as a bitmask over this array's indices, so inserting in the middle
 /// renumbers existing entries.
-const RUNTIME_HELPERS: [(&str, &str); 32] = [
+const RUNTIME_HELPERS: [(&str, &str); 36] = [
     ("printMemrefF32", "(memref<*xf32>)"),
     ("printMemrefF64", "(memref<*xf64>)"),
     ("printMemrefI32", "(memref<*xi32>)"),
@@ -1307,6 +1307,10 @@ const RUNTIME_HELPERS: [(&str, &str); 32] = [
         "\"$vx_panic_at\"",
         "(!llvm.ptr, !llvm.ptr, i32) attributes {passthrough = [\"noreturn\", \"cold\"]}",
     ),
+    ("printMemrefI128", "(memref<*xi128>)"),
+    ("printMemrefU128", "(memref<*xi128>)"),
+    ("printMemrefI256", "(memref<*xi256>)"),
+    ("printMemrefU256", "(memref<*xi256>)"),
 ];
 
 // The helper mask is a `u64`, so the table must not grow past 64 entries.
@@ -2871,7 +2875,7 @@ impl<'a> FnEmit<'a> {
             // cuBLAS. The destination register rides the imm (see `Opcode::MatmulInto`).
             Opcode::Matmul => self.op_matmul(idx, ins),
             Opcode::MatmulInto => self.op_matmul_into(idx, ins),
-            Opcode::ElementwiseInto => self.op_elementwise_into(ins),
+            Opcode::ElementwiseInto => self.op_elementwise_into(idx, ins),
             Opcode::VectorSplat => self.op_vector_splat(idx, ins),
             Opcode::VectorInsert => self.op_vector_insert(idx, ins),
             // Store into a tensor place (no result). A scalar-element place (an `imm = 1`

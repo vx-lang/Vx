@@ -2,14 +2,14 @@
 # Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
 # See LICENSE for license information.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-"""Turns the NIST ACVP test vectors of SHA3-256, SHA3-512, SHAKE128 and SHAKE256 into the text
-records that tests/frontend/pass/packages/vx_pqc_sha3.vx reads.
+"""Turns the NIST ACVP test vectors of SHA3-224, SHA3-256, SHA3-384, SHA3-512, SHAKE128 and
+SHAKE256 into the text records that tests/frontend/pass/packages/vx_pqc_sha3.vx reads.
 
 Usage: sha3_vectors.py [--all] <folder>
 
-<folder> holds SHA3-256-2.0, SHA3-512-2.0, SHAKE-128-1.0 and SHAKE-256-1.0, each with the
-internalProjection.json of github.com/usnistgov/ACVP-Server, gen-val/json-files. run_all.sh
-downloads them.
+<folder> holds SHA3-224-2.0, SHA3-256-2.0, SHA3-384-2.0, SHA3-512-2.0, SHAKE-128-1.0 and
+SHAKE-256-1.0, each with the internalProjection.json of github.com/usnistgov/ACVP-Server,
+gen-val/json-files. run_all.sh downloads them.
 
 Without --all, the script keeps the vectors that sha3.txt holds. The padding and the block
 ends are where a sponge goes wrong, so it keeps:
@@ -30,8 +30,9 @@ Each record is one line. A number is decimal, and bytes are hex, or `-` for no b
   R <output bits> <output>          (100 lines, the results of the M record before them)
   L <algorithm> <test id> <part> <message bits> <output>
 
-The algorithms are 1 for SHA3-256, 2 for SHA3-512, 3 for SHAKE128 and 4 for SHAKE256. An L record
-repeats the bytes of <part> until the message has <message bits> bits.
+The algorithms are 1 for SHA3-256, 2 for SHA3-512, 3 for SHAKE128, 4 for SHAKE256, 5 for SHA3-224
+and 6 for SHA3-384. An L record repeats the bytes of <part> until the message has <message bits>
+bits.
 """
 import json
 import os
@@ -43,6 +44,8 @@ ALGORITHMS = [
     ("SHA3-512-2.0", 2, 576),
     ("SHAKE-128-1.0", 3, 1344),
     ("SHAKE-256-1.0", 4, 1088),
+    ("SHA3-224-2.0", 5, 1152),
+    ("SHA3-384-2.0", 6, 832),
 ]
 
 

@@ -1,0 +1,170 @@
+//===- a_private_type_or_constant_from_another_file.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A struct, an enum, a trait or a constant with no level is private to its file, as a function
+// is. A `pkg` one is visible to each file of its package. `inside.vx` is in the package `shapes`,
+// so it can name the `pkg` items of `shapes.vx`, but not the private ones. `main.vx` is in the
+// program, so it can name only the `pub` items. A name that a macro of `shapes.vx` writes has the
+// privileges of `shapes.vx`. A normal compile and a parallel compile (`-j`) give the same errors.
+// `ok.vx` names only `pub` items, and runs.
+//
+// RUN: split-file %s %t
+// RUN: not vxc --package shapes=%t/shapes %t/main.vx 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not vxc -j 4 --package shapes=%t/shapes %t/main.vx 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc --package shapes=%t/shapes %t/ok.vx 2>&1 | FileCheck %s --check-prefix=OUT
+//
+// CHECK: Error[E5005] at {{.*}}main.vx:9:1: `Secret` is private to `shapes.vx`. Write `pub trait Secret` there, so that other files can name it
+// CHECK: Error[E5005] at {{.*}}main.vx:15:4: `Secret` is private to `shapes.vx`
+// CHECK: Error[E5005] at {{.*}}main.vx:23:3: `Circle` is `pkg` in `shapes.vx`, so only the package `shapes` can name it. Write `pub struct Circle` there, so that other packages can name it
+// CHECK: Error[E5005] at {{.*}}main.vx:23:20: `Circle` is `pkg` in `shapes.vx`
+// CHECK: Error[E5005] at {{.*}}main.vx:24:19: `Hidden` is private to `shapes.vx`. Write `pub enum Hidden` there
+// CHECK: Error[E5005] at {{.*}}main.vx:26:5: `Hidden` is private to `shapes.vx`
+// CHECK: Error[E5005] at {{.*}}main.vx:30:11: `Corner` is private to `shapes.vx`. Write `pub struct Corner` there
+// CHECK: Error[E5005] at {{.*}}main.vx:32:26: `LIMIT` is `pkg` in `shapes.vx`, so only the package `shapes` can name it. Write `pub const LIMIT` there
+// CHECK: Error[E5005] at {{.*}}main.vx:31:25: `Corner` is private to `shapes.vx`
+// CHECK: Error[E5005] at {{.*}}inside.vx:7:3: `Corner` is private to `shapes.vx`
+// CHECK: Error[E5005] at {{.*}}inside.vx:7:20: `Corner` is private to `shapes.vx`
+// CHECK: Error[E5005] at {{.*}}inside.vx:8:9: `SEED` is private to `shapes.vx`. Write `pub const SEED` there
+// CHECK: 12 error(s) emitted
+//
+// OUT: {{^}}area 9, sides 4, flat 1, corner 5{{$}}
+
+//--- shapes/shapes.vx
+pub struct Square {
+  pub side : i64,
+}
+
+pkg struct Circle {
+  pub radius : i64,
+}
+
+struct Corner {
+  pub x : i64,
+}
+
+pub enum Kind {
+  Flat,
+  Round,
+}
+
+enum Hidden {
+  Inside,
+}
+
+pub trait Area {
+  fn area(self : &Self) -> i64;
+}
+
+trait Secret {
+  fn secret(self : &Self) -> i64;
+}
+
+pub const SIDES : i64 = 4;
+
+pkg const LIMIT : i64 = 100;
+
+const SEED : i64 = 7;
+
+impl Circle {
+  pub fn unit() -> Circle {
+    return Circle {
+      radius : 1
+    };
+  }
+}
+
+impl Area for Square {
+  fn area(self : &Square) -> i64 {
+    return self.side * self.side;
+  }
+}
+
+// The body names `Corner` and `SEED`, so it has the privileges of this file.
+macro_rules corner_x {
+  () => {
+    Corner {
+      x : SEED - 2
+    }.x
+  };
+}
+
+// The caller gives the name of the type, so the name has the privileges of the caller.
+macro_rules x_of {
+  ($t : ident) => {
+    $t {
+      x : 6
+    }.x
+  };
+}
+
+//--- shapes/inside.vx
+import shapes::shapes;
+
+pub fn inside() -> i64 {
+  let c = Circle {
+    radius : LIMIT
+  };
+  let k : Corner = Corner {
+    x : SEED
+  };
+  return c.radius + k.x;
+}
+
+//--- main.vx
+import std::vec;
+import shapes::shapes;
+import shapes::inside;
+
+struct Mine {
+  n : i64,
+}
+
+impl Secret for Mine {
+  fn secret(self : &Mine) -> i64 {
+    return self.n;
+  }
+}
+
+fn total<T : Secret>(t : &T) -> i64 {
+  return t.secret();
+}
+
+fn main() -> i32 {
+  let s = Square {
+    side : SIDES
+  };
+  let c : Circle = Circle::unit();
+  let h = Hidden::Inside;
+  let n = match h {
+    Hidden::Inside => {
+      1i64
+    }
+  };
+  let v = Vec<Corner>::new();
+  let x = corner_x!() + x_of!(Corner);
+  return (s.area() + n + LIMIT + x + inside()) as i32;
+}
+
+//--- ok.vx
+import shapes::shapes;
+
+fn main() -> i32 {
+  let s = Square {
+    side : 3
+  };
+  let k = Kind::Flat;
+  let flat = match k {
+    Kind::Flat => {
+      1
+    }
+    Kind::Round => {
+      2
+    }
+  };
+  println!("area {}, sides {}, flat {}, corner {}", s.area(), SIDES, flat, corner_x!());
+  return 0;
+}

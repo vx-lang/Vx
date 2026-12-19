@@ -244,7 +244,8 @@ impl<'a> TypeChecker<'a> {
                 self.borrow.add_back(given);
                 self.settle_mut_borrow_call(expr, before);
                 // `check_statement` asks this of every other statement.
-                self.check_frame_escape(s);
+                let value_ty = (!*has_semi).then(|| ret_ty.clone());
+                self.check_frame_escape(s, value_ty.as_ref());
             } else {
                 let expected_ret = self.current_return_type.clone().unwrap_or(Type::Tensor(
                     ElementType::F32,
@@ -283,7 +284,7 @@ impl<'a> TypeChecker<'a> {
                 self.hold_borrows_of_stored_value_to(holder.as_deref(), value, &ty);
             }
             self.expected_type = outer;
-            self.check_frame_escape_of_a_block_value(value);
+            self.check_frame_escape_of_a_block_value(value, &ty);
             value_expr = Some((value, ty.clone()));
             ty
         });
@@ -385,7 +386,11 @@ impl<'a> TypeChecker<'a> {
         }
         let ty = match expr {
             Expr::Identifier(..) => self.check_identifier_expr(expr, consume),
-            Expr::EnumVariant(..) => self.check_enumvariant_expr(expr, consume),
+            Expr::EnumVariant(..) => {
+                let ty = self.check_enumvariant_expr(expr, consume);
+                self.prove_invariants_of_parts(expr);
+                ty
+            }
             Expr::Number(n) => self.check_number_literal(n),
             Expr::StringLiteral(StringLiteralExpr { .. }) => Type::Pointer(
                 Box::new(Type::Scalar(ElementType::I8)),
@@ -409,7 +414,9 @@ impl<'a> TypeChecker<'a> {
             }
             Expr::If(..) => {
                 self.value_unused = value_unused;
-                self.check_if_expr(expr, consume)
+                let ty = self.check_if_expr(expr, consume);
+                self.note_a_value_into_its_own_blocks(expr, &ty);
+                ty
             }
             Expr::SizeOf(..) => Type::Scalar(ElementType::I64),
             // A join that the check already wrote: a read of the handle.
@@ -488,20 +495,29 @@ impl<'a> TypeChecker<'a> {
             Expr::Dereference(..) => self.check_dereference_expr(expr, consume),
             Expr::UnsafeBlock(..) => {
                 self.value_unused = value_unused;
-                self.check_unsafeblock_expr(expr, consume)
+                let ty = self.check_unsafeblock_expr(expr, consume);
+                self.note_a_value_into_its_own_blocks(expr, &ty);
+                ty
             }
             Expr::TaskBlock(..) => {
                 self.value_unused = value_unused;
                 self.check_task_block_expr(expr, consume)
             }
-            Expr::StructInit(..) => self.check_structinit_expr(expr, consume),
+            Expr::StructInit(..) => {
+                let ty = self.check_structinit_expr(expr, consume);
+                self.prove_invariant_of_a_struct_literal(expr, &ty);
+                self.prove_invariants_of_parts(expr);
+                ty
+            }
             Expr::Grad(..) => self.check_grad_expr(expr),
             Expr::Vjp(..) => self.check_vjp_expr(expr),
             Expr::Jvp(..) => self.check_jvp_expr(expr),
             Expr::Range(..) => self.check_range_expr(expr),
             Expr::Match(..) => {
                 self.value_unused = value_unused;
-                self.check_match_expr(expr, consume)
+                let ty = self.check_match_expr(expr, consume);
+                self.note_a_value_into_its_own_blocks(expr, &ty);
+                ty
             }
             Expr::VecMacro(..) => self.check_vecmacro_expr(expr),
             Expr::Closure(..) => {
@@ -527,7 +543,7 @@ impl<'a> TypeChecker<'a> {
                     if precisions.get(i).copied().flatten().is_some() {
                         self.check_print_precision_operand(arg, &ty);
                     }
-                    Self::prepare_print_operand(arg, &ty);
+                    Self::prepare_print_operand(arg, &ty, false);
                 }
                 Type::Scalar(ElementType::I32) // Assuming print returns 0 as i32 for C compatibility
             }
@@ -545,7 +561,7 @@ impl<'a> TypeChecker<'a> {
                     if precisions.get(i).copied().flatten().is_some() {
                         self.check_print_precision_operand(arg, &ty);
                     }
-                    Self::prepare_print_operand(arg, &ty);
+                    Self::prepare_print_operand(arg, &ty, false);
                 }
                 Type::Scalar(ElementType::I32)
             }

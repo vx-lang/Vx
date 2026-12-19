@@ -1,0 +1,42 @@
+//===- type_invariant_facts_in_another_file_that_do_not_hold.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc --package tests=tests %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not vxc -j 2 --package tests=tests %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: Error[E8001] {{.*}} Function '_a_vec_can_be_empty' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_vec_can_be_full' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_an_interval_can_have_one_value' cannot prove postcondition
+//
+// Code in this file gets the invariants of `Vec` and `Interval` as facts, and no more. Each
+// `ensures` below asks for more than the invariant gives, so the prover refuses it.
+import std::vec;
+import tests::modules::interval_with_an_invariant;
+
+fn _a_vec_can_be_empty(v : &Vec<i64>) -> i32
+ensures return >= 1i32 {
+  return v.len();
+}
+
+fn _a_vec_can_be_full(v : &Vec<i64>) -> i32
+ensures return == 1i32 {
+  if v.len() < v.capacity() {
+    return 1i32;
+  }
+  return 0i32;
+}
+
+fn _an_interval_can_have_one_value(i : &Interval) -> i32
+ensures return == 1i32 {
+  if i.lo < i.hi {
+    return 1i32;
+  }
+  return 0i32;
+}
+
+fn main() -> i32 {
+  return 0;
+}

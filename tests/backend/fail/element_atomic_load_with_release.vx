@@ -8,9 +8,8 @@
 // A load of a tensor element cannot use the Release ordering, so it stops the program, as
 // `AtomicI32::load` does.
 //
-// RUN: not vxc %s --run 2>&1 | FileCheck %s
+// RUN: not vxc %s --run 2>&1 | FileCheck %s --implicit-check-not="after"
 // CHECK: atomic load: the ordering cannot be Release or AcqRel
-// CHECK-NOT: after
 import core::sync::atomic;
 
 fn main() -> i32 {

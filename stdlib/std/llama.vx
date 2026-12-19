@@ -34,14 +34,14 @@ extern {
   pub fn vx_get_llama_config() -> *mut i32;
 }
 
-struct LlamaConfig {
-  dim : i32,
-  hidden_dim : i32,
-  n_layers : i32,
-  n_heads : i32,
-  n_kv_heads : i32,
-  vocab_size : i32,
-  seq_len : i32
+pub struct LlamaConfig {
+  pub dim : i32,
+  pub hidden_dim : i32,
+  pub n_layers : i32,
+  pub n_heads : i32,
+  pub n_kv_heads : i32,
+  pub vocab_size : i32,
+  pub seq_len : i32
 }
 
 impl LlamaConfig {
@@ -68,19 +68,19 @@ impl LlamaConfig {
   }
 }
 
-struct TransformerWeightOffsets {
-  token_embedding_table: i32,
-  rms_att_weight: i32,
-  wq: i32,
-  wk: i32,
-  wv: i32,
-  wo: i32,
-  rms_ffn_weight: i32,
-  w1: i32,
-  w2: i32,
-  w3: i32,
-  rms_final_weight: i32,
-  wcls: i32
+pub struct TransformerWeightOffsets {
+  pub token_embedding_table : i32,
+  pub rms_att_weight : i32,
+  pub wq : i32,
+  pub wk : i32,
+  pub wv : i32,
+  pub wo : i32,
+  pub rms_ffn_weight : i32,
+  pub w1 : i32,
+  pub w2 : i32,
+  pub w3 : i32,
+  pub rms_final_weight : i32,
+  pub wcls : i32
 }
 
 impl TransformerWeightOffsets {
@@ -187,7 +187,7 @@ impl TransformerWeightOffsets {
   }
 }
 
-struct Tokenizer {
+pub struct Tokenizer {
   ptr : *mut i8,
 
   invariant true,

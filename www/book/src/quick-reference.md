@@ -20,6 +20,9 @@ when writing Vx with Rust habits.
 - `struct Point { x : i64, y : i64 }`, built with `Point { x : 1, y : 2 }`. Directly before a
   block, as in the condition of an `if`, put a struct literal in parentheses:
   `if (Point { x : 1, y : 2 }).x > 0 { .. }`. There, `if ok {}` is a name and an empty block.
+- An item or a field without `pub` is private to its file:
+  `pub struct Point { pub x : i64, pub get y : i64 }`. Other files can read and change `x`, and
+  only read `y`.
 - `enum Shape { Square(i64), Rect(i64, i64) }`, built with `Shape::Square(3)`.
 - `trait Describe { fn size(self : &Self) -> i64; }`. A trait method can have a default body.
 - `impl Point { .. }` and `impl Describe for Shape { .. }`. Each method writes its receiver's

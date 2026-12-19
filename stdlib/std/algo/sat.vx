@@ -21,7 +21,7 @@ import std::string;
 import std::vec;
 
 /// The answer of `Solver::solve`.
-enum Answer {
+pub enum Answer {
   // Each clause holds for the values that `Solver::value` reads.
   Sat,
   // No values make each clause hold, with the assumptions of `Solver::set_assumptions` true.
@@ -33,7 +33,7 @@ enum Answer {
 impl Copy for Answer {}
 
 /// Why `Solver::search` stopped.
-enum Stop {
+pub enum Stop {
   // Each variable has a value, and no clause is false. `Solver::finish` keeps the values.
   Full,
   // A variable of `Solver::watch_value` got a value since the last stop, and no clause is false.
@@ -51,19 +51,19 @@ impl Copy for Stop {}
 /// The words before the literals of each clause in `Solver::clause_words`: the number of
 /// literals, the flags, the LBD (the number of decision levels in the clause) and the LRAT id. Bit
 /// 1 of the flags says that the solver learned the clause.
-const CLAUSE_HEADER : i32 = 4;
-const HEADER : i32 = CLAUSE_HEADER;
+pub const CLAUSE_HEADER : i32 = 4;
+pub const HEADER : i32 = CLAUSE_HEADER;
 const LEARNT : i32 = 1;
 const DELETED : i32 = 2;
 // A clause of hyper-binary resolution, and whether a conflict used it since the last reduction.
 const HYPER : i32 = 4;
 const USED : i32 = 8;
 // The value of a literal.
-const TRUE : i8 = 1i8;
-const FALSE : i8 = -1i8;
+pub const TRUE : i8 = 1i8;
+pub const FALSE : i8 = -1i8;
 const UNSET : i8 = 0i8;
 // No clause: the reason of a decision, and the result of `propagate` without a conflict.
-const NONE : i32 = -1;
+pub const NONE : i32 = -1;
 // Learned clauses with an LBD this low stay. Higher LBDs above 64 count as 64.
 const KEEP_LBD : i32 = 2;
 const MAX_LBD : i32 = 64;
@@ -95,7 +95,7 @@ fn push_decimal(out : &mut Vec<u8>, v : i64) -> void {
 
 /// A SAT solver. A variable is a number from 1, and a literal is `v` for variable `v` or `-v`
 /// for its negation, as in the DIMACS format.
-struct Solver {
+pub struct Solver {
   // False once the clauses contradict each other.
   ok : bool,
   // For each literal: TRUE, FALSE or UNSET. Literal `2 * x` is variable `x + 1`, and literal

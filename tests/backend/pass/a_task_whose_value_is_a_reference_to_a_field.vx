@@ -1,0 +1,82 @@
+//===- a_task_whose_value_is_a_reference_to_a_field.vx ----------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A task gives a shared reference to a number: a field of a struct, a variable from outside the
+// task, a `let mut` variable, or one of two. The AST code generator keeps such a struct as a value,
+// so `&s.b` is a copy of the field on the task's stack, gone after the task ends. The task gives
+// the number instead, and the code after the `spawn` keeps it. A `&mut` reference still writes the
+// variable.
+//
+// RUN: vxc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}6 3 5 7{{$}}
+// CHECK-NEXT: {{^}}9{{$}}
+// CHECK-NEXT: {{^}}12{{$}}
+
+import core::convert;
+
+struct Pair {
+  a : i64,
+  b : i64,
+}
+
+fn main() -> i32 {
+  let s = Pair {
+    a: 5,
+    b: 6
+  };
+  let x : i64 = 3;
+  let mut m : i64 = 1;
+  let mut y : i64 = 0;
+  y = y + 7;
+  let first = x > 1;
+  tasks {
+    let field = spawn {
+      &s.b
+    };
+    let outside = spawn {
+      &x
+    };
+    let chosen = spawn {
+      if first {
+        &s.a
+      } else {
+        &x
+      }
+    };
+    let mutable = spawn {
+      &y
+    };
+    let changed = spawn {
+      &mut m
+    };
+    let a = field.join();
+    let b = outside.join();
+    let c = chosen.join();
+    let e = mutable.join();
+    let d = changed.join();
+    *d = 9;
+    println!("{} {} {} {}", *a, *b, *c, *e);
+  };
+  println!("{}", m);
+  // A struct of each pass of a loop.
+  let mut total : i64 = 0;
+  for i in 0..3 {
+    let p = Pair {
+      a: i64::from(i),
+      b: 4
+    };
+    tasks {
+      let h = spawn {
+        &p.b
+      };
+      total = total + *h.join();
+    };
+  }
+  println!("{}", total);
+  return 0;
+}

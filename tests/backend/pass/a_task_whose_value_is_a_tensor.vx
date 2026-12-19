@@ -1,0 +1,50 @@
+//===- a_task_whose_value_is_a_tensor.vx ------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A task gives a tensor as its value: one that it makes, one that it moves in, and one that a
+// call gives. After the join, `main` owns the tensor. The test
+// tests/optimizations/pass/a_tensor_that_a_task_gives_is_freed_after_the_join.mlr checks the free.
+//
+// RUN: vxc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}5 5 6 7{{$}}
+// CHECK-NEXT: {{^}}8 2{{$}}
+
+fn add_one(t : Tensor<i64, [?]>) -> Tensor<i64, [?]> {
+  return t + 1;
+}
+
+fn main() -> i32 {
+  let moved = Tensor<i64, [?]>::fill([4], 6);
+  let given = Tensor<i64, [?]>::fill([4], 6);
+  tasks {
+    let made = spawn {
+      Tensor<i64, [?]>::fill([4], 5)
+    };
+    let fixed = spawn {
+      Tensor<i64, [4]>::fill(5)
+    };
+    let mover = spawn {
+      moved
+    };
+    let caller = spawn {
+      add_one(given)
+    };
+    let a = made.join();
+    let b = fixed.join();
+    let c = mover.join();
+    let d = caller.join();
+    println!("{} {} {} {}", a[0], b[3], c[1], d[2]);
+    let changed = spawn {
+      Tensor<i64, [?]>::fill([4], 2)
+    };
+    let mut e = changed.join();
+    e[0] = 8;
+    println!("{} {}", e[0], e[1]);
+  };
+  return 0;
+}

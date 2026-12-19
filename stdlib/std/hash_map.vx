@@ -85,7 +85,7 @@ struct MapEntry<K, V> {
 /// one window, and each search for them compares more keys. A map counts the keys that went into
 /// a window with a key of the same 7 bits, or past the first window of their search. When more
 /// than 1 key in 8 did, the map takes new seeds and puts each key in its new place.
-struct HashMap<K, V> {
+pub struct HashMap<K, V> {
   // The control bytes, one for each slot, and then a copy of the first 16, so that a window of
   // 16 slots that starts near the end can be read in one load.
   ctrl : *mut u8,
@@ -498,7 +498,7 @@ fn map_next_full<K, V>(map : &HashMap<K, V>, at : i32) -> i32 {
 }
 
 /// An iterator over the keys of a map. `HashMap::keys` makes one.
-struct MapKeys<K, V> {
+pub struct MapKeys<K, V> {
   map : &HashMap<K, V>,
   at : i32,
 }
@@ -518,7 +518,7 @@ impl<K, V> Iterator for MapKeys<K, V> {
 }
 
 /// An iterator over the values of a map. `HashMap::values` makes one.
-struct MapValues<K, V> {
+pub struct MapValues<K, V> {
   map : &HashMap<K, V>,
   at : i32,
 }

@@ -8,7 +8,7 @@
 // Declares a type with an invariant and three macros. The code that the macros write has
 // errors when another file calls them.
 
-struct Token {
+pub struct Token {
   invariant true,
 }
 

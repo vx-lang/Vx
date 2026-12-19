@@ -18,7 +18,9 @@ import core::sync::atomic;
 // `counts` gets atomic adds in the kernel, and `keys` is only read.
 // CHECK-DAG: func.func @histogram(%arg0: memref<?xi32> {vx.align = 16 : i64}, %arg1: memref<?xi32> {llvm.readonly, vx.align = 16 : i64}, %arg2: i32)
 // CHECK-DAG: vx.arg_access = ["", "readonly", ""]
-pub fn histogram(counts : &Tensor<u32, [?], Memory::HBM>, keys : &Tensor<u32, [?], Memory::HBM>, n : i32) -> void {
+pub fn histogram(counts : &Tensor<u32, [?], Memory::HBM>, keys : &Tensor<u32, [?], Memory::HBM>, n : i32) -> void
+ensures atomic(counts)
+{
   spawn on(Topology::Device) {
     for b in 0..(n + 255) / 256 across blocks {
       for l in 0..256 across lanes {
@@ -34,14 +36,18 @@ pub fn histogram(counts : &Tensor<u32, [?], Memory::HBM>, keys : &Tensor<u32, [?
 }
 
 // CHECK-DAG: func.func @count_one(%arg0: memref<?xi32>, %arg1: i32) attributes {vx.private} {
-fn count_one(counts : &Tensor<u32, [?]>, bin : i32) -> void {
+fn count_one(counts : &Tensor<u32, [?]>, bin : i32) -> void
+ensures atomic(counts)
+{
   let _old = atomic_fetch_add_u32(counts, bin, 1u32, AtomicOrdering::Relaxed);
   return;
 }
 
 // It calls a function that changes `counts`, so it changes `counts` too.
 // CHECK-DAG: func.func @count_two(%arg0: memref<?xi32>) attributes {vx.private} {
-fn count_two(counts : &Tensor<u32, [?]>) -> void {
+fn count_two(counts : &Tensor<u32, [?]>) -> void
+ensures atomic(counts)
+{
   count_one(counts, 0);
   count_one(counts, 1);
   return;

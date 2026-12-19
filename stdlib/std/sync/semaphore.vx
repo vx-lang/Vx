@@ -31,7 +31,7 @@ import std::sync::wait;
 import std::time;
 
 /// Why an `acquire` gave no `Permit`.
-enum AcquireError {
+pub enum AcquireError {
   // The `tasks` block of this task was cancelled.
   Cancelled,
   // The time limit of `acquire_for` ran out.
@@ -39,7 +39,7 @@ enum AcquireError {
 }
 
 /// A number of permits that tasks share. Share it with `&` between tasks.
-struct Semaphore {
+pub struct Semaphore {
   // The permits that no `Permit` holds now.
   permits : AtomicI64,
   // The threads that sleep on `permits`, so that a drop with no sleeper costs no call.
@@ -59,7 +59,7 @@ impl HostOnly for Semaphore {}
 impl HostOnly for Permit {}
 
 /// One permit of a `Semaphore`. Its drop gives the permit back.
-struct Permit {
+pub struct Permit {
   semaphore : &Semaphore,
 }
 
