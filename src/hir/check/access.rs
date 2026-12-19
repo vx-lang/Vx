@@ -957,7 +957,11 @@ impl<'a> TypeChecker<'a> {
             }
             return;
         };
-        if path.iter().any(|p| p.starts_with('[')) || self.drops_glue(ty).is_empty() {
+        // A field with nothing to drop is copied, unless it is a struct or an enum that holds
+        // a `&mut`: a copy of it would give two `&mut` to one place.
+        let moves = !self.drops_glue(ty).is_empty()
+            || ty.is_linear() && self.type_holds_a_mut_reference(ty);
+        if path.iter().any(|p| p.starts_with('[')) || !moves {
             return;
         }
         let place = Self::field_place(&root, &path);
