@@ -393,6 +393,81 @@ fn the_program_needs_the_runtime_by_its_soname() {
     );
 }
 
+/// lld drops a library that only satisfies another needed shared library's symbols. The shim
+/// records its own dependency on the runner utils, so a narrow tensor print links and runs with
+/// lld as well as GNU ld.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_narrow_tensor_print_links_and_runs_with_lld() {
+    if !Command::new("ld.lld")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        eprintln!("skipping: ld.lld is not installed");
+        return;
+    }
+
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = empty_dir("emit_exe_lld_narrow_print");
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/backend/pass/tensor_print_narrow.vx");
+    let real_clang = std::env::var("CLANG_PATH").unwrap_or_else(|_| "clang".to_string());
+    let wrapper = dir.join("clang-lld");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nexec '{}' -fuse-ld=lld \"$@\"\n",
+            real_clang.replace('\'', "'\\''")
+        ),
+    )
+    .unwrap();
+    let mut permissions = std::fs::metadata(&wrapper).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&wrapper, permissions).unwrap();
+
+    let built = Command::new(env!("CARGO_BIN_EXE_vxc"))
+        .current_dir(&dir)
+        .args([
+            "--action",
+            "emit-exe",
+            source.to_str().unwrap(),
+            "-o",
+            "narrow",
+        ])
+        .env("CLANG_PATH", &wrapper)
+        .output()
+        .expect("failed to run vxc");
+    assert!(
+        built.status.success(),
+        "vxc failed: {}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+
+    let ran = Command::new(dir.join("narrow"))
+        .output()
+        .expect("the program did not start");
+    assert!(
+        ran.status.success(),
+        "the program failed: {}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&ran.stdout);
+    let compact: String = stdout.split_whitespace().collect::<Vec<_>>().join(" ");
+    for expected in [
+        "[[7, -3], [100, -128]]",
+        "[[7, 200], [3, 120]]",
+        "[[300, -3], [100, -32768]]",
+        "[[300, 40000], [100, 5]]",
+    ] {
+        assert!(
+            compact.contains(expected),
+            "the output does not contain '{expected}':\n{stdout}"
+        );
+    }
+}
+
 /// Without `-o`, the program gets the name of its source without the extension.
 #[test]
 fn without_minus_o_the_program_is_named_after_its_source() {

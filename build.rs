@@ -151,6 +151,18 @@ fn xpu_root() -> Option<XpuToolchain> {
     None
 }
 
+/// The directory LLVM installs its runtime libraries in, or `None` if `llvm-config` cannot say.
+fn llvm_libdir() -> Option<PathBuf> {
+    let llvm_config = env::var("LLVM_CONFIG_PATH").unwrap_or_else(|_| "llvm-config".to_string());
+    let out = Command::new(&llvm_config).arg("--libdir").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let dir = String::from_utf8(out.stdout).ok()?;
+    let dir = dir.trim();
+    (!dir.is_empty()).then(|| PathBuf::from(dir))
+}
+
 fn main() {
     // Cargo's jobserver holds the job tokens of the `-j` limit. Cargo, rustc and build
     // scripts take a token for each job they run. It is `None` outside Cargo.
@@ -220,6 +232,34 @@ fn main() {
             // Otherwise the library records this OUT_DIR as the path it lives at, and every
             // program linked against it looks for the build machine's directory.
             cmd.arg("-Wl,-install_name,@rpath/libvx_mlir_shims.dylib");
+        } else if cfg!(target_os = "linux") {
+            // Without a SONAME, GNU ld records the link path (a relative build
+            // directory) in every program's DT_NEEDED entry.
+            cmd.arg(format!(
+                "-Wl,-soname,{}vx_mlir_shims{}",
+                std::env::consts::DLL_PREFIX,
+                std::env::consts::DLL_SUFFIX
+            ));
+            // The shim calls the half-precision printers in the runner utils. lld does not
+            // resolve a needed shared library's undefined symbols through another library on
+            // the executable's link line, so record the dependency in the shim itself. The
+            // executable's RUNPATH does not apply to the shim's DT_NEEDED entry, so the shim
+            // gets its own rpath: the LLVM directory in a checkout, or the bundled directory
+            // in an installed toolchain.
+            if let Some(libdir) = llvm_libdir() {
+                let runner = libdir.join(format!(
+                    "{}mlir_runner_utils{}",
+                    std::env::consts::DLL_PREFIX,
+                    std::env::consts::DLL_SUFFIX
+                ));
+                if runner.exists() {
+                    cmd.args(["-Wl,--no-as-needed", "-Wl,--allow-shlib-undefined"]);
+                    cmd.arg(&runner);
+                    cmd.arg(format!("-Wl,-rpath,{}", libdir.display()));
+                    cmd.arg("-Wl,-rpath,$ORIGIN/../llvm/lib");
+                    cmd.arg("-Wl,--as-needed");
+                }
+            }
         }
         cmd.args(["-o", shim_path.to_str().unwrap()]);
         match cmd.status() {
