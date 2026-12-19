@@ -555,6 +555,7 @@ pub unsafe extern "C" fn vx_task_start_at(
     let put_aside = deadlines_for_a_task();
     let thread_done = Arc::new(AtomicI64::new(0));
     let done = thread_done.clone();
+    let pinned = sched::vx_task_pinned() != 0;
     crate::ffi::wait::thread_started();
     let started = TASK_THREADS.run(
         Box::new(move |ready: &dyn Fn()| {
@@ -569,6 +570,7 @@ pub unsafe extern "C" fn vx_task_start_at(
                 ..TaskLocals::default()
             };
             locals.swap_with_thread();
+            sched::set_pinned(pinned);
             let fiber = crate::ffi::tsan::TaskFiber::start();
             run(task_env.0);
             // The end of the task happens before its join.
