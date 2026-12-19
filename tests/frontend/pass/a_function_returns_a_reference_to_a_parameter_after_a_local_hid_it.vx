@@ -1,0 +1,71 @@
+//===- a_function_returns_a_reference_to_a_parameter_after_a_local_hid_it.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=declined
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// A local hides a parameter of the same name only in its own block. After the block, `&p.n`
+// borrows the parameter again, which the caller owns. A parameter of a closure, or of a generic
+// function that the checker checks at its first call, is a parameter too, even when a local of
+// the caller hides one of the same name.
+
+struct S {
+  n : i64,
+}
+
+fn after_a_block(p : &S, c : bool) -> &i64 {
+  if c {
+    let p = S {
+      n : 22
+    };
+    println!("in the block: {}", p.n);
+  }
+  return &p.n;
+}
+
+fn a_closure_parameter(p : &S) -> i64 {
+  let get = |p : &S| -> &i64 {
+    return &p.n;
+  };
+  return *get(p);
+}
+
+fn n_of<T>(p : &S, t : T) -> &i64 {
+  return &p.n;
+}
+
+fn a_generic_call(p : &S) -> i64 {
+  let p = S {
+    n : 5
+  };
+  return *n_of(&p, 1);
+}
+
+fn the_parameter_again(x : &i64) -> &i64 {
+  let x = x;
+  return x;
+}
+
+// CHECK: {{^}}in the block: 22{{$}}
+// CHECK-NEXT: {{^}}1 7 1 5{{$}}
+fn main() -> i32 {
+  let s = S {
+    n : 1
+  };
+  let t = S {
+    n : 7
+  };
+  let a = 1i64;
+  println!(
+    "{} {} {} {}",
+    *after_a_block(&s, true),
+    a_closure_parameter(&t),
+    *the_parameter_again(&a),
+    a_generic_call(&s)
+  );
+  return 0;
+}

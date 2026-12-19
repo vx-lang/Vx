@@ -120,6 +120,10 @@ pub(crate) struct BorrowCx {
     /// borrow made in a block inside the value, `if c { &mut x } else { .. }`, outlives that block.
     /// The value holds what it borrows while the rest of it is checked.
     pub(crate) pending_lets: Vec<(String, usize)>,
+    /// Each parameter that a variable of the same name hides now, with the depth of the
+    /// variable's scope (`scopes.len()` at its declaration). `&x` then borrows the variable,
+    /// which is local, and not the value of the caller.
+    pub(crate) hidden_params: Vec<(Symbol, usize)>,
 }
 
 /// What a call uses after its arguments run, so an argument must not assign it. Each place is
@@ -251,6 +255,7 @@ impl Default for BorrowCx {
             held_by_calls: Vec::new(),
             used_later_by_calls: Vec::new(),
             pending_lets: Vec::new(),
+            hidden_params: Vec::new(),
             shadowed: Vec::new(),
             borrowers_ever: HashMap::new(),
             drops: Default::default(),

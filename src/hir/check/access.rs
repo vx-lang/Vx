@@ -2584,7 +2584,7 @@ impl<'a> TypeChecker<'a> {
                     if let Some(provenance) = self.borrow.foreign_views.get(base.as_str()) {
                         return *provenance;
                     }
-                    match self.borrow.current_params.get(base.as_str()) {
+                    match self.visible_parameter(base.as_str()) {
                         Some(pty) if Self::is_ref_type(pty) => Some(RefProvenance::External),
                         _ => Some(RefProvenance::Local(self.frame_depth_of(&base))),
                     }
@@ -2600,7 +2600,7 @@ impl<'a> TypeChecker<'a> {
             // whatever provenance we recorded at its `let`. An untracked reference identifier is
             // left unresolved (`None`) rather than guessed, to avoid false escapes.
             Expr::Identifier(id) => {
-                if let Some(pty) = self.borrow.current_params.get(id.name.as_ref()) {
+                if let Some(pty) = self.visible_parameter(id.name.as_ref()) {
                     if Self::is_ref_type(pty) {
                         return Some(RefProvenance::External);
                     }

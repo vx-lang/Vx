@@ -1,0 +1,92 @@
+//===- a_function_returns_a_reference_to_a_local_that_hides_a_parameter.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// After `let x = 22i64;`, the name `x` means the local, not the parameter `x`. So `return &x`
+// returns a reference into the function's own stack frame, which is gone after the return.
+
+struct S {
+  n : i64,
+}
+
+// CHECK: Error[E4005] {{.*}}:[[@LINE+3]]:3: this returns a value that points into this function's stack frame.
+fn a_local_number(x : &i64) -> &i64 {
+  let x = 22i64;
+  return &x;
+}
+
+// CHECK: Error[E4005] {{.*}}:[[@LINE+4]]:3: this returns a value that points into this function's stack frame.
+fn a_local_reference(x : &i64) -> &i64 {
+  let y = 22i64;
+  let x = &y;
+  return x;
+}
+
+// CHECK: Error[E4005] {{.*}}:[[@LINE+5]]:3: this returns a value that points into this function's stack frame.
+fn a_field_of_a_local(p : &S) -> &i64 {
+  let p = S {
+    n : 22
+  };
+  return &p.n;
+}
+
+// CHECK: Error[E4005] {{.*}}:[[@LINE+4]]:5: this returns a value that points into this function's stack frame.
+fn a_local_in_a_block(x : &i64, c : bool) -> &i64 {
+  if c {
+    let x = 22i64;
+    return &x;
+  }
+  return x;
+}
+
+// CHECK: Error[E4005] {{.*}}:[[@LINE+5]]:3: this returns a value that points into this function's stack frame.
+fn a_row_of_a_local(t : &Tensor<i32, [2, 4]>) -> &Tensor<i32, [4]> {
+  let m = Tensor<i32, [2, 4]>::fill(3);
+  let t = &m;
+  let v = &t[1];
+  return v;
+}
+
+// The closure gets its own error too: `&x` points into its copy of `x`.
+// CHECK: Error[E4005] {{.*}}:[[@LINE+5]]:5: this returns a value that points into this function's stack frame.
+// CHECK: Error[E4005] {{.*}}:[[@LINE+3]]:13: this closure returns a value that points into the closure's own call
+fn a_closure_that_uses_the_local(x : &i64) -> i64 {
+  let x = 22i64;
+  let get = || -> &i64 {
+    return &x;
+  };
+  return *get();
+}
+
+// The checker checks the methods after the functions.
+struct W {
+  n : i64,
+}
+
+impl W {
+  // CHECK: Error[E4005] {{.*}}:[[@LINE+3]]:5: this returns a value that points into this function's stack frame.
+  fn a_method(self : &Self, x : &i64) -> &i64 {
+    let x = 22i64;
+    return &x;
+  }
+}
+
+fn main() -> i32 {
+  let a = 1i64;
+  let s = S {
+    n : 1
+  };
+  let t = Tensor<i32, [2, 4]>::fill(1);
+  let w = W {
+    n : 1
+  };
+  println!("{} {} {}", *a_local_number(&a), *a_local_reference(&a), *a_field_of_a_local(&s));
+  println!("{} {}", *a_local_in_a_block(&a, true), a_row_of_a_local(&t)[0]);
+  println!("{} {}", a_closure_that_uses_the_local(&a), *w.a_method(&a));
+  return 0;
+}

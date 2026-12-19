@@ -2427,6 +2427,11 @@ impl<'a> TypeChecker<'a> {
                 self.borrow
                     .current_params
                     .extend(cloned_params.iter().cloned());
+                // A parameter of the closure is a parameter, not a variable that hides one.
+                let depth = self.scopes.len();
+                self.borrow.hidden_params.retain(|(n, d)| {
+                    *d != depth || !cloned_params.iter().any(|(p, _)| p.as_ref() == n.as_ref())
+                });
                 let mut b = e.body.clone();
                 // A closure is a function, so its body starts a fresh compile-time context.
                 // `comptime` directly inside `comptime` is the thing being refused; a lambda

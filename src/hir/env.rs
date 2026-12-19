@@ -1232,6 +1232,7 @@ impl<'a> TypeChecker<'a> {
             declared_here = vars.into_keys().collect();
         }
         self.show_hidden_parameters_again(depth);
+        self.borrow.hidden_params.retain(|(_, d)| *d < depth);
         self.borrow.moved_vars.pop();
         self.borrow.mutable_vars.pop();
         self.borrow.bound_behind_ref.pop();
@@ -1398,6 +1399,11 @@ impl<'a> TypeChecker<'a> {
     pub fn insert(&mut self, name: String, ty: Type) {
         self.refuse_a_variable_with_an_extent_name(&name);
         self.rename_a_hidden_parameter(&name);
+        if self.borrow.current_params.contains_key(name.as_str()) {
+            self.borrow
+                .hidden_params
+                .push((name.as_str().into(), self.scopes.len()));
+        }
         // A new variable of this name: a move of the old one, or of its fields, says nothing
         // about it.
         if let Some(moved) = self.borrow.moved_vars.last_mut() {
@@ -1847,6 +1853,19 @@ impl<'a> TypeChecker<'a> {
             Some(scope) => self.borrow.moved_vars[scope].contains(name),
             None => false,
         }
+    }
+
+    /// The type of the parameter `name`, when no variable of that name hides it here.
+    pub(crate) fn visible_parameter(&self, name: &str) -> Option<&Type> {
+        if self
+            .borrow
+            .hidden_params
+            .iter()
+            .any(|(n, _)| n.as_ref() == name)
+        {
+            return None;
+        }
+        self.borrow.current_params.get(name)
     }
 
     pub fn lookup(&self, name: &str) -> Option<&(Type, Topology)> {
@@ -2651,6 +2670,7 @@ impl<'a> TypeChecker<'a> {
         let prev_held_by_calls = std::mem::take(&mut self.borrow.held_by_calls);
         let prev_used_later_by_calls = std::mem::take(&mut self.borrow.used_later_by_calls);
         let prev_pending_lets = std::mem::take(&mut self.borrow.pending_lets);
+        let prev_hidden_params = std::mem::take(&mut self.borrow.hidden_params);
         let prev_shadowed = self.borrow.take_shadowed();
         let prev_closure_copies = std::mem::take(&mut self.closure_copies);
         let prev_cancel_loops = std::mem::take(&mut self.cancel_loops);
@@ -2900,6 +2920,7 @@ impl<'a> TypeChecker<'a> {
         self.borrow.held_by_calls = prev_held_by_calls;
         self.borrow.used_later_by_calls = prev_used_later_by_calls;
         self.borrow.pending_lets = prev_pending_lets;
+        self.borrow.hidden_params = prev_hidden_params;
         self.borrow.restore_shadowed(prev_shadowed);
         self.closure_copies = prev_closure_copies;
         self.cancel_loops = prev_cancel_loops;
