@@ -453,6 +453,19 @@ fn a_trait_that_loses_pub_needs_a_major_release() {
     );
 }
 
+/// Only the package of a `pkg impl` can call its methods, so an impl that becomes `pkg` breaks
+/// each program that calls them.
+#[test]
+fn an_impl_that_becomes_pkg_needs_a_major_release() {
+    let new = changed("impl Measure for Point", "pkg impl Measure for Point");
+    let output = api_diff("impl_becomes_pkg", LIBRARY, &new);
+    assert_reports(
+        &output,
+        "major",
+        "major  method `Point::size` is no longer `pub`",
+    );
+}
+
 /// A program cannot call a method of a private trait, so its return type is not API.
 #[test]
 fn a_method_of_a_private_trait_with_a_new_return_type_needs_a_patch() {

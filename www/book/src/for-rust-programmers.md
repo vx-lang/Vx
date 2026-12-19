@@ -16,7 +16,8 @@ lists what to change. Each item shows the Rust form and the Vx form.
   `pkg { }` block gives its level to each item in it, at the top of a file or in an `impl`.
   A field without `pub` is private to its file too. `pub get len : u64` lets each file read
   `len`, and only its own file change it. `pub get pkg set len` lets each file of the package
-  change it.
+  change it. Rust has no level for an impl. In Vx, only the package of a
+  `pkg impl Debug for Plan` can use it.
 - **No attributes.** There is no `#[derive(..)]`, `#[test]` or `#[inline]`.
 
 ## Functions and methods

@@ -349,6 +349,9 @@ pub struct ImplBlock {
     pub is_unsafe: bool,
     /// `extern impl`: an impl in a file that does not declare its type.
     pub is_extern: bool,
+    /// `Package` for `pkg impl`, which only its own package can use. `Public` for an impl with
+    /// no level: it then has the level of its trait.
+    pub visibility: crate::gid::Visibility,
     /// At the `impl` keyword.
     pub place: DeclPlace,
 }
@@ -364,6 +367,7 @@ impl ImplBlock {
             copied_defaults: self.copied_defaults.clone(),
             is_unsafe: self.is_unsafe,
             is_extern: self.is_extern,
+            visibility: self.visibility,
             place: self.place.clone(),
             // Always preserve method bodies: methods only exist in impl blocks, so
             // method-call monomorphization clones the body from the type-check env

@@ -1156,14 +1156,15 @@ pub fn build_frozen_registry_with(
                                     &m.return_type,
                                     &m.ensures,
                                 ),
-                                // A method of a trait impl has the level of the trait. The
-                                // checker does not yet refuse an impl of a trait that no file
-                                // declares, so such a method stays public.
+                                // A method of a trait impl has the lower level of the trait and
+                                // the impl. The checker does not yet refuse an impl of a trait
+                                // that no file declares, so such a trait counts as public.
                                 visibility: match &imp.trait_name {
                                     Some(t) => trait_levels
                                         .get(t)
                                         .copied()
-                                        .unwrap_or(crate::gid::Visibility::Public),
+                                        .unwrap_or(crate::gid::Visibility::Public)
+                                        .min(imp.visibility),
                                     None => m.visibility,
                                 },
                                 file: m.file.as_ref().map(crate::registry::file_name_only),

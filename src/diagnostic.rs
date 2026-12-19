@@ -708,6 +708,11 @@ pub enum DiagnosticCode {
     /// program that links a library through its `.vxlib` is another package, so it can use a
     /// field of the library only where the level is `pub`.
     E5007,
+    /// A use of a `pkg impl` outside its package. A call of a method of the impl uses it. So do an
+    /// operator that the impl gives and a call of a generic function whose bound the impl
+    /// satisfies. An impl with no level has the level of its trait. A `pkg impl Show for Plan`
+    /// still keeps every other package from writing a second impl of `Show` for `Plan`.
+    E5009,
 
     // --- Topology/Hardware Errors (E6xxx) ---
     /// Topology mismatch in function call

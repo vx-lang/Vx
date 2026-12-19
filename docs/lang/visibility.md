@@ -48,6 +48,9 @@ together. Vx has no manifest yet, so `ws` waits for it (section 8).
 - A method of a trait, and a method of a trait impl, have no level of their own. They have the
   level of the trait. Otherwise an implementor and a caller could disagree about what the trait
   contains.
+- A trait impl can be `pkg`: `pkg impl Debug for Plan` (section 7). An impl with no level has the
+  level of its trait. An inherent impl takes no level. Nor does an impl of a trait that the
+  compiler uses by itself, such as `Drop`, `Copy` or `Iterator`.
 - `main` has no level. The runtime calls it, and a program cannot (E5004).
 - A struct, an enum, a trait and a constant have a level too: `pub struct Point`,
   `pkg const LIMIT : i64 = 8;`. With no level, each is private to its file.
@@ -160,7 +163,8 @@ level of the item that a change touches sets what the change needs.
 
 `src/api_diff.rs` compares the `.vxlib` files of two versions and reports patch, minor or major
 (#2251). The interface file keeps the level of each function, method, struct and enum, and the
-levels to read and to change each field. A method of a trait impl gets the level of its trait. A
+levels to read and to change each field. A method of a trait impl gets the lower level of its trait
+and its impl. A
 program that links the library through it can call or name only the `pub` ones (E5005), and use a
 field only as its `pub` levels allow (E5007). So the comparison counts only those. A function or a
 type that loses `pub` needs a major release, and so does a field that other packages can no longer
@@ -193,8 +197,17 @@ The other items:
 - **Traits** can be `sealed`. Any file can use a `pub sealed trait`, but only its own package can
   implement it.
 
-- **Impls** can have a level. Only the package can use a `pkg impl Debug for Plan`. The impl still
-  holds its place for coherence in the whole program, so no other package can write a second one.
+- **Impls** can be `pkg`. Only the package of a `pkg impl Debug for Plan` can use the impl. A call
+  of a method of the impl uses it, and so does an operator that the impl gives. A call of a
+  generic function with the bound `T : Debug` uses it when `T` is `Plan`. So does a call of a
+  method that `impl<T : Debug> Debug for Option<T>` gives for `Option<Plan>`. The error is E5009.
+  The impl still holds its place for coherence in the whole program, so no other package can write
+  a second one.
+
+  The checker checks the body of a generic function once for each type that the function gets.
+  There, a use of an impl for a type argument gets no check, because the call that chose the type
+  checked the bounds. A body can also call a method that no bound gives. So today another package
+  can still use a `pkg impl` through such a body (#5462).
 
 A capability type then needs only a private field, and no `invariant true`.
 
