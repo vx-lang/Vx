@@ -1458,10 +1458,22 @@ impl<'a> TypeChecker<'a> {
                     None
                 };
                 let atomic_params = self.atomic_params_of(resolved_name.as_ref());
+                let pointer_arguments_before = self.borrow.pointer_arguments.len();
+                let operand_borrows = args.len() > 1 && self.start_operand_borrows();
                 for (i, arg) in args.iter_mut().enumerate() {
                     if i > 0 {
                         self.hold_the_borrows_of_the_operands(held, before_operands.as_ref());
                     }
+                    // `&mut x` given to a raw-pointer parameter: the later arguments may borrow
+                    // `x` again, as `check_overlapping_reference_args` allows.
+                    let to_a_pointer = !self.speculating
+                        && Self::is_written_borrow(arg)
+                        && reborrow_plan
+                            .callee_sig
+                            .as_ref()
+                            .and_then(|(params, _)| params.get(i))
+                            .is_some_and(|t| matches!(t, Type::Pointer(..)));
+                    let before_pointer = to_a_pointer.then(|| self.borrow.snapshot());
                     // A tensor that the function's `atomic` clause names is used in an atomic
                     // operation.
                     let atomic_operand = atomic_params.contains(&i)
@@ -1479,19 +1491,29 @@ impl<'a> TypeChecker<'a> {
                         .and_then(|(params, _)| params.get(i))
                         .filter(|t| matches!(t, Type::Simd(..)) && is_bare_splat(arg))
                         .cloned();
-                    let ty = if let Some(t) = splat_ty {
-                        self.check_expr_expecting(arg, Some(t), arg_consume)
-                    } else if let Some(lane) = &splat_lane {
-                        self.check_expr_expecting(arg, Some(lane.clone()), arg_consume)
-                    } else if declared {
-                        self.check_whole_value(arg, |c, e| c.check_expr_type_flag(e, arg_consume))
-                    } else {
-                        self.check_expr_type_flag(arg, arg_consume)
-                    };
+                    let ty = self.check_operand(operand_borrows, arg, |c, arg| {
+                        if let Some(t) = splat_ty {
+                            c.check_expr_expecting(arg, Some(t), arg_consume)
+                        } else if let Some(lane) = &splat_lane {
+                            c.check_expr_expecting(arg, Some(lane.clone()), arg_consume)
+                        } else if declared {
+                            c.check_whole_value(arg, |c, e| c.check_expr_type_flag(e, arg_consume))
+                        } else {
+                            c.check_expr_type_flag(arg, arg_consume)
+                        }
+                    });
                     self.tasks.atomic_operand = outer_operand;
+                    if let Some(before) = before_pointer {
+                        let made = self.borrow.added_since(&before);
+                        self.borrow.pointer_arguments.extend(made);
+                    }
                     self.hold_the_value(&ty, arg_names.get(i), &mut held_names);
                     arg_types.push(ty);
                 }
+                self.borrow
+                    .pointer_arguments
+                    .truncate(pointer_arguments_before);
+                self.end_operand_borrows(operand_borrows);
                 self.release_the_arguments(held);
                 self.end_the_operands(operands);
                 if resolved_name == "Tensor".into() {
@@ -4886,6 +4908,14 @@ impl<'a> TypeChecker<'a> {
                         false,
                         before_operands.as_ref(),
                     );
+                let operand_borrows = !args.is_empty() && self.start_operand_borrows();
+                // `v[0].add(grow(&mut v))` must not compile: `grow` could free the element.
+                let receiver_hold = !args.is_empty()
+                    && self.borrow_the_receiver_for_the_arguments(
+                        receiver_place.as_ref(),
+                        &base_ty,
+                        _method.as_ref(),
+                    );
                 for (i, arg) in args.iter_mut().enumerate() {
                     if i > 0 {
                         self.hold_the_borrows_of_the_operands(held, before_operands.as_ref());
@@ -4902,19 +4932,20 @@ impl<'a> TypeChecker<'a> {
                     let before_arg = (self.current_assignment_target.borrower().is_some()
                         && !self.speculating)
                         .then(|| (self.borrow.snapshot(), self.loop_log_mark()));
-                    let ty = match reduce_init_ty.clone().filter(|_| i == 0).or(splat_ty) {
+                    let expected = reduce_init_ty.clone().filter(|_| i == 0).or(splat_ty);
+                    let ty = self.check_operand(operand_borrows, arg, |c, arg| match expected {
                         // A method of a struct is written in Vx, as a function is.
                         None if of_a_struct => {
-                            self.check_whole_value(arg, |c, e| c.check_expr_type(e))
+                            c.check_whole_value(arg, |c, e| c.check_expr_type(e))
                         }
-                        None => self.check_expr_type(arg),
+                        None => c.check_expr_type(arg),
                         Some(init_ty) => {
-                            let prev = self.expected_type.replace(init_ty);
-                            let ty = self.check_expr_type(arg);
-                            self.expected_type = prev;
+                            let prev = c.expected_type.replace(init_ty);
+                            let ty = c.check_expr_type(arg);
+                            c.expected_type = prev;
                             ty
                         }
-                    };
+                    });
                     if let (Some((before, mark)), Some(target)) =
                         (&before_arg, self.current_assignment_target.borrower())
                     {
@@ -4925,6 +4956,8 @@ impl<'a> TypeChecker<'a> {
                     self.hold_the_value(&ty, arg_names.get(i), &mut held_names);
                     checked_arg_types.push(ty);
                 }
+                self.end_the_receiver_borrow(receiver_hold);
+                self.end_operand_borrows(operand_borrows);
                 self.release_the_arguments(held);
                 self.end_the_operands(operands);
                 self.refuse_a_move_of_the_receiver(

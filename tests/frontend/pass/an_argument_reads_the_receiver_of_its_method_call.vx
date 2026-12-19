@@ -1,0 +1,116 @@
+//===- an_argument_reads_the_receiver_of_its_method_call.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=declined
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// A method that takes `&self` or `&mut self` borrows its receiver before its arguments run. An
+// argument may still read the receiver, or change a different field of it.
+import std::vec;
+
+struct S {
+  n : i64,
+}
+
+impl S {
+  fn add(self : &Self, k : i64) -> i64 {
+    return self.n + k;
+  }
+
+  fn add_mut(self : &mut Self, k : i64) -> i64 {
+    self.n = self.n + k;
+    return self.n;
+  }
+}
+
+struct C {
+  n : i64,
+  log : Vec<i64>,
+  done : Vec<i64>,
+}
+
+impl C {
+  fn set(self : &mut Self, k : i64) -> i64 {
+    self.n = k;
+    return k;
+  }
+
+  fn peek(self : &Self) -> i64 {
+    return self.n;
+  }
+
+  fn set_to_one_more(self : &mut Self) -> i64 {
+    return self.set(self.peek() + 1);
+  }
+
+  fn move_one(self : &mut Self) -> i32 {
+    return self.done.push(self.log.pop().unwrap());
+  }
+}
+
+fn count(v : &Vec<S>) -> i64 {
+  return v.len() as i64;
+}
+
+fn grow(v : &mut Vec<S>) -> i64 {
+  v.push(S {
+    n : 5
+  });
+  return 1;
+}
+
+fn add_to_first(v : &mut Vec<S>, k : i64) -> i64 {
+  return v.get_ref(0).n + k;
+}
+
+// CHECK: {{^}}a read of the vector: 2 1 2{{$}}
+fn a_read_of_the_vector() -> void {
+  let mut v = Vec<S>::new();
+  v.push(S {
+    n : 1
+  });
+  let a = v[0].add(count(&v));
+  v.push(S {
+    n : v.len() as i64
+  });
+  let b = v.get_ref(1).n;
+  let c = v[0].add_mut(count(&v) - 1);
+  println!("a read of the vector: {} {} {}", a, b, c);
+}
+
+// The value of `v[0].add(1)` is a number, so `v` is free again after it.
+// CHECK: {{^}}a push after the call: 2 2{{$}}
+fn a_push_after_the_call() -> void {
+  let mut v = Vec<S>::new();
+  v.push(S {
+    n : 1
+  });
+  let k = v[0].add(1);
+  let r = add_to_first(&mut v, count(&v));
+  grow(&mut v);
+  println!("a push after the call: {} {}", k, r);
+}
+
+// CHECK: {{^}}self: 8 1 0{{$}}
+fn self_calls() -> void {
+  let mut c = C {
+    n : 7,
+    log : Vec<i64>::new(),
+    done : Vec<i64>::new()
+  };
+  c.log.push(3);
+  let n = c.set_to_one_more();
+  c.move_one();
+  println!("self: {} {} {}", n, c.done.len(), c.log.len());
+}
+
+fn main() -> i32 {
+  a_read_of_the_vector();
+  a_push_after_the_call();
+  self_calls();
+  return 0;
+}

@@ -402,8 +402,17 @@ impl TypeChecker<'_> {
     /// [`held_by_task_note`], or a note that names the closure that holds the borrow on `var`.
     pub(crate) fn held_by_note(&self, b: &crate::hir::env::BorrowRecord, var: &str) -> String {
         let task = self.held_by_task_note(b, var);
-        let Some(holder) = b.borrower_name.as_deref().filter(|_| task.is_empty()) else {
+        if !task.is_empty() {
             return task;
+        }
+        if let Some((method, _)) = self.borrow.receiver_hold(var, b) {
+            return format!(
+                " The call of `{method}` borrows '{var}' before its arguments run, and uses it \
+                 after them."
+            );
+        }
+        let Some(holder) = b.borrower_name.as_deref() else {
+            return String::new();
         };
         match self.lookup(holder) {
             Some((Type::Struct(name, _), _)) if name.starts_with("Closure_") => {}
