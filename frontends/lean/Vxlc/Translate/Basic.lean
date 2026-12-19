@@ -25,6 +25,7 @@ Names:
 -/
 import Lean
 import Vxlc.IR.VxAST
+import Vxlc.Specialize.Pass
 
 namespace Vxlc.Translate
 open Lean Lean.Compiler.LCNF
@@ -35,18 +36,36 @@ abbrev VxExpr := Vxlc.IR.Expr
 abbrev VxIdent := Vxlc.IR.Ident
 abbrev VxParam := Vxlc.IR.Param
 
+/-- A constructor of a type that vxlc declares as an enum. -/
+structure CtorLayout where
+  ctor : Name
+  variant : VxIdent
+  /-- One entry for each field of the constructor, in order. A field that Lean erased, such as a
+  proof, has `none`. -/
+  fields : Array (Option Ty)
+  /-- For a recursive type: the struct that holds the fields on the heap, inside a `Shared`, and
+  the name of each field in it. A constructor with no data has none. -/
+  boxed : Option (VxIdent × Array (Option VxIdent)) := none
+
 /-- A struct or an enum that vxlc declares for a Lean structure or inductive type. -/
 inductive TypeDecl where
-  /-- A type with one constructor. `fields` has one entry for each field of the constructor, in
-  order. A field that Lean erased, such as a proof, has `none`. -/
+  /-- A type with one constructor and no recursion. `fields` has one entry for each field of the
+  constructor, in order. A field that Lean erased, such as a proof, has `none`. -/
   | struct (name : VxIdent) (ctor : Name) (fields : Array (Option (VxIdent × Ty)))
-  /-- A type with several constructors. Each one has an entry for each of its fields, as in
-  `struct`. -/
-  | enum (name : VxIdent) (ctors : Array (Name × VxIdent × Array (Option Ty)))
+  /-- A type with several constructors, or a recursive type. -/
+  | enum (name : VxIdent) (ctors : Array CtorLayout)
+
+def TypeDecl.name : TypeDecl → VxIdent
+  | .struct n .. | .enum n .. => n
 
 structure State where
-  /-- The declared types, by Lean name. -/
-  types : NameMap TypeDecl := {}
+  /-- The declared types, by their Lean type, such as `List UInt64`. -/
+  types : Std.HashMap Expr TypeDecl := {}
+  /-- The declared types that implement `Clone` and not `Copy`, by Vx name. -/
+  cloneTypes : Std.HashSet String := {}
+  /-- The copies of the functions that pass 2 made, and the copies that it could not make. -/
+  copies : NameMap (Decl .pure) := {}
+  failedCopies : NameMap String := {}
   /-- The Vx items, each with the key that sorts it: types first, then functions, each by name. -/
   items : Array ((Nat × String) × Item) := #[]
   /-- The Lean functions that are translated, or wait in `queue`. -/
@@ -59,6 +78,16 @@ structure State where
   tailCallees : NameMap (Array Name) := {}
   /-- The modules of `lean_core` that the code uses, such as `prim` and `nat`. -/
   runtime : NameSet := {}
+  /-- The modules of `lean_trusted` that the code uses, such as `shared`. -/
+  trusted : NameSet := {}
+  /-- True when the code uses `DynVal`. Then vxlc declares it at the end, with one variant for
+  each erased form in `dynVariants`, in order. -/
+  dynUsed : Bool := false
+  dynVariants : Array (VxIdent × Option Ty) := #[]
+  /-- The variant of `DynVal` for each erased form, by its Lean type. -/
+  dynVariantOf : Std.HashMap Expr (VxIdent × Option Ty) := {}
+  /-- The conversion functions that vxlc generated, by name. -/
+  converters : Std.HashSet String := {}
 
 abbrev TransM := StateRefT State CoreM
 
@@ -96,6 +125,24 @@ def enqueue (n : Name) : TransM Unit := do
 /-- Import the module `m` of `lean_core`, such as `nat`. -/
 def useRuntime (m : String) : TransM Unit :=
   modify fun s => { s with runtime := s.runtime.insert (Name.mkSimple m) }
+
+/-- Import the module `m` of `lean_trusted`, such as `shared`. -/
+def useTrusted (m : String) : TransM Unit :=
+  modify fun s => { s with trusted := s.trusted.insert (Name.mkSimple m) }
+
+/-- The Lean code of the function `n`: its copy from pass 2, or Lean's own form for a function
+that Lean writes in C. -/
+def getDecl? (n : Name) : TransM (Option (Decl .pure)) := do
+  if let some d := (← get).copies.find? n then return some d
+  if let some msg := (← get).failedCopies.find? n then
+    throwError s!"vxlc: cannot translate the Lean function {n}: {msg}"
+  getMonoDecl? n
+
+/-- `getDecl? n` without the error: `none` for a copy that pass 2 could not make. -/
+def peekDecl? (n : Name) : TransM (Option (Decl .pure)) := do
+  if let some d := (← get).copies.find? n then return some d
+  if (← get).failedCopies.contains n then return none
+  getMonoDecl? n
 
 def addItem (sortKey : Nat × String) (item : Item) : TransM Unit :=
   modify fun s => { s with items := s.items.push (sortKey, item) }
