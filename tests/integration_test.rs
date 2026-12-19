@@ -41,6 +41,7 @@ mod integration_test {
     mod differential_pairs_hold;
     mod editor_modes_have_lexer_keywords;
     mod emit_exe_writes_a_program;
+    mod emit_mlir_writes_to_stdout;
     mod emit_obj_produces_objects;
     mod entry_block_allocas_test;
     mod flat_codegen_differential;
