@@ -55,7 +55,7 @@ pub enum FpCategory {
 /// build the name `i32_max` from the parameter `i32`. The free functions above are the
 /// same values under a name a caller can write.
 macro_rules stamp_signed_int {
-  ($t : ident , $bits : expr , $min : expr , $max : expr) => {
+  ($t : ident , $ut : ident, $bits : expr , $min : expr , $max : expr) => {
     impl $t {
       /// The smallest value of this width.
       pub fn min_value(self : $t) -> $t {
@@ -143,6 +143,11 @@ macro_rules stamp_signed_int {
           return other - self;
         }
         return self - other;
+      }
+
+      /// The value bitcast to an unsigned value
+      pub fn cast_unsigned(self : $t) -> $ut {
+        return self as $ut;
       }
 
       /// By squaring. Overflow wraps, as every arithmetic operator here does.
@@ -711,10 +716,10 @@ macro_rules stamp_signed_int {
   };
 }
 
-stamp_signed_int!(i8 , 8 , -127 - 1 , 127);
-stamp_signed_int!(i16 , 16 , -32767 - 1 , 32767);
-stamp_signed_int!(i32 , 32 , -2147483647 - 1 , 2147483647);
-stamp_signed_int!(i64 , 64 , -9223372036854775807 - 1 , 9223372036854775807);
+stamp_signed_int!(i8 , u8, 8 , -127 - 1 , 127);
+stamp_signed_int!(i16 , u16, 16 , -32767 - 1 , 32767);
+stamp_signed_int!(i32 , u32, 32 , -2147483647 - 1 , 2147483647);
+stamp_signed_int!(i64 , u64, 64 , -9223372036854775807 - 1 , 9223372036854775807);
 
 /// `swap_bytes` for the signed widths of two bytes or more. `llvm.intr.bswap` needs whole
 /// byte pairs, so `i8` has its own copy below.
@@ -755,7 +760,7 @@ impl i8 {
 /// `checked_sub` asks whether `rhs` is the larger; and `div_euclid` and `rem_euclid` are
 /// plain `/` and `%`, since a non-negative remainder is all this width has.
 macro_rules stamp_unsigned_int {
-  ($t : ident , $mlir : ident , $bits : expr , $max : expr) => {
+  ($t : ident, $st : ident, $mlir : ident , $bits : expr , $max : expr) => {
     impl $t {
       /// Zero, at every unsigned width.
       pub fn min_value(self : $t) -> $t {
@@ -812,6 +817,11 @@ macro_rules stamp_unsigned_int {
           return other - self;
         }
         return self - other;
+      }
+
+      /// The value bitcast to a signed value
+      pub fn cast_signed(self : $t) -> $st {
+        return self as $st;
       }
 
       /// By squaring. Overflow wraps, as every arithmetic operator here does.
@@ -1271,10 +1281,10 @@ macro_rules stamp_unsigned_int {
   };
 }
 
-stamp_unsigned_int!(u8 , i8 , 8 , 255);
-stamp_unsigned_int!(u16 , i16 , 16 , 65535);
-stamp_unsigned_int!(u32 , i32 , 32 , 4294967295);
-stamp_unsigned_int!(u64 , i64 , 64 , 18446744073709551615);
+stamp_unsigned_int!(u8 , i8, i8 , 8 , 255);
+stamp_unsigned_int!(u16 , i16, i16 , 16 , 65535);
+stamp_unsigned_int!(u32 , i32, i32 , 32 , 4294967295);
+stamp_unsigned_int!(u64 , i64, i64 , 64 , 18446744073709551615);
 
 /// `swap_bytes` for the unsigned widths of two bytes or more. `$mlir` is the MLIR type, as
 /// above. `u8` has its own copy below.
