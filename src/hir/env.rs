@@ -1808,13 +1808,23 @@ impl<'a> TypeChecker<'a> {
             .cloned()
     }
 
-    /// `root.path` was moved out: `let x = p.a`.
-    pub(crate) fn consume_field(&mut self, root: &str, path: &[String]) {
+    /// `root.path` was moved out: `let x = p.a`. A field with nothing to drop needs no note to
+    /// the drop bookkeeping: `notes_drops` is false for it.
+    pub(crate) fn consume_field(&mut self, root: &str, path: &[String], notes_drops: bool) {
         let Some(scope) = self.scope_of(root) else {
             return;
         };
         let place = Self::field_place(root, path);
-        self.drops_note_field_move(root, path, false);
+        if notes_drops {
+            self.drops_note_field_move(root, path, false);
+            self.borrow
+                .moved_without_a_drop_note
+                .remove(&(scope, place.clone()));
+        } else {
+            self.borrow
+                .moved_without_a_drop_note
+                .insert((scope, place.clone()));
+        }
         self.pointer_facts_move_out(root);
         if let Some(moved) = self.borrow.moved_vars.get_mut(scope) {
             moved.insert(place);
@@ -1828,13 +1838,26 @@ impl<'a> TypeChecker<'a> {
         };
         let place = Self::field_place(root, path);
         let inside = format!("{place}.");
-        let was_moved = self.borrow.moved_vars[scope]
+        let moved: Vec<String> = self.borrow.moved_vars[scope]
             .iter()
-            .any(|m| *m == place || m.starts_with(&inside));
-        if !was_moved {
+            .filter(|m| **m == place || m.starts_with(&inside))
+            .cloned()
+            .collect();
+        if moved.is_empty() {
             return;
         }
-        self.drops_note_field_move(root, path, true);
+        // Only a move that the drop bookkeeping saw needs its new value. The set keeps the
+        // place: an assignment puts the moved marks back after its right side, and calls this
+        // again. A later move with a drop note takes the place out (`consume_field`).
+        let noted = moved.iter().any(|m| {
+            !self
+                .borrow
+                .moved_without_a_drop_note
+                .contains(&(scope, m.clone()))
+        });
+        if noted {
+            self.drops_note_field_move(root, path, true);
+        }
         if let Some(moved) = self.borrow.moved_vars.get_mut(scope) {
             moved.retain(|m| *m != place && !m.starts_with(&inside));
         }

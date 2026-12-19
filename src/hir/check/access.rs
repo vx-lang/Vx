@@ -959,8 +959,8 @@ impl<'a> TypeChecker<'a> {
         };
         // A field with nothing to drop is copied, unless it is a struct or an enum that holds
         // a `&mut`: a copy of it would give two `&mut` to one place.
-        let moves = !self.drops_glue(ty).is_empty()
-            || ty.is_linear() && self.type_holds_a_mut_reference(ty);
+        let has_drop_glue = !self.drops_glue(ty).is_empty();
+        let moves = has_drop_glue || ty.is_linear() && self.type_holds_a_mut_reference(ty);
         if path.iter().any(|p| p.starts_with('[')) || !moves {
             return;
         }
@@ -1005,7 +1005,7 @@ impl<'a> TypeChecker<'a> {
             }
         }
         self.check_field_move(expr);
-        self.consume_field(&root, &path);
+        self.consume_field(&root, &path, has_drop_glue);
     }
 
     pub(crate) fn check_memberaccess_expr(&mut self, expr: &mut Expr) -> Type {
