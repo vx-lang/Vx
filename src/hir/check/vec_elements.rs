@@ -224,7 +224,7 @@ impl TypeChecker<'_> {
         let index = self.vec_reads_as_elements(index);
         let value = self.vec_reads_as_elements(value);
         self.facts_about_a_vec_as_elements(v.as_ref());
-        self.keep_facts_over_a_write_to(v, &index, &ty, &value, value_is_known, true)
+        self.keep_facts_over_a_write_to(v, &[index], &ty, &value, value_is_known, true)
     }
 
     /// Before `v.push(value)` on a `Vec` of the standard library. Each fact names the length
@@ -243,8 +243,14 @@ impl TypeChecker<'_> {
         let value = self.vec_reads_as_elements(value);
         let old = self.name_the_old_length_of(v)?;
         let value = substitute_field(&value, v, &["len".into()], &old);
-        let element =
-            self.keep_facts_over_a_write_to(v, &old, &ty, &value, value_is_known, false)?;
+        let element = self.keep_facts_over_a_write_to(
+            v,
+            std::slice::from_ref(&old),
+            &ty,
+            &value,
+            value_is_known,
+            false,
+        )?;
         let longer = equal(length_of(v), arithmetic(old, BinaryOp::Add, 1));
         Some(std::iter::once(longer).chain(element).collect())
     }
