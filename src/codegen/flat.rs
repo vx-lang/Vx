@@ -1724,7 +1724,7 @@ pub(crate) fn ty_mlir(ty: &Type, ctx: &EmitCtx) -> Lowered<MlirTy> {
 /// are their inner type, and a borrowed tensor is the tensor. A memref is already a reference,
 /// and a call site hands over the memref itself. `!llvm.ptr` gave the signature a type that
 /// nothing passes (Vx#417).
-fn runtime_ty(ty: &Type) -> &Type {
+pub(crate) fn runtime_ty(ty: &Type) -> &Type {
     match peel_wrappers(ty) {
         Type::Borrow { inner, .. } if tensor_gid_of(inner).is_some() => peel_wrappers(inner),
         other => other,
@@ -1985,6 +1985,13 @@ pub fn emit_module_mlir(
             t => Some(ty_mlir(t, &ctx).ok()),
         };
         match (params, ret) {
+            // As in the function's header: a statically shaped tensor result is a buffer that
+            // the caller passes first.
+            (Some(mut params), Some(_)) if returns_through_slot(&func.return_type).is_some() => {
+                let slot = returns_through_slot(&func.return_type)?;
+                params.insert(0, MlirTy::Memref(slot));
+                Some((sig.gid, FunctionTy { params, ret: None }))
+            }
             (Some(params), Some(ret)) => Some((sig.gid, FunctionTy { params, ret })),
             _ => None,
         }

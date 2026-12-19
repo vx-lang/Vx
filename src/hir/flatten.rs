@@ -129,9 +129,13 @@ pub fn ptr_gid() -> TypeId {
 /// argument count.
 pub const CALL_INDIRECT_VOID: u64 = 1 << 32;
 
+/// Set in the `imm` of a `CallIndirect` whose callee returns a reference to a tensor: the
+/// memref of that tensor, which the caller does not own.
+pub const CALL_INDIRECT_REFERENCE: u64 = 1 << 33;
+
 /// Bit `CALL_INDIRECT_OWNED + i` of the `imm` of a `CallIndirect` is set when the callee takes
 /// its argument `i` by value, and so frees it.
-pub const CALL_INDIRECT_OWNED: u32 = 33;
+pub const CALL_INDIRECT_OWNED: u32 = 34;
 
 /// The stable GID of a concrete data-carrying enum (`Option<i32>`).
 /// The hash includes the declaration ID, type arguments, and placement.
@@ -7481,8 +7485,8 @@ impl<'r> Lowerer<'r> {
                 what: "a callee that is not a function pointer",
             });
         }
-        // The return type comes from the callee's AST function type: a scalar, or a pointer
-        // for a borrow, reference or raw pointer.
+        // The return type comes from the callee's AST function type: a scalar, a struct, a
+        // tensor, or a pointer for a borrow, reference or raw pointer.
         let (params, ty) = match callee_ty {
             Type::Function(params, ret, _) | Type::Closure(params, ret) => {
                 (params, ret.as_ref().clone())
@@ -7506,12 +7510,29 @@ impl<'r> Lowerer<'r> {
             }
         }
         let void = crate::syntax::is_void_ty(&ty);
-        // A `void` callee gives no value, and its statement drops the placeholder type.
+        let reference = crate::codegen::flat::borrowed_tensor_memref(&ty).is_some();
+        if crate::codegen::generator::owned_tensor(crate::codegen::flat::runtime_ty(&ty))
+            .is_some_and(|placed| placed.is_some())
+        {
+            return Err(Decline::TypeNotModelled {
+                what: "an indirect callee returning a placed tensor",
+            });
+        }
+        // A `void` callee gives no value, and its statement drops the placeholder type. A
+        // reference to a tensor comes back as the memref of the tensor.
         let ty = match &ty {
             _ if void => LoweredTy::Scalar(ElementType::I32),
-            Type::Borrow { .. } | Type::Ref(..) | Type::Pointer(..) => LoweredTy::Ptr,
-            other => match self.lower_ty_synth(other) {
-                Some(lowered @ (LoweredTy::Scalar(_) | LoweredTy::Aggregate(_))) => lowered,
+            Type::Borrow { .. } | Type::Ref(..) | Type::Pointer(..) if !reference => LoweredTy::Ptr,
+            other => match self.lower_ty_synth(if reference {
+                crate::codegen::flat::runtime_ty(other)
+            } else {
+                other
+            }) {
+                Some(
+                    lowered @ (LoweredTy::Scalar(_)
+                    | LoweredTy::Aggregate(_)
+                    | LoweredTy::Tensor { .. }),
+                ) => lowered,
                 _ => {
                     return Err(Decline::TypeNotModelled {
                         what: "an indirect callee returning a type with no layout",
@@ -7519,6 +7540,10 @@ impl<'r> Lowerer<'r> {
                 }
             },
         };
+        if let LoweredTy::Tensor { elem, shape } = &ty {
+            self.tensor_types
+                .push((ty.gid(), elem.clone(), shape.clone()));
+        }
         let mut arg_regs: Vec<Register> = env.into_iter().collect();
         for arg in args {
             let reg = self.lower_expr(arg)?.reg;
@@ -7535,7 +7560,14 @@ impl<'r> Lowerer<'r> {
         let type_idx = TypeIdx(self.types.len() as u32);
         self.types.push(ty.gid());
         let reg = Register(self.code.len() as u32);
-        let imm = argc | if void { CALL_INDIRECT_VOID } else { 0 } | owned;
+        let imm = argc
+            | if void { CALL_INDIRECT_VOID } else { 0 }
+            | if reference {
+                CALL_INDIRECT_REFERENCE
+            } else {
+                0
+            }
+            | owned;
         self.code.push(HirInstruction::new(
             Opcode::CallIndirect,
             fnptr.reg,
@@ -7543,6 +7575,10 @@ impl<'r> Lowerer<'r> {
             type_idx,
             imm,
         ));
+        // A returned reference names a tensor that the caller does not own.
+        if matches!(ty, LoweredTy::Tensor { .. }) && !reference {
+            self.note_temp(reg);
+        }
         Ok(Val { reg, ty })
     }
 
