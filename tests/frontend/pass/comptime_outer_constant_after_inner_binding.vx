@@ -1,0 +1,160 @@
+//===- comptime_outer_constant_after_inner_binding.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// An inner variable hides an outer variable with the same name only inside its own block.
+// After the block, a `comptime` block reads the outer value again. A variable that names
+// the old value in its own `let` gets a new known value.
+//
+// The compiler does not write the functions in source order, so each function has its
+// own check prefix and forbids matching past the next `func.func`.
+//
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --check-prefix=CHECK-IF
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --check-prefix=CHECK-LOOP
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --check-prefix=CHECK-AFTER-FOR
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --check-prefix=CHECK-ASSIGN
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --check-prefix=CHECK-LOOP-WRITE
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --check-prefix=CHECK-LET
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --check-prefix=CHECK-ASSERT
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --check-prefix=CHECK-FOR
+
+// CHECK-IF-LABEL: func.func @after_if_block(
+// CHECK-IF-NOT: func.func
+// CHECK-IF: return %c5_i32{{.*}} : i32
+fn after_if_block(v : i32) -> i32 {
+  let n = 5;
+  if v > 0 {
+    let n = v;
+    println!("{}", n);
+  }
+  return comptime {
+    n
+  };
+}
+
+// CHECK-LOOP-LABEL: func.func @after_loop(
+// CHECK-LOOP-NOT: func.func
+// CHECK-LOOP: return %c5_i32{{.*}} : i32
+fn after_loop(v : i32) -> i32 {
+  let n = 5;
+  loop {
+    let n = v;
+    println!("{}", n);
+    break;
+  }
+  return comptime {
+    n
+  };
+}
+
+// CHECK-AFTER-FOR-LABEL: func.func @after_for_loop(
+// CHECK-AFTER-FOR-NOT: func.func
+// CHECK-AFTER-FOR: return %c4_i32{{.*}} : i32
+fn after_for_loop() -> i32 {
+  let i = 4;
+  for i in 0..i {
+    println!("{}", i);
+  }
+  return comptime {
+    i
+  };
+}
+
+// An assignment to the inner mutable `n` does not change the outer `n`.
+// CHECK-ASSIGN-LABEL: func.func @after_inner_assignment(
+// CHECK-ASSIGN-NOT: func.func
+// CHECK-ASSIGN: return %c5_i32{{.*}} : i32
+fn after_inner_assignment(v : i32) -> i32 {
+  let n = 5;
+  if v > 0 {
+    let mut n = v;
+    n = 10;
+    println!("{}", n);
+  }
+  return comptime {
+    n
+  };
+}
+
+// A loop that writes an inner `n` does not clear the hidden outer `n`.
+// CHECK-LOOP-WRITE-LABEL: func.func @after_loop_writing_inner_variable(
+// CHECK-LOOP-WRITE-NOT: func.func
+// CHECK-LOOP-WRITE: arith.constant 5 : i32
+fn after_loop_writing_inner_variable(v : i32) -> i32 {
+  return v + comptime {
+    let n = 5;
+    if true {
+      let mut n = v;
+      for i in 0..0 {
+        n = 10 + i;
+      }
+    }
+    if comptime n == 5 {
+      n
+    } else {
+      0
+    }
+  };
+}
+
+// CHECK-LET-LABEL: func.func @let_reads_the_old_value(
+// CHECK-LET-NOT: func.func
+// CHECK-LET: return %c6_i32{{.*}} : i32
+fn let_reads_the_old_value() -> i32 {
+  let n = 5;
+  let n = n + 1;
+  return comptime {
+    n
+  };
+}
+
+// The assert reads the inner `n`, whose value is known only when the program runs. Because
+// `if true` always runs, using the outer value 5 would make the compiler reject the assert.
+// CHECK-ASSERT-LABEL: func.func @assert_reads_inner_variable(
+// CHECK-ASSERT-NOT: func.func
+// CHECK-ASSERT: cf.assert {{.*}}"n is 6
+fn assert_reads_inner_variable(v : i32) -> i32 {
+  let n = 5;
+  if true {
+    let n = v;
+    assert(n == 6, "n is 6");
+    return n;
+  }
+  return n;
+}
+
+// The bound of `for i in 0..i` is the outer `i`, so the loop adds 0 + 1 + 2 + 3. After the
+// loop, `i` is the outer `i` again, and `if comptime` sees both `s == 6` and `i == 4`.
+// CHECK-FOR-LABEL: func.func @loop_bound_reads_outer_variable(
+// CHECK-FOR-NOT: func.func
+// CHECK-FOR: arith.constant 10 : i32
+fn loop_bound_reads_outer_variable(v : i32) -> i32 {
+  return v + comptime {
+    let i = 4;
+    let mut s = 0;
+    for i in 0..i {
+      s = s + i;
+    }
+    let t = if comptime s == 6 && i == 4 {
+      s
+    } else {
+      0
+    };
+    i + t
+  };
+}
+
+fn main() -> i32 {
+  let a = after_if_block(9);
+  let b = after_loop(9);
+  let c = after_for_loop();
+  let d = after_inner_assignment(9);
+  let e = after_loop_writing_inner_variable(0);
+  let f = let_reads_the_old_value();
+  let g = assert_reads_inner_variable(6);
+  let h = loop_bound_reads_outer_variable(0);
+  return a + b + c + d + e + f + g + h - 45;
+}
