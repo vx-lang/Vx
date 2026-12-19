@@ -169,7 +169,7 @@ fn has_one_dimension(ty: &Type) -> bool {
     }
 }
 
-fn equal(lhs: Expr, rhs: Expr) -> Expr {
+pub(crate) fn equal(lhs: Expr, rhs: Expr) -> Expr {
     Expr::RelationalOp(RelationalOpExpr {
         lhs: Box::new(lhs),
         op: RelationalOp::Eq,
@@ -179,7 +179,7 @@ fn equal(lhs: Expr, rhs: Expr) -> Expr {
     })
 }
 
-fn logical(lhs: Expr, op: LogicalOp, rhs: Expr) -> Expr {
+pub(crate) fn logical(lhs: Expr, op: LogicalOp, rhs: Expr) -> Expr {
     Expr::LogicalOp(LogicalOpExpr {
         lhs: Box::new(lhs),
         op,
