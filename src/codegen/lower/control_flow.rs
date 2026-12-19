@@ -51,9 +51,8 @@ impl<'c> LowerToMelior<'c> for IfExpr {
                             ..
                         }) = stmt
                         {
-                            let (val, ty, tail_block) = gen.generate_expr(expr, cur)?;
+                            let (val, ty, tail_block) = gen.generate_block_value(expr, cur)?;
                             cur = tail_block;
-                            cur = gen.run_queued_drops(cur)?;
                             if !has_semi {
                                 last_val = Some((val, ty));
                             }
@@ -258,9 +257,8 @@ fn lower_branch_statements<'c>(
                 ..
             }) = stmt
             {
-                let (v, t, next) = gen.generate_expr(expr, b)?;
+                let (v, t, next) = gen.generate_block_value(expr, b)?;
                 b = next;
-                b = gen.run_queued_drops(b)?;
                 val = Some((v, t));
                 continue;
             }
