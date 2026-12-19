@@ -347,7 +347,9 @@ pub fn fill_trait_defaults_in(program: &mut crate::syntax::Program, defaults: &T
                 ensures: signature.ensures.clone(),
                 where_transfers: Vec::new(),
                 is_unsafe: false,
-                visibility: crate::gid::Visibility::Private,
+                // `Public` keeps a method of a trait impl out of internal linkage. The checker
+                // gives it the level of its trait and its impl.
+                visibility: crate::gid::Visibility::Public,
                 exported: false,
                 without_invariant: false,
                 body,

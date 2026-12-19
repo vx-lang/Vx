@@ -12,7 +12,7 @@
 //
 // OUT: sum=36;
 //
-// LLVM-LABEL: llvm.func hidden @sum_on_cpu(
+// LLVM-LABEL: llvm.func internal @sum_on_cpu(
 // LLVM: %[[COPY:[0-9]+]] = llvm.call @vx_plugin_alloc_and_transfer(
 // LLVM: llvm.call @vx_plugin_transfer_device_to_host({{.*}}, %[[COPY]],
 
