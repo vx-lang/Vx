@@ -2199,7 +2199,14 @@ impl<'a> TypeChecker<'a> {
                 }
                 // `&r.unwrap()` borrows the value that the call gives, and the call moves `r`.
                 let inner_is_a_call = matches!(&**inner, Expr::MethodCall(_));
-                let inner_ty = self.check_expr_type_flag(inner, inner_is_a_call);
+                // A block gives its value away, as in Rust: `&if c { a } else { b }` moves `a`
+                // or `b`. When that value has something to drop, the statement drops it at its
+                // end, as it drops the value of `&make()`. A tensor keeps the rules it has.
+                let takes_a_block_value = Self::is_a_block_value(inner)
+                    && !matches!(self.check_expr_type_probe(inner), Type::Tensor(..));
+                let inner_ty =
+                    self.check_expr_type_flag(inner, inner_is_a_call || takes_a_block_value);
+                self.drops_note_borrowed_value(inner, &inner_ty);
                 self.borrowed_name = old_borrowed;
                 self.allow_cross_topology = old_allow;
                 // Quiet when a reference to a reference is what was asked for, as in

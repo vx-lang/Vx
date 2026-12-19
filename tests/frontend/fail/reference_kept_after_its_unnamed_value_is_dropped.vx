@@ -8,7 +8,9 @@
 // RUN: not vxc %s 2>&1 | FileCheck %s
 //
 // A value with no name, such as the `Vec` that `Vec<f32>::with_capacity(8)` makes, is dropped
-// at the end of its statement, as in Rust. A variable cannot keep a reference into it.
+// at the end of its statement, as in Rust. A variable cannot keep a reference into it. The
+// value of an `if`, a `match`, an `unsafe` block or a `?` that `&` borrows has no name either.
+import core::result;
 import std::vec;
 
 struct Holder {
@@ -72,6 +74,32 @@ fn method_on_a_returned_struct() -> f32 {
   // CHECK: Error[E4005] at {{.*}}reference_kept_after_its_unnamed_value_is_dropped.vx:[[@LINE+1]]:3: `s` is given a reference into a value with no name
   let s = make_holder().first();
   return *s;
+}
+
+fn borrow_of_an_if(k : bool) -> i32 {
+  // CHECK: Error[E4005] at {{.*}}reference_kept_after_its_unnamed_value_is_dropped.vx:[[@LINE+1]]:3: `r` is given a reference into a value with no name
+  let r = &if k {
+    make_vec()
+  } else {
+    make_vec()
+  };
+  return r.len();
+}
+
+fn make_result() -> Result<Vec<f32>, i32> {
+  return Result<Vec<f32>, i32>::Ok(make_vec());
+}
+
+fn borrow_of_a_question_mark() -> Result<i32, i32> {
+  // CHECK: Error[E4005] at {{.*}}reference_kept_after_its_unnamed_value_is_dropped.vx:[[@LINE+1]]:3: `r` is given a reference into a value with no name
+  let r = &make_result()?;
+  return Result<i32, i32>::Ok(r.len());
+}
+
+fn borrow_of_an_unsafe_block() -> i32 {
+  // CHECK: Error[E4005] at {{.*}}reference_kept_after_its_unnamed_value_is_dropped.vx:[[@LINE+1]]:3: `r` is given a reference into a value with no name
+  let r = &unsafe { let v = make_vec(); v };
+  return r.len();
 }
 
 fn main() -> i32 {
