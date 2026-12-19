@@ -1,0 +1,148 @@
+//===- a_field_moves_while_a_borrow_of_it_is_used.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// A field must not move while a borrow of it, or of the struct that holds it, is still used.
+// After `let ax = a.x;`, a borrow `pb` of `a` would read the vector that `ax` owns, and `ax`
+// can free its buffer. The move of the place that a call runs on keeps its own message.
+import std::vec;
+
+struct S {
+  x : Vec<i64>,
+  y : Vec<i64>,
+}
+
+struct Holder {
+  r : &S,
+}
+
+fn take(v : Vec<i64>) -> i32 {
+  return v.len();
+}
+
+fn keep(s : &S, k : i32) -> &S {
+  return s;
+}
+
+fn first(v : &Vec<i64>, k : i32) -> i64 {
+  return v.len() as i64 + k as i64;
+}
+
+fn make() -> S {
+  let mut x = Vec<i64>::new();
+  x.push(1);
+  return S {
+    x : x,
+    y : Vec<i64>::new()
+  };
+}
+
+// CHECK: Error[E4007] {{.*}}:[[@LINE+4]]:{{[0-9]+}}: `a.x` is moved while it is borrowed, and the borrow is used after the move
+fn a_borrow_of_the_struct() -> void {
+  let a = make();
+  let pb = &a;
+  let ax = a.x;
+  println!("{} {}", ax.len(), pb.x.len());
+}
+
+// CHECK: Error[E4007] {{.*}}:[[@LINE+4]]:{{[0-9]+}}: `a.x` is moved while it is borrowed, and the borrow is used after the move
+fn a_borrow_of_the_field() -> void {
+  let a = make();
+  let p = &a.x;
+  let n = take(a.x);
+  println!("{} {}", n, p.len());
+}
+
+// CHECK: Error[E4002] {{.*}}:[[@LINE+5]]:{{[0-9]+}}: Cannot access 'a' because it is mutably borrowed.
+// CHECK: Error[E4007] {{.*}}:[[@LINE+4]]:{{[0-9]+}}: `a.x` is moved while it is borrowed, and the borrow is used after the move
+fn a_mut_borrow_of_the_struct() -> void {
+  let mut a = make();
+  let m = &mut a;
+  let ax = a.x;
+  m.y.push(2);
+  println!("{}", ax.len());
+}
+
+// CHECK: Error[E4007] {{.*}}:[[@LINE+6]]:{{[0-9]+}}: `a.x` is moved while it is borrowed, and the borrow is used after the move
+fn a_struct_that_holds_the_borrow() -> void {
+  let a = make();
+  let h = Holder {
+    r : &a
+  };
+  let ax = a.x;
+  println!("{} {}", ax.len(), h.r.x.len());
+}
+
+// CHECK: Error[E4007] {{.*}}:[[@LINE+6]]:{{[0-9]+}}: `a.x` is moved while it is borrowed, and the borrow is used after the move
+fn a_closure_that_reads_the_field() -> void {
+  let a = make();
+  let c = || -> i32 {
+    return a.x.len();
+  };
+  let ax = a.x;
+  println!("{} {}", ax.len(), c());
+}
+
+// The value of a `let` holds what its earlier parts borrow.
+// CHECK: Error[E4007] {{.*}}:[[@LINE+3]]:{{[0-9]+}}: `a.x` is moved while it is borrowed, and the borrow is used after the move
+fn a_later_part_of_a_let() -> void {
+  let a = make();
+  let r = keep(&a, take(a.x));
+  println!("{}", r.y.len());
+}
+
+// CHECK: Error[E4007] {{.*}}:[[@LINE+4]]:{{[0-9]+}}: `a.x` is moved while it is borrowed, and the borrow is used after the move
+fn a_method_that_takes_the_field() -> void {
+  let a = make();
+  let pb = &a;
+  let n = a.x.into_iter().count();
+  println!("{} {}", n, pb.x.len());
+}
+
+// CHECK: Error[E4007] {{.*}}:[[@LINE+3]]:{{[0-9]+}}: `a.x` is moved by an argument of a call on `a.x`, and the call uses `a.x` after the move
+fn the_receiver_of_the_call() -> void {
+  let mut a = make();
+  a.x.push(take(a.x) as i64);
+  println!("{}", a.y.len());
+}
+
+// A field of the result of the call is read: the argument is still checked.
+// CHECK: Error[E4007] {{.*}}:[[@LINE+9]]:{{[0-9]+}}: `a.x` is moved while it is borrowed, and the borrow is used after the move
+fn an_argument_of_a_call_whose_field_is_read() -> void {
+  let mut v = Vec<S>::new();
+  v.push(make());
+  let a = S {
+    x : Vec<i64>::new(),
+    y : Vec<i64>::new()
+  };
+  let pb = &a;
+  let n = v.get_ref(take(a.x) - 1).y.len();
+  println!("{} {}", n, pb.x.len());
+}
+
+// The receiver keeps its message when an earlier argument also borrows it.
+// CHECK: Error[E4007] {{.*}}:[[@LINE+3]]:{{[0-9]+}}: `a.x` is moved by an argument of a call on `a.x`, and the call uses `a.x` after the move
+fn the_receiver_and_an_argument() -> void {
+  let mut a = make();
+  a.x.push(first(&a.x, take(a.x)));
+  println!("{}", a.y.len());
+}
+
+fn main() -> i32 {
+  a_borrow_of_the_struct();
+  a_borrow_of_the_field();
+  a_mut_borrow_of_the_struct();
+  a_struct_that_holds_the_borrow();
+  a_closure_that_reads_the_field();
+  a_later_part_of_a_let();
+  a_method_that_takes_the_field();
+  an_argument_of_a_call_whose_field_is_read();
+  the_receiver_of_the_call();
+  the_receiver_and_an_argument();
+  return 0;
+}
