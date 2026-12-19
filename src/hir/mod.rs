@@ -13,6 +13,7 @@
 use crate::syntax::*;
 
 pub mod borrow_cx;
+pub(crate) mod call_graph;
 pub mod check;
 pub mod check_state;
 mod checker_snapshot;
