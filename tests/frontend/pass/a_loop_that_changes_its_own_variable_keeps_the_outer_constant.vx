@@ -1,0 +1,265 @@
+//===- a_loop_that_changes_its_own_variable_keeps_the_outer_constant.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A block that declares its own `n` and changes it does not change the outer `n`. So after the
+// block, the compiler still knows that the outer `n` is 5, and `comptime { n }` gives 5.
+// A write to the outer `n` itself still makes it unknown: see
+// `tests/frontend/fail/a_loop_that_changes_an_outer_variable_makes_it_unknown.vx`.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+
+import core::option;
+
+fn unknown_start_in_a_for_loop(v : i32) -> i32 {
+  let n = 5;
+  for k in 0..2 {
+    let mut n = v;
+    n = n + k;
+    let _r = n;
+  }
+  return comptime {
+    n
+  };
+}
+
+fn known_start_in_a_for_loop() -> i32 {
+  let n = 5;
+  for k in 0..2 {
+    let mut n = 10;
+    n = 20;
+    let _r = n + k;
+  }
+  return comptime {
+    n
+  };
+}
+
+fn in_a_loop_with_a_break(v : i32) -> i32 {
+  let n = 5;
+  let mut k = 0;
+  loop {
+    let mut n = v;
+    n = n + k;
+    k = k + 1;
+    if k > 2 {
+      break;
+    }
+  }
+  return comptime {
+    n
+  };
+}
+
+// The inner loop changes the `n` of the outer loop body, not the `n` of the function.
+fn in_a_loop_inside_a_loop() -> i32 {
+  let n = 5;
+  for k in 0..2 {
+    let mut n = 10;
+    for j in 0..2 {
+      n = n + j;
+    }
+    let _r = n + k;
+  }
+  return comptime {
+    n
+  };
+}
+
+fn in_each_branch_of_an_if(v : i32) -> i32 {
+  let n = 5;
+  for k in 0..2 {
+    if k > 0 {
+      let mut n = v;
+      n = n + 1;
+      let _r = n;
+    } else {
+      let mut n = 0;
+      n = n + v;
+      let _s = n;
+    }
+  }
+  return comptime {
+    n
+  };
+}
+
+fn in_a_match_arm(o : Option<i32>) -> i32 {
+  let n = 5;
+  for k in 0..2 {
+    match o {
+      Option<i32>::Some(m) => {
+        let mut n = m;
+        n = n + k;
+        let _r = n;
+      }
+      Option<i32>::None => {}
+    }
+  }
+  return comptime {
+    n
+  };
+}
+
+fn in_an_unsafe_block(v : i32) -> i32 {
+  let n = 5;
+  for k in 0..2 {
+    let t = unsafe { let mut n = v; n = n + k; n };
+    let _r = t;
+  }
+  return comptime {
+    n
+  };
+}
+
+fn in_an_if_with_no_loop(v : i32) -> i32 {
+  let n = 5;
+  if v > 0 {
+    let mut n = v;
+    n = n + 1;
+    let _r = n;
+  }
+  return comptime {
+    n
+  };
+}
+
+// The loop body declares its own `n` and does not change it.
+fn a_let_with_no_write_in_a_for_loop() -> i32 {
+  let n = 5;
+  for k in 0..2 {
+    let n = 10;
+    let _r = n + k;
+  }
+  return comptime {
+    n
+  };
+}
+
+fn a_let_with_no_write_in_a_loop() -> i32 {
+  let n = 5;
+  let mut k = 0;
+  loop {
+    let n = 10;
+    k = k + n;
+    if k > 20 {
+      break;
+    }
+  }
+  return comptime {
+    n
+  };
+}
+
+// The loop changes the inner `n`, which starts at 1 and ends at 1 + 0 + 1 + 2 = 4. After the
+// block, the name `n` means the outer `n` again, which is still 5.
+fn a_loop_that_changes_a_variable_that_hides_the_outer_one() -> i32 {
+  let n = 5;
+  let mut r = 0;
+  if true {
+    let mut n = 1;
+    for k in 0..3 {
+      n = n + k;
+    }
+    assert(n == 4);
+    r = n;
+  }
+  return comptime {
+    n
+  } + r;
+}
+
+// The same with a `loop`.
+fn a_loop_statement_that_changes_a_variable_that_hides_the_outer_one() -> i32 {
+  let n = 5;
+  let mut r = 0;
+  if true {
+    let mut n = 1;
+    let mut k = 0;
+    loop {
+      n = n + k;
+      k = k + 1;
+      if k > 2 {
+        break;
+      }
+    }
+    assert(n == 4);
+    r = n;
+  }
+  return comptime {
+    n
+  } + r;
+}
+
+// The inner `n` is 10 after the assignment, not the outer value 5.
+fn assign_a_constant_to_a_variable_that_hides_the_outer_one(v : i32) -> i32 {
+  let n = 5;
+  let mut r = 0;
+  if true {
+    let mut n = v;
+    n = 10;
+    assert(n == 10);
+    r = n;
+  }
+  return comptime {
+    n
+  } + r;
+}
+
+// Before the `let`, the name `n` in the loop body means the outer `n`.
+fn read_the_outer_variable_before_the_inner_let(v : i32) -> i32 {
+  let n = 5;
+  let mut s = 0;
+  for k in 0..2 {
+    s = s + comptime {
+      n
+    };
+    let mut n = v;
+    n = n + k;
+    let _r = n;
+  }
+  return s;
+}
+
+// The end of the range is the outer `i`, so the loop runs 4 times: 0 + 1 + 2 + 3 = 6. The
+// `comptime if` needs the value of `s` after the loop.
+fn a_loop_whose_end_is_an_outer_variable_of_the_same_name() -> i32 {
+  let i = 4;
+  return comptime {
+    let mut s = 0;
+    for i in 0..i {
+      s = s + i;
+    }
+    if comptime (s == 6) {
+      6
+    } else {
+      0
+    }
+  };
+}
+
+fn main() -> i32 {
+  // CHECK: 5 5 5 5 5 5 5 5 5 5 9 9 15 10 6
+  println!(
+    "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+    unknown_start_in_a_for_loop(1),
+    known_start_in_a_for_loop(),
+    in_a_loop_with_a_break(1),
+    in_a_loop_inside_a_loop(),
+    in_each_branch_of_an_if(3),
+    in_a_match_arm(Option<i32>::Some(2)),
+    in_an_unsafe_block(1),
+    in_an_if_with_no_loop(1),
+    a_let_with_no_write_in_a_for_loop(),
+    a_let_with_no_write_in_a_loop(),
+    a_loop_that_changes_a_variable_that_hides_the_outer_one(),
+    a_loop_statement_that_changes_a_variable_that_hides_the_outer_one(),
+    assign_a_constant_to_a_variable_that_hides_the_outer_one(5),
+    read_the_outer_variable_before_the_inner_let(1),
+    a_loop_whose_end_is_an_outer_variable_of_the_same_name()
+  );
+  return 0;
+}

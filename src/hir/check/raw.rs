@@ -1572,14 +1572,23 @@ impl<'a> TypeChecker<'a> {
     /// A write through a raw pointer, as in `p[i] = x`, changes the memory behind `p`, and `p`
     /// keeps its value, as at a write outside a loop. A loop that changes a `Vec` only by writes
     /// `v[i] = x` keeps the facts about `v.len`.
-    pub(crate) fn neutralize_facts_a_loop_writes(&mut self, body: &[Statement]) {
+    pub(crate) fn neutralize_facts_a_loop_writes(
+        &mut self,
+        body: &[Statement],
+        writes: &BodyWrites<'_>,
+    ) {
         let is_pointer =
             |this: &Self, name: &str| matches!(this.lookup(name), Some((Type::Pointer(..), _)));
         let mut changed = std::collections::HashSet::new();
         let mut behind = std::collections::HashSet::new();
         let mut direct = std::collections::HashSet::new();
         let mut not_only_elements = std::collections::HashSet::new();
-        for (name, through, place) in writes_in_a_body(body) {
+        for write in &writes.writes {
+            let name = write.name.to_string();
+            let (place, through) = match write.kind {
+                BodyWriteKind::Assign { place, through } => (Some(place), through),
+                BodyWriteKind::MutBorrow | BodyWriteKind::Clobber => (None, false),
+            };
             if !place.is_some_and(|p| self.is_an_element_of_a_vec(p)) {
                 not_only_elements.insert(name.clone());
             }
@@ -2154,186 +2163,261 @@ fn stmt_span(s: &Statement) -> crate::syntax::Span {
     }
 }
 
-/// Does `body` (or anything nested in it) assign to `name`? Conservative in the safe
-/// direction: an assignment through an index or member of `name` counts, and anything
-/// the walk cannot classify counts. Used by the for-loop range facts -- a reassigned
-/// induction variable must not keep its range facts, because the checker does not
-/// version mutated symbols.
-pub(crate) fn body_reassigns(body: &[Statement], name: &str) -> bool {
-    fn base_is(e: &Expr, name: &str) -> bool {
-        match e {
-            Expr::Identifier(id) => id.name.as_ref() == name,
-            Expr::IndexAccess(ix) => base_is(&ix.base, name),
-            Expr::MemberAccess(m) => base_is(&m.base, name),
-            Expr::Dereference(d) => base_is(&d.expr, name),
-            _ => false,
+/// The names that a block binds while a walk is inside it, such as a `let` in a loop body. A
+/// write to such a name is a write to the inner variable, not to the variable outside.
+#[derive(Default)]
+struct ShadowedNames<'a> {
+    active: std::collections::HashSet<&'a str>,
+    trail: Vec<&'a str>,
+}
+
+impl<'a> ShadowedNames<'a> {
+    fn mark(&self) -> usize {
+        self.trail.len()
+    }
+
+    fn bind(&mut self, name: &'a str) {
+        if self.active.insert(name) {
+            self.trail.push(name);
         }
     }
-    // Assignments are statements, so a statement-level walk sees them all; expressions
-    // are entered only where they can carry statement blocks.
-    fn walk(stmts: &[Statement], name: &str) -> bool {
-        for s in stmts {
-            match s {
-                Statement::Assign(a) if base_is(&a.lhs, name) => return true,
-                Statement::CompoundAssign(c) if base_is(&c.lhs, name) => return true,
-                Statement::ForLoop(fl) => {
-                    if walk(&fl.body, name) {
-                        return true;
-                    }
-                }
-                Statement::Loop(lp) => {
-                    if walk(&lp.body, name) {
-                        return true;
-                    }
-                }
-                Statement::LetDecl(l) => {
-                    if expr_blocks_reassign(&l.expr, name) {
-                        return true;
-                    }
-                }
-                Statement::ExprStmt(e) => {
-                    if expr_blocks_reassign(&e.expr, name) {
-                        return true;
-                    }
-                }
-                Statement::Return(r) => {
-                    if r.expr
-                        .as_ref()
-                        .is_some_and(|e| expr_blocks_reassign(e, name))
-                    {
-                        return true;
-                    }
-                }
-                Statement::Assign(a) => {
-                    if expr_blocks_reassign(&a.rhs, name) {
-                        return true;
-                    }
-                }
-                Statement::CompoundAssign(c) => {
-                    if expr_blocks_reassign(&c.rhs, name) {
-                        return true;
-                    }
-                }
-                Statement::Assert(a) => {
-                    if expr_blocks_reassign(&a.expr, name) {
-                        return true;
-                    }
-                }
-                Statement::Break(_) | Statement::Continue(_) | Statement::Drop(_) => {}
-                Statement::MacroCall(_) => return true, // Cannot see inside: conservative.
-                Statement::Error(_) => return true,
+
+    /// Ends each name bound since `mark`.
+    fn pop_to(&mut self, mark: usize) {
+        for name in self.trail.drain(mark..) {
+            self.active.remove(name);
+        }
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        self.active.contains(name)
+    }
+}
+
+/// A statement or an expression that `walk_body_scoped` passes to its callback.
+#[derive(Clone, Copy)]
+enum Visit<'a> {
+    Stmt(&'a Statement),
+    Expr(&'a Expr),
+}
+
+/// Calls `f` on each statement and each expression in `stmts`, at any depth, with the names that
+/// an inner block binds at that point. A `let` binds its name after its value, so the value of
+/// `let n = n + 1` reads the outer `n`.
+fn walk_body_scoped<'a>(
+    stmts: &'a [Statement],
+    shadowed: &mut ShadowedNames<'a>,
+    f: &mut dyn FnMut(Visit<'a>, &ShadowedNames<'a>),
+) {
+    for s in stmts {
+        f(Visit::Stmt(s), shadowed);
+        match s {
+            Statement::LetDecl(l) => {
+                walk_expr_scoped(&l.expr, shadowed, f);
+                shadowed.bind(l.name.as_ref());
             }
+            Statement::ForLoop(fl) => {
+                walk_expr_scoped(&fl.iterable, shadowed, f);
+                if let Some(share) = fl.across.as_ref().and_then(|a| a.share.as_deref()) {
+                    walk_expr_scoped(share, shadowed, f);
+                }
+                let mark = shadowed.mark();
+                shadowed.bind(&fl.iter);
+                fl.invariants
+                    .iter()
+                    .for_each(|e| walk_expr_scoped(e, shadowed, f));
+                walk_body_scoped(&fl.body, shadowed, f);
+                shadowed.pop_to(mark);
+            }
+            Statement::Loop(lp) => {
+                let mark = shadowed.mark();
+                lp.invariants
+                    .iter()
+                    .for_each(|e| walk_expr_scoped(e, shadowed, f));
+                walk_body_scoped(&lp.body, shadowed, f);
+                shadowed.pop_to(mark);
+            }
+            Statement::Assign(a) => {
+                walk_expr_scoped(&a.lhs, shadowed, f);
+                walk_expr_scoped(&a.rhs, shadowed, f);
+            }
+            Statement::CompoundAssign(c) => {
+                walk_expr_scoped(&c.lhs, shadowed, f);
+                walk_expr_scoped(&c.rhs, shadowed, f);
+            }
+            Statement::ExprStmt(e) => walk_expr_scoped(&e.expr, shadowed, f),
+            Statement::Return(r) => {
+                if let Some(e) = &r.expr {
+                    walk_expr_scoped(e, shadowed, f);
+                }
+            }
+            Statement::Assert(a) => walk_expr_scoped(&a.expr, shadowed, f),
+            Statement::Break(_)
+            | Statement::Continue(_)
+            | Statement::Drop(_)
+            | Statement::MacroCall(_)
+            | Statement::Error(_) => {}
         }
-        false
     }
-    fn expr_blocks_reassign(e: &Expr, name: &str) -> bool {
+}
+
+/// `walk_body_scoped` for one expression. `visit_expr_pruned` walks each kind of expression,
+/// and this function takes over at each expression that opens a block.
+fn walk_expr_scoped<'a>(
+    e: &'a Expr,
+    shadowed: &mut ShadowedNames<'a>,
+    f: &mut dyn FnMut(Visit<'a>, &ShadowedNames<'a>),
+) {
+    crate::syntax::visit_expr_pruned(e, &mut |e| {
+        f(Visit::Expr(e), shadowed);
         match e {
-            Expr::If(ifx) => {
-                walk(&ifx.then_block, name)
-                    || ifx.else_block.as_ref().is_some_and(|eb| walk(eb, name))
-                    || expr_blocks_reassign(&ifx.cond, name)
+            Expr::If(i) => {
+                walk_expr_scoped(&i.cond, shadowed, f);
+                walk_block_scoped(&i.then_block, None, shadowed, f);
+                if let Some(b) = &i.else_block {
+                    walk_block_scoped(b, None, shadowed, f);
+                }
             }
             Expr::Match(m) => {
-                m.arms.iter().any(|arm| walk(&arm.body, name))
-                    || expr_blocks_reassign(&m.expr, name)
+                walk_expr_scoped(&m.expr, shadowed, f);
+                for arm in &m.arms {
+                    let mark = shadowed.mark();
+                    crate::hir::check::control::for_each_pattern_name(&arm.pattern, &mut |n| {
+                        shadowed.bind(n)
+                    });
+                    walk_body_scoped(&arm.body, shadowed, f);
+                    shadowed.pop_to(mark);
+                }
             }
-            Expr::UnsafeBlock(u) => {
-                walk(&u.stmts, name)
-                    || u.ret
-                        .as_ref()
-                        .is_some_and(|r| expr_blocks_reassign(r, name))
+            Expr::UnsafeBlock(b) => walk_block_scoped(&b.stmts, b.ret.as_deref(), shadowed, f),
+            Expr::ComptimeBlock(b) => walk_block_scoped(&b.stmts, b.ret.as_deref(), shadowed, f),
+            Expr::TaskBlock(b) => walk_block_scoped(&b.stmts, b.ret.as_deref(), shadowed, f),
+            Expr::SpawnOn(b) => walk_block_scoped(&b.stmts, b.ret.as_deref(), shadowed, f),
+            Expr::Closure(c) => {
+                let mark = shadowed.mark();
+                c.params.iter().for_each(|(n, _)| shadowed.bind(n));
+                walk_expr_scoped(&c.body, shadowed, f);
+                shadowed.pop_to(mark);
             }
-            Expr::ComptimeBlock(c) => {
-                walk(&c.stmts, name)
-                    || c.ret
-                        .as_ref()
-                        .is_some_and(|r| expr_blocks_reassign(r, name))
-            }
-            Expr::TaskBlock(u) => {
-                walk(&u.stmts, name)
-                    || u.ret
-                        .as_ref()
-                        .is_some_and(|r| expr_blocks_reassign(r, name))
-            }
-            Expr::SpawnOn(sp) => {
-                walk(&sp.stmts, name)
-                    || sp
-                        .ret
-                        .as_ref()
-                        .is_some_and(|r| expr_blocks_reassign(r, name))
-            }
-            Expr::Closure(cl) => expr_blocks_reassign(&cl.body, name),
-            // Leaf and operator shapes cannot contain a statement block on any path the
-            // parser produces; if one grows a block later, the exhaustive scan_expr above
-            // is the walker that must learn it first.
-            _ => false,
+            _ => return true,
         }
-    }
-    walk(body, name)
+        false
+    });
 }
 
-/// The variables that `body` writes at any depth: the root of each assignment, such as `x` in
-/// `x.f[i] = ..`, each variable that an `mlir!` block clobbers, and the root of each `&mut`.
-pub(crate) fn names_a_body_writes(body: &[Statement]) -> std::collections::HashSet<String> {
-    writes_in_a_body(body)
-        .into_iter()
-        .map(|(name, ..)| name)
-        .collect()
+/// A block and the value it ends with. A `let` in the block binds its name for the value too.
+fn walk_block_scoped<'a>(
+    stmts: &'a [Statement],
+    ret: Option<&'a Expr>,
+    shadowed: &mut ShadowedNames<'a>,
+    f: &mut dyn FnMut(Visit<'a>, &ShadowedNames<'a>),
+) {
+    let mark = shadowed.mark();
+    walk_body_scoped(stmts, shadowed, f);
+    if let Some(ret) = ret {
+        walk_expr_scoped(ret, shadowed, f);
+    }
+    shadowed.pop_to(mark);
 }
 
-/// The roots of `names_a_body_writes`, each with whether the write goes through its root first
-/// with an index or a `*`, as in `p[i] = ..` and `(*p).f = ..`, and the place of an assignment.
-fn writes_in_a_body(body: &[Statement]) -> Vec<(String, bool, Option<&Expr>)> {
-    fn root(e: &Expr) -> Option<(String, bool)> {
-        let through = |base: &Expr| matches!(base, Expr::Identifier(_));
-        match e {
-            Expr::Identifier(id) => Some((id.name.to_string(), false)),
-            Expr::IndexAccess(ix) => root(&ix.base).map(|(n, t)| (n, t || through(&ix.base))),
-            Expr::MemberAccess(m) => root(&m.base),
-            Expr::Dereference(d) => root(&d.expr).map(|(n, t)| (n, t || through(&d.expr))),
-            _ => None,
-        }
+/// How a loop body writes a variable.
+#[derive(Clone, Copy)]
+pub(crate) enum BodyWriteKind<'a> {
+    /// `place = ..` or `place += ..`. `through` is true when the write goes through the root
+    /// first with an index or a `*`, as in `p[i] = ..` and `(*p).f = ..`.
+    Assign { place: &'a Expr, through: bool },
+    /// `&mut place`.
+    MutBorrow,
+    /// An `mlir!` block clobbers the variable.
+    Clobber,
+}
+
+/// One write to a variable from outside the body: `name` is the root of the place, such as `x`
+/// in `x.f[i] = ..`.
+#[derive(Clone, Copy)]
+pub(crate) struct BodyWrite<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) kind: BodyWriteKind<'a>,
+}
+
+/// The writes in a body, at any depth, to variables declared outside the body. A write to a
+/// variable that the body declares, as in `let mut n = 0; n = 1;`, is not in `writes`, even when
+/// the name is the name of an outer variable.
+pub(crate) struct BodyWrites<'a> {
+    pub(crate) writes: Vec<BodyWrite<'a>>,
+    /// The body holds a macro call or a statement that did not parse, which can write anything.
+    pub(crate) has_opaque: bool,
+}
+
+impl BodyWrites<'_> {
+    /// Can the body change `name` in any way?
+    pub(crate) fn writes_or_opaque(&self, name: &str) -> bool {
+        self.has_opaque || self.writes.iter().any(|w| w.name == name)
     }
-    // The statements of one block and of the loops in it. `visit_exprs` finds the blocks that
-    // are inside expressions.
-    fn own<'a>(stmts: &'a [Statement], out: &mut Vec<(String, bool, Option<&'a Expr>)>) {
-        let assigned = |lhs: &'a Expr| root(lhs).map(|(name, through)| (name, through, Some(lhs)));
-        for s in stmts {
-            match s {
-                Statement::Assign(a) => out.extend(assigned(&a.lhs)),
-                Statement::CompoundAssign(c) => out.extend(assigned(&c.lhs)),
-                Statement::ForLoop(l) => own(&l.body, out),
-                Statement::Loop(l) => own(&l.body, out),
+
+    /// Can the body assign `name`, or a part of it? A `&mut` borrow does not count.
+    pub(crate) fn assigns_or_opaque(&self, name: &str) -> bool {
+        self.has_opaque
+            || self
+                .writes
+                .iter()
+                .any(|w| w.name == name && matches!(w.kind, BodyWriteKind::Assign { .. }))
+    }
+
+    /// The names of the written variables.
+    pub(crate) fn names(&self) -> std::collections::HashSet<String> {
+        self.writes.iter().map(|w| w.name.to_string()).collect()
+    }
+}
+
+/// The variable that a write to `place` changes, with whether the write goes through it first
+/// with an index or a `*`.
+pub(crate) fn write_root(place: &Expr) -> Option<(&str, bool)> {
+    let through = |base: &Expr| matches!(base, Expr::Identifier(_));
+    match place {
+        Expr::Identifier(id) => Some((id.name.as_ref(), false)),
+        Expr::IndexAccess(ix) => write_root(&ix.base).map(|(n, t)| (n, t || through(&ix.base))),
+        Expr::MemberAccess(m) => write_root(&m.base),
+        Expr::Dereference(d) => write_root(&d.expr).map(|(n, t)| (n, t || through(&d.expr))),
+        _ => None,
+    }
+}
+
+/// The writes in `body` to the variables declared outside it.
+pub(crate) fn body_writes<'a>(body: &'a [Statement]) -> BodyWrites<'a> {
+    let mut writes = Vec::new();
+    let mut has_opaque = false;
+    walk_body_scoped(
+        body,
+        &mut ShadowedNames::default(),
+        &mut |visit, shadowed| {
+            // `kind` is `None` for an assignment.
+            let mut record =
+                |place: &'a Expr, kind: Option<BodyWriteKind<'a>>| match write_root(place) {
+                    Some((name, _)) if shadowed.contains(name) => {}
+                    Some((name, through)) => writes.push(BodyWrite {
+                        name,
+                        kind: kind.unwrap_or(BodyWriteKind::Assign { place, through }),
+                    }),
+                    None => {}
+                };
+            match visit {
+                Visit::Stmt(Statement::Assign(a)) => record(&a.lhs, None),
+                Visit::Stmt(Statement::CompoundAssign(c)) => record(&c.lhs, None),
+                Visit::Expr(Expr::Borrow(b)) if b.is_mut => {
+                    record(&b.expr, Some(BodyWriteKind::MutBorrow))
+                }
+                Visit::Expr(Expr::InlineMlir(m)) => m
+                    .clobbers
+                    .iter()
+                    .for_each(|c| record(c, Some(BodyWriteKind::Clobber))),
+                Visit::Stmt(Statement::MacroCall(_) | Statement::Error(_))
+                | Visit::Expr(Expr::MacroCall(_)) => has_opaque = true,
                 _ => {}
             }
-        }
-    }
-    let mut out = Vec::new();
-    own(body, &mut out);
-    crate::syntax::visit_exprs(body, &mut |e| match e {
-        Expr::If(i) => {
-            own(&i.then_block, &mut out);
-            if let Some(b) = &i.else_block {
-                own(b, &mut out);
-            }
-        }
-        Expr::Match(m) => m.arms.iter().for_each(|a| own(&a.body, &mut out)),
-        Expr::UnsafeBlock(u) => own(&u.stmts, &mut out),
-        Expr::ComptimeBlock(c) => own(&c.stmts, &mut out),
-        Expr::TaskBlock(t) => own(&t.stmts, &mut out),
-        Expr::SpawnOn(s) => own(&s.stmts, &mut out),
-        Expr::InlineMlir(m) => out.extend(
-            m.clobbers
-                .iter()
-                .filter_map(root)
-                .map(|(name, _)| (name, false, None)),
-        ),
-        Expr::Borrow(b) if b.is_mut => {
-            out.extend(root(&b.expr).map(|(name, _)| (name, false, None)))
-        }
-        _ => {}
-    });
-    out
+        },
+    );
+    BodyWrites { writes, has_opaque }
 }
 
 /// Bytes read and written per space, while a lowering body is being counted.
@@ -2769,5 +2853,243 @@ impl<'a> TypeChecker<'a> {
         };
         let (a, b) = (lit(&r.start)?, lit(&r.end)?);
         Some(if b > a { (b - a) as u64 } else { 0 })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lexer::Lexer;
+    use crate::parser::Parser;
+
+    /// A function with the body `body`, with its macros expanded.
+    fn expanded(body: &str) -> crate::syntax::Program {
+        let mut program = parse(&format!("fn f(a : i32) -> void {{ {body} }}"));
+        let macros = crate::parser::MacroTable::new(std::iter::once(&program));
+        let defaults = crate::resolver::collect_trait_defaults(std::iter::once(&program));
+        crate::parser::MacroExpander::new(&macros, &defaults)
+            .expand_module(&mut program)
+            .expect("the macros expand");
+        program
+    }
+
+    /// Each write that `body_writes` finds in `body`, as `x = `, `x[] = ` (a write through
+    /// `x`), `&mut x` or `mlir! clobbers x`.
+    fn writes_in(body: &str) -> Vec<String> {
+        let program = expanded(body);
+        let found = body_writes(&program.functions[0].body);
+        assert!(!found.has_opaque);
+        found
+            .writes
+            .iter()
+            .map(|w| match w.kind {
+                BodyWriteKind::Assign { through: true, .. } => format!("{}[] = ", w.name),
+                BodyWriteKind::Assign { through: false, .. } => format!("{} = ", w.name),
+                BodyWriteKind::MutBorrow => format!("&mut {}", w.name),
+                BodyWriteKind::Clobber => format!("mlir! clobbers {}", w.name),
+            })
+            .collect()
+    }
+
+    fn parse(src: &str) -> crate::syntax::Program {
+        let tokens = Lexer::new(src).tokenize();
+        Parser::new(&tokens, src)
+            .parse()
+            .expect("the program parses")
+    }
+
+    fn strings(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    #[test]
+    fn each_kind_of_write_to_an_outer_variable() {
+        let writes = writes_in(
+            "x[0] = 1; p.f = 2; *q = 3; r += 1; bump(&mut s); \
+             let _w = unsafe { mlir!(inputs : (), clobbers : [t], returns : void, dialects : []) { } };",
+        );
+        assert_eq!(
+            writes,
+            strings(&[
+                "x[] = ",
+                "p = ",
+                "q[] = ",
+                "r = ",
+                "&mut s",
+                "mlir! clobbers t"
+            ])
+        );
+    }
+
+    #[test]
+    fn a_write_through_an_index_or_a_star_before_a_field() {
+        let writes = writes_in("p[0].f = 1; q.f[0] = 1; (*r).f = 1;");
+        assert_eq!(writes, strings(&["p[] = ", "q = ", "r[] = "]));
+    }
+
+    #[test]
+    fn a_write_inside_the_place_of_an_assignment_counts() {
+        let writes = writes_in("x[bump(&mut y)] = 1;");
+        assert_eq!(writes, strings(&["x[] = ", "&mut y"]));
+    }
+
+    #[test]
+    fn writes_in_a_return_and_an_assert() {
+        let writes = writes_in("assert(bump(&mut s) > 0); return bump(&mut t);");
+        assert_eq!(writes, strings(&["&mut s", "&mut t"]));
+    }
+
+    #[test]
+    fn a_let_in_the_body_hides_the_outer_variable() {
+        let writes = writes_in("let mut n = 1; n = 2; bump(&mut n);");
+        assert!(writes.is_empty());
+    }
+
+    #[test]
+    fn a_name_that_the_body_declares_twice_stays_declared_after_the_inner_block() {
+        let writes = writes_in("let mut n = 0; if a > 0 { let n = 1; } n = 2;");
+        assert!(writes.is_empty());
+    }
+
+    #[test]
+    fn a_write_before_the_let_is_a_write_to_the_outer_variable() {
+        let writes = writes_in("n = 1; let mut n = 2; n = 3;");
+        assert_eq!(writes, strings(&["n = "]));
+    }
+
+    #[test]
+    fn the_value_of_a_let_writes_the_outer_variable() {
+        let writes = writes_in("let n = if a > 0 { n = 1; n } else { n };");
+        assert_eq!(writes, strings(&["n = "]));
+    }
+
+    #[test]
+    fn a_let_in_a_branch_of_an_if_ends_with_the_branch() {
+        let writes = writes_in("if a > 0 { let mut n = 1; n = 2; } else { n = 3; } n = 4;");
+        assert_eq!(writes, strings(&["n = ", "n = "]));
+    }
+
+    #[test]
+    fn the_condition_of_an_if_is_outside_its_branches() {
+        let writes = writes_in("if bump(&mut n) > 0 { let mut n = 1; n = 2; }");
+        assert_eq!(writes, strings(&["&mut n"]));
+    }
+
+    #[test]
+    fn a_match_arm_binds_the_names_of_its_pattern() {
+        let writes = writes_in(
+            "match o { Option<i32>::Some(n) => { n = 1; } Option<i32>::None => { n = 2; } }",
+        );
+        assert_eq!(writes, strings(&["n = "]));
+    }
+
+    #[test]
+    fn the_value_that_a_match_reads_is_outside_its_arms() {
+        let writes = writes_in("match bump(&mut n) { Option<i32>::Some(n) => { n = 1; } }");
+        assert_eq!(writes, strings(&["&mut n"]));
+    }
+
+    #[test]
+    fn a_match_arm_binds_each_name_of_a_nested_pattern() {
+        let writes = writes_in(
+            "match o { Pair::Both(Option<i32>::Some(n), m) => { n = 1; m = 2; k = 3; } }",
+        );
+        assert_eq!(writes, strings(&["k = "]));
+    }
+
+    #[test]
+    fn a_closure_parameter_hides_the_outer_variable() {
+        let writes = writes_in("let g = |n : i32| -> i32 { n = 1; return n; }; n = 2;");
+        assert_eq!(writes, strings(&["n = "]));
+    }
+
+    #[test]
+    fn a_for_loop_variable_hides_the_outer_variable_in_the_loop_body_only() {
+        let writes = writes_in("for n in 0..a { n = 1; } n = 2;");
+        assert_eq!(writes, strings(&["n = "]));
+    }
+
+    #[test]
+    fn the_iterable_and_the_share_of_a_for_loop_are_outside_the_loop() {
+        let writes = writes_in("for n in 0..bump(&mut n) across lanes(bump(&mut n)) { }");
+        assert_eq!(writes, strings(&["&mut n", "&mut n"]));
+    }
+
+    #[test]
+    fn the_invariants_of_a_for_loop_see_the_loop_variable() {
+        let writes =
+            writes_in("for n in 0..a invariant bump(&mut n) > 0 invariant bump(&mut m) > 0 { }");
+        assert_eq!(writes, strings(&["&mut m"]));
+    }
+
+    #[test]
+    fn the_invariants_of_a_loop_are_read_on_each_pass() {
+        let writes = writes_in("loop invariant bump(&mut m) > 0 { break; }");
+        assert_eq!(writes, strings(&["&mut m"]));
+    }
+
+    #[test]
+    fn a_let_in_a_loop_body_ends_with_the_body() {
+        let writes = writes_in("loop { let mut n = 1; n = 2; break; } n = 3;");
+        assert_eq!(writes, strings(&["n = "]));
+    }
+
+    #[test]
+    fn an_inner_loop_that_writes_a_variable_of_the_outer_body() {
+        let writes = writes_in("let mut n = 1; for j in 0..2 { n = n + j; }");
+        assert!(writes.is_empty());
+    }
+
+    #[test]
+    fn a_let_in_a_block_hides_the_name_in_the_value_the_block_ends_with() {
+        let writes = writes_in("let t = unsafe { let mut n = 1; bump(&mut n) }; n = 2;");
+        assert_eq!(writes, strings(&["n = "]));
+    }
+
+    #[test]
+    fn writes_in_comptime_tasks_and_spawn_blocks() {
+        let writes = writes_in(
+            "let c = comptime { let mut n = 1; n = 2; x = 1; n }; \
+             let t = tasks { let mut n = 1; n = 2; y = 1; n }; \
+             spawn on(Topology::Device) { let mut n = 1; n = 2; z = 1; } n = 3;",
+        );
+        assert_eq!(writes, strings(&["x = ", "y = ", "z = ", "n = "]));
+    }
+
+    #[test]
+    fn a_macro_call_can_write_anything() {
+        // Not expanded, so the calls are still in the body.
+        let src = "macro_rules! set { ($x:ident) => { $x = 1; }; } \
+                   macro_rules! get { ($x:ident) => { $x }; }";
+        for body in ["set!(x);", "let y = get!(x);"] {
+            let program = parse(&format!("{src} fn f() -> void {{ {body} }}"));
+            let found = body_writes(&program.functions[0].body);
+            assert!(found.has_opaque, "{body}");
+            assert!(found.writes_or_opaque("y"), "{body}");
+            assert!(found.assigns_or_opaque("y"), "{body}");
+        }
+    }
+
+    #[test]
+    fn a_statement_that_did_not_parse_can_write_anything() {
+        let body = [Statement::Error(crate::syntax::Span::default())];
+        let found = body_writes(&body);
+        assert!(found.has_opaque);
+        assert!(found.assigns_or_opaque("y"));
+    }
+
+    #[test]
+    fn a_mut_borrow_or_a_clobber_writes_but_does_not_assign() {
+        let program = expanded(
+            "bump(&mut s); \
+             let _w = unsafe { mlir!(inputs : (), clobbers : [t], returns : void, dialects : []) { } };",
+        );
+        let found = body_writes(&program.functions[0].body);
+        assert!(!found.has_opaque);
+        for name in ["s", "t"] {
+            assert!(found.writes_or_opaque(name), "{name}");
+            assert!(!found.assigns_or_opaque(name), "{name}");
+        }
+        assert!(!found.writes_or_opaque("u"));
     }
 }

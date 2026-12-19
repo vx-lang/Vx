@@ -1,0 +1,79 @@
+//===- register_tensor_indexed_by_shadowed_loop_variable.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `let i` in the body of `for i in 0..4` declares a new `i`. The loop variable can index a
+// register tensor, but the new `i` is not known when compiling (E6033). After the block of the
+// `let` ends, `i` is the loop variable again.
+//
+// The last function reads an outer `i` in the range of the loop.
+//
+// RUN: not vxc %s --host default --machine fleet/a100-40.vx --action emit-llvm -o /dev/null 2>&1 | FileCheck %s --implicit-check-not=Error
+
+fn a_let_that_changes_the_new_i(acc : &mut Tensor<f32, [32], Memory::REG>, n : i32) on Topology::Device -> void {
+  for i in 0..4 {
+    let mut i = n;
+    i = i + 1;
+    // CHECK: Error[E6033] at {{.*}}.vx:[[@LINE+1]]:8: the register tensor 'acc' needs an index that is known when compiling: 'i' is not a constant or the variable of a `for` loop
+    acc[i] = 1.0;
+  }
+  return;
+}
+
+fn a_let_with_no_write(acc : &mut Tensor<f32, [32], Memory::REG>, n : i32) on Topology::Device -> void {
+  for i in 0..4 {
+    let i = n;
+    // CHECK: Error[E6033] at {{.*}}.vx:[[@LINE+1]]:8: the register tensor 'acc' needs an index that is known when compiling: 'i' is not a constant or the variable of a `for` loop
+    acc[i] = 1.0;
+  }
+  return;
+}
+
+fn a_let_in_an_if(acc : &mut Tensor<f32, [32], Memory::REG>, n : i32) on Topology::Device -> void {
+  for i in 0..4 {
+    if n > 0 {
+      let i = n;
+      // CHECK: Error[E6033] at {{.*}}.vx:[[@LINE+1]]:10: the register tensor 'acc' needs an index that is known when compiling: 'i' is not a constant or the variable of a `for` loop
+      acc[i] = 1.0;
+    }
+    // The loop variable again.
+    acc[i] = 2.0;
+  }
+  return;
+}
+
+// The inner `if` opens a scope at the same depth as the caller's loop body. Checking this
+// generic body must not make the caller's hidden loop variable visible again.
+fn same<T>(x : T) on Topology::Device -> T {
+  if true {
+    let _y = x;
+  }
+  return x;
+}
+
+fn a_generic_call_after_a_shadowing_let(acc : &mut Tensor<f32, [32], Memory::REG>, n : i32) on Topology::Device -> void {
+  for i in 0..4 {
+    let i = n;
+    let _k = same(i);
+    // CHECK: Error[E6033] at {{.*}}.vx:[[@LINE+1]]:8: the register tensor 'acc' needs an index that is known when compiling: 'i' is not a constant or the variable of a `for` loop
+    acc[i] = 1.0;
+  }
+  return;
+}
+
+// The end of the range is the outer `i`, which is known. So the loop has 4 passes, and no error.
+fn a_loop_whose_end_is_an_outer_i(acc : &mut Tensor<f32, [32], Memory::REG>) on Topology::Device -> void {
+  let i = 4;
+  for i in 0..i {
+    acc[i] = 1.0;
+  }
+  return;
+}
+
+fn main() -> i32 {
+  return 0;
+}
+// CHECK: 4 error(s) emitted

@@ -893,11 +893,14 @@ impl<'a> TypeChecker<'a> {
         self.current_assignment_target = AssignmentTarget::None;
         self.borrow.end_let();
 
-        if let Some(val) = self.eval_expr(expr, &self.consteval_values_for(expr)) {
-            let innermost = self.consteval.env.len() - 1;
-            self.consteval
+        let innermost = self.consteval.env.len() - 1;
+        match self.eval_expr(expr, &self.consteval_values_for(expr)) {
+            Some(val) => self
+                .consteval
                 .scope_values_mut(innermost)
-                .insert(name.to_string().into(), val);
+                .insert(name.to_string().into(), val),
+            // An earlier variable of the same name in this scope keeps no value.
+            None => self.consteval.forget_value(innermost, name.as_ref()),
         }
 
         // The binding records no tile when its memory is already recorded. A `transfer(..)`
@@ -1763,7 +1766,15 @@ impl<'a> TypeChecker<'a> {
         if next_fn.is_some() {
             self.drops_bind_loop_item(iter, body, &iter_ty);
         }
+        // What is known before the body is walked, and where each name lives. Both are
+        // needed after: the walk folds one iteration's worth of assignments into the
+        // environment, and settling that up requires the state it started from. Taken before
+        // the loop variable exists, so `for i in 0..i` reads the outer `i`.
+        let before = self.consteval_snapshot();
+        let scopes = self.consteval_scopes();
         self.insert(iter.clone(), iter_ty); // Still assuming i64 for most things, but it works for our current test cases.
+        let writes = crate::hir::check::raw::body_writes(body);
+        let iter_written = writes.writes_or_opaque(iter);
 
         // A range loop constrains its induction variable: `for i in a..b` gives
         // `a <= i && i < b` for the body. Recorded as prover facts so bounds obligations
@@ -1838,7 +1849,7 @@ impl<'a> TypeChecker<'a> {
             })
         });
         if let Some((lo, hi)) = range {
-            if !crate::hir::check::raw::body_reassigns(body, iter) {
+            if !iter_written {
                 if usable(&lo) {
                     self.consteval
                         .add_fact(Expr::RelationalOp(RelationalOpExpr {
@@ -1861,14 +1872,10 @@ impl<'a> TypeChecker<'a> {
                 }
             }
         }
-        let (pass_bases, without_clauses, keeps) = self.assume_loop_invariants(invariants, body);
+        let (pass_bases, without_clauses, keeps) =
+            self.assume_loop_invariants(invariants, body, &writes);
 
-        // What is known before the body is walked, and where each name lives. Both are
-        // needed after: the walk folds one iteration's worth of assignments into the
-        // environment, and settling that up requires the state it started from.
-        let before = self.consteval_snapshot();
-        let scopes = self.consteval_scopes();
-        self.forget_values_a_loop_writes(body);
+        self.forget_values_a_loop_writes(&writes);
 
         let marks_before = self.moved_snapshot();
         let passes = self.pass_count(iterable);
@@ -1887,7 +1894,7 @@ impl<'a> TypeChecker<'a> {
             evaluates: Some(&**iterable),
         };
         let bounds = match &**iterable {
-            Expr::Range(r) if !crate::hir::check::raw::body_reassigns(body, iter) => {
+            Expr::Range(r) if !iter_written => {
                 match (
                     self.eval_expr(&r.start, &before),
                     self.eval_expr(&r.end, &before),
@@ -1904,13 +1911,14 @@ impl<'a> TypeChecker<'a> {
                 bounds,
                 used: false,
                 across: across.is_some(),
+                hidden_at: None,
             });
         let pointers_at_head = match ordered {
             true => self.pointer_facts.clone(),
             false => without_clauses,
         };
         self.pointer_facts_enter_loop();
-        let next = next.filter(|_| !crate::hir::check::raw::body_reassigns(body, iter));
+        let next = next.filter(|_| !iter_written);
         // A `for` loop also ends at its head, where `!c` is not known.
         let exit_facts = exit_facts_of_a_loop(invariants, &[]);
         self.invariant_loops.push(InvariantLoop {
@@ -1950,14 +1958,15 @@ impl<'a> TypeChecker<'a> {
         let ran = self.run_loop_for_consteval(&mut after, |checker, env| {
             checker.eval_for_loop(iter, iterable, body, env)
         });
-        self.settle_loop_consteval(&before, &scopes, ran, &after);
-        self.report_steps_exceeded(&loop_span);
-
         self.consteval.constraints.truncate(prev_constraints_len);
         for name in &keeps {
             self.assume_invariants_of(name);
         }
+        // Before the settling up, so that a variable the body declares does not count as a
+        // change to an outer variable of the same name.
         self.pop_scope();
+        self.settle_loop_consteval(&before, &scopes, ran, &after);
+        self.report_steps_exceeded(&loop_span);
         self.borrow.forget(&iterable_borrows);
         if let (true, Some(exit), Some((lo, hi))) = (ordered, exit, exit_range) {
             self.add_facts_after_a_for_loop(&lp, iter, exit, lo, hi);
@@ -2198,6 +2207,7 @@ impl<'a> TypeChecker<'a> {
         &mut self,
         invariants: &[Expr],
         body: &[Statement],
+        writes: &crate::hir::check::raw::BodyWrites<'_>,
     ) -> (
         Vec<(String, usize)>,
         crate::hir::check::pointer_facts::PointerFacts,
@@ -2208,7 +2218,7 @@ impl<'a> TypeChecker<'a> {
         let pointers = self.invariant_pointers(&clauses);
         self.pointer_facts_events_then_changes(
             |this| this.end_pointer_facts_a_loop_can_end(body),
-            |this| this.neutralize_facts_a_loop_writes(body),
+            |this| this.neutralize_facts_a_loop_writes(body, writes),
         );
         let keeps = std::mem::take(&mut self.invariants_a_loop_keeps);
         let without_clauses = self.pointer_facts.clone();
@@ -2231,13 +2241,14 @@ impl<'a> TypeChecker<'a> {
 
         let prev_constraints_len = self.consteval.constraints.len();
         self.prove_invariants_at_the_start(invariants, Vec::new());
-        let (pass_bases, _, keeps) = self.assume_loop_invariants(invariants, body);
+        let writes = crate::hir::check::raw::body_writes(body);
+        let (pass_bases, _, keeps) = self.assume_loop_invariants(invariants, body, &writes);
 
         // See `check_for_loop_stmt`: the single pass the checker makes over the body is not
         // what the program does, so what it folded is settled up once the loop has been run.
         let before = self.consteval_snapshot();
         let scopes = self.consteval_scopes();
-        self.forget_values_a_loop_writes(body);
+        self.forget_values_a_loop_writes(&writes);
 
         let marks_before = self.moved_snapshot();
         self.borrow
@@ -2282,14 +2293,14 @@ impl<'a> TypeChecker<'a> {
         let mut after = before.clone();
         let ran =
             self.run_loop_for_consteval(&mut after, |checker, env| checker.eval_loop(body, env));
-        self.settle_loop_consteval(&before, &scopes, ran, &after);
-        self.report_steps_exceeded(&loop_span);
-
         self.consteval.constraints.truncate(prev_constraints_len);
         for name in &keeps {
             self.assume_invariants_of(name);
         }
+        // See `check_for_loop_stmt`.
         self.pop_scope();
+        self.settle_loop_consteval(&before, &scopes, ran, &after);
+        self.report_steps_exceeded(&loop_span);
         // A loop with no `break` never ends, so no code after it runs.
         if lp.breaks {
             self.add_facts_after_a_loop(&lp, &HashMap::new());
@@ -3346,27 +3357,18 @@ impl<'a> TypeChecker<'a> {
 
         // A fact the prover holds about the assigned variable stops being true here. A write to
         // a field, an element or through a pointer drops every fact about the variable.
-        fn assigned_root(place: &Expr) -> Option<&crate::symbol::Symbol> {
-            match place {
-                Expr::Identifier(id) => Some(&id.name),
-                Expr::IndexAccess(access) => assigned_root(&access.base),
-                Expr::MemberAccess(access) => assigned_root(&access.base),
-                Expr::Dereference(deref) => assigned_root(&deref.expr),
-                _ => None,
-            }
-        }
         let pointer = match lhs {
             Expr::Identifier(id) => self.pointer_value_for(id.name.as_ref(), rhs),
             _ => None,
         };
-        if let Some(root) = assigned_root(lhs) {
+        if let Some((root, _)) = crate::hir::check::raw::write_root(lhs) {
             // A write through a raw pointer changes the memory, but the pointer keeps its value.
             let through_a_pointer = !matches!(lhs, Expr::Identifier(_))
-                && matches!(self.lookup(root.as_ref()), Some((Type::Pointer(..), _)));
+                && matches!(self.lookup(root), Some((Type::Pointer(..), _)));
             if through_a_pointer {
                 self.note_a_change_behind(root.to_string());
             } else if let Some(names) = &renamed {
-                self.pointer_facts_name_the_old_value(root.as_ref(), names);
+                self.pointer_facts_name_the_old_value(root, names);
             } else if field_fact.is_none()
                 && element_fact.is_none()
                 && !self.end_the_facts_of_a_field(lhs)
@@ -3458,31 +3460,22 @@ impl<'a> TypeChecker<'a> {
         in_place
     }
 
-    /// Which constant scope each known name currently lives in, innermost winning.
+    /// The scope of each variable with a known value that no inner variable of the same name
+    /// hides.
     ///
     /// Taken before a loop body is type checked, so that a variable the single pass drops
     /// can still be put back afterwards. `consteval_scope_of` could not find it by then:
     /// the name is gone from every scope, which is exactly the case that matters.
     pub(crate) fn consteval_scopes(&self) -> HashMap<crate::symbol::Symbol, usize> {
-        let mut scopes = HashMap::new();
-        for (index, scope) in self.consteval.env.iter().enumerate() {
-            for name in scope.keys() {
-                scopes.insert(name.clone(), index);
-            }
-        }
-        scopes
+        self.fold_consteval_scopes(|index, _| index)
     }
 
     /// Drop the compile-time value of each variable that a loop body writes, before the body
     /// is checked. The body is checked once, but it runs many times. On a later pass such a
     /// variable does not hold the value that it had before the loop.
-    fn forget_values_a_loop_writes(&mut self, body: &[Statement]) {
-        for name in crate::hir::check::raw::names_a_body_writes(body) {
-            // Every scope: the value of an outer variable of the same name must not show in
-            // place of the dropped one.
-            for scope in 0..self.consteval.env.len() {
-                self.consteval.forget_value(scope, name.as_str());
-            }
+    fn forget_values_a_loop_writes(&mut self, writes: &crate::hir::check::raw::BodyWrites<'_>) {
+        for write in &writes.writes {
+            self.consteval_forget(write.name);
         }
     }
 
@@ -3519,8 +3512,8 @@ impl<'a> TypeChecker<'a> {
 
         for name in touched {
             let Some(&scope) = scopes.get(name.as_ref()) else {
-                // Declared inside the body. Its scope is about to be popped, so there is
-                // nothing outside the loop that could read it.
+                // Declared inside the body. Its scope is popped, so there is nothing outside
+                // the loop that could read it.
                 continue;
             };
             match after.get(name.as_ref()).filter(|_| ran) {
@@ -3619,12 +3612,10 @@ impl<'a> TypeChecker<'a> {
         );
     }
 
-    /// The innermost constant scope holding `name`, if any.
+    /// The scope of the variable `name`, when the compiler knows its value. An outer variable
+    /// of the same name does not count.
     fn consteval_scope_of(&self, name: &str) -> Option<usize> {
-        self.consteval
-            .env
-            .iter()
-            .rposition(|env| env.contains_key(name))
+        self.consteval_lookup(name).map(|(scope, _)| scope)
     }
 
     /// Drop a variable's compile-time value. Used where something happened that the
@@ -3859,12 +3850,7 @@ impl<'a> TypeChecker<'a> {
         if self.consteval.comptime_depth > 0 && !is_verified {
             return;
         }
-        let mut tmp_env = HashMap::new();
-        for env in &self.consteval.env {
-            for (k, v) in env.iter() {
-                tmp_env.insert(k.clone(), v.clone());
-            }
-        }
+        let tmp_env = self.consteval_snapshot();
         // Each assert has its own loop budget. Each evaluation has its own call budget.
         let outer_steps = self.consteval.loop_steps.replace(0);
         let eval_res = self.eval_expr(expr, &tmp_env);

@@ -677,7 +677,7 @@ impl<'a> TypeChecker<'a> {
             name: self.clause_owner_name(func),
             ensures: func.ensures.iter().filter(well_formed).cloned().collect(),
             scope: self.scopes.len() - 1,
-            params_changed: crate::hir::check::raw::names_a_body_writes(&func.body),
+            params_changed: crate::hir::check::raw::body_writes(&func.body).names(),
             owner_candidates: owner_candidates(&func.body, &func.params),
             types: func
                 .params

@@ -39,30 +39,88 @@ enum ComptimeFold {
 
 /// The names that `pattern` binds, in order.
 pub(crate) fn pattern_names(pattern: &Pattern, out: &mut Vec<crate::symbol::Symbol>) {
+    for_each_pattern_name(pattern, &mut |n| out.push(n.clone()));
+}
+
+/// Calls `f` on each name that `pattern` binds, in order.
+pub(crate) fn for_each_pattern_name<'a>(
+    pattern: &'a Pattern,
+    f: &mut dyn FnMut(&'a crate::symbol::Symbol),
+) {
     match pattern {
-        Pattern::Identifier(n) => out.push(n.clone()),
+        Pattern::Identifier(n) => f(n),
         Pattern::EnumVariant {
             payload: Some(parts),
             ..
         } => {
             for part in parts {
-                pattern_names(part, out);
+                for_each_pattern_name(part, f);
             }
         }
         _ => {}
     }
 }
 
+/// The variables of one scope, with their types.
+type ScopeNames = HashMap<Symbol, (Type, crate::syntax::types::Topology)>;
+
 impl<'a> TypeChecker<'a> {
-    /// The constant environment as one map, the innermost scope winning.
-    pub(crate) fn consteval_snapshot(&self) -> HashMap<crate::symbol::Symbol, Value> {
-        let mut env = HashMap::new();
-        for scope in &self.consteval.env {
-            for (k, v) in scope.iter() {
-                env.insert(k.clone(), v.clone());
+    /// The known value of the variable `name` and the scope of that variable. `env[i]` holds the
+    /// known values of the variables in `scopes[i]`. A variable hides each outer variable of the
+    /// same name, so the answer is `None` when the innermost variable `name` has no known value.
+    pub(crate) fn consteval_lookup_in<'v>(
+        env: &'v [crate::hir::scope_values::ScopeValues],
+        scopes: &[ScopeNames],
+        name: &str,
+    ) -> Option<(usize, &'v Value)> {
+        assert_eq!(env.len(), scopes.len(), "each scope has its known values");
+        for (index, (values, names)) in env.iter().zip(scopes).enumerate().rev() {
+            if let Some(value) = values.get(name) {
+                return Some((index, value));
+            }
+            if names.contains_key(name) {
+                return None;
             }
         }
-        env
+        None
+    }
+
+    /// [`Self::consteval_lookup_in`] for the scopes open now.
+    pub(crate) fn consteval_lookup(&self, name: &str) -> Option<(usize, &Value)> {
+        Self::consteval_lookup_in(&self.consteval.env, &self.scopes, name)
+    }
+
+    /// Removes from `map` each name that `names` declares.
+    fn remove_scope_names<V>(map: &mut HashMap<Symbol, V>, names: &ScopeNames) {
+        if names.len() < map.len() {
+            for name in names.keys() {
+                map.remove(name);
+            }
+        } else {
+            map.retain(|name, _| !names.contains_key(name));
+        }
+    }
+
+    /// Collects one entry per visible variable with a known value, innermost scope winning.
+    pub(crate) fn fold_consteval_scopes<V>(
+        &self,
+        mut entry: impl FnMut(usize, &Value) -> V,
+    ) -> HashMap<Symbol, V> {
+        assert_eq!(self.consteval.env.len(), self.scopes.len());
+        let mut out = HashMap::new();
+        for (index, (scope, names)) in self.consteval.env.iter().zip(&self.scopes).enumerate() {
+            Self::remove_scope_names(&mut out, names);
+            for (k, v) in scope.iter() {
+                out.insert(k.clone(), entry(index, v));
+            }
+        }
+        out
+    }
+
+    /// The constant environment as one map: the known value of each variable that no inner
+    /// variable of the same name hides.
+    pub(crate) fn consteval_snapshot(&self) -> HashMap<crate::symbol::Symbol, Value> {
+        self.fold_consteval_scopes(|_, v| v.clone())
     }
 
     /// The constant values that `expr` reads: the values of the names in it. `eval_expr` runs
@@ -74,8 +132,7 @@ impl<'a> TypeChecker<'a> {
         let mut values = HashMap::new();
         visit_expr(expr, &mut |e| {
             if let Expr::Identifier(id) = e {
-                let innermost = self.consteval.env.iter().rev();
-                if let Some(value) = innermost.filter_map(|scope| scope.get(&id.name)).next() {
+                if let Some((_, value)) = self.consteval_lookup(id.name.as_ref()) {
                     values.insert(id.name.clone(), value.clone());
                 }
             }

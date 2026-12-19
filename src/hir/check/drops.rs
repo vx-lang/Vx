@@ -1252,7 +1252,7 @@ impl<'a> TypeChecker<'a> {
         }
         let item = self.drops_fresh("item");
         let user = std::mem::replace(iter, item.clone());
-        let is_mut = crate::hir::check::raw::body_reassigns(body, &user);
+        let is_mut = crate::hir::check::raw::body_writes(body).assigns_or_opaque(&user);
         body.insert(0, let_stmt(&user, is_mut, item_ty.clone(), ident(&item)));
     }
 

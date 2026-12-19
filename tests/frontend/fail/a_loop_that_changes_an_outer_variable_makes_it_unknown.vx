@@ -1,0 +1,213 @@
+//===- a_loop_that_changes_an_outer_variable_makes_it_unknown.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Each `comptime` block here reads a variable whose value is not known when compiling, so the
+// block cannot be evaluated (E3033).
+//
+// In the first three functions, the loop writes the outer `n`, also when the body declares its
+// own `n` too. So the value of the outer `n` is not known after the loop.
+//
+// In the other functions, a variable is 5, and a later variable of the same name hides it. The
+// value of the later variable is not known. The compiler must not give the value 5 in its place.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+
+fn write_before_the_inner_let() -> i32 {
+  let mut n = 5;
+  for k in 0..2 {
+    n = n + k;
+    let mut n = 0;
+    n = 1;
+    let _r = n;
+  }
+  // CHECK: Error[E3033] at {{.*}}.vx:[[@LINE+2]]:5: this `comptime` block cannot be evaluated
+  return comptime {
+    n
+  };
+}
+
+fn write_after_a_block_with_an_inner_let(v : i32) -> i32 {
+  let mut n = 5;
+  for k in 0..2 {
+    if v > 0 {
+      let mut n = 0;
+      n = 1;
+      let _r = n;
+    }
+    n = n + k;
+  }
+  // CHECK: Error[E3033] at {{.*}}.vx:[[@LINE+2]]:5: this `comptime` block cannot be evaluated
+  return comptime {
+    n
+  };
+}
+
+// The value of `let n` is worked out before the inner `n` exists, so it writes the outer `n`.
+fn write_in_the_value_of_the_inner_let(v : i32) -> i32 {
+  let mut n = 5;
+  for k in 0..2 {
+    let n = if v > k {
+      n = n + 1;
+      n
+    } else {
+      n
+    };
+    let _r = n;
+  }
+  // CHECK: Error[E3033] at {{.*}}.vx:[[@LINE+2]]:5: this `comptime` block cannot be evaluated
+  return comptime {
+    n
+  };
+}
+
+fn read_the_inner_variable_in_the_loop(v : i32) -> i32 {
+  let n = 5;
+  let mut s = 0;
+  for k in 0..2 {
+    let mut n = v;
+    n = n + k;
+    // CHECK: Error[E3033] at {{.*}}.vx:[[@LINE+2]]:7: this `comptime` block cannot be evaluated
+    s = s + comptime {
+      n
+    };
+  }
+  return s + n;
+}
+
+// The inner `n` starts at 1, and the loop changes it, so it has a new value on each pass.
+fn read_a_changed_variable_that_hides_an_outer_one() -> i32 {
+  let n = 5;
+  let mut s = 0;
+  if true {
+    let mut n = 1;
+    for k in 0..2 {
+      // CHECK: Error[E3033] at {{.*}}.vx:[[@LINE+2]]:9: this `comptime` block cannot be evaluated
+      s = s + comptime {
+        n
+      };
+      n = n + k;
+    }
+  }
+  return s + n;
+}
+
+// The inner `n` is still there after the loop, and the loop changed it.
+fn read_after_a_for_loop_that_changes_the_inner_variable() -> i32 {
+  let n = 5;
+  let mut r = 0;
+  if true {
+    let mut n = 1;
+    for k in 0..3 {
+      n = n + k;
+    }
+    // CHECK: Error[E3033] at {{.*}}.vx:[[@LINE+2]]:7: this `comptime` block cannot be evaluated
+    r = comptime {
+      n
+    };
+  }
+  return r + n;
+}
+
+fn read_after_a_loop_that_changes_the_inner_variable() -> i32 {
+  let n = 5;
+  let mut r = 0;
+  if true {
+    let mut n = 1;
+    loop {
+      n = n + 1;
+      if n > 3 {
+        break;
+      }
+    }
+    // CHECK: Error[E3033] at {{.*}}.vx:[[@LINE+2]]:7: this `comptime` block cannot be evaluated
+    r = comptime {
+      n
+    };
+  }
+  return r + n;
+}
+
+fn assign_a_value_that_is_not_known(v : i32) -> i32 {
+  let n = 5;
+  if v > 0 {
+    let mut n = v;
+    n = v + 1;
+    // CHECK: Error[E3033] at {{.*}}.vx:[[@LINE+2]]:7: this `comptime` block cannot be evaluated
+    return comptime {
+      n
+    };
+  }
+  return n;
+}
+
+// The compiler does not learn a value from an assignment to a variable whose value it does not
+// know, so it does not know that `n` is 7.
+fn assign_a_constant(v : i32) -> i32 {
+  let n = 5;
+  if v > 0 {
+    let mut n = v;
+    n = 7;
+    // CHECK: Error[E3033] at {{.*}}.vx:[[@LINE+2]]:7: this `comptime` block cannot be evaluated
+    return comptime {
+      n
+    };
+  }
+  return n;
+}
+
+// The loop variable `i` is 0, 1 and 2, not the outer value 5.
+fn read_a_loop_variable_that_hides_an_outer_one() -> i32 {
+  let i = 5;
+  let mut s = 0;
+  for i in 0..3 {
+    // CHECK: Error[E3033] at {{.*}}.vx:[[@LINE+2]]:7: this `comptime` block cannot be evaluated
+    s = s + comptime {
+      i
+    };
+  }
+  return s + i;
+}
+
+// The second `let n` in the same block hides the first one.
+fn a_second_let_in_the_same_block(v : i32) -> i32 {
+  let n = 5;
+  let n = v;
+  // CHECK: Error[E3033] at {{.*}}.vx:[[@LINE+2]]:5: this `comptime` block cannot be evaluated
+  return comptime {
+    n
+  };
+}
+
+// `m` is worked out from the later `n`, whose value is not known.
+fn a_value_worked_out_from_a_later_variable(v : i32) -> i32 {
+  let n = 5;
+  if v > 0 {
+    let n = v;
+    let m = n + 1;
+    // CHECK: Error[E3033] at {{.*}}.vx:[[@LINE+2]]:7: this `comptime` block cannot be evaluated
+    return comptime {
+      m
+    };
+  }
+  return n;
+}
+
+fn main() -> i32 {
+  return write_before_the_inner_let()
+  + write_after_a_block_with_an_inner_let(1)
+  + write_in_the_value_of_the_inner_let(1)
+  + read_the_inner_variable_in_the_loop(1)
+  + read_a_changed_variable_that_hides_an_outer_one()
+  + read_after_a_for_loop_that_changes_the_inner_variable()
+  + read_after_a_loop_that_changes_the_inner_variable()
+  + assign_a_value_that_is_not_known(1)
+  + assign_a_constant(1)
+  + read_a_loop_variable_that_hides_an_outer_one()
+  + a_second_let_in_the_same_block(1)
+  + a_value_worked_out_from_a_later_variable(1);
+}
+// CHECK: 12 error(s) emitted

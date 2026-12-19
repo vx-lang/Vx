@@ -1467,14 +1467,7 @@ impl<'a> TypeChecker<'a> {
         let Expr::Identifier(lane) = idx else {
             return;
         };
-        let across = |c: &crate::hir::env::UnrollCandidate| c.across;
-        if !self
-            .unroll_candidates
-            .iter()
-            .rev()
-            .find(|c| c.var == lane.name)
-            .is_some_and(across)
-        {
+        if !self.unroll_candidate(&lane.name).is_some_and(|c| c.across) {
             return;
         }
         let mut e = obj;
@@ -1482,12 +1475,7 @@ impl<'a> TypeChecker<'a> {
             let mut names = Vec::new();
             if Self::index_names(&r.index, &mut names) {
                 for name in names {
-                    let candidate = self
-                        .unroll_candidates
-                        .iter_mut()
-                        .rev()
-                        .find(|c| c.var == name);
-                    if let Some(c) = candidate {
+                    if let Some(c) = self.unroll_candidate_mut(&name) {
                         if !c.across
                             && matches!(c.bounds, Some((lo, hi)) if hi - lo <= MAX_UNROLLED_PASSES)
                         {
@@ -1529,12 +1517,7 @@ impl<'a> TypeChecker<'a> {
             if constant {
                 continue;
             }
-            let candidate = self
-                .unroll_candidates
-                .iter_mut()
-                .rev()
-                .find(|c| c.var == *name);
-            match candidate {
+            match self.unroll_candidate_mut(name) {
                 // The row of a subgroup in a tile of sums in registers, `acc[w]`. Only such a
                 // tile may take the variable of an `across` loop, which is never unrolled. The
                 // end of the function decides (check/subgroup_registers.rs).
@@ -1589,6 +1572,25 @@ impl<'a> TypeChecker<'a> {
                 Some(crate::diagnostic::SourceSpan::from_ast_span(ix_span)),
             );
         }
+    }
+
+    /// The `for` loop whose variable the name `name` means here.
+    fn unroll_candidate(&self, name: &str) -> Option<&crate::hir::env::UnrollCandidate> {
+        self.unroll_candidates
+            .iter()
+            .rev()
+            .find(|c| c.is_visible(name))
+    }
+
+    /// [`Self::unroll_candidate`], to change.
+    fn unroll_candidate_mut(
+        &mut self,
+        name: &str,
+    ) -> Option<&mut crate::hir::env::UnrollCandidate> {
+        self.unroll_candidates
+            .iter_mut()
+            .rev()
+            .find(|c| c.is_visible(name))
     }
 
     /// Collects the variables of an index made of numbers, variables and arithmetic. False when

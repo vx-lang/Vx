@@ -1,0 +1,73 @@
+//===- a_loop_item_without_mut_cannot_be_borrowed_mut.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Here each item of `for v in items` is a `Vec`, a type with a drop. The compiler declares
+// `v` as `mut` when the loop body assigns `v`, so the whole body can then also take `&mut v`.
+// A body that does not assign `v` cannot take `&mut v` (E4010). An assignment to another `v`
+// that the body declares is not an assignment to the item.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+
+import std::vec;
+
+fn add_one(v : &mut Vec<i32>) -> void {
+  v.push(1);
+}
+
+fn assign_the_item(items : Vec<Vec<i32>>) -> i32 {
+  for v in items {
+    v = Vec<i32>::new();
+    let _n = v.len();
+  }
+  return 0;
+}
+
+fn borrow_the_item_mut(items : Vec<Vec<i32>>) -> i32 {
+  for v in items {
+    // CHECK: Error[E4010] at {{.*}}.vx:[[@LINE+1]]:13: `v` is not declared `mut`, so it cannot be borrowed `&mut`
+    add_one(&mut v);
+  }
+  return 0;
+}
+
+fn assign_the_item_inside_an_if_then_borrow_it_mut(items : Vec<Vec<i32>>) -> i32 {
+  for v in items {
+    let _x = 1 + if true {
+      v = Vec<i32>::new();
+      2
+    } else {
+      1
+    };
+    add_one(&mut v);
+  }
+  return 0;
+}
+
+fn assign_another_v_then_borrow_the_item_mut(items : Vec<Vec<i32>>) -> i32 {
+  for v in items {
+    if true {
+      let mut v = Vec<i32>::new();
+      v = Vec<i32>::new();
+      let _n = v.len();
+    }
+    // CHECK: Error[E4010] at {{.*}}.vx:[[@LINE+1]]:13: `v` is not declared `mut`, so it cannot be borrowed `&mut`
+    add_one(&mut v);
+  }
+  return 0;
+}
+
+fn main() -> i32 {
+  let a = Vec<Vec<i32>>::new();
+  let b = Vec<Vec<i32>>::new();
+  let c = Vec<Vec<i32>>::new();
+  let d = Vec<Vec<i32>>::new();
+  return assign_the_item(a)
+  + borrow_the_item_mut(b)
+  + assign_the_item_inside_an_if_then_borrow_it_mut(c)
+  + assign_another_v_then_borrow_the_item_mut(d);
+}
+// CHECK: 2 error(s) emitted

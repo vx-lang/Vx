@@ -821,6 +821,16 @@ pub(crate) struct UnrollCandidate {
     pub(crate) used: bool,
     /// The loop is an `across` loop, which the code generator never unrolls.
     pub(crate) across: bool,
+    /// The depth of the scope of a variable that hides the loop variable, while that scope is
+    /// open. The name then means that variable.
+    pub(crate) hidden_at: Option<usize>,
+}
+
+impl UnrollCandidate {
+    /// Whether `name` currently refers to this loop's variable (not hidden by a later binding).
+    pub(crate) fn is_visible(&self, name: &str) -> bool {
+        self.var.as_ref() == name && self.hidden_at.is_none()
+    }
 }
 
 pub struct TypeChecker<'a> {
@@ -1220,7 +1230,14 @@ impl<'a> TypeChecker<'a> {
         }
         let depth = self.scopes.len();
         let mut declared_here = std::collections::HashSet::new();
-        if let Some(vars) = self.scopes.pop() {
+        let popped = self.scopes.pop();
+        // The other stacks stay in step with `scopes`, also for a generic `Drop` that the end
+        // of the scope checks.
+        self.borrow.moved_vars.pop();
+        self.borrow.mutable_vars.pop();
+        self.borrow.bound_behind_ref.pop();
+        self.consteval.env.pop();
+        if let Some(vars) = popped {
             self.pointer_facts_end_scope(&vars);
             // After the scope, the name is an outer variable, or no variable. The value of an
             // integer variable keeps its facts under a new name. Then one pass over the facts
@@ -1232,10 +1249,11 @@ impl<'a> TypeChecker<'a> {
             declared_here = vars.into_keys().collect();
         }
         self.show_hidden_parameters_again(depth);
-        self.borrow.moved_vars.pop();
-        self.borrow.mutable_vars.pop();
-        self.borrow.bound_behind_ref.pop();
-        self.consteval.env.pop();
+        for c in &mut self.unroll_candidates {
+            if c.hidden_at == Some(depth) {
+                c.hidden_at = None;
+            }
+        }
         self.literal_typed_lets.retain(|_, d| *d + 1 < depth);
         self.string_literal_lets.retain(|_, (d, _)| *d + 1 < depth);
         self.borrow
@@ -1409,6 +1427,12 @@ impl<'a> TypeChecker<'a> {
         }
         // Nor do the facts about the old one, such as an outer `y == 1` under `Some(y)`.
         self.forget_value_facts_about(&name);
+        let depth = self.scopes.len();
+        for c in &mut self.unroll_candidates {
+            if c.is_visible(&name) {
+                c.hidden_at = Some(depth);
+            }
+        }
         let current_top = self.active_topology.clone();
         if let Some(scope) = self.scopes.last_mut() {
             scope.insert(name.into(), (ty, current_top));
@@ -2597,6 +2621,7 @@ impl<'a> TypeChecker<'a> {
         let outer_closure_depths = std::mem::take(&mut self.mono.closure_depths);
         let outer_captures = std::mem::take(&mut self.mono.closure_captures_stack);
         let outer_capture_uses = std::mem::take(&mut self.mono.closure_capture_uses);
+        let outer_unroll = std::mem::take(&mut self.unroll_candidates);
         // The transfer tokens of the caller are waited in the caller. The body starts again at
         // the depth of the base scope, so the end of one of its scopes could look like theirs.
         let outer_tokens = std::mem::take(&mut self.tokens);
@@ -2615,7 +2640,8 @@ impl<'a> TypeChecker<'a> {
                     .unwrap()
                     .insert(name.clone(), v.clone());
             }
-            if let Some(v) = outer_consteval.iter().rev().find_map(|s| s.get(&name)) {
+            if let Some((_, v)) = Self::consteval_lookup_in(&outer_consteval, &outer_scopes, &name)
+            {
                 let innermost = self.consteval.env.len() - 1;
                 self.consteval
                     .scope_values_mut(innermost)
@@ -2862,6 +2888,7 @@ impl<'a> TypeChecker<'a> {
         self.mono.closure_depths = outer_closure_depths;
         self.mono.closure_captures_stack = outer_captures;
         self.mono.closure_capture_uses = outer_capture_uses;
+        self.unroll_candidates = outer_unroll;
         assert!(
             self.tokens.is_empty(),
             "a function body left a transfer token in the list"
