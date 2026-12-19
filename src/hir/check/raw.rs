@@ -37,6 +37,7 @@
 //===----------------------------------------------------------------------===//
 
 use super::super::*;
+use super::vec_elements::VecChange;
 use crate::diagnostic::{DiagnosticCode, SourceSpan};
 use crate::hir::check_state::Fact;
 use crate::syntax::expr::{Expr, FunctionCallExpr, LogicalOpExpr, NumberExpr, RelationalOpExpr};
@@ -1796,24 +1797,33 @@ impl<'a> TypeChecker<'a> {
             changes.extend(written);
             let gives_back = !this.calls_a_function_without_invariant(expr);
             // `v.set(i, x)` writes one element of a `Vec`, as `a[i] = x` writes one element of a
-            // tensor. The other facts about `v` stay. A call can note `v` more than once.
-            let mut element_write = this.vec_element_write(expr);
-            let mut written_element_of = None;
+            // tensor, and `v.push(x)` and `v.pop()` change `v.len`. The other facts about `v`
+            // stay. A call can note `v` more than once.
+            let mut vec_change = this.vec_change(expr);
+            let mut changed_vec = None;
             for (name, behind) in changes {
-                if written_element_of.as_ref() == Some(&name) {
+                if changed_vec.as_ref() == Some(&name) {
                     continue;
                 }
-                if let Some((v, index, value)) =
-                    element_write.take_if(|(v, ..)| v.as_ref() == name.as_str())
-                {
-                    let known = !this.a_call_that_changes_an_argument(&value);
-                    let kept = this.keep_facts_over_a_vec_element_write(&v, &index, &value, known);
-                    if let Some(fact) = kept {
-                        this.consteval.add_facts(fact);
+                if let Some(change) = vec_change.take_if(|c| c.vec().as_ref() == name.as_str()) {
+                    let kept = match &change {
+                        VecChange::Set(v, index, value) => {
+                            let known = !this.a_call_that_changes_an_argument(value);
+                            (this.keep_facts_over_a_vec_element_write(v, index, value, known))
+                                .map(|fact| fact.into_iter().collect())
+                        }
+                        VecChange::Push(v, value) => {
+                            let known = !this.a_call_that_changes_an_argument(value);
+                            this.keep_facts_over_a_vec_push(v, value, known)
+                        }
+                        VecChange::Pop(v) => this.keep_facts_over_a_vec_pop(v),
+                    };
+                    if let Some(facts) = kept {
+                        this.consteval.add_facts(facts);
                         if gives_back {
                             this.assume_invariants_of(&name);
                         }
-                        written_element_of = Some(name);
+                        changed_vec = Some(name);
                         continue;
                     }
                 }

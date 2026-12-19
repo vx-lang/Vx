@@ -1238,6 +1238,9 @@ impl<'a> TypeChecker<'a> {
         self.consteval.env.pop();
         self.literal_typed_lets.retain(|_, d| *d + 1 < depth);
         self.string_literal_lets.retain(|_, (d, _)| *d + 1 < depth);
+        self.borrow
+            .refs_to_broadcasts
+            .retain(|(_, scope)| *scope + 1 < depth);
         self.borrow.unshadow(depth);
 
         // Lexical Lifetime cleanup: Remove borrows originating in this scope. A borrow
@@ -2539,6 +2542,7 @@ impl<'a> TypeChecker<'a> {
         let prev_fact_change_frames = std::mem::take(&mut self.fact_change_frames);
         let prev_pointer_state = self.pointer_facts_enter_body();
         self.check_atomic_contract(func);
+        self.check_atomic_clause_needed(func);
         // An atomic clause is for the race proof, not for the prover.
         let proved: Vec<Expr> = func
             .ensures
@@ -2635,6 +2639,7 @@ impl<'a> TypeChecker<'a> {
         let prev_views = std::mem::take(&mut self.borrow.views);
         let prev_foreign_views = std::mem::take(&mut self.borrow.foreign_views);
         let prev_const_views = std::mem::take(&mut self.borrow.const_views);
+        let prev_refs_to_broadcasts = std::mem::take(&mut self.borrow.refs_to_broadcasts);
         let prev_view_owners = std::mem::take(&mut self.borrow.view_owners_by_let);
         let prev_declared_views = std::mem::take(&mut self.borrow.declared_views);
         // The borrow table too. A function's body can be checked from inside another's: a
@@ -2888,6 +2893,7 @@ impl<'a> TypeChecker<'a> {
         self.borrow.views = prev_views;
         self.borrow.foreign_views = prev_foreign_views;
         self.borrow.const_views = prev_const_views;
+        self.borrow.refs_to_broadcasts = prev_refs_to_broadcasts;
         self.borrow.view_owners_by_let = prev_view_owners;
         self.borrow.declared_views = prev_declared_views;
         self.borrow.restore(prev_borrows);

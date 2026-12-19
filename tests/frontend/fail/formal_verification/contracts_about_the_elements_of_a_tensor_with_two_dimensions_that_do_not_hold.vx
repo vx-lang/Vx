@@ -1,0 +1,114 @@
+// A write `a[i][j] = v` can change each fact about an element `a[s][t]` with `s == i` and
+// `t == j`. And `a[i][j]` and `a[k][l]` can be two elements when one index differs. The prover
+// must refuse each proof below.
+// `contracts_about_the_elements_of_a_tensor_with_two_dimensions.vx` has the proofs that it makes.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: Error[E8001] {{.*}} Function '_any_element' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_row_that_can_be_equal' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_column_that_can_be_equal' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_the_written_element' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_one_equal_index' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_swapped_indexes' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_numbers_that_differ_in_one_place' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_write_of_a_row' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_the_value_before_the_write' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_an_index_that_reads_the_tensor' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_range_over_a_row_that_can_be_equal' cannot prove postcondition
+
+import core::iter;
+
+// Nothing says that the write is not to `a[1][2]`.
+fn _any_element(a : &mut Tensor<i64, [4, 4]>, i : usize, j : usize) -> i64
+requires i < 4 && j < 4
+requires a[1][2] == 2
+ensures return == 2 {
+  a[i][j] = 5;
+  return a[1][2];
+}
+
+// `i` can be 1.
+fn _a_row_that_can_be_equal(a : &mut Tensor<i64, [4, 4]>, i : usize) -> i64
+requires i < 4
+requires a[1][0] == 2
+ensures return == 2 {
+  a[i][0] = 5;
+  return a[1][0];
+}
+
+// `j` can be 2.
+fn _a_column_that_can_be_equal(a : &mut Tensor<i64, [4, 4]>, j : usize) -> i64
+requires j < 4
+requires a[1][2] == 2
+ensures return == 2 {
+  a[1][j] = 5;
+  return a[1][2];
+}
+
+// The write changes the element that the fact is about.
+fn _the_written_element(a : &mut Tensor<i64, [4, 4]>) -> i64
+requires a[1][2] == 2
+ensures return == 2 {
+  a[1][2] = 5;
+  return a[1][2];
+}
+
+// `i == j`, but `k` and `l` can differ.
+fn _one_equal_index(a : &Tensor<i64, [4, 4]>, i : usize, j : usize, k : usize, l : usize) -> i64
+requires i < 4 && j < 4 && k < 4 && l < 4 && i == j
+requires a[i][k] == 3
+ensures return == 3 {
+  return a[j][l];
+}
+
+// `a[j][i]` is another element than `a[i][j]` when `i != j`.
+fn _swapped_indexes(a : &Tensor<i64, [4, 4]>, i : usize, j : usize) -> i64
+requires i < 4 && j < 4
+requires a[i][j] == 3
+ensures return == 3 {
+  return a[j][i];
+}
+
+// `a[0][1]` and `a[1][0]` are two elements.
+fn _numbers_that_differ_in_one_place(a : &Tensor<i64, [4, 4]>) -> i64
+requires a[0][1] == 3
+ensures return == 3 {
+  return a[1][0];
+}
+
+// A write of the whole row 1 changes `a[1][2]`.
+fn _a_write_of_a_row(a : &mut Tensor<i64, [4, 4]>, b : Tensor<i64, [4]>) -> i64
+requires a[1][2] == 2
+ensures return == 2 {
+  a[1] = b;
+  return a[1][2];
+}
+
+// The value of `a[2][3]` after the write is 5.
+fn _the_value_before_the_write(a : &mut Tensor<i64, [4, 4]>) -> i64
+requires a[2][3] == 4
+ensures return == 4 {
+  a[2][3] = a[2][3] + 1;
+  return a[2][3];
+}
+
+// The index reads `a[0][1]`, which is 0, so the write changes `a[0][1]` to 5.
+fn _an_index_that_reads_the_tensor(a : &mut Tensor<i64, [4, 4]>) -> i64
+requires a[0][1] == 0
+ensures return == 0 {
+  a[a[0][1] as usize][1] = 5;
+  return a[0][1];
+}
+
+// `r` can be 0, so the write can change the row that the range is about.
+fn _a_range_over_a_row_that_can_be_equal(a : &mut Tensor<i64, [4, 4]>, r : usize) -> i64
+requires r < 4
+requires range(0, 4).all(| k : i64 | a[0][k as usize] == 1)
+ensures range(0, 4).all(| k : i64 | a[0][k as usize] == 1) {
+  a[r][1] = 7;
+  return 0;
+}
+
+fn main() -> i32 {
+  return 0;
+}

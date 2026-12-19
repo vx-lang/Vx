@@ -805,7 +805,7 @@ impl<'a> TypeChecker<'a> {
             }
             Statement::Drop(_) | Statement::Error(_) => {}
         }
-        self.check_frame_escape(stmt);
+        self.check_frame_escape(stmt, None);
         self.end_moved_tiles();
         self.errors.at = prev_statement_span;
     }
@@ -1075,6 +1075,7 @@ impl<'a> TypeChecker<'a> {
                 }
             }
         }
+        self.note_reference_to_a_broadcast(name.as_ref(), expr, &binding_ty);
         // A `&mut` bound before this line points at the earlier variable of this name.
         self.borrow
             .store_target_vars
@@ -3189,6 +3190,7 @@ impl<'a> TypeChecker<'a> {
                 self.drops_note_assign(id.name.as_ref(), owner_before, id.span.line, in_place);
                 self.unconsume(id.name.as_ref());
                 self.borrow.views.remove(id.name.as_ref());
+                self.note_reference_to_a_broadcast(id.name.as_ref(), rhs, &lhs_ty);
                 if !self.speculating {
                     let depth = self.borrow_holder_depth(&id.name);
                     for from in Self::value_variables(rhs) {
@@ -3730,7 +3732,7 @@ impl<'a> TypeChecker<'a> {
         }
         self.expected_type = prev_expected;
         self.prove_pointer_ensures(Some(expr), *span, "at this `return`");
-        self.check_frame_escape_of_a_return(expr);
+        self.check_frame_escape_of_a_return(expr, &ty);
         self.drops_exit("return", span, crate::hir::check::drops::ExitTo::Function);
 
         let mut expected_ty = return_type.clone();

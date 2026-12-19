@@ -8,9 +8,8 @@
 // An element atomic writes through a pointer, so it checks the index itself. Index 3 of a tensor
 // of 3 elements stops the program.
 //
-// RUN: not vxc %s --run 2>&1 | FileCheck %s
+// RUN: not vxc %s --run 2>&1 | FileCheck %s --implicit-check-not="after"
 // CHECK: atomic read-modify-write: the index is outside the tensor
-// CHECK-NOT: after
 import core::sync::atomic;
 
 fn main() -> i32 {

@@ -272,6 +272,63 @@ stamp_secret!(i16 , u16);
 stamp_secret!(i32 , u32);
 stamp_secret!(i64 , u64);
 
+// Converts a secret integer to another width, as `as` converts a plain one: a narrower type keeps
+// the low bits, and a wider type gets zeros, or copies of the sign bit when `$t` is signed.
+macro_rules stamp_secret_casts {
+  ($t : ident) => {
+    impl Secret<$t> {
+      /// The secret as a `u8`, as `as u8` converts it.
+      pub fn to_u8(self : Secret<$t>) -> Secret<u8> {
+        return Secret { value : self.value as u8 };
+      }
+
+      /// The secret as a `u16`, as `as u16` converts it.
+      pub fn to_u16(self : Secret<$t>) -> Secret<u16> {
+        return Secret { value : self.value as u16 };
+      }
+
+      /// The secret as a `u32`, as `as u32` converts it.
+      pub fn to_u32(self : Secret<$t>) -> Secret<u32> {
+        return Secret { value : self.value as u32 };
+      }
+
+      /// The secret as a `u64`, as `as u64` converts it.
+      pub fn to_u64(self : Secret<$t>) -> Secret<u64> {
+        return Secret { value : self.value as u64 };
+      }
+
+      /// The secret as an `i8`, as `as i8` converts it.
+      pub fn to_i8(self : Secret<$t>) -> Secret<i8> {
+        return Secret { value : self.value as i8 };
+      }
+
+      /// The secret as an `i16`, as `as i16` converts it.
+      pub fn to_i16(self : Secret<$t>) -> Secret<i16> {
+        return Secret { value : self.value as i16 };
+      }
+
+      /// The secret as an `i32`, as `as i32` converts it.
+      pub fn to_i32(self : Secret<$t>) -> Secret<i32> {
+        return Secret { value : self.value as i32 };
+      }
+
+      /// The secret as an `i64`, as `as i64` converts it.
+      pub fn to_i64(self : Secret<$t>) -> Secret<i64> {
+        return Secret { value : self.value as i64 };
+      }
+    }
+  };
+}
+
+stamp_secret_casts!(u8);
+stamp_secret_casts!(u16);
+stamp_secret_casts!(u32);
+stamp_secret_casts!(u64);
+stamp_secret_casts!(i8);
+stamp_secret_casts!(i16);
+stamp_secret_casts!(i32);
+stamp_secret_casts!(i64);
+
 // `$n` lanes of `$t`, and `$mlir` is the MLIR type of a lane. A vector op takes each lane on its
 // own, and has no branch.
 macro_rules stamp_ct_vector {

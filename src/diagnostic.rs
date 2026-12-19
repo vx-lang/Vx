@@ -652,8 +652,9 @@ pub enum DiagnosticCode {
     /// A broadcast, or a view made from one, where the elements of a tensor must be in one block
     /// of memory: an argument of a function, a `&Tensor` part of a struct or tuple literal, an
     /// input of an `mlir!` block, a tensor that a closure captures, or the tensor of `reshape` or
-    /// `transpose`. `t.broadcast([3, 4])` repeats the elements of `t` and does not copy them. Pass
-    /// a copy, made with `.clone()`.
+    /// `transpose`. `t.broadcast([3, 4])` repeats the elements of `t` and does not copy them. A `&`
+    /// variable that points to a broadcast, as `r` after `let r = &wide`, is one too. Pass a copy,
+    /// made with `.clone()`.
     E4018,
     /// A write through a broadcast, or through a view made from one: an assignment to an element
     /// or a row of it, or a `&mut` borrow of it. Each element of the tensor shows at many indexes
@@ -693,7 +694,8 @@ pub enum DiagnosticCode {
     /// in Rust. A `pkg` function is visible to the files of its package only. So a
     /// library can keep a helper that only its own code may call, such as one that reads
     /// through a raw pointer. A struct, an enum, a trait or a constant has a level too, and a
-    /// file that the level does not reach cannot name it.
+    /// file that the level does not reach cannot name it. A method of a trait impl has the level
+    /// of its trait.
     E5005,
     /// A signature that names a type, a trait or a constant that is less visible than the
     /// signature, such as a `pub fn` that takes a `pkg` struct. A caller could then hold a value
@@ -710,6 +712,11 @@ pub enum DiagnosticCode {
     /// `pub sealed trait`, but only its own package can implement it. So the package knows each
     /// impl of the trait, and it can add a method to the trait without breaking other packages.
     E5008,
+    /// A use of a `pkg impl` outside its package. A call of a method of the impl uses it. So do an
+    /// operator that the impl gives and a call of a generic function whose bound the impl
+    /// satisfies. An impl with no level has the level of its trait. A `pkg impl Show for Plan`
+    /// still keeps every other package from writing a second impl of `Show` for `Plan`.
+    E5009,
 
     // --- Topology/Hardware Errors (E6xxx) ---
     /// Topology mismatch in function call
@@ -971,7 +978,7 @@ pub enum DiagnosticCode {
     /// A call does not meet the called function's precondition (`requires`)
     E8006,
     /// An access clause that does not hold: an `atomic(t)` whose body uses `t` without an atomic
-    /// operation, a `reads_only(t)` whose body may write `t`, or a `writes_only()` whose body may
+    /// operation, other than to ask for its size, a `reads_only(t)` whose body may write `t`, or a `writes_only()` whose body may
     /// write memory
     E8007,
     /// A loop invariant that the prover cannot show to hold when the loop starts
@@ -1042,6 +1049,13 @@ pub enum DiagnosticCode {
     /// gives back values whose invariant may not hold, so only the file that declares it can call
     /// it. Code in another file calls a function of that file without the clause.
     E8020,
+    /// A function that changes a `&` tensor parameter with an atomic operation, but has no
+    /// `ensures atomic(t)` for it. An atomic operation is a call whose function says `atomic` for
+    /// that argument, as the element atomics of `core::sync::atomic` do, or an `mlir!` block with
+    /// `ensures : [atomic(t)]`. A task sees what a call does to a tensor only in the signature of
+    /// the function. So the clause tells it that the call changes the tensor, and another task
+    /// may then use the tensor only in atomic operations.
+    E8021,
     /// A branch, a division, a shift amount or an index depends on a secret value. The time of
     /// each of these can depend on the value, so the time can show the secret. A value is secret
     /// when it comes from the field of a `Secret<T>` or a `Choice`, also through local variables.

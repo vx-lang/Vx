@@ -8,11 +8,10 @@
 // `unwrap` on a `None` stops the program with a fixed message and the line of
 // the `unwrap`.
 //
-// RUN: not vxc %s 2>&1 | FileCheck %s
-// RUN: not vxc %s --legacy-codegen 2>&1 | FileCheck %s
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not="after the panic"
+// RUN: not vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not="after the panic"
 // CHECK: panic: unwrap called on None
-// CHECK-NEXT: {{^}}  at {{.*}}core_option_unwrap_on_none.vx:20{{$}}
-// CHECK-NOT: after the panic
+// CHECK-NEXT: {{^}}  at {{.*}}core_option_unwrap_on_none.vx:19{{$}}
 import core::option;
 
 fn main() -> i32 {

@@ -362,7 +362,94 @@ impl<'a> Parser<'a> {
             && (matches!(
                 self.peek_n(1).kind,
                 TokenType::Fn | TokenType::Unsafe | TokenType::Extern | TokenType::Safe
-            ) || self.at_type_item(1))
+            ) || self.at_type_item(1)
+                || self.at_impl_item(1))
+    }
+
+    /// Whether an impl starts `n` tokens ahead: `impl`, `unsafe impl`, `extern impl` or
+    /// `unsafe extern impl`.
+    fn at_impl_item(&self, n: usize) -> bool {
+        let mut k = n;
+        while k < n + 2 && matches!(self.peek_n(k).kind, TokenType::Unsafe | TokenType::Extern) {
+            k += 1;
+        }
+        self.peek_n(k).kind == TokenType::Impl
+    }
+
+    /// Whether `pub`, `pkg` or `ws` starts an impl here.
+    fn at_impl_level(&self) -> bool {
+        matches!(
+            self.peek().kind,
+            TokenType::Pub | TokenType::Identifier("pkg") | TokenType::Identifier("ws")
+        ) && self.at_impl_item(1)
+    }
+
+    /// Read the level before an impl.
+    fn parse_impl_level(&mut self) -> ParseResult<'a, (Token<'a>, Visibility)> {
+        let at = self.peek().clone();
+        if self.at_level_word("ws") {
+            return Err(self.error(
+                "`ws` needs a workspace group, and Vx has no manifest to declare one yet. Write \
+                 `pkg impl`, or write no level",
+            ));
+        }
+        Ok((at, self.parse_visibility()?))
+    }
+
+    /// Give `ib` the level that the program wrote before it. Only a trait impl takes a level,
+    /// and only `pkg`.
+    fn set_impl_level(
+        &self,
+        ib: &mut ImplBlock,
+        level: Option<&(Token<'a>, Visibility)>,
+    ) -> ParseResult<'a, ()> {
+        let Some((at, level)) = level else {
+            return Ok(());
+        };
+        // The traits that the compiler uses by itself. A `for` loop calls `Iterator::next` with
+        // no check (rule 4 of docs/lang/visibility.md).
+        const USED_BY_THE_COMPILER: [&str; 10] = [
+            "Copy",
+            "Drop",
+            "Iterator",
+            "IntoIterator",
+            "Send",
+            "Sync",
+            "Relocatable",
+            "HostOnly",
+            "SenderOfAChannel",
+            "ReceiverOfAChannel",
+        ];
+        let word = if *level == Visibility::Public {
+            "pub"
+        } else {
+            "pkg"
+        };
+        match &ib.trait_name {
+            None => Err(self.error_at(
+                at,
+                &format!(
+                    "an inherent impl takes no level. Write the level on each of its methods, as \
+                     in `{word} fn`"
+                ),
+            )),
+            Some(_) if *level == Visibility::Public => Err(self.error_at(
+                at,
+                "an impl of a trait has the level of the trait, so it takes no `pub`. Write `pkg \
+                 impl` to keep the impl in its package",
+            )),
+            Some(t) if USED_BY_THE_COMPILER.contains(&t.as_ref()) => Err(self.error_at(
+                at,
+                &format!(
+                    "the compiler uses an impl of `{t}` by itself, in each package that has a \
+                     value of the type. So the impl cannot be `pkg`"
+                ),
+            )),
+            Some(_) => {
+                ib.visibility = *level;
+                Ok(())
+            }
+        }
     }
 
     /// Whether a struct, an enum, a trait or a constant starts `n` tokens ahead.
@@ -1886,7 +1973,9 @@ impl<'a> Parser<'a> {
                 return Err(self.error("`unsafe fn` on a trait method is not supported yet"));
             }
             if self.check(&TokenType::Pub) {
-                return Err(self.error("a method of a trait needs no `pub`: each one is public"));
+                return Err(
+                    self.error("a method of a trait needs no `pub`: it has the level of the trait")
+                );
             }
             let start = self.pos;
             self.consume(&TokenType::Fn, "Expected 'fn' in trait")?;
@@ -2162,6 +2251,7 @@ impl<'a> Parser<'a> {
             copied_defaults: Vec::new(),
             is_unsafe: false,
             is_extern: false,
+            visibility: Visibility::Public,
         })
     }
 
@@ -2381,7 +2471,7 @@ impl<'a> Parser<'a> {
                             self.peek_n(1).kind,
                             TokenType::Fn | TokenType::Pub | TokenType::Identifier("pkg")
                         ));
-                if !a_function && !self.at_type_item(0) {
+                if self.at_impl_level() || (!a_function && !self.at_type_item(0)) {
                     return Err(self.error(&format!(
                         "a `{} {{ }}` block can hold only functions, structs, enums, traits and \
                          constants",
@@ -2397,6 +2487,11 @@ impl<'a> Parser<'a> {
                 Visibility::Private
             };
             let type_level = self.level_in_block(written, block_level, &item_start)?;
+            let impl_level = if self.at_impl_level() {
+                Some(self.parse_impl_level()?)
+            } else {
+                None
+            };
 
             if self.check(&TokenType::Import) {
                 imports.push(self.parse_import_decl()?);
@@ -2413,6 +2508,7 @@ impl<'a> Parser<'a> {
                 self.advance();
                 let mut ib = self.parse_impl_block()?;
                 ib.is_extern = true;
+                self.set_impl_level(&mut ib, impl_level.as_ref())?;
                 impls.push(ib);
             } else if self.check(&TokenType::Extern) && !self.at_extern_fn() {
                 let mut at = self.peek().clone();
@@ -2460,6 +2556,7 @@ impl<'a> Parser<'a> {
                 self.advance();
                 let mut ib = self.parse_impl_block()?;
                 ib.is_unsafe = true;
+                self.set_impl_level(&mut ib, impl_level.as_ref())?;
                 impls.push(ib);
             } else if self.check(&TokenType::Unsafe)
                 && matches!(self.peek_n(1).kind, TokenType::Extern)
@@ -2470,6 +2567,7 @@ impl<'a> Parser<'a> {
                 let mut ib = self.parse_impl_block()?;
                 ib.is_unsafe = true;
                 ib.is_extern = true;
+                self.set_impl_level(&mut ib, impl_level.as_ref())?;
                 impls.push(ib);
             } else if self.check(&TokenType::Impl) {
                 // `impl Transfer<Memory::A, Memory::B> for Topology::X { ... }` is a transfer
@@ -2483,12 +2581,16 @@ impl<'a> Parser<'a> {
                     &self.peek_n(1).kind,
                     TokenType::Identifier(s) if &**s == "Transfer"
                 ) || matches!(self.peek_n(1).kind, TokenType::Transfer);
-                if is_transfer_impl {
+                if let (true, Some((at, _))) = (is_transfer_impl, &impl_level) {
+                    return Err(self.error_at(at, "a transfer lowering takes no level"));
+                } else if is_transfer_impl {
                     let mut t = self.parse_transfer_impl()?;
                     t.doc_comment = doc_comment;
                     transfer_impls.push(t);
                 } else {
-                    impls.push(self.parse_impl_block()?);
+                    let mut ib = self.parse_impl_block()?;
+                    self.set_impl_level(&mut ib, impl_level.as_ref())?;
+                    impls.push(ib);
                 }
             } else if self.check(&TokenType::Struct) {
                 let start = self.peek().clone();
@@ -3710,6 +3812,45 @@ fn stderr_write(buffer: *const u8, len: i64) -> i64 {
             }
             Err(part) => {
                 let error = format!("{:?}", parsed.expect_err(input));
+                assert!(error.contains(part), "{input}: {error}");
+            }
+        }
+    }
+
+    /// The level of the impl in each `head` that the parser takes, or a part of its error.
+    /// An impl with no level has the level of its trait, which `Public` stands for.
+    #[rstest]
+    #[case("impl Show for P", Ok(Visibility::Public))]
+    #[case("pkg impl Show for P", Ok(Visibility::Package))]
+    #[case("pkg unsafe impl Show for P", Ok(Visibility::Package))]
+    #[case("pkg extern impl Show for P", Ok(Visibility::Package))]
+    #[case("pkg unsafe extern impl Show for P", Ok(Visibility::Package))]
+    #[case("pub impl Show for P", Err("so it takes no `pub`"))]
+    #[case("ws impl Show for P", Err("Write `pkg impl`"))]
+    #[case("pkg impl P", Err("an inherent impl takes no level"))]
+    #[case("pub impl P", Err("as in `pub fn`"))]
+    #[case("pkg impl Drop for P", Err("the compiler uses an impl of `Drop`"))]
+    #[case(
+        "pkg impl Iterator for P",
+        Err("the compiler uses an impl of `Iterator`")
+    )]
+    #[case(
+        "pkg impl Transfer<Memory::A, Memory::B> for Topology::X",
+        Err("takes no level")
+    )]
+    #[case("pkg { pkg impl Show for P", Err("block can hold only"))]
+    fn an_impl_can_be_pkg(#[case] head: &str, #[case] expected: Result<Visibility, &str>) {
+        let close = if head.starts_with("pkg {") { "}" } else { "" };
+        let input = format!("{head} {{ }} {close}");
+        let tokens = Lexer::new(&input).tokenize();
+        let parsed = Parser::new(&tokens, &input).parse();
+        match expected {
+            Ok(level) => {
+                let program = parsed.unwrap_or_else(|e| panic!("{input}: {e:?}"));
+                assert_eq!(program.impls[0].visibility, level, "{input}");
+            }
+            Err(part) => {
+                let error = format!("{:?}", parsed.expect_err(&input));
                 assert!(error.contains(part), "{input}: {error}");
             }
         }

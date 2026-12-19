@@ -51,9 +51,9 @@ pub struct SmtProver {
     bit_facts: bool,
     /// The goal has a bit-vector form.
     goal_has_bits: bool,
-    /// The name of each element that a fact reads, by its base and the SMT term of its index:
-    /// `|a[i]|` is the element `i` of `|a|`. Two indexes with one value read one element.
-    elements: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+    /// The name of each element that a fact reads, by its base and the SMT terms of its indexes:
+    /// `|a[i][j]|` is the element `(i, j)` of `|a|`. Equal indexes read one element.
+    elements: std::collections::BTreeMap<String, std::collections::BTreeMap<Vec<String>, String>>,
     /// The names that the program wrote, such as `|p|`, `|s.len|` or `|a[i]|`. The names that vxc
     /// made, such as `|$call_0|` or `|remainder.undefined.0|`, are not in it.
     program_names: std::collections::BTreeSet<String>,
@@ -378,19 +378,32 @@ impl SmtProver {
         self.assertions.iter().any(|a| a == smt)
     }
 
-    /// For each two elements of one base, `i == j => a[i] == a[j]`. A write to a variable ends
-    /// each fact that names it, so the elements of one base in a query are of one value of it.
-    /// Two different constants are never equal, so their elements need no fact.
+    /// For each two elements of one base, `i == j => a[i] == a[j]`, and for two dimensions
+    /// `i == k && j == l => a[i][j] == a[k][l]`. A write to a variable ends each fact that names
+    /// it, so the elements of one base in a query are of one value of it. Two different constants
+    /// are never equal, so their elements need no fact.
     fn equal_index_facts(&self) -> Vec<String> {
         let mut facts = Vec::new();
         for elements in self.elements.values() {
-            let elements: Vec<(&String, &String)> = elements.iter().collect();
+            let elements: Vec<(&Vec<String>, &String)> = elements.iter().collect();
             for (k, (i, a)) in elements.iter().enumerate() {
                 for (j, b) in &elements[k + 1..] {
-                    let constants =
-                        smt_constant_magnitude(i).is_some() && smt_constant_magnitude(j).is_some();
-                    if a != b && !constants {
-                        facts.push(format!("(=> (= {i} {j}) (= {a} {b}))"));
+                    if a == b || i.len() != j.len() {
+                        continue;
+                    }
+                    let mut same = Vec::new();
+                    let mut never = false;
+                    for (x, y) in i.iter().zip(j.iter()).filter(|(x, y)| x != y) {
+                        never |= smt_constant_magnitude(x).is_some()
+                            && smt_constant_magnitude(y).is_some();
+                        same.push(format!("(= {x} {y})"));
+                    }
+                    let same = match same.len() {
+                        1 => same.remove(0),
+                        _ => format!("(and {})", same.join(" ")),
+                    };
+                    if !never {
+                        facts.push(format!("(=> {same} (= {a} {b}))"));
                     }
                 }
             }
@@ -721,20 +734,32 @@ impl SmtProver {
                 }
                 Ok(name)
             }
-            Expr::IndexAccess(i) => {
-                let base = self.lower_expr(&i.base, type_of, None, None)?;
-                let index = self.lower_expr(&i.index, type_of, None, Some(Sort::Int))?;
+            Expr::IndexAccess(_) => {
+                // `a[i][j]` is the element `(i, j)` of `a`, so the row `a[i]` gets no name.
+                let mut indexes = Vec::new();
+                let mut base = expr;
+                while let Expr::IndexAccess(i) = base {
+                    indexes.push(&*i.index);
+                    base = &i.base;
+                }
+                let base = self.lower_expr(base, type_of, None, None)?;
+                let index = indexes
+                    .into_iter()
+                    .rev()
+                    .map(|i| self.lower_expr(i, type_of, None, Some(Sort::Int)))
+                    .collect::<Result<Vec<_>, _>>()?;
                 // For now, treat array indexing as a flattened variable (e.g. a_0).
                 // Full theory of arrays would require (select a 0).
                 let ty = type_of(expr);
                 let want = want.or(ty.as_ref().map(|_| Sort::Int));
-                let name = self.name(
-                    &format!("{}[{}]", base.replace('|', ""), index.replace('|', "")),
-                    want,
-                )?;
+                let place: String =
+                    index.iter().map(|i| format!("[{}]", i.replace('|', ""))).collect();
+                let name = self.name(&format!("{}{place}", base.replace('|', "")), want)?;
                 self.add_range(&name, ty);
                 if self.program_names.contains(&base)
-                    && (self.program_names.contains(&index) || is_decimal_digits(&index))
+                    && index
+                        .iter()
+                        .all(|i| self.program_names.contains(i) || is_decimal_digits(i))
                 {
                     self.program_names.insert(name.clone());
                 }
