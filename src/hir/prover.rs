@@ -225,6 +225,7 @@ impl SmtProver {
         let sorts = self.resolve_sorts()?;
         let assertions: Vec<String> = (self.assertions.iter().cloned())
             .chain(self.equal_index_facts())
+            .chain(self.equal_value_facts(&sorts))
             .collect();
         let names = renumbering(&self.declarations, &assertions);
         let mut declarations: Vec<(String, &String)> = self
@@ -391,19 +392,59 @@ impl SmtProver {
                     if a == b || i.len() != j.len() {
                         continue;
                     }
-                    let mut same = Vec::new();
-                    let mut never = false;
-                    for (x, y) in i.iter().zip(j.iter()).filter(|(x, y)| x != y) {
-                        never |= smt_constant_magnitude(x).is_some()
-                            && smt_constant_magnitude(y).is_some();
-                        same.push(format!("(= {x} {y})"));
+                    if let Some(same) = same_indexes(i, j) {
+                        facts.push(format!("(=> {} (= {a} {b}))", all_of(same)));
                     }
-                    let same = match same.len() {
-                        1 => same.remove(0),
-                        _ => format!("(and {})", same.join(" ")),
-                    };
-                    if !never {
-                        facts.push(format!("(=> {same} (= {a} {b}))"));
+                }
+            }
+        }
+        facts
+    }
+
+    /// For two bases that facts `a == b` make equal, `i == k => a[i] == b[k]`: equal values have
+    /// equal elements. `let b = a;` gives `b == a`, and then `b[1]` is `a[1]`. Only a fact that is
+    /// one equality of two names counts. The integer that stands for a tensor says nothing about
+    /// its elements, so the solver can find `a == b` from other facts when `a` and `b` differ.
+    fn equal_value_facts(&self, sorts: &std::collections::HashMap<String, Sort>) -> Vec<String> {
+        let mut first: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+        fn class<'s>(
+            first: &std::collections::HashMap<&'s str, &'s str>,
+            name: &'s str,
+        ) -> &'s str {
+            let mut name = name;
+            while let Some(next) = first.get(name).filter(|n| **n != name) {
+                name = next;
+            }
+            name
+        }
+        for (x, y) in self
+            .assertions
+            .iter()
+            .filter_map(|a| equality_of_two_names(a))
+        {
+            let (x, y) = (class(&first, x), class(&first, y));
+            if x != y {
+                first.insert(x.max(y), x.min(y));
+            }
+        }
+        let sort = |name: &str| sorts.get(name).copied().unwrap_or(Sort::Int);
+        let bases: Vec<_> = self.elements.iter().collect();
+        let mut facts = Vec::new();
+        for (k, (a, a_elements)) in bases.iter().enumerate() {
+            for (b, b_elements) in &bases[k + 1..] {
+                if class(&first, a.as_str()) != class(&first, b.as_str()) {
+                    continue;
+                }
+                for (i, x) in a_elements.iter() {
+                    for (j, y) in b_elements.iter() {
+                        if i.len() != j.len() || sort(x) != sort(y) {
+                            continue;
+                        }
+                        match same_indexes(i, j) {
+                            Some(same) if same.is_empty() => facts.push(format!("(= {x} {y})")),
+                            Some(same) => facts.push(format!("(=> {} (= {x} {y}))", all_of(same))),
+                            None => {}
+                        }
                     }
                 }
             }
@@ -886,6 +927,37 @@ fn numbered_prefix(name: &str) -> Option<&'static str> {
             .strip_prefix(p)
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
     })
+}
+
+/// `(= x y)` for each two indexes of `i` and `j` with different texts: `i` and `j` read one
+/// element when these hold. `None` when two of them are different constants, which are never equal.
+fn same_indexes(i: &[String], j: &[String]) -> Option<Vec<String>> {
+    let mut same = Vec::new();
+    for (x, y) in i.iter().zip(j).filter(|(x, y)| x != y) {
+        if smt_constant_magnitude(x).is_some() && smt_constant_magnitude(y).is_some() {
+            return None;
+        }
+        same.push(format!("(= {x} {y})"));
+    }
+    Some(same)
+}
+
+/// `(x, y)` for the SMT term `(= x y)` of two symbols.
+fn equality_of_two_names(term: &str) -> Option<(&str, &str)> {
+    let sides = term.strip_prefix("(= ")?.strip_suffix(')')?;
+    match quoted_symbols(sides)[..] {
+        [x, y] if sides.len() == x.len() + 1 + y.len() => Some((x, y)),
+        _ => None,
+    }
+}
+
+/// The SMT conjunction of `terms`, which has at least one term.
+fn all_of(mut terms: Vec<String>) -> String {
+    assert!(!terms.is_empty(), "a conjunction of no terms");
+    match terms.len() {
+        1 => terms.remove(0),
+        _ => format!("(and {})", terms.join(" ")),
+    }
 }
 
 /// The symbols `|...|` of an SMT-LIB term, with their bars, in order.
@@ -2250,5 +2322,63 @@ mod tests {
         );
         assert!(calls.starts_with(&format!("{hash} unsat ")), "{calls}");
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// A prover with the facts `assertions` and the elements `elements`, each as its base, the
+    /// SMT terms of its indexes and its name.
+    fn prover_with(assertions: &[&str], elements: &[(&str, &[&str], &str)]) -> SmtProver {
+        let mut prover = SmtProver::new();
+        prover.assertions = assertions.iter().map(|a| a.to_string()).collect();
+        for (base, index, name) in elements {
+            let index = index.iter().map(|i| i.to_string()).collect();
+            let base = prover.elements.entry(base.to_string()).or_default();
+            base.insert(index, name.to_string());
+        }
+        prover
+    }
+
+    #[test]
+    fn only_a_fact_that_two_names_are_equal_gives_their_elements_one_value() {
+        let elements: &[(&str, &[&str], &str)] = &[
+            ("|a|", &["1"], "|a[1]|"),
+            ("|b|", &["|i|"], "|b[i]|"),
+            ("|c|", &["1"], "|c[1]|"),
+            ("|d|", &["1"], "|d[1]|"),
+        ];
+        // `c == b` and `b == a` put `a`, `b` and `c` in one class. The solver can find `d == a`
+        // from the other fact, but that says nothing about the elements of `d`.
+        let prover = prover_with(
+            &["(= |c| |b|)", "(= |b| |a|)", "(= (+ |d| 0) |a|)"],
+            elements,
+        );
+        assert_eq!(
+            prover.equal_value_facts(&std::collections::HashMap::new()),
+            [
+                "(=> (= 1 |i|) (= |a[1]| |b[i]|))",
+                "(= |a[1]| |c[1]|)",
+                "(=> (= |i| 1) (= |b[i]| |c[1]|))",
+            ]
+        );
+    }
+
+    #[test]
+    fn equal_tensors_give_one_value_to_elements_of_one_rank_and_one_sort() {
+        // The row `b[1]` of a tensor with two dimensions is not the element `a[1][2]`.
+        let rows: &[(&str, &[&str], &str)] =
+            &[("|a|", &["1", "2"], "|a[1][2]|"), ("|b|", &["1"], "|b[1]|")];
+        let prover = prover_with(&["(= |a| |b|)"], rows);
+        assert_eq!(
+            prover.equal_value_facts(&std::collections::HashMap::new()),
+            [] as [&str; 0]
+        );
+        // A condition and a number cannot be equal in SMT.
+        let elements: &[(&str, &[&str], &str)] =
+            &[("|a|", &["0"], "|a[0]|"), ("|b|", &["0"], "|b[0]|")];
+        let prover = prover_with(&["(= |a| |b|)"], elements);
+        let bool_a = std::collections::HashMap::from([("|a[0]|".to_string(), Sort::Bool)]);
+        assert_eq!(prover.equal_value_facts(&bool_a), [] as [&str; 0]);
+        let mut both = bool_a;
+        both.insert("|b[0]|".to_string(), Sort::Bool);
+        assert_eq!(prover.equal_value_facts(&both), ["(= |a[0]| |b[0]|)"]);
     }
 }
