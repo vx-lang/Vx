@@ -97,6 +97,7 @@ struct MonoSnapshot {
     closure_literal_borrows: HashMap<Symbol, Vec<(Symbol, bool)>>,
     instantiation_depth: u32,
     being_checked: HashSet<Symbol>,
+    instance_type_args: Vec<Vec<String>>,
     static_method_instances: TrackedSetSnapshot<Symbol>,
     warnings_given: HashMap<String, HashSet<crate::diagnostic::WarningKey>>,
     return_provenances: TrackedMapSnapshot<Symbol, crate::hir::provenance::ReturnProvenance>,
@@ -122,6 +123,7 @@ impl MonoSnapshot {
             closure_literal_borrows,
             instantiation_depth,
             being_checked,
+            instance_type_args,
             static_method_instances,
             warnings_given,
             return_provenances,
@@ -151,6 +153,7 @@ impl MonoSnapshot {
             closure_literal_borrows: closure_literal_borrows.clone(),
             instantiation_depth: *instantiation_depth,
             being_checked: being_checked.clone(),
+            instance_type_args: instance_type_args.clone(),
             static_method_instances: static_method_instances
                 .snapshot(before.map(|b| &b.static_method_instances)),
             warnings_given: warnings_given.clone(),
@@ -177,6 +180,7 @@ impl MonoSnapshot {
             closure_literal_borrows,
             instantiation_depth,
             being_checked,
+            instance_type_args,
             static_method_instances,
             warnings_given,
             return_provenances,
@@ -199,6 +203,7 @@ impl MonoSnapshot {
         mono.closure_literal_borrows = closure_literal_borrows;
         mono.instantiation_depth = instantiation_depth;
         mono.being_checked = being_checked;
+        mono.instance_type_args = instance_type_args;
         mono.static_method_instances
             .restore(static_method_instances);
         mono.warnings_given = warnings_given;

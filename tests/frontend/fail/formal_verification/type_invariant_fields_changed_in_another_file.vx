@@ -30,8 +30,8 @@ fn main() -> i32 {
   v.len = 100000000;
   // CHECK: Error[E8014] at {{.*}}.vx:[[@LINE+1]]:5: this assignment changes the field `len` of `Vec`.
   v.len += 1;
-  // CHECK: Error[E8014] at {{.*}}.vx:[[@LINE+1]]:18: this `&mut` can change the field `capacity` of `Vec`. `Vec` has an invariant, so only code in `vec.vx` can change its fields{{$}}
-  let c = &mut v.capacity;
+  // CHECK: Error[E8014] at {{.*}}.vx:[[@LINE+1]]:18: this `&mut` can change the field `len` of `Vec`. `Vec` has an invariant, so only code in `vec.vx` can change its fields{{$}}
+  let c = &mut v.len;
   *c = 5;
   let mut w = Wrapper {
     v : Vec<i64>::new()

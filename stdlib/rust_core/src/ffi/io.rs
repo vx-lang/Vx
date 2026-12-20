@@ -504,8 +504,8 @@ pub(crate) struct Poller {
     waiting: Mutex<Vec<(RawFd, i16, usize)>>,
     /// The length of `waiting`, to read with no lock.
     entries: AtomicUsize,
-    /// A thread polls the list now. A new entry then writes to the pipe, so that the poll reads
-    /// the list again. A worker sets it under the lock of the ready queue.
+    /// A thread polls the list now. A new entry, or an entry taken off, then writes to the pipe,
+    /// so that the poll reads the list again. A worker sets it under the lock of the ready queue.
     polling: AtomicBool,
     wake_read: RawFd,
     /// A byte on this pipe makes the poller read the list again.
@@ -558,8 +558,12 @@ impl Poller {
         waiting.push((fd, events, word));
         self.entries.store(waiting.len(), Ordering::SeqCst);
         drop(waiting);
-        // A poller reads the list after it sets `polling`, and this reads `polling` after the
-        // entry is on the list. So the poll sees the entry, or this sees the poll.
+        self.interrupt_a_poll_of_the_old_list();
+    }
+
+    /// Call after a change to the list. A poller reads the list after it sets `polling`, and
+    /// this reads `polling` after the change. So the poll sees the change, or this sees the poll.
+    fn interrupt_a_poll_of_the_old_list(&self) {
         if self.is_polling() {
             self.interrupt();
         }
@@ -574,21 +578,35 @@ impl Poller {
 
     /// Takes the entry of `word` off the list. False when the poller took it first, and so
     /// already set the word.
+    ///
+    /// A poll holds each socket of its list open until it returns, and the caller may close its
+    /// socket next. So a removal interrupts the poll, else the peer does not see the close.
     fn remove(&self, word: &AtomicI64) -> bool {
         let mut waiting = self.waiting();
         let before = waiting.len();
         waiting.retain(|&(_, _, w)| w != word.as_ptr() as usize);
         self.entries.store(waiting.len(), Ordering::SeqCst);
-        waiting.len() < before
+        let took = waiting.len() < before;
+        drop(waiting);
+        if took {
+            self.interrupt_a_poll_of_the_old_list();
+        }
+        took
     }
 
     /// Takes one entry of `fd` and `word` off the list, if the poller did not take it first.
+    /// It interrupts the poll, as `remove` does.
     fn remove_one(&self, fd: RawFd, word: usize) {
         let mut waiting = self.waiting();
-        if let Some(i) = waiting.iter().position(|&(f, _, w)| f == fd && w == word) {
+        let found = waiting.iter().position(|&(f, _, w)| f == fd && w == word);
+        if let Some(i) = found {
             waiting.swap_remove(i);
         }
         self.entries.store(waiting.len(), Ordering::SeqCst);
+        drop(waiting);
+        if found.is_some() {
+            self.interrupt_a_poll_of_the_old_list();
+        }
     }
 
     /// Polls the sockets of the list for at most `timeout` milliseconds, or with no end for -1,
@@ -2505,6 +2523,107 @@ mod tests {
             send_byte(&late_peer);
             vx_tasks_end(group);
             assert!(woke, "the poll did not see the second socket");
+        }
+    }
+
+    /// Whether the peer of `s` closed it, seen within 1 s: a read then gives the end of the
+    /// stream.
+    fn sees_the_close(s: &std::os::unix::net::UnixStream) -> bool {
+        let mut p = libc::pollfd {
+            fd: fd_of(s),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let mut byte = [0u8];
+        (unsafe { libc::poll(&mut p, 1, 1000) }) == 1
+            && matches!(std::io::Read::read(&mut &*s, &mut byte), Ok(0))
+    }
+
+    /// The vx-io thread polls the socket with no time limit. `vx_unwatch_fd` then takes it off
+    /// the list, and the socket is closed. The peer must see the close, though the poll did not
+    /// end on its own.
+    #[test]
+    fn a_socket_closed_after_vx_unwatch_fd_is_closed_at_once() {
+        let _watchdog = Watchdog::new("a_socket_closed_after_vx_unwatch_fd_is_closed_at_once");
+        let (socket, peer) = unix_pair();
+        let fd = std::os::fd::IntoRawFd::into_raw_fd(socket);
+        let word = AtomicI64::new(0);
+        unsafe { super::vx_watch_fd(fd, word.as_ptr()) };
+        std::thread::sleep(Duration::from_millis(100));
+        super::vx_unwatch_fd(fd, word.as_ptr());
+        unsafe { libc::close(fd) };
+        assert!(
+            sees_the_close(&peer),
+            "the peer did not see the close within 1 s"
+        );
+    }
+
+    /// The same for `remove`, which a cancelled wait calls.
+    #[test]
+    fn a_socket_closed_after_its_wait_is_cancelled_is_closed_at_once() {
+        let _watchdog =
+            Watchdog::new("a_socket_closed_after_its_wait_is_cancelled_is_closed_at_once");
+        let (socket, peer) = unix_pair();
+        let fd = std::os::fd::IntoRawFd::into_raw_fd(socket);
+        let word = AtomicI64::new(0);
+        let p = super::poller();
+        p.add(fd, libc::POLLIN, word.as_ptr() as usize);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(p.remove(&word), "the poller took the entry first");
+        unsafe { libc::close(fd) };
+        assert!(
+            sees_the_close(&peer),
+            "the peer did not see the close within 1 s"
+        );
+    }
+
+    struct Closer {
+        fd: i32,
+        sched: &'static Scheduler,
+    }
+
+    /// Watches the socket until a worker polls it. The other worker polls, because this task
+    /// holds its own worker. Then it takes the socket off the list and closes it.
+    extern "C" fn watch_then_close(env: *mut u8) {
+        let c = unsafe { &**(env as *const *const Closer) };
+        let word = AtomicI64::new(0);
+        unsafe { super::vx_watch_fd(c.fd, word.as_ptr()) };
+        assert!(
+            eventually(|| polls(c.sched, 2)),
+            "no worker polls the socket"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        super::vx_unwatch_fd(c.fd, word.as_ptr());
+        unsafe { libc::close(c.fd) };
+    }
+
+    /// Two workers. A task waits for a byte that comes only at the end, so a worker polls with
+    /// no time limit. A second task on the other worker watches a socket, then takes it off the
+    /// list and closes it. The peer must see the close while the first task still waits.
+    #[test]
+    fn a_socket_closed_on_one_worker_while_another_polls_is_closed_at_once() {
+        let _watchdog =
+            Watchdog::new("a_socket_closed_on_one_worker_while_another_polls_is_closed_at_once");
+        let sched = Scheduler::start(2, 2);
+        let (late, late_peer) = unix_pair();
+        let (socket, peer) = unix_pair();
+        let first = Waiter {
+            socket: late,
+            woke: AtomicI64::new(0),
+        };
+        let c = Closer {
+            fd: std::os::fd::IntoRawFd::into_raw_fd(socket),
+            sched,
+        };
+        let group = tasks_begin(Some(sched));
+        unsafe {
+            vx_task_start(group, wait_for_a_byte, env_with(&first as *const Waiter));
+            assert!(eventually(|| polls(sched, 1)), "no worker polls");
+            vx_task_start(group, watch_then_close, env_with(&c as *const Closer));
+            let closed = sees_the_close(&peer);
+            send_byte(&late_peer);
+            vx_tasks_end(group);
+            assert!(closed, "the peer did not see the close within 1 s");
         }
     }
 

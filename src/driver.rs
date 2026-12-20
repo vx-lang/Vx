@@ -1322,7 +1322,8 @@ impl CompilerDriver {
 
     /// The enums of the loaded `.vxlib` files, as declarations the type checker can look up. A
     /// `.vxlib` is never parsed, so without these `Color::Green` is an unknown enum. A `.vxlib`
-    /// saves only enums whose variants hold no data.
+    /// saves only enums whose variants hold no data. The level of each enum stays in the
+    /// registry's `enum_levels`, where the check of names reads it.
     fn interface_enums(
         registry: &crate::registry::ImmutableGlobalRegistry,
         programs: &[crate::syntax::Program],
@@ -2526,7 +2527,13 @@ impl CompilerDriver {
             }
             let synth = crate::syntax::Function {
                 is_unsafe: false,
-                visibility: crate::gid::Visibility::Private,
+                // The level the library gave the function, so that a private one gets internal
+                // linkage and the others stay hidden.
+                visibility: session
+                    .registry
+                    .fn_sigs
+                    .get(&body.name)
+                    .map_or(crate::gid::Visibility::Private, |sig| sig.visibility),
                 exported: body.exported,
                 without_invariant: false,
                 name: body.name.clone(),

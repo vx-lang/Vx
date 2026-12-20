@@ -6,7 +6,8 @@
 //
 //===----------------------------------------------------------------------===//
 
-//! The facts that stay true after a write to one element of a tensor, `a[i] = v`.
+//! The facts that stay true after a write to one element of a tensor, `a[i] = v` or
+//! `a[i][j] = v`.
 
 use super::range_quantifiers::{has_a_range, quantifier};
 use crate::hir::check::raw::{expr_mentions, no_fact};
@@ -20,10 +21,12 @@ use crate::syntax::{
 use std::collections::HashMap;
 
 /// `fact` after the write `a[i] = ..`, or `None` when the fact must end. A read `a[t]` keeps its
-/// value unless `t == i`, so the fact becomes `t == i || fact`. In a range `$all(..)` or
-/// `$any(..)`, the guard goes into the body, where `t` can name the number of the range. A fact
-/// that names `a` in another way ends, as does a range under `!`.
-pub(crate) fn after_a_write(fact: &Expr, a: &str, i: &Expr) -> Option<Expr> {
+/// value unless `t == i`, so the fact becomes `t == i || fact`. For the write `a[i][j] = ..`, a
+/// read `a[s][t]` gives `s == i && t == j || fact`. In a range `$all(..)` or `$any(..)`, the guard
+/// goes into the body, where `t` can name the number of the range. A fact that names `a` in
+/// another way ends, as does a range under `!`. With `fields_stay`, a read of a field `a.f` stays
+/// too, as a write of an element of a `Vec` keeps `v.len`.
+pub(crate) fn after_a_write(fact: &Expr, a: &str, i: &[Expr], fields_stay: bool) -> Option<Expr> {
     if !expr_mentions(fact, a) {
         return Some(fact.clone());
     }
@@ -31,7 +34,7 @@ pub(crate) fn after_a_write(fact: &Expr, a: &str, i: &Expr) -> Option<Expr> {
         if expr_mentions(q.at, a) || expr_mentions(q.end, a) {
             return None;
         }
-        let body = after_a_write(q.body, a, i)?;
+        let body = after_a_write(q.body, a, i, fields_stay)?;
         let mut fact = fact.clone();
         if let Expr::FunctionCall(c) = &mut fact {
             c.args[3] = body;
@@ -39,8 +42,8 @@ pub(crate) fn after_a_write(fact: &Expr, a: &str, i: &Expr) -> Option<Expr> {
         return Some(fact);
     }
     if let Expr::LogicalOp(l) = fact {
-        let lhs = after_a_write(&l.lhs, a, i);
-        let rhs = after_a_write(&l.rhs, a, i);
+        let lhs = after_a_write(&l.lhs, a, i, fields_stay);
+        let rhs = after_a_write(&l.rhs, a, i, fields_stay);
         return match (&l.op, lhs, rhs) {
             (op, Some(lhs), Some(rhs)) => Some(logical(lhs, op.clone(), rhs)),
             (LogicalOp::And, Some(one), None) | (LogicalOp::And, None, Some(one)) => Some(one),
@@ -50,31 +53,43 @@ pub(crate) fn after_a_write(fact: &Expr, a: &str, i: &Expr) -> Option<Expr> {
     if has_a_range(fact) {
         return None;
     }
-    let mut indexes = Vec::new();
-    if !only_element_reads(fact, a, &mut indexes) {
+    let mut reads = Vec::new();
+    if !only_element_reads(fact, a, i.len(), &mut reads, fields_stay) {
         return None;
     }
-    let i_text = to_source(i)?;
-    let mut texts = Vec::new();
+    let i_texts = i.iter().map(to_source).collect::<Option<Vec<_>>>()?;
+    let mut seen = Vec::new();
     let mut guard: Option<Expr> = None;
-    for t in indexes {
-        let text = to_source(&t)?;
+    for t in reads {
+        let texts = t.iter().map(to_source).collect::<Option<Vec<_>>>()?;
         // The fact reads the element that the write changes.
-        if text == i_text {
+        if texts == i_texts {
             return None;
         }
-        if texts.contains(&text) {
+        if seen.contains(&texts) {
             continue;
         }
-        texts.push(text);
-        // Two numbers name one element when they are equal, and two elements when they differ.
-        if let (Some(t), Some(i)) = (number(&t), number(i)) {
-            if t == i {
-                return None;
+        seen.push(texts);
+        // Two numbers name one index when they are equal, and two indexes when they differ. So
+        // the read is of another element when two numbers differ.
+        let mut same: Option<Expr> = None;
+        let mut another = false;
+        for (t, i) in t.into_iter().zip(i) {
+            if let (Some(t), Some(i)) = (number(&t), number(i)) {
+                another |= t != i;
+                continue;
             }
+            let e = equal(t, i.clone());
+            same = Some(match same {
+                None => e,
+                Some(s) => logical(s, LogicalOp::And, e),
+            });
+        }
+        if another {
             continue;
         }
-        let same = equal(t, i.clone());
+        // Each index is a number that is equal to the number of the write.
+        let same = same?;
         guard = Some(match guard {
             None => same,
             Some(g) => logical(g, LogicalOp::Or, same),
@@ -94,16 +109,55 @@ fn number(e: &Expr) -> Option<u128> {
     }
 }
 
-/// Pushes the index of each read `a[t]` of `e` onto `indexes`. Returns `false` when `e` names `a`
-/// in another way, as `f(a)` and `a[a[0]]` do.
-fn only_element_reads(e: &Expr, a: &str, indexes: &mut Vec<Expr>) -> bool {
-    let mut each = |x: &Expr| only_element_reads(x, a, indexes);
+/// The indexes of `e` when it reads `a` by indexes only: `[i, j]` for `a[i][j]`.
+fn indexes_into<'e>(e: &'e Expr, a: &str) -> Option<Vec<&'e Expr>> {
+    let mut indexes = Vec::new();
+    let mut base = e;
+    while let Expr::IndexAccess(i) = base {
+        indexes.push(&*i.index);
+        base = &i.base;
+    }
+    let reads_a = matches!(base, Expr::Identifier(b) if b.name.as_ref() == a);
+    indexes.reverse();
+    (reads_a && !indexes.is_empty()).then_some(indexes)
+}
+
+/// Pushes the indexes of each read of an element of `a` onto `reads`, as `[s, t]` for `a[s][t]`.
+/// An element has `rank` indexes. Returns `false` when `e` names `a` in another way, as `f(a)`,
+/// `a[a[0]]` and the row `a[s]` of a tensor with two dimensions do. With `fields_stay`, the value
+/// of a field `a.f` is not such a name. A read behind the field, as in `a.f[0]` or `a.f.g`, is.
+fn only_element_reads(
+    e: &Expr,
+    a: &str,
+    rank: usize,
+    reads: &mut Vec<Vec<Expr>>,
+    fields_stay: bool,
+) -> bool {
+    let is_a_field = |x: &Expr| {
+        fields_stay
+            && matches!(x, Expr::MemberAccess(m)
+                if matches!(&*m.base, Expr::Identifier(b) if b.name.as_ref() == a))
+    };
+    let reads_behind_a_field = match e {
+        Expr::IndexAccess(i) => is_a_field(&i.base),
+        Expr::MemberAccess(m) => is_a_field(&m.base),
+        _ => false,
+    };
+    if reads_behind_a_field {
+        return false;
+    }
+    if let Some(indexes) = indexes_into(e, a) {
+        if indexes.len() != rank || indexes.iter().any(|t| expr_mentions(t, a)) {
+            return false;
+        }
+        reads.push(indexes.into_iter().cloned().collect());
+        return true;
+    }
+    let mut each = |x: &Expr| only_element_reads(x, a, rank, reads, fields_stay);
     match e {
-        Expr::IndexAccess(i) if matches!(&*i.base, Expr::Identifier(b) if b.name.as_ref() == a) => {
-            if expr_mentions(&i.index, a) {
-                return false;
-            }
-            indexes.push((*i.index).clone());
+        Expr::MemberAccess(m)
+            if fields_stay && matches!(&*m.base, Expr::Identifier(b) if b.name.as_ref() == a) =>
+        {
             true
         }
         Expr::Identifier(id) => id.name.as_ref() != a,
@@ -120,6 +174,12 @@ fn only_element_reads(e: &Expr, a: &str, indexes: &mut Vec<Expr>) -> bool {
     }
 }
 
+/// Whether `e` reads `a` only as the values of its fields, such as `a.len`.
+pub(crate) fn reads_only_the_fields_of(e: &Expr, a: &str) -> bool {
+    let mut reads = Vec::new();
+    only_element_reads(e, a, 1, &mut reads, true) && reads.is_empty()
+}
+
 /// Whether the index `e` of a write reads only variables, numbers and arithmetic, so that the
 /// facts can name it again after the write.
 fn is_a_plain_index(e: &Expr) -> bool {
@@ -134,16 +194,16 @@ fn is_a_plain_index(e: &Expr) -> bool {
     }
 }
 
-/// Whether `ty` is a tensor with one dimension, or a reference to one.
-fn has_one_dimension(ty: &Type) -> bool {
+/// The number of dimensions of the tensor `ty`, or of the tensor that it refers to.
+fn rank(ty: &Type) -> Option<usize> {
     match ty {
-        Type::Tensor(_, dims, _) => dims.len() == 1,
-        Type::Borrow { inner, .. } | Type::Ref(inner, _) => has_one_dimension(inner),
-        _ => false,
+        Type::Tensor(_, dims, _) => Some(dims.len()),
+        Type::Borrow { inner, .. } | Type::Ref(inner, _) => rank(inner),
+        _ => None,
     }
 }
 
-fn equal(lhs: Expr, rhs: Expr) -> Expr {
+pub(crate) fn equal(lhs: Expr, rhs: Expr) -> Expr {
     Expr::RelationalOp(RelationalOpExpr {
         lhs: Box::new(lhs),
         op: RelationalOp::Eq,
@@ -153,7 +213,7 @@ fn equal(lhs: Expr, rhs: Expr) -> Expr {
     })
 }
 
-fn logical(lhs: Expr, op: LogicalOp, rhs: Expr) -> Expr {
+pub(crate) fn logical(lhs: Expr, op: LogicalOp, rhs: Expr) -> Expr {
     Expr::LogicalOp(LogicalOpExpr {
         lhs: Box::new(lhs),
         op,
@@ -163,8 +223,8 @@ fn logical(lhs: Expr, op: LogicalOp, rhs: Expr) -> Expr {
 }
 
 impl crate::hir::TypeChecker<'_> {
-    /// Before the write `place = value`, where `place` is an element `a[i]` of a tensor with one
-    /// dimension: changes each fact about `a` to the form that stays true after the write. Returns
+    /// Before the write `place = value`, where `place` is an element `a[i]` or `a[i][j]` of a
+    /// tensor: changes each fact about `a` to the form that stays true after the write. Returns
     /// the fact `a[i] == value`, with `$tensor_N` for each `a` that `value` reads, or `None` inside
     /// when the prover cannot read it. Returns `None` when the write must end each fact about `a`,
     /// as other writes do.
@@ -175,20 +235,41 @@ impl crate::hir::TypeChecker<'_> {
         value: &Expr,
         value_is_known: bool,
     ) -> Option<Option<Expr>> {
-        let Expr::IndexAccess(access) = place else {
+        let mut base = place;
+        while let Expr::IndexAccess(access) = base {
+            base = &access.base;
+        }
+        let Expr::Identifier(base) = base else {
             return None;
         };
-        let Expr::Identifier(base) = &*access.base else {
+        let indexes: Vec<Expr> = indexes_into(place, base.name.as_ref())?
+            .into_iter()
+            .cloned()
+            .collect();
+        if self.lookup(base.name.as_ref()).and_then(|(t, _)| rank(t)) != Some(indexes.len()) {
             return None;
-        };
-        let a = base.name.as_ref();
-        let index = &*access.index;
+        }
+        self.keep_facts_over_a_write_to(&base.name, &indexes, ty, value, value_is_known, false)
+    }
+
+    /// As `keep_facts_over_an_element_write`, for the write `a[index[0]][index[1]].. = value` of
+    /// an element of type `ty`. With `fields_stay`, each fact about a field of `a` stays, because
+    /// the write changes only the element.
+    pub(crate) fn keep_facts_over_a_write_to(
+        &mut self,
+        base: &crate::symbol::Symbol,
+        index: &[Expr],
+        ty: &Type,
+        value: &Expr,
+        value_is_known: bool,
+        fields_stay: bool,
+    ) -> Option<Option<Expr>> {
+        let a = base.as_ref();
         // A change inside a call ends the facts after the call, which would end these facts too.
         if !self.fact_change_frames.is_empty()
-            || !is_a_plain_index(index)
-            || !is_modelled(index)
-            || expr_mentions(index, a)
-            || !self.lookup(a).is_some_and(|(t, _)| has_one_dimension(t))
+            || !index
+                .iter()
+                .all(|i| is_a_plain_index(i) && is_modelled(i) && !expr_mentions(i, a))
         {
             return None;
         }
@@ -201,7 +282,7 @@ impl crate::hir::TypeChecker<'_> {
         let known = int.is_some()
             && value_is_known
             && is_modelled(value)
-            && only_element_reads(value, a, &mut reads);
+            && only_element_reads(value, a, index.len(), &mut reads, fields_stay);
         // A value that reads `a`, as in `a[i] = a[i] + 1`, reads it before the write. So that
         // tensor gets a new name, `$tensor_N`, and each fact about `a` gets a copy about it.
         let before = match int {
@@ -209,7 +290,7 @@ impl crate::hir::TypeChecker<'_> {
                 let name = format!("$tensor_{}", self.tensor_values.len());
                 self.tensor_values.push(int.clone());
                 let name = Expr::Identifier(IdentifierExpr::new(name.into(), Span::default()));
-                Some(HashMap::from([(base.name.clone(), name)]))
+                Some(HashMap::from([(base.clone(), name)]))
             }
             _ => None,
         };
@@ -221,18 +302,30 @@ impl crate::hir::TypeChecker<'_> {
             }
             if let Some(before) = &before {
                 if read_lost_invariant(fact).is_none()
-                    && only_element_reads(fact, a, &mut Vec::new())
+                    && only_element_reads(fact, a, index.len(), &mut Vec::new(), false)
                 {
                     copies.push(substitute_names(fact, before));
                 }
             }
-            Some(after_a_write(fact, a, index).map_or_else(|| ended.clone(), Fact::new))
+            Some(
+                after_a_write(fact, a, index, fields_stay).map_or_else(|| ended.clone(), Fact::new),
+            )
         });
         self.consteval.add_facts(copies);
         let value = match &before {
             Some(before) => substitute_names(value, before),
             None => value.clone(),
         };
-        Some(known.then(|| equal(place.clone(), value)))
+        let place = index.iter().fold(
+            Expr::Identifier(IdentifierExpr::new(base.clone(), Span::default())),
+            |place, i| {
+                Expr::IndexAccess(crate::syntax::IndexAccessExpr::new(
+                    Box::new(place),
+                    Box::new(i.clone()),
+                    Span::default(),
+                ))
+            },
+        );
+        Some(known.then(|| equal(place, value)))
     }
 }

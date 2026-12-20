@@ -627,14 +627,25 @@ impl<'c> MeliorGenerator<'c> {
         ret_ty: Type<'c>,
         arg_tys: &[Type<'c>],
     ) -> (Option<Type<'c>>, Vec<Type<'c>>) {
+        self.abi_signature_of(self.returns_reference(name), ret_ty, arg_tys)
+    }
+
+    /// `abi_signature` of a function that returns a reference when `reference` is true. A call
+    /// through a function value knows only the type of the function, which tells this.
+    pub(crate) fn abi_signature_of(
+        &self,
+        reference: bool,
+        ret_ty: Type<'c>,
+        arg_tys: &[Type<'c>],
+    ) -> (Option<Type<'c>>, Vec<Type<'c>>) {
         // A `void` function has no result, both in its definition and in the type of its address.
         if ret_ty == self.none_ty {
             return (None, arg_tys.to_vec());
         }
-        if self.returns_reference(name) {
+        if reference {
             return (Some(self.reference_result_ty(ret_ty)), arg_tys.to_vec());
         }
-        if !self.uses_return_slot(name, ret_ty) {
+        if !returns_through_slot(ret_ty) {
             return (Some(ret_ty), arg_tys.to_vec());
         }
         let mut with_slot = Vec::with_capacity(arg_tys.len() + 1);
@@ -667,6 +678,28 @@ impl<'c> MeliorGenerator<'c> {
 
     pub fn is_memref(&self, ty: &Type<'c>) -> bool {
         is_any_memref(*ty)
+    }
+
+    /// The `vx.owned_args` attribute of a `func.call_indirect` whose function takes `params`
+    /// after `skip` other arguments, such as a closure's environment: the arguments that the
+    /// function takes by value and frees.
+    pub(crate) fn owned_args_attr(
+        &self,
+        params: &[syntax::Type],
+        skip: usize,
+    ) -> Option<(melior::ir::Identifier<'c>, melior::ir::Attribute<'c>)> {
+        let owned: Vec<i32> = params
+            .iter()
+            .enumerate()
+            .filter(|(_, ty)| matches!(owned_tensor(ty), Some(None)))
+            .map(|(i, _)| i32::try_from(skip + i).expect("an argument number fits an i32"))
+            .collect();
+        (!owned.is_empty()).then(|| {
+            (
+                melior::ir::Identifier::new(self.context, "vx.owned_args"),
+                melior::ir::attribute::DenseI32ArrayAttribute::new(self.context, &owned).into(),
+            )
+        })
     }
 
     /// Whether the innermost `spawn` region runs on a `spirv64` topology.
@@ -2029,6 +2062,13 @@ impl<'c> MeliorGenerator<'c> {
                     melior::ir::Attribute::unit(self.context),
                 ));
             }
+        }
+        // That pass gives a function with `vx.private` internal linkage.
+        if is_file_private(func) {
+            func_attributes.push((
+                melior::ir::Identifier::new(self.context, "vx.private"),
+                melior::ir::Attribute::unit(self.context),
+            ));
         }
 
         let func_op = melior::ir::operation::OperationBuilder::new("func.func", func_loc)
@@ -4180,6 +4220,14 @@ pub(crate) fn c_widening(ty: &syntax::Type) -> Option<&'static str> {
         syntax::Type::Scalar(I8 | I16) => Some("llvm.signext"),
         _ => None,
     }
+}
+
+/// Whether only the file of `func` can call it, so that it gets internal linkage: no other
+/// object file can link to it. `main` has no level, and C can call an `extern fn`.
+pub(crate) fn is_file_private(func: &syntax::Function) -> bool {
+    func.visibility == crate::gid::Visibility::Private
+        && !func.exported
+        && func.name.as_ref() != "main"
 }
 
 /// Whether an address space is on-chip scratch: shared memory or per-thread memory.

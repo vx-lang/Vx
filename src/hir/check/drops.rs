@@ -498,6 +498,9 @@ pub(crate) struct DropFrames {
     /// For each call being checked, the moves of its arguments. They happen when the call runs,
     /// so a `?` in a later argument returns while the value is still there to drop.
     calls: Vec<CallMoves>,
+    /// The type of each `if`, `match` or `unsafe` block whose value `&` borrows and that has
+    /// something to drop, by its position. Its statement drops it at the end.
+    borrowed_block_values: HashMap<Span, Type>,
 }
 
 /// The moves of the arguments of one call, a struct literal or an enum variant.
@@ -2962,6 +2965,12 @@ impl<'a> TypeChecker<'a> {
             // Each mark has its drops now.
             let mut remove = |stmts: &mut Vec<Statement>| stmts.retain(|s| !is_exit_mark(s, &mark));
             for &i in &exits_in {
+                // The value of a block that moved out into a `let` took its exits with it.
+                let lets = edits.lets.get_mut(&i).into_iter().flatten();
+                let value_lets = value_lets.iter_mut().filter(|_| i == body.len());
+                for stmt in lets.chain(value_lets) {
+                    blocks_in_stmt(stmt, &mut remove);
+                }
                 match (body.get_mut(i), &mut value) {
                     (Some(stmt), _) => blocks_in_stmt(stmt, &mut remove),
                     (None, Some((value, _))) => blocks_in_expr(value, &mut remove),
@@ -3226,6 +3235,13 @@ impl<'a> TypeChecker<'a> {
     /// out each call up to that one. `borrowed`: `e`'s value is only read or discarded.
     fn drops_scan_temps(&mut self, e: &mut Expr, borrowed: bool, scan: &mut TempScan) {
         let held = std::mem::take(&mut scan.held_next);
+        // The value of an `if`, a `match` or an `unsafe` block that `&` borrows moves out as a
+        // whole, as a call does. Its branches run in it as before.
+        let block_value = if borrowed {
+            self.drops_borrowed_block_value(e)
+        } else {
+            None
+        };
         let ty = match e {
             Expr::FunctionCall(fc) => {
                 self.drops_scan_operands(fc.args.iter_mut().collect(), scan);
@@ -3300,23 +3316,33 @@ impl<'a> TypeChecker<'a> {
                         .get_or_insert_with(Vec::new)
                         .splice(0..0, drops);
                 }
-                scan.blocked = true;
                 // The condition was scanned: only its branches are left.
                 scan.drop_live_at_exits_in_list(&mut i.then_block);
                 if let Some(b) = &mut i.else_block {
                     scan.drop_live_at_exits_in_list(b);
                 }
-                return;
+                if block_value.is_none() {
+                    scan.blocked = true;
+                    return;
+                }
+                block_value
             }
             // The value that a `match` matches runs before its arms. Its temporaries drop after
             // the statement, as Rust drops them at the end of the `match`.
             Expr::Match(m) => {
                 self.drops_scan_temps(&mut m.expr, false, scan);
-                scan.blocked = true;
                 for arm in &mut m.arms {
                     scan.drop_live_at_exits_in_list(&mut arm.body);
                 }
-                return;
+                if block_value.is_none() {
+                    scan.blocked = true;
+                    return;
+                }
+                block_value
+            }
+            Expr::UnsafeBlock(_) if block_value.is_some() => {
+                scan.drop_live_at_exits_in(e);
+                block_value
             }
             // Each side of `&&` or `||` drops its temporaries when it ends, as in Rust. The right
             // side runs only sometimes, so the expression becomes an `if` that holds the drops:
@@ -3451,14 +3477,63 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// Whether `e`, a call or struct literal borrowed with no name (`&make()`), is dropped at
-    /// the end of its statement, as `drops_scan_temps` arranges for a struct that needs it.
+    /// the end of its statement, as `drops_scan_temps` arranges for a struct that needs it. So
+    /// is the value of a block that `&` borrows, as in `&make()?`.
     pub(crate) fn drops_frees_borrowed_temporary(&mut self, e: &Expr) -> bool {
         let ty = match e {
             Expr::FunctionCall(fc) => self.drops_return_type(&fc.name),
             Expr::StructInit(si) => Some(si.ty()),
-            _ => None,
+            _ => return self.drops_borrowed_block_value(e).is_some(),
         };
-        ty.is_some_and(|t| !matches!(t, Type::Tensor(..)) && !self.drops_glue(&t).is_empty())
+        ty.is_some_and(|t| self.drops_frees_a_temporary_of(&t))
+    }
+
+    /// Whether a value of type `ty` that nothing names has something to drop at the end of its
+    /// statement. A tensor does not: its buffer has drops of its own.
+    fn drops_frees_a_temporary_of(&mut self, ty: &Type) -> bool {
+        !matches!(ty, Type::Tensor(..)) && !self.drops_glue(ty).is_empty()
+    }
+
+    /// Whether `e` is the value of a block: an `if`, a `match` (which a `?` becomes), or an
+    /// `unsafe` block.
+    pub(crate) fn is_a_block_value(e: &Expr) -> bool {
+        match e {
+            Expr::If(i) => !i.is_comptime,
+            Expr::Match(_) => true,
+            Expr::UnsafeBlock(u) => u.task.is_none(),
+            _ => false,
+        }
+    }
+
+    /// `&` borrows `e`, of type `ty`. When `e` is the value of a block with something to drop,
+    /// its statement drops it at the end. A generic function is checked once per type, so each
+    /// check replaces what the one before it noted.
+    pub(crate) fn drops_note_borrowed_value(&mut self, e: &Expr, ty: &Type) {
+        let span = e.span();
+        if self.speculating || !Self::is_a_block_value(e) || span == Span::default() {
+            return;
+        }
+        if self.drops_frees_a_temporary_of(ty) {
+            self.borrow
+                .drops
+                .borrowed_block_values
+                .insert(span, ty.clone());
+        } else {
+            self.borrow.drops.borrowed_block_values.remove(&span);
+        }
+    }
+
+    /// The type of `e` when it is the value of a block that `&` borrows, and that its statement
+    /// drops at the end.
+    fn drops_borrowed_block_value(&self, e: &Expr) -> Option<Type> {
+        if !Self::is_a_block_value(e) {
+            return None;
+        }
+        self.borrow
+            .drops
+            .borrowed_block_values
+            .get(&e.span())
+            .cloned()
     }
 
     /// The declared return type of the function `name`, once the checker has resolved it.

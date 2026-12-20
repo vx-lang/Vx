@@ -750,6 +750,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "jobserver"
+version = "0.1.36"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1cd2b3c7d559deea925c21c9ec750b70fccb124d77d9d66bdaad54796a61be2"
+dependencies = [
+ "getrandom 0.4.2",
+ "libc",
+]
+
+[[package]]
 name = "leb128fmt"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1637,6 +1647,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "vx-gen"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "serde_json",
+]
+
+[[package]]
 name = "vx_std_core"
 version = "0.1.0"
 dependencies = [
@@ -1652,6 +1670,7 @@ dependencies = [
  "bytemuck",
  "clap",
  "id-arena",
+ "jobserver",
  "libc",
  "melior",
  "mimalloc",

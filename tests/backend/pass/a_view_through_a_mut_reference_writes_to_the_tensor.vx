@@ -1,0 +1,74 @@
+//===- a_view_through_a_mut_reference_writes_to_the_tensor.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `mut` view through a `&mut` reference can write to the tensor, and a view through a `&`
+// reference can read it. Each function writes 7 to row 2 of `q` and returns `q[2][0]`.
+//
+// RUN: vxc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+
+import std::tensor;
+
+struct Holder {
+  r : &mut Tensor<f32, [4, 4]>,
+}
+
+fn write_a_row(t : &mut Tensor<f32, [4, 4]>) -> void {
+  let mut row = t[2];
+  row[0] = 7.0;
+}
+
+fn read_a_row(t : &Tensor<f32, [4, 4]>) -> f32 {
+  let row = t[2];
+  return row[0];
+}
+
+// CHECK: parameter: 7 7{{$}}
+fn through_a_parameter() -> void {
+  let mut q = Tensor<f32, [4, 4]>::fill(1.0);
+  write_a_row(&mut q);
+  println!("parameter: {} {}", q[2][0], read_a_row(&q));
+}
+
+// CHECK: local reference: 7{{$}}
+fn through_a_local_reference() -> void {
+  let mut q = Tensor<f32, [4, 4]>::fill(1.0);
+  let r = &mut q;
+  let mut row = r[2];
+  row[0] = 7.0;
+  println!("local reference: {}", q[2][0]);
+}
+
+// CHECK: field: 7{{$}}
+fn through_a_field() -> void {
+  let mut q = Tensor<f32, [4, 4]>::fill(1.0);
+  let mut h = Holder {
+    r : &mut q
+  };
+  let mut row = h.r[2];
+  row[0] = 7.0;
+  println!("field: {}", q[2][0]);
+}
+
+// CHECK: method: 7{{$}}
+fn a_method_through_a_parameter(t : &mut Tensor<f32, [4, 4]>) -> void {
+  t[2].scale(7.0);
+}
+
+fn through_a_method() -> void {
+  let mut q = Tensor<f32, [4, 4]>::fill(1.0);
+  a_method_through_a_parameter(&mut q);
+  println!("method: {}", q[2][0]);
+}
+
+fn main() -> i32 {
+  through_a_parameter();
+  through_a_local_reference();
+  through_a_field();
+  through_a_method();
+  return 0;
+}

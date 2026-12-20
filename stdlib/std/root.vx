@@ -32,19 +32,19 @@ import std::vec;
 /// for a `main` that takes it.
 pub struct Root {
   // The right to open network connections and to bind network addresses.
-  network : Network,
+  pub get network : Network,
   // The right to open files.
-  files : Files,
+  pub get files : Files,
   // The right to read the environment variables.
-  env : Environment,
+  pub get env : Environment,
   // The right to start other programs.
-  processes : Processes,
+  pub get processes : Processes,
   // The rights to read standard input, and to write to standard output and error.
-  stdin : Stdin,
-  stdout : Stdout,
-  stderr : Stderr,
+  pub get stdin : Stdin,
+  pub get stdout : Stdout,
+  pub get stderr : Stderr,
   // The right to read random bytes from the operating system.
-  entropy : Entropy,
+  pub get entropy : Entropy,
   invariant true,
 }
 

@@ -198,10 +198,10 @@ fn add_to_each_row(m : Tensor<f32, [3, 4]>, row : Tensor<f32, [4]>) -> Tensor<f3
 }
 ```
 
-An operator, an index, `==` and `@` read the view through its strides. A function argument, an
-`mlir!` input, a tensor that a closure captures, `reshape` and `transpose` need the elements in one
-block of memory, so a broadcast cannot go there (E4018). The program passes a copy, made with
-`.clone()`:
+An operator, an index, `==` and `@` read the view through its strides. A function argument, a
+`&Tensor` part of a struct or tuple literal, an `mlir!` input, a tensor that a closure captures,
+`reshape` and `transpose` need the elements in one block of memory, so a broadcast cannot go there
+(E4018). The program passes a copy, made with `.clone()`:
 
 <!-- vx-doctest: run -->
 
@@ -225,8 +225,9 @@ It prints:
 5
 ```
 
-The checker sees a broadcast by its name. A broadcast that it does not see, such as one through
-a reference, is checked when the program runs, and the program stops if the view repeats elements.
+The checker sees a broadcast by its name, and through a `&` variable that points to one, such as
+`r` after `let r = &wide`. It does not see a broadcast in a reference that a function returns. The
+program checks such a view when it runs, and stops if the view repeats elements.
 
 A broadcast is read-only, as in NumPy. Each element of `t` shows at many indexes of the view, so
 one write would change all of them. An assignment to an element or a row of a broadcast, or of a
@@ -238,6 +239,11 @@ view, so it is fine.
 writes too. On a broadcast they are E4019. A variable that a `let` made a view does not own its
 elements, so `v += x` is an error (E4020). Change the tensor that owns them, or give `v` a new
 tensor with `v = v + x`.
+
+A view through a shared reference only allows reading, as the reference does. With
+`t : &Tensor<..>`, `let mut row = t[2]` is an error (E4006). So are a write to `row`, `&mut t[2]`,
+and a call such as `t[2].scale(2.0)` of a method that takes `&mut self`. Read through the view, or
+write to a copy made with `.clone()`. A view through a `&mut` reference can write.
 
 ## 3. Hardware-Aware Typestates
 

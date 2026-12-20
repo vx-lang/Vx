@@ -1,0 +1,48 @@
+//===- a_program_cannot_name_a_private_type_of_a_linked_library.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A program that links a library through its `.vxlib` can name only the `pub` structs and enums
+// of the library. The library is another compile, so its `pkg` types are out of reach too. This
+// holds for `--link-interface` and for an `import` of the `.vxlib`. A program that names only the
+// `pub` types runs: `Open` and `Color` give 3 + 4.
+//
+// RUN: mkdir -p %t.d/src
+// RUN: printf 'struct Hidden {\n  pub a : i32,\n}\n\npkg struct Inside {\n  pub b : i32,\n}\n\npub struct Open {\n  pub c : i32,\n}\n\nenum Mood {\n  Calm,\n}\n\npub enum Color {\n  Red,\n  Green,\n}\n\npub fn make_open() -> Open {\n  return Open { c : 3 };\n}\n\npub fn green() -> Color {\n  return Color::Green;\n}\n' > %t.d/src/lib.vx
+// RUN: vxc %t.d/src/lib.vx --action emit-interface -o %t.d/lib.vxlib
+// RUN: not vxc --link-interface %t.d/lib.vxlib %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: printf 'import lib;\n\nfn main() -> i32 {\n  let h = Hidden { a : 1 };\n  return h.a;\n}\n' > %t.d/app_import.vx
+// RUN: not vxc %t.d/app_import.vx --std-path %t.d 2>&1 | FileCheck %s --check-prefix=IMPORT --implicit-check-not=Error
+// RUN: printf 'fn main() -> i32 {\n  let o = make_open();\n  let p = Open { c : 4 };\n  if green() == Color::Green {\n    return o.c + p.c;\n  }\n  return 0;\n}\n' > %t.d/app_open.vx
+// RUN: not vxc --link-interface %t.d/lib.vxlib %t.d/app_open.vx --run 2>&1 | FileCheck %s --check-prefix=OPEN --implicit-check-not=Error
+
+// A `pub` signature that names such a type gets E5005, and no E5006 as well.
+// CHECK: Error[E5005] at {{.*}}.vx:[[@LINE+2]]:8: `Mood` is private to `lib.vx`
+// CHECK: Error[E5005] at {{.*}}.vx:[[@LINE+2]]:16: `Mood` is private to `lib.vx`
+pub fn calm() -> Mood {
+  return Mood::Calm;
+}
+
+fn main() -> i32 {
+  // CHECK: Error[E5005] at {{.*}}.vx:[[@LINE+1]]:11: `Hidden` is private to `lib.vx`. Write `pub struct Hidden` there, so that other files can name it
+  let h = Hidden {
+    a : 1
+  };
+  // CHECK: Error[E5005] at {{.*}}.vx:[[@LINE+1]]:11: `Inside` is `pkg` in `lib.vx` of a library that this program links, so only that library can name it. Write `pub struct Inside` there, so that other packages can name it
+  let i = Inside {
+    b : 2
+  };
+  // CHECK: Error[E5005] at {{.*}}.vx:[[@LINE+1]]:21: `Mood` is private to `lib.vx`. Write `pub enum Mood` there, so that other files can name it
+  let _mood = Mood::Calm;
+  let o = Open {
+    c : 4
+  };
+  let _color = Color::Red;
+  return h.a + i.b + o.c;
+}
+
+// IMPORT: Error[E5005] at {{.*}}app_import.vx:4:11: `Hidden` is private to `lib.vx`
+// OPEN: Program exited with non-zero code: 7

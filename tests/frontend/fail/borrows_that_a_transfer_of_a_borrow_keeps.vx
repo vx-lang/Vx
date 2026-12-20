@@ -6,8 +6,9 @@
 //
 //===----------------------------------------------------------------------===//
 // `transfer(&t, ..)` ends its own borrow of `t`, but not the borrow of a reference that the
-// program uses later. A `transfer_async` from GPU memory can read `t` until the `wait`, so its
-// borrow lasts until then.
+// program uses later. The same is true for `transfer_async(&t, ..)` from host memory. A
+// `transfer_async` from GPU memory, or from the host memory of another device, can read `t` until
+// the `wait`, so its borrow lasts until then.
 //
 // RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 
@@ -22,6 +23,12 @@ Topology Gpu {
   transfer Memory::CPU_DRAM -> Memory::HBM : 10 GB/s,
   transfer Memory::HBM -> Memory::CPU_DRAM : 10 GB/s
 }
+Topology Node {
+  count: 2,
+  memory: Memory::CPU_DRAM,
+  visible: [Memory::CPU_DRAM],
+  transfer Memory::CPU_DRAM -> Memory::HBM : 10 GB/s
+}
 
 fn a_reference_from_before() -> i32 {
   let mut t = Tensor<i32, [4]>::fill(1);
@@ -30,6 +37,16 @@ fn a_reference_from_before() -> i32 {
   // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:4: `t[0]` is assigned while it is borrowed
   t[0] = 5;
   let back = transfer(copy, Memory::CPU_DRAM);
+  return r[0] + back[0];
+}
+
+fn a_reference_from_before_an_async_copy() -> i32 {
+  let mut t = Tensor<i32, [4]>::fill(1);
+  let r = &t;
+  let token = transfer_async(&t, Memory::HBM);
+  // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:4: `t[0]` is assigned while it is borrowed
+  t[0] = 5;
+  let back = transfer(token.wait(), Memory::CPU_DRAM);
   return r[0] + back[0];
 }
 
@@ -46,8 +63,18 @@ fn an_async_copy_from_gpu_memory() -> i32 {
   return copy[0];
 }
 
-fn main() -> i32 {
-  return a_reference_from_before() + an_async_copy_from_gpu_memory();
+fn an_async_copy_from_the_host_memory_of_another_device() -> i32 {
+  let mut t = transfer(Tensor<i32, [4]>::fill(1), Topology::Node[1]);
+  let token = transfer_async(&t, Memory::HBM);
+  // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:4: `t[0]` is assigned while it is borrowed
+  t[0] = 5;
+  let back = transfer(token.wait(), Memory::CPU_DRAM);
+  return back[0];
 }
 
-// CHECK: {{^}}Semantic check failed on {{.*}}: 2 error(s) emitted
+fn main() -> i32 {
+  return a_reference_from_before() + a_reference_from_before_an_async_copy()
+  + an_async_copy_from_gpu_memory() + an_async_copy_from_the_host_memory_of_another_device();
+}
+
+// CHECK: {{^}}Semantic check failed on {{.*}}: 4 error(s) emitted

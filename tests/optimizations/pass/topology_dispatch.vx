@@ -124,13 +124,13 @@ fn main() -> i32 {
 // CHECK:     %c0_i32 = arith.constant 0 : i32
 // CHECK:     return %c0_i32 : i32
 // CHECK:   }
-// CHECK:   func.func @gpu_kernel() {
+// CHECK:   func.func @gpu_kernel() attributes {vx.private} {
 // CHECK:     return
 // CHECK:   }
-// CHECK:   func.func @cpu_kernel() {
+// CHECK:   func.func @cpu_kernel() attributes {vx.private} {
 // CHECK:     return
 // CHECK:   }
-// CHECK:   func.func @ane_kernel() {
+// CHECK:   func.func @ane_kernel() attributes {vx.private} {
 // CHECK:     return
 // CHECK:   }
 // CHECK: }

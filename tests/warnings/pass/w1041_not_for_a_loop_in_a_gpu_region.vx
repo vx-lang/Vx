@@ -1,0 +1,45 @@
+//===- w1041_not_for_a_loop_in_a_gpu_region.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// W1041 is for the loops of host code. The loop in the region copies `map` into the memory of a
+// block on each pass, and the loop does not change `map`, but there is no W1041. The one warning
+// is that the loop runs on one thread.
+// WARN: this `spawn` loop runs on one thread: it holds a `transfer`
+// NO-WARN: W1041
+
+Memory CPU_DRAM {}
+Memory HBM {
+  within: Memory::CPU_DRAM, capacity: 4 MiB, managed: explicit, scope: device
+}
+Memory TILE {
+  within: Memory::HBM, capacity: 48 KiB, managed: explicit, scope: cta
+}
+Topology Gpu {
+  arch: nvptx64,
+  memory: Memory::HBM,
+  visible: [Memory::HBM, Memory::TILE],
+  transfer Memory::CPU_DRAM -> Memory::HBM : 10 GB/s,
+  transfer Memory::HBM -> Memory::CPU_DRAM : 10 GB/s,
+  transfer Memory::HBM -> Memory::TILE : 100 GB/s
+}
+
+fn doubled(map : &Tensor<i32, [8], Memory::HBM>) -> i32 {
+  let mut out = transfer(Tensor<i32, [8]>::fill(0), Memory::HBM);
+  spawn on(Topology::Gpu) {
+    for i in 0..8 {
+      let tile = transfer(map, Memory::TILE);
+      out[i] = tile[i] * 2;
+    }
+  }
+  let host = transfer(out, Memory::CPU_DRAM);
+  return host[7];
+}
+
+fn main() -> i32 {
+  let map = transfer(Tensor<i32, [8]>::fill(3), Memory::HBM);
+  return doubled(&map);
+}

@@ -2648,6 +2648,7 @@ impl<'a> TypeChecker<'a> {
                 let struct_decl = decl::StructDecl {
                     name: struct_name.clone().into(),
                     generics: vec![],
+                    field_levels: vec![decl::FieldLevel::PUBLIC; env_fields.len()],
                     fields: env_fields.clone(),
                     invariants: Vec::new(),
                     visibility: crate::gid::Visibility::Public,

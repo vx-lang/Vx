@@ -74,7 +74,9 @@ fn vec_full() -> ! {
 /// The buffer of `old_cap` elements resized to `new_cap`, keeping its contents and its alignment
 /// `align`. A buffer of zero bytes is not allocated, so it gets a new one. `ptr` is invalid
 /// afterwards.
-fn vec_grow(ptr : *mut i8, old_cap : i64, new_cap : i64, elem_size : i64, align : i64) -> *mut i8 {
+// `pkg`: LLVM inlines a private function into its only caller, and `push` is then too large to
+// inline into a loop.
+pkg fn vec_grow(ptr : *mut i8, old_cap : i64, new_cap : i64, elem_size : i64, align : i64) -> *mut i8 {
   let bytes = vec_bytes(new_cap, elem_size);
   if bytes == 0 {
     return ptr;
@@ -119,9 +121,9 @@ pub unsafe fn vec_take<T>(data : *mut T, index : i32) -> T {
 /// Only the functions of this file can change the fields, so the invariant holds in each other
 /// file.
 pub struct Vec<T> {
-  data : *mut T,
-  len : i32,
-  capacity : i32,
+  pub get data : *mut T,
+  pub get len : i32,
+  pub get capacity : i32,
 
   invariant 0i32 <= len && len <= capacity,
   invariant valid(data, capacity as i64),
@@ -299,6 +301,7 @@ Vec<T> {
 
   /// How many elements the buffer has room for before it has to grow.
   pub fn capacity(self : &Vec<T>) -> i32
+  ensures return == self.capacity
   ensures !frees(self)
   {
     return self.capacity;

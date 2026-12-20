@@ -969,6 +969,13 @@ pub fn build_frozen_registry_with(
                     .enum_variants
                     .entry(e.name.clone())
                     .or_insert(variants);
+                registry
+                    .enum_levels
+                    .entry(e.name.clone())
+                    .or_insert(crate::registry::TypeLevel {
+                        visibility: e.visibility,
+                        file: e.place.file.as_ref().map(crate::registry::file_name_only),
+                    });
             }
         }
     }
@@ -1001,7 +1008,12 @@ pub fn build_frozen_registry_with(
                 gid,
                 crate::registry::StructFields {
                     generics: s.generics.iter().map(|g| g.name().into()).collect(),
+                    level: crate::registry::TypeLevel {
+                        visibility: s.visibility,
+                        file: s.place.file.as_ref().map(crate::registry::file_name_only),
+                    },
                     fields: s.fields.clone(),
+                    field_levels: s.field_levels.clone(),
                 },
             );
             if !s.invariants.is_empty() {
@@ -1097,6 +1109,11 @@ pub fn build_frozen_registry_with(
     // `(receiver GID, unmangled method name)`, so two impls of one trait for one type land on one
     // key with different GIDs and are dropped as ambiguous rather than overwriting each other.
     let mut ambiguous_methods = std::collections::HashSet::new();
+    let trait_levels: std::collections::HashMap<_, _> = modules
+        .iter()
+        .flat_map(|m| &m.traits)
+        .map(|t| (t.name.clone(), t.visibility))
+        .collect();
     for module in modules {
         let module_hash = crate::hash::compute_module_hash(&module.module_path);
         for imp in &module.impls {
@@ -1139,12 +1156,16 @@ pub fn build_frozen_registry_with(
                                     &m.return_type,
                                     &m.ensures,
                                 ),
-                                // A method of a trait impl has the level of the trait, and
-                                // each trait is public.
-                                visibility: if imp.trait_name.is_some() {
-                                    crate::gid::Visibility::Public
-                                } else {
-                                    m.visibility
+                                // A method of a trait impl has the lower level of the trait and
+                                // the impl. The checker does not yet refuse an impl of a trait
+                                // that no file declares, so such a trait counts as public.
+                                visibility: match &imp.trait_name {
+                                    Some(t) => trait_levels
+                                        .get(t)
+                                        .copied()
+                                        .unwrap_or(crate::gid::Visibility::Public)
+                                        .min(imp.visibility),
+                                    None => m.visibility,
                                 },
                                 file: m.file.as_ref().map(crate::registry::file_name_only),
                             },
@@ -3475,7 +3496,7 @@ fn main() -> i32 { return 0; }
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let srcs = [
-            ("shapes.vx", "pub struct Point { x: i32, y: i32 }\n"),
+            ("shapes.vx", "pub struct Point { pub x: i32, pub y: i32 }\n"),
             (
                 "user.vx",
                 "import shapes::Point;\n\

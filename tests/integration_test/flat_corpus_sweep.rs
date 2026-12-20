@@ -282,12 +282,14 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "frontend/pass/no_trusted_code_allows_declassify_in_a_package.vx", // needs --package
         "frontend/pass/packages/import_from_a_package.vx", // needs --package
         "frontend/pass/packages/vx_pqc_field.vx",          // needs --package
+        "frontend/pass/packages/vx_pqc_fn_dsa_check.vx",   // needs --package
         "frontend/pass/packages/vx_pqc_pack.vx",           // needs --package
         "frontend/pass/packages/vx_pqc_poly.vx",           // needs --package
         "frontend/pass/packages/vx_pqc_sha2.vx",           // needs --package
         "frontend/pass/packages/vx_pqc_sha3.vx",           // needs --package
         "frontend/pass/packages/vx_pqc_shake_x4.vx",       // needs --package
         "frontend/pass/packages/vx_pqc_slh_dsa.vx",        // needs --package
+        "frontend/pass/packages/vx_pqc_x25519.vx",         // needs --package
         // needs --package traits=..
         "frontend/pass/packages/a_package_that_gets_a_default_method_with_unsafe_has_no_trusted_code.vx",
         "frontend/pass/jobs_keeps_an_imported_library_flaw_quiet.vx", // needs --std-path

@@ -120,8 +120,8 @@ pub struct Function {
     /// `pub fn` (any file can call the function), `pkg fn` (any file of its package) or
     /// neither (only its own file). docs/discussions/private_functions.md has the rules.
     pub visibility: crate::gid::Visibility,
-    /// `extern fn`: the object file exports the function under its own name. Any other function
-    /// the program defines is hidden (docs/lang/abi.md, section 4).
+    /// `extern fn`: the object file exports the function under its own name. A private function
+    /// has internal linkage, and any other function is hidden (docs/lang/abi.md, section 4).
     pub exported: bool,
     pub body: Vec<Statement>,
     pub doc_comment: Option<String>,
@@ -204,8 +204,57 @@ pub struct StructDecl {
     /// `pub`, `pkg` or neither, as for [`Function::visibility`]. A file that the level does not
     /// reach cannot name the struct.
     pub visibility: crate::gid::Visibility,
+    /// The level of each field, in the order of `fields`.
+    pub field_levels: Vec<FieldLevel>,
     pub place: DeclPlace,
     pub doc_comment: Option<String>,
+}
+
+/// The level to read a field and the level to change it, as in `pub get pkg set len : u64`. The
+/// level to change is never more than the level to read.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub struct FieldLevel {
+    pub read: crate::gid::Visibility,
+    pub write: crate::gid::Visibility,
+}
+
+impl FieldLevel {
+    /// A field that each file can read and change, as a field of a struct that the compiler
+    /// makes.
+    pub const PUBLIC: FieldLevel = FieldLevel {
+        read: crate::gid::Visibility::Public,
+        write: crate::gid::Visibility::Public,
+    };
+
+    /// The level as the program writes it before the field name, such as `pub get pkg set`.
+    pub fn written(&self) -> String {
+        use crate::gid::Visibility::*;
+        let word = |v| match v {
+            Private => "",
+            Package => "pkg",
+            Public => "pub",
+        };
+        match (self.read, self.write) {
+            (Private, _) => "private".to_string(),
+            (read, write) if read == write => format!("`{}`", word(read)),
+            (read, Private) => format!("`{} get`", word(read)),
+            (read, write) => format!("`{} get {} set`", word(read), word(write)),
+        }
+    }
+}
+
+impl StructDecl {
+    /// The level of the field `name`, when the struct has that field.
+    pub fn field_level(&self, name: &str) -> Option<FieldLevel> {
+        assert_eq!(
+            self.fields.len(),
+            self.field_levels.len(),
+            "the struct `{}` has a level for each field",
+            self.name
+        );
+        let i = self.fields.iter().position(|(f, _)| f.as_ref() == name)?;
+        Some(self.field_levels[i])
+    }
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -300,6 +349,9 @@ pub struct ImplBlock {
     pub is_unsafe: bool,
     /// `extern impl`: an impl in a file that does not declare its type.
     pub is_extern: bool,
+    /// `Package` for `pkg impl`, which only its own package can use. `Public` for an impl with
+    /// no level: it then has the level of its trait.
+    pub visibility: crate::gid::Visibility,
     /// At the `impl` keyword.
     pub place: DeclPlace,
 }
@@ -315,6 +367,7 @@ impl ImplBlock {
             copied_defaults: self.copied_defaults.clone(),
             is_unsafe: self.is_unsafe,
             is_extern: self.is_extern,
+            visibility: self.visibility,
             place: self.place.clone(),
             // Always preserve method bodies: methods only exist in impl blocks, so
             // method-call monomorphization clones the body from the type-check env

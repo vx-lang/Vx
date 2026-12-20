@@ -48,6 +48,9 @@ together. Vx has no manifest yet, so `ws` waits for it (section 8).
 - A method of a trait, and a method of a trait impl, have no level of their own. They have the
   level of the trait. Otherwise an implementor and a caller could disagree about what the trait
   contains.
+- A trait impl can be `pkg`: `pkg impl Debug for Plan` (section 7). An impl with no level has the
+  level of its trait. An inherent impl takes no level. Nor does an impl of a trait that the
+  compiler uses by itself, such as `Drop`, `Copy` or `Iterator`.
 - `main` has no level. The runtime calls it, and a program cannot (E5004).
 - A struct, an enum, a trait and a constant have a level too: `pub struct Point`,
   `pkg const LIMIT : i64 = 8;`. With no level, each is private to its file.
@@ -97,8 +100,9 @@ pub {
    `pkg` type cannot be in the signature of a `pub` function (E5006). A method of a type is no
    more visible than the type, so a `pub fn` of a private struct can name the private types of
    its file. The signatures are those of functions, methods, traits and constants, and the
-   payloads of an enum. A field has no level yet, so the rule does not check fields. An opaque
-   return type, such as `-> impl Trait`, is the exception.
+   payloads of an enum. The type of a field counts at the level to read the field, and a field is
+   no more visible than its struct. An opaque return type, such as `-> impl Trait`, is the
+   exception.
 1. Visibility is separate from placement. A `pkg` kernel can start from the host, as a `pub`
    kernel can.
 
@@ -136,9 +140,9 @@ executable, and the level of an item is the same in each.
   none of this.
 
 Today Vx builds executables and object files, and it links Vx code statically. So today the
-compiler exports only `extern fn`, `main` and the entry points of kernels. Each other function is
-`hidden` and `dso_local`. Internal linkage for private functions, and shared libraries that
-export `pub`, come later (section 8).
+compiler exports only `extern fn`, `main` and the entry points of kernels. A private function has
+internal linkage, and each other function is `hidden` and `dso_local`. Shared libraries that
+export `pub` come later (section 8).
 
 ## 6. Visibility and versions
 
@@ -158,19 +162,20 @@ level of the item that a change touches sets what the change needs.
   levels are a partial order, not a line. `b` must still only grow along it.
 
 `src/api_diff.rs` compares the `.vxlib` files of two versions and reports patch, minor or major
-(#2251). The interface file keeps the level of each function and method, and a program that links
-the library through it can call only the `pub` ones. So the comparison counts only those, and a
-function that loses `pub` needs a major release. The interface file does not keep the level of a
-struct or an enum yet. So a program that links the library can name each of them, and the
-comparison counts each one as `pub`.
+(#2251). The interface file keeps the level of each function, method, struct and enum, and the
+levels to read and to change each field. A method of a trait impl gets the lower level of its trait
+and its impl. A
+program that links the library through it can call or name only the `pub` ones (E5005), and use a
+field only as its `pub` levels allow (E5007). So the comparison counts only those. A function or a
+type that loses `pub` needs a major release, and so does a field that other packages can no longer
+read or change. The interface file does not hold traits or constants yet.
 
 ## 7. Levels for other items
 
-**Fields** get one level to read and one to write. The level to write is never more than the level
-to read. Any file can read `len` below, and only this file can write it. Any file can read
-`cursor`, and each file of the package can write it.
-
-<!-- vx-doctest: skip (the syntax of a later step: a field has no level yet) -->
+**Fields** get one level to read and one to change. A field with no level is private to its file.
+`pub` or `pkg` gives a field one level for both. The level to change is never more than the level
+to read. Any file can read `len` below, and only this file can change it. Any file can read
+`cursor`, and each file of the package can change it.
 
 ```rust
 struct Stream {
@@ -180,13 +185,29 @@ struct Stream {
 }
 ```
 
+An assignment, a `&mut`, and a call of a method that takes `&mut self` each change a field. A
+struct literal sets each field, so only code that can change each field can build a value with
+one. A move out of a field reads it. The error is E5007. The type of a field names only types that
+are at least as visible as the field (rule 6). A program that links a library through its `.vxlib`
+file is another package. So it can read a field of the library only when the level to read is
+`pub`, and change it only when the level to change is `pub`.
+
 The other items:
 
 - **Traits** can be `sealed`. Any file can use a `pub sealed trait`, but only its own package can
   implement it.
 
-- **Impls** can have a level. Only the package can use a `pkg impl Debug for Plan`. The impl still
-  holds its place for coherence in the whole program, so no other package can write a second one.
+- **Impls** can be `pkg`. Only the package of a `pkg impl Debug for Plan` can use the impl. A call
+  of a method of the impl uses it, and so does an operator that the impl gives. A call of a
+  generic function with the bound `T : Debug` uses it when `T` is `Plan`. So does a call of a
+  method that `impl<T : Debug> Debug for Option<T>` gives for `Option<Plan>`. The error is E5009.
+  The impl still holds its place for coherence in the whole program, so no other package can write
+  a second one.
+
+  The checker checks the body of a generic function once for each type that the function gets.
+  There, a use of an impl for a type argument gets no check, because the call that chose the type
+  checked the bounds. A body can also call a method that no bound gives. So today another package
+  can still use a `pkg impl` through such a body (#5462).
 
 A capability type then needs only a private field, and no `invariant true`.
 

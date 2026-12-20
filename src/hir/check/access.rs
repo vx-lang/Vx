@@ -450,6 +450,11 @@ impl<'a> TypeChecker<'a> {
                     // semantically dead `&mut x` does not spuriously block reading `x` (#276). `live_borrows`
                     // sweeps first; the `!self.speculating` gate keeps speculative checks from mutating borrow state.
                     for b in &self.borrow.live_borrows(name.as_ref()).to_vec() {
+                        // Atomic operations of two tasks do not conflict.
+                        if self.tasks.atomic_operand && crate::hir::check::tasks::is_atomic_hold(b)
+                        {
+                            continue;
+                        }
                         // A part of the value of a `let` may read what an earlier part borrows,
                         // but not write it.
                         let read_of_a_reserved_place =
@@ -466,6 +471,9 @@ impl<'a> TypeChecker<'a> {
                             );
                             break;
                         }
+                    }
+                    if self.tasks.atomic_operand {
+                        self.check_atomic_change_through(name.as_ref(), &span);
                     }
                 }
                 let lookup_depth_res = self
@@ -992,7 +1000,7 @@ impl<'a> TypeChecker<'a> {
                 _ => break,
             }
         }
-        self.check_field_change(expr, "this move leaves no value in");
+        self.check_field_move(expr);
         self.consume_field(&root, &path);
     }
 
@@ -1154,6 +1162,9 @@ impl<'a> TypeChecker<'a> {
                             *struct_ty_field = Some(base_ty.clone());
                             for (f_name, f_type) in &fields {
                                 if f_name == member {
+                                    if let Some(field) = self.linked_field(&base_ty, member) {
+                                        self.check_linked_field_read(&field, &ma_span);
+                                    }
                                     return f_type.substitute(&mapping);
                                 }
                             }
@@ -1168,6 +1179,7 @@ impl<'a> TypeChecker<'a> {
                     *struct_ty_field = Some(base_ty.clone());
                     for (f_name, f_type) in &decl.fields {
                         if f_name == member {
+                            self.check_field_read(&decl, member, &ma_span);
                             return f_type.substitute(&mapping);
                         }
                     }
@@ -2133,6 +2145,8 @@ impl<'a> TypeChecker<'a> {
                 path: Vec::new(),
             },
         );
+        // A write through the holder changes what `from` points at, as after `&mut *from`.
+        self.note_a_change_behind(from.to_string());
     }
 
     fn record_result_borrow(&mut self, base: &str, path: Vec<String>, is_mut: bool) {
@@ -2185,7 +2199,14 @@ impl<'a> TypeChecker<'a> {
                 }
                 // `&r.unwrap()` borrows the value that the call gives, and the call moves `r`.
                 let inner_is_a_call = matches!(&**inner, Expr::MethodCall(_));
-                let inner_ty = self.check_expr_type_flag(inner, inner_is_a_call);
+                // A block gives its value away, as in Rust: `&if c { a } else { b }` moves `a`
+                // or `b`. When that value has something to drop, the statement drops it at its
+                // end, as it drops the value of `&make()`. A tensor keeps the rules it has.
+                let takes_a_block_value = Self::is_a_block_value(inner)
+                    && !matches!(self.check_expr_type_probe(inner), Type::Tensor(..));
+                let inner_ty =
+                    self.check_expr_type_flag(inner, inner_is_a_call || takes_a_block_value);
+                self.drops_note_borrowed_value(inner, &inner_ty);
                 self.borrowed_name = old_borrowed;
                 self.allow_cross_topology = old_allow;
                 // Quiet when a reference to a reference is what was asked for, as in
@@ -2203,19 +2224,10 @@ impl<'a> TypeChecker<'a> {
                     );
                 }
                 if *is_mut {
-                    if let Some(root) = self.read_only_root(inner) {
-                        self.report_read_only(&root, "it cannot be borrowed `&mut`", span);
-                    }
-                    self.check_broadcast_not_written(inner, "this makes a `&mut` borrow of", span);
-                    self.check_const_pointer_change(inner, "this makes a `&mut` borrow of");
-                    self.check_field_change(inner, "this `&mut` can change");
-                    // `&mut *r` through a shared `r` would make a `&mut` out of a `&`.
-                    if let Expr::Dereference(d) = &**inner {
-                        if matches!(
-                            self.check_expr_type_probe(&d.expr),
-                            Type::Borrow { is_mut: false, .. }
-                        ) && !self.speculating
-                        {
+                    // `&mut *r`, `&mut r[2]` or `&mut r.f` through a shared `r` would make a
+                    // `&mut` out of a `&`. A `mut` variable would not help then.
+                    if self.shared_reference_in_place(inner).is_some() {
+                        if !self.speculating {
                             self.errors.error_with_code(
                                 crate::diagnostic::DiagnosticCode::E4006,
                                 "this borrows `&mut` through a shared reference (`&`), which only \
@@ -2224,7 +2236,12 @@ impl<'a> TypeChecker<'a> {
                                 Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
                             );
                         }
+                    } else if let Some(root) = self.read_only_root(inner) {
+                        self.report_read_only(&root, "it cannot be borrowed `&mut`", span);
                     }
+                    self.check_broadcast_not_written(inner, "this makes a `&mut` borrow of", span);
+                    self.check_const_pointer_change(inner, "this makes a `&mut` borrow of");
+                    self.check_field_change(inner, "this `&mut` can change");
                 }
 
                 let direct = Self::extract_base_and_path(inner);
@@ -2374,6 +2391,34 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// An atomic operation through the reference `name` changes what `name` points at. Code that
+    /// runs at the same time must not read that with a plain read (E4003): a task that holds it,
+    /// or, for an operation in a task, the code around the task.
+    fn check_atomic_change_through(&mut self, name: &str, span: &crate::syntax::Span) {
+        let outside = self
+            .lookup_with_depth(name)
+            .is_some_and(|(_, _, d)| self.tasks.outside_the_task(d));
+        for (base, path) in self.borrow.borrowed_by(name) {
+            for b in &self.borrow.live_borrows(&base).to_vec() {
+                let plain_read = !b.is_mut
+                    && b.borrower_name.as_deref() != Some(name)
+                    && crate::hir::places::paths_may_alias(&path, &b.path);
+                if plain_read && (outside || crate::hir::check::tasks::is_task_hold(b)) {
+                    self.errors.error_with_code(
+                        crate::diagnostic::DiagnosticCode::E4003,
+                        format!(
+                            "Cannot change '{base}' through '{name}' with an atomic operation, \
+                             because it is also borrowed as immutable.{}",
+                            self.held_by_note(b, &base)
+                        ),
+                        Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
+                    );
+                    return;
+                }
+            }
+        }
+    }
+
     /// A new borrow of `name`'s `path` must not overlap a live one unless both are shared:
     /// E4004 under a mutable borrow, E4003 for a mutable borrow under a shared one.
     pub(crate) fn check_borrow_conflicts(
@@ -2389,15 +2434,28 @@ impl<'a> TypeChecker<'a> {
         // NLL: `live_borrows` sweeps dead borrows first, so a borrow whose borrower is no longer
         // used does not block a new one (#276).
         let mut conflict_reported = false;
+        // An atomic operation changes the tensor. For code that runs at the same time it is a
+        // write: a task that holds the tensor, or the code around the task when the operation is
+        // in the task. Atomic operations of two tasks do not conflict.
+        let atomic = self.tasks.atomic_operand;
+        let outside = atomic
+            && self
+                .lookup_with_depth(name)
+                .is_some_and(|(_, _, d)| self.tasks.outside_the_task(d));
         for b in &self.borrow.live_borrows(name).to_vec() {
             // Split borrows: skip a record whose path is disjoint from this borrow's.
             if !crate::hir::places::paths_may_alias(path, &b.path) {
+                continue;
+            }
+            if atomic && crate::hir::check::tasks::is_atomic_hold(b) {
                 continue;
             }
             // The check of a call or a literal compares the borrows of its parts.
             if self.borrow.held_by_pending_let(b) {
                 continue;
             }
+            let atomic_write =
+                !is_mut && atomic && (outside || crate::hir::check::tasks::is_task_hold(b));
             if b.is_mut {
                 conflict_reported = true;
                 self.errors.error_with_code(
@@ -2409,13 +2467,17 @@ impl<'a> TypeChecker<'a> {
                     ),
                     Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
                 );
-            } else if is_mut {
+            } else if is_mut || atomic_write {
                 conflict_reported = true;
+                let what = if atomic_write {
+                    format!("change '{name}' with an atomic operation")
+                } else {
+                    format!("borrow '{name}' as mutable")
+                };
                 self.errors.error_with_code(
                     crate::diagnostic::DiagnosticCode::E4003,
                     format!(
-                        "Cannot borrow '{}' as mutable because it is also borrowed as immutable.{}",
-                        name,
+                        "Cannot {what} because it is also borrowed as immutable.{}",
                         self.held_by_note(b, name.as_ref())
                     ),
                     Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
@@ -3273,6 +3335,23 @@ impl<'a> TypeChecker<'a> {
             );
             return;
         }
+        // `let mut` does not help a view through a shared reference: it only allows reading.
+        if let Some(shared) = self
+            .borrow
+            .views
+            .get(name)
+            .and_then(|v| v.through_shared.clone())
+        {
+            self.errors.error_with_code(
+                crate::diagnostic::DiagnosticCode::E4006,
+                format!(
+                    "`{name}` is a view through `{shared}`, a shared reference (`&`), so {what}. \
+                     Write to a copy made with `.clone()`, or use a `&mut` reference"
+                ),
+                Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
+            );
+            return;
+        }
         let fix = if self.borrow.current_params.contains_key(name) {
             format!("write the parameter as `mut {name}`")
         } else {
@@ -3314,6 +3393,10 @@ impl<'a> TypeChecker<'a> {
         for b in &self.borrow.live_borrows(base).to_vec() {
             // Overlapping-path conflict, shared with `check_borrow_expr` (#275 §16.2).
             if !crate::hir::places::paths_may_alias(&path, &b.path) {
+                continue;
+            }
+            // Atomic operations of two tasks do not conflict.
+            if self.tasks.atomic_operand && crate::hir::check::tasks::is_atomic_hold(b) {
                 continue;
             }
             // The check of a call or a literal compares the borrows of its parts.

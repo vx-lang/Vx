@@ -2,8 +2,7 @@
 // From rust-lang/rust 1.95.0 tests/ui/borrowck/borrowck-borrow-mut-base-ptr-in-aliasable-loc.rs.
 //
 // RUST: E0596
-// VX: accepts
-// DIFFERS: bug #5177: Vx allows the `&mut` borrow `&mut **t0` through the `&` reference `t0`.
+// VX: E4006
 fn foo4(t0 : &&mut i64) -> void {
   let x : &mut i64 = &mut **t0;
   *x += 1i64;
