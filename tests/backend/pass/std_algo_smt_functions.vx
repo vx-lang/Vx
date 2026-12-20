@@ -1,0 +1,111 @@
+//===- std_algo_smt_functions.vx - Vx Compiler ---------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `std::algo::smt` answers small queries with functions of Int parameters (QF_UFLIA). A function
+// gives equal values for equal arguments, and a congruence lemma in the proof says so.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s
+import std::algo::smt;
+import std::string;
+import std::vec;
+
+// The bytes of the C string `s`, without its NUL.
+fn bytes_of(s : *const i8) -> Vec<u8> {
+  let mut out = Vec<u8>::new();
+  let mut i = 0;
+  loop {
+    let b = unsafe { s[i] };
+    if b == 0i8 {
+      break;
+    }
+    out.push(b as u8);
+    i += 1;
+  }
+  return out;
+}
+
+// Runs `text` in `s` and prints the answers.
+fn run(s : &mut Session, text : *const i8) -> void {
+  let mut out = String::new();
+  s.run(&bytes_of(text), &mut out);
+  print!("{}", &out);
+}
+
+fn main() -> i32 {
+  let mut s = Session::new();
+  run(&mut s, "(echo \"functions\")
+(set-option :produce-proofs true)
+(set-logic QF_UFLIA)
+(declare-fun f (Int) Int)
+(declare-const x Int)
+(declare-const y Int)
+(push 1)
+(assert (<= x y))
+(assert (<= y x))
+(assert (< (f x) (f y)))
+(check-sat)
+(get-proof)
+(pop 1)
+");
+  // `x` is `y`, so `f(x)` is `f(y)`. `x` and `y` are variables 0 and 1 of the simplex, and `f(x)`
+  // and `f(y)` are variables 3 and 4. Atom 3 is `x - y <= -1`, and atom 2 is `x - y <= 0`. So
+  // lemma 5 is `(x - y <= -1) (x - y >= 1) (f(x) - f(y) <= 0)`, and lemma 6 has
+  // `f(x) - f(y) >= 0`.
+  // CHECK: {{^}}"functions"{{$}}
+  // CHECK-NEXT: {{^}}unsat{{$}}
+  // CHECK-NEXT: {{^}}(proof{{$}}
+  // CHECK-NEXT: {{^}}(congruence 5 3 -2 5{{$}}
+  // CHECK-NEXT: {{^}} (apply 3 4 1)){{$}}
+  // CHECK-NEXT: {{^}}(congruence 6 3 -2 -4{{$}}
+  // CHECK-NEXT: {{^}} (apply 3 4 2)){{$}}
+  // CHECK: {{^}}){{$}}
+  run(&mut s, "(push 1)
+(assert (= (f x) (+ (f y) 1)))
+(assert (<= 0 x 2))
+(assert (<= 0 y 2))
+(check-sat)
+(get-value (x y (f x) (|f| y)))
+(pop 1)
+");
+  // Two values of `f` need two arguments. `get-value` writes each application as it was asked.
+  // CHECK-NEXT: {{^}}sat{{$}}
+  // CHECK-NEXT: {{^}}((x 1){{$}}
+  // CHECK-NEXT: {{^}} (y 0){{$}}
+  // CHECK-NEXT: {{^}} ((f x) 1){{$}}
+  // CHECK-NEXT: {{^}} ((|f| y) 0)){{$}}
+  run(&mut s, "(push 1)
+(assert (< (f (+ x 1)) (f (+ 1 x))))
+(check-sat)
+(get-proof)
+(pop 1)
+");
+  // `x + 1` and `1 + x` are one sum, so the two applications are one variable. The assertion is
+  // false with no lemma.
+  // CHECK-NEXT: {{^}}unsat{{$}}
+  // CHECK-NEXT: {{^}}(proof{{$}}
+  // CHECK-NEXT: {{^}}3 0 1 2 0{{$}}
+  // CHECK-NEXT: {{^}}){{$}}
+  run(&mut s, "(declare-fun b (Bool) Int)
+(declare-fun c (Int) Bool)
+(assert (= f 1))
+(assert (= (f x y) 1))
+(assert (= (f true) 1))
+(push 1)
+(declare-fun g (Int) Int)
+(pop 1)
+(assert (= (g x) 1))
+");
+  // A function needs Int parameters, an Int value, and its arguments. It leaves with its scope.
+  // CHECK-NEXT: {{^}}(error "line 1: a function needs Int parameters"){{$}}
+  // CHECK-NEXT: {{^}}(error "line 2: a function needs an Int value"){{$}}
+  // CHECK-NEXT: {{^}}(error "line 3: a function needs arguments: f"){{$}}
+  // CHECK-NEXT: {{^}}(error "line 4: wrong number of arguments"){{$}}
+  // CHECK-NEXT: {{^}}(error "line 5: an argument has the wrong sort"){{$}}
+  // CHECK-NEXT: {{^}}(error "line 9: unknown operator g"){{$}}
+  return 0;
+}

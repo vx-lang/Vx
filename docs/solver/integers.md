@@ -1,7 +1,8 @@
 # std::algo::smt: integer queries
 
 `std::algo::smt` also answers questions about integers: linear arithmetic, the SMT-LIB logic
-`QF_LIA`, and products of two unknowns, the logic `QF_NIA`. These are the questions that
+`QF_LIA`, products of two unknowns, the logic `QF_NIA`, and functions of integers, the logics
+`QF_UFLIA` and `QF_UFNIA`. These are the questions that
 `src/hir/prover.rs` asks about contracts and loop invariants. The reader and the
 [bit-blaster](bit_vectors.md) are the same as for bit-vectors. Each integer comparison becomes one
 Boolean variable of the [SAT solver](sat.md). The [simplex](simplex.md) checks the comparisons
@@ -17,6 +18,8 @@ that the SAT solver sets. The source is `stdlib/std/algo/smt.vx`.
   unknowns](#products-of-two-unknowns) says how the solver answers them.
 - **Comparisons:** `<=`, `<`, `>=`, `>`, `=` and `distinct`. Each can have more than two
   arguments, such as `(<= 0 i n)`.
+- **Functions:** `(declare-fun f (Int Int) Int)` declares a function with Int parameters and an
+  Int value. [Functions](#functions) says how the solver answers a query with them.
 - **Commands:** the commands of the bit-vector solver. `get-value` gives an Int name as `5` or
   `(- 5)`.
 
@@ -287,6 +290,40 @@ and the new atom 8 is `x + y - p <= 1`. vxc makes the clause of the form itself,
 atoms, and the lemma must be that clause. The clause holds at any point, so vxc does not need to
 know why the solver picked it.
 
+## Functions
+
+`(declare-fun f (Int Int) Int)` declares a function. The solver knows one fact about `f`: equal
+arguments give equal values.
+
+1. Each application, such as `(f x (+ y 1))`, is one more integer variable of the simplex. Two
+   applications of `f` to the same sums are one variable, so `(f (+ x 1))` and `(f (+ 1 x))` are
+   one.
+1. When the simplex finds values, the solver looks for two applications of one function whose
+   arguments have equal values, and which have two values. For each such pair, it adds both forms
+   of a *congruence lemma*, and the loop goes on.
+1. When the solver finds no such pair, the values are an answer: each function has one value for
+   each list of argument values.
+
+A congruence lemma of the applications `v` of `f(a_1, a_2)` and `w` of `f(b_1, b_2)` says that
+`v == w` when `a_1 == b_1` and `a_2 == b_2`:
+
+```text
+(a_1 - b_1 <= -1) (a_1 - b_1 >= 1) (a_2 - b_2 <= -1) (a_2 - b_2 >= 1) (v - w <= 0)   form 1
+(a_1 - b_1 <= -1) (a_1 - b_1 >= 1) (a_2 - b_2 <= -1) (a_2 - b_2 >= 1) (v - w >= 0)   form 2
+```
+
+z3 keeps classes of equal terms for this rule, which is *congruence closure*. This solver adds a
+clause only when the values of the simplex break the rule, as it does for products. So each step is
+one clause, and vxc checks each clause. In a proof, a congruence lemma is
+`(congruence <id> <literals>` and then `(apply <v> <w> <form>))`, with the variables of the two
+applications in the simplex. vxc makes the clause of the form itself, and the lemma must be that
+clause.
+
+`get-value` takes an application, such as `(get-value (x (f x)))`, and writes it with the text of
+the request. After a `sat` answer, vxc asks for each name and then for each application in the
+assertions. Two applications of one function with equal argument values must have one value. Then
+vxc evaluates each assertion with these values.
+
 ## In the prover
 
 `src/hir/prover.rs` sends each query to a new session of this solver, unless `VX_SOLVER=z3`. The
@@ -317,10 +354,17 @@ the median needed 27 steps, and the most 9834. So the limit is twice that.
   the rules. They also change a proof of the solver in one place for each check of a lemma, and
   vxc must not accept it.
 - `tests/integration_test/smt_integer_queries_agree_with_z3.rs` runs the 45 queries of
-  `tests/solver/queries/`, the 18 of its folder `slow/` and the 13 of its folder `nonlinear/`.
-  The prover sent them to z3 in a run of the test suite. Each answer must be the answer of z3.
-  For each `sat` answer, vxc and z3 must accept the values of `get-value`. For each `unsat`
-  answer, vxc must accept the proof.
+  `tests/solver/queries/`, the 19 of its folder `slow/` and the 13 of its folder `nonlinear/`.
+  The prover sent them to z3 in a run of the test suite. It also runs the 7 queries of the folder
+  `functions/`, which have functions. Each answer must be the answer of z3. For each `sat`
+  answer, vxc and z3 must accept the values of `get-value`. For each `unsat` answer, vxc must
+  accept the proof.
+- `tests/backend/pass/std_algo_smt_functions.vx` has small queries with functions: a proof with
+  congruence lemmas, `get-value` of applications, two applications that are one variable, and the
+  errors.
+- The unit tests of `src/hir/smt_check.rs` change a congruence lemma of a proof in one place for
+  each check, and vxc must not accept it. They also give a model in which a function has two
+  values for one argument, and vxc must not accept it.
 - `tests/backend/pass/std_algo_smt_nonlinear.vx` has small nonlinear queries: products, `mod` and
   `div` by a name, the start of a proof with product lemmas, and the step limit.
 - The unit tests of `src/hir/smt_check.rs` give the clauses of a product and of a `mod` by a name.
