@@ -32,6 +32,16 @@ type Clause = (Expr, String);
 /// that called this one, and whether it has `without invariant`.
 pub(crate) struct OuterInvariantProofs(Vec<InvariantGoal>, bool);
 
+/// A place that holds a value of a type with an invariant, as `invariant_places` finds it.
+struct InvariantPlace<'a> {
+    place: Expr,
+    decl: &'a StructDecl,
+    /// The type arguments of the value. They give each const parameter of `decl` its value.
+    args: Vec<Type>,
+    /// Whether a change of the value comes back to its owner.
+    comes_back: bool,
+}
+
 /// The deepest field that the search for values of a type with an invariant reads.
 const MAX_FIELD_DEPTH: usize = 4;
 
@@ -110,9 +120,15 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// The clauses of the invariant of `decl` that the prover models, about the value at
-    /// `place`. The parser writes each field `len` of an invariant as `self.len`.
-    fn modelled_invariant_clauses(decl: &StructDecl, place: &Expr) -> Vec<Clause> {
-        let names = std::collections::HashMap::from([("self".into(), place.clone())]);
+    /// `place`, of a type with the type arguments `args`. The parser writes each field `len` of
+    /// an invariant as `self.len`. A const parameter `B` gets its value in `args`.
+    fn modelled_invariant_clauses(decl: &StructDecl, args: &[Type], place: &Expr) -> Vec<Clause> {
+        let mut names = std::collections::HashMap::from([("self".into(), place.clone())]);
+        for (i, param) in decl.generics.iter().enumerate() {
+            if let crate::syntax::GenericParam::Const { name, .. } = param {
+                names.insert(name.clone(), const_parameter_value(decl, i, args));
+            }
+        }
         decl.invariants
             .iter()
             .filter(|clause| Self::is_a_clause_to_prove(clause))
@@ -158,7 +174,7 @@ impl<'a> TypeChecker<'a> {
         reach: Reach,
         purpose: Purpose,
         depth: usize,
-        out: &mut Vec<(Expr, &'a StructDecl, bool)>,
+        out: &mut Vec<InvariantPlace<'a>>,
     ) {
         if depth == 0
             && !self.invariants_matter_here()
@@ -193,7 +209,12 @@ impl<'a> TypeChecker<'a> {
             return;
         };
         if let Some(decl) = self.invariant_type_for(ty, purpose) {
-            out.push((place.clone(), decl, reach == Reach::Back));
+            out.push(InvariantPlace {
+                place: place.clone(),
+                decl,
+                args: args.clone(),
+                comes_back: reach == Reach::Back,
+            });
         }
         if depth == MAX_FIELD_DEPTH {
             return;
@@ -276,16 +297,22 @@ impl<'a> TypeChecker<'a> {
             self.invariant_places(root, ty, Reach::Own, Purpose::Facts, 0, &mut places);
         }
         let mut goals = Vec::new();
-        for (place, decl, comes_back) in places {
+        for InvariantPlace {
+            place,
+            decl,
+            args,
+            comes_back,
+        } in places
+        {
             if !self.invariant_facts_count(decl) {
                 continue;
             }
-            let clauses = Self::modelled_invariant_clauses(decl, &place);
+            let clauses = Self::modelled_invariant_clauses(decl, &args, &place);
             self.consteval
                 .add_facts(clauses.iter().map(|(c, _)| c.clone()));
             if comes_back && self.is_of_this_file(decl) {
                 goals.push(InvariantGoal {
-                    type_name: decl.name.to_string(),
+                    type_name: shown_type(decl, &args),
                     place,
                     clauses,
                 });
@@ -444,12 +471,15 @@ impl<'a> TypeChecker<'a> {
                 0,
                 &mut places,
             );
-            for (place, decl, _) in places {
+            for InvariantPlace {
+                place, decl, args, ..
+            } in places
+            {
                 if !self.invariant_proofs_run(decl) {
                     continue;
                 }
-                let clauses = Self::modelled_invariant_clauses(decl, &place);
-                let name = decl.name.to_string();
+                let clauses = Self::modelled_invariant_clauses(decl, &args, &place);
+                let name = shown_type(decl, &args);
                 let place = crate::hir::prover::to_source(&place).unwrap_or_default();
                 self.prove_invariant_clauses(&name, &subject(&place), &clauses, span);
             }
@@ -469,9 +499,17 @@ impl<'a> TypeChecker<'a> {
         });
         let mut places = Vec::new();
         self.invariant_places(root, &ty, Reach::Back, Purpose::Facts, 0, &mut places);
-        for (place, decl, _) in places {
+        self.add_invariant_facts(places);
+    }
+
+    /// The facts of the invariant of each value in `places`, when its facts count.
+    fn add_invariant_facts(&mut self, places: Vec<InvariantPlace<'a>>) {
+        for InvariantPlace {
+            place, decl, args, ..
+        } in places
+        {
             if self.invariant_facts_count(decl) {
-                let clauses = Self::modelled_invariant_clauses(decl, &place);
+                let clauses = Self::modelled_invariant_clauses(decl, &args, &place);
                 self.consteval
                     .add_facts(clauses.into_iter().map(|(c, _)| c));
             }
@@ -522,13 +560,7 @@ impl<'a> TypeChecker<'a> {
                     0,
                     &mut places,
                 );
-                for (place, decl, _) in places {
-                    if self.invariant_facts_count(decl) {
-                        let clauses = Self::modelled_invariant_clauses(decl, &place);
-                        self.consteval
-                            .add_facts(clauses.into_iter().map(|(c, _)| c));
-                    }
-                }
+                self.add_invariant_facts(places);
             }
         }
     }
@@ -545,17 +577,13 @@ impl<'a> TypeChecker<'a> {
         });
         let mut places = Vec::new();
         self.invariant_places(root, &ty, Reach::Back, Purpose::Facts, 0, &mut places);
-        if places.is_empty()
-            || !places
-                .iter()
-                .all(|(_, decl, _)| self.invariant_facts_count(decl))
-        {
+        if places.is_empty() || !places.iter().all(|p| self.invariant_facts_count(p.decl)) {
             return false;
         }
         let clauses: Vec<Clause> = places
             .iter()
-            .filter(|(_, decl, _)| self.is_of_this_file(decl))
-            .flat_map(|(place, decl, _)| Self::modelled_invariant_clauses(decl, place))
+            .filter(|p| self.is_of_this_file(p.decl))
+            .flat_map(|p| Self::modelled_invariant_clauses(p.decl, &p.args, &p.place))
             .collect();
         clauses.iter().all(|(c, _)| self.prove_expr(c))
     }
@@ -602,10 +630,13 @@ impl<'a> TypeChecker<'a> {
             let subject = at_a_return(&goal.place);
             self.prove_invariant_clauses(&goal.type_name, &subject, &goal.clauses, span);
         }
-        for (place, decl) in self.captured_places() {
+        for InvariantPlace {
+            place, decl, args, ..
+        } in self.captured_places()
+        {
             if self.invariant_proofs_run(decl) {
-                let clauses = Self::modelled_invariant_clauses(decl, &place);
-                let name = decl.name.to_string();
+                let clauses = Self::modelled_invariant_clauses(decl, &args, &place);
+                let name = shown_type(decl, &args);
                 self.prove_invariant_clauses(&name, &at_a_return(&place), &clauses, span);
             }
         }
@@ -639,10 +670,13 @@ impl<'a> TypeChecker<'a> {
         };
         let mut places = Vec::new();
         self.invariant_places(root, &ty, Reach::Back, Purpose::Proof, 0, &mut places);
-        for (place, decl, _) in places {
+        for InvariantPlace {
+            place, decl, args, ..
+        } in places
+        {
             if self.invariant_proofs_run(decl) {
-                let clauses = Self::modelled_invariant_clauses(decl, &place);
-                let name = decl.name.to_string();
+                let clauses = Self::modelled_invariant_clauses(decl, &args, &place);
+                let name = shown_type(decl, &args);
                 self.prove_invariant_clauses(&name, &at_a_return(&place), &clauses, span);
             }
         }
@@ -659,7 +693,7 @@ impl<'a> TypeChecker<'a> {
     /// In a closure: each place of a captured variable that a call of the closure can change,
     /// with a type with an invariant of this file. The closure can change a value behind a
     /// captured `&mut`, and a captured variable that the body changes, which it borrows `&mut`.
-    fn captured_places(&self) -> Vec<(Expr, &'a StructDecl)> {
+    fn captured_places(&self) -> Vec<InvariantPlace<'a>> {
         let Some(captures) = self.mono.closure_captures_stack.last() else {
             return Vec::new();
         };
@@ -682,12 +716,7 @@ impl<'a> TypeChecker<'a> {
             });
             let mut places = Vec::new();
             self.invariant_places(root, ty, reach, Purpose::Proof, 0, &mut places);
-            out.extend(
-                places
-                    .into_iter()
-                    .filter(|(_, _, changes)| *changes)
-                    .map(|(place, decl, _)| (place, decl)),
-            );
+            out.extend(places.into_iter().filter(|p| p.comes_back));
         }
         out
     }
@@ -761,11 +790,15 @@ impl<'a> TypeChecker<'a> {
             name: "self".into(),
             span: Span::default(),
         });
-        let clauses: Vec<Clause> = Self::modelled_invariant_clauses(decl, &this)
+        let args = match ty {
+            Type::GenericInstance(_, args) => args.as_slice(),
+            _ => &[],
+        };
+        let clauses: Vec<Clause> = Self::modelled_invariant_clauses(decl, args, &this)
             .into_iter()
             .map(|(clause, text)| (replace_fields(&clause, &si.fields), text))
             .collect();
-        let name = decl.name.to_string();
+        let name = shown_type(decl, args);
         self.prove_invariant_clauses(&name, "for this struct literal", &clauses, &si.span);
     }
 }
@@ -815,6 +848,34 @@ fn at_a_return(place: &Expr) -> String {
     match crate::hir::prover::to_source(place) {
         Some(place) if place != "return" => format!("for `{place}` at this `return`"),
         _ => "for the value of this `return`".to_string(),
+    }
+}
+
+/// The type of a value of `decl`, for a message. A type with a const parameter shows its type
+/// arguments, as `Coeff<3329>`, because they give the values in the invariant.
+fn shown_type(decl: &StructDecl, args: &[Type]) -> String {
+    let has_a_const = decl
+        .generics
+        .iter()
+        .any(|g| matches!(g, crate::syntax::GenericParam::Const { .. }));
+    if !has_a_const || args.is_empty() {
+        return decl.name.to_string();
+    }
+    let base = Type::Struct(decl.name.clone(), None);
+    Type::GenericInstance(Box::new(base), args.to_vec()).to_string()
+}
+
+/// The value of the const parameter `param` of `decl` in a type with the type arguments `args`:
+/// `3329` in `Coeff<3329>`, and `3329 + 3328` in `Coeff<3329 + 3328>`. A type that gives it no
+/// value, such as `Coeff` or `Coeff<i32>`, gets a name that no program can write. So its facts
+/// give nothing, and a proof that needs the value fails.
+fn const_parameter_value(decl: &StructDecl, param: usize, args: &[Type]) -> Expr {
+    match (&decl.generics[param], args.get(param)) {
+        (_, Some(Type::Const(value))) => (**value).clone(),
+        (generic, _) => Expr::Identifier(IdentifierExpr {
+            name: format!("{} of {}", generic.name(), decl.name).into(),
+            span: Span::default(),
+        }),
     }
 }
 

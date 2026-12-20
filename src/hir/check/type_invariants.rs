@@ -251,6 +251,7 @@ impl<'a> TypeChecker<'a> {
         match e {
             Expr::Number(_) => Ok(()),
             Expr::Identifier(id) if matches!(id.name.as_ref(), "true" | "false") => Ok(()),
+            Expr::Identifier(id) if is_an_integer_const_parameter(decl, &id.name) => Ok(()),
             Expr::Identifier(_) | Expr::MemberAccess(_) | Expr::IndexAccess(_) => {
                 self.invariant_place_type(decl, e).map(|_| ())
             }
@@ -300,8 +301,9 @@ impl<'a> TypeChecker<'a> {
             _ => Err((
                 e.span(),
                 format!(
-                    "an invariant can use the fields of `{}` at any depth, numbers, operators, \
-                     `as` and the pointer clauses `valid`, `initialized` and `overlaps`",
+                    "an invariant can use the fields of `{}` at any depth, its integer const \
+                     parameters, numbers, operators, `as` and the pointer clauses `valid`, \
+                     `initialized` and `overlaps`",
                     decl.name
                 ),
             )),
@@ -320,7 +322,8 @@ impl<'a> TypeChecker<'a> {
             Expr::Identifier(id) => Err((
                 id.span,
                 format!(
-                    "it names `{}`, and an invariant can name only the fields of `{}`",
+                    "it names `{}`, and an invariant can name only the fields and the integer \
+                     const parameters of `{}`",
                     id.name, decl.name
                 ),
             )),
@@ -371,4 +374,16 @@ impl<'a> TypeChecker<'a> {
             }
         }
     }
+}
+
+/// Whether `name` is an integer const parameter of `decl`, as `B` of
+/// `struct Coeff<const B : i32>`. Each value of the struct gives it the value in its type.
+fn is_an_integer_const_parameter(decl: &StructDecl, name: &str) -> bool {
+    decl.generics.iter().any(|g| match g {
+        crate::syntax::GenericParam::Const {
+            name: n,
+            ty: Type::Scalar(e),
+        } => n.as_ref() == name && (e.is_signed_int() || e.is_unsigned_int()),
+        _ => false,
+    })
 }

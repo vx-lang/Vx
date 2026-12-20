@@ -168,6 +168,32 @@ An invariant names the fields of the struct directly: `lo`, not `self.lo`. It ca
 any depth, as in `pair.a`, numbers, operators, `as` and the pointer clauses `valid`, `initialized`
 and `overlaps`. It calls no other function, and it names no constant (`E8013`).
 
+An invariant can also name an integer const parameter of the struct. Each value gets the parameter
+from its type, so a `Coeff<100>` below holds a number between -100 and 100:
+
+```rust
+struct Coeff<const B : i32> {
+    v : i32,
+
+    invariant -B < v && v < B,
+}
+
+// `a.v + b.v` is at most (B - 1) + 99.
+fn add<const B : i32>(a : Coeff<B>, b : Coeff<100>) -> Coeff<B + 100> {
+    return Coeff { v : a.v + b.v };
+}
+
+fn main() -> i32 {
+    let a : Coeff<100> = Coeff { v : 99 };
+    let b : Coeff<100> = Coeff { v : 99 };
+    println!("{}", add(a, b).v);
+    return 0;
+}
+```
+
+The prover checks `add` once for each `B` that a call uses. Here `B` is 100, so it proves that
+the sum fits in a `Coeff<200>`.
+
 Only the module (the `.vx` file) that declares the type can change its fields. Code in another
 module can read each field. It cannot do these things (`E8014`):
 
