@@ -1,0 +1,55 @@
+//===- a_reference_to_a_temporary_in_an_unsafe_block_is_dropped.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// An `unsafe` block keeps a reference to a temporary until the end of its statement, so the
+// call reads the temporary and its drop runs after the call.
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not='{{^}}drop '
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not='{{^}}drop '
+
+struct Count {
+  n : i64,
+}
+
+impl Drop for Count {
+  fn drop(self : &mut Count) -> void {
+    println!("drop {}", self.n);
+  }
+}
+
+fn make(n : i64) -> Count {
+  return Count {
+    n : n
+  };
+}
+
+fn show(c : &Count) -> i64 {
+  println!("show {}", c.n);
+  return c.n;
+}
+
+fn direct() -> i64 {
+  return show(unsafe { &make(7) });
+}
+
+fn with_statements() -> i64 {
+  let mut five : i64 = 5;
+  let p = &mut five as *mut i64;
+  return show(unsafe { let _five = *p; &make(8) });
+}
+
+fn main() -> i32 {
+  // CHECK: {{^}}show 7{{$}}
+  // CHECK-NEXT: {{^}}drop 7{{$}}
+  // CHECK-NEXT: {{^}}7{{$}}
+  println!("{}", direct());
+  // CHECK-NEXT: {{^}}show 8{{$}}
+  // CHECK-NEXT: {{^}}drop 8{{$}}
+  // CHECK-NEXT: {{^}}8{{$}}
+  println!("{}", with_statements());
+  return 0;
+}

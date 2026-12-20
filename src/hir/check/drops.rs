@@ -3246,6 +3246,15 @@ impl<'a> TypeChecker<'a> {
                 scan.drop_live_at_exits_in(e);
                 block_value
             }
+            // An `unsafe` block keeps a value such as `&make()` until the end of the
+            // statement, so the statement drops the temporary inside its value.
+            Expr::UnsafeBlock(u) if u.task.is_none() && u.ret.is_some() => {
+                if let Some(r) = &mut u.ret {
+                    self.drops_scan_temps(r, false, scan);
+                }
+                scan.drop_live_at_exits_in(e);
+                return;
+            }
             // Each side of `&&` or `||` drops its temporaries when it ends, as in Rust. The right
             // side runs only sometimes, so the expression becomes an `if` that holds the drops:
             // `if a { b } else { false }`, or `if a { true } else { b }`.
