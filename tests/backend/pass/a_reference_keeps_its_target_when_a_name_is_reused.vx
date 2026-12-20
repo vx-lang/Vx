@@ -1,0 +1,260 @@
+//===- a_reference_keeps_its_target_when_a_name_is_reused.vx - Vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Each function uses one name for two variables. A reference `r` must still read and write the
+// variable that it borrowed. The first five functions and `two_loops_reuse_r` use the name `r`
+// twice. The next five functions hide the borrowed variable with a newer variable of the same name.
+// The last two functions read `*r` in a `match` on a number, as a statement and as a value.
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: sum_through_a_reused_name 48
+// CHECK-NEXT: match_through_a_reused_name 45
+// CHECK-NEXT: borrow_again_through_a_reused_name 56
+// CHECK-NEXT: len_of_a_field_through_a_reused_name 21
+// CHECK-NEXT: field_through_a_reused_name 194
+// CHECK-NEXT: let_in_a_block_hides_x 12
+// CHECK-NEXT: for_variable_hides_x 213
+// CHECK-NEXT: field_write_while_o_is_hidden 5
+// CHECK-NEXT: let_hides_parameter_x 101
+// CHECK-NEXT: range_end_while_x_is_hidden 13
+// CHECK-NEXT: two_loops_reuse_r 12
+// CHECK-NEXT: match_on_a_loop_variable 2112
+// CHECK-NEXT: match_on_a_local 3012
+
+import core::convert;
+import core::option;
+import core::simd;
+import std::vec;
+
+struct Pair {
+  a : i64,
+  b : i64,
+}
+
+struct Bag {
+  items : Vec<i64>,
+  n : i64,
+}
+
+fn read(p : &i64) -> i64 {
+  return *p;
+}
+
+fn sum_through_a_reused_name() -> f32 {
+  let a : <4 x f32> = splat(1.0);
+  let r = &a;
+  let s1 = (*r).sum();
+  let b : <4 x f32> = splat(2.0);
+  let r = &b;
+  return s1 * 10.0 + (*r).sum();
+}
+
+fn match_through_a_reused_name(o : Option<i64>, p : Option<i64>) -> i64 {
+  let r = &o;
+  let x = match *r {
+    Option<i64>::Some(v) => {
+      v
+    }
+    Option<i64>::None => {
+      0i64
+    }
+  };
+  let r = &p;
+  let y = match *r {
+    Option<i64>::Some(v) => {
+      v
+    }
+    Option<i64>::None => {
+      0i64
+    }
+  };
+  return x * 10i64 + y;
+}
+
+fn borrow_again_through_a_reused_name() -> i64 {
+  let a = 5i64;
+  let r = &a;
+  let x = read(&*r);
+  let b = 6i64;
+  let r = &b;
+  return x * 10i64 + read(&*r);
+}
+
+// `r` borrows a field.
+fn len_of_a_field_through_a_reused_name() -> i64 {
+  let mut bag = Bag {
+    items : Vec<i64>::new(),
+    n : 0i64
+  };
+  bag.items.push(1i64);
+  bag.items.push(2i64);
+  let r = &bag.items;
+  let x = i64::from((*r).len());
+  let mut other = Bag {
+    items : Vec<i64>::new(),
+    n : 0i64
+  };
+  other.items.push(7i64);
+  let r = &other.items;
+  return x * 10i64 + i64::from((*r).len());
+}
+
+// The first `r` reads a field, and the second `r` writes one.
+fn field_through_a_reused_name() -> i64 {
+  let p = Pair {
+    a : 1i64,
+    b : 2i64
+  };
+  let r = &p;
+  let x = (*r).a;
+  let mut q = Pair {
+    a : 3i64,
+    b : 4i64
+  };
+  let r = &mut q;
+  (*r).a = 9i64;
+  return x * 100i64 + q.a * 10i64 + q.b;
+}
+
+fn let_in_a_block_hides_x() -> i64 {
+  let x = 1i64;
+  let r = &x;
+  let mut out = 0i64;
+  if true {
+    let x = 2i64;
+    out = *r * 10i64 + x;
+  }
+  return out;
+}
+
+fn for_variable_hides_x() -> i64 {
+  let x = 7i64;
+  let r = &x;
+  let mut s = 0i64;
+  for x in 0i64..3i64 {
+    s += *r * 10i64 + x;
+  }
+  return s;
+}
+
+// `*r = ..` must change the outer `o`, not the inner one.
+fn field_write_while_o_is_hidden() -> i64 {
+  let mut o = Pair {
+    a : 1i64,
+    b : 2i64
+  };
+  let r = &mut o.a;
+  if true {
+    let o = Pair {
+      a : 9i64,
+      b : 9i64
+    };
+    *r = o.a - 4i64;
+  }
+  return o.a;
+}
+
+fn let_hides_parameter_x(x : i64) -> i64 {
+  let r = &x;
+  let x = 100i64;
+  return *r + x;
+}
+
+// The loop runs 3 times, not 10.
+fn range_end_while_x_is_hidden() -> i64 {
+  let x = 3i64;
+  let r = &x;
+  let x = 10i64;
+  let mut s = 0i64;
+  for i in 0i64..*r {
+    s += 1i64;
+  }
+  return s + x;
+}
+
+// Each loop has its own `r`, and nothing passes `r` to a function.
+fn two_loops_reuse_r(n : i32) -> i32 {
+  let mut s = 0;
+  for i in 0..n {
+    let a = i + 1;
+    let r = &a;
+    s += *r;
+  }
+  for j in 0..n {
+    let b = j * 2;
+    let r = &b;
+    s += *r;
+  }
+  return s;
+}
+
+fn match_on_a_loop_variable(n : i32) -> i32 {
+  let mut s = 0;
+  for i in 0..n {
+    let r = &i;
+    match *r {
+      1 => {
+        s += 10;
+      }
+      _ => {
+        s += 1;
+      }
+    }
+    s += match *r {
+      1 => {
+        100
+      }
+      _ => {
+        1000
+      }
+    };
+  }
+  return s;
+}
+
+fn match_on_a_local(n : i32) -> i32 {
+  let mut s = 0;
+  for i in 0..n {
+    let a = i + 1;
+    let r = &a;
+    match *r {
+      2 => {
+        s += 10;
+      }
+      _ => {
+        s += 1;
+      }
+    }
+    s += match *r {
+      3 => {
+        3000
+      }
+      _ => {
+        0
+      }
+    };
+  }
+  return s;
+}
+
+fn main() -> i32 {
+  println!("sum_through_a_reused_name {}", sum_through_a_reused_name());
+  println!("match_through_a_reused_name {}", match_through_a_reused_name(Option<i64>::Some(4i64), Option<i64>::Some(5i64)));
+  println!("borrow_again_through_a_reused_name {}", borrow_again_through_a_reused_name());
+  println!("len_of_a_field_through_a_reused_name {}", len_of_a_field_through_a_reused_name());
+  println!("field_through_a_reused_name {}", field_through_a_reused_name());
+  println!("let_in_a_block_hides_x {}", let_in_a_block_hides_x());
+  println!("for_variable_hides_x {}", for_variable_hides_x());
+  println!("field_write_while_o_is_hidden {}", field_write_while_o_is_hidden());
+  println!("let_hides_parameter_x {}", let_hides_parameter_x(1i64));
+  println!("range_end_while_x_is_hidden {}", range_end_while_x_is_hidden());
+  println!("two_loops_reuse_r {}", two_loops_reuse_r(3));
+  println!("match_on_a_loop_variable {}", match_on_a_loop_variable(3));
+  println!("match_on_a_local {}", match_on_a_local(3));
+  return 0;
+}

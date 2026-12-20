@@ -1,0 +1,92 @@
+// Each function has a kernel for the Apple GPU, and the test checks that the Metal kernel
+// compiles. In the first two functions, the host code borrows a variable, and the kernel has a
+// different variable with the same name, which nothing borrows. The first function reuses the name
+// of a borrowed loop variable. The second function reuses the name of a borrowed `let`, in a `let`
+// that takes its value from an `if`. In the kernel of `two_refs`, two references named `r` borrow
+// two variables. In the kernel of `classify`, `*r` is the subject of a `match` on a number. The
+// test needs no GPU.
+//
+// RUN: vxc %s --host default --machine fleet/m4-uma.vx --emit-msl -o %t.metal
+// RUN: FileCheck %s --input-file=%t.metal
+
+fn read(p : &i32) -> i32 {
+  return *p;
+}
+
+// CHECK-LABEL: // vx.kernel loop_variable
+// CHECK: p0[{{.*}}] = {{v[0-9]+}};
+pub fn loop_variable(out : &mut Tensor<i32, [?], Memory::HBM>, n : i32) -> i32 {
+  let mut total = 0;
+  for i in 0..4 {
+    total += read(&i);
+  }
+  spawn on(Topology::Device) {
+    for i in 0..n {
+      out[i] = i;
+    }
+  }
+  return total;
+}
+
+// CHECK-LABEL: // vx.kernel variable_set_by_an_if
+// CHECK: p0[{{.*}}] = {{v[0-9]+}};
+pub fn variable_set_by_an_if(out : &mut Tensor<i32, [?], Memory::HBM>, n : i32, c : bool) -> i32 {
+  let v = 3;
+  let total = read(&v);
+  spawn on(Topology::Device) {
+    for i in 0..n {
+      let v = if c {
+        i
+      } else {
+        1
+      };
+      out[i] = v;
+    }
+  }
+  return total;
+}
+
+// CHECK-LABEL: // vx.kernel two_refs
+// CHECK: if (p2) {
+// CHECK: p0[{{.*}}] = {{v[0-9]+}};
+pub fn two_refs(out : &mut Tensor<i32, [?], Memory::HBM>, n : i32, c : bool) -> i32 {
+  spawn on(Topology::Device) {
+    for i in 0..n {
+      let a = i + 1;
+      let b = i + 2;
+      let mut v = 0;
+      if c {
+        let r = &a;
+        v = *r;
+      } else {
+        let r = &b;
+        v = *r * 2;
+      }
+      out[i] = v;
+    }
+  }
+  return 0;
+}
+
+// CHECK-LABEL: // vx.kernel classify
+// CHECK: bool {{v[0-9]+}} = {{v[0-9]+}} == {{v[0-9]+}};
+// CHECK: p0[{{.*}}] = {{v[0-9]+}};
+pub fn classify(out : &mut Tensor<i32, [?], Memory::HBM>, n : i32) -> i32 {
+  spawn on(Topology::Device) {
+    for i in 0..n {
+      let a : i32 = i + 1;
+      let r = &a;
+      let mut v = 0;
+      match *r {
+        1 => {
+          v = 10;
+        }
+        _ => {
+          v = 1;
+        }
+      }
+      out[i] = v;
+    }
+  }
+  return 0;
+}

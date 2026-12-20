@@ -54,6 +54,15 @@ fn count(w: &LocalWorkerState, op: Opcode) -> usize {
 /// exist), type-check (so `StructInit`s get their GID annotated), and attempt to lower `fn_name`.
 /// Returns `(did_lower, worker)`.
 fn lower_with_registry(src: &str, fn_name: &str) -> (bool, LocalWorkerState) {
+    lower_with_registry_after(src, fn_name, |_| {})
+}
+
+/// [`lower_with_registry`], with `edit` applied to `fn_name` after the type check.
+fn lower_with_registry_after(
+    src: &str,
+    fn_name: &str,
+    edit: impl FnOnce(&mut Function),
+) -> (bool, LocalWorkerState) {
     let mut lexer = crate::lexer::Lexer::new(src);
     let tokens = lexer.tokenize();
     let mut parser = crate::parser::Parser::new(&tokens, src);
@@ -75,7 +84,7 @@ fn lower_with_registry(src: &str, fn_name: &str) -> (bool, LocalWorkerState) {
         }
     }
 
-    let func = mods
+    let mut func = mods
         .into_iter()
         .next()
         .unwrap()
@@ -83,6 +92,7 @@ fn lower_with_registry(src: &str, fn_name: &str) -> (bool, LocalWorkerState) {
         .into_iter()
         .find(|f| f.name.as_ref() == fn_name)
         .expect("fn present");
+    edit(&mut func);
     let did = lower_function_to_hir(&func, &mut worker).is_ok();
     (did, worker)
 }
@@ -90,6 +100,14 @@ fn lower_with_registry(src: &str, fn_name: &str) -> (bool, LocalWorkerState) {
 fn optional_code_registry() -> ImmutableGlobalRegistry {
     registry_of(
         "enum Maybe<T> { Some(T), None } struct Error { code: Maybe<i32> } struct Plain { value: i32 }",
+    )
+}
+
+/// [`analyze_local_uses`] of `body`, in a module that declares `Option` and `Color`.
+fn local_uses(body: &[Statement]) -> LocalUses {
+    analyze_local_uses(
+        body,
+        &registry_of("enum Option<T> { Some(T), None } enum Color { Red, Blue }"),
     )
 }
 
@@ -2042,10 +2060,12 @@ fn indirect_call_borrow_materializes_its_argument() {
         "the indirect call has one borrowed argument"
     );
 
-    let uses = analyze_local_uses(&function.body);
+    let uses = local_uses(&function.body);
 
     assert!(
-        uses.materialized.contains("x"),
+        uses.materialized
+            .iter()
+            .any(|(name, _)| name.as_ref() == "x"),
         "an indirect call passing &x must materialize x"
     );
 }
@@ -2056,7 +2076,7 @@ fn indirect_call_reference_argument_escapes_its_place_binding() {
         "fn f() -> i32 { let x = 10; let r = &x; let read = |p : &i32| *p; return (read)(r); }",
     );
 
-    let uses = analyze_local_uses(&function.body);
+    let uses = local_uses(&function.body);
 
     assert!(
         !uses.place_bindings.contains("r"),
@@ -2864,6 +2884,767 @@ fn escaping_borrow_materializes_a_flagged_slot() {
     );
 }
 
+/// The number of slots that `&x` can pass as a pointer: `Alloca`s with `IMM_ADDRESS_TAKEN`.
+fn address_taken_slots(w: &LocalWorkerState) -> usize {
+    w.local_hir_stream
+        .iter()
+        .filter(|i| i.opcode == Opcode::Alloca && i.imm == crate::bytecode::IMM_ADDRESS_TAKEN)
+        .count()
+}
+
+#[test]
+fn a_borrowed_variable_set_by_an_if_gets_a_slot_that_has_an_address() {
+    // `read(&t)` passes the address of `t`. So the slot of `t` must be a real pointer, not a
+    // rank-0 memref.
+    let (did, w) = lower_with_registry(
+        "fn read(p : &i32) -> i32 { return *p; }\n\
+         fn pick(c : bool, a : i32, b : i32) -> i32 { let t = if c { a } else { b }; return read(&t); }",
+        "pick",
+    );
+    assert!(did, "the function lowers");
+    assert_eq!(address_taken_slots(&w), 1, "the slot of `t` has an address");
+    verify_hir_stream(&w);
+
+    // Nothing borrows `t` here, so its slot stays a memref.
+    let (did, w) = lower_with_registry(
+        "fn pick(c : bool, a : i32, b : i32) -> i32 { let t = if c { a } else { b }; return t; }",
+        "pick",
+    );
+    assert!(did, "the function with no borrow lowers");
+    assert_eq!(count(&w, Opcode::Alloca), 1, "`t` has one slot");
+    assert_eq!(
+        address_taken_slots(&w),
+        0,
+        "the slot of a `t` that nothing borrows is a memref"
+    );
+}
+
+#[test]
+fn a_borrowed_for_loop_variable_gets_a_slot_that_has_an_address() {
+    // The inner loop starts at `lo`, which the outer loop changes. So the inner loop is not an
+    // affine loop, and `key` lives in a slot. `read(&key)` passes the address of that slot.
+    let (did, w) = lower_with_registry(
+        "fn read(x : &i64) -> i64 { return *x; }\n\
+         fn main() -> i64 {\n\
+           let mut s = 0i64;\n\
+           let mut lo = 0i64;\n\
+           for _round in 0..2 { for key in lo..lo + 3i64 { s += read(&key); } lo = lo + 3i64; }\n\
+           return s;\n\
+         }",
+        "main",
+    );
+    assert!(did, "the function lowers");
+    assert_eq!(
+        count(&w, Opcode::AffineFor),
+        1,
+        "only the outer loop is an affine loop"
+    );
+    assert_eq!(
+        address_taken_slots(&w),
+        1,
+        "the slot of `key` has an address"
+    );
+    verify_hir_stream(&w);
+
+    // The same loops with no borrow of `key`.
+    let (did, w) = lower_with_registry(
+        "fn main() -> i64 {\n\
+           let mut s = 0i64;\n\
+           let mut lo = 0i64;\n\
+           for _round in 0..2 { for key in lo..lo + 3i64 { s += key; } lo = lo + 3i64; }\n\
+           return s;\n\
+         }",
+        "main",
+    );
+    assert!(did, "the function with no borrow lowers");
+    assert_eq!(
+        count(&w, Opcode::AffineFor),
+        1,
+        "only the outer loop is an affine loop"
+    );
+    assert_eq!(
+        address_taken_slots(&w),
+        0,
+        "no slot has an address when nothing is borrowed"
+    );
+}
+
+#[test]
+fn a_borrowed_variable_of_an_unrolled_for_loop_gets_a_slot_that_has_an_address() {
+    // The checker unrolls a loop whose variable indexes a tensor in registers. That needs a
+    // machine file, so this test marks the loop as the checker would. The unrolled loop calls
+    // `read` once for each of its four passes, and `read(&i)` passes the address of `i`.
+    let (did, w) = lower_with_registry_after(
+        "fn read(x : &i32) -> i32 { return *x; }\n\
+         fn sum() -> i32 { let mut s = 0; for i in 0..4 { s += read(&i); } return s; }",
+        "sum",
+        |f| {
+            let Some(Statement::ForLoop(l)) = f.body.get_mut(1) else {
+                panic!("the second statement of `sum` is the loop");
+            };
+            l.unroll = Some((0, 4));
+        },
+    );
+    assert!(did, "the function lowers");
+    assert_eq!(count(&w, Opcode::Call), 4, "the loop is unrolled");
+    assert_eq!(address_taken_slots(&w), 1, "the slot of `i` has an address");
+    verify_hir_stream(&w);
+}
+
+#[test]
+fn a_borrowed_match_payload_gets_a_slot_that_has_an_address() {
+    let (did, w) = lower_with_registry(
+        "enum Option<T> { Some(T), None }\n\
+         fn read(p : &i32) -> i32 { return *p; }\n\
+         fn payload(o : Option<i32>) -> i32 {\n\
+           match o {\n\
+             Option<i32>::Some(v) => { return read(&v); },\n\
+             Option<i32>::None() => { return -1; }\n\
+           }\n\
+         }",
+        "payload",
+    );
+    assert!(did, "the function lowers");
+    assert_eq!(address_taken_slots(&w), 1, "the slot of `v` has an address");
+    verify_hir_stream(&w);
+}
+
+#[test]
+fn a_borrowed_vector_set_by_an_if_gets_a_slot_that_has_an_address() {
+    let (did, w) = lower_with_registry(
+        "fn lane0(v : &<4 x f32>) -> f32 { let w = *v; return w[0]; }\n\
+         fn pick(c : bool, a : <4 x f32>, b : <4 x f32>) -> f32 {\n\
+           let v = if c { a } else { b };\n\
+           return lane0(&v);\n\
+         }",
+        "pick",
+    );
+    assert!(did, "the function lowers");
+    assert_eq!(address_taken_slots(&w), 1, "the slot of `v` has an address");
+    verify_hir_stream(&w);
+}
+
+#[test]
+fn only_the_borrowed_one_of_two_variables_with_the_same_name_gets_an_address() {
+    // The loop variable `t` and the later `let t` are two variables. Only one of them is
+    // borrowed, so only one slot has an address. The other slot stays a memref.
+    for (borrowed, src) in [
+        (
+            "the loop variable",
+            "fn read(p : &i32) -> i32 { return *p; }\n\
+             fn f(c : bool) -> i32 {\n\
+               let mut total = 0;\n\
+               for t in 0..2 { total += read(&t); }\n\
+               let t = if c { 5 } else { 7 };\n\
+               return total + t;\n\
+             }",
+        ),
+        (
+            "the variable set by the `if`",
+            "fn read(p : &i32) -> i32 { return *p; }\n\
+             fn f(c : bool) -> i32 {\n\
+               let mut total = 0;\n\
+               for t in 0..2 { total += t; }\n\
+               let t = if c { 5 } else { 7 };\n\
+               return total + read(&t);\n\
+             }",
+        ),
+    ] {
+        let (did, w) = lower_with_registry(src, "f");
+        assert!(did, "the function that borrows {borrowed} lowers");
+        assert_eq!(
+            address_taken_slots(&w),
+            1,
+            "only the slot of {borrowed} has an address"
+        );
+        verify_hir_stream(&w);
+    }
+}
+
+#[test]
+fn a_borrowed_loop_variable_does_not_give_an_address_to_a_loop_variable_in_a_spawn() {
+    // The host loop borrows its `i`. The loop in the `spawn` has its own `i`, which nothing
+    // borrows, so it keeps the slot that a GPU kernel can use.
+    let (did, w) = lower_with_registry(
+        "fn read(p : &i32) -> i32 { return *p; }\n\
+         fn kern(out : &mut Tensor<i32, [?], Memory::HBM>, n : i32) -> i32 {\n\
+           let mut total = 0;\n\
+           for i in 0..4 { total += read(&i); }\n\
+           spawn on(Topology::Device) { for i in 0..n { out[i] = i; } }\n\
+           return total;\n\
+         }",
+        "kern",
+    );
+    assert!(did, "the function lowers");
+    assert_eq!(
+        address_taken_slots(&w),
+        1,
+        "only the slot of the host `i` has an address"
+    );
+    verify_hir_stream(&w);
+}
+
+/// The variables that `analyze_local_uses` says need an address, as `(name, line)` pairs.
+fn borrowed_variables(src: &str) -> Vec<(String, usize)> {
+    let function = parse_fn(src);
+    let mut found: Vec<(String, usize)> = local_uses(&function.body)
+        .materialized
+        .iter()
+        .map(|(name, span)| (name.to_string(), span.line))
+        .collect();
+    found.sort();
+    found
+}
+
+#[test]
+fn a_borrow_finds_the_variable_that_its_name_refers_to() {
+    // Each function has two or more variables named `t` (or `r`). Line 1 is the `fn` line. The
+    // expected line is the line where the borrowed variable starts. Line 0 is a parameter. The
+    // lowerer finds a place by the name of the reference, so any other variable named `r` makes
+    // `r` a pointer.
+    type Borrowed = &'static [(&'static str, usize)];
+    let cases: &[(&str, &str, Borrowed)] = &[
+        (
+            "a `let` in an `if` and in an `else` ends with its block",
+            "fn f(c : bool) -> i32 {\n\
+               let t = 1;\n\
+               if c { let t = 2; } else { let t = 3; }\n\
+               return read(&t);\n\
+             }",
+            &[("t", 2)],
+        ),
+        (
+            "a `let` in a `loop` ends with the loop",
+            "fn f() -> i32 {\n\
+               let t = 1;\n\
+               loop { let t = 2; break; }\n\
+               return read(&t);\n\
+             }",
+            &[("t", 2)],
+        ),
+        (
+            "a `for` variable ends with the loop",
+            "fn f() -> i32 {\n\
+               let t = 1;\n\
+               let mut s = 0;\n\
+               for t in 0..2 { s += t; }\n\
+               return read(&t);\n\
+             }",
+            &[("t", 2)],
+        ),
+        (
+            "a borrow in the body of a `for` loop finds the loop variable",
+            "fn f() -> i32 {\n\
+               let t = 1;\n\
+               let mut s = 0;\n\
+               for t in 0..2 { s += read(&t); }\n\
+               return s + t;\n\
+             }",
+            &[("t", 4)],
+        ),
+        (
+            "a borrow in the range of a `for` loop finds the variable before the loop",
+            "fn f() -> i32 {\n\
+               let t = 1;\n\
+               let mut s = 0;\n\
+               for t in 0..read(&t) { s += t; }\n\
+               return s;\n\
+             }",
+            &[("t", 2)],
+        ),
+        (
+            "a borrow in the value of a `let` finds the variable before the `let`",
+            "fn f() -> i32 {\n\
+               let t = 1;\n\
+               let t = read(&t);\n\
+               return t;\n\
+             }",
+            &[("t", 2)],
+        ),
+        (
+            "a borrow in a `match` arm finds the name that the arm binds",
+            "fn f(o : Option<i32>) -> i32 {\n\
+               let t = 1;\n\
+               match o {\n\
+                 Option<i32>::Some(t) => { return read(&t); },\n\
+                 Option<i32>::None() => { return t; }\n\
+               }\n\
+             }",
+            &[("t", 4)],
+        ),
+        (
+            "a name that a `match` arm binds ends with the arm",
+            "fn f(o : Option<i32>) -> i32 {\n\
+               let t = 1;\n\
+               match o {\n\
+                 Option<i32>::Some(t) => { return t; },\n\
+                 Option<i32>::None() => { return read(&t); }\n\
+               }\n\
+             }",
+            &[("t", 2)],
+        ),
+        (
+            "a `let` in an `unsafe` block ends with the block",
+            "fn f() -> i32 {\n\
+               let t = 1;\n\
+               let u = unsafe { let t = 2; t };\n\
+               return read(&t) + u;\n\
+             }",
+            &[("t", 2)],
+        ),
+        (
+            "a `let` in a `comptime` block ends with the block",
+            "fn f() -> i32 {\n\
+               let t = 1;\n\
+               let u = comptime { let t = 2; t };\n\
+               return read(&t) + u;\n\
+             }",
+            &[("t", 2)],
+        ),
+        (
+            "a `let` in a `spawn` ends with the `spawn`",
+            "fn f() -> i32 {\n\
+               let t = 1;\n\
+               spawn on(Topology::CPU) { let t = 2; }\n\
+               return read(&t);\n\
+             }",
+            &[("t", 2)],
+        ),
+        (
+            "a borrow of a parameter finds the parameter",
+            "fn f(t : i32) -> i32 {\n\
+               if true { let t = 2; }\n\
+               return read(&t);\n\
+             }",
+            &[("t", 0)],
+        ),
+        (
+            "a reference passed to a call after a block finds the `let` before the block",
+            "fn f(c : bool) -> i32 {\n\
+               let x = 1;\n\
+               let r = &x;\n\
+               if c { let r = 5; }\n\
+               return id(r);\n\
+             }",
+            &[("x", 2)],
+        ),
+        (
+            "a reference passed to a call after a `loop` finds the `let` before the loop",
+            "fn f() -> i32 {\n\
+               let x = 1;\n\
+               let r = &x;\n\
+               loop { let r = 5; break; }\n\
+               return id(r);\n\
+             }",
+            &[("x", 2)],
+        ),
+        (
+            "a reference passed to a call after an `unsafe` block finds the `let` before the block",
+            "fn f() -> i32 {\n\
+               let x = 1;\n\
+               let r = &x;\n\
+               let u = unsafe { let r = 5; r };\n\
+               return id(r) + u;\n\
+             }",
+            &[("x", 2)],
+        ),
+        (
+            "a reference passed to a call after a `comptime` block finds the `let` before the block",
+            "fn f() -> i32 {\n\
+               let x = 1;\n\
+               let r = &x;\n\
+               let u = comptime { let r = 5; r };\n\
+               return id(r) + u;\n\
+             }",
+            &[("x", 2)],
+        ),
+        (
+            "a reference passed to a call after a `spawn` finds the `let` before the `spawn`",
+            "fn f() -> i32 {\n\
+               let x = 1;\n\
+               let r = &x;\n\
+               spawn on(Topology::CPU) { let r = 5; }\n\
+               return id(r);\n\
+             }",
+            &[("x", 2)],
+        ),
+        (
+            "a reference whose name a block uses for another variable gets a pointer",
+            "fn f(c : bool) -> i32 {\n\
+               let x = 1;\n\
+               let r = &x;\n\
+               if c { let r = 5; return id(r); }\n\
+               return *r;\n\
+             }",
+            &[("x", 2)],
+        ),
+        (
+            "a `for` variable with the name of a reference ends with the loop",
+            "fn f() -> i32 {\n\
+               let x = 1;\n\
+               let r = &x;\n\
+               let mut s = 0;\n\
+               for r in 0..2 { s += r; }\n\
+               return id(r) + s;\n\
+             }",
+            &[("x", 2)],
+        ),
+        (
+            "a reference whose name a `for` variable uses gets a pointer",
+            "fn f() -> i32 {\n\
+               let x = 1;\n\
+               let r = &x;\n\
+               let mut s = 0;\n\
+               for r in 0..2 { s += r; }\n\
+               return *r + s;\n\
+             }",
+            &[("x", 2)],
+        ),
+        (
+            "a name that a `match` arm binds ends with the arm, also for a reference",
+            "fn f(o : Option<i32>) -> i32 {\n\
+               let x = 1;\n\
+               let r = &x;\n\
+               match o {\n\
+                 Option<i32>::Some(r) => { let _u = r; },\n\
+                 Option<i32>::None() => {}\n\
+               }\n\
+               return id(r);\n\
+             }",
+            &[("x", 2)],
+        ),
+        (
+            "a reference whose name a `match` arm uses gets a pointer",
+            "fn f(o : Option<i32>) -> i32 {\n\
+               let x = 1;\n\
+               let r = &x;\n\
+               match o {\n\
+                 Option<i32>::Some(r) => { return id(r); },\n\
+                 Option<i32>::None() => { return *r; }\n\
+               }\n\
+             }",
+            &[("x", 2)],
+        ),
+    ];
+    for (what, src, expected) in cases {
+        let expected: Vec<(String, usize)> =
+            expected.iter().map(|(n, l)| (n.to_string(), *l)).collect();
+        assert_eq!(borrowed_variables(src), expected, "{what}");
+    }
+}
+
+/// The names of the variables that `uses` says need an address, sorted.
+fn materialized_names(uses: &LocalUses) -> Vec<&str> {
+    let mut names: Vec<&str> = uses
+        .materialized
+        .iter()
+        .map(|(name, _)| name.as_ref())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn three_references_with_one_name_stay_places_unless_two_share_a_span() {
+    // Three `let`s bind `r`. Each `let` starts at its own place in the source, so the lowerer
+    // can tell them apart, and each `r` stays a place. Code that the compiler writes can give two
+    // or more `let`s one span. The lowerer cannot tell those apart, so each borrowed variable
+    // then needs an address, and no `r` is a place.
+    for (what, same_span) in [
+        ("each `let` has its own span", &[][..]),
+        ("the three `let`s have one span", &[4, 5][..]),
+        ("the first two `let`s have one span", &[4][..]),
+    ] {
+        let mut function = parse_fn(
+            "fn f() -> i32 {\n\
+               let a = 1;\n\
+               let b = 2;\n\
+               let c = 3;\n\
+               let r = &a;\n\
+               let r = &b;\n\
+               let r = &c;\n\
+               return *r;\n\
+             }",
+        );
+        let Statement::LetDecl(first) = &function.body[3] else {
+            panic!("the fourth statement is the first `let r`");
+        };
+        let span = first.span;
+        for &i in same_span {
+            let Statement::LetDecl(l) = &mut function.body[i] else {
+                panic!("statements five and six are `let r`");
+            };
+            l.span = span;
+        }
+        let uses = local_uses(&function.body);
+        if same_span.is_empty() {
+            assert!(uses.place_bindings.contains("r"), "`r` is a place ({what})");
+            assert!(
+                uses.materialized.is_empty(),
+                "no variable needs an address ({what})"
+            );
+        } else {
+            assert!(uses.place_bindings.is_empty(), "no `r` is a place ({what})");
+            assert_eq!(
+                materialized_names(&uses),
+                ["a", "b", "c"],
+                "`a`, `b` and `c` need an address ({what})"
+            );
+        }
+    }
+}
+
+#[test]
+fn two_references_with_one_name_in_two_loops_stay_places() {
+    let src = "fn f(n : i32) -> i32 {\n\
+                 let mut s = 0;\n\
+                 for i in 0..n { let a = i + 1; let r = &a; s += *r; }\n\
+                 for j in 0..n { let b = j * 2; let r = &b; s += *r; }\n\
+                 return s;\n\
+               }";
+    let uses = local_uses(&parse_fn(src).body);
+    assert!(uses.place_bindings.contains("r"), "`r` is a place");
+    assert!(
+        uses.materialized.is_empty(),
+        "neither `a` nor `b` needs an address"
+    );
+    let (did, w) = lower_with_registry(src, "f");
+    assert!(did, "the function lowers");
+    assert_eq!(address_taken_slots(&w), 0, "no slot has an address");
+    verify_hir_stream(&w);
+}
+
+#[test]
+fn a_reference_that_cannot_be_a_place_gives_an_address_to_each_variable_it_borrows() {
+    // `read(&a)` gives `a` an address. So the `r` that borrows `a` reads through a pointer, and
+    // every `r` must, because the lowerer finds a place by name. The other `r` borrows `b`, so `b`
+    // needs an address too.
+    let uses = local_uses(
+        &parse_fn(
+            "fn f(c : bool) -> i32 {\n\
+               let a = 1;\n\
+               let mut s = read(&a);\n\
+               if c { let r = &a; s += *r; } else { let b = 2; let r = &b; s += *r; }\n\
+               return s;\n\
+             }",
+        )
+        .body,
+    );
+    assert!(uses.place_bindings.is_empty(), "`r` is not a place");
+    assert_eq!(
+        materialized_names(&uses),
+        ["a", "b"],
+        "`a` and `b` need an address"
+    );
+
+    // `q` escapes, so `a` needs an address. Then the `r` that borrows `a` is not a place, so `b`
+    // needs an address too. The analysis visits the names in no fixed order, so the test runs it
+    // many times.
+    let function = parse_fn(
+        "fn f(c : bool) -> i32 {\n\
+           let a = 1;\n\
+           let q = &a;\n\
+           let mut s = read(q);\n\
+           if c { let r = &a; s += *r; } else { let b = 2; let r = &b; s += *r; }\n\
+           return s;\n\
+         }",
+    );
+    for _ in 0..32 {
+        let uses = local_uses(&function.body);
+        assert!(
+            uses.place_bindings.is_empty(),
+            "neither `q` nor `r` is a place"
+        );
+        assert_eq!(
+            materialized_names(&uses),
+            ["a", "b"],
+            "`a` and `b` need an address"
+        );
+    }
+}
+
+#[test]
+fn a_match_on_a_number_or_a_plain_enum_through_a_reference_keeps_the_reference_a_place() {
+    // `match *r` on a number or on an enum without data reads only the value of `*r`. So `r`
+    // stays a place. A test above checks that a `match` on an `Option` needs a pointer.
+    for (what, src) in [
+        (
+            "a number",
+            "fn f(n : i32) -> i32 {\n\
+               let x = n;\n\
+               let r = &x;\n\
+               return match *r { 1 => { 10 }, _ => { 20 } };\n\
+             }",
+        ),
+        (
+            "an enum without data",
+            "fn f(x : Color) -> i32 {\n\
+               let r = &x;\n\
+               return match *r { Color::Red => { 10 }, Color::Blue => { 20 } };\n\
+             }",
+        ),
+    ] {
+        let uses = local_uses(&parse_fn(src).body);
+        assert!(uses.place_bindings.contains("r"), "`r` is a place ({what})");
+    }
+    let (did, w) = lower_with_registry(
+        "fn f(n : i32) -> i32 {\n\
+           let x = n;\n\
+           let r = &x;\n\
+           let mut s = 0;\n\
+           match *r { 1 => { s = 5; }, _ => { s = 7; } }\n\
+           let y = match *r { 1 => { 10 }, _ => { 20 } };\n\
+           return s + y;\n\
+         }",
+        "f",
+    );
+    assert!(did, "the function with a `match` on a number lowers");
+    assert_eq!(address_taken_slots(&w), 0, "no slot has an address");
+    verify_hir_stream(&w);
+}
+
+#[test]
+fn a_reference_whose_borrowed_variable_is_hidden_gets_a_pointer() {
+    // Once a later `let` hides `x`, `*r` cannot read `x` by name. So `r` must not stay a place,
+    // and the first `x` must get an address.
+    let f = parse_fn(
+        "fn f() -> i32 {\n\
+           let x = 1;\n\
+           let r = &x;\n\
+           let x = 2;\n\
+           return *r;\n\
+         }",
+    );
+    let uses = local_uses(&f.body);
+    assert!(
+        uses.place_bindings.is_empty(),
+        "`r` cannot stay a place after `x` is hidden"
+    );
+    let lines: Vec<usize> = uses.materialized.iter().map(|(_, s)| s.line).collect();
+    assert_eq!(lines, [2], "the first `x` gets an address");
+
+    // The same rule applies to `*r = ..` and `*r += ..` on a field reference.
+    for write in ["*r = 5;", "*r += 5;"] {
+        let src = format!(
+            "fn f(c : bool) -> i32 {{\n\
+               let mut p = Pair {{ a : 1, b : 2 }};\n\
+               let r = &mut p.a;\n\
+               if c {{ let mut p = Pair {{ a : 9, b : 9 }}; {write} }}\n\
+               return p.a;\n\
+             }}"
+        );
+        let f = parse_fn(&src);
+        let uses = local_uses(&f.body);
+        assert!(
+            uses.place_bindings.is_empty(),
+            "`r` cannot stay a place when `{write}` runs while `p` is hidden"
+        );
+    }
+}
+
+#[test]
+fn a_reference_used_as_a_whole_value_gets_a_pointer() {
+    // In each function, `*r` is the whole object of a method call, a field read, a `match` on an
+    // enum with data, or a borrow. The lowerer needs a pointer for `r` there, so `r` is not a place.
+    for (what, use_of_r) in [
+        ("a method call", "let y = (*r).sum();"),
+        ("a field read", "let y = (*r).a;"),
+        (
+            "a match on an `Option`",
+            "let y = match *r { Option<i32>::Some(v) => { v }, Option<i32>::None() => { 0 } };",
+        ),
+        ("a borrow", "let y = read(&*r);"),
+    ] {
+        let src =
+            format!("fn f(x : Option<i32>) -> i32 {{\n let r = &x;\n {use_of_r}\n return y;\n}}");
+        let uses = local_uses(&parse_fn(&src).body);
+        assert!(
+            !uses.place_bindings.contains("r"),
+            "`r` in {what} is not a place"
+        );
+    }
+    // `*r + 1` reads the value only, so `r` stays a place.
+    let uses = local_uses(
+        &parse_fn("fn f() -> i32 {\n let x = 1;\n let r = &x;\n return *r + 1;\n}").body,
+    );
+    assert!(
+        uses.place_bindings.contains("r"),
+        "`r` that only gives a value is a place"
+    );
+}
+
+#[test]
+fn a_field_read_through_a_reference_lowers_with_a_pointer() {
+    let (did, w) = lower_with_registry(
+        "struct Pair { a : i64, b : i64 }\n\
+         fn f() -> i64 {\n\
+           let pair = Pair { a : 31i64, b : 40i64 };\n\
+           let p : &Pair = &pair;\n\
+           let q = (*p).a;\n\
+           return q;\n\
+         }",
+        "f",
+    );
+    assert!(did, "the function lowers");
+    assert_eq!(count(&w, Opcode::FieldLoad), 1, "`(*p).a` reads one field");
+    verify_hir_stream(&w);
+}
+
+#[test]
+fn a_reference_read_while_its_variable_is_hidden_gets_a_pointer() {
+    // The `match` arm and the second `let x` hide the first `x`. `*r` reads the first `x`, so `r`
+    // must be a pointer and the first `x` needs an address.
+    for (what, src) in [
+        (
+            "a `match` arm",
+            "fn f(o : Option<i32>) -> i32 {\n\
+               let x = 1;\n\
+               let r = &x;\n\
+               match o {\n\
+                 Option<i32>::Some(x) => { return *r + x; },\n\
+                 Option<i32>::None() => { return 0; }\n\
+               }\n\
+             }",
+        ),
+        (
+            "the range of a `for` loop",
+            "fn f() -> i32 {\n\
+               let x = 1;\n\
+               let r = &x;\n\
+               let x = 10;\n\
+               let mut s = 0;\n\
+               for i in 0..*r { s += 1; }\n\
+               return s + x;\n\
+             }",
+        ),
+    ] {
+        let uses = local_uses(&parse_fn(src).body);
+        assert!(
+            uses.place_bindings.is_empty(),
+            "`r` in {what} is not a place"
+        );
+        let lines: Vec<usize> = uses.materialized.iter().map(|(_, s)| s.line).collect();
+        assert_eq!(lines, [2], "the first `x` needs an address ({what})");
+    }
+    // With no second `x`, the `*r` in the range only reads `x`, so `r` stays a place.
+    let uses = local_uses(
+        &parse_fn(
+            "fn f() -> i32 {\n\
+               let x = 1;\n\
+               let r = &x;\n\
+               let mut s = 0;\n\
+               for i in 0..*r { s += 1; }\n\
+               return s;\n\
+             }",
+        )
+        .body,
+    );
+    assert!(
+        uses.place_bindings.contains("r"),
+        "`r` stays a place when nothing hides `x`"
+    );
+}
+
 #[test]
 fn borrow_inside_a_struct_literal_materializes_its_base() {
     // #275: a `&x` inside an aggregate literal (`Holder { r : &x }`, a reference-typed field)
@@ -2876,12 +3657,9 @@ fn borrow_inside_a_struct_literal_materializes_its_base() {
         "main",
     );
     assert!(did, "the reference-typed-field program lowers");
-    let addressable = w
-        .local_hir_stream
-        .iter()
-        .any(|i| i.opcode == Opcode::Alloca && i.imm == crate::bytecode::IMM_ADDRESS_TAKEN);
-    assert!(
-        addressable,
+    assert_eq!(
+        address_taken_slots(&w),
+        1,
         "`&x` inside the struct literal materializes `x` as an addressable slot"
     );
 }
