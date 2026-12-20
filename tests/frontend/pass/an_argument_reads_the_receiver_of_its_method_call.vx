@@ -20,11 +20,6 @@ impl S {
   fn add(self : &Self, k : i64) -> i64 {
     return self.n + k;
   }
-
-  fn add_mut(self : &mut Self, k : i64) -> i64 {
-    self.n = self.n + k;
-    return self.n;
-  }
 }
 
 struct C {
@@ -67,7 +62,7 @@ fn add_to_first(v : &mut Vec<S>, k : i64) -> i64 {
   return v.get_ref(0).n + k;
 }
 
-// CHECK: {{^}}a read of the vector: 2 1 2{{$}}
+// CHECK: {{^}}a read of the vector: 2 1{{$}}
 fn a_read_of_the_vector() -> void {
   let mut v = Vec<S>::new();
   v.push(S {
@@ -78,8 +73,7 @@ fn a_read_of_the_vector() -> void {
     n : v.len() as i64
   });
   let b = v.get_ref(1).n;
-  let c = v[0].add_mut(count(&v) - 1);
-  println!("a read of the vector: {} {} {}", a, b, c);
+  println!("a read of the vector: {} {}", a, b);
 }
 
 // The value of `v[0].add(1)` is a number, so `v` is free again after it.

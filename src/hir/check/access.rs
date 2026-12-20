@@ -2466,8 +2466,11 @@ impl<'a> TypeChecker<'a> {
                 continue;
             }
             // A later part of the value of a `let` may share what an earlier part borrows, but
-            // not borrow it `&mut` (A2 in borrow_check_sequence_points_for_calls.md).
-            if !is_mut && self.borrow.held_by_pending_let(b)
+            // not borrow it `&mut` (A2 in borrow_check_sequence_points_for_calls.md). A `&mut`
+            // that an earlier call returned is in use already, so a read conflicts with it.
+            if !is_mut
+                && self.borrow.held_by_pending_let(b)
+                && (!b.is_mut || self.borrow.made_by_an_open_operand(name, b))
                 || self.borrow.is_pointer_argument(name, b)
             {
                 continue;
@@ -3595,7 +3598,9 @@ impl<'a> TypeChecker<'a> {
                 continue;
             }
             // As in `check_borrow_conflicts`.
-            if !access_is_mut && self.borrow.held_by_pending_let(b)
+            if !access_is_mut
+                && self.borrow.held_by_pending_let(b)
+                && (!b.is_mut || self.borrow.made_by_an_open_operand(base, b))
                 || self.borrow.is_pointer_argument(base, b)
             {
                 continue;

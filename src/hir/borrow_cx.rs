@@ -1358,6 +1358,15 @@ impl BorrowCx {
             .is_some_and(|made| made.iter().any(|(b, r)| b.as_ref() == base && r == record))
     }
 
+    /// Whether an operand of a call or a literal that the checker checks now made `record`, a
+    /// borrow of `base`. Such a `&mut` waits for its call (A2).
+    pub(crate) fn made_by_an_open_operand(&self, base: &str, record: &BorrowRecord) -> bool {
+        self.operand_borrows
+            .iter()
+            .flatten()
+            .any(|(b, r)| b.as_ref() == base && r == record)
+    }
+
     /// Each borrow that the value of a `let` holds while the checker checks it.
     pub(crate) fn held_by_pending_lets(&self) -> Vec<(Symbol, BorrowRecord)> {
         if self.pending_lets.is_empty() {

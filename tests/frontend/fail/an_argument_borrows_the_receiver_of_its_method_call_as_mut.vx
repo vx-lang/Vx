@@ -45,6 +45,25 @@ fn first_plus_mut(v : &mut Vec<S>, k : i64) -> i64 {
   return v.get_ref(0).n + k;
 }
 
+fn same(v : &mut Vec<S>) -> &mut Vec<S> {
+  return v;
+}
+
+fn grow_then_read(v : &mut Vec<S>, e : &S) -> i64 {
+  grow(v);
+  return e.n;
+}
+
+fn grow_then_count(v : &mut Vec<S>, k : i32) -> i32 {
+  grow(v);
+  return k;
+}
+
+fn grow_then_len(v : &mut Vec<S>, w : &Vec<S>) -> i32 {
+  grow(v);
+  return w.len();
+}
+
 // CHECK: Error[E4003] {{.*}}:[[@LINE+6]]:{{[0-9]+}}: Cannot borrow 'v' as mutable because it is also borrowed as immutable. The call of `add` borrows 'v' before its arguments run, and uses it after them.
 fn an_element() -> void {
   let mut v = Vec<S>::new();
@@ -112,6 +131,37 @@ fn a_shared_and_a_mut_borrow_of_the_receiver() -> void {
 }
 
 // The checker checks the methods after the functions.
+// The `&mut` that `same` returns is in use when the later arguments run.
+// CHECK: Error[E4004] {{.*}}:[[@LINE+6]]:{{[0-9]+}}: Cannot borrow 'v' because it is already borrowed as mutable.
+fn a_reference_after_a_returned_mut_in_a_let() -> void {
+  let mut v = Vec<S>::new();
+  v.push(S {
+    n : 1
+  });
+  let r = grow_then_read(same(&mut v), v.get_ref(0));
+  println!("{}", r);
+}
+
+// CHECK: Error[E4004] {{.*}}:[[@LINE+6]]:{{[0-9]+}}: Cannot borrow 'v' because it is already borrowed as mutable.
+fn a_read_after_a_returned_mut_in_a_let() -> void {
+  let mut v = Vec<S>::new();
+  v.push(S {
+    n : 1
+  });
+  let r = grow_then_count(same(&mut v), v.len());
+  println!("{}", r);
+}
+
+// CHECK: Error[E4004] {{.*}}:[[@LINE+6]]:{{[0-9]+}}: Cannot borrow 'v' because it is already borrowed as mutable.
+fn a_borrow_after_a_returned_mut_in_a_let() -> void {
+  let mut v = Vec<S>::new();
+  v.push(S {
+    n : 1
+  });
+  let r = grow_then_len(same(&mut v), &v);
+  println!("{}", r);
+}
+
 struct C {
   n : i64,
 }
@@ -176,5 +226,8 @@ fn main() -> i32 {
   a_reference_argument_in_a_let();
   a_mut_reference_argument_in_a_let();
   a_shared_and_a_mut_borrow_of_the_receiver();
+  a_reference_after_a_returned_mut_in_a_let();
+  a_read_after_a_returned_mut_in_a_let();
+  a_borrow_after_a_returned_mut_in_a_let();
   return 0;
 }
