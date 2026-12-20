@@ -54,7 +54,7 @@ pub(crate) struct BorrowCx {
     /// The names that a `match` on a reference bound to a part of the value behind it, one set
     /// per lexical scope, kept in step with `moved_vars`. They do not own their values.
     pub(crate) bound_behind_ref: Vec<HashSet<String>>,
-    /// Provenance of each binding that can hold a reference (#243), and of each reference
+    /// Provenance of each binding that can hold a reference, and of each reference
     /// parameter that an assignment gave a new value: does it root in caller memory
     /// (`External`) or a function-local slot (`Local`)? One map per lexical scope, kept in step
     /// with `moved_vars`, so a variable that hides another one does not change its entry.
@@ -67,7 +67,7 @@ pub(crate) struct BorrowCx {
     /// For each local bound to `&mut v`: the variable `v`, and the block depth of the local.
     /// A store through the local is then a store into `v`. Reset per function.
     pub(crate) store_target_vars: HashMap<Symbol, LocalStoreTarget>,
-    /// Parameters (name -> declared type) of the function currently being checked (#243), in the
+    /// Parameters (name -> declared type) of the function currently being checked, in the
     /// scope that declares them, kept in step with `moved_vars`. Lets the return-escape analysis
     /// tell a caller-owned reference parameter apart from a local binding of the same reference
     /// type. A `let` of the same name in the same scope removes the parameter's entry.
@@ -114,7 +114,9 @@ pub(crate) struct BorrowCx {
     /// own blocks. That block ends before any code uses the value.
     pub(crate) values_into_their_own_blocks: HashSet<crate::syntax::Span>,
     /// The value of each `if`, `match`, `unsafe`, `tasks` and `spawn` block, by position. It is
-    /// found before the block's variables go out of scope. Reset per function.
+    /// found before the block's variables go out of scope. Copied tuple-`match` arms share a
+    /// position, which relies on reading each block's value right after checking it. Reset per
+    /// function.
     pub(crate) block_value_provenances: HashMap<crate::syntax::Span, BlockValue>,
     /// `Some` while the value of a block is found before the block's scope ends. It is true once
     /// a value with no name, such as `&5` or a closure literal, was found in it.

@@ -403,10 +403,29 @@ fn view_through_a_hidden_parameter(p : &Tensor<f32, [2, 2]>, c : bool) -> Tensor
   let t = Tensor<f32, [2, 2]>::fill(1.0);
   if c {
     let p = &t;
-    // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:5: this returns a view of `p`, a tensor this function owns
+    // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:5: this returns a view through `p` into `t`, a tensor this function owns
     return p[0];
   }
   return p[0].clone();
+}
+
+fn view_through_a_reassigned_mut_parameter(mut p : &Tensor<f32, [2, 2]>) -> Tensor<f32, [2]> {
+  let t = Tensor<f32, [2, 2]>::fill(1.0);
+  p = &t;
+  // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:3: this returns a view through `p` into `t`, a tensor this function owns
+  return p[0];
+}
+
+fn view_through_a_reference_to_either_local_tensor(c : bool) -> Tensor<f32, [2]> {
+  let a = Tensor<f32, [2, 2]>::fill(1.0);
+  let b = Tensor<f32, [2, 2]>::fill(2.0);
+  let p = if c {
+    &a
+  } else {
+    &b
+  };
+  // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:3: this returns a view through `p` into a tensor this function owns
+  return p[0];
 }
 
 fn view_that_hides_a_local_reference() -> &Tensor<f32, [4]> {

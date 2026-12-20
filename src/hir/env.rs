@@ -2795,7 +2795,7 @@ impl<'a> TypeChecker<'a> {
         let prev_top = self.active_topology.clone();
         self.set_active_topology(func.topology.clone());
 
-        // Clear the per-function provenance state for the return-escape analysis (#243).
+        // Clear the per-function provenance state for the return-escape analysis.
         // Saved/restored so nested checks (closures) don't clobber the enclosing function's view.
         let prev_block_values = std::mem::take(&mut self.borrow.block_value_provenances);
         let prev_held_until_return = std::mem::take(&mut self.borrow.held_until_return);

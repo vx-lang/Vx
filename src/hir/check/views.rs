@@ -398,13 +398,41 @@ impl<'a> TypeChecker<'a> {
                 },
             ) => {
                 let owner = view.owner();
-                self.errors.error_with_code(
-                    crate::diagnostic::DiagnosticCode::E4005,
+                let message = if self
+                    .lookup(owner)
+                    .is_some_and(|(t, _)| Self::is_ref_type(t))
+                {
+                    let mut owned: Vec<&str> = view
+                        .behind
+                        .iter()
+                        .map(|(o, _)| o.as_str())
+                        .filter(|o| self.lookup(o).is_some_and(|(t, _)| !Self::is_ref_type(t)))
+                        .collect();
+                    owned.dedup();
+                    match owned.as_slice() {
+                        [target] => format!(
+                            "this returns a view through `{owner}` into `{target}`, a tensor this \
+                             function owns, which is gone once the function returns. Take \
+                             `{target}` by reference (`&`) and return the view as a reference, or \
+                             return `.clone()` to give the caller a copy"
+                        ),
+                        _ => format!(
+                            "this returns a view through `{owner}` into a tensor this function \
+                             owns, which is gone once the function returns. Take that tensor by \
+                             reference (`&`) and return the view as a reference, or return \
+                             `.clone()` to give the caller a copy"
+                        ),
+                    }
+                } else {
                     format!(
                         "this returns a view of `{owner}`, a tensor this function owns, which is \
                          gone once the function returns. Take `{owner}` by reference (`&`), and \
                          return the view as a reference, so it points into the caller's tensor"
-                    ),
+                    )
+                };
+                self.errors.error_with_code(
+                    crate::diagnostic::DiagnosticCode::E4005,
+                    message,
                     Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
                 );
                 return;
