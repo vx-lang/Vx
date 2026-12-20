@@ -71,7 +71,10 @@ ______________________________________________________________________
 ### 2.1 Example
 
 ```rust
-let mut v = Vec<i32>::with_len(100, 0);
+let mut v = Vec<i32>::with_capacity(100);
+for i in 0..100 {
+  v.push(i);
+}
 let a = v.slice(7, 20);    // borrows v
 let b = v.slice(40, 49);   // also borrows v: allowed, both are shared
 v.set(70, 5);              // error today: v is borrowed while a and b are in use
@@ -127,6 +130,17 @@ constants, local variables, parameters, `+` and `-`, and `*` by a constant.
 A term that is not of this form becomes `[?]`, as today. That is always sound: `[?]` overlaps
 everything.
 
+An index or a range after a range is on the same axis: `q[1..3][1]` is row 2 of `q`
+(`places.rs`, `RANGE_INDEX`). So the checker rewrites `q[a..b][i]` as `q[a + i]`, and
+`q[a..b][c..d]` as `q[a + c..a + d]`, before it compares two places. It never compares a path
+level by level across a range. `q[0..2][1]` and `q[1][0..1]` both hold `q[1][0]`, but level by
+level they look disjoint. When the rewrite is not possible, each level after the range becomes
+`[?]`.
+
+Each term means the value that the program computes. Every integer type except `usize` wraps
+(`machine_result` in `prover.rs`), and the index of a `Vec` is an `i32`. Section 3.5 says how
+the tiers deal with this.
+
 ### 3.2 Header and elements
 
 A type that holds elements names the field that points to them. This is an annotation on the
@@ -134,7 +148,7 @@ type, so it is a frozen global fact:
 
 ```rust
 #[elements(data, len)]   // proposed syntax: the elements are data[0..len]
-struct Vec<T> { data : *mut T, len : i32, cap : i32 }
+struct Vec<T> { data : *mut T, len : i32, capacity : i32 }
 ```
 
 The fields of the struct are the **header**. The elements are a separate place,
@@ -147,7 +161,7 @@ and their header is the shape and the pointer.
 | `v.slice_mut(a, b)` | shared | exclusive over `[a, b)` |
 | `v.set(i, x)`, `v[i] = x` | shared | exclusive over `[i, i + 1)` |
 | `v.get(i)`, `v[i]` | shared | shared over `[i, i + 1)` |
-| `push`, `clear`, `resize`, drop, move | exclusive | exclusive over all |
+| `push`, `pop`, `clear`, `reserve`, drop, move | exclusive | exclusive over all |
 
 Two results follow from the table:
 
@@ -159,23 +173,30 @@ Two results follow from the table:
 ### 3.3 Signatures say which range a call borrows
 
 A call reads only the signature of the function it calls. So a function states the range in a
-borrow clause. This extends the clauses of #2563 with a range:
+borrow clause:
 
 ```rust
 pub fn slice(self : &Vec<T>, from : i32, to : i32) -> Slice<T>
-ensures !points_into(return, self.elements[from..to])
+ensures points_only_into(return, self.elements[from..to])
 { ... }
 
 pub fn set(self : &mut Vec<T>, index : i32, val : T) -> i32
-ensures !touches(self, self.elements[index..index + 1])
+ensures writes_only(self.elements[index..index + 1])
 { ... }
 ```
 
-- `!points_into(return, self.elements[from..to])` narrows the default. The result points only
-  into those elements. It does not point into the header.
-- `!touches(self, P)` is new. It says that the call writes only the place `P` through
-  `&mut self`, and only reads the rest of `self`. The caller then records a shared borrow of
-  the header and an exclusive borrow of `P`, not an exclusive borrow of all of `self`.
+Both clauses are positive. In #2563, a clause with `!` removes a place from what the result can
+point into. So `!points_into(return, P)` says that the result does not point into `P`, the
+opposite of what a slice needs.
+
+- `points_only_into(return, P)` is new. The result points into `P` and into nothing else of the
+  argument. It does not point into the header.
+- `writes_only(P)` already exists for `mlir!` blocks, with ranges such as
+  `writes_only(out[b * 32..b * 32 + 32])` (`docs/spawn_on.md`). On a function, it says that the
+  call writes only `P`. The call also reads no element outside `P`, because another borrow can
+  hold those elements. It can read the header. The caller then records a shared borrow of the
+  header and an exclusive borrow of `P`, not an exclusive borrow of all of `self`. The race
+  checker can read the same clause.
 
 A body that is unsafe code cannot prove these clauses. As with `valid`, the compiler trusts the
 clause in an `unsafe` body, and `--audit` lists each one. The stdlib gives `Vec`, `Slice`,
@@ -186,14 +207,23 @@ that does not opt in.
 
 ### 3.4 Where a check happens
 
-A check happens only at a write and at a new mutable borrow. At such a point, the checker takes
-the live borrows of the same root (`BorrowCx::live_borrows`, which already drops the dead
-ones). For each one it asks one question:
+A check happens at each new borrow and at each read or write through the owner. The checker
+takes the live borrows of the same root (`BorrowCx::live_borrows`, which already drops the dead
+ones):
 
-> Are `[lo1, hi1)` and `[lo2, hi2)` disjoint, that is, `hi1 <= lo2 || hi2 <= lo1`?
+- It compares a write or a new mutable borrow with every live borrow.
+- It compares a read or a new shared borrow with every live mutable borrow. Without this check,
+  `let mut a = q[0..4]; let h = spawn { a[2] = 1; }; let b = q[2..6]; print(b[0]); h.join();`
+  is a data race.
 
-Two shared borrows are never compared. So the work is (writes and mutable borrows) × (live
-borrows of the same root), not all pairs.
+For each pair, the checker asks one question:
+
+> Are `[lo1, hi1)` and `[lo2, hi2)` disjoint ranges, that is,
+> `lo1 <= hi1 && lo2 <= hi2 && (hi1 <= lo2 || hi2 <= lo1)`?
+
+The test needs `lo <= hi` for both ranges, because a range with no check can have `lo > hi`.
+Two shared borrows are never compared. So the work is (accesses and new borrows) × (live borrows
+of the same root), not all pairs.
 
 Sub-slices are normalized to the root. A slice `s = v.slice(7, 20)` followed by `s.slice(2, 5)`
 records `v.elements[9..12]`. All borrows of one owner then use one axis.
@@ -210,6 +240,22 @@ Tier 2 collects facts from three places: branch conditions (`if j < n`), `requir
 and the range checks that the borrows made (`0 <= from <= to <= len`). Most real code needs
 only tier 2. Example: `v.slice_mut(0, k)` and `v.slice_mut(k, n)` are disjoint because the end
 of one is the start of the other.
+
+Two limits keep tier 2 sound:
+
+- **A range check gives facts only where it runs.** `Vec::slice` always checks its range
+  (`slice_check_range`). A tensor view checks its range only with `-fbounds-checks`, only in
+  CPU code, and never in a GPU kernel. Without the check, the range gives no facts, so `lo <= hi`
+  must come from another fact.
+- **Tier 2 reasons over integers with no bound, and the program's integers wrap.** So tier 2
+  reads `x + c` as a sum only where a fact shows that the sum does not wrap. A range check
+  that passed is such a fact for its own terms. In other places, the term becomes a fresh name
+  with no facts. Tier 3 already uses the result that the machine gives.
+
+An example of the second limit: `v` is a `Vec<u8>` with `len == i32::MAX`, `y == i32::MAX - 5`,
+and `a = v.slice_mut(y, y + 1)` is live. In `if y + 10 > x {} else { v.set(x, 0) }` with
+`x == y`, the sum wraps to a negative number, so the `else` branch runs. Tier 2 must not read
+`x >= y + 10` there, because the write goes to the element that `a` holds.
 
 If no tier proves disjointness, the checker reports an error. The error names both borrows and
 the fact it could not prove:
@@ -239,6 +285,12 @@ ______________________________________________________________________
    `docs/language_rules_for_a_parallel_compiler.md`).
 1. **A borrow that a task holds stays live until the task is joined** (`check/tasks.rs`). A
    range given to a `spawn` is no exception.
+1. **The checker compares a read and a new shared borrow too,** with every live mutable borrow.
+1. **A range gives facts only where a run-time check made them true.** A disjointness proof
+   also proves `lo <= hi` for both ranges.
+1. **A sum in a term counts as a sum only where it cannot wrap.**
+1. **An index after a range is on the axis of the range.** Rewrite the path before a
+   comparison, or make each later level `[?]`.
 1. **Unproved means rejected.** The checker does not fall back to a runtime check.
 
 ______________________________________________________________________
@@ -263,9 +315,10 @@ This RFC handles loops in two stages:
 
 - **Stage A (this RFC):** a borrow that outlives its pass is checked as `[?]`, as today
   (`check/loop_borrows.rs`, the fixed-point pass of
-  [#4654](https://github.com/vx-lang/Vx/issues/4654)). Programs use library functions whose
-  disjointness the stdlib proves once: `split_at_mut`, `chunks_mut` and `split_disjoint`. Each
-  piece they return is a new owner with its own header. No proof is needed at the call.
+  [#4654](https://github.com/vx-lang/Vx/issues/4654)). Programs use the library functions
+  `split_at_mut`, `chunks_mut` and `split_disjoint` (section 6). They are unsafe code, so the
+  compiler trusts their clauses, and `--audit` lists them. Each piece they return is a new owner
+  with its own header. No proof is needed at the call.
 - **Stage B (later RFC):** quantified borrows, "for each `i` in `0..n`,
   `[i * k, (i + 1) * k)`". Allow them only where the race checker builds an iteration domain
   (#3561). Proving that these ranges do not overlap is the same question as `Distinct` for GPU
@@ -281,7 +334,10 @@ ______________________________________________________________________
   [#534](https://github.com/vx-lang/Vx/issues/534) tracks `&[T]` and `&mut [T]`.
 - The `#[elements(..)]` annotation on types, or an equivalent way to name the elements of a
   type.
-- The range form of `points_into`, and the new `touches` clause, in `check/borrow_clauses.rs`.
+- The new `points_only_into` clause, and `writes_only(P)` on a function, in
+  `check/borrow_clauses.rs`.
+- `split_at_mut`, `chunks_mut` and `split_disjoint` for `Vec` and `Slice`. None of them is in
+  the stdlib yet.
 
 ______________________________________________________________________
 
@@ -316,29 +372,34 @@ ______________________________________________________________________
 
 ### Step 1. Constant ranges on tensors ([#1166](https://github.com/vx-lang/Vx/issues/1166))
 
-Record `q[2..5]` as a range path element in place of `[..]`. Compare constant ranges in
-`paths_may_alias`. A range and a constant index are disjoint when the index is outside the
-range.
+Record `q[2..5]` as a range path element in place of `[..]`. Rewrite an index after a range
+(section 3.1). Compare constant ranges in `paths_may_alias`. A range and a constant index are
+disjoint when the index is outside the range.
 
 - Must accept: `let mut a = q[0..2]; let mut b = q[2..4];`, with writes through both.
 - Must reject: `q[0..2]` with `q[1..3]` live at once. `q[0..2]` with `q[i]` live at once. A
-  write to `q[1]` while `let a = q[0..2]` is live.
+  write to `q[1]` while `let a = q[0..2]` is live. `let mut a = q[0..2][1]` with
+  `let mut b = q[1][0..1]` live at once. `let b = q[2..6]` while `let mut a = q[0..4]` is
+  live, also when a task writes through `a`.
 - Tests in the style of `two_mutable_rows_of_different_indices.vx` and
   `rows_that_may_overlap_are_one_borrow.vx`, as #1166 asks.
 
 ### Step 2. Symbolic ranges and tier 2
 
-Add affine terms, rule 3 (values fixed at the borrow), and the difference-constraint check.
+Add affine terms, rule 3 (values fixed at the borrow), the difference-constraint check, and
+the two limits of section 3.5.
 
-- Must accept: `let mut a = q[0..k]; let mut b = q[k..n];` at once. A write to `q[j]` after
-  `if j >= k` while `let a = q[0..k]` is live.
+- Must accept: `let mut a = q[0..k]; let mut b = q[k..n];` at once, with
+  `requires 0 <= k && k <= n`. A write to `q[j]` after `if j >= k` while `let a = q[0..k]` is
+  live.
 - Must reject: the same write without the `if`. A change to `k` while `q[0..k]` is borrowed,
-  followed by a write that the old `k` made safe.
+  followed by a write that the old `k` made safe. The two ranges without the `requires`, with
+  bounds checks off. The wrap-around example of section 3.5.
 
 ### Step 3. Header and elements for `Vec`
 
-Add `#[elements]`, `SliceMut`, the range form of `points_into`, and `touches`. Give `Vec` its
-clauses.
+Add `#[elements]`, `SliceMut`, `points_only_into`, and `writes_only(P)` on functions. Give
+`Vec` its clauses.
 
 - Must accept: the example in section 2.1.
 - Must reject: `push`, `clear` and a drop of `v` while any slice of it is live. A move of `v`
@@ -361,7 +422,8 @@ ______________________________________________________________________
 
 1. Syntax for the elements of a type: an attribute `#[elements(data, len)]`, a clause on the
    struct, or a trait.
-1. The name `touches` for the new clause, or a range form of an existing clause.
+1. The names of the clauses. `writes_only(P)` exists for `mlir!` blocks, but on a function this
+   RFC also needs "reads no other element". The name `points_only_into` is new.
 1. Whether tier 2 is worth its own code from the start, or only after the measurements of
    section 8 show that tier 3 is too slow. Starting with tiers 1 and 3 is simpler.
 1. Whether `Vec` should get `v[a..b]` syntax for slices, as tensors have, before or after this
@@ -373,8 +435,10 @@ ______________________________________________________________________
 ## 11. Prior art
 
 - **Rust.** `split_at_mut` and `chunks_mut` split a slice with unsafe code in the library. The
-  borrow checker itself does not know about index ranges. RFC 2229 lets a closure capture
-  disjoint fields of a struct, the field version of this idea.
+  borrow checker splits the elements and the subslices that a slice pattern names, as in
+  `let [a, b, rest @ ..] = s;`, which is prior art for step 1. It does not split `&mut s[0]`
+  and `&mut s[1]`. RFC 2229 lets a closure capture disjoint fields of a struct, the field
+  version of this idea.
 - **Prusti and Viper.** Quantified permissions over arrays: the formal version of section 5,
   stage B.
 - **Fractional permissions** in separation logic: many readers share a part, and one writer
