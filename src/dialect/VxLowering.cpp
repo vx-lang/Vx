@@ -2937,14 +2937,28 @@ static LaneElem expandLaneReductionOnHost(OpBuilder &b,
 /// On the GPU: the group of 32 lanes of a warp. Lane 0 of the warp has the
 /// result. With `broadcast`, every lane gets it.
 ///
-/// A sum uses `shfl.sync.bfly`: lane `i` adds the value of lane `i ^ offset`.
-/// Each lane then adds the same two values as lane 0 at each step, only maybe
-/// in the other order. On NVIDIA, `a + b` has the bits of `b + a`, also for a
-/// NaN, which is always the canonical NaN. So every lane gets the bits of lane
-/// 0, with no broadcast. The larger value and the argmax keep the order of
-/// their operands, so they use `shfl.sync.down` and a broadcast from lane 0.
+/// On the Apple GPU, an unordered sum or max uses `gpu.subgroup_reduce`, which
+/// Metal prints as `simd_sum` or `simd_max` and broadcasts to every lane.
+/// Otherwise a sum uses `shfl.sync.bfly`: lane `i` adds the value of lane
+/// `i ^ offset`. Each lane then adds the same two values as lane 0 at each
+/// step, only maybe in the other order. On NVIDIA, `a + b` has the bits of
+/// `b + a`, also for a NaN, which is always the canonical NaN. So every lane
+/// gets the bits of lane 0, with no broadcast. The larger value and the argmax
+/// keep the order of their operands, so they use `shfl.sync.down` and a
+/// broadcast from lane 0.
 static LaneElem deviceTree(OpBuilder &b, Location loc, LaneElem v,
-                           LaneReduction::Kind kind, bool broadcast) {
+                           LaneReduction::Kind kind, bool broadcast,
+                           bool ordered, bool metal) {
+  if (metal && !ordered &&
+      (kind == LaneReduction::Sum || kind == LaneReduction::Max)) {
+    gpu::AllReduceOperation op = kind == LaneReduction::Sum
+                                     ? gpu::AllReduceOperation::ADD
+                                     : gpu::AllReduceOperation::MAXNUMF;
+    Value res =
+        b.create<gpu::SubgroupReduceOp>(loc, v[0], op, /*uniform=*/false)
+            .getResult();
+    return {res};
+  }
   bool butterfly = kind == LaneReduction::Sum;
   for (int32_t offset : {16, 8, 4, 2, 1}) {
     LaneElem other;
@@ -2970,7 +2984,8 @@ static LaneElem deviceTree(OpBuilder &b, Location loc, LaneElem v,
 /// the block or the subgroup gets here, and that the lanes of a block are a
 /// multiple of 32 and at least the elements of the input.
 static LaneElem expandLaneReductionOnDevice(OpBuilder &b,
-                                            const LaneReduction &r) {
+                                            const LaneReduction &r,
+                                            bool metal = false) {
   Location loc = r.loc;
   Value n = laneCount(b, r);
   LaneElem pad = r.registers.empty() ? lanePad(b, r, n) : registerPad(b, r, n);
@@ -2988,7 +3003,7 @@ static LaneElem expandLaneReductionOnDevice(OpBuilder &b,
     for (auto [reg, p] : llvm::zip(r.registers, pad))
       v.push_back(b.create<arith::SelectOp>(loc, inRange, reg, p));
   }
-  v = deviceTree(b, loc, v, r.kind, /*broadcast=*/r.subgroup);
+  v = deviceTree(b, loc, v, r.kind, /*broadcast=*/r.subgroup, r.ordered, metal);
   if (r.subgroup)
     return v;
   // The result of each warp goes to shared memory. Then each warp combines
@@ -3011,7 +3026,8 @@ static LaneElem expandLaneReductionOnDevice(OpBuilder &b,
   LaneElem pad2 = r.kind == LaneReduction::Max ? laneLoad(b, loc, shared, zero)
                                                : laneIdentity(b, loc, r.kind);
   LaneElem q = laneElement(b, loc, shared, inWarp, groups, pad2);
-  LaneElem total = deviceTree(b, loc, q, r.kind, /*broadcast=*/true);
+  LaneElem total =
+      deviceTree(b, loc, q, r.kind, /*broadcast=*/true, r.ordered, metal);
   // A later reduction in a loop writes the shared memory again.
   b.create<gpu::BarrierOp>(loc);
   return total;
@@ -3026,11 +3042,12 @@ static Value laneResult(const LaneReduction &r, const LaneElem &e) {
 /// `serial`, and otherwise the expansion that `device` picks.
 template <typename OpTy>
 static void expandLaneReduction(OpBuilder &b, OpTy op, bool device,
-                                ValueRange registers = {}) {
+                                ValueRange registers = {}, bool metal = false) {
   LaneReduction r = laneReduction(op);
   r.registers.assign(registers.begin(), registers.end());
-  LaneElem e = device && !op.getSerial() ? expandLaneReductionOnDevice(b, r)
-                                         : expandLaneReductionOnHost(b, r);
+  LaneElem e = device && !op.getSerial()
+                   ? expandLaneReductionOnDevice(b, r, metal)
+                   : expandLaneReductionOnHost(b, r);
   op.getResult().replaceAllUsesWith(laneResult(r, e));
   op.erase();
 }
@@ -6896,16 +6913,25 @@ static Value laneOwnSlot(OpBuilder &b, Location loc, const LaneOwnTile &t,
   IRMapping known;
   int64_t period = t.slots * t.lanes;
   Value at = laneOwnViewOffset(b, loc, view, period, known);
+  auto viewTy = cast<MemRefType>(view.getType());
   SmallVector<int64_t> strides;
   int64_t offset;
-  (void)cast<MemRefType>(view.getType()).getStridesAndOffset(strides, offset);
-  for (auto [i, stride] : llvm::zip(indices, strides)) {
-    if (stride % period == 0)
+  (void)viewTy.getStridesAndOffset(strides, offset);
+  // The last dimension of a `vx.lane_own` tile holds the lane index in
+  // `[0, t.lanes)`, which adds 0 to `at / t.lanes`. Dropping it lets MLIR fold
+  // constant row slots instead of emitting `((l + k * lanes) / lanes) % slots`.
+  bool skipLaneDim = !indices.empty() && viewTy.getRank() > 0 &&
+                     viewTy.getDimSize(viewTy.getRank() - 1) == t.lanes;
+  for (size_t k = 0; k < indices.size(); ++k) {
+    int64_t stride = strides[k];
+    if (stride % period == 0 ||
+        (skipLaneDim && k + 1 == indices.size() && stride == 1))
       continue;
     at = b.create<arith::AddIOp>(
         loc, at,
-        b.create<arith::MulIOp>(loc, laneOwnIndex(b, loc, i, period, known),
-                                b.create<arith::ConstantIndexOp>(loc, stride)));
+        b.create<arith::MulIOp>(
+            loc, laneOwnIndex(b, loc, indices[k], period, known),
+            b.create<arith::ConstantIndexOp>(loc, stride)));
   }
   Value row = b.create<arith::DivUIOp>(
       loc, at, b.create<arith::ConstantIndexOp>(loc, t.lanes));
@@ -6928,7 +6954,7 @@ static SmallVector<Value, 2> laneReductionInputs(Operation *op) {
 /// Expands the reductions of those tiles, and gives the others back.
 static SmallVector<Operation *>
 keepLaneOwnTilesInRegisters(gpu::GPUFuncOp f,
-                            ArrayRef<Operation *> reductions) {
+                            ArrayRef<Operation *> reductions, bool metal) {
   llvm::SmallPtrSet<Operation *, 8> reductionSet(reductions.begin(),
                                                  reductions.end());
   llvm::MapVector<Operation *, LaneOwnTile> tiles;
@@ -7020,10 +7046,10 @@ keepLaneOwnTilesInRegisters(gpu::GPUFuncOp f,
           b.create<memref::LoadOp>(op->getLoc(), arrays[tile], slot));
     }
     if (auto r = dyn_cast<vx::LaneReduceOp>(op))
-      expandLaneReduction(b, r, /*device=*/true, registers);
+      expandLaneReduction(b, r, /*device=*/true, registers, metal);
     else
       expandLaneReduction(b, cast<vx::LaneArgmaxOp>(op), /*device=*/true,
-                          registers);
+                          registers, metal);
   }
   // The accesses and the reductions are gone, so only the views are left.
   for (auto &[tile, t] : tiles)
@@ -7038,7 +7064,8 @@ keepLaneOwnTilesInRegisters(gpu::GPUFuncOp f,
 /// those reductions, and gives the others back.
 static SmallVector<Operation *>
 expandLaneReductionsFromRegisters(gpu::GPUFuncOp f,
-                                  ArrayRef<Operation *> reductions) {
+                                  ArrayRef<Operation *> reductions,
+                                  bool metal) {
   auto tilesOf = [](Operation *op) {
     SmallVector<memref::AllocaOp, 2> tiles;
     auto add = [&](auto r, ValueRange inputs) {
@@ -7127,10 +7154,10 @@ expandLaneReductionsFromRegisters(gpu::GPUFuncOp f,
       registers.push_back(b.create<memref::LoadOp>(
           op->getLoc(), slots[Row{tile, laneRow(op)}], ValueRange{}));
     if (auto r = dyn_cast<vx::LaneReduceOp>(op))
-      expandLaneReduction(b, r, /*device=*/true, registers);
+      expandLaneReduction(b, r, /*device=*/true, registers, metal);
     else
       expandLaneReduction(b, cast<vx::LaneArgmaxOp>(op), /*device=*/true,
-                          registers);
+                          registers, metal);
   }
   // The stores go to the registers of their rows. A store to a row that no
   // reduction reads goes nowhere. Then nothing uses the tiles.
@@ -9416,19 +9443,21 @@ struct ConvertVxToStandardPass
       // Before the steps below, which make their shared scratch `.shared`
       // storage.
       {
+        DevicePipeline pipeline = pipelineOfKernel(kernel);
+        bool metal = pipeline == DevicePipeline::Metal;
         SmallVector<Operation *> reductions;
         gpuFunc.walk([&](Operation *op) {
           if (isa<vx::LaneReduceOp, vx::LaneArgmaxOp>(op))
             reductions.push_back(op);
         });
-        reductions = keepLaneOwnTilesInRegisters(gpuFunc, reductions);
-        reductions = expandLaneReductionsFromRegisters(gpuFunc, reductions);
+        reductions = keepLaneOwnTilesInRegisters(gpuFunc, reductions, metal);
+        reductions =
+            expandLaneReductionsFromRegisters(gpuFunc, reductions, metal);
         SmallVector<vx::LaneMatmulOp> matmuls;
         gpuFunc.walk([&](vx::LaneMatmulOp op) { matmuls.push_back(op); });
-        DevicePipeline pipeline = pipelineOfKernel(kernel);
         std::string mmaChip =
             pipeline == DevicePipeline::Nvptx ? deviceChip(gpuModule) : "";
-        bool simdgroupMatrices = pipeline == DevicePipeline::Metal;
+        bool simdgroupMatrices = metal;
         // A tile in `Memory::REG` that the lanes of a subgroup share: a
         // `vx.registers` slot that a lane op uses. The matmuls below must keep
         // it in registers, so that no use of it is left after them.
@@ -9570,9 +9599,10 @@ struct ConvertVxToStandardPass
         for (Operation *op : reductions) {
           OpBuilder b(op);
           if (auto r = dyn_cast<vx::LaneReduceOp>(op))
-            expandLaneReduction(b, r, /*device=*/true);
+            expandLaneReduction(b, r, /*device=*/true, /*registers=*/{}, metal);
           else
-            expandLaneReduction(b, cast<vx::LaneArgmaxOp>(op), /*device=*/true);
+            expandLaneReduction(b, cast<vx::LaneArgmaxOp>(op), /*device=*/true,
+                                /*registers=*/{}, metal);
         }
         swizzleLdmatrixTiles(gpuFunc);
         // Only what the printer of the Apple GPU prints stays: a matmul, and

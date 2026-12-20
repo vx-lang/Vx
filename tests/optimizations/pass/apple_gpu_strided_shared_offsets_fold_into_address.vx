@@ -1,0 +1,174 @@
+//===- apple_gpu_strided_shared_offsets_fold_into_address.vx -----*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// On the Apple GPU, scalar loads and stores through strided views of a 3D shared-memory tile fold
+// their constant offsets into `(smem + o)[c]`. Unrolled accesses with constant row steps (such as
+// `sw[sg][0..3][l]`) or constant column steps (`sx[sg][r][c + 0..3]`) share one dynamic base
+// pointer `o` per tile. Lane-owned register arrays (`dw[sg][0..3][l]`) also fold their row slots
+// to compile-time constants instead of computing `((l + k * 32) / 32) % slots` at run time.
+//
+// RUN: vxc %s --host default --machine fleet/m4-uma.vx --emit-msl -o %t.metal
+// RUN: FileCheck %s --check-prefix=MSL --input-file=%t.metal
+// RUN: vxc %s --legacy-codegen --host default --machine fleet/m4-uma.vx --emit-msl -o %t.ast.metal
+// RUN: FileCheck %s --check-prefix=MSL --input-file=%t.ast.metal
+// RUN: vxc %s --host default --machine fleet/m4-uma.vx --run 2>&1 | FileCheck %s --check-prefix=OUT --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen --host default --machine fleet/m4-uma.vx --run 2>&1 | FileCheck %s --check-prefix=OUT --implicit-check-not=Error
+//
+// MSL-LABEL: kernel void lane_own_constant_slots(
+// MSL-NOT: threadgroup half
+// MSL: thread half [[REG:a[0-9]+]][4];
+// MSL-NOT: / (uint)
+// MSL: [[REG]][0 + [[S0:v[0-9]+]] * 1] =
+// MSL-NOT: / (uint)
+// MSL: [[REG]][0 + [[S1:v[0-9]+]] * 1] =
+// MSL-NOT: / (uint)
+// MSL: [[REG]][0 + [[S2:v[0-9]+]] * 1] =
+// MSL-NOT: / (uint)
+// MSL: [[REG]][0 + [[S3:v[0-9]+]] * 1] =
+// MSL-NOT: / (uint)
+// MSL: half {{v[0-9]+}} = [[REG]][0 + [[S0]] * 1];
+// MSL: half {{v[0-9]+}} = [[REG]][0 + [[S1]] * 1];
+// MSL: half {{v[0-9]+}} = [[REG]][0 + [[S2]] * 1];
+// MSL: half {{v[0-9]+}} = [[REG]][0 + [[S3]] * 1];
+// MSL-NOT: / (uint)
+// MSL-LABEL: kernel void strided_3d_shared_tile(
+// MSL-DAG: threadgroup half [[SW:vx_npu_kernel_[0-9]+_smem_[0-9]+]][2048];
+// MSL-DAG: threadgroup half [[SX:vx_npu_kernel_[0-9]+_smem_[0-9]+]][1024];
+// MSL: ([[SW]] + [[OW:o[0-9]+]])[0] =
+// MSL: ([[SW]] + [[OW]])[32] =
+// MSL: ([[SW]] + [[OW]])[64] =
+// MSL: ([[SW]] + [[OW]])[96] =
+// MSL: ([[SX]] + [[OX:o[0-9]+]])[0] =
+// MSL: ([[SX]] + [[OX]])[1] =
+// MSL: ([[SX]] + [[OX]])[2] =
+// MSL: ([[SX]] + [[OX]])[3] =
+// MSL: ([[SW]] + [[ORW:o[0-9]+]])[0]
+// MSL: ([[SW]] + [[ORW]])[32]
+// MSL: ([[SW]] + [[ORW]])[64]
+// MSL: ([[SW]] + [[ORW]])[96]
+// MSL: ([[SX]] + [[ORX:o[0-9]+]])[0]
+// MSL: ([[SX]] + [[ORX]])[1]
+// MSL: ([[SX]] + [[ORX]])[2]
+// MSL: ([[SX]] + [[ORX]])[3]
+//
+// MSL-LABEL: kernel void wrapping_shared_index_is_not_split(
+// MSL: threadgroup float [[WT:vx_npu_kernel_[0-9]+_smem_0]][64];
+// MSL: threadgroup_barrier(
+// MSL-NOT: [-2147483648]
+// MSL: ([[WT]] + o{{[0-9]+}})[0];
+// MSL-NOT: [32]
+// MSL-NOT: [128]
+// MSL-NOT: [160]
+// MSL: ([[WT]] + {{.*}} + v{{[0-9]+}} * 1)[0];
+// MSL: return;
+//
+// OUT: {{^}}sums: 32 40 920 reg: 6 10 514 wrap: 60{{$}}
+
+pub fn strided_3d_shared_tile(out : &mut Tensor<f32, [128], Memory::HBM>, x : &Tensor<f16, [128], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let mut sw = unsafe { Tensor<f16, [4, 16, 32], Memory::SMEM>::uninit() };
+      let mut sx = unsafe { Tensor<f16, [4, 16, 16], Memory::SMEM>::uninit() };
+      for sg in 0..4 across subgroups {
+        for l in 0..32 across lanes {
+          let v = x[sg * 32 + l];
+          sw[sg][0][l] = v;
+          sw[sg][1][l] = v + (1.0 as f16);
+          sw[sg][2][l] = v + (2.0 as f16);
+          sw[sg][3][l] = v + (3.0 as f16);
+          let r = l / 2;
+          let c = (l % 2) * 8;
+          sx[sg][r][c] = v + (4.0 as f16);
+          sx[sg][r][c + 1] = v + (5.0 as f16);
+          sx[sg][r][c + 2] = v + (6.0 as f16);
+          sx[sg][r][c + 3] = v + (7.0 as f16);
+        }
+      }
+      for sg in 0..4 across subgroups {
+        for l in 0..32 across lanes {
+          let p = (l + 1) % 32;
+          let r = l / 2;
+          let c = (l % 2) * 8;
+          let a = (sw[sg][0][p] as f32) + (sw[sg][1][p] as f32) + (sw[sg][2][p] as f32) + (sw[sg][3][p] as f32);
+          let b = (sx[sg][r][c] as f32) + (sx[sg][r][c + 1] as f32) + (sx[sg][r][c + 2] as f32) + (sx[sg][r][c + 3] as f32);
+          out[sg * 32 + l] = a + b;
+        }
+      }
+    }
+  }
+  return;
+}
+
+pub fn lane_own_constant_slots(out : &mut Tensor<f32, [128], Memory::HBM>, x : &Tensor<f16, [128], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let mut dw = unsafe { Tensor<f16, [4, 4, 32], Memory::SMEM>::uninit() };
+      for sg in 0..4 across subgroups {
+        for l in 0..32 across lanes {
+          let v = x[sg * 32 + l];
+          dw[sg][0][l] = v;
+          dw[sg][1][l] = v + (1.0 as f16);
+          dw[sg][2][l] = v + (2.0 as f16);
+          dw[sg][3][l] = v + (3.0 as f16);
+        }
+      }
+      for sg in 0..4 across subgroups {
+        for l in 0..32 across lanes {
+          out[sg * 32 + l] = (dw[sg][0][l] as f32) + (dw[sg][1][l] as f32) + (dw[sg][2][l] as f32) + (dw[sg][3][l] as f32);
+        }
+      }
+    }
+  }
+  return;
+}
+
+pub fn wrapping_shared_index_is_not_split(out : &mut Tensor<f32, [32], Memory::HBM>, idx_in : &Tensor<i32, [32], Memory::HBM>, neg_in : &Tensor<i32, [32], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let mut tile = unsafe { Tensor<f32, [2, 32], Memory::SMEM>::uninit() };
+      for l in 0..32 across lanes(32) {
+        tile[0][l] = (l + 10) as f32;
+        tile[1][l] = (l + 50) as f32;
+      }
+      for l in 0..32 across lanes(32) {
+        // `idx_in[l]` is `i32::MIN`, so `x + i32::MIN` wraps to `0`, and `neg_in[l]` is `-128`,
+        // so `neg + 128` shifts to `0`. Neither may split into an out-of-bounds base pointer plus
+        // a separate subscript.
+        let min_i32 : i32 = -2147483647 - 1;
+        let x = idx_in[l];
+        let a = tile[0][x + min_i32];
+        let neg = neg_in[l];
+        let b = tile[1][neg + 128];
+        out[l] = a + b;
+      }
+    }
+  }
+  return;
+}
+
+fn main() -> i32 {
+  let mut hx = Tensor<f16, [128]>::fill(0.0 as f16);
+  for i in 0..128 {
+    hx[i] = i as f16;
+  }
+  let x = transfer(hx, Memory::HBM);
+  let mut out = transfer(Tensor<f32, [128]>::fill(0.0), Memory::HBM);
+  let mut reg = transfer(Tensor<f32, [128]>::fill(0.0), Memory::HBM);
+  let hidx = Tensor<i32, [32]>::fill(-2147483647 - 1);
+  let idx_in = transfer(hidx, Memory::HBM);
+  let hneg = Tensor<i32, [32]>::fill(-128);
+  let neg_in = transfer(hneg, Memory::HBM);
+  let mut wrap = transfer(Tensor<f32, [32]>::fill(0.0), Memory::HBM);
+  strided_3d_shared_tile(&mut out, &x);
+  lane_own_constant_slots(&mut reg, &x);
+  wrapping_shared_index_is_not_split(&mut wrap, &idx_in, &neg_in);
+  let h = transfer(out, Memory::CPU_DRAM);
+  let r = transfer(reg, Memory::CPU_DRAM);
+  let w = transfer(wrap, Memory::CPU_DRAM);
+  println!("sums: {} {} {} reg: {} {} {} wrap: {}", h[0] as i32, h[1] as i32, h[127] as i32, r[0] as i32, r[1] as i32, r[127] as i32, w[0] as i32);
+  return 0;
+}

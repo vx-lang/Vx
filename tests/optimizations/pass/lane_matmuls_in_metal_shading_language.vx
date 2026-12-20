@@ -13,20 +13,25 @@
 // columns of `a[w]` take three steps of 8.
 // CHECK-LABEL: kernel void f32_tiles(
 // CHECK: simdgroup_float8x8 [[C:mm[0-9]+]][2];
+// CHECK-NEXT: #pragma clang loop unroll(full)
 // CHECK-NEXT: for (int i = 0; i < 2; i++)
 // CHECK-NEXT: for (int j = 0; j < 1; j++)
 // CHECK-NEXT: simdgroup_load([[C]][i * 1 + j], [[ACC:vx_npu_kernel_[0-9]+_smem_[0-9]+]] + {{o[0-9]+}} + i * 8 * (ulong)8 + j * 8, (ulong)8);
+// CHECK-NEXT: #pragma clang loop unroll(full)
 // CHECK-NEXT: for (int k = 0; k < 24; k += 8) {
 // CHECK-NEXT: simdgroup_float8x8 [[A:ma[0-9]+]][2];
 // CHECK-NEXT: simdgroup_float8x8 [[B:mb[0-9]+]][1];
+// CHECK-NEXT: #pragma clang loop unroll(full)
 // CHECK-NEXT: for (int i = 0; i < 2; i++)
 // CHECK-NEXT: simdgroup_load([[A]][i], {{vx_npu_kernel_[0-9]+_smem_[0-9]+}} + {{o[0-9]+}} + i * 8 * (ulong)24 + k, (ulong)24);
 // CHECK-NEXT: for (int j = 0; j < 1; j++)
 // CHECK-NEXT: simdgroup_load([[B]][j], {{vx_npu_kernel_[0-9]+_smem_[0-9]+}} + {{o[0-9]+}} + k * (ulong)8 + j * 8, (ulong)8);
+// CHECK-NEXT: #pragma clang loop unroll(full)
 // CHECK-NEXT: for (int i = 0; i < 2; i++)
 // CHECK-NEXT: for (int j = 0; j < 1; j++)
 // CHECK-NEXT: simdgroup_multiply_accumulate([[C]][i * 1 + j], [[A]][i], [[B]][j], [[C]][i * 1 + j]);
 // CHECK-NEXT: }
+// CHECK-NEXT: #pragma clang loop unroll(full)
 // CHECK-NEXT: for (int i = 0; i < 2; i++)
 // CHECK-NEXT: for (int j = 0; j < 1; j++)
 // CHECK-NEXT: simdgroup_store([[C]][i * 1 + j], [[ACC]] + {{o[0-9]+}} + i * 8 * (ulong)8 + j * 8, (ulong)8);
@@ -69,9 +74,11 @@ pub fn f32_tiles(out : &mut Tensor<f32, [2, 16, 8], Memory::HBM>) -> void {
 // f16 tiles with no `+`: the pieces start from 0, and the tiles are `simdgroup_half8x8`.
 // CHECK-LABEL: kernel void f16_tiles(
 // CHECK: simdgroup_float8x8 [[C:mm[0-9]+]][2];
+// CHECK-NEXT: #pragma clang loop unroll(full)
 // CHECK-NEXT: for (int i = 0; i < 2; i++)
 // CHECK-NEXT: for (int j = 0; j < 1; j++)
 // CHECK-NEXT: [[C]][i * 1 + j] = simdgroup_float8x8(0);
+// CHECK-NEXT: #pragma clang loop unroll(full)
 // CHECK-NEXT: for (int k = 0; k < 16; k += 8) {
 // CHECK-NEXT: simdgroup_half8x8 {{ma[0-9]+}}[2];
 // CHECK-NEXT: simdgroup_half8x8 {{mb[0-9]+}}[1];

@@ -1,0 +1,83 @@
+//===- apple_gpu_negative_stride_shared_view_is_not_split.vx -----*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// On the Apple GPU, `splitSharedOffsets` must not peel a positive constant offset out of a
+// shared-memory `reinterpret_cast` view with a negative stride or an unproven-non-negative dynamic
+// index, because forming `(tile + (-tid))[63]` or `(tile + neg)[32]` creates an out-of-bounds
+// pointer before the shared-memory allocation.
+//
+// RUN: vxc %s --host default --machine fleet/m4-uma.vx --emit-msl -o %t.metal
+// RUN: FileCheck %s --check-prefix=MSL --input-file=%t.metal
+// RUN: vxc %s --legacy-codegen --host default --machine fleet/m4-uma.vx --emit-msl -o %t.ast.metal
+// RUN: FileCheck %s --check-prefix=MSL --input-file=%t.ast.metal
+//
+// MSL-LABEL: kernel void reversed_shared_view(
+// MSL: threadgroup int [[RT:vx_npu_kernel_[0-9]+_smem_0]][64];
+// MSL: const int [[RO:o[0-9]+]] = 0 + 63;
+// MSL-NOT: [63]
+// MSL: ([[RT]] + [[RO]] + {{v[0-9]+}} * -1)[0]
+// MSL: return;
+//
+// MSL-LABEL: kernel void negative_index_into_offset_view(
+// MSL: threadgroup int [[NT:vx_npu_kernel_[0-9]+_smem_0]][64];
+// MSL: const int [[NO:o[0-9]+]] = 0 + 32;
+// MSL-NOT: [32]
+// MSL: ([[NT]] + [[NO]] + {{v[0-9]+}} * 1)[0]
+// MSL: return;
+
+pub fn reversed_shared_view(out : &mut Tensor<i32, [?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for b in 0..1 across blocks {
+      let mut t = unsafe { Tensor<i32, [64], Memory::SMEM>::uninit() };
+      let _d = unsafe {
+        mlir!(threads : 64, inputs : (%t = &mut t : memref<64xi32, 3>, %o = out : memref<?xi32>), returns : i32, dialects : ["arith", "memref", "gpu", "scf"], ensures : [writes_only(t), writes_only(out[0..64])]) {
+          %tid = gpu.thread_id x
+          %ti = arith.index_cast %tid : index to i32
+          memref.store %ti, %t[%tid] : memref<64xi32, 3>
+          gpu.barrier
+          %c0 = arith.constant 0 : index
+          %c1 = arith.constant 1 : index
+          %c64 = arith.constant 64 : index
+          %rev = memref.reinterpret_cast %t to offset: [63], sizes: [64], strides: [-1] : memref<64xi32, 3> to memref<64xi32, strided<[-1], offset: 63>, 3>
+          scf.for %i = %c0 to %c64 step %c1 {
+            %v = memref.load %rev[%i] : memref<64xi32, strided<[-1], offset: 63>, 3>
+            memref.store %v, %o[%i] : memref<?xi32>
+          }
+          macro.yield %ti : i32
+        }
+      };
+    }
+  }
+  return;
+}
+
+pub fn negative_index_into_offset_view(out : &mut Tensor<i32, [?], Memory::HBM>, idx : &Tensor<i32, [?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for b in 0..1 across blocks {
+      let mut t = unsafe { Tensor<i32, [64], Memory::SMEM>::uninit() };
+      let _d = unsafe {
+        mlir!(threads : 64, inputs : (%t = &mut t : memref<64xi32, 3>, %o = out : memref<?xi32>, %idx = idx : memref<?xi32>), returns : i32, dialects : ["arith", "memref", "gpu"], ensures : [writes_only(t), writes_only(out[0..64])]) {
+          %tid = gpu.thread_id x
+          %ti = arith.index_cast %tid : index to i32
+          memref.store %ti, %t[%tid] : memref<64xi32, 3>
+          gpu.barrier
+          %raw = memref.load %idx[%tid] : memref<?xi32>
+          %i = arith.index_cast %raw : i32 to index
+          %off = memref.reinterpret_cast %t to offset: [32], sizes: [32], strides: [1] : memref<64xi32, 3> to memref<32xi32, strided<[1], offset: 32>, 3>
+          %v = memref.load %off[%i] : memref<32xi32, strided<[1], offset: 32>, 3>
+          memref.store %v, %o[%tid] : memref<?xi32>
+          macro.yield %v : i32
+        }
+      };
+    }
+  }
+  return;
+}
+
+fn main() -> i32 {
+  return 0;
+}

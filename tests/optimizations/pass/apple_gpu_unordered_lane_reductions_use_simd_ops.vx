@@ -1,0 +1,237 @@
+//===- apple_gpu_unordered_lane_reductions_use_simd_ops.vx -------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// On the Apple GPU, `lanes::sum_unordered` and `lanes::max_unordered` emit `simd_sum` and
+// `simd_max` instead of shuffle trees, for both subgroup and block reductions and for both
+// register-kept and shared-memory inputs. Ordered `lanes::sum` and `lanes::max` keep their
+// shuffle trees (`simd_shuffle_xor` and `simd_shuffle_down`).
+//
+// RUN: vxc %s --host default --machine fleet/m4-uma.vx --emit-msl -o %t.metal
+// RUN: FileCheck %s --check-prefix=MSL --input-file=%t.metal
+// RUN: vxc %s --legacy-codegen --host default --machine fleet/m4-uma.vx --emit-msl -o %t.ast.metal
+// RUN: FileCheck %s --check-prefix=MSL --input-file=%t.ast.metal
+// RUN: vxc %s --host default --machine fleet/m4-uma.vx --run 2>&1 | FileCheck %s --check-prefix=OUT --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen --host default --machine fleet/m4-uma.vx --run 2>&1 | FileCheck %s --check-prefix=OUT --implicit-check-not=Error
+//
+// MSL-LABEL: kernel void ordered_subgroup(
+// MSL-NOT: simd_sum(
+// MSL-NOT: simd_max(
+// MSL: simd_shuffle_xor(
+// MSL: simd_shuffle_down(
+// MSL-NOT: simd_sum(
+// MSL-NOT: simd_max(
+// MSL: return;
+//
+// MSL-LABEL: kernel void unordered_block(
+// MSL-NOT: simd_shuffle
+// MSL: simd_sum(
+// MSL: simd_sum(
+// MSL-NOT: simd_shuffle
+// MSL: simd_max(
+// MSL: simd_max(
+// MSL-NOT: simd_shuffle
+// MSL: return;
+//
+// MSL-LABEL: kernel void unordered_from_smem(
+// MSL-NOT: simd_shuffle
+// MSL: simd_sum(
+// MSL-NOT: simd_shuffle
+// MSL: simd_max(
+// MSL-NOT: simd_shuffle
+// MSL: return;
+//
+// MSL-LABEL: kernel void unordered_full_subgroup(
+// MSL-NOT: threadgroup float
+// MSL-NOT: simd_shuffle
+// MSL: simd_sum(
+// MSL-NOT: simd_shuffle
+// MSL: simd_max(
+// MSL-NOT: simd_shuffle
+// MSL: return;
+//
+// MSL-LABEL: kernel void unordered_partial_subgroup(
+// MSL-NOT: simd_shuffle_xor
+// MSL-NOT: simd_shuffle_down
+// MSL: simd_sum(
+// MSL-NOT: simd_shuffle_xor
+// MSL-NOT: simd_shuffle_down
+// MSL: simd_max(
+// MSL-NOT: simd_shuffle_xor
+// MSL-NOT: simd_shuffle_down
+// MSL: return;
+//
+// OUT: {{^}}full: 496 31 partial0: 0 -inf partial10: 45 9 partial32: 496 31 smem: 496 31 block: 2016 63 ordered: 496 31{{$}}
+
+pub fn ordered_subgroup(out : &mut Tensor<f32, [2], Memory::HBM>, x : &Tensor<f32, [32], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let mut tmp = unsafe { Tensor<f32, [32], Memory::SMEM>::uninit() };
+      for sg in 0..1 across subgroups {
+        for l in 0..32 across lanes {
+          tmp[l] = x[l];
+        }
+        let s = lanes::sum(&tmp, 32);
+        let m = lanes::max(&tmp, 32);
+        for l in 0..32 across lanes {
+          if l == 0 {
+            out[0] = s;
+            out[1] = m;
+          }
+        }
+      }
+    }
+  }
+  return;
+}
+
+pub fn unordered_block(out : &mut Tensor<f32, [2], Memory::HBM>, x : &Tensor<f32, [64], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let mut part = unsafe { Tensor<f32, [64], Memory::SMEM>::uninit() };
+      for l in 0..64 across lanes {
+        part[l] = x[l];
+      }
+      let s = lanes::sum_unordered(&part, 64);
+      let m = lanes::max_unordered(&part, 64);
+      for l in 0..64 across lanes {
+        if l == 0 {
+          out[0] = s;
+          out[1] = m;
+        }
+      }
+    }
+  }
+  return;
+}
+
+pub fn unordered_from_smem(out : &mut Tensor<f32, [2], Memory::HBM>, x : &Tensor<f32, [32], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let mut buf = unsafe { Tensor<f32, [1, 32], Memory::SMEM>::uninit() };
+      for sg in 0..1 across subgroups {
+        for l in 0..32 across lanes {
+          buf[sg][l] = x[l];
+        }
+        let s = lanes::sum_unordered(&buf[sg], 32);
+        let m = lanes::max_unordered(&buf[sg], 32);
+        for l in 0..32 across lanes {
+          // Cross-lane read keeps `buf` in shared memory instead of lane registers.
+          let peer = buf[sg][(l + 1) % 32];
+          if l == 0 {
+            out[0] = s + peer - peer;
+            out[1] = m;
+          }
+        }
+      }
+    }
+  }
+  return;
+}
+
+pub fn unordered_full_subgroup(out : &mut Tensor<f32, [2], Memory::HBM>, x : &Tensor<f32, [32], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let mut tmp = unsafe { Tensor<f32, [32], Memory::SMEM>::uninit() };
+      for sg in 0..1 across subgroups {
+        for l in 0..32 across lanes {
+          tmp[l] = x[l];
+        }
+        let s = lanes::sum_unordered(&tmp, 32);
+        let m = lanes::max_unordered(&tmp, 32);
+        for l in 0..32 across lanes {
+          if l == 0 {
+            out[0] = s;
+            out[1] = m;
+          }
+        }
+      }
+    }
+  }
+  return;
+}
+
+pub fn unordered_partial_subgroup(out : &mut Tensor<f32, [2], Memory::HBM>, x : &Tensor<f32, [32], Memory::HBM>, n : i32) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let mut tmp = unsafe { Tensor<f32, [32], Memory::SMEM>::uninit() };
+      for sg in 0..1 across subgroups {
+        for l in 0..32 across lanes {
+          tmp[l] = x[l];
+        }
+        let s = lanes::sum_unordered(&tmp, n);
+        let m = lanes::max_unordered(&tmp, n);
+        for l in 0..32 across lanes {
+          if l == 0 {
+            out[0] = s;
+            out[1] = m;
+          }
+        }
+      }
+    }
+  }
+  return;
+}
+
+fn main() -> i32 {
+  let mut hx32 = Tensor<f32, [32]>::fill(0.0);
+  for i in 0..32 {
+    hx32[i] = i as f32;
+  }
+  let mut hx64 = Tensor<f32, [64]>::fill(0.0);
+  for i in 0..64 {
+    hx64[i] = i as f32;
+  }
+  let x32 = transfer(hx32, Memory::HBM);
+  let x64 = transfer(hx64, Memory::HBM);
+
+  let mut o_full = transfer(Tensor<f32, [2]>::fill(0.0), Memory::HBM);
+  unordered_full_subgroup(&mut o_full, &x32);
+  let h_full = transfer(o_full, Memory::CPU_DRAM);
+
+  let mut o_p0 = transfer(Tensor<f32, [2]>::fill(0.0), Memory::HBM);
+  unordered_partial_subgroup(&mut o_p0, &x32, 0);
+  let h_p0 = transfer(o_p0, Memory::CPU_DRAM);
+
+  let mut o_p10 = transfer(Tensor<f32, [2]>::fill(0.0), Memory::HBM);
+  unordered_partial_subgroup(&mut o_p10, &x32, 10);
+  let h_p10 = transfer(o_p10, Memory::CPU_DRAM);
+
+  let mut o_p32 = transfer(Tensor<f32, [2]>::fill(0.0), Memory::HBM);
+  unordered_partial_subgroup(&mut o_p32, &x32, 32);
+  let h_p32 = transfer(o_p32, Memory::CPU_DRAM);
+
+  let mut o_smem = transfer(Tensor<f32, [2]>::fill(0.0), Memory::HBM);
+  unordered_from_smem(&mut o_smem, &x32);
+  let h_smem = transfer(o_smem, Memory::CPU_DRAM);
+
+  let mut o_blk = transfer(Tensor<f32, [2]>::fill(0.0), Memory::HBM);
+  unordered_block(&mut o_blk, &x64);
+  let h_blk = transfer(o_blk, Memory::CPU_DRAM);
+
+  let mut o_ord = transfer(Tensor<f32, [2]>::fill(0.0), Memory::HBM);
+  ordered_subgroup(&mut o_ord, &x32);
+  let h_ord = transfer(o_ord, Memory::CPU_DRAM);
+
+  println!(
+    "full: {} {} partial0: {} {} partial10: {} {} partial32: {} {} smem: {} {} block: {} {} ordered: {} {}",
+    h_full[0] as i32,
+    h_full[1] as i32,
+    h_p0[0] as i32,
+    h_p0[1],
+    h_p10[0] as i32,
+    h_p10[1] as i32,
+    h_p32[0] as i32,
+    h_p32[1] as i32,
+    h_smem[0] as i32,
+    h_smem[1] as i32,
+    h_blk[0] as i32,
+    h_blk[1] as i32,
+    h_ord[0] as i32,
+    h_ord[1] as i32
+  );
+  return 0;
+}
