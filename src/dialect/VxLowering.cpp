@@ -15478,7 +15478,7 @@ struct NormalizeStackBuffersPass
       // and means it.
       if (alloca.getAlignment().value_or(0) < kMallocAlignment)
         alloca.setAlignment(kMallocAlignment);
-      if (alloca->getBlock() == &entry)
+      if (alloca->getBlock() == &entry && alloca->getPrevNode() == nullptr)
         return;
       if (!alloca->getOperands().empty())
         return; // a run-time extent: its operand may not reach the entry block
@@ -15490,7 +15490,7 @@ struct NormalizeStackBuffersPass
 
     llvm::SmallVector<LLVM::AllocaOp, 8> llvmToHoist;
     func.walk([&](LLVM::AllocaOp alloca) {
-      if (alloca->getBlock() == &entry)
+      if (alloca->getBlock() == &entry && alloca->getPrevNode() == nullptr)
         return;
       // Only from a block of the function's own body: a slot inside a region
       // op, such as a parallel loop, needs one copy per thread.

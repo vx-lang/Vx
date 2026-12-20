@@ -1,0 +1,73 @@
+//===- struct_local_before_an_inlined_call_keeps_one_lifetime.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A struct local declared after a call must get its stack slot before that call. LLVM inlines
+// `make_buf` at -O2 and duplicates code after the call into both exits; if the slot is after the
+// call, it is duplicated too and the two slots are merged with a phi. The lifetime end then names
+// the phi, not an alloca, and LLVM's verifier rejects the module (Vx#5475).
+//
+// `pick` writes a nested struct field, so the default code generator falls back to the AST path
+// that emitted the late slot. Both RUN lines must compile and run.
+//
+// RUN: env -u VX_NO_AST_FALLBACK vxc %s -O2 2>/dev/null | FileCheck %s
+// RUN: vxc %s --legacy-codegen -O2 2>/dev/null | FileCheck %s
+// CHECK: {{^}}6 1{{$}}
+
+import std::vec;
+
+struct Point {
+  x : i64,
+  y : i64,
+}
+
+struct Holder {
+  p : Point,
+}
+
+fn pick(flag : bool) -> Holder {
+  let mut h = Holder { p : Point { x : 0, y : 0 } };
+  h.p = if flag { Point { x : 1, y : 2 } } else { Point { x : 3, y : 4 } };
+  return h;
+}
+
+// Long enough that vxc does not inline it, and LLVM does.
+fn make_buf(n : i32) -> Vec<u8> {
+  let mut cap = n;
+  if cap < 0 {
+    cap = 0;
+  }
+  if cap > 1048576 {
+    cap = 1048576;
+  }
+  if cap > 524288 {
+    cap = 524288;
+  }
+  if cap > 262144 {
+    cap = 262144;
+  }
+  if cap > 131072 {
+    cap = 131072;
+  }
+  if cap > 65536 {
+    cap = 65536;
+  }
+  return Vec<u8>::with_capacity(cap);
+}
+
+fn fill(n : i32) -> i32 {
+  let mut buf = make_buf(n);
+  for _i in 0..n {
+    buf.push(65u8);
+  }
+  return buf.len();
+}
+
+fn main() -> i32 {
+  let h = pick(true);
+  println!("{} {}", fill(6), h.p.x);
+  return 0;
+}
