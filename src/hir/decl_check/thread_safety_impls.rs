@@ -64,11 +64,7 @@ impl TypeChecker<'_> {
                         None,
                     );
                 }
-                (None, true)
-                    if ThreadTrait::ALL
-                        .iter()
-                        .any(|t| t.name() == trait_name.as_ref()) =>
-                {
+                (None, true) if ThreadTrait::is_plain_name(&trait_name) => {
                     self.errors.error_with_code(
                         crate::diagnostic::DiagnosticCode::E3054,
                         format!(

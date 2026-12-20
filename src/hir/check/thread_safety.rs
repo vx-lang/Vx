@@ -30,11 +30,14 @@ impl ThreadTrait {
     pub(crate) const ALL: [Self; 3] = [Self::Send, Self::Sync, Self::Owned];
 
     pub(crate) fn index(self) -> usize {
-        match self {
-            Self::Send => 0,
-            Self::Sync => 1,
-            Self::Owned => 2,
-        }
+        Self::ALL
+            .iter()
+            .position(|&t| t == self)
+            .expect("every ThreadTrait is in ALL")
+    }
+
+    pub(crate) fn is_plain_name(name: &str) -> bool {
+        Self::ALL.iter().any(|t| t.name() == name)
     }
 
     /// The name that `core::marker` declares. When a program declares the same name, the

@@ -5,14 +5,16 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// The program declares only `Sync`, not `Send` or `Owned`. The library renames `Sync`, and
-// keeps `Send` and `Owned` under their plain names. Moving an `Arc` into a task needs both:
-// `Arc`'s `Send` impl keeps its plain name, and its `T : Sync` bound uses the renamed trait.
+// The program declares only `Sync`, not `Send` or `Owned`. The compiler renames the library's
+// `Sync`, and keeps `Send` and `Owned` under their plain names. One task moves an `Arc` (plain
+// `Send` impl with renamed `T : Sync` bound), and a second task reads an `Arc` (renamed `Sync`
+// impl).
 //
 // RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 // RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
 // RUN: vxc %s -j 2 2>&1 | FileCheck %s --implicit-check-not=Error
 // CHECK: {{^}}sync 4, task got 9{{$}}
+// CHECK: {{^}}read 9{{$}}
 import std::sync::arc;
 
 struct Sync {
@@ -32,6 +34,11 @@ fn main() -> i32 {
   tasks {
     spawn {
       show(s.v, copy);
+    };
+  };
+  tasks {
+    spawn {
+      println!("read {}", *shared.get());
     };
   };
   return 0;

@@ -6,7 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 // The program declares its own trait `Send`. It is not the library's `Send`, so its impl does
-// not need `unsafe`. A task can still read an `Arc`.
+// not need `unsafe` and a generic bound `T : Send` resolves to it. A task can still read an `Arc`.
 //
 // RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 // RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
@@ -29,6 +29,10 @@ impl Send for Letter {
   }
 }
 
+fn dispatch<T : Send>(x : &T) -> i64 {
+  return x.post();
+}
+
 fn main() -> i32 {
   let shared = Arc<i64>::new(5);
   tasks {
@@ -39,6 +43,6 @@ fn main() -> i32 {
   let letter = Letter {
     stamps : 3
   };
-  println!("letter {}", letter.post());
+  println!("letter {}", dispatch(&letter));
   return 0;
 }

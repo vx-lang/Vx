@@ -5,7 +5,8 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// Writes `impl Send` with no `unsafe`, which is an error. The library's `Send` is the trait here.
+// This module writes `impl Send` with no `unsafe`, which is an error. The library's `Send` is
+// the trait here.
 import core::marker;
 
 pub struct Handle {
