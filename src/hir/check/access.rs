@@ -593,6 +593,26 @@ impl<'a> TypeChecker<'a> {
                             None => decl.ty.clone(),
                         };
                     }
+                    // A `const` of a library that the program links through its `.vxlib`. The
+                    // interface holds its value. The level check reports a `const` that is not
+                    // `pub`.
+                    if let Some(c) = self.worker.global.registry.consts.get(name.as_ref()) {
+                        if let Ok(value) = &c.value {
+                            *expr = match c.ty {
+                                ElementType::Bool => Expr::Identifier(IdentifierExpr {
+                                    name: value.clone(),
+                                    span,
+                                }),
+                                _ => Expr::Number(NumberExpr {
+                                    written: None,
+                                    value: value.clone(),
+                                    ty: Some(c.ty.clone()),
+                                    span,
+                                }),
+                            };
+                            return self.check_expr_type_flag(expr, consume);
+                        }
+                    }
                     if name.as_ref() == "main" {
                         self.refuse_a_use_of_main(&span);
                         return Type::Unknown;

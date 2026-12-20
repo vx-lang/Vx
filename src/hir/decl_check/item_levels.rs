@@ -397,6 +397,9 @@ fn type_item<'e>(
             linked: false,
         });
     }
+    if let Some(t) = registry.traits.get(name) {
+        return Some(linked("trait", &t.level));
+    }
     let mi: &dyn crate::registry::ModuleInterface = registry;
     let gid = mi.resolve_unique_nominal(name)?;
     registry
@@ -454,6 +457,14 @@ impl Reach<'_, '_> {
                     level: c.visibility,
                     file: c.file.as_ref(),
                     linked: false,
+                };
+                self.refuse(&w, &item);
+            } else if let Some(c) = self.registry.consts.get(&w.name) {
+                let item = Item {
+                    kind: "const",
+                    level: c.level.visibility,
+                    file: c.level.file.as_ref(),
+                    linked: true,
                 };
                 self.refuse(&w, &item);
             }

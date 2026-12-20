@@ -13,13 +13,14 @@
 // Items are matched by name. An item's GID includes a hash of the path the library was compiled
 // from, so one library built in two directories has two sets of GIDs.
 //
-// Only a `pub` function, method, struct or enum is API, because a program can call or name no
-// other item through a `.vxlib`. A change to any other item is no change to the interface.
+// Only a `pub` function, method, struct, enum, trait or constant is API, because a program can
+// call or name no other item through a `.vxlib`. A change to any other item is no change to the
+// interface.
 //
 //===----------------------------------------------------------------------===//
 
 use crate::gid::{TypeId, Visibility};
-use crate::registry::{FnSig, ImmutableGlobalRegistry, StructFields};
+use crate::registry::{ConstSig, FnSig, ImmutableGlobalRegistry, StructFields, TraitSig};
 use crate::symbol::Symbol;
 use crate::syntax::ElementType;
 use std::collections::BTreeMap;
@@ -73,8 +74,8 @@ impl ApiDiff {
 }
 
 /// What a `.vxlib` does not hold, so a comparison cannot see a change to it.
-pub const NOT_COMPARED: &str =
-    "traits, enums whose variants carry data, constants, and the bounds of generic parameters";
+pub const NOT_COMPARED: &str = "enums whose variants carry data, a float constant that is not a \
+                                 literal, and the bounds of generic parameters";
 
 /// Read the interface that `vxc --emit-interface` wrote to `path`.
 pub fn read_interface(path: &Path) -> Result<ImmutableGlobalRegistry, String> {
@@ -92,7 +93,16 @@ pub fn diff(old: &ImmutableGlobalRegistry, new: &ImmutableGlobalRegistry) -> Api
     compare_functions(&mut diff, "method", &methods(old), &methods(new));
     compare_structs(&mut diff, &structs(old), &structs(new));
     compare_enums(&mut diff, &enums(old), &enums(new));
+    compare_traits(&mut diff, &by_name(&old.traits), &by_name(&new.traits));
+    compare_consts(&mut diff, &by_name(&old.consts), &by_name(&new.consts));
     diff
+}
+
+fn by_name<T>(table: &rustc_hash::FxHashMap<Symbol, T>) -> BTreeMap<String, &T> {
+    table
+        .iter()
+        .map(|(name, t)| (name.to_string(), t))
+        .collect()
 }
 
 fn functions(r: &ImmutableGlobalRegistry) -> BTreeMap<String, &FnSig> {
@@ -365,6 +375,171 @@ fn compare_enums(
         match old.get(name) {
             None => diff.push(Bump::Minor, format!("enum `{name}` was added")),
             Some((_, false)) => diff.push(Bump::Minor, format!("enum `{name}` became `pub`")),
+            Some(_) => {}
+        }
+    }
+}
+
+fn compare_traits(
+    diff: &mut ApiDiff,
+    old: &BTreeMap<String, &TraitSig>,
+    new: &BTreeMap<String, &TraitSig>,
+) {
+    let public = |t: &TraitSig| t.level.visibility == Visibility::Public;
+    let signature = |m: &crate::registry::TraitMethodSig| {
+        let params: Vec<String> = m.params.iter().map(|t| t.to_string()).collect();
+        format!("fn({}) -> {}", params.join(", "), m.ret_ty)
+    };
+    for (name, old_trait) in old.iter().filter(|(_, t)| public(t)) {
+        let Some(new_trait) = new.get(name) else {
+            diff.push(Bump::Major, format!("trait `{name}` was removed"));
+            continue;
+        };
+        if !public(new_trait) {
+            diff.push(Bump::Major, format!("trait `{name}` is no longer `pub`"));
+            continue;
+        }
+        if old_trait.generics != new_trait.generics {
+            let list = |t: &TraitSig| {
+                let names: Vec<&str> = t.generics.iter().map(|g| g.as_ref()).collect();
+                names.join(", ")
+            };
+            diff.push(
+                Bump::Major,
+                format!(
+                    "trait `{name}` changed its type parameters from `<{}>` to `<{}>`",
+                    list(old_trait),
+                    list(new_trait)
+                ),
+            );
+        }
+        for assoc in (old_trait.assoc_types.iter()).filter(|a| !new_trait.assoc_types.contains(a)) {
+            diff.push(
+                Bump::Major,
+                format!("associated type `{name}::{assoc}` was removed"),
+            );
+        }
+        // Each impl in another package must bind a new associated type.
+        for assoc in (new_trait.assoc_types.iter()).filter(|a| !old_trait.assoc_types.contains(a)) {
+            diff.push(
+                Bump::Major,
+                format!("trait `{name}` has a new associated type `{assoc}`, which each impl must now bind"),
+            );
+        }
+        let methods = |t: &'_ TraitSig| -> BTreeMap<String, crate::registry::TraitMethodSig> {
+            (t.methods.iter())
+                .map(|m| (m.name.to_string(), m.clone()))
+                .collect()
+        };
+        let (old_methods, new_methods) = (methods(old_trait), methods(new_trait));
+        for (method, old_m) in &old_methods {
+            let Some(new_m) = new_methods.get(method) else {
+                diff.push(
+                    Bump::Major,
+                    format!("method `{name}::{method}` was removed"),
+                );
+                continue;
+            };
+            if signature(old_m) != signature(new_m) {
+                diff.push(
+                    Bump::Major,
+                    format!(
+                        "method `{name}::{method}` changed from `{}` to `{}`",
+                        signature(old_m),
+                        signature(new_m)
+                    ),
+                );
+            }
+            match (old_m.has_default, new_m.has_default) {
+                (true, false) => diff.push(
+                    Bump::Major,
+                    format!("method `{name}::{method}` lost its default body, so each impl must now give it"),
+                ),
+                (false, true) => diff.push(
+                    Bump::Minor,
+                    format!("method `{name}::{method}` has a default body now"),
+                ),
+                _ => {}
+            }
+        }
+        // Each impl in another package must give a new method that has no default body.
+        for (method, new_m) in new_methods
+            .iter()
+            .filter(|(m, _)| !old_methods.contains_key(*m))
+        {
+            if new_m.has_default {
+                diff.push(
+                    Bump::Minor,
+                    format!("trait `{name}` has a new method `{method}` with a default body"),
+                );
+            } else {
+                diff.push(
+                    Bump::Major,
+                    format!(
+                        "trait `{name}` has a new method `{method}`, which each impl must now give"
+                    ),
+                );
+            }
+        }
+    }
+    for (name, _) in new.iter().filter(|(_, t)| public(t)) {
+        match old.get(name) {
+            None => diff.push(Bump::Minor, format!("trait `{name}` was added")),
+            Some(old_trait) if !public(old_trait) => {
+                diff.push(Bump::Minor, format!("trait `{name}` became `pub`"))
+            }
+            Some(_) => {}
+        }
+    }
+}
+
+fn compare_consts(
+    diff: &mut ApiDiff,
+    old: &BTreeMap<String, &ConstSig>,
+    new: &BTreeMap<String, &ConstSig>,
+) {
+    let public = |c: &ConstSig| c.level.visibility == Visibility::Public;
+    let value = |c: &ConstSig| match &c.value {
+        Ok(value) => value.to_string(),
+        Err(_) => "unknown".to_string(),
+    };
+    for (name, old_const) in old.iter().filter(|(_, c)| public(c)) {
+        let Some(new_const) = new.get(name) else {
+            diff.push(Bump::Major, format!("constant `{name}` was removed"));
+            continue;
+        };
+        if !public(new_const) {
+            diff.push(Bump::Major, format!("constant `{name}` is no longer `pub`"));
+            continue;
+        }
+        if old_const.ty != new_const.ty {
+            diff.push(
+                Bump::Major,
+                format!(
+                    "constant `{name}` changed its type from `{}` to `{}`",
+                    old_const.ty, new_const.ty
+                ),
+            );
+        } else if old_const.value != new_const.value {
+            // A program puts the value in its own code, so a program built with the old value
+            // keeps it.
+            diff.push(
+                Bump::Major,
+                format!(
+                    "constant `{name}` changed its value from `{}` to `{}`, and a program built \
+                     with the old value keeps it",
+                    value(old_const),
+                    value(new_const)
+                ),
+            );
+        }
+    }
+    for (name, _) in new.iter().filter(|(_, c)| public(c)) {
+        match old.get(name) {
+            None => diff.push(Bump::Minor, format!("constant `{name}` was added")),
+            Some(old_const) if !public(old_const) => {
+                diff.push(Bump::Minor, format!("constant `{name}` became `pub`"))
+            }
             Some(_) => {}
         }
     }

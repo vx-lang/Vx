@@ -54,6 +54,8 @@ pub fn pick(a : &i32, b : &i32) -> &i32 {
 fn half(n : i32) -> i32 {
   return n / 2;
 }
+
+pub const LIMIT : i32 = 10;
 ";
 
 /// Version 1 with `from` replaced by `to`.
@@ -440,6 +442,133 @@ fn a_trait_method_with_a_new_return_type_needs_a_major_release() {
         "major",
         "major  method `Point::size` changed from `fn(&Point) -> i32` to `fn(&Point) -> i64`",
     );
+    assert_reports(
+        &output,
+        "major",
+        "major  method `Measure::size` changed from `fn(&Self) -> i32` to `fn(&Self) -> i64`",
+    );
+}
+
+/// Each impl of the trait in another package must give a new method that has no default body.
+#[test]
+fn a_new_trait_method_needs_a_major_release() {
+    let new = changed(
+        "  fn size(self : &Self) -> i32;",
+        "  fn size(self : &Self) -> i32;\n  fn depth(self : &Self) -> i32;",
+    )
+    .replacen(
+        "    return self.x;\n  }\n}",
+        "    return self.x;\n  }\n\n  fn depth(self : &Point) -> i32 {\n    return 1;\n  }\n}",
+        1,
+    );
+    let output = api_diff("trait_method_added", LIBRARY, &new);
+    assert_reports(
+        &output,
+        "major",
+        "major  trait `Measure` has a new method `depth`, which each impl must now give",
+    );
+}
+
+/// An impl can leave out a method that has a default body, so the new method breaks no impl.
+#[test]
+fn a_new_trait_method_with_a_default_body_needs_a_minor_release() {
+    let new = changed(
+        "  fn size(self : &Self) -> i32;",
+        "  fn size(self : &Self) -> i32;\n  fn depth(self : &Self) -> i32 {\n    return 1;\n  }",
+    );
+    let output = api_diff("trait_default_added", LIBRARY, &new);
+    assert_reports(
+        &output,
+        "minor",
+        "minor  trait `Measure` has a new method `depth` with a default body",
+    );
+}
+
+/// An impl that relied on the default body must now give the method.
+#[test]
+fn a_trait_method_that_loses_its_default_body_needs_a_major_release() {
+    let with_default = changed(
+        "  fn size(self : &Self) -> i32;",
+        "  fn size(self : &Self) -> i32;\n  fn depth(self : &Self) -> i32 {\n    return 1;\n  }",
+    );
+    let new = with_default
+        .replacen(
+            "  fn depth(self : &Self) -> i32 {\n    return 1;\n  }",
+            "  fn depth(self : &Self) -> i32;",
+            1,
+        )
+        .replacen(
+            "    return self.x;\n  }\n}",
+            "    return self.x;\n  }\n\n  fn depth(self : &Point) -> i32 {\n    return 1;\n  }\n}",
+            1,
+        );
+    let output = api_diff("trait_default_lost", &with_default, &new);
+    assert_reports(
+        &output,
+        "major",
+        "major  method `Measure::depth` lost its default body, so each impl must now give it",
+    );
+}
+
+#[test]
+fn an_added_trait_needs_a_minor_release() {
+    let new = format!("{LIBRARY}\npub trait Paint {{\n  fn color(self : &Self) -> i32;\n}}\n");
+    let output = api_diff("trait_added", LIBRARY, &new);
+    assert_reports(&output, "minor", "minor  trait `Paint` was added");
+}
+
+#[test]
+fn an_added_constant_needs_a_minor_release() {
+    let new = format!("{LIBRARY}\npub const DEPTH : i64 = 3;\n");
+    let output = api_diff("const_added", LIBRARY, &new);
+    assert_reports(&output, "minor", "minor  constant `DEPTH` was added");
+}
+
+/// A program puts the value of a constant in its own code, so a program built with the old value
+/// keeps it.
+#[test]
+fn a_constant_with_a_new_value_needs_a_major_release() {
+    let new = changed(
+        "pub const LIMIT : i32 = 10;",
+        "pub const LIMIT : i32 = 2 * 6;",
+    );
+    let output = api_diff("const_value", LIBRARY, &new);
+    assert_reports(
+        &output,
+        "major",
+        "major  constant `LIMIT` changed its value from `10` to `12`, and a program built with the old value keeps it",
+    );
+}
+
+#[test]
+fn a_constant_with_a_new_type_needs_a_major_release() {
+    let new = changed("pub const LIMIT : i32 = 10;", "pub const LIMIT : i64 = 10;");
+    let output = api_diff("const_type", LIBRARY, &new);
+    assert_reports(
+        &output,
+        "major",
+        "major  constant `LIMIT` changed its type from `i32` to `i64`",
+    );
+}
+
+#[test]
+fn a_constant_that_loses_pub_needs_a_major_release() {
+    let new = changed("pub const LIMIT : i32 = 10;", "pkg const LIMIT : i32 = 10;");
+    let output = api_diff("const_loses_pub", LIBRARY, &new);
+    assert_reports(
+        &output,
+        "major",
+        "major  constant `LIMIT` is no longer `pub`",
+    );
+}
+
+/// A program can name no other constant of the library, so its value is not API.
+#[test]
+fn a_private_constant_with_a_new_value_needs_a_patch() {
+    let private = changed("pub const LIMIT : i32 = 10;", "const LIMIT : i32 = 10;");
+    let new = changed("pub const LIMIT : i32 = 10;", "const LIMIT : i32 = 11;");
+    let output = api_diff("private_const", &private, &new);
+    assert_reports(&output, "patch", "no change to the interface");
 }
 
 #[test]
@@ -450,6 +579,11 @@ fn a_trait_that_loses_pub_needs_a_major_release() {
         &output,
         "major",
         "major  method `Point::size` is no longer `pub`",
+    );
+    assert_reports(
+        &output,
+        "major",
+        "major  trait `Measure` is no longer `pub`",
     );
 }
 
