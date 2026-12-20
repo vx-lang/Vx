@@ -669,6 +669,28 @@ impl<'c> MeliorGenerator<'c> {
         is_any_memref(*ty)
     }
 
+    /// The `vx.owned_args` attribute of a `func.call_indirect` whose function takes `params`
+    /// after `skip` other arguments, such as a closure's environment: the arguments that the
+    /// function takes by value and frees.
+    pub(crate) fn owned_args_attr(
+        &self,
+        params: &[syntax::Type],
+        skip: usize,
+    ) -> Option<(melior::ir::Identifier<'c>, melior::ir::Attribute<'c>)> {
+        let owned: Vec<i32> = params
+            .iter()
+            .enumerate()
+            .filter(|(_, ty)| matches!(owned_tensor(ty), Some(None)))
+            .map(|(i, _)| i32::try_from(skip + i).expect("an argument number fits an i32"))
+            .collect();
+        (!owned.is_empty()).then(|| {
+            (
+                melior::ir::Identifier::new(self.context, "vx.owned_args"),
+                melior::ir::attribute::DenseI32ArrayAttribute::new(self.context, &owned).into(),
+            )
+        })
+    }
+
     /// Whether the innermost `spawn` region runs on a `spirv64` topology.
     pub(crate) fn in_spirv_region(&self) -> bool {
         self.spawn_arches

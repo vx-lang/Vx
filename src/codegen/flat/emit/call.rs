@@ -527,7 +527,8 @@ impl FnEmit<'_> {
             (None, None) if ret_ptr => Some(MlirTy::Ptr),
             (None, None) => return Err(crate::emitter_gap!()),
         };
-        let n = (ins.imm & !crate::hir::flatten::CALL_INDIRECT_VOID) as usize;
+        let n = (ins.imm & u64::from(u32::MAX)) as usize;
+        let owned = owned_args_attr(ins.imm >> crate::hir::flatten::CALL_INDIRECT_OWNED);
         if self.pending_args.len() < n {
             return Err(crate::emitter_gap!());
         }
@@ -559,13 +560,13 @@ impl FnEmit<'_> {
         if void {
             // MLIR forbids a result name on a call that returns nothing.
             self.body += &format!(
-                "  func.call_indirect {fc}({}) : {fnty}\n",
+                "  func.call_indirect {fc}({}){owned} : {fnty}\n",
                 arg_names.join(", ")
             );
             return Ok(());
         }
         self.body += &format!(
-            "  {nm} = func.call_indirect {fc}({}) : {fnty}\n",
+            "  {nm} = func.call_indirect {fc}({}){owned} : {fnty}\n",
             arg_names.join(", ")
         );
         self.names[idx] = nm;
@@ -578,4 +579,17 @@ impl FnEmit<'_> {
         }
         Ok(())
     }
+}
+
+/// The `vx.owned_args` attribute of a `func.call_indirect`: the arguments, one bit each in
+/// `mask`, that the callee takes by value and frees. Empty when there are none.
+fn owned_args_attr(mask: u64) -> String {
+    if mask == 0 {
+        return String::new();
+    }
+    let args: Vec<String> = (0..64)
+        .filter(|i| mask >> i & 1 == 1)
+        .map(|i: u32| i.to_string())
+        .collect();
+    format!(" {{vx.owned_args = array<i32: {}>}}", args.join(", "))
 }

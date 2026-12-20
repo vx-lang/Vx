@@ -129,6 +129,10 @@ pub fn ptr_gid() -> TypeId {
 /// argument count.
 pub const CALL_INDIRECT_VOID: u64 = 1 << 32;
 
+/// Bit `CALL_INDIRECT_OWNED + i` of the `imm` of a `CallIndirect` is set when the callee takes
+/// its argument `i` by value, and so frees it.
+pub const CALL_INDIRECT_OWNED: u32 = 33;
+
 /// The stable GID of a concrete data-carrying enum (`Option<i32>`).
 /// The hash includes the declaration ID, type arguments, and placement.
 /// Signatures and bodies use the same ID for an instance.
@@ -7479,14 +7483,28 @@ impl<'r> Lowerer<'r> {
         }
         // The return type comes from the callee's AST function type: a scalar, or a pointer
         // for a borrow, reference or raw pointer.
-        let ty = match callee_ty {
-            Type::Function(_, ret, _) | Type::Closure(_, ret) => ret.as_ref().clone(),
+        let (params, ty) = match callee_ty {
+            Type::Function(params, ret, _) | Type::Closure(params, ret) => {
+                (params, ret.as_ref().clone())
+            }
             _ => {
                 return Err(Decline::TypeNotModelled {
                     what: "an indirect callee that is not a function type",
                 })
             }
         };
+        let mut owned = 0u64;
+        for (i, param) in params.iter().enumerate() {
+            if matches!(crate::codegen::generator::owned_tensor(param), Some(None)) {
+                let bit = CALL_INDIRECT_OWNED as usize + usize::from(env.is_some()) + i;
+                if bit >= 64 {
+                    return Err(Decline::Unsupported {
+                        what: "a tensor taken by value late in a long list of arguments",
+                    });
+                }
+                owned |= 1 << bit;
+            }
+        }
         let void = crate::syntax::is_void_ty(&ty);
         // A `void` callee gives no value, and its statement drops the placeholder type.
         let ty = match &ty {
@@ -7503,7 +7521,12 @@ impl<'r> Lowerer<'r> {
         };
         let mut arg_regs: Vec<Register> = env.into_iter().collect();
         for arg in args {
-            arg_regs.push(self.lower_expr(arg)?.reg);
+            let reg = self.lower_expr(arg)?.reg;
+            // The callee frees it, so the end of the statement must not.
+            if owned >> (CALL_INDIRECT_OWNED as usize + arg_regs.len()) & 1 == 1 {
+                self.moved_args.insert(reg.0);
+            }
+            arg_regs.push(reg);
         }
         let argc = arg_regs.len() as u64;
         for reg in arg_regs {
@@ -7512,7 +7535,7 @@ impl<'r> Lowerer<'r> {
         let type_idx = TypeIdx(self.types.len() as u32);
         self.types.push(ty.gid());
         let reg = Register(self.code.len() as u32);
-        let imm = argc | if void { CALL_INDIRECT_VOID } else { 0 };
+        let imm = argc | if void { CALL_INDIRECT_VOID } else { 0 } | owned;
         self.code.push(HirInstruction::new(
             Opcode::CallIndirect,
             fnptr.reg,
