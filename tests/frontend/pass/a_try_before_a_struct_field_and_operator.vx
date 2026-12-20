@@ -1,0 +1,43 @@
+//===- a_try_before_a_struct_field_and_operator.vx - Vx Compiler *- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// A field of the value of `?` can be an operand of `+` without a false
+// "Unknown struct 'void'" error.
+
+import core::result;
+
+struct Noisy {
+  id : i32,
+}
+
+fn made(id : i32) -> Result<Noisy, i32> {
+  return Result<Noisy, i32>::Ok(Noisy {
+    id : id
+  });
+}
+
+fn value() -> Result<i32, i32> {
+  let s = made(10)?.id + 1;
+  return Result<i32, i32>::Ok(s);
+}
+
+// CHECK: 11{{$}}
+fn main() -> i32 {
+  let r = value();
+  let v = match r {
+    Result<i32, i32>::Ok(v) => {
+      v
+    }
+    Result<i32, i32>::Err(e) => {
+      e
+    }
+  };
+  println!("{}", v);
+  return 0;
+}
