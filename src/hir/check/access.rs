@@ -3518,6 +3518,8 @@ impl<'a> TypeChecker<'a> {
                         *t
                     }
                     Type::Borrow { inner: t, .. } => *t,
+                    // An `Unknown` value already has its error.
+                    Type::Unknown => Type::Unknown,
                     _ => {
                         self.errors
                             .push("Cannot dereference non-pointer type".to_string());

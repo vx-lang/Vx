@@ -1,0 +1,78 @@
+//===- a_match_on_an_enum_that_holds_a_reference.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// REQUIRES: flat-codegen
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=declined
+//
+// A `match` that binds the `&mut` inside an `Option` moves the `Option`, so it can run once.
+// After a new value, it can run again. A `&` inside an `Option` is copied, so two matches can
+// bind it. The legacy code generator cannot compile a `&mut i64` in an enum yet.
+import core::option;
+
+// CHECK: {{^}}one match: 1{{$}}
+fn one_match() -> void {
+  let mut x = 42i64;
+  let opt = Option<&mut i64>::Some(&mut x);
+  match opt {
+    Option<&mut i64>::Some(r) => {
+      *r = 1;
+    },
+    Option<&mut i64>::None() => {}
+  }
+  println!("one match: {}", x);
+}
+
+// CHECK: {{^}}a new value: 1 2{{$}}
+fn a_new_value() -> void {
+  let mut x = 42i64;
+  let mut y = 43i64;
+  let mut opt = Option<&mut i64>::Some(&mut x);
+  match opt {
+    Option<&mut i64>::Some(r) => {
+      *r = 1;
+    },
+    Option<&mut i64>::None() => {}
+  }
+  opt = Option<&mut i64>::Some(&mut y);
+  match opt {
+    Option<&mut i64>::Some(r) => {
+      *r = 2;
+    },
+    Option<&mut i64>::None() => {}
+  }
+  println!("a new value: {} {}", x, y);
+}
+
+// CHECK: {{^}}a shared reference: 5 5{{$}}
+fn a_shared_reference() -> void {
+  let x = 5i64;
+  let opt = Option<&i64>::Some(&x);
+  let a = match opt {
+    Option<&i64>::Some(r) => {
+      *r
+    },
+    Option<&i64>::None() => {
+      0
+    }
+  };
+  let b = match opt {
+    Option<&i64>::Some(r) => {
+      *r
+    },
+    Option<&i64>::None() => {
+      0
+    }
+  };
+  println!("a shared reference: {} {}", a, b);
+}
+
+fn main() -> i32 {
+  one_match();
+  a_new_value();
+  a_shared_reference();
+  return 0;
+}
