@@ -1460,6 +1460,20 @@ impl<'r> Lowerer<'r> {
         Ok(())
     }
 
+    /// End a `return` statement that gives `value`, if any. The returned expression can leave the
+    /// function through an inner `return`, as a closure body or a `comptime` block can. The
+    /// checker dropped each owner before that inner `return`, so the drops waiting for this outer
+    /// `return` never run.
+    fn finish_return(&mut self, value: Option<Val>) -> Lowered<()> {
+        if self.block_terminated() {
+            self.value_drops.clear();
+            return Ok(());
+        }
+        self.run_value_drops()?;
+        self.drop_temps_here(value.as_ref().map(|v| v.reg));
+        self.emit_ret(value)
+    }
+
     /// Run the drops waiting for a block's last expression, which is lowered without
     /// `lower_stmt`.
     fn run_queued_drops(&mut self) -> Lowered<()> {
@@ -8640,12 +8654,7 @@ impl<'r> Lowerer<'r> {
                     true,
                     span,
                 )))?;
-                if !self.block_terminated() {
-                    self.run_value_drops()?;
-                    self.drop_temps_here(None);
-                    self.emit_ret(None)?;
-                }
-                Ok(())
+                self.finish_return(None)
             }
             Statement::Return(r) => {
                 // `return <match>` (a value-position match whose arms `return` themselves, e.g.
@@ -8658,12 +8667,7 @@ impl<'r> Lowerer<'r> {
                     // A `void` function that ends in a `match`: its arms give no value.
                     if self.ret_void {
                         self.lower_match(m)?;
-                        if !self.block_terminated() {
-                            self.run_value_drops()?;
-                            self.drop_temps_here(None);
-                            self.emit_ret(None)?;
-                        }
-                        return Ok(());
+                        return self.finish_return(None);
                     }
                     // Each arm returns, so nothing runs after the match. A slot whose lifetime
                     // does not end lives to the end of the call, which is correct. The checker
@@ -8730,45 +8734,22 @@ impl<'r> Lowerer<'r> {
                 // types a literal to it and rejects a genuine mismatch (#240).
                 // A bare `return;` in a `void` function: nothing to lower, just the terminator.
                 let Some(ret_expr) = &r.expr else {
-                    self.run_value_drops()?;
-                    self.drop_temps_here(None);
-                    self.emit_ret(None)?;
-                    return Ok(());
+                    return self.finish_return(None);
                 };
                 // A `void` function that ends in an `if` returns it, but its branches give no value.
                 if let (true, Expr::If(iff)) = (self.ret_void, ret_expr) {
                     self.lower_if(iff)?;
-                    if !self.block_terminated() {
-                        self.run_value_drops()?;
-                        self.drop_temps_here(None);
-                        self.emit_ret(None)?;
-                    }
-                    return Ok(());
+                    return self.finish_return(None);
                 }
                 let ret_decl_ty = self.ret_decl_ty.clone();
                 let v = self.lower_expr_for(ret_expr, &ret_decl_ty)?;
-                if self.ret_void {
-                    if !self.block_terminated() {
-                        self.run_value_drops()?;
-                        self.drop_temps_here(None);
-                        self.emit_ret(None)?;
-                    }
-                    return Ok(());
-                }
-                // A transparent block can carry the return itself: `return comptime { ..;
-                // return x; }` is a synthesized closure body's shape, and its inner `return`
-                // already ended the block. A second Ret -- or any op after the first -- is
-                // invalid MLIR, so there is nothing left to emit.
-                if self.block_terminated() {
-                    return Ok(());
+                if self.ret_void || self.block_terminated() {
+                    return self.finish_return(None);
                 }
                 let ret_ty = self.ret_ty.clone();
                 let v = self.wrap_scalar_in_rank0(v, ret_ty.as_ref())?;
                 let v = self.forget_extents_for_return(v)?;
-                self.run_value_drops()?;
-                self.drop_temps_here(Some(v.reg));
-                self.emit_ret(Some(v))?;
-                Ok(())
+                self.finish_return(Some(v))
             }
             Statement::Assign(a) => {
                 if self.across.level == Some(across::AcrossLevel::Subgroup)
