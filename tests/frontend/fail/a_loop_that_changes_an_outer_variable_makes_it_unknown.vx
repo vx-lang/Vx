@@ -8,8 +8,8 @@
 // Each `comptime` block here reads a variable whose value is not known when compiling, so the
 // block cannot be evaluated (E3033).
 //
-// In the first three functions, the loop writes the outer `n`, also when the body declares its
-// own `n` too. So the value of the outer `n` is not known after the loop.
+// In the first three functions, the loop writes the outer `n`, even when the body also declares
+// its own `n`. So the value of the outer `n` is not known after the loop.
 //
 // In the other functions, a variable is 5, and a later variable of the same name hides it. The
 // value of the later variable is not known. The compiler must not give the value 5 in its place.
@@ -144,13 +144,11 @@ fn assign_a_value_that_is_not_known(v : i32) -> i32 {
   return n;
 }
 
-// The compiler does not learn a value from an assignment to a variable whose value it does not
-// know, so it does not know that `n` is 7.
-fn assign_a_constant(v : i32) -> i32 {
+// A `let n` in an `if` block hides the outer `n`.
+fn a_let_in_an_if_block(v : i32) -> i32 {
   let n = 5;
   if v > 0 {
-    let mut n = v;
-    n = 7;
+    let n = v;
     // CHECK: Error[E3033] at {{.*}}.vx:[[@LINE+2]]:7: this `comptime` block cannot be evaluated
     return comptime {
       n
@@ -205,7 +203,7 @@ fn main() -> i32 {
   + read_after_a_for_loop_that_changes_the_inner_variable()
   + read_after_a_loop_that_changes_the_inner_variable()
   + assign_a_value_that_is_not_known(1)
-  + assign_a_constant(1)
+  + a_let_in_an_if_block(1)
   + read_a_loop_variable_that_hides_an_outer_one()
   + a_second_let_in_the_same_block(1)
   + a_value_worked_out_from_a_later_variable(1);

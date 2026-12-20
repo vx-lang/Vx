@@ -5,9 +5,9 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// A `let i` in the body of `for i in 0..4` declares a new `i`. The loop variable can index a
-// register tensor, but the new `i` is not known when compiling (E6033). After the block of the
-// `let` ends, `i` is the loop variable again.
+// A `let i` inside a loop declares a new `i` that hides an outer `for` loop variable or outer
+// constant. The outer `i` can index a register tensor, but the new `i` is not known when
+// compiling (E6033). After the block of the `let` ends, `i` means the outer one again.
 //
 // The last function reads an outer `i` in the range of the loop.
 //
@@ -64,6 +64,17 @@ fn a_generic_call_after_a_shadowing_let(acc : &mut Tensor<f32, [32], Memory::REG
   return;
 }
 
+// The inner `let i` hides the outer constant `i`, so `acc[i]` must not use 2.
+fn outer_constant_i(acc : &mut Tensor<f32, [32], Memory::REG>, n : i32) on Topology::Device -> void {
+  let i = 2;
+  for k in 0..4 {
+    let i = n;
+    // CHECK: Error[E6033] at {{.*}}.vx:[[@LINE+1]]:8: the register tensor 'acc' needs an index that is known when compiling: 'i' is not a constant or the variable of a `for` loop
+    acc[i] = 1.0;
+  }
+  return;
+}
+
 // The end of the range is the outer `i`, which is known. So the loop has 4 passes, and no error.
 fn a_loop_whose_end_is_an_outer_i(acc : &mut Tensor<f32, [32], Memory::REG>) on Topology::Device -> void {
   let i = 4;
@@ -76,4 +87,4 @@ fn a_loop_whose_end_is_an_outer_i(acc : &mut Tensor<f32, [32], Memory::REG>) on 
 fn main() -> i32 {
   return 0;
 }
-// CHECK: 4 error(s) emitted
+// CHECK: 5 error(s) emitted
