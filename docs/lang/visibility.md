@@ -190,7 +190,8 @@ struct literal sets each field, so only code that can change each field can buil
 one. A move out of a field reads it. The error is E5007. The type of a field names only types that
 are at least as visible as the field (rule 6). A program that links a library through its `.vxlib`
 file is another package. So it can read a field of the library only when the level to read is
-`pub`, and change it only when the level to change is `pub`.
+`pub`, and change it only when the level to change is `pub`. Code that cannot name a struct gets
+E5005 for its name, and no error for its fields.
 
 The other items:
 

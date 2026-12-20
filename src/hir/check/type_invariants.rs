@@ -72,6 +72,9 @@ impl<'a> TypeChecker<'a> {
                 Expr::MemberAccess(m) => {
                     let base = self.check_expr_type_probe(&m.base);
                     let decl = self.struct_decl_of(&base);
+                    if decl.is_some_and(|d| !self.file_can_name(d)) {
+                        return;
+                    }
                     let linked = (decl.is_none())
                         .then(|| self.linked_field(&base, &m.member))
                         .flatten();
@@ -203,7 +206,11 @@ impl<'a> TypeChecker<'a> {
         let Some(decl) = self.env.structs.get(name).copied() else {
             return;
         };
-        if self.speculating || decl.invariants.is_empty() || decl.place.file == self.errors.file {
+        if self.speculating
+            || decl.invariants.is_empty()
+            || decl.place.file == self.errors.file
+            || !self.file_can_name(decl)
+        {
             return;
         }
         let message = format!(
