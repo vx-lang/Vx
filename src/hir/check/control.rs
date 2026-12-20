@@ -1605,7 +1605,7 @@ impl<'a> TypeChecker<'a> {
         for name in bound {
             if let Some(from) = &root {
                 self.copy_borrows_through_tracked(from.as_ref(), name.as_ref(), depth);
-                self.reborrow_mut_variable(from.as_ref(), name.as_ref());
+                self.reborrow_mut_variable(from.as_ref(), name.as_ref(), None);
             }
             for (base, record) in scrutinee_borrows {
                 // `&r.f` with `r` a reference points where `r` points, which the copy above gives.
@@ -1665,7 +1665,7 @@ impl<'a> TypeChecker<'a> {
                 if from != &name {
                     self.copy_borrows_through_tracked(from.as_ref(), name.as_ref(), depth);
                     if matches!(ty, Type::Borrow { is_mut: true, .. }) {
-                        self.reborrow_mut_variable(from.as_ref(), name.as_ref());
+                        self.reborrow_mut_variable(from.as_ref(), name.as_ref(), Some(&ty));
                     }
                 }
             }
