@@ -2613,6 +2613,8 @@ impl<'a> TypeChecker<'a> {
         // not see the caller's variables, so only the base scope stays.
         let outer_scopes = self.scopes.split_off(1);
         let outer_moved = self.borrow.moved_vars.split_off(1);
+        // The body's scopes reuse the numbers of the caller's scopes.
+        let outer_no_drop_note = std::mem::take(&mut self.borrow.moved_without_a_drop_note);
         let outer_mutable = self.borrow.mutable_vars.split_off(1);
         let outer_bound = self.borrow.bound_behind_ref.split_off(1);
         let outer_consteval = self.consteval.env.split_off(1);
@@ -2879,6 +2881,7 @@ impl<'a> TypeChecker<'a> {
         self.consteval.hidden_parameters = prev_hidden_parameters;
         self.scopes.extend(outer_scopes);
         self.borrow.moved_vars.extend(outer_moved);
+        self.borrow.moved_without_a_drop_note = outer_no_drop_note;
         self.borrow.mutable_vars.extend(outer_mutable);
         self.borrow.bound_behind_ref.extend(outer_bound);
         self.consteval.env.extend(outer_consteval);

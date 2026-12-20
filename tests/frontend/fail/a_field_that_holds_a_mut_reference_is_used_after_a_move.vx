@@ -8,7 +8,9 @@
 // RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 //
 // A field with nothing to drop is copied, but a struct that holds a `&mut` is moved: a copy of
-// it would give two `&mut` to one place. So after `take(x.b)`, `x.b` has no value.
+// it would give two `&mut` to one place. So after `take(x.b)`, `x.b` has no value. A `match` on
+// such a field that binds a name takes the field too.
+import core::option;
 
 struct B {
   r : &mut i64,
@@ -81,9 +83,40 @@ fn a_generic_struct_that_holds_it() -> void {
   *n = 6;
 }
 
+struct O {
+  o : Option<&mut i64>,
+}
+
+// CHECK: Error[E4001] {{.*}}:[[@LINE+14]]:19: `x.o` was moved out of `x` and has no value
+fn a_match_that_binds_a_name() -> void {
+  let mut z = 1i64;
+  let x = O {
+    o : Option<&mut i64>::Some(&mut z)
+  };
+  let m = match x.o {
+    Option<&mut i64>::Some(r) => {
+      r
+    },
+    Option<&mut i64>::None() => {
+      panic("none")
+    }
+  };
+  let n = match x.o {
+    Option<&mut i64>::Some(r) => {
+      r
+    },
+    Option<&mut i64>::None() => {
+      panic("none")
+    }
+  };
+  *m = 5;
+  *n = 6;
+}
+
 fn main() -> i32 {
   a_borrow_after_the_move();
   a_second_move();
   a_generic_struct_that_holds_it();
+  a_match_that_binds_a_name();
   return 0;
 }
