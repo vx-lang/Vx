@@ -1,6 +1,6 @@
 # A buffered print of the MLIR module, on an Apple M2 Pro, 2026-12-18
 
-`vxc --action emit-mlir` printed the module with `println!` (#5471). melior prints a module in many small pieces, and stdout is line-buffered. So each line of the module was its own `write` system call. Now the module goes through a 1 MB `BufWriter` on a locked stdout.
+`vxc --action emit-mlir` printed the module with `println!` (#5471). melior prints a module in many small pieces, and stdout is line-buffered. So each line of the module was its own `write` system call. Now the module goes through a 1 MiB `BufWriter` on a locked stdout.
 
 - **`emit-mlir -j 8`, stdout to a file:** 6.360 s against 9.692 s (0.656), median of 5 runs each. B was faster in all 5 rounds. The module is 63 MB and 1.44 million lines.
 - **The print alone:** the `mlir_print` phase took 1.610 s against 4.864 s (0.331). It explains 3.25 s of the 3.33 s gain.
@@ -57,4 +57,4 @@ caffeinate -dims env LOAD_MAX=3.5 VX_PIPELINE_PHASES=1 \
 python3 benchmarks/compile_time/summary.py <out>/runs.csv
 ```
 
-`emit_mlir_j8_to_file/` and `emit_llvm_to_dev_null/` hold the `env.txt` and `runs.csv` of each case. `emit_mlir_j8_to_file/phases.csv` holds the phase report of each run, from its stderr. The normal compile writes no phase report, so the second case has none. In the data, `<dir>` stands for the folder of the input.
+`emit_mlir_j8_to_file/` and `emit_llvm_to_dev_null/` hold the `env.txt`, `runs.csv` and `logs/` of each case. `logs/` has the stderr of each run. A normal compile writes nothing to stderr, so the logs of the second case are empty. `emit_mlir_j8_to_file/phases.csv` holds the phase report of each run, from its stderr. The normal compile writes no phase report, so the second case has none. In the data, `<dir>` stands for the folder of the input.

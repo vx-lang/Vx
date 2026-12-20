@@ -6,8 +6,9 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// `vxc --action emit-mlir` writes the whole module to stdout. When it cannot write, for example
-// because the reader closed the pipe, it reports an error and does not panic.
+// `vxc --action emit-mlir` and `--action emit-llvm` write the whole MLIR module to stdout, in a
+// normal compile and in a parallel compile (`-j 2`). When vxc cannot write, for example because
+// the reader closed the pipe, it reports an error and does not panic.
 //
 //===----------------------------------------------------------------------===//
 
@@ -23,6 +24,14 @@ fn main() -> i32 {
 }
 ";
 
+/// Each case is the arguments of vxc after the file.
+const CASES: [&[&str]; 4] = [
+    &["--action", "emit-mlir"],
+    &["--action", "emit-llvm"],
+    &["--action", "emit-mlir", "-j", "2"],
+    &["--action", "emit-llvm", "-j", "2"],
+];
+
 /// A file that holds `PROGRAM`, in a new directory for one test.
 fn program_file(test: &str) -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(test);
@@ -33,58 +42,74 @@ fn program_file(test: &str) -> PathBuf {
     file
 }
 
+/// A parallel compile can give the program back to a normal compile. Check that it did not.
+fn check_parallel_compile_ran(args: &[&str], stderr: &str) {
+    if args.contains(&"-j") {
+        assert!(
+            stderr.contains("[parallel-frontend] emitted module with -j 2"),
+            "{args:?}: the parallel compile did not make the module. stderr:\n{stderr}"
+        );
+    }
+}
+
 #[test]
 fn emit_mlir_writes_the_whole_module() {
     let file = program_file("emit_mlir_writes_the_whole_module");
-    let out = Command::new(env!("CARGO_BIN_EXE_vxc"))
-        .args(["--action", "emit-mlir"])
-        .arg(&file)
-        .output()
-        .expect("run vxc");
-    assert!(out.status.success(), "vxc failed: {out:?}");
-    let mlir = String::from_utf8(out.stdout).expect("the MLIR is UTF-8");
-    assert!(
-        mlir.starts_with("module"),
-        "stdout does not start with the module:\n{mlir}"
-    );
-    assert!(
-        mlir.contains("@add_one"),
-        "stdout has no function add_one:\n{mlir}"
-    );
-    // The last line closes the module, so stdout got all of it. It has no indent: the `}` of a
-    // function has one.
-    assert_eq!(
-        mlir.trim_end().lines().last(),
-        Some("}"),
-        "stdout does not end with the end of the module:\n{mlir}"
-    );
+    for args in CASES {
+        let out = Command::new(env!("CARGO_BIN_EXE_vxc"))
+            .arg(&file)
+            .args(args)
+            .output()
+            .expect("run vxc");
+        assert!(out.status.success(), "{args:?}: vxc failed: {out:?}");
+        check_parallel_compile_ran(args, &String::from_utf8_lossy(&out.stderr));
+        let mlir = String::from_utf8(out.stdout).expect("the MLIR is UTF-8");
+        assert!(
+            mlir.starts_with("module"),
+            "{args:?}: stdout does not start with the module:\n{mlir}"
+        );
+        assert!(
+            mlir.contains("@add_one"),
+            "{args:?}: stdout has no function add_one:\n{mlir}"
+        );
+        // The last line closes the module, so stdout got all of it. It has no indent: the `}` of
+        // a function has one.
+        assert_eq!(
+            mlir.trim_end().lines().last(),
+            Some("}"),
+            "{args:?}: stdout does not end with the end of the module:\n{mlir}"
+        );
+    }
 }
 
 #[test]
 fn emit_mlir_to_a_closed_pipe_reports_an_error() {
     let file = program_file("emit_mlir_to_a_closed_pipe_reports_an_error");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_vxc"))
-        .args(["--action", "emit-mlir"])
-        .arg(&file)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("start vxc");
-    // Close the read end of the pipe now. vxc compiles the program before it writes, so its
-    // first write finds no reader.
-    drop(child.stdout.take());
-    let out = child.wait_with_output().expect("wait for vxc");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        !out.status.success(),
-        "vxc succeeded with no reader of its stdout"
-    );
-    assert!(
-        stderr.contains("vxc could not write the module to stdout"),
-        "vxc did not report the failed write. stderr:\n{stderr}"
-    );
-    assert!(
-        !stderr.contains("panicked"),
-        "vxc panicked. stderr:\n{stderr}"
-    );
+    for args in CASES {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_vxc"))
+            .arg(&file)
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start vxc");
+        // Close the read end of the pipe now. vxc compiles the program before it writes, so its
+        // first write finds no reader.
+        drop(child.stdout.take());
+        let out = child.wait_with_output().expect("wait for vxc");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "{args:?}: vxc succeeded with no reader of its stdout"
+        );
+        check_parallel_compile_ran(args, &stderr);
+        assert!(
+            stderr.contains("vxc could not write the module to stdout"),
+            "{args:?}: vxc did not report the failed write. stderr:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains("panicked"),
+            "{args:?}: vxc panicked. stderr:\n{stderr}"
+        );
+    }
 }
