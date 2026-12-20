@@ -19,6 +19,7 @@
 // happens before the drop of the value. formal/memory_model/tests/arc_last_drop_*.litmus check
 // this order, and formal/memory_model/lean/VxMemoryModel/Arc.lean proves it.
 //===----------------------------------------------------------------------===//
+import core::clone;
 import core::marker;
 import core::mem;
 import core::option;
