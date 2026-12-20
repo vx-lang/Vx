@@ -23,8 +23,15 @@ mod memory;
 mod placement;
 pub(crate) use placement::DeviceEnd;
 mod safe_externs;
+mod sealed_traits;
 mod thread_safety_impls;
 mod topology;
+
+/// The file name of `file`, for a message.
+pub(super) fn file_name(file: &str) -> String {
+    let name = std::path::Path::new(file).file_name();
+    name.map_or(file.to_string(), |n| n.to_string_lossy().into_owned())
+}
 
 impl TypeChecker<'_> {
     /// Every check that is about the program as a whole rather than about one function: names
@@ -53,6 +60,8 @@ impl TypeChecker<'_> {
         self.check_thread_safety_impls();
         // A plain `impl` outside the file of its type, or an `extern impl` in it.
         self.check_impl_files();
+        // An impl of a sealed trait outside the package of the trait.
+        self.check_sealed_trait_impls();
         // A `pub` signature that names a `pkg` or private type.
         self.check_signatures_name_visible_items();
         // An impl binds every associated type its trait declares. Nothing downstream can catch

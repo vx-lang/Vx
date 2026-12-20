@@ -39,7 +39,8 @@ impl LinkedField {
 
 impl<'a> TypeChecker<'a> {
     /// The field `member` of `ty`, also through a reference or a raw pointer, when `ty` is a
-    /// struct that no file of this compile declares. Such a struct comes from a `.vxlib`.
+    /// struct that no file of this compile declares. Such a struct comes from a `.vxlib`. A
+    /// struct that is not `pub` gets E5005 for its name, so its fields get no error of their own.
     pub(crate) fn linked_field(&self, ty: &Type, member: &str) -> Option<LinkedField> {
         let ty = match ty {
             Type::Borrow { inner, .. } | Type::Pointer(inner, ..) | Type::Ref(inner, _) => inner,
@@ -58,6 +59,9 @@ impl<'a> TypeChecker<'a> {
             return None;
         }
         let fields = self.worker.global.registry.struct_fields_of(ty)?;
+        if fields.level.visibility != Visibility::Public {
+            return None;
+        }
         Some(LinkedField {
             struct_name: name.clone(),
             member: member.into(),
@@ -134,6 +138,22 @@ impl<'a> TypeChecker<'a> {
         self.may_call(&place, at)
     }
 
+    /// Whether the file of the current code can name `decl`. A file that cannot gets E5005 for the
+    /// name, so the fields of `decl` get no E5007 or E8014 of their own. This uses the file that
+    /// holds the code, also for code that a macro of another file wrote. So such code still gets
+    /// E5007 for a field that the macro cannot use.
+    pub(crate) fn file_can_name(&self, decl: &StructDecl) -> bool {
+        let (Some(theirs), Some(ours)) = (&decl.place.file, &self.errors.file) else {
+            return true;
+        };
+        let package = self.env.file_packages.get(theirs);
+        decl.visibility == Visibility::Public
+            || theirs == ours
+            || (decl.visibility == Visibility::Package
+                && package.is_some()
+                && package == self.env.file_packages.get(ours))
+    }
+
     /// Who can use a field of `decl` with the level `level`, for a message.
     fn who_reaches(&self, decl: &StructDecl, level: Visibility) -> String {
         let file = Self::module_file_name(decl);
@@ -148,7 +168,7 @@ impl<'a> TypeChecker<'a> {
     /// E5007 when the code at `at` uses the field `member` of `decl`, and the level of the field
     /// to read does not reach that code. A field that the code cannot read, it cannot change.
     pub(crate) fn check_field_read(&mut self, decl: &StructDecl, member: &str, at: &Span) {
-        if self.speculating || *at == Span::default() {
+        if self.speculating || *at == Span::default() || !self.file_can_name(decl) {
             return;
         }
         let Some(level) = decl.field_level(member) else {
@@ -186,7 +206,7 @@ impl<'a> TypeChecker<'a> {
         at: &Span,
         change: &str,
     ) -> bool {
-        if self.speculating || *at == Span::default() {
+        if self.speculating || *at == Span::default() || !self.file_can_name(decl) {
             return false;
         }
         let Some(level) = decl.field_level(member) else {

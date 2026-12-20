@@ -12,12 +12,7 @@
 //===----------------------------------------------------------------------===//
 
 use super::super::*;
-
-/// The file name of `file`, for a message.
-fn file_name(file: &str) -> String {
-    let name = std::path::Path::new(file).file_name();
-    name.map_or(file.to_string(), |n| n.to_string_lossy().into_owned())
-}
+use super::file_name;
 
 /// The file that declares a type: a file of the program, or `core` and `std` for a built-in
 /// type.

@@ -120,8 +120,8 @@ pub struct Function {
     /// `pub fn` (any file can call the function), `pkg fn` (any file of its package) or
     /// neither (only its own file). docs/discussions/private_functions.md has the rules.
     pub visibility: crate::gid::Visibility,
-    /// `extern fn`: the object file exports the function under its own name. Any other function
-    /// the program defines is hidden (docs/lang/abi.md, section 4).
+    /// `extern fn`: the object file exports the function under its own name. A private function
+    /// has internal linkage, and any other function is hidden (docs/lang/abi.md, section 4).
     pub exported: bool,
     pub body: Vec<Statement>,
     pub doc_comment: Option<String>,
@@ -325,6 +325,8 @@ pub struct TraitDecl {
     /// `pub`, `pkg` or neither, as for [`Function::visibility`]. A file that the level does not
     /// reach cannot name the trait.
     pub visibility: crate::gid::Visibility,
+    /// `pub sealed trait`: each file can use the trait, and only its own package can implement it.
+    pub sealed: bool,
     pub place: DeclPlace,
 }
 
