@@ -205,10 +205,7 @@ impl<'a> TypeChecker<'a> {
         }
         let root_ty = self.lookup(&root).map(|(t, _)| t.clone());
         if root_ty.as_ref().is_some_and(Self::is_ref_type) {
-            let provenance = match self.borrow.current_params.get(root.as_str()) {
-                Some(_) => Some(RefProvenance::External),
-                None => self.borrow.ref_provenance.get(root.as_str()).copied(),
-            };
+            let provenance = self.binding_ref_provenance(&root);
             // `rq[1]` with `rq = &q` points into `q`: the view keeps `q` borrowed after
             // `rq`'s last use.
             let behind = self
@@ -435,7 +432,7 @@ impl<'a> TypeChecker<'a> {
     /// `tensor_view_1d(..)` or `tensor_view_2d(..)`, or a variable bound to one.
     fn is_foreign_view(&self, expr: &Expr) -> bool {
         match crate::syntax::expr::bare_unsafe_value(expr) {
-            Expr::Identifier(id) => self.borrow.foreign_views.contains_key(&id.name),
+            Expr::Identifier(id) => self.is_foreign_view_var(&id.name),
             e => Self::views_foreign_memory(e),
         }
     }

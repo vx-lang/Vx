@@ -2429,7 +2429,7 @@ impl<'a> TypeChecker<'a> {
         // The operand's name, element type and extents, and whether it is a borrow.
         let operand = |e: &Expr| -> Option<(String, ElementType, Vec<Option<i64>>, bool)> {
             let root = crate::syntax::matmul_operand_root(e)?;
-            if self.borrow.foreign_views.contains_key(root) {
+            if self.is_foreign_view_var(root) {
                 return None;
             }
             let (ty, borrowed) = match &self.lookup(root)?.0 {

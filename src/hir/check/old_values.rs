@@ -207,7 +207,7 @@ impl crate::hir::TypeChecker<'_> {
             });
             found
         };
-        if !self.borrow.current_params.contains_key(name)
+        if self.current_param(name).is_none()
             || !self.consteval.current_ensures.iter().any(names_it)
         {
             return;

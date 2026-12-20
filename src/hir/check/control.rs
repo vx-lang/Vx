@@ -929,6 +929,13 @@ impl<'a> TypeChecker<'a> {
             }
             self.consteval.uncertain_branch_depth -= uncertain;
         }
+        // The value of each branch is found while its variables are in scope.
+        let mut value_parts = Vec::new();
+        if !self.speculating {
+            let holds_ref = self.type_can_hold_reference(&then_ty);
+            let part = self.open_block_value_provenance(&if_expr.then_block, None, holds_ref);
+            value_parts.push(part);
+        }
         self.pop_branch_scope(&if_expr.then_block);
         let then_ends = self.no_path_reaches_the_end(&if_expr.then_block, false);
         self.record_loop_branch_next(then_ends);
@@ -971,6 +978,10 @@ impl<'a> TypeChecker<'a> {
                         self.borrow.forget_loop_exit_borrows_since(exit_borrows);
                     }
                     self.consteval.uncertain_branch_depth -= uncertain;
+                }
+                if !self.speculating {
+                    let holds_ref = self.type_can_hold_reference(&else_ty);
+                    value_parts.push(self.open_block_value_provenance(else_b, None, holds_ref));
                 }
                 self.pop_branch_scope(else_b);
                 if named {
@@ -1108,6 +1119,7 @@ impl<'a> TypeChecker<'a> {
             (true, true) => self.borrow.restore(HashMap::new()),
         }
 
+        self.keep_block_value_provenance(Self::if_value_key(if_expr), value_parts);
         // If it was comptime evaluated to false, the return type should just be the else block type
         if if_expr.is_comptime {
             if if_expr.then_block.is_empty() {
@@ -1200,6 +1212,13 @@ impl<'a> TypeChecker<'a> {
                     None => self.check_expr_block(stmts, None, consume),
                 };
                 self.closure_body_next = false;
+                if !self.speculating {
+                    let holds_ref = !unused && self.type_can_hold_reference(&ret_ty);
+                    let part =
+                        self.open_block_value_provenance(stmts, ret_expr.as_deref(), holds_ref);
+                    let key = Self::body_value_key(block_span, stmts);
+                    self.keep_block_value_provenance(key, vec![part]);
+                }
                 self.pop_scope();
                 if written {
                     // An error inside may hide the operation that needed `unsafe`, so only a
@@ -1587,11 +1606,15 @@ impl<'a> TypeChecker<'a> {
 
     /// The names of `pattern`, in a `match` on the reference `scrutinee`, are references into
     /// the same value. So each one holds what `scrutinee` holds, as after `let x = scrutinee`.
+    /// `provenance` and `store_target` are those of `scrutinee`, found before the arm's names
+    /// hide a variable of the same name.
     fn hold_what_the_matched_reference_holds(
         &mut self,
         pattern: &Pattern,
         scrutinee: &Expr,
         scrutinee_borrows: &[(crate::symbol::Symbol, crate::hir::env::BorrowRecord)],
+        provenance: Option<crate::hir::env::RefProvenance>,
+        store_target: Option<crate::hir::env::RefProvenance>,
     ) {
         if self.speculating {
             return;
@@ -1599,8 +1622,6 @@ impl<'a> TypeChecker<'a> {
         let mut bound = Vec::new();
         pattern_names(pattern, &mut bound);
         let depth = self.scopes.len();
-        let provenance = self.ref_provenance_of(scrutinee);
-        let store_target = self.store_target_of(scrutinee);
         let root = Self::place_root_through(scrutinee).map(|(r, _)| r);
         for name in bound {
             if let Some(from) = &root {
@@ -1623,14 +1644,8 @@ impl<'a> TypeChecker<'a> {
                     );
                 }
             }
-            match provenance {
-                Some(p) => self.borrow.ref_provenance.insert(name.clone(), p),
-                None => self.borrow.ref_provenance.remove(name.as_ref()),
-            };
-            match store_target {
-                Some(t) => self.borrow.store_targets.insert(name.clone(), t),
-                None => self.borrow.store_targets.remove(name.as_ref()),
-            };
+            self.set_binding_ref_provenance(&name, provenance);
+            self.set_binding_store_target(&name, store_target);
         }
     }
 
@@ -2010,6 +2025,16 @@ impl<'a> TypeChecker<'a> {
                 if !arms.is_empty() {
                     self.record_loop_branch_start();
                 }
+                let (scrutinee_provenance, scrutinee_store_target) =
+                    if *binds_references && !self.speculating {
+                        (
+                            self.ref_provenance_of(match_expr),
+                            self.store_target_of(match_expr),
+                        )
+                    } else {
+                        (None, None)
+                    };
+                let mut value_parts = Vec::new();
                 for (i, arm) in arms.iter_mut().enumerate() {
                     let literal_arm = self.expected_type.is_none()
                         && unsuffixed_number_tail(&mut arm.body).is_some_and(|n| n.ty.is_none());
@@ -2062,6 +2087,8 @@ impl<'a> TypeChecker<'a> {
                             &arm.pattern,
                             match_expr,
                             &scrutinee_borrows,
+                            scrutinee_provenance,
+                            scrutinee_store_target,
                         );
                         takes_value = false;
                     } else if behind_ref {
@@ -2146,6 +2173,11 @@ impl<'a> TypeChecker<'a> {
                     {
                         arms_that_can_end.push(arm.span);
                     }
+                    if !self.speculating {
+                        let holds_ref = self.type_can_hold_reference(&arm_ty);
+                        value_parts
+                            .push(self.open_block_value_provenance(&arm.body, None, holds_ref));
+                    }
                     self.pop_branch_scope(&arm.body);
                     self.pointer_branches.pop();
                     prev_arm_ended_early = self.no_path_reaches_the_end(&arm.body, false);
@@ -2183,6 +2215,8 @@ impl<'a> TypeChecker<'a> {
                         match_ty = Some(arm_ty);
                     }
                 }
+                let key = Self::match_value_key(*match_span, arms);
+                self.keep_block_value_provenance(key, value_parts);
                 match &match_ty {
                     Some(ty) => {
                         for i in literal_arms {
@@ -2419,14 +2453,11 @@ impl<'a> TypeChecker<'a> {
                 let outer_ensures = std::mem::take(&mut self.consteval.current_ensures);
 
                 self.push_scope();
+                // The closure's call has its own parameters, which a returned reference may use.
                 for (name, ty) in &cloned_params {
                     self.insert(name.to_string(), ty.clone());
+                    self.record_param(name.clone(), ty.clone());
                 }
-                // The closure's call has its own parameters, which a returned reference may use.
-                let outer_params = self.borrow.current_params.clone();
-                self.borrow
-                    .current_params
-                    .extend(cloned_params.iter().cloned());
                 let mut b = e.body.clone();
                 // A closure is a function, so its body starts a fresh compile-time context.
                 // `comptime` directly inside `comptime` is the thing being refused; a lambda
@@ -2498,8 +2529,6 @@ impl<'a> TypeChecker<'a> {
                         Some(crate::diagnostic::SourceSpan::from_ast_span(&e.span)),
                     );
                 }
-                self.borrow.current_params = outer_params;
-
                 self.pop_scope();
                 self.current_return_type = old_ret;
 

@@ -251,6 +251,11 @@ impl<'a> TypeChecker<'a> {
         span: &crate::syntax::Span,
     ) -> Option<crate::symbol::Symbol> {
         let stored_ty = self.stored_type(lhs, rhs);
+        // `n = *(&x)` stores a number, which points nowhere. A raw pointer is not checked for
+        // escape, but where it points is kept.
+        if !self.type_can_hold_reference(&stored_ty) && !Self::is_ref_type(&stored_ty) {
+            return None;
+        }
         let provenance = self.ref_provenance_of(rhs);
         let local_depth = match provenance {
             Some(RefProvenance::Local(depth)) if self.type_can_hold_reference(&stored_ty) => {
@@ -262,14 +267,7 @@ impl<'a> TypeChecker<'a> {
             // `r = p` makes `r` point wherever `p` does now; a stale "local" would
             // refuse a later `return r` that is fine.
             if let Expr::Identifier(id) = lhs {
-                match provenance {
-                    Some(p) => {
-                        self.borrow.ref_provenance.insert(id.name.clone(), p);
-                    }
-                    None => {
-                        self.borrow.ref_provenance.remove(&id.name);
-                    }
-                }
+                self.set_binding_ref_provenance(&id.name, provenance);
             }
             return None;
         };
@@ -376,11 +374,11 @@ impl<'a> TypeChecker<'a> {
         }
         let mut held = RefProvenance::Local(depth);
         if adds {
-            if let Some(old) = self.borrow.ref_provenance.get(&root) {
-                held = RefProvenance::join(*old, held);
+            if let Some(old) = self.binding_ref_provenance(&root) {
+                held = RefProvenance::join(old, held);
             }
         }
-        self.borrow.ref_provenance.insert(root, held);
+        self.set_binding_ref_provenance(&root, Some(held));
     }
 
     /// `root` is given a value pointing into the block at `depth`, which ends before `root` does.
@@ -589,28 +587,21 @@ impl<'a> TypeChecker<'a> {
                         && self.is_reference_variable(&root));
                 if !through_reference {
                     Some(RefProvenance::Local(self.scope_depth_of(&root)))
-                } else if self
-                    .borrow
-                    .current_params
-                    .contains_key(root.as_ref() as &str)
-                {
+                } else if self.current_param(&root).is_some() {
                     Some(RefProvenance::External)
                 } else {
                     // `&mut *r` writes wherever `r` does. Untracked, it may be anywhere.
                     Some(
-                        self.borrow
-                            .store_targets
-                            .get(&root)
-                            .copied()
+                        self.binding_store_target(&root)
                             .unwrap_or(RefProvenance::External),
                     )
                 }
             }
-            Expr::Identifier(id) => match self.borrow.current_params.get(id.name.as_ref()) {
+            Expr::Identifier(id) => match self.current_param(&id.name) {
                 Some(pty) => self
                     .type_can_write_reference(pty)
                     .then_some(RefProvenance::External),
-                None => self.borrow.store_targets.get(id.name.as_ref()).copied(),
+                None => self.binding_store_target(&id.name),
             },
             Expr::StructInit(s) => Self::outermost(
                 s.fields
@@ -657,12 +648,12 @@ impl<'a> TypeChecker<'a> {
         adds: bool,
     ) {
         let old = if adds {
-            self.borrow.store_targets.get(root).copied()
+            self.binding_store_target(root)
         } else {
             None
         };
         if let Some(t) = Self::outermost(vec![old, Some(target)]) {
-            self.borrow.store_targets.insert(root.clone(), t);
+            self.set_binding_store_target(root, Some(t));
         }
     }
 
@@ -765,9 +756,7 @@ impl<'a> TypeChecker<'a> {
         if let Some(var) = self.store_target_var_of(lhs) {
             match self.store_target_of(rhs) {
                 Some(target) => self.add_store_target(&var, target, false),
-                None => {
-                    self.borrow.store_targets.remove(&var);
-                }
+                None => self.set_binding_store_target(&var, None),
             }
             return Some(var);
         }
@@ -789,7 +778,7 @@ impl<'a> TypeChecker<'a> {
             }
             None => {
                 if !is_path {
-                    self.borrow.store_targets.remove(&root);
+                    self.set_binding_store_target(&root, None);
                 }
                 None
             }
@@ -804,8 +793,8 @@ impl<'a> TypeChecker<'a> {
         span: &crate::syntax::Span,
     ) {
         let Some(root) = root else { return };
-        let held = self.borrow.ref_provenance.get(root).copied();
-        let target = self.borrow.store_targets.get(root).copied();
+        let held = self.binding_ref_provenance(root);
+        let target = self.binding_store_target(root);
         self.report_write_conflict(Some(root), held, target, span);
     }
 
@@ -1197,9 +1186,7 @@ impl<'a> TypeChecker<'a> {
                 .is_some_and(|(ty, _)| self.type_can_hold_reference(ty)),
             for_caller: self.declared_once(name)
                 && self
-                    .borrow
-                    .current_params
-                    .get(name)
+                    .current_param(name)
                     .is_some_and(|t| self.type_can_write_reference(t)),
         }
     }
