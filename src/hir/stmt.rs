@@ -85,6 +85,17 @@ pub(crate) struct FlowState {
     drops: crate::hir::check::drops::DropFrames,
     loop_exit_borrows: crate::hir::borrow_cx::LoopExitBorrowCount,
 }
+
+/// Where a field path of a value leads: see [`TypeChecker::field_path_end`].
+enum FieldPathEnd {
+    /// A place inside the value, such as `q.n`.
+    Inside,
+    /// A field that holds a reference, such as `c.cur`. A borrow recorded there is a borrow of
+    /// the field, or a reborrow of what the field points at.
+    AtAReference,
+    /// A place behind a reference that a field holds, such as `o.r.n` with `r : &Inner`.
+    BehindAReference,
+}
 use crate::hir::check_state::{ComptimeEvalContext, Fact};
 use crate::hir::comptime_interpreter::{
     ComptimeFunctionBodies, ComptimeInterpreter, ComptimeObservation,
@@ -2861,10 +2872,6 @@ impl<'a> TypeChecker<'a> {
         head_is_apart && branches.into_iter().all(keeps_or_does_not_read)
     }
 
-    /// Refuse writing to a variable, or a field or element of it, while a `&` borrow of that
-    /// part is still used afterwards (E4009): the borrow would see the value change under it.
-    /// A live `&mut` borrow is already refused as a use of the variable (E4002).
-    /// `joined` holds the tasks that the right side joins before the write.
     /// E4009 when the new value of a place holds a borrow of that place, or of a part of it:
     /// `q = R { p : &q.n, .. }`. The value would point into the variable that holds it, and a
     /// move of the variable leaves the reference at the old place. A place behind a reference,
@@ -2874,6 +2881,7 @@ impl<'a> TypeChecker<'a> {
         &mut self,
         lhs: &Expr,
         lhs_ty: &Type,
+        rhs: &Expr,
         target: &str,
         before_rhs: &HashMap<crate::symbol::Symbol, Vec<BorrowRecord>>,
     ) {
@@ -2894,15 +2902,27 @@ impl<'a> TypeChecker<'a> {
         {
             return;
         }
+        let root_ty = self.lookup(&root).map(|(t, _)| t.clone());
+        // `c.cur = advance(c.cur)` passes on what the field `cur` points at. The checker records
+        // that reborrow on `c` at `[cur]` too, but the value does not point into `c`.
         let held = self
             .borrow
             .added_copies_since(before_rhs)
             .into_iter()
-            .find(|(base, r)| {
+            .filter(|(base, r)| {
                 base.as_ref() == root
                     && r.borrower_name.as_deref() == Some(target)
                     && crate::hir::places::paths_may_alias(&path, &r.path)
-            });
+            })
+            .find(
+                |(_, r)| match root_ty.as_ref().map(|t| self.field_path_end(t, &r.path)) {
+                    Some(FieldPathEnd::BehindAReference) => false,
+                    Some(FieldPathEnd::AtAReference) => {
+                        Self::borrows_the_place(rhs, &root, &r.path)
+                    }
+                    Some(FieldPathEnd::Inside) | None => true,
+                },
+            );
         let Some((_, record)) = held else {
             return;
         };
@@ -2919,6 +2939,51 @@ impl<'a> TypeChecker<'a> {
         );
     }
 
+    /// Where the field path `path` of a value of type `ty` leads. An element, or a part that the
+    /// walk cannot type, counts as inside the value.
+    fn field_path_end(&self, ty: &Type, path: &[String]) -> FieldPathEnd {
+        let mut ty = ty.clone();
+        for part in path {
+            if Self::is_ref_type(&ty) {
+                return FieldPathEnd::BehindAReference;
+            }
+            let (name, args) = match &ty {
+                Type::Struct(n, _) => (n.clone(), Vec::new()),
+                Type::GenericInstance(b, a) => match &**b {
+                    Type::Struct(n, _) => (n.clone(), a.clone()),
+                    _ => return FieldPathEnd::Inside,
+                },
+                _ => return FieldPathEnd::Inside,
+            };
+            let Some(field_ty) = self.struct_field_type(&name, &args, &part.as_str().into()) else {
+                return FieldPathEnd::Inside;
+            };
+            ty = field_ty;
+        }
+        if Self::is_ref_type(&ty) {
+            FieldPathEnd::AtAReference
+        } else {
+            FieldPathEnd::Inside
+        }
+    }
+
+    /// Whether `value` holds `&root.path` or `&mut root.path` written out, a borrow of the
+    /// place itself.
+    fn borrows_the_place(value: &Expr, root: &str, path: &[String]) -> bool {
+        let mut found = false;
+        crate::syntax::expr::visit_expr(value, &mut |e| {
+            if let Expr::Borrow(b) = e {
+                found |= Self::extract_base_and_path(&b.expr)
+                    .is_some_and(|(r, p)| r == root && p.as_slice() == path);
+            }
+        });
+        found
+    }
+
+    /// Refuse writing to a variable, or a field or element of it, while a `&` borrow of that
+    /// part is still used afterwards (E4009): the borrow would see the value change under it.
+    /// A live `&mut` borrow is already refused as a use of the variable (E4002).
+    /// `joined` holds the tasks that the right side joins before the write.
     fn check_assign_while_borrowed(&mut self, lhs: &Expr, joined: &[String]) {
         if self.speculating || self.borrow.skip_borrow_check {
             return;
@@ -3274,7 +3339,7 @@ impl<'a> TypeChecker<'a> {
         }
         if let Some(target) = assignment_target {
             self.note_assignment_borrows(&target, &before_rhs, holders);
-            self.refuse_a_value_that_borrows_its_own_place(lhs, &lhs_ty, &target, &before_rhs);
+            self.refuse_a_value_that_borrows_its_own_place(lhs, &lhs_ty, rhs, &target, &before_rhs);
         }
         if let Some(op) = op.filter(|_| matches!(lhs_ty, Type::Tensor(..))) {
             // `t -= u` moves `u` into the operator, as `t - u` does.

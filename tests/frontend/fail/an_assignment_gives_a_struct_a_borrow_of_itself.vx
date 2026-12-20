@@ -9,7 +9,8 @@
 //
 // `q = R { p : &q.n, .. }` stores in `q` a reference into `q`. After `let q2 = q`, `q2.p` still
 // points at the field of `q`, not at `q2.n`. So an assignment refuses a value that borrows the
-// place it is stored in, directly or through a call.
+// place it is stored in, directly or through a call. A field that holds a reference is a place
+// of the struct too.
 
 struct R {
   p : &i64,
@@ -18,6 +19,11 @@ struct R {
 
 struct M {
   m : &mut i64,
+}
+
+struct Two {
+  r : &i64,
+  rr : &&i64,
 }
 
 fn id_mut(a : &mut i64) -> &mut i64 {
@@ -70,9 +76,25 @@ fn a_mut_borrow_of_the_whole_struct() -> void {
   *t.m = 4;
 }
 
+// CHECK: Error[E4009] {{.*}}:[[@LINE+8]]:3: `t` is assigned a value that borrows `t.r`.
+fn a_field_that_holds_a_reference() -> void {
+  let x = 2i64;
+  let rx = &x;
+  let mut t = Two {
+    r : &x,
+    rr : &rx
+  };
+  t = Two {
+    r : &x,
+    rr : &t.r
+  };
+  println!("{}", **t.rr);
+}
+
 fn main() -> i32 {
   a_struct_literal();
   a_call();
   a_mut_borrow_of_the_whole_struct();
+  a_field_that_holds_a_reference();
   return 0;
 }

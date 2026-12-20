@@ -8,17 +8,38 @@
 // RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=declined
 // RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
 //
-// A new value of `q` may borrow another variable, or copy what the old value of `q` holds. A
-// reference variable may take a borrow of what it points at. A field may point at another field
-// of the same struct, as in Rust, while the struct is only read.
+// A new value of `q` may borrow another variable, or copy what the old value of `q` holds, also
+// through a call. A reference variable may take a borrow of what it points at. A field may point
+// at another field of the same struct, as in Rust, while the struct is only read.
 
 struct R {
   p : &i64,
   n : i64,
 }
 
+struct M {
+  m : &mut i64,
+}
+
+struct Inner {
+  n : i64,
+}
+
+struct Outer {
+  p : &i64,
+  r : &Inner,
+}
+
 fn pick(a : &i64, b : &i64) -> &i64 {
   return b;
+}
+
+fn advance(a : &i64) -> &i64 {
+  return a;
+}
+
+fn id_mut(a : &mut i64) -> &mut i64 {
+  return a;
 }
 
 // CHECK: {{^}}another variable: 7 1{{$}}
@@ -50,6 +71,71 @@ fn the_old_value() -> void {
   println!("the old value: {} {}", *q.p, q.n);
 }
 
+// CHECK: {{^}}the old value through a call: 2 1{{$}}
+fn the_old_value_through_a_call() -> void {
+  let x = 2i64;
+  let mut q = R {
+    p : &x,
+    n : 0
+  };
+  q = R {
+    p : advance(q.p),
+    n : q.n + 1
+  };
+  println!("the old value through a call: {} {}", *q.p, q.n);
+}
+
+// CHECK: {{^}}a field through a call: 2{{$}}
+fn a_field_through_a_call() -> void {
+  let x = 2i64;
+  let mut q = R {
+    p : &x,
+    n : 0
+  };
+  q.p = advance(q.p);
+  println!("a field through a call: {}", *q.p);
+}
+
+// CHECK: {{^}}a field as an argument: 2{{$}}
+fn a_field_as_an_argument() -> void {
+  let x = 2i64;
+  let y = 3i64;
+  let mut q = R {
+    p : &x,
+    n : 0
+  };
+  q.p = pick(&y, q.p);
+  println!("a field as an argument: {}", *q.p);
+}
+
+// CHECK: {{^}}a mut field through a call: 4{{$}}
+fn a_mut_field_through_a_call() -> void {
+  let mut y = 0i64;
+  let mut t = M {
+    m : id_mut(&mut y)
+  };
+  t.m = id_mut(t.m);
+  *t.m = 4;
+  println!("a mut field through a call: {}", y);
+}
+
+// CHECK: {{^}}a field behind a reference: 6{{$}}
+fn a_field_behind_a_reference() -> void {
+  let x = 2i64;
+  let inner = Inner {
+    n : 6
+  };
+  let mut o = Outer {
+    p : &x,
+    r : &inner
+  };
+  o = Outer {
+    p : &o.r.n,
+    r : o.r
+  };
+  println!("a field behind a reference: {}", *o.p);
+}
+
 // CHECK: {{^}}a reference variable: 1{{$}}
 fn a_reference_variable() -> void {
   let a = 1i64;
@@ -73,6 +159,11 @@ fn another_field() -> void {
 fn main() -> i32 {
   another_variable();
   the_old_value();
+  the_old_value_through_a_call();
+  a_field_through_a_call();
+  a_field_as_an_argument();
+  a_mut_field_through_a_call();
+  a_field_behind_a_reference();
   a_reference_variable();
   another_field();
   return 0;
