@@ -1,0 +1,89 @@
+name: SPIR-V on PoCL
+
+# Runs the SPIR-V image of each test program for an Intel GPU on PoCL, an OpenCL that runs kernels
+# on the CPU, and compares what it prints with a run on the host.
+# tests/integration_test/spirv_images_on_pocl.rs says more. ci.yml installs no PoCL, so there the
+# test passes and runs nothing. This workflow runs it every second day, and on a pull request that
+# changes the test or this file.
+on:
+  pull_request:
+    branches: [ main ]
+    paths:
+      - '.github/workflows/pocl.yml'
+      - 'tests/integration_test/spirv_images_on_pocl.rs'
+      - 'tests/runtime/pocl_dispatch.cpp'
+  schedule:
+    # 14:00 UTC, two hours after tsan.yml. Cron times are in UTC.
+    - cron: '0 14 */2 * *'
+  workflow_dispatch:
+
+jobs:
+  llvm:
+    name: Build LLVM
+    runs-on: ubuntu-26.04
+    timeout-minutes: 360
+    outputs:
+      key: ${{ steps.llvm.outputs.key }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Build LLVM if the cache does not have it
+        id: llvm
+        uses: ./.github/actions/build-own-llvm
+        with:
+          restore: 'false'
+
+  pocl:
+    name: SPIR-V images on PoCL
+    needs: llvm
+    runs-on: ubuntu-26.04
+    timeout-minutes: 120
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+      # Without PoCL the test passes and runs nothing. With this, it fails then.
+      VX_REQUIRE_POCL: 1
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: ./.github/actions/install-rust
+
+      # Restore the release cache saved by `test` in ci.yml on main. Never save a cache here.
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ needs.llvm.outputs.key }}-test
+          save-if: 'false'
+
+      - name: Use our own LLVM
+        uses: ./.github/actions/use-own-llvm
+        with:
+          key: ${{ needs.llvm.outputs.key }}
+
+      # The step above ran `apt-get update`. The test needs clinfo to find PoCL, patchelf to copy
+      # the MLIR runner libraries without LLVM, and the OpenCL and libffi headers for its dispatch
+      # library.
+      - name: Install PoCL
+        run: |
+          sudo apt-get install -y pocl-opencl-icd ocl-icd-opencl-dev clinfo patchelf libffi-dev
+          clinfo -l
+
+      - name: Build
+        run: cargo build --release --workspace
+
+      - name: Build the solver library
+        run: scripts/build_solver_library.sh target/release/vxc
+
+      # `--workspace` gives the dependencies the same features as in ci.yml, so cargo reuses the
+      # cached build. "1 passed" fails the step if the test was renamed or did not run.
+      - name: Run the SPIR-V images on PoCL
+        run: |
+          out=$(cargo test --release --workspace --test integration_test -- --exact \
+            integration_test::spirv_images_on_pocl::spirv_images_on_pocl_print_what_the_host_prints \
+            --nocapture 2>&1) || { echo "$out"; exit 1; }
+          grep -E 'spirv_images_on_pocl:|test result' <<<"$out"
+          grep -q "1 passed" <<<"$out" || { echo "$out"; echo "The test did not run"; exit 1; }
