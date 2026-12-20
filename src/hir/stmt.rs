@@ -2865,6 +2865,60 @@ impl<'a> TypeChecker<'a> {
     /// part is still used afterwards (E4009): the borrow would see the value change under it.
     /// A live `&mut` borrow is already refused as a use of the variable (E4002).
     /// `joined` holds the tasks that the right side joins before the write.
+    /// E4009 when the new value of a place holds a borrow of that place, or of a part of it:
+    /// `q = R { p : &q.n, .. }`. The value would point into the variable that holds it, and a
+    /// move of the variable leaves the reference at the old place. A place behind a reference,
+    /// as in `cur = &cur.next`, is not the variable, so it may. A value that cannot hold a
+    /// reference, as the tensor of `c = &c @ &a`, keeps nothing.
+    fn refuse_a_value_that_borrows_its_own_place(
+        &mut self,
+        lhs: &Expr,
+        lhs_ty: &Type,
+        target: &str,
+        before_rhs: &HashMap<crate::symbol::Symbol, Vec<BorrowRecord>>,
+    ) {
+        if self.speculating
+            || self.borrow.skip_borrow_check
+            || !self.type_can_hold_reference(lhs_ty)
+        {
+            return;
+        }
+        let Some((root, path)) = Self::extract_base_and_path(lhs) else {
+            return;
+        };
+        if root != target
+            || matches!(
+                self.lookup(&root).map(|(t, _)| t),
+                Some(Type::Borrow { .. } | Type::Pointer(..) | Type::Ref(..))
+            )
+        {
+            return;
+        }
+        let held = self
+            .borrow
+            .added_copies_since(before_rhs)
+            .into_iter()
+            .find(|(base, r)| {
+                base.as_ref() == root
+                    && r.borrower_name.as_deref() == Some(target)
+                    && crate::hir::places::paths_may_alias(&path, &r.path)
+            });
+        let Some((_, record)) = held else {
+            return;
+        };
+        let place = crate::hir::places::display_place(&root, &path);
+        let borrowed = crate::hir::places::display_place(&root, &record.path);
+        self.errors.error_with_code(
+            crate::diagnostic::DiagnosticCode::E4009,
+            format!(
+                "`{place}` is assigned a value that borrows `{borrowed}`. A value cannot point \
+                 into the variable that holds it: a move of the variable would leave the \
+                 reference at the old place"
+            ),
+            Some(crate::diagnostic::SourceSpan::from_ast_span(&lhs.span())),
+        );
+    }
+
     fn check_assign_while_borrowed(&mut self, lhs: &Expr, joined: &[String]) {
         if self.speculating || self.borrow.skip_borrow_check {
             return;
@@ -3220,6 +3274,7 @@ impl<'a> TypeChecker<'a> {
         }
         if let Some(target) = assignment_target {
             self.note_assignment_borrows(&target, &before_rhs, holders);
+            self.refuse_a_value_that_borrows_its_own_place(lhs, &lhs_ty, &target, &before_rhs);
         }
         if let Some(op) = op.filter(|_| matches!(lhs_ty, Type::Tensor(..))) {
             // `t -= u` moves `u` into the operator, as `t - u` does.
