@@ -2064,6 +2064,7 @@ mod tests {
         // A tensor return whose dimension is a name belongs to a template, and `write_type`
         // rejects it; a literal or `?` would serialize.
         let dim = crate::syntax::Expr::Identifier(crate::syntax::IdentifierExpr {
+            local: None,
             name: "N".into(),
             span: crate::syntax::Span::default(),
         });

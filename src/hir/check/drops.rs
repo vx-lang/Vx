@@ -776,6 +776,7 @@ fn assign_stmt(name: &str, value: Expr) -> Statement {
 
 fn let_stmt(name: &str, is_mut: bool, ty: Type, value: Expr) -> Statement {
     Statement::LetDecl(LetDeclStmt {
+        local: None,
         name: name.into(),
         is_mut,
         ty_ann: Some(ty),
@@ -923,7 +924,7 @@ fn rename_free_in_expr(e: &mut Expr, from: &str, to: &str) {
 
 fn pattern_binds(p: &Pattern, name: &str) -> bool {
     match p {
-        Pattern::Identifier(n) => n.as_ref() == name,
+        Pattern::Identifier(n, _) => n.as_ref() == name,
         Pattern::EnumVariant {
             payload: Some(parts),
             ..
@@ -1117,7 +1118,7 @@ fn payload_match(name: &str, place: Expr, payload: &EnumGlue) -> Expr {
             match glue {
                 Some(glue) => {
                     let bound = format!("{name}__payload{k}");
-                    patterns.push(Pattern::Identifier(bound.as_str().into()));
+                    patterns.push(Pattern::Identifier(bound.as_str().into(), None));
                     body.extend(glue_drops(&bound, glue, None));
                 }
                 None => patterns.push(Pattern::Wildcard),
@@ -1247,6 +1248,7 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn drops_bind_loop_item(
         &mut self,
         iter: &mut String,
+        local: &mut Option<crate::syntax::LocalId>,
         body: &mut Vec<Statement>,
         item_ty: &Type,
     ) {
@@ -1256,7 +1258,12 @@ impl<'a> TypeChecker<'a> {
         let item = self.drops_fresh("item");
         let user = std::mem::replace(iter, item.clone());
         let is_mut = crate::hir::check::raw::body_reassigns(body, &user);
-        body.insert(0, let_stmt(&user, is_mut, item_ty.clone(), ident(&item)));
+        let mut user_let = let_stmt(&user, is_mut, item_ty.clone(), ident(&item));
+        // The program's loop variable is now this `let`.
+        if let Statement::LetDecl(l) = &mut user_let {
+            l.local = local.take();
+        }
+        body.insert(0, user_let);
     }
 
     pub(crate) fn drops_fresh(&mut self, what: &str) -> String {

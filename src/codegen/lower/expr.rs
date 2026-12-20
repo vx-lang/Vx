@@ -94,7 +94,11 @@ impl<'c> LowerToMelior<'c> for IdentifierExpr {
         gen: &mut MeliorGenerator<'c>,
         block: melior::ir::BlockRef<'c, 'c>,
     ) -> Self::Output {
-        let IdentifierExpr { name, span: _ } = self;
+        let IdentifierExpr {
+            local: _,
+            name,
+            span: _,
+        } = self;
         if name.as_ref() == "true" || **name == *"false" {
             let i1_ty = gen.i1_ty;
             let val = if name.as_ref() == "true" { 1 } else { 0 };
@@ -6062,6 +6066,7 @@ impl<'c> LowerToMelior<'c> for VecMacroExpr {
                 args: vec![
                     Expr::Borrow(BorrowExpr {
                         expr: Box::new(Expr::Identifier(IdentifierExpr {
+                            local: None,
                             name: tmp_vec_name.clone().into(),
                             span: Span::default(),
                         })),

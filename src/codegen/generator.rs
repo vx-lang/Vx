@@ -20,7 +20,7 @@ type AstLocals = Vec<(crate::symbol::Symbol, Option<syntax::Type>)>;
 
 fn push_unknown_pattern_ast(pat: &syntax::Pattern, locals: &mut AstLocals) {
     match pat {
-        syntax::Pattern::Identifier(n) => locals.push((n.clone(), None)),
+        syntax::Pattern::Identifier(n, _) => locals.push((n.clone(), None)),
         syntax::Pattern::EnumVariant {
             payload: Some(pats),
             ..
@@ -3550,7 +3550,7 @@ impl<'c> MeliorGenerator<'c> {
             syntax::Pattern::Wildcard
             | syntax::Pattern::Literal(_)
             | syntax::Pattern::EnumVariant { payload: None, .. } => {}
-            syntax::Pattern::Identifier(n) => {
+            syntax::Pattern::Identifier(n, _) => {
                 locals.push((n.clone(), scrutinee.cloned()));
             }
             syntax::Pattern::EnumVariant {
@@ -3560,7 +3560,7 @@ impl<'c> MeliorGenerator<'c> {
                 payload: Some(pats),
             } => {
                 for (position, pat) in pats.iter().enumerate() {
-                    let syntax::Pattern::Identifier(n) = pat else {
+                    let syntax::Pattern::Identifier(n, _) = pat else {
                         push_unknown_pattern_ast(pat, locals);
                         continue;
                     };

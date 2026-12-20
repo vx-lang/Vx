@@ -3109,6 +3109,7 @@ impl<'a> TypeChecker<'a> {
                         kept_inside = true;
                         let value =
                             crate::syntax::Statement::LetDecl(crate::syntax::stmt::LetDeclStmt {
+                                local: None,
                                 name: "$value".into(),
                                 is_mut: false,
                                 ty_ann: None,
@@ -3119,6 +3120,7 @@ impl<'a> TypeChecker<'a> {
                         stmts.push(value);
                         *ret = Some(Box::new(Expr::Identifier(
                             crate::syntax::expr::IdentifierExpr {
+                                local: None,
                                 name: "$value".into(),
                                 span,
                             },

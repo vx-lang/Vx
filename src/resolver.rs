@@ -333,6 +333,7 @@ pub fn fill_trait_defaults_in(program: &mut crate::syntax::Program, defaults: &T
                 .collect();
             block.copied_defaults.push(signature.name.clone());
             block.methods.push(crate::syntax::Function {
+                locals: Vec::new(),
                 name: signature.name.clone(),
                 generics,
                 params: signature

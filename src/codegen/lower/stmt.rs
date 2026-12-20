@@ -194,6 +194,7 @@ impl<'c> LowerToMelior<'c> for LetDeclStmt {
         block: melior::ir::BlockRef<'c, 'c>,
     ) -> Self::Output {
         let LetDeclStmt {
+            local: _,
             name,
             is_mut,
             ty_ann,
@@ -1051,7 +1052,12 @@ impl<'c> LowerToMelior<'c> for AssignStmt {
         }
 
         let mut expected_ty = None;
-        if let Expr::Identifier(IdentifierExpr { name, span: _ }) = lhs {
+        if let Expr::Identifier(IdentifierExpr {
+            local: _,
+            name,
+            span: _,
+        }) = lhs
+        {
             if let Some((_, mem_ty)) = gen.env.get(name) {
                 if is_any_memref(*mem_ty) {
                     expected_ty = Some(
@@ -1163,7 +1169,12 @@ impl<'c> LowerToMelior<'c> for AssignStmt {
 
         // The old value's drops run now that the new value is computed, before it is stored.
         let block = gen.run_value_drops(block)?;
-        if let Expr::Identifier(IdentifierExpr { name, span: _ }) = lhs {
+        if let Expr::Identifier(IdentifierExpr {
+            local: _,
+            name,
+            span: _,
+        }) = lhs
+        {
             if let Some((mem_val, mem_ty)) = gen.env.get(name).cloned() {
                 if is_any_memref(mem_ty) {
                     let mut store_val = rhs_val;
@@ -1372,6 +1383,7 @@ impl<'c> LowerToMelior<'c> for AssignStmt {
         }) = lhs
         {
             if let Expr::Identifier(IdentifierExpr {
+                local: _,
                 name: base_name,
                 span: _,
             }) = &**base
@@ -1681,7 +1693,12 @@ impl<'c> LowerToMelior<'c> for CompoundAssignStmt {
             }
         };
 
-        if let Expr::Identifier(IdentifierExpr { name, span: _ }) = lhs {
+        if let Expr::Identifier(IdentifierExpr {
+            local: _,
+            name,
+            span: _,
+        }) = lhs
+        {
             if let Some((mem_val, mem_ty)) = gen.env.get(name).cloned() {
                 if is_any_memref(mem_ty) {
                     let store_op = OperationBuilder::new("memref.store", gen.loc())

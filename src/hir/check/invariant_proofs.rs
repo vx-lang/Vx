@@ -269,6 +269,7 @@ impl<'a> TypeChecker<'a> {
         let mut places = Vec::new();
         for (name, ty) in params {
             let root = Expr::Identifier(IdentifierExpr {
+                local: None,
                 name: name.clone(),
                 span: Span::default(),
             });
@@ -464,6 +465,7 @@ impl<'a> TypeChecker<'a> {
             return;
         };
         let root = Expr::Identifier(IdentifierExpr {
+            local: None,
             name: name.into(),
             span: Span::default(),
         });
@@ -540,6 +542,7 @@ impl<'a> TypeChecker<'a> {
             return false;
         };
         let root = Expr::Identifier(IdentifierExpr {
+            local: None,
             name: name.into(),
             span: Span::default(),
         });
@@ -633,6 +636,7 @@ impl<'a> TypeChecker<'a> {
         let root = match value {
             Expr::Identifier(_) | Expr::MemberAccess(_) => value.clone(),
             _ => Expr::Identifier(IdentifierExpr {
+                local: None,
                 name: "return".into(),
                 span: Span::default(),
             }),
@@ -677,6 +681,7 @@ impl<'a> TypeChecker<'a> {
                 Reach::Own
             };
             let root = Expr::Identifier(IdentifierExpr {
+                local: None,
                 name: name.clone(),
                 span: Span::default(),
             });
@@ -734,6 +739,7 @@ impl<'a> TypeChecker<'a> {
         };
         let mut places = Vec::new();
         let root = Expr::Identifier(IdentifierExpr {
+            local: None,
             name: "return".into(),
             span: Span::default(),
         });
@@ -758,6 +764,7 @@ impl<'a> TypeChecker<'a> {
             return;
         }
         let this = Expr::Identifier(IdentifierExpr {
+            local: None,
             name: "self".into(),
             span: Span::default(),
         });

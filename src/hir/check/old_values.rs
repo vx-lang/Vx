@@ -107,6 +107,7 @@ impl OldValues {
 
     fn push(&mut self, prefix: &str, ty: &ElementType, place: &Expr) -> Expr {
         let name = Expr::Identifier(IdentifierExpr {
+            local: None,
             name: format!("{prefix}{}", self.0.len()).into(),
             span: Span::default(),
         });

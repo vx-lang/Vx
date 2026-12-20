@@ -255,7 +255,7 @@ impl crate::hir::TypeChecker<'_> {
 fn bound_names(stmts: &[Statement]) -> HashSet<String> {
     fn pattern(p: &crate::syntax::expr::Pattern, out: &mut HashSet<String>) {
         match p {
-            crate::syntax::expr::Pattern::Identifier(n) => {
+            crate::syntax::expr::Pattern::Identifier(n, _) => {
                 out.insert(n.as_ref().to_string());
             }
             crate::syntax::expr::Pattern::EnumVariant {
