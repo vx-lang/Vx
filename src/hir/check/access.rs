@@ -2135,6 +2135,28 @@ impl<'a> TypeChecker<'a> {
         {
             return;
         }
+        // The holder can write what `from` points at, as `&mut *from` can, so a shared borrow of
+        // it must not be in use. A `&mut` one already makes the read of `from` an error (E4002).
+        let shared = self
+            .borrow
+            .live_borrows(from)
+            .iter()
+            .find(|b| !b.is_mut)
+            .cloned();
+        // Inside the value of `let holder = ..`, as for a branch's value, the `let` checks the
+        // reborrow when the value is done.
+        let in_a_let = holder.is_some_and(|h| self.borrow.pending_lets.iter().any(|(p, _)| p == h));
+        if let Some(b) = shared.filter(|_| !in_a_let) {
+            let at = self.errors.at;
+            self.errors.error_with_code(
+                crate::diagnostic::DiagnosticCode::E4003,
+                format!(
+                    "Cannot borrow '{from}' as mutable because it is also borrowed as immutable.{}",
+                    self.held_by_note(&b, from)
+                ),
+                Some(crate::diagnostic::SourceSpan::from_ast_span(&at)),
+            );
+        }
         self.borrow.record(
             from,
             BorrowRecord {

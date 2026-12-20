@@ -1,0 +1,49 @@
+//===- a_mut_reference_is_copied_after_the_last_use_of_a_reborrow.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=declined
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// `let t1 = t0`, with `t0 : &mut i64`, is valid after the last use of a shared reborrow of `*t0`,
+// and while a shared reborrow of another value is in use. After the last use of `t1`, `t0` works
+// again.
+
+fn after_the_last_use(t0 : &mut i64) -> i64 {
+  let p : &i64 = &*t0;
+  let seen = *p;
+  let t1 = t0;
+  *t1 = 22;
+  return seen;
+}
+
+fn another_value(t0 : &mut i64, other : &mut i64) -> i64 {
+  let p : &i64 = &*other;
+  let t1 = t0;
+  *t1 = 5;
+  return *p;
+}
+
+fn t0_after_t1(t0 : &mut i64) -> void {
+  let t1 = t0;
+  *t1 = 6;
+  *t0 = *t0 + 1;
+}
+
+// CHECK: {{^}}1 22{{$}}
+// CHECK-NEXT: {{^}}2 5{{$}}
+// CHECK-NEXT: {{^}}7{{$}}
+fn main() -> i32 {
+  let mut x = 1i64;
+  let mut y = 2i64;
+  let a = after_the_last_use(&mut x);
+  println!("{} {}", a, x);
+  let b = another_value(&mut x, &mut y);
+  println!("{} {}", b, x);
+  t0_after_t1(&mut x);
+  println!("{}", x);
+  return 0;
+}

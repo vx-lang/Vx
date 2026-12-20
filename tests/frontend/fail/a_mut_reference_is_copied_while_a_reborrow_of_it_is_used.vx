@@ -1,0 +1,66 @@
+//===- a_mut_reference_is_copied_while_a_reborrow_of_it_is_used.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// `let t1 = t0`, with `t0 : &mut i64`, makes `t1` a `&mut` reborrow of `t0`: a write through `t1`
+// changes `*t0`. So it is refused while `p`, a shared reborrow of `*t0`, is still read, as a
+// write through `t0` is. The same for an assignment, the value of an `if` and a field.
+
+// CHECK: Error[E4003] {{.*}}:[[@LINE+3]]:{{[0-9]+}}: Cannot borrow 't0' as mutable because it is also borrowed as immutable.
+fn a_let(t0 : &mut i64) -> void {
+  let p : &i64 = &*t0;
+  let t1 = t0;
+  *t1 = 22;
+  println!("{}", *p);
+}
+
+// CHECK: Error[E4003] {{.*}}:[[@LINE+4]]:{{[0-9]+}}: Cannot borrow 't0' as mutable because it is also borrowed as immutable.
+fn an_assignment(t0 : &mut i64, other : &mut i64) -> void {
+  let mut t1 = other;
+  let p : &i64 = &*t0;
+  t1 = t0;
+  *t1 = 22;
+  println!("{}", *p);
+}
+
+// CHECK: Error[E4003] {{.*}}:[[@LINE+3]]:{{[0-9]+}}: Cannot borrow 't0' as mutable because it is also borrowed as immutable.
+fn the_value_of_an_if(t0 : &mut i64, other : &mut i64, c : bool) -> void {
+  let p : &i64 = &*t0;
+  let t1 = if c {
+    t0
+  } else {
+    other
+  };
+  *t1 = 22;
+  println!("{}", *p);
+}
+
+struct H {
+  r : &mut i64,
+}
+
+// CHECK: Error[E4003] {{.*}}:[[@LINE+6]]:{{[0-9]+}}: Cannot borrow 't0' as mutable because it is also borrowed as immutable.
+fn a_field(t0 : &mut i64, other : &mut i64) -> void {
+  let mut h = H {
+    r : other
+  };
+  let p : &i64 = &*t0;
+  h.r = t0;
+  *h.r = 22;
+  println!("{}", *p);
+}
+
+fn main() -> i32 {
+  let mut x = 1i64;
+  let mut y = 2i64;
+  a_let(&mut x);
+  an_assignment(&mut x, &mut y);
+  the_value_of_an_if(&mut x, &mut y, true);
+  a_field(&mut x, &mut y);
+  return 0;
+}
