@@ -3808,6 +3808,13 @@ static memref::AllocaOp laneCopyTileAlloca(Value tile) {
   return {};
 }
 
+/// Whether `v` views a tile in `Memory::REG` (`memref.alloca` with
+/// `vx.registers`).
+static bool isRegisterTile(Value v) {
+  memref::AllocaOp alloca = laneCopyTileAlloca(v);
+  return alloca && alloca->hasAttr("vx.registers");
+}
+
 /// A lane copy on the GPU. With a tensor map that is not 0, and a tile that
 /// starts at a multiple of 128 bytes, thread 0 copies the tile with TMA.
 /// Otherwise each lane starts a `cp.async` for its elements of the tile. The
@@ -3955,6 +3962,8 @@ struct LaneCopyNow {
 };
 
 static LaneCopyNow laneCopyNowOf(vx::LaneCopyOp op) {
+  if (isRegisterTile(op.getSrc()))
+    return {op.getSrc(), op.getDst(), true};
   auto type = cast<MemRefType>(op.getDst().getType());
   auto space = dyn_cast_or_null<IntegerAttr>(type.getMemorySpace());
   if (space && space.getInt() == 3)
@@ -5603,20 +5612,54 @@ static void expandLaneMatmulScaledWithTcgen05(OpBuilder &b,
   });
 }
 
+/// Strips memref view and cast ops to reach the underlying memref value.
+static Value stripMemrefViews(Value v) {
+  while (Operation *def = v.getDefiningOp()) {
+    if (auto meta = dyn_cast<memref::ExtractStridedMetadataOp>(def)) {
+      v = meta.getSource();
+      continue;
+    }
+    if (auto view = dyn_cast<memref::ViewOp>(def)) {
+      v = view.getSource();
+      continue;
+    }
+    if (isa<memref::ReinterpretCastOp, memref::SubViewOp, memref::CastOp,
+            memref::MemorySpaceCastOp>(def)) {
+      v = def->getOperand(0);
+      continue;
+    }
+    break;
+  }
+  return v;
+}
+
+/// Whether `v` views a tensor parameter in device memory (an entry block
+/// argument of the GPU kernel, not a local alloca or constant global).
+static bool isDeviceMemref(Value v) {
+  auto arg = dyn_cast<BlockArgument>(stripMemrefViews(v));
+  return arg && arg.getOwner()->isEntryBlock() &&
+         isa_and_nonnull<gpu::GPUFuncOp>(arg.getOwner()->getParentOp());
+}
+
 /// Whether the Metal printer can print a lane matmul with the simdgroup
-/// matrices of the Apple GPU: an f32 result, f32 or f16 tiles in shared
-/// memory, static sizes that are multiples of 8, and rows whose elements are
-/// next to each other (src/dialect/MetalImage.cpp, `laneMatmul`).
+/// matrices of the Apple GPU: an f32 result in shared memory or `Memory::REG`,
+/// f32 or f16 tiles in shared or device memory, static sizes that are
+/// multiples of 8, and rows whose elements are next to each other
+/// (src/dialect/MetalImage.cpp, `laneMatmul`).
 static bool fitsSimdgroupMatrices(vx::LaneMatmulOp op) {
   auto fits = [](Value v, bool result) {
     auto t = cast<MemRefType>(v.getType());
     Type elem = t.getElementType();
     auto space = dyn_cast_or_null<IntegerAttr>(t.getMemorySpace());
+    bool spaceOk =
+        (space && space.getInt() == 3) ||
+        (result ? isRegisterTile(v)
+                : ((!space || space.getInt() == 0 || space.getInt() == 1) &&
+                   isDeviceMemref(v)));
     SmallVector<int64_t> strides;
     int64_t offset;
     return t.getRank() == 2 && t.hasStaticShape() &&
-           (elem.isF32() || (!result && elem.isF16())) && space &&
-           space.getInt() == 3 &&
+           (elem.isF32() || (!result && elem.isF16())) && spaceOk &&
            succeeded(t.getStridesAndOffset(strides, offset)) &&
            strides[1] == 1 && t.getDimSize(0) % 8 == 0 &&
            t.getDimSize(1) % 8 == 0 && t.getDimSize(1) > 0;
@@ -6176,7 +6219,7 @@ expandLaneMatmulWithoutTile(gpu::GPUFuncOp func, vx::LaneMatmulOp op, Type elem,
       return false;
     LaneCopyNow c = laneCopyNowOf(copy);
     if (!c.toTensor || c.tile.getType() != accType ||
-        laneCopyTileAlloca(c.tensor) == tile)
+        laneCopyTileAlloca(c.tensor) == tile || isRegisterTile(c.tensor))
       return false;
     if (!llvm::is_contained(copies, copy))
       copies.push_back(copy);
@@ -6350,8 +6393,8 @@ static bool keepSimdgroupSumsInRegisters(vx::LaneMatmulOp op, int64_t number,
     SmallVector<int64_t> strides;
     int64_t offset;
     if (!c.toTensor || c.tile.getType() != accType ||
-        laneCopyTileAlloca(c.tensor) == tile || tensor.getRank() != 2 ||
-        !tensor.getElementType().isF32() ||
+        laneCopyTileAlloca(c.tensor) == tile || isRegisterTile(c.tensor) ||
+        tensor.getRank() != 2 || !tensor.getElementType().isF32() ||
         failed(tensor.getStridesAndOffset(strides, offset)) || strides[1] != 1)
       return false;
     others.push_back(copy);
@@ -9340,6 +9383,14 @@ struct ConvertVxToStandardPass
     if (chip)
       gpuModule->setAttr("vx.chip", chip);
 
+    // Only the Metal printer has a meaning for `vx.subgroup_schedule_barrier`.
+    auto eraseScheduleBarriers = [](Operation *root) {
+      SmallVector<vx::SubgroupScheduleBarrierOp> hints;
+      root->walk([&](vx::SubgroupScheduleBarrierOp h) { hints.push_back(h); });
+      for (vx::SubgroupScheduleBarrierOp h : hints)
+        h.erase();
+    };
+
     // The kernels' callees and constant tables, copied once each. The host
     // keeps its own: only the device clone needs these.
     {
@@ -9374,14 +9425,8 @@ struct ConvertVxToStandardPass
               b.create<gpu::BarrierOp>(bar.getLoc());
               bar.erase();
             }
-            // Only the Metal printer has a meaning for this hint.
-            if (pipelineOfKernel(kernel) != DevicePipeline::Metal) {
-              SmallVector<vx::SubgroupScheduleBarrierOp> hints;
-              copy->walk(
-                  [&](vx::SubgroupScheduleBarrierOp h) { hints.push_back(h); });
-              for (vx::SubgroupScheduleBarrierOp h : hints)
-                h.erase();
-            }
+            if (pipelineOfKernel(kernel) != DevicePipeline::Metal)
+              eraseScheduleBarriers(copy);
           }
       }
     }
@@ -9475,9 +9520,9 @@ struct ConvertVxToStandardPass
         constexpr StringLiteral subgroupRegistersAttr = "vx.subgroup_registers";
         gpuFunc.walk([&](vx::LaneOpInterface lane) {
           for (Value v : lane->getOperands())
-            if (memref::AllocaOp a = laneCopyTileAlloca(v);
-                a && a->hasAttr("vx.registers"))
-              a->setAttr(subgroupRegistersAttr, UnitAttr::get(a.getContext()));
+            if (isRegisterTile(v))
+              laneCopyTileAlloca(v)->setAttr(subgroupRegistersAttr,
+                                             UnitAttr::get(lane.getContext()));
         });
         SmallPtrSet<Operation *, 4> expanded;
         int64_t registerTiles = 0;
@@ -9698,15 +9743,25 @@ struct ConvertVxToStandardPass
             smemAllocas.push_back(a);
         });
         // A tile in simdgroup matrices keeps its alloca, which the Metal
-        // printer gives no memory. It becomes a global below, but takes no
+        // printer gives no memory (matching `isRegisterOperand` in
+        // src/dialect/MetalImage.cpp). It becomes a global below, but takes no
         // part in the size of the shared memory.
         SmallVector<memref::AllocaOp> inRegisters;
         llvm::erase_if(smemAllocas, [&](memref::AllocaOp a) {
           SmallVector<Operation *> uses;
           accessesOf(a.getResult(), uses);
           bool registers =
-              !uses.empty() && llvm::all_of(uses, [](Operation *u) {
-                return u->hasAttr(simdgroupRegistersAttr);
+              !uses.empty() && llvm::all_of(uses, [&](Operation *u) {
+                if (!u->hasAttr(simdgroupRegistersAttr))
+                  return false;
+                unsigned tileIdx = isa<vx::LaneCopyOp>(u) ? 1 : 0;
+                return laneCopyTileAlloca(u->getOperand(tileIdx)) == a &&
+                       llvm::all_of(llvm::enumerate(u->getOperands()),
+                                    [&](auto it) {
+                                      return it.index() == tileIdx ||
+                                             laneCopyTileAlloca(it.value()) !=
+                                                 a;
+                                    });
               });
           if (registers)
             inRegisters.push_back(a);
@@ -10020,13 +10075,122 @@ struct ConvertVxToStandardPass
         }
       }
 
+      if (pipelineOfKernel(kernel) != DevicePipeline::Metal)
+        eraseScheduleBarriers(gpuFunc);
+
       // The device half of `vx.barrier` (Vx#379). The host half is erased by
       // BarrierOpLowering; both halves exist because the op means "block-wide
       // sync" and only the device HAS blocks.
+      //
+      // First elide a subgroup barrier right after a `simdgroup_registers`
+      // matmul (which writes no memory) when followed by another
+      // `simdgroup_registers` matmul that has its own trailing barrier, or by
+      // a `simdgroup_registers` copy whose destination is disjoint from every
+      // matmul input since the previous kept barrier. (Subgroup barriers right
+      // before a block barrier are elided once in MetalImage.cpp after loop
+      // folding.)
       {
+        auto isPrivateScalarLoad = [](Operation *o) {
+          auto load = dyn_cast<memref::LoadOp>(o);
+          if (!load)
+            return false;
+          auto t = cast<MemRefType>(load.getMemRef().getType());
+          auto space = dyn_cast_or_null<IntegerAttr>(t.getMemorySpace());
+          return t.getRank() == 0 && (!space || space.getInt() == 0) &&
+                 isa_and_nonnull<memref::AllocaOp>(
+                     load.getMemRef().getDefiningOp());
+        };
+        auto isAnyBarrier = [](Operation *o) {
+          return isa<vx::BarrierOp, gpu::BarrierOp, NVVM::SyncWarpOp>(o);
+        };
+        auto isSkipped = [&](Operation *o) {
+          return isMemoryEffectFree(o) || isPrivateScalarLoad(o) ||
+                 isa<vx::SubgroupScheduleBarrierOp>(o);
+        };
+        auto prevEffect = [&](Operation *o) -> Operation * {
+          for (Operation *p = o->getPrevNode(); p; p = p->getPrevNode())
+            if (!isSkipped(p))
+              return p;
+          return nullptr;
+        };
+        auto nextEffect = [&](Operation *o) -> Operation * {
+          for (Operation *n = o->getNextNode(); n; n = n->getNextNode())
+            if (!isSkipped(n))
+              return n;
+          return nullptr;
+        };
+        enum class RootKind { Unknown, Alloca, Global, Device };
+        struct MemrefRoot {
+          RootKind kind = RootKind::Unknown;
+          Operation *op = nullptr;
+          FlatSymbolRefAttr global;
+          BlockArgument arg;
+        };
+        auto rootOf = [&](Value v) -> MemrefRoot {
+          v = stripMemrefViews(v);
+          if (Operation *def = v.getDefiningOp()) {
+            if (isa<memref::AllocaOp>(def))
+              return {RootKind::Alloca, def, {}, {}};
+            if (auto gg = dyn_cast<memref::GetGlobalOp>(def))
+              return {RootKind::Global, nullptr, gg.getNameAttr(), {}};
+            return {};
+          }
+          if (auto arg = dyn_cast<BlockArgument>(v);
+              arg && arg.getOwner() == &gpuFunc.getBody().front())
+            return {RootKind::Device, nullptr, {}, arg};
+          return {};
+        };
+        auto provenDisjoint = [&](Value a, Value b) {
+          MemrefRoot ra = rootOf(a), rb = rootOf(b);
+          if (ra.kind == RootKind::Unknown || rb.kind == RootKind::Unknown)
+            return false;
+          if (ra.kind != rb.kind)
+            return true;
+          if (ra.kind == RootKind::Alloca)
+            return ra.op != rb.op;
+          if (ra.kind == RootKind::Global)
+            return ra.global != rb.global;
+          return ra.arg != rb.arg;
+        };
         SmallVector<vx::BarrierOp> barriers;
         gpuFunc.walk([&](vx::BarrierOp bar) { barriers.push_back(bar); });
         for (vx::BarrierOp bar : barriers) {
+          if (bar->hasAttr("subgroup")) {
+            Operation *next = nextEffect(bar);
+            bool redundant = false;
+            if (auto mm = dyn_cast_or_null<vx::LaneMatmulOp>(prevEffect(bar));
+                mm && mm->hasAttr(simdgroupRegistersAttr) && next) {
+              if (isa<vx::LaneMatmulOp>(next) &&
+                  next->hasAttr(simdgroupRegistersAttr)) {
+                Operation *after = nextEffect(next);
+                redundant = after && isAnyBarrier(after);
+              } else if (auto copy = dyn_cast<vx::LaneCopyOp>(next);
+                         copy && copy->hasAttr(simdgroupRegistersAttr)) {
+                bool allDisjoint = true;
+                for (Operation *p = bar->getPrevNode(); p;
+                     p = p->getPrevNode()) {
+                  if (isSkipped(p))
+                    continue;
+                  if (isAnyBarrier(p) ||
+                      (isa<vx::LaneCopyOp>(p) &&
+                       p->hasAttr(simdgroupRegistersAttr)))
+                    break;
+                  auto m = dyn_cast<vx::LaneMatmulOp>(p);
+                  if (!m || !m->hasAttr(simdgroupRegistersAttr) ||
+                      !provenDisjoint(copy.getDst(), m.getLhs()) ||
+                      !provenDisjoint(copy.getDst(), m.getRhs())) {
+                    allDisjoint = false;
+                    break;
+                  }
+                }
+                redundant = allDisjoint;
+              }
+            }
+            if (redundant) {
+              bar.erase();
+              continue;
+            }
+          }
           OpBuilder b(bar);
           // The end of a lane loop in a subgroup loop: the lanes of one warp
           // wait for each other, and the other warps go on.

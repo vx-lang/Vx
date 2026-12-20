@@ -164,6 +164,9 @@ private:
   // subgroups (`simdgroup_registers`), the numbers of rows and columns of its
   // 8 x 8 pieces.
   std::map<int64_t, std::pair<int64_t, int64_t>> registerSums;
+  // Memrefs (allocas, globals, and their views) whose only accesses are
+  // `simdgroup_registers` ops. They take no storage and print no views.
+  DenseSet<Value> registerMemrefs;
 
   bool fail(Operation *op, const Twine &why) {
     if (failure.empty()) {
@@ -553,24 +556,44 @@ bool Printer::kernel(gpu::GPUFuncOp f) {
   depth = 1;
 
   // The accumulators that stay in simdgroup matrices. Each lane matmul, fill
-  // and copy of one has `simdgroup_registers`, and its tile has no shared
-  // memory (`keepSimdgroupSumsInRegisters` in src/dialect/VxLowering.cpp).
+  // and copy of one has `simdgroup_registers`, and its tile has no memory
+  // (`keepSimdgroupSumsInRegisters` in src/dialect/VxLowering.cpp).
   registerSums.clear();
+  registerMemrefs.clear();
+  // The operand index holding the register tile of a `simdgroup_registers` op:
+  // operand 1 for `vx.lane_copy` (source), operand 0 for matmul, fill, scale.
+  auto registerTileIdx = [](Operation *o) -> unsigned {
+    return o->getName().getStringRef() == "vx.lane_copy" ? 1 : 0;
+  };
   f.walk([&](Operation *o) {
     auto number = o->getAttrOfType<IntegerAttr>(simdgroupRegisters);
     if (!number)
       return;
-    // The tile is the first operand of a matmul, a fill or a scale, and the
-    // source of a copy.
-    Value tile = o->getOperand(o->getName().getStringRef() == "vx.lane_copy");
+    Value tile = o->getOperand(registerTileIdx(o));
     auto t = cast<MemRefType>(tile.getType());
     registerSums[number.getInt()] = {t.getDimSize(0) / 8, t.getDimSize(1) / 8};
   });
+  // Whether `val` is the register-tile operand of a `simdgroup_registers` op
+  // (not the destination of a copy, an input of a matmul, or a scale vector).
+  auto isRegisterOperand = [&](Operation *user, Value val) {
+    if (!user->hasAttr(simdgroupRegisters))
+      return false;
+    unsigned tileIdx = registerTileIdx(user);
+    return user->getOperand(tileIdx) == val &&
+           llvm::all_of(llvm::enumerate(user->getOperands()), [&](auto it) {
+             return it.index() == tileIdx || it.value() != val;
+           });
+  };
   // Whether only those ops use the memref `v`, through its views.
   std::function<bool(Value)> onlyInRegisters = [&](Value v) {
     for (Operation *user : v.getUsers()) {
       if (auto meta = dyn_cast<memref::ExtractStridedMetadataOp>(user)) {
-        if (!onlyInRegisters(meta.getBaseBuffer()))
+        if (!meta.getOffset().use_empty() ||
+            llvm::any_of(meta.getSizes(),
+                         [](Value s) { return !s.use_empty(); }) ||
+            llvm::any_of(meta.getStrides(),
+                         [](Value s) { return !s.use_empty(); }) ||
+            !onlyInRegisters(meta.getBaseBuffer()))
           return false;
         continue;
       }
@@ -580,15 +603,32 @@ bool Printer::kernel(gpu::GPUFuncOp f) {
           return false;
         continue;
       }
-      if (!user->hasAttr(simdgroupRegisters))
+      if (!isRegisterOperand(user, v))
         return false;
     }
     return true;
   };
+  std::function<void(Value)> markRegisterMemref = [&](Value v) {
+    if (!registerMemrefs.insert(v).second)
+      return;
+    for (Operation *user : v.getUsers()) {
+      if (auto meta = dyn_cast<memref::ExtractStridedMetadataOp>(user))
+        markRegisterMemref(meta.getBaseBuffer());
+      else if (isa<memref::CastOp, memref::MemorySpaceCastOp,
+                   memref::ReinterpretCastOp, memref::SubViewOp>(user))
+        markRegisterMemref(user->getResult(0));
+    }
+  };
   llvm::StringSet<> used;
   f.walk([&](memref::GetGlobalOp get) {
-    if (!onlyInRegisters(get.getResult()))
+    if (!get.getResult().use_empty() && onlyInRegisters(get.getResult()))
+      markRegisterMemref(get.getResult());
+    else
       used.insert(get.getName());
+  });
+  f.walk([&](memref::AllocaOp alloca) {
+    if (!alloca.getResult().use_empty() && onlyInRegisters(alloca.getResult()))
+      markRegisterMemref(alloca.getResult());
   });
 
   // Shared memory that this kernel uses.
@@ -922,19 +962,23 @@ bool Printer::laneMatmul(Operation *o) {
   if (!o->hasAttr("subgroup"))
     return fail(o, "a tile matmul in the code of a loop of blocks, which the "
                    "SIMD-groups of an Apple GPU cannot split");
+  // With `simdgroup_registers`, the pieces of the result are the matrices of
+  // the kernel that hold the accumulator, and they stay there.
+  auto number = o->getAttrOfType<IntegerAttr>(simdgroupRegisters);
   View tiles[3];
   std::string matrix[3], stride[3];
-  for (unsigned k = 0; k < 3; ++k) {
+  for (unsigned k = number ? 1 : 0; k < 3; ++k) {
     auto t = cast<MemRefType>(o->getOperand(k).getType());
     SmallVector<int64_t> strides;
     int64_t offset;
     if (!viewOf(o->getOperand(k), tiles[k], o))
       return false;
-    if (tiles[k].space != "threadgroup" || t.getRank() != 2 ||
-        !t.hasStaticShape() || failed(t.getStridesAndOffset(strides, offset)) ||
-        strides[1] != 1)
+    bool spaceOk = tiles[k].space == "threadgroup" ||
+                   (k > 0 && tiles[k].space == "device");
+    if (!spaceOk || t.getRank() != 2 || !t.hasStaticShape() ||
+        failed(t.getStridesAndOffset(strides, offset)) || strides[1] != 1)
       return fail(o, "a matmul of tiles whose rows are not next to each "
-                     "other in shared memory");
+                     "other in shared or device memory");
     if (t.getElementType().isF32())
       matrix[k] = "simdgroup_float8x8";
     else if (t.getElementType().isF16() && k > 0)
@@ -952,9 +996,6 @@ bool Printer::laneMatmul(Operation *o) {
          acc.getDimSize(1) % 8 == 0 &&
          "the lowering left only matmuls of whole 8 x 8 pieces");
   auto at = [&](unsigned k) { return tiles[k].ptr + " + " + tiles[k].origin; };
-  // With `simdgroup_registers`, the pieces of the result are the matrices of
-  // the kernel that hold the accumulator, and they stay there.
-  auto number = o->getAttrOfType<IntegerAttr>(simdgroupRegisters);
   std::string c =
       number ? "vx_sums" + std::to_string(number.getInt()) : fresh("mm");
   std::string a = fresh("ma"), b = fresh("mb");
@@ -1049,10 +1090,10 @@ bool Printer::laneCopy(Operation *o) {
   View dst;
   if (!viewOf(o->getOperand(0), dst, o))
     return false;
-  if (dst.space != "device" || dst.sizes.size() != 2 ||
-      o->getNumOperands() != 4)
+  if ((dst.space != "device" && dst.space != "threadgroup") ||
+      dst.sizes.size() != 2 || o->getNumOperands() != 4)
     return fail(o, "a copy of simdgroup matrices to a tensor that is not a "
-                   "tensor of 2 dimensions in device memory");
+                   "tensor of 2 dimensions in device or shared memory");
   std::string top = fresh("r"), left = fresh("c");
   line() << "{\n";
   ++depth;
@@ -2118,6 +2159,13 @@ bool Printer::mmaOp(Operation *o) {
 }
 
 bool Printer::memrefOp(Operation *o) {
+  if (auto meta = dyn_cast<memref::ExtractStridedMetadataOp>(o)) {
+    if (registerMemrefs.contains(meta.getBaseBuffer()))
+      return true;
+  } else if (o->getNumResults() == 1 &&
+             registerMemrefs.contains(o->getResult(0))) {
+    return true;
+  }
   if (auto load = dyn_cast<memref::LoadOp>(o)) {
     View v;
     if (!viewOf(load.getMemRef(), v, o))
