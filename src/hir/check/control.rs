@@ -2855,6 +2855,34 @@ fn prefer_last_branch_name(firsts: &[HashMap<Place, Symbol>]) -> HashMap<Place, 
     names
 }
 
+/// The name that a branch gives the value of `place` where the branch starts, from the `names` of
+/// that value in the facts from before the branches, each with the fact that holds it.
+///
+/// The first change of `place` in the branch renames it in each fact that reads it. A write
+/// `t[i] = x` or a push adds `j == i` to the facts about the other elements, and a later change of
+/// `i` renames that `i` too. Such a name is a value of `i` inside the branch, and a fact can hold
+/// several of them. So the name in a fact that read `place` before the branches is the value at
+/// the start. Without such a fact, no fact from before the branches says what `place` was, so any
+/// name will do, and the oldest one is taken.
+fn value_at_branch_start(place: &Place, names: &[(usize, Symbol)], start: &BranchStart) -> Symbol {
+    let (_, first) = &names[0];
+    if names.iter().all(|(_, name)| name == first) {
+        return first.clone();
+    }
+    let read_it = |k: usize| {
+        let mut reads = false;
+        visit_expr(&start.facts[k], &mut |e| {
+            reads |= Place::of(e).as_ref() == Some(place);
+        });
+        reads
+    };
+    let age = |name: &Symbol| OldValues::index_of(name).expect("an old value");
+    (names.iter())
+        .min_by_key(|(k, name)| (!read_it(*k), age(name)))
+        .map(|(_, name)| name.clone())
+        .expect("a place with an old value has a name")
+}
+
 /// Gives each place's old value before the branches one shared `$old_N` name across all branches.
 /// Picks the last branch's name so an inner `else if` chain moves its learned facts without a copy.
 fn unify_branch_old_values<'a>(
@@ -2867,17 +2895,22 @@ fn unify_branch_old_values<'a>(
         .collect();
     let mut firsts = Vec::with_capacity(ends.len());
     for (end, changed) in ends.iter().zip(&changed) {
-        let mut first = HashMap::new();
+        // Each name of the old value of a place, with the fact that holds it.
+        let mut names: HashMap<Place, Vec<(usize, Symbol)>> = HashMap::new();
         for &k in changed {
             visit_new_old_values(&end.before[k], start, old_values, |place, name| {
-                if let Some(previous) = first.insert(place, name.clone()) {
-                    assert_eq!(
-                        previous, *name,
-                        "a branch gives the old value of a place one name"
-                    );
+                let names = names.entry(place).or_default();
+                if !names.contains(&(k, name.clone())) {
+                    names.push((k, name.clone()));
                 }
             });
         }
+        let first: HashMap<Place, Symbol> = (names.into_iter())
+            .map(|(place, names)| {
+                let name = value_at_branch_start(&place, &names, start);
+                (place, name)
+            })
+            .collect();
         firsts.push(first);
     }
     let names = prefer_last_branch_name(&firsts);
@@ -3388,6 +3421,33 @@ mod tests {
             Expr::RelationalOp(r) => &r.rhs,
             _ => panic!("the fact is not a comparison: {fact:?}"),
         }
+    }
+
+    /// A branch can name several old values of `i`: a write `t[i] = x` adds `0 == i` to a fact
+    /// about `t[0]`, and a later `i = i + 1` renames that `i`. The value where the branch starts
+    /// is the name in a fact that read `i` before the branch, also when another name is older.
+    /// Without such a fact, the oldest name is taken.
+    #[test]
+    fn the_value_at_a_branch_start_is_the_name_in_a_fact_that_read_the_place() {
+        let i = ident(&"i".into());
+        let place = Place::of(&i).expect("`i` is a place");
+        let start = BranchStart {
+            facts: fact_list([less_than(ident(&"t".into()), "1"), less_than(i, "5")]),
+            old_value_count: 0,
+        };
+        let (older, newer): (Symbol, Symbol) = ("$old_1".into(), "$old_2".into());
+        let names = [(0, older.clone()), (1, newer.clone())];
+        assert_eq!(
+            value_at_branch_start(&place, &names, &start),
+            newer,
+            "the second fact read `i`, so its name is the value at the start"
+        );
+        let names = [(0, newer), (0, older.clone())];
+        assert_eq!(
+            value_at_branch_start(&place, &names, &start),
+            older,
+            "no fact read `i`, so the oldest name is taken"
+        );
     }
 
     /// The join moves the facts that each branch learned into the joined fact and does not copy
