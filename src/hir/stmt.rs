@@ -4506,7 +4506,9 @@ impl<'a> TypeChecker<'a> {
         prover: &mut hir::prover::SmtProver,
         calls: &mut CallNames,
     ) -> Vec<String> {
-        use crate::hir::check::range_quantifiers::{quantifier, reads_of_equal_bases, Candidate};
+        use crate::hir::check::range_quantifiers::{
+            decide, quantifier, reads_of_equal_bases, Candidate, Decided,
+        };
         let mut warnings = Vec::new();
         let mut made = 0;
         let reads = reads_of_equal_bases(&ranges.reads, &ranges.equal_names);
@@ -4536,6 +4538,14 @@ impl<'a> TypeChecker<'a> {
                     if lowered.is_ok_and(|smt| !written.insert(smt)) {
                         continue;
                     }
+                    // An instance at a written index is true, and gives the proof nothing. The
+                    // check for a copy comes first: `decide` changes `0 <= 0` for the number `0`
+                    // but not for `0 as usize as i64`, so two copies would differ after it.
+                    let typed = match decide(typed.clone()) {
+                        Decided::Value(true) => continue,
+                        Decided::Value(false) => typed,
+                        Decided::Open(e) => *e,
+                    };
                     made += 1;
                     let mut facts = Vec::new();
                     let fact = self.abstract_typed_calls(&typed, calls, &mut facts);
