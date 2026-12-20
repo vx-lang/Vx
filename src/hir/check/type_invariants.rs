@@ -170,23 +170,37 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// E8014 for an `mlir!` block that makes a value of a type with an invariant of another
-    /// module, or a value that holds a value of that type. The block makes the value without the
+    /// module, or a value that holds a value of that type. E5007 when the value holds a struct
+    /// with a field that this code cannot change. The block makes the value without the
     /// functions of that module, as a struct literal does. `unsafe` does not change this.
     pub(crate) fn check_mlir_block_module(&mut self, returns: &Type, span: &Span) {
         if self.speculating {
             return;
         }
-        let held = self.invariant_types_held_by(returns);
-        let Some(decl) = held.into_iter().find(|d| d.place.file != self.errors.file) else {
-            return;
-        };
-        let name = &decl.name;
-        let makes = match returns.to_string() == name.as_ref() {
+        let makes = |name: &str| match returns.to_string() == name {
             true => format!("this `mlir!` block makes a value of `{name}`"),
             false => format!(
                 "this `mlir!` block makes a value of `{returns}`, which holds a value of `{name}`"
             ),
         };
+        let held = self.invariant_types_held_by(returns);
+        let Some(decl) = held.into_iter().find(|d| d.place.file != self.errors.file) else {
+            if let Some(field) = self.field_out_of_reach(returns, span) {
+                let message = format!(
+                    "{}. So it sets {}",
+                    makes(&field.struct_name),
+                    field.describe()
+                );
+                self.errors.error_with_code(
+                    crate::diagnostic::DiagnosticCode::E5007,
+                    message,
+                    Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
+                );
+            }
+            return;
+        };
+        let name = &decl.name;
+        let makes = makes(name);
         let message = format!(
             "{makes}. `{name}` has an invariant, so only code in `{}` can make a value of `{name}`",
             Self::module_file_name(decl)

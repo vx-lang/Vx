@@ -204,12 +204,10 @@ pub fn is_null_mut<T>(p : *mut T) -> bool {
   return is_null(p as *const T);
 }
 
-/// A `*mut T` that is never null. It copies, as a raw pointer does. It has an invariant, so only
-/// code in this file can build one from its field. That keeps a null pointer out of it.
+/// A `*mut T` that is never null. It copies, as a raw pointer does. Its field is private, so only
+/// code in this file can build one. That keeps a null pointer out of it.
 pub struct NonNull<T> {
   ptr : *mut T,
-
-  invariant true,
 }
 
 impl<T> Copy for NonNull<T> {}

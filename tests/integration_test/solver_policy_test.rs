@@ -187,7 +187,7 @@ fn opting_out_compiles_but_says_so_every_time() {
 }
 
 /// A function that breaks the invariant of its type: `n` can pass `cap`. `Token` has only
-/// `invariant true`, as a capability type has, which needs no proof and no warning.
+/// `invariant true`, which needs no proof and no warning.
 const BROKEN_INVARIANT: &str = r#"struct Counter {
   n : i32,
   cap : i32,

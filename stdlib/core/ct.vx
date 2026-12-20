@@ -68,8 +68,6 @@ stamp_ct!(i64 , i64);
 pub struct Choice {
   // 1 for true and 0 for false. Only this file can build a `Choice`, so the bit is 0 or 1.
   bit : u8,
-
-  invariant true,
 }
 
 impl Copy for Choice {}

@@ -211,19 +211,18 @@ impl<'a> TypeChecker<'a> {
         true
     }
 
-    /// E5007 for a struct literal that sets a field that the code may not change. A struct
-    /// literal sets each field, so only code that can change each field can build the value.
-    /// It reports the first such field.
-    pub(crate) fn check_struct_literal_levels(
-        &mut self,
-        name: &str,
-        fields: &[crate::symbol::Symbol],
-        at: &Span,
-    ) {
+    /// E5007 for a struct literal of a struct with a field that the code may not change. A
+    /// struct literal sets each field, so only code that can change each field can build the
+    /// value. It reports the first such field, also one that the literal leaves out.
+    pub(crate) fn check_struct_literal_levels(&mut self, name: &str, at: &Span) {
         let Some(decl) = self.env.structs.get(name).copied() else {
             let ty = Type::Struct(name.into(), None);
-            for field in fields {
-                let linked = self.linked_field(&ty, field);
+            let fields = self.worker.global.registry.struct_fields_of(&ty);
+            let members: Vec<_> = fields.map_or(Vec::new(), |f| {
+                f.fields.iter().map(|(member, _)| member.clone()).collect()
+            });
+            for member in members {
+                let linked = self.linked_field(&ty, &member);
                 if linked.is_some_and(|f| {
                     self.check_linked_field_write(&f, at, "this struct literal sets")
                 }) {
@@ -236,10 +235,98 @@ impl<'a> TypeChecker<'a> {
         if !decl.invariants.is_empty() && decl.place.file != self.errors.file {
             return;
         }
-        for field in fields {
-            if self.check_field_write(decl, field, at, "this struct literal sets") {
+        for (member, _) in &decl.fields {
+            if self.check_field_write(decl, member, at, "this struct literal sets") {
                 return;
             }
         }
+    }
+
+    /// The first field that the code at `at` cannot change, in a struct that a value of `ty`
+    /// holds. Code that cannot set the field cannot make the value. The struct is `ty`, a type
+    /// argument, a field or a payload at any depth, or a value behind a reference. A value behind
+    /// a raw pointer does not count, because a read through one is `unsafe`.
+    pub(crate) fn field_out_of_reach(&self, ty: &Type, at: &Span) -> Option<FieldOutOfReach> {
+        self.find_field_out_of_reach(ty, at, &mut std::collections::HashSet::new())
+    }
+
+    fn find_field_out_of_reach(
+        &self,
+        ty: &Type,
+        at: &Span,
+        seen: &mut std::collections::HashSet<crate::symbol::Symbol>,
+    ) -> Option<FieldOutOfReach> {
+        let name = match ty {
+            Type::Borrow { inner, .. } | Type::Ref(inner, _) => {
+                return self.find_field_out_of_reach(inner, at, seen);
+            }
+            Type::GenericInstance(base, args) => {
+                return std::iter::once(&**base)
+                    .chain(args)
+                    .find_map(|t| self.find_field_out_of_reach(t, at, seen));
+            }
+            Type::Struct(name, _) | Type::Enum(name, _) if seen.insert(name.clone()) => name,
+            _ => return None,
+        };
+        if let Some(decl) = self.env.structs.get(name).copied() {
+            for (member, _) in &decl.fields {
+                let Some(level) = decl.field_level(member) else {
+                    continue;
+                };
+                if !self.field_level_reaches(decl, level.write, at) {
+                    return Some(FieldOutOfReach {
+                        struct_name: name.clone(),
+                        member: member.clone(),
+                        why: format!(
+                            "The field is {} in `{}`, so only {} can change it",
+                            level.written(),
+                            Self::module_file_name(decl),
+                            self.who_reaches(decl, level.write),
+                        ),
+                    });
+                }
+            }
+            return (decl.fields.iter())
+                .find_map(|(_, t)| self.find_field_out_of_reach(t, at, seen));
+        }
+        if let Some(decl) = self.env.enums.get(name).copied() {
+            return (decl.variants.iter())
+                .flat_map(|(_, payload)| payload.iter().flatten())
+                .find_map(|t| self.find_field_out_of_reach(t, at, seen));
+        }
+        let fields = self.worker.global.registry.struct_fields_of(ty)?;
+        for (member, _) in &fields.fields {
+            let linked = self.linked_field(ty, member)?;
+            if linked.level.write != Visibility::Public {
+                return Some(FieldOutOfReach {
+                    struct_name: name.clone(),
+                    member: member.clone(),
+                    why: format!(
+                        "The field is {} {}, so only that library can change it",
+                        linked.level.written(),
+                        linked.place(),
+                    ),
+                });
+            }
+        }
+        (fields.fields.iter()).find_map(|(_, t)| self.find_field_out_of_reach(t, at, seen))
+    }
+}
+
+/// A field that some code cannot change. So that code cannot make a value of its struct.
+pub(crate) struct FieldOutOfReach {
+    pub(crate) struct_name: crate::symbol::Symbol,
+    member: crate::symbol::Symbol,
+    /// As in "The field is private in `fs.vx`, so only code in `fs.vx` can change it".
+    why: String,
+}
+
+impl FieldOutOfReach {
+    /// "the field `ptr` of `File`. The field is private in `fs.vx`, ..." for a message.
+    pub(crate) fn describe(&self) -> String {
+        format!(
+            "the field `{}` of `{}`. {}",
+            self.member, self.struct_name, self.why
+        )
     }
 }
