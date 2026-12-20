@@ -2527,7 +2527,7 @@ impl<'a> Parser<'a> {
             } else if self.peek().kind == TokenType::Identifier("sealed")
                 && matches!(
                     self.peek_n(1).kind,
-                    TokenType::Pub | TokenType::Identifier("pkg")
+                    TokenType::Pub | TokenType::Identifier("pkg") | TokenType::Identifier("ws")
                 )
                 && self.peek_n(2).kind == TokenType::Trait
             {
@@ -3799,6 +3799,14 @@ fn stderr_write(buffer: *const u8, len: i64) -> i64 {
     )]
     #[case(
         "sealed pub trait T { fn f(self : &Self) -> i64; }",
+        Err("write `pub sealed trait`")
+    )]
+    #[case(
+        "sealed pkg trait T { fn f(self : &Self) -> i64; }",
+        Err("write `pub sealed trait`")
+    )]
+    #[case(
+        "sealed ws trait T { fn f(self : &Self) -> i64; }",
         Err("write `pub sealed trait`")
     )]
     fn a_sealed_trait_is_pub(#[case] input: &str, #[case] expected: Result<bool, &str>) {

@@ -12,12 +12,7 @@
 //===----------------------------------------------------------------------===//
 
 use super::super::*;
-
-/// The file name of `file`, for a message.
-fn file_name(file: &str) -> String {
-    let name = std::path::Path::new(file).file_name();
-    name.map_or(file.to_string(), |n| n.to_string_lossy().into_owned())
-}
+use super::file_name;
 
 impl TypeChecker<'_> {
     /// E5008 for an impl of a sealed trait outside the package of the trait. An impl that a
@@ -50,19 +45,27 @@ impl TypeChecker<'_> {
         let name = ib.trait_name.as_ref()?;
         let decl = self.env.traits.get(name).filter(|t| t.sealed)?;
         let (theirs, ours) = (decl.place.file.as_ref()?, ib.place.file.as_ref()?);
-        let package = self.env.file_packages.get(theirs);
-        if theirs == ours || (package.is_some() && package == self.env.file_packages.get(ours)) {
+        if theirs == ours {
+            return None;
+        }
+        // The module loader gives a package to each file that it reads.
+        let package = (self.env.file_packages.get(theirs))
+            .unwrap_or_else(|| panic!("the file `{theirs}` of a sealed trait has no package"));
+        if Some(package) == self.env.file_packages.get(ours) {
             return None;
         }
         let file = file_name(theirs);
-        let who = match package {
-            Some(p) if !p.is_empty() => format!("the package `{p}`"),
-            Some(_) => "the files of the program".to_string(),
-            None => format!("`{file}`"),
+        let (who, into) = if package.is_empty() {
+            (
+                "the files of the program".to_string(),
+                "a file of the program",
+            )
+        } else {
+            (format!("the package `{package}`"), "that package")
         };
         Some(format!(
-            "`{name}` is a sealed trait in `{file}`, so only {who} can implement it. Write \
-             `pub trait {name}` there, so that other packages can implement it"
+            "`{name}` is a sealed trait in `{file}`, so only {who} can implement it. Move the \
+             impl into {into}, or write `pub trait {name}` in `{file}`"
         ))
     }
 }

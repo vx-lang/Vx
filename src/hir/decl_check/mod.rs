@@ -27,6 +27,12 @@ mod sealed_traits;
 mod thread_safety_impls;
 mod topology;
 
+/// The file name of `file`, for a message.
+pub(super) fn file_name(file: &str) -> String {
+    let name = std::path::Path::new(file).file_name();
+    name.map_or(file.to_string(), |n| n.to_string_lossy().into_owned())
+}
+
 impl TypeChecker<'_> {
     /// Every check that is about the program as a whole rather than about one function: names
     /// declared twice, transfer lowerings, topology coherence, memory coherence.
