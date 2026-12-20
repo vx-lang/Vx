@@ -309,11 +309,19 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         // needs --machine
         "optimizations/pass/apple_gpu_i16_multiplication_in_metal_shading_language.vx",
         // needs --machine
+        "optimizations/pass/lanes_schedule_barrier_on_apple_gpu.vx",
+        // needs --machine
+        "optimizations/pass/subgroup_register_tiles_in_barrier_loops_on_apple_gpu.vx",
+        // needs --machine
+        "optimizations/pass/subgroup_register_tile_copies_to_shared_memory_on_nvidia.vx",
+        // needs --machine
         "optimizations/pass/apple_gpu_unordered_lane_reductions_use_simd_ops.vx",
         // needs --machine
         "optimizations/pass/apple_gpu_strided_shared_offsets_fold_into_address.vx",
         // needs --machine
         "optimizations/pass/apple_gpu_dead_subgroup_barriers_are_elided.vx",
+        // needs --machine
+        "optimizations/pass/subgroup_reduction_rows_keep_shared_memory.vx",
         // needs --machine
         "optimizations/pass/apple_gpu_negative_stride_shared_view_is_not_split.vx",
         // needs --machine and split-file

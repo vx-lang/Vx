@@ -1,0 +1,331 @@
+//===- subgroup_register_tiles_in_barrier_loops_on_apple_gpu.vx --*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Subgroup register tiles in `Memory::REG` stay in `simdgroup_float8x8` registers on the Apple GPU
+// across loops with barriers, conditional `lanes::scale_rows`, uniform `match` arms,
+// `lanes::copy` out to shared memory, single-subgroup loops (`0..1`), HBM matmul operands, and
+// `.fast_exp()` calls in the same kernel. Neither register tile allocates `thread` or
+// `threadgroup` storage, single-pass `across` loops fold away, matmul `k` loops get an unroll
+// pragma, and redundant `simdgroup_barrier` calls before block barriers or between consecutive
+// register matmuls are elided.
+//
+// RUN: vxc %s --host default --machine fleet/m4-uma.vx --emit-msl -o %t.metal
+// RUN: FileCheck %s --check-prefix=MSL --input-file=%t.metal
+// RUN: vxc %s --legacy-codegen --host default --machine fleet/m4-uma.vx --emit-msl -o %t.ast.metal
+// RUN: FileCheck %s --check-prefix=MSL --input-file=%t.ast.metal
+// RUN: vxc %s --host default --machine fleet/m4-uma.vx --run 2>&1 | FileCheck %s --check-prefix=OUT --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen --host default --machine fleet/m4-uma.vx --run 2>&1 | FileCheck %s --check-prefix=OUT --implicit-check-not=Error
+//
+// MSL-LABEL: kernel void barrier_loop_with_smem_copy_and_scale(
+// MSL-NOT: thread float
+// MSL: simdgroup_float8x8 vx_sums0[2];
+// MSL: simdgroup_float8x8 vx_sums1[2];
+// MSL-NOT: thread float
+// MSL: vx_sums0[i] = make_filled_simdgroup_matrix<float, 8, 8>(
+// MSL: vx_sums0[i] = make_filled_simdgroup_matrix<float, 8, 8>(
+// MSL: #pragma clang loop unroll(full)
+// MSL-NEXT: for (int k = 0; k < 16; k += 8) {
+// MSL: simdgroup_multiply_accumulate(vx_sums0[
+// MSL-NOT: simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+// MSL: simdgroup_store(vx_sums0[
+// MSL-NOT: simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+// MSL: threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+// MSL: precise::exp(
+// MSL: threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+// MSL: vx_sums1[{{.*}}].thread_elements()
+// MSL: #pragma clang loop unroll(full)
+// MSL-NEXT: for (int k = 0; k < 16; k += 8) {
+// MSL: simdgroup_multiply_accumulate(vx_sums1[
+// MSL-NOT: simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+// MSL: simdgroup_barrier(mem_flags::mem_none);
+// MSL-NOT: simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+// MSL: #pragma clang loop unroll(full)
+// MSL-NEXT: for (int k = 0; k < 16; k += 8) {
+// MSL: simdgroup_multiply_accumulate(vx_sums1[
+// MSL-NOT: simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+// MSL: threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+// MSL: simdgroup_store(vx_sums1[
+//
+// MSL-LABEL: kernel void chained_matmuls_copy_overwriting_first_input_keeps_barrier(
+// MSL-NOT: thread float
+// MSL: simdgroup_float8x8 vx_sums0[1];
+// MSL: simdgroup_multiply_accumulate(vx_sums0[
+// MSL-NOT: simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+// MSL: simdgroup_multiply_accumulate(vx_sums0[
+// MSL-NOT: simdgroup_store(
+// MSL: simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+// MSL: simdgroup_store(vx_sums0[
+//
+// MSL-LABEL: kernel void copy_overwriting_matmul_input_keeps_subgroup_barrier(
+// MSL-NOT: thread float
+// MSL: threadgroup float {{.*}}[128];
+// MSL: threadgroup float {{.*}}[128];
+// MSL: threadgroup float {{.*}}[128];
+// MSL: simdgroup_float8x8 vx_sums0[1];
+// MSL: simdgroup_float8x8 vx_sums1[1];
+// MSL: simdgroup_multiply_accumulate(vx_sums0[
+// MSL-NOT: simdgroup_store(
+// MSL: simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+// MSL: simdgroup_store(vx_sums0[
+// MSL: simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+// MSL: simdgroup_store(vx_sums0[
+// MSL: simdgroup_multiply_accumulate(vx_sums1[
+// MSL-NOT: simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+// MSL: simdgroup_store(vx_sums1[
+// MSL-NOT: simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+// MSL: threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+//
+// MSL-LABEL: kernel void scale_rows_after_matmul_keeps_subgroup_barrier(
+// MSL-NOT: thread float
+// MSL: simdgroup_float8x8 vx_sums0[1];
+// MSL: simdgroup_multiply_accumulate(vx_sums0[
+// MSL-NOT: thread_elements()
+// MSL: simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+// MSL: vx_sums0[{{.*}}].thread_elements()
+// MSL: simdgroup_multiply_accumulate(vx_sums0[
+// MSL-NOT: simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+// MSL: simdgroup_store(vx_sums0[
+//
+// MSL-LABEL: kernel void single_subgroup_with_hbm_operands(
+// MSL-NOT: thread float
+// MSL: simdgroup_float8x8 vx_sums0[1];
+// MSL-NOT: thread float
+// MSL: for (int {{v[0-9]+}} =
+// MSL-NOT: for (int {{v[0-9]+}} =
+// MSL: vx_sums0[i] = make_filled_simdgroup_matrix<float, 8, 8>(
+// MSL: simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+// MSL-NEXT: {
+// MSL-NEXT: #pragma clang loop unroll(full)
+// MSL-NEXT: for (int k = 0; k < 16; k += 8) {
+// MSL: simdgroup_load({{ma[0-9]+}}[i], p1 +
+// MSL: simdgroup_multiply_accumulate(vx_sums0[
+// MSL-NOT: simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+// MSL: simdgroup_store(vx_sums0[
+// MSL-NOT: simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+// MSL: threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+//
+// OUT: {{^}}loop: 64 128 single: 16 16 war: 64 64 chain: 16 16 scale: 40 40{{$}}
+
+import core::num;
+
+pub fn barrier_loop_with_smem_copy_and_scale(out : &mut Tensor<f32, [8, 32], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let mut sa = unsafe { Tensor<f16, [2, 8, 16], Memory::SMEM>::uninit() };
+      let mut sb = unsafe { Tensor<f16, [2, 16, 16], Memory::SMEM>::uninit() };
+      let mut ss = unsafe { Tensor<f32, [8, 32], Memory::SMEM>::uninit() };
+      let mut ms = unsafe { Tensor<f32, [8], Memory::SMEM>::uninit() };
+      let mut qk = unsafe { Tensor<f32, [2, 8, 16], Memory::REG>::uninit() };
+      let mut o = unsafe { Tensor<f32, [2, 8, 16], Memory::REG>::uninit() };
+      for sg in 0..2 across subgroups {
+        lanes::fill(&mut o[sg], 0.0);
+        for l in 0..32 across lanes {
+          if l < 8 {
+            for k in 0..16 {
+              sa[sg][l][k] = 1.0 as f16;
+            }
+          }
+          if l < 16 {
+            for j in 0..16 {
+              sb[sg][l][j] = (sg + 1) as f16;
+            }
+          }
+        }
+      }
+      for step in 0..2 {
+        for sg in 0..2 across subgroups {
+          match step {
+            0 => {
+              unsafe { lanes::fill(&mut qk[sg], 0.0); }
+            },
+            v => {
+              if v > 0 {
+                lanes::fill(&mut qk[sg], 0.0);
+              }
+            },
+          }
+          qk[sg] = qk[sg] + (sa[sg] as f32) @ (sb[sg] as f32);
+          lanes::copy(&mut ss, &qk[sg], [0, sg * 16]);
+        }
+        for sg in 0..2 across subgroups {
+          for l in 0..32 across lanes {
+            if sg == 0 {
+              if l < 8 {
+                // ss[l][0] == 16.0; (ss[l][0] - 16.0).fast_exp() == 1.0, so scale is 1.0.
+                let v = (ss[l][0] - 16.0).fast_exp();
+                ms[l] = v;
+              }
+            }
+          }
+        }
+        for sg in 0..2 across subgroups {
+          if step > 0 {
+            lanes::scale_rows(&mut o[sg], &ms);
+          }
+          o[sg] = o[sg] + (sa[sg] as f32) @ (sb[sg] as f32);
+          lanes::schedule_barrier();
+          o[sg] = o[sg] + (sa[sg] as f32) @ (sb[sg] as f32);
+        }
+      }
+      for sg in 0..2 across subgroups {
+        lanes::copy(out, &o[sg], [0, sg * 16]);
+      }
+    }
+  }
+  return;
+}
+
+pub fn single_subgroup_with_hbm_operands(out : &mut Tensor<f32, [8, 8], Memory::HBM>, a : &Tensor<f16, [8, 16], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let mut b = unsafe { Tensor<f16, [16, 8], Memory::SMEM>::uninit() };
+      let mut acc = unsafe { Tensor<f32, [1, 8, 8], Memory::REG>::uninit() };
+      for sg in 0..1 across subgroups {
+        lanes::fill(&mut acc[sg], 0.0);
+        for l in 0..32 across lanes {
+          if l < 16 {
+            for j in 0..8 {
+              b[l][j] = 1.0 as f16;
+            }
+          }
+        }
+        acc[sg] = acc[sg] + (a as f32) @ (b as f32);
+        lanes::copy(out, &acc[sg], [0, 0]);
+      }
+    }
+  }
+  return;
+}
+
+pub fn copy_overwriting_matmul_input_keeps_subgroup_barrier(out : &mut Tensor<f32, [8, 16], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let mut sa = unsafe { Tensor<f32, [2, 8, 8], Memory::SMEM>::uninit() };
+      let mut sb = unsafe { Tensor<f32, [2, 8, 8], Memory::SMEM>::uninit() };
+      let mut mid = unsafe { Tensor<f32, [2, 8, 8], Memory::SMEM>::uninit() };
+      let mut acc = unsafe { Tensor<f32, [2, 8, 8], Memory::REG>::uninit() };
+      let mut acc2 = unsafe { Tensor<f32, [2, 8, 8], Memory::REG>::uninit() };
+      for sg in 0..2 across subgroups {
+        lanes::fill(&mut acc[sg], 0.0);
+        lanes::fill(&mut acc2[sg], 0.0);
+        for l in 0..32 across lanes {
+          if l < 8 {
+            for k in 0..8 {
+              sa[sg][l][k] = 1.0;
+              sb[sg][l][k] = 1.0;
+            }
+          }
+        }
+        // `sa` is read by the matmul and then overwritten by `lanes::copy`, so the subgroup
+        // barrier between them must stay. `mid` is only touched by `simdgroup_registers` ops as a
+        // non-register operand, so it must still allocate `threadgroup` storage.
+        acc[sg] = acc[sg] + sa[sg] @ sb[sg];
+        lanes::copy(&mut sa[sg], &acc[sg], [0, 0]);
+        lanes::copy(&mut mid[sg], &acc[sg], [0, 0]);
+        acc2[sg] = acc2[sg] + mid[sg] @ sb[sg];
+        lanes::copy(out, &acc2[sg], [0, sg * 8]);
+      }
+    }
+  }
+  return;
+}
+
+pub fn chained_matmuls_copy_overwriting_first_input_keeps_barrier(out : &mut Tensor<f32, [8, 16], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let mut sa = unsafe { Tensor<f32, [2, 8, 8], Memory::SMEM>::uninit() };
+      let mut sb = unsafe { Tensor<f32, [2, 8, 8], Memory::SMEM>::uninit() };
+      let mut sc = unsafe { Tensor<f32, [2, 8, 8], Memory::SMEM>::uninit() };
+      let mut acc = unsafe { Tensor<f32, [2, 8, 8], Memory::REG>::uninit() };
+      for sg in 0..2 across subgroups {
+        lanes::fill(&mut acc[sg], 0.0);
+        for l in 0..32 across lanes {
+          if l < 8 {
+            for k in 0..8 {
+              sa[sg][l][k] = 1.0;
+              sb[sg][l][k] = 1.0;
+              sc[sg][l][k] = 1.0;
+            }
+          }
+        }
+        // The barrier between the two matmuls is elided, so the barrier after the second matmul
+        // still guards the reads of `sa` in the first matmul before `lanes::copy` overwrites `sa`.
+        acc[sg] = acc[sg] + sa[sg] @ sb[sg];
+        acc[sg] = acc[sg] + sc[sg] @ sb[sg];
+        lanes::copy(&mut sa[sg], &acc[sg], [0, 0]);
+        lanes::copy(out, &acc[sg], [0, sg * 8]);
+      }
+    }
+  }
+  return;
+}
+
+pub fn scale_rows_after_matmul_keeps_subgroup_barrier(out : &mut Tensor<f32, [8, 16], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let mut sa = unsafe { Tensor<f32, [2, 8, 8], Memory::SMEM>::uninit() };
+      let mut sb = unsafe { Tensor<f32, [2, 8, 8], Memory::SMEM>::uninit() };
+      let mut ms = unsafe { Tensor<f32, [8], Memory::SMEM>::uninit() };
+      let mut acc = unsafe { Tensor<f32, [2, 8, 8], Memory::REG>::uninit() };
+      for l in 0..8 across lanes {
+        ms[l] = 2.0;
+      }
+      for sg in 0..2 across subgroups {
+        lanes::fill(&mut acc[sg], 0.0);
+        for l in 0..32 across lanes {
+          if l < 8 {
+            for k in 0..8 {
+              sa[sg][l][k] = 1.0;
+              sb[sg][l][k] = 1.0;
+            }
+          }
+        }
+        // `lanes::scale_rows` has no trailing barrier, so the barrier after the first matmul must
+        // stay before the lane loop overwrites `sa`.
+        acc[sg] = acc[sg] + sa[sg] @ sb[sg];
+        lanes::scale_rows(&mut acc[sg], &ms);
+        for l in 0..32 across lanes {
+          if l < 8 {
+            for k in 0..8 {
+              sa[sg][l][k] = 3.0;
+            }
+          }
+        }
+        acc[sg] = acc[sg] + sa[sg] @ sb[sg];
+        lanes::copy(out, &acc[sg], [0, sg * 8]);
+      }
+    }
+  }
+  return;
+}
+
+fn main() -> i32 {
+  let mut out1 = transfer(Tensor<f32, [8, 32]>::fill(0.0), Memory::HBM);
+  barrier_loop_with_smem_copy_and_scale(&mut out1);
+  let h1 = transfer(out1, Memory::CPU_DRAM);
+
+  let ha = Tensor<f16, [8, 16]>::fill(1.0 as f16);
+  let a = transfer(ha, Memory::HBM);
+  let mut out2 = transfer(Tensor<f32, [8, 8]>::fill(0.0), Memory::HBM);
+  single_subgroup_with_hbm_operands(&mut out2, &a);
+  let h2 = transfer(out2, Memory::CPU_DRAM);
+
+  let mut out3 = transfer(Tensor<f32, [8, 16]>::fill(0.0), Memory::HBM);
+  copy_overwriting_matmul_input_keeps_subgroup_barrier(&mut out3);
+  let h3 = transfer(out3, Memory::CPU_DRAM);
+
+  let mut out4 = transfer(Tensor<f32, [8, 16]>::fill(0.0), Memory::HBM);
+  chained_matmuls_copy_overwriting_first_input_keeps_barrier(&mut out4);
+  let h4 = transfer(out4, Memory::CPU_DRAM);
+
+  let mut out5 = transfer(Tensor<f32, [8, 16]>::fill(0.0), Memory::HBM);
+  scale_rows_after_matmul_keeps_subgroup_barrier(&mut out5);
+  let h5 = transfer(out5, Memory::CPU_DRAM);
+
+  println!("loop: {} {} single: {} {} war: {} {} chain: {} {} scale: {} {}", h1[0][0] as i32, h1[7][31] as i32, h2[0][0] as i32, h2[7][7] as i32, h3[0][0] as i32, h3[7][15] as i32, h4[0][0] as i32, h4[7][15] as i32, h5[0][0] as i32, h5[7][15] as i32);
+  return 0;
+}

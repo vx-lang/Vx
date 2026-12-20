@@ -1,0 +1,72 @@
+//===- lanes_schedule_barrier_on_apple_gpu.vx - Vx Compiler ------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `lanes::schedule_barrier()` tells the Metal compiler that the lanes of a subgroup meet there,
+// with no memory order. It is valid in `across subgroups` and in block code outside `across lanes`.
+// The Apple GPU prints `simdgroup_barrier(mem_flags::mem_none);`, NVIDIA drops it in PTX, and the
+// CPU fallback drops it and runs cleanly.
+//
+// RUN: vxc %s --host default --machine fleet/m4-uma.vx --emit-msl -o %t.metal
+// RUN: FileCheck %s --check-prefix=MSL --input-file=%t.metal
+// RUN: vxc %s --legacy-codegen --host default --machine fleet/m4-uma.vx --emit-msl -o %t.ast.metal
+// RUN: FileCheck %s --check-prefix=MSL --input-file=%t.ast.metal
+// RUN: vxc %s --host default --machine fleet/a100-80.vx --emit-ptx -o %t.ptx
+// RUN: FileCheck %s --check-prefix=PTX --input-file=%t.ptx
+// RUN: vxc %s --legacy-codegen --host default --machine fleet/a100-80.vx --emit-ptx -o %t.ast.ptx
+// RUN: FileCheck %s --check-prefix=PTX --input-file=%t.ast.ptx
+// RUN: vxc %s --host default --machine fleet/m4-uma.vx --run 2>&1 | FileCheck %s --check-prefix=OUT --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen --host default --machine fleet/m4-uma.vx --run 2>&1 | FileCheck %s --check-prefix=OUT --implicit-check-not=Error
+// RUN: vxc %s --host default --machine fleet/a100-80.vx --run 2>&1 | FileCheck %s --check-prefix=OUT --implicit-check-not=Error
+//
+// MSL-LABEL: kernel void in_block_code(
+// MSL: simdgroup_barrier(mem_flags::mem_none);
+// MSL-LABEL: kernel void in_subgroups(
+// MSL: simdgroup_barrier(mem_flags::mem_none);
+//
+// PTX-LABEL: .entry in_block_code(
+// PTX-NOT: subgroup_schedule_barrier
+// PTX-LABEL: .entry in_subgroups(
+// PTX-NOT: subgroup_schedule_barrier
+//
+// OUT: {{^}}subgroups: 10 41 block: 7 38{{$}}
+
+pub fn in_subgroups(out : &mut Tensor<i32, [64], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      for sg in 0..2 across subgroups {
+        lanes::schedule_barrier();
+        for l in 0..32 across lanes {
+          out[sg * 32 + l] = sg * 32 + l + 10;
+        }
+      }
+    }
+  }
+  return;
+}
+
+pub fn in_block_code(out : &mut Tensor<i32, [32], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      lanes::schedule_barrier();
+      for l in 0..32 across lanes {
+        out[l] = l + 7;
+      }
+    }
+  }
+  return;
+}
+
+fn main() -> i32 {
+  let mut a = transfer(Tensor<i32, [64]>::fill(0), Memory::HBM);
+  let mut b = transfer(Tensor<i32, [32]>::fill(0), Memory::HBM);
+  in_subgroups(&mut a);
+  in_block_code(&mut b);
+  let ha = transfer(a, Memory::CPU_DRAM);
+  let hb = transfer(b, Memory::CPU_DRAM);
+  println!("subgroups: {} {} block: {} {}", ha[0], ha[31], hb[0], hb[31]);
+  return 0;
+}

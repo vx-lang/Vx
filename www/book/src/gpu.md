@@ -264,10 +264,12 @@ past the end of `ids`, is zeros. `tile` and `x` have 2 dimensions, and `ids` is 
 with 1 dimension. The token works as the one of `lanes::copy_async`, and the copy uses `cp.async`.
 `tests/optimizations/pass/lane_copies_of_rows_by_id.vx` is a complete program.
 
-`lanes::copy(&mut dst, &src, [i, j])` copies a tile and ends before it returns. When `dst` is a
-tile in shared memory, the copy goes into it, as `lanes::copy_async` and `.wait()` do. Otherwise
-`src` is the tile, and the copy goes into the part of `dst` that starts at `[i, j]`. Past the end
-of `dst`, it writes nothing. So the subgroups of a block can store their tiles of a result:
+`lanes::copy(&mut dst, &src, [i, j])` copies a tile and ends before it returns. When `src` is a
+tile in `Memory::REG`, the copy goes out of it into the part of `dst` that starts at `[i, j]`,
+whether `dst` is in shared memory or device memory. Otherwise, when `dst` is a tile in shared
+memory, the copy goes into it, as `lanes::copy_async` and `.wait()` do. When neither holds, `src`
+is a tile in shared memory and the copy goes out into `dst`. Past the end of `dst`, it writes
+nothing. So the subgroups of a block can store their tiles of a result:
 
 ```rust
 for w in 0..4 across subgroups {
@@ -281,9 +283,14 @@ Two blocks or two subgroups must not write the same element of `c` (E6032).
 `lanes::fill(&mut tile, v)` sets each element of a tile in shared memory to `v`. Every lane of the
 block or the subgroup sets a part of the tile, so it is faster than a loop on one lane.
 
-`lanes::scale_rows(&mut tile, &scale)` multiplies row `i` of a tile in shared memory by `scale[i]`.
-Flash attention does this to its output sums between two matmuls. The sums of a tensor-core
-matmul can then stay in registers.
+`lanes::scale_rows(&mut tile, &scale)` multiplies row `i` of a tile in shared memory or registers
+by `scale[i]`. Flash attention does this to its output sums between two matmuls. The sums of a
+tensor-core or simdgroup-matrix matmul can then stay in registers.
+
+`lanes::schedule_barrier()` tells the Metal compiler that the lanes of a subgroup meet there, with
+no memory order (`simdgroup_barrier(mem_flags::mem_none)`). Call it in block or subgroup code, on a
+path that all lanes reach together. It helps the Apple GPU schedule loads before a simdgroup
+multiply. Other targets drop it.
 
 `lanes::prefetch(&x, [i, j], [rows, cols])` asks for the part of `x` at `[i, j]`, with the shape
 `[rows, cols]`, to come into the L2 cache. The lanes of the block or the subgroup share its rows.
@@ -317,11 +324,13 @@ tile to memory. So each use takes the row of its subgroup, `acc[w]`, in one of t
 - `lanes::fill`
 - `lanes::scale_rows`
 - a matmul that adds to it
-- `lanes::copy` out of it, into a tensor that is not in shared memory
+- `lanes::copy` out of it, into a tensor in memory (shared memory or device memory)
 
 Another use, such as a read by the lanes, is an error (E6033). The part of each lane must fit in
 the `capacity` of `Memory::REG` (E6009). The compiler keeps at most 128 sums of a lane, which is a
-row of 64 x 64. On an NVIDIA GPU, the tile needs `mma.sync`, which `sm_80` and later have.
+row of 64 x 64. On an NVIDIA GPU, the tile needs `mma.sync`, which `sm_80` and later have. On an
+Apple GPU (`fleet/m4-uma.vx`), the tile stays in `simdgroup_matrix` registers of 8 x 8 elements,
+across loops with barriers between `across subgroups` and `across lanes` steps.
 
 A tile in `Memory::SMEM` with only these uses also stays in registers, but nothing guarantees it.
 When such a tile stays in shared memory, the compiler warns (W1037) and names the use that keeps
@@ -357,7 +366,8 @@ instructions. [Exact and fast math](exact-and-fast-math.md) explains when to use
 ## What runs where
 
 - An NVIDIA GPU runs each feature of this chapter. The compiler generates PTX.
-- An Apple GPU runs block and lane loops, shared memory, and atomics on `i32` and `u32`.
+- An Apple GPU runs block, subgroup and lane loops, shared memory, `Memory::REG` subgroup tiles,
+  `lanes::schedule_barrier()`, and atomics on `i32` and `u32`.
 - An Intel GPU (`arch: spirv64`) runs block, subgroup and lane loops, shared memory and the lane
   routines. Each kernel asks for subgroups of 32 lanes. It does not run `lanes::copy_async` and
   `lanes::copy_rows_async` yet. A region with one of them gets no image, and the compiler says why.

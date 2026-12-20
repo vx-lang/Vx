@@ -1,0 +1,85 @@
+//===- subgroup_register_tile_copies_to_shared_memory_on_nvidia.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// On an NVIDIA GPU (`sm_80` or later), a `Memory::REG` subgroup register tile can stay in
+// `mma.sync` fragments across a barrier loop and copy out to `Memory::SMEM` with `lanes::copy`,
+// then feed later lane loops and a final copy to HBM. No local memory is allocated, and
+// `lanes::schedule_barrier()` is dropped cleanly in PTX.
+//
+// RUN: env -u VX_GPU_CHIP vxc %s --host default --machine fleet/a100-80.vx --emit-ptx -o %t.ptx
+// RUN: FileCheck %s --check-prefix=PTX --implicit-check-not=local_depot --input-file=%t.ptx
+// RUN: env -u VX_GPU_CHIP vxc %s --legacy-codegen --host default --machine fleet/a100-80.vx --emit-ptx -o %t.ast.ptx
+// RUN: FileCheck %s --check-prefix=PTX --implicit-check-not=local_depot --input-file=%t.ast.ptx
+// RUN: vxc %s --host default --machine fleet/a100-80.vx --run 2>&1 | FileCheck %s --check-prefix=OUT --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen --host default --machine fleet/a100-80.vx --run 2>&1 | FileCheck %s --check-prefix=OUT --implicit-check-not=Error
+//
+// PTX-LABEL: .entry reg_to_smem_and_hbm(
+// PTX: mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+// PTX-NOT: subgroup_schedule_barrier
+//
+// OUT: {{^}}nvidia: 48 96{{$}}
+
+pub fn reg_to_smem_and_hbm(out : &mut Tensor<f32, [16, 32], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let mut sa = unsafe { Tensor<f16, [2, 16, 16], Memory::SMEM>::uninit() };
+      let mut sb = unsafe { Tensor<f16, [2, 16, 16], Memory::SMEM>::uninit() };
+      let mut ss = unsafe { Tensor<f32, [16, 32], Memory::SMEM>::uninit() };
+      let mut ms = unsafe { Tensor<f32, [16], Memory::SMEM>::uninit() };
+      let mut qk = unsafe { Tensor<f32, [2, 16, 16], Memory::REG>::uninit() };
+      let mut o = unsafe { Tensor<f32, [2, 16, 16], Memory::REG>::uninit() };
+      for sg in 0..2 across subgroups {
+        lanes::fill(&mut o[sg], 0.0);
+        for l in 0..32 across lanes {
+          if l < 16 {
+            for k in 0..16 {
+              sa[sg][l][k] = 1.0 as f16;
+              sb[sg][l][k] = (sg + 1) as f16;
+            }
+          }
+        }
+      }
+      for step in 0..2 {
+        for sg in 0..2 across subgroups {
+          lanes::fill(&mut qk[sg], 0.0);
+          lanes::schedule_barrier();
+          qk[sg] = qk[sg] + (sa[sg] as f32) @ (sb[sg] as f32);
+          lanes::copy(&mut ss, &qk[sg], [0, sg * 16]);
+        }
+        for sg in 0..2 across subgroups {
+          for l in 0..32 across lanes {
+            if sg == 0 {
+              if l < 16 {
+                // ss[l][0] == 16.0, so ms[l] == 2.0.
+                ms[l] = ss[l][0] / 8.0;
+              }
+            }
+          }
+        }
+        for sg in 0..2 across subgroups {
+          if step > 0 {
+            lanes::scale_rows(&mut o[sg], &ms);
+          }
+          o[sg] = o[sg] + (sa[sg] as f32) @ (sb[sg] as f32);
+        }
+      }
+      for sg in 0..2 across subgroups {
+        lanes::copy(out, &o[sg], [0, sg * 16]);
+      }
+    }
+  }
+  return;
+}
+
+fn main() -> i32 {
+  let mut out = transfer(Tensor<f32, [16, 32]>::fill(0.0), Memory::HBM);
+  reg_to_smem_and_hbm(&mut out);
+  let h = transfer(out, Memory::CPU_DRAM);
+  // sg=0: step 0 gives 16, step 1 gives 16 * 2 + 16 = 48; sg=1: 32 -> 32 * 2 + 32 = 96.
+  println!("nvidia: {} {}", h[0][0] as i32, h[15][31] as i32);
+  return 0;
+}

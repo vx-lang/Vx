@@ -352,10 +352,10 @@ element type of the tile. Each lane sets the elements `lane`, `lane + lanes`, an
 every lane of the block or the subgroup waits.
 
 `lanes::scale_rows(&mut tile, &scale)` multiplies each element of row `i` of `tile` by `scale[i]`.
-`tile` is an `f32` matrix in shared memory, and `scale` an `f32` tile in shared memory with one
-element for each row. Each lane scales the elements `lane`, `lane + lanes`, and so on, and then
-every lane of the block or the subgroup waits. On the Apple GPU, a scale keeps the tile of a matmul
-in shared memory.
+`tile` is an `f32` matrix in shared memory or `Memory::REG`, and `scale` is an `f32` tile in
+shared memory with one element for each row. Each lane scales the elements `lane`, `lane + lanes`,
+and so on, and then every lane of the block or the subgroup waits. On the Apple GPU, a scale keeps
+the accumulator of a matmul in simdgroup matrices.
 
 `lanes::prefetch(&x, [i, j], [rows, cols])` asks for a part of `x` to come into the L2 cache, and
 reads no value. The part stops at the ends of `x`, and each row of it, along the last dimension,

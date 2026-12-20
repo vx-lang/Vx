@@ -132,7 +132,7 @@ copy. `--emit-msl` writes the MSL and the same manifest as `--emit-ptx`.
   the ids of threads, lanes and subgroups. An index that can wrap in 32 bits, a view with a negative
   stride, and an index with no known limit stay as they are. Otherwise `tile + o` could point
   before the tile.
-- `vx.subgroup_schedule_barrier` in an `mlir!` block prints as
+- `lanes::schedule_barrier()` (and `vx.subgroup_schedule_barrier` in an `mlir!` block) prints as
   `simdgroup_barrier(mem_flags::mem_none)`: the threads of a SIMD-group meet there, and no memory
   is ordered. It helps the Metal compiler schedule the loads before a simdgroup multiply. Other
   code generators drop it.
