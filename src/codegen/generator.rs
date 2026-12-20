@@ -2063,6 +2063,13 @@ impl<'c> MeliorGenerator<'c> {
                 ));
             }
         }
+        // That pass gives a function with `vx.private` internal linkage.
+        if is_file_private(func) {
+            func_attributes.push((
+                melior::ir::Identifier::new(self.context, "vx.private"),
+                melior::ir::Attribute::unit(self.context),
+            ));
+        }
 
         let func_op = melior::ir::operation::OperationBuilder::new("func.func", func_loc)
             .add_attributes(&func_attributes)
@@ -4213,6 +4220,14 @@ pub(crate) fn c_widening(ty: &syntax::Type) -> Option<&'static str> {
         syntax::Type::Scalar(I8 | I16) => Some("llvm.signext"),
         _ => None,
     }
+}
+
+/// Whether only the file of `func` can call it, so that it gets internal linkage: no other
+/// object file can link to it. `main` has no level, and C can call an `extern fn`.
+pub(crate) fn is_file_private(func: &syntax::Function) -> bool {
+    func.visibility == crate::gid::Visibility::Private
+        && !func.exported
+        && func.name.as_ref() != "main"
 }
 
 /// Whether an address space is on-chip scratch: shared memory or per-thread memory.

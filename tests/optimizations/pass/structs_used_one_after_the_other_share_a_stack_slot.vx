@@ -29,7 +29,7 @@
 // RUN: vxc %s 2>&1 | FileCheck %s --check-prefix=OUT
 // RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --check-prefix=OUT
 //
-// IR-LABEL: llvm.func hidden @two_blocks(
+// IR-LABEL: llvm.func internal @two_blocks(
 // IR: llvm.intr.lifetime.start %[[A:[0-9]+]] : !llvm.ptr
 // IR: llvm.call @total(%[[A]])
 // IR: llvm.intr.lifetime.end %[[A]] : !llvm.ptr
@@ -39,7 +39,7 @@
 // The closing brace of the function:
 // IR: {{^  \}$}}
 //
-// IR-LABEL: llvm.func hidden @one_block(
+// IR-LABEL: llvm.func internal @one_block(
 // IR: llvm.intr.lifetime.start %[[A:[0-9]+]] : !llvm.ptr
 // `a.a + a.b`, the last use of `a`:
 // IR: llvm.add
@@ -49,7 +49,7 @@
 // IR: llvm.intr.lifetime.end %[[B]] : !llvm.ptr
 // IR: {{^  \}$}}
 //
-// IR-LABEL: llvm.func hidden @a_raw_pointer(
+// IR-LABEL: llvm.func internal @a_raw_pointer(
 // IR: llvm.call @keep(%{{[0-9]+}}, %[[A:[0-9]+]])
 // IR-NOT: llvm.intr.lifetime.end %[[A]] :
 // IR: llvm.call @read(

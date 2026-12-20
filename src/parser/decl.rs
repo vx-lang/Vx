@@ -2188,11 +2188,17 @@ impl<'a> Parser<'a> {
                 ));
             }
             let mut method = self.parse_function()?;
-            method.visibility = self.level_in_block(
-                visibility,
-                block.as_ref().map(|(level, _)| *level),
-                &pub_token,
-            )?;
+            // The checker gives a method of a trait impl the level of its trait and its impl.
+            // `Public` here keeps it out of internal linkage, because other files call it.
+            method.visibility = if trait_name.is_some() {
+                Visibility::Public
+            } else {
+                self.level_in_block(
+                    visibility,
+                    block.as_ref().map(|(level, _)| *level),
+                    &pub_token,
+                )?
+            };
             method.doc_comment = doc_comment;
             // A method of a generic impl block has the block's parameters in scope, so the
             // method is generic too even when it declares none of its own. Saying so here is
