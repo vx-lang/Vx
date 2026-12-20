@@ -29,8 +29,20 @@ struct Holder {
 }
 
 fn pick(flag : bool) -> Holder {
-  let mut h = Holder { p : Point { x : 0, y : 0 } };
-  h.p = if flag { Point { x : 1, y : 2 } } else { Point { x : 3, y : 4 } };
+  let mut h = Holder {
+    p : Point {
+      x : 0, y : 0
+    }
+  };
+  h.p = if flag {
+    Point {
+      x : 1, y : 2
+    }
+  } else {
+    Point {
+      x : 3, y : 4
+    }
+  };
   return h;
 }
 
