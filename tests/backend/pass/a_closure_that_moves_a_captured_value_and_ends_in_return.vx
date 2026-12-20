@@ -11,6 +11,7 @@
 // - `string_into_a_call` and `string_as_the_value` move a captured `String`.
 // - `kept_or_moved` keeps a `Noisy` on an early `return`, and moves it on the last `return`.
 // - `void_ends_in_return` moves a `Noisy` and ends in `return;`.
+// - `void_return_comptime_if` returns a `comptime` `if` that returns early while holding a `Noisy`.
 // - `tensor_into_a_call` moves a captured tensor.
 // - `question_mark` moves a captured `String` after a `?`, which can return early.
 //
@@ -25,6 +26,8 @@
 // CHECK-NEXT: {{^}}moved 2{{$}}
 // CHECK-NEXT: {{^}}take 3{{$}}
 // CHECK-NEXT: {{^}}drop 3{{$}}
+// CHECK-NEXT: {{^}}comptime if 4{{$}}
+// CHECK-NEXT: {{^}}drop 4{{$}}
 // CHECK-NEXT: {{^}}tensor into a call 7{{$}}
 // CHECK-NEXT: {{^}}question mark ok 6{{$}}
 // CHECK-NEXT: {{^}}question mark err 9{{$}}
@@ -92,6 +95,18 @@ fn void_ends_in_return() -> void {
   f();
 }
 
+fn void_return_comptime_if() -> void {
+  let b = Noisy {
+    n : 4
+  };
+  return if comptime true {
+    println!("comptime if {}", b.n);
+    return;
+  } else {
+    return;
+  };
+}
+
 fn last(t : Tensor<i32, [4]>) -> i32 {
   return t[3];
 }
@@ -137,6 +152,7 @@ fn main() -> i32 {
   println!("kept {}", kept_or_moved(1, true));
   println!("moved {}", kept_or_moved(2, false));
   void_ends_in_return();
+  void_return_comptime_if();
   println!("tensor into a call {}", tensor_into_a_call());
   show(question_mark(true));
   show(question_mark(false));
