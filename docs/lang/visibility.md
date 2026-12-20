@@ -223,7 +223,8 @@ The other items:
 - **Capability types** need only a private field, and no `invariant true`. Code that cannot change
   each field of a struct cannot make a value of it: not with a struct literal, and not with an
   `mlir!` block, even in `unsafe` (E5007). A `safe` extern function cannot return or change such a
-  value either, unless its own file can change each field (E8015). A capability with no data holds
+  value either, unless its own file can change each field (E8015). Nor can it return a function
+  that returns one, or take a function that C code calls with one. A capability with no data holds
   a private `PhantomData`, as `Files` of `std::fs` does:
 
   ```rust

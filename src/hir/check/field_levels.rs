@@ -262,57 +262,37 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// The first field that the code at `at` cannot change, in a struct that a value of `ty`
-    /// holds. Code that cannot set the field cannot make the value. The struct is `ty`, a type
-    /// argument, a field or a payload at any depth, or a value behind a reference. A value behind
-    /// a raw pointer does not count, because a read through one is `unsafe`.
-    pub(crate) fn field_out_of_reach(&self, ty: &Type, at: &Span) -> Option<FieldOutOfReach> {
-        self.find_field_out_of_reach(ty, at, &mut std::collections::HashSet::new())
-    }
-
-    fn find_field_out_of_reach(
+    /// The first field that the code at `at` cannot change, in a struct of which code outside
+    /// Vx makes a value. `gives` says which way a value of `ty` goes, as for
+    /// [`Self::find_made_outside`]. Code that cannot set the field cannot make the value.
+    pub(crate) fn field_out_of_reach(
         &self,
         ty: &Type,
+        gives: bool,
         at: &Span,
-        seen: &mut std::collections::HashSet<crate::symbol::Symbol>,
     ) -> Option<FieldOutOfReach> {
-        let name = match ty {
-            Type::Borrow { inner, .. } | Type::Ref(inner, _) => {
-                return self.find_field_out_of_reach(inner, at, seen);
-            }
-            Type::GenericInstance(base, args) => {
-                return std::iter::once(&**base)
-                    .chain(args)
-                    .find_map(|t| self.find_field_out_of_reach(t, at, seen));
-            }
-            Type::Struct(name, _) | Type::Enum(name, _) if seen.insert(name.clone()) => name,
-            _ => return None,
+        self.find_made_outside(ty, gives, &mut |t| self.own_field_out_of_reach(t, at))
+    }
+
+    /// The first field of the struct `ty` itself that the code at `at` cannot change.
+    fn own_field_out_of_reach(&self, ty: &Type, at: &Span) -> Option<FieldOutOfReach> {
+        let (Type::Struct(name, _) | Type::Enum(name, _)) = ty else {
+            return None;
         };
         if let Some(decl) = self.env.structs.get(name).copied() {
-            for (member, _) in &decl.fields {
-                let Some(level) = decl.field_level(member) else {
-                    continue;
-                };
-                if !self.field_level_reaches(decl, level.write, at) {
-                    return Some(FieldOutOfReach {
-                        struct_name: name.clone(),
-                        member: member.clone(),
-                        why: format!(
-                            "The field is {} in `{}`, so only {} can change it",
-                            level.written(),
-                            Self::module_file_name(decl),
-                            self.who_reaches(decl, level.write),
-                        ),
-                    });
-                }
-            }
-            return (decl.fields.iter())
-                .find_map(|(_, t)| self.find_field_out_of_reach(t, at, seen));
-        }
-        if let Some(decl) = self.env.enums.get(name).copied() {
-            return (decl.variants.iter())
-                .flat_map(|(_, payload)| payload.iter().flatten())
-                .find_map(|t| self.find_field_out_of_reach(t, at, seen));
+            return decl.fields.iter().find_map(|(member, _)| {
+                let level = decl.field_level(member)?;
+                (!self.field_level_reaches(decl, level.write, at)).then(|| FieldOutOfReach {
+                    struct_name: name.clone(),
+                    member: member.clone(),
+                    why: format!(
+                        "The field is {} in `{}`, so only {} can change it",
+                        level.written(),
+                        Self::module_file_name(decl),
+                        self.who_reaches(decl, level.write),
+                    ),
+                })
+            });
         }
         let fields = self.worker.global.registry.struct_fields_of(ty)?;
         for (member, _) in &fields.fields {
@@ -329,7 +309,74 @@ impl<'a> TypeChecker<'a> {
                 });
             }
         }
-        (fields.fields.iter()).find_map(|(_, t)| self.find_field_out_of_reach(t, at, seen))
+        None
+    }
+
+    /// Calls `visit` with each struct or enum type of which code outside Vx (C code or an `mlir!`
+    /// block) can make a value. Returns the first answer of `visit`. `gives` is true when that code
+    /// gives Vx a value of `ty`, and false when Vx gives it one. The code makes the arguments when
+    /// it calls a function from Vx, and it can change what a `&mut` from Vx points to. A value
+    /// behind a raw pointer from that code does not count, because a read through one is `unsafe`.
+    pub(crate) fn find_made_outside<R>(
+        &self,
+        ty: &Type,
+        gives: bool,
+        visit: &mut dyn FnMut(&Type) -> Option<R>,
+    ) -> Option<R> {
+        self.walk_made_outside(ty, gives, visit, &mut std::collections::HashSet::new())
+    }
+
+    fn walk_made_outside<R>(
+        &self,
+        ty: &Type,
+        gives: bool,
+        visit: &mut dyn FnMut(&Type) -> Option<R>,
+        seen: &mut std::collections::HashSet<(crate::symbol::Symbol, bool)>,
+    ) -> Option<R> {
+        let fields: Vec<&Type> = match ty {
+            Type::Borrow {
+                inner,
+                is_mut: true,
+                ..
+            }
+            | Type::Pointer(inner, _, true)
+                if !gives =>
+            {
+                return (self.walk_made_outside(inner, true, visit, seen))
+                    .or_else(|| self.walk_made_outside(inner, false, visit, seen));
+            }
+            Type::Pointer(..) if gives => return None,
+            Type::Borrow { inner, .. } | Type::Ref(inner, _) | Type::Pointer(inner, ..) => {
+                return self.walk_made_outside(inner, gives, visit, seen);
+            }
+            Type::GenericInstance(base, args) => std::iter::once(&**base).chain(args).collect(),
+            Type::Function(params, ret, _) | Type::Closure(params, ret) => {
+                return (self.walk_made_outside(ret, gives, visit, seen)).or_else(|| {
+                    (params.iter()).find_map(|p| self.walk_made_outside(p, !gives, visit, seen))
+                });
+            }
+            Type::Struct(name, _) | Type::Enum(name, _) if seen.insert((name.clone(), gives)) => {
+                if gives {
+                    if let found @ Some(_) = visit(ty) {
+                        return found;
+                    }
+                }
+                if let Some(decl) = self.env.structs.get(name).copied() {
+                    decl.fields.iter().map(|(_, t)| t).collect()
+                } else if let Some(decl) = self.env.enums.get(name).copied() {
+                    let payloads = decl.variants.iter().flat_map(|(_, p)| p.iter().flatten());
+                    payloads.collect()
+                } else if let Some(linked) = self.worker.global.registry.struct_fields_of(ty) {
+                    linked.fields.iter().map(|(_, t)| t).collect()
+                } else {
+                    Vec::new()
+                }
+            }
+            _ => return None,
+        };
+        fields
+            .into_iter()
+            .find_map(|t| self.walk_made_outside(t, gives, visit, seen))
     }
 }
 

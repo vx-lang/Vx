@@ -30,20 +30,12 @@ impl TypeChecker<'_> {
             };
             // A field reaches the code of the file of the function, or not.
             self.errors.point_at(&place, &outside);
-            let written: Vec<(&crate::symbol::Symbol, &Type, &Type)> = (ext.params.iter())
-                .filter_map(|(name, ty)| match ty {
-                    Type::Borrow {
-                        inner,
-                        is_mut: true,
-                        ..
-                    }
-                    | Type::Pointer(inner, _, true) => Some((name, ty, &**inner)),
-                    _ => None,
-                })
-                .collect();
-            let returned = self.invariant_types_held_by(&ext.return_type);
-            let changed = written.iter().find_map(|&(name, ty, inner)| {
-                let decl = self.invariant_types_held_by(inner).into_iter().next()?;
+            let returned = self.invariant_types_made_outside(&ext.return_type, true);
+            let set = ext.params.iter().find_map(|(name, ty)| {
+                let decl = self
+                    .invariant_types_made_outside(ty, false)
+                    .into_iter()
+                    .next()?;
                 Some((name, ty, decl))
             });
             let what = if let Some(decl) = returned.first() {
@@ -52,23 +44,23 @@ impl TypeChecker<'_> {
                      the invariant",
                     ext.return_type, decl.name
                 )
-            } else if let Some((name, ty, decl)) = changed {
+            } else if let Some((name, ty, decl)) = set {
                 format!(
-                    "takes `{name} : {ty}`, so C code can change a value of `{0}`, and `{0}` has \
+                    "takes `{name} : {ty}`, so C code can set a value of `{0}`, and `{0}` has \
                      an invariant. C code does not keep the invariant",
                     decl.name
                 )
-            } else if let Some(field) = self.field_out_of_reach(&ext.return_type, &ext.span) {
+            } else if let Some(field) = self.field_out_of_reach(&ext.return_type, true, &ext.span) {
                 format!(
                     "returns a value of `{}`, so C code sets {}",
                     ext.return_type,
                     field.describe()
                 )
-            } else if let Some((name, ty, field)) = written.iter().find_map(|&(name, ty, inner)| {
-                Some((name, ty, self.field_out_of_reach(inner, &ext.span)?))
+            } else if let Some((name, ty, field)) = ext.params.iter().find_map(|(name, ty)| {
+                Some((name, ty, self.field_out_of_reach(ty, false, &ext.span)?))
             }) {
                 format!(
-                    "takes `{name} : {ty}`, so C code can change {}",
+                    "takes `{name} : {ty}`, so C code can set {}",
                     field.describe()
                 )
             } else {

@@ -129,47 +129,22 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Each struct with an invariant that a value of `ty` holds: the type itself, a type argument,
-    /// a field or a payload at any depth, or a value behind a reference. Not a value behind a raw
-    /// pointer, because a read through one is `unsafe`.
-    pub(crate) fn invariant_types_held_by(&self, ty: &Type) -> Vec<&'a StructDecl> {
-        let mut found = Vec::new();
-        self.collect_invariant_types(ty, &mut std::collections::HashSet::new(), &mut found);
-        found
-    }
-
-    fn collect_invariant_types(
+    /// Each struct with an invariant of which code outside Vx makes a value. `gives` says which
+    /// way a value of `ty` goes, as for [`Self::find_made_outside`].
+    pub(crate) fn invariant_types_made_outside(
         &self,
         ty: &Type,
-        seen: &mut std::collections::HashSet<crate::symbol::Symbol>,
-        found: &mut Vec<&'a StructDecl>,
-    ) {
-        match ty {
-            Type::Borrow { inner, .. } | Type::Ref(inner, _) => {
-                self.collect_invariant_types(inner, seen, found)
+        gives: bool,
+    ) -> Vec<&'a StructDecl> {
+        let mut found = Vec::new();
+        self.find_made_outside::<()>(ty, gives, &mut |t| {
+            if let Type::Struct(name, _) = t {
+                let decl = self.env.structs.get(name).copied();
+                found.extend(decl.filter(|d| !d.invariants.is_empty()));
             }
-            Type::GenericInstance(base, args) => {
-                self.collect_invariant_types(base, seen, found);
-                for a in args {
-                    self.collect_invariant_types(a, seen, found);
-                }
-            }
-            Type::Struct(name, _) | Type::Enum(name, _) if seen.insert(name.clone()) => {
-                if let Some(decl) = self.env.structs.get(name).copied() {
-                    if !decl.invariants.is_empty() {
-                        found.push(decl);
-                    }
-                    for (_, t) in &decl.fields {
-                        self.collect_invariant_types(t, seen, found);
-                    }
-                } else if let Some(decl) = self.env.enums.get(name).copied() {
-                    for t in decl.variants.iter().flat_map(|(_, p)| p.iter().flatten()) {
-                        self.collect_invariant_types(t, seen, found);
-                    }
-                }
-            }
-            _ => {}
-        }
+            None
+        });
+        found
     }
 
     /// E8014 for an `mlir!` block that makes a value of a type with an invariant of another
@@ -186,9 +161,9 @@ impl<'a> TypeChecker<'a> {
                 "this `mlir!` block makes a value of `{returns}`, which holds a value of `{name}`"
             ),
         };
-        let held = self.invariant_types_held_by(returns);
+        let held = self.invariant_types_made_outside(returns, true);
         let Some(decl) = held.into_iter().find(|d| d.place.file != self.errors.file) else {
-            if let Some(field) = self.field_out_of_reach(returns, span) {
+            if let Some(field) = self.field_out_of_reach(returns, true, span) {
                 let message = format!(
                     "{}. So it sets {}",
                     makes(&field.struct_name),
