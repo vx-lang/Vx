@@ -507,9 +507,13 @@ mod arch {
         core::arch::naked_asm!("mv a0, s2", "jalr s1", "unimp")
     }
 
+    // The thin LTO step of rustc 1.98 assembles this code again without the D extension of
+    // riscv64gc, and fails. So the code turns D on for itself.
     #[unsafe(naked)]
     pub unsafe extern "C" fn vx_stack_switch(from: *mut *mut u8, to: *mut u8) {
         core::arch::naked_asm!(
+            ".option push",
+            ".option arch, +d",
             "addi sp, sp, -224",
             // Save the return address and callee-saved integer and floating-point state.
             "sd ra, 0(sp)",
@@ -582,6 +586,7 @@ mod arch {
             "ret",
             "1:",
             "jr ra",
+            ".option pop",
         );
     }
 }
@@ -763,7 +768,7 @@ mod tests {
     // `table` in each register, switches to another stack and back through the C switch, and
     // returns the number of the first register that came back with another value (0 when all
     // match). It names the registers in asm, so the compiler cannot keep a value on the stack
-    // instead.
+    // instead. It turns D on for the reason that `vx_stack_switch` gives.
     #[cfg(target_arch = "riscv64")]
     #[unsafe(naked)]
     unsafe extern "C" fn check_callee_saved_registers(
@@ -773,6 +778,8 @@ mod tests {
         table: *const u64,
     ) -> i32 {
         core::arch::naked_asm!(
+            ".option push",
+            ".option arch, +d",
             "addi sp, sp, -256",
             "sd ra, 0(sp)",
             "sd s0, 8(sp)",
@@ -963,6 +970,7 @@ mod tests {
             "fld fs11, 192(sp)",
             "addi sp, sp, 256",
             "ret",
+            ".option pop",
         )
     }
 
