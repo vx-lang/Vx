@@ -2623,6 +2623,10 @@ impl<'a> TypeChecker<'a> {
         // the callee's cumulative check (mis-attributed and then lost to the caller, since that
         // check takes the map). Swap the per-function traffic out, restore it on exit.
         let prev_placements = std::mem::take(&mut self.traffic.memory_placements);
+        let prev_lane_reductions = std::mem::take(&mut self.lane_reductions);
+        let prev_lane_copies_out = std::mem::take(&mut self.lane_copies_out);
+        let prev_block_register_tiles = std::mem::take(&mut self.block_register_tiles);
+        let prev_across_register_indices = std::mem::take(&mut self.across_register_indices);
         // A callee checked from inside a caller's `tasks` block is not in that block.
         let prev_tasks = self.tasks.enter_function();
         let prev_call_sites = std::mem::take(&mut self.traffic.call_sites);
@@ -2942,6 +2946,10 @@ impl<'a> TypeChecker<'a> {
         );
         self.tokens = outer_tokens;
         self.traffic.memory_placements = prev_placements;
+        self.lane_reductions = prev_lane_reductions;
+        self.lane_copies_out = prev_lane_copies_out;
+        self.block_register_tiles = prev_block_register_tiles;
+        self.across_register_indices = prev_across_register_indices;
         self.traffic.call_sites = prev_call_sites;
         self.traffic.channel_rooms = prev_channel_rooms;
         self.traffic.moved_out = prev_moved_out;

@@ -11,10 +11,70 @@
 //
 //===----------------------------------------------------------------------===//
 
+use crate::arch::LevelKind;
 use crate::hir::flatten::is_tensor_alloc_call;
-use crate::syntax::stmt::Statement;
+use crate::syntax::stmt::{ForLoopStmt, Statement};
 use crate::syntax::{Expr, Span};
 use std::collections::HashSet;
+
+/// The index and subgroup count of a `for w in 0..W across subgroups` loop that gives each
+/// subgroup one pass at most and does not rebind its index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SubgroupOwner<'a> {
+    pub iter: &'a str,
+    pub width: u64,
+}
+
+/// Whether `f` iterates over a range starting at literal `0`.
+pub(crate) fn range_starts_at_zero(f: &ForLoopStmt) -> bool {
+    matches!(
+        &*f.iterable,
+        Expr::Range(r) if matches!(&*r.start, Expr::Number(n) if &*n.value == "0")
+    )
+}
+
+/// The subgroup owner of `f` in a block of `block_lanes` lanes, when `f` starts at 0, has at
+/// least one subgroup, gives each subgroup one pass at most and does not rebind its index.
+pub(crate) fn subgroup_owner(f: &ForLoopStmt, block_lanes: u64) -> Option<SubgroupOwner<'_>> {
+    let a = f.across.as_ref()?;
+    if a.kind != Some(LevelKind::Subgroups) {
+        return None;
+    }
+    let lanes = a.subgroup_lanes?;
+    let width = crate::hir::flatten::across::across_width(f)?;
+    let once = range_starts_at_zero(f)
+        && width >= 1
+        && crate::hir::flatten::across::one_pass_each(f, width, lanes, block_lanes);
+    let rebound = crate::hir::flatten::binds_name(&f.body, &f.iter.as_str().into());
+    (once && !rebound).then_some(SubgroupOwner {
+        iter: f.iter.as_str(),
+        width,
+    })
+}
+
+/// Whether the condition or value that chooses among `blocks` must be uniform across the lanes
+/// of the block or subgroup: a branch holds an `across` loop or a lane routine, or `strict_ifs`
+/// is set and a branch jumps out of a loop that holds one.
+pub(crate) fn branch_needs_uniform(blocks: &[&[Statement]], strict_ifs: bool) -> bool {
+    for b in blocks {
+        if b.iter().any(holds_across) {
+            return true;
+        }
+        if strict_ifs {
+            let mut jumps = false;
+            visit_stmts(b, &mut |s| {
+                jumps |= matches!(
+                    s,
+                    Statement::Break(_) | Statement::Continue(_) | Statement::Return(_)
+                );
+            });
+            if jumps {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 /// The `mlir!` block with `threads : N` that `s` is, as `let x = mlir!(..)` or a statement of its
 /// own, alone or in an `unsafe` block. Every thread of the threadgroup runs it.

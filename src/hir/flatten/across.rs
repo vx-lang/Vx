@@ -78,8 +78,9 @@ pub(super) struct AcrossState {
 pub(super) enum SubgroupRow {
     /// `tile[w]`, with `w` the index of the subgroup loop.
     Index(Symbol),
-    /// The whole tile, when the subgroup loop has one subgroup.
-    Whole,
+    /// The whole tile for a single-subgroup loop, plus its index for `row_of_subgroup` when each
+    /// subgroup runs one pass without rebinding it.
+    Whole(Option<Symbol>),
 }
 
 /// The code after the passes of a nest of blocks, or of a group: each pass of the outer loop is
@@ -657,7 +658,7 @@ impl Lowerer<'_> {
             own_row,
             lane_own: own_row.is_some()
                 && (self.across.subgroup_once
-                    || matches!(self.across.subgroup_row, Some(SubgroupRow::Whole))),
+                    || matches!(self.across.subgroup_row, Some(SubgroupRow::Whole(_)))),
             lanes,
         };
         for r in &operands {
@@ -747,7 +748,7 @@ impl Lowerer<'_> {
                 )
         };
         let own = |e: &Expr| match (level, &self.across.subgroup_row) {
-            (AcrossLevel::Block, _) | (AcrossLevel::Subgroup, Some(SubgroupRow::Whole)) => {
+            (AcrossLevel::Block, _) | (AcrossLevel::Subgroup, Some(SubgroupRow::Whole(_))) => {
                 tensor(e).then_some(LaneOwn::Whole)
             }
             (AcrossLevel::Subgroup, Some(SubgroupRow::Index(w))) if once => match e {
@@ -768,10 +769,22 @@ impl Lowerer<'_> {
         }
     }
 
-    /// Whether `e` is the row of the subgroup, `t[w]`, in a subgroup loop whose index `w` is the
-    /// number of the subgroup.
+    /// Whether `e` is the row of the subgroup, `t` or `t[w]`, in a subgroup loop whose index `w`
+    /// is the number of the subgroup.
     fn row_of_subgroup(&self, e: &Expr) -> bool {
-        self.across.subgroup_once && self.subgroup_row_number(e) == Some(0)
+        if !self.across.subgroup_once {
+            return false;
+        }
+        if self.subgroup_row_number(e) == Some(0) {
+            return true;
+        }
+        match (&self.across.subgroup_row, e) {
+            (Some(SubgroupRow::Whole(Some(w))), Expr::IndexAccess(r)) => {
+                matches!(&*r.base, Expr::Identifier(_))
+                    && matches!(&*r.index, Expr::Identifier(id) if &id.name == w)
+            }
+            _ => false,
+        }
     }
 
     /// When `e` is a row of a tile that the code of this subgroup alone writes, the number that
@@ -779,7 +792,7 @@ impl Lowerer<'_> {
     /// `t[w][c]` with a number `c`. Each row keeps its own register on the device.
     fn subgroup_row_number(&self, e: &Expr) -> Option<u64> {
         let is_own_row = |e: &Expr| match (&self.across.subgroup_row, e) {
-            (Some(SubgroupRow::Whole), Expr::Identifier(_)) => true,
+            (Some(SubgroupRow::Whole(_)), Expr::Identifier(_)) => true,
             (Some(SubgroupRow::Index(w)), Expr::IndexAccess(r)) => {
                 matches!(&*r.base, Expr::Identifier(_))
                     && matches!(&*r.index, Expr::Identifier(id) if &id.name == w)
@@ -888,10 +901,11 @@ impl Lowerer<'_> {
         );
         let index: Symbol = f.iter.as_str().into();
         let rebound = binds_name(&f.body, &index);
+        let owner = across_lanes::subgroup_owner(f, self.across.lanes);
         let subgroup_row = match kind {
             LevelKind::Subgroups => {
                 let row = if width == 1 {
-                    Some(SubgroupRow::Whole)
+                    Some(SubgroupRow::Whole(owner.map(|o| o.iter.into())))
                 } else {
                     (!rebound).then(|| SubgroupRow::Index(index.clone()))
                 };
@@ -901,8 +915,7 @@ impl Lowerer<'_> {
         };
         let lane_element = self.across.lane_element.take();
         let lane_loop = self.across.lane_loop.take();
-        let from_zero = matches!(&*f.iterable,
-            Expr::Range(r) if matches!(&*r.start, Expr::Number(n) if &*n.value == "0"));
+        let from_zero = across_lanes::range_starts_at_zero(f);
         let once = kind == LevelKind::Subgroups
             && from_zero
             && one_pass_each(f, width, inner, self.across.lanes);
