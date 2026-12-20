@@ -21,7 +21,7 @@ the test suite has one, a program that triggers it.
 - [Name Resolution Errors](#name-resolution-errors) — `E2001`–`E2007` (7 codes)
 - [Type Errors](#type-errors) — `E3001`–`E3075` (73 codes)
 - [Borrow/Ownership Errors](#borrowownership-errors) — `E4001`–`E4020` (20 codes)
-- [Safety Errors](#safety-errors) — `E5001`–`E5009` (8 codes)
+- [Safety Errors](#safety-errors) — `E5001`–`E5009` (9 codes)
 - [Topology/Hardware Errors](#topologyhardware-errors) — `E6001`–`E6046` (46 codes)
 - [Tensor/Math Errors](#tensormath-errors) — `E7001`–`E7004` (4 codes)
 - [Contract/Verification Errors](#contractverification-errors) — `E8001`–`E8103` (23 codes)
@@ -220,6 +220,7 @@ Raised where an operation needs an `unsafe` context and does not have one.
 | [`E5005`](/errors/E5005/) | A call of a private function from another file, or such a function used as a value. A function, an associated function or a method with no `pub` is private to its file, as in Rust. A `pkg` function is visible to the files of its package only. So a library can keep a helper that only its own code may call, such as one that reads through a raw pointer. A struct, an enum, a trait or a constant has a level too, and a file that the level does not reach cannot name it. A method of a trait impl has the level of its trait. |
 | [`E5006`](/errors/E5006/) | A signature that names a type, a trait or a constant that is less visible than the signature, such as a `pub fn` that takes a `pkg` struct. A caller could then hold a value of a type that it cannot name. A method of a type is no more visible than the type. |
 | [`E5007`](/errors/E5007/) | A read or a change of a field from code that the level of the field does not reach. A field with no level is private to its file. `pub len` lets each file read and change it. `pub get len` lets each file read it, and only its own file change it. An assignment, a `&mut`, a method that takes `&mut self` and a struct literal each change a field. A program that links a library through its `.vxlib` is another package, so it can use a field of the library only where the level is `pub`. |
+| [`E5008`](/errors/E5008/) | An impl of a sealed trait outside the package of the trait. Each file can use a `pub sealed trait`, but only its own package can implement it. So the package knows each impl of the trait, and it can add a method to the trait without breaking other packages. |
 | [`E5009`](/errors/E5009/) | A use of a `pkg impl` outside its package. A call of a method of the impl uses it. So do an operator that the impl gives and a call of a generic function whose bound the impl satisfies. An impl with no level has the level of its trait. A `pkg impl Show for Plan` still keeps every other package from writing a second impl of `Show` for `Plan`. |
 
 ## Topology/Hardware Errors
@@ -318,4 +319,4 @@ Raised when a `requires`, `ensures` or `invariant` clause cannot be discharged, 
 
 ______________________________________________________________________
 
-227 diagnostics.
+228 diagnostics.

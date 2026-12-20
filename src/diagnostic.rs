@@ -708,6 +708,10 @@ pub enum DiagnosticCode {
     /// program that links a library through its `.vxlib` is another package, so it can use a
     /// field of the library only where the level is `pub`.
     E5007,
+    /// An impl of a sealed trait outside the package of the trait. Each file can use a
+    /// `pub sealed trait`, but only its own package can implement it. So the package knows each
+    /// impl of the trait, and it can add a method to the trait without breaking other packages.
+    E5008,
     /// A use of a `pkg impl` outside its package. A call of a method of the impl uses it. So do an
     /// operator that the impl gives and a call of a generic function whose bound the impl
     /// satisfies. An impl with no level has the level of its trait. A `pkg impl Show for Plan`
