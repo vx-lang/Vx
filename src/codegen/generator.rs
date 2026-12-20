@@ -627,14 +627,25 @@ impl<'c> MeliorGenerator<'c> {
         ret_ty: Type<'c>,
         arg_tys: &[Type<'c>],
     ) -> (Option<Type<'c>>, Vec<Type<'c>>) {
+        self.abi_signature_of(self.returns_reference(name), ret_ty, arg_tys)
+    }
+
+    /// `abi_signature` of a function that returns a reference when `reference` is true. A call
+    /// through a function value knows only the type of the function, which tells this.
+    pub(crate) fn abi_signature_of(
+        &self,
+        reference: bool,
+        ret_ty: Type<'c>,
+        arg_tys: &[Type<'c>],
+    ) -> (Option<Type<'c>>, Vec<Type<'c>>) {
         // A `void` function has no result, both in its definition and in the type of its address.
         if ret_ty == self.none_ty {
             return (None, arg_tys.to_vec());
         }
-        if self.returns_reference(name) {
+        if reference {
             return (Some(self.reference_result_ty(ret_ty)), arg_tys.to_vec());
         }
-        if !self.uses_return_slot(name, ret_ty) {
+        if !returns_through_slot(ret_ty) {
             return (Some(ret_ty), arg_tys.to_vec());
         }
         let mut with_slot = Vec::with_capacity(arg_tys.len() + 1);
