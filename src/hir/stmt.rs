@@ -56,6 +56,8 @@ pub(crate) struct RangeFacts {
     quantified: Vec<Expr>,
     /// Each element read `a[i]` of the other facts, as `(a, i)`.
     reads: Vec<(Expr, Expr)>,
+    /// Each fact `x == y` of two names, as `(x, y)`.
+    equal_names: Vec<(Expr, Expr)>,
     /// How many names `$witness_N` the facts made.
     witnesses: usize,
 }
@@ -3343,6 +3345,26 @@ impl<'a> TypeChecker<'a> {
             }
             _ => None,
         };
+        // `b = a` of a tensor gives `b == a`, as a `let` does, so `b` has the elements of `a`.
+        let tensor_fact = match (op, &*lhs) {
+            (None, Expr::Identifier(id))
+                if matches!(lhs_ty, Type::Tensor(..))
+                    && self.fact_change_frames.is_empty()
+                    && !changes_an_argument
+                    && hir::prover::is_modelled(rhs)
+                    && !crate::hir::check::raw::expr_mentions(rhs, id.name.as_ref())
+                    && self.variables_read_before_a_change(rhs).is_empty() =>
+            {
+                Some(Expr::RelationalOp(RelationalOpExpr {
+                    lhs: Box::new(lhs.clone()),
+                    op: RelationalOp::Eq,
+                    rhs: Box::new(rhs.clone()),
+                    span: Span::default(),
+                    operand_ty: None,
+                }))
+            }
+            _ => None,
+        };
 
         // A fact the prover holds about the assigned variable stops being true here. A write to
         // a field, an element or through a pointer drops every fact about the variable.
@@ -3377,6 +3399,7 @@ impl<'a> TypeChecker<'a> {
         self.consteval.add_facts(new_fact);
         self.consteval.add_facts(field_fact.flatten());
         self.consteval.add_facts(element_fact.flatten());
+        self.consteval.add_facts(tensor_fact);
         if let Some((name, value)) = call_result {
             self.keep_call_result_ensures(&name, &value);
         }
@@ -4383,6 +4406,9 @@ impl<'a> TypeChecker<'a> {
         while let Some(fact) = work.pop() {
             if !crate::hir::check::range_quantifiers::has_a_range(&fact) {
                 element_reads(&fact, &mut ranges.reads, None);
+                ranges
+                    .equal_names
+                    .extend(crate::hir::check::range_quantifiers::equal_names(&fact));
                 if let Err(what) = prover.add_constraint(&fact, type_of) {
                     warnings.push(what);
                 }
@@ -4480,9 +4506,10 @@ impl<'a> TypeChecker<'a> {
         prover: &mut hir::prover::SmtProver,
         calls: &mut CallNames,
     ) -> Vec<String> {
-        use crate::hir::check::range_quantifiers::{quantifier, Candidate};
+        use crate::hir::check::range_quantifiers::{quantifier, reads_of_equal_bases, Candidate};
         let mut warnings = Vec::new();
         let mut made = 0;
+        let reads = reads_of_equal_bases(&ranges.reads, &ranges.equal_names);
         // Two candidates can name one number, as `0` and `0 as usize as i64` do. One instance of
         // each is enough, so a copy does not count toward the limit.
         let mut written = std::collections::HashSet::new();
@@ -4493,7 +4520,7 @@ impl<'a> TypeChecker<'a> {
         };
         for _ in 0..2 {
             for q in level.iter().filter_map(quantifier) {
-                let mut candidates = q.candidates(&ranges.reads);
+                let mut candidates = q.candidates(&reads);
                 candidates.extend(witnesses.iter().map(|n| Candidate::named(n)));
                 for at in &candidates {
                     if made == MAX_RANGE_INSTANCES {
