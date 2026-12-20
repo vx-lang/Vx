@@ -139,10 +139,15 @@ needs a major release. Any other change to a field of a `pub` struct, also to a 
 major release too, because it changes the layout of the struct.
 
 A new method of a `pub` trait needs a major release when it has no default body, because each impl
-in another package must then give it. With a default body it needs a minor release. A constant with
-a new value needs a major release, because a program puts the value in its own code. A program built
-with the old value keeps it. The tool cannot see data-carrying enums, a float constant that is not a
-literal, or the bounds of generic parameters, because a `.vxlib` does not hold them.
+in another package must then give it. With a default body it needs a minor release. Only the package
+of a sealed trait implements it, so a new method of a sealed trait needs only a minor release. A
+trait that becomes sealed needs a major release. A constant with a new value needs a major release,
+because a program puts the value in its own code. A program built with the old value keeps it.
+
+A `.vxlib` does not hold data-carrying enums, a float constant that is not a literal, the bounds of
+generic parameters, the type parameters of a trait method, or `requires` and `ensures`. So the tool
+cannot see a change to them. For example, a new `ensures` on a method of a `pub` trait needs a major
+release, because each impl in another package must then keep it. The tool does not report it.
 
 ## The other tools
 

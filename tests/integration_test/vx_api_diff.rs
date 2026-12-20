@@ -510,6 +510,71 @@ fn a_trait_method_that_loses_its_default_body_needs_a_major_release() {
     );
 }
 
+/// The source of `Measure` with the method `depth`, and the impl of `depth` for `Point`.
+fn with_depth(source: &str, depth: &str) -> String {
+    source
+        .replacen(
+            "  fn size(self : &Self) -> i32;",
+            &format!("  fn size(self : &Self) -> i32;\n{depth}"),
+            1,
+        )
+        .replacen(
+            "    return self.x;\n  }\n}",
+            "    return self.x;\n  }\n\n  fn depth(self : &Point) -> i32 {\n    return 1;\n  }\n}",
+            1,
+        )
+}
+
+/// Only the package of a sealed trait implements it, so a new method breaks no other package.
+#[test]
+fn a_new_method_of_a_sealed_trait_needs_a_minor_release() {
+    let sealed = changed("pub trait Measure", "pub sealed trait Measure");
+    let new = with_depth(&sealed, "  fn depth(self : &Self) -> i32;");
+    let output = api_diff("sealed_method_added", &sealed, &new);
+    assert_reports(
+        &output,
+        "minor",
+        "minor  sealed trait `Measure` has a new method `depth`",
+    );
+}
+
+/// No other package implements a sealed trait, so no impl there relied on the default body.
+#[test]
+fn a_method_of_a_sealed_trait_that_loses_its_default_body_needs_a_patch() {
+    let sealed = changed("pub trait Measure", "pub sealed trait Measure");
+    let old = with_depth(
+        &sealed,
+        "  fn depth(self : &Self) -> i32 {\n    return 2;\n  }",
+    );
+    let new = with_depth(&sealed, "  fn depth(self : &Self) -> i32;");
+    let output = api_diff("sealed_default_lost", &old, &new);
+    assert_reports(&output, "patch", "no change to the interface");
+}
+
+/// An impl of the trait in another package no longer compiles.
+#[test]
+fn a_trait_that_becomes_sealed_needs_a_major_release() {
+    let new = changed("pub trait Measure", "pub sealed trait Measure");
+    let output = api_diff("becomes_sealed", LIBRARY, &new);
+    assert_reports(
+        &output,
+        "major",
+        "major  trait `Measure` became sealed, so other packages can no longer implement it",
+    );
+}
+
+/// Other packages can now implement the trait, and no program breaks.
+#[test]
+fn a_trait_that_is_no_longer_sealed_needs_a_minor_release() {
+    let old = changed("pub trait Measure", "pub sealed trait Measure");
+    let output = api_diff("no_longer_sealed", &old, LIBRARY);
+    assert_reports(
+        &output,
+        "minor",
+        "minor  trait `Measure` is no longer sealed",
+    );
+}
+
 #[test]
 fn an_added_trait_needs_a_minor_release() {
     let new = format!("{LIBRARY}\npub trait Paint {{\n  fn color(self : &Self) -> i32;\n}}\n");

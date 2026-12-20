@@ -6,15 +6,16 @@
 //
 //===----------------------------------------------------------------------===//
 // The `.vxlib` of a library holds its constants and traits with their levels. A program that
-// links the library is another package, so it can name only the `pub` ones (E5005). It uses the
-// value of a `pub` constant: the last program prints 10, 0.5 and true. A program cannot use a
-// trait of the library yet, so a bound that names one also gets E3042.
+// links the library is another package, so it can name only the `pub` ones (E5005). A local
+// `HIDDEN` hides the constant only in its own block. The program uses the value of a `pub`
+// constant: the last program prints 10, 0.5, true and -3. A program cannot use a trait of the
+// library yet, so a bound that names one also gets E3042.
 //
 // RUN: mkdir -p %t.d
-// RUN: printf 'pub const LIMIT : i64 = 4 + 6;\npub const RATIO : f64 = 0.5;\npub const ON : bool = true;\npkg const INSIDE : i64 = 7;\nconst HIDDEN : i64 = 9;\n\ntrait Secret {\n  fn number(self : &Self) -> i64;\n}\n\npkg trait Helper {\n  fn help(self : &Self) -> i64;\n}\n' > %t.d/lib.vx
+// RUN: printf 'pub const LIMIT : i64 = 4 + 6;\npub const RATIO : f64 = 0.5;\npub const ON : bool = true;\npub const LOW : i32 = -3;\npkg const INSIDE : i64 = 7;\nconst HIDDEN : i64 = 9;\n\ntrait Secret {\n  fn number(self : &Self) -> i64;\n}\n\npkg trait Helper {\n  fn help(self : &Self) -> i64;\n}\n' > %t.d/lib.vx
 // RUN: vxc %t.d/lib.vx --action emit-interface -o %t.d/lib.vxlib
 // RUN: not vxc --link-interface %t.d/lib.vxlib %s 2>&1 | FileCheck %s --implicit-check-not=Error
-// RUN: printf 'fn main() -> i32 {\n  println!("{} {} {}", LIMIT, RATIO, ON);\n  return 0;\n}\n' > %t.d/app.vx
+// RUN: printf 'fn main() -> i32 {\n  println!("{} {} {} {}", LIMIT, RATIO, ON, LOW);\n  return 0;\n}\n' > %t.d/app.vx
 // RUN: vxc --link-interface %t.d/lib.vxlib %t.d/app.vx --run 2>&1 | FileCheck %s --check-prefix=RUNS --implicit-check-not=Error
 
 struct Mine {
@@ -32,14 +33,19 @@ fn helped<T : Helper>(t : &T) -> i64 {
 }
 
 fn main() -> i32 {
+  let mut total = 0i64;
+  if true {
+    let HIDDEN = 1i64;
+    total = HIDDEN;
+  }
   let a = HIDDEN;
   let b = INSIDE;
-  return (a + b) as i32;
+  return (total + a + b) as i32;
 }
 
-// CHECK: Error[E3042] at {{.*}}.vx:30:4: the bound `T : Helper` on `fn helped` names no trait
-// CHECK: Error[E5005] at {{.*}}.vx:24:1: `Secret` is private to `lib.vx`. Write `pub trait Secret` there, so that other files can name it
-// CHECK: Error[E5005] at {{.*}}.vx:30:4: `Helper` is `pkg` in `lib.vx` of a library that this program links, so only that library can name it. Write `pub trait Helper` there, so that other packages can name it
-// CHECK: Error[E5005] at {{.*}}.vx:35:11: `HIDDEN` is private to `lib.vx`. Write `pub const HIDDEN` there, so that other files can name it
-// CHECK: Error[E5005] at {{.*}}.vx:36:11: `INSIDE` is `pkg` in `lib.vx` of a library that this program links, so only that library can name it. Write `pub const INSIDE` there, so that other packages can name it
-// RUNS: 10 0.5 true
+// CHECK: Error[E3042] at {{.*}}.vx:31:4: the bound `T : Helper` on `fn helped` names no trait
+// CHECK: Error[E5005] at {{.*}}.vx:25:1: `Secret` is private to `lib.vx`. Write `pub trait Secret` there, so that other files can name it
+// CHECK: Error[E5005] at {{.*}}.vx:31:4: `Helper` is `pkg` in `lib.vx` of a library that this program links, so only that library can name it. Write `pub trait Helper` there, so that other packages can name it
+// CHECK: Error[E5005] at {{.*}}.vx:41:11: `HIDDEN` is private to `lib.vx`. Write `pub const HIDDEN` there, so that other files can name it
+// CHECK: Error[E5005] at {{.*}}.vx:42:11: `INSIDE` is `pkg` in `lib.vx` of a library that this program links, so only that library can name it. Write `pub const INSIDE` there, so that other packages can name it
+// RUNS: 10 0.5 true -3

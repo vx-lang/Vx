@@ -353,6 +353,31 @@ struct Item<'e> {
     linked: bool,
 }
 
+/// E5005 for the name `name` of a `kind` that is not `pub` in `file`, of a library that the
+/// program links through its `.vxlib`.
+pub(crate) fn linked_item_message(
+    name: &str,
+    kind: &str,
+    level: Visibility,
+    file: Option<&Symbol>,
+) -> String {
+    let file = match file {
+        Some(file) => format!("`{file}`"),
+        None => "its file".to_string(),
+    };
+    match level {
+        Visibility::Package => format!(
+            "`{name}` is `pkg` in {file} of a library that this program links, so only that \
+             library can name it. Write `pub {kind} {name}` there, so that other packages can name \
+             it"
+        ),
+        _ => format!(
+            "`{name}` is private to {file}. Write `pub {kind} {name}` there, so that other files \
+             can name it"
+        ),
+    }
+}
+
 /// The struct, enum or trait `name`. A struct or an enum that no file of this compile declares
 /// can come from a `.vxlib`, whose types `registry` holds.
 fn type_item<'e>(
@@ -454,14 +479,6 @@ impl Reach<'_, '_> {
                     linked: false,
                 };
                 self.refuse(&w, &item);
-            } else if let Some(c) = self.registry.consts.get(&w.name) {
-                let item = Item {
-                    kind: "const",
-                    level: c.level.visibility,
-                    file: c.level.file.as_ref(),
-                    linked: true,
-                };
-                self.refuse(&w, &item);
             }
         }
     }
@@ -524,22 +541,7 @@ impl Reach<'_, '_> {
     /// Records the error for the name `w` of `item`, a type that is not `pub` in a library that
     /// the program links. The library is another compile, so no file of this one can name it.
     fn refuse_linked(&mut self, w: &Written, item: &Item) {
-        let (name, kind) = (&w.name, item.kind);
-        let file = match item.file {
-            Some(file) => format!("`{file}`"),
-            None => "its file".to_string(),
-        };
-        let message = match item.level {
-            Visibility::Package => format!(
-                "`{name}` is `pkg` in {file} of a library that this program links, so only that \
-                 library can name it. Write `pub {kind} {name}` there, so that other packages can \
-                 name it"
-            ),
-            _ => format!(
-                "`{name}` is private to {file}. Write `pub {kind} {name}` there, so that other \
-                 files can name it"
-            ),
-        };
+        let message = linked_item_message(&w.name, item.kind, item.level, item.file);
         self.found.push((w.at, message));
     }
 

@@ -1294,6 +1294,7 @@ fn trait_sig_of(t: &crate::syntax::TraitDecl) -> crate::registry::TraitSig {
             visibility: t.visibility,
             file: t.place.file.as_ref().map(crate::registry::file_name_only),
         },
+        sealed: t.sealed,
         generics: t.generics.iter().map(|g| g.name().into()).collect(),
         assoc_types: t.assoc_types.clone(),
         methods: (t.methods.iter())

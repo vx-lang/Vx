@@ -75,7 +75,8 @@ impl ApiDiff {
 
 /// What a `.vxlib` does not hold, so a comparison cannot see a change to it.
 pub const NOT_COMPARED: &str = "enums whose variants carry data, a float constant that is not a \
-                                 literal, and the bounds of generic parameters";
+                                 literal, the bounds of generic parameters, the type parameters of \
+                                 a trait method, and `requires` and `ensures`";
 
 /// Read the interface that `vxc --emit-interface` wrote to `path`.
 pub fn read_interface(path: &Path) -> Result<ImmutableGlobalRegistry, String> {
@@ -399,6 +400,22 @@ fn compare_traits(
             diff.push(Bump::Major, format!("trait `{name}` is no longer `pub`"));
             continue;
         }
+        match (old_trait.sealed, new_trait.sealed) {
+            (false, true) => diff.push(
+                Bump::Major,
+                format!(
+                    "trait `{name}` became sealed, so other packages can no longer implement it"
+                ),
+            ),
+            (true, false) => diff.push(Bump::Minor, format!("trait `{name}` is no longer sealed")),
+            _ => {}
+        }
+        // Only the package of a sealed trait implements it. So a change that each impl must follow
+        // breaks no other package.
+        let (for_impls, kind, each) = match old_trait.sealed {
+            true => (Bump::Minor, "sealed trait", ""),
+            false => (Bump::Major, "trait", ", which each impl must now "),
+        };
         if old_trait.generics != new_trait.generics {
             let list = |t: &TraitSig| {
                 let names: Vec<&str> = t.generics.iter().map(|g| g.as_ref()).collect();
@@ -421,9 +438,14 @@ fn compare_traits(
         }
         // Each impl in another package must bind a new associated type.
         for assoc in (new_trait.assoc_types.iter()).filter(|a| !old_trait.assoc_types.contains(a)) {
+            let bind = if each.is_empty() {
+                String::new()
+            } else {
+                format!("{each}bind")
+            };
             diff.push(
-                Bump::Major,
-                format!("trait `{name}` has a new associated type `{assoc}`, which each impl must now bind"),
+                for_impls,
+                format!("{kind} `{name}` has a new associated type `{assoc}`{bind}"),
             );
         }
         let methods = |t: &'_ TraitSig| -> BTreeMap<String, crate::registry::TraitMethodSig> {
@@ -451,7 +473,7 @@ fn compare_traits(
                 );
             }
             match (old_m.has_default, new_m.has_default) {
-                (true, false) => diff.push(
+                (true, false) if !old_trait.sealed => diff.push(
                     Bump::Major,
                     format!("method `{name}::{method}` lost its default body, so each impl must now give it"),
                 ),
@@ -473,11 +495,14 @@ fn compare_traits(
                     format!("trait `{name}` has a new method `{method}` with a default body"),
                 );
             } else {
+                let give = if each.is_empty() {
+                    String::new()
+                } else {
+                    format!("{each}give")
+                };
                 diff.push(
-                    Bump::Major,
-                    format!(
-                        "trait `{name}` has a new method `{method}`, which each impl must now give"
-                    ),
+                    for_impls,
+                    format!("{kind} `{name}` has a new method `{method}`{give}"),
                 );
             }
         }

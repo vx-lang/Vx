@@ -21,6 +21,7 @@ mod impl_files;
 mod item_levels;
 mod memory;
 mod placement;
+pub(crate) use item_levels::linked_item_message;
 pub(crate) use placement::DeviceEnd;
 mod safe_externs;
 mod sealed_traits;

@@ -137,6 +137,8 @@ pub struct TypeLevel {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TraitSig {
     pub level: TypeLevel,
+    /// `pub sealed trait`: only the package of the trait can implement it.
+    pub sealed: bool,
     pub generics: Vec<crate::symbol::Symbol>,
     /// `type Item;`: a type that each impl binds.
     pub assoc_types: Vec<crate::symbol::Symbol>,
