@@ -457,7 +457,15 @@ impl<'a> Parser<'a> {
         matches!(
             self.peek_n(n).kind,
             TokenType::Struct | TokenType::Enum | TokenType::Trait
-        ) || self.at_const_item_at(n)
+        ) || self.at_sealed_trait(n)
+            || self.at_const_item_at(n)
+    }
+
+    /// Whether `sealed trait` starts `n` tokens ahead. `sealed` is a keyword only before `trait`,
+    /// so a variable can still be named `sealed`.
+    fn at_sealed_trait(&self, n: usize) -> bool {
+        self.peek_n(n).kind == TokenType::Identifier("sealed")
+            && self.peek_n(n + 1).kind == TokenType::Trait
     }
 
     /// Whether `pub`, `pkg` or `ws` starts a struct, an enum, a trait or a constant here.
@@ -2037,6 +2045,7 @@ impl<'a> Parser<'a> {
             methods,
             assoc_types,
             visibility: Visibility::Private,
+            sealed: false,
         })
     }
 
@@ -2521,11 +2530,31 @@ impl<'a> Parser<'a> {
                     }
                 }
                 externs.extend(block);
-            } else if self.check(&TokenType::Trait) {
+            } else if self.peek().kind == TokenType::Identifier("sealed")
+                && matches!(
+                    self.peek_n(1).kind,
+                    TokenType::Pub | TokenType::Identifier("pkg") | TokenType::Identifier("ws")
+                )
+                && self.peek_n(2).kind == TokenType::Trait
+            {
+                return Err(self.error("write `pub sealed trait`: the level comes first"));
+            } else if self.check(&TokenType::Trait) || self.at_sealed_trait(0) {
                 let start = self.peek().clone();
+                let sealed = self.at_sealed_trait(0);
+                if sealed {
+                    self.advance();
+                }
                 let mut t = self.parse_trait_decl()?;
                 self.declare_type(&mut type_defined_at, &t.name, &start)?;
+                if sealed && type_level != Visibility::Public {
+                    return Err(self.error_at(
+                        &start,
+                        "`sealed` needs `pub`: a file that cannot name the trait cannot implement \
+                         it either. Write `pub sealed trait`, or remove `sealed`",
+                    ));
+                }
                 t.visibility = type_level;
+                t.sealed = sealed;
                 traits.push(t);
             } else if self.check(&TokenType::Unsafe)
                 && matches!(self.peek_n(1).kind, TokenType::Impl)
@@ -3754,6 +3783,52 @@ fn stderr_write(buffer: *const u8, len: i64) -> i64 {
         assert_eq!(s.fields[0].0.as_ref(), name, "{input}");
         let level = crate::syntax::decl::FieldLevel { read, write };
         assert_eq!(s.field_levels, vec![level], "{input}");
+    }
+
+    /// `sealed` before `trait`. It needs `pub`, and it can still name a variable. `Err` holds a
+    /// part of the error for a program that the parser refuses.
+    #[rstest]
+    #[case("pub sealed trait T { fn f(self : &Self) -> i64; }", Ok(true))]
+    #[case("pub { sealed trait T { fn f(self : &Self) -> i64; } }", Ok(true))]
+    #[case("pub trait T { fn f(self : &Self) -> i64; }", Ok(false))]
+    #[case(
+        "pub trait T { fn f(self : &Self) -> i64; } fn g() -> i64 { let sealed = 1; return sealed; }",
+        Ok(false)
+    )]
+    #[case(
+        "pkg sealed trait T { fn f(self : &Self) -> i64; }",
+        Err("`sealed` needs `pub`")
+    )]
+    #[case(
+        "sealed trait T { fn f(self : &Self) -> i64; }",
+        Err("`sealed` needs `pub`")
+    )]
+    #[case(
+        "sealed pub trait T { fn f(self : &Self) -> i64; }",
+        Err("write `pub sealed trait`")
+    )]
+    #[case(
+        "sealed pkg trait T { fn f(self : &Self) -> i64; }",
+        Err("write `pub sealed trait`")
+    )]
+    #[case(
+        "sealed ws trait T { fn f(self : &Self) -> i64; }",
+        Err("write `pub sealed trait`")
+    )]
+    fn a_sealed_trait_is_pub(#[case] input: &str, #[case] expected: Result<bool, &str>) {
+        let tokens = Lexer::new(input).tokenize();
+        let parsed = Parser::new(&tokens, input).parse();
+        match expected {
+            Ok(sealed) => {
+                let program = parsed.unwrap_or_else(|e| panic!("{input}: {e:?}"));
+                assert_eq!(program.traits[0].sealed, sealed, "{input}");
+                assert_eq!(program.traits[0].visibility, Visibility::Public, "{input}");
+            }
+            Err(part) => {
+                let error = format!("{:?}", parsed.expect_err(input));
+                assert!(error.contains(part), "{input}: {error}");
+            }
+        }
     }
 
     /// The level of the impl in each `head` that the parser takes, or a part of its error.

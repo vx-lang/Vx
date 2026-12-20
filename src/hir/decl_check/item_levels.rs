@@ -14,6 +14,7 @@
 //===----------------------------------------------------------------------===//
 
 use super::super::*;
+use super::file_name;
 use crate::gid::Visibility;
 use crate::symbol::Symbol;
 use crate::syntax::{Dim, GenericParam, Pattern, Span, TraitBound};
@@ -406,12 +407,6 @@ fn type_item<'e>(
         .structs
         .get(&gid)
         .map(|s| linked("struct", &s.level))
-}
-
-/// The name of `file`, for a message.
-fn file_name(file: &str) -> String {
-    let name = std::path::Path::new(file).file_name();
-    name.map_or(file.to_string(), |n| n.to_string_lossy().into_owned())
 }
 
 /// The level as the program writes it.
