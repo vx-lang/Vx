@@ -1666,17 +1666,12 @@ impl<'c> MeliorGenerator<'c> {
                         melior::ir::attribute::StringAttribute::new(self.context, "private").into(),
                     ),
                 ]);
-            // `vx-c-abi` passes the struct arguments and results of an `extern` as C does.
-            if arg_tys
-                .iter()
-                .chain(&actual_ret_tys)
-                .any(|t| t.is_llvm_struct_type())
-            {
-                builder = builder.add_attributes(&[(
-                    melior::ir::Identifier::new(self.context, "vx.c_abi"),
-                    melior::ir::attribute::Attribute::unit(self.context),
-                )]);
-            }
+            // `vx-c-abi` passes the arguments and results of an `extern` as the C ABI of the
+            // target says.
+            builder = builder.add_attributes(&[(
+                melior::ir::Identifier::new(self.context, "vx.c_abi"),
+                melior::ir::attribute::Attribute::unit(self.context),
+            )]);
             if gets_device_pointer(ext.params.iter().map(|(_, t)| t)) {
                 builder = builder.add_attributes(&[(
                     melior::ir::Identifier::new(self.context, "vx.gets_device_pointer"),
@@ -2051,17 +2046,11 @@ impl<'c> MeliorGenerator<'c> {
                 melior::ir::Identifier::new(self.context, "vx.pub"),
                 melior::ir::Attribute::unit(self.context),
             ));
-            // `vx-c-abi` takes the struct parameters and result as a C caller passes them.
-            if arg_tys
-                .iter()
-                .chain(&actual_ret_tys)
-                .any(|t| t.is_llvm_struct_type())
-            {
-                func_attributes.push((
-                    melior::ir::Identifier::new(self.context, "vx.c_abi"),
-                    melior::ir::Attribute::unit(self.context),
-                ));
-            }
+            // `vx-c-abi` takes the parameters and result as a C caller passes them.
+            func_attributes.push((
+                melior::ir::Identifier::new(self.context, "vx.c_abi"),
+                melior::ir::Attribute::unit(self.context),
+            ));
         }
         // That pass gives a function with `vx.private` internal linkage.
         if is_file_private(func) {
