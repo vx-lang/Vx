@@ -451,6 +451,38 @@ The inner `halve(x)` meets `x > 0` from `twice_halved`'s own `requires`. The out
 from the inner call's `ensures`. A function with no `ensures` promises nothing, so the prover knows
 nothing about what it returns.
 
+A call that changes a value through a `&mut` parameter ends what the caller knew about that value.
+Then each `ensures` about the value holds, with the caller's value, such as `c` or `h.counter`, in
+place of the parameter:
+
+```rust
+struct Counter {
+    n : i32,
+    cap : i32,
+}
+
+fn fill(c : &mut Counter) -> void
+    ensures c.n == c.cap
+{
+    c.n = c.cap;
+}
+
+fn left(c : &mut Counter) -> i32
+    ensures return == 0
+{
+    fill(c);
+    return c.cap - c.n;
+}
+
+fn main() -> i32 {
+    let mut c = Counter { n : 1, cap : 5 };
+    return left(&mut c);
+}
+```
+
+An `ensures` that names both `return` and the changed value gives no fact. Nor does one that names a
+parameter whose argument the call read before it changed the value, as `v` in `bump(&mut c, c.n)`.
+
 One more fact holds for a function that writes only its own variables, and takes and returns
 whole numbers: equal arguments give equal results. So `i == j` proves `square(i) == square(j)`.
 The prover can also learn `i == j` from other facts, such as `i <= j && j <= i`.
