@@ -1701,12 +1701,13 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    pub(crate) fn bind_pattern_variables(&mut self, pattern: &Pattern, expr_ty: &Type) {
+    pub(crate) fn bind_pattern_variables(&mut self, pattern: &mut Pattern, expr_ty: &Type) {
         match pattern {
             Pattern::Identifier(name, local) => {
                 // As for a `let`: the borrows of an older variable of this name wait.
                 self.shadow_borrows(name);
-                self.insert_local(name.to_string(), expr_ty.clone(), *local);
+                let local = self.local_of_binder(local, name, crate::syntax::LocalKind::Pattern);
+                self.insert_local(name.to_string(), expr_ty.clone(), local);
             }
             Pattern::EnumVariant {
                 enum_name,
@@ -1720,7 +1721,7 @@ impl<'a> TypeChecker<'a> {
                     let Some(types) = self.payload_types(enum_name, variant_name, expr_ty) else {
                         return;
                     };
-                    for (i, p) in payloads.iter().enumerate() {
+                    for (i, p) in payloads.iter_mut().enumerate() {
                         let mut p_ty = types.get(i).cloned().unwrap_or(Type::Unknown);
                         // Through a reference, a name binds a reference to its part of the value.
                         if let Type::Borrow {
@@ -1742,7 +1743,9 @@ impl<'a> TypeChecker<'a> {
                 } else {
                     for p in payloads {
                         if let Pattern::Identifier(name, local) = p {
-                            self.insert_local(name.to_string(), Type::Unknown, *local);
+                            let kind = crate::syntax::LocalKind::Pattern;
+                            let local = self.local_of_binder(local, name, kind);
+                            self.insert_local(name.to_string(), Type::Unknown, local);
                         }
                     }
                 }
@@ -1787,8 +1790,8 @@ impl<'a> TypeChecker<'a> {
         match pattern {
             Pattern::Wildcard if !self.drops_glue(expr_ty).is_empty() => {
                 let name = self.drops_fresh("rest");
-                self.insert(name.clone(), expr_ty.clone());
                 *pattern = Pattern::Identifier(name.into(), None);
+                self.bind_pattern_variables(pattern, expr_ty);
             }
             Pattern::EnumVariant {
                 enum_name,
@@ -2087,7 +2090,7 @@ impl<'a> TypeChecker<'a> {
                         .push(Self::pointer_arm_name(&arm.pattern));
                     self.push_scope();
                     self.check_literal_pattern_range(&arm.pattern, &expr_ty, &arm.span);
-                    self.bind_pattern_variables(&arm.pattern, &expr_ty);
+                    self.bind_pattern_variables(&mut arm.pattern, &expr_ty);
                     let mut takes_value = !place;
                     if *binds_references {
                         self.hold_what_the_matched_reference_holds(
@@ -2111,7 +2114,7 @@ impl<'a> TypeChecker<'a> {
                             self.drops_arm_takes(|c| c.match_moves(match_expr));
                         }
                         self.push_scope();
-                        self.bind_pattern_variables(&arm.pattern, &expr_ty);
+                        self.bind_pattern_variables(&mut arm.pattern, &expr_ty);
                         // `match *p` takes nothing: through a reference the move is refused
                         // (E4008), and through a raw pointer the value stays with its owner.
                         takes_value = matches!(**match_expr, Expr::Identifier(_));
@@ -2451,9 +2454,13 @@ impl<'a> TypeChecker<'a> {
                 let outer_ensures = std::mem::take(&mut self.consteval.current_ensures);
 
                 self.push_scope();
+                assert_eq!(
+                    e.param_locals.len(),
+                    cloned_params.len(),
+                    "the parameters of a closure have IDs"
+                );
                 for (i, (name, ty)) in cloned_params.iter().enumerate() {
-                    let local = e.param_locals.get(i).copied();
-                    self.insert_local(name.to_string(), ty.clone(), local);
+                    self.insert_local(name.to_string(), ty.clone(), e.param_locals[i]);
                 }
                 // The closure's call has its own parameters, which a returned reference may use.
                 let outer_params = self.borrow.current_params.clone();
