@@ -17,6 +17,9 @@ cannot hold `unsafe` code. The steps of #4505 write it.
 - `array.vx`: `CowArray<T>`, Lean's `Array`, on a `SliceBuf<T>`. A change copies the buffer only
   when other arrays share it. `a[i]!` and `a.set! i v` out of range print Lean's message and go
   on. An index that Lean proved in range is still checked, and a wrong one stops the program.
+- `sarray.vx`: Lean's `ByteArray` and `FloatArray`, as a `CowArray<u8>` and a `CowArray<f64>`.
+  `get!` and `set!` out of range print nothing, as in Lean. `lean_hash_bytes` is Lean's hash of
+  bytes.
 - `panic.vx`: Lean's `panic!`. It prints the message to standard error and gives the default
   value. The program goes on.
 

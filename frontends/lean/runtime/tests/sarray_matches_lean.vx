@@ -1,0 +1,138 @@
+//===- sarray_matches_lean.vx - Vx Lean frontend ------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The functions of lean_core/sarray.vx on `ByteArray` and `FloatArray`. sarray_matches_lean.lean
+// prints the same lines with Lean's own arrays, and the runner compares the two outputs.
+// `extract` and `++` are Lean functions that call `copySlice`, so this file calls
+// `lean_byte_array_copy_slice` with the same arguments.
+import lean_core::array;
+import lean_core::nat;
+import lean_core::sarray;
+import std::string;
+import std::vec;
+
+fn n(v : u64) -> Nat {
+  return lean_uint64_to_nat(v);
+}
+
+fn big() -> Nat {
+  return nat_of_decimal(&String::from_literal("1180591620717411303424"));
+}
+
+fn bytes(values : Vec<u8>) -> CowArray<u8> {
+  return lean_byte_array_mk(CowArray<u8>::from_vec(values));
+}
+
+fn empty() -> CowArray<u8> {
+  return lean_mk_empty_byte_array(&n(0u64));
+}
+
+fn one_to_five() -> CowArray<u8> {
+  let mut v = Vec<u8>::new();
+  for i in 1..6 {
+    v.push(i as u8);
+  }
+  return bytes(v);
+}
+
+fn seven_to_nine() -> CowArray<u8> {
+  let mut v = Vec<u8>::new();
+  for i in 7..10 {
+    v.push(i as u8);
+  }
+  return bytes(v);
+}
+
+/// The text of the bytes, as Lean prints `a.data`: `#[1, 2, 3]`.
+fn show(a : &CowArray<u8>) -> String {
+  let mut s = String::from_literal("#[");
+  let mut i : u64 = 0u64;
+  while i < a.len() {
+    if i > 0u64 {
+      s.push_str(&String::from_literal(", "));
+    }
+    s.push_str(&lean_byte_array_uget(a, i).to_string());
+    i = i + 1u64;
+  }
+  s.push_str(&String::from_literal("]"));
+  return s;
+}
+
+fn cents(x : f64) -> u64 {
+  return (x * 100.0) as u64;
+}
+
+fn show_floats(a : &CowArray<f64>) -> String {
+  let mut s = String::from_literal("#[");
+  let mut i : u64 = 0u64;
+  while i < a.len() {
+    if i > 0u64 {
+      s.push_str(&String::from_literal(", "));
+    }
+    s.push_str(&cents(lean_float_array_uget(a, i)).to_string());
+    i = i + 1u64;
+  }
+  s.push_str(&String::from_literal("]"));
+  return s;
+}
+
+fn copy(src : &CowArray<u8>, src_off : u64, dest : &CowArray<u8>, dest_off : u64, len : u64) -> String {
+  return show(&lean_byte_array_copy_slice(src, &n(src_off), dest.clone_ref(), &n(dest_off), &n(len), true));
+}
+
+/// Lean's `ByteArray.extract`: `a.copySlice b empty 0 (e - b)`.
+fn extract(a : &CowArray<u8>, b : u64, e : u64) -> String {
+  let mut len : u64 = 0u64;
+  if e > b {
+    len = e - b;
+  }
+  return show(&lean_byte_array_copy_slice(a, &n(b), empty(), &n(0u64), &n(len), true));
+}
+
+/// Lean's `ByteArray.fastAppend`: `b.copySlice 0 a a.size b.size false`.
+fn append(a : &CowArray<u8>, b : &CowArray<u8>) -> CowArray<u8> {
+  return lean_byte_array_copy_slice(b, &n(0u64), a.clone_ref(), &lean_byte_array_size(a), &lean_byte_array_size(b), false);
+}
+
+fn sub(a : &CowArray<u8>, b : u64, e : u64) -> CowArray<u8> {
+  return lean_byte_array_copy_slice(a, &n(b), empty(), &n(0u64), &n(e - b), true);
+}
+
+fn main() -> i32 {
+  let a = one_to_five();
+  println!("get {} {} {} {}", lean_byte_array_get(&a, &n(0u64)), lean_byte_array_get(&a, &n(4u64)), lean_byte_array_get(&a, &n(5u64)), lean_byte_array_get(&a, &big()));
+  println!("set {} {} {} {}", show(&lean_byte_array_set(a.clone_ref(), &n(1u64), 20u8)), show(&lean_byte_array_set(a.clone_ref(), &n(5u64), 9u8)), show(&lean_byte_array_set(a.clone_ref(), &big(), 9u8)), show(&a));
+  println!("fin {} {} {}", lean_byte_array_fget(&a, &n(2u64)), show(&lean_byte_array_fset(a.clone_ref(), &n(0u64), 10u8)), show(&a));
+  println!("push {} {} {} {}", show(&lean_byte_array_push(a.clone_ref(), 6u8)), show(&lean_byte_array_push(empty(), 7u8)), nat_repr(&lean_byte_array_size(&a)), lean_sarray_size(&a));
+  let b = seven_to_nine();
+  println!("copy {} {} {}", copy(&b, 0u64, &a, 1u64, 2u64), copy(&b, 1u64, &a, 4u64, 5u64), copy(&b, 0u64, &a, 9u64, 3u64));
+  println!("copy {} {} {}", copy(&b, 3u64, &a, 0u64, 2u64), copy(&b, 9u64, &a, 0u64, 2u64), show(&a));
+  println!("extract {} {} {}", extract(&a, 1u64, 3u64), extract(&a, 3u64, 1u64), extract(&a, 2u64, 99u64));
+  println!("append {} {} {}", show(&append(&a, &b)), show(&append(&empty(), &b)), show(&a));
+  let mut values = Vec<u8>::new();
+  for i in 0..23 {
+    values.push(((i * 37 + 5) % 256) as u8);
+  }
+  let long = bytes(values);
+  let mut single = Vec<u8>::new();
+  single.push(1u8);
+  println!("hash {} {} {} {}", lean_byte_array_hash(&empty()), lean_byte_array_hash(&bytes(single)), lean_byte_array_hash(&b), lean_byte_array_hash(&long));
+  println!("hash {} {} {}", lean_byte_array_hash(&sub(&long, 0u64, 8u64)), lean_byte_array_hash(&sub(&long, 0u64, 16u64)), lean_byte_array_hash(&sub(&long, 3u64, 20u64)));
+  let mut two = Vec<u8>::new();
+  two.push(7u8);
+  two.push(8u8);
+  println!("eq {} {} {} {}", lean_sarray_dec_eq(&a, &a), lean_sarray_dec_eq(&a, &b), lean_sarray_dec_eq(&b, &seven_to_nine()), lean_sarray_dec_eq(&b, &bytes(two)));
+
+  let mut fv = Vec<f64>::new();
+  fv.push(1.5);
+  fv.push(2.25);
+  fv.push(3.0);
+  let f = lean_float_array_mk(CowArray<f64>::from_vec(fv));
+  println!("float {} {} {} {}", cents(lean_float_array_get(&f, &n(1u64))), cents(lean_float_array_get(&f, &n(3u64))), show_floats(&lean_float_array_set(f.clone_ref(), &n(0u64), 4.5)), show_floats(&lean_float_array_set(f.clone_ref(), &n(3u64), 1.0)));
+  println!("float {} {} {} {}", cents(lean_float_array_fget(&f, &n(2u64))), show_floats(&lean_float_array_push(f.clone_ref(), 0.75)), nat_repr(&lean_float_array_size(&f)), show_floats(&f));
+  return 0;
+}

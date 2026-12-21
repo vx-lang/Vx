@@ -1,0 +1,289 @@
+//===- sarray.vx - Vx Lean frontend -------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Lean's `ByteArray` and `FloatArray`: a `CowArray<u8>` and a `CowArray<f64>`, with the copy rule
+// of array.vx. A `Vec<u8>` and a `Vec<f64>` are packed, as Lean's arrays of scalars are.
+//
+// - A Lean `Array UInt8` is a `CowArray<u8>` too. So `ByteArray.mk` and `ByteArray.data` give the
+//   same buffer, and copy nothing. Lean copies the bytes there.
+// - `get!` and `set!` out of range do not print a message: `get!` gives 0, and `set!` gives the
+//   array unchanged. Lean's C functions do the same. `a[i]!` prints a message, because Lean
+//   writes it in Lean, with `panic!`.
+// - An index that Lean proved in range is still checked, as in array.vx.
+//===----------------------------------------------------------------------===//
+import core::num;
+import core::option;
+import lean_core::array;
+import lean_core::nat;
+import lean_trusted::shared;
+import std::vec;
+
+/// The value of a `Nat`, or `2^64 - 1` when it does not fit in a `u64`. Every length and offset
+/// of an array is below `2^31`, so such a value acts like the real one.
+fn sarray_clamped(n : &Nat) -> u64 {
+  match array_index(n) {
+    Option<u64>::Some(v) => {
+      return v;
+    },
+    Option<u64>::None() => {
+      return 18446744073709551615u64;
+    }
+  }
+}
+
+/// The value of an offset or a length of `copySlice`. A value of `2^63` or more stops the
+/// program. Lean stops there too, because it cannot allocate such an array.
+fn sarray_size_arg(n : &Nat) -> u64 {
+  let v = sarray_clamped(n);
+  if v >= 9223372036854775808u64 {
+    panic("ByteArray.copySlice: an offset or a length of 2^63 or more");
+  }
+  return v;
+}
+
+fn sarray_min(a : u64, b : u64) -> u64 {
+  if a < b {
+    return a;
+  }
+  return b;
+}
+
+/// `ByteArray.usize` and `FloatArray.usize`.
+pub fn lean_sarray_size<T>(a : &CowArray<T>) -> u64 {
+  return a.len();
+}
+
+/// `ByteArray.markLinear` and `FloatArray.markLinear`. The mark changes no result.
+pub fn lean_sarray_mark_linear<T : Clone>(a : CowArray<T>) -> CowArray<T> {
+  return lean_array_mark_linear(a);
+}
+
+/// `ByteArray.propagateMark` and `FloatArray.propagateMark`. The mark changes no result.
+pub fn lean_sarray_propagate_mark<T : Clone>(_src : &CowArray<T>, dst : CowArray<T>) -> CowArray<T> {
+  return dst;
+}
+
+/// `==` on two `ByteArray`s: the same bytes in the same order.
+pub fn lean_sarray_dec_eq(a : &CowArray<u8>, b : &CowArray<u8>) -> bool {
+  if a.len() != b.len() {
+    return false;
+  }
+  let mut i : u64 = 0u64;
+  while i < a.len() {
+    if *a.get_ref(i) != *b.get_ref(i) {
+      return false;
+    }
+    i = i + 1u64;
+  }
+  return true;
+}
+
+/// `ByteArray.emptyWithCapacity`. The capacity is a hint, and changes no result.
+pub fn lean_mk_empty_byte_array(capacity : &Nat) -> CowArray<u8> {
+  return lean_mk_empty_array_with_capacity<u8>(capacity);
+}
+
+/// `ByteArray.mk`: the same buffer as the `Array UInt8`.
+pub fn lean_byte_array_mk(a : CowArray<u8>) -> CowArray<u8> {
+  return a;
+}
+
+/// `ByteArray.data`: the same buffer, as an `Array UInt8`.
+pub fn lean_byte_array_data(a : CowArray<u8>) -> CowArray<u8> {
+  return a;
+}
+
+/// `ByteArray.size`.
+pub fn lean_byte_array_size(a : &CowArray<u8>) -> Nat {
+  return lean_array_get_size(a);
+}
+
+/// `ByteArray.uget`: the byte at `i`, which Lean proved in range.
+pub fn lean_byte_array_uget(a : &CowArray<u8>, i : u64) -> u8 {
+  return *a.get_ref(i);
+}
+
+/// `ByteArray.get` with a proof that `i` is in range.
+pub fn lean_byte_array_fget(a : &CowArray<u8>, i : &Nat) -> u8 {
+  return *a.get_ref(array_proved_index(i));
+}
+
+/// `ByteArray.get!`. Out of range, it gives 0 and prints nothing.
+pub fn lean_byte_array_get(a : &CowArray<u8>, i : &Nat) -> u8 {
+  let idx = sarray_clamped(i);
+  if idx < a.len() {
+    return *a.get_ref(idx);
+  }
+  return 0u8;
+}
+
+/// `ByteArray.push`.
+pub fn lean_byte_array_push(a : CowArray<u8>, v : u8) -> CowArray<u8> {
+  return lean_array_push(a, v);
+}
+
+/// `ByteArray.uset`: `a` with `v` at `i`, which Lean proved in range.
+pub fn lean_byte_array_uset(a : CowArray<u8>, i : u64, v : u8) -> CowArray<u8> {
+  return lean_array_uset(a, i, v);
+}
+
+/// `ByteArray.set` with a proof that `i` is in range.
+pub fn lean_byte_array_fset(a : CowArray<u8>, i : &Nat, v : u8) -> CowArray<u8> {
+  return lean_array_fset(a, i, v);
+}
+
+/// `ByteArray.set!`. Out of range, it gives `a` unchanged and prints nothing.
+pub fn lean_byte_array_set(a : CowArray<u8>, i : &Nat, v : u8) -> CowArray<u8> {
+  let idx = sarray_clamped(i);
+  if idx < a.len() {
+    return lean_array_uset(a, idx, v);
+  }
+  return a;
+}
+
+/// `ByteArray.copySlice`: `dest` with the `len` bytes of `src` from `srcOff` written at
+/// `destOff`. Lean's definition gives the rules at the edges:
+/// `dest[0, destOff) ++ src[srcOff, srcOff + len) ++ dest[destOff + n, dest.size)`, where each
+/// range stops at the end of its array, and `n` is the number of bytes that `src` gives. So an
+/// offset past the end of `dest` writes at its end. `exact` changes only the capacity. An
+/// offset or a length of `2^63` or more stops the program, as in Lean.
+pub fn lean_byte_array_copy_slice(src : &CowArray<u8>, src_off : &Nat, dest : CowArray<u8>, dest_off : &Nat, len : &Nat, _exact : bool) -> CowArray<u8> {
+  let src_size = src.len();
+  let start = sarray_min(sarray_size_arg(src_off), src_size);
+  // `start` is at most `src_size`, so the subtraction does not go below 0.
+  let n = sarray_min(sarray_size_arg(len), src_size - start);
+  // An offset past the end of `dest` writes each byte with `push`, so it writes at the end.
+  let at = sarray_size_arg(dest_off);
+  if n == 0u64 {
+    return dest;
+  }
+  let mut u = array_unique(dest);
+  let bytes = u.get_mut();
+  let mut k : u64 = 0u64;
+  while k < n {
+    let b = *src.get_ref(start + k);
+    let to = at + k;
+    if to < bytes.len() as u64 {
+      bytes.set(to as i32, b);
+    } else {
+      bytes.push(b);
+    }
+    k = k + 1u64;
+  }
+  return array_of_unique(u);
+}
+
+/// Lean's `hash_str`, the 64-bit MurmurHash2 (`MurmurHash64A`) of the bytes from `from` up to
+/// `to` with the seed `seed`. A block of 8 bytes is read little-endian, as Lean reads it on the
+/// machines that Vx supports.
+pub fn lean_hash_bytes(bytes : &Vec<u8>, from : i32, to : i32, seed : u64) -> u64 {
+  let m : u64 = 14313749767032793493u64;
+  let len = (to - from) as u64;
+  let mut h = seed ^ len.wrapping_mul(m);
+  let mut i = from;
+  while to - i >= 8 {
+    let mut k : u64 = 0u64;
+    let mut b = 7;
+    while b >= 0 {
+      k = (k << 8u64) | (bytes[i + b] as u64);
+      b = b - 1;
+    }
+    k = k.wrapping_mul(m);
+    k = k ^ (k >> 47u64);
+    k = k.wrapping_mul(m);
+    h = h ^ k;
+    h = h.wrapping_mul(m);
+    i = i + 8;
+  }
+  let rest = to - i;
+  if rest > 0 {
+    let mut b = rest - 1;
+    while b >= 0 {
+      h = h ^ ((bytes[i + b] as u64) << ((8 * b) as u64));
+      b = b - 1;
+    }
+    h = h.wrapping_mul(m);
+  }
+  h = h ^ (h >> 47u64);
+  h = h.wrapping_mul(m);
+  h = h ^ (h >> 47u64);
+  return h;
+}
+
+/// `hash` of a `ByteArray`.
+pub fn lean_byte_array_hash(a : &CowArray<u8>) -> u64 {
+  let mut bytes = Vec<u8>::with_capacity(a.len() as i32);
+  let mut i : u64 = 0u64;
+  while i < a.len() {
+    bytes.push(*a.get_ref(i));
+    i = i + 1u64;
+  }
+  return lean_hash_bytes(&bytes, 0, bytes.len(), 11u64);
+}
+
+/// `FloatArray.emptyWithCapacity`. The capacity is a hint, and changes no result.
+pub fn lean_mk_empty_float_array(capacity : &Nat) -> CowArray<f64> {
+  return lean_mk_empty_array_with_capacity<f64>(capacity);
+}
+
+/// `FloatArray.mk`: the same buffer as the `Array Float`.
+pub fn lean_float_array_mk(a : CowArray<f64>) -> CowArray<f64> {
+  return a;
+}
+
+/// `FloatArray.data`: the same buffer, as an `Array Float`.
+pub fn lean_float_array_data(a : CowArray<f64>) -> CowArray<f64> {
+  return a;
+}
+
+/// `FloatArray.size`.
+pub fn lean_float_array_size(a : &CowArray<f64>) -> Nat {
+  return lean_array_get_size(a);
+}
+
+/// `FloatArray.uget`: the value at `i`, which Lean proved in range.
+pub fn lean_float_array_uget(a : &CowArray<f64>, i : u64) -> f64 {
+  return *a.get_ref(i);
+}
+
+/// `FloatArray.get` with a proof that `i` is in range.
+pub fn lean_float_array_fget(a : &CowArray<f64>, i : &Nat) -> f64 {
+  return *a.get_ref(array_proved_index(i));
+}
+
+/// `FloatArray.get!`. Out of range, it gives 0.0 and prints nothing.
+pub fn lean_float_array_get(a : &CowArray<f64>, i : &Nat) -> f64 {
+  let idx = sarray_clamped(i);
+  if idx < a.len() {
+    return *a.get_ref(idx);
+  }
+  return 0.0;
+}
+
+/// `FloatArray.push`.
+pub fn lean_float_array_push(a : CowArray<f64>, v : f64) -> CowArray<f64> {
+  return lean_array_push(a, v);
+}
+
+/// `FloatArray.uset`: `a` with `v` at `i`, which Lean proved in range.
+pub fn lean_float_array_uset(a : CowArray<f64>, i : u64, v : f64) -> CowArray<f64> {
+  return lean_array_uset(a, i, v);
+}
+
+/// `FloatArray.set` with a proof that `i` is in range.
+pub fn lean_float_array_fset(a : CowArray<f64>, i : &Nat, v : f64) -> CowArray<f64> {
+  return lean_array_fset(a, i, v);
+}
+
+/// `FloatArray.set!`. Out of range, it gives `a` unchanged and prints nothing.
+pub fn lean_float_array_set(a : CowArray<f64>, i : &Nat, v : f64) -> CowArray<f64> {
+  let idx = sarray_clamped(i);
+  if idx < a.len() {
+    return lean_array_uset(a, idx, v);
+  }
+  return a;
+}

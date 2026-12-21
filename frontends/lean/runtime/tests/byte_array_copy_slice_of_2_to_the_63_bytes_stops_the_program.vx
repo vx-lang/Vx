@@ -1,0 +1,30 @@
+//===- byte_array_copy_slice_of_2_to_the_63_bytes_stops_the_program.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `ByteArray.copySlice` with a length of 2^63 or more. Lean's definition would copy only the
+// bytes that the source has, but Lean's C function stops with "INTERNAL PANIC: out of memory".
+// So lean_core stops the program too. Lean exits with code 1, and a Vx `panic` with SIGABRT.
+import lean_core::array;
+import lean_core::nat;
+import lean_core::sarray;
+import std::vec;
+
+fn main() -> i32 {
+  let mut v = Vec<u8>::new();
+  v.push(7u8);
+  let src = CowArray<u8>::from_vec(v);
+  let dest = lean_mk_empty_byte_array(&lean_uint64_to_nat(0u64));
+  let small = lean_byte_array_copy_slice(&src, &lean_uint64_to_nat(0u64), dest.clone_ref(), &lean_uint64_to_nat(0u64), &lean_uint64_to_nat(9223372036854775807u64), true);
+  println!("2^63 - 1 bytes: size {}", small.len());
+  let large = lean_byte_array_copy_slice(&src, &lean_uint64_to_nat(0u64), dest, &lean_uint64_to_nat(0u64), &lean_uint64_to_nat(9223372036854775808u64), true);
+  println!("2^63 bytes: size {}", large.len());
+  return 0;
+}
+
+// EXPECT: 2^63 - 1 bytes: size 1
+// EXIT: -6
+// STDERR: panic: ByteArray.copySlice: an offset or a length of 2^63 or more
