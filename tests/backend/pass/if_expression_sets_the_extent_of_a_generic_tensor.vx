@@ -5,6 +5,9 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
+// In a function that is generic over the element type, an `if` expression gives the extent of
+// a tensor. Each CHECK line checks one constructor: `::new`, the older `Tensor<T>(..)` and `::fill`.
+//
 // RUN: vxc %s --run 2>&1 | FileCheck %s
 // RUN: vxc %s --legacy-codegen --run 2>&1 | FileCheck %s
 // CHECK: {{^}}2 0{{$}}

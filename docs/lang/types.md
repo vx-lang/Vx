@@ -448,8 +448,8 @@ written before it is read. Outside `unsafe` it is refused (E5001). The older spe
 
 A fixed extent must be known at compile time. Write `?` in the type for an extent determined at
 run time. Supply its value to the constructor as an integer expression, such as an `if` expression.
-The shape argument lists one extent per dimension. Every fixed extent in that list must match
-the type (E3070).
+The shape argument is a list in brackets with one extent for each dimension. Each fixed extent in
+the list must be the extent in the type. Any other shape is an error (E3070).
 
 > [!NOTE]
 > The older `Tensor<f32>([8, 8])` spelling is still accepted. It names a constructor rather than
