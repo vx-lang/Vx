@@ -39,7 +39,7 @@
 //
 // The two transfers in `param_in_place` and `const_view_in_place` are of `out`, to the GPU and
 // back.
-// IR-LABEL: llvm.func hidden @param_in_place(
+// IR-LABEL: llvm.func internal @param_in_place(
 // IR: %[[FIVE:[0-9]+]] = llvm.mlir.constant(5 : i32) : i32
 // IR-NOT: llvm.func
 // IR: llvm.call @vx_plugin_alloc_and_transfer(
@@ -51,11 +51,11 @@
 // IR-NEXT: llvm.return
 //
 // The functions come in the order of the module.
-// IR-LABEL: llvm.func hidden @mut_view_copies(
+// IR-LABEL: llvm.func internal @mut_view_copies(
 // IR-NOT: llvm.func
 // IR: llvm.call @vx_plugin_alloc_and_transfer({{.*}}%arg0,
 //
-// IR-LABEL: llvm.func hidden @const_view_in_place(
+// IR-LABEL: llvm.func internal @const_view_in_place(
 // IR-NOT: llvm.func
 // IR: llvm.call @vx_plugin_alloc_and_transfer(
 // IR-NOT: llvm.func
@@ -64,7 +64,7 @@
 // IR-NOT: vx_plugin_control
 // IR: llvm.return
 //
-// IR-LABEL: llvm.func hidden @gpu_view_to_cpu(
+// IR-LABEL: llvm.func internal @gpu_view_to_cpu(
 // IR-DAG: %[[SIX:[0-9]+]] = llvm.mlir.constant(6 : i32) : i32
 // IR-NOT: llvm.func
 // IR: llvm.call @vx_plugin_control(%[[SIX]],
@@ -73,7 +73,7 @@
 // IR: llvm.return
 //
 // The AST code generator reads the view in `gpu_view_to_cpu` in place too.
-// AST_IR-LABEL: llvm.func hidden @gpu_view_to_cpu(
+// AST_IR-LABEL: llvm.func internal @gpu_view_to_cpu(
 // AST_IR-DAG: %[[SIX:[0-9]+]] = llvm.mlir.constant(6 : i32) : i32
 // AST_IR-NOT: llvm.func
 // AST_IR: llvm.call @vx_plugin_control(%[[SIX]],

@@ -29,21 +29,21 @@
 // RUN: vxc %t/run.vx --legacy-codegen 2>&1 | FileCheck %s --check-prefix=OUT --implicit-check-not=Error
 //===----------------------------------------------------------------------===//
 
-// HOLDER-LABEL: llvm.func hidden @drop_a_holder(
+// HOLDER-LABEL: llvm.func internal @drop_a_holder(
 // HOLDER: [[W:%[0-9]+]] = llvm.mlir.constant(1376527430 : i32)
 // HOLDER-NOT: llvm.call @free(
 // HOLDER: llvm.call @vx_plugin_free({{%[0-9]+}}, [[W]])
 // HOLDER-NOT: llvm.call @free(
 // HOLDER: llvm.return
 
-// PINNED-LABEL: llvm.func hidden @drop_a_pinned_holder(
+// PINNED-LABEL: llvm.func internal @drop_a_pinned_holder(
 // PINNED: [[GPU:%[0-9]+]] = llvm.mlir.constant(500 : i32)
 // PINNED-NOT: llvm.call @free(
 // PINNED: llvm.call @vx_plugin_free({{%[a-z0-9]+}}, [[GPU]])
 // PINNED-NOT: llvm.call @free(
 // PINNED: llvm.return
 
-// SLOT-LABEL: llvm.func hidden @drop_a_slot(
+// SLOT-LABEL: llvm.func internal @drop_a_slot(
 // SLOT: [[W:%[0-9]+]] = llvm.mlir.constant(1376527430 : i32)
 // SLOT-NOT: llvm.call @free(
 // SLOT: llvm.call @vx_plugin_free({{%[0-9]+}}, [[W]])

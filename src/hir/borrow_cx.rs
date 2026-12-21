@@ -39,6 +39,12 @@ pub(crate) struct BorrowCx {
     /// `TypeChecker::scopes` (pushed/popped together). Innermost is `.last()`; starts with one scope
     /// so a top-level `consume` always has a slot to mark.
     pub(crate) moved_vars: Vec<HashSet<String>>,
+    /// The fields in `moved_vars`, with the index of their scope, that moved with no note to
+    /// the drop bookkeeping: a field with nothing to drop. A new value for one needs no note.
+    pub(crate) moved_without_a_drop_note: HashSet<(usize, String)>,
+    /// True while the checker reads the field that a `match` tests and no arm binds a name.
+    /// The `match` then only reads the field, so a field with nothing to drop stays.
+    pub(crate) scrutinee_binds_nothing: bool,
     /// The bindings declared `mut`, one set per lexical scope, kept in step with `moved_vars`.
     /// Every other binding is read-only.
     pub(crate) mutable_vars: Vec<HashSet<String>>,
@@ -232,6 +238,8 @@ impl Default for BorrowCx {
             skip_borrow_check: false,
             // One scope so `consume`'s `moved_vars.last_mut()` is always `Some` at top level.
             moved_vars: vec![HashSet::new()],
+            moved_without_a_drop_note: HashSet::new(),
+            scrutinee_binds_nothing: false,
             mutable_vars: vec![HashSet::new()],
             bound_behind_ref: vec![HashSet::new()],
             ref_provenance: HashMap::new(),

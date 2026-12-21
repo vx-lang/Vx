@@ -517,6 +517,7 @@ impl TypeChecker<'_> {
             let value = ret.take().expect("matched above");
             let span = value.span();
             stmts.push(Statement::LetDecl(crate::syntax::stmt::LetDeclStmt {
+                local: None,
                 name: "$value".into(),
                 is_mut: false,
                 ty_ann: None,
@@ -832,7 +833,7 @@ impl TypeChecker<'_> {
             pattern: Pattern::variant_of(
                 &inner_ty,
                 variant.into(),
-                Some(vec![Pattern::Identifier(bind.clone())]),
+                Some(vec![Pattern::Identifier(bind.clone(), None)]),
             ),
             body: vec![body],
             span: Span::default(),
@@ -1306,11 +1307,23 @@ impl TypeChecker<'_> {
                 && !binds(&tb.stmts, &name)
                 && !tb.ret.as_deref().is_some_and(|r| binds_in_expr(r, &name));
             if movable {
+                // The uses in the task are now uses of the new variable.
+                let outer = self.local_of(&name);
+                let local = self.new_local(&name, crate::syntax::LocalKind::Let);
+                if let Some(outer) = outer {
+                    let ret = tb.ret.as_deref_mut();
+                    crate::syntax::locals::move_uses(&mut tb.stmts, ret, outer, local);
+                }
                 moves.push(Statement::LetDecl(LetDeclStmt {
+                    local: Some(local),
                     name: name.clone(),
                     is_mut: self.is_mutable(&name),
                     ty_ann: None,
-                    expr: Expr::Identifier(IdentifierExpr::new(name, tb.span)),
+                    expr: Expr::Identifier(IdentifierExpr {
+                        local: outer,
+                        name,
+                        span: tb.span,
+                    }),
                     span: tb.span,
                 }));
             }
@@ -1639,7 +1652,7 @@ impl TypeChecker<'_> {
             pattern: Pattern::variant_of(
                 result,
                 variant.into(),
-                Some(vec![Pattern::Identifier(bind.clone())]),
+                Some(vec![Pattern::Identifier(bind.clone(), None)]),
             ),
             body: vec![body],
             span: Span::default(),
@@ -1837,6 +1850,7 @@ fn value_before_tasks_join(expr: &mut Expr, join_at: usize, ty: &Type) {
             span,
         ))));
         Statement::LetDecl(LetDeclStmt {
+            local: None,
             name: "$value".into(),
             is_mut: false,
             ty_ann: Some(ty.clone()),
@@ -1987,7 +2001,7 @@ fn borrowed_variables(expr: &Expr) -> HashSet<crate::symbol::Symbol> {
 fn pattern_binds(p: &crate::syntax::Pattern, name: &str) -> bool {
     use crate::syntax::Pattern;
     match p {
-        Pattern::Identifier(n) => n.as_ref() == name,
+        Pattern::Identifier(n, _) => n.as_ref() == name,
         Pattern::EnumVariant {
             payload: Some(ps), ..
         } => ps.iter().any(|p| pattern_binds(p, name)),

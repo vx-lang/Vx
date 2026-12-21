@@ -16,8 +16,6 @@ import std::alloc;
 /// Dropping it drops the value, then frees the allocation.
 pub struct Box<T> {
   pub get ptr : *mut T,
-
-  invariant true,
 }
 
 // A `Box<T>` owns its `T`s, so it crosses tasks as a `T` does.

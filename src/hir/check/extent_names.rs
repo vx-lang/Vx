@@ -29,6 +29,7 @@ use crate::syntax::{Dim, GenericParam, Span, Statement};
 fn extent_method(tensor: &Symbol, axis: usize, span: Span) -> Expr {
     Expr::MethodCall(MethodCallExpr::new(
         Box::new(Expr::Identifier(IdentifierExpr {
+            local: None,
             name: tensor.clone(),
             span,
         })),
@@ -48,6 +49,7 @@ fn extent_value(tensor: &Symbol, axis: usize, span: Span) -> Expr {
     let read = Expr::IndexAccess(IndexAccessExpr::new(
         Box::new(Expr::MemberAccess(MemberAccessExpr::new(
             Box::new(Expr::Identifier(IdentifierExpr {
+                local: None,
                 name: tensor.clone(),
                 span,
             })),
@@ -118,13 +120,15 @@ impl crate::hir::TypeChecker<'_> {
 
     /// Declares the extent names of `params` in the scope of the body: each is a `usize` that
     /// nothing changes.
-    pub(crate) fn declare_extent_names(&mut self, params: &[(Symbol, Type)]) {
+    pub(crate) fn declare_extent_names(&mut self, func: &crate::syntax::Function) {
+        let params = &func.params;
         let mut homes = HashMap::new();
         for (name, p, axis) in crate::syntax::types::extent_names(params) {
             if homes.contains_key(&name) {
                 continue;
             }
-            self.insert(name.to_string(), Type::Scalar(ElementType::USize));
+            let local = func.extent_local(homes.len(), &name);
+            self.insert_local(name.to_string(), Type::Scalar(ElementType::USize), local);
             homes.insert(name, (params[p].0.clone(), axis));
         }
         self.extent_homes = homes;
@@ -223,6 +227,7 @@ impl crate::hir::TypeChecker<'_> {
                     if let Some(Dim::Dyn(Some(m))) = dims.get(axis) {
                         if self.extent_homes.contains_key(m) {
                             return Some(Expr::Identifier(IdentifierExpr {
+                                local: None,
                                 name: m.clone(),
                                 span: id.span,
                             }));

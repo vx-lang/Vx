@@ -176,6 +176,7 @@ impl<'a> TypeChecker<'a> {
         };
         match (value, elem == ElementType::Bool) {
             (Value::Bool(b), true) => Some(Expr::Identifier(IdentifierExpr {
+                local: None,
                 name: if b { "true".into() } else { "false".into() },
                 span: *span,
             })),
@@ -426,6 +427,22 @@ impl<'a> TypeChecker<'a> {
         result
     }
 
+    /// The pass that numbered the locals found that `name` at `span` is the local `local`. The
+    /// scopes here must find the same variable.
+    fn assert_same_local(&self, name: &str, local: crate::syntax::LocalId, span: Span) {
+        let found = self.scopes.iter().rev().find_map(|s| s.get(name));
+        match found.map(|v| v.local) {
+            Some(Some(have)) => assert_eq!(
+                have, local,
+                "`{name}` at {span:?} is local {local:?}, but the checker's scopes find {have:?}"
+            ),
+            Some(None) => {
+                panic!("`{name}` at {span:?} is local {local:?}, but its binder has no ID")
+            }
+            None => panic!("`{name}` at {span:?} is local {local:?}, but no scope declares it"),
+        }
+    }
+
     pub(crate) fn check_identifier_expr(&mut self, expr: &mut Expr, consume: bool) -> Type {
         match expr {
             Expr::Identifier(id) => {
@@ -439,6 +456,10 @@ impl<'a> TypeChecker<'a> {
                 }
                 if let Some(ty) = self.check_extent_name_read(&name, span) {
                     return ty;
+                }
+                // A probe that drops its errors can type a name outside the scope that declares it.
+                if let Some(local) = id.local.filter(|_| self.kept_from_probe.is_none()) {
+                    self.assert_same_local(&name, local, span);
                 }
 
                 // Track variable usage for W1001/W1009 diagnostics
@@ -592,6 +613,43 @@ impl<'a> TypeChecker<'a> {
                             }
                             None => decl.ty.clone(),
                         };
+                    }
+                    // A `const` of a library that the program links through its `.vxlib`. The
+                    // interface holds the value of a `pub` one. A local of the same name comes
+                    // first, so the level is checked here.
+                    if let Some(c) = self.worker.global.registry.consts.get(name.as_ref()) {
+                        if c.level.visibility != crate::gid::Visibility::Public {
+                            if !self.speculating {
+                                let message = crate::hir::decl_check::linked_item_message(
+                                    name.as_ref(),
+                                    "const",
+                                    c.level.visibility,
+                                    c.level.file.as_ref(),
+                                );
+                                self.errors.error_with_code(
+                                    crate::diagnostic::DiagnosticCode::E5005,
+                                    message,
+                                    Some(crate::diagnostic::SourceSpan::from_ast_span(&span)),
+                                );
+                            }
+                            return Type::Scalar(c.ty.clone());
+                        }
+                        if let Ok(value) = &c.value {
+                            *expr = match c.ty {
+                                ElementType::Bool => Expr::Identifier(IdentifierExpr {
+                                    local: None,
+                                    name: value.clone(),
+                                    span,
+                                }),
+                                _ => Expr::Number(NumberExpr {
+                                    written: None,
+                                    value: value.clone(),
+                                    ty: Some(c.ty.clone()),
+                                    span,
+                                }),
+                            };
+                            return self.check_expr_type_flag(expr, consume);
+                        }
                     }
                     if name.as_ref() == "main" {
                         self.refuse_a_use_of_main(&span);
@@ -957,7 +1015,15 @@ impl<'a> TypeChecker<'a> {
             }
             return;
         };
-        if path.iter().any(|p| p.starts_with('[')) || self.drops_glue(ty).is_empty() {
+        // A field with nothing to drop is copied, unless it is a struct or an enum that holds
+        // a `&mut`: a copy of it would give two `&mut` to one place. A `match` that binds no
+        // name only reads it.
+        let has_drop_glue = !self.drops_glue(ty).is_empty();
+        let moves = has_drop_glue
+            || !self.borrow.scrutinee_binds_nothing
+                && ty.is_linear()
+                && self.type_holds_a_mut_reference(ty);
+        if path.iter().any(|p| p.starts_with('[')) || !moves {
             return;
         }
         let place = Self::field_place(&root, &path);
@@ -1001,7 +1067,7 @@ impl<'a> TypeChecker<'a> {
             }
         }
         self.check_field_move(expr);
-        self.consume_field(&root, &path);
+        self.consume_field(&root, &path, has_drop_glue);
     }
 
     pub(crate) fn check_memberaccess_expr(&mut self, expr: &mut Expr) -> Type {
@@ -1519,6 +1585,7 @@ impl<'a> TypeChecker<'a> {
             let constant = matches!(
                 self.eval_expr(
                     &Expr::Identifier(crate::syntax::expr::IdentifierExpr {
+                        local: None,
                         name: name.clone(),
                         span: *ix_span,
                     }),
@@ -2199,7 +2266,14 @@ impl<'a> TypeChecker<'a> {
                 }
                 // `&r.unwrap()` borrows the value that the call gives, and the call moves `r`.
                 let inner_is_a_call = matches!(&**inner, Expr::MethodCall(_));
-                let inner_ty = self.check_expr_type_flag(inner, inner_is_a_call);
+                // A block gives its value away, as in Rust: `&if c { a } else { b }` moves `a`
+                // or `b`. When that value has something to drop, the statement drops it at its
+                // end, as it drops the value of `&make()`. A tensor keeps the rules it has.
+                let takes_a_block_value = Self::is_a_block_value(inner)
+                    && !matches!(self.check_expr_type_probe(inner), Type::Tensor(..));
+                let inner_ty =
+                    self.check_expr_type_flag(inner, inner_is_a_call || takes_a_block_value);
+                self.drops_note_borrowed_value(inner, &inner_ty);
                 self.borrowed_name = old_borrowed;
                 self.allow_cross_topology = old_allow;
                 // Quiet when a reference to a reference is what was asked for, as in
@@ -2299,7 +2373,7 @@ impl<'a> TypeChecker<'a> {
     /// In the place of a `&mut`, `a[i]` on a type with `IndexMut` becomes `*a.index_mut(i)`, as in
     /// Rust, also inside `a[i][j]` and `a[i].f`. A read `a[i]` of a `Copy` element is a copy, so
     /// a `&mut` of it pointed at the copy, and a write through it was lost.
-    fn index_through_index_mut(&mut self, place: &mut Expr) {
+    pub(crate) fn index_through_index_mut(&mut self, place: &mut Expr) {
         match place {
             Expr::MemberAccess(m) => self.index_through_index_mut(&mut m.base),
             Expr::IndexAccess(ix) => {

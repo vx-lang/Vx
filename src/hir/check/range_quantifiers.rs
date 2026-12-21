@@ -525,6 +525,42 @@ pub(crate) fn element_reads(e: &Expr, out: &mut Vec<(Expr, Expr)>, var: Option<&
     }
 }
 
+/// `(x, y)` when `fact` is `x == y` of two names, as the prover's `equal_value_facts` reads it.
+pub(crate) fn equal_names(fact: &Expr) -> Option<(Expr, Expr)> {
+    match fact {
+        Expr::RelationalOp(r)
+            if r.op == RelationalOp::Eq
+                && matches!(&*r.lhs, Expr::Identifier(_))
+                && matches!(&*r.rhs, Expr::Identifier(_)) =>
+        {
+            Some(((*r.lhs).clone(), (*r.rhs).clone()))
+        }
+        _ => None,
+    }
+}
+
+/// `reads` with a read `y[i]` for each read `x[i]` and each `x == y` of `equal`. Equal values
+/// have equal elements, so a range over `y` is about the elements that a copy `x` reads.
+pub(crate) fn reads_of_equal_bases(
+    reads: &[(Expr, Expr)],
+    equal: &[(Expr, Expr)],
+) -> Vec<(Expr, Expr)> {
+    use crate::hir::prover::to_source;
+    let mut out = reads.to_vec();
+    let mut at = 0;
+    while at < out.len() {
+        let (base, index) = out[at].clone();
+        for (x, y) in equal.iter().flat_map(|(x, y)| [(x, y), (y, x)]) {
+            let read = (y.clone(), index.clone());
+            if to_source(x) == to_source(&base) && !out.contains(&read) {
+                out.push(read);
+            }
+        }
+        at += 1;
+    }
+    out
+}
+
 fn names_a_bound_variable(e: &Expr) -> bool {
     let mut found = false;
     crate::syntax::visit_expr(e, &mut |x| {
@@ -538,4 +574,30 @@ pub(crate) fn has_a_range(e: &Expr) -> bool {
     let mut found = false;
     crate::syntax::visit_expr(e, &mut |x| found |= quantifier(x).is_some());
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn name(n: &str) -> Expr {
+        Expr::Identifier(IdentifierExpr::new(n.into(), Span::default()))
+    }
+
+    #[test]
+    fn a_read_of_a_name_is_a_read_of_each_name_equal_to_it() {
+        // `c == b` and `b == a`: the read `a[i]` is a read of `b[i]` and of `c[i]` too. The read
+        // `d[j]` has no equal name.
+        let reads = [(name("a"), name("i")), (name("d"), name("j"))];
+        let equal = [(name("c"), name("b")), (name("b"), name("a"))];
+        let out: Vec<(String, String)> = reads_of_equal_bases(&reads, &equal)
+            .iter()
+            .map(|(base, index)| {
+                let source = |e| crate::hir::prover::to_source(e).unwrap();
+                (source(base), source(index))
+            })
+            .collect();
+        let expected = [("a", "i"), ("d", "j"), ("b", "i"), ("c", "i")];
+        assert_eq!(out, expected.map(|(b, i)| (b.to_string(), i.to_string())));
+    }
 }

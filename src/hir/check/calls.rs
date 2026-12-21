@@ -1098,6 +1098,7 @@ impl<'a> TypeChecker<'a> {
         // about an extent that the caller does not know.
         let extents = self.callee_extent_values(&callee_params, args, &mut |name| {
             Expr::Identifier(IdentifierExpr {
+                local: None,
                 name: format!("$extent_{}_{}_{name}", span.line, span.column).into(),
                 span: *span,
             })
@@ -1118,6 +1119,7 @@ impl<'a> TypeChecker<'a> {
                 arg.clone()
             } else {
                 Expr::Identifier(IdentifierExpr {
+                    local: None,
                     name: format!("$arg_{}_{}_{i}", span.line, span.column).into(),
                     span: *span,
                 })
@@ -1278,6 +1280,7 @@ impl<'a> TypeChecker<'a> {
                     if !ty.has_generic_params() {
                         let answer = !self.drops_glue(ty).is_empty();
                         *expr = Expr::Identifier(IdentifierExpr {
+                            local: None,
                             name: if answer { "true" } else { "false" }.into(),
                             span: fc.span,
                         });
@@ -4751,6 +4754,31 @@ impl<'a> TypeChecker<'a> {
 
     /// `r.f()` for a method `f` that takes `self` by value passes `*r`. A reference cannot give
     /// away a value that is not `Copy` (E4008).
+    /// Whether `place` is an index, `a[i]`, or reaches one through fields, `a[i].f`.
+    fn indexes_into(place: &Expr) -> bool {
+        match place {
+            Expr::IndexAccess(_) => true,
+            Expr::MemberAccess(m) => Self::indexes_into(&m.base),
+            _ => false,
+        }
+    }
+
+    /// Whether `method`, called on `receiver`, takes `&mut self`. It looks at the receiver's type
+    /// without checking the receiver, so the checker can still change how the receiver is read.
+    fn method_takes_mut_self(&mut self, receiver: &Expr, method: &crate::symbol::Symbol) -> bool {
+        let ty = match self.operand_type_without_diagnostics(receiver) {
+            Type::Borrow { inner, .. } => *inner,
+            ty => ty,
+        };
+        let prev = std::mem::replace(&mut self.speculating, true);
+        let found = self.resolve_method_in_impls(&ty, method, &mut HashMap::new());
+        self.speculating = prev;
+        matches!(
+            found.as_ref().and_then(|(m, _)| m.params.first()),
+            Some((_, Type::Borrow { is_mut: true, .. }))
+        )
+    }
+
     fn check_receiver_taken_through(&mut self, base_ty: &Type, method: &str, span: &Span) {
         match base_ty {
             Type::Borrow { inner, .. } if inner.is_linear() && !self.is_copy(inner) => {
@@ -4800,6 +4828,11 @@ impl<'a> TypeChecker<'a> {
                 let receiver_is_a_call = matches!(&**obj, Expr::MethodCall(_));
                 // Found before the check too: the place that the call uses after its arguments.
                 let receiver_place = Self::place_used_after_arguments(obj);
+                // `v[i].grow(..)`, where `grow` takes `&mut self`, changes the element. So the
+                // receiver goes through `index_mut`, as `&mut v[i]` does.
+                if Self::indexes_into(obj) && self.method_takes_mut_self(obj, _method) {
+                    self.index_through_index_mut(obj);
+                }
                 let before_operands = if args.is_empty() && !receiver_is_a_call {
                     None
                 } else {

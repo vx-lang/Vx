@@ -828,8 +828,7 @@ impl<'a> TypeChecker<'a> {
                 };
                 if !*made_by_the_compiler {
                     self.check_struct_literal_module(base_name.as_ref(), &literal_span);
-                    let written: Vec<_> = fields.iter().map(|(f, _)| f.clone()).collect();
-                    self.check_struct_literal_levels(base_name.as_ref(), &written, &literal_span);
+                    self.check_struct_literal_levels(base_name.as_ref(), &literal_span);
                 }
 
                 // Attach the struct's resolved GID so downstream consumers (the flat-HIR lowerer)

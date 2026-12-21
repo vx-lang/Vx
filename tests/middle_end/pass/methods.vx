@@ -36,7 +36,7 @@ fn main() -> i32 {
 // CHECK: %c0_i32 = arith.constant 0 : i32
 // CHECK: return %c0_i32 : i32
 // CHECK: }
-// CHECK: func.func @Point$distance(%arg0: !llvm.struct<"Point", (f32, f32)>) -> f32 {
+// CHECK: func.func @Point$distance(%arg0: !llvm.struct<"Point", (f32, f32)>) -> f32 attributes {vx.private} {
 // CHECK: %0 = llvm.extractvalue %arg0[0] : !llvm.struct<"Point", (f32, f32)>
 // CHECK: %1 = llvm.extractvalue %arg0[1] : !llvm.struct<"Point", (f32, f32)>
 // CHECK: %2 = arith.addf %0, %1 : f32

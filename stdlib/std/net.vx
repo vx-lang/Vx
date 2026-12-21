@@ -28,6 +28,7 @@ import core::result;
 import std::string;
 import std::sync::select;
 import std::vec;
+import core::marker;
 
 extern {
   /// The Rust core behind `lookup`.
@@ -99,13 +100,16 @@ extern {
 /// make a `Network`, and a program gets one in its `Root` (`std::root`). A function that gets a
 /// `&Network` uses it during the call and cannot keep it.
 pub struct Network {
-  invariant true,
+  // No other file can set this field, so no other file can make a `Network`.
+  private : PhantomData<Network>,
 }
 
 /// The network right of the program, for `std::root`. Only `std` can call it, because a second
 /// `Network` gives the right to code that did not get it.
 pkg unsafe fn network_of_the_program() -> Network {
-  return Network {};
+  return Network {
+    private : PhantomData<Network> {}
+  };
 }
 
 /// Why a network call did not work.
@@ -175,8 +179,6 @@ pub fn count_or_error(status : i32, count : u64) -> Result<u64, NetError> {
 /// A NUL-terminated copy of an address, for the Rust core. A drop releases it.
 struct CAddress {
   ptr : *const i8,
-
-  invariant true,
 }
 
 impl CAddress {
@@ -349,8 +351,6 @@ fn failure_before_a_socket(error : NetError) -> Result<TcpStream, ConnectFailure
 /// Closed when it is dropped.
 pub struct TcpStream {
   ptr : *mut i8,
-
-  invariant true,
 }
 
 // The handle may move to another task. It is not `Sync`, because each method takes
@@ -620,8 +620,6 @@ impl Drop for TcpStream {
 /// A bound UDP socket, held by the Rust core behind an opaque pointer.
 pub struct UdpSocket {
   ptr : *mut i8,
-
-  invariant true,
 }
 
 // The handle may move to another task. It is not `Sync`, because each method takes
@@ -719,8 +717,6 @@ impl Drop for UdpSocket {
 /// A listening TCP socket, held by the Rust core behind an opaque pointer.
 pub struct TcpListener {
   ptr : *mut i8,
-
-  invariant true,
 }
 
 // The handle may move to another task. It is not `Sync`, because each method takes
@@ -967,8 +963,6 @@ impl Drop for TcpBufWriter {
 /// address is the path of a socket file. Closed when it is dropped.
 pub struct UnixStream {
   ptr : *mut i8,
-
-  invariant true,
 }
 
 // The handle may move to another task, as a `TcpStream` may.
@@ -1090,8 +1084,6 @@ impl Drop for UnixStream {
 /// pointer. Closed when it is dropped. The socket file stays after the drop.
 pub struct UnixListener {
   ptr : *mut i8,
-
-  invariant true,
 }
 
 unsafe impl Send for UnixListener {}

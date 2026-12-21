@@ -84,7 +84,7 @@ impl<'a> TypeChecker<'a> {
         let takes_part = if self.is_of_this_file(decl) {
             self.invariants_matter_here()
         } else {
-            // A type with only `invariant true`, as each capability type has, gives no fact.
+            // A type with only `invariant true` gives no fact.
             purpose == Purpose::Facts
                 && decl.place.file.is_some()
                 && has_a_clause_to_prove(decl)
@@ -127,8 +127,7 @@ impl<'a> TypeChecker<'a> {
             .collect()
     }
 
-    /// Whether the prover proves `clause`. A capability type has only `invariant true`, which
-    /// needs no proof.
+    /// Whether the prover proves `clause`. `invariant true` needs no proof.
     fn is_a_clause_to_prove(clause: &Expr) -> bool {
         !is_true(clause) && is_a_proved_clause(clause)
     }
@@ -269,6 +268,7 @@ impl<'a> TypeChecker<'a> {
         let mut places = Vec::new();
         for (name, ty) in params {
             let root = Expr::Identifier(IdentifierExpr {
+                local: None,
                 name: name.clone(),
                 span: Span::default(),
             });
@@ -464,6 +464,7 @@ impl<'a> TypeChecker<'a> {
             return;
         };
         let root = Expr::Identifier(IdentifierExpr {
+            local: None,
             name: name.into(),
             span: Span::default(),
         });
@@ -540,6 +541,7 @@ impl<'a> TypeChecker<'a> {
             return false;
         };
         let root = Expr::Identifier(IdentifierExpr {
+            local: None,
             name: name.into(),
             span: Span::default(),
         });
@@ -633,6 +635,7 @@ impl<'a> TypeChecker<'a> {
         let root = match value {
             Expr::Identifier(_) | Expr::MemberAccess(_) => value.clone(),
             _ => Expr::Identifier(IdentifierExpr {
+                local: None,
                 name: "return".into(),
                 span: Span::default(),
             }),
@@ -677,6 +680,7 @@ impl<'a> TypeChecker<'a> {
                 Reach::Own
             };
             let root = Expr::Identifier(IdentifierExpr {
+                local: None,
                 name: name.clone(),
                 span: Span::default(),
             });
@@ -734,6 +738,7 @@ impl<'a> TypeChecker<'a> {
         };
         let mut places = Vec::new();
         let root = Expr::Identifier(IdentifierExpr {
+            local: None,
             name: "return".into(),
             span: Span::default(),
         });
@@ -758,6 +763,7 @@ impl<'a> TypeChecker<'a> {
             return;
         }
         let this = Expr::Identifier(IdentifierExpr {
+            local: None,
             name: "self".into(),
             span: Span::default(),
         });
