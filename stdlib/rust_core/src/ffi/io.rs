@@ -2618,11 +2618,14 @@ mod tests {
         let group = tasks_begin(Some(sched));
         unsafe {
             vx_task_start(group, wait_for_a_byte, env_with(&first as *const Waiter));
-            assert!(eventually(|| polls(sched, 1)), "no worker polls");
+            let polling = eventually(|| polls(sched, 1));
             vx_task_start(group, watch_then_close, env_with(&c as *const Closer));
             let closed = sees_the_close(&peer);
             send_byte(&late_peer);
             vx_tasks_end(group);
+            // A failed assert while a task waits drops its socket, and the task then aborts the
+            // process. So the asserts come after the end of the tasks.
+            assert!(polling, "no worker polls");
             assert!(closed, "the peer did not see the close within 1 s");
         }
     }
@@ -2825,23 +2828,25 @@ mod tests {
             pipe,
         };
         let group = tasks_begin(Some(sched));
-        unsafe {
+        let (waits, stopped) = unsafe {
             vx_task_start(
                 group,
                 wait_then_write_the_pipe,
                 env_with(&s as *const Stuck),
             );
-            assert!(eventually(|| polls(sched, 1)), "the task does not wait");
+            let waits = eventually(|| polls(sched, 1));
             vx_task_start(group, read_the_pipe, env_with(&s as *const Stuck));
-            assert!(
-                eventually(|| sched.poller_if_made().is_some_and(|p| !p.is_polling())),
-                "the worker did not stop its poll"
-            );
+            let stopped = eventually(|| sched.poller_if_made().is_some_and(|p| !p.is_polling()));
             send_byte(&peer);
             vx_tasks_end(group);
             libc::close(pipe[0]);
             libc::close(pipe[1]);
-        }
+            (waits, stopped)
+        };
+        // A failed assert while a task waits drops its socket, and the task then aborts the
+        // process. So the asserts come after the end of the tasks.
+        assert!(waits, "the task does not wait");
+        assert!(stopped, "the worker did not stop its poll");
         assert_eq!(s.waiter.woke.load(Ordering::SeqCst), 1);
     }
 
