@@ -1179,7 +1179,14 @@ impl<'a> TypeChecker<'a> {
         let params: Vec<_> = callee_params.iter().map(|(p, _)| p.clone()).collect();
         let requires = callee_requires
             .iter()
-            .map(|req| self.typed_callee_contract(req, &callee_params, &callee_return))
+            .map(|req| {
+                self.typed_callee_contract(
+                    req,
+                    &callee_params,
+                    &callee_return,
+                    crate::hir::check::range_quantifiers::ClauseUse::Goal,
+                )
+            })
             .collect::<Vec<_>>();
         let mut names = extents.values;
         for (i, (param, arg)) in params.iter().zip(args).enumerate() {

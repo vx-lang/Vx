@@ -932,11 +932,18 @@ impl SmtProver {
                 }
                 Ok(format!("({f} {})", args.join(" ")))
             }
-            Expr::FunctionCall(c) if matches!(c.name.as_ref(), "$all" | "$any") => Err(
-                "`range(a, b).all(..)` or `.any(..)` under `||` or `!`, which the prover reads only \
-                 as a whole fact or goal, or under `&&`"
-                    .to_string(),
-            ),
+            Expr::FunctionCall(c)
+                if matches!(
+                    c.name.as_ref(),
+                    "$all" | "$any" | crate::hir::check::range_quantifiers::WRITTEN_OUT
+                ) =>
+            {
+                Err(
+                    "`range(a, b).all(..)` or `.any(..)` under `||` or `!`, which the prover reads \
+                     only as a whole fact or goal, or under `&&`"
+                        .to_string(),
+                )
+            }
             Expr::MethodCall(m) if matches!(m.method_name.as_ref(), "all" | "any") => Err(format!(
                 "`.{}(..)`, which the prover reads only as `range(a, b).{}(..)` with constant \
                  `a` and `b`, and at most {} numbers in all",
