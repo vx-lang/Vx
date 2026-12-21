@@ -40,7 +40,7 @@ enum ComptimeFold {
 /// The names that `pattern` binds, in order.
 pub(crate) fn pattern_names(pattern: &Pattern, out: &mut Vec<crate::symbol::Symbol>) {
     match pattern {
-        Pattern::Identifier(n) => out.push(n.clone()),
+        Pattern::Identifier(n, _) => out.push(n.clone()),
         Pattern::EnumVariant {
             payload: Some(parts),
             ..
@@ -399,6 +399,7 @@ impl<'a> TypeChecker<'a> {
                 span: *span,
             })),
             Value::Bool(b) => Some(Expr::Identifier(IdentifierExpr {
+                local: None,
                 name: if *b { "true".into() } else { "false".into() },
                 span: *span,
             })),
@@ -1181,6 +1182,7 @@ impl<'a> TypeChecker<'a> {
                 if let Some(Expr::Identifier(id)) = ret_expr.as_deref() {
                     if !id.name.starts_with("$value") && !stmts.is_empty() {
                         let value = Statement::LetDecl(crate::syntax::stmt::LetDeclStmt {
+                            local: None,
                             name: "$value".into(),
                             is_mut: false,
                             ty_ann: None,
@@ -1189,6 +1191,7 @@ impl<'a> TypeChecker<'a> {
                         });
                         stmts.push(value);
                         *ret_expr = Some(Box::new(Expr::Identifier(IdentifierExpr {
+                            local: None,
                             name: "$value".into(),
                             span: id.span,
                         })));
@@ -1204,18 +1207,7 @@ impl<'a> TypeChecker<'a> {
                     None => self.check_expr_block(stmts, None, consume),
                 };
                 self.closure_body_next = false;
-                let mut block_tail = crate::hir::check::views::ExprTailSummary::default();
-                if let Some(r) = ret_expr.as_deref() {
-                    block_tail.broadcasts.extend(self.expr_broadcast_fields(r));
-                } else if let Some(Statement::ExprStmt(e)) = stmts.last() {
-                    if !e.has_semi {
-                        block_tail
-                            .broadcasts
-                            .extend(self.expr_broadcast_fields(&e.expr));
-                    }
-                }
                 self.pop_scope();
-                self.record_expr_tail_summary(block_span, block_tail);
                 if written {
                     // An error inside may hide the operation that needed `unsafe`, so only a
                     // block with no errors in it warns.
@@ -1336,12 +1328,22 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Whether `expr` is a field of a variable, as `h.e` or `h.a.e`.
+    fn is_a_field_of_a_variable(expr: &Expr) -> bool {
+        match expr {
+            Expr::MemberAccess(m) => {
+                matches!(*m.base, Expr::Identifier(_)) || Self::is_a_field_of_a_variable(&m.base)
+            }
+            _ => false,
+        }
+    }
+
     /// Whether `pattern`, matched against a value of type `ty`, takes a part that has to move:
     /// it binds a name to something linear that is not `Copy`. The names get their types as
     /// in `bind_pattern_variables`.
     fn pattern_moves(&mut self, pattern: &Pattern, ty: &Type) -> bool {
         match pattern {
-            Pattern::Identifier(_) => ty.is_linear() && !self.is_copy(ty),
+            Pattern::Identifier(_, _) => ty.is_linear() && !self.is_copy(ty),
             Pattern::EnumVariant {
                 enum_name,
                 variant_name: variant,
@@ -1426,7 +1428,7 @@ impl<'a> TypeChecker<'a> {
         };
         let refutable = parts
             .iter()
-            .any(|p| !matches!(p, Pattern::Identifier(_) | Pattern::Wildcard));
+            .any(|p| !matches!(p, Pattern::Identifier(_, _) | Pattern::Wildcard));
         if refutable && !self.speculating {
             self.errors.error_with_code(
                 crate::diagnostic::DiagnosticCode::E3050,
@@ -1620,7 +1622,7 @@ impl<'a> TypeChecker<'a> {
         for name in bound {
             if let Some(from) = &root {
                 self.copy_borrows_through_tracked(from.as_ref(), name.as_ref(), depth);
-                self.reborrow_mut_variable(from.as_ref(), name.as_ref());
+                self.reborrow_mut_variable(from.as_ref(), name.as_ref(), None);
             }
             for (base, record) in scrutinee_borrows {
                 // `&r.f` with `r` a reference points where `r` points, which the copy above gives.
@@ -1680,7 +1682,7 @@ impl<'a> TypeChecker<'a> {
                 if from != &name {
                     self.copy_borrows_through_tracked(from.as_ref(), name.as_ref(), depth);
                     if matches!(ty, Type::Borrow { is_mut: true, .. }) {
-                        self.reborrow_mut_variable(from.as_ref(), name.as_ref());
+                        self.reborrow_mut_variable(from.as_ref(), name.as_ref(), Some(&ty));
                     }
                 }
             }
@@ -1705,10 +1707,10 @@ impl<'a> TypeChecker<'a> {
 
     pub(crate) fn bind_pattern_variables(&mut self, pattern: &Pattern, expr_ty: &Type) {
         match pattern {
-            Pattern::Identifier(name) => {
+            Pattern::Identifier(name, local) => {
                 // As for a `let`: the borrows of an older variable of this name wait.
                 self.shadow_borrows(name);
-                self.insert(name.to_string(), expr_ty.clone());
+                self.insert_local(name.to_string(), expr_ty.clone(), *local);
             }
             Pattern::EnumVariant {
                 enum_name,
@@ -1743,8 +1745,8 @@ impl<'a> TypeChecker<'a> {
                     }
                 } else {
                     for p in payloads {
-                        if let Pattern::Identifier(name) = p {
-                            self.insert(name.to_string(), Type::Unknown);
+                        if let Pattern::Identifier(name, local) = p {
+                            self.insert_local(name.to_string(), Type::Unknown, *local);
                         }
                     }
                 }
@@ -1790,7 +1792,7 @@ impl<'a> TypeChecker<'a> {
             Pattern::Wildcard if !self.drops_glue(expr_ty).is_empty() => {
                 let name = self.drops_fresh("rest");
                 self.insert(name.clone(), expr_ty.clone());
-                *pattern = Pattern::Identifier(name.into());
+                *pattern = Pattern::Identifier(name.into(), None);
             }
             Pattern::EnumVariant {
                 enum_name,
@@ -1836,7 +1838,7 @@ impl<'a> TypeChecker<'a> {
             .any(|arm| crate::syntax::is_string_pattern(&arm.pattern))
             || !arms.iter().all(|arm| {
                 crate::syntax::is_string_pattern(&arm.pattern)
-                    || matches!(arm.pattern, Pattern::Wildcard | Pattern::Identifier(_))
+                    || matches!(arm.pattern, Pattern::Wildcard | Pattern::Identifier(_, _))
             })
         {
             return None;
@@ -1849,24 +1851,33 @@ impl<'a> TypeChecker<'a> {
                 span,
             )));
         }
-        let name: crate::symbol::Symbol = match &**subject {
-            Expr::Identifier(id) => id.name.clone(),
-            _ => "match_subject".into(),
+        let (name, local): (crate::symbol::Symbol, _) = match &**subject {
+            Expr::Identifier(id) => (id.name.clone(), id.local),
+            _ => ("match_subject".into(), None),
         };
-        let value = || Expr::Identifier(IdentifierExpr::new(name.clone(), span));
+        let value = || {
+            Expr::Identifier(IdentifierExpr {
+                local,
+                name: name.clone(),
+                span,
+            })
+        };
         // From the last arm to the first: each arm is an `if` whose `else` is the arms after it.
         let mut rest: Option<Vec<Statement>> = None;
         for arm in arms.iter().rev() {
             rest = Some(match &arm.pattern {
                 Pattern::Wildcard => arm.body.clone(),
-                Pattern::Identifier(bound) => {
-                    let mut body = vec![Statement::LetDecl(crate::syntax::LetDeclStmt::new(
+                Pattern::Identifier(bound, local) => {
+                    let mut bind = crate::syntax::LetDeclStmt::new(
                         bound.to_string(),
                         false,
                         None,
                         value(),
                         span,
-                    ))];
+                    );
+                    // The name of the arm is now this `let`.
+                    bind.local = *local;
+                    let mut body = vec![Statement::LetDecl(bind)];
                     body.extend(arm.body.iter().cloned());
                     body
                 }
@@ -1896,7 +1907,7 @@ impl<'a> TypeChecker<'a> {
             return Some(first);
         }
         let arm = crate::syntax::MatchArm {
-            pattern: Pattern::Identifier(name),
+            pattern: Pattern::Identifier(name, None),
             body: vec![Statement::ExprStmt(crate::syntax::ExprStmtStmt::new(
                 first, false, span,
             ))],
@@ -1943,6 +1954,15 @@ impl<'a> TypeChecker<'a> {
                     crate::hir::env::AssignmentTarget::Scrutinee(self.scopes.len()),
                 );
                 let borrows_before_scrutinee = self.borrow.snapshot();
+                // `match h.e { E::M(_) => .. }` binds no name, so it only reads the field.
+                let binds_nothing = Self::is_a_field_of_a_variable(match_expr)
+                    && arms.iter().all(|arm| {
+                        let mut bound = Vec::new();
+                        pattern_names(&arm.pattern, &mut bound);
+                        bound.is_empty()
+                    });
+                let outer_binds_nothing =
+                    std::mem::replace(&mut self.borrow.scrutinee_binds_nothing, binds_nothing);
                 let expr_ty = self.check_head_of_branches(arm_uses, |c| {
                     if place {
                         c.check_expr_type_flag(match_expr, false)
@@ -1950,6 +1970,7 @@ impl<'a> TypeChecker<'a> {
                         c.check_expr_type(match_expr)
                     }
                 });
+                self.borrow.scrutinee_binds_nothing = outer_binds_nothing;
                 self.check_frame_escape_of_branch_head(match_expr);
                 let scrutinee_borrows: Vec<_> = if self.speculating {
                     Vec::new()
@@ -2043,7 +2064,7 @@ impl<'a> TypeChecker<'a> {
                         }
                     }
                     match &arm.pattern {
-                        Pattern::Wildcard | Pattern::Identifier(_) => has_wildcard = true,
+                        Pattern::Wildcard | Pattern::Identifier(_, _) => has_wildcard = true,
                         Pattern::EnumVariant {
                             variant_name: variant,
                             ..
@@ -2437,8 +2458,9 @@ impl<'a> TypeChecker<'a> {
                 let outer_ensures = std::mem::take(&mut self.consteval.current_ensures);
 
                 self.push_scope();
-                for (name, ty) in &cloned_params {
-                    self.insert(name.to_string(), ty.clone());
+                for (i, (name, ty)) in cloned_params.iter().enumerate() {
+                    let local = e.param_locals.get(i).copied();
+                    self.insert_local(name.to_string(), ty.clone(), local);
                 }
                 // The closure's call has its own parameters, which a returned reference may use.
                 let outer_params = self.borrow.current_params.clone();
@@ -2706,6 +2728,7 @@ impl<'a> TypeChecker<'a> {
                     let tensor_reference = matches!(cap_ty, Type::Borrow { inner, .. }
                         if matches!(**inner, Type::Tensor(..)));
                     body_stmts.push(Statement::LetDecl(LetDeclStmt {
+                        local: None,
                         name: cap_name.clone(),
                         is_mut: !borrows.contains_key(cap_name)
                             && (changed_in_body.contains(cap_name.as_ref()) || tensor_reference),
@@ -2721,6 +2744,7 @@ impl<'a> TypeChecker<'a> {
                 }));
 
                 let call_func = decl::Function {
+                    locals: Vec::new(),
                     is_unsafe: false,
                     visibility: crate::gid::Visibility::Private,
                     exported: false,
@@ -2873,6 +2897,34 @@ fn prefer_last_branch_name(firsts: &[HashMap<Place, Symbol>]) -> HashMap<Place, 
     names
 }
 
+/// The name that a branch gives the value of `place` where the branch starts, from the `names` of
+/// that value in the facts from before the branches, each with the fact that holds it.
+///
+/// The first change of `place` in the branch renames it in each fact that reads it. A write
+/// `t[i] = x` or a push adds `j == i` to the facts about the other elements, and a later change of
+/// `i` renames that `i` too. Such a name is a value of `i` inside the branch, and a fact can hold
+/// several of them. So the name in a fact that read `place` before the branches is the value at
+/// the start. Without such a fact, no fact from before the branches says what `place` was, so any
+/// name will do, and the oldest one is taken.
+fn value_at_branch_start(place: &Place, names: &[(usize, Symbol)], start: &BranchStart) -> Symbol {
+    let (_, first) = &names[0];
+    if names.iter().all(|(_, name)| name == first) {
+        return first.clone();
+    }
+    let read_it = |k: usize| {
+        let mut reads = false;
+        visit_expr(&start.facts[k], &mut |e| {
+            reads |= Place::of(e).as_ref() == Some(place);
+        });
+        reads
+    };
+    let age = |name: &Symbol| OldValues::index_of(name).expect("an old value");
+    (names.iter())
+        .min_by_key(|(k, name)| (!read_it(*k), age(name)))
+        .map(|(_, name)| name.clone())
+        .expect("a place with an old value has a name")
+}
+
 /// Gives each place's old value before the branches one shared `$old_N` name across all branches.
 /// Picks the last branch's name so an inner `else if` chain moves its learned facts without a copy.
 fn unify_branch_old_values<'a>(
@@ -2885,17 +2937,22 @@ fn unify_branch_old_values<'a>(
         .collect();
     let mut firsts = Vec::with_capacity(ends.len());
     for (end, changed) in ends.iter().zip(&changed) {
-        let mut first = HashMap::new();
+        // Each name of the old value of a place, with the fact that holds it.
+        let mut names: HashMap<Place, Vec<(usize, Symbol)>> = HashMap::new();
         for &k in changed {
             visit_new_old_values(&end.before[k], start, old_values, |place, name| {
-                if let Some(previous) = first.insert(place, name.clone()) {
-                    assert_eq!(
-                        previous, *name,
-                        "a branch gives the old value of a place one name"
-                    );
+                let names = names.entry(place).or_default();
+                if !names.contains(&(k, name.clone())) {
+                    names.push((k, name.clone()));
                 }
             });
         }
+        let first: HashMap<Place, Symbol> = (names.into_iter())
+            .map(|(place, names)| {
+                let name = value_at_branch_start(&place, &names, start);
+                (place, name)
+            })
+            .collect();
         firsts.push(first);
     }
     let names = prefer_last_branch_name(&firsts);
@@ -3244,7 +3301,7 @@ fn facts_of_a_pattern(value: &Expr, literals_above: &[Expr], pattern: &Pattern) 
             operand_ty: None,
         })
     };
-    if let Pattern::Identifier(n) = pattern {
+    if let Pattern::Identifier(n, _) = pattern {
         if crate::hir::check::raw::expr_mentions(value, n.as_ref()) {
             return Vec::new();
         }
@@ -3258,8 +3315,9 @@ fn facts_of_a_pattern(value: &Expr, literals_above: &[Expr], pattern: &Pattern) 
         Pattern::Literal(l) if number(l) => {
             facts.push(relation(value.clone(), RelationalOp::Eq, (**l).clone()))
         }
-        Pattern::Identifier(n) => {
+        Pattern::Identifier(n, _) => {
             let name = Expr::Identifier(IdentifierExpr {
+                local: None,
                 name: n.clone(),
                 span: Span::default(),
             });
@@ -3406,6 +3464,33 @@ mod tests {
             Expr::RelationalOp(r) => &r.rhs,
             _ => panic!("the fact is not a comparison: {fact:?}"),
         }
+    }
+
+    /// A branch can name several old values of `i`: a write `t[i] = x` adds `0 == i` to a fact
+    /// about `t[0]`, and a later `i = i + 1` renames that `i`. The value where the branch starts
+    /// is the name in a fact that read `i` before the branch, also when another name is older.
+    /// Without such a fact, the oldest name is taken.
+    #[test]
+    fn the_value_at_a_branch_start_is_the_name_in_a_fact_that_read_the_place() {
+        let i = ident(&"i".into());
+        let place = Place::of(&i).expect("`i` is a place");
+        let start = BranchStart {
+            facts: fact_list([less_than(ident(&"t".into()), "1"), less_than(i, "5")]),
+            old_value_count: 0,
+        };
+        let (older, newer): (Symbol, Symbol) = ("$old_1".into(), "$old_2".into());
+        let names = [(0, older.clone()), (1, newer.clone())];
+        assert_eq!(
+            value_at_branch_start(&place, &names, &start),
+            newer,
+            "the second fact read `i`, so its name is the value at the start"
+        );
+        let names = [(0, newer), (0, older.clone())];
+        assert_eq!(
+            value_at_branch_start(&place, &names, &start),
+            older,
+            "no fact read `i`, so the oldest name is taken"
+        );
     }
 
     /// The join moves the facts that each branch learned into the joined fact and does not copy

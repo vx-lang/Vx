@@ -72,9 +72,19 @@ impl<'a> TypeChecker<'a> {
                 Expr::MemberAccess(m) => {
                     let base = self.check_expr_type_probe(&m.base);
                     let decl = self.struct_decl_of(&base);
+                    if decl.is_some_and(|d| !self.file_can_name(d)) {
+                        return;
+                    }
+                    let linked = (decl.is_none())
+                        .then(|| self.linked_field(&base, &m.member))
+                        .flatten();
                     // A field that this code cannot read has an error from the read already.
                     let level = decl.and_then(|d| Some((d, d.field_level(&m.member)?)));
-                    if level.is_some_and(|(d, l)| !self.field_level_reaches(d, l.read, &m.span)) {
+                    if level.is_some_and(|(d, l)| !self.field_level_reaches(d, l.read, &m.span))
+                        || linked
+                            .as_ref()
+                            .is_some_and(|f| f.level.read != crate::gid::Visibility::Public)
+                    {
                         return;
                     }
                     if let Some(decl) = self.invariant_type_of_another_module(&base) {
@@ -98,6 +108,10 @@ impl<'a> TypeChecker<'a> {
                     {
                         return;
                     }
+                    let linked = linked.filter(|_| levels);
+                    if linked.is_some_and(|f| self.check_linked_field_write(&f, &m.span, change)) {
+                        return;
+                    }
                     place = &m.base;
                 }
                 // An element of an array field is in the field. An element behind a reference or
@@ -115,67 +129,56 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Each struct with an invariant that a value of `ty` holds: the type itself, a type argument,
-    /// a field or a payload at any depth, or a value behind a reference. Not a value behind a raw
-    /// pointer, because a read through one is `unsafe`.
-    pub(crate) fn invariant_types_held_by(&self, ty: &Type) -> Vec<&'a StructDecl> {
+    /// Each struct with an invariant of which code outside Vx makes a value. `gives` says which
+    /// way a value of `ty` goes, as for [`Self::find_made_outside`].
+    pub(crate) fn invariant_types_made_outside(
+        &self,
+        ty: &Type,
+        gives: bool,
+    ) -> Vec<&'a StructDecl> {
         let mut found = Vec::new();
-        self.collect_invariant_types(ty, &mut std::collections::HashSet::new(), &mut found);
+        self.find_made_outside::<()>(ty, gives, &mut |t| {
+            if let Type::Struct(name, _) = t {
+                let decl = self.env.structs.get(name).copied();
+                found.extend(decl.filter(|d| !d.invariants.is_empty()));
+            }
+            None
+        });
         found
     }
 
-    fn collect_invariant_types(
-        &self,
-        ty: &Type,
-        seen: &mut std::collections::HashSet<crate::symbol::Symbol>,
-        found: &mut Vec<&'a StructDecl>,
-    ) {
-        match ty {
-            Type::Borrow { inner, .. } | Type::Ref(inner, _) => {
-                self.collect_invariant_types(inner, seen, found)
-            }
-            Type::GenericInstance(base, args) => {
-                self.collect_invariant_types(base, seen, found);
-                for a in args {
-                    self.collect_invariant_types(a, seen, found);
-                }
-            }
-            Type::Struct(name, _) | Type::Enum(name, _) if seen.insert(name.clone()) => {
-                if let Some(decl) = self.env.structs.get(name).copied() {
-                    if !decl.invariants.is_empty() {
-                        found.push(decl);
-                    }
-                    for (_, t) in &decl.fields {
-                        self.collect_invariant_types(t, seen, found);
-                    }
-                } else if let Some(decl) = self.env.enums.get(name).copied() {
-                    for t in decl.variants.iter().flat_map(|(_, p)| p.iter().flatten()) {
-                        self.collect_invariant_types(t, seen, found);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
     /// E8014 for an `mlir!` block that makes a value of a type with an invariant of another
-    /// module, or a value that holds a value of that type. The block makes the value without the
+    /// module, or a value that holds a value of that type. E5007 when the value holds a struct
+    /// with a field that this code cannot change. The block makes the value without the
     /// functions of that module, as a struct literal does. `unsafe` does not change this.
     pub(crate) fn check_mlir_block_module(&mut self, returns: &Type, span: &Span) {
         if self.speculating {
             return;
         }
-        let held = self.invariant_types_held_by(returns);
-        let Some(decl) = held.into_iter().find(|d| d.place.file != self.errors.file) else {
-            return;
-        };
-        let name = &decl.name;
-        let makes = match returns.to_string() == name.as_ref() {
+        let makes = |name: &str| match returns.to_string() == name {
             true => format!("this `mlir!` block makes a value of `{name}`"),
             false => format!(
                 "this `mlir!` block makes a value of `{returns}`, which holds a value of `{name}`"
             ),
         };
+        let held = self.invariant_types_made_outside(returns, true);
+        let Some(decl) = held.into_iter().find(|d| d.place.file != self.errors.file) else {
+            if let Some(field) = self.field_out_of_reach(returns, true, span) {
+                let message = format!(
+                    "{}. So it sets {}",
+                    makes(&field.struct_name),
+                    field.describe()
+                );
+                self.errors.error_with_code(
+                    crate::diagnostic::DiagnosticCode::E5007,
+                    message,
+                    Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
+                );
+            }
+            return;
+        };
+        let name = &decl.name;
+        let makes = makes(name);
         let message = format!(
             "{makes}. `{name}` has an invariant, so only code in `{}` can make a value of `{name}`",
             Self::module_file_name(decl)
@@ -192,7 +195,11 @@ impl<'a> TypeChecker<'a> {
         let Some(decl) = self.env.structs.get(name).copied() else {
             return;
         };
-        if self.speculating || decl.invariants.is_empty() || decl.place.file == self.errors.file {
+        if self.speculating
+            || decl.invariants.is_empty()
+            || decl.place.file == self.errors.file
+            || !self.file_can_name(decl)
+        {
             return;
         }
         let message = format!(

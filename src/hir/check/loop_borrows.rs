@@ -377,7 +377,7 @@ impl<'a> TypeChecker<'a> {
                 .scopes
                 .get(to_depth - 1)
                 .and_then(|s| s.get(to))
-                .is_some_and(|(t, _)| !self.type_can_hold_reference(t))
+                .is_some_and(|v| !self.type_can_hold_reference(&v.ty.0))
         {
             return;
         }
@@ -518,7 +518,7 @@ impl<'a> TypeChecker<'a> {
             .iter()
             .take(outer_depth)
             .rev()
-            .find_map(|s| s.get(name).map(|(t, _)| t))
+            .find_map(|s| s.get(name).map(|v| &v.ty.0))
     }
 
     /// The scope depth of the variable `name` that is declared before the loop.

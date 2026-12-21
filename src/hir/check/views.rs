@@ -79,12 +79,11 @@ impl View {
     }
 }
 
-/// View and broadcast facts captured from the tail of an `if`, `match`, or `unsafe` block while
-/// its branch scopes are still open.
+/// View and broadcast facts captured from the tail of an `if` or `match` expression while its
+/// branch scopes are still open.
 #[derive(Clone, Default)]
 pub(crate) struct ExprTailSummary {
     pub(crate) view: Option<View>,
-    pub(crate) broadcasts: Vec<Vec<String>>,
     pub(crate) repeats: bool,
 }
 
@@ -115,14 +114,6 @@ impl<'a> TypeChecker<'a> {
                 Some(prev) => View::join(vec![prev, v]),
                 None => Some(v),
             };
-        }
-        for field in self.expr_broadcast_fields(expr) {
-            if field.is_empty() {
-                summary.repeats = true;
-            }
-            if !summary.broadcasts.contains(&field) {
-                summary.broadcasts.push(field);
-            }
         }
         summary.repeats |= self.repeats(expr);
     }
@@ -259,7 +250,7 @@ impl<'a> TypeChecker<'a> {
             };
             // `rq[1]` with `rq = &q` points into `q`: the view keeps `q` borrowed after
             // `rq`'s last use.
-            let repeats = self.is_broadcast_place(&root, &path);
+            let repeats = self.refers_to_a_broadcast(&root);
             let behind = self
                 .borrow
                 .borrowed_by(&root)
@@ -286,16 +277,11 @@ impl<'a> TypeChecker<'a> {
             // whose value is this view.
             None => Some(RefProvenance::Local(self.current_scope_depth() + 1)),
         };
-        let repeats = self.is_broadcast_place(&root, &path);
-        let mut owner_path = path;
-        if repeats {
-            places::collapse_indices(&mut owner_path);
-        }
         View {
-            owners: vec![(root, owner_path)],
+            owners: vec![(root, path)],
             behind: Vec::new(),
             provenance,
-            repeats,
+            repeats: false,
             through_shared: None,
         }
     }
@@ -326,7 +312,7 @@ impl<'a> TypeChecker<'a> {
                     if let Some(view) = self.view_for(id.name.as_ref()).cloned() {
                         let view_is_mut = self.is_mutable(id.name.as_ref());
                         for (owner, path) in &view.owners {
-                            self.check_borrow_conflicts(owner, path, view_is_mut, span);
+                            self.check_borrow_conflicts(owner, path, view_is_mut, None, span);
                         }
                         closure_views.push((view, view_is_mut));
                     }
@@ -360,7 +346,7 @@ impl<'a> TypeChecker<'a> {
             }
         }
         for (owner, path) in &view.owners {
-            self.check_borrow_conflicts(owner, path, is_mut, span);
+            self.check_borrow_conflicts(owner, path, is_mut, None, span);
         }
         Some(PreparedView::View(view))
     }
@@ -572,153 +558,10 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Does `root` at `path` reach a broadcast view or broadcast reference in its current scope?
-    /// A broadcast repeats elements, so different indices on that place can alias.
-    pub(crate) fn is_broadcast_place(&self, root: &str, path: &[String]) -> bool {
-        let Some(scope) = self.scope_of(root) else {
-            return false;
-        };
-        self.borrow.broadcast_places[scope]
-            .iter()
-            .any(|(name, prefix)| name == root && path.starts_with(prefix))
-    }
-
-    /// Collect field paths inside `expr` that produce or hold a broadcast view or reference.
-    pub(crate) fn expr_broadcast_fields(&self, expr: &Expr) -> Vec<Vec<String>> {
-        fn tail(stmts: &[Statement]) -> Option<&Expr> {
-            match stmts.last() {
-                Some(Statement::ExprStmt(e)) if !e.has_semi => Some(&e.expr),
-                _ => None,
-            }
-        }
-        fn walk(
-            checker: &TypeChecker<'_>,
-            expr: &Expr,
-            prefix: &mut Vec<String>,
-            out: &mut Vec<Vec<String>>,
-        ) {
-            match expr {
-                Expr::MethodCall(mc) if mc.method_name.as_ref() == "broadcast" => {
-                    out.push(prefix.clone());
-                }
-                Expr::MethodCall(mc)
-                    if mc.method_name.as_ref() == "reshape" && !mc.is_padding_reshape() =>
-                {
-                    walk(checker, &mc.base, prefix, out);
-                }
-                Expr::Borrow(b) => walk(checker, &b.expr, prefix, out),
-                Expr::Dereference(d) => walk(checker, &d.expr, prefix, out),
-                Expr::Identifier(_) | Expr::IndexAccess(_) | Expr::MemberAccess(_) => {
-                    let Some((root, path)) = TypeChecker::extract_base_and_path(expr) else {
-                        match expr {
-                            Expr::IndexAccess(ix) => walk(checker, &ix.base, prefix, out),
-                            Expr::MemberAccess(m) => walk(checker, &m.base, prefix, out),
-                            _ => {}
-                        }
-                        return;
-                    };
-                    let Some(scope) = checker.scope_of(&root) else {
-                        return;
-                    };
-                    for (name, field_path) in &checker.borrow.broadcast_places[scope] {
-                        if name != &root {
-                            continue;
-                        }
-                        if path.starts_with(field_path) {
-                            out.push(prefix.clone());
-                        } else if field_path.starts_with(&path) {
-                            let mut combined = prefix.clone();
-                            combined.extend(field_path[path.len()..].iter().cloned());
-                            out.push(combined);
-                        }
-                    }
-                }
-                Expr::StructInit(s) => {
-                    for (field, val) in &s.fields {
-                        prefix.push(field.to_string());
-                        walk(checker, val, prefix, out);
-                        prefix.pop();
-                    }
-                }
-                Expr::If(i) => {
-                    if let Some(summary) = checker.borrow.expr_tails.get(&i.span) {
-                        for f in &summary.broadcasts {
-                            let mut combined = prefix.clone();
-                            combined.extend(f.iter().cloned());
-                            out.push(combined);
-                        }
-                        return;
-                    }
-                    if let Some(e) = tail(&i.then_block) {
-                        walk(checker, e, prefix, out);
-                    }
-                    if let Some(e) = i.else_block.as_deref().and_then(tail) {
-                        walk(checker, e, prefix, out);
-                    }
-                }
-                Expr::Match(m) => {
-                    if let Some(summary) = checker.borrow.expr_tails.get(&m.span) {
-                        for f in &summary.broadcasts {
-                            let mut combined = prefix.clone();
-                            combined.extend(f.iter().cloned());
-                            out.push(combined);
-                        }
-                        return;
-                    }
-                    for arm in &m.arms {
-                        if let Some(e) = tail(&arm.body) {
-                            walk(checker, e, prefix, out);
-                        }
-                    }
-                }
-                Expr::UnsafeBlock(u) => {
-                    if let Some(summary) = checker.borrow.expr_tails.get(&u.span) {
-                        for f in &summary.broadcasts {
-                            let mut combined = prefix.clone();
-                            combined.extend(f.iter().cloned());
-                            out.push(combined);
-                        }
-                        return;
-                    }
-                    if let Some(e) = u.ret.as_deref().or_else(|| tail(&u.stmts)) {
-                        walk(checker, e, prefix, out);
-                    }
-                }
-                _ => {}
-            }
-        }
-        let mut prefix = Vec::new();
-        let mut out = Vec::new();
-        walk(self, expr, &mut prefix, &mut out);
-        out
-    }
-
-    pub(crate) fn record_broadcast_places(&mut self, name: &str, fields: Vec<Vec<String>>) {
-        if self.speculating {
-            return;
-        }
-        if let Some(scope) = self.scope_of(name) {
-            self.borrow.broadcast_places[scope].retain(|(var, _)| var != name);
-        }
-        self.add_broadcast_places(name, &[], fields);
-    }
-
-    pub(crate) fn add_broadcast_places(
-        &mut self,
-        root: &str,
-        prefix: &[String],
-        fields: Vec<Vec<String>>,
-    ) {
-        if self.speculating {
-            return;
-        }
-        if let Some(scope) = self.scope_of(root) {
-            for field_path in fields {
-                let mut combined = prefix.to_vec();
-                combined.extend(field_path);
-                self.borrow.broadcast_places[scope].insert((root.to_string(), combined));
-            }
-        }
+    /// Whether `name` is a broadcast view or a reference that may point to one.
+    /// A broadcast repeats elements, so different indices on it can alias.
+    pub(crate) fn is_broadcast_root(&self, name: &str) -> bool {
+        self.view_for(name).is_some_and(|v| v.repeats) || self.refers_to_a_broadcast(name)
     }
 
     /// Whether `expr` is a broadcast, or a view made from one, such as a row of it. A broadcast
@@ -731,7 +574,7 @@ impl<'a> TypeChecker<'a> {
                 "reshape" => self.repeats(&mc.base),
                 _ => false,
             },
-            Expr::Identifier(id) => self.view_for(id.name.as_ref()).is_some_and(|v| v.repeats),
+            Expr::Identifier(id) => self.is_broadcast_root(id.name.as_ref()),
             Expr::IndexAccess(ix) => self.repeats(&ix.base),
             Expr::MemberAccess(m) => self.repeats(&m.base),
             Expr::Borrow(b) => self.repeats(&b.expr),
@@ -748,6 +591,33 @@ impl<'a> TypeChecker<'a> {
                 m.arms.iter().any(|a| tail(&a.body))
             }
             _ => false,
+        }
+    }
+
+    /// Whether `name`, a `&` variable, may point to a broadcast, or to a view made from one.
+    fn refers_to_a_broadcast(&self, name: &str) -> bool {
+        self.scope_of(name).is_some_and(|scope| {
+            self.borrow
+                .refs_to_broadcasts
+                .contains(&(name.to_string(), scope))
+        })
+    }
+
+    /// `let name = value` or `name = value`, where `name` has the type `ty`: record whether
+    /// `name` now may point to a broadcast. It records only a `&`, because a `&mut` of a broadcast
+    /// got E4019 already.
+    pub(crate) fn note_reference_to_a_broadcast(&mut self, name: &str, value: &Expr, ty: &Type) {
+        if self.speculating {
+            return;
+        }
+        let Some(scope) = self.scope_of(name) else {
+            return;
+        };
+        let key = (name.to_string(), scope);
+        if matches!(ty, Type::Borrow { is_mut: false, .. }) && self.repeats(value) {
+            self.borrow.refs_to_broadcasts.insert(key);
+        } else if scope + 1 == self.scopes.len() {
+            self.borrow.refs_to_broadcasts.remove(&key);
         }
     }
 
@@ -801,10 +671,11 @@ impl<'a> TypeChecker<'a> {
             }
         });
         for (name, ty) in captures {
-            let repeats = self.view_for(name.as_ref()).is_some_and(|v| v.repeats);
-            if !repeats || !matches!(ty, Type::Tensor(..)) {
-                continue;
-            }
+            let what = match ty {
+                Type::Tensor(..) if self.view_for(name.as_ref()).is_some_and(|v| v.repeats) => "is",
+                Type::Borrow { .. } if self.refers_to_a_broadcast(name.as_ref()) => "refers to",
+                _ => continue,
+            };
             let mut used_here = uses.iter().filter(|(used, _)| used == name).peekable();
             let at = match used_here.peek() {
                 None => *closure,
@@ -816,8 +687,8 @@ impl<'a> TypeChecker<'a> {
             self.errors.error_with_code(
                 crate::diagnostic::DiagnosticCode::E4018,
                 format!(
-                    "this closure captures `{name}`, which is a broadcast or a view made from \
-                     one. A closure needs the elements of a tensor that it captures in one \
+                    "this closure captures `{name}`, which {what} a broadcast or a view made \
+                     from one. A closure needs the elements of a tensor that it captures in one \
                      block of memory. A broadcast repeats its elements and does not copy them. \
                      Capture a copy, made with `.clone()`"
                 ),
@@ -827,14 +698,16 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// E4019 when `place`, which `what` changes, is a broadcast or a view made from one. An
-    /// element of a broadcast shows at many indexes, so a write would change all of them.
+    /// element of a broadcast shows at many indexes, so a write would change all of them. A
+    /// write through a `&`, or through a view made through one, gets E4006 instead.
     pub(crate) fn check_broadcast_not_written(
         &mut self,
         place: &Expr,
         what: &str,
         span: &crate::syntax::Span,
     ) {
-        if self.speculating || !self.repeats(place) {
+        if self.speculating || !self.repeats(place) || self.writes_through_a_shared_reference(place)
+        {
             return;
         }
         self.errors.error_with_code(
@@ -846,6 +719,16 @@ impl<'a> TypeChecker<'a> {
             ),
             Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
         );
+    }
+
+    /// Whether `place` goes through a shared reference (`&`): `r[0]` with `r : &T`, or `row[0]`
+    /// with `row` a view through one, as after `let row = r[1]`.
+    fn writes_through_a_shared_reference(&self, place: &Expr) -> bool {
+        self.shared_reference_in_place(place).is_some()
+            || Self::extract_base_and_path(place).is_some_and(|(root, _)| {
+                self.view_for(root.as_str())
+                    .is_some_and(|v| v.through_shared.is_some())
+            })
     }
 
     /// E4018 for each argument of a call to `callee` that is a broadcast, or a view made from

@@ -481,6 +481,9 @@ pub(crate) struct DropFrames {
     /// For each call being checked, the moves of its arguments. They happen when the call runs,
     /// so a `?` in a later argument returns while the value is still there to drop.
     calls: Vec<CallMoves>,
+    /// The type of each `if`, `match` or `unsafe` block whose value `&` borrows and that has
+    /// something to drop, by its position. Its statement drops it at the end.
+    borrowed_block_values: HashMap<Span, Type>,
 }
 
 /// The moves of the arguments of one call, a struct literal or an enum variant.
@@ -773,6 +776,7 @@ fn assign_stmt(name: &str, value: Expr) -> Statement {
 
 fn let_stmt(name: &str, is_mut: bool, ty: Type, value: Expr) -> Statement {
     Statement::LetDecl(LetDeclStmt {
+        local: None,
         name: name.into(),
         is_mut,
         ty_ann: Some(ty),
@@ -782,60 +786,61 @@ fn let_stmt(name: &str, is_mut: bool, ty: Type, value: Expr) -> Statement {
 }
 
 /// Renames free occurrences of `from` to `to` in `stmts`, stopping at a `let` that shadows
-/// `from`. Returns true if a top-level `let` in `stmts` shadowed `from`.
-fn rename_free_in_stmts(stmts: &mut [Statement], from: &str, to: &str) -> bool {
+/// `from`. Returns true if a top-level `let` in `stmts` shadowed `from`. With `forget`, `to` is
+/// a new variable, and a renamed use loses its ID.
+fn rename_free_in_stmts(stmts: &mut [Statement], from: &str, to: &str, forget: bool) -> bool {
     for s in stmts {
         match s {
             Statement::LetDecl(l) => {
-                rename_free_in_expr(&mut l.expr, from, to);
+                rename_free_in_expr(&mut l.expr, from, to, forget);
                 if l.name.as_ref() == from {
                     return true;
                 }
             }
             Statement::Return(r) => {
                 if let Some(e) = &mut r.expr {
-                    rename_free_in_expr(e, from, to);
+                    rename_free_in_expr(e, from, to, forget);
                 }
             }
-            Statement::ExprStmt(e) => rename_free_in_expr(&mut e.expr, from, to),
+            Statement::ExprStmt(e) => rename_free_in_expr(&mut e.expr, from, to, forget),
             Statement::ForLoop(l) => {
-                rename_free_in_expr(&mut l.iterable, from, to);
+                rename_free_in_expr(&mut l.iterable, from, to, forget);
                 if l.iter != from {
                     for e in &mut l.invariants {
-                        rename_free_in_expr(e, from, to);
+                        rename_free_in_expr(e, from, to, forget);
                     }
-                    rename_free_in_stmts(&mut l.body, from, to);
+                    rename_free_in_stmts(&mut l.body, from, to, forget);
                 }
             }
             Statement::Loop(l) => {
                 for e in &mut l.invariants {
-                    rename_free_in_expr(e, from, to);
+                    rename_free_in_expr(e, from, to, forget);
                 }
-                rename_free_in_stmts(&mut l.body, from, to);
+                rename_free_in_stmts(&mut l.body, from, to, forget);
             }
             Statement::Assign(a) => {
-                rename_free_in_expr(&mut a.lhs, from, to);
-                rename_free_in_expr(&mut a.rhs, from, to);
+                rename_free_in_expr(&mut a.lhs, from, to, forget);
+                rename_free_in_expr(&mut a.rhs, from, to, forget);
             }
             Statement::CompoundAssign(a) => {
-                rename_free_in_expr(&mut a.lhs, from, to);
-                rename_free_in_expr(&mut a.rhs, from, to);
+                rename_free_in_expr(&mut a.lhs, from, to, forget);
+                rename_free_in_expr(&mut a.rhs, from, to, forget);
             }
-            Statement::Assert(a) => rename_free_in_expr(&mut a.expr, from, to),
+            Statement::Assert(a) => rename_free_in_expr(&mut a.expr, from, to, forget),
             Statement::Drop(d) => {
                 if d.name.as_ref() == from {
                     d.name = to.into();
                 }
                 if let Some(e) = &mut d.expr {
-                    rename_free_in_expr(e, from, to);
+                    rename_free_in_expr(e, from, to, forget);
                 }
                 if let Some(e) = &mut d.limit {
-                    rename_free_in_expr(e, from, to);
+                    rename_free_in_expr(e, from, to, forget);
                 }
             }
             Statement::Break(b) => {
                 if let Some(e) = &mut b.tasks_value {
-                    rename_free_in_expr(e, from, to);
+                    rename_free_in_expr(e, from, to, forget);
                 }
             }
             Statement::Continue(_) | Statement::MacroCall(_) | Statement::Error(_) => {}
@@ -845,25 +850,28 @@ fn rename_free_in_stmts(stmts: &mut [Statement], from: &str, to: &str) -> bool {
 }
 
 /// Renames free occurrences of `from` to `to` in `e`, leaving inner bindings of `from` intact.
-fn rename_free_in_expr(e: &mut Expr, from: &str, to: &str) {
+fn rename_free_in_expr(e: &mut Expr, from: &str, to: &str, forget: bool) {
     crate::syntax::visit_expr_mut_pruned(e, &mut |x| match x {
         Expr::Identifier(id) if id.name.as_ref() == from => {
             id.name = to.into();
+            if forget {
+                id.local = None;
+            }
             false
         }
         Expr::If(i) => {
-            rename_free_in_expr(&mut i.cond, from, to);
-            rename_free_in_stmts(&mut i.then_block, from, to);
+            rename_free_in_expr(&mut i.cond, from, to, forget);
+            rename_free_in_stmts(&mut i.then_block, from, to, forget);
             if let Some(b) = &mut i.else_block {
-                rename_free_in_stmts(b, from, to);
+                rename_free_in_stmts(b, from, to, forget);
             }
             false
         }
         Expr::Match(m) => {
-            rename_free_in_expr(&mut m.expr, from, to);
+            rename_free_in_expr(&mut m.expr, from, to, forget);
             for arm in &mut m.arms {
                 if !pattern_binds(&arm.pattern, from) {
-                    rename_free_in_stmts(&mut arm.body, from, to);
+                    rename_free_in_stmts(&mut arm.body, from, to, forget);
                 }
             }
             false
@@ -875,7 +883,7 @@ fn rename_free_in_expr(e: &mut Expr, from: &str, to: &str) {
                         *n = to.into();
                     }
                 }
-                rename_free_in_expr(&mut c.body, from, to);
+                rename_free_in_expr(&mut c.body, from, to, forget);
             }
             false
         }
@@ -883,33 +891,33 @@ fn rename_free_in_expr(e: &mut Expr, from: &str, to: &str) {
             for n in b.takes.iter_mut().filter(|n| n.as_ref() == from) {
                 *n = to.into();
             }
-            if !rename_free_in_stmts(&mut b.stmts, from, to) {
+            if !rename_free_in_stmts(&mut b.stmts, from, to, forget) {
                 if let Some(r) = &mut b.ret {
-                    rename_free_in_expr(r, from, to);
+                    rename_free_in_expr(r, from, to, forget);
                 }
             }
             false
         }
         Expr::ComptimeBlock(b) => {
-            if !rename_free_in_stmts(&mut b.stmts, from, to) {
+            if !rename_free_in_stmts(&mut b.stmts, from, to, forget) {
                 if let Some(r) = &mut b.ret {
-                    rename_free_in_expr(r, from, to);
+                    rename_free_in_expr(r, from, to, forget);
                 }
             }
             false
         }
         Expr::SpawnOn(b) => {
-            if !rename_free_in_stmts(&mut b.stmts, from, to) {
+            if !rename_free_in_stmts(&mut b.stmts, from, to, forget) {
                 if let Some(r) = &mut b.ret {
-                    rename_free_in_expr(r, from, to);
+                    rename_free_in_expr(r, from, to, forget);
                 }
             }
             false
         }
         Expr::TaskBlock(b) => {
-            if !rename_free_in_stmts(&mut b.stmts, from, to) {
+            if !rename_free_in_stmts(&mut b.stmts, from, to, forget) {
                 if let Some(r) = &mut b.ret {
-                    rename_free_in_expr(r, from, to);
+                    rename_free_in_expr(r, from, to, forget);
                 }
             }
             false
@@ -920,7 +928,7 @@ fn rename_free_in_expr(e: &mut Expr, from: &str, to: &str) {
 
 fn pattern_binds(p: &Pattern, name: &str) -> bool {
     match p {
-        Pattern::Identifier(n) => n.as_ref() == name,
+        Pattern::Identifier(n, _) => n.as_ref() == name,
         Pattern::EnumVariant {
             payload: Some(parts),
             ..
@@ -950,14 +958,16 @@ fn rename_hidden_owner(
         None => 0,
     };
     let end = h.at.unwrap_or(body.len());
-    rename_free_in_stmts(&mut body[start..end], &h.from, &h.to);
+    // A parameter or a name of an arm keeps its own name. The `let` below is a new variable.
+    let forget = h.decl.is_none();
+    rename_free_in_stmts(&mut body[start..end], &h.from, &h.to, forget);
     if let Some(at) = h.at {
         let Statement::LetDecl(l) = &mut body[at] else {
             panic!("only a `let` hides an owner");
         };
-        rename_free_in_expr(&mut l.expr, &h.from, &h.to);
+        rename_free_in_expr(&mut l.expr, &h.from, &h.to, forget);
     } else if let Some(v) = value {
-        rename_free_in_expr(v, &h.from, &h.to);
+        rename_free_in_expr(v, &h.from, &h.to, forget);
     }
     let after_end = h.at.unwrap_or(body.len() + 1);
     for (_, stmts) in edits
@@ -966,11 +976,11 @@ fn rename_hidden_owner(
         .chain(edits.before.range_mut(start..=end))
         .chain(edits.after.range_mut(h.decl.unwrap_or(0)..after_end))
     {
-        rename_free_in_stmts(stmts, &h.from, &h.to);
+        rename_free_in_stmts(stmts, &h.from, &h.to, forget);
     }
     for (k, (stmts, _)) in edits.assign.iter_mut() {
         if (start..end).contains(k) {
-            rename_free_in_stmts(stmts, &h.from, &h.to);
+            rename_free_in_stmts(stmts, &h.from, &h.to, forget);
         }
     }
     h.decl
@@ -1114,7 +1124,7 @@ fn payload_match(name: &str, place: Expr, payload: &EnumGlue) -> Expr {
             match glue {
                 Some(glue) => {
                     let bound = format!("{name}__payload{k}");
-                    patterns.push(Pattern::Identifier(bound.as_str().into()));
+                    patterns.push(Pattern::Identifier(bound.as_str().into(), None));
                     body.extend(glue_drops(&bound, glue, None));
                 }
                 None => patterns.push(Pattern::Wildcard),
@@ -1244,6 +1254,7 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn drops_bind_loop_item(
         &mut self,
         iter: &mut String,
+        local: &mut Option<crate::syntax::LocalId>,
         body: &mut Vec<Statement>,
         item_ty: &Type,
     ) {
@@ -1253,7 +1264,12 @@ impl<'a> TypeChecker<'a> {
         let item = self.drops_fresh("item");
         let user = std::mem::replace(iter, item.clone());
         let is_mut = crate::hir::check::raw::body_reassigns(body, &user);
-        body.insert(0, let_stmt(&user, is_mut, item_ty.clone(), ident(&item)));
+        let mut user_let = let_stmt(&user, is_mut, item_ty.clone(), ident(&item));
+        // The program's loop variable is now this `let`.
+        if let Statement::LetDecl(l) = &mut user_let {
+            l.local = local.take();
+        }
+        body.insert(0, user_let);
     }
 
     pub(crate) fn drops_fresh(&mut self, what: &str) -> String {
@@ -2862,6 +2878,12 @@ impl<'a> TypeChecker<'a> {
             // Each mark has its drops now.
             let mut remove = |stmts: &mut Vec<Statement>| stmts.retain(|s| !is_exit_mark(s, &mark));
             for &i in &exits_in {
+                // The value of a block that moved out into a `let` took its exits with it.
+                let lets = edits.lets.get_mut(&i).into_iter().flatten();
+                let value_lets = value_lets.iter_mut().filter(|_| i == body.len());
+                for stmt in lets.chain(value_lets) {
+                    blocks_in_stmt(stmt, &mut remove);
+                }
                 match (body.get_mut(i), &mut value) {
                     (Some(stmt), _) => blocks_in_stmt(stmt, &mut remove),
                     (None, Some((value, _))) => blocks_in_expr(value, &mut remove),
@@ -3126,6 +3148,13 @@ impl<'a> TypeChecker<'a> {
     /// out each call up to that one. `borrowed`: `e`'s value is only read or discarded.
     fn drops_scan_temps(&mut self, e: &mut Expr, borrowed: bool, scan: &mut TempScan) {
         let held = std::mem::take(&mut scan.held_next);
+        // The value of an `if`, a `match` or an `unsafe` block that `&` borrows moves out as a
+        // whole, as a call does. Its branches run in it as before.
+        let block_value = if borrowed {
+            self.drops_borrowed_block_value(e)
+        } else {
+            None
+        };
         let ty = match e {
             Expr::FunctionCall(fc) => {
                 self.drops_scan_operands(fc.args.iter_mut().collect(), scan);
@@ -3200,23 +3229,33 @@ impl<'a> TypeChecker<'a> {
                         .get_or_insert_with(Vec::new)
                         .splice(0..0, drops);
                 }
-                scan.blocked = true;
                 // The condition was scanned: only its branches are left.
                 scan.drop_live_at_exits_in_list(&mut i.then_block);
                 if let Some(b) = &mut i.else_block {
                     scan.drop_live_at_exits_in_list(b);
                 }
-                return;
+                if block_value.is_none() {
+                    scan.blocked = true;
+                    return;
+                }
+                block_value
             }
             // The value that a `match` matches runs before its arms. Its temporaries drop after
             // the statement, as Rust drops them at the end of the `match`.
             Expr::Match(m) => {
                 self.drops_scan_temps(&mut m.expr, false, scan);
-                scan.blocked = true;
                 for arm in &mut m.arms {
                     scan.drop_live_at_exits_in_list(&mut arm.body);
                 }
-                return;
+                if block_value.is_none() {
+                    scan.blocked = true;
+                    return;
+                }
+                block_value
+            }
+            Expr::UnsafeBlock(_) if block_value.is_some() => {
+                scan.drop_live_at_exits_in(e);
+                block_value
             }
             // Each side of `&&` or `||` drops its temporaries when it ends, as in Rust. The right
             // side runs only sometimes, so the expression becomes an `if` that holds the drops:
@@ -3351,14 +3390,63 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// Whether `e`, a call or struct literal borrowed with no name (`&make()`), is dropped at
-    /// the end of its statement, as `drops_scan_temps` arranges for a struct that needs it.
+    /// the end of its statement, as `drops_scan_temps` arranges for a struct that needs it. So
+    /// is the value of a block that `&` borrows, as in `&make()?`.
     pub(crate) fn drops_frees_borrowed_temporary(&mut self, e: &Expr) -> bool {
         let ty = match e {
             Expr::FunctionCall(fc) => self.drops_return_type(&fc.name),
             Expr::StructInit(si) => Some(si.ty()),
-            _ => None,
+            _ => return self.drops_borrowed_block_value(e).is_some(),
         };
-        ty.is_some_and(|t| !matches!(t, Type::Tensor(..)) && !self.drops_glue(&t).is_empty())
+        ty.is_some_and(|t| self.drops_frees_a_temporary_of(&t))
+    }
+
+    /// Whether a value of type `ty` that nothing names has something to drop at the end of its
+    /// statement. A tensor does not: its buffer has drops of its own.
+    fn drops_frees_a_temporary_of(&mut self, ty: &Type) -> bool {
+        !matches!(ty, Type::Tensor(..)) && !self.drops_glue(ty).is_empty()
+    }
+
+    /// Whether `e` is the value of a block: an `if`, a `match` (which a `?` becomes), or an
+    /// `unsafe` block.
+    pub(crate) fn is_a_block_value(e: &Expr) -> bool {
+        match e {
+            Expr::If(i) => !i.is_comptime,
+            Expr::Match(_) => true,
+            Expr::UnsafeBlock(u) => u.task.is_none(),
+            _ => false,
+        }
+    }
+
+    /// `&` borrows `e`, of type `ty`. When `e` is the value of a block with something to drop,
+    /// its statement drops it at the end. A generic function is checked once per type, so each
+    /// check replaces what the one before it noted.
+    pub(crate) fn drops_note_borrowed_value(&mut self, e: &Expr, ty: &Type) {
+        let span = e.span();
+        if self.speculating || !Self::is_a_block_value(e) || span == Span::default() {
+            return;
+        }
+        if self.drops_frees_a_temporary_of(ty) {
+            self.borrow
+                .drops
+                .borrowed_block_values
+                .insert(span, ty.clone());
+        } else {
+            self.borrow.drops.borrowed_block_values.remove(&span);
+        }
+    }
+
+    /// The type of `e` when it is the value of a block that `&` borrows, and that its statement
+    /// drops at the end.
+    fn drops_borrowed_block_value(&self, e: &Expr) -> Option<Type> {
+        if !Self::is_a_block_value(e) {
+            return None;
+        }
+        self.borrow
+            .drops
+            .borrowed_block_values
+            .get(&e.span())
+            .cloned()
     }
 
     /// The declared return type of the function `name`, once the checker has resolved it.

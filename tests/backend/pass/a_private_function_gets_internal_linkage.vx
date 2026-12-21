@@ -1,0 +1,85 @@
+//===- a_private_function_gets_internal_linkage.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A function with no `pub` is private to its file, so the object file gives it internal linkage,
+// as C does for a `static` function. `llvm-nm` prints such a symbol with a small `t`. A `pkg` or
+// `pub` function, a method of a trait impl, `main` and an `extern fn` stay global, with a capital
+// `T`. A normal compile, a parallel compile (`-j`) and `--legacy-codegen` agree. A program that
+// links a library through its `.vxlib` keeps the level of each function of the library.
+//
+// RUN: vxc %s -O0 --action emit-obj -o %t.o
+// RUN: llvm-nm --defined-only %t.o | FileCheck %s
+// RUN: vxc %s -O0 -j 2 --action emit-obj -o %t.parallel.o
+// RUN: llvm-nm --defined-only %t.parallel.o | FileCheck %s
+// RUN: vxc %s -O0 --legacy-codegen --action emit-obj -o %t.legacy.o
+// RUN: llvm-nm --defined-only %t.legacy.o | FileCheck %s
+// RUN: mkdir -p %t.d
+// RUN: printf 'fn secret() -> i32 {\n  return 7;\n}\n\npkg fn inside() -> i32 {\n  return 5;\n}\n\npub fn open() -> i32 {\n  return secret() + inside();\n}\n' > %t.d/lib.vx
+// RUN: vxc %t.d/lib.vx --action emit-interface -o %t.d/lib.vxlib
+// RUN: printf 'fn main() -> i32 {\n  return open();\n}\n' > %t.d/app.vx
+// RUN: vxc --link-interface %t.d/lib.vxlib %t.d/app.vx -O0 --action emit-obj -o %t.d/app.o
+// RUN: llvm-nm --defined-only %t.d/app.o | FileCheck %s --check-prefix=LIB
+// On Linux, `llvm-nm` prints `t helper`. On macOS, it prints `t _helper`.
+// CHECK-DAG: t {{_?}}helper{{$}}
+// CHECK-DAG: t {{_?}}Counter$bump{{$}}
+// CHECK-DAG: T {{_?}}in_package{{$}}
+// CHECK-DAG: T {{_?}}for_any_file{{$}}
+// CHECK-DAG: T {{_?}}Counter$show{{$}}
+// CHECK-DAG: T {{_?}}Counter$twice{{$}}
+// CHECK-DAG: T {{_?}}for_c{{$}}
+// CHECK-DAG: T {{_?}}main{{$}}
+// LIB-DAG: t {{_?}}secret{{$}}
+// LIB-DAG: T {{_?}}inside{{$}}
+// LIB-DAG: T {{_?}}open{{$}}
+
+trait Show {
+  fn show(self : &Self) -> i32;
+
+  fn twice(self : &Self) -> i32 {
+    return self.show() * 2;
+  }
+}
+
+struct Counter {
+  n : i32,
+}
+
+impl Counter {
+  fn bump(self : &Counter) -> i32 {
+    return self.n + 1;
+  }
+}
+
+impl Show for Counter {
+  fn show(self : &Counter) -> i32 {
+    return self.n;
+  }
+}
+
+fn helper(x : i32) -> i32 {
+  return x * 2;
+}
+
+pkg fn in_package(x : i32) -> i32 {
+  return helper(x) + 1;
+}
+
+pub fn for_any_file(x : i32) -> i32 {
+  return in_package(x) + 1;
+}
+
+extern fn for_c(x : i32) -> i32 {
+  return for_any_file(x);
+}
+
+fn main() -> i32 {
+  let c = Counter {
+    n: 3
+  };
+  println!("{} {} {} {}", for_c(1), c.bump(), c.show(), c.twice());
+  return 0;
+}

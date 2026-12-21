@@ -98,6 +98,9 @@ pub struct Function {
     pub name: Symbol,
     pub generics: Vec<GenericParam>,
     pub params: Vec<(Symbol, Type)>,
+    /// Each local variable of the function, indexed by [`LocalId`]: the parameters first, in
+    /// order. Empty until `number_locals` runs.
+    pub locals: Vec<LocalInfo>,
     /// The parameters written `mut x : T`. The others, like a `let` without `mut`, cannot be
     /// assigned or borrowed `&mut`.
     pub mut_params: Vec<Symbol>,
@@ -120,8 +123,8 @@ pub struct Function {
     /// `pub fn` (any file can call the function), `pkg fn` (any file of its package) or
     /// neither (only its own file). docs/discussions/private_functions.md has the rules.
     pub visibility: crate::gid::Visibility,
-    /// `extern fn`: the object file exports the function under its own name. Any other function
-    /// the program defines is hidden (docs/lang/abi.md, section 4).
+    /// `extern fn`: the object file exports the function under its own name. A private function
+    /// has internal linkage, and any other function is hidden (docs/lang/abi.md, section 4).
     pub exported: bool,
     pub body: Vec<Statement>,
     pub doc_comment: Option<String>,
@@ -150,6 +153,7 @@ impl Function {
 
     pub fn clone_signature(&self, preserve_body: bool) -> Self {
         Self {
+            locals: Vec::new(),
             name: self.name.clone(),
             generics: self.generics.clone(),
             params: self.params.clone(),
@@ -325,6 +329,8 @@ pub struct TraitDecl {
     /// `pub`, `pkg` or neither, as for [`Function::visibility`]. A file that the level does not
     /// reach cannot name the trait.
     pub visibility: crate::gid::Visibility,
+    /// `pub sealed trait`: each file can use the trait, and only its own package can implement it.
+    pub sealed: bool,
     pub place: DeclPlace,
 }
 
@@ -349,6 +355,9 @@ pub struct ImplBlock {
     pub is_unsafe: bool,
     /// `extern impl`: an impl in a file that does not declare its type.
     pub is_extern: bool,
+    /// `Package` for `pkg impl`, which only its own package can use. `Public` for an impl with
+    /// no level: it then has the level of its trait.
+    pub visibility: crate::gid::Visibility,
     /// At the `impl` keyword.
     pub place: DeclPlace,
 }
@@ -364,6 +373,7 @@ impl ImplBlock {
             copied_defaults: self.copied_defaults.clone(),
             is_unsafe: self.is_unsafe,
             is_extern: self.is_extern,
+            visibility: self.visibility,
             place: self.place.clone(),
             // Always preserve method bodies: methods only exist in impl blocks, so
             // method-call monomorphization clones the body from the type-check env

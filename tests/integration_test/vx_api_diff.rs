@@ -54,6 +54,8 @@ pub fn pick(a : &i32, b : &i32) -> &i32 {
 fn half(n : i32) -> i32 {
   return n / 2;
 }
+
+pub const LIMIT : i32 = 10;
 ";
 
 /// Version 1 with `from` replaced by `to`.
@@ -292,6 +294,47 @@ fn a_new_field_type_needs_a_major_release() {
 }
 
 #[test]
+fn a_field_that_other_packages_can_no_longer_read_needs_a_major_release() {
+    let old = changed("  x : i32,\n", "  pub x : i32,\n");
+    let output = api_diff("field_read_lost", &old, LIBRARY);
+    assert_reports(
+        &output,
+        "major",
+        "major  other packages can no longer read field `x` of struct `Point`",
+    );
+}
+
+#[test]
+fn a_field_that_other_packages_can_no_longer_change_needs_a_major_release() {
+    let old = changed("  x : i32,\n", "  pub x : i32,\n");
+    let new = changed("  x : i32,\n", "  pub get x : i32,\n");
+    let output = api_diff("field_write_lost", &old, &new);
+    assert_reports(
+        &output,
+        "major",
+        "major  other packages can no longer change field `x` of struct `Point`",
+    );
+}
+
+#[test]
+fn a_field_that_other_packages_can_now_read_needs_a_minor_release() {
+    let new = changed("  x : i32,\n", "  pub get x : i32,\n");
+    let output = api_diff("field_read_added", LIBRARY, &new);
+    assert_reports(
+        &output,
+        "minor",
+        "minor  other packages can now read field `x` of struct `Point`",
+    );
+}
+
+#[test]
+fn a_field_that_becomes_pkg_needs_a_patch() {
+    let new = changed("  x : i32,\n", "  pkg x : i32,\n");
+    let output = api_diff("field_pkg", LIBRARY, &new);
+    assert!(output.lines().any(|l| l == "bump: patch"), "{output}");
+}
+
+#[test]
 fn a_new_enum_variant_needs_a_major_release() {
     let new = changed("  Green,\n", "  Green,\n  Blue,\n");
     let output = api_diff("variant_added", LIBRARY, &new);
@@ -399,6 +442,250 @@ fn a_trait_method_with_a_new_return_type_needs_a_major_release() {
         "major",
         "major  method `Point::size` changed from `fn(&Point) -> i32` to `fn(&Point) -> i64`",
     );
+    assert_reports(
+        &output,
+        "major",
+        "major  method `Measure::size` changed from `fn(&Self) -> i32` to `fn(&Self) -> i64`",
+    );
+}
+
+/// Each impl of the trait in another package must give a new method that has no default body.
+#[test]
+fn a_new_trait_method_needs_a_major_release() {
+    let new = changed(
+        "  fn size(self : &Self) -> i32;",
+        "  fn size(self : &Self) -> i32;\n  fn depth(self : &Self) -> i32;",
+    )
+    .replacen(
+        "    return self.x;\n  }\n}",
+        "    return self.x;\n  }\n\n  fn depth(self : &Point) -> i32 {\n    return 1;\n  }\n}",
+        1,
+    );
+    let output = api_diff("trait_method_added", LIBRARY, &new);
+    assert_reports(
+        &output,
+        "major",
+        "major  trait `Measure` has a new method `depth`, which each impl must now give",
+    );
+}
+
+/// An impl can leave out a method that has a default body, so the new method breaks no impl.
+#[test]
+fn a_new_trait_method_with_a_default_body_needs_a_minor_release() {
+    let new = changed(
+        "  fn size(self : &Self) -> i32;",
+        "  fn size(self : &Self) -> i32;\n  fn depth(self : &Self) -> i32 {\n    return 1;\n  }",
+    );
+    let output = api_diff("trait_default_added", LIBRARY, &new);
+    assert_reports(
+        &output,
+        "minor",
+        "minor  trait `Measure` has a new method `depth` with a default body",
+    );
+}
+
+/// An impl that relied on the default body must now give the method.
+#[test]
+fn a_trait_method_that_loses_its_default_body_needs_a_major_release() {
+    let with_default = changed(
+        "  fn size(self : &Self) -> i32;",
+        "  fn size(self : &Self) -> i32;\n  fn depth(self : &Self) -> i32 {\n    return 1;\n  }",
+    );
+    let new = with_default
+        .replacen(
+            "  fn depth(self : &Self) -> i32 {\n    return 1;\n  }",
+            "  fn depth(self : &Self) -> i32;",
+            1,
+        )
+        .replacen(
+            "    return self.x;\n  }\n}",
+            "    return self.x;\n  }\n\n  fn depth(self : &Point) -> i32 {\n    return 1;\n  }\n}",
+            1,
+        );
+    let output = api_diff("trait_default_lost", &with_default, &new);
+    assert_reports(
+        &output,
+        "major",
+        "major  method `Measure::depth` lost its default body, so each impl must now give it",
+    );
+}
+
+/// The source of `Measure` with the method `depth`, and the impl of `depth` for `Point`.
+fn with_depth(source: &str, depth: &str) -> String {
+    source
+        .replacen(
+            "  fn size(self : &Self) -> i32;",
+            &format!("  fn size(self : &Self) -> i32;\n{depth}"),
+            1,
+        )
+        .replacen(
+            "    return self.x;\n  }\n}",
+            "    return self.x;\n  }\n\n  fn depth(self : &Point) -> i32 {\n    return 1;\n  }\n}",
+            1,
+        )
+}
+
+/// Only the package of a sealed trait implements it, so a new method breaks no other package.
+#[test]
+fn a_new_method_of_a_sealed_trait_needs_a_minor_release() {
+    let sealed = changed("pub trait Measure", "pub sealed trait Measure");
+    let new = with_depth(&sealed, "  fn depth(self : &Self) -> i32;");
+    let output = api_diff("sealed_method_added", &sealed, &new);
+    assert_reports(
+        &output,
+        "minor",
+        "minor  sealed trait `Measure` has a new method `depth`",
+    );
+}
+
+/// No other package implements a sealed trait, so no impl there relied on the default body.
+#[test]
+fn a_method_of_a_sealed_trait_that_loses_its_default_body_needs_a_patch() {
+    let sealed = changed("pub trait Measure", "pub sealed trait Measure");
+    let old = with_depth(
+        &sealed,
+        "  fn depth(self : &Self) -> i32 {\n    return 2;\n  }",
+    );
+    let new = with_depth(&sealed, "  fn depth(self : &Self) -> i32;");
+    let output = api_diff("sealed_default_lost", &old, &new);
+    assert_reports(&output, "patch", "no change to the interface");
+}
+
+/// An impl of the trait in another package no longer compiles.
+#[test]
+fn a_trait_that_becomes_sealed_needs_a_major_release() {
+    let new = changed("pub trait Measure", "pub sealed trait Measure");
+    let output = api_diff("becomes_sealed", LIBRARY, &new);
+    assert_reports(
+        &output,
+        "major",
+        "major  trait `Measure` became sealed, so other packages can no longer implement it",
+    );
+}
+
+/// Other packages can now implement the trait, and no program breaks.
+#[test]
+fn a_trait_that_is_no_longer_sealed_needs_a_minor_release() {
+    let old = changed("pub trait Measure", "pub sealed trait Measure");
+    let output = api_diff("no_longer_sealed", &old, LIBRARY);
+    assert_reports(
+        &output,
+        "minor",
+        "minor  trait `Measure` is no longer sealed",
+    );
+}
+
+#[test]
+fn an_added_trait_needs_a_minor_release() {
+    let new = format!("{LIBRARY}\npub trait Paint {{\n  fn color(self : &Self) -> i32;\n}}\n");
+    let output = api_diff("trait_added", LIBRARY, &new);
+    assert_reports(&output, "minor", "minor  trait `Paint` was added");
+}
+
+#[test]
+fn an_added_constant_needs_a_minor_release() {
+    let new = format!("{LIBRARY}\npub const DEPTH : i64 = 3;\n");
+    let output = api_diff("const_added", LIBRARY, &new);
+    assert_reports(&output, "minor", "minor  constant `DEPTH` was added");
+}
+
+/// A program puts the value of a constant in its own code, so a program built with the old value
+/// keeps it.
+#[test]
+fn a_constant_with_a_new_value_needs_a_major_release() {
+    let new = changed(
+        "pub const LIMIT : i32 = 10;",
+        "pub const LIMIT : i32 = 2 * 6;",
+    );
+    let output = api_diff("const_value", LIBRARY, &new);
+    assert_reports(
+        &output,
+        "major",
+        "major  constant `LIMIT` changed its value from `10` to `12`, and a program built with the old value keeps it",
+    );
+}
+
+#[test]
+fn a_constant_with_a_new_type_needs_a_major_release() {
+    let new = changed("pub const LIMIT : i32 = 10;", "pub const LIMIT : i64 = 10;");
+    let output = api_diff("const_type", LIBRARY, &new);
+    assert_reports(
+        &output,
+        "major",
+        "major  constant `LIMIT` changed its type from `i32` to `i64`",
+    );
+}
+
+#[test]
+fn a_constant_that_loses_pub_needs_a_major_release() {
+    let new = changed("pub const LIMIT : i32 = 10;", "pkg const LIMIT : i32 = 10;");
+    let output = api_diff("const_loses_pub", LIBRARY, &new);
+    assert_reports(
+        &output,
+        "major",
+        "major  constant `LIMIT` is no longer `pub`",
+    );
+}
+
+/// A program can name no other constant of the library, so its value is not API.
+#[test]
+fn a_private_constant_with_a_new_value_needs_a_patch() {
+    let private = changed("pub const LIMIT : i32 = 10;", "const LIMIT : i32 = 10;");
+    let new = changed("pub const LIMIT : i32 = 10;", "const LIMIT : i32 = 11;");
+    let output = api_diff("private_const", &private, &new);
+    assert_reports(&output, "patch", "no change to the interface");
+}
+
+#[test]
+fn a_trait_that_loses_pub_needs_a_major_release() {
+    let new = changed("pub trait Measure", "trait Measure");
+    let output = api_diff("trait_loses_pub", LIBRARY, &new);
+    assert_reports(
+        &output,
+        "major",
+        "major  method `Point::size` is no longer `pub`",
+    );
+    assert_reports(
+        &output,
+        "major",
+        "major  trait `Measure` is no longer `pub`",
+    );
+}
+
+/// Only the package of a `pkg impl` can call its methods, so an impl that becomes `pkg` breaks
+/// each program that calls them.
+#[test]
+fn an_impl_that_becomes_pkg_needs_a_major_release() {
+    let new = changed("impl Measure for Point", "pkg impl Measure for Point");
+    let output = api_diff("impl_becomes_pkg", LIBRARY, &new);
+    assert_reports(
+        &output,
+        "major",
+        "major  method `Point::size` is no longer `pub`",
+    );
+}
+
+/// A program cannot call a method of a private trait, so its return type is not API.
+#[test]
+fn a_method_of_a_private_trait_with_a_new_return_type_needs_a_patch() {
+    let private = changed("pub trait Measure", "trait Measure");
+    let new = private
+        .replacen(
+            "  fn size(self : &Self) -> i32;",
+            "  fn size(self : &Self) -> i64;",
+            1,
+        )
+        .replacen(
+            "fn size(self : &Point) -> i32 {\n    return self.x;",
+            "fn size(self : &Point) -> i64 {\n    return self.x as i64;",
+            1,
+        );
+    assert!(
+        !new.contains("-> i32 {\n    return self.x;"),
+        "the method did not change"
+    );
+    let output = api_diff("private_trait_method", &private, &new);
+    assert_reports(&output, "patch", "no change to the interface");
 }
 
 #[test]
