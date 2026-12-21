@@ -423,6 +423,28 @@ The prover does this for a tensor with one dimension. The value of the write can
 tensor, as in `a[i] = a[i] + 1`. It reads the elements before the write, and the prover keeps what
 it knew about them. So a loop can add 1 to each element and keep that as its invariant.
 
+**A table of numbers.** A contract can read an element of a module `const` table at a constant
+index, and the prover knows its value. A range then states a fact about each element of the table:
+
+```rust
+import core::iter;
+
+const STEPS : Tensor<i32, [4]> = [3i32, 1i32, 4i32, 1i32];
+
+fn total() -> i32
+    requires range(0, 4).all(| i : i64 | STEPS[i as usize] < 10i32)
+{
+    return STEPS[0] + STEPS[1] + STEPS[2] + STEPS[3];
+}
+
+fn main() -> i32 {
+    println!("{}", total());
+    return 0;
+}
+```
+
+The prover proves the `requires` at the call in `main` from the four numbers of `STEPS`.
+
 **Calls.** At a call, each `requires` of the called function must follow from what is known there,
 with the call's arguments in place of its parameters. If it does not, the call is an error
 (`E8006`). The call's result is then known through the called function's `ensures`:
