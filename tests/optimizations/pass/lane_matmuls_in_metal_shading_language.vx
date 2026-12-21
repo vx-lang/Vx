@@ -114,6 +114,45 @@ pub fn f16_tiles(out : &mut Tensor<f32, [2, 16, 8], Memory::HBM>) -> void {
   return;
 }
 
+// The 8 columns of `a[w]` take one step, so the loop over `k` has no pragma: a loop of one pass has
+// nothing to unroll.
+// CHECK-LABEL: kernel void one_step(
+// CHECK: = simdgroup_float8x8(0);
+// CHECK-NEXT: for (int k = 0; k < 8; k += 8) {
+// CHECK: simdgroup_multiply_accumulate(
+pub fn one_step(out : &mut Tensor<f32, [2, 16, 8], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let mut a = unsafe { Tensor<f32, [2, 16, 8], Memory::SMEM>::uninit() };
+      let mut b = unsafe { Tensor<f32, [2, 8, 8], Memory::SMEM>::uninit() };
+      let mut acc = unsafe { Tensor<f32, [2, 16, 8], Memory::SMEM>::uninit() };
+      for w in 0..2 across subgroups {
+        for i in 0..32 across lanes {
+          if i < 16 {
+            for k in 0..8 {
+              a[w][i][k] = (i + k) as f32;
+            }
+          }
+          if i < 8 {
+            for j in 0..8 {
+              b[w][i][j] = (i - j) as f32;
+            }
+          }
+        }
+        acc[w] = a[w] @ b[w];
+        for i in 0..32 across lanes {
+          if i < 16 {
+            for j in 0..8 {
+              out[w][i][j] = acc[w][i][j];
+            }
+          }
+        }
+      }
+    }
+  }
+  return;
+}
+
 // bf16 tiles have no simdgroup matrix here, so each lane computes its elements.
 // CHECK-LABEL: kernel void bf16_tiles(
 // CHECK-NOT: simdgroup_load

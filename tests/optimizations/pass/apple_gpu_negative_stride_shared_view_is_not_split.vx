@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// On the Apple GPU, `splitSharedOffsets` must not peel a positive constant offset out of a
+// On the Apple GPU, `splitSharedOffsets` must not split a positive constant offset off a
 // shared-memory `reinterpret_cast` view with a negative stride or an unproven-non-negative dynamic
 // index, because forming `(tile + (-tid))[63]` or `(tile + neg)[32]` creates an out-of-bounds
 // pointer before the shared-memory allocation.

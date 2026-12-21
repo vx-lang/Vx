@@ -3044,6 +3044,13 @@ template <typename OpTy>
 static void expandLaneReduction(OpBuilder &b, OpTy op, bool device,
                                 ValueRange registers = {}, bool metal = false) {
   LaneReduction r = laneReduction(op);
+  // A subgroup reduction has no barrier, so an unused one does nothing. DCE
+  // would keep its `gpu.subgroup_reduce`, which MLIR does not mark as pure. An
+  // unused block reduction stays, because its barriers order other accesses.
+  if (r.subgroup && op->use_empty()) {
+    op.erase();
+    return;
+  }
   r.registers.assign(registers.begin(), registers.end());
   LaneElem e = device && !op.getSerial()
                    ? expandLaneReductionOnDevice(b, r, metal)
@@ -6929,9 +6936,9 @@ static Value laneOwnSlot(OpBuilder &b, Location loc, const LaneOwnTile &t,
       continue;
     at = b.create<arith::AddIOp>(
         loc, at,
-        b.create<arith::MulIOp>(
-            loc, laneOwnIndex(b, loc, indices[k], period, known),
-            b.create<arith::ConstantIndexOp>(loc, stride)));
+        b.create<arith::MulIOp>(loc,
+                                laneOwnIndex(b, loc, indices[k], period, known),
+                                b.create<arith::ConstantIndexOp>(loc, stride)));
   }
   Value row = b.create<arith::DivUIOp>(
       loc, at, b.create<arith::ConstantIndexOp>(loc, t.lanes));
@@ -6953,8 +6960,8 @@ static SmallVector<Value, 2> laneReductionInputs(Operation *op) {
 /// keep a lane's values in registers, and the tile takes no shared memory.
 /// Expands the reductions of those tiles, and gives the others back.
 static SmallVector<Operation *>
-keepLaneOwnTilesInRegisters(gpu::GPUFuncOp f,
-                            ArrayRef<Operation *> reductions, bool metal) {
+keepLaneOwnTilesInRegisters(gpu::GPUFuncOp f, ArrayRef<Operation *> reductions,
+                            bool metal) {
   llvm::SmallPtrSet<Operation *, 8> reductionSet(reductions.begin(),
                                                  reductions.end());
   llvm::MapVector<Operation *, LaneOwnTile> tiles;
@@ -7062,10 +7069,8 @@ keepLaneOwnTilesInRegisters(gpu::GPUFuncOp f,
 /// reductions. Then the device copy of a kernel has no tile in memory. The
 /// `vx.lane_element` stores say which lane writes an element. Expands each of
 /// those reductions, and gives the others back.
-static SmallVector<Operation *>
-expandLaneReductionsFromRegisters(gpu::GPUFuncOp f,
-                                  ArrayRef<Operation *> reductions,
-                                  bool metal) {
+static SmallVector<Operation *> expandLaneReductionsFromRegisters(
+    gpu::GPUFuncOp f, ArrayRef<Operation *> reductions, bool metal) {
   auto tilesOf = [](Operation *op) {
     SmallVector<memref::AllocaOp, 2> tiles;
     auto add = [&](auto r, ValueRange inputs) {
@@ -9410,6 +9415,12 @@ struct ConvertVxToStandardPass
         if (blockThreads > 256)
           gpuFunc->setAttr("nvvm.maxntid",
                            inner.getDenseI32ArrayAttr({blockThreads, 1, 1}));
+        // MetalImage.cpp inlines the functions that a kernel calls, such as an
+        // `mlir!` block. This gives it the bounds of the ids in them too.
+        if (blockThreads > 0 &&
+            pipelineOfKernel(kernel) == DevicePipeline::Metal)
+          gpuFunc.setKnownBlockSizeAttr(
+              inner.getDenseI32ArrayAttr({blockThreads, 1, 1}));
       }
 
       if (auto maxnreg = kernel->getAttrOfType<IntegerAttr>("vx.maxnreg"))
@@ -9619,8 +9630,9 @@ struct ConvertVxToStandardPass
       // Every launch has the block of a `vx.launch_block` that is a number, so
       // the block size is a constant and each lane index is below it. A lane
       // loop of as many passes as the block then runs once, and LLVM removes
-      // the loop. `known_block_size` would say the same, but it also gives the
-      // kernel `.maxntid`, which a block of 256 or fewer must not get.
+      // the loop. `known_block_size` would say the same, but on NVIDIA it also
+      // gives the kernel `.maxntid`, which a block of 256 or fewer must not
+      // get.
       if (blockThreads > 0) {
         SmallVector<gpu::BlockDimOp> dims;
         gpuFunc.walk([&](gpu::BlockDimOp d) { dims.push_back(d); });

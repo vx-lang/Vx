@@ -104,6 +104,9 @@ constexpr int64_t metalThreadgroupBytes = 32 * 1024;
 // A loop of constant bounds with at most this many passes is unrolled.
 constexpr int64_t maxUnrolledTrips = 16;
 
+// The threads of a SIMD-group on every Apple GPU that Vx compiles for.
+constexpr int64_t simdgroupThreads = 32;
+
 // Where a memref's elements are: `ptr[origin + i0 * strides[0] + ...]`.
 // `origin` is the index of the memref's first element in `ptr`.
 struct View {
@@ -801,8 +804,7 @@ static bool shouldUnroll(int64_t trips) {
   return trips > 1 && trips <= maxUnrolledTrips;
 }
 
-template <typename Fn>
-static bool allInIfOrForRegions(Operation *op, Fn &&fn) {
+template <typename Fn> static bool allInIfOrForRegions(Operation *op, Fn &&fn) {
   for (Region &r : op->getRegions())
     for (Block &b : r)
       for (Operation &inner : b)
@@ -863,8 +865,9 @@ static std::optional<StringRef> sharedGlobalName(Value v) {
 // private alloca accesses, and loads from readonly device arguments.
 static bool isThreadLocalOrReadonlyOp(Operation *op, gpu::GPUFuncOp f) {
   if (isa<scf::IfOp, scf::ForOp>(op))
-    return allInIfOrForRegions(
-        op, [&](Operation *inner) { return isThreadLocalOrReadonlyOp(inner, f); });
+    return allInIfOrForRegions(op, [&](Operation *inner) {
+      return isThreadLocalOrReadonlyOp(inner, f);
+    });
   if (isa<scf::YieldOp>(op) ||
       (op->getNumRegions() == 0 && isMemoryEffectFree(op)) ||
       isa<gpu::SubgroupReduceOp, gpu::ShuffleOp>(op) ||
@@ -976,7 +979,7 @@ bool Printer::laneMatmul(Operation *o) {
       line() << "    " << c << "[i * " << n
              << " + j] = simdgroup_float8x8(0);\n";
   }
-  if (inner / 8 <= maxUnrolledTrips)
+  if (shouldUnroll(inner / 8))
     line() << "#pragma clang loop unroll(full)\n";
   line() << "for (int k = 0; k < " << inner << "; k += 8) {\n";
   line() << "  " << matrix[1] << " " << a << "[" << r << "];\n";
@@ -2493,19 +2496,49 @@ static bool wideEnoughForRange(Type ty) {
          (isa<IntegerType>(ty) && ty.getIntOrFloatBitWidth() >= 32);
 }
 
-// Inclusive non-negative range [lo, hi] of an integer or index value `v` at
-// `at`, deduced from constants, `gpu.thread_id` upper bounds, `scf.for`
-// induction variables, casts, bounded addition/multiplication/division/
-// remainder, `memref.extract_strided_metadata` offsets, and enclosing `scf.if`
-// guards. Every returned bound satisfies `0 <= lo <= hi <= (1 << 30)`.
-static std::optional<std::pair<int64_t, int64_t>>
-nonNegativeRange(Value v, Operation *at, unsigned depth = 0) {
-  constexpr int64_t kMaxBound = 1LL << 30;
-  if (depth > 16)
+// The threads of a block along `d`, when each launch of the kernel around `o`
+// has a block of the same size.
+static std::optional<int64_t> knownBlockThreads(Operation *o,
+                                                gpu::Dimension d) {
+  auto f = o->getParentOfType<gpu::GPUFuncOp>();
+  if (!f || !f.getKnownBlockSize())
     return std::nullopt;
-  auto tighten = [&](std::pair<int64_t, int64_t> r) {
-    for (Operation *p = at ? at->getParentOp() : nullptr; p;
-         p = p->getParentOp()) {
+  return (*f.getKnownBlockSize())[static_cast<unsigned>(d)];
+}
+
+// Inclusive non-negative ranges [lo, hi] of integer and index values, deduced
+// from constants, the ids of threads, lanes and subgroups, `scf.for` induction
+// variables, casts, bounded addition/multiplication/division/remainder,
+// `memref.extract_strided_metadata` offsets, and enclosing `scf.if` guards.
+// Every returned bound satisfies `0 <= lo <= hi <= (1 << 30)`.
+//
+// The ranges stay valid only while no op that they come from changes.
+class NonNegativeRanges {
+public:
+  using Range = std::pair<int64_t, int64_t>;
+
+  // The range of `v` at `at`, or none when there is no proof of one.
+  std::optional<Range> of(Value v, Operation *at) {
+    // The guards around `at` depend only on its region.
+    std::pair<Value, Region *> key(v, at->getParentRegion());
+    if (auto it = known.find(key); it != known.end())
+      return it->second;
+    std::optional<Range> range = compute(v, at);
+    known[key] = range;
+    return range;
+  }
+
+private:
+  std::optional<Range> compute(Value v, Operation *at);
+
+  llvm::DenseMap<std::pair<Value, Region *>, std::optional<Range>> known;
+};
+
+std::optional<NonNegativeRanges::Range>
+NonNegativeRanges::compute(Value v, Operation *at) {
+  constexpr int64_t kMaxBound = 1LL << 30;
+  auto tighten = [&](Range r) {
+    for (Operation *p = at->getParentOp(); p; p = p->getParentOp()) {
       auto ifOp = dyn_cast<scf::IfOp>(p);
       if (!ifOp || !ifOp.getThenRegion().isAncestor(at->getParentRegion()))
         continue;
@@ -2529,10 +2562,11 @@ nonNegativeRange(Value v, Operation *at, unsigned depth = 0) {
     return std::make_pair(*c, *c);
   }
   if (auto arg = dyn_cast<BlockArgument>(v)) {
-    if (auto forOp = dyn_cast_or_null<scf::ForOp>(arg.getOwner()->getParentOp());
+    if (auto forOp =
+            dyn_cast_or_null<scf::ForOp>(arg.getOwner()->getParentOp());
         forOp && arg == forOp.getInductionVar() && !forOp.getUnsignedCmp() &&
         wideEnoughForRange(v.getType())) {
-      auto lb = nonNegativeRange(forOp.getLowerBound(), forOp, depth + 1);
+      auto lb = of(forOp.getLowerBound(), forOp);
       std::optional<int64_t> ub = getConstantIntValue(forOp.getUpperBound());
       std::optional<int64_t> step = getConstantIntValue(forOp.getStep());
       if (lb && ub && step && *ub > lb->first && *ub <= kMaxBound &&
@@ -2544,17 +2578,36 @@ nonNegativeRange(Value v, Operation *at, unsigned depth = 0) {
   Operation *def = v.getDefiningOp();
   if (!def)
     return std::nullopt;
-  if (auto tid = dyn_cast<gpu::ThreadIdOp>(def)) {
-    if (std::optional<llvm::APInt> ub = tid.getUpperBound();
-        ub && ub->isStrictlyPositive() && ub->ule(kMaxBound))
-      return tighten({0, static_cast<int64_t>(ub->getZExtValue()) - 1});
-    return std::nullopt;
+  // The range of an id that is below `count` and below the `upper_bound` of its
+  // op. Each of the two can be missing.
+  auto idBelow = [&](std::optional<llvm::APInt> upperBound,
+                     std::optional<int64_t> count) -> std::optional<Range> {
+    if (upperBound && upperBound->isStrictlyPositive() &&
+        upperBound->ule(kMaxBound)) {
+      int64_t ub = upperBound->getZExtValue();
+      count = count ? std::min(*count, ub) : ub;
+    }
+    if (!count || *count <= 0 || *count > kMaxBound)
+      return std::nullopt;
+    return tighten({0, *count - 1});
+  };
+  if (auto id = dyn_cast<gpu::ThreadIdOp>(def))
+    return idBelow(id.getUpperBound(),
+                   knownBlockThreads(id, id.getDimension()));
+  if (auto id = dyn_cast<gpu::LaneIdOp>(def))
+    return idBelow(id.getUpperBound(), simdgroupThreads);
+  if (auto id = dyn_cast<gpu::SubgroupIdOp>(def)) {
+    // It prints as `vx_tid.x / vx_simd`, so only the x axis counts.
+    std::optional<int64_t> count = knownBlockThreads(id, gpu::Dimension::x);
+    if (count)
+      count = (*count + simdgroupThreads - 1) / simdgroupThreads;
+    return idBelow(id.getUpperBound(), count);
   }
   if (isa<arith::IndexCastOp, arith::IndexCastUIOp, arith::ExtUIOp,
           arith::ExtSIOp>(def)) {
     if (!wideEnoughForRange(v.getType()))
       return std::nullopt;
-    auto inner = nonNegativeRange(def->getOperand(0), at, depth + 1);
+    auto inner = of(def->getOperand(0), at);
     if (!inner)
       return std::nullopt;
     return tighten(*inner);
@@ -2562,8 +2615,8 @@ nonNegativeRange(Value v, Operation *at, unsigned depth = 0) {
   if (isa<arith::AddIOp>(def)) {
     if (!wideEnoughForRange(v.getType()))
       return std::nullopt;
-    auto lhs = nonNegativeRange(def->getOperand(0), at, depth + 1);
-    auto rhs = nonNegativeRange(def->getOperand(1), at, depth + 1);
+    auto lhs = of(def->getOperand(0), at);
+    auto rhs = of(def->getOperand(1), at);
     int64_t lo = 0, hi = 0;
     if (!lhs || !rhs || llvm::AddOverflow(lhs->first, rhs->first, lo) ||
         llvm::AddOverflow(lhs->second, rhs->second, hi) || hi > kMaxBound)
@@ -2573,8 +2626,8 @@ nonNegativeRange(Value v, Operation *at, unsigned depth = 0) {
   if (isa<arith::MulIOp>(def)) {
     if (!wideEnoughForRange(v.getType()))
       return std::nullopt;
-    auto lhs = nonNegativeRange(def->getOperand(0), at, depth + 1);
-    auto rhs = nonNegativeRange(def->getOperand(1), at, depth + 1);
+    auto lhs = of(def->getOperand(0), at);
+    auto rhs = of(def->getOperand(1), at);
     int64_t lo = 0, hi = 0;
     if (!lhs || !rhs || llvm::MulOverflow(lhs->first, rhs->first, lo) ||
         llvm::MulOverflow(lhs->second, rhs->second, hi) || hi > kMaxBound)
@@ -2582,14 +2635,14 @@ nonNegativeRange(Value v, Operation *at, unsigned depth = 0) {
     return tighten({lo, hi});
   }
   if (isa<arith::DivUIOp, arith::DivSIOp>(def)) {
-    auto lhs = nonNegativeRange(def->getOperand(0), at, depth + 1);
+    auto lhs = of(def->getOperand(0), at);
     std::optional<int64_t> d = getConstantIntValue(def->getOperand(1));
     if (!lhs || !d || *d <= 0)
       return std::nullopt;
     return tighten({lhs->first / *d, lhs->second / *d});
   }
   if (isa<arith::RemUIOp, arith::RemSIOp>(def)) {
-    auto lhs = nonNegativeRange(def->getOperand(0), at, depth + 1);
+    auto lhs = of(def->getOperand(0), at);
     std::optional<int64_t> d = getConstantIntValue(def->getOperand(1));
     if (!lhs || !d || *d <= 0)
       return std::nullopt;
@@ -2605,7 +2658,7 @@ nonNegativeRange(Value v, Operation *at, unsigned depth = 0) {
           return std::make_pair(c, c);
         return std::nullopt;
       }
-      return nonNegativeRange(cast<Value>(off), at, depth + 1);
+      return of(cast<Value>(off), at);
     }
     if (auto srcTy = dyn_cast<MemRefType>(meta.getSource().getType())) {
       SmallVector<int64_t> strides;
@@ -2634,7 +2687,8 @@ static void foldSingleTripForLoops(gpu::GPUModuleOp m) {
     if (!ub || !step || *ub <= 0 || *step < *ub || *ub > (1LL << 30) ||
         *step > (1LL << 30))
       continue;
-    auto range = nonNegativeRange(f.getLowerBound(), f);
+    // A new analysis for each loop, because this removes the loop.
+    auto range = NonNegativeRanges().of(f.getLowerBound(), f);
     if (!range || range->first < 0 || range->second >= *ub)
       continue;
     Block *body = f.getBody();
@@ -2700,12 +2754,14 @@ static bool onlyDisjointSharedWritesBeforeBlockBarrier(
   return false;
 }
 
-// Removes dead subgroup barriers (`nvvm.bar.warp.sync`):
-// - Rule A: followed by `gpu.barrier` with only thread-local or readonly-device
-//   ops between them.
-// - Rule B: preceded back to an explicit barrier in the same block with zero
-//   non-private writes, and followed to `gpu.barrier` with no shared loads and
-//   only shared writes disjoint from the shared globals read before it.
+// Removes a subgroup barrier (`nvvm.bar.warp.sync`) that orders no two accesses
+// to the same memory. A block barrier (`gpu.barrier`) follows it, and one of
+// these is true:
+// - Between the two barriers, the lanes touch only their own private memory and
+//   read-only device memory.
+// - Since the barrier before it, the lanes wrote only private memory. Between
+//   it and the block barrier, they read no shared memory, and write only shared
+//   tiles that they did not read since the barrier before it.
 static void elideRedundantSubgroupBarriers(gpu::GPUModuleOp m) {
   SmallVector<Operation *> barriers;
   m.walk([&](Operation *op) {
@@ -2733,11 +2789,12 @@ struct SplitOffset {
 
 // Splits an integer or index value into a non-negative dynamic base and a
 // non-negative additive constant (`v == dyn + constant`, with `dyn == nullptr`
-// when `v` is a non-negative constant). Only peels an `arith.addi` when the
-// base has a proven `nonNegativeRange` and `hi + constant <= (1 << 30)` so
-// splitting can never break 32-bit wrapping arithmetic or form an out-of-bounds
-// negative base pointer.
-static SplitOffset splitConstOffset(Value v, Operation *at) {
+// when `v` is a non-negative constant). Only splits an `arith.addi` when
+// `ranges` proves that the base is in [0, hi] and `hi + constant <= (1 << 30)`,
+// so splitting can never break 32-bit wrapping arithmetic or form an
+// out-of-bounds negative base pointer.
+static SplitOffset splitConstOffset(Value v, Operation *at,
+                                    NonNegativeRanges &ranges) {
   constexpr int64_t kMaxBound = 1LL << 30;
   if (std::optional<int64_t> c = getConstantIntValue(v)) {
     if (*c >= 0 && *c <= kMaxBound)
@@ -2747,7 +2804,7 @@ static SplitOffset splitConstOffset(Value v, Operation *at) {
   if (auto cast = v.getDefiningOp<arith::IndexCastOp>()) {
     Type srcTy = cast.getIn().getType();
     if (srcTy.isInteger(32) || srcTy.isInteger(64)) {
-      SplitOffset inner = splitConstOffset(cast.getIn(), at);
+      SplitOffset inner = splitConstOffset(cast.getIn(), at, ranges);
       if (!inner.dyn || inner.constant > 0)
         return inner;
     }
@@ -2756,7 +2813,7 @@ static SplitOffset splitConstOffset(Value v, Operation *at) {
   if (auto cast = v.getDefiningOp<arith::IndexCastUIOp>()) {
     Type srcTy = cast.getIn().getType();
     if (srcTy.isInteger(32) || srcTy.isInteger(64)) {
-      SplitOffset inner = splitConstOffset(cast.getIn(), at);
+      SplitOffset inner = splitConstOffset(cast.getIn(), at, ranges);
       if (!inner.dyn || inner.constant > 0)
         return inner;
     }
@@ -2774,9 +2831,9 @@ static SplitOffset splitConstOffset(Value v, Operation *at) {
       k = *n;
     }
     if (other && k >= 0 && k <= kMaxBound) {
-      if (auto range = nonNegativeRange(other, at);
+      if (auto range = ranges.of(other, at);
           range && range->second <= kMaxBound - k) {
-        SplitOffset inner = splitConstOffset(other, at);
+        SplitOffset inner = splitConstOffset(other, at, ranges);
         int64_t sum = 0;
         if (!llvm::AddOverflow(inner.constant, k, sum) && sum <= kMaxBound)
           return {inner.dyn, sum};
@@ -2800,6 +2857,8 @@ static void splitSharedOffsets(gpu::GPUModuleOp m) {
     if (accessOf(op))
       accesses.push_back(op);
   });
+  // Below, only accesses change, and no range comes from an access.
+  NonNegativeRanges ranges;
   // For multi-dimensional identity-layout shared memrefs (used by the legacy
   // code generator), only fold scalar accesses to 1D views in blocks that have
   // at least one constant index or splittable constant offset on that memref.
@@ -2813,7 +2872,7 @@ static void splitSharedOffsets(gpu::GPUModuleOp m) {
         !t.getLayout().isIdentity() || !t.hasStaticShape() || t.getRank() <= 1)
       continue;
     for (OpOperand &use : indices) {
-      SplitOffset s = splitConstOffset(use.get(), op);
+      SplitOffset s = splitConstOffset(use.get(), op, ranges);
       if (!s.dyn || s.constant > 0) {
         blockMemrefsWithConstOffset.insert({op->getBlock(), memref->get()});
         break;
@@ -2826,12 +2885,11 @@ static void splitSharedOffsets(gpu::GPUModuleOp m) {
     if (!isSharedMemorySpace(t.getMemorySpace()))
       continue;
     auto rc = memref->get().getDefiningOp<memref::ReinterpretCastOp>();
-    bool foldScalarTo1D =
-        isa<memref::LoadOp, memref::StoreOp>(op) &&
-        (rc || (t.getLayout().isIdentity() && t.hasStaticShape() &&
-                t.getRank() > 1 &&
-                blockMemrefsWithConstOffset.contains(
-                    {op->getBlock(), memref->get()})));
+    bool foldScalarTo1D = isa<memref::LoadOp, memref::StoreOp>(op) &&
+                          (rc || (t.getLayout().isIdentity() &&
+                                  t.hasStaticShape() && t.getRank() > 1 &&
+                                  blockMemrefsWithConstOffset.contains(
+                                      {op->getBlock(), memref->get()})));
     if (!foldScalarTo1D && t.getLayout().isIdentity() && t.hasStaticShape()) {
       SmallVector<int64_t> strides;
       int64_t offset;
@@ -2843,22 +2901,22 @@ static void splitSharedOffsets(gpu::GPUModuleOp m) {
       SmallVector<Value> rest;
       for (auto [k, use] : llvm::enumerate(indices)) {
         Value i = use.get();
-        SplitOffset s = splitConstOffset(i, op);
+        SplitOffset s = splitConstOffset(i, op, ranges);
         if (!s.dyn || s.constant == 0) {
           rest.push_back(i);
           continue;
         }
-        Value x = s.dyn.getType().isIndex()
-                      ? s.dyn
-                      : arith::IndexCastOp::create(b, loc, b.getIndexType(),
-                                                   s.dyn)
-                            .getResult();
-        Value scaled = strides[k] == 1
-                           ? x
-                           : arith::MulIOp::create(
-                                 b, loc, x,
-                                 arith::ConstantIndexOp::create(b, loc,
-                                                                strides[k]));
+        Value x =
+            s.dyn.getType().isIndex()
+                ? s.dyn
+                : arith::IndexCastOp::create(b, loc, b.getIndexType(), s.dyn)
+                      .getResult();
+        Value scaled =
+            strides[k] == 1
+                ? x
+                : arith::MulIOp::create(
+                      b, loc, x,
+                      arith::ConstantIndexOp::create(b, loc, strides[k]));
         start = start ? arith::AddIOp::create(b, loc, start, scaled).getResult()
                       : scaled;
         rest.push_back(arith::ConstantIndexOp::create(b, loc, s.constant));
@@ -2891,7 +2949,7 @@ static void splitSharedOffsets(gpu::GPUModuleOp m) {
         }))
       continue;
     // Skip a 1D unit-stride view that already has a single constant index and
-    // no constant part to peel out of its offset.
+    // no constant part in its offset.
     if (rc && t.getRank() == 1 && strides[0] == 1 && indices.size() == 1 &&
         getConstantIntValue(indices[0].get()).has_value()) {
       OpFoldResult rcOff = rc.getMixedOffsets()[0];
@@ -2899,7 +2957,8 @@ static void splitSharedOffsets(gpu::GPUModuleOp m) {
       if (auto attr = dyn_cast<Attribute>(rcOff))
         hasConstOff = cast<IntegerAttr>(attr).getInt() > 0;
       else
-        hasConstOff = splitConstOffset(cast<Value>(rcOff), op).constant > 0;
+        hasConstOff =
+            splitConstOffset(cast<Value>(rcOff), op, ranges).constant > 0;
       if (!hasConstOff)
         continue;
     }
@@ -2917,7 +2976,7 @@ static void splitSharedOffsets(gpu::GPUModuleOp m) {
       dynTerms.push_back({v, stride});
       if (!dynNonNeg)
         return;
-      auto r = nonNegativeRange(v, op);
+      auto r = ranges.of(v, op);
       int64_t scaledHi = 0, nextHi = 0;
       if (!r || llvm::MulOverflow(r->second, stride, scaledHi) ||
           llvm::AddOverflow(dynHi, scaledHi, nextHi) || nextHi > kMaxBound)
@@ -2934,7 +2993,7 @@ static void splitSharedOffsets(gpu::GPUModuleOp m) {
         constOff = c;
       } else {
         Value v = cast<Value>(rcOff);
-        SplitOffset s = splitConstOffset(v, op);
+        SplitOffset s = splitConstOffset(v, op, ranges);
         constOff = s.constant;
         if (s.dyn)
           recordDyn(s.dyn, 1);
@@ -2942,7 +3001,7 @@ static void splitSharedOffsets(gpu::GPUModuleOp m) {
     }
     for (auto [k, use] : llvm::enumerate(indices)) {
       Value idx = use.get();
-      SplitOffset s = splitConstOffset(idx, op);
+      SplitOffset s = splitConstOffset(idx, op, ranges);
       int64_t scaledConst = 0, nextConst = 0;
       if (!llvm::MulOverflow(s.constant, strides[k], scaledConst) &&
           !llvm::AddOverflow(constOff, scaledConst, nextConst) &&
@@ -2954,7 +3013,7 @@ static void splitSharedOffsets(gpu::GPUModuleOp m) {
         recordDyn(idx, strides[k]);
       }
     }
-    // Never peel a positive constant subscript off a dynamic base unless the
+    // Never split a positive constant subscript off a dynamic base unless the
     // base is proven non-negative and `dyn + constOff` cannot overflow;
     // otherwise `source + dyn` could form a pointer before the allocation or
     // break wrapping arithmetic.
@@ -2972,15 +3031,14 @@ static void splitSharedOffsets(gpu::GPUModuleOp m) {
     Value dyn;
     for (const DynTerm &term : dynTerms) {
       Value d = toIndex(term.val);
-      Value scaled =
-          term.stride == 1
-              ? d
-              : arith::MulIOp::create(
-                    b, loc, d,
-                    arith::ConstantIndexOp::create(b, loc, term.stride))
-                    .getResult();
-      dyn = dyn ? arith::AddIOp::create(b, loc, dyn, scaled).getResult()
-                : scaled;
+      Value scaled = term.stride == 1
+                         ? d
+                         : arith::MulIOp::create(b, loc, d,
+                                                 arith::ConstantIndexOp::create(
+                                                     b, loc, term.stride))
+                               .getResult();
+      dyn =
+          dyn ? arith::AddIOp::create(b, loc, dyn, scaled).getResult() : scaled;
     }
 
     Value source = rc ? rc.getSource() : memref->get();
@@ -2992,16 +3050,17 @@ static void splitSharedOffsets(gpu::GPUModuleOp m) {
     int64_t staticOff = dyn ? ShapedType::kDynamic : 0;
     OpFoldResult offArg =
         dyn ? OpFoldResult(dyn) : OpFoldResult(b.getIndexAttr(0));
-    auto viewType = MemRefType::get(
-        {size}, t.getElementType(),
-        StridedLayoutAttr::get(b.getContext(), staticOff, {1}),
-        t.getMemorySpace());
+    auto viewType =
+        MemRefType::get({size}, t.getElementType(),
+                        StridedLayoutAttr::get(b.getContext(), staticOff, {1}),
+                        t.getMemorySpace());
     Value view = memref::ReinterpretCastOp::create(
         b, loc, viewType, source, offArg,
         SmallVector<OpFoldResult>{b.getIndexAttr(size)},
         SmallVector<OpFoldResult>{b.getIndexAttr(1)});
     memref->set(view);
-    indices.assign(ValueRange{arith::ConstantIndexOp::create(b, loc, constOff)});
+    indices.assign(
+        ValueRange{arith::ConstantIndexOp::create(b, loc, constOff)});
   }
 }
 
