@@ -708,6 +708,52 @@ fn run_cmd(mut cmd: Command, desc: &str) -> Result<std::process::Output, String>
     Ok(output)
 }
 
+/// Runs `cmd` and collects its output, as `Command::output` does. With a `time_limit`, it kills
+/// the program when the limit passes and returns an error. The caller then drops the temporary
+/// directory of the program.
+fn output_within(
+    cmd: &mut Command,
+    time_limit: Option<std::time::Duration>,
+) -> std::io::Result<Result<std::process::Output, String>> {
+    use std::io::Read;
+    let Some(limit) = time_limit else {
+        return cmd.output().map(Ok);
+    };
+    // The caller sets the standard input of the program.
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    // Each stream is read on its own thread. A program that fills one pipe while nobody reads
+    // it waits forever.
+    fn read_all(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = pipe.read_to_end(&mut bytes);
+            bytes
+        })
+    }
+    let stdout = read_all(child.stdout.take().expect("stdout is piped"));
+    let stderr = read_all(child.stderr.take().expect("stderr is piped"));
+    let start = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if start.elapsed() >= limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(Err(format!(
+                "Program did not finish in {} s and was killed",
+                limit.as_secs()
+            )));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    Ok(Ok(std::process::Output {
+        status,
+        stdout: stdout.join().expect("the stdout reader does not panic"),
+        stderr: stderr.join().expect("the stderr reader does not panic"),
+    }))
+}
+
 /// What the compiled program wrote, with its two streams kept apart.
 ///
 /// They used to be concatenated into one string before anyone saw them, which is lossy in a way
@@ -726,7 +772,8 @@ pub struct ProgramOutput {
     pub stderr: String,
 }
 
-/// Run a program and return its streams concatenated, stdout first.
+/// Run a program and return its streams concatenated, stdout first. When the program runs
+/// longer than `time_limit`, it is killed and the result is an error.
 ///
 /// Kept for callers that only want "what did it print" and do not care which stream it came from,
 /// notably the fixture harnesses whose EXPECT lines match against either. The program reads its
@@ -734,12 +781,14 @@ pub struct ProgramOutput {
 pub fn execute_mlir(
     mlir_src: &str,
     program_args: Vec<std::ffi::OsString>,
+    time_limit: std::time::Duration,
     opt_level: u8,
     disable_llvm_optimizations: bool,
 ) -> Result<String, String> {
-    let out = execute_mlir_streams(
-        mlir_src,
+    let out = execute_streams(
+        MlirInput::Text(mlir_src),
         program_args,
+        Some(time_limit),
         opt_level,
         disable_llvm_optimizations,
         false,
@@ -1421,6 +1470,7 @@ pub fn execute_mlir_streams(
     execute_streams(
         MlirInput::Text(mlir_src),
         program_args,
+        None,
         opt_level,
         disable_llvm_optimizations,
         thread_sanitizer,
@@ -1446,6 +1496,7 @@ pub(crate) fn execute_mlir_module_streams<'c>(
     execute_streams(
         MlirInput::Module(context, module),
         program_args,
+        None,
         opt_level,
         disable_llvm_optimizations,
         thread_sanitizer,
@@ -1459,6 +1510,7 @@ pub(crate) fn execute_mlir_module_streams<'c>(
 fn execute_streams(
     input: MlirInput<'_, '_>,
     program_args: Vec<std::ffi::OsString>,
+    time_limit: Option<std::time::Duration>,
     opt_level: u8,
     disable_llvm_optimizations: bool,
     thread_sanitizer: bool,
@@ -1538,13 +1590,13 @@ fn execute_streams(
 
     // Without this, `output()` gives the program `/dev/null` as its standard input.
     exe_cmd.stdin(stdin);
-    let exe_out = exe_cmd.output().map_err(|e| match &with {
+    let exe_out = output_within(&mut exe_cmd, time_limit).map_err(|e| match &with {
         Some(with) => format!(
             "Failed to start wrapper command '{}' from VX_RUN_WITH: {e}",
             with[0]
         ),
         None => format!("Failed to start native program: {e}"),
-    })?;
+    })??;
 
     if !exe_out.status.success() {
         let err_str = String::from_utf8_lossy(&exe_out.stderr);
@@ -1687,6 +1739,52 @@ fn killed_by_signal(status: &std::process::ExitStatus) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A program that never ends is killed at its time limit, and nothing of it keeps running.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_spins_is_killed_at_its_time_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let mut spin = Command::new("sh");
+        spin.args(["-c", "echo $$ > \"$0\"; while :; do :; done"])
+            .arg(&pid_file);
+        let start = std::time::Instant::now();
+        let answer = output_within(&mut spin, Some(std::time::Duration::from_secs(1))).unwrap();
+        assert_eq!(
+            answer.unwrap_err(),
+            "Program did not finish in 1 s and was killed"
+        );
+        assert!(start.elapsed() < std::time::Duration::from_secs(30));
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        // `kill -0` sends no signal. It fails when no process has the number.
+        let alive = Command::new("kill")
+            .args(["-0", pid.trim()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        assert!(!alive, "the program {} still runs", pid.trim());
+    }
+
+    /// A program that ends within its time limit gives the same answer as `Command::output`.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_within_its_time_limit_keeps_its_output_and_exit_code() {
+        let mut quick = Command::new("sh");
+        // Each stream gets more bytes than a pipe holds. A program blocks when a full pipe is not
+        // read, so both pipes must be read while the program runs.
+        quick.args([
+            "-c",
+            "head -c 200000 /dev/zero; head -c 300000 /dev/zero >&2; exit 3",
+        ]);
+        let out = output_within(&mut quick, Some(std::time::Duration::from_secs(60)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(3));
+        assert_eq!(out.stdout.len(), 200000);
+        assert_eq!(out.stderr.len(), 300000);
+    }
 
     /// The wrapper command splits into words, and a blank value runs nothing extra.
     #[test]
