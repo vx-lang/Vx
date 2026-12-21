@@ -267,6 +267,7 @@ impl FnEmit<'_> {
                 &vecty,
                 &self.names,
                 &self.mem_of,
+                &self.off_grid,
                 &self.vec_of,
                 &self.etypes,
             )?;
@@ -277,6 +278,7 @@ impl FnEmit<'_> {
                 &vecty,
                 &self.names,
                 &self.mem_of,
+                &self.off_grid,
                 &self.vec_of,
                 &self.etypes,
             )?;
@@ -1146,6 +1148,7 @@ impl FnEmit<'_> {
             .in_space(src_ty.space());
         self.names[idx] = self.cast_memref_value(&format!("v{idx}"), &a, &src_ty, &dst_ty)?;
         self.mem_of[idx] = Some(dst_ty);
+        self.off_grid[idx] = self.off_grid[ins.operand1.0 as usize];
         Ok(())
     }
 }

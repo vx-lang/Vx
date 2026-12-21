@@ -38,7 +38,7 @@ use crate::registry::ImmutableGlobalRegistry;
 use crate::syntax::scalar_of;
 use crate::syntax::{is_void_ty, Dim, ElementType, Function, Type};
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 mod emit;
 
@@ -2343,13 +2343,15 @@ fn mlir_escape_bytes(bytes: &[u8]) -> String {
 /// `ld.global.b32` -- measured as the per-SM issue bound the vector path exists to fix (Vx#378 R1;
 /// with the attribute the same row is four-element `v4` transactions).
 ///
-/// The claim is sound for whole rows: every slice this emitter loads or stores is row `i` of an
-/// allocation, at byte offset `i * rowbytes`. The base is 16-byte aligned everywhere rows come
-/// from (`malloc` guarantees 16 on the host paths, `cudaMalloc` 256 on the device), so the row is
-/// 16-byte aligned exactly when `rowbytes` is a multiple of 16 -- which is what this checks, from
-/// the vector type's own width and element.
-fn vector_align_attr(vecty: &VectorTy) -> &'static str {
+/// Each access starts at element 0 of a tensor. `off_grid` is the mark of that tensor in
+/// `FnEmit::off_grid`: a range such as `v[1..5]` starts 4 bytes into `v`, and an aligned
+/// claim there makes x86 stop the program. Without the mark, the tensor starts at a multiple of
+/// 16 (`malloc` gives 16 on the host, `cudaMalloc` 256 on the device).
+fn vector_align_attr(vecty: &VectorTy, off_grid: bool) -> &'static str {
     use ElementType::*;
+    if off_grid {
+        return "";
+    }
     let esize = match vecty.elem() {
         F32 | I32 | U32 => 4,
         F64 | I64 | U64 | USize => 8,
@@ -2375,6 +2377,7 @@ fn coerce_vector(
     want: &VectorTy,
     names: &[String],
     mem_of: &[Option<MemrefTy>],
+    off_grid: &[bool],
     vec_of: &[Option<VectorTy>],
     etypes: &[Option<ElementType>],
 ) -> Lowered<String> {
@@ -2418,6 +2421,7 @@ fn coerce_vector(
         .ok_or(crate::emitter_gap!())?
         .clone()
     {
+        let off = off_grid.get(op_reg as usize).copied().unwrap_or(true);
         let c0 = format!("%vc{tag}");
         let v = format!("%vl{tag}");
         body.push_str(&format!("  {c0} = arith.constant 0 : index\n"));
@@ -2427,7 +2431,7 @@ fn coerce_vector(
         // terms (64 halves are 128 bytes -- v8 packs).
         if widens(&row_elem)? {
             let nvec = want.with_elem(&row_elem).ok_or(crate::emitter_gap!())?;
-            let nal = vector_align_attr(&nvec);
+            let nal = vector_align_attr(&nvec, off);
             let nv = format!("%vn{tag}");
             body.push_str(&format!(
                 "  {nv} = vector.load {name}[{c0}]{nal} : {m}, {nvec}\n"
@@ -2435,7 +2439,7 @@ fn coerce_vector(
             body.push_str(&format!("  {v} = arith.extf {nv} : {nvec} to {want}\n"));
             return Ok(v);
         }
-        let al = vector_align_attr(want);
+        let al = vector_align_attr(want, off);
         body.push_str(&format!(
             "  {v} = vector.load {name}[{c0}]{al} : {m}, {want}\n"
         ));
@@ -2613,6 +2617,13 @@ pub(crate) struct FnEmit<'a> {
     /// The memref type string for each register that holds a tensor (from `TensorAlloc`), so a
     /// `TensorIndex`/`TensorStore` on it prints the right `memref<...>`.
     pub(crate) mem_of: Vec<Option<MemrefTy>>,
+    /// Whether the tensor in each register can start at an address that is not a multiple of 16.
+    /// A new tensor starts at a multiple of 16. A range, a view from a pointer and a `&` tensor
+    /// parameter can start anywhere. A row starts at a multiple of 16 when its tensor does and the
+    /// rows are a multiple of 16 bytes apart. A tensor local keeps the mark on its slot register.
+    pub(crate) off_grid: Vec<bool>,
+    /// The tensor slots that a load read while their mark in `off_grid` was clear.
+    pub(crate) slots_read_on_grid: HashSet<usize>,
     /// For a scalar-element *place* register (a `TensorIndex` with `imm = 1`): the base memref
     /// name, an `index`-typed index SSA name, and the base memref type — everything the following
     /// `TensorStore` needs to emit `memref.store %v, %base[%idx]`.
@@ -3170,6 +3181,8 @@ pub fn emit_function_mlir(
         agg_of: vec![None; hir.len()],
         agg_val_of: vec![None; hir.len()],
         mem_of: vec![None; hir.len()],
+        off_grid: vec![false; hir.len()],
+        slots_read_on_grid: HashSet::new(),
         place_of: vec![None; hir.len()],
         pptr_elem: vec![None; hir.len()],
         vec_of: vec![None; hir.len()],
