@@ -675,18 +675,6 @@ impl<'a> TypeChecker<'a> {
         consume: bool,
     ) {
         let prev_statement_span = self.errors.enter_statement(stmt.span());
-        let value = match &*stmt {
-            Statement::LetDecl(d) => Some(&d.expr),
-            Statement::Assign(a) => Some(&a.rhs),
-            Statement::Return(r) => r.expr.as_ref(),
-            _ => None,
-        };
-        if let Some(Expr::Range(_)) = value {
-            self.errors.push(
-                "a range (`a..b`) cannot be a value. Use it as the bound of a `for` loop"
-                    .to_string(),
-            );
-        }
         match stmt {
             Statement::LetDecl(decl) if crate::hir::check::tasks::is_spawn(&decl.expr) => {
                 self.check_spawn_let(decl, consume)
@@ -1651,7 +1639,9 @@ impl<'a> TypeChecker<'a> {
         // `for x in v.iter()` borrows `v` for the whole loop and no longer: the iterator has no
         // name, so its borrow has no last use to end at.
         let borrows_before_iterable = self.borrow.snapshot();
-        let mut iterable_ty = self.check_expr_type_flag(iterable, consume && !defers_consume);
+        let mut iterable_ty = self.where_a_range_can_be(iterable, |s, e| {
+            s.check_expr_type_flag(e, consume && !defers_consume)
+        });
 
         // A value that is not an iterator but can be turned into one, as a `Vec` can: the
         // loop drives `iterable.into_iter()`, as Rust's does.
@@ -1748,7 +1738,7 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             if defers_consume {
-                self.check_expr_type_flag(iterable, true);
+                self.where_a_range_can_be(iterable, |s, e| s.check_expr_type_flag(e, true));
             }
         } else {
             iter_ty = match iterable_ty {
