@@ -1,0 +1,37 @@
+benchmark,round,side,kernel,input,sample,ms_per_call,largest_difference_from_cpu
+expert_product_q4,1,base,pure Vx,4096 tokens,1,10.084792226552963,0
+expert_product_q4,1,base,mlir!,4096 tokens,1,7.678679376840591,0
+expert_product_q4,1,base,pure Vx,4096 tokens,2,9.40927118062973,0
+expert_product_q4,1,base,mlir!,4096 tokens,2,7.833479344844818,0
+expert_product_q4,1,new,pure Vx,4096 tokens,1,7.479029148817062,0
+expert_product_q4,1,new,pure Vx,4096 tokens,2,7.49267116189003,0
+expert_product_q4,2,base,pure Vx,4096 tokens,1,8.91040414571762,0
+expert_product_q4,2,base,mlir!,4096 tokens,1,7.320729643106461,0
+expert_product_q4,2,base,pure Vx,4096 tokens,2,9.82125848531723,0
+expert_product_q4,2,base,mlir!,4096 tokens,2,7.8755296766757965,0
+expert_product_q4,2,new,pure Vx,4096 tokens,1,8.47209170460701,0
+expert_product_q4,2,new,pure Vx,4096 tokens,2,7.98644945025444,0
+expert_product_q4,3,base,pure Vx,4096 tokens,1,10.049320757389069,0
+expert_product_q4,3,base,mlir!,4096 tokens,1,8.049087226390839,0
+expert_product_q4,3,base,pure Vx,4096 tokens,2,10.483550280332565,0
+expert_product_q4,3,base,mlir!,4096 tokens,2,7.733812928199768,0
+expert_product_q4,3,new,pure Vx,4096 tokens,1,7.6667457818984985,0
+expert_product_q4,3,new,pure Vx,4096 tokens,2,8.261720836162567,0
+flash_attention,1,base,mlir!,chunk at 0,1,0.8857499808073044,0.00013124198
+flash_attention,1,base,mlir!,chunk at 1536,1,5.447212234139442,0.00008626282
+flash_attention,1,base,mlir!,chunk at 7680,1,26.75526738166809,0.00008648634
+flash_attention,1,new,pure Vx,chunk at 0,1,1.0691458359360695,0.00013124198
+flash_attention,1,new,pure Vx,chunk at 1536,1,6.719391793012619,0.00008626282
+flash_attention,1,new,pure Vx,chunk at 7680,1,34.337836503982544,0.00008648634
+flash_attention,2,base,mlir!,chunk at 0,1,0.8864125236868858,0.00013124198
+flash_attention,2,base,mlir!,chunk at 1536,1,5.418545752763748,0.00008626282
+flash_attention,2,base,mlir!,chunk at 7680,1,27.217328548431396,0.00008648634
+flash_attention,2,new,pure Vx,chunk at 0,1,1.0328416712582111,0.00013124198
+flash_attention,2,new,pure Vx,chunk at 1536,1,5.973866954445839,0.00008626282
+flash_attention,2,new,pure Vx,chunk at 7680,1,30.359795689582825,0.00008648634
+flash_attention,3,base,mlir!,chunk at 0,1,0.8818125352263451,0.00013124198
+flash_attention,3,base,mlir!,chunk at 1536,1,5.454375222325325,0.00008626282
+flash_attention,3,base,mlir!,chunk at 7680,1,27.921390533447266,0.00008648634
+flash_attention,3,new,pure Vx,chunk at 0,1,1.0226041078567505,0.00013124198
+flash_attention,3,new,pure Vx,chunk at 1536,1,6.048070639371872,0.00008626282
+flash_attention,3,new,pure Vx,chunk at 7680,1,30.553779006004333,0.00008648634

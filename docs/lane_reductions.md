@@ -191,8 +191,9 @@ for w in 0..4 across subgroups {
 On the Apple GPU, a matmul uses the simdgroup matrices of Metal when all of these are true:
 
 - The result is `f32`, and each tile is `f32` or `f16`.
-- Each size is a multiple of 8.
-- Each tile is in shared memory, and the elements of each row are next to each other.
+- Each size is a multiple of 8, and the elements of each row are next to each other.
+- The result is in shared memory or in `Memory::REG`.
+- Each input is in shared memory. In the code of a subgroup, an input can also be in device memory.
 
 Each 8 x 8 piece of the result is then a `simdgroup_float8x8`. With `+`, it starts from the old
 value, and otherwise from 0. Each 8 values of `k` add one `simdgroup_multiply_accumulate` to it.
@@ -200,12 +201,17 @@ The GPU adds the products in an order of its own, so a result can differ from th
 last bits, as on the tensor cores.
 
 The accumulator can stay in the simdgroup matrices of the subgroups, with no tile in shared memory,
-as on an NVIDIA GPU. This happens when each other use of the tile is a `lanes::fill` of `acc[w]`,
-a `lanes::copy` out of it to an `f32` tensor of 2 dimensions, or another matmul that adds to it, and
-`w` is the index of a subgroup loop that gives each subgroup one pass at most. The matmul then
-neither loads nor stores the matrices. The copy stores each 8 x 8 piece that is inside the tensor
-with one `simdgroup_store`. For a piece that goes past the end of the tensor, each lane stores its
-elements that are inside.
+as on an NVIDIA GPU. This happens when `w` is the index of a subgroup loop that gives each subgroup
+one pass at most, and each other use of the tile is one of these:
+
+- a `lanes::fill` of `acc[w]`
+- a `lanes::scale_rows` of `acc[w]`
+- a `lanes::copy` out of `acc[w]` to an `f32` tensor of 2 dimensions
+- another matmul that adds to `acc[w]`
+
+The matmul then neither loads nor stores the matrices. The copy stores each 8 x 8 piece that is
+inside the tensor with one `simdgroup_store`. For a piece that goes past the end of the tensor, each
+lane stores its elements that are inside.
 
 Each other matmul uses the lanes of the subgroup: they share the elements of the result, and each
 lane computes its elements in the order above.
@@ -340,12 +346,14 @@ are those of `copy_async`. On the GPU, each lane reads the id of each of its slo
 starts a `cp.async` from that row, 16 bytes at a time when the addresses allow it. It never uses
 TMA, because TMA on `sm_90` has no gather. The CPU copies the rows at the call.
 
-`lanes::copy(&mut dst, &src, [i, j])` ends before it returns, and gives no token. When `dst` is
-a tile in shared memory, the copy goes into it, as `copy_async` and `.wait()` do. Otherwise `src`
-is the tile, and the copy goes into the part of `dst` at `[i, j]`. An element past the end of
-`dst` is not written. Each lane copies the elements `lane`, `lane + lanes`, and so on, with plain
-loads and stores, and then every lane of the block or the subgroup waits. The proof that the passes of an `across` loop write apart sees the copy as a
-write of each element of that part.
+`lanes::copy(&mut dst, &src, [i, j])` ends before it returns, and gives no token. When `src` is a
+tile in `Memory::REG`, the copy goes out of it into the part of `dst` at `[i, j]`, and `dst` can be
+in shared memory or in device memory. For any other `src`, when `dst` is a tile in shared memory,
+the copy goes into `dst`, as `copy_async` and `.wait()` do. Otherwise `src` is the tile, and the
+copy goes into the part of `dst` at `[i, j]`. An element past the end of `dst` is not written. Each
+lane copies the elements `lane`, `lane + lanes`, and so on, with plain loads and stores, and then
+every lane of the block or the subgroup waits. The proof that the passes of an `across` loop write
+apart sees the copy as a write of each element of that part.
 
 `lanes::fill(&mut tile, v)` sets each element of a tile in shared memory to `v`, which has the
 element type of the tile. Each lane sets the elements `lane`, `lane + lanes`, and so on, and then

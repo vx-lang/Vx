@@ -1,0 +1,43 @@
+//===- across_loops_with_match_arms_that_write_apart.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `match` arm in a lane loop may write a tensor when each lane writes its own element. A
+// variable that the arm declares, such as `first`, has the matched value, `start`. That value is
+// the same in every lane, so `out[first + l]` is a different element for each lane `l`. With no
+// GPU, the kernel runs on the CPU.
+//
+// RUN: vxc %s --host default --machine fleet/m4-uma.vx --run 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen --host default --machine fleet/m4-uma.vx --run 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// CHECK: {{^}}1 32 63 0{{$}}
+
+pub fn write_from(out : &mut Tensor<i32, [128], Memory::HBM>, start : i32) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      for l in 0..32 across lanes {
+        match start {
+          0 => {
+            out[start + l] = 1;
+          },
+          first => {
+            out[first + l] = first + l;
+          },
+        }
+      }
+    }
+  }
+  return;
+}
+
+fn main() -> i32 {
+  let mut out = transfer(Tensor<i32, [128]>::fill(0), Memory::HBM);
+  write_from(&mut out, 0);
+  write_from(&mut out, 32);
+  let h = transfer(out, Memory::CPU_DRAM);
+  println!("{} {} {} {}", h[31], h[32], h[63], h[64]);
+  return 0;
+}

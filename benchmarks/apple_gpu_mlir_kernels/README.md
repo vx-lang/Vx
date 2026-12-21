@@ -44,10 +44,17 @@ benchmark (6 timed samples for expert product, 3 per chunk for flash attention),
 
 ### What differs
 
-| Side | Commit | Implementation |
+| Side | Compiler | Implementation |
 |---|---|---|
-| Base (`mlir!`) | `937567f31` | Hand-written `mlir!` blocks (plus earlier pure-Vx expert product) |
-| New (pure Vx) | `f42bb4486` | Pure Vx (`Memory::REG` tiles, `lanes::schedule_barrier()`, zero `mlir!` blocks) |
+| Base (`mlir!`) | 937567f31 | Hand-written `mlir!` blocks (plus earlier pure-Vx expert product) |
+| New (pure Vx) | 937567f31 with the patch of the pure Vx kernels, before review | Pure Vx (`Memory::REG` tiles, `lanes::schedule_barrier()`, zero `mlir!` blocks) |
+
+The two kernels are the ones in this folder. After the runs, a fix to the compiler added 6
+`simdgroup_barrier` calls to the Metal code of the flash attention, one after each
+`lanes::scale_rows`. The times below do not include them, so the flash attention may be slower now.
+The Metal code of the expert product did not change.
+
+[`results/2026-12-20-m5/`](results/2026-12-20-m5/) has every sample, the logs and the limits.
 
 ### Results (ms per call, median and min..max range)
 

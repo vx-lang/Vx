@@ -31,7 +31,7 @@ use crate::arch::LevelKind;
 use crate::diagnostic::{DiagnosticCode, SourceSpan};
 use crate::hir::check::across_lanes::{subgroup_owner, SubgroupOwner};
 use crate::syntax::expr::Expr;
-use crate::syntax::{ElementType, Span, Statement, Type};
+use crate::syntax::{ElementType, MemorySpace, Span, Statement, Type};
 
 /// The most f32 registers of a lane that the sums of one row of a subgroup take: a tile of 64 x
 /// 64 (`laneMatmulFragmentRegisters` in src/dialect/VxLowering.cpp).
@@ -409,6 +409,8 @@ impl crate::hir::TypeChecker<'_> {
         let walk = Walk {
             tiles,
             in_registers,
+            operands: &self.matmul_operands,
+            visible: desc.map_or(&[], |d| &d.visibility),
             gpu,
             block_lanes,
         };
@@ -463,6 +465,10 @@ fn count_lets(stmts: &[Statement], lets: &mut HashMap<String, usize>) {
 struct Walk<'a> {
     tiles: &'a HashMap<String, (ElementType, Vec<u64>)>,
     in_registers: &'a HashMap<String, (Span, String, Option<u64>)>,
+    /// The types of the operands of each `@`, by its position.
+    operands: &'a HashMap<Span, [Type; 2]>,
+    /// The memories that the GPU sees.
+    visible: &'a [MemorySpace],
     gpu: Gpu,
     block_lanes: u64,
 }
@@ -677,10 +683,11 @@ impl Walk<'_> {
             uses.not_taken(acc, m.at, NotTaken::Form);
             return;
         };
-        let multiplied = match (
-            self.tile(m.lhs, m.lhs_source),
-            self.tile(m.rhs, m.rhs_source),
-        ) {
+        let [lhs, rhs] = match self.operands.get(&m.at) {
+            Some([lhs, rhs]) => [Some(lhs), Some(rhs)],
+            None => [None, None],
+        };
+        let multiplied = match (self.tile(m.lhs_source, lhs), self.tile(m.rhs_source, rhs)) {
             (Some((a, [m_, k])), Some((b, [k2, n])))
                 if *elem == ElementType::F32 && m_ == rows && n == cols && k == k2 =>
             {
@@ -734,35 +741,34 @@ impl Walk<'_> {
         }
     }
 
-    /// The element type and the 2 sizes of the tile `e`: from `source`, its type before its `as
-    /// f32`, or for a tile `x` or the row `x[i]` of one, from the type of `x`.
-    fn tile(&self, e: &Expr, source: Option<&Type>) -> Option<(ElementType, [u64; 2])> {
-        if let Some(mut ty) = source {
-            while let Type::Borrow { inner, .. } = ty {
-                ty = inner;
-            }
-            if let Type::Tensor(elem, dims, _) = ty {
-                let sizes: Option<Vec<u64>> = dims
-                    .iter()
-                    .map(|d| d.literal().and_then(|v| v.parse::<u64>().ok()))
-                    .collect();
-                return match sizes.as_deref() {
-                    Some(&[m, k]) => Some((elem.clone(), [m, k])),
-                    _ => None,
-                };
-            }
+    /// The element type and the 2 sizes of an operand of a lane matmul: from `source`, its type
+    /// before its `as f32`, and otherwise from `operand`, its type. It is a tile in shared memory or
+    /// a tensor in the memory of the device, as `fitsSimdgroupMatrices` in
+    /// src/dialect/VxLowering.cpp asks. E6003 reports a tensor whose type names no memory.
+    fn tile(
+        &self,
+        source: Option<&Type>,
+        operand: Option<&Type>,
+    ) -> Option<(ElementType, [u64; 2])> {
+        let mut ty = source.or(operand)?;
+        while let Type::Borrow { inner, .. } = ty {
+            ty = inner;
         }
-        let (name, rows) = match e {
-            Expr::Identifier(id) => (id.name.as_ref(), false),
-            Expr::IndexAccess(ix) => match &*ix.base {
-                Expr::Identifier(id) => (id.name.as_ref(), true),
-                _ => return None,
-            },
-            _ => return None,
+        let Type::Tensor(elem, dims, place) = ty else {
+            return None;
         };
-        let (elem, sizes) = self.tiles.get(name)?;
-        match (rows, sizes.as_slice()) {
-            (false, [m, k]) | (true, [_, m, k]) => Some((elem.clone(), [*m, *k])),
+        if place
+            .as_ref()
+            .is_some_and(|p| !self.visible.contains(&p.space))
+        {
+            return None;
+        }
+        let sizes: Option<Vec<u64>> = dims
+            .iter()
+            .map(|d| d.literal().and_then(|v| v.parse::<u64>().ok()))
+            .collect();
+        match sizes?[..] {
+            [m, k] => Some((elem.clone(), [m, k])),
             _ => None,
         }
     }

@@ -395,6 +395,7 @@ pub(crate) struct CheckerSnapshot {
     traffic: TrafficSnapshot,
     lane_reductions: HashMap<crate::syntax::Span, u64>,
     lane_copies_out: HashMap<crate::syntax::Span, Vec<u64>>,
+    matmul_operands: HashMap<crate::syntax::Span, [Type; 2]>,
     block_register_tiles: Vec<(String, crate::syntax::Span, crate::syntax::Type)>,
     across_register_indices: Vec<(String, String, crate::syntax::Span)>,
 }
@@ -502,6 +503,7 @@ impl<'a> TypeChecker<'a> {
             traffic,
             lane_reductions,
             lane_copies_out,
+            matmul_operands,
             block_register_tiles,
             across_register_indices,
         } = self;
@@ -585,6 +587,7 @@ impl<'a> TypeChecker<'a> {
             traffic: TrafficSnapshot::capture(traffic, before.map(|b| &b.traffic)),
             lane_reductions: lane_reductions.clone(),
             lane_copies_out: lane_copies_out.clone(),
+            matmul_operands: matmul_operands.clone(),
             block_register_tiles: block_register_tiles.clone(),
             across_register_indices: across_register_indices.clone(),
         }
@@ -666,6 +669,7 @@ impl<'a> TypeChecker<'a> {
             traffic,
             lane_reductions,
             lane_copies_out,
+            matmul_operands,
             block_register_tiles,
             across_register_indices,
         } = snapshot;
@@ -743,6 +747,7 @@ impl<'a> TypeChecker<'a> {
         traffic.restore(&mut self.traffic);
         self.lane_reductions = lane_reductions;
         self.lane_copies_out = lane_copies_out;
+        self.matmul_operands = matmul_operands;
         self.block_register_tiles = block_register_tiles;
         self.across_register_indices = across_register_indices;
         self.seam.solver = solver;

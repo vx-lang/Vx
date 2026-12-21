@@ -10,18 +10,49 @@
 // then feed later lane loops and a final copy to HBM. No local memory is allocated, and
 // `lanes::schedule_barrier()` is dropped cleanly in PTX.
 //
+// `lanes::copy` ends with a barrier for the 32 lanes of the subgroup (`bar.warp.sync`), so the
+// code after it can read the copy. `lanes::scale_rows` ends with one too, so the code after it can
+// write the scales.
+//
 // RUN: env -u VX_GPU_CHIP vxc %s --host default --machine fleet/a100-80.vx --emit-ptx -o %t.ptx
-// RUN: FileCheck %s --check-prefix=PTX --implicit-check-not=local_depot --input-file=%t.ptx
+// RUN: FileCheck %s --check-prefix=PTX --implicit-check-not=local_depot --implicit-check-not=subgroup_schedule_barrier --input-file=%t.ptx
 // RUN: env -u VX_GPU_CHIP vxc %s --legacy-codegen --host default --machine fleet/a100-80.vx --emit-ptx -o %t.ast.ptx
-// RUN: FileCheck %s --check-prefix=PTX --implicit-check-not=local_depot --input-file=%t.ast.ptx
+// RUN: FileCheck %s --check-prefix=PTX --implicit-check-not=local_depot --implicit-check-not=subgroup_schedule_barrier --input-file=%t.ast.ptx
 // RUN: vxc %s --host default --machine fleet/a100-80.vx --run 2>&1 | FileCheck %s --check-prefix=OUT --implicit-check-not=Error
 // RUN: vxc %s --legacy-codegen --host default --machine fleet/a100-80.vx --run 2>&1 | FileCheck %s --check-prefix=OUT --implicit-check-not=Error
 //
 // PTX-LABEL: .entry reg_to_smem_and_hbm(
+// The copy to `ss` in the first pass of the `step` loop, and then in the second pass.
 // PTX: mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
-// PTX-NOT: subgroup_schedule_barrier
+// PTX: mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+// PTX: bar.warp.sync
+// PTX-NEXT: st.shared.v2.b32
+// PTX-NEXT: st.shared.v2.b32
+// PTX-NEXT: st.shared.v2.b32
+// PTX-NEXT: st.shared.v2.b32
+// PTX-NEXT: bar.warp.sync
+// PTX: mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+// PTX: mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+// PTX: mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+// PTX: mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+// PTX: bar.warp.sync
+// PTX-NEXT: st.shared.v2.b32
+// PTX-NEXT: st.shared.v2.b32
+// PTX-NEXT: st.shared.v2.b32
+// PTX-NEXT: st.shared.v2.b32
+// PTX-NEXT: bar.warp.sync
 //
-// OUT: {{^}}nvidia: 48 96{{$}}
+// PTX-LABEL: .entry scales_written_after_scale_rows(
+// PTX: mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+// PTX: mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+// PTX: ld.shared.b32
+// PTX: ld.shared.b32
+// PTX-NOT: st.shared
+// PTX: bar.warp.sync
+// The write of 1000.0 to `scale`.
+// PTX: st.shared.b32 {{.*}}, 1148846080;
+//
+// OUT: {{^}}nvidia: 48 96 scale: 34000 34000{{$}}
 
 pub fn reg_to_smem_and_hbm(out : &mut Tensor<f32, [16, 32], Memory::HBM>) -> void {
   spawn on(Topology::Device) {
@@ -75,11 +106,47 @@ pub fn reg_to_smem_and_hbm(out : &mut Tensor<f32, [16, 32], Memory::HBM>) -> voi
   return;
 }
 
+pub fn scales_written_after_scale_rows(out : &mut Tensor<f32, [16, 32], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let mut sa = unsafe { Tensor<f16, [2, 16, 16], Memory::SMEM>::uninit() };
+      let mut scale = unsafe { Tensor<f32, [2, 16], Memory::SMEM>::uninit() };
+      let mut acc = unsafe { Tensor<f32, [2, 16, 16], Memory::REG>::uninit() };
+      for sg in 0..2 across subgroups {
+        lanes::fill(&mut acc[sg], 1.0);
+        for l in 0..32 across lanes {
+          if l < 16 {
+            scale[sg][l] = 2.0;
+            for c in 0..16 {
+              sa[sg][l][c] = 1.0 as f16;
+            }
+          }
+        }
+        acc[sg] = acc[sg] + (sa[sg] as f32) @ (sa[sg] as f32);
+        lanes::scale_rows(&mut acc[sg], &scale[sg]);
+        for l in 0..32 across lanes {
+          if l < 16 {
+            scale[sg][l] = 1000.0;
+          }
+        }
+        lanes::scale_rows(&mut acc[sg], &scale[sg]);
+        lanes::copy(out, &acc[sg], [0, sg * 16]);
+      }
+    }
+  }
+  return;
+}
+
 fn main() -> i32 {
   let mut out = transfer(Tensor<f32, [16, 32]>::fill(0.0), Memory::HBM);
+  // sg=0: step 0 gives 16, step 1 gives 16 * 2 + 16 = 48; sg=1: 32 -> 32 * 2 + 32 = 96.
   reg_to_smem_and_hbm(&mut out);
   let h = transfer(out, Memory::CPU_DRAM);
-  // sg=0: step 0 gives 16, step 1 gives 16 * 2 + 16 = 48; sg=1: 32 -> 32 * 2 + 32 = 96.
-  println!("nvidia: {} {}", h[0][0] as i32, h[15][31] as i32);
+
+  let mut scale_out = transfer(Tensor<f32, [16, 32]>::fill(0.0), Memory::HBM);
+  scales_written_after_scale_rows(&mut scale_out);
+  let h_scale = transfer(scale_out, Memory::CPU_DRAM);
+  // (1 + 16) * 2 * 1000 = 34000.
+  println!("nvidia: {} {} scale: {} {}", h[0][0] as i32, h[15][31] as i32, h_scale[0][0] as i32, h_scale[15][31] as i32);
   return 0;
 }

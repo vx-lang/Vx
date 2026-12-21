@@ -7,8 +7,9 @@
 //===----------------------------------------------------------------------===//
 // Invalid uses of `lanes::schedule_barrier()`, non-uniform `match` arms around barriers,
 // `Memory::REG` subgroup tiles with too few rows, wrong row indices, capacity overflow on the
-// Apple GPU, overlapping copies to shared memory, and copies into another register tile are
-// refused at compile time.
+// Apple GPU, overlapping copies to shared memory, copies into another register tile, and matmuls of
+// a tensor in CPU memory or of a size that is not known at compile time are refused at compile
+// time.
 //
 // RUN: not vxc %s --host default --machine fleet/m4-uma.vx --action emit-mlir -o /dev/null 2>&1 | FileCheck %s --implicit-check-not=Error
 
@@ -262,6 +263,40 @@ pub fn reg_tile_shadowed_in_match(out : &mut Tensor<f32, [?, ?], Memory::HBM>, p
           _ => {},
         }
         lanes::copy(out, &acc[sg], [0, sg * 16]);
+      }
+    }
+  }
+  return;
+}
+
+// The GPU does not see CPU memory, so it cannot load `a` into its registers.
+pub fn matmul_of_a_tensor_in_cpu_memory(out : &mut Tensor<f32, [8, 16], Memory::HBM>, a : &Tensor<f32, [8, 16], Memory::CPU_DRAM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let b = unsafe { Tensor<f32, [2, 16, 8], Memory::SMEM>::uninit() };
+      let mut acc = unsafe { Tensor<f32, [2, 8, 8], Memory::REG>::uninit() };
+      for sg in 0..2 across subgroups {
+        lanes::fill(&mut acc[sg], 0.0);
+        // CHECK: Error[E6033] at {{.*}}.vx:[[@LINE+1]]:31: this use of `acc` needs it in memory
+        acc[sg] = acc[sg] + a @ b[sg];
+        lanes::copy(out, &acc[sg], [0, sg * 8]);
+      }
+    }
+  }
+  return;
+}
+
+// The matmul needs the number of columns of `a` at compile time.
+pub fn matmul_of_a_tensor_of_unknown_size(out : &mut Tensor<f32, [8, 16], Memory::HBM>, a : &Tensor<f32, [8, ?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let b = unsafe { Tensor<f32, [2, 16, 8], Memory::SMEM>::uninit() };
+      let mut acc = unsafe { Tensor<f32, [2, 8, 8], Memory::REG>::uninit() };
+      for sg in 0..2 across subgroups {
+        lanes::fill(&mut acc[sg], 0.0);
+        // CHECK: Error[E6033] at {{.*}}.vx:[[@LINE+1]]:31: this use of `acc` needs it in memory
+        acc[sg] = acc[sg] + a @ b[sg];
+        lanes::copy(out, &acc[sg], [0, sg * 8]);
       }
     }
   }

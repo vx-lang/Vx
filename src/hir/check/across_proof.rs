@@ -53,7 +53,7 @@ use crate::hir::comptime_interpreter::ComptimeInterpreter;
 use crate::hir::flatten::is_tensor_alloc_call;
 use crate::syntax::stmt::{AcrossClause, ForLoopStmt, Statement};
 use crate::syntax::types::{scalar_of, ElementType};
-use crate::syntax::{BinaryOp, Expr, LogicalOp, RelationalOp, Span, UnaryOp};
+use crate::syntax::{BinaryOp, Expr, LogicalOp, Pattern, RelationalOp, Span, UnaryOp};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -123,6 +123,9 @@ enum Binding {
     Value(Affine, Option<ElementType>),
     /// A tensor that the pass makes, so no other pass sees it.
     Tensor,
+    /// A name that a `match` arm binds, with the form and the type of its value when the proof
+    /// knows them. It can also name a tensor from outside the loop.
+    Arm(Option<Affine>, Option<ElementType>),
     /// Any other name of the pass.
     Other,
 }
@@ -554,8 +557,9 @@ impl Proof<'_> {
         }
     }
 
+    /// Whether `name` can name a tensor from outside the loop.
     fn outside(&self, name: &str) -> bool {
-        self.lookup(name).is_none()
+        matches!(self.lookup(name), None | Some(Binding::Arm(..)))
     }
 
     /// `atomic_fetch_add_..(count, i, k, ..)` of an integer, with a number `k` above 0 and an index
@@ -579,7 +583,7 @@ impl Proof<'_> {
             return None;
         }
         let tensor = crate::hir::check::atomic_contracts::passed_tensor(&fc.args[0])?;
-        if !self.outside(tensor) {
+        if self.lookup(tensor).is_some() {
             return None;
         }
         let index = self.affine(&fc.args[1])?;
@@ -944,7 +948,19 @@ impl Proof<'_> {
             Expr::Match(m) => {
                 self.expr(&m.expr);
                 for arm in &m.arms {
-                    self.block(&arm.body);
+                    self.scopes.push(HashMap::new());
+                    let mut names = Vec::new();
+                    crate::hir::check::control::pattern_names(&arm.pattern, &mut names);
+                    // `v => ..` binds the whole value, as `let v = ..` does. The proof does not
+                    // know the value of a name inside a variant.
+                    let whole = matches!(arm.pattern, Pattern::Identifier(..));
+                    let form = whole.then(|| self.affine(&m.expr)).flatten();
+                    let ty = whole.then(|| self.int_type(&m.expr)).flatten();
+                    for name in names {
+                        self.bind(name.as_ref(), Binding::Arm(form.clone(), ty.clone()));
+                    }
+                    self.stmts(&arm.body);
+                    self.scopes.pop();
                 }
             }
             Expr::UnsafeBlock(b) => {
@@ -1024,6 +1040,7 @@ impl Proof<'_> {
             Expr::Identifier(id) => match self.lookup(id.name.as_ref()) {
                 Some(Binding::Index { key, .. }) => Some(Affine::var(key.clone())),
                 Some(Binding::Value(a, _)) => Some(a.clone()),
+                Some(Binding::Arm(a, _)) => a.clone(),
                 Some(Binding::Tensor | Binding::Other) => None,
                 // From outside the loop: the same in every pass.
                 None => Some(Affine::var(format!("{}#outside", id.name))),
@@ -1036,7 +1053,7 @@ impl Proof<'_> {
                     return None;
                 };
                 let name = id.name.as_ref();
-                if !self.outside(name)
+                if self.lookup(name).is_some()
                     || !matches!(self.claims.get(name), Some((Claim::Distinct, _)))
                 {
                     return None;
@@ -1225,7 +1242,9 @@ impl Proof<'_> {
             Expr::AsCast(c) => scalar_of(&c.target_ty),
             Expr::UnaryOp(u) => self.int_type(&u.expr),
             Expr::Identifier(id) => match self.lookup(id.name.as_ref()) {
-                Some(Binding::Index { ty, .. } | Binding::Value(_, ty)) => ty.clone(),
+                Some(Binding::Index { ty, .. } | Binding::Value(_, ty) | Binding::Arm(_, ty)) => {
+                    ty.clone()
+                }
                 _ => None,
             },
             _ => None,
@@ -1251,7 +1270,8 @@ impl Proof<'_> {
             return None;
         };
         let name = id.name.as_ref();
-        if !self.outside(name) || !matches!(self.claims.get(name), Some((Claim::DisjointRanges, _)))
+        if self.lookup(name).is_some()
+            || !matches!(self.claims.get(name), Some((Claim::DisjointRanges, _)))
         {
             return None;
         }

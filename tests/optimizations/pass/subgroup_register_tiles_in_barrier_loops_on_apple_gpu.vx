@@ -284,8 +284,8 @@ pub fn scale_rows_after_matmul_keeps_subgroup_barrier(out : &mut Tensor<f32, [8,
             }
           }
         }
-        // `lanes::scale_rows` has no trailing barrier, so the barrier after the first matmul must
-        // stay before the lane loop overwrites `sa`.
+        // The lane loop overwrites `sa`, which the first matmul reads, so a barrier must stay between
+        // them. The barrier after the matmul stays, and `lanes::scale_rows` ends with one too.
         acc[sg] = acc[sg] + sa[sg] @ sb[sg];
         lanes::scale_rows(&mut acc[sg], &ms);
         for l in 0..32 across lanes {

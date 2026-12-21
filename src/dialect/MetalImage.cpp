@@ -21,6 +21,7 @@
 // - `index` is a 32-bit `int`. The runtime refuses a buffer of 2^31 elements
 //   or more, so no index can overflow.
 
+#include "RegisterTiles.h"
 #include "mlir/Conversion/AffineToStandard/AffineToStandard.h"
 #include "mlir/Conversion/ControlFlowToSCF/ControlFlowToSCF.h"
 #include "mlir/Conversion/SCFToControlFlow/SCFToControlFlow.h"
@@ -92,10 +93,6 @@ struct KernelInliner : public InlinerInterface {
            InlinerInterface::isLegalToInline(op, dest, wouldBeCloned, mapping);
   }
 };
-
-// The attribute of a lane matmul, fill or copy whose accumulator stays in
-// simdgroup matrices (src/dialect/VxLowering.cpp).
-constexpr StringLiteral simdgroupRegisters = "simdgroup_registers";
 
 // The threadgroup memory of a threadgroup on every Apple GPU (Metal Feature
 // Set Tables, "Maximum total threadgroup memory allocation").
@@ -220,6 +217,7 @@ private:
   bool laneFill(Operation *op);
   bool laneCopy(Operation *op);
   bool laneScaleRows(Operation *op);
+  void laneBarrier(Operation *op);
   bool atomicAt(Operation *op, Value ptr, Type t, Address &out);
   void acquireFence(const Address &a);
   bool ifOp(scf::IfOp op);
@@ -560,30 +558,14 @@ bool Printer::kernel(gpu::GPUFuncOp f) {
   // (`keepSimdgroupSumsInRegisters` in src/dialect/VxLowering.cpp).
   registerSums.clear();
   registerMemrefs.clear();
-  // The operand index holding the register tile of a `simdgroup_registers` op:
-  // operand 1 for `vx.lane_copy` (source), operand 0 for matmul, fill, scale.
-  auto registerTileIdx = [](Operation *o) -> unsigned {
-    return o->getName().getStringRef() == "vx.lane_copy" ? 1 : 0;
-  };
   f.walk([&](Operation *o) {
-    auto number = o->getAttrOfType<IntegerAttr>(simdgroupRegisters);
+    auto number = o->getAttrOfType<IntegerAttr>(vx::simdgroupRegistersAttr);
     if (!number)
       return;
-    Value tile = o->getOperand(registerTileIdx(o));
+    Value tile = o->getOperand(vx::accumulatorOperand(o));
     auto t = cast<MemRefType>(tile.getType());
     registerSums[number.getInt()] = {t.getDimSize(0) / 8, t.getDimSize(1) / 8};
   });
-  // Whether `val` is the register-tile operand of a `simdgroup_registers` op
-  // (not the destination of a copy, an input of a matmul, or a scale vector).
-  auto isRegisterOperand = [&](Operation *user, Value val) {
-    if (!user->hasAttr(simdgroupRegisters))
-      return false;
-    unsigned tileIdx = registerTileIdx(user);
-    return user->getOperand(tileIdx) == val &&
-           llvm::all_of(llvm::enumerate(user->getOperands()), [&](auto it) {
-             return it.index() == tileIdx || it.value() != val;
-           });
-  };
   // Whether only those ops use the memref `v`, through its views.
   std::function<bool(Value)> onlyInRegisters = [&](Value v) {
     for (Operation *user : v.getUsers()) {
@@ -603,7 +585,7 @@ bool Printer::kernel(gpu::GPUFuncOp f) {
           return false;
         continue;
       }
-      if (!isRegisterOperand(user, v))
+      if (!vx::usesTileInRegisters(user, [&](Value o) { return o == v; }))
         return false;
     }
     return true;
@@ -809,13 +791,13 @@ bool Printer::op(Operation *o) {
   if (o->getName().getStringRef() == "vx.lane_matmul")
     return laneMatmul(o);
   if (o->getName().getStringRef() == "vx.lane_fill" &&
-      o->hasAttr(simdgroupRegisters))
+      o->hasAttr(vx::simdgroupRegistersAttr))
     return laneFill(o);
   if (o->getName().getStringRef() == "vx.lane_copy" &&
-      o->hasAttr(simdgroupRegisters))
+      o->hasAttr(vx::simdgroupRegistersAttr))
     return laneCopy(o);
   if (o->getName().getStringRef() == "vx.lane_scale_rows" &&
-      o->hasAttr(simdgroupRegisters))
+      o->hasAttr(vx::simdgroupRegistersAttr))
     return laneScaleRows(o);
   if (o->getName().getStringRef() == "vx.subgroup_schedule_barrier") {
     // A hint: the threads of the SIMD-group meet here, and no memory waits.
@@ -853,19 +835,6 @@ template <typename Fn> static bool allInIfOrForRegions(Operation *op, Fn &&fn) {
   return true;
 }
 
-static Value stripViews(Value v) {
-  while (Operation *def = v.getDefiningOp()) {
-    if (auto meta = dyn_cast<memref::ExtractStridedMetadataOp>(def))
-      v = meta.getSource();
-    else if (isa<memref::CastOp, memref::MemorySpaceCastOp,
-                 memref::ReinterpretCastOp, memref::SubViewOp>(def))
-      v = def->getOperand(0);
-    else
-      break;
-  }
-  return v;
-}
-
 static bool isSharedMemorySpace(Attribute memSpace) {
   auto space = dyn_cast_or_null<IntegerAttr>(memSpace);
   return (space && space.getInt() == 3) ||
@@ -873,7 +842,7 @@ static bool isSharedMemorySpace(Attribute memSpace) {
 }
 
 static bool isPrivateAlloca(Value v) {
-  auto alloca = stripViews(v).getDefiningOp<memref::AllocaOp>();
+  auto alloca = vx::stripMemrefViews(v).getDefiningOp<memref::AllocaOp>();
   if (!alloca)
     return false;
   Attribute ms = alloca.getType().getMemorySpace();
@@ -884,7 +853,7 @@ static bool isPrivateAlloca(Value v) {
 }
 
 static bool isReadonlyDeviceArg(Value v, gpu::GPUFuncOp f) {
-  auto arg = dyn_cast<BlockArgument>(stripViews(v));
+  auto arg = dyn_cast<BlockArgument>(vx::stripMemrefViews(v));
   if (!f || !arg || arg.getOwner() != &f.getBody().front())
     return false;
   auto access = f->getAttrOfType<ArrayAttr>("vx.arg_access");
@@ -894,7 +863,7 @@ static bool isReadonlyDeviceArg(Value v, gpu::GPUFuncOp f) {
 }
 
 static std::optional<StringRef> sharedGlobalName(Value v) {
-  auto get = stripViews(v).getDefiningOp<memref::GetGlobalOp>();
+  auto get = vx::stripMemrefViews(v).getDefiningOp<memref::GetGlobalOp>();
   if (!get || !isSharedMemorySpace(get.getType().getMemorySpace()))
     return std::nullopt;
   return get.getName();
@@ -964,7 +933,7 @@ bool Printer::laneMatmul(Operation *o) {
                    "SIMD-groups of an Apple GPU cannot split");
   // With `simdgroup_registers`, the pieces of the result are the matrices of
   // the kernel that hold the accumulator, and they stay there.
-  auto number = o->getAttrOfType<IntegerAttr>(simdgroupRegisters);
+  auto number = o->getAttrOfType<IntegerAttr>(vx::simdgroupRegistersAttr);
   View tiles[3];
   std::string matrix[3], stride[3];
   for (unsigned k = number ? 1 : 0; k < 3; ++k) {
@@ -1063,7 +1032,7 @@ bool Printer::laneMatmul(Operation *o) {
 // A `vx.lane_fill` of an accumulator in simdgroup matrices: each element of
 // each piece gets the value. (`simdgroup_float8x8(v)` sets only the diagonal.)
 bool Printer::laneFill(Operation *o) {
-  auto number = o->getAttrOfType<IntegerAttr>(simdgroupRegisters);
+  auto number = o->getAttrOfType<IntegerAttr>(vx::simdgroupRegistersAttr);
   auto pieces = registerSums[number.getInt()];
   std::string sums = "vx_sums" + std::to_string(number.getInt());
   int64_t count = pieces.first * pieces.second;
@@ -1084,7 +1053,7 @@ bool Printer::laneFill(Operation *o) {
 // tests/optimizations/pass/lane_matmul_sums_stay_in_simdgroup_matrices.vx
 // checks. Then the lanes wait, as after the copy that the lowering expands.
 bool Printer::laneCopy(Operation *o) {
-  auto number = o->getAttrOfType<IntegerAttr>(simdgroupRegisters);
+  auto number = o->getAttrOfType<IntegerAttr>(vx::simdgroupRegistersAttr);
   auto pieces = registerSums[number.getInt()];
   std::string sums = "vx_sums" + std::to_string(number.getInt());
   View dst;
@@ -1126,23 +1095,28 @@ bool Printer::laneCopy(Operation *o) {
   line() << "  }\n";
   --depth;
   line() << "}\n";
-  if (o->hasAttr("subgroup")) {
-    if (!followedByBlockBarrier(o))
-      line() << "simdgroup_barrier(mem_flags::mem_device | "
-                "mem_flags::mem_threadgroup);\n";
-  } else {
+  laneBarrier(o);
+  return true;
+}
+
+// The end of a lane op that touches memory: the lanes of the subgroup or of the
+// block wait for each other. A block barrier right after a subgroup op does
+// this too.
+void Printer::laneBarrier(Operation *o) {
+  if (!o->hasAttr("subgroup"))
     line() << "threadgroup_barrier(mem_flags::mem_device | "
               "mem_flags::mem_threadgroup);\n";
-  }
-  return true;
+  else if (!followedByBlockBarrier(o))
+    line() << "simdgroup_barrier(mem_flags::mem_device | "
+              "mem_flags::mem_threadgroup);\n";
 }
 
 // A `vx.lane_scale_rows` of an accumulator in simdgroup matrices: each lane
 // multiplies its 2 elements of each piece by the scale of their row. They are
-// in row (l / 16) * 4 + (l / 2) % 4 of the piece, as in `laneCopy`. The
-// elements stay in the lane, so the lanes need not wait.
+// in row (l / 16) * 4 + (l / 2) % 4 of the piece, as in `laneCopy`. Then the
+// lanes wait, because the code after this may write the scales.
 bool Printer::laneScaleRows(Operation *o) {
-  auto number = o->getAttrOfType<IntegerAttr>(simdgroupRegisters);
+  auto number = o->getAttrOfType<IntegerAttr>(vx::simdgroupRegistersAttr);
   auto pieces = registerSums[number.getInt()];
   std::string sums = "vx_sums" + std::to_string(number.getInt());
   View scale;
@@ -1171,6 +1145,7 @@ bool Printer::laneScaleRows(Operation *o) {
   line() << "}\n";
   --depth;
   line() << "}\n";
+  laneBarrier(o);
   return true;
 }
 
@@ -3091,7 +3066,7 @@ static void splitSharedOffsets(gpu::GPUModuleOp m) {
 
     Value source = rc ? rc.getSource() : memref->get();
     int64_t size = 1;
-    Value root = stripViews(source);
+    Value root = vx::stripMemrefViews(source);
     if (auto rootTy = dyn_cast<MemRefType>(root.getType());
         rootTy && rootTy.hasStaticShape() && rootTy.getNumElements() > 0)
       size = rootTy.getNumElements();

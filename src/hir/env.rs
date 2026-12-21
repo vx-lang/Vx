@@ -1039,6 +1039,8 @@ pub struct TypeChecker<'a> {
     /// The shape of the tile of each `lanes::copy` out of shared memory, by the position of its
     /// call.
     pub(crate) lane_copies_out: HashMap<crate::syntax::Span, Vec<u64>>,
+    /// The types of the two operands of each `@` in a device region, by the position of the `@`.
+    pub(crate) matmul_operands: HashMap<crate::syntax::Span, [crate::syntax::Type; 2]>,
     /// The tensors in a `scope: thread` space that the code of a block makes outside its lane
     /// loops, with the position of each `let` and the type of the tensor. Each one must be a tile
     /// of sums that stays in the registers of the subgroups (check/subgroup_registers.rs).
@@ -1172,6 +1174,7 @@ impl<'a> TypeChecker<'a> {
             traffic: Default::default(),
             lane_reductions: HashMap::new(),
             lane_copies_out: HashMap::new(),
+            matmul_operands: HashMap::new(),
             block_register_tiles: Vec::new(),
             across_register_indices: Vec::new(),
         }
@@ -2625,6 +2628,7 @@ impl<'a> TypeChecker<'a> {
         let prev_placements = std::mem::take(&mut self.traffic.memory_placements);
         let prev_lane_reductions = std::mem::take(&mut self.lane_reductions);
         let prev_lane_copies_out = std::mem::take(&mut self.lane_copies_out);
+        let prev_matmul_operands = std::mem::take(&mut self.matmul_operands);
         let prev_block_register_tiles = std::mem::take(&mut self.block_register_tiles);
         let prev_across_register_indices = std::mem::take(&mut self.across_register_indices);
         // A callee checked from inside a caller's `tasks` block is not in that block.
@@ -2948,6 +2952,7 @@ impl<'a> TypeChecker<'a> {
         self.traffic.memory_placements = prev_placements;
         self.lane_reductions = prev_lane_reductions;
         self.lane_copies_out = prev_lane_copies_out;
+        self.matmul_operands = prev_matmul_operands;
         self.block_register_tiles = prev_block_register_tiles;
         self.across_register_indices = prev_across_register_indices;
         self.traffic.call_sites = prev_call_sites;

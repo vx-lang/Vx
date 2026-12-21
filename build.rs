@@ -757,6 +757,7 @@ fn main() {
         assert!(status.success(), "mlir-tblgen {generator} failed");
     }
     println!("cargo:rerun-if-changed=src/dialect/SpirvKernelArgs.h");
+    println!("cargo:rerun-if-changed=src/dialect/RegisterTiles.h");
 
     // The SPIR-V device image is written by LLVM's SPIR-V code generator, and the functions
     // that register it exist only in an LLVM built with that target. The LLVM that
