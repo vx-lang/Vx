@@ -575,7 +575,7 @@ impl InferLocals {
 
 fn push_unknown_pattern_bindings(pat: &crate::syntax::Pattern, locals: &mut InferLocals) {
     match pat {
-        crate::syntax::Pattern::Identifier(n) => locals.push(n.clone(), None, None),
+        crate::syntax::Pattern::Identifier(n, _) => locals.push(n.clone(), None, None),
         crate::syntax::Pattern::EnumVariant {
             payload: Some(pats),
             ..
@@ -2923,7 +2923,7 @@ impl<'r> Lowerer<'r> {
             crate::syntax::Pattern::Wildcard
             | crate::syntax::Pattern::Literal(_)
             | crate::syntax::Pattern::EnumVariant { payload: None, .. } => {}
-            crate::syntax::Pattern::Identifier(n) => {
+            crate::syntax::Pattern::Identifier(n, _) => {
                 locals.push(n.clone(), subj_lty.cloned(), subj_ast.cloned());
             }
             crate::syntax::Pattern::EnumVariant {
@@ -2950,7 +2950,7 @@ impl<'r> Lowerer<'r> {
                     )
                 })();
                 for (idx, pat) in pats.iter().enumerate() {
-                    let crate::syntax::Pattern::Identifier(n) = pat else {
+                    let crate::syntax::Pattern::Identifier(n, _) = pat else {
                         push_unknown_pattern_bindings(pat, locals);
                         continue;
                     };
@@ -3249,7 +3249,7 @@ impl<'r> Lowerer<'r> {
             crate::syntax::Pattern::Wildcard
             | crate::syntax::Pattern::Literal(_)
             | crate::syntax::Pattern::EnumVariant { payload: None, .. } => {}
-            crate::syntax::Pattern::Identifier(n) => {
+            crate::syntax::Pattern::Identifier(n, _) => {
                 locals.push(n.clone(), None, subj_ast.cloned());
             }
             crate::syntax::Pattern::EnumVariant {
@@ -3276,7 +3276,7 @@ impl<'r> Lowerer<'r> {
                     )
                 })();
                 for (idx, pat) in pats.iter().enumerate() {
-                    let crate::syntax::Pattern::Identifier(n) = pat else {
+                    let crate::syntax::Pattern::Identifier(n, _) = pat else {
                         push_unknown_pattern_bindings(pat, locals);
                         continue;
                     };
@@ -3668,7 +3668,7 @@ impl<'r> Lowerer<'r> {
         let binds_only = m.arms.iter().all(|arm| {
             matches!(
                 arm.pattern,
-                crate::syntax::Pattern::Wildcard | crate::syntax::Pattern::Identifier(_)
+                crate::syntax::Pattern::Wildcard | crate::syntax::Pattern::Identifier(_, _)
             )
         });
         // The arms compare the subject with `==`: an enum tag, a number, or a `bool`.
@@ -3785,7 +3785,7 @@ impl<'r> Lowerer<'r> {
                     break;
                 }
                 // An identifier arm is the default with the subject bound under the name.
-                crate::syntax::Pattern::Identifier(name) => {
+                crate::syntax::Pattern::Identifier(name, _) => {
                     self.note_shadow(name);
                     self.scope.insert(name.clone(), Binding::Reg(subj.clone()));
                     self.lower_match_arm(&arm.body, result)?;
@@ -3928,7 +3928,7 @@ impl<'r> Lowerer<'r> {
                     let takes_variant = payload_pats.iter().flatten().all(|p| {
                         matches!(
                             p,
-                            crate::syntax::Pattern::Identifier(_)
+                            crate::syntax::Pattern::Identifier(_, _)
                                 | crate::syntax::Pattern::Wildcard
                         )
                     });
@@ -3968,7 +3968,7 @@ impl<'r> Lowerer<'r> {
                                 .expect("the pattern has more names than the variant has payloads")
                                 .substitute(&generic_args);
                             if crate::syntax::is_void_ty(&payload_type) {
-                                if let crate::syntax::Pattern::Identifier(pname) = pat {
+                                if let crate::syntax::Pattern::Identifier(pname, _) = pat {
                                     let placeholder = self.emit_value(
                                         Opcode::Const,
                                         Register(0),
@@ -3984,7 +3984,7 @@ impl<'r> Lowerer<'r> {
                             }
                             let payload_field = field;
                             field += 1;
-                            if let crate::syntax::Pattern::Identifier(pname) = pat {
+                            if let crate::syntax::Pattern::Identifier(pname, _) = pat {
                                 let payloads = self.agg_layouts[layout_index]
                                     .variant_payloads
                                     .get(ordinal as usize)
@@ -4086,7 +4086,7 @@ impl<'r> Lowerer<'r> {
                 }
                 // The default with the subject under the name. The checker writes one for a `_`
                 // that must drop the payloads that the other arms did not take.
-                crate::syntax::Pattern::Identifier(name) => {
+                crate::syntax::Pattern::Identifier(name, _) => {
                     self.note_shadow(name);
                     self.ast_types.insert(name.clone(), enum_ty.clone());
                     self.scope.insert(
@@ -9498,7 +9498,7 @@ fn overlap_clauses(func: &Function, mutated: &HashSet<Symbol>) -> Vec<(Symbol, S
 pub(crate) fn binds_name(stmts: &[Statement], name: &Symbol) -> bool {
     fn in_pattern(p: &crate::syntax::Pattern, name: &Symbol) -> bool {
         match p {
-            crate::syntax::Pattern::Identifier(n) => n == name,
+            crate::syntax::Pattern::Identifier(n, _) => n == name,
             crate::syntax::Pattern::EnumVariant {
                 payload: Some(parts),
                 ..

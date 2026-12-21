@@ -220,7 +220,7 @@ impl<'a> TypeChecker<'a> {
         let mut outer_reference_bindings = HashSet::new();
         let mut outer_callable_bindings = HashSet::new();
         for scope in &self.scopes {
-            for (name, (ty, _)) in scope {
+            for (name, crate::hir::env::ScopeVar { ty: (ty, _), .. }) in scope {
                 outer_bindings.insert(name.clone());
                 if self.type_can_carry_mut_reference(ty) {
                     outer_reference_bindings.insert(name.clone());
@@ -825,6 +825,7 @@ impl<'a> TypeChecker<'a> {
     /// binding's reference provenance (#243), and register an equality constraint for an immutable.
     pub(crate) fn check_let_decl_stmt(&mut self, decl: &mut LetDeclStmt, consume: bool) {
         let LetDeclStmt {
+            local,
             name,
             is_mut: _is_mut,
             ty_ann,
@@ -964,7 +965,7 @@ impl<'a> TypeChecker<'a> {
                 self.place_for_let(name, ann, &context, span);
             }
             self.shadow_borrows(name);
-            self.insert(name.to_string(), ann.clone());
+            self.insert_local(name.to_string(), ann.clone(), *local);
             ann.clone()
         } else {
             // A placement is in the type whether or not the binding repeats it as an annotation,
@@ -991,7 +992,7 @@ impl<'a> TypeChecker<'a> {
                 },
                 other => other,
             };
-            self.insert(name.to_string(), held);
+            self.insert_local(name.to_string(), held, *local);
             let depth = self.current_scope_depth();
             if from_literal {
                 self.literal_typed_lets.insert(name.to_string(), depth);
@@ -1121,6 +1122,7 @@ impl<'a> TypeChecker<'a> {
         };
         if matches!(value, Expr::StructInit(_)) {
             let place = Expr::Identifier(IdentifierExpr {
+                local: None,
                 name: name.clone(),
                 span: Span::default(),
             });
@@ -1135,6 +1137,7 @@ impl<'a> TypeChecker<'a> {
             let names = HashMap::from([(
                 from.clone(),
                 Expr::Identifier(IdentifierExpr {
+                    local: None,
                     name: name.clone(),
                     span: Span::default(),
                 }),
@@ -1156,6 +1159,7 @@ impl<'a> TypeChecker<'a> {
             let read_before_a_change = self.variables_read_before_a_change(&value);
             if recorded && !changes_an_argument && read_before_a_change.is_empty() {
                 let id_expr = Expr::Identifier(IdentifierExpr {
+                    local: None,
                     name: name.clone(),
                     span: Span::default(),
                 });
@@ -1372,6 +1376,7 @@ impl<'a> TypeChecker<'a> {
     /// call read before a call in an argument changed it.
     fn keep_call_result_ensures(&mut self, name: &crate::symbol::Symbol, value: &Expr) {
         let place = Expr::Identifier(IdentifierExpr {
+            local: None,
             name: name.clone(),
             span: Span::default(),
         });
@@ -1398,6 +1403,7 @@ impl<'a> TypeChecker<'a> {
         let mut names = self
             .callee_extent_values(params, &call.args, &mut |extent| {
                 Expr::Identifier(IdentifierExpr {
+                    local: None,
                     name: format!("$extent_{name}_{extent}").into(),
                     span: Span::default(),
                 })
@@ -1470,6 +1476,7 @@ impl<'a> TypeChecker<'a> {
                     let literal = std::mem::replace(
                         &mut *f.iterable,
                         Expr::Identifier(syntax::expr::IdentifierExpr {
+                            local: None,
                             name: name.as_str().into(),
                             span,
                         }),
@@ -1498,6 +1505,7 @@ impl<'a> TypeChecker<'a> {
 
     fn check_for_loop_stmt(&mut self, floop: &mut ForLoopStmt, consume: bool, return_type: &Type) {
         let ForLoopStmt {
+            local,
             iter,
             iterable,
             invariants,
@@ -1555,6 +1563,7 @@ impl<'a> TypeChecker<'a> {
                 let index = format!("$for_index_{}_{}", loop_span.line, loop_span.column);
                 let name = |n: &str| {
                     Expr::Identifier(syntax::expr::IdentifierExpr {
+                        local: None,
                         name: n.into(),
                         span: loop_span,
                     })
@@ -1565,16 +1574,11 @@ impl<'a> TypeChecker<'a> {
                     loop_span,
                 ));
                 let len = Self::method_call_on(Expr::Identifier(id.clone()), "len", loop_span);
-                body.insert(
-                    0,
-                    Statement::LetDecl(syntax::stmt::LetDeclStmt::new(
-                        iter.clone(),
-                        false,
-                        None,
-                        item,
-                        loop_span,
-                    )),
-                );
+                let mut item_let =
+                    syntax::stmt::LetDeclStmt::new(iter.clone(), false, None, item, loop_span);
+                // The program's loop variable is now this `let`.
+                item_let.local = local.take();
+                body.insert(0, Statement::LetDecl(item_let));
                 **iterable = Expr::Range(syntax::expr::RangeExpr::new(
                     Box::new(Expr::Number(syntax::expr::NumberExpr::new(
                         "0".to_string(),
@@ -1763,9 +1767,9 @@ impl<'a> TypeChecker<'a> {
         }
 
         if next_fn.is_some() {
-            self.drops_bind_loop_item(iter, body, &iter_ty);
+            self.drops_bind_loop_item(iter, local, body, &iter_ty);
         }
-        self.insert(iter.clone(), iter_ty); // Still assuming i64 for most things, but it works for our current test cases.
+        self.insert_local(iter.clone(), iter_ty, *local); // Still assuming i64 for most things, but it works for our current test cases.
 
         // A range loop constrains its induction variable: `for i in a..b` gives
         // `a <= i && i < b` for the body. Recorded as prover facts so bounds obligations
@@ -1786,6 +1790,7 @@ impl<'a> TypeChecker<'a> {
                 && !crate::hir::check::raw::expr_mentions(bound, iter)
         };
         let iter_expr = Expr::Identifier(syntax::expr::IdentifierExpr {
+            local: None,
             name: iter.clone().into(),
             span: Span::default(),
         });
@@ -2115,7 +2120,7 @@ impl<'a> TypeChecker<'a> {
             // In the order of the names, so that each run gives the same names and queries.
             let mut names: Vec<_> = scope.iter().collect();
             names.sort_by(|a, b| a.0.as_ref().cmp(b.0.as_ref()));
-            for (name, (ty, _)) in names {
+            for (name, crate::hir::env::ScopeVar { ty: (ty, _), .. }) in names {
                 let new_name = format!("$body_{}", body_values.len()).into();
                 body_values.push(match ty {
                     Type::Scalar(e) if e.int_bits().is_some() && *e != ElementType::Bool => {
@@ -2126,6 +2131,7 @@ impl<'a> TypeChecker<'a> {
                 renamed.insert(
                     name.clone(),
                     Expr::Identifier(syntax::expr::IdentifierExpr {
+                        local: None,
                         name: new_name,
                         span: Span::default(),
                     }),
@@ -2137,6 +2143,7 @@ impl<'a> TypeChecker<'a> {
             Some((var, Some(next))) if !lp.hides_the_variable => {
                 Some(Expr::RelationalOp(RelationalOpExpr {
                     lhs: Box::new(Expr::Identifier(syntax::expr::IdentifierExpr {
+                        local: None,
                         name: var.clone(),
                         span: Span::default(),
                     })),
@@ -2394,6 +2401,7 @@ impl<'a> TypeChecker<'a> {
         let name: crate::symbol::Symbol = format!("$end_{}", self.end_values.len()).into();
         self.end_values.push(int);
         let named = Expr::Identifier(IdentifierExpr {
+            local: None,
             name: name.clone(),
             span: Span::default(),
         });
@@ -2426,6 +2434,7 @@ impl<'a> TypeChecker<'a> {
         let name = format!("$exit_{}", self.exit_values.len());
         self.exit_values.push(int);
         Some(Expr::Identifier(syntax::expr::IdentifierExpr {
+            local: None,
             name: name.into(),
             span: Span::default(),
         }))
@@ -3417,7 +3426,11 @@ impl<'a> TypeChecker<'a> {
         // An assignment the evaluator cannot compute makes the variable unknown rather than
         // leaving the previous value behind, which later reads would report as a certainty.
         match lhs {
-            Expr::Identifier(IdentifierExpr { name, span: _ }) => {
+            Expr::Identifier(IdentifierExpr {
+                local: _,
+                name,
+                span: _,
+            }) => {
                 let new_val = self.eval_expr(&assigned, &self.consteval_values_for(&assigned));
                 if let Some(scope) = self.consteval_scope_of(name.as_ref()) {
                     match new_val {
@@ -3661,7 +3674,11 @@ impl<'a> TypeChecker<'a> {
     /// The variable a place expression writes through: `a` for `a`, `a[i]` and `a[i][j]`.
     pub(crate) fn place_root(expr: &Expr) -> Option<&crate::symbol::Symbol> {
         match expr {
-            Expr::Identifier(IdentifierExpr { name, span: _ }) => Some(name),
+            Expr::Identifier(IdentifierExpr {
+                local: _,
+                name,
+                span: _,
+            }) => Some(name),
             Expr::IndexAccess(IndexAccessExpr { base, .. }) => Self::place_root(base),
             _ => None,
         }
@@ -3809,6 +3826,7 @@ impl<'a> TypeChecker<'a> {
         // Each `ensures` must hold here, from what is known on this path, with `return` standing
         // for this value.
         let return_ident = Expr::Identifier(IdentifierExpr {
+            local: None,
             name: "return".to_string().into(),
             span: *span,
         });
@@ -3974,6 +3992,7 @@ impl<'a> TypeChecker<'a> {
             }
             Expr::FunctionCall(c) => {
                 let result = Expr::Identifier(IdentifierExpr {
+                    local: None,
                     name: format!("$call_{}", calls.count).into(),
                     span: c.span,
                 });
@@ -4067,6 +4086,7 @@ impl<'a> TypeChecker<'a> {
                     let mut names = self
                         .callee_extent_values(params, &c.args, &mut |extent| {
                             Expr::Identifier(IdentifierExpr {
+                                local: None,
                                 name: format!("$extent_{call_index}_{extent}").into(),
                                 span: c.span,
                             })
@@ -4994,14 +5014,22 @@ impl<'a> TypeChecker<'a> {
                         .is_some(),
                 ))
             }
-            Expr::Identifier(IdentifierExpr { name: n, span: _ }) if n.as_ref() == "true" => {
-                Some(Value::Bool(true))
-            }
-            Expr::Identifier(IdentifierExpr { name: n, span: _ }) if n.as_ref() == "false" => {
-                Some(Value::Bool(false))
-            }
+            Expr::Identifier(IdentifierExpr {
+                local: _,
+                name: n,
+                span: _,
+            }) if n.as_ref() == "true" => Some(Value::Bool(true)),
+            Expr::Identifier(IdentifierExpr {
+                local: _,
+                name: n,
+                span: _,
+            }) if n.as_ref() == "false" => Some(Value::Bool(false)),
 
-            Expr::Identifier(IdentifierExpr { name: n, span: _ }) => env.get(n.as_ref()).cloned(),
+            Expr::Identifier(IdentifierExpr {
+                local: _,
+                name: n,
+                span: _,
+            }) => env.get(n.as_ref()).cloned(),
             Expr::BinaryOp(BinaryOpExpr {
                 lhs,
                 op,
@@ -5299,7 +5327,12 @@ impl<'a> TypeChecker<'a> {
                 }) => &**expr,
                 other => other,
             };
-            if let Expr::Identifier(IdentifierExpr { name, span: _ }) = place {
+            if let Expr::Identifier(IdentifierExpr {
+                local: _,
+                name,
+                span: _,
+            }) = place
+            {
                 borrowed.push((i, name.clone()));
             }
         }
@@ -5439,7 +5472,12 @@ impl<'a> TypeChecker<'a> {
         args: &[Expr],
         env: &HashMap<crate::symbol::Symbol, Value>,
     ) -> Option<Value> {
-        let Expr::Identifier(IdentifierExpr { name, span: _ }) = callee else {
+        let Expr::Identifier(IdentifierExpr {
+            local: _,
+            name,
+            span: _,
+        }) = callee
+        else {
             return None;
         };
         let func = self.closure_call_body(name.as_ref())?;
@@ -5671,6 +5709,7 @@ impl<'a> TypeChecker<'a> {
     ) -> EvalFlow {
         match stmt {
             Statement::LetDecl(LetDeclStmt {
+                local: _,
                 name,
                 is_mut: _,
                 ty_ann: _,
@@ -5686,7 +5725,12 @@ impl<'a> TypeChecker<'a> {
                 EvalFlow::Normal
             }
             Statement::Assign(AssignStmt {
-                lhs: Expr::Identifier(IdentifierExpr { name, span: _ }),
+                lhs:
+                    Expr::Identifier(IdentifierExpr {
+                        local: _,
+                        name,
+                        span: _,
+                    }),
                 rhs,
                 ..
             }) => {
@@ -5742,6 +5786,7 @@ impl<'a> TypeChecker<'a> {
                 EvalFlow::Return(expr.as_ref().and_then(|e| self.eval_expr(e, env)))
             }
             Statement::ForLoop(ForLoopStmt {
+                local: _,
                 iter,
                 iterable,
                 invariants: _,

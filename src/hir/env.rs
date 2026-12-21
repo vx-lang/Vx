@@ -823,10 +823,18 @@ pub(crate) struct UnrollCandidate {
     pub(crate) across: bool,
 }
 
+/// A variable in a scope of the checker: its type and topology, and the local it is.
+#[derive(Debug, Clone)]
+pub(crate) struct ScopeVar {
+    pub(crate) ty: (Type, Topology),
+    /// `None` for a variable that the checker made, until it gives such variables IDs.
+    pub(crate) local: Option<crate::syntax::LocalId>,
+}
+
 pub struct TypeChecker<'a> {
     pub worker: &'a mut crate::session::LocalWorkerState,
     pub env: &'a GlobalAstEnv<'a>,
-    pub(crate) scopes: Vec<HashMap<crate::symbol::Symbol, (Type, Topology)>>,
+    pub(crate) scopes: Vec<HashMap<crate::symbol::Symbol, ScopeVar>>,
     pub allow_cross_topology: bool,
     /// `vxc --print-borrow-clauses`: print the borrow clauses that the checker can prove for each
     /// function of this file.
@@ -1226,7 +1234,7 @@ impl<'a> TypeChecker<'a> {
             // integer variable keeps its facts under a new name. Then one pass over the facts
             // ends the other facts about every variable of the scope.
             if !vars.is_empty() {
-                self.rename_the_integers_of_a_scope(vars.iter().map(|(n, (ty, _))| (n, ty)));
+                self.rename_the_integers_of_a_scope(vars.iter().map(|(n, v)| (n, &v.ty.0)));
                 self.forget_value_facts_naming_any(|n| vars.contains_key(n));
             }
             declared_here = vars.into_keys().collect();
@@ -1260,7 +1268,7 @@ impl<'a> TypeChecker<'a> {
     /// The depth to which a borrow held by `name` lasts: one past the innermost scope that
     /// declares `name`, or the depth of a `let` that declares it once its value is checked.
     pub(crate) fn holder_depth(
-        scopes: &[HashMap<crate::symbol::Symbol, (Type, Topology)>],
+        scopes: &[HashMap<crate::symbol::Symbol, ScopeVar>],
         pending_lets: &[(String, usize)],
         name: &str,
     ) -> Option<usize> {
@@ -1396,6 +1404,11 @@ impl<'a> TypeChecker<'a> {
     }
 
     pub fn insert(&mut self, name: String, ty: Type) {
+        self.insert_local(name, ty, None);
+    }
+
+    /// Declares `name` as the local `local`, which a binder in the program holds.
+    pub fn insert_local(&mut self, name: String, ty: Type, local: Option<crate::syntax::LocalId>) {
         self.refuse_a_variable_with_an_extent_name(&name);
         self.rename_a_hidden_parameter(&name);
         // A new variable of this name: a move of the old one, or of its fields, says nothing
@@ -1411,7 +1424,8 @@ impl<'a> TypeChecker<'a> {
         self.forget_value_facts_about(&name);
         let current_top = self.active_topology.clone();
         if let Some(scope) = self.scopes.last_mut() {
-            scope.insert(name.into(), (ty, current_top));
+            let ty = (ty, current_top);
+            scope.insert(name.into(), ScopeVar { ty, local });
         }
     }
 
@@ -1874,8 +1888,8 @@ impl<'a> TypeChecker<'a> {
 
     pub fn lookup(&self, name: &str) -> Option<&(Type, Topology)> {
         for scope in self.scopes.iter().rev() {
-            if let Some(ty) = scope.get(name) {
-                return Some(ty);
+            if let Some(var) = scope.get(name) {
+                return Some(&var.ty);
             }
         }
         None
@@ -1883,7 +1897,7 @@ impl<'a> TypeChecker<'a> {
 
     pub fn lookup_with_depth(&self, name: &str) -> Option<(&Type, &Topology, usize)> {
         for (i, scope) in self.scopes.iter().enumerate().rev() {
-            if let Some((ty, top)) = scope.get(name) {
+            if let Some(ScopeVar { ty: (ty, top), .. }) = scope.get(name) {
                 return Some((ty, top, i));
             }
         }
@@ -2372,6 +2386,7 @@ impl<'a> TypeChecker<'a> {
             .collect();
 
         Some(Function {
+            locals: generic_func.locals.clone(),
             is_unsafe: generic_func.is_unsafe,
             visibility: generic_func.visibility,
             exported: generic_func.exported,
@@ -2694,14 +2709,14 @@ impl<'a> TypeChecker<'a> {
         let prev_drops = std::mem::take(&mut self.borrow.drops);
         // The extent names of a caller do not reach the body of a function that it calls.
         let prev_extent_homes = std::mem::take(&mut self.extent_homes);
-        for (name, ty) in &func.params {
-            self.insert(name.to_string(), ty.clone());
+        for (i, (name, ty)) in func.params.iter().enumerate() {
+            self.insert_local(name.to_string(), ty.clone(), func.param_local(i));
             // A token that the caller passes must be waited by the function.
             self.note_token_let(name, func.span);
             self.borrow.current_params.insert(name.clone(), ty.clone());
             self.set_mutable(name.as_ref(), func.mut_params.contains(name));
         }
-        self.declare_extent_names(&func.params);
+        self.declare_extent_names(func);
         // Inside a transfer lowering, the raw:: primitives may only touch tiles the
         // transfer was given -- record the parameter names they are allowed to name.
         if self.seam.lowering_edge.is_some() {

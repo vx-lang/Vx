@@ -2526,6 +2526,7 @@ impl CompilerDriver {
                 }
             }
             let synth = crate::syntax::Function {
+                locals: Vec::new(),
                 is_unsafe: false,
                 // The level the library gave the function, so that a private one gets internal
                 // linkage and the others stay hidden.

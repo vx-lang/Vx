@@ -40,7 +40,7 @@ enum ComptimeFold {
 /// The names that `pattern` binds, in order.
 pub(crate) fn pattern_names(pattern: &Pattern, out: &mut Vec<crate::symbol::Symbol>) {
     match pattern {
-        Pattern::Identifier(n) => out.push(n.clone()),
+        Pattern::Identifier(n, _) => out.push(n.clone()),
         Pattern::EnumVariant {
             payload: Some(parts),
             ..
@@ -399,6 +399,7 @@ impl<'a> TypeChecker<'a> {
                 span: *span,
             })),
             Value::Bool(b) => Some(Expr::Identifier(IdentifierExpr {
+                local: None,
                 name: if *b { "true".into() } else { "false".into() },
                 span: *span,
             })),
@@ -1177,6 +1178,7 @@ impl<'a> TypeChecker<'a> {
                 if let Some(Expr::Identifier(id)) = ret_expr.as_deref() {
                     if !id.name.starts_with("$value") && !stmts.is_empty() {
                         let value = Statement::LetDecl(crate::syntax::stmt::LetDeclStmt {
+                            local: None,
                             name: "$value".into(),
                             is_mut: false,
                             ty_ann: None,
@@ -1185,6 +1187,7 @@ impl<'a> TypeChecker<'a> {
                         });
                         stmts.push(value);
                         *ret_expr = Some(Box::new(Expr::Identifier(IdentifierExpr {
+                            local: None,
                             name: "$value".into(),
                             span: id.span,
                         })));
@@ -1336,7 +1339,7 @@ impl<'a> TypeChecker<'a> {
     /// in `bind_pattern_variables`.
     fn pattern_moves(&mut self, pattern: &Pattern, ty: &Type) -> bool {
         match pattern {
-            Pattern::Identifier(_) => ty.is_linear() && !self.is_copy(ty),
+            Pattern::Identifier(_, _) => ty.is_linear() && !self.is_copy(ty),
             Pattern::EnumVariant {
                 enum_name,
                 variant_name: variant,
@@ -1421,7 +1424,7 @@ impl<'a> TypeChecker<'a> {
         };
         let refutable = parts
             .iter()
-            .any(|p| !matches!(p, Pattern::Identifier(_) | Pattern::Wildcard));
+            .any(|p| !matches!(p, Pattern::Identifier(_, _) | Pattern::Wildcard));
         if refutable && !self.speculating {
             self.errors.error_with_code(
                 crate::diagnostic::DiagnosticCode::E3050,
@@ -1700,10 +1703,10 @@ impl<'a> TypeChecker<'a> {
 
     pub(crate) fn bind_pattern_variables(&mut self, pattern: &Pattern, expr_ty: &Type) {
         match pattern {
-            Pattern::Identifier(name) => {
+            Pattern::Identifier(name, local) => {
                 // As for a `let`: the borrows of an older variable of this name wait.
                 self.shadow_borrows(name);
-                self.insert(name.to_string(), expr_ty.clone());
+                self.insert_local(name.to_string(), expr_ty.clone(), *local);
             }
             Pattern::EnumVariant {
                 enum_name,
@@ -1738,8 +1741,8 @@ impl<'a> TypeChecker<'a> {
                     }
                 } else {
                     for p in payloads {
-                        if let Pattern::Identifier(name) = p {
-                            self.insert(name.to_string(), Type::Unknown);
+                        if let Pattern::Identifier(name, local) = p {
+                            self.insert_local(name.to_string(), Type::Unknown, *local);
                         }
                     }
                 }
@@ -1785,7 +1788,7 @@ impl<'a> TypeChecker<'a> {
             Pattern::Wildcard if !self.drops_glue(expr_ty).is_empty() => {
                 let name = self.drops_fresh("rest");
                 self.insert(name.clone(), expr_ty.clone());
-                *pattern = Pattern::Identifier(name.into());
+                *pattern = Pattern::Identifier(name.into(), None);
             }
             Pattern::EnumVariant {
                 enum_name,
@@ -1831,7 +1834,7 @@ impl<'a> TypeChecker<'a> {
             .any(|arm| crate::syntax::is_string_pattern(&arm.pattern))
             || !arms.iter().all(|arm| {
                 crate::syntax::is_string_pattern(&arm.pattern)
-                    || matches!(arm.pattern, Pattern::Wildcard | Pattern::Identifier(_))
+                    || matches!(arm.pattern, Pattern::Wildcard | Pattern::Identifier(_, _))
             })
         {
             return None;
@@ -1854,7 +1857,7 @@ impl<'a> TypeChecker<'a> {
         for arm in arms.iter().rev() {
             rest = Some(match &arm.pattern {
                 Pattern::Wildcard => arm.body.clone(),
-                Pattern::Identifier(bound) => {
+                Pattern::Identifier(bound, _) => {
                     let mut body = vec![Statement::LetDecl(crate::syntax::LetDeclStmt::new(
                         bound.to_string(),
                         false,
@@ -1891,7 +1894,7 @@ impl<'a> TypeChecker<'a> {
             return Some(first);
         }
         let arm = crate::syntax::MatchArm {
-            pattern: Pattern::Identifier(name),
+            pattern: Pattern::Identifier(name, None),
             body: vec![Statement::ExprStmt(crate::syntax::ExprStmtStmt::new(
                 first, false, span,
             ))],
@@ -2047,7 +2050,7 @@ impl<'a> TypeChecker<'a> {
                         }
                     }
                     match &arm.pattern {
-                        Pattern::Wildcard | Pattern::Identifier(_) => has_wildcard = true,
+                        Pattern::Wildcard | Pattern::Identifier(_, _) => has_wildcard = true,
                         Pattern::EnumVariant {
                             variant_name: variant,
                             ..
@@ -2439,8 +2442,9 @@ impl<'a> TypeChecker<'a> {
                 let outer_ensures = std::mem::take(&mut self.consteval.current_ensures);
 
                 self.push_scope();
-                for (name, ty) in &cloned_params {
-                    self.insert(name.to_string(), ty.clone());
+                for (i, (name, ty)) in cloned_params.iter().enumerate() {
+                    let local = e.param_locals.get(i).copied();
+                    self.insert_local(name.to_string(), ty.clone(), local);
                 }
                 // The closure's call has its own parameters, which a returned reference may use.
                 let outer_params = self.borrow.current_params.clone();
@@ -2708,6 +2712,7 @@ impl<'a> TypeChecker<'a> {
                     let tensor_reference = matches!(cap_ty, Type::Borrow { inner, .. }
                         if matches!(**inner, Type::Tensor(..)));
                     body_stmts.push(Statement::LetDecl(LetDeclStmt {
+                        local: None,
                         name: cap_name.clone(),
                         is_mut: !borrows.contains_key(cap_name)
                             && (changed_in_body.contains(cap_name.as_ref()) || tensor_reference),
@@ -2723,6 +2728,7 @@ impl<'a> TypeChecker<'a> {
                 }));
 
                 let call_func = decl::Function {
+                    locals: Vec::new(),
                     is_unsafe: false,
                     visibility: crate::gid::Visibility::Private,
                     exported: false,
@@ -3279,7 +3285,7 @@ fn facts_of_a_pattern(value: &Expr, literals_above: &[Expr], pattern: &Pattern) 
             operand_ty: None,
         })
     };
-    if let Pattern::Identifier(n) = pattern {
+    if let Pattern::Identifier(n, _) = pattern {
         if crate::hir::check::raw::expr_mentions(value, n.as_ref()) {
             return Vec::new();
         }
@@ -3293,8 +3299,9 @@ fn facts_of_a_pattern(value: &Expr, literals_above: &[Expr], pattern: &Pattern) 
         Pattern::Literal(l) if number(l) => {
             facts.push(relation(value.clone(), RelationalOp::Eq, (**l).clone()))
         }
-        Pattern::Identifier(n) => {
+        Pattern::Identifier(n, _) => {
             let name = Expr::Identifier(IdentifierExpr {
+                local: None,
                 name: n.clone(),
                 span: Span::default(),
             });
