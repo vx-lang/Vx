@@ -1421,7 +1421,12 @@ impl<'a> TypeChecker<'a> {
             .iter()
             .filter(|e| crate::hir::check::atomic_contracts::is_prover_clause(e))
             .map(|e| {
-                let typed = self.typed_callee_contract(e, params, return_type);
+                let typed = self.typed_callee_contract(
+                    e,
+                    params,
+                    return_type,
+                    crate::hir::check::range_quantifiers::ClauseUse::Fact,
+                );
                 hir::prover::substitute_names(&typed, &names)
             })
             .filter(hir::prover::is_modelled)
@@ -3944,7 +3949,11 @@ impl<'a> TypeChecker<'a> {
             // `range(a, b).all(f)` gives its facts from the condition as the program wrote it. A
             // variable in scope hides a module `const` of its name in `a` and `b`.
             let hides = |name: &crate::symbol::Symbol| self.lookup(name.as_ref()).is_some();
-            let expanded = self.expand_range_quantifiers(&written, &hides);
+            let expanded = self.expand_range_quantifiers(
+                &written,
+                &hides,
+                crate::hir::check::range_quantifiers::ClauseUse::Fact,
+            );
             let fact = if expanded != written {
                 expanded
             } else {
@@ -4099,7 +4108,12 @@ impl<'a> TypeChecker<'a> {
                         .iter()
                         .filter(|e| crate::hir::check::atomic_contracts::is_prover_clause(e))
                     {
-                        let typed = self.typed_callee_contract(ens, params, return_type);
+                        let typed = self.typed_callee_contract(
+                            ens,
+                            params,
+                            return_type,
+                            crate::hir::check::range_quantifiers::ClauseUse::Fact,
+                        );
                         let fact = hir::prover::substitute_names(&typed, &names);
                         let fact = self.abstract_typed_calls(&fact, calls, facts);
                         facts.push(fact);
@@ -4175,12 +4189,14 @@ impl<'a> TypeChecker<'a> {
             })
     }
 
-    /// Resolve clauses in the callee's scope before replacing its names.
+    /// Resolve clauses in the callee's scope before replacing its names. `used` says whether
+    /// the caller knows the clause, as an `ensures`, or proves it, as a `requires`.
     pub(crate) fn typed_callee_contract(
         &self,
         expr: &Expr,
         params: &[(crate::symbol::Symbol, Type)],
         return_type: &Type,
+        used: crate::hir::check::range_quantifiers::ClauseUse,
     ) -> Expr {
         fn declared_type(
             checker: &TypeChecker<'_>,
@@ -4227,7 +4243,7 @@ impl<'a> TypeChecker<'a> {
             }
         }
         // A `const` in the contract is its value, not a variable of the caller with its name.
-        let expr = self.with_const_values(expr, params);
+        let expr = self.with_const_values(expr, params, used);
         hir::prover::with_integer_types(&expr, &|e| match declared_type(
             self,
             e,
@@ -4249,12 +4265,13 @@ impl<'a> TypeChecker<'a> {
         &self,
         contract: &Expr,
         params: &[(crate::symbol::Symbol, Type)],
+        used: crate::hir::check::range_quantifiers::ClauseUse,
     ) -> Expr {
         let extents = crate::syntax::types::extent_names(params);
         let hides = |name: &crate::symbol::Symbol| {
             params.iter().any(|(p, _)| p == name) || extents.iter().any(|(n, _, _)| n == name)
         };
-        let contract = &self.expand_range_quantifiers(contract, &hides);
+        let contract = &self.expand_range_quantifiers(contract, &hides, used);
         let mut values = HashMap::new();
         crate::syntax::visit_expr(contract, &mut |e| {
             let Expr::Identifier(id) = e else {
@@ -4281,12 +4298,24 @@ impl<'a> TypeChecker<'a> {
         let requires = std::mem::take(&mut self.consteval.constraints);
         self.consteval.constraints = requires
             .iter()
-            .map(|e| Fact::new(self.with_const_values(e, params)))
+            .map(|e| {
+                Fact::new(self.with_const_values(
+                    e,
+                    params,
+                    crate::hir::check::range_quantifiers::ClauseUse::Fact,
+                ))
+            })
             .collect();
         let ensures = std::mem::take(&mut self.consteval.current_ensures);
         self.consteval.current_ensures = ensures
             .iter()
-            .map(|e| self.with_const_values(e, params))
+            .map(|e| {
+                self.with_const_values(
+                    e,
+                    params,
+                    crate::hir::check::range_quantifiers::ClauseUse::Goal,
+                )
+            })
             .collect();
     }
 
