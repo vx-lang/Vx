@@ -957,6 +957,8 @@ impl<'a> TypeChecker<'a> {
                     // The fields run in the order the source writes them, so they are checked in
                     // that order. That order must also be the declaration order (E3062).
                     let mut previous: Option<usize> = None;
+                    let operand_borrows =
+                        check_overlap && fields.len() > 1 && self.start_operand_borrows();
                     for (f_name, f_expr) in fields.iter_mut() {
                         let Some(index) = struct_fields.iter().position(|(n, _)| n == f_name)
                         else {
@@ -1001,6 +1003,7 @@ impl<'a> TypeChecker<'a> {
                         // The field's type is the expected type of what initializes it, so
                         // `Counter { n : 0 }` writes a `u64` zero into a `u64` field rather than
                         // an `i32` one the field then refuses.
+                        let operand = self.start_operand(operand_borrows, f_expr);
                         let f_type = self.check_whole_value(f_expr, |c, e| {
                             c.check_expr_expecting(e, Some(expected_type.clone()), consume)
                         });
@@ -1046,6 +1049,7 @@ impl<'a> TypeChecker<'a> {
                                 stored_ty,
                             );
                         }
+                        self.end_operand(operand);
                         if f_type != Type::Unknown
                             && !self.is_assignable(expected_type, &f_type)
                             && !self.speculating
@@ -1056,6 +1060,7 @@ impl<'a> TypeChecker<'a> {
                             ));
                         }
                     }
+                    self.end_operand_borrows(operand_borrows);
                     if check_overlap {
                         Self::add_held_borrows(&mut borrows, &held, &snapshots);
                         let what = if base_name.as_ref().starts_with("Tuple") {

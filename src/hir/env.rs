@@ -2715,6 +2715,10 @@ impl<'a> TypeChecker<'a> {
         let prev_held_by_calls = std::mem::take(&mut self.borrow.held_by_calls);
         let prev_used_later_by_calls = std::mem::take(&mut self.borrow.used_later_by_calls);
         let prev_pending_lets = std::mem::take(&mut self.borrow.pending_lets);
+        let prev_receiver_holds = std::mem::take(&mut self.borrow.receiver_holds);
+        let prev_pointer_arguments = std::mem::take(&mut self.borrow.pointer_arguments);
+        let prev_operand_borrows = std::mem::take(&mut self.borrow.operand_borrows);
+        let prev_direct_operand_of = self.borrow.direct_operand_of.take();
         let prev_shadowed = self.borrow.take_shadowed();
         let prev_closure_copies = std::mem::take(&mut self.closure_copies);
         let prev_cancel_loops = std::mem::take(&mut self.cancel_loops);
@@ -2970,6 +2974,17 @@ impl<'a> TypeChecker<'a> {
         self.borrow.held_by_calls = prev_held_by_calls;
         self.borrow.used_later_by_calls = prev_used_later_by_calls;
         self.borrow.pending_lets = prev_pending_lets;
+        assert!(
+            self.borrow.receiver_holds.is_empty()
+                && self.borrow.pointer_arguments.is_empty()
+                && self.borrow.operand_borrows.is_empty()
+                && self.borrow.direct_operand_of.is_none(),
+            "the check of a call in the body did not end its operands"
+        );
+        self.borrow.receiver_holds = prev_receiver_holds;
+        self.borrow.pointer_arguments = prev_pointer_arguments;
+        self.borrow.operand_borrows = prev_operand_borrows;
+        self.borrow.direct_operand_of = prev_direct_operand_of;
         self.borrow.restore_shadowed(prev_shadowed);
         self.closure_copies = prev_closure_copies;
         self.cancel_loops = prev_cancel_loops;
