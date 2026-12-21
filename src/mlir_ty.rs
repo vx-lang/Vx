@@ -377,11 +377,6 @@ impl FunctionTy {
         let params: Vec<String> = self.params.iter().map(ToString::to_string).collect();
         params.join(", ")
     }
-
-    /// Whether a parameter or the result is an LLVM struct.
-    pub fn has_struct(&self) -> bool {
-        self.params.iter().chain(&self.ret).any(MlirTy::is_struct)
-    }
 }
 
 impl std::fmt::Display for FunctionTy {
@@ -574,19 +569,6 @@ mod tests {
             ret: None,
         };
         assert_eq!(takes_a_function.params_text(), "(i32) -> (), memref<4xf32>");
-    }
-
-    #[test]
-    fn a_function_with_a_struct_parameter_or_result_has_a_struct() {
-        let pair = MlirTy::Struct(vec![MlirTy::Ptr, MlirTy::Ptr]);
-        let i64_ty = MlirTy::Scalar(ScalarTy::Int(64));
-        let sig = |params: Vec<MlirTy>, ret: Option<MlirTy>| FunctionTy { params, ret };
-        assert!(sig(vec![i64_ty.clone(), pair.clone()], None).has_struct());
-        assert!(sig(vec![i64_ty.clone()], Some(pair)).has_struct());
-        assert!(!sig(vec![i64_ty.clone(), MlirTy::Ptr], Some(i64_ty)).has_struct());
-        // A tensor goes in as a memref, not as the struct of its descriptor.
-        let tensor = MlirTy::Memref(MemrefTy::new(vec![None], ScalarTy::F32));
-        assert!(!sig(vec![tensor], None).has_struct());
     }
 
     #[test]

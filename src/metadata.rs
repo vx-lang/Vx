@@ -115,7 +115,7 @@ pub fn read_interface_file(path: &Path) -> Result<Vec<u8>, String> {
 const VXLIB_MAGIC: &[u8; 4] = b"VXLB";
 /// Format tag folded into an FNV-1a stamp (`src/hash.rs`) written after the magic. A codec change
 /// bumps this string, so a stale artifact is *detected* (version mismatch on load) rather than misread.
-const VXLIB_FORMAT_TAG: &str = "vxlib-interface-v25";
+const VXLIB_FORMAT_TAG: &str = "vxlib-interface-v26";
 
 /// Append-only little-endian byte writer for the interface codec.
 struct Writer {
@@ -1224,6 +1224,65 @@ pub fn serialize_registry_interface_reporting(
         skipped: Vec::new(),
     };
 
+    // traits: each trait's level, type parameters, associated types and method signatures,
+    // sorted by name.
+    let mut traits: Vec<_> = reg.traits.iter().collect();
+    traits.sort_by(|a, b| a.0.as_ref().cmp(b.0.as_ref()));
+    let mut sub = Writer::new();
+    let mut n = 0u64;
+    let mut trait_report = TableReport {
+        table: "traits",
+        encoded: 0,
+        skipped: Vec::new(),
+    };
+    for (name, t) in traits {
+        let mut rec = Writer::new();
+        match write_trait(&mut rec, t) {
+            Ok(()) => {
+                sub.sym(name);
+                sub.buf.extend_from_slice(&rec.buf);
+                n += 1;
+                trait_report.encoded += 1;
+            }
+            Err(reason) => trait_report.skipped.push((name.to_string(), reason)),
+        }
+    }
+    w.u64(n);
+    w.buf.extend_from_slice(&sub.buf);
+
+    // consts: each `const` with a number or `bool` type, with its level and value, sorted by name.
+    let mut consts: Vec<_> = reg.consts.iter().collect();
+    consts.sort_by(|a, b| a.0.as_ref().cmp(b.0.as_ref()));
+    let mut const_report = TableReport {
+        table: "consts",
+        encoded: 0,
+        skipped: Vec::new(),
+    };
+    // A program can name only a `pub` const, so the file holds no other value.
+    let kept: Vec<_> = (consts.into_iter())
+        .filter_map(|(name, c)| match &c.value {
+            _ if c.level.visibility != crate::gid::Visibility::Public => Some((name, c, None)),
+            Ok(value) => Some((name, c, Some(value))),
+            Err(reason) => {
+                const_report
+                    .skipped
+                    .push((name.to_string(), reason.clone()));
+                None
+            }
+        })
+        .collect();
+    w.u64(kept.len() as u64);
+    for (name, c, value) in kept {
+        w.sym(name);
+        write_level(&mut w, c.level.visibility, &c.level.file);
+        write_element_type(&mut w, &c.ty);
+        w.u8(value.is_some() as u8);
+        if let Some(value) = value {
+            w.sym(value);
+        }
+        const_report.encoded += 1;
+    }
+
     let report = InterfaceEmitReport {
         tables: vec![
             fn_report,
@@ -1231,9 +1290,105 @@ pub fn serialize_registry_interface_reporting(
             body_report,
             struct_report,
             enum_report,
+            trait_report,
+            const_report,
         ],
     };
     (w.buf, report)
+}
+
+/// The record of the trait `t`, after its name. `Err` names a type that the interface cannot
+/// hold.
+fn write_trait(w: &mut Writer, t: &crate::registry::TraitSig) -> Result<(), String> {
+    write_level(w, t.level.visibility, &t.level.file);
+    w.u8(t.sealed as u8);
+    for names in [&t.generics, &t.assoc_types] {
+        w.u64(names.len() as u64);
+        for name in names {
+            w.sym(name);
+        }
+    }
+    w.u64(t.methods.len() as u64);
+    for m in &t.methods {
+        w.sym(&m.name);
+        w.u8(m.has_default as u8);
+        w.u64(m.params.len() as u64);
+        for ty in m.params.iter().chain(std::iter::once(&m.ret_ty)) {
+            write_type(w, ty).map_err(|reason| format!("method `{}`: {reason}", m.name))?;
+        }
+    }
+    Ok(())
+}
+
+fn read_trait(r: &mut Reader) -> Result<crate::registry::TraitSig, String> {
+    let level = read_type_level(r, "trait")?;
+    let sealed = match r.u8()? {
+        0 => false,
+        1 => true,
+        tag => return Err(format!("vxlib: a trait has the sealed tag {tag}")),
+    };
+    let mut names = || -> Result<Vec<crate::symbol::Symbol>, String> {
+        (0..r.count()?).map(|_| r.sym()).collect()
+    };
+    let generics = names()?;
+    let assoc_types = names()?;
+    let mut methods = Vec::new();
+    for _ in 0..r.count()? {
+        let name = r.sym()?;
+        let has_default = match r.u8()? {
+            0 => false,
+            1 => true,
+            tag => {
+                return Err(format!(
+                    "vxlib: the method `{name}` has the default tag {tag}"
+                ))
+            }
+        };
+        let params = (0..r.count()?)
+            .map(|_| read_type(r))
+            .collect::<Result<Vec<_>, _>>()?;
+        let ret_ty = read_type(r)?;
+        methods.push(crate::registry::TraitMethodSig {
+            name,
+            params,
+            ret_ty,
+            has_default,
+        });
+    }
+    Ok(crate::registry::TraitSig {
+        level,
+        sealed,
+        generics,
+        assoc_types,
+        methods,
+    })
+}
+
+/// The value `value` of the `const` `name` of the type `ty`: `true` or `false` for a `bool`, and a
+/// number for a number type. The checker puts the value in place of the name, so other text is
+/// an error.
+fn read_const_value(
+    name: &crate::symbol::Symbol,
+    ty: &crate::syntax::ElementType,
+    value: crate::symbol::Symbol,
+) -> Result<crate::symbol::Symbol, String> {
+    let text: &str = value.as_ref();
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    let number = digits.starts_with(|c: char| c.is_ascii_digit())
+        && (digits.chars()).all(|c| c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '+' | '-'))
+        && digits.parse::<f64>().is_ok();
+    let fits = match ty {
+        crate::syntax::ElementType::Bool => matches!(text, "true" | "false"),
+        t if t.is_float() => number,
+        t if t.int_bits().is_some() => text.parse::<i128>().is_ok(),
+        _ => false,
+    };
+    match fits {
+        true => Ok(value),
+        false => Err(format!(
+            "vxlib: the `const` `{name}` has the value `{value}`, which is not a `{ty}` literal"
+        )),
+    }
 }
 
 /// A nominal type's display name for skip reporting: the layout's name when the registry has one,
@@ -1367,6 +1522,29 @@ pub fn deserialize_registry_interface(bytes: &[u8]) -> Result<ImmutableGlobalReg
         enum_variants.insert(name, variants);
     }
 
+    let mut traits = FxHashMap::default();
+    for _ in 0..r.u64()? {
+        let name = r.sym()?;
+        traits.insert(name, read_trait(&mut r)?);
+    }
+
+    let mut consts = FxHashMap::default();
+    for _ in 0..r.u64()? {
+        let name = r.sym()?;
+        let level = read_type_level(&mut r, "const")?;
+        let ty = read_element_type(&mut r)?;
+        let value = match r.u8()? {
+            0 => Err("the interface holds the value of a `pub` `const` only".to_string()),
+            1 => Ok(read_const_value(&name, &ty, r.sym()?)?),
+            tag => {
+                return Err(format!(
+                    "vxlib: the `const` `{name}` has the value tag {tag}"
+                ))
+            }
+        };
+        consts.insert(name, crate::registry::ConstSig { level, ty, value });
+    }
+
     let layout_by_base_name = LayoutNameIndex::build(&layouts);
     let aggregate_identities = std::sync::Arc::new(
         crate::layout::identity::AggregateIdentities::from_layouts(&layouts),
@@ -1387,6 +1565,8 @@ pub fn deserialize_registry_interface(bytes: &[u8]) -> Result<ImmutableGlobalReg
         // monomorphized imported enum then falls back to the AST path (#242).
         enum_data: FxHashMap::default(),
         merge_state: Default::default(),
+        traits,
+        consts,
         // `const` tables are not serialized into a `.vxlib` yet.
         const_tables: Default::default(),
         layout_by_base_name,
@@ -1804,6 +1984,75 @@ mod tests {
         );
     }
 
+    /// Each trait and each `const` with a number or `bool` type comes back with its level. A
+    /// float `const` written as arithmetic stays out, and the report says why.
+    #[test]
+    fn registry_interface_round_trips_traits_and_consts() {
+        let m = parse_and_resolve(
+            "crate::m",
+            "pub sealed trait Shape { fn sides(self : &Self) -> i64; fn name(self : &Self) -> i64 { return 0; } }\n\
+             pkg trait Helper { type Item; }\n\
+             pub const LIMIT : i64 = 4 + 6;\n\
+             pub const LOW : i32 = -3;\n\
+             pub const RATE : f64 = -0.5;\n\
+             pub const READY : bool = true;\n\
+             const ON : bool = true;\n\
+             pkg const RATIO : f64 = -0.5;\n\
+             pub const HALF : f64 = 1.0 / 2.0;\n",
+        );
+        let reg =
+            crate::pipeline::build_frozen_registry(std::slice::from_ref(&m)).expect("acyclic");
+        let (bytes, report) = serialize_registry_interface_reporting(&reg);
+        let round = deserialize_registry_interface(&bytes).expect("deserialize");
+        assert_eq!(round.traits, reg.traits);
+        let shape = &round.traits[&Symbol::from("Shape")];
+        let defaults: Vec<bool> = shape.methods.iter().map(|m| m.has_default).collect();
+        assert_eq!(defaults, [false, true]);
+        assert!(shape.sealed);
+        let helper = &round.traits[&Symbol::from("Helper")];
+        assert!(!helper.sealed);
+        assert_eq!(helper.assoc_types, [Symbol::from("Item")]);
+        let value = |name: &str| round.consts[&Symbol::from(name)].value.clone().ok();
+        assert_eq!(value("LIMIT"), Some(Symbol::from("10")));
+        assert_eq!(value("LOW"), Some(Symbol::from("-3")));
+        assert_eq!(value("RATE"), Some(Symbol::from("-0.5")));
+        assert_eq!(value("READY"), Some(Symbol::from("true")));
+        // A program cannot name a `const` that is not `pub`, so the file keeps only its level.
+        assert_eq!(value("ON"), None);
+        assert_eq!(value("RATIO"), None);
+        assert_eq!(
+            round.consts[&Symbol::from("RATIO")].level.visibility,
+            crate::gid::Visibility::Package
+        );
+        assert!(!round.consts.contains_key(&Symbol::from("HALF")));
+        let consts = report.tables.iter().find(|t| t.table == "consts").unwrap();
+        assert_eq!(consts.encoded, 6);
+        assert_eq!(consts.skipped.len(), 1);
+        assert_eq!(consts.skipped[0].0, "HALF");
+    }
+
+    /// The reader takes only `true`, `false` or a number as the value of a `const`. A name would
+    /// resolve in the scope of the program that links the library.
+    #[rstest::rstest]
+    #[case("pub const LIMIT : i64 = 1;", "OTHER")]
+    #[case("pub const LIMIT : i64 = 1;", "LIMIT")]
+    #[case("pub const LIMIT : i64 = 1;", "0.5")]
+    #[case("pub const LIMIT : f64 = 1.0;", "inf")]
+    #[case("pub const LIMIT : bool = true;", "secret")]
+    fn registry_interface_refuses_a_const_value_that_is_not_a_literal(
+        #[case] source: &str,
+        #[case] value: &str,
+    ) {
+        let m = parse_and_resolve("crate::m", source);
+        let mut reg =
+            crate::pipeline::build_frozen_registry(std::slice::from_ref(&m)).expect("acyclic");
+        let limit = reg.consts.get_mut(&Symbol::from("LIMIT")).expect("LIMIT");
+        limit.value = Ok(Symbol::from(value));
+        let bytes = serialize_registry_interface(&reg);
+        let error = deserialize_registry_interface(&bytes).expect_err(value);
+        assert!(error.contains("is not a"), "{value}: {error}");
+    }
+
     /// A data-free enum's variants come back in their order, so each keeps its number.
     #[test]
     fn registry_interface_round_trips_enum_variants() {
@@ -2064,6 +2313,7 @@ mod tests {
         // A tensor return whose dimension is a name belongs to a template, and `write_type`
         // rejects it; a literal or `?` would serialize.
         let dim = crate::syntax::Expr::Identifier(crate::syntax::IdentifierExpr {
+            local: None,
             name: "N".into(),
             span: crate::syntax::Span::default(),
         });

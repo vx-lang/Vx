@@ -87,6 +87,9 @@ mod integration_test {
     // Linux only: it reads the dynamic section of an ELF library.
     #[cfg(target_os = "linux")]
     mod solver_library_needs_libvx_std_core_by_name;
+    // Only Linux x86-64 builds the library for a CPU that is not this machine.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    mod solver_library_uses_no_avx_512;
     mod solver_policy_test;
     mod solver_questions_of_raw_pointer_writes;
     mod solvers_agree_on_random_queries;

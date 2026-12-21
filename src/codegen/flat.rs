@@ -2203,11 +2203,12 @@ pub fn emit_module_mlir(
             (Some(ret), None) => format!(" -> {ret}"),
             (None, _) => String::new(),
         };
-        // `vx.c_abi`: `vx-c-abi` passes the struct arguments and results of an `extern` as C does.
+        // `vx.c_abi`: `vx-c-abi` passes the arguments and results of an `extern` as the C ABI of
+        // the target says.
         let device = sig.is_some_and(|sig| {
             crate::codegen::generator::gets_device_pointer(sig.params.iter().map(peel_wrappers))
         });
-        let c_abi = call_sig.has_struct() && sig.is_some_and(|sig| sig.is_extern(name));
+        let c_abi = c_sig.is_some();
         let mark = match (device, c_abi) {
             (true, true) => " attributes {vx.c_abi, vx.gets_device_pointer}",
             (true, false) => " attributes {vx.gets_device_pointer}",
@@ -3039,11 +3040,8 @@ pub fn emit_function_mlir(
     let ret_slot = returns_through_slot(&func.return_type).map(|mt| ("%arg0".to_string(), mt));
     let arg_offset = u32::from(ret_slot.is_some());
     let mut params = Vec::new();
-    // The type of each parameter, for the C ABI check below.
-    let mut param_tys = Vec::new();
     if let Some((slot, memty)) = &ret_slot {
         params.push(format!("{slot}: {memty}"));
-        param_tys.push(MlirTy::Memref(memty.clone()));
     }
     // `requires valid(p, n)`: a call in safe code proves it, and the author of `unsafe` code keeps
     // the promise.
@@ -3064,7 +3062,6 @@ pub fn emit_function_mlir(
             attrs = format!(" {{{mark}}}");
         }
         params.push(format!("%arg{n}: {pty}{attrs}"));
-        param_tys.push(pty);
     }
     // A `Pinned<i32, ..>` return is the scalar it wraps, as at a call site.
     let ret_elem = match peel_wrappers(&func.return_type) {
@@ -3244,20 +3241,18 @@ pub fn emit_function_mlir(
     // A function declared `-> !` is `noreturn` to LLVM. A call to it runs at most once, so it is
     // also `cold` and `noinline`: a small function that calls it stays small enough to inline.
     // An `extern fn` stays exported: `vx-hide-program-symbols` skips a function with `vx.pub`.
+    // That pass gives a function with `vx.private` internal linkage.
     let mut attrs = Vec::new();
     if crate::syntax::is_never_ty(&func.return_type) {
         attrs.push("passthrough = [\"noreturn\", \"cold\", \"noinline\"]".to_string());
     }
     if func.exported {
         attrs.push("vx.pub".to_string());
-        // `vx-c-abi` takes the struct parameters and result as a C caller passes them.
-        let header = FunctionTy {
-            params: param_tys,
-            ret: ret_mlir.clone(),
-        };
-        if header.has_struct() {
-            attrs.push("vx.c_abi".to_string());
-        }
+        // `vx-c-abi` takes the parameters and result as a C caller passes them.
+        attrs.push("vx.c_abi".to_string());
+    }
+    if crate::codegen::generator::is_file_private(func) {
+        attrs.push("vx.private".to_string());
     }
     // A function that holds a `spawn` keeps the Vx name and type of each parameter, so the
     // compiler can describe the parameters of a GPU kernel that `--emit-ptx` writes.

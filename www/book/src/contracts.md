@@ -182,7 +182,8 @@ error outside `std::vec`. Code in another module can still assign a whole value,
 `v = Vec::new()`.
 
 A `safe` extern function cannot return a value of such a type, or take a `&mut` or a `*mut` to such
-a value (`E8015`). C code does not keep the invariant. Without `safe`, each call is in an `unsafe` block.
+a value (`E8015`). Nor can it return a function that returns one, or take a function that C code calls
+with one. C code does not keep the invariant. Without `safe`, each call is in an `unsafe` block.
 
 In the module of the type, the prover checks the invariant (`E8019`):
 
@@ -449,6 +450,10 @@ fn main() -> i32 {
 The inner `halve(x)` meets `x > 0` from `twice_halved`'s own `requires`. The outer call meets it
 from the inner call's `ensures`. A function with no `ensures` promises nothing, so the prover knows
 nothing about what it returns.
+
+One more fact holds for a function that writes only its own variables, and takes and returns
+whole numbers: equal arguments give equal results. So `i == j` proves `square(i) == square(j)`.
+The prover can also learn `i == j` from other facts, such as `i <= j && j <= i`.
 
 **What it can reason about:** whole numbers with `+`, `-`, `*`, `/` and `%`, the bit operators `&`,
 `|` and `^` and shifts, `bool` values, comparisons, `&&`, `||` and `!`, fields and elements of

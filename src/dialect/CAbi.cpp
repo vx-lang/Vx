@@ -1,4 +1,5 @@
-// The C ABI for a struct that a program passes to, or gets from, a C function.
+// The C ABI for a struct that a program passes to, or gets from, a C function,
+// and for a number that is narrower than a register.
 //
 // A Vx struct reaches an `llvm.call` as one `!llvm.struct` value, and LLVM
 // passes such a value one field per register. The C ABI of the platform says
@@ -25,6 +26,12 @@
 // to 32 bits. On other AArch64 systems, clang leaves the marks off, and so does
 // this pass. A mark there lets a function read bits that its caller did not
 // set.
+//
+// On riscv64, the C ABI also sign-extends each 32-bit integer, signed or
+// unsigned, to 64 bits, and a C function reads all 64 bits. So there this pass
+// marks each 32-bit integer parameter and result of a `vx.c_abi` function
+// `llvm.signext`, as clang does. The code generators mark every C function
+// `vx.c_abi`, but they do not know the target.
 
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/IR/Builders.h"
@@ -540,6 +547,25 @@ struct CAbiPass : public PassWrapper<CAbiPass, OperationPass<ModuleOp>> {
     }
   }
 
+  // Marks each 32-bit integer parameter and result `llvm.signext`, as the
+  // comment at the top of this file says for riscv64.
+  static void signExtend32(LLVM::LLVMFuncOp func) {
+    llvm::StringRef sext = LLVM::LLVMDialect::getSExtAttrName();
+    llvm::StringRef zext = LLVM::LLVMDialect::getZExtAttrName();
+    UnitAttr unit = UnitAttr::get(func.getContext());
+    LLVM::LLVMFunctionType type = func.getFunctionType();
+    for (auto [i, t] : llvm::enumerate(type.getParams())) {
+      if (!t.isInteger(32))
+        continue;
+      assert(!func.getArgAttr(i, zext) && "a 32-bit number has no zeroext");
+      func.setArgAttr(i, sext, unit);
+    }
+    if (type.getReturnType().isInteger(32)) {
+      assert(!func.getResultAttr(0, zext) && "a 32-bit number has no zeroext");
+      func.setResultAttr(0, sext, unit);
+    }
+  }
+
   void runOnOperation() override {
     ModuleOp module = getOperation();
     auto named = module->getAttrOfType<StringAttr>(
@@ -557,6 +583,8 @@ struct CAbiPass : public PassWrapper<CAbiPass, OperationPass<ModuleOp>> {
          llvm::make_early_inc_range(module.getOps<LLVM::LLVMFuncOp>())) {
       if (!func->removeAttr("vx.c_abi"))
         continue;
+      if (triple.isRISCV64())
+        signExtend32(func);
       if (failed(rewrite(func, callsTo.lookup(func.getSymName()))))
         return signalPassFailure();
     }
