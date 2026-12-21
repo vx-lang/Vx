@@ -1047,7 +1047,7 @@ impl<'a> TypeChecker<'a> {
         if !self.speculating {
             for from in Self::value_variables(expr) {
                 self.copy_borrows_tracked(from.as_ref(), name.as_ref(), self.scopes.len());
-                self.reborrow_mut_variable(from.as_ref(), name.as_ref());
+                self.reborrow_mut_variable(from.as_ref(), name.as_ref(), Some(&binding_ty));
             }
         }
         self.hold_borrows_of_a_field_read(name.as_ref(), expr, &binding_ty);
@@ -2769,7 +2769,7 @@ impl<'a> TypeChecker<'a> {
                 let depth = self.target_borrow_depth(holder);
                 self.copy_borrows_through_to_tracked(&from.name, holder, depth);
                 if holder != Some(from.name.as_ref()) {
-                    self.reborrow_mut_variable_to(&from.name, holder);
+                    self.reborrow_mut_variable_to(&from.name, holder, Some(ty));
                 }
             }
         } else {
@@ -3207,7 +3207,7 @@ impl<'a> TypeChecker<'a> {
                     for from in Self::value_variables(rhs) {
                         self.copy_borrows_tracked(from.as_ref(), id.name.as_ref(), depth);
                         // `alias = p`, with `p : &mut Holder`, makes `alias` point where `p` does.
-                        self.reborrow_mut_variable(from.as_ref(), id.name.as_ref());
+                        self.reborrow_mut_variable(from.as_ref(), id.name.as_ref(), Some(&lhs_ty));
                     }
                 }
                 self.hold_borrows_of_a_field_read(id.name.as_ref(), rhs, &lhs_ty);

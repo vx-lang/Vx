@@ -171,10 +171,17 @@ impl<'a> TypeChecker<'a> {
                                         self.check_broadcast_goes_to(expr, &expr_ty, &part);
                                         if self.current_assignment_target.collects_borrows() {
                                             let holder = self.current_assignment_target.borrower();
+                                            let stored_ty =
+                                                Self::stored_part_type(&expected_ty, &expr_ty);
                                             self.hold_borrows_of_stored_value_to(
                                                 holder.as_deref(),
                                                 expr,
-                                                &expr_ty,
+                                                stored_ty,
+                                            );
+                                            self.refuse_a_mut_copy_into_a_pending_let(
+                                                holder.as_deref(),
+                                                expr,
+                                                stored_ty,
                                             );
                                         }
                                         if Self::is_located_tensor_payload(&expected_ty) {
@@ -1038,12 +1045,13 @@ impl<'a> TypeChecker<'a> {
                         }
                         if self.current_assignment_target.collects_borrows() {
                             let holder = self.current_assignment_target.borrower();
-                            let stored_ty = if f_type == Type::Unknown {
-                                expected_type
-                            } else {
-                                &f_type
-                            };
+                            let stored_ty = Self::stored_part_type(expected_type, &f_type);
                             self.hold_borrows_of_stored_value_to(
+                                holder.as_deref(),
+                                f_expr,
+                                stored_ty,
+                            );
+                            self.refuse_a_mut_copy_into_a_pending_let(
                                 holder.as_deref(),
                                 f_expr,
                                 stored_ty,

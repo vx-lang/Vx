@@ -2194,12 +2194,23 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// `holder` gets a copy of the `&mut` in `from`, as in `let b = a` or `H { r : a }`. That
-    /// reborrows `*from`, so `from` cannot be used while `holder` is.
-    pub(crate) fn reborrow_mut_variable(&mut self, from: &str, holder: &str) {
-        self.reborrow_mut_variable_to(from, Some(holder));
+    /// reborrows `*from`, so `from` cannot be used while `holder` is. `holder_ty` is the type of
+    /// the place that gets the copy, when the caller knows it.
+    pub(crate) fn reborrow_mut_variable(
+        &mut self,
+        from: &str,
+        holder: &str,
+        holder_ty: Option<&Type>,
+    ) {
+        self.reborrow_mut_variable_to(from, Some(holder), holder_ty);
     }
 
-    pub(crate) fn reborrow_mut_variable_to(&mut self, from: &str, holder: Option<&str>) {
+    pub(crate) fn reborrow_mut_variable_to(
+        &mut self,
+        from: &str,
+        holder: Option<&str>,
+        holder_ty: Option<&Type>,
+    ) {
         if self.speculating
             || holder == Some(from)
             || !matches!(
@@ -2208,6 +2219,12 @@ impl<'a> TypeChecker<'a> {
             )
         {
             return;
+        }
+        // Inside the value of `let holder = ..`, as for a branch's value, the `let` checks the
+        // reborrow when the value is done.
+        let in_a_let = holder.is_some_and(|h| self.borrow.pending_lets.iter().any(|(p, _)| p == h));
+        if !in_a_let {
+            self.refuse_a_mut_copy_while_shared(from, holder_ty);
         }
         self.borrow.record(
             from,
@@ -2221,6 +2238,66 @@ impl<'a> TypeChecker<'a> {
         );
         // A write through the holder changes what `from` points at, as after `&mut *from`.
         self.note_a_change_behind(from.to_string());
+    }
+
+    /// E4003 when the `&mut` in `from` goes to a place of type `to` while a shared borrow of
+    /// `*from` is in use. That place can write what `from` points at, as `&mut *from` can. A
+    /// place of type `&T` gets a shared reborrow, which a shared borrow allows. A `&mut` borrow
+    /// already makes the read of `from` an error (E4002).
+    pub(crate) fn refuse_a_mut_copy_while_shared(&mut self, from: &str, to: Option<&Type>) {
+        if self.speculating
+            || matches!(to, Some(Type::Borrow { is_mut: false, .. }))
+            || !matches!(
+                self.lookup(from),
+                Some((Type::Borrow { is_mut: true, .. }, _))
+            )
+        {
+            return;
+        }
+        let Some(b) = self
+            .borrow
+            .live_borrows(from)
+            .iter()
+            .find(|b| !b.is_mut)
+            .cloned()
+        else {
+            return;
+        };
+        let at = self.errors.at;
+        self.errors.error_with_code(
+            crate::diagnostic::DiagnosticCode::E4003,
+            format!(
+                "Cannot borrow '{from}' as mutable because it is also borrowed as immutable.{}",
+                self.held_by_note(&b, from)
+            ),
+            Some(crate::diagnostic::SourceSpan::from_ast_span(&at)),
+        );
+    }
+
+    /// In `let h = H { r : a }`, the `let` checks only the variables that its whole value can be.
+    /// So a field of a literal, or a payload of a variant, checks the copy of a `&mut` itself.
+    pub(crate) fn refuse_a_mut_copy_into_a_pending_let(
+        &mut self,
+        holder: Option<&str>,
+        value: &Expr,
+        part_ty: &Type,
+    ) {
+        if holder.is_some_and(|h| self.borrow.pending_lets.iter().any(|(p, _)| p == h)) {
+            for from in Self::value_variables(value) {
+                self.refuse_a_mut_copy_while_shared(from.as_ref(), Some(part_ty));
+            }
+        }
+    }
+
+    /// The type of what a literal stores in a part of type `part_ty` from a value of type
+    /// `value_ty`. A `&mut` value in a `&T` part is a shared reborrow.
+    pub(crate) fn stored_part_type<'t>(part_ty: &'t Type, value_ty: &'t Type) -> &'t Type {
+        match (part_ty, value_ty) {
+            (_, Type::Unknown) | (Type::Borrow { is_mut: false, .. }, Type::Borrow { .. }) => {
+                part_ty
+            }
+            _ => value_ty,
+        }
     }
 
     fn record_result_borrow(&mut self, base: &str, path: Vec<String>, is_mut: bool) {
