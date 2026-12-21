@@ -787,6 +787,7 @@ fn nominal_lookup_resolves_declarations_before_storage(
                     file: None,
                 },
                 fields: vec![],
+                field_levels: vec![],
             },
         );
     }
@@ -913,6 +914,7 @@ fn generic_struct_layout_uses_its_attached_base_declaration() {
         } else {
             vec![("value".into(), Type::Generic("T".into(), None))]
         },
+        field_levels: vec![crate::syntax::FieldLevel::PUBLIC; if extra { 2 } else { 1 }],
     };
     registry.structs.insert(first, fields(false));
     registry.structs.insert(second, fields(true));

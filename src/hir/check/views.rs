@@ -223,13 +223,14 @@ impl<'a> TypeChecker<'a> {
                 .into_iter()
                 .map(|(o, p)| (o, joined_path(&p, &path)))
                 .collect();
+            let repeats = self.refers_to_a_broadcast(&root);
             let through_shared =
                 matches!(root_ty, Some(Type::Borrow { is_mut: false, .. })).then(|| root.clone());
             return View {
                 owners: vec![(root_key, path)],
                 behind,
                 provenance,
-                repeats: false,
+                repeats,
                 through_shared,
             };
         }
@@ -404,7 +405,7 @@ impl<'a> TypeChecker<'a> {
     ) {
         for (owner, path) in &view.owners {
             if self.type_at_key(owner).is_some() {
-                self.check_borrow_conflicts_key(owner, path, is_mut, span);
+                self.check_borrow_conflicts_key(owner, path, is_mut, None, span);
             }
         }
         for (owner, path) in view.owners.iter().chain(&view.behind) {
@@ -572,10 +573,12 @@ impl<'a> TypeChecker<'a> {
                 "reshape" => self.repeats(&mc.base),
                 _ => false,
             },
-            Expr::Identifier(id) => self
-                .var_key(id.name.as_ref())
-                .and_then(|k| self.borrow.views.get(&k))
-                .is_some_and(|v| v.repeats),
+            Expr::Identifier(id) => {
+                self.var_key(id.name.as_ref())
+                    .and_then(|k| self.borrow.views.get(&k))
+                    .is_some_and(|v| v.repeats)
+                    || self.refers_to_a_broadcast(id.name.as_ref())
+            }
             Expr::IndexAccess(ix) => self.repeats(&ix.base),
             Expr::MemberAccess(m) => self.repeats(&m.base),
             Expr::Borrow(b) => self.repeats(&b.expr),
@@ -587,6 +590,33 @@ impl<'a> TypeChecker<'a> {
             Expr::If(i) => tail(&i.then_block) || tail(i.else_block.as_deref().unwrap_or(&[])),
             Expr::Match(m) => m.arms.iter().any(|a| tail(&a.body)),
             _ => false,
+        }
+    }
+
+    /// Whether `name`, a `&` variable, may point to a broadcast, or to a view made from one.
+    fn refers_to_a_broadcast(&self, name: &str) -> bool {
+        self.scope_of(name).is_some_and(|scope| {
+            self.borrow
+                .refs_to_broadcasts
+                .contains(&(name.to_string(), scope))
+        })
+    }
+
+    /// `let name = value` or `name = value`, where `name` has the type `ty`: record whether
+    /// `name` now may point to a broadcast. It records only a `&`, because a `&mut` of a broadcast
+    /// got E4019 already.
+    pub(crate) fn note_reference_to_a_broadcast(&mut self, name: &str, value: &Expr, ty: &Type) {
+        if self.speculating {
+            return;
+        }
+        let Some(scope) = self.scope_of(name) else {
+            return;
+        };
+        let key = (name.to_string(), scope);
+        if matches!(ty, Type::Borrow { is_mut: false, .. }) && self.repeats(value) {
+            self.borrow.refs_to_broadcasts.insert(key);
+        } else {
+            self.borrow.refs_to_broadcasts.remove(&key);
         }
     }
 
@@ -640,13 +670,18 @@ impl<'a> TypeChecker<'a> {
             }
         });
         for (name, ty) in captures {
-            let repeats = self
-                .var_key(name.as_ref())
-                .and_then(|k| self.borrow.views.get(&k))
-                .is_some_and(|v| v.repeats);
-            if !repeats || !matches!(ty, Type::Tensor(..)) {
-                continue;
-            }
+            let what = match ty {
+                Type::Tensor(..)
+                    if self
+                        .var_key(name.as_ref())
+                        .and_then(|k| self.borrow.views.get(&k))
+                        .is_some_and(|v| v.repeats) =>
+                {
+                    "is"
+                }
+                Type::Borrow { .. } if self.refers_to_a_broadcast(name.as_ref()) => "refers to",
+                _ => continue,
+            };
             let mut used_here = uses.iter().filter(|(used, _)| used == name).peekable();
             let at = match used_here.peek() {
                 None => *closure,
@@ -658,8 +693,8 @@ impl<'a> TypeChecker<'a> {
             self.errors.error_with_code(
                 crate::diagnostic::DiagnosticCode::E4018,
                 format!(
-                    "this closure captures `{name}`, which is a broadcast or a view made from \
-                     one. A closure needs the elements of a tensor that it captures in one \
+                    "this closure captures `{name}`, which {what} a broadcast or a view made \
+                     from one. A closure needs the elements of a tensor that it captures in one \
                      block of memory. A broadcast repeats its elements and does not copy them. \
                      Capture a copy, made with `.clone()`"
                 ),
@@ -669,14 +704,16 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// E4019 when `place`, which `what` changes, is a broadcast or a view made from one. An
-    /// element of a broadcast shows at many indexes, so a write would change all of them.
+    /// element of a broadcast shows at many indexes, so a write would change all of them. A
+    /// write through a `&`, or through a view made through one, gets E4006 instead.
     pub(crate) fn check_broadcast_not_written(
         &mut self,
         place: &Expr,
         what: &str,
         span: &crate::syntax::Span,
     ) {
-        if self.speculating || !self.repeats(place) {
+        if self.speculating || !self.repeats(place) || self.writes_through_a_shared_reference(place)
+        {
             return;
         }
         self.errors.error_with_code(
@@ -688,6 +725,17 @@ impl<'a> TypeChecker<'a> {
             ),
             Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
         );
+    }
+
+    /// Whether `place` goes through a shared reference (`&`): `r[0]` with `r : &T`, or `row[0]`
+    /// with `row` a view through one, as after `let row = r[1]`.
+    fn writes_through_a_shared_reference(&self, place: &Expr) -> bool {
+        self.shared_reference_in_place(place).is_some()
+            || Self::extract_base_and_path(place).is_some_and(|(root, _)| {
+                self.var_key(root.as_str())
+                    .and_then(|k| self.borrow.views.get(&k))
+                    .is_some_and(|v| v.through_shared.is_some())
+            })
     }
 
     /// E4018 for each argument of a call to `callee` that is a broadcast, or a view made from

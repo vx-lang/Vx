@@ -107,6 +107,7 @@ impl OldValues {
 
     fn push(&mut self, prefix: &str, ty: &ElementType, place: &Expr) -> Expr {
         let name = Expr::Identifier(IdentifierExpr {
+            local: None,
             name: format!("{prefix}{}", self.0.len()).into(),
             span: Span::default(),
         });
@@ -117,7 +118,8 @@ impl OldValues {
         name
     }
 
-    fn index_of(name: &str) -> Option<usize> {
+    /// `N` of the name `$old_N`. A larger `N` is a newer name.
+    pub(crate) fn index_of(name: &str) -> Option<usize> {
         name.strip_prefix("$old_")?.parse().ok()
     }
 

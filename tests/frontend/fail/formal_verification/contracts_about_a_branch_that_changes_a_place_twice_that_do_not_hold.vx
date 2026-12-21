@@ -1,0 +1,51 @@
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not vxc -j 2 %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: Error[E8001] {{.*}} Function '_the_second_pushed_element_at_the_first_index' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_the_length_when_the_branch_did_not_run' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_an_element_that_a_write_in_the_branch_changed' cannot prove postcondition
+//
+// A branch below changes `v.len()` or `i` twice, as in
+// `contracts_about_a_branch_that_changes_a_place_twice.vx`. Each `ensures` asks for more than
+// the branch gives, so the prover refuses it.
+
+import std::vec;
+
+// The first push puts 1 at index 1, and the second puts 2 at index 2.
+fn _the_second_pushed_element_at_the_first_index(v : &mut Vec<i64>, left : i32) -> i64
+requires v.len() == 1i32 && v[0] == 7i64 && left == 2i32
+ensures return == 2i64 {
+  if left == 2i32 {
+    v.push(1i64);
+    v.push(2i64);
+  }
+  return v[1];
+}
+
+// When `left` is not 2, the length stays 1.
+fn _the_length_when_the_branch_did_not_run(v : &mut Vec<i64>, left : i32) -> i32
+requires v.len() == 1i32 && v[0] == 7i64
+ensures return == 3i32 {
+  if left == 2i32 {
+    v.push(1i64);
+    v.push(2i64);
+  }
+  return v.len();
+}
+
+// The second write puts 2 at index 1.
+fn _an_element_that_a_write_in_the_branch_changed(t : &mut Tensor<i64, [8]>, left : i32) -> i64
+requires t[1] == 9i64 && left == 2i32
+ensures return == 9i64 {
+  let mut i : usize = 0;
+  if left == 2i32 {
+    t[i] = 1i64;
+    i = i + 1;
+    t[i] = 2i64;
+    i = i + 1;
+  }
+  return t[1];
+}
+
+fn main() -> i32 {
+  return 0;
+}

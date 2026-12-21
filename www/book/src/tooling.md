@@ -130,10 +130,24 @@ needs a major one. Anything else is a patch.
 vx-api diff old/lib.vxlib new/lib.vxlib
 ```
 
-Only the `pub` functions, methods, structs and enums count, because a program cannot call or name
-the others. So a change to a private function or struct is a patch, and an item that loses `pub`
-needs a major release. The tool cannot see traits, data-carrying enums, constants or the bounds of
-generic parameters, because a `.vxlib` does not hold them.
+Only the `pub` functions, methods, structs, enums, traits and constants count, because a program
+cannot call or name the others. A method of a trait impl counts only when its trait is `pub` and its
+impl is not `pkg`. So a change to a private function or struct is a patch, and an item that loses
+`pub` needs a major release. A field of a `pub` struct counts for each thing that its level lets
+other packages do: read it and change it. A field that other packages can no longer read or change
+needs a major release. Any other change to a field of a `pub` struct, also to a private one, needs a
+major release too, because it changes the layout of the struct.
+
+A new method of a `pub` trait needs a major release when it has no default body, because each impl
+in another package must then give it. With a default body it needs a minor release. Only the package
+of a sealed trait implements it, so a new method of a sealed trait needs only a minor release. A
+trait that becomes sealed needs a major release. A constant with a new value needs a major release,
+because a program puts the value in its own code. A program built with the old value keeps it.
+
+A `.vxlib` does not hold data-carrying enums, a float constant that is not a literal, the bounds of
+generic parameters, the type parameters of a trait method, or `requires` and `ensures`. So the tool
+cannot see a change to them. For example, a new `ensures` on a method of a `pub` trait needs a major
+release, because each impl in another package must then keep it. The tool does not report it.
 
 ## The other tools
 

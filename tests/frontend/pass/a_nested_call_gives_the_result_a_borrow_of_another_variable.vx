@@ -1,0 +1,90 @@
+//===- a_nested_call_gives_the_result_a_borrow_of_another_variable.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=declined
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// The borrow of an argument that does not reach the result ends with the call, also when a
+// nested call in another argument gives the result a borrow. And the result's borrow ends at
+// its last use.
+
+fn first(a : &i64, b : &i64) -> &i64 {
+  return a;
+}
+
+fn first_of_three(a : &i64, b : &i64, c : &i64) -> &i64 {
+  return a;
+}
+
+fn id(a : &i64) -> &i64 {
+  return a;
+}
+
+struct P {
+  n : i64,
+}
+
+impl P {
+  fn pick(self : &Self, a : &i64, b : &i64) -> &i64 {
+    return a;
+  }
+
+  fn pick_of_three(self : &Self, a : &i64, b : &i64, c : &i64) -> &i64 {
+    return a;
+  }
+}
+
+// CHECK: {{^}}another variable: 9 5{{$}}
+fn another_variable() -> void {
+  let x1 = 9i64;
+  let mut x2 = 7i64;
+  let r = first(id(&x1), &x2);
+  x2 = 5;
+  println!("another variable: {} {}", *r, x2);
+}
+
+// A nested call that does not reach the result gives it nothing to keep.
+// CHECK: {{^}}a call that does not reach the result: 9 5{{$}}
+fn a_call_that_does_not_reach_the_result() -> void {
+  let x1 = 9i64;
+  let mut x2 = 7i64;
+  let r = first_of_three(&x1, id(&x2), &x2);
+  x2 = 5;
+  println!("a call that does not reach the result: {} {}", *r, x2);
+}
+
+// CHECK: {{^}}after the last use: 9 7{{$}}
+fn after_the_last_use() -> void {
+  let mut x1 = 9i64;
+  let x2 = 7i64;
+  let r = first(first(&x1, &x2), &x1);
+  let seen = *r;
+  x1 = x2;
+  println!("after the last use: {} {}", seen, x1);
+}
+
+// CHECK: {{^}}a method: 9 4 9{{$}}
+fn a_method() -> void {
+  let x1 = 9i64;
+  let mut x2 = 7i64;
+  let p = P {
+    n : 1
+  };
+  let r = p.pick(id(&x1), &x2);
+  x2 = 5;
+  let s = p.pick_of_three(&x1, id(&x2), &x2);
+  x2 = 4;
+  println!("a method: {} {} {}", *r, x2, *s);
+}
+
+fn main() -> i32 {
+  another_variable();
+  a_call_that_does_not_reach_the_result();
+  after_the_last_use();
+  a_method();
+  return 0;
+}

@@ -8,7 +8,8 @@
 // An i32 range keeps its signed bounds when the loop counter becomes an i32.
 // LLVM can then remove the helper's redundant check.
 // Only LEGACY tests the legacy code generator change. Its OPT and VECTOR checks
-// also pass without this change.
+// also pass without this change. `sum_counts` is `pub`, so that LLVM keeps it as a
+// function of its own for the checks to read.
 //
 // REQUIRES: flat-codegen
 // REQUIRES: x86_64
@@ -49,7 +50,7 @@ fn checked_value(p : *mut i64, i : i32, n : i32) -> i64 {
 // VECTOR-NOT: {{^}}}
 // VECTOR: call i64 @llvm.vector.reduce.add.v{{[0-9]+}}i64(
 // VECTOR: {{^}}}
-fn sum_counts(p : *mut i64, n : i32) -> i64 {
+pub fn sum_counts(p : *mut i64, n : i32) -> i64 {
   let mut total : i64 = 0;
   for i in 0..n {
     total = total + checked_value(p, i, n);

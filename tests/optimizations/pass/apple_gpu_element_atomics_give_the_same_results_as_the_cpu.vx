@@ -42,7 +42,9 @@ import core::sync::atomic;
 
 // Puts each key in the first slot from (key * 13) & mask on that is empty or holds the key.
 // 4294967295 marks an empty slot.
-pub fn insert_all(slots : &Tensor<u32, [?], Memory::HBM>, keys : &Tensor<u32, [?], Memory::HBM>, nblocks : i32, mask : u32) -> void {
+pub fn insert_all(slots : &Tensor<u32, [?], Memory::HBM>, keys : &Tensor<u32, [?], Memory::HBM>, nblocks : i32, mask : u32) -> void
+ensures atomic(slots)
+{
   spawn on(Topology::Device) {
     for b in 0..nblocks across blocks {
       for l in 0..64 across lanes {

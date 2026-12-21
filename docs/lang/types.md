@@ -225,8 +225,9 @@ It prints:
 5
 ```
 
-The checker sees a broadcast by its name. A broadcast that it does not see, such as one through
-a reference, is checked when the program runs, and the program stops if the view repeats elements.
+The checker sees a broadcast by its name, and through a `&` variable that points to one, such as
+`r` after `let r = &wide`. It does not see a broadcast in a reference that a function returns. The
+program checks such a view when it runs, and stops if the view repeats elements.
 
 A broadcast is read-only, as in NumPy. Each element of `t` shows at many indexes of the view, so
 one write would change all of them. An assignment to an element or a row of a broadcast, or of a
@@ -635,7 +636,7 @@ function, or a closure.
 
 Vx uses a **linear type discipline** for resource-owning types. A linear value must be used exactly once — using it consumes it, and any subsequent use is a compile-time error. This statically prevents double-free, use-after-free, and resource leaks.
 
-A value must not move while a borrow of it is in use (E4007). The value of a `let` holds what its earlier parts borrow while its later parts run. So in `let a = keep(&mut t, consume(t));`, the move of `t` is an error. A later part may still read `t`, as in `let a = keep(&mut t, t.len());`.
+A value must not move while a borrow of it is in use (E4007). The value of a `let` holds what its earlier parts borrow while its later parts run. So in `let a = keep(&mut t, consume(t));`, the move of `t` is an error. A later part may still read `t`, as in `let a = keep(&mut t, t.len());`, but may not borrow it `&mut`. A `&mut` that an earlier call returned is in use at once, so `let a = keep(id(&mut t), t.len());` is an error (E4004). A method that takes `&self` or `&mut self` borrows its receiver before its arguments run, so `v[0].add(grow(&mut v))` is an error (E4003).
 
 ### Linear Types (consumed on use)
 

@@ -58,6 +58,7 @@
 #include "vx_device_pool.h"
 #include "vx_dispatch_plan.h"
 #include "vx_host_call.h"
+#include "vx_host_fallback.h"
 #include "vx_kernel_launch.h"
 #include "vx_remote_routing.h"
 #include "vx_stream_policy.h"
@@ -1522,21 +1523,31 @@ bool run_gemm(const vx_gemm_plan &plan) {
 
 } // namespace
 
-/// One block of a dense copy of a strided device view, as vx_view_copy_blocks
-/// gives it: one cudaMemcpy2D, so one column of a matrix is one call.
-static void copy_block_to_host(void *ctx, uint64_t dense, uintptr_t view,
-                               uint64_t width, uint64_t pitch,
-                               uint64_t height) {
-  VX_CUDA_CHECK(cudaMemcpy2D((char *)ctx + dense, width, (const void *)view,
-                             pitch, width, height, cudaMemcpyDeviceToHost));
-}
+/// The device operations of vx_host_fallback.h. One block of a dense copy of a
+/// strided view is one cudaMemcpy2D, so one column of a matrix is one call.
+struct CudaHostCopies {
+  static bool is_device(const void *ptr) { return is_device_ptr(ptr); }
 
-static void copy_block_to_device(void *ctx, uint64_t dense, uintptr_t view,
-                                 uint64_t width, uint64_t pitch,
-                                 uint64_t height) {
-  VX_CUDA_CHECK(cudaMemcpy2D((void *)view, pitch, (const char *)ctx + dense,
-                             width, width, height, cudaMemcpyHostToDevice));
-}
+  static void block_to_host(void *ctx, uint64_t dense, uintptr_t view,
+                            uint64_t width, uint64_t pitch, uint64_t height) {
+    VX_CUDA_CHECK(cudaMemcpy2D((char *)ctx + dense, width, (const void *)view,
+                               pitch, width, height, cudaMemcpyDeviceToHost));
+  }
+
+  static void block_to_device(void *ctx, uint64_t dense, uintptr_t view,
+                              uint64_t width, uint64_t pitch, uint64_t height) {
+    VX_CUDA_CHECK(cudaMemcpy2D((void *)view, pitch, (const char *)ctx + dense,
+                               width, width, height, cudaMemcpyHostToDevice));
+  }
+
+  static void to_host(void *host, const void *device, uint64_t bytes) {
+    VX_CUDA_CHECK(cudaMemcpy(host, device, bytes, cudaMemcpyDeviceToHost));
+  }
+
+  static void to_device(void *device, const void *host, uint64_t bytes) {
+    VX_CUDA_CHECK(cudaMemcpy(device, host, bytes, cudaMemcpyHostToDevice));
+  }
+};
 
 extern "C" {
 
@@ -2728,78 +2739,38 @@ uint64_t vx_plugin_dispatch_async(const void *binary_payload,
   // the outlined kernel, three frames below anything that names the reason.
   //
   // So each operand in device memory is copied to the host for the call, and
-  // copied back after it. vx_view_copy.h plans the copies: views that share
-  // memory share one copy, and a copy holds only the bytes its views reach.
-  //
-  // The descriptor argument i refers to, or null. A slot holds a pointer to
-  // one.
-  auto arg_desc = [&](int64_t i) -> void * {
-    if (VX_ABI_KIND(arg_tags[i]) != VX_ABI_KIND_MEMREF || !device_args[i]) {
-      return nullptr;
-    }
-    void *desc = *(void **)device_args[i];
-    if (desc && VX_ABI_IS_SLOT(arg_tags[i])) {
-      desc = vx_memref_aligned(desc);
-    }
-    return desc;
-  };
-  std::vector<vx_view_copy> views;
-  std::vector<int64_t> view_arg; // the argument of each view
-  for (int64_t i = 0; i < num_args; ++i) {
-    void *desc = arg_desc(i);
-    if (!desc) {
-      continue;
-    }
-    void *aligned = vx_memref_aligned(desc);
-    if (!aligned || !is_device_ptr(aligned)) {
-      continue;
-    }
-    vx_view_copy v = {};
-    v.desc = desc;
-    v.rank = (int32_t)VX_ABI_RANK(arg_tags[i]);
-    v.elem = (int32_t)VX_ABI_ELEM(arg_tags[i]);
-    views.push_back(v);
-    view_arg.push_back(i);
-  }
-  std::vector<vx_copy_span> spans(views.size());
-  int64_t num_spans = 0, bad = 0;
-  if (!vx_view_copy_plan(views.data(), (int64_t)views.size(), spans.data(),
-                         &num_spans, &bad)) {
+  // copied back after it. vx_host_fallback.h makes the copies, with the plan of
+  // vx_view_copy.h: views that share memory share one copy, and a copy holds
+  // only the bytes its views reach.
+  vx::HostFallback<CudaHostCopies> copies(device_args, arg_tags, num_args);
+  int64_t bad = copies.plan();
+  if (bad >= 0) {
     fprintf(stderr,
             "[Vx CUDA] FATAL: argument %lld of %s has the offset %lld, and "
             "its view does not fit in the address space\n",
-            (long long)view_arg[bad], label().c_str(),
-            (long long)vx_memref_offset(views[bad].desc));
+            (long long)bad, label().c_str(), (long long)copies.bad_offset());
     abort();
   }
-  if (num_spans > 0) {
+  if (copies.num_copies() > 0) {
     wait_for_kernels("Vx copied a tensor to host memory to run a region on "
                      "the CPU");
   }
-  for (int64_t s = 0; s < num_spans; ++s) {
-    vx_copy_span &span = spans[s];
-    span.copy = malloc(span.bytes);
-    if (!span.copy) {
-      fprintf(stderr,
-              "[Vx CUDA] FATAL: out of host memory copying %llu bytes "
-              "for %s\n",
-              (unsigned long long)span.bytes, label().c_str());
-      abort();
-    }
-    if (span.view >= 0) {
-      vx_view_copy_blocks(&views[span.view], copy_block_to_host, span.copy);
-    } else {
-      VX_CUDA_CHECK(cudaMemcpy(span.copy, (const void *)span.start, span.bytes,
-                               cudaMemcpyDeviceToHost));
-    }
-    if (verbose()) {
+  int64_t no_memory = copies.copy_in();
+  if (no_memory >= 0) {
+    fprintf(stderr,
+            "[Vx CUDA] FATAL: out of host memory copying %llu bytes "
+            "for %s\n",
+            (unsigned long long)copies.copy_bytes(no_memory), label().c_str());
+    abort();
+  }
+  if (verbose()) {
+    for (int64_t s = 0; s < copies.num_copies(); ++s) {
       fprintf(stderr,
               "[Vx CUDA] %s runs on the host; %llu bytes are copied from "
               "device memory and back\n",
-              label().c_str(), (unsigned long long)span.bytes);
+              label().c_str(), (unsigned long long)copies.copy_bytes(s));
     }
   }
-  vx_view_copy_point_at(views.data(), (int64_t)views.size(), spans.data());
 
   vx_host_refuse_coop(binary_payload, payload_size, "CUDA");
   void *kernel = vx_host_kernel_symbol(kernel_name);
@@ -2817,28 +2788,9 @@ uint64_t vx_plugin_dispatch_async(const void *binary_payload,
             label().c_str());
     abort();
   }
-  for (int64_t s = 0; s < num_spans; ++s) {
-    if (spans[s].view >= 0) {
-      vx_view_copy_blocks(&views[spans[s].view], copy_block_to_device,
-                          spans[s].copy);
-    } else {
-      VX_CUDA_CHECK(cudaMemcpy((void *)spans[s].start, spans[s].copy,
-                               spans[s].bytes, cudaMemcpyHostToDevice));
-    }
-  }
   // A region that ends in an operand publishes that operand's descriptor, so
   // every descriptor still pointing at a copy gets the device memory back.
-  std::vector<void *> descs;
-  std::vector<int32_t> ranks;
-  for (int64_t i = 0; i < num_args; ++i) {
-    descs.push_back(arg_desc(i));
-    ranks.push_back((int32_t)VX_ABI_RANK(arg_tags[i]));
-  }
-  vx_view_copy_restore(views.data(), (int64_t)views.size(), spans.data(),
-                       descs.data(), ranks.data(), (int64_t)descs.size());
-  for (int64_t s = 0; s < num_spans; ++s) {
-    free(spans[s].copy);
-  }
+  copies.copy_out();
   return 1;
 }
 
