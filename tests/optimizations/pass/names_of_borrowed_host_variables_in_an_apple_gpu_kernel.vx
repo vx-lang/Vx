@@ -1,16 +1,20 @@
 // Each function has a kernel for the Apple GPU, and the test checks that the Metal kernel
 // compiles. In the first two functions, the host code borrows a variable, and the kernel has a
-// different variable with the same name, which nothing borrows. The first function reuses the name
-// of a borrowed loop variable. The second function reuses the name of a borrowed `let`, in a `let`
-// that takes its value from an `if`. In the kernel of `two_refs`, two references named `r` borrow
-// two variables. In the kernel of `classify`, `*r` is the subject of a `match` on a number. The
-// test needs no GPU.
+// different variable with the same name, which nothing borrows. In `two_refs`, two references
+// named `r` borrow two variables. In `classify`, `*r` is the subject of a `match` on a number.
+// In `param_r_and_kernel_r` and `field_write_and_kernel_r`, a host reference named `r` does not
+// force an address for the kernel's own `let r = &a`. The test needs no GPU.
 //
 // RUN: vxc %s --host default --machine fleet/m4-uma.vx --emit-msl -o %t.metal
 // RUN: FileCheck %s --input-file=%t.metal
 
 fn read(p : &i32) -> i32 {
   return *p;
+}
+
+struct Pair {
+  a : i32,
+  b : i32,
 }
 
 // CHECK-LABEL: // vx.kernel loop_variable
@@ -89,4 +93,37 @@ pub fn classify(out : &mut Tensor<i32, [?], Memory::HBM>, n : i32) -> i32 {
     }
   }
   return 0;
+}
+
+// CHECK-LABEL: // vx.kernel param_r_and_kernel_r
+// CHECK: p0[{{.*}}] = {{v[0-9]+}};
+pub fn param_r_and_kernel_r(out : &mut Tensor<i32, [?], Memory::HBM>, r : &i32, n : i32) -> i32 {
+  let first = *r;
+  spawn on(Topology::Device) {
+    for i in 0..n {
+      let a : i32 = i + 1;
+      let r = &a;
+      out[i] = *r * 2;
+    }
+  }
+  return first;
+}
+
+// CHECK-LABEL: // vx.kernel field_write_and_kernel_r
+// CHECK: p0[{{.*}}] = {{v[0-9]+}};
+pub fn field_write_and_kernel_r(out : &mut Tensor<i32, [?], Memory::HBM>, n : i32) -> i32 {
+  spawn on(Topology::Device) {
+    for i in 0..n {
+      let a : i32 = i + 1;
+      let r = &a;
+      out[i] = *r * 2;
+    }
+  }
+  let mut p = Pair {
+    a : 1,
+    b : 2
+  };
+  let r = &mut p.a;
+  *r = 50;
+  return p.a;
 }

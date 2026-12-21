@@ -2079,7 +2079,7 @@ fn indirect_call_reference_argument_escapes_its_place_binding() {
     let uses = local_uses(&function.body);
 
     assert!(
-        !uses.place_bindings.contains("r"),
+        !has_place(&uses, "r"),
         "a reference passed to an indirect call escapes its place binding"
     );
 }
@@ -3099,9 +3099,8 @@ fn borrowed_variables(src: &str) -> Vec<(String, usize)> {
 #[test]
 fn a_borrow_finds_the_variable_that_its_name_refers_to() {
     // Each function has two or more variables named `t` (or `r`). Line 1 is the `fn` line. The
-    // expected line is the line where the borrowed variable starts. Line 0 is a parameter. The
-    // lowerer finds a place by the name of the reference, so any other variable named `r` makes
-    // `r` a pointer.
+    // expected line is the line where the borrowed variable starts. Line 0 is a parameter. Each
+    // local has its own key, so another variable named `r` does not make an outer `r` escape.
     type Borrowed = &'static [(&'static str, usize)];
     let cases: &[(&str, &str, Borrowed)] = &[
         (
@@ -3269,14 +3268,14 @@ fn a_borrow_finds_the_variable_that_its_name_refers_to() {
             &[("x", 2)],
         ),
         (
-            "a reference whose name a block uses for another variable gets a pointer",
+            "a block variable with the name of a reference does not make the reference escape",
             "fn f(c : bool) -> i32 {\n\
                let x = 1;\n\
                let r = &x;\n\
                if c { let r = 5; return id(r); }\n\
                return *r;\n\
              }",
-            &[("x", 2)],
+            &[],
         ),
         (
             "a `for` variable with the name of a reference ends with the loop",
@@ -3290,7 +3289,7 @@ fn a_borrow_finds_the_variable_that_its_name_refers_to() {
             &[("x", 2)],
         ),
         (
-            "a reference whose name a `for` variable uses gets a pointer",
+            "a `for` variable with the name of a reference does not make the reference escape",
             "fn f() -> i32 {\n\
                let x = 1;\n\
                let r = &x;\n\
@@ -3298,7 +3297,7 @@ fn a_borrow_finds_the_variable_that_its_name_refers_to() {
                for r in 0..2 { s += r; }\n\
                return *r + s;\n\
              }",
-            &[("x", 2)],
+            &[],
         ),
         (
             "a name that a `match` arm binds ends with the arm, also for a reference",
@@ -3314,7 +3313,7 @@ fn a_borrow_finds_the_variable_that_its_name_refers_to() {
             &[("x", 2)],
         ),
         (
-            "a reference whose name a `match` arm uses gets a pointer",
+            "a `match` arm variable with the name of a reference does not make the reference escape",
             "fn f(o : Option<i32>) -> i32 {\n\
                let x = 1;\n\
                let r = &x;\n\
@@ -3323,7 +3322,7 @@ fn a_borrow_finds_the_variable_that_its_name_refers_to() {
                  Option<i32>::None() => { return *r; }\n\
                }\n\
              }",
-            &[("x", 2)],
+            &[],
         ),
     ];
     for (what, src, expected) in cases {
@@ -3344,16 +3343,47 @@ fn materialized_names(uses: &LocalUses) -> Vec<&str> {
     names
 }
 
+/// Whether `uses` has a place binding named `name`.
+fn has_place(uses: &LocalUses, name: &str) -> bool {
+    uses.place_bindings.iter().any(|(n, _)| n.as_ref() == name)
+}
+
+/// The line numbers of the place bindings named `name` in `uses`, sorted.
+fn place_lines(uses: &LocalUses, name: &str) -> Vec<usize> {
+    let mut lines: Vec<usize> = uses
+        .place_bindings
+        .iter()
+        .filter(|(n, _)| n.as_ref() == name)
+        .map(|(_, s)| s.line)
+        .collect();
+    lines.sort();
+    lines
+}
+
 #[test]
 fn three_references_with_one_name_stay_places_unless_two_share_a_span() {
     // Three `let`s bind `r`. Each `let` starts at its own place in the source, so the lowerer
     // can tell them apart, and each `r` stays a place. Code that the compiler writes can give two
-    // or more `let`s one span. The lowerer cannot tell those apart, so each borrowed variable
-    // then needs an address, and no `r` is a place.
-    for (what, same_span) in [
-        ("each `let` has its own span", &[][..]),
-        ("the three `let`s have one span", &[4, 5][..]),
-        ("the first two `let`s have one span", &[4][..]),
+    // or more `let`s one span. Only the `let`s that share that span cannot stay places.
+    for (what, same_span, expected_places, expected_materialized) in [
+        (
+            "each `let` has its own span",
+            &[][..],
+            &[5, 6, 7][..],
+            &[][..],
+        ),
+        (
+            "the three `let`s have one span",
+            &[4, 5][..],
+            &[][..],
+            &["a", "b", "c"][..],
+        ),
+        (
+            "the first two `let`s have one span",
+            &[4][..],
+            &[7][..],
+            &["a", "b"][..],
+        ),
     ] {
         let mut function = parse_fn(
             "fn f() -> i32 {\n\
@@ -3377,20 +3407,16 @@ fn three_references_with_one_name_stay_places_unless_two_share_a_span() {
             l.span = span;
         }
         let uses = local_uses(&function.body);
-        if same_span.is_empty() {
-            assert!(uses.place_bindings.contains("r"), "`r` is a place ({what})");
-            assert!(
-                uses.materialized.is_empty(),
-                "no variable needs an address ({what})"
-            );
-        } else {
-            assert!(uses.place_bindings.is_empty(), "no `r` is a place ({what})");
-            assert_eq!(
-                materialized_names(&uses),
-                ["a", "b", "c"],
-                "`a`, `b` and `c` need an address ({what})"
-            );
-        }
+        assert_eq!(
+            place_lines(&uses, "r"),
+            expected_places,
+            "place lines for `r` ({what})"
+        );
+        assert_eq!(
+            materialized_names(&uses),
+            expected_materialized,
+            "variables that need an address ({what})"
+        );
     }
 }
 
@@ -3403,7 +3429,7 @@ fn two_references_with_one_name_in_two_loops_stay_places() {
                  return s;\n\
                }";
     let uses = local_uses(&parse_fn(src).body);
-    assert!(uses.place_bindings.contains("r"), "`r` is a place");
+    assert_eq!(place_lines(&uses, "r"), [3, 4], "both `r`s are places");
     assert!(
         uses.materialized.is_empty(),
         "neither `a` nor `b` needs an address"
@@ -3415,52 +3441,118 @@ fn two_references_with_one_name_in_two_loops_stay_places() {
 }
 
 #[test]
-fn a_reference_that_cannot_be_a_place_gives_an_address_to_each_variable_it_borrows() {
-    // `read(&a)` gives `a` an address. So the `r` that borrows `a` reads through a pointer, and
-    // every `r` must, because the lowerer finds a place by name. The other `r` borrows `b`, so `b`
-    // needs an address too.
+fn another_variable_with_the_same_name_does_not_disqualify_a_place_reference() {
+    // `read(&a)` gives `a` an address, so the `r` that borrows `a` cannot be a place. The other
+    // `r` borrows `b`, so it stays a place and `b` needs no address.
     let uses = local_uses(
         &parse_fn(
             "fn f(c : bool) -> i32 {\n\
                let a = 1;\n\
                let mut s = read(&a);\n\
-               if c { let r = &a; s += *r; } else { let b = 2; let r = &b; s += *r; }\n\
+               if c {\n\
+                 let r = &a;\n\
+                 s += *r;\n\
+               } else {\n\
+                 let b = 2;\n\
+                 let r = &b;\n\
+                 s += *r;\n\
+               }\n\
                return s;\n\
              }",
         )
         .body,
     );
-    assert!(uses.place_bindings.is_empty(), "`r` is not a place");
+    assert_eq!(place_lines(&uses, "r"), [9], "the `else` `r` stays a place");
     assert_eq!(
         materialized_names(&uses),
-        ["a", "b"],
-        "`a` and `b` need an address"
+        ["a"],
+        "only `a` needs an address"
     );
 
-    // `q` escapes, so `a` needs an address. Then the `r` that borrows `a` is not a place, so `b`
-    // needs an address too. The analysis visits the names in no fixed order, so the test runs it
-    // many times.
-    let function = parse_fn(
-        "fn f(c : bool) -> i32 {\n\
-           let a = 1;\n\
-           let q = &a;\n\
-           let mut s = read(q);\n\
-           if c { let r = &a; s += *r; } else { let b = 2; let r = &b; s += *r; }\n\
-           return s;\n\
-         }",
-    );
-    for _ in 0..32 {
-        let uses = local_uses(&function.body);
-        assert!(
-            uses.place_bindings.is_empty(),
-            "neither `q` nor `r` is a place"
-        );
+    // Dereferencing a parameter, an iterator item or a `match` payload named `r`, or writing
+    // through a field reference named `r`, does not make an unrelated `let r = &a` escape.
+    for (what, src, expected_places) in [
+        (
+            "a parameter named `r`",
+            "fn f(r : &i32, n : i32) -> i32 {\n\
+               let mut s = *r;\n\
+               for i in 0..n {\n\
+                 let a = i + 1;\n\
+                 let r = &a;\n\
+                 s += *r;\n\
+               }\n\
+               return s;\n\
+             }",
+            &[5][..],
+        ),
+        (
+            "an iterator variable named `r`",
+            "fn f(v : &Vec<i32>) -> i32 {\n\
+               let mut s = 0;\n\
+               for r in v.iter() { s += *r; }\n\
+               let a = 1;\n\
+               let r = &a;\n\
+               return s + *r;\n\
+             }",
+            &[5][..],
+        ),
+        (
+            "a `match` payload named `r`",
+            "fn f(o : Option<&i32>) -> i32 {\n\
+               let mut s = match o {\n\
+                 Option<&i32>::Some(r) => { *r },\n\
+                 Option<&i32>::None() => { 0 }\n\
+               };\n\
+               let a = 1;\n\
+               let r = &a;\n\
+               return s + *r;\n\
+             }",
+            &[7][..],
+        ),
+        (
+            "a mutable field reference named `r`",
+            "fn f() -> i32 {\n\
+               let mut p = Pair { a : 1, b : 2 };\n\
+               let mut s = 0;\n\
+               if true {\n\
+                 let r = &mut p.a;\n\
+                 *r = 50;\n\
+               }\n\
+               let a = 6;\n\
+               let r = &a;\n\
+               s += *r;\n\
+               return p.a + s;\n\
+             }",
+            &[5, 9][..],
+        ),
+    ] {
+        let uses = local_uses(&parse_fn(src).body);
         assert_eq!(
-            materialized_names(&uses),
-            ["a", "b"],
-            "`a` and `b` need an address"
+            place_lines(&uses, "r"),
+            expected_places,
+            "`r` stays a place with {what}"
+        );
+        assert!(
+            uses.materialized.is_empty(),
+            "no local needs an address with {what}"
         );
     }
+
+    let (did, w) = lower_with_registry(
+        "fn f(r : &i32, n : i32) -> i32 {\n\
+           let mut s = *r;\n\
+           for i in 0..n {\n\
+             let a = i + 1;\n\
+             let r = &a;\n\
+             s += *r;\n\
+           }\n\
+           return s;\n\
+         }",
+        "f",
+    );
+    assert!(did, "the function with parameter `r` and local `r` lowers");
+    assert_eq!(address_taken_slots(&w), 0, "no slot has an address");
+    verify_hir_stream(&w);
 }
 
 #[test]
@@ -3485,7 +3577,7 @@ fn a_match_on_a_number_or_a_plain_enum_through_a_reference_keeps_the_reference_a
         ),
     ] {
         let uses = local_uses(&parse_fn(src).body);
-        assert!(uses.place_bindings.contains("r"), "`r` is a place ({what})");
+        assert!(has_place(&uses, "r"), "`r` is a place ({what})");
     }
     let (did, w) = lower_with_registry(
         "fn f(n : i32) -> i32 {\n\
@@ -3558,17 +3650,14 @@ fn a_reference_used_as_a_whole_value_gets_a_pointer() {
         let src =
             format!("fn f(x : Option<i32>) -> i32 {{\n let r = &x;\n {use_of_r}\n return y;\n}}");
         let uses = local_uses(&parse_fn(&src).body);
-        assert!(
-            !uses.place_bindings.contains("r"),
-            "`r` in {what} is not a place"
-        );
+        assert!(!has_place(&uses, "r"), "`r` in {what} is not a place");
     }
     // `*r + 1` reads the value only, so `r` stays a place.
     let uses = local_uses(
         &parse_fn("fn f() -> i32 {\n let x = 1;\n let r = &x;\n return *r + 1;\n}").body,
     );
     assert!(
-        uses.place_bindings.contains("r"),
+        has_place(&uses, "r"),
         "`r` that only gives a value is a place"
     );
 }
@@ -3617,8 +3706,38 @@ fn a_reference_read_while_its_variable_is_hidden_gets_a_pointer() {
                return s + x;\n\
              }",
         ),
+        (
+            "an inline `mlir!` input",
+            "fn f() -> i32 {\n\
+               let x : i32 = 1;\n\
+               let r = &x;\n\
+               let x : i32 = 255;\n\
+               return mlir!(inputs : (%a = *r : i32), returns : i32, dialects : [\"math\"]) {\n\
+                 %r = math.ctpop %a : i32\n\
+                 macro.yield %r : i32\n\
+               } + x * 0;\n\
+             }",
+        ),
+        (
+            "a `grad` argument",
+            "fn f() -> f64 {\n\
+               let x : f64 = 3.0;\n\
+               let r = &x;\n\
+               let x : f64 = 10.0;\n\
+               return grad(square, *r) + x * 0.0;\n\
+             }",
+        ),
     ] {
-        let uses = local_uses(&parse_fn(src).body);
+        let mut lexer = crate::lexer::Lexer::new(src);
+        let tokens = lexer.tokenize();
+        let mut parser = crate::parser::Parser::new(&tokens, src);
+        let mut prog = parser.parse().expect("parse failed");
+        let macros = crate::parser::MacroTable::new(std::slice::from_ref(&prog));
+        let traits = crate::resolver::collect_trait_defaults(std::iter::once(&prog));
+        crate::parser::MacroExpander::new(&macros, &traits)
+            .expand_module(&mut prog)
+            .expect("macro expansion failed");
+        let uses = local_uses(&prog.functions[0].body);
         assert!(
             uses.place_bindings.is_empty(),
             "`r` in {what} is not a place"
@@ -3640,7 +3759,7 @@ fn a_reference_read_while_its_variable_is_hidden_gets_a_pointer() {
         .body,
     );
     assert!(
-        uses.place_bindings.contains("r"),
+        has_place(&uses, "r"),
         "`r` stays a place when nothing hides `x`"
     );
 }

@@ -6,9 +6,10 @@
 //
 //===----------------------------------------------------------------------===//
 // Each function uses one name for two variables. A reference `r` must still read and write the
-// variable that it borrowed. The first five functions and `two_loops_reuse_r` use the name `r`
-// twice. The next five functions hide the borrowed variable with a newer variable of the same name.
-// The last two functions read `*r` in a `match` on a number, as a statement and as a value.
+// variable that it borrowed. The first functions use `r` twice, also with a parameter, an iterator
+// variable, a `match` payload or a field reference named `r`. The next functions hide the borrowed
+// variable with a newer variable of the same name, including in an `mlir!` input. The last two
+// functions read `*r` in a `match` on a number, as a statement and as a value.
 //
 // RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error
 // RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
@@ -17,11 +18,16 @@
 // CHECK-NEXT: borrow_again_through_a_reused_name 56
 // CHECK-NEXT: len_of_a_field_through_a_reused_name 21
 // CHECK-NEXT: field_through_a_reused_name 194
+// CHECK-NEXT: param_and_local_r 106
+// CHECK-NEXT: iter_and_local_r 36
+// CHECK-NEXT: match_payload_and_local_r 106
+// CHECK-NEXT: field_write_and_local_r 56
 // CHECK-NEXT: let_in_a_block_hides_x 12
 // CHECK-NEXT: for_variable_hides_x 213
 // CHECK-NEXT: field_write_while_o_is_hidden 5
 // CHECK-NEXT: let_hides_parameter_x 101
 // CHECK-NEXT: range_end_while_x_is_hidden 13
+// CHECK-NEXT: inline_mlir_while_x_is_hidden 1
 // CHECK-NEXT: two_loops_reuse_r 12
 // CHECK-NEXT: match_on_a_loop_variable 2112
 // CHECK-NEXT: match_on_a_local 3012
@@ -121,6 +127,65 @@ fn field_through_a_reused_name() -> i64 {
   return x * 100i64 + q.a * 10i64 + q.b;
 }
 
+fn param_and_local_r(r : &i32, n : i32) -> i32 {
+  let mut s = *r;
+  for i in 0..n {
+    let a = i + 1;
+    let r = &a;
+    s += *r;
+  }
+  return s;
+}
+
+fn iter_and_local_r() -> i32 {
+  let mut v = Vec<i32>::new();
+  v.push(10);
+  v.push(20);
+  let mut s = 0;
+  for r in v.iter() {
+    s += *r;
+  }
+  for i in 0..3 {
+    let a = i + 1;
+    let r = &a;
+    s += *r;
+  }
+  return s;
+}
+
+fn match_payload_and_local_r(o : &Option<i32>, n : i32) -> i32 {
+  let mut s = 0;
+  match o {
+    Option<i32>::Some(r) => {
+      s += *r;
+    }
+    Option<i32>::None => {
+    }
+  }
+  for i in 0..n {
+    let a = i + 1;
+    let r = &a;
+    s += *r;
+  }
+  return s;
+}
+
+fn field_write_and_local_r(n : i32) -> i64 {
+  let mut s = 0;
+  for i in 0..n {
+    let a = i + 1;
+    let r = &a;
+    s += *r;
+  }
+  let mut p = Pair {
+    a : 1i64,
+    b : 2i64
+  };
+  let r = &mut p.a;
+  *r = 50i64;
+  return i64::from(s) + p.a;
+}
+
 fn let_in_a_block_hides_x() -> i64 {
   let x = 1i64;
   let r = &x;
@@ -175,6 +240,17 @@ fn range_end_while_x_is_hidden() -> i64 {
     s += 1i64;
   }
   return s + x;
+}
+
+// `ctpop(1)` is 1, not `ctpop(255)` (8).
+fn inline_mlir_while_x_is_hidden() -> i32 {
+  let x : i32 = 1;
+  let r = &x;
+  let x : i32 = 255;
+  return mlir!(inputs : (%a = *r : i32), returns : i32, dialects : ["math"]) {
+    %r = math.ctpop %a : i32
+    macro.yield %r : i32
+  } + x * 0;
 }
 
 // Each loop has its own `r`, and nothing passes `r` to a function.
@@ -248,11 +324,18 @@ fn main() -> i32 {
   println!("borrow_again_through_a_reused_name {}", borrow_again_through_a_reused_name());
   println!("len_of_a_field_through_a_reused_name {}", len_of_a_field_through_a_reused_name());
   println!("field_through_a_reused_name {}", field_through_a_reused_name());
+  let q = 100;
+  let opt = Option<i32>::Some(100);
+  println!("param_and_local_r {}", param_and_local_r(&q, 3));
+  println!("iter_and_local_r {}", iter_and_local_r());
+  println!("match_payload_and_local_r {}", match_payload_and_local_r(&opt, 3));
+  println!("field_write_and_local_r {}", field_write_and_local_r(3));
   println!("let_in_a_block_hides_x {}", let_in_a_block_hides_x());
   println!("for_variable_hides_x {}", for_variable_hides_x());
   println!("field_write_while_o_is_hidden {}", field_write_while_o_is_hidden());
   println!("let_hides_parameter_x {}", let_hides_parameter_x(1i64));
   println!("range_end_while_x_is_hidden {}", range_end_while_x_is_hidden());
+  println!("inline_mlir_while_x_is_hidden {}", inline_mlir_while_x_is_hidden());
   println!("two_loops_reuse_r {}", two_loops_reuse_r(3));
   println!("match_on_a_loop_variable {}", match_on_a_loop_variable(3));
   println!("match_on_a_local {}", match_on_a_local(3));
