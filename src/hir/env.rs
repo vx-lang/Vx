@@ -2456,7 +2456,8 @@ impl<'a> TypeChecker<'a> {
         if !func.generics.is_empty() {
             return;
         }
-        // A function that the compiler made after macro expansion has no IDs yet.
+        // A function that the compiler made after macro expansion has no list of locals yet. Its
+        // body can hold the IDs of the function that it came from, as a closure's does.
         if func.locals.is_empty() {
             crate::syntax::locals::number_locals(func);
         }

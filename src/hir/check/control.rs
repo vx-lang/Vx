@@ -2716,7 +2716,7 @@ impl<'a> TypeChecker<'a> {
                     span: e.span,
                 }));
 
-                let mut call_func = decl::Function {
+                let call_func = decl::Function {
                     locals: Vec::new(),
                     is_unsafe: false,
                     visibility: crate::gid::Visibility::Private,
@@ -2738,8 +2738,6 @@ impl<'a> TypeChecker<'a> {
                     package: None,
                 };
 
-                // The body holds the IDs of the function around the closure.
-                crate::syntax::locals::number_locals(&mut call_func);
                 self.mono.functions.push((call_func, 0));
 
                 // The environment is built where the closure is written, and the closure holds
