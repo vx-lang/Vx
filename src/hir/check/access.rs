@@ -637,6 +637,7 @@ impl<'a> TypeChecker<'a> {
                         if let Ok(value) = &c.value {
                             *expr = match c.ty {
                                 ElementType::Bool => Expr::Identifier(IdentifierExpr {
+                                    local: None,
                                     name: value.clone(),
                                     span,
                                 }),
