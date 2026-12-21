@@ -2423,6 +2423,19 @@ impl<'c> MeliorGenerator<'c> {
         }
     }
 
+    /// Generate an expression with its own expected type, then restore the caller's type.
+    pub(crate) fn generate_expr_with_expected_type(
+        &mut self,
+        expr: &Expr,
+        block: melior::ir::BlockRef<'c, 'c>,
+        expected_type: Option<Type<'c>>,
+    ) -> Result<(Value<'c, 'c>, Type<'c>, melior::ir::BlockRef<'c, 'c>), LowerError> {
+        let previous = std::mem::replace(&mut self.expected_type, expected_type);
+        let lowered = self.generate_expr(expr, block);
+        self.expected_type = previous;
+        lowered
+    }
+
     pub(crate) fn generate_expr(
         &mut self,
         expr: &Expr,
