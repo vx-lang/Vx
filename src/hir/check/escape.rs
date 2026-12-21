@@ -890,6 +890,46 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Whether a value of type `ty` holds a `&mut`, in itself or in a part. A copy of such a
+    /// value would give two `&mut` to one place.
+    pub(crate) fn type_holds_a_mut_reference(&self, ty: &Type) -> bool {
+        self.type_holds_a_mut_reference_in(ty, &mut std::collections::HashSet::new())
+    }
+
+    fn type_holds_a_mut_reference_in(
+        &self,
+        ty: &Type,
+        seen: &mut std::collections::HashSet<String>,
+    ) -> bool {
+        match ty {
+            Type::Borrow { is_mut, .. } => *is_mut,
+            Type::Pinned(inner, _)
+            | Type::Verified(inner)
+            | Type::Distinct(inner)
+            | Type::DisjointRanges(inner) => self.type_holds_a_mut_reference_in(inner, seen),
+            Type::Struct(name, _) | Type::Enum(name, _) => {
+                if !seen.insert(name.to_string()) {
+                    return false;
+                }
+                self.declared_part_types(name, &[])
+                    .iter()
+                    .any(|t| self.type_holds_a_mut_reference_in(t, seen))
+            }
+            Type::GenericInstance(base, args) => match &**base {
+                Type::Struct(name, _) | Type::Enum(name, _) => {
+                    if !seen.insert(format!("{name}<{args:?}>")) {
+                        return false;
+                    }
+                    self.declared_part_types(name, args)
+                        .iter()
+                        .any(|t| self.type_holds_a_mut_reference_in(t, seen))
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     /// A call may store any reference it is given through any `&mut` it is given whose target
     /// can hold one, as the escape check above assumes. So after the call, the variable that
     /// `&mut` reaches holds the borrows of the other arguments: `set_r(&mut h, &y)` and

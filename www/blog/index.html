@@ -43,6 +43,15 @@
 
   <ul class="posts">
     <li>
+      <a href="/blog/a-private-field-is-all-a-capability-needs.html">A private field is all a capability needs</a>
+      <time datetime="2026-12-20">20 December 2026</time>
+      <p>A capability in Vx is a value, such as <code>Files</code>, and no code may make one out of
+      nothing. Capability types used <code>invariant true</code> for that rule. Now a private field
+      is enough: a struct literal, an <code>mlir!</code> block and a <code>safe</code> extern
+      function each get an error. This post shows how to write your own capability, and how the same
+      rule protects types that own a resource, such as <code>File</code>.</p>
+    </li>
+    <li>
       <a href="/blog/why-we-want-post-quantum-cryptography-in-vx.html">Why we want post-quantum cryptography in Vx</a>
       <time datetime="2026-12-05">5 December 2026</time>
       <p>A large quantum computer will break RSA and elliptic curves, and traffic recorded today is

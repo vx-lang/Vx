@@ -473,8 +473,8 @@ impl Session {
         };
         let query = smt_check::Query::parse(&format!("{earlier}(push 1)\n{commands}"))
             .map_err(|e| format!("vxc could not read its own query: {e}"))?;
-        let names: Vec<String> = query.names().map(|n| format!("|{n}|")).collect();
-        // A query with no names asks for no values.
+        let names = query.value_terms();
+        // A query with no names and no applications asks for no values.
         let get_value = if names.is_empty() {
             String::new()
         } else {

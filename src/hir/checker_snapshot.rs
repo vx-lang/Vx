@@ -323,7 +323,7 @@ impl TrafficSnapshot {
 #[derive(Clone)]
 pub(crate) struct CheckerSnapshot {
     worker: crate::session::LocalWorkerState,
-    scopes: Vec<HashMap<crate::symbol::Symbol, (Type, Topology)>>,
+    scopes: Vec<HashMap<crate::symbol::Symbol, crate::hir::env::ScopeVar>>,
     allow_cross_topology: bool,
     print_borrow_clauses: Option<crate::symbol::Symbol>,
     trusted: Option<std::collections::BTreeSet<crate::hir::check::audit::Trusted>>,
@@ -423,6 +423,8 @@ impl<'a> TypeChecker<'a> {
             // A second check of the code adds the same places again, so the set needs no copy.
             secret_reads: _,
             scopes,
+            // An ID that a probe gave stays taken, so that no two variables get one ID.
+            locals: _,
             allow_cross_topology,
             print_borrow_clauses,
             trusted,
@@ -455,6 +457,8 @@ impl<'a> TypeChecker<'a> {
             closure_copies,
             let_closure,
             checking_assign_lhs,
+            // One check sets and clears it, so a snapshot needs no copy.
+            range_can_be_here: _,
             borrowed_name,
             whole_value_name,
             checking_field_base,
@@ -857,6 +861,7 @@ mod tests {
 
         let ident = |name: &str| {
             Expr::Identifier(IdentifierExpr {
+                local: None,
                 name: name.into(),
                 span: Span::default(),
             })

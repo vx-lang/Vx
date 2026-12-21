@@ -3,9 +3,7 @@
 // From rust-lang/rust 1.95.0 tests/ui/borrowck/two-phase-cannot-nest-mut-self-calls.rs.
 //
 // RUST: E0502
-// VX: accepts
-// DIFFERS: bug #5173: the push can move the elements while `v[0]` is in use. A run of the Vx
-//   program printed 7818, not 2.
+// VX: E4003
 import std::vec;
 
 struct S {

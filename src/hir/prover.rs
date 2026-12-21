@@ -23,6 +23,11 @@ pub type IntTypeOf<'a> = &'a dyn Fn(&Expr) -> Option<(ElementType, bool)>;
 /// The value of each name of the program that a solver found, such as `("p", "-3")`.
 pub type Values = Vec<(String, String)>;
 
+/// The start of the name of a function of the solver, such as `$fn:square`. Only a function that
+/// writes only its own variables, and takes and returns integers, has one. A call `square(i)` of it
+/// gives the fact `$call_0 == $fn:square(i)`. No program can write the name.
+pub(crate) const FUNCTION_PREFIX: &str = "$fn:";
+
 #[derive(Clone)]
 pub struct SmtProver {
     assertions: Vec<String>,
@@ -57,6 +62,9 @@ pub struct SmtProver {
     /// The names that the program wrote, such as `|p|`, `|s.len|` or `|a[i]|`. The names that vxc
     /// made, such as `|$call_0|` or `|remainder.undefined.0|`, are not in it.
     program_names: std::collections::BTreeSet<String>,
+    /// For each function of the solver, such as `|$fn:square|`: its number of parameters, and each
+    /// fact `$call_N == f(..)` that names it.
+    functions: std::collections::BTreeMap<String, (usize, Vec<String>)>,
 }
 
 /// Why `SmtProver::prove` gave no answer.
@@ -116,6 +124,7 @@ impl SmtProver {
             goal_has_bits: false,
             elements: std::collections::BTreeMap::new(),
             program_names: std::collections::BTreeSet::new(),
+            functions: std::collections::BTreeMap::new(),
         }
     }
 
@@ -227,6 +236,12 @@ impl SmtProver {
             .chain(self.equal_index_facts())
             .chain(self.equal_value_facts(&sorts))
             .collect();
+        // The facts `$call_N == f(..)` come last. The solver gives a name the term of the first
+        // fact `name == term`, so `$call_0 == x` from an `ensures` still makes `$call_0` be `x`.
+        let applications = self
+            .applied()
+            .flat_map(|(_, (_, facts))| facts.iter().cloned());
+        let assertions: Vec<String> = assertions.into_iter().chain(applications).collect();
         let names = renumbering(&self.declarations, &assertions);
         let mut declarations: Vec<(String, &String)> = self
             .declarations
@@ -235,6 +250,10 @@ impl SmtProver {
             .collect();
         declarations.sort();
         let mut body = String::new();
+        for (f, (params, _)) in self.applied() {
+            let ints = vec!["Int"; *params].join(" ");
+            body.push_str(&format!("(declare-fun {f} ({ints}) Int)\n"));
+        }
         for (decl, old) in &declarations {
             if sorts.get(*old) == Some(&Sort::Bool) {
                 body.push_str(&format!("(declare-const {decl} Bool)\n"));
@@ -266,10 +285,12 @@ impl SmtProver {
         };
 
         use crate::hir::vx_solver::{Answer, Choice};
-        let logic = match (bits, self.nonlinear) {
-            (true, _) => "QF_BV",
-            (false, true) => "QF_NIA",
-            (false, false) => "QF_LIA",
+        let logic = match (bits, self.nonlinear, self.applied().next().is_none()) {
+            (true, _, _) => "QF_BV",
+            (false, true, true) => "QF_NIA",
+            (false, false, true) => "QF_LIA",
+            (false, true, false) => "QF_UFNIA",
+            (false, false, false) => "QF_UFLIA",
         };
         let z3_script = format!(
             "(set-option :rlimit {Z3_STEP_LIMIT})\n(set-logic {logic})\n{body}(check-sat)\n"
@@ -331,6 +352,14 @@ impl SmtProver {
     /// Add `expr` as a fact. `type_of` gives an expression's integer type, so that the prover knows
     /// the width of an operation on it, and its range.
     pub fn add_constraint(&mut self, expr: &Expr, type_of: IntTypeOf) -> Result<(), String> {
+        if let Some((f, params)) = application_fact(expr) {
+            let smt = self.lower_expr(expr, type_of, None, Some(Sort::Bool))?;
+            let entry = self.functions.entry(f).or_insert((params, Vec::new()));
+            if !entry.1.contains(&smt) {
+                entry.1.push(smt);
+            }
+            return Ok(());
+        }
         // A fact with no bit-vector form only stays out of the queries that have that logic.
         let has_bits = self.bits.add(expr, type_of).is_ok();
         match self.lower_expr(expr, type_of, None, Some(Sort::Bool)) {
@@ -344,6 +373,14 @@ impl SmtProver {
             }
             Err(why) => Err(why),
         }
+    }
+
+    /// The functions of the solver that the query declares, with their facts `$call_N == f(..)`. A
+    /// function with one such fact says nothing about its call, so the query leaves it out.
+    fn applied(&self) -> impl Iterator<Item = (&String, &(usize, Vec<String>))> {
+        self.functions
+            .iter()
+            .filter(|(_, (_, facts))| facts.len() >= 2)
     }
 
     /// Adds the condition `expr`, the negation of the goal of the proof. When it has no integer
@@ -881,11 +918,32 @@ impl SmtProver {
                     wrap(value, Some(to))
                 }
             }
-            Expr::FunctionCall(c) if matches!(c.name.as_ref(), "$all" | "$any") => Err(
-                "`range(a, b).all(..)` or `.any(..)` under `||` or `!`, which the prover reads only \
-                 as a whole fact or goal, or under `&&`"
-                    .to_string(),
-            ),
+            Expr::FunctionCall(c) if c.name.starts_with(FUNCTION_PREFIX) => {
+                expect(want, Sort::Int)?;
+                let mut args = Vec::new();
+                for a in &c.args {
+                    let ty = type_of(a).map(|(t, _)| t);
+                    args.push(self.lower_expr(a, type_of, ty, Some(Sort::Int))?);
+                }
+                let f = format!("|{}|", c.name.replace('|', ""));
+                // A function with no parameters is a name.
+                if args.is_empty() {
+                    return Ok(f);
+                }
+                Ok(format!("({f} {})", args.join(" ")))
+            }
+            Expr::FunctionCall(c)
+                if matches!(
+                    c.name.as_ref(),
+                    "$all" | "$any" | crate::hir::check::range_quantifiers::WRITTEN_OUT
+                ) =>
+            {
+                Err(
+                    "`range(a, b).all(..)` or `.any(..)` under `||` or `!`, which the prover reads \
+                     only as a whole fact or goal, or under `&&`"
+                        .to_string(),
+                )
+            }
             Expr::MethodCall(m) if matches!(m.method_name.as_ref(), "all" | "any") => Err(format!(
                 "`.{}(..)`, which the prover reads only as `range(a, b).{}(..)` with constant \
                  `a` and `b`, and at most {} numbers in all",
@@ -895,6 +953,25 @@ impl SmtProver {
             )),
             _ => Err(format!("a `{}` expression", kind_name(expr))),
         }
+    }
+}
+
+/// The function and its number of parameters, when `fact` is `$call_N == f(..)` for a function `f`
+/// of the solver.
+fn application_fact(fact: &Expr) -> Option<(String, usize)> {
+    let Expr::RelationalOp(r) = fact else {
+        return None;
+    };
+    let Expr::AsCast(c) = &*r.rhs else {
+        return None;
+    };
+    match &*c.expr {
+        Expr::FunctionCall(f)
+            if r.op == RelationalOp::Eq && f.name.starts_with(FUNCTION_PREFIX) =>
+        {
+            Some((format!("|{}|", f.name.replace('|', "")), f.args.len()))
+        }
+        _ => None,
     }
 }
 
@@ -1066,7 +1143,7 @@ fn z3_values(z3_script: &str, logic: &str, body: &str) -> Result<Option<String>,
     else {
         return Ok(None);
     };
-    let names: Vec<String> = query.names().map(|n| format!("|{n}|")).collect();
+    let names = query.value_terms();
     if names.is_empty() {
         return Ok(None);
     }
@@ -1133,7 +1210,7 @@ fn run_z3(script: &str) -> Result<(String, bool), ProveError> {
 /// than 100,000 steps, and took 0.12 s with 1,000,000.
 fn vx_step_limit(logic: &str) -> u64 {
     match logic {
-        "QF_NIA" => 20_000,
+        "QF_NIA" | "QF_UFNIA" => 20_000,
         "QF_BV" => 1_000_000,
         _ => 10_000,
     }
@@ -2134,6 +2211,51 @@ mod tests {
             Some(&Sort::Bool),
             "`d == c` did not give `d` the sort of `c`"
         );
+    }
+
+    /// `name as i64`, the form of a call's name and of an application in a fact.
+    fn as_i64(e: Expr) -> Expr {
+        let ty = Type::Scalar(ElementType::I64);
+        Expr::AsCast(AsCastExpr {
+            expr: Box::new(e),
+            target_ty: ty.clone(),
+            source_ty: Some(ty),
+            span: Span::default(),
+        })
+    }
+
+    /// The fact `$call_N == f(args)`.
+    fn application(call: &str, f: &str, args: &[&str]) -> Expr {
+        let args = args.iter().map(|a| name_expr(a)).collect();
+        let name = format!("{FUNCTION_PREFIX}{f}");
+        let app = FunctionCallExpr::by_the_compiler(name.into(), args, Span::default());
+        equal(as_i64(name_expr(call)), as_i64(Expr::FunctionCall(app)))
+    }
+
+    /// A query declares a function with two facts `$call_N == f(..)` or more. The fact of a function
+    /// with one says nothing, so the query leaves it out. A function with no parameters is a name.
+    #[test]
+    fn a_query_has_the_functions_of_two_calls_or_more() {
+        let mut prover = SmtProver::new();
+        let i64_names = |_: &Expr| Some((ElementType::I64, false));
+        for fact in [
+            application("$call_0", "f", &["x", "y"]),
+            application("$call_1", "f", &["y", "y"]),
+            application("$call_2", "g", &["x"]),
+            application("$call_3", "h", &[]),
+            application("$call_4", "h", &[]),
+        ] {
+            prover.add_constraint(&fact, &i64_names).unwrap();
+        }
+        let body = prover.script_body().unwrap();
+        assert!(
+            body.contains("(declare-fun |$fn:f| (Int Int) Int)\n"),
+            "{body}"
+        );
+        assert!(body.contains("(|$fn:f| |x| |y|)"), "{body}");
+        assert!(!body.contains("$fn:g"), "{body}");
+        assert!(body.contains("(declare-fun |$fn:h| () Int)\n"), "{body}");
+        assert!(body.contains(" |$fn:h|)"), "{body}");
     }
 
     /// `let _ = a; let _ = b;` says nothing about `a == b`.
