@@ -1,0 +1,52 @@
+// Two calls give equal results only when they call one function that writes only its own
+// variables, with equal arguments. The prover must refuse each proof below.
+// `contracts_with_calls_of_one_function_with_equal_arguments.vx` has the proofs that it makes.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: Error[E8001] {{.*}} Function '_a_function_that_calls_c' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_two_functions' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_arguments_that_can_differ' cannot prove postcondition
+import core::convert;
+
+extern {
+  fn rand() -> i32;
+}
+
+fn square(x : i64) -> i64
+requires -1000 <= x && x <= 1000 {
+  return x * x;
+}
+
+fn cube(x : i64) -> i64
+requires -100 <= x && x <= 100 {
+  return x * x * x;
+}
+
+// `rand` can give a new number at each call.
+fn roll(x : i64) -> i64
+requires -1000 <= x && x <= 1000 {
+  return x + i64::from(unsafe { rand() } % 2i32);
+}
+
+fn _a_function_that_calls_c(i : i64, j : i64) -> i64
+requires i == j && -1000 <= i && i <= 1000
+ensures return == 0 {
+  return roll(i) - roll(j);
+}
+
+fn _two_functions(i : i64) -> i64
+requires -100 <= i && i <= 100
+ensures return == 0 {
+  return square(i) - cube(i);
+}
+
+// `square(-2)` is `square(2)`.
+fn _arguments_that_can_differ(i : i64, j : i64) -> i64
+requires i != j && -1000 <= i && i <= 1000 && -1000 <= j && j <= 1000
+ensures square(i) != square(j) {
+  return 0;
+}
+
+fn main() -> i32 {
+  return 0;
+}
