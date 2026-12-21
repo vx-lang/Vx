@@ -10,6 +10,7 @@
 // A field must not move while a borrow of it, or of the struct that holds it, is still used.
 // After `let ax = a.x;`, a borrow `pb` of `a` would read the vector that `ax` owns, and `ax`
 // can free its buffer. The move of the place that a call runs on keeps its own message.
+import core::ops;
 import std::vec;
 
 struct S {
@@ -40,6 +41,22 @@ fn make() -> S {
     x : x,
     y : Vec<i64>::new()
   };
+}
+
+impl S {
+  fn with(self : &S, _k : i32) -> &S {
+    return self;
+  }
+}
+
+impl Index for S {
+  type Output = Vec<i64>;
+  fn index(self : &S, i : i32) -> &Vec<i64> {
+    if i == 0 {
+      return &self.x;
+    }
+    return &self.y;
+  }
 }
 
 // CHECK: Error[E4007] {{.*}}:[[@LINE+4]]:{{[0-9]+}}: `a.x` is moved while it is borrowed, and the borrow is used after the move
@@ -133,6 +150,37 @@ fn the_receiver_and_an_argument() -> void {
   println!("{}", a.y.len());
 }
 
+// A task holds what it reads until its join.
+// CHECK: Error[E4007] {{.*}}:[[@LINE+7]]:{{[0-9]+}}: `a.x` is moved while it is borrowed, and the borrow is used after the move
+fn a_task_that_reads_the_field() -> void {
+  let a = make();
+  tasks {
+    let h = spawn {
+      first(&a.x, 0)
+    };
+    let n = take(a.x);
+    println!("{} {}", n, h.join());
+  };
+}
+
+// A field of the result is read, so the call does not check its receiver after the arguments.
+// CHECK: Error[E4007] {{.*}}:[[@LINE+4]]:{{[0-9]+}}: `a.x` is moved while it is borrowed, and the borrow is used after the move
+fn the_receiver_of_a_call_whose_field_is_read() -> void {
+  let a = make();
+  let pb = &a;
+  let n = a.with(take(a.x)).y.len();
+  println!("{} {}", n, pb.x.len());
+}
+
+// The call runs on `a[i]`, which is not the field `a.x` as a place.
+// CHECK: Error[E4007] {{.*}}:[[@LINE+4]]:{{[0-9]+}}: `a.x` is moved while it is borrowed, and the borrow is used after the move
+fn an_index_of_the_struct_as_the_receiver(i : i32) -> void {
+  let a = make();
+  let pb = &a;
+  let n = *a[i].get_ref(take(a.x) - 1);
+  println!("{} {}", n, pb.x.len());
+}
+
 fn main() -> i32 {
   a_borrow_of_the_struct();
   a_borrow_of_the_field();
@@ -144,5 +192,8 @@ fn main() -> i32 {
   an_argument_of_a_call_whose_field_is_read();
   the_receiver_of_the_call();
   the_receiver_and_an_argument();
+  a_task_that_reads_the_field();
+  the_receiver_of_a_call_whose_field_is_read();
+  an_index_of_the_struct_as_the_receiver(0);
   return 0;
 }
