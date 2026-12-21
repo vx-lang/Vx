@@ -636,7 +636,7 @@ function, or a closure.
 
 Vx uses a **linear type discipline** for resource-owning types. A linear value must be used exactly once — using it consumes it, and any subsequent use is a compile-time error. This statically prevents double-free, use-after-free, and resource leaks.
 
-A value must not move while a borrow of it is in use (E4007). The value of a `let` holds what its earlier parts borrow while its later parts run. So in `let a = keep(&mut t, consume(t));`, the move of `t` is an error. A later part may still read `t`, as in `let a = keep(&mut t, t.len());`.
+A value must not move while a borrow of it is in use (E4007). The value of a `let` holds what its earlier parts borrow while its later parts run. So in `let a = keep(&mut t, consume(t));`, the move of `t` is an error. A later part may still read `t`, as in `let a = keep(&mut t, t.len());`, but may not borrow it `&mut`. A `&mut` that an earlier call returned is in use at once, so `let a = keep(id(&mut t), t.len());` is an error (E4004). A method that takes `&self` or `&mut self` borrows its receiver before its arguments run, so `v[0].add(grow(&mut v))` is an error (E4003).
 
 ### Linear Types (consumed on use)
 

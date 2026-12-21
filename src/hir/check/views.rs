@@ -269,7 +269,7 @@ impl<'a> TypeChecker<'a> {
                     if let Some(view) = self.borrow.views.get(id.name.as_ref()).cloned() {
                         let view_is_mut = self.is_mutable(id.name.as_ref());
                         for (owner, path) in &view.owners {
-                            self.check_borrow_conflicts(owner, path, view_is_mut, span);
+                            self.check_borrow_conflicts(owner, path, view_is_mut, None, span);
                         }
                         closure_views.push((view, view_is_mut));
                     }
@@ -303,7 +303,7 @@ impl<'a> TypeChecker<'a> {
             }
         }
         for (owner, path) in &view.owners {
-            self.check_borrow_conflicts(owner, path, is_mut, span);
+            self.check_borrow_conflicts(owner, path, is_mut, None, span);
         }
         Some(PreparedView::View(view))
     }
@@ -323,7 +323,9 @@ impl<'a> TypeChecker<'a> {
             return;
         }
         self.borrow.views.remove(name);
-        let declared = (name.to_string(), self.scope_depth_of(name));
+        let declared = self
+            .local_of(name)
+            .expect("a `let` declares its variable first");
         self.borrow.declared_views.remove(&declared);
         if let Expr::StructInit(s) = expr {
             if s.name.starts_with("Closure_") {
@@ -543,11 +545,8 @@ impl<'a> TypeChecker<'a> {
 
     /// Whether `name`, a `&` variable, may point to a broadcast, or to a view made from one.
     fn refers_to_a_broadcast(&self, name: &str) -> bool {
-        self.scope_of(name).is_some_and(|scope| {
-            self.borrow
-                .refs_to_broadcasts
-                .contains(&(name.to_string(), scope))
-        })
+        self.local_of(name)
+            .is_some_and(|local| self.borrow.refs_to_broadcasts.contains(&local))
     }
 
     /// `let name = value` or `name = value`, where `name` has the type `ty`: record whether
@@ -557,10 +556,9 @@ impl<'a> TypeChecker<'a> {
         if self.speculating {
             return;
         }
-        let Some(scope) = self.scope_of(name) else {
+        let Some(key) = self.local_of(name) else {
             return;
         };
-        let key = (name.to_string(), scope);
         if matches!(ty, Type::Borrow { is_mut: false, .. }) && self.repeats(value) {
             self.borrow.refs_to_broadcasts.insert(key);
         } else {

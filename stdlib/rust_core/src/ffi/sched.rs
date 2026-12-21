@@ -1748,6 +1748,7 @@ mod tests {
         let child = unsafe { libc::fork() };
         assert!(child >= 0, "fork failed");
         if child == 0 {
+            crate::ffi::stack::close_the_files_of_the_parent();
             if !crate::ffi::stack::turn_on_shadow_stacks() {
                 unsafe { libc::_exit(NO_SHADOW_STACKS) };
             }

@@ -345,9 +345,11 @@ The `assert` checks each element when the program runs. After it, the prover kno
 `a[1] == 2`, `a[2] == 2` and `a[3] == 2`, and these meet the `requires` of `sum_two`.
 
 When an end is not a constant, as in `range(0, n)`, or the range has more than 1024 numbers, the
-condition stays one fact. Each proof writes it out for the numbers that the proof needs: the index of
-each element that it reads, and the start of the range. A goal `all` holds when it holds for one
-number that nothing else names. This works in a loop `invariant` too:
+condition stays one fact. A fact `all` with constant ends also stays one fact, next to its fact for
+each number, so a read `a[j]` gets the condition for any `j` in the range. Each proof writes it out
+for the numbers that the proof needs: the index of each element that it reads, and the start of the
+range. A goal `all` holds when it holds for one number that nothing else names. This works in a
+loop `invariant` too:
 
 ```rust
 import core::iter;

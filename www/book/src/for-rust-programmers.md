@@ -73,6 +73,20 @@ lists what to change. Each item shows the Rust form and the Vx form.
   `unsafe { Tensor<f32, [4]>::uninit() }` and set every element before reading it, or use
   `Tensor<f32, [4]>::new()`, which is zeroed.
 
+## Ownership and borrowing
+
+- **Vx copies a field that holds only `Copy` values.** In Rust, `let a = s.l; let b = s.l;` is
+  E0382 when the type of `l` is not `Copy`. Vx copies a field whose type holds only numbers and
+  other `Copy` values, also when that type is not `Copy`. So both lines compile. A field with
+  something to drop, such as a `Vec`, moves as in Rust.
+- **A field cannot move out of a value with no name.** Rust accepts `let x = make().a;`. Vx gives
+  E4013, because the value drops all of its fields at the end of the statement. Write
+  `let m = make();` and then `let x = m.a;`.
+- **A closure or a task holds the whole variable.** Rust 2021 captures only the fields that a
+  closure uses. In Vx, a closure or a task that changes `s.v` holds all of `s`, until the last use
+  of the closure or the join of the task. Borrow the field first: `let v = &mut s.v;`.
+  [One field of a struct](tasks.md#one-field-of-a-struct) shows a program.
+
 ## Control flow
 
 - **A `match` arm's body is a block.** `0 => 7,` is `0 => { 7 },`.
