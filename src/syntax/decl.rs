@@ -98,6 +98,9 @@ pub struct Function {
     pub name: Symbol,
     pub generics: Vec<GenericParam>,
     pub params: Vec<(Symbol, Type)>,
+    /// Each local variable of the function, indexed by [`LocalId`]: the parameters first, in
+    /// order. Empty until `number_locals` runs.
+    pub locals: Vec<LocalInfo>,
     /// The parameters written `mut x : T`. The others, like a `let` without `mut`, cannot be
     /// assigned or borrowed `&mut`.
     pub mut_params: Vec<Symbol>,
@@ -150,6 +153,7 @@ impl Function {
 
     pub fn clone_signature(&self, preserve_body: bool) -> Self {
         Self {
+            locals: Vec::new(),
             name: self.name.clone(),
             generics: self.generics.clone(),
             params: self.params.clone(),

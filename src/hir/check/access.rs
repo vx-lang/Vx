@@ -176,6 +176,7 @@ impl<'a> TypeChecker<'a> {
         };
         match (value, elem == ElementType::Bool) {
             (Value::Bool(b), true) => Some(Expr::Identifier(IdentifierExpr {
+                local: None,
                 name: if b { "true".into() } else { "false".into() },
                 span: *span,
             })),
@@ -426,6 +427,22 @@ impl<'a> TypeChecker<'a> {
         result
     }
 
+    /// The pass that numbered the locals found that `name` at `span` is the local `local`. The
+    /// scopes here must find the same variable.
+    fn assert_same_local(&self, name: &str, local: crate::syntax::LocalId, span: Span) {
+        let found = self.scopes.iter().rev().find_map(|s| s.get(name));
+        match found.map(|v| v.local) {
+            Some(Some(have)) => assert_eq!(
+                have, local,
+                "`{name}` at {span:?} is local {local:?}, but the checker's scopes find {have:?}"
+            ),
+            Some(None) => {
+                panic!("`{name}` at {span:?} is local {local:?}, but its binder has no ID")
+            }
+            None => panic!("`{name}` at {span:?} is local {local:?}, but no scope declares it"),
+        }
+    }
+
     pub(crate) fn check_identifier_expr(&mut self, expr: &mut Expr, consume: bool) -> Type {
         match expr {
             Expr::Identifier(id) => {
@@ -439,6 +456,10 @@ impl<'a> TypeChecker<'a> {
                 }
                 if let Some(ty) = self.check_extent_name_read(&name, span) {
                     return ty;
+                }
+                // A probe that drops its errors can type a name outside the scope that declares it.
+                if let Some(local) = id.local.filter(|_| self.kept_from_probe.is_none()) {
+                    self.assert_same_local(&name, local, span);
                 }
 
                 // Track variable usage for W1001/W1009 diagnostics
@@ -616,6 +637,7 @@ impl<'a> TypeChecker<'a> {
                         if let Ok(value) = &c.value {
                             *expr = match c.ty {
                                 ElementType::Bool => Expr::Identifier(IdentifierExpr {
+                                    local: None,
                                     name: value.clone(),
                                     span,
                                 }),
@@ -1563,6 +1585,7 @@ impl<'a> TypeChecker<'a> {
             let constant = matches!(
                 self.eval_expr(
                     &Expr::Identifier(crate::syntax::expr::IdentifierExpr {
+                        local: None,
                         name: name.clone(),
                         span: *ix_span,
                     }),

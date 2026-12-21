@@ -8,13 +8,13 @@
 // A load of a tensor element cannot use the Release ordering, so it stops the program, as
 // `AtomicI32::load` does.
 //
-// RUN: not vxc %s --run 2>&1 | FileCheck %s --implicit-check-not="after"
+// RUN: not vxc %s --run 2>&1 | FileCheck %s --implicit-check-not="after the atomic load"
 // CHECK: atomic load: the ordering cannot be Release or AcqRel
 import core::sync::atomic;
 
 fn main() -> i32 {
   let h = Tensor<i64, [2]>::fill(4i64);
   let v = atomic_load_i64(&h, 0, AtomicOrdering::Release);
-  println!("after {}", v);
+  println!("after the atomic load {}", v);
   return 0;
 }

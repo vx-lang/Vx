@@ -510,6 +510,9 @@ pub(crate) struct Poller {
     wake_read: RawFd,
     /// A byte on this pipe makes the poller read the list again.
     wake_write: RawFd,
+    /// The number of sockets of the last poll that waits. A test waits on this word.
+    #[cfg(test)]
+    sockets_of_last_wait: AtomicI64,
 }
 
 static POLLER: OnceLock<&'static Poller> = OnceLock::new();
@@ -533,6 +536,8 @@ impl Poller {
             polling: AtomicBool::new(own_thread),
             wake_read: pipe[0],
             wake_write: pipe[1],
+            #[cfg(test)]
+            sockets_of_last_wait: AtomicI64::new(-1),
         }))
     }
 
@@ -626,6 +631,12 @@ impl Poller {
                 revents: 0,
             });
             words.push(word);
+        }
+        #[cfg(test)]
+        if timeout != 0 {
+            self.sockets_of_last_wait
+                .store(words.len() as i64, Ordering::SeqCst);
+            sched::note_a_change();
         }
         if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) } <= 0 {
             return Vec::new();
@@ -2363,13 +2374,48 @@ mod tests {
         std::io::Read::read_exact(&mut s, &mut byte).unwrap();
     }
 
-    /// Waits until `what` is true, for at most 5 seconds. Gives what it saw last.
+    /// Waits until `what` is true, for at most 5 seconds. Gives true if a call of `what` gave true.
     fn eventually(what: impl Fn() -> bool) -> bool {
         let end = Instant::now() + Duration::from_secs(5);
-        while !what() && Instant::now() < end {
+        while !what() {
+            if Instant::now() > end {
+                return false;
+            }
             std::thread::sleep(Duration::from_millis(1));
         }
-        what()
+        true
+    }
+
+    /// Waits until `word` is `want`, for at most 5 seconds. Gives whether it was.
+    fn wait_until(word: &AtomicI64, want: i64) -> bool {
+        let deadline = crate::ffi::wait::vx_clock_ns() + 5_000_000_000;
+        loop {
+            let seen = word.load(Ordering::SeqCst);
+            if seen == want {
+                return true;
+            }
+            if crate::ffi::wait::vx_clock_ns() >= deadline {
+                return false;
+            }
+            unsafe { crate::ffi::wait::vx_wait_while_until(word.as_ptr(), seen, deadline, 0) };
+        }
+    }
+
+    /// Waits until `what` is true, for at most 5 seconds. Gives whether it was. It reads `what`
+    /// again each time a poll waits or a worker goes to sleep.
+    fn until_a_change_makes(what: impl Fn() -> bool) -> bool {
+        let deadline = crate::ffi::wait::vx_clock_ns() + 5_000_000_000;
+        loop {
+            let seen = crate::ffi::sched::CHANGES.load(Ordering::SeqCst);
+            if what() {
+                return true;
+            }
+            if crate::ffi::wait::vx_clock_ns() >= deadline {
+                return false;
+            }
+            let word = crate::ffi::sched::CHANGES.as_ptr();
+            unsafe { crate::ffi::wait::vx_wait_while_until(word, seen, deadline, 0) };
+        }
     }
 
     /// Whether a worker of `sched` polls now, and `entries` sockets are on its list.
@@ -2509,19 +2555,25 @@ mod tests {
             socket: soon,
             woke: AtomicI64::new(0),
         };
+        let poller = sched.poller().unwrap();
         let group = tasks_begin(Some(sched));
         unsafe {
             vx_task_start(group, wait_for_a_byte, env_with(&first as *const Waiter));
-            assert!(eventually(|| polls(sched, 1)), "no worker polls");
+            // The other worker must sleep, so that the push of the second task wakes it, and does
+            // not interrupt the poll.
+            let polling = until_a_change_makes(|| {
+                poller.sockets_of_last_wait.load(Ordering::SeqCst) == 1 && sched.sleepers() == 1
+            });
             vx_task_start(group, wait_for_a_byte, env_with(&second as *const Waiter));
-            assert!(
-                eventually(|| polls(sched, 2)),
-                "the second socket is not on the list"
-            );
+            // `wait_ready` puts the socket on the list and does not read it first. So the byte
+            // can come now: the task sees it only through a poll that has its socket.
             send_byte(&soon_peer);
-            let woke = eventually(|| second.woke.load(Ordering::SeqCst) == 1);
+            let woke = wait_until(&second.woke, 1);
             send_byte(&late_peer);
             vx_tasks_end(group);
+            // A failed assert while a task waits drops its socket, and the task then aborts
+            // the process. So the asserts come after the end of the tasks.
+            assert!(polling, "no worker polls");
             assert!(woke, "the poll did not see the second socket");
         }
     }

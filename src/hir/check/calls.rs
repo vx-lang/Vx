@@ -1098,6 +1098,7 @@ impl<'a> TypeChecker<'a> {
         // about an extent that the caller does not know.
         let extents = self.callee_extent_values(&callee_params, args, &mut |name| {
             Expr::Identifier(IdentifierExpr {
+                local: None,
                 name: format!("$extent_{}_{}_{name}", span.line, span.column).into(),
                 span: *span,
             })
@@ -1118,6 +1119,7 @@ impl<'a> TypeChecker<'a> {
                 arg.clone()
             } else {
                 Expr::Identifier(IdentifierExpr {
+                    local: None,
                     name: format!("$arg_{}_{}_{i}", span.line, span.column).into(),
                     span: *span,
                 })
@@ -1278,6 +1280,7 @@ impl<'a> TypeChecker<'a> {
                     if !ty.has_generic_params() {
                         let answer = !self.drops_glue(ty).is_empty();
                         *expr = Expr::Identifier(IdentifierExpr {
+                            local: None,
                             name: if answer { "true" } else { "false" }.into(),
                             span: fc.span,
                         });

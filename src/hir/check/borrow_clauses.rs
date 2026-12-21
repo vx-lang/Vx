@@ -192,6 +192,7 @@ pub(crate) fn rename_params(
     match e {
         Expr::Identifier(id) => match names.get(&id.name) {
             Some(to) => Expr::Identifier(crate::syntax::IdentifierExpr {
+                local: None,
                 name: to.clone(),
                 span: id.span,
             }),

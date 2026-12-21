@@ -16,6 +16,8 @@ use crate::symbol::Symbol;
 #[derive(Debug, PartialEq, Clone)]
 pub struct LetDeclStmt {
     pub name: Symbol,
+    /// The local that this `let` declares.
+    pub local: Option<LocalId>,
     pub is_mut: bool,
     pub ty_ann: Option<Type>,
     pub expr: Expr,
@@ -25,6 +27,7 @@ impl LetDeclStmt {
     pub fn new(name: String, is_mut: bool, ty_ann: Option<Type>, expr: Expr, span: Span) -> Self {
         Self {
             name: name.into(),
+            local: None,
             is_mut,
             ty_ann,
             expr,
@@ -66,6 +69,8 @@ impl ExprStmtStmt {
 #[derive(Debug, PartialEq, Clone)]
 pub struct ForLoopStmt {
     pub iter: String,
+    /// The local that the loop variable declares.
+    pub local: Option<LocalId>,
     pub iterable: Box<Expr>,
     pub invariants: Vec<Expr>,
     pub body: Vec<Statement>,
@@ -107,6 +112,7 @@ impl ForLoopStmt {
     ) -> Self {
         Self {
             iter,
+            local: None,
             iterable,
             invariants,
             body,
@@ -416,6 +422,7 @@ impl Statement {
     ) -> Statement {
         match self {
             Statement::LetDecl(e) => Statement::LetDecl(LetDeclStmt {
+                local: e.local,
                 name: e.name.clone(),
                 is_mut: e.is_mut,
                 ty_ann: e.ty_ann.as_ref().map(|t| t.substitute(mapping)),
@@ -432,6 +439,7 @@ impl Statement {
                 span: e.span,
             }),
             Statement::ForLoop(e) => Statement::ForLoop(ForLoopStmt {
+                local: e.local,
                 iter: e.iter.clone(),
                 iterable: Box::new(e.iterable.substitute(mapping)),
                 invariants: e

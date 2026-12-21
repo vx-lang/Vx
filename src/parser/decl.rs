@@ -667,6 +667,7 @@ impl<'a> Parser<'a> {
         }
 
         Ok(Function {
+            locals: Vec::new(),
             is_unsafe,
             visibility: crate::gid::Visibility::Private,
             exported: false,
@@ -3230,6 +3231,7 @@ fn distributed_matmul(a: Ref<Tensor<f32, [?, ?]>, Memory::CPU_DRAM>, b: Ref<Tens
         let program = parser.parse().unwrap();
         let func = &program.functions[0];
         if let Statement::LetDecl(LetDeclStmt {
+            local: _,
             name,
             is_mut,
             ty_ann: ty,
@@ -3389,6 +3391,7 @@ fn distributed_matmul(a: Ref<Tensor<f32, [?, ?]>, Memory::CPU_DRAM>, b: Ref<Tens
         let mut parser = Parser::new(&tokens, input);
         let program = parser.parse().unwrap();
         if let Statement::ForLoop(ForLoopStmt {
+            local: _,
             iter,
             iterable,
             body,

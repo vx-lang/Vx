@@ -121,7 +121,7 @@ impl Names {
         match pattern {
             Pattern::Wildcard => {}
             Pattern::Literal(e) => self.expr(e),
-            Pattern::Identifier(name) => {
+            Pattern::Identifier(name, _) => {
                 self.locals.insert(name.clone());
             }
             Pattern::EnumVariant {
