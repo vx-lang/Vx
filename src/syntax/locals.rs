@@ -14,7 +14,7 @@
 
 use super::*;
 use crate::symbol::Symbol;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// A local variable of one function. The number indexes [`Function::locals`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -38,6 +38,16 @@ pub struct LocalInfo {
     pub kind: LocalKind,
 }
 
+/// Adds a local to `locals`, and gives its ID.
+pub fn add_local(locals: &mut Vec<LocalInfo>, name: &str, kind: LocalKind) -> LocalId {
+    let id = LocalId(u32::try_from(locals.len()).expect("fewer than 2^32 locals"));
+    locals.push(LocalInfo {
+        name: name.into(),
+        kind,
+    });
+    id
+}
+
 /// Gives an ID to each local of each function of `module`, and to each use of one.
 pub fn number_locals_in(module: &mut Program) {
     let impls = module.impls.iter_mut().flat_map(|i| i.methods.iter_mut());
@@ -54,18 +64,50 @@ pub fn number_locals_in(module: &mut Program) {
 /// their types, then the others in the order they are written. A use of a local gets the ID of
 /// the binder it refers to.
 pub fn number_locals(f: &mut Function) {
-    let mut n = Numbering::default();
-    n.open();
+    let mut n = Numbering::new(Mode::Give, f);
     for (name, _) in &f.params {
-        n.declare(name, LocalKind::Param);
+        n.bind(name, LocalKind::Param, &mut None);
     }
     for name in distinct_extent_names(&f.params) {
-        n.declare(&name, LocalKind::Extent);
+        n.bind(&name, LocalKind::Extent, &mut None);
     }
-    f.requires.iter_mut().for_each(|e| n.expr(e));
-    f.ensures.iter_mut().for_each(|e| n.expr(e));
-    n.stmts(&mut f.body);
+    n.function_body(f);
     f.locals = n.locals;
+}
+
+/// Gives an ID to each binder of `f` that has none: a variable that the checker added. A use
+/// with no ID of such a variable gets its ID too. The other IDs stay.
+pub fn give_new_ids(f: &mut Function) {
+    let mut n = Numbering::new(Mode::GiveNew, f);
+    n.parameters(f);
+    n.locals = std::mem::take(&mut f.locals);
+    n.function_body(f);
+    f.locals = n.locals;
+}
+
+/// Asserts that each binder of `f` holds an ID, and that no two binders hold one ID. A use that
+/// holds an ID must be in the scope of the binder with that ID, and no nearer binder may have
+/// its name. A use with no ID is not checked yet.
+pub fn check_locals(f: &mut Function) {
+    let mut n = Numbering::new(Mode::Check, f);
+    n.parameters(f);
+    n.function_body(f);
+}
+
+/// Changes each use of `from` in `stmts` and `value` to a use of `to`.
+pub fn move_uses(stmts: &mut [Statement], value: Option<&mut Expr>, from: LocalId, to: LocalId) {
+    let mut n = Numbering {
+        mode: Mode::Move { from, to },
+        function: Symbol::from(""),
+        locals: Vec::new(),
+        scopes: vec![HashMap::new()],
+        seen: HashSet::new(),
+        new: HashSet::new(),
+    };
+    n.stmts(stmts);
+    if let Some(e) = value {
+        n.expr(e);
+    }
 }
 
 /// The extent names of `params`, each once, in order. Two parameters can name one extent.
@@ -104,13 +146,59 @@ impl Function {
     }
 }
 
-#[derive(Default)]
+/// What the walk does with the IDs.
+#[derive(PartialEq)]
+enum Mode {
+    /// Gives each binder a new ID, and each use the ID of its binder.
+    Give,
+    /// Gives a new ID only to a binder with none, and to the uses with none of such a binder.
+    GiveNew,
+    /// Checks the IDs.
+    Check,
+    /// Changes each use of one local to a use of another.
+    Move { from: LocalId, to: LocalId },
+}
+
 struct Numbering {
+    mode: Mode,
+    /// The name of the function, for the messages of a failed check.
+    function: Symbol,
     locals: Vec<LocalInfo>,
     scopes: Vec<HashMap<Symbol, LocalId>>,
+    /// The IDs that the binders hold, in check mode.
+    seen: HashSet<LocalId>,
+    /// The IDs that this walk gave, in `GiveNew` mode.
+    new: HashSet<LocalId>,
 }
 
 impl Numbering {
+    fn new(mode: Mode, f: &Function) -> Self {
+        Numbering {
+            mode,
+            function: f.name.clone(),
+            locals: Vec::new(),
+            scopes: vec![HashMap::new()],
+            seen: HashSet::new(),
+            new: HashSet::new(),
+        }
+    }
+
+    /// The parameters of a numbered function and the extent names of their types.
+    fn parameters(&mut self, f: &Function) {
+        for i in 0..f.params.len() {
+            self.bind(&f.params[i].0, LocalKind::Param, &mut f.param_local(i));
+        }
+        for (k, name) in distinct_extent_names(&f.params).into_iter().enumerate() {
+            self.bind(&name, LocalKind::Extent, &mut f.extent_local(k, &name));
+        }
+    }
+
+    fn function_body(&mut self, f: &mut Function) {
+        f.requires.iter_mut().for_each(|e| self.expr(e));
+        f.ensures.iter_mut().for_each(|e| self.expr(e));
+        self.stmts(&mut f.body);
+    }
+
     fn open(&mut self) {
         self.scopes.push(HashMap::new());
     }
@@ -119,19 +207,52 @@ impl Numbering {
         self.scopes.pop().expect("a scope is open");
     }
 
-    fn declare(&mut self, name: &Symbol, kind: LocalKind) -> LocalId {
-        let id = LocalId(u32::try_from(self.locals.len()).expect("fewer than 2^32 locals"));
-        self.locals.push(LocalInfo {
-            name: name.clone(),
-            kind,
-        });
+    /// A binder of `name`, which holds its ID in `slot`.
+    fn bind(&mut self, name: &Symbol, kind: LocalKind, slot: &mut Option<LocalId>) {
+        let id = match (&self.mode, *slot) {
+            (Mode::Give, _) | (Mode::GiveNew, None) => {
+                let id = add_local(&mut self.locals, name, kind);
+                self.new.insert(id);
+                *slot = Some(id);
+                id
+            }
+            (Mode::GiveNew, Some(id)) => id,
+            // A binder only declares a name here.
+            (Mode::Move { .. }, _) => return,
+            (Mode::Check, _) => {
+                let f = &self.function;
+                let id = slot.unwrap_or_else(|| panic!("`{name}` in `{f}` declares no local"));
+                assert!(
+                    self.seen.insert(id),
+                    "two binders in `{f}` declare local {id:?}"
+                );
+                id
+            }
+        };
         let scope = self.scopes.last_mut().expect("a scope is open");
         scope.insert(name.clone(), id);
-        id
     }
 
     fn find(&self, name: &str) -> Option<LocalId> {
         self.scopes.iter().rev().find_map(|s| s.get(name).copied())
+    }
+
+    fn use_of(&mut self, id: &mut IdentifierExpr) {
+        let found = self.find(&id.name);
+        match (&self.mode, id.local) {
+            (Mode::Give, _) => id.local = found,
+            (Mode::GiveNew, None) => id.local = found.filter(|l| self.new.contains(l)),
+            (Mode::Move { from, to }, Some(l)) if l == *from => id.local = Some(*to),
+            (Mode::Check, Some(l)) => assert_eq!(
+                Some(l),
+                found,
+                "`{}` at {:?} in `{}` holds local {l:?}, but the binder in scope is {found:?}",
+                id.name,
+                id.span,
+                self.function
+            ),
+            (Mode::GiveNew | Mode::Check | Mode::Move { .. }, _) => {}
+        }
     }
 
     fn block(&mut self, stmts: &mut [Statement]) {
@@ -160,7 +281,7 @@ impl Numbering {
             Statement::LetDecl(l) => {
                 // The value is read before the new name exists: `let x = x + 1`.
                 self.expr(&mut l.expr);
-                l.local = Some(self.declare(&l.name, LocalKind::Let));
+                self.bind(&l.name, LocalKind::Let, &mut l.local);
             }
             Statement::Return(r) => {
                 if let Some(e) = &mut r.expr {
@@ -171,7 +292,7 @@ impl Numbering {
             Statement::ForLoop(l) => {
                 self.expr(&mut l.iterable);
                 self.open();
-                l.local = Some(self.declare(&l.iter.as_str().into(), LocalKind::For));
+                self.bind(&l.iter.as_str().into(), LocalKind::For, &mut l.local);
                 l.invariants.iter_mut().for_each(|e| self.expr(e));
                 self.block(&mut l.body);
                 self.close();
@@ -191,21 +312,26 @@ impl Numbering {
                 self.block(&mut l.body);
                 self.close();
             }
-            // A macro call left after expansion holds tokens, not expressions. A drop is
-            // written by the checker, after this pass.
-            Statement::Break(_)
-            | Statement::Continue(_)
-            | Statement::MacroCall(_)
-            | Statement::Drop(_)
-            | Statement::Error(_) => {}
+            // The checker writes a drop. Its call and its time limit can read locals.
+            Statement::Drop(d) => {
+                for e in d.expr.iter_mut().chain(d.limit.iter_mut()) {
+                    self.expr(e);
+                }
+            }
+            // The checker gives the `break` that leaves a `tasks` block a value.
+            Statement::Break(b) => {
+                if let Some(e) = &mut b.tasks_value {
+                    self.expr(e);
+                }
+            }
+            // A macro call left after expansion holds tokens, not expressions.
+            Statement::Continue(_) | Statement::MacroCall(_) | Statement::Error(_) => {}
         }
     }
 
     fn pattern(&mut self, p: &mut Pattern) {
         match p {
-            Pattern::Identifier(name, local) => {
-                *local = Some(self.declare(name, LocalKind::Pattern));
-            }
+            Pattern::Identifier(name, local) => self.bind(name, LocalKind::Pattern, local),
             Pattern::EnumVariant { payload, .. } => {
                 for p in payload.iter_mut().flatten() {
                     self.pattern(p);
@@ -217,7 +343,7 @@ impl Numbering {
 
     fn expr(&mut self, e: &mut Expr) {
         match e {
-            Expr::Identifier(id) => id.local = self.find(&id.name),
+            Expr::Identifier(id) => self.use_of(id),
             Expr::Number(_)
             | Expr::StringLiteral(_)
             | Expr::TransferPredicate(_)
@@ -298,11 +424,17 @@ impl Numbering {
             Expr::VecMacro(v) => v.elements.iter_mut().for_each(|e| self.expr(e)),
             Expr::Closure(c) => {
                 self.open();
-                c.param_locals = c
-                    .params
-                    .iter()
-                    .map(|(name, _)| self.declare(name, LocalKind::ClosureParam))
-                    .collect();
+                let renumber = self.mode == Mode::Give;
+                let mut ids = Vec::new();
+                for (i, (name, _)) in c.params.iter().enumerate() {
+                    let mut slot = c.param_locals.get(i).copied().filter(|_| !renumber);
+                    self.bind(name, LocalKind::ClosureParam, &mut slot);
+                    ids.extend(slot);
+                }
+                // In check mode, `bind` failed for a parameter with no ID.
+                if matches!(self.mode, Mode::Give | Mode::GiveNew) {
+                    c.param_locals = ids;
+                }
                 self.expr(&mut c.body);
                 self.close();
             }

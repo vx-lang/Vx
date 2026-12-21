@@ -423,6 +423,8 @@ impl<'a> TypeChecker<'a> {
             // A second check of the code adds the same places again, so the set needs no copy.
             secret_reads: _,
             scopes,
+            // An ID that a probe gave stays taken, so that no two variables get one ID.
+            locals: _,
             allow_cross_topology,
             print_borrow_clauses,
             trusted,

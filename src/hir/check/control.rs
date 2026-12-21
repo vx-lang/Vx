@@ -1847,24 +1847,33 @@ impl<'a> TypeChecker<'a> {
                 span,
             )));
         }
-        let name: crate::symbol::Symbol = match &**subject {
-            Expr::Identifier(id) => id.name.clone(),
-            _ => "match_subject".into(),
+        let (name, local): (crate::symbol::Symbol, _) = match &**subject {
+            Expr::Identifier(id) => (id.name.clone(), id.local),
+            _ => ("match_subject".into(), None),
         };
-        let value = || Expr::Identifier(IdentifierExpr::new(name.clone(), span));
+        let value = || {
+            Expr::Identifier(IdentifierExpr {
+                local,
+                name: name.clone(),
+                span,
+            })
+        };
         // From the last arm to the first: each arm is an `if` whose `else` is the arms after it.
         let mut rest: Option<Vec<Statement>> = None;
         for arm in arms.iter().rev() {
             rest = Some(match &arm.pattern {
                 Pattern::Wildcard => arm.body.clone(),
-                Pattern::Identifier(bound, _) => {
-                    let mut body = vec![Statement::LetDecl(crate::syntax::LetDeclStmt::new(
+                Pattern::Identifier(bound, local) => {
+                    let mut bind = crate::syntax::LetDeclStmt::new(
                         bound.to_string(),
                         false,
                         None,
                         value(),
                         span,
-                    ))];
+                    );
+                    // The name of the arm is now this `let`.
+                    bind.local = *local;
+                    let mut body = vec![Statement::LetDecl(bind)];
                     body.extend(arm.body.iter().cloned());
                     body
                 }

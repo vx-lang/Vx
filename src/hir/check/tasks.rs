@@ -1307,12 +1307,23 @@ impl TypeChecker<'_> {
                 && !binds(&tb.stmts, &name)
                 && !tb.ret.as_deref().is_some_and(|r| binds_in_expr(r, &name));
             if movable {
+                // The uses in the task are now uses of the new variable.
+                let outer = self.local_of(&name);
+                let local = self.new_local(&name, crate::syntax::LocalKind::Let);
+                if let Some(outer) = outer {
+                    let ret = tb.ret.as_deref_mut();
+                    crate::syntax::locals::move_uses(&mut tb.stmts, ret, outer, local);
+                }
                 moves.push(Statement::LetDecl(LetDeclStmt {
-                    local: None,
+                    local: Some(local),
                     name: name.clone(),
                     is_mut: self.is_mutable(&name),
                     ty_ann: None,
-                    expr: Expr::Identifier(IdentifierExpr::new(name, tb.span)),
+                    expr: Expr::Identifier(IdentifierExpr {
+                        local: outer,
+                        name,
+                        span: tb.span,
+                    }),
                     span: tb.span,
                 }));
             }

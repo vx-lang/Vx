@@ -827,7 +827,8 @@ pub(crate) struct UnrollCandidate {
 #[derive(Debug, Clone)]
 pub(crate) struct ScopeVar {
     pub(crate) ty: (Type, Topology),
-    /// `None` for a variable that the checker made, until it gives such variables IDs.
+    /// `None` for most variables that the checker adds. They get IDs at the end of the check of
+    /// the function.
     pub(crate) local: Option<crate::syntax::LocalId>,
 }
 
@@ -835,6 +836,9 @@ pub struct TypeChecker<'a> {
     pub worker: &'a mut crate::session::LocalWorkerState,
     pub env: &'a GlobalAstEnv<'a>,
     pub(crate) scopes: Vec<HashMap<crate::symbol::Symbol, ScopeVar>>,
+    /// The locals of the function being checked. A variable that the checker adds gets its ID
+    /// here.
+    pub(crate) locals: Vec<crate::syntax::LocalInfo>,
     pub allow_cross_topology: bool,
     /// `vxc --print-borrow-clauses`: print the borrow clauses that the checker can prove for each
     /// function of this file.
@@ -1087,6 +1091,7 @@ impl<'a> TypeChecker<'a> {
             env,
             worker,
             scopes: vec![HashMap::new()],
+            locals: Vec::new(),
             errors: crate::diagnostic::DiagnosticsVec {
                 macro_call_sites: env.macro_call_sites.clone(),
                 ..crate::diagnostic::DiagnosticsVec::new()
@@ -1405,6 +1410,20 @@ impl<'a> TypeChecker<'a> {
 
     pub fn insert(&mut self, name: String, ty: Type) {
         self.insert_local(name, ty, None);
+    }
+
+    /// A new local of the function being checked, for a variable that the checker adds.
+    pub(crate) fn new_local(
+        &mut self,
+        name: &str,
+        kind: crate::syntax::LocalKind,
+    ) -> crate::syntax::LocalId {
+        crate::syntax::locals::add_local(&mut self.locals, name, kind)
+    }
+
+    /// The local that `name` is in the innermost scope that declares it.
+    pub(crate) fn local_of(&self, name: &str) -> Option<crate::syntax::LocalId> {
+        self.scopes.iter().rev().find_map(|s| s.get(name))?.local
     }
 
     /// Declares `name` as the local `local`, which a binder in the program holds.
@@ -2460,6 +2479,11 @@ impl<'a> TypeChecker<'a> {
         if !func.generics.is_empty() {
             return;
         }
+        // A function that the compiler made after macro expansion has no list of locals yet. Its
+        // body can hold the IDs of the function that it came from, as a closure's does.
+        if func.locals.is_empty() {
+            crate::syntax::locals::number_locals(func);
+        }
         // Diagnostics name the file the function is written in, even when it is a generic
         // instance or a copied default checked from inside another file's function.
         let prev_file = std::mem::replace(&mut self.errors.file, func.file.clone());
@@ -2717,6 +2741,8 @@ impl<'a> TypeChecker<'a> {
             self.set_mutable(name.as_ref(), func.mut_params.contains(name));
         }
         self.declare_extent_names(func);
+        // A variable that the checker adds to the body gets its ID from this list.
+        let outer_locals = std::mem::replace(&mut self.locals, std::mem::take(&mut func.locals));
         // Inside a transfer lowering, the raw:: primitives may only touch tiles the
         // transfer was given -- record the parameter names they are allowed to name.
         if self.seam.lowering_edge.is_some() {
@@ -2893,6 +2919,9 @@ impl<'a> TypeChecker<'a> {
 
         self.pop_scope();
         assert_eq!(self.scopes.len(), 1, "a function body left a scope open");
+        func.locals = std::mem::replace(&mut self.locals, outer_locals);
+        crate::syntax::locals::give_new_ids(func);
+        crate::syntax::locals::check_locals(func);
         self.consteval.hidden_parameters = prev_hidden_parameters;
         self.scopes.extend(outer_scopes);
         self.borrow.moved_vars.extend(outer_moved);

@@ -786,60 +786,61 @@ fn let_stmt(name: &str, is_mut: bool, ty: Type, value: Expr) -> Statement {
 }
 
 /// Renames free occurrences of `from` to `to` in `stmts`, stopping at a `let` that shadows
-/// `from`. Returns true if a top-level `let` in `stmts` shadowed `from`.
-fn rename_free_in_stmts(stmts: &mut [Statement], from: &str, to: &str) -> bool {
+/// `from`. Returns true if a top-level `let` in `stmts` shadowed `from`. With `forget`, `to` is
+/// a new variable, and a renamed use loses its ID.
+fn rename_free_in_stmts(stmts: &mut [Statement], from: &str, to: &str, forget: bool) -> bool {
     for s in stmts {
         match s {
             Statement::LetDecl(l) => {
-                rename_free_in_expr(&mut l.expr, from, to);
+                rename_free_in_expr(&mut l.expr, from, to, forget);
                 if l.name.as_ref() == from {
                     return true;
                 }
             }
             Statement::Return(r) => {
                 if let Some(e) = &mut r.expr {
-                    rename_free_in_expr(e, from, to);
+                    rename_free_in_expr(e, from, to, forget);
                 }
             }
-            Statement::ExprStmt(e) => rename_free_in_expr(&mut e.expr, from, to),
+            Statement::ExprStmt(e) => rename_free_in_expr(&mut e.expr, from, to, forget),
             Statement::ForLoop(l) => {
-                rename_free_in_expr(&mut l.iterable, from, to);
+                rename_free_in_expr(&mut l.iterable, from, to, forget);
                 if l.iter != from {
                     for e in &mut l.invariants {
-                        rename_free_in_expr(e, from, to);
+                        rename_free_in_expr(e, from, to, forget);
                     }
-                    rename_free_in_stmts(&mut l.body, from, to);
+                    rename_free_in_stmts(&mut l.body, from, to, forget);
                 }
             }
             Statement::Loop(l) => {
                 for e in &mut l.invariants {
-                    rename_free_in_expr(e, from, to);
+                    rename_free_in_expr(e, from, to, forget);
                 }
-                rename_free_in_stmts(&mut l.body, from, to);
+                rename_free_in_stmts(&mut l.body, from, to, forget);
             }
             Statement::Assign(a) => {
-                rename_free_in_expr(&mut a.lhs, from, to);
-                rename_free_in_expr(&mut a.rhs, from, to);
+                rename_free_in_expr(&mut a.lhs, from, to, forget);
+                rename_free_in_expr(&mut a.rhs, from, to, forget);
             }
             Statement::CompoundAssign(a) => {
-                rename_free_in_expr(&mut a.lhs, from, to);
-                rename_free_in_expr(&mut a.rhs, from, to);
+                rename_free_in_expr(&mut a.lhs, from, to, forget);
+                rename_free_in_expr(&mut a.rhs, from, to, forget);
             }
-            Statement::Assert(a) => rename_free_in_expr(&mut a.expr, from, to),
+            Statement::Assert(a) => rename_free_in_expr(&mut a.expr, from, to, forget),
             Statement::Drop(d) => {
                 if d.name.as_ref() == from {
                     d.name = to.into();
                 }
                 if let Some(e) = &mut d.expr {
-                    rename_free_in_expr(e, from, to);
+                    rename_free_in_expr(e, from, to, forget);
                 }
                 if let Some(e) = &mut d.limit {
-                    rename_free_in_expr(e, from, to);
+                    rename_free_in_expr(e, from, to, forget);
                 }
             }
             Statement::Break(b) => {
                 if let Some(e) = &mut b.tasks_value {
-                    rename_free_in_expr(e, from, to);
+                    rename_free_in_expr(e, from, to, forget);
                 }
             }
             Statement::Continue(_) | Statement::MacroCall(_) | Statement::Error(_) => {}
@@ -849,25 +850,28 @@ fn rename_free_in_stmts(stmts: &mut [Statement], from: &str, to: &str) -> bool {
 }
 
 /// Renames free occurrences of `from` to `to` in `e`, leaving inner bindings of `from` intact.
-fn rename_free_in_expr(e: &mut Expr, from: &str, to: &str) {
+fn rename_free_in_expr(e: &mut Expr, from: &str, to: &str, forget: bool) {
     crate::syntax::visit_expr_mut_pruned(e, &mut |x| match x {
         Expr::Identifier(id) if id.name.as_ref() == from => {
             id.name = to.into();
+            if forget {
+                id.local = None;
+            }
             false
         }
         Expr::If(i) => {
-            rename_free_in_expr(&mut i.cond, from, to);
-            rename_free_in_stmts(&mut i.then_block, from, to);
+            rename_free_in_expr(&mut i.cond, from, to, forget);
+            rename_free_in_stmts(&mut i.then_block, from, to, forget);
             if let Some(b) = &mut i.else_block {
-                rename_free_in_stmts(b, from, to);
+                rename_free_in_stmts(b, from, to, forget);
             }
             false
         }
         Expr::Match(m) => {
-            rename_free_in_expr(&mut m.expr, from, to);
+            rename_free_in_expr(&mut m.expr, from, to, forget);
             for arm in &mut m.arms {
                 if !pattern_binds(&arm.pattern, from) {
-                    rename_free_in_stmts(&mut arm.body, from, to);
+                    rename_free_in_stmts(&mut arm.body, from, to, forget);
                 }
             }
             false
@@ -879,7 +883,7 @@ fn rename_free_in_expr(e: &mut Expr, from: &str, to: &str) {
                         *n = to.into();
                     }
                 }
-                rename_free_in_expr(&mut c.body, from, to);
+                rename_free_in_expr(&mut c.body, from, to, forget);
             }
             false
         }
@@ -887,33 +891,33 @@ fn rename_free_in_expr(e: &mut Expr, from: &str, to: &str) {
             for n in b.takes.iter_mut().filter(|n| n.as_ref() == from) {
                 *n = to.into();
             }
-            if !rename_free_in_stmts(&mut b.stmts, from, to) {
+            if !rename_free_in_stmts(&mut b.stmts, from, to, forget) {
                 if let Some(r) = &mut b.ret {
-                    rename_free_in_expr(r, from, to);
+                    rename_free_in_expr(r, from, to, forget);
                 }
             }
             false
         }
         Expr::ComptimeBlock(b) => {
-            if !rename_free_in_stmts(&mut b.stmts, from, to) {
+            if !rename_free_in_stmts(&mut b.stmts, from, to, forget) {
                 if let Some(r) = &mut b.ret {
-                    rename_free_in_expr(r, from, to);
+                    rename_free_in_expr(r, from, to, forget);
                 }
             }
             false
         }
         Expr::SpawnOn(b) => {
-            if !rename_free_in_stmts(&mut b.stmts, from, to) {
+            if !rename_free_in_stmts(&mut b.stmts, from, to, forget) {
                 if let Some(r) = &mut b.ret {
-                    rename_free_in_expr(r, from, to);
+                    rename_free_in_expr(r, from, to, forget);
                 }
             }
             false
         }
         Expr::TaskBlock(b) => {
-            if !rename_free_in_stmts(&mut b.stmts, from, to) {
+            if !rename_free_in_stmts(&mut b.stmts, from, to, forget) {
                 if let Some(r) = &mut b.ret {
-                    rename_free_in_expr(r, from, to);
+                    rename_free_in_expr(r, from, to, forget);
                 }
             }
             false
@@ -954,14 +958,16 @@ fn rename_hidden_owner(
         None => 0,
     };
     let end = h.at.unwrap_or(body.len());
-    rename_free_in_stmts(&mut body[start..end], &h.from, &h.to);
+    // A parameter or a name of an arm keeps its own name. The `let` below is a new variable.
+    let forget = h.decl.is_none();
+    rename_free_in_stmts(&mut body[start..end], &h.from, &h.to, forget);
     if let Some(at) = h.at {
         let Statement::LetDecl(l) = &mut body[at] else {
             panic!("only a `let` hides an owner");
         };
-        rename_free_in_expr(&mut l.expr, &h.from, &h.to);
+        rename_free_in_expr(&mut l.expr, &h.from, &h.to, forget);
     } else if let Some(v) = value {
-        rename_free_in_expr(v, &h.from, &h.to);
+        rename_free_in_expr(v, &h.from, &h.to, forget);
     }
     let after_end = h.at.unwrap_or(body.len() + 1);
     for (_, stmts) in edits
@@ -970,11 +976,11 @@ fn rename_hidden_owner(
         .chain(edits.before.range_mut(start..=end))
         .chain(edits.after.range_mut(h.decl.unwrap_or(0)..after_end))
     {
-        rename_free_in_stmts(stmts, &h.from, &h.to);
+        rename_free_in_stmts(stmts, &h.from, &h.to, forget);
     }
     for (k, (stmts, _)) in edits.assign.iter_mut() {
         if (start..end).contains(k) {
-            rename_free_in_stmts(stmts, &h.from, &h.to);
+            rename_free_in_stmts(stmts, &h.from, &h.to, forget);
         }
     }
     h.decl
