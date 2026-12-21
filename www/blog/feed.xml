@@ -5,8 +5,17 @@
   <link href="https://vxlang.org/blog/feed.xml" rel="self"/>
   <link href="https://vxlang.org/blog/"/>
   <id>https://vxlang.org/blog/</id>
-  <updated>2026-12-05T18:00:00Z</updated>
+  <updated>2026-12-20T18:00:00Z</updated>
   <author><name>Aditya Kumar</name></author>
+
+  <entry>
+    <title>A private field is all a capability needs</title>
+    <link href="https://vxlang.org/blog/a-private-field-is-all-a-capability-needs.html"/>
+    <id>https://vxlang.org/blog/a-private-field-is-all-a-capability-needs.html</id>
+    <updated>2026-12-20T18:00:00Z</updated>
+    <author><name>Aditya Kumar</name></author>
+    <summary>In Vx, a function can open a file only when its caller passes it a &amp;Files, so no code may make a Files out of nothing. Until now, each capability type in std declared invariant true to get that rule, because only a type with an invariant was safe from mlir! blocks and safe extern functions. Now a private field is enough (#5515). Code that cannot set a field of a struct cannot make the struct: not with a struct literal, not with an mlir! block, even in unsafe, and not through a safe extern function, also through a function type. A new capability needs only a struct with a private PhantomData field and a function that decides who gets one. The same rule protects types that own a resource: each File came from a function of std::fs that needs a right. 43 types in std and the Lean runtime dropped invariant true.</summary>
+  </entry>
 
   <entry>
     <title>Why we want post-quantum cryptography in Vx</title>

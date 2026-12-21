@@ -31,7 +31,7 @@ fn test_primitives() -> i32 {
 // that type rather than defaulting to i32. MLIR integers are signless, so `u*`/`i*` of a width
 // share one constant type (e.g. `u8` and `i8` both print `: i8`).
 // CHECK: module
-// CHECK:   func.func @test_primitives() -> i32 {
+// CHECK:   func.func @test_primitives() -> i32 attributes {vx.private} {
 // CHECK:     %c10_i8 = arith.constant 10 : i8
 // CHECK:     %c20_i8 = arith.constant 20 : i8
 // CHECK:     %c30_i16 = arith.constant 30 : i16

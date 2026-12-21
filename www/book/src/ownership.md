@@ -95,7 +95,9 @@ let r = &mut y;
 **Shared or exclusive, never both (E4002, E4003, E4004).** While a `&mut` borrow of `x` is still
 going to be used, `x` cannot be read, written or borrowed again. While a `&` borrow is still going
 to be used, `x` cannot be borrowed `&mut`. Two borrows passed to one call count as alive together.
-So do two borrows in one tuple or struct literal: `(&mut x, &x)` is an error (E4003).
+So do two borrows in one tuple or struct literal: `(&mut x, &x)` is an error (E4003). A method
+that takes `&self` or `&mut self` borrows its receiver before its arguments run. So an argument
+may read `v`, as in `v.push(v.len())`, but `v[0].add(grow(&mut v))` is an error (E4003).
 
 ```rust
 let m = &mut x;
@@ -112,8 +114,10 @@ print(x);           // m is not used again
 ```
 
 The value of a `let` holds what its earlier parts borrow while its later parts run. A later part
-may read the place, but may not move it (E4007) or write it (E4002). So
-`let a = keep(&mut t, consume(t));` is an error, and `let a = keep(&mut t, t.len());` is fine.
+may read the place, but may not move it (E4007), write it (E4002) or borrow it `&mut` (E4003,
+E4004). So `let a = keep(&mut t, consume(t));` is an error, and `let a = keep(&mut t, t.len());`
+is fine: the `&mut t` of a call starts when the call runs. A `&mut` that an earlier call returned
+is in use at once, so `let a = keep(id(&mut t), t.len());` is an error (E4004).
 
 **Different fields are borrowed separately.** `&mut p.a` and `&mut p.b` can be alive together;
 `&mut p.a` twice, or `&p.a` while `&mut p` is alive, cannot. In the same way, `p.a` can move out

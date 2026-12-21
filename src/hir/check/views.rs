@@ -269,7 +269,7 @@ impl<'a> TypeChecker<'a> {
                     if let Some(view) = self.borrow.views.get(id.name.as_ref()).cloned() {
                         let view_is_mut = self.is_mutable(id.name.as_ref());
                         for (owner, path) in &view.owners {
-                            self.check_borrow_conflicts(owner, path, view_is_mut, span);
+                            self.check_borrow_conflicts(owner, path, view_is_mut, None, span);
                         }
                         closure_views.push((view, view_is_mut));
                     }
@@ -303,7 +303,7 @@ impl<'a> TypeChecker<'a> {
             }
         }
         for (owner, path) in &view.owners {
-            self.check_borrow_conflicts(owner, path, is_mut, span);
+            self.check_borrow_conflicts(owner, path, is_mut, None, span);
         }
         Some(PreparedView::View(view))
     }

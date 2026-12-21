@@ -3,10 +3,7 @@
 // From rust-lang/rust 1.95.0 tests/ui/borrowck/suggest-local-var-double-mut.rs.
 //
 // RUST: E0499
-// VX: accepts
-// DIFFERS: bug #5173: Vx lets an argument change the receiver of the same call. With a vector
-//   element as the receiver, the program can read freed memory: see
-//   call_a_method_on_a_vector_element_while_the_argument_pushes_to_the_vector.
+// VX: E4004
 struct Foo {
   n : i64,
 }

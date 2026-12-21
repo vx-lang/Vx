@@ -2783,6 +2783,7 @@ fn program_links_a_function_body_from_a_vxlib_artifact() {
         .expect("double's body came from the .vxlib artifact")
         .clone();
     let synth = Function {
+        locals: Vec::new(),
         is_unsafe: false,
         visibility: vxc::gid::Visibility::Private,
         exported: false,

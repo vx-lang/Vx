@@ -39,7 +39,7 @@ fn main(n : i32) -> i32 {
 // CHECK:     %c7_i32 = arith.constant 7 : i32
 // CHECK:     return %c7_i32 : i32
 // CHECK:   }
-// CHECK:   func.func @touch(%arg0: !llvm.ptr {llvm.noalias}) -> i32 {
+// CHECK:   func.func @touch(%arg0: !llvm.ptr {llvm.noalias}) -> i32 attributes {vx.private} {
 // CHECK:     %c0_i32 = arith.constant 0 : i32
 // CHECK:     %0 = llvm.getelementptr %arg0[%c0_i32] : (!llvm.ptr, i32) -> !llvm.ptr, i32
 // CHECK:     %c9_i32 = arith.constant 9 : i32

@@ -3,10 +3,7 @@
 // while it uses the result. The fuzzer found it (seed 3, program 129).
 //
 // RUST: E0506
-// VX: accepts
-// DIFFERS: bug #5188: Vx ends the borrow of `x1` after the call, because the second argument
-//   does not reach the result. It drops the borrow that comes back through the inner call
-//   too.
+// VX: E4009
 fn first(a : &i64, b : &i64) -> &i64 {
   return a;
 }

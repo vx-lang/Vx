@@ -23,6 +23,11 @@ pub type IntTypeOf<'a> = &'a dyn Fn(&Expr) -> Option<(ElementType, bool)>;
 /// The value of each name of the program that a solver found, such as `("p", "-3")`.
 pub type Values = Vec<(String, String)>;
 
+/// The start of the name of a function of the solver, such as `$fn:square`. Only a function that
+/// writes only its own variables, and takes and returns integers, has one. A call `square(i)` of it
+/// gives the fact `$call_0 == $fn:square(i)`. No program can write the name.
+pub(crate) const FUNCTION_PREFIX: &str = "$fn:";
+
 #[derive(Clone)]
 pub struct SmtProver {
     assertions: Vec<String>,
@@ -57,6 +62,9 @@ pub struct SmtProver {
     /// The names that the program wrote, such as `|p|`, `|s.len|` or `|a[i]|`. The names that vxc
     /// made, such as `|$call_0|` or `|remainder.undefined.0|`, are not in it.
     program_names: std::collections::BTreeSet<String>,
+    /// For each function of the solver, such as `|$fn:square|`: its number of parameters, and each
+    /// fact `$call_N == f(..)` that names it.
+    functions: std::collections::BTreeMap<String, (usize, Vec<String>)>,
 }
 
 /// Why `SmtProver::prove` gave no answer.
@@ -116,6 +124,7 @@ impl SmtProver {
             goal_has_bits: false,
             elements: std::collections::BTreeMap::new(),
             program_names: std::collections::BTreeSet::new(),
+            functions: std::collections::BTreeMap::new(),
         }
     }
 
@@ -225,7 +234,14 @@ impl SmtProver {
         let sorts = self.resolve_sorts()?;
         let assertions: Vec<String> = (self.assertions.iter().cloned())
             .chain(self.equal_index_facts())
+            .chain(self.equal_value_facts(&sorts))
             .collect();
+        // The facts `$call_N == f(..)` come last. The solver gives a name the term of the first
+        // fact `name == term`, so `$call_0 == x` from an `ensures` still makes `$call_0` be `x`.
+        let applications = self
+            .applied()
+            .flat_map(|(_, (_, facts))| facts.iter().cloned());
+        let assertions: Vec<String> = assertions.into_iter().chain(applications).collect();
         let names = renumbering(&self.declarations, &assertions);
         let mut declarations: Vec<(String, &String)> = self
             .declarations
@@ -234,6 +250,10 @@ impl SmtProver {
             .collect();
         declarations.sort();
         let mut body = String::new();
+        for (f, (params, _)) in self.applied() {
+            let ints = vec!["Int"; *params].join(" ");
+            body.push_str(&format!("(declare-fun {f} ({ints}) Int)\n"));
+        }
         for (decl, old) in &declarations {
             if sorts.get(*old) == Some(&Sort::Bool) {
                 body.push_str(&format!("(declare-const {decl} Bool)\n"));
@@ -265,10 +285,12 @@ impl SmtProver {
         };
 
         use crate::hir::vx_solver::{Answer, Choice};
-        let logic = match (bits, self.nonlinear) {
-            (true, _) => "QF_BV",
-            (false, true) => "QF_NIA",
-            (false, false) => "QF_LIA",
+        let logic = match (bits, self.nonlinear, self.applied().next().is_none()) {
+            (true, _, _) => "QF_BV",
+            (false, true, true) => "QF_NIA",
+            (false, false, true) => "QF_LIA",
+            (false, true, false) => "QF_UFNIA",
+            (false, false, false) => "QF_UFLIA",
         };
         let z3_script = format!(
             "(set-option :rlimit {Z3_STEP_LIMIT})\n(set-logic {logic})\n{body}(check-sat)\n"
@@ -330,6 +352,14 @@ impl SmtProver {
     /// Add `expr` as a fact. `type_of` gives an expression's integer type, so that the prover knows
     /// the width of an operation on it, and its range.
     pub fn add_constraint(&mut self, expr: &Expr, type_of: IntTypeOf) -> Result<(), String> {
+        if let Some((f, params)) = application_fact(expr) {
+            let smt = self.lower_expr(expr, type_of, None, Some(Sort::Bool))?;
+            let entry = self.functions.entry(f).or_insert((params, Vec::new()));
+            if !entry.1.contains(&smt) {
+                entry.1.push(smt);
+            }
+            return Ok(());
+        }
         // A fact with no bit-vector form only stays out of the queries that have that logic.
         let has_bits = self.bits.add(expr, type_of).is_ok();
         match self.lower_expr(expr, type_of, None, Some(Sort::Bool)) {
@@ -343,6 +373,14 @@ impl SmtProver {
             }
             Err(why) => Err(why),
         }
+    }
+
+    /// The functions of the solver that the query declares, with their facts `$call_N == f(..)`. A
+    /// function with one such fact says nothing about its call, so the query leaves it out.
+    fn applied(&self) -> impl Iterator<Item = (&String, &(usize, Vec<String>))> {
+        self.functions
+            .iter()
+            .filter(|(_, (_, facts))| facts.len() >= 2)
     }
 
     /// Adds the condition `expr`, the negation of the goal of the proof. When it has no integer
@@ -391,19 +429,59 @@ impl SmtProver {
                     if a == b || i.len() != j.len() {
                         continue;
                     }
-                    let mut same = Vec::new();
-                    let mut never = false;
-                    for (x, y) in i.iter().zip(j.iter()).filter(|(x, y)| x != y) {
-                        never |= smt_constant_magnitude(x).is_some()
-                            && smt_constant_magnitude(y).is_some();
-                        same.push(format!("(= {x} {y})"));
+                    if let Some(same) = same_indexes(i, j) {
+                        facts.push(format!("(=> {} (= {a} {b}))", all_of(same)));
                     }
-                    let same = match same.len() {
-                        1 => same.remove(0),
-                        _ => format!("(and {})", same.join(" ")),
-                    };
-                    if !never {
-                        facts.push(format!("(=> {same} (= {a} {b}))"));
+                }
+            }
+        }
+        facts
+    }
+
+    /// For two bases that facts `a == b` make equal, `i == k => a[i] == b[k]`: equal values have
+    /// equal elements. `let b = a;` gives `b == a`, and then `b[1]` is `a[1]`. Only a fact that is
+    /// one equality of two names counts. The integer that stands for a tensor says nothing about
+    /// its elements, so the solver can find `a == b` from other facts when `a` and `b` differ.
+    fn equal_value_facts(&self, sorts: &std::collections::HashMap<String, Sort>) -> Vec<String> {
+        let mut first: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+        fn class<'s>(
+            first: &std::collections::HashMap<&'s str, &'s str>,
+            name: &'s str,
+        ) -> &'s str {
+            let mut name = name;
+            while let Some(next) = first.get(name).filter(|n| **n != name) {
+                name = next;
+            }
+            name
+        }
+        for (x, y) in self
+            .assertions
+            .iter()
+            .filter_map(|a| equality_of_two_names(a))
+        {
+            let (x, y) = (class(&first, x), class(&first, y));
+            if x != y {
+                first.insert(x.max(y), x.min(y));
+            }
+        }
+        let sort = |name: &str| sorts.get(name).copied().unwrap_or(Sort::Int);
+        let bases: Vec<_> = self.elements.iter().collect();
+        let mut facts = Vec::new();
+        for (k, (a, a_elements)) in bases.iter().enumerate() {
+            for (b, b_elements) in &bases[k + 1..] {
+                if class(&first, a.as_str()) != class(&first, b.as_str()) {
+                    continue;
+                }
+                for (i, x) in a_elements.iter() {
+                    for (j, y) in b_elements.iter() {
+                        if i.len() != j.len() || sort(x) != sort(y) {
+                            continue;
+                        }
+                        match same_indexes(i, j) {
+                            Some(same) if same.is_empty() => facts.push(format!("(= {x} {y})")),
+                            Some(same) => facts.push(format!("(=> {} (= {x} {y}))", all_of(same))),
+                            None => {}
+                        }
                     }
                 }
             }
@@ -840,6 +918,20 @@ impl SmtProver {
                     wrap(value, Some(to))
                 }
             }
+            Expr::FunctionCall(c) if c.name.starts_with(FUNCTION_PREFIX) => {
+                expect(want, Sort::Int)?;
+                let mut args = Vec::new();
+                for a in &c.args {
+                    let ty = type_of(a).map(|(t, _)| t);
+                    args.push(self.lower_expr(a, type_of, ty, Some(Sort::Int))?);
+                }
+                let f = format!("|{}|", c.name.replace('|', ""));
+                // A function with no parameters is a name.
+                if args.is_empty() {
+                    return Ok(f);
+                }
+                Ok(format!("({f} {})", args.join(" ")))
+            }
             Expr::FunctionCall(c) if matches!(c.name.as_ref(), "$all" | "$any") => Err(
                 "`range(a, b).all(..)` or `.any(..)` under `||` or `!`, which the prover reads only \
                  as a whole fact or goal, or under `&&`"
@@ -854,6 +946,25 @@ impl SmtProver {
             )),
             _ => Err(format!("a `{}` expression", kind_name(expr))),
         }
+    }
+}
+
+/// The function and its number of parameters, when `fact` is `$call_N == f(..)` for a function `f`
+/// of the solver.
+fn application_fact(fact: &Expr) -> Option<(String, usize)> {
+    let Expr::RelationalOp(r) = fact else {
+        return None;
+    };
+    let Expr::AsCast(c) = &*r.rhs else {
+        return None;
+    };
+    match &*c.expr {
+        Expr::FunctionCall(f)
+            if r.op == RelationalOp::Eq && f.name.starts_with(FUNCTION_PREFIX) =>
+        {
+            Some((format!("|{}|", f.name.replace('|', "")), f.args.len()))
+        }
+        _ => None,
     }
 }
 
@@ -886,6 +997,37 @@ fn numbered_prefix(name: &str) -> Option<&'static str> {
             .strip_prefix(p)
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
     })
+}
+
+/// `(= x y)` for each two indexes of `i` and `j` with different texts: `i` and `j` read one
+/// element when these hold. `None` when two of them are different constants, which are never equal.
+fn same_indexes(i: &[String], j: &[String]) -> Option<Vec<String>> {
+    let mut same = Vec::new();
+    for (x, y) in i.iter().zip(j).filter(|(x, y)| x != y) {
+        if smt_constant_magnitude(x).is_some() && smt_constant_magnitude(y).is_some() {
+            return None;
+        }
+        same.push(format!("(= {x} {y})"));
+    }
+    Some(same)
+}
+
+/// `(x, y)` for the SMT term `(= x y)` of two symbols.
+fn equality_of_two_names(term: &str) -> Option<(&str, &str)> {
+    let sides = term.strip_prefix("(= ")?.strip_suffix(')')?;
+    match quoted_symbols(sides)[..] {
+        [x, y] if sides.len() == x.len() + 1 + y.len() => Some((x, y)),
+        _ => None,
+    }
+}
+
+/// The SMT conjunction of `terms`, which has at least one term.
+fn all_of(mut terms: Vec<String>) -> String {
+    assert!(!terms.is_empty(), "a conjunction of no terms");
+    match terms.len() {
+        1 => terms.remove(0),
+        _ => format!("(and {})", terms.join(" ")),
+    }
 }
 
 /// The symbols `|...|` of an SMT-LIB term, with their bars, in order.
@@ -994,7 +1136,7 @@ fn z3_values(z3_script: &str, logic: &str, body: &str) -> Result<Option<String>,
     else {
         return Ok(None);
     };
-    let names: Vec<String> = query.names().map(|n| format!("|{n}|")).collect();
+    let names = query.value_terms();
     if names.is_empty() {
         return Ok(None);
     }
@@ -1061,7 +1203,7 @@ fn run_z3(script: &str) -> Result<(String, bool), ProveError> {
 /// than 100,000 steps, and took 0.12 s with 1,000,000.
 fn vx_step_limit(logic: &str) -> u64 {
     match logic {
-        "QF_NIA" => 20_000,
+        "QF_NIA" | "QF_UFNIA" => 20_000,
         "QF_BV" => 1_000_000,
         _ => 10_000,
     }
@@ -2064,6 +2206,51 @@ mod tests {
         );
     }
 
+    /// `name as i64`, the form of a call's name and of an application in a fact.
+    fn as_i64(e: Expr) -> Expr {
+        let ty = Type::Scalar(ElementType::I64);
+        Expr::AsCast(AsCastExpr {
+            expr: Box::new(e),
+            target_ty: ty.clone(),
+            source_ty: Some(ty),
+            span: Span::default(),
+        })
+    }
+
+    /// The fact `$call_N == f(args)`.
+    fn application(call: &str, f: &str, args: &[&str]) -> Expr {
+        let args = args.iter().map(|a| name_expr(a)).collect();
+        let name = format!("{FUNCTION_PREFIX}{f}");
+        let app = FunctionCallExpr::by_the_compiler(name.into(), args, Span::default());
+        equal(as_i64(name_expr(call)), as_i64(Expr::FunctionCall(app)))
+    }
+
+    /// A query declares a function with two facts `$call_N == f(..)` or more. The fact of a function
+    /// with one says nothing, so the query leaves it out. A function with no parameters is a name.
+    #[test]
+    fn a_query_has_the_functions_of_two_calls_or_more() {
+        let mut prover = SmtProver::new();
+        let i64_names = |_: &Expr| Some((ElementType::I64, false));
+        for fact in [
+            application("$call_0", "f", &["x", "y"]),
+            application("$call_1", "f", &["y", "y"]),
+            application("$call_2", "g", &["x"]),
+            application("$call_3", "h", &[]),
+            application("$call_4", "h", &[]),
+        ] {
+            prover.add_constraint(&fact, &i64_names).unwrap();
+        }
+        let body = prover.script_body().unwrap();
+        assert!(
+            body.contains("(declare-fun |$fn:f| (Int Int) Int)\n"),
+            "{body}"
+        );
+        assert!(body.contains("(|$fn:f| |x| |y|)"), "{body}");
+        assert!(!body.contains("$fn:g"), "{body}");
+        assert!(body.contains("(declare-fun |$fn:h| () Int)\n"), "{body}");
+        assert!(body.contains(" |$fn:h|)"), "{body}");
+    }
+
     /// `let _ = a; let _ = b;` says nothing about `a == b`.
     #[test]
     fn each_underscore_is_a_name_of_its_own() {
@@ -2250,5 +2437,63 @@ mod tests {
         );
         assert!(calls.starts_with(&format!("{hash} unsat ")), "{calls}");
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// A prover with the facts `assertions` and the elements `elements`, each as its base, the
+    /// SMT terms of its indexes and its name.
+    fn prover_with(assertions: &[&str], elements: &[(&str, &[&str], &str)]) -> SmtProver {
+        let mut prover = SmtProver::new();
+        prover.assertions = assertions.iter().map(|a| a.to_string()).collect();
+        for (base, index, name) in elements {
+            let index = index.iter().map(|i| i.to_string()).collect();
+            let base = prover.elements.entry(base.to_string()).or_default();
+            base.insert(index, name.to_string());
+        }
+        prover
+    }
+
+    #[test]
+    fn only_a_fact_that_two_names_are_equal_gives_their_elements_one_value() {
+        let elements: &[(&str, &[&str], &str)] = &[
+            ("|a|", &["1"], "|a[1]|"),
+            ("|b|", &["|i|"], "|b[i]|"),
+            ("|c|", &["1"], "|c[1]|"),
+            ("|d|", &["1"], "|d[1]|"),
+        ];
+        // `c == b` and `b == a` put `a`, `b` and `c` in one class. The solver can find `d == a`
+        // from the other fact, but that says nothing about the elements of `d`.
+        let prover = prover_with(
+            &["(= |c| |b|)", "(= |b| |a|)", "(= (+ |d| 0) |a|)"],
+            elements,
+        );
+        assert_eq!(
+            prover.equal_value_facts(&std::collections::HashMap::new()),
+            [
+                "(=> (= 1 |i|) (= |a[1]| |b[i]|))",
+                "(= |a[1]| |c[1]|)",
+                "(=> (= |i| 1) (= |b[i]| |c[1]|))",
+            ]
+        );
+    }
+
+    #[test]
+    fn equal_tensors_give_one_value_to_elements_of_one_rank_and_one_sort() {
+        // The row `b[1]` of a tensor with two dimensions is not the element `a[1][2]`.
+        let rows: &[(&str, &[&str], &str)] =
+            &[("|a|", &["1", "2"], "|a[1][2]|"), ("|b|", &["1"], "|b[1]|")];
+        let prover = prover_with(&["(= |a| |b|)"], rows);
+        assert_eq!(
+            prover.equal_value_facts(&std::collections::HashMap::new()),
+            [] as [&str; 0]
+        );
+        // A condition and a number cannot be equal in SMT.
+        let elements: &[(&str, &[&str], &str)] =
+            &[("|a|", &["0"], "|a[0]|"), ("|b|", &["0"], "|b[0]|")];
+        let prover = prover_with(&["(= |a| |b|)"], elements);
+        let bool_a = std::collections::HashMap::from([("|a[0]|".to_string(), Sort::Bool)]);
+        assert_eq!(prover.equal_value_facts(&bool_a), [] as [&str; 0]);
+        let mut both = bool_a;
+        both.insert("|b[0]|".to_string(), Sort::Bool);
+        assert_eq!(prover.equal_value_facts(&both), ["(= |a[0]| |b[0]|)"]);
     }
 }
