@@ -117,7 +117,8 @@ impl OldValues {
         name
     }
 
-    fn index_of(name: &str) -> Option<usize> {
+    /// `N` of the name `$old_N`. A larger `N` is a newer name.
+    pub(crate) fn index_of(name: &str) -> Option<usize> {
         name.strip_prefix("$old_")?.parse().ok()
     }
 
