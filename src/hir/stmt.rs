@@ -4016,6 +4016,34 @@ impl<'a> TypeChecker<'a> {
                             self.abstract_typed_calls(&arg, calls, facts)
                         })
                         .collect();
+                // A function that writes only its own variables, and takes and returns integers,
+                // gives equal results for equal arguments. So the name of its call is also an
+                // application of a function of the solver, and `i == j` gives `f(i) == f(j)`.
+                let integer = |t: &Type| match t {
+                    Type::Scalar(e) => e.int_bits().is_some() && *e != ElementType::Bool,
+                    _ => false,
+                };
+                let application = match callee {
+                    Some((params, ret, _))
+                        if integer(ret)
+                            && params.len() == args.len()
+                            && params.iter().all(|(_, t)| integer(t))
+                            && self.spawn_pure_before_checking(&c.name) =>
+                    {
+                        let name = format!("{}{}", hir::prover::FUNCTION_PREFIX, c.name);
+                        Some(Expr::AsCast(AsCastExpr {
+                            expr: Box::new(Expr::FunctionCall(FunctionCallExpr::by_the_compiler(
+                                name.into(),
+                                args.clone(),
+                                c.span,
+                            ))),
+                            target_ty: ret.clone(),
+                            source_ty: Some(ret.clone()),
+                            span: c.span,
+                        }))
+                    }
+                    _ => None,
+                };
                 // A function that writes only its own variables, and takes only values, returns
                 // the same integer or `bool` for the same arguments.
                 let same_value = callee
@@ -4057,6 +4085,12 @@ impl<'a> TypeChecker<'a> {
                         facts.push(fact);
                     }
                     calls.depth -= 1;
+                }
+                if let Some(application) = application {
+                    facts.push(crate::hir::check::element_writes::equal(
+                        result.clone(),
+                        application,
+                    ));
                 }
                 result
             }

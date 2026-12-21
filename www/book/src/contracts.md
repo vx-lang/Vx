@@ -451,6 +451,10 @@ The inner `halve(x)` meets `x > 0` from `twice_halved`'s own `requires`. The out
 from the inner call's `ensures`. A function with no `ensures` promises nothing, so the prover knows
 nothing about what it returns.
 
+One more fact holds for a function that writes only its own variables, and takes and returns
+whole numbers: equal arguments give equal results. So `i == j` proves `square(i) == square(j)`.
+The prover can also learn `i == j` from other facts, such as `i <= j && j <= i`.
+
 **What it can reason about:** whole numbers with `+`, `-`, `*`, `/` and `%`, the bit operators `&`,
 `|` and `^` and shifts, `bool` values, comparisons, `&&`, `||` and `!`, fields and elements of
 those, and calls. A goal with `|`, `^` or a shift by a value that is not a constant gets a query of

@@ -327,8 +327,12 @@ vxc evaluates each assertion with these values.
 ## In the prover
 
 `src/hir/prover.rs` sends each query to a new session of this solver, unless `VX_SOLVER=z3`. The
-limit is 10,000 steps for a `QF_LIA` query and 20,000 for a `QF_NIA` query. vxc checks each
-answer before it uses it:
+limit is 10,000 steps for a `QF_LIA` query and 20,000 for a `QF_NIA` query. A call is a new name,
+such as `$call_0`. When the callee writes only its own variables, and takes and returns integers,
+the name also gets a fact such as `(= |$call_0| (|$fn:square| |i|))`. The query keeps these facts
+only for a function with two calls or more, because the fact of one call says nothing. A query
+with them has the logic `QF_UFLIA` or `QF_UFNIA`, with the limit of `QF_LIA` or `QF_NIA`. vxc
+checks each answer before it uses it:
 
 - For `sat`, it evaluates each assertion with the values of `get-value`. It computes `div` and
   `mod` as SMT-LIB does, so `mod` is never below 0. A `div` or `mod` by 0 has no value, so vxc
