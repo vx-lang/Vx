@@ -13,7 +13,7 @@
 
 use crate::hir::env::{BorrowRecord, RefProvenance};
 use crate::symbol::Symbol;
-use crate::syntax::Type;
+use crate::syntax::{LocalId, Type};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -39,9 +39,9 @@ pub(crate) struct BorrowCx {
     /// `TypeChecker::scopes` (pushed/popped together). Innermost is `.last()`; starts with one scope
     /// so a top-level `consume` always has a slot to mark.
     pub(crate) moved_vars: Vec<HashSet<String>>,
-    /// The fields in `moved_vars`, with the index of their scope, that moved with no note to
-    /// the drop bookkeeping: a field with nothing to drop. A new value for one needs no note.
-    pub(crate) moved_without_a_drop_note: HashSet<(usize, String)>,
+    /// The fields in `moved_vars`, with the local of their variable, that moved with no note
+    /// to the drop bookkeeping: a field with nothing to drop. A new value for one needs no note.
+    pub(crate) moved_without_a_drop_note: HashSet<(LocalId, String)>,
     /// True while the checker reads the field that a `match` tests and no arm binds a name.
     /// The `match` then only reads the field, so a field with nothing to drop stays.
     pub(crate) scrutinee_binds_nothing: bool,
@@ -106,16 +106,16 @@ pub(crate) struct BorrowCx {
     /// The `if`, `match` and `unsafe` blocks, by position, whose value points into one of their
     /// own blocks. That block ends before any code uses the value.
     pub(crate) values_into_their_own_blocks: HashSet<crate::syntax::Span>,
-    /// Each `&` variable that may point to a broadcast, or to a view made from one, by its
-    /// name and the index of its scope: `r` after `let r = &b`. Reset per function.
-    pub(crate) refs_to_broadcasts: HashSet<(String, usize)>,
+    /// Each `&` variable that may point to a broadcast, or to a view made from one: `r` after
+    /// `let r = &b`. Reset per function.
+    pub(crate) refs_to_broadcasts: HashSet<LocalId>,
     /// The tensors each view-making `let` may be part of, keyed by the `let`'s position. The
     /// traffic count reads it after the `let`'s scope has closed.
     pub(crate) view_owners_by_let: HashMap<crate::syntax::Span, Vec<String>>,
-    /// Each variable that a `let` made a view, by its name and the depth of its scope,
-    /// with the tensor that the view is of. The variable may still hold the view after it gets
-    /// a new tensor on one path. Reset per function.
-    pub(crate) declared_views: HashMap<(String, usize), String>,
+    /// Each variable that a `let` made a view, with the tensor that the view is of. The
+    /// variable may still hold the view after it gets a new tensor on one path. Reset per
+    /// function.
+    pub(crate) declared_views: HashMap<LocalId, String>,
     /// The calls whose arguments the checker is checking now, innermost last.
     pub(crate) held_by_calls: Vec<HeldByCall>,
     /// For each call whose operands the checker is checking now, innermost last: the
@@ -145,17 +145,17 @@ pub(crate) struct BorrowCx {
 }
 
 /// What a call uses after its arguments run, so an argument must not assign it. Each place is
-/// a variable, the index of its scope in `TypeChecker::scopes`, and a path in it.
+/// the name of a variable, its local, and a path in it.
 #[derive(Default, Clone)]
 pub(crate) struct HeldByCall {
     /// The place that the call runs on: `g[0]` in `g[0].push(..)`. For the index of a tensor,
     /// the tensor.
-    pub(crate) receiver: Option<(String, usize, Vec<String>)>,
+    pub(crate) receiver: Option<(String, LocalId, Vec<String>)>,
     /// True for the index of a tensor, which is not a call.
     pub(crate) is_index: bool,
     /// What the receiver and the earlier arguments borrow for the call, with no variable to
     /// hold the borrow: `v` in `show(v.get_ref(0), ..)`.
-    pub(crate) borrows: Vec<(String, usize, Vec<String>)>,
+    pub(crate) borrows: Vec<(String, LocalId, Vec<String>)>,
 }
 
 #[derive(Clone)]

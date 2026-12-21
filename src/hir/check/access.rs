@@ -432,13 +432,10 @@ impl<'a> TypeChecker<'a> {
     fn assert_same_local(&self, name: &str, local: crate::syntax::LocalId, span: Span) {
         let found = self.scopes.iter().rev().find_map(|s| s.get(name));
         match found.map(|v| v.local) {
-            Some(Some(have)) => assert_eq!(
+            Some(have) => assert_eq!(
                 have, local,
                 "`{name}` at {span:?} is local {local:?}, but the checker's scopes find {have:?}"
             ),
-            Some(None) => {
-                panic!("`{name}` at {span:?} is local {local:?}, but its binder has no ID")
-            }
             None => panic!("`{name}` at {span:?} is local {local:?}, but no scope declares it"),
         }
     }
@@ -458,8 +455,12 @@ impl<'a> TypeChecker<'a> {
                     return ty;
                 }
                 // A probe that drops its errors can type a name outside the scope that declares it.
-                if let Some(local) = id.local.filter(|_| self.kept_from_probe.is_none()) {
-                    self.assert_same_local(&name, local, span);
+                if self.kept_from_probe.is_none() {
+                    match id.local {
+                        Some(local) => self.assert_same_local(&name, local, span),
+                        // A use that the checker added gets the local that the scopes find.
+                        None => id.local = self.local_of(&name),
+                    }
                 }
 
                 // Track variable usage for W1001/W1009 diagnostics
@@ -1977,7 +1978,7 @@ impl<'a> TypeChecker<'a> {
                 let errors_before_index = self.errors.inner.len();
                 let moved_before_index = self.moved_marks_before_arguments(used_place.as_ref());
                 let held = self.hold_for_the_arguments(used_place.as_ref(), true, None);
-                self.check_expr_type(idx);
+                self.where_a_range_can_be(idx, |s, e| s.check_expr_type(e));
                 self.release_the_arguments(held);
                 self.refuse_a_move_of_the_receiver(
                     used_place.as_ref(),
@@ -3311,7 +3312,7 @@ impl<'a> TypeChecker<'a> {
             return false;
         }
         let receiver = receiver
-            .and_then(|(root, path, _)| Some((root.clone(), self.scope_of(root)?, path.clone())));
+            .and_then(|(root, path, _)| Some((root.clone(), self.local_of(root)?, path.clone())));
         self.borrow
             .held_by_calls
             .push(crate::hir::borrow_cx::HeldByCall {
@@ -3339,7 +3340,7 @@ impl<'a> TypeChecker<'a> {
             .borrow
             .temporaries_since(before)
             .into_iter()
-            .filter_map(|(base, path)| Some((base.to_string(), self.scope_of(&base)?, path)))
+            .filter_map(|(base, path)| Some((base.to_string(), self.local_of(&base)?, path)))
             .collect();
         if let Some(call) = self.borrow.held_by_calls.last_mut() {
             call.borrows = borrows;
@@ -3608,11 +3609,11 @@ impl<'a> TypeChecker<'a> {
         {
             return false;
         }
-        let Some(scope) = self.scope_of(root) else {
+        let Some(local) = self.local_of(root) else {
             return false;
         };
-        let overlaps = |(name, s, p): &(String, usize, Vec<String>)| {
-            name == root && *s == scope && crate::hir::places::paths_may_alias(path, p)
+        let overlaps = |(_, l, p): &(String, crate::syntax::LocalId, Vec<String>)| {
+            *l == local && crate::hir::places::paths_may_alias(path, p)
         };
         let mut message = None;
         for call in self.borrow.held_by_calls.iter().rev() {
