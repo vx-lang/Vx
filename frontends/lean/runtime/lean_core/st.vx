@@ -1,0 +1,86 @@
+//===- st.vx - Vx Lean frontend -----------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Lean's `ST.Ref` and `IO.Ref`: `StRef<T>`, a `LeanCell<T>` in a `Shared`. A copy of a reference
+// shares the cell, so a change through one copy shows through every copy.
+//
+// - Each function that Lean writes in C has the name of that function in `lean.h`, such as
+//   `lean_st_ref_get`.
+// - `Ref.modify` is `take`, then `put`. Between them, the value has no other owner. So a change of
+//   an array in a reference copies nothing, when nothing else shares the array.
+// - A read of a cell whose value was taken, and not put back, stops the program. Lean's code
+//   always puts the value back first.
+// - A `StRef` stays in one task. #4517 adds the form of `IO.Ref` that tasks share.
+//===----------------------------------------------------------------------===//
+import core::clone;
+import core::option;
+import core::ptr;
+import lean_trusted::cell;
+import lean_trusted::shared;
+
+pub struct StRef<T> {
+  cell : Shared<LeanCell<T>>,
+}
+
+impl<T> StRef<T> {
+  /// Another reference to the same cell.
+  pub fn clone_ref(self : &StRef<T>) -> StRef<T> {
+    return StRef<T> { cell : self.cell.clone_ref() };
+  }
+}
+
+/// Another reference to the same cell, as `clone_ref` gives.
+impl<T> Clone for StRef<T> {
+  fn clone(self : &StRef<T>) -> StRef<T> {
+    return self.clone_ref();
+  }
+}
+
+/// The value of a cell. An empty cell stops the program.
+fn st_value<T>(v : Option<T>) -> T {
+  match v {
+    Option<T>::Some(x) => {
+      return x;
+    },
+    Option<T>::None() => {
+      panic("ST.Ref: the value was taken and not put back");
+    }
+  }
+}
+
+/// `ST.mkRef` and `IO.mkRef`: a new cell that holds `v`.
+pub fn lean_st_mk_ref<T>(v : T) -> StRef<T> {
+  return StRef<T> {
+    cell : Shared<LeanCell<T>>::new(LeanCell<T>::new(v))
+  };
+}
+
+/// `Ref.get`: a copy of the value.
+pub fn lean_st_ref_get<T : Clone>(r : &StRef<T>) -> T {
+  return st_value(r.cell.get().get());
+}
+
+/// `Ref.swap`: the old value, and the cell holds `v`. `Ref.set` is `swap` that drops the old
+/// value.
+pub fn lean_st_ref_swap<T>(r : &StRef<T>, v : T) -> T {
+  return st_value(r.cell.get().replace(Option<T>::Some(v)));
+}
+
+/// `Ref.take`: the value, and the cell is empty until `put`.
+pub fn lean_st_ref_take<T>(r : &StRef<T>) -> T {
+  return st_value(r.cell.get().replace(Option<T>::None()));
+}
+
+/// `Ref.put`: the cell holds `v`. It drops a value that the cell still holds.
+pub fn lean_st_ref_put<T>(r : &StRef<T>, v : T) -> void {
+  let _old = r.cell.get().replace(Option<T>::Some(v));
+}
+
+/// `Ref.ptrEq`: whether two references share one cell.
+pub fn lean_st_ref_ptr_eq<T>(a : &StRef<T>, b : &StRef<T>) -> bool {
+  return eq(a.cell.get() as *const LeanCell<T>, b.cell.get() as *const LeanCell<T>);
+}

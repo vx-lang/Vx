@@ -1,0 +1,72 @@
+//===- st_ref_matches_lean.vx - Vx Lean frontend ------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The functions of lean_core/st.vx. st_ref_matches_lean.lean prints the same lines with Lean's
+// `IO.Ref`, and the runner compares the two outputs. `r2` is a copy of `r`. `modify` and
+// `modifyGet` are `take`, then `put`, as Lean compiles them.
+import lean_core::array;
+import lean_core::nat;
+import lean_core::st;
+import std::string;
+import std::vec;
+
+fn n(v : u64) -> Nat {
+  return lean_uint64_to_nat(v);
+}
+
+fn get(r : &StRef<Nat>) -> String {
+  return nat_repr(&lean_st_ref_get(r));
+}
+
+fn bump(r : &StRef<Nat>) -> void {
+  let v = lean_st_ref_take(r);
+  lean_st_ref_put(r, lean_nat_add(&v, &n(1u64)));
+}
+
+fn show(a : &CowArray<Nat>) -> String {
+  let mut s = String::from_literal("#[");
+  let mut i : u64 = 0u64;
+  while i < a.len() {
+    if i > 0u64 {
+      s.push_str(&String::from_literal(", "));
+    }
+    s.push_str(&nat_repr(a.get_ref(i)));
+    i = i + 1u64;
+  }
+  s.push_str(&String::from_literal("]"));
+  return s;
+}
+
+fn main() -> i32 {
+  let r = lean_st_mk_ref(n(5u64));
+  let r2 = r.clone_ref();
+  let _five = lean_st_ref_swap(&r, n(7u64));
+  println!("get {} {}", get(&r), get(&r2));
+  let old = lean_st_ref_swap(&r, n(9u64));
+  println!("swap {} {} {}", nat_repr(&old), get(&r), get(&r2));
+  bump(&r);
+  bump(&r2);
+  println!("modify {}", get(&r));
+  let x = lean_st_ref_take(&r);
+  let result = lean_nat_mul(&x, &n(2u64));
+  lean_st_ref_put(&r, lean_nat_add(&x, &n(100u64)));
+  println!("modifyGet {} {}", nat_repr(&result), get(&r2));
+  let s = lean_st_mk_ref(n(111u64));
+  println!("ptrEq {} {}", lean_st_ref_ptr_eq(&r, &r2), lean_st_ref_ptr_eq(&r, &s));
+
+  let mut v = Vec<Nat>::new();
+  v.push(n(1u64));
+  v.push(n(2u64));
+  v.push(n(3u64));
+  let arr = lean_st_mk_ref(CowArray<Nat>::from_vec(v));
+  let taken = lean_st_ref_take(&arr);
+  lean_st_ref_put(&arr, lean_array_push(taken, n(4u64)));
+  let got = lean_st_ref_get(&arr);
+  let _old = lean_st_ref_swap(&arr, lean_array_set(got.clone_ref(), &n(0u64), n(10u64)));
+  println!("array {} {}", show(&got), show(&lean_st_ref_get(&arr)));
+  return 0;
+}

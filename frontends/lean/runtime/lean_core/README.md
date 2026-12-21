@@ -17,6 +17,8 @@ cannot hold `unsafe` code. The steps of #4505 write it.
 - `array.vx`: `CowArray<T>`, Lean's `Array`, on a `SliceBuf<T>`. A change copies the buffer only
   when other arrays share it. `a[i]!` and `a.set! i v` out of range print Lean's message and go
   on. An index that Lean proved in range is still checked, and a wrong one stops the program.
+- `st.vx`: Lean's `ST.Ref` and `IO.Ref`, as a `LeanCell` in a `Shared`. `Ref.modify` takes the
+  value out and puts it back, so it does not copy an array that nothing else shares.
 - `panic.vx`: Lean's `panic!`. It prints the message to standard error and gives the default
   value. The program goes on.
 

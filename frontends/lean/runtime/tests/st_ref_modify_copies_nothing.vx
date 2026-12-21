@@ -1,0 +1,54 @@
+//===- st_ref_modify_copies_nothing.vx - Vx Lean frontend ---------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// An array in an `StRef` from lean_core/st.vx. A `Tracked` element prints a line when it is
+// cloned, so the output shows each copy of the array:
+// - `Ref.modify` is `take`, then `put`. The array has one owner in between, so a push copies
+//   nothing.
+// - `get`, then `set`, is the other way to change it. `get` gives a second owner of the array, so
+//   the push copies each element.
+import core::clone;
+import lean_core::array;
+import lean_core::st;
+import std::vec;
+
+struct Tracked {
+  v : i64,
+}
+
+impl Clone for Tracked {
+  fn clone(self : &Tracked) -> Tracked {
+    println!("clone {}", self.v);
+    return Tracked { v : self.v };
+  }
+}
+
+fn t(v : i64) -> Tracked {
+  return Tracked { v : v };
+}
+
+fn main() -> i32 {
+  let mut v = Vec<Tracked>::new();
+  v.push(t(1));
+  v.push(t(2));
+  let r = lean_st_mk_ref(CowArray<Tracked>::from_vec(v));
+
+  let taken = lean_st_ref_take(&r);
+  lean_st_ref_put(&r, lean_array_push(taken, t(3)));
+  println!("modify: size {}", lean_st_ref_get(&r).len());
+
+  let got = lean_st_ref_get(&r);
+  let _old = lean_st_ref_swap(&r, lean_array_push(got, t(4)));
+  println!("get and set: size {}", lean_st_ref_get(&r).len());
+  return 0;
+}
+
+// EXPECT: modify: size 3
+// EXPECT: clone 1
+// EXPECT: clone 2
+// EXPECT: clone 3
+// EXPECT: get and set: size 4

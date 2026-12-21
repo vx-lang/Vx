@@ -1,0 +1,62 @@
+//===- cell.vx - Vx Lean frontend ---------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `LeanCell<T>` is the cell of a Lean `ST.Ref`: a value that code can change through a shared
+// reference `&LeanCell<T>`. The cell can also be empty, after `take`.
+//
+// Why the writes are safe:
+// - No function gives a reference to the value. `get` gives a clone, and the others move a value
+//   in or out. So no reference to the value is alive when a write changes it.
+// - `SharedCell` is never `Sync`, so a `LeanCell` cannot be shared between tasks. #4517 adds the
+//   form of `IO.Ref` that tasks share.
+// - `get` calls `clone` on the value while it reads it. The `clone` of a Lean value never uses a
+//   `LeanCell`. A `clone` that changes this cell would break the rule above.
+//===----------------------------------------------------------------------===//
+import core::cell;
+import core::clone;
+import core::option;
+import core::ptr;
+
+pub struct LeanCell<T> {
+  value : SharedCell<Option<T>>,
+}
+
+impl<T>
+LeanCell<T> {
+  pub fn new(v : T) -> LeanCell<T> {
+    return LeanCell<T> {
+      value : SharedCell<Option<T>>::new(Option<T>::Some(v))
+    };
+  }
+
+  /// The value, and the cell holds `v` instead. `None` when the cell was empty.
+  pub fn replace(self : &LeanCell<T>, v : Option<T>) -> Option<T> {
+    let p = self.value.get();
+    // No reference to the value is alive, and no other task can reach the cell.
+    let old : Option<T> = unsafe { read(p as *const Option<T>) };
+    unsafe { write(p, v) };
+    return old;
+  }
+}
+
+impl<T : Clone>
+LeanCell<T> {
+  /// A clone of the value. `None` when the cell is empty.
+  pub fn get(self : &LeanCell<T>) -> Option<T> {
+    let p = self.value.get();
+    // No write happens while this reference is alive. See the rule for `clone` above.
+    let v : &Option<T> = unsafe { &*p };
+    match v {
+      Option<T>::Some(x) => {
+        return Option<T>::Some(x.clone());
+      },
+      Option<T>::None() => {
+        return Option<T>::None();
+      }
+    }
+  }
+}
