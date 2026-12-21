@@ -1,0 +1,86 @@
+//===- array_matches_lean.vx - Vx Lean frontend -------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The functions of lean_core/array.vx on an array of `Nat`. array_matches_lean.lean prints the
+// same lines with Lean's own `Array`, and the runner compares the two outputs. Standard error
+// must match too: `a[i]!` and `a.set! i v` out of range print Lean's message there.
+// Each change of `a` shares its buffer with `a`, so `a` at the end of a line shows that the change
+// copied the buffer.
+import lean_core::array;
+import lean_core::nat;
+import std::string;
+import std::vec;
+
+fn n(v : u64) -> Nat {
+  return lean_uint64_to_nat(v);
+}
+
+fn big() -> Nat {
+  return nat_of_decimal(&String::from_literal("1180591620717411303424"));
+}
+
+fn of(values : Vec<Nat>) -> CowArray<Nat> {
+  return CowArray<Nat>::from_vec(values);
+}
+
+fn three() -> CowArray<Nat> {
+  let mut v = Vec<Nat>::new();
+  v.push(n(10u64));
+  v.push(n(20u64));
+  v.push(n(30u64));
+  return of(v);
+}
+
+fn one(x : Nat) -> CowArray<Nat> {
+  let mut v = Vec<Nat>::new();
+  v.push(x);
+  return of(v);
+}
+
+fn empty() -> CowArray<Nat> {
+  return lean_mk_empty_array<Nat>();
+}
+
+/// The text of an array, as Lean's `toString` gives it: `#[10, 20, 30]`.
+fn show(a : &CowArray<Nat>) -> String {
+  let mut s = String::from_literal("#[");
+  let mut i : u64 = 0u64;
+  while i < a.len() {
+    if i > 0u64 {
+      s.push_str(&String::from_literal(", "));
+    }
+    s.push_str(&nat_repr(a.get_ref(i)));
+    i = i + 1u64;
+  }
+  s.push_str(&String::from_literal("]"));
+  return s;
+}
+
+fn get(a : &CowArray<Nat>, i : &Nat) -> String {
+  return nat_repr(lean_array_get_borrowed(&n(0u64), a, i));
+}
+
+fn main() -> i32 {
+  let a = three();
+  println!("get {} {} {} {}", get(&a, &n(0u64)), get(&a, &n(2u64)), get(&a, &n(3u64)), get(&a, &big()));
+  println!("set {} {} {} {}", show(&lean_array_set(a.clone_ref(), &n(1u64), n(99u64))), show(&lean_array_set(a.clone_ref(), &n(3u64), n(7u64))), show(&lean_array_set(a.clone_ref(), &big(), n(7u64))), show(&a));
+  println!("fin {} {} {}", nat_repr(lean_array_fget_borrowed(&a, &n(2u64))), show(&lean_array_fset(a.clone_ref(), &n(0u64), n(11u64))), show(&a));
+  println!("usize {} {} {}", nat_repr(lean_array_uget_borrowed(&a, 1u64)), show(&lean_array_uset(a.clone_ref(), 2u64, n(33u64))), show(&a));
+  println!("push {} {} {}", show(&lean_array_push(a.clone_ref(), n(40u64))), show(&lean_array_push(empty(), n(1u64))), show(&a));
+  println!("pop {} {} {} {}", show(&lean_array_pop(a.clone_ref())), show(&lean_array_pop(one(n(5u64)))), show(&lean_array_pop(empty())), show(&a));
+  println!("swap {} {} {} {} {}", show(&lean_array_swap(a.clone_ref(), &n(0u64), &n(2u64))), show(&lean_array_swap(a.clone_ref(), &n(1u64), &n(1u64))), show(&lean_array_swap(a.clone_ref(), &n(0u64), &n(3u64))), show(&lean_array_swap(a.clone_ref(), &big(), &n(0u64))), show(&a));
+  println!("swap fin {} {}", show(&lean_array_fswap(a.clone_ref(), &n(0u64), &n(2u64))), show(&a));
+  println!("replicate {} {} {}", show(&lean_mk_array(&n(3u64), n(7u64))), show(&lean_mk_array(&n(0u64), n(7u64))), show(&lean_mk_array(&n(2u64), big())));
+  let with_capacity = lean_mk_empty_array_with_capacity<Nat>(&n(5u64));
+  println!("size {} {} {} {} {}", nat_repr(&lean_array_get_size(&a)), lean_array_size(&a), nat_repr(&lean_array_get_size(&empty())), show(&lean_mk_empty_array_with_capacity<Nat>(&n(100u64))), show(&lean_array_push(with_capacity, n(1u64))));
+  let mut v = Vec<Nat>::new();
+  v.push(big());
+  v.push(n(1u64));
+  let b = of(v);
+  println!("big {} {} {}", get(&b, &n(0u64)), show(&lean_array_set(b.clone_ref(), &n(1u64), big())), show(&b));
+  return 0;
+}

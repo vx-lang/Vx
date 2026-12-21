@@ -1,0 +1,319 @@
+//===- array.vx - Vx Lean frontend --------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Lean's `Array α`: `CowArray<T>`, a `SliceBuf<T>` that several arrays can share.
+//
+// - A change (`set`, `push`, `pop`, `swap`) changes the buffer in place when the array is its
+//   only owner. When other arrays share the buffer, the change copies it first, and the other
+//   arrays keep the old elements. This is Lean's rule.
+// - Each function that Lean writes in C has the name of that function in `lean.h`, such as
+//   `lean_array_push`. A `USize` index is a `u64`, and a `Nat` index is a `&Nat`.
+// - `lean_array_get` and `lean_array_set` take an index that Lean did not prove in range, as
+//   `a[i]!` and `a.set! i v` do. Out of range, they print Lean's message to standard error and the
+//   program goes on.
+// - The other functions take an index that Lean proved in range (`Array.uget`, `a[i]'h`, `Fin`).
+//   They still check it, and a wrong index stops the program. A Lean proof can come from `sorry`
+//   or a false axiom, so it does not make an unchecked read safe.
+// - `lean_array_mk` and `lean_array_to_list` need Lean's `List`, which comes with the recursive
+//   types of vxlc.
+//===----------------------------------------------------------------------===//
+import core::clone;
+import core::option;
+import lean_core::nat;
+import lean_core::panic;
+import lean_core::slice_buf;
+import lean_trusted::shared;
+import std::string;
+import std::vec;
+
+pub struct CowArray<T> {
+  buf : SliceBuf<T>,
+}
+
+/// The most elements that a capacity hint reserves. A larger hint reserves nothing, and the array
+/// grows when it needs to. The hint changes no result.
+const ARRAY_MAX_CAPACITY_HINT : u64 = 1048576u64;
+
+/// The most elements of a `Vec`, whose length is an `i32`.
+const ARRAY_MAX_LEN : u64 = 2147483647u64;
+
+impl<T>
+CowArray<T> {
+  pub fn from_vec(v : Vec<T>) -> CowArray<T> {
+    return CowArray<T> {
+      buf : SliceBuf<T>::from_vec(v)
+    };
+  }
+
+  pub fn len(self : &CowArray<T>) -> u64 {
+    return self.buf.len();
+  }
+
+  /// The count of the buffer: the number of arrays that share it.
+  pub fn count(self : &CowArray<T>) -> i64 {
+    return self.buf.count();
+  }
+
+  /// Another array that shares the buffer.
+  pub fn clone_ref(self : &CowArray<T>) -> CowArray<T> {
+    return CowArray<T> {
+      buf : self.buf.clone_ref()
+    };
+  }
+
+  /// The element at `i`. An index out of range stops the program.
+  pub fn get_ref(self : &CowArray<T>, i : u64) -> &T {
+    return self.buf.get(i);
+  }
+
+  fn into_buf(self : CowArray<T>) -> SliceBuf<T> {
+    return self.buf;
+  }
+}
+
+/// Another array that shares the buffer, as `clone_ref` gives.
+impl<T> Clone for CowArray<T> {
+  fn clone(self : &CowArray<T>) -> CowArray<T> {
+    return self.clone_ref();
+  }
+}
+
+/// The buffer of `a`, to change. It is a copy when other arrays share the buffer.
+fn array_unique<T : Clone>(a : CowArray<T>) -> Unique<Vec<T>> {
+  return a.into_buf().into_mut();
+}
+
+fn array_of_unique<T>(u : Unique<Vec<T>>) -> CowArray<T> {
+  return CowArray<T> {
+    buf : SliceBuf<T>::from_unique(u)
+  };
+}
+
+/// The value of a `Nat` index, or `None` when it does not fit in a `u64`. Such an index is out of
+/// range for every array.
+fn array_index(i : &Nat) -> Option<u64> {
+  match i {
+    Nat::Small(v) => {
+      return Option<u64>::Some(*v);
+    },
+    Nat::Big(_) => {
+      return Option<u64>::None();
+    }
+  }
+}
+
+/// The value of a `Nat` index that Lean proved in range. A `Big` index stops the program.
+fn array_proved_index(i : &Nat) -> u64 {
+  match array_index(i) {
+    Option<u64>::Some(v) => {
+      return v;
+    },
+    Option<u64>::None() => {
+      panic("CowArray: an index that Lean proved in range does not fit in a u64");
+    }
+  }
+}
+
+/// Stop the program when `i` is not below `len`. For an index that Lean proved in range.
+fn array_check_index(i : u64, len : u64) -> void {
+  if i >= len {
+    panic("CowArray: an index that Lean proved in range is out of range");
+  }
+}
+
+/// Lean's message for `a[i]!` and `a.set! i v` out of range.
+fn array_out_of_bounds() -> String {
+  return String::from_literal("Error: index out of bounds");
+}
+
+/// `#[]`.
+pub fn lean_mk_empty_array<T>() -> CowArray<T> {
+  return CowArray<T>::from_vec(Vec<T>::new());
+}
+
+/// `Array.emptyWithCapacity`. The capacity is a hint, and changes no result.
+pub fn lean_mk_empty_array_with_capacity<T>(capacity : &Nat) -> CowArray<T> {
+  match array_index(capacity) {
+    Option<u64>::Some(c) => {
+      if c <= ARRAY_MAX_CAPACITY_HINT {
+        return CowArray<T>::from_vec(Vec<T>::with_capacity(c as i32));
+      }
+    },
+    Option<u64>::None() => {}
+  }
+  return lean_mk_empty_array<T>();
+}
+
+/// `Array.replicate n v`: `n` copies of `v`. An `n` above `2^31 - 1` stops the program, as Lean
+/// stops when it runs out of memory.
+pub fn lean_mk_array<T : Clone>(n : &Nat, v : T) -> CowArray<T> {
+  let mut len : u64 = ARRAY_MAX_LEN + 1u64;
+  match array_index(n) {
+    Option<u64>::Some(v) => {
+      len = v;
+    },
+    Option<u64>::None() => {}
+  }
+  if len > ARRAY_MAX_LEN {
+    panic("CowArray: Array.replicate of more than 2^31 - 1 elements");
+  }
+  let mut out = Vec<T>::with_capacity(len as i32);
+  let mut i : u64 = 0u64;
+  while i < len {
+    out.push(v.clone());
+    i = i + 1u64;
+  }
+  return CowArray<T>::from_vec(out);
+}
+
+/// `Array.usize`.
+pub fn lean_array_size<T>(a : &CowArray<T>) -> u64 {
+  return a.len();
+}
+
+/// `Array.size`.
+pub fn lean_array_get_size<T>(a : &CowArray<T>) -> Nat {
+  return Nat::Small(a.len());
+}
+
+/// `Array.uget`: the element at `i`, which Lean proved in range.
+pub fn lean_array_uget<T : Clone>(a : &CowArray<T>, i : u64) -> T {
+  return a.get_ref(i).clone();
+}
+
+/// `Array.uget` when the caller only reads the element.
+pub fn lean_array_uget_borrowed<T>(a : &CowArray<T>, i : u64) -> &T {
+  return a.get_ref(i);
+}
+
+/// `a[i]` with `i : Fin a.size`, or with a proof `a[i]'h`.
+pub fn lean_array_fget<T : Clone>(a : &CowArray<T>, i : &Nat) -> T {
+  return a.get_ref(array_proved_index(i)).clone();
+}
+
+/// `lean_array_fget` when the caller only reads the element.
+pub fn lean_array_fget_borrowed<T>(a : &CowArray<T>, i : &Nat) -> &T {
+  return a.get_ref(array_proved_index(i));
+}
+
+/// `a[i]!`. Out of range, it prints Lean's message and gives `default`.
+pub fn lean_array_get<T : Clone>(default : T, a : &CowArray<T>, i : &Nat) -> T {
+  match array_index(i) {
+    Option<u64>::Some(idx) => {
+      if idx < a.len() {
+        return a.get_ref(idx).clone();
+      }
+    },
+    Option<u64>::None() => {}
+  }
+  return lean_panic_text(default, &array_out_of_bounds());
+}
+
+/// `lean_array_get` when the caller only reads the element.
+pub fn lean_array_get_borrowed<T>(default : &T, a : &CowArray<T>, i : &Nat) -> &T {
+  match array_index(i) {
+    Option<u64>::Some(idx) => {
+      if idx < a.len() {
+        return a.get_ref(idx);
+      }
+    },
+    Option<u64>::None() => {}
+  }
+  lean_panic_message(&array_out_of_bounds());
+  return default;
+}
+
+/// `Array.uset`: `a` with `v` at `i`, which Lean proved in range.
+pub fn lean_array_uset<T : Clone>(a : CowArray<T>, i : u64, v : T) -> CowArray<T> {
+  array_check_index(i, a.len());
+  let mut u = array_unique(a);
+  u.get_mut().set(i as i32, v);
+  return array_of_unique(u);
+}
+
+/// `Array.set` with `i : Fin a.size`.
+pub fn lean_array_fset<T : Clone>(a : CowArray<T>, i : &Nat, v : T) -> CowArray<T> {
+  return lean_array_uset(a, array_proved_index(i), v);
+}
+
+/// `a.set! i v`. Out of range, it prints Lean's message and gives `a` unchanged.
+pub fn lean_array_set<T : Clone>(a : CowArray<T>, i : &Nat, v : T) -> CowArray<T> {
+  match array_index(i) {
+    Option<u64>::Some(idx) => {
+      if idx < a.len() {
+        return lean_array_uset(a, idx, v);
+      }
+    },
+    Option<u64>::None() => {}
+  }
+  drop(v);
+  return lean_panic_text(a, &array_out_of_bounds());
+}
+
+/// `Array.push`.
+pub fn lean_array_push<T : Clone>(a : CowArray<T>, v : T) -> CowArray<T> {
+  if a.len() >= ARRAY_MAX_LEN {
+    panic("CowArray: Array.push past 2^31 - 1 elements");
+  }
+  let mut u = array_unique(a);
+  u.get_mut().push(v);
+  return array_of_unique(u);
+}
+
+/// `Array.pop`: `a` without its last element. An empty array stays empty.
+pub fn lean_array_pop<T : Clone>(a : CowArray<T>) -> CowArray<T> {
+  if a.len() == 0u64 {
+    return a;
+  }
+  let mut u = array_unique(a);
+  let _last = u.get_mut().pop();
+  return array_of_unique(u);
+}
+
+/// `Array.uswap`: `a` with the elements at `i` and `j` swapped. Lean proved both in range.
+pub fn lean_array_uswap<T : Clone>(a : CowArray<T>, i : u64, j : u64) -> CowArray<T> {
+  array_check_index(i, a.len());
+  array_check_index(j, a.len());
+  let mut u = array_unique(a);
+  u.get_mut().swap(i as i32, j as i32);
+  return array_of_unique(u);
+}
+
+/// `Array.swap` with two `Fin a.size` indexes.
+pub fn lean_array_fswap<T : Clone>(a : CowArray<T>, i : &Nat, j : &Nat) -> CowArray<T> {
+  return lean_array_uswap(a, array_proved_index(i), array_proved_index(j));
+}
+
+/// `Array.swapIfInBounds`. When `i` or `j` is out of range, it gives `a` unchanged, and prints
+/// nothing.
+pub fn lean_array_swap<T : Clone>(a : CowArray<T>, i : &Nat, j : &Nat) -> CowArray<T> {
+  match array_index(i) {
+    Option<u64>::Some(ui) => {
+      match array_index(j) {
+        Option<u64>::Some(uj) => {
+          if ui < a.len() && uj < a.len() {
+            return lean_array_uswap(a, ui, uj);
+          }
+        },
+        Option<u64>::None() => {}
+      }
+    },
+    Option<u64>::None() => {}
+  }
+  return a;
+}
+
+/// Lean marks an array that its code uses with one reference, to find copies in a profile. The
+/// mark changes no result, so this only makes `a` the only owner of its buffer, as Lean does.
+pub fn lean_array_mark_linear<T : Clone>(a : CowArray<T>) -> CowArray<T> {
+  return array_of_unique(array_unique(a));
+}
+
+/// Lean gives the mark of `src` to `dst`. The mark changes no result.
+pub fn lean_array_propagate_mark<T : Clone>(_src : &CowArray<T>, dst : CowArray<T>) -> CowArray<T> {
+  return dst;
+}

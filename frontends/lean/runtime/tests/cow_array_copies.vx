@@ -1,0 +1,143 @@
+//===- cow_array_copies.vx - Vx Lean frontend ---------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// When `CowArray<T>` from lean_core/array.vx copies its buffer. A `Tracked` element prints a
+// line when it is cloned, so the output shows each copy:
+// - With one owner, `set`, `push`, `pop` and `swap` copy nothing.
+// - With two owners, the first change copies each element once. The other owner keeps the old
+//   elements, and the next change of the copy copies nothing.
+// - `sort` is Lean's `Array.qsort`, with the same C functions (`lean_array_fget_borrowed` and
+//   `lean_array_fswap`). On an array with one owner, it copies nothing. This check cannot see a
+//   buffer that is freed and then allocated again. An allocation counter can.
+import core::clone;
+import lean_core::array;
+import lean_core::nat;
+import std::vec;
+
+struct Tracked {
+  v : i64,
+}
+
+impl Clone for Tracked {
+  fn clone(self : &Tracked) -> Tracked {
+    println!("clone {}", self.v);
+    return Tracked {
+      v : self.v
+    };
+  }
+}
+
+fn t(v : i64) -> Tracked {
+  return Tracked {
+    v : v
+  };
+}
+
+fn n(v : u64) -> Nat {
+  return lean_uint64_to_nat(v);
+}
+
+fn of(values : Vec<i64>) -> CowArray<Tracked> {
+  let mut v = Vec<Tracked>::new();
+  for i in 0..values.len() {
+    v.push(t(values[i]));
+  }
+  return CowArray<Tracked>::from_vec(v);
+}
+
+fn show(what : i32, a : &CowArray<Tracked>) -> void {
+  print!("{}:", what);
+  let mut i : u64 = 0u64;
+  while i < a.len() {
+    print!(" {}", a.get_ref(i).v);
+    i = i + 1u64;
+  }
+  println!(" (count {})", a.count());
+}
+
+fn at(a : &CowArray<Tracked>, i : u64) -> i64 {
+  return lean_array_fget_borrowed(a, &n(i)).v;
+}
+
+/// Lean's `qpartition`: put the pivot at `hi`, then move each smaller element before it.
+fn partition(a : CowArray<Tracked>, lo : u64, hi : u64) -> (u64, CowArray<Tracked>) {
+  let mid = (lo + hi) / 2u64;
+  let mut a = a;
+  if at(&a, mid) < at(&a, lo) {
+    a = lean_array_fswap(a, &n(lo), &n(mid));
+  }
+  if at(&a, hi) < at(&a, lo) {
+    a = lean_array_fswap(a, &n(lo), &n(hi));
+  }
+  if at(&a, mid) < at(&a, hi) {
+    a = lean_array_fswap(a, &n(mid), &n(hi));
+  }
+  let pivot = at(&a, hi);
+  let mut i = lo;
+  let mut k = lo;
+  while k < hi {
+    if at(&a, k) < pivot {
+      a = lean_array_fswap(a, &n(i), &n(k));
+      i = i + 1u64;
+    }
+    k = k + 1u64;
+  }
+  return (i, lean_array_fswap(a, &n(i), &n(hi)));
+}
+
+/// Lean's `qsort.sort`.
+fn sort(a : CowArray<Tracked>, lo : u64, hi : u64) -> CowArray<Tracked> {
+  if lo >= hi {
+    return a;
+  }
+  let (mid, a) = partition(a, lo, hi);
+  if mid >= hi {
+    return a;
+  }
+  return sort(sort(a, lo, mid), mid + 1u64, hi);
+}
+
+fn main() -> i32 {
+  let mut values = Vec<i64>::new();
+  values.push(1);
+  values.push(2);
+  values.push(3);
+  let a = of(values);
+  let a = lean_array_set(a, &n(0u64), t(10));
+  let a = lean_array_push(a, t(4));
+  let a = lean_array_pop(a);
+  let a = lean_array_fswap(a, &n(0u64), &n(2u64));
+  show(1, &a);
+
+  let other = a.clone_ref();
+  let copy = lean_array_set(a, &n(1u64), t(20));
+  let copy = lean_array_push(copy, t(5));
+  show(2, &other);
+  show(3, &copy);
+
+  let mut unsorted = Vec<i64>::new();
+  unsorted.push(5);
+  unsorted.push(3);
+  unsorted.push(9);
+  unsorted.push(1);
+  unsorted.push(7);
+  unsorted.push(3);
+  unsorted.push(8);
+  let to_sort = of(unsorted);
+  let last = to_sort.len() - 1u64;
+  let sorted = sort(to_sort, 0u64, last);
+  show(4, &sorted);
+  return 0;
+}
+
+// EXPECT: 1: 3 2 10 (count 1)
+// EXPECT: clone 3
+// EXPECT: clone 2
+// EXPECT: clone 10
+// EXPECT: 2: 3 2 10 (count 1)
+// EXPECT: 3: 3 20 10 5 (count 1)
+// EXPECT: 4: 1 3 3 5 7 8 9 (count 1)

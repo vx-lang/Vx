@@ -1,0 +1,30 @@
+//===- stderr.vx - Vx Lean frontend -------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Lean's `panic!` prints its message to standard error and the program goes on. A Lean function
+// that panics has no IO right, so safe Vx cannot print the message. This file prints it, as the
+// message of a Vx `panic` needs no right either.
+//===----------------------------------------------------------------------===//
+import core::ptr;
+import std::io;
+import std::vec;
+
+/// Write all of `bytes` to standard error. A write that takes no byte ends the loop, so a closed
+/// standard error does not stop the program.
+pub fn write_to_stderr(bytes : &Vec<u8>) -> void {
+  let len = bytes.len() as u64;
+  let start : *const u8 = bytes.as_mut_ptr();
+  let mut done : u64 = 0u64;
+  while done < len {
+    // `start` holds `len` bytes, so `len - done` bytes are left from `done`.
+    let wrote = unsafe { stderr_write(add(start, done as usize), len - done) };
+    if wrote == 0u64 {
+      return;
+    }
+    done = done + wrote;
+  }
+}
