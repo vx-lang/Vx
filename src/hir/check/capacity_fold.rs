@@ -135,7 +135,16 @@ fn fold_with_budgets(
         }
     }
 
-    let sccs = tarjan_sccs(&nodes, &index);
+    let succ: Vec<Vec<usize>> = nodes
+        .iter()
+        .map(|s| {
+            s.calls
+                .iter()
+                .filter_map(|c| index.get(c.callee.as_str()).copied())
+                .collect()
+        })
+        .collect();
+    let sccs = tarjan_sccs(&succ);
 
     // Per node and space: the folded total, the call edge it peaks through (for
     // the path in the diagnostic), and whether a refusal was already emitted at
@@ -487,19 +496,11 @@ fn fold_cycle(
     }
 }
 
-/// Tarjan's strongly-connected components, iteratively (call graphs recurse; the
-/// compiler should not). Emits components in reverse topological order.
-fn tarjan_sccs(nodes: &[&FnCapacitySummary], index: &HashMap<&str, usize>) -> Vec<Vec<usize>> {
-    let n = nodes.len();
-    let succ: Vec<Vec<usize>> = nodes
-        .iter()
-        .map(|s| {
-            s.calls
-                .iter()
-                .filter_map(|c| index.get(c.callee.as_str()).copied())
-                .collect()
-        })
-        .collect();
+/// Tarjan's strongly-connected components over an adjacency list, iteratively
+/// (call graphs recurse; the compiler should not). Emits components in reverse
+/// topological order: every callee's component before its callers'.
+pub(crate) fn tarjan_sccs(succ: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    let n = succ.len();
 
     let mut ids = vec![usize::MAX; n];
     let mut low = vec![0usize; n];
