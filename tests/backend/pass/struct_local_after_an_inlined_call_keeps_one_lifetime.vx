@@ -1,4 +1,4 @@
-//===- struct_local_before_an_inlined_call_keeps_one_lifetime.vx - Vx Compiler -*- Vx -*-===//
+//===- struct_local_after_an_inlined_call_keeps_one_lifetime.vx - Vx Compiler -*- Vx -*-===//
 //
 // Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
 // See LICENSE for license information.
@@ -8,7 +8,7 @@
 // A struct local declared after a call must get its stack slot before that call. LLVM inlines
 // `make_buf` at -O2 and duplicates code after the call into both exits; if the slot is after the
 // call, it is duplicated too and the two slots are merged with a phi. The lifetime end then names
-// the phi, not an alloca, and LLVM's verifier rejects the module (Vx#5475).
+// the phi, not an alloca, and LLVM's verifier rejects the module.
 //
 // `pick` writes a nested struct field, so the default code generator falls back to the AST path
 // that emitted the late slot. Both RUN lines must compile and run.

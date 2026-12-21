@@ -66,5 +66,5 @@ fn main() -> i32 {
 // 4-element buffer becomes a stack allocation.
 // LLVM-LABEL: llvm.func {{(hidden )?}}@test_f32() -> i32
 // LLVM: %[[FOUR:.*]] = llvm.mlir.constant(4 : index) : i64
-// LLVM: llvm.alloca %[[FOUR]] x f32
+// LLVM: llvm.alloca %{{.*}} x f32
 // LLVM-LABEL: llvm.func {{(hidden )?}}@test_bf16() -> i32

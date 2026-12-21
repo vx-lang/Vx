@@ -19,8 +19,8 @@ use rayon::prelude::*;
 /// Programs the flat path declines today, relative to `tests/backend/pass/`.
 /// A worklist, not an exemption list: shrinking it is Vx#383.
 const KNOWN_DECLINES: &[&str] = &[
-    // Empty: the flat path takes every program in the corpus. The tests of the fallback set
-    // VX_FLAT_DECLINE in their RUN lines to make it decline a function.
+    // The flat path declines a store to a nested nominal field.
+    "backend/pass/struct_local_after_an_inlined_call_keeps_one_lifetime.vx",
 ];
 
 /// Every `.vx` file under `dir`, recursively, sorted for a stable report.

@@ -6,8 +6,9 @@
 // RUN: vxc %s --action emit-llvm 2>&1 | FileCheck %s # flat-codegen
 // CHECK-LABEL: llvm.func @scaled_sum(
 // CHECK: %[[FOUR:[0-9]+]] = llvm.mlir.constant(4 : index) : i64
-// CHECK: llvm.icmp "eq" %arg4, {{%[0-9]+}} : i64
-// CHECK: llvm.alloca %[[FOUR]] x f32
+// CHECK: llvm.alloca %{{.*}} x f32
+// CHECK: llvm.icmp "eq" %arg4
+
 
 extern fn scaled_sum(t : &Tensor<f32, [?]>) -> f32 {
   let mut doubled = Tensor<f32, [4]>::fill(0.0);

@@ -15440,6 +15440,14 @@ struct LinalgToAffineLoopsPass
 // the call was, inside the caller's loop. Such an alloca moves with a copy of
 // its constant count, when it sits in a block of the function's own body.
 //
+// A slot that is already in the entry block can still sit after a call. At
+// -O2, LLVM inlines the call and copies the code after it to each exit. The
+// copies include the slot, and LLVM merges the copies with a phi value (a
+// value selected by the path the program took). `llvm.lifetime.end` then
+// names the phi value rather than an alloca, and the LLVM verifier rejects
+// the module. Moving the slot before the call keeps the later code from
+// copying it.
+//
 // This runs late, after device regions have been outlined into `gpu.module`, so
 // a kernel's own scratch is never lifted out into the host frame.
 struct NormalizeStackBuffersPass
