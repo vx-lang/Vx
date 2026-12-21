@@ -64,6 +64,24 @@ struct ReborrowPlan {
     /// The per-argument snapshots key on a base, and a reference argument that is itself a call
     /// (`BigInt::clone(c.get_ref(0))`) has none. This lets the call release every base it added.
     borrows_before: Option<HashMap<crate::symbol::Symbol, Vec<BorrowRecord>>>,
+    /// (arg index, borrows) for each argument that names no place, such as a call: the borrows
+    /// that it gave the variable the call's value goes to. When the result derives from the
+    /// argument, the revert of another argument's base keeps them: in
+    /// `let r = first(first(&x, &y), &x)`, `r` holds the `&x` of the inner call.
+    kept_by_arguments: Vec<(usize, Vec<(crate::symbol::Symbol, BorrowRecord)>)>,
+}
+
+impl ReborrowPlan {
+    /// Whether the result of the call can point where argument `i` points. For an imported
+    /// callee the summary comes from the registry's inline code (#265 step 7); for an
+    /// in-compilation callee, from the AST `return_provenances` summary.
+    fn result_derives_from(&self, i: usize) -> bool {
+        self.ret_is_ref
+            && match self.imported_prov {
+                Some(code) => crate::hir::provenance::inline_prov_includes(code, i),
+                None => self.return_prov.includes(i),
+            }
+    }
 }
 
 /// How an impl block is named in a diagnostic: the trait with its arguments, so two impls of
@@ -704,6 +722,7 @@ impl<'a> TypeChecker<'a> {
             generic_args,
             is_extern,
             borrows_before,
+            kept_by_arguments: Vec::new(),
         }
     }
 
@@ -862,6 +881,7 @@ impl<'a> TypeChecker<'a> {
         params: &[(crate::symbol::Symbol, Type)],
         summary: &crate::hir::provenance::ReturnProvenance,
         snapshots: &HashMap<String, Option<Vec<BorrowRecord>>>,
+        kept_by_arguments: &[(usize, Vec<(crate::symbol::Symbol, BorrowRecord)>)],
         result: (bool, bool),
         span: &Span,
     ) {
@@ -909,11 +929,66 @@ impl<'a> TypeChecker<'a> {
                 continue;
             }
             if let Some(snap) = snapshots.get(&base) {
-                let prev: &[BorrowRecord] = snap.as_deref().unwrap_or(&[]);
+                // As for a function call, keep what an argument the result derives from gave it.
+                let mut prev: Vec<BorrowRecord> = snap.clone().unwrap_or_default();
+                let derives = |i: usize| summary.includes(i + 1);
+                prev.extend(Self::kept_for(kept_by_arguments, derives, &base));
                 self.borrow
-                    .retain_present(base.as_str(), prev, target.as_deref());
+                    .retain_present(base.as_str(), &prev, target.as_deref());
             }
         }
+    }
+
+    /// Before an argument that names no place, such as a call: the borrows that the variable
+    /// the call's value goes to holds now. `None` for any other argument.
+    fn borrows_of_the_result_before(
+        &self,
+        arg: &Expr,
+    ) -> Option<Vec<(crate::symbol::Symbol, BorrowRecord)>> {
+        if self.speculating || Self::arg_reborrow_base(arg).is_some() {
+            return None;
+        }
+        let target = self.current_assignment_target.borrower()?;
+        Some(self.borrow.records_held_by(&target))
+    }
+
+    /// After the argument: what it gave the variable the call's value goes to, as
+    /// [`ReborrowPlan::kept_by_arguments`] keeps it. `before` comes from
+    /// [`Self::borrows_of_the_result_before`].
+    fn borrows_the_argument_gave_the_result(
+        &self,
+        before: Option<Vec<(crate::symbol::Symbol, BorrowRecord)>>,
+    ) -> Option<Vec<(crate::symbol::Symbol, BorrowRecord)>> {
+        let mut before = before?;
+        let target = self.current_assignment_target.borrower()?;
+        // Count the copies: `&x` in an earlier argument can give the result the same record.
+        let gave: Vec<_> = self
+            .borrow
+            .records_held_by(&target)
+            .into_iter()
+            .filter(|held| match before.iter().position(|b| b == held) {
+                Some(at) => {
+                    before.swap_remove(at);
+                    false
+                }
+                None => true,
+            })
+            .collect();
+        (!gave.is_empty()).then_some(gave)
+    }
+
+    /// The borrows of `base` that an argument gave the result, among the arguments for which
+    /// `derives` holds.
+    fn kept_for<'k>(
+        kept: &'k [(usize, Vec<(crate::symbol::Symbol, BorrowRecord)>)],
+        derives: impl Fn(usize) -> bool + 'k,
+        base: &'k str,
+    ) -> impl Iterator<Item = BorrowRecord> + 'k {
+        kept.iter()
+            .filter(move |(i, _)| derives(*i))
+            .flat_map(|(_, records)| records.iter())
+            .filter(move |(b, _)| b.as_ref() == base)
+            .map(|(_, r)| r.clone())
     }
 
     fn copy_borrows_to_call_result(&mut self, from: &str) {
@@ -942,16 +1017,8 @@ impl<'a> TypeChecker<'a> {
             return;
         }
         // An argument's reborrow outlives the call iff the callee returns a reference
-        // and its result derives from that argument's parameter slot. For an imported
-        // callee the summary comes from the registry's inline code (#265 step 7); for an
-        // in-compilation callee, from the AST `return_provenances` summary.
-        let persists = |i: usize| {
-            plan.ret_is_ref
-                && match plan.imported_prov {
-                    Some(code) => crate::hir::provenance::inline_prov_includes(code, i),
-                    None => plan.return_prov.includes(i),
-                }
-        };
+        // and its result derives from that argument's parameter slot.
+        let persists = |i: usize| plan.result_derives_from(i);
         // The result may point where a reference that the argument holds points, so it holds
         // each borrow that the argument holds. An imported callee's code has no held set.
         let holds = |i: usize| {
@@ -1035,11 +1102,13 @@ impl<'a> TypeChecker<'a> {
             // Drop only the borrows *this call* added; keep exactly the records that
             // were present pre-call and still are. Restoring the raw snapshot instead
             // would resurrect borrows the arg loop legitimately NLL-released, firing
-            // spurious conflicts later.
-            let prev: &[BorrowRecord] = snap.as_deref().unwrap_or(&[]);
+            // spurious conflicts later. Keep too what an argument that the result derives
+            // from gave the result.
+            let mut prev: Vec<BorrowRecord> = snap.clone().unwrap_or_default();
+            prev.extend(Self::kept_for(&plan.kept_by_arguments, persists, base));
             self.borrow.retain_present(
                 base.as_str(),
-                prev,
+                &prev,
                 self.current_assignment_target.borrower().as_deref(),
             );
             // A result that cannot hold a reference does not keep `base` alive.
@@ -1381,7 +1450,7 @@ impl<'a> TypeChecker<'a> {
                 // Reference-argument reborrow bookkeeping (#243): snapshot each base before the
                 // args are checked so the post-call revert can tell a call-duration borrow from
                 // one the return keeps alive.
-                let reborrow_plan =
+                let mut reborrow_plan =
                     self.prepare_reference_arg_reborrows(resolved_name.clone(), args.as_slice());
                 // A lane reduction gives a number, so the borrows of its tensors end with the
                 // call. It has no signature for the plan to read. The token of a lane copy keeps
@@ -1483,6 +1552,10 @@ impl<'a> TypeChecker<'a> {
                         && crate::hir::check::atomic_contracts::passed_tensor(arg).is_some();
                     let outer_operand =
                         std::mem::replace(&mut self.tasks.atomic_operand, atomic_operand);
+                    let result_before = reborrow_plan
+                        .result_derives_from(i)
+                        .then(|| self.borrows_of_the_result_before(arg))
+                        .flatten();
                     self.next_operand(
                         operands,
                         Self::used_after_operand(&held_names, &arg_names, i),
@@ -1512,6 +1585,9 @@ impl<'a> TypeChecker<'a> {
                     }
                     self.hold_the_value(&ty, arg_names.get(i), &mut held_names);
                     arg_types.push(ty);
+                    if let Some(gave) = self.borrows_the_argument_gave_the_result(result_before) {
+                        reborrow_plan.kept_by_arguments.push((i, gave));
+                    }
                 }
                 self.borrow
                     .pointer_arguments
@@ -4935,6 +5011,7 @@ impl<'a> TypeChecker<'a> {
                 };
                 let of_a_struct = matches!(receiver, Type::Struct(..) | Type::GenericInstance(..));
                 let mut checked_arg_types: Vec<Type> = Vec::with_capacity(args.len());
+                let mut kept_by_arguments = Vec::new();
                 let held = !args.is_empty()
                     && self.hold_for_the_arguments(
                         receiver_place.as_ref(),
@@ -4953,6 +5030,7 @@ impl<'a> TypeChecker<'a> {
                     if i > 0 {
                         self.hold_the_borrows_of_the_operands(held, before_operands.as_ref());
                     }
+                    let result_before = self.borrows_of_the_result_before(arg);
                     self.next_operand(
                         operands,
                         Self::used_after_operand(&held_names, &arg_names, i),
@@ -4987,6 +5065,9 @@ impl<'a> TypeChecker<'a> {
                         }
                     }
                     self.hold_the_value(&ty, arg_names.get(i), &mut held_names);
+                    if let Some(gave) = self.borrows_the_argument_gave_the_result(result_before) {
+                        kept_by_arguments.push((i, gave));
+                    }
                     checked_arg_types.push(ty);
                 }
                 self.end_the_receiver_borrow(receiver_hold);
@@ -5375,6 +5456,7 @@ impl<'a> TypeChecker<'a> {
                             &method_params,
                             &summary,
                             &borrowed_snapshots,
+                            &kept_by_arguments,
                             (Self::is_mut_ref(&ret_ty), holds_ref),
                             &method_span,
                         );
