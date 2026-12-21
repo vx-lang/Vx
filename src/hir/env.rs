@@ -934,6 +934,10 @@ pub struct TypeChecker<'a> {
     /// Set while checking the left-hand side of an assignment (plain or compound): a container
     /// index there is a *store* place, so the `v[i]` -> `v.get(i)` read rewrite must not fire.
     pub(crate) checking_assign_lhs: bool,
+    /// Set just before the checker looks at a range that stands where a range can be: the bound
+    /// of a `for` loop or an index. `check_range_expr` clears it, and refuses a range anywhere
+    /// else, because a range is not a value.
+    pub(crate) range_can_be_here: bool,
     /// The identifier that `&` or `&mut` takes a reference to, while it is checked.
     pub(crate) borrowed_name: Option<crate::syntax::Span>,
     /// The identifier whose whole value is moved, while it is checked: a `let` value, an
@@ -1128,6 +1132,7 @@ impl<'a> TypeChecker<'a> {
             closure_copies: Vec::new(),
             let_closure: None,
             checking_assign_lhs: false,
+            range_can_be_here: false,
             borrowed_name: None,
             whole_value_name: None,
             checking_field_base: false,

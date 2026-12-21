@@ -1240,7 +1240,28 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Run `check` on `expr`, which stands where a range can be: the bound of a `for` loop, or
+    /// an index. Anywhere else, `check_range_expr` refuses a range.
+    pub(crate) fn where_a_range_can_be<T>(
+        &mut self,
+        expr: &mut Expr,
+        check: impl FnOnce(&mut Self, &mut Expr) -> T,
+    ) -> T {
+        self.range_can_be_here = matches!(expr, Expr::Range(_));
+        let result = check(self, expr);
+        self.range_can_be_here = false;
+        result
+    }
+
     pub(crate) fn check_range_expr(&mut self, expr: &mut Expr) -> Type {
+        // A range in its bounds, as in `for i in 0..f(1..2)`, is not where a range can be.
+        let can_be_here = std::mem::replace(&mut self.range_can_be_here, false);
+        if !can_be_here && !self.speculating {
+            self.errors.push(
+                "a range (`a..b`) cannot be a value. Use it as the bound of a `for` loop"
+                    .to_string(),
+            );
+        }
         match expr {
             Expr::Range(RangeExpr {
                 start,
