@@ -182,7 +182,8 @@ error outside `std::vec`. Code in another module can still assign a whole value,
 `v = Vec::new()`.
 
 A `safe` extern function cannot return a value of such a type, or take a `&mut` or a `*mut` to such
-a value (`E8015`). C code does not keep the invariant. Without `safe`, each call is in an `unsafe` block.
+a value (`E8015`). Nor can it return a function that returns one, or take a function that C code calls
+with one. C code does not keep the invariant. Without `safe`, each call is in an `unsafe` block.
 
 In the module of the type, the prover checks the invariant (`E8019`):
 

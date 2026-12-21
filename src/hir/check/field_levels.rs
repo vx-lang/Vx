@@ -231,19 +231,18 @@ impl<'a> TypeChecker<'a> {
         true
     }
 
-    /// E5007 for a struct literal that sets a field that the code may not change. A struct
-    /// literal sets each field, so only code that can change each field can build the value.
-    /// It reports the first such field.
-    pub(crate) fn check_struct_literal_levels(
-        &mut self,
-        name: &str,
-        fields: &[crate::symbol::Symbol],
-        at: &Span,
-    ) {
+    /// E5007 for a struct literal of a struct with a field that the code may not change. A
+    /// struct literal sets each field, so only code that can change each field can build the
+    /// value. It reports the first such field, also one that the literal leaves out.
+    pub(crate) fn check_struct_literal_levels(&mut self, name: &str, at: &Span) {
         let Some(decl) = self.env.structs.get(name).copied() else {
             let ty = Type::Struct(name.into(), None);
-            for field in fields {
-                let linked = self.linked_field(&ty, field);
+            let fields = self.worker.global.registry.struct_fields_of(&ty);
+            let members: Vec<_> = fields.map_or(Vec::new(), |f| {
+                f.fields.iter().map(|(member, _)| member.clone()).collect()
+            });
+            for member in members {
+                let linked = self.linked_field(&ty, &member);
                 if linked.is_some_and(|f| {
                     self.check_linked_field_write(&f, at, "this struct literal sets")
                 }) {
@@ -256,10 +255,145 @@ impl<'a> TypeChecker<'a> {
         if !decl.invariants.is_empty() && decl.place.file != self.errors.file {
             return;
         }
-        for field in fields {
-            if self.check_field_write(decl, field, at, "this struct literal sets") {
+        for (member, _) in &decl.fields {
+            if self.check_field_write(decl, member, at, "this struct literal sets") {
                 return;
             }
         }
+    }
+
+    /// The first field that the code at `at` cannot change, in a struct of which code outside
+    /// Vx makes a value. `gives` says which way a value of `ty` goes, as for
+    /// [`Self::find_made_outside`]. Code that cannot set the field cannot make the value.
+    pub(crate) fn field_out_of_reach(
+        &self,
+        ty: &Type,
+        gives: bool,
+        at: &Span,
+    ) -> Option<FieldOutOfReach> {
+        self.find_made_outside(ty, gives, &mut |t| self.own_field_out_of_reach(t, at))
+    }
+
+    /// The first field of the struct `ty` itself that the code at `at` cannot change.
+    fn own_field_out_of_reach(&self, ty: &Type, at: &Span) -> Option<FieldOutOfReach> {
+        let (Type::Struct(name, _) | Type::Enum(name, _)) = ty else {
+            return None;
+        };
+        if let Some(decl) = self.env.structs.get(name).copied() {
+            return decl.fields.iter().find_map(|(member, _)| {
+                let level = decl.field_level(member)?;
+                (!self.field_level_reaches(decl, level.write, at)).then(|| FieldOutOfReach {
+                    struct_name: name.clone(),
+                    member: member.clone(),
+                    why: format!(
+                        "The field is {} in `{}`, so only {} can change it",
+                        level.written(),
+                        Self::module_file_name(decl),
+                        self.who_reaches(decl, level.write),
+                    ),
+                })
+            });
+        }
+        let fields = self.worker.global.registry.struct_fields_of(ty)?;
+        for (member, _) in &fields.fields {
+            let linked = self.linked_field(ty, member)?;
+            if linked.level.write != Visibility::Public {
+                return Some(FieldOutOfReach {
+                    struct_name: name.clone(),
+                    member: member.clone(),
+                    why: format!(
+                        "The field is {} {}, so only that library can change it",
+                        linked.level.written(),
+                        linked.place(),
+                    ),
+                });
+            }
+        }
+        None
+    }
+
+    /// Calls `visit` with each struct or enum type of which code outside Vx (C code or an `mlir!`
+    /// block) can make a value. Returns the first answer of `visit`. `gives` is true when that code
+    /// gives Vx a value of `ty`, and false when Vx gives it one. The code makes the arguments when
+    /// it calls a function from Vx, and it can change what a `&mut` from Vx points to. A value
+    /// behind a raw pointer from that code does not count, because a read through one is `unsafe`.
+    pub(crate) fn find_made_outside<R>(
+        &self,
+        ty: &Type,
+        gives: bool,
+        visit: &mut dyn FnMut(&Type) -> Option<R>,
+    ) -> Option<R> {
+        self.walk_made_outside(ty, gives, visit, &mut std::collections::HashSet::new())
+    }
+
+    fn walk_made_outside<R>(
+        &self,
+        ty: &Type,
+        gives: bool,
+        visit: &mut dyn FnMut(&Type) -> Option<R>,
+        seen: &mut std::collections::HashSet<(crate::symbol::Symbol, bool)>,
+    ) -> Option<R> {
+        let fields: Vec<&Type> = match ty {
+            Type::Borrow {
+                inner,
+                is_mut: true,
+                ..
+            }
+            | Type::Pointer(inner, _, true)
+                if !gives =>
+            {
+                return (self.walk_made_outside(inner, true, visit, seen))
+                    .or_else(|| self.walk_made_outside(inner, false, visit, seen));
+            }
+            Type::Pointer(..) if gives => return None,
+            Type::Borrow { inner, .. } | Type::Ref(inner, _) | Type::Pointer(inner, ..) => {
+                return self.walk_made_outside(inner, gives, visit, seen);
+            }
+            Type::GenericInstance(base, args) => std::iter::once(&**base).chain(args).collect(),
+            Type::Function(params, ret, _) | Type::Closure(params, ret) => {
+                return (self.walk_made_outside(ret, gives, visit, seen)).or_else(|| {
+                    (params.iter()).find_map(|p| self.walk_made_outside(p, !gives, visit, seen))
+                });
+            }
+            Type::Struct(name, _) | Type::Enum(name, _) if seen.insert((name.clone(), gives)) => {
+                if gives {
+                    if let found @ Some(_) = visit(ty) {
+                        return found;
+                    }
+                }
+                if let Some(decl) = self.env.structs.get(name).copied() {
+                    decl.fields.iter().map(|(_, t)| t).collect()
+                } else if let Some(decl) = self.env.enums.get(name).copied() {
+                    let payloads = decl.variants.iter().flat_map(|(_, p)| p.iter().flatten());
+                    payloads.collect()
+                } else if let Some(linked) = self.worker.global.registry.struct_fields_of(ty) {
+                    linked.fields.iter().map(|(_, t)| t).collect()
+                } else {
+                    Vec::new()
+                }
+            }
+            _ => return None,
+        };
+        fields
+            .into_iter()
+            .find_map(|t| self.walk_made_outside(t, gives, visit, seen))
+    }
+}
+
+/// A field that some code cannot change. So that code cannot make a value of its struct.
+pub(crate) struct FieldOutOfReach {
+    pub(crate) struct_name: crate::symbol::Symbol,
+    member: crate::symbol::Symbol,
+    /// As in "The field is private in `fs.vx`, so only code in `fs.vx` can change it".
+    why: String,
+}
+
+impl FieldOutOfReach {
+    /// "the field `ptr` of `File`. The field is private in `fs.vx`, ..." for a message.
+    pub(crate) fn describe(&self) -> String {
+        format!(
+            "the field `{}` of `{}`. {}",
+            self.member, self.struct_name, self.why
+        )
     }
 }

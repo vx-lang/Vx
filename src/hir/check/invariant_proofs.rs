@@ -84,7 +84,7 @@ impl<'a> TypeChecker<'a> {
         let takes_part = if self.is_of_this_file(decl) {
             self.invariants_matter_here()
         } else {
-            // A type with only `invariant true`, as each capability type has, gives no fact.
+            // A type with only `invariant true` gives no fact.
             purpose == Purpose::Facts
                 && decl.place.file.is_some()
                 && has_a_clause_to_prove(decl)
@@ -127,8 +127,7 @@ impl<'a> TypeChecker<'a> {
             .collect()
     }
 
-    /// Whether the prover proves `clause`. A capability type has only `invariant true`, which
-    /// needs no proof.
+    /// Whether the prover proves `clause`. `invariant true` needs no proof.
     fn is_a_clause_to_prove(clause: &Expr) -> bool {
         !is_true(clause) && is_a_proved_clause(clause)
     }

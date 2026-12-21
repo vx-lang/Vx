@@ -220,7 +220,20 @@ The other items:
   checked the bounds. A body can also call a method that no bound gives. So today another package
   can still use a `pkg impl` through such a body (#5462).
 
-A capability type then needs only a private field, and no `invariant true`.
+- **Capability types** need only a private field, and no `invariant true`. Code that cannot change
+  each field of a struct cannot make a value of it: not with a struct literal, and not with an
+  `mlir!` block, even in `unsafe` (E5007). A `safe` extern function cannot return or change such a
+  value either, unless its own file can change each field (E8015). Nor can it return a function
+  that returns one, or take a function that C code calls with one. A capability with no data holds
+  a private `PhantomData`, as `Files` of `std::fs` does:
+
+  ```rust
+  import core::marker;
+
+  pub struct Files {
+    private : PhantomData<Files>,
+  }
+  ```
 
 ## 8. Steps
 
