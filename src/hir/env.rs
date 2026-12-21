@@ -1441,6 +1441,7 @@ impl<'a> TypeChecker<'a> {
         }
         // Nor do the facts about the old one, such as an outer `y == 1` under `Some(y)`.
         self.forget_value_facts_about(&name);
+        self.note_placed_local(&name, &ty, local);
         let current_top = self.active_topology.clone();
         if let Some(scope) = self.scopes.last_mut() {
             let ty = (ty, current_top);
@@ -2623,6 +2624,9 @@ impl<'a> TypeChecker<'a> {
         // the callee's cumulative check (mis-attributed and then lost to the caller, since that
         // check takes the map). Swap the per-function traffic out, restore it on exit.
         let prev_placements = std::mem::take(&mut self.traffic.memory_placements);
+        // The program graph of the body reads which of its variables hold placed tensors.
+        let prev_placed_locals = std::mem::take(&mut self.traffic.placed_locals);
+        let prev_placed_without_id = std::mem::take(&mut self.traffic.placed_without_id);
         // A callee checked from inside a caller's `tasks` block is not in that block.
         let prev_tasks = self.tasks.enter_function();
         let prev_call_sites = std::mem::take(&mut self.traffic.call_sites);
@@ -2926,6 +2930,14 @@ impl<'a> TypeChecker<'a> {
         func.locals = std::mem::replace(&mut self.locals, outer_locals);
         crate::syntax::locals::give_new_ids(func);
         crate::syntax::locals::check_locals(func);
+        // A lowering's body is part of a `transfer`, not a step of the program. The graph is
+        // built also inside a probe, because a generic instance made there is not checked again.
+        if self.traffic.build_program_graphs && self.seam.lowering_edge.is_none() {
+            let graph = self.build_program_graph(func);
+            self.traffic.program_graphs.push(graph);
+        }
+        self.traffic.placed_locals = prev_placed_locals;
+        self.traffic.placed_without_id = prev_placed_without_id;
         self.consteval.hidden_parameters = prev_hidden_parameters;
         self.scopes.extend(outer_scopes);
         self.borrow.moved_vars.extend(outer_moved);

@@ -1123,6 +1123,7 @@ pub(crate) fn lower_count<'c>(
         shared: false,
         read_only_source: false,
         source_borrowed_for_call: false,
+        route_index: None,
         span: s.span,
     });
     let lowered = gen.generate_expr(&transfer, block);

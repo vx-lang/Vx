@@ -232,6 +232,11 @@ struct TrafficSnapshot {
     tile_holder: Option<String>,
     moved_out: Vec<(String, Vec<u32>, Vec<crate::hir::check::tasks::TaskLevel>)>,
     capacity_summaries: ListSnapshot<crate::hir::check::capacity_fold::FnCapacitySummary>,
+    build_program_graphs: bool,
+    program_graphs: ListSnapshot<crate::report::FnProgramGraph>,
+    route_functions: ListSnapshot<String>,
+    placed_locals: HashMap<crate::syntax::LocalId, crate::hir::check::program_graph::PlacedLocal>,
+    placed_without_id: HashSet<String>,
 }
 
 impl TrafficSnapshot {
@@ -253,6 +258,11 @@ impl TrafficSnapshot {
             tile_holder,
             moved_out,
             capacity_summaries,
+            build_program_graphs,
+            program_graphs,
+            route_functions,
+            placed_locals,
+            placed_without_id,
         } = traffic;
         Self {
             staging_routes: ListSnapshot::capture(
@@ -277,6 +287,17 @@ impl TrafficSnapshot {
                 capacity_summaries,
                 before.map(|b| &b.capacity_summaries),
             ),
+            build_program_graphs: *build_program_graphs,
+            program_graphs: ListSnapshot::capture(
+                program_graphs,
+                before.map(|b| &b.program_graphs),
+            ),
+            route_functions: ListSnapshot::capture(
+                route_functions,
+                before.map(|b| &b.route_functions),
+            ),
+            placed_locals: placed_locals.clone(),
+            placed_without_id: placed_without_id.clone(),
         }
     }
 
@@ -298,6 +319,11 @@ impl TrafficSnapshot {
             tile_holder,
             moved_out,
             capacity_summaries,
+            build_program_graphs,
+            program_graphs,
+            route_functions,
+            placed_locals,
+            placed_without_id,
         } = self;
         staging_routes.restore(&mut traffic.staging_routes);
         resident_sets.restore(&mut traffic.resident_sets);
@@ -315,6 +341,11 @@ impl TrafficSnapshot {
         traffic.tile_holder = tile_holder;
         traffic.moved_out = moved_out;
         capacity_summaries.restore(&mut traffic.capacity_summaries);
+        traffic.build_program_graphs = build_program_graphs;
+        program_graphs.restore(&mut traffic.program_graphs);
+        route_functions.restore(&mut traffic.route_functions);
+        traffic.placed_locals = placed_locals;
+        traffic.placed_without_id = placed_without_id;
     }
 }
 

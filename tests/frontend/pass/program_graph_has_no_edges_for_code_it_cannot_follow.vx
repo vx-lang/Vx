@@ -1,0 +1,81 @@
+//===- program_graph_has_no_edges_for_code_it_cannot_follow.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The program graph does not follow host code that reads the elements of a placed tensor yet.
+// A partial graph would look like a buffer that nothing reads, so `main` gets no edges at all:
+// `"edges"` is `null` and `edges_absent_reason` says why. The nodes stay, so each transfer still
+// names its route.
+//
+// The same holds when a `transfer` or a call that returns a placed tensor gives a field of a
+// struct. The graph does not follow fields, so those functions get no edges either.
+//
+// RUN: vxc %s --action emit-mlir -o /dev/null --diagnostics-json 2>/dev/null | FileCheck %s
+// CHECK: "program_graph": [
+// CHECK-NEXT: {
+// CHECK-NEXT: "function": "main",
+// CHECK-NEXT: "nodes": [
+// CHECK-NEXT: {"id": 0, "kind": "transfer", "space": "HBM", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "route_index": 0},
+// CHECK-NEXT: {"id": 1, "kind": "transfer", "space": "CPU_DRAM", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "route_index": 1}
+// CHECK-NEXT: ],
+// CHECK-NEXT: "edges": null,
+// CHECK-NEXT: "loops": [],
+// CHECK-NEXT: "edges_absent_reason": "host code reads a placed tensor in an element access"
+// CHECK: "function": "transfer_into_a_field",
+// CHECK-NEXT: "nodes": [],
+// CHECK-NEXT: "edges": null,
+// CHECK-NEXT: "loops": [],
+// CHECK-NEXT: "edges_absent_reason": "host code reads a placed tensor in a struct field"
+// CHECK: "function": "call_into_a_field",
+// CHECK-NEXT: "nodes": [],
+// CHECK-NEXT: "edges": null,
+// CHECK-NEXT: "loops": [],
+// CHECK-NEXT: "edges_absent_reason": "host code reads a placed tensor in a struct field"
+
+Memory CPU_DRAM {}
+
+Memory HBM {
+  scope: device, managed: explicit
+}
+
+Topology Device {
+  memory: Memory::HBM,
+  visible: [Memory::HBM],
+  transfer Memory::CPU_DRAM -> Memory::HBM : 10 GB/s,
+  transfer Memory::HBM -> Memory::CPU_DRAM : 10 GB/s
+}
+
+fn main() -> i32 {
+  let h = Tensor<f32, [4]>::fill(1.0);
+  let x = transfer(h, Memory::HBM);
+  let back = transfer(x, Memory::CPU_DRAM);
+  let first = back[0];
+  let _t = transfer_into_a_field();
+  let _c = call_into_a_field();
+  return first as i32;
+}
+
+struct Holder {
+  t : Tensor<f32, [4], Memory::HBM>,
+}
+
+fn make() -> Tensor<f32, [4], Memory::HBM> {
+  return transfer(Tensor<f32, [4]>::fill(1.0), Memory::HBM);
+}
+
+fn transfer_into_a_field() -> i32 {
+  let _w = Holder {
+    t: transfer(Tensor<f32, [4]>::fill(1.0), Memory::HBM)
+  };
+  return 0;
+}
+
+fn call_into_a_field() -> i32 {
+  let _w = Holder {
+    t: make()
+  };
+  return 0;
+}

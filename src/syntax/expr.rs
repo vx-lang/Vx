@@ -276,6 +276,9 @@ pub struct SpawnOnExpr {
         Option<crate::syntax::MemorySpace>,
     )>,
     pub max_registers: Option<u64>,
+    /// The index of this region's record in the `spawn_regions` of `--diagnostics-json`, set
+    /// by the checker when it records the region. The program graph uses it to name the record.
+    pub region_index: Option<usize>,
     /// How the region's loop runs, set by the checker. Both code generators read it, and neither
     /// decides again: one authority, so the W1033 warning and the emitted code agree.
     pub split: SpawnSplit,
@@ -290,6 +293,7 @@ impl SpawnOnExpr {
             arrivals: None,
             max_registers: None,
             split: SpawnSplit::NotRecorded,
+            region_index: None,
         }
     }
 }
@@ -327,6 +331,9 @@ pub struct TransferExpr {
     /// parameter holds, such as `layer.codes` with `layer : &Layer`. Nothing can write it until
     /// the call returns, so the lowering may read it in place, as it reads a `&` parameter.
     pub source_borrowed_for_call: bool,
+    /// The index of this hop's record in the `routes` of `--diagnostics-json`, set by the
+    /// checker when it records the route. The program graph uses it to name the route.
+    pub route_index: Option<usize>,
     pub span: Span,
 }
 
@@ -356,6 +363,7 @@ impl TransferExpr {
             shared: false,
             read_only_source: false,
             source_borrowed_for_call: false,
+            route_index: None,
             span,
         }
     }
@@ -2156,6 +2164,8 @@ impl Expr {
                 shared: e.shared,
                 read_only_source: e.read_only_source,
                 source_borrowed_for_call: e.source_borrowed_for_call,
+                // A copy for other type arguments is checked again and gets its own route.
+                route_index: None,
                 span: e.span,
             }),
             // Type substitution does not touch topologies; topology substitution is done
@@ -2356,6 +2366,8 @@ impl Expr {
                 arrivals: e.arrivals.clone(),
                 max_registers: e.max_registers,
                 split: e.split.clone(),
+                // A copy for other type arguments is checked again and gets its own record.
+                region_index: None,
             }),
             Expr::TaskBlock(e) => Expr::TaskBlock(TaskBlockExpr {
                 kind: e.kind,
