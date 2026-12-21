@@ -41,6 +41,12 @@ pub(crate) struct BorrowCx {
     /// Each set is shared with the copies that a loop check or an exit keeps, and a change
     /// makes it its own first.
     pub(crate) moved_vars: Vec<Rc<HashSet<String>>>,
+    /// The fields in `moved_vars`, with the index of their scope, that moved with no note to
+    /// the drop bookkeeping: a field with nothing to drop. A new value for one needs no note.
+    pub(crate) moved_without_a_drop_note: HashSet<(usize, String)>,
+    /// True while the checker reads the field that a `match` tests and no arm binds a name.
+    /// The `match` then only reads the field, so a field with nothing to drop stays.
+    pub(crate) scrutinee_binds_nothing: bool,
     /// The bindings declared `mut`, one set per lexical scope, kept in step with `moved_vars`.
     /// Every other binding is read-only.
     pub(crate) mutable_vars: Vec<Rc<HashSet<String>>>,
@@ -122,6 +128,22 @@ pub(crate) struct BorrowCx {
     /// borrow made in a block inside the value, `if c { &mut x } else { .. }`, outlives that block.
     /// The value holds what it borrows while the rest of it is checked.
     pub(crate) pending_lets: Vec<(String, usize)>,
+    /// For each method call whose arguments the checker is checking now, innermost last: the
+    /// borrow of its receiver that lasts until the call runs, the name of the method, and
+    /// whether the method takes `&mut self`.
+    pub(crate) receiver_holds: Vec<(Symbol, BorrowRecord, String, bool)>,
+    /// The borrows that a written `&x` or `&mut x` made for a raw-pointer parameter of a call
+    /// whose arguments the checker is checking now. Two raw pointers may alias, so the later
+    /// arguments of the call may borrow `x` again.
+    pub(crate) pointer_arguments: Vec<(Symbol, BorrowRecord)>,
+    /// For each call or literal whose operands the checker is checking now, innermost last: its
+    /// receiver's borrow, and the borrows for the value of a `let` that its operands that name a
+    /// place (`&x`, `&mut x` or `x`) made so far. The check of the call or the literal compares
+    /// them, with a message that names it.
+    pub(crate) operand_borrows: Vec<Vec<(Symbol, BorrowRecord)>>,
+    /// Set while the checker checks an operand `&x` or `&mut x` of the call or literal at this
+    /// index of `operand_borrows`.
+    pub(crate) direct_operand_of: Option<usize>,
 }
 
 /// What a call uses after its arguments run, so an argument must not assign it. Each place is
@@ -278,6 +300,8 @@ impl Default for BorrowCx {
             skip_borrow_check: false,
             // One scope so `consume`'s `moved_vars.last_mut()` is always `Some` at top level.
             moved_vars: vec![Rc::default()],
+            moved_without_a_drop_note: HashSet::new(),
+            scrutinee_binds_nothing: false,
             mutable_vars: vec![Rc::default()],
             bound_behind_ref: vec![Rc::default()],
             ref_provenance: HashMap::new(),
@@ -297,6 +321,10 @@ impl Default for BorrowCx {
             held_by_calls: Vec::new(),
             used_later_by_calls: Vec::new(),
             pending_lets: Vec::new(),
+            receiver_holds: Vec::new(),
+            pointer_arguments: Vec::new(),
+            operand_borrows: Vec::new(),
+            direct_operand_of: None,
             shadowed: Vec::new(),
             borrowers_ever: HashMap::new(),
             drops: Default::default(),
@@ -687,6 +715,16 @@ impl BorrowCx {
         if let Some(borrows) = self.active_borrows.get_mut(base) {
             borrows.retain(|_| !dead.next().unwrap_or(false));
         }
+    }
+
+    /// Each borrow that `holder` holds, with the variable it borrows.
+    pub(crate) fn records_held_by(&self, holder: &str) -> Vec<(Symbol, BorrowRecord)> {
+        self.active_borrows
+            .iter()
+            .flat_map(|(base, records)| records.iter().map(move |r| (base, r)))
+            .filter(|(_, r)| r.borrower_name.as_deref() == Some(holder))
+            .map(|(base, r)| (base.clone(), r.clone()))
+            .collect()
     }
 
     /// Each variable `borrower` holds a borrow of, with the path inside it: what `rq` points
@@ -1358,6 +1396,69 @@ impl BorrowCx {
             list.remove(at);
             if list.is_empty() {
                 self.active_borrows.remove(&base);
+            }
+        }
+    }
+
+    /// The method call that holds `record`, a borrow of `base`, for its arguments, with
+    /// whether the method takes `&mut self`.
+    pub(crate) fn receiver_hold(&self, base: &str, record: &BorrowRecord) -> Option<(&str, bool)> {
+        self.receiver_holds
+            .iter()
+            .rev()
+            .find(|(b, r, ..)| b.as_ref() == base && r == record)
+            .map(|(_, _, method, is_mut)| (method.as_str(), *is_mut))
+    }
+
+    /// Whether an earlier operand of the call or literal at `call` in [`Self::operand_borrows`]
+    /// made `record`, a borrow of `base`.
+    pub(crate) fn made_by_an_operand_of(
+        &self,
+        call: Option<usize>,
+        base: &str,
+        record: &BorrowRecord,
+    ) -> bool {
+        call.and_then(|k| self.operand_borrows.get(k))
+            .is_some_and(|made| made.iter().any(|(b, r)| b.as_ref() == base && r == record))
+    }
+
+    /// Whether an operand of a call or a literal that the checker checks now made `record`, a
+    /// borrow of `base`. Such a `&mut` waits for its call (A2).
+    pub(crate) fn made_by_an_open_operand(&self, base: &str, record: &BorrowRecord) -> bool {
+        self.operand_borrows
+            .iter()
+            .flatten()
+            .any(|(b, r)| b.as_ref() == base && r == record)
+    }
+
+    /// Each borrow that the value of a `let` holds while the checker checks it.
+    pub(crate) fn held_by_pending_lets(&self) -> Vec<(Symbol, BorrowRecord)> {
+        if self.pending_lets.is_empty() {
+            return Vec::new();
+        }
+        self.active_borrows
+            .iter()
+            .flat_map(|(base, records)| records.iter().map(move |r| (base, r)))
+            .filter(|(_, r)| self.held_by_pending_let(r))
+            .map(|(base, r)| (base.clone(), r.clone()))
+            .collect()
+    }
+
+    /// Whether `record`, a borrow of `base`, is in [`Self::pointer_arguments`].
+    pub(crate) fn is_pointer_argument(&self, base: &str, record: &BorrowRecord) -> bool {
+        self.pointer_arguments
+            .iter()
+            .any(|(b, r)| b.as_ref() == base && r == record)
+    }
+
+    /// Drop one copy of `record` from `base`, if `base` still has one.
+    pub(crate) fn forget_one_copy_if_present(&mut self, base: &Symbol, record: &BorrowRecord) {
+        if let Some(list) = self.active_borrows.get_mut(base) {
+            if let Some(at) = list.iter().rposition(|r| r == record) {
+                list.remove(at);
+            }
+            if list.is_empty() {
+                self.active_borrows.remove(base);
             }
         }
     }

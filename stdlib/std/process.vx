@@ -14,6 +14,7 @@
 import core::result;
 import std::string;
 import std::vec;
+import core::marker;
 
 extern {
   /// The Rust core behind `Processes::run`. `vx_process_new` makes a command for a program,
@@ -29,13 +30,16 @@ extern {
 /// one in its `Root` (`std::root`). A function that gets a `&Processes` uses it during the call
 /// and cannot keep it.
 pub struct Processes {
-  invariant true,
+  // No other file can set this field, so no other file can make a `Processes`.
+  private : PhantomData<Processes>,
 }
 
 /// The process right of the program, for `std::root`. Only `std` can call it, because a second
 /// `Processes` gives the right to code that did not get it.
 pkg unsafe fn processes_of_the_program() -> Processes {
-  return Processes {};
+  return Processes {
+    private : PhantomData<Processes> {}
+  };
 }
 
 /// Why `Processes::run` gave no exit code.

@@ -102,6 +102,17 @@ pub(crate) struct FlowState {
     drops: crate::hir::check::drops::DropFrames,
     loop_exit_borrows: crate::hir::borrow_cx::LoopExitBorrowCount,
 }
+
+/// Where a field path of a value leads: see [`TypeChecker::field_path_end`].
+enum FieldPathEnd {
+    /// A place inside the value, such as `q.n`.
+    Inside,
+    /// A field that holds a reference, such as `c.cur`. A borrow recorded there is a borrow of
+    /// the field, or a reborrow of what the field points at.
+    AtAReference,
+    /// A place behind a reference that a field holds, such as `o.r.n` with `r : &Inner`.
+    BehindAReference,
+}
 use crate::hir::check_state::{ComptimeEvalContext, Fact};
 use crate::hir::comptime_interpreter::{
     ComptimeFunctionBodies, ComptimeInterpreter, ComptimeObservation,
@@ -235,7 +246,7 @@ impl<'a> TypeChecker<'a> {
         let mut outer_reference_bindings = HashSet::new();
         let mut outer_callable_bindings = HashSet::new();
         for scope in &self.scopes {
-            for (name, (ty, _)) in scope.iter() {
+            for (name, crate::hir::env::ScopeVar { ty: (ty, _), .. }) in scope.iter() {
                 outer_bindings.insert(name.clone());
                 if self.type_can_carry_mut_reference(ty) {
                     outer_reference_bindings.insert(name.clone());
@@ -848,6 +859,7 @@ impl<'a> TypeChecker<'a> {
     /// binding's reference provenance (#243), and register an equality constraint for an immutable.
     pub(crate) fn check_let_decl_stmt(&mut self, decl: &mut LetDeclStmt, consume: bool) {
         let LetDeclStmt {
+            local,
             name,
             is_mut: _is_mut,
             ty_ann,
@@ -990,7 +1002,7 @@ impl<'a> TypeChecker<'a> {
                 self.place_for_let(name, ann, &context, span);
             }
             self.shadow_borrows(name);
-            self.insert(name.to_string(), ann.clone());
+            self.insert_local(name.to_string(), ann.clone(), *local);
             ann.clone()
         } else {
             // A placement is in the type whether or not the binding repeats it as an annotation,
@@ -1017,7 +1029,7 @@ impl<'a> TypeChecker<'a> {
                 },
                 other => other,
             };
-            self.insert(name.to_string(), held);
+            self.insert_local(name.to_string(), held, *local);
             let here = self
                 .literal_typed_lets
                 .last_mut()
@@ -1077,7 +1089,7 @@ impl<'a> TypeChecker<'a> {
         if !self.speculating {
             for from in Self::value_variables(expr) {
                 self.copy_borrows_tracked(from.as_ref(), name.as_ref(), self.scopes.len());
-                self.reborrow_mut_variable(from.as_ref(), name.as_ref());
+                self.reborrow_mut_variable(from.as_ref(), name.as_ref(), Some(&binding_ty));
             }
         }
         self.hold_borrows_of_a_field_read(name.as_ref(), expr, &binding_ty);
@@ -1152,6 +1164,7 @@ impl<'a> TypeChecker<'a> {
         };
         if matches!(value, Expr::StructInit(_)) {
             let place = Expr::Identifier(IdentifierExpr {
+                local: None,
                 name: name.clone(),
                 span: Span::default(),
             });
@@ -1166,6 +1179,7 @@ impl<'a> TypeChecker<'a> {
             let names = HashMap::from([(
                 from.clone(),
                 Expr::Identifier(IdentifierExpr {
+                    local: None,
                     name: name.clone(),
                     span: Span::default(),
                 }),
@@ -1187,6 +1201,7 @@ impl<'a> TypeChecker<'a> {
             let read_before_a_change = self.variables_read_before_a_change(&value);
             if recorded && !changes_an_argument && read_before_a_change.is_empty() {
                 let id_expr = Expr::Identifier(IdentifierExpr {
+                    local: None,
                     name: name.clone(),
                     span: Span::default(),
                 });
@@ -1403,6 +1418,7 @@ impl<'a> TypeChecker<'a> {
     /// call read before a call in an argument changed it.
     fn keep_call_result_ensures(&mut self, name: &crate::symbol::Symbol, value: &Expr) {
         let place = Expr::Identifier(IdentifierExpr {
+            local: None,
             name: name.clone(),
             span: Span::default(),
         });
@@ -1429,6 +1445,7 @@ impl<'a> TypeChecker<'a> {
         let mut names = self
             .callee_extent_values(params, &call.args, &mut |extent| {
                 Expr::Identifier(IdentifierExpr {
+                    local: None,
                     name: format!("$extent_{name}_{extent}").into(),
                     span: Span::default(),
                 })
@@ -1501,6 +1518,7 @@ impl<'a> TypeChecker<'a> {
                     let literal = std::mem::replace(
                         &mut *f.iterable,
                         Expr::Identifier(syntax::expr::IdentifierExpr {
+                            local: None,
                             name: name.as_str().into(),
                             span,
                         }),
@@ -1529,6 +1547,7 @@ impl<'a> TypeChecker<'a> {
 
     fn check_for_loop_stmt(&mut self, floop: &mut ForLoopStmt, consume: bool, return_type: &Type) {
         let ForLoopStmt {
+            local,
             iter,
             iterable,
             invariants,
@@ -1586,6 +1605,7 @@ impl<'a> TypeChecker<'a> {
                 let index = format!("$for_index_{}_{}", loop_span.line, loop_span.column);
                 let name = |n: &str| {
                     Expr::Identifier(syntax::expr::IdentifierExpr {
+                        local: None,
                         name: n.into(),
                         span: loop_span,
                     })
@@ -1596,16 +1616,11 @@ impl<'a> TypeChecker<'a> {
                     loop_span,
                 ));
                 let len = Self::method_call_on(Expr::Identifier(id.clone()), "len", loop_span);
-                body.insert(
-                    0,
-                    Statement::LetDecl(syntax::stmt::LetDeclStmt::new(
-                        iter.clone(),
-                        false,
-                        None,
-                        item,
-                        loop_span,
-                    )),
-                );
+                let mut item_let =
+                    syntax::stmt::LetDeclStmt::new(iter.clone(), false, None, item, loop_span);
+                // The program's loop variable is now this `let`.
+                item_let.local = local.take();
+                body.insert(0, Statement::LetDecl(item_let));
                 **iterable = Expr::Range(syntax::expr::RangeExpr::new(
                     Box::new(Expr::Number(syntax::expr::NumberExpr::new(
                         "0".to_string(),
@@ -1794,7 +1809,7 @@ impl<'a> TypeChecker<'a> {
         }
 
         if next_fn.is_some() {
-            self.drops_bind_loop_item(iter, body, &iter_ty);
+            self.drops_bind_loop_item(iter, local, body, &iter_ty);
         }
         // The values before the loop and the bounds of the range are read before `iter` exists.
         // In `for i in 0..i`, the end is the outer `i`, which `iter` hides from here on.
@@ -1812,7 +1827,7 @@ impl<'a> TypeChecker<'a> {
             )),
             _ => None,
         };
-        self.insert(iter.clone(), iter_ty); // Still assuming i64 for most things, but it works for our current test cases.
+        self.insert_local(iter.clone(), iter_ty, *local); // Still assuming i64 for most things, but it works for our current test cases.
 
         // A range loop constrains its induction variable: `for i in a..b` gives
         // `a <= i && i < b` for the body. Recorded as prover facts so bounds obligations
@@ -1833,6 +1848,7 @@ impl<'a> TypeChecker<'a> {
                 && !crate::hir::check::raw::expr_mentions(bound, iter)
         };
         let iter_expr = Expr::Identifier(syntax::expr::IdentifierExpr {
+            local: None,
             name: iter.clone().into(),
             span: Span::default(),
         });
@@ -2151,7 +2167,7 @@ impl<'a> TypeChecker<'a> {
             // In the order of the names, so that each run gives the same names and queries.
             let mut names: Vec<_> = scope.iter().collect();
             names.sort_by(|a, b| a.0.as_ref().cmp(b.0.as_ref()));
-            for (name, (ty, _)) in names {
+            for (name, crate::hir::env::ScopeVar { ty: (ty, _), .. }) in names {
                 let new_name = format!("$body_{}", body_values.len()).into();
                 body_values.push(match ty {
                     Type::Scalar(e) if e.int_bits().is_some() && *e != ElementType::Bool => {
@@ -2162,6 +2178,7 @@ impl<'a> TypeChecker<'a> {
                 renamed.insert(
                     name.clone(),
                     Expr::Identifier(syntax::expr::IdentifierExpr {
+                        local: None,
                         name: new_name,
                         span: Span::default(),
                     }),
@@ -2173,6 +2190,7 @@ impl<'a> TypeChecker<'a> {
             Some((var, Some(next))) if !lp.hides_the_variable => {
                 Some(Expr::RelationalOp(RelationalOpExpr {
                     lhs: Box::new(Expr::Identifier(syntax::expr::IdentifierExpr {
+                        local: None,
                         name: var.clone(),
                         span: Span::default(),
                     })),
@@ -2426,6 +2444,7 @@ impl<'a> TypeChecker<'a> {
         let name: crate::symbol::Symbol = format!("$end_{}", self.end_values.len()).into();
         self.end_values.push(int);
         let named = Expr::Identifier(IdentifierExpr {
+            local: None,
             name: name.clone(),
             span: Span::default(),
         });
@@ -2458,6 +2477,7 @@ impl<'a> TypeChecker<'a> {
         let name = format!("$exit_{}", self.exit_values.len());
         self.exit_values.push(int);
         Some(Expr::Identifier(syntax::expr::IdentifierExpr {
+            local: None,
             name: name.into(),
             span: Span::default(),
         }))
@@ -2792,7 +2812,7 @@ impl<'a> TypeChecker<'a> {
                 let depth = self.target_borrow_depth(holder);
                 self.copy_borrows_through_to_tracked(&from.name, holder, depth);
                 if holder != Some(from.name.as_ref()) {
-                    self.reborrow_mut_variable_to(&from.name, holder);
+                    self.reborrow_mut_variable_to(&from.name, holder, Some(ty));
                 }
             }
         } else {
@@ -2893,6 +2913,114 @@ impl<'a> TypeChecker<'a> {
             keeps || !reads
         };
         head_is_apart && branches.into_iter().all(keeps_or_does_not_read)
+    }
+
+    /// E4009 when the new value of a place holds a borrow of that place, or of a part of it:
+    /// `q = R { p : &q.n, .. }`. The value would point into the variable that holds it, and a
+    /// move of the variable leaves the reference at the old place. A place behind a reference,
+    /// as in `cur = &cur.next`, is not the variable, so it may. A value that cannot hold a
+    /// reference, as the tensor of `c = &c @ &a`, keeps nothing.
+    fn refuse_a_value_that_borrows_its_own_place(
+        &mut self,
+        lhs: &Expr,
+        lhs_ty: &Type,
+        rhs: &Expr,
+        target: &str,
+        before_rhs: &HashMap<crate::symbol::Symbol, Vec<BorrowRecord>>,
+    ) {
+        if self.speculating
+            || self.borrow.skip_borrow_check
+            || !self.type_can_hold_reference(lhs_ty)
+        {
+            return;
+        }
+        let Some((root, path)) = Self::extract_base_and_path(lhs) else {
+            return;
+        };
+        if root != target
+            || matches!(
+                self.lookup(&root).map(|(t, _)| t),
+                Some(Type::Borrow { .. } | Type::Pointer(..) | Type::Ref(..))
+            )
+        {
+            return;
+        }
+        let root_ty = self.lookup(&root).map(|(t, _)| t.clone());
+        // `c.cur = advance(c.cur)` passes on what the field `cur` points at. The checker records
+        // that reborrow on `c` at `[cur]` too, but the value does not point into `c`.
+        let held = self
+            .borrow
+            .added_copies_since(before_rhs)
+            .into_iter()
+            .filter(|(base, r)| {
+                base.as_ref() == root
+                    && r.borrower_name.as_deref() == Some(target)
+                    && crate::hir::places::paths_may_alias(&path, &r.path)
+            })
+            .find(
+                |(_, r)| match root_ty.as_ref().map(|t| self.field_path_end(t, &r.path)) {
+                    Some(FieldPathEnd::BehindAReference) => false,
+                    Some(FieldPathEnd::AtAReference) => {
+                        Self::borrows_the_place(rhs, &root, &r.path)
+                    }
+                    Some(FieldPathEnd::Inside) | None => true,
+                },
+            );
+        let Some((_, record)) = held else {
+            return;
+        };
+        let place = crate::hir::places::display_place(&root, &path);
+        let borrowed = crate::hir::places::display_place(&root, &record.path);
+        self.errors.error_with_code(
+            crate::diagnostic::DiagnosticCode::E4009,
+            format!(
+                "`{place}` is assigned a value that borrows `{borrowed}`. A value cannot point \
+                 into the variable that holds it: a move of the variable would leave the \
+                 reference at the old place"
+            ),
+            Some(crate::diagnostic::SourceSpan::from_ast_span(&lhs.span())),
+        );
+    }
+
+    /// Where the field path `path` of a value of type `ty` leads. An element, or a part that the
+    /// walk cannot type, counts as inside the value.
+    fn field_path_end(&self, ty: &Type, path: &[String]) -> FieldPathEnd {
+        let mut ty = ty.clone();
+        for part in path {
+            if Self::is_ref_type(&ty) {
+                return FieldPathEnd::BehindAReference;
+            }
+            let (name, args) = match &ty {
+                Type::Struct(n, _) => (n.clone(), Vec::new()),
+                Type::GenericInstance(b, a) => match &**b {
+                    Type::Struct(n, _) => (n.clone(), a.clone()),
+                    _ => return FieldPathEnd::Inside,
+                },
+                _ => return FieldPathEnd::Inside,
+            };
+            let Some(field_ty) = self.struct_field_type(&name, &args, &part.as_str().into()) else {
+                return FieldPathEnd::Inside;
+            };
+            ty = field_ty;
+        }
+        if Self::is_ref_type(&ty) {
+            FieldPathEnd::AtAReference
+        } else {
+            FieldPathEnd::Inside
+        }
+    }
+
+    /// Whether `value` holds `&root.path` or `&mut root.path` written out, a borrow of the
+    /// place itself.
+    fn borrows_the_place(value: &Expr, root: &str, path: &[String]) -> bool {
+        let mut found = false;
+        crate::syntax::expr::visit_expr(value, &mut |e| {
+            if let Expr::Borrow(b) = e {
+                found |= Self::extract_base_and_path(&b.expr)
+                    .is_some_and(|(r, p)| r == root && p.as_slice() == path);
+            }
+        });
+        found
     }
 
     /// Refuse writing to a variable, or a field or element of it, while a `&` borrow of that
@@ -3230,7 +3358,7 @@ impl<'a> TypeChecker<'a> {
                     for from in Self::value_variables(rhs) {
                         self.copy_borrows_tracked(from.as_ref(), id.name.as_ref(), depth);
                         // `alias = p`, with `p : &mut Holder`, makes `alias` point where `p` does.
-                        self.reborrow_mut_variable(from.as_ref(), id.name.as_ref());
+                        self.reborrow_mut_variable(from.as_ref(), id.name.as_ref(), Some(&lhs_ty));
                     }
                 }
                 self.hold_borrows_of_a_field_read(id.name.as_ref(), rhs, &lhs_ty);
@@ -3254,6 +3382,7 @@ impl<'a> TypeChecker<'a> {
         }
         if let Some(target) = assignment_target {
             self.note_assignment_borrows(&target, &before_rhs, holders);
+            self.refuse_a_value_that_borrows_its_own_place(lhs, &lhs_ty, rhs, &target, &before_rhs);
         }
         if let Some(op) = op.filter(|_| matches!(lhs_ty, Type::Tensor(..))) {
             // `t -= u` moves `u` into the operator, as `t - u` does.
@@ -3449,7 +3578,11 @@ impl<'a> TypeChecker<'a> {
         // An assignment the evaluator cannot compute makes the variable unknown rather than
         // leaving the previous value behind, which later reads would report as a certainty.
         match lhs {
-            Expr::Identifier(IdentifierExpr { name, span: _ }) => {
+            Expr::Identifier(IdentifierExpr {
+                local: _,
+                name,
+                span: _,
+            }) => {
                 let new_val = self.eval_expr(&assigned, &self.consteval_values_for(&assigned));
                 if let Some(scope) = self.consteval_scope_of(name.as_ref()) {
                     match new_val {
@@ -3730,7 +3863,11 @@ impl<'a> TypeChecker<'a> {
     /// The variable a place expression writes through: `a` for `a`, `a[i]` and `a[i][j]`.
     pub(crate) fn place_root(expr: &Expr) -> Option<&crate::symbol::Symbol> {
         match expr {
-            Expr::Identifier(IdentifierExpr { name, span: _ }) => Some(name),
+            Expr::Identifier(IdentifierExpr {
+                local: _,
+                name,
+                span: _,
+            }) => Some(name),
             Expr::IndexAccess(IndexAccessExpr { base, .. }) => Self::place_root(base),
             _ => None,
         }
@@ -3878,6 +4015,7 @@ impl<'a> TypeChecker<'a> {
         // Each `ensures` must hold here, from what is known on this path, with `return` standing
         // for this value.
         let return_ident = Expr::Identifier(IdentifierExpr {
+            local: None,
             name: "return".to_string().into(),
             span: *span,
         });
@@ -4038,6 +4176,7 @@ impl<'a> TypeChecker<'a> {
             }
             Expr::FunctionCall(c) => {
                 let result = Expr::Identifier(IdentifierExpr {
+                    local: None,
                     name: format!("$call_{}", calls.count).into(),
                     span: c.span,
                 });
@@ -4080,6 +4219,34 @@ impl<'a> TypeChecker<'a> {
                             self.abstract_typed_calls(&arg, calls, facts)
                         })
                         .collect();
+                // A function that writes only its own variables, and takes and returns integers,
+                // gives equal results for equal arguments. So the name of its call is also an
+                // application of a function of the solver, and `i == j` gives `f(i) == f(j)`.
+                let integer = |t: &Type| match t {
+                    Type::Scalar(e) => e.int_bits().is_some() && *e != ElementType::Bool,
+                    _ => false,
+                };
+                let application = match callee {
+                    Some((params, ret, _))
+                        if integer(ret)
+                            && params.len() == args.len()
+                            && params.iter().all(|(_, t)| integer(t))
+                            && self.spawn_pure_before_checking(&c.name) =>
+                    {
+                        let name = format!("{}{}", hir::prover::FUNCTION_PREFIX, c.name);
+                        Some(Expr::AsCast(AsCastExpr {
+                            expr: Box::new(Expr::FunctionCall(FunctionCallExpr::by_the_compiler(
+                                name.into(),
+                                args.clone(),
+                                c.span,
+                            ))),
+                            target_ty: ret.clone(),
+                            source_ty: Some(ret.clone()),
+                            span: c.span,
+                        }))
+                    }
+                    _ => None,
+                };
                 // A function that writes only its own variables, and takes only values, returns
                 // the same integer or `bool` for the same arguments.
                 let same_value = callee
@@ -4103,6 +4270,7 @@ impl<'a> TypeChecker<'a> {
                     let mut names = self
                         .callee_extent_values(params, &c.args, &mut |extent| {
                             Expr::Identifier(IdentifierExpr {
+                                local: None,
                                 name: format!("$extent_{call_index}_{extent}").into(),
                                 span: c.span,
                             })
@@ -4121,6 +4289,12 @@ impl<'a> TypeChecker<'a> {
                         facts.push(fact);
                     }
                     calls.depth -= 1;
+                }
+                if let Some(application) = application {
+                    facts.push(crate::hir::check::element_writes::equal(
+                        result.clone(),
+                        application,
+                    ));
                 }
                 result
             }
@@ -5024,14 +5198,22 @@ impl<'a> TypeChecker<'a> {
                         .is_some(),
                 ))
             }
-            Expr::Identifier(IdentifierExpr { name: n, span: _ }) if n.as_ref() == "true" => {
-                Some(Value::Bool(true))
-            }
-            Expr::Identifier(IdentifierExpr { name: n, span: _ }) if n.as_ref() == "false" => {
-                Some(Value::Bool(false))
-            }
+            Expr::Identifier(IdentifierExpr {
+                local: _,
+                name: n,
+                span: _,
+            }) if n.as_ref() == "true" => Some(Value::Bool(true)),
+            Expr::Identifier(IdentifierExpr {
+                local: _,
+                name: n,
+                span: _,
+            }) if n.as_ref() == "false" => Some(Value::Bool(false)),
 
-            Expr::Identifier(IdentifierExpr { name: n, span: _ }) => env.get(n.as_ref()).cloned(),
+            Expr::Identifier(IdentifierExpr {
+                local: _,
+                name: n,
+                span: _,
+            }) => env.get(n.as_ref()).cloned(),
             Expr::BinaryOp(BinaryOpExpr {
                 lhs,
                 op,
@@ -5329,7 +5511,12 @@ impl<'a> TypeChecker<'a> {
                 }) => &**expr,
                 other => other,
             };
-            if let Expr::Identifier(IdentifierExpr { name, span: _ }) = place {
+            if let Expr::Identifier(IdentifierExpr {
+                local: _,
+                name,
+                span: _,
+            }) = place
+            {
                 borrowed.push((i, name.clone()));
             }
         }
@@ -5469,7 +5656,12 @@ impl<'a> TypeChecker<'a> {
         args: &[Expr],
         env: &HashMap<crate::symbol::Symbol, Value>,
     ) -> Option<Value> {
-        let Expr::Identifier(IdentifierExpr { name, span: _ }) = callee else {
+        let Expr::Identifier(IdentifierExpr {
+            local: _,
+            name,
+            span: _,
+        }) = callee
+        else {
             return None;
         };
         let func = self.closure_call_body(name.as_ref())?;
@@ -5701,6 +5893,7 @@ impl<'a> TypeChecker<'a> {
     ) -> EvalFlow {
         match stmt {
             Statement::LetDecl(LetDeclStmt {
+                local: _,
                 name,
                 is_mut: _,
                 ty_ann: _,
@@ -5716,7 +5909,12 @@ impl<'a> TypeChecker<'a> {
                 EvalFlow::Normal
             }
             Statement::Assign(AssignStmt {
-                lhs: Expr::Identifier(IdentifierExpr { name, span: _ }),
+                lhs:
+                    Expr::Identifier(IdentifierExpr {
+                        local: _,
+                        name,
+                        span: _,
+                    }),
                 rhs,
                 ..
             }) => {
@@ -5772,6 +5970,7 @@ impl<'a> TypeChecker<'a> {
                 EvalFlow::Return(expr.as_ref().and_then(|e| self.eval_expr(e, env)))
             }
             Statement::ForLoop(ForLoopStmt {
+                local: _,
                 iter,
                 iterable,
                 invariants: _,
@@ -6669,7 +6868,13 @@ fn main() -> i32 { return f(9); }";
         );
         checker.push_scope();
         let outer = checker.scopes.len() - 1;
-        Rc::make_mut(&mut checker.scopes[outer]).insert("n".into(), i32_type.clone());
+        Rc::make_mut(&mut checker.scopes[outer]).insert(
+            "n".into(),
+            crate::hir::env::ScopeVar {
+                ty: i32_type.clone(),
+                local: None,
+            },
+        );
         checker
             .consteval
             .scope_values_mut(outer)
@@ -6679,9 +6884,16 @@ fn main() -> i32 { return f(9); }";
         // `let n = v`: the name is in the scope, with no compile-time value.
         checker.push_scope();
         let inner = checker.scopes.len() - 1;
-        Rc::make_mut(&mut checker.scopes[inner]).insert("n".into(), i32_type);
+        Rc::make_mut(&mut checker.scopes[inner]).insert(
+            "n".into(),
+            crate::hir::env::ScopeVar {
+                ty: i32_type,
+                local: None,
+            },
+        );
 
         let n = Expr::Identifier(IdentifierExpr {
+            local: None,
             name: "n".into(),
             span: Span::default(),
         });

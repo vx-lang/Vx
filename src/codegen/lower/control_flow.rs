@@ -535,6 +535,7 @@ fn lower_for_loop<'c>(
     let in_spirv_kernel = gen.in_spirv_region();
     {
         let ForLoopStmt {
+            local: _,
             iter,
             iterable,
             invariants: _,
@@ -1000,6 +1001,7 @@ fn lower_for_loop<'c>(
             type_args: None,
             args: vec![Expr::Borrow(BorrowExpr {
                 expr: Box::new(Expr::Identifier(IdentifierExpr {
+                    local: None,
                     name: tmp_iter_name.clone().into(),
                     span: Span::default(),
                 })),

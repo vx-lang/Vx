@@ -3,9 +3,7 @@
 // From rust-lang/rust 1.95.0 tests/ui/borrowck/writing-to-immutable-vec.rs.
 //
 // RUST: E0596
-// VX: accepts
-// DIFFERS: bug #5179: Vx treats a call of a `&mut self` method on `v[i]` as a read of `v`, not
-//   as a change.
+// VX: E4010
 import std::vec;
 
 struct Text {

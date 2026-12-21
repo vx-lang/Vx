@@ -324,7 +324,7 @@ impl TrafficSnapshot {
 #[derive(Clone)]
 pub(crate) struct CheckerSnapshot {
     worker: crate::session::LocalWorkerState,
-    scopes: Vec<std::rc::Rc<HashMap<crate::symbol::Symbol, (Type, Topology)>>>,
+    scopes: Vec<std::rc::Rc<HashMap<crate::symbol::Symbol, crate::hir::env::ScopeVar>>>,
     allow_cross_topology: bool,
     print_borrow_clauses: Option<crate::symbol::Symbol>,
     trusted: Option<std::collections::BTreeSet<crate::hir::check::audit::Trusted>>,
@@ -424,6 +424,8 @@ impl<'a> TypeChecker<'a> {
             // A second check of the code adds the same places again, so the set needs no copy.
             secret_reads: _,
             scopes,
+            // An ID that a probe gave stays taken, so that no two variables get one ID.
+            locals: _,
             allow_cross_topology,
             print_borrow_clauses,
             trusted,
@@ -861,6 +863,7 @@ mod tests {
 
         let ident = |name: &str| {
             Expr::Identifier(IdentifierExpr {
+                local: None,
                 name: name.into(),
                 span: Span::default(),
             })
@@ -904,6 +907,7 @@ mod tests {
 
         let name = |n: &str| {
             Expr::Identifier(IdentifierExpr {
+                local: None,
                 name: n.into(),
                 span: Span::default(),
             })
@@ -995,7 +999,13 @@ mod tests {
         // It changes a set of the outer scope, which the snapshots keep as it was.
         insert_shared(&mut c.borrow.mutable_vars[outer], "second");
         Rc::make_mut(&mut c.borrow.loop_exits[0].changed_before).insert("second".into());
-        Rc::make_mut(&mut c.scopes[outer]).insert("second".into(), (i32_ty.clone(), Topology::CPU));
+        Rc::make_mut(&mut c.scopes[outer]).insert(
+            "second".into(),
+            crate::hir::env::ScopeVar {
+                ty: (i32_ty.clone(), Topology::CPU),
+                local: None,
+            },
+        );
         c.declared_names.insert("second".into());
         c.insert("s".into(), i32_ty.clone());
         Rc::make_mut(&mut c.string_literal_lets[inner]).insert("s".into(), 9);
