@@ -162,13 +162,14 @@ level of the item that a change touches sets what the change needs.
   levels are a partial order, not a line. `b` must still only grow along it.
 
 `src/api_diff.rs` compares the `.vxlib` files of two versions and reports patch, minor or major
-(#2251). The interface file keeps the level of each function, method, struct and enum, and the
-levels to read and to change each field. A method of a trait impl gets the lower level of its trait
-and its impl. A
-program that links the library through it can call or name only the `pub` ones (E5005), and use a
-field only as its `pub` levels allow (E5007). So the comparison counts only those. A function or a
-type that loses `pub` needs a major release, and so does a field that other packages can no longer
-read or change. The interface file does not hold traits or constants yet.
+(#2251). The interface file keeps the level of each function, method, struct, enum, trait and
+constant, and the levels to read and to change each field. A method of a trait impl gets the lower
+level of its trait and its impl. A program that links the library through it can call or name only
+the `pub` ones (E5005), and use a field only as its `pub` levels allow (E5007). So the comparison
+counts only those. An item that loses `pub` needs a major release, and so does a field that other
+packages can no longer read or change. The file holds the value of a `pub` constant only, and a
+program uses that value in place of the name. A program cannot use a trait of the library yet (#293),
+but the comparison counts the methods of a `pub` trait, and whether it is sealed.
 
 ## 7. Levels for other items
 

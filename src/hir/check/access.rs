@@ -593,6 +593,42 @@ impl<'a> TypeChecker<'a> {
                             None => decl.ty.clone(),
                         };
                     }
+                    // A `const` of a library that the program links through its `.vxlib`. The
+                    // interface holds the value of a `pub` one. A local of the same name comes
+                    // first, so the level is checked here.
+                    if let Some(c) = self.worker.global.registry.consts.get(name.as_ref()) {
+                        if c.level.visibility != crate::gid::Visibility::Public {
+                            if !self.speculating {
+                                let message = crate::hir::decl_check::linked_item_message(
+                                    name.as_ref(),
+                                    "const",
+                                    c.level.visibility,
+                                    c.level.file.as_ref(),
+                                );
+                                self.errors.error_with_code(
+                                    crate::diagnostic::DiagnosticCode::E5005,
+                                    message,
+                                    Some(crate::diagnostic::SourceSpan::from_ast_span(&span)),
+                                );
+                            }
+                            return Type::Scalar(c.ty.clone());
+                        }
+                        if let Ok(value) = &c.value {
+                            *expr = match c.ty {
+                                ElementType::Bool => Expr::Identifier(IdentifierExpr {
+                                    name: value.clone(),
+                                    span,
+                                }),
+                                _ => Expr::Number(NumberExpr {
+                                    written: None,
+                                    value: value.clone(),
+                                    ty: Some(c.ty.clone()),
+                                    span,
+                                }),
+                            };
+                            return self.check_expr_type_flag(expr, consume);
+                        }
+                    }
                     if name.as_ref() == "main" {
                         self.refuse_a_use_of_main(&span);
                         return Type::Unknown;
