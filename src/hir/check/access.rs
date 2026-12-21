@@ -2342,7 +2342,7 @@ impl<'a> TypeChecker<'a> {
     /// In the place of a `&mut`, `a[i]` on a type with `IndexMut` becomes `*a.index_mut(i)`, as in
     /// Rust, also inside `a[i][j]` and `a[i].f`. A read `a[i]` of a `Copy` element is a copy, so
     /// a `&mut` of it pointed at the copy, and a write through it was lost.
-    fn index_through_index_mut(&mut self, place: &mut Expr) {
+    pub(crate) fn index_through_index_mut(&mut self, place: &mut Expr) {
         match place {
             Expr::MemberAccess(m) => self.index_through_index_mut(&mut m.base),
             Expr::IndexAccess(ix) => {
