@@ -22,6 +22,7 @@ impl Drop for Count {
 }
 
 fn make(n : i64) -> Count {
+  println!("make {}", n);
   return Count {
     n : n
   };
@@ -30,6 +31,10 @@ fn make(n : i64) -> Count {
 fn show(c : &Count) -> i64 {
   println!("show {}", c.n);
   return c.n;
+}
+
+fn pair(a : Count, b : &Count) -> i64 {
+  return a.n + b.n;
 }
 
 fn direct() -> i64 {
@@ -42,14 +47,61 @@ fn with_statements() -> i64 {
   return show(unsafe { let _five = *p; &make(8) });
 }
 
+fn shadowed() -> i64 {
+  let k : i64 = 1;
+  let mut five : i64 = 5;
+  let p = &mut five as *mut i64;
+  return show(unsafe { let k = *p; &make(k) }) + k - 1;
+}
+
+fn order() -> i64 {
+  return show(unsafe { println!("first"); &make(8) });
+}
+
+fn local_in_block() -> i64 {
+  let mut five : i64 = 5;
+  let p = &mut five as *mut i64;
+  return show(unsafe { let a = *p; &make(a) });
+}
+
+fn two() -> i64 {
+  let mut five : i64 = 5;
+  let p = &mut five as *mut i64;
+  return pair(unsafe { let a = *p; make(a) }, &make(2));
+}
+
 fn main() -> i32 {
-  // CHECK: {{^}}show 7{{$}}
+  // CHECK: {{^}}make 7{{$}}
+  // CHECK-NEXT: {{^}}show 7{{$}}
   // CHECK-NEXT: {{^}}drop 7{{$}}
   // CHECK-NEXT: {{^}}7{{$}}
   println!("{}", direct());
+  // CHECK-NEXT: {{^}}make 8{{$}}
   // CHECK-NEXT: {{^}}show 8{{$}}
   // CHECK-NEXT: {{^}}drop 8{{$}}
   // CHECK-NEXT: {{^}}8{{$}}
   println!("{}", with_statements());
+  // CHECK-NEXT: {{^}}make 5{{$}}
+  // CHECK-NEXT: {{^}}show 5{{$}}
+  // CHECK-NEXT: {{^}}drop 5{{$}}
+  // CHECK-NEXT: {{^}}5{{$}}
+  println!("{}", shadowed());
+  // CHECK-NEXT: {{^}}first{{$}}
+  // CHECK-NEXT: {{^}}make 8{{$}}
+  // CHECK-NEXT: {{^}}show 8{{$}}
+  // CHECK-NEXT: {{^}}drop 8{{$}}
+  // CHECK-NEXT: {{^}}8{{$}}
+  println!("{}", order());
+  // CHECK-NEXT: {{^}}make 5{{$}}
+  // CHECK-NEXT: {{^}}show 5{{$}}
+  // CHECK-NEXT: {{^}}drop 5{{$}}
+  // CHECK-NEXT: {{^}}5{{$}}
+  println!("{}", local_in_block());
+  // CHECK-NEXT: {{^}}make 5{{$}}
+  // CHECK-NEXT: {{^}}make 2{{$}}
+  // CHECK-NEXT: {{^}}drop 5{{$}}
+  // CHECK-NEXT: {{^}}drop 2{{$}}
+  // CHECK-NEXT: {{^}}7{{$}}
+  println!("{}", two());
   return 0;
 }
