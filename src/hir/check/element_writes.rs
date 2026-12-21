@@ -210,6 +210,75 @@ fn equal_tensors_as_elements<'t>(
     if x.name.as_ref() != a && y.name.as_ref() != a {
         return None;
     }
+    pairs_as_elements(&[(x, y)], type_of)
+}
+
+/// The tensors `x` for which each case of `fact` says `a == x`. The join of an `if` that copies
+/// a tensor in each branch gives such a fact, as `((k > 3) && (a == c)) || (a == b)` does, with
+/// `c` and `b`. `None` when a case does not say it.
+fn one_of(fact: &Expr, a: &str) -> Option<Vec<IdentifierExpr>> {
+    match fact {
+        Expr::LogicalOp(l) if l.op == LogicalOp::Or => {
+            let mut tensors = one_of(&l.lhs, a)?;
+            tensors.extend(one_of(&l.rhs, a)?);
+            Some(tensors)
+        }
+        Expr::LogicalOp(l) if l.op == LogicalOp::And => {
+            one_of(&l.lhs, a).or_else(|| one_of(&l.rhs, a))
+        }
+        _ => match equal_names(fact)? {
+            (Expr::Identifier(x), Expr::Identifier(y)) if x.name.as_ref() == a => Some(vec![y]),
+            (Expr::Identifier(x), Expr::Identifier(y)) if y.name.as_ref() == a => Some(vec![x]),
+            _ => None,
+        },
+    }
+}
+
+/// A fact `(a == x) || (a == y)` about tensors as a fact about each element:
+/// `$all(0, n, k, a[k] == x[k] || a[k] == y[k])`, as `equal_tensors_as_elements` makes it.
+pub(crate) fn one_of_tensors_as_elements<'t>(
+    fact: &Expr,
+    a: &str,
+    type_of: &dyn Fn(&str) -> Option<&'t Type>,
+) -> Option<Expr> {
+    if !matches!(fact, Expr::LogicalOp(l) if l.op == LogicalOp::Or) {
+        return None;
+    }
+    let a = IdentifierExpr::new(a.into(), Span::default());
+    let pairs: Vec<_> = (one_of(fact, a.name.as_ref())?.into_iter())
+        .map(|x| (a.clone(), x))
+        .collect();
+    pairs_as_elements(&pairs, type_of)
+}
+
+/// As `one_of_tensors_as_elements`, for a name of the first fact `x == y` in `fact`.
+pub(crate) fn one_of_any_tensors_as_elements<'t>(
+    fact: &Expr,
+    type_of: &dyn Fn(&str) -> Option<&'t Type>,
+) -> Option<Expr> {
+    fn first_equal_names(fact: &Expr) -> Option<(Expr, Expr)> {
+        match fact {
+            Expr::LogicalOp(l) => first_equal_names(&l.lhs).or_else(|| first_equal_names(&l.rhs)),
+            _ => equal_names(fact),
+        }
+    }
+    if !matches!(fact, Expr::LogicalOp(l) if l.op == LogicalOp::Or) {
+        return None;
+    }
+    let (Expr::Identifier(x), Expr::Identifier(y)) = first_equal_names(fact)? else {
+        return None;
+    };
+    one_of_tensors_as_elements(fact, x.name.as_ref(), type_of)
+        .or_else(|| one_of_tensors_as_elements(fact, y.name.as_ref(), type_of))
+}
+
+/// `$all(0, n, k, x[k] == y[k] || ..)` for the pairs `(x, y)` of tensors, with a range in a range
+/// for two dimensions. `None` unless each tensor has one integer or `bool` element type and one
+/// shape of numbers.
+fn pairs_as_elements<'t>(
+    pairs: &[(IdentifierExpr, IdentifierExpr)],
+    type_of: &dyn Fn(&str) -> Option<&'t Type>,
+) -> Option<Expr> {
     let shape = |name: &str| match type_of(name)? {
         Type::Tensor(element, dims, _) if element.int_bits().is_some() => {
             let lengths = dims.iter().map(|d| match d.as_static()? {
@@ -220,11 +289,18 @@ fn equal_tensors_as_elements<'t>(
         }
         _ => None,
     };
-    let (element, lengths) = shape(x.name.as_ref())?;
-    let (other_element, other_lengths) = shape(y.name.as_ref())?;
+    let (first, _) = pairs.first()?;
+    let (element, lengths) = shape(first.name.as_ref())?;
     // A proof writes a range out two levels deep, so a third would give no fact.
-    if element != other_element || lengths != other_lengths || lengths.len() > 2 {
+    if lengths.len() > 2 {
         return None;
+    }
+    for (x, y) in pairs {
+        for tensor in [x, y] {
+            if shape(tensor.name.as_ref())? != (element, lengths.clone()) {
+                return None;
+            }
+        }
     }
     let span = Span::default();
     let name = |axis: usize| {
@@ -244,7 +320,8 @@ fn equal_tensors_as_elements<'t>(
     };
     let number =
         |n: i64| Expr::Number(NumberExpr::new(n.to_string(), Some(ElementType::I64), span));
-    let mut fact = equal(element(&x), element(&y));
+    let cases = pairs.iter().map(|(x, y)| equal(element(x), element(y)));
+    let mut fact = cases.reduce(|any, case| logical(any, LogicalOp::Or, case))?;
     for (axis, n) in lengths.iter().enumerate().rev() {
         let args = vec![number(0), number(*n), name(axis), fact];
         fact = Expr::FunctionCall(FunctionCallExpr::by_the_compiler("$all".into(), args, span));
@@ -353,6 +430,7 @@ impl crate::hir::TypeChecker<'_> {
             _ => None,
         };
         let mut copies = Vec::new();
+        let mut elements_of_one_of = Vec::new();
         let ended = Fact::new(no_fact());
         let scopes = &self.scopes;
         let type_of = |name: &str| {
@@ -365,6 +443,16 @@ impl crate::hir::TypeChecker<'_> {
         self.consteval.constraints.rewrite_naming(a, |fact| {
             if !fact.mentions(a) {
                 return None;
+            }
+            // The write ends the parts of `(a == x) || (a == y)` that name `a`, but the elements
+            // of `a` other than the written one stay those of `x` or `y`.
+            if let Some(range) = one_of_tensors_as_elements(fact, a, &type_of) {
+                if let Some(before) = &before {
+                    if only_element_reads(&range, a, index.len(), &mut Vec::new(), false) {
+                        copies.push(substitute_names(&range, before));
+                    }
+                }
+                elements_of_one_of.extend(after_a_write(&range, a, index, fields_stay));
             }
             let elements = equal_tensors_as_elements(fact, a, &type_of);
             let fact: &Expr = elements.as_ref().unwrap_or(fact);
@@ -380,6 +468,7 @@ impl crate::hir::TypeChecker<'_> {
             )
         });
         self.consteval.add_facts(copies);
+        self.consteval.add_facts(elements_of_one_of);
         let value = match &before {
             Some(before) => substitute_names(value, before),
             None => value.clone(),
@@ -485,5 +574,104 @@ mod tests {
             "a write to another tensor"
         );
         assert!(as_elements("r", "q", "r").is_none(), "a name with no type");
+    }
+
+    fn greater(n: &str, k: i64) -> Expr {
+        Expr::RelationalOp(RelationalOpExpr {
+            lhs: Box::new(name(n)),
+            op: RelationalOp::Gt,
+            rhs: Box::new(Expr::Number(NumberExpr::new(
+                k.to_string(),
+                None,
+                Span::default(),
+            ))),
+            span: Span::default(),
+            operand_ty: None,
+        })
+    }
+
+    #[test]
+    fn a_tensor_that_is_one_of_some_tensors_has_one_of_their_elements() {
+        let types = HashMap::from([
+            ("r", tensor(ElementType::I64, &[4])),
+            ("a", tensor(ElementType::I64, &[4])),
+            ("c", tensor(ElementType::I64, &[4])),
+            ("e", tensor(ElementType::I64, &[4])),
+        ]);
+        let type_of = |n: &str| types.get(n);
+        let r_is = |x: &str| equal(name("r"), name(x));
+        // `if x > 3 { r = c; } else if x > 1 { r = e; }` after `let mut r = a;`.
+        let chain = logical(
+            logical(greater("x", 3), LogicalOp::And, r_is("c")),
+            LogicalOp::Or,
+            logical(
+                greater("y", 0),
+                LogicalOp::And,
+                logical(
+                    logical(greater("x", 1), LogicalOp::And, r_is("e")),
+                    LogicalOp::Or,
+                    logical(r_is("a"), LogicalOp::And, greater("z", 0)),
+                ),
+            ),
+        );
+        let fact = one_of_tensors_as_elements(&chain, "r", &type_of).expect("each case names r");
+        let q = quantifier(&fact).expect("a range");
+        assert_eq!(
+            to_source(q.body).as_deref(),
+            Some(
+                "((r[$bound_element_0] == c[$bound_element_0]) || \
+                 (r[$bound_element_0] == e[$bound_element_0])) || \
+                 (r[$bound_element_0] == a[$bound_element_0])"
+            )
+        );
+        // A proof finds `r` from the first fact `r == c`.
+        assert_eq!(
+            one_of_any_tensors_as_elements(&chain, &type_of)
+                .as_ref()
+                .and_then(to_source),
+            to_source(&fact)
+        );
+        // `c` is `r` in one case only.
+        assert!(one_of_tensors_as_elements(&chain, "c", &type_of).is_none());
+    }
+
+    #[test]
+    fn a_case_that_does_not_name_the_tensor_gives_no_fact_about_elements() {
+        let types = HashMap::from([
+            ("r", tensor(ElementType::I64, &[4])),
+            ("a", tensor(ElementType::I64, &[4])),
+            ("c", tensor(ElementType::I64, &[4])),
+            ("u", tensor(ElementType::I64, &[5])),
+            ("f", tensor(ElementType::F32, &[4])),
+            ("g", tensor(ElementType::F32, &[4])),
+        ]);
+        let type_of = |n: &str| types.get(n);
+        let is = |x: &str, y: &str| equal(name(x), name(y));
+        let or = |x: Expr, y: Expr| logical(x, LogicalOp::Or, y);
+        let as_elements = |fact: &Expr| one_of_any_tensors_as_elements(fact, &type_of);
+        assert!(
+            as_elements(&or(is("r", "c"), greater("x", 3))).is_none(),
+            "a case with no tensor"
+        );
+        assert!(
+            as_elements(&logical(greater("x", 3), LogicalOp::And, is("r", "c"))).is_none(),
+            "only one case: the write rule keeps `x > 3` of it"
+        );
+        assert!(
+            as_elements(&or(is("r", "c"), is("a", "e"))).is_none(),
+            "no tensor in each case"
+        );
+        assert!(
+            as_elements(&or(is("r", "c"), is("r", "u"))).is_none(),
+            "two lengths"
+        );
+        assert!(
+            as_elements(&or(is("f", "g"), is("f", "g"))).is_none(),
+            "floats"
+        );
+        assert!(
+            as_elements(&or(is("r", "c"), is("r", "a"))).is_some(),
+            "two tensors of one shape"
+        );
     }
 }

@@ -4409,6 +4409,16 @@ impl<'a> TypeChecker<'a> {
                 ranges
                     .equal_names
                     .extend(crate::hir::check::range_quantifiers::equal_names(&fact));
+                // `(r == a) || (r == c)` about tensors: each element of `r` is that of `a` or `c`.
+                let type_of_name = |name: &str| self.lookup(name).map(|(t, _)| t);
+                if let Some(range) =
+                    crate::hir::check::element_writes::one_of_any_tensors_as_elements(
+                        &fact,
+                        &type_of_name,
+                    )
+                {
+                    work.push(range);
+                }
                 if let Err(what) = prover.add_constraint(&fact, type_of) {
                     warnings.push(what);
                 }
