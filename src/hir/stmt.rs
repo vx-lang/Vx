@@ -964,7 +964,8 @@ impl<'a> TypeChecker<'a> {
                 self.place_for_let(name, ann, &context, span);
             }
             self.shadow_borrows(name);
-            self.insert_local(name.to_string(), ann.clone(), *local);
+            let local = self.local_of_binder(local, name, crate::syntax::LocalKind::Let);
+            self.insert_local(name.to_string(), ann.clone(), local);
             ann.clone()
         } else {
             // A placement is in the type whether or not the binding repeats it as an annotation,
@@ -991,7 +992,8 @@ impl<'a> TypeChecker<'a> {
                 },
                 other => other,
             };
-            self.insert_local(name.to_string(), held, *local);
+            let local = self.local_of_binder(local, name, crate::syntax::LocalKind::Let);
+            self.insert_local(name.to_string(), held, local);
             let depth = self.current_scope_depth();
             if from_literal {
                 self.literal_typed_lets.insert(name.to_string(), depth);
@@ -1770,7 +1772,8 @@ impl<'a> TypeChecker<'a> {
         if next_fn.is_some() {
             self.drops_bind_loop_item(iter, local, body, &iter_ty);
         }
-        self.insert_local(iter.clone(), iter_ty, *local); // Still assuming i64 for most things, but it works for our current test cases.
+        let local = self.local_of_binder(local, iter, crate::syntax::LocalKind::For);
+        self.insert_local(iter.clone(), iter_ty, local); // Still assuming i64 for most things, but it works for our current test cases.
 
         // A range loop constrains its induction variable: `for i in a..b` gives
         // `a <= i && i < b` for the body. Recorded as prover facts so bounds obligations
@@ -2498,8 +2501,8 @@ impl<'a> TypeChecker<'a> {
                 self.check_broadcast_not_written(place, "this compound assignment changes", &span);
                 return false;
             }
-            let declared = (name.to_string(), self.scope_depth_of(name));
-            let view_of = match self.borrow.declared_views.get(&declared) {
+            let declared = self.local_of(name);
+            let view_of = match declared.and_then(|l| self.borrow.declared_views.get(&l)) {
                 Some(owner) => Some(format!("A `let` made `{name}` a view of `{owner}`")),
                 None => self
                     .borrow
@@ -6217,7 +6220,8 @@ mod proof_cache_tests {
     fn proof_cache_checks_integer_type_dependencies() {
         with_checker(|checker| {
             checker.push_scope();
-            checker.insert("x".into(), Type::Scalar(ElementType::U8));
+            let x = checker.new_local("x", crate::syntax::LocalKind::Param);
+            checker.insert_local("x".into(), Type::Scalar(ElementType::U8), x);
             checker
                 .borrow
                 .current_params
