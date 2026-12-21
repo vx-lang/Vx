@@ -1066,7 +1066,7 @@ fn z3_values(z3_script: &str, logic: &str, body: &str) -> Result<Option<String>,
     else {
         return Ok(None);
     };
-    let names: Vec<String> = query.names().map(|n| format!("|{n}|")).collect();
+    let names = query.value_terms();
     if names.is_empty() {
         return Ok(None);
     }
