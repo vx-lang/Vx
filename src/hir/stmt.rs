@@ -3473,25 +3473,45 @@ impl<'a> TypeChecker<'a> {
             _ => None,
         };
         // `b = a` of a tensor gives `b == a`, as a `let` does, so `b` has the elements of `a`.
-        let tensor_fact = match (op, &*lhs) {
-            (None, Expr::Identifier(id))
-                if matches!(lhs_ty, Type::Tensor(..))
-                    && self.fact_change_frames.is_empty()
-                    && !changes_an_argument
-                    && hir::prover::is_modelled(rhs)
-                    && !crate::hir::check::raw::expr_mentions(rhs, id.name.as_ref())
-                    && self.variables_read_before_a_change(rhs).is_empty() =>
-            {
-                Some(Expr::RelationalOp(RelationalOpExpr {
-                    lhs: Box::new(lhs.clone()),
-                    op: RelationalOp::Eq,
-                    rhs: Box::new(rhs.clone()),
-                    span: Span::default(),
-                    operand_ty: None,
-                }))
-            }
+        // For a reference `b`, a read `b[i]` names an element of `b`, so `*b = a` gives `b == a`
+        // too, and the value `*a` is `a`. The name of a raw pointer is its address, so a write
+        // through one gives no fact.
+        let reference_to_a_tensor = |name: &str| {
+            matches!(self.lookup(name),
+                Some((Type::Borrow { inner, .. }, _)) if matches!(**inner, Type::Tensor(..)))
+        };
+        let copied_to = match (op, &*lhs) {
+            (None, Expr::Identifier(id)) if matches!(lhs_ty, Type::Tensor(..)) => Some(id),
+            (None, Expr::Dereference(d)) => match &*d.expr {
+                Expr::Identifier(id) if reference_to_a_tensor(id.name.as_ref()) => Some(id),
+                _ => None,
+            },
             _ => None,
         };
+        let copied = match &*rhs {
+            Expr::Dereference(d) => match &*d.expr {
+                a @ Expr::Identifier(id) if reference_to_a_tensor(id.name.as_ref()) => a,
+                _ => &*rhs,
+            },
+            _ => &*rhs,
+        };
+        let tensor_fact = copied_to
+            .filter(|id| {
+                self.fact_change_frames.is_empty()
+                    && !changes_an_argument
+                    && hir::prover::is_modelled(copied)
+                    && !crate::hir::check::raw::expr_mentions(copied, id.name.as_ref())
+                    && self.variables_read_before_a_change(copied).is_empty()
+            })
+            .map(|id| {
+                Expr::RelationalOp(RelationalOpExpr {
+                    lhs: Box::new(Expr::Identifier(id.clone())),
+                    op: RelationalOp::Eq,
+                    rhs: Box::new(copied.clone()),
+                    span: Span::default(),
+                    operand_ty: None,
+                })
+            });
 
         // A fact the prover holds about the assigned variable stops being true here. A write to
         // a field, an element or through a pointer drops every fact about the variable.

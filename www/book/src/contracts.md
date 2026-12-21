@@ -425,6 +425,9 @@ The prover does this for a tensor with one dimension. The value of the write can
 tensor, as in `a[i] = a[i] + 1`. It reads the elements before the write, and the prover keeps what
 it knew about them. So a loop can add 1 to each element and keep that as its invariant.
 
+A copy of a tensor has the elements of the original. After `let b = a;`, `b = a;`, or `*b = a;`
+with a reference `b`, a fact about `a[i]` holds for `b[i]` too, until a write to `a` or `b`.
+
 **Calls.** At a call, each `requires` of the called function must follow from what is known there,
 with the call's arguments in place of its parameters. If it does not, the call is an error
 (`E8006`). The call's result is then known through the called function's `ensures`:
