@@ -8,13 +8,14 @@
 // RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Warning --implicit-check-not=Error
 // RUN: vxc -j 2 %s 2>&1 | FileCheck %s --implicit-check-not=Warning --implicit-check-not=Error
 // CHECK: 37 54 99 8 9
-// CHECK-NEXT: 99 9 9
+// CHECK-NEXT: 99 9 9 2
 //
 // An invariant can name an integer const parameter of its struct. Each value gets the parameter
 // from its type, so a `Coeff<3329>` holds a number between -3329 and 3329. The prover proves:
 // - `grow`: a `Coeff<B>` plus a `Coeff<3329>` fits in a `Coeff<B + 3328>`, for each `B` that a
 //   call uses. `main` calls it with `B` = 3329 and with `B` = 3329 + 3328.
 // - `same` and `bump`: the invariant of a returned variable, and of `c` at the end of the body.
+// - `capture_in_a_closure`: the invariant of `c`, which the closure changes, at its end.
 // - each `ensures`: from the invariant of a parameter, of the value of a call, and of a value that
 //   a loop changes only through calls.
 
@@ -92,6 +93,21 @@ ensures return < 10i32 {
   return c.v;
 }
 
+fn capture_in_a_closure() -> i32 {
+  let mut c : Coeff<10> = Coeff {
+    v : 0
+  };
+  let k = || {
+    if c.v < 9i32 {
+      c.v = c.v + 1i32;
+    }
+    return;
+  };
+  k();
+  k();
+  return c.v;
+}
+
 fn main() -> i32 {
   let a : Coeff<3329> = Coeff {
     v : 17
@@ -122,6 +138,6 @@ fn main() -> i32 {
   let mut e : Coeff<10> = Coeff {
     v : 0
   };
-  println!("{} {} {}", from_a_call(), count_up(&mut e), same(&e).v);
+  println!("{} {} {} {}", from_a_call(), count_up(&mut e), same(&e).v, capture_in_a_closure());
   return 0;
 }

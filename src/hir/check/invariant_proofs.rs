@@ -866,14 +866,21 @@ fn shown_type(decl: &StructDecl, args: &[Type]) -> String {
 }
 
 /// The value of the const parameter `param` of `decl` in a type with the type arguments `args`:
-/// `3329` in `Coeff<3329>`, and `3329 + 3328` in `Coeff<3329 + 3328>`. A type that gives it no
-/// value, such as `Coeff` or `Coeff<i32>`, gets a name that no program can write. So its facts
-/// give nothing, and a proof that needs the value fails.
+/// `3329` in `Coeff<3329>`, and `3329 + 3328` in `Coeff<3329 + 3328>`. Any other type, such as
+/// `Coeff<N + 1>` or `Coeff`, gives it a name that no program can write, as `B of Coeff<N + 1>`.
+/// A name in an argument can mean another value in each function, so the prover must not read it.
 fn const_parameter_value(decl: &StructDecl, param: usize, args: &[Type]) -> Expr {
-    match (&decl.generics[param], args.get(param)) {
-        (_, Some(Type::Const(value))) => (**value).clone(),
-        (generic, _) => Expr::Identifier(IdentifierExpr {
-            name: format!("{} of {}", generic.name(), decl.name).into(),
+    match args.get(param) {
+        Some(Type::Const(value)) if crate::syntax::types::const_value_text(value).is_some() => {
+            (**value).clone()
+        }
+        _ => Expr::Identifier(IdentifierExpr {
+            name: format!(
+                "{} of {}",
+                decl.generics[param].name(),
+                shown_type(decl, args)
+            )
+            .into(),
             span: Span::default(),
         }),
     }

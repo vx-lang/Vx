@@ -192,7 +192,9 @@ fn main() -> i32 {
 ```
 
 The prover checks `add` once for each `B` that a call uses. Here `B` is 100, so it proves that
-the sum fits in a `Coeff<200>`.
+the sum fits in a `Coeff<200>`. The prover uses a type argument only when it computes to a number,
+as `100 + 100` does. In `Coeff<N + 1>`, `N` can mean a different value in each function, so the
+prover knows nothing about `B`.
 
 Only the module (the `.vx` file) that declares the type can change its fields. Code in another
 module can read each field. It cannot do these things (`E8014`):
