@@ -1321,6 +1321,16 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Whether `expr` is a field of a variable, as `h.e` or `h.a.e`.
+    fn is_a_field_of_a_variable(expr: &Expr) -> bool {
+        match expr {
+            Expr::MemberAccess(m) => {
+                matches!(*m.base, Expr::Identifier(_)) || Self::is_a_field_of_a_variable(&m.base)
+            }
+            _ => false,
+        }
+    }
+
     /// Whether `pattern`, matched against a value of type `ty`, takes a part that has to move:
     /// it binds a name to something linear that is not `Copy`. The names get their types as
     /// in `bind_pattern_variables`.
@@ -1928,6 +1938,15 @@ impl<'a> TypeChecker<'a> {
                     crate::hir::env::AssignmentTarget::Scrutinee(self.scopes.len()),
                 );
                 let borrows_before_scrutinee = self.borrow.snapshot();
+                // `match h.e { E::M(_) => .. }` binds no name, so it only reads the field.
+                let binds_nothing = Self::is_a_field_of_a_variable(match_expr)
+                    && arms.iter().all(|arm| {
+                        let mut bound = Vec::new();
+                        pattern_names(&arm.pattern, &mut bound);
+                        bound.is_empty()
+                    });
+                let outer_binds_nothing =
+                    std::mem::replace(&mut self.borrow.scrutinee_binds_nothing, binds_nothing);
                 let expr_ty = self.check_head_of_branches(arm_uses, |c| {
                     if place {
                         c.check_expr_type_flag(match_expr, false)
@@ -1935,6 +1954,7 @@ impl<'a> TypeChecker<'a> {
                         c.check_expr_type(match_expr)
                     }
                 });
+                self.borrow.scrutinee_binds_nothing = outer_binds_nothing;
                 self.check_frame_escape_of_branch_head(match_expr);
                 let scrutinee_borrows: Vec<_> = if self.speculating {
                     Vec::new()

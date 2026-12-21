@@ -993,7 +993,15 @@ impl<'a> TypeChecker<'a> {
             }
             return;
         };
-        if path.iter().any(|p| p.starts_with('[')) || self.drops_glue(ty).is_empty() {
+        // A field with nothing to drop is copied, unless it is a struct or an enum that holds
+        // a `&mut`: a copy of it would give two `&mut` to one place. A `match` that binds no
+        // name only reads it.
+        let has_drop_glue = !self.drops_glue(ty).is_empty();
+        let moves = has_drop_glue
+            || !self.borrow.scrutinee_binds_nothing
+                && ty.is_linear()
+                && self.type_holds_a_mut_reference(ty);
+        if path.iter().any(|p| p.starts_with('[')) || !moves {
             return;
         }
         let place = Self::field_place(&root, &path);
@@ -1037,7 +1045,7 @@ impl<'a> TypeChecker<'a> {
             }
         }
         self.check_field_move(expr);
-        self.consume_field(&root, &path);
+        self.consume_field(&root, &path, has_drop_glue);
     }
 
     pub(crate) fn check_memberaccess_expr(&mut self, expr: &mut Expr) -> Type {
