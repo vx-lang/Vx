@@ -904,15 +904,16 @@ impl<'a> Parser<'a> {
                             )))
                         }
                     };
+                    // A part after a `-` can be a number, as in `x86-64-v3`.
                     while self.match_token(&TokenType::Minus) {
                         match &self.advance().kind {
-                            TokenType::Identifier(s) => {
+                            TokenType::Identifier(s) | TokenType::Number(s) => {
                                 name.push('-');
                                 name.push_str(s);
                             }
                             other => {
                                 return Err(self.error(&format!(
-                                    "`isa:` expects a name after '-', got {:?}",
+                                    "`isa:` expects a name or a number after '-', got {:?}",
                                     other
                                 )))
                             }
