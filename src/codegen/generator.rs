@@ -20,7 +20,7 @@ type AstLocals = Vec<(crate::symbol::Symbol, Option<syntax::Type>)>;
 
 fn push_unknown_pattern_ast(pat: &syntax::Pattern, locals: &mut AstLocals) {
     match pat {
-        syntax::Pattern::Identifier(n) => locals.push((n.clone(), None)),
+        syntax::Pattern::Identifier(n, _) => locals.push((n.clone(), None)),
         syntax::Pattern::EnumVariant {
             payload: Some(pats),
             ..
@@ -1666,17 +1666,12 @@ impl<'c> MeliorGenerator<'c> {
                         melior::ir::attribute::StringAttribute::new(self.context, "private").into(),
                     ),
                 ]);
-            // `vx-c-abi` passes the struct arguments and results of an `extern` as C does.
-            if arg_tys
-                .iter()
-                .chain(&actual_ret_tys)
-                .any(|t| t.is_llvm_struct_type())
-            {
-                builder = builder.add_attributes(&[(
-                    melior::ir::Identifier::new(self.context, "vx.c_abi"),
-                    melior::ir::attribute::Attribute::unit(self.context),
-                )]);
-            }
+            // `vx-c-abi` passes the arguments and results of an `extern` as the C ABI of the
+            // target says.
+            builder = builder.add_attributes(&[(
+                melior::ir::Identifier::new(self.context, "vx.c_abi"),
+                melior::ir::attribute::Attribute::unit(self.context),
+            )]);
             if gets_device_pointer(ext.params.iter().map(|(_, t)| t)) {
                 builder = builder.add_attributes(&[(
                     melior::ir::Identifier::new(self.context, "vx.gets_device_pointer"),
@@ -2051,17 +2046,18 @@ impl<'c> MeliorGenerator<'c> {
                 melior::ir::Identifier::new(self.context, "vx.pub"),
                 melior::ir::Attribute::unit(self.context),
             ));
-            // `vx-c-abi` takes the struct parameters and result as a C caller passes them.
-            if arg_tys
-                .iter()
-                .chain(&actual_ret_tys)
-                .any(|t| t.is_llvm_struct_type())
-            {
-                func_attributes.push((
-                    melior::ir::Identifier::new(self.context, "vx.c_abi"),
-                    melior::ir::Attribute::unit(self.context),
-                ));
-            }
+            // `vx-c-abi` takes the parameters and result as a C caller passes them.
+            func_attributes.push((
+                melior::ir::Identifier::new(self.context, "vx.c_abi"),
+                melior::ir::Attribute::unit(self.context),
+            ));
+        }
+        // That pass gives a function with `vx.private` internal linkage.
+        if is_file_private(func) {
+            func_attributes.push((
+                melior::ir::Identifier::new(self.context, "vx.private"),
+                melior::ir::Attribute::unit(self.context),
+            ));
         }
 
         let func_op = melior::ir::operation::OperationBuilder::new("func.func", func_loc)
@@ -3543,7 +3539,7 @@ impl<'c> MeliorGenerator<'c> {
             syntax::Pattern::Wildcard
             | syntax::Pattern::Literal(_)
             | syntax::Pattern::EnumVariant { payload: None, .. } => {}
-            syntax::Pattern::Identifier(n) => {
+            syntax::Pattern::Identifier(n, _) => {
                 locals.push((n.clone(), scrutinee.cloned()));
             }
             syntax::Pattern::EnumVariant {
@@ -3553,7 +3549,7 @@ impl<'c> MeliorGenerator<'c> {
                 payload: Some(pats),
             } => {
                 for (position, pat) in pats.iter().enumerate() {
-                    let syntax::Pattern::Identifier(n) = pat else {
+                    let syntax::Pattern::Identifier(n, _) = pat else {
                         push_unknown_pattern_ast(pat, locals);
                         continue;
                     };
@@ -4213,6 +4209,14 @@ pub(crate) fn c_widening(ty: &syntax::Type) -> Option<&'static str> {
         syntax::Type::Scalar(I8 | I16) => Some("llvm.signext"),
         _ => None,
     }
+}
+
+/// Whether only the file of `func` can call it, so that it gets internal linkage: no other
+/// object file can link to it. `main` has no level, and C can call an `extern fn`.
+pub(crate) fn is_file_private(func: &syntax::Function) -> bool {
+    func.visibility == crate::gid::Visibility::Private
+        && !func.exported
+        && func.name.as_ref() != "main"
 }
 
 /// Whether an address space is on-chip scratch: shared memory or per-thread memory.

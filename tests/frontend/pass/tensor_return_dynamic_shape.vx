@@ -20,7 +20,7 @@
 import std::tensor;
 
 // Still a result, not a parameter, and the callee still allocates it.
-// CHECK: func.func @make_dyn(%{{.*}}: i32) -> memref<?xf32> {
+// CHECK: func.func @make_dyn(%{{.*}}: i32) -> memref<?xf32> attributes {vx.private} {
 // CHECK: %[[BUF:.*]] = memref.alloc(%{{.*}}) : memref<?xf32>
 // CHECK: return %[[BUF]] : memref<?xf32>
 

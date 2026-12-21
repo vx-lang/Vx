@@ -17388,14 +17388,6 @@ struct LowerHostAssertsPass
   }
 };
 
-// A function the program defines is hidden and dso_local: the linked
-// executable does not export it. An exported `write` replaced libc's for the
-// shared runtime library too, so `print`, which calls `write`, called the
-// program's function instead. `main` keeps its C name. Each kernel entry point
-// `_mlir_ciface_<kernel>`, which the dispatch runtime looks up by name, stays
-// exported as `_vx_ciface_<kernel>`, so every symbol Vx exports starts with
-// `_vx_`. Functions in an `extern` block are declarations, and keep their C
-// names. A `pub fn` carries `vx.pub` and stays exported under its own name.
 // The host half of `orderRelaxedReads`. The device half runs in
 // `deviceImageOf`, which compiles each kernel to PTX before this pass.
 struct OrderRelaxedReadsPass
@@ -17417,6 +17409,16 @@ struct OrderRelaxedReadsPass
   }
 };
 
+// A function the program defines is hidden and dso_local: the linked
+// executable does not export it. An exported `write` replaced libc's for the
+// shared runtime library too, so `print`, which calls `write`, called the
+// program's function instead. A private function, marked `vx.private`, gets
+// internal linkage: no other object file can call it. `main` keeps its C name.
+// Each kernel entry point `_mlir_ciface_<kernel>`, which the dispatch runtime
+// looks up by name, stays exported as `_vx_ciface_<kernel>`, so every symbol
+// Vx exports starts with `_vx_`. Functions in an `extern` block are
+// declarations, and keep their C names. An `extern fn` carries `vx.pub` and
+// stays exported under its own name.
 struct HideProgramSymbolsPass
     : public PassWrapper<HideProgramSymbolsPass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(HideProgramSymbolsPass)
@@ -17426,8 +17428,8 @@ struct HideProgramSymbolsPass
   }
 
   llvm::StringRef getDescription() const override {
-    return "Hides the functions a program defines, and names the ones it "
-           "exports `_vx_...`";
+    return "Hides the functions a program defines, gives the private ones "
+           "internal linkage, and names the ones it exports `_vx_...`";
   }
 
   void runOnOperation() override {
@@ -17443,6 +17445,10 @@ struct HideProgramSymbolsPass
       }
       if (func->removeAttr("vx.pub"))
         return;
+      if (func->removeAttr("vx.private")) {
+        func.setLinkage(LLVM::Linkage::Internal);
+        return;
+      }
       func.setVisibility_(LLVM::Visibility::Hidden);
       func.setDsoLocal(true);
     });
