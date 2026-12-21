@@ -436,8 +436,9 @@ impl<'a> TypeChecker<'a> {
                 have, local,
                 "`{name}` at {span:?} is local {local:?}, but the checker's scopes find {have:?}"
             ),
-            // A variable that the checker made hides the program's one.
-            Some(None) => {}
+            Some(None) => {
+                panic!("`{name}` at {span:?} is local {local:?}, but its binder has no ID")
+            }
             None => panic!("`{name}` at {span:?} is local {local:?}, but no scope declares it"),
         }
     }

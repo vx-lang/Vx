@@ -198,3 +198,132 @@ fn a_name_that_is_not_a_local_gets_no_id() {
     );
     assert_eq!(uses(&f), [("LIMIT".to_string(), None), u("y", 0)]);
 }
+
+/// `f` after the checker added `let t = x;` at its start: a binder and a use with no ID.
+fn with_a_new_let(src: &str) -> Function {
+    let mut f = numbered(src);
+    let value = Expr::Identifier(IdentifierExpr::new("x".into(), Span::default()));
+    let t = LetDeclStmt::new("t".to_string(), false, None, value, Span::default());
+    f.body.insert(0, Statement::LetDecl(t));
+    f
+}
+
+#[test]
+fn a_variable_that_the_checker_added_gets_the_next_id() {
+    let mut f = with_a_new_let(
+        "fn f(x : i64) -> i64 {
+           return t + x;
+         }",
+    );
+    give_new_ids(&mut f);
+    use LocalKind::*;
+    assert_eq!(names(&f), [("x", Param), ("t", Let)]);
+    // The use of `t` written before the `let` existed finds it now. The checker's use of the
+    // parameter keeps no ID: only the uses of a new variable get one.
+    assert_eq!(uses(&f), [("x".to_string(), None), u("t", 1), u("x", 0)]);
+    check_locals(&mut f);
+}
+
+#[test]
+#[should_panic(expected = "`t` in `f` declares no local")]
+fn the_check_refuses_a_binder_with_no_id() {
+    let mut f = with_a_new_let(
+        "fn f(x : i64) -> i64 {
+           return x;
+         }",
+    );
+    check_locals(&mut f);
+}
+
+#[test]
+#[should_panic(expected = "two binders in `f` declare local LocalId(1)")]
+fn the_check_refuses_two_binders_with_one_id() {
+    let mut f = numbered(
+        "fn f(x : i64) -> i64 {
+           let a = x;
+           let b = a;
+           return b;
+         }",
+    );
+    let Statement::LetDecl(b) = &mut f.body[1] else {
+        panic!("the second statement is a `let`");
+    };
+    b.local = Some(LocalId(1));
+    check_locals(&mut f);
+}
+
+#[test]
+#[should_panic(expected = "`x` at")]
+fn the_check_refuses_a_use_of_a_hidden_variable() {
+    let mut f = numbered(
+        "fn f(x : i64) -> i64 {
+           let x = 2;
+           return x;
+         }",
+    );
+    // The `return` reads the parameter, but the `let` hides it.
+    let Statement::Return(r) = &mut f.body[1] else {
+        panic!("the second statement is the `return`");
+    };
+    let Some(Expr::Identifier(id)) = &mut r.expr else {
+        panic!("the `return` reads `x`");
+    };
+    id.local = Some(LocalId(0));
+    check_locals(&mut f);
+}
+
+#[test]
+fn moving_the_uses_changes_only_one_local() {
+    let mut f = numbered(
+        "fn f(x : i64, y : i64) -> i64 {
+           return x + y + x;
+         }",
+    );
+    move_uses(&mut f.body, None, LocalId(0), LocalId(7));
+    assert_eq!(uses(&f), [u("x", 7), u("y", 1), u("x", 7)]);
+}
+
+#[test]
+fn moving_the_uses_reaches_a_drop_and_the_value_of_a_break() {
+    let x = || {
+        Box::new(Expr::Identifier(IdentifierExpr {
+            local: Some(LocalId(0)),
+            name: "x".into(),
+            span: Span::default(),
+        }))
+    };
+    let drop = DropStmt {
+        name: "x".into(),
+        path: Vec::new(),
+        call: None,
+        expr: Some(x()),
+        flag: None,
+        after_value: false,
+        ends_lifetime: false,
+        span: Span::default(),
+        limit: Some(x()),
+        placement: None,
+    };
+    let mut leave = BreakStmt::new(Span::default());
+    leave.tasks_value = Some(x());
+    let mut body = vec![Statement::Drop(drop), Statement::Break(leave)];
+    move_uses(&mut body, None, LocalId(0), LocalId(7));
+    let [Statement::Drop(d), Statement::Break(b)] = &body[..] else {
+        panic!("the drop and the break stay");
+    };
+    let moved = |e: &Option<Box<Expr>>| match e.as_deref() {
+        Some(Expr::Identifier(id)) => id.local,
+        _ => panic!("a use of `x`"),
+    };
+    assert_eq!(moved(&d.expr), Some(LocalId(7)), "the call of the drop");
+    assert_eq!(
+        moved(&d.limit),
+        Some(LocalId(7)),
+        "the time limit of the drop"
+    );
+    assert_eq!(
+        moved(&b.tasks_value),
+        Some(LocalId(7)),
+        "the value of the break"
+    );
+}
