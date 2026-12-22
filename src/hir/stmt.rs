@@ -136,6 +136,17 @@ pub(crate) struct InvariantLoop {
     breaks: bool,
 }
 
+/// Pushes each part of the conjunction `e`, as `a`, `b` and `c` of `a && (b && c)`, to `parts`.
+fn conjuncts<'e>(e: &'e Expr, parts: &mut Vec<&'e Expr>) {
+    match e {
+        Expr::LogicalOp(l) if l.op == LogicalOp::And => {
+            conjuncts(&l.lhs, parts);
+            conjuncts(&l.rhs, parts);
+        }
+        _ => parts.push(e),
+    }
+}
+
 /// Whether the loop invariant `inv` is a pointer clause, which the raw-pointer facts prove.
 fn is_pointer_clause(inv: &Expr) -> bool {
     crate::hir::check::pointer_facts::read_clause(inv).is_some()
@@ -5030,6 +5041,14 @@ impl<'a> TypeChecker<'a> {
             }
         }
 
+        // A conjunction keeps the facts without its goal, to prove each part on its own if the
+        // solver cannot decide the whole.
+        let mut parts = Vec::new();
+        conjuncts(&goal, &mut parts);
+        let without_goal = (parts.len() > 1).then(|| {
+            let parts: Vec<Expr> = parts.into_iter().cloned().collect();
+            (prover.clone(), parts)
+        });
         // To prove `goal` holds under the facts, assert `!goal` and check for unsatisfiability.
         let negated_expr = Expr::UnaryOp(UnaryOpExpr {
             op: UnaryOp::Not,
@@ -5053,12 +5072,37 @@ impl<'a> TypeChecker<'a> {
             Ok(None) => Ok(()),
             Ok(Some(values)) => Err(values),
             Err(e) => {
+                let gave_up = matches!(e, hir::prover::ProveError::NoAnswer(_));
+                if let Some((prover, parts)) = without_goal.filter(|_| gave_up) {
+                    if parts
+                        .iter()
+                        .all(|part| self.proves_alone(prover.clone(), part))
+                    {
+                        return Ok(());
+                    }
+                }
                 if warn {
                     self.warn_about_the_solver(&e);
                 }
                 Err(Vec::new())
             }
         }
+    }
+
+    /// Whether `prover`, which has the facts, proves `goal` with a query of its own.
+    fn proves_alone(&self, mut prover: hir::prover::SmtProver, goal: &Expr) -> bool {
+        let type_of = |n: &Expr| self.prover_int_type(n);
+        if let Ok(smt) = prover.lower_term(goal, &type_of) {
+            if prover.has_fact(&smt) {
+                return true;
+            }
+        }
+        let negated = Expr::UnaryOp(UnaryOpExpr {
+            op: UnaryOp::Not,
+            expr: Box::new(goal.clone()),
+            span: Span::default(),
+        });
+        prover.add_goal(&negated, &type_of).is_ok() && prover.prove() == Ok(false)
     }
 
     /// Warns that the solver gave no answer, for a proof that the program needs.
