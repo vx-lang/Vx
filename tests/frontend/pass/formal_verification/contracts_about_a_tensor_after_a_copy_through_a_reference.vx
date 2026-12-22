@@ -1,0 +1,71 @@
+// RUN: rm -rf %t && VX_SOLVER_QUERIES=%t vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc %s --action emit-mlir -j 2 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: cat %t/*.smt2 | FileCheck %s --check-prefix=QUERY
+// RUN: cat %t/*.smt2 | FileCheck %s --check-prefix=POINTER
+//
+// `*b = a` copies the elements of `a` into the tensor that the reference `b` points at. So the
+// facts about `a[i]` are facts about `b[i]`, as after `b = a;`. The solver gets the fact `b == a`.
+// The name of a raw pointer is its address, so `*p = a` gives no such fact.
+// `contracts_about_a_tensor_after_a_copy_through_a_reference_that_do_not_hold.vx` has the proofs
+// that the prover must refuse.
+// QUERY: (assert (= |b| |a|))
+// POINTER-NOT: (= |p| |a|)
+
+import core::iter;
+import core::ptr;
+
+fn _one_element(a : Tensor<i64, [4]>, b : &mut Tensor<i64, [4]>) -> i64
+requires a[2] == 4
+ensures return == 4 {
+  *b = a;
+  return b[2];
+}
+
+fn _any_index(a : Tensor<i64, [4]>, b : &mut Tensor<i64, [4]>, i : usize) -> i64
+requires i < 4
+requires range(0, 4).all(| k : i64 | a[k as usize] == 0)
+ensures return == 0 {
+  *b = a;
+  return b[i];
+}
+
+// The caller sees the new elements of `b`.
+fn _in_the_ensures(a : Tensor<i64, [4]>, b : &mut Tensor<i64, [4]>) -> i32
+ensures b[1] == a[1] {
+  *b = a;
+  return 0i32;
+}
+
+fn _two_dimensions(a : Tensor<i64, [4, 4]>, b : &mut Tensor<i64, [4, 4]>) -> i64
+requires a[1][2] == 9
+ensures return == 9 {
+  *b = a;
+  return b[1][2];
+}
+
+fn _a_read_through_the_star(a : Tensor<i64, [4]>, b : &mut Tensor<i64, [4]>) -> i64
+requires a[2] == 4
+ensures return == 4 {
+  *b = a;
+  return (*b)[2];
+}
+
+// The value `*a` is the tensor that `a` points at.
+fn _from_another_reference(a : &Tensor<i64, [4]>, b : &mut Tensor<i64, [4]>) -> i64
+requires a[2] == 4
+ensures return == 4 {
+  *b = *a;
+  return b[2];
+}
+
+fn _through_a_pointer(a : Tensor<i64, [4]>, p : *mut Tensor<i64, [4]>) -> i64
+requires valid(p, 1i64)
+requires a[0] == 3
+ensures return == 3 {
+  unsafe { *p = a; }
+  return a[0];
+}
+
+fn main() -> i32 {
+  return 0;
+}

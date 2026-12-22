@@ -425,6 +425,9 @@ The prover does this for a tensor with one dimension. The value of the write can
 tensor, as in `a[i] = a[i] + 1`. It reads the elements before the write, and the prover keeps what
 it knew about them. So a loop can add 1 to each element and keep that as its invariant.
 
+A copy of a tensor has the elements of the original. After `let b = a;`, `b = a;`, or `*b = a;`
+with a reference `b`, a fact about `a[i]` holds for `b[i]` too, until a write to `a` or `b`.
+
 **A table of numbers.** A contract can read an element of a module `const` table at a constant
 index, and the prover knows its value. A range then states a fact about each element of the table:
 
