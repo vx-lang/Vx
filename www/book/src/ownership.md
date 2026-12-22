@@ -202,7 +202,9 @@ print(q[1][0]);     // fine: r is not used again
   point: the condition of an `if`, a `requires` clause, the range of a `for` loop, or an earlier
   `return`. So `q[j] = 1` is fine inside `if j >= 4`, and an error without the `if` (E4002). It
   knows this only for a variable that is not `mut`, and for `j + 1` only where the sum cannot
-  overflow.
+  overflow. The ends of a range work the same way. With `requires 0 <= k && k <= n`, the views
+  `q[0..k]` and `q[k..n]` can both be `mut`. Without it, `q[0..k]` can end before it starts,
+  and the second view is an error (E4004).
 - The owner cannot be moved (E4007), assigned (E4009) or, under a `mut` view, read (E4002) while
   the view is still going to be used. As with `&`, the borrow ends at the view's last use. A
   reference into a view, as `&v[1]`, borrows the same elements of the owner, until the last use

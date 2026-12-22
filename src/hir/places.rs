@@ -175,6 +175,7 @@ impl<'a> Term<'a> {
         Some(Self { offset, ..term })
     }
 
+    /// `j#3+1`: the name, the local and the number. A row puts it in brackets.
     fn spell(&self) -> String {
         let Self {
             name,
@@ -182,9 +183,9 @@ impl<'a> Term<'a> {
             offset,
         } = self;
         match offset {
-            0 => format!("[{name}#{local}]"),
-            n if *n > 0 => format!("[{name}#{local}+{n}]"),
-            n => format!("[{name}#{local}{n}]"),
+            0 => format!("{name}#{local}"),
+            n if *n > 0 => format!("{name}#{local}+{n}"),
+            n => format!("{name}#{local}{n}"),
         }
     }
 
@@ -205,9 +206,46 @@ impl<'a> Term<'a> {
 
     fn display(&self) -> String {
         match self.offset {
-            0 => format!("[{}]", self.name),
-            n if n > 0 => format!("[{} + {n}]", self.name),
-            n => format!("[{} - {}]", self.name, n.unsigned_abs()),
+            0 => self.name.to_string(),
+            n if n > 0 => format!("{} + {n}", self.name),
+            n => format!("{} - {}", self.name, n.unsigned_abs()),
+        }
+    }
+}
+
+/// One end of a range whose ends are not both numbers: a number, or a term.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum End<'a> {
+    Number(i128),
+    Term(Term<'a>),
+}
+
+impl<'a> End<'a> {
+    fn of(e: &'a Expr) -> Option<Self> {
+        match e {
+            Expr::Number(n) => n.value.parse().ok().map(Self::Number),
+            _ => Term::of(e).map(Self::Term),
+        }
+    }
+
+    fn spell(&self) -> String {
+        match self {
+            Self::Number(n) => n.to_string(),
+            Self::Term(t) => t.spell(),
+        }
+    }
+
+    fn parse(s: &'a str) -> Option<Self> {
+        match s.contains('#') {
+            true => Term::parse(s).map(Self::Term),
+            false => s.parse().ok().map(Self::Number),
+        }
+    }
+
+    fn display(&self) -> String {
+        match self {
+            Self::Number(n) => n.to_string(),
+            Self::Term(t) => t.display(),
         }
     }
 }
@@ -219,6 +257,8 @@ pub enum Interval<'a> {
     Rows { start: i128, end: i128 },
     /// The row that the term gives.
     Row(Term<'a>),
+    /// From `start` up to `end`, without `end`, where an end is a term.
+    Span { start: End<'a>, end: End<'a> },
 }
 
 impl Interval<'_> {
@@ -241,6 +281,12 @@ enum Step<'a> {
     /// so every other reader takes it as any row.
     At(Term<'a>),
     Range(RangeBox),
+    /// A range with an end that a variable gives, on the first axis. As for [`Step::At`], only
+    /// the borrow checker knows its rows.
+    Span {
+        start: End<'a>,
+        end: End<'a>,
+    },
     /// Further indices cannot narrow the part of the owner that this path borrows.
     Whole,
 }
@@ -248,10 +294,11 @@ enum Step<'a> {
 impl<'a> Step<'a> {
     fn of_index(index: &Expr) -> Step<'_> {
         match index {
-            Expr::Range(r) => Step::Range(RangeBox::first_axis(
-                r.literal_ends()
-                    .map_or(Rows::Any, |(a, b)| Rows::known(a, b)),
-            )),
+            Expr::Range(r) => match (r.literal_ends(), End::of(&r.start), End::of(&r.end)) {
+                (Some((a, b)), ..) => Step::Range(RangeBox::first_axis(Rows::known(a, b))),
+                (None, Some(start), Some(end)) => Step::Span { start, end },
+                _ => Step::Range(RangeBox::first_axis(Rows::Any)),
+            },
             Expr::Number(n) => Step::Index(
                 n.value
                     .parse()
@@ -269,9 +316,24 @@ impl<'a> Step<'a> {
             Self::Index(Rows::Any) => "[?]".into(),
             Self::Index(Rows::Known { start, end }) if end - start == 1 => format!("[{start}]"),
             Self::Index(Rows::Known { start, end }) => format!("[{start}..{end}][?]"),
-            Self::At(t) => t.spell(),
+            Self::At(t) => format!("[{}]", t.spell()),
             Self::Range(axes) => axes.spell(),
+            Self::Span { start, end } => format!("[{}..{}]", start.spell(), end.spell()),
             Self::Whole => "[*]".into(),
+        }
+    }
+
+    /// The rows of the first axis that a step holds, or `None` for any row or for a field.
+    fn interval(&self) -> Option<Interval<'a>> {
+        match self {
+            Self::Index(rows) => Interval::of_rows(*rows),
+            Self::At(t) => Some(Interval::Row(*t)),
+            Self::Range(axes) => Interval::of_rows(axes.first()),
+            Self::Span { start, end } => Some(Interval::Span {
+                start: *start,
+                end: *end,
+            }),
+            Self::Field(_) | Self::Whole => None,
         }
     }
 
@@ -285,6 +347,10 @@ impl<'a> Step<'a> {
         }
         let parse = || {
             let body = s.strip_prefix('[')?.strip_suffix(']')?;
+            if let (true, Some((start, end))) = (body.contains('#'), body.split_once("..")) {
+                let (start, end) = (End::parse(start)?, End::parse(end)?);
+                return Some(Self::Span { start, end });
+            }
             if body.contains('#') {
                 return Term::parse(body).map(Self::At);
             }
@@ -346,7 +412,24 @@ fn push<T: AsRef<str> + From<String>>(path: &mut Vec<T>, step: Step<'_>) {
     // An index after a range counts from the start of the range, and a term cannot say that.
     let step = match (&last, step) {
         (Some(Step::Range(_)), Step::At(_)) => Step::Index(Rows::Any),
+        (Some(Step::Range(_) | Step::Span { .. }), Step::Span { .. }) => {
+            Step::Range(RangeBox::first_axis(Rows::Any))
+        }
         (_, step) => step,
+    };
+    // A row of a span, or a range in it, is somewhere in the span. The path has no step for
+    // that, so the view of the span is a view of any row.
+    let (last, step) = match (last, step) {
+        (Some(Step::Span { .. }), Step::Index(_) | Step::At(_)) => {
+            path.pop();
+            (None, Step::Index(Rows::Any))
+        }
+        (Some(Step::Span { .. }), Step::Range(_)) => {
+            path.pop();
+            (None, Step::Range(RangeBox::first_axis(Rows::Any)))
+        }
+        (Some(Step::Span { .. }), Step::Span { .. }) => unreachable!("replaced above"),
+        (last, step) => (last, step),
     };
     let step = match (last, step) {
         (Some(Step::Whole), _) => return,
@@ -447,28 +530,46 @@ pub fn paths_may_alias_with<T: AsRef<str>>(
             (Step::Range(p), Step::At(t)) => {
                 return !apart(Interval::of_rows(p.first()), Some(Interval::Row(t)));
             }
+            (Step::Span { start, end }, other) => {
+                return !apart(Some(Interval::Span { start, end }), other.interval());
+            }
+            (other, Step::Span { start, end }) => {
+                return !apart(other.interval(), Some(Interval::Span { start, end }));
+            }
         }
     }
     true
 }
 
-/// The rows of `path` that variables give.
+/// The terms in `path`: of the rows that variables give, and of the ends of ranges.
 pub fn terms<T: AsRef<str>>(path: &[T]) -> Vec<Term<'_>> {
-    path.iter()
-        .filter_map(|p| match Step::parse(p.as_ref()) {
-            Step::At(t) => Some(t),
-            _ => None,
-        })
-        .collect()
+    let mut terms = Vec::new();
+    for p in path {
+        match Step::parse(p.as_ref()) {
+            Step::At(t) => terms.push(t),
+            Step::Span { start, end } => {
+                for e in [start, end] {
+                    if let End::Term(t) = e {
+                        terms.push(t);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    terms
 }
 
 /// Makes each row that a variable gives any row. A borrow that one pass of a loop leaves for the
 /// next pass needs this: the same variable can hold another value in the next pass.
 pub fn forget_terms<T: AsRef<str> + From<String>>(path: &mut [T]) {
     for p in path.iter_mut() {
-        if matches!(Step::parse(p.as_ref()), Step::At(_)) {
-            *p = T::from(Step::Index(Rows::Any).spell());
-        }
+        let any = match Step::parse(p.as_ref()) {
+            Step::At(_) => Step::Index(Rows::Any),
+            Step::Span { .. } => Step::Range(RangeBox::first_axis(Rows::Any)),
+            _ => continue,
+        };
+        *p = T::from(any.spell());
     }
 }
 
@@ -479,7 +580,10 @@ pub fn display_place<T: AsRef<str>>(root: &str, path: &[T]) -> String {
         let p = p.as_ref();
         match Step::parse(p) {
             Step::Whole => continue,
-            Step::At(t) => out.push_str(&t.display()),
+            Step::At(t) => out.push_str(&format!("[{}]", t.display())),
+            Step::Span { start, end } => {
+                out.push_str(&format!("[{}..{}]", start.display(), end.display()))
+            }
             Step::Index(_) | Step::Range(_) => out.push_str(p),
             Step::Field(f) => {
                 out.push('.');
@@ -815,5 +919,87 @@ mod tests {
         let mut p = path(&["[j#3]", "[0]"]);
         forget_terms(&mut p);
         assert_eq!(p, ["[?]", "[0]"]);
+    }
+
+    #[test]
+    fn a_range_with_a_variable_end_names_its_ends() {
+        let k = End::Term(term("k", 5, 0));
+        for (spelling, step, shown) in [
+            (
+                "[0..k#5]",
+                Step::Span {
+                    start: End::Number(0),
+                    end: k,
+                },
+                "q[0..k]",
+            ),
+            (
+                "[k#5..n#6-1]",
+                Step::Span {
+                    start: k,
+                    end: End::Term(term("n", 6, -1)),
+                },
+                "q[k..n - 1]",
+            ),
+        ] {
+            assert_eq!(step.spell(), spelling);
+            assert_eq!(Step::parse(spelling), step);
+            assert_eq!(display_place("q", &path(&[spelling])), shown);
+        }
+        assert_eq!(
+            terms(&path(&["[k#5..n#6-1]"])),
+            [term("k", 5, 0), term("n", 6, -1)]
+        );
+        let mut p = path(&["[0..k#5]", "[0]"]);
+        forget_terms(&mut p);
+        assert_eq!(p, ["[..]", "[0]"]);
+    }
+
+    #[test]
+    fn a_range_with_a_variable_end_holds_any_row_for_what_comes_after_it() {
+        for (inner, expected) in [
+            ("[1]", "[?]"),
+            ("[j#3]", "[?]"),
+            ("[0..1]", "[..]"),
+            ("[0..j#3]", "[..]"),
+        ] {
+            assert_eq!(
+                join_paths(&path(&["[0..k#5]"]), &path(&[inner])),
+                [expected]
+            );
+        }
+        assert_eq!(
+            join_paths(&path(&["[1..3]"]), &path(&["[0..k#5]"])),
+            ["[..]"]
+        );
+    }
+
+    #[test]
+    fn only_the_checker_compares_ranges_with_variable_ends() {
+        for other in ["[5..8]", "[5]", "[j#3]", "[k#5..n#6]"] {
+            assert!(
+                paths_may_alias(&path(&["[0..k#5]"]), &path(&[other])),
+                "{other}"
+            );
+        }
+        let apart = |a: Interval<'_>, b: Interval<'_>| {
+            assert!(matches!(a, Interval::Span { .. }));
+            assert!(!matches!(b, Interval::Span { .. }));
+            true
+        };
+        for other in ["[5..8]", "[5]", "[j#3]", "[5..8][?]"] {
+            assert!(
+                !paths_may_alias_with(&path(&["[0..k#5]"]), &path(&[other]), &apart),
+                "{other}"
+            );
+        }
+        // A range that is not known is never apart.
+        for other in ["[..]", "[?]"] {
+            assert!(paths_may_alias_with(
+                &path(&["[0..k#5]"]),
+                &path(&[other]),
+                &|_, _| true
+            ));
+        }
     }
 }
