@@ -3453,7 +3453,9 @@ mod tests {
         let tokens = lexer.tokenize();
         let mut parser = crate::parser::Parser::new(&tokens, src);
         let prog = parser.parse().expect("parse failed");
-        prog.functions.into_iter().next().expect("expected one fn")
+        let mut f = prog.functions.into_iter().next().expect("expected one fn");
+        crate::syntax::locals::number_locals(&mut f);
+        f
     }
 
     /// Lower a function to flat HIR, emit MLIR, and check it parses + verifies in a real MLIR

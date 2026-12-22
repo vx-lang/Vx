@@ -2776,7 +2776,7 @@ impl<'a> TypeChecker<'a> {
                     span: e.span,
                 }));
 
-                let call_func = decl::Function {
+                let mut call_func = decl::Function {
                     locals: Vec::new(),
                     is_unsafe: false,
                     visibility: crate::gid::Visibility::Private,
@@ -2797,6 +2797,9 @@ impl<'a> TypeChecker<'a> {
                     file: self.errors.file.clone(),
                     package: None,
                 };
+                // The body holds the IDs of the function around the closure. A parallel compile
+                // does not check this function, so it gets its own IDs here.
+                crate::syntax::locals::number_locals(&mut call_func);
 
                 self.mono.functions.push((call_func, 0));
 
