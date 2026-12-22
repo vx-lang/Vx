@@ -1073,8 +1073,52 @@ impl<'a> TypeChecker<'a> {
                 _ => break,
             }
         }
+        self.refuse_a_move_of_a_borrowed_field(&root, &path, &place, &access.span);
         self.check_field_move(expr);
         self.consume_field(&root, &path, has_drop_glue);
+    }
+
+    /// E4007 when a field moves while a borrow of it, or of a value that holds it, is still
+    /// used: `let pb = &a;`, then `let ax = a.x;`, then a use of `pb`. A move of the place that
+    /// a call runs on is left to `refuse_a_move_of_the_receiver`, which names the call, when
+    /// that check reports it.
+    fn refuse_a_move_of_a_borrowed_field(
+        &mut self,
+        root: &str,
+        path: &[String],
+        place: &str,
+        at: &crate::syntax::Span,
+    ) {
+        if self.speculating {
+            return;
+        }
+        let scope = self.scope_of(root);
+        // The receiver check does not run while `skip_borrow_check` is set, and it finds the
+        // receiver with `a_move_takes_the_receiver`, so this check uses the same test.
+        let moved = Self::field_place(root, path);
+        let moves_a_receiver = !self.borrow.skip_borrow_check
+            && self.borrow.held_by_calls.iter().any(|call| {
+                call.receiver.as_ref().is_some_and(|(name, s, p)| {
+                    name == root
+                        && Some(*s) == scope
+                        && Self::a_move_takes_the_receiver(&moved, &Self::field_place(name, p))
+                })
+            });
+        let borrowed = self
+            .borrow
+            .live_borrows(root)
+            .iter()
+            .any(|b| crate::hir::places::paths_may_alias(path, &b.path));
+        if moves_a_receiver || !borrowed {
+            return;
+        }
+        self.errors.error_with_code(
+            crate::diagnostic::DiagnosticCode::E4007,
+            format!(
+                "`{place}` is moved while it is borrowed, and the borrow is used after the move"
+            ),
+            Some(crate::diagnostic::SourceSpan::from_ast_span(at)),
+        );
     }
 
     pub(crate) fn check_memberaccess_expr(&mut self, expr: &mut Expr) -> Type {
@@ -3221,6 +3265,14 @@ impl<'a> TypeChecker<'a> {
         Some((scope, self.borrow.moved_vars.get(scope)?.clone()))
     }
 
+    /// Whether a move of the place `moved` takes the place `receiver` that a call runs on: the
+    /// same place, a value that holds it, or a part of it. Both are written by `field_place`.
+    fn a_move_takes_the_receiver(moved: &str, receiver: &str) -> bool {
+        moved == receiver
+            || receiver.starts_with(&format!("{moved}."))
+            || moved.starts_with(&format!("{receiver}."))
+    }
+
     /// E4007 when an argument moved the place that a call runs on: `v.push(take(v))`, or
     /// `&mut v[take(v)]`. The call uses the place after its arguments run, so it would use a
     /// value that is gone. `before` comes from [`Self::moved_marks_before_arguments`].
@@ -3244,12 +3296,7 @@ impl<'a> TypeChecker<'a> {
         };
         let Some(moved) = now
             .iter()
-            .find(|m| {
-                !was.contains(*m)
-                    && (**m == whole
-                        || whole.starts_with(&format!("{m}."))
-                        || m.starts_with(&format!("{whole}.")))
-            })
+            .find(|m| !was.contains(*m) && Self::a_move_takes_the_receiver(m, &whole))
             .cloned()
         else {
             return;
