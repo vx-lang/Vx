@@ -187,6 +187,8 @@ pub struct GlobalAstEnv<'a> {
     /// The files that declare a struct with an invariant clause that the prover proves. Only a
     /// function of such a file has an invariant to prove.
     pub files_with_invariants: std::collections::HashSet<crate::symbol::Symbol>,
+    /// The names of `Send`, `Sync` and `Owned` in this compile, by `ThreadTrait::index`.
+    thread_trait_names: [crate::symbol::Symbol; 3],
 }
 
 /// The functions that write only their own frame, by the name a call site uses, each with the
@@ -225,7 +227,51 @@ fn purity_facts_of<'a>(
     (pure, declared)
 }
 
+/// The names of `core::marker`'s `Send`, `Sync` and `Owned` in this compile. When another module
+/// declares one of these names, `name_clashes` gives the library's trait a new name.
+fn thread_trait_names(modules: &[&Program]) -> [crate::symbol::Symbol; 3] {
+    use crate::hir::check::thread_safety::ThreadTrait;
+    let marker: crate::symbol::Symbol = "core::marker".into();
+    let marker_module = modules.iter().find(|m| m.module_path == marker);
+    ThreadTrait::ALL.map(|which| {
+        let plain: crate::symbol::Symbol = which.name().into();
+        let renamed = crate::name_clashes::renamed(&marker, &plain);
+        match marker_module {
+            Some(m) if m.traits.iter().any(|t| t.name.as_ref() == renamed) => renamed.into(),
+            _ => plain,
+        }
+    })
+}
+
 impl<'a> GlobalAstEnv<'a> {
+    /// The name of `which` in this compile: `Send`, or the new name of the library's `Send`
+    /// when a program declares its own.
+    pub(crate) fn thread_trait_name(
+        &self,
+        which: crate::hir::check::thread_safety::ThreadTrait,
+    ) -> &str {
+        self.thread_trait_names[which.index()].as_ref()
+    }
+
+    /// Which of `Send`, `Sync` and `Owned` the trait called `name` in this compile is.
+    pub(crate) fn thread_trait(
+        &self,
+        name: &str,
+    ) -> Option<crate::hir::check::thread_safety::ThreadTrait> {
+        crate::hir::check::thread_safety::ThreadTrait::ALL
+            .into_iter()
+            .find(|&which| self.thread_trait_name(which) == name)
+    }
+
+    /// `bound` as a diagnostic shows it: a renamed library thread trait uses its plain name
+    /// (`Send`, `Sync` or `Owned`).
+    pub(crate) fn display_bound(&self, bound: &crate::syntax::decl::TraitBound) -> String {
+        match self.thread_trait(&bound.trait_name) {
+            Some(which) => which.name().to_string(),
+            None => bound.to_string(),
+        }
+    }
+
     pub fn build(modules: &'a [Program]) -> Self {
         let refs: Vec<&'a Program> = modules.iter().collect();
         Self::build_from_refs(&refs)
@@ -263,6 +309,7 @@ impl<'a> GlobalAstEnv<'a> {
             macro_written_at: HashMap::new(),
             library_files: Default::default(),
             files_with_invariants: Default::default(),
+            thread_trait_names: thread_trait_names(modules),
         };
         let mut macro_call_sites = HashMap::new();
         for module in modules {

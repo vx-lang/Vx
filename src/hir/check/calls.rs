@@ -3622,16 +3622,18 @@ impl<'a> TypeChecker<'a> {
                         if !self.bound_holds(&bound, &concrete_ty) {
                             if !self.speculating {
                                 // For `Send` and `Sync`, say which field is the reason.
-                                let why =
-                                    super::thread_safety::ThreadTrait::from_name(&bound.trait_name)
-                                        .and_then(|which| {
-                                            self.why_not_thread_trait(&concrete_ty, which)
-                                        })
-                                        .map(|why| format!(": {why}"))
-                                        .unwrap_or_default();
+                                let why = self
+                                    .env
+                                    .thread_trait(&bound.trait_name)
+                                    .and_then(|which| {
+                                        self.why_not_thread_trait(&concrete_ty, which)
+                                    })
+                                    .map(|why| format!(": {why}"))
+                                    .unwrap_or_default();
+                                let bound_shown = self.env.display_bound(&bound);
                                 self.errors.push(format!(
                                     "Type '{}' does not implement trait '{}' required by parameter '{}'{}",
-                                    concrete_ty, bound, g_name, why
+                                    concrete_ty, bound_shown, g_name, why
                                 ));
                             }
                             success = false;
