@@ -2289,10 +2289,8 @@ fn lower_task_in_place_body<'c>(
     let wants_value = gen.task_bodies.last().is_some_and(|t| t.value.is_some());
     let val = match &this.ret {
         Some(ret) => {
-            let waiting = std::mem::take(&mut gen.queued_drops);
-            let (val, _, cur) = gen.generate_expr(ret, current)?;
-            gen.queued_drops.extend(waiting);
-            current = gen.run_queued_drops(cur)?;
+            let (val, _, cur) = gen.generate_block_value(ret, current)?;
+            current = cur;
             wants_value.then_some(val)
         }
         None => None,
@@ -3002,13 +3000,7 @@ fn lower_unsafe_block<'c>(
         }
     }
     if let Some(ret_expr) = &this.ret {
-        // The drops waiting for the value. A statement inside the value, in an `if` for
-        // example, must not run them.
-        let waiting = std::mem::take(&mut gen.queued_drops);
-        let (val, ty, cur) = gen.generate_expr(ret_expr, current_block)?;
-        gen.queued_drops.extend(waiting);
-        let cur = gen.run_queued_drops(cur)?;
-        Ok((val, ty, cur))
+        gen.generate_block_value(ret_expr, current_block)
     } else {
         // Return an i32 0 or something empty if no return type is expected.
         let i32_ty = gen.i32_ty;
@@ -3058,10 +3050,7 @@ fn lower_failing_tasks_block<'c>(
         }
     }
     if let (true, Some(ret_expr)) = (reached_end, ret) {
-        let waiting = std::mem::take(&mut gen.queued_drops);
-        let (val, _, cur) = gen.generate_expr(ret_expr, current_block)?;
-        gen.queued_drops.extend(waiting);
-        let cur = gen.run_queued_drops(cur)?;
+        let (val, _, cur) = gen.generate_block_value(ret_expr, current_block)?;
         cur.append_operation(
             OperationBuilder::new("cf.br", gen.loc())
                 .add_operands(&[val])
@@ -6503,6 +6492,22 @@ impl<'c> LowerToMelior<'c> for syntax::expr::AsCastExpr {
             let to_ty = gen.lower_type(&self.target_ty)?;
             let from_ty = VectorType(_source_ty).element();
             let vector_ty = Type::vector(&[lanes as u64], to_ty);
+            // From integer lanes, one conversion of the whole vector, as the flat code generator
+            // makes. A float saturates on its way to an integer, so it goes lane by lane.
+            if !from.is_float() && *to != syntax::ElementType::USize {
+                let op = crate::codegen::flat::cast_op(from, to).ok_or_else(|| {
+                    LowerError::from(format!("a cast of a vector of {from} to {to}"))
+                })?;
+                if op.is_empty() {
+                    return Ok((source_val, vector_ty, block));
+                }
+                let cast = OperationBuilder::new(op, gen.loc())
+                    .add_operands(&[source_val])
+                    .add_results(&[vector_ty])
+                    .build()?;
+                let result = block.append_operation(cast).result(0)?.into();
+                return Ok((result, vector_ty, block));
+            }
             let position = |k: usize| {
                 Attribute::parse(gen.context, &format!("array<i64: {k}>"))
                     .ok_or_else(|| LowerError::from("a lane position".to_string()))

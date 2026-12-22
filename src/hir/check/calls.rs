@@ -795,17 +795,15 @@ impl<'a> TypeChecker<'a> {
                 // reaches `x`: the call's other arguments must not borrow `x` either. It
                 // reaches `x` mutably only if it is mutable and borrows `x` mutably: `&mut s`,
                 // where `s` holds `&x`, cannot change `x`.
-                let mut places = vec![(base.clone(), path.clone(), *is_mut)];
+                let mut direct_path = path.clone();
+                if self.is_broadcast_root(base) {
+                    crate::hir::places::collapse_indices(&mut direct_path);
+                }
+                let mut places = vec![(base.clone(), direct_path, *is_mut)];
                 for (borrowed, records) in snapshots {
                     for record in records.iter().flatten() {
                         if record.borrower_name.as_deref() == Some(base.as_str()) {
-                            let mut through = record.path.clone();
-                            for element in path {
-                                crate::hir::places::push_path_element(
-                                    &mut through,
-                                    element.clone(),
-                                );
-                            }
+                            let through = crate::hir::places::join_paths(&record.path, path);
                             places.push((borrowed.clone(), through, *is_mut && record.is_mut));
                         }
                     }
@@ -816,14 +814,14 @@ impl<'a> TypeChecker<'a> {
         for (i, places) in borrows.iter().enumerate() {
             for other_places in &borrows[i + 1..] {
                 // Of the places both arguments reach, the one where the most is mutable.
+                let checker = &*self;
                 let shared = places
                     .iter()
                     .flat_map(|(base, path, is_mut)| {
                         other_places.iter().filter_map(
                             move |(other_base, other_path, other_is_mut)| {
-                                (base == other_base
-                                    && crate::hir::places::paths_may_alias(path, other_path))
-                                .then_some((base, *is_mut as u8 + *other_is_mut as u8))
+                                (base == other_base && checker.places_may_alias(path, other_path))
+                                    .then_some((base, *is_mut as u8 + *other_is_mut as u8))
                             },
                         )
                     })
@@ -925,14 +923,17 @@ impl<'a> TypeChecker<'a> {
             let Some((base, _)) = Self::arg_reborrow_base(arg) else {
                 continue;
             };
-            if deriving.contains(&base) {
+            let Some(snap) = snapshots.get(&base) else {
                 continue;
-            }
-            if let Some(snap) = snapshots.get(&base) {
-                // As for a function call, keep what an argument the result derives from gave it.
-                let mut prev: Vec<BorrowRecord> = snap.clone().unwrap_or_default();
-                let derives = |i: usize| summary.includes(i + 1);
-                prev.extend(Self::kept_for(kept_by_arguments, derives, &base));
+            };
+            // As for a function call, keep what an argument the result derives from gave it.
+            let mut prev: Vec<BorrowRecord> = snap.clone().unwrap_or_default();
+            let derives = |i: usize| summary.includes(i + 1);
+            prev.extend(Self::kept_for(kept_by_arguments, derives, &base));
+            if deriving.contains(&base) {
+                self.borrow
+                    .coarsen_new_borrows(base.as_str(), &prev, target.as_deref());
+            } else {
                 self.borrow
                     .retain_present(base.as_str(), &prev, target.as_deref());
             }
@@ -997,7 +998,7 @@ impl<'a> TypeChecker<'a> {
         }
         let target = self.current_assignment_target.borrower();
         let depth = self.target_borrow_depth(target.as_deref());
-        self.copy_borrows_through_to_tracked(from, target.as_deref(), depth);
+        self.copy_borrows_through_to_coarsened_tracked(from, target.as_deref(), depth);
     }
 
     /// After the argument loop, decide which reference-argument reborrows persist past the call
@@ -1096,16 +1097,22 @@ impl<'a> TypeChecker<'a> {
             .map(|(_, base, _, _, _)| base.as_str())
             .collect();
         for (base, snap) in &plan.base_snapshots {
+            // Keep what was present pre-call and what an argument the result derives from gave
+            // the result.
+            let mut prev: Vec<BorrowRecord> = snap.clone().unwrap_or_default();
+            prev.extend(Self::kept_for(&plan.kept_by_arguments, persists, base));
             if deriving.contains(base.as_str()) {
+                self.borrow.coarsen_new_borrows(
+                    base.as_str(),
+                    &prev,
+                    self.current_assignment_target.borrower().as_deref(),
+                );
                 continue;
             }
             // Drop only the borrows *this call* added; keep exactly the records that
             // were present pre-call and still are. Restoring the raw snapshot instead
             // would resurrect borrows the arg loop legitimately NLL-released, firing
-            // spurious conflicts later. Keep too what an argument that the result derives
-            // from gave the result.
-            let mut prev: Vec<BorrowRecord> = snap.clone().unwrap_or_default();
-            prev.extend(Self::kept_for(&plan.kept_by_arguments, persists, base));
+            // spurious conflicts later.
             self.borrow.retain_present(
                 base.as_str(),
                 &prev,
@@ -1179,7 +1186,14 @@ impl<'a> TypeChecker<'a> {
         let params: Vec<_> = callee_params.iter().map(|(p, _)| p.clone()).collect();
         let requires = callee_requires
             .iter()
-            .map(|req| self.typed_callee_contract(req, &callee_params, &callee_return))
+            .map(|req| {
+                self.typed_callee_contract(
+                    req,
+                    &callee_params,
+                    &callee_return,
+                    crate::hir::check::range_quantifiers::ClauseUse::Goal,
+                )
+            })
             .collect::<Vec<_>>();
         let mut names = extents.values;
         for (i, (param, arg)) in params.iter().zip(args).enumerate() {

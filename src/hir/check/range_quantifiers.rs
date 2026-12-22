@@ -10,7 +10,8 @@
 // and about one of them with `.any`. When `a` and `b` are constants, the prover gets one fact
 // for each number: `P(a) && P(a + 1) && ... && P(b - 1)`. Otherwise the clause becomes the call
 // `$all(a, b, v, P)`, where `v` is a name that no variable can have. Each proof writes such a
-// call out for the numbers that it reads (`TypeChecker::write_out_ranges`).
+// call out for the numbers that it reads (`TypeChecker::write_out_ranges`). A fact `all` with
+// constant ends keeps the call too, so a read at an index that is not a constant gets `P`.
 //
 // The checker writes the facts out where it reads a clause from its declaration, or the condition
 // of an `assert` as the program wrote it, before it puts any value in place of a name. So no later
@@ -24,6 +25,18 @@ use crate::symbol::Symbol;
 /// The most facts that the ranges of one contract clause give.
 pub(crate) const MAX_RANGE_FACTS: usize = 1024;
 
+/// The name of `$all` for a fact that the checker also wrote out for each number.
+pub(crate) const WRITTEN_OUT: &str = "$all_written_out";
+
+/// How the prover uses a contract clause.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ClauseUse {
+    /// A fact that the prover knows, as a `requires` in the body of its function.
+    Fact,
+    /// A goal that the prover proves, as a `requires` at a call.
+    Goal,
+}
+
 impl<'a> TypeChecker<'a> {
     /// `clause` with each `range(a, b).all(f)` and `range(a, b).any(f)` whose ends are
     /// constants written out for each number of the range. Any other is left as it is, and the
@@ -33,9 +46,10 @@ impl<'a> TypeChecker<'a> {
         &self,
         clause: &Expr,
         hides: &dyn Fn(&Symbol) -> bool,
+        used: ClauseUse,
     ) -> Expr {
         let mut left = MAX_RANGE_FACTS;
-        self.expand_ranges_in(clause, hides, &mut left)
+        self.expand_ranges_in(clause, hides, &mut left, used)
     }
 
     fn expand_ranges_in(
@@ -43,26 +57,27 @@ impl<'a> TypeChecker<'a> {
         e: &Expr,
         hides: &dyn Fn(&Symbol) -> bool,
         left: &mut usize,
+        used: ClauseUse,
     ) -> Expr {
         match e {
             Expr::MethodCall(m) => self
-                .expand_range_quantifier(m, hides, left)
+                .expand_range_quantifier(m, hides, left, used)
                 .unwrap_or_else(|| e.clone()),
             Expr::LogicalOp(l) => {
                 let mut l = l.clone();
-                l.lhs = Box::new(self.expand_ranges_in(&l.lhs, hides, left));
-                l.rhs = Box::new(self.expand_ranges_in(&l.rhs, hides, left));
+                l.lhs = Box::new(self.expand_ranges_in(&l.lhs, hides, left, used));
+                l.rhs = Box::new(self.expand_ranges_in(&l.rhs, hides, left, used));
                 Expr::LogicalOp(l)
             }
             Expr::RelationalOp(r) => {
                 let mut r = r.clone();
-                r.lhs = Box::new(self.expand_ranges_in(&r.lhs, hides, left));
-                r.rhs = Box::new(self.expand_ranges_in(&r.rhs, hides, left));
+                r.lhs = Box::new(self.expand_ranges_in(&r.lhs, hides, left, used));
+                r.rhs = Box::new(self.expand_ranges_in(&r.rhs, hides, left, used));
                 Expr::RelationalOp(r)
             }
             Expr::UnaryOp(u) => {
                 let mut u = u.clone();
-                u.expr = Box::new(self.expand_ranges_in(&u.expr, hides, left));
+                u.expr = Box::new(self.expand_ranges_in(&u.expr, hides, left, used));
                 Expr::UnaryOp(u)
             }
             _ => e.clone(),
@@ -73,12 +88,14 @@ impl<'a> TypeChecker<'a> {
     /// `b - 1`, and `.any` as their `||`. A range whose ends are not constants, or that has more
     /// numbers than `left`, becomes the call `$all(a, b, v, body)` or `$any(a, b, v, body)`. `v`
     /// is a name that no variable can have, and each proof writes the call out for the numbers
-    /// that it reads. `None` for any other method call.
+    /// that it reads. A fact `all` that is written out keeps the call too. `None` for any other
+    /// method call.
     fn expand_range_quantifier(
         &self,
         m: &MethodCallExpr,
         hides: &dyn Fn(&Symbol) -> bool,
         left: &mut usize,
+        used: ClauseUse,
     ) -> Option<Expr> {
         let all = match m.method_name.as_ref() {
             "all" => true,
@@ -112,18 +129,57 @@ impl<'a> TypeChecker<'a> {
                         written: None,
                     });
                     let fact = substitute_bound_name(&f.body, var, &number, None)?;
-                    facts.push(self.expand_ranges_in(&fact, hides, left));
+                    facts.push(self.expand_ranges_in(&fact, hides, left, used));
                 }
                 let op = if all { LogicalOp::And } else { LogicalOp::Or };
-                return Some(join(facts, op, m.span));
+                let written = join(facts, op, m.span);
+                if !(all && used == ClauseUse::Fact) {
+                    return Some(written);
+                }
+                // A read at an index that is not a constant gets no fact from the numbers.
+                let Expr::FunctionCall(mut one) = self.one_range_fact(m, hides, &mut 0, used)?
+                else {
+                    return None;
+                };
+                one.name = WRITTEN_OUT.into();
+                return Some(join(
+                    vec![written, Expr::FunctionCall(one)],
+                    LogicalOp::And,
+                    m.span,
+                ));
             }
         }
+        self.one_range_fact(m, hides, left, used)
+    }
+
+    /// The range `m`, `range(a, b).all(| v : i64 | body)` or `.any`, as one fact: the call
+    /// `$all(a, b, v, body)` or `$any(a, b, v, body)`, with `v` a name that no variable can have.
+    fn one_range_fact(
+        &self,
+        m: &MethodCallExpr,
+        hides: &dyn Fn(&Symbol) -> bool,
+        left: &mut usize,
+        used: ClauseUse,
+    ) -> Option<Expr> {
+        let [Expr::Closure(f)] = &m.args[..] else {
+            return None;
+        };
+        let [(var, _)] = &f.params[..] else {
+            return None;
+        };
+        let Expr::FunctionCall(call) = &*m.base else {
+            return None;
+        };
         // The place of the closure makes the name: two closures of one clause are in two places.
         let bound = format!("$bound_{}_{}", f.span.line, f.span.column);
         let bound = Expr::Identifier(IdentifierExpr::new(bound.into(), f.span));
         let body = substitute_bound_name(&f.body, var, &bound, None)?;
-        let body = self.expand_ranges_in(&body, hides, left);
-        let name = if all { "$all" } else { "$any" };
+        let body = self.expand_ranges_in(&body, hides, left, used);
+        let name = if m.method_name.as_ref() == "all" {
+            "$all"
+        } else {
+            "$any"
+        };
         let args = vec![call.args[0].clone(), call.args[1].clone(), bound, body];
         Some(Expr::FunctionCall(FunctionCallExpr::by_the_compiler(
             name.into(),
@@ -136,7 +192,7 @@ impl<'a> TypeChecker<'a> {
     /// its ends are constants. So an error shows an invariant in its short form.
     pub(crate) fn invariants_with_ranges(&self, invariants: &[Expr]) -> Vec<Expr> {
         let hides = |name: &Symbol| self.lookup(name.as_ref()).is_some();
-        let write_out = |e: &Expr| self.expand_ranges_in(e, &hides, &mut 0);
+        let write_out = |e: &Expr| self.expand_ranges_in(e, &hides, &mut 0, ClauseUse::Goal);
         invariants.iter().map(write_out).collect()
     }
 
@@ -150,7 +206,11 @@ impl<'a> TypeChecker<'a> {
 
     /// The value of `e`, an end of a range, when it is a constant that fits an `i64`: a number,
     /// a module `const`, or `+`, `-`, `*` and casts of those.
-    fn constant_range_end(&self, e: &Expr, hides: &dyn Fn(&Symbol) -> bool) -> Option<i128> {
+    pub(crate) fn constant_range_end(
+        &self,
+        e: &Expr,
+        hides: &dyn Fn(&Symbol) -> bool,
+    ) -> Option<i128> {
         let value = match e {
             Expr::Number(n) if n.ty.as_ref().is_none_or(|t| !t.is_float()) => {
                 n.value.parse::<i128>().ok()?
@@ -203,29 +263,33 @@ fn substitute_bound_name(
             })
         }
         Expr::Identifier(_) | Expr::Number(_) => e.clone(),
-        Expr::BinaryOp(b) => {
-            let mut b = b.clone();
-            b.lhs = sub(&b.lhs)?;
-            b.rhs = sub(&b.rhs)?;
-            Expr::BinaryOp(b)
-        }
-        Expr::RelationalOp(r) => {
-            let mut r = r.clone();
-            r.lhs = sub(&r.lhs)?;
-            r.rhs = sub(&r.rhs)?;
-            Expr::RelationalOp(r)
-        }
-        Expr::LogicalOp(l) => {
-            let mut l = l.clone();
-            l.lhs = sub(&l.lhs)?;
-            l.rhs = sub(&l.rhs)?;
-            Expr::LogicalOp(l)
-        }
-        Expr::UnaryOp(u) => {
-            let mut u = u.clone();
-            u.expr = sub(&u.expr)?;
-            Expr::UnaryOp(u)
-        }
+        // Each operator is built from its new operands. A clone of the old one would copy the
+        // whole tree under it at each level, and a long `||` of guards would take quadratic time.
+        Expr::BinaryOp(b) => Expr::BinaryOp(BinaryOpExpr {
+            lhs: sub(&b.lhs)?,
+            op: b.op.clone(),
+            rhs: sub(&b.rhs)?,
+            span: b.span,
+            operand_ty: b.operand_ty.clone(),
+        }),
+        Expr::RelationalOp(r) => Expr::RelationalOp(RelationalOpExpr {
+            lhs: sub(&r.lhs)?,
+            op: r.op.clone(),
+            rhs: sub(&r.rhs)?,
+            span: r.span,
+            operand_ty: r.operand_ty.clone(),
+        }),
+        Expr::LogicalOp(l) => Expr::LogicalOp(LogicalOpExpr {
+            lhs: sub(&l.lhs)?,
+            op: l.op.clone(),
+            rhs: sub(&l.rhs)?,
+            span: l.span,
+        }),
+        Expr::UnaryOp(u) => Expr::UnaryOp(UnaryOpExpr {
+            op: u.op.clone(),
+            expr: sub(&u.expr)?,
+            span: u.span,
+        }),
         Expr::AsCast(c) => {
             let mut c = c.clone();
             c.expr = sub(&c.expr)?;
@@ -313,9 +377,12 @@ fn is_the_name(e: &Expr, var: &Symbol) -> bool {
 }
 
 /// A range that the checker could not write out, `$all(a, b, v, c)` or `$any(a, b, v, c)`: `c`
-/// holds for each `v` from `a` up to `b - 1`, or for one of them.
+/// holds for each `v` from `a` up to `b - 1`, or for one of them. Or a fact `all` with constant
+/// ends that the checker also wrote out, `$all_written_out(a, b, v, c)`.
 pub(crate) struct Quantifier<'e> {
     pub(crate) all: bool,
+    /// The facts hold `c` for each number already, so a constant number adds nothing.
+    pub(crate) written_out: bool,
     pub(crate) at: &'e Expr,
     pub(crate) end: &'e Expr,
     pub(crate) var: &'e Symbol,
@@ -328,7 +395,7 @@ pub(crate) fn quantifier(e: &Expr) -> Option<Quantifier<'_>> {
         return None;
     };
     let all = match c.name.as_ref() {
-        "$all" => true,
+        "$all" | WRITTEN_OUT => true,
         "$any" => false,
         _ => return None,
     };
@@ -337,6 +404,7 @@ pub(crate) fn quantifier(e: &Expr) -> Option<Quantifier<'_>> {
     };
     Some(Quantifier {
         all,
+        written_out: c.name.as_ref() == WRITTEN_OUT,
         at,
         end,
         var: &var.name,
@@ -406,28 +474,38 @@ impl Quantifier<'_> {
 
     /// The numbers at which the element reads `reads` of a query ask for the body: for a read
     /// `a[e]` of a base that the body reads at `v` or at `v as T`. The start of the range is one
-    /// too, for a body that reads no element at `v`.
+    /// too, for a body that reads no element at `v`. A range that the checker wrote out needs
+    /// only the reads at an index that is not a number.
     pub(crate) fn candidates(&self, reads: &[(Expr, Expr)]) -> Vec<Candidate> {
         let mut shapes = Vec::new();
         element_reads(self.body, &mut shapes, Some(self.var));
-        let mut out = vec![Candidate {
-            int: self.at.clone(),
-            index: None,
-        }];
+        let mut out = Vec::new();
+        if !self.written_out {
+            out.push(Candidate {
+                int: self.at.clone(),
+                index: None,
+            });
+        }
+        // Two reads of one base are at two places in the source, so the text compares them. A
+        // cast in an index changes the text, as in the row `a[i as usize]` for the read `a[i]`.
+        // Each instance of a range is true, so a match without the casts only adds instances.
+        let text = |base: &Expr| crate::hir::prover::to_source(&without_index_casts(base));
         for (base, index) in &shapes {
-            // Two reads of one base are at two places in the source, so the text compares them.
-            let Some(base) = crate::hir::prover::to_source(base) else {
+            let Some(base) = text(base) else {
                 continue;
             };
-            let same_base =
-                |(b, _): &&(Expr, Expr)| crate::hir::prover::to_source(b).as_ref() == Some(&base);
+            let same_base = |(b, _): &&(Expr, Expr)| text(b).as_ref() == Some(&base);
             for (_, read) in reads.iter().filter(same_base) {
+                if self.written_out && is_a_number(read) {
+                    continue;
+                }
+                let cast = matches!(index, Expr::AsCast(c) if is_the_name(&c.expr, self.var));
                 let candidate = match index {
                     Expr::Identifier(_) => Candidate {
                         int: read.clone(),
                         index: None,
                     },
-                    _ => Candidate {
+                    _ if cast => Candidate {
                         int: Expr::AsCast(AsCastExpr {
                             expr: Box::new(read.clone()),
                             target_ty: Type::Scalar(ElementType::I64),
@@ -436,6 +514,10 @@ impl Quantifier<'_> {
                         }),
                         index: Some(read.clone()),
                     },
+                    _ => match number_at_an_affine_index(index, read, self.var) {
+                        Some(int) => Candidate { int, index: None },
+                        None => continue,
+                    },
                 };
                 if !out.contains(&candidate) {
                     out.push(candidate);
@@ -443,6 +525,117 @@ impl Quantifier<'_> {
             }
         }
         out
+    }
+}
+
+/// `e` with no cast in the index of an element read: `a[i][j]` for `a[i as usize][j as usize]`.
+fn without_index_casts(e: &Expr) -> Expr {
+    match e {
+        Expr::IndexAccess(i) => {
+            let mut index = &*i.index;
+            while let Expr::AsCast(c) = index {
+                index = &c.expr;
+            }
+            let mut i = i.clone();
+            i.base = Box::new(without_index_casts(&i.base));
+            i.index = Box::new(index.clone());
+            Expr::IndexAccess(i)
+        }
+        Expr::MemberAccess(m) => {
+            let mut m = m.clone();
+            m.base = Box::new(without_index_casts(&m.base));
+            Expr::MemberAccess(m)
+        }
+        _ => e.clone(),
+    }
+}
+
+/// The index `e` as a sum of numbers times atoms, plus a number: `16 * (g as usize) + 5` is
+/// `16` times the atom `g as usize`, plus 5. An atom is a part that is not a number, `+`, `-`, or
+/// `*` by a number. `None` for an index with no such form.
+fn linear(e: &Expr) -> Option<(Vec<(Expr, i128)>, i128)> {
+    match e {
+        Expr::Number(n) => Some((Vec::new(), n.value.parse::<i128>().ok()?)),
+        Expr::AsCast(c) if is_a_number(&c.expr) => linear(&c.expr),
+        Expr::BinaryOp(b) => {
+            let (lhs, c1) = linear(&b.lhs)?;
+            let (rhs, c2) = linear(&b.rhs)?;
+            let scaled = |atoms: Vec<(Expr, i128)>, k: i128| {
+                atoms
+                    .into_iter()
+                    .map(|(a, n)| Some((a, n.checked_mul(k)?)))
+                    .collect::<Option<Vec<_>>>()
+            };
+            match b.op {
+                crate::syntax::BinaryOp::Add => {
+                    Some((lhs.into_iter().chain(rhs).collect(), c1.checked_add(c2)?))
+                }
+                crate::syntax::BinaryOp::Sub => {
+                    let rhs = scaled(rhs, -1)?;
+                    Some((lhs.into_iter().chain(rhs).collect(), c1.checked_sub(c2)?))
+                }
+                crate::syntax::BinaryOp::Mul if lhs.is_empty() => {
+                    Some((scaled(rhs, c1)?, c1.checked_mul(c2)?))
+                }
+                crate::syntax::BinaryOp::Mul if rhs.is_empty() => {
+                    Some((scaled(lhs, c2)?, c1.checked_mul(c2)?))
+                }
+                // `128 / 16` of a const parameter: a number when the division is exact.
+                crate::syntax::BinaryOp::Div
+                    if lhs.is_empty() && rhs.is_empty() && c2 != 0 && c1 % c2 == 0 =>
+                {
+                    Some((Vec::new(), c1 / c2))
+                }
+                _ => Some((vec![(e.clone(), 1)], 0)),
+            }
+        }
+        _ => Some((vec![(e.clone(), 1)], 0)),
+    }
+}
+
+/// The index `e` as `a` times `v` or `v as T`, plus `c`, with `a` not 0: `16 * (g as usize) + 5`.
+/// The atom is `v` or the cast.
+fn affine_in(e: &Expr, v: &Symbol) -> Option<(Expr, i128, i128)> {
+    let (atoms, c) = linear(e)?;
+    let [(atom, a)] = &atoms[..] else {
+        return None;
+    };
+    let of_v = is_the_name(atom, v) || matches!(atom, Expr::AsCast(x) if is_the_name(&x.expr, v));
+    (of_v && *a != 0).then(|| (atom.clone(), *a, c))
+}
+
+/// The number of `v` at which `shape`, an index such as `16 * (v as usize) + 5`, is the index
+/// `read`: `w` for a read `16 * (w as usize) + 5`, or `(n - 5) / 16` for a number `n` that 16
+/// divides after the 5 is taken away.
+fn number_at_an_affine_index(shape: &Expr, read: &Expr, v: &Symbol) -> Option<Expr> {
+    let (atom, a, c) = affine_in(shape, v)?;
+    let (atoms, n) = linear(read)?;
+    match &atoms[..] {
+        [] => ((n - c) % a == 0).then(|| {
+            Expr::Number(NumberExpr {
+                value: ((n - c) / a).to_string().into(),
+                ty: Some(ElementType::I64),
+                span: Span::default(),
+                written: None,
+            })
+        }),
+        [(r, ra)] if *ra == a && n == c => match (&atom, r) {
+            (Expr::AsCast(s), Expr::AsCast(r)) if s.target_ty == r.target_ty => {
+                Some((*r.expr).clone())
+            }
+            (Expr::Identifier(_), r) => Some(r.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether `e` is a number, or a cast of one, as `5 as usize`.
+fn is_a_number(e: &Expr) -> bool {
+    match e {
+        Expr::Number(_) => true,
+        Expr::AsCast(c) => is_a_number(&c.expr),
+        _ => false,
     }
 }
 
@@ -475,6 +668,68 @@ fn guarded(unless: &Expr, e: Expr) -> Expr {
     }
 }
 
+/// The value of a fact when comparisons of two numbers in it decide it.
+pub(crate) enum Decided {
+    Value(bool),
+    /// The fact with each comparison of two numbers left out where its value allows.
+    Open(Box<Expr>),
+}
+
+/// `e` with each comparison of two numbers replaced by its value. After writes to a tensor at
+/// numbers, a range over it holds `k == 0 || k == 1 || ..`, and each number of the range makes
+/// all of these but one false.
+pub(crate) fn decide(e: Expr) -> Decided {
+    use Decided::{Open, Value};
+    match e {
+        Expr::LogicalOp(l) => {
+            let LogicalOpExpr { lhs, op, rhs, span } = l;
+            let or = op == LogicalOp::Or;
+            let (lhs, rhs) = (decide(*lhs), decide(*rhs));
+            // `true || x` is true, and `false && x` is false.
+            if [&lhs, &rhs]
+                .iter()
+                .any(|d| matches!(d, Value(v) if *v == or))
+            {
+                return Value(or);
+            }
+            match (lhs, rhs) {
+                // `false || x` and `true && x` are `x`.
+                (Value(_), other) | (other, Value(_)) => other,
+                (Open(lhs), Open(rhs)) => Open(Box::new(Expr::LogicalOp(LogicalOpExpr {
+                    lhs,
+                    op,
+                    rhs,
+                    span,
+                }))),
+            }
+        }
+        Expr::UnaryOp(u) if u.op == UnaryOp::Not => match decide(*u.expr) {
+            Value(v) => Value(!v),
+            Open(e) => Open(Box::new(not(*e))),
+        },
+        Expr::RelationalOp(r) => {
+            let number = |e: &Expr| match e {
+                Expr::Number(n) if n.ty.as_ref().is_none_or(|t| !t.is_float()) => {
+                    n.value.parse::<i128>().ok()
+                }
+                _ => None,
+            };
+            match (number(&r.lhs), number(&r.rhs)) {
+                (Some(a), Some(b)) => Value(match r.op {
+                    RelationalOp::Eq => a == b,
+                    RelationalOp::NotEq => a != b,
+                    RelationalOp::Lt => a < b,
+                    RelationalOp::Le => a <= b,
+                    RelationalOp::Gt => a > b,
+                    RelationalOp::Ge => a >= b,
+                }),
+                _ => Open(Box::new(Expr::RelationalOp(r))),
+            }
+        }
+        e => Open(Box::new(e)),
+    }
+}
+
 fn not(e: Expr) -> Expr {
     Expr::UnaryOp(UnaryOpExpr {
         op: UnaryOp::Not,
@@ -484,17 +739,23 @@ fn not(e: Expr) -> Expr {
 }
 
 /// Pushes onto `out` each element read `a[i]` of `e` outside a quantifier, as `(a, i)`. With
-/// `var`, only the reads whose index is `var` or `var as T`. Without it, only the reads whose
-/// index names no variable of a quantifier.
+/// `var`, only the reads whose index is `var` or `var as T`, also in the body of a quantifier,
+/// as `a[k]` in `$all(0, n, l, a[k][l] == 0)` for `k`. Without it, only the reads whose index
+/// names no variable of a quantifier.
 pub(crate) fn element_reads(e: &Expr, out: &mut Vec<(Expr, Expr)>, var: Option<&Symbol>) {
     let mut more = |x: &Expr| element_reads(x, out, var);
     match e {
-        _ if quantifier(e).is_some() => {}
+        _ if quantifier(e).is_some() => {
+            if let (Some(_), Some(q)) = (var, quantifier(e)) {
+                more(q.body);
+            }
+        }
         Expr::IndexAccess(i) => {
             let wanted = match var {
                 Some(v) => {
                     is_the_name(&i.index, v)
                         || matches!(&*i.index, Expr::AsCast(c) if is_the_name(&c.expr, v))
+                        || affine_in(&i.index, v).is_some()
                 }
                 None => !names_a_bound_variable(&i.index),
             };
@@ -582,6 +843,69 @@ mod tests {
 
     fn name(n: &str) -> Expr {
         Expr::Identifier(IdentifierExpr::new(n.into(), Span::default()))
+    }
+
+    fn number(n: &str, ty: ElementType) -> Expr {
+        Expr::Number(NumberExpr::new(n.to_string(), Some(ty), Span::default()))
+    }
+
+    fn compare(lhs: Expr, op: RelationalOp, rhs: Expr) -> Expr {
+        Expr::RelationalOp(RelationalOpExpr {
+            lhs: Box::new(lhs),
+            op,
+            rhs: Box::new(rhs),
+            span: Span::default(),
+            operand_ty: None,
+        })
+    }
+
+    fn logical(lhs: Expr, op: LogicalOp, rhs: Expr) -> Expr {
+        Expr::LogicalOp(LogicalOpExpr {
+            lhs: Box::new(lhs),
+            op,
+            rhs: Box::new(rhs),
+            span: Span::default(),
+        })
+    }
+
+    /// The source of `e` after `decide`, or `true` and `false` for a value.
+    fn decided(e: Expr) -> String {
+        match decide(e) {
+            Decided::Value(v) => v.to_string(),
+            Decided::Open(e) => crate::hir::prover::to_source(&e).unwrap(),
+        }
+    }
+
+    #[test]
+    fn comparisons_of_two_numbers_decide_a_fact() {
+        use LogicalOp::{And, Or};
+        use RelationalOp::{Eq, Ge, Le, Lt, NotEq};
+        let int = |n| number(n, ElementType::I64);
+        let fact = || compare(name("r"), Eq, name("t"));
+        // An instance at 5 after a write at 0, and after a write at 5.
+        let guard = |w| compare(int("5"), Eq, int(w));
+        assert_eq!(decided(logical(guard("0"), Or, fact())), "r == t");
+        assert_eq!(decided(logical(guard("5"), Or, fact())), "true");
+        // The range `0..128` holds 5 and not 200.
+        let in_range = |k| {
+            let at = compare(int("0"), Le, int(k));
+            not(logical(at, And, compare(int(k), Lt, int("128"))))
+        };
+        assert_eq!(decided(logical(in_range("5"), Or, fact())), "r == t");
+        assert_eq!(decided(logical(in_range("200"), Or, fact())), "true");
+        assert_eq!(
+            decided(logical(compare(int("3"), NotEq, int("3")), And, fact())),
+            "false"
+        );
+        assert_eq!(
+            decided(logical(compare(int("4"), Ge, int("4")), And, fact())),
+            "r == t"
+        );
+        // A name or a float stays.
+        let i_in_range = logical(compare(int("0"), Le, name("i")), And, fact());
+        assert_eq!(decided(i_in_range), "(0 <= i) && (r == t)");
+        let float = || number("1.0", ElementType::F32);
+        assert_eq!(decided(compare(float(), Eq, float())), "1.0 == 1.0");
     }
 
     #[test]

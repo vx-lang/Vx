@@ -1,0 +1,33 @@
+//===- a_range_with_a_variable_end_past_the_last_row_stops_the_program_with_bounds_checks.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `rows(&q, a, b)` makes the view `q[a..b]` of a tensor with 6 rows. The first call has rows 1
+// to 5. The second call ends at 7, past the last row.
+//
+// With `-fbounds-checks`, the second view stops the program with an error, at -O0 and at -O2.
+//
+// Default code generator only: the legacy one refuses a range index with an error message.
+//
+// REQUIRES: flat-codegen
+// RUN: not vxc %s -fbounds-checks 2>&1 | FileCheck %s
+// RUN: not vxc %s -fbounds-checks -O2 2>&1 | FileCheck %s
+//
+// CHECK: {{^}}rows 1 to 6: 5{{$}}
+// CHECK-NEXT: {{^}}index out of bounds: an index is outside the shape of the tensor{{$}}
+// CHECK-NOT: rows 2 to 7
+
+fn rows(q : &Tensor<i32, [6, 2]>, a : i64, b : i64) -> i32 {
+  let r = q[a..b];
+  return r.extent(0);
+}
+
+fn main() -> i32 {
+  let q = Tensor<i32, [6, 2]>::fill(5);
+  println!("rows 1 to 6: {}", rows(&q, 1, 6));
+  println!("rows 2 to 7: {}", rows(&q, 2, 7));
+  return 0;
+}

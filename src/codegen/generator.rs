@@ -2315,6 +2315,21 @@ impl<'c> MeliorGenerator<'c> {
         Ok(block)
     }
 
+    /// Generate a block's last expression, then run the drops waiting for its value. A
+    /// statement inside the expression, in an `if` for example, must not run them.
+    pub(crate) fn generate_block_value(
+        &mut self,
+        expr: &Expr,
+        block: melior::ir::BlockRef<'c, 'c>,
+    ) -> Result<(Value<'c, 'c>, Type<'c>, melior::ir::BlockRef<'c, 'c>), LowerError> {
+        let waiting = std::mem::take(&mut self.queued_drops);
+        let generated = self.generate_expr(expr, block);
+        self.queued_drops.extend(waiting);
+        let (val, ty, block) = generated?;
+        let block = self.run_queued_drops(block)?;
+        Ok((val, ty, block))
+    }
+
     fn generate_statement_inner(
         &mut self,
         stmt: &Statement,

@@ -215,12 +215,31 @@ fn a_variable_that_the_checker_added_gets_the_next_id() {
            return t + x;
          }",
     );
-    give_new_ids(&mut f);
+    let first_new = f.locals.len();
+    give_new_ids(&mut f, first_new);
     use LocalKind::*;
     assert_eq!(names(&f), [("x", Param), ("t", Let)]);
     // The use of `t` written before the `let` existed finds it now. The checker's use of the
     // parameter keeps no ID: only the uses of a new variable get one.
     assert_eq!(uses(&f), [("x".to_string(), None), u("t", 1), u("x", 0)]);
+    check_locals(&mut f);
+}
+
+#[test]
+fn a_use_of_a_variable_that_the_checker_numbered_gets_its_id() {
+    let mut f = with_a_new_let(
+        "fn f(x : i64) -> i64 {
+           return t;
+         }",
+    );
+    // The checker gave the `let` an ID when it declared the variable.
+    let first_new = f.locals.len();
+    let Statement::LetDecl(t) = &mut f.body[0] else {
+        panic!("the first statement is the new `let`");
+    };
+    t.local = Some(add_local(&mut f.locals, "t", LocalKind::Let));
+    give_new_ids(&mut f, first_new);
+    assert_eq!(uses(&f), [("x".to_string(), None), u("t", 1)]);
     check_locals(&mut f);
 }
 
@@ -326,4 +345,26 @@ fn moving_the_uses_reaches_a_drop_and_the_value_of_a_break() {
         Some(LocalId(7)),
         "the value of the break"
     );
+}
+
+#[test]
+fn a_variable_of_the_caller_that_the_signature_names_is_a_local_of_the_body() {
+    // The body of a generic function after the checker checked it for a caller that has
+    // variables `n` and `m`. The parameter `m` hides the caller's `m`.
+    let mut f = numbered(
+        "fn wrap(v : Tensor<f32, [n]>, m : i64) -> i64 {
+           return n + m;
+         }",
+    );
+    let first_new = f.locals.len();
+    let n = f.caller_dimension_local(&"n".into());
+    f.caller_dimension_local(&"m".into());
+    assert_eq!(
+        f.caller_dimension_local(&"n".into()),
+        n,
+        "one local for each name"
+    );
+    give_new_ids(&mut f, first_new);
+    assert_eq!(uses(&f), [u("n", 2), u("m", 1)]);
+    check_locals(&mut f);
 }

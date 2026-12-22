@@ -291,6 +291,22 @@ Vec<T> {
     return 0;
   }
 
+  /// Swap the elements at `i` and `j`. It moves them, so it clones and drops nothing.
+  ///
+  /// # Panics
+  ///
+  /// As `get_ref` does, when `i` or `j` is out of range.
+  pub fn swap(self : &mut Vec<T>, i : i32, j : i32) -> void {
+    vec_check_index(i as i64, self.len as i64);
+    vec_check_index(j as i64, self.len as i64);
+    if i == j {
+      return;
+    }
+    let first : T = unsafe { vec_take(self.data, i) };
+    let second : T = unsafe { vec_take(self.data, j) };
+    unsafe { self.data[i] = second; self.data[j] = first; }
+  }
+
   /// How many elements are in the vector, which is not its capacity.
   pub fn len(self : &Vec<T>) -> i32
   ensures return == self.len
