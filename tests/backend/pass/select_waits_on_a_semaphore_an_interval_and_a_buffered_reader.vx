@@ -106,7 +106,7 @@ fn interval_step() -> void {
   let done = when_done(&limit);
   let before = Instant::now();
   let _due = ticks.tick();
-  let waited = Instant::now().ns - before.ns;
+  let waited = Instant::now().as_nanos_i64() - before.as_nanos_i64();
   if waited < 50000000 {
     println!("interval: select3 gave {}{}, and tick did not wait", i, done);
   } else {

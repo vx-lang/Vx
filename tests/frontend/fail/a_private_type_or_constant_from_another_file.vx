@@ -8,7 +8,8 @@
 // A struct, an enum, a trait or a constant with no level is private to its file, as a function
 // is. A `pkg` one is visible to each file of its package. `inside.vx` is in the package `shapes`,
 // so it can name the `pkg` items of `shapes.vx`, but not the private ones. `main.vx` is in the
-// program, so it can name only the `pub` items. A name that a macro of `shapes.vx` writes has the
+// program, so it can name only the `pub` items. The field `x` of `Corner` is private, and its uses
+// get no error of their own where `Corner` gets one. A name that a macro of `shapes.vx` writes has the
 // privileges of `shapes.vx`. A normal compile and a parallel compile (`-j`) give the same errors.
 // `ok.vx` names only `pub` items, and runs.
 //
@@ -35,11 +36,11 @@
 
 //--- shapes/shapes.vx
 pub struct Square {
-  side : i64,
+  pub side : i64,
 }
 
 pkg struct Circle {
-  radius : i64,
+  pub radius : i64,
 }
 
 struct Corner {

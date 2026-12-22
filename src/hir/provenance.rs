@@ -931,7 +931,7 @@ impl<'a> ProvWalk<'a> {
 
     fn bind(&mut self, pattern: &Pattern, v: Prov) {
         match pattern {
-            Pattern::Identifier(name) => self.assign(name.as_ref(), v, None),
+            Pattern::Identifier(name, _) => self.assign(name.as_ref(), v, None),
             Pattern::EnumVariant {
                 payload: Some(parts),
                 ..

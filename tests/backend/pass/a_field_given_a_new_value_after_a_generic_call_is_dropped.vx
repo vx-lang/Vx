@@ -1,0 +1,74 @@
+//===- a_field_given_a_new_value_after_a_generic_call_is_dropped.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not='{{^}}drop '
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not='{{^}}drop '
+//
+// `main` moves `k.d` out, and then gives it a new value, which the drop of `k` frees. Between
+// the two, the first call of `g` checks its body, which moves a field `k.d` of its own `k`. That
+// field holds a `&mut` and has nothing to drop. What `g` notes about its `k.d` must not change
+// what `main` knows about its own `k.d`.
+
+struct Noisy {
+  n : i64,
+}
+
+impl Drop for Noisy {
+  fn drop(self : &mut Noisy) -> void {
+    println!("drop {}", self.n);
+  }
+}
+
+struct K {
+  d : Noisy,
+}
+
+struct B {
+  r : &mut i64,
+}
+
+struct A {
+  d : B,
+}
+
+fn eat(n : Noisy) -> i64 {
+  return n.n;
+}
+
+fn take(b : B) -> &mut i64 {
+  return b.r;
+}
+
+fn g<T>(t : T) -> T {
+  let mut y = 1i64;
+  let k = A {
+    d : B {
+      r : &mut y
+    }
+  };
+  let m = take(k.d);
+  *m = 2;
+  return t;
+}
+
+// CHECK: {{^}}drop 1{{$}}
+// CHECK-NEXT: {{^}}1 5{{$}}
+// CHECK-NEXT: {{^}}drop 2{{$}}
+fn main() -> i32 {
+  let mut k = K {
+    d : Noisy {
+      n : 1
+    }
+  };
+  let a = eat(k.d);
+  let b = g(5i64);
+  k.d = Noisy {
+    n : 2
+  };
+  println!("{} {}", a, b);
+  return 0;
+}

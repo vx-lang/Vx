@@ -9,7 +9,8 @@
 // functions of `pack.vx` on each group of coefficients. The prover checks the `requires` of each
 // call. Barrett reduction gives each coefficient in [0, q), which Compress_d and ByteEncode_12
 // need. Compress_d gives a value below 2^d, which ByteEncode_d needs. A byte is below 256, which
-// ByteDecode_d needs. No loop branches on a coefficient or a byte.
+// ByteDecode_d needs. The `ensures` of each decode function gives the range of each coefficient
+// that it writes. No loop branches on a coefficient or a byte.
 //
 // A coefficient of a polynomial is an i16 with any value, and the encode functions reduce it
 // modulo q first. tests/frontend/pass/packages/vx_pqc_poly.vx compares each function with FIPS
@@ -17,6 +18,7 @@
 //===----------------------------------------------------------------------===//
 
 import core::convert;
+import core::iter;
 import vx_pqc::field;
 import vx_pqc::pack;
 
@@ -33,8 +35,10 @@ pub fn poly_to_bytes(a : &Tensor<i16, [256]>, r : &mut Tensor<u8, [384]>) -> voi
 }
 
 /// ByteDecode_12 of 384 bytes, before the reduction modulo q: each coefficient is below 4096.
-pub fn poly_from_bytes(a : &Tensor<u8, [384]>, r : &mut Tensor<i16, [256]>) -> void {
-  for g in 0..128 {
+pub fn poly_from_bytes(a : &Tensor<u8, [384]>, r : &mut Tensor<i16, [256]>) -> void
+ensures range(0, 256).all(| j : i64 | 0i16 <= r[j as usize] && r[j as usize] < 4096i16) {
+  for g in 0..128
+  invariant range(0, 2 * g as i64).all(| j : i64 | 0i16 <= r[j as usize] && r[j as usize] < 4096i16) {
     let b0 = u32::from(a[3 * g]);
     let b1 = u32::from(a[3 * g + 1]);
     let b2 = u32::from(a[3 * g + 2]);
@@ -55,8 +59,10 @@ pub fn poly_compress_4(a : &Tensor<i16, [256]>, r : &mut Tensor<u8, [128]>) -> v
 }
 
 /// Decompress_4 of ByteDecode_4 of 128 bytes: each coefficient is in [0, q).
-pub fn poly_decompress_4(a : &Tensor<u8, [128]>, r : &mut Tensor<i16, [256]>) -> void {
-  for g in 0..128 {
+pub fn poly_decompress_4(a : &Tensor<u8, [128]>, r : &mut Tensor<i16, [256]>) -> void
+ensures range(0, 256).all(| j : i64 | 0i16 <= r[j as usize] && r[j as usize] < 3329i16) {
+  for g in 0..128
+  invariant range(0, 2 * g as i64).all(| j : i64 | 0i16 <= r[j as usize] && r[j as usize] < 3329i16) {
     let b0 = u32::from(a[g]);
     r[2 * g] = decompress_4(decode_4_coefficient_0(b0)) as i16;
     r[2 * g + 1] = decompress_4(decode_4_coefficient_1(b0)) as i16;
@@ -85,8 +91,10 @@ pub fn poly_compress_5(a : &Tensor<i16, [256]>, r : &mut Tensor<u8, [160]>) -> v
 }
 
 /// Decompress_5 of ByteDecode_5 of 160 bytes: each coefficient is in [0, q).
-pub fn poly_decompress_5(a : &Tensor<u8, [160]>, r : &mut Tensor<i16, [256]>) -> void {
-  for g in 0..32 {
+pub fn poly_decompress_5(a : &Tensor<u8, [160]>, r : &mut Tensor<i16, [256]>) -> void
+ensures range(0, 256).all(| j : i64 | 0i16 <= r[j as usize] && r[j as usize] < 3329i16) {
+  for g in 0..32
+  invariant range(0, 8 * g as i64).all(| j : i64 | 0i16 <= r[j as usize] && r[j as usize] < 3329i16) {
     let b0 = u32::from(a[5 * g]);
     let b1 = u32::from(a[5 * g + 1]);
     let b2 = u32::from(a[5 * g + 2]);
@@ -121,8 +129,10 @@ pub fn poly_compress_10(a : &Tensor<i16, [256]>, r : &mut Tensor<u8, [320]>) -> 
 }
 
 /// Decompress_10 of ByteDecode_10 of 320 bytes: each coefficient is in [0, q).
-pub fn poly_decompress_10(a : &Tensor<u8, [320]>, r : &mut Tensor<i16, [256]>) -> void {
-  for g in 0..64 {
+pub fn poly_decompress_10(a : &Tensor<u8, [320]>, r : &mut Tensor<i16, [256]>) -> void
+ensures range(0, 256).all(| j : i64 | 0i16 <= r[j as usize] && r[j as usize] < 3329i16) {
+  for g in 0..64
+  invariant range(0, 4 * g as i64).all(| j : i64 | 0i16 <= r[j as usize] && r[j as usize] < 3329i16) {
     let b0 = u32::from(a[5 * g]);
     let b1 = u32::from(a[5 * g + 1]);
     let b2 = u32::from(a[5 * g + 2]);
@@ -163,8 +173,10 @@ pub fn poly_compress_11(a : &Tensor<i16, [256]>, r : &mut Tensor<u8, [352]>) -> 
 }
 
 /// Decompress_11 of ByteDecode_11 of 352 bytes: each coefficient is in [0, q).
-pub fn poly_decompress_11(a : &Tensor<u8, [352]>, r : &mut Tensor<i16, [256]>) -> void {
-  for g in 0..32 {
+pub fn poly_decompress_11(a : &Tensor<u8, [352]>, r : &mut Tensor<i16, [256]>) -> void
+ensures range(0, 256).all(| j : i64 | 0i16 <= r[j as usize] && r[j as usize] < 3329i16) {
+  for g in 0..32
+  invariant range(0, 8 * g as i64).all(| j : i64 | 0i16 <= r[j as usize] && r[j as usize] < 3329i16) {
     let b0 = u32::from(a[11 * g]);
     let b1 = u32::from(a[11 * g + 1]);
     let b2 = u32::from(a[11 * g + 2]);
@@ -189,8 +201,10 @@ pub fn poly_decompress_11(a : &Tensor<u8, [352]>, r : &mut Tensor<i16, [256]>) -
 }
 
 /// The message of 32 bytes as a polynomial: Decompress_1 of ByteDecode_1.
-pub fn poly_from_msg(a : &Tensor<u8, [32]>, r : &mut Tensor<i16, [256]>) -> void {
-  for g in 0..32 {
+pub fn poly_from_msg(a : &Tensor<u8, [32]>, r : &mut Tensor<i16, [256]>) -> void
+ensures range(0, 256).all(| j : i64 | 0i16 <= r[j as usize] && r[j as usize] < 3329i16) {
+  for g in 0..32
+  invariant range(0, 8 * g as i64).all(| j : i64 | 0i16 <= r[j as usize] && r[j as usize] < 3329i16) {
     let b0 = u32::from(a[g]);
     r[8 * g] = decompress_1(decode_1_coefficient_0(b0)) as i16;
     r[8 * g + 1] = decompress_1(decode_1_coefficient_1(b0)) as i16;

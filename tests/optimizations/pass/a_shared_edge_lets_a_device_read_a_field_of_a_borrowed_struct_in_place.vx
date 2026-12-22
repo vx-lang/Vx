@@ -55,7 +55,7 @@
 //
 // In `field_in_place` and `owned_field_in_place`, the two transfers are of `out`, to the GPU and
 // back.
-// FIELD-LABEL: llvm.func hidden @field_in_place(
+// FIELD-LABEL: llvm.func internal @field_in_place(
 // FIELD: %[[FIVE:[0-9]+]] = llvm.mlir.constant(5 : i32) : i32
 // FIELD-NOT: llvm.func
 // FIELD: llvm.call @vx_plugin_alloc_and_transfer(
@@ -66,7 +66,7 @@
 // FIELD: llvm.call @vx_plugin_control(%[[FIVE]],
 // FIELD-NEXT: llvm.return
 //
-// OWNED-LABEL: llvm.func hidden @owned_field_in_place(
+// OWNED-LABEL: llvm.func internal @owned_field_in_place(
 // OWNED: %[[FIVE:[0-9]+]] = llvm.mlir.constant(5 : i32) : i32
 // OWNED-NOT: llvm.func
 // OWNED: llvm.call @vx_plugin_alloc_and_transfer(
@@ -77,7 +77,7 @@
 // OWNED: llvm.call @vx_plugin_control(%[[FIVE]],
 // OWNED-NEXT: llvm.return
 //
-// GPU-LABEL: llvm.func hidden @gpu_field_to_cpu(
+// GPU-LABEL: llvm.func internal @gpu_field_to_cpu(
 // GPU: %[[SIX:[0-9]+]] = llvm.mlir.constant(6 : i32) : i32
 // GPU-NOT: llvm.func
 // GPU: llvm.call @vx_plugin_control(%[[SIX]],

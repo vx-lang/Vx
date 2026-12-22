@@ -15,7 +15,7 @@
 // CHECK-NOT: call {{.*}}Box::new
 // CHECK: {{^}}}
 // COLD-LABEL: define {{.*}} @make_tree(
-// COLD: call void @box_out_of_memory(
+// COLD: call {{.*}}void @box_out_of_memory(
 import std::box;
 
 struct Node {

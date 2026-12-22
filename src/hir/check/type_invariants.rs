@@ -42,16 +42,27 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// The file name of the module of `decl`, for a message.
-    fn module_file_name(decl: &StructDecl) -> String {
+    pub(crate) fn module_file_name(decl: &StructDecl) -> String {
         let file = decl.place.file.as_deref().unwrap_or("its module");
         let name = std::path::Path::new(file).file_name();
         name.map_or(file.to_string(), |n| n.to_string_lossy().into_owned())
     }
 
     /// E8014 when `place` is a field of a type with an invariant, at any depth, and another
-    /// module declares the type. `change` says what changes the place, as in "this assignment
-    /// changes".
+    /// module declares the type. E5007 when the level of such a field to change does not reach
+    /// this code. `change` says what changes the place, as in "this assignment changes".
     pub(crate) fn check_field_change(&mut self, place: &Expr, change: &str) {
+        self.field_change(place, change, true)
+    }
+
+    /// E8014 when a move takes `place` out of a value of a type with an invariant of another
+    /// module. A move reads the field and does not change it, so the level to change does not
+    /// matter.
+    pub(crate) fn check_field_move(&mut self, place: &Expr) {
+        self.field_change(place, "this move leaves no value in", false)
+    }
+
+    fn field_change(&mut self, place: &Expr, change: &str, levels: bool) {
         if self.speculating {
             return;
         }
@@ -60,6 +71,22 @@ impl<'a> TypeChecker<'a> {
             match place {
                 Expr::MemberAccess(m) => {
                     let base = self.check_expr_type_probe(&m.base);
+                    let decl = self.struct_decl_of(&base);
+                    if decl.is_some_and(|d| !self.file_can_name(d)) {
+                        return;
+                    }
+                    let linked = (decl.is_none())
+                        .then(|| self.linked_field(&base, &m.member))
+                        .flatten();
+                    // A field that this code cannot read has an error from the read already.
+                    let level = decl.and_then(|d| Some((d, d.field_level(&m.member)?)));
+                    if level.is_some_and(|(d, l)| !self.field_level_reaches(d, l.read, &m.span))
+                        || linked
+                            .as_ref()
+                            .is_some_and(|f| f.level.read != crate::gid::Visibility::Public)
+                    {
+                        return;
+                    }
                     if let Some(decl) = self.invariant_type_of_another_module(&base) {
                         let message = format!(
                             "{change} the field `{}` of `{}`. `{}` has an invariant, so only \
@@ -74,6 +101,15 @@ impl<'a> TypeChecker<'a> {
                             message,
                             Some(crate::diagnostic::SourceSpan::from_ast_span(&m.span)),
                         );
+                        return;
+                    }
+                    let write = decl.filter(|_| levels);
+                    if write.is_some_and(|d| self.check_field_write(d, &m.member, &m.span, change))
+                    {
+                        return;
+                    }
+                    let linked = linked.filter(|_| levels);
+                    if linked.is_some_and(|f| self.check_linked_field_write(&f, &m.span, change)) {
                         return;
                     }
                     place = &m.base;
@@ -93,67 +129,56 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Each struct with an invariant that a value of `ty` holds: the type itself, a type argument,
-    /// a field or a payload at any depth, or a value behind a reference. Not a value behind a raw
-    /// pointer, because a read through one is `unsafe`.
-    pub(crate) fn invariant_types_held_by(&self, ty: &Type) -> Vec<&'a StructDecl> {
+    /// Each struct with an invariant of which code outside Vx makes a value. `gives` says which
+    /// way a value of `ty` goes, as for [`Self::find_made_outside`].
+    pub(crate) fn invariant_types_made_outside(
+        &self,
+        ty: &Type,
+        gives: bool,
+    ) -> Vec<&'a StructDecl> {
         let mut found = Vec::new();
-        self.collect_invariant_types(ty, &mut std::collections::HashSet::new(), &mut found);
+        self.find_made_outside::<()>(ty, gives, &mut |t| {
+            if let Type::Struct(name, _) = t {
+                let decl = self.env.structs.get(name).copied();
+                found.extend(decl.filter(|d| !d.invariants.is_empty()));
+            }
+            None
+        });
         found
     }
 
-    fn collect_invariant_types(
-        &self,
-        ty: &Type,
-        seen: &mut std::collections::HashSet<crate::symbol::Symbol>,
-        found: &mut Vec<&'a StructDecl>,
-    ) {
-        match ty {
-            Type::Borrow { inner, .. } | Type::Ref(inner, _) => {
-                self.collect_invariant_types(inner, seen, found)
-            }
-            Type::GenericInstance(base, args) => {
-                self.collect_invariant_types(base, seen, found);
-                for a in args {
-                    self.collect_invariant_types(a, seen, found);
-                }
-            }
-            Type::Struct(name, _) | Type::Enum(name, _) if seen.insert(name.clone()) => {
-                if let Some(decl) = self.env.structs.get(name).copied() {
-                    if !decl.invariants.is_empty() {
-                        found.push(decl);
-                    }
-                    for (_, t) in &decl.fields {
-                        self.collect_invariant_types(t, seen, found);
-                    }
-                } else if let Some(decl) = self.env.enums.get(name).copied() {
-                    for t in decl.variants.iter().flat_map(|(_, p)| p.iter().flatten()) {
-                        self.collect_invariant_types(t, seen, found);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
     /// E8014 for an `mlir!` block that makes a value of a type with an invariant of another
-    /// module, or a value that holds a value of that type. The block makes the value without the
+    /// module, or a value that holds a value of that type. E5007 when the value holds a struct
+    /// with a field that this code cannot change. The block makes the value without the
     /// functions of that module, as a struct literal does. `unsafe` does not change this.
     pub(crate) fn check_mlir_block_module(&mut self, returns: &Type, span: &Span) {
         if self.speculating {
             return;
         }
-        let held = self.invariant_types_held_by(returns);
-        let Some(decl) = held.into_iter().find(|d| d.place.file != self.errors.file) else {
-            return;
-        };
-        let name = &decl.name;
-        let makes = match returns.to_string() == name.as_ref() {
+        let makes = |name: &str| match returns.to_string() == name {
             true => format!("this `mlir!` block makes a value of `{name}`"),
             false => format!(
                 "this `mlir!` block makes a value of `{returns}`, which holds a value of `{name}`"
             ),
         };
+        let held = self.invariant_types_made_outside(returns, true);
+        let Some(decl) = held.into_iter().find(|d| d.place.file != self.errors.file) else {
+            if let Some(field) = self.field_out_of_reach(returns, true, span) {
+                let message = format!(
+                    "{}. So it sets {}",
+                    makes(&field.struct_name),
+                    field.describe()
+                );
+                self.errors.error_with_code(
+                    crate::diagnostic::DiagnosticCode::E5007,
+                    message,
+                    Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
+                );
+            }
+            return;
+        };
+        let name = &decl.name;
+        let makes = makes(name);
         let message = format!(
             "{makes}. `{name}` has an invariant, so only code in `{}` can make a value of `{name}`",
             Self::module_file_name(decl)
@@ -170,7 +195,11 @@ impl<'a> TypeChecker<'a> {
         let Some(decl) = self.env.structs.get(name).copied() else {
             return;
         };
-        if self.speculating || decl.invariants.is_empty() || decl.place.file == self.errors.file {
+        if self.speculating
+            || decl.invariants.is_empty()
+            || decl.place.file == self.errors.file
+            || !self.file_can_name(decl)
+        {
             return;
         }
         let message = format!(
@@ -218,6 +247,7 @@ impl<'a> TypeChecker<'a> {
         match e {
             Expr::Number(_) => Ok(()),
             Expr::Identifier(id) if matches!(id.name.as_ref(), "true" | "false") => Ok(()),
+            Expr::Identifier(id) if is_an_integer_const_parameter(decl, &id.name) => Ok(()),
             Expr::Identifier(_) | Expr::MemberAccess(_) | Expr::IndexAccess(_) => {
                 self.invariant_place_type(decl, e).map(|_| ())
             }
@@ -267,8 +297,9 @@ impl<'a> TypeChecker<'a> {
             _ => Err((
                 e.span(),
                 format!(
-                    "an invariant can use the fields of `{}` at any depth, numbers, operators, \
-                     `as` and the pointer clauses `valid`, `initialized` and `overlaps`",
+                    "an invariant can use the fields of `{}` at any depth, its integer const \
+                     parameters, numbers, operators, `as` and the pointer clauses `valid`, \
+                     `initialized` and `overlaps`",
                     decl.name
                 ),
             )),
@@ -287,7 +318,8 @@ impl<'a> TypeChecker<'a> {
             Expr::Identifier(id) => Err((
                 id.span,
                 format!(
-                    "it names `{}`, and an invariant can name only the fields of `{}`",
+                    "it names `{}`, and an invariant can name only the fields and the integer \
+                     const parameters of `{}`",
                     id.name, decl.name
                 ),
             )),
@@ -338,4 +370,16 @@ impl<'a> TypeChecker<'a> {
             }
         }
     }
+}
+
+/// Whether `name` is an integer const parameter of `decl`, as `B` of
+/// `struct Coeff<const B : i32>`. Each value of the struct gives it the value in its type.
+fn is_an_integer_const_parameter(decl: &StructDecl, name: &str) -> bool {
+    decl.generics.iter().any(|g| match g {
+        crate::syntax::GenericParam::Const {
+            name: n,
+            ty: Type::Scalar(e),
+        } => n.as_ref() == name && (e.is_signed_int() || e.is_unsigned_int()),
+        _ => false,
+    })
 }

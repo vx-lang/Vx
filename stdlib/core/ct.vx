@@ -21,7 +21,7 @@
 // lists each call of it. `Secret` of `<16 x i16>`, `<8 x i32>` or `<4 x u64>` holds a secret
 // vector, as the NTTs and `shake_x4` use.
 //
-// Only this file can use the fields of `Secret<T>` and `Choice` (E8102). The compiler follows
+// The fields of `Secret<T>` and `Choice` are private to this file (E5007). The compiler follows
 // each value that this file reads from them. A branch, a division, a shift amount or an index
 // that depends on such a value is an error (E8101). A function of this file returns such a value
 // as a plain number only in `declassify` (E8103).
@@ -68,8 +68,6 @@ stamp_ct!(i64 , i64);
 pub struct Choice {
   // 1 for true and 0 for false. Only this file can build a `Choice`, so the bit is 0 or 1.
   bit : u8,
-
-  invariant true,
 }
 
 impl Copy for Choice {}
@@ -145,7 +143,7 @@ impl Not for Choice {
 /// no `==`, `<`, `/` or `%`, and no way to print it. `ct_eq` compares two secrets, and
 /// `Choice::select` picks one. `declassify` gives the value.
 ///
-/// Code in other files cannot use the field (E8102).
+/// The field is private, so code in other files cannot use it (E5007).
 pub struct Secret<T> {
   value : T,
 }
@@ -157,7 +155,8 @@ pub fn secret<T>(x : T) -> Secret<T> {
   };
 }
 
-/// The types whose values `Choice::select` can pick: the integer types.
+/// The types whose values `Choice::select` can pick: the integer types, and the vector types
+/// `<16 x i16>`, `<8 x i32>` and `<4 x u64>`.
 pub trait CtSelect {
   /// `self` when `bit` is 1, else `other`. `bit` is 0 or 1.
   fn ct_pick(self : Self, other : Self, bit : u8) -> Self;
@@ -270,6 +269,63 @@ stamp_secret!(i8 , u8);
 stamp_secret!(i16 , u16);
 stamp_secret!(i32 , u32);
 stamp_secret!(i64 , u64);
+
+// Converts a secret integer to another width, as `as` converts a plain one: a narrower type keeps
+// the low bits, and a wider type gets zeros, or copies of the sign bit when `$t` is signed.
+macro_rules stamp_secret_casts {
+  ($t : ident) => {
+    impl Secret<$t> {
+      /// The secret as a `u8`, as `as u8` converts it.
+      pub fn to_u8(self : Secret<$t>) -> Secret<u8> {
+        return Secret { value : self.value as u8 };
+      }
+
+      /// The secret as a `u16`, as `as u16` converts it.
+      pub fn to_u16(self : Secret<$t>) -> Secret<u16> {
+        return Secret { value : self.value as u16 };
+      }
+
+      /// The secret as a `u32`, as `as u32` converts it.
+      pub fn to_u32(self : Secret<$t>) -> Secret<u32> {
+        return Secret { value : self.value as u32 };
+      }
+
+      /// The secret as a `u64`, as `as u64` converts it.
+      pub fn to_u64(self : Secret<$t>) -> Secret<u64> {
+        return Secret { value : self.value as u64 };
+      }
+
+      /// The secret as an `i8`, as `as i8` converts it.
+      pub fn to_i8(self : Secret<$t>) -> Secret<i8> {
+        return Secret { value : self.value as i8 };
+      }
+
+      /// The secret as an `i16`, as `as i16` converts it.
+      pub fn to_i16(self : Secret<$t>) -> Secret<i16> {
+        return Secret { value : self.value as i16 };
+      }
+
+      /// The secret as an `i32`, as `as i32` converts it.
+      pub fn to_i32(self : Secret<$t>) -> Secret<i32> {
+        return Secret { value : self.value as i32 };
+      }
+
+      /// The secret as an `i64`, as `as i64` converts it.
+      pub fn to_i64(self : Secret<$t>) -> Secret<i64> {
+        return Secret { value : self.value as i64 };
+      }
+    }
+  };
+}
+
+stamp_secret_casts!(u8);
+stamp_secret_casts!(u16);
+stamp_secret_casts!(u32);
+stamp_secret_casts!(u64);
+stamp_secret_casts!(i8);
+stamp_secret_casts!(i16);
+stamp_secret_casts!(i32);
+stamp_secret_casts!(i64);
 
 // `$n` lanes of `$t`, and `$mlir` is the MLIR type of a lane. A vector op takes each lane on its
 // own, and has no branch.

@@ -126,7 +126,7 @@ fn number_type_name(ty: &Type) -> Option<String> {
 /// The names that a `match` pattern binds.
 fn pattern_names(p: &crate::syntax::Pattern, names: &mut Vec<String>) {
     match p {
-        crate::syntax::Pattern::Identifier(name) => names.push(name.to_string()),
+        crate::syntax::Pattern::Identifier(name, _) => names.push(name.to_string()),
         crate::syntax::Pattern::EnumVariant {
             payload: Some(ps), ..
         } => {

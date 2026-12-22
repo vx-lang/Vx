@@ -811,9 +811,11 @@ control never comes back after it. Pass 8 removes every `jp` and `jmp` with four
 
 1. **A function that calls itself in tail position.** Copy the parameters into `let mut`
    variables, and wrap the body in a `loop`. A tail call computes all the new arguments first,
-   then assigns them, then continues the loop.
-1. **A join point that no code jumps back to.** Put its body in the one place that jumps to it.
-   If several places jump to it, make it a helper function. A join point can read the parameters
+   then assigns them, then continues the loop. A parameter that every tail call passes back
+   unchanged stays a plain parameter.
+1. **A join point that does not lead to a tail call.** Make it a helper function. Lean's
+   simplifier already copies a join point that one place jumps to into that place
+   (`shouldInlineLocal`), so `vxlc` never sees one. A join point can read the parameters
    and the locals of the function around it, not only its own arguments. For example, `jp j y`
    can return `x + y`, where `x` is a parameter of the function. Lean's
    `extendJoinPointContext` does not make every join point closed. So the helper takes the join
@@ -821,9 +823,10 @@ control never comes back after it. Pass 8 removes every `jp` and `jmp` with four
    - A free variable that the body consumes (moves, or drops at Lean's `dec`) goes by value. Each
      place that jumps still owns it at that point, because passes 6 and 7 ran before this pass.
    - Every other free variable goes by `&`.
-1. **Join points that jump to each other in a cycle.** Find the strongly connected components of
-   the jumps (Tarjan's algorithm). Turn each component into a `loop` over a `match` on a state
-   enum. Each variant holds the arguments of one join point.
+1. **Join points that lead to a tail call.** A Lean join point never jumps to itself or to a later
+   join point, so a cycle always goes through a tail call. Turn the function into a `loop` over a
+   `match` on a state enum. Each join point that leads to a tail call gets a variant, which holds
+   its arguments and the variables of the function that it reads.
 1. **Top-level functions that tail-call each other**, such as `isEven` and `isOdd`. Lean turns
    only self tail calls into loops, and compiled Lean overflowed the stack at 10^8. Vx does not
    guarantee tail calls either. So merge each strongly connected group into one function with a

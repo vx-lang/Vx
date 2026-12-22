@@ -1,0 +1,34 @@
+//===- a_range_that_nothing_reads_stops_the_program_with_bounds_checks.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `unused(&q, a, b)` makes the view `q[a..b]` and reads nothing from it. The first call has rows
+// 1 to 3. In the second call, the end 2 is before the start 3.
+//
+// With `-fbounds-checks`, the second view stops the program with an error, at -O0 and at -O2,
+// as a view that the program reads does.
+//
+// Default code generator only: the legacy one refuses a range index with an error message.
+//
+// REQUIRES: flat-codegen
+// RUN: not vxc %s -fbounds-checks 2>&1 | FileCheck %s
+// RUN: not vxc %s -fbounds-checks -O2 2>&1 | FileCheck %s
+//
+// CHECK: {{^}}rows 1 to 4: 1{{$}}
+// CHECK-NEXT: {{^}}index out of bounds: an index is outside the shape of the tensor{{$}}
+// CHECK-NOT: rows 3 to 2
+
+fn unused(q : &Tensor<i32, [6, 2]>, a : i64, b : i64) -> i32 {
+  let _r = q[a..b];
+  return 1;
+}
+
+fn main() -> i32 {
+  let q = Tensor<i32, [6, 2]>::fill(5);
+  println!("rows 1 to 4: {}", unused(&q, 1, 4));
+  println!("rows 3 to 2: {}", unused(&q, 3, 2));
+  return 0;
+}

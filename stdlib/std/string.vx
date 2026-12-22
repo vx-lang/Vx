@@ -63,14 +63,12 @@ extern {
 ///
 /// Released when it is dropped.
 pub struct String {
-  ptr : *mut i8,
-
-  invariant true,
+  pkg get ptr : *mut i8,
 }
 
 /// Why bytes are not a `String`: the bytes from `valid_up_to` on are not UTF-8.
 pub struct Utf8Error {
-  valid_up_to : i32,
+  pub get pkg set valid_up_to : i32,
 }
 
 // The Rust core owns the text, and no method changes it through `&String`.

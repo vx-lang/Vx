@@ -336,6 +336,24 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Same as [`Self::copy_borrows_through_to_tracked`], marking copied paths inexact (`[*]`)
+    /// for a reference returned from a call.
+    pub(crate) fn copy_borrows_through_to_coarsened_tracked(
+        &mut self,
+        from: &str,
+        to: Option<&str>,
+        scope_depth: usize,
+    ) {
+        let reached = self
+            .borrow
+            .copy_borrows_through_to_coarsened(from, to, scope_depth);
+        if let Some(to) = to {
+            for var in reached {
+                self.record_loop_copy(&var, to);
+            }
+        }
+    }
+
     /// Logs that `to` got the borrows of `from`.
     fn record_loop_copy(&mut self, from: &str, to: &str) {
         if self.speculating || self.borrow.loop_logs.is_empty() || from == to {
@@ -358,7 +376,7 @@ impl<'a> TypeChecker<'a> {
                 .scopes
                 .get(to_depth - 1)
                 .and_then(|s| s.get(to))
-                .is_some_and(|(t, _)| !self.type_can_hold_reference(t))
+                .is_some_and(|v| !self.type_can_hold_reference(&v.ty.0))
         {
             return;
         }
@@ -499,7 +517,7 @@ impl<'a> TypeChecker<'a> {
             .iter()
             .take(outer_depth)
             .rev()
-            .find_map(|s| s.get(name).map(|(t, _)| t))
+            .find_map(|s| s.get(name).map(|v| &v.ty.0))
     }
 
     /// The scope depth of the variable `name` that is declared before the loop.
@@ -617,6 +635,8 @@ impl<'a> TypeChecker<'a> {
             let mut left = std::mem::take(&mut pass.left);
             for (_, record) in &mut left {
                 record.carried_from = None;
+                // `q[j]` in one pass and `q[j]` in the next can be different rows.
+                crate::hir::places::forget_terms(&mut record.path);
             }
             left.retain(|(base, record)| known.insert(carried_key(base, record)));
             if left.is_empty() {

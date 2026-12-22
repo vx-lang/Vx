@@ -48,6 +48,14 @@ models, or a pointer clause: `valid`, `initialized` or `!overlaps`. It calls no 
 names no constant. `self` is an error in an invariant. The parser reads each field `len` as
 `self.len`, so the checker sees the value of the type as `self`.
 
+An invariant can also name an integer const parameter of the struct. Each value gets the parameter
+from its type. In `struct Coeff<const B : i32> { v : i32, invariant -B < v && v < B }`, a
+`Coeff<3329>` holds a number between -3329 and 3329. A generic function is checked once for each
+`B` that a call uses, so a `Coeff<B + 3329>` result is proved for each of these values. The
+prover uses a type argument only when it computes to a number. A name in an argument, such as `N`
+in `Coeff<N + 1>`, can mean a different value in each function. So such a type gets its own
+unknown `B`, named after the type, as `B of Coeff<N + 1>`.
+
 The rules of the syntax:
 
 - A field after an invariant is an error.
@@ -210,7 +218,10 @@ where section 4 says, until code writes a field. At each read of a field of a va
 invariant holds, the checker adds the invariant as facts. Each field `len` becomes the field of
 that value, as in `v.len`:
 
-- The prover gets each invariant that it models, such as `v.len <= v.capacity`.
+- The prover gets each invariant that it models, such as `v.len <= v.capacity`. A read of
+  `v.len` through `v.len()` reads no field in the code, only in an `ensures`. So the prover gets
+  these facts where section 4 gives them inside the module: when a body starts, for the result of
+  a call, and after a call that can change a value. Outside the module the checker proves nothing.
 - For a pointer clause about the field that the code reads, the tracker gives the new base of the
   pointer the facts of the clause. After `let p = v.data;`, `p` has
   `Valid(b, 0, v.capacity as i64)` and `Init(b, 0, v.len as i64)`.

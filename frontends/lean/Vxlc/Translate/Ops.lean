@@ -13,8 +13,9 @@ An operation whose Vx operator gives another answer than Lean calls a function o
 instead. Division and remainder by zero, shifts by the width or more, and conversions from a
 float out of range are such cases. Vx `+`, `-` and `*` wrap on the fixed-width types, as Lean's do.
 
-A `Nat` value has no Vx type yet. vxlc knows a `Nat` literal while it translates, and uses it
-only where an operation turns it into another type, such as `UInt8.ofNat 300`.
+vxlc knows a `Nat` literal while it translates. Where an operation turns it into another type,
+such as `UInt8.ofNat 300`, the result is a literal too. The other operations on `Nat` and `Int` are
+functions that Lean writes in C, and `Extern/InitTable.lean` has them.
 -/
 import Vxlc.Translate.Basic
 
@@ -28,8 +29,9 @@ inductive Val where
   | rt (e : VxExpr) (ty : Ty) (known : Option Bool := none)
   /-- No data at run time: a proof, a type, `Unit` or the IO world. -/
   | erased
-  /-- A `Nat` that vxlc knows while it translates. -/
-  | nat (n : Nat)
+  /-- A `Nat` that vxlc knows while it translates. `var` is the Vx variable that holds a value
+  above `2^64 - 1`, so that the program builds it once. -/
+  | nat (n : Nat) (var : Option VxIdent := none)
   deriving Inhabited
 
 /-- A family of fixed-width integer types, such as `UInt8`. -/
@@ -67,15 +69,14 @@ private def intLit (fn : Name) (t : IntTy) (v : Int) : TransM VxExpr :=
   | none => throwError s!"vxlc: {v} does not fit in a {t.name} in {fn}. This is a bug in vxlc."
 
 private def prim (name : String) (args : List VxExpr) : TransM VxExpr := do
-  modify fun s => { s with usesPrim := true }
+  useRuntime "prim"
   return .call (← ident name) args
 
 /-- The Vx value of a run-time argument. -/
 private def expr (fn op : Name) : Val → TransM VxExpr
   | .rt e _ _ => pure e
   | .erased => throwError s!"vxlc: {op} in {fn} got an erased value. This is a bug in vxlc."
-  | .nat _ =>
-    fail fn s!"{op} uses a Nat at run time. Nat comes later."
+  | .nat .. => throwError s!"vxlc: {op} in {fn} got a Nat literal. This is a bug in vxlc."
 
 private def bool (e : VxExpr) (known : Option Bool := none) : Val := .rt e .bool known
 
@@ -115,8 +116,8 @@ private def intOp (fn op : Name) (f : IntFamily) (method : String) (args : Array
   | "decLe" => compare .le
   | "ofNat" =>
     match args[0]? with
-    | some (Val.nat n) => return rt (← intLit fn f.carrier (n % 2 ^ f.bits))
-    | _ => fail fn s!"{op} takes a Nat that is known only at run time. Nat comes later."
+    | some (Val.nat n _) => return rt (← intLit fn f.carrier (n % 2 ^ f.bits))
+    | _ => return none
   | "toFloat" => return some (.rt (.cast (view (← arg 0)) (.float .f64)) (.float .f64))
   | "toFloat32" => return some (.rt (.cast (view (← arg 0)) (.float .f32)) (.float .f32))
   | _ =>
@@ -156,18 +157,18 @@ private def floatOp (fn op : Name) (f : FloatFamily) (method : String) (args : A
   | "ofScientific" =>
     -- Lean computes the value. Then the bits are the same as in Lean's program.
     match args[0]?, args[1]?, args[2]? with
-    | some (Val.nat m), some (Val.rt _ _ (some s)), some (Val.nat e) =>
+    | some (Val.nat m _), some (Val.rt _ _ (some s)), some (Val.nat e _) =>
       match f.vx with
       | .f64 => return rt (lit (Float.ofScientific m s e))
       | .f32 => return rt (.lit (.f32 (Float32.ofScientific m s e).toBits))
-    | _, _, _ => fail fn s!"{op} takes values known only at run time. Nat comes later."
+    | _, _, _ => fail fn s!"{op} takes values known only at run time. vxlc cannot translate it yet."
   | "ofNat" =>
     match args[0]? with
-    | some (Val.nat n) =>
+    | some (Val.nat n _) =>
       match f.vx with
       | .f64 => return rt (lit (Float.ofNat n))
       | .f32 => return rt (.lit (.f32 (Float32.ofNat n).toBits))
-    | _ => fail fn s!"{op} takes a Nat that is known only at run time. Nat comes later."
+    | _ => return none
   | _ =>
     let target := intFamilies.find? fun g => g.signed.isNone && method == "to" ++ g.lean.toString
     match target with

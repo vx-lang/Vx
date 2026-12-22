@@ -30,6 +30,11 @@ looks at what the body does with the local, and chooses one of three ways:
   local itself, not a copy.
 - The body only reads a struct or a tensor. The closure borrows it as `&`.
 
+The closure captures the whole local, also when the body uses only one field of a struct. So a
+closure that changes `s.v` holds all of `s`. To keep the other fields free, borrow the field before
+you make the closure, as in `let v = &mut s.v;`, and use `v` in the body. Rust 2021 captures only
+the fields that the body uses.
+
 A borrow lasts until the last use of the closure, and the rules of
 [Ownership and borrowing](ownership.md) apply to it. This program shows the two forms and the three
 ways (`book_closures_capture.vx`):
@@ -53,9 +58,10 @@ The compiler checks each way:
 - Such a closure runs only once, because a second call would move the struct again. A second call,
   or a call in a loop, is E4001. Write it in a `let` with no type, and call it there. A copy of it,
   or such a closure passed to a function or returned, is E4017.
-- A closure that captures a broadcast (`t.broadcast([3, 4])`), or a view made from one, is E4018.
-  The closure borrows the tensor, and that borrow needs the elements in one block of memory. A
-  broadcast repeats its elements instead. Capture a copy, made with `.clone()`.
+- A closure that captures a broadcast (`t.broadcast([3, 4])`), a view made from one, or a `&`
+  variable that points to one, is E4018. The closure borrows the tensor, and that borrow needs the
+  elements in one block of memory. A broadcast repeats its elements instead. Capture a copy, made
+  with `.clone()`.
 
 Inside a closure, `?` needs the return type written:
 `|x : i32| -> Result<i32, E> { .. }`. [Vx for Rust programmers](for-rust-programmers.md) says

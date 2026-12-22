@@ -214,7 +214,8 @@ jobs:
 
       # mlir-sys remembers where LLVM was when it was built, so a new LLVM needs a new cache.
       # Only main saves this release cache. shared-key drops the automatic job id, so doc-examples,
-      # vxlc.yml, genmc.yml, tsan.yml and legacy-parity.yml can restore it without saving it.
+      # vxlc.yml, genmc.yml, tsan.yml, legacy-parity.yml and pocl.yml can restore it without saving
+      # it.
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
         with:

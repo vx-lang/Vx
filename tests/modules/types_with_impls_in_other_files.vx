@@ -12,7 +12,7 @@ pub trait Show {
 }
 
 pub struct Ticket {
-  number : i64,
+  pub number : i64,
 }
 
 pub struct Handle {

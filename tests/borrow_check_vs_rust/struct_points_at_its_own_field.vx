@@ -2,9 +2,7 @@
 // The fuzzer found it (seed 3, program 178).
 //
 // RUST: E0506
-// VX: accepts
-// DIFFERS: bug #5189: Vx lets a struct hold a reference into itself. A move of the struct then
-//   leaves the reference pointing at the old place.
+// VX: E4009
 struct R {
   p : &i64,
   n : i64,

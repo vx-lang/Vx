@@ -8,9 +8,8 @@
 // After `clear`, the arena has no value at an old `ArenaRef`, so `get` stops the program and
 // prints the index and how many values the arena holds.
 //
-// RUN: not vxc %s 2>&1 | FileCheck %s
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not="unreachable"
 // CHECK: Arena: no value at index 1: the arena holds 0 values
-// CHECK-NOT: unreachable
 
 import std::arena;
 

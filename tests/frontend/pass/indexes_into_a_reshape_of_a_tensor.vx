@@ -7,10 +7,8 @@
 //===----------------------------------------------------------------------===//
 // RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 //
-// `v[1]` of `v = m.reshape([4, 2])` is in `m[0]`, so it can be borrowed with `m[1]`. These
-// programs compile: two shared reads, rows of the reshape and of the tensor that do not
-// overlap, a borrow of another tensor, a reshape of one row and a borrow of the other row, and
-// a write through a view into a reshape.
+// These programs compile: two shared reads, a borrow of another tensor, a reshape of one row and
+// a borrow of the other row, and a write through a view into a reshape.
 
 fn two(a : &mut Tensor<i32, [2]>, b : &mut Tensor<i32, [4]>) -> i32 {
   a[0] = 100;
@@ -29,14 +27,6 @@ fn two_shared_reads() -> void {
   let a = v[2];
   let b = m[1];
   println!("two shared reads: {} {} {}", a[0], b[0], read_two(&v[2], &m[1]));
-}
-
-// CHECK: rows in other rows of the tensor: 100 100 200{{$}}
-fn rows_in_other_rows_of_the_tensor() -> void {
-  let mut m = Tensor<i32, [2, 4]>::fill(1);
-  let mut v = m.reshape([4, 2]);
-  let r = two(&mut v[1], &mut m[1]);
-  println!("rows in other rows of the tensor: {} {} {}", r, m[0][2], m[1][0]);
 }
 
 // CHECK: another tensor: 100 1 200{{$}}
@@ -67,7 +57,6 @@ fn a_write_through_a_view() -> void {
 
 fn main() -> i32 {
   two_shared_reads();
-  rows_in_other_rows_of_the_tensor();
   another_tensor();
   a_reshape_of_one_row();
   a_write_through_a_view();

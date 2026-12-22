@@ -37,14 +37,12 @@ extern {
 /// `text` with a NUL byte after it.
 fn with_a_nul(text : *const i8) -> String {
   let length = unsafe { string_length(text) };
-  let s = unsafe {
-    String::from_raw(vx_string_with_len(i64::from(length + 1)))
-  };
-  let p = unsafe { vx_string_as_mut_ptr(s.ptr) };
+  let raw = unsafe { vx_string_with_len(i64::from(length + 1)) };
+  let p = unsafe { vx_string_as_mut_ptr(raw) };
   for i in 0..length {
     unsafe { p[i] = text[i]; }
   }
-  return s;
+  return unsafe { String::from_raw(raw) };
 }
 
 fn report_error(call : *const i8, e : FileError) -> void {

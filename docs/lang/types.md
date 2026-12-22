@@ -158,10 +158,8 @@ For `t : Tensor<f32, [2, 2]>` holding `a b / c d`:
 - `pad` keeps each element at its index, `big[i][j] == t[i][j]`, and adds zeros at the end of
   every axis. The new shape has the same number of axes, and no axis is smaller.
 - A view borrows `t`. A new tensor does not, so `t` can change or move while it lives.
-- An index into a reshape counts in the new shape. For `m : Tensor<f32, [2, 4]>` and
-  `v = m.reshape([4, 2])`, `v[2]` is in `m[1]`, so it borrows `m[1]`, not `m[2]`. It borrows
-  all of the view when its elements are in two rows of `m`, or when the index or a shape is
-  not known while compiling. An index into a broadcast always borrows all of the view.
+- An index into a reshape or a broadcast borrows all of the view. For `w = m[0].reshape([2, 2])`,
+  that is the row `m[0]` only.
 - All sizes must be known while compiling. `PadMode::Pad` and `pad` of a tensor placed in a
   memory space are not supported yet.
 
@@ -198,10 +196,10 @@ fn add_to_each_row(m : Tensor<f32, [3, 4]>, row : Tensor<f32, [4]>) -> Tensor<f3
 }
 ```
 
-An operator, an index, `==` and `@` read the view through its strides. A function argument, an
-`mlir!` input, a tensor that a closure captures, `reshape` and `transpose` need the elements in one
-block of memory, so a broadcast cannot go there (E4018). The program passes a copy, made with
-`.clone()`:
+An operator, an index, `==` and `@` read the view through its strides. A function argument, a
+`&Tensor` part of a struct or tuple literal, an `mlir!` input, a tensor that a closure captures,
+`reshape` and `transpose` need the elements in one block of memory, so a broadcast cannot go there
+(E4018). The program passes a copy, made with `.clone()`:
 
 <!-- vx-doctest: run -->
 
@@ -225,8 +223,9 @@ It prints:
 5
 ```
 
-The checker sees a broadcast by its name. A broadcast that it does not see, such as one through
-a reference, is checked when the program runs, and the program stops if the view repeats elements.
+The checker sees a broadcast by its name, and through a `&` variable that points to one, such as
+`r` after `let r = &wide`. It does not see a broadcast in a reference that a function returns. The
+program checks such a view when it runs, and stops if the view repeats elements.
 
 A broadcast is read-only, as in NumPy. Each element of `t` shows at many indexes of the view, so
 one write would change all of them. An assignment to an element or a row of a broadcast, or of a
@@ -238,6 +237,11 @@ view, so it is fine.
 writes too. On a broadcast they are E4019. A variable that a `let` made a view does not own its
 elements, so `v += x` is an error (E4020). Change the tensor that owns them, or give `v` a new
 tensor with `v = v + x`.
+
+A view through a shared reference only allows reading, as the reference does. With
+`t : &Tensor<..>`, `let mut row = t[2]` is an error (E4006). So are a write to `row`, `&mut t[2]`,
+and a call such as `t[2].scale(2.0)` of a method that takes `&mut self`. Read through the view, or
+write to a copy made with `.clone()`. A view through a `&mut` reference can write.
 
 ## 3. Hardware-Aware Typestates
 
@@ -630,7 +634,7 @@ function, or a closure.
 
 Vx uses a **linear type discipline** for resource-owning types. A linear value must be used exactly once — using it consumes it, and any subsequent use is a compile-time error. This statically prevents double-free, use-after-free, and resource leaks.
 
-A value must not move while a borrow of it is in use (E4007). The value of a `let` holds what its earlier parts borrow while its later parts run. So in `let a = keep(&mut t, consume(t));`, the move of `t` is an error. A later part may still read `t`, as in `let a = keep(&mut t, t.len());`.
+A value must not move while a borrow of it is in use (E4007). The value of a `let` holds what its earlier parts borrow while its later parts run. So in `let a = keep(&mut t, consume(t));`, the move of `t` is an error. A later part may still read `t`, as in `let a = keep(&mut t, t.len());`, but may not borrow it `&mut`. A `&mut` that an earlier call returned is in use at once, so `let a = keep(id(&mut t), t.len());` is an error (E4004). A method that takes `&self` or `&mut self` borrows its receiver before its arguments run, so `v[0].add(grow(&mut v))` is an error (E4003).
 
 ### Linear Types (consumed on use)
 
