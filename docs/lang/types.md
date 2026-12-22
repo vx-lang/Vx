@@ -158,10 +158,8 @@ For `t : Tensor<f32, [2, 2]>` holding `a b / c d`:
 - `pad` keeps each element at its index, `big[i][j] == t[i][j]`, and adds zeros at the end of
   every axis. The new shape has the same number of axes, and no axis is smaller.
 - A view borrows `t`. A new tensor does not, so `t` can change or move while it lives.
-- An index into a reshape counts in the new shape. For `m : Tensor<f32, [2, 4]>` and
-  `v = m.reshape([4, 2])`, `v[2]` is in `m[1]`, so it borrows `m[1]`, not `m[2]`. It borrows
-  all of the view when its elements are in two rows of `m`, or when the index or a shape is
-  not known while compiling. An index into a broadcast always borrows all of the view.
+- An index into a reshape or a broadcast borrows all of the view. For `w = m[0].reshape([2, 2])`,
+  that is the row `m[0]` only.
 - All sizes must be known while compiling. `PadMode::Pad` and `pad` of a tensor placed in a
   memory space are not supported yet.
 
@@ -636,7 +634,7 @@ function, or a closure.
 
 Vx uses a **linear type discipline** for resource-owning types. A linear value must be used exactly once — using it consumes it, and any subsequent use is a compile-time error. This statically prevents double-free, use-after-free, and resource leaks.
 
-A value must not move while a borrow of it is in use (E4007). The value of a `let` holds what its earlier parts borrow while its later parts run. So in `let a = keep(&mut t, consume(t));`, the move of `t` is an error. A later part may still read `t`, as in `let a = keep(&mut t, t.len());`.
+A value must not move while a borrow of it is in use (E4007). The value of a `let` holds what its earlier parts borrow while its later parts run. So in `let a = keep(&mut t, consume(t));`, the move of `t` is an error. A later part may still read `t`, as in `let a = keep(&mut t, t.len());`, but may not borrow it `&mut`. A `&mut` that an earlier call returned is in use at once, so `let a = keep(id(&mut t), t.len());` is an error (E4004). A method that takes `&self` or `&mut self` borrows its receiver before its arguments run, so `v[0].add(grow(&mut v))` is an error (E4003).
 
 ### Linear Types (consumed on use)
 

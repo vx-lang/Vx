@@ -3,9 +3,7 @@
 // From rust-lang/rust 1.95.0 tests/ui/borrowck/borrowck-move-subcomponent.rs.
 //
 // RUST: E0505
-// VX: accepts
-// DIFFERS: bug #5175: Vx does not check a move out of a field against a borrow of the whole
-//   struct.
+// VX: E4007
 import std::vec;
 
 struct S {

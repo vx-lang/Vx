@@ -649,6 +649,22 @@ pub(crate) fn found_no_shadow_stacks() {
     eprintln!("{message}");
 }
 
+/// Closes each file that a child of `fork` got from the test program, except standard input,
+/// output and error. Another test can close a socket while the child holds a copy, and the peer
+/// then sees the close only when the child ends.
+#[cfg(test)]
+pub(crate) fn close_the_files_of_the_parent() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if unsafe { libc::close_range(3, libc::c_uint::MAX, 0) } == 0 {
+        return;
+    }
+    // Another system, or an old kernel, has no `close_range`.
+    let limit = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) }.clamp(3, 1 << 16);
+    for fd in 3..limit as libc::c_int {
+        unsafe { libc::close(fd) };
+    }
+}
+
 // To run these tests for aarch64 on an x86_64 machine, install qemu-user and
 // gcc-aarch64-linux-gnu, and set:
 //   CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
@@ -1066,6 +1082,7 @@ mod tests {
         let child = unsafe { libc::fork() };
         assert!(child >= 0, "fork failed");
         if child == 0 {
+            close_the_files_of_the_parent();
             unsafe {
                 std::ptr::write_volatile(below, 1);
                 libc::_exit(0);
@@ -1202,6 +1219,7 @@ mod tests {
         let child = unsafe { libc::fork() };
         assert!(child >= 0, "fork failed");
         if child == 0 {
+            close_the_files_of_the_parent();
             if !turn_on_shadow_stacks() {
                 unsafe { libc::_exit(NO_SHADOW_STACKS) };
             }

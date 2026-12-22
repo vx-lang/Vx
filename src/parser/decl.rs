@@ -667,6 +667,7 @@ impl<'a> Parser<'a> {
         }
 
         Ok(Function {
+            locals: Vec::new(),
             is_unsafe,
             visibility: crate::gid::Visibility::Private,
             exported: false,
@@ -904,15 +905,16 @@ impl<'a> Parser<'a> {
                             )))
                         }
                     };
+                    // A part after a `-` can be a number, as in `x86-64-v3`.
                     while self.match_token(&TokenType::Minus) {
                         match &self.advance().kind {
-                            TokenType::Identifier(s) => {
+                            TokenType::Identifier(s) | TokenType::Number(s) => {
                                 name.push('-');
                                 name.push_str(s);
                             }
                             other => {
                                 return Err(self.error(&format!(
-                                    "`isa:` expects a name after '-', got {:?}",
+                                    "`isa:` expects a name or a number after '-', got {:?}",
                                     other
                                 )))
                             }
@@ -3229,6 +3231,7 @@ fn distributed_matmul(a: Ref<Tensor<f32, [?, ?]>, Memory::CPU_DRAM>, b: Ref<Tens
         let program = parser.parse().unwrap();
         let func = &program.functions[0];
         if let Statement::LetDecl(LetDeclStmt {
+            local: _,
             name,
             is_mut,
             ty_ann: ty,
@@ -3388,6 +3391,7 @@ fn distributed_matmul(a: Ref<Tensor<f32, [?, ?]>, Memory::CPU_DRAM>, b: Ref<Tens
         let mut parser = Parser::new(&tokens, input);
         let program = parser.parse().unwrap();
         if let Statement::ForLoop(ForLoopStmt {
+            local: _,
             iter,
             iterable,
             body,
