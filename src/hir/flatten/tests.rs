@@ -4643,12 +4643,9 @@ fn local_uses(func: &Function) -> LocalUses {
 
 #[test]
 fn a_reference_used_as_a_whole_value_gets_a_pointer() {
-    // In each function, `*r` is the whole object of a method call, a field read, a `match` on an
-    // enum with data, or a borrow. The lowerer needs a pointer for `r` there, so `r` is not a
-    // place.
+    // In each function, `*r` is the operand of a borrow or the subject of a `match` on an enum
+    // with data. The lowerer needs a pointer for `r` there, so `r` is not a place.
     for (what, use_of_r) in [
-        ("a method call", "let y = (*r).sum();"),
-        ("a field read", "let y = (*r).a;"),
         (
             "a match on an `Option`",
             "let y = match *r { Option<i32>::Some(v) => { v }, Option<i32>::None() => { 0 } };",
@@ -4664,13 +4661,22 @@ fn a_reference_used_as_a_whole_value_gets_a_pointer() {
             "`r` in {what} is not a place"
         );
     }
-    // `*r + 1` reads the value only, so `r` stays a place.
-    let f = parse_fn("fn f() -> i32 {\n let x = 1;\n let r = &x;\n return *r + 1;\n}");
-    let uses = local_uses(&f);
-    assert!(
-        uses.place_bindings.contains(&local_named(&f, "r")),
-        "`r` that only gives a value is a place"
-    );
+    // A value read, a field read and a built-in method call lower `*r` through its place, so `r`
+    // stays a place.
+    for (what, use_of_r) in [
+        ("a value read", "let y = *r + 1;"),
+        ("a field read", "let y = (*r).a;"),
+        ("a built-in method call", "let y = (*r).map(double);"),
+    ] {
+        let src =
+            format!("fn f() -> i32 {{\n let x = 1;\n let r = &x;\n {use_of_r}\n return y;\n}}");
+        let f = parse_fn(&src);
+        let uses = local_uses(&f);
+        assert!(
+            uses.place_bindings.contains(&local_named(&f, "r")),
+            "`r` in {what} stays a place"
+        );
+    }
 }
 
 #[test]
@@ -4723,19 +4729,37 @@ fn a_match_on_a_number_or_a_plain_enum_through_a_reference_keeps_the_reference_a
 }
 
 #[test]
-fn a_field_read_through_a_reference_lowers_with_a_pointer() {
-    let (did, w) = lower_with_registry(
-        "struct Pair { a : i64, b : i64 }\n\
+fn a_field_read_or_vector_map_through_a_reference_keeps_the_reference_a_place() {
+    let field_src = "struct Pair { a : i64, b : i64 }\n\
          fn f() -> i64 {\n\
            let pair = Pair { a : 31i64, b : 40i64 };\n\
            let p : &Pair = &pair;\n\
            let q = (*p).a;\n\
            return q;\n\
-         }",
-        "f",
-    );
+         }";
+    let (did, w) = lower_with_registry(field_src, "f");
     assert!(did, "the function lowers");
     assert_eq!(count(&w, Opcode::FieldLoad), 1, "`(*p).a` reads one field");
+    assert_eq!(
+        count(&w, Opcode::Cast),
+        0,
+        "`p` stays a place, so no pointer cast runs"
+    );
+    verify_hir_stream(&w);
+
+    let map_src = "fn double(x : f32) -> f32 { return x * 2.0; }\n\
+         fn f(v : <4 x f32>) -> <4 x f32> {\n\
+           let r = &v;\n\
+           return (*r).map(double);\n\
+         }";
+    let (did, w) = lower_with_registry(map_src, "f");
+    assert!(did, "the vector map lowers");
+    let address_taken = w
+        .local_hir_stream
+        .iter()
+        .filter(|i| i.opcode == Opcode::Alloca && i.imm == crate::bytecode::IMM_ADDRESS_TAKEN)
+        .count();
+    assert_eq!(address_taken, 0, "`r` stays a place, so `v` gets no slot");
     verify_hir_stream(&w);
 }
 

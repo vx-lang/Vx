@@ -5,11 +5,12 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// Each function uses one name for two variables. A reference `r` must still read and write the
-// variable that it borrowed. The first functions use `r` twice, also with a parameter, an iterator
-// variable, a `match` payload or a field reference named `r`. The next functions hide the borrowed
-// variable with a newer variable of the same name, including in an `mlir!` input. The last two
-// functions read `*r` in a `match` on a number, as a statement and as a value.
+// A reference `r` must read and write the variable that it borrowed, also when two variables have
+// the same name. The first functions reuse `r` or keep `r` as a place across a field read or a
+// vector `map`. Next, a parameter, an iterator variable, a `match` payload or a field reference
+// shares the name `r`, and later functions hide the borrowed variable with a newer variable of
+// the same name, including in an `mlir!` input. The last two functions read `*r` in a `match` on
+// a number, as a statement and as a value.
 //
 // RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error
 // RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
@@ -18,6 +19,9 @@
 // CHECK-NEXT: borrow_again_through_a_reused_name 56
 // CHECK-NEXT: len_of_a_field_through_a_reused_name 21
 // CHECK-NEXT: field_through_a_reused_name 194
+// CHECK-NEXT: field_through_a_reference_to_a_reference 31
+// CHECK-NEXT: field_through_a_reference_to_a_parameter 31
+// CHECK-NEXT: vector_map_through_a_reference 24
 // CHECK-NEXT: param_and_local_r 106
 // CHECK-NEXT: iter_and_local_r 36
 // CHECK-NEXT: match_payload_and_local_r 106
@@ -49,6 +53,10 @@ struct Bag {
 
 fn read(p : &i64) -> i64 {
   return *p;
+}
+
+fn double(x : f32) -> f32 {
+  return x * 2.0;
 }
 
 fn sum_through_a_reused_name() -> f32 {
@@ -125,6 +133,28 @@ fn field_through_a_reused_name() -> i64 {
   let r = &mut q;
   (*r).a = 9i64;
   return x * 100i64 + q.a * 10i64 + q.b;
+}
+
+fn field_through_a_reference_to_a_reference() -> i64 {
+  let pair = Pair {
+    a : 31i64,
+    b : 40i64
+  };
+  let p : &Pair = &pair;
+  let r = &p;
+  return (*r).a;
+}
+
+fn field_through_a_reference_to_a_parameter(p : &Pair) -> i64 {
+  let r = &p;
+  return (*r).a;
+}
+
+fn vector_map_through_a_reference() -> f32 {
+  let v : <4 x f32> = splat(3.0);
+  let r = &v;
+  let w = (*r).map(double);
+  return w.sum();
 }
 
 fn param_and_local_r(r : &i32, n : i32) -> i32 {
@@ -324,6 +354,13 @@ fn main() -> i32 {
   println!("borrow_again_through_a_reused_name {}", borrow_again_through_a_reused_name());
   println!("len_of_a_field_through_a_reused_name {}", len_of_a_field_through_a_reused_name());
   println!("field_through_a_reused_name {}", field_through_a_reused_name());
+  let pair = Pair {
+    a : 31i64,
+    b : 40i64
+  };
+  println!("field_through_a_reference_to_a_reference {}", field_through_a_reference_to_a_reference());
+  println!("field_through_a_reference_to_a_parameter {}", field_through_a_reference_to_a_parameter(&pair));
+  println!("vector_map_through_a_reference {}", vector_map_through_a_reference());
   let q = 100;
   let opt = Option<i32>::Some(100);
   println!("param_and_local_r {}", param_and_local_r(&q, 3));

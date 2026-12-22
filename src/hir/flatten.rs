@@ -9939,9 +9939,8 @@ impl LocalScan for BorrowScan<'_> {
 
 /// Pass-2 scan: classify each place-candidate ref-local. A ref `r` **escapes** if it appears as
 /// anything but the operand of a `*r` (a call arg, a return, an rvalue). `*r` escapes too when it is
-/// the operand of a borrow, the base of a field read, the object of a method call or the subject of
-/// a `match` on a data enum. `r` is **written** if `*r = ..`. Either disqualifies its base from
-/// staying a register.
+/// the operand of a borrow or the subject of a `match` on a data enum. `r` is **written** if
+/// `*r = ..`. Either disqualifies its base from staying a register.
 struct RefUseScan<'a> {
     uses: &'a UseLocals,
     candidates: &'a HashMap<LocalId, Candidate>,
@@ -9993,8 +9992,6 @@ impl LocalScan for RefUseScan<'_> {
             }
             Expr::Identifier(id) => self.mark_escape(id),
             Expr::Borrow(b) => self.mark_deref_escape(&b.expr),
-            Expr::MemberAccess(m) => self.mark_deref_escape(&m.base),
-            Expr::MethodCall(mc) => self.mark_deref_escape(&mc.base),
             // A `match` on a data enum reads the tag and the payload through a pointer. A `match`
             // on a number or on an enum without data reads only the value.
             Expr::Match(m) if match_data_enum_type(m, self.registry).is_some() => {
