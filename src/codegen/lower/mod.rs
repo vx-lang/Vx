@@ -1163,7 +1163,7 @@ fn bind_tuple_payload<'c>(
             gen.note_shadow(name);
             gen.ast_env.insert(name.clone(), ty.clone());
             gen.env.insert(name.clone(), (value, value.r#type()));
-            if matches!(ty, syntax::Type::Tensor(..)) {
+            if crate::codegen::generator::tensor_payload_of(ty).is_some() {
                 tensors.push(name.clone());
             }
         }
@@ -1191,7 +1191,7 @@ fn bind_tuple_payload<'c>(
                 let field_ast = ty
                     .tuple_element_binding_type(i, 0)
                     .ok_or_else(|| LowerError::from("wrong tuple pattern arity".to_string()))?;
-                let field = if borrowed {
+                let mut field = if borrowed {
                     let gep = OperationBuilder::new("llvm.getelementptr", gen.loc())
                         .add_operands(&[base])
                         .add_results(&[base.r#type()])
@@ -1212,8 +1212,7 @@ fn bind_tuple_payload<'c>(
                         .build()?;
                     block.append_operation(gep).result(0)?.into()
                 } else {
-                    let field_ty = &field_ast;
-                    let storage_ty = gen.field_type(field_ty)?;
+                    let storage_ty = gen.field_type(&field_ast)?;
                     let extract = OperationBuilder::new("llvm.extractvalue", gen.loc())
                         .add_operands(&[value])
                         .add_results(&[storage_ty])
@@ -1226,13 +1225,23 @@ fn bind_tuple_payload<'c>(
                             .into(),
                         )])
                         .build()?;
-                    let mut field = block.append_operation(extract).result(0)?.into();
-                    if matches!(field_ty, syntax::Type::Tensor(..)) {
-                        let memref = gen.lower_type(field_ty)?;
-                        field = crate::codegen::lower::expr::memref_of(gen, &block, field, memref)?;
-                    }
-                    field
+                    block.append_operation(extract).result(0)?.into()
                 };
+                if let Some(tensor_ty) = crate::codegen::generator::tensor_payload_of(&field_ast) {
+                    // Tuple fields store tensor descriptors, including for borrowed tensors.
+                    // When the tuple itself is borrowed, read the descriptor from its slot.
+                    if borrowed {
+                        let load = OperationBuilder::new("llvm.load", gen.loc())
+                            .add_operands(&[field])
+                            .add_results(&[gen.field_type(tensor_ty)?])
+                            .build()?;
+                        field = block.append_operation(load).result(0)?.into();
+                    }
+                    let memref = crate::codegen::generator::memref_without_extents(
+                        gen.lower_type(tensor_ty)?,
+                    );
+                    field = crate::codegen::lower::expr::memref_of(gen, &block, field, memref)?;
+                }
                 bind_tuple_payload(gen, part, field, &field_ast, block, tensors)?;
             }
         }

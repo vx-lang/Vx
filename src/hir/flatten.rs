@@ -3888,7 +3888,10 @@ impl<'r> Lowerer<'r> {
                             })?;
                     let member = format!("_{i}");
                     let field = match &binding_ty {
-                        Type::Borrow { inner, .. } if borrowed => {
+                        // A tensor's borrow uses its descriptor, so read the field as a tensor.
+                        Type::Borrow { inner, .. }
+                            if borrowed && !matches!(inner.as_ref(), Type::Tensor(..)) =>
+                        {
                             let (access, _) = self.field_of(&gid, &member)?;
                             let lty =
                                 self.lower_ty_synth(inner).ok_or(Decline::TypeNotModelled {
