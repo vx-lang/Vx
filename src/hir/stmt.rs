@@ -1285,7 +1285,8 @@ impl<'a> TypeChecker<'a> {
         order.read_before_a_change
     }
 
-    /// A proof after evaluating the arguments can read only values that still agree.
+    /// For each argument, whether its value still matches its expression after all the arguments
+    /// run. A later argument can change a variable that it reads.
     pub(super) fn stable_call_arguments(&self, args: &[Expr]) -> Vec<bool> {
         let mut stable = vec![true; args.len()];
         let mut later_writes = std::collections::HashSet::new();
