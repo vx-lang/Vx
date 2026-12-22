@@ -1,0 +1,97 @@
+//===- a_match_moves_a_mut_reference_out_of_an_enum.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// An arm that binds the `&mut` inside `Some(r)` moves it out of `opt`, as `opt.unwrap()` does. A
+// second `match` would give a second `&mut` to `x` while the first is still in use.
+import core::option;
+
+enum Slot {
+  Has(&mut i64),
+  Empty,
+}
+
+// CHECK: Error[E4001] {{.*}}:[[@LINE+12]]:{{[0-9]+}}: Use of moved or consumed linear variable: opt
+fn two_matches() -> void {
+  let mut x = 42i64;
+  let opt = Option<&mut i64>::Some(&mut x);
+  let a = match opt {
+    Option<&mut i64>::Some(r) => {
+      r
+    },
+    Option<&mut i64>::None() => {
+      panic("none")
+    }
+  };
+  let b = match opt {
+    Option<&mut i64>::Some(r) => {
+      r
+    },
+    Option<&mut i64>::None() => {
+      panic("none")
+    }
+  };
+  *a = 1;
+  *b = 2;
+}
+
+// CHECK: Error[E4001] {{.*}}:[[@LINE+4]]:{{[0-9]+}}: `opt` is moved inside this loop
+fn a_match_in_a_loop() -> void {
+  let mut x = 42i64;
+  let opt = Option<&mut i64>::Some(&mut x);
+  for i in 0..2 {
+    match opt {
+      Option<&mut i64>::Some(r) => {
+        *r = 7;
+      },
+      Option<&mut i64>::None() => {}
+    }
+  }
+}
+
+// CHECK: Error[E4001] {{.*}}:[[@LINE+13]]:{{[0-9]+}}: Use of moved or consumed linear variable: opt
+fn a_use_after_the_match() -> void {
+  let mut x = 42i64;
+  let opt = Option<&mut i64>::Some(&mut x);
+  let a = match opt {
+    Option<&mut i64>::Some(r) => {
+      r
+    },
+    Option<&mut i64>::None() => {
+      panic("none")
+    }
+  };
+  *a = 1;
+  let again = opt;
+}
+
+// CHECK: Error[E4001] {{.*}}:[[@LINE+10]]:{{[0-9]+}}: Use of moved or consumed linear variable: s
+fn an_enum_of_the_program() -> void {
+  let mut x = 1i64;
+  let s = Slot::Has(&mut x);
+  match s {
+    Slot::Has(t) => {
+      *t = 2;
+    }
+    Slot::Empty => {}
+  }
+  match s {
+    Slot::Has(t) => {
+      *t = 3;
+    }
+    Slot::Empty => {}
+  }
+}
+
+fn main() -> i32 {
+  two_matches();
+  a_match_in_a_loop();
+  a_use_after_the_match();
+  an_enum_of_the_program();
+  return 0;
+}
