@@ -173,6 +173,11 @@ pub enum DiagnosticCode {
     /// The warning gives the reason once for the compile, and each failed proof gives its own
     /// error. `VX_SOLVER=z3` uses z3 in place of the solver written in Vx.
     W1040,
+    /// A `transfer` in a loop of host code copies a variable that the loop does not change, so
+    /// each pass makes the same copy. A copy from a GPU also waits for the GPU. Put the
+    /// `transfer` before the loop. A loop that uses the variable in another way gets no
+    /// warning, because the use can change it, for example in a function that gets a `&`.
+    W1041,
 
     // --- Parser Errors (E1xxx) ---
     /// Unexpected token
@@ -570,7 +575,9 @@ pub enum DiagnosticCode {
     /// Declare it before the value that holds the reference.
     E4005,
     /// An assignment through a shared reference: `*r = v`, `r.f = v` or `r[i] = v` where
-    /// `r` is a `&T`. A shared reference only reads; writing needs a `&mut T`. The same for a
+    /// `r` is a `&T`. A shared reference only reads; writing needs a `&mut T`. A view through a
+    /// `&`, such as `t[2]` with `t : &Tensor<..>`, only reads too: it cannot be declared `mut`,
+    /// written, borrowed `&mut` or used for a `&mut self` call. The same for a
     /// `*const T` pointer and for a view of memory made from one: a write, a `&mut` borrow or a
     /// `&mut self` call through it. Writing needs a `*mut T`. A call through `f : &F` of a
     /// closure that changes a value it captures is one too. Pass the closure by value or as `&mut`.
@@ -643,15 +650,22 @@ pub enum DiagnosticCode {
     /// it there. A second call of it is E4001.
     E4017,
     /// A broadcast, or a view made from one, where the elements of a tensor must be in one block
-    /// of memory: an argument of a function, an input of an `mlir!` block, or the tensor of
-    /// `reshape` or `transpose`. `t.broadcast([3, 4])` repeats the elements of `t` and does not
-    /// copy them. Pass a copy, made with `.clone()`.
+    /// of memory: an argument of a function, a `&Tensor` part of a struct or tuple literal, an
+    /// input of an `mlir!` block, a tensor that a closure captures, or the tensor of `reshape` or
+    /// `transpose`. `t.broadcast([3, 4])` repeats the elements of `t` and does not copy them. A `&`
+    /// variable that points to a broadcast, as `r` after `let r = &wide`, is one too. Pass a copy,
+    /// made with `.clone()`.
     E4018,
     /// A write through a broadcast, or through a view made from one: an assignment to an element
     /// or a row of it, or a `&mut` borrow of it. Each element of the tensor shows at many indexes
     /// of the broadcast, so one write would change all of them. A broadcast is read-only, as in
     /// NumPy. Write to the tensor itself, or to a copy made with `.clone()`.
     E4019,
+    /// A compound assignment such as `v += x` to a variable that a `let` made a view. Such a view
+    /// is a row `q[i]`, a field `h.t`, `q.reshape(..)`, or a view of memory from a pointer. `+=` changes the
+    /// elements of a tensor in place, and a view does not own its elements. Change the tensor
+    /// that owns them (`q += x`), or give the variable a new tensor with `v = v + x`.
+    E4020,
 
     // --- Safety Errors (E5xxx) ---
     /// Unsafe function call outside unsafe block. `Tensor<..>::uninit()` is one: its elements
@@ -679,8 +693,30 @@ pub enum DiagnosticCode {
     /// function, an associated function or a method with no `pub` is private to its file, as
     /// in Rust. A `pkg` function is visible to the files of its package only. So a
     /// library can keep a helper that only its own code may call, such as one that reads
-    /// through a raw pointer.
+    /// through a raw pointer. A struct, an enum, a trait or a constant has a level too, and a
+    /// file that the level does not reach cannot name it. A method of a trait impl has the level
+    /// of its trait.
     E5005,
+    /// A signature that names a type, a trait or a constant that is less visible than the
+    /// signature, such as a `pub fn` that takes a `pkg` struct. A caller could then hold a value
+    /// of a type that it cannot name. A method of a type is no more visible than the type.
+    E5006,
+    /// A read or a change of a field from code that the level of the field does not reach. A
+    /// field with no level is private to its file. `pub len` lets each file read and change
+    /// it. `pub get len` lets each file read it, and only its own file change it. An assignment,
+    /// a `&mut`, a method that takes `&mut self`, a struct literal and an `mlir!` block that
+    /// makes a value each change a field. A program that links a library through its `.vxlib`
+    /// is another package, so it can use a field of the library only where the level is `pub`.
+    E5007,
+    /// An impl of a sealed trait outside the package of the trait. Each file can use a
+    /// `pub sealed trait`, but only its own package can implement it. So the package knows each
+    /// impl of the trait, and it can add a method to the trait without breaking other packages.
+    E5008,
+    /// A use of a `pkg impl` outside its package. A call of a method of the impl uses it. So do an
+    /// operator that the impl gives and a call of a generic function whose bound the impl
+    /// satisfies. An impl with no level has the level of its trait. A `pkg impl Show for Plan`
+    /// still keeps every other package from writing a second impl of `Show` for `Plan`.
+    E5009,
 
     // --- Topology/Hardware Errors (E6xxx) ---
     /// Topology mismatch in function call
@@ -927,7 +963,8 @@ pub enum DiagnosticCode {
     E7004,
 
     // --- Contract/Verification Errors (E8xxx) ---
-    /// Cannot prove postcondition
+    /// Cannot prove postcondition. When the solver found values for which it is false, a note
+    /// gives them.
     E8001,
     /// Comptime assert failed
     E8002,
@@ -941,7 +978,7 @@ pub enum DiagnosticCode {
     /// A call does not meet the called function's precondition (`requires`)
     E8006,
     /// An access clause that does not hold: an `atomic(t)` whose body uses `t` without an atomic
-    /// operation, a `reads_only(t)` whose body may write `t`, or a `writes_only()` whose body may
+    /// operation, other than to ask for its size, a `reads_only(t)` whose body may write `t`, or a `writes_only()` whose body may
     /// write memory
     E8007,
     /// A loop invariant that the prover cannot show to hold when the loop starts
@@ -981,10 +1018,13 @@ pub enum DiagnosticCode {
     /// function of the module to change a value of the type. Then the invariant holds for each
     /// value of the type outside its module.
     E8014,
-    /// A `safe` extern function that returns a value of a type with an invariant, or takes a
-    /// `&mut` or a `*mut` to such a value. C code does not keep the invariant, and a call of a
-    /// `safe` function needs no `unsafe`. So C code could return or change such a value with no
-    /// mark in the program. Remove `safe`, so that each call is in an `unsafe` block.
+    /// A `safe` extern function through which C code makes or changes a value of a type with an
+    /// invariant. The function returns such a value, or a function that returns one. Or it
+    /// takes a `&mut` or a `*mut` to one, or a function that C code can call with one. C code
+    /// does not keep the invariant, and a call of a `safe` function needs no `unsafe`. So C code
+    /// could make or change such a value with no mark in the program. The same holds for a value
+    /// with a field that the file of the function cannot change. Remove `safe`, so that each
+    /// call is in an `unsafe` block.
     E8015,
     /// An `mlir!` block outside `unsafe` that the compiler cannot verify as safe. The compiler
     /// verifies a block whose operations are on a list of `arith` and `math` operations that give
@@ -1001,6 +1041,35 @@ pub enum DiagnosticCode {
     /// program to the next, so the block writes the struct type in full, such as
     /// `!llvm.struct<(i64, i64)>`.
     E8018,
+    /// The compiler cannot prove the invariant of a type in the file that declares the type. A
+    /// function of that file assumes the invariant for each value of the type that it gets. At
+    /// each `return`, the invariant must hold again for the value that the function returns, and
+    /// for each value behind a `&mut` parameter. Each struct literal of the type must also give a
+    /// value for which the invariant holds. Add a check, such as an `if` that stops the program,
+    /// so that the compiler knows the invariant holds.
+    E8019,
+    /// A call of a function with `without invariant` from another file. Such a function gets and
+    /// gives back values whose invariant may not hold, so only the file that declares it can call
+    /// it. Code in another file calls a function of that file without the clause.
+    E8020,
+    /// A function that changes a `&` tensor parameter with an atomic operation, but has no
+    /// `ensures atomic(t)` for it. An atomic operation is a call whose function says `atomic` for
+    /// that argument, as the element atomics of `core::sync::atomic` do, or an `mlir!` block with
+    /// `ensures : [atomic(t)]`. A task sees what a call does to a tensor only in the signature of
+    /// the function. So the clause tells it that the call changes the tensor, and another task
+    /// may then use the tensor only in atomic operations.
+    E8021,
+    /// A branch, a division, a shift amount or an index depends on a secret value. The time of
+    /// each of these can depend on the value, so the time can show the secret. A value is secret
+    /// when it comes from the field of a `Secret<T>` or a `Choice`, also through local variables.
+    /// Only `core::ct` reads that field. Compute both values and pick one with `ct_select`, or use
+    /// masks. Call `declassify` first if the value can be public.
+    E8101,
+    /// A function of `core::ct` returns a value that depends on a secret as a plain number or a
+    /// `bool`. The value then leaves `core::ct` without the type that protects it. Return a
+    /// `Secret<T>` or a `Choice`. Only `declassify`, which `vxc --audit` lists, gives the plain
+    /// value.
+    E8103,
 }
 
 impl std::fmt::Display for DiagnosticCode {

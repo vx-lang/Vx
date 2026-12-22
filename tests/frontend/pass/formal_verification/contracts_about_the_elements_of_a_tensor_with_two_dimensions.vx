@@ -1,0 +1,105 @@
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc %s --action emit-mlir -j 2 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// `a[i][j]` and `a[k][l]` are one element when `i == k` and `j == l`. A write `a[i][j] = v`
+// changes only that element, so the facts about the other elements stay.
+// `contracts_about_the_elements_of_a_tensor_with_two_dimensions_that_do_not_hold.vx` has the
+// proofs that the prover must refuse.
+
+import core::iter;
+
+// `i == j`, so `a[j][k]` is the element `a[i][k]`.
+fn _equal_indexes(a : &Tensor<i64, [4, 4]>, i : usize, j : usize, k : usize) -> i64
+requires i < 4 && j < 4 && k < 4 && i == j
+requires a[i][k] == 3
+ensures return == 3 {
+  return a[j][k];
+}
+
+// The write gives the value of the element.
+fn _the_written_element(a : &mut Tensor<i64, [4, 4]>, i : usize, j : usize) -> i64
+requires i < 4 && j < 4
+ensures return == 7 {
+  a[i][j] = 7;
+  return a[i][j];
+}
+
+// `i` is not 1, so the write does not change `a[1][0]`.
+fn _another_row(a : &mut Tensor<i64, [4, 4]>, i : usize) -> i64
+requires i < 4 && i != 1
+requires a[1][0] == 2
+ensures return == 2 {
+  a[i][0] = 5;
+  return a[1][0];
+}
+
+// `j` is not 2, so the write does not change `a[1][2]`.
+fn _another_column(a : &mut Tensor<i64, [4, 4]>, j : usize) -> i64
+requires j < 4 && j != 2
+requires a[1][2] == 2
+ensures return == 2 {
+  a[1][j] = 5;
+  return a[1][2];
+}
+
+// Each write keeps the facts about the elements at other numbers.
+fn _two_writes(a : &mut Tensor<i64, [4, 4]>) -> i64
+requires a[0][0] == 1
+ensures return == 6 {
+  a[0][1] = 2;
+  a[1][0] = 3;
+  return a[0][0] + a[0][1] + a[1][0];
+}
+
+// The value reads the element before the write.
+fn _a_value_that_reads_the_tensor(a : &mut Tensor<i64, [4, 4]>) -> i64
+requires a[2][3] == 4
+ensures return == 5 {
+  a[2][3] = a[2][3] + 1;
+  return a[2][3];
+}
+
+// Each pass writes 0 to one more element of the row `r`.
+fn _zero_a_row(a : &mut Tensor<i64, [4, 8]>, r : usize, n : usize) -> i64
+requires r < 4 && n <= 8
+ensures range(0, n as i64).all(| j : i64 | a[r][j as usize] == 0) {
+  let mut k : usize = 0;
+  while k < n
+  invariant k <= n
+  invariant range(0, k as i64).all(| j : i64 | a[r][j as usize] == 0) {
+    a[r][k] = 0;
+    k = k + 1;
+  }
+  return 0;
+}
+
+// Each pass writes 0 to one more element of the column `c`.
+fn _zero_a_column(a : &mut Tensor<i64, [4, 8]>, c : usize, n : usize) -> i64
+requires c < 8 && n <= 4
+ensures range(0, n as i64).all(| i : i64 | a[i as usize][c] == 0) {
+  for k in 0..n
+  invariant range(0, k as i64).all(| i : i64 | a[i as usize][c] == 0) {
+    a[k][c] = 0;
+  }
+  return 0;
+}
+
+// After the write, the element `a[i][j]` of the row `i` is 0.
+fn _any_after_the_write(a : &mut Tensor<i64, [4, 4]>, i : usize, j : usize) -> i64
+requires i < 4 && j < 4
+ensures range(0, 4).any(| k : i64 | a[i][k as usize] == 0) {
+  a[i][j] = 0;
+  return 0;
+}
+
+// The write is to the row 2, so the fact about the row 0 stays.
+fn _a_range_over_another_row(a : &mut Tensor<i64, [4, 4]>) -> i64
+requires range(0, 4).all(| k : i64 | a[0][k as usize] == 1)
+ensures range(0, 4).all(| k : i64 | a[0][k as usize] == 1) {
+  a[2][1] = 7;
+  return 0;
+}
+
+fn main() -> i32 {
+  return 0;
+}

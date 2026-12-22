@@ -525,6 +525,8 @@ impl<'a> MacroExpander<'a> {
         let mut expander = Self::new(self.macros, self.trait_defaults);
         expander.module = module.module_path.clone();
         expander.expand_module_from_zero(module)?;
+        // A name can only be resolved after the macros that may declare it are expanded.
+        crate::syntax::locals::number_locals_in(module);
         module.macro_call_sites = expander.call_sites.take();
         module.macro_homes = expander.homes.take();
         module.macro_written_at = expander.written_at.take();

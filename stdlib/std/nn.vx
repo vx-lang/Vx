@@ -1067,7 +1067,9 @@ pub fn nn_moe_down_add<M : Memory>(y : &mut Tensor<f32, [?], Memory::M>, w : &Te
 
 /// counts[b][e] = the number of pairs of expert e among the pairs 256 * b to 256 * b + 255, of
 /// the first n pairs of `ids`.
-pub fn nn_moe_group_count<M : Memory>(counts : &mut Tensor<i32, [?, ?], Memory::M>, ids : &Tensor<i32, [?], Memory::M>, n : i32, experts : i32) -> void {
+pub fn nn_moe_group_count<M : Memory>(counts : &mut Tensor<i32, [?, ?], Memory::M>, ids : &Tensor<i32, [?], Memory::M>, n : i32, experts : i32) -> void
+ensures reads_only(ids)
+{
   assert(experts > 0 && experts <= 1024 && n >= 0 && n <= ids.len(), "nn_moe_group_count: `experts` must be 1 to 1024, and `ids` needs n values");
   assert(counts.extent(0) * 256 >= n && counts.extent(1) >= experts, "nn_moe_group_count: `counts` needs a row for each 256 pairs, and a column for each expert");
   spawn on(Topology::Device) {
@@ -1107,7 +1109,10 @@ pub fn nn_moe_group_count<M : Memory>(counts : &mut Tensor<i32, [?, ?], Memory::
 /// the last group. It also writes n + i at each position i of `order` that holds no pair.
 /// `order` needs n + experts * (align - 1) positions, and `tile_expert` one for each `align` of
 /// them.
-pub fn nn_moe_group_offsets<M : Memory>(base : &mut Tensor<i32, [?, ?], Memory::M>, starts : &mut Tensor<i32, [?], Memory::M>, tile_expert : &Tensor<i32, [?], Memory::M>, order : &Tensor<i32, [?], Memory::M>, counts : &Tensor<i32, [?, ?], Memory::M>, n : i32, experts : i32, align : i32) -> void {
+pub fn nn_moe_group_offsets<M : Memory>(base : &mut Tensor<i32, [?, ?], Memory::M>, starts : &mut Tensor<i32, [?], Memory::M>, tile_expert : &Tensor<i32, [?], Memory::M>, order : &Tensor<i32, [?], Memory::M>, counts : &Tensor<i32, [?, ?], Memory::M>, n : i32, experts : i32, align : i32) -> void
+ensures atomic(tile_expert)
+ensures atomic(order)
+{
   assert(experts > 0 && experts <= 1024 && align > 0, "nn_moe_group_offsets: `experts` must be 1 to 1024, and `align` above 0");
   assert(starts.len() > experts && counts.extent(0) * 256 >= n && counts.extent(1) >= experts && base.extent(0) * 256 >= n && base.extent(1) >= experts, "nn_moe_group_offsets: `starts` needs experts + 1 values, and `counts` and `base` a row for each 256 pairs");
   assert(order.len() >= n + experts * (align - 1) && tile_expert.len() * align >= order.len(), "nn_moe_group_offsets: `order` needs n + experts * (align - 1) positions, and `tile_expert` one for each align of them");
@@ -1249,7 +1254,10 @@ pub fn nn_moe_group_offsets<M : Memory>(base : &mut Tensor<i32, [?, ?], Memory::
 /// before its own, and after those in its own block with a smaller p. `base` is from
 /// `nn_moe_group_offsets`. An atomic store writes it, because the checker cannot see that no two
 /// pairs get the same position.
-pub fn nn_moe_group_place<M : Memory>(order : &Tensor<i32, [?], Memory::M>, ids : &Tensor<i32, [?], Memory::M>, base : &Tensor<i32, [?, ?], Memory::M>, n : i32) -> void {
+pub fn nn_moe_group_place<M : Memory>(order : &Tensor<i32, [?], Memory::M>, ids : &Tensor<i32, [?], Memory::M>, base : &Tensor<i32, [?, ?], Memory::M>, n : i32) -> void
+ensures atomic(order)
+ensures reads_only(ids)
+{
   assert(n >= 0 && n <= ids.len() && base.extent(0) * 256 >= n, "nn_moe_group_place: `ids` needs n values, and `base` a row for each 256 pairs");
   spawn on(Topology::Device) {
     for b in 0..(n + 255) / 256 across blocks {
@@ -1284,7 +1292,9 @@ pub fn nn_moe_group_place<M : Memory>(order : &Tensor<i32, [?], Memory::M>, ids 
 /// kernels above make them, in `order`. `counts`, `base`, `starts` and `tile_expert` are as for
 /// those kernels. The result is `order` as a `Distinct` tensor, so a kernel can write at the rows
 /// that it names.
-pub fn nn_moe_group<M : Memory>(order : Tensor<i32, [?], Memory::M>, counts : &mut Tensor<i32, [?, ?], Memory::M>, base : &mut Tensor<i32, [?, ?], Memory::M>, starts : &mut Tensor<i32, [?], Memory::M>, tile_expert : &Tensor<i32, [?], Memory::M>, ids : &Tensor<i32, [?], Memory::M>, experts : i32, align : i32) -> Distinct<Tensor<i32, [?], Memory::M>> {
+pub fn nn_moe_group<M : Memory>(order : Tensor<i32, [?], Memory::M>, counts : &mut Tensor<i32, [?, ?], Memory::M>, base : &mut Tensor<i32, [?, ?], Memory::M>, starts : &mut Tensor<i32, [?], Memory::M>, tile_expert : &Tensor<i32, [?], Memory::M>, ids : &Tensor<i32, [?], Memory::M>, experts : i32, align : i32) -> Distinct<Tensor<i32, [?], Memory::M>>
+ensures atomic(tile_expert)
+{
   let n = ids.len();
   nn_moe_group_count(counts, ids, n, experts);
   nn_moe_group_offsets(base, starts, tile_expert, &order, counts, n, experts, align);

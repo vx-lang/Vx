@@ -1,0 +1,53 @@
+//===- a_task_runs_its_last_expression_with_no_value.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The last expression of a task with a handle has no `;` and gives no value. The task must
+// still run it.
+//
+// - `a_call`: the last expression is a call of a function that returns `void`.
+// - `a_tasks_block`: the last expression is a `tasks` block, so its task must run too.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: env VX_TASK_RUNTIME=shared VX_TASK_WORKERS=1 vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}the task ran its last call{{$}}
+// CHECK-NEXT: {{^}}the task in the last tasks block ran{{$}}
+// CHECK-NEXT: {{^}}done{{$}}
+
+fn say() -> void {
+  println!("the task ran its last call");
+}
+
+fn a_call() -> void {
+  tasks {
+    let a = spawn {
+      say()
+    };
+    a.join();
+  }
+}
+
+fn a_tasks_block() -> void {
+  tasks {
+    let a = spawn {
+      tasks {
+        let b = spawn {
+          println!("the task in the last tasks block ran");
+        };
+        b.join();
+      }
+    };
+    a.join();
+  }
+}
+
+fn main() -> i32 {
+  a_call();
+  a_tasks_block();
+  println!("done");
+  return 0;
+}

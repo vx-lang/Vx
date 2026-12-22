@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A private field is all a capability needs</title>
+<meta name="author" content="Aditya Kumar">
+<meta name="description" content="In Vx, a function opens a file only with a &amp;Files from its caller, so no code may make a Files out of nothing. Capability types used invariant true for that rule. Now a private field is enough: the compiler refuses a struct literal, an mlir! block and a safe extern function that would make the value. The same rule protects types that own a resource, such as File.">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+
+<meta property="og:title" content="A private field is all a capability needs">
+<meta property="og:description" content="A private field now stops every way to forge a capability in Vx: struct literals, mlir! blocks and safe extern functions. No keyword, no attribute, no invariant.">
+<meta property="og:type" content="article">
+<meta property="article:published_time" content="2026-12-20T18:00:00Z">
+<meta property="og:url" content="https://vxlang.org/blog/a-private-field-is-all-a-capability-needs.html">
+<meta property="og:image" content="https://vxlang.org/cards/blog-a-private-field-is-all-a-capability-needs.png">
+<meta property="og:image:alt" content="A private field is all a capability needs: a struct literal, an mlir! block and a safe extern function each get an error.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://vxlang.org/cards/blog-a-private-field-is-all-a-capability-needs.png">
+
+<link rel="alternate" type="application/atom+xml" title="Vx" href="/blog/feed.xml">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+
+<header class="nav">
+  <a class="brand" href="/">
+    <span class="mark">Vx</span>
+  </a>
+  <nav>
+    <a href="/docs/getting-started.html">Install</a>
+    <a href="/docs/tour.html">Language tour</a>
+    <a href="/docs/">Docs</a>
+    <a href="/blog/">Blog</a>
+    <a href="https://github.com/vx-lang/Vx">GitHub</a>
+  </nav>
+</header>
+
+<main>
+
+<article class="post">
+
+<h1>A private field is all a capability needs</h1>
+<p class="post-meta">Aditya Kumar &middot; 20 December 2026</p>
+
+<blockquote class="tldr"><strong>TL;DR</strong> &mdash; In Vx, a function can open a file only
+when its caller passes it a <code>&amp;Files</code>. That works only if no code can construct a
+<code>Files</code> out of nothing. Until now, every capability type in <code>std</code> declared
+<code>invariant true</code> to get this guarantee, because only invariants blocked
+<code>mlir!</code> blocks and <code>safe</code> extern functions. Now a private field is enough.
+Code that cannot set every field of a struct cannot construct that struct. It cannot build one
+with a struct literal, with an <code>mlir!</code> block, even one inside <code>unsafe</code>, or
+through a <code>safe</code> extern function. The same rule protects types that own resources, such as
+<code>File</code> and <code>String</code>.</blockquote>
+
+<p class="lede">A capability is a value that carries a right. The idea is old, and the hard part is
+ensuring no code can construct one out of nothing. Vx now enforces that rule with a feature that
+Rust and C++ programmers use every day: a private field.</p>
+
+<h2 id="rights-as-values"><a href="#rights-as-values">Rights as values</a></h2>
+
+<p>In Vx, <code>main</code> receives a <code>Root</code> that holds all of the program's rights.
+These cover opening files, opening network connections, reading the environment, starting programs,
+and using standard input and output. A function that opens a file takes a
+<code>&amp;Files</code>:</p>
+
+<pre><code><span class="k">import</span> core::result;
+<span class="k">import</span> std::fs;
+<span class="k">import</span> std::root;
+<span class="k">import</span> std::string;
+
+<span class="c">// A function that opens a file says so in its signature: it takes a `&amp;Files`.</span>
+<span class="k">fn</span> <span class="f">can_read</span>(files : &amp;<span class="t">Files</span>, path : &amp;<span class="t">String</span>) -&gt; <span class="t">bool</span> {
+  <span class="k">return</span> <span class="t">File</span>::<span class="f">open</span>(files, path, <span class="t">OpenMode</span>::<span class="t">Read</span>()).<span class="f">is_ok</span>();
+}
+
+<span class="k">fn</span> <span class="f">main</span>(root : <span class="t">Root</span>) -&gt; <span class="t">i32</span> {
+  <span class="k">let</span> path = <span class="t">String</span>::<span class="f">from_literal</span>("notes.txt");
+  <span class="f">println</span>!("{}", <span class="f">can_read</span>(&amp;root.files, &amp;path));
+  <span class="k">return</span> <span class="n">0</span>;
+}</code></pre>
+
+<p>A library with no trusted code (<code>unsafe</code>, <code>extern</code> or <code>mlir!</code>)
+that gets no <code>Files</code> from its caller cannot open a file. The
+<a href="/blog/supply-chain-safety-in-the-compiler.html">supply-chain post</a> shows how
+<code>vxc</code> finds trusted code. The guarantee also holds only as long as no code outside
+<code>std::fs</code> can construct a <code>Files</code>. Apart from a read through a raw pointer,
+which needs <code>unsafe</code> (see the last section), a Vx program has three ways to construct a
+struct:</p>
+
+<ul>
+<li>A struct literal, such as <code>Files { ... }</code>.</li>
+<li>An <code>mlir!</code> block, which builds the value directly in MLIR, the compiler's
+intermediate representation.</li>
+<li>A <code>safe</code> extern function: a C function callable from Vx without an
+<code>unsafe</code> block. C code can return arbitrary bytes as the value.</li>
+</ul>
+
+<p>Copying would be another way. A capability type is not <code>Copy</code> unless its own file
+says so, so using it by value moves it.</p>
+
+<h2 id="the-old-rule"><a href="#the-old-rule">The old rule: an invariant that says nothing</a></h2>
+
+<p>Vx already blocked all three ways for one kind of type: a struct with an invariant.
+<code>Vec</code> declares <code>invariant len &lt;= capacity</code>. Only <code>vec.vx</code> can
+construct a <code>Vec</code> or modify its fields. The prover checks the invariant in that one
+file, and every other file can rely on it. When Vx added capabilities in November
+(<a href="https://github.com/vx-lang/Vx/issues/3750">#3750</a>), every capability type reused this
+rule with an invariant that always holds:</p>
+
+<pre><code><span class="k">pub</span> <span class="k">struct</span> <span class="t">Files</span> {
+  <span class="k">invariant</span> <span class="k">true</span>,
+}</code></pre>
+
+<p>This worked, but it had costs:</p>
+
+<ul>
+<li>Readers had to know the trick. <code>invariant true</code> reads like "no constraint", but it
+meant "no other file can construct this".</li>
+<li>It spread: 43 types in <code>std</code> and the Lean runtime carried it. Most of them were
+resource-owning types, such as <code>File</code>, <code>String</code>, and <code>Box</code>. Their
+only constraint was "no other file touches this pointer".</li>
+<li>A struct with a private field and no invariant was only half safe. A struct literal in another
+file failed to compile, but an <code>mlir!</code> block or a <code>safe</code> extern function
+could still construct the value.</li>
+</ul>
+
+<h2 id="a-private-field-already-says-it"><a href="#a-private-field-already-says-it">A private field already says it</a></h2>
+
+<p>Every field in a Vx struct has a visibility level. Without a level, a field is private to its
+file. A <code>pkg</code> field is visible to every file of its package, and a <code>pub</code>
+field to every file. A read-only level, such as <code>pub get</code> or <code>pkg get</code>, lets
+those files read the field, and only its own file can modify it. A struct literal sets every field,
+so code that cannot modify every field cannot construct the struct with a literal. Rust has the
+same rule.</p>
+
+<p>The compiler now applies this rule to the other two ways (<a
+href="https://github.com/vx-lang/Vx/pull/5515">#5515</a>). If a struct has even one field that
+code cannot modify, that code cannot construct a value of the struct in any of the three ways. So
+<code>Files</code> needs only a private field:</p>
+
+<pre><code><span class="k">import</span> core::marker;
+
+<span class="k">pub</span> <span class="k">struct</span> <span class="t">Files</span> {
+  <span class="c">// No other file can set this field, so no other file can make a `Files`.</span>
+  private : <span class="t">PhantomData</span>&lt;<span class="t">Files</span>&gt;,
+}</code></pre>
+
+<p><code>PhantomData&lt;Files&gt;</code> has size 0, so a <code>Files</code> value still takes no
+memory. Another file that tries all three ways gets three errors:</p>
+
+<pre><code><span class="k">import</span> core::marker;
+<span class="k">import</span> std::fs;
+
+<span class="k">extern</span> {
+  <span class="k">safe</span> <span class="k">fn</span> <span class="f">files_from_c</span>() -&gt; <span class="t">Files</span>;
+}
+
+<span class="k">fn</span> <span class="f">by_literal</span>() -&gt; <span class="t">Files</span> {
+  <span class="k">return</span> <span class="t">Files</span> {
+    private : <span class="t">PhantomData</span>&lt;<span class="t">Files</span>&gt; {}
+  };
+}
+
+<span class="k">fn</span> <span class="f">by_mlir</span>() -&gt; <span class="t">Files</span> {
+  <span class="k">unsafe</span> {
+    <span class="k">return</span> <span class="f">mlir</span>!(inputs : (), returns : <span class="t">Files</span>, dialects : ["llvm"]) {
+      %u = llvm.mlir.undef : !llvm.<span class="k">struct</span>&lt;(<span class="k">struct</span>&lt;()&gt;)&gt;
+      macro.yield %u : !llvm.<span class="k">struct</span>&lt;(<span class="k">struct</span>&lt;()&gt;)&gt;
+    };
+  }
+}
+
+<span class="k">fn</span> <span class="f">main</span>() -&gt; <span class="t">i32</span> {
+  <span class="k">return</span> <span class="n">0</span>;
+}</code></pre>
+
+<pre><code>Error[E8015] at forge_files.vx:5:3: the `safe` extern function `files_from_c` returns a value of `Files`, so C code sets the field `private` of `Files`. The field is private in `fs.vx`, so only code in `fs.vx` can change it. Remove `safe`, so that each call is in an `unsafe` block
+Error[E5007] at forge_files.vx:9:10: this struct literal sets the field `private` of `Files`. The field is private in `fs.vx`, so only code in `fs.vx` can change it
+Error[E5007] at forge_files.vx:16:18: this `mlir!` block makes a value of `Files`. So it sets the field `private` of `Files`. The field is private in `fs.vx`, so only code in `fs.vx` can change it</code></pre>
+
+<p>The rule reaches beyond the struct itself:</p>
+
+<ul>
+<li>An <code>mlir!</code> block or a <code>safe</code> extern function also cannot make a value
+that holds such a struct, such as an <code>Option&lt;Files&gt;</code> or another struct with a
+<code>Files</code> field. A file that already has a <code>Files</code> can still move it into such
+a value.</li>
+<li>A <code>safe</code> extern function cannot return a <code>fn() -&gt; Files</code>. Nor can it
+take a parameter of type <code>fn(Files) -&gt; i32</code>, because C code would call that parameter
+with a <code>Files</code> constructed in C.</li>
+<li>Structs from a library linked through its <code>.vxlib</code> file follow the same rule. That
+file records the visibility level of every field.</li>
+</ul>
+
+<p>The file that declares the type can still construct it in all three ways. That file is where
+the code that grants the capability lives.</p>
+
+<h2 id="your-own-capability"><a href="#your-own-capability">Your own capability</a></h2>
+
+<p>Defining a new capability takes a struct with a private field and a function that decides who
+gets one:</p>
+
+<pre><code><span class="c">// admin.vx</span>
+<span class="k">import</span> core::marker;
+<span class="k">import</span> core::option;
+
+<span class="k">pub</span> <span class="k">struct</span> <span class="t">AdminCap</span> {
+  private : <span class="t">PhantomData</span>&lt;<span class="t">AdminCap</span>&gt;,
+}
+
+<span class="k">pub</span> <span class="k">fn</span> <span class="f">log_in</span>(code : <span class="t">i64</span>) -&gt; <span class="t">Option</span>&lt;<span class="t">AdminCap</span>&gt; {
+  <span class="k">if</span> code != <span class="n">1234</span> {
+    <span class="k">return</span> <span class="t">Option</span>&lt;<span class="t">AdminCap</span>&gt;::<span class="t">None</span>;
+  }
+  <span class="k">return</span> <span class="t">Option</span>&lt;<span class="t">AdminCap</span>&gt;::<span class="t">Some</span>(<span class="t">AdminCap</span> {
+    private : <span class="t">PhantomData</span>&lt;<span class="t">AdminCap</span>&gt; {}
+  });
+}
+
+<span class="k">pub</span> <span class="k">fn</span> <span class="f">set_limit</span>(_admin : &amp;<span class="t">AdminCap</span>, limit : <span class="t">i64</span>) -&gt; <span class="t">i64</span> {
+  <span class="k">return</span> limit;
+}</code></pre>
+
+<p>Another file can get an <code>AdminCap</code> only from <code>log_in</code>:</p>
+
+<!-- vx-doctest: skip: imports admin.vx from the block above -->
+<pre><code><span class="c">// main.vx</span>
+<span class="k">import</span> admin;
+<span class="k">import</span> core::option;
+
+<span class="k">fn</span> <span class="f">main</span>() -&gt; <span class="t">i32</span> {
+  <span class="k">let</span> admin = <span class="f">log_in</span>(<span class="n">1234</span>).<span class="f">unwrap</span>();
+  <span class="f">println</span>!("limit {}", <span class="f">set_limit</span>(&amp;admin, <span class="n">8</span>));
+  <span class="k">return</span> <span class="n">0</span>;
+}</code></pre>
+
+<p>Running it prints <code>limit 8</code>. The capability requires no keyword, attribute, or
+invariant. <code>AdminCap</code> is not <code>Copy</code>, so a function that takes it by value
+consumes it, and the caller cannot use it afterward. A capability that may be copied freely, such
+as permission to read, can implement <code>Copy</code>. Its defining file writes
+<code>impl Copy for ReadRight {}</code>, which works because <code>PhantomData&lt;T&gt;</code> is
+now <code>Copy</code>.</p>
+
+<h2 id="owning-a-resource"><a href="#owning-a-resource">Owning a resource</a></h2>
+
+<p>The same rule protects owned resources. <code>File</code> stores a pointer to the open file in
+a private field:</p>
+
+<pre><code><span class="k">pub</span> <span class="k">struct</span> <span class="t">File</span> {
+  ptr : *<span class="k">mut</span> <span class="t">i8</span>,
+}</code></pre>
+
+<p>Outside <code>unsafe</code> code, no other source file can construct a <code>File</code> from
+an integer or a stale pointer. Every <code>File</code> therefore comes from a function in
+<code>std::fs</code>, and every such function either takes a capability like
+<code>&amp;Files</code> or is <code>unsafe</code>. So, outside <code>unsafe</code> code, a
+<code>File</code> holds a file that was actually opened. Because <code>File</code> is not
+<code>Copy</code>, dropping it closes that file once.</p>
+
+<p>Read-only visibility levels give finer control:</p>
+
+<ul>
+<li><code>String</code> declares <code>pkg get ptr</code>. Other files in <code>std</code> can read
+the pointer, while only <code>string.vx</code> can modify it.</li>
+<li><code>Root</code> declares <code>pub get files : Files</code>. <code>main</code> can lend
+<code>&amp;root.files</code> to a function, but no code can replace the <code>Files</code> inside
+<code>Root</code>.</li>
+</ul>
+
+<p>All 43 types dropped <code>invariant true</code>. Types that keep an invariant now state an
+actual property, such as <code>len &lt;= capacity</code>.</p>
+
+<h2 id="what-still-needs-trust"><a href="#what-still-needs-trust">What still needs trust</a></h2>
+
+<ul>
+<li><code>unsafe</code> code can still read a value through a raw pointer. Because a raw pointer
+can point to arbitrary bytes, that path remains open. An extern function without <code>safe</code>
+can also return any value, but each call of it is in an <code>unsafe</code> block.
+<code>vxc --audit</code> lists each line of trusted code in a program, and
+<code>vxc --no-trusted-code NAME</code> rejects trusted code in the package <code>NAME</code>.</li>
+<li>The file that defines a type can declare a <code>safe</code> extern function returning that
+type. In that case, the author of that file vouches for the C code.</li>
+</ul>
+
+<p>Outside <code>unsafe</code> code, the rule fits in one sentence: code that cannot set a field
+of a struct cannot construct a new value of that struct.
+<a href="https://github.com/vx-lang/Vx/blob/main/docs/lang/visibility.md">docs/lang/visibility.md</a>
+covers the visibility levels, and the error pages explain
+<a href="/errors/E5007/">E5007</a> and <a href="/errors/E8015/">E8015</a>.</p>
+
+<p class="post-foot">Vx is Apache 2.0 with the LLVM exception &mdash;
+<a href="/docs/getting-started.html">install it</a> and try the examples.</p>
+
+</article>
+
+</main>
+
+<footer>
+  <p>Vx is Apache 2.0 with the LLVM exception. <a href="https://github.com/vx-lang/Vx">Source</a>. Questions and discussion: <a href="https://www.reddit.com/r/vxlang">r/vxlang</a>.</p>
+</footer>
+
+<script src="/blog/copy-code.js" defer></script>
+</body>
+</html>

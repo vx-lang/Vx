@@ -22,12 +22,12 @@ import core::marker;
 
 /// A finite float as `digits * 10^exponent`, or a NaN or an infinity. Zero has `digits == 0`.
 /// `negative` is the sign bit, so it is set for -0.0 and for a NaN with its sign bit set.
-struct FloatDecimal {
-  negative : bool,
-  is_nan : bool,
-  is_infinite : bool,
-  digits : u64,
-  exponent : i64,
+pub struct FloatDecimal {
+  pub get negative : bool,
+  pub get is_nan : bool,
+  pub get is_infinite : bool,
+  pub get digits : u64,
+  pub get exponent : i64,
 }
 
 impl Copy for FloatDecimal {}

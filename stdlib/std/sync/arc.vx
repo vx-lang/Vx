@@ -29,12 +29,10 @@ import std::alloc;
 
 /// A value that tasks can share, with a count of its owners. A clone shares the value, and the
 /// drop of the last clone drops the value.
-struct Arc<T> {
+pub struct Arc<T> {
   // The count, at the start of the block. The value is 16 bytes after it.
   count : *mut AtomicI64,
   value : PhantomData<T>,
-
-  invariant true,
 }
 
 // Each clone gives `&T` to the task that holds it, and the last drop can be in any task. So an

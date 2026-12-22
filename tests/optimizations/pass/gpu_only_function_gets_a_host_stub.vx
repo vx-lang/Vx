@@ -16,7 +16,7 @@
 // OBJ-NOT: unsupported GPU operation
 // CHECK: image={{.*}}shfl.sync.down.b32
 // CHECK: __vx_gpu_only_shfl_down{{.*}}runs only on a GPU, but no GPU ran the kernel that calls it, so the CPU did
-// CHECK: llvm.func hidden @shfl_down(
+// CHECK: llvm.func internal @shfl_down(
 // CHECK-NOT: gpu.shuffle
 // CHECK: llvm.call @write(
 // CHECK: llvm.call @abort(

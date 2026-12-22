@@ -271,6 +271,40 @@ def Vx_RsqrtEstimateOp : Vx_Op<"rsqrt_estimate", [Pure,
     let assemblyFormat = "$x attr-dict `:` type($result)";
 }
 
+// An integer, or a vector of integers. The ops below take each lane of a vector
+// on its own.
+def Vx_CtValue : AnyTypeOf<[AnySignlessInteger,
+                            VectorOfRankAndType<[1], [AnySignlessInteger]>]>;
+
+// A select whose time does not depend on `cond`: `a` when `cond` is not 0, else
+// `b`. For vectors, each lane of the result is the lane of `a` when that lane
+// of `cond` is not 0, else the lane of `b`. LLVM can turn a select into a
+// branch, and the time of a branch on a secret shows the secret. `vx-to-llvm`
+// writes `test` and `cmov` on x86-64 and `tst` and `csel` on AArch64 for an
+// integer. For a vector, and for an integer on other targets, it writes the
+// mask arithmetic `(a & m) | (b & ~m)` on a mask `m` that passed through
+// `vx.ct_barrier`.
+def Vx_CtSelectOp : Vx_Op<"ct_select", [Pure,
+        AllTypesMatch<["cond", "a", "b", "result"]>]> {
+    let summary = "A select with no branch on its condition.";
+    let arguments = (ins Vx_CtValue:$cond, Vx_CtValue:$a, Vx_CtValue:$b);
+    let results = (outs Vx_CtValue:$result);
+    let assemblyFormat = "$cond `,` $a `,` $b attr-dict `:` type($result)";
+}
+
+// Gives back `x` through an empty assembly statement, so the optimizer knows
+// nothing about the result. Code that makes a mask from a secret passes it
+// through this, and the optimizer cannot turn the use of the mask into a
+// branch. BoringSSL's `value_barrier` does the same. A vector goes through
+// vector registers on x86-64 and AArch64.
+def Vx_CtBarrierOp : Vx_Op<"ct_barrier", [Pure,
+        AllTypesMatch<["x", "result"]>]> {
+    let summary = "The same value, hidden from the optimizer.";
+    let arguments = (ins Vx_CtValue:$x);
+    let results = (outs Vx_CtValue:$result);
+    let assemblyFormat = "$x attr-dict `:` type($result)";
+}
+
 // Stops the program when two sizes differ. It writes `message` and both sizes
 // to standard error. `cf.assert` cannot do this, because its message is fixed.
 // The op has no region and is no call, so it does not stop loop fusion or
@@ -279,6 +313,7 @@ def Vx_CheckSameSizeOp : Vx_Op<"check_same_size", [MemoryEffects<[MemWrite]>]> {
     let summary = "Stops the program when two sizes differ.";
     let arguments = (ins Index:$first, Index:$second, StrAttr:$message);
     let assemblyFormat = "$first `,` $second `,` $message attr-dict";
+    let hasCanonicalizeMethod = 1;
 }
 
 // The op of a lane routine. Each one has two expansions, and each expansion

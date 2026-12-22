@@ -99,8 +99,15 @@ impl OldValues {
         self.push("$join_", ty, place)
     }
 
+    /// A new name `$gone_N` for the value of the variable `place` where its scope ends. No place
+    /// holds the value after that, so a join of branches does not give it another name.
+    pub(crate) fn new_gone_name(&mut self, ty: &ElementType, place: &Expr) -> Expr {
+        self.push("$gone_", ty, place)
+    }
+
     fn push(&mut self, prefix: &str, ty: &ElementType, place: &Expr) -> Expr {
         let name = Expr::Identifier(IdentifierExpr {
+            local: None,
             name: format!("{prefix}{}", self.0.len()).into(),
             span: Span::default(),
         });
@@ -111,13 +118,16 @@ impl OldValues {
         name
     }
 
-    fn index_of(name: &str) -> Option<usize> {
+    /// `N` of the name `$old_N`. A larger `N` is a newer name.
+    pub(crate) fn index_of(name: &str) -> Option<usize> {
         name.strip_prefix("$old_")?.parse().ok()
     }
 
-    /// The type of an old value or of a value after a join.
+    /// The type of an old value, of a value after a join, or of a value after its scope.
     pub(crate) fn type_of(&self, name: &str) -> Option<&ElementType> {
-        let i = Self::index_of(name).or_else(|| name.strip_prefix("$join_")?.parse().ok())?;
+        let i = Self::index_of(name)
+            .or_else(|| name.strip_prefix("$join_")?.parse().ok())
+            .or_else(|| name.strip_prefix("$gone_")?.parse().ok())?;
         Some(
             &self
                 .0

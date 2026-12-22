@@ -1270,7 +1270,7 @@ pub struct SubspaceInfo {
 /// `func.func private` declaration prepended. Order is load-bearing — the emit records which of
 /// these a function called as a bitmask over this array's indices, so inserting in the middle
 /// renumbers existing entries.
-const RUNTIME_HELPERS: [(&str, &str); 32] = [
+const RUNTIME_HELPERS: [(&str, &str); 36] = [
     ("printMemrefF32", "(memref<*xf32>)"),
     ("printMemrefF64", "(memref<*xf64>)"),
     ("printMemrefI32", "(memref<*xi32>)"),
@@ -1307,6 +1307,10 @@ const RUNTIME_HELPERS: [(&str, &str); 32] = [
         "\"$vx_panic_at\"",
         "(!llvm.ptr, !llvm.ptr, i32) attributes {passthrough = [\"noreturn\", \"cold\"]}",
     ),
+    ("printMemrefI128", "(memref<*xi128>)"),
+    ("printMemrefU128", "(memref<*xi128>)"),
+    ("printMemrefI256", "(memref<*xi256>)"),
+    ("printMemrefU256", "(memref<*xi256>)"),
 ];
 
 // The helper mask is a `u64`, so the table must not grow past 64 entries.
@@ -1720,7 +1724,7 @@ pub(crate) fn ty_mlir(ty: &Type, ctx: &EmitCtx) -> Lowered<MlirTy> {
 /// are their inner type, and a borrowed tensor is the tensor. A memref is already a reference,
 /// and a call site hands over the memref itself. `!llvm.ptr` gave the signature a type that
 /// nothing passes (Vx#417).
-fn runtime_ty(ty: &Type) -> &Type {
+pub(crate) fn runtime_ty(ty: &Type) -> &Type {
     match peel_wrappers(ty) {
         Type::Borrow { inner, .. } if tensor_gid_of(inner).is_some() => peel_wrappers(inner),
         other => other,
@@ -1981,6 +1985,13 @@ pub fn emit_module_mlir(
             t => Some(ty_mlir(t, &ctx).ok()),
         };
         match (params, ret) {
+            // As in the function's header: a statically shaped tensor result is a buffer that
+            // the caller passes first.
+            (Some(mut params), Some(_)) if returns_through_slot(&func.return_type).is_some() => {
+                let slot = returns_through_slot(&func.return_type)?;
+                params.insert(0, MlirTy::Memref(slot));
+                Some((sig.gid, FunctionTy { params, ret: None }))
+            }
             (Some(params), Some(ret)) => Some((sig.gid, FunctionTy { params, ret })),
             _ => None,
         }
@@ -2192,11 +2203,12 @@ pub fn emit_module_mlir(
             (Some(ret), None) => format!(" -> {ret}"),
             (None, _) => String::new(),
         };
-        // `vx.c_abi`: `vx-c-abi` passes the struct arguments and results of an `extern` as C does.
+        // `vx.c_abi`: `vx-c-abi` passes the arguments and results of an `extern` as the C ABI of
+        // the target says.
         let device = sig.is_some_and(|sig| {
             crate::codegen::generator::gets_device_pointer(sig.params.iter().map(peel_wrappers))
         });
-        let c_abi = call_sig.has_struct() && sig.is_some_and(|sig| sig.is_extern(name));
+        let c_abi = c_sig.is_some();
         let mark = match (device, c_abi) {
             (true, true) => " attributes {vx.c_abi, vx.gets_device_pointer}",
             (true, false) => " attributes {vx.gets_device_pointer}",
@@ -2871,7 +2883,7 @@ impl<'a> FnEmit<'a> {
             // cuBLAS. The destination register rides the imm (see `Opcode::MatmulInto`).
             Opcode::Matmul => self.op_matmul(idx, ins),
             Opcode::MatmulInto => self.op_matmul_into(idx, ins),
-            Opcode::ElementwiseInto => self.op_elementwise_into(ins),
+            Opcode::ElementwiseInto => self.op_elementwise_into(idx, ins),
             Opcode::VectorSplat => self.op_vector_splat(idx, ins),
             Opcode::VectorInsert => self.op_vector_insert(idx, ins),
             // Store into a tensor place (no result). A scalar-element place (an `imm = 1`
@@ -3028,11 +3040,8 @@ pub fn emit_function_mlir(
     let ret_slot = returns_through_slot(&func.return_type).map(|mt| ("%arg0".to_string(), mt));
     let arg_offset = u32::from(ret_slot.is_some());
     let mut params = Vec::new();
-    // The type of each parameter, for the C ABI check below.
-    let mut param_tys = Vec::new();
     if let Some((slot, memty)) = &ret_slot {
         params.push(format!("{slot}: {memty}"));
-        param_tys.push(MlirTy::Memref(memty.clone()));
     }
     // `requires valid(p, n)`: a call in safe code proves it, and the author of `unsafe` code keeps
     // the promise.
@@ -3053,7 +3062,6 @@ pub fn emit_function_mlir(
             attrs = format!(" {{{mark}}}");
         }
         params.push(format!("%arg{n}: {pty}{attrs}"));
-        param_tys.push(pty);
     }
     // A `Pinned<i32, ..>` return is the scalar it wraps, as at a call site.
     let ret_elem = match peel_wrappers(&func.return_type) {
@@ -3233,20 +3241,18 @@ pub fn emit_function_mlir(
     // A function declared `-> !` is `noreturn` to LLVM. A call to it runs at most once, so it is
     // also `cold` and `noinline`: a small function that calls it stays small enough to inline.
     // An `extern fn` stays exported: `vx-hide-program-symbols` skips a function with `vx.pub`.
+    // That pass gives a function with `vx.private` internal linkage.
     let mut attrs = Vec::new();
     if crate::syntax::is_never_ty(&func.return_type) {
         attrs.push("passthrough = [\"noreturn\", \"cold\", \"noinline\"]".to_string());
     }
     if func.exported {
         attrs.push("vx.pub".to_string());
-        // `vx-c-abi` takes the struct parameters and result as a C caller passes them.
-        let header = FunctionTy {
-            params: param_tys,
-            ret: ret_mlir.clone(),
-        };
-        if header.has_struct() {
-            attrs.push("vx.c_abi".to_string());
-        }
+        // `vx-c-abi` takes the parameters and result as a C caller passes them.
+        attrs.push("vx.c_abi".to_string());
+    }
+    if crate::codegen::generator::is_file_private(func) {
+        attrs.push("vx.private".to_string());
     }
     // A function that holds a `spawn` keeps the Vx name and type of each parameter, so the
     // compiler can describe the parameters of a GPU kernel that `--emit-ptx` writes.
@@ -3447,7 +3453,9 @@ mod tests {
         let tokens = lexer.tokenize();
         let mut parser = crate::parser::Parser::new(&tokens, src);
         let prog = parser.parse().expect("parse failed");
-        prog.functions.into_iter().next().expect("expected one fn")
+        let mut f = prog.functions.into_iter().next().expect("expected one fn");
+        crate::syntax::locals::number_locals(&mut f);
+        f
     }
 
     /// Lower a function to flat HIR, emit MLIR, and check it parses + verifies in a real MLIR

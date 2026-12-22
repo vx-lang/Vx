@@ -115,6 +115,8 @@ fn main() -> i32 {
 
 For the same reason, the code after the `spawn` cannot move `t` (E4007), and `t` must not end before the task does (E4014).
 
+The value of a task is the value of its last expression, or the value of a `return` in it. That value can be a reference to a variable from outside the task. The task's handle, and then the value of its `join()`, hold the borrow of that variable, as a `let` does. A reference to a variable of the task is an error (E4005), because that variable is gone once the task ends.
+
 A task can write through a `&mut` that it uses. So a task that uses a `&mut` local writes that local, also when it only reads through it. A task that uses a struct, an enum or a tuple with a `&mut` in it writes that value too. Until the task's join, no other task and no code after the `spawn` can use that value:
 
 ```vx
@@ -162,6 +164,10 @@ fn main() -> i32 {
   return 0;
 }
 ```
+
+An element atomic of `core::sync::atomic` on a tensor `t`, such as `atomic_fetch_add_i32(&t, i, 1, ordering)`, is an atomic access of `t`. So is a call that passes `t` to a parameter that the function names in `ensures atomic(..)`. A task that accesses `t` only atomically writes `t`, but its hold on `t` does not conflict with another atomic access. So two tasks, or a task and the code after its `spawn`, can change `t` with atomic operations at the same time. A plain read of `t` conflicts with them until the join (E4002, E4003, E4004). A task that accesses `t` both atomically and in another way writes `t`, and every other access conflicts with it.
+
+A task sees only the signature of a function that it calls. So a function that changes a `&` tensor parameter with an atomic access says `ensures atomic(t)` (E8021). Such a function may use `t` only in atomic accesses and in the size queries `t.len()` and `t.extent(i)` (E8007).
 
 Tasks that must write one place share an atomic, such as `AtomicI32` in `core::sync::atomic`. The rules are T5, S5, S6 and U1 to U4 in [`cpu_tasks_send_sync_and_shared_atomics.md`](../discussions/cpu_tasks_send_sync_and_shared_atomics.md).
 

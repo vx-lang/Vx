@@ -14,16 +14,16 @@
 //
 //===----------------------------------------------------------------------===//
 
-enum Option<T> {
+pub enum Option<T> {
   Some(T),
   None,
 }
 
-trait Iterator<Iter, Item> {
+pub trait Iterator<Iter, Item> {
   fn next(self : Iter)->Option<Item>;
 }
 
-struct Range {
+pub struct Range {
   start : i64, end : i64,
 }
 

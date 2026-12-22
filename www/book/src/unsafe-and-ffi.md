@@ -268,6 +268,10 @@ It also lists each use of trusted code, which the compiler does not check: each 
 value that only one module can build. For `core` and `std`, a last line gives only the counts. `vxc --audit-library` lists
 their uses too.
 
+The audit lists each call of `declassify` too. A call of `declassify` makes a secret value of
+`core::ct` public, so a review should read each one. The compiler checks such a call, so it is not
+trusted code, and `--no-trusted-code` allows it.
+
 To keep trusted code out of a package, give `--no-trusted-code NAME` with `--package NAME=DIR`.
 Each use of trusted code in the package is then an error (E5003). Code that a macro of the package
 writes into another file is in the package too. So is code that a macro of another package writes

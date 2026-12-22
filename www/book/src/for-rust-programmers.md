@@ -9,11 +9,16 @@ lists what to change. Each item shows the Rust form and the Vx form.
   everything the module declares.
 - **`extern fn` exports a symbol.** An `extern fn` is exported from the object file, so C can call
   it. `pub` does not export.
-- **A function without `pub` is private to its file**, as in Rust. Write `pub fn` for a function
-  or method that another file calls. A method of a trait impl is public and takes no `pub`.
-  `pkg fn` is visible to each file of the same package, such as `std`, as `pub(crate)` is in
-  Rust. Vx has no `pub(..)`.
-  Structs, enums and traits take no `pub`: a module that imports them sees them all.
+- **An item without `pub` is private to its file**, as in Rust. Write `pub fn`, `pub struct`,
+  `pub enum`, `pub trait` or `pub const` for an item that another file names. A method of a trait
+  impl takes no `pub`: it has the level of its trait. `pkg` makes an item visible to each file of
+  the same package, such as `std`, as `pub(crate)` is in Rust. Vx has no `pub(..)`. A `pub { }` or
+  `pkg { }` block gives its level to each item in it, at the top of a file or in an `impl`.
+  A field without `pub` is private to its file too. `pub get len : u64` lets each file read
+  `len`, and only its own file change it. `pub get pkg set len` lets each file of the package
+  change it. Each file can use a `pub sealed trait`, and only its own package can implement it.
+  Rust gets the same effect from a private supertrait. Rust has no level for an impl. In Vx,
+  only the package of a `pkg impl Debug for Plan` can use it.
 - **No attributes.** There is no `#[derive(..)]`, `#[test]` or `#[inline]`.
 
 ## Functions and methods
@@ -67,6 +72,20 @@ lists what to change. Each item shows the Rust form and the Vx form.
 - **Uninitialized storage is `unsafe`.** `MaybeUninit` has no equivalent. Write
   `unsafe { Tensor<f32, [4]>::uninit() }` and set every element before reading it, or use
   `Tensor<f32, [4]>::new()`, which is zeroed.
+
+## Ownership and borrowing
+
+- **Vx copies a field that holds only `Copy` values.** In Rust, `let a = s.l; let b = s.l;` is
+  E0382 when the type of `l` is not `Copy`. Vx copies a field whose type holds only numbers and
+  other `Copy` values, also when that type is not `Copy`. So both lines compile. A field with
+  something to drop, such as a `Vec`, moves as in Rust.
+- **A field cannot move out of a value with no name.** Rust accepts `let x = make().a;`. Vx gives
+  E4013, because the value drops all of its fields at the end of the statement. Write
+  `let m = make();` and then `let x = m.a;`.
+- **A closure or a task holds the whole variable.** Rust 2021 captures only the fields that a
+  closure uses. In Vx, a closure or a task that changes `s.v` holds all of `s`, until the last use
+  of the closure or the join of the task. Borrow the field first: `let v = &mut s.v;`.
+  [One field of a struct](tasks.md#one-field-of-a-struct) shows a program.
 
 ## Control flow
 

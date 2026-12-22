@@ -34,24 +34,20 @@ const WATCH_VERSION : i64 = 12;
 const WATCH_WORDS : i64 = 13;
 
 /// The end of a watch channel that sends. A watch channel has one.
-struct WatchSender<T> {
+pub struct WatchSender<T> {
   words : *mut AtomicI64,
   data : *mut T,
   // The line that made the channel, for the deadlock report.
   made : Location,
-
-  invariant true,
 }
 
 /// An end of a watch channel that receives. Clone it to watch the value in many tasks.
-struct WatchReceiver<T> {
+pub struct WatchReceiver<T> {
   words : *mut AtomicI64,
   data : *mut T,
   made : Location,
   // The version of the value that this receiver saw last, in a word of its own.
   seen : *mut AtomicI64,
-
-  invariant true,
 }
 
 unsafe impl<T : Send> Send for WatchSender<T> {}

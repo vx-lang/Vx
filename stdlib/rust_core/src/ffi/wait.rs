@@ -724,17 +724,18 @@ pub(crate) mod clock {
         ticks
     }
 
-    /// Two ticks of the coarse clock, which `clock_getres` gives. The kernel can move it on a
-    /// little after a tick.
+    /// Two ticks of the coarse clock, which `clock_getres` gives, and at least 10 ms, as on macOS.
+    /// The kernel moves the clock on at a timer tick, and a virtual machine can delay a tick.
+    /// Under QEMU, the clock was a little more than two ticks of 1 ms behind.
     pub(crate) fn coarse_lag_ns() -> i64 {
-        static TICK: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
-        *TICK.get_or_init(|| {
+        static LAG: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+        *LAG.get_or_init(|| {
             let mut ts = libc::timespec {
                 tv_sec: 0,
                 tv_nsec: 0,
             };
             unsafe { libc::clock_getres(libc::CLOCK_MONOTONIC_COARSE, &mut ts) };
-            2 * nanoseconds(&ts)
+            (2 * nanoseconds(&ts)).max(10_000_000)
         })
     }
 }

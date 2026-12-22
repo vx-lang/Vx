@@ -137,15 +137,7 @@ impl FnEmit<'_> {
             .cloned();
         if let Some(slot_ty) = &ret_slot_ty {
             let slot = format!("%rs{idx}");
-            let elem_bytes = u64::from(slot_ty.elem().bits().div_ceil(8));
-            if crate::codegen::fits_on_the_stack(slot_ty.dims(), elem_bytes) {
-                self.emit_slot(&format!("  {slot} = memref.alloca() : {slot_ty}\n"));
-            } else {
-                // A large result goes on the heap, as a large local does: 50 MB on the stack
-                // overflowed it. The buffer is made here, not in the entry block, because the drop
-                // of the result frees it once for each call.
-                self.body += &format!("  {slot} = memref.alloc() : {slot_ty}\n");
-            }
+            self.emit_result_slot(&slot, slot_ty);
             arg_names.insert(0, slot.clone());
             arg_types.insert(0, MlirTy::Memref(slot_ty.clone()));
             self.names[idx] = slot;
@@ -497,22 +489,30 @@ impl FnEmit<'_> {
     // the scalar return type. Reconstruct the function type `(arg types)->ret` from the actual
     // args, cast the pointer to it, and `func.call_indirect`. (#242)
     pub(crate) fn op_call_indirect(&mut self, idx: usize, ins: &HirInstruction) -> Lowered<()> {
-        // The result is a scalar, a pointer (the pointer GID), a struct or enum by value, or
-        // nothing for a `void` callee.
+        // The result is a scalar, a pointer (the pointer GID), a struct or enum by value, a
+        // tensor, or nothing for a `void` callee.
         let ret_gid = *self
             .types
             .get(ins.type_idx.0 as usize)
             .ok_or(crate::emitter_gap!())?;
         let void = ins.imm & crate::hir::flatten::CALL_INDIRECT_VOID != 0;
+        let reference = ins.imm & crate::hir::flatten::CALL_INDIRECT_REFERENCE != 0;
+        let ret_tensor = match self.ctx.tensors.get(&ret_gid) {
+            Some((elem, shape)) if !void => {
+                Some(tensor_memref_ty(elem, shape).ok_or(crate::emitter_gap!())?)
+            }
+            _ => None,
+        };
         let ret_ptr = !void && ret_gid == crate::hir::flatten::ptr_gid();
         let ret_agg = (!void && self.ctx.aggs.contains_key(&ret_gid)).then_some(ret_gid);
-        let ret_elem = if void || ret_ptr || ret_agg.is_some() {
+        let ret_elem = if void || ret_ptr || ret_agg.is_some() || ret_tensor.is_some() {
             None
         } else {
             self.ty_at(ins.type_idx.0)
         };
         let rt = match (&ret_elem, ret_agg) {
             _ if void => None,
+            _ if ret_tensor.is_some() => ret_tensor.clone().map(MlirTy::Memref),
             (Some(e), _) => Some(MlirTy::Scalar(
                 ScalarTy::of(e).ok_or(crate::emitter_gap!())?,
             )),
@@ -527,7 +527,17 @@ impl FnEmit<'_> {
             (None, None) if ret_ptr => Some(MlirTy::Ptr),
             (None, None) => return Err(crate::emitter_gap!()),
         };
-        let n = (ins.imm & !crate::hir::flatten::CALL_INDIRECT_VOID) as usize;
+        let n = (ins.imm & u64::from(u32::MAX)) as usize;
+        // A function that returns a statically shaped tensor writes it into a buffer that the
+        // caller passes before the other arguments, as for a direct call.
+        let ret_slot_ty = ret_tensor
+            .clone()
+            .filter(|mt| mt.has_static_shape() && !reference);
+        let mut owned = ins.imm >> crate::hir::flatten::CALL_INDIRECT_OWNED;
+        if ret_slot_ty.is_some() {
+            owned <<= 1;
+        }
+        let owned = owned_args_attr(owned);
         if self.pending_args.len() < n {
             return Err(crate::emitter_gap!());
         }
@@ -543,9 +553,15 @@ impl FnEmit<'_> {
             );
             arg_types.push(self.arg_ty(*a)?);
         }
+        if let Some(slot_ty) = &ret_slot_ty {
+            let slot = format!("%rs{idx}");
+            self.emit_result_slot(&slot, slot_ty);
+            arg_names.insert(0, slot);
+            arg_types.insert(0, MlirTy::Memref(slot_ty.clone()));
+        }
         let fnty = FunctionTy {
             params: arg_types,
-            ret: rt,
+            ret: rt.filter(|_| ret_slot_ty.is_none()),
         };
         let fnptr = self
             .names
@@ -556,16 +572,20 @@ impl FnEmit<'_> {
         let nm = format!("%v{idx}");
         self.body +=
             &format!("  {fc} = builtin.unrealized_conversion_cast {fnptr} : !llvm.ptr to {fnty}\n");
-        if void {
+        if fnty.ret.is_none() {
             // MLIR forbids a result name on a call that returns nothing.
             self.body += &format!(
-                "  func.call_indirect {fc}({}) : {fnty}\n",
+                "  func.call_indirect {fc}({}){owned} : {fnty}\n",
                 arg_names.join(", ")
             );
+            if ret_slot_ty.is_some() {
+                self.names[idx] = arg_names[0].clone();
+                self.mem_of[idx] = ret_slot_ty;
+            }
             return Ok(());
         }
         self.body += &format!(
-            "  {nm} = func.call_indirect {fc}({}) : {fnty}\n",
+            "  {nm} = func.call_indirect {fc}({}){owned} : {fnty}\n",
             arg_names.join(", ")
         );
         self.names[idx] = nm;
@@ -573,9 +593,37 @@ impl FnEmit<'_> {
             self.ptr_of[idx] = true;
         } else if ret_agg.is_some() {
             self.agg_val_of[idx] = ret_agg;
+        } else if ret_tensor.is_some() {
+            self.mem_of[idx] = ret_tensor;
         } else {
             self.etypes[idx] = ret_elem;
         }
         Ok(())
     }
+
+    /// Make `slot`, the buffer that a call fills with its statically shaped result. A small one
+    /// goes in the entry block, so a call in a loop reuses it. A large one goes on the heap, as
+    /// a large local does, and is made at the call, because the drop of the result frees it
+    /// once for each call.
+    fn emit_result_slot(&mut self, slot: &str, slot_ty: &MemrefTy) {
+        let elem_bytes = u64::from(slot_ty.elem().bits().div_ceil(8));
+        if crate::codegen::fits_on_the_stack(slot_ty.dims(), elem_bytes) {
+            self.emit_slot(&format!("  {slot} = memref.alloca() : {slot_ty}\n"));
+        } else {
+            self.body += &format!("  {slot} = memref.alloc() : {slot_ty}\n");
+        }
+    }
+}
+
+/// The `vx.owned_args` attribute of a `func.call_indirect`: the arguments, one bit each in
+/// `mask`, that the callee takes by value and frees. Empty when there are none.
+fn owned_args_attr(mask: u64) -> String {
+    if mask == 0 {
+        return String::new();
+    }
+    let args: Vec<String> = (0..64)
+        .filter(|i| mask >> i & 1 == 1)
+        .map(|i: u32| i.to_string())
+        .collect();
+    format!(" {{vx.owned_args = array<i32: {}>}}", args.join(", "))
 }

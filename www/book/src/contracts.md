@@ -151,7 +151,9 @@ struct Interval {
 }
 
 fn widen(r : &mut Interval) -> i32 {
-    r.hi = r.hi + 1;
+    if r.hi < 1000000 {
+        r.hi = r.hi + 1;
+    }
     return 0;
 }
 
@@ -180,10 +182,68 @@ error outside `std::vec`. Code in another module can still assign a whole value,
 `v = Vec::new()`.
 
 A `safe` extern function cannot return a value of such a type, or take a `&mut` or a `*mut` to such
-a value (`E8015`). C code does not keep the invariant. Without `safe`, each call is in an `unsafe` block.
+a value (`E8015`). Nor can it return a function that returns one, or take a function that C code calls
+with one. C code does not keep the invariant. Without `safe`, each call is in an `unsafe` block.
 
-The prover does not check the invariant yet, so the module of the type must keep it true. Later,
-each use of the type will get the invariant as a fact
+In the module of the type, the prover checks the invariant (`E8019`):
+
+- A function of the module assumes the invariant when its body starts, for each value of the type
+  that it gets: a parameter, a field of a parameter, or a value behind a reference.
+- After a call, it assumes the invariant for the value that the call returns, and for each value
+  that the call can change.
+- At each `return`, the invariant must hold for the value that the function returns, and for each
+  value behind a `&mut`, also in a field of a parameter.
+- Before each call, the invariant must hold for each value of the type that the call gets.
+- Each struct literal of the type must make a value for which the invariant holds.
+- A value of the type that goes into a struct literal, a tuple or an enum value must have its
+  invariant there.
+
+A closure follows the same rules. At the end of its body, the invariant must also hold for each
+captured variable that a call of the closure can change.
+
+So `widen` needs its `if`. Without it, `r.hi + 1` wraps to a negative number when `r.hi` is the
+largest `i64`, and the prover reports `E8019` at the `return` of `widen`.
+
+A helper of the module can get a value whose invariant does not hold. It states `without invariant`
+after its other clauses:
+
+```rust
+struct Interval {
+    lo : i64,
+    hi : i64,
+
+    invariant lo <= hi,
+}
+
+fn set_lo(r : &mut Interval, lo : i64) -> void
+without invariant {
+    r.lo = lo;
+}
+
+fn main() -> i32 {
+    let mut r = Interval { lo : 0, hi : 1 };
+    set_lo(&mut r, 5);
+    r.hi = 9;
+    return 0;
+}
+```
+
+Such a function does not assume the invariant, and does not give it back. Its caller proves nothing
+before the call, and gets no invariant after it. Only code in the module can call it (`E8020`).
+
+The prover checks the clauses that it can reason about, such as `lo <= hi`. It does not check a
+pointer clause, such as `valid(data, capacity)`, and `vxc --audit` lists each such clause. When no
+solver can start, the compiler does not check invariants. It gives one warning for the compile,
+which names each type whose invariant it did not check.
+
+The compiler checks the invariants of the types of `core` and `std`, such as the invariant of
+`Vec`, only with `vxc --prove-library-invariants`. The library has its own tests for them, so a
+program does not need to check them again.
+
+Code outside the module cannot break the invariant, so it gets the invariant as facts and proves
+nothing. It gets them where a function of the module does: when its body starts, and after a call.
+So code that uses a `Vec` knows that `v.len()` is at least 0. It gets only the clauses that the
+prover can reason about. A pointer clause does not give a fact outside the module yet
 ([Vx#2832](https://github.com/vx-lang/Vx/issues/2832)).
 
 ## What checks these
@@ -252,7 +312,8 @@ a closure's parameter. What a closure's body learns holds only inside the body, 
 runs only when something calls the closure.
 
 **`ensures` is checked at each `return`,** from what is known there, with `return` standing for that
-value. An error (`E8001`) points at the `return` that fails.
+value. An error (`E8001`) points at the `return` that fails. When the solver found values for
+which the `ensures` is false, a note gives them, such as `x = 0, return = 0`.
 
 **Each number of a range.** `range(a, b).all(| i : i64 | c)` states `c` for each `i` from `a` up
 to, but not including, `b`. `range(a, b).any(| i : i64 | c)` states `c` for at least one of them.
@@ -281,9 +342,110 @@ fn main() -> i32 {
 ```
 
 The `assert` checks each element when the program runs. After it, the prover knows `a[0] == 2`,
-`a[1] == 2`, `a[2] == 2` and `a[3] == 2`, and these meet the `requires` of `sum_two`. A range whose
-ends are not constants, such as `range(0, n)`, gives no fact yet. Neither does `all` or `any` in a
-loop `invariant` ([Vx#5224](https://github.com/vx-lang/Vx/issues/5224)).
+`a[1] == 2`, `a[2] == 2` and `a[3] == 2`, and these meet the `requires` of `sum_two`.
+
+When an end is not a constant, as in `range(0, n)`, or the range has more than 1024 numbers, the
+condition stays one fact. A fact `all` with constant ends also stays one fact, next to its fact for
+each number, so a read `a[j]` gets the condition for any `j` in the range. Each proof writes it out
+for the numbers that the proof needs: the index of each element that it reads, and the start of the
+range. A goal `all` holds when it holds for one number that nothing else names. This works in a
+loop `invariant` too:
+
+```rust
+import core::iter;
+
+fn small(x : i64) -> i64
+    requires x < 10
+{
+    return x;
+}
+
+fn sum_small(a : &Tensor<i64, [8]>, n : usize) -> i64
+    requires n <= 8
+    requires range(0, n as i64).all(| i : i64 | a[i as usize] < 10)
+{
+    let mut s : i64 = 0;
+    for j in 0..n {
+        s = s + small(a[j]);
+    }
+    return s;
+}
+
+fn main() -> i32 {
+    let mut a = Tensor<i64, [8]>::new();
+    for i in 0..8 {
+        a[i] = 1;
+    }
+    assert(range(0, 8).all(| i : i64 | a[i as usize] == 1), "each element is 1");
+    return (sum_small(&a, 8) - 8) as i32;
+}
+```
+
+In each pass, the loop reads `a[j]`, and the prover writes the `requires` out for `j`.
+
+A write `a[i] = v` changes only the element `a[i]`. After the write, a fact about `a[t]` still holds
+when `t != i`, and the prover knows that `a[i] == v`. So a loop that writes the elements can keep a
+fact about each element that it wrote:
+
+<!-- vx-doctest: run -->
+
+```rust
+import core::iter;
+
+fn zero(a : &mut Tensor<i64, [8]>, n : usize) -> i64
+    requires n <= 8
+    ensures range(0, n as i64).all(| i : i64 | a[i as usize] == 0)
+{
+    for k in 0..n
+        invariant range(0, k as i64).all(| i : i64 | a[i as usize] == 0)
+    {
+        a[k] = 0;
+    }
+    return 0;
+}
+
+fn main() -> i32 {
+    let mut a = Tensor<i64, [8]>::new();
+    for i in 0..8 {
+        a[i] = 5;
+    }
+    zero(&mut a, 3);
+    println!("{} {}", a[2], a[3]);
+    return 0;
+}
+```
+
+It prints:
+
+```text
+0 5
+```
+
+The prover does this for a tensor with one dimension. The value of the write can read the same
+tensor, as in `a[i] = a[i] + 1`. It reads the elements before the write, and the prover keeps what
+it knew about them. So a loop can add 1 to each element and keep that as its invariant.
+
+**A table of numbers.** A contract can read an element of a module `const` table at a constant
+index, and the prover knows its value. A range then states a fact about each element of the table:
+
+```rust
+import core::iter;
+
+const STEPS : Tensor<i32, [4]> = [3i32, 1i32, 4i32, 1i32];
+
+fn total() -> i32
+    requires range(0, 4).all(| i : i64 | STEPS[i as usize] < 10i32)
+{
+    return STEPS[0] + STEPS[1] + STEPS[2] + STEPS[3];
+}
+
+fn main() -> i32 {
+    println!("{}", total());
+    return 0;
+}
+```
+
+The prover proves the `requires` at the call in `main` from the four numbers of `STEPS`.
 
 **Calls.** At a call, each `requires` of the called function must follow from what is known there,
 with the call's arguments in place of its parameters. If it does not, the call is an error
@@ -312,6 +474,42 @@ fn main() -> i32 {
 The inner `halve(x)` meets `x > 0` from `twice_halved`'s own `requires`. The outer call meets it
 from the inner call's `ensures`. A function with no `ensures` promises nothing, so the prover knows
 nothing about what it returns.
+
+A call that changes a value through a `&mut` parameter ends what the caller knew about that value.
+Then each `ensures` about the value holds, with the caller's value, such as `c` or `h.counter`, in
+place of the parameter:
+
+```rust
+struct Counter {
+    n : i32,
+    cap : i32,
+}
+
+fn fill(c : &mut Counter) -> void
+    ensures c.n == c.cap
+{
+    c.n = c.cap;
+}
+
+fn left(c : &mut Counter) -> i32
+    ensures return == 0
+{
+    fill(c);
+    return c.cap - c.n;
+}
+
+fn main() -> i32 {
+    let mut c = Counter { n : 1, cap : 5 };
+    return left(&mut c);
+}
+```
+
+An `ensures` that names both `return` and the changed value gives no fact. Nor does one that names a
+parameter whose argument the call read before it changed the value, as `v` in `bump(&mut c, c.n)`.
+
+One more fact holds for a function that writes only its own variables, and takes and returns
+whole numbers: equal arguments give equal results. So `i == j` proves `square(i) == square(j)`.
+The prover can also learn `i == j` from other facts, such as `i <= j && j <= i`.
 
 **What it can reason about:** whole numbers with `+`, `-`, `*`, `/` and `%`, the bit operators `&`,
 `|` and `^` and shifts, `bool` values, comparisons, `&&`, `||` and `!`, fields and elements of

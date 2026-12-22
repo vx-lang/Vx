@@ -10,7 +10,8 @@
 //! back. The second check of a loop body uses it (`check_block_as` in `stmt.rs`).
 //!
 //! Lists and tables that grow with the size of the program (`MonoState`, `TrafficState`,
-//! `old_values`, `exit_values`, `end_values`) are not copied in full when a snapshot starts.
+//! `old_values`, `exit_values`, `end_values`, `tensor_values`) are not copied in full when a
+//! snapshot starts.
 //! A snapshot before a loop keeps only their lengths; a snapshot after the first pass keeps
 //! only the items added past that point.
 
@@ -95,6 +96,7 @@ struct MonoSnapshot {
     closure_literal_borrows: HashMap<Symbol, Vec<(Symbol, bool)>>,
     instantiation_depth: u32,
     being_checked: HashSet<Symbol>,
+    instance_type_args: Vec<Vec<String>>,
     static_method_instances: TrackedSetSnapshot<Symbol>,
     warnings_given: HashMap<String, HashSet<crate::diagnostic::WarningKey>>,
     return_provenances: TrackedMapSnapshot<Symbol, crate::hir::provenance::ReturnProvenance>,
@@ -120,6 +122,7 @@ impl MonoSnapshot {
             closure_literal_borrows,
             instantiation_depth,
             being_checked,
+            instance_type_args,
             static_method_instances,
             warnings_given,
             return_provenances,
@@ -149,6 +152,7 @@ impl MonoSnapshot {
             closure_literal_borrows: closure_literal_borrows.clone(),
             instantiation_depth: *instantiation_depth,
             being_checked: being_checked.clone(),
+            instance_type_args: instance_type_args.clone(),
             static_method_instances: static_method_instances
                 .snapshot(before.map(|b| &b.static_method_instances)),
             warnings_given: warnings_given.clone(),
@@ -175,6 +179,7 @@ impl MonoSnapshot {
             closure_literal_borrows,
             instantiation_depth,
             being_checked,
+            instance_type_args,
             static_method_instances,
             warnings_given,
             return_provenances,
@@ -197,6 +202,7 @@ impl MonoSnapshot {
         mono.closure_literal_borrows = closure_literal_borrows;
         mono.instantiation_depth = instantiation_depth;
         mono.being_checked = being_checked;
+        mono.instance_type_args = instance_type_args;
         mono.static_method_instances
             .restore(static_method_instances);
         mono.warnings_given = warnings_given;
@@ -317,7 +323,7 @@ impl TrafficSnapshot {
 #[derive(Clone)]
 pub(crate) struct CheckerSnapshot {
     worker: crate::session::LocalWorkerState,
-    scopes: Vec<HashMap<crate::symbol::Symbol, (Type, Topology)>>,
+    scopes: Vec<HashMap<crate::symbol::Symbol, crate::hir::env::ScopeVar>>,
     allow_cross_topology: bool,
     print_borrow_clauses: Option<crate::symbol::Symbol>,
     trusted: Option<std::collections::BTreeSet<crate::hir::check::audit::Trusted>>,
@@ -356,9 +362,9 @@ pub(crate) struct CheckerSnapshot {
     next_id: u32,
     current_return_type: Option<Type>,
     current_function: String,
+    without_invariant: bool,
     current_package: Option<crate::symbol::Symbol>,
     current_assignment_target: crate::hir::env::AssignmentTarget,
-    pending_lets: Vec<(String, usize)>,
     used_vars: std::collections::HashSet<crate::symbol::Symbol>,
     declared_vars: Vec<(crate::symbol::Symbol, crate::syntax::Span)>,
     declared_names: std::collections::HashSet<crate::symbol::Symbol>,
@@ -369,8 +375,11 @@ pub(crate) struct CheckerSnapshot {
     changed_vars: std::collections::HashSet<String>,
     fact_change_frames: Vec<Vec<(String, bool)>>,
     old_values: crate::hir::check::old_values::OldValuesSnapshot,
+    invariant_goals: Vec<crate::hir::check::invariant_proofs::InvariantGoal>,
+    invariants_a_loop_keeps: Vec<String>,
     exit_values: ListSnapshot<ElementType>,
     end_values: ListSnapshot<ElementType>,
+    tensor_values: ListSnapshot<ElementType>,
     pointer_facts: crate::hir::check::pointer_facts::PointerFacts,
     pointer_fact_ids: usize,
     method_call_written: Option<(crate::symbol::Symbol, crate::syntax::Span)>,
@@ -411,7 +420,11 @@ impl<'a> TypeChecker<'a> {
             worker,
             env: _,
             transfer_cost_graph: _,
+            // A second check of the code adds the same places again, so the set needs no copy.
+            secret_reads: _,
             scopes,
+            // An ID that a probe gave stays taken, so that no two variables get one ID.
+            locals: _,
             allow_cross_topology,
             print_borrow_clauses,
             trusted,
@@ -444,15 +457,17 @@ impl<'a> TypeChecker<'a> {
             closure_copies,
             let_closure,
             checking_assign_lhs,
+            // One check sets and clears it, so a snapshot needs no copy.
+            range_can_be_here: _,
             borrowed_name,
             whole_value_name,
             checking_field_base,
             next_id,
             current_return_type,
             current_function,
+            without_invariant,
             current_package,
             current_assignment_target,
-            pending_lets,
             used_vars,
             declared_vars,
             declared_names,
@@ -463,8 +478,17 @@ impl<'a> TypeChecker<'a> {
             changed_vars,
             fact_change_frames,
             old_values,
+            invariant_goals,
+            // Whether a solver can start does not change, and the types whose invariants were not
+            // proved stay for the one warning of the compile.
+            solver_found: _,
+            invariants_not_proved: _,
+            prove_library_invariants: _,
+            invariants_a_loop_keeps,
             exit_values,
             end_values,
+            tensor_values,
+            body_values,
             pointer_facts,
             pointer_fact_ids,
             method_call_written,
@@ -483,6 +507,12 @@ impl<'a> TypeChecker<'a> {
             block_register_tiles,
             across_register_indices,
         } = self;
+        // The names `$body_N` live only in the proof of the invariants for the next pass, which
+        // takes no snapshot.
+        assert!(
+            body_values.is_empty(),
+            "a snapshot during the proof of the invariants for the next pass"
+        );
         CheckerSnapshot {
             worker: (**worker).clone(),
             scopes: scopes.clone(),
@@ -524,9 +554,9 @@ impl<'a> TypeChecker<'a> {
             next_id: *next_id,
             current_return_type: current_return_type.clone(),
             current_function: current_function.clone(),
+            without_invariant: *without_invariant,
             current_package: current_package.clone(),
             current_assignment_target: current_assignment_target.clone(),
-            pending_lets: pending_lets.clone(),
             used_vars: used_vars.clone(),
             declared_vars: declared_vars.clone(),
             declared_names: declared_names.clone(),
@@ -537,8 +567,11 @@ impl<'a> TypeChecker<'a> {
             changed_vars: changed_vars.clone(),
             fact_change_frames: fact_change_frames.clone(),
             old_values: old_values.snapshot(before.map(|b| &b.old_values)),
+            invariant_goals: invariant_goals.clone(),
+            invariants_a_loop_keeps: invariants_a_loop_keeps.clone(),
             exit_values: ListSnapshot::capture(exit_values, before.map(|b| &b.exit_values)),
             end_values: ListSnapshot::capture(end_values, before.map(|b| &b.end_values)),
+            tensor_values: ListSnapshot::capture(tensor_values, before.map(|b| &b.tensor_values)),
             pointer_facts: pointer_facts.clone(),
             pointer_fact_ids: *pointer_fact_ids,
             method_call_written: method_call_written.clone(),
@@ -602,9 +635,9 @@ impl<'a> TypeChecker<'a> {
             next_id,
             current_return_type,
             current_function,
+            without_invariant,
             current_package,
             current_assignment_target,
-            pending_lets,
             used_vars,
             declared_vars,
             declared_names,
@@ -615,8 +648,11 @@ impl<'a> TypeChecker<'a> {
             changed_vars,
             fact_change_frames,
             old_values,
+            invariant_goals,
+            invariants_a_loop_keeps,
             exit_values,
             end_values,
+            tensor_values,
             pointer_facts,
             pointer_fact_ids,
             method_call_written,
@@ -676,9 +712,9 @@ impl<'a> TypeChecker<'a> {
         self.next_id = next_id;
         self.current_return_type = current_return_type;
         self.current_function = current_function;
+        self.without_invariant = without_invariant;
         self.current_package = current_package;
         self.current_assignment_target = current_assignment_target;
-        self.pending_lets = pending_lets;
         self.used_vars = used_vars;
         self.declared_vars = declared_vars;
         self.declared_names = declared_names;
@@ -689,8 +725,11 @@ impl<'a> TypeChecker<'a> {
         self.changed_vars = changed_vars;
         self.fact_change_frames = fact_change_frames;
         self.old_values.restore(old_values);
+        self.invariant_goals = invariant_goals;
+        self.invariants_a_loop_keeps = invariants_a_loop_keeps;
         exit_values.restore(&mut self.exit_values);
         end_values.restore(&mut self.end_values);
+        tensor_values.restore(&mut self.tensor_values);
         self.pointer_facts = pointer_facts;
         self.pointer_fact_ids = pointer_fact_ids;
         self.method_call_written = method_call_written;
@@ -822,6 +861,7 @@ mod tests {
 
         let ident = |name: &str| {
             Expr::Identifier(IdentifierExpr {
+                local: None,
                 name: name.into(),
                 span: Span::default(),
             })

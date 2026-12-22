@@ -1,0 +1,99 @@
+//===- a_reference_into_a_view_keeps_its_tensor_borrowed.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// `v = m[1]` is a view of `m`, and `a = &v[1]` points into `m`. So `m` stays borrowed while `a`
+// is in use, also after the last use of `v`. A new value for `m` would free what `a` points to.
+
+struct S {
+  t : Tensor<i32, [2, 2, 4]>,
+}
+
+fn consume(t : Tensor<i32, [2, 2, 4]>) -> i32 {
+  return t[0][0][0];
+}
+
+// CHECK: Error[E4009] {{.*}}:[[@LINE+5]]:{{[0-9]+}}: `m` is assigned while it is borrowed, and the borrow is used after the assignment.
+fn a_new_value_for_the_tensor() -> void {
+  let mut m = Tensor<i32, [2, 2, 4]>::fill(5);
+  let v = m[1];
+  let a = &v[1];
+  m = Tensor<i32, [2, 2, 4]>::fill(9);
+  println!("{}", a[0]);
+}
+
+// CHECK: Error[E4007] {{.*}}:[[@LINE+5]]:{{[0-9]+}}: `m` is moved while it is borrowed, and the borrow is used after the move
+fn a_move_of_the_tensor() -> void {
+  let m = Tensor<i32, [2, 2, 4]>::fill(5);
+  let v = m[1];
+  let a = &v[1];
+  let k = consume(m);
+  println!("{} {}", a[0], k);
+}
+
+// CHECK: Error[E4009] {{.*}}:[[@LINE+5]]:{{[0-9]+}}: `m` is assigned while it is borrowed, and the borrow is used after the assignment.
+fn a_reference_to_an_element() -> void {
+  let mut m = Tensor<i32, [2, 2, 4]>::fill(5);
+  let v = m[1];
+  let a = &v[1][0];
+  m = Tensor<i32, [2, 2, 4]>::fill(9);
+  println!("{}", *a);
+}
+
+// CHECK: Error[E4002] {{.*}}:[[@LINE+5]]:{{[0-9]+}}: Cannot access 'm' because it is mutably borrowed.
+fn a_write_under_a_mut_reference() -> void {
+  let mut m = Tensor<i32, [2, 2, 4]>::fill(1);
+  let mut v = m[1];
+  let a = &mut v[1];
+  m[1][1][0] = 200;
+  a[0] = 100;
+  println!("{}", a[0]);
+}
+
+// CHECK: Error[E4004] {{.*}}:[[@LINE+5]]:{{[0-9]+}}: Cannot borrow 'm' because it is already borrowed as mutable.
+fn two_mut_references() -> void {
+  let mut m = Tensor<i32, [2, 2, 4]>::fill(1);
+  let mut v = m[1];
+  let a = &mut v[1];
+  let b = &mut m;
+  a[0] = 100;
+  b[1][1][0] = 200;
+  println!("{}", a[0]);
+}
+
+// CHECK: Error[E4009] {{.*}}:[[@LINE+7]]:{{[0-9]+}}: `s.t` is assigned while it is borrowed, and the borrow is used after the assignment.
+fn a_view_of_a_field() -> void {
+  let mut s = S {
+    t : Tensor<i32, [2, 2, 4]>::fill(5)
+  };
+  let v = s.t[1];
+  let a = &v[1];
+  s.t = Tensor<i32, [2, 2, 4]>::fill(9);
+  println!("{}", a[0]);
+}
+
+// CHECK: Error[E4009] {{.*}}:[[@LINE+6]]:{{[0-9]+}}: `m` is assigned while it is borrowed, and the borrow is used after the assignment.
+fn a_view_through_a_reference() -> void {
+  let mut m = Tensor<i32, [2, 2, 4]>::fill(5);
+  let rm = &m;
+  let v = rm[1];
+  let a = &v[1];
+  m = Tensor<i32, [2, 2, 4]>::fill(9);
+  println!("{}", a[0]);
+}
+
+fn main() -> i32 {
+  a_new_value_for_the_tensor();
+  a_move_of_the_tensor();
+  a_reference_to_an_element();
+  a_write_under_a_mut_reference();
+  two_mut_references();
+  a_view_of_a_field();
+  a_view_through_a_reference();
+  return 0;
+}

@@ -25,7 +25,7 @@ import std::vec;
 /// An `ArenaRef` is an index, so it holds no borrow of its arena. With another arena, or after
 /// `clear`, it gives the value at the same index, or it stops the program when there is none. It
 /// never reads memory outside an arena.
-struct ArenaRef<T> {
+pub struct ArenaRef<T> {
   index : i32,
 }
 
@@ -46,7 +46,7 @@ fn arena_has_no_value(index : i32, len : i32) -> ! {
 }
 
 /// Values of type `T`, in one buffer that grows as it needs.
-struct Arena<T> {
+pub struct Arena<T> {
   values : Vec<T>,
 }
 
@@ -136,7 +136,7 @@ struct RefArenaState<T> {
 ///
 /// `alloc` changes the arena through a shared reference, so the arena is not `Sync`: each task
 /// needs an arena of its own.
-struct RefArena<T> {
+pub struct RefArena<T> {
   state : *mut RefArenaState<T>,
 }
 

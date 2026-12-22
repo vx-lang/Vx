@@ -35,7 +35,21 @@ fn parse_fn(src: &str) -> Function {
     let tokens = lexer.tokenize();
     let mut parser = crate::parser::Parser::new(&tokens, src);
     let prog = parser.parse().expect("parse failed");
-    prog.functions.into_iter().next().expect("expected one fn")
+    let mut f = prog.functions.into_iter().next().expect("expected one fn");
+    crate::syntax::locals::number_locals(&mut f);
+    f
+}
+
+/// The local of `f` named `name`, which must be its only local of that name.
+fn local_named(f: &Function, name: &str) -> crate::syntax::LocalId {
+    let mut found = f
+        .locals
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.name.as_ref() == name);
+    let (i, _) = found.next().expect("a local of that name");
+    assert!(found.next().is_none(), "one local named `{name}`");
+    crate::syntax::LocalId(i as u32)
 }
 
 fn worker() -> LocalWorkerState {
@@ -782,7 +796,12 @@ fn nominal_lookup_resolves_declarations_before_storage(
             id(n),
             crate::registry::StructFields {
                 generics: vec![],
+                level: crate::registry::TypeLevel {
+                    visibility: crate::gid::Visibility::Public,
+                    file: None,
+                },
                 fields: vec![],
+                field_levels: vec![],
             },
         );
     }
@@ -897,6 +916,10 @@ fn generic_struct_layout_uses_its_attached_base_declaration() {
             .unwrap();
     let fields = |extra| crate::registry::StructFields {
         generics: vec!["T".into()],
+        level: crate::registry::TypeLevel {
+            visibility: crate::gid::Visibility::Public,
+            file: None,
+        },
         fields: if extra {
             vec![
                 ("value".into(), Type::Generic("T".into(), None)),
@@ -905,6 +928,7 @@ fn generic_struct_layout_uses_its_attached_base_declaration() {
         } else {
             vec![("value".into(), Type::Generic("T".into(), None))]
         },
+        field_levels: vec![crate::syntax::FieldLevel::PUBLIC; if extra { 2 } else { 1 }],
     };
     registry.structs.insert(first, fields(false));
     registry.structs.insert(second, fields(true));
@@ -2032,10 +2056,10 @@ fn indirect_call_borrow_materializes_its_argument() {
         "the indirect call has one borrowed argument"
     );
 
-    let uses = analyze_local_uses(&function.body);
+    let uses = analyze_local_uses(&function.body, &function.locals);
 
     assert!(
-        uses.materialized.contains("x"),
+        uses.materialized.contains(&local_named(&function, "x")),
         "an indirect call passing &x must materialize x"
     );
 }
@@ -2046,10 +2070,10 @@ fn indirect_call_reference_argument_escapes_its_place_binding() {
         "fn f() -> i32 { let x = 10; let r = &x; let read = |p : &i32| *p; return (read)(r); }",
     );
 
-    let uses = analyze_local_uses(&function.body);
+    let uses = analyze_local_uses(&function.body, &function.locals);
 
     assert!(
-        !uses.place_bindings.contains("r"),
+        !uses.place_bindings.contains(&local_named(&function, "r")),
         "a reference passed to an indirect call escapes its place binding"
     );
 }
@@ -4571,15 +4595,18 @@ fn a_vector_on_either_side_of_a_product_gives_its_type(#[case] lhs: &str, #[case
         elem: ElementType::U32,
         lanes: 4,
     };
+    // The uses below have no IDs, so they find these locals by their names.
+    let vector_local = lowerer.declare(&"vector".into(), Some(crate::syntax::LocalId(0)), None);
+    let scalar_local = lowerer.declare(&"scalar".into(), Some(crate::syntax::LocalId(1)), None);
     lowerer.scope.insert(
-        "vector".into(),
+        vector_local,
         Binding::Reg(Val {
             reg: Register(0),
             ty: vector.clone(),
         }),
     );
     lowerer.scope.insert(
-        "scalar".into(),
+        scalar_local,
         Binding::Reg(Val {
             reg: Register(1),
             ty: LoweredTy::Scalar(ElementType::U32),

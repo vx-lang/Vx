@@ -21,12 +21,12 @@ import std::sync::wait;
 import std::time;
 
 /// The end of a oneshot channel that sends its one value.
-struct OneshotSender<T> {
+pub struct OneshotSender<T> {
   end : Sender<T>,
 }
 
 /// The end of a oneshot channel that receives its one value.
-struct OneshotReceiver<T> {
+pub struct OneshotReceiver<T> {
   end : Receiver<T>,
 }
 

@@ -34,7 +34,8 @@ def translateProgram : TransM Vxlc.IR.Module := do
   let st ← get
   let before (a b : Nat × String) : Bool := a.1 < b.1 || (a.1 == b.1 && a.2 < b.2)
   let items := st.items.qsort (fun a b => before a.1 b.1) |>.map (·.2)
-  let imports ← if st.usesPrim then pure [[← ident "lean_core", ← ident "prim"]] else pure []
+  let modules := st.runtime.toList.map toString |>.toArray.qsort (· < ·)
+  let imports ← modules.toList.mapM fun m => do return [← ident "lean_core", ← ident m]
   return { imports, items := items.toList }
 
 /-- The directory of the Lean toolchain that vxlc was built with. `LEAN_SYSROOT` can name it.

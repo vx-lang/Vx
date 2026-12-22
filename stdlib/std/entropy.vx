@@ -1,0 +1,65 @@
+//===- entropy.vx - Vx Compiler ----------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Random bytes from the operating system, for keys, nonces and the random part of a signature. An
+// attacker must not be able to guess them, so they come from the random number generator of the
+// operating system: `getrandom` on Linux and `getentropy` on macOS. Reading them is a right: a
+// function gets random bytes only when it gets an `&Entropy`. So a library that takes no
+// `&Entropy` gives the same result for the same input, and a test can check it.
+//===----------------------------------------------------------------------===//
+
+import core::ptr;
+import std::vec;
+import core::marker;
+
+extern {
+  /// The Rust core behind `Entropy::fill`: puts `len` random bytes at `buf`. It stops the
+  /// program when the operating system gives no random bytes.
+  fn vx_entropy_fill(buf : *mut u8, len : u64) -> void;
+}
+
+/// The right to read random bytes from the operating system. Only this file can make an
+/// `Entropy`, and a program gets one in its `Root` (`std::root`). A function that gets an
+/// `&Entropy` uses it during the call and cannot keep it.
+pub struct Entropy {
+  // No other file can set this field, so no other file can make an `Entropy`.
+  private : PhantomData<Entropy>,
+}
+
+/// The entropy right of the program, for `std::root`. Only `std` can call it, because a second
+/// `Entropy` gives the right to code that did not get it.
+pkg unsafe fn entropy_of_the_program() -> Entropy {
+  return Entropy {
+    private : PhantomData<Entropy> {}
+  };
+}
+
+impl Entropy {
+  /// Adds `n` random bytes to the end of `out`. The program stops when the operating system gives
+  /// no random bytes, because a key from a weak source looks like any other key.
+  pub fn fill(self : &Entropy, out : &mut Vec<u8>, n : i32) -> void {
+    if n < 0 {
+      panic("Entropy::fill: n must be at least 0");
+    }
+    if out.capacity() - out.len() < n {
+      out.reserve(n);
+    }
+    let len = out.len();
+    unsafe {
+      vx_entropy_fill(add_mut(out.as_mut_ptr(), len as usize), n as u64);
+    }
+    // The call wrote `n` bytes after the first `len`.
+    unsafe { out.set_len(len + n); }
+  }
+
+  /// `n` random bytes.
+  pub fn bytes(self : &Entropy, n : i32) -> Vec<u8> {
+    let mut out = Vec<u8>::with_capacity(n);
+    self.fill(&mut out, n);
+    return out;
+  }
+}

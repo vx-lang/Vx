@@ -124,6 +124,12 @@ pub struct DriverOptions {
     #[arg(long = "audit-library")]
     pub audit_library: bool,
 
+    /// Also prove the invariants of the types of `core` and `std`, such as
+    /// `0 <= len && len <= capacity` of `Vec`. Without it, the compiler proves only the
+    /// invariants of the types of the program and its packages.
+    #[arg(long = "prove-library-invariants")]
+    pub prove_library_invariants: bool,
+
     /// Link a precompiled `.vxlib` module interface: its function signatures resolve imported calls in
     /// the frontend (type + borrow check, incl. cross-module return provenance) and its portable
     /// flat-HIR bodies link in the flat codegen — all without parsing the library's source (#265 step
@@ -720,6 +726,10 @@ impl CompilerDriver {
             (self.options.verify_seams, "--verify-seams"),
             (self.options.emit_seam_certs, "--emit-seam-certs"),
             (self.options.print_borrow_clauses, "--print-borrow-clauses"),
+            (
+                self.options.prove_library_invariants,
+                "--prove-library-invariants",
+            ),
         ];
         if let Some((_, flag)) = unsupported.iter().find(|(given, _)| *given) {
             return Err(format!(
@@ -1312,7 +1322,8 @@ impl CompilerDriver {
 
     /// The enums of the loaded `.vxlib` files, as declarations the type checker can look up. A
     /// `.vxlib` is never parsed, so without these `Color::Green` is an unknown enum. A `.vxlib`
-    /// saves only enums whose variants hold no data.
+    /// saves only enums whose variants hold no data. The level of each enum stays in the
+    /// registry's `enum_levels`, where the check of names reads it.
     fn interface_enums(
         registry: &crate::registry::ImmutableGlobalRegistry,
         programs: &[crate::syntax::Program],
@@ -1329,6 +1340,7 @@ impl CompilerDriver {
                 name: name.clone(),
                 generics: Vec::new(),
                 variants: variants.iter().map(|v| (v.clone(), None)).collect(),
+                visibility: crate::gid::Visibility::Public,
                 place: Default::default(),
                 doc_comment: None,
             })
@@ -1417,6 +1429,7 @@ impl CompilerDriver {
         let mut worker = LocalWorkerState::new(global_session.clone());
         let mut checker = TypeChecker::new(&env, &mut worker);
         checker.seam.verify = self.options.verify_seams;
+        checker.prove_library_invariants = self.options.prove_library_invariants;
         if self.options.print_borrow_clauses {
             checker.print_borrow_clauses = ast.file.clone();
         }
@@ -1451,6 +1464,8 @@ impl CompilerDriver {
         // body is checked. Shared with the parallel pipeline so the two frontends cannot drift.
         checker.errors.file = whole_program_file;
         checker.check_whole_program_declarations();
+        // Each type, trait and constant that a file names, from the bodies as written.
+        checker.check_names_reach_their_items(std::iter::once(&*ast).chain(other_asts.values()));
         // Found before the checks rename calls to generic instances, reported after them.
         let mut unused_functions = crate::diagnostic::DiagnosticsVec::new();
         crate::hir::check::unused_functions::warn_functions_nothing_calls(
@@ -1601,6 +1616,13 @@ impl CompilerDriver {
         if !has_errors {
             checker.errors.inner.extend(unused_functions.inner);
         }
+        let not_proved = std::mem::take(&mut checker.invariants_not_proved);
+        if let Some(warning) =
+            crate::hir::check::invariant_proofs::invariants_not_proved_warning(&not_proved)
+        {
+            checker.errors.file = None;
+            checker.errors.push_warning(warning);
+        }
         checker.errors.drop_repeats();
 
         // The machine-readable verdict, before the human-readable rendering below: one record on
@@ -1672,10 +1694,18 @@ impl CompilerDriver {
             let mut library = std::collections::BTreeMap::new();
             let programs = || std::iter::once(&*ast).chain(other_asts.values());
             let modules = audit::modules(programs());
+            let mut clauses = Vec::new();
             for p in programs() {
                 trusted.extend(audit::trusted_declarations(p, &modules));
+                clauses.extend(audit::trusted_invariant_clauses(p).into_iter().map(|item| {
+                    (
+                        audit::is_library(p),
+                        audit::TrustedCode::InvariantClause,
+                        item,
+                    )
+                }));
             }
-            for (in_library, kind, item) in trusted_code {
+            for (in_library, kind, item) in trusted_code.into_iter().chain(clauses) {
                 if in_library && !self.options.audit_library {
                     *library.entry(kind).or_insert(0) += 1;
                 } else {
@@ -2148,7 +2178,15 @@ impl CompilerDriver {
                         }
                     }
                 }
-                crate::intern_mode::timed("mlir_print", || println!("{}", module.as_operation()));
+                // melior prints the module in many small pieces. Stdout is line-buffered, so
+                // without this buffer each line of the module was its own system call.
+                crate::intern_mode::timed("mlir_print", || {
+                    use std::io::Write;
+                    let mut out =
+                        std::io::BufWriter::with_capacity(1 << 20, std::io::stdout().lock());
+                    writeln!(out, "{}", module.as_operation()).and_then(|()| out.flush())
+                })
+                .map_err(|e| format!("vxc could not write the module to stdout: {e}"))?;
             }
             Action::RunJit => {
                 let out = crate::jit::execute_mlir_module_streams(
@@ -2496,9 +2534,17 @@ impl CompilerDriver {
                 }
             }
             let synth = crate::syntax::Function {
+                locals: Vec::new(),
                 is_unsafe: false,
-                visibility: crate::gid::Visibility::Private,
+                // The level the library gave the function, so that a private one gets internal
+                // linkage and the others stay hidden.
+                visibility: session
+                    .registry
+                    .fn_sigs
+                    .get(&body.name)
+                    .map_or(crate::gid::Visibility::Private, |sig| sig.visibility),
                 exported: body.exported,
+                without_invariant: false,
                 name: body.name.clone(),
                 generics: vec![],
                 params: body

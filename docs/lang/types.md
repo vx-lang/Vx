@@ -133,6 +133,13 @@ fn matmul(A: Tensor<f32, [M, K]>, B: Tensor<f32, [K, N]>) -> Tensor<f32, [M, N]>
 
 If dimensions are statically evaluated to mismatch, the compiler will refuse to compile, effectively removing zero-day out-of-bounds runtime errors for standard tensor operations.
 
+### Views of a tensor
+
+A row `q[i]`, a tensor field `h.t`, a reshape and a broadcast are views: they share the memory of
+their tensor. A view borrows the tensor, as `&q` does, until the last use of the view. A reference
+into a view, as `&v[1]` with `v = q[1]`, borrows the same elements of `q`, until the last use of
+the reference. The chapter on ownership in the book gives the other rules for views.
+
 ### Changing a tensor's shape
 
 For `t : Tensor<f32, [2, 2]>` holding `a b / c d`:
@@ -151,6 +158,8 @@ For `t : Tensor<f32, [2, 2]>` holding `a b / c d`:
 - `pad` keeps each element at its index, `big[i][j] == t[i][j]`, and adds zeros at the end of
   every axis. The new shape has the same number of axes, and no axis is smaller.
 - A view borrows `t`. A new tensor does not, so `t` can change or move while it lives.
+- An index into a reshape or a broadcast borrows all of the view. For `w = m[0].reshape([2, 2])`,
+  that is the row `m[0]` only.
 - All sizes must be known while compiling. `PadMode::Pad` and `pad` of a tensor placed in a
   memory space are not supported yet.
 
@@ -187,9 +196,10 @@ fn add_to_each_row(m : Tensor<f32, [3, 4]>, row : Tensor<f32, [4]>) -> Tensor<f3
 }
 ```
 
-An operator, an index, `==` and `@` read the view through its strides. A function argument, an
-`mlir!` input, `reshape` and `transpose` need the elements in one block of memory, so a broadcast
-cannot go there (E4018). The program passes a copy, made with `.clone()`:
+An operator, an index, `==` and `@` read the view through its strides. A function argument, a
+`&Tensor` part of a struct or tuple literal, an `mlir!` input, a tensor that a closure captures,
+`reshape` and `transpose` need the elements in one block of memory, so a broadcast cannot go there
+(E4018). The program passes a copy, made with `.clone()`:
 
 <!-- vx-doctest: run -->
 
@@ -213,14 +223,25 @@ It prints:
 5
 ```
 
-The checker sees a broadcast by its name. A broadcast that it does not see, such as one through
-a reference, is checked when the program runs, and the program stops if the view repeats elements.
+The checker sees a broadcast by its name, and through a `&` variable that points to one, such as
+`r` after `let r = &wide`. It does not see a broadcast in a reference that a function returns. The
+program checks such a view when it runs, and stops if the view repeats elements.
 
 A broadcast is read-only, as in NumPy. Each element of `t` shows at many indexes of the view, so
 one write would change all of them. An assignment to an element or a row of a broadcast, or of a
 view made from one, is an error (E4019). So is a `&mut` borrow of it. Write to `t` itself, or to
 a copy made with `.clone()`. A new value for the variable, `wide = m`, writes nothing through the
 view, so it is fine.
+
+`t += x` and the other compound assignments change the elements of `t` in place, so they are
+writes too. On a broadcast they are E4019. A variable that a `let` made a view does not own its
+elements, so `v += x` is an error (E4020). Change the tensor that owns them, or give `v` a new
+tensor with `v = v + x`.
+
+A view through a shared reference only allows reading, as the reference does. With
+`t : &Tensor<..>`, `let mut row = t[2]` is an error (E4006). So are a write to `row`, `&mut t[2]`,
+and a call such as `t[2].scale(2.0)` of a method that takes `&mut self`. Read through the view, or
+write to a copy made with `.clone()`. A view through a `&mut` reference can write.
 
 ## 3. Hardware-Aware Typestates
 
@@ -606,12 +627,14 @@ function, or a closure.
 ### Arrays and Tensors
 
 - **Arrays**: A fixed-size array is a tensor of rank 1. Vx has no `[T; N]` type: write `Tensor<T, [N]>`. An array literal such as `[1, 2, 3]` is a `Tensor<i32, [3]>`.
-- **Tensors**: The built-in `Tensor<T, Shape>` type is a first-class construct that the compiler understands, for high-performance algebraic operations. A matrix is a tensor of rank 2. A `T` on either side of an operator on a tensor of any rank applies to each element: `m * 2.0` doubles each element, and `t += 1` adds 1 to each. A number with no written type takes the element type.
+- **Tensors**: The built-in `Tensor<T, Shape>` type is a first-class construct that the compiler understands, for high-performance algebraic operations. A matrix is a tensor of rank 2. A `T` on either side of an operator on a tensor of any rank applies to each element: `m * 2.0` doubles each element, and `t += 1` adds 1 to each element in place. A number with no written type takes the element type.
 - **Vectors**: `<N x T>` is N lanes of a scalar type `T` (`<4 x f32>`): one value, lowered to `vector<NxT>`. Arithmetic between two `<N x T>` values is lane-wise. A `T` on either side of an operator on a `<N x T>` applies to each lane: `v * 2.0` is `v * splat(2.0)`. A vector is loaded and stored through a pointer to the vector type (`*mut <4 x f32>`). There is no implicit conversion between `<N x T>` and `T`: an `f32` is not a `<1 x f32>`, and a `*mut f32` dereferences to one `f32`.
 
 ## 9. Linear (Affine) Types vs. Copyable Types
 
 Vx uses a **linear type discipline** for resource-owning types. A linear value must be used exactly once — using it consumes it, and any subsequent use is a compile-time error. This statically prevents double-free, use-after-free, and resource leaks.
+
+A value must not move while a borrow of it is in use (E4007). The value of a `let` holds what its earlier parts borrow while its later parts run. So in `let a = keep(&mut t, consume(t));`, the move of `t` is an error. A later part may still read `t`, as in `let a = keep(&mut t, t.len());`, but may not borrow it `&mut`. A `&mut` that an earlier call returned is in use at once, so `let a = keep(id(&mut t), t.len());` is an error (E4004). A method that takes `&self` or `&mut self` borrows its receiver before its arguments run, so `v[0].add(grow(&mut v))` is an error (E4003).
 
 ### Linear Types (consumed on use)
 
@@ -664,3 +687,12 @@ let z = x + 2;  // OK: x can be used multiple times
 
 > [!NOTE]
 > The `transfer()` primitive uses **non-destructive copy semantics** at the sema level. It creates a DMA copy in the destination memory space without consuming the source variable. The source remains accessible in its original memory space.
+
+### Borrows that are alive together
+
+While a `&mut` borrow of a place is in use, no other borrow of that place can be. The borrows
+that one call passes are in use together, and so are the borrows in one tuple or struct literal.
+So `f(&mut x, &x)`, `(&mut x, &x)` and `Pair { a : &mut t, b : &t }` are errors (E4003), and
+`(&mut x, &mut x)` is E4004. Two fields do not overlap, so `(&mut p.x, &mut p.y)` is valid. So
+are two shared borrows, `(&x, &x)`. The chapter on ownership in the book gives the other borrow
+rules.

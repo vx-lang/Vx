@@ -1,0 +1,40 @@
+//===- an_if_expression_on_the_left_of_a_comparison.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// An `if` expression on the left of `<`, `>` or `<=` gives the same result as its value.
+// Each comparison below is true, so each `print` writes `true`. `print` writes no separator.
+//
+// The AST code generator prints `false` for all three. So this file is XFAIL, and only the AST
+// code generator runs it. When the bug is fixed, remove the XFAIL line and add a RUN line
+// without `--legacy-codegen`. The default code generator prints `true` for all three today.
+// vx-gen found this program.
+//
+// XFAIL: *
+// RUN: vxc %s --legacy-codegen | FileCheck %s
+// CHECK: truetruetrue
+
+fn main() -> i32 {
+  let positive: bool = (if true {
+    952i64
+  } else {
+    0i64
+  }) > 0i64;
+  print(positive);
+  let below: bool = (if true {
+    952i64
+  } else {
+    0i64
+  }) < 1000i64;
+  print(below);
+  let negative: bool = (if true {
+    (-952i64)
+  } else {
+    0i64
+  }) <= (-1i64);
+  print(negative);
+  return 0i32;
+}
