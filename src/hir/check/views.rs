@@ -427,6 +427,9 @@ impl<'a> TypeChecker<'a> {
             );
             if is_mut {
                 self.consteval_forget(owner);
+                // A write through the view changes `owner`, so its facts end here, as at
+                // `&mut owner`. The borrow checker refuses a read that could start a new one.
+                self.note_a_change_to_variable(owner.clone());
             }
         }
     }
