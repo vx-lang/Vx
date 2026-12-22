@@ -57,6 +57,55 @@ ensures return == lo {
   return _pack(lo, hi) & 65535u32;
 }
 
+fn _check_sum(x : u64, y : u64, z : u64) -> u64
+requires z == x + y {
+  return z;
+}
+
+fn _or_with_disjoint_bits(x : u64, y : u64) -> u64 {
+  if x % 32 == 0 && y < 32 {
+    return _check_sum(x, y, x | y);
+  }
+  return 0;
+}
+
+fn _xor_with_disjoint_bits(x : u64, y : u64) -> u64 {
+  if (x & 31) == 0 && y < 32 {
+    return _check_sum(x, y, x ^ y);
+  }
+  return 0;
+}
+
+fn _or_saved_in_a_local(x : u64, y : u64) -> u64 {
+  if x % 32 == 0 && y < 32 {
+    let z = x | y;
+    return _check_sum(x, y, z);
+  }
+  return 0;
+}
+
+struct Counter {
+  n : u64,
+}
+
+fn _change(c : &mut Counter) -> u64
+ensures return == c.n {
+  c.n = 4u64;
+  return c.n;
+}
+
+fn _check_or(x : u64, z : u64) -> u64
+requires z == (x | 1u64) {
+  return z;
+}
+
+fn _or_after_a_write() -> u64 {
+  let mut c = Counter {
+    n: 8u64
+  };
+  return _check_or(_change(&mut c), c.n | 1u64);
+}
+
 fn main() -> i32 {
   return (xor_twice(7u32, 9u32) - 7u32) as i32;
 }

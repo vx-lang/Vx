@@ -1,0 +1,20 @@
+// RUN: rm -rf %t && VX_SOLVER_QUERIES=%t vxc %s --action emit-mlir 2>&1 | FileCheck %s
+// RUN: cat %t/*.smt2 | FileCheck %s --check-prefix=QUERY --implicit-check-not=bvadd
+//
+// The precondition only reads x, so the solver does not need the sum in y.
+
+fn check(x : usize, y : usize) -> usize
+requires (x | 1usize) == 1usize {
+  return y;
+}
+
+fn pass(x : usize) -> usize {
+  return check(0usize, (x + x + x + x + x + x + x + x) | 1usize);
+}
+
+fn main() -> i32 {
+  return pass(0usize) as i32;
+}
+
+// CHECK: func.func @main
+// QUERY: (bvor
