@@ -797,6 +797,13 @@ fn assign_stmt(name: &str, value: Expr) -> Statement {
     Statement::Assign(AssignStmt::new(ident(name), value, Span::default()))
 }
 
+/// Whether `stmt` is `__vx_moved_N = true;`, which says that a branch moved an owner.
+pub(crate) fn sets_a_moved_flag(stmt: &Statement) -> bool {
+    matches!(stmt, Statement::Assign(a)
+        if matches!(&a.lhs, Expr::Identifier(id) if id.name.starts_with("__vx_moved_"))
+        && matches!(&a.rhs, Expr::Identifier(id) if id.name.as_ref() == "true"))
+}
+
 fn let_stmt(name: &str, is_mut: bool, ty: Type, value: Expr) -> Statement {
     Statement::LetDecl(LetDeclStmt {
         local: None,

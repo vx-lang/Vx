@@ -187,6 +187,86 @@ fn exit_facts_of_a_loop(invariants: &[Expr], body: &[Statement]) -> Vec<Expr> {
     facts
 }
 
+/// The fact that `place` holds the value of one branch of the `if` value `value`. For
+/// `if c { x } else { y }` it is `(c && place == x) || (!c && place == y)`, and an `else if` nests
+/// the same fact. A condition that the prover cannot read, such as a `bool` variable, stays out.
+/// `rename` gives a hidden parameter its new name.
+///
+/// `None` when a branch has more than its value, or when a value or a condition calls a function,
+/// names `place`, or is one that the prover cannot model. A branch that moves an owner may set
+/// its moved flag before its value.
+fn one_of_the_branch_values(
+    place: &Expr,
+    value: &Expr,
+    rename: &dyn Fn(&Expr) -> Expr,
+) -> Option<Expr> {
+    use crate::hir::check::raw::expr_mentions;
+    use crate::hir::prover::is_modelled;
+    let name = crate::hir::prover::to_source(place)?;
+    let usable = |e: &Expr| {
+        let e = rename(e);
+        (is_modelled(&e) && calls_no_function(&e) && !expr_mentions(&e, &name)).then_some(e)
+    };
+    let Expr::If(i) = value else {
+        return Some(eq(place.clone(), usable(value)?));
+    };
+    // A branch that moves an owner sets its moved flag first.
+    let only_value = |block: &[Statement]| match block {
+        [flags @ .., Statement::ExprStmt(s)]
+            if !s.has_semi
+                && flags
+                    .iter()
+                    .all(crate::hir::check::drops::sets_a_moved_flag) =>
+        {
+            Some(s.expr.clone())
+        }
+        _ => None,
+    };
+    let then_fact = one_of_the_branch_values(place, &only_value(&i.then_block)?, rename)?;
+    let else_fact = one_of_the_branch_values(place, &only_value(i.else_block.as_ref()?)?, rename)?;
+    let cond = usable(&i.cond).filter(crate::hir::check::control::is_a_condition);
+    let Some(cond) = cond else {
+        return Some(logical(then_fact, LogicalOp::Or, else_fact));
+    };
+    let then_fact = logical(cond.clone(), LogicalOp::And, then_fact);
+    let else_fact = logical(crate::hir::prover::negate(&cond), LogicalOp::And, else_fact);
+    Some(logical(then_fact, LogicalOp::Or, else_fact))
+}
+
+/// Whether `e` holds only names, numbers, operators, element reads, field reads and casts.
+fn calls_no_function(e: &Expr) -> bool {
+    match e {
+        Expr::Identifier(_) | Expr::Number(_) => true,
+        Expr::BinaryOp(b) => calls_no_function(&b.lhs) && calls_no_function(&b.rhs),
+        Expr::RelationalOp(r) => calls_no_function(&r.lhs) && calls_no_function(&r.rhs),
+        Expr::LogicalOp(l) => calls_no_function(&l.lhs) && calls_no_function(&l.rhs),
+        Expr::UnaryOp(u) => calls_no_function(&u.expr),
+        Expr::AsCast(c) => calls_no_function(&c.expr),
+        Expr::MemberAccess(m) => calls_no_function(&m.base),
+        Expr::IndexAccess(i) => calls_no_function(&i.base) && calls_no_function(&i.index),
+        _ => false,
+    }
+}
+
+fn eq(lhs: Expr, rhs: Expr) -> Expr {
+    Expr::RelationalOp(RelationalOpExpr {
+        lhs: Box::new(lhs),
+        op: RelationalOp::Eq,
+        rhs: Box::new(rhs),
+        span: Span::default(),
+        operand_ty: None,
+    })
+}
+
+fn logical(lhs: Expr, op: LogicalOp, rhs: Expr) -> Expr {
+    Expr::LogicalOp(LogicalOpExpr {
+        lhs: Box::new(lhs),
+        op,
+        rhs: Box::new(rhs),
+        span: Span::default(),
+    })
+}
+
 /// Where the checker proves a loop invariant, for its error.
 #[derive(Clone, Copy)]
 enum InvariantProof<'a> {
@@ -1103,10 +1183,19 @@ impl<'a> TypeChecker<'a> {
         // (Vx#353). An `unsafe` block holding only a value is that value.
         let value = self.fold_raw_extent(crate::syntax::bare_unsafe_value(expr));
         // When this `let` hid a parameter, the value names the parameter by its new name.
-        let value = match self.consteval.hidden_parameters.get(hidden_before) {
-            Some(hidden) => hidden.with_new_names(&value),
-            None => value,
+        let rename = |e: &Expr| match self.consteval.hidden_parameters.get(hidden_before) {
+            Some(hidden) => hidden.with_new_names(e),
+            None => e.clone(),
         };
+        // `let v = if c { x } else { y }` gives `(c && v == x) || (!c && v == y)`.
+        let branch_fact = match &value {
+            Expr::If(_) => {
+                let place = Expr::Identifier(IdentifierExpr::new(name.clone(), Span::default()));
+                one_of_the_branch_values(&place, &value, &rename)
+            }
+            _ => None,
+        };
+        let value = rename(&value);
         // In `let y = y + 1`, the `y` on the right is the old variable, and the fact
         // `y == y + 1` would be false. Each change of a `let mut` ends its facts. Its fact
         // must be one that the prover can model, so that no new program warns. The `ensures`
@@ -1151,6 +1240,8 @@ impl<'a> TypeChecker<'a> {
                 .map(|c| crate::hir::prover::substitute_names(c, &names))
                 .collect();
             self.consteval.add_facts(copies);
+        } else if let Some(fact) = branch_fact {
+            self.consteval.add_fact(fact);
         } else if !crate::hir::check::raw::expr_mentions(&value, name.as_ref()) {
             // A call can change its arguments. Re-evaluating it in a later proof would use
             // their new values, not the values from when the result was returned.
