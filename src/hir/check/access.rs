@@ -1129,11 +1129,8 @@ impl<'a> TypeChecker<'a> {
                         && Self::a_move_takes_the_receiver(&moved, &Self::field_place(name, p))
                 })
             });
-        let borrowed = self
-            .borrow
-            .live_borrows(root)
-            .iter()
-            .any(|b| crate::hir::places::paths_may_alias(path, &b.path));
+        let live = self.borrow.live_borrows(root).to_vec();
+        let borrowed = live.iter().any(|b| self.places_may_alias(path, &b.path));
         if moves_a_receiver || !borrowed {
             return;
         }
@@ -1196,7 +1193,7 @@ impl<'a> TypeChecker<'a> {
                                     || self.borrow.is_pointer_argument(&name, b));
                             if b.is_mut
                                 && !read_of_a_reserved_place
-                                && crate::hir::places::paths_may_alias(&path, &b.path)
+                                && self.places_may_alias(&path, &b.path)
                             {
                                 self.errors.error_with_code(
                                     crate::diagnostic::DiagnosticCode::E4002,
@@ -1939,7 +1936,7 @@ impl<'a> TypeChecker<'a> {
                                 && (self.checking_assign_lhs
                                     || !(self.borrow.held_by_pending_let(b)
                                         || self.borrow.is_pointer_argument(&name, b)))
-                                && crate::hir::places::paths_may_alias(&path, &b.path)
+                                && self.places_may_alias(&path, &b.path)
                         });
                         let conflict = conflict.map(|b| self.held_by_note(b, name.as_ref()));
                         if let Some(note) = conflict {
@@ -2597,7 +2594,7 @@ impl<'a> TypeChecker<'a> {
                     .borrower_name
                     .as_ref()
                     .is_some_and(|n| copy_tokens.contains(n))
-                && !crate::hir::places::paths_may_alias(path, &b.path)
+                && !self.places_may_alias(path, &b.path)
                 && path
                     .iter()
                     .zip(&b.path)
@@ -2628,7 +2625,7 @@ impl<'a> TypeChecker<'a> {
             for b in &self.borrow.live_borrows(&base).to_vec() {
                 let plain_read = !b.is_mut
                     && b.borrower_name.as_deref() != Some(name)
-                    && crate::hir::places::paths_may_alias(&path, &b.path);
+                    && self.places_may_alias(&path, &b.path);
                 if plain_read && (outside || crate::hir::check::tasks::is_task_hold(b)) {
                     self.errors.error_with_code(
                         crate::diagnostic::DiagnosticCode::E4003,
@@ -2675,7 +2672,7 @@ impl<'a> TypeChecker<'a> {
                 .is_some_and(|(_, _, d)| self.tasks.outside_the_task(d));
         for b in &self.borrow.live_borrows(name).to_vec() {
             // Split borrows: skip a record whose path is disjoint from this borrow's.
-            if !crate::hir::places::paths_may_alias(path, &b.path) {
+            if !self.places_may_alias(path, &b.path) {
                 continue;
             }
             if atomic && crate::hir::check::tasks::is_atomic_hold(b) {
@@ -3685,7 +3682,7 @@ impl<'a> TypeChecker<'a> {
             return false;
         };
         let overlaps = |(_, l, p): &(String, crate::syntax::LocalId, Vec<String>)| {
-            *l == local && crate::hir::places::paths_may_alias(path, p)
+            *l == local && self.places_may_alias(path, p)
         };
         let mut message = None;
         for call in self.borrow.held_by_calls.iter().rev() {
@@ -3809,7 +3806,7 @@ impl<'a> TypeChecker<'a> {
         let mut report: Option<(crate::diagnostic::DiagnosticCode, String)> = None;
         for b in &self.borrow.live_borrows(base).to_vec() {
             // Overlapping-path conflict, shared with `check_borrow_expr` (#275 §16.2).
-            if !crate::hir::places::paths_may_alias(&path, &b.path) {
+            if !self.places_may_alias(&path, &b.path) {
                 continue;
             }
             // Atomic operations of two tasks do not conflict.

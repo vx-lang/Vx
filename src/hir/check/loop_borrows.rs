@@ -636,6 +636,8 @@ impl<'a> TypeChecker<'a> {
             let mut left = std::mem::take(&mut pass.left);
             for (_, record) in &mut left {
                 record.carried_from = None;
+                // `q[j]` in one pass and `q[j]` in the next can be different rows.
+                crate::hir::places::forget_terms(&mut record.path);
             }
             left.retain(|(base, record)| known.insert(carried_key(base, record)));
             if left.is_empty() {

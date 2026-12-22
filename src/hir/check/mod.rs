@@ -49,6 +49,7 @@ pub mod parallel;
 pub mod pointer_clauses;
 pub mod pointer_facts;
 pub mod projection;
+pub mod range_facts;
 pub mod range_quantifiers;
 pub mod raw;
 pub mod region_traffic;

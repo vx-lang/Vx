@@ -3005,7 +3005,7 @@ impl<'a> TypeChecker<'a> {
             .filter(|(base, r)| {
                 base.as_ref() == root
                     && r.borrower_name.as_deref() == Some(target)
-                    && crate::hir::places::paths_may_alias(&path, &r.path)
+                    && self.places_may_alias(&path, &r.path)
             })
             .find(
                 |(_, r)| match root_ty.as_ref().map(|t| self.field_path_end(t, &r.path)) {
@@ -3098,7 +3098,7 @@ impl<'a> TypeChecker<'a> {
                             .iter()
                             .any(|t| n.split('/').next() == Some(t.as_str()))
                     })
-                    && crate::hir::places::paths_may_alias(&path, &b.path)
+                    && self.places_may_alias(&path, &b.path)
             })
             .map(|b| self.held_by_note(b, root.as_ref()));
         let mut place = crate::hir::places::display_place(&root, &path);
