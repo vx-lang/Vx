@@ -1328,11 +1328,9 @@ impl<'a> TypeChecker<'a> {
     fn pattern_moves(&mut self, pattern: &Pattern, ty: &Type) -> bool {
         match pattern {
             Pattern::Identifier(_) => ty.is_linear() && !self.is_copy(ty),
-            Pattern::Tuple(parts) => ty.tuple_elements().is_some_and(|types| {
-                parts.iter().zip(types).any(|(p, t)| {
-                    let part_ty = self.pattern_part_type(ty, t.clone());
-                    self.pattern_moves(p, &part_ty)
-                })
+            Pattern::Tuple(parts) => parts.iter().enumerate().any(|(i, part)| {
+                ty.tuple_element_binding_type(i, self.scopes.len())
+                    .is_some_and(|part_ty| self.pattern_moves(part, &part_ty))
             }),
             Pattern::EnumVariant {
                 enum_name,
@@ -1701,13 +1699,10 @@ impl<'a> TypeChecker<'a> {
                 self.insert(name.to_string(), expr_ty.clone());
             }
             Pattern::Tuple(parts) => {
-                let types = expr_ty.tuple_elements();
                 for (i, part) in parts.iter().enumerate() {
-                    let ty = types
-                        .and_then(|types| types.get(i))
-                        .cloned()
+                    let ty = expr_ty
+                        .tuple_element_binding_type(i, self.scopes.len())
                         .unwrap_or(Type::Unknown);
-                    let ty = self.pattern_part_type(expr_ty, ty);
                     self.bind_pattern_variables(part, &ty);
                 }
             }
@@ -1785,11 +1780,9 @@ impl<'a> TypeChecker<'a> {
                     }
                 }
                 for (i, part) in parts.iter().enumerate() {
-                    let part_ty = types
-                        .and_then(|types| types.get(i))
-                        .cloned()
+                    let part_ty = ty
+                        .tuple_element_binding_type(i, self.scopes.len())
                         .unwrap_or(Type::Unknown);
-                    let part_ty = self.pattern_part_type(ty, part_ty);
                     self.check_tuple_patterns(part, &part_ty, span);
                 }
             }
@@ -1853,7 +1846,8 @@ impl<'a> TypeChecker<'a> {
                 self.insert(name.clone(), expr_ty.clone());
                 *pattern = Pattern::Identifier(name.into());
             }
-            Pattern::Tuple(parts) => {
+            // A tuple reached through a borrow still belongs to its original owner.
+            Pattern::Tuple(parts) if !matches!(expr_ty, Type::Borrow { .. }) => {
                 if let Some(types) = expr_ty.tuple_elements() {
                     for (part, ty) in parts.iter_mut().zip(types) {
                         self.name_the_parts_to_drop(part, ty);

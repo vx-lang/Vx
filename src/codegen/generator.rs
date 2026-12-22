@@ -3498,24 +3498,7 @@ impl<'c> MeliorGenerator<'c> {
             }
             syntax::Pattern::Tuple(parts) => {
                 for (i, part) in parts.iter().enumerate() {
-                    let ty = scrutinee
-                        .and_then(syntax::Type::tuple_elements)
-                        .and_then(|ts| ts.get(i))
-                        .cloned()
-                        .map(|ty| match scrutinee {
-                            Some(syntax::Type::Borrow {
-                                mem_space,
-                                is_mut,
-                                region_id,
-                                ..
-                            }) if binds_references => syntax::Type::Borrow {
-                                inner: Box::new(ty),
-                                mem_space: mem_space.clone(),
-                                is_mut: *is_mut,
-                                region_id: *region_id,
-                            },
-                            _ => ty,
-                        });
+                    let ty = scrutinee.and_then(|ty| ty.tuple_element_binding_type(i, 0));
                     self.infer_bind_pattern_ast(part, ty.as_ref(), binds_references, locals);
                 }
             }

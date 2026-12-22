@@ -1,0 +1,34 @@
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+// CHECK-DAG: Error[E4006]{{.*}}this assigns through `from_shared_field`, which is a shared reference
+// CHECK-DAG: Error[E4006]{{.*}}this assigns through `from_shared_enum`, which is a shared reference
+
+enum Pair {
+  Shared(&(i32, i32)),
+  Mutable(&mut (i32, i32)),
+}
+
+fn change_shared_field(value : &mut Pair) -> void {
+  match value {
+    Pair::Shared((from_shared_field, _)) => {
+      *from_shared_field = 23;
+    },
+    Pair::Mutable => {}
+  }
+}
+
+fn change_through_shared_enum(value : &Pair) -> void {
+  match value {
+    Pair::Mutable((from_shared_enum, _)) => {
+      *from_shared_enum = 23;
+    },
+    Pair::Shared => {}
+  }
+}
+
+fn main() -> i32 {
+  return 0;
+}

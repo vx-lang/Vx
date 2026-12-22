@@ -1043,7 +1043,11 @@ pub fn mangle_method(
 impl Type {
     /// The element types of a tuple, also when matched through a reference.
     pub fn tuple_elements(&self) -> Option<&[Type]> {
-        let Type::GenericInstance(base, args) = self.behind_refs() else {
+        let mut tuple = self;
+        while let Type::Borrow { inner, .. } = tuple {
+            tuple = inner;
+        }
+        let Type::GenericInstance(base, args) = tuple else {
             return None;
         };
         let Type::Struct(name, _) = base.as_ref() else {
@@ -1057,6 +1061,40 @@ impl Type {
             "Tuple6" if args.len() == 6 => Some(args),
             _ => None,
         }
+    }
+
+    /// A tuple pattern projects through every borrow of the tuple. An element is mutable
+    /// only if each of those borrows is mutable.
+    pub(crate) fn tuple_element_binding_type(
+        &self,
+        index: usize,
+        mut region: usize,
+    ) -> Option<Type> {
+        let field = self.tuple_elements()?.get(index)?.clone();
+        let mut ty = self;
+        let mut mutable = true;
+        let mut mem = None;
+        while let Type::Borrow {
+            inner,
+            mem_space,
+            is_mut,
+            region_id,
+        } = ty
+        {
+            mutable &= *is_mut;
+            region = region.max(*region_id);
+            mem = Some(mem_space);
+            ty = inner;
+        }
+        Some(match mem {
+            Some(space) => Type::Borrow {
+                inner: Box::new(field),
+                mem_space: space.clone(),
+                is_mut: mutable,
+                region_id: region,
+            },
+            None => field,
+        })
     }
 
     /// The name of the struct or enum that this type names, and its type arguments: `Vec` and

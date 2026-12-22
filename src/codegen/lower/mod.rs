@@ -1168,27 +1168,33 @@ fn bind_tuple_payload<'c>(
             }
         }
         Pattern::Tuple(parts) => {
-            let types = ty
-                .tuple_elements()
-                .ok_or_else(|| LowerError::from("no tuple element types".to_string()))?;
             let tuple_ty = gen.lower_type(ty.behind_refs())?;
+            let mut base = value;
+            let mut current = ty;
+            // A borrow of a borrow points at the slot that holds the next pointer.
+            while let syntax::Type::Borrow { inner, .. } = current {
+                if !matches!(**inner, syntax::Type::Borrow { .. }) {
+                    break;
+                }
+                let load = OperationBuilder::new("llvm.load", gen.loc())
+                    .add_operands(&[base])
+                    .add_results(&[gen.lower_type(inner)?])
+                    .build()?;
+                base = block.append_operation(load).result(0)?.into();
+                current = inner;
+            }
+            let borrowed = matches!(ty, syntax::Type::Borrow { .. });
             for (i, part) in parts.iter().enumerate() {
                 if matches!(part, Pattern::Wildcard) {
                     continue;
                 }
-                let field_ty = types
-                    .get(i)
+                let field_ast = ty
+                    .tuple_element_binding_type(i, 0)
                     .ok_or_else(|| LowerError::from("wrong tuple pattern arity".to_string()))?;
-                let (field, field_ast) = if let syntax::Type::Borrow {
-                    mem_space,
-                    is_mut,
-                    region_id,
-                    ..
-                } = ty
-                {
+                let field = if borrowed {
                     let gep = OperationBuilder::new("llvm.getelementptr", gen.loc())
-                        .add_operands(&[value])
-                        .add_results(&[gen.ptr_ty])
+                        .add_operands(&[base])
+                        .add_results(&[base.r#type()])
                         .add_attributes(&[
                             (
                                 Identifier::new(gen.context, "rawConstantIndices"),
@@ -1204,16 +1210,9 @@ fn bind_tuple_payload<'c>(
                             ),
                         ])
                         .build()?;
-                    (
-                        block.append_operation(gep).result(0)?.into(),
-                        syntax::Type::Borrow {
-                            inner: Box::new(field_ty.clone()),
-                            mem_space: mem_space.clone(),
-                            is_mut: *is_mut,
-                            region_id: *region_id,
-                        },
-                    )
+                    block.append_operation(gep).result(0)?.into()
                 } else {
+                    let field_ty = &field_ast;
                     let storage_ty = gen.field_type(field_ty)?;
                     let extract = OperationBuilder::new("llvm.extractvalue", gen.loc())
                         .add_operands(&[value])
@@ -1232,7 +1231,7 @@ fn bind_tuple_payload<'c>(
                         let memref = gen.lower_type(field_ty)?;
                         field = crate::codegen::lower::expr::memref_of(gen, &block, field, memref)?;
                     }
-                    (field, field_ty.clone())
+                    field
                 };
                 bind_tuple_payload(gen, part, field, &field_ast, block, tensors)?;
             }
