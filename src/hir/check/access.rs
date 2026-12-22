@@ -1092,15 +1092,15 @@ impl<'a> TypeChecker<'a> {
         if self.speculating {
             return;
         }
-        let scope = self.scope_of(root);
+        let local = self.local_of(root);
         // The receiver check does not run while `skip_borrow_check` is set, and it finds the
         // receiver with `a_move_takes_the_receiver`, so this check uses the same test.
         let moved = Self::field_place(root, path);
         let moves_a_receiver = !self.borrow.skip_borrow_check
             && self.borrow.held_by_calls.iter().any(|call| {
-                call.receiver.as_ref().is_some_and(|(name, s, p)| {
+                call.receiver.as_ref().is_some_and(|(name, l, p)| {
                     name == root
-                        && Some(*s) == scope
+                        && Some(*l) == local
                         && Self::a_move_takes_the_receiver(&moved, &Self::field_place(name, p))
                 })
             });
