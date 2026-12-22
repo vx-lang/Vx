@@ -1345,7 +1345,8 @@ impl FnEmit<'_> {
     }
 
     /// `q[a..b]`: rows `a` to `b - 1` of a tensor, as a view of the same memory. `operand1` is
-    /// the tensor and `operand2` is `a`, and the result type holds the number of rows. Each other
+    /// the tensor and `operand2` is `a`. The result type holds the number of rows, or with `imm` 1
+    /// the last `Arg` gives it. Each other
     /// size and each stride is the tensor's: a literal where its type has one, else a value read
     /// from the tensor. The offset is the tensor's own offset plus `a` rows. The cast reads the
     /// tensor itself, so `-fbounds-checks` checks the range against it.
@@ -1374,12 +1375,25 @@ impl FnEmit<'_> {
         let et = base_memty.elem();
         let dims = base_memty.dims().to_vec();
         let rank = dims.len();
-        let rows = self
+        let mut rows = self
             .ctx
             .tensors
             .get(&result_gid)
             .and_then(|(_, shape)| shape.first().cloned())
             .ok_or(crate::emitter_gap!())?;
+        if ins.imm == 1 {
+            let count = self.pending_args.pop().ok_or(crate::emitter_gap!())?;
+            let ce = self.elem_at(count).ok_or(crate::emitter_gap!())?;
+            let ct = mlir_scalar(&ce).ok_or(crate::emitter_gap!())?;
+            let cast = crate::mlir_ty::index_cast_op(&ce);
+            let value = self
+                .names
+                .get(count as usize)
+                .ok_or(crate::emitter_gap!())?
+                .clone();
+            rows = format!("%rgn{idx}");
+            self.body += &format!("  {rows} = {cast} {value} : {ct} to index\n");
+        }
         // The strides of the tensor as its type gives them: from its layout, or row-major when
         // it has none.
         let layout = base_memty.layout().is_some();

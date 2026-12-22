@@ -1807,13 +1807,15 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// The type of `q[a..b]`: rows `a` to `b - 1`, so `q`'s dimensions with the first one
-    /// replaced by `b - a`. Both ends must be literal numbers, and the rows must exist.
+    /// replaced by `b - a`. With literal ends, the rows must exist. With other ends, `ends` is
+    /// the type of the ends, and the number of rows is `?`, a value that the program computes.
     fn range_index_type(
         &mut self,
         el_ty: ElementType,
         dims: &[Dim],
         top: Option<Placement>,
         range: &RangeExpr,
+        ends: &Type,
         span: &crate::syntax::Span,
     ) -> Type {
         use crate::diagnostic::DiagnosticCode;
@@ -1822,13 +1824,20 @@ impl<'a> TypeChecker<'a> {
             Some(Dim::Static(Expr::Number(n))) => n.value.parse::<u64>().ok(),
             _ => None,
         };
+        let integers =
+            matches!(ends, Type::Scalar(e) if e.int_bits().is_some() && *e != ElementType::Bool);
         let problem = match range.literal_ends() {
-            None => Some((
+            None if !integers => Some((
                 DiagnosticCode::E3065,
-                "the ends of a range index must be literal numbers, such as `q[1..3]`: the \
-                 number of rows is part of the type of the range"
-                    .to_string(),
+                format!("the ends of a range index must be integers, and these are {ends}"),
             )),
+            None => {
+                let mut new_dims = dims.to_vec();
+                if let Some(first) = new_dims.first_mut() {
+                    *first = Dim::Dyn(None);
+                }
+                return Type::Tensor(el_ty, new_dims, top);
+            }
             Some((a, b)) if b <= a => Some((
                 DiagnosticCode::E3065,
                 format!("the range `{a}..{b}` is empty: its end must be greater than its start"),
@@ -1849,7 +1858,7 @@ impl<'a> TypeChecker<'a> {
         }
         let (a, b) = range
             .literal_ends()
-            .expect("a range with other ends was refused above");
+            .expect("a range with other ends returned above");
         let mut new_dims = dims.to_vec();
         if let Some(first) = new_dims.first_mut() {
             *first = Dim::Static(Expr::Number(NumberExpr::new(
@@ -2041,7 +2050,7 @@ impl<'a> TypeChecker<'a> {
                 let errors_before_index = self.errors.inner.len();
                 let moved_before_index = self.moved_marks_before_arguments(used_place.as_ref());
                 let held = self.hold_for_the_arguments(used_place.as_ref(), true, None);
-                self.where_a_range_can_be(idx, |s, e| s.check_expr_type(e));
+                let idx_ty = self.where_a_range_can_be(idx, |s, e| s.check_expr_type(e));
                 self.release_the_arguments(held);
                 self.refuse_a_move_of_the_receiver(
                     used_place.as_ref(),
@@ -2146,7 +2155,14 @@ impl<'a> TypeChecker<'a> {
                     *inner
                 } else if let (Type::Tensor(el_ty, dims, top), Expr::Range(range)) = (&base, &**idx)
                 {
-                    self.range_index_type(el_ty.clone(), dims, top.clone(), range, &ix_span)
+                    self.range_index_type(
+                        el_ty.clone(),
+                        dims,
+                        top.clone(),
+                        range,
+                        &idx_ty,
+                        &ix_span,
+                    )
                 } else if let Type::Tensor(el_ty, dims, top) = base {
                     if dims.is_empty() {
                         // A rank-0 tensor, `Tensor<f32, []>`, holds one number and has no index.

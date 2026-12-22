@@ -188,6 +188,9 @@ print(q[1][0]);     // fine: r is not used again
   every tensor it may come from, and a view taken through a reference (`rq[1]` with `rq = &q`)
   borrows the tensor behind the reference. A closure that uses a view keeps the view's tensor
   borrowed for as long as the closure is used.
+- The ends of a range can be values that the program computes, as in `q[a..b]`. Then the view
+  has `?` rows. With `-fbounds-checks`, a range with `b < a` or past the last row stops the
+  program.
 - An index into a reshape or a broadcast borrows all of what the view shows. After
   `let mut v = m.reshape([4, 2])`, `f(&mut v[2], &mut m[1])` is an error (E4004). For
   `w = m[0].reshape([2, 2])`, the view borrows `m[0]` only, so `m[1]` stays free.
