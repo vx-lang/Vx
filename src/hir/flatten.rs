@@ -903,6 +903,34 @@ impl<'r> Lowerer<'r> {
         self.emit_typed(Opcode::Alloca, Register(0), Register(0), ty, imm)
     }
 
+    /// Whether `&x` needs the address of `local`.
+    fn is_materialized(&self, local: LocalId) -> bool {
+        self.materialized.contains(&local)
+    }
+
+    /// Emit the slot of `local`.
+    fn emit_local_slot(&mut self, local: Option<LocalId>, ty: LoweredTy) -> Val {
+        let materialized = local.is_some_and(|id| self.is_materialized(id));
+        self.emit_slot_with_address(ty, materialized)
+    }
+
+    /// A materialized scalar or vector needs an `llvm.alloca` (a real `!llvm.ptr`) so `&x` yields a
+    /// pointer, not a rank-0 `memref` (which cannot be `getelementptr`'d). `IMM_ADDRESS_TAKEN` on
+    /// the `Alloca` tells codegen. Every other slot is an `emit_alloca`, so a never-borrowed scalar
+    /// keeps the memref (`imm = 0`).
+    fn emit_slot_with_address(&mut self, ty: LoweredTy, materialized: bool) -> Val {
+        if materialized && matches!(ty, LoweredTy::Scalar(_) | LoweredTy::Vector { .. }) {
+            return self.emit_typed(
+                Opcode::Alloca,
+                Register(0),
+                Register(0),
+                ty,
+                crate::bytecode::IMM_ADDRESS_TAKEN,
+            );
+        }
+        self.emit_alloca(ty)
+    }
+
     /// The slot of a local struct or enum starts its lifetime, before the first store into it.
     /// The checker writes where it ends (`DropStmt::ends_lifetime`).
     fn start_lifetime(&mut self, slot: &Val) {
@@ -1578,8 +1606,7 @@ impl<'r> Lowerer<'r> {
         if matches!(v.ty, LoweredTy::Tensor { .. }) {
             self.tensor_depth.insert(v.reg.0, self.block_frames.len());
         }
-        let materialized_value = matches!(v.ty, LoweredTy::Scalar(_) | LoweredTy::Vector { .. })
-            && self.materialized.contains(&local);
+        let materialized = self.is_materialized(local);
         // The per-local slot decision (§3.2 step 2 + §5 escape refinement):
         //   - an aggregate always needs a slot (its fields must be `getelementptr`'d, #215);
         //   - a scalar needs one only if its address is *materialized* (an escaping `&x`, #275) or it is
@@ -1600,41 +1627,15 @@ impl<'r> Lowerer<'r> {
         let needs_slot = match &v.ty {
             LoweredTy::Aggregate(_) => true,
             // Code that lane 0 alone runs keeps each name in a slot, which later code can read.
-            LoweredTy::Scalar(_) => {
-                materialized_value
-                    || (self.has_control_flow && self.mutated.contains(&local))
-                    || self.across.on_lane0
-            }
-            LoweredTy::Ptr => {
-                self.materialized.contains(&local)
-                    || (self.has_control_flow && self.mutated.contains(&local))
-                    || self.across.on_lane0
-            }
-            // A vector is a value, as a scalar is.
-            LoweredTy::Vector { .. } => {
-                materialized_value
+            LoweredTy::Scalar(_) | LoweredTy::Ptr | LoweredTy::Vector { .. } => {
+                materialized
                     || (self.has_control_flow && self.mutated.contains(&local))
                     || self.across.on_lane0
             }
             _ => self.memory,
         };
         if needs_slot {
-            // A materialized scalar needs an `llvm.alloca` (a real `!llvm.ptr`) so `&x` yields a
-            // pointer, not a rank-0 `memref` (which cannot be `getelementptr`'d). Signalled to codegen
-            // by `IMM_ADDRESS_TAKEN` on the `Alloca`; a memory-mode-but-never-borrowed scalar keeps
-            // the memref (`imm = 0`). This matches the AST codegen, which allocas every mutable scalar
-            // as `!llvm.ptr`.
-            let slot = if materialized_value {
-                self.emit_typed(
-                    Opcode::Alloca,
-                    Register(0),
-                    Register(0),
-                    v.ty.clone(),
-                    crate::bytecode::IMM_ADDRESS_TAKEN,
-                )
-            } else {
-                self.emit_alloca(v.ty.clone())
-            };
+            let slot = self.emit_slot_with_address(v.ty.clone(), materialized);
             if starts_lifetime {
                 self.start_lifetime(&slot);
             } else if matches!(v.ty, LoweredTy::Aggregate(_)) && !self.statement_slots.is_empty() {
@@ -2472,6 +2473,15 @@ impl<'r> Lowerer<'r> {
                         // out of the slot.
                         if matches!(ty, LoweredTy::Tensor { .. }) {
                             return Ok(self.emit_typed(Opcode::SlotLoad, reg, Register(0), ty, 0));
+                        }
+                        if matches!(ty, LoweredTy::Scalar(_) | LoweredTy::Vector { .. }) {
+                            let alloc = &self.code[reg.0 as usize];
+                            assert!(
+                                alloc.opcode == Opcode::Alloca
+                                    && alloc.imm == crate::bytecode::IMM_ADDRESS_TAKEN,
+                                "borrowed local `{}` has a memref slot, not an address-taken alloca",
+                                id.name
+                            );
                         }
                         return Ok(Val {
                             reg,
@@ -4478,7 +4488,7 @@ impl<'r> Lowerer<'r> {
             return self.lower_affine_for(f, start, end, elem);
         }
         // Induction variable `i` and the loop bound both need to survive across blocks -> slots.
-        let i_slot = self.emit_alloca(LoweredTy::Scalar(elem.clone()));
+        let i_slot = self.bind_for_slot(f, &elem);
         // An `across` loop starts at its own pass and steps over the passes of the others.
         let (start, step) = match across {
             Some((offset, step)) => {
@@ -4508,14 +4518,6 @@ impl<'r> Lowerer<'r> {
         self.emit_effect(Opcode::Store, i_slot.reg, start.reg, init_imm);
         let end_slot = self.emit_alloca(LoweredTy::Scalar(elem.clone()));
         self.emit_effect(Opcode::Store, end_slot.reg, end.reg, bound_imm);
-        let local = self.declare_loop_variable(f, None);
-        self.scope.insert(
-            local,
-            Binding::Slot {
-                reg: i_slot.reg,
-                ty: LoweredTy::Scalar(elem.clone()),
-            },
-        );
 
         let header = self.new_block();
         let body_b = self.new_block();
@@ -4578,6 +4580,16 @@ impl<'r> Lowerer<'r> {
         Ok(())
     }
 
+    /// Bind the variable of a `for` loop to a slot of its own, and return the slot.
+    fn bind_for_slot(&mut self, f: &crate::syntax::ForLoopStmt, elem: &ElementType) -> Val {
+        let ty = LoweredTy::Scalar(elem.clone());
+        let local = self.declare_loop_variable(f, None);
+        let slot = self.emit_local_slot(Some(local), ty.clone());
+        self.scope
+            .insert(local, Binding::Slot { reg: slot.reg, ty });
+        slot
+    }
+
     /// A loop whose variable indexes a register tensor: the body once for each pass, with the
     /// variable a constant in each, so every index into the tensor is a constant. `continue`
     /// goes to the next pass and `break` to the end.
@@ -4588,15 +4600,7 @@ impl<'r> Lowerer<'r> {
         lo: i64,
         hi: i64,
     ) -> Lowered<()> {
-        let i_slot = self.emit_alloca(LoweredTy::Scalar(elem.clone()));
-        let local = self.declare_loop_variable(f, None);
-        self.scope.insert(
-            local,
-            Binding::Slot {
-                reg: i_slot.reg,
-                ty: LoweredTy::Scalar(elem.clone()),
-            },
-        );
+        let i_slot = self.bind_for_slot(f, &elem);
         let exit = self.new_block();
         for pass in lo..hi {
             let value = self.emit_value(
@@ -8605,7 +8609,7 @@ impl<'r> Lowerer<'r> {
                             what: "a let with no type annotation",
                         })?,
                     };
-                    let slot = self.emit_alloca(result_ty.clone());
+                    let slot = self.emit_local_slot(l.local, result_ty.clone());
                     self.start_lifetime(&slot);
                     self.lower_if_into_slot(if_expr, slot.reg)?;
                     let local = self.declare(&l.name, l.local, let_ast_ty);
