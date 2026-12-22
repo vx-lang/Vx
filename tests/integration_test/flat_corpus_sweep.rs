@@ -238,6 +238,7 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "optimizations/pass/lane_stores_of_neighbouring_bf16_join_into_one.vx", // needs --machine
         "optimizations/pass/lane_matmul_result_goes_from_registers_to_the_tensor.vx", // needs --machine
         "optimizations/pass/lane_copies_with_tma.vx",                         // needs --machine
+        "optimizations/pass/a_gpu_kernel_has_no_bounds_checks.vx",            // needs --machine
         "optimizations/pass/lane_argmax_on_the_cpu.vx",                       // needs --machine
         "optimizations/pass/if_values_that_read_a_tensor.vx",                 // needs --machine
         "optimizations/pass/code_after_the_blocks_runs_on_the_lanes_of_one_block.vx", // needs --machine
