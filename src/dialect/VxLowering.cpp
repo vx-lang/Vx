@@ -16553,7 +16553,9 @@ struct CheckTensorSizesPass
 // its dimension. A row `t[i]` or a range of rows `t[a..b]` is a
 // `memref.reinterpret_cast` of its source with lower or the same rank, and it
 // must stay inside the elements of the source. No size of it can be negative,
-// as `b - a` is when `a > b`. A
+// as `b - a` is when `a > b`. The pass runs first, before a pass can remove an
+// op that nothing reads, and again after the lowering to standard dialects.
+// It marks each op that it checks, so the second run checks only new ops. A
 // constant index inside a static dimension is not checked, and neither is an
 // operation inside a `linalg` region or a GPU kernel, where `cf.assert` does
 // not lower.
@@ -16576,6 +16578,7 @@ struct CheckTensorIndicesPass
 
   static constexpr const char *kMessage =
       "index out of bounds: an index is outside the shape of the tensor";
+  static constexpr const char *kChecked = "vx.bounds_checked";
 
   static Value indexValue(OpBuilder &b, Location loc, OpFoldResult v) {
     if (auto value = dyn_cast<Value>(v))
@@ -16661,11 +16664,13 @@ struct CheckTensorIndicesPass
     SmallVector<Operation *> ops;
     getOperation().walk([&](Operation *op) {
       if (isa<memref::LoadOp, memref::StoreOp, memref::ReinterpretCastOp>(op) &&
+          !op->hasAttr(kChecked) &&
           op->getParentOfType<gpu::GPUModuleOp>() == nullptr &&
           op->getParentOp()->getDialect()->getNamespace() != "linalg")
         ops.push_back(op);
     });
     for (Operation *op : ops) {
+      op->setAttr(kChecked, UnitAttr::get(op->getContext()));
       if (auto load = dyn_cast<memref::LoadOp>(op))
         checkElement(op, load.getMemRef(), load.getIndices());
       else if (auto store = dyn_cast<memref::StoreOp>(op))
