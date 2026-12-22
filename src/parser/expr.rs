@@ -12,6 +12,7 @@
 
 use super::formatting::{RecordedKind, SyntaxRecord};
 use super::*;
+use std::collections::HashSet;
 
 /// Split a numeric literal token into its numeric part and *explicit* element type.
 ///
@@ -218,6 +219,22 @@ pub(crate) fn stamp_dim_literals(expr: &mut Expr) {
 /// `get_operator_precedence` because that function is handed a single token and a shift
 /// is written as two.
 const SHIFT_PRECEDENCE: u8 = 65;
+
+/// Find a repeated binding before tuple matching rewrites one arm into several scopes.
+fn duplicate_binding<'p>(
+    pattern: &'p Pattern,
+    seen: &mut HashSet<&'p crate::symbol::Symbol>,
+) -> Option<&'p crate::symbol::Symbol> {
+    match pattern {
+        Pattern::Identifier(name) if !seen.insert(name) => Some(name),
+        Pattern::EnumVariant {
+            payload: Some(parts),
+            ..
+        }
+        | Pattern::Tuple(parts) => parts.iter().find_map(|part| duplicate_binding(part, seen)),
+        _ => None,
+    }
+}
 
 impl<'a> Parser<'a> {
     pub(crate) fn parse_expr(&mut self) -> ParseResult<'a, Expr> {
@@ -1189,7 +1206,16 @@ impl<'a> Parser<'a> {
             while !self.check(&TokenType::RightBrace) && !self.check(&TokenType::Eof) {
                 let arm_token = self.peek().clone();
                 let arm_start = self.pos;
-                let pattern = self.parse_arm_pattern()?;
+                let pattern = self.parse_pattern()?;
+                // The formatter records syntax even for a program with duplicate bindings.
+                if self.recorder.is_none() {
+                    if let Some(name) = duplicate_binding(&pattern, &mut HashSet::new()) {
+                        return Err(self.error_at(
+                            &arm_token,
+                            &format!("this match pattern binds `{name}` more than once"),
+                        ));
+                    }
+                }
                 self.consume(&TokenType::FatArrow, "Expected '=>' after pattern")?;
                 let mut body = Vec::new();
                 if self.match_token(&TokenType::LeftBrace) {
@@ -1225,17 +1251,14 @@ impl<'a> Parser<'a> {
             self.record(RecordedKind::Match, match_start);
             if tuple_arms
                 .iter()
-                .any(|(p, _, _)| matches!(p, tuple_match::ArmPattern::Tuple(_)))
+                .any(|(p, _, _)| matches!(p, Pattern::Tuple(_)))
             {
                 let expr = self.lower_tuple_match(expr, tuple_arms, at_statement)?;
                 return Ok(self.wrap_try(expr));
             }
             for (pattern, body, arm_token) in tuple_arms {
-                let tuple_match::ArmPattern::Plain(pattern) = pattern else {
-                    unreachable!("a tuple pattern is lowered above")
-                };
                 arms.push(MatchArm {
-                    pattern: *pattern,
+                    pattern,
                     body,
                     span: Span {
                         line: arm_token.line,

@@ -1,0 +1,53 @@
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+// RUN: split-file %s %t
+// RUN: not vxc %t/enum.vx 2>&1 | FileCheck %s --check-prefix=ENUM
+// RUN: not vxc %t/payload.vx 2>&1 | FileCheck %s --check-prefix=PAYLOAD
+// RUN: not vxc %t/tuple.vx 2>&1 | FileCheck %s --check-prefix=TUPLE
+// ENUM: this match pattern binds `item` more than once
+// PAYLOAD: this match pattern binds `value` more than once
+// TUPLE: this match pattern binds `number` more than once
+
+//--- enum.vx
+enum Pair {
+  Both(i32, i32),
+}
+
+fn main() -> i32 {
+  match Pair::Both(1, 2) {
+    Pair::Both(item, item) => {
+      return item;
+    }
+  }
+}
+
+//--- payload.vx
+enum Packet {
+  Data(i32, ((i32, bool), i32)),
+}
+
+fn main() -> i32 {
+  match Packet::Data(1, ((2, true), 3)) {
+    Packet::Data(value, ((value, _), _)) => {
+      return value;
+    }
+  }
+}
+
+//--- tuple.vx
+enum Packet {
+  Data((i32, i32)),
+}
+
+fn main() -> i32 {
+  match (Packet::Data((1, 2)), 3) {
+    (Packet::Data((number, _)), number) => {
+      return number;
+    },
+    _ => {
+      return 0;
+    }
+  }
+}
