@@ -4070,7 +4070,9 @@ impl<'r> Lowerer<'r> {
                             let payload_type = data.variants[ordinal as usize]
                                 .1
                                 .get(i)
-                                .expect("the pattern has more names than the variant has payloads")
+                                .ok_or(Decline::Unsupported {
+                                    what: "an enum pattern with too many payload patterns",
+                                })?
                                 .substitute(&generic_args);
                             if crate::syntax::is_void_ty(&payload_type) {
                                 if !matches!(pat, crate::syntax::Pattern::Wildcard) {

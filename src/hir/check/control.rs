@@ -1435,7 +1435,7 @@ impl<'a> TypeChecker<'a> {
             enum_name,
             type_args,
             variant_name: variant,
-            ..
+            payload,
         } = pattern
         else {
             return;
@@ -1474,14 +1474,14 @@ impl<'a> TypeChecker<'a> {
             );
             return;
         };
-        if !decl.variants.iter().any(|v| v.0 == *variant) {
+        let Some((_, fields)) = decl.variants.iter().find(|v| v.0 == *variant) else {
             self.errors.error_with_code(
                 crate::diagnostic::DiagnosticCode::E2004,
                 format!("Enum {} does not have variant {}", pattern_enum, variant),
                 at,
             );
             return;
-        }
+        };
         let mut matched = expr_ty;
         while let Type::Borrow { inner, .. } = matched {
             matched = inner;
@@ -1515,6 +1515,22 @@ impl<'a> TypeChecker<'a> {
                 ),
                 at,
             );
+            return;
+        }
+        // The bare variant name ignores the entire payload. A written list must account
+        // for every field, using `_` for positions it does not bind.
+        if let Some(parts) = payload {
+            let expected = fields.as_ref().map_or(0, Vec::len);
+            let given = parts.len();
+            if given != expected {
+                self.errors.error_with_code(
+                    crate::diagnostic::DiagnosticCode::E3009,
+                    format!(
+                        "wrong number of payload patterns for `{pattern_enum}::{variant}` (expected {expected}, got {given})"
+                    ),
+                    at,
+                );
+            }
         }
     }
 
