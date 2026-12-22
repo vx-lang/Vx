@@ -2178,7 +2178,15 @@ impl CompilerDriver {
                         }
                     }
                 }
-                crate::intern_mode::timed("mlir_print", || println!("{}", module.as_operation()));
+                // melior prints the module in many small pieces. Stdout is line-buffered, so
+                // without this buffer each line of the module was its own system call.
+                crate::intern_mode::timed("mlir_print", || {
+                    use std::io::Write;
+                    let mut out =
+                        std::io::BufWriter::with_capacity(1 << 20, std::io::stdout().lock());
+                    writeln!(out, "{}", module.as_operation()).and_then(|()| out.flush())
+                })
+                .map_err(|e| format!("vxc could not write the module to stdout: {e}"))?;
             }
             Action::RunJit => {
                 let out = crate::jit::execute_mlir_module_streams(
