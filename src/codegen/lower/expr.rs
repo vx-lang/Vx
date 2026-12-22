@@ -1117,6 +1117,56 @@ impl<'c> LowerToMelior<'c> for syntax::IndexAccessExpr {
                         }
                     };
                 }
+                // With `-fbounds-checks`, each index must be less than its extent. The check comes
+                // before the offset `idx_m * stride_m`, which can wrap to the offset of another
+                // row. It compares without a sign, so a negative index fails too.
+                if gen.bounds_checks {
+                    for (m, idx) in indices.iter().enumerate() {
+                        let axis = constant(&block, m as i64)?;
+                        let extent: Value = block
+                            .append_operation(
+                                OperationBuilder::new("memref.dim", gen.loc())
+                                    .add_operands(&[base_val, axis])
+                                    .add_results(&[index_ty])
+                                    .build()?,
+                            )
+                            .result(0)?
+                            .into();
+                        // Predicate 6 is `ult`.
+                        let inside: Value = block
+                            .append_operation(
+                                OperationBuilder::new("arith.cmpi", gen.loc())
+                                    .add_operands(&[*idx, extent])
+                                    .add_attributes(&[(
+                                        Identifier::new(gen.context, "predicate"),
+                                        IntegerAttribute::new(gen.i64_ty, 6).into(),
+                                    )])
+                                    .add_results(&[gen.i1_ty])
+                                    .build()?,
+                            )
+                            .result(0)?
+                            .into();
+                        block.append_operation(
+                            OperationBuilder::new("cf.assert", gen.loc())
+                                .add_operands(&[inside])
+                                .add_attributes(&[
+                                    (
+                                        Identifier::new(gen.context, "msg"),
+                                        StringAttribute::new(
+                                            gen.context,
+                                            crate::codegen::INDEX_OUT_OF_BOUNDS,
+                                        )
+                                        .into(),
+                                    ),
+                                    (
+                                        Identifier::new(gen.context, "vx.bounds_check"),
+                                        Attribute::unit(gen.context),
+                                    ),
+                                ])
+                                .build()?,
+                        );
+                    }
+                }
                 // Flat offset = sum over each leading index of idx_m * stride_m.
                 let mut offset_val: Option<Value<'c, 'c>> = None;
                 for (m, idx) in indices.iter().enumerate() {

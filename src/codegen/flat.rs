@@ -1185,6 +1185,8 @@ pub struct EmitCtx {
     /// Record the Vx name and type of each parameter of a function that holds a `spawn`, for
     /// `--emit-ptx` to describe the parameters of a GPU kernel.
     pub describe_params: bool,
+    /// `-fbounds-checks`: check the index of a row or a range before its offset is computed.
+    pub bounds_checks: bool,
     pub callees: CalleeMap,
     pub aggs: AggMap,
     /// Layout GID → the alias `!vx_fields<k>` that a field access writes in place of the whole
@@ -1620,6 +1622,7 @@ impl EmitCtx {
                 .collect(),
             shared_cell_types: std::collections::HashSet::new(),
             describe_params: false,
+            bounds_checks: false,
             struct_aliases: HashMap::new(),
             struct_alias_tys: Vec::new(),
             mlir_wrapper_prefix: mlir_wrapper_prefix(
@@ -1931,10 +1934,12 @@ pub fn emit_module_mlir(
     local_devices: &[(i32, i32)],
     sched: crate::config::Schedule,
     describe_params: bool,
+    bounds_checks: bool,
 ) -> Result<String, ModuleEmitError> {
     let setup = std::time::Instant::now();
     let mut ctx = EmitCtx::from_registry(registry, sched);
     ctx.describe_params = describe_params;
+    ctx.bounds_checks = bounds_checks;
     for (func, ..) in funcs {
         for (_, ty) in &func.params {
             if let Type::Borrow { inner, .. } = ty {
@@ -3697,6 +3702,7 @@ mod tests {
             &[],
             &[],
             crate::config::Schedule::Parallel,
+            false,
             false,
         )
     }

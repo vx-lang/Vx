@@ -199,6 +199,8 @@ pub struct MeliorGenerator<'c> {
     /// `llvm.intr.assume` certificates (`vxc --emit-seam-certs`). Off by default so
     /// ordinary lowering is unchanged. See `crate::codegen::lower::seam_cert`.
     pub emit_seam_certs: bool,
+    /// `-fbounds-checks`: check the index of a row before its offset is computed.
+    pub bounds_checks: bool,
     /// For `--emit-ptx` and `--emit-msl`: a function that holds a `spawn` keeps the Vx name and
     /// type of each parameter, so the compiler can describe the parameters of its GPU kernel.
     pub describe_params: bool,
@@ -1290,6 +1292,7 @@ impl<'c> MeliorGenerator<'c> {
             ptr_ty,
             none_ty,
             emit_seam_certs: false,
+            bounds_checks: false,
             describe_params: false,
             spawns: 0,
             assert_facts: Vec::new(),
