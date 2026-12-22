@@ -1,3 +1,0 @@
-chunk at 0: 1.0328416712582111 ms; largest difference from the CPU in 16 rows 0.00013124198
-chunk at 1536: 5.973866954445839 ms; largest difference from the CPU in 16 rows 0.00008626282
-chunk at 7680: 30.359795689582825 ms; largest difference from the CPU in 16 rows 0.00008648634

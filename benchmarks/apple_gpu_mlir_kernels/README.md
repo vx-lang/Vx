@@ -29,51 +29,49 @@ every benchmark compiles these files too, but does not run them.
 
 ## Apple M5 A/B results (pure Vx against earlier `mlir!` blocks)
 
-Measured on 2026-12-20 on an Apple M5 (10 CPU cores, 10 GPU cores, Metal 4, macOS 27.3 build
-`26C62`), release builds (`cargo build --release`), compiled at `-O2`, 3 alternating rounds per
-benchmark (6 timed samples for expert product, 3 per chunk for flash attention), all samples kept:
+Measured on 2026-12-22 on an Apple M5 (10 CPU cores, 10 GPU cores, 16 GB RAM, Metal 4, macOS 27.3
+build `26C62`, AC power), release builds (`cargo build --release`), compiled at `-O2`, 4
+alternating rounds per benchmark (8 timed samples for expert product, 4 per chunk for flash
+attention), all samples kept:
 
 ### Shared setup
 
 | Setting | Value |
 |---|---|
-| Machine | Apple M5, 10 CPU cores, 10 GPU cores, Metal 4, macOS 27.3 (`26C62`) |
-| Compiler build | `cargo build --release --bin vxc`, `cargo build --release -p vx_std_core` |
+| Machine | Apple M5, 10 CPU cores, 10 GPU cores, 16 GB RAM, Metal 4, macOS 27.3 (`26C62`), AC power |
+| Compiler build | `cargo build --release --bin vxc -j 8`, `cargo build --release -p vx_std_core -j 8` |
 | Run flags | `--host default --machine fleet/m4-uma.vx --run -O2` |
 | Precision | Q4_0 weights, f16 inputs/staging, f32 accumulators (expert product), and f16 Q/K/V/P, f32 softmax/O (flash attention) |
 
 ### What differs
 
-| Side | Compiler | Implementation |
+| Side | Commit | Implementation |
 |---|---|---|
-| Base (`mlir!`) | 937567f31 | Hand-written `mlir!` blocks (plus earlier pure-Vx expert product) |
-| New (pure Vx) | 937567f31 with the patch of the pure Vx kernels, before review | Pure Vx (`Memory::REG` tiles, `lanes::schedule_barrier()`, zero `mlir!` blocks) |
+| Base (`mlir!`) | `3725ad512` | Hand-written `mlir!` blocks (plus earlier pure-Vx expert product) and base `fleet/m4-uma.vx` |
+| New (pure Vx) | `8a5741288` | Pure Vx (`Memory::REG` tiles, `lanes::schedule_barrier()`, zero `mlir!` blocks) and updated `fleet/m4-uma.vx` |
 
-The two kernels are the ones in this folder. After the runs, a fix to the compiler added 6
-`simdgroup_barrier` calls to the Metal code of the flash attention, one after each
-`lanes::scale_rows`. The times below do not include them, so the flash attention may be slower now.
-The Metal code of the expert product did not change.
-
-[`results/2026-12-20-m5/`](results/2026-12-20-m5/) has every sample, the logs and the limits.
+[`results/2026-12-22-m5/`](results/2026-12-22-m5/) has every sample, verbatim stdout and stderr
+logs, machine load, checksums, and limits.
 
 ### Results (ms per call, median and min..max range)
 
 | Kernel | Base `mlir!` (ms) | Pure Vx (ms) | Pure Vx / Base `mlir!` | Accuracy (both sides) |
 |---|---|---|---|---|
-| Expert product Q4_0 (4096 x 1536 x 2048) | 7.784 (7.321..8.049) | 7.827 (7.479..8.472) | 1.006x | largest diff 0 (`y[4095][1535] = 0.040700734`) |
-| Flash attention, chunk at 0 | 0.886 (0.882..0.886) | 1.033 (1.023..1.069) | 1.166x | largest diff 0.00013124198 |
-| Flash attention, chunk at 1536 | 5.447 (5.419..5.454) | 6.048 (5.974..6.719) | 1.110x | largest diff 0.00008626282 |
-| Flash attention, chunk at 7680 | 27.217 (26.755..27.921) | 30.554 (30.360..34.338) | 1.123x | largest diff 0.00008648634 |
+| Expert product Q4_0 (4096 x 1536 x 2048) | 7.118 (7.098..7.258) | 7.407 (7.393..7.469) | 1.041x | largest diff 0 (`y[4095][1535] = 0.040700734`) |
+| Flash attention, chunk at 0 | 0.887 (0.885..0.888) | 1.033 (1.030..1.039) | 1.165x | largest diff 0.00013124198 |
+| Flash attention, chunk at 1536 | 5.275 (5.273..5.279) | 5.945 (5.943..6.005) | 1.127x | largest diff 0.00008626282 |
+| Flash attention, chunk at 7680 | 25.447 (25.430..25.509) | 29.640 (29.504..29.940) | 1.165x | largest diff 0.00008648634 |
 
-- Against the base pure-Vx expert product (`9.935 ms`, range `8.910..10.484 ms`), the new pure-Vx
-  kernel runs in `0.788x` the time while matching the `mlir!` block (`1.006x`).
-- Across the three flash attention chunks, pure Vx is slower (0/3 faster, geometric mean `1.133x`,
-  range `1.110x..1.166x`). The remaining gap comes from staging `K` and `V` through `Memory::SMEM`,
+- Against the base pure-Vx expert product (`8.746 ms`, range `8.688..8.777 ms`), the new pure-Vx
+  kernel runs in `0.847x` the time (`1.041x` against the `mlir!` block).
+- Across the three flash attention chunks, pure Vx is slower (0/3 faster, geometric mean `1.152x`,
+  range `1.127x..1.165x`). The remaining gap comes from staging `K` and `V` through `Memory::SMEM`,
   while the `mlir!` block loads transposed `K` and `V` straight from device memory into
   `simdgroup_half8x8`. Issue #3552 covers direct and transposed device-memory inputs for lane
   matmuls.
-- **Limits:** one Apple M5 host and the fixed shapes above. Base ran with the updated
-  `fleet/m4-uma.vx` (which only adds `Memory::REG`, spot-checked against the unpatched file).
+- **Limits:** one Apple M5 host and the fixed shapes above, with desktop background processes
+  present (1-minute load `1.17..1.54`). The base expert product times 2 kernels in one process
+  while the new one times 1.
 
 ## Earlier M4 baseline results
 
