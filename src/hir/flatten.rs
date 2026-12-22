@@ -7845,8 +7845,9 @@ impl<'r> Lowerer<'r> {
         ))
     }
 
-    /// `q[a..b]`: rows `a` to `b - 1` of the tensor `base`, a view that shares its memory. The
-    /// checker refused a range whose ends are not literal numbers or that has no rows.
+    /// `q[a..b]`: rows `a` to `b - 1` of the tensor `base`, a view that shares its memory. With
+    /// literal ends, the type holds the number of rows. With other ends, the rows are `?`, and an
+    /// `Arg` just before the view gives `b - a`. Then `imm` is 1.
     fn lower_tensor_range(
         &mut self,
         base: Register,
@@ -7854,18 +7855,33 @@ impl<'r> Lowerer<'r> {
         mut shape: Vec<String>,
         range: &crate::syntax::expr::RangeExpr,
     ) -> Lowered<Val> {
-        let (a, b) = range
-            .literal_ends()
-            .expect("the checker refuses a range whose ends are not literal numbers");
-        assert!(a < b, "the checker refuses a range with no rows");
         let start = self.lower_expr(&range.start)?;
-        shape[0] = (b - a).to_string();
+        let rows = match range.literal_ends() {
+            Some((a, b)) => {
+                assert!(a < b, "the checker refuses a range with no rows");
+                shape[0] = (b - a).to_string();
+                None
+            }
+            None => {
+                let end = self.lower_expr(&range.end)?;
+                let LoweredTy::Scalar(et) = start.ty.clone() else {
+                    return Err(Decline::TypeNotModelled {
+                        what: "a range index whose ends are not numbers",
+                    });
+                };
+                shape[0] = DYN_DIM.to_string();
+                Some(self.emit_value(Opcode::Sub, end.reg, start.reg, et, 0))
+            }
+        };
+        if let Some(rows) = &rows {
+            self.emit_effect(Opcode::Arg, rows.reg, Register(0), 0);
+        }
         Ok(self.emit_typed(
             Opcode::TensorRange,
             base,
             start.reg,
             LoweredTy::Tensor { elem, shape },
-            0,
+            rows.is_some().into(),
         ))
     }
 

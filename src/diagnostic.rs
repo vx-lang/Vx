@@ -507,9 +507,10 @@ pub enum DiagnosticCode {
     /// body is not inside a loop around the closure, because the closure can run after the loop
     /// ends.
     E3064,
-    /// A range index `q[a..b]` with ends that are not literal numbers, or with no rows
-    /// (`q[2..2]`, `q[3..1]`). The number of rows, `b - a`, is part of the type of the range, so
-    /// it must be known while compiling. A range past the last row is E8003.
+    /// A range index `q[a..b]` with ends that are not integers, or with literal ends and no rows
+    /// (`q[2..2]`, `q[3..1]`). With literal ends, the number of rows, `b - a`, is part of the
+    /// type of the range. With other ends, the type has `?` rows. A range past the last row is
+    /// E8003.
     E3065,
     /// An `impl` in the wrong file, or with the wrong `extern`. Only the file that declares a
     /// struct or an enum writes a plain `impl` of it. `core` and `std` declare the built-in types,

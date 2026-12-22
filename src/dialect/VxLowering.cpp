@@ -16530,7 +16530,8 @@ struct CheckTensorSizesPass
 // program. Each index of a `memref.load` and `memref.store` must be less than
 // its dimension. A row `t[i]` or a range of rows `t[a..b]` is a
 // `memref.reinterpret_cast` of its source with lower or the same rank, and it
-// must stay inside the elements of the source. A
+// must stay inside the elements of the source. No size of it can be negative,
+// as `b - a` is when `a > b`. A
 // constant index inside a static dimension is not checked, and neither is an
 // operation inside a `linalg` region or a GPU kernel, where `cf.assert` does
 // not lower.
@@ -16597,6 +16598,12 @@ struct CheckTensorIndicesPass
     for (OpFoldResult v : row.getMixedStrides())
       strides.push_back(indexValue(b, loc, v));
     Value offset = indexValue(b, loc, row.getMixedOffsets().front());
+    Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
+    Value sizesOk = b.create<arith::ConstantIntOp>(loc, b.getI1Type(), 1);
+    for (Value size : sizes)
+      sizesOk = b.create<arith::AndIOp>(
+          loc, sizesOk,
+          b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sge, size, zero));
     auto [rowEmpty, rowLast] = emptyAndLast(b, loc, offset, sizes, strides);
     Value starts = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sge,
                                            offset, source.getOffset());
@@ -16606,7 +16613,8 @@ struct CheckTensorIndicesPass
     Value sourceHas = b.create<arith::XOrIOp>(loc, sourceEmpty, one);
     Value inside = b.create<arith::AndIOp>(
         loc, sourceHas, b.create<arith::AndIOp>(loc, starts, ends));
-    Value ok = b.create<arith::OrIOp>(loc, rowEmpty, inside);
+    Value ok = b.create<arith::AndIOp>(
+        loc, sizesOk, b.create<arith::OrIOp>(loc, rowEmpty, inside));
     b.create<cf::AssertOp>(loc, ok, kMessage);
   }
 
