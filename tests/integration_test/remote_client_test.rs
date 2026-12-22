@@ -726,7 +726,7 @@ fn main() -> i32 {
     std::fs::write(&manifest, format!("GPU[0]  127.0.0.1  {port}\n"))
         .expect("failed to write the manifest");
 
-    let worker = Worker(
+    let mut worker = Worker(
         Command::new(&worker_bin)
             .args([
                 "--port",
