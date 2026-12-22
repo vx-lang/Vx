@@ -4902,8 +4902,9 @@ impl<'a> TypeChecker<'a> {
                         continue;
                     }
                     // An instance at a written index is true, and gives the proof nothing. The
-                    // check for a copy comes first: `decide` changes `0 <= 0` for the number `0`
-                    // but not for `0 as usize as i64`, so two copies would differ after it.
+                    // check for a repeated instance comes first: `decide` changes `0 <= 0` for
+                    // the number `0` but not for `0 as usize as i64`, so two equal instances
+                    // would differ after it.
                     let typed = match decide(typed.clone()) {
                         Decided::Value(true) => continue,
                         Decided::Value(false) => typed,
