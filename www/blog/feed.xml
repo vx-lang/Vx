@@ -5,8 +5,17 @@
   <link href="https://vxlang.org/blog/feed.xml" rel="self"/>
   <link href="https://vxlang.org/blog/"/>
   <id>https://vxlang.org/blog/</id>
-  <updated>2026-12-20T18:00:00Z</updated>
+  <updated>2026-12-21T18:00:00Z</updated>
   <author><name>Aditya Kumar</name></author>
+
+  <entry>
+    <title>Vx and Anthropic's Rattle: eight shared bets, four opposite paths</title>
+    <link href="https://vxlang.org/blog/vx-and-rattle.html"/>
+    <id>https://vxlang.org/blog/vx-and-rattle.html</id>
+    <updated>2026-12-21T18:00:00Z</updated>
+    <author><name>Aditya Kumar</name></author>
+    <summary>Anthropic open-sourced Rattle (anthropics/rattle) on 17 December 2026 as an Apache 2.0 research preview. Vx and Rattle reached eight of the same structural choices. Both use Rust-derived ownership, requires and ensures contracts on declarations, and opaque module boundaries for parallel checking. Both also use in-process proof checking, flat lifetime lists, Lean 4 translation bridges, fast debug loops, and AGENTS.md skills. The two compilers took opposite paths on four core trade-offs. Rattle embeds dependent cubical tactics (AnTT) and proves a self-hosted -O3 backend down to x86-64 Linux ELF bytes. Vx proves machine-integer contracts automatically with zero user proof scripts and drops lifetime markers from declarations. Vx also enforces private-field OS capabilities, constant-time Secret&lt;T&gt;, and typed hardware placement across CPUs and three GPU families. The post closes with four ideas from Rattle that connect directly to Vx's open roadmap (#5223, #5517, #5523, #5528, #5538, and #5542).</summary>
+  </entry>
 
   <entry>
     <title>A private field is all a capability needs</title>
