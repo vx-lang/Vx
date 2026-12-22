@@ -1,0 +1,41 @@
+//===- cached_memory_allows_assign_through_reference.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `CPU_DRAM` is `managed: cached`, and `Dev` is a local topology with a transfer path from
+// `CPU_DRAM`. Assigning `*x = y` to an explicitly placed `CPU_DRAM` tensor inside `spawn` on
+// `Dev` is allowed, as other accesses to `managed: cached` memory are.
+//
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error
+//===----------------------------------------------------------------------===//
+
+Memory CPU_DRAM {
+  managed: cached
+}
+
+Memory W {
+  capacity: 4 MiB, managed: explicit, scope: device
+}
+
+Topology Dev {
+  arch: nvptx64,
+  memory: Memory::W,
+  visible: [Memory::W],
+  transfer Memory::CPU_DRAM -> Memory::W : 10
+}
+
+pub fn put(x : &mut Tensor<f32, [4], Memory::CPU_DRAM>, y : Tensor<f32, [4], Memory::CPU_DRAM>) -> void {
+  // CHECK: vx.spawn
+  // CHECK: memref.copy
+  spawn on(Topology::Dev) {
+    *x = y;
+  }
+  return;
+}
+
+fn main() -> i32 {
+  return 0;
+}

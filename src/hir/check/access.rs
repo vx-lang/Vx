@@ -4090,24 +4090,48 @@ impl<'a> TypeChecker<'a> {
         tensor: &Type,
         span: &crate::syntax::Span,
     ) {
-        let Some(owner) = tensor.placement().map(|p| p.topology.clone()) else {
+        if self.speculating {
+            return;
+        }
+        let Some(place) = tensor.placement() else {
             return;
         };
-        if self.speculating
-            || self
-                .transfer_cost_graph
-                .is_type_accessible(&self.active_topology, &owner, tensor)
+        let owner = self.transfer_cost_graph.placement_topology(place);
+        let space = self.transfer_cost_graph.placement_space(place);
+        let reach = self
+            .transfer_cost_graph
+            .reachable(&self.active_topology, &owner, tensor);
+        if matches!(reach, crate::arch::Reachability::Visible)
+            || (matches!(reach, crate::arch::Reachability::NeedsSeam { .. })
+                && self.space_is_cached(&space)
+                && !self.topology_offloads(&self.active_topology))
         {
             return;
         }
+        let active = self.active_topology.display_name();
+        let space = space.name();
+        let cpu_sees = self
+            .transfer_cost_graph
+            .is_type_accessible(&Topology::CPU, &owner, tensor);
+        let on_cpu = matches!(
+            self.active_topology,
+            Topology::CPU | Topology::CpuAvx512 | Topology::CpuNeon
+        );
+        let remedy = if cpu_sees {
+            format!("Do the assignment on CPU, where {space} is visible")
+        } else if on_cpu {
+            format!(
+                "Do the assignment in a `spawn` where {space} is visible. You can also return \
+                 the new tensor"
+            )
+        } else {
+            format!("Do the assignment in a `spawn` where {space} is visible")
+        };
         self.errors.error_with_code(
             crate::diagnostic::DiagnosticCode::E6003,
             format!(
                 "assigning through a reference copies the new values into the tensor it refers \
-                 to, and {active} cannot write to {space}. Do the assignment in a `spawn` where \
-                 {space} is visible, or return the new tensor",
-                active = self.active_topology.display_name(),
-                space = self.value_memory_space(tensor, &owner).name(),
+                 to, and {active} cannot write to {space}. {remedy}"
             ),
             Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
         );
@@ -4128,7 +4152,8 @@ impl<'a> TypeChecker<'a> {
                     && Self::extract_base_and_path(&e.expr).is_none();
                 let before = value_read.then(|| (self.borrow.snapshot(), self.loop_log_mark()));
                 let inner_ty = self.check_expr_type_flag(&mut e.expr, false);
-                let before = before.filter(|_| matches!(inner_ty, Type::Borrow { .. }));
+                let is_borrow = matches!(inner_ty, Type::Borrow { .. });
+                let before = before.filter(|_| is_borrow);
                 if matches!(*e.expr, Expr::Borrow(_)) && !self.speculating {
                     self.errors.warn(
                         crate::diagnostic::DiagnosticCode::W1020,
@@ -4192,6 +4217,7 @@ impl<'a> TypeChecker<'a> {
                     }
                 }
                 e.ty = Some(resolved_ty.clone());
+                self.last_deref_is_borrow = is_borrow;
                 resolved_ty
             }
             _ => panic!("Expected IndexAccess, got {:?}", expr),
