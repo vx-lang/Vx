@@ -1,0 +1,100 @@
+//===- contracts_about_the_lanes_of_a_vector_that_do_not_hold.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Claims about the lanes of a vector that are false, so the prover must refuse each one.
+// `contracts_about_the_lanes_of_a_vector.vx` has the ones that it proves.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: not vxc -j 2 %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: Error[E8001] {{.*}} Function 'a_lane_wraps' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function 'an_assignment_ends_the_old_lanes' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function 'an_assignment_that_reads_the_vector' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function 'a_lane_write_changes_the_lane' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function 'lanes_stay_apart' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function 'a_cast_wraps' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function 'a_shift_changes_the_lane' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function 'a_function_named_splat' cannot prove postcondition
+
+// Lane 0 is 32767 + 1, which wraps to -32768.
+fn a_lane_wraps(a : <4 x i16>, b : <4 x i16>) -> <4 x i16>
+requires a[0] == 32767i16 && b[0] == 1i16
+ensures return[0] > 0i16 {
+  return a + b;
+}
+
+// After `v = v + v`, lane 0 is 10, and the fact `v[0] == a[0]` ends.
+fn an_assignment_ends_the_old_lanes(a : <4 x i32>) -> i32
+requires a[0] == 5i32
+ensures return == 5i32 {
+  let mut v = a;
+  v = v + v;
+  return v[0];
+}
+
+// `v = v + v` gives no fact about the lanes, as the fact `v[0] == v[0] + v[0]` would say 0.
+fn an_assignment_that_reads_the_vector(a : <4 x i32>) -> i32
+requires a[0] == 5i32
+ensures return == 0i32 {
+  let mut v = a;
+  v = v + v;
+  return v[0];
+}
+
+// The write ends the fact `r[1] == v[1]`.
+fn a_lane_write_changes_the_lane(v : <4 x i32>) -> <4 x i32>
+requires v[1] == 2i32
+ensures return[1] == 2i32 {
+  let mut r = v;
+  r[1] = 9i32;
+  return r;
+}
+
+// Lane 0 of `a + b` is `a[0] + b[0]`, which is 2.
+fn lanes_stay_apart(a : <4 x i32>, b : <4 x i32>) -> i32
+requires a[0] == 1i32 && a[1] == 2i32 && b[0] == 1i32 && b[1] == 2i32
+ensures return == 4i32 {
+  let c = a + b;
+  return c[0];
+}
+
+// A cast to `i8` wraps 300 to 44.
+fn a_cast_wraps(a : <4 x i32>) -> <4 x i8>
+requires a[0] == 300i32
+ensures (return[0] as i32) == 300i32 {
+  return a as i8;
+}
+
+// A shift right by 1 bit makes lane 0 4.
+fn a_shift_changes_the_lane(v : <4 x i32>, s : <4 x i32>) -> i32
+requires v[0] == 8i32 && s[0] == 1i32
+ensures return == 8i32 {
+  let w = v >> s;
+  return w[0];
+}
+
+// This `splat` puts `x + 1` in each lane, so the prover must not read it as the built-in one.
+fn splat(x : i32) -> <4 x i32>
+requires x < 100i32 {
+  let y = x + 1i32;
+  return unsafe {
+    mlir!( inputs : (%y = y : i32), returns : <4 x i32>, dialects : ["vector"]) {
+      %r = vector.broadcast %y : i32 to vector<4xi32>
+      macro.yield %r : vector<4 x i32>
+    }
+  };
+}
+
+fn a_function_named_splat(x : i32) -> i32
+requires x < 100i32
+ensures return == x {
+  let v = splat(x);
+  return v[0];
+}
+
+fn main() -> i32 {
+  return a_function_named_splat(1i32);
+}
