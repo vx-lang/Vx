@@ -14,6 +14,7 @@ use vx_gen::choices::Choices;
 use vx_gen::features::Features;
 use vx_gen::gen::generate;
 use vx_gen::ir::*;
+use vx_gen::mistakes::Mistake;
 use vx_gen::oracle::Oracles;
 use vx_gen::print::print;
 use vx_gen::runner::{case_seed, evaluate};
@@ -752,17 +753,26 @@ fn assert_mistake_accepted(name: &str, p: &Program, expected: &str) {
     }
 }
 
-/// For a fixed bug: vx-gen puts the mistake into `p`, and checks that vxc refuses it.
-fn assert_mistake_refused(name: &str, p: &Program) {
+/// For a fixed bug: vx-gen puts the mistake `mistake` into `p`, and checks that vxc refuses it.
+/// Only this mistake is tried, so a vxc that accepts another kind of mistake does not fail the
+/// test.
+fn assert_mistake_refused(name: &str, p: &Program, mistake: Mistake) {
     if let Err(e) = validate(p) {
         panic!("the program of {name} is not valid: {e}\n{}", print(p));
     }
+    assert!(
+        mistake.apply(p).is_some(),
+        "{name}: the mistake {} has no place in the program\n{}",
+        mistake.name(),
+        print(p)
+    );
     let check = Oracles {
         codegen: false,
         ..oracles()
     };
     let work = std::env::temp_dir().join(format!("vx-gen-fixed-{name}-{}", std::process::id()));
-    let finding = evaluate(&check, p, &work, None).finding;
+    let focus = format!("mistake accepted: {}", mistake.name());
+    let finding = evaluate(&check, p, &work, Some(&focus)).finding;
     let _ = std::fs::remove_dir_all(&work);
     if let Some(f) = finding {
         panic!(
@@ -837,7 +847,11 @@ fn a_literal_that_reads_a_field_keeps_its_borrow() {
         main_var_count: 2,
         ..Program::default()
     };
-    assert_mistake_refused("borrow_lost_by_a_field_read", &p);
+    assert_mistake_refused(
+        "borrow_lost_by_a_field_read",
+        &p,
+        Mistake::MoveWhileBorrowedByCall,
+    );
 }
 
 /// E3004 for `id(if true { splat(1) } else { splat(2) })`, where `id` takes `<4 x i64>`. The same
