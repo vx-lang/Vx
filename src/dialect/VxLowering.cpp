@@ -30,6 +30,7 @@
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/MemRef/Transforms/Transforms.h"
+#include "mlir/Dialect/MemRef/Utils/MemRefUtils.h"
 #include "mlir/Dialect/NVGPU/IR/NVGPUDialect.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/UB/IR/UBOps.h"
@@ -1686,6 +1687,32 @@ struct TransferOpLowering : public OpRewritePattern<TransferOp> {
         propagateMemorySpace(shared, workgroup);
         return success();
       }
+    }
+
+    // The plugin copies one block of bytes, and the copy keeps the strides of
+    // the view. So a result with row-major strides needs a source with them. A
+    // view in host memory whose elements are not in one block, such as a
+    // broadcast, goes through a row-major copy here first.
+    if (isDeviceTransfer(op) && sourceTopologyOf(op) == 0 &&
+        targetType.getLayout().isIdentity() &&
+        !srcType.getLayout().isIdentity() &&
+        !memref::isStaticShapeAndContiguousRowMajor(srcType)) {
+      Location loc = op.getLoc();
+      SmallVector<Value> sizes;
+      for (int64_t i = 0; i < srcType.getRank(); ++i)
+        if (srcType.isDynamicDim(i))
+          sizes.push_back(rewriter.create<memref::DimOp>(loc, src, i));
+      auto rowMajor = MemRefType::get(
+          srcType.getShape(), srcType.getElementType(),
+          MemRefLayoutAttrInterface(), srcType.getMemorySpace());
+      Value copy = rewriter.create<memref::AllocOp>(loc, rowMajor, sizes);
+      rewriter.create<memref::CopyOp>(loc, src, copy);
+      rewriter.modifyOpInPlace(op, [&] { op->setOperand(0, copy); });
+      // The transfer reads host memory before it returns, also when it is
+      // `transfer_async`.
+      rewriter.setInsertionPointAfter(op);
+      rewriter.create<memref::DeallocOp>(loc, copy);
+      return success();
     }
 
     // A transfer into a device space is not a host allocation and a copy. It
@@ -10320,25 +10347,52 @@ struct TransferToPluginLowering : public OpRewritePattern<vx::TransferOp> {
             .getResult(0);
 
     // Field 1 of {allocated, aligned, offset, sizes, strides} is where the
-    // elements are; the plugin copies from there. A borrowed device tensor
-    // keeps its memory space, so its pointer is cast to a plain one.
+    // tensor starts, and the offset in field 2 counts the elements before the
+    // first element of the view: a row or a range starts after the start of
+    // its tensor. The plugin copies from the first element. A borrowed device
+    // tensor keeps its memory space, so its pointer is cast to a plain one.
     Type fieldPtrType = cast<LLVM::LLVMStructType>(convertedSrc).getBody()[1];
     Value alignedPtr = rewriter.create<LLVM::ExtractValueOp>(
         loc, fieldPtrType, desc, ArrayRef<int64_t>{1});
     if (fieldPtrType != llvmPtrType)
       alignedPtr =
           rewriter.create<LLVM::AddrSpaceCastOp>(loc, llvmPtrType, alignedPtr);
-
-    // Bytes, read off the descriptor rather than the type, so a dynamic extent
-    // costs nothing extra and no shape is assumed.
     unsigned elemBits = srcType.getElementType().getIntOrFloatBitWidth();
-    Value bytes = rewriter.create<LLVM::ConstantOp>(
+    Value elemBytes = rewriter.create<LLVM::ConstantOp>(
         loc, llvmI64Type, rewriter.getI64IntegerAttr((elemBits + 7) / 8));
+    Value offset = rewriter.create<LLVM::ExtractValueOp>(loc, llvmI64Type, desc,
+                                                         ArrayRef<int64_t>{2});
+    alignedPtr = rewriter.create<LLVM::GEPOp>(
+        loc, llvmPtrType, rewriter.getI8Type(), alignedPtr,
+        ValueRange{rewriter.create<LLVM::MulOp>(loc, offset, elemBytes)});
+
+    // The bytes from the first element to the end of the last one, read off
+    // the descriptor rather than the type, so a dynamic extent costs nothing
+    // extra and the code assumes no shape. The copy keeps the strides of the
+    // view. So for a view in one block this is all its elements, and for a
+    // broadcast it ends at the last element that the broadcast repeats.
+    Value one = rewriter.create<LLVM::ConstantOp>(
+        loc, llvmI64Type, rewriter.getI64IntegerAttr(1));
+    Value zero = rewriter.create<LLVM::ConstantOp>(
+        loc, llvmI64Type, rewriter.getI64IntegerAttr(0));
+    Value count = one;
+    Value last = zero;
     for (int64_t d = 0; d < rank; ++d) {
-      Value dim = rewriter.create<LLVM::ExtractValueOp>(
+      Value size = rewriter.create<LLVM::ExtractValueOp>(
           loc, llvmI64Type, desc, ArrayRef<int64_t>{3, d});
-      bytes = rewriter.create<LLVM::MulOp>(loc, bytes, dim);
+      Value stride = rewriter.create<LLVM::ExtractValueOp>(
+          loc, llvmI64Type, desc, ArrayRef<int64_t>{4, d});
+      count = rewriter.create<LLVM::MulOp>(loc, count, size);
+      Value steps = rewriter.create<LLVM::SubOp>(loc, size, one);
+      last = rewriter.create<LLVM::AddOp>(
+          loc, last, rewriter.create<LLVM::MulOp>(loc, steps, stride));
     }
+    Value span = rewriter.create<LLVM::MulOp>(
+        loc, rewriter.create<LLVM::AddOp>(loc, last, one), elemBytes);
+    // A view with no elements copies nothing.
+    Value empty = rewriter.create<LLVM::ICmpOp>(loc, LLVM::ICmpPredicate::eq,
+                                                count, zero);
+    Value bytes = rewriter.create<LLVM::SelectOp>(loc, empty, zero, span);
 
     // Which device, as the machine model named it.
     int32_t topology = 0;
@@ -10444,8 +10498,6 @@ struct TransferToPluginLowering : public OpRewritePattern<vx::TransferOp> {
                                                    ArrayRef<int64_t>{0});
     newDesc = rewriter.create<LLVM::InsertValueOp>(loc, newDesc, devicePtr,
                                                    ArrayRef<int64_t>{1});
-    Value zero = rewriter.create<LLVM::ConstantOp>(
-        loc, llvmI64Type, rewriter.getI64IntegerAttr(0));
     newDesc = rewriter.create<LLVM::InsertValueOp>(loc, newDesc, zero,
                                                    ArrayRef<int64_t>{2});
     for (int64_t d = 0; d < rank; ++d) {
