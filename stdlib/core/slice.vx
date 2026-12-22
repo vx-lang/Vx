@@ -26,10 +26,24 @@ pub struct Slice<T> {
   borrows : PhantomData<&T>,
 }
 
+/// `len` values in a row that another owner holds, with unique access to them. A mutable slice
+/// borrows its owner, as a `&mut [T]` does in Rust, so the owner cannot change or be read while
+/// the slice is in use.
+pub struct SliceMut<T> {
+  ptr : *mut T,
+  len : i32,
+  borrows : PhantomData<&mut T>,
+}
+
 // A slice only reads its values, as a `&T` does. So tasks can share it, or take it, when they
 // can share a `T`, as Rust's `&[T]` allows.
 unsafe impl<T : Sync> Sync for Slice<T> {}
 unsafe impl<T : Sync> Send for Slice<T> {}
+
+// can move and share mutable access to `T` across threads when `T` supports it,
+// matching Rust's `&mut [T]` bounds.
+unsafe impl<T : Send> Send for SliceMut<T> {}
+unsafe impl<T : Sync> Sync for SliceMut<T> {}
 
 fn slice_range_out_of_bounds(from : i32, to : i32, len : i32) -> ! {
   eprintln!("Slice: the range {} to {} is not inside a length of {}", from, to, len);
@@ -83,6 +97,41 @@ impl<T> Slice<T> {
   }
 }
 
+impl<T> SliceMut<T> {
+  /// The `len` values from `ptr` on.
+  ///
+  /// Unsafe because `ptr` must point at `len` values, and nothing may change or free them while
+  /// the slice is in use.
+  pub unsafe fn from_raw_parts(ptr : *mut T, len : i32) -> SliceMut<T> {
+    return SliceMut<T> {
+      ptr : ptr, len : len, borrows : PhantomData<&mut T> {}
+    };
+  }
+
+  /// How many values the slice holds.
+  pub fn len(self : &SliceMut<T>) -> i32 {
+    return self.len;
+  }
+
+  /// True when the slice holds no value.
+  pub fn is_empty(self : &SliceMut<T>) -> bool {
+    return self.len == 0;
+  }
+
+  /// The values from `from` to `to`, without `to`, as `&s[from..to]` in Rust.
+  ///
+  /// # Panics
+  ///
+  /// When `from` is negative, `from` is past `to`, or `to` is past `len`.
+  pub fn slice_mut(self : &mut SliceMut<T>, from : i32, to : i32) -> SliceMut<T> {
+    slice_check_range(from, to, self.len);
+    return SliceMut<T> {
+      ptr : add_mut(self.ptr, from as usize), len : to - from, borrows : PhantomData<&mut T> {}
+    };
+  }
+}
+
+
 impl<T> Index for Slice<T> {
   type Output = T;
 
@@ -96,6 +145,38 @@ impl<T> Index for Slice<T> {
       slice_index_out_of_bounds(index, self.len);
     }
     return unsafe { &self.ptr[index] };
+  }
+}
+
+impl<T> Index for SliceMut<T> {
+  type Output = T;
+
+  /// A reference to the value at `index`. `s[i]` reads through this.
+  ///
+  /// # Panics
+  ///
+  /// When `index` is negative or not below `len`.
+  fn index(self : &SliceMut<T>, index : i32) -> &T {
+    if index < 0 || index >= self.len {
+      slice_index_out_of_bounds(index, self.len);
+    }
+    return unsafe { &self.ptr[index] };
+  }
+}
+
+impl<T> IndexMut for SliceMut<T> {
+  type Output = T;
+
+  /// A mutable reference to the value at `index`. `s[i] = v` writes through this.
+  ///
+  /// # Panics
+  ///
+  /// When `index` is negative or not below `len`.
+  fn index_mut(self : &mut SliceMut<T>, index : i32) -> &mut T {
+    if index < 0 || index >= self.len {
+      slice_index_out_of_bounds(index, self.len);
+    }
+    return unsafe { &mut self.ptr[index] };
   }
 }
 

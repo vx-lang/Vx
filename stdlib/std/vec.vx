@@ -426,6 +426,21 @@ Vec<T> {
       Slice<T>::from_raw_parts(add(first, from as usize), to - from)
     };
   }
+
+  /// The elements from `from` to `to`, without `to`, as `&mut v[from..to]` in Rust. The slice
+  /// borrows the vector mutably, so the vector cannot change or be read while the slice is in
+  /// use.
+  ///
+  /// # Panics
+  ///
+  /// When `from` is negative, `from` is past `to`, or `to` is past `len`.
+  pub fn slice_mut(self : &mut Vec<T>, from : i32, to : i32) -> SliceMut<T> {
+    slice_check_range(from, to, self.len);
+    let first : *mut T = self.data;
+    return unsafe {
+      SliceMut<T>::from_raw_parts(add_mut(first, from as usize), to - from)
+    };
+  }
 }
 
 impl<T : Copy> Vec<T> {
