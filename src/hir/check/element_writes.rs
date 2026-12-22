@@ -438,7 +438,7 @@ impl crate::hir::TypeChecker<'_> {
                 .iter()
                 .rev()
                 .find_map(|s| s.get(name))
-                .map(|(t, _)| t)
+                .map(|v| &v.ty.0)
         };
         self.consteval.constraints.rewrite_naming(a, |fact| {
             if !fact.mentions(a) {
