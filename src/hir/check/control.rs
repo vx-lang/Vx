@@ -1517,12 +1517,17 @@ impl<'a> TypeChecker<'a> {
             );
             return;
         }
-        // The bare variant name ignores the entire payload. A written list must account
-        // for every field, using `_` for positions it does not bind.
+        // A bare variant ignores its entire payload. A written list must account for every
+        // field. A single `void` field can also be written as `()`, as in the constructor.
         if let Some(parts) = payload {
             let expected = fields.as_ref().map_or(0, Vec::len);
             let given = parts.len();
-            if given != expected {
+            let omitted_void = given == 0
+                && expected == 1
+                && self
+                    .payload_types(enum_name, variant, matched)
+                    .is_some_and(|types| types.first().is_some_and(crate::syntax::is_void_ty));
+            if given != expected && !omitted_void {
                 self.errors.error_with_code(
                     crate::diagnostic::DiagnosticCode::E3009,
                     format!(
