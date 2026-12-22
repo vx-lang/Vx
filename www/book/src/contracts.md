@@ -510,6 +510,9 @@ fn main() -> i32 {
 An `ensures` that names both `return` and the changed value gives no fact. Nor does one that names a
 parameter whose argument the call read before it changed the value, as `v` in `bump(&mut c, c.n)`.
 
+A mutable view also ends what the prover knew. After `let mut part = q[0..2];`, the write
+`part[0] = 7` changes `q[0]`. So the facts about `q` end at the `let` of the view, as at `&mut q`.
+
 One more fact holds for a function that writes only its own variables, and takes and returns
 whole numbers: equal arguments give equal results. So `i == j` proves `square(i) == square(j)`.
 The prover can also learn `i == j` from other facts, such as `i <= j && j <= i`.
