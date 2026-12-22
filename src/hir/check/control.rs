@@ -1356,11 +1356,14 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// Whether `pattern`, matched against a value of type `ty`, takes a part that has to move:
-    /// it binds a name to something linear that is not `Copy`. The names get their types as
-    /// in `bind_pattern_variables`.
+    /// it binds a name to something linear that is not `Copy`, or to a `&mut`, which a copy
+    /// would duplicate. The names get their types as in `bind_pattern_variables`.
     fn pattern_moves(&mut self, pattern: &Pattern, ty: &Type) -> bool {
         match pattern {
-            Pattern::Identifier(_, _) => ty.is_linear() && !self.is_copy(ty),
+            Pattern::Identifier(_, _) => {
+                ty.is_linear() && !self.is_copy(ty)
+                    || matches!(ty, Type::Borrow { is_mut: true, .. })
+            }
             Pattern::EnumVariant {
                 enum_name,
                 variant_name: variant,
@@ -2328,8 +2331,10 @@ impl<'a> TypeChecker<'a> {
                                 );
                             }
                         }
+                        // An `Unknown` scrutinee already has its error, a use after a move
+                        // say.
                         None => {
-                            if match_ty.is_some() {
+                            if match_ty.is_some() && expr_ty != Type::Unknown {
                                 self.errors.error_with_code(
                                     crate::diagnostic::DiagnosticCode::E3020,
                                     "this `match` produces a value but has no arm matching every \
