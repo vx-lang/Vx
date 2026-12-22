@@ -367,6 +367,11 @@ impl TypeChecker<'_> {
         while let Type::Borrow { inner, .. } | Type::Ref(inner, _) = ty {
             ty = *inner;
         }
+        self.is_the_vec_type_of_std(&ty)
+    }
+
+    /// Whether `ty` is the type `Vec<T>` of the standard library.
+    pub(crate) fn is_the_vec_type_of_std(&self, ty: &Type) -> bool {
         let Some((name, _)) = ty.nominal_with_args() else {
             return false;
         };

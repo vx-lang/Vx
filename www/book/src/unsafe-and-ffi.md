@@ -241,6 +241,11 @@ fn main() -> i32 {
 }
 ```
 
+The prover also knows the values of elements, as in `requires v[0] == 3`. `as_mut_ptr` keeps no
+borrow, so a raw pointer can point into any tensor or `Vec`. A write through a raw pointer, or a
+call that can write through one, ends what the prover knows about the values of elements. What it
+knows about `v.len()` stays.
+
 A vector that a function makes with `Vec<i64>::new()` owns only new memory. So a `push` on it, or
 its drop, keeps the facts about a pointer parameter. That stops at a pointer or a reference into
 the vector, and at a loop or a closure that uses it. It also stops at a call that can put memory of

@@ -3748,6 +3748,9 @@ impl<'a> TypeChecker<'a> {
                 self.note_a_change_to_variable(root.to_string());
             }
         }
+        if self.writes_through_a_raw_pointer(lhs) {
+            self.end_the_facts_that_a_raw_pointer_can_change();
+        }
         self.consteval.add_facts(new_fact);
         self.consteval.add_facts(field_fact.flatten());
         self.consteval.add_facts(element_fact.flatten());
