@@ -486,13 +486,15 @@ impl Quantifier<'_> {
                 index: None,
             });
         }
+        // Two reads of one base are at two places in the source, so the text compares them. A
+        // cast in an index changes the text, as in the row `a[i as usize]` for the read `a[i]`.
+        // Each instance of a range is true, so a match without the casts only adds instances.
+        let text = |base: &Expr| crate::hir::prover::to_source(&without_index_casts(base));
         for (base, index) in &shapes {
-            // Two reads of one base are at two places in the source, so the text compares them.
-            let Some(base) = crate::hir::prover::to_source(base) else {
+            let Some(base) = text(base) else {
                 continue;
             };
-            let same_base =
-                |(b, _): &&(Expr, Expr)| crate::hir::prover::to_source(b).as_ref() == Some(&base);
+            let same_base = |(b, _): &&(Expr, Expr)| text(b).as_ref() == Some(&base);
             for (_, read) in reads.iter().filter(same_base) {
                 if self.written_out && is_a_number(read) {
                     continue;
@@ -518,6 +520,28 @@ impl Quantifier<'_> {
             }
         }
         out
+    }
+}
+
+/// `e` with no cast in the index of an element read: `a[i][j]` for `a[i as usize][j as usize]`.
+fn without_index_casts(e: &Expr) -> Expr {
+    match e {
+        Expr::IndexAccess(i) => {
+            let mut index = &*i.index;
+            while let Expr::AsCast(c) = index {
+                index = &c.expr;
+            }
+            let mut i = i.clone();
+            i.base = Box::new(without_index_casts(&i.base));
+            i.index = Box::new(index.clone());
+            Expr::IndexAccess(i)
+        }
+        Expr::MemberAccess(m) => {
+            let mut m = m.clone();
+            m.base = Box::new(without_index_casts(&m.base));
+            Expr::MemberAccess(m)
+        }
+        _ => e.clone(),
     }
 }
 
