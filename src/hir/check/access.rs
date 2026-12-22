@@ -262,6 +262,31 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// The element `index` of the module `const` table `name` of whole numbers, as a literal of
+    /// its type. `None` for a table of floats and for an index past its end.
+    pub(crate) fn module_const_element(
+        &self,
+        name: &crate::symbol::Symbol,
+        index: i128,
+    ) -> Option<Expr> {
+        let decl = self.env.consts.get(name).copied()?;
+        let table = crate::registry::ConstTable::from_decl(decl).ok()??;
+        let bits = table.elem.int_bits()?;
+        let text = table.values.get(usize::try_from(index).ok()?)?;
+        let mut value = text.parse::<i128>().ok()?;
+        // The table writes an unsigned value past the signed range as the negative number with
+        // the same bits.
+        if value < 0 && !table.elem.is_signed_int() {
+            value += 1i128 << bits;
+        }
+        Some(Expr::Number(NumberExpr {
+            value: value.to_string().into(),
+            ty: Some(table.elem.clone()),
+            span: Span::default(),
+            written: None,
+        }))
+    }
+
     /// The value of the module `const` `name`, an integer or a `bool`, as a literal of its type.
     /// Unlike in `const_int`, a local variable with the name does not hide the `const`.
     pub(crate) fn module_const_literal(&self, name: &crate::symbol::Symbol) -> Option<Expr> {

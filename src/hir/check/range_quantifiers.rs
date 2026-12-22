@@ -206,7 +206,11 @@ impl<'a> TypeChecker<'a> {
 
     /// The value of `e`, an end of a range, when it is a constant that fits an `i64`: a number,
     /// a module `const`, or `+`, `-`, `*` and casts of those.
-    fn constant_range_end(&self, e: &Expr, hides: &dyn Fn(&Symbol) -> bool) -> Option<i128> {
+    pub(crate) fn constant_range_end(
+        &self,
+        e: &Expr,
+        hides: &dyn Fn(&Symbol) -> bool,
+    ) -> Option<i128> {
         let value = match e {
             Expr::Number(n) if n.ty.as_ref().is_none_or(|t| !t.is_float()) => {
                 n.value.parse::<i128>().ok()?
