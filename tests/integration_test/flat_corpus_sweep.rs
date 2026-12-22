@@ -339,6 +339,8 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         // needs --machine
         "optimizations/pass/methods_that_return_a_reference_to_a_tensor_field.vx",
         // needs --machine
+        "optimizations/pass/names_of_borrowed_host_variables_in_an_apple_gpu_kernel.vx",
+        // needs --machine
         "optimizations/pass/a_tensor_that_a_called_function_writes_is_not_const_on_the_apple_gpu.vx",
         // needs --machine
         "optimizations/pass/blocks_write_at_rows_from_a_distinct_tensor.vx",
