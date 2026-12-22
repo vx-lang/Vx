@@ -27,6 +27,15 @@
   </entry>
 
   <entry>
+    <title>From 0.0.1 to 0.0.7: what Vx already built</title>
+    <link href="https://vxlang.org/blog/what-vx-already-built.html"/>
+    <id>https://vxlang.org/blog/what-vx-already-built.html</id>
+    <updated>2026-12-19T18:00:00Z</updated>
+    <author><name>Aditya Kumar</name></author>
+    <summary>One hundred days after Vx 0.0.1 shipped with twelve machine files and no while loop, v0.0.7 compiles one language across CPUs and three GPU families. Every placed tensor carries its memory space and topology in its type across seventeen fleet files. Live-interval analysis proves a 15.94 GiB peak residency on Llama-2-7B prefill instead of a 58.93 GiB sum. Under vxc -j, worker threads check modules in parallel with zero locks and a vectorized 256-bit TypeId borrow check. One symbol-use map also cut release compile times on seven SMT test programs from 269.0 s to 43.93 s. Vx compiles its own SAT and SMT solvers into libvx_solver and checks every LRAT and Farkas certificate in Rust. Seam queries solve in 3.6 to 9.9 microseconds against 45.7 to 127.5 microseconds in z3 4.15.4. On 20 SAT Competition 2025 files within 60 s, Vx solves 7 files against 12 for CaDiCaL 3.1.0. One across loop model lowers through a 35-op MLIR dialect to CPUs, NVIDIA PTX, Apple Metal, and Intel Arc SPIR-V. Those loops match llm.c within 5% on GELU, layernorm, and softmax. Pure Vx still trails cuBLAS (47.3 vs 260.1 TFLOP/s on A100 GEMM) and llama.cpp (6.98 vs 4.23 ms/tok on M4 MoE prefill). The post also covers lifetime-free ownership, 4 KB stack coloring, colorless tasks, Root capabilities, Secret&lt;T&gt;, and 129 Lean 4 files. It closes with seven tracking issues (#5517, #5523, #5528, #5533, #5538, #5542, and #5546) for what still holds Vx back.</summary>
+  </entry>
+
+  <entry>
     <title>Why we want post-quantum cryptography in Vx</title>
     <link href="https://vxlang.org/blog/why-we-want-post-quantum-cryptography-in-vx.html"/>
     <id>https://vxlang.org/blog/why-we-want-post-quantum-cryptography-in-vx.html</id>
