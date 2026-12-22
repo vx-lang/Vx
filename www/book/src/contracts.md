@@ -552,7 +552,8 @@ those, and calls. A goal with `|`, `^` or a shift by a value that is not a const
 bits, and that query leaves out each fact with `/`. A fact that uses anything else, such as a
 float, gives the prover nothing, and the compiler warns: "the prover ignores a condition here". A
 condition that the prover must prove is never ignored. If it uses a float, the prover cannot prove
-it, so the compiler reports an error.
+it, so the compiler reports an error. When the solver cannot decide a goal `a && b` in one query,
+the prover tries `a` and `b` in queries of their own.
 
 After a loop, the prover knows the facts that its invariants and its end give. It does not know the
 other facts that the body learned.
