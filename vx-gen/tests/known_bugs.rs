@@ -5,7 +5,7 @@
 //!   generator's own checker, and the oracles report the bug. These run vxc, so they are
 //!   ignored by default. Set VX_GEN_VXC to a vxc and pass `--ignored` to run them. While the bug
 //!   is open in vxc, the test passes. When the bug is fixed, the test fails and says so: then
-//!   remove it, or make it check that the program passes.
+//!   make it call `assert_not_reported`, so that the test catches the bug if it comes back.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -378,6 +378,25 @@ fn assert_reported(name: &str, p: &Program, expected: &str) {
     }
 }
 
+/// For a fixed bug: checks that `p` is valid by the generator's rules, and that the oracles
+/// report nothing.
+fn assert_not_reported(name: &str, p: &Program) {
+    if let Err(e) = validate(p) {
+        panic!("the program of {name} is not valid: {e}\n{}", print(p));
+    }
+    let oracles = oracles();
+    let work = std::env::temp_dir().join(format!("vx-gen-fixed-{name}-{}", std::process::id()));
+    let finding = evaluate(&oracles, p, &work, None).finding;
+    let _ = std::fs::remove_dir_all(&work);
+    if let Some(f) = finding {
+        panic!(
+            "{name}: the bug is back. vx-gen reports `{}`\n{}",
+            f.key,
+            print(p)
+        );
+    }
+}
+
 fn function(params: Vec<Ty>, ret: Ty, body: Block, ret_value: Expr) -> FnDef {
     FnDef {
         var_count: params.len() + 4,
@@ -726,9 +745,31 @@ fn assert_mistake_accepted(name: &str, p: &Program, expected: &str) {
     match finding {
         Some(f) => assert_eq!(f.key, expected, "{name}\n{}", print(p)),
         None => panic!(
-            "{name}: vxc now refuses the mistake. If the bug is fixed, remove this test.\n{}",
+            "{name}: vxc now refuses the mistake. If the bug is fixed, make this test call \
+             `assert_mistake_refused`.\n{}",
             print(p)
         ),
+    }
+}
+
+/// For a fixed bug: vx-gen puts the mistake into `p`, and checks that vxc refuses it.
+fn assert_mistake_refused(name: &str, p: &Program) {
+    if let Err(e) = validate(p) {
+        panic!("the program of {name} is not valid: {e}\n{}", print(p));
+    }
+    let check = Oracles {
+        codegen: false,
+        ..oracles()
+    };
+    let work = std::env::temp_dir().join(format!("vx-gen-fixed-{name}-{}", std::process::id()));
+    let finding = evaluate(&check, p, &work, None).finding;
+    let _ = std::fs::remove_dir_all(&work);
+    if let Some(f) = finding {
+        panic!(
+            "{name}: the bug is back. vx-gen reports `{}`\n{}",
+            f.key,
+            print(p)
+        );
     }
 }
 
@@ -777,11 +818,11 @@ fn reports_a_move_inside_a_method_receiver() {
 }
 
 /// `let v1 = S2 { x0: &v0, x1: v0.x1 };`: a literal that borrows `v0` and also reads a field
-/// of `v0` loses the borrow, so a move of `v0` while `v1` is still used is accepted. Without
-/// the field read, vxc refuses it.
+/// of `v0`. Before #5072 was fixed, the field read lost the borrow, so vxc accepted a move of
+/// `v0` while `v1` was still used. Now vxc must refuse the move.
 #[test]
 #[ignore = "runs vxc: set VX_GEN_VXC to the path of a vxc, and pass --ignored"]
-fn reports_a_borrow_lost_by_a_field_read_in_the_same_literal() {
+fn a_literal_that_reads_a_field_keeps_its_borrow() {
     let (mut structs, _) = s0_with_a_consuming_method();
     structs.push(StructDef {
         fields: vec![Ty::Ref(0), Ty::Bool],
@@ -796,11 +837,7 @@ fn reports_a_borrow_lost_by_a_field_read_in_the_same_literal() {
         main_var_count: 2,
         ..Program::default()
     };
-    assert_mistake_accepted(
-        "borrow_lost_by_a_field_read",
-        &p,
-        "mistake accepted: move_while_borrowed_by_call",
-    );
+    assert_mistake_refused("borrow_lost_by_a_field_read", &p);
 }
 
 /// E3004 for `id(if true { splat(1) } else { splat(2) })`, where `id` takes `<4 x i64>`. The same
@@ -911,11 +948,11 @@ fn reports_a_lane_write_of_an_if() {
     assert_reported("lane_write_of_an_if", &p, "codegen exit codes differ");
 }
 
-/// `Tensor<i64, [4]>::fill(if false { 0 } else { 5 })`: the AST code generator fails MLIR
-/// verification, and the flat one prints the right value.
+/// `Tensor<i64, [4]>::fill(if false { 0 } else { 5 })`: the AST code generator failed MLIR
+/// verification before #5077 was fixed. Now both code generators must print the same value.
 #[test]
 #[ignore = "runs vxc: set VX_GEN_VXC to the path of a vxc, and pass --ignored"]
-fn reports_a_fill_of_an_if() {
+fn a_fill_of_an_if_compiles_on_both_code_generators() {
     let value = Expr::If(b(Expr::Bool(false)), b(Expr::Int(0)), b(Expr::Int(5)));
     let p = Program {
         main: vec![
@@ -925,5 +962,5 @@ fn reports_a_fill_of_an_if() {
         main_var_count: 1,
         ..Program::default()
     };
-    assert_reported("fill_of_an_if", &p, "codegen exit codes differ");
+    assert_not_reported("fill_of_an_if", &p);
 }
