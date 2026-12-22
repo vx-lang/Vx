@@ -329,10 +329,12 @@ fn pairs_as_elements<'t>(
     Some(fact)
 }
 
-/// The number of dimensions of the tensor `ty`, or of the tensor that it refers to.
+/// The number of dimensions of the tensor `ty`, or of the tensor that it refers to. A vector has
+/// one, so a write of a lane keeps the facts about the other lanes.
 fn rank(ty: &Type) -> Option<usize> {
     match ty {
         Type::Tensor(_, dims, _) => Some(dims.len()),
+        Type::Simd(..) => Some(1),
         Type::Borrow { inner, .. } | Type::Ref(inner, _) => rank(inner),
         _ => None,
     }

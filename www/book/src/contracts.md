@@ -447,6 +447,35 @@ fn main() -> i32 {
 
 The prover proves the `requires` at the call in `main` from the four numbers of `STEPS`.
 
+**The lanes of a vector.** The prover knows each lane `v[k]` of a vector as a number. A vector value
+gives a fact about each lane: after `let c = a + b`, it knows `c[k] == a[k] + b[k]`. The same holds
+for `-`, `*` and `>>`, for `-a`, for a cast such as `a as i32`, and for `splat(x)`, which has `x` in
+each lane. A write of one lane, `v[2] = x`, keeps the facts about the other lanes:
+
+```rust
+import core::iter;
+import core::simd;
+
+fn add_small(a : <4 x i16>, b : <4 x i16>) -> <4 x i16>
+    requires range(0, 4).all(| k : i64 | 0i16 <= a[k as usize] && a[k as usize] < 100i16)
+    requires range(0, 4).all(| k : i64 | 0i16 <= b[k as usize] && b[k as usize] < 100i16)
+    ensures range(0, 4).all(| k : i64 | return[k as usize] < 200i16)
+{
+    return a + b;
+}
+
+fn main() -> i32 {
+    let a : <4 x i16> = splat(50i16);
+    let s = add_small(a, a);
+    println!("{}", s[0]);
+    return 0;
+}
+```
+
+The prover proves the `ensures` from the lanes of `a + b`, and the `requires` at the call from the
+lanes of `splat(50i16)`. An assignment whose value reads the vector itself, as `v = v + w`, ends
+the facts about `v`.
+
 **Calls.** At a call, each `requires` of the called function must follow from what is known there,
 with the call's arguments in place of its parameters. If it does not, the call is an error
 (`E8006`). The call's result is then known through the called function's `ensures`:

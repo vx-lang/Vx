@@ -1158,12 +1158,18 @@ impl<'a> TypeChecker<'a> {
             // A fact reads each variable as it is after the `let`. A variable that the value
             // read before a call in the value changed it had another value at the read.
             let read_before_a_change = self.variables_read_before_a_change(&value);
-            if recorded && !changes_an_argument && read_before_a_change.is_empty() {
-                let id_expr = Expr::Identifier(IdentifierExpr {
-                    local: None,
-                    name: name.clone(),
-                    span: Span::default(),
-                });
+            let id_expr = Expr::Identifier(IdentifierExpr {
+                local: None,
+                name: name.clone(),
+                span: Span::default(),
+            });
+            if matches!(binding_ty, Type::Simd(..)) {
+                // A vector has a fact about each lane.
+                if !changes_an_argument && read_before_a_change.is_empty() {
+                    let facts = self.facts_about_the_lanes(&id_expr, &binding_ty, &value);
+                    self.consteval.add_facts(facts);
+                }
+            } else if recorded && !changes_an_argument && read_before_a_change.is_empty() {
                 let eq_expr = Expr::RelationalOp(RelationalOpExpr {
                     lhs: Box::new(id_expr),
                     op: RelationalOp::Eq,
@@ -3556,6 +3562,19 @@ impl<'a> TypeChecker<'a> {
             }
             _ => None,
         };
+        // `v = a + b` of a vector gives a fact about each lane, as a `let` does.
+        let lane_facts = match (op, &*lhs) {
+            (None, Expr::Identifier(id))
+                if matches!(lhs_ty, Type::Simd(..))
+                    && self.fact_change_frames.is_empty()
+                    && !changes_an_argument
+                    && !crate::hir::check::raw::expr_mentions(rhs, id.name.as_ref())
+                    && self.variables_read_before_a_change(rhs).is_empty() =>
+            {
+                self.facts_about_the_lanes(lhs, &lhs_ty, rhs)
+            }
+            _ => Vec::new(),
+        };
         // `b = a` of a tensor gives `b == a`, as a `let` does, so `b` has the elements of `a`.
         let tensor_fact = match (op, &*lhs) {
             (None, Expr::Identifier(id))
@@ -3611,6 +3630,7 @@ impl<'a> TypeChecker<'a> {
         self.consteval.add_facts(field_fact.flatten());
         self.consteval.add_facts(element_fact.flatten());
         self.consteval.add_facts(tensor_fact);
+        self.consteval.add_facts(lane_facts);
         if let Some((name, value)) = call_result {
             self.keep_call_result_ensures(&name, &value);
         }
@@ -4057,6 +4077,9 @@ impl<'a> TypeChecker<'a> {
                 let return_facts = match crate::syntax::bare_unsafe_value(expr) {
                     value @ Expr::StructInit(_) => {
                         self.facts_of_a_struct_literal(&return_ident, return_type, value, "return")
+                    }
+                    value if matches!(return_type, Type::Simd(..)) => {
+                        self.facts_about_the_lanes(&return_ident, return_type, value)
                     }
                     _ => vec![Expr::RelationalOp(RelationalOpExpr {
                         lhs: Box::new(return_ident),
