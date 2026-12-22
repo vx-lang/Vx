@@ -194,6 +194,12 @@ print(q[1][0]);     // fine: r is not used again
 - A view declared `mut` is a `&mut` borrow, and its owner must be `mut` (E4010). Any other view
   is a `&` borrow, so two of them can be used together. A view through a `&` reference cannot be
   declared `mut` (E4006).
+- A view borrows only its own rows. While `let mut a = q[0..4]` is in use, `q[5] = 1` is fine.
+  For a row that a variable gives, as `q[j]`, the checker uses what it knows about `j` at that
+  point: the condition of an `if`, a `requires` clause, the range of a `for` loop, or an earlier
+  `return`. So `q[j] = 1` is fine inside `if j >= 4`, and an error without the `if` (E4002). It
+  knows this only for a variable that is not `mut`, and for `j + 1` only where the sum cannot
+  overflow.
 - The owner cannot be moved (E4007), assigned (E4009) or, under a `mut` view, read (E4002) while
   the view is still going to be used. As with `&`, the borrow ends at the view's last use. A
   reference into a view, as `&v[1]`, borrows the same elements of the owner, until the last use
