@@ -713,7 +713,7 @@ struct Lowerer<'r> {
     /// Set while lowering a place-write `*r = v` (M2b-2): the borrowed place's `(root local, field
     /// path)`. The `FieldStore` the write lowers to reads this to tag itself as a place-write for
     /// alias-scope metadata; a direct `p.x = v` leaves it `None` and its store is untagged. (#275, §5.4)
-    pending_place_write: Option<(Symbol, Vec<Symbol>)>,
+    pending_place_write: Option<(LocalId, Vec<Symbol>)>,
     /// Armed by `lower_spawn` for exactly the one statement the checker's recorded split named: the next
     /// `lower_for` takes it and tags its induction-variable init and latch increment
     /// (`IMM_PARALLEL_INIT`/`IMM_PARALLEL_STEP`) so the device clone can grid-stride the loop (#251).
@@ -736,13 +736,13 @@ struct Lowerer<'r> {
     /// path)`. Post-lowering these reduce to a numeric group/sibling table (`reduce_place_alias`) so
     /// codegen can attach `alias_scopes`/`noalias_scopes` — carrying the borrow checker's disjointness
     /// of simultaneously live `&mut o.field` borrows into the IR. (#275, §5.4)
-    place_field_stores: Vec<(usize, Symbol, Vec<Symbol>)>,
+    place_field_stores: Vec<(usize, LocalId, Vec<Symbol>)>,
     /// The `requires !overlaps(p, q, n)` clauses of the function whose `p`, `q` and `n` the body
-    /// never changes or binds again.
-    overlap_clauses: Vec<(Symbol, Symbol, Symbol)>,
+    /// never changes.
+    overlap_clauses: Vec<(LocalId, LocalId, LocalId)>,
     /// The `for i in 0..n` loops around the statement being lowered, as `(i, n)`, where `n` is the
     /// length of an `overlap_clauses` entry. An access `p[i]` in one is in the first `n` elements.
-    range_loops: Vec<(Symbol, Symbol)>,
+    range_loops: Vec<(LocalId, LocalId)>,
     /// Each pointer access in the first `n` elements of an `overlap_clauses` entry: its stream
     /// position, the clause, and whether it goes through the clause's second pointer. Codegen puts
     /// the two pointers' accesses in two alias scopes that do not alias each other.
@@ -4380,7 +4380,7 @@ impl<'r> Lowerer<'r> {
 
     fn lower_plain_for(&mut self, f: &crate::syntax::ForLoopStmt) -> Lowered<()> {
         let range = self.overlap_range(f);
-        self.range_loops.extend(range.clone());
+        self.range_loops.extend(range);
         let lowered = self.scoped(|me| me.lower_for_loop(f));
         if range.is_some() {
             self.range_loops.pop();
@@ -4388,18 +4388,20 @@ impl<'r> Lowerer<'r> {
         lowered
     }
 
-    /// `(i, n)` for `for i in k..n` with a number `k` of at least 0, where the body does not bind
-    /// `i` again: in the body, `i` is in the first `n` elements.
-    fn overlap_range(&self, f: &crate::syntax::ForLoopStmt) -> Option<(Symbol, Symbol)> {
+    /// `(i, n)` for `for i in k..n` with a number `k` of at least 0: in the body, `i` is in the
+    /// first `n` elements.
+    fn overlap_range(&self, f: &crate::syntax::ForLoopStmt) -> Option<(LocalId, LocalId)> {
         let Expr::Range(range) = &*f.iterable else {
             return None;
         };
         let (Expr::Number(start), Expr::Identifier(end)) = (&*range.start, &*range.end) else {
             return None;
         };
-        let i: Symbol = f.iter.as_str().into();
-        let from_zero_up = start.value.parse::<i64>().is_ok_and(|v| v >= 0);
-        (from_zero_up && !binds_name(&f.body, &i)).then(|| (i, end.name.clone()))
+        if !start.value.parse::<i64>().is_ok_and(|v| v >= 0) {
+            return None;
+        }
+        let i = f.local.expect("a `for` variable has an ID");
+        Some((i, self.local_of(end)?))
     }
 
     /// The `!overlaps` clause that covers the access `base[index]`, and whether `base` is its
@@ -4409,13 +4411,14 @@ impl<'r> Lowerer<'r> {
         let (Expr::Identifier(base), Expr::Identifier(index)) = (&*ix.base, &*ix.index) else {
             return None;
         };
+        let (base, index) = (self.local_of(base)?, self.local_of(index)?);
         self.overlap_clauses
             .iter()
             .enumerate()
             .find_map(|(k, (p, q, n))| {
-                let second = if &base.name == p {
+                let second = if base == *p {
                     false
-                } else if &base.name == q {
+                } else if base == *q {
                     true
                 } else {
                     return None;
@@ -4423,7 +4426,7 @@ impl<'r> Lowerer<'r> {
                 let in_range = self
                     .range_loops
                     .iter()
-                    .any(|(i, len)| i == &index.name && len == n);
+                    .any(|(i, len)| *i == index && len == n);
                 in_range.then_some((k, second))
             })
     }
@@ -5880,6 +5883,9 @@ impl<'r> Lowerer<'r> {
         let saved_names = self.names.clone();
         // The body has no reference that is a place (see `try_lower`).
         let saved_places = std::mem::take(&mut self.place_bindings);
+        // The facts of the loops around the site are about locals of this function.
+        let saved_ranges = std::mem::take(&mut self.range_loops);
+        let saved_clauses = std::mem::take(&mut self.overlap_clauses);
         let depth = self.open_block();
         let mut lowered = Ok(());
         for (i, ((name, ty), val)) in body.params.iter().zip([src, dst]).enumerate() {
@@ -5905,6 +5911,8 @@ impl<'r> Lowerer<'r> {
         self.ast_types = saved_types;
         self.names = saved_names;
         self.place_bindings = saved_places;
+        self.range_loops = saved_ranges;
+        self.overlap_clauses = saved_clauses;
         lowered
     }
 
@@ -8089,7 +8097,10 @@ impl<'r> Lowerer<'r> {
                     // admitted is pairwise disjoint, which the store carries as `noalias` scopes.
                     // Restore the prior tag afterwards so a nested/adjacent write isn't mis-tagged. (#275)
                     let prev = self.pending_place_write.take();
-                    self.pending_place_write = crate::hir::places::base_and_path(&place);
+                    let root = place_root(&place).and_then(|id| self.local_of(id));
+                    self.pending_place_write = crate::hir::places::base_and_path(&place)
+                        .zip(root)
+                        .map(|((_, path), root)| (root, path));
                     let r = self.lower_assign(&place, rhs, false);
                     self.pending_place_write = prev;
                     return r;
@@ -9551,10 +9562,13 @@ fn place_root(e: &Expr) -> Option<&IdentifierExpr> {
 
 /// The `requires !overlaps(p, q, n)` clauses of `func`, whose `p` and `q` are raw pointer
 /// parameters and `n` a parameter. A call in safe code proves each one, and the author of `unsafe`
-/// code keeps the promise. A name that the body changes or binds again is left out, since then
-/// `p[i]` might not read the pointer or the length that the clause is about.
-fn overlap_clauses(func: &Function, mutated: &HashSet<LocalId>) -> Vec<(Symbol, Symbol, Symbol)> {
-    let param = |e: &Expr, pointer: bool| -> Option<Symbol> {
+/// code keeps the promise. A parameter that the body changes is left out, since then `p[i]` might
+/// not read the pointer or the length that the clause is about.
+fn overlap_clauses(
+    func: &Function,
+    mutated: &HashSet<LocalId>,
+) -> Vec<(LocalId, LocalId, LocalId)> {
+    let param = |e: &Expr, pointer: bool| -> Option<LocalId> {
         let Expr::Identifier(id) = e else {
             return None;
         };
@@ -9563,10 +9577,8 @@ fn overlap_clauses(func: &Function, mutated: &HashSet<LocalId>) -> Vec<(Symbol, 
         let local = func
             .param_local(i)
             .expect("the locals of the function are numbered");
-        let fixed = !mutated.contains(&local)
-            && !func.mut_params.contains(&id.name)
-            && !binds_name(&func.body, &id.name);
-        (fixed && (!pointer || matches!(ty, Type::Pointer(..)))).then(|| id.name.clone())
+        let fixed = !mutated.contains(&local) && !func.mut_params.contains(&id.name);
+        (fixed && (!pointer || matches!(ty, Type::Pointer(..)))).then_some(local)
     };
     func.requires
         .iter()
@@ -9635,7 +9647,11 @@ pub(crate) fn binds_name(stmts: &[Statement], name: &Symbol) -> bool {
 
 /// Index of the `(root, path)` key in `keys`, or `None` if absent — the group-id lookup for the alias
 /// reduction. (#275)
-fn place_group_of(keys: &[(Symbol, Vec<Symbol>)], root: &Symbol, path: &[Symbol]) -> Option<usize> {
+fn place_group_of(
+    keys: &[(LocalId, Vec<Symbol>)],
+    root: &LocalId,
+    path: &[Symbol],
+) -> Option<usize> {
     keys.iter()
         .position(|(r, p)| r == root && p.as_slice() == path)
 }
@@ -9645,11 +9661,11 @@ fn place_group_of(keys: &[(Symbol, Vec<Symbol>)], root: &Symbol, path: &[Symbol]
 /// siblings (same root, non-overlapping path). Codegen turns a group into a `distinct[]` alias scope
 /// and its siblings into `noalias_scopes`. Stores to the *same* field share a group (they alias); to
 /// disjoint fields become mutual `noalias` siblings. (#275, §5.4)
-fn reduce_place_alias(stores: &[(usize, Symbol, Vec<Symbol>)]) -> Vec<(usize, usize, Vec<usize>)> {
-    let mut keys: Vec<(Symbol, Vec<Symbol>)> = Vec::new();
+fn reduce_place_alias(stores: &[(usize, LocalId, Vec<Symbol>)]) -> Vec<(usize, usize, Vec<usize>)> {
+    let mut keys: Vec<(LocalId, Vec<Symbol>)> = Vec::new();
     for (_, root, path) in stores {
         if place_group_of(&keys, root, path).is_none() {
-            keys.push((root.clone(), path.clone()));
+            keys.push((*root, path.clone()));
         }
     }
     stores
