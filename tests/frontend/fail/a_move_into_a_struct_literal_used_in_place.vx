@@ -1,0 +1,55 @@
+//===- a_move_into_a_struct_literal_used_in_place.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `Wrap { p: v }` moves `v`, also when the literal is the base of a field read or of a method
+// call. A later use of `v` must be refused with E4001.
+//
+// vxc accepts both functions today. So this file is XFAIL. The same literal in a `let` or as an
+// argument is refused correctly. vx-gen found it.
+//
+// XFAIL: *
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+
+struct Point {
+  x : i64,
+}
+
+struct Wrap {
+  p : Point,
+}
+
+impl Wrap {
+  fn size(self : Wrap) -> i64 {
+    return 1i64;
+  }
+}
+
+fn size_of(w : Wrap) -> i64 {
+  return 1i64;
+}
+
+// CHECK: Error[E4001] {{.*}}:[[@LINE+5]]:{{[0-9]+}}: Use of moved or consumed linear variable: v
+fn base_of_a_field_read(v : Point) -> i64 {
+  let a : i64 = (Wrap {
+    p : v
+  }).p.x;
+  let b : Point = v;
+  return a;
+}
+
+// CHECK: Error[E4001] {{.*}}:[[@LINE+5]]:{{[0-9]+}}: Use of moved or consumed linear variable: v
+fn receiver_of_a_method(v : Point) -> i64 {
+  let a : i64 = (Wrap {
+    p : v
+  }).size();
+  let b : Point = v;
+  return a;
+}
+
+fn main() -> i32 {
+  return 0i32;
+}

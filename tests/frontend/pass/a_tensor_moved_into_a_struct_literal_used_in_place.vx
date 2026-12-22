@@ -1,0 +1,31 @@
+//===- a_tensor_moved_into_a_struct_literal_used_in_place.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `t` moves into the literal `Holder { .. }`, and the program reads a field of the literal. The
+// literal frees `t`, so the end of `main` must not free it again. The program prints `3`.
+//
+// The program frees `t` two times today, and stops with signal 5 on both code generators. So
+// this file is XFAIL. In a `let`, the same literal frees `t` once. vx-gen found it.
+//
+// XFAIL: *
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: 3
+
+struct Holder {
+  n : i64,
+  t : Tensor<i64, [2]>,
+}
+
+fn main() -> i32 {
+  let t : Tensor<i64, [2]> = Tensor<i64, [2]>::fill(0i64);
+  let a : i64 = (Holder {
+    n : 3i64, t : t
+  }).n;
+  print(a);
+  return 0i32;
+}
