@@ -1079,6 +1079,22 @@ impl FnEmit<'_> {
                 what: "a cast of a vector of fp8 or fp4 lanes",
             });
         }
+        // From integer lanes, one conversion of the whole vector, so LLVM makes one instruction.
+        // A float saturates on its way to an integer, which takes more than one operation.
+        if !src_vec.elem().is_float() && *elem != ElementType::USize {
+            let op =
+                crate::codegen::flat::cast_op(src_vec.elem(), elem).ok_or(crate::emitter_gap!())?;
+            let n = if op.is_empty() {
+                a.to_string()
+            } else {
+                let n = format!("%v{idx}");
+                self.body += &format!("  {n} = {op} {a} : {src_vec} to {dst_vec}\n");
+                n
+            };
+            self.names[idx] = n;
+            self.vec_of[idx] = Some(dst_vec.clone());
+            return Ok(());
+        }
         let from = mlir_scalar(src_vec.elem()).ok_or(crate::emitter_gap!())?;
         let to = mlir_scalar(elem).ok_or(crate::emitter_gap!())?;
         let mut result: Option<String> = None;
