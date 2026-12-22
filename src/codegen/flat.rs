@@ -158,7 +158,7 @@ fn float_bits(e: &ElementType) -> Option<u32> {
 /// The `arith` conversion op for a scalar `as` cast (#214), or `Some("")` when the cast is a no-op
 /// (same MLIR type — e.g. `i32 as u32`, which only reinterprets signedness). `None` declines an
 /// unsupported pair. Signedness of the *integer* side selects the sign-aware op.
-fn cast_op(src: &ElementType, tgt: &ElementType) -> Option<&'static str> {
+pub(crate) fn cast_op(src: &ElementType, tgt: &ElementType) -> Option<&'static str> {
     if mlir_scalar(src)? == mlir_scalar(tgt)? {
         return Some(""); // same underlying type -> reinterpret, no op
     }
