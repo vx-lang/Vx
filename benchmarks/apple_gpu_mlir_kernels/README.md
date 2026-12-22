@@ -12,6 +12,8 @@ its Qwen3-Coder-30B-A3B app.
 |---|---|
 | `expert_product_q4.vx` | The expert product with 4-bit weights (Q4_0): 4096 tokens in tiles of 32, 128 experts of 1536 x 2048. It keeps `acc` in `Memory::REG` across the group loop and compares 16 sampled elements and the last corner with a CPU reference. |
 | `flash_attention.vx` | Flash attention for a chunk of 512 tokens at positions 0, 1536 and 7680. It has 32 query heads, 4 heads of K and V, and 128 elements a head. It keeps `o` and `qk` in `Memory::REG`, copies `qk` out to shared memory, and compares 16 sampled rows with attention computed on the CPU. |
+| `expert_product_q4_mlir.vx` | Earlier `mlir!` baseline for the expert product (plus the older shared-memory Vx kernel), kept here to re-measure the gap until #3552 lands. |
+| `flash_attention_mlir.vx` | Earlier `mlir!` baseline for flash attention, kept here to re-measure the gap until #3552 lands. |
 
 ## Running
 
