@@ -350,6 +350,12 @@ macro_rules stamp_signed_int {
         return self.abs();
       }
 
+      /// The absolute value as the unsigned type. Never overflows: the
+      /// signed minimum gives the value one past the signed maximum.
+      pub fn unsigned_abs(self : $t) -> $ut {
+        return self.wrapping_abs().cast_unsigned();
+      }
+
       /// The negation, held at the largest value for the smallest.
       pub fn saturating_neg(self : $t) -> $t {
         if self == self.min_value() {
