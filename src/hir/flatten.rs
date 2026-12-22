@@ -9552,7 +9552,8 @@ pub(crate) fn binds_name(stmts: &[Statement], name: &Symbol) -> bool {
             crate::syntax::Pattern::EnumVariant {
                 payload: Some(parts),
                 ..
-            } => parts.iter().any(|p| in_pattern(p, name)),
+            }
+            | crate::syntax::Pattern::Tuple(parts) => parts.iter().any(|p| in_pattern(p, name)),
             _ => false,
         }
     }
