@@ -236,7 +236,6 @@ struct TrafficSnapshot {
     program_graphs: ListSnapshot<crate::report::FnProgramGraph>,
     route_functions: ListSnapshot<String>,
     placed_locals: HashMap<crate::syntax::LocalId, crate::hir::check::program_graph::PlacedLocal>,
-    placed_without_id: HashSet<String>,
 }
 
 impl TrafficSnapshot {
@@ -262,7 +261,6 @@ impl TrafficSnapshot {
             program_graphs,
             route_functions,
             placed_locals,
-            placed_without_id,
         } = traffic;
         Self {
             staging_routes: ListSnapshot::capture(
@@ -297,7 +295,6 @@ impl TrafficSnapshot {
                 before.map(|b| &b.route_functions),
             ),
             placed_locals: placed_locals.clone(),
-            placed_without_id: placed_without_id.clone(),
         }
     }
 
@@ -323,7 +320,6 @@ impl TrafficSnapshot {
             program_graphs,
             route_functions,
             placed_locals,
-            placed_without_id,
         } = self;
         staging_routes.restore(&mut traffic.staging_routes);
         resident_sets.restore(&mut traffic.resident_sets);
@@ -345,7 +341,6 @@ impl TrafficSnapshot {
         program_graphs.restore(&mut traffic.program_graphs);
         route_functions.restore(&mut traffic.route_functions);
         traffic.placed_locals = placed_locals;
-        traffic.placed_without_id = placed_without_id;
     }
 }
 
@@ -488,6 +483,8 @@ impl<'a> TypeChecker<'a> {
             closure_copies,
             let_closure,
             checking_assign_lhs,
+            // One check sets and clears it, so a snapshot needs no copy.
+            range_can_be_here: _,
             borrowed_name,
             whole_value_name,
             checking_field_base,

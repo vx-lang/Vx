@@ -1264,9 +1264,6 @@ pub struct TrafficState {
     /// function.
     pub(crate) placed_locals:
         HashMap<crate::syntax::LocalId, crate::hir::check::program_graph::PlacedLocal>,
-    /// The names of the variables of the current function that hold a placed tensor but have
-    /// no local ID. Reset per function.
-    pub(crate) placed_without_id: HashSet<String>,
 }
 
 /// A resolved call, recorded where the checker resolves it: who is called, from inside which

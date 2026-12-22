@@ -1,0 +1,132 @@
+//===- ensures_about_a_mut_argument_after_the_call.vx - Vx Compiler --*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc -j 2 %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: 0 0 0 0 8 3
+//
+// After a call, the caller knows each `ensures` of the callee about a value that the callee
+// changes through a `&mut` parameter. The place that the caller passed takes the place of the
+// parameter. Each function proves its own `ensures` from such a fact:
+// - `after_fill`: a `&mut` parameter, passed on as `fill(c)`.
+// - `fill_a_local`: a local variable, passed as `&mut c`.
+// - `fill_a_field`: a field, passed as `&mut h.counter`.
+// - `through_a_method`: a method with `self : &mut Counter`.
+// - `a_tensor`: the `ensures` of `set_small` gives the `requires` of `plus_5`.
+// - `a_tensor_at_any_index`: the `ensures` of `set_small_256` bounds `f[k]`, at an index that is
+//   not a constant.
+
+import core::iter;
+
+struct Counter {
+  n : i32,
+  cap : i32,
+}
+
+struct Holder {
+  counter : Counter,
+  tag : i32,
+}
+
+fn fill(c : &mut Counter) -> void
+ensures c.n == c.cap {
+  c.n = c.cap;
+}
+
+impl Counter {
+  fn fill_up(self : &mut Counter) -> void
+  ensures self.n == self.cap {
+    self.n = self.cap;
+  }
+}
+
+fn after_fill(c : &mut Counter) -> i32
+ensures return == 0 {
+  fill(c);
+  return c.n - c.cap;
+}
+
+fn fill_a_local() -> i32
+ensures return == 0 {
+  let mut c = Counter {
+    n : 1, cap : 5
+  };
+  fill(&mut c);
+  return c.n - c.cap;
+}
+
+fn fill_a_field() -> i32
+ensures return == 0 {
+  let mut h = Holder {
+    counter : Counter {
+      n : 1, cap : 5
+    }, tag : 7
+  };
+  fill(&mut h.counter);
+  return h.counter.n - h.counter.cap;
+}
+
+fn through_a_method(c : &mut Counter) -> i32
+ensures return == 0 {
+  c.fill_up();
+  return c.n - c.cap;
+}
+
+// Each element of `f` gets 3.
+fn set_small(f : &mut Tensor<i16, [8]>) -> void
+ensures range(0, 8).all(| i : i64 | 0i16 <= f[i as usize] && f[i as usize] < 4i16) {
+  for i in 0..8
+  invariant range(0, i as i64).all(| x : i64 | 0i16 <= f[x as usize] && f[x as usize] < 4i16) {
+    f[i] = 3i16;
+  }
+  return;
+}
+
+fn plus_5(f : &Tensor<i16, [8]>) -> i16
+requires f[5] < 4i16
+ensures return < 9i16 {
+  return f[5] + 5i16;
+}
+
+fn a_tensor() -> i16
+ensures return < 9i16 {
+  let mut f : Tensor<i16, [8]> = Tensor<i16, [8]>::new();
+  set_small(&mut f);
+  return plus_5(&f);
+}
+
+// `set_small` for 256 elements.
+fn set_small_256(f : &mut Tensor<i16, [256]>) -> void
+ensures range(0, 256).all(| i : i64 | 0i16 <= f[i as usize] && f[i as usize] < 4i16) {
+  for i in 0..256
+  invariant range(0, i as i64).all(| x : i64 | 0i16 <= f[x as usize] && f[x as usize] < 4i16) {
+    f[i] = 3i16;
+  }
+  return;
+}
+
+fn a_tensor_at_any_index(k : usize) -> i16
+requires k < 256
+ensures return < 4i16 {
+  let mut f : Tensor<i16, [256]> = Tensor<i16, [256]>::new();
+  set_small_256(&mut f);
+  return f[k];
+}
+
+fn main() -> i32 {
+  let mut c = Counter {
+    n : 1, cap : 5
+  };
+  let a = after_fill(&mut c);
+  let mut d = Counter {
+    n : 2, cap : 6
+  };
+  let m = through_a_method(&mut d);
+  println!("{} {} {} {} {} {}", a, fill_a_local(), fill_a_field(), m, a_tensor(),
+           a_tensor_at_any_index(200));
+  return 0;
+}

@@ -11,7 +11,9 @@
 // names its route.
 //
 // The same holds when a `transfer` or a call that returns a placed tensor gives a field of a
-// struct. The graph does not follow fields, so those functions get no edges either.
+// struct, or when a call returns a `&mut` reference to a placed tensor (concrete or generic).
+// A later write through that reference would not reach the caller buffer's producers, so those
+// functions get no edges either.
 //
 // RUN: vxc %s --action emit-mlir -o /dev/null --diagnostics-json 2>/dev/null | FileCheck %s
 // CHECK: "program_graph": [
@@ -34,6 +36,26 @@
 // CHECK-NEXT: "edges": null,
 // CHECK-NEXT: "loops": [],
 // CHECK-NEXT: "edges_absent_reason": "host code reads a placed tensor in a struct field"
+// CHECK: "function": "call_returning_mut_ref",
+// CHECK-NEXT: "nodes": [
+// CHECK-NEXT: {"id": 0, "kind": "transfer", "space": "HBM", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "route_index": {{[0-9]+}}},
+// CHECK-NEXT: {"id": 1, "kind": "call", "topology": "{{[^"]+}}", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "callee": "pick"},
+// CHECK-NEXT: {"id": 2, "kind": "spawn", "topology": "Device", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "spawn_region_index": {{[0-9]+}}, "route_indices": []},
+// CHECK-NEXT: {"id": 3, "kind": "transfer", "space": "CPU_DRAM", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "route_index": {{[0-9]+}}}
+// CHECK-NEXT: ],
+// CHECK-NEXT: "edges": null,
+// CHECK-NEXT: "loops": [],
+// CHECK-NEXT: "edges_absent_reason": "a call returns a `&mut` reference to a placed tensor"
+// CHECK: "function": "generic_call_returning_mut_ref",
+// CHECK-NEXT: "nodes": [
+// CHECK-NEXT: {"id": 0, "kind": "transfer", "space": "HBM", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "route_index": {{[0-9]+}}},
+// CHECK-NEXT: {"id": 1, "kind": "call", "topology": "{{[^"]+}}", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "callee": "{{pick_any.*}}"},
+// CHECK-NEXT: {"id": 2, "kind": "spawn", "topology": "Device", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "spawn_region_index": {{[0-9]+}}, "route_indices": []},
+// CHECK-NEXT: {"id": 3, "kind": "transfer", "space": "CPU_DRAM", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "route_index": {{[0-9]+}}}
+// CHECK-NEXT: ],
+// CHECK-NEXT: "edges": null,
+// CHECK-NEXT: "loops": [],
+// CHECK-NEXT: "edges_absent_reason": "a call returns a `&mut` reference to a placed tensor"
 
 Memory CPU_DRAM {}
 
@@ -55,6 +77,8 @@ fn main() -> i32 {
   let first = back[0];
   let _t = transfer_into_a_field();
   let _c = call_into_a_field();
+  let _m = call_returning_mut_ref();
+  let _g = generic_call_returning_mut_ref();
   return first as i32;
 }
 
@@ -77,5 +101,37 @@ fn call_into_a_field() -> i32 {
   let _w = Holder {
     t: make()
   };
+  return 0;
+}
+
+fn pick(x : &mut Tensor<f32, [4], Memory::HBM>) -> &mut Tensor<f32, [4], Memory::HBM> {
+  return x;
+}
+
+fn call_returning_mut_ref() -> i32 {
+  let mut x = transfer(Tensor<f32, [4]>::fill(1.0), Memory::HBM);
+  let r = pick(&mut x);
+  spawn on(Topology::Device) {
+    for i in 0..4 {
+      r[i] = r[i] * 2.0;
+    }
+  }
+  let _back = transfer(x, Memory::CPU_DRAM);
+  return 0;
+}
+
+fn pick_any<T>(x : &mut T) -> &mut T {
+  return x;
+}
+
+fn generic_call_returning_mut_ref() -> i32 {
+  let mut x = transfer(Tensor<f32, [4]>::fill(1.0), Memory::HBM);
+  let r = pick_any(&mut x);
+  spawn on(Topology::Device) {
+    for i in 0..4 {
+      r[i] = r[i] * 2.0;
+    }
+  }
+  let _back = transfer(x, Memory::CPU_DRAM);
   return 0;
 }

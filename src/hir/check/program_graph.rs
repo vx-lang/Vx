@@ -170,8 +170,6 @@ struct Walk<'w, 't> {
     tc: &'w TypeChecker<'t>,
     function: String,
     return_type: Type,
-    /// The names of the variables of the function that hold a placed tensor.
-    placed_names: BTreeSet<String>,
     nodes: Vec<GraphNode>,
     edges: BTreeMap<(NodeId, NodeId, BufferId), GraphEdge>,
     loops: Vec<GraphLoop>,
@@ -200,23 +198,19 @@ struct Walk<'w, 't> {
 }
 
 impl TypeChecker<'_> {
-    /// Records whether the variable `name` holds a placed tensor. Called for each variable the
-    /// checker declares.
-    pub(crate) fn note_placed_local(&mut self, name: &str, ty: &Type, local: Option<LocalId>) {
+    /// Records whether `local` holds a placed tensor. Called for each variable the checker
+    /// declares.
+    pub(crate) fn note_placed_local(&mut self, ty: &Type, local: LocalId) {
         if !self.traffic.build_program_graphs {
             return;
         }
-        match (self.placed_local_of(ty), local) {
-            (Some(placed), Some(local)) => {
+        match self.placed_local_of(ty) {
+            Some(placed) => {
                 self.traffic.placed_locals.insert(local, placed);
             }
-            (Some(_), None) => {
-                self.traffic.placed_without_id.insert(name.to_string());
-            }
-            (None, Some(local)) => {
+            None => {
                 self.traffic.placed_locals.remove(&local);
             }
-            (None, None) => {}
         }
     }
 
@@ -252,18 +246,10 @@ impl TypeChecker<'_> {
 
     /// Builds the program graph of `func`, which the checker has just finished.
     pub(crate) fn build_program_graph(&self, func: &Function) -> FnProgramGraph {
-        let mut placed_names: BTreeSet<String> =
-            self.traffic.placed_without_id.iter().cloned().collect();
-        for local in self.traffic.placed_locals.keys() {
-            if let Some(info) = func.locals.get(local.0 as usize) {
-                placed_names.insert(info.name.to_string());
-            }
-        }
         let mut walk = Walk {
             tc: self,
             function: func.name.to_string(),
             return_type: func.return_type.clone(),
-            placed_names,
             nodes: Vec::new(),
             edges: BTreeMap::new(),
             loops: Vec::new(),
@@ -299,12 +285,16 @@ impl Walk<'_, '_> {
         self.tc.traffic.placed_locals.get(&local)
     }
 
+    fn has_placed_locals(&self) -> bool {
+        !self.tc.traffic.placed_locals.is_empty()
+    }
+
     fn function_body(&mut self, func: &Function) {
         let mut out_params = Vec::new();
         for (i, (name, ty)) in func.params.iter().enumerate() {
-            let Some(local) = func.param_local(i) else {
-                continue;
-            };
+            let local = func
+                .param_local(i)
+                .expect("the locals of the function are numbered");
             let Some(placed) = self.placed(local).cloned() else {
                 continue;
             };
@@ -626,19 +616,7 @@ impl Walk<'_, '_> {
     fn stmt(&mut self, s: &Statement) {
         match s {
             Statement::LetDecl(l) => {
-                let Some(local) = l.local else {
-                    if self.placed_names.contains(l.name.as_ref())
-                        && self.tc.traffic.placed_without_id.contains(l.name.as_ref())
-                    {
-                        self.refuse(format!(
-                            "the variable `{}` holds a placed tensor but has no local ID",
-                            l.name
-                        ));
-                    }
-                    let v = self.eval(&l.expr);
-                    self.drop_value(v, "a variable that the graph cannot follow");
-                    return;
-                };
+                let local = l.local.expect("every `let` has a local ID");
                 self.bind(local, l.name.as_ref(), &l.expr, l.span);
             }
             Statement::Assign(a) => match &a.lhs {
@@ -695,7 +673,7 @@ impl Walk<'_, '_> {
                 self.reachable = false;
             }
             Statement::MacroCall(_) => {
-                if !self.placed_names.is_empty() {
+                if self.has_placed_locals() {
                     self.refuse("a macro call that the graph cannot read");
                 }
             }
@@ -714,10 +692,16 @@ impl Walk<'_, '_> {
         let bufs: BTreeSet<BufferId> = if !v.reads.is_empty() {
             v.reads.iter().map(|&(_, b, _)| b).collect()
         } else if let Some(node) = v.made_by {
+            if placed.mut_ref {
+                self.refuse("a call returns a `&mut` reference to a placed tensor");
+            }
             let b = self.new_buffer(name, &placed, span);
             self.produce(b, node);
             BTreeSet::from([b])
         } else {
+            if placed.mut_ref {
+                self.refuse("a call returns a `&mut` reference to a placed tensor");
+            }
             match self.made_without_inputs(init, name, &placed, span) {
                 Some(b) => BTreeSet::from([b]),
                 None => return,
@@ -801,6 +785,9 @@ impl Walk<'_, '_> {
             if let (true, Some(node)) = (reads.is_empty(), v.made_by) {
                 // A call or a region that makes the returned value directly.
                 if let Some(placed) = self.tc.placed_local_of(&self.return_type) {
+                    if placed.mut_ref {
+                        self.refuse("a call returns a `&mut` reference to a placed tensor");
+                    }
                     let b = self.new_buffer("", &placed, span);
                     self.produce(b, node);
                     reads.push((None, b, false));
@@ -872,16 +859,15 @@ impl Walk<'_, '_> {
         let mut found = false;
         crate::syntax::expr::visit_expr(e, &mut |x| match x {
             Expr::Identifier(id) => {
-                found |= match id.local {
-                    Some(l) => self.placed(l).is_some() || self.state.vars.contains_key(&l),
-                    None => self.placed_names.contains(id.name.as_ref()),
-                };
+                found |= id
+                    .local
+                    .is_some_and(|l| self.placed(l).is_some() || self.state.vars.contains_key(&l));
             }
             Expr::Transfer(_) | Expr::SpawnOn(_) => found = true,
             Expr::FunctionCall(c) => {
                 found |= matches!(self.call_result(c), CallResult::Placed { .. });
             }
-            Expr::MacroCall(_) => found |= !self.placed_names.is_empty(),
+            Expr::MacroCall(_) => found |= self.has_placed_locals(),
             _ => {}
         });
         found
@@ -890,8 +876,11 @@ impl Walk<'_, '_> {
     /// The placed buffers `e` gives. Creates the nodes of the steps inside it.
     fn eval(&mut self, e: &Expr) -> Value {
         match e {
-            Expr::Identifier(id) => match id.local {
-                Some(l) => match self.state.vars.get(&l) {
+            Expr::Identifier(id) => {
+                let Some(l) = id.local else {
+                    return Value::default();
+                };
+                match self.state.vars.get(&l) {
                     Some(bufs) => Value {
                         reads: bufs.iter().map(|&b| (Some(l), b, bufs.len() > 1)).collect(),
                         made_by: None,
@@ -906,17 +895,8 @@ impl Walk<'_, '_> {
                         }
                         Value::default()
                     }
-                },
-                None => {
-                    if self.placed_names.contains(id.name.as_ref()) {
-                        self.refuse(format!(
-                            "a use of the placed variable `{}` has no local ID",
-                            id.name
-                        ));
-                    }
-                    Value::default()
                 }
-            },
+            }
             Expr::Borrow(b) => self.eval(&b.expr),
             Expr::Transfer(t) => self.transfer(t),
             Expr::SpawnOn(s) => self.spawn(s),
@@ -1395,6 +1375,15 @@ impl Walk<'_, '_> {
             self.write(b, node, true);
         }
         match gives {
+            Some(Some(placed)) if placed.mut_ref => {
+                // A returned `&mut` names a caller buffer, so later writes through it would not
+                // reach that buffer's producers.
+                self.refuse("a call returns a `&mut` reference to a placed tensor");
+                Value {
+                    reads: Vec::new(),
+                    made_by: Some(node),
+                }
+            }
             Some(Some(placed)) => {
                 let b = self.new_buffer("", &placed, c.span);
                 self.produce(b, node);
@@ -1485,24 +1474,15 @@ impl Walk<'_, '_> {
     /// `id` names no buffer from outside the region. Gives up when it is still a placed
     /// variable from outside the region: the graph did not see where it got its value.
     fn refuse_unseen(&mut self, id: &IdentifierExpr, region: &RegionUse) {
-        match id.local {
-            None => {
-                if self.placed_names.contains(id.name.as_ref()) {
-                    self.refuse(format!(
-                        "a use of the placed variable `{}` has no local ID",
-                        id.name
-                    ));
-                }
-            }
-            Some(l) => {
-                if self.placed(l).is_some() && !region.locals.contains(&l) {
-                    self.refuse(format!(
-                        "the placed variable `{}` in a `spawn` region gets its value where the \
-                         graph cannot see it",
-                        id.name
-                    ));
-                }
-            }
+        let Some(l) = id.local else {
+            return;
+        };
+        if self.placed(l).is_some() && !region.locals.contains(&l) {
+            self.refuse(format!(
+                "the placed variable `{}` in a `spawn` region gets its value where the \
+                 graph cannot see it",
+                id.name
+            ));
         }
     }
 
@@ -1510,9 +1490,8 @@ impl Walk<'_, '_> {
         for s in stmts {
             match s {
                 Statement::LetDecl(l) => {
-                    if let Some(local) = l.local {
-                        region.locals.insert(local);
-                    }
+                    let local = l.local.expect("every `let` has a local ID");
+                    region.locals.insert(local);
                     let is_view = self.tc.borrow.view_owners_by_let.contains_key(&l.span)
                         || matches!(
                             crate::syntax::bare_unsafe_value(&l.expr),
@@ -1530,12 +1509,9 @@ impl Walk<'_, '_> {
                              follow",
                         ),
                         Some(owners) if owners.is_empty() => {}
-                        Some(owners) => match l.local {
-                            Some(local) => {
-                                region.views.insert(local, owners);
-                            }
-                            None => self.refuse("a view inside a `spawn` region has no local ID"),
-                        },
+                        Some(owners) => {
+                            region.views.insert(local, owners);
+                        }
                     }
                 }
                 Statement::Assign(a) => {
@@ -1569,7 +1545,7 @@ impl Walk<'_, '_> {
                     region.depth -= 1;
                 }
                 Statement::MacroCall(_) => {
-                    if !self.placed_names.is_empty() {
+                    if self.has_placed_locals() {
                         self.refuse("a macro call inside a `spawn` region");
                     }
                 }
