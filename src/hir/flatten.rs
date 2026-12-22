@@ -1329,6 +1329,15 @@ impl<'r> Lowerer<'r> {
         lowered
     }
 
+    /// Lower a block's last expression. The drops that wait for its value stay queued: a
+    /// statement inside the expression, in an `if` for example, must not run them.
+    fn lower_block_value(&mut self, e: &Expr) -> Lowered<Val> {
+        let waiting = std::mem::take(&mut self.queued_drops);
+        let lowered = self.lower_expr(e);
+        self.queued_drops.extend(waiting);
+        lowered
+    }
+
     /// Lower a block's statements, with `scoped`'s rule for the names it declares.
     fn lower_block(&mut self, stmts: &[Statement]) -> Lowered<()> {
         self.scoped(|me| {
@@ -2332,11 +2341,7 @@ impl<'r> Lowerer<'r> {
                 }
                 match u.ret.as_deref() {
                     Some(e) => {
-                        // The drops waiting for the value. A statement inside the value, in an
-                        // `if` for example, must not run them.
-                        let waiting = std::mem::take(&mut me.queued_drops);
-                        let v = me.lower_expr(e)?;
-                        me.queued_drops.extend(waiting);
+                        let v = me.lower_block_value(e)?;
                         me.run_queued_drops()?;
                         Ok(v)
                     }
@@ -4228,7 +4233,7 @@ impl<'r> Lowerer<'r> {
             if i + 1 == n {
                 if let Statement::ExprStmt(es) = s {
                     if !es.has_semi {
-                        let mut v = self.lower_expr(&es.expr)?;
+                        let mut v = self.lower_block_value(&es.expr)?;
                         // Construction gives an address. Store the struct value, not its address.
                         if construction_tail(&es.expr) && matches!(v.ty, LoweredTy::Aggregate(_)) {
                             v = self.emit_typed(
@@ -5422,9 +5427,7 @@ impl<'r> Lowerer<'r> {
             // The value of a block that can fail goes to its slot, as the value of a branch does.
             Some(tail) if tail_slot.is_some() && !self.block_terminated() => {
                 let slot = tail_slot.expect("matched above");
-                let waiting = std::mem::take(&mut self.queued_drops);
-                let mut v = self.lower_expr(tail)?;
-                self.queued_drops.extend(waiting);
+                let mut v = self.lower_block_value(tail)?;
                 if construction_tail(tail) && matches!(v.ty, LoweredTy::Aggregate(_)) {
                     v = self.emit_typed(Opcode::SlotLoad, v.reg, Register(0), v.ty.clone(), 0);
                 }
