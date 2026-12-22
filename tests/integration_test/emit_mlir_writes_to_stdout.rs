@@ -13,7 +13,7 @@
 //===----------------------------------------------------------------------===//
 
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 const PROGRAM: &str = "fn add_one(x: i32) -> i32 {
   return x + 1;
@@ -86,17 +86,15 @@ fn emit_mlir_writes_the_whole_module() {
 fn emit_mlir_to_a_closed_pipe_reports_an_error() {
     let file = program_file("emit_mlir_to_a_closed_pipe_reports_an_error");
     for args in CASES {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_vxc"))
+        // Close the read end of the pipe before vxc starts, so its first write finds no reader.
+        let (reader, writer) = std::io::pipe().expect("make a pipe");
+        drop(reader);
+        let out = Command::new(env!("CARGO_BIN_EXE_vxc"))
             .arg(&file)
             .args(args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("start vxc");
-        // Close the read end of the pipe now. vxc compiles the program before it writes, so its
-        // first write finds no reader.
-        drop(child.stdout.take());
-        let out = child.wait_with_output().expect("wait for vxc");
+            .stdout(writer)
+            .output()
+            .expect("run vxc");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
             !out.status.success(),
