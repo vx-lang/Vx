@@ -1,0 +1,53 @@
+//===- a_cast_of_integer_vector_lanes_is_one_vector_operation.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A cast of a vector of integers is one `sext`, `zext` or `trunc` of the whole vector in LLVM IR,
+// with no read of each lane. So the high half of 16 products of `i16` lanes is two casts, one
+// multiply, one shift and one cast back, which AVX2 does in one `vpmulhw`. Both code generators
+// make the same IR.
+//
+// RUN: vxc %s -O3 --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | opt -passes='default<O3>' -S | FileCheck %s
+// RUN: vxc %s -O3 --legacy-codegen --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | opt -passes='default<O3>' -S | FileCheck %s
+// CHECK-LABEL: define {{.*}} @widen_unsigned(
+// CHECK-NEXT: zext <8 x i16> %{{[0-9]+}} to <8 x i32>
+// CHECK-NEXT: ret <8 x i32>
+// CHECK-LABEL: define {{.*}} @narrow(
+// CHECK-NEXT: trunc <8 x i32> %{{[0-9]+}} to <8 x i16>
+// CHECK-NEXT: ret <8 x i16>
+// CHECK-LABEL: define {{.*}} @mulhi(
+// CHECK-NEXT: sext <16 x i16> %{{[0-9]+}} to <16 x i32>
+// CHECK-NEXT: sext <16 x i16> %{{[0-9]+}} to <16 x i32>
+// CHECK-NEXT: mul nsw <16 x i32>
+// CHECK-NEXT: lshr <16 x i32>
+// CHECK-NEXT: trunc nuw <16 x i32> %{{[0-9]+}} to <16 x i16>
+// CHECK-NEXT: ret <16 x i16>
+
+import core::simd;
+
+// The high 16 bits of each 32-bit product of two lanes.
+pub fn mulhi(a : <16 x i16>, b : <16 x i16>) -> <16 x i16> {
+  let p = (a as i32) * (b as i32);
+  let s : <16 x i32> = splat(16);
+  return (p >> s) as i16;
+}
+
+pub fn widen_unsigned(a : <8 x u16>) -> <8 x u32> {
+  return a as u32;
+}
+
+pub fn narrow(a : <8 x i32>) -> <8 x i16> {
+  return a as i16;
+}
+
+fn main() -> i32 {
+  let a : <16 x i16> = splat(3329i16);
+  let b : <16 x i16> = splat(-20000i16);
+  let u : <8 x u16> = splat(65535u16);
+  let w : <8 x i32> = splat(70000i32);
+  println!("{} {} {}", mulhi(a, b)[0], widen_unsigned(u)[0], narrow(w)[0]);
+  return 0;
+}

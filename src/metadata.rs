@@ -2150,10 +2150,11 @@ mod tests {
     #[test]
     fn registry_interface_round_trips_a_flat_hir_body() {
         use std::sync::Arc;
-        let m = parse_and_resolve(
+        let mut m = parse_and_resolve(
             "crate::m",
             "fn add(a: i32, b: i32) -> i32 { return a + b; }",
         );
+        crate::syntax::locals::number_locals_in(&mut m);
         let mut reg =
             crate::pipeline::build_frozen_registry(std::slice::from_ref(&m)).expect("acyclic");
 
