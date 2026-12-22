@@ -1201,6 +1201,7 @@ impl<'a> TypeChecker<'a> {
         self.borrow
             .bound_behind_ref
             .push(std::collections::HashSet::new());
+        self.borrow.views.push(std::collections::HashMap::new());
         self.consteval.env.push(Default::default());
     }
 
@@ -1226,6 +1227,7 @@ impl<'a> TypeChecker<'a> {
         self.borrow
             .bound_behind_ref
             .push(std::collections::HashSet::new());
+        self.borrow.views.push(std::collections::HashMap::new());
         self.consteval.env.push(Default::default());
     }
 
@@ -1251,6 +1253,7 @@ impl<'a> TypeChecker<'a> {
         self.borrow.moved_vars.pop();
         self.borrow.mutable_vars.pop();
         self.borrow.bound_behind_ref.pop();
+        self.borrow.views.pop();
         self.consteval.env.pop();
         self.literal_typed_lets.retain(|_, d| *d + 1 < depth);
         self.string_literal_lets.retain(|_, (d, _)| *d + 1 < depth);
@@ -1445,6 +1448,9 @@ impl<'a> TypeChecker<'a> {
         }
         if let Some(bound) = self.borrow.bound_behind_ref.last_mut() {
             bound.remove(&name);
+        }
+        if let Some(views) = self.borrow.views.last_mut() {
+            views.remove(name.as_str());
         }
         // Nor do the facts about the old one, such as an outer `y == 1` under `Some(y)`.
         self.forget_value_facts_about(&name);
@@ -2665,6 +2671,7 @@ impl<'a> TypeChecker<'a> {
         let outer_no_drop_note = std::mem::take(&mut self.borrow.moved_without_a_drop_note);
         let outer_mutable = self.borrow.mutable_vars.split_off(1);
         let outer_bound = self.borrow.bound_behind_ref.split_off(1);
+        let outer_views = self.borrow.views.split_off(1);
         let outer_consteval = self.consteval.env.split_off(1);
         // Nor is the body inside a closure of the caller, so its variables are not captures.
         let outer_closure_depths = std::mem::take(&mut self.mono.closure_depths);
@@ -2710,7 +2717,7 @@ impl<'a> TypeChecker<'a> {
         let prev_ended_by_assignment = std::mem::take(&mut self.borrow.ended_by_assignment);
         let prev_store_target_vars = std::mem::take(&mut self.borrow.store_target_vars);
         let prev_field_values = std::mem::take(&mut self.borrow.field_values);
-        let prev_views = std::mem::take(&mut self.borrow.views);
+        let prev_expr_tails = std::mem::take(&mut self.borrow.expr_tails);
         let prev_foreign_views = std::mem::take(&mut self.borrow.foreign_views);
         let prev_const_views = std::mem::take(&mut self.borrow.const_views);
         let prev_refs_to_broadcasts = std::mem::take(&mut self.borrow.refs_to_broadcasts);
@@ -2946,6 +2953,7 @@ impl<'a> TypeChecker<'a> {
         self.borrow.moved_without_a_drop_note = outer_no_drop_note;
         self.borrow.mutable_vars.extend(outer_mutable);
         self.borrow.bound_behind_ref.extend(outer_bound);
+        self.borrow.views.extend(outer_views);
         self.consteval.env.extend(outer_consteval);
         self.mono.closure_depths = outer_closure_depths;
         self.mono.closure_captures_stack = outer_captures;
@@ -2978,7 +2986,7 @@ impl<'a> TypeChecker<'a> {
         self.borrow.ended_by_assignment = prev_ended_by_assignment;
         self.borrow.store_target_vars = prev_store_target_vars;
         self.borrow.field_values = prev_field_values;
-        self.borrow.views = prev_views;
+        self.borrow.expr_tails = prev_expr_tails;
         self.borrow.foreign_views = prev_foreign_views;
         self.borrow.const_views = prev_const_views;
         self.borrow.refs_to_broadcasts = prev_refs_to_broadcasts;

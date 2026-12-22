@@ -930,6 +930,8 @@ impl<'a> TypeChecker<'a> {
             }
             self.consteval.uncertain_branch_depth -= uncertain;
         }
+        let mut branch_tail = crate::hir::check::views::ExprTailSummary::default();
+        self.capture_block_tail(&if_expr.then_block, &then_ty, &mut branch_tail);
         self.pop_branch_scope(&if_expr.then_block);
         let then_ends = self.no_path_reaches_the_end(&if_expr.then_block, false);
         self.record_loop_branch_next(then_ends);
@@ -973,6 +975,7 @@ impl<'a> TypeChecker<'a> {
                     }
                     self.consteval.uncertain_branch_depth -= uncertain;
                 }
+                self.capture_block_tail(else_b, &else_ty, &mut branch_tail);
                 self.pop_branch_scope(else_b);
                 if named {
                     self.pointer_branches.pop();
@@ -1051,6 +1054,7 @@ impl<'a> TypeChecker<'a> {
                 then_ty = Type::Struct("void".into(), None);
             }
         }
+        self.record_expr_tail_summary(if_expr.span, branch_tail);
         let else_facts = self.consteval.constraints.split_off(facts_before);
         let pointers_else = std::mem::take(&mut self.pointer_facts);
         // When one branch ends early, the code after the `if` is reached only through the other,
@@ -1356,11 +1360,14 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// Whether `pattern`, matched against a value of type `ty`, takes a part that has to move:
-    /// it binds a name to something linear that is not `Copy`. The names get their types as
-    /// in `bind_pattern_variables`.
+    /// it binds a name to something linear that is not `Copy`, or to a `&mut`, which a copy
+    /// would duplicate. The names get their types as in `bind_pattern_variables`.
     fn pattern_moves(&mut self, pattern: &Pattern, ty: &Type) -> bool {
         match pattern {
-            Pattern::Identifier(_, _) => ty.is_linear() && !self.is_copy(ty),
+            Pattern::Identifier(_, _) => {
+                ty.is_linear() && !self.is_copy(ty)
+                    || matches!(ty, Type::Borrow { is_mut: true, .. })
+            }
             Pattern::EnumVariant {
                 enum_name,
                 variant_name: variant,
@@ -1644,7 +1651,7 @@ impl<'a> TypeChecker<'a> {
             for (base, record) in scrutinee_borrows {
                 // `&r.f` with `r` a reference points where `r` points, which the copy above gives.
                 let through_a_reference =
-                    !record.path.is_empty() && self.is_reference_variable(base);
+                    !crate::hir::places::is_whole(&record.path) && self.is_reference_variable(base);
                 if base != &name && !through_a_reference {
                     self.borrow.record(
                         base,
@@ -1706,7 +1713,7 @@ impl<'a> TypeChecker<'a> {
             for (base, record) in scrutinee_borrows {
                 // `&r.f` with `r` a reference points where `r` points, which the copy above gives.
                 let through_a_reference =
-                    !record.path.is_empty() && self.is_reference_variable(base);
+                    !crate::hir::places::is_whole(&record.path) && self.is_reference_variable(base);
                 if base != &name && !through_a_reference {
                     self.borrow.record(
                         base,
@@ -2063,6 +2070,7 @@ impl<'a> TypeChecker<'a> {
                 let mut arms_that_can_end: Vec<Span> = Vec::new();
                 let uncertain = (arms.len() > 1) as u32;
                 let mut prev_arm_ended_early = false;
+                let mut arm_tail = crate::hir::check::views::ExprTailSummary::default();
                 if !arms.is_empty() {
                     self.record_loop_branch_start();
                 }
@@ -2202,6 +2210,7 @@ impl<'a> TypeChecker<'a> {
                     {
                         arms_that_can_end.push(arm.span);
                     }
+                    self.capture_block_tail(&arm.body, &arm_ty, &mut arm_tail);
                     self.pop_branch_scope(&arm.body);
                     self.pointer_branches.pop();
                     prev_arm_ended_early = self.no_path_reaches_the_end(&arm.body, false);
@@ -2277,6 +2286,7 @@ impl<'a> TypeChecker<'a> {
                 for arm in arm_borrows {
                     self.borrow.add_back_branch(arm);
                 }
+                self.record_expr_tail_summary(*match_span, arm_tail);
                 // With no `_` arm, the value may match no arm at all.
                 if !has_wildcard || values_after_arms.is_empty() {
                     values_after_arms.push(values_before);
@@ -2328,8 +2338,10 @@ impl<'a> TypeChecker<'a> {
                                 );
                             }
                         }
+                        // An `Unknown` scrutinee already has its error, a use after a move
+                        // say.
                         None => {
-                            if match_ty.is_some() {
+                            if match_ty.is_some() && expr_ty != Type::Unknown {
                                 self.errors.error_with_code(
                                     crate::diagnostic::DiagnosticCode::E3020,
                                     "this `match` produces a value but has no arm matching every \
@@ -2764,7 +2776,7 @@ impl<'a> TypeChecker<'a> {
                     span: e.span,
                 }));
 
-                let call_func = decl::Function {
+                let mut call_func = decl::Function {
                     locals: Vec::new(),
                     is_unsafe: false,
                     visibility: crate::gid::Visibility::Private,
@@ -2785,6 +2797,9 @@ impl<'a> TypeChecker<'a> {
                     file: self.errors.file.clone(),
                     package: None,
                 };
+                // The body holds the IDs of the function around the closure. A parallel compile
+                // does not check this function, so it gets its own IDs here.
+                crate::syntax::locals::number_locals(&mut call_func);
 
                 self.mono.functions.push((call_func, 0));
 
