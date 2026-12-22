@@ -11,10 +11,11 @@
 //! A write `v[i] = x` is a call of `set`, and the prover keeps the facts about the other elements
 //! and about `v.len`, as for a write of an element of a tensor. After `v.push(x)` and `v.pop()`,
 //! the prover knows the new `v.len` from the old one, and the facts about the elements stay.
+//! `v.as_mut_ptr()` takes `&mut self` and changes nothing, so all the facts about `v` stay.
 
 use super::super::*;
 use super::element_writes::{equal, logical, reads_only_the_fields_of};
-use super::raw::substitute_field;
+use super::raw::{field_path_through_derefs, substitute_field};
 use crate::hir::check_state::Fact;
 use crate::syntax::{BinaryOp, BinaryOpExpr, LogicalOp, MemberAccessExpr, NumberExpr};
 
@@ -27,13 +28,18 @@ pub(crate) enum VecChange {
     Push(crate::symbol::Symbol, Box<Expr>),
     /// `v.pop()`.
     Pop(crate::symbol::Symbol),
+    /// `v.as_mut_ptr()`, or `v.f.as_mut_ptr()` on a field, which changes nothing.
+    Address(crate::symbol::Symbol),
 }
 
 impl VecChange {
     /// The variable that the call changes.
     pub(crate) fn vec(&self) -> &crate::symbol::Symbol {
         match self {
-            VecChange::Set(v, ..) | VecChange::Push(v, _) | VecChange::Pop(v) => v,
+            VecChange::Set(v, ..)
+            | VecChange::Push(v, _)
+            | VecChange::Pop(v)
+            | VecChange::Address(v) => v,
         }
     }
 }
@@ -83,13 +89,17 @@ impl TypeChecker<'_> {
     }
 
     /// The change that `call` makes to a variable `v` of type `Vec`, when the prover follows it:
-    /// `v.set(i, x)`, `v.push(x)` or `v.pop()`.
+    /// `v.set(i, x)`, `v.push(x)`, `v.pop()` or `v.as_mut_ptr()`.
     pub(crate) fn vec_change(&self, call: &Expr) -> Option<VecChange> {
         if let Some((v, index, value)) = self.vec_element_write(call) {
             return Some(VecChange::Set(v, Box::new(index), Box::new(value)));
         }
         if let Some((v, [value])) = self.vec_method_call(call, "push") {
             return Some(VecChange::Push(v, Box::new(value.clone())));
+        }
+        if let Some((receiver, [])) = self.vec_method_receiver(call, "as_mut_ptr") {
+            let (v, _) = field_path_through_derefs(vec_place(receiver))?;
+            return Some(VecChange::Address(v));
         }
         match self.vec_method_call(call, "pop") {
             Some((v, [])) => Some(VecChange::Pop(v)),
@@ -105,19 +115,29 @@ impl TypeChecker<'_> {
         call: &'e Expr,
         method: &str,
     ) -> Option<(crate::symbol::Symbol, &'e [Expr])> {
-        let (receiver, args) = match call {
-            Expr::FunctionCall(c) if self.calls_a_vec_method(c, method) => c.args.split_first()?,
-            Expr::MethodCall(m)
-                if m.method_name.as_ref() == method && self.is_the_vec_of_std(&m.base) =>
-            {
-                (&*m.base, &m.args[..])
-            }
-            _ => return None,
-        };
+        let (receiver, args) = self.vec_method_receiver(call, method)?;
         let Expr::Identifier(v) = vec_place(receiver) else {
             return None;
         };
         Some((v.name.clone(), args))
+    }
+
+    /// The receiver and the other arguments of `call`, when it calls the method `method` of the
+    /// `Vec` of the standard library.
+    fn vec_method_receiver<'e>(
+        &self,
+        call: &'e Expr,
+        method: &str,
+    ) -> Option<(&'e Expr, &'e [Expr])> {
+        match call {
+            Expr::FunctionCall(c) if self.calls_a_vec_method(c, method) => c.args.split_first(),
+            Expr::MethodCall(m)
+                if m.method_name.as_ref() == method && self.is_the_vec_of_std(&m.base) =>
+            {
+                Some((&*m.base, &m.args[..]))
+            }
+            _ => None,
+        }
     }
 
     /// Whether `call` calls the method `method` of the `Vec` of the standard library.
