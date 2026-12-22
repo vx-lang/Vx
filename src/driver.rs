@@ -2686,7 +2686,12 @@ fn get_optimization_pipeline(
     let mut passes = vec![];
 
     if opt_level > 0 || llvm_lower {
-        // First, because a pass that rewrites with patterns folds every op that it visits. MLIR
+        // Before any pass can remove a view or a load that nothing reads, so that each one is
+        // checked. It runs again below for the ops that the lowering to standard dialects makes.
+        if bounds_checks {
+            passes.push("vx-check-tensor-indices".to_string());
+        }
+        // Next, because a pass that rewrites with patterns folds every op that it visits. MLIR
         // would fold a conversion of a constant to an fp8 or fp4 type with rules of its own:
         // it rounds `100 as f8e8m0` to the nearest value, 128, where `as f8e8m0` rounds down.
         passes.push("vx-expand-narrow-floats".to_string());
@@ -2707,7 +2712,8 @@ fn get_optimization_pipeline(
         passes.push("vx-remove-unseen-drop-scopes".to_string());
         // While `a @ b` is still one `linalg` op, and after the kernels got their labels.
         passes.push("vx-check-tensor-sizes".to_string());
-        // Before inlining, while each row of a tensor is still its own view.
+        // Before inlining, while each row of a tensor is still its own view. It checks only the
+        // ops that the first run did not see.
         if bounds_checks {
             passes.push("vx-check-tensor-indices".to_string());
         }

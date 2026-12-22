@@ -136,6 +136,17 @@ pub(crate) struct InvariantLoop {
     breaks: bool,
 }
 
+/// Pushes each part of the conjunction `e`, as `a`, `b` and `c` of `a && (b && c)`, to `parts`.
+fn conjuncts<'e>(e: &'e Expr, parts: &mut Vec<&'e Expr>) {
+    match e {
+        Expr::LogicalOp(l) if l.op == LogicalOp::And => {
+            conjuncts(&l.lhs, parts);
+            conjuncts(&l.rhs, parts);
+        }
+        _ => parts.push(e),
+    }
+}
+
 /// Whether the loop invariant `inv` is a pointer clause, which the raw-pointer facts prove.
 fn is_pointer_clause(inv: &Expr) -> bool {
     crate::hir::check::pointer_facts::read_clause(inv).is_some()
@@ -185,6 +196,86 @@ fn exit_facts_of_a_loop(invariants: &[Expr], body: &[Statement]) -> Vec<Expr> {
         }
     }
     facts
+}
+
+/// The fact that `place` holds the value of one branch of the `if` value `value`. For
+/// `if c { x } else { y }` it is `(c && place == x) || (!c && place == y)`, and an `else if` nests
+/// the same fact. A condition that the prover cannot read, such as a `bool` variable, stays out.
+/// `rename` gives a hidden parameter its new name.
+///
+/// `None` when a branch has more than its value, or when a value or a condition calls a function,
+/// names `place`, or is one that the prover cannot model. A branch that moves an owner may set
+/// its moved flag before its value.
+fn one_of_the_branch_values(
+    place: &Expr,
+    value: &Expr,
+    rename: &dyn Fn(&Expr) -> Expr,
+) -> Option<Expr> {
+    use crate::hir::check::raw::expr_mentions;
+    use crate::hir::prover::is_modelled;
+    let name = crate::hir::prover::to_source(place)?;
+    let usable = |e: &Expr| {
+        let e = rename(e);
+        (is_modelled(&e) && calls_no_function(&e) && !expr_mentions(&e, &name)).then_some(e)
+    };
+    let Expr::If(i) = value else {
+        return Some(eq(place.clone(), usable(value)?));
+    };
+    // A branch that moves an owner sets its moved flag first.
+    let only_value = |block: &[Statement]| match block {
+        [flags @ .., Statement::ExprStmt(s)]
+            if !s.has_semi
+                && flags
+                    .iter()
+                    .all(crate::hir::check::drops::sets_a_moved_flag) =>
+        {
+            Some(s.expr.clone())
+        }
+        _ => None,
+    };
+    let then_fact = one_of_the_branch_values(place, &only_value(&i.then_block)?, rename)?;
+    let else_fact = one_of_the_branch_values(place, &only_value(i.else_block.as_ref()?)?, rename)?;
+    let cond = usable(&i.cond).filter(crate::hir::check::control::is_a_condition);
+    let Some(cond) = cond else {
+        return Some(logical(then_fact, LogicalOp::Or, else_fact));
+    };
+    let then_fact = logical(cond.clone(), LogicalOp::And, then_fact);
+    let else_fact = logical(crate::hir::prover::negate(&cond), LogicalOp::And, else_fact);
+    Some(logical(then_fact, LogicalOp::Or, else_fact))
+}
+
+/// Whether `e` holds only names, numbers, operators, element reads, field reads and casts.
+fn calls_no_function(e: &Expr) -> bool {
+    match e {
+        Expr::Identifier(_) | Expr::Number(_) => true,
+        Expr::BinaryOp(b) => calls_no_function(&b.lhs) && calls_no_function(&b.rhs),
+        Expr::RelationalOp(r) => calls_no_function(&r.lhs) && calls_no_function(&r.rhs),
+        Expr::LogicalOp(l) => calls_no_function(&l.lhs) && calls_no_function(&l.rhs),
+        Expr::UnaryOp(u) => calls_no_function(&u.expr),
+        Expr::AsCast(c) => calls_no_function(&c.expr),
+        Expr::MemberAccess(m) => calls_no_function(&m.base),
+        Expr::IndexAccess(i) => calls_no_function(&i.base) && calls_no_function(&i.index),
+        _ => false,
+    }
+}
+
+fn eq(lhs: Expr, rhs: Expr) -> Expr {
+    Expr::RelationalOp(RelationalOpExpr {
+        lhs: Box::new(lhs),
+        op: RelationalOp::Eq,
+        rhs: Box::new(rhs),
+        span: Span::default(),
+        operand_ty: None,
+    })
+}
+
+fn logical(lhs: Expr, op: LogicalOp, rhs: Expr) -> Expr {
+    Expr::LogicalOp(LogicalOpExpr {
+        lhs: Box::new(lhs),
+        op,
+        rhs: Box::new(rhs),
+        span: Span::default(),
+    })
 }
 
 /// Where the checker proves a loop invariant, for its error.
@@ -1041,7 +1132,7 @@ impl<'a> TypeChecker<'a> {
         } else {
             self.borrow.foreign_views.remove(name);
             if !self.speculating {
-                self.drops_note_owner(name.as_ref(), &binding_ty);
+                self.drops_note_owner(name.as_ref(), &binding_ty, *_is_mut);
             }
         }
         // `let r = if c { a } else { b }` holds what `a` and `b` hold.
@@ -1103,10 +1194,19 @@ impl<'a> TypeChecker<'a> {
         // (Vx#353). An `unsafe` block holding only a value is that value.
         let value = self.fold_raw_extent(crate::syntax::bare_unsafe_value(expr));
         // When this `let` hid a parameter, the value names the parameter by its new name.
-        let value = match self.consteval.hidden_parameters.get(hidden_before) {
-            Some(hidden) => hidden.with_new_names(&value),
-            None => value,
+        let rename = |e: &Expr| match self.consteval.hidden_parameters.get(hidden_before) {
+            Some(hidden) => hidden.with_new_names(e),
+            None => e.clone(),
         };
+        // `let v = if c { x } else { y }` gives `(c && v == x) || (!c && v == y)`.
+        let branch_fact = match &value {
+            Expr::If(_) => {
+                let place = Expr::Identifier(IdentifierExpr::new(name.clone(), Span::default()));
+                one_of_the_branch_values(&place, &value, &rename)
+            }
+            _ => None,
+        };
+        let value = rename(&value);
         // In `let y = y + 1`, the `y` on the right is the old variable, and the fact
         // `y == y + 1` would be false. Each change of a `let mut` ends its facts. Its fact
         // must be one that the prover can model, so that no new program warns. The `ensures`
@@ -1151,6 +1251,8 @@ impl<'a> TypeChecker<'a> {
                 .map(|c| crate::hir::prover::substitute_names(c, &names))
                 .collect();
             self.consteval.add_facts(copies);
+        } else if let Some(fact) = branch_fact {
+            self.consteval.add_fact(fact);
         } else if !crate::hir::check::raw::expr_mentions(&value, name.as_ref()) {
             // A call can change its arguments. Re-evaluating it in a later proof would use
             // their new values, not the values from when the result was returned.
@@ -1158,12 +1260,18 @@ impl<'a> TypeChecker<'a> {
             // A fact reads each variable as it is after the `let`. A variable that the value
             // read before a call in the value changed it had another value at the read.
             let read_before_a_change = self.variables_read_before_a_change(&value);
-            if recorded && !changes_an_argument && read_before_a_change.is_empty() {
-                let id_expr = Expr::Identifier(IdentifierExpr {
-                    local: None,
-                    name: name.clone(),
-                    span: Span::default(),
-                });
+            let id_expr = Expr::Identifier(IdentifierExpr {
+                local: None,
+                name: name.clone(),
+                span: Span::default(),
+            });
+            if matches!(binding_ty, Type::Simd(..)) {
+                // A vector has a fact about each lane.
+                if !changes_an_argument && read_before_a_change.is_empty() {
+                    let facts = self.facts_about_the_lanes(&id_expr, &binding_ty, &value);
+                    self.consteval.add_facts(facts);
+                }
+            } else if recorded && !changes_an_argument && read_before_a_change.is_empty() {
                 let eq_expr = Expr::RelationalOp(RelationalOpExpr {
                     lhs: Box::new(id_expr),
                     op: RelationalOp::Eq,
@@ -3040,7 +3148,7 @@ impl<'a> TypeChecker<'a> {
             .filter(|(base, r)| {
                 base.as_ref() == root
                     && r.borrower_name.as_deref() == Some(target)
-                    && crate::hir::places::paths_may_alias(&path, &r.path)
+                    && self.places_may_alias(&path, &r.path)
             })
             .find(
                 |(_, r)| match root_ty.as_ref().map(|t| self.field_path_end(t, &r.path)) {
@@ -3133,7 +3241,7 @@ impl<'a> TypeChecker<'a> {
                             .iter()
                             .any(|t| n.split('/').next() == Some(t.as_str()))
                     })
-                    && crate::hir::places::paths_may_alias(&path, &b.path)
+                    && self.places_may_alias(&path, &b.path)
             })
             .map(|b| self.held_by_note(b, root.as_ref()));
         let mut place = crate::hir::places::display_place(&root, &path);
@@ -3591,26 +3699,59 @@ impl<'a> TypeChecker<'a> {
             }
             _ => None,
         };
-        // `b = a` of a tensor gives `b == a`, as a `let` does, so `b` has the elements of `a`.
-        let tensor_fact = match (op, &*lhs) {
+        // `v = a + b` of a vector gives a fact about each lane, as a `let` does.
+        let lane_facts = match (op, &*lhs) {
             (None, Expr::Identifier(id))
-                if matches!(lhs_ty, Type::Tensor(..))
+                if matches!(lhs_ty, Type::Simd(..))
                     && self.fact_change_frames.is_empty()
                     && !changes_an_argument
-                    && hir::prover::is_modelled(rhs)
                     && !crate::hir::check::raw::expr_mentions(rhs, id.name.as_ref())
                     && self.variables_read_before_a_change(rhs).is_empty() =>
             {
-                Some(Expr::RelationalOp(RelationalOpExpr {
-                    lhs: Box::new(lhs.clone()),
-                    op: RelationalOp::Eq,
-                    rhs: Box::new(rhs.clone()),
-                    span: Span::default(),
-                    operand_ty: None,
-                }))
+                self.facts_about_the_lanes(lhs, &lhs_ty, rhs)
             }
+            _ => Vec::new(),
+        };
+        // `b = a` of a tensor gives `b == a`, as a `let` does, so `b` has the elements of `a`.
+        // For a reference `b`, a read `b[i]` names an element of `b`, so `*b = a` gives `b == a`
+        // too, and the value `*a` is `a`. The name of a raw pointer is its address, so a write
+        // through one gives no fact.
+        let reference_to_a_tensor = |name: &str| {
+            matches!(self.lookup(name),
+                Some((Type::Borrow { inner, .. }, _)) if matches!(**inner, Type::Tensor(..)))
+        };
+        let copied_to = match (op, &*lhs) {
+            (None, Expr::Identifier(id)) if matches!(lhs_ty, Type::Tensor(..)) => Some(id),
+            (None, Expr::Dereference(d)) => match &*d.expr {
+                Expr::Identifier(id) if reference_to_a_tensor(id.name.as_ref()) => Some(id),
+                _ => None,
+            },
             _ => None,
         };
+        let copied = match &*rhs {
+            Expr::Dereference(d) => match &*d.expr {
+                a @ Expr::Identifier(id) if reference_to_a_tensor(id.name.as_ref()) => a,
+                _ => &*rhs,
+            },
+            _ => &*rhs,
+        };
+        let tensor_fact = copied_to
+            .filter(|id| {
+                self.fact_change_frames.is_empty()
+                    && !changes_an_argument
+                    && hir::prover::is_modelled(copied)
+                    && !crate::hir::check::raw::expr_mentions(copied, id.name.as_ref())
+                    && self.variables_read_before_a_change(copied).is_empty()
+            })
+            .map(|id| {
+                Expr::RelationalOp(RelationalOpExpr {
+                    lhs: Box::new(Expr::Identifier(id.clone())),
+                    op: RelationalOp::Eq,
+                    rhs: Box::new(copied.clone()),
+                    span: Span::default(),
+                    operand_ty: None,
+                })
+            });
 
         // A fact the prover holds about the assigned variable stops being true here. A write to
         // a field, an element or through a pointer drops every fact about the variable.
@@ -3646,6 +3787,7 @@ impl<'a> TypeChecker<'a> {
         self.consteval.add_facts(field_fact.flatten());
         self.consteval.add_facts(element_fact.flatten());
         self.consteval.add_facts(tensor_fact);
+        self.consteval.add_facts(lane_facts);
         if let Some((name, value)) = call_result {
             self.keep_call_result_ensures(&name, &value);
         }
@@ -4092,6 +4234,9 @@ impl<'a> TypeChecker<'a> {
                 let return_facts = match crate::syntax::bare_unsafe_value(expr) {
                     value @ Expr::StructInit(_) => {
                         self.facts_of_a_struct_literal(&return_ident, return_type, value, "return")
+                    }
+                    value if matches!(return_type, Type::Simd(..)) => {
+                        self.facts_about_the_lanes(&return_ident, return_type, value)
                     }
                     _ => vec![Expr::RelationalOp(RelationalOpExpr {
                         lhs: Box::new(return_ident),
@@ -4607,6 +4752,19 @@ impl<'a> TypeChecker<'a> {
                     }
                 }
             }
+            // A lane or an element of the returned value, `return[k]`, has the type of the lanes or
+            // of the elements. `return` is not a variable, so the checker cannot type it.
+            if let Expr::IndexAccess(access) = expr {
+                if matches!(&*access.base, Expr::Identifier(b) if b.name.as_ref() == "return") {
+                    let element = match self.current_return_type.clone()? {
+                        Type::Simd(e, _) => e,
+                        Type::Tensor(e, dims, _) if dims.len() == 1 => e,
+                        _ => return None,
+                    };
+                    return (element.int_bits().is_some() && element != ElementType::Bool)
+                        .then_some((element, false));
+                }
+            }
             // An element of a `Vec` has the type of its elements, as for a tensor.
             let vec_element = match expr {
                 Expr::IndexAccess(access) => self.vec_element_type(&access.base),
@@ -4883,8 +5041,9 @@ impl<'a> TypeChecker<'a> {
                         continue;
                     }
                     // An instance at a written index is true, and gives the proof nothing. The
-                    // check for a copy comes first: `decide` changes `0 <= 0` for the number `0`
-                    // but not for `0 as usize as i64`, so two copies would differ after it.
+                    // check for a repeated instance comes first: `decide` changes `0 <= 0` for
+                    // the number `0` but not for `0 as usize as i64`, so two equal instances
+                    // would differ after it.
                     let typed = match decide(typed.clone()) {
                         Decided::Value(true) => continue,
                         Decided::Value(false) => typed,
@@ -5053,6 +5212,14 @@ impl<'a> TypeChecker<'a> {
             }
         }
 
+        // A conjunction keeps the facts without its goal, to prove each part on its own if the
+        // solver cannot decide the whole.
+        let mut parts = Vec::new();
+        conjuncts(&goal, &mut parts);
+        let without_goal = (parts.len() > 1).then(|| {
+            let parts: Vec<Expr> = parts.into_iter().cloned().collect();
+            (prover.clone(), parts)
+        });
         // To prove `goal` holds under the facts, assert `!goal` and check for unsatisfiability.
         let negated_expr = Expr::UnaryOp(UnaryOpExpr {
             op: UnaryOp::Not,
@@ -5076,12 +5243,37 @@ impl<'a> TypeChecker<'a> {
             Ok(None) => Ok(()),
             Ok(Some(values)) => Err(values),
             Err(e) => {
+                let gave_up = matches!(e, hir::prover::ProveError::NoAnswer(_));
+                if let Some((prover, parts)) = without_goal.filter(|_| gave_up) {
+                    if parts
+                        .iter()
+                        .all(|part| self.proves_alone(prover.clone(), part))
+                    {
+                        return Ok(());
+                    }
+                }
                 if warn {
                     self.warn_about_the_solver(&e);
                 }
                 Err(Vec::new())
             }
         }
+    }
+
+    /// Whether `prover`, which has the facts, proves `goal` with a query of its own.
+    fn proves_alone(&self, mut prover: hir::prover::SmtProver, goal: &Expr) -> bool {
+        let type_of = |n: &Expr| self.prover_int_type(n);
+        if let Ok(smt) = prover.lower_term(goal, &type_of) {
+            if prover.has_fact(&smt) {
+                return true;
+            }
+        }
+        let negated = Expr::UnaryOp(UnaryOpExpr {
+            op: UnaryOp::Not,
+            expr: Box::new(goal.clone()),
+            span: Span::default(),
+        });
+        prover.add_goal(&negated, &type_of).is_ok() && prover.prove() == Ok(false)
     }
 
     /// Warns that the solver gave no answer, for a proof that the program needs.

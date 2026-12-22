@@ -1,0 +1,115 @@
+// RUN: rm -rf %t && VX_SOLVER_QUERIES=%t vxc --package vx_pqc=packages/vx_pqc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: bash scripts/tools/solver_steps_at_most.sh %t 240000
+// RUN: vxc -j 2 --package vx_pqc=packages/vx_pqc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// The second RUN line gives these proofs a budget of 240,000 solver steps. They took 190,871 steps
+// on 2026-12-21. The steps are the same on each machine.
+//
+// vxc proves the contracts of `vx_pqc::ntt_kem`, so no addition in a layer of the NTT overflows an
+// i16. Then the program checks the results on four pairs of random polynomials:
+// - `ntt` is the NTT of FIPS 203 (Algorithm 9). Python computed the first coefficients and the
+//   sum of (i + 1) * coefficient i of the first one.
+// - `inv_ntt_to_montgomery` of `multiply_ntts_montgomery` of two NTTs is the product of the
+//   polynomials, as a schoolbook multiply modulo X^256 + 1 and q computes it.
+// - `inv_ntt_to_montgomery` of an NTT is the polynomial times 2^16 mod q, which is 2285.
+
+import core::convert;
+import core::iter;
+import vx_pqc::field;
+import vx_pqc::ntt_kem;
+
+// The next state of a linear congruential generator, as in Numerical Recipes.
+fn next(s : u32) -> u32 {
+  return s * 1664525u32 + 1013904223u32;
+}
+
+// 256 coefficients in [0, q): the top 16 bits of each state, modulo q.
+fn random_poly(seed : u32, a : &mut Tensor<i16, [256]>) -> void
+ensures range(0, 256).all(| i : i64 | 0i16 <= a[i as usize] && a[i as usize] < 3329i16) {
+  let mut s = seed;
+  for i in 0..256
+  invariant range(0, i as i64).all(| x : i64 | 0i16 <= a[x as usize] && a[x as usize] < 3329i16) {
+    s = next(s);
+    a[i] = barrett_reduce((s >> 16u32) as i16);
+  }
+  return;
+}
+
+// `x` modulo q, in [0, q).
+fn mod_q(x : i64) -> i64 {
+  let r = x % 3329i64;
+  if r < 0i64 {
+    return r + 3329i64;
+  }
+  return r;
+}
+
+// The product of `f` and `g` modulo X^256 + 1.
+fn schoolbook(f : &Tensor<i16, [256]>, g : &Tensor<i16, [256]>, c : &mut Tensor<i64, [256]>) -> void {
+  for k in 0..256 {
+    c[k] = 0i64;
+  }
+  for i in 0..256 {
+    for j in 0..256 {
+      let p = i64::from(f[i]) * i64::from(g[j]);
+      if i + j < 256 {
+        c[i + j] = c[i + j] + p;
+      } else {
+        c[i + j - 256] = c[i + j - 256] - p;
+      }
+    }
+  }
+  return;
+}
+
+fn sum(f : &Tensor<i16, [256]>) -> i64 {
+  let mut s = 0i64;
+  for i in 0..256 {
+    s = s + i64::from(i + 1) * mod_q(i64::from(f[i]));
+  }
+  return s;
+}
+
+fn main() -> i32 {
+  let mut f : Tensor<i16, [256]> = Tensor<i16, [256]>::new();
+  let mut g : Tensor<i16, [256]> = Tensor<i16, [256]>::new();
+  let mut nf : Tensor<i16, [256]> = Tensor<i16, [256]>::new();
+  let mut ng : Tensor<i16, [256]> = Tensor<i16, [256]>::new();
+  let mut h : Tensor<i16, [256]> = Tensor<i16, [256]>::new();
+  let mut c : Tensor<i64, [256]> = Tensor<i64, [256]>::new();
+  // CHECK: ntt: 2544 2927 1250 2033 sum 55145552
+  // CHECK-NEXT: pair 0: product 0 differ, round trip 0 differ
+  // CHECK-NEXT: pair 1: product 0 differ, round trip 0 differ
+  // CHECK-NEXT: pair 2: product 0 differ, round trip 0 differ
+  // CHECK-NEXT: pair 3: product 0 differ, round trip 0 differ
+  for pair in 0..4 {
+    let seed = (2 * pair + 1) as u32;
+    random_poly(seed, &mut f);
+    random_poly(seed + 1u32, &mut g);
+    random_poly(seed, &mut nf);
+    random_poly(seed + 1u32, &mut ng);
+    ntt(&mut nf);
+    ntt(&mut ng);
+    if pair == 0 {
+      println!("ntt: {} {} {} {} sum {}", nf[0], nf[1], nf[2], nf[3], sum(&nf));
+    }
+    multiply_ntts_montgomery(&nf, &ng, &mut h);
+    inv_ntt_to_montgomery(&mut h);
+    schoolbook(&f, &g, &mut c);
+    let mut product = 0;
+    for k in 0..256 {
+      if mod_q(i64::from(h[k])) != mod_q(c[k]) {
+        product = product + 1;
+      }
+    }
+    inv_ntt_to_montgomery(&mut nf);
+    let mut round_trip = 0;
+    for k in 0..256 {
+      if mod_q(i64::from(nf[k])) != mod_q(i64::from(f[k]) * 2285i64) {
+        round_trip = round_trip + 1;
+      }
+    }
+    println!("pair {}: product {} differ, round trip {} differ", pair, product, round_trip);
+  }
+  return 0;
+}

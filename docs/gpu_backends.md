@@ -232,7 +232,8 @@ one architecture: the device pipeline follows the declared `arch:` (#1842).
 Item 6 is still open. For item 7, `scripts/tools/vx_xpu_conformance.sh`
 compares results on the Arc with the CPU, a oneMKL matmul included, and
 `tests/integration_test/spirv_images_on_pocl.rs` compares every SPIR-V image
-with its host copy.
+with its host copy. `.github/workflows/pocl.yml` runs that test on PoCL every
+second day.
 
 1. **Kernels all land in one module, for one arch.** `materializeGpuKernels`
    in `src/dialect/VxLowering.cpp` only clones kernels whose `arch:` is

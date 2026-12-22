@@ -1129,11 +1129,8 @@ impl<'a> TypeChecker<'a> {
                         && Self::a_move_takes_the_receiver(&moved, &Self::field_place(name, p))
                 })
             });
-        let borrowed = self
-            .borrow
-            .live_borrows(root)
-            .iter()
-            .any(|b| crate::hir::places::paths_may_alias(path, &b.path));
+        let live = self.borrow.live_borrows(root).to_vec();
+        let borrowed = live.iter().any(|b| self.places_may_alias(path, &b.path));
         if moves_a_receiver || !borrowed {
             return;
         }
@@ -1196,7 +1193,7 @@ impl<'a> TypeChecker<'a> {
                                     || self.borrow.is_pointer_argument(&name, b));
                             if b.is_mut
                                 && !read_of_a_reserved_place
-                                && crate::hir::places::paths_may_alias(&path, &b.path)
+                                && self.places_may_alias(&path, &b.path)
                             {
                                 self.errors.error_with_code(
                                     crate::diagnostic::DiagnosticCode::E4002,
@@ -1810,13 +1807,15 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// The type of `q[a..b]`: rows `a` to `b - 1`, so `q`'s dimensions with the first one
-    /// replaced by `b - a`. Both ends must be literal numbers, and the rows must exist.
+    /// replaced by `b - a`. With literal ends, the rows must exist. With other ends, `ends` is
+    /// the type of the ends, and the number of rows is `?`, a value that the program computes.
     fn range_index_type(
         &mut self,
         el_ty: ElementType,
         dims: &[Dim],
         top: Option<Placement>,
         range: &RangeExpr,
+        ends: &Type,
         span: &crate::syntax::Span,
     ) -> Type {
         use crate::diagnostic::DiagnosticCode;
@@ -1825,13 +1824,20 @@ impl<'a> TypeChecker<'a> {
             Some(Dim::Static(Expr::Number(n))) => n.value.parse::<u64>().ok(),
             _ => None,
         };
+        let integers =
+            matches!(ends, Type::Scalar(e) if e.int_bits().is_some() && *e != ElementType::Bool);
         let problem = match range.literal_ends() {
-            None => Some((
+            None if !integers => Some((
                 DiagnosticCode::E3065,
-                "the ends of a range index must be literal numbers, such as `q[1..3]`: the \
-                 number of rows is part of the type of the range"
-                    .to_string(),
+                format!("the ends of a range index must be integers, and these are {ends}"),
             )),
+            None => {
+                let mut new_dims = dims.to_vec();
+                if let Some(first) = new_dims.first_mut() {
+                    *first = Dim::Dyn(None);
+                }
+                return Type::Tensor(el_ty, new_dims, top);
+            }
             Some((a, b)) if b <= a => Some((
                 DiagnosticCode::E3065,
                 format!("the range `{a}..{b}` is empty: its end must be greater than its start"),
@@ -1852,7 +1858,7 @@ impl<'a> TypeChecker<'a> {
         }
         let (a, b) = range
             .literal_ends()
-            .expect("a range with other ends was refused above");
+            .expect("a range with other ends returned above");
         let mut new_dims = dims.to_vec();
         if let Some(first) = new_dims.first_mut() {
             *first = Dim::Static(Expr::Number(NumberExpr::new(
@@ -1939,7 +1945,7 @@ impl<'a> TypeChecker<'a> {
                                 && (self.checking_assign_lhs
                                     || !(self.borrow.held_by_pending_let(b)
                                         || self.borrow.is_pointer_argument(&name, b)))
-                                && crate::hir::places::paths_may_alias(&path, &b.path)
+                                && self.places_may_alias(&path, &b.path)
                         });
                         let conflict = conflict.map(|b| self.held_by_note(b, name.as_ref()));
                         if let Some(note) = conflict {
@@ -2044,7 +2050,7 @@ impl<'a> TypeChecker<'a> {
                 let errors_before_index = self.errors.inner.len();
                 let moved_before_index = self.moved_marks_before_arguments(used_place.as_ref());
                 let held = self.hold_for_the_arguments(used_place.as_ref(), true, None);
-                self.where_a_range_can_be(idx, |s, e| s.check_expr_type(e));
+                let idx_ty = self.where_a_range_can_be(idx, |s, e| s.check_expr_type(e));
                 self.release_the_arguments(held);
                 self.refuse_a_move_of_the_receiver(
                     used_place.as_ref(),
@@ -2149,7 +2155,14 @@ impl<'a> TypeChecker<'a> {
                     *inner
                 } else if let (Type::Tensor(el_ty, dims, top), Expr::Range(range)) = (&base, &**idx)
                 {
-                    self.range_index_type(el_ty.clone(), dims, top.clone(), range, &ix_span)
+                    self.range_index_type(
+                        el_ty.clone(),
+                        dims,
+                        top.clone(),
+                        range,
+                        &idx_ty,
+                        &ix_span,
+                    )
                 } else if let Type::Tensor(el_ty, dims, top) = base {
                     if dims.is_empty() {
                         // A rank-0 tensor, `Tensor<f32, []>`, holds one number and has no index.
@@ -2597,7 +2610,7 @@ impl<'a> TypeChecker<'a> {
                     .borrower_name
                     .as_ref()
                     .is_some_and(|n| copy_tokens.contains(n))
-                && !crate::hir::places::paths_may_alias(path, &b.path)
+                && !self.places_may_alias(path, &b.path)
                 && path
                     .iter()
                     .zip(&b.path)
@@ -2628,7 +2641,7 @@ impl<'a> TypeChecker<'a> {
             for b in &self.borrow.live_borrows(&base).to_vec() {
                 let plain_read = !b.is_mut
                     && b.borrower_name.as_deref() != Some(name)
-                    && crate::hir::places::paths_may_alias(&path, &b.path);
+                    && self.places_may_alias(&path, &b.path);
                 if plain_read && (outside || crate::hir::check::tasks::is_task_hold(b)) {
                     self.errors.error_with_code(
                         crate::diagnostic::DiagnosticCode::E4003,
@@ -2675,7 +2688,7 @@ impl<'a> TypeChecker<'a> {
                 .is_some_and(|(_, _, d)| self.tasks.outside_the_task(d));
         for b in &self.borrow.live_borrows(name).to_vec() {
             // Split borrows: skip a record whose path is disjoint from this borrow's.
-            if !crate::hir::places::paths_may_alias(path, &b.path) {
+            if !self.places_may_alias(path, &b.path) {
                 continue;
             }
             if atomic && crate::hir::check::tasks::is_atomic_hold(b) {
@@ -3685,7 +3698,7 @@ impl<'a> TypeChecker<'a> {
             return false;
         };
         let overlaps = |(_, l, p): &(String, crate::syntax::LocalId, Vec<String>)| {
-            *l == local && crate::hir::places::paths_may_alias(path, p)
+            *l == local && self.places_may_alias(path, p)
         };
         let mut message = None;
         for call in self.borrow.held_by_calls.iter().rev() {
@@ -3809,7 +3822,7 @@ impl<'a> TypeChecker<'a> {
         let mut report: Option<(crate::diagnostic::DiagnosticCode, String)> = None;
         for b in &self.borrow.live_borrows(base).to_vec() {
             // Overlapping-path conflict, shared with `check_borrow_expr` (#275 §16.2).
-            if !crate::hir::places::paths_may_alias(&path, &b.path) {
+            if !self.places_may_alias(&path, &b.path) {
                 continue;
             }
             // Atomic operations of two tasks do not conflict.

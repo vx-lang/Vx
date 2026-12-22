@@ -7651,6 +7651,10 @@ enum class BufferOrigin {
   NotFreed,
   // A view of another buffer, or a parameter taken by reference.
   Borrowed,
+  // A heap buffer on some paths, and a view on the others: a variable that
+  // held a view and then got a tensor of its own. Its drop has a moved flag,
+  // which the checker keeps set while the variable holds the view.
+  HeapOrView,
   Unknown,
   // Only inside originOf: no path to the value brings a buffer, as for a loop
   // value whose paths are poison or the loop itself. The other paths decide.
@@ -7813,8 +7817,17 @@ static BufferOrigin commonOrigin(ArrayRef<Value> values,
     BufferOrigin o = originOf(v, seen, here);
     if (o == BufferOrigin::Undecided)
       continue;
-    if ((common && *common != o) || (topology && here && *topology != *here))
+    if (topology && here && *topology != *here)
       return BufferOrigin::Unknown;
+    if (common && *common != o) {
+      auto heapOrView = [](BufferOrigin x) {
+        return x == BufferOrigin::Heap || x == BufferOrigin::Borrowed ||
+               x == BufferOrigin::HeapOrView;
+      };
+      if (!heapOrView(*common) || !heapOrView(o))
+        return BufferOrigin::Unknown;
+      o = BufferOrigin::HeapOrView;
+    }
     common = o;
     if (here)
       topology = here;
@@ -8130,7 +8143,8 @@ static LogicalResult returnOwnedBuffers(ModuleOp module) {
       // A placed buffer goes to the caller, which frees it on its device.
       if (origin == BufferOrigin::Heap || origin == BufferOrigin::Placed)
         continue;
-      if (origin == BufferOrigin::Unknown) {
+      if (origin == BufferOrigin::Unknown ||
+          origin == BufferOrigin::HeapOrView) {
         ret.emitError("returns a buffer whose origin is not known");
         result = failure();
         continue;
@@ -8176,6 +8190,14 @@ static LogicalResult lowerDrops(ModuleOp module) {
     }
     if (d.getOwnedOnly() && origin != BufferOrigin::Heap &&
         origin != BufferOrigin::Placed)
+      origin = BufferOrigin::NotFreed;
+    // A variable that holds a view, and can get a tensor of its own later. The
+    // checker keeps its moved flag set while it holds the view, so the drop
+    // frees only a tensor of its own, and never one that is a view on every
+    // path.
+    if (origin == BufferOrigin::HeapOrView)
+      origin = d.getMoved() ? BufferOrigin::Heap : BufferOrigin::Unknown;
+    else if (origin == BufferOrigin::Borrowed && d.getMoved())
       origin = BufferOrigin::NotFreed;
     if (origin == BufferOrigin::Unknown)
       return d.emitError("vx.drop of a buffer whose origin is not known");
@@ -16530,7 +16552,10 @@ struct CheckTensorSizesPass
 // program. Each index of a `memref.load` and `memref.store` must be less than
 // its dimension. A row `t[i]` or a range of rows `t[a..b]` is a
 // `memref.reinterpret_cast` of its source with lower or the same rank, and it
-// must stay inside the elements of the source. A
+// must stay inside the elements of the source. No size of it can be negative,
+// as `b - a` is when `a > b`. The pass runs first, before a pass can remove an
+// op that nothing reads, and again after the lowering to standard dialects.
+// It marks each op that it checks, so the second run checks only new ops. A
 // constant index inside a static dimension is not checked, and neither is an
 // operation inside a `linalg` region or a GPU kernel, where `cf.assert` does
 // not lower.
@@ -16553,6 +16578,7 @@ struct CheckTensorIndicesPass
 
   static constexpr const char *kMessage =
       "index out of bounds: an index is outside the shape of the tensor";
+  static constexpr const char *kChecked = "vx.bounds_checked";
 
   static Value indexValue(OpBuilder &b, Location loc, OpFoldResult v) {
     if (auto value = dyn_cast<Value>(v))
@@ -16597,6 +16623,12 @@ struct CheckTensorIndicesPass
     for (OpFoldResult v : row.getMixedStrides())
       strides.push_back(indexValue(b, loc, v));
     Value offset = indexValue(b, loc, row.getMixedOffsets().front());
+    Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
+    Value sizesOk = b.create<arith::ConstantIntOp>(loc, b.getI1Type(), 1);
+    for (Value size : sizes)
+      sizesOk = b.create<arith::AndIOp>(
+          loc, sizesOk,
+          b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sge, size, zero));
     auto [rowEmpty, rowLast] = emptyAndLast(b, loc, offset, sizes, strides);
     Value starts = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sge,
                                            offset, source.getOffset());
@@ -16606,7 +16638,8 @@ struct CheckTensorIndicesPass
     Value sourceHas = b.create<arith::XOrIOp>(loc, sourceEmpty, one);
     Value inside = b.create<arith::AndIOp>(
         loc, sourceHas, b.create<arith::AndIOp>(loc, starts, ends));
-    Value ok = b.create<arith::OrIOp>(loc, rowEmpty, inside);
+    Value ok = b.create<arith::AndIOp>(
+        loc, sizesOk, b.create<arith::OrIOp>(loc, rowEmpty, inside));
     b.create<cf::AssertOp>(loc, ok, kMessage);
   }
 
@@ -16631,11 +16664,13 @@ struct CheckTensorIndicesPass
     SmallVector<Operation *> ops;
     getOperation().walk([&](Operation *op) {
       if (isa<memref::LoadOp, memref::StoreOp, memref::ReinterpretCastOp>(op) &&
+          !op->hasAttr(kChecked) &&
           op->getParentOfType<gpu::GPUModuleOp>() == nullptr &&
           op->getParentOp()->getDialect()->getNamespace() != "linalg")
         ops.push_back(op);
     });
     for (Operation *op : ops) {
+      op->setAttr(kChecked, UnitAttr::get(op->getContext()));
       if (auto load = dyn_cast<memref::LoadOp>(op))
         checkElement(op, load.getMemRef(), load.getIndices());
       else if (auto store = dyn_cast<memref::StoreOp>(op))

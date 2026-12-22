@@ -814,14 +814,14 @@ impl<'a> TypeChecker<'a> {
         for (i, places) in borrows.iter().enumerate() {
             for other_places in &borrows[i + 1..] {
                 // Of the places both arguments reach, the one where the most is mutable.
+                let checker = &*self;
                 let shared = places
                     .iter()
                     .flat_map(|(base, path, is_mut)| {
                         other_places.iter().filter_map(
                             move |(other_base, other_path, other_is_mut)| {
-                                (base == other_base
-                                    && crate::hir::places::paths_may_alias(path, other_path))
-                                .then_some((base, *is_mut as u8 + *other_is_mut as u8))
+                                (base == other_base && checker.places_may_alias(path, other_path))
+                                    .then_some((base, *is_mut as u8 + *other_is_mut as u8))
                             },
                         )
                     })

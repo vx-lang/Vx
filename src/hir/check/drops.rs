@@ -92,6 +92,9 @@ struct Owner {
     ends_lifetime: bool,
     /// Hidden by a later `let` of the same name in its block.
     hidden: bool,
+    /// It held a view first, and its flag stays set until it gets a tensor of its own. Its
+    /// buffer can be either, so each drop of it names the flag.
+    starts_as_view: bool,
     ty: Type,
 }
 
@@ -356,7 +359,7 @@ enum FrameKind {
     Block {
         owners: Vec<Owner>,
         /// What each statement of the block uses, and where each name has a `let`.
-        uses: BlockUseList,
+        uses: Box<BlockUseList>,
         /// The first line of each statement, and of the block's separate value.
         lines: Vec<usize>,
         /// The statement being checked.
@@ -386,6 +389,9 @@ enum FrameKind {
 pub(crate) struct BlockUseList {
     used: Vec<HashSet<String>>,
     lets: HashMap<String, Vec<usize>>,
+    /// The variables that each statement gives a whole new value, `x = v` or `x += v`, nested
+    /// statements included.
+    assigned: Vec<HashSet<String>>,
 }
 
 impl BlockUseList {
@@ -395,6 +401,18 @@ impl BlockUseList {
             let mut used = HashSet::new();
             TypeChecker::extract_uses_stmt(stmt, &mut used);
             list.used.push(used);
+            let mut assigned = HashSet::new();
+            super::across_lanes::visit_stmts(std::slice::from_ref(stmt), &mut |s| {
+                let lhs = match s {
+                    Statement::Assign(a) => &a.lhs,
+                    Statement::CompoundAssign(a) => &a.lhs,
+                    _ => return,
+                };
+                if let Expr::Identifier(id) = lhs {
+                    assigned.insert(id.name.to_string());
+                }
+            });
+            list.assigned.push(assigned);
             if let Statement::LetDecl(l) = stmt {
                 list.lets.entry(l.name.to_string()).or_default().push(i);
             }
@@ -409,6 +427,11 @@ impl BlockUseList {
             list.used.push(HashSet::new());
         }
         list
+    }
+
+    /// Whether a statement after `at` gives `name` a whole new value.
+    fn assigned_after(&self, name: &str, at: usize) -> bool {
+        self.assigned.iter().skip(at + 1).any(|a| a.contains(name))
     }
 
     /// The `let` that next hides `name` after `decl`, its own `let` (`None` for a parameter).
@@ -774,6 +797,13 @@ fn assign_stmt(name: &str, value: Expr) -> Statement {
     Statement::Assign(AssignStmt::new(ident(name), value, Span::default()))
 }
 
+/// Whether `stmt` is `__vx_moved_N = true;`, which says that a branch moved an owner.
+pub(crate) fn sets_a_moved_flag(stmt: &Statement) -> bool {
+    matches!(stmt, Statement::Assign(a)
+        if matches!(&a.lhs, Expr::Identifier(id) if id.name.starts_with("__vx_moved_"))
+        && matches!(&a.rhs, Expr::Identifier(id) if id.name.as_ref() == "true"))
+}
+
 fn let_stmt(name: &str, is_mut: bool, ty: Type, value: Expr) -> Statement {
     Statement::LetDecl(LetDeclStmt {
         local: None,
@@ -1007,6 +1037,7 @@ fn owner_for_drop<'o>(owner: &'o Owner, hidden: &[Hidden]) -> std::borrow::Cow<'
 fn owner_drop(owner: &Owner, raw_pointers: bool) -> Vec<Statement> {
     let flag = match owner.moved {
         Moved::Maybe => owner.flag.as_deref(),
+        _ if owner.starts_as_view => owner.flag.as_deref(),
         _ => None,
     };
     let mut out = owner_glue_drops(owner, flag);
@@ -1729,6 +1760,7 @@ impl<'a> TypeChecker<'a> {
                 fields: Vec::new(),
                 ends_lifetime: false,
                 hidden: false,
+                starts_as_view: false,
                 ty,
             })
             .collect();
@@ -1745,7 +1777,7 @@ impl<'a> TypeChecker<'a> {
             exits_in: BTreeSet::new(),
             late_borrows: Vec::new(),
             owners,
-            uses: BlockUseList::new(body, value),
+            uses: Box::new(BlockUseList::new(body, value)),
             lines: body
                 .iter()
                 .map(|s| s.span().line)
@@ -1809,15 +1841,18 @@ impl<'a> TypeChecker<'a> {
     /// of what the program means; one that only frees memory is freed after its last use.
     /// A struct or enum with nothing to drop is an owner too, so that its stack slot's
     /// lifetime ends after its last use.
-    pub(crate) fn drops_note_owner(&mut self, name: &str, ty: &Type) {
+    pub(crate) fn drops_note_owner(&mut self, name: &str, ty: &Type, is_mut: bool) {
         // An owner of this name in this block keeps its drop, also when the new variable owns
         // nothing.
         self.drops_hide_owner(name);
+        if self.view_for(name).is_some() {
+            self.drops_note_view_that_can_own(name, ty, is_mut);
+            return;
+        }
         // `let (a, b) = e` holds `e` in a `$tuple` local and moves each part out of it, so the
         // parts are dropped as `a` and `b`, and the local owns nothing.
         // The same for the `$value` an `unsafe` block's value is moved into.
-        if self.view_for(name).is_some() || name.starts_with("$tuple") || name.starts_with("$value")
-        {
+        if name.starts_with("$tuple") || name.starts_with("$value") {
             return;
         }
         let glue = self.drops_glue(ty);
@@ -1842,6 +1877,54 @@ impl<'a> TypeChecker<'a> {
                 fields: Vec::new(),
                 ends_lifetime,
                 hidden: false,
+                starts_as_view: false,
+                ty: ty.clone(),
+            });
+        }
+    }
+
+    /// `let mut v = t.reshape(..)` holds a view, which owns nothing. A later `v = ..` or
+    /// `v += ..` gives `v` a tensor of its own, which nothing else frees. So such a `v` is an
+    /// owner whose moved flag starts true, as after a move: the flag guards each drop of `v`,
+    /// and each assignment clears it.
+    fn drops_note_view_that_can_own(&mut self, name: &str, ty: &Type, is_mut: bool) {
+        let assigned_later = match self.borrow.drops.frames.last() {
+            Some(FrameKind::Block { uses, stmt, .. }) => uses.assigned_after(name, *stmt),
+            _ => false,
+        };
+        if !is_mut || !assigned_later || !matches!(ty, Type::Tensor(_, d, _) if !d.is_empty()) {
+            return;
+        }
+        let glue = self.drops_glue(ty);
+        if glue.is_empty() {
+            return;
+        }
+        let flag = self.drops_fresh("moved");
+        let declare = let_stmt(&flag, true, Type::Scalar(ElementType::Bool), ident("true"));
+        let scope = self.scopes.len() - 1;
+        if let Some(FrameKind::Block {
+            owners,
+            stmt,
+            edits,
+            ..
+        }) = self.borrow.drops.frames.last_mut()
+        {
+            edits.after.entry(*stmt).or_default().push(declare);
+            owners.push(Owner {
+                name: name.to_string(),
+                given_by: None,
+                decl: Some(*stmt),
+                to_block_end: false,
+                drop_reads_borrows: false,
+                scope,
+                moved: Moved::Maybe,
+                moved_at: None,
+                flag: Some(flag),
+                glue,
+                fields: Vec::new(),
+                ends_lifetime: false,
+                hidden: false,
+                starts_as_view: true,
                 ty: ty.clone(),
             });
         }
@@ -2406,13 +2489,17 @@ impl<'a> TypeChecker<'a> {
     /// Whether `name` holds a buffer of its own that no path to here moved out: an owner, not a
     /// view. A `spawn` region runs while an owner outside it holds its value, so the owner is
     /// found through the region. A task may run at another time, so an owner outside one is not.
-    /// A move inside the region is in `is_moved`, which sees through the region too.
+    /// A move inside the region is in `is_moved`, which sees through the region too. An owner
+    /// that held a view first can still hold it.
     pub(crate) fn holds_its_buffer(&self, name: &str) -> bool {
         if self.is_moved(name) {
             return false;
         }
         self.drops_owner_pos_at(name, self.scope_depth_of(name), OwnerBoundary::Buffer)
-            .is_some()
+            .is_some_and(|(k, i)| match &self.borrow.drops.frames[k] {
+                FrameKind::Block { owners, .. } => !owners[i].starts_as_view,
+                _ => false,
+            })
     }
 
     /// Whether `name = rhs` writes the value into the buffer that `name` holds, when it holds
@@ -2563,7 +2650,7 @@ impl<'a> TypeChecker<'a> {
         let flag = owner.flag.clone();
         let old_flag = flag
             .as_deref()
-            .filter(|_| moved == Moved::Maybe && !operand_drop);
+            .filter(|_| moved == Moved::Maybe || owner.starts_as_view);
         let drop_old: Vec<Statement> = owner_glue_drops(owner, old_flag)
             .into_iter()
             .map(after_value)
@@ -2730,13 +2817,23 @@ impl<'a> TypeChecker<'a> {
             {
                 continue;
             }
+            // A variable that can hold a view frees only a tensor of its own, as its flag says.
+            let flag = self
+                .drops_owner(id.name.as_ref())
+                .and_then(|o| o.flag.clone());
             if self.printing() {
+                let if_not_moved = if flag.is_some() {
+                    " if it was not moved"
+                } else {
+                    ""
+                };
                 eprintln!(
-                    "drop in {}: {}, after the operator it is moved into on line {line}",
+                    "drop in {}: {}{if_not_moved}, after the operator it is moved into on line \
+                     {line}",
                     self.current_function, id.name
                 );
             }
-            let drop = drop_stmt(id.name.as_ref(), None);
+            let drop = drop_stmt(id.name.as_ref(), flag.as_deref());
             if uses
                 .lets
                 .get(id.name.as_ref())
@@ -2803,7 +2900,7 @@ impl<'a> TypeChecker<'a> {
         if !self.printing() || owner.only_ends_lifetime() {
             return;
         }
-        let flag = if owner.moved == Moved::Maybe {
+        let flag = if owner.moved == Moved::Maybe || owner.starts_as_view {
             " if it was not moved"
         } else {
             ""

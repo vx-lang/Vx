@@ -2776,7 +2776,7 @@ impl<'a> TypeChecker<'a> {
                     span: e.span,
                 }));
 
-                let call_func = decl::Function {
+                let mut call_func = decl::Function {
                     locals: Vec::new(),
                     is_unsafe: false,
                     visibility: crate::gid::Visibility::Private,
@@ -2797,6 +2797,9 @@ impl<'a> TypeChecker<'a> {
                     file: self.errors.file.clone(),
                     package: None,
                 };
+                // The body holds the IDs of the function around the closure. A parallel compile
+                // does not check this function, so it gets its own IDs here.
+                crate::syntax::locals::number_locals(&mut call_func);
 
                 self.mono.functions.push((call_func, 0));
 
@@ -3300,7 +3303,7 @@ fn visit_new_old_values(
 /// Whether the prover can read the fact `e` as true or false. It knows only numbers, so a `bool`
 /// variable such as the `c` of `if c` is not one. Inside "one branch or another", such a fact
 /// would make the prover ignore the whole fact.
-fn is_a_condition(e: &Expr) -> bool {
+pub(crate) fn is_a_condition(e: &Expr) -> bool {
     match e {
         Expr::RelationalOp(_) => true,
         Expr::LogicalOp(l) => is_a_condition(&l.lhs) && is_a_condition(&l.rhs),
