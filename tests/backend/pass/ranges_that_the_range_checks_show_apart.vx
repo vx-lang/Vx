@@ -1,0 +1,82 @@
+//===- ranges_that_the_range_checks_show_apart.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// With `-fbounds-checks`, the program stops at a view `q[a..b]` unless `0 <= a <= b <= rows`.
+// So after the view, the compiler knows these facts, and can show that two borrows of `q` share
+// no row with no `requires`. Without `-fbounds-checks`, nothing checks the view, so each
+// function is an error.
+//
+// Default code generator only: the legacy one refuses a range index with an error message.
+//
+// REQUIRES: flat-codegen
+// RUN: vxc %s -fbounds-checks 2>&1 | FileCheck %s
+// RUN: vxc %s -fbounds-checks -O2 2>&1 | FileCheck %s
+// RUN: vxc %s -j 2 -fbounds-checks 2>&1 | FileCheck %s
+// RUN: not vxc %s --action emit-mlir 2>&1 | FileCheck %s --check-prefix=OFF --implicit-check-not=Error
+
+// The check of `q[k..n]` shows `k <= n`.
+// OFF: Error[E4004] {{.*}}:[[@LINE+4]]:{{[0-9]+}}: Cannot borrow 'q' because it is already borrowed as mutable.
+fn two_ranges(k : i32, n : i32) -> void {
+  let mut q = Tensor<i32, [8, 2]>::fill(0);
+  let mut a = q[0..k];
+  let mut b = q[k..n];
+  if k > 0 {
+    a[0][0] = 1;
+  }
+  if n > k {
+    b[0][0] = 2;
+  }
+  println!("two ranges: {} {}", q[0][0], q[k][0]);
+}
+
+// The check of `q[0..k]` shows `0 <= k`, so the view does not end before it starts.
+// OFF: Error[E4009] {{.*}}:[[@LINE+5]]:{{[0-9]+}}: `q[j]` is assigned while it is borrowed
+fn after_an_if(j : i32, k : i32) -> void {
+  let mut q = Tensor<i32, [8]>::fill(0);
+  let a = q[0..k];
+  if j >= k {
+    q[j] = 1;
+  }
+  println!("after an if: {} {}", a.extent(0), q[j]);
+}
+
+// `q[j..n]` and `q[0..k]` allow `j == 8` and `k == 8`, so they do not show that `q[j]` and
+// `q[k]` exist. The writes compile, and their own checks run when the program runs.
+// OFF: Error[E4009] {{.*}}:[[@LINE+8]]:{{[0-9]+}}: `q[k]` is assigned while it is borrowed
+fn an_index_at_the_end_of_a_range(j : i32, k : i32) -> void {
+  let mut q = Tensor<i32, [8]>::fill(0);
+  let n = 8;
+  let r = q[j..n];
+  println!("rows in q[j..n]: {}", r.extent(0));
+  q[j] = 1;
+  let a = q[0..k];
+  q[k] = 2;
+  println!("an index at the end of a range: {} {} {}", a.extent(0), q[j], q[k]);
+}
+
+// A tensor with `?` rows has at most `i64::MAX` rows, so `i64` ends give the facts too.
+// OFF: Error[E4009] {{.*}}:[[@LINE+5]]:{{[0-9]+}}: `q[j]` is assigned while it is borrowed
+fn rows_that_an_i64_holds(j : i64, k : i64) -> void {
+  let mut q = Tensor<i32, [?]>::new([8]);
+  let r = q[k..j];
+  let a = q[0..k];
+  q[j] = 1;
+  println!("rows that an i64 holds: {} {} {}", r.extent(0), a.extent(0), q[j]);
+}
+
+fn main() -> i32 {
+  // CHECK: two ranges: 1 2
+  two_ranges(3, 6);
+  // CHECK-NEXT: after an if: 3 1
+  after_an_if(5, 3);
+  // CHECK-NEXT: rows in q[j..n]: 1
+  // CHECK-NEXT: an index at the end of a range: 2 1 2
+  an_index_at_the_end_of_a_range(7, 2);
+  // CHECK-NEXT: rows that an i64 holds: 2 3 1
+  rows_that_an_i64_holds(5, 3);
+  return 0;
+}
