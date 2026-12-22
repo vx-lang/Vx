@@ -5,11 +5,11 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// `unused(&q, a, b)` makes the view `q[a..b]` and reads nothing from it. The first call has rows
-// 1 to 3. In the second call, the end 2 is before the start 3.
+// `make_view(&q, a, b)` makes the view `q[a..b]`, rows `a` to `b - 1` of `q`, and reads nothing
+// from it. `q` has 6 rows, so `q[1..4]` is inside `q` and `q[4..8]` goes past the last row.
 //
-// With `-fbounds-checks`, the second view stops the program with an error, at -O0 and at -O2,
-// as a view that the program reads does.
+// With `-fbounds-checks`, `q[4..8]` stops the program with an error, at -O0 and at -O2, as a view
+// that the program reads does.
 //
 // Default code generator only: the legacy one refuses a range index with an error message.
 //
@@ -17,18 +17,19 @@
 // RUN: not vxc %s -fbounds-checks 2>&1 | FileCheck %s
 // RUN: not vxc %s -fbounds-checks -O2 2>&1 | FileCheck %s
 //
-// CHECK: {{^}}rows 1 to 4: 1{{$}}
+// CHECK: {{^}}made q[1..4]{{$}}
 // CHECK-NEXT: {{^}}index out of bounds: an index is outside the shape of the tensor{{$}}
-// CHECK-NOT: rows 3 to 2
+// CHECK-NOT: made q[4..8]
 
-fn unused(q : &Tensor<i32, [6, 2]>, a : i64, b : i64) -> i32 {
+fn make_view(q : &Tensor<i32, [6, 2]>, a : i64, b : i64) -> void {
   let _r = q[a..b];
-  return 1;
 }
 
 fn main() -> i32 {
   let q = Tensor<i32, [6, 2]>::fill(5);
-  println!("rows 1 to 4: {}", unused(&q, 1, 4));
-  println!("rows 3 to 2: {}", unused(&q, 3, 2));
+  make_view(&q, 1, 4);
+  println!("made q[1..4]");
+  make_view(&q, 4, 8);
+  println!("made q[4..8]");
   return 0;
 }
