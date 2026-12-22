@@ -380,6 +380,8 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "optimizations/pass/a_parallel_loop_that_reads_the_extent_of_a_tensor_that_it_writes_runs_in_parallel.vx",
         // needs --machine
         "optimizations/pass/a_tensor_parameter_names_its_run_time_extents.vx",
+        // needs --machine
+        "optimizations/pass/gpu_neg_and_abs_keep_the_sign_of_a_nan_in_ptx.vx",
     ];
     // Each program is its own run of vxc, so the programs run in parallel. `collect` keeps the
     // order of the corpus, so the messages below do not change from run to run.

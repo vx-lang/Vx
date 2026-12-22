@@ -1,0 +1,275 @@
+//===- gpu_neg_and_abs_keep_the_sign_of_a_nan.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `-x` flips the sign bit of a float, and `x.abs()` clears it. No other bit changes, even when x
+// is NaN. A kernel on an NVIDIA GPU must give the same bits as the CPU.
+//
+// For each float type, a kernel computes 8 results from each of 12 inputs. The inputs are four
+// NaNs, both zeros, both infinities, 1.5, -1.5 and the smallest number of each sign. The program
+// prints each result that is wrong, and then the number of correct results.
+//
+// Three more kernels use the same inputs. `pick` stores -x or x.abs(). `four_lanes` and `two_lanes`
+// store -v and the absolute value of a vector v, which has four f32 lanes or two f16 lanes.
+//
+// REQUIRES: nvidia-gpu
+// RUN: vxc %s --host default --machine fleet/a100-80.vx --run 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=wrong
+// RUN: vxc %s --legacy-codegen --host default --machine fleet/a100-80.vx --run 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=wrong
+// CHECK: f32: 96 correct
+// CHECK-NEXT: f64: 96 correct
+// CHECK-NEXT: f16: 96 correct
+// CHECK-NEXT: bf16: 96 correct
+// CHECK-NEXT: pick: 12 correct
+// CHECK-NEXT: four_lanes: 24 correct
+// CHECK-NEXT: two_lanes: 24 correct
+
+import core::num;
+import core::simd;
+
+// Makes the functions for one float type. `$int` is the MLIR integer type and `$bits` the Vx
+// integer type of the same width. `$sign` is the sign bit, and `$two` is the bits of 2.0.
+macro_rules float_checks {
+  ($t : ident, $int : ident, $bits : ident, $kernel : ident, $check : ident, $from_bits : ident, $to_bits : ident, $sign : expr, $two : expr) => {
+    fn $from_bits(v : $bits) -> $t {
+      return mlir!( inputs : (%v = v : $int), returns : $t, dialects : ["arith"]) {
+        %r = "arith.bitcast"(%v) : ($int) -> $t
+        macro.yield %r : $t
+      };
+    }
+
+    fn $to_bits(x : $t) -> $bits {
+      return mlir!( inputs : (%x = x : $t), returns : $bits, dialects : ["arith"]) {
+        %r = "arith.bitcast"(%x) : ($t) -> $int
+        macro.yield %r : $int
+      };
+    }
+
+    pub fn $kernel(x : &Tensor<$t, [12], Memory::HBM>, out : &mut Tensor<$t, [12, 8], Memory::HBM>, n : i32) -> void {
+      spawn on(Topology::Device) {
+        for i in 0..n {
+          let v = x[i];
+          let two : $t = 2.0;
+          let one : $t = 1.0;
+          let zero : $t = 0.0;
+          out[i][0] = -v;
+          out[i][1] = v.abs();
+          out[i][2] = -v.abs();
+          out[i][3] = two.copysign(-v);
+          out[i][4] = two.copysign(v.abs());
+          out[i][5] = if (-v).is_sign_negative() { one } else { zero };
+          out[i][6] = if v.abs().is_sign_negative() { one } else { zero };
+          // This loop flips the sign n + 1 times. That is an odd number, so the result is -v.
+          let mut flipped = v;
+          for k in 0..n + 1 {
+            flipped = -flipped;
+          }
+          out[i][7] = flipped;
+        }
+      }
+      return;
+    }
+
+    fn $check(inputs : Tensor<$bits, [12]>) -> i32 {
+      let mut x = Tensor<$t, [12]>::fill(0.0);
+      for i in 0..12 {
+        x[i] = $from_bits(inputs[i]);
+      }
+      let on_gpu = transfer(x, Memory::HBM);
+      let mut results = transfer(Tensor<$t, [12, 8]>::fill(0.0), Memory::HBM);
+      $kernel(&on_gpu, &mut results, 12);
+      let out = transfer(results, Memory::CPU_DRAM);
+      let one : $t = 1.0;
+      let two : $t = 2.0;
+      let mut correct = 0;
+      for i in 0..12 {
+        let v = x[i];
+        let magnitude = inputs[i] & !$sign;
+        let negated = inputs[i] ^ $sign;
+        let is_positive = magnitude == inputs[i];
+        let mut expected = Tensor<$bits, [8]>::fill(negated);
+        expected[1] = magnitude;
+        expected[2] = magnitude | $sign;
+        expected[3] = if is_positive { $two | $sign } else { $two };
+        expected[4] = $two;
+        expected[5] = if is_positive { $to_bits(one) } else { 0 };
+        expected[6] = 0;
+        // The CPU gives the expected bits too.
+        assert($to_bits(-v) == negated, "-x on the CPU");
+        assert($to_bits(v.abs()) == magnitude, "x.abs() on the CPU");
+        assert($to_bits(two.copysign(-v)) == expected[3], "copysign on the CPU");
+        for k in 0..8 {
+          let got = $to_bits(out[i][k]);
+          if got == expected[k] {
+            correct = correct + 1;
+          } else {
+            println!("wrong: input {} result {} has bits {}, not {}", inputs[i], k, got, expected[k]);
+          }
+        }
+      }
+      return correct;
+    }
+  };
+}
+
+float_checks!(f32, i32, u32, kernel_f32, check_f32, f32_from, f32_bits, 0x80000000u32, 0x40000000u32);
+float_checks!(f64, i64, u64, kernel_f64, check_f64, f64_from, f64_bits, 0x8000000000000000u64, 0x4000000000000000u64);
+float_checks!(f16, i16, u16, kernel_f16, check_f16, f16_from, f16_bits, 0x8000u16, 0x4000u16);
+float_checks!(bf16, i16, u16, kernel_bf16, check_bf16, bf16_from, bf16_bits, 0x8000u16, 0x4000u16);
+
+fn f32_inputs() -> Tensor<u32, [12]> {
+  return [
+    0x7fc00000u32, 0xffc00000u32, 0x7fc01234u32, 0xffc01234u32,
+    0x00000000u32, 0x80000000u32, 0x7f800000u32, 0xff800000u32,
+    0x3fc00000u32, 0xbfc00000u32, 0x00000001u32, 0x80000001u32
+  ];
+}
+
+fn f64_inputs() -> Tensor<u64, [12]> {
+  return [
+    0x7ff8000000000000u64, 0xfff8000000000000u64, 0x7ff8000000001234u64, 0xfff8000000001234u64,
+    0x0000000000000000u64, 0x8000000000000000u64, 0x7ff0000000000000u64, 0xfff0000000000000u64,
+    0x3ff8000000000000u64, 0xbff8000000000000u64, 0x0000000000000001u64, 0x8000000000000001u64
+  ];
+}
+
+fn f16_inputs() -> Tensor<u16, [12]> {
+  return [
+    0x7e00u16, 0xfe00u16, 0x7e12u16, 0xfe12u16, 0x0000u16, 0x8000u16,
+    0x7c00u16, 0xfc00u16, 0x3e00u16, 0xbe00u16, 0x0001u16, 0x8001u16
+  ];
+}
+
+// These are f64 values, because the GPU keeps the bits of an f32 NaN here even with `neg.f32`.
+pub fn pick(x : &Tensor<f64, [12], Memory::HBM>, out : &mut Tensor<f64, [12], Memory::HBM>, n : i32) -> void {
+  spawn on(Topology::Device) {
+    for i in 0..n {
+      let negated = -x[i];
+      let positive = x[i].abs();
+      out[i] = if i % 2 == 0 {
+        negated
+      } else {
+        positive
+      };
+    }
+  }
+  return;
+}
+
+fn check_pick(inputs : Tensor<u64, [12]>) -> i32 {
+  let mut x = Tensor<f64, [12]>::fill(0.0);
+  for i in 0..12 {
+    x[i] = f64_from(inputs[i]);
+  }
+  let on_gpu = transfer(x, Memory::HBM);
+  let mut results = transfer(Tensor<f64, [12]>::fill(0.0), Memory::HBM);
+  pick(&on_gpu, &mut results, 12);
+  let out = transfer(results, Memory::CPU_DRAM);
+  let mut correct = 0;
+  for i in 0..12 {
+    let expected = if i % 2 == 0 {
+      inputs[i] ^ 0x8000000000000000u64
+    } else {
+      inputs[i] & 0x7fffffffffffffffu64
+    };
+    let got = f64_bits(out[i]);
+    if got == expected {
+      correct = correct + 1;
+    } else {
+      println!("wrong: pick of input {} has bits {}, not {}", inputs[i], got, expected);
+    }
+  }
+  return correct;
+}
+
+pub fn four_lanes(x : &Tensor<f32, [12], Memory::HBM>, neg : &mut Tensor<f32, [12], Memory::HBM>, abs : &mut Tensor<f32, [12], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for i in 0..3 {
+      let mut v : <4 x f32> = splat(x[i * 4]);
+      v[1] = x[i * 4 + 1];
+      v[2] = x[i * 4 + 2];
+      v[3] = x[i * 4 + 3];
+      let a = -v;
+      let b = v.abs();
+      neg[i * 4] = a[0];
+      neg[i * 4 + 1] = a[1];
+      neg[i * 4 + 2] = a[2];
+      neg[i * 4 + 3] = a[3];
+      abs[i * 4] = b[0];
+      abs[i * 4 + 1] = b[1];
+      abs[i * 4 + 2] = b[2];
+      abs[i * 4 + 3] = b[3];
+    }
+  }
+  return;
+}
+
+pub fn two_lanes(x : &Tensor<f16, [12], Memory::HBM>, neg : &mut Tensor<f16, [12], Memory::HBM>, abs : &mut Tensor<f16, [12], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for i in 0..6 {
+      let mut v : <2 x f16> = splat(x[i * 2]);
+      v[1] = x[i * 2 + 1];
+      let a = -v;
+      let b : <2 x f16> = mlir!( inputs : (%v = v : vector<2xf16>), returns : <2 x f16>, dialects : ["math"]) {
+        %r = math.absf %v : vector<2xf16>
+        macro.yield %r : vector<2xf16>
+      };
+      neg[i * 2] = a[0];
+      neg[i * 2 + 1] = a[1];
+      abs[i * 2] = b[0];
+      abs[i * 2 + 1] = b[1];
+    }
+  }
+  return;
+}
+
+// Makes the function that compares the results of a kernel with vectors. `$sign` is the sign bit.
+macro_rules lane_checks {
+  ($t : ident, $bits : ident, $kernel : ident, $check : ident, $from_bits : ident, $to_bits : ident, $sign : expr) => {
+    fn $check(inputs : Tensor<$bits, [12]>) -> i32 {
+      let mut x = Tensor<$t, [12]>::fill(0.0);
+      for i in 0..12 {
+        x[i] = $from_bits(inputs[i]);
+      }
+      let on_gpu = transfer(x, Memory::HBM);
+      let mut gpu_neg = transfer(Tensor<$t, [12]>::fill(0.0), Memory::HBM);
+      let mut gpu_abs = transfer(Tensor<$t, [12]>::fill(0.0), Memory::HBM);
+      $kernel(&on_gpu, &mut gpu_neg, &mut gpu_abs);
+      let neg = transfer(gpu_neg, Memory::CPU_DRAM);
+      let abs = transfer(gpu_abs, Memory::CPU_DRAM);
+      let mut correct = 0;
+      for i in 0..12 {
+        if $to_bits(neg[i]) == inputs[i] ^ $sign {
+          correct = correct + 1;
+        } else {
+          println!("wrong: -v for the lane {} has bits {}", inputs[i], $to_bits(neg[i]));
+        }
+        if $to_bits(abs[i]) == inputs[i] & !$sign {
+          correct = correct + 1;
+        } else {
+          println!("wrong: abs of the lane {} has bits {}", inputs[i], $to_bits(abs[i]));
+        }
+      }
+      return correct;
+    }
+  };
+}
+
+lane_checks!(f32, u32, four_lanes, check_four_lanes, f32_from, f32_bits, 0x80000000u32);
+lane_checks!(f16, u16, two_lanes, check_two_lanes, f16_from, f16_bits, 0x8000u16);
+
+fn main() -> i32 {
+  println!("f32: {} correct", check_f32(f32_inputs()));
+  println!("f64: {} correct", check_f64(f64_inputs()));
+  println!("f16: {} correct", check_f16(f16_inputs()));
+  println!("bf16: {} correct", check_bf16([
+    0x7fc0u16, 0xffc0u16, 0x7fc5u16, 0xffc5u16, 0x0000u16, 0x8000u16,
+    0x7f80u16, 0xff80u16, 0x3fc0u16, 0xbfc0u16, 0x0001u16, 0x8001u16
+  ]));
+  println!("pick: {} correct", check_pick(f64_inputs()));
+  println!("four_lanes: {} correct", check_four_lanes(f32_inputs()));
+  println!("two_lanes: {} correct", check_two_lanes(f16_inputs()));
+  return 0;
+}
