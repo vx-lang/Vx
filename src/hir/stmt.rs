@@ -3591,6 +3591,9 @@ impl<'a> TypeChecker<'a> {
                 );
             }
         }
+        if copies_into_tensor {
+            self.check_tensor_written_through_reference_is_visible(&lhs_ty, &lhs.span());
+        }
         // The right-hand side is read before the write, so `o = o` still reads a moved `o`.
         self.restore_moved(moved_before);
         // `r = v` gives `r` a new value, so the borrows `r` held end, unless `v` reads `r`. A

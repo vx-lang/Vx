@@ -4083,6 +4083,36 @@ impl<'a> TypeChecker<'a> {
         self.borrow.forget_one_copy_each(ended);
     }
 
+    /// `*t = v` copies the elements of `v` into the tensor that `t` refers to. The copy runs
+    /// where the program is running, so that memory must be visible here.
+    pub(crate) fn check_tensor_written_through_reference_is_visible(
+        &mut self,
+        tensor: &Type,
+        span: &crate::syntax::Span,
+    ) {
+        let Some(owner) = tensor.placement().map(|p| p.topology.clone()) else {
+            return;
+        };
+        if self.speculating
+            || self
+                .transfer_cost_graph
+                .is_type_accessible(&self.active_topology, &owner, tensor)
+        {
+            return;
+        }
+        self.errors.error_with_code(
+            crate::diagnostic::DiagnosticCode::E6003,
+            format!(
+                "assigning through a reference copies the new values into the tensor it refers \
+                 to, and {active} cannot write to {space}. Do the assignment in a `spawn` where \
+                 {space} is visible, or return the new tensor",
+                active = self.active_topology.display_name(),
+                space = self.value_memory_space(tensor, &owner).name(),
+            ),
+            Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
+        );
+    }
+
     pub(crate) fn check_dereference_expr(&mut self, expr: &mut Expr, consume: bool) -> Type {
         match expr {
             Expr::Dereference(e) => {
