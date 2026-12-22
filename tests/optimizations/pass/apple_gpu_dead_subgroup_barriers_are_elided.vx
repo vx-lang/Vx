@@ -1,0 +1,238 @@
+//===- apple_gpu_dead_subgroup_barriers_are_elided.vx ------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Each lane loop of a subgroup ends with a subgroup barrier (`simdgroup_barrier`), where its 32
+// lanes wait for each other. On the Apple GPU, the compiler removes one when a block barrier
+// (`threadgroup_barrier`) follows and no two lanes need an order before that:
+// - `private_writes_before_a_block_barrier`: between the two barriers, each lane touches only its
+//   own registers and device memory that no lane writes.
+// - `writes_to_a_tile_that_no_lane_read`: since the barrier before, the lanes only read shared
+//   memory. Before the block barrier, they write only a shared tile that they did not read.
+//
+// A barrier stays when one lane reads what another lane wrote before it, or when one lane writes
+// what another lane read before it. The barrier before a `lanes::copy` to device memory stays too.
+//
+// `--implicit-check-not` makes the test fail for each `simdgroup_barrier` that no line below names.
+//
+// RUN: vxc %s --host default --machine fleet/m4-uma.vx --emit-msl -o %t.metal
+// RUN: FileCheck %s --check-prefix=MSL --implicit-check-not=simdgroup_barrier --input-file=%t.metal
+// RUN: vxc %s --legacy-codegen --host default --machine fleet/m4-uma.vx --emit-msl -o %t.ast.metal
+// RUN: FileCheck %s --check-prefix=MSL --implicit-check-not=simdgroup_barrier --input-file=%t.ast.metal
+// RUN: vxc %s --host default --machine fleet/m4-uma.vx --run 2>&1 | FileCheck %s --check-prefix=OUT --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen --host default --machine fleet/m4-uma.vx --run 2>&1 | FileCheck %s --check-prefix=OUT --implicit-check-not=Error
+//
+// MSL-LABEL: kernel void private_writes_before_a_block_barrier(
+// MSL: threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+// MSL: simdgroup_multiply_accumulate(vx_sums0[
+// MSL: = p1[
+// MSL: threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+// MSL: threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+// MSL: simdgroup_multiply_accumulate(vx_sums0[
+// MSL: simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+// MSL: simdgroup_store(vx_sums0[
+// MSL: threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+// MSL: return;
+//
+// MSL-LABEL: kernel void read_after_write_keeps_its_barrier(
+// MSL: = p1[
+// MSL: simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+// MSL: p0[{{.*}}] =
+// MSL: threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+// MSL: return;
+//
+// MSL-LABEL: kernel void write_after_read_keeps_its_barrier(
+// MSL: = p1[
+// MSL: threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+// MSL: simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+// MSL: threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+// MSL: p0[{{.*}}] =
+// MSL: threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+// MSL: return;
+//
+// MSL-LABEL: kernel void writes_to_a_tile_that_no_lane_read(
+// MSL: threadgroup float {{vx_npu_kernel_[0-9]+_smem_[0-9]+}}[64];
+// MSL: threadgroup float {{vx_npu_kernel_[0-9]+_smem_[0-9]+}}[64];
+// MSL: = p1[
+// MSL: threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+// MSL: simd_max(
+// MSL: simd_sum(
+// MSL: threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+// MSL: p0[{{.*}}] =
+// MSL: threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+// MSL: return;
+//
+// OUT: {{^}}private: 40 40 not read: 0 31 write after read: 2 32 read after write: 1 0{{$}}
+
+pub fn private_writes_before_a_block_barrier(out : &mut Tensor<f32, [8, 16], Memory::HBM>, x : &Tensor<f16, [64], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let mut sa = unsafe { Tensor<f16, [2, 8, 8], Memory::SMEM>::uninit() };
+      let mut sb = unsafe { Tensor<f16, [2, 8, 8], Memory::SMEM>::uninit() };
+      let mut stage = unsafe { Tensor<f16, [2, 32], Memory::SMEM>::uninit() };
+      let mut acc = unsafe { Tensor<f32, [2, 8, 8], Memory::SMEM>::uninit() };
+      for sg in 0..2 across subgroups {
+        lanes::fill(&mut acc[sg], 0.0);
+        for l in 0..32 across lanes {
+          if l < 8 {
+            for k in 0..8 {
+              sa[sg][l][k] = 1.0 as f16;
+              sb[sg][l][k] = 1.0 as f16;
+            }
+          }
+        }
+      }
+      for step in 0..2 {
+        for sg in 0..2 across subgroups {
+          acc[sg] = acc[sg] + (sa[sg] as f32) @ (sb[sg] as f32);
+          for l in 0..32 across lanes {
+            // Only lane `l` uses `stage[sg][l]`, so the compiler keeps it in a register.
+            stage[sg][l] = x[sg * 32 + l];
+          }
+        }
+        for sg in 0..2 across subgroups {
+          for l in 0..32 across lanes {
+            if l < 8 {
+              for k in 0..8 {
+                sa[sg][l][k] = stage[sg][l];
+              }
+            }
+          }
+        }
+      }
+      for sg in 0..2 across subgroups {
+        acc[sg] = acc[sg] + (sa[sg] as f32) @ (sb[sg] as f32);
+        lanes::copy(out, &acc[sg], [0, sg * 8]);
+      }
+    }
+  }
+  return;
+}
+
+pub fn writes_to_a_tile_that_no_lane_read(out : &mut Tensor<f32, [64], Memory::HBM>, x : &Tensor<f32, [64], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let mut src = unsafe { Tensor<f32, [2, 32], Memory::SMEM>::uninit() };
+      let mut dst = unsafe { Tensor<f32, [2, 32], Memory::SMEM>::uninit() };
+      let mut tmp = unsafe { Tensor<f32, [2, 32], Memory::SMEM>::uninit() };
+      let mut st = unsafe { Tensor<f32, [2, 32], Memory::SMEM>::uninit() };
+      for sg in 0..2 across subgroups {
+        for l in 0..32 across lanes {
+          src[sg][l] = x[sg * 32 + l];
+          st[sg][l] = 0.0;
+        }
+      }
+      for sg in 0..2 across subgroups {
+        for l in 0..32 across lanes {
+          tmp[sg][l] = src[sg][(l + 1) % 32];
+        }
+        let m = lanes::max_unordered(&tmp[sg], 32);
+        for l in 0..32 across lanes {
+          let v = m - tmp[sg][l];
+          dst[sg][l] = v;
+          tmp[sg][l] = v;
+        }
+        let s = lanes::sum_unordered(&tmp[sg], 32);
+        for l in 0..32 across lanes {
+          st[sg][l] = st[sg][l] + s;
+        }
+      }
+      for sg in 0..2 across subgroups {
+        for l in 0..32 across lanes {
+          // A lane reads the element of another lane, so `dst` stays in shared memory.
+          out[sg * 32 + l] = dst[sg][(l + 1) % 32];
+        }
+      }
+    }
+  }
+  return;
+}
+
+pub fn read_after_write_keeps_its_barrier(out : &mut Tensor<f32, [64], Memory::HBM>, x : &Tensor<f32, [64], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let mut buf = unsafe { Tensor<f32, [2, 32], Memory::SMEM>::uninit() };
+      for sg in 0..2 across subgroups {
+        for l in 0..32 across lanes {
+          // The next loop reads what another lane writes here, so the barrier stays.
+          buf[sg][l] = x[sg * 32 + l];
+        }
+        for l in 0..32 across lanes {
+          out[sg * 32 + l] = buf[sg][(l + 1) % 32];
+        }
+      }
+    }
+  }
+  return;
+}
+
+pub fn write_after_read_keeps_its_barrier(out : &mut Tensor<f32, [64], Memory::HBM>, x : &Tensor<f32, [64], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let mut buf = unsafe { Tensor<f32, [2, 32], Memory::SMEM>::uninit() };
+      let mut tmp = unsafe { Tensor<f32, [2, 32], Memory::SMEM>::uninit() };
+      for sg in 0..2 across subgroups {
+        for l in 0..32 across lanes {
+          buf[sg][l] = x[sg * 32 + l];
+        }
+      }
+      for sg in 0..2 across subgroups {
+        for l in 0..32 across lanes {
+          // The next loop writes what another lane reads here, so the barrier stays.
+          tmp[sg][l] = buf[sg][(l + 1) % 32];
+        }
+        for l in 0..32 across lanes {
+          buf[sg][l] = tmp[sg][l] + 1.0;
+        }
+      }
+      for sg in 0..2 across subgroups {
+        for l in 0..32 across lanes {
+          out[sg * 32 + l] = buf[sg][l];
+        }
+      }
+    }
+  }
+  return;
+}
+
+fn main() -> i32 {
+  let hx16 = Tensor<f16, [64]>::fill(2.0 as f16);
+  let x16 = transfer(hx16, Memory::HBM);
+  let mut out_a = transfer(Tensor<f32, [8, 16]>::fill(0.0), Memory::HBM);
+  private_writes_before_a_block_barrier(&mut out_a, &x16);
+  let ha = transfer(out_a, Memory::CPU_DRAM);
+
+  let mut hx32 = Tensor<f32, [64]>::fill(0.0);
+  for i in 0..64 {
+    hx32[i] = (i % 32) as f32;
+  }
+  let x32 = transfer(hx32, Memory::HBM);
+
+  let mut out_b = transfer(Tensor<f32, [64]>::fill(0.0), Memory::HBM);
+  writes_to_a_tile_that_no_lane_read(&mut out_b, &x32);
+  let hb = transfer(out_b, Memory::CPU_DRAM);
+
+  let mut out_after_read = transfer(Tensor<f32, [64]>::fill(0.0), Memory::HBM);
+  write_after_read_keeps_its_barrier(&mut out_after_read, &x32);
+  let h_after_read = transfer(out_after_read, Memory::CPU_DRAM);
+
+  let mut out_after_write = transfer(Tensor<f32, [64]>::fill(0.0), Memory::HBM);
+  read_after_write_keeps_its_barrier(&mut out_after_write, &x32);
+  let h_after_write = transfer(out_after_write, Memory::CPU_DRAM);
+
+  println!(
+    "private: {} {} not read: {} {} write after read: {} {} read after write: {} {}",
+    ha[0][0] as i32,
+    ha[7][15] as i32,
+    hb[29] as i32,
+    hb[30] as i32,
+    h_after_read[0] as i32,
+    h_after_read[30] as i32,
+    h_after_write[0] as i32,
+    h_after_write[31] as i32
+  );
+  return 0;
+}
