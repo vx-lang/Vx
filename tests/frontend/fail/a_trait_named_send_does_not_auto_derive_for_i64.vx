@@ -44,3 +44,5 @@ fn main() -> i32 {
   move_an_arc_of_a_cell_into_a_task();
   return 0;
 }
+
+// CHECK: 2 error(s) emitted
