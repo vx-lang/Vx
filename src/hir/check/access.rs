@@ -1931,10 +1931,7 @@ impl<'a> TypeChecker<'a> {
                 self.indexed_name = None;
                 if let Some((name, mut path)) = place {
                     if !self.borrow.skip_borrow_check && !self.speculating {
-                        crate::hir::places::push_path_element(
-                            &mut path,
-                            crate::hir::places::index_element(idx),
-                        );
+                        crate::hir::places::push_index(&mut path, idx);
                         let live = self.borrow.live_borrows(&name).to_vec();
                         // As for a variable.
                         let conflict = live.iter().find(|b| {
@@ -2479,7 +2476,10 @@ impl<'a> TypeChecker<'a> {
                 let region = place.as_ref().map_or(self.scopes.len(), |(name, _)| {
                     (self.scope_depth_of(name) + 1).min(self.scopes.len())
                 });
-                if let Some((name, path)) = place {
+                if let Some((name, mut path)) = place {
+                    if self.is_broadcast_root(&name) {
+                        crate::hir::places::collapse_indices(&mut path);
+                    }
                     if *is_mut {
                         self.check_two_mut_element_borrows(&name, &path, span);
                     }
@@ -2490,16 +2490,19 @@ impl<'a> TypeChecker<'a> {
                         // its own borrow of it.
                         if is_reborrow {
                             // What `rq` only borrows shared, `&mut *rq` cannot change either.
-                            for (owner, owner_path, owner_mut) in
+                            for (owner, mut owner_path, owner_mut) in
                                 self.borrow.borrowed_by_with_mutability(&name)
                             {
+                                if !path.is_empty() {
+                                    crate::hir::places::push_whole(&mut owner_path);
+                                }
                                 self.record_result_borrow(&owner, owner_path, *is_mut && owner_mut);
                             }
                         }
                         // `&v[1]` with `v` a view points into what `v` views, and keeps it
                         // borrowed after the last use of `v`. Conflicts are checked on `v`,
                         // which holds its own borrow of it.
-                        if self.borrow.views.contains_key(name.as_str()) {
+                        if self.view_for(name.as_str()).is_some() {
                             let view = self.view_into(name.clone(), path.clone());
                             for (owner, owner_path) in view.owners.iter().chain(&view.behind) {
                                 self.record_result_borrow(owner, owner_path.clone(), *is_mut);
@@ -2770,10 +2773,7 @@ impl<'a> TypeChecker<'a> {
             }
             Expr::IndexAccess(i) => {
                 let (root, mut path) = self.reborrow_base_and_path(&i.base)?;
-                crate::hir::places::push_path_element(
-                    &mut path,
-                    crate::hir::places::index_element(&i.index),
-                );
+                crate::hir::places::push_index(&mut path, &i.index);
                 Some((root, path))
             }
             _ => None,
@@ -3757,12 +3757,7 @@ impl<'a> TypeChecker<'a> {
             return;
         }
         // `let mut` does not help a view through a shared reference: it only allows reading.
-        if let Some(shared) = self
-            .borrow
-            .views
-            .get(name)
-            .and_then(|v| v.through_shared.clone())
-        {
+        if let Some(shared) = self.view_for(name).and_then(|v| v.through_shared.clone()) {
             self.errors.error_with_code(
                 crate::diagnostic::DiagnosticCode::E4006,
                 format!(
@@ -3866,6 +3861,8 @@ impl<'a> TypeChecker<'a> {
             }
         }
         if persist {
+            let mut path = path;
+            crate::hir::places::push_whole(&mut path);
             self.record_result_borrow(base, path, record_is_mut);
         }
     }
