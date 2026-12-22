@@ -57,8 +57,11 @@ Memory SMEM {
   within: Memory::L2, capacity: 32 KiB, bandwidth: 128 B/cyc, clock: 1.4 GHz, granule: 1 KiB, managed: explicit, scope: sm, replicas: 10
 }
 
-// spec: Apple AGX (Apple9 family) -- at most 128 32-bit registers per thread (512 bytes).
-// A tensor here stays in registers, so each index must be known when compiling (E6033).
+// UNVERIFIED per-thread register file limit: Apple does not publish a per-thread register count
+// in the Metal Feature Set Tables. Asahi Linux / Dougall Johnson's Apple AGX ISA documentation
+// reports 128 32-bit registers (`r0`..`r127`, 512 B) per thread, matching how the NVIDIA fleet
+// files declare the full architectural per-thread limit (255 x 4 = 1020 B). A tensor here stays
+// in registers, so each index must be known when compiling (E6033).
 Memory REG {
   within: Memory::SMEM, capacity: 512 B, managed: explicit, scope: thread
 }

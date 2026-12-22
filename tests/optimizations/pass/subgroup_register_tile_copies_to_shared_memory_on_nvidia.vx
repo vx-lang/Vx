@@ -21,6 +21,15 @@
 // RUN: vxc %s --host default --machine fleet/a100-80.vx --run 2>&1 | FileCheck %s --check-prefix=OUT --implicit-check-not=Error
 // RUN: vxc %s --legacy-codegen --host default --machine fleet/a100-80.vx --run 2>&1 | FileCheck %s --check-prefix=OUT --implicit-check-not=Error
 //
+// PTX-LABEL: .entry reg_tile_in_match_arms(
+// Both match arms keep `acc` in `mma.sync` registers with no local memory (2 ops in arm 0, 4 in `_`).
+// PTX: mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+// PTX: mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+// PTX: mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+// PTX: mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+// PTX: mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+// PTX: mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+//
 // PTX-LABEL: .entry reg_to_smem_and_hbm(
 // The copy to `ss` in the first pass of the `step` loop, and then in the second pass.
 // PTX: mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
@@ -52,7 +61,7 @@
 // The write of 1000.0 to `scale`.
 // PTX: st.shared.b32 {{.*}}, 1148846080;
 //
-// OUT: {{^}}nvidia: 48 96 scale: 34000 34000{{$}}
+// OUT: {{^}}nvidia: 48 96 scale: 34000 34000 match: 16 32 48 96{{$}}
 
 pub fn reg_to_smem_and_hbm(out : &mut Tensor<f32, [16, 32], Memory::HBM>) -> void {
   spawn on(Topology::Device) {
@@ -137,6 +146,43 @@ pub fn scales_written_after_scale_rows(out : &mut Tensor<f32, [16, 32], Memory::
   return;
 }
 
+// A `Memory::REG` subgroup register tile used inside uniform `match` arms stays in `mma.sync`
+// registers across both arms on NVIDIA GPUs.
+pub fn reg_tile_in_match_arms(out : &mut Tensor<f32, [16, 32], Memory::HBM>, mode : i32) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let mut sa = unsafe { Tensor<f16, [2, 16, 16], Memory::SMEM>::uninit() };
+      let mut sb = unsafe { Tensor<f16, [2, 16, 16], Memory::SMEM>::uninit() };
+      let mut scale = unsafe { Tensor<f32, [2, 16], Memory::SMEM>::uninit() };
+      let mut acc = unsafe { Tensor<f32, [2, 16, 16], Memory::REG>::uninit() };
+      for sg in 0..2 across subgroups {
+        lanes::fill(&mut acc[sg], 0.0);
+        for l in 0..32 across lanes {
+          if l < 16 {
+            scale[sg][l] = 2.0;
+            for c in 0..16 {
+              sa[sg][l][c] = 1.0 as f16;
+              sb[sg][l][c] = (sg + 1) as f16;
+            }
+          }
+        }
+        match mode {
+          0 => {
+            acc[sg] = acc[sg] + (sa[sg] as f32) @ (sb[sg] as f32);
+          }
+          _ => {
+            acc[sg] = acc[sg] + (sa[sg] as f32) @ (sb[sg] as f32);
+            lanes::scale_rows(&mut acc[sg], &scale[sg]);
+            acc[sg] = acc[sg] + (sa[sg] as f32) @ (sb[sg] as f32);
+          }
+        }
+        lanes::copy(out, &acc[sg], [0, sg * 16]);
+      }
+    }
+  }
+  return;
+}
+
 fn main() -> i32 {
   let mut out = transfer(Tensor<f32, [16, 32]>::fill(0.0), Memory::HBM);
   // sg=0: step 0 gives 16, step 1 gives 16 * 2 + 16 = 48; sg=1: 32 -> 32 * 2 + 32 = 96.
@@ -146,7 +192,25 @@ fn main() -> i32 {
   let mut scale_out = transfer(Tensor<f32, [16, 32]>::fill(0.0), Memory::HBM);
   scales_written_after_scale_rows(&mut scale_out);
   let h_scale = transfer(scale_out, Memory::CPU_DRAM);
-  // (1 + 16) * 2 * 1000 = 34000.
-  println!("nvidia: {} {} scale: {} {}", h[0][0] as i32, h[15][31] as i32, h_scale[0][0] as i32, h_scale[15][31] as i32);
+
+  let mut m0 = transfer(Tensor<f32, [16, 32]>::fill(0.0), Memory::HBM);
+  reg_tile_in_match_arms(&mut m0, 0);
+  let hm0 = transfer(m0, Memory::CPU_DRAM);
+
+  let mut m1 = transfer(Tensor<f32, [16, 32]>::fill(0.0), Memory::HBM);
+  reg_tile_in_match_arms(&mut m1, 1);
+  let hm1 = transfer(m1, Memory::CPU_DRAM);
+  // (1 + 16) * 2 * 1000 = 34000; match mode 0: 16/32; mode 1: 16*2+16=48, 32*2+32=96.
+  println!(
+    "nvidia: {} {} scale: {} {} match: {} {} {} {}",
+    h[0][0] as i32,
+    h[15][31] as i32,
+    h_scale[0][0] as i32,
+    h_scale[15][31] as i32,
+    hm0[0][0] as i32,
+    hm0[15][31] as i32,
+    hm1[0][0] as i32,
+    hm1[15][31] as i32,
+  );
   return 0;
 }

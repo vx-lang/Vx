@@ -40,14 +40,14 @@ const REGISTERS_A_LANE: u64 = 128;
 /// The lanes of a subgroup that holds a row of a tile of sums.
 const SUBGROUP_LANES: u64 = 32;
 
-/// The uses of the row of a `Memory::REG` tile of sums that keep the tile in registers.
-const REGISTER_USES: &str = "a `lanes::fill`, a `lanes::scale_rows`, a lane matmul that adds to \
-                             it, or a `lanes::copy` out of it into a tensor in memory";
-
-/// The uses of the row of a shared-memory tile of sums that keep the tile in registers.
-const SHARED_REGISTER_USES: &str = "a `lanes::fill`, a `lanes::scale_rows`, a lane matmul that \
-                                    adds to it, or a `lanes::copy` out of it into a tensor that \
-                                    is not in shared memory";
+/// The uses of the row of a tile of sums that keep the tile in registers, with the allowed
+/// `lanes::copy` destination phrased as `copy_dst`.
+fn register_uses(copy_dst: &str) -> String {
+    format!(
+        "a `lanes::fill`, a `lanes::scale_rows`, a lane matmul that adds to it, or a \
+         `lanes::copy` out of it into {copy_dst}"
+    )
+}
 
 /// The GPU of a kernel, as far as matmuls of tiles in registers go.
 #[derive(Clone, Copy, PartialEq)]
@@ -118,7 +118,7 @@ impl crate::hir::TypeChecker<'_> {
         }
         // Each tile in registers, with its position, and its space and the capacity of that.
         let mut in_registers: HashMap<String, (Span, String, Option<u64>)> = HashMap::new();
-        for (name, at, ty) in std::mem::take(&mut self.block_register_tiles) {
+        for (name, at, ty) in std::mem::take(&mut self.lane_state.block_register_tiles) {
             let Type::Tensor(elem, dims, Some(place)) = ty else {
                 continue;
             };
@@ -135,7 +135,7 @@ impl crate::hir::TypeChecker<'_> {
                 .map(|c| c.0);
             in_registers.insert(name, (at, place.space.name(), cap));
         }
-        let across_indices = std::mem::take(&mut self.across_register_indices);
+        let across_indices = std::mem::take(&mut self.lane_state.across_register_indices);
         let mut lets: HashMap<String, usize> = HashMap::new();
         count_lets(body, &mut lets);
         // A name that two `let`s bind could name either tile.
@@ -212,7 +212,8 @@ impl crate::hir::TypeChecker<'_> {
                         format!(
                             "this use of `{name}` needs it in memory, but it is a tile in \
                              registers. Each use must take the row of its subgroup, \
-                             `{name}[w]`: {REGISTER_USES}"
+                             `{name}[w]`: {}",
+                            register_uses("a tensor in memory")
                         ),
                         use_at,
                     ),
@@ -326,8 +327,9 @@ impl crate::hir::TypeChecker<'_> {
                 format!(
                     "this use of `{name}` keeps the tile of the sums of the matmul on line {} in \
                      shared memory, {bytes} bytes. For the tile to stay in registers, each use \
-                     must take the row of its subgroup, `{name}[w]`: {SHARED_REGISTER_USES}",
-                    matmul.line
+                     must take the row of its subgroup, `{name}[w]`: {}",
+                    matmul.line,
+                    register_uses("a tensor that is not in shared memory")
                 ),
                 use_at,
             ),
@@ -409,7 +411,7 @@ impl crate::hir::TypeChecker<'_> {
         let walk = Walk {
             tiles,
             in_registers,
-            operands: &self.matmul_operands,
+            operands: &self.lane_state.matmul_operands,
             visible: desc.map_or(&[], |d| &d.visibility),
             gpu,
             block_lanes,

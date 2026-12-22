@@ -760,7 +760,7 @@ impl crate::hir::TypeChecker<'_> {
         };
         match size_of(&arg_types[0], ElementType::F32) {
             Some(n) => {
-                self.lane_reductions.insert(call_span, n as u64);
+                self.lane_state.lane_reductions.insert(call_span, n as u64);
             }
             None => _ = self.errors.error_with_code(
                 DiagnosticCode::E3003,
@@ -843,7 +843,7 @@ impl crate::hir::TypeChecker<'_> {
         };
         match size {
             Some(n) => {
-                self.lane_reductions.insert(call_span, n as u64);
+                self.lane_state.lane_reductions.insert(call_span, n as u64);
             }
             None => {
                 _ = self.errors.error_with_code(
@@ -1218,7 +1218,7 @@ impl crate::hir::TypeChecker<'_> {
             );
         }
         if copy_out {
-            self.lane_copies_out.insert(call_span, tile);
+            self.lane_state.lane_copies_out.insert(call_span, tile);
         }
         void
     }

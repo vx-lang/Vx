@@ -1034,20 +1034,9 @@ pub struct TypeChecker<'a> {
     pub seam: crate::hir::check_state::SeamState,
     /// Traffic and capacity accounting. See [`crate::hir::check_state::TrafficState`].
     pub traffic: crate::hir::check_state::TrafficState,
-    /// The size of the tensor of each lane reduction, by the position of its call.
-    pub(crate) lane_reductions: HashMap<crate::syntax::Span, u64>,
-    /// The shape of the tile of each `lanes::copy` out of shared memory, by the position of its
-    /// call.
-    pub(crate) lane_copies_out: HashMap<crate::syntax::Span, Vec<u64>>,
-    /// The types of the two operands of each `@` in a device region, by the position of the `@`.
-    pub(crate) matmul_operands: HashMap<crate::syntax::Span, [crate::syntax::Type; 2]>,
-    /// The tensors in a `scope: thread` space that the code of a block makes outside its lane
-    /// loops, with the position of each `let` and the type of the tensor. Each one must be a tile
-    /// of sums that stays in the registers of the subgroups (check/subgroup_registers.rs).
-    pub(crate) block_register_tiles: Vec<(String, crate::syntax::Span, crate::syntax::Type)>,
-    /// Each index into a register tensor with the variable of an `across` loop: the tensor, the
-    /// variable and the position of the index.
-    pub(crate) across_register_indices: Vec<(String, String, crate::syntax::Span)>,
+    /// Per-function lane and register-tile state. See
+    /// [`crate::hir::check_state::FunctionLaneState`].
+    pub(crate) lane_state: crate::hir::check_state::FunctionLaneState,
 }
 
 /// The keys of `mapping` in the order that `generics` declares them, as the program writes the
@@ -1172,11 +1161,7 @@ impl<'a> TypeChecker<'a> {
             mono: Default::default(),
             seam: Default::default(),
             traffic: Default::default(),
-            lane_reductions: HashMap::new(),
-            lane_copies_out: HashMap::new(),
-            matmul_operands: HashMap::new(),
-            block_register_tiles: Vec::new(),
-            across_register_indices: Vec::new(),
+            lane_state: Default::default(),
         }
     }
 
@@ -2626,11 +2611,7 @@ impl<'a> TypeChecker<'a> {
         // the callee's cumulative check (mis-attributed and then lost to the caller, since that
         // check takes the map). Swap the per-function traffic out, restore it on exit.
         let prev_placements = std::mem::take(&mut self.traffic.memory_placements);
-        let prev_lane_reductions = std::mem::take(&mut self.lane_reductions);
-        let prev_lane_copies_out = std::mem::take(&mut self.lane_copies_out);
-        let prev_matmul_operands = std::mem::take(&mut self.matmul_operands);
-        let prev_block_register_tiles = std::mem::take(&mut self.block_register_tiles);
-        let prev_across_register_indices = std::mem::take(&mut self.across_register_indices);
+        let prev_lane_state = std::mem::take(&mut self.lane_state);
         // A callee checked from inside a caller's `tasks` block is not in that block.
         let prev_tasks = self.tasks.enter_function();
         let prev_call_sites = std::mem::take(&mut self.traffic.call_sites);
@@ -2950,11 +2931,7 @@ impl<'a> TypeChecker<'a> {
         );
         self.tokens = outer_tokens;
         self.traffic.memory_placements = prev_placements;
-        self.lane_reductions = prev_lane_reductions;
-        self.lane_copies_out = prev_lane_copies_out;
-        self.matmul_operands = prev_matmul_operands;
-        self.block_register_tiles = prev_block_register_tiles;
-        self.across_register_indices = prev_across_register_indices;
+        self.lane_state = prev_lane_state;
         self.traffic.call_sites = prev_call_sites;
         self.traffic.channel_rooms = prev_channel_rooms;
         self.traffic.moved_out = prev_moved_out;

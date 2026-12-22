@@ -778,7 +778,8 @@ impl<'a> TypeChecker<'a> {
                 ) {
                     if *op == BinaryOp::MatMul {
                         if self.device_spawn.is_some() && !self.speculating {
-                            self.matmul_operands
+                            self.lane_state
+                                .matmul_operands
                                 .insert(*span, [lhs_ty.clone(), rhs_ty.clone()]);
                         }
                         if el_ty_l != el_ty_r {

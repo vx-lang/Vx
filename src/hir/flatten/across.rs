@@ -60,7 +60,7 @@ pub(super) struct AcrossState {
     pub arrive_body: Option<usize>,
     /// The row of a tile that the code of a subgroup alone writes. `None` when the body of the
     /// subgroup loop binds the loop's index again.
-    pub subgroup_row: Option<SubgroupRow>,
+    pub subgroup_row: Option<across_lanes::SubgroupRow>,
     /// The subgroup loop gives each subgroup one pass at most, so its index is the number of the
     /// subgroup, the same in each such loop.
     pub subgroup_once: bool,
@@ -71,16 +71,6 @@ pub(super) struct AcrossState {
     /// With `lane_element`: the lanes of the lane loop, and whether the subgroup loop around it
     /// gives each subgroup one pass at most.
     pub lane_loop: Option<(u64, bool)>,
-}
-
-/// The row of a tile that the code of a subgroup alone writes.
-#[derive(Clone)]
-pub(super) enum SubgroupRow {
-    /// `tile[w]`, with `w` the index of the subgroup loop.
-    Index(Symbol),
-    /// The whole tile for a single-subgroup loop, plus its index for `row_of_subgroup` when each
-    /// subgroup runs one pass without rebinding it.
-    Whole(Option<Symbol>),
 }
 
 /// The code after the passes of a nest of blocks, or of a group: each pass of the outer loop is
@@ -658,7 +648,11 @@ impl Lowerer<'_> {
             own_row,
             lane_own: own_row.is_some()
                 && (self.across.subgroup_once
-                    || matches!(self.across.subgroup_row, Some(SubgroupRow::Whole(_)))),
+                    || self
+                        .across
+                        .subgroup_row
+                        .as_ref()
+                        .is_some_and(across_lanes::SubgroupRow::is_whole)),
             lanes,
         };
         for r in &operands {
@@ -748,13 +742,14 @@ impl Lowerer<'_> {
                 )
         };
         let own = |e: &Expr| match (level, &self.across.subgroup_row) {
-            (AcrossLevel::Block, _) | (AcrossLevel::Subgroup, Some(SubgroupRow::Whole(_))) => {
+            (AcrossLevel::Block, _)
+            | (AcrossLevel::Subgroup, Some(across_lanes::SubgroupRow::Whole { .. })) => {
                 tensor(e).then_some(LaneOwn::Whole)
             }
-            (AcrossLevel::Subgroup, Some(SubgroupRow::Index(w))) if once => match e {
+            (AcrossLevel::Subgroup, Some(across_lanes::SubgroupRow::Index(w))) if once => match e {
                 Expr::IndexAccess(r)
                     if tensor(&r.base)
-                        && matches!(&*r.index, Expr::Identifier(id) if &id.name == w) =>
+                        && matches!(&*r.index, Expr::Identifier(id) if id.name.as_ref() == w) =>
                 {
                     Some(LaneOwn::Subgroup)
                 }
@@ -772,43 +767,18 @@ impl Lowerer<'_> {
     /// Whether `e` is the row of the subgroup, `t` or `t[w]`, in a subgroup loop whose index `w`
     /// is the number of the subgroup.
     fn row_of_subgroup(&self, e: &Expr) -> bool {
-        if !self.across.subgroup_once {
-            return false;
-        }
-        if self.subgroup_row_number(e) == Some(0) {
-            return true;
-        }
-        match (&self.across.subgroup_row, e) {
-            (Some(SubgroupRow::Whole(Some(w))), Expr::IndexAccess(r)) => {
-                matches!(&*r.base, Expr::Identifier(_))
-                    && matches!(&*r.index, Expr::Identifier(id) if &id.name == w)
-            }
-            _ => false,
-        }
+        across_lanes::SubgroupRow::is_subgroup_row(
+            self.across.subgroup_row.as_ref(),
+            self.across.subgroup_once,
+            e,
+        )
     }
 
     /// When `e` is a row of a tile that the code of this subgroup alone writes, the number that
     /// tells it from the other rows of the subgroup: 0 for `t` or `t[w]`, and `c + 1` for
     /// `t[w][c]` with a number `c`. Each row keeps its own register on the device.
     fn subgroup_row_number(&self, e: &Expr) -> Option<u64> {
-        let is_own_row = |e: &Expr| match (&self.across.subgroup_row, e) {
-            (Some(SubgroupRow::Whole(_)), Expr::Identifier(_)) => true,
-            (Some(SubgroupRow::Index(w)), Expr::IndexAccess(r)) => {
-                matches!(&*r.base, Expr::Identifier(_))
-                    && matches!(&*r.index, Expr::Identifier(id) if &id.name == w)
-            }
-            _ => false,
-        };
-        if is_own_row(e) {
-            return Some(0);
-        }
-        match e {
-            Expr::IndexAccess(r) if is_own_row(&r.base) => match &*r.index {
-                Expr::Number(n) => n.value.parse::<u64>().ok().map(|c| c + 1),
-                _ => None,
-            },
-            _ => None,
-        }
+        across_lanes::SubgroupRow::row_number(self.across.subgroup_row.as_ref(), e)
     }
 
     /// The lanes of a subgroup of the region's topology.
@@ -901,24 +871,19 @@ impl Lowerer<'_> {
         );
         let index: Symbol = f.iter.as_str().into();
         let rebound = binds_name(&f.body, &index);
-        let owner = across_lanes::subgroup_owner(f, self.across.lanes);
+        let from_zero = across_lanes::range_starts_at_zero(f);
+        let once = kind == LevelKind::Subgroups
+            && from_zero
+            && one_pass_each(f, width, inner, self.across.lanes);
         let subgroup_row = match kind {
             LevelKind::Subgroups => {
-                let row = if width == 1 {
-                    Some(SubgroupRow::Whole(owner.map(|o| o.iter.into())))
-                } else {
-                    (!rebound).then(|| SubgroupRow::Index(index.clone()))
-                };
+                let row = across_lanes::SubgroupRow::for_loop(width, index.as_ref(), once, rebound);
                 Some(std::mem::replace(&mut self.across.subgroup_row, row))
             }
             _ => None,
         };
         let lane_element = self.across.lane_element.take();
         let lane_loop = self.across.lane_loop.take();
-        let from_zero = across_lanes::range_starts_at_zero(f);
-        let once = kind == LevelKind::Subgroups
-            && from_zero
-            && one_pass_each(f, width, inner, self.across.lanes);
         let outer_once = std::mem::replace(&mut self.across.subgroup_once, once);
         let all_lanes = match root {
             Some(AcrossLevel::Block) => true,

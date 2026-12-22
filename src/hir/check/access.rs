@@ -1613,7 +1613,7 @@ impl<'a> TypeChecker<'a> {
                 // end of the function decides (check/subgroup_registers.rs).
                 Some(c) if c.across => {
                     if let Some((root, _)) = crate::hir::places::base_and_path(base) {
-                        self.across_register_indices.push((
+                        self.lane_state.across_register_indices.push((
                             root.to_string(),
                             name.to_string(),
                             *ix_span,

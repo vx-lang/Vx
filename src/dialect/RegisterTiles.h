@@ -30,10 +30,12 @@ inline bool usesTileInRegisters(Operation *op,
          });
 }
 
-/// The memref that `v` views, through views, casts and strided metadata.
+/// The memref that `v` views, through same-element views, casts and strided
+/// metadata. Stops at `memref.view`, whose source is a byte pool with a
+/// different element type.
 inline Value stripMemrefViews(Value v) {
   while (Operation *def = v.getDefiningOp()) {
-    if (!isa<memref::ExtractStridedMetadataOp, memref::ViewOp, memref::CastOp,
+    if (!isa<memref::ExtractStridedMetadataOp, memref::CastOp,
              memref::MemorySpaceCastOp, memref::ReinterpretCastOp,
              memref::SubViewOp>(def))
       break;

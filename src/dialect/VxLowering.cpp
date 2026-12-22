@@ -5613,12 +5613,20 @@ static void expandLaneMatmulScaledWithTcgen05(OpBuilder &b,
   });
 }
 
+/// The GPU kernel entry-block parameter that `v` views, or null when `v` comes
+/// from a local alloca, a shared global, or another op.
+static BlockArgument deviceMemrefArg(Value v) {
+  auto arg = dyn_cast<BlockArgument>(vx::stripMemrefViews(v));
+  if (arg && arg.getOwner()->isEntryBlock() &&
+      isa_and_nonnull<gpu::GPUFuncOp>(arg.getOwner()->getParentOp()))
+    return arg;
+  return {};
+}
+
 /// Whether `v` views a tensor parameter in device memory (an entry block
 /// argument of the GPU kernel, not a local alloca or constant global).
 static bool isDeviceMemref(Value v) {
-  auto arg = dyn_cast<BlockArgument>(vx::stripMemrefViews(v));
-  return arg && arg.getOwner()->isEntryBlock() &&
-         isa_and_nonnull<gpu::GPUFuncOp>(arg.getOwner()->getParentOp());
+  return static_cast<bool>(deviceMemrefArg(v));
 }
 
 /// Whether the Metal printer can print a lane matmul with the simdgroup
@@ -9165,6 +9173,148 @@ static LogicalResult lowerTasks(ModuleOp module) {
   return failure(stray.wasInterrupted());
 }
 
+static bool isPrivateScalarAccess(Operation *o) {
+  Value memref;
+  if (auto load = dyn_cast<memref::LoadOp>(o))
+    memref = load.getMemRef();
+  else if (auto store = dyn_cast<memref::StoreOp>(o))
+    memref = store.getMemRef();
+  else
+    return false;
+  auto t = cast<MemRefType>(memref.getType());
+  auto space = dyn_cast_or_null<IntegerAttr>(t.getMemorySpace());
+  return t.getRank() == 0 && (!space || space.getInt() == 0) &&
+         isa_and_nonnull<memref::AllocaOp>(memref.getDefiningOp());
+}
+
+static bool isAnyGpuBarrier(Operation *o) {
+  return isa<vx::BarrierOp, gpu::BarrierOp, NVVM::SyncWarpOp>(o);
+}
+
+// An op that touches no memory that another lane can see.
+static bool isSkippedForSubgroupBarrier(Operation *o) {
+  return isMemoryEffectFree(o) || isPrivateScalarAccess(o) ||
+         isa<vx::SubgroupScheduleBarrierOp>(o) ||
+         (isa<vx::LaneFillOp>(o) && o->hasAttr(vx::simdgroupRegistersAttr));
+}
+
+static Operation *prevSubgroupEffect(Operation *o) {
+  for (Operation *p = o->getPrevNode(); p; p = p->getPrevNode())
+    if (!isSkippedForSubgroupBarrier(p))
+      return p;
+  return nullptr;
+}
+
+static Operation *nextSubgroupEffect(Operation *o) {
+  for (Operation *n = o->getNextNode(); n; n = n->getNextNode())
+    if (!isSkippedForSubgroupBarrier(n))
+      return n;
+  return nullptr;
+}
+
+enum class MemrefRootKind { Unknown, Alloca, Global, Device };
+
+struct MemrefRoot {
+  MemrefRootKind kind = MemrefRootKind::Unknown;
+  Operation *op = nullptr;
+  FlatSymbolRefAttr global;
+  BlockArgument arg;
+};
+
+static MemrefRoot memrefRootOf(Value v) {
+  if (BlockArgument arg = deviceMemrefArg(v))
+    return {MemrefRootKind::Device, nullptr, {}, arg};
+  v = vx::stripMemrefViews(v);
+  if (Operation *def = v.getDefiningOp()) {
+    if (isa<memref::AllocaOp>(def))
+      return {MemrefRootKind::Alloca, def, {}, {}};
+    if (auto gg = dyn_cast<memref::GetGlobalOp>(def))
+      return {MemrefRootKind::Global, nullptr, gg.getNameAttr(), {}};
+  }
+  return {};
+}
+
+static bool provenDisjoint(Value a, Value b) {
+  MemrefRoot ra = memrefRootOf(a), rb = memrefRootOf(b);
+  if (ra.kind == MemrefRootKind::Unknown || rb.kind == MemrefRootKind::Unknown)
+    return false;
+  if (ra.kind != rb.kind)
+    return true;
+  if (ra.kind == MemrefRootKind::Alloca)
+    return ra.op != rb.op;
+  if (ra.kind == MemrefRootKind::Global)
+    return ra.global != rb.global;
+  // Two distinct kernel parameters cannot alias when one is written, because
+  // Vx's borrow rules forbid a `&mut` tensor from overlapping any `&` or
+  // `&mut` tensor passed to the same kernel.
+  return ra.arg != rb.arg;
+}
+
+// Whether no lane can still read `dst` at `bar`. Each path back from `bar`,
+// also around a loop, must reach a barrier, a copy out of registers (which
+// ends with one) or the start of the kernel, and pass only register matmuls
+// with other inputs.
+static bool nothingReadsSinceBarrier(gpu::GPUFuncOp gpuFunc, vx::BarrierOp bar,
+                                     Value dst) {
+  SmallPtrSet<Block *, 8> seen;
+  SmallVector<std::pair<Block *, Operation *>> paths = {
+      {bar->getBlock(), bar->getPrevNode()}};
+  while (!paths.empty()) {
+    auto [block, p] = paths.pop_back_val();
+    for (; p; p = p->getPrevNode()) {
+      if (isAnyGpuBarrier(p) ||
+          (isa<vx::LaneCopyOp>(p) && p->hasAttr(vx::simdgroupRegistersAttr)))
+        break;
+      if (isSkippedForSubgroupBarrier(p))
+        continue;
+      auto m = dyn_cast<vx::LaneMatmulOp>(p);
+      if (!m || !m->hasAttr(vx::simdgroupRegistersAttr) ||
+          !provenDisjoint(dst, m.getLhs()) || !provenDisjoint(dst, m.getRhs()))
+        return false;
+    }
+    if (p)
+      continue;
+    if (block->getParentOp() != gpuFunc)
+      return false;
+    for (Block *pred : block->getPredecessors())
+      if (seen.insert(pred).second)
+        paths.push_back({pred, &pred->back()});
+  }
+  return true;
+}
+
+// Elide a subgroup barrier right after a `simdgroup_registers` matmul (which
+// writes no memory) when followed by another `simdgroup_registers` matmul that
+// has its own trailing barrier, or by a `simdgroup_registers` copy whose
+// destination is disjoint from every matmul input since the previous kept
+// barrier. Subgroup barriers right before a block barrier are elided later in
+// `MetalImage.cpp` after `foldOneStepLoops` exposes block barriers inside
+// single-trip loops.
+static void elideRedundantSubgroupBarriers(gpu::GPUFuncOp gpuFunc) {
+  SmallVector<vx::BarrierOp> barriers;
+  gpuFunc.walk([&](vx::BarrierOp bar) {
+    if (bar->hasAttr("subgroup"))
+      barriers.push_back(bar);
+  });
+  for (vx::BarrierOp bar : barriers) {
+    Operation *next = nextSubgroupEffect(bar);
+    bool redundant = false;
+    if (auto mm = dyn_cast_or_null<vx::LaneMatmulOp>(prevSubgroupEffect(bar));
+        mm && mm->hasAttr(vx::simdgroupRegistersAttr) && next) {
+      if (isa<vx::LaneMatmulOp>(next) &&
+          next->hasAttr(vx::simdgroupRegistersAttr)) {
+        Operation *after = nextSubgroupEffect(next);
+        redundant = after && isAnyGpuBarrier(after);
+      } else if (auto copy = dyn_cast<vx::LaneCopyOp>(next);
+                 copy && copy->hasAttr(vx::simdgroupRegistersAttr)) {
+        redundant = nothingReadsSinceBarrier(gpuFunc, bar, copy.getDst());
+      }
+    }
+    if (redundant)
+      bar.erase();
+  }
+}
+
 constexpr StringLiteral divisionCheckAttr = "vx.division_check";
 
 struct ConvertVxToStandardPass
@@ -10051,138 +10201,11 @@ struct ConvertVxToStandardPass
       // The device half of `vx.barrier` (Vx#379). The host half is erased by
       // BarrierOpLowering; both halves exist because the op means "block-wide
       // sync" and only the device HAS blocks.
-      //
-      // First elide a subgroup barrier right after a `simdgroup_registers`
-      // matmul (which writes no memory) when followed by another
-      // `simdgroup_registers` matmul that has its own trailing barrier, or by
-      // a `simdgroup_registers` copy whose destination is disjoint from every
-      // matmul input since the previous kept barrier. (Subgroup barriers right
-      // before a block barrier are elided once in MetalImage.cpp after loop
-      // folding.)
+      elideRedundantSubgroupBarriers(gpuFunc);
       {
-        auto isPrivateScalarAccess = [](Operation *o) {
-          Value memref;
-          if (auto load = dyn_cast<memref::LoadOp>(o))
-            memref = load.getMemRef();
-          else if (auto store = dyn_cast<memref::StoreOp>(o))
-            memref = store.getMemRef();
-          else
-            return false;
-          auto t = cast<MemRefType>(memref.getType());
-          auto space = dyn_cast_or_null<IntegerAttr>(t.getMemorySpace());
-          return t.getRank() == 0 && (!space || space.getInt() == 0) &&
-                 isa_and_nonnull<memref::AllocaOp>(memref.getDefiningOp());
-        };
-        auto isAnyBarrier = [](Operation *o) {
-          return isa<vx::BarrierOp, gpu::BarrierOp, NVVM::SyncWarpOp>(o);
-        };
-        // An op that touches no memory that another lane can see.
-        auto isSkipped = [&](Operation *o) {
-          return isMemoryEffectFree(o) || isPrivateScalarAccess(o) ||
-                 isa<vx::SubgroupScheduleBarrierOp>(o) ||
-                 (isa<vx::LaneFillOp>(o) &&
-                  o->hasAttr(vx::simdgroupRegistersAttr));
-        };
-        auto prevEffect = [&](Operation *o) -> Operation * {
-          for (Operation *p = o->getPrevNode(); p; p = p->getPrevNode())
-            if (!isSkipped(p))
-              return p;
-          return nullptr;
-        };
-        auto nextEffect = [&](Operation *o) -> Operation * {
-          for (Operation *n = o->getNextNode(); n; n = n->getNextNode())
-            if (!isSkipped(n))
-              return n;
-          return nullptr;
-        };
-        enum class RootKind { Unknown, Alloca, Global, Device };
-        struct MemrefRoot {
-          RootKind kind = RootKind::Unknown;
-          Operation *op = nullptr;
-          FlatSymbolRefAttr global;
-          BlockArgument arg;
-        };
-        auto rootOf = [&](Value v) -> MemrefRoot {
-          v = vx::stripMemrefViews(v);
-          if (Operation *def = v.getDefiningOp()) {
-            if (isa<memref::AllocaOp>(def))
-              return {RootKind::Alloca, def, {}, {}};
-            if (auto gg = dyn_cast<memref::GetGlobalOp>(def))
-              return {RootKind::Global, nullptr, gg.getNameAttr(), {}};
-            return {};
-          }
-          if (auto arg = dyn_cast<BlockArgument>(v);
-              arg && arg.getOwner() == &gpuFunc.getBody().front())
-            return {RootKind::Device, nullptr, {}, arg};
-          return {};
-        };
-        auto provenDisjoint = [&](Value a, Value b) {
-          MemrefRoot ra = rootOf(a), rb = rootOf(b);
-          if (ra.kind == RootKind::Unknown || rb.kind == RootKind::Unknown)
-            return false;
-          if (ra.kind != rb.kind)
-            return true;
-          if (ra.kind == RootKind::Alloca)
-            return ra.op != rb.op;
-          if (ra.kind == RootKind::Global)
-            return ra.global != rb.global;
-          return ra.arg != rb.arg;
-        };
-        // Whether no lane can still read `dst` at `bar`. Each path back from
-        // `bar`, also around a loop, must reach a barrier, a copy out of
-        // registers (which ends with one) or the start of the kernel, and pass
-        // only register matmuls with other inputs.
-        auto nothingReadsSinceBarrier = [&](vx::BarrierOp bar, Value dst) {
-          SmallPtrSet<Block *, 8> seen;
-          SmallVector<std::pair<Block *, Operation *>> paths = {
-              {bar->getBlock(), bar->getPrevNode()}};
-          while (!paths.empty()) {
-            auto [block, p] = paths.pop_back_val();
-            for (; p; p = p->getPrevNode()) {
-              if (isAnyBarrier(p) ||
-                  (isa<vx::LaneCopyOp>(p) &&
-                   p->hasAttr(vx::simdgroupRegistersAttr)))
-                break;
-              if (isSkipped(p))
-                continue;
-              auto m = dyn_cast<vx::LaneMatmulOp>(p);
-              if (!m || !m->hasAttr(vx::simdgroupRegistersAttr) ||
-                  !provenDisjoint(dst, m.getLhs()) ||
-                  !provenDisjoint(dst, m.getRhs()))
-                return false;
-            }
-            if (p)
-              continue;
-            if (block->getParentOp() != gpuFunc)
-              return false;
-            for (Block *pred : block->getPredecessors())
-              if (seen.insert(pred).second)
-                paths.push_back({pred, &pred->back()});
-          }
-          return true;
-        };
         SmallVector<vx::BarrierOp> barriers;
         gpuFunc.walk([&](vx::BarrierOp bar) { barriers.push_back(bar); });
         for (vx::BarrierOp bar : barriers) {
-          if (bar->hasAttr("subgroup")) {
-            Operation *next = nextEffect(bar);
-            bool redundant = false;
-            if (auto mm = dyn_cast_or_null<vx::LaneMatmulOp>(prevEffect(bar));
-                mm && mm->hasAttr(vx::simdgroupRegistersAttr) && next) {
-              if (isa<vx::LaneMatmulOp>(next) &&
-                  next->hasAttr(vx::simdgroupRegistersAttr)) {
-                Operation *after = nextEffect(next);
-                redundant = after && isAnyBarrier(after);
-              } else if (auto copy = dyn_cast<vx::LaneCopyOp>(next);
-                         copy && copy->hasAttr(vx::simdgroupRegistersAttr)) {
-                redundant = nothingReadsSinceBarrier(bar, copy.getDst());
-              }
-            }
-            if (redundant) {
-              bar.erase();
-              continue;
-            }
-          }
           OpBuilder b(bar);
           // The end of a lane loop in a subgroup loop: the lanes of one warp
           // wait for each other, and the other warps go on.

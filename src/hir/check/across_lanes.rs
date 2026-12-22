@@ -25,6 +25,82 @@ pub(crate) struct SubgroupOwner<'a> {
     pub width: u64,
 }
 
+/// The row of a tile that the code of a subgroup alone writes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SubgroupRow {
+    /// `tile[w]`, where `w` is the index of the subgroup loop and is not rebound in its body.
+    Index(String),
+    /// The whole tile in a single-subgroup loop (`width == 1`), plus its non-rebound one-pass
+    /// loop index when `tile[w]` also names the subgroup's own row.
+    Whole { one_pass_index: Option<String> },
+}
+
+impl SubgroupRow {
+    /// The subgroup row for a `LevelKind::Subgroups` loop of `width` subgroups, given whether
+    /// each subgroup runs at most one pass (`once`) and whether the loop index `iter` is rebound
+    /// in its body (`rebound`).
+    pub(crate) fn for_loop(width: u64, iter: &str, once: bool, rebound: bool) -> Option<Self> {
+        if width == 1 {
+            Some(Self::Whole {
+                one_pass_index: (once && !rebound).then(|| iter.to_string()),
+            })
+        } else {
+            (!rebound).then(|| Self::Index(iter.to_string()))
+        }
+    }
+
+    pub(crate) fn is_whole(&self) -> bool {
+        matches!(self, Self::Whole { .. })
+    }
+
+    /// Whether `e` is the row of the subgroup, `t` or `t[w]`, in a subgroup loop whose index `w`
+    /// is the number of the subgroup (`once`).
+    pub(crate) fn is_subgroup_row(row: Option<&Self>, once: bool, e: &Expr) -> bool {
+        if !once {
+            return false;
+        }
+        if Self::row_number(row, e) == Some(0) {
+            return true;
+        }
+        match (row, e) {
+            (
+                Some(Self::Whole {
+                    one_pass_index: Some(w),
+                }),
+                Expr::IndexAccess(r),
+            ) => {
+                matches!(&*r.base, Expr::Identifier(_))
+                    && matches!(&*r.index, Expr::Identifier(id) if id.name.as_ref() == w)
+            }
+            _ => false,
+        }
+    }
+
+    /// When `e` is a row of a tile that the code of this subgroup alone writes, the number that
+    /// tells it from the other rows of the subgroup: 0 for `t` or `t[w]`, and `c + 1` for
+    /// `t[c]` or `t[w][c]` with a literal `c`.
+    pub(crate) fn row_number(row: Option<&Self>, e: &Expr) -> Option<u64> {
+        let is_own_row = |e: &Expr| match (row, e) {
+            (Some(Self::Whole { .. }), Expr::Identifier(_)) => true,
+            (Some(Self::Index(w)), Expr::IndexAccess(r)) => {
+                matches!(&*r.base, Expr::Identifier(_))
+                    && matches!(&*r.index, Expr::Identifier(id) if id.name.as_ref() == w)
+            }
+            _ => false,
+        };
+        if is_own_row(e) {
+            return Some(0);
+        }
+        match e {
+            Expr::IndexAccess(r) if is_own_row(&r.base) => match &*r.index {
+                Expr::Number(n) => n.value.parse::<u64>().ok().map(|c| c + 1),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
 /// Whether `f` iterates over a range starting at literal `0`.
 pub(crate) fn range_starts_at_zero(f: &ForLoopStmt) -> bool {
     matches!(

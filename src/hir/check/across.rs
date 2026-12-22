@@ -223,8 +223,8 @@ impl crate::hir::TypeChecker<'_> {
                 env: self.env,
                 instances: &self.mono.functions,
                 callees: None,
-                lane_sizes: self.lane_reductions.clone(),
-                lane_copies_out: self.lane_copies_out.clone(),
+                lane_sizes: self.lane_state.lane_reductions.clone(),
+                lane_copies_out: self.lane_state.lane_copies_out.clone(),
                 lane_calls: Vec::new(),
                 lane_matmuls: HashSet::new(),
                 read_only,
@@ -237,7 +237,7 @@ impl crate::hir::TypeChecker<'_> {
             walk.lane_reductions(body);
             (walk.errors, std::mem::take(&mut walk.register_tiles))
         };
-        self.block_register_tiles = register_tiles;
+        self.lane_state.block_register_tiles = register_tiles;
         // The proof of an outer loop also walks the inner loops, so one place can come twice.
         let mut seen = HashSet::new();
         errors.retain(|(_, at)| seen.insert((at.line, at.column)));
