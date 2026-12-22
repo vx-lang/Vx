@@ -3303,7 +3303,7 @@ fn visit_new_old_values(
 /// Whether the prover can read the fact `e` as true or false. It knows only numbers, so a `bool`
 /// variable such as the `c` of `if c` is not one. Inside "one branch or another", such a fact
 /// would make the prover ignore the whole fact.
-fn is_a_condition(e: &Expr) -> bool {
+pub(crate) fn is_a_condition(e: &Expr) -> bool {
     match e {
         Expr::RelationalOp(_) => true,
         Expr::LogicalOp(l) => is_a_condition(&l.lhs) && is_a_condition(&l.rhs),

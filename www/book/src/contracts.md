@@ -308,7 +308,8 @@ The prover checks each function on its own, from the facts it has at each point 
 **Facts follow the paths.** The code after an `if` knows the facts of one branch or the other. After
 `if c { x = 1; } else { x = 2; }`, the prover knows that `x` is 1 or 2. A branch that does not
 assign `x` keeps what was known about `x` before the `if`. The arms of a `match` join in the same
-way.
+way. After `let x = if c { 1 } else { 2 };`, the prover also knows that `x` is 1 or 2, when each
+branch is only a value that calls no function.
 
 An arm of a `match` on a number knows its pattern. In `match x`, the arm `5 =>` knows `x == 5`,
 and each later arm knows `x != 5`. The arm `n =>` knows `n == x`.
