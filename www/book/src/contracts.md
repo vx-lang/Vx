@@ -412,6 +412,11 @@ fn main() -> i32 {
 
 In each pass, the loop reads `a[j]`, and the prover writes the `requires` out for `j`.
 
+A range can also read the elements of a chunk of a tensor, as
+`range(0, n).all(| g : i64 | range(0, 4).all(| l : i64 | f[4 * (g as usize) + (l as usize)] < 10))`.
+A read of the same form, `f[4 * (k as usize) + 2]`, gets the condition for chunk `k`. A read at a
+number, such as `f[6]`, gets it for chunk 1.
+
 A write `a[i] = v` changes only the element `a[i]`. After the write, a fact about `a[t]` still holds
 when `t != i`, and the prover knows that `a[i] == v`. So a loop that writes the elements can keep a
 fact about each element that it wrote:
