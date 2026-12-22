@@ -9,14 +9,14 @@
 //! The facts that stay true after a write to one element of a tensor, `a[i] = v` or
 //! `a[i][j] = v`.
 
-use super::range_quantifiers::{has_a_range, quantifier};
+use super::range_quantifiers::{equal_names, has_a_range, quantifier};
 use crate::hir::check::raw::{expr_mentions, no_fact};
 use crate::hir::check_state::Fact;
 use crate::hir::prover::{is_modelled, substitute_names, to_source};
 use crate::hir::stmt::read_lost_invariant;
 use crate::syntax::{
-    ElementType, Expr, IdentifierExpr, LogicalOp, LogicalOpExpr, RelationalOp, RelationalOpExpr,
-    Span, Type, UnaryOp,
+    ElementType, Expr, FunctionCallExpr, IdentifierExpr, IndexAccessExpr, LogicalOp, LogicalOpExpr,
+    NumberExpr, RelationalOp, RelationalOpExpr, Span, Type, UnaryOp,
 };
 use std::collections::HashMap;
 
@@ -194,6 +194,64 @@ fn is_a_plain_index(e: &Expr) -> bool {
     }
 }
 
+/// The fact `x == y` about two tensors, one of which is `a`, as a fact about each element:
+/// `$all(0, n, k, x[k] == y[k])`, with a range in a range for two dimensions. The write rule
+/// then keeps each element that a write to `a` does not change. `None` unless both tensors have
+/// one integer or `bool` element type and one shape of numbers. A float element can be a NaN,
+/// which `==` does not find equal to itself.
+fn equal_tensors_as_elements<'t>(
+    fact: &Expr,
+    a: &str,
+    type_of: &dyn Fn(&str) -> Option<&'t Type>,
+) -> Option<Expr> {
+    let (Expr::Identifier(x), Expr::Identifier(y)) = equal_names(fact)? else {
+        return None;
+    };
+    if x.name.as_ref() != a && y.name.as_ref() != a {
+        return None;
+    }
+    let shape = |name: &str| match type_of(name)? {
+        Type::Tensor(element, dims, _) if element.int_bits().is_some() => {
+            let lengths = dims.iter().map(|d| match d.as_static()? {
+                Expr::Number(n) => n.value.parse::<i64>().ok(),
+                _ => None,
+            });
+            Some((element, lengths.collect::<Option<Vec<_>>>()?))
+        }
+        _ => None,
+    };
+    let (element, lengths) = shape(x.name.as_ref())?;
+    let (other_element, other_lengths) = shape(y.name.as_ref())?;
+    // A proof writes a range out two levels deep, so a third would give no fact.
+    if element != other_element || lengths != other_lengths || lengths.len() > 2 {
+        return None;
+    }
+    let span = Span::default();
+    let name = |axis: usize| {
+        Expr::Identifier(IdentifierExpr::new(
+            format!("$bound_element_{axis}").into(),
+            span,
+        ))
+    };
+    let element = |tensor: &IdentifierExpr| {
+        (0..lengths.len()).fold(Expr::Identifier(tensor.clone()), |base, axis| {
+            Expr::IndexAccess(IndexAccessExpr::new(
+                Box::new(base),
+                Box::new(name(axis)),
+                span,
+            ))
+        })
+    };
+    let number =
+        |n: i64| Expr::Number(NumberExpr::new(n.to_string(), Some(ElementType::I64), span));
+    let mut fact = equal(element(&x), element(&y));
+    for (axis, n) in lengths.iter().enumerate().rev() {
+        let args = vec![number(0), number(*n), name(axis), fact];
+        fact = Expr::FunctionCall(FunctionCallExpr::by_the_compiler("$all".into(), args, span));
+    }
+    Some(fact)
+}
+
 /// The number of dimensions of the tensor `ty`, or of the tensor that it refers to.
 fn rank(ty: &Type) -> Option<usize> {
     match ty {
@@ -296,10 +354,20 @@ impl crate::hir::TypeChecker<'_> {
         };
         let mut copies = Vec::new();
         let ended = Fact::new(no_fact());
+        let scopes = &self.scopes;
+        let type_of = |name: &str| {
+            scopes
+                .iter()
+                .rev()
+                .find_map(|s| s.get(name))
+                .map(|(t, _)| t)
+        };
         self.consteval.constraints.rewrite_naming(a, |fact| {
             if !fact.mentions(a) {
                 return None;
             }
+            let elements = equal_tensors_as_elements(fact, a, &type_of);
+            let fact: &Expr = elements.as_ref().unwrap_or(fact);
             if let Some(before) = &before {
                 if read_lost_invariant(fact).is_none()
                     && only_element_reads(fact, a, index.len(), &mut Vec::new(), false)
@@ -327,5 +395,95 @@ impl crate::hir::TypeChecker<'_> {
             },
         );
         Some(known.then(|| equal(place, value)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::syntax::Dim;
+
+    fn tensor(element: ElementType, lengths: &[i64]) -> Type {
+        let dims = lengths
+            .iter()
+            .map(|n| {
+                Dim::Static(Expr::Number(NumberExpr::new(
+                    n.to_string(),
+                    None,
+                    Span::default(),
+                )))
+            })
+            .collect();
+        Type::Tensor(element, dims, None)
+    }
+
+    fn name(n: &str) -> Expr {
+        Expr::Identifier(IdentifierExpr::new(n.into(), Span::default()))
+    }
+
+    #[test]
+    fn two_equal_tensors_of_one_shape_of_integers_have_equal_elements() {
+        let types = HashMap::from([
+            ("r", tensor(ElementType::I64, &[4])),
+            ("t", tensor(ElementType::I64, &[4])),
+            ("m", tensor(ElementType::I64, &[2, 3])),
+            ("n", tensor(ElementType::I64, &[2, 3])),
+        ]);
+        let type_of = |n: &str| types.get(n);
+        let as_elements =
+            |x: &str, y: &str| equal_tensors_as_elements(&equal(name(x), name(y)), x, &type_of);
+        let fact = as_elements("r", "t").expect("two tensors of one shape");
+        let q = quantifier(&fact).expect("a range");
+        assert_eq!(
+            (to_source(q.at), to_source(q.end), q.var.as_ref()),
+            (Some("0".into()), Some("4".into()), "$bound_element_0")
+        );
+        assert_eq!(
+            to_source(q.body).as_deref(),
+            Some("r[$bound_element_0] == t[$bound_element_0]")
+        );
+        // Each name ranges over the length of its own dimension.
+        let fact = as_elements("m", "n").expect("two tensors of one shape");
+        let rows = quantifier(&fact).expect("a range of rows");
+        let columns = quantifier(rows.body).expect("a range of columns");
+        assert_eq!(
+            [rows.var.as_ref(), columns.var.as_ref()],
+            ["$bound_element_0", "$bound_element_1"]
+        );
+        assert_eq!(
+            [to_source(rows.end), to_source(columns.end)],
+            [Some("2".into()), Some("3".into())]
+        );
+        assert_eq!(
+            to_source(columns.body).as_deref(),
+            Some("m[$bound_element_0][$bound_element_1] == n[$bound_element_0][$bound_element_1]")
+        );
+    }
+
+    #[test]
+    fn other_tensors_give_no_facts_about_elements() {
+        let types = HashMap::from([
+            ("r", tensor(ElementType::I64, &[4])),
+            ("t", tensor(ElementType::I64, &[4])),
+            ("u", tensor(ElementType::I64, &[5])),
+            ("w", tensor(ElementType::I32, &[4])),
+            ("f", tensor(ElementType::F32, &[4])),
+            ("g", tensor(ElementType::F32, &[4])),
+            ("c", tensor(ElementType::I64, &[2, 2, 2])),
+            ("d", tensor(ElementType::I64, &[2, 2, 2])),
+        ]);
+        let type_of = |n: &str| types.get(n);
+        let as_elements = |x: &str, y: &str, written: &str| {
+            equal_tensors_as_elements(&equal(name(x), name(y)), written, &type_of)
+        };
+        assert!(as_elements("r", "u", "r").is_none(), "two lengths");
+        assert!(as_elements("r", "w", "r").is_none(), "two element types");
+        assert!(as_elements("f", "g", "f").is_none(), "floats");
+        assert!(as_elements("c", "d", "c").is_none(), "three dimensions");
+        assert!(
+            as_elements("r", "t", "u").is_none(),
+            "a write to another tensor"
+        );
+        assert!(as_elements("r", "q", "r").is_none(), "a name with no type");
     }
 }
