@@ -4,7 +4,8 @@ name: SPIR-V on PoCL
 # on the CPU, and compares what it prints with a run on the host.
 # tests/integration_test/spirv_images_on_pocl.rs says more. ci.yml installs no PoCL, so there the
 # test passes and runs nothing. This workflow runs it every second day, and on a pull request that
-# changes the test or this file.
+# changes the test, its OpenCL dispatch library, the launch code that the library shares with
+# runtime/xpu_dispatch.cpp, or this file.
 on:
   pull_request:
     branches: [ main ]
@@ -12,6 +13,8 @@ on:
       - '.github/workflows/pocl.yml'
       - 'tests/integration_test/spirv_images_on_pocl.rs'
       - 'tests/runtime/pocl_dispatch.cpp'
+      - 'runtime/vx_kernel_launch.h'
+      - 'runtime/xpu_dispatch.cpp'
   schedule:
     # 14:00 UTC, two hours after tsan.yml. Cron times are in UTC.
     - cron: '0 14 */2 * *'
@@ -64,11 +67,11 @@ jobs:
         with:
           key: ${{ needs.llvm.outputs.key }}
 
-      # The step above ran `apt-get update`. The test needs clinfo to find PoCL, patchelf to copy
-      # the MLIR runner libraries without LLVM, and the OpenCL and libffi headers for its dispatch
-      # library.
+      # The test needs clinfo to find PoCL, patchelf to copy the MLIR runner libraries without
+      # LLVM, and the OpenCL and libffi headers for its dispatch library.
       - name: Install PoCL
         run: |
+          sudo apt-get update
           sudo apt-get install -y pocl-opencl-icd ocl-icd-opencl-dev clinfo patchelf libffi-dev
           clinfo -l
 
