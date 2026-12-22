@@ -568,7 +568,7 @@ impl Walk<'_> {
     }
 
     /// The tile of which `e` is the row of the subgroup, `t[w]`, when `t` has a row for each
-    /// active subgroup (`owner.width <= sizes[0]`).
+    /// active subgroup (`owner.trips <= sizes[0]`).
     fn row_of<'e>(&self, e: &'e Expr, owner: Option<SubgroupOwner<'_>>) -> Option<&'e str> {
         let (Expr::IndexAccess(ix), Some(owner)) = (e, owner) else {
             return None;
@@ -576,7 +576,7 @@ impl Walk<'_> {
         match (&*ix.base, &*ix.index) {
             (Expr::Identifier(t), Expr::Identifier(i)) if i.name.as_ref() == owner.iter => {
                 let (_, sizes) = self.tiles.get(t.name.as_ref())?;
-                (sizes.len() == 3 && owner.width <= sizes[0]).then_some(t.name.as_ref())
+                (sizes.len() == 3 && owner.trips <= sizes[0]).then_some(t.name.as_ref())
             }
             _ => None,
         }

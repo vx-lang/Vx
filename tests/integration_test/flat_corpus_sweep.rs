@@ -325,6 +325,8 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         // needs --machine
         "optimizations/pass/across_loops_with_match_arms_that_write_apart.vx",
         // needs --machine
+        "optimizations/pass/across_loops_with_enum_match_arms_that_write_apart.vx",
+        // needs --machine
         "optimizations/pass/apple_gpu_barriers_before_a_tile_is_written_again_stay.vx",
         // needs --machine
         "optimizations/pass/apple_gpu_block_matmul_of_a_tile_in_gpu_memory.vx",

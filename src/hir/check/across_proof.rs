@@ -404,6 +404,11 @@ impl Proof<'_> {
                     Some((a, b)) if b > a => Some((a as i128, b as i128 - 1)),
                     _ => self.type_ranges.get(key).copied(),
                 },
+                Some(Binding::Arm(Some(a), _))
+                    if a.terms.keys().all(|v| v.ends_with("#outside")) =>
+                {
+                    ty
+                }
                 None => ty,
                 _ => None,
             },
@@ -947,17 +952,29 @@ impl Proof<'_> {
             }
             Expr::Match(m) => {
                 self.expr(&m.expr);
+                let invariant = self.pass_invariant(&m.expr);
                 for arm in &m.arms {
                     self.scopes.push(HashMap::new());
                     let mut names = Vec::new();
                     crate::hir::check::control::pattern_names(&arm.pattern, &mut names);
-                    // `v => ..` binds the whole value, as `let v = ..` does. The proof does not
-                    // know the value of a name inside a variant.
+                    // `v => ..` binds the whole value, as `let v = ..` does. A payload bound out
+                    // of a variant of a pass-invariant value is also the same in every pass, so
+                    // model it as a fresh outside value.
                     let whole = matches!(arm.pattern, Pattern::Identifier(..));
                     let form = whole.then(|| self.affine(&m.expr)).flatten();
                     let ty = whole.then(|| self.int_type(&m.expr)).flatten();
                     for name in names {
-                        self.bind(name.as_ref(), Binding::Arm(form.clone(), ty.clone()));
+                        let binding = if whole {
+                            Binding::Arm(form.clone(), ty.clone())
+                        } else if invariant {
+                            let id = self.next_key;
+                            self.next_key += 1;
+                            let key = format!("{name}#arm{id}#outside");
+                            Binding::Arm(Some(Affine::var(key)), None)
+                        } else {
+                            Binding::Arm(None, None)
+                        };
+                        self.bind(name.as_ref(), binding);
                     }
                     self.stmts(&arm.body);
                     self.scopes.pop();
@@ -1029,6 +1046,36 @@ impl Proof<'_> {
                     self.expr(s);
                 }
             }
+        }
+    }
+
+    /// Whether `e` evaluates to the same value in every pass of the `across` loop.
+    fn pass_invariant(&self, e: &Expr) -> bool {
+        let affine_outside = |f: &Affine| f.terms.keys().all(|v| v.ends_with("#outside"));
+        match e {
+            Expr::Number(_) | Expr::StringLiteral(_) => true,
+            Expr::Identifier(id) => match self.lookup(id.name.as_ref()) {
+                None => true,
+                Some(Binding::Value(a, _) | Binding::Arm(Some(a), _)) => affine_outside(a),
+                _ => false,
+            },
+            Expr::MemberAccess(m) => self.pass_invariant(&m.base),
+            Expr::UnaryOp(u) => self.pass_invariant(&u.expr),
+            Expr::AsCast(c) => self.pass_invariant(&c.expr),
+            Expr::BinaryOp(b) => self.pass_invariant(&b.lhs) && self.pass_invariant(&b.rhs),
+            Expr::RelationalOp(r) => self.pass_invariant(&r.lhs) && self.pass_invariant(&r.rhs),
+            Expr::LogicalOp(l) => self.pass_invariant(&l.lhs) && self.pass_invariant(&l.rhs),
+            Expr::EnumVariant(v) => v
+                .payload
+                .as_ref()
+                .is_none_or(|ps| ps.iter().all(|p| self.pass_invariant(p))),
+            Expr::Array(a) => a.elements.iter().all(|el| self.pass_invariant(el)),
+            Expr::StructInit(s) => s.fields.iter().all(|(_, v)| self.pass_invariant(v)),
+            Expr::Borrow(b) => !b.is_mut && self.pass_invariant(&b.expr),
+            Expr::IndexAccess(ix) => {
+                self.pass_invariant(&ix.base) && self.pass_invariant(&ix.index)
+            }
+            _ => false,
         }
     }
 

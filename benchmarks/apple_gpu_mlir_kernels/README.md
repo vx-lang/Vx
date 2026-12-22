@@ -59,7 +59,7 @@ logs, machine load, checksums, and limits.
 
 | Kernel | Base `mlir!` (ms) | Pure Vx (ms) | Pure Vx / Base `mlir!` | Accuracy (both sides) |
 |---|---|---|---|---|
-| Expert product Q4_0 (4096 x 1536 x 2048) | 7.118 (7.098..7.258) | 7.407 (7.393..7.469) | 1.041x | largest diff 0 (`y[4095][1535] = 0.040700734`) |
+| Expert product Q4_0 (4096 x 1536 x 2048) | 7.118 (7.098..7.258) | 7.407 (7.393..7.469) | 1.041x | largest diff 0 (base: Vx vs `mlir!`, new: pure Vx vs CPU, `y[4095][1535] = 0.040700734`) |
 | Flash attention, chunk at 0 | 0.887 (0.885..0.888) | 1.033 (1.030..1.039) | 1.165x | largest diff 0.00013124198 |
 | Flash attention, chunk at 1536 | 5.275 (5.273..5.279) | 5.945 (5.943..6.005) | 1.127x | largest diff 0.00008626282 |
 | Flash attention, chunk at 7680 | 25.447 (25.430..25.509) | 29.640 (29.504..29.940) | 1.165x | largest diff 0.00008648634 |

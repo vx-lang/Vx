@@ -85,6 +85,45 @@ pub fn arm_that_names_a_tensor(out : &mut Tensor<i32, [64], Memory::HBM>) -> voi
   return;
 }
 
+pub enum Offset {
+  At(i32),
+}
+
+// `k` is invariant across passes, so `out[k]` writes the same element in every lane.
+pub fn enum_payload_without_loop_index_races(out : &mut Tensor<i32, [64], Memory::HBM>, start : i32) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let offset = Offset::At(start);
+      for l in 0..32 across lanes {
+        match offset {
+          Offset::At(k) => {
+            // CHECK: Error[E6032] at {{.*}}.vx:[[@LINE+1]]:13: two passes of this lane loop may write the same element of `out`
+            out[k] = 1;
+          },
+        }
+      }
+    }
+  }
+  return;
+}
+
+// The matched enum depends on `l`, so `k` is not invariant across passes (`k + l == 31` for all lanes).
+pub fn lane_varying_enum_payload_races(out : &mut Tensor<i32, [64], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      for l in 0..32 across lanes {
+        match Offset::At(31 - l) {
+          Offset::At(k) => {
+            // CHECK: Error[E6032] at {{.*}}.vx:[[@LINE+1]]:13: two passes of this lane loop may write the same element of `out`
+            out[k + l] = 1;
+          },
+        }
+      }
+    }
+  }
+  return;
+}
+
 fn main() -> i32 {
   return 0;
 }

@@ -79,6 +79,13 @@
 // MSL-NOT: simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 // MSL: threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 //
+// MSL-LABEL: kernel void fewer_trips_than_subgroup_width_stays_in_registers(
+// MSL-NOT: thread float
+// MSL: simdgroup_float8x8 vx_sums0[2];
+// MSL: vx_sums0[i] = make_filled_simdgroup_matrix<float, 8, 8>(
+// MSL: simdgroup_multiply_accumulate(vx_sums0[
+// MSL: simdgroup_store(vx_sums0[
+//
 // MSL-LABEL: kernel void scale_rows_after_matmul_keeps_subgroup_barrier(
 // MSL-NOT: thread float
 // MSL: simdgroup_float8x8 vx_sums0[1];
@@ -108,7 +115,7 @@
 // MSL-NOT: simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 // MSL: threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 //
-// OUT: {{^}}loop: 64 128 single: 16 16 war: 64 64 chain: 16 16 scale: 40 40{{$}}
+// OUT: {{^}}loop: 64 128 single: 16 16 war: 64 64 chain: 16 16 scale: 40 40 trips: 16 32{{$}}
 
 import core::num;
 
@@ -303,6 +310,37 @@ pub fn scale_rows_after_matmul_keeps_subgroup_barrier(out : &mut Tensor<f32, [8,
   return;
 }
 
+// Only subgroups 0 and 1 run `0..2 across subgroups(4)`, so a `[2, 8, 16]` tile fits in registers.
+pub fn fewer_trips_than_subgroup_width_stays_in_registers(out : &mut Tensor<f32, [8, 32], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let mut sa = unsafe { Tensor<f16, [2, 8, 16], Memory::SMEM>::uninit() };
+      let mut sb = unsafe { Tensor<f16, [16, 16], Memory::SMEM>::uninit() };
+      let mut acc = unsafe { Tensor<f32, [2, 8, 16], Memory::REG>::uninit() };
+      for l in 0..32 across lanes {
+        if l < 16 {
+          for c in 0..16 {
+            sb[l][c] = 1.0 as f16;
+          }
+        }
+      }
+      for sg in 0..2 across subgroups(4) {
+        lanes::fill(&mut acc[sg], 0.0);
+        for l in 0..32 across lanes {
+          if l < 8 {
+            for k in 0..16 {
+              sa[sg][l][k] = (sg + 1) as f16;
+            }
+          }
+        }
+        acc[sg] = acc[sg] + (sa[sg] as f32) @ (sb as f32);
+        lanes::copy(out, &acc[sg], [0, sg * 16]);
+      }
+    }
+  }
+  return;
+}
+
 fn main() -> i32 {
   let mut out1 = transfer(Tensor<f32, [8, 32]>::fill(0.0), Memory::HBM);
   barrier_loop_with_smem_copy_and_scale(&mut out1);
@@ -326,6 +364,24 @@ fn main() -> i32 {
   scale_rows_after_matmul_keeps_subgroup_barrier(&mut out5);
   let h5 = transfer(out5, Memory::CPU_DRAM);
 
-  println!("loop: {} {} single: {} {} war: {} {} chain: {} {} scale: {} {}", h1[0][0] as i32, h1[7][31] as i32, h2[0][0] as i32, h2[7][7] as i32, h3[0][0] as i32, h3[7][15] as i32, h4[0][0] as i32, h4[7][15] as i32, h5[0][0] as i32, h5[7][15] as i32);
+  let mut out6 = transfer(Tensor<f32, [8, 32]>::fill(0.0), Memory::HBM);
+  fewer_trips_than_subgroup_width_stays_in_registers(&mut out6);
+  let h6 = transfer(out6, Memory::CPU_DRAM);
+
+  println!(
+    "loop: {} {} single: {} {} war: {} {} chain: {} {} scale: {} {} trips: {} {}",
+    h1[0][0] as i32,
+    h1[7][31] as i32,
+    h2[0][0] as i32,
+    h2[7][7] as i32,
+    h3[0][0] as i32,
+    h3[7][15] as i32,
+    h4[0][0] as i32,
+    h4[7][15] as i32,
+    h5[0][0] as i32,
+    h5[7][15] as i32,
+    h6[0][0] as i32,
+    h6[7][31] as i32,
+  );
   return 0;
 }

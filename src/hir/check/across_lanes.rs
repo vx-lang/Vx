@@ -17,12 +17,12 @@ use crate::syntax::stmt::{ForLoopStmt, Statement};
 use crate::syntax::{Expr, Span};
 use std::collections::HashSet;
 
-/// The index and subgroup count of a `for w in 0..W across subgroups` loop that gives each
-/// subgroup one pass at most and does not rebind its index.
+/// The index and active subgroup trip count of a `for w in 0..N across subgroups` loop that gives
+/// each subgroup one pass at most and does not rebind its index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SubgroupOwner<'a> {
     pub iter: &'a str,
-    pub width: u64,
+    pub trips: u64,
 }
 
 /// The row of a tile that the code of a subgroup alone writes.
@@ -109,8 +109,8 @@ pub(crate) fn range_starts_at_zero(f: &ForLoopStmt) -> bool {
     )
 }
 
-/// The subgroup owner of `f` in a block of `block_lanes` lanes, when `f` starts at 0, has at
-/// least one subgroup, gives each subgroup one pass at most and does not rebind its index.
+/// The subgroup owner of `f` in a block of `block_lanes` lanes, when `f` iterates over `0..N`
+/// with `N >= 1`, gives each subgroup one pass at most and does not rebind its index.
 pub(crate) fn subgroup_owner(f: &ForLoopStmt, block_lanes: u64) -> Option<SubgroupOwner<'_>> {
     let a = f.across.as_ref()?;
     if a.kind != Some(LevelKind::Subgroups) {
@@ -118,13 +118,14 @@ pub(crate) fn subgroup_owner(f: &ForLoopStmt, block_lanes: u64) -> Option<Subgro
     }
     let lanes = a.subgroup_lanes?;
     let width = crate::hir::flatten::across::across_width(f)?;
-    let once = range_starts_at_zero(f)
+    let trips = crate::hir::flatten::across::literal_zero_trip(f)?;
+    let once = trips >= 1
         && width >= 1
         && crate::hir::flatten::across::one_pass_each(f, width, lanes, block_lanes);
     let rebound = crate::hir::flatten::binds_name(&f.body, &f.iter.as_str().into());
     (once && !rebound).then_some(SubgroupOwner {
         iter: f.iter.as_str(),
-        width,
+        trips,
     })
 }
 
@@ -182,10 +183,17 @@ pub(crate) fn holds_across(s: &Statement) -> bool {
             || match s {
                 Statement::ForLoop(f) => f.across.is_some(),
                 Statement::LetDecl(l) => lanes::bare_lanes_call(&l.expr).is_some(),
-                Statement::ExprStmt(e) => lanes::bare_lane_statement(&e.expr).is_some(),
+                Statement::ExprStmt(e) => lanes::bare_lanes_call(&e.expr).is_some(),
                 Statement::Assign(a) => {
-                    lanes::lane_matmul(a).is_some() || lanes::next_copy(a).is_some()
+                    lanes::lane_matmul(a).is_some()
+                        || lanes::next_copy(a).is_some()
+                        || lanes::bare_lanes_call(&a.rhs).is_some()
                 }
+                Statement::CompoundAssign(c) => lanes::bare_lanes_call(&c.rhs).is_some(),
+                Statement::Return(r) => r
+                    .expr
+                    .as_ref()
+                    .is_some_and(|e| lanes::bare_lanes_call(e).is_some()),
                 _ => false,
             };
     });
@@ -207,13 +215,28 @@ pub(crate) fn visit_stmts(stmts: &[Statement], f: &mut dyn FnMut(&Statement)) {
     }
 }
 
-/// The blocks of the outermost `if`, `match` and `unsafe` expressions in `s`, a `let` or an
-/// expression statement. A walk of each block finds the blocks inside it.
+/// The blocks of the outermost `if`, `match` and `unsafe` expressions in `s`. A walk of each
+/// block finds the blocks inside it.
 fn expr_blocks(s: &Statement) -> Vec<&[Statement]> {
     let mut blocks = Vec::new();
     match s {
         Statement::LetDecl(l) => outer_blocks(&l.expr, &mut blocks),
         Statement::ExprStmt(e) => outer_blocks(&e.expr, &mut blocks),
+        Statement::Assign(a) => {
+            outer_blocks(&a.lhs, &mut blocks);
+            outer_blocks(&a.rhs, &mut blocks);
+        }
+        Statement::CompoundAssign(c) => {
+            outer_blocks(&c.lhs, &mut blocks);
+            outer_blocks(&c.rhs, &mut blocks);
+        }
+        Statement::Return(r) => {
+            if let Some(e) = &r.expr {
+                outer_blocks(e, &mut blocks);
+            }
+        }
+        Statement::Assert(a) => outer_blocks(&a.expr, &mut blocks),
+        Statement::ForLoop(l) => outer_blocks(&l.iterable, &mut blocks),
         _ => {}
     }
     blocks

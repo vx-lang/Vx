@@ -322,6 +322,68 @@ pub fn matmul_of_a_runtime_range_slice_in_device_memory(out : &mut Tensor<f32, [
   return;
 }
 
+// A schedule barrier inside an assignment or compound-assignment right-hand side still makes the
+// enclosing `match` or `if` require a uniform scrutinee/condition.
+pub fn schedule_barrier_inside_assign_rhs_under_non_uniform_branch() -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let mut out = unsafe { Tensor<i32, [2, 32], Memory::SMEM>::uninit() };
+      for sg in 0..2 across subgroups {
+        let mut flag = 0;
+        flag = flag + 1;
+        let mut x = 0;
+        // CHECK: Error[E6032] at {{.*}}.vx:[[@LINE+1]]:15: the value of this `match` decides whether the lanes reach
+        match flag {
+          1 => {
+            x = if true {
+              lanes::schedule_barrier();
+              1
+            } else {
+              0
+            };
+          },
+          _ => {},
+        }
+        // CHECK: Error[E6032] at {{.*}}.vx:[[@LINE+1]]:12: this condition decides whether the lanes reach
+        if flag == 1 {
+          x += if true {
+            lanes::schedule_barrier();
+            1
+          } else {
+            0
+          };
+        }
+        for l in 0..32 across lanes {
+          out[sg][l] = x;
+        }
+      }
+    }
+  }
+  return;
+}
+
+// Three active subgroup passes exceed the two rows of `acc`.
+pub fn trips_exceed_register_tile_rows(out : &mut Tensor<f32, [8, 32], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let sa = unsafe { Tensor<f32, [4, 8, 8], Memory::SMEM>::uninit() };
+      let sb = unsafe { Tensor<f32, [4, 8, 8], Memory::SMEM>::uninit() };
+      let mut acc = unsafe { Tensor<f32, [2, 8, 8], Memory::REG>::uninit() };
+      for sg in 0..3 across subgroups(4) {
+        // CHECK: Error[E8003] at {{.*}}.vx:[[@LINE+1]]:29: index `sg` can be 2, which is out of range
+        lanes::fill(&mut acc[sg], 0.0);
+        // CHECK: Error[E8003] at {{.*}}.vx:[[@LINE+2]]:12: index `sg` can be 2, which is out of range
+        // CHECK: Error[E8003] at {{.*}}.vx:[[@LINE+1]]:22: index `sg` can be 2, which is out of range
+        acc[sg] = acc[sg] + sa[sg] @ sb[sg];
+        // CHECK: Error[E8003] at {{.*}}.vx:[[@LINE+1]]:30: index `sg` can be 2, which is out of range
+        lanes::copy(out, &acc[sg], [0, sg * 8]);
+        // CHECK: Error[E6033] at {{.*}}.vx:[[@LINE-6]]:26: this use of `acc` needs it in memory
+      }
+    }
+  }
+  return;
+}
+
 fn main() -> i32 {
   return 0;
 }

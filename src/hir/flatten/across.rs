@@ -254,6 +254,20 @@ pub(crate) fn across_width(f: &crate::syntax::ForLoopStmt) -> Option<u64> {
     number(&r.end)?.checked_sub(number(&r.start)?)
 }
 
+/// The literal trip count `N` of a loop over `0..N`, when both bounds are literal numbers.
+pub(crate) fn literal_zero_trip(f: &crate::syntax::ForLoopStmt) -> Option<u64> {
+    let Expr::Range(r) = &*f.iterable else {
+        return None;
+    };
+    if !matches!(&*r.start, Expr::Number(n) if &*n.value == "0") {
+        return None;
+    }
+    match &*r.end {
+        Expr::Number(n) => n.value.parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
 /// Whether a lane loop or a subgroup loop from 0 gives each of its lanes one pass at most: it has
 /// at most `width` passes, and its `width` groups of `inner` lanes fit in the `lanes` of the block.
 pub(crate) fn one_pass_each(
@@ -262,14 +276,8 @@ pub(crate) fn one_pass_each(
     inner: u64,
     lanes: u64,
 ) -> bool {
-    let trip = match &*f.iterable {
-        Expr::Range(r) => match &*r.end {
-            Expr::Number(n) => n.value.parse::<u64>().ok(),
-            _ => None,
-        },
-        _ => None,
-    };
-    trip.is_some_and(|t| t <= width) && width.checked_mul(inner).is_some_and(|n| n <= lanes)
+    literal_zero_trip(f).is_some_and(|t| t <= width)
+        && width.checked_mul(inner).is_some_and(|n| n <= lanes)
 }
 
 /// The lane loop that is the whole body of the lane loop `f`, if there is one.

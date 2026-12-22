@@ -350,10 +350,12 @@ TMA, because TMA on `sm_90` has no gather. The CPU copies the rows at the call.
 tile in `Memory::REG`, the copy goes out of it into the part of `dst` at `[i, j]`, and `dst` can be
 in shared memory or in device memory. For any other `src`, when `dst` is a tile in shared memory,
 the copy goes into `dst`, as `copy_async` and `.wait()` do. Otherwise `src` is the tile, and the
-copy goes into the part of `dst` at `[i, j]`. An element past the end of `dst` is not written. Each
-lane copies the elements `lane`, `lane + lanes`, and so on, with plain loads and stores, and then
-every lane of the block or the subgroup waits. The proof that the passes of an `across` loop write
-apart sees the copy as a write of each element of that part.
+copy goes into the part of `dst` at `[i, j]`. An element past the end of `dst` is not written. On
+the Apple GPU, a tile kept in simdgroup matrices stores each full 8 x 8 piece with `simdgroup_store`
+and writes edge elements from each lane's `thread_elements()`. Other copies move elements `lane`,
+`lane + lanes`, and so on with plain loads and stores. Every copy ends with a barrier for the block
+or the subgroup. The proof that the passes of an `across` loop write apart sees the copy as a write
+of each element of that part.
 
 `lanes::fill(&mut tile, v)` sets each element of a tile in shared memory to `v`, which has the
 element type of the tile. Each lane sets the elements `lane`, `lane + lanes`, and so on, and then
@@ -361,9 +363,10 @@ every lane of the block or the subgroup waits.
 
 `lanes::scale_rows(&mut tile, &scale)` multiplies each element of row `i` of `tile` by `scale[i]`.
 `tile` is an `f32` matrix in shared memory or `Memory::REG`, and `scale` is an `f32` tile in
-shared memory with one element for each row. Each lane scales the elements `lane`, `lane + lanes`,
-and so on, and then every lane of the block or the subgroup waits. On the Apple GPU, a scale keeps
-the accumulator of a matmul in simdgroup matrices.
+shared memory with one element for each row. On the Apple GPU, an accumulator kept in simdgroup
+matrices scales each lane's `thread_elements()` directly, and on NVIDIA tensor cores it scales each
+lane's `mma.sync` fragments in registers. Otherwise each lane scales elements `lane`,
+`lane + lanes`, and so on. Every path ends with a barrier for the block or the subgroup.
 
 `lanes::prefetch(&x, [i, j], [rows, cols])` asks for a part of `x` to come into the L2 cache, and
 reads no value. The part stops at the ends of `x`, and each row of it, along the last dimension,

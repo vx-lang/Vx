@@ -1,0 +1,50 @@
+//===- across_loops_with_enum_match_arms_that_write_apart.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A payload variable bound from a `match` on a pass-invariant enum (such as `k` in
+// `Offset::At(k)`) has the same value in every pass of an `across` loop, so `out[k + l]` writes
+// apart across lanes.
+//
+// RUN: vxc %s --host default --machine fleet/a100-80.vx --run 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc --legacy-codegen %s --host default --machine fleet/a100-80.vx --run 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// CHECK: {{^}}0 64 95 0{{$}}
+
+pub enum Offset {
+  At(i32),
+  Zero,
+}
+
+pub fn write_from_enum(out : &mut Tensor<i32, [128], Memory::HBM>, start : i32) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let offset = if start == 0 {
+        Offset::Zero
+      } else {
+        Offset::At(start)
+      };
+      for l in 0..32 across lanes {
+        match offset {
+          Offset::At(k) => {
+            out[k + l] = k + l;
+          },
+          Offset::Zero => {},
+        }
+      }
+    }
+  }
+  return;
+}
+
+fn main() -> i32 {
+  let mut out = transfer(Tensor<i32, [128]>::fill(0), Memory::HBM);
+  write_from_enum(&mut out, 0);
+  write_from_enum(&mut out, 64);
+  let h = transfer(out, Memory::CPU_DRAM);
+  println!("{} {} {} {}", h[0], h[64], h[95], h[96]);
+  return 0;
+}

@@ -25,9 +25,11 @@ sample in brackets. All samples stay in the table. Lower is better.
   ratios `1.127x` to `1.165x`). The gap comes from staging `K` and `V` through `Memory::SMEM`,
   while the `mlir!` block loads transposed `K` and `V` straight from device memory into
   `simdgroup_half8x8` (issue #3552).
-- Both versions of a kernel print the same largest difference from the CPU: `0` for the expert
-  product (`y[4095][1535] = 0.040700734`), and `0.00013124198`, `0.00008626282` and `0.00008648634`
-  for the 3 chunks of flash attention.
+- For the expert product, the base program compares its earlier Vx output against its `mlir!`
+  output (largest difference `0`), and the new program compares pure Vx against a CPU reference
+  (largest difference `0`). Both sides print `y[4095][1535] = 0.040700734`. For flash attention,
+  both versions compare 16 sampled rows against the CPU and print the same largest differences:
+  `0.00013124198`, `0.00008626282` and `0.00008648634`.
 
 ## Setup
 
@@ -52,8 +54,10 @@ What differs:
 | Machine file | `fleet/m4-uma.vx` of `3725ad512` | `fleet/m4-uma.vx` of `8a5741288` (adds `Memory::REG`) |
 | Kernels | Hand-written `mlir!` blocks (plus earlier pure Vx expert product) | Pure Vx (`Memory::REG` tiles, `lanes::schedule_barrier()`, no `mlir!` blocks) |
 
-Commit `8a5741288` is the parent commit of this report. Only this results folder and the parent
-README changed after `8a5741288`.
+The runs measured commit `8a5741288`. Later review-fix commits on PR #5625 refactored checker and
+lowering helpers, updated a comment in `fleet/m4-uma.vx`, restored the `mlir!` baselines, and
+added tests. The emitted Metal code of `expert_product_q4.vx` and `flash_attention.vx` did not
+change.
 
 ## How it ran
 
