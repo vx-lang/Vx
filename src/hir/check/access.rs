@@ -262,6 +262,31 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// The element `index` of the module `const` table `name` of whole numbers, as a literal of
+    /// its type. `None` for a table of floats and for an index past its end.
+    pub(crate) fn module_const_element(
+        &self,
+        name: &crate::symbol::Symbol,
+        index: i128,
+    ) -> Option<Expr> {
+        let decl = self.env.consts.get(name).copied()?;
+        let table = crate::registry::ConstTable::from_decl(decl).ok()??;
+        let bits = table.elem.int_bits()?;
+        let text = table.values.get(usize::try_from(index).ok()?)?;
+        let mut value = text.parse::<i128>().ok()?;
+        // The table writes an unsigned value past the signed range as the negative number with
+        // the same bits.
+        if value < 0 && !table.elem.is_signed_int() {
+            value += 1i128 << bits;
+        }
+        Some(Expr::Number(NumberExpr {
+            value: value.to_string().into(),
+            ty: Some(table.elem.clone()),
+            span: Span::default(),
+            written: None,
+        }))
+    }
+
     /// The value of the module `const` `name`, an integer or a `bool`, as a literal of its type.
     /// Unlike in `const_int`, a local variable with the name does not hide the `const`.
     pub(crate) fn module_const_literal(&self, name: &crate::symbol::Symbol) -> Option<Expr> {
@@ -432,13 +457,10 @@ impl<'a> TypeChecker<'a> {
     fn assert_same_local(&self, name: &str, local: crate::syntax::LocalId, span: Span) {
         let found = self.scopes.iter().rev().find_map(|s| s.get(name));
         match found.map(|v| v.local) {
-            Some(Some(have)) => assert_eq!(
+            Some(have) => assert_eq!(
                 have, local,
                 "`{name}` at {span:?} is local {local:?}, but the checker's scopes find {have:?}"
             ),
-            Some(None) => {
-                panic!("`{name}` at {span:?} is local {local:?}, but its binder has no ID")
-            }
             None => panic!("`{name}` at {span:?} is local {local:?}, but no scope declares it"),
         }
     }
@@ -458,8 +480,12 @@ impl<'a> TypeChecker<'a> {
                     return ty;
                 }
                 // A probe that drops its errors can type a name outside the scope that declares it.
-                if let Some(local) = id.local.filter(|_| self.kept_from_probe.is_none()) {
-                    self.assert_same_local(&name, local, span);
+                if self.kept_from_probe.is_none() {
+                    match id.local {
+                        Some(local) => self.assert_same_local(&name, local, span),
+                        // A use that the checker added gets the local that the scopes find.
+                        None => id.local = self.local_of(&name),
+                    }
                 }
 
                 // Track variable usage for W1001/W1009 diagnostics
@@ -1072,8 +1098,52 @@ impl<'a> TypeChecker<'a> {
                 _ => break,
             }
         }
+        self.refuse_a_move_of_a_borrowed_field(&root, &path, &place, &access.span);
         self.check_field_move(expr);
         self.consume_field(&root, &path, has_drop_glue);
+    }
+
+    /// E4007 when a field moves while a borrow of it, or of a value that holds it, is still
+    /// used: `let pb = &a;`, then `let ax = a.x;`, then a use of `pb`. A move of the place that
+    /// a call runs on is left to `refuse_a_move_of_the_receiver`, which names the call, when
+    /// that check reports it.
+    fn refuse_a_move_of_a_borrowed_field(
+        &mut self,
+        root: &str,
+        path: &[String],
+        place: &str,
+        at: &crate::syntax::Span,
+    ) {
+        if self.speculating {
+            return;
+        }
+        let local = self.local_of(root);
+        // The receiver check does not run while `skip_borrow_check` is set, and it finds the
+        // receiver with `a_move_takes_the_receiver`, so this check uses the same test.
+        let moved = Self::field_place(root, path);
+        let moves_a_receiver = !self.borrow.skip_borrow_check
+            && self.borrow.held_by_calls.iter().any(|call| {
+                call.receiver.as_ref().is_some_and(|(name, s, p)| {
+                    name == root
+                        && Some(*s) == local
+                        && Self::a_move_takes_the_receiver(&moved, &Self::field_place(name, p))
+                })
+            });
+        let borrowed = self
+            .borrow
+            .live_borrows(root)
+            .iter()
+            .any(|b| crate::hir::places::paths_may_alias(path, &b.path));
+        if moves_a_receiver || !borrowed {
+            return;
+        }
+        self.errors.error_with_code(
+            crate::diagnostic::DiagnosticCode::E4007,
+            format!(
+                "`{place}` is moved while it is borrowed, and the borrow is used after the move"
+            ),
+            Some(crate::diagnostic::SourceSpan::from_ast_span(at)),
+        );
     }
 
     pub(crate) fn check_memberaccess_expr(&mut self, expr: &mut Expr) -> Type {
@@ -1974,7 +2044,7 @@ impl<'a> TypeChecker<'a> {
                 let errors_before_index = self.errors.inner.len();
                 let moved_before_index = self.moved_marks_before_arguments(used_place.as_ref());
                 let held = self.hold_for_the_arguments(used_place.as_ref(), true, None);
-                self.check_expr_type(idx);
+                self.where_a_range_can_be(idx, |s, e| s.check_expr_type(e));
                 self.release_the_arguments(held);
                 self.refuse_a_move_of_the_receiver(
                     used_place.as_ref(),
@@ -3220,6 +3290,14 @@ impl<'a> TypeChecker<'a> {
         Some((scope, self.borrow.moved_vars.get(scope)?.clone()))
     }
 
+    /// Whether a move of the place `moved` takes the place `receiver` that a call runs on: the
+    /// same place, a value that holds it, or a part of it. Both are written by `field_place`.
+    fn a_move_takes_the_receiver(moved: &str, receiver: &str) -> bool {
+        moved == receiver
+            || receiver.starts_with(&format!("{moved}."))
+            || moved.starts_with(&format!("{receiver}."))
+    }
+
     /// E4007 when an argument moved the place that a call runs on: `v.push(take(v))`, or
     /// `&mut v[take(v)]`. The call uses the place after its arguments run, so it would use a
     /// value that is gone. `before` comes from [`Self::moved_marks_before_arguments`].
@@ -3243,12 +3321,7 @@ impl<'a> TypeChecker<'a> {
         };
         let Some(moved) = now
             .iter()
-            .find(|m| {
-                !was.contains(*m)
-                    && (**m == whole
-                        || whole.starts_with(&format!("{m}."))
-                        || m.starts_with(&format!("{whole}.")))
-            })
+            .find(|m| !was.contains(*m) && Self::a_move_takes_the_receiver(m, &whole))
             .cloned()
         else {
             return;
@@ -3311,7 +3384,7 @@ impl<'a> TypeChecker<'a> {
             return false;
         }
         let receiver = receiver
-            .and_then(|(root, path, _)| Some((root.clone(), self.scope_of(root)?, path.clone())));
+            .and_then(|(root, path, _)| Some((root.clone(), self.local_of(root)?, path.clone())));
         self.borrow
             .held_by_calls
             .push(crate::hir::borrow_cx::HeldByCall {
@@ -3339,7 +3412,7 @@ impl<'a> TypeChecker<'a> {
             .borrow
             .temporaries_since(before)
             .into_iter()
-            .filter_map(|(base, path)| Some((base.to_string(), self.scope_of(&base)?, path)))
+            .filter_map(|(base, path)| Some((base.to_string(), self.local_of(&base)?, path)))
             .collect();
         if let Some(call) = self.borrow.held_by_calls.last_mut() {
             call.borrows = borrows;
@@ -3608,11 +3681,11 @@ impl<'a> TypeChecker<'a> {
         {
             return false;
         }
-        let Some(scope) = self.scope_of(root) else {
+        let Some(local) = self.local_of(root) else {
             return false;
         };
-        let overlaps = |(name, s, p): &(String, usize, Vec<String>)| {
-            name == root && *s == scope && crate::hir::places::paths_may_alias(path, p)
+        let overlaps = |(_, l, p): &(String, crate::syntax::LocalId, Vec<String>)| {
+            *l == local && crate::hir::places::paths_may_alias(path, p)
         };
         let mut message = None;
         for call in self.borrow.held_by_calls.iter().rev() {
@@ -3892,6 +3965,8 @@ impl<'a> TypeChecker<'a> {
                         *t
                     }
                     Type::Borrow { inner: t, .. } => *t,
+                    // An `Unknown` value already has its error.
+                    Type::Unknown => Type::Unknown,
                     _ => {
                         self.errors
                             .push("Cannot dereference non-pointer type".to_string());

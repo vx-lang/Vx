@@ -120,7 +120,8 @@ is fine: the `&mut t` of a call starts when the call runs. A `&mut` that an earl
 is in use at once, so `let a = keep(id(&mut t), t.len());` is an error (E4004).
 
 **Different fields are borrowed separately.** `&mut p.a` and `&mut p.b` can be alive together;
-`&mut p.a` twice, or `&p.a` while `&mut p` is alive, cannot.
+`&mut p.a` twice, or `&p.a` while `&mut p` is alive, cannot. In the same way, `p.a` can move out
+while a borrow of `p.b` is in use, but not while a borrow of `p.a` or of `p` is (E4007).
 
 **A reborrow borrows the reference (E4002, E4004).** `let n = &mut *m;` borrows `m` for as long as
 `n` is used. Until then `m` cannot be read, written or reborrowed `&mut` again. After `n`'s last use,

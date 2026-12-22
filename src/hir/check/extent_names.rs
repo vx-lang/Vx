@@ -127,7 +127,9 @@ impl crate::hir::TypeChecker<'_> {
             if homes.contains_key(&name) {
                 continue;
             }
-            let local = func.extent_local(homes.len(), &name);
+            let local = func
+                .extent_local(homes.len(), &name)
+                .expect("the locals of the function are numbered");
             self.insert_local(name.to_string(), Type::Scalar(ElementType::USize), local);
             homes.insert(name, (params[p].0.clone(), axis));
         }

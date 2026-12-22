@@ -675,18 +675,6 @@ impl<'a> TypeChecker<'a> {
         consume: bool,
     ) {
         let prev_statement_span = self.errors.enter_statement(stmt.span());
-        let value = match &*stmt {
-            Statement::LetDecl(d) => Some(&d.expr),
-            Statement::Assign(a) => Some(&a.rhs),
-            Statement::Return(r) => r.expr.as_ref(),
-            _ => None,
-        };
-        if let Some(Expr::Range(_)) = value {
-            self.errors.push(
-                "a range (`a..b`) cannot be a value. Use it as the bound of a `for` loop"
-                    .to_string(),
-            );
-        }
         match stmt {
             Statement::LetDecl(decl) if crate::hir::check::tasks::is_spawn(&decl.expr) => {
                 self.check_spawn_let(decl, consume)
@@ -976,7 +964,8 @@ impl<'a> TypeChecker<'a> {
                 self.place_for_let(name, ann, &context, span);
             }
             self.shadow_borrows(name);
-            self.insert_local(name.to_string(), ann.clone(), *local);
+            let local = self.local_of_binder(local, name, crate::syntax::LocalKind::Let);
+            self.insert_local(name.to_string(), ann.clone(), local);
             ann.clone()
         } else {
             // A placement is in the type whether or not the binding repeats it as an annotation,
@@ -1003,7 +992,8 @@ impl<'a> TypeChecker<'a> {
                 },
                 other => other,
             };
-            self.insert_local(name.to_string(), held, *local);
+            let local = self.local_of_binder(local, name, crate::syntax::LocalKind::Let);
+            self.insert_local(name.to_string(), held, local);
             let depth = self.current_scope_depth();
             if from_literal {
                 self.literal_typed_lets.insert(name.to_string(), depth);
@@ -1394,6 +1384,90 @@ impl<'a> TypeChecker<'a> {
         self.keep_call_result_ensures_at(&place, value);
     }
 
+    /// After the call `call` changed its arguments: each `ensures` of the callee about a value
+    /// that it changes through a `&mut` parameter, with the place of the argument, as `c`, `f` or
+    /// `h.counter`, in place of the parameter. A clause that names `return` is about the result.
+    /// A clause gives no fact when it names a parameter whose argument is not a place, or a
+    /// by-value parameter whose argument reads a variable that the call changes: that argument
+    /// was read before the change.
+    pub(crate) fn keep_ensures_about_changed_arguments(&mut self, call: &Expr) {
+        use crate::hir::check::raw::expr_mentions;
+        let Expr::FunctionCall(call) = crate::syntax::bare_unsafe_value(call) else {
+            return;
+        };
+        let Some((params, return_type, ensures)) = self.declared_callee(&call.name) else {
+            return;
+        };
+        if ensures.is_empty() || params.len() != call.args.len() {
+            return;
+        }
+        let places: Vec<Option<Expr>> = call
+            .args
+            .iter()
+            .map(|a| {
+                let place = crate::hir::prover::without_borrow(a);
+                crate::hir::prover::to_source(place).map(|_| place.clone())
+            })
+            .collect();
+        let through_mut = |i: usize| matches!(params[i].1, Type::Borrow { is_mut: true, .. });
+        let changed: Vec<String> = (0..params.len())
+            .filter(|&i| through_mut(i))
+            .filter_map(|i| Self::arg_reborrow_base(&call.args[i]).map(|(root, _)| root))
+            .collect();
+        if changed.is_empty() {
+            return;
+        }
+        // A parameter whose argument gives no fact: not a place, or read before the change.
+        let unusable: Vec<&crate::symbol::Symbol> = params
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| {
+                places[i].is_none()
+                    || (!through_mut(i)
+                        && changed
+                            .iter()
+                            .any(|root| expr_mentions(&call.args[i], root)))
+            })
+            .map(|(_, (p, _))| p)
+            .collect();
+        let at = format!("{}_{}", call.span.line, call.span.column);
+        let mut names = self
+            .callee_extent_values(params, &call.args, &mut |extent| {
+                Expr::Identifier(IdentifierExpr {
+                    local: None,
+                    name: format!("$extent_{at}_{extent}").into(),
+                    span: Span::default(),
+                })
+            })
+            .values;
+        for ((p, _), place) in params.iter().zip(&places) {
+            if let Some(place) = place {
+                names.insert(p.clone(), place.clone());
+            }
+        }
+        // A range is written out first: `expr_mentions` counts a closure as naming each name.
+        let names_a_changed_parameter =
+            |e: &Expr| (0..params.len()).any(|i| through_mut(i) && expr_mentions(e, &params[i].0));
+        let facts: Vec<_> = ensures
+            .iter()
+            .filter(|e| crate::hir::check::atomic_contracts::is_prover_clause(e))
+            .map(|e| {
+                self.typed_callee_contract(
+                    e,
+                    params,
+                    return_type,
+                    crate::hir::check::range_quantifiers::ClauseUse::Fact,
+                )
+            })
+            .filter(|e| !expr_mentions(e, "return"))
+            .filter(names_a_changed_parameter)
+            .filter(|e| !unusable.iter().any(|p| expr_mentions(e, p)))
+            .map(|e| hir::prover::substitute_names(&e, &names))
+            .filter(hir::prover::is_modelled)
+            .collect();
+        self.consteval.add_facts(facts);
+    }
+
     /// `keep_call_result_ensures` for a result that goes to `place`, a variable or a field.
     fn keep_call_result_ensures_at(&mut self, place: &Expr, value: &Expr) {
         let name = hir::prover::to_source(place).expect("a variable or a field has a source text");
@@ -1432,7 +1506,12 @@ impl<'a> TypeChecker<'a> {
             .iter()
             .filter(|e| crate::hir::check::atomic_contracts::is_prover_clause(e))
             .map(|e| {
-                let typed = self.typed_callee_contract(e, params, return_type);
+                let typed = self.typed_callee_contract(
+                    e,
+                    params,
+                    return_type,
+                    crate::hir::check::range_quantifiers::ClauseUse::Fact,
+                );
                 hir::prover::substitute_names(&typed, &names)
             })
             .filter(hir::prover::is_modelled)
@@ -1651,7 +1730,9 @@ impl<'a> TypeChecker<'a> {
         // `for x in v.iter()` borrows `v` for the whole loop and no longer: the iterator has no
         // name, so its borrow has no last use to end at.
         let borrows_before_iterable = self.borrow.snapshot();
-        let mut iterable_ty = self.check_expr_type_flag(iterable, consume && !defers_consume);
+        let mut iterable_ty = self.where_a_range_can_be(iterable, |s, e| {
+            s.check_expr_type_flag(e, consume && !defers_consume)
+        });
 
         // A value that is not an iterator but can be turned into one, as a `Vec` can: the
         // loop drives `iterable.into_iter()`, as Rust's does.
@@ -1748,7 +1829,7 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             if defers_consume {
-                self.check_expr_type_flag(iterable, true);
+                self.where_a_range_can_be(iterable, |s, e| s.check_expr_type_flag(e, true));
             }
         } else {
             iter_ty = match iterable_ty {
@@ -1780,7 +1861,8 @@ impl<'a> TypeChecker<'a> {
         if next_fn.is_some() {
             self.drops_bind_loop_item(iter, local, body, &iter_ty);
         }
-        self.insert_local(iter.clone(), iter_ty, *local); // Still assuming i64 for most things, but it works for our current test cases.
+        let local = self.local_of_binder(local, iter, crate::syntax::LocalKind::For);
+        self.insert_local(iter.clone(), iter_ty, local); // Still assuming i64 for most things, but it works for our current test cases.
 
         // A range loop constrains its induction variable: `for i in a..b` gives
         // `a <= i && i < b` for the body. Recorded as prover facts so bounds obligations
@@ -2508,8 +2590,8 @@ impl<'a> TypeChecker<'a> {
                 self.check_broadcast_not_written(place, "this compound assignment changes", &span);
                 return false;
             }
-            let declared = (name.to_string(), self.scope_depth_of(name));
-            let view_of = match self.borrow.declared_views.get(&declared) {
+            let declared = self.local_of(name);
+            let view_of = match declared.and_then(|l| self.borrow.declared_views.get(&l)) {
                 Some(owner) => Some(format!("A `let` made `{name}` a view of `{owner}`")),
                 None => self
                     .borrow
@@ -4064,7 +4146,11 @@ impl<'a> TypeChecker<'a> {
             // `range(a, b).all(f)` gives its facts from the condition as the program wrote it. A
             // variable in scope hides a module `const` of its name in `a` and `b`.
             let hides = |name: &crate::symbol::Symbol| self.lookup(name.as_ref()).is_some();
-            let expanded = self.expand_range_quantifiers(&written, &hides);
+            let expanded = self.expand_range_quantifiers(
+                &written,
+                &hides,
+                crate::hir::check::range_quantifiers::ClauseUse::Fact,
+            );
             let fact = if expanded != written {
                 expanded
             } else {
@@ -4219,7 +4305,12 @@ impl<'a> TypeChecker<'a> {
                         .iter()
                         .filter(|e| crate::hir::check::atomic_contracts::is_prover_clause(e))
                     {
-                        let typed = self.typed_callee_contract(ens, params, return_type);
+                        let typed = self.typed_callee_contract(
+                            ens,
+                            params,
+                            return_type,
+                            crate::hir::check::range_quantifiers::ClauseUse::Fact,
+                        );
                         let fact = hir::prover::substitute_names(&typed, &names);
                         let fact = self.abstract_typed_calls(&fact, calls, facts);
                         facts.push(fact);
@@ -4295,12 +4386,14 @@ impl<'a> TypeChecker<'a> {
             })
     }
 
-    /// Resolve clauses in the callee's scope before replacing its names.
+    /// Resolve clauses in the callee's scope before replacing its names. `used` says whether
+    /// the caller knows the clause, as an `ensures`, or proves it, as a `requires`.
     pub(crate) fn typed_callee_contract(
         &self,
         expr: &Expr,
         params: &[(crate::symbol::Symbol, Type)],
         return_type: &Type,
+        used: crate::hir::check::range_quantifiers::ClauseUse,
     ) -> Expr {
         fn declared_type(
             checker: &TypeChecker<'_>,
@@ -4347,7 +4440,7 @@ impl<'a> TypeChecker<'a> {
             }
         }
         // A `const` in the contract is its value, not a variable of the caller with its name.
-        let expr = self.with_const_values(expr, params);
+        let expr = self.with_const_values(expr, params, used);
         hir::prover::with_integer_types(&expr, &|e| match declared_type(
             self,
             e,
@@ -4362,19 +4455,39 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// `contract`, a `requires` or an `ensures` of a function with the parameters `params`, with
-    /// the value of each module `const` that it names. A parameter or an extent name with the
-    /// name of a `const` hides the `const`. Each `range(a, b).all(f)` with constant ends is
-    /// written out for each number first, while the contract is as the program wrote it.
+    /// the value of each module `const` that it names, and of each element of a `const` table
+    /// that it reads at a constant index. A parameter or an extent name with the name of a
+    /// `const` hides the `const`. Each `range(a, b).all(f)` with constant ends is written out for
+    /// each number first, while the contract is as the program wrote it.
     pub(crate) fn with_const_values(
         &self,
         contract: &Expr,
         params: &[(crate::symbol::Symbol, Type)],
+        used: crate::hir::check::range_quantifiers::ClauseUse,
     ) -> Expr {
         let extents = crate::syntax::types::extent_names(params);
         let hides = |name: &crate::symbol::Symbol| {
             params.iter().any(|(p, _)| p == name) || extents.iter().any(|(n, _, _)| n == name)
         };
-        let contract = &self.expand_range_quantifiers(contract, &hides);
+        let mut contract = self.expand_range_quantifiers(contract, &hides, used);
+        crate::syntax::visit_expr_mut(&mut contract, &mut |e| {
+            let Expr::IndexAccess(ix) = e else {
+                return;
+            };
+            let Expr::Identifier(table) = &*ix.base else {
+                return;
+            };
+            if hides(&table.name) {
+                return;
+            }
+            let element = self
+                .constant_range_end(&ix.index, &hides)
+                .and_then(|index| self.module_const_element(&table.name, index));
+            if let Some(element) = element {
+                *e = element;
+            }
+        });
+        let contract = &contract;
         let mut values = HashMap::new();
         crate::syntax::visit_expr(contract, &mut |e| {
             let Expr::Identifier(id) = e else {
@@ -4401,12 +4514,24 @@ impl<'a> TypeChecker<'a> {
         let requires = std::mem::take(&mut self.consteval.constraints);
         self.consteval.constraints = requires
             .iter()
-            .map(|e| Fact::new(self.with_const_values(e, params)))
+            .map(|e| {
+                Fact::new(self.with_const_values(
+                    e,
+                    params,
+                    crate::hir::check::range_quantifiers::ClauseUse::Fact,
+                ))
+            })
             .collect();
         let ensures = std::mem::take(&mut self.consteval.current_ensures);
         self.consteval.current_ensures = ensures
             .iter()
-            .map(|e| self.with_const_values(e, params))
+            .map(|e| {
+                self.with_const_values(
+                    e,
+                    params,
+                    crate::hir::check::range_quantifiers::ClauseUse::Goal,
+                )
+            })
             .collect();
     }
 
@@ -6227,7 +6352,8 @@ mod proof_cache_tests {
     fn proof_cache_checks_integer_type_dependencies() {
         with_checker(|checker| {
             checker.push_scope();
-            checker.insert("x".into(), Type::Scalar(ElementType::U8));
+            let x = checker.new_local("x", crate::syntax::LocalKind::Param);
+            checker.insert_local("x".into(), Type::Scalar(ElementType::U8), x);
             checker
                 .borrow
                 .current_params

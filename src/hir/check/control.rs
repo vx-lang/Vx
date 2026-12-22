@@ -1244,7 +1244,28 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Run `check` on `expr`, which stands where a range can be: the bound of a `for` loop, or
+    /// an index. Anywhere else, `check_range_expr` refuses a range.
+    pub(crate) fn where_a_range_can_be<T>(
+        &mut self,
+        expr: &mut Expr,
+        check: impl FnOnce(&mut Self, &mut Expr) -> T,
+    ) -> T {
+        self.range_can_be_here = matches!(expr, Expr::Range(_));
+        let result = check(self, expr);
+        self.range_can_be_here = false;
+        result
+    }
+
     pub(crate) fn check_range_expr(&mut self, expr: &mut Expr) -> Type {
+        // A range in its bounds, as in `for i in 0..f(1..2)`, is not where a range can be.
+        let can_be_here = std::mem::replace(&mut self.range_can_be_here, false);
+        if !can_be_here && !self.speculating {
+            self.errors.push(
+                "a range (`a..b`) cannot be a value. Use it as the bound of a `for` loop"
+                    .to_string(),
+            );
+        }
         match expr {
             Expr::Range(RangeExpr {
                 start,
@@ -1339,11 +1360,14 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// Whether `pattern`, matched against a value of type `ty`, takes a part that has to move:
-    /// it binds a name to something linear that is not `Copy`. The names get their types as
-    /// in `bind_pattern_variables`.
+    /// it binds a name to something linear that is not `Copy`, or to a `&mut`, which a copy
+    /// would duplicate. The names get their types as in `bind_pattern_variables`.
     fn pattern_moves(&mut self, pattern: &Pattern, ty: &Type) -> bool {
         match pattern {
-            Pattern::Identifier(_, _) => ty.is_linear() && !self.is_copy(ty),
+            Pattern::Identifier(_, _) => {
+                ty.is_linear() && !self.is_copy(ty)
+                    || matches!(ty, Type::Borrow { is_mut: true, .. })
+            }
             Pattern::EnumVariant {
                 enum_name,
                 variant_name: variant,
@@ -1705,12 +1729,13 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    pub(crate) fn bind_pattern_variables(&mut self, pattern: &Pattern, expr_ty: &Type) {
+    pub(crate) fn bind_pattern_variables(&mut self, pattern: &mut Pattern, expr_ty: &Type) {
         match pattern {
             Pattern::Identifier(name, local) => {
                 // As for a `let`: the borrows of an older variable of this name wait.
                 self.shadow_borrows(name);
-                self.insert_local(name.to_string(), expr_ty.clone(), *local);
+                let local = self.local_of_binder(local, name, crate::syntax::LocalKind::Pattern);
+                self.insert_local(name.to_string(), expr_ty.clone(), local);
             }
             Pattern::EnumVariant {
                 enum_name,
@@ -1724,7 +1749,7 @@ impl<'a> TypeChecker<'a> {
                     let Some(types) = self.payload_types(enum_name, variant_name, expr_ty) else {
                         return;
                     };
-                    for (i, p) in payloads.iter().enumerate() {
+                    for (i, p) in payloads.iter_mut().enumerate() {
                         let mut p_ty = types.get(i).cloned().unwrap_or(Type::Unknown);
                         // Through a reference, a name binds a reference to its part of the value.
                         if let Type::Borrow {
@@ -1746,7 +1771,9 @@ impl<'a> TypeChecker<'a> {
                 } else {
                     for p in payloads {
                         if let Pattern::Identifier(name, local) = p {
-                            self.insert_local(name.to_string(), Type::Unknown, *local);
+                            let kind = crate::syntax::LocalKind::Pattern;
+                            let local = self.local_of_binder(local, name, kind);
+                            self.insert_local(name.to_string(), Type::Unknown, local);
                         }
                     }
                 }
@@ -1791,8 +1818,8 @@ impl<'a> TypeChecker<'a> {
         match pattern {
             Pattern::Wildcard if !self.drops_glue(expr_ty).is_empty() => {
                 let name = self.drops_fresh("rest");
-                self.insert(name.clone(), expr_ty.clone());
                 *pattern = Pattern::Identifier(name.into(), None);
+                self.bind_pattern_variables(pattern, expr_ty);
             }
             Pattern::EnumVariant {
                 enum_name,
@@ -2092,7 +2119,7 @@ impl<'a> TypeChecker<'a> {
                         .push(Self::pointer_arm_name(&arm.pattern));
                     self.push_scope();
                     self.check_literal_pattern_range(&arm.pattern, &expr_ty, &arm.span);
-                    self.bind_pattern_variables(&arm.pattern, &expr_ty);
+                    self.bind_pattern_variables(&mut arm.pattern, &expr_ty);
                     let mut takes_value = !place;
                     if *binds_references {
                         self.hold_what_the_matched_reference_holds(
@@ -2116,7 +2143,7 @@ impl<'a> TypeChecker<'a> {
                             self.drops_arm_takes(|c| c.match_moves(match_expr));
                         }
                         self.push_scope();
-                        self.bind_pattern_variables(&arm.pattern, &expr_ty);
+                        self.bind_pattern_variables(&mut arm.pattern, &expr_ty);
                         // `match *p` takes nothing: through a reference the move is refused
                         // (E4008), and through a raw pointer the value stays with its owner.
                         takes_value = matches!(**match_expr, Expr::Identifier(_));
@@ -2311,8 +2338,10 @@ impl<'a> TypeChecker<'a> {
                                 );
                             }
                         }
+                        // An `Unknown` scrutinee already has its error, a use after a move
+                        // say.
                         None => {
-                            if match_ty.is_some() {
+                            if match_ty.is_some() && expr_ty != Type::Unknown {
                                 self.errors.error_with_code(
                                     crate::diagnostic::DiagnosticCode::E3020,
                                     "this `match` produces a value but has no arm matching every \
@@ -2458,9 +2487,13 @@ impl<'a> TypeChecker<'a> {
                 let outer_ensures = std::mem::take(&mut self.consteval.current_ensures);
 
                 self.push_scope();
+                assert_eq!(
+                    e.param_locals.len(),
+                    cloned_params.len(),
+                    "the parameters of a closure have IDs"
+                );
                 for (i, (name, ty)) in cloned_params.iter().enumerate() {
-                    let local = e.param_locals.get(i).copied();
-                    self.insert_local(name.to_string(), ty.clone(), local);
+                    self.insert_local(name.to_string(), ty.clone(), e.param_locals[i]);
                 }
                 // The closure's call has its own parameters, which a returned reference may use.
                 let outer_params = self.borrow.current_params.clone();

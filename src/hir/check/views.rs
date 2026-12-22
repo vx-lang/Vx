@@ -366,7 +366,9 @@ impl<'a> TypeChecker<'a> {
             return;
         }
         self.remove_view(name);
-        let declared = (name.to_string(), self.scope_depth_of(name));
+        let declared = self
+            .local_of(name)
+            .expect("a `let` declares its variable first");
         self.borrow.declared_views.remove(&declared);
         if let Expr::StructInit(s) = expr {
             if s.name.starts_with("Closure_") {
@@ -596,11 +598,8 @@ impl<'a> TypeChecker<'a> {
 
     /// Whether `name`, a `&` variable, may point to a broadcast, or to a view made from one.
     fn refers_to_a_broadcast(&self, name: &str) -> bool {
-        self.scope_of(name).is_some_and(|scope| {
-            self.borrow
-                .refs_to_broadcasts
-                .contains(&(name.to_string(), scope))
-        })
+        self.local_of(name)
+            .is_some_and(|local| self.borrow.refs_to_broadcasts.contains(&local))
     }
 
     /// `let name = value` or `name = value`, where `name` has the type `ty`: record whether
@@ -610,13 +609,15 @@ impl<'a> TypeChecker<'a> {
         if self.speculating {
             return;
         }
-        let Some(scope) = self.scope_of(name) else {
+        let Some(key) = self.local_of(name) else {
             return;
         };
-        let key = (name.to_string(), scope);
         if matches!(ty, Type::Borrow { is_mut: false, .. }) && self.repeats(value) {
             self.borrow.refs_to_broadcasts.insert(key);
-        } else if scope + 1 == self.scopes.len() {
+        } else if self
+            .scope_of(name)
+            .is_some_and(|scope| scope + 1 == self.scopes.len())
+        {
             self.borrow.refs_to_broadcasts.remove(&key);
         }
     }

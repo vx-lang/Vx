@@ -345,9 +345,11 @@ The `assert` checks each element when the program runs. After it, the prover kno
 `a[1] == 2`, `a[2] == 2` and `a[3] == 2`, and these meet the `requires` of `sum_two`.
 
 When an end is not a constant, as in `range(0, n)`, or the range has more than 1024 numbers, the
-condition stays one fact. Each proof writes it out for the numbers that the proof needs: the index of
-each element that it reads, and the start of the range. A goal `all` holds when it holds for one
-number that nothing else names. This works in a loop `invariant` too:
+condition stays one fact. A fact `all` with constant ends also stays one fact, next to its fact for
+each number, so a read `a[j]` gets the condition for any `j` in the range. Each proof writes it out
+for the numbers that the proof needs: the index of each element that it reads, and the start of the
+range. A goal `all` holds when it holds for one number that nothing else names. This works in a
+loop `invariant` too:
 
 ```rust
 import core::iter;
@@ -423,6 +425,28 @@ The prover does this for a tensor with one dimension. The value of the write can
 tensor, as in `a[i] = a[i] + 1`. It reads the elements before the write, and the prover keeps what
 it knew about them. So a loop can add 1 to each element and keep that as its invariant.
 
+**A table of numbers.** A contract can read an element of a module `const` table at a constant
+index, and the prover knows its value. A range then states a fact about each element of the table:
+
+```rust
+import core::iter;
+
+const STEPS : Tensor<i32, [4]> = [3i32, 1i32, 4i32, 1i32];
+
+fn total() -> i32
+    requires range(0, 4).all(| i : i64 | STEPS[i as usize] < 10i32)
+{
+    return STEPS[0] + STEPS[1] + STEPS[2] + STEPS[3];
+}
+
+fn main() -> i32 {
+    println!("{}", total());
+    return 0;
+}
+```
+
+The prover proves the `requires` at the call in `main` from the four numbers of `STEPS`.
+
 **Calls.** At a call, each `requires` of the called function must follow from what is known there,
 with the call's arguments in place of its parameters. If it does not, the call is an error
 (`E8006`). The call's result is then known through the called function's `ensures`:
@@ -450,6 +474,38 @@ fn main() -> i32 {
 The inner `halve(x)` meets `x > 0` from `twice_halved`'s own `requires`. The outer call meets it
 from the inner call's `ensures`. A function with no `ensures` promises nothing, so the prover knows
 nothing about what it returns.
+
+A call that changes a value through a `&mut` parameter ends what the caller knew about that value.
+Then each `ensures` about the value holds, with the caller's value, such as `c` or `h.counter`, in
+place of the parameter:
+
+```rust
+struct Counter {
+    n : i32,
+    cap : i32,
+}
+
+fn fill(c : &mut Counter) -> void
+    ensures c.n == c.cap
+{
+    c.n = c.cap;
+}
+
+fn left(c : &mut Counter) -> i32
+    ensures return == 0
+{
+    fill(c);
+    return c.cap - c.n;
+}
+
+fn main() -> i32 {
+    let mut c = Counter { n : 1, cap : 5 };
+    return left(&mut c);
+}
+```
+
+An `ensures` that names both `return` and the changed value gives no fact. Nor does one that names a
+parameter whose argument the call read before it changed the value, as `v` in `bump(&mut c, c.n)`.
 
 One more fact holds for a function that writes only its own variables, and takes and returns
 whole numbers: equal arguments give equal results. So `i == j` proves `square(i) == square(j)`.
