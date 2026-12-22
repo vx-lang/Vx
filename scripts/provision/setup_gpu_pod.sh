@@ -41,7 +41,7 @@
 
 set -euo pipefail
 
-LLVM_VERSION=22
+LLVM_VERSION=24
 BUNDLE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
 
@@ -108,19 +108,30 @@ SUDO=""
 [ "$(id -u)" -ne 0 ] && SUDO="sudo"
 
 $SUDO apt-get update -qq
-$SUDO apt-get install -y -qq wget gnupg lsb-release software-properties-common libffi-dev
+$SUDO apt-get install -y -qq wget curl ca-certificates gnupg lsb-release software-properties-common libffi-dev
 
-if ! command -v mlir-translate >/dev/null 2>&1; then
-  wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
-  chmod +x /tmp/llvm.sh
-  $SUDO /tmp/llvm.sh $LLVM_VERSION
+if [ ! -x "/usr/lib/llvm-${LLVM_VERSION}/bin/mlir-translate" ]; then
+  codename="$(. /etc/os-release && echo "$VERSION_CODENAME")"
+  # apt.llvm.org names the LLVM 24 development snapshot repo after the codename, without the
+  # major version suffix it uses for released versions.
+  if [ "$LLVM_VERSION" -ge 24 ]; then
+    repo="llvm-toolchain-${codename}"
+  else
+    repo="llvm-toolchain-${codename}-${LLVM_VERSION}"
+  fi
+  $SUDO curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+    | $SUDO gpg --dearmor --yes -o /usr/share/keyrings/llvm-snapshot.gpg
+  echo "deb [signed-by=/usr/share/keyrings/llvm-snapshot.gpg] http://apt.llvm.org/${codename}/ ${repo} main" \
+    | $SUDO tee "/etc/apt/sources.list.d/llvm-${LLVM_VERSION}.list" >/dev/null
+  $SUDO apt-get update -qq
 fi
 
 # mlir-*-tools provides mlir-translate; libmlir-*-dev provides the runner-utils
 # libraries that a JIT-linked program needs for printing memrefs. Missing the
 # second one fails at link time, not at setup time, which is a worse place to
 # find out.
-$SUDO apt-get install -y -qq "mlir-$LLVM_VERSION-tools" "libmlir-$LLVM_VERSION-dev"
+$SUDO apt-get install -y -qq "llvm-${LLVM_VERSION}" "clang-${LLVM_VERSION}" \
+  "mlir-${LLVM_VERSION}-tools" "libmlir-${LLVM_VERSION}-dev"
 
 # vxc finds its tools through PATH, so the versioned directory has to lead.
 echo "export PATH=/usr/lib/llvm-$LLVM_VERSION/bin:\$PATH" > "$BUNDLE_DIR/env.sh"

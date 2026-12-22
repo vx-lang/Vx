@@ -29,7 +29,7 @@
 
 module {
   gpu.module @kernels {
-    memref.global "private" @tile : memref<2x64xf32, 3> {alignment = 16 : i64}
+    memref.global "private" @tile : memref<2x64xf32, 3> alignment = 16
     gpu.func @reverse(%i: index, %j: index, %v: f32) kernel {
       %tile = memref.get_global @tile : memref<2x64xf32, 3>
       memref.store %v, %tile[%i, %j] : memref<2x64xf32, 3>

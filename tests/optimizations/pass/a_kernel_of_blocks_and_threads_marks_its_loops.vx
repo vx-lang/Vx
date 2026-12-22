@@ -12,7 +12,7 @@
 //
 // RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=vx.parallel_init
 // RUN: vxc %s --legacy-codegen --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=vx.parallel_init
-// CHECK: memref.alloca() {alignment = 16 : i64} : memref<32x1xf32, 3>
+// CHECK: memref.alloca() alignment = 16 : memref<32x1xf32, 3>
 // CHECK-DAG: {vx.parallel_binit}
 // CHECK-DAG: {vx.parallel_bbound}
 // CHECK-DAG: {vx.parallel_bstep}

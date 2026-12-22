@@ -21,8 +21,8 @@
 # *public HTTPS* URL only; never hand this an `ssh://`/`git@` remote, because
 # that means putting a key on the box.
 #
-# Tested on Ubuntu 24.04 and 26.04. LLVM comes from the distribution when it
-# carries version 22, else from apt.llvm.org.
+# Tested on Ubuntu 24.04 and 26.04. LLVM 24 comes from the distribution when it
+# carries it, else from apt.llvm.org.
 #
 #===----------------------------------------------------------------------===#
 set -euo pipefail
@@ -49,7 +49,7 @@ echo "== base packages =="
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq \
-    build-essential cmake ninja-build git curl wget z3 lld pkg-config \
+    build-essential cmake ninja-build git curl wget ca-certificates gnupg z3 lld pkg-config \
     python3-pip numactl hwloc \
     libzstd-dev libxml2-dev libz3-dev zlib1g-dev libtinfo-dev libedit-dev libffi-dev
 # Those seven `-dev` packages are what a static LLVM links *against*. Nothing
@@ -64,35 +64,38 @@ apt-get install -y -qq \
 apt-get install -y -qq linux-tools-common "linux-tools-$(uname -r)" linux-tools-generic \
     || echo "WARNING: perf tools unavailable for kernel $(uname -r); lock profiling will be skipped"
 
-echo "== LLVM/MLIR 22 =="
-# MLIR's C API is not stable across major versions, so 22 is not a floor --
-# `mlir-sys = 220.x` is built against it specifically.
+echo "== LLVM/MLIR 24 =="
+# MLIR's C API is not stable across major versions, so 24 is not a floor --
+# `mlir-sys = 240.x` is built against it specifically.
 #
 # Prefer the distribution's own packages when it has them (Ubuntu 26.04 does),
 # and fall back to apt.llvm.org otherwise. Fewer moving parts: a third-party apt
 # source is one more thing that can lag a new release, and on a machine rented by
 # the hour "the repo does not publish for this codename yet" is an expensive way
 # to find out.
-# `clang-22` is the compiler *driver*, and it is separate from `libclang-22-dev`,
+# `clang-24` is the compiler *driver*, and it is separate from `libclang-24-dev`,
 # which is only the library. `build.rs` shells out to `clang++` to compile
 # the Vx MLIR dialect, so without the driver the build dies in the build script
 # with "Failed to execute clang++" -- after cargo has already compiled the
 # dependency tree, which is a slow way to learn about a missing package.
-LLVM_PKGS="llvm-22-dev libmlir-22-dev mlir-22-tools libpolly-22-dev libclang-22-dev clang-22"
+LLVM_PKGS="llvm-24-dev libmlir-24-dev mlir-24-tools libpolly-24-dev libclang-24-dev clang-24 llvm-24 llvm-24-tools"
 # shellcheck disable=SC2086
 if apt-get install -y -qq $LLVM_PKGS 2>/dev/null; then
     echo "   from the distribution's own repositories"
 else
-    echo "   not in the distro; falling back to apt.llvm.org"
-    wget -q https://apt.llvm.org/llvm.sh -O /tmp/llvm.sh
-    chmod +x /tmp/llvm.sh
-    /tmp/llvm.sh 22
+    echo "   not in the distro; falling back to apt.llvm.org's LLVM 24 snapshot"
+    codename="$(. /etc/os-release && echo "$VERSION_CODENAME")"
+    curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+        | gpg --dearmor --yes -o /usr/share/keyrings/llvm-snapshot.gpg
+    echo "deb [signed-by=/usr/share/keyrings/llvm-snapshot.gpg] http://apt.llvm.org/${codename}/ llvm-toolchain-${codename} main" \
+        > "/etc/apt/sources.list.d/llvm-24.list"
+    apt-get update -qq
     # shellcheck disable=SC2086
     apt-get install -y -qq $LLVM_PKGS
 fi
 
-echo 'export PATH=/usr/lib/llvm-22/bin:$PATH' > /etc/profile.d/llvm22.sh
-echo 'export LLVM_CONFIG_PATH=llvm-config-22' >> /etc/profile.d/llvm22.sh
+echo 'export PATH=/usr/lib/llvm-24/bin:$PATH' > /etc/profile.d/llvm24.sh
+echo 'export LLVM_CONFIG_PATH=llvm-config-24' >> /etc/profile.d/llvm24.sh
 
 echo "== rust =="
 # Installed for the *invoking* user, not for root. This script needs root for apt
@@ -137,11 +140,11 @@ if [ -n "$CLONE_URL" ]; then
     fi
     cd "$WORKDIR"
     # shellcheck disable=SC1091
-    . /etc/profile.d/llvm22.sh
+    . /etc/profile.d/llvm24.sh
     # shellcheck disable=SC1091
     [ -f /etc/profile.d/rust.sh ] && . /etc/profile.d/rust.sh
     export RUSTFLAGS="-C link-arg=-fuse-ld=lld"
-    export LLVM_CONFIG_PATH=llvm-config-22
+    export LLVM_CONFIG_PATH=llvm-config-24
     cargo build --release --bin intern_bench
 fi
 

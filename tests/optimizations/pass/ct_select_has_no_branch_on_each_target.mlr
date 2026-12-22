@@ -99,22 +99,23 @@
 //
 // RISCV-LABEL: select64:
 // RISCV-NOT: {{^[[:space:]]+(b[a-z]*|j)[[:space:]]}}
-// RISCV: seqz
+// RISCV: xor
+// RISCV-NEXT: seqz
 // RISCV-NEXT: addi a{{[0-9]+}}, a{{[0-9]+}}, -1
 // RISCV-NEXT: #APP
 // RISCV-NEXT: #NO_APP
-// RISCV-NEXT: xor
 // RISCV-NEXT: and
 // RISCV-NEXT: xor
 // RISCV-NEXT: ret
 // RISCV-LABEL: select8:
 // RISCV-NOT: {{^[[:space:]]+(b[a-z]*|j)[[:space:]]}}
-// RISCV: seqz
+// RISCV: xor
+// RISCV-NEXT: zext.b
+// RISCV-NEXT: seqz
 // RISCV-NEXT: addi a{{[0-9]+}}, a{{[0-9]+}}, -1
 // RISCV-NEXT: zext.b
 // RISCV-NEXT: #APP
 // RISCV-NEXT: #NO_APP
-// RISCV-NEXT: xor
 // RISCV-NEXT: and
 // RISCV-NEXT: xor
 // RISCV-NEXT: ret

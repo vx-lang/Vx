@@ -12,7 +12,7 @@
 //
 // REQUIRES: flat-codegen
 // RUN: vxc %s --host default --machine fleet/a100-40.vx --action emit-llvm -o /dev/null 2>&1 | FileCheck %s --implicit-check-not='runs on the CPU' --implicit-check-not=Error
-// CHECK: image={{.*}}st.shared.v4.b32 {{.*}}0f00000000{{.*}}bar.sync {{.*}}st.shared.b32 {{.*}}bar.sync {{.*}}ld.shared.b32
+// CHECK: image={{.*}}st.shared.b8 {{.*}}bar.sync {{.*}}st.shared.b32 {{.*}}bar.sync {{.*}}ld.shared.b32
 
 fn thread_id() on Topology::Device -> i32 {
   return unsafe { mlir!( inputs : (), returns : i32, dialects : ["gpu", "arith"]) {

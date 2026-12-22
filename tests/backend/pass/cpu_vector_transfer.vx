@@ -56,6 +56,6 @@ fn main() -> i32 {
 // --emit-llvm stops at the LLVM dialect, where the same function is an llvm.func. Each
 // 4-element buffer becomes a stack allocation.
 // LLVM-LABEL: llvm.func internal @test_f32() -> i32
-// LLVM: %[[FOUR:.*]] = llvm.mlir.constant(4 : index) : i64
+// LLVM: %[[FOUR:.*]] = llvm.mlir.constant(4 : i64) : i64
 // LLVM: llvm.alloca %[[FOUR]] x f32
 // LLVM-LABEL: llvm.func internal @test_bf16() -> i32

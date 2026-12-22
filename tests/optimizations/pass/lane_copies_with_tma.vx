@@ -47,7 +47,7 @@
 // PTX-SAME: bar.sync
 // If the map is not 0, thread 0 copies the first tile with TMA: 128 bytes from column 3 and row 2
 // (the innermost dimension first), into `tiles[0]`, on mbarrier 0.
-// PTX-SAME: ld.param.b64 \09%rd[[MAP1:[0-9]+]], [vx_npu_kernel_0_param_7];
+// PTX-SAME: ld.param::entry.b64 \09%rd[[MAP1:[0-9]+]], [vx_npu_kernel_0_param_7];
 // PTX-SAME: setp.eq.b64 \09%p{{[0-9]+}}, %rd[[MAP1]], 0;
 // The address of the tiles comes once, before the test of the map.
 // PTX-SAME: mov.b64 \09%rd[[TILES:[0-9]+]], vx_npu_kernel_0_smem_1;
@@ -89,9 +89,9 @@
 // PTX-DAG: %[[TWO:[0-9]+]] = llvm.mlir.constant(2 : i64) : i64
 // PTX-DAG: %[[FOUR:[0-9]+]] = llvm.mlir.constant(4 : i64) : i64
 // PTX-DAG: %[[EIGHT:[0-9]+]] = llvm.mlir.constant(8 : i64) : i64
-// PTX-DAG: %[[TEN:[0-9]+]] = llvm.mlir.constant(10 : i64) : i64
+// PTX-DAG: llvm.mlir.constant(10 : i64) : i64
 // PTX-DAG: %[[ZERO:[0-9]+]] = llvm.mlir.constant(0 : i64) : i64
-// PTX: %[[MAP:[0-9]+]] = llvm.call @vx_plugin_tensor_map(%{{[0-9]+}}, %[[TWO]], %[[FOUR]], %[[TEN]], %[[TEN]], %[[ZERO]], %[[ZERO]], %[[ZERO]], %[[TEN]], %{{[0-9]+}}, %[[ZERO]], %[[ZERO]], %[[ZERO]], %[[FOUR]], %[[EIGHT]], %[[ZERO]], %[[ZERO]], %[[ZERO]])
+// PTX: %[[MAP:[0-9]+]] = llvm.call @vx_plugin_tensor_map(%{{[0-9]+}}, %[[TWO]], %[[FOUR]], %{{[0-9]+}}, %{{[0-9]+}}, %[[ZERO]], %[[ZERO]], %[[ZERO]], %{{[0-9]+}}, %{{[0-9]+}}, %[[ZERO]], %[[ZERO]], %[[ZERO]], %[[FOUR]], %[[EIGHT]], %[[ZERO]], %[[ZERO]], %[[ZERO]])
 // PTX: llvm.store %[[MAP]], %{{[0-9]+}} : i64, !llvm.ptr
 // PTX: llvm.call @vx_plugin_dispatch_async(
 

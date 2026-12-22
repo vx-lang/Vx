@@ -67,9 +67,6 @@ pub struct ElementOp {
     /// The `arith` operation on two numbers, such as `arith.divui`. A vector and the body of a
     /// `linalg.generic` use it too.
     pub arith: &'static str,
-    /// The named `linalg` operation on two whole tensors, such as `linalg.div_unsigned`. Only
-    /// `+`, `-`, `*` and `/` have one.
-    pub linalg: Option<&'static str>,
 }
 
 /// The operations for `op` on numbers of kind `kind`. `None` for a bitwise operator or a shift
@@ -77,32 +74,31 @@ pub struct ElementOp {
 pub fn element_op(op: Operator, kind: NumberKind) -> Option<ElementOp> {
     use NumberKind::{Float, Signed, Unsigned};
     use Operator::*;
-    let (arith, linalg) = match (op, kind) {
-        (Add, Float) => ("arith.addf", Some("linalg.add")),
-        (Add, _) => ("arith.addi", Some("linalg.add")),
-        (Sub, Float) => ("arith.subf", Some("linalg.sub")),
-        (Sub, _) => ("arith.subi", Some("linalg.sub")),
-        (Mul, Float) => ("arith.mulf", Some("linalg.mul")),
-        (Mul, _) => ("arith.muli", Some("linalg.mul")),
-        (Div, Float) => ("arith.divf", Some("linalg.div")),
-        // `linalg.div` divides integers with their sign.
-        (Div, Signed) => ("arith.divsi", Some("linalg.div")),
-        (Div, Unsigned) => ("arith.divui", Some("linalg.div_unsigned")),
-        (Rem, Float) => ("arith.remf", None),
-        (Rem, Signed) => ("arith.remsi", None),
-        (Rem, Unsigned) => ("arith.remui", None),
+    let arith = match (op, kind) {
+        (Add, Float) => "arith.addf",
+        (Add, _) => "arith.addi",
+        (Sub, Float) => "arith.subf",
+        (Sub, _) => "arith.subi",
+        (Mul, Float) => "arith.mulf",
+        (Mul, _) => "arith.muli",
+        (Div, Float) => "arith.divf",
+        (Div, Signed) => "arith.divsi",
+        (Div, Unsigned) => "arith.divui",
+        (Rem, Float) => "arith.remf",
+        (Rem, Signed) => "arith.remsi",
+        (Rem, Unsigned) => "arith.remui",
         // Bit patterns: the sign does not change them.
         (BitAnd | BitOr | BitXor | Shl | Shr, Float) => return None,
-        (BitAnd, _) => ("arith.andi", None),
-        (BitOr, _) => ("arith.ori", None),
-        (BitXor, _) => ("arith.xori", None),
-        (Shl, _) => ("arith.shli", None),
+        (BitAnd, _) => "arith.andi",
+        (BitOr, _) => "arith.ori",
+        (BitXor, _) => "arith.xori",
+        (Shl, _) => "arith.shli",
         // Arithmetic for a signed operand, which copies the sign bit, and logical for an
         // unsigned one.
-        (Shr, Signed) => ("arith.shrsi", None),
-        (Shr, Unsigned) => ("arith.shrui", None),
+        (Shr, Signed) => "arith.shrsi",
+        (Shr, Unsigned) => "arith.shrui",
     };
-    Some(ElementOp { arith, linalg })
+    Some(ElementOp { arith })
 }
 
 /// A comparison of two numbers.
@@ -172,10 +168,6 @@ mod tests {
         let op = |o, k| element_op(o, k).expect("an operation");
         assert_eq!(op(Operator::Div, NumberKind::Signed).arith, "arith.divsi");
         assert_eq!(op(Operator::Div, NumberKind::Unsigned).arith, "arith.divui");
-        assert_eq!(
-            op(Operator::Div, NumberKind::Unsigned).linalg,
-            Some("linalg.div_unsigned")
-        );
         assert_eq!(op(Operator::Rem, NumberKind::Unsigned).arith, "arith.remui");
         assert_eq!(op(Operator::Shr, NumberKind::Signed).arith, "arith.shrsi");
         assert_eq!(op(Operator::Shr, NumberKind::Unsigned).arith, "arith.shrui");

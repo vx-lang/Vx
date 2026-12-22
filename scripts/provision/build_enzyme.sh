@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Builds Enzyme against an LLVM that is already installed, such as Homebrew's LLVM 22 on macOS, at
-# the commit scripts/provision/build_llvm.sh pins. The macOS release ships the result, and on a Mac
-# it is also how a checkout gets grad, vjp and jvp working.
+# Builds Enzyme against an LLVM that is already installed, at the commit
+# scripts/provision/build_llvm.sh pins. On a Mac it is also how a checkout gets
+# grad, vjp and jvp working when using an LLVM outside toolchain/install.
 #
 #   scripts/provision/build_enzyme.sh <llvm bin directory> <output directory>
 #

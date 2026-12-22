@@ -4,8 +4,7 @@
 // - `lead_dimension_zero_in_one_dimension`: `leadDimension = 0` means the row stride of a memref
 //   of 2 dimensions.
 // - `unaligned_bf16_vector`: Metal has no packed vector of bf16, so the load needs an `alignment`.
-// - `maximumf_on_vectors`: `arith.maximumf` becomes a comparison that tests for NaN, which Metal
-//   does not apply to each element of a vector.
+// - `maximumf_on_vectors`: Metal does not apply `arith.maximumf` to each element of a vector.
 // - `matrix_of_16`: a simdgroup matrix of the Apple GPU is 8 x 8.
 // - `mului_extended_on_i1` and `mului_extended_on_i1_vector`: Metal has no multiplication of
 //   `bool` values.
@@ -22,7 +21,7 @@
 // EIGHT: cannot compile kernel `k`: 'vector.load': a vector of other than 2, 3 or 4 elements, which Metal has no type for
 // LEAD: cannot compile kernel `k`: 'gpu.subgroup_mma_load_matrix': `leadDimension = 0` in a memref that does not have 2 dimensions
 // BF16: cannot compile kernel `k`: 'vector.load': a vector load or store of bf16, i1 or i64 with no alignment attribute of the size of the vector
-// NAN: cannot compile kernel `k`: 'arith.cmpf': a comparison of vectors that tests for NaN. Metal compares vectors only with ==, !=, <, <=, > and >=
+// NAN: cannot compile kernel `k`: 'arith.maximumf': this op on vectors, which Metal does not apply to each element
 // SIXTEEN: cannot compile kernel `k`: 'gpu.subgroup_mma_load_matrix': a simdgroup matrix that is not 8 x 8
 // BOOL: cannot compile kernel `k`: 'arith.mului_extended': this op on i1
 
@@ -58,18 +57,12 @@ pub fn k(out : &mut Tensor<f32, [?], Memory::HBM>, a : &Tensor<f16, [?], Memory:
         let _v = unsafe { mlir!( inputs : (%o = out : memref<?xf32>, %a = a : memref<?xf16>, %l = l : i32), returns : f32, dialects : ["arith", "vector", "gpu", "memref"], ensures : [reads_only(a), writes_only(out[l])]) {
             %c0 = arith.constant 0 : index
             %k = arith.index_cast %l : i32 to index
-            %m = gpu.subgroup_mma_load_matrix %a[%c0] {
-              leadDimension = 0 : index
-            } : memref<?xf16> -> !gpu.mma_matrix<8x8xf16, "AOp">
-            %mb = gpu.subgroup_mma_load_matrix %a[%c0] {
-              leadDimension = 8 : index
-            } : memref<?xf16> -> !gpu.mma_matrix<8x8xf16, "BOp">
+            %m = gpu.subgroup_mma_load_matrix %a[%c0] leadDimension 0 : memref<?xf16> -> !gpu.mma_matrix<8x8xf16, "AOp">
+            %mb = gpu.subgroup_mma_load_matrix %a[%c0] leadDimension 8 : memref<?xf16> -> !gpu.mma_matrix<8x8xf16, "BOp">
             %z = arith.constant 0.0 : f32
             %c = gpu.subgroup_mma_constant_matrix %z : !gpu.mma_matrix<8x8xf32, "COp">
             %d = gpu.subgroup_mma_compute %m, %mb, %c : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            gpu.subgroup_mma_store_matrix %d, %o[%c0] {
-              leadDimension = 8 : index
-            } : !gpu.mma_matrix<8x8xf32, "COp">, memref<?xf32>
+            gpu.subgroup_mma_store_matrix %d, %o[%c0] leadDimension 8 : !gpu.mma_matrix<8x8xf32, "COp">, memref<?xf32>
             %r = arith.constant 0.0 : f32
             memref.store %r, %o[%k] : memref<?xf32>
             macro.yield %r : f32
@@ -141,18 +134,12 @@ pub fn k(out : &mut Tensor<f32, [?], Memory::HBM>, a : &Tensor<f16, [?], Memory:
         let _v = unsafe { mlir!( inputs : (%o = out : memref<?xf32>, %a = a : memref<?xf16>, %l = l : i32), returns : f32, dialects : ["arith", "vector", "gpu", "memref"], ensures : [reads_only(a), writes_only(out[l])]) {
             %c0 = arith.constant 0 : index
             %k = arith.index_cast %l : i32 to index
-            %m = gpu.subgroup_mma_load_matrix %a[%c0] {
-              leadDimension = 16 : index
-            } : memref<?xf16> -> !gpu.mma_matrix<16x16xf16, "AOp">
-            %mb = gpu.subgroup_mma_load_matrix %a[%c0] {
-              leadDimension = 16 : index
-            } : memref<?xf16> -> !gpu.mma_matrix<16x16xf16, "BOp">
+            %m = gpu.subgroup_mma_load_matrix %a[%c0] leadDimension 16 : memref<?xf16> -> !gpu.mma_matrix<16x16xf16, "AOp">
+            %mb = gpu.subgroup_mma_load_matrix %a[%c0] leadDimension 16 : memref<?xf16> -> !gpu.mma_matrix<16x16xf16, "BOp">
             %z = arith.constant 0.0 : f32
             %c = gpu.subgroup_mma_constant_matrix %z : !gpu.mma_matrix<16x16xf32, "COp">
             %d = gpu.subgroup_mma_compute %m, %mb, %c : !gpu.mma_matrix<16x16xf16, "AOp">, !gpu.mma_matrix<16x16xf16, "BOp"> -> !gpu.mma_matrix<16x16xf32, "COp">
-            gpu.subgroup_mma_store_matrix %d, %o[%c0] {
-              leadDimension = 16 : index
-            } : !gpu.mma_matrix<16x16xf32, "COp">, memref<?xf32>
+            gpu.subgroup_mma_store_matrix %d, %o[%c0] leadDimension 16 : !gpu.mma_matrix<16x16xf32, "COp">, memref<?xf32>
             %r = arith.constant 0.0 : f32
             memref.store %r, %o[%k] : memref<?xf32>
             macro.yield %r : f32

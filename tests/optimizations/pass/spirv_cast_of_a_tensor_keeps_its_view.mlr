@@ -31,7 +31,7 @@ module {
       memref.store %value, %src[%i] : memref<4xf32>
       gpu.return
     }
-    memref.global "private" @tile : memref<4xf32, 3> {alignment = 16 : i64}
+    memref.global "private" @tile : memref<4xf32, 3> alignment = 16
     gpu.func @shared(%i: index) kernel {
       %tile = memref.get_global @tile : memref<4xf32, 3>
       %plain = memref.memory_space_cast %tile : memref<4xf32, 3> to memref<4xf32>

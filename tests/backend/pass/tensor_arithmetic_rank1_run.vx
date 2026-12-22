@@ -9,7 +9,7 @@
 //
 // Rank 1 is a different lowering from rank 2: the flat path emits a
 // `vector.load` of the whole tensor and one arithmetic op, where rank 2 emits a
-// named `linalg` op. `tensor_operations.vx` pins that IR and stops there,
+// `linalg.generic` loop. `tensor_operations.vx` pins that IR and stops there,
 // leaving the numbers unchecked, which is what this file adds.
 //
 // Indexing one of these results reads the element out of the vector, so these

@@ -42,15 +42,18 @@ fn lanes(a : <4 x usize>, b : <4 x usize>) -> <4 x usize> {
 // CHECK: linalg.generic {{.*}}iterator_types = ["reduction", "reduction"]
 // CHECK: arith.cmpi ule
 // CHECK: cf.assert {{.*}}"usize addition overflowed"
-// CHECK-NEXT: linalg.add
+// CHECK-NEXT: linalg.generic
+// CHECK: arith.addi
 // CHECK: linalg.generic {{.*}}iterator_types = ["reduction", "reduction"]
 // CHECK: arith.cmpi uge
 // CHECK: cf.assert {{.*}}"usize subtraction went below zero"
-// CHECK-NEXT: linalg.sub
+// CHECK-NEXT: linalg.generic
+// CHECK: arith.subi
 // CHECK: linalg.generic {{.*}}iterator_types = ["reduction", "reduction"]
 // CHECK: arith.mului_extended
 // CHECK: cf.assert {{.*}}"usize multiplication overflowed"
-// CHECK-NEXT: linalg.mul
+// CHECK-NEXT: linalg.generic
+// CHECK: arith.muli
 fn elements(a : &Tensor<usize, [2, 3]>, b : &Tensor<usize, [2, 3]>) -> Tensor<usize, [2, 3]> {
   let s = a + b;
   let d = &s - b;

@@ -1,7 +1,7 @@
 name: Publish Docker images
 
 # Builds two images:
-#   vx-build  LLVM 22, MLIR, Rust and z3, for building Vx from source.
+#   vx-build  LLVM 24, MLIR, Rust and z3, for building Vx from source.
 #   vx        the Vx toolchain, for running vxc in another project's CI.
 #
 # A person publishes each GitHub release by hand, after release.yml creates it as a draft. This
@@ -51,12 +51,12 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Plain `docker build`, so that the second build finds vx-build:llvm22 in the local images.
+      # Plain `docker build`, so that the second build finds vx-build:llvm24 in the local images.
       - name: Build the vx-build image
         run: |
-          docker build -f docker/Dockerfile.build --build-arg LLVM_VERSION=22 \
-            -t vx-build:llvm22 \
-            -t "$BUILD_IMAGE:llvm22" \
+          docker build -f docker/Dockerfile.build --build-arg LLVM_VERSION=24 \
+            -t vx-build:llvm24 \
+            -t "$BUILD_IMAGE:llvm24" \
             -t "$BUILD_IMAGE:$VX_VERSION" \
             .
 
@@ -73,7 +73,7 @@ jobs:
       - name: Push the images
         if: env.PUSH == 'true'
         run: |
-          docker push "$BUILD_IMAGE:llvm22"
+          docker push "$BUILD_IMAGE:llvm24"
           docker push "$BUILD_IMAGE:$VX_VERSION"
           docker push "$RUNTIME_IMAGE:$VX_VERSION"
           docker push "$RUNTIME_IMAGE:latest"

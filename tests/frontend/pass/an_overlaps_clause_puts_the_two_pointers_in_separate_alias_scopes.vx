@@ -20,8 +20,8 @@
 // MLIR-LABEL: func.func @copy_while(
 // MLIR-NOT: alias_scopes
 // MLIR-LABEL: func.func @copy_then_hide(
-// MLIR: llvm.load %{{.*}} {alias_scopes = [#[[SRC3:.*]]], noalias_scopes = [#[[DST3:.*]]]} : !llvm.ptr -> i64
-// MLIR: llvm.store %{{.*}}, %{{.*}} {alias_scopes = [#[[DST3]]], noalias_scopes = [#[[SRC3]]]} : i64, !llvm.ptr
+// MLIR: llvm.load %{{.*}} <alias_scopes = [#[[SRC3:.*]]], noalias_scopes = [#[[DST3:.*]]]> : !llvm.ptr -> i64
+// MLIR: llvm.store %{{.*}}, %{{.*}} <alias_scopes = [#[[DST3]]], noalias_scopes = [#[[SRC3]]]> : i64, !llvm.ptr
 // MLIR-NOT: alias_scopes
 // MLIR: llvm.load %{{[0-9]+}} : !llvm.ptr -> i64
 // MLIR: llvm.store %{{[0-9]+}}, %{{[0-9]+}} : i64, !llvm.ptr
@@ -35,14 +35,14 @@
 // MLIR-LABEL: func.func @copy_moved(
 // MLIR-NOT: alias_scopes
 // MLIR-LABEL: func.func @copy_from_one(
-// MLIR: llvm.load %{{.*}} {alias_scopes = [#[[SRC1:.*]]], noalias_scopes = [#[[DST1:.*]]]} : !llvm.ptr -> i64
-// MLIR: llvm.store %{{.*}}, %{{.*}} {alias_scopes = [#[[DST1]]], noalias_scopes = [#[[SRC1]]]} : i64, !llvm.ptr
+// MLIR: llvm.load %{{.*}} <alias_scopes = [#[[SRC1:.*]]], noalias_scopes = [#[[DST1:.*]]]> : !llvm.ptr -> i64
+// MLIR: llvm.store %{{.*}}, %{{.*}} <alias_scopes = [#[[DST1]]], noalias_scopes = [#[[SRC1]]]> : i64, !llvm.ptr
 // MLIR-LABEL: func.func @copy(
-// MLIR: llvm.load %{{.*}} {alias_scopes = [#[[SRC:.*]]], noalias_scopes = [#[[DST:.*]]]} : !llvm.ptr -> i64
-// MLIR: llvm.store %{{.*}}, %{{.*}} {alias_scopes = [#[[DST]]], noalias_scopes = [#[[SRC]]]} : i64, !llvm.ptr
+// MLIR: llvm.load %{{.*}} <alias_scopes = [#[[SRC:.*]]], noalias_scopes = [#[[DST:.*]]]> : !llvm.ptr -> i64
+// MLIR: llvm.store %{{.*}}, %{{.*}} <alias_scopes = [#[[DST]]], noalias_scopes = [#[[SRC]]]> : i64, !llvm.ptr
 // MLIR-LABEL: func.func @copy_safe(
-// MLIR: llvm.load %{{.*}} {alias_scopes = [#[[SRC2:.*]]], noalias_scopes = [#[[DST2:.*]]]} : !llvm.ptr -> i64
-// MLIR: llvm.store %{{.*}}, %{{.*}} {alias_scopes = [#[[DST2]]], noalias_scopes = [#[[SRC2]]]} : i64, !llvm.ptr
+// MLIR: llvm.load %{{.*}} <alias_scopes = [#[[SRC2:.*]]], noalias_scopes = [#[[DST2:.*]]]> : !llvm.ptr -> i64
+// MLIR: llvm.store %{{.*}}, %{{.*}} <alias_scopes = [#[[DST2]]], noalias_scopes = [#[[SRC2]]]> : i64, !llvm.ptr
 //
 // EXEC: {{^}}b=2;{{$}}
 

@@ -2,7 +2,7 @@ name: Build our own LLVM
 description: >
   Make sure the GitHub Actions cache holds the LLVM that scripts/provision/build_llvm.sh builds for
   this runner, building and saving it if it does not. The cache key changes whenever that script
-  does (it pins the LLVM and Enzyme commits). Building takes about an hour and a half on a Linux
+  does (it pins the LLVM and Enzyme commits). Building takes about an hour and a half on a
   runner.
 
 inputs:
@@ -38,7 +38,7 @@ runs:
     # The source and build directories need about 8 GB next to the install, more than the
     # runner has free. These preinstalled SDKs are not used by any job here.
     - name: Free disk space
-      if: steps.cache.outputs.cache-hit != 'true'
+      if: steps.cache.outputs.cache-hit != 'true' && runner.os == 'Linux'
       shell: bash
       run: |
         sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
@@ -50,8 +50,12 @@ runs:
       if: steps.cache.outputs.cache-hit != 'true'
       shell: bash
       run: |
-        sudo apt-get install -y ninja-build cmake
-        JOBS=$(nproc) ./scripts/provision/build_llvm.sh || {
+        if [ "$RUNNER_OS" = "Linux" ]; then
+          sudo apt-get install -y ninja-build cmake
+        elif ! command -v ninja >/dev/null 2>&1 || ! command -v cmake >/dev/null 2>&1; then
+          brew install ninja cmake
+        fi
+        ./scripts/provision/build_llvm.sh || {
           tail -n 100 toolchain/build/*.log
           exit 1
         }

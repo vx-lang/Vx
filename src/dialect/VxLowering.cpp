@@ -21,6 +21,7 @@
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
+#include "mlir/Dialect/GPU/Transforms/NVVM/Passes.h"
 #include "mlir/Dialect/GPU/Transforms/Passes.h"
 #include "mlir/Dialect/LLVMIR/FunctionCallUtils.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
@@ -564,18 +565,18 @@ static std::string matmulRolesOf(Operation *matmul, Region &body,
 // kernel that calls it cannot be loaded.
 static StringRef mathOpForLibm(StringRef libm) {
   return llvm::StringSwitch<StringRef>(libm)
-      .Cases("expf", "exp", "math.exp")
-      .Cases("logf", "log", "math.log")
-      .Cases("log2f", "log2", "math.log2")
-      .Cases("log10f", "log10", "math.log10")
-      .Cases("sqrtf", "sqrt", "math.sqrt")
-      .Cases("sinf", "sin", "math.sin")
-      .Cases("cosf", "cos", "math.cos")
-      .Cases("tanf", "tan", "math.tan")
-      .Cases("asinf", "asin", "math.asin")
-      .Cases("acosf", "acos", "math.acos")
-      .Cases("atanf", "atan", "math.atan")
-      .Cases("fabsf", "fabs", "math.absf")
+      .Cases({"expf", "exp"}, "math.exp")
+      .Cases({"logf", "log"}, "math.log")
+      .Cases({"log2f", "log2"}, "math.log2")
+      .Cases({"log10f", "log10"}, "math.log10")
+      .Cases({"sqrtf", "sqrt"}, "math.sqrt")
+      .Cases({"sinf", "sin"}, "math.sin")
+      .Cases({"cosf", "cos"}, "math.cos")
+      .Cases({"tanf", "tan"}, "math.tan")
+      .Cases({"asinf", "asin"}, "math.asin")
+      .Cases({"acosf", "acos"}, "math.acos")
+      .Cases({"atanf", "atan"}, "math.atan")
+      .Cases({"fabsf", "fabs"}, "math.absf")
       .Default(StringRef());
 }
 
@@ -1302,8 +1303,8 @@ struct SpawnOpLowering : public OpRewritePattern<SpawnOp> {
     static std::atomic<int> kernelIdx{0};
     std::string funcName =
         "vx_npu_kernel_" + std::to_string(kernelIdx.fetch_add(1));
-    auto kernelOp = rewriter.create<vx::KernelOp>(op.getLoc(), funcName,
-                                                  funcType, topology);
+    auto kernelOp = rewriter.create<vx::KernelOp>(
+        op.getLoc(), funcName, funcType, topology, StringAttr());
     // What the kernel may assume about each buffer it takes: a parameter of
     // the function that is `llvm.readonly` (a `&`) or `llvm.noalias` (a
     // `&mut`). The borrow checker proved that nothing else writes such a
@@ -3491,11 +3492,11 @@ struct LaneCopyState {
 /// One PTX instruction, with no result.
 static void lanePtx(OpBuilder &b, Location loc, StringRef text,
                     StringRef constraints, ValueRange operands) {
-  b.create<LLVM::InlineAsmOp>(loc, Type(), operands, text, constraints,
-                              /*has_side_effects=*/true,
-                              /*is_align_stack=*/false,
-                              LLVM::tailcallkind::TailCallKind::None,
-                              LLVM::AsmDialectAttr(), ArrayAttr());
+  b.create<LLVM::InlineAsmOp>(
+      loc, Type(), operands, text, constraints,
+      /*has_side_effects=*/true,
+      /*is_align_stack=*/false, LLVM::tailcallkind::TailCallKind::None,
+      /*convergent=*/false, LLVM::AsmDialectAttr(), ArrayAttr());
 }
 
 /// The address of the first element of `buffer`, as an i64.
@@ -3610,7 +3611,8 @@ static void laneCopyWaitThrough(OpBuilder &b, Location loc, LaneCopyState &s,
                         "=r,l,r", /*has_side_effects=*/true,
                         /*is_align_stack=*/false,
                         LLVM::tailcallkind::TailCallKind::None,
-                        LLVM::AsmDialectAttr(), ArrayAttr())
+                        /*convergent=*/false, LLVM::AsmDialectAttr(),
+                        ArrayAttr())
                       .getResult(0);
               Value waiting = wb.create<arith::CmpIOp>(
                   wl, arith::CmpIPredicate::eq, ended,
@@ -4831,14 +4833,15 @@ static void expandLaneMatmulScaledWithMma(OpBuilder &b,
           } else {
             operands.push_back(rowScale);
             operands.push_back(colScale);
-            sums = kb.create<LLVM::InlineAsmOp>(
-                         kl, result, operands, text,
-                         "=f,=f,=f,=f,r,r,r,r,r,r,0,1,2,3,r,r",
-                         /*has_side_effects=*/false,
-                         /*is_align_stack=*/false,
-                         LLVM::tailcallkind::TailCallKind::None,
-                         LLVM::AsmDialectAttr(), ArrayAttr())
-                       .getResult(0);
+            sums =
+                kb.create<LLVM::InlineAsmOp>(
+                      kl, result, operands, text,
+                      "=f,=f,=f,=f,r,r,r,r,r,r,0,1,2,3,r,r",
+                      /*has_side_effects=*/false,
+                      /*is_align_stack=*/false,
+                      LLVM::tailcallkind::TailCallKind::None,
+                      /*convergent=*/false, LLVM::AsmDialectAttr(), ArrayAttr())
+                    .getResult(0);
           }
           SmallVector<Value> d;
           for (int64_t e = 0; e < 4; ++e)
@@ -5153,7 +5156,7 @@ static void expandLaneMatmulWithWgmma(OpBuilder &b, vx::LaneMatmulOp op,
         b.create<LLVM::InlineAsmOp>(
              loc, type, regs, "", constraints, /*has_side_effects=*/true,
              /*is_align_stack=*/false, LLVM::tailcallkind::TailCallKind::None,
-             LLVM::AsmDialectAttr(), ArrayAttr())
+             /*convergent=*/false, LLVM::AsmDialectAttr(), ArrayAttr())
             .getResult(0);
     SmallVector<Value> out;
     for (size_t r = 0; r < regs.size(); ++r)
@@ -5197,12 +5200,13 @@ static void expandLaneMatmulWithWgmma(OpBuilder &b, vx::LaneMatmulOp op,
                          (fp8 ? ";" : ", 0, 0;");
       auto type = LLVM::LLVMStructType::getLiteral(
           ctx, SmallVector<Type>(regsPerTile, f32));
-      Value packed = b.create<LLVM::InlineAsmOp>(
-                          loc, type, operands, text, constraints,
-                          /*has_side_effects=*/true, /*is_align_stack=*/false,
-                          LLVM::tailcallkind::TailCallKind::None,
-                          LLVM::AsmDialectAttr(), ArrayAttr())
-                         .getResult(0);
+      Value packed =
+          b.create<LLVM::InlineAsmOp>(
+               loc, type, operands, text, constraints,
+               /*has_side_effects=*/true, /*is_align_stack=*/false,
+               LLVM::tailcallkind::TailCallKind::None,
+               /*convergent=*/false, LLVM::AsmDialectAttr(), ArrayAttr())
+              .getResult(0);
       for (int64_t r = 0; r < regsPerTile; ++r)
         accRegs[tm * regsPerTile + r] =
             b.create<LLVM::ExtractValueOp>(loc, packed, r);
@@ -5551,7 +5555,7 @@ static void expandLaneMatmulScaledWithTcgen05(OpBuilder &b,
                     "=r,l", /*has_side_effects=*/true,
                     /*is_align_stack=*/false,
                     LLVM::tailcallkind::TailCallKind::None,
-                    LLVM::AsmDialectAttr(), ArrayAttr())
+                    /*convergent=*/false, LLVM::AsmDialectAttr(), ArrayAttr())
                   .getResult(0);
           cb.create<scf::YieldOp>(
               l, ValueRange{ended, cb.create<arith::AddIOp>(l, args[1],
@@ -5581,7 +5585,7 @@ static void expandLaneMatmulScaledWithTcgen05(OpBuilder &b,
              "$6, $7}, [$8];",
              "=r,=r,=r,=r,=r,=r,=r,=r,r", /*has_side_effects=*/true,
              /*is_align_stack=*/false, LLVM::tailcallkind::TailCallKind::None,
-             LLVM::AsmDialectAttr(), ArrayAttr())
+             /*convergent=*/false, LLVM::AsmDialectAttr(), ArrayAttr())
             .getResult(0);
     ptx(b, loc, "tcgen05.wait::ld.sync.aligned;", "", {});
     for (int64_t j = 0; j < 8; ++j) {
@@ -6481,7 +6485,7 @@ static bool expandLaneMatmulInRegisters(gpu::GPUFuncOp func,
   expandLaneMatmulWithMma(b, op, elem, fragments);
 
   SmallVector<std::pair<Block *, Block *>> exits;
-  loop->getExitEdges(exits);
+  loops.getExitEdges(*loop, exits);
   for (auto [from, to] : exits) {
     Block *edge = new Block();
     body.getBlocks().insert(to->getIterator(), edge);
@@ -7877,9 +7881,34 @@ static BufferOrigin originOf(Value v, llvm::SmallPtrSetImpl<void *> &seen,
     return cellOrigin(load.getMemRef(), seen, topology);
   if (auto arg = dyn_cast<BlockArgument>(v)) {
     Block *block = arg.getOwner();
-    auto func = dyn_cast<func::FuncOp>(block->getParentOp());
-    if (func && !block->isEntryBlock()) {
-      // A value merged from the branches into this block.
+    if (auto func = dyn_cast<func::FuncOp>(block->getParentOp())) {
+      if (!block->isEntryBlock()) {
+        // A value merged from the branches into this block.
+        SmallVector<Value> incoming;
+        for (auto it = block->pred_begin(); it != block->pred_end(); ++it) {
+          auto branch = dyn_cast<BranchOpInterface>((*it)->getTerminator());
+          if (!branch)
+            return BufferOrigin::Unknown;
+          SuccessorOperands forwarded =
+              branch.getSuccessorOperands(it.getSuccessorIndex());
+          if (forwarded.isOperandProduced(arg.getArgNumber()))
+            return BufferOrigin::Unknown;
+          incoming.push_back(forwarded[arg.getArgNumber()]);
+        }
+        return commonOrigin(incoming, seen, topology);
+      }
+      if (func.getArgAttr(arg.getArgNumber(), "vx.owned"))
+        return BufferOrigin::Heap;
+      if (Attribute placed = func.getArgAttr(arg.getArgNumber(), "vx.placed")) {
+        topology = placedTopology(placed);
+        return topology ? BufferOrigin::Placed : BufferOrigin::NotFreed;
+      }
+      return BufferOrigin::Borrowed;
+    }
+    // A value brought into a region from its parent, or passed back around
+    // a loop. `tryToPromoteMemorySlots` turns a cell into a loop-carried
+    // value, so the drop has to follow the loop's initial and yielded values.
+    if (!block->isEntryBlock()) {
       SmallVector<Value> incoming;
       for (auto it = block->pred_begin(); it != block->pred_end(); ++it) {
         auto branch = dyn_cast<BranchOpInterface>((*it)->getTerminator());
@@ -7893,15 +7922,22 @@ static BufferOrigin originOf(Value v, llvm::SmallPtrSetImpl<void *> &seen,
       }
       return commonOrigin(incoming, seen, topology);
     }
-    if (!func)
-      return BufferOrigin::Unknown;
-    if (func.getArgAttr(arg.getArgNumber(), "vx.owned"))
-      return BufferOrigin::Heap;
-    if (Attribute placed = func.getArgAttr(arg.getArgNumber(), "vx.placed")) {
-      topology = placedTopology(placed);
-      return topology ? BufferOrigin::Placed : BufferOrigin::NotFreed;
+    Region *region = block->getParent();
+    Operation *parent = block->getParentOp();
+    if (auto branch = dyn_cast_or_null<RegionBranchOpInterface>(parent);
+        branch && block == &region->front()) {
+      RegionSuccessor successor(region);
+      ValueRange inputs = branch.getSuccessorInputs(successor);
+      auto it = llvm::find(inputs, v);
+      if (it != inputs.end()) {
+        SmallVector<Value> incoming;
+        branch.getPredecessorValues(
+            successor, static_cast<int>(std::distance(inputs.begin(), it)),
+            incoming);
+        return commonOrigin(incoming, seen, topology);
+      }
     }
-    return BufferOrigin::Borrowed;
+    return BufferOrigin::Unknown;
   }
   Operation *def = v.getDefiningOp();
   // In a task, a heap buffer of the function that started it. After a join,
@@ -7958,10 +7994,22 @@ static BufferOrigin originOf(Value v, llvm::SmallPtrSetImpl<void *> &seen,
     }
     return BufferOrigin::Heap;
   }
-  if (isa<memref::AllocOp>(def))
+  if (auto alloc = dyn_cast_or_null<memref::AllocOp>(def))
     return BufferOrigin::Heap;
   if (isa<memref::AllocaOp, memref::GetGlobalOp>(def))
     return BufferOrigin::NotFreed;
+  if (auto branch = dyn_cast_or_null<RegionBranchOpInterface>(def)) {
+    RegionSuccessor successor(def);
+    ValueRange inputs = branch.getSuccessorInputs(successor);
+    auto it = llvm::find(inputs, v);
+    if (it != inputs.end()) {
+      SmallVector<Value> incoming;
+      branch.getPredecessorValues(
+          successor, static_cast<int>(std::distance(inputs.begin(), it)),
+          incoming);
+      return commonOrigin(incoming, seen, topology);
+    }
+  }
   // A view, also one built over memory from elsewhere (`tensor_view_2d`) or
   // read out of a struct field, both of which reach a memref through a cast.
   if (isa<ViewLikeOpInterface, UnrealizedConversionCastOp>(def))
@@ -8010,7 +8058,8 @@ static func::CallOp resultSlotFill(memref::AllocaOp slot) {
 static LogicalResult giveMovedResultsHeapSlots(ModuleOp module) {
   // The slots a result leaves through: passed by value, or kept somewhere it
   // can meet buffers from the heap -- stored into a cell or a struct field, or
-  // passed along a branch. Their drops then see heap buffers only.
+  // passed along a branch or out of a region. Their drops then see heap buffers
+  // only.
   llvm::SetVector<memref::AllocaOp> slots;
   auto slotOf = [](Value v) {
     return castSource(v).getDefiningOp<memref::AllocaOp>();
@@ -8030,7 +8079,8 @@ static LogicalResult giveMovedResultsHeapSlots(ModuleOp module) {
       if (isa<MemRefType>(store.getValueToStore().getType()))
         if (auto slot = slotOf(store.getValueToStore()))
           slots.insert(slot);
-    } else if (isa<BranchOpInterface>(op)) {
+    } else if (isa<BranchOpInterface, RegionBranchOpInterface,
+                   RegionBranchTerminatorOpInterface>(op)) {
       for (Value v : op->getOperands())
         if (isa<MemRefType>(v.getType()))
           if (auto slot = slotOf(v))
@@ -8298,6 +8348,7 @@ static void freeTemporaries(ModuleOp module) {
         } else if (isa<vx::TransferOp>(user)) {
           // A transfer copies the buffer, so it is only a read.
         } else if (isa<func::ReturnOp, BranchOpInterface,
+                       RegionBranchOpInterface,
                        RegionBranchTerminatorOpInterface,
                        memref::ExtractAlignedPointerAsIndexOp,
                        UnrealizedConversionCastOp>(user) ||
@@ -11533,11 +11584,11 @@ static Value inlineAsmValue(PatternRewriter &rewriter, Location loc, Type type,
                             ValueRange operands, StringRef text,
                             StringRef constraints) {
   return rewriter
-      .create<LLVM::InlineAsmOp>(loc, type, operands, text, constraints,
-                                 /*has_side_effects=*/false,
-                                 /*is_align_stack=*/false,
-                                 LLVM::tailcallkind::TailCallKind::None,
-                                 LLVM::AsmDialectAttr(), ArrayAttr())
+      .create<LLVM::InlineAsmOp>(
+          loc, type, operands, text, constraints,
+          /*has_side_effects=*/false,
+          /*is_align_stack=*/false, LLVM::tailcallkind::TailCallKind::None,
+          /*convergent=*/false, LLVM::AsmDialectAttr(), ArrayAttr())
       .getResult(0);
 }
 
@@ -12030,7 +12081,7 @@ static bool mayBeGlobal(Value v) {
 /// the wait.
 static bool touchesGlobalMemory(Operation *op,
                                 DenseMap<Operation *, bool> &callees) {
-  if (isa<gpu::BarrierOp, NVVM::Barrier0Op, NVVM::BarrierOp, NVVM::SyncWarpOp,
+  if (isa<gpu::BarrierOp, NVVM::BarrierOp, NVVM::SyncWarpOp,
           NVVM::CpAsyncBulkPrefetchOp>(op) ||
       op->hasTrait<OpTrait::HasRecursiveMemoryEffects>())
     return false;
@@ -12333,7 +12384,7 @@ static void unrollShortLoops(llvm::Module &module) {
   llvm::FunctionAnalysisManager functions;
   llvm::CGSCCAnalysisManager calls;
   llvm::ModuleAnalysisManager modules;
-  llvm::PassBuilder builder;
+  llvm::PassBuilder builder(module.getContext());
   builder.registerModuleAnalyses(modules);
   builder.registerCGSCCAnalyses(calls);
   builder.registerFunctionAnalyses(functions);
@@ -12456,7 +12507,7 @@ static void moveDisjointConstantsOut(llvm::Module &module) {
   llvm::FunctionAnalysisManager functions;
   llvm::CGSCCAnalysisManager calls;
   llvm::ModuleAnalysisManager modules;
-  llvm::PassBuilder builder;
+  llvm::PassBuilder builder(module.getContext());
   builder.registerModuleAnalyses(modules);
   builder.registerCGSCCAnalyses(calls);
   builder.registerFunctionAnalyses(functions);
@@ -14026,11 +14077,17 @@ spirvImageOfKernels(gpu::GPUModuleOp gpuModule, const llvm::StringSet<> &left,
 
   // The lane routines take a subgroup to have 32 lanes. `SubgroupSize 32`
   // asks the driver for that, and `convert-gpu-to-llvm-spv` lowers a shuffle
-  // only when its width is the size that its function asks for.
+  // only when its width is the size that its function asks for. The
+  // attribute is inherent to `llvm.func`, so it needs the `llvm.` prefix on
+  // `gpu.func` to survive the conversion.
+  std::string subgroupSizeAttr = "llvm.";
+  subgroupSizeAttr +=
+      LLVM::LLVMFuncOp::getIntelReqdSubGroupSizeAttrName(
+          OperationName(LLVM::LLVMFuncOp::getOperationName(), context))
+          .getValue();
   for (auto f :
        (*device->getOps<gpu::GPUModuleOp>().begin()).getOps<gpu::GPUFuncOp>())
-    f->setAttr(LLVM::LLVMFuncOp::getIntelReqdSubGroupSizeAttrName(OperationName(
-                   LLVM::LLVMFuncOp::getOperationName(), context)),
+    f->setAttr(subgroupSizeAttr,
                IntegerAttr::get(IntegerType::get(context, 32), 32));
 
   PassManager toSpv(context, ModuleOp::getOperationName());
@@ -16159,8 +16216,8 @@ struct ReorderableReductionsPass
 // of a `linalg.generic` gets a loop of its own before the op. The loop reads
 // each element and reduces the failing conditions to one bit, and a
 // `cf.assert` follows it. So the body stays free of side effects, and MLIR can
-// still fuse and tile it. A named op such as `linalg.div` first becomes the
-// `linalg.generic` that does the same.
+// still fuse and tile it. A named op that does an integer division first
+// becomes the `linalg.generic` that does the same.
 //
 // A divisor that is a constant which cannot fail is not checked. Neither is a
 // division in a GPU module, nor a vector or tensor division in a device
@@ -16397,8 +16454,8 @@ struct CheckIntegerDivisionPass
   }
 
   void runOnOperation() override {
-    // A named op, such as `linalg.div`, becomes the `linalg.generic` that does
-    // the same, so the check can read its body.
+    // A named op that does an integer division becomes the `linalg.generic`
+    // that does the same, so the check can read its body.
     SmallVector<linalg::LinalgOp> named;
     getOperation().walk([&](linalg::LinalgOp op) {
       if (!isa<linalg::GenericOp>(op) &&
@@ -17690,7 +17747,7 @@ struct BoundedInlinerPass
     // A function that LLVM must not inline, such as one declared `-> !`,
     // stays a call here too.
     if (auto passthrough =
-            body->getParentOp()->getAttrOfType<ArrayAttr>("passthrough"))
+            body->getParentOp()->getAttrOfType<ArrayAttr>("llvm.passthrough"))
       for (Attribute a : passthrough)
         if (auto name = dyn_cast<StringAttr>(a);
             name && name.getValue() == "noinline")
@@ -17764,7 +17821,7 @@ struct RecursionInlinerPass
     if (body.hasOneBlock() &&
         (body.front().empty() || !isa<func::ReturnOp>(body.front().back())))
       return false;
-    if (auto passthrough = f->getAttrOfType<ArrayAttr>("passthrough"))
+    if (auto passthrough = f->getAttrOfType<ArrayAttr>("llvm.passthrough"))
       for (Attribute a : passthrough)
         if (auto name = dyn_cast<StringAttr>(a);
             name && name.getValue() == "noinline")

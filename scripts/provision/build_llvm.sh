@@ -13,10 +13,15 @@
 
 set -euo pipefail
 
-LLVM_TAG="llvmorg-22.1.8"
-LLVM_COMMIT="ca7933e47d3a3451d81e72ac174dcb5aa28b59d1"
-ENZYME_TAG="v0.0.302"
-ENZYME_COMMIT="b1d93d0bb23a8cb01123e0b66f1b50d2c505c6d6"
+# LLVM 24.0.0git at the commit Triton's main branch builds against
+# (triton-lang/triton cmake/llvm-build-info.json, triton-main-20261202).
+LLVM_TAG="LLVM 24.0.0git (triton-main-20261202)"
+LLVM_COMMIT="7c265affacccff92374ff6f3288e7086ca2cdcfe"
+LLVM_MAJOR=24
+# Enzyme from just before the first LLVM 24 API change that postdates the
+# Triton LLVM snapshot, so it builds against that LLVM.
+ENZYME_TAG="main@2026-11-06"
+ENZYME_COMMIT="a8341c4232ecc718dd5ef666e563532c36bcead0"
 
 PROJECT_DIR=$(pwd)
 if [ ! -f "$PROJECT_DIR/setup.sh" ]; then
@@ -65,7 +70,7 @@ fetch() {
 
 echo "Fetching LLVM $LLVM_TAG..."
 fetch "$SRC/llvm-project" https://github.com/llvm/llvm-project.git "$LLVM_COMMIT" \
-    llvm mlir clang compiler-rt runtimes cmake third-party
+    llvm mlir clang compiler-rt runtimes cmake third-party libc
 
 echo "Fetching Enzyme $ENZYME_TAG..."
 fetch "$SRC/enzyme" https://github.com/EnzymeAD/Enzyme.git "$ENZYME_COMMIT"
@@ -87,6 +92,9 @@ esac
 # Of compiler-rt, only the ThreadSanitizer runtime is built.
 echo "Building LLVM, MLIR and clang with $JOBS jobs (log: $BUILD/llvm.log)..."
 mkdir -p "$BUILD/llvm"
+# MLIR's XeVM target links Intel's ocloc library when it finds it on the
+# build machine. Vx does not use ocloc, and the static MLIR libraries we build
+# must link on machines that do not have that library.
 cmake -S "$SRC/llvm-project/llvm" -B "$BUILD/llvm" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX="$INSTALL" \
@@ -107,6 +115,9 @@ cmake -S "$SRC/llvm-project/llvm" -B "$BUILD/llvm" -G Ninja \
     -DLLVM_TARGETS_TO_BUILD="X86;AArch64;RISCV;NVPTX;SPIRV;WebAssembly" \
     -DLLVM_INCLUDE_TESTS=OFF \
     -DLLVM_INCLUDE_EXAMPLES=OFF \
+    -DOCLOC_EXECUTABLE=FALSE \
+    -DOCLOC_LIBRARY=FALSE \
+    -DOCLOC_FOUND=FALSE \
     -DLLVM_INCLUDE_BENCHMARKS=OFF \
     -DLLVM_INSTALL_UTILS=ON \
     -DLLVM_ENABLE_LIBXML2=OFF \
@@ -127,8 +138,8 @@ cmake -S "$SRC/enzyme/enzyme" -B "$BUILD/enzyme" -G Ninja \
     -DENZYME_BUILD_TESTS=OFF \
     -DENZYME_CLANG=OFF \
     > "$BUILD/enzyme.log" 2>&1
-ninja -C "$BUILD/enzyme" -j "$JOBS" LLVMEnzyme-22 >> "$BUILD/enzyme.log" 2>&1
+ninja -C "$BUILD/enzyme" -j "$JOBS" "LLVMEnzyme-${LLVM_MAJOR}" >> "$BUILD/enzyme.log" 2>&1
 mkdir -p "$INSTALL/lib/enzyme"
-cp "$BUILD"/enzyme/Enzyme/LLVMEnzyme-22.* "$INSTALL/lib/enzyme/"
+cp "$BUILD"/enzyme/Enzyme/LLVMEnzyme-"${LLVM_MAJOR}".* "$INSTALL/lib/enzyme/"
 
 echo "Installed in $INSTALL. Run ./setup.sh to point config.local at it."

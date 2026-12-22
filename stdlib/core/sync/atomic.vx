@@ -222,25 +222,19 @@ macro_rules stamp_atomic_int {
         match order {
           AtomicOrdering::Relaxed => {
             return unsafe { mlir!( inputs : (%p = self.v.get() : !llvm.ptr), returns : $t, dialects : ["llvm"]) {
-                %r = llvm.load %p atomic monotonic {
-                  alignment = $align : i64
-                } : !llvm.ptr -> $mlir
+                %r = llvm.load %p atomic monotonic <alignment = $align> : !llvm.ptr -> $mlir
                 macro.yield %r : $mlir
               } };
           }
           AtomicOrdering::Acquire => {
             return unsafe { mlir!( inputs : (%p = self.v.get() : !llvm.ptr), returns : $t, dialects : ["llvm"]) {
-                %r = llvm.load %p atomic acquire {
-                  alignment = $align : i64
-                } : !llvm.ptr -> $mlir
+                %r = llvm.load %p atomic acquire <alignment = $align> : !llvm.ptr -> $mlir
                 macro.yield %r : $mlir
               } };
           }
           _ => {
             return unsafe { mlir!( inputs : (%p = self.v.get() : !llvm.ptr), returns : $t, dialects : ["llvm"]) {
-                %r = llvm.load %p atomic seq_cst {
-                  alignment = $align : i64
-                } : !llvm.ptr -> $mlir
+                %r = llvm.load %p atomic seq_cst <alignment = $align> : !llvm.ptr -> $mlir
                 macro.yield %r : $mlir
               } };
           }
@@ -253,25 +247,19 @@ macro_rules stamp_atomic_int {
         match order {
           AtomicOrdering::Relaxed => {
             unsafe { mlir!( inputs : (%p = self.v.get() : !llvm.ptr, %x = val : $mlir), dialects : ["llvm"]) {
-                llvm.store %x, %p atomic monotonic {
-                  alignment = $align : i64
-                } : $mlir, !llvm.ptr
+                llvm.store %x, %p atomic monotonic <alignment = $align> : $mlir, !llvm.ptr
                 macro.yield
               } };
           }
           AtomicOrdering::Release => {
             unsafe { mlir!( inputs : (%p = self.v.get() : !llvm.ptr, %x = val : $mlir), dialects : ["llvm"]) {
-                llvm.store %x, %p atomic release {
-                  alignment = $align : i64
-                } : $mlir, !llvm.ptr
+                llvm.store %x, %p atomic release <alignment = $align> : $mlir, !llvm.ptr
                 macro.yield
               } };
           }
           _ => {
             unsafe { mlir!( inputs : (%p = self.v.get() : !llvm.ptr, %x = val : $mlir), dialects : ["llvm"]) {
-                llvm.store %x, %p atomic seq_cst {
-                  alignment = $align : i64
-                } : $mlir, !llvm.ptr
+                llvm.store %x, %p atomic seq_cst <alignment = $align> : $mlir, !llvm.ptr
                 macro.yield
               } };
           }
@@ -587,25 +575,19 @@ impl<T> AtomicPtr<T> {
     match order {
       AtomicOrdering::Relaxed => {
         return unsafe { mlir!( inputs : (%p = self.v.get() : !llvm.ptr), returns : *mut T, dialects : ["llvm"]) {
-            %r = llvm.load %p atomic monotonic {
-              alignment = 8 : i64
-            } : !llvm.ptr -> !llvm.ptr
+            %r = llvm.load %p atomic monotonic <alignment = 8> : !llvm.ptr -> !llvm.ptr
             macro.yield %r : !llvm.ptr
           } };
       }
       AtomicOrdering::Acquire => {
         return unsafe { mlir!( inputs : (%p = self.v.get() : !llvm.ptr), returns : *mut T, dialects : ["llvm"]) {
-            %r = llvm.load %p atomic acquire {
-              alignment = 8 : i64
-            } : !llvm.ptr -> !llvm.ptr
+            %r = llvm.load %p atomic acquire <alignment = 8> : !llvm.ptr -> !llvm.ptr
             macro.yield %r : !llvm.ptr
           } };
       }
       _ => {
         return unsafe { mlir!( inputs : (%p = self.v.get() : !llvm.ptr), returns : *mut T, dialects : ["llvm"]) {
-            %r = llvm.load %p atomic seq_cst {
-              alignment = 8 : i64
-            } : !llvm.ptr -> !llvm.ptr
+            %r = llvm.load %p atomic seq_cst <alignment = 8> : !llvm.ptr -> !llvm.ptr
             macro.yield %r : !llvm.ptr
           } };
       }
@@ -618,25 +600,19 @@ impl<T> AtomicPtr<T> {
     match order {
       AtomicOrdering::Relaxed => {
         unsafe { mlir!( inputs : (%p = self.v.get() : !llvm.ptr, %x = p : !llvm.ptr), dialects : ["llvm"]) {
-            llvm.store %x, %p atomic monotonic {
-              alignment = 8 : i64
-            } : !llvm.ptr, !llvm.ptr
+            llvm.store %x, %p atomic monotonic <alignment = 8> : !llvm.ptr, !llvm.ptr
             macro.yield
           } };
       }
       AtomicOrdering::Release => {
         unsafe { mlir!( inputs : (%p = self.v.get() : !llvm.ptr, %x = p : !llvm.ptr), dialects : ["llvm"]) {
-            llvm.store %x, %p atomic release {
-              alignment = 8 : i64
-            } : !llvm.ptr, !llvm.ptr
+            llvm.store %x, %p atomic release <alignment = 8> : !llvm.ptr, !llvm.ptr
             macro.yield
           } };
       }
       _ => {
         unsafe { mlir!( inputs : (%p = self.v.get() : !llvm.ptr, %x = p : !llvm.ptr), dialects : ["llvm"]) {
-            llvm.store %x, %p atomic seq_cst {
-              alignment = 8 : i64
-            } : !llvm.ptr, !llvm.ptr
+            llvm.store %x, %p atomic seq_cst <alignment = 8> : !llvm.ptr, !llvm.ptr
             macro.yield
           } };
       }
@@ -976,9 +952,7 @@ macro_rules stamp_element_atomics {
               %i64 = arith.extsi %i : i32 to i64
               %k = arith.addi %oi, %i64 : i64
               %p = llvm.getelementptr %base[%k] : (!llvm.ptr, i64) -> !llvm.ptr, $mlir
-              %r = llvm.load %p atomic monotonic {
-                alignment = $align : i64
-              } : !llvm.ptr -> $mlir
+              %r = llvm.load %p atomic monotonic <alignment = $align> : !llvm.ptr -> $mlir
               macro.yield %r : $mlir
             } };
         }
@@ -992,9 +966,7 @@ macro_rules stamp_element_atomics {
               %i64 = arith.extsi %i : i32 to i64
               %k = arith.addi %oi, %i64 : i64
               %p = llvm.getelementptr %base[%k] : (!llvm.ptr, i64) -> !llvm.ptr, $mlir
-              %r = llvm.load %p atomic acquire {
-                alignment = $align : i64
-              } : !llvm.ptr -> $mlir
+              %r = llvm.load %p atomic acquire <alignment = $align> : !llvm.ptr -> $mlir
               macro.yield %r : $mlir
             } };
         }
@@ -1008,9 +980,7 @@ macro_rules stamp_element_atomics {
               %i64 = arith.extsi %i : i32 to i64
               %k = arith.addi %oi, %i64 : i64
               %p = llvm.getelementptr %base[%k] : (!llvm.ptr, i64) -> !llvm.ptr, $mlir
-              %r = llvm.load %p atomic seq_cst {
-                alignment = $align : i64
-              } : !llvm.ptr -> $mlir
+              %r = llvm.load %p atomic seq_cst <alignment = $align> : !llvm.ptr -> $mlir
               macro.yield %r : $mlir
             } };
         }
@@ -1034,9 +1004,7 @@ macro_rules stamp_element_atomics {
               %i64 = arith.extsi %i : i32 to i64
               %k = arith.addi %oi, %i64 : i64
               %p = llvm.getelementptr %base[%k] : (!llvm.ptr, i64) -> !llvm.ptr, $mlir
-              llvm.store %x, %p atomic monotonic {
-                alignment = $align : i64
-              } : $mlir, !llvm.ptr
+              llvm.store %x, %p atomic monotonic <alignment = $align> : $mlir, !llvm.ptr
               macro.yield
             } };
         }
@@ -1050,9 +1018,7 @@ macro_rules stamp_element_atomics {
               %i64 = arith.extsi %i : i32 to i64
               %k = arith.addi %oi, %i64 : i64
               %p = llvm.getelementptr %base[%k] : (!llvm.ptr, i64) -> !llvm.ptr, $mlir
-              llvm.store %x, %p atomic release {
-                alignment = $align : i64
-              } : $mlir, !llvm.ptr
+              llvm.store %x, %p atomic release <alignment = $align> : $mlir, !llvm.ptr
               macro.yield
             } };
         }
@@ -1066,9 +1032,7 @@ macro_rules stamp_element_atomics {
               %i64 = arith.extsi %i : i32 to i64
               %k = arith.addi %oi, %i64 : i64
               %p = llvm.getelementptr %base[%k] : (!llvm.ptr, i64) -> !llvm.ptr, $mlir
-              llvm.store %x, %p atomic seq_cst {
-                alignment = $align : i64
-              } : $mlir, !llvm.ptr
+              llvm.store %x, %p atomic seq_cst <alignment = $align> : $mlir, !llvm.ptr
               macro.yield
             } };
         }

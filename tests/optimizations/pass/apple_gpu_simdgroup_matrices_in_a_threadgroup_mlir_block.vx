@@ -52,19 +52,13 @@ pub fn product(out : &mut Tensor<f32, [?, ?], Memory::HBM>, a : &Tensor<f16, [?,
               memref.store %v2, %sa[%e2] : memref<64xf16, 3>
             }
             gpu.barrier
-            %ma = gpu.subgroup_mma_load_matrix %sa[%c0] {
-              leadDimension = 8 : index
-            } : memref<64xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
-            %mb = gpu.subgroup_mma_load_matrix %bt[%c0, %kb] {
-              leadDimension = 0 : index, transpose
-            } : memref<?x?xf16, strided<[?, 1], offset: ?>> -> !gpu.mma_matrix<8x8xf16, "BOp">
+            %ma = gpu.subgroup_mma_load_matrix %sa[%c0] leadDimension 8 : memref<64xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
+            %mb = gpu.subgroup_mma_load_matrix %bt[%c0, %kb] leadDimension 0 transpose : memref<?x?xf16, strided<[?, 1], offset: ?>> -> !gpu.mma_matrix<8x8xf16, "BOp">
             %next = gpu.subgroup_mma_compute %ma, %mb, %acc : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
             gpu.barrier
             scf.yield %next : !gpu.mma_matrix<8x8xf32, "COp">
           }
-          gpu.subgroup_mma_store_matrix %sum, %o[%row0, %c0] {
-            leadDimension = 0 : index
-          } : !gpu.mma_matrix<8x8xf32, "COp">, memref<?x?xf32>
+          gpu.subgroup_mma_store_matrix %sum, %o[%row0, %c0] leadDimension 0 : !gpu.mma_matrix<8x8xf32, "COp">, memref<?x?xf32>
           macro.yield %b : i32
         } };
     }

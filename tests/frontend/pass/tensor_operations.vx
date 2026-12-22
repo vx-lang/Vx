@@ -10,8 +10,8 @@
 // `elementwise_f64` used to be written `Tensor<f64>(10)`, a single bare extent, and that spelling
 // meant two different things at once: the checker and the flat path read it as a 10-element rank-1
 // tensor, while the AST emitter matched only the bracketed form and dropped the extent, allocating
-// rank 0. The CHECK lines below pin the flat path, which compiles this now: rank 2 and rank 1
-// each as a named linalg op into a fresh buffer.
+// The CHECK lines below pin the flat path, which compiles this now: rank 2 and rank 1
+// each as a `linalg.generic` loop into a fresh buffer.
 // Writing the shape in the type leaves nothing to match on, and the function is now the
 // elementwise multiply it always read as (Vx#429).
 //===----------------------------------------------------------------------===//
@@ -24,7 +24,8 @@
 // CHECK: %[[A:.*]] = memref.alloc() : memref<4x4xf32>
 // CHECK: %[[B:.*]] = memref.alloc() : memref<4x4xf32>
 // CHECK: %[[C:.*]] = memref.alloc() : memref<4x4xf32>
-// CHECK: linalg.add ins(%[[A]], %[[B]] : memref<4x4xf32>, memref<4x4xf32>) outs(%[[C]] : memref<4x4xf32>)
+// CHECK: linalg.generic {{.*}} ins(%[[A]], %[[B]] : memref<4x4xf32>, memref<4x4xf32>) outs(%[[C]] : memref<4x4xf32>)
+// CHECK: arith.addf
 // CHECK-LABEL: func.func @matmul_basic()
 // CHECK: %[[X:.*]] = memref.alloc() : memref<2x3xf32>
 // CHECK: %[[Y:.*]] = memref.alloc() : memref<3x4xf32>
@@ -35,7 +36,8 @@
 // CHECK: %[[E0:.*]] = memref.alloc() : memref<10xf64>
 // CHECK: %[[E1:.*]] = memref.alloc() : memref<10xf64>
 // CHECK: %[[E2:.*]] = memref.alloc() : memref<10xf64>
-// CHECK: linalg.mul ins(%[[E0]], %[[E1]] : memref<10xf64>, memref<10xf64>) outs(%[[E2]] : memref<10xf64>)
+// CHECK: linalg.generic {{.*}} ins(%[[E0]], %[[E1]] : memref<10xf64>, memref<10xf64>) outs(%[[E2]] : memref<10xf64>)
+// CHECK: arith.mulf
 
 fn tensor_add() -> void {
   let a = unsafe { Tensor<f32, [4, 4]>::uninit() };

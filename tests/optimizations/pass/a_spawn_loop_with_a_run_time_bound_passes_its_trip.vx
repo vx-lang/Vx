@@ -15,8 +15,7 @@
 // CHECK: @vx_npu_kernel_0_str("vx_npu_kernel_0\00{{.*}}launch=$0\00
 // CHECK-LABEL: llvm.func internal @fill(%arg0: i32, %arg1: i32)
 // CHECK: %[[DIFF:[0-9]+]] = llvm.sub %arg1, %arg0 : i32
-// CHECK: %[[POSITIVE:[0-9]+]] = llvm.icmp "sgt" %[[DIFF]], %[[ZERO:[0-9]+]] : i32
-// CHECK: %[[TRIP:[0-9]+]] = llvm.select %[[POSITIVE]], %[[DIFF]], %[[ZERO]] : i1, i32
+// CHECK: %[[TRIP:[0-9]+]] = llvm.intr.smax(%[[DIFF]], %{{[0-9]+}}) : (i32, i32) -> i32
 // CHECK: llvm.store %[[TRIP]], %{{[0-9]+}} : i32, !llvm.ptr
 // CHECK: llvm.call @vx_plugin_dispatch_async(
 

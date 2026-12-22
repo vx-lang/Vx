@@ -2436,8 +2436,8 @@ pub(crate) fn lower_raw_primitive<'c>(
             } else {
                 "gpu.block_dim"
             };
-            let dim_attr = melior::ir::Attribute::parse(gen.context, "#gpu<dim x>")
-                .ok_or_else(|| LowerError::from("cannot parse #gpu<dim x>".to_string()))?;
+            let dim_attr = melior::ir::Attribute::parse(gen.context, "#gpu.dim<x>")
+                .ok_or_else(|| LowerError::from("cannot parse #gpu.dim<x>".to_string()))?;
             let op = OperationBuilder::new(op_name, gen.loc())
                 .add_attributes(&[(Identifier::new(gen.context, "dimension"), dim_attr)])
                 .add_results(&[index_ty])

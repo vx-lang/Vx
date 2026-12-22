@@ -32,18 +32,17 @@
 // H100: cp.async.bulk.prefetch.L2.global
 // H100-LABEL: .entry row_sums(
 // H100-NOT: griddepcontrol
-// H100: setp.le.u64 [[NOROW:%p[0-9]+]], {{%rd[0-9]+}}, {{%rd[0-9]+}};
+// H100: setp.lt.or.s64 [[NOROW:%p[0-9]+]], {{%rd[0-9]+}}, 1, %p{{[0-9]+}};
 // H100-NEXT: @[[NOROW]] bra $L__BB[[F:[0-9]+]]_[[WAIT:[0-9]+]];
 // H100-NOT: griddepcontrol
-// H100: sub.s32 [[BYTES:%r[0-9]+]], {{%r[0-9]+}}, {{%r[0-9]+}};
-// H100-NEXT: and.b64 [[OFFSET:%rd[0-9]+]], {{%rd[0-9]+}}, 2305843009213693936;
+// H100: and.b64 [[OFFSET:%rd[0-9]+]], {{%rd[0-9]+}}, 2305843009213693936;
 // H100-NEXT: add.s64 [[GENERIC:%rd[0-9]+]], [[OFFSET]], {{%rd[0-9]+}};
 // H100-NEXT: cvta.to.global.u64 [[ADDRESS:%rd[0-9]+]], [[GENERIC]];
-// H100-NEXT: and.b32 [[SIZE:%r[0-9]+]], [[BYTES]], -16;
+// H100-NEXT: and.b32 [[SIZE:%r[0-9]+]], {{%r[0-9]+}}, -16;
 // H100-NEXT: mov.b64 {{%rd[0-9]+}}, 0;
 // H100-NEXT: cp.async.bulk.prefetch.L2.global {{\[}}[[ADDRESS]]{{\]}}, [[SIZE]];
 // H100-NOT: griddepcontrol
-// H100: @{{%p[0-9]+}} bra $L__BB[[F]]_{{[0-9]+}};
+// H100: @%p{{[0-9]+}} bra $L__BB[[F]]_{{[0-9]+}};
 // H100-NEXT: $L__BB[[F]]_[[WAIT]]:
 // H100-NEXT: // begin inline asm
 // H100-NEXT: griddepcontrol.wait;

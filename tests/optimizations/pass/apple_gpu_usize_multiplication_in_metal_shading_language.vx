@@ -55,9 +55,7 @@ pub fn mul_on_gpu(out : &mut Tensor<i64, [?], Memory::HBM>, a : &Tensor<i64, [?]
             %x = memref.load %s[%k] : memref<?xi16>
             %c3 = arith.constant 3 : i16
             %lo16, %hi16 = arith.mului_extended %x, %c3 : i16
-            %v = vector.load %a[%k] {
-              alignment = 32
-            } : memref<?xi64>, vector<4xi64>
+            %v = vector.load %a[%k] alignment = 32 : memref<?xi64>, vector<4xi64>
             %c5 = arith.constant dense<5> : vector<4xi64>
             %lo, %hi = arith.mului_extended %v, %c5 : vector<4xi64>
             %lohi = arith.addi %lo, %hi : vector<4xi64>

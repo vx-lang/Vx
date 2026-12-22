@@ -153,9 +153,7 @@ macro_rules stamp_slice_lanes {
         let p = add(self.ptr, i as usize);
         return unsafe {
           mlir!( inputs : (%p = p : !llvm.ptr), returns : <$n x $t>, dialects : ["llvm"]) {
-            %r = llvm.load %p {
-              alignment = 1 : i64
-            } : !llvm.ptr -> vector<$n x $m>
+            %r = llvm.load %p <alignment = 1> : !llvm.ptr -> vector<$n x $m>
             macro.yield %r : vector<$n x $m>
           }
         };

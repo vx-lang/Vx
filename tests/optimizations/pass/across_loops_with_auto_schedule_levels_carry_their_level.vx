@@ -26,7 +26,7 @@
 // IR: br label %{{[0-9]+}}, !llvm.loop ![[L1:[0-9]+]]
 // IR: br label %{{[0-9]+}}, !llvm.loop ![[L2:[0-9]+]]
 // IR: ![[L1]] = distinct !{![[L1]], ![[VEC:[0-9]+]], !{{[0-9]+}}}
-// IR: ![[VEC]] = !{!"llvm.loop.vectorize.enable", i1 true}
+// IR: ![[VEC]] = !{!"llvm.loop.vectorize.enable"}
 // IR: ![[L2]] = distinct !{![[L2]], ![[VEC]], !{{[0-9]+}}}
 // OUT: sum 4560
 // OUT-NEXT: matmul 8

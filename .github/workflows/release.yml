@@ -73,7 +73,7 @@ jobs:
       - name: Free up disk space (Linux)
         if: runner.os == 'Linux'
         run: |
-          # A release build of this project plus LLVM 22 does not comfortably fit in the
+          # A release build of this project plus LLVM 24 does not comfortably fit in the
           # default runner image alongside the preinstalled Android SDK and .NET.
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
           df -h /
@@ -89,10 +89,9 @@ jobs:
         with:
           key: llvm-${{ hashFiles('scripts/provision/build_llvm.sh') }}
 
-      # On Linux, Vx is built against its own LLVM, and the toolchain ships it. This runner is
-      # older than the one CI uses, so it has its own entry in the cache.
-      - name: Build LLVM if the cache does not have it (Linux)
-        if: runner.os == 'Linux'
+      # Vx is built against its own pinned LLVM and every toolchain ships it. A release runner
+      # is older than the one CI uses, so it has its own entry in the cache.
+      - name: Build LLVM if the cache does not have it
         uses: ./.github/actions/build-own-llvm
 
       - name: Install z3 and patchelf (Linux)
@@ -102,14 +101,13 @@ jobs:
           z3 --version
           echo "$GITHUB_WORKSPACE/toolchain/install/bin" >> "$GITHUB_PATH"
 
-      - name: Install LLVM 22 and z3 (macOS)
+      - name: Install z3 and build tools (macOS)
         if: runner.os == 'macOS'
         run: |
           set -euo pipefail
-          brew install llvm@22 z3 ninja cmake pkg-config || brew install llvm z3 ninja cmake pkg-config
-          prefix=$(brew --prefix llvm@22 2>/dev/null || brew --prefix llvm)
-          echo "$prefix/bin" >> "$GITHUB_PATH"
+          brew install z3 ninja cmake pkg-config
           z3 --version
+          echo "$GITHUB_WORKSPACE/toolchain/install/bin" >> "$GITHUB_PATH"
 
       - name: Install the CUDA toolkit (CUDA job only)
         if: matrix.cuda
@@ -143,8 +141,8 @@ jobs:
           v=$(llvm-config --version)
           echo "llvm-config reports $v"
           case "$v" in
-            22.*) ;;
-            *) echo "error: expected LLVM 22, found $v" >&2; exit 1 ;;
+            24.*) ;;
+            *) echo "error: expected LLVM 24, found $v" >&2; exit 1 ;;
           esac
 
       - name: Configure
@@ -158,13 +156,6 @@ jobs:
           source config.local
           cargo build --release --workspace
 
-      # The macOS toolchain carries no LLVM, so it ships Enzyme on its own, built against the
-      # Homebrew LLVM 22 its users install.
-      - name: Build Enzyme (macOS)
-        if: runner.os == 'macOS'
-        shell: bash
-        run: scripts/provision/build_enzyme.sh "$(dirname "$(command -v llvm-config)")" "$RUNNER_TEMP/enzyme"
-
       - name: Package
         shell: bash
         env:
@@ -174,11 +165,7 @@ jobs:
           # The suffix is passed rather than detected, so the artifact is named by the job that
           # built it and not by whatever happens to be installed on the runner.
           export VX_TARGET_SUFFIX="${{ matrix.cuda && '-cuda' || '' }}"
-          if [ "$(uname -s)" = "Linux" ]; then
-            export VX_BUNDLE_LLVM="$GITHUB_WORKSPACE/toolchain/install"
-          else
-            export VX_BUNDLE_ENZYME="$RUNNER_TEMP/enzyme/LLVMEnzyme-22.dylib"
-          fi
+          export VX_BUNDLE_LLVM="$GITHUB_WORKSPACE/toolchain/install"
           VX_SKIP_BUILD=1 ./scripts/release/package.sh "$VERSION"
 
       # A tarball that has never been unpacked anywhere but its build directory is not evidence
@@ -225,19 +212,13 @@ jobs:
             echo "No shipped library records a build-machine path."
           fi
 
-          # The Linux toolchain carries its own LLVM. The copy it was built from is moved out of
+          # The toolchain carries its own LLVM. The copy it was built from is moved out of
           # reach, so a file missing from the tarball fails here instead of being found there.
-          if [ "$(uname -s)" = "Linux" ]; then
-            [ -x "$prefix/llvm/bin/llvm-config" ] || {
-              echo "error: the Linux toolchain does not carry LLVM in llvm/." >&2
-              exit 1
-            }
-            mv "$GITHUB_WORKSPACE/toolchain" "$GITHUB_WORKSPACE/toolchain.moved-away"
-          else
-            mkdir -p "$prefix/etc"
-            printf 'VX_LLVM_BIN="%s"\n' "$(dirname "$(command -v llvm-config)")" \
-              > "$prefix/etc/llvm-env.sh"
-          fi
+          [ -x "$prefix/llvm/bin/llvm-config" ] || {
+            echo "error: the toolchain does not carry LLVM in llvm/." >&2
+            exit 1
+          }
+          mv "$GITHUB_WORKSPACE/toolchain" "$GITHUB_WORKSPACE/toolchain.moved-away"
           # vxc remembers where the build put its libraries. Move them away too, so a library the
           # tarball does not ship fails here.
           mv "$GITHUB_WORKSPACE/target/release/build" "$GITHUB_WORKSPACE/target/release/build.moved-away"
@@ -435,9 +416,9 @@ jobs:
             curl -fsSL https://vxlang.org/install.sh | sh
             ```
 
-            The Linux toolchains include the LLVM they need. On macOS, Vx requires LLVM 22. For
-            `--verify-seams`, every platform needs the `z3` binary. The installer checks for what
-            is missing and prints the command to install it. See
+            The toolchains include the LLVM they need. For `--verify-seams`, every platform needs the
+            `z3` binary. The installer checks for what is missing and prints the command to install
+            it. See
             [the install guide](https://vxlang.org/docs/getting-started.html).
 
             ## Platforms

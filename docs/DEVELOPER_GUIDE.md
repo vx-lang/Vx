@@ -12,7 +12,7 @@ Build the compiler once, so the rest of this makes sense with something running 
 [`INSTALL.md`](INSTALL.md) has the full setup; the short version is:
 
 ```bash
-source config.local     # puts the pinned LLVM 22 on PATH
+source config.local     # puts the pinned LLVM 24 on PATH
 cargo build
 ```
 

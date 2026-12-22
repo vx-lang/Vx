@@ -30,14 +30,17 @@ regex = "1.10"
 libc = "0.2"
 bytemuck = { version = "1.15", features = ["derive"] }
 once_cell = "1.19"
-mlir-sys = "220.0.2"
+mlir-sys = "240.0.0"
 rustc-hash = "2.0"
 petgraph = "0.6.5"
 # vx_std_core is deliberately NOT a dependency. No code here calls into it -- the compiler names
 # `libvx_std_core` as a path when it links a program, never as a Rust API. The edge only ever asked
 # for an rlib, while what every test needs is the cdylib, and that comes from `default-members`
 # below. Keeping it here would also block publishing: a path dependency with no version is refused.
-melior = "0.27.0"
+# LLVM 24 support is not released yet. This is melior PR #940 plus the LLVM 24
+# pass constructor renames; the [patch.crates-io] entries below pin its
+# unreleased mlir-sys and tblgen deps.
+melior = { git = "https://github.com/epsilon-phase/melior.git", rev = "e7bf1f4940905ae1f9320e5be9ed9d5e4fda8b1f" }
 clap = { version = "4.4", features = ["derive"] }
 anyhow = "1.0"
 similar = "2.7"
@@ -141,6 +144,13 @@ name = "vx-lrat-check"
 path = "src/bin/vx-lrat-check.rs"
 test = false
 bench = false
+
+# LLVM 24 support is not on crates.io yet. mlir-sys is the head of PR #114;
+# tblgen is PR #89 plus the LLVM 24 TableGen collection API changes. Drop both
+# patches once releases with LLVM 24 support exist.
+[patch.crates-io]
+mlir-sys = { git = "https://github.com/mlir-rs/mlir-sys.git", rev = "a99d95293f4707bc32f74f5d7ff20463808558f9" }
+tblgen = { git = "https://github.com/epsilon-phase/tblgen-rs.git", rev = "44e5b1702dd149dfee7f1a506f3eff824b82a28c" }
 
 [profile.release]
 strip = "debuginfo"      # Strip debuginfo but keep symbols for dynamic linking

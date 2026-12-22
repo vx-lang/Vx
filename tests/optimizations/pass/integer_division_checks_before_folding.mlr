@@ -14,7 +14,7 @@ module {
   }
 
   // A CPU spawn checks each element. The same division in a GPU spawn
-  // must stay a named operation, without a loop that checks its inputs.
+  // must stay a linalg.generic, without a loop that checks its inputs.
   // CHECK-LABEL: func.func @tensor_division(
   // CHECK: vx.spawn topology(0)
   // CHECK: scf.for
@@ -23,14 +23,22 @@ module {
   // CHECK: vx.spawn topology(979280916)
   // CHECK-NOT: scf.for
   // CHECK-NOT: cf.assert
-  // CHECK: linalg.div ins
+  // CHECK: linalg.generic
   func.func @tensor_division(%a: memref<4xi32>, %b: memref<4xi32>, %out: memref<4xi32>) {
     vx.spawn topology(0) {
-      linalg.div ins(%a, %b : memref<4xi32>, memref<4xi32>) outs(%out : memref<4xi32>)
+      linalg.generic {indexing_maps = [affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>], iterator_types = ["parallel"]} ins(%a, %b : memref<4xi32>, memref<4xi32>) outs(%out : memref<4xi32>) {
+      ^bb0(%x: i32, %y: i32, %o: i32):
+        %r = arith.divsi %x, %y : i32
+        linalg.yield %r : i32
+      }
       vx.yield
     }
     vx.spawn topology(979280916) {
-      linalg.div ins(%a, %b : memref<4xi32>, memref<4xi32>) outs(%out : memref<4xi32>)
+      linalg.generic {indexing_maps = [affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>], iterator_types = ["parallel"]} ins(%a, %b : memref<4xi32>, memref<4xi32>) outs(%out : memref<4xi32>) {
+      ^bb0(%x: i32, %y: i32, %o: i32):
+        %r = arith.divsi %x, %y : i32
+        linalg.yield %r : i32
+      }
       vx.yield
     } {arch = "spirv64", topo_name = "Dev"}
     return

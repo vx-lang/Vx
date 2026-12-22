@@ -18,15 +18,17 @@
 // RUN: FileCheck %s < %t.ast.ptx --implicit-check-not=local_depot
 
 // CHECK-LABEL: .entry through_a_tile(
+// CHECK: setp.ge.u64
+// CHECK: ld.global.nc.b32
+// CHECK: st.shared.b32
 // CHECK: ld.global.nc.b32
 // CHECK: st.shared.v2.b32
 // CHECK: bar.sync 0;
+// CHECK: ld.shared.b32
+// CHECK: st.global.b32
 // CHECK: ld.shared.v2.b32
 // CHECK: st.global.b32
 // CHECK: bar.sync 0;
-// CHECK-NEXT: $L__BB
-// CHECK: setp.ge.u64
-// CHECK: st.shared.b32
 pub fn through_a_tile(y : &mut Tensor<f32, [?, ?], Memory::HBM>, x : &Tensor<f32, [?, ?], Memory::HBM>) -> void {
   spawn on(Topology::Device) {
     for b in 0..1 across blocks {

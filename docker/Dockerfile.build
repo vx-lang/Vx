@@ -1,13 +1,12 @@
 FROM ubuntu:24.04
 
-ARG LLVM_VERSION=22
+ARG LLVM_VERSION=24
 ARG Z3_VERSION=4.8.12-3.1build1
 
 ENV DEBIAN_FRONTEND=noninteractive \
     LLVM_VERSION=${LLVM_VERSION} \
     CARGO_HOME=/opt/cargo \
-    RUSTUP_HOME=/opt/rustup \
-    PATH=/opt/cargo/bin:/usr/lib/llvm-${LLVM_VERSION}/bin:$PATH
+    RUSTUP_HOME=/opt/rustup
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         z3=${Z3_VERSION} libz3-dev=${Z3_VERSION} \
@@ -15,24 +14,21 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Base toolchain + the package set confirmed on the build box (issue #369).
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        build-essential ninja-build cmake pkg-config git curl ca-certificates gnupg \
+        build-essential ninja-build cmake pkg-config git curl ca-certificates gnupg python3 \
         libffi-dev zlib1g-dev libzstd-dev libedit-dev libxml2-dev \
         lsb-release software-properties-common wget patchelf \
     && rm -rf /var/lib/apt/lists/*
 
-# LLVM/MLIR ${LLVM_VERSION} from apt.llvm.org — Ubuntu's own repos lag the
-# pinned mlir-sys version (see #365), so this is wired up explicitly rather
-# than left to the distro package set.
-RUN wget -O /tmp/llvm.sh https://apt.llvm.org/llvm.sh \
-    && chmod +x /tmp/llvm.sh \
-    && /tmp/llvm.sh ${LLVM_VERSION} \
-    && apt-get update && apt-get install -y --no-install-recommends \
-        llvm-${LLVM_VERSION} llvm-${LLVM_VERSION}-dev llvm-${LLVM_VERSION}-tools \
-        clang-${LLVM_VERSION} lld-${LLVM_VERSION} \
-        libmlir-${LLVM_VERSION}-dev mlir-${LLVM_VERSION}-tools libpolly-${LLVM_VERSION}-dev \
-    && rm -rf /var/lib/apt/lists/* /tmp/llvm.sh
-# Note: libmlir-${LLVM_VERSION}-dev ships the MLIR C API `melior` links
-# against and is not pulled in by llvm-${LLVM_VERSION}-dev alone (#369).
+# LLVM/MLIR 24 is pinned by scripts/provision/build_llvm.sh to the commit Triton targets.
+# LLVM 24 is not released yet, so build the pinned LLVM, MLIR, clang and Enzyme from source.
+# This layer is cached until the pin in build_llvm.sh changes.
+WORKDIR /tmp/llvm
+COPY setup.sh ./setup.sh
+COPY scripts/provision/build_llvm.sh ./scripts/provision/build_llvm.sh
+RUN ./scripts/provision/build_llvm.sh \
+    && mkdir -p /opt/llvm \
+    && cp -a toolchain/install/. /opt/llvm/ \
+    && rm -rf /tmp/llvm
 
 # Rust toolchain.
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
@@ -40,6 +36,10 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
     && rustup component add rustfmt clippy \
     && ln -s /opt/cargo /root/.cargo \
     && ln -s /opt/rustup /root/.rustup
+
+ENV PATH=/opt/cargo/bin:/opt/llvm/bin:$PATH \
+    MLIR_SYS_240_PREFIX=/opt/llvm \
+    TABLEGEN_240_PREFIX=/opt/llvm
 
 WORKDIR /workspace
 

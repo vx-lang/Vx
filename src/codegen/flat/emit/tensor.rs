@@ -359,7 +359,7 @@ impl FnEmit<'_> {
         // so LLVM keeps its elements in registers.
         if thread && dyn_count == 0 {
             self.emit_slot(&format!(
-                "  {n} = memref.alloca() {{alignment = 16 : i64, vx.registers}} : {memty}\n"
+                "  {n} = memref.alloca() alignment = 16 {{vx.registers}} : {memty}\n"
             ));
             self.names[idx] = n;
             self.mem_of[idx] = Some(memty);
@@ -392,7 +392,7 @@ impl FnEmit<'_> {
                 .max(ins.operand1.0 as u64)
                 .max(16);
             self.emit_slot(&format!(
-                "  {n} = memref.alloca() {{alignment = {align} : i64}} : {smty}\n"
+                "  {n} = memref.alloca() alignment = {align} : {smty}\n"
             ));
             self.names[idx] = n;
             self.mem_of[idx] = Some(smty);

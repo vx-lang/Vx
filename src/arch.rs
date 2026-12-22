@@ -782,7 +782,7 @@ impl DeviceTarget {
 }
 
 /// The base codegen facts of a declared `arch:`: the LLVM triple, the data layout of
-/// the pinned LLVM (22.1.8) for that triple, the base features every program built for
+/// the pinned LLVM (24.0.0git) for that triple, the base features every program built for
 /// the arch needs, and the `-target-abi` to pass, if any.
 ///
 /// Keyed on what a machine model declares rather than on a flag, so a module cannot
@@ -858,7 +858,7 @@ pub fn llvm_backend_for_arch(arch: &str) -> Option<&'static str> {
 pub struct TargetSpec {
     /// The full LLVM triple, e.g. "riscv64-unknown-linux-gnu".
     pub triple: &'static str,
-    /// The data layout of the pinned LLVM (22.1.8) for this triple. The tests in this
+    /// The data layout of the pinned LLVM (24.0.0git) for this triple. The tests in this
     /// module pin the string of every arch, and a test re-checks each against the LLVM
     /// being linked, so an LLVM bump cannot rot it silently.
     pub data_layout: &'static str,
@@ -2215,7 +2215,7 @@ mod tests {
     }
 
     /// Every arm of `base_for_arch` answers the triple and data layout checked against the
-    /// pinned LLVM (22.1.8) on this machine. This test pins the strings, so a change is a
+    /// pinned LLVM (24.0.0git) on this machine. This test pins the strings, so a change is a
     /// deliberate edit rather than rot; a run that cross-checks them against the LLVM being
     /// linked comes with #4308's toolchain plumbing.
     #[test]

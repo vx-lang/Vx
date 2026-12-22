@@ -6,9 +6,9 @@
 //
 //===----------------------------------------------------------------------===//
 // A cast of a vector of integers is one `sext`, `zext` or `trunc` of the whole vector in LLVM IR,
-// with no read of each lane. So the high half of 16 products of `i16` lanes is two casts, one
-// multiply, one shift and one cast back, which AVX2 does in one `vpmulhw`. Both code generators
-// make the same IR.
+// with no read of each lane. LLVM folds the high half of 16 products of `i16` lanes into the
+// `llvm.smulh.v16i16` intrinsic, which AVX2 does in one `vpmulhw`. Both code generators make the
+// same IR.
 //
 // RUN: vxc %s -O3 --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | opt -passes='default<O3>' -S | FileCheck %s
 // RUN: vxc %s -O3 --legacy-codegen --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | opt -passes='default<O3>' -S | FileCheck %s
@@ -19,12 +19,8 @@
 // CHECK-NEXT: trunc <8 x i32> %{{[0-9]+}} to <8 x i16>
 // CHECK-NEXT: ret <8 x i16>
 // CHECK-LABEL: define {{.*}} @mulhi(
-// CHECK-NEXT: sext <16 x i16> %{{[0-9]+}} to <16 x i32>
-// CHECK-NEXT: sext <16 x i16> %{{[0-9]+}} to <16 x i32>
-// CHECK-NEXT: mul nsw <16 x i32>
-// CHECK-NEXT: lshr <16 x i32>
-// CHECK-NEXT: trunc nuw <16 x i32> %{{[0-9]+}} to <16 x i16>
-// CHECK-NEXT: ret <16 x i16>
+// CHECK-NEXT: %{{[0-9]+}} = tail call <16 x i16> @llvm.smulh.v16i16(<16 x i16> %{{[0-9]+}}, <16 x i16> %{{[0-9]+}})
+// CHECK-NEXT: ret <16 x i16> %{{[0-9]+}}
 
 import core::simd;
 

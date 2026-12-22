@@ -9,6 +9,7 @@ The script exits with 1 when GenMC reports an error, or when it explored no exec
 import argparse
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -42,7 +43,10 @@ def main():
     p.add_argument("clients", nargs="*", help="the .vx files to check (default: all in this directory)")
     p.add_argument("--vxc", default=str(REPO / "target/debug/vxc"))
     p.add_argument("--genmc", default=os.environ.get("GENMC", "genmc"))
-    p.add_argument("--llvm-bin", default="/usr/lib/llvm-22/bin")
+    default_llvm = os.environ.get("VX_LLVM_BIN") or str(
+        Path(shutil.which("opt") or "/usr/lib/llvm-24/bin/opt").parent
+    )
+    p.add_argument("--llvm-bin", default=default_llvm)
     p.add_argument("--vxc-flag", action="append", default=[], help="pass a flag to vxc, for example -fweak-relaxed-atomics")
     p.add_argument("--keep", metavar="DIR", help="keep the IR files in DIR")
     args = p.parse_args()

@@ -473,8 +473,8 @@ fn gpu_id<'c>(
     let name = ["x", "y", "z"]
         .get(axis as usize)
         .ok_or_else(|| LowerError::from(format!("no axis {axis} of blocks")))?;
-    let dim = melior::ir::Attribute::parse(gen.context, &format!("#gpu<dim {name}>"))
-        .ok_or_else(|| LowerError::from(format!("cannot parse #gpu<dim {name}>")))?;
+    let dim = melior::ir::Attribute::parse(gen.context, &format!("#gpu.dim<{name}>"))
+        .ok_or_else(|| LowerError::from(format!("cannot parse #gpu.dim<{name}>")))?;
     let index: Value = block
         .append_operation(
             OperationBuilder::new(op, gen.loc())

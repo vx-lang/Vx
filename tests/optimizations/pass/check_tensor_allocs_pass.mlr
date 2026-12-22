@@ -53,7 +53,7 @@ module {
 
   func.func @checks_aligned_alloc(%n: i64) -> memref<?xi8> {
     %i = arith.index_cast %n : i64 to index
-    %a = memref.alloc(%i) {alignment = 64 : i64} : memref<?xi8>
+    %a = memref.alloc(%i) alignment = 64 : memref<?xi8>
     return %a : memref<?xi8>
   }
 

@@ -118,9 +118,7 @@ fn map_group(ctrl : *mut u8, g : i32) -> <16 x u8> {
   let p = add(ctrl as *const u8, (g * 16) as usize);
   return unsafe {
     mlir!( inputs : (%p = p : !llvm.ptr), returns : <16 x u8>, dialects : ["llvm"]) {
-      %r = llvm.load %p {
-        alignment = 16 : i64
-      } : !llvm.ptr -> vector<16 x i8>
+      %r = llvm.load %p <alignment = 16> : !llvm.ptr -> vector<16 x i8>
       macro.yield %r : vector<16 x i8>
     }
   };
@@ -132,9 +130,7 @@ fn map_window(ctrl : *mut u8, at : u32) -> <16 x u8> {
   let p = add(ctrl as *const u8, at as usize);
   return unsafe {
     mlir!( inputs : (%p = p : !llvm.ptr), returns : <16 x u8>, dialects : ["llvm"]) {
-      %r = llvm.load %p {
-        alignment = 1 : i64
-      } : !llvm.ptr -> vector<16 x i8>
+      %r = llvm.load %p <alignment = 1> : !llvm.ptr -> vector<16 x i8>
       macro.yield %r : vector<16 x i8>
     }
   };

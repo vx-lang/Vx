@@ -340,7 +340,8 @@ fn main() -> i32 {
 // CHECK:     %c1 = arith.constant 1 : index
 // CHECK:     %dim_0 = memref.dim %arg1, %c1 : memref<?x?xf32>
 // CHECK:     %alloc = memref.alloc(%dim, %dim_0) : memref<?x?xf32>
-// CHECK:     linalg.add ins(%arg1, %arg2 : memref<?x?xf32>, memref<?x?xf32>) outs(%alloc : memref<?x?xf32>)
+// CHECK:     linalg.generic {{.*}} ins(%arg1, %arg2 : memref<?x?xf32>, memref<?x?xf32>) outs(%alloc : memref<?x?xf32>)
+// CHECK:     arith.addf
 // CHECK:     vx.drop %arg1 : memref<?x?xf32>
 // CHECK:     vx.drop %arg2 : memref<?x?xf32>
 // CHECK:     return %alloc : memref<?x?xf32>
@@ -352,7 +353,8 @@ fn main() -> i32 {
 // CHECK:     return
 // CHECK:   }
 // CHECK:   func.func @NPU$ExecuteArith$NPU$add_array(%arg0: memref<4xf32>, %arg1: !llvm.struct<"NPU", ()>, %arg2: memref<4xf32> {vx.owned}, %arg3: memref<4xf32> {vx.owned}) {
-// CHECK:     linalg.add ins(%arg2, %arg3 : memref<4xf32>, memref<4xf32>) outs(%arg0 : memref<4xf32>)
+// CHECK:     linalg.generic {{.*}} ins(%arg2, %arg3 : memref<4xf32>, memref<4xf32>) outs(%arg0 : memref<4xf32>)
+// CHECK:     arith.addf
 // CHECK:     vx.drop %arg2 : memref<4xf32>
 // CHECK:     vx.drop %arg3 : memref<4xf32>
 // CHECK:     return
@@ -368,7 +370,8 @@ fn main() -> i32 {
 // CHECK:     %c1 = arith.constant 1 : index
 // CHECK:     %dim_0 = memref.dim %arg1, %c1 : memref<?x?xf32>
 // CHECK:     %alloc = memref.alloc(%dim, %dim_0) : memref<?x?xf32>
-// CHECK:     linalg.add ins(%arg1, %arg2 : memref<?x?xf32>, memref<?x?xf32>) outs(%alloc : memref<?x?xf32>)
+// CHECK:     linalg.generic {{.*}} ins(%arg1, %arg2 : memref<?x?xf32>, memref<?x?xf32>) outs(%alloc : memref<?x?xf32>)
+// CHECK:     arith.addf
 // CHECK:     vx.drop %arg1 : memref<?x?xf32>
 // CHECK:     vx.drop %arg2 : memref<?x?xf32>
 // CHECK:     return %alloc : memref<?x?xf32>
@@ -380,7 +383,8 @@ fn main() -> i32 {
 // CHECK:     return
 // CHECK:   }
 // CHECK:   func.func @CPU$ExecuteArith$CPU$add_array(%arg0: memref<4xf32>, %arg1: !llvm.struct<"CPU", ()>, %arg2: memref<4xf32> {vx.owned}, %arg3: memref<4xf32> {vx.owned}) {
-// CHECK:     linalg.add ins(%arg2, %arg3 : memref<4xf32>, memref<4xf32>) outs(%arg0 : memref<4xf32>)
+// CHECK:     linalg.generic {{.*}} ins(%arg2, %arg3 : memref<4xf32>, memref<4xf32>) outs(%arg0 : memref<4xf32>)
+// CHECK:     arith.addf
 // CHECK:     vx.drop %arg2 : memref<4xf32>
 // CHECK:     vx.drop %arg3 : memref<4xf32>
 // CHECK:     return
