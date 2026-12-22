@@ -14,7 +14,7 @@
 //===----------------------------------------------------------------------===//
 
 use super::super::*;
-use crate::hir::places::{Interval, Term};
+use crate::hir::places::{End, Interval, Term};
 use std::collections::HashMap;
 
 /// `x - y <= c`, where each of `x` and `y` is a variable or the number 0.
@@ -193,13 +193,16 @@ impl TypeChecker<'_> {
             return crate::hir::places::paths_may_alias(new, held);
         }
         let facts = self.difference_facts(&terms);
+        // Two ranges are apart when each has its start at or before its end, and one ends at or
+        // before the start of the other. A range with no check of its ends can have them the
+        // other way round.
         let disjoint = |a: Interval<'_>, b: Interval<'_>| match (
             self.interval_ends(&facts, a),
             self.interval_ends(&facts, b),
         ) {
             (Some((s1, e1)), Some((s2, e2))) => {
                 let le = |(x, a): (usize, i128), (y, b): (usize, i128)| facts.shows(x, y, b - a);
-                le(e1, s2) || le(e2, s1)
+                le(s1, e1) && le(s2, e2) && (le(e1, s2) || le(e2, s1))
             }
             _ => false,
         };
@@ -310,24 +313,34 @@ impl TypeChecker<'_> {
     }
 
     /// The start and the end of `interval` as a node and a number, or `None` when the facts
-    /// cannot speak about it. A term must name a variable that cannot change, and must be the
-    /// variable in scope now. Otherwise the facts here are about another value.
+    /// cannot speak about it.
     fn interval_ends(
         &self,
         facts: &DifferenceFacts,
         interval: Interval<'_>,
     ) -> Option<((usize, i128), (usize, i128))> {
+        let end = |e: End<'_>| match e {
+            End::Number(n) => Some((0, n)),
+            End::Term(t) => self.term_value(facts, t),
+        };
         match interval {
             Interval::Rows { start, end } => Some(((0, start), (0, end))),
             Interval::Row(t) => {
-                let same_variable =
-                    self.local_of(t.name) == Some(LocalId(t.local)) && !self.is_mutable(t.name);
-                let &x = facts.nodes.get(t.name).filter(|_| same_variable)?;
-                facts
-                    .exact(x, t.offset)
-                    .then_some(((x, t.offset), (x, t.offset.checked_add(1)?)))
+                let (x, c) = self.term_value(facts, t)?;
+                Some(((x, c), (x, c.checked_add(1)?)))
             }
+            Interval::Span { start, end: last } => Some((end(start)?, end(last)?)),
         }
+    }
+
+    /// The term `t` as a node and a number, or `None` when the facts cannot speak about it. The
+    /// term must name a variable that cannot change, and must be the variable in scope now.
+    /// Otherwise the facts here are about another value. A sum must not wrap.
+    fn term_value(&self, facts: &DifferenceFacts, t: Term<'_>) -> Option<(usize, i128)> {
+        let same_variable =
+            self.local_of(t.name) == Some(LocalId(t.local)) && !self.is_mutable(t.name);
+        let &x = facts.nodes.get(t.name).filter(|_| same_variable)?;
+        facts.exact(x, t.offset).then_some((x, t.offset))
     }
 }
 
