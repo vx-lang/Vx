@@ -674,6 +674,11 @@ impl<'c> LowerToMelior<'c> for syntax::TransferExpr {
             let saved_returned = gen.has_returned;
             // An `assert` in the body is a fact about the body, not about the rest of the caller.
             let saved_facts = gen.assert_facts.len();
+            // The lane element and the row of the subgroup name loop indices of this function.
+            let saved_lane = gen.across_map.as_mut().and_then(|m| m.lane_element.take());
+            let saved_row = gen.across_map.as_mut().and_then(|m| {
+                (m.subgroup_row).take_if(|row| matches!(row, super::across::SubgroupRow::Index(_)))
+            });
             let body_locals = u32::try_from(body_fn.locals.len()).expect("fewer than 2^32 locals");
             gen.next_local = gen.next_local.max(body_locals);
             let depth = gen.open_block();
@@ -713,6 +718,12 @@ impl<'c> LowerToMelior<'c> for syntax::TransferExpr {
             gen.payload_tensors = saved_payloads;
             gen.has_returned = saved_returned;
             gen.assert_facts.truncate(saved_facts);
+            if let Some(map) = gen.across_map.as_mut() {
+                map.lane_element = saved_lane;
+                if saved_row.is_some() {
+                    map.subgroup_row = saved_row;
+                }
+            }
         }
 
         Ok((result_val, target_ty, block))

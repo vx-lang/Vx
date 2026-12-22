@@ -1,0 +1,118 @@
+//===- a_let_that_hides_a_loop_index_keeps_the_lane_attributes.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `let` that hides the index of a lane loop or of a subgroup loop makes a new variable. The
+// uses of the index before it keep their attributes in both code generators.
+//
+// In `lane_hides`, the store and the load of `rows[w][t]` say that the element is the lane's own.
+// The load and the store through the new `t` reach the element of another lane, so they get no
+// attribute. In `subgroup_hides`, the reduction of `rows[w]` says `own_row`. In
+// `registers_hide`, `acc` stays in registers, and the compiler does not report E6033.
+//
+// RUN: env CUDA_VISIBLE_DEVICES= vxc %s --host default --machine fleet/a100-80.vx --run 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: env CUDA_VISIBLE_DEVICES= vxc %s --legacy-codegen --host default --machine fleet/a100-80.vx --run 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --host default --machine fleet/a100-80.vx --emit-mlir -o - 2>&1 | FileCheck %s --check-prefix=MLIR --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen --host default --machine fleet/a100-80.vx --emit-mlir -o - 2>&1 | FileCheck %s --check-prefix=MLIR --implicit-check-not=Error
+// CHECK: lanes 31 63 95 127
+// CHECK: subgroups 31 63
+// CHECK: registers 17 17
+//
+// MLIR-LABEL: func.func @subgroup_hides(
+// MLIR: "vx.lane_reduce"({{.*}}) <{kind = "max", ordered, own_row, subgroup}>
+// MLIR-LABEL: func.func @registers_hide(
+// MLIR: memref.alloca() {alignment = 16 : i64, vx.registers} : memref<2x16x64xf32>
+// MLIR: "vx.lane_matmul"({{.*}}) <{accumulate, lanes = 32 : i64, subgroup, subgroup_row}>
+// MLIR-LABEL: func.func @lane_hides(
+// MLIR: memref.store {{.*}} {vx.lane_element = "subgroup", vx.lane_own = "subgroup", vx.lanes = 32 : i64}
+// MLIR: memref.load {{.*}} {vx.lane_own = "subgroup", vx.lanes = 32 : i64}
+// MLIR-NOT: vx.lane
+// MLIR: memref.store {{[^{]*}}, 3>{{$}}
+// MLIR-NOT: vx.lane
+// MLIR: "vx.lane_reduce"({{.*}}) <{kind = "max", ordered, own_row, subgroup}>
+
+pub fn lane_hides(out : &mut Tensor<f32, [?, 2], Memory::HBM>, n : i32) -> void {
+  spawn on(Topology::Device) {
+    for b in 0..n across blocks {
+      let mut rows = unsafe { Tensor<f32, [2, 32], Memory::SMEM>::uninit() };
+      let mut flipped = unsafe {
+        Tensor<f32, [2, 32], Memory::SMEM>::uninit()
+      };
+      for w in 0..2 across subgroups {
+        for t in 0..32 across lanes {
+          rows[w][t] = (b * 64 + w * 32 + t) as f32;
+          let t = 31 - t;
+          let _last = t == 0;
+        }
+        for t in 0..32 across lanes {
+          let mine = rows[w][t];
+          let t = 31 - t;
+          flipped[w][t] = mine - rows[w][t];
+        }
+        let m = lanes::max(&rows[w], 32);
+        let f = lanes::max(&flipped[w], 32);
+        out[b][w] = m + f - 31.0;
+      }
+    }
+  }
+  return;
+}
+
+pub fn subgroup_hides(out : &mut Tensor<f32, [2], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for b in 0..1 across blocks {
+      let mut rows = unsafe { Tensor<f32, [2, 32], Memory::SMEM>::uninit() };
+      for w in 0..2 across subgroups {
+        for t in 0..32 across lanes {
+          rows[w][t] = (w * 32 + t) as f32;
+        }
+        let m = lanes::max(&rows[w], 32);
+        out[w] = m;
+        let w = 1 - w;
+        let _other = w;
+      }
+    }
+  }
+  return;
+}
+
+pub fn registers_hide(out : &mut Tensor<f32, [?, ?], Memory::HBM>, a : &Tensor<f16, [?, ?], Memory::HBM>, b : &Tensor<f16, [?, ?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let mut sa = unsafe { Tensor<f16, [2, 16, 16], Memory::SMEM>::uninit() };
+      let mut sb = unsafe { Tensor<f16, [16, 64], Memory::SMEM>::uninit() };
+      let mut acc = unsafe { Tensor<f32, [2, 16, 64], Memory::REG>::uninit() };
+      lanes::copy(&mut sb, b, [0, 0]);
+      for s in 0..2 across subgroups {
+        lanes::fill(&mut acc[s], 1.0);
+        lanes::copy(&mut sa[s], a, [s * 16, 0]);
+        acc[s] = acc[s] + (sa[s] as f32) @ (sb as f32);
+        lanes::copy(out, &acc[s], [s * 16, 0]);
+        let s = 1 - s;
+        let _other = s;
+      }
+    }
+  }
+  return;
+}
+
+fn main() -> i32 {
+  let mut maxes = transfer(Tensor<f32, [2, 2]>::fill(0.0), Memory::HBM);
+  lane_hides(&mut maxes, 2);
+  let m = transfer(maxes, Memory::CPU_DRAM);
+  println!("lanes {} {} {} {}", m[0][0], m[0][1], m[1][0], m[1][1]);
+  let mut row_maxes = transfer(Tensor<f32, [2]>::fill(0.0), Memory::HBM);
+  subgroup_hides(&mut row_maxes);
+  let r = transfer(row_maxes, Memory::CPU_DRAM);
+  println!("subgroups {} {}", r[0], r[1]);
+  let a = transfer(Tensor<f16, [32, 16]>::fill(1.0 as f16), Memory::HBM);
+  let b = transfer(Tensor<f16, [16, 64]>::fill(1.0 as f16), Memory::HBM);
+  let mut sums = transfer(Tensor<f32, [32, 64]>::fill(0.0), Memory::HBM);
+  registers_hide(&mut sums, &a, &b);
+  let s = transfer(sums, Memory::CPU_DRAM);
+  println!("registers {} {}", s[0][0], s[31][63]);
+  return 0;
+}

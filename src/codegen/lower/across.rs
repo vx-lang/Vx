@@ -62,7 +62,7 @@ pub(crate) struct AcrossMap<'c> {
     /// In a lane loop from 0 over all the lanes of its level: the index `t` of the loop, and the
     /// level. Only lane `t` writes `tile[t]` in the code of a block, or element `t` of the row of
     /// the subgroup.
-    pub lane_element: Option<(String, Level)>,
+    pub lane_element: Option<(syntax::LocalId, Level)>,
     /// With `lane_element`: the lanes of the lane loop, and whether the subgroup loop around it
     /// gives each subgroup one pass at most.
     pub lane_loop: Option<(u64, bool)>,
@@ -97,7 +97,7 @@ pub(crate) struct Tail<'c> {
 #[derive(Clone)]
 pub(crate) enum SubgroupRow {
     /// `tile[w]`, with `w` the index of the subgroup loop.
-    Index(String),
+    Index(syntax::LocalId),
     /// The whole tile, when the subgroup loop has one subgroup.
     Whole,
 }
@@ -117,7 +117,7 @@ impl AcrossMap<'_> {
             (Some(SubgroupRow::Whole), Expr::Identifier(_)) => true,
             (Some(SubgroupRow::Index(w)), Expr::IndexAccess(r)) => {
                 matches!(&*r.base, Expr::Identifier(_))
-                    && matches!(&*r.index, Expr::Identifier(id) if id.name.as_ref() == w)
+                    && matches!(&*r.index, Expr::Identifier(id) if id.local == Some(*w))
             }
             _ => false,
         };
@@ -153,7 +153,7 @@ pub(crate) fn lane_element_attrs<'c>(
     let Some((lane, level)) = &map.lane_element else {
         return Vec::new();
     };
-    if !matches!(&*ix.index, Expr::Identifier(id) if id.name.as_ref() == lane) {
+    if !matches!(&*ix.index, Expr::Identifier(id) if id.local == Some(*lane)) {
         return Vec::new();
     }
     let string = |s: &str| melior::ir::attribute::StringAttribute::new(gen.context, s).into();
@@ -209,7 +209,7 @@ pub(crate) fn lane_own_attrs<'c>(
         (Level::Subgroup, Some(SubgroupRow::Index(w))) if once => match e {
             Expr::IndexAccess(r)
                 if tensor(&r.base)
-                    && matches!(&*r.index, Expr::Identifier(id) if id.name.as_ref() == w) =>
+                    && matches!(&*r.index, Expr::Identifier(id) if id.local == Some(*w)) =>
             {
                 Some(LaneOwn::Subgroup)
             }
@@ -217,7 +217,7 @@ pub(crate) fn lane_own_attrs<'c>(
         },
         _ => None,
     };
-    let Some(form) = lane_own_access(ix, lane, own) else {
+    let Some(form) = lane_own_access(ix, *lane, own) else {
         return Vec::new();
     };
     vec![
@@ -657,15 +657,14 @@ pub(crate) fn lower_across_for<'c>(
         &mut map.inner,
         inner_lane_loop(for_loop).map(|g| g as *const ForLoopStmt as usize),
     );
-    let index = for_loop.iter.to_string();
-    let rebound = crate::hir::flatten::binds_name(&for_loop.body, &index.as_str().into());
+    let index = for_loop.local.expect("a `for` variable has an ID");
     let outer_row = (kind == LevelKind::Subgroups).then(|| {
         let row = if width == 1 {
-            Some(SubgroupRow::Whole)
+            SubgroupRow::Whole
         } else {
-            (!rebound).then(|| SubgroupRow::Index(index.clone()))
+            SubgroupRow::Index(index)
         };
-        std::mem::replace(&mut map.subgroup_row, row)
+        map.subgroup_row.replace(row)
     });
     let outer_element = map.lane_element.take();
     let outer_lane_loop = map.lane_loop.take();
@@ -681,7 +680,7 @@ pub(crate) fn lower_across_for<'c>(
         None => false,
     };
     let shared = for_loop.across.as_ref().is_some_and(|a| a.share.is_some());
-    if kind == LevelKind::Lanes && inner == 1 && !rebound && from_zero && all_lanes && !shared {
+    if kind == LevelKind::Lanes && inner == 1 && from_zero && all_lanes && !shared {
         map.lane_element = root.map(|level| (index, level));
         map.lane_loop = Some((width, outer_once));
     }
