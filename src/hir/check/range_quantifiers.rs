@@ -263,29 +263,33 @@ fn substitute_bound_name(
             })
         }
         Expr::Identifier(_) | Expr::Number(_) => e.clone(),
-        Expr::BinaryOp(b) => {
-            let mut b = b.clone();
-            b.lhs = sub(&b.lhs)?;
-            b.rhs = sub(&b.rhs)?;
-            Expr::BinaryOp(b)
-        }
-        Expr::RelationalOp(r) => {
-            let mut r = r.clone();
-            r.lhs = sub(&r.lhs)?;
-            r.rhs = sub(&r.rhs)?;
-            Expr::RelationalOp(r)
-        }
-        Expr::LogicalOp(l) => {
-            let mut l = l.clone();
-            l.lhs = sub(&l.lhs)?;
-            l.rhs = sub(&l.rhs)?;
-            Expr::LogicalOp(l)
-        }
-        Expr::UnaryOp(u) => {
-            let mut u = u.clone();
-            u.expr = sub(&u.expr)?;
-            Expr::UnaryOp(u)
-        }
+        // Each operator is built from its new operands. A clone of the old one would copy the
+        // whole tree under it at each level, and a long `||` of guards would take quadratic time.
+        Expr::BinaryOp(b) => Expr::BinaryOp(BinaryOpExpr {
+            lhs: sub(&b.lhs)?,
+            op: b.op.clone(),
+            rhs: sub(&b.rhs)?,
+            span: b.span,
+            operand_ty: b.operand_ty.clone(),
+        }),
+        Expr::RelationalOp(r) => Expr::RelationalOp(RelationalOpExpr {
+            lhs: sub(&r.lhs)?,
+            op: r.op.clone(),
+            rhs: sub(&r.rhs)?,
+            span: r.span,
+            operand_ty: r.operand_ty.clone(),
+        }),
+        Expr::LogicalOp(l) => Expr::LogicalOp(LogicalOpExpr {
+            lhs: sub(&l.lhs)?,
+            op: l.op.clone(),
+            rhs: sub(&l.rhs)?,
+            span: l.span,
+        }),
+        Expr::UnaryOp(u) => Expr::UnaryOp(UnaryOpExpr {
+            op: u.op.clone(),
+            expr: sub(&u.expr)?,
+            span: u.span,
+        }),
         Expr::AsCast(c) => {
             let mut c = c.clone();
             c.expr = sub(&c.expr)?;
@@ -555,6 +559,68 @@ fn guarded(unless: &Expr, e: Expr) -> Expr {
     }
 }
 
+/// The value of a fact when comparisons of two numbers in it decide it.
+pub(crate) enum Decided {
+    Value(bool),
+    /// The fact with each comparison of two numbers left out where its value allows.
+    Open(Box<Expr>),
+}
+
+/// `e` with each comparison of two numbers replaced by its value. After writes to a tensor at
+/// numbers, a range over it holds `k == 0 || k == 1 || ..`, and each number of the range makes
+/// all of these but one false.
+pub(crate) fn decide(e: Expr) -> Decided {
+    use Decided::{Open, Value};
+    match e {
+        Expr::LogicalOp(l) => {
+            let LogicalOpExpr { lhs, op, rhs, span } = l;
+            let or = op == LogicalOp::Or;
+            let (lhs, rhs) = (decide(*lhs), decide(*rhs));
+            // `true || x` is true, and `false && x` is false.
+            if [&lhs, &rhs]
+                .iter()
+                .any(|d| matches!(d, Value(v) if *v == or))
+            {
+                return Value(or);
+            }
+            match (lhs, rhs) {
+                // `false || x` and `true && x` are `x`.
+                (Value(_), other) | (other, Value(_)) => other,
+                (Open(lhs), Open(rhs)) => Open(Box::new(Expr::LogicalOp(LogicalOpExpr {
+                    lhs,
+                    op,
+                    rhs,
+                    span,
+                }))),
+            }
+        }
+        Expr::UnaryOp(u) if u.op == UnaryOp::Not => match decide(*u.expr) {
+            Value(v) => Value(!v),
+            Open(e) => Open(Box::new(not(*e))),
+        },
+        Expr::RelationalOp(r) => {
+            let number = |e: &Expr| match e {
+                Expr::Number(n) if n.ty.as_ref().is_none_or(|t| !t.is_float()) => {
+                    n.value.parse::<i128>().ok()
+                }
+                _ => None,
+            };
+            match (number(&r.lhs), number(&r.rhs)) {
+                (Some(a), Some(b)) => Value(match r.op {
+                    RelationalOp::Eq => a == b,
+                    RelationalOp::NotEq => a != b,
+                    RelationalOp::Lt => a < b,
+                    RelationalOp::Le => a <= b,
+                    RelationalOp::Gt => a > b,
+                    RelationalOp::Ge => a >= b,
+                }),
+                _ => Open(Box::new(Expr::RelationalOp(r))),
+            }
+        }
+        e => Open(Box::new(e)),
+    }
+}
+
 fn not(e: Expr) -> Expr {
     Expr::UnaryOp(UnaryOpExpr {
         op: UnaryOp::Not,
@@ -564,12 +630,17 @@ fn not(e: Expr) -> Expr {
 }
 
 /// Pushes onto `out` each element read `a[i]` of `e` outside a quantifier, as `(a, i)`. With
-/// `var`, only the reads whose index is `var` or `var as T`. Without it, only the reads whose
-/// index names no variable of a quantifier.
+/// `var`, only the reads whose index is `var` or `var as T`, also in the body of a quantifier,
+/// as `a[k]` in `$all(0, n, l, a[k][l] == 0)` for `k`. Without it, only the reads whose index
+/// names no variable of a quantifier.
 pub(crate) fn element_reads(e: &Expr, out: &mut Vec<(Expr, Expr)>, var: Option<&Symbol>) {
     let mut more = |x: &Expr| element_reads(x, out, var);
     match e {
-        _ if quantifier(e).is_some() => {}
+        _ if quantifier(e).is_some() => {
+            if let (Some(_), Some(q)) = (var, quantifier(e)) {
+                more(q.body);
+            }
+        }
         Expr::IndexAccess(i) => {
             let wanted = match var {
                 Some(v) => {
@@ -662,6 +733,69 @@ mod tests {
 
     fn name(n: &str) -> Expr {
         Expr::Identifier(IdentifierExpr::new(n.into(), Span::default()))
+    }
+
+    fn number(n: &str, ty: ElementType) -> Expr {
+        Expr::Number(NumberExpr::new(n.to_string(), Some(ty), Span::default()))
+    }
+
+    fn compare(lhs: Expr, op: RelationalOp, rhs: Expr) -> Expr {
+        Expr::RelationalOp(RelationalOpExpr {
+            lhs: Box::new(lhs),
+            op,
+            rhs: Box::new(rhs),
+            span: Span::default(),
+            operand_ty: None,
+        })
+    }
+
+    fn logical(lhs: Expr, op: LogicalOp, rhs: Expr) -> Expr {
+        Expr::LogicalOp(LogicalOpExpr {
+            lhs: Box::new(lhs),
+            op,
+            rhs: Box::new(rhs),
+            span: Span::default(),
+        })
+    }
+
+    /// The source of `e` after `decide`, or `true` and `false` for a value.
+    fn decided(e: Expr) -> String {
+        match decide(e) {
+            Decided::Value(v) => v.to_string(),
+            Decided::Open(e) => crate::hir::prover::to_source(&e).unwrap(),
+        }
+    }
+
+    #[test]
+    fn comparisons_of_two_numbers_decide_a_fact() {
+        use LogicalOp::{And, Or};
+        use RelationalOp::{Eq, Ge, Le, Lt, NotEq};
+        let int = |n| number(n, ElementType::I64);
+        let fact = || compare(name("r"), Eq, name("t"));
+        // An instance at 5 after a write at 0, and after a write at 5.
+        let guard = |w| compare(int("5"), Eq, int(w));
+        assert_eq!(decided(logical(guard("0"), Or, fact())), "r == t");
+        assert_eq!(decided(logical(guard("5"), Or, fact())), "true");
+        // The range `0..128` holds 5 and not 200.
+        let in_range = |k| {
+            let at = compare(int("0"), Le, int(k));
+            not(logical(at, And, compare(int(k), Lt, int("128"))))
+        };
+        assert_eq!(decided(logical(in_range("5"), Or, fact())), "r == t");
+        assert_eq!(decided(logical(in_range("200"), Or, fact())), "true");
+        assert_eq!(
+            decided(logical(compare(int("3"), NotEq, int("3")), And, fact())),
+            "false"
+        );
+        assert_eq!(
+            decided(logical(compare(int("4"), Ge, int("4")), And, fact())),
+            "r == t"
+        );
+        // A name or a float stays.
+        let i_in_range = logical(compare(int("0"), Le, name("i")), And, fact());
+        assert_eq!(decided(i_in_range), "(0 <= i) && (r == t)");
+        let float = || number("1.0", ElementType::F32);
+        assert_eq!(decided(compare(float(), Eq, float())), "1.0 == 1.0");
     }
 
     #[test]
