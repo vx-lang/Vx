@@ -303,7 +303,8 @@ pub fn matmul_of_a_tensor_of_unknown_size(out : &mut Tensor<f32, [8, 16], Memory
   return;
 }
 
-// A device-memory range slice at a runtime offset is refused: range ends must be literal numbers.
+// A device-memory range slice at a runtime offset has a dynamic row extent (`[?, 16]`), so the
+// matmul result `[?, 8]` does not match the static `[8, 8]` accumulator tile.
 pub fn matmul_of_a_runtime_range_slice_in_device_memory(out : &mut Tensor<f32, [8, 16], Memory::HBM>, a : &Tensor<f32, [?, 16], Memory::HBM>, k : i32) -> void {
   spawn on(Topology::Device) {
     for blk in 0..1 across blocks {
@@ -311,8 +312,7 @@ pub fn matmul_of_a_runtime_range_slice_in_device_memory(out : &mut Tensor<f32, [
       let mut acc = unsafe { Tensor<f32, [2, 8, 8], Memory::REG>::uninit() };
       for sg in 0..2 across subgroups {
         lanes::fill(&mut acc[sg], 0.0);
-        // CHECK: Error[E3065] at {{.*}}.vx:[[@LINE+3]]:30: the ends of a range index must be literal numbers
-        // CHECK: Error[E3004] at {{.*}}.vx:[[@LINE+2]]:27: Type mismatch in binary operation
+        // CHECK: Error[E3004] at {{.*}}.vx:[[@LINE+2]]:27: Type mismatch in binary operation: Tensor<f32, [8, 8], Memory::REG> vs Tensor<f32, [?, 8], Memory::REG>
         // CHECK: Error[E6033] at {{.*}}.vx:[[@LINE+1]]:41: this use of `acc` needs it in memory
         acc[sg] = acc[sg] + a[k..k + 8] @ b[sg];
         lanes::copy(out, &acc[sg], [0, sg * 8]);
