@@ -1,0 +1,26 @@
+//===- an_argument_gets_the_type_of_the_parameter_not_of_the_let.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `widen` takes `<2 x i64>` and returns `<4 x i64>`. Its argument `splat(335) / splat(5)` must
+// get the type of the parameter, not the type of the `let`. The program prints `67`.
+//
+// vxc refuses it today with E3003 "Expected <2 x i64>, got <4 x i64>". So this file is XFAIL.
+// vx-gen found it.
+//
+// XFAIL: *
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: 67
+
+fn widen(v : <2 x i64>) -> <4 x i64> {
+  return splat(v[0]);
+}
+
+fn main() -> i32 {
+  let wide : <4 x i64> = widen(splat(335i64) / splat(5i64));
+  print(wide[0]);
+  return 0i32;
+}

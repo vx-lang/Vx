@@ -1,0 +1,51 @@
+//===- a_method_argument_that_is_a_match_on_some_of_a_variable.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The argument of `counter.add` is `match Option<Item>::Some(item) { .. }`. `item` moves once,
+// into `Some`, so the program compiles and prints `1`.
+//
+// vxc refuses it today with E4001 "use of moved ... variable: item", then E3008. So this file
+// is XFAIL. The same `match` as an argument of a free function compiles. vx-gen found it.
+//
+// XFAIL: *
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: 1
+import core::option;
+
+struct Item {
+  x : i64,
+}
+
+struct Counter {
+  ready : bool,
+}
+
+impl Counter {
+  fn add(self : &Counter, k : i64) -> i64 {
+    return k;
+  }
+}
+
+fn count(item : Item, counter : Counter) -> i64 {
+  return counter.add(match Option<Item>::Some(item) {
+    Option<Item>::Some(it) => {
+      1i64
+    }
+    Option<Item>::None => {
+      0i64
+    }
+  });
+}
+
+fn main() -> i32 {
+  print(count(Item {
+    x : 7i64
+  }, Counter {
+    ready : true
+  }));
+  return 0i32;
+}

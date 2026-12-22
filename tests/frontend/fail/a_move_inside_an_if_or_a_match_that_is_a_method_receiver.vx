@@ -1,0 +1,59 @@
+//===- a_move_inside_an_if_or_a_match_that_is_a_method_receiver.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `use_up` takes `self` by value. Its receiver is an `if` or a `match` whose branch is `v`, so
+// the call moves `v`. A later use of `v` must be refused with E4001.
+//
+// vxc accepts both functions today. So this file is XFAIL. `v.use_up(3)` followed by a use of
+// `v` is refused correctly. vx-gen found it.
+//
+// XFAIL: *
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+
+struct Point {
+  x : i64,
+  ready : bool,
+}
+
+impl Point {
+  fn use_up(self : Point, k : i64) -> i64 {
+    return k;
+  }
+}
+
+// CHECK: Error[E4001] {{.*}}:[[@LINE+9]]:{{[0-9]+}}: Use of moved or consumed linear variable: v
+fn in_an_if(v : Point) -> i64 {
+  let a : i64 = (if true {
+    v
+  } else {
+    Point {
+      x : 1i64, ready : true
+    }
+  }).use_up(3i64);
+  let b : Point = v;
+  return a;
+}
+
+// CHECK: Error[E4001] {{.*}}:[[@LINE+12]]:{{[0-9]+}}: Use of moved or consumed linear variable: v
+fn in_a_match(v : Point) -> i64 {
+  let a : i64 = (match true {
+    true => {
+      v
+    }
+    false => {
+      Point {
+        x : 1i64, ready : true
+      }
+    }
+  }).use_up(3i64);
+  let b : Point = v;
+  return a;
+}
+
+fn main() -> i32 {
+  return 0i32;
+}
