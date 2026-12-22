@@ -375,6 +375,11 @@ impl SmtProver {
         }
     }
 
+    /// Keep a proof's argument equality when the bit-vector solver can read it.
+    pub(crate) fn add_bit_constraint(&mut self, expr: &Expr, type_of: IntTypeOf) {
+        self.bit_facts |= self.bits.add(expr, type_of).is_ok();
+    }
+
     /// The functions of the solver that the query declares, with their facts `$call_N == f(..)`. A
     /// function with one such fact says nothing about its call, so the query leaves it out.
     fn applied(&self) -> impl Iterator<Item = (&String, &(usize, Vec<String>))> {

@@ -1285,6 +1285,25 @@ impl<'a> TypeChecker<'a> {
         order.read_before_a_change
     }
 
+    /// A proof after evaluating the arguments can read only values that still agree.
+    pub(super) fn stable_call_arguments(&self, args: &[Expr]) -> Vec<bool> {
+        let mut stable = vec![true; args.len()];
+        let mut later_writes = std::collections::HashSet::new();
+        let mut unknown_write = false;
+        for (arg, stable) in args.iter().zip(&mut stable).rev() {
+            let mut order = ReadsAndChanges::default();
+            self.note_reads_and_changes(arg, &mut order);
+            *stable = order.read_before_a_change.is_empty()
+                && (!(unknown_write || order.unknown_write)
+                    || (order.read.is_empty() && !order.unknown_read))
+                && (!order.unknown_read || later_writes.is_empty())
+                && !order.read.iter().any(|name| later_writes.contains(name));
+            later_writes.extend(order.written);
+            unknown_write |= order.unknown_write;
+        }
+        stable
+    }
+
     /// Adds the reads and the changes of `e` to `order`, in the order in which `e` runs.
     fn note_reads_and_changes(&self, e: &Expr, order: &mut ReadsAndChanges) {
         match e {
@@ -1330,6 +1349,7 @@ impl<'a> TypeChecker<'a> {
                     .read_before_a_change
                     .extend(order.read.iter().cloned());
                 order.unknown_read = true;
+                order.unknown_write = true;
             }
         }
     }
@@ -1345,20 +1365,33 @@ impl<'a> TypeChecker<'a> {
         order: &mut ReadsAndChanges,
     ) {
         let mut changed = Vec::new();
+        let mut note_write = |root: Option<String>, order: &mut ReadsAndChanges| {
+            order.unknown_write |= root.as_ref().is_none_or(|name| {
+                self.lookup(name).is_none_or(|(ty, _)| {
+                    Self::is_ref_type(ty) || self.type_can_carry_mut_reference(ty)
+                })
+            });
+            changed.extend(root);
+        };
         if let Some(receiver) = receiver {
             self.note_reads_and_changes(receiver, order);
             // The method can take `&mut self` when the receiver is a `let mut` or a `&mut`.
             let root = Self::arg_reborrow_base(receiver).map(|(root, _)| root);
             let can_change = self.call_may_change_argument(receiver)
                 || root.as_ref().is_none_or(|root| self.is_mutable(root));
-            changed.extend(root.filter(|_| can_change));
+            if can_change {
+                note_write(root, order);
+            }
         }
         for (i, arg) in args.iter().enumerate() {
             self.note_reads_and_changes(arg, order);
             let param = params.and_then(|p| p.get(i));
             let reads_only = matches!(param, Some(Type::Borrow { is_mut: false, .. }));
-            if !reads_only && self.call_may_change_argument(arg) {
-                changed.extend(Self::arg_reborrow_base(arg).map(|(root, _)| root));
+            if !reads_only
+                && (self.call_may_change_argument(arg)
+                    || param.is_some_and(|ty| self.type_can_carry_mut_reference(ty)))
+            {
+                note_write(Self::arg_reborrow_base(arg).map(|(root, _)| root), order);
             }
         }
         for root in &changed {
@@ -1369,6 +1402,7 @@ impl<'a> TypeChecker<'a> {
                 order.read_before_a_change.push(root.clone());
             }
         }
+        order.written.extend(changed);
     }
 
     /// A returned number keeps its postconditions even when a later call changes an input
@@ -4558,7 +4592,7 @@ impl<'a> TypeChecker<'a> {
     /// Other names can hide an earlier binding, so their ranges cannot be assumed.
     /// A range from the wrong binding could contradict valid facts and prove anything.
     /// The return value is bounded by its operands.
-    fn prover_int_type(&self, expr: &Expr) -> Option<(ElementType, bool)> {
+    pub(super) fn prover_int_type(&self, expr: &Expr) -> Option<(ElementType, bool)> {
         let Expr::Identifier(id) = expr else {
             // An element of a tensor before a write, `$tensor_N[i]`, has the type of the elements.
             if let Expr::IndexAccess(access) = expr {
@@ -4872,13 +4906,17 @@ impl<'a> TypeChecker<'a> {
     }
 
     pub(crate) fn prove_expr(&mut self, expr: &Expr) -> bool {
-        self.prove_and_maybe_warn(expr, true, false).is_ok()
+        self.prove_expr_with_bit_facts(expr, &[])
+    }
+
+    pub(super) fn prove_expr_with_bit_facts(&mut self, expr: &Expr, facts: &[Expr]) -> bool {
+        self.prove_and_maybe_warn(expr, true, false, facts).is_ok()
     }
 
     /// `prove_expr` without its warnings, for a proof that the program did not ask for. When such
     /// a proof fails, the checker only loses a fact, and a later proof that needs it warns there.
     fn prove_quietly(&mut self, expr: &Expr) -> bool {
-        self.prove_and_maybe_warn(expr, false, false).is_ok()
+        self.prove_and_maybe_warn(expr, false, false, &[]).is_ok()
     }
 
     /// `prove_expr`. When the proof fails, the values that the solver found for the names of the
@@ -4886,7 +4924,7 @@ impl<'a> TypeChecker<'a> {
     /// found none, or when the prover does not have every fact, since the values can make a missing
     /// fact false. A fact about a range is not complete: the prover has it only at some numbers.
     fn prove_or_find_values(&mut self, expr: &Expr) -> Result<(), hir::prover::Values> {
-        self.prove_and_maybe_warn(expr, true, true)
+        self.prove_and_maybe_warn(expr, true, true, &[])
     }
 
     /// Gives E8001 for each `ensures` of the function that the facts do not prove, with the values
@@ -4924,6 +4962,7 @@ impl<'a> TypeChecker<'a> {
         expr: &Expr,
         warn: bool,
         values: bool,
+        bit_facts: &[Expr],
     ) -> Result<(), hir::prover::Values> {
         // Loop exits often ask for the condition just assumed at the implicit `break`.
         // A quiet proof can finish there without inspecting unrelated facts or copying the cache.
@@ -4953,6 +4992,9 @@ impl<'a> TypeChecker<'a> {
         let goal = self.abstract_calls(expr, &mut calls, &mut facts);
         let mut warnings = Vec::new();
         let type_of = |e: &Expr| self.prover_int_type(e);
+        for fact in bit_facts {
+            prover.add_bit_constraint(fact, &type_of);
+        }
         for fact in facts {
             let left_out =
                 self.add_fact_with_ranges(fact, &mut prover, &mut calls, &mut ranges, &type_of);
@@ -6206,6 +6248,10 @@ struct ReadsAndChanges {
     unknown_read: bool,
     /// The variables that a call changed after the expression read them.
     read_before_a_change: Vec<String>,
+    /// The roots of places that a call wrote through.
+    written: Vec<String>,
+    /// An expression could write a place whose root the checker does not know.
+    unknown_write: bool,
 }
 
 /// The type definitions `TypeChecker::type_can_carry_mut_reference` looks through, apart from the
@@ -6314,6 +6360,29 @@ mod proof_cache_tests {
                 !checker.prove_quietly(&not_b),
                 "a previous goal must not change the saved facts"
             );
+        });
+    }
+
+    #[test]
+    fn precondition_proofs_keep_the_common_cache_and_use_their_own_argument_facts() {
+        with_checker(|checker| {
+            for i in 0..32 {
+                checker.consteval.add_fact(condition(&format!("fact_{i}")));
+            }
+            checker.cached_proof_facts(false);
+            checker
+                .proof_cache
+                .as_mut()
+                .unwrap()
+                .warnings
+                .push("marker".into());
+            let arg = condition("$arg");
+            assert!(checker.prove_expr_with_bit_facts(&arg, std::slice::from_ref(&arg)));
+            let opposite = hir::prover::negate(&arg);
+            assert!(!checker.prove_expr_with_bit_facts(&arg, &[opposite]));
+            let cache = checker.proof_cache.as_ref().unwrap();
+            assert_eq!(cache.facts.len(), 32);
+            assert_eq!(cache.warnings, ["marker"]);
         });
     }
 

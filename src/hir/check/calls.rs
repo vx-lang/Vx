@@ -17,7 +17,7 @@ use super::super::*;
 use crate::gid::Visibility;
 use crate::hir::check_state::ComptimeCheckProblemKind;
 use crate::hir::expr::{expected_numeric_elem, int_dim_expr};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// The function of `std::string` that copies a string literal into a `String`.
 const STRING_FROM_LITERAL: &str = "String::from_literal";
@@ -1183,44 +1183,74 @@ impl<'a> TypeChecker<'a> {
         if callee_requires.is_empty() {
             return;
         }
-        let params: Vec<_> = callee_params.iter().map(|(p, _)| p.clone()).collect();
         let requires = callee_requires
             .iter()
-            .map(|req| {
-                self.typed_callee_contract(
+            .filter_map(|req| {
+                let typed = self.typed_callee_contract(
                     req,
                     &callee_params,
                     &callee_return,
                     crate::hir::check::range_quantifiers::ClauseUse::Goal,
-                )
+                );
+                crate::hir::check::atomic_contracts::is_prover_clause(&typed)
+                    .then_some((typed, req))
             })
             .collect::<Vec<_>>();
-        let mut names = extents.values;
-        for (i, (param, arg)) in params.iter().zip(args).enumerate() {
-            let arg = crate::hir::prover::without_borrow(arg);
-            let value = if crate::hir::prover::is_modelled(arg) {
-                arg.clone()
-            } else {
-                Expr::Identifier(IdentifierExpr {
-                    local: None,
-                    name: format!("$arg_{}_{}_{i}", span.line, span.column).into(),
-                    span: *span,
-                })
-            };
-            names.insert(param.clone(), value);
+        if requires.is_empty() {
+            return;
         }
-        for (req, written) in requires
-            .iter()
-            .zip(&callee_requires)
-            .filter(|(e, _)| crate::hir::check::atomic_contracts::is_prover_clause(e))
-        {
-            let at_call = crate::hir::prover::substitute_names(req, &names);
-            if !self.prove_expr(&at_call) {
+        let stable = self.stable_call_arguments(args);
+        for (req, written) in requires {
+            let mut used = HashSet::new();
+            crate::syntax::visit_expr(&req, &mut |e| {
+                if let Expr::Identifier(id) = e {
+                    used.insert(id.name.as_ref());
+                }
+            });
+            let mut names = extents.values.clone();
+            let mut bit_facts = Vec::new();
+            for (i, (((param, _), arg), stable)) in
+                callee_params.iter().zip(args).zip(&stable).enumerate()
+            {
+                if !used.contains(param.as_ref()) {
+                    continue;
+                }
+                let arg = crate::hir::prover::without_borrow(arg);
+                let value = if *stable && crate::hir::prover::is_modelled(arg) {
+                    arg.clone()
+                } else {
+                    let value = Expr::Identifier(IdentifierExpr {
+                        local: None,
+                        name: format!("$arg_{}_{}_{i}", span.line, span.column).into(),
+                        span: *span,
+                    });
+                    if *stable {
+                        if let Some(ty) =
+                            crate::hir::prover::int_type(arg, &|e| self.prover_int_type(e))
+                                .filter(|ty| ty.is_signed_int() || ty.is_unsigned_int())
+                        {
+                            bit_facts.push(Expr::RelationalOp(RelationalOpExpr {
+                                lhs: Box::new(value.clone()),
+                                op: RelationalOp::Eq,
+                                rhs: Box::new(arg.clone()),
+                                span: *span,
+                                operand_ty: Some(ty),
+                            }));
+                        }
+                    }
+                    value
+                };
+                names.insert(param.clone(), value);
+            }
+            let at_call = crate::hir::prover::substitute_names(&req, &names);
+            if !self.prove_expr_with_bit_facts(&at_call, &bit_facts) {
                 // As the program wrote it, with the name of each `const`.
                 let condition = crate::hir::prover::to_source(written)
                     .map(|c| format!(" `{c}`"))
                     .unwrap_or_default();
-                let note = self.note_of_a_lost_invariant(|c| c.prove_expr(&at_call));
+                let note = self.note_of_a_lost_invariant(|c| {
+                    c.prove_expr_with_bit_facts(&at_call, &bit_facts)
+                });
                 let error = self.errors.error_with_code(
                     crate::diagnostic::DiagnosticCode::E8006,
                     format!(

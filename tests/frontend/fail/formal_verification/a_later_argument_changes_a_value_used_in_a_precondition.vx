@@ -1,0 +1,73 @@
+// RUN: not vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: not vxc %s --action emit-mlir -j 2 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// The first argument reads 8. The second argument changes it to 4.
+
+struct Counter {
+  n : u32,
+}
+
+fn change(c : &mut Counter) -> u32
+ensures return == c.n {
+  c.n = 4u32;
+  return c.n;
+}
+
+fn check_or(z : u32, x : u32) -> u32
+requires z == (x | 1u32) {
+  return z;
+}
+
+fn check_xor(z : u32, x : u32) -> u32
+requires z == (x ^ 1u32) {
+  return z;
+}
+
+fn check_equal(z : u32, x : u32) -> u32
+requires z == x {
+  return z;
+}
+
+impl Counter {
+  fn check_field(self : Counter, x : u32) -> u32
+  requires self.n == x {
+    return self.n;
+  }
+}
+
+fn or_before_a_write() -> u32 {
+  let mut c = Counter {
+    n: 8u32
+  };
+  // CHECK: Error[E8006]{{.*}}:[[@LINE+1]]:{{.*}}this call to 'check_or'
+  return check_or(c.n | 1u32, change(&mut c));
+}
+
+fn xor_before_a_write() -> u32 {
+  let mut c = Counter {
+    n: 8u32
+  };
+  // CHECK: Error[E8006]{{.*}}:[[@LINE+1]]:{{.*}}this call to 'check_xor'
+  return check_xor(c.n ^ 1u32, change(&mut c));
+}
+
+fn a_field_before_a_write() -> u32 {
+  let mut c = Counter {
+    n: 8u32
+  };
+  // CHECK: Error[E8006]{{.*}}:[[@LINE+1]]:{{.*}}this call to 'check_equal'
+  return check_equal(c.n, change(&mut c));
+}
+
+fn a_receiver_before_a_write() -> u32 {
+  let mut c = Counter {
+    n: 8u32
+  };
+  // CHECK: Error[E8006]{{.*}}:[[@LINE+1]]:{{.*}}this call to 'check_field'
+  return c.check_field(change(&mut c));
+}
+
+fn main() -> i32 {
+  return (or_before_a_write() + xor_before_a_write() + a_field_before_a_write()
+    + a_receiver_before_a_write()) as i32;
+}
