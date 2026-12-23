@@ -19,6 +19,7 @@
 // CHECK: every vector passed
 
 import core::convert;
+import core::ct;
 import core::result;
 import core::slice;
 import std::io;
@@ -147,6 +148,28 @@ fn all(v : &Vec<u8>) -> Slice<u8> {
   return v.slice(0, v.len());
 }
 
+fn all_secret(v : &Vec<Secret<u8>>) -> Slice<Secret<u8>> {
+  return v.slice(0, v.len());
+}
+
+// Each byte as a secret, for the inputs of the functions that take secrets.
+fn secrets(v : &Vec<u8>) -> Vec<Secret<u8>> {
+  let mut out = Vec<Secret<u8>>::with_capacity(v.len());
+  for i in 0..v.len() {
+    out.push(secret(v[i]));
+  }
+  return out;
+}
+
+// The values of secret bytes, to compare them with the vectors.
+fn values(v : &Vec<Secret<u8>>) -> Vec<u8> {
+  let mut out = Vec<u8>::with_capacity(v.len());
+  for i in 0..v.len() {
+    out.push(v[i].declassify());
+  }
+  return out;
+}
+
 // A copy of `v` with the byte at `at` changed.
 fn changed(v : &Vec<u8>, at : i32) -> Vec<u8> {
   let mut out = Vec<u8>::with_capacity(v.len());
@@ -193,25 +216,26 @@ impl Counts {
 }
 
 // An encapsulation and a decapsulation with a new key pair, and two changed ciphertexts.
-fn use_key_pair(counts : &mut Counts, p : &MlKem, test : i64, ek : &Vec<u8>, dk : &Vec<u8>) -> void {
+fn use_key_pair(counts : &mut Counts, p : &MlKem, test : i64, ek : &Vec<u8>, dk : &Vec<Secret<u8>>) -> void {
   let mut m = Vec<u8>::with_capacity(32);
   for i in 0..32 {
     m.push((7 * i + (test as i32)) as u8);
   }
-  let (key, c) = p.encaps_internal(&all(ek), &all(&m));
-  let back = p.decaps_internal(&all(dk), &all(&c));
-  counts.own(test, 0, same(&key, &back));
+  let (key, c) = p.encaps_internal(&all(ek), &all_secret(&secrets(&m)));
+  let back = p.decaps_internal(&all_secret(dk), &all(&c));
+  counts.own(test, 0, same(&values(&key), &values(&back)));
   // A changed ciphertext gives J(z || c), with z the last 32 bytes of dk.
-  let n = dk.len();
+  let z = values(dk);
+  let n = z.len();
   for which in 0..2 {
     let at = which * (c.len() - 1);
     let wrong = changed(&c, at);
     let mut j = Keccak::shake256();
-    j.absorb(&dk.slice(n - 32, n));
+    j.absorb(&z.slice(n - 32, n));
     j.absorb(&all(&wrong));
     let mut rejected = Vec<u8>::with_capacity(32);
     j.squeeze(&mut rejected, 32);
-    counts.own(test, 1 + which, same(&p.decaps_internal(&all(dk), &all(&wrong)), &rejected));
+    counts.own(test, 1 + which, same(&values(&p.decaps_internal(&all_secret(dk), &all(&wrong))), &rejected));
   }
 }
 
@@ -236,8 +260,8 @@ fn main(root : Root) -> i32 {
       let want_ek = r.bytes();
       let want_dk = r.bytes();
       let p = params(set);
-      let (ek, dk) = p.keygen_internal(&all(&d), &all(&z));
-      let ok = same(&sha3_256(&all(&ek)), &want_ek) && same(&sha3_256(&all(&dk)), &want_dk);
+      let (ek, dk) = p.keygen_internal(&all_secret(&secrets(&d)), &all_secret(&secrets(&z)));
+      let ok = same(&sha3_256(&all(&ek)), &want_ek) && same(&sha3_256(&all(&values(&dk))), &want_dk);
       counts.add(set, KEY_PAIR, test, ok);
       use_key_pair(&mut counts, &p, test, &ek, &dk);
     } else if kind == 69u8 {
@@ -248,8 +272,8 @@ fn main(root : Root) -> i32 {
       let m = r.bytes();
       let want_c = r.bytes();
       let want_key = r.bytes();
-      let (key, c) = params(set).encaps_internal(&all(&ek), &all(&m));
-      counts.add(set, ENCAPSULATION, test, same(&sha3_256(&all(&c)), &want_c) && same(&key, &want_key));
+      let (key, c) = params(set).encaps_internal(&all(&ek), &all_secret(&secrets(&m)));
+      counts.add(set, ENCAPSULATION, test, same(&sha3_256(&all(&c)), &want_c) && same(&values(&key), &want_key));
     } else if kind == 68u8 {
       // D: a decapsulation, and its secret.
       let set = r.number();
@@ -257,7 +281,8 @@ fn main(root : Root) -> i32 {
       let dk = r.bytes();
       let c = r.bytes();
       let want_key = r.bytes();
-      counts.add(set, DECAPSULATION, test, same(&params(set).decaps_internal(&all(&dk), &all(&c)), &want_key));
+      let key = params(set).decaps_internal(&all_secret(&secrets(&dk)), &all(&c));
+      counts.add(set, DECAPSULATION, test, same(&values(&key), &want_key));
     } else if kind == 67u8 {
       // C: the check of an encapsulation key.
       let set = r.number();
@@ -271,7 +296,7 @@ fn main(root : Root) -> i32 {
       let test = r.number();
       let dk = r.bytes();
       let passed = r.number() == 1;
-      counts.add(set, KEY_CHECK, test, params(set).check_decapsulation_key(&all(&dk)) == passed);
+      counts.add(set, KEY_CHECK, test, params(set).check_decapsulation_key(&all_secret(&secrets(&dk))) == passed);
     } else if kind != 35u8 && kind != 0u8 {
       println!("FAIL: a record of an unknown kind, {}", kind);
     }
