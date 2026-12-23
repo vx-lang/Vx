@@ -1,0 +1,24 @@
+// The program gives `q7` a new value that holds a reference to the field `n` of `q7` itself.
+// The fuzzer found it (seed 3, program 178).
+//
+// RUST: E0506
+// VX: E4009
+struct R {
+  p : &i64,
+  n : i64,
+}
+
+fn make_r(x : &i64) -> R {
+  return R {
+    p : x, n : 0i64
+  };
+}
+
+fn main() -> i32 {
+  let mut x3 = 2i64;
+  let mut q7 = make_r(&x3);
+  q7 = R {
+    p : &q7.n, n : x3
+  };
+  return 0;
+}

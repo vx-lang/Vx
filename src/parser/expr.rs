@@ -243,9 +243,48 @@ impl<'a> Parser<'a> {
         }
         match (&first.kind, &second.kind) {
             (TokenType::LeftAngle, TokenType::LeftAngle) => Some(BinaryOp::Shl),
-            (TokenType::RightAngle, TokenType::RightAngle) => Some(BinaryOp::Shr),
+            (TokenType::RightAngle, TokenType::RightAngle)
+                if !self.closing_angles_end_const_arg || self.inside_brackets_of_const_arg() =>
+            {
+                Some(BinaryOp::Shr)
+            }
             _ => None,
         }
+    }
+
+    /// How many `(`, `[` and `{` are open in front of the next token.
+    pub(crate) fn bracket_depth_here(&self) -> u32 {
+        self.bracket_depth.get(self.pos).copied().unwrap_or(0)
+    }
+
+    /// Whether the next token is inside `( )`, `[ ]` or `{ }` that opened after the constant
+    /// generic argument being parsed started, such as the arguments of `twice(8 >> 2)` in
+    /// `Grid<twice(8 >> 2)>`. There two adjacent `>` are a shift.
+    fn inside_brackets_of_const_arg(&self) -> bool {
+        self.bracket_depth_here() > self.const_arg_bracket_depth
+    }
+
+    /// Two `>` written with nothing between them, at the next token.
+    pub(crate) fn adjacent_right_angles(&self) -> bool {
+        let first = self.peek();
+        let second = self.peek_n(1);
+        first.kind == TokenType::RightAngle
+            && second.kind == TokenType::RightAngle
+            && second.line == first.line
+            && second.column == first.column + first.length
+    }
+
+    /// Whether a value starts right after two adjacent `>`, so the two `>` were meant as a
+    /// shift: `8 >> 1`. A closing bracket, a comma or `{` after them means they close generics.
+    pub(crate) fn shift_operand_follows_two_right_angles(&self) -> bool {
+        matches!(
+            self.peek_n(2).kind,
+            TokenType::Number(_)
+                | TokenType::Identifier(_)
+                | TokenType::LeftParen
+                | TokenType::Minus
+                | TokenType::Bang
+        )
     }
 
     /// A shift-assignment written as two tokens: `<` then `<=`, or `>` then `>=`. The
@@ -545,6 +584,7 @@ impl<'a> Parser<'a> {
                 self.advance();
                 Ok(Pattern::Literal(Box::new(Expr::Identifier(
                     IdentifierExpr {
+                        local: None,
                         name: s.into(),
                         span: Span {
                             line: token.line,
@@ -619,7 +659,7 @@ impl<'a> Parser<'a> {
                         .to_string(),
                         None => enum_name,
                     };
-                    Ok(Pattern::Identifier(name.into()))
+                    Ok(Pattern::Identifier(name.into(), None))
                 }
             }
             _ => Err(self.error(&format!("Unexpected token in pattern: {:?}", token.kind))),
@@ -730,12 +770,18 @@ impl<'a> Parser<'a> {
         if self.check(&TokenType::LeftAngle) && !self.is_local_in_scope(&call_name) {
             let saved_pos = self.pos;
             self.advance(); // consume '<'
-            if let Ok(type_args) = self.parse_generic_type_args() {
-                if !type_args.is_empty() {
-                    parsed_type_args = Some(type_args);
+            match self.parse_generic_type_args() {
+                Ok(type_args) => {
+                    if !type_args.is_empty() {
+                        parsed_type_args = Some(type_args);
+                    }
                 }
-            } else {
-                self.pos = saved_pos;
+                Err(e) if matches!(&e, crate::parser::ParserError::Custom { message, .. } if message.contains(crate::parser::SHIFT_IN_CONST_ARG)) => {
+                    return Err(e)
+                }
+                Err(_) => {
+                    self.pos = saved_pos;
+                }
             }
         }
         // `Self::Item::default()`, `I::Item::default()`: the associated type is the owner of the
@@ -865,6 +911,7 @@ impl<'a> Parser<'a> {
             } else {
                 Self::apply_type_args(&mut call_name, parsed_type_args);
                 Ok(Expr::Identifier(IdentifierExpr {
+                    local: None,
                     name: call_name.into(),
                     span,
                 }))
@@ -874,6 +921,7 @@ impl<'a> Parser<'a> {
         } else {
             Self::apply_type_args(&mut call_name, parsed_type_args);
             Ok(Expr::Identifier(IdentifierExpr {
+                local: None,
                 name: call_name.into(),
                 span,
             }))
@@ -1434,35 +1482,51 @@ impl<'a> Parser<'a> {
                 let token = self.advance().clone();
                 match token.kind {
                     TokenType::LeftParen => {
-                        let expr = self.parse_expr()?;
-                        if self.check(&TokenType::Comma) {
-                            // `(a, b)`: a tuple, which is the struct `core::tuple` declares for
-                            // its length, its type arguments inferred from `a` and `b`.
-                            let mut elems = vec![expr];
-                            while self.match_token(&TokenType::Comma) {
-                                if self.check(&TokenType::RightParen) {
-                                    break;
+                        // Parentheses are a fresh expression context, so a shift inside them
+                        // is a shift even when the parentheses sit in a constant generic argument.
+                        let saved_closing_angles = self.closing_angles_end_const_arg;
+                        self.closing_angles_end_const_arg = false;
+                        let grouped = (|| -> ParseResult<'a, Expr> {
+                            let expr = self.parse_expr()?;
+                            if self.check(&TokenType::Comma) {
+                                // `(a, b)`: a tuple, which is the struct `core::tuple` declares for
+                                // its length, its type arguments inferred from `a` and `b`.
+                                let mut elems = vec![expr];
+                                while self.match_token(&TokenType::Comma) {
+                                    if self.check(&TokenType::RightParen) {
+                                        break;
+                                    }
+                                    elems.push(self.parse_expr()?);
                                 }
-                                elems.push(self.parse_expr()?);
+                                self.consume(&TokenType::RightParen, "Expected ')' after a tuple")?;
+                                let name = self.tuple_struct(elems.len())?;
+                                Ok(Expr::StructInit(StructInitExpr {
+                                    name: name.into(),
+                                    type_args: Vec::new(),
+                                    fields: elems
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(i, e)| (format!("_{i}").into(), e))
+                                        .collect(),
+                                    type_id: None,
+                                    made_by_the_compiler: false,
+                                    span: Span {
+                                        line: token.line,
+                                        column: token.column,
+                                        length: token.length,
+                                        expansion: token.expansion,
+                                    },
+                                }))
+                            } else {
+                                self.consume(
+                                    &TokenType::RightParen,
+                                    "Expected ')' after expression",
+                                )?;
+                                Ok(expr)
                             }
-                            self.consume(&TokenType::RightParen, "Expected ')' after a tuple")?;
-                            let name = self.tuple_struct(elems.len())?;
-                            Expr::StructInit(StructInitExpr {
-                                name: name.into(),
-                                type_args: Vec::new(),
-                                fields: elems
-                                    .into_iter()
-                                    .enumerate()
-                                    .map(|(i, e)| (format!("_{i}").into(), e))
-                                    .collect(),
-                                type_id: None,
-                                made_by_the_compiler: false,
-                                span: Span::default(),
-                            })
-                        } else {
-                            self.consume(&TokenType::RightParen, "Expected ')' after expression")?;
-                            expr
-                        }
+                        })();
+                        self.closing_angles_end_const_arg = saved_closing_angles;
+                        grouped?
                     }
                     TokenType::Identifier(s) => {
                         let ident_line = token.line;
@@ -1627,6 +1691,7 @@ impl<'a> Parser<'a> {
                             Box::new(self.parse_expr()?)
                         };
                         Expr::Closure(ClosureExpr {
+                            param_locals: Vec::new(),
                             params,
                             body,
                             ret_ty,
@@ -2142,7 +2207,12 @@ mod tests {
         {
             assert_eq!(name.as_ref(), "Option::Some");
             assert_eq!(args.len(), 1);
-            if let Expr::Identifier(IdentifierExpr { name, span: _ }) = &args[0] {
+            if let Expr::Identifier(IdentifierExpr {
+                local: _,
+                name,
+                span: _,
+            }) = &args[0]
+            {
                 assert_eq!(name.as_ref(), "x");
             } else {
                 panic!("Expected Identifier payload");
@@ -2196,6 +2266,63 @@ mod tests {
         } else {
             panic!("Expected FunctionCall, got {:?}", expr);
         }
+    }
+
+    #[test]
+    fn a_constant_argument_before_another_closing_angle_is_not_a_shift() {
+        for input in [
+            "Pair<i64, Grid<4>> { a : 1i64, b : g }",
+            "Pair<i64, Grid<4>>",
+        ] {
+            let expr = parse_expr(input);
+            let text = format!("{expr:?}");
+            assert!(
+                !text.contains("Shr"),
+                "{input} read the two closing angles as a shift: {text}"
+            );
+        }
+        let ty = crate::parser::types::parse_type_text("Pair<i64, Grid<4>>")
+            .expect("Pair<i64, Grid<4>> parses as a type");
+        assert_eq!(ty.to_string(), "Pair<i64, Grid<4>>");
+    }
+
+    #[test]
+    fn a_shift_in_parentheses_stays_a_shift_inside_a_constant_argument() {
+        let ty = crate::parser::types::parse_type_text("Grid<(8 >> 1)>")
+            .expect("a parenthesized shift is a constant argument");
+        let text = format!("{ty:?}");
+        assert!(
+            text.contains("Shr"),
+            "the parenthesized shift was lost: {text}"
+        );
+    }
+
+    #[test]
+    fn a_shift_in_the_arguments_of_a_call_stays_a_shift_inside_a_constant_argument() {
+        for input in ["Grid<twice(8 >> 2)> { n : 2 }", "Grid<xs[8 >> 2]>"] {
+            let expr = parse_expr(input);
+            let text = format!("{expr:?}");
+            assert!(
+                text.contains("Shr"),
+                "{input} lost the shift inside the brackets: {text}"
+            );
+        }
+        // A bare name keeps its type arguments in its name, which is written from the parsed
+        // shift.
+        let input = "Grid<twice(8 >> 2)>";
+        match parse_expr(input) {
+            Expr::Identifier(id) => assert_eq!(id.name.to_string(), input),
+            other => panic!("{input} is not a name: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_shift_without_parentheses_in_a_constant_argument_says_to_add_them() {
+        let message = parse_expr_err("Grid<8 >> 1> { n : 2 }");
+        assert!(
+            message.contains("a shift in a constant argument needs parentheses"),
+            "unexpected message: {message}"
+        );
     }
 
     #[test]
@@ -2282,7 +2409,7 @@ mod tests {
         assert_eq!(args[0].to_string(), "Pair<i64, i64>");
         assert_eq!(args[1], Type::Scalar(ElementType::I32));
         assert_eq!(variant_name.as_ref(), "Ok");
-        assert_eq!(payload, Some(vec![Pattern::Identifier("p".into())]));
+        assert_eq!(payload, Some(vec![Pattern::Identifier("p".into(), None)]));
     }
 
     #[test]
@@ -2338,7 +2465,12 @@ mod tests {
             type_args: _,
         }) = expr
         {
-            if let Expr::Identifier(IdentifierExpr { name, span: _ }) = &*base {
+            if let Expr::Identifier(IdentifierExpr {
+                local: _,
+                name,
+                span: _,
+            }) = &*base
+            {
                 assert_eq!(name.as_ref(), "vec");
             } else {
                 panic!("Expected Identifier base");
@@ -2379,7 +2511,12 @@ mod tests {
             {
                 assert_eq!(inner_method_name.as_ref(), "iter");
                 assert_eq!(inner_args.len(), 0);
-                if let Expr::Identifier(IdentifierExpr { name, span: _ }) = &**inner_base {
+                if let Expr::Identifier(IdentifierExpr {
+                    local: _,
+                    name,
+                    span: _,
+                }) = &**inner_base
+                {
                     assert_eq!(name.as_ref(), "vec");
                 } else {
                     panic!("Expected Identifier inner_base");
@@ -2968,7 +3105,7 @@ mod tests {
                 &arms[0].pattern,
                 Pattern::Literal(lit) if matches!(**lit, Expr::Number(_))
             ));
-            assert!(matches!(&arms[1].pattern, Pattern::Identifier(_)));
+            assert!(matches!(&arms[1].pattern, Pattern::Identifier(_, _)));
         } else {
             panic!("Expected Match, got {:?}", expr);
         }

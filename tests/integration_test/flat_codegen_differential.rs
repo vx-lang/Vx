@@ -2783,9 +2783,11 @@ fn program_links_a_function_body_from_a_vxlib_artifact() {
         .expect("double's body came from the .vxlib artifact")
         .clone();
     let synth = Function {
+        locals: Vec::new(),
         is_unsafe: false,
         visibility: vxc::gid::Visibility::Private,
         exported: false,
+        without_invariant: false,
         name: body.name.clone(),
         span: vxc::syntax::Span::default(),
         file: None,
@@ -3014,7 +3016,7 @@ fn driver_link_interface_runs_an_imported_enum() {
     );
     std::fs::write(
         &lib,
-        "enum Color { Red, Green, Blue }\n\
+        "pub enum Color { Red, Green, Blue }\n\
          pub fn pick(k : i32) -> Color { if k == 0 { return Color::Red; } \
            if k == 1 { return Color::Green; } return Color::Blue; }\n\
          pub fn number(c : Color) -> i32 { match c { Color::Red => { return 10; } \
@@ -3080,7 +3082,7 @@ fn driver_link_interface_runs_an_imported_enum_as_a_payload() {
     );
     std::fs::write(
         &lib,
-        "enum Color { Red, Green, Blue }\n\
+        "pub enum Color { Red, Green, Blue }\n\
          pub fn number(c : Color) -> i32 { match c { Color::Red => { return 10; } \
            Color::Green => { return 20; } Color::Blue => { return 30; } } }\n",
     )
@@ -3148,7 +3150,7 @@ fn driver_link_interface_builds_and_matches_an_imported_enum() {
     );
     std::fs::write(
         &lib,
-        "enum Color { Red, Green, Blue }\n\
+        "pub enum Color { Red, Green, Blue }\n\
          pub fn pick() -> Color { return Color::Blue; }\n\
          pub fn number(c : Color) -> i32 { match c { Color::Red => { return 10; } \
            Color::Green => { return 20; } Color::Blue => { return 30; } } }\n",
@@ -3595,7 +3597,7 @@ fn driver_import_uses_a_struct_from_a_vxlib() {
     );
     std::fs::write(
         &lib,
-        "struct Point { x : i32, y : i32 }\npub fn origin() -> Point { return Point { x : 7, y : 9 }; }\n",
+        "pub struct Point { pub x : i32, pub y : i32 }\npub fn origin() -> Point { return Point { x : 7, y : 9 }; }\n",
     )
     .unwrap();
     std::fs::write(
@@ -3650,7 +3652,7 @@ fn driver_import_constructs_a_struct_from_a_vxlib() {
         dir.join("ctorapp.vx"),
         dir.join("shapes.vxlib"),
     );
-    std::fs::write(&lib, "struct Point { x : i32, y : i32 }\n").unwrap();
+    std::fs::write(&lib, "pub struct Point { pub x : i32, pub y : i32 }\n").unwrap();
     std::fs::write(
         &app,
         "import shapes;\nfn main() -> i32 { let p = Point { x : 5, y : 9 }; return p.x; }\n",
@@ -4380,7 +4382,7 @@ fn pipeline_llvm(tag: &str, files: &[(&str, &str)]) -> Option<String> {
 /// is instantiated from another, so the monomorph is routed to a module that is not its caller's.
 #[test]
 fn pipeline_emits_mlir_for_a_call_to_a_generic_method() {
-    let a = "struct Holder<T> { v : T, }\n\
+    let a = "pub struct Holder<T> { pub v : T, }\n\
              impl<T> Holder<T> {\n\
                pub fn bump(self : &mut Holder<T>, x : T) -> i32 { self.v = x; return 1; }\n\
                pub fn get(self : &Holder<T>) -> T { return self.v; }\n\

@@ -12,13 +12,13 @@ import core::num;
 /// The second argument of `t.reshape(shape, mode)`, for a new shape with a different number
 /// of elements. `Trim` keeps the first elements of `t` in row order, as a view of `t`. `Pad`
 /// makes a new tensor that holds all of `t`'s elements in row order, followed by zeros.
-enum PadMode {
+pub enum PadMode {
   Pad,
   Trim,
 }
 
 /// A floating-point element type, the only kind these tensor methods are written for.
-trait Float {}
+pub trait Float {}
 
 impl Float for f16 {}
 impl Float for bf16 {}
@@ -281,7 +281,8 @@ impl<T : Float> Tensor<T, [?, ?]> {
   /// false. A NaN anywhere makes the answer false, including against itself. Two tensors of
   /// different shapes are not equal.
   pub fn compare(self : &Tensor<T, [?, ?]>, other : &Tensor<T, [?, ?]>) -> bool {
-    // Two `if`s, because the optimizer cannot remove one with `||` when it knows the sizes.
+    // Two `if`s: with one `if` and `||`, the optimizer did not join the loops of two `fill`s
+    // and this `compare` into one loop.
     if self.extent(0) != other.extent(0) {
       return false;
     }

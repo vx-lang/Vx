@@ -29,14 +29,12 @@ import std::time;
 
 /// An end of a work queue that receives. Clone it to receive in many tasks. Each value goes to
 /// one `WorkReceiver`.
-struct WorkReceiver<T> {
+pub struct WorkReceiver<T> {
   words : *mut AtomicI64,
   data : *mut T,
   cap : i64,
   // The line that made the work queue, for the deadlock report.
   made : Location,
-
-  invariant true,
 }
 
 unsafe impl<T : Send> Send for WorkReceiver<T> {}

@@ -47,9 +47,27 @@ It writes these files into the folder:
 - `summary.txt`: the median over the rounds of each median, with the fastest and the slowest round,
   the ratio of the two solvers for each obligation, and their geometric mean.
 
+## The queries of prover.rs
+
+`prover_queries.py` times the queries of the prover of contracts. Make the queries once with a run
+of the test suite, and then time them:
+
+```bash
+source config.local
+VX_SOLVER=z3 VX_SOLVER_QUERIES=/tmp/prover-queries cargo test
+caffeinate -dims venv/bin/python benchmarks/smt_solver/prover_queries.py /tmp/prover-queries /tmp/prover-bench
+```
+
+The ignored test `prover::tests::bench_queries_against_z3` asks each query as `prove` asks it. z3
+gets a new process, and the solver written in Vx gets a new session, the check of vxc, and no
+cache. Each round asks each query once with each solver, and the second round takes the solvers in
+the other order. `summary.txt` gives the sum of the times of each round, and for each logic the
+geometric mean of the ratio of the two solvers. It also lists the 10 slowest queries of the solver
+written in Vx, and each query where the answers differ.
+
 ## What it does not measure
 
-- The obligations of `prover.rs`, which still go to z3 only.
+- With `run.py`, the obligations of `prover.rs`. `prover_queries.py` times those.
 - Queries larger than those of `seam.rs`. After the speedups of 2026-11-30, each obligation has at
   most 65 variables and 4 clauses after bit-blasting. Before them, each had at most 264 variables
   and 399 clauses.

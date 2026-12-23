@@ -1,0 +1,32 @@
+// A method call `self.foo(self.bar())` borrows `self` as `&` for `foo`, and then the argument
+// calls `bar`, which needs `self` as `&mut`.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/suggest-local-var-imm-and-mut.rs.
+//
+// RUST: E0502
+// VX: E4003
+struct Foo {
+  n : i64,
+}
+
+impl Foo {
+  fn foo(self : &Self, k : i64) -> i64 {
+    return self.n + k;
+  }
+
+  fn bar(self : &mut Self) -> i64 {
+    self.n = self.n + 1i64;
+    return self.n;
+  }
+
+  fn baz(self : &mut Self) -> i64 {
+    return self.foo(self.bar());
+  }
+}
+
+fn main() -> i32 {
+  let mut f = Foo {
+    n : 1i64
+  };
+  println!("{}", f.baz());
+  return 0;
+}

@@ -183,6 +183,7 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "optimizations/pass/functions_generic_over_memory.vx",                // needs --machine
         "optimizations/pass/whole_tensor_assignments_write_into_the_destination.vx", // needs --machine
         "optimizations/pass/a_tensor_from_gpu_memory_is_passed_by_value_and_freed_once.vx", // needs --machine
+        "optimizations/pass/a_gpu_kernel_expands_vector_lookups.vx", // needs --machine
         "optimizations/pass/functions_that_run_where_they_are_called.vx",     // needs --machine
         "optimizations/pass/element_atomics_in_across_loops.vx",              // needs --machine
         "optimizations/pass/float_atomics_in_across_loops.vx",                // needs --machine
@@ -277,11 +278,19 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         // needs --machine
         "optimizations/pass/a_transfer_async_to_a_gpu_copies_in_the_background.vx",
         "optimizations/pass/across_loops_with_auto_schedule_levels_carry_their_level.vx", // needs -f
+        "frontend/pass/no_trusted_code_allows_declassify_in_a_package.vx", // needs --package
         "frontend/pass/packages/import_from_a_package.vx", // needs --package
         "frontend/pass/packages/vx_pqc_field.vx",          // needs --package
+        "frontend/pass/packages/vx_pqc_fn_dsa_check.vx",   // needs --package
+        "frontend/pass/packages/vx_pqc_ntt_dsa.vx",        // needs --package
+        "frontend/pass/packages/vx_pqc_ntt_kem.vx",        // needs --package
         "frontend/pass/packages/vx_pqc_pack.vx",           // needs --package
         "frontend/pass/packages/vx_pqc_poly.vx",           // needs --package
+        "frontend/pass/packages/vx_pqc_sha2.vx",           // needs --package
         "frontend/pass/packages/vx_pqc_sha3.vx",           // needs --package
+        "frontend/pass/packages/vx_pqc_shake_x4.vx",       // needs --package
+        "frontend/pass/packages/vx_pqc_slh_dsa.vx",        // needs --package
+        "frontend/pass/packages/vx_pqc_x25519.vx",         // needs --package
         // needs --package traits=..
         "frontend/pass/packages/a_package_that_gets_a_default_method_with_unsafe_has_no_trusted_code.vx",
         "frontend/pass/jobs_keeps_an_imported_library_flaw_quiet.vx", // needs --std-path
@@ -299,6 +308,16 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "optimizations/pass/apple_gpu_element_atomics_in_metal_shading_language.vx",
         // needs --machine
         "optimizations/pass/apple_gpu_counted_loops_are_for_loops_in_metal_shading_language.vx",
+        // needs --machine
+        "optimizations/pass/apple_gpu_i16_multiplication_in_metal_shading_language.vx",
+        // needs --machine
+        "optimizations/pass/apple_gpu_unordered_lane_reductions_use_simd_ops.vx",
+        // needs --machine
+        "optimizations/pass/apple_gpu_strided_shared_offsets_fold_into_address.vx",
+        // needs --machine
+        "optimizations/pass/apple_gpu_dead_subgroup_barriers_are_elided.vx",
+        // needs --machine
+        "optimizations/pass/apple_gpu_negative_stride_shared_view_is_not_split.vx",
         // needs --machine and split-file
         "optimizations/pass/apple_gpu_usize_multiplication_in_metal_shading_language.vx",
         "optimizations/pass/lane_matmuls_in_metal_shading_language.vx",
@@ -316,6 +335,8 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "optimizations/pass/a_library_for_the_apple_gpu_waits_before_it_returns.vx",
         // needs --machine
         "optimizations/pass/extern_fns_in_a_program_for_the_apple_gpu_return_without_a_wait.vx",
+        // needs --machine
+        "optimizations/pass/a_borrowed_variable_of_an_unrolled_loop_in_a_gpu_kernel.vx",
         "optimizations/pass/book_gpu_blocks_and_lanes.vx", // needs --machine
         "optimizations/pass/book_gpu_histogram_with_atomics.vx", // needs --machine
         "optimizations/pass/book_gpu_row_sums_in_shared_memory.vx", // needs --machine

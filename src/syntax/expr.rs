@@ -108,14 +108,27 @@ impl UnaryOp {
     }
 }
 
-#[derive(Debug, PartialEq, Clone)]
+#[derive(Debug, Clone)]
 pub struct IdentifierExpr {
     pub name: Symbol,
     pub span: Span,
+    /// The local variable that the name refers to. `None` for a name that is not a local, such
+    /// as a function or a const, and for a use that a pass wrote with no ID.
+    pub local: Option<LocalId>,
 }
 impl IdentifierExpr {
     pub fn new(name: Symbol, span: Span) -> Self {
-        Self { name, span }
+        Self {
+            name,
+            span,
+            local: None,
+        }
+    }
+}
+// Not by `local` yet: the checker still writes uses of a local with no ID.
+impl PartialEq for IdentifierExpr {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && self.span == other.span
     }
 }
 
@@ -388,6 +401,32 @@ pub struct AsCastExpr {
     pub target_ty: Type,
     pub source_ty: Option<Type>, // Added by sema
     pub span: Span,
+}
+
+/// The expression that the binary operator `op` reads for its operand `e`, and whether it is
+/// the tensor `h` of `h as f32`, when `h` holds `f16` or `bf16` values and has rank 1 or more.
+/// The operator converts each element of `h` in its loop, so the cast makes no copy of `h`. A
+/// matmul reads its operands as they are.
+pub fn binary_operand<'e>(e: &'e Expr, op: &BinaryOp) -> (&'e Expr, bool) {
+    match widened_half_tensor(e) {
+        Some(h) if *op != BinaryOp::MatMul => (h, true),
+        _ => (e, false),
+    }
+}
+
+fn widened_half_tensor(e: &Expr) -> Option<&Expr> {
+    let Expr::AsCast(c) = e else {
+        return None;
+    };
+    let source = match c.source_ty.as_ref()? {
+        Type::Borrow { inner, .. } => &**inner,
+        other => other,
+    };
+    let half = matches!(
+        source,
+        Type::Tensor(ElementType::F16 | ElementType::BF16, dims, _) if !dims.is_empty()
+    );
+    (half && c.target_ty == Type::Scalar(ElementType::F32)).then_some(&*c.expr)
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -943,13 +982,13 @@ pub fn statement_always_exits(stmt: &Statement, never: &dyn Fn(&str) -> bool) ->
 /// arm.
 pub fn arms_cover_every_value(arms: &[MatchArm]) -> bool {
     let takes_every_value =
-        |arm: &MatchArm| matches!(arm.pattern, Pattern::Wildcard | Pattern::Identifier(_));
+        |arm: &MatchArm| matches!(arm.pattern, Pattern::Wildcard | Pattern::Identifier(_, _));
     let checked_by_the_type_checker = |arm: &MatchArm| match &arm.pattern {
         Pattern::EnumVariant { .. } => true,
         Pattern::Literal(lit) => {
             matches!(&**lit, Expr::Identifier(id) if matches!(id.name.as_ref(), "true" | "false"))
         }
-        Pattern::Wildcard | Pattern::Identifier(_) => false,
+        Pattern::Wildcard | Pattern::Identifier(_, _) => false,
     };
     !arms.is_empty()
         && (arms.iter().any(takes_every_value) || arms.iter().all(checked_by_the_type_checker))
@@ -1046,24 +1085,9 @@ pub fn is_abort_or_panic(c: &FunctionCallExpr) -> bool {
     }
 }
 
-/// What a checked `panic(msg, file, line)` prints, as the arguments of an `eprintln!`:
-/// `panic: <msg>`, and `  at <file>:<line>` on the next line.
-pub fn panic_message(c: &FunctionCallExpr) -> Vec<Expr> {
-    assert_eq!(
-        c.args.len(),
-        3,
-        "the checker gives each panic its file and line"
-    );
-    let text = |s: &str| Expr::StringLiteral(StringLiteralExpr::new(s.to_string(), c.span));
-    vec![
-        text("panic: "),
-        c.args[0].clone(),
-        text("\n  at "),
-        c.args[1].clone(),
-        text(":"),
-        c.args[2].clone(),
-    ]
-}
+/// The runtime function that a `panic` in CPU code calls. The name starts with `$`. A name in the
+/// program and a mangled name (such as `vx$panic_at` for a method) start with a letter or `_`.
+pub const PANIC_AT: &str = "$vx_panic_at";
 
 /// The callee of the statement the checker puts before the drops of an exit from a `tasks`
 /// block. No program can name it. It waits for the tasks of the innermost `tasks` block.
@@ -1284,7 +1308,8 @@ impl RangeExpr {
 pub enum Pattern {
     Wildcard,
     Literal(Box<Expr>), // e.g. Number, StringLiteral
-    Identifier(Symbol),
+    /// A name that binds the value, and the local that it declares.
+    Identifier(Symbol, Option<LocalId>),
     /// `Option<i32>::Some(x)`: a variant, and the patterns of its payload.
     EnumVariant {
         /// The name of the enum, with no type arguments: `Option`.
@@ -1355,6 +1380,9 @@ impl VecMacroExpr {
 #[derive(Debug, PartialEq, Clone)]
 pub struct ClosureExpr {
     pub params: Vec<(Symbol, Type)>,
+    /// The local that each parameter declares, in the numbering of the enclosing function.
+    /// Empty when no pass numbered the locals.
+    pub param_locals: Vec<LocalId>,
     pub body: Box<Expr>,
     pub captures: Vec<(Symbol, Type)>,
     pub ret_ty: Option<Type>,
@@ -1364,6 +1392,7 @@ impl ClosureExpr {
     pub fn new(params: Vec<(Symbol, Type)>, body: Box<Expr>, span: Span) -> Self {
         Self {
             params,
+            param_locals: Vec::new(),
             body,
             captures: Vec::new(),
             ret_ty: None,
@@ -1609,6 +1638,21 @@ fn substitute_mlir_returns(ty: &Type, mapping: &std::collections::HashMap<Symbol
             *is_mut,
         ),
         _ => ty.substitute(mapping),
+    }
+}
+
+/// The checker records the vector type on a built-in `splat`. Calls it adds for vector
+/// arithmetic always use the built-in, even when the program defines its own `splat`.
+pub fn builtin_splat_call(
+    fc: &FunctionCallExpr,
+    user_defined: bool,
+) -> Option<(&ElementType, usize, &Expr)> {
+    if fc.name.as_ref() != "splat" || (user_defined && !fc.by_the_compiler) {
+        return None;
+    }
+    match (fc.type_args.as_deref()?, fc.args.as_slice()) {
+        ([Type::Simd(elem, lanes)], [arg]) => Some((elem, *lanes, arg)),
+        _ => None,
     }
 }
 
@@ -2331,6 +2375,7 @@ impl Expr {
                             });
                         } else {
                             return Expr::Identifier(syntax::IdentifierExpr {
+                                local: None,
                                 name: val_str.clone(),
                                 span: id.span,
                             });
@@ -2359,6 +2404,7 @@ impl Expr {
                 span: e.span,
             }),
             Expr::Closure(e) => Expr::Closure(ClosureExpr {
+                param_locals: e.param_locals.clone(),
                 params: e
                     .params
                     .iter()

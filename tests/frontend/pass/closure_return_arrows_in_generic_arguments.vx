@@ -1,0 +1,14 @@
+// A return arrow must not close the angle brackets of a generic argument (#5181).
+// RUN: vxc %s --emit-mlir | FileCheck %s
+// RUN: vxc %s -j 2 --emit-mlir | FileCheck %s
+// RUN: vxc %s --legacy-codegen --emit-mlir | FileCheck %s
+// CHECK: func.func @main
+
+import std::vec;
+
+fn main() -> i32 {
+  let _cs = Vec<|| -> void>::new();
+  let _nested = Vec<Vec<|| -> void>>::new();
+  let _returns_vec = Vec<|| -> Vec<i32>>::new();
+  return 0;
+}

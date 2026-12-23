@@ -38,7 +38,7 @@ import core::libm;
 import core::num::float_to_decimal;
 
 /// The five kinds of float value `classify` tells apart.
-enum FpCategory {
+pub enum FpCategory {
   Nan,
   Infinite,
   Zero,
@@ -55,7 +55,7 @@ enum FpCategory {
 /// build the name `i32_max` from the parameter `i32`. The free functions above are the
 /// same values under a name a caller can write.
 macro_rules stamp_signed_int {
-  ($t : ident , $bits : expr , $min : expr , $max : expr) => {
+  ($t : ident , $ut : ident, $bits : expr , $min : expr , $max : expr) => {
     impl $t {
       /// The smallest value of this width.
       pub fn min_value(self : $t) -> $t {
@@ -143,6 +143,12 @@ macro_rules stamp_signed_int {
           return other - self;
         }
         return self - other;
+      }
+
+      /// The same bits, read as the unsigned type of the same width. So -1
+      /// gives the largest value.
+      pub fn cast_unsigned(self : $t) -> $ut {
+        return self as $ut;
       }
 
       /// By squaring. Overflow wraps, as every arithmetic operator here does.
@@ -344,6 +350,12 @@ macro_rules stamp_signed_int {
         return self.abs();
       }
 
+      /// The absolute value as the unsigned type. Never overflows: the
+      /// signed minimum gives the value one past the signed maximum.
+      pub fn unsigned_abs(self : $t) -> $ut {
+        return self.wrapping_abs().cast_unsigned();
+      }
+
       /// The negation, held at the largest value for the smallest.
       pub fn saturating_neg(self : $t) -> $t {
         if self == self.min_value() {
@@ -478,7 +490,7 @@ macro_rules stamp_signed_int {
 
       /// The bits reversed. The hardware instruction.
       pub fn reverse_bits(self : $t) -> $t {
-        return unsafe { mlir!( inputs : (%a = self : $t), returns : $t, dialects : ["llvm"]) {
+        return unsafe { mlir!( inputs : (%a = self : $t), returns : $t, dialects : ["llvm"], ensures : [writes_only()]) {
             %r = llvm.intr.bitreverse(%a) : ($t) -> $t
             macro.yield %r : $t
           } };
@@ -711,10 +723,10 @@ macro_rules stamp_signed_int {
   };
 }
 
-stamp_signed_int!(i8 , 8 , -127 - 1 , 127);
-stamp_signed_int!(i16 , 16 , -32767 - 1 , 32767);
-stamp_signed_int!(i32 , 32 , -2147483647 - 1 , 2147483647);
-stamp_signed_int!(i64 , 64 , -9223372036854775807 - 1 , 9223372036854775807);
+stamp_signed_int!(i8 , u8, 8 , -127 - 1 , 127);
+stamp_signed_int!(i16 , u16, 16 , -32767 - 1 , 32767);
+stamp_signed_int!(i32 , u32, 32 , -2147483647 - 1 , 2147483647);
+stamp_signed_int!(i64 , u64, 64 , -9223372036854775807 - 1 , 9223372036854775807);
 
 /// `swap_bytes` for the signed widths of two bytes or more. `llvm.intr.bswap` needs whole
 /// byte pairs, so `i8` has its own copy below.
@@ -723,7 +735,7 @@ macro_rules stamp_signed_swap_bytes {
     impl $t {
       /// The bytes reversed. The hardware instruction.
       pub fn swap_bytes(self : $t) -> $t {
-        return unsafe { mlir!( inputs : (%a = self : $t), returns : $t, dialects : ["llvm"]) {
+        return unsafe { mlir!( inputs : (%a = self : $t), returns : $t, dialects : ["llvm"], ensures : [writes_only()]) {
             %r = llvm.intr.bswap(%a) : ($t) -> $t
             macro.yield %r : $t
           } };
@@ -755,7 +767,7 @@ impl i8 {
 /// `checked_sub` asks whether `rhs` is the larger; and `div_euclid` and `rem_euclid` are
 /// plain `/` and `%`, since a non-negative remainder is all this width has.
 macro_rules stamp_unsigned_int {
-  ($t : ident , $mlir : ident , $bits : expr , $max : expr) => {
+  ($t : ident, $st : ident, $mlir : ident , $bits : expr , $max : expr) => {
     impl $t {
       /// Zero, at every unsigned width.
       pub fn min_value(self : $t) -> $t {
@@ -812,6 +824,12 @@ macro_rules stamp_unsigned_int {
           return other - self;
         }
         return self - other;
+      }
+
+      /// The same bits, read as the signed type of the same width. So the
+      /// largest value gives -1.
+      pub fn cast_signed(self : $t) -> $st {
+        return self as $st;
       }
 
       /// By squaring. Overflow wraps, as every arithmetic operator here does.
@@ -1098,7 +1116,7 @@ macro_rules stamp_unsigned_int {
 
       /// The bits reversed. The hardware instruction.
       pub fn reverse_bits(self : $t) -> $t {
-        return unsafe { mlir!( inputs : (%a = self : $mlir), returns : $t, dialects : ["llvm"]) {
+        return unsafe { mlir!( inputs : (%a = self : $mlir), returns : $t, dialects : ["llvm"], ensures : [writes_only()]) {
             %r = llvm.intr.bitreverse(%a) : ($mlir) -> $mlir
             macro.yield %r : $mlir
           } };
@@ -1271,10 +1289,10 @@ macro_rules stamp_unsigned_int {
   };
 }
 
-stamp_unsigned_int!(u8 , i8 , 8 , 255);
-stamp_unsigned_int!(u16 , i16 , 16 , 65535);
-stamp_unsigned_int!(u32 , i32 , 32 , 4294967295);
-stamp_unsigned_int!(u64 , i64 , 64 , 18446744073709551615);
+stamp_unsigned_int!(u8 , i8, i8 , 8 , 255);
+stamp_unsigned_int!(u16 , i16, i16 , 16 , 65535);
+stamp_unsigned_int!(u32 , i32, i32 , 32 , 4294967295);
+stamp_unsigned_int!(u64 , i64, i64 , 64 , 18446744073709551615);
 
 /// `swap_bytes` for the unsigned widths of two bytes or more. `$mlir` is the MLIR type, as
 /// above. `u8` has its own copy below.
@@ -1283,7 +1301,7 @@ macro_rules stamp_unsigned_swap_bytes {
     impl $t {
       /// The bytes reversed. The hardware instruction.
       pub fn swap_bytes(self : $t) -> $t {
-        return unsafe { mlir!( inputs : (%a = self : $mlir), returns : $t, dialects : ["llvm"]) {
+        return unsafe { mlir!( inputs : (%a = self : $mlir), returns : $t, dialects : ["llvm"], ensures : [writes_only()]) {
             %r = llvm.intr.bswap(%a) : ($mlir) -> $mlir
             macro.yield %r : $mlir
           } };
@@ -2042,7 +2060,8 @@ impl usize {
 
   /// Zero minus this, modulo 2^63.
   pub fn wrapping_neg(self : usize) -> usize {
-    return self.min_value().wrapping_sub(self);
+    let zero : usize = self.min_value();
+    return zero.wrapping_sub(self);
   }
 
   /// Shifted left by `rhs & 63`, then taken modulo 2^63 as the other `wrapping_*`

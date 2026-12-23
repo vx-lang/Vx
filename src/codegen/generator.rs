@@ -20,7 +20,7 @@ type AstLocals = Vec<(crate::symbol::Symbol, Option<syntax::Type>)>;
 
 fn push_unknown_pattern_ast(pat: &syntax::Pattern, locals: &mut AstLocals) {
     match pat {
-        syntax::Pattern::Identifier(n) => locals.push((n.clone(), None)),
+        syntax::Pattern::Identifier(n, _) => locals.push((n.clone(), None)),
         syntax::Pattern::EnumVariant {
             payload: Some(pats),
             ..
@@ -409,6 +409,23 @@ pub(crate) fn memref_dims(ty: Type<'_>) -> Vec<Option<i64>> {
         .collect()
 }
 
+/// The stride of the last axis of a memref type. `None` for a memref of rank 0, and for a stride
+/// known only when the program runs, such as that of a broadcast view.
+pub(crate) fn last_stride(ty: Type<'_>) -> Option<i64> {
+    let rank = MemRefType::try_from(ty).ok()?.rank();
+    if rank == 0 {
+        return None;
+    }
+    let mut strides = vec![0i64; rank];
+    let mut offset = 0i64;
+    let result = unsafe {
+        mlir_sys::mlirMemRefTypeGetStridesAndOffset(ty.to_raw(), strides.as_mut_ptr(), &mut offset)
+    };
+    (result.value != 0)
+        .then_some(strides[rank - 1])
+        .filter(|s| *s != i64::MIN)
+}
+
 /// The extents of a memref type, with `ShapedType::kDynamic` for one only known when the
 /// program runs, as `MemRefType::new` takes them.
 pub(crate) fn memref_shape(ty: Type<'_>) -> Vec<i64> {
@@ -610,14 +627,25 @@ impl<'c> MeliorGenerator<'c> {
         ret_ty: Type<'c>,
         arg_tys: &[Type<'c>],
     ) -> (Option<Type<'c>>, Vec<Type<'c>>) {
+        self.abi_signature_of(self.returns_reference(name), ret_ty, arg_tys)
+    }
+
+    /// `abi_signature` of a function that returns a reference when `reference` is true. A call
+    /// through a function value knows only the type of the function, which tells this.
+    pub(crate) fn abi_signature_of(
+        &self,
+        reference: bool,
+        ret_ty: Type<'c>,
+        arg_tys: &[Type<'c>],
+    ) -> (Option<Type<'c>>, Vec<Type<'c>>) {
         // A `void` function has no result, both in its definition and in the type of its address.
         if ret_ty == self.none_ty {
             return (None, arg_tys.to_vec());
         }
-        if self.returns_reference(name) {
+        if reference {
             return (Some(self.reference_result_ty(ret_ty)), arg_tys.to_vec());
         }
-        if !self.uses_return_slot(name, ret_ty) {
+        if !returns_through_slot(ret_ty) {
             return (Some(ret_ty), arg_tys.to_vec());
         }
         let mut with_slot = Vec::with_capacity(arg_tys.len() + 1);
@@ -650,6 +678,28 @@ impl<'c> MeliorGenerator<'c> {
 
     pub fn is_memref(&self, ty: &Type<'c>) -> bool {
         is_any_memref(*ty)
+    }
+
+    /// The `vx.owned_args` attribute of a `func.call_indirect` whose function takes `params`
+    /// after `skip` other arguments, such as a closure's environment: the arguments that the
+    /// function takes by value and frees.
+    pub(crate) fn owned_args_attr(
+        &self,
+        params: &[syntax::Type],
+        skip: usize,
+    ) -> Option<(melior::ir::Identifier<'c>, melior::ir::Attribute<'c>)> {
+        let owned: Vec<i32> = params
+            .iter()
+            .enumerate()
+            .filter(|(_, ty)| matches!(owned_tensor(ty), Some(None)))
+            .map(|(i, _)| i32::try_from(skip + i).expect("an argument number fits an i32"))
+            .collect();
+        (!owned.is_empty()).then(|| {
+            (
+                melior::ir::Identifier::new(self.context, "vx.owned_args"),
+                melior::ir::attribute::DenseI32ArrayAttribute::new(self.context, &owned).into(),
+            )
+        })
     }
 
     /// Whether the innermost `spawn` region runs on a `spirv64` topology.
@@ -1616,17 +1666,12 @@ impl<'c> MeliorGenerator<'c> {
                         melior::ir::attribute::StringAttribute::new(self.context, "private").into(),
                     ),
                 ]);
-            // `vx-c-abi` passes the struct arguments and results of an `extern` as C does.
-            if arg_tys
-                .iter()
-                .chain(&actual_ret_tys)
-                .any(|t| t.is_llvm_struct_type())
-            {
-                builder = builder.add_attributes(&[(
-                    melior::ir::Identifier::new(self.context, "vx.c_abi"),
-                    melior::ir::attribute::Attribute::unit(self.context),
-                )]);
-            }
+            // `vx-c-abi` passes the arguments and results of an `extern` as the C ABI of the
+            // target says.
+            builder = builder.add_attributes(&[(
+                melior::ir::Identifier::new(self.context, "vx.c_abi"),
+                melior::ir::attribute::Attribute::unit(self.context),
+            )]);
             if gets_device_pointer(ext.params.iter().map(|(_, t)| t)) {
                 builder = builder.add_attributes(&[(
                     melior::ir::Identifier::new(self.context, "vx.gets_device_pointer"),
@@ -2001,17 +2046,18 @@ impl<'c> MeliorGenerator<'c> {
                 melior::ir::Identifier::new(self.context, "vx.pub"),
                 melior::ir::Attribute::unit(self.context),
             ));
-            // `vx-c-abi` takes the struct parameters and result as a C caller passes them.
-            if arg_tys
-                .iter()
-                .chain(&actual_ret_tys)
-                .any(|t| t.is_llvm_struct_type())
-            {
-                func_attributes.push((
-                    melior::ir::Identifier::new(self.context, "vx.c_abi"),
-                    melior::ir::Attribute::unit(self.context),
-                ));
-            }
+            // `vx-c-abi` takes the parameters and result as a C caller passes them.
+            func_attributes.push((
+                melior::ir::Identifier::new(self.context, "vx.c_abi"),
+                melior::ir::Attribute::unit(self.context),
+            ));
+        }
+        // That pass gives a function with `vx.private` internal linkage.
+        if is_file_private(func) {
+            func_attributes.push((
+                melior::ir::Identifier::new(self.context, "vx.private"),
+                melior::ir::Attribute::unit(self.context),
+            ));
         }
 
         let func_op = melior::ir::operation::OperationBuilder::new("func.func", func_loc)
@@ -2269,6 +2315,21 @@ impl<'c> MeliorGenerator<'c> {
         Ok(block)
     }
 
+    /// Generate a block's last expression, then run the drops waiting for its value. A
+    /// statement inside the expression, in an `if` for example, must not run them.
+    pub(crate) fn generate_block_value(
+        &mut self,
+        expr: &Expr,
+        block: melior::ir::BlockRef<'c, 'c>,
+    ) -> Result<(Value<'c, 'c>, Type<'c>, melior::ir::BlockRef<'c, 'c>), LowerError> {
+        let waiting = std::mem::take(&mut self.queued_drops);
+        let generated = self.generate_expr(expr, block);
+        self.queued_drops.extend(waiting);
+        let (val, ty, block) = generated?;
+        let block = self.run_queued_drops(block)?;
+        Ok((val, ty, block))
+    }
+
     fn generate_statement_inner(
         &mut self,
         stmt: &Statement,
@@ -2377,6 +2438,19 @@ impl<'c> MeliorGenerator<'c> {
         }
     }
 
+    /// Generate an expression with its own expected type, then restore the caller's type.
+    pub(crate) fn generate_expr_with_expected_type(
+        &mut self,
+        expr: &Expr,
+        block: melior::ir::BlockRef<'c, 'c>,
+        expected_type: Option<Type<'c>>,
+    ) -> Result<(Value<'c, 'c>, Type<'c>, melior::ir::BlockRef<'c, 'c>), LowerError> {
+        let previous = std::mem::replace(&mut self.expected_type, expected_type);
+        let lowered = self.generate_expr(expr, block);
+        self.expected_type = previous;
+        lowered
+    }
+
     pub(crate) fn generate_expr(
         &mut self,
         expr: &Expr,
@@ -2399,22 +2473,41 @@ impl<'c> MeliorGenerator<'c> {
             // has no Vx-level definition to resolve -- it is a primitive, like `print`. Safe to
             // call; ending a process breaks no memory-safety property.
             //
-            // `panic(msg)` prints `panic: <msg>`, and `  at <file>:<line>` on the next line, to
-            // standard error first, as `eprintln!`. Then it aborts with an empty message, which
-            // prints nothing. A kernel cannot print, so there it only aborts.
+            // `panic(msg)` calls the runtime's `$vx_panic_at`, which prints `panic: <msg>` and
+            // `  at <file>:<line>` to standard error and stops the program. One call keeps the
+            // caller small enough to inline. The abort after it prints nothing. A kernel cannot
+            // print, so there it only aborts.
             Expr::FunctionCall(e) if syntax::is_abort_or_panic(e) => {
                 let mut block = block;
                 let mut abort_msg = "abort() called";
                 if e.name.as_ref() == "panic" {
                     abort_msg = "panic";
                     if !self.in_spawn {
-                        let print = Expr::Println(syntax::PrintlnExpr {
-                            args: syntax::panic_message(e),
-                            span: e.span,
-                            to_stderr: true,
-                            precisions: Vec::new(),
-                        });
-                        block = self.generate_expr(&print, block)?.2;
+                        let [msg, file, line] = &e.args[..] else {
+                            panic!("the checker gives each panic its file and line");
+                        };
+                        let (msg, msg_ty, b) = self.generate_expr(msg, block)?;
+                        let (file, file_ty, b) = self.generate_expr(file, b)?;
+                        let (line, line_ty, b) = self.generate_expr(line, b)?;
+                        block = b;
+                        let cold =
+                            melior::ir::Attribute::parse(self.context, "[\"noreturn\", \"cold\"]")
+                                .ok_or_else(|| {
+                                    LowerError::from("bad noreturn attribute".to_string())
+                                })?;
+                        let passthrough = melior::ir::Identifier::new(self.context, "passthrough");
+                        crate::codegen::lower::declare_runtime_void(
+                            self,
+                            syntax::PANIC_AT,
+                            &[msg_ty, file_ty, line_ty],
+                            &[(passthrough, cold)],
+                        )?;
+                        crate::codegen::lower::call_runtime_void_with(
+                            self,
+                            block,
+                            syntax::PANIC_AT,
+                            &[(msg, msg_ty), (file, file_ty), (line, line_ty)],
+                        )?;
                         abort_msg = "";
                     }
                 }
@@ -3474,7 +3567,7 @@ impl<'c> MeliorGenerator<'c> {
             syntax::Pattern::Wildcard
             | syntax::Pattern::Literal(_)
             | syntax::Pattern::EnumVariant { payload: None, .. } => {}
-            syntax::Pattern::Identifier(n) => {
+            syntax::Pattern::Identifier(n, _) => {
                 locals.push((n.clone(), scrutinee.cloned()));
             }
             syntax::Pattern::EnumVariant {
@@ -3484,7 +3577,7 @@ impl<'c> MeliorGenerator<'c> {
                 payload: Some(pats),
             } => {
                 for (position, pat) in pats.iter().enumerate() {
-                    let syntax::Pattern::Identifier(n) = pat else {
+                    let syntax::Pattern::Identifier(n, _) = pat else {
                         push_unknown_pattern_ast(pat, locals);
                         continue;
                     };
@@ -3604,16 +3697,15 @@ impl<'c> MeliorGenerator<'c> {
                 }
             }
             Expr::BinaryOp(b) => {
-                let Some(l) = self.infer_ast_type_in(&b.lhs, locals) else {
-                    return b.operand_ty.clone().map(syntax::Type::Scalar);
-                };
-                if matches!(l, syntax::Type::Tensor(..)) {
-                    return Some(l);
+                let l = self.infer_ast_type_in(&b.lhs, locals);
+                if matches!(l, Some(syntax::Type::Tensor(..) | syntax::Type::Simd(..))) {
+                    return l;
                 }
-                if let Some(r @ syntax::Type::Tensor(..)) = self.infer_ast_type_in(&b.rhs, locals) {
-                    return Some(r);
+                let r = self.infer_ast_type_in(&b.rhs, locals);
+                if matches!(r, Some(syntax::Type::Tensor(..) | syntax::Type::Simd(..))) {
+                    return r;
                 }
-                Some(l)
+                l.or_else(|| b.operand_ty.clone().map(syntax::Type::Scalar))
             }
             Expr::UnaryOp(u) => self.infer_ast_type_in(&u.expr, locals),
             Expr::RelationalOp(_) | Expr::LogicalOp(_) => {
@@ -3786,6 +3878,12 @@ impl<'c> MeliorGenerator<'c> {
                         }
                     }
                 }
+                if let Some((elem, lanes, _)) = crate::syntax::expr::builtin_splat_call(
+                    fc,
+                    self.functions.contains_key("splat"),
+                ) {
+                    return Some(syntax::Type::Simd(elem.clone(), lanes));
+                }
                 self.syntax_functions
                     .get(&fc.name)
                     .map(|decl| decl.return_type.clone())
@@ -3947,11 +4045,14 @@ impl<'c> MeliorGenerator<'c> {
             }
             _ => {
                 // A raw pointer is indexed through its value, so `&(*p).data[i]` loads `data`
-                // even when the element is wanted as a place.
-                let is_raw_ptr =
-                    matches!(self.infer_ast_type(expr), Some(syntax::Type::Pointer(..)));
+                // even when the element is wanted as a place. So is a tensor field, whose
+                // descriptor points at the buffer: `&s.t[1]` loads `s.t`.
+                let base_ty = self.infer_ast_type(expr);
+                let is_raw_ptr = matches!(base_ty, Some(syntax::Type::Pointer(..)));
+                let tensor_field = matches!(expr, Expr::MemberAccess(_))
+                    && matches!(base_ty, Some(syntax::Type::Tensor(..)));
                 let prev_lvalue = self.is_lvalue_context;
-                self.is_lvalue_context &= !is_raw_ptr;
+                self.is_lvalue_context &= !is_raw_ptr && !tensor_field;
                 let lowered = self.generate_expr(expr, block);
                 self.is_lvalue_context = prev_lvalue;
                 let (mut val, mut ty, block) = lowered.ok()?;
@@ -4138,6 +4239,14 @@ pub(crate) fn c_widening(ty: &syntax::Type) -> Option<&'static str> {
     }
 }
 
+/// Whether only the file of `func` can call it, so that it gets internal linkage: no other
+/// object file can link to it. `main` has no level, and C can call an `extern fn`.
+pub(crate) fn is_file_private(func: &syntax::Function) -> bool {
+    func.visibility == crate::gid::Visibility::Private
+        && !func.exported
+        && func.name.as_ref() != "main"
+}
+
 /// Whether an address space is on-chip scratch: shared memory or per-thread memory.
 pub(crate) fn on_chip(space: Option<crate::arch::AddressSpace>) -> bool {
     matches!(
@@ -4164,6 +4273,64 @@ mod tests {
         context.append_dialect_registry(&registry);
         context.load_all_available_dialects();
         context
+    }
+
+    #[test]
+    fn only_a_call_written_by_the_program_can_use_an_extern_named_splat() {
+        use crate::syntax::{ElementType::U32, Expr, FunctionCallExpr, NumberExpr, Span, Type};
+
+        let context = context();
+        let mut gen = MeliorGenerator::new(&context, String::new());
+        let vector = Type::Simd(U32, 4);
+        let scalar = Type::Scalar(U32);
+        let arg = Expr::Number(NumberExpr::new("5".into(), Some(U32), Span::default()));
+        let mut call = FunctionCallExpr::new(
+            "splat".into(),
+            Some(vec![vector.clone()]),
+            vec![arg],
+            Span::default(),
+        );
+        assert_eq!(
+            gen.infer_ast_type(&Expr::FunctionCall(call.clone())),
+            Some(vector.clone())
+        );
+        gen.functions
+            .insert("splat".into(), (gen.i32_ty, vec![gen.i32_ty]));
+        gen.extern_types.insert(
+            "splat".into(),
+            Type::Function(vec![scalar.clone()], Box::new(scalar.clone()), false),
+        );
+        assert_eq!(
+            gen.infer_ast_type(&Expr::FunctionCall(call.clone())),
+            Some(scalar)
+        );
+        call.by_the_compiler = true;
+        assert_eq!(gen.infer_ast_type(&Expr::FunctionCall(call)), Some(vector));
+    }
+
+    #[rstest::rstest]
+    #[case("scalar", "vector")]
+    #[case("vector", "unknown")]
+    #[case("unknown", "vector")]
+    fn a_vector_on_either_side_of_a_product_gives_its_type(#[case] lhs: &str, #[case] rhs: &str) {
+        use crate::syntax::{
+            BinaryOp, BinaryOpExpr, ElementType::U32, Expr, IdentifierExpr, Span, Type,
+        };
+
+        let context = context();
+        let mut gen = MeliorGenerator::new(&context, String::new());
+        let vector = Type::Simd(U32, 4);
+        gen.ast_env.insert("vector".into(), vector.clone());
+        gen.ast_env.insert("scalar".into(), Type::Scalar(U32));
+        let id = |name: &str| {
+            Box::new(Expr::Identifier(IdentifierExpr::new(
+                name.into(),
+                Span::default(),
+            )))
+        };
+        let mut product = BinaryOpExpr::new(id(lhs), BinaryOp::Mul, id(rhs), Span::default());
+        product.operand_ty = Some(U32);
+        assert_eq!(gen.infer_ast_type(&Expr::BinaryOp(product)), Some(vector));
     }
 
     /// Each scalar type that the generator builds is the type that MLIR reads from its spelling.

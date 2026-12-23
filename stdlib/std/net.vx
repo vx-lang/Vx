@@ -28,6 +28,7 @@ import core::result;
 import std::string;
 import std::sync::select;
 import std::vec;
+import core::marker;
 
 extern {
   /// The Rust core behind `lookup`.
@@ -98,18 +99,21 @@ extern {
 /// The right to open network connections and to bind network addresses. Only this file can
 /// make a `Network`, and a program gets one in its `Root` (`std::root`). A function that gets a
 /// `&Network` uses it during the call and cannot keep it.
-struct Network {
-  invariant true,
+pub struct Network {
+  // No other file can set this field, so no other file can make a `Network`.
+  private : PhantomData<Network>,
 }
 
 /// The network right of the program, for `std::root`. Only `std` can call it, because a second
 /// `Network` gives the right to code that did not get it.
 pkg unsafe fn network_of_the_program() -> Network {
-  return Network {};
+  return Network {
+    private : PhantomData<Network> {}
+  };
 }
 
 /// Why a network call did not work.
-enum NetError {
+pub enum NetError {
   // The `tasks` block of this task was cancelled while the call waited.
   Cancelled,
   // The address is not `host:port`, holds a NUL byte, or names a host that has no address.
@@ -175,8 +179,6 @@ pub fn count_or_error(status : i32, count : u64) -> Result<u64, NetError> {
 /// A NUL-terminated copy of an address, for the Rust core. A drop releases it.
 struct CAddress {
   ptr : *const i8,
-
-  invariant true,
 }
 
 impl CAddress {
@@ -201,8 +203,8 @@ impl Drop for CAddress {
 }
 
 /// An IP address: 4 bytes for IPv4, or 16 bytes for IPv6, in network order.
-struct IpAddress {
-  bytes : Vec<u8>,
+pub struct IpAddress {
+  pub get bytes : Vec<u8>,
 }
 
 impl IpAddress {
@@ -276,12 +278,12 @@ fn socket_address(ptr : *mut i8, peer : bool) -> Result<String, NetError> {
 }
 
 /// Why a connect did not work, and the local address that the system gave the socket for it.
-struct ConnectFailure {
-  error : NetError,
+pub struct ConnectFailure {
+  pub get error : NetError,
   // The local address, written as `TcpStream::local_addr` writes it, such as `127.0.0.1:43210`.
   // It is empty when the connect failed before the socket had an address, for example at a
   // failed bind.
-  local : String,
+  pub get local : String,
 }
 
 /// The text of the first `len` bytes of `buffer`.
@@ -347,10 +349,8 @@ fn failure_before_a_socket(error : NetError) -> Result<TcpStream, ConnectFailure
 /// A connected TCP socket, held by the Rust core behind an opaque pointer.
 ///
 /// Closed when it is dropped.
-struct TcpStream {
+pub struct TcpStream {
   ptr : *mut i8,
-
-  invariant true,
 }
 
 // The handle may move to another task. It is not `Sync`, because each method takes
@@ -618,10 +618,8 @@ impl Drop for TcpStream {
 }
 
 /// A bound UDP socket, held by the Rust core behind an opaque pointer.
-struct UdpSocket {
+pub struct UdpSocket {
   ptr : *mut i8,
-
-  invariant true,
 }
 
 // The handle may move to another task. It is not `Sync`, because each method takes
@@ -717,10 +715,8 @@ impl Drop for UdpSocket {
 }
 
 /// A listening TCP socket, held by the Rust core behind an opaque pointer.
-struct TcpListener {
+pub struct TcpListener {
   ptr : *mut i8,
-
-  invariant true,
 }
 
 // The handle may move to another task. It is not `Sync`, because each method takes
@@ -794,7 +790,7 @@ const NET_BUFFER_SIZE : i32 = 4096;
 
 /// A `TcpStream` with a buffer for reads, so that `read_line` reads many bytes per call of the
 /// system, not one.
-struct TcpBufReader {
+pub struct TcpBufReader {
   stream : TcpStream,
   buffer : Vec<u8>,
   // The next byte of `buffer` to give.
@@ -906,7 +902,7 @@ impl WaitSource for TcpBufReader {
 
 /// A `TcpStream` with a buffer for writes. Small writes go into the buffer, and `flush` sends them
 /// in one write. A drop flushes too, but it cannot report an error, so call `flush` first.
-struct TcpBufWriter {
+pub struct TcpBufWriter {
   stream : TcpStream,
   buffer : Vec<u8>,
   // The number of bytes in `buffer` that are not sent yet.
@@ -965,10 +961,8 @@ impl Drop for TcpBufWriter {
 
 /// A connected Unix-domain stream socket, held by the Rust core behind an opaque pointer. Its
 /// address is the path of a socket file. Closed when it is dropped.
-struct UnixStream {
+pub struct UnixStream {
   ptr : *mut i8,
-
-  invariant true,
 }
 
 // The handle may move to another task, as a `TcpStream` may.
@@ -1088,10 +1082,8 @@ impl Drop for UnixStream {
 
 /// A Unix-domain socket that waits for connections, held by the Rust core behind an opaque
 /// pointer. Closed when it is dropped. The socket file stays after the drop.
-struct UnixListener {
+pub struct UnixListener {
   ptr : *mut i8,
-
-  invariant true,
 }
 
 unsafe impl Send for UnixListener {}

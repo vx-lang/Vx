@@ -13,7 +13,7 @@
 
 use crate::hir::env::{BorrowRecord, RefProvenance};
 use crate::symbol::Symbol;
-use crate::syntax::Type;
+use crate::syntax::{LocalId, Type};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -39,6 +39,12 @@ pub(crate) struct BorrowCx {
     /// `TypeChecker::scopes` (pushed/popped together). Innermost is `.last()`; starts with one scope
     /// so a top-level `consume` always has a slot to mark.
     pub(crate) moved_vars: Vec<HashSet<String>>,
+    /// The fields in `moved_vars`, with the local of their variable, that moved with no note
+    /// to the drop bookkeeping: a field with nothing to drop. A new value for one needs no note.
+    pub(crate) moved_without_a_drop_note: HashSet<(LocalId, String)>,
+    /// True while the checker reads the field that a `match` tests and no arm binds a name.
+    /// The `match` then only reads the field, so a field with nothing to drop stays.
+    pub(crate) scrutinee_binds_nothing: bool,
     /// The bindings declared `mut`, one set per lexical scope, kept in step with `moved_vars`.
     /// Every other binding is read-only.
     pub(crate) mutable_vars: Vec<HashSet<String>>,
@@ -88,8 +94,13 @@ pub(crate) struct BorrowCx {
     /// The borrows that `r = v` ended, because `r` took a new value. Reset per function.
     pub(crate) ended_by_assignment: Vec<(Symbol, BorrowRecord)>,
     pub(crate) overwritten_on_branch: Option<Symbol>,
-    /// What each view variable (`let r = q[i]`) borrows. Reset per function.
-    pub(crate) views: HashMap<Symbol, crate::hir::check::views::View>,
+    /// What each view variable (`let r = q[i]`) borrows, one map per lexical scope, kept in step
+    /// with `moved_vars`.
+    pub(crate) views: Vec<HashMap<Symbol, crate::hir::check::views::View>>,
+    /// Tail summaries of `if` and `match` expressions, captured before each branch scope closes.
+    /// Every checked expression gets an entry, even when empty, so readers do not re-walk closed
+    /// scopes. Reset per function.
+    pub(crate) expr_tails: HashMap<crate::syntax::Span, crate::hir::check::views::ExprTailSummary>,
     /// The variables bound to a view of memory from a raw pointer (`tensor_view_1d`,
     /// `tensor_view_2d`), with where
     /// that pointer points. Reset per function.
@@ -97,29 +108,59 @@ pub(crate) struct BorrowCx {
     /// The variables bound to a view of memory from a `*const` pointer. Nothing can write
     /// through them. Reset per function.
     pub(crate) const_views: HashSet<Symbol>,
+    /// The `if`, `match` and `unsafe` blocks, by position, whose value points into one of their
+    /// own blocks. That block ends before any code uses the value.
+    pub(crate) values_into_their_own_blocks: HashSet<crate::syntax::Span>,
+    /// Each `&` variable that may point to a broadcast, or to a view made from one: `r` after
+    /// `let r = &b`. Reset per function.
+    pub(crate) refs_to_broadcasts: HashSet<LocalId>,
     /// The tensors each view-making `let` may be part of, keyed by the `let`'s position. The
     /// traffic count reads it after the `let`'s scope has closed.
     pub(crate) view_owners_by_let: HashMap<crate::syntax::Span, Vec<String>>,
+    /// Each variable that a `let` made a view, with the tensor that the view is of. The
+    /// variable may still hold the view after it gets a new tensor on one path. Reset per
+    /// function.
+    pub(crate) declared_views: HashMap<LocalId, String>,
     /// The calls whose arguments the checker is checking now, innermost last.
     pub(crate) held_by_calls: Vec<HeldByCall>,
     /// For each call whose operands the checker is checking now, innermost last: the
     /// variables that the call uses after the current operand. Those are the later arguments,
     /// the receiver and the function that the call calls.
     pub(crate) used_later_by_calls: Vec<HashSet<String>>,
+    /// Each `let` whose value is being checked, with the depth its variable will be held at. A
+    /// borrow made in a block inside the value, `if c { &mut x } else { .. }`, outlives that block.
+    /// The value holds what it borrows while the rest of it is checked.
+    pub(crate) pending_lets: Vec<(String, usize)>,
+    /// For each method call whose arguments the checker is checking now, innermost last: the
+    /// borrow of its receiver that lasts until the call runs, the name of the method, and
+    /// whether the method takes `&mut self`.
+    pub(crate) receiver_holds: Vec<(Symbol, BorrowRecord, String, bool)>,
+    /// The borrows that a written `&x` or `&mut x` made for a raw-pointer parameter of a call
+    /// whose arguments the checker is checking now. Two raw pointers may alias, so the later
+    /// arguments of the call may borrow `x` again.
+    pub(crate) pointer_arguments: Vec<(Symbol, BorrowRecord)>,
+    /// For each call or literal whose operands the checker is checking now, innermost last: its
+    /// receiver's borrow, and the borrows for the value of a `let` that its operands that name a
+    /// place (`&x`, `&mut x` or `x`) made so far. The check of the call or the literal compares
+    /// them, with a message that names it.
+    pub(crate) operand_borrows: Vec<Vec<(Symbol, BorrowRecord)>>,
+    /// Set while the checker checks an operand `&x` or `&mut x` of the call or literal at this
+    /// index of `operand_borrows`.
+    pub(crate) direct_operand_of: Option<usize>,
 }
 
 /// What a call uses after its arguments run, so an argument must not assign it. Each place is
-/// a variable, the index of its scope in `TypeChecker::scopes`, and a path in it.
+/// the name of a variable, its local, and a path in it.
 #[derive(Default, Clone)]
 pub(crate) struct HeldByCall {
     /// The place that the call runs on: `g[0]` in `g[0].push(..)`. For the index of a tensor,
     /// the tensor.
-    pub(crate) receiver: Option<(String, usize, Vec<String>)>,
+    pub(crate) receiver: Option<(String, LocalId, Vec<String>)>,
     /// True for the index of a tensor, which is not a call.
     pub(crate) is_index: bool,
     /// What the receiver and the earlier arguments borrow for the call, with no variable to
     /// hold the borrow: `v` in `show(v.get_ref(0), ..)`.
-    pub(crate) borrows: Vec<(String, usize, Vec<String>)>,
+    pub(crate) borrows: Vec<(String, LocalId, Vec<String>)>,
 }
 
 #[derive(Clone)]
@@ -194,6 +235,8 @@ pub(crate) struct LoopExits {
     /// `placement_order` when the loop starts. A task that a pass starts runs during the later
     /// passes too.
     pub(crate) order: usize,
+    /// The `transfer`s in the loop that copy a variable from before the loop (W1041).
+    pub(crate) transfers: Vec<crate::hir::check::repeated_transfers::TransferInLoop>,
 }
 
 /// How many borrows the `break` and `continue` statements gave the innermost loop so far.
@@ -216,6 +259,8 @@ impl Default for BorrowCx {
             skip_borrow_check: false,
             // One scope so `consume`'s `moved_vars.last_mut()` is always `Some` at top level.
             moved_vars: vec![HashSet::new()],
+            moved_without_a_drop_note: HashSet::new(),
+            scrutinee_binds_nothing: false,
             mutable_vars: vec![HashSet::new()],
             bound_behind_ref: vec![HashSet::new()],
             ref_provenance: HashMap::new(),
@@ -225,12 +270,21 @@ impl Default for BorrowCx {
             loop_exits: Vec::new(),
             loop_logs: Vec::new(),
             loops_outside_the_closure: 0,
-            views: HashMap::new(),
+            views: vec![HashMap::new()],
+            expr_tails: HashMap::new(),
             foreign_views: HashMap::new(),
             const_views: HashSet::new(),
+            values_into_their_own_blocks: HashSet::new(),
+            refs_to_broadcasts: HashSet::new(),
             view_owners_by_let: HashMap::new(),
+            declared_views: HashMap::new(),
             held_by_calls: Vec::new(),
             used_later_by_calls: Vec::new(),
+            pending_lets: Vec::new(),
+            receiver_holds: Vec::new(),
+            pointer_arguments: Vec::new(),
+            operand_borrows: Vec::new(),
+            direct_operand_of: None,
             shadowed: Vec::new(),
             borrowers_ever: HashMap::new(),
             drops: Default::default(),
@@ -576,6 +630,26 @@ impl BorrowCx {
             .any(|names| names.contains(name))
     }
 
+    /// A `let` starts: its value holds the borrows that it makes while the checker checks it.
+    /// Its variable will be held at `depth`.
+    pub(crate) fn start_let(&mut self, name: &str, depth: usize) {
+        self.pending_lets.push((name.to_string(), depth));
+    }
+
+    /// The checker checked the value of the innermost `let` that [`Self::start_let`] started.
+    pub(crate) fn end_let(&mut self) {
+        self.pending_lets.pop();
+    }
+
+    /// Whether the value of a `let` that the checker checks now holds `record`. The variable of
+    /// the `let` is not declared yet, but its value is in use until the `let` ends.
+    pub(crate) fn held_by_pending_let(&self, record: &BorrowRecord) -> bool {
+        record
+            .borrower_name
+            .as_deref()
+            .is_some_and(|holder| self.pending_lets.iter().any(|(p, _)| p == holder))
+    }
+
     /// NLL dead-borrow cleanup for `base`. Private — folded into `live_borrows` so it is never skipped.
     fn sweep(&mut self, base: &str) {
         let Some(borrows) = self.active_borrows.get(base) else {
@@ -584,6 +658,7 @@ impl BorrowCx {
         let dead: Vec<bool> = borrows
             .iter()
             .map(|b| match (&b.borrower_name, b.carried_from) {
+                _ if self.held_by_pending_let(b) => false,
                 (Some(borrower), _) if self.used_later_in_a_call(borrower) => false,
                 (Some(borrower), Some(root)) => !self.carried_borrow_live(borrower, root),
                 (Some(borrower), None) => match self.hidden_borrower(borrower, b.scope_depth) {
@@ -600,6 +675,16 @@ impl BorrowCx {
         if let Some(borrows) = self.active_borrows.get_mut(base) {
             borrows.retain(|_| !dead.next().unwrap_or(false));
         }
+    }
+
+    /// Each borrow that `holder` holds, with the variable it borrows.
+    pub(crate) fn records_held_by(&self, holder: &str) -> Vec<(Symbol, BorrowRecord)> {
+        self.active_borrows
+            .iter()
+            .flat_map(|(base, records)| records.iter().map(move |r| (base, r)))
+            .filter(|(_, r)| r.borrower_name.as_deref() == Some(holder))
+            .map(|(base, r)| (base.clone(), r.clone()))
+            .collect()
     }
 
     /// Each variable `borrower` holds a borrow of, with the path inside it: what `rq` points
@@ -734,6 +819,16 @@ impl BorrowCx {
         }
     }
 
+    /// Makes every borrow that `holder` holds a `&mut` one: the hold of a task that changes what
+    /// it borrows with atomic operations.
+    pub(crate) fn make_borrows_mut(&mut self, holder: &str) {
+        for r in self.active_borrows.values_mut().flatten() {
+            if r.borrower_name.as_deref() == Some(holder) {
+                r.is_mut = true;
+            }
+        }
+    }
+
     /// `to` may point where anything that `from` reaches points: `to` holds every borrow that
     /// `from` holds, and every borrow that a variable `from` borrows holds, and so on. After
     /// `let x = it.next()`, `x` holds the borrow of the vector that `it` holds.
@@ -751,6 +846,25 @@ impl BorrowCx {
         from: &str,
         to: Option<&str>,
         scope_depth: usize,
+    ) -> Vec<String> {
+        self.copy_borrows_through_impl(from, to, scope_depth, false)
+    }
+
+    pub(crate) fn copy_borrows_through_to_coarsened(
+        &mut self,
+        from: &str,
+        to: Option<&str>,
+        scope_depth: usize,
+    ) -> Vec<String> {
+        self.copy_borrows_through_impl(from, to, scope_depth, true)
+    }
+
+    fn copy_borrows_through_impl(
+        &mut self,
+        from: &str,
+        to: Option<&str>,
+        scope_depth: usize,
+        coarsen: bool,
     ) -> Vec<String> {
         let field_value = to.is_some_and(|name| self.is_field_value(name));
         let mut reached: Vec<String> = Vec::new();
@@ -784,16 +898,21 @@ impl BorrowCx {
             // Two variables `from` reaches can hold one borrow. `to` gets one copy of it.
             let mut copies: Vec<BorrowRecord> = Vec::new();
             for r in records.iter().filter(|r| held_by_reached(r)) {
+                let mut path = r.path.clone();
+                if coarsen {
+                    crate::hir::places::push_whole(&mut path);
+                }
                 let same = |c: &BorrowRecord| {
                     c.borrower_name.as_deref() == to
                         && c.scope_depth == scope_depth
                         && c.is_mut == r.is_mut
-                        && c.path == r.path
+                        && c.path == path
                 };
                 if (field_value || !records.iter().any(same)) && !copies.iter().any(same) {
                     copies.push(BorrowRecord {
                         borrower_name: to.map(str::to_string),
                         scope_depth,
+                        path,
                         carried_from: None,
                         ..r.clone()
                     });
@@ -1065,6 +1184,24 @@ impl BorrowCx {
         }
     }
 
+    /// Mark borrows on `base` added by the current call for `call_target` as inexact (`[*]`).
+    /// A call that returns a reference can offset or index inside its argument without recording
+    /// that inner offset in the borrow path.
+    pub(crate) fn coarsen_new_borrows(
+        &mut self,
+        base: &str,
+        prev: &[BorrowRecord],
+        call_target: Option<&str>,
+    ) {
+        if let Some(list) = self.active_borrows.get_mut(base) {
+            for r in list.iter_mut() {
+                if !prev.contains(r) && r.borrower_name.as_deref() == call_target {
+                    crate::hir::places::push_whole(&mut r.path);
+                }
+            }
+        }
+    }
+
     /// [`Self::added_since`], counting copies: a record that is now in the table twice, and was
     /// once before, was added once.
     pub(crate) fn added_copies_since(
@@ -1261,6 +1398,69 @@ impl BorrowCx {
             list.remove(at);
             if list.is_empty() {
                 self.active_borrows.remove(&base);
+            }
+        }
+    }
+
+    /// The method call that holds `record`, a borrow of `base`, for its arguments, with
+    /// whether the method takes `&mut self`.
+    pub(crate) fn receiver_hold(&self, base: &str, record: &BorrowRecord) -> Option<(&str, bool)> {
+        self.receiver_holds
+            .iter()
+            .rev()
+            .find(|(b, r, ..)| b.as_ref() == base && r == record)
+            .map(|(_, _, method, is_mut)| (method.as_str(), *is_mut))
+    }
+
+    /// Whether an earlier operand of the call or literal at `call` in [`Self::operand_borrows`]
+    /// made `record`, a borrow of `base`.
+    pub(crate) fn made_by_an_operand_of(
+        &self,
+        call: Option<usize>,
+        base: &str,
+        record: &BorrowRecord,
+    ) -> bool {
+        call.and_then(|k| self.operand_borrows.get(k))
+            .is_some_and(|made| made.iter().any(|(b, r)| b.as_ref() == base && r == record))
+    }
+
+    /// Whether an operand of a call or a literal that the checker checks now made `record`, a
+    /// borrow of `base`. Such a `&mut` waits for its call (A2).
+    pub(crate) fn made_by_an_open_operand(&self, base: &str, record: &BorrowRecord) -> bool {
+        self.operand_borrows
+            .iter()
+            .flatten()
+            .any(|(b, r)| b.as_ref() == base && r == record)
+    }
+
+    /// Each borrow that the value of a `let` holds while the checker checks it.
+    pub(crate) fn held_by_pending_lets(&self) -> Vec<(Symbol, BorrowRecord)> {
+        if self.pending_lets.is_empty() {
+            return Vec::new();
+        }
+        self.active_borrows
+            .iter()
+            .flat_map(|(base, records)| records.iter().map(move |r| (base, r)))
+            .filter(|(_, r)| self.held_by_pending_let(r))
+            .map(|(base, r)| (base.clone(), r.clone()))
+            .collect()
+    }
+
+    /// Whether `record`, a borrow of `base`, is in [`Self::pointer_arguments`].
+    pub(crate) fn is_pointer_argument(&self, base: &str, record: &BorrowRecord) -> bool {
+        self.pointer_arguments
+            .iter()
+            .any(|(b, r)| b.as_ref() == base && r == record)
+    }
+
+    /// Drop one copy of `record` from `base`, if `base` still has one.
+    pub(crate) fn forget_one_copy_if_present(&mut self, base: &Symbol, record: &BorrowRecord) {
+        if let Some(list) = self.active_borrows.get_mut(base) {
+            if let Some(at) = list.iter().rposition(|r| r == record) {
+                list.remove(at);
+            }
+            if list.is_empty() {
+                self.active_borrows.remove(base);
             }
         }
     }

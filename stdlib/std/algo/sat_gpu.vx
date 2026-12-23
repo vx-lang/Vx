@@ -22,7 +22,9 @@ import std::vec;
 /// Adds to `count[0]` the number of clauses that `values` makes false, with one lane for each
 /// clause. `words` is a view of `Solver::clause_words`, and `starts` holds `Solver::clause_starts`.
 /// `values[v - 1]` is 1 when variable `v` is true, and 0 when it is false.
-pub fn count_false_clauses<M : Memory>(words : &Tensor<i32, [?], Memory::M>, starts : &Tensor<i32, [?], Memory::M>, values : &Tensor<i32, [?], Memory::M>, count : &Tensor<i32, [?], Memory::M>) -> void {
+pub fn count_false_clauses<M : Memory>(words : &Tensor<i32, [?], Memory::M>, starts : &Tensor<i32, [?], Memory::M>, values : &Tensor<i32, [?], Memory::M>, count : &Tensor<i32, [?], Memory::M>) -> void
+ensures atomic(count)
+{
   let n = starts.len();
   if n == 0 {
     return;
@@ -87,7 +89,7 @@ const WALK_UNSAT : i32 = 20;
 /// value at the best point of all walkers: the point with the fewest false clauses. Kissat does the
 /// same with one walker on the CPU. Local search cannot show that a formula has no solution, so a
 /// walk changes only the order of the search. The LRAT proof does not change.
-struct WalkSolver {
+pub struct WalkSolver {
   walkers : i32,
   flips : i32,
   walks : i32,
@@ -121,7 +123,7 @@ struct WalkFormula {
 
 // A walk: the number of false clauses at its start and at its best point, the value of each
 // variable at the best point (1 or 0), and the number of walkers.
-struct WalkResult {
+pub struct WalkResult {
   start : i32,
   fewest : i32,
   values : Vec<i32>,

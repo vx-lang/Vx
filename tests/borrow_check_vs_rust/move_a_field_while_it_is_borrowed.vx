@@ -1,0 +1,26 @@
+// The program moves a vector field of a struct into a call while a `&` borrow of that field is
+// still in use.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/borrowck-field-sensitivity.rs.
+//
+// RUST: E0505
+// VX: E4007
+import std::vec;
+
+struct A {
+  a : i64,
+  b : Vec<i64>,
+}
+
+fn take(b : Vec<i64>) -> i32 {
+  return b.len();
+}
+
+fn main() -> i32 {
+  let x = A {
+    a : 1i64, b : Vec<i64>::new()
+  };
+  let p = &x.b;
+  let n = take(x.b);
+  println!("{} {} {}", n, p.len(), x.a);
+  return 0;
+}

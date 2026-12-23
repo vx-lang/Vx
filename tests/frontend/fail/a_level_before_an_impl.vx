@@ -1,0 +1,18 @@
+// RUN: not vxc %s 2>&1 | FileCheck %s
+//
+// An inherent impl takes no level. Each of its methods has its own.
+
+struct Point {
+  x : i32,
+}
+
+pub impl Point {
+  fn zero() -> i32 {
+    return 0;
+  }
+}
+// CHECK: Error at {{.*}}a_level_before_an_impl.vx:9:1: an inherent impl takes no level. Write the level on each of its methods, as in `pub fn`
+
+fn main() -> i32 {
+  return 0;
+}

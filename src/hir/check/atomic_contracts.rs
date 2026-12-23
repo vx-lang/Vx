@@ -327,8 +327,9 @@ impl crate::hir::TypeChecker<'_> {
     }
 
     /// E8007 for the atomic clauses of `f`: each one names a `&` tensor parameter, and the body
-    /// uses that tensor only in atomic operations. An atomic operation is an `mlir!` block whose
-    /// clauses name the tensor, or a call whose callee has a clause for that argument.
+    /// uses that tensor only in atomic operations and size queries (`t.len()`, `t.extent(i)`). An
+    /// atomic operation is an `mlir!` block whose clauses name the tensor, or a call whose callee
+    /// has a clause for that argument.
     pub(crate) fn check_atomic_contract(&mut self, f: &Function) {
         if self.speculating || !f.ensures.iter().any(is_access_clause) {
             return;
@@ -394,7 +395,8 @@ impl crate::hir::TypeChecker<'_> {
                 format!(
                     "`{}` says `atomic({name})`, so it may use `{name}` only in an atomic \
                      operation: an `mlir!` block with `ensures : [atomic({name})]`, or a call to a \
-                     function that says `atomic` for that argument",
+                     function that says `atomic` for that argument. It may also ask for the size \
+                     of `{name}`",
                     shown
                 ),
                 at,
@@ -553,6 +555,62 @@ impl crate::hir::TypeChecker<'_> {
             });
         for clause in f.ensures.iter().filter(|e| is_writes_nothing(e)) {
             self.check_writes_nothing(f, &shown, clause.span());
+        }
+    }
+
+    /// The parameters that the function `name` names in an `atomic` clause. A function that the
+    /// checker does not know names none.
+    pub(crate) fn atomic_params_of(&self, name: &str) -> Vec<usize> {
+        if let Some(f) = self.env.syntax_functions.get(name) {
+            return atomic_params(f);
+        }
+        if let Some((f, _)) = self.env.generic_functions.get(name) {
+            return atomic_params(f);
+        }
+        // Only the name of an instance of a generic function has a `$`.
+        if !name.contains('$') {
+            return Vec::new();
+        }
+        self.mono
+            .functions
+            .iter()
+            .find(|(f, _)| f.name.as_ref() == name)
+            .map_or_else(Vec::new, |(f, _)| atomic_params(f))
+    }
+
+    /// E8021 for each `&` tensor parameter that the body of `f` changes with an atomic
+    /// operation, when `f` has no `atomic` clause for it. A task sees what a call does to a
+    /// tensor only in the signature of the function, so the signature must say it.
+    pub(crate) fn check_atomic_clause_needed(&mut self, f: &Function) {
+        if self.speculating {
+            return;
+        }
+        let named: HashSet<&str> = f.ensures.iter().filter_map(atomic_name).collect();
+        let names: HashSet<String> = f
+            .params
+            .iter()
+            .filter(|(p, ty)| shared_tensor(ty) && !named.contains(p.as_ref()))
+            .map(|(p, _)| p.to_string())
+            .collect();
+        if names.is_empty() {
+            return;
+        }
+        let uses = atomic_uses(&f.body, &names, &|name| self.atomic_params_of(name));
+        let shown = shown_function(&f.name, |t| self.env.generic_functions.contains_key(t));
+        let mut reported = HashSet::new();
+        for (name, at) in uses {
+            if !reported.insert(name.clone()) {
+                continue;
+            }
+            let message = format!(
+                "`{shown}` changes `{name}` with an atomic operation, but its signature does not \
+                 say so. Add `ensures atomic({name})` to `{shown}`. A task reads that clause to \
+                 see that a call changes `{name}`, and then `{shown}` may use `{name}` only in \
+                 atomic operations"
+            );
+            let span = (at != Span::default()).then(|| SourceSpan::from_ast_span(&at));
+            self.errors
+                .error_with_code(DiagnosticCode::E8021, message, span);
         }
     }
 
@@ -803,13 +861,13 @@ impl crate::hir::TypeChecker<'_> {
     }
 }
 
-/// Each use of a name in `names` that is not an atomic operation, with where it is.
-fn non_atomic_uses(
+/// The identifiers that an atomic operation in `body` passes, by address in the tree: an
+/// `mlir!` input that a clause of its block names, or an argument that the called function's
+/// `atomic` clause names. `atomic_params` gives the parameters that a called function names.
+fn atomic_operands(
     body: &[Statement],
-    names: &HashSet<String>,
-    contracts: &HashMap<String, Vec<usize>>,
-) -> Vec<(String, Span)> {
-    // The identifiers that an atomic operation passes, by address in the tree.
+    atomic_params: &dyn Fn(&str) -> Vec<usize>,
+) -> HashSet<*const Expr> {
     let mut atomic: HashSet<*const Expr> = HashSet::new();
     let mark = |e: &Expr, atomic: &mut HashSet<*const Expr>| match e {
         Expr::Identifier(_) => {
@@ -830,20 +888,66 @@ fn non_atomic_uses(
             }
         }
         Expr::FunctionCall(fc) => {
-            if let Some(params) = contracts.get(fc.name.as_ref()) {
-                for &i in params {
-                    if let Some(arg) = fc.args.get(i).filter(|a| passed_tensor(a).is_some()) {
-                        mark(arg, &mut atomic);
-                    }
+            for i in atomic_params(fc.name.as_ref()) {
+                if let Some(arg) = fc.args.get(i).filter(|a| passed_tensor(a).is_some()) {
+                    mark(arg, &mut atomic);
                 }
             }
         }
         _ => {}
     });
+    atomic
+}
+
+/// The tensors whose size `body` asks for, `t.len()` or `t.extent(i)`, by address in the tree.
+/// A size query reads no element.
+fn size_queries(body: &[Statement]) -> HashSet<*const Expr> {
+    let mut queries = HashSet::new();
+    crate::syntax::visit_exprs(body, &mut |e| {
+        if let Expr::MethodCall(mc) = e {
+            if matches!(mc.method_name.as_ref(), "len" | "extent")
+                && matches!(*mc.base, Expr::Identifier(_))
+            {
+                queries.insert(&*mc.base as *const Expr);
+            }
+        }
+    });
+    queries
+}
+
+/// Each use of a name in `names` that is not an atomic operation or a size query, with where it
+/// is.
+fn non_atomic_uses(
+    body: &[Statement],
+    names: &HashSet<String>,
+    contracts: &HashMap<String, Vec<usize>>,
+) -> Vec<(String, Span)> {
+    let mut atomic = atomic_operands(body, &|name| {
+        contracts.get(name).cloned().unwrap_or_default()
+    });
+    atomic.extend(size_queries(body));
     let mut uses = Vec::new();
     crate::syntax::visit_exprs(body, &mut |e| {
         if let Expr::Identifier(id) = e {
             if names.contains(id.name.as_ref()) && !atomic.contains(&(e as *const Expr)) {
+                uses.push((id.name.as_ref().to_string(), id.span));
+            }
+        }
+    });
+    uses
+}
+
+/// Each use of a name in `names` that is an atomic operation, with where it is.
+fn atomic_uses(
+    body: &[Statement],
+    names: &HashSet<String>,
+    atomic_params: &dyn Fn(&str) -> Vec<usize>,
+) -> Vec<(String, Span)> {
+    let atomic = atomic_operands(body, atomic_params);
+    let mut uses = Vec::new();
+    crate::syntax::visit_exprs(body, &mut |e| {
+        if let Expr::Identifier(id) = e {
+            if names.contains(id.name.as_ref()) && atomic.contains(&(e as *const Expr)) {
                 uses.push((id.name.as_ref().to_string(), id.span));
             }
         }

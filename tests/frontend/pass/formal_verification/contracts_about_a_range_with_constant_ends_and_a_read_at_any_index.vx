@@ -1,0 +1,85 @@
+//===- contracts_about_a_range_with_constant_ends_and_a_read_at_any_index.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc -j 2 %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: 7 9 5 1140 5
+//
+// A fact `range(0, 256).all(..)` gives the prover one fact for each number from 0 to 255. Each
+// function here reads an element `f[j]` whose index is not a constant, and the range bounds it.
+// The fact comes from:
+// - `from_a_requires`: a `requires`.
+// - `from_a_returned_tensor`: the `ensures` of a call whose result goes into a variable.
+// - `from_an_assert`: an `assert`.
+// - `sum_of_all`: a `requires`, which each pass of a loop reads.
+// - `after_a_write`: a `requires`, after a write of a value that keeps the range.
+
+import core::convert;
+import core::iter;
+
+fn from_a_requires(f : &Tensor<i16, [256]>, j : usize) -> i16
+requires j < 256
+requires range(0, 256).all(| i : i64 | f[i as usize] < 10i16)
+ensures return < 10i16 {
+  return f[j];
+}
+
+// Element i is i % 10.
+fn below_10() -> Tensor<i16, [256]>
+ensures range(0, 256).all(| i : i64 | 0i16 <= return[i as usize] && return[i as usize] < 10i16) {
+  let mut f : Tensor<i16, [256]> = Tensor<i16, [256]>::new();
+  for i in 0..256
+  invariant range(0, i as i64).all(| x : i64 | 0i16 <= f[x as usize] && f[x as usize] < 10i16) {
+    f[i] = (i % 10) as i16;
+  }
+  return f;
+}
+
+fn from_a_returned_tensor(j : usize) -> i16
+requires j < 256
+ensures return < 10i16 {
+  let f = below_10();
+  return f[j];
+}
+
+fn from_an_assert(f : &Tensor<i16, [256]>, j : usize) -> i16
+requires j < 256
+ensures return < 10i16 {
+  assert(range(0, 256).all(| i : i64 | f[i as usize] < 10i16));
+  return f[j];
+}
+
+
+fn sum_of_all(f : &Tensor<i16, [256]>) -> i32
+requires range(0, 256).all(| i : i64 | 0i16 <= f[i as usize] && f[i as usize] < 10i16)
+ensures return <= 2304i32 {
+  let mut sum = 0i32;
+  for i in 0..256
+  invariant 0i32 <= sum && sum <= 9i32 * (i as i32) {
+    sum = sum + i32::from(f[i]);
+  }
+  return sum;
+}
+
+fn after_a_write(f : &mut Tensor<i16, [256]>, j : usize) -> i16
+requires j < 256
+requires range(0, 256).all(| i : i64 | f[i as usize] < 10i16)
+ensures return < 10i16 {
+  f[3] = 5i16;
+  return f[j];
+}
+
+fn main() -> i32 {
+  let f = below_10();
+  let a = from_a_requires(&f, 17);
+  let c = from_a_returned_tensor(19);
+  let d = from_an_assert(&f, 255);
+  let mut g = below_10();
+  let e = after_a_write(&mut g, 3);
+  println!("{} {} {} {} {}", a, c, d, sum_of_all(&f), e);
+  return 0;
+}

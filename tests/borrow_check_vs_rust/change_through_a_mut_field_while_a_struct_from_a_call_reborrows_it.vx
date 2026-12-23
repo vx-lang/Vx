@@ -1,0 +1,26 @@
+// A struct holds a `&mut` reference to `x`. A call returns a second struct that reborrows the same
+// reference. The program writes through the first struct, then through the second.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/borrowck-assign-to-andmut-in-borrowed-loc.rs.
+//
+// RUST: E0503, E0506
+// VX: E4002
+struct S {
+  pointer : &mut i64,
+}
+
+fn copy_borrowed_ptr(p : &mut S) -> S {
+  return S {
+    pointer : &mut *p.pointer
+  };
+}
+
+fn main() -> i32 {
+  let mut x = 1i64;
+  let mut y = S {
+    pointer : &mut x
+  };
+  let z = copy_borrowed_ptr(&mut y);
+  *y.pointer += 1i64;
+  *z.pointer += 1i64;
+  return 0;
+}

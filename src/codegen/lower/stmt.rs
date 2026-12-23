@@ -194,6 +194,7 @@ impl<'c> LowerToMelior<'c> for LetDeclStmt {
         block: melior::ir::BlockRef<'c, 'c>,
     ) -> Self::Output {
         let LetDeclStmt {
+            local: _,
             name,
             is_mut,
             ty_ann,
@@ -1051,7 +1052,12 @@ impl<'c> LowerToMelior<'c> for AssignStmt {
         }
 
         let mut expected_ty = None;
-        if let Expr::Identifier(IdentifierExpr { name, span: _ }) = lhs {
+        if let Expr::Identifier(IdentifierExpr {
+            local: _,
+            name,
+            span: _,
+        }) = lhs
+        {
             if let Some((_, mem_ty)) = gen.env.get(name) {
                 if is_any_memref(*mem_ty) {
                     expected_ty = Some(
@@ -1163,7 +1169,12 @@ impl<'c> LowerToMelior<'c> for AssignStmt {
 
         // The old value's drops run now that the new value is computed, before it is stored.
         let block = gen.run_value_drops(block)?;
-        if let Expr::Identifier(IdentifierExpr { name, span: _ }) = lhs {
+        if let Expr::Identifier(IdentifierExpr {
+            local: _,
+            name,
+            span: _,
+        }) = lhs
+        {
             if let Some((mem_val, mem_ty)) = gen.env.get(name).cloned() {
                 if is_any_memref(mem_ty) {
                     let mut store_val = rhs_val;
@@ -1372,6 +1383,7 @@ impl<'c> LowerToMelior<'c> for AssignStmt {
         }) = lhs
         {
             if let Expr::Identifier(IdentifierExpr {
+                local: _,
                 name: base_name,
                 span: _,
             }) = &**base
@@ -1546,7 +1558,24 @@ impl<'c> LowerToMelior<'c> for CompoundAssignStmt {
             rhs,
             span,
             operand_ty,
+            in_place,
         } = self;
+        // `t op= x` on a whole tensor writes into the elements of `t`, as the checker chose.
+        if *in_place {
+            let assign = AssignStmt {
+                lhs: lhs.clone(),
+                rhs: Expr::BinaryOp(syntax::BinaryOpExpr {
+                    lhs: Box::new(lhs.clone()),
+                    op: op.clone(),
+                    rhs: Box::new(rhs.clone()),
+                    span: *span,
+                    operand_ty: operand_ty.clone(),
+                }),
+                span: *span,
+                in_place: true,
+            };
+            return assign.lower(gen, block);
+        }
         // `(*v.index_mut(i)).n op= x`, from `v[i].n op= x`: the call runs once, and the field
         // is read and written at the address that it gives.
         let mut block = block;
@@ -1569,8 +1598,13 @@ impl<'c> LowerToMelior<'c> for CompoundAssignStmt {
             }
             _ => false,
         };
+        // `t += u` on a whole tensor is `t = t + u`: the operator makes a loop over the elements.
+        let whole_tensor = matches!(lhs, Expr::Identifier(_))
+            && matches!(gen.infer_ast_type(lhs), Some(syntax::Type::Tensor(_, dims, _)) if !dims.is_empty());
         if field_place.is_none()
-            && (matches!(lhs, Expr::Dereference(_) | Expr::MemberAccess(_)) || through_raw_pointer)
+            && (matches!(lhs, Expr::Dereference(_) | Expr::MemberAccess(_))
+                || through_raw_pointer
+                || whole_tensor)
         {
             let assign = AssignStmt {
                 lhs: lhs.clone(),
@@ -1659,7 +1693,12 @@ impl<'c> LowerToMelior<'c> for CompoundAssignStmt {
             }
         };
 
-        if let Expr::Identifier(IdentifierExpr { name, span: _ }) = lhs {
+        if let Expr::Identifier(IdentifierExpr {
+            local: _,
+            name,
+            span: _,
+        }) = lhs
+        {
             if let Some((mem_val, mem_ty)) = gen.env.get(name).cloned() {
                 if is_any_memref(mem_ty) {
                     let store_op = OperationBuilder::new("memref.store", gen.loc())

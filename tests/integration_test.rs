@@ -18,6 +18,7 @@ mod integration_test {
     mod assert_codegen_test;
     mod basic_integration;
     mod benchmarks_report_metrics;
+    mod borrow_check_vs_rust;
     mod borrow_test;
     mod build_commit_in_the_version;
     mod codegen_determinism;
@@ -40,6 +41,7 @@ mod integration_test {
     mod differential_pairs_hold;
     mod editor_modes_have_lexer_keywords;
     mod emit_exe_writes_a_program;
+    mod emit_mlir_writes_to_stdout;
     mod emit_obj_produces_objects;
     mod entry_block_allocas_test;
     mod flat_codegen_differential;
@@ -48,6 +50,7 @@ mod integration_test {
     mod fuzz;
     mod gemm_plan_test;
     mod graph_workload_test;
+    mod host_fallback_test;
     mod kernel_launch_test;
     mod library_model_check;
     mod lint_test;
@@ -85,6 +88,9 @@ mod integration_test {
     // Linux only: it reads the dynamic section of an ELF library.
     #[cfg(target_os = "linux")]
     mod solver_library_needs_libvx_std_core_by_name;
+    // Only Linux x86-64 builds the library for a CPU that is not this machine.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    mod solver_library_uses_no_avx_512;
     mod solver_policy_test;
     mod solver_questions_of_raw_pointer_writes;
     mod solvers_agree_on_random_queries;
@@ -100,6 +106,7 @@ mod integration_test {
     mod two_kernel_libraries_in_one_process;
     mod view_copy_test;
     mod vx_api_diff;
+    mod vxc_uses_mimalloc;
     mod wire_test;
     mod working_set_peak_test;
 }

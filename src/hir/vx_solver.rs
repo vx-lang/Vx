@@ -447,6 +447,17 @@ impl Session {
         Ok(answer)
     }
 
+    /// `check` with no cache, so that each call searches. A benchmark of the prover times it.
+    #[cfg(test)]
+    pub(crate) fn check_uncached(
+        &mut self,
+        earlier: &str,
+        commands: &str,
+    ) -> Result<Answer, String> {
+        self.steps = 0;
+        Ok(self.check_now(earlier, commands)?.to_answer())
+    }
+
     /// The steps that the solver took for the last `check`, as its step limit counts them: 0 when
     /// the answer came from the cache.
     pub fn steps(&self) -> u64 {
@@ -462,8 +473,8 @@ impl Session {
         };
         let query = smt_check::Query::parse(&format!("{earlier}(push 1)\n{commands}"))
             .map_err(|e| format!("vxc could not read its own query: {e}"))?;
-        let names: Vec<String> = query.names().map(|n| format!("|{n}|")).collect();
-        // A query with no names asks for no values.
+        let names = query.value_terms();
+        // A query with no names and no applications asks for no values.
         let get_value = if names.is_empty() {
             String::new()
         } else {

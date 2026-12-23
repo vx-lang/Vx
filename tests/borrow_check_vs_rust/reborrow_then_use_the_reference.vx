@@ -1,0 +1,14 @@
+// A reborrow of a `&mut` ends at its last use, and then the program writes through the first
+// reference again.
+//
+// RUST: accepts
+// VX: accepts
+fn main() -> i32 {
+  let mut x = 1i64;
+  let m = &mut x;
+  let n = &mut *m;
+  *n = 2i64;
+  *m = 3i64;
+  println!("{}", x);
+  return 0;
+}

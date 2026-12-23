@@ -27,16 +27,22 @@ pub(crate) enum ThreadTrait {
 }
 
 impl ThreadTrait {
-    pub(crate) fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "Send" => Some(Self::Send),
-            "Sync" => Some(Self::Sync),
-            "Owned" => Some(Self::Owned),
-            _ => None,
-        }
+    pub(crate) const ALL: [Self; 3] = [Self::Send, Self::Sync, Self::Owned];
+
+    pub(crate) fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|&t| t == self)
+            .expect("every ThreadTrait is in ALL")
     }
 
-    fn name(self) -> &'static str {
+    pub(crate) fn is_plain_name(name: &str) -> bool {
+        Self::ALL.iter().any(|t| t.name() == name)
+    }
+
+    /// The name that `core::marker` declares. When a program declares the same name, the
+    /// library's trait gets a new name: see `GlobalAstEnv::thread_trait_name`.
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Send => "Send",
             Self::Sync => "Sync",
@@ -157,6 +163,15 @@ impl<'a> TypeChecker<'a> {
                 "'{ty}' is never `Sync`: code can write its value through a shared reference"
             ));
         }
+        // Two tasks that share a closure can call it at the same time (S4).
+        if which == ThreadTrait::Sync {
+            if let Some(capture) = self.capture_that_a_closure_call_can_write(name) {
+                return Some(format!(
+                    "a call of the closure can write `{capture}`, a value that it captures, so \
+                     two tasks cannot call it at the same time"
+                ));
+            }
+        }
         for (field, held) in self.held_types(name, args) {
             if let Some(inner) = self.thread_trait_fails(&held, which, visiting) {
                 return Some(format!("{field} of '{ty}' has type '{held}', and {inner}"));
@@ -181,7 +196,7 @@ impl<'a> TypeChecker<'a> {
         let blocks = self
             .env
             .impls
-            .get(which.name())
+            .get(self.env.thread_trait_name(which))
             .cloned()
             .unwrap_or_default();
         let mut verdict = None;
@@ -199,14 +214,15 @@ impl<'a> TypeChecker<'a> {
                     continue;
                 };
                 for b in bounds {
-                    let why = match ThreadTrait::from_name(&b.trait_name) {
+                    let why = match self.env.thread_trait(&b.trait_name) {
                         Some(inner) => self.thread_trait_fails(&bound_to, inner, visiting),
                         None if self.bound_holds(b, &bound_to) => None,
                         None => Some(format!("'{bound_to}' does not implement '{b}'")),
                     };
                     if let Some(why) = why {
+                        let bound_shown = self.env.display_bound(b);
                         failed = Some(format!(
-                            "`unsafe impl {} for {}` needs `{name} : {b}`, and {why}",
+                            "`unsafe impl {} for {}` needs `{name} : {bound_shown}`, and {why}",
                             which.name(),
                             ib.target_type
                         ));

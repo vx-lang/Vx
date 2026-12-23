@@ -23,7 +23,7 @@ pub fn vx_pipeline_run(frame : *mut u8, n : i64) -> i32 {
   return (n as i32) + 1;
 }
 
-fn helper(x : i32) -> i32 {
+pub fn helper(x : i32) -> i32 {
   return x * 2;
 }
 

@@ -27,6 +27,9 @@
 //
 //===----------------------------------------------------------------------===//
 use crate::bytecode::{HirInstruction, Opcode, AFFINE_FOR_BRANCHES};
+use crate::codegen::element_op::{
+    comparison, element_op, ElementOp, NumberKind, Operator, Relation,
+};
 use crate::decline::{Decline, Lowered};
 use crate::gid::TypeId;
 use crate::hir::flatten::{ptr_gid, tensor_gid_of, DYN_DIM};
@@ -35,7 +38,7 @@ use crate::registry::ImmutableGlobalRegistry;
 use crate::syntax::scalar_of;
 use crate::syntax::{is_void_ty, Dim, ElementType, Function, Type};
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 mod emit;
 
@@ -155,7 +158,7 @@ fn float_bits(e: &ElementType) -> Option<u32> {
 /// The `arith` conversion op for a scalar `as` cast (#214), or `Some("")` when the cast is a no-op
 /// (same MLIR type — e.g. `i32 as u32`, which only reinterprets signedness). `None` declines an
 /// unsupported pair. Signedness of the *integer* side selects the sign-aware op.
-fn cast_op(src: &ElementType, tgt: &ElementType) -> Option<&'static str> {
+pub(crate) fn cast_op(src: &ElementType, tgt: &ElementType) -> Option<&'static str> {
     if mlir_scalar(src)? == mlir_scalar(tgt)? {
         return Some(""); // same underlying type -> reinterpret, no op
     }
@@ -189,6 +192,132 @@ fn cast_op(src: &ElementType, tgt: &ElementType) -> Option<&'static str> {
             })
         }
     }
+}
+
+/// Appends to `out` the MLIR text that converts `x`, one `src` number, to `tgt` with the rule of
+/// `as`, and returns the name of the result. Each name it makes starts with `p`. It returns `x`
+/// when the two types have one MLIR type. A cast to `usize` from an integer needs a check of its
+/// range, which this text does not make.
+fn element_cast_text(
+    out: &mut String,
+    p: &str,
+    x: &str,
+    src: &ElementType,
+    tgt: &ElementType,
+) -> Lowered<String> {
+    let s = mlir_scalar(src).ok_or(crate::emitter_gap!())?;
+    let t = mlir_scalar(tgt).ok_or(crate::emitter_gap!())?;
+    let r = format!("{p}r");
+    if src.is_float() && tgt.int_bits().is_some() && *tgt != ElementType::Bool {
+        float_to_integer_text(out, p, x, &r, src, tgt)?;
+        return Ok(r);
+    }
+    let op = cast_op(src, tgt).ok_or(crate::emitter_gap!())?;
+    if op.is_empty() {
+        return Ok(x.to_string());
+    }
+    // Two float types of one width (`f16` and `bf16`): neither `extf` nor `truncf` converts
+    // between them. f32 holds every value of both, so this rounds once.
+    if src.is_float() && tgt.is_float() && src.bits() == tgt.bits() {
+        *out += &format!(
+            "  {p}w = arith.extf {x} : {s} to f32\n  {r} = arith.truncf {p}w : f32 to {t}\n"
+        );
+        return Ok(r);
+    }
+    *out += &format!("  {r} = {op} {x} : {s} to {t}\n");
+    Ok(r)
+}
+
+/// Appends to `out` the MLIR text of `x as tgt` from a float `src`, named `n`, as
+/// `docs/lang/types.md` says. A cast to `usize` stops the program for NaN and for a value outside
+/// 0 to `i64::MAX`. Any other cast saturates: NaN gives 0, and a value outside `tgt` gives the
+/// nearest end of `tgt`. `arith.fptosi` alone gives poison there. Each name starts with `p`.
+fn float_to_integer_text(
+    out: &mut String,
+    p: &str,
+    a: &str,
+    n: &str,
+    src: &ElementType,
+    tgt: &ElementType,
+) -> Lowered<()> {
+    let s = mlir_scalar(src).ok_or(crate::emitter_gap!())?;
+    let t = mlir_scalar(tgt).ok_or(crate::emitter_gap!())?;
+    let bits = tgt.int_bits().ok_or(crate::emitter_gap!())?;
+    // The compares are in f32, which holds each value of the narrower floats and each bound
+    // below up to 2^64. An f64 source, or a target wider than 64 bits, needs f64. A GPU such
+    // as Apple's has no f64.
+    let w = if s == "f64" || bits > 64 {
+        "f64"
+    } else {
+        "f32"
+    };
+    let mut x = a.to_string();
+    if s != "f32" && s != "f64" {
+        *out += &format!("  {p}f32 = arith.extf {x} : {s} to f32\n");
+        x = format!("{p}f32");
+    }
+    if w == "f64" && s != "f64" {
+        *out += &format!("  {p}f64 = arith.extf {x} : f32 to f64\n");
+        x = format!("{p}f64");
+    }
+    // The bit pattern of a bound, which MLIR reads back without rounding. Each bound is a power
+    // of two, so f32 holds it exactly too.
+    let float = |v: f64| match w {
+        "f64" => format!("0x{:016X}", v.to_bits()),
+        _ => format!("0x{:08X}", (v as f32).to_bits()),
+    };
+    if *tgt == ElementType::USize {
+        *out += &format!(
+            "  {p}zero = arith.constant {} : {w}\n  \
+             {p}end = arith.constant {} : {w}\n  \
+             {p}nonnegative = arith.cmpf oge, {x}, {p}zero : {w}\n  \
+             {p}below = arith.cmpf olt, {x}, {p}end : {w}\n  \
+             {p}fits = arith.andi {p}nonnegative, {p}below : i1\n  \
+             cf.assert {p}fits, \"cast to usize is out of range\"\n  \
+             {n} = arith.fptoui {x} : {w} to {t}\n",
+            float(0.0),
+            float(2f64.powi(63)),
+        );
+        return Ok(());
+    }
+    let signed = tgt.is_signed_int();
+    let (low, high, op) = if signed {
+        let end = 2f64.powi(bits as i32 - 1);
+        (-end, end, "arith.fptosi")
+    } else {
+        (0.0, 2f64.powi(bits as i32), "arith.fptoui")
+    };
+    // The ends of `T`: all ones, and for a signed type all ones shifted right by one.
+    let (min, max) = if signed {
+        (format!("{p}min"), format!("{p}max"))
+    } else {
+        (format!("{p}zero"), format!("{p}ones"))
+    };
+    *out += &format!(
+        "  {p}low = arith.constant {} : {w}\n  \
+         {p}high = arith.constant {} : {w}\n  \
+         {p}nan = arith.cmpf uno, {x}, {x} : {w}\n  \
+         {p}under = arith.cmpf olt, {x}, {p}low : {w}\n  \
+         {p}over = arith.cmpf oge, {x}, {p}high : {w}\n  \
+         {p}in = {op} {x} : {w} to {t}\n  \
+         {p}zero = arith.constant 0 : {t}\n  \
+         {p}ones = arith.constant -1 : {t}\n",
+        float(low),
+        float(high),
+    );
+    if signed {
+        *out += &format!(
+            "  {p}one = arith.constant 1 : {t}\n  \
+             {p}max = arith.shrui {p}ones, {p}one : {t}\n  \
+             {p}min = arith.xori {p}max, {p}ones : {t}\n"
+        );
+    }
+    *out += &format!(
+        "  {p}top = arith.select {p}over, {max}, {p}in : {t}\n  \
+         {p}ends = arith.select {p}under, {min}, {p}top : {t}\n  \
+         {n} = arith.select {p}nan, {p}zero, {p}ends : {t}\n"
+    );
+    Ok(())
 }
 
 /// Recover the element type a type-stream GID stands for: the flat-driven counterpart of reading
@@ -520,122 +649,49 @@ fn alias_store_attrs(own: u32, siblings: &[u32]) -> String {
     }
 }
 
-/// The arith op mnemonic for a binary opcode at a given element type.
-fn arith_op(op: Opcode, e: &ElementType) -> Option<&'static str> {
-    let f = e.is_float();
+/// The operator of a binary opcode, as the table of operations names it.
+fn operator_of(op: Opcode) -> Option<Operator> {
     Some(match op {
-        Opcode::Add => {
-            if f {
-                "arith.addf"
-            } else {
-                "arith.addi"
-            }
-        }
-        Opcode::Sub => {
-            if f {
-                "arith.subf"
-            } else {
-                "arith.subi"
-            }
-        }
-        Opcode::Mul => {
-            if f {
-                "arith.mulf"
-            } else {
-                "arith.muli"
-            }
-        }
-        Opcode::Div => {
-            if f {
-                "arith.divf"
-            } else if is_signed(e) {
-                "arith.divsi"
-            } else {
-                "arith.divui"
-            }
-        }
-        Opcode::Rem => {
-            if f {
-                "arith.remf"
-            } else if is_signed(e) {
-                "arith.remsi"
-            } else {
-                "arith.remui"
-            }
-        }
-        // No float form, and none needed: the checker refuses a float operand (E3030).
-        // Signedness does not enter into it -- these are bit patterns.
-        Opcode::BitAnd => "arith.andi",
-        Opcode::BitOr => "arith.ori",
-        Opcode::BitXor => "arith.xori",
-        Opcode::Shl => "arith.shli",
-        // Arithmetic for a signed operand and logical for an unsigned one: the sign bit
-        // is copied only when there is a sign bit to copy.
-        Opcode::Shr => {
-            if is_signed(e) {
-                "arith.shrsi"
-            } else {
-                "arith.shrui"
-            }
-        }
+        Opcode::Add => Operator::Add,
+        Opcode::Sub => Operator::Sub,
+        Opcode::Mul => Operator::Mul,
+        Opcode::Div => Operator::Div,
+        Opcode::Rem => Operator::Rem,
+        Opcode::BitAnd => Operator::BitAnd,
+        Opcode::BitOr => Operator::BitOr,
+        Opcode::BitXor => Operator::BitXor,
+        Opcode::Shl => Operator::Shl,
+        Opcode::Shr => Operator::Shr,
         _ => return None,
     })
 }
 
-/// The `arith.cmp{i,f}` op + textual predicate for a `Cmp` on operands of element type `e`, given
-/// the relation code stored in the instruction's `imm` (0=Eq,1=Ne,2=Lt,3=Gt,4=Le,5=Ge — kept in
-/// sync with `flatten::rel_code`). Integers use signed vs. unsigned predicates by the element's
-/// signedness. Floats use the ordered predicates, except `!=`: it is the negation of `==`, so it
-/// holds when either side is a NaN, which is `une`. The ordered `one` is false there.
+/// The operations for a binary opcode on elements of type `e`, from the table that both code
+/// generators read.
+fn element_op_of(op: Opcode, e: &ElementType) -> Option<ElementOp> {
+    element_op(operator_of(op)?, NumberKind::of(e))
+}
+
+/// The `arith` operation for a binary opcode on numbers of type `e`.
+fn arith_op(op: Opcode, e: &ElementType) -> Option<&'static str> {
+    element_op_of(op, e).map(|o| o.arith)
+}
+
+/// The `arith.cmp{i,f}` operation and its predicate for a `Cmp` on operands of type `e`. The
+/// relation code is the instruction's `imm`: 0=Eq, 1=Ne, 2=Lt, 3=Gt, 4=Le, 5=Ge, as
+/// `flatten::rel_code` writes it.
 fn cmp_op(rel: u64, e: &ElementType) -> Option<(&'static str, &'static str)> {
-    if e.is_float() {
-        let pred = match rel {
-            0 => "oeq",
-            1 => "une",
-            2 => "olt",
-            3 => "ogt",
-            4 => "ole",
-            5 => "oge",
-            _ => return None,
-        };
-        Some(("arith.cmpf", pred))
-    } else {
-        let s = is_signed(e);
-        let pred = match rel {
-            0 => "eq",
-            1 => "ne",
-            2 => {
-                if s {
-                    "slt"
-                } else {
-                    "ult"
-                }
-            }
-            3 => {
-                if s {
-                    "sgt"
-                } else {
-                    "ugt"
-                }
-            }
-            4 => {
-                if s {
-                    "sle"
-                } else {
-                    "ule"
-                }
-            }
-            5 => {
-                if s {
-                    "sge"
-                } else {
-                    "uge"
-                }
-            }
-            _ => return None,
-        };
-        Some(("arith.cmpi", pred))
-    }
+    let rel = match rel {
+        0 => Relation::Eq,
+        1 => Relation::Ne,
+        2 => Relation::Lt,
+        3 => Relation::Gt,
+        4 => Relation::Le,
+        5 => Relation::Ge,
+        _ => return None,
+    };
+    let c = comparison(rel, NumberKind::of(e));
+    Some((c.op, c.predicate))
 }
 
 /// A resolved callee for the flat emitter: the MLIR symbol name to `func.call`, and its scalar
@@ -1214,7 +1270,7 @@ pub struct SubspaceInfo {
 /// `func.func private` declaration prepended. Order is load-bearing — the emit records which of
 /// these a function called as a bitmask over this array's indices, so inserting in the middle
 /// renumbers existing entries.
-const RUNTIME_HELPERS: [(&str, &str); 31] = [
+const RUNTIME_HELPERS: [(&str, &str); 36] = [
     ("printMemrefF32", "(memref<*xf32>)"),
     ("printMemrefF64", "(memref<*xf64>)"),
     ("printMemrefI32", "(memref<*xi32>)"),
@@ -1246,6 +1302,15 @@ const RUNTIME_HELPERS: [(&str, &str); 31] = [
     ("vx_print_f64_fixed", "(f64, i32) -> i32"),
     ("vx_print_i256", "(i64, i64, i64, i64) -> i32"),
     ("vx_print_u256", "(i64, i64, i64, i64) -> i32"),
+    // `syntax::PANIC_AT`, quoted because a bare MLIR name cannot start with `$`.
+    (
+        "\"$vx_panic_at\"",
+        "(!llvm.ptr, !llvm.ptr, i32) attributes {passthrough = [\"noreturn\", \"cold\"]}",
+    ),
+    ("printMemrefI128", "(memref<*xi128>)"),
+    ("printMemrefU128", "(memref<*xi128>)"),
+    ("printMemrefI256", "(memref<*xi256>)"),
+    ("printMemrefU256", "(memref<*xi256>)"),
 ];
 
 // The helper mask is a `u64`, so the table must not grow past 64 entries.
@@ -1364,6 +1429,10 @@ pub fn subspaces_from_env(env: &crate::hir::GlobalAstEnv) -> Vec<SubspaceInfo> {
     out
 }
 
+/// The start of the name of each struct type alias that the code generator writes,
+/// `!vx_fields<k>`. An `mlir!` block cannot use these names (E8018).
+pub(crate) const STRUCT_ALIAS_PREFIX: &str = "!vx_fields";
+
 impl EmitCtx {
     /// Give each struct type in `aggs` an alias `!vx_fields<k>`. A field access writes the alias,
     /// so the text of a wide struct is not written once for each access. The types are numbered in
@@ -1383,7 +1452,7 @@ impl EmitCtx {
             .iter()
             .map(|(gid, t)| {
                 let k = index[t.as_str()];
-                (*gid, (k, format!("!vx_fields{k}")))
+                (*gid, (k, format!("{STRUCT_ALIAS_PREFIX}{k}")))
             })
             .collect();
         self.struct_alias_tys = tys.into_iter().map(str::to_string).collect();
@@ -1655,7 +1724,7 @@ pub(crate) fn ty_mlir(ty: &Type, ctx: &EmitCtx) -> Lowered<MlirTy> {
 /// are their inner type, and a borrowed tensor is the tensor. A memref is already a reference,
 /// and a call site hands over the memref itself. `!llvm.ptr` gave the signature a type that
 /// nothing passes (Vx#417).
-fn runtime_ty(ty: &Type) -> &Type {
+pub(crate) fn runtime_ty(ty: &Type) -> &Type {
     match peel_wrappers(ty) {
         Type::Borrow { inner, .. } if tensor_gid_of(inner).is_some() => peel_wrappers(inner),
         other => other,
@@ -1916,6 +1985,13 @@ pub fn emit_module_mlir(
             t => Some(ty_mlir(t, &ctx).ok()),
         };
         match (params, ret) {
+            // As in the function's header: a statically shaped tensor result is a buffer that
+            // the caller passes first.
+            (Some(mut params), Some(_)) if returns_through_slot(&func.return_type).is_some() => {
+                let slot = returns_through_slot(&func.return_type)?;
+                params.insert(0, MlirTy::Memref(slot));
+                Some((sig.gid, FunctionTy { params, ret: None }))
+            }
             (Some(params), Some(ret)) => Some((sig.gid, FunctionTy { params, ret })),
             _ => None,
         }
@@ -2127,11 +2203,12 @@ pub fn emit_module_mlir(
             (Some(ret), None) => format!(" -> {ret}"),
             (None, _) => String::new(),
         };
-        // `vx.c_abi`: `vx-c-abi` passes the struct arguments and results of an `extern` as C does.
+        // `vx.c_abi`: `vx-c-abi` passes the arguments and results of an `extern` as the C ABI of
+        // the target says.
         let device = sig.is_some_and(|sig| {
             crate::codegen::generator::gets_device_pointer(sig.params.iter().map(peel_wrappers))
         });
-        let c_abi = call_sig.has_struct() && sig.is_some_and(|sig| sig.is_extern(name));
+        let c_abi = c_sig.is_some();
         let mark = match (device, c_abi) {
             (true, true) => " attributes {vx.c_abi, vx.gets_device_pointer}",
             (true, false) => " attributes {vx.gets_device_pointer}",
@@ -2164,7 +2241,7 @@ pub fn emit_module_mlir(
     // Only field accesses generated by the compiler request these definitions.
     for k in used_aliases {
         if let Some(ty) = ctx.struct_alias_tys.get(k) {
-            aliases += &format!("!vx_fields{k} = {ty}\n");
+            aliases += &format!("{STRUCT_ALIAS_PREFIX}{k} = {ty}\n");
         }
     }
     const CLOSE: &str = "}\n";
@@ -2266,13 +2343,15 @@ fn mlir_escape_bytes(bytes: &[u8]) -> String {
 /// `ld.global.b32` -- measured as the per-SM issue bound the vector path exists to fix (Vx#378 R1;
 /// with the attribute the same row is four-element `v4` transactions).
 ///
-/// The claim is sound for whole rows: every slice this emitter loads or stores is row `i` of an
-/// allocation, at byte offset `i * rowbytes`. The base is 16-byte aligned everywhere rows come
-/// from (`malloc` guarantees 16 on the host paths, `cudaMalloc` 256 on the device), so the row is
-/// 16-byte aligned exactly when `rowbytes` is a multiple of 16 -- which is what this checks, from
-/// the vector type's own width and element.
-fn vector_align_attr(vecty: &VectorTy) -> &'static str {
+/// Each access starts at element 0 of a tensor. `off_grid` is the mark of that tensor in
+/// `FnEmit::off_grid`: a range such as `v[1..5]` starts 4 bytes into `v`, and an aligned
+/// claim there makes x86 stop the program. Without the mark, the tensor starts at a multiple of
+/// 16 (`malloc` gives 16 on the host, `cudaMalloc` 256 on the device).
+fn vector_align_attr(vecty: &VectorTy, off_grid: bool) -> &'static str {
     use ElementType::*;
+    if off_grid {
+        return "";
+    }
     let esize = match vecty.elem() {
         F32 | I32 | U32 => 4,
         F64 | I64 | U64 | USize => 8,
@@ -2298,6 +2377,7 @@ fn coerce_vector(
     want: &VectorTy,
     names: &[String],
     mem_of: &[Option<MemrefTy>],
+    off_grid: &[bool],
     vec_of: &[Option<VectorTy>],
     etypes: &[Option<ElementType>],
 ) -> Lowered<String> {
@@ -2341,6 +2421,7 @@ fn coerce_vector(
         .ok_or(crate::emitter_gap!())?
         .clone()
     {
+        let off = off_grid.get(op_reg as usize).copied().unwrap_or(true);
         let c0 = format!("%vc{tag}");
         let v = format!("%vl{tag}");
         body.push_str(&format!("  {c0} = arith.constant 0 : index\n"));
@@ -2350,7 +2431,7 @@ fn coerce_vector(
         // terms (64 halves are 128 bytes -- v8 packs).
         if widens(&row_elem)? {
             let nvec = want.with_elem(&row_elem).ok_or(crate::emitter_gap!())?;
-            let nal = vector_align_attr(&nvec);
+            let nal = vector_align_attr(&nvec, off);
             let nv = format!("%vn{tag}");
             body.push_str(&format!(
                 "  {nv} = vector.load {name}[{c0}]{nal} : {m}, {nvec}\n"
@@ -2358,7 +2439,7 @@ fn coerce_vector(
             body.push_str(&format!("  {v} = arith.extf {nv} : {nvec} to {want}\n"));
             return Ok(v);
         }
-        let al = vector_align_attr(want);
+        let al = vector_align_attr(want, off);
         body.push_str(&format!(
             "  {v} = vector.load {name}[{c0}]{al} : {m}, {want}\n"
         ));
@@ -2520,6 +2601,9 @@ pub(crate) struct FnEmit<'a> {
     /// Scalar-only today (`ElementType`); widening it to tensor/aggregate types is future work
     /// (#200).
     pub(crate) etypes: Vec<Option<ElementType>>,
+    /// The type of the value in each register: the type of the instruction that made it. A
+    /// tensor's memref keeps no sign, so a comparison of two tensors reads the sign here.
+    pub(crate) reg_type: Vec<Option<TypeId>>,
     /// The aggregate GID for each register that is a struct-slot pointer (from an aggregate
     /// `Alloca`), so a `FieldLoad`/`FieldStore` on that slot recovers the struct's `!llvm.struct`
     /// type and field indices. The aggregate analogue of `etypes` (kept separate: struct slots are
@@ -2533,6 +2617,13 @@ pub(crate) struct FnEmit<'a> {
     /// The memref type string for each register that holds a tensor (from `TensorAlloc`), so a
     /// `TensorIndex`/`TensorStore` on it prints the right `memref<...>`.
     pub(crate) mem_of: Vec<Option<MemrefTy>>,
+    /// Whether the tensor in each register can start at an address that is not a multiple of 16.
+    /// A new tensor starts at a multiple of 16. A range, a view from a pointer and a `&` tensor
+    /// parameter can start anywhere. A row starts at a multiple of 16 when its tensor does and the
+    /// rows are a multiple of 16 bytes apart. A tensor local keeps the mark on its slot register.
+    pub(crate) off_grid: Vec<bool>,
+    /// The tensor slots that a load read while their mark in `off_grid` was clear.
+    pub(crate) slots_read_on_grid: HashSet<usize>,
     /// For a scalar-element *place* register (a `TensorIndex` with `imm = 1`): the base memref
     /// name, an `index`-typed index SSA name, and the base memref type — everything the following
     /// `TensorStore` needs to emit `memref.store %v, %base[%idx]`.
@@ -2803,7 +2894,7 @@ impl<'a> FnEmit<'a> {
             // cuBLAS. The destination register rides the imm (see `Opcode::MatmulInto`).
             Opcode::Matmul => self.op_matmul(idx, ins),
             Opcode::MatmulInto => self.op_matmul_into(idx, ins),
-            Opcode::ElementwiseInto => self.op_elementwise_into(ins),
+            Opcode::ElementwiseInto => self.op_elementwise_into(idx, ins),
             Opcode::VectorSplat => self.op_vector_splat(idx, ins),
             Opcode::VectorInsert => self.op_vector_insert(idx, ins),
             // Store into a tensor place (no result). A scalar-element place (an `imm = 1`
@@ -2897,6 +2988,7 @@ impl<'a> FnEmit<'a> {
             Opcode::LifetimeStart => self.op_lifetime(ins, "start"),
             Opcode::LifetimeEnd => self.op_lifetime(ins, "end"),
             Opcode::Abort => self.op_abort(idx, ins),
+            Opcode::Panic => self.op_panic(ins),
             Opcode::PrintStr => self.op_print_str(idx, ins),
             Opcode::PrintStream => self.op_print_stream(idx, ins),
             // A string literal in value position (#231): take the address of the module-level global
@@ -2959,11 +3051,8 @@ pub fn emit_function_mlir(
     let ret_slot = returns_through_slot(&func.return_type).map(|mt| ("%arg0".to_string(), mt));
     let arg_offset = u32::from(ret_slot.is_some());
     let mut params = Vec::new();
-    // The type of each parameter, for the C ABI check below.
-    let mut param_tys = Vec::new();
     if let Some((slot, memty)) = &ret_slot {
         params.push(format!("{slot}: {memty}"));
-        param_tys.push(MlirTy::Memref(memty.clone()));
     }
     // `requires valid(p, n)`: a call in safe code proves it, and the author of `unsafe` code keeps
     // the promise.
@@ -2984,7 +3073,6 @@ pub fn emit_function_mlir(
             attrs = format!(" {{{mark}}}");
         }
         params.push(format!("%arg{n}: {pty}{attrs}"));
-        param_tys.push(pty);
     }
     // A `Pinned<i32, ..>` return is the scalar it wraps, as at a call site.
     let ret_elem = match peel_wrappers(&func.return_type) {
@@ -3086,9 +3174,15 @@ pub fn emit_function_mlir(
         used_struct_aliases,
         names: vec![String::new(); hir.len()],
         etypes: vec![None; hir.len()],
+        reg_type: hir
+            .iter()
+            .map(|ins| types.get(ins.type_idx.0 as usize).copied())
+            .collect(),
         agg_of: vec![None; hir.len()],
         agg_val_of: vec![None; hir.len()],
         mem_of: vec![None; hir.len()],
+        off_grid: vec![false; hir.len()],
+        slots_read_on_grid: HashSet::new(),
         place_of: vec![None; hir.len()],
         pptr_elem: vec![None; hir.len()],
         vec_of: vec![None; hir.len()],
@@ -3160,20 +3254,18 @@ pub fn emit_function_mlir(
     // A function declared `-> !` is `noreturn` to LLVM. A call to it runs at most once, so it is
     // also `cold` and `noinline`: a small function that calls it stays small enough to inline.
     // An `extern fn` stays exported: `vx-hide-program-symbols` skips a function with `vx.pub`.
+    // That pass gives a function with `vx.private` internal linkage.
     let mut attrs = Vec::new();
     if crate::syntax::is_never_ty(&func.return_type) {
         attrs.push("passthrough = [\"noreturn\", \"cold\", \"noinline\"]".to_string());
     }
     if func.exported {
         attrs.push("vx.pub".to_string());
-        // `vx-c-abi` takes the struct parameters and result as a C caller passes them.
-        let header = FunctionTy {
-            params: param_tys,
-            ret: ret_mlir.clone(),
-        };
-        if header.has_struct() {
-            attrs.push("vx.c_abi".to_string());
-        }
+        // `vx-c-abi` takes the parameters and result as a C caller passes them.
+        attrs.push("vx.c_abi".to_string());
+    }
+    if crate::codegen::generator::is_file_private(func) {
+        attrs.push("vx.private".to_string());
     }
     // A function that holds a `spawn` keeps the Vx name and type of each parameter, so the
     // compiler can describe the parameters of a GPU kernel that `--emit-ptx` writes.
@@ -3374,7 +3466,9 @@ mod tests {
         let tokens = lexer.tokenize();
         let mut parser = crate::parser::Parser::new(&tokens, src);
         let prog = parser.parse().expect("parse failed");
-        prog.functions.into_iter().next().expect("expected one fn")
+        let mut f = prog.functions.into_iter().next().expect("expected one fn");
+        crate::syntax::locals::number_locals(&mut f);
+        f
     }
 
     /// Lower a function to flat HIR, emit MLIR, and check it parses + verifies in a real MLIR

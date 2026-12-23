@@ -8,7 +8,7 @@
 // A library in which some functions have type errors. The functions without errors do not call
 // them, so a program that imports this library compiles as long as it does not use them.
 
-struct Point {
+pub struct Point {
   x : i64,
 }
 

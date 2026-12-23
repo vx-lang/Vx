@@ -74,7 +74,9 @@ fn vec_full() -> ! {
 /// The buffer of `old_cap` elements resized to `new_cap`, keeping its contents and its alignment
 /// `align`. A buffer of zero bytes is not allocated, so it gets a new one. `ptr` is invalid
 /// afterwards.
-fn vec_grow(ptr : *mut i8, old_cap : i64, new_cap : i64, elem_size : i64, align : i64) -> *mut i8 {
+// `pkg`: LLVM inlines a private function into its only caller, and `push` is then too large to
+// inline into a loop.
+pkg fn vec_grow(ptr : *mut i8, old_cap : i64, new_cap : i64, elem_size : i64, align : i64) -> *mut i8 {
   let bytes = vec_bytes(new_cap, elem_size);
   if bytes == 0 {
     return ptr;
@@ -118,10 +120,10 @@ pub unsafe fn vec_take<T>(data : *mut T, index : i32) -> T {
 ///
 /// Only the functions of this file can change the fields, so the invariant holds in each other
 /// file.
-struct Vec<T> {
-  data : *mut T,
-  len : i32,
-  capacity : i32,
+pub struct Vec<T> {
+  pub get data : *mut T,
+  pub get len : i32,
+  pub get capacity : i32,
 
   invariant 0i32 <= len && len <= capacity,
   invariant valid(data, capacity as i64),
@@ -140,7 +142,17 @@ Vec<T> {
   }
 
   /// An empty vector with room for `capacity` elements before it has to grow.
-  pub fn with_capacity(capacity : i32) -> Vec<T> {
+  ///
+  /// # Panics
+  ///
+  /// When `capacity` is negative.
+  pub fn with_capacity(capacity : i32) -> Vec<T>
+  ensures return.len == 0i32
+  ensures return.capacity == capacity
+  {
+    if capacity < 0 {
+      panic("Vec: with_capacity got a negative capacity");
+    }
     let ptr : *mut T = vec_alloc(sizeof<T>(), capacity as i64, heap_align<T>());
     return Vec<T> {
       data : ptr, len : 0, capacity : capacity
@@ -198,6 +210,11 @@ Vec<T> {
     if self
     .len == self.capacity {
       let new_cap = vec_push_capacity(self.capacity);
+      // `vec_push_capacity` gives more than `len`. The check shows the prover that `len` stays at
+      // most `capacity`.
+      if new_cap <= self.len {
+        vec_full();
+      }
       let ptr : *mut i8 = self.data;
       self.data = vec_grow(ptr, self.capacity as i64, new_cap as i64, sizeof<T>(), heap_align<T>());
       self.capacity = new_cap;
@@ -274,6 +291,22 @@ Vec<T> {
     return 0;
   }
 
+  /// Swap the elements at `i` and `j`. It moves them, so it clones and drops nothing.
+  ///
+  /// # Panics
+  ///
+  /// As `get_ref` does, when `i` or `j` is out of range.
+  pub fn swap(self : &mut Vec<T>, i : i32, j : i32) -> void {
+    vec_check_index(i as i64, self.len as i64);
+    vec_check_index(j as i64, self.len as i64);
+    if i == j {
+      return;
+    }
+    let first : T = unsafe { vec_take(self.data, i) };
+    let second : T = unsafe { vec_take(self.data, j) };
+    unsafe { self.data[i] = second; self.data[j] = first; }
+  }
+
   /// How many elements are in the vector, which is not its capacity.
   pub fn len(self : &Vec<T>) -> i32
   ensures return == self.len
@@ -284,6 +317,7 @@ Vec<T> {
 
   /// How many elements the buffer has room for before it has to grow.
   pub fn capacity(self : &Vec<T>) -> i32
+  ensures return == self.capacity
   ensures !frees(self)
   {
     return self.capacity;
@@ -543,7 +577,7 @@ impl<T> FromIterator<T> for Vec<T> {
 
 /// An iterator over references to a `Vec<T>`'s elements. It borrows the vector it walks, so
 /// the vector cannot be changed while the iterator is used.
-struct VecIter<T> {
+pub struct VecIter<T> {
   vec: &Vec<T>,
   current: i32,
   // One past the last element not yet handed out from the back.
@@ -556,7 +590,7 @@ struct VecIter<T> {
 /// It holds the vector itself rather than a reference to it, as `VecIter` does: the vector was
 /// moved into `into_iter`, so a reference to it would point at a variable of a function that
 /// has returned.
-struct VecIntoIter<T> {
+pub struct VecIntoIter<T> {
   vec: Vec<T>,
   current: i32,
   // One past the last element not yet handed out from the back.
@@ -573,8 +607,7 @@ impl<T> Drop for VecIntoIter<T> {
         drop(element);
       }
     }
-    let vec : &mut Vec<T> = &mut self.vec;
-    vec.len = 0;
+    self.vec.len = 0;
   }
 }
 
@@ -651,7 +684,7 @@ impl<T> ExactSizeIterator for VecIter<T> {
 ///
 /// It borrows the vector mutably, so the vector cannot be used another way while the iterator
 /// is used.
-struct VecIterMut<T> {
+pub struct VecIterMut<T> {
   vec: &mut Vec<T>,
   current: i32,
   // One past the last element not yet handed out from the back.
@@ -703,7 +736,7 @@ VecIter<T> {
 }
 
 /// The iterator `VecIter::map` builds: the inner walk plus the function applied to each item.
-struct VecMap<T, NewItem> {
+pub struct VecMap<T, NewItem> {
   iter: VecIter<T>,
   f: Closure1<&T, NewItem>,
 }

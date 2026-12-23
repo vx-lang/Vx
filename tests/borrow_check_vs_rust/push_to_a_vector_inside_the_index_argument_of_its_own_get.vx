@@ -1,0 +1,20 @@
+// The call `v.get(..)` borrows `v` as `&`, and its index argument pushes to `v`.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/two-phase-cannot-nest-mut-self-calls.rs.
+//
+// RUST: E0502
+// VX: E4003
+import std::vec;
+
+fn main() -> i32 {
+  let mut v = Vec<i64>::new();
+  v.push(0i64);
+  v.push(1i64);
+  let n = v.get(if true {
+    v.push(2i64);
+    0
+  } else {
+    0
+  });
+  println!("{}", n);
+  return 0;
+}

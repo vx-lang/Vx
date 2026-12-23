@@ -1,0 +1,22 @@
+//===- no_trusted_code_allows_declassify_in_a_package.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc --package tests=tests --no-trusted-code tests %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc --package tests=tests --audit %s 2>&1 | FileCheck %s --check-prefix=AUDIT
+//
+// A call of `declassify` is not trusted code: the compiler checks it. So `--no-trusted-code`
+// allows it in a package, and the program runs. `vxc --audit` still lists the call, because a
+// review should read each place where a secret becomes public.
+//
+// CHECK: 44
+// AUDIT: a_package_that_declassifies.vx:14:14: a call of `declassify` makes a secret value public
+import tests::modules::a_package_that_declassifies;
+
+fn main() -> i32 {
+  println!("{}", public_sum(200u8, 100u8));
+  return 0;
+}

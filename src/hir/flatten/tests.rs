@@ -35,7 +35,21 @@ fn parse_fn(src: &str) -> Function {
     let tokens = lexer.tokenize();
     let mut parser = crate::parser::Parser::new(&tokens, src);
     let prog = parser.parse().expect("parse failed");
-    prog.functions.into_iter().next().expect("expected one fn")
+    let mut f = prog.functions.into_iter().next().expect("expected one fn");
+    crate::syntax::locals::number_locals(&mut f);
+    f
+}
+
+/// The local of `f` named `name`, which must be its only local of that name.
+fn local_named(f: &Function, name: &str) -> crate::syntax::LocalId {
+    let mut found = f
+        .locals
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.name.as_ref() == name);
+    let (i, _) = found.next().expect("a local of that name");
+    assert!(found.next().is_none(), "one local named `{name}`");
+    crate::syntax::LocalId(i as u32)
 }
 
 fn worker() -> LocalWorkerState {
@@ -54,6 +68,15 @@ fn count(w: &LocalWorkerState, op: Opcode) -> usize {
 /// exist), type-check (so `StructInit`s get their GID annotated), and attempt to lower `fn_name`.
 /// Returns `(did_lower, worker)`.
 fn lower_with_registry(src: &str, fn_name: &str) -> (bool, LocalWorkerState) {
+    lower_with_registry_after(src, fn_name, |_| {})
+}
+
+/// [`lower_with_registry`], with `edit` applied to `fn_name` after the type check.
+fn lower_with_registry_after(
+    src: &str,
+    fn_name: &str,
+    edit: impl FnOnce(&mut Function),
+) -> (bool, LocalWorkerState) {
     let mut lexer = crate::lexer::Lexer::new(src);
     let tokens = lexer.tokenize();
     let mut parser = crate::parser::Parser::new(&tokens, src);
@@ -75,7 +98,7 @@ fn lower_with_registry(src: &str, fn_name: &str) -> (bool, LocalWorkerState) {
         }
     }
 
-    let func = mods
+    let mut func = mods
         .into_iter()
         .next()
         .unwrap()
@@ -83,6 +106,7 @@ fn lower_with_registry(src: &str, fn_name: &str) -> (bool, LocalWorkerState) {
         .into_iter()
         .find(|f| f.name.as_ref() == fn_name)
         .expect("fn present");
+    edit(&mut func);
     let did = lower_function_to_hir(&func, &mut worker).is_ok();
     (did, worker)
 }
@@ -782,7 +806,12 @@ fn nominal_lookup_resolves_declarations_before_storage(
             id(n),
             crate::registry::StructFields {
                 generics: vec![],
+                level: crate::registry::TypeLevel {
+                    visibility: crate::gid::Visibility::Public,
+                    file: None,
+                },
                 fields: vec![],
+                field_levels: vec![],
             },
         );
     }
@@ -897,6 +926,10 @@ fn generic_struct_layout_uses_its_attached_base_declaration() {
             .unwrap();
     let fields = |extra| crate::registry::StructFields {
         generics: vec!["T".into()],
+        level: crate::registry::TypeLevel {
+            visibility: crate::gid::Visibility::Public,
+            file: None,
+        },
         fields: if extra {
             vec![
                 ("value".into(), Type::Generic("T".into(), None)),
@@ -905,6 +938,7 @@ fn generic_struct_layout_uses_its_attached_base_declaration() {
         } else {
             vec![("value".into(), Type::Generic("T".into(), None))]
         },
+        field_levels: vec![crate::syntax::FieldLevel::PUBLIC; if extra { 2 } else { 1 }],
     };
     registry.structs.insert(first, fields(false));
     registry.structs.insert(second, fields(true));
@@ -2032,10 +2066,10 @@ fn indirect_call_borrow_materializes_its_argument() {
         "the indirect call has one borrowed argument"
     );
 
-    let uses = analyze_local_uses(&function.body);
+    let uses = analyze_local_uses(&function.body, &function.locals);
 
     assert!(
-        uses.materialized.contains("x"),
+        uses.materialized.contains(&local_named(&function, "x")),
         "an indirect call passing &x must materialize x"
     );
 }
@@ -2046,10 +2080,10 @@ fn indirect_call_reference_argument_escapes_its_place_binding() {
         "fn f() -> i32 { let x = 10; let r = &x; let read = |p : &i32| *p; return (read)(r); }",
     );
 
-    let uses = analyze_local_uses(&function.body);
+    let uses = analyze_local_uses(&function.body, &function.locals);
 
     assert!(
-        !uses.place_bindings.contains("r"),
+        !uses.place_bindings.contains(&local_named(&function, "r")),
         "a reference passed to an indirect call escapes its place binding"
     );
 }
@@ -2854,6 +2888,164 @@ fn escaping_borrow_materializes_a_flagged_slot() {
     );
 }
 
+fn address_taken_slots(w: &LocalWorkerState) -> usize {
+    w.local_hir_stream
+        .iter()
+        .filter(|i| i.opcode == Opcode::Alloca && i.imm == crate::bytecode::IMM_ADDRESS_TAKEN)
+        .count()
+}
+
+#[test]
+fn a_borrowed_variable_set_by_an_if_gets_a_slot_that_has_an_address() {
+    // `read(&t)` passes the address of `t`. So the slot of `t` must be a real pointer, not a
+    // rank-0 memref.
+    let (did, w) = lower_with_registry(
+        "fn read(p : &i32) -> i32 { return *p; }\n\
+         fn pick(c : bool, a : i32, b : i32) -> i32 { let t = if c { a } else { b }; return read(&t); }",
+        "pick",
+    );
+    assert!(did, "the function lowers");
+    assert_eq!(address_taken_slots(&w), 1, "the slot of `t` has an address");
+    verify_hir_stream(&w);
+
+    // Nothing borrows `t` here, so its slot stays a memref.
+    let (did, w) = lower_with_registry(
+        "fn pick(c : bool, a : i32, b : i32) -> i32 { let t = if c { a } else { b }; return t; }",
+        "pick",
+    );
+    assert!(did, "the function with no borrow lowers");
+    assert_eq!(count(&w, Opcode::Alloca), 1, "`t` has one slot");
+    assert_eq!(
+        address_taken_slots(&w),
+        0,
+        "the slot of a `t` that nothing borrows is a memref"
+    );
+}
+
+#[test]
+fn a_borrowed_for_loop_variable_gets_a_slot_that_has_an_address() {
+    // The inner loop starts at `lo`, which the outer loop changes. So the inner loop is not an
+    // affine loop, and `key` lives in a slot. `read(&key)` passes the address of that slot.
+    let (did, w) = lower_with_registry(
+        "fn read(x : &i64) -> i64 { return *x; }\n\
+         fn main() -> i64 {\n\
+           let mut s = 0i64;\n\
+           let mut lo = 0i64;\n\
+           for _round in 0..2 { for key in lo..lo + 3i64 { s += read(&key); } lo = lo + 3i64; }\n\
+           return s;\n\
+         }",
+        "main",
+    );
+    assert!(did, "the function lowers");
+    assert_eq!(
+        count(&w, Opcode::AffineFor),
+        1,
+        "only the outer loop is an affine loop"
+    );
+    assert_eq!(
+        address_taken_slots(&w),
+        1,
+        "the slot of `key` has an address"
+    );
+    verify_hir_stream(&w);
+
+    // The same loops with no borrow of `key`.
+    let (did, w) = lower_with_registry(
+        "fn main() -> i64 {\n\
+           let mut s = 0i64;\n\
+           let mut lo = 0i64;\n\
+           for _round in 0..2 { for key in lo..lo + 3i64 { s += key; } lo = lo + 3i64; }\n\
+           return s;\n\
+         }",
+        "main",
+    );
+    assert!(did, "the function with no borrow lowers");
+    assert_eq!(
+        count(&w, Opcode::AffineFor),
+        1,
+        "only the outer loop is an affine loop"
+    );
+    assert_eq!(
+        address_taken_slots(&w),
+        0,
+        "no slot has an address when nothing is borrowed"
+    );
+}
+
+#[test]
+fn a_borrowed_variable_of_an_unrolled_for_loop_gets_a_slot_that_has_an_address() {
+    // The checker unrolls a loop whose variable indexes a tensor in registers. That needs a
+    // machine file, so this test marks the loop as the checker would. The unrolled loop calls
+    // `read` once for each of its four passes, and `read(&i)` passes the address of `i`.
+    let (did, w) = lower_with_registry_after(
+        "fn read(x : &i32) -> i32 { return *x; }\n\
+         fn sum() -> i32 { let mut s = 0; for i in 0..4 { s += read(&i); } return s; }",
+        "sum",
+        |f| {
+            let Some(Statement::ForLoop(l)) = f.body.get_mut(1) else {
+                panic!("the second statement of `sum` is the loop");
+            };
+            l.unroll = Some((0, 4));
+        },
+    );
+    assert!(did, "the function lowers");
+    assert_eq!(count(&w, Opcode::Call), 4, "the loop is unrolled");
+    assert_eq!(address_taken_slots(&w), 1, "the slot of `i` has an address");
+    verify_hir_stream(&w);
+}
+
+#[test]
+fn a_borrowed_vector_set_by_an_if_gets_a_slot_that_has_an_address() {
+    let (did, w) = lower_with_registry(
+        "fn lane0(v : &<4 x f32>) -> f32 { let w = *v; return w[0]; }\n\
+         fn pick(c : bool, a : <4 x f32>, b : <4 x f32>) -> f32 {\n\
+           let v = if c { a } else { b };\n\
+           return lane0(&v);\n\
+         }",
+        "pick",
+    );
+    assert!(did, "the function lowers");
+    assert_eq!(address_taken_slots(&w), 1, "the slot of `v` has an address");
+    verify_hir_stream(&w);
+}
+
+fn borrow_memref_slot(name: &str, ty: LoweredTy) {
+    let registry = registry_of("");
+    let mut lowerer = Lowerer::new(&registry);
+    let slot = lowerer.emit_alloca(ty.clone());
+    let local = lowerer.declare(&name.into(), Some(crate::syntax::LocalId(0)), None);
+    lowerer
+        .scope
+        .insert(local, Binding::Slot { reg: slot.reg, ty });
+    let borrow = Expr::Borrow(crate::syntax::BorrowExpr::new(
+        Box::new(Expr::Identifier(crate::syntax::IdentifierExpr::new(
+            name.into(),
+            crate::syntax::Span::default(),
+        ))),
+        false,
+        crate::syntax::Span::default(),
+    ));
+    let _ = lowerer.lower_expr(&borrow);
+}
+
+#[test]
+#[should_panic(expected = "address-taken alloca")]
+fn borrowing_a_scalar_memref_slot_stops_at_the_borrow() {
+    borrow_memref_slot("x", LoweredTy::Scalar(ElementType::I32));
+}
+
+#[test]
+#[should_panic(expected = "address-taken alloca")]
+fn borrowing_a_vector_memref_slot_stops_at_the_borrow() {
+    borrow_memref_slot(
+        "v",
+        LoweredTy::Vector {
+            elem: ElementType::F32,
+            lanes: 4,
+        },
+    );
+}
+
 #[test]
 fn borrow_inside_a_struct_literal_materializes_its_base() {
     // #275: a `&x` inside an aggregate literal (`Holder { r : &x }`, a reference-typed field)
@@ -2866,12 +3058,9 @@ fn borrow_inside_a_struct_literal_materializes_its_base() {
         "main",
     );
     assert!(did, "the reference-typed-field program lowers");
-    let addressable = w
-        .local_hir_stream
-        .iter()
-        .any(|i| i.opcode == Opcode::Alloca && i.imm == crate::bytecode::IMM_ADDRESS_TAKEN);
-    assert!(
-        addressable,
+    assert_eq!(
+        address_taken_slots(&w),
+        1,
         "`&x` inside the struct literal materializes `x` as an addressable slot"
     );
 }
@@ -4558,4 +4747,54 @@ fn missing_enum_fields_keep_the_named_decline(#[case] field_count: usize, #[case
         ),
         "a missing enum storage field must keep its named decline"
     );
+}
+
+#[rstest::rstest]
+#[case("scalar", "vector")]
+#[case("vector", "unknown")]
+#[case("unknown", "vector")]
+fn a_vector_on_either_side_of_a_product_gives_its_type(#[case] lhs: &str, #[case] rhs: &str) {
+    let registry = registry_of("");
+    let mut lowerer = Lowerer::new(&registry);
+    let vector = LoweredTy::Vector {
+        elem: ElementType::U32,
+        lanes: 4,
+    };
+    // The uses below have no IDs, so they find these locals by their names.
+    let vector_local = lowerer.declare(&"vector".into(), Some(crate::syntax::LocalId(0)), None);
+    let scalar_local = lowerer.declare(&"scalar".into(), Some(crate::syntax::LocalId(1)), None);
+    lowerer.scope.insert(
+        vector_local,
+        Binding::Reg(Val {
+            reg: Register(0),
+            ty: vector.clone(),
+        }),
+    );
+    lowerer.scope.insert(
+        scalar_local,
+        Binding::Reg(Val {
+            reg: Register(1),
+            ty: LoweredTy::Scalar(ElementType::U32),
+        }),
+    );
+    let id = |name: &str| {
+        Box::new(Expr::Identifier(crate::syntax::IdentifierExpr::new(
+            name.into(),
+            crate::syntax::Span::default(),
+        )))
+    };
+    let mut product = crate::syntax::BinaryOpExpr::new(
+        id(lhs),
+        BinaryOp::Mul,
+        id(rhs),
+        crate::syntax::Span::default(),
+    );
+    product.operand_ty = Some(ElementType::U32);
+    assert!(matches!(
+        lowerer.infer_expr_ty(&Expr::BinaryOp(product)),
+        Some(LoweredTy::Vector {
+            elem: ElementType::U32,
+            lanes: 4,
+        })
+    ));
 }

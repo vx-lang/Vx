@@ -1,0 +1,25 @@
+//===- a_map_closure_returns_a_number_or_a_bool.vx - Vx Compiler ---*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `t.map(f)` makes a tensor of what `f` returns, and an element of a tensor is a number or a
+// `bool`. So a closure that returns a struct is an error.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+
+struct Pair {
+  a : f32,
+  b : f32,
+}
+
+fn main() -> i32 {
+  let t : Tensor<f32, [4]> = [1.0, 2.0, 3.0, 4.0];
+  // CHECK: Error at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: map builds its result from what its function returns, so the function must return a number or a bool, not Pair
+  let _pairs = t.map(| x : f32 | Pair {
+    a : x, b : x
+  });
+  return 0;
+}

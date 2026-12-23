@@ -540,6 +540,7 @@ fn le(a: Exact, b: Exact) -> Exact {
 /// result gives the facts its own name.
 fn result_name(at: Span) -> Expr {
     Expr::Identifier(IdentifierExpr {
+        local: None,
         name: format!("$result_{}_{}", at.line, at.column).into(),
         span: at,
     })
@@ -1085,7 +1086,7 @@ impl<'a> TypeChecker<'a> {
     /// drop can free memory.
     pub(crate) fn pointer_facts_end_scope(
         &mut self,
-        vars: &HashMap<crate::symbol::Symbol, (Type, Topology)>,
+        vars: &HashMap<crate::symbol::Symbol, crate::hir::env::ScopeVar>,
     ) {
         self.pointer_facts_end_storage(vars);
         for name in vars.keys() {
@@ -1097,11 +1098,11 @@ impl<'a> TypeChecker<'a> {
     /// a drop.
     fn pointer_facts_end_storage(
         &mut self,
-        vars: &HashMap<crate::symbol::Symbol, (Type, Topology)>,
+        vars: &HashMap<crate::symbol::Symbol, crate::hir::env::ScopeVar>,
     ) {
         let at = self.errors.at;
         let mut dropped: Vec<&str> = Vec::new();
-        for (name, (ty, _)) in vars {
+        for (name, crate::hir::env::ScopeVar { ty: (ty, _), .. }) in vars {
             if self.pointer_facts.has_local(name.as_ref()) {
                 let why = self.in_branch(format!("the end of the scope of `{name}`"));
                 self.pointer_facts.end_local(name.as_ref(), at, &why);
@@ -1318,6 +1319,7 @@ impl<'a> TypeChecker<'a> {
             return;
         };
         let to = Expr::Identifier(IdentifierExpr {
+            local: None,
             name: name.into(),
             span: fc.span,
         });
@@ -1914,6 +1916,7 @@ impl<'a> TypeChecker<'a> {
             let outside =
                 declared.contains_key(name.as_ref()) || self.lookup(name.as_ref()).is_some();
             let use_of = Expr::Identifier(IdentifierExpr {
+                local: None,
                 name: name.clone(),
                 span: Span::default(),
             });
@@ -2245,6 +2248,7 @@ impl<'a> TypeChecker<'a> {
                 arg.clone()
             } else {
                 Expr::Identifier(IdentifierExpr {
+                    local: None,
                     name: format!("$arg_{}_{}_{i}", at.line, at.column).into(),
                     span: at,
                 })
@@ -2525,6 +2529,7 @@ impl<'a> TypeChecker<'a> {
                 arg.clone()
             } else {
                 Expr::Identifier(IdentifierExpr {
+                    local: None,
                     name: format!("$arg_{}_{}_{i}", span.line, span.column).into(),
                     span: *span,
                 })
@@ -2556,7 +2561,8 @@ impl<'a> TypeChecker<'a> {
             let m = crate::hir::prover::substitute_names(len, &names);
             let writable = names_a_mut_pointer(&params, pointers[0]);
             let goal = self.pointer_goal(function, &values, &m, None, writable);
-            if self.prove_exact(&goal) {
+            let proof = self.try_prove_exact(&goal);
+            if proof == Ok(true) {
                 continue;
             }
             if trusted {
@@ -2575,6 +2581,9 @@ impl<'a> TypeChecker<'a> {
                 None => self.note_of_a_lost_invariant(|c| c.prove_exact(&goal)),
             };
             let read_only = self.read_only_note(function, &values, &m, writable);
+            if let Err(e) = &proof {
+                self.warn_about_the_solver(e);
+            }
             let error = self.errors.error_with_code(
                 crate::diagnostic::DiagnosticCode::E8006,
                 format!(

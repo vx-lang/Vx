@@ -53,7 +53,9 @@
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/Support/Error.h"
+#include "llvm/Support/MathExtras.h"
 #include "llvm/Support/raw_ostream.h"
+#include <algorithm>
 #include <functional>
 #include <map>
 
@@ -101,6 +103,9 @@ constexpr int64_t metalThreadgroupBytes = 32 * 1024;
 
 // A loop of constant bounds with at most this many passes is unrolled.
 constexpr int64_t maxUnrolledTrips = 16;
+
+// The threads of a SIMD-group on every Apple GPU that Vx compiles for.
+constexpr int64_t simdgroupThreads = 32;
 
 // Where a memref's elements are: `ptr[origin + i0 * strides[0] + ...]`.
 // `origin` is the index of the memref's first element in `ptr`.
@@ -791,6 +796,117 @@ bool Printer::op(Operation *o) {
   return fail(o, "the Metal code generator cannot print this op");
 }
 
+static bool isSubgroupBarrier(Operation *op) {
+  return op->getName().getStringRef() == "nvvm.bar.warp.sync";
+}
+
+static bool shouldUnroll(int64_t trips) {
+  return trips > 1 && trips <= maxUnrolledTrips;
+}
+
+template <typename Fn> static bool allInIfOrForRegions(Operation *op, Fn &&fn) {
+  for (Region &r : op->getRegions())
+    for (Block &b : r)
+      for (Operation &inner : b)
+        if (!fn(&inner))
+          return false;
+  return true;
+}
+
+static Value stripViews(Value v) {
+  while (Operation *def = v.getDefiningOp()) {
+    if (auto meta = dyn_cast<memref::ExtractStridedMetadataOp>(def))
+      v = meta.getSource();
+    else if (isa<memref::CastOp, memref::MemorySpaceCastOp,
+                 memref::ReinterpretCastOp, memref::SubViewOp>(def))
+      v = def->getOperand(0);
+    else
+      break;
+  }
+  return v;
+}
+
+static bool isSharedMemorySpace(Attribute memSpace) {
+  auto space = dyn_cast_or_null<IntegerAttr>(memSpace);
+  return (space && space.getInt() == 3) ||
+         isa_and_nonnull<gpu::AddressSpaceAttr>(memSpace);
+}
+
+static bool isPrivateAlloca(Value v) {
+  auto alloca = stripViews(v).getDefiningOp<memref::AllocaOp>();
+  if (!alloca)
+    return false;
+  Attribute ms = alloca.getType().getMemorySpace();
+  if (!ms)
+    return true;
+  auto space = dyn_cast<IntegerAttr>(ms);
+  return space && space.getInt() == 0;
+}
+
+static bool isReadonlyDeviceArg(Value v, gpu::GPUFuncOp f) {
+  auto arg = dyn_cast<BlockArgument>(stripViews(v));
+  if (!f || !arg || arg.getOwner() != &f.getBody().front())
+    return false;
+  auto access = f->getAttrOfType<ArrayAttr>("vx.arg_access");
+  unsigned idx = arg.getArgNumber();
+  return access && idx < access.size() &&
+         cast<StringAttr>(access[idx]).getValue() == "readonly";
+}
+
+static std::optional<StringRef> sharedGlobalName(Value v) {
+  auto get = stripViews(v).getDefiningOp<memref::GetGlobalOp>();
+  if (!get || !isSharedMemorySpace(get.getType().getMemorySpace()))
+    return std::nullopt;
+  return get.getName();
+}
+
+// Whether `op` (recursively inside `scf.if` and `scf.for`) touches no shared
+// or writable device memory: only pure ops, subgroup shuffles/reductions/hints,
+// private alloca accesses, and loads from readonly device arguments.
+static bool isThreadLocalOrReadonlyOp(Operation *op, gpu::GPUFuncOp f) {
+  if (isa<scf::IfOp, scf::ForOp>(op))
+    return allInIfOrForRegions(op, [&](Operation *inner) {
+      return isThreadLocalOrReadonlyOp(inner, f);
+    });
+  if (isa<scf::YieldOp>(op) ||
+      (op->getNumRegions() == 0 && isMemoryEffectFree(op)) ||
+      isa<gpu::SubgroupReduceOp, gpu::ShuffleOp>(op) ||
+      op->getName().getStringRef() == "vx.subgroup_schedule_barrier")
+    return true;
+  if (auto load = dyn_cast<memref::LoadOp>(op))
+    return isPrivateAlloca(load.getMemRef()) ||
+           isReadonlyDeviceArg(load.getMemRef(), f);
+  if (auto store = dyn_cast<memref::StoreOp>(op))
+    return isPrivateAlloca(store.getMemRef());
+  return false;
+}
+
+// Whether `o` is followed by a block barrier (`gpu.barrier`) with only
+// thread-local or readonly-device ops between them. Steps out of enclosing
+// `scf.if` and `scf.index_switch` regions because subgroup barriers require
+// uniform control flow, and never steps out of loops.
+static bool followedByBlockBarrier(Operation *o) {
+  auto f = o->getParentOfType<gpu::GPUFuncOp>();
+  Operation *cur = o;
+  while (cur) {
+    for (Operation *n = cur->getNextNode(); n; n = n->getNextNode()) {
+      if (isa<gpu::BarrierOp>(n))
+        return true;
+      if (isa<scf::YieldOp>(n))
+        break;
+      if (isThreadLocalOrReadonlyOp(n, f))
+        continue;
+      return false;
+    }
+    Operation *parent = cur->getParentOp();
+    if (isa_and_nonnull<scf::IfOp, scf::IndexSwitchOp>(parent))
+      cur = parent;
+    else
+      return false;
+  }
+  return false;
+}
+
 // A matmul of tiles that the lowering left for the simdgroup matrices
 // (`fitsSimdgroupMatrices` in src/dialect/VxLowering.cpp). Each 8 x 8 piece of
 // the result is a simdgroup_float8x8. With `accumulate` it starts from the old
@@ -849,7 +965,11 @@ bool Printer::laneMatmul(Operation *o) {
   // matrices of the kernel already hold the value it starts from.
   if (!number) {
     line() << "simdgroup_float8x8 " << c << "[" << rows * cols << "];\n";
+    if (shouldUnroll(rows))
+      line() << "#pragma clang loop unroll(full)\n";
     line() << "for (int i = 0; i < " << r << "; i++)\n";
+    if (shouldUnroll(cols))
+      line() << "  #pragma clang loop unroll(full)\n";
     line() << "  for (int j = 0; j < " << n << "; j++)\n";
     if (o->hasAttr("accumulate"))
       line() << "    simdgroup_load(" << c << "[i * " << n << " + j], " << at(0)
@@ -859,23 +979,37 @@ bool Printer::laneMatmul(Operation *o) {
       line() << "    " << c << "[i * " << n
              << " + j] = simdgroup_float8x8(0);\n";
   }
+  if (shouldUnroll(inner / 8))
+    line() << "#pragma clang loop unroll(full)\n";
   line() << "for (int k = 0; k < " << inner << "; k += 8) {\n";
   line() << "  " << matrix[1] << " " << a << "[" << r << "];\n";
   line() << "  " << matrix[2] << " " << b << "[" << n << "];\n";
+  if (shouldUnroll(rows))
+    line() << "  #pragma clang loop unroll(full)\n";
   line() << "  for (int i = 0; i < " << r << "; i++)\n";
   line() << "    simdgroup_load(" << a << "[i], " << at(1) << " + i * 8 * "
          << stride[1] << " + k, " << stride[1] << ");\n";
+  if (shouldUnroll(cols))
+    line() << "  #pragma clang loop unroll(full)\n";
   line() << "  for (int j = 0; j < " << n << "; j++)\n";
   line() << "    simdgroup_load(" << b << "[j], " << at(2) << " + k * "
          << stride[2] << " + j * 8, " << stride[2] << ");\n";
+  if (shouldUnroll(rows))
+    line() << "  #pragma clang loop unroll(full)\n";
   line() << "  for (int i = 0; i < " << r << "; i++)\n";
+  if (shouldUnroll(cols))
+    line() << "    #pragma clang loop unroll(full)\n";
   line() << "    for (int j = 0; j < " << n << "; j++)\n";
   line() << "      simdgroup_multiply_accumulate(" << c << "[i * " << n
          << " + j], " << a << "[i], " << b << "[j], " << c << "[i * " << n
          << " + j]);\n";
   line() << "}\n";
   if (!number) {
+    if (shouldUnroll(rows))
+      line() << "#pragma clang loop unroll(full)\n";
     line() << "for (int i = 0; i < " << r << "; i++)\n";
+    if (shouldUnroll(cols))
+      line() << "  #pragma clang loop unroll(full)\n";
     line() << "  for (int j = 0; j < " << n << "; j++)\n";
     line() << "    simdgroup_store(" << c << "[i * " << n << " + j], " << at(0)
            << " + i * 8 * " << stride[0] << " + j * 8, " << stride[0] << ");\n";
@@ -891,8 +1025,10 @@ bool Printer::laneFill(Operation *o) {
   auto number = o->getAttrOfType<IntegerAttr>(simdgroupRegisters);
   auto pieces = registerSums[number.getInt()];
   std::string sums = "vx_sums" + std::to_string(number.getInt());
-  line() << "for (int i = 0; i < " << pieces.first * pieces.second
-         << "; i++)\n";
+  int64_t count = pieces.first * pieces.second;
+  if (shouldUnroll(count))
+    line() << "#pragma clang loop unroll(full)\n";
+  line() << "for (int i = 0; i < " << count << "; i++)\n";
   line() << "  " << sums << "[i] = make_filled_simdgroup_matrix<float, 8, 8>("
          << name(o->getOperand(1)) << ");\n";
   return true;
@@ -949,12 +1085,14 @@ bool Printer::laneCopy(Operation *o) {
   line() << "  }\n";
   --depth;
   line() << "}\n";
-  if (o->hasAttr("subgroup"))
-    line() << "simdgroup_barrier(mem_flags::mem_device | "
-              "mem_flags::mem_threadgroup);\n";
-  else
+  if (o->hasAttr("subgroup")) {
+    if (!followedByBlockBarrier(o))
+      line() << "simdgroup_barrier(mem_flags::mem_device | "
+                "mem_flags::mem_threadgroup);\n";
+  } else {
     line() << "threadgroup_barrier(mem_flags::mem_device | "
               "mem_flags::mem_threadgroup);\n";
+  }
   return true;
 }
 
@@ -976,9 +1114,13 @@ bool Printer::laneScaleRows(Operation *o) {
   ++depth;
   line() << "const int " << row
          << " = (int)(vx_lane / 16) * 4 + (int)(vx_lane / 2) % 4;\n";
+  if (shouldUnroll(pieces.first))
+    line() << "#pragma clang loop unroll(full)\n";
   line() << "for (int i = 0; i < " << pieces.first << "; i++) {\n";
   line() << "  const float s = " << scale.ptr << "[" << scale.origin
          << " + (i * 8 + " << row << ") * " << scale.strides[0] << "];\n";
+  if (shouldUnroll(pieces.second))
+    line() << "  #pragma clang loop unroll(full)\n";
   line() << "  for (int j = 0; j < " << pieces.second << "; j++) {\n";
   line() << "    thread auto &e = " << sums << "[i * " << pieces.second
          << " + j].thread_elements();\n";
@@ -989,6 +1131,11 @@ bool Printer::laneScaleRows(Operation *o) {
   --depth;
   line() << "}\n";
   return true;
+}
+
+// MSL promotes `ushort * ushort` to a signed `int`, which can overflow.
+static std::string i16Product(const std::string &x, const std::string &y) {
+  return "(short)((uint)(ushort)" + x + " * (uint)(ushort)" + y + ")";
 }
 
 bool Printer::arith(Operation *o) {
@@ -1080,17 +1227,12 @@ bool Printer::arith(Operation *o) {
     std::string ty, uty;
     if (!type(t, ty, o) || !unsignedType(t, uty, o))
       return false;
-    if (isa<VectorType>(t) && getElementTypeOrSelf(t).isInteger(1))
-      return fail(o, "this op on vectors, which Metal does not apply to each "
-                     "element");
-    if (t.isInteger(1))
+    if (getElementTypeOrSelf(t).isInteger(1))
       return fail(o, "this op on i1");
     std::string x = name(mul.getLhs()), y = name(mul.getRhs());
-    // MSL promotes `ushort * ushort` to a signed `int`, which can overflow.
-    std::string low =
-        t.isInteger(16)
-            ? "(short)((uint)(ushort)" + x + " * (uint)(ushort)" + y + ")"
-            : "(" + ty + ")((" + uty + ")" + x + " * (" + uty + ")" + y + ")";
+    std::string low = t.isInteger(16) ? i16Product(x, y)
+                                      : "(" + ty + ")((" + uty + ")" + x +
+                                            " * (" + uty + ")" + y + ")";
     line() << ty << " " << define(mul.getLow()) << " = " << low << ";\n";
     line() << ty << " " << define(mul.getHigh()) << " = (" << ty << ")mulhi(("
            << uty << ")" << x << ", (" << uty << ")" << y << ");\n";
@@ -1151,8 +1293,11 @@ bool Printer::arith(Operation *o) {
   if (auto it = wrapping.find(opName); it != wrapping.end()) {
     if (t.isInteger(1))
       return fail(o, "this op on i1");
-    expr = "(" + ty + ")((" + uty + ")" + a(0) + " " + it->second.str() + " (" +
-           uty + ")" + a(1) + ")";
+    if (isa<arith::MulIOp>(o) && t.isInteger(16))
+      expr = i16Product(a(0), a(1));
+    else
+      expr = "(" + ty + ")((" + uty + ")" + a(0) + " " + it->second.str() +
+             " (" + uty + ")" + a(1) + ")";
   } else if (auto it = plain.find(opName); it != plain.end()) {
     expr = a(0) + " " + it->second.str() + " " + a(1);
   } else if (isa<arith::RemFOp>(o)) {
@@ -1861,9 +2006,11 @@ bool Printer::vectorOp(Operation *o) {
                        : "(" + ty + ")((" + uty + ")" + l + " + (" + uty + ")" +
                              e + ")";
       case K::MUL:
-        return isFloat ? "(" + l + " * " + e + ")"
-                       : "(" + ty + ")((" + uty + ")" + l + " * (" + uty + ")" +
-                             e + ")";
+        if (isFloat)
+          return "(" + l + " * " + e + ")";
+        if (r.getType().isInteger(16))
+          return i16Product(l, e);
+        return "(" + ty + ")((" + uty + ")" + l + " * (" + uty + ")" + e + ")";
       case K::MAXNUMF:
         return "fmax(" + l + ", " + e + ")";
       case K::MINNUMF:
@@ -2344,83 +2491,576 @@ accessOf(Operation *op) {
   return std::nullopt;
 }
 
+static bool wideEnoughForRange(Type ty) {
+  return ty.isIndex() ||
+         (isa<IntegerType>(ty) && ty.getIntOrFloatBitWidth() >= 32);
+}
+
+// The threads of a block along `d`, when each launch of the kernel around `o`
+// has a block of the same size.
+static std::optional<int64_t> knownBlockThreads(Operation *o,
+                                                gpu::Dimension d) {
+  auto f = o->getParentOfType<gpu::GPUFuncOp>();
+  if (!f || !f.getKnownBlockSize())
+    return std::nullopt;
+  return (*f.getKnownBlockSize())[static_cast<unsigned>(d)];
+}
+
+// Inclusive non-negative ranges [lo, hi] of integer and index values, deduced
+// from constants, the ids of threads, lanes and subgroups, `scf.for` induction
+// variables, casts, bounded addition/multiplication/division/remainder,
+// `memref.extract_strided_metadata` offsets, and enclosing `scf.if` guards.
+// Every returned bound satisfies `0 <= lo <= hi <= (1 << 30)`.
+//
+// The ranges stay valid only while no op that they come from changes.
+class NonNegativeRanges {
+public:
+  using Range = std::pair<int64_t, int64_t>;
+
+  // The range of `v` at `at`, or none when there is no proof of one.
+  std::optional<Range> of(Value v, Operation *at) {
+    // The guards around `at` depend only on its region.
+    std::pair<Value, Region *> key(v, at->getParentRegion());
+    if (auto it = known.find(key); it != known.end())
+      return it->second;
+    std::optional<Range> range = compute(v, at);
+    known[key] = range;
+    return range;
+  }
+
+private:
+  std::optional<Range> compute(Value v, Operation *at);
+
+  llvm::DenseMap<std::pair<Value, Region *>, std::optional<Range>> known;
+};
+
+std::optional<NonNegativeRanges::Range>
+NonNegativeRanges::compute(Value v, Operation *at) {
+  constexpr int64_t kMaxBound = 1LL << 30;
+  auto tighten = [&](Range r) {
+    for (Operation *p = at->getParentOp(); p; p = p->getParentOp()) {
+      auto ifOp = dyn_cast<scf::IfOp>(p);
+      if (!ifOp || !ifOp.getThenRegion().isAncestor(at->getParentRegion()))
+        continue;
+      auto cmp = ifOp.getCondition().getDefiningOp<arith::CmpIOp>();
+      if (!cmp)
+        continue;
+      auto pred = cmp.getPredicate();
+      if ((pred == arith::CmpIPredicate::slt ||
+           pred == arith::CmpIPredicate::ult) &&
+          cmp.getLhs() == v) {
+        if (std::optional<int64_t> k = getConstantIntValue(cmp.getRhs());
+            k && *k > 0)
+          r.second = std::min(r.second, *k - 1);
+      }
+    }
+    return r;
+  };
+  if (std::optional<int64_t> c = getConstantIntValue(v)) {
+    if (*c < 0 || *c > kMaxBound)
+      return std::nullopt;
+    return std::make_pair(*c, *c);
+  }
+  if (auto arg = dyn_cast<BlockArgument>(v)) {
+    if (auto forOp =
+            dyn_cast_or_null<scf::ForOp>(arg.getOwner()->getParentOp());
+        forOp && arg == forOp.getInductionVar() && !forOp.getUnsignedCmp() &&
+        wideEnoughForRange(v.getType())) {
+      auto lb = of(forOp.getLowerBound(), forOp);
+      std::optional<int64_t> ub = getConstantIntValue(forOp.getUpperBound());
+      std::optional<int64_t> step = getConstantIntValue(forOp.getStep());
+      if (lb && ub && step && *ub > lb->first && *ub <= kMaxBound &&
+          *step > 0 && *step <= kMaxBound)
+        return tighten({lb->first, *ub - 1});
+    }
+    return std::nullopt;
+  }
+  Operation *def = v.getDefiningOp();
+  if (!def)
+    return std::nullopt;
+  // The range of an id that is below `count` and below the `upper_bound` of its
+  // op. Each of the two can be missing.
+  auto idBelow = [&](std::optional<llvm::APInt> upperBound,
+                     std::optional<int64_t> count) -> std::optional<Range> {
+    if (upperBound && upperBound->isStrictlyPositive() &&
+        upperBound->ule(kMaxBound)) {
+      int64_t ub = upperBound->getZExtValue();
+      count = count ? std::min(*count, ub) : ub;
+    }
+    if (!count || *count <= 0 || *count > kMaxBound)
+      return std::nullopt;
+    return tighten({0, *count - 1});
+  };
+  if (auto id = dyn_cast<gpu::ThreadIdOp>(def))
+    return idBelow(id.getUpperBound(),
+                   knownBlockThreads(id, id.getDimension()));
+  if (auto id = dyn_cast<gpu::LaneIdOp>(def))
+    return idBelow(id.getUpperBound(), simdgroupThreads);
+  if (auto id = dyn_cast<gpu::SubgroupIdOp>(def)) {
+    // It prints as `vx_tid.x / vx_simd`, so only the x axis counts.
+    std::optional<int64_t> count = knownBlockThreads(id, gpu::Dimension::x);
+    if (count)
+      count = (*count + simdgroupThreads - 1) / simdgroupThreads;
+    return idBelow(id.getUpperBound(), count);
+  }
+  if (isa<arith::IndexCastOp, arith::IndexCastUIOp, arith::ExtUIOp,
+          arith::ExtSIOp>(def)) {
+    if (!wideEnoughForRange(v.getType()))
+      return std::nullopt;
+    auto inner = of(def->getOperand(0), at);
+    if (!inner)
+      return std::nullopt;
+    return tighten(*inner);
+  }
+  if (isa<arith::AddIOp>(def)) {
+    if (!wideEnoughForRange(v.getType()))
+      return std::nullopt;
+    auto lhs = of(def->getOperand(0), at);
+    auto rhs = of(def->getOperand(1), at);
+    int64_t lo = 0, hi = 0;
+    if (!lhs || !rhs || llvm::AddOverflow(lhs->first, rhs->first, lo) ||
+        llvm::AddOverflow(lhs->second, rhs->second, hi) || hi > kMaxBound)
+      return std::nullopt;
+    return tighten({lo, hi});
+  }
+  if (isa<arith::MulIOp>(def)) {
+    if (!wideEnoughForRange(v.getType()))
+      return std::nullopt;
+    auto lhs = of(def->getOperand(0), at);
+    auto rhs = of(def->getOperand(1), at);
+    int64_t lo = 0, hi = 0;
+    if (!lhs || !rhs || llvm::MulOverflow(lhs->first, rhs->first, lo) ||
+        llvm::MulOverflow(lhs->second, rhs->second, hi) || hi > kMaxBound)
+      return std::nullopt;
+    return tighten({lo, hi});
+  }
+  if (isa<arith::DivUIOp, arith::DivSIOp>(def)) {
+    auto lhs = of(def->getOperand(0), at);
+    std::optional<int64_t> d = getConstantIntValue(def->getOperand(1));
+    if (!lhs || !d || *d <= 0)
+      return std::nullopt;
+    return tighten({lhs->first / *d, lhs->second / *d});
+  }
+  if (isa<arith::RemUIOp, arith::RemSIOp>(def)) {
+    auto lhs = of(def->getOperand(0), at);
+    std::optional<int64_t> d = getConstantIntValue(def->getOperand(1));
+    if (!lhs || !d || *d <= 0)
+      return std::nullopt;
+    return tighten({0, std::min(lhs->second, *d - 1)});
+  }
+  if (auto meta = dyn_cast<memref::ExtractStridedMetadataOp>(def);
+      meta && v == meta.getOffset()) {
+    if (auto rc = meta.getSource().getDefiningOp<memref::ReinterpretCastOp>()) {
+      OpFoldResult off = rc.getMixedOffsets()[0];
+      if (auto attr = dyn_cast<Attribute>(off)) {
+        int64_t c = cast<IntegerAttr>(attr).getInt();
+        if (c >= 0 && c <= kMaxBound)
+          return std::make_pair(c, c);
+        return std::nullopt;
+      }
+      return of(cast<Value>(off), at);
+    }
+    if (auto srcTy = dyn_cast<MemRefType>(meta.getSource().getType())) {
+      SmallVector<int64_t> strides;
+      int64_t off;
+      if (succeeded(srcTy.getStridesAndOffset(strides, off)) &&
+          !ShapedType::isDynamic(off) && off >= 0 && off <= kMaxBound)
+        return std::make_pair(off, off);
+    }
+  }
+  return std::nullopt;
+}
+
+// Replaces each `scf.for` that is provably single-trip (`step >= ub > 0` and
+// `0 <= lb < ub`) with its body. This removes the single-pass `across
+// subgroups` and `across lanes` loop wrappers on the Apple GPU so CSE merges
+// subgroup and lane index math across consecutive phases.
+static void foldSingleTripForLoops(gpu::GPUModuleOp m) {
+  SmallVector<scf::ForOp> loops;
+  m.walk([&](scf::ForOp f) { loops.push_back(f); });
+  for (scf::ForOp f : loops) {
+    if (f.getUnsignedCmp() || !f.getInitArgs().empty() ||
+        !wideEnoughForRange(f.getInductionVar().getType()))
+      continue;
+    std::optional<int64_t> ub = getConstantIntValue(f.getUpperBound());
+    std::optional<int64_t> step = getConstantIntValue(f.getStep());
+    if (!ub || !step || *ub <= 0 || *step < *ub || *ub > (1LL << 30) ||
+        *step > (1LL << 30))
+      continue;
+    // A new analysis for each loop, because this removes the loop.
+    auto range = NonNegativeRanges().of(f.getLowerBound(), f);
+    if (!range || range->first < 0 || range->second >= *ub)
+      continue;
+    Block *body = f.getBody();
+    auto yield = cast<scf::YieldOp>(body->getTerminator());
+    f.getInductionVar().replaceAllUsesWith(f.getLowerBound());
+    Block *parent = f->getBlock();
+    parent->getOperations().splice(Block::iterator(f), body->getOperations(),
+                                   body->begin(), Block::iterator(yield));
+    f.erase();
+  }
+}
+
+// Walks backward from `bar` in the same block until an explicit barrier.
+// Returns true iff every intervening op writes no non-private memory and reads
+// only private allocas, readonly device args, or shared globals (recorded in
+// `sharedReads`). Stops with false at block start so loop backedges stay safe.
+static bool collectReadOnlyBeforeBarrier(Operation *bar, gpu::GPUFuncOp f,
+                                         llvm::StringSet<> &sharedReads) {
+  std::function<bool(Operation *)> scanOp = [&](Operation *op) -> bool {
+    if (isa<scf::IfOp, scf::ForOp>(op))
+      return allInIfOrForRegions(op, scanOp);
+    if (isThreadLocalOrReadonlyOp(op, f))
+      return true;
+    if (auto load = dyn_cast<memref::LoadOp>(op)) {
+      if (std::optional<StringRef> sym = sharedGlobalName(load.getMemRef())) {
+        sharedReads.insert(*sym);
+        return true;
+      }
+    }
+    return false;
+  };
+  for (Operation *p = bar->getPrevNode(); p; p = p->getPrevNode()) {
+    if (isa<gpu::BarrierOp>(p) || isSubgroupBarrier(p))
+      return true;
+    if (!scanOp(p))
+      return false;
+  }
+  return false;
+}
+
+// Walks forward from `bar` in the same block until `gpu.barrier`. Returns true
+// iff every intervening op does only thread-local or readonly-device work, or
+// stores to shared globals not in `sharedReads` (with no shared loads).
+static bool onlyDisjointSharedWritesBeforeBlockBarrier(
+    Operation *bar, gpu::GPUFuncOp f, const llvm::StringSet<> &sharedReads) {
+  std::function<bool(Operation *)> scanOp = [&](Operation *op) -> bool {
+    if (isa<scf::IfOp, scf::ForOp>(op))
+      return allInIfOrForRegions(op, scanOp);
+    if (isThreadLocalOrReadonlyOp(op, f))
+      return true;
+    if (auto store = dyn_cast<memref::StoreOp>(op)) {
+      if (std::optional<StringRef> sym = sharedGlobalName(store.getMemRef()))
+        return !sharedReads.contains(*sym);
+    }
+    return false;
+  };
+  for (Operation *n = bar->getNextNode(); n; n = n->getNextNode()) {
+    if (isa<gpu::BarrierOp>(n))
+      return true;
+    if (!scanOp(n))
+      return false;
+  }
+  return false;
+}
+
+// Removes a subgroup barrier (`nvvm.bar.warp.sync`) that orders no two accesses
+// to the same memory. A block barrier (`gpu.barrier`) follows it, and one of
+// these is true:
+// - Between the two barriers, the lanes touch only their own private memory and
+//   read-only device memory.
+// - Since the barrier before it, the lanes wrote only private memory. Between
+//   it and the block barrier, they read no shared memory, and write only shared
+//   tiles that they did not read since the barrier before it.
+static void elideRedundantSubgroupBarriers(gpu::GPUModuleOp m) {
+  SmallVector<Operation *> barriers;
+  m.walk([&](Operation *op) {
+    if (isSubgroupBarrier(op))
+      barriers.push_back(op);
+  });
+  std::reverse(barriers.begin(), barriers.end());
+  for (Operation *bar : barriers) {
+    auto f = bar->getParentOfType<gpu::GPUFuncOp>();
+    if (followedByBlockBarrier(bar)) {
+      bar->erase();
+      continue;
+    }
+    llvm::StringSet<> sharedReads;
+    if (collectReadOnlyBeforeBarrier(bar, f, sharedReads) &&
+        onlyDisjointSharedWritesBeforeBlockBarrier(bar, f, sharedReads))
+      bar->erase();
+  }
+}
+
+struct SplitOffset {
+  Value dyn;
+  int64_t constant = 0;
+};
+
+// Splits an integer or index value into a non-negative dynamic base and a
+// non-negative additive constant (`v == dyn + constant`, with `dyn == nullptr`
+// when `v` is a non-negative constant). Only splits an `arith.addi` when
+// `ranges` proves that the base is in [0, hi] and `hi + constant <= (1 << 30)`,
+// so splitting can never break 32-bit wrapping arithmetic or form an
+// out-of-bounds negative base pointer.
+static SplitOffset splitConstOffset(Value v, Operation *at,
+                                    NonNegativeRanges &ranges) {
+  constexpr int64_t kMaxBound = 1LL << 30;
+  if (std::optional<int64_t> c = getConstantIntValue(v)) {
+    if (*c >= 0 && *c <= kMaxBound)
+      return {Value(), *c};
+    return {v, 0};
+  }
+  if (auto cast = v.getDefiningOp<arith::IndexCastOp>()) {
+    Type srcTy = cast.getIn().getType();
+    if (srcTy.isInteger(32) || srcTy.isInteger(64)) {
+      SplitOffset inner = splitConstOffset(cast.getIn(), at, ranges);
+      if (!inner.dyn || inner.constant > 0)
+        return inner;
+    }
+    return {v, 0};
+  }
+  if (auto cast = v.getDefiningOp<arith::IndexCastUIOp>()) {
+    Type srcTy = cast.getIn().getType();
+    if (srcTy.isInteger(32) || srcTy.isInteger(64)) {
+      SplitOffset inner = splitConstOffset(cast.getIn(), at, ranges);
+      if (!inner.dyn || inner.constant > 0)
+        return inner;
+    }
+    return {v, 0};
+  }
+  if (auto add = v.getDefiningOp<arith::AddIOp>();
+      add && wideEnoughForRange(v.getType())) {
+    Value other;
+    int64_t k = 0;
+    if (std::optional<int64_t> n = getConstantIntValue(add.getRhs())) {
+      other = add.getLhs();
+      k = *n;
+    } else if (std::optional<int64_t> n = getConstantIntValue(add.getLhs())) {
+      other = add.getRhs();
+      k = *n;
+    }
+    if (other && k >= 0 && k <= kMaxBound) {
+      if (auto range = ranges.of(other, at);
+          range && range->second <= kMaxBound - k) {
+        SplitOffset inner = splitConstOffset(other, at, ranges);
+        int64_t sum = 0;
+        if (!llvm::AddOverflow(inner.constant, k, sum) && sum <= kMaxBound)
+          return {inner.dyn, sum};
+      }
+    }
+  }
+  return {v, 0};
+}
+
 // An access to shared memory at an index `x + c`, with a number `c`, as an
 // unrolled loop makes, becomes an access at `c` of a view that starts at `x`.
 // The printer then prints `(tile + x)[c]`, and the Metal compiler puts `c` in
 // the address. With `tile[x + c]` it computed each address, and an expert
-// product took 6% longer. Only a memref with a static identity layout, and
-// not device memory: there the same form made a flash attention 4% slower.
+// product took 6% longer. Also folds scalar accesses through strided
+// `memref.reinterpret_cast` views of shared memory into a single 1D base view
+// plus constant index so CSE shares one base pointer across unrolled offsets.
+// Not device memory: there the same form made a flash attention 4% slower.
 static void splitSharedOffsets(gpu::GPUModuleOp m) {
   SmallVector<Operation *> accesses;
   m.walk([&](Operation *op) {
     if (accessOf(op))
       accesses.push_back(op);
   });
+  // Below, only accesses change, and no range comes from an access.
+  NonNegativeRanges ranges;
+  // For multi-dimensional identity-layout shared memrefs (used by the legacy
+  // code generator), only fold scalar accesses to 1D views in blocks that have
+  // at least one constant index or splittable constant offset on that memref.
+  DenseSet<std::pair<Block *, Value>> blockMemrefsWithConstOffset;
+  for (Operation *op : accesses) {
+    if (!isa<memref::LoadOp, memref::StoreOp>(op))
+      continue;
+    auto [memref, indices] = *accessOf(op);
+    auto t = cast<MemRefType>(memref->get().getType());
+    if (!isSharedMemorySpace(t.getMemorySpace()) ||
+        !t.getLayout().isIdentity() || !t.hasStaticShape() || t.getRank() <= 1)
+      continue;
+    for (OpOperand &use : indices) {
+      SplitOffset s = splitConstOffset(use.get(), op, ranges);
+      if (!s.dyn || s.constant > 0) {
+        blockMemrefsWithConstOffset.insert({op->getBlock(), memref->get()});
+        break;
+      }
+    }
+  }
   for (Operation *op : accesses) {
     auto [memref, indices] = *accessOf(op);
     auto t = cast<MemRefType>(memref->get().getType());
-    auto space = dyn_cast_or_null<IntegerAttr>(t.getMemorySpace());
-    bool shared = (space && space.getInt() == 3) ||
-                  isa_and_nonnull<gpu::AddressSpaceAttr>(t.getMemorySpace());
-    if (!shared || !t.getLayout().isIdentity() || !t.hasStaticShape())
+    if (!isSharedMemorySpace(t.getMemorySpace()))
+      continue;
+    auto rc = memref->get().getDefiningOp<memref::ReinterpretCastOp>();
+    bool foldScalarTo1D = isa<memref::LoadOp, memref::StoreOp>(op) &&
+                          (rc || (t.getLayout().isIdentity() &&
+                                  t.hasStaticShape() && t.getRank() > 1 &&
+                                  blockMemrefsWithConstOffset.contains(
+                                      {op->getBlock(), memref->get()})));
+    if (!foldScalarTo1D && t.getLayout().isIdentity() && t.hasStaticShape()) {
+      SmallVector<int64_t> strides;
+      int64_t offset;
+      if (failed(t.getStridesAndOffset(strides, offset)))
+        continue;
+      OpBuilder b(op);
+      Location loc = op->getLoc();
+      Value start;
+      SmallVector<Value> rest;
+      for (auto [k, use] : llvm::enumerate(indices)) {
+        Value i = use.get();
+        SplitOffset s = splitConstOffset(i, op, ranges);
+        if (!s.dyn || s.constant == 0) {
+          rest.push_back(i);
+          continue;
+        }
+        Value x =
+            s.dyn.getType().isIndex()
+                ? s.dyn
+                : arith::IndexCastOp::create(b, loc, b.getIndexType(), s.dyn)
+                      .getResult();
+        Value scaled =
+            strides[k] == 1
+                ? x
+                : arith::MulIOp::create(
+                      b, loc, x,
+                      arith::ConstantIndexOp::create(b, loc, strides[k]));
+        start = start ? arith::AddIOp::create(b, loc, start, scaled).getResult()
+                      : scaled;
+        rest.push_back(arith::ConstantIndexOp::create(b, loc, s.constant));
+      }
+      if (!start)
+        continue;
+      SmallVector<OpFoldResult> sizes, unit;
+      for (int64_t n : t.getShape())
+        sizes.push_back(b.getIndexAttr(n));
+      for (int64_t st : strides)
+        unit.push_back(b.getIndexAttr(st));
+      auto viewType = MemRefType::get(
+          t.getShape(), t.getElementType(),
+          StridedLayoutAttr::get(b.getContext(), ShapedType::kDynamic, strides),
+          t.getMemorySpace());
+      Value view = memref::ReinterpretCastOp::create(
+          b, loc, viewType, memref->get(), OpFoldResult(start), sizes, unit);
+      memref->set(view);
+      indices.assign(rest);
+      continue;
+    }
+
+    if (!foldScalarTo1D)
       continue;
     SmallVector<int64_t> strides;
     int64_t offset;
-    if (failed(t.getStridesAndOffset(strides, offset)))
+    if (failed(t.getStridesAndOffset(strides, offset)) ||
+        llvm::any_of(strides, [](int64_t s) {
+          return ShapedType::isDynamic(s) || s < 0;
+        }))
       continue;
+    // Skip a 1D unit-stride view that already has a single constant index and
+    // no constant part in its offset.
+    if (rc && t.getRank() == 1 && strides[0] == 1 && indices.size() == 1 &&
+        getConstantIntValue(indices[0].get()).has_value()) {
+      OpFoldResult rcOff = rc.getMixedOffsets()[0];
+      bool hasConstOff = false;
+      if (auto attr = dyn_cast<Attribute>(rcOff))
+        hasConstOff = cast<IntegerAttr>(attr).getInt() > 0;
+      else
+        hasConstOff =
+            splitConstOffset(cast<Value>(rcOff), op, ranges).constant > 0;
+      if (!hasConstOff)
+        continue;
+    }
+
+    constexpr int64_t kMaxBound = 1LL << 30;
+    struct DynTerm {
+      Value val;
+      int64_t stride;
+    };
+    SmallVector<DynTerm> dynTerms;
+    int64_t constOff = 0;
+    bool dynNonNeg = true;
+    int64_t dynHi = 0;
+    auto recordDyn = [&](Value v, int64_t stride) {
+      dynTerms.push_back({v, stride});
+      if (!dynNonNeg)
+        return;
+      auto r = ranges.of(v, op);
+      int64_t scaledHi = 0, nextHi = 0;
+      if (!r || llvm::MulOverflow(r->second, stride, scaledHi) ||
+          llvm::AddOverflow(dynHi, scaledHi, nextHi) || nextHi > kMaxBound)
+        dynNonNeg = false;
+      else
+        dynHi = nextHi;
+    };
+    if (rc) {
+      OpFoldResult rcOff = rc.getMixedOffsets()[0];
+      if (auto attr = dyn_cast<Attribute>(rcOff)) {
+        int64_t c = cast<IntegerAttr>(attr).getInt();
+        if (c < 0 || c > kMaxBound)
+          continue;
+        constOff = c;
+      } else {
+        Value v = cast<Value>(rcOff);
+        SplitOffset s = splitConstOffset(v, op, ranges);
+        constOff = s.constant;
+        if (s.dyn)
+          recordDyn(s.dyn, 1);
+      }
+    }
+    for (auto [k, use] : llvm::enumerate(indices)) {
+      Value idx = use.get();
+      SplitOffset s = splitConstOffset(idx, op, ranges);
+      int64_t scaledConst = 0, nextConst = 0;
+      if (!llvm::MulOverflow(s.constant, strides[k], scaledConst) &&
+          !llvm::AddOverflow(constOff, scaledConst, nextConst) &&
+          nextConst <= kMaxBound) {
+        constOff = nextConst;
+        if (s.dyn)
+          recordDyn(s.dyn, strides[k]);
+      } else {
+        recordDyn(idx, strides[k]);
+      }
+    }
+    // Never split a positive constant subscript off a dynamic base unless the
+    // base is proven non-negative and `dyn + constOff` cannot overflow;
+    // otherwise `source + dyn` could form a pointer before the allocation or
+    // break wrapping arithmetic.
+    if (constOff > 0 && !dynTerms.empty() &&
+        (!dynNonNeg || dynHi > kMaxBound - constOff))
+      continue;
+
     OpBuilder b(op);
     Location loc = op->getLoc();
-    Value start;
-    SmallVector<Value> rest;
-    for (auto [k, use] : llvm::enumerate(indices)) {
-      Value i = use.get();
-      // Vx computes an index in `i32` and casts it to `index`.
-      Value sum = i;
-      if (isa_and_nonnull<arith::IndexCastOp, arith::IndexCastUIOp>(
-              i.getDefiningOp()))
-        sum = i.getDefiningOp()->getOperand(0);
-      Value x;
-      int64_t c = 0;
-      if (auto add = sum.getDefiningOp<arith::AddIOp>()) {
-        if (std::optional<int64_t> n = getConstantIntValue(add.getRhs())) {
-          x = add.getLhs();
-          c = *n;
-        } else if (std::optional<int64_t> n =
-                       getConstantIntValue(add.getLhs())) {
-          x = add.getRhs();
-          c = *n;
-        }
-      }
-      if (!x) {
-        rest.push_back(i);
-        continue;
-      }
-      if (!x.getType().isIndex())
-        x = arith::IndexCastOp::create(b, loc, b.getIndexType(), x);
-      Value scaled = strides[k] == 1
-                         ? x
-                         : arith::MulIOp::create(b, loc, x,
+    auto toIndex = [&](Value x) -> Value {
+      if (x.getType().isIndex())
+        return x;
+      return arith::IndexCastOp::create(b, loc, b.getIndexType(), x);
+    };
+    Value dyn;
+    for (const DynTerm &term : dynTerms) {
+      Value d = toIndex(term.val);
+      Value scaled = term.stride == 1
+                         ? d
+                         : arith::MulIOp::create(b, loc, d,
                                                  arith::ConstantIndexOp::create(
-                                                     b, loc, strides[k]));
-      start = start ? arith::AddIOp::create(b, loc, start, scaled).getResult()
-                    : scaled;
-      rest.push_back(arith::ConstantIndexOp::create(b, loc, c));
+                                                     b, loc, term.stride))
+                               .getResult();
+      dyn =
+          dyn ? arith::AddIOp::create(b, loc, dyn, scaled).getResult() : scaled;
     }
-    if (!start)
-      continue;
-    SmallVector<OpFoldResult> sizes, unit;
-    for (int64_t n : t.getShape())
-      sizes.push_back(b.getIndexAttr(n));
-    for (int64_t st : strides)
-      unit.push_back(b.getIndexAttr(st));
-    auto viewType = MemRefType::get(
-        t.getShape(), t.getElementType(),
-        StridedLayoutAttr::get(b.getContext(), ShapedType::kDynamic, strides),
-        t.getMemorySpace());
+
+    Value source = rc ? rc.getSource() : memref->get();
+    int64_t size = 1;
+    Value root = stripViews(source);
+    if (auto rootTy = dyn_cast<MemRefType>(root.getType());
+        rootTy && rootTy.hasStaticShape() && rootTy.getNumElements() > 0)
+      size = rootTy.getNumElements();
+    int64_t staticOff = dyn ? ShapedType::kDynamic : 0;
+    OpFoldResult offArg =
+        dyn ? OpFoldResult(dyn) : OpFoldResult(b.getIndexAttr(0));
+    auto viewType =
+        MemRefType::get({size}, t.getElementType(),
+                        StridedLayoutAttr::get(b.getContext(), staticOff, {1}),
+                        t.getMemorySpace());
     Value view = memref::ReinterpretCastOp::create(
-        b, loc, viewType, memref->get(), OpFoldResult(start), sizes, unit);
+        b, loc, viewType, source, offArg,
+        SmallVector<OpFoldResult>{b.getIndexAttr(size)},
+        SmallVector<OpFoldResult>{b.getIndexAttr(1)});
     memref->set(view);
-    indices.assign(rest);
+    indices.assign(
+        ValueRange{arith::ConstantIndexOp::create(b, loc, constOff)});
   }
 }
 
@@ -2513,9 +3153,21 @@ LogicalResult structure(gpu::GPUModuleOp m, std::string &error) {
     error = "making the loops of a kernel `for` loops failed";
     return failure();
   }
+  foldSingleTripForLoops(m);
+  {
+    PassManager pm(context, gpu::GPUModuleOp::getOperationName());
+    pm.addPass(createCanonicalizerPass());
+    pm.addPass(createCSEPass());
+    if (failed(pm.run(m))) {
+      error = "simplifying folded loops failed";
+      return failure();
+    }
+  }
+  elideRedundantSubgroupBarriers(m);
   splitSharedOffsets(m);
   {
     PassManager pm(context, gpu::GPUModuleOp::getOperationName());
+    pm.addPass(createCanonicalizerPass());
     pm.addPass(createCSEPass());
     if (failed(pm.run(m))) {
       error = "merging the views of shared memory failed";

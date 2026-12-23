@@ -223,64 +223,33 @@ pub trait MeliorOpInfo {
     fn get_predicate(&self, is_float: bool, is_unsigned: bool) -> Option<i64>;
 }
 
+/// The operator of a `BinaryOp`, as the table of operations names it. `@` on numbers multiplies.
+pub(crate) fn operator_of(op: &BinaryOp) -> crate::codegen::element_op::Operator {
+    use crate::codegen::element_op::Operator;
+    match op {
+        BinaryOp::Add => Operator::Add,
+        BinaryOp::Sub => Operator::Sub,
+        BinaryOp::Mul | BinaryOp::MatMul => Operator::Mul,
+        BinaryOp::Div => Operator::Div,
+        BinaryOp::Rem => Operator::Rem,
+        BinaryOp::BitAnd => Operator::BitAnd,
+        BinaryOp::BitOr => Operator::BitOr,
+        BinaryOp::BitXor => Operator::BitXor,
+        BinaryOp::Shl => Operator::Shl,
+        BinaryOp::Shr => Operator::Shr,
+    }
+}
+
 impl MeliorOpInfo for BinaryOp {
+    /// The `arith` operation, from the table that both code generators read.
     fn get_op_name(&self, is_float: bool, is_unsigned: bool) -> &'static str {
-        match self {
-            BinaryOp::Add => {
-                if is_float {
-                    "arith.addf"
-                } else {
-                    "arith.addi"
-                }
-            }
-            BinaryOp::Sub => {
-                if is_float {
-                    "arith.subf"
-                } else {
-                    "arith.subi"
-                }
-            }
-            BinaryOp::Mul | BinaryOp::MatMul => {
-                if is_float {
-                    "arith.mulf"
-                } else {
-                    "arith.muli"
-                }
-            }
-            BinaryOp::Div => {
-                if is_float {
-                    "arith.divf"
-                } else if is_unsigned {
-                    "arith.divui"
-                } else {
-                    "arith.divsi"
-                }
-            }
-            BinaryOp::Rem => {
-                if is_float {
-                    "arith.remf"
-                } else if is_unsigned {
-                    "arith.remui"
-                } else {
-                    "arith.remsi"
-                }
-            }
-            // One name each: these are bit patterns, so neither signedness nor floatness
-            // enters into the choice. A float operand is refused by the checker (E3030).
-            BinaryOp::BitAnd => "arith.andi",
-            BinaryOp::BitOr => "arith.ori",
-            BinaryOp::BitXor => "arith.xori",
-            BinaryOp::Shl => "arith.shli",
-            // Arithmetic for a signed operand and logical for an unsigned one: the sign bit
-            // is copied only when there is a sign bit to copy.
-            BinaryOp::Shr => {
-                if is_unsigned {
-                    "arith.shrui"
-                } else {
-                    "arith.shrsi"
-                }
-            }
-        }
+        use crate::codegen::element_op::{element_op, NumberKind};
+        element_op(
+            operator_of(self),
+            NumberKind::from_flags(is_float, is_unsigned),
+        )
+        .expect("the checker refuses a bitwise operator or a shift on floats (E3030)")
+        .arith
     }
 
     fn get_predicate(&self, _is_float: bool, _is_unsigned: bool) -> Option<i64> {
@@ -289,46 +258,31 @@ impl MeliorOpInfo for BinaryOp {
 }
 
 impl MeliorOpInfo for RelationalOp {
-    fn get_op_name(&self, is_float: bool, _is_unsigned: bool) -> &'static str {
-        if is_float {
-            "arith.cmpf"
-        } else {
-            "arith.cmpi"
-        }
+    fn get_op_name(&self, is_float: bool, is_unsigned: bool) -> &'static str {
+        comparison_of(self, is_float, is_unsigned).op
     }
 
     fn get_predicate(&self, is_float: bool, is_unsigned: bool) -> Option<i64> {
-        use melior::dialect::arith::{CmpfPredicate as F, CmpiPredicate as I};
-        Some(if is_float {
-            (match self {
-                RelationalOp::Eq => F::Oeq,
-                RelationalOp::Gt => F::Ogt,
-                RelationalOp::Ge => F::Oge,
-                RelationalOp::Lt => F::Olt,
-                RelationalOp::Le => F::Ole,
-                // Unordered: `!=` is the negation of `==`, so a NaN on either side makes it true.
-                RelationalOp::NotEq => F::Une,
-            }) as i64
-        } else if is_unsigned {
-            (match self {
-                RelationalOp::Eq => I::Eq,
-                RelationalOp::NotEq => I::Ne,
-                RelationalOp::Lt => I::Ult,
-                RelationalOp::Le => I::Ule,
-                RelationalOp::Gt => I::Ugt,
-                RelationalOp::Ge => I::Uge,
-            }) as i64
-        } else {
-            (match self {
-                RelationalOp::Eq => I::Eq,
-                RelationalOp::NotEq => I::Ne,
-                RelationalOp::Lt => I::Slt,
-                RelationalOp::Le => I::Sle,
-                RelationalOp::Gt => I::Sgt,
-                RelationalOp::Ge => I::Sge,
-            }) as i64
-        })
+        Some(comparison_of(self, is_float, is_unsigned).code)
     }
+}
+
+/// The comparison for a `RelationalOp`, from the table that both code generators read.
+fn comparison_of(
+    op: &RelationalOp,
+    is_float: bool,
+    is_unsigned: bool,
+) -> crate::codegen::element_op::Comparison {
+    use crate::codegen::element_op::{comparison, NumberKind, Relation};
+    let rel = match op {
+        RelationalOp::Eq => Relation::Eq,
+        RelationalOp::NotEq => Relation::Ne,
+        RelationalOp::Lt => Relation::Lt,
+        RelationalOp::Gt => Relation::Gt,
+        RelationalOp::Le => Relation::Le,
+        RelationalOp::Ge => Relation::Ge,
+    };
+    comparison(rel, NumberKind::from_flags(is_float, is_unsigned))
 }
 
 impl MeliorOpInfo for LogicalOp {
@@ -382,6 +336,8 @@ pub(crate) fn extract_mlir_element_type(ty: Type<'_>) -> Result<&'static str, St
             (true, 16) => Ok("i16"),
             (true, 32) => Ok("i32"),
             (true, 64) => Ok("i64"),
+            (true, 128) => Ok("i128"),
+            (true, 256) => Ok("i256"),
             _ => Err(unsupported()),
         };
     }
@@ -462,9 +418,8 @@ fn lower_match_arm_body<'c>(
                 ..
             }) = stmt
             {
-                let (val, ty, nb) = gen.generate_expr(expr, b)?;
+                let (val, ty, nb) = gen.generate_block_value(expr, b)?;
                 b = nb;
-                b = gen.run_queued_drops(b)?;
                 tail = Some((val, ty));
                 continue;
             }
@@ -996,13 +951,13 @@ pub(crate) fn lower_usize_checked<'c>(
     a: melior::ir::Value<'c, 'c>,
     b: melior::ir::Value<'c, 'c>,
 ) -> Result<Option<melior::ir::Value<'c, 'c>>, LowerError> {
-    let name = match op {
-        BinaryOp::Add => "arith.addi",
-        BinaryOp::Sub => "arith.subi",
-        BinaryOp::Mul => "arith.muli",
-        BinaryOp::Shl => "arith.shli",
-        _ => return Ok(None),
-    };
+    if !matches!(
+        op,
+        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Shl
+    ) {
+        return Ok(None);
+    }
+    let name = op.get_op_name(false, true);
     let Some((fits, failure)) = usize_fits(gen, block, op, a, b)? else {
         return Ok(None);
     };
@@ -1219,7 +1174,7 @@ pub fn generate_match_chain<'c>(
         return Ok(block);
     }
     // A name arm (`other => ..`) matches every value, like `_`, and gives the value that name.
-    if let Pattern::Identifier(name) = &arm.pattern {
+    if let Pattern::Identifier(name, _) = &arm.pattern {
         gen.note_shadow(name.as_ref());
         gen.env
             .insert(name.to_string().into(), (match_val, _match_ty));
@@ -1321,7 +1276,7 @@ pub fn generate_match_chain<'c>(
     {
         let slots = crate::codegen::lower::expr::enum_payload_slots(_match_ty);
         for (position, pattern) in payloads.iter().enumerate() {
-            let Pattern::Identifier(name) = pattern else {
+            let Pattern::Identifier(name, _) = pattern else {
                 continue;
             };
             // Through a reference, the name is the address of the payload's slot.
@@ -1550,17 +1505,131 @@ pub fn generate_match_chain<'c>(
     Ok(block)
 }
 
+/// The function that `t.map(f)` or `v.map(f)` calls for each element, and the argument that
+/// goes before the element. A closure's adapter takes a pointer to the closure, which this
+/// stores on the stack. A named function takes the element alone.
+fn map_callee<'c>(
+    gen: &mut MeliorGenerator<'c>,
+    block: melior::ir::BlockRef<'c, 'c>,
+    f: &Expr,
+) -> Result<(String, Option<Value<'c, 'c>>, melior::ir::BlockRef<'c, 'c>), LowerError> {
+    if let Expr::Identifier(id) = f {
+        if !gen.env.contains_key(&id.name) && gen.functions.contains_key(&id.name) {
+            return Ok((id.name.to_string(), None, block));
+        }
+    }
+    let (closure_val, closure_ty, block) = gen.generate_expr(f, block)?;
+    let i32_ty = gen.i32_ty;
+    let c1_op = OperationBuilder::new("arith.constant", gen.loc())
+        .add_results(&[i32_ty])
+        .add_attributes(&[(
+            Identifier::new(gen.context, "value"),
+            IntegerAttribute::new(i32_ty, 1).into(),
+        )])
+        .build()?;
+    let c1 = block.append_operation(c1_op).result(0)?.into();
+    let alloca_op = OperationBuilder::new("llvm.alloca", gen.loc())
+        .add_operands(&[c1])
+        .add_results(&[gen.ptr_ty])
+        .add_attributes(&[(
+            Identifier::new(gen.context, "elem_type"),
+            TypeAttribute::new(closure_ty).into(),
+        )])
+        .build()?;
+    let alloca_ptr = block.append_operation(alloca_op).result(0)?.into();
+    let store_op = OperationBuilder::new("llvm.store", gen.loc())
+        .add_operands(&[closure_val, alloca_ptr])
+        .build()?;
+    block.append_operation(store_op);
+    let struct_name = crate::codegen::generator::llvm_struct_name(closure_ty)
+        .ok_or_else(|| LowerError::from(format!("map takes a closure, not a {closure_ty}")))?;
+    Ok((format!("{struct_name}_call"), Some(alloca_ptr), block))
+}
+
+/// A call of the function of a `map` on one element `x`, in `block`.
+fn map_call<'c>(
+    gen: &MeliorGenerator<'c>,
+    block: &melior::ir::Block<'c>,
+    callee: &str,
+    env: Option<Value<'c, 'c>>,
+    x: Value<'c, 'c>,
+    out_el: Type<'c>,
+) -> Result<Value<'c, 'c>, LowerError> {
+    let operands: Vec<Value> = env.into_iter().chain([x]).collect();
+    let call_op = OperationBuilder::new("func.call", gen.loc())
+        .add_operands(&operands)
+        .add_attributes(&[(
+            Identifier::new(gen.context, "callee"),
+            FlatSymbolRefAttribute::new(gen.context, callee).into(),
+        )])
+        .add_results(&[out_el])
+        .build()?;
+    Ok(block.append_operation(call_op).result(0)?.into())
+}
+
+/// `t.map(f)` on a tensor is a `linalg.generic` whose body calls `f`. `v.map(f)` on a vector
+/// calls `f` once for each lane. The result has the source's shape and `f`'s result type.
 pub(crate) fn lower_map_call<'c>(
     gen: &mut MeliorGenerator<'c>,
     block: melior::ir::BlockRef<'c, 'c>,
     args: &[Expr],
 ) -> Result<(Value<'c, 'c>, Type<'c>, melior::ir::BlockRef<'c, 'c>), LowerError> {
     let (tensor_val, tensor_ty, block) = gen.generate_expr(&args[0], block)?;
-    // args[1] is the closure
-    // We need to fetch the closure's function and invoke it inside a linalg.generic.
+    let (callee, env, block) = map_callee(gen, block, &args[1])?;
+    let returns = gen.functions.get(callee.as_str()).map(|(ret, _)| *ret);
+    if tensor_ty.is_vector() {
+        let vector = expr::VectorType(tensor_ty);
+        let (Ok(DimSize::Static(lanes)), Some(out_el)) = (vector.dim_size(0), returns) else {
+            return Err(LowerError::from(format!(
+                "map on the vector type {tensor_ty} has no lowering on the AST code generator"
+            )));
+        };
+        let lane_ty = vector.element();
+        let out_ty = Type::vector(&[lanes], out_el);
+        let mut result: Option<Value> = None;
+        for k in 0..lanes {
+            let position = Attribute::parse(gen.context, &format!("array<i64: {k}>"))
+                .ok_or_else(|| LowerError::from("a lane position".to_string()))?;
+            let lane = OperationBuilder::new("vector.extract", gen.loc())
+                .add_operands(&[tensor_val])
+                .add_results(&[lane_ty])
+                .add_attributes(&[(Identifier::new(gen.context, "static_position"), position)])
+                .build()?;
+            let lane: Value = block.append_operation(lane).result(0)?.into();
+            let y = map_call(gen, &block, &callee, env, lane, out_el)?;
+            let next = match result {
+                None => OperationBuilder::new("vector.broadcast", gen.loc())
+                    .add_operands(&[y])
+                    .add_results(&[out_ty])
+                    .build()?,
+                Some(v) => OperationBuilder::new("vector.insert", gen.loc())
+                    .add_operands(&[y, v])
+                    .add_results(&[out_ty])
+                    .add_attributes(&[(Identifier::new(gen.context, "static_position"), position)])
+                    .build()?,
+            };
+            result = Some(block.append_operation(next).result(0)?.into());
+        }
+        let result =
+            result.ok_or_else(|| LowerError::from("a vector with no lanes".to_string()))?;
+        return Ok((result, out_ty, block));
+    }
     if let Ok(memref) = MemRefType::try_from(tensor_ty) {
         let el_ty = memref.element();
         let rank = memref.rank();
+        // The result has the tensor's shape and the function's result type.
+        let out_el = returns.unwrap_or(el_ty);
+        let out_ty: Type = if out_el == el_ty {
+            tensor_ty
+        } else {
+            MemRefType::new(
+                out_el,
+                &crate::codegen::generator::memref_shape(tensor_ty),
+                None,
+                memref.memory_space(),
+            )
+            .into()
+        };
 
         // 1. Allocate output memref
         let mut alloc_operands = Vec::new();
@@ -1588,71 +1657,19 @@ pub(crate) fn lower_map_call<'c>(
                 Identifier::new(gen.context, "operandSegmentSizes"),
                 DenseI32ArrayAttribute::new(gen.context, &[alloc_operands.len() as i32, 0]).into(),
             )])
-            .add_results(&[tensor_ty])
+            .add_results(&[out_ty])
             .build()?;
         let out_val = block.append_operation(alloc_op).result(0)?.into();
 
         // 2. Generate linalg.generic
         let region = Region::new();
-        let block_generic = melior::ir::Block::new(&[(el_ty, gen.loc()), (el_ty, gen.loc())]);
+        let block_generic = melior::ir::Block::new(&[(el_ty, gen.loc()), (out_el, gen.loc())]);
 
-        // We need to call the closure!
-        // args[1] is the closure expression (StructInitExpr for Closure_N).
-        let (closure_val, closure_ty, block) = gen.generate_expr(&args[1], block)?;
-
-        // Allocate it on stack to get a pointer
-        let ptr_ty = gen.ptr_ty;
-        let i32_ty = gen.i32_ty;
-        let c1_op = OperationBuilder::new("arith.constant", gen.loc())
-            .add_results(&[i32_ty])
-            .add_attributes(&[(
-                Identifier::new(gen.context, "value"),
-                IntegerAttribute::new(i32_ty, 1).into(),
-            )])
-            .build()?;
-        let c1 = block.append_operation(c1_op).result(0)?.into();
-
-        let alloca_op = OperationBuilder::new("llvm.alloca", gen.loc())
-            .add_operands(&[c1])
-            .add_results(&[ptr_ty])
-            .add_attributes(&[(
-                Identifier::new(gen.context, "elem_type"),
-                TypeAttribute::new(closure_ty).into(),
-            )])
-            .build()?;
-        let alloca_ptr = block.append_operation(alloca_op).result(0)?.into();
-
-        let store_op = OperationBuilder::new("llvm.store", gen.loc())
-            .add_operands(&[closure_val, alloca_ptr])
-            .build()?;
-        block.append_operation(store_op);
-
-        // Extract invoke method name
-        let struct_name = crate::codegen::generator::llvm_struct_name(closure_ty)
-            .ok_or_else(|| LowerError::from(format!("map takes a closure, not a {closure_ty}")))?;
-        let invoke_method = format!("{}_call", struct_name);
-
-        let call_op = OperationBuilder::new("func.call", gen.loc())
-            .add_operands(&[
-                alloca_ptr,
-                block_generic
-                    .argument(0)
-                    .map_err(|_| {
-                        crate::codegen::lower::LowerError::from(format!(
-                            "Missing argument {} block",
-                            0
-                        ))
-                    })?
-                    .into(),
-            ])
-            .add_attributes(&[(
-                Identifier::new(gen.context, "callee"),
-                FlatSymbolRefAttribute::new(gen.context, &invoke_method).into(),
-            )])
-            .add_results(&[el_ty])
-            .build()?;
-
-        let call_res = block_generic.append_operation(call_op).result(0)?.into();
+        let element: Value = block_generic
+            .argument(0)
+            .map_err(|_| LowerError::from("a block with no element argument".to_string()))?
+            .into();
+        let call_res = map_call(gen, &block_generic, &callee, env, element, out_el)?;
 
         let yield_op = OperationBuilder::new("linalg.yield", gen.loc())
             .add_operands(&[call_res])
@@ -1701,7 +1718,7 @@ pub(crate) fn lower_map_call<'c>(
             .build()?;
         block.append_operation(linalg_generic);
 
-        return Ok((out_val, tensor_ty, block));
+        return Ok((out_val, out_ty, block));
     }
     panic!("map called on unsupported tensor type: {tensor_ty}");
 }
@@ -1864,13 +1881,15 @@ pub(crate) fn lower_print_call<'c>(
     // integers carry no sign, and its runtime printer reads them signed.
     let mut unsigned_tensor = false;
     if let Expr::AsCast(cast) = print_arg {
-        if let syntax::Type::Tensor(e, _, _) = &cast.target_ty {
+        if let Some(e) = cast.target_ty.peel_tensor_element() {
             unsigned_tensor = matches!(
                 e,
                 syntax::types::ElementType::U8
                     | syntax::types::ElementType::U16
                     | syntax::types::ElementType::U32
                     | syntax::types::ElementType::U64
+                    | syntax::types::ElementType::U128
+                    | syntax::types::ElementType::U256
             );
             print_arg = &cast.expr;
         }
@@ -1905,8 +1924,12 @@ pub(crate) fn lower_print_call<'c>(
         ("f64", _) => "printMemrefF64",
         ("i32", true) => "printMemrefU32",
         ("i64", true) => "printMemrefU64",
+        ("i128", true) => "printMemrefU128",
+        ("i256", true) => "printMemrefU256",
         ("i32", false) => "printMemrefI32",
         ("i64", false) => "printMemrefI64",
+        ("i128", false) => "printMemrefI128",
+        ("i256", false) => "printMemrefI256",
         ("bf16", _) => "printMemrefBF16",
         ("i8", true) => "printMemrefU8",
         ("i16", true) => "printMemrefU16",
@@ -2007,8 +2030,9 @@ pub(crate) fn pick_scalar_print<'c>(
         other => other,
     };
     let unsigned = match arg {
+        // A rank-0 tensor of an unsigned type is marked with a cast to its own type.
         Expr::AsCast(c) => match &c.target_ty {
-            VxType::Scalar(e) => matches!(
+            VxType::Scalar(e) | VxType::Tensor(e, _, _) => matches!(
                 e,
                 ElementType::U8
                     | ElementType::U16
@@ -2169,31 +2193,8 @@ pub(crate) fn call_runtime_void_with<'c>(
     fn_name: &str,
     args: &[(Value<'c, 'c>, Type<'c>)],
 ) -> Result<(), LowerError> {
-    if !gen.functions.contains_key(fn_name) {
-        let arg_tys: Vec<Type<'c>> = args.iter().map(|(_, ty)| *ty).collect();
-        let func_ty: Type =
-            melior::ir::r#type::FunctionType::new(gen.context, &arg_tys, &[]).into();
-        let func_decl = OperationBuilder::new("func.func", gen.loc())
-            .add_attributes(&[
-                (
-                    Identifier::new(gen.context, "sym_name"),
-                    StringAttribute::new(gen.context, fn_name).into(),
-                ),
-                (
-                    Identifier::new(gen.context, "function_type"),
-                    TypeAttribute::new(func_ty).into(),
-                ),
-                (
-                    Identifier::new(gen.context, "sym_visibility"),
-                    StringAttribute::new(gen.context, "private").into(),
-                ),
-            ])
-            .add_regions([melior::ir::Region::new()])
-            .build()?;
-        gen.module.body().append_operation(func_decl);
-        gen.functions
-            .insert(fn_name.to_string().into(), (gen.none_ty, Vec::new()));
-    }
+    let arg_tys: Vec<Type<'c>> = args.iter().map(|(_, ty)| *ty).collect();
+    declare_runtime_void(gen, fn_name, &arg_tys, &[])?;
     let operands: Vec<Value> = args.iter().map(|(v, _)| *v).collect();
     block.append_operation(
         OperationBuilder::new("func.call", gen.loc())
@@ -2204,6 +2205,43 @@ pub(crate) fn call_runtime_void_with<'c>(
             .add_operands(&operands)
             .build()?,
     );
+    Ok(())
+}
+
+/// Declares the runtime function `fn_name`, which returns nothing, unless the module has it
+/// already. `extra` holds more attributes for the declaration, such as `passthrough`.
+pub(crate) fn declare_runtime_void<'c>(
+    gen: &mut MeliorGenerator<'c>,
+    fn_name: &str,
+    arg_tys: &[Type<'c>],
+    extra: &[(Identifier<'c>, melior::ir::Attribute<'c>)],
+) -> Result<(), LowerError> {
+    if gen.functions.contains_key(fn_name) {
+        return Ok(());
+    }
+    let func_ty: Type = melior::ir::r#type::FunctionType::new(gen.context, arg_tys, &[]).into();
+    let mut attrs = vec![
+        (
+            Identifier::new(gen.context, "sym_name"),
+            StringAttribute::new(gen.context, fn_name).into(),
+        ),
+        (
+            Identifier::new(gen.context, "function_type"),
+            TypeAttribute::new(func_ty).into(),
+        ),
+        (
+            Identifier::new(gen.context, "sym_visibility"),
+            StringAttribute::new(gen.context, "private").into(),
+        ),
+    ];
+    attrs.extend_from_slice(extra);
+    let func_decl = OperationBuilder::new("func.func", gen.loc())
+        .add_attributes(&attrs)
+        .add_regions([melior::ir::Region::new()])
+        .build()?;
+    gen.module.body().append_operation(func_decl);
+    gen.functions
+        .insert(fn_name.to_string().into(), (gen.none_ty, Vec::new()));
     Ok(())
 }
 
@@ -2592,6 +2630,7 @@ mod tests {
     fn test_topology_to_i32_npu_non_numeric_falls_back() {
         // NPU with a non-numeric expr should fall back to 100
         let ident_expr = Box::new(Expr::Identifier(syntax::IdentifierExpr {
+            local: None,
             name: "i".into(),
             span: Span::default(),
         }));

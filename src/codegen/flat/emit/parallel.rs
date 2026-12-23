@@ -289,6 +289,9 @@ impl FnEmit<'_> {
                 v = loaded;
             }
             (sty, Some(gid))
+        } else if self.ptr_of.get(r).copied().unwrap_or(false) {
+            // A reference to a number: the address of the number.
+            ("!llvm.ptr".to_string(), None)
         } else {
             let elem = self.elem_at(r as u32).ok_or(crate::emitter_gap!())?;
             (
@@ -364,6 +367,10 @@ impl FnEmit<'_> {
             self.names[idx] = n;
             if let Some(m) = self.mem_of.get(r).cloned().flatten() {
                 self.mem_of[idx] = Some(m);
+                self.off_grid[idx] = self.off_grid[r];
+            } else if gid.is_none() && self.ptr_of.get(r).copied().unwrap_or(false) {
+                self.ptr_of[idx] = true;
+                self.etypes[idx] = self.elem_at(ins.operand1.0);
             } else if self.agg_val_of[idx].is_none() {
                 self.etypes[idx] = self.elem_at(ins.operand1.0);
             }

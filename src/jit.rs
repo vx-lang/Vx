@@ -17,6 +17,8 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use crate::arch::TargetSpec;
+
 /// The arch and the OS of a triple, as the comparison of a declared target with the
 /// machine running vxc sees them.
 ///
@@ -76,6 +78,112 @@ fn host_target_triple() -> Result<String, String> {
         return Err(format!("{llvm_config_path} --host-target gave no triple"));
     }
     Ok(triple)
+}
+
+fn sysroot_for_target(target: Option<&TargetSpec>) -> Result<Option<std::path::PathBuf>, String> {
+    let Some(spec) = target else {
+        return Ok(None);
+    };
+
+    let native = host_target_triple()?;
+    let target_machine = triple_arch_and_os(spec.triple);
+    let native_machine = triple_arch_and_os(&native);
+
+    if target_machine == native_machine {
+        return Ok(None);
+    }
+    if target_machine.1 != "linux" {
+        return Err(format!(
+            "vxc can cross-link only for a Linux target, but the host file declares '{}'",
+            spec.triple
+        ));
+    }
+
+    let sysroot = std::env::var_os("VX_SYSROOT")
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| {
+            format!(
+                "the host file declares '{}', but VX_SYSROOT is not set",
+                spec.triple
+            )
+        })?;
+
+    if !sysroot.is_dir() {
+        return Err(format!(
+            "VX_SYSROOT '{}' is not a directory",
+            sysroot.display()
+        ));
+    }
+
+    Ok(Some(sysroot))
+}
+
+fn gcc_toolchain_for_target() -> Result<std::path::PathBuf, String> {
+    let toolchain = std::env::var_os("VX_GCC_TOOLCHAIN")
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| {
+            "cross-linking requires VX_GCC_TOOLCHAIN to point to the GCC cross-toolchain root"
+                .to_string()
+        })?;
+    if !toolchain.is_dir() {
+        return Err(format!(
+            "VX_GCC_TOOLCHAIN '{}' is not a directory",
+            toolchain.display()
+        ));
+    }
+    Ok(toolchain)
+}
+
+struct CrossLinkConfig {
+    sysroot: std::path::PathBuf,
+    gcc_toolchain: std::path::PathBuf,
+    runtime_library: std::path::PathBuf,
+}
+
+fn cross_link_config_for_target(
+    target: Option<&TargetSpec>,
+) -> Result<Option<CrossLinkConfig>, String> {
+    let Some(sysroot) = sysroot_for_target(target)? else {
+        return Ok(None);
+    };
+
+    let gcc_toolchain = gcc_toolchain_for_target()?;
+    let runtime_library = std::path::PathBuf::from(target_runtime_library_path_for_link()?);
+    Ok(Some(CrossLinkConfig {
+        sysroot,
+        gcc_toolchain,
+        runtime_library,
+    }))
+}
+
+/// The target and sysroot arguments for clang's link driver. The object already
+/// carries its code-generation features; clang needs the triple and ABI to select
+/// the target's startup files and libraries.
+fn clang_target_link_args(
+    target: Option<&TargetSpec>,
+    sysroot: Option<&Path>,
+    gcc_toolchain: Option<&Path>,
+) -> Vec<std::ffi::OsString> {
+    let mut args = Vec::new();
+    if let Some(target) = target {
+        args.push(format!("--target={}", target.triple).into());
+        if let Some(abi) = target.abi {
+            args.push(format!("-mabi={abi}").into());
+        }
+    }
+    if let Some(sysroot) = sysroot {
+        // The system linker may only support the compiler's native architecture.
+        // LLD from the LLVM toolchain supports the target triple directly.
+        args.push("-fuse-ld=lld".into());
+        args.push("--sysroot".into());
+        args.push(sysroot.as_os_str().to_os_string());
+    }
+    if let Some(gcc_toolchain) = gcc_toolchain {
+        let mut arg = std::ffi::OsString::from("--gcc-toolchain=");
+        arg.push(gcc_toolchain.as_os_str());
+        args.push(arg);
+    }
+    args
 }
 
 /// The data layout that LLVM gives `triple`. `opt` prints it at the top of an empty module.
@@ -186,13 +294,13 @@ fn module_text_with_locations(module: &melior::ir::Module) -> Result<String, Str
         .map_err(|e| format!("could not print the MLIR module: {e}"))
 }
 
-/// Refuse a declared target whose machine this one cannot build for.
+/// Refuse to run a program for a machine this process cannot execute.
 ///
 /// The arch and the OS both decide, as `triple_arch_and_os` reads them: an Apple
 /// Silicon Mac and a declared aarch64 Linux host share an arch under two spellings,
 /// but they name an OS the Mac does not run. `None` is the native path, which has
 /// nothing to refuse.
-fn refuse_foreign_target(target: Option<&crate::arch::TargetSpec>) -> Result<(), String> {
+fn refuse_foreign_execution(target: Option<&TargetSpec>) -> Result<(), String> {
     let Some(spec) = target else {
         return Ok(());
     };
@@ -204,9 +312,9 @@ fn refuse_foreign_target(target: Option<&crate::arch::TargetSpec>) -> Result<(),
     }
     Err(format!(
         "the host file declares a machine for '{}', but vxc runs on '{}'. Vx cannot \
-         build a program for another machine yet: it cannot link one for a different \
-         system, or run one under an emulator. Name a host file that describes this \
-         machine, or omit --host.",
+         run a program for another machine yet: --run links an executable for the machine vxc \
+         runs on. Use --action emit-exe to cross-link, then run the executable with the \
+         target's loader or emulator. Name a host file that describes this machine, or omit --host.",
         spec.triple, native
     ))
 }
@@ -568,6 +676,80 @@ pub fn runtime_library_path() -> Result<String, String> {
     ))
 }
 
+/// A foreign executable must never fall back to the compiler host's Vx runtime.
+/// Require callers to point at a runtime built for the selected target.
+fn target_runtime_library_path_for_link() -> Result<String, String> {
+    // Foreign links currently target Linux ELF even when vxc itself runs on a
+    // host whose shared-library suffix differs.
+    let file_name = "libvx_std_core.so";
+    let dir = std::env::var_os("VX_RUNTIME_LIB_DIR")
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| {
+            "cross-linking requires VX_RUNTIME_LIB_DIR to point to a directory containing a Vx runtime built for the target".to_string()
+        })?;
+    let path = dir.join(file_name);
+    if !path.is_file() {
+        return Err(format!(
+            "target Vx runtime is missing: {} (build vx_std_core for the target and set VX_RUNTIME_LIB_DIR)",
+            path.display()
+        ));
+    }
+    Ok(path.to_string_lossy().into_owned())
+}
+
+/// The MLIR libraries for a foreign Linux executable come from the target toolchain,
+/// not the compiler host. The Vx shim and MLIR shared libraries must use the same ABI.
+fn foreign_mlir_link_inputs() -> Result<(Vec<String>, String), String> {
+    let dir = std::env::var_os("VX_MLIR_RUNNER_LIB_DIR")
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| {
+            "cross-linking needs VX_MLIR_RUNNER_LIB_DIR with target MLIR libraries and libvx_mlir_shims.so".to_string()
+        })?;
+    foreign_mlir_link_inputs_from_dir(&dir)
+}
+
+fn foreign_mlir_link_inputs_from_dir(
+    dir: &std::path::Path,
+) -> Result<(Vec<String>, String), String> {
+    if !dir.is_dir() {
+        return Err(format!(
+            "target MLIR runner library directory is missing: {}",
+            dir.display()
+        ));
+    }
+
+    let mut runner_paths = Vec::with_capacity(2);
+    for name in ["libmlir_c_runner_utils.so", "libmlir_runner_utils.so"] {
+        let path = dir.join(name);
+        if !path.is_file() {
+            return Err(format!(
+                "target MLIR library is missing: {} (check VX_MLIR_RUNNER_LIB_DIR)",
+                path.display()
+            ));
+        }
+        runner_paths.push(path.to_string_lossy().into_owned());
+    }
+
+    // libmlir_runner_utils loads this library at runtime.
+    let float16 = dir.join("libmlir_float16_utils.so");
+    if !float16.is_file() {
+        return Err(format!(
+            "target MLIR library is missing: {} (check VX_MLIR_RUNNER_LIB_DIR)",
+            float16.display()
+        ));
+    }
+
+    let shims = dir.join("libvx_mlir_shims.so");
+    if !shims.is_file() {
+        return Err(format!(
+            "target Vx MLIR shim is missing: {} (check VX_MLIR_RUNNER_LIB_DIR)",
+            shims.display()
+        ));
+    }
+
+    Ok((runner_paths, shims.to_string_lossy().into_owned()))
+}
+
 fn run_cmd(mut cmd: Command, desc: &str) -> Result<std::process::Output, String> {
     let output = cmd
         .output()
@@ -614,6 +796,7 @@ pub fn execute_mlir(
         opt_level,
         disable_llvm_optimizations,
         false,
+        None,
         Stdio::null(),
         None,
     )?;
@@ -642,6 +825,116 @@ fn mark_for_thread_sanitizer(llvmir: &[u8]) -> Vec<u8> {
     out.into_bytes()
 }
 
+/// Profile-guided optimization. `Generate` builds the program with counters. The program writes
+/// them to `default_<n>.profraw` when it ends, and `LLVM_PROFILE_FILE` gives another name.
+/// `llvm-profdata merge` makes one `.profdata` file of them, and `Use` optimizes with that file.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Profile {
+    Generate,
+    Use(std::path::PathBuf),
+}
+
+impl Profile {
+    /// The arguments of `opt` for this profile.
+    fn opt_args(&self) -> Vec<String> {
+        match self {
+            // `%m` is a number for the program, as in the name that clang uses. So two programs
+            // do not write their counters to one file.
+            Profile::Generate => vec![
+                "--pgo-kind=pgo-instr-gen-pipeline".to_string(),
+                "--profile-file=default_%m.profraw".to_string(),
+            ],
+            Profile::Use(file) => vec![
+                "--pgo-kind=pgo-instr-use-pipeline".to_string(),
+                format!("--profile-file={}", file.display()),
+            ],
+        }
+    }
+}
+
+/// The command that makes the file of `--profile-use` from the files of a program that
+/// `--profile-generate` built.
+pub fn merge_command(profdata: &std::path::Path) -> String {
+    format!(
+        "llvm-profdata merge -o {} default_*.profraw",
+        profdata.display()
+    )
+}
+
+/// Runs `opt`. With a profile to use, a failure names `llvm-profdata`, and a warning about a
+/// profile of older code goes to standard error.
+fn run_opt(opt_cmd: Command, profile: Option<&Profile>) -> Result<(), String> {
+    let Some(Profile::Use(file)) = profile else {
+        run_cmd(opt_cmd, "opt")?;
+        return Ok(());
+    };
+    let out = run_cmd(opt_cmd, "opt").map_err(|e| {
+        format!(
+            "{e}--profile-use needs a profile that `llvm-profdata merge` made, such as \
+             `{}`.",
+            merge_command(file)
+        )
+    })?;
+    // LLVM names a temporary file in each line about a function that changed. So vxc lists only
+    // the names of those functions, and passes each other line on.
+    let mut changed = Vec::new();
+    for line in String::from_utf8_lossy(&out.stderr).lines() {
+        match line.split_once("(hash mismatch) ") {
+            Some((_, rest)) => changed.push(rest.split(' ').next().unwrap_or(rest).to_string()),
+            None => eprintln!("{line}"),
+        }
+    }
+    let profile = file.display();
+    match changed.len() {
+        0 => {}
+        1 => eprintln!(
+            "warning: a function changed after the profile '{profile}' was made, so it gets no \
+             counts. A new profile gives it counts. The function: {}",
+            changed[0]
+        ),
+        n => eprintln!(
+            "warning: {n} functions changed after the profile '{profile}' was made, so they get \
+             no counts. A new profile gives them counts. The functions: {}",
+            changed.join(", ")
+        ),
+    }
+    Ok(())
+}
+
+/// What a link must add to an object that `--profile-generate` built, from what clang adds for
+/// `-fprofile-generate`: LLVM's profile runtime, and the symbol that makes the linker keep it.
+pub fn profile_runtime_link_args(obj: &std::path::Path) -> Result<Vec<String>, String> {
+    let clang_path = std::env::var("CLANG_PATH").unwrap_or_else(|_| "clang".to_string());
+    let mut cmd = Command::new(&clang_path);
+    cmd.arg("-fprofile-generate")
+        .arg("-###")
+        .arg(obj)
+        .args(["-o", "/dev/null"]);
+    let out = run_cmd(cmd, "clang")?;
+    // `-###` prints each command with its words in double quotes.
+    let text = String::from_utf8_lossy(&out.stderr);
+    let words: Vec<&str> = text.split('"').skip(1).step_by(2).collect();
+    let mut args = Vec::new();
+    for (i, word) in words.iter().enumerate() {
+        if word.contains("clang_rt.profile") {
+            args.push(word.to_string());
+        } else if word.contains("__llvm_profile_runtime") {
+            let symbol = match word.strip_prefix("-u") {
+                Some(rest) if !rest.is_empty() => rest,
+                _ if i > 0 && words[i - 1] == "-u" => word,
+                _ => continue,
+            };
+            args.push(format!("-Wl,-u,{symbol}"));
+        }
+    }
+    if args.is_empty() {
+        return Err(format!(
+            "clang names no profile runtime for -fprofile-generate:\n{text}"
+        ));
+    }
+    Ok(args)
+}
+
 /// Compile MLIR text to a native object file in `temp_dir`, the way `run-jit` builds a program:
 /// `mlir-translate`, then `opt` (with the Enzyme plugin when the program calls `grad`, `vjp`
 /// or `jvp`), then `llc`. Answers the object's path. With `thread_sanitizer`, `opt` also adds
@@ -652,7 +945,7 @@ pub fn compile_mlir_to_object(
     opt_level: u8,
     disable_llvm_optimizations: bool,
     thread_sanitizer: bool,
-    target: Option<&crate::arch::TargetSpec>,
+    target: Option<&TargetSpec>,
 ) -> Result<String, String> {
     compile_mlir_to_object_with_codegen_level(
         mlir_src,
@@ -683,7 +976,7 @@ pub fn compile_mlir_to_object_with_codegen_level(
     disable_llvm_optimizations: bool,
     thread_sanitizer: bool,
     progress: bool,
-    target: Option<&crate::arch::TargetSpec>,
+    target: Option<&TargetSpec>,
 ) -> Result<String, String> {
     compile_to_object(
         MlirInput::Text(mlir_src),
@@ -692,6 +985,7 @@ pub fn compile_mlir_to_object_with_codegen_level(
         codegen_level,
         disable_llvm_optimizations,
         thread_sanitizer,
+        None,
         progress,
         target,
     )
@@ -708,6 +1002,7 @@ pub(crate) fn compile_mlir_module_to_object_with_codegen_level<'c>(
     codegen_level: Option<u8>,
     disable_llvm_optimizations: bool,
     thread_sanitizer: bool,
+    profile: Option<&Profile>,
     progress: bool,
     target: Option<&crate::arch::TargetSpec>,
 ) -> Result<String, String> {
@@ -718,6 +1013,7 @@ pub(crate) fn compile_mlir_module_to_object_with_codegen_level<'c>(
         codegen_level,
         disable_llvm_optimizations,
         thread_sanitizer,
+        profile,
         progress,
         target,
     )
@@ -731,6 +1027,7 @@ fn compile_to_object(
     codegen_level: Option<u8>,
     disable_llvm_optimizations: bool,
     thread_sanitizer: bool,
+    profile: Option<&Profile>,
     progress: bool,
     target: Option<&crate::arch::TargetSpec>,
 ) -> Result<String, String> {
@@ -831,6 +1128,7 @@ fn compile_to_object(
         passes.push_str(",tsan-module,function(tsan)");
     }
     opt_args.push(format!("-passes={}", passes));
+    opt_args.extend(profile.map(Profile::opt_args).unwrap_or_default());
     opt_args.push("-S".to_string());
     opt_args.push(temp_ll.clone());
     opt_args.push("-o".to_string());
@@ -841,7 +1139,7 @@ fn compile_to_object(
     }
     let mut opt_cmd = Command::new(&opt_path);
     opt_cmd.args(&opt_args);
-    run_cmd(opt_cmd, "opt")?;
+    run_opt(opt_cmd, profile)?;
 
     let llc_level = match codegen_level {
         Some(level) if !disable_llvm_optimizations => level,
@@ -883,23 +1181,23 @@ fn compile_to_object(
     Ok(temp_obj)
 }
 
-/// Compile MLIR text and write the program to `exe`. It is the program that `run-jit` builds
-/// and runs. It prints no `[JIT]` lines, because it runs nothing.
-///
-/// `target` is the machine a host file declares. A declared target this machine
-/// cannot link for is a refusal, as it is for `run-jit`; `None` is the native path.
+/// Compile MLIR text and link the program to `exe`. Unlike `run-jit`, this can
+/// attempt a foreign link when a target and sysroot are supplied. The target's
+/// runtime and MLIR dependencies must also be available for that target.
 pub fn build_program(
     mlir_src: &str,
     exe: &std::path::Path,
     opt_level: u8,
     disable_llvm_optimizations: bool,
-    target: Option<&crate::arch::TargetSpec>,
+    profile: Option<&Profile>,
+    target: Option<&TargetSpec>,
 ) -> Result<(), String> {
     build_program_from(
         MlirInput::Text(mlir_src),
         exe,
         opt_level,
         disable_llvm_optimizations,
+        profile,
         target,
     )
 }
@@ -911,6 +1209,7 @@ pub(crate) fn build_program_from_module<'c>(
     exe: &std::path::Path,
     opt_level: u8,
     disable_llvm_optimizations: bool,
+    profile: Option<&Profile>,
     target: Option<&crate::arch::TargetSpec>,
 ) -> Result<(), String> {
     build_program_from(
@@ -918,6 +1217,7 @@ pub(crate) fn build_program_from_module<'c>(
         exe,
         opt_level,
         disable_llvm_optimizations,
+        profile,
         target,
     )
 }
@@ -927,9 +1227,10 @@ fn build_program_from(
     exe: &std::path::Path,
     opt_level: u8,
     disable_llvm_optimizations: bool,
+    profile: Option<&Profile>,
     target: Option<&crate::arch::TargetSpec>,
 ) -> Result<(), String> {
-    refuse_foreign_target(target)?;
+    let cross_link = cross_link_config_for_target(target)?;
     let temp_dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     let obj = compile_to_object(
         input,
@@ -938,30 +1239,46 @@ fn build_program_from(
         None,
         disable_llvm_optimizations,
         false,
+        profile,
         false,
         target,
     )?;
     let exe = exe
         .to_str()
         .ok_or_else(|| format!("the path '{}' is not UTF-8", exe.display()))?;
-    link_program(&obj, exe, temp_dir.path(), false, false)?;
+    link_program(
+        &obj,
+        exe,
+        temp_dir.path(),
+        false,
+        profile == Some(&Profile::Generate),
+        false,
+        target,
+        cross_link.as_ref(),
+    )?;
     Ok(())
 }
 
 /// Link the object file `obj` into the program `exe`, with the libraries that a Vx program
 /// needs. `scratch` holds files that only the link reads. With `progress`, it prints a `[JIT]`
 /// line first. Answers LLVM's library directory.
+#[allow(clippy::too_many_arguments)]
 fn link_program(
     obj: &str,
     exe: &str,
     scratch: &std::path::Path,
     thread_sanitizer: bool,
+    profile_generate: bool,
     progress: bool,
+    target: Option<&TargetSpec>,
+    cross_link: Option<&CrossLinkConfig>,
 ) -> Result<String, String> {
+    // A sysroot is only supplied for a foreign target. Host LLVM runner libraries,
+    // compiler-built shims, and dispatch plugins cannot be linked into that target.
+    let is_cross_link = cross_link.is_some();
     let lib_npu = dispatch_library_path();
-
     if progress {
-        println!("[JIT] Linking native executable...");
+        println!("[JIT] Linking executable...");
     }
 
     // Resolve through PATH by default (config.local puts the intended LLVM
@@ -989,13 +1306,43 @@ fn link_program(
     let clang_path = std::env::var("CLANG_PATH").unwrap_or_else(|_| "clang".to_string());
     let mut clang_cmd = Command::new(&clang_path);
 
+    clang_cmd.args(clang_target_link_args(
+        target,
+        cross_link.map(|config| config.sysroot.as_path()),
+        cross_link.map(|config| config.gcc_toolchain.as_path()),
+    ));
+
     // Each of our own libraries names itself `@rpath/<file>`, so that a program built by an
     // installed toolchain does not carry this machine's paths. The cost is that every directory
     // we link out of has to be named here: an unlisted one is a program that builds and then
     // cannot start. They do not share a directory -- in a checkout the runtime sits in
     // `target/<profile>` and the shims in the build script's OUT_DIR.
-    let runtime_lib = runtime_library_path()?;
-    let shims = mlir_shims_path();
+    let runtime_lib = if let Some(config) = cross_link {
+        config.runtime_library.to_string_lossy().into_owned()
+    } else {
+        runtime_library_path()?
+    };
+    let (mlir_runner_libs, shims) = if is_cross_link {
+        let (runner_libs, shims) = foreign_mlir_link_inputs()?;
+        (runner_libs, Some(shims))
+    } else {
+        let shims = mlir_shims_path();
+        (
+            vec![
+                format!(
+                    "{}/libmlir_c_runner_utils{}",
+                    llvm_libdir,
+                    std::env::consts::DLL_SUFFIX
+                ),
+                format!(
+                    "{}/libmlir_runner_utils{}",
+                    llvm_libdir,
+                    std::env::consts::DLL_SUFFIX
+                ),
+            ],
+            (!shims.is_empty()).then_some(shims),
+        )
+    };
     let parent_of = |p: &str| {
         std::path::Path::new(p)
             .parent()
@@ -1004,43 +1351,39 @@ fn link_program(
     };
 
     // Rpaths
-    clang_cmd.args([
-        &format!("-Wl,-rpath,{}", llvm_libdir),
-        &format!("-Wl,-rpath,{}", parent_of(&runtime_lib)),
-    ]);
-    if !shims.is_empty() {
-        clang_cmd.arg(format!("-Wl,-rpath,{}", parent_of(&shims)));
+    if !is_cross_link {
+        clang_cmd.args([
+            &format!("-Wl,-rpath,{}", llvm_libdir),
+            &format!("-Wl,-rpath,{}", parent_of(&runtime_lib)),
+        ]);
+        if let Some(shims) = &shims {
+            clang_cmd.arg(format!("-Wl,-rpath,{}", parent_of(shims)));
+        }
     }
 
     // Input obj and output exe
     clang_cmd.args([obj, "-o", exe]);
 
     // Libraries
-    clang_cmd.args([
-        &format!(
-            "{}/libmlir_c_runner_utils{}",
-            llvm_libdir,
-            std::env::consts::DLL_SUFFIX
-        ),
-        &format!(
-            "{}/libmlir_runner_utils{}",
-            llvm_libdir,
-            std::env::consts::DLL_SUFFIX
-        ),
-        &runtime_lib,
-    ]);
+    clang_cmd.args(&mlir_runner_libs);
+    clang_cmd.arg(&runtime_lib);
     // libmlir_c_runner_utils needs libMLIR and libLLVM, and GNU ld reads all of their symbols to
     // check the library, which took most of the time of a link. The loader still checks each
     // symbol when the program starts, and the symbols of the program are still checked here.
-    if cfg!(target_os = "linux") {
+    // A cross link names target runner libraries. They can leave references for the target
+    // loader to resolve at program start.
+    let target_is_linux = target
+        .map(|spec| triple_arch_and_os(spec.triple).1 == "linux")
+        .unwrap_or(cfg!(target_os = "linux"));
+    if target_is_linux {
         clang_cmd.arg("-Wl,--allow-shlib-undefined");
     }
 
     // The plain half-precision printers MLIR exports only packed. Linked here as well as handed to
-    // the execution engine, because this path builds a native executable with clang rather than
-    // loading shared libraries into a JIT. Its rpath went in with the others above.
-    if !shims.is_empty() {
-        clang_cmd.arg(&shims);
+    // the execution engine, because this path builds an executable with clang rather than loading
+    // shared libraries into a JIT. For a native link, its rpath went in with the others above.
+    if let Some(shims) = &shims {
+        clang_cmd.arg(shims);
     }
 
     // The dispatch runtime provides vx_plugin_dispatch_async, which any program
@@ -1052,7 +1395,7 @@ fn link_program(
     // never shipped -- and handing clang a path that is not there fails the link outright with
     // "no such file or directory", rather than falling back to host execution. The sibling
     // resolution in `shared_library_paths` has always checked this; the link path had not.
-    if !lib_npu.is_empty() && std::path::Path::new(&lib_npu).exists() {
+    if !is_cross_link && !lib_npu.is_empty() && std::path::Path::new(&lib_npu).exists() {
         clang_cmd.arg(format!("-Wl,-rpath,{}", parent_of(&lib_npu)));
         // Linked only if the program actually uses it. A program with no
         // `spawn on` never calls the plugin, and a dispatch backend linked
@@ -1108,6 +1451,10 @@ fn link_program(
     if thread_sanitizer {
         clang_cmd.arg("-fsanitize=thread");
     }
+    // clang adds LLVM's profile runtime, which writes the counters when the program ends.
+    if profile_generate {
+        clang_cmd.arg("-fprofile-generate");
+    }
 
     run_cmd(clang_cmd, "clang")?;
 
@@ -1116,19 +1463,18 @@ fn link_program(
 
 /// Compile and run a program. The program reads its standard input from `stdin`.
 ///
-/// As in `compile_mlir_to_object`, `target` is the machine a host file declares, `None`
-/// the machine running vxc. A declared target this machine cannot run is a refusal
-/// rather than a wrong answer: linking a program for another machine needs a
-/// cross-built runtime and sysroot, and running one needs an emulator. Neither is
-/// part of this change.
+/// `target` is the machine a host file declares. This function refuses foreign targets
+/// because `--run` links for the machine running vxc. `VX_RUN_WITH` wraps that native program.
+#[allow(clippy::too_many_arguments)]
 pub fn execute_mlir_streams(
     mlir_src: &str,
     program_args: Vec<std::ffi::OsString>,
     opt_level: u8,
     disable_llvm_optimizations: bool,
     thread_sanitizer: bool,
+    profile: Option<&Profile>,
     stdin: Stdio,
-    target: Option<&crate::arch::TargetSpec>,
+    target: Option<&TargetSpec>,
 ) -> Result<ProgramOutput, String> {
     execute_streams(
         MlirInput::Text(mlir_src),
@@ -1136,6 +1482,7 @@ pub fn execute_mlir_streams(
         opt_level,
         disable_llvm_optimizations,
         thread_sanitizer,
+        profile,
         stdin,
         target,
     )
@@ -1150,6 +1497,7 @@ pub(crate) fn execute_mlir_module_streams<'c>(
     opt_level: u8,
     disable_llvm_optimizations: bool,
     thread_sanitizer: bool,
+    profile: Option<&Profile>,
     stdin: Stdio,
     target: Option<&crate::arch::TargetSpec>,
 ) -> Result<ProgramOutput, String> {
@@ -1159,23 +1507,26 @@ pub(crate) fn execute_mlir_module_streams<'c>(
         opt_level,
         disable_llvm_optimizations,
         thread_sanitizer,
+        profile,
         stdin,
         target,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_streams(
     input: MlirInput<'_, '_>,
     program_args: Vec<std::ffi::OsString>,
     opt_level: u8,
     disable_llvm_optimizations: bool,
     thread_sanitizer: bool,
+    profile: Option<&Profile>,
     stdin: Stdio,
     target: Option<&crate::arch::TargetSpec>,
 ) -> Result<ProgramOutput, String> {
     let temp_dir = tempfile::tempdir().map_err(|e| e.to_string())?;
 
-    refuse_foreign_target(target)?;
+    refuse_foreign_execution(target)?;
 
     let temp_obj = compile_to_object(
         input,
@@ -1184,6 +1535,7 @@ fn execute_streams(
         None,
         disable_llvm_optimizations,
         thread_sanitizer,
+        profile,
         true,
         target,
     )?;
@@ -1198,7 +1550,10 @@ fn execute_streams(
         &temp_exe,
         temp_dir.path(),
         thread_sanitizer,
+        profile == Some(&Profile::Generate),
         true,
+        None,
+        None,
     )?;
 
     let with = run_with_command()?;
@@ -1391,6 +1746,48 @@ fn killed_by_signal(status: &std::process::ExitStatus) -> Option<String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn foreign_mlir_link_inputs_select_target_libraries_and_shim() {
+        let dir = tempfile::tempdir().expect("temporary target library directory");
+        for name in [
+            "libmlir_c_runner_utils.so",
+            "libmlir_runner_utils.so",
+            "libmlir_float16_utils.so",
+            "libvx_mlir_shims.so",
+        ] {
+            std::fs::write(dir.path().join(name), b"").expect("create test library");
+        }
+
+        let (runners, shims) = foreign_mlir_link_inputs_from_dir(dir.path())
+            .expect("all target link inputs are present");
+        assert_eq!(
+            runners,
+            [
+                dir.path()
+                    .join("libmlir_c_runner_utils.so")
+                    .to_string_lossy(),
+                dir.path().join("libmlir_runner_utils.so").to_string_lossy(),
+            ]
+        );
+        assert_eq!(
+            shims,
+            dir.path().join("libvx_mlir_shims.so").to_string_lossy()
+        );
+    }
+
+    #[test]
+    fn foreign_mlir_link_inputs_report_a_missing_target_dependency() {
+        let dir = tempfile::tempdir().expect("temporary target library directory");
+        for name in ["libmlir_c_runner_utils.so", "libmlir_runner_utils.so"] {
+            std::fs::write(dir.path().join(name), b"").expect("create test library");
+        }
+
+        let err = foreign_mlir_link_inputs_from_dir(dir.path())
+            .expect_err("the float16 dependency and shim are required");
+        assert!(err.contains("libmlir_float16_utils.so"), "{err}");
+        assert!(err.contains("VX_MLIR_RUNNER_LIB_DIR"), "{err}");
+    }
+
     /// The wrapper command splits into words, and a blank value runs nothing extra.
     #[test]
     fn vx_run_with_splits_into_a_command() {
@@ -1421,6 +1818,48 @@ mod tests {
         let (arch, os) = triple_arch_and_os("x86_64-apple-macosx15.0");
         assert_eq!(arch, "x86_64");
         assert_eq!(os, "darwin");
+    }
+
+    #[test]
+    fn clang_link_args_leave_the_native_target_untouched() {
+        assert!(clang_target_link_args(None, None, None).is_empty());
+    }
+
+    #[test]
+    fn clang_link_args_use_the_declared_riscv_triple_abi_and_sysroot() {
+        let target =
+            TargetSpec::from_declared("riscv64", None, &[]).expect("riscv64 is a declared target");
+        let args =
+            clang_target_link_args(Some(&target), Some(Path::new("/")), Some(Path::new("/usr")));
+        let args: Vec<String> = args
+            .into_iter()
+            .map(|arg| arg.into_string().expect("test arguments are UTF-8"))
+            .collect();
+
+        assert_eq!(
+            args,
+            [
+                "--target=riscv64-unknown-linux-gnu",
+                "-mabi=lp64d",
+                "-fuse-ld=lld",
+                "--sysroot",
+                "/",
+                "--gcc-toolchain=/usr",
+            ]
+        );
+    }
+
+    #[test]
+    fn clang_link_args_do_not_pass_the_codegen_cpu_to_the_linker() {
+        let target = TargetSpec::from_declared("riscv64", Some("sifive-u74"), &[])
+            .expect("sifive-u74 is a declared CPU");
+        let args = clang_target_link_args(Some(&target), None, None);
+        let args: Vec<String> = args
+            .into_iter()
+            .map(|arg| arg.into_string().expect("test arguments are UTF-8"))
+            .collect();
+
+        assert_eq!(args, ["--target=riscv64-unknown-linux-gnu", "-mabi=lp64d",]);
     }
 
     /// `llc` knows CPUs by name, and a profile such as `rva23u64` is not one. The

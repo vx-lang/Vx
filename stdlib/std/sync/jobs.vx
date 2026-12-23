@@ -37,13 +37,13 @@ pub fn available_parallelism() -> i64 {
 }
 
 /// Why `run_jobs` gave no results.
-enum RunJobsError {
+pub enum RunJobsError {
   // The `tasks` block around the call was cancelled. The jobs that did not start do not run.
   Cancelled,
 }
 
 /// Why `try_run_jobs` gave no results.
-enum TryRunJobsError<E> {
+pub enum TryRunJobsError<E> {
   // A job gave this error. The jobs that did not start then do not run.
   Failed(E),
   // The `tasks` block around the call was cancelled. The jobs that did not start do not run.
@@ -96,7 +96,7 @@ pub fn empty_slots<R>(n : i32) -> Vec<Option<R>> {
 /// results in the order of the jobs. `n` must be at least 1.
 ///
 /// The call returns after each task ends. The tasks borrow `jobs` and call `work` at the same
-/// time, so both must be `Sync`. A closure is `Sync` when each value that it captures is. When the `tasks` block around the call is cancelled, the jobs that did not
+/// time, so both must be `Sync`. A closure is `Sync` when each value that it captures is, and a call of it cannot write any of them. When the `tasks` block around the call is cancelled, the jobs that did not
 /// start do not run, and the call gives `Cancelled`.
 ///
 /// A panic in `work` stops the program, as a panic in any task does. The message names the line

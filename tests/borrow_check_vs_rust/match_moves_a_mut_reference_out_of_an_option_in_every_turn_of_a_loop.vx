@@ -1,0 +1,22 @@
+// A `match` inside a loop moves a `&mut` reference out of an `Option`. A `&mut` reference cannot be
+// copied, so the second turn of the loop moves it again.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/move-in-pattern-mut-in-loop.rs.
+//
+// RUST: E0382
+// VX: E4001
+import core::option;
+
+fn main() -> i32 {
+  let mut x = 42i64;
+  let opt = Option<&mut i64>::Some(&mut x);
+  for i in 0..5 {
+    match opt {
+      Option<&mut i64>::Some(r) => {
+        *r = *r + 1i64;
+      },
+      Option<&mut i64>::None() => {
+      }
+    }
+  }
+  return 0;
+}

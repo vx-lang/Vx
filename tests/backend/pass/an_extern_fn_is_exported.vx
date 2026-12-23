@@ -6,7 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 // An `extern fn` is exported under its own name, so a shared library built from this program gives
-// `add_one` to C. `increment` is not `extern`, so it stays hidden. `main` does not call `add_one`,
+// `add_one` to C. `increment` is private, so it has internal linkage. `main` does not call `add_one`,
 // but code outside the program can, so neither function gets the "never called" warning (W1002).
 //
 // RUN: vxc %s --emit-llvm 2>&1 | FileCheck %s --implicit-check-not=W1002
@@ -14,7 +14,7 @@
 // EXPECT: 1
 
 // CHECK-DAG: llvm.func @add_one({{.*}}) -> i32 attributes {passthrough = {{\[\[}}"probe-stack", "inline-asm"{{\]\]}}} {
-// CHECK-DAG: llvm.func hidden @increment({{.*}}) -> i32 attributes {dso_local, passthrough = {{\[\[}}"probe-stack", "inline-asm"{{\]\]}}} {
+// CHECK-DAG: llvm.func internal @increment({{.*}}) -> i32 attributes {passthrough = {{\[\[}}"probe-stack", "inline-asm"{{\]\]}}} {
 
 extern fn add_one(x : i32) -> i32 {
   return increment(x);

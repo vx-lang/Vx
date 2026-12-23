@@ -14,8 +14,8 @@
 // declarations of its direct imports next, and only when they declare none, what its direct
 // imports see. If it sees more than one declaration, the name is ambiguous there, and an error if
 // that module uses it. This is how a local item shadows a glob import in Rust, and how a glob
-// import does not bring in the imports of its module. Through an import, a module sees only a
-// function that it can call: a `pub` one, or a `pkg` one of its own package.
+// import does not bring in the imports of its module. Through an import, a module sees only an
+// item that it can name: a `pub` one, or a `pkg` one of its own package.
 //
 // A C function in an `extern` block cannot be renamed, so a Vx function with its name is renamed
 // in every module, and the modules that see only the C function call it. An `extern fn` with the
@@ -69,7 +69,7 @@ fn declared_names(p: &Program) -> impl Iterator<Item = &Symbol> {
 
 /// The renamed spelling: the declaring module, then the name. It is still one identifier.
 /// A program file's module name is its path, so only the file name without its extension is used.
-fn renamed(module: &Symbol, name: &Symbol) -> String {
+pub(crate) fn renamed(module: &Symbol, name: &Symbol) -> String {
     let module = module.as_ref().replace("::", "_");
     let stem = std::path::Path::new(&module)
         .file_stem()
@@ -227,13 +227,23 @@ fn sees<'p>(
     out
 }
 
-/// Whether `user` may use the declaration of `name` in `declarer`: a type, or a function that is
-/// `pub`, or `pkg` in the package of `user`.
+/// Whether `user` may use the declaration of `name` in `declarer`: a function, a type, a trait or
+/// a constant that is `pub`, or `pkg` in the package of `user`.
 fn may_use(declarer: &Program, name: &Symbol, user: &Program) -> bool {
-    let Some(f) = declarer.functions.iter().find(|f| &f.name == name) else {
+    let functions = declarer.functions.iter().map(|f| (&f.name, f.visibility));
+    let structs = declarer.structs.iter().map(|s| (&s.name, s.visibility));
+    let enums = declarer.enums.iter().map(|e| (&e.name, e.visibility));
+    let traits = declarer.traits.iter().map(|t| (&t.name, t.visibility));
+    let consts = declarer.consts.iter().map(|c| (&c.name, c.visibility));
+    let mut items = functions
+        .chain(structs)
+        .chain(enums)
+        .chain(traits)
+        .chain(consts);
+    let Some((_, level)) = items.find(|(n, _)| *n == name) else {
         return true;
     };
-    match f.visibility {
+    match level {
         Visibility::Public => true,
         Visibility::Package => declarer.package.is_some() && declarer.package == user.package,
         Visibility::Private => false,

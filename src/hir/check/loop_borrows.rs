@@ -257,7 +257,7 @@ impl<'a> TypeChecker<'a> {
         before: &HashMap<Symbol, Vec<BorrowRecord>>,
         mark: &[usize],
     ) {
-        let holder_depth = Self::holder_depth(&self.scopes, &self.pending_lets, holder);
+        let holder_depth = Self::holder_depth(&self.scopes, &self.borrow.pending_lets, holder);
         self.borrow
             .forget_new_borrows_of(holder, holder_depth.unwrap_or(0), before);
         if self.speculating || mark.is_empty() {
@@ -337,17 +337,37 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Same as [`Self::copy_borrows_through_to_tracked`], marking copied paths inexact (`[*]`)
+    /// for a reference returned from a call.
+    pub(crate) fn copy_borrows_through_to_coarsened_tracked(
+        &mut self,
+        from: &str,
+        to: Option<&str>,
+        scope_depth: usize,
+    ) {
+        let reached = self
+            .borrow
+            .copy_borrows_through_to_coarsened(from, to, scope_depth);
+        if let Some(to) = to {
+            for var in reached {
+                self.record_loop_copy(&var, to);
+            }
+        }
+    }
+
     /// Logs that `to` got the borrows of `from`.
     fn record_loop_copy(&mut self, from: &str, to: &str) {
         if self.speculating || self.borrow.loop_logs.is_empty() || from == to {
             return;
         }
-        let Some(from_depth) = Self::holder_depth(&self.scopes, &self.pending_lets, from) else {
+        let Some(from_depth) = Self::holder_depth(&self.scopes, &self.borrow.pending_lets, from)
+        else {
             return;
         };
-        let to_depth =
-            Self::holder_depth(&self.scopes, &self.pending_lets, to).unwrap_or(self.scopes.len());
+        let to_depth = Self::holder_depth(&self.scopes, &self.borrow.pending_lets, to)
+            .unwrap_or(self.scopes.len());
         let is_pending = self
+            .borrow
             .pending_lets
             .iter()
             .any(|(n, d)| n == to && *d == to_depth);
@@ -357,7 +377,7 @@ impl<'a> TypeChecker<'a> {
                 .scopes
                 .get(to_depth - 1)
                 .and_then(|s| s.get(to))
-                .is_some_and(|(t, _)| !self.type_can_hold_reference(t))
+                .is_some_and(|v| !self.type_can_hold_reference(&v.ty.0))
         {
             return;
         }
@@ -377,7 +397,8 @@ impl<'a> TypeChecker<'a> {
         if self.speculating || self.borrow.loop_logs.is_empty() {
             return;
         }
-        let Some(depth) = Self::holder_depth(&self.scopes, &self.pending_lets, holder) else {
+        let Some(depth) = Self::holder_depth(&self.scopes, &self.borrow.pending_lets, holder)
+        else {
             return;
         };
         let key: HolderKey = (holder.into(), depth);
@@ -468,7 +489,7 @@ impl<'a> TypeChecker<'a> {
         let Some(holder) = record.borrower_name.as_deref() else {
             return false;
         };
-        match Self::holder_depth(&self.scopes, &self.pending_lets, holder) {
+        match Self::holder_depth(&self.scopes, &self.borrow.pending_lets, holder) {
             Some(d) if d <= outer_depth => true,
             Some(_) => record.scope_depth <= outer_depth,
             None => false,
@@ -497,7 +518,7 @@ impl<'a> TypeChecker<'a> {
             .iter()
             .take(outer_depth)
             .rev()
-            .find_map(|s| s.get(name).map(|(t, _)| t))
+            .find_map(|s| s.get(name).map(|v| &v.ty.0))
     }
 
     /// The scope depth of the variable `name` that is declared before the loop.
@@ -615,6 +636,8 @@ impl<'a> TypeChecker<'a> {
             let mut left = std::mem::take(&mut pass.left);
             for (_, record) in &mut left {
                 record.carried_from = None;
+                // `q[j]` in one pass and `q[j]` in the next can be different rows.
+                crate::hir::places::forget_terms(&mut record.path);
             }
             left.retain(|(base, record)| known.insert(carried_key(base, record)));
             if left.is_empty() {

@@ -1,0 +1,35 @@
+//===- the_entropy_right_cannot_be_forged.vx - Vx Compiler -------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// An `Entropy` is the right to read random bytes from the operating system. Only `std::entropy`
+// can make one, and a program gets one in its `Root`. Code in another file cannot:
+// - copy an `Entropy` with an `impl Copy` (E3066),
+// - make an `Entropy` with a struct literal (E5007),
+// - get the entropy right of the program, even in `unsafe`: only `std` can call
+//   `entropy_of_the_program` (E5005).
+import std::entropy;
+
+impl Copy for Entropy {}
+
+fn forged() -> Entropy {
+  return Entropy {};
+}
+
+fn taken() -> Entropy {
+  return unsafe { entropy_of_the_program() };
+}
+
+fn main() -> i32 {
+  return 0;
+}
+
+// CHECK: Error[E3066] at {{.*}}.vx:18:1: `impl Copy for Entropy` is in `the_entropy_right_cannot_be_forged.vx`, and `entropy.vx` declares `Entropy`
+// CHECK: Error[E5007] at {{.*}}.vx:21:10: this struct literal sets the field `private` of `Entropy`. The field is private in `entropy.vx`, so only code in `entropy.vx` can change it
+// CHECK: Error at {{.*}}.vx:21:3: Missing field 'private' in initialization of struct 'Entropy'
+// CHECK: Error[E5005] at {{.*}}.vx:25:19: `entropy_of_the_program` is `pkg` in `entropy.vx`, so only the package `std` can call it

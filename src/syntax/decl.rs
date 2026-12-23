@@ -98,6 +98,9 @@ pub struct Function {
     pub name: Symbol,
     pub generics: Vec<GenericParam>,
     pub params: Vec<(Symbol, Type)>,
+    /// Each local variable of the function, indexed by [`LocalId`]: the parameters first, in
+    /// order. Empty until `number_locals` runs.
+    pub locals: Vec<LocalInfo>,
     /// The parameters written `mut x : T`. The others, like a `let` without `mut`, cannot be
     /// assigned or borrowed `&mut`.
     pub mut_params: Vec<Symbol>,
@@ -114,11 +117,14 @@ pub struct Function {
     /// unsafe context. The body is not itself one (Rust 2024): an unsafe operation inside still
     /// needs its own `unsafe` block.
     pub is_unsafe: bool,
+    /// `without invariant`: a helper of the file of a type with an invariant, which gets and gives
+    /// back values whose invariant may not hold. Only code in that file can call it.
+    pub without_invariant: bool,
     /// `pub fn` (any file can call the function), `pkg fn` (any file of its package) or
     /// neither (only its own file). docs/discussions/private_functions.md has the rules.
     pub visibility: crate::gid::Visibility,
-    /// `extern fn`: the object file exports the function under its own name. Any other function
-    /// the program defines is hidden (docs/lang/abi.md, section 4).
+    /// `extern fn`: the object file exports the function under its own name. A private function
+    /// has internal linkage, and any other function is hidden (docs/lang/abi.md, section 4).
     pub exported: bool,
     pub body: Vec<Statement>,
     pub doc_comment: Option<String>,
@@ -147,6 +153,7 @@ impl Function {
 
     pub fn clone_signature(&self, preserve_body: bool) -> Self {
         Self {
+            locals: Vec::new(),
             name: self.name.clone(),
             generics: self.generics.clone(),
             params: self.params.clone(),
@@ -159,6 +166,7 @@ impl Function {
             is_unsafe: self.is_unsafe,
             visibility: self.visibility,
             exported: self.exported,
+            without_invariant: self.without_invariant,
             body: if preserve_body || !self.generics.is_empty() {
                 self.body.clone()
             } else {
@@ -197,8 +205,60 @@ pub struct StructDecl {
     /// The `invariant` clauses, in which `self` is a value of the type. Only the module that
     /// declares a type with an invariant can change its fields.
     pub invariants: Vec<crate::syntax::Expr>,
+    /// `pub`, `pkg` or neither, as for [`Function::visibility`]. A file that the level does not
+    /// reach cannot name the struct.
+    pub visibility: crate::gid::Visibility,
+    /// The level of each field, in the order of `fields`.
+    pub field_levels: Vec<FieldLevel>,
     pub place: DeclPlace,
     pub doc_comment: Option<String>,
+}
+
+/// The level to read a field and the level to change it, as in `pub get pkg set len : u64`. The
+/// level to change is never more than the level to read.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub struct FieldLevel {
+    pub read: crate::gid::Visibility,
+    pub write: crate::gid::Visibility,
+}
+
+impl FieldLevel {
+    /// A field that each file can read and change, as a field of a struct that the compiler
+    /// makes.
+    pub const PUBLIC: FieldLevel = FieldLevel {
+        read: crate::gid::Visibility::Public,
+        write: crate::gid::Visibility::Public,
+    };
+
+    /// The level as the program writes it before the field name, such as `pub get pkg set`.
+    pub fn written(&self) -> String {
+        use crate::gid::Visibility::*;
+        let word = |v| match v {
+            Private => "",
+            Package => "pkg",
+            Public => "pub",
+        };
+        match (self.read, self.write) {
+            (Private, _) => "private".to_string(),
+            (read, write) if read == write => format!("`{}`", word(read)),
+            (read, Private) => format!("`{} get`", word(read)),
+            (read, write) => format!("`{} get {} set`", word(read), word(write)),
+        }
+    }
+}
+
+impl StructDecl {
+    /// The level of the field `name`, when the struct has that field.
+    pub fn field_level(&self, name: &str) -> Option<FieldLevel> {
+        assert_eq!(
+            self.fields.len(),
+            self.field_levels.len(),
+            "the struct `{}` has a level for each field",
+            self.name
+        );
+        let i = self.fields.iter().position(|(f, _)| f.as_ref() == name)?;
+        Some(self.field_levels[i])
+    }
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -206,6 +266,9 @@ pub struct EnumDecl {
     pub name: Symbol,
     pub generics: Vec<GenericParam>,
     pub variants: Vec<(Symbol, Option<Vec<Type>>)>,
+    /// `pub`, `pkg` or neither, as for [`Function::visibility`]. A file that the level does not
+    /// reach cannot name the enum.
+    pub visibility: crate::gid::Visibility,
     pub place: DeclPlace,
     pub doc_comment: Option<String>,
 }
@@ -263,6 +326,11 @@ pub struct TraitDecl {
     /// `type Item;`. A name the trait's signatures may write as `Self::Item`, which every
     /// impl binds to a type of its own.
     pub assoc_types: Vec<Symbol>,
+    /// `pub`, `pkg` or neither, as for [`Function::visibility`]. A file that the level does not
+    /// reach cannot name the trait.
+    pub visibility: crate::gid::Visibility,
+    /// `pub sealed trait`: each file can use the trait, and only its own package can implement it.
+    pub sealed: bool,
     pub place: DeclPlace,
 }
 
@@ -287,6 +355,9 @@ pub struct ImplBlock {
     pub is_unsafe: bool,
     /// `extern impl`: an impl in a file that does not declare its type.
     pub is_extern: bool,
+    /// `Package` for `pkg impl`, which only its own package can use. `Public` for an impl with
+    /// no level: it then has the level of its trait.
+    pub visibility: crate::gid::Visibility,
     /// At the `impl` keyword.
     pub place: DeclPlace,
 }
@@ -302,6 +373,7 @@ impl ImplBlock {
             copied_defaults: self.copied_defaults.clone(),
             is_unsafe: self.is_unsafe,
             is_extern: self.is_extern,
+            visibility: self.visibility,
             place: self.place.clone(),
             // Always preserve method bodies: methods only exist in impl blocks, so
             // method-call monomorphization clones the body from the type-check env
@@ -513,6 +585,11 @@ pub struct ConstDecl {
     pub ty: Type,
     pub expr: Expr,
     pub span: Span,
+    /// `pub`, `pkg` or neither, as for [`Function::visibility`]. A file that the level does not
+    /// reach cannot name the constant.
+    pub visibility: crate::gid::Visibility,
+    /// The file of the constant, set as for the other items.
+    pub file: Option<Symbol>,
     pub doc_comment: Option<String>,
 }
 
@@ -609,6 +686,9 @@ impl Program {
         for ext in &mut self.externs {
             ext.file = file.clone();
             ext.package = self.package.clone();
+        }
+        for c in &mut self.consts {
+            c.file = file.clone();
         }
     }
 

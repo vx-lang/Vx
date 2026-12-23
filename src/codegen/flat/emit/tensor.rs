@@ -28,6 +28,14 @@ impl FnEmit<'_> {
         m.space().filter(|&s| s == self.shared_addrspace())
     }
 
+    /// Sets the mark of `FnEmit::off_grid` for register `idx`, a view of the tensor in register
+    /// `base`. The view starts a multiple of `step` bytes after the start of the tensor, and
+    /// `None` means that the step is not known.
+    fn mark_view(&mut self, idx: usize, base: usize, step: Option<i64>) {
+        let base_off_grid = self.off_grid.get(base).copied().unwrap_or(true);
+        self.off_grid[idx] = base_off_grid || step.is_none_or(|s| s % 16 != 0);
+    }
+
     /// Give `val`, of memref type `src_ty`, the type `dst_ty`, and return the new value's name.
     ///
     /// A `memref.cast` is enough unless `val` is a strided view (a row, `memref<4xf32,
@@ -72,8 +80,9 @@ impl FnEmit<'_> {
         if dims.is_empty() {
             return Err(crate::emitter_gap!());
         }
-        // Each stride must be the product of the sizes after it. A `?` cannot be checked here;
-        // only a row or a range of rows makes one, and both are contiguous.
+        // Each stride must be the product of the sizes after it. A row or a range of rows has a
+        // last stride of 1, and is contiguous. A broadcast, or a view made from one, has a last
+        // stride known only when the program runs, so the program checks its strides.
         let mut expect = Some(1i64);
         for k in (0..dims.len()).rev() {
             if let (Some(e), Some(s)) = (expect, layout.strides[k]) {
@@ -82,6 +91,9 @@ impl FnEmit<'_> {
                 }
             }
             expect = expect.zip(dims[k]).map(|(e, d)| e * d);
+        }
+        if layout.strides.last() == Some(&None) {
+            self.assert_row_major(tag, val, src_ty);
         }
         let et = src_ty.elem();
         let desc = MlirTy::Descriptor(dims.len());
@@ -112,6 +124,56 @@ impl FnEmit<'_> {
         let c = format!("%{tag}");
         self.body += &format!("  {c} = memref.cast {r} : {plain} to {dst_ty}\n");
         Ok(c)
+    }
+
+    /// Stops the program unless the view `val`, of type `ty`, has row-major strides: each stride
+    /// is the product of the sizes after it. An axis of size 1 can have any stride.
+    fn assert_row_major(&mut self, tag: &str, val: &str, ty: &MemrefTy) {
+        let rank = ty.rank();
+        let p = format!("%{tag}_rm");
+        let sizes: Vec<String> = (0..rank).map(|k| format!("{p}size{k}")).collect();
+        let strides: Vec<String> = (0..rank).map(|k| format!("{p}stride{k}")).collect();
+        let results = [
+            vec![format!("{p}base"), format!("{p}offset")],
+            sizes.clone(),
+            strides.clone(),
+        ];
+        let base_ty = MemrefTy::new(Vec::new(), ty.elem()).in_space(ty.space());
+        self.body += &format!(
+            "  {} = memref.extract_strided_metadata {val} : {ty} -> {base_ty}, {}\n",
+            results.concat().join(", "),
+            vec!["index"; 1 + 2 * rank].join(", ")
+        );
+        self.body += &format!("  {p}one = arith.constant 1 : index\n");
+        let mut expect = format!("{p}one");
+        let mut all = String::new();
+        for k in (0..rank).rev() {
+            let (same, single, fine) = (
+                format!("{p}same{k}"),
+                format!("{p}single{k}"),
+                format!("{p}fine{k}"),
+            );
+            self.body += &format!(
+                "  {same} = arith.cmpi eq, {}, {expect} : index\n  \
+                 {single} = arith.cmpi eq, {}, {p}one : index\n  \
+                 {fine} = arith.ori {same}, {single} : i1\n",
+                strides[k], sizes[k]
+            );
+            all = if all.is_empty() {
+                fine
+            } else {
+                let both = format!("{p}all{k}");
+                self.body += &format!("  {both} = arith.andi {all}, {fine} : i1\n");
+                both
+            };
+            let next = format!("{p}expect{k}");
+            self.body += &format!("  {next} = arith.muli {expect}, {} : index\n", sizes[k]);
+            expect = next;
+        }
+        self.body += &format!(
+            "  cf.assert {all}, \"{}\"\n",
+            crate::codegen::VIEW_NOT_IN_ONE_BLOCK
+        );
     }
 
     // `t.clone()`: a new buffer of the source's shape and a `memref.copy` into it. The copy reads
@@ -377,8 +439,14 @@ impl FnEmit<'_> {
     /// instruction; a static one is the type's. Nothing here checks the extents against the
     /// memory: that is the caller's claim, which is why the surface form needs `unsafe`.
     // The result tensor of a view-producing op, and the source's name, memref type and static
-    // sizes; a source with a run-time extent or a strided layout is not reinterpreted here.
-    fn view_operands(&self, ins: &HirInstruction) -> Lowered<ViewSource> {
+    // sizes. A strided source, such as a row, first becomes a plain memref that starts at it,
+    // unless `keep_layout`: an op that copies through the source's strides takes it as it is.
+    fn view_operands(
+        &mut self,
+        idx: usize,
+        ins: &HirInstruction,
+        keep_layout: bool,
+    ) -> Lowered<ViewSource> {
         let gid = *self
             .types
             .get(ins.type_idx.0 as usize)
@@ -397,9 +465,14 @@ impl FnEmit<'_> {
             .cloned()
             .flatten()
             .ok_or(crate::emitter_gap!())?;
-        if src_mem.layout().is_some() {
-            return Err(crate::emitter_gap!());
-        }
+        let (src, src_mem) = match src_mem.layout() {
+            Some(_) if !keep_layout => {
+                let plain = src_mem.without_layout();
+                let tag = format!("vs{idx}");
+                (self.cast_memref_value(&tag, &src, &src_mem, &plain)?, plain)
+            }
+            _ => (src, src_mem),
+        };
         // The static extents before the first one known only at run time.
         let sizes: Vec<i64> = src_mem.dims().iter().map_while(|d| *d).collect();
         Ok(ViewSource {
@@ -414,13 +487,16 @@ impl FnEmit<'_> {
     // `TensorReshape`: the source buffer reinterpreted with the result's sizes and contiguous
     // strides, the way the oracle lowers `reshape`.
     pub(crate) fn op_tensor_reshape(&mut self, idx: usize, ins: &HirInstruction) -> Lowered<()> {
+        if ins.imm == crate::bytecode::TENSOR_RESHAPE_BROADCAST {
+            return self.op_tensor_broadcast(idx, ins);
+        }
         let ViewSource {
             elem,
             shape,
             src,
             src_mem,
             ..
-        } = self.view_operands(ins)?;
+        } = self.view_operands(idx, ins, false)?;
         let sizes: Vec<i64> = shape
             .iter()
             .map(|d| d.parse().map_err(|_| crate::emitter_gap!()))
@@ -434,6 +510,100 @@ impl FnEmit<'_> {
         );
         self.names[idx] = n;
         self.mem_of[idx] = Some(memty);
+        self.mark_view(idx, ins.operand1.0 as usize, Some(0));
+        Ok(())
+    }
+
+    /// `t.broadcast(shape)`: a view of the source with the result's sizes. The source's own
+    /// strides come from its descriptor, so a row works too. An axis that repeats gets a stride
+    /// of 0, so the view copies nothing. The extents line up from the right. A run-time extent of
+    /// the source must be 1 or the new extent, or the program stops.
+    fn op_tensor_broadcast(&mut self, idx: usize, ins: &HirInstruction) -> Lowered<()> {
+        let gid = *self
+            .types
+            .get(ins.type_idx.0 as usize)
+            .ok_or(crate::emitter_gap!())?;
+        let (elem, shape) = self
+            .ctx
+            .tensors
+            .get(&gid)
+            .ok_or(crate::emitter_gap!())?
+            .clone();
+        let s = ins.operand1.0 as usize;
+        let src = self.names.get(s).ok_or(crate::emitter_gap!())?.clone();
+        let src_mem = self
+            .mem_of
+            .get(s)
+            .cloned()
+            .flatten()
+            .ok_or(crate::emitter_gap!())?;
+        let new_sizes: Vec<i64> = shape
+            .iter()
+            .map(|d| d.parse().map_err(|_| crate::emitter_gap!()))
+            .collect::<Lowered<_>>()?;
+        let rank = src_mem.rank();
+        let skipped = new_sizes
+            .len()
+            .checked_sub(rank)
+            .ok_or(crate::emitter_gap!())?;
+        let el = ScalarTy::of(&elem).ok_or(crate::emitter_gap!())?;
+        let base_ty = MemrefTy::new(Vec::new(), el).in_space(src_mem.space());
+        let p = format!("%bc{idx}");
+        let sizes: Vec<String> = (0..rank).map(|k| format!("{p}size{k}")).collect();
+        let strides: Vec<String> = (0..rank).map(|k| format!("{p}stride{k}")).collect();
+        let mut results = vec![format!("{p}base"), format!("{p}offset")];
+        results.extend(sizes.iter().cloned());
+        results.extend(strides.iter().cloned());
+        let types = vec!["index"; 1 + 2 * rank].join(", ");
+        self.body += &format!(
+            "  {} = memref.extract_strided_metadata {src} : {src_mem} -> {base_ty}, {types}\n",
+            results.join(", ")
+        );
+        self.body += &format!("  {p}zero = arith.constant 0 : index\n");
+        let mut new_strides = Vec::new();
+        for (j, &new) in new_sizes.iter().enumerate() {
+            let Some(k) = j.checked_sub(skipped) else {
+                new_strides.push(format!("{p}zero"));
+                continue;
+            };
+            match src_mem.dims()[k] {
+                Some(1) if new != 1 => new_strides.push(format!("{p}zero")),
+                Some(_) => new_strides.push(strides[k].clone()),
+                None => {
+                    let (one, fits, ok, stride) = (
+                        format!("{p}one{k}"),
+                        format!("{p}fits{k}"),
+                        format!("{p}ok{k}"),
+                        format!("{p}repeat{k}"),
+                    );
+                    self.body += &format!(
+                        "  {p}c1_{k} = arith.constant 1 : index\n  \
+                         {p}new{k} = arith.constant {new} : index\n  \
+                         {one} = arith.cmpi eq, {}, {p}c1_{k} : index\n  \
+                         {fits} = arith.cmpi eq, {}, {p}new{k} : index\n  \
+                         {ok} = arith.ori {one}, {fits} : i1\n  \
+                         cf.assert {ok}, \"broadcast: an extent of the tensor is neither 1 nor \
+                         the extent of the new shape\"\n  \
+                         {stride} = arith.select {one}, {p}zero, {} : index\n",
+                        sizes[k], sizes[k], strides[k]
+                    );
+                    new_strides.push(stride);
+                }
+            }
+        }
+        let memty = MemrefTy::new(new_sizes.iter().copied().map(Some).collect(), el)
+            .strided(vec![None; new_sizes.len()], None)
+            .in_space(src_mem.space());
+        let n = format!("%v{idx}");
+        self.body += &format!(
+            "  {n} = memref.reinterpret_cast {p}base to offset: [{p}offset], sizes: [{}], \
+             strides: [{}] : {base_ty} to {memty}\n",
+            i64_list(&new_sizes),
+            new_strides.join(", ")
+        );
+        self.names[idx] = n;
+        self.mem_of[idx] = Some(memty);
+        self.mark_view(idx, ins.operand1.0 as usize, Some(0));
         Ok(())
     }
 
@@ -446,7 +616,7 @@ impl FnEmit<'_> {
             src,
             src_mem,
             src_sizes,
-        } = self.view_operands(ins)?;
+        } = self.view_operands(idx, ins, false)?;
         let rank = shape.len();
         if src_sizes.len() != rank {
             return Err(crate::emitter_gap!());
@@ -489,13 +659,16 @@ impl FnEmit<'_> {
     // `TensorPad`: a fresh buffer of the result shape filled with zeros, with the source copied
     // into it, the way the oracle lowers a `PadMode::Pad` reshape and `pad`.
     pub(crate) fn op_tensor_pad(&mut self, idx: usize, ins: &HirInstruction) -> Lowered<()> {
+        // Each axis: the copy reads the source through its own strides. Flat: the source is read
+        // as one block.
+        let each_axis = ins.imm & crate::bytecode::TENSOR_PAD_EACH_AXIS != 0;
         let ViewSource {
             elem,
             shape,
             src,
             src_mem,
             src_sizes,
-        } = self.view_operands(ins)?;
+        } = self.view_operands(idx, ins, each_axis)?;
         let n: i64 = src_sizes.iter().product();
         let el = ScalarTy::of(&elem).ok_or(crate::emitter_gap!())?;
         let memty = tensor_memref_ty(&elem, &shape).ok_or(crate::emitter_gap!())?;
@@ -511,7 +684,7 @@ impl FnEmit<'_> {
         // The copy goes from `from` to `to`. Flat: both seen as `n` elements in a row. Each
         // axis: the source as it is, into a view of the new buffer with the source's sizes and
         // the new buffer's strides.
-        let (from, from_ty, to, to_ty) = if ins.imm & crate::bytecode::TENSOR_PAD_EACH_AXIS != 0 {
+        let (from, from_ty, to, to_ty) = if each_axis {
             let tgt_sizes: Vec<i64> = shape
                 .iter()
                 .map(|d| d.parse().map_err(|_| crate::emitter_gap!()))
@@ -551,9 +724,10 @@ impl FnEmit<'_> {
         Ok(())
     }
 
-    // `TensorMap`: a fresh buffer of the source's shape, each element the closure adapter
-    // applied to the source's, as a `linalg.generic` over the two, the way the oracle lowers
-    // `map`. A `?` extent is read off the source.
+    // `TensorMap`: a fresh buffer of the source's shape and the function's result type, each
+    // element the closure adapter or the named function applied to the source's, as a
+    // `linalg.generic` over the two, the way the oracle lowers `map`. A `?` extent is read off
+    // the source.
     pub(crate) fn op_tensor_map(&mut self, idx: usize, ins: &HirInstruction) -> Lowered<()> {
         let gid = *self
             .types
@@ -622,9 +796,17 @@ impl FnEmit<'_> {
             "  linalg.generic {{indexing_maps = [{map}, {map}], iterator_types = [{}]}} ins({src} : {src_mem}) outs({n} : {memty}) {{\n",
             iters.join(", ")
         );
-        self.body += &format!("  ^bb0(%tmi{idx}: {el}, %tmo{idx}: {el}):\n");
+        // The closure takes an element of the source and returns one of the result. A closure's
+        // adapter takes its environment first. A named function takes the element alone.
+        let in_el = src_mem.elem().to_string();
+        let call_args = if sig.params.len() == 1 {
+            format!("%tmi{idx}")
+        } else {
+            format!("{env}, %tmi{idx}")
+        };
+        self.body += &format!("  ^bb0(%tmi{idx}: {in_el}, %tmo{idx}: {el}):\n");
         self.body += &format!(
-            "    %tmr{idx} = func.call {}({env}, %tmi{idx}) : {sig}\n",
+            "    %tmr{idx} = func.call {}({call_args}) : {sig}\n",
             sym_ref(&name)
         );
         self.body += &format!("    linalg.yield %tmr{idx} : {el}\n  }}\n");
@@ -660,14 +842,19 @@ impl FnEmit<'_> {
             .cloned()
             .flatten()
             .ok_or(crate::emitter_gap!())?;
-        let src_ty = Some(src_mem.elem().element())
-            .filter(|e| e.is_float() && !e.is_narrow_float())
+        // The sign of an integer element, which its memref does not keep, comes from the type
+        // of the instruction that made the operand.
+        let src_ty = self
+            .reg_type
+            .get(s)
+            .copied()
+            .flatten()
+            .and_then(|gid| self.ctx.tensors.get(&gid))
+            .map(|(e, _)| e.clone())
+            .or_else(|| Some(src_mem.elem().element()).filter(|e| e.is_float()))
+            .filter(|e| !e.is_narrow_float() && !elem.is_narrow_float())
             .ok_or(crate::emitter_gap!())?;
         let src_el = mlir_scalar(&src_ty).ok_or(crate::emitter_gap!())?;
-        let (src_bits, dst_bits) = (
-            src_ty.bits().ok_or(crate::emitter_gap!())?,
-            elem.bits().ok_or(crate::emitter_gap!())?,
-        );
         let mut sizes: Vec<String> = Vec::new();
         for (k, d) in shape.iter().enumerate() {
             if d == DYN_DIM {
@@ -693,24 +880,10 @@ impl FnEmit<'_> {
             "  linalg.generic {{indexing_maps = [{map}, {map}], iterator_types = [{}]}} ins({src} : {src_mem}) outs({n} : {memty}) {{\n",
             iters.join(", ")
         );
-        let (i, r) = (format!("%tci{idx}"), format!("%tcr{idx}"));
+        let i = format!("%tci{idx}");
         self.body += &format!("  ^bb0({i}: {src_el}, %tco{idx}: {dst}):\n");
-        let out = if src_ty == elem {
-            i
-        } else if src_bits < dst_bits {
-            self.body += &format!("    {r} = arith.extf {i} : {src_el} to {dst}\n");
-            r
-        } else if src_bits > dst_bits {
-            self.body += &format!("    {r} = arith.truncf {i} : {src_el} to {dst}\n");
-            r
-        } else {
-            // Two float types of one width (`f16` and `bf16`): neither `extf` nor `truncf`
-            // converts between them. f32 holds every value of both, so this rounds once.
-            let w = format!("%tcw{idx}");
-            self.body += &format!("    {w} = arith.extf {i} : {src_el} to f32\n");
-            self.body += &format!("    {r} = arith.truncf {w} : f32 to {dst}\n");
-            r
-        };
+        // Each element converts as one number does.
+        let out = element_cast_text(&mut self.body, &format!("%tcx{idx}"), &i, &src_ty, &elem)?;
         self.body += &format!("    linalg.yield {out} : {dst}\n  }}\n");
         self.names[idx] = n;
         self.mem_of[idx] = Some(memty);
@@ -878,6 +1051,8 @@ impl FnEmit<'_> {
             &format!("  {n} = builtin.unrealized_conversion_cast {d} : {dty} to {memty}\n");
         self.names[idx] = n;
         self.mem_of[idx] = Some(memty);
+        // A pointer gives only the alignment of its element.
+        self.off_grid[idx] = true;
         Ok(())
     }
 
@@ -1126,6 +1301,7 @@ impl FnEmit<'_> {
         } else {
             // Row sub-view: reinterpret the contiguous base as the row at flat offset
             // `index * product(row dims)`, with row-major strides over the remaining dims.
+            self.mark_view(idx, ins.operand1.0 as usize, row_step_bytes(&base_memty));
             // A row of a row: the base is already a strided view, so its own offset, sizes and
             // strides come back through `memref.extract_strided_metadata`, and the next row is
             // that offset plus the index times the leading stride.
@@ -1182,7 +1358,8 @@ impl FnEmit<'_> {
     }
 
     /// `q[a..b]`: rows `a` to `b - 1` of a tensor, as a view of the same memory. `operand1` is
-    /// the tensor and `operand2` is `a`, and the result type holds the number of rows. Each other
+    /// the tensor and `operand2` is `a`. The result type holds the number of rows, or with `imm` 1
+    /// the last `Arg` gives it. Each other
     /// size and each stride is the tensor's: a literal where its type has one, else a value read
     /// from the tensor. The offset is the tensor's own offset plus `a` rows. The cast reads the
     /// tensor itself, so `-fbounds-checks` checks the range against it.
@@ -1211,12 +1388,25 @@ impl FnEmit<'_> {
         let et = base_memty.elem();
         let dims = base_memty.dims().to_vec();
         let rank = dims.len();
-        let rows = self
+        let mut rows = self
             .ctx
             .tensors
             .get(&result_gid)
             .and_then(|(_, shape)| shape.first().cloned())
             .ok_or(crate::emitter_gap!())?;
+        if ins.imm == 1 {
+            let count = self.pending_args.pop().ok_or(crate::emitter_gap!())?;
+            let ce = self.elem_at(count).ok_or(crate::emitter_gap!())?;
+            let ct = mlir_scalar(&ce).ok_or(crate::emitter_gap!())?;
+            let cast = crate::mlir_ty::index_cast_op(&ce);
+            let value = self
+                .names
+                .get(count as usize)
+                .ok_or(crate::emitter_gap!())?
+                .clone();
+            rows = format!("%rgn{idx}");
+            self.body += &format!("  {rows} = {cast} {value} : {ct} to index\n");
+        }
         // The strides of the tensor as its type gives them: from its layout, or row-major when
         // it has none.
         let layout = base_memty.layout().is_some();
@@ -1269,6 +1459,13 @@ impl FnEmit<'_> {
         };
         let mut off = format!("%rgo{idx}");
         self.body += &format!("  {off} = arith.muli {ic}, {row_stride} : index\n");
+        // The ends of a range are literals, so the compiler knows the bytes before its first row.
+        let skipped = self
+            .int_consts
+            .get(&(ins.operand2.0 as usize))
+            .zip(strides[0])
+            .map(|(&start, stride)| start * stride * elem_bytes(et));
+        self.mark_view(idx, ins.operand1.0 as usize, skipped);
         if layout {
             let o = format!("%rga{idx}");
             self.body += &format!("  {o} = arith.addi {meta}#1, {off} : index\n");
@@ -1662,7 +1859,12 @@ impl FnEmit<'_> {
                 .clone();
             let c0 = format!("%sc{idx}");
             if let Some(vecty) = vec_rec {
-                let al = vector_align_attr(&vecty);
+                let off = self
+                    .off_grid
+                    .get(ins.operand1.0 as usize)
+                    .copied()
+                    .unwrap_or(true);
+                let al = vector_align_attr(&vecty, off);
                 self.body += &format!("  {c0} = arith.constant 0 : index\n");
                 self.body +=
                     &format!("  vector.store {vecname}, {dst}[{c0}]{al} : {rowty}, {vecty}\n");
@@ -1731,4 +1933,18 @@ fn lane_own_attrs(imm: u64) -> Vec<String> {
         format!("vx.lane_own = \"{form}\""),
         format!("vx.lanes = {lanes} : i64"),
     ]
+}
+
+/// The bytes of one element of type `et` in memory.
+fn elem_bytes(et: ScalarTy) -> i64 {
+    i64::from(et.bits().div_ceil(8))
+}
+
+/// The bytes from one row of a tensor of type `ty` to the next, when the type gives them.
+fn row_step_bytes(ty: &MemrefTy) -> Option<i64> {
+    let stride = match ty.layout() {
+        Some(layout) => *layout.strides.first()?,
+        None => ty.dims().get(1..)?.iter().copied().product(),
+    }?;
+    Some(stride * elem_bytes(ty.elem()))
 }

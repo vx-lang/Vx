@@ -9,7 +9,7 @@
 // CHECK: llvm.call @__enzyme_autodiff_grad_test_func(%{{.*}}, %{{.*}}) : {{.*}}
 // CHECK: llvm.call @f32$abs(%{{.*}}) : {{.*}}
 // CHECK-LABEL: llvm.func {{(hidden )?}}@f32$abs(%arg0: f32) -> f32
-// CHECK-LABEL: llvm.func {{(hidden )?}}@test_func(%arg0: f32) -> f32
+// CHECK-LABEL: llvm.func internal @test_func(%arg0: f32) -> f32
 // CHECK: llvm.call @f32$sin(%{{.*}}) : {{.*}}
 // CHECK-LABEL: llvm.func {{(hidden )?}}@f32$sin(%arg0: f32) -> f32
 import core::num;

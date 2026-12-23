@@ -1,0 +1,32 @@
+// A struct field holds a `&mut` reference. The program moves the field into a call that gives the
+// reference back, then reads the field again. Two paths to `y` are then in use at the same time.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/borrowck-field-sensitivity.rs.
+//
+// RUST: E0382
+// VX: E4001
+struct B {
+  r : &mut i64,
+}
+
+struct A {
+  a : i64,
+  b : B,
+}
+
+fn take(b : B) -> &mut i64 {
+  return b.r;
+}
+
+fn main() -> i32 {
+  let mut y = 1i64;
+  let x = A {
+    a : 1i64, b : B {
+      r : &mut y
+    }
+  };
+  let m = take(x.b);
+  let p = &x.b;
+  *m = 5i64;
+  println!("{} {}", *p.r, x.a);
+  return 0;
+}

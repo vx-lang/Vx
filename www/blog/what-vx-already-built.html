@@ -1,0 +1,470 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>From 0.0.1 to 0.0.7: what Vx already built</title>
+<meta name="author" content="Aditya Kumar">
+<meta name="description" content="One hundred days after Vx 0.0.1, here is what v0.0.7 compiles, proves, and runs across CPUs and three GPU families, with every benchmark win and loss in one place.">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+
+<meta property="og:title" content="From 0.0.1 to 0.0.7: what Vx already built">
+<meta property="og:description" content="Hardware placement in types, a zero-lock parallel frontend, proof-checked SAT and SMT solvers written in Vx, three GPU backends, capabilities, and 129 Lean 4 files.">
+<meta property="og:type" content="article">
+<meta property="article:published_time" content="2026-12-19T18:00:00Z">
+<meta property="og:url" content="https://vxlang.org/blog/what-vx-already-built.html">
+<meta property="og:image" content="https://vxlang.org/cards/blog-what-vx-already-built.png">
+<meta property="og:image:alt" content="From 0.0.1 to 0.0.7: what Vx already built across placement, parallel compilation, proof-checked solvers, GPU backends, and formal proofs.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://vxlang.org/cards/blog-what-vx-already-built.png">
+
+<link rel="alternate" type="application/atom+xml" title="Vx" href="/blog/feed.xml">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+
+<header class="nav">
+  <a class="brand" href="/">
+    <span class="mark">Vx</span>
+  </a>
+  <nav>
+    <a href="/docs/getting-started.html">Install</a>
+    <a href="/docs/tour.html">Language tour</a>
+    <a href="/docs/">Docs</a>
+    <a href="/blog/">Blog</a>
+    <a href="https://github.com/vx-lang/Vx">GitHub</a>
+  </nav>
+</header>
+
+<main>
+
+<article class="post">
+
+<h1>From 0.0.1 to 0.0.7: what Vx already built</h1>
+<p class="post-meta">Aditya Kumar · 19 December 2026</p>
+
+<blockquote class="tldr"><strong>In short</strong> — One hundred days ago,
+<a href="/blog/vx-0-0-1.html">Vx 0.0.1</a> shipped with twelve machine files, no <code>while</code>
+loop, and an external <code>z3</code> process for every contract. In <code>v0.0.7</code>, Vx checks
+hardware memory placement and peak live residency in types across seventeen machine and host files.
+Its <code>vxc -j</code> frontend type-checks modules in parallel with zero locks. It compiles its own
+SAT and SMT solvers in Vx and checks their LRAT and Farkas proof certificates in Rust. One
+<code>across</code> loop model targets CPUs, NVIDIA PTX, Apple Metal, and Intel SPIR-V GPUs. The
+language drops lifetime markers, shrinks stack frames by half, narrows OS rights from
+<code>Root</code>, rejects timing leaks on <code>Secret&lt;T&gt;</code>, and checks its own memory
+model with 129 Lean 4 files, 42 <code>herd7</code> litmus tests, TLA+, and GenMC. Every benchmark win
+and loss appears below, followed by the seven open tracking issues for what still falls
+short.</blockquote>
+
+<p class="lede">Individual posts on this blog cover one pass, one bug, or one backend at a time.
+This post puts the whole <code>v0.0.7</code> compiler on one page: what works today, how fast it
+runs, where it loses to older tools, and what remains unbuilt.</p>
+
+<h2 id="hardware-in-the-type-system"><a href="#hardware-in-the-type-system">1. Hardware topology, placement, and peak memory in types</a></h2>
+
+<p>In C++, CUDA, and Rust, a device pointer and a host pointer look the same to the type checker, or
+differ only inside a library template that knows nothing about the target machine. In Vx, every
+placed tensor carries <code>Placement { topology, space }</code> in its type.</p>
+
+<p>The target hardware is a plain source file in
+<a href="https://github.com/vx-lang/Vx/tree/main/fleet"><code>fleet/</code></a>. In
+<code>v0.0.7</code>, <code>fleet/</code> holds seventeen machine and host files plus one admission
+fixture. They share one vocabulary of memory spaces (<code>HBM</code>, <code>L2</code>,
+<code>SMEM</code>, <code>REG</code>, and <code>CPU_DRAM</code>) across six orders of magnitude. The
+smallest file describes 512 KiB of SRAM and 128 KiB of tightly coupled scratchpad on an STM32H743
+Cortex-M7. The largest describes 192 GiB of HBM3e on an NVIDIA B200 and an eight-GPU NVLink
+node.</p>
+
+<p>Passing <code>--host</code> and <code>--machine fleet/&lt;sku&gt;.vx</code> turns hardware rules
+into compile-time checks:</p>
+
+<ul>
+<li><strong>Visibility (<code>E6003</code>).</strong> A device kernel cannot read or write a memory
+space outside its declared <code>visible</code> list.</li>
+<li><strong>Route existence and pricing (<code>E6002</code>).</strong> Moving a tensor with
+<code>transfer(x, Memory::HBM)</code> requires a declared hardware edge and prices that edge from its
+declared bandwidth.</li>
+<li><strong>Data-type admission (<code>E6027</code>).</strong> A kernel that computes in
+<code>fp8</code> fails at compile time against <code>fleet/a100-80.vx</code>, because Ampere lists no
+<code>fp8</code> in <code>dtypes</code>.</li>
+<li><strong>Peak live residency (<code>E6009</code>, <code>E6010</code>).</strong> Rather than adding
+every allocation in a program, <code>vxc</code> computes block-scoped live intervals in each memory
+space and compares the peak live bytes against hardware capacity.</li>
+</ul>
+
+<p>Live-interval capacity prevents false out-of-memory decisions. In
+<a href="/blog/the-43-gigabytes-that-are-never-there.html">our Llama-2-7B prefill analysis</a>,
+summing all allocations across 32 layers gives <strong>58.93 GiB</strong>, which exceeds a 40 GiB
+NVIDIA A100-40. Tracking live intervals across layer blocks proves a peak residency of
+<strong>15.94 GiB</strong> (39.8% of the card). The remaining 42.99 GiB are temporary activations
+that never coexist.</p>
+
+<p>Custom data movement is also checked against code. When a user writes an
+<code>impl Transfer</code> block, <code>vxc</code> derives the byte traffic from the lowered body
+instead of trusting a hand-written cost annotation. Running <code>vxc --diagnostics-json</code> emits
+per-space peak memory and byte traffic so external deployment scripts can admit a binary onto a specific
+GPU SKU without running it first.</p>
+
+<pre><code><span class="k">Memory</span> CPU_DRAM {}
+<span class="k">Memory</span> HBM {
+  within: <span class="k">Memory</span>::CPU_DRAM, capacity: <span class="n">80</span> GiB, bandwidth: <span class="n">2039</span> GB/s, managed: explicit
+}
+<span class="k">Topology</span> Device {
+  arch: nvptx64,
+  chip: sm_80,
+  memory: <span class="k">Memory</span>::HBM,
+  visible: [<span class="k">Memory</span>::HBM],
+  <span class="k">transfer</span> <span class="k">Memory</span>::CPU_DRAM -&gt; <span class="k">Memory</span>::HBM : <span class="n">31.5</span> GB/s
+}
+
+<span class="k">pub fn</span> <span class="f">scale_rows</span>(grid : &amp;<span class="k">mut</span> <span class="t">Tensor</span>&lt;<span class="t">f32</span>, [<span class="n">4096</span>, <span class="n">16384</span>], <span class="k">Memory</span>::HBM&gt;) -&gt; <span class="t">void</span> {
+  <span class="k">spawn on</span>(<span class="k">Topology</span>::Device) {
+    <span class="k">for</span> y <span class="k">in</span> <span class="n">0</span>..<span class="n">4096</span> <span class="k">across blocks</span> {
+      <span class="k">for</span> x <span class="k">in</span> <span class="n">0</span>..<span class="n">16384</span> <span class="k">across lanes</span>(<span class="n">256</span>) {
+        grid[y][x] = grid[y][x] * <span class="n">2.0</span>;
+      }
+    }
+  }
+  <span class="k">return</span>;
+}</code></pre>
+
+<h2 id="zero-lock-parallel-frontend"><a href="#zero-lock-parallel-frontend">2. A zero-lock parallel frontend and a vectorized borrow check</a></h2>
+
+<p>Most teams write a single-threaded compiler first and try to add locks to a shared type table years later. Vx
+co-designed its grammar and module rules with its parallel frontend
+(<a href="/blog/build-order-should-not-change-a-program.html">Build order should not change a program</a>).
+Eight rules in
+<a href="https://github.com/vx-lang/Vx/blob/main/docs/language_rules_for_a_parallel_compiler.md"><code>docs/language_rules_for_a_parallel_compiler.md</code></a>
+forbid any global type fact from depending on a function body. Every function states its parameter
+and return types in its declaration, orphan rules constrain trait implementations,
+<code>macro_rules</code> tokens track file hygiene, and <code>comptime</code> runs as a pure
+interpreter with no host I/O.</p>
+
+<p>Under <code>vxc -j</code>, worker threads parse files, expand macros, build declarations, freeze
+one immutable <code>GlobalSession</code>, and type-check function bodies in parallel with zero locks.
+A CI gate scans <code>src/hir/</code> and rejects <code>Mutex</code>, <code>RwLock</code>, and global
+<code>Atomic</code> counters. Nine determinism gates check that <code>vxc -j 1</code>,
+<code>vxc -j 4</code>, and permuted declaration orders produce identical outputs byte for byte. In
+<code>v0.0.7</code>, <code>vxc</code> also switched its global allocator to <code>mimalloc</code>
+(<a href="https://github.com/vx-lang/Vx/pull/5342">#5342</a>) to reduce allocation contention across
+worker threads.</p>
+
+<p>Inside the checker, every type is a 256-bit value (<code>TypeId([u64; 4])</code>) rather than a
+pointer into a locked arena. For reference types, one 64-bit word packs four 16-bit
+<code>(variance, region)</code> lifetime slots. Rewriting <code>verify_subtyping_bounds</code>
+without early-exit branches let LLVM auto-vectorize the lifetime subtyping test into branch-free
+ARM64 NEON instructions
+(<a href="/blog/can-the-borrow-checker-be-auto-vectorized.html">full measurement post</a> and
+<a href="https://github.com/vx-lang/Vx/tree/main/benchmarks/lifetime_check"><code>benchmarks/lifetime_check</code></a>).</p>
+
+<p>The table below measures nanoseconds per check across 1,048,576 pairs (best of 30 runs, one thread
+on an Apple M4, compiled with <code>rustc 1.95.0 --release</code>). It reports both a tight batch
+loop and single per-assignment calls, including the inputs where the vectorized path is slower:</p>
+
+<div class="table-scroll">
+<table>
+<thead><tr><th>Input pairs</th><th>Old batch</th><th>Vector batch</th><th>Batch ratio</th><th>Old call</th><th>New call</th><th>Call ratio</th></tr></thead>
+<tbody>
+<tr><td>Pairs passing all 4 slots</td><td>12.1–12.5 ns</td><td>1.07 ns</td><td>0.09×</td><td>12.5–12.7 ns</td><td>2.4 ns</td><td>0.19×</td></tr>
+<tr><td>Mixed failing lifetime words</td><td>4.8 ns</td><td>1.07 ns</td><td>0.22×</td><td>4.8–5.0 ns</td><td>2.4 ns</td><td>0.49×</td></tr>
+<tr><td>Random 64-bit words (fail at slot 0)</td><td>1.5–1.6 ns</td><td>1.07 ns</td><td>0.69×</td><td>1.7–1.8 ns</td><td>2.4 ns</td><td>1.37× (slower)</td></tr>
+<tr><td>Identical words</td><td>0.70–0.74 ns</td><td>1.07 ns</td><td>1.49× (slower)</td><td>0.94–0.99 ns</td><td>0.74 ns</td><td>0.77×</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Backend compile time also dropped sharply on large multi-module programs. Replacing repeated
+<code>SymbolTable::getSymbolUses</code> module walks with one symbol-use map in
+<code>ConvertVxToLLVMPass</code> cut release compile time across the seven
+<code>std::algo::smt</code> test programs from <strong>269.0 s</strong> to <strong>43.93 s</strong>
+(0.164× geometric mean, 6.1× faster) on an Apple M4 (10 cores, 24 GB, 5 rounds,
+<code>vxc --action emit-llvm</code>, release build with LLVM 22.1.8). On three small single-file
+fixtures, compile time stayed unchanged at <strong>0.095–0.135 s</strong> against
+<strong>0.093–0.137 s</strong> (1.005× geometric mean). Full run logs live in
+<a href="https://github.com/vx-lang/Vx/tree/main/benchmarks/compile_time/results/2026-12-07-m4"><code>benchmarks/compile_time/results/2026-12-07-m4</code></a>.</p>
+
+<h2 id="self-hosted-checked-solvers"><a href="#self-hosted-checked-solvers">3. A self-hosted SAT and SMT solver checked by proof certificates</a></h2>
+
+<p>Spawning an external <code>z3</code> process costs milliseconds before any proof search runs,
+and trusting a large C++ solver puts hundreds of thousands of lines inside the compiler's trusted
+base
+(<a href="/blog/what-compiling-against-z3-taught-us-about-trusting-provers.html">What compiling against z3 taught us</a>).
+Vx now ships a CDCL SAT solver (<code>std::algo::sat</code>), an eight-task cube-and-conquer SAT
+solver (<code>std::algo::sat_cubes</code>), arbitrary-precision integers (<code>std::bigint</code>),
+and a bit-vector and linear-integer SMT solver (<code>std::algo::smt</code>), all written in Vx and
+compiled into <code>libvx_solver</code>.</p>
+
+<p>The compiler does not trust <code>libvx_solver</code>. Small checkers inside <code>vxc</code>
+(<code>src/hir/lrat.rs</code>, <code>src/hir/farkas.rs</code>, and
+<code>src/hir/smt_check.rs</code>) check every answer. When the solver reports <code>sat</code>,
+<code>vxc</code> evaluates every assertion against the returned model. When the solver reports
+<code>unsat</code>, <code>vxc</code> checks an LRAT resolution proof chain against its own bit-blaster
+clauses, or checks rational Farkas multipliers proving linear arithmetic infeasibility. In
+<code>v0.0.7</code>, <code>struct</code> types also support <code>invariant</code> clauses proved at
+construction inside the defining file and supplied as facts to callers
+(<a href="https://github.com/vx-lang/Vx/pull/5337">#5337</a>,
+<a href="https://github.com/vx-lang/Vx/pull/5385">#5385</a>).</p>
+
+<p>On the seven asynchronous-transfer seam obligations of <code>src/hir/seam.rs</code>, calling
+<code>libvx_solver</code> in-process at <code>vxc -O2</code> and checking each certificate beat
+spawning <code>z3 4.15.4</code> on every query (Apple M4, 10 cores, 32 GB, median of 3 rounds, data
+in
+<a href="https://github.com/vx-lang/Vx/tree/main/benchmarks/smt_solver/results/2026-11-30-m4-after-the-speedups"><code>benchmarks/smt_solver/results/2026-11-30-m4-after-the-speedups</code></a>):</p>
+
+<div class="table-scroll">
+<table>
+<thead><tr><th>Measurement</th><th><code>libvx_solver</code> (<code>vxc -O2</code>, checked)</th><th><code>z3 4.15.4</code> (unchecked)</th><th>Vx / z3 ratio</th></tr></thead>
+<tbody>
+<tr><td>First answer from a fresh solver</td><td>155 µs (152–350)</td><td>2,766 µs (2,704–2,810)</td><td>0.06×</td></tr>
+<tr><td>4 safe obligations (<code>unsat</code>, LRAT checked)</td><td>3.8–8.0 µs</td><td>45.7–60.9 µs</td><td>0.08×–0.13×</td></tr>
+<tr><td>3 buggy obligations (<code>sat</code>, model checked)</td><td>3.6–9.9 µs</td><td>72.2–127.5 µs</td><td>0.05×–0.08×</td></tr>
+<tr><td>All 7 obligations (geometric mean)</td><td>5.3 µs geomean</td><td>66.8 µs geomean</td><td>0.08×</td></tr>
+<tr><td>Full compile of <code>w1027_relaxed_transfer</code> (1 query)</td><td>71.2 ms</td><td>74.2 ms</td><td>0.96×</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>That seam benchmark covers small bit-vector queries. General function contracts in
+<code>src/hir/prover.rs</code> still call <code>z3</code>. To test the Vx SAT solver on harder search
+problems without hiding its weaknesses, we timed <code>std::algo::sat</code> and
+<code>std::algo::sat_cubes</code> (compiled with <code>vxc -O2</code>, LLVM 22) against CaDiCaL
+<code>3.1.0</code>, Kissat <code>4.0.4</code>, and <code>treengeling</code> (<code>lingeling
+1.0.0</code>), all built with Apple clang <code>21.0.0 -O3 -DNDEBUG</code> on the same Apple M4 (32
+GB, 3 rounds per file, 60 s wall-time cap, PAR-2 scoring). Full data lives in
+<a href="https://github.com/vx-lang/Vx/tree/main/benchmarks/sat_solver/results/2026-11-29-m4"><code>2026-11-29-m4</code></a>
+and
+<a href="https://github.com/vx-lang/Vx/tree/main/benchmarks/sat_solver/results/2026-12-12-m4-solvers"><code>2026-12-12-m4-solvers</code></a>:</p>
+
+<div class="table-scroll">
+<table>
+<thead><tr><th>Benchmark family</th><th>Cores</th><th>Vx (<code>vxc -O2</code>)</th><th>C / C++ baseline</th><th>Vx / baseline</th></tr></thead>
+<tbody>
+<tr><td>SATLIB <code>uuf200-860</code> (99 UNSAT files)</td><td>1</td><td>0.156 s median (99/99)</td><td>CaDiCaL 0.198 s (99/99), Kissat 0.200 s</td><td>0.76× CaDiCaL (faster on 92/99)</td></tr>
+<tr><td>SATLIB <code>uuf250-1065</code> (100 UNSAT files)</td><td>1</td><td>2.138 s median (100/100)</td><td>CaDiCaL 2.189 s (100/100), Kissat 1.730 s</td><td>0.88× CaDiCaL, 1.22× Kissat (slower)</td></tr>
+<tr><td>SATLIB <code>uf200-860</code> (100 SAT files)</td><td>1</td><td>0.080 s median (100/100)</td><td>CaDiCaL 0.073 s (100/100), Kissat 0.032 s</td><td>1.35× CaDiCaL, 1.81× Kissat (slower)</td></tr>
+<tr><td>SATLIB <code>uf250-1065</code> (100 SAT files)</td><td>1</td><td>0.538 s median (100/100)</td><td>CaDiCaL 0.203 s (100/100), Kissat 0.041 s</td><td>2.67× CaDiCaL, 4.50× Kissat (slower)</td></tr>
+<tr><td>SAT 2025 (20 files)</td><td>1</td><td><code>vx-one</code>: 7/20 (89.3 s)</td><td>CaDiCaL 12 (61.0 s), Kissat 11 (62.7 s)</td><td>5 fewer (slower)</td></tr>
+<tr><td>SAT 2025 (20 files)</td><td>8</td><td><code>vx-cubes</code>: 7/20 (87.0 s)</td><td><code>treengeling</code>: 7/20 (85.0 s)</td><td>2.74×–4.92× on 3 shared</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Between 29 November and 12 December, adding literal prefetching, simplification, probing, and
+cube splitting moved Vx from 3/20 solved competition files (PAR-2 105.4 s) to 7/20 (PAR-2 89.3 s on
+one core, 87.0 s on eight cores). Every <code>sat</code> assignment from Vx satisfied every input
+clause. The remaining gap to CaDiCaL comes from missing clause vivification and bounded variable
+elimination.</p>
+
+<h2 id="one-loop-model-three-gpu-backends"><a href="#one-loop-model-three-gpu-backends">4. One loop model across CPUs and three GPU architectures</a></h2>
+
+<p>Vx has no separate kernel language. A GPU kernel is a nested <code>for</code> loop using
+<code>across blocks</code>, <code>across subgroups</code>, and <code>across lanes(N)</code> inside a
+<code>spawn on</code> block. Before code generation, the frontend proves mixed-radix affine index
+disjointness and barrier convergence under diagnostic <code>E6032</code>. Removing the
+<code>across</code> annotations leaves a sequential loop with the same meaning, and <code>vxc</code>
+emits a CPU fallback from the same IR when no GPU is present.</p>
+
+<p>When a kernel scatters into data-dependent rows such as <code>y[idx[b]]</code>, affine algebra
+alone cannot rule out collisions. Vx provides <code>Distinct&lt;T&gt;</code> and
+<code>DisjointRanges&lt;T&gt;</code>
+(<a href="/blog/an-escape-hatch-the-size-of-one-fact.html">An escape hatch the size of one fact</a>)
+so the caller can check or state uniqueness once in the signature while keeping every other memory
+check active.</p>
+
+<p>Under the hood, a 35-op <code>vx</code> MLIR dialect on LLVM 22 lowers one program across host
+CPUs (<code>x86_64</code>, <code>aarch64</code>, <code>riscv64</code> cross-linking, and
+<code>wasm32</code> with SIMD128 byte lookups), three GPU architectures, Apple Neural Engine via
+CoreML, and remote TCP worker pools:</p>
+
+<ul>
+<li><strong>NVIDIA GPUs (<code>nvptx64</code>, <code>sm_80</code> to <code>sm_100a</code>):</strong>
+lowers through NVVM to PTX with warp shuffles, shared-memory tiles, async copies, and cuBLAS
+dispatch (<a href="/blog/handing-the-ptx-back-to-the-compiler.html">Handing the PTX back to the compiler</a>).</li>
+<li><strong>Apple Silicon GPUs (<code>air64</code>):</strong> compiles device functions to Metal
+libraries alongside Metal Performance Shaders and CoreML dispatch.</li>
+<li><strong>Intel Arc GPUs (<code>spirv64</code>):</strong> lowers kernels to binary SPIR-V device
+images dispatched over Level Zero and oneMKL SYCL queues, with CPU execution tested through PoCL
+(<a href="/blog/a-spirv-backend-for-intel-gpus.html">A SPIR-V backend for Intel GPUs</a>).</li>
+</ul>
+
+<p>The table below combines our GPU kernel wins and losses in one view. All NVIDIA A100 runs used CUDA 12.8, and the Apple M4 has 10 cores. Each row states hardware,
+precision, baseline compiler, and measurement source
+(<a href="/blog/plain-loops-at-the-speed-of-cuda.html">Plain loops at the speed of CUDA</a>,
+<a href="https://github.com/vx-lang/Vx/tree/main/benchmarks/gpu_gemm"><code>benchmarks/gpu_gemm</code></a>,
+and
+<a href="https://github.com/vx-lang/Vx/tree/main/benchmarks/apple_gpu_mlir_kernels"><code>benchmarks/apple_gpu_mlir_kernels</code></a>):</p>
+
+<div class="table-scroll">
+<table>
+<thead><tr><th>Workload and precision</th><th>Hardware</th><th>Vx</th><th>Baseline</th><th>Ratio (Vx vs baseline)</th></tr></thead>
+<tbody>
+<tr><td><code>4096 × 16384</code> scale, <code>f32</code> (10 launches)</td><td>A100-SXM4-80GB</td><td>0.343 ms (1.57 TB/s)</td><td><code>nvcc -O3</code>: 0.388 ms (1.38 TB/s)</td><td>0.88× time (faster)</td></tr>
+<tr><td><code>llm.c</code> GELU, 6.3M <code>f32</code> (1 / 1,000 launches)</td><td>A100-SXM4-80GB</td><td>0.047 / 0.0376 ms</td><td><code>llm.c</code>: 0.046 / 0.0368 ms</td><td>1.02× time (slower)</td></tr>
+<tr><td><code>llm.c</code> layernorm, <code>8192 × 768</code> <code>f32</code></td><td>A100-SXM4-80GB</td><td>0.043 ms</td><td><code>llm.c</code> v6 CUDA: 0.041 ms</td><td>1.05× time (slower)</td></tr>
+<tr><td><code>llm.c</code> softmax, <code>8192 × 1024</code> <code>f32</code></td><td>A100-SXM4-80GB</td><td>0.050 ms</td><td><code>llm.c</code> v7: 0.055 ms (0.050 fast)</td><td>0.91× / 1.00× time</td></tr>
+<tr><td>Custom GEMM <code>4096³</code>, <code>bf16</code> into <code>f32</code></td><td>A100-80GB PCIe</td><td><code>v7</code> pure Vx: 47.3 TFLOP/s</td><td>cuBLAS: 260.1 TFLOP/s</td><td>0.18× speed (slower)</td></tr>
+<tr><td>Custom GEMM <code>8192 × 3072 × 768</code>, <code>bf16</code></td><td>A100-80GB PCIe</td><td><code>v7</code> pure Vx: 44.4 TFLOP/s</td><td>cuBLAS: 214.2 TFLOP/s</td><td>0.21× speed (slower)</td></tr>
+<tr><td>Qwen3-Coder-30B-A3B <code>Q4_0</code>, 8k prompt</td><td>Apple M4 Metal</td><td>Vx 6.98, <code>mlir!</code> 4.67 ms/tok</td><td><code>llama.cpp</code>: 4.23 ms/tok</td><td>1.65× Vx, 1.10× <code>mlir!</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<p>The split in that table is clear. On bandwidth-bound and row-reduction kernels, structured
+<code>across</code> loops match hand-written CUDA within 5%. On dense Tensor-Core matrix products and
+8,000-token mixture-of-experts prefill, pure Vx still loses badly unless it calls cuBLAS or drops
+into an <code>mlir!</code> block to hold register tiles across barriers.</p>
+
+<h2 id="ownership-tasks-and-capabilities"><a href="#ownership-tasks-and-capabilities">5. Ownership without lifetime syntax, colorless tasks, and capabilities</a></h2>
+
+<p>Vx adopts Rust-style single ownership and exclusive <code>&amp;mut</code> borrowing while leaving
+out lifetime parameters such as <code>'a</code>, async function coloring, ambient OS authority, and
+secret-dependent branches:</p>
+
+<ul>
+<li><strong>Declarations without <code>'a</code>.</strong> With no borrow clause, callers assume a
+returned reference may borrow from any argument. Inside a package, the compiler inspects bodies to
+track narrower borrows, and authors publish a non-aliasing promise across a declaration boundary with
+<code>ensures !reaches(return, *key)</code>.</li>
+<li><strong>Half-size stack frames and cheaper drops.</strong> Because Vx drops values at their last
+use instead of waiting for the closing brace, <code>vxc</code> emits exact
+<code>@llvm.lifetime.end</code> markers there. Two sequential 500-element <code>i64</code> tensors
+share one <strong>4,000 B</strong> stack frame in Vx against <strong>8,000–8,208 B</strong> in C++
+and Rust (<a href="/blog/two-tensors-one-stack-slot.html">Stack coloring enabled by lifetime markers</a>).
+In <code>v0.0.7</code>, switching drop deadlines to a coarse monotonic clock cut a
+<code>Vec</code> push-and-drop round on an Apple M4 (<code>vxc -O2</code>, 10M rounds, 3 runs) from
+<strong>36.60 ns</strong> to <strong>19.82 ns</strong> (0.54×) and cut 59 solver queries from
+<strong>521.1 ms</strong> to <strong>312.3 ms</strong> (0.60×,
+<a href="https://github.com/vx-lang/Vx/tree/main/benchmarks/drop_cost/results/2026-12-02-m4"><code>benchmarks/drop_cost/results/2026-12-02-m4</code></a>).
+PR <a href="https://github.com/vx-lang/Vx/pull/4676">#4676</a> then elided
+<code>vx_cancel_off</code> and <code>vx_cancel_on</code> calls altogether around drops that cannot
+enter the task runtime.</li>
+<li><strong>Colorless structured concurrency.</strong> Vx has no <code>async fn</code>. A
+<code>tasks { spawn { ... } }</code> block runs concurrent work on fixed-size task stacks with
+use-decides capture, work-stealing queues, and a runtime deadlock watcher
+(<a href="/blog/checking-the-deadlock-watcher.html">Checking the deadlock watcher</a>).</li>
+<li><strong>Capabilities, <code>pkg</code> visibility, and constant-time
+<code>Secret&lt;T&gt;</code>.</strong> Only <code>main(root : Root, args : Vec&lt;String&gt;)</code>
+receives OS authority. Callers narrow file access to one <code>Folder</code> or one single-use
+<code>PendingFile</code>, while <code>vxc --no-trusted-code NAME</code> and <code>vxc --audit</code>
+police <code>unsafe</code>, <code>extern</code>, and <code>mlir!</code> in dependencies
+(<a href="/blog/supply-chain-safety-in-the-compiler.html">Supply-chain safety in the compiler</a>).
+<code>v0.0.7</code> added package-scoped <code>pkg</code> visibility on items, struct fields, and
+<code>pkg impl</code> blocks, alongside <code>core::ct::Secret&lt;T&gt;</code> and
+<code>Choice</code> types that reject secret branches, divisions, variable shifts, and array indices
+at compile time in <code>packages/vx_pqc</code> (<code>ML-KEM</code>, <code>ML-DSA</code>,
+<code>FN-DSA</code>, and <code>X25519</code>).</li>
+</ul>
+
+<pre><code><span class="k">struct</span> <span class="t">BoundedIndex</span> {
+  slot : <span class="t">i64</span>,
+  limit : <span class="t">i64</span>,
+  <span class="k">invariant</span> <span class="n">0</span> &lt;= slot &amp;&amp; slot &lt; limit,
+}
+
+<span class="k">pub fn</span> <span class="f">pick_vector</span>(v : &amp;<span class="t">Vec</span>&lt;<span class="t">i64</span>&gt;, key : &amp;<span class="t">i64</span>) -&gt; &amp;<span class="t">Vec</span>&lt;<span class="t">i64</span>&gt;
+  <span class="k">ensures</span> !<span class="f">reaches</span>(<span class="k">return</span>, *key)
+{
+  <span class="k">return</span> v;
+}
+
+<span class="k">pub fn</span> <span class="f">mix_key</span>(word : <span class="t">Secret</span>&lt;<span class="t">u32</span>&gt;, mask : <span class="t">Secret</span>&lt;<span class="t">u32</span>&gt;) -&gt; <span class="t">Secret</span>&lt;<span class="t">u32</span>&gt; {
+  <span class="k">return</span> word ^ mask;
+}</code></pre>
+
+<h2 id="how-vx-checks-itself"><a href="#how-vx-checks-itself">6. How Vx checks itself</a></h2>
+
+<p>A compiler that claims static race freedom, capability safety, and checked proofs needs stronger
+evidence than unit tests written by its own authors. In <code>v0.0.7</code>, six independent
+mechanisms check the language rules and runtime:</p>
+
+<ul>
+<li><strong>129 Lean 4 files (23,160 lines).</strong> Sixty-one files (18,641 lines) under
+<a href="https://github.com/vx-lang/Vx/tree/main/formal/memory_model"><code>formal/memory_model/</code></a>
+compile with <code>--wfail</code> and zero <code>sorry</code> axioms to mechanize sequential
+consistency for data-race-free programs, reference counting (<code>Arc</code>), task capture, and
+<code>across</code> block and lane separation. Sixty-eight Lean files under
+<a href="https://github.com/vx-lang/Vx/tree/main/frontends/lean"><code>frontends/lean/</code></a>
+test <code>vxlc</code>, which translates Lean 4 functions, tail-recursive loops, and
+<code>Nat</code>/<code>Int</code> values into Vx.</li>
+<li><strong>42 <code>herd7</code> memory-model litmus tests.</strong> Hardware memory-ordering litmus
+files check acquire-release fences and cross-device visibility rules.</li>
+<li><strong>4 mutation-tested TLA+ specifications.</strong> <code>WaitWake.tla</code>,
+<code>Rendezvous.tla</code>, <code>Agent.tla</code>, and <code>SpawnCapture.tla</code> model-check
+the concurrency runtime protocols, and CI breaks each specification on purpose to check that TLC catches
+protocol bugs.</li>
+<li><strong>GenMC stateless model checking on compiled LLVM IR.</strong> CI compiles the Vx task and
+channel primitives with <code>vxc</code> and explores all thread interleavings directly in GenMC.</li>
+<li><strong>Random valid-program generation and 500-seed <code>rustc</code> differential
+fuzzing.</strong> <code>vx-gen</code> (<a href="https://github.com/vx-lang/Vx/pull/5064">#5064</a>)
+generates valid type-checked Vx programs, while a twin generator compiles 500 matching ownership and
+concurrency seeds through both <code>vxc</code> and <code>rustc</code> under a zero-leak allocator
+preload (<a href="/blog/asking-the-other-compiler.html">Asking the other compiler</a>).</li>
+<li><strong>TSan and Armv9.4 hardware shadow stacks.</strong> ThreadSanitizer runs across runtime
+tests, and QEMU 10.2 runs task context switches with Armv9.4 Guarded Control Stack (GCS) shadow
+stacks enabled.</li>
+</ul>
+
+<h2 id="what-still-holds-vx-back"><a href="#what-still-holds-vx-back">7. What still holds Vx back</a></h2>
+
+<p><a href="/blog/vx-0-0-1.html">Vx 0.0.1</a> closed with a list of what was not built yet. The
+version is still <code>0.0.7</code> for good reasons. Seven concrete
+engineering frontiers separate today's compiler from a complete production toolchain, and each one
+now has a tracking issue on GitHub:</p>
+
+<ol>
+<li><strong>Two compiler pipelines and external CLI tools
+(<a href="https://github.com/vx-lang/Vx/issues/5517">#5517</a>).</strong> Normal builds run
+<code>src/driver.rs</code> while <code>vxc -j</code> runs <code>src/pipeline.rs</code>, and
+<code>src/jit.rs</code> still writes textual MLIR to disk and spawns external
+<code>mlir-translate</code>, <code>opt</code>, <code>llc</code>, and <code>clang</code>
+processes.</li>
+<li><strong>3.5 of 6 on our own visibility and build scorecard
+(<a href="https://github.com/vx-lang/Vx/issues/5523">#5523</a>).</strong> Body-inferred function
+borrows still cross public package boundaries unless sealed, <code>.vxlib</code> bundles interface
+facts with function bodies, and Vx has no <code>vx.toml</code> manifest, <code>vx.lock</code>
+lockfile, or workspace (<code>ws</code>) visibility yet
+(<a href="/blog/visibility-builds-and-versions-scorecard.html">the scorecard</a>).</li>
+<li><strong>The Tensor-Core and MoE kernel gap
+(<a href="https://github.com/vx-lang/Vx/issues/5528">#5528</a>).</strong> Pure Vx reaches 47.3
+TFLOP/s against cuBLAS's 260.1 TFLOP/s on A100 GEMM, and trails <code>llama.cpp</code> on M4 MoE
+prefill without <code>mlir!</code> blocks, because Vx lacks first-class swizzled <code>Tile</code>
+types, barrier-spanning register tiles, linear accumulator tokens for Hopper <code>wgmma</code> and
+Blackwell <code>tcgen05</code>, and an AMD GPU backend.</li>
+<li><strong>Dynamic-shape capacity checks and automatic placement planning
+(<a href="https://github.com/vx-lang/Vx/issues/5533">#5533</a>).</strong> Tensors with symbolic
+dimensions skip capacity admission with warning <code>W1029</code>, and <code>vxc</code> checks
+hand-written placements rather than solving device placement and multi-GPU sharding from
+<code>fleet/*.vx</code> files via a <code>vxc plan</code> command.</li>
+<li><strong>Proofs that stop at the code generator door
+(<a href="https://github.com/vx-lang/Vx/issues/5538">#5538</a>).</strong> The frontend proves single
+ownership, last-use drops, and index disjointness, then discards most of those facts instead of
+reusing buffers in place, attaching LLVM <code>!alias.scope</code> and <code>!noalias</code>
+metadata to tensor views, or pricing algebraic fusion rewrites against machine bandwidth.</li>
+<li><strong>SAT inprocessing, <code>z3</code> fallback, and GPU tensor autodiff
+(<a href="https://github.com/vx-lang/Vx/issues/5542">#5542</a>).</strong>
+<code>std::algo::sat</code> lacks LRAT-producing vivification and variable elimination (7/20 vs
+CaDiCaL's 12/20), general contracts still shell out to <code>z3</code> (tracked alongside
+<a href="https://github.com/vx-lang/Vx/issues/5223">#5223</a>), and <code>grad()</code> differentiates
+scalar <code>f64</code> functions rather than placed GPU tensor kernels.</li>
+<li><strong>Batch-mode language server and no persistent agent daemon
+(<a href="https://github.com/vx-lang/Vx/issues/5546">#5546</a>).</strong>
+<code>vx-analyzer</code> stops at the first syntax error, writes temporary files during analysis, and
+lacks completions, placement inlay hints, and a sub-2 ms <code>vxc --daemon</code> verification
+socket for editors and coding agents.</li>
+</ol>
+
+<p class="post-foot">Vx is Apache 2.0 with the LLVM exception —
+<a href="/docs/getting-started.html">install <code>v0.0.7</code></a>, run the benchmarks, or pick up
+an issue from the seven pillars on <a href="https://github.com/vx-lang/Vx/issues">GitHub</a>.</p>
+
+</article>
+
+</main>
+
+<footer>
+  <p>Vx is Apache 2.0 with the LLVM exception. <a href="https://github.com/vx-lang/Vx">Source</a>. Questions and discussion: <a href="https://www.reddit.com/r/vxlang">r/vxlang</a>.</p>
+</footer>
+
+<script src="/blog/copy-code.js" defer></script>
+</body>
+</html>

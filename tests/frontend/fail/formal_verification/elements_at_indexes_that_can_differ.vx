@@ -1,0 +1,33 @@
+//===- elements_at_indexes_that_can_differ.vx - Vx Compiler ---------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A fact about `a[i]` is a fact about `a[j]` only when `i == j`.
+// `elements_at_equal_indexes_have_one_value.vx` has the proofs that the prover makes.
+// `writes_to_an_element_that_can_change_a_fact.vx` has proofs after a write that it must refuse.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: Error[E8001] {{.*}} Function '_indexes_can_differ' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_two_constants' cannot prove postcondition
+
+// Nothing says that `j == i`.
+fn _indexes_can_differ(a : &Tensor<i64, [4]>, i : usize, j : usize) -> i64
+requires i < 4 && j < 4
+requires a[i] < 10
+ensures return < 10 {
+  return a[j];
+}
+
+// `a[0]` and `a[1]` are two elements.
+fn _two_constants(a : &Tensor<i64, [4]>) -> i64
+requires a[0] < 10
+ensures return < 10 {
+  return a[1];
+}
+
+fn main() -> i32 {
+  return 0;
+}

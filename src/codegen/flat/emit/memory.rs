@@ -40,6 +40,12 @@ impl FnEmit<'_> {
                 .get(ins.imm as usize)
                 .and_then(|(_, ty)| crate::codegen::flat::ty_memref(ty, self.ctx))
                 .or_else(|| tensor_memref_ty(elem, shape));
+            // A caller can pass a range to a `&` tensor, but only a whole tensor to an owned one.
+            self.off_grid[idx] = !self
+                .func
+                .params
+                .get(ins.imm as usize)
+                .is_some_and(|(_, ty)| owns_its_tensor(ty));
         } else if self.ctx.aggs.contains_key(&gid) {
             // A by-value aggregate parameter (`self : Option<i32>` in `Option::unwrap`, a
             // by-value struct arg): an `!llvm.struct` value, tracked so it can be spilled to a
@@ -181,7 +187,7 @@ impl FnEmit<'_> {
             crate::bytecode::IMM_BLOCK_BOUND => " {vx.parallel_bbound}",
             _ => "",
         };
-        if let Some(slot_kind) = self.slot_of.get(ins.operand1.0 as usize).cloned().flatten() {
+        if let Some(mut slot_kind) = self.slot_of.get(ins.operand1.0 as usize).cloned().flatten() {
             // A tensor can come in a memref of another layout: cast it to the slot's.
             let val = if let Slot::Memref(SlotValue::Tensor(mt)) = &slot_kind {
                 let src = self
@@ -190,7 +196,29 @@ impl FnEmit<'_> {
                     .cloned()
                     .flatten()
                     .ok_or(crate::emitter_gap!())?;
-                self.cast_memref_value(&format!("ts{_idx}"), &val, &src, mt)?
+                let mt = match self.slot_for_a_broadcast(ins.operand1.0 as usize, &slot, mt, &src) {
+                    Some(viewed) => {
+                        slot_kind = Slot::Memref(SlotValue::Tensor(viewed.clone()));
+                        viewed
+                    }
+                    None => mt.clone(),
+                };
+                let slot_reg = ins.operand1.0 as usize;
+                if self
+                    .off_grid
+                    .get(ins.operand2.0 as usize)
+                    .copied()
+                    .unwrap_or(true)
+                {
+                    // A load before this store, as in a loop, already claimed 16-byte alignment.
+                    if self.slots_read_on_grid.contains(&slot_reg) {
+                        return Err(Decline::TypeNotModelled {
+                            what: "a range stored in a tensor variable after a read of it",
+                        });
+                    }
+                    self.off_grid[slot_reg] = true;
+                }
+                self.cast_memref_value(&format!("ts{_idx}"), &val, &src, &mt)?
             } else {
                 val
             };
@@ -226,6 +254,40 @@ impl FnEmit<'_> {
         Ok(())
     }
 
+    /// The type that the slot `r` of a tensor, `slot` in the MLIR, takes for `src`, when `src`
+    /// is a broadcast or a view made from one. Such a view has strides known only when the
+    /// program runs, and a slot of a plain tensor cannot hold it. So a slot that nothing has read
+    /// or written yet takes the view's layout, with its own extents. A plain tensor stored into it
+    /// later goes in with a `memref.cast`.
+    fn slot_for_a_broadcast(
+        &mut self,
+        r: usize,
+        slot: &str,
+        mt: &MemrefTy,
+        src: &MemrefTy,
+    ) -> Option<MemrefTy> {
+        let layout = src.layout()?;
+        if mt.layout().is_some()
+            || layout.strides.last() != Some(&None)
+            || src.space() != mt.space()
+            || self.body.contains(&format!("{slot}[]"))
+        {
+            return None;
+        }
+        let viewed = mt.clone().strided(vec![None; mt.dims().len()], None);
+        let plain = format!("  {slot} = memref.alloca() : memref<{mt}>\n");
+        let with_layout = format!("  {slot} = memref.alloca() : memref<{viewed}>\n");
+        if self.entry.contains(&plain) {
+            self.entry = self.entry.replacen(&plain, &with_layout, 1);
+        } else if self.body.contains(&plain) {
+            self.body = self.body.replacen(&plain, &with_layout, 1);
+        } else {
+            return None;
+        }
+        self.slot_of[r] = Some(Slot::Memref(SlotValue::Tensor(viewed.clone())));
+        Some(viewed)
+    }
+
     // Load a value back from a slot, with the operation that its `Slot` needs. A struct's slot
     // loads the whole `!llvm.struct` value (`llvm.load`, #242 Vec<Vec<T>>).
     pub(crate) fn op_slot_load(&mut self, idx: usize, ins: &HirInstruction) -> Lowered<()> {
@@ -252,7 +314,14 @@ impl FnEmit<'_> {
                 SlotValue::Scalar(e) => self.etypes[idx] = Some(e),
                 SlotValue::Vector(v) => self.vec_of[idx] = Some(v),
                 SlotValue::Pointer => self.ptr_of[idx] = true,
-                SlotValue::Tensor(mt) => self.mem_of[idx] = Some(mt),
+                SlotValue::Tensor(mt) => {
+                    let slot_reg = ins.operand1.0 as usize;
+                    self.mem_of[idx] = Some(mt);
+                    self.off_grid[idx] = self.off_grid[slot_reg];
+                    if !self.off_grid[slot_reg] {
+                        self.slots_read_on_grid.insert(slot_reg);
+                    }
+                }
             }
         } else if let Some(&Some(agg_gid)) = self.agg_of.get(ins.operand1.0 as usize) {
             let agg = self.ctx.aggs.get(&agg_gid).ok_or(crate::emitter_gap!())?;
@@ -280,5 +349,17 @@ impl FnEmit<'_> {
             self.etypes[idx] = Some(e);
         }
         Ok(())
+    }
+}
+
+/// Whether a parameter of type `ty` owns its tensor. A caller passes a whole tensor there,
+/// never a view of one (E4011).
+fn owns_its_tensor(ty: &Type) -> bool {
+    match ty {
+        Type::Verified(inner) | Type::Distinct(inner) | Type::DisjointRanges(inner) => {
+            owns_its_tensor(inner)
+        }
+        Type::Tensor(..) => true,
+        _ => false,
     }
 }

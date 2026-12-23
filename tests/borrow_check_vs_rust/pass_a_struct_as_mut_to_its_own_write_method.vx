@@ -1,0 +1,23 @@
+// A method takes `self` as `&mut` and a second argument as `&mut`. The call passes the same struct
+// as both.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/two-phase-multi-mut.rs.
+//
+// RUST: E0499
+// VX: E4004
+struct Foo {
+  n : i64,
+}
+
+impl Foo {
+  fn method(self : &mut Self, foo : &mut Foo) -> void {
+    foo.n = self.n + 1i64;
+  }
+}
+
+fn main() -> i32 {
+  let mut foo = Foo {
+    n : 1i64
+  };
+  foo.method(&mut foo);
+  return 0;
+}

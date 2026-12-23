@@ -1270,6 +1270,23 @@ impl Type {
         }
     }
 
+    /// The element type of a tensor, peeling any borrow, reference, or qualifier wrappers.
+    pub fn peel_tensor_element(&self) -> Option<&ElementType> {
+        let mut ty = self;
+        loop {
+            match ty {
+                Type::Tensor(e, ..) => return Some(e),
+                Type::Borrow { inner, .. }
+                | Type::Ref(inner, _)
+                | Type::Pinned(inner, _)
+                | Type::Verified(inner)
+                | Type::Distinct(inner)
+                | Type::DisjointRanges(inner) => ty = inner,
+                _ => return None,
+            }
+        }
+    }
+
     pub fn mentions_tensor(&self) -> bool {
         match self {
             Type::Tensor(..) => true,

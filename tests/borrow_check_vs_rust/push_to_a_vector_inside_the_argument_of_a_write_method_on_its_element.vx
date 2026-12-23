@@ -1,0 +1,34 @@
+// The receiver of a `&mut` method call is element 0 of a vector. The argument of the call pushes
+// to the same vector.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/two-phase-sneaky.rs.
+//
+// RUST: E0499
+// VX: E4004
+import std::vec;
+
+struct Text {
+  len : i64,
+}
+
+impl Text {
+  fn push_str(self : &mut Self, k : i64) -> void {
+    self.len = self.len + k;
+  }
+}
+
+fn main() -> i32 {
+  let mut v = Vec<Text>::new();
+  v.push(Text {
+    len : 7i64
+  });
+  v[0].push_str(if true {
+    v.push(Text {
+      len : 3i64
+    });
+    6i64
+  } else {
+    6i64
+  });
+  println!("{}", v.len());
+  return 0;
+}

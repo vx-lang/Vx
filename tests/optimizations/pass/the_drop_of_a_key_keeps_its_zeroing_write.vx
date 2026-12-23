@@ -1,0 +1,79 @@
+//===- the_drop_of_a_key_keeps_its_zeroing_write.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A key of 32 bytes lives on the stack, and its `Drop` sets its bytes to 0. No code reads the
+// bytes after the `Drop`, so at -O3 the optimizer removes a plain write as a dead store. The
+// PLAIN checks show it: the `memset` of `write_bytes` is gone from `sum_of_plain_key`. The KEY
+// checks show that `reset` of `core::reset` stays: a volatile `memset` of the 32 bytes, and
+// then an empty assembly statement that gets the address. The OUT check runs the program.
+// `sum_of_key` and `sum_of_plain_key` are `pub`, so that LLVM keeps them as functions of their own
+// for the checks to read.
+//
+// RUN: vxc %s -O3 --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | opt -passes='default<O3>' -S | FileCheck %s --check-prefix=KEY
+// RUN: vxc %s -O3 --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | opt -passes='default<O3>' -S | FileCheck %s --check-prefix=PLAIN
+// RUN: vxc %s -O3 --run 2>&1 | FileCheck %s --check-prefix=OUT
+//
+// KEY-LABEL: define hidden i64 @sum_of_key(
+// KEY: call void @llvm.memset.p0.i64(ptr {{.*}}, i8 0, i64 32, i1 true)
+// KEY-NEXT: call void asm sideeffect "", "r,~{memory}"(ptr
+// KEY: ret i64
+//
+// PLAIN-LABEL: define hidden i64 @sum_of_plain_key(
+// PLAIN-NOT: llvm.memset
+// PLAIN: ret i64
+//
+// OUT: 12 12
+import core::ops;
+import core::ptr;
+import core::reset;
+
+// A key of 32 bytes in four words. Its `Drop` sets them to 0 with a write that stays.
+struct Key {
+  a : u64,
+  b : u64,
+  c : u64,
+  d : u64,
+}
+
+impl Drop for Key {
+  fn drop(self : &mut Key) -> void {
+    unsafe { reset(self as *mut Key, 1usize); }
+  }
+}
+
+// The same key, set to 0 with the plain `write_bytes`.
+struct PlainKey {
+  a : u64,
+  b : u64,
+  c : u64,
+  d : u64,
+}
+
+impl Drop for PlainKey {
+  fn drop(self : &mut PlainKey) -> void {
+    unsafe { write_bytes(self as *mut PlainKey, 0u8, 1usize); }
+  }
+}
+
+pub fn sum_of_key(x : u64) -> u64 {
+  let k = Key {
+    a : x, b : x + 1u64, c : x + 2u64, d : x + 3u64
+  };
+  return k.a ^ k.b ^ k.c ^ k.d;
+}
+
+pub fn sum_of_plain_key(x : u64) -> u64 {
+  let k = PlainKey {
+    a : x, b : x + 1u64, c : x + 2u64, d : x + 3u64
+  };
+  return k.a ^ k.b ^ k.c ^ k.d;
+}
+
+fn main() -> i32 {
+  println!("{} {}", sum_of_key(5u64), sum_of_plain_key(5u64));
+  return 0;
+}

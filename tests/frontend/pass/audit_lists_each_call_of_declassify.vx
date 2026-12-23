@@ -1,0 +1,43 @@
+//===- audit_lists_each_call_of_declassify.vx - Vx Compiler ------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `declassify` makes a secret value of `core::ct` public, so a review should read each call.
+// `vxc --audit` lists each call, as a method and as a function, also in a macro. The `ct_eq`
+// and the `select` make nothing public, so the audit does not list them.
+//
+// RUN: vxc %s --audit 2>&1 | FileCheck %s
+//
+// CHECK: audit_lists_each_call_of_declassify.vx:24:7: a call of `declassify` makes a secret value public
+// CHECK-NEXT: audit_lists_each_call_of_declassify.vx:33:18: a call of `declassify` makes a secret value public
+// CHECK-NEXT: audit_lists_each_call_of_declassify.vx:34:11: a call of `declassify` makes a secret value public
+// CHECK-NEXT: audit_lists_each_call_of_declassify.vx:36:11: a call of `declassify` makes a secret value public
+// CHECK-NEXT: core and std: {{.*}} in the modules that this program uses, not listed. `--audit-library` lists them
+// CHECK-NOT: {{.}}
+import core::ct;
+
+macro_rules public_value {
+  ($s : expr) => {
+    $s.declassify()
+  };
+}
+
+fn main() -> i32 {
+  let s = secret(5u8);
+  let t = secret(9u8);
+  let same = s.ct_eq(t);
+  let picked = same.select(s, t);
+  let a = picked.declassify();
+  let b = Secret<u8>::declassify(t);
+  let c = public_value!(s);
+  if same.declassify() {
+    return 1;
+  }
+  if a + b + c == 0u8 {
+    return 2;
+  }
+  return 0;
+}
