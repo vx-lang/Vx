@@ -1138,6 +1138,14 @@ macro_rules stamp_unsigned_int {
         return Option<$t>::Some(self - rhs);
       }
 
+      /// Adds a signed value. Nothing if the sum goes above the largest value or below zero.
+      pub fn checked_add_signed(self : $t, rhs : $st) -> Option<$t> {
+        if rhs >= (0 as $st) {
+          return self.checked_add(rhs.cast_unsigned());
+        }
+        return self.checked_sub(rhs.unsigned_abs());
+      }
+
       /// Checked by dividing back out, exact when the product fit.
       pub fn checked_mul(self : $t, rhs : $t) -> Option<$t> {
         if self == (0 as $t) || rhs == (0 as $t) {
