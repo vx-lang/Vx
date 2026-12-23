@@ -181,8 +181,8 @@ impl DifferenceFacts {
 }
 
 impl TypeChecker<'_> {
-    /// With `-fbounds-checks`, the program stops at `q[a..b]` unless `0 <= a <= b <= rows`. So
-    /// the code after it can use these facts. A GPU kernel has no checks, so only CPU code gets
+    /// With the index checks, the default, the program stops at `q[a..b]` unless
+    /// `0 <= a <= b <= rows`. So the code after it can use these facts. A GPU kernel has no checks, so only CPU code gets
     /// them. `base` is the type of `q`.
     pub(crate) fn add_facts_of_a_range_check(&mut self, base: &Type, index: &Expr) {
         let checked = self.worker.global.bounds_checks
