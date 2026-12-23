@@ -15,6 +15,7 @@
 // RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s
 // CHECK: 1 6 3 5
 // CHECK-NEXT: 4.5
+// CHECK-NEXT: 3.5
 
 fn total(t : &Tensor<f32, [2]>) -> f32 {
   return t[0] + t[1];
@@ -81,8 +82,20 @@ fn read_after_the_let() -> f32 {
   return total(r) + total(&a);
 }
 
+// The same in the body of a closure.
+fn read_after_the_let_in_a_closure() -> f32 {
+  let f = || {
+    let a = filled(1.5);
+    let r = &a;
+    let a = filled(0.25);
+    total(r) + total(&a)
+  };
+  return f();
+}
+
 fn main() -> i32 {
   println!("{} {} {} {}", never_read(), reads_the_old_one(), both_read(), returns_early(true));
   println!("{}", read_after_the_let());
+  println!("{}", read_after_the_let_in_a_closure());
   return 0;
 }
