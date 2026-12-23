@@ -19,12 +19,21 @@
 // A vector of polynomials is a `Tensor<i16, [4, 256]>`, with one row for each of its k
 // polynomials. Each step reads a row into a tensor of its own, and reduces each coefficient
 // modulo q on the way. So the prover knows the range of each coefficient that a step uses.
+//
+// The seeds, the decapsulation key, the message and the shared secret are `Secret<u8>` bytes, so
+// a caller cannot branch on them or print them. The arithmetic of K-PKE uses plain integers,
+// because the prover proves their ranges. It has no branch, no division and no index that
+// depends on a secret. `declassify_bytes` turns secret bytes into plain ones where that
+// arithmetic starts, and `vxc --audit` lists it. Decapsulation compares the ciphertexts with
+// `ct_eq_bytes` and picks the shared secret with `ct_select_bytes`.
 //===----------------------------------------------------------------------===//
 import core::convert;
 import core::ct;
 import core::iter;
-import core::num;
+import core::option;
 import core::slice;
+import std::ct_bytes;
+import std::entropy;
 import std::vec;
 import vx_pqc::field;
 import vx_pqc::ntt_kem;
@@ -91,47 +100,75 @@ impl MlKem {
     return 32 * (self.du * self.k + self.dv);
   }
 
+  /// Algorithm 19, ML-KEM.KeyGen: a key pair from 64 random bytes of `entropy`. The
+  /// encapsulation key is public, and the decapsulation key is secret.
+  pub fn keygen(self : &MlKem, entropy : &Entropy) -> (Vec<u8>, Vec<Secret<u8>>) {
+    let seeds = secret_bytes(&entropy.bytes(64).slice(0, 64));
+    return self.keygen_internal(&seeds.slice(0, 32), &seeds.slice(32, 64));
+  }
+
   /// Algorithm 16, ML-KEM.KeyGen_internal: the encapsulation key and the decapsulation key from
   /// the seeds `d` and `z` of 32 bytes each.
-  pub fn keygen_internal(self : &MlKem, d : &Slice<u8>, z : &Slice<u8>) -> (Vec<u8>, Vec<u8>) {
+  pub fn keygen_internal(self : &MlKem, d : &Slice<Secret<u8>>, z : &Slice<Secret<u8>>) -> (Vec<u8>, Vec<Secret<u8>>) {
     if d.len() != 32 || z.len() != 32 {
       panic("ML-KEM: each seed of a key pair has 32 bytes");
     }
-    let (ek, dk_pke) = self.kpke_keygen(d);
-    let mut dk = Vec<u8>::with_capacity(self.decapsulation_key_bytes());
-    append(&mut dk, &dk_pke.slice(0, dk_pke.len()));
-    append(&mut dk, &ek.slice(0, ek.len()));
+    let (ek, dk_pke) = self.kpke_keygen(&declassify_bytes(d).slice(0, 32));
     let h = sha3_256(&ek.slice(0, ek.len()));
-    append(&mut dk, &h.slice(0, 32));
-    append(&mut dk, z);
+    let mut dk = Vec<Secret<u8>>::with_capacity(self.decapsulation_key_bytes());
+    append_secret(&mut dk, &dk_pke.slice(0, dk_pke.len()));
+    append_secret(&mut dk, &ek.slice(0, ek.len()));
+    append_secret(&mut dk, &h.slice(0, 32));
+    for i in 0..32 {
+      dk.push(z[i]);
+    }
     return (ek, dk);
+  }
+
+  /// Algorithm 20, ML-KEM.Encaps: a shared secret and its ciphertext for the encapsulation key
+  /// `ek`, from 32 random bytes of `entropy`. `None` when `ek` fails the check of section 7.2.
+  pub fn encaps(self : &MlKem, entropy : &Entropy, ek : &Slice<u8>) -> Option<(Vec<Secret<u8>>, Vec<u8>)> {
+    if !self.check_encapsulation_key(ek) {
+      return Option<(Vec<Secret<u8>>, Vec<u8>)>::None();
+    }
+    let m = secret_bytes(&entropy.bytes(32).slice(0, 32));
+    return Option<(Vec<Secret<u8>>, Vec<u8>)>::Some(self.encaps_internal(ek, &m.slice(0, 32)));
   }
 
   /// Algorithm 17, ML-KEM.Encaps_internal: the shared secret and the ciphertext for the
   /// encapsulation key `ek` and the message `m` of 32 bytes.
-  pub fn encaps_internal(self : &MlKem, ek : &Slice<u8>, m : &Slice<u8>) -> (Vec<u8>, Vec<u8>) {
+  pub fn encaps_internal(self : &MlKem, ek : &Slice<u8>, m : &Slice<Secret<u8>>) -> (Vec<Secret<u8>>, Vec<u8>) {
     if ek.len() != self.encapsulation_key_bytes() || m.len() != 32 {
       panic("ML-KEM: an encapsulation key or a message of the wrong length");
     }
+    let message = declassify_bytes(m);
     // (K, r) = G(m || H(ek))
     let h = sha3_256(ek);
     let mut g = Keccak::sha3_512();
-    g.absorb(m);
+    g.absorb(&message.slice(0, 32));
     g.absorb(&h.slice(0, 32));
     let mut kr = Vec<u8>::with_capacity(64);
     g.squeeze(&mut kr, 64);
-    let c = self.kpke_encrypt(ek, m, &kr.slice(32, 64));
-    let mut key = Vec<u8>::with_capacity(32);
-    append(&mut key, &kr.slice(0, 32));
-    return (key, c);
+    let c = self.kpke_encrypt(ek, &message.slice(0, 32), &kr.slice(32, 64));
+    return (secret_bytes(&kr.slice(0, 32)), c);
+  }
+
+  /// Algorithm 21, ML-KEM.Decaps: the shared secret for the decapsulation key `dk` and the
+  /// ciphertext `c`. `None` when `c` or `dk` fails the checks of section 7.3.
+  pub fn decaps(self : &MlKem, dk : &Slice<Secret<u8>>, c : &Slice<u8>) -> Option<Vec<Secret<u8>>> {
+    if c.len() != self.ciphertext_bytes() || !self.check_decapsulation_key(dk) {
+      return Option<Vec<Secret<u8>>>::None();
+    }
+    return Option<Vec<Secret<u8>>>::Some(self.decaps_internal(dk, c));
   }
 
   /// Algorithm 18, ML-KEM.Decaps_internal: the shared secret for the decapsulation key `dk` and
   /// the ciphertext `c`. A ciphertext that encryption did not make gives a hash of z and `c`.
-  pub fn decaps_internal(self : &MlKem, dk : &Slice<u8>, c : &Slice<u8>) -> Vec<u8> {
-    if dk.len() != self.decapsulation_key_bytes() || c.len() != self.ciphertext_bytes() {
+  pub fn decaps_internal(self : &MlKem, dk_secret : &Slice<Secret<u8>>, c : &Slice<u8>) -> Vec<Secret<u8>> {
+    if dk_secret.len() != self.decapsulation_key_bytes() || c.len() != self.ciphertext_bytes() {
       panic("ML-KEM: a decapsulation key or a ciphertext of the wrong length");
     }
+    let dk = declassify_bytes(dk_secret);
     let k = self.rank();
     let dk_pke = dk.slice(0, 384 * k);
     let ek_pke = dk.slice(384 * k, 768 * k + 32);
@@ -151,8 +188,10 @@ impl MlKem {
     let mut rejected = Vec<u8>::with_capacity(32);
     j.squeeze(&mut rejected, 32);
     let c_again = self.kpke_encrypt(&ek_pke, &m.slice(0, 32), &kr.slice(32, 64));
-    let same = equal_bytes(c, &c_again.slice(0, c_again.len()));
-    return select_bytes(same, &kr.slice(0, 32), &rejected.slice(0, 32));
+    let same = ct_eq_bytes(c, &c_again.slice(0, c_again.len()));
+    let key = secret_bytes(&kr.slice(0, 32));
+    let key_of_rejection = secret_bytes(&rejected.slice(0, 32));
+    return ct_select_bytes(same, &key.slice(0, 32), &key_of_rejection.slice(0, 32));
   }
 
   /// The check of an encapsulation key in section 7.2 of FIPS 203: its length, and each
@@ -171,14 +210,20 @@ impl MlKem {
   }
 
   /// The check of a decapsulation key in section 7.3 of FIPS 203: its length, and the hash of the
-  /// encapsulation key in it.
-  pub fn check_decapsulation_key(self : &MlKem, dk : &Slice<u8>) -> bool {
+  /// encapsulation key in it. Both are public parts of the key.
+  pub fn check_decapsulation_key(self : &MlKem, dk : &Slice<Secret<u8>>) -> bool {
     if dk.len() != self.decapsulation_key_bytes() {
       return false;
     }
     let k = self.rank();
-    let h = sha3_256(&dk.slice(384 * k, 768 * k + 32));
-    return equal_bytes(&h.slice(0, 32), &dk.slice(768 * k + 32, 768 * k + 64)) == 1u8;
+    let public = declassify_bytes(&dk.slice(384 * k, 768 * k + 64));
+    let h = sha3_256(&public.slice(0, 384 * k + 32));
+    for i in 0..32 {
+      if h[i] != public[384 * k + 32 + i] {
+        return false;
+      }
+    }
+    return true;
   }
 
   /// Algorithm 13, K-PKE.KeyGen: the encryption key and the decryption key of K-PKE from the seed
@@ -601,24 +646,25 @@ fn append(out : &mut Vec<u8>, bytes : &Slice<u8>) -> void {
   }
 }
 
-// 1 when `a` and `b` hold the same bytes, and 0 otherwise, with no branch on a byte.
-fn equal_bytes(a : &Slice<u8>, b : &Slice<u8>) -> u8 {
-  if a.len() != b.len() {
-    return 0u8;
-  }
-  let mut diff = 0u32;
-  for i in 0..a.len() {
-    diff = diff | (u32::from(a[i]) ^ u32::from(b[i]));
-  }
-  // `diff - 1` has bit 31 set only when `diff` is 0.
-  return ((diff.wrapping_sub(1u32)) >> 31u32) as u8;
-}
-
-// `a` when `choice` is 1, and `b` when it is 0, with no branch on `choice`.
-fn select_bytes(choice : u8, a : &Slice<u8>, b : &Slice<u8>) -> Vec<u8> {
-  let mut out = Vec<u8>::with_capacity(a.len());
-  for i in 0..a.len() {
-    out.push(u8::ct_select(choice, a[i], b[i]));
+// The values of secret bytes, where the arithmetic of K-PKE starts. `vxc --audit` lists this
+// call of `declassify`.
+fn declassify_bytes(s : &Slice<Secret<u8>>) -> Vec<u8> {
+  let mut out = Vec<u8>::with_capacity(s.len());
+  for i in 0..s.len() {
+    out.push(s[i].declassify());
   }
   return out;
+}
+
+// Each byte of `v` as a secret.
+fn secret_bytes(v : &Slice<u8>) -> Vec<Secret<u8>> {
+  let mut out = Vec<Secret<u8>>::with_capacity(v.len());
+  append_secret(&mut out, v);
+  return out;
+}
+
+fn append_secret(out : &mut Vec<Secret<u8>>, bytes : &Slice<u8>) -> void {
+  for i in 0..bytes.len() {
+    out.push(secret(bytes[i]));
+  }
 }

@@ -1,0 +1,45 @@
+//===- ct_bytes.vx - Vx Compiler -------------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Byte strings in constant time: a comparison and a choice whose time depends on the lengths of
+// the strings only, never on their bytes. `core::ct` has the operations on one value. The
+// decapsulation of ML-KEM uses both: it compares a ciphertext with the one that it makes again,
+// and it picks the shared secret with the result.
+//===----------------------------------------------------------------------===//
+import core::ct;
+import core::slice;
+import std::vec;
+
+/// A `Choice` that is true when `a` and `b` hold the same bytes. Strings of different lengths
+/// are never equal. The lengths are public, so that result comes without a look at the bytes.
+pub fn ct_eq_bytes(a : &Slice<u8>, b : &Slice<u8>) -> Choice {
+  if a.len() != b.len() {
+    return Choice::from_bool(false);
+  }
+  // Each bit of `diff` is 1 when that bit differs in some byte.
+  let mut diff = 0u8;
+  for i in 0..a.len() {
+    diff = diff | (a[i] ^ b[i]);
+  }
+  return secret(diff).ct_eq(secret(0u8));
+}
+
+/// The bytes of `a` when `choice` is true, else the bytes of `b`, with no branch on `choice`.
+///
+/// # Panics
+///
+/// When `a` and `b` have different lengths.
+pub fn ct_select_bytes(choice : Choice, a : &Slice<Secret<u8>>, b : &Slice<Secret<u8>>) -> Vec<Secret<u8>> {
+  if a.len() != b.len() {
+    panic("ct_select_bytes: the two strings have different lengths");
+  }
+  let mut out = Vec<Secret<u8>>::with_capacity(a.len());
+  for i in 0..a.len() {
+    out.push(choice.select(a[i], b[i]));
+  }
+  return out;
+}
