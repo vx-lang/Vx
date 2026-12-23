@@ -5543,6 +5543,7 @@ impl<'a> TypeChecker<'a> {
                         shared: false,
                         read_only_source: false,
                         source_borrowed_for_call: false,
+                        route_index: None,
                         span: method_span,
                     });
                     // Mark it so the per-seam obligation in `check_transfer_expr` sends
@@ -5562,6 +5563,7 @@ impl<'a> TypeChecker<'a> {
                         shared: false,
                         read_only_source: false,
                         source_borrowed_for_call: false,
+                        route_index: None,
                         span: Span::default(),
                     });
                 } else if _method.as_ref() == "as_ptr" || **_method == *"as_mut_ptr" {

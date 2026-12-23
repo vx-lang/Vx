@@ -2407,7 +2407,7 @@ impl<'a> TypeChecker<'a> {
     /// costs, and how much traffic it moves. Only single hops are recorded -- a staged route is
     /// rewritten into a chain that each record themselves, so recording it whole would count the
     /// same movement twice.
-    fn record_staging_route(&mut self, t: &TransferExpr, edge: &ResolvedEdge) {
+    fn record_staging_route(&mut self, t: &mut TransferExpr, edge: &ResolvedEdge) {
         if self.speculating {
             return;
         }
@@ -2515,6 +2515,12 @@ impl<'a> TypeChecker<'a> {
                 }
             }
         };
+        // The program graph finds this route by its index, and checks that its own function
+        // recorded it.
+        t.route_index = Some(self.traffic.staging_routes.len());
+        self.traffic
+            .route_functions
+            .push(self.current_function.clone());
         self.traffic
             .staging_routes
             .push(crate::report::StagingRoute {
@@ -2621,6 +2627,7 @@ impl<'a> TypeChecker<'a> {
                 shared: false,
                 read_only_source: false,
                 source_borrowed_for_call: false,
+                route_index: None,
                 span: t.span,
             });
         }
@@ -2636,6 +2643,7 @@ impl<'a> TypeChecker<'a> {
             shared: false,
             read_only_source: false,
             source_borrowed_for_call: false,
+            route_index: None,
             span: t.span,
         });
         // Propagate the relaxed marker so each rewritten single-hop transfer is checked with the
@@ -2902,6 +2910,7 @@ impl<'a> TypeChecker<'a> {
                 arrivals,
                 max_registers,
                 split: _,
+                region_index,
             }) => {
                 let spawn_span = *span;
                 let mut actual_top = top.clone();
@@ -3211,6 +3220,7 @@ impl<'a> TypeChecker<'a> {
                             Err(why) => (None, Vec::new(), Some(why)),
                         };
                     let function = self.current_function.clone();
+                    *region_index = Some(self.traffic.spawn_regions.len());
                     self.traffic
                         .spawn_regions
                         .push(crate::report::SpawnRegionTraffic {
