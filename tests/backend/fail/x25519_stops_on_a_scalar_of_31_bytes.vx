@@ -1,0 +1,22 @@
+// RUN: not vxc -O2 --package vx_pqc=packages/vx_pqc %s --run 2>&1 | FileCheck %s
+//
+// `x25519` of `vx_pqc::x25519` takes a scalar and a u-coordinate of 32 bytes each. Here the
+// scalar has 31 bytes, so the program stops.
+//
+// CHECK: X25519: the scalar and the u-coordinate have 32 bytes each
+
+import core::ct;
+import core::slice;
+import std::vec;
+import vx_pqc::x25519;
+
+fn main() -> i32 {
+  let mut scalar = Vec<Secret<u8>>::new();
+  for _ in 0..31 {
+    scalar.push(secret(1u8));
+  }
+  let u = x25519_base_point();
+  let out = x25519(&scalar.slice(0, 31), &u.slice(0, 32));
+  println!("{}", out.len());
+  return 0;
+}

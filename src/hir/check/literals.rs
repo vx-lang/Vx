@@ -161,12 +161,27 @@ impl<'a> TypeChecker<'a> {
                                         let expr_ty = self
                                             .closure_literal_as_value(expr, &expected_ty)
                                             .unwrap_or(expr_ty);
+
+                                        let part = format!(
+                                            "the payload of `{actual_enum_name}::{variant}`"
+                                        );
+
+                                        self.check_view_stored(&part, expr, &expr_ty);
+
+                                        self.check_broadcast_goes_to(expr, &expr_ty, &part);
                                         if self.current_assignment_target.collects_borrows() {
                                             let holder = self.current_assignment_target.borrower();
+                                            let stored_ty =
+                                                Self::stored_part_type(&expected_ty, &expr_ty);
                                             self.hold_borrows_of_stored_value_to(
                                                 holder.as_deref(),
                                                 expr,
-                                                &expr_ty,
+                                                stored_ty,
+                                            );
+                                            self.refuse_a_mut_copy_into_a_pending_let(
+                                                holder.as_deref(),
+                                                expr,
+                                                stored_ty,
                                             );
                                         }
                                         if Self::is_located_tensor_payload(&expected_ty) {
@@ -320,8 +335,8 @@ impl<'a> TypeChecker<'a> {
         };
         let is_int = |t: &ElementType| *t != ElementType::Bool && t.int_bits().is_some();
         let same_kind = (g.is_float() && w.is_float()) || (is_int(g) && is_int(w));
-        let depth = self.literal_typed_lets.get(id.name.as_ref())?;
-        (same_kind && *depth == self.scope_depth_of(&id.name)).then(|| {
+        let scope = self.scope_of(&id.name)?;
+        (same_kind && self.literal_typed_lets[scope].contains(id.name.as_ref())).then(|| {
             format!(
                 "`{0}` is {g} because its `let` has no type and starts from a literal; write \
                  `let {0} : {w} = ...`",
@@ -795,6 +810,9 @@ impl<'a> TypeChecker<'a> {
                 span: literal_span,
             }) => {
                 let literal_span = *literal_span;
+                let tuple = name
+                    .strip_prefix("Tuple")
+                    .is_some_and(|n| n.parse::<usize>().is_ok());
                 assert!(
                     !name.contains('<'),
                     "the struct literal `{name}` has its type arguments in its name"
@@ -817,6 +835,7 @@ impl<'a> TypeChecker<'a> {
                 };
                 if !*made_by_the_compiler {
                     self.check_struct_literal_module(base_name.as_ref(), &literal_span);
+                    self.check_struct_literal_levels(base_name.as_ref(), &literal_span);
                 }
 
                 // Attach the struct's resolved GID so downstream consumers (the flat-HIR lowerer)
@@ -945,6 +964,8 @@ impl<'a> TypeChecker<'a> {
                     // The fields run in the order the source writes them, so they are checked in
                     // that order. That order must also be the declaration order (E3062).
                     let mut previous: Option<usize> = None;
+                    let operand_borrows =
+                        check_overlap && fields.len() > 1 && self.start_operand_borrows();
                     for (f_name, f_expr) in fields.iter_mut() {
                         let Some(index) = struct_fields.iter().position(|(n, _)| n == f_name)
                         else {
@@ -989,6 +1010,7 @@ impl<'a> TypeChecker<'a> {
                         // The field's type is the expected type of what initializes it, so
                         // `Counter { n : 0 }` writes a `u64` zero into a `u64` field rather than
                         // an `i32` one the field then refuses.
+                        let operand = self.start_operand(operand_borrows, f_expr);
                         let f_type = self.check_whole_value(f_expr, |c, e| {
                             c.check_expr_expecting(e, Some(expected_type.clone()), consume)
                         });
@@ -996,6 +1018,12 @@ impl<'a> TypeChecker<'a> {
                             .closure_literal_as_value(f_expr, expected_type)
                             .unwrap_or(f_type);
                         self.check_view_stored(&format!("the field `{f_name}`"), f_expr, &f_type);
+                        let part = if tuple {
+                            "a tuple".to_string()
+                        } else {
+                            format!("the field `{f_name}`")
+                        };
+                        self.check_broadcast_goes_to(f_expr, &f_type, &part);
                         if check_overlap {
                             let part_ty = match expected_type {
                                 Type::Borrow { .. } => expected_type,
@@ -1017,17 +1045,19 @@ impl<'a> TypeChecker<'a> {
                         }
                         if self.current_assignment_target.collects_borrows() {
                             let holder = self.current_assignment_target.borrower();
-                            let stored_ty = if f_type == Type::Unknown {
-                                expected_type
-                            } else {
-                                &f_type
-                            };
+                            let stored_ty = Self::stored_part_type(expected_type, &f_type);
                             self.hold_borrows_of_stored_value_to(
                                 holder.as_deref(),
                                 f_expr,
                                 stored_ty,
                             );
+                            self.refuse_a_mut_copy_into_a_pending_let(
+                                holder.as_deref(),
+                                f_expr,
+                                stored_ty,
+                            );
                         }
+                        self.end_operand(operand);
                         if f_type != Type::Unknown
                             && !self.is_assignable(expected_type, &f_type)
                             && !self.speculating
@@ -1038,6 +1068,7 @@ impl<'a> TypeChecker<'a> {
                             ));
                         }
                     }
+                    self.end_operand_borrows(operand_borrows);
                     if check_overlap {
                         Self::add_held_borrows(&mut borrows, &held, &snapshots);
                         let what = if base_name.as_ref().starts_with("Tuple") {

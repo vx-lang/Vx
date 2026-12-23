@@ -1,0 +1,27 @@
+// RUN: not vxc -O2 --package vx_pqc=packages/vx_pqc %s --run 2>&1 | FileCheck %s
+//
+// `check` of `vx_pqc::fn_dsa_check` takes c and h with coefficients below q = 12289, as
+// `hash_to_point` and `decode_public_key` make them. Here a coefficient of h is q, so the program
+// stops.
+//
+// CHECK: FN-DSA: a coefficient of c or h is not below q
+
+import std::vec;
+import vx_pqc::fn_dsa_check;
+
+fn main() -> i32 {
+  let p = FnDsa::fn_dsa_512();
+  let mut c = Vec<u32>::new();
+  let mut s2 = Vec<i16>::new();
+  let mut h = Vec<u32>::new();
+  for _ in 0..512 {
+    c.push(1u32);
+    s2.push(0i16);
+    h.push(0u32);
+  }
+  h[511] = 12289u32;
+  if p.check(&c, &s2, &h) {
+    println!("valid");
+  }
+  return 0;
+}

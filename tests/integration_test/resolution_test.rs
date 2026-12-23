@@ -397,6 +397,7 @@ fn test_local_name_resolution() -> Result<(), String> {
             fields: vec![],
             invariants: vec![],
             visibility: vxc::gid::Visibility::Public,
+            field_levels: vec![],
             place: Default::default(),
             doc_comment: None,
         }],
@@ -405,6 +406,7 @@ fn test_local_name_resolution() -> Result<(), String> {
         impls: vec![],
         macros: vec![],
         functions: vec![Function {
+            locals: Vec::new(),
             is_unsafe: false,
             visibility: vxc::gid::Visibility::Private,
             exported: false,
@@ -482,6 +484,7 @@ fn test_unresolved_symbol_remains_none() -> Result<(), String> {
         impls: vec![],
         macros: vec![],
         functions: vec![Function {
+            locals: Vec::new(),
             is_unsafe: false,
             visibility: vxc::gid::Visibility::Private,
             exported: false,
@@ -544,6 +547,7 @@ fn test_nested_type_resolution() -> Result<(), String> {
             fields: vec![],
             invariants: vec![],
             visibility: vxc::gid::Visibility::Public,
+            field_levels: vec![],
             place: Default::default(),
             doc_comment: None,
         }],
@@ -552,6 +556,7 @@ fn test_nested_type_resolution() -> Result<(), String> {
         impls: vec![],
         macros: vec![],
         functions: vec![Function {
+            locals: Vec::new(),
             is_unsafe: false,
             visibility: vxc::gid::Visibility::Private,
             exported: false,
@@ -627,6 +632,7 @@ fn test_expr_and_stmt_resolution() -> Result<(), String> {
             fields: vec![],
             invariants: vec![],
             visibility: vxc::gid::Visibility::Public,
+            field_levels: vec![],
             place: Default::default(),
             doc_comment: None,
         }],
@@ -635,6 +641,7 @@ fn test_expr_and_stmt_resolution() -> Result<(), String> {
         impls: vec![],
         macros: vec![],
         functions: vec![Function {
+            locals: Vec::new(),
             is_unsafe: false,
             visibility: vxc::gid::Visibility::Private,
             exported: false,
@@ -650,6 +657,7 @@ fn test_expr_and_stmt_resolution() -> Result<(), String> {
             where_transfers: Vec::new(),
             // let c: Config = ...;
             body: vec![Statement::LetDecl(LetDeclStmt {
+                local: None,
                 name: "c".into(),
                 is_mut: false,
                 ty_ann: Some(Type::Struct("Config".into(), None)),

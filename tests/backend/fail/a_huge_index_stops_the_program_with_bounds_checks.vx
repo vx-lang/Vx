@@ -1,0 +1,78 @@
+//===- a_huge_index_stops_the_program_with_bounds_checks.vx ---*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `q` has 6 rows of 4 elements, and `big` is 2^62. Row `big` starts `big * 4` elements after
+// row 0. In 64 bits, that number wraps to 0. With `-fbounds-checks`, each program below stops
+// with an error, also in a parallel compile (`-j 2`), and does not use row 0 in place of row
+// `big`:
+//
+// - row.vx reads `q[big]`.
+// - start.vx reads the range `q[big..big + 1]`.
+// - end.vx reads row 1000 of the range `q[1..big + 1]`, which is past the last row of `q`.
+//
+// Default code generator only for the ranges: the legacy one refuses a range index with an error
+// message.
+//
+// REQUIRES: flat-codegen
+// RUN: split-file %s %t
+// RUN: not vxc %t/row.vx -fbounds-checks 2>&1 | FileCheck %s
+// RUN: not vxc %t/row.vx -fbounds-checks -O2 2>&1 | FileCheck %s
+// RUN: not vxc %t/row.vx -fbounds-checks --legacy-codegen 2>&1 | FileCheck %s
+// RUN: not vxc %t/start.vx -fbounds-checks 2>&1 | FileCheck %s
+// RUN: not vxc %t/start.vx -fbounds-checks -O2 2>&1 | FileCheck %s
+// RUN: not vxc %t/start.vx -fbounds-checks -j 2 2>&1 | FileCheck %s
+// RUN: not vxc %t/end.vx -fbounds-checks 2>&1 | FileCheck %s
+// RUN: not vxc %t/end.vx -fbounds-checks -O2 2>&1 | FileCheck %s
+//
+// CHECK: {{^}}q[0][0]: 77{{$}}
+// CHECK-NEXT: {{^}}index out of bounds: an index is outside the shape of the tensor{{$}}
+// CHECK-NOT: big
+
+//--- row.vx
+fn first(q : &Tensor<i32, [6, 4]>, i : i64) -> i32 {
+  let r = q[i];
+  return r[0];
+}
+
+fn main() -> i32 {
+  let mut q = Tensor<i32, [6, 4]>::fill(5);
+  q[0][0] = 77;
+  println!("q[0][0]: {}", first(&q, 0));
+  let big = 4611686018427387904;
+  println!("q[big][0]: {}", first(&q, big));
+  return 0;
+}
+
+//--- start.vx
+fn first(q : &Tensor<i32, [6, 4]>, a : i64, b : i64) -> i32 {
+  let r = q[a..b];
+  return r[0][0];
+}
+
+fn main() -> i32 {
+  let mut q = Tensor<i32, [6, 4]>::fill(5);
+  q[0][0] = 77;
+  println!("q[0][0]: {}", first(&q, 0, 1));
+  let big = 4611686018427387904;
+  println!("q[big..big + 1][0][0]: {}", first(&q, big, big + 1));
+  return 0;
+}
+
+//--- end.vx
+fn read(q : &Tensor<i32, [6, 4]>, a : i64, b : i64, i : i64) -> i32 {
+  let r = q[a..b];
+  return r[i][0];
+}
+
+fn main() -> i32 {
+  let mut q = Tensor<i32, [6, 4]>::fill(5);
+  q[0][0] = 77;
+  println!("q[0][0]: {}", read(&q, 0, 1, 0));
+  let big = 4611686018427387904;
+  println!("q[1..big + 1][1000][0]: {}", read(&q, 1, big + 1, 1000));
+  return 0;
+}

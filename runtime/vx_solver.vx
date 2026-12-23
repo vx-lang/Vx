@@ -50,7 +50,7 @@ extern fn vx_solver_run(h : *mut Handle, text : *const u8, len : i64) -> i64 {
 /// `h`.
 extern fn vx_solver_output(h : *mut Handle) -> *const u8 {
   let handle = unsafe { &*h };
-  return handle.out.as_mut_ptr() as *const u8;
+  return handle.out.as_ptr();
 }
 
 /// Frees session `h`, which `vx_solver_new` gave.

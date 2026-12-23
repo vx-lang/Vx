@@ -106,40 +106,36 @@ pub enum TryRecvError {
 
 /// The value that `select` received, and the index of its channel in the list.
 pub struct Selected<T> {
-  index : i32,
-  value : T,
+  pub get index : i32,
+  pub get value : T,
 }
 
 /// A `send` that did not send. It gives the value back.
 pub struct SendError<T> {
-  value : T,
+  pub get pkg set value : T,
   // True when the `tasks` block of this task was cancelled.
-  cancelled : bool,
+  pub get pkg set cancelled : bool,
   // True when the time limit of `send_for` ran out. When both are false, the `Receiver` was
   // dropped.
-  timed_out : bool,
+  pub get pkg set timed_out : bool,
 }
 
 /// The end of a channel that sends. Clone it to send from many tasks.
 pub struct Sender<T> {
-  words : *mut AtomicI64,
-  data : *mut T,
+  pkg get words : *mut AtomicI64,
+  pkg get data : *mut T,
   cap : i64,
   // The line that made the channel, for the deadlock report.
   made : Location,
-
-  invariant true,
 }
 
 /// The end of a channel that receives. A channel has one.
 pub struct Receiver<T> {
-  words : *mut AtomicI64,
-  data : *mut T,
-  cap : i64,
+  pub get words : *mut AtomicI64,
+  pkg get data : *mut T,
+  pkg get cap : i64,
   // The line that made the channel, for the deadlock report.
-  made : Location,
-
-  invariant true,
+  pkg get made : Location,
 }
 
 // The ends move values of `T` between tasks, so they can move to another task when `T` can.

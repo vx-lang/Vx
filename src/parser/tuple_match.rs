@@ -41,6 +41,7 @@ impl<'a> Parser<'a> {
             let temp = format!("$match{}", self.tuple_lets);
             self.tuple_lets += 1;
             self.prefix_stmts.push(Statement::LetDecl(LetDeclStmt {
+                local: None,
                 name: temp.clone().into(),
                 is_mut: false,
                 ty_ann: None,
@@ -156,7 +157,8 @@ impl<'a> Parser<'a> {
             }
             Pattern::Wildcard => {}
             Pattern::Literal(lit) => steps.push(Step::Test(equals(value, lit))),
-            Pattern::Identifier(name) => binds.push(Statement::LetDecl(LetDeclStmt {
+            Pattern::Identifier(name, _) => binds.push(Statement::LetDecl(LetDeclStmt {
+                local: None,
                 name: name.clone(),
                 is_mut: false,
                 ty_ann: None,
@@ -177,14 +179,14 @@ impl<'a> Parser<'a> {
                         .iter()
                         .map(|p| match p {
                             Pattern::Wildcard => Pattern::Wildcard,
-                            Pattern::Identifier(_) => p.clone(),
+                            Pattern::Identifier(_, _) => p.clone(),
                             // Keep tuple payload bindings for the checker and code generators.
                             Pattern::Tuple(_) => p.clone(),
                             _ => {
                                 let temp = format!("$payload{}", self.tuple_lets);
                                 self.tuple_lets += 1;
                                 self.arm_steps(p, &identifier(&temp), &mut then, binds);
-                                Pattern::Identifier(temp.into())
+                                Pattern::Identifier(temp.into(), None)
                             }
                         })
                         .collect()
@@ -365,6 +367,7 @@ pub(crate) fn has_elements(n: usize, value: &Expr, span: Span) -> Expr {
 
 fn identifier(name: &str) -> Expr {
     Expr::Identifier(IdentifierExpr {
+        local: None,
         name: name.into(),
         span: Span::default(),
     })

@@ -2035,7 +2035,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
 
     fn pattern_matches(pattern: &Pattern, value: &Value) -> Option<bool> {
         match pattern {
-            Pattern::Wildcard | Pattern::Identifier(_) => Some(true),
+            Pattern::Wildcard | Pattern::Identifier(_, _) => Some(true),
             Pattern::Literal(lit) => Self::literal_matches(lit, value),
             Pattern::EnumVariant { .. } | Pattern::Tuple(_) => Some(false),
         }
@@ -2079,7 +2079,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
 
     fn bind_pattern_facts(&mut self, pattern: &Pattern, facts: &ComptimeValueFacts) {
         match pattern {
-            Pattern::Identifier(name) => {
+            Pattern::Identifier(name, _) => {
                 self.context.declare(name.clone(), facts.clone());
                 // An unknown component still shadows a concrete value of the same name.
                 self.env.insert(
@@ -2110,7 +2110,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
 
     fn pattern_binding_names(pattern: &Pattern, names: &mut Vec<Symbol>) {
         match pattern {
-            Pattern::Identifier(name) => names.push(name.clone()),
+            Pattern::Identifier(name, _) => names.push(name.clone()),
             Pattern::EnumVariant {
                 payload: Some(payloads),
                 ..
@@ -2130,7 +2130,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
         match pattern {
             // A selected identifier arm binds the scrutinee itself. Retaining only its facts
             // made `match 2 { value => value + 1 }` lose the concrete `2` before the arm ran.
-            Pattern::Identifier(name) => {
+            Pattern::Identifier(name, _) => {
                 self.context.declare(name.clone(), value.facts.clone());
                 self.env.insert(name.clone(), value.clone());
             }
@@ -2996,8 +2996,11 @@ mod tests {
             ..Default::default()
         };
         let pattern = Pattern::Tuple(vec![
-            Pattern::Tuple(vec![Pattern::Identifier("a".into()), Pattern::Wildcard]),
-            Pattern::Identifier("b".into()),
+            Pattern::Tuple(vec![
+                Pattern::Identifier("a".into(), None),
+                Pattern::Wildcard,
+            ]),
+            Pattern::Identifier("b".into(), None),
         ]);
         interpreter
             .env

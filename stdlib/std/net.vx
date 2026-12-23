@@ -28,6 +28,7 @@ import core::result;
 import std::string;
 import std::sync::select;
 import std::vec;
+import core::marker;
 
 extern {
   /// The Rust core behind `lookup`.
@@ -99,13 +100,16 @@ extern {
 /// make a `Network`, and a program gets one in its `Root` (`std::root`). A function that gets a
 /// `&Network` uses it during the call and cannot keep it.
 pub struct Network {
-  invariant true,
+  // No other file can set this field, so no other file can make a `Network`.
+  private : PhantomData<Network>,
 }
 
 /// The network right of the program, for `std::root`. Only `std` can call it, because a second
 /// `Network` gives the right to code that did not get it.
 pkg unsafe fn network_of_the_program() -> Network {
-  return Network {};
+  return Network {
+    private : PhantomData<Network> {}
+  };
 }
 
 /// Why a network call did not work.
@@ -175,8 +179,6 @@ pub fn count_or_error(status : i32, count : u64) -> Result<u64, NetError> {
 /// A NUL-terminated copy of an address, for the Rust core. A drop releases it.
 struct CAddress {
   ptr : *const i8,
-
-  invariant true,
 }
 
 impl CAddress {
@@ -202,7 +204,7 @@ impl Drop for CAddress {
 
 /// An IP address: 4 bytes for IPv4, or 16 bytes for IPv6, in network order.
 pub struct IpAddress {
-  bytes : Vec<u8>,
+  pub get bytes : Vec<u8>,
 }
 
 impl IpAddress {
@@ -224,7 +226,7 @@ pub fn lookup(_network : &Network, host : &String) -> Result<Vec<IpAddress>, Net
   let c_host = CAddress::of(host)?;
   // Each address takes one byte for its length and at most 16 for its bytes.
   let cap = LOOKUP_LIMIT * 17;
-  let buffer = unsafe { Vec<u8>::zeroed(cap) };
+  let mut buffer = unsafe { Vec<u8>::zeroed(cap) };
   let mut count : u64 = 0;
   let status = unsafe {
     vx_net_lookup_host(c_host.ptr, buffer.as_mut_ptr(), cap as u64, (&mut count) as *mut u64)
@@ -253,7 +255,7 @@ const ADDRESS_LIMIT : i32 = 64;
 
 /// The local address of the socket at `ptr`, or the address of its peer when `peer` is set.
 fn socket_address(ptr : *mut i8, peer : bool) -> Result<String, NetError> {
-  let buffer = unsafe { Vec<u8>::zeroed(ADDRESS_LIMIT) };
+  let mut buffer = unsafe { Vec<u8>::zeroed(ADDRESS_LIMIT) };
   let mut len : u64 = 0;
   let mut status = 0;
   if peer {
@@ -277,11 +279,11 @@ fn socket_address(ptr : *mut i8, peer : bool) -> Result<String, NetError> {
 
 /// Why a connect did not work, and the local address that the system gave the socket for it.
 pub struct ConnectFailure {
-  error : NetError,
+  pub get error : NetError,
   // The local address, written as `TcpStream::local_addr` writes it, such as `127.0.0.1:43210`.
   // It is empty when the connect failed before the socket had an address, for example at a
   // failed bind.
-  local : String,
+  pub get local : String,
 }
 
 /// The text of the first `len` bytes of `buffer`.
@@ -302,7 +304,7 @@ unsafe fn try_connect_c_str(c_addr : *const i8, c_device : *const i8, c_local : 
 -> Result<TcpStream, ConnectFailure> {
   let mut ptr : *mut i8 = unsafe { 0 as *mut i8 };
   let mut bind_errno : i32 = 0;
-  let buffer = unsafe { Vec<u8>::zeroed(ADDRESS_LIMIT) };
+  let mut buffer = unsafe { Vec<u8>::zeroed(ADDRESS_LIMIT) };
   let mut len : u64 = 0;
   let mut status : i32 = 0;
   if is_null(c_device) {
@@ -349,8 +351,6 @@ fn failure_before_a_socket(error : NetError) -> Result<TcpStream, ConnectFailure
 /// Closed when it is dropped.
 pub struct TcpStream {
   ptr : *mut i8,
-
-  invariant true,
 }
 
 // The handle may move to another task. It is not `Sync`, because each method takes
@@ -570,7 +570,7 @@ impl TcpStream {
   /// `write_all` writes them all.
   pub fn write(self : &mut TcpStream, buffer : &Vec<u8>) -> Result<u64, NetError> {
     let len = buffer.len() as u64;
-    return unsafe { self.write_raw(buffer.as_mut_ptr() as *const u8, len) };
+    return unsafe { self.write_raw(buffer.as_ptr(), len) };
   }
 
   /// Fill all of `buffer`, in as many reads as it takes, and give its length. When the peer
@@ -583,9 +583,7 @@ impl TcpStream {
   /// Write all of `buffer`, in as many writes as it takes, and give its length.
   pub fn write_all(self : &mut TcpStream, buffer : &Vec<u8>) -> Result<u64, NetError> {
     let len = buffer.len() as u64;
-    return unsafe {
-      self.write_all_raw(buffer.as_mut_ptr() as *const u8, len)
-    };
+    return unsafe { self.write_all_raw(buffer.as_ptr(), len) };
   }
 
   /// The file descriptor of the socket, for code that runs a protocol on it, such as TLS. The
@@ -620,8 +618,6 @@ impl Drop for TcpStream {
 /// A bound UDP socket, held by the Rust core behind an opaque pointer.
 pub struct UdpSocket {
   ptr : *mut i8,
-
-  invariant true,
 }
 
 // The handle may move to another task. It is not `Sync`, because each method takes
@@ -688,9 +684,7 @@ impl UdpSocket {
   -> Result<u64, NetError> {
     let len = buffer.len() as u64;
     let c_addr = CAddress::of(addr)?;
-    return unsafe {
-      self.send_to_raw(buffer.as_mut_ptr() as *const u8, len, c_addr.ptr)
-    };
+    return unsafe { self.send_to_raw(buffer.as_ptr(), len, c_addr.ptr) };
   }
 }
 
@@ -719,8 +713,6 @@ impl Drop for UdpSocket {
 /// A listening TCP socket, held by the Rust core behind an opaque pointer.
 pub struct TcpListener {
   ptr : *mut i8,
-
-  invariant true,
 }
 
 // The handle may move to another task. It is not `Sync`, because each method takes
@@ -825,7 +817,7 @@ impl TcpBufReader {
     if n > len {
       n = len;
     }
-    let from = add(self.buffer.as_mut_ptr() as *const u8, self.start as usize);
+    let from = add(self.buffer.as_ptr(), self.start as usize);
     unsafe { copy_nonoverlapping(from, to, n as usize); }
     self.start = self.start + (n as i32);
     return n;
@@ -873,7 +865,7 @@ impl TcpBufReader {
         self.start = 0;
         self.end = n as i32;
       }
-      let data = self.buffer.as_mut_ptr() as *const u8;
+      let data = self.buffer.as_ptr();
       let mut stop = self.start;
       while stop < self.end && !found {
         found = unsafe { data[stop] } == 10u8;
@@ -937,9 +929,7 @@ impl TcpBufWriter {
       return self.stream.write_all(bytes);
     }
     let to = add_mut(self.buffer.as_mut_ptr(), self.used as usize);
-    unsafe {
-      copy_nonoverlapping(bytes.as_mut_ptr() as *const u8, to, n as usize);
-    }
+    unsafe { copy_nonoverlapping(bytes.as_ptr(), to, n as usize); }
     self.used = self.used + n;
     return Result<u64, NetError>::Ok(n as u64);
   }
@@ -949,9 +939,7 @@ impl TcpBufWriter {
   pub fn flush(self : &mut TcpBufWriter) -> Result<u64, NetError> {
     let len = self.used as u64;
     self.used = 0;
-    return unsafe {
-      self.stream.write_all_raw(self.buffer.as_mut_ptr() as *const u8, len)
-    };
+    return unsafe { self.stream.write_all_raw(self.buffer.as_ptr(), len) };
   }
 }
 
@@ -967,8 +955,6 @@ impl Drop for TcpBufWriter {
 /// address is the path of a socket file. Closed when it is dropped.
 pub struct UnixStream {
   ptr : *mut i8,
-
-  invariant true,
 }
 
 // The handle may move to another task, as a `TcpStream` may.
@@ -1008,7 +994,7 @@ impl UnixStream {
   /// `write_all` writes them all.
   pub fn write(self : &mut UnixStream, buffer : &Vec<u8>) -> Result<u64, NetError> {
     let len = buffer.len() as u64;
-    let p = buffer.as_mut_ptr() as *const u8;
+    let p = buffer.as_ptr();
     let mut count : u64 = 0;
     let status = unsafe {
       vx_unix_stream_write(self.ptr, p, len, (&mut count) as *mut u64)
@@ -1041,7 +1027,7 @@ impl UnixStream {
   /// takes 0 bytes gives `Reset`.
   pub fn write_all(self : &mut UnixStream, buffer : &Vec<u8>) -> Result<u64, NetError> {
     let len = buffer.len() as u64;
-    let p = buffer.as_mut_ptr() as *const u8;
+    let p = buffer.as_ptr();
     let mut done : u64 = 0;
     while done < len {
       let mut count : u64 = 0;
@@ -1090,8 +1076,6 @@ impl Drop for UnixStream {
 /// pointer. Closed when it is dropped. The socket file stays after the drop.
 pub struct UnixListener {
   ptr : *mut i8,
-
-  invariant true,
 }
 
 unsafe impl Send for UnixListener {}

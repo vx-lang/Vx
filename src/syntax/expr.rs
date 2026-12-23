@@ -108,14 +108,27 @@ impl UnaryOp {
     }
 }
 
-#[derive(Debug, PartialEq, Clone)]
+#[derive(Debug, Clone)]
 pub struct IdentifierExpr {
     pub name: Symbol,
     pub span: Span,
+    /// The local variable that the name refers to. `None` for a name that is not a local, such
+    /// as a function or a const, and for a use that a pass wrote with no ID.
+    pub local: Option<LocalId>,
 }
 impl IdentifierExpr {
     pub fn new(name: Symbol, span: Span) -> Self {
-        Self { name, span }
+        Self {
+            name,
+            span,
+            local: None,
+        }
+    }
+}
+// Not by `local` yet: the checker still writes uses of a local with no ID.
+impl PartialEq for IdentifierExpr {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && self.span == other.span
     }
 }
 
@@ -969,13 +982,13 @@ pub fn statement_always_exits(stmt: &Statement, never: &dyn Fn(&str) -> bool) ->
 /// arm.
 pub fn arms_cover_every_value(arms: &[MatchArm]) -> bool {
     let takes_every_value =
-        |arm: &MatchArm| matches!(arm.pattern, Pattern::Wildcard | Pattern::Identifier(_));
+        |arm: &MatchArm| matches!(arm.pattern, Pattern::Wildcard | Pattern::Identifier(_, _));
     let checked_by_the_type_checker = |arm: &MatchArm| match &arm.pattern {
         Pattern::EnumVariant { .. } => true,
         Pattern::Literal(lit) => {
             matches!(&**lit, Expr::Identifier(id) if matches!(id.name.as_ref(), "true" | "false"))
         }
-        Pattern::Wildcard | Pattern::Identifier(_) | Pattern::Tuple(_) => false,
+        Pattern::Wildcard | Pattern::Identifier(_, _) | Pattern::Tuple(_) => false,
     };
     !arms.is_empty()
         && (arms.iter().any(takes_every_value) || arms.iter().all(checked_by_the_type_checker))
@@ -1295,7 +1308,8 @@ impl RangeExpr {
 pub enum Pattern {
     Wildcard,
     Literal(Box<Expr>), // e.g. Number, StringLiteral
-    Identifier(Symbol),
+    /// A name that binds the value, and the local that it declares.
+    Identifier(Symbol, Option<LocalId>),
     /// A tuple's elements, kept as patterns for type checking and field bindings.
     Tuple(Vec<Pattern>),
     /// `Option<i32>::Some(x)`: a variant, and the patterns of its payload.
@@ -1314,7 +1328,7 @@ impl Pattern {
     /// The checker still has to validate the tuple's type and arity.
     pub fn is_binding_pattern(&self) -> bool {
         match self {
-            Self::Identifier(_) | Self::Wildcard => true,
+            Self::Identifier(_, _) | Self::Wildcard => true,
             Self::Tuple(parts) => parts.iter().all(Self::is_binding_pattern),
             Self::Literal(_) | Self::EnumVariant { .. } => false,
         }
@@ -1378,6 +1392,9 @@ impl VecMacroExpr {
 #[derive(Debug, PartialEq, Clone)]
 pub struct ClosureExpr {
     pub params: Vec<(Symbol, Type)>,
+    /// The local that each parameter declares, in the numbering of the enclosing function.
+    /// Empty when no pass numbered the locals.
+    pub param_locals: Vec<LocalId>,
     pub body: Box<Expr>,
     pub captures: Vec<(Symbol, Type)>,
     pub ret_ty: Option<Type>,
@@ -1387,6 +1404,7 @@ impl ClosureExpr {
     pub fn new(params: Vec<(Symbol, Type)>, body: Box<Expr>, span: Span) -> Self {
         Self {
             params,
+            param_locals: Vec::new(),
             body,
             captures: Vec::new(),
             ret_ty: None,
@@ -1707,17 +1725,33 @@ pub fn matmul_operand_root(e: &Expr) -> Option<&Symbol> {
     }
 }
 
-/// The locals in `stmts` whose address is taken with `&x` or `&mut x`.
-pub fn locals_with_address_taken(stmts: &[Statement]) -> std::collections::HashSet<Symbol> {
-    let mut names = std::collections::HashSet::new();
+/// The locals in `stmts` whose address is taken with `&x` or `&mut x`. A use with no ID counts
+/// for each local of its name in `locals`.
+pub fn locals_with_address_taken(
+    locals: &[LocalInfo],
+    stmts: &[Statement],
+) -> std::collections::HashSet<LocalId> {
+    let mut taken = std::collections::HashSet::new();
     visit_exprs(stmts, &mut |e| {
-        if let Expr::Borrow(b) = e {
-            if let Expr::Identifier(id) = &*b.expr {
-                names.insert(id.name.clone());
+        let Expr::Borrow(b) = e else {
+            return;
+        };
+        let Expr::Identifier(id) = &*b.expr else {
+            return;
+        };
+        match id.local {
+            Some(local) => {
+                taken.insert(local);
             }
+            None => taken.extend(
+                (0u32..)
+                    .zip(locals)
+                    .filter(|(_, l)| l.name == id.name)
+                    .map(|(i, _)| LocalId(i)),
+            ),
         }
     });
-    names
+    taken
 }
 
 /// The start of the name of the `let` that the parser adds for the sum in `let r = (v + w)[1]`.
@@ -2369,6 +2403,7 @@ impl Expr {
                             });
                         } else {
                             return Expr::Identifier(syntax::IdentifierExpr {
+                                local: None,
                                 name: val_str.clone(),
                                 span: id.span,
                             });
@@ -2397,6 +2432,7 @@ impl Expr {
                 span: e.span,
             }),
             Expr::Closure(e) => Expr::Closure(ClosureExpr {
+                param_locals: e.param_locals.clone(),
                 params: e
                     .params
                     .iter()

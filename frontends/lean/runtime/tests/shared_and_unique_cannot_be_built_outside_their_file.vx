@@ -5,9 +5,10 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// Only `shared.vx` can build a `Shared` or a `Unique` from its fields. Otherwise safe code could
-// copy the block of a `Shared` into a second owner and leave the count at 1. Then both drops would
-// free the block. A copy into a `Unique` would give `&mut` to a value that others share.
+// The fields of `Shared` and `Unique` are private, so only `shared.vx` can build one or read its
+// block. Otherwise safe code could copy the block of a `Shared` into a second owner and leave the
+// count at 1. Then both drops would free the block. A copy into a `Unique` would give `&mut` to a
+// value that others share.
 import core::marker;
 import lean_trusted::shared;
 
@@ -23,5 +24,5 @@ fn main() -> i32 {
   return 0;
 }
 
-// ERROR: `Shared` has an invariant, so only code in `shared.vx` can build it from its fields
-// ERROR: `Unique` has an invariant, so only code in `shared.vx` can build it from its fields
+// ERROR: this struct literal sets the field `block` of `Shared`. The field is private in `shared.vx`
+// ERROR: this struct literal sets the field `block` of `Unique`. The field is private in `shared.vx`

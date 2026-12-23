@@ -132,7 +132,14 @@ fn run_frontend(
     // than inferring it from a plateau.
     let modules = crate::intern_mode::timed("parse", || parse_phase(file_paths, sched))?;
     // Every file here was named by the caller, so every file's diagnostics are its concern.
-    let frontend = run_frontend_on(modules, sched, intern_mode, false, Reported::EveryModule)?;
+    let frontend = run_frontend_on(
+        modules,
+        sched,
+        intern_mode,
+        false,
+        false,
+        Reported::EveryModule,
+    )?;
     // Nothing declines on this path, so there is no second compile to print them again.
     report_warnings(&frontend.warnings);
     Ok(frontend)
@@ -146,6 +153,7 @@ fn run_frontend_on(
     sched: Schedule,
     intern_mode: crate::intern_mode::InternMode,
     auto_schedule_levels: bool,
+    bounds_checks: bool,
     reported: Reported,
 ) -> Result<Frontend, PipelineError> {
     use crate::intern_mode::timed;
@@ -189,7 +197,8 @@ fn run_frontend_on(
     let session = std::sync::Arc::new(
         GlobalSession::with_registry(1, registry)
             .in_intern_mode(intern_mode)
-            .auto_schedule_levels(auto_schedule_levels),
+            .auto_schedule_levels(auto_schedule_levels)
+            .bounds_checks(bounds_checks),
     );
     #[cfg(debug_assertions)]
     verify_phase_2_registry(&session.registry);
@@ -290,6 +299,7 @@ pub fn compile_pipeline(file_paths: &[String]) -> Result<(), PipelineError> {
         epoch: 2,
         intern_mode: session.intern_mode,
         auto_schedule_levels: session.auto_schedule_levels,
+        bounds_checks: session.bounds_checks,
         registry: session.registry.clone(),
         slow_path_arena: std::sync::Arc::new(merged_slow),
         generics_arena: std::sync::Arc::new(merged_gen),
@@ -393,7 +403,14 @@ pub fn compile_pipeline_mlir_in(
     intern_mode: crate::intern_mode::InternMode,
 ) -> Result<Option<String>, PipelineError> {
     let modules = crate::intern_mode::timed("parse", || parse_phase(file_paths, sched))?;
-    compile_modules_mlir_in(modules, sched, intern_mode, false, Reported::EveryModule)
+    compile_modules_mlir_in(
+        modules,
+        sched,
+        intern_mode,
+        false,
+        false,
+        Reported::EveryModule,
+    )
 }
 
 /// [`compile_pipeline_mlir_in`] for modules a caller has already parsed and not yet expanded:
@@ -404,6 +421,7 @@ pub fn compile_modules_mlir_in(
     sched: Schedule,
     intern_mode: crate::intern_mode::InternMode,
     auto_schedule_levels: bool,
+    bounds_checks: bool,
     reported: Reported,
 ) -> Result<Option<String>, PipelineError> {
     let Frontend {
@@ -416,7 +434,14 @@ pub fn compile_modules_mlir_in(
         warnings,
         type_streams,
         merged_arenas,
-    } = run_frontend_on(modules, sched, intern_mode, auto_schedule_levels, reported)?;
+    } = run_frontend_on(
+        modules,
+        sched,
+        intern_mode,
+        auto_schedule_levels,
+        bounds_checks,
+        reported,
+    )?;
     let text = crate::intern_mode::timed("codegen", || {
         codegen_mlir_phase(
             &modules,
@@ -969,6 +994,13 @@ pub fn build_frozen_registry_with(
                     .enum_variants
                     .entry(e.name.clone())
                     .or_insert(variants);
+                registry
+                    .enum_levels
+                    .entry(e.name.clone())
+                    .or_insert(crate::registry::TypeLevel {
+                        visibility: e.visibility,
+                        file: e.place.file.as_ref().map(crate::registry::file_name_only),
+                    });
             }
         }
     }
@@ -986,6 +1018,51 @@ pub fn build_frozen_registry_with(
         .const_tables
         .sort_by(|a, b| a.name.as_ref().cmp(b.name.as_ref()));
 
+    // Each trait and each `const` with a number or `bool` type, for the interface file. A name
+    // that two modules declare differently is left out, as for the functions below.
+    let integers = crate::resolver::integer_const_values(modules);
+    let (mut ambiguous_traits, mut ambiguous_consts) = (Vec::new(), Vec::new());
+    for module in modules {
+        for t in &module.traits {
+            let sig = trait_sig_of(t);
+            if registry
+                .traits
+                .get(&t.name)
+                .is_some_and(|kept| *kept != sig)
+            {
+                ambiguous_traits.push(t.name.clone());
+            }
+            registry.traits.entry(t.name.clone()).or_insert(sig);
+        }
+        for c in &module.consts {
+            let crate::syntax::Type::Scalar(elem) = &c.ty else {
+                continue;
+            };
+            let sig = crate::registry::ConstSig {
+                level: crate::registry::TypeLevel {
+                    visibility: c.visibility,
+                    file: c.file.as_ref().map(crate::registry::file_name_only),
+                },
+                ty: elem.clone(),
+                value: const_value_literal(c, elem, &integers),
+            };
+            if registry
+                .consts
+                .get(&c.name)
+                .is_some_and(|kept| *kept != sig)
+            {
+                ambiguous_consts.push(c.name.clone());
+            }
+            registry.consts.entry(c.name.clone()).or_insert(sig);
+        }
+    }
+    for name in ambiguous_traits {
+        registry.traits.remove(&name);
+    }
+    for name in ambiguous_consts {
+        registry.consts.remove(&name);
+    }
+
     // Base struct field types, keyed by the struct's GID (#291), so the flat path can substitute a
     // monomorphized instance's type arguments into a generic field type and recover a pointer
     // field's pointee (`Vec<i32>`'s `data : *mut T` -> `*mut i32`) — the field AST types the frozen
@@ -1001,7 +1078,12 @@ pub fn build_frozen_registry_with(
                 gid,
                 crate::registry::StructFields {
                     generics: s.generics.iter().map(|g| g.name().into()).collect(),
+                    level: crate::registry::TypeLevel {
+                        visibility: s.visibility,
+                        file: s.place.file.as_ref().map(crate::registry::file_name_only),
+                    },
                     fields: s.fields.clone(),
+                    field_levels: s.field_levels.clone(),
                 },
             );
             if !s.invariants.is_empty() {
@@ -1097,6 +1179,11 @@ pub fn build_frozen_registry_with(
     // `(receiver GID, unmangled method name)`, so two impls of one trait for one type land on one
     // key with different GIDs and are dropped as ambiguous rather than overwriting each other.
     let mut ambiguous_methods = std::collections::HashSet::new();
+    let trait_levels: std::collections::HashMap<_, _> = modules
+        .iter()
+        .flat_map(|m| &m.traits)
+        .map(|t| (t.name.clone(), t.visibility))
+        .collect();
     for module in modules {
         let module_hash = crate::hash::compute_module_hash(&module.module_path);
         for imp in &module.impls {
@@ -1139,12 +1226,16 @@ pub fn build_frozen_registry_with(
                                     &m.return_type,
                                     &m.ensures,
                                 ),
-                                // A method of a trait impl has the level of the trait, and
-                                // each trait is public.
-                                visibility: if imp.trait_name.is_some() {
-                                    crate::gid::Visibility::Public
-                                } else {
-                                    m.visibility
+                                // A method of a trait impl has the lower level of the trait and
+                                // the impl. The checker does not yet refuse an impl of a trait
+                                // that no file declares, so such a trait counts as public.
+                                visibility: match &imp.trait_name {
+                                    Some(t) => trait_levels
+                                        .get(t)
+                                        .copied()
+                                        .unwrap_or(crate::gid::Visibility::Public)
+                                        .min(imp.visibility),
+                                    None => m.visibility,
                                 },
                                 file: m.file.as_ref().map(crate::registry::file_name_only),
                             },
@@ -1219,6 +1310,69 @@ fn epoch_2_registry(
         registry.fn_sigs.remove(&name);
     }
     registry
+}
+
+/// The level of `t` and the signature of each of its methods, for the interface file.
+fn trait_sig_of(t: &crate::syntax::TraitDecl) -> crate::registry::TraitSig {
+    crate::registry::TraitSig {
+        level: crate::registry::TypeLevel {
+            visibility: t.visibility,
+            file: t.place.file.as_ref().map(crate::registry::file_name_only),
+        },
+        sealed: t.sealed,
+        generics: t.generics.iter().map(|g| g.name().into()).collect(),
+        assoc_types: t.assoc_types.clone(),
+        methods: (t.methods.iter())
+            .map(|m| crate::registry::TraitMethodSig {
+                name: m.name.clone(),
+                params: m.params.iter().map(|(_, ty)| ty.clone()).collect(),
+                ret_ty: m.return_type.clone(),
+                has_default: m.default_body.is_some(),
+            })
+            .collect(),
+    }
+}
+
+/// The value of the `const` `c`, of the type `elem`, as a literal. An integer `const` can be
+/// arithmetic on literals and other `const`s. A float or a `bool` must be a literal.
+fn const_value_literal(
+    c: &crate::syntax::ConstDecl,
+    elem: &crate::syntax::ElementType,
+    integers: &std::collections::HashMap<crate::symbol::Symbol, i128>,
+) -> Result<crate::symbol::Symbol, String> {
+    use crate::syntax::{ElementType, Expr, UnaryOp};
+    if *elem == ElementType::Bool {
+        return match &c.expr {
+            Expr::Identifier(id) if matches!(id.name.as_ref(), "true" | "false") => {
+                Ok(id.name.clone())
+            }
+            _ => Err(
+                "the interface holds a `bool` `const` only when its value is `true` or `false`"
+                    .into(),
+            ),
+        };
+    }
+    const FLOAT: &str = "the interface holds a float `const` only when its value is a literal";
+    if elem.is_float() {
+        return match &c.expr {
+            Expr::Number(n) => Ok(n.value.clone()),
+            Expr::UnaryOp(u) if u.op == UnaryOp::Neg => match &*u.expr {
+                Expr::Number(n) => Ok(format!("-{}", n.value).into()),
+                _ => Err(FLOAT.into()),
+            },
+            _ => Err(FLOAT.into()),
+        };
+    }
+    if elem.int_bits().is_none() {
+        return Err(format!("its type `{elem}` is not a number or `bool`"));
+    }
+    (integers.get(&c.name))
+        .map(|v| v.to_string().into())
+        .ok_or_else(|| {
+            "its value is not arithmetic on whole numbers and other `const`s, or it does not fit \
+             its type"
+                .into()
+        })
 }
 
 /// The receiver GID for an `impl` target type, for the registry method table: a scalar's content-hash
@@ -1935,6 +2089,7 @@ fn epoch_2_session(
         epoch: 2,
         intern_mode: epoch_1.intern_mode,
         auto_schedule_levels: epoch_1.auto_schedule_levels,
+        bounds_checks: epoch_1.bounds_checks,
         registry: std::sync::Arc::new(epoch_2_registry(&epoch_1.registry, monomorphs)),
         slow_path_arena: std::sync::Arc::new(merged_slow),
         generics_arena: std::sync::Arc::new(merged_gen),
@@ -2114,6 +2269,7 @@ fn codegen_mlir_phase(
         local_devices,
         sched,
         false,
+        session2.bounds_checks,
     ) {
         Ok(text) => text,
         Err(crate::codegen::flat::ModuleEmitError::Declined(_)) => return Ok(None),
@@ -3475,7 +3631,7 @@ fn main() -> i32 { return 0; }
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let srcs = [
-            ("shapes.vx", "pub struct Point { x: i32, y: i32 }\n"),
+            ("shapes.vx", "pub struct Point { pub x: i32, pub y: i32 }\n"),
             (
                 "user.vx",
                 "import shapes::Point;\n\

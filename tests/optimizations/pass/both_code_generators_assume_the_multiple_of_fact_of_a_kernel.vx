@@ -7,11 +7,16 @@
 //===----------------------------------------------------------------------===//
 // A `requires n % 8 == 0` about the extent `?n` of a parameter becomes an `llvm.intr.assume`
 // inside the kernel: `(n & 7) == 0`. Both code generators write it, also for a tensor that
-// the kernel takes by reference. A kernel with no such `requires` gets no assume.
+// the kernel takes by reference. A kernel with no such `requires` gets no assume. Nor does a
+// kernel that reads another tensor after a `let` hides the parameter.
 //
 // RUN: vxc %s --host default --machine fleet/h100-sxm.vx --emit-mlir | FileCheck %s
 // RUN: vxc %s --legacy-codegen --host default --machine fleet/h100-sxm.vx --emit-mlir | FileCheck %s
 
+// CHECK-LABEL: func.func @write_rows_of_another_tensor(
+// CHECK:       vx.spawn
+// CHECK-NOT:   llvm.intr.assume
+// CHECK:       vx.yield
 // CHECK-LABEL: func.func @write_rows_of_a_multiple_of_8(
 // CHECK:       vx.spawn
 // CHECK:       %[[AXIS:c1[_0-9]*]] = arith.constant 1 : index
@@ -39,6 +44,21 @@ fn write_rows_with_no_fact(out : &mut Tensor<bf16, [?, ?n], Memory::HBM>, count 
 fn write_rows_of_a_multiple_of_8(out : &mut Tensor<bf16, [?, ?n], Memory::HBM>, count : i32) -> void
 requires n % 8 == 0
 {
+  spawn on(Topology::Device) {
+    for t in 0..count across blocks {
+      for r in 0..8 across lanes(32) {
+        out[t][r] = 1.0 as bf16;
+      }
+    }
+  }
+  return;
+}
+
+// The kernel writes `other`, and nothing says that its rows are a multiple of 8.
+fn write_rows_of_another_tensor(out : &mut Tensor<bf16, [?, ?n], Memory::HBM>, other : &mut Tensor<bf16, [?, ?], Memory::HBM>, count : i32) -> void
+requires n % 8 == 0
+{
+  let out = other;
   spawn on(Topology::Device) {
     for t in 0..count across blocks {
       for r in 0..8 across lanes(32) {

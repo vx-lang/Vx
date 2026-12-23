@@ -194,13 +194,13 @@ impl<'c> LowerToMelior<'c> for LetDeclStmt {
         block: melior::ir::BlockRef<'c, 'c>,
     ) -> Self::Output {
         let LetDeclStmt {
+            local,
             name,
             is_mut,
             ty_ann,
             expr,
             span: _,
         } = self;
-        gen.note_shadow(name.as_ref());
         // The initializer is expected to be the annotated type, or whatever it is. Not the
         // type the enclosing code expected: inside a statement `if`, that is "no value", and an
         // `if` initializer would then drop its value.
@@ -215,17 +215,17 @@ impl<'c> LowerToMelior<'c> for LetDeclStmt {
             },
             None => (val, ty),
         };
-        if let Expr::Closure(c) = expr {
-            let func_args = c.params.iter().map(|(_, t)| t.clone()).collect();
-            let ret_ty = c
-                .ret_ty
-                .clone()
-                .unwrap_or(syntax::Type::Scalar(syntax::ElementType::I32));
-            gen.ast_env.insert(
-                name.clone(),
-                syntax::Type::Closure(func_args, Box::new(ret_ty)),
-            );
-        }
+        let closure_ty = match expr {
+            Expr::Closure(c) => {
+                let func_args = c.params.iter().map(|(_, t)| t.clone()).collect();
+                let ret_ty = c
+                    .ret_ty
+                    .clone()
+                    .unwrap_or(syntax::Type::Scalar(syntax::ElementType::I32));
+                Some(syntax::Type::Closure(func_args, Box::new(ret_ty)))
+            }
+            _ => None,
+        };
         gen.expected_type = prev_expected;
 
         let ast_ty = ty_ann.clone().or_else(|| gen.infer_ast_type(expr));
@@ -252,15 +252,13 @@ impl<'c> LowerToMelior<'c> for LetDeclStmt {
         } else {
             (val, ty)
         };
-        if let Some(ref t) = ast_ty {
-            gen.ast_env.insert(name.to_string().into(), t.clone());
-        } else if !matches!(expr, Expr::Closure(_)) {
-            // The type of an earlier local of this name is not the type of this one. A closure
-            // has its type recorded above.
-            gen.ast_env.remove(name.as_ref());
+        // The initializer found the locals that the name found before the `let`.
+        let local = gen.declare(name, *local);
+        if let Some(t) = ast_ty.clone().or(closure_ty) {
+            gen.ast_env.insert(local, t);
         }
         if syntax::is_tensor_construction(expr) {
-            gen.owned_tensors.insert(name.to_string().into());
+            gen.owned_tensors.insert(local);
         }
 
         // A local declared `*mut T` holds a pointer, but `&mut x` on a scalar local lowers to
@@ -311,7 +309,7 @@ impl<'c> LowerToMelior<'c> for LetDeclStmt {
                     .add_operands(&[val, buffer])
                     .build()?;
                 block.append_operation(store);
-                gen.owned_tensors.insert(name.to_string().into());
+                gen.owned_tensors.insert(local);
                 (buffer, buffer_ty)
             }
             _ => (val, ty),
@@ -320,7 +318,7 @@ impl<'c> LowerToMelior<'c> for LetDeclStmt {
         // A borrowed value needs one address for all its borrows, so it lives in a slot as a
         // `let mut` does. Without one, each `&x` copied `x` to a new place.
         let borrowed_value =
-            gen.address_taken.contains(name) && !gen.is_memref(&ty) && ty != gen.ptr_ty;
+            gen.address_taken.contains(&local) && !gen.is_memref(&ty) && ty != gen.ptr_ty;
         if *is_mut || borrowed_value {
             // A borrowed value is never assigned, so a plain slot will do, and its address is
             // the bare pointer an `&T` parameter takes.
@@ -358,8 +356,8 @@ impl<'c> LowerToMelior<'c> for LetDeclStmt {
                     .build()?;
                 block.append_operation(store_op);
 
-                gen.env.insert(name.to_string().into(), (alloca_val, ty));
-                gen.allocs.insert(name.to_string());
+                gen.env.insert(local, (alloca_val, ty));
+                gen.allocs.insert(local);
             } else {
                 // `let mut r = &t` gets `t`'s cell. `r` gets a cell of its own that holds the
                 // same descriptor, so `r = &u` later does not change `t`.
@@ -393,9 +391,8 @@ impl<'c> LowerToMelior<'c> for LetDeclStmt {
                     .add_operands(&[val, alloca_val])
                     .build()?;
                 block.append_operation(store_op);
-                gen.env
-                    .insert(name.to_string().into(), (alloca_val, slot_ty));
-                gen.allocs.insert(name.to_string());
+                gen.env.insert(local, (alloca_val, slot_ty));
+                gen.allocs.insert(local);
             }
         } else {
             // A reference to a tensor is a cell that holds the descriptor. `let r = s.field` or a
@@ -430,9 +427,9 @@ impl<'c> LowerToMelior<'c> for LetDeclStmt {
             } else {
                 (val, ty)
             };
-            gen.env.insert(name.to_string().into(), (val, ty));
-            // A value, not a stack slot, even if an outer `let mut` of this name had one.
-            gen.allocs.remove(name.as_ref());
+            gen.env.insert(local, (val, ty));
+            // A value, not a stack slot, if the statement was lowered before.
+            gen.allocs.remove(&local);
         }
         Ok(Some(block))
     }
@@ -1051,15 +1048,15 @@ impl<'c> LowerToMelior<'c> for AssignStmt {
         }
 
         let mut expected_ty = None;
-        if let Expr::Identifier(IdentifierExpr { name, span: _ }) = lhs {
-            if let Some((_, mem_ty)) = gen.env.get(name) {
-                if is_any_memref(*mem_ty) {
+        if let Expr::Identifier(id) = lhs {
+            if let Some((_, mem_ty)) = gen.value_of(id) {
+                if is_any_memref(mem_ty) {
                     expected_ty = Some(
-                        one_value_memref_element(*mem_ty)
+                        one_value_memref_element(mem_ty)
                             .ok_or_else(|| LowerError::ParseType(mem_ty.to_string()))?,
                     );
                 } else {
-                    expected_ty = Some(*mem_ty);
+                    expected_ty = Some(mem_ty);
                 }
             }
         }
@@ -1163,8 +1160,9 @@ impl<'c> LowerToMelior<'c> for AssignStmt {
 
         // The old value's drops run now that the new value is computed, before it is stored.
         let block = gen.run_value_drops(block)?;
-        if let Expr::Identifier(IdentifierExpr { name, span: _ }) = lhs {
-            if let Some((mem_val, mem_ty)) = gen.env.get(name).cloned() {
+        if let Expr::Identifier(id) = lhs {
+            let local = gen.local_of(id);
+            if let Some((mem_val, mem_ty)) = gen.value_of(id) {
                 if is_any_memref(mem_ty) {
                     let mut store_val = rhs_val;
                     let inner_ty = one_value_memref_element(mem_ty)
@@ -1177,7 +1175,7 @@ impl<'c> LowerToMelior<'c> for AssignStmt {
                     // descriptor that it holds.
                     let mut rhs_ty = rhs_ty;
                     if matches!(
-                        gen.ast_env.get(name),
+                        gen.ast_type_of(id),
                         Some(syntax::Type::Borrow { inner, .. })
                             if matches!(**inner, syntax::Type::Tensor(..))
                     ) {
@@ -1200,7 +1198,7 @@ impl<'c> LowerToMelior<'c> for AssignStmt {
                         .add_operands(&[store_val, mem_val])
                         .build()?;
                     block.append_operation(store_op);
-                } else if gen.allocs.contains(name.as_ref()) {
+                } else if gen.in_a_slot(local) {
                     // `last = &x` into a slot that holds a bare pointer gives `x`'s memref.
                     let store_val = if rhs_ty != mem_ty {
                         gen.coerce_type(&block, rhs_val, rhs_ty, mem_ty)?
@@ -1211,8 +1209,8 @@ impl<'c> LowerToMelior<'c> for AssignStmt {
                         .add_operands(&[store_val, mem_val])
                         .build()?;
                     block.append_operation(store_op);
-                } else {
-                    gen.env.insert(name.to_string().into(), (rhs_val, rhs_ty));
+                } else if let Some(local) = local {
+                    gen.env.insert(local, (rhs_val, rhs_ty));
                 }
             }
         } else if let Expr::IndexAccess(syntax::IndexAccessExpr {
@@ -1371,11 +1369,8 @@ impl<'c> LowerToMelior<'c> for AssignStmt {
             span: _,
         }) = lhs
         {
-            if let Expr::Identifier(IdentifierExpr {
-                name: base_name,
-                span: _,
-            }) = &**base
-            {
+            if let Expr::Identifier(base_id) = &**base {
+                let base_local = gen.local_of(base_id);
                 let (base_val, base_ty, new_b) = gen.generate_expr(base, block)?;
                 let mut struct_ty = struct_ty.clone().or_else(|| {
                     crate::codegen::generator::llvm_struct_name(base_ty)
@@ -1387,7 +1382,7 @@ impl<'c> LowerToMelior<'c> for AssignStmt {
                 // bug that broke `Vec::push`'s `self.len = self.len + 1`). Recover it from the base's
                 // AST type.
                 if struct_ty.is_none() {
-                    if let Some(ast_ty) = gen.ast_env.get(base_name) {
+                    if let Some(ast_ty) = gen.ast_type_of(base_id) {
                         struct_ty = nominal_struct_name(ast_ty)
                             .map(|name| syntax::Type::Struct(name, None));
                     }
@@ -1486,7 +1481,7 @@ impl<'c> LowerToMelior<'c> for AssignStmt {
                                 let new_struct_val =
                                     new_b.append_operation(insert_op).result(0)?.into();
 
-                                if let Some((mem_val, mem_ty)) = gen.env.get(base_name).cloned() {
+                                if let Some((mem_val, mem_ty)) = gen.value_of(base_id) {
                                     if is_any_memref(mem_ty) {
                                         let store_op =
                                             OperationBuilder::new("memref.store", gen.loc())
@@ -1494,7 +1489,7 @@ impl<'c> LowerToMelior<'c> for AssignStmt {
                                                 .build()
                                                 .unwrap();
                                         new_b.append_operation(store_op);
-                                    } else if gen.allocs.contains(base_name.as_ref()) {
+                                    } else if gen.in_a_slot(base_local) {
                                         // A `let mut` struct lives behind a pointer. Store the
                                         // updated struct through it, as a plain `x = v` does;
                                         // replacing the pointer with the value made the next
@@ -1505,11 +1500,8 @@ impl<'c> LowerToMelior<'c> for AssignStmt {
                                                 .build()
                                                 .unwrap();
                                         new_b.append_operation(store_op);
-                                    } else {
-                                        gen.env.insert(
-                                            base_name.to_string().into(),
-                                            (new_struct_val, base_ty),
-                                        );
+                                    } else if let Some(local) = base_local {
+                                        gen.env.insert(local, (new_struct_val, base_ty));
                                     }
                                 }
                             }
@@ -1681,15 +1673,15 @@ impl<'c> LowerToMelior<'c> for CompoundAssignStmt {
             }
         };
 
-        if let Expr::Identifier(IdentifierExpr { name, span: _ }) = lhs {
-            if let Some((mem_val, mem_ty)) = gen.env.get(name).cloned() {
+        if let Expr::Identifier(id) = lhs {
+            if let (Some(local), Some((mem_val, mem_ty))) = (gen.local_of(id), gen.value_of(id)) {
                 if is_any_memref(mem_ty) {
                     let store_op = OperationBuilder::new("memref.store", gen.loc())
                         .add_operands(&[result_val, mem_val])
                         .build()?;
                     block.append_operation(store_op);
                 } else {
-                    gen.env.insert(name.to_string().into(), (result_val, ty));
+                    gen.env.insert(local, (result_val, ty));
                 }
                 return Ok(Some(block));
             }

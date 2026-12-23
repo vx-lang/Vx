@@ -782,6 +782,7 @@ impl CompilerDriver {
                 sched,
                 intern_mode,
                 self.options.auto_schedule_levels(),
+                self.options.bounds_checks(),
                 reported,
             )
             .map_err(|e| match e {
@@ -1207,10 +1208,13 @@ impl CompilerDriver {
     fn session_with_interfaces(
         interfaces: &[Vec<u8>],
         auto_schedule_levels: bool,
+        bounds_checks: bool,
     ) -> Result<std::sync::Arc<GlobalSession>, String> {
         if interfaces.is_empty() {
             return Ok(std::sync::Arc::new(
-                GlobalSession::new(1).auto_schedule_levels(auto_schedule_levels),
+                GlobalSession::new(1)
+                    .auto_schedule_levels(auto_schedule_levels)
+                    .bounds_checks(bounds_checks),
             ));
         }
         let load = |b: &[u8]| {
@@ -1226,7 +1230,9 @@ impl CompilerDriver {
             reg.merge_from(load(bytes)?);
         }
         Ok(std::sync::Arc::new(
-            GlobalSession::with_registry(1, reg).auto_schedule_levels(auto_schedule_levels),
+            GlobalSession::with_registry(1, reg)
+                .auto_schedule_levels(auto_schedule_levels)
+                .bounds_checks(bounds_checks),
         ))
     }
 
@@ -1322,7 +1328,8 @@ impl CompilerDriver {
 
     /// The enums of the loaded `.vxlib` files, as declarations the type checker can look up. A
     /// `.vxlib` is never parsed, so without these `Color::Green` is an unknown enum. A `.vxlib`
-    /// saves only enums whose variants hold no data.
+    /// saves only enums whose variants hold no data. The level of each enum stays in the
+    /// registry's `enum_levels`, where the check of names reads it.
     fn interface_enums(
         registry: &crate::registry::ImmutableGlobalRegistry,
         programs: &[crate::syntax::Program],
@@ -1386,8 +1393,11 @@ impl CompilerDriver {
         // Imported calls whose module resolved to a `.vxlib` (auto-loaded or `--link-interface`) are
         // never parsed; the session carries the merged interface registry so those calls resolve
         // against it. With no interfaces, an empty registry — the AST env resolves everything (#219).
-        let global_session =
-            Self::session_with_interfaces(interfaces, self.options.auto_schedule_levels())?;
+        let global_session = Self::session_with_interfaces(
+            interfaces,
+            self.options.auto_schedule_levels(),
+            self.options.bounds_checks(),
+        )?;
 
         // Every function names its file, so a diagnostic found while checking it names the
         // file too, wherever the check runs from. A struct names its file, because only that
@@ -1969,6 +1979,7 @@ impl CompilerDriver {
                 interfaces,
                 matches!(self.options.action, Action::EmitPtx | Action::EmitMsl),
                 self.options.auto_schedule_levels(),
+                self.options.bounds_checks(),
                 spawn_pure,
             )?
         };
@@ -2024,6 +2035,7 @@ impl CompilerDriver {
                 let mut codegen =
                     MeliorGenerator::new(&context, monomorphized_ast.module_path.to_string());
                 codegen.emit_seam_certs = self.options.emit_seam_certs;
+                codegen.bounds_checks = self.options.bounds_checks();
                 codegen.describe_params =
                     matches!(self.options.action, Action::EmitPtx | Action::EmitMsl);
                 codegen
@@ -2177,7 +2189,15 @@ impl CompilerDriver {
                         }
                     }
                 }
-                crate::intern_mode::timed("mlir_print", || println!("{}", module.as_operation()));
+                // melior prints the module in many small pieces. Stdout is line-buffered, so
+                // without this buffer each line of the module was its own system call.
+                crate::intern_mode::timed("mlir_print", || {
+                    use std::io::Write;
+                    let mut out =
+                        std::io::BufWriter::with_capacity(1 << 20, std::io::stdout().lock());
+                    writeln!(out, "{}", module.as_operation()).and_then(|()| out.flush())
+                })
+                .map_err(|e| format!("vxc could not write the module to stdout: {e}"))?;
             }
             Action::RunJit => {
                 let out = crate::jit::execute_mlir_module_streams(
@@ -2318,6 +2338,7 @@ impl CompilerDriver {
     /// `flat::emit_module_mlir` — mirroring the differential harness (#201). Programs whose structs need
     /// a registry-backed `StructInit` GID annotation (the driver type-checks against an empty registry)
     /// simply decline here and fall back to the AST path — never a wrong result.
+    #[allow(clippy::too_many_arguments)]
     fn build_flat_module<'c>(
         context: &'c melior::Context,
         main_ast: &crate::syntax::Program,
@@ -2325,6 +2346,7 @@ impl CompilerDriver {
         interfaces: &[Vec<u8>],
         describe_params: bool,
         auto_schedule_levels: bool,
+        bounds_checks: bool,
         spawn_pure: &std::collections::HashMap<
             crate::symbol::Symbol,
             Option<crate::symbol::Symbol>,
@@ -2353,7 +2375,9 @@ impl CompilerDriver {
             registry.merge_from(imported);
         }
         let session = std::sync::Arc::new(
-            GlobalSession::with_registry(1, registry).auto_schedule_levels(auto_schedule_levels),
+            GlobalSession::with_registry(1, registry)
+                .auto_schedule_levels(auto_schedule_levels)
+                .bounds_checks(bounds_checks),
         );
 
         // Re-run the type checker against the *frozen registry* purely to annotate each `StructInit`
@@ -2525,8 +2549,15 @@ impl CompilerDriver {
                 }
             }
             let synth = crate::syntax::Function {
+                locals: Vec::new(),
                 is_unsafe: false,
-                visibility: crate::gid::Visibility::Private,
+                // The level the library gave the function, so that a private one gets internal
+                // linkage and the others stay hidden.
+                visibility: session
+                    .registry
+                    .fn_sigs
+                    .get(&body.name)
+                    .map_or(crate::gid::Visibility::Private, |sig| sig.visibility),
                 exported: body.exported,
                 without_invariant: false,
                 name: body.name.clone(),
@@ -2608,6 +2639,7 @@ impl CompilerDriver {
             &local_devices,
             crate::config::Schedule::Parallel,
             describe_params,
+            bounds_checks,
         ) {
             Ok(t) => t,
             Err(crate::codegen::flat::ModuleEmitError::Declined(why)) => {
@@ -2670,7 +2702,12 @@ fn get_optimization_pipeline(
     let mut passes = vec![];
 
     if opt_level > 0 || llvm_lower {
-        // First, because a pass that rewrites with patterns folds every op that it visits. MLIR
+        // Before any pass can remove a view or a load that nothing reads, so that each one is
+        // checked. It runs again below for the ops that the lowering to standard dialects makes.
+        if bounds_checks {
+            passes.push("vx-check-tensor-indices".to_string());
+        }
+        // Next, because a pass that rewrites with patterns folds every op that it visits. MLIR
         // would fold a conversion of a constant to an fp8 or fp4 type with rules of its own:
         // it rounds `100 as f8e8m0` to the nearest value, 128, where `as f8e8m0` rounds down.
         passes.push("vx-expand-narrow-floats".to_string());
@@ -2691,7 +2728,8 @@ fn get_optimization_pipeline(
         passes.push("vx-remove-unseen-drop-scopes".to_string());
         // While `a @ b` is still one `linalg` op, and after the kernels got their labels.
         passes.push("vx-check-tensor-sizes".to_string());
-        // Before inlining, while each row of a tensor is still its own view.
+        // Before inlining, while each row of a tensor is still its own view. It checks only the
+        // ops that the first run did not see.
         if bounds_checks {
             passes.push("vx-check-tensor-indices".to_string());
         }
@@ -2971,6 +3009,7 @@ mod flat_codegen_tests {
             &[],
             false,
             false,
+            false,
             &spawn_pure_of_source(&prog),
         )
         .expect("no compiler error")
@@ -2986,6 +3025,7 @@ mod flat_codegen_tests {
             &ext,
             &empty,
             &[],
+            false,
             false,
             false,
             &spawn_pure_of_source(&ext),
@@ -3007,6 +3047,7 @@ mod flat_codegen_tests {
             &[],
             false,
             false,
+            false,
             &spawn_pure_of_source(&strukt),
         )
         .expect("no compiler error")
@@ -3020,6 +3061,7 @@ mod flat_codegen_tests {
             &unknown,
             &empty,
             &[],
+            false,
             false,
             false,
             &spawn_pure_of_source(&unknown),

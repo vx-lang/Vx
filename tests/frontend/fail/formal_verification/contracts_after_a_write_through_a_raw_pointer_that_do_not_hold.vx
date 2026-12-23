@@ -1,0 +1,253 @@
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not vxc -j 2 %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: Error[E8001] {{.*}} Function '_a_write_through_the_pointer_of_a_vec' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_fact_after_the_pointer' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_fact_about_a_vec_after_the_pointer' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_pointer_parameter' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_pointer_in_a_field' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_call_that_gets_the_pointer' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_call_that_gets_a_struct_with_the_pointer' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_range_of_elements' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_copy_of_a_tensor' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_closure_that_writes_through_the_pointer' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_closure_variable' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_call_that_read_the_element' cannot prove postcondition
+// CHECK: Error[E8006] {{.*}} this call to '_needs_three' may not meet its precondition
+// CHECK: Error[E8006] {{.*}} this call to '_needs_three' may not meet its precondition
+// CHECK: Error[E8006] {{.*}} this call to '_needs_three' may not meet its precondition
+// CHECK: Error[E8006] {{.*}} this call to '_needs_three' may not meet its precondition
+// CHECK: Error[E8006] {{.*}} this call to '_needs_three' may not meet its precondition
+// CHECK: Error[E8006] {{.*}} this call to '_needs_three' may not meet its precondition
+//
+// `as_mut_ptr` gives the address of the elements of a tensor or a `Vec`, and the pointer keeps
+// no borrow. So a write through a raw pointer can change any element. Each function below writes
+// through a pointer and then asks for a value from before the write, so the prover refuses it.
+// In each loop, the second pass reads the written value.
+
+import core::iter;
+import std::vec;
+
+struct Holder {
+  p : *mut i64,
+}
+
+fn _write_seven(p : *mut i64) -> void {
+  unsafe { *p = 7i64; }
+}
+
+fn _write_seven_through(h : &Holder) -> void {
+  let q = h.p;
+  unsafe { *q = 7i64; }
+}
+
+fn _first(v : &Vec<i64>) -> i64
+requires 0i32 < v.len()
+ensures return == v[0i32] {
+  return v[0i32];
+}
+
+fn _needs_three(x : i64) -> i32
+requires x == 3i64 {
+  return 0i32;
+}
+
+fn _a_write_through_the_pointer_of_a_vec(v : &mut Vec<i64>) -> i64
+requires 0i32 < v.len() && v[0i32] == 3i64
+ensures return == 3i64 {
+  let p = v.as_mut_ptr();
+  unsafe { *p = 7i64; }
+  return v[0i32];
+}
+
+fn _a_fact_after_the_pointer(t : Tensor<i64, [4]>) -> i64
+ensures return == 3i64 {
+  let mut u = t;
+  let p = u.as_mut_ptr();
+  u[0] = 3i64;
+  unsafe { *p = 7i64; }
+  return u[0];
+}
+
+fn _a_fact_about_a_vec_after_the_pointer(v : &mut Vec<i64>) -> i64
+requires 0i32 < v.len()
+ensures return == 3i64 {
+  let p = v.as_mut_ptr();
+  v[0i32] = 3i64;
+  unsafe { *p = 7i64; }
+  return v[0i32];
+}
+
+// A caller can give both `&mut t` and `t.as_mut_ptr()`.
+fn _a_pointer_parameter(t : &mut Tensor<i64, [4]>, p : *mut i64) -> i64
+requires t[0] == 3i64
+ensures return == 3i64 {
+  unsafe { *p = 7i64; }
+  return t[0];
+}
+
+fn _a_pointer_in_a_field(v : &mut Vec<i64>) -> i64
+requires 0i32 < v.len()
+ensures return == 3i64 {
+  let h = Holder {
+    p : v.as_mut_ptr()
+  };
+  v[0i32] = 3i64;
+  unsafe { *h.p = 7i64; }
+  return v[0i32];
+}
+
+fn _a_call_that_gets_the_pointer(v : &mut Vec<i64>) -> i64
+requires 0i32 < v.len()
+ensures return == 3i64 {
+  let p = v.as_mut_ptr();
+  v[0i32] = 3i64;
+  _write_seven(p);
+  return v[0i32];
+}
+
+fn _a_call_that_gets_a_struct_with_the_pointer(v : &mut Vec<i64>) -> i64
+requires 0i32 < v.len()
+ensures return == 3i64 {
+  let h = Holder {
+    p : v.as_mut_ptr()
+  };
+  v[0i32] = 3i64;
+  _write_seven_through(&h);
+  return v[0i32];
+}
+
+fn _a_range_of_elements(t : &mut Tensor<i64, [4]>, p : *mut i64, n : i64) -> i64
+requires 0 < n && n <= 4
+requires range(0, n).all(| k : i64 | t[k as usize] == 3i64)
+ensures return == 3i64 {
+  unsafe { *p = 7i64; }
+  return t[0];
+}
+
+// `*u = *t` gives `u == t`, and with it each element of `u`. `p` can point into `u`, so the write
+// can change `u[0]`, and `t[0]` stays 3.
+fn _a_copy_of_a_tensor(t : &Tensor<i64, [4]>, u : &mut Tensor<i64, [4]>, p : *mut i64) -> i64
+ensures return == 3i64 || return == 0i64 {
+  *u = *t;
+  unsafe { *p = 7i64; }
+  if t[0] == 3i64 {
+    return u[0];
+  }
+  return 0i64;
+}
+
+// The closure captures `p`, and `map` runs it.
+fn _a_closure_that_writes_through_the_pointer(v : &mut Vec<i64>) -> i64
+requires 0i32 < v.len()
+ensures return == 3i64 {
+  let p = v.as_mut_ptr();
+  v[0i32] = 3i64;
+  let seven : Option<i64> = Option<i64>::Some(7i64);
+  seven.map(| x : i64 | {
+    unsafe { *p = x; }
+    return x;
+  });
+  return v[0i32];
+}
+
+fn _a_closure_variable(v : &mut Vec<i64>) -> i64
+requires 0i32 < v.len()
+ensures return == 3i64 {
+  let p = v.as_mut_ptr();
+  let w = | x : i64 | {
+    unsafe { *p = x; }
+    return x;
+  };
+  v[0i32] = 3i64;
+  w(7i64);
+  return v[0i32];
+}
+
+// `a == _first(v)` reads `v[0]` again at each proof, after the write too.
+fn _a_call_that_read_the_element(v : &mut Vec<i64>) -> i64
+requires 0i32 < v.len()
+ensures return == 1i64 {
+  let a = _first(v);
+  let p = v.as_mut_ptr();
+  unsafe { *p = a + 1i64; }
+  if v[0i32] == a {
+    return 1i64;
+  }
+  return 0i64;
+}
+
+// The second pass of each loop below reads 7.
+fn _a_write_in_a_loop(v : &mut Vec<i64>) -> i32
+requires 0i32 < v.len() && v[0i32] == 3i64 {
+  let p = v.as_mut_ptr();
+  for k in 0i32..2i32 {
+    _needs_three(v[0i32]);
+    unsafe { *p = 7i64; }
+  }
+  return 0i32;
+}
+
+fn _a_call_in_a_loop(v : &mut Vec<i64>) -> i32
+requires 0i32 < v.len() && v[0i32] == 3i64 {
+  let p = v.as_mut_ptr();
+  for k in 0i32..2i32 {
+    _needs_three(v[0i32]);
+    _write_seven(p);
+  }
+  return 0i32;
+}
+
+fn _a_struct_in_a_loop(v : &mut Vec<i64>) -> i32
+requires 0i32 < v.len() && v[0i32] == 3i64 {
+  let h = Holder {
+    p : v.as_mut_ptr()
+  };
+  for k in 0i32..2i32 {
+    _needs_three(v[0i32]);
+    _write_seven_through(&h);
+  }
+  return 0i32;
+}
+
+// The pointer is a variable of the loop body.
+fn _a_pointer_made_in_a_loop(v : &mut Vec<i64>) -> i32
+requires 0i32 < v.len() && v[0i32] == 3i64 {
+  for k in 0i32..2i32 {
+    _needs_three(v[0i32]);
+    let q = v.as_mut_ptr();
+    _write_seven(q);
+  }
+  return 0i32;
+}
+
+fn _a_closure_in_a_loop(v : &mut Vec<i64>) -> i32
+requires 0i32 < v.len() && v[0i32] == 3i64 {
+  let p = v.as_mut_ptr();
+  let seven : Option<i64> = Option<i64>::Some(7i64);
+  for k in 0i32..2i32 {
+    _needs_three(v[0i32]);
+    seven.map(| x : i64 | {
+      unsafe { *p = x; }
+      return x;
+    });
+  }
+  return 0i32;
+}
+
+fn _a_closure_variable_in_a_loop(v : &mut Vec<i64>) -> i32
+requires 0i32 < v.len() && v[0i32] == 3i64 {
+  let p = v.as_mut_ptr();
+  let w = | x : i64 | {
+    unsafe { *p = x; }
+    return x;
+  };
+  for k in 0i32..2i32 {
+    _needs_three(v[0i32]);
+    w(7i64);
+  }
+  return 0i32;
+}
+
+fn main() -> i32 {
+  return 0;
+}

@@ -199,6 +199,7 @@ Optimizing compilers break handwritten constant-time masks. LLVM `InstCombine` c
    - `vx.ct_select` becomes `test` and `cmov` on x86-64, and `tst` and `csel` on AArch64.
    - `vx.ct_barrier` becomes an empty inline assembly statement that takes the value in a register and gives it back. The optimizer cannot see through it, so it cannot turn a mask into a branch. BoringSSL uses the same `value_barrier`.
    - Other CPU targets use mask arithmetic on a mask that passed through `vx.ct_barrier`.
+   - A vector uses mask arithmetic on each target. Its mask goes through `vx.ct_barrier` 128 bits at a time, in a vector register on x86-64 and AArch64.
    - GPU targets get no lowering in v1 (section 7.2).
 1. **Add a volatile reset (`stdlib/core/reset.vx`).** `stdlib/core/ptr.vx` sets `isVolatile = false` on `write_bytes`, which Dead Store Elimination removes inside `Drop::drop`. Add `write_bytes_volatile` using `"llvm.intr.memset"` with `isVolatile = true` followed by an inline assembly memory barrier. Implement `Drop` on `DecapsKey`, `SigningKey`, `SharedSecret`, and `Seed` using `write_bytes_volatile`. A type with `Drop` cannot be `Copy` (`E3031`), so code cannot copy a secret key by assignment. The `Drop` of the key zeroes its memory when its owner leaves scope. This does not reach every copy. A move copies the bytes and leaves the old stack slot as it was. Registers can keep a secret, and an abort skips `Drop`. The Rust `zeroize` crate documents the same limits.
 
@@ -432,6 +433,7 @@ ______________________________________________________________________
 1. **`QF_BV` contract trigger:** Should `prover.rs` choose `QF_BV` whenever a contract uses bitwise operators? Or should functions opt in explicitly?
 1. **Benchmark hardware:** Should the Gate C CPU baselines run on Apple M4 and Intel Xeon like `benchmarks/smt_solver/`?
 1. **Range facts:** Section 5.2 puts the bound of each NTT layer in the coefficient type. The fallback is a `forall` over a constant range, such as `0..256`, that the prover expands into one fact per lane. Which one costs less proof time, and which one also covers the lanes of a SIMD vector?
+   **Answer for the scalar NTTs (#4710):** they use the fallback, `range(0, 256).all(..)` on a `Tensor<i16, [256]>`. An element of a tensor of `Coeff<B>` gets no fact from the invariant of its type, and `poly.vx` already uses tensors of numbers. The loop invariants of a layer say which coefficients it changed already.
 1. **Constant-time select:** When a released LLVM that Vx uses has `llvm.ct.select`, should `vx.ct_select` move to it and drop its own inline assembly?
 1. **Recommended security level:** CIRG recommends the highest level that each application can support (section 2.1). Should the documentation and examples use `ML-KEM-1024` and `ML-DSA-87` by default, and use `ML-KEM-768` only inside the TLS hybrid?
 1. **One interface for each kind of scheme:** Should all KEMs implement one shared interface, and all signature schemes implement another? A program could then replace a scheme by changing one type. Both interfaces must follow section 5.5, so neither can depend on trait specialization.

@@ -28,6 +28,75 @@ impl FnEmit<'_> {
         m.space().filter(|&s| s == self.shared_addrspace())
     }
 
+    /// With `-fbounds-checks`, stops the program unless `ic` is a row of `base`. The check
+    /// comes before the offset `ic * stride`, which can wrap to the offset of another row.
+    fn check_row_index(&mut self, idx: usize, base: &str, base_memty: &MemrefTy, ic: &str) {
+        if !self.ctx.bounds_checks {
+            return;
+        }
+        let p = format!("%bc{idx}");
+        self.body += &format!(
+            "  {p}zero = arith.constant 0 : index
+  \
+             {p}rows = memref.dim {base}, {p}zero : {base_memty}
+  \
+             {p}ok = arith.cmpi ult, {ic}, {p}rows : index
+  \
+             cf.assert {p}ok, \"{}\" {{vx.bounds_check}}\n",
+            crate::codegen::INDEX_OUT_OF_BOUNDS
+        );
+    }
+
+    /// With `-fbounds-checks`, stops the program unless the `count` rows from row `ic` are rows
+    /// of `base`: `ic <= rows` and `count <= rows - ic`, as Rust checks a slice. Both compare
+    /// without a sign, so a negative start or count fails too.
+    fn check_range(
+        &mut self,
+        idx: usize,
+        base: &str,
+        base_memty: &MemrefTy,
+        ic: &str,
+        count: &str,
+    ) {
+        if !self.ctx.bounds_checks {
+            return;
+        }
+        let p = format!("%bc{idx}");
+        let count = if count.parse::<i64>().is_ok() {
+            self.body += &format!(
+                "  {p}count = arith.constant {count} : index
+"
+            );
+            format!("{p}count")
+        } else {
+            count.to_string()
+        };
+        self.body += &format!(
+            "  {p}zero = arith.constant 0 : index
+  \
+             {p}rows = memref.dim {base}, {p}zero : {base_memty}
+  \
+             {p}starts = arith.cmpi ule, {ic}, {p}rows : index
+  \
+             {p}room = arith.subi {p}rows, {ic} : index
+  \
+             {p}fits = arith.cmpi ule, {count}, {p}room : index
+  \
+             {p}ok = arith.andi {p}starts, {p}fits : i1
+  \
+             cf.assert {p}ok, \"{}\" {{vx.bounds_check}}\n",
+            crate::codegen::INDEX_OUT_OF_BOUNDS
+        );
+    }
+
+    /// Sets the mark of `FnEmit::off_grid` for register `idx`, a view of the tensor in register
+    /// `base`. The view starts a multiple of `step` bytes after the start of the tensor, and
+    /// `None` means that the step is not known.
+    fn mark_view(&mut self, idx: usize, base: usize, step: Option<i64>) {
+        let base_off_grid = self.off_grid.get(base).copied().unwrap_or(true);
+        self.off_grid[idx] = base_off_grid || step.is_none_or(|s| s % 16 != 0);
+    }
+
     /// Give `val`, of memref type `src_ty`, the type `dst_ty`, and return the new value's name.
     ///
     /// A `memref.cast` is enough unless `val` is a strided view (a row, `memref<4xf32,
@@ -502,6 +571,7 @@ impl FnEmit<'_> {
         );
         self.names[idx] = n;
         self.mem_of[idx] = Some(memty);
+        self.mark_view(idx, ins.operand1.0 as usize, Some(0));
         Ok(())
     }
 
@@ -594,6 +664,7 @@ impl FnEmit<'_> {
         );
         self.names[idx] = n;
         self.mem_of[idx] = Some(memty);
+        self.mark_view(idx, ins.operand1.0 as usize, Some(0));
         Ok(())
     }
 
@@ -1041,6 +1112,8 @@ impl FnEmit<'_> {
             &format!("  {n} = builtin.unrealized_conversion_cast {d} : {dty} to {memty}\n");
         self.names[idx] = n;
         self.mem_of[idx] = Some(memty);
+        // A pointer gives only the alignment of its element.
+        self.off_grid[idx] = true;
         Ok(())
     }
 
@@ -1289,6 +1362,8 @@ impl FnEmit<'_> {
         } else {
             // Row sub-view: reinterpret the contiguous base as the row at flat offset
             // `index * product(row dims)`, with row-major strides over the remaining dims.
+            self.mark_view(idx, ins.operand1.0 as usize, row_step_bytes(&base_memty));
+            self.check_row_index(idx, &base, &base_memty, &ic);
             // A row of a row: the base is already a strided view, so its own offset, sizes and
             // strides come back through `memref.extract_strided_metadata`, and the next row is
             // that offset plus the index times the leading stride.
@@ -1345,7 +1420,8 @@ impl FnEmit<'_> {
     }
 
     /// `q[a..b]`: rows `a` to `b - 1` of a tensor, as a view of the same memory. `operand1` is
-    /// the tensor and `operand2` is `a`, and the result type holds the number of rows. Each other
+    /// the tensor and `operand2` is `a`. The result type holds the number of rows, or with `imm` 1
+    /// the last `Arg` gives it. Each other
     /// size and each stride is the tensor's: a literal where its type has one, else a value read
     /// from the tensor. The offset is the tensor's own offset plus `a` rows. The cast reads the
     /// tensor itself, so `-fbounds-checks` checks the range against it.
@@ -1374,12 +1450,25 @@ impl FnEmit<'_> {
         let et = base_memty.elem();
         let dims = base_memty.dims().to_vec();
         let rank = dims.len();
-        let rows = self
+        let mut rows = self
             .ctx
             .tensors
             .get(&result_gid)
             .and_then(|(_, shape)| shape.first().cloned())
             .ok_or(crate::emitter_gap!())?;
+        if ins.imm == 1 {
+            let count = self.pending_args.pop().ok_or(crate::emitter_gap!())?;
+            let ce = self.elem_at(count).ok_or(crate::emitter_gap!())?;
+            let ct = mlir_scalar(&ce).ok_or(crate::emitter_gap!())?;
+            let cast = crate::mlir_ty::index_cast_op(&ce);
+            let value = self
+                .names
+                .get(count as usize)
+                .ok_or(crate::emitter_gap!())?
+                .clone();
+            rows = format!("%rgn{idx}");
+            self.body += &format!("  {rows} = {cast} {value} : {ct} to index\n");
+        }
         // The strides of the tensor as its type gives them: from its layout, or row-major when
         // it has none.
         let layout = base_memty.layout().is_some();
@@ -1422,6 +1511,7 @@ impl FnEmit<'_> {
             .clone();
         let ic = format!("%ic{idx}");
         self.body += &format!("  {ic} = {icast} {start} : {imt} to index\n");
+        self.check_range(idx, &base, &base_memty, &ic, &rows);
         let row_stride = match strides[0] {
             None => value(None, 2 + rank),
             Some(s) => {
@@ -1432,6 +1522,13 @@ impl FnEmit<'_> {
         };
         let mut off = format!("%rgo{idx}");
         self.body += &format!("  {off} = arith.muli {ic}, {row_stride} : index\n");
+        // The ends of a range are literals, so the compiler knows the bytes before its first row.
+        let skipped = self
+            .int_consts
+            .get(&(ins.operand2.0 as usize))
+            .zip(strides[0])
+            .map(|(&start, stride)| start * stride * elem_bytes(et));
+        self.mark_view(idx, ins.operand1.0 as usize, skipped);
         if layout {
             let o = format!("%rga{idx}");
             self.body += &format!("  {o} = arith.addi {meta}#1, {off} : index\n");
@@ -1825,7 +1922,12 @@ impl FnEmit<'_> {
                 .clone();
             let c0 = format!("%sc{idx}");
             if let Some(vecty) = vec_rec {
-                let al = vector_align_attr(&vecty);
+                let off = self
+                    .off_grid
+                    .get(ins.operand1.0 as usize)
+                    .copied()
+                    .unwrap_or(true);
+                let al = vector_align_attr(&vecty, off);
                 self.body += &format!("  {c0} = arith.constant 0 : index\n");
                 self.body +=
                     &format!("  vector.store {vecname}, {dst}[{c0}]{al} : {rowty}, {vecty}\n");
@@ -1894,4 +1996,18 @@ fn lane_own_attrs(imm: u64) -> Vec<String> {
         format!("vx.lane_own = \"{form}\""),
         format!("vx.lanes = {lanes} : i64"),
     ]
+}
+
+/// The bytes of one element of type `et` in memory.
+fn elem_bytes(et: ScalarTy) -> i64 {
+    i64::from(et.bits().div_ceil(8))
+}
+
+/// The bytes from one row of a tensor of type `ty` to the next, when the type gives them.
+fn row_step_bytes(ty: &MemrefTy) -> Option<i64> {
+    let stride = match ty.layout() {
+        Some(layout) => *layout.strides.first()?,
+        None => ty.dims().get(1..)?.iter().copied().product(),
+    }?;
+    Some(stride * elem_bytes(ty.elem()))
 }

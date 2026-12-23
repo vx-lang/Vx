@@ -246,6 +246,7 @@ fn flat_llvm(src: &str) -> Option<String> {
         &[],
         vxc::config::Schedule::Parallel,
         false,
+        false,
     )
     .ok()?;
 
@@ -346,6 +347,7 @@ fn flat_module_mlir(src: &str) -> Option<String> {
         &[],
         &[],
         vxc::config::Schedule::Parallel,
+        false,
         false,
     )
     .map_err(|e| eprintln!("flat path failed to emit: {e:?}"))
@@ -2783,6 +2785,7 @@ fn program_links_a_function_body_from_a_vxlib_artifact() {
         .expect("double's body came from the .vxlib artifact")
         .clone();
     let synth = Function {
+        locals: Vec::new(),
         is_unsafe: false,
         visibility: vxc::gid::Visibility::Private,
         exported: false,
@@ -2841,6 +2844,7 @@ fn program_links_a_function_body_from_a_vxlib_artifact() {
         &[],
         &[],
         vxc::config::Schedule::Parallel,
+        false,
         false,
     )
     .expect("flat codegen emits the linked module");
@@ -3596,7 +3600,7 @@ fn driver_import_uses_a_struct_from_a_vxlib() {
     );
     std::fs::write(
         &lib,
-        "pub struct Point { x : i32, y : i32 }\npub fn origin() -> Point { return Point { x : 7, y : 9 }; }\n",
+        "pub struct Point { pub x : i32, pub y : i32 }\npub fn origin() -> Point { return Point { x : 7, y : 9 }; }\n",
     )
     .unwrap();
     std::fs::write(
@@ -3651,7 +3655,7 @@ fn driver_import_constructs_a_struct_from_a_vxlib() {
         dir.join("ctorapp.vx"),
         dir.join("shapes.vxlib"),
     );
-    std::fs::write(&lib, "struct Point { x : i32, y : i32 }\n").unwrap();
+    std::fs::write(&lib, "pub struct Point { pub x : i32, pub y : i32 }\n").unwrap();
     std::fs::write(
         &app,
         "import shapes;\nfn main() -> i32 { let p = Point { x : 5, y : 9 }; return p.x; }\n",
@@ -4381,7 +4385,7 @@ fn pipeline_llvm(tag: &str, files: &[(&str, &str)]) -> Option<String> {
 /// is instantiated from another, so the monomorph is routed to a module that is not its caller's.
 #[test]
 fn pipeline_emits_mlir_for_a_call_to_a_generic_method() {
-    let a = "pub struct Holder<T> { v : T, }\n\
+    let a = "pub struct Holder<T> { pub v : T, }\n\
              impl<T> Holder<T> {\n\
                pub fn bump(self : &mut Holder<T>, x : T) -> i32 { self.v = x; return 1; }\n\
                pub fn get(self : &Holder<T>) -> T { return self.v; }\n\

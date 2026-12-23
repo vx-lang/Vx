@@ -1,0 +1,140 @@
+//===- borrow_a_variable_set_by_an_if_expression.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `let` takes its value from an `if` expression, and a later statement borrows the variable.
+// Each function below does this in a different way, and each line of output shows one of them.
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: plain 1 2
+// CHECK-NEXT: changed 11 12
+// CHECK-NEXT: field 50 70 -1
+// CHECK-NEXT: nested 100 50 0
+// CHECK-NEXT: reference passed 3 4
+// CHECK-NEXT: reference read 4 5
+// CHECK-NEXT: vector 1.5 2.5
+
+import core::option;
+import core::simd;
+import std::hash_map;
+
+struct Task {
+  tid : u32,
+}
+
+fn read(p : &i32) -> i32 {
+  return *p;
+}
+
+fn bump(p : &mut i32) -> void {
+  *p = *p + 10;
+}
+
+fn lane0(v : &<4 x f32>) -> f32 {
+  let w = *v;
+  return w[0];
+}
+
+fn plain(c : bool, a : i32, b : i32) -> i32 {
+  let t = if c {
+    a
+  } else {
+    b
+  };
+  return read(&t);
+}
+
+fn changed(c : bool, a : i32, b : i32) -> i32 {
+  let mut t = if c {
+    a
+  } else {
+    b
+  };
+  bump(&mut t);
+  return t;
+}
+
+// The key is the task's own id, or `pid` when the task has none.
+fn field(m : &HashMap<u32, i32>, x : &Task, pid : u32) -> i32 {
+  let tid : u32 = if x.tid != 0u32 {
+    x.tid
+  } else {
+    pid
+  };
+  match m.get(&tid) {
+    Option<&i32>::Some(v) => {
+      return *v;
+    },
+    Option<&i32>::None() => {
+      return -1;
+    }
+  }
+}
+
+fn nested(k : i32) -> i32 {
+  let t = if k > 0 {
+    if k > 5 {
+      100
+    } else {
+      50
+    }
+  } else {
+    0
+  };
+  return read(&t);
+}
+
+fn reference_passed(c : bool) -> i32 {
+  let t = if c {
+    3
+  } else {
+    4
+  };
+  let r = &t;
+  return read(r);
+}
+
+fn reference_read(c : bool) -> i32 {
+  let t = if c {
+    3
+  } else {
+    4
+  };
+  let r = &t;
+  return *r + 1;
+}
+
+fn vector(c : bool, a : <4 x f32>, b : <4 x f32>) -> f32 {
+  let v = if c {
+    a
+  } else {
+    b
+  };
+  return lane0(&v);
+}
+
+fn main() -> i32 {
+  println!("plain {} {}", plain(true, 1, 2), plain(false, 1, 2));
+  println!("changed {} {}", changed(true, 1, 2), changed(false, 1, 2));
+  let mut m = HashMap<u32, i32>::new();
+  let _a = m.insert(5u32, 50);
+  let _b = m.insert(7u32, 70);
+  let with_id = Task {
+    tid : 5u32
+  };
+  let no_id = Task {
+    tid : 0u32
+  };
+  println!("field {} {} {}", field(&m, &with_id, 7u32), field(&m, &no_id, 7u32), field(&m, &no_id, 9u32));
+  println!("nested {} {} {}", nested(9), nested(3), nested(-1));
+  println!("reference passed {} {}", reference_passed(true), reference_passed(false));
+  println!("reference read {} {}", reference_read(true), reference_read(false));
+  let a : <4 x f32> = splat(1.5f32);
+  let b : <4 x f32> = splat(2.5f32);
+  println!("vector {} {}", vector(true, a, b), vector(false, a, b));
+  return 0;
+}

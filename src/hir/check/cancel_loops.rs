@@ -136,7 +136,7 @@ fn takes_cancelled(p: &Pattern) -> bool {
     fn ignored(p: &Pattern) -> bool {
         match p {
             Pattern::Wildcard => true,
-            Pattern::Identifier(n) => n.starts_with('_'),
+            Pattern::Identifier(n, _) => n.starts_with('_'),
             Pattern::Tuple(parts) => parts.iter().all(ignored),
             _ => false,
         }

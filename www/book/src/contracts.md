@@ -168,6 +168,34 @@ An invariant names the fields of the struct directly: `lo`, not `self.lo`. It ca
 any depth, as in `pair.a`, numbers, operators, `as` and the pointer clauses `valid`, `initialized`
 and `overlaps`. It calls no other function, and it names no constant (`E8013`).
 
+An invariant can also name an integer const parameter of the struct. Each value gets the parameter
+from its type, so a `Coeff<100>` below holds a number between -100 and 100:
+
+```rust
+struct Coeff<const B : i32> {
+    v : i32,
+
+    invariant -B < v && v < B,
+}
+
+// `a.v + b.v` is at most (B - 1) + 99.
+fn add<const B : i32>(a : Coeff<B>, b : Coeff<100>) -> Coeff<B + 100> {
+    return Coeff { v : a.v + b.v };
+}
+
+fn main() -> i32 {
+    let a : Coeff<100> = Coeff { v : 99 };
+    let b : Coeff<100> = Coeff { v : 99 };
+    println!("{}", add(a, b).v);
+    return 0;
+}
+```
+
+The prover checks `add` once for each `B` that a call uses. Here `B` is 100, so it proves that
+the sum fits in a `Coeff<200>`. The prover uses a type argument only when it computes to a number,
+as `100 + 100` does. In `Coeff<N + 1>`, `N` can mean a different value in each function, so the
+prover knows nothing about `B`.
+
 Only the module (the `.vx` file) that declares the type can change its fields. Code in another
 module can read each field. It cannot do these things (`E8014`):
 
@@ -182,7 +210,8 @@ error outside `std::vec`. Code in another module can still assign a whole value,
 `v = Vec::new()`.
 
 A `safe` extern function cannot return a value of such a type, or take a `&mut` or a `*mut` to such
-a value (`E8015`). C code does not keep the invariant. Without `safe`, each call is in an `unsafe` block.
+a value (`E8015`). Nor can it return a function that returns one, or take a function that C code calls
+with one. C code does not keep the invariant. Without `safe`, each call is in an `unsafe` block.
 
 In the module of the type, the prover checks the invariant (`E8019`):
 
@@ -239,7 +268,10 @@ The compiler checks the invariants of the types of `core` and `std`, such as the
 `Vec`, only with `vxc --prove-library-invariants`. The library has its own tests for them, so a
 program does not need to check them again.
 
-Code outside the module does not get the invariant as a fact yet
+Code outside the module cannot break the invariant, so it gets the invariant as facts and proves
+nothing. It gets them where a function of the module does: when its body starts, and after a call.
+So code that uses a `Vec` knows that `v.len()` is at least 0. It gets only the clauses that the
+prover can reason about. A pointer clause does not give a fact outside the module yet
 ([Vx#2832](https://github.com/vx-lang/Vx/issues/2832)).
 
 ## What checks these
@@ -276,7 +308,8 @@ The prover checks each function on its own, from the facts it has at each point 
 **Facts follow the paths.** The code after an `if` knows the facts of one branch or the other. After
 `if c { x = 1; } else { x = 2; }`, the prover knows that `x` is 1 or 2. A branch that does not
 assign `x` keeps what was known about `x` before the `if`. The arms of a `match` join in the same
-way.
+way. After `let x = if c { 1 } else { 2 };`, the prover also knows that `x` is 1 or 2, when each
+branch is only a value that calls no function.
 
 An arm of a `match` on a number knows its pattern. In `match x`, the arm `5 =>` knows `x == 5`,
 and each later arm knows `x != 5`. The arm `n =>` knows `n == x`.
@@ -308,7 +341,8 @@ a closure's parameter. What a closure's body learns holds only inside the body, 
 runs only when something calls the closure.
 
 **`ensures` is checked at each `return`,** from what is known there, with `return` standing for that
-value. An error (`E8001`) points at the `return` that fails.
+value. An error (`E8001`) points at the `return` that fails. When the solver found values for
+which the `ensures` is false, a note gives them, such as `x = 0, return = 0`.
 
 **Each number of a range.** `range(a, b).all(| i : i64 | c)` states `c` for each `i` from `a` up
 to, but not including, `b`. `range(a, b).any(| i : i64 | c)` states `c` for at least one of them.
@@ -340,9 +374,11 @@ The `assert` checks each element when the program runs. After it, the prover kno
 `a[1] == 2`, `a[2] == 2` and `a[3] == 2`, and these meet the `requires` of `sum_two`.
 
 When an end is not a constant, as in `range(0, n)`, or the range has more than 1024 numbers, the
-condition stays one fact. Each proof writes it out for the numbers that the proof needs: the index of
-each element that it reads, and the start of the range. A goal `all` holds when it holds for one
-number that nothing else names. This works in a loop `invariant` too:
+condition stays one fact. A fact `all` with constant ends also stays one fact, next to its fact for
+each number, so a read `a[j]` gets the condition for any `j` in the range. Each proof writes it out
+for the numbers that the proof needs: the index of each element that it reads, and the start of the
+range. A goal `all` holds when it holds for one number that nothing else names. This works in a
+loop `invariant` too:
 
 ```rust
 import core::iter;
@@ -376,9 +412,16 @@ fn main() -> i32 {
 
 In each pass, the loop reads `a[j]`, and the prover writes the `requires` out for `j`.
 
+A range can also read the elements of a chunk of a tensor, as
+`range(0, n).all(| g : i64 | range(0, 4).all(| l : i64 | f[4 * (g as usize) + (l as usize)] < 10))`.
+A read of the same form, `f[4 * (k as usize) + 2]`, gets the condition for chunk `k`. A read at a
+number, such as `f[6]`, gets it for chunk 1.
+
 A write `a[i] = v` changes only the element `a[i]`. After the write, a fact about `a[t]` still holds
-when `t != i`, and the prover knows that `a[i] == v`. So a loop that writes the elements can keep a
-fact about each element that it wrote:
+when `t != i`, and the prover knows that `a[i] == v`. After writes to neighbouring elements at a
+`usize` index, as `a[k]` to `a[k + 15]`, a fact about `a[t]` holds when `t` is not from `k` to
+`k + 15`. So a loop that writes 16 elements in each pass keeps a short fact. A loop that writes the
+elements can keep a fact about each element that it wrote:
 
 <!-- vx-doctest: run -->
 
@@ -418,6 +461,60 @@ The prover does this for a tensor with one dimension. The value of the write can
 tensor, as in `a[i] = a[i] + 1`. It reads the elements before the write, and the prover keeps what
 it knew about them. So a loop can add 1 to each element and keep that as its invariant.
 
+A copy of a tensor has the elements of the original. After `let b = a;`, `b = a;`, or `*b = a;`
+with a reference `b`, a fact about `a[i]` holds for `b[i]` too, until a write to `a` or `b`.
+
+**A table of numbers.** A contract can read an element of a module `const` table at a constant
+index, and the prover knows its value. A range then states a fact about each element of the table:
+
+```rust
+import core::iter;
+
+const STEPS : Tensor<i32, [4]> = [3i32, 1i32, 4i32, 1i32];
+
+fn total() -> i32
+    requires range(0, 4).all(| i : i64 | STEPS[i as usize] < 10i32)
+{
+    return STEPS[0] + STEPS[1] + STEPS[2] + STEPS[3];
+}
+
+fn main() -> i32 {
+    println!("{}", total());
+    return 0;
+}
+```
+
+The prover proves the `requires` at the call in `main` from the four numbers of `STEPS`.
+
+**The lanes of a vector.** The prover knows each lane `v[k]` of a vector as a number. A vector value
+gives a fact about each lane: after `let c = a + b`, it knows `c[k] == a[k] + b[k]`. The same holds
+for `-`, `*` and `>>`, for `-a`, for a cast such as `a as i32`, and for `splat(x)`, which has `x` in
+each lane. A write of one lane, `v[2] = x`, keeps the facts about the other lanes:
+
+```rust
+import core::iter;
+import core::simd;
+
+fn add_small(a : <4 x i16>, b : <4 x i16>) -> <4 x i16>
+    requires range(0, 4).all(| k : i64 | 0i16 <= a[k as usize] && a[k as usize] < 100i16)
+    requires range(0, 4).all(| k : i64 | 0i16 <= b[k as usize] && b[k as usize] < 100i16)
+    ensures range(0, 4).all(| k : i64 | return[k as usize] < 200i16)
+{
+    return a + b;
+}
+
+fn main() -> i32 {
+    let a : <4 x i16> = splat(50i16);
+    let s = add_small(a, a);
+    println!("{}", s[0]);
+    return 0;
+}
+```
+
+The prover proves the `ensures` from the lanes of `a + b`, and the `requires` at the call from the
+lanes of `splat(50i16)`. An assignment whose value reads the vector itself, as `v = v + w`, ends
+the facts about `v`.
+
 **Calls.** At a call, each `requires` of the called function must follow from what is known there,
 with the call's arguments in place of its parameters. If it does not, the call is an error
 (`E8006`). The call's result is then known through the called function's `ensures`:
@@ -446,13 +543,56 @@ The inner `halve(x)` meets `x > 0` from `twice_halved`'s own `requires`. The out
 from the inner call's `ensures`. A function with no `ensures` promises nothing, so the prover knows
 nothing about what it returns.
 
+A call that changes a value through a `&mut` parameter ends what the caller knew about that value.
+Then each `ensures` about the value holds, with the caller's value, such as `c` or `h.counter`, in
+place of the parameter:
+
+```rust
+struct Counter {
+    n : i32,
+    cap : i32,
+}
+
+fn fill(c : &mut Counter) -> void
+    ensures c.n == c.cap
+{
+    c.n = c.cap;
+}
+
+fn left(c : &mut Counter) -> i32
+    ensures return == 0
+{
+    fill(c);
+    return c.cap - c.n;
+}
+
+fn main() -> i32 {
+    let mut c = Counter { n : 1, cap : 5 };
+    return left(&mut c);
+}
+```
+
+An `ensures` that names both `return` and the changed value gives no fact. Nor does one that names a
+parameter whose argument the call read before it changed the value, as `v` in `bump(&mut c, c.n)`.
+
+A mutable view also ends what the prover knew. After `let mut part = q[0..2];`, the write
+`part[0] = 7` changes `q[0]`. So the facts about `q` end at the `let` of the view, as at `&mut q`.
+
+One more fact holds for a function that writes only its own variables, and takes and returns
+whole numbers: equal arguments give equal results. So `i == j` proves `square(i) == square(j)`.
+The prover can also learn `i == j` from other facts, such as `i <= j && j <= i`.
+
 **What it can reason about:** whole numbers with `+`, `-`, `*`, `/` and `%`, the bit operators `&`,
 `|` and `^` and shifts, `bool` values, comparisons, `&&`, `||` and `!`, fields and elements of
 those, and calls. A goal with `|`, `^` or a shift by a value that is not a constant gets a query of
 bits, and that query leaves out each fact with `/`. A fact that uses anything else, such as a
 float, gives the prover nothing, and the compiler warns: "the prover ignores a condition here". A
 condition that the prover must prove is never ignored. If it uses a float, the prover cannot prove
-it, so the compiler reports an error.
+it, so the compiler reports an error. When the solver cannot decide a goal `a && b` in one query,
+the prover tries `a` and `b` in queries of their own. An integer operation wraps, and a `usize`
+operation stops the program on overflow. When the facts keep the value of such an operation in
+range, as `0 <= c && c < 16` keeps `16 * c + 5`, the prover writes it as the plain value, which the
+solver decides in far fewer steps.
 
 After a loop, the prover knows the facts that its invariants and its end give. It does not know the
 other facts that the body learned.

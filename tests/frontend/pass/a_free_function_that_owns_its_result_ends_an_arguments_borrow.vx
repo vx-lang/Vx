@@ -1,0 +1,24 @@
+//===- a_free_function_that_owns_its_result_ends_an_arguments_borrow.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// The argument `c.get_ref(0)` borrows `c`, but `BigInt::clone` returns a `BigInt` that owns its
+// limbs, so that borrow ends with the call and `c` may change while the copy is in use.
+//
+// CHECK: {{^}}6{{$}}
+import std::bigint;
+import std::vec;
+
+fn main() -> i32 {
+  let mut c = Vec<BigInt>::new();
+  c.push(BigInt::from_i64(6i64));
+  let ck = BigInt::clone(c.get_ref(0));
+  c.set(0, BigInt::from_i64(1i64));
+  println!("{}", ck.to_string());
+  return 0;
+}

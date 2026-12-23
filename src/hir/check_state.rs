@@ -203,6 +203,10 @@ pub struct ConstEvalState {
     /// condition is not known at compile time, or an arm of a `match` with more arms. A false
     /// assert there stops the program only on some inputs, so it stays a run-time check.
     pub uncertain_branch_depth: u32,
+    /// How many places around the expression being checked hold code that may run later than
+    /// the code after them, or not at all: an operand of `&&` or `||`, or the body of a
+    /// `spawn on`. A range check there gives no fact to the code after it.
+    pub code_that_may_not_run_depth: u32,
 }
 
 /// Provenance carried by a value while a `comptime` block is interpreted.
@@ -838,6 +842,7 @@ impl Default for ConstEvalState {
             comptime_return_is_value: false,
             closure_body_depth: 0,
             uncertain_branch_depth: 0,
+            code_that_may_not_run_depth: 0,
         }
     }
 }
@@ -1104,6 +1109,9 @@ pub struct MonoState {
     /// only after its body is checked, so a method that calls itself looks here to avoid
     /// checking its own body again, without end.
     pub being_checked: HashSet<Symbol>,
+    /// The names of the type arguments of each instance whose body is being checked, innermost
+    /// last. The call that chose them checked the levels of their impls for its bounds.
+    pub instance_type_args: Vec<Vec<String>>,
     /// Instances that a `Type::method(..)` call made, such as `f32::from_bits`.
     pub static_method_instances: TrackedSet<Symbol>,
     /// The warnings already given in each generic function's body, keyed by
@@ -1296,20 +1304,21 @@ mod tests {
         }
     }
 
-    /// The facts of a variable end when it changes. A fact with a method call may read any
-    /// variable, so it names each one.
+    /// The facts of a variable end when it changes. A fact with a method call names the variables
+    /// in its receiver and its arguments, as a function call names those in its arguments.
     #[test]
-    fn a_fact_with_a_method_call_names_every_variable() {
+    fn a_fact_with_a_method_call_names_its_receiver_and_arguments() {
         let call = MethodCallExpr::new(
             Box::new(name("v")),
-            "len".into(),
+            "get".into(),
             None,
-            vec![],
+            vec![name("i")],
             Span::default(),
         );
         let fact = less_than(name("a"), Expr::MethodCall(call));
-        for variable in ["a", "v", "b"] {
-            assert!(fact.mentions(variable), "`a < v.len()` and `{variable}`");
+        for variable in ["a", "v", "i"] {
+            assert!(fact.mentions(variable), "`a < v.get(i)` and `{variable}`");
         }
+        assert!(!fact.mentions("b"), "`a < v.get(i)` and `b`");
     }
 }

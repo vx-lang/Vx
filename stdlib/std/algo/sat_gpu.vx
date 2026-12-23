@@ -22,7 +22,9 @@ import std::vec;
 /// Adds to `count[0]` the number of clauses that `values` makes false, with one lane for each
 /// clause. `words` is a view of `Solver::clause_words`, and `starts` holds `Solver::clause_starts`.
 /// `values[v - 1]` is 1 when variable `v` is true, and 0 when it is false.
-pub fn count_false_clauses<M : Memory>(words : &Tensor<i32, [?], Memory::M>, starts : &Tensor<i32, [?], Memory::M>, values : &Tensor<i32, [?], Memory::M>, count : &Tensor<i32, [?], Memory::M>) -> void {
+pub fn count_false_clauses<M : Memory>(words : &Tensor<i32, [?], Memory::M>, starts : &Tensor<i32, [?], Memory::M>, values : &Tensor<i32, [?], Memory::M>, count : &Tensor<i32, [?], Memory::M>) -> void
+ensures atomic(count)
+{
   let n = starts.len();
   if n == 0 {
     return;
@@ -404,28 +406,26 @@ fn run_walk(f : &WalkFormula, walkers : i32, flips : i32, seed : i32, stop : &At
   // A machine with no GPU memory makes no walk.
   if comptime Reachable<Topology::CPU, Topology::Device> {
     let lits = transfer(&unsafe {
-      tensor_view_1d(f.lits.as_mut_ptr() as *const i32, f.lits.len())
+      tensor_view_1d(f.lits.as_ptr(), f.lits.len())
     }, Memory::HBM);
     let cstart = transfer(&unsafe {
-      tensor_view_1d(f.cstart.as_mut_ptr() as *const i32, f.cstart.len())
+      tensor_view_1d(f.cstart.as_ptr(), f.cstart.len())
     }, Memory::HBM);
-    let occ = transfer(&unsafe {
-      tensor_view_1d(f.occ.as_mut_ptr() as *const i32, f.occ.len())
-    }, Memory::HBM);
+    let occ = transfer(&unsafe { tensor_view_1d(f.occ.as_ptr(), f.occ.len()) }, Memory::HBM);
     let ostart = transfer(&unsafe {
-      tensor_view_1d(f.ostart.as_mut_ptr() as *const i32, f.ostart.len())
+      tensor_view_1d(f.ostart.as_ptr(), f.ostart.len())
     }, Memory::HBM);
     let weights = transfer(&unsafe {
-      tensor_view_1d(f.weights.as_mut_ptr() as *const i32, f.weights.len())
+      tensor_view_1d(f.weights.as_ptr(), f.weights.len())
     }, Memory::HBM);
     let start_vals = transfer(&unsafe {
-      tensor_view_1d(f.start_vals.as_mut_ptr() as *const i32, f.start_vals.len())
+      tensor_view_1d(f.start_vals.as_ptr(), f.start_vals.len())
     }, Memory::HBM);
     let start_state = transfer(&unsafe {
-      tensor_view_1d(f.start_state.as_mut_ptr() as *const i32, f.start_state.len())
+      tensor_view_1d(f.start_state.as_ptr(), f.start_state.len())
     }, Memory::HBM);
     let start_false = transfer(&unsafe {
-      tensor_view_1d(f.start_false.as_mut_ptr() as *const i32, f.start_false.len())
+      tensor_view_1d(f.start_false.as_ptr(), f.start_false.len())
     }, Memory::HBM);
     let mut vals = transfer(Tensor<i8, [?, ?]>::new([count, n]), Memory::HBM);
     let mut best = transfer(Tensor<i8, [?, ?]>::new([count, n]), Memory::HBM);
