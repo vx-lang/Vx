@@ -1367,7 +1367,7 @@ impl<'r> Lowerer<'r> {
 
     fn lower_drop(&mut self, d: &crate::syntax::DropStmt) -> Lowered<()> {
         let drop = if d.ends_lifetime {
-            match self.binding_named(&d.name) {
+            match self.binding_of_drop(d) {
                 Some(Binding::Slot {
                     reg,
                     ty: LoweredTy::Aggregate(_),
@@ -1411,7 +1411,7 @@ impl<'r> Lowerer<'r> {
                 placed: placed_id(d),
             }
         } else {
-            let (reg, from_payload) = match self.binding_named(&d.name).cloned() {
+            let (reg, from_payload) = match self.binding_of_drop(d).cloned() {
                 Some(Binding::Reg(v)) if matches!(v.ty, LoweredTy::Tensor { .. }) => {
                     (v.reg, self.payload_tensors.contains(&v.reg.0))
                 }
@@ -1612,6 +1612,14 @@ impl<'r> Lowerer<'r> {
 
     fn binding_named(&self, name: &Symbol) -> Option<&Binding> {
         self.scope.get(self.names.get(name)?)
+    }
+
+    /// What a drop frees. A drop can name a local that a later `let` hid.
+    fn binding_of_drop(&self, d: &crate::syntax::DropStmt) -> Option<&Binding> {
+        match d.local {
+            Some(local) => self.scope.get(&local),
+            None => self.binding_named(&d.name),
+        }
     }
 
     fn ast_type_of(&self, id: &IdentifierExpr) -> Option<&Type> {

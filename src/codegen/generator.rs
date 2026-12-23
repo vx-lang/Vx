@@ -2198,13 +2198,17 @@ impl<'c> MeliorGenerator<'c> {
         d: &syntax::stmt::DropStmt,
         block: melior::ir::BlockRef<'c, 'c>,
     ) -> Result<Option<melior::ir::BlockRef<'c, 'c>>, LowerError> {
+        // A drop can name a local that a later `let` hid.
+        let local = d.local.or_else(|| self.local_named(&d.name));
         if d.ends_lifetime {
-            let (value, _) = self.value_named(&d.name).ok_or_else(|| {
-                LowerError::from(format!(
-                    "the end of the lifetime of an unknown name {}",
-                    d.name
-                ))
-            })?;
+            let (value, _) = local
+                .and_then(|l| self.env.get(&l).copied())
+                .ok_or_else(|| {
+                    LowerError::from(format!(
+                        "the end of the lifetime of an unknown name {}",
+                        d.name
+                    ))
+                })?;
             // A struct that is not `mut` and not borrowed is a value with no slot.
             if !self.started_slots.contains(&Self::slot_key(value)) {
                 return Ok(Some(block));
@@ -2226,7 +2230,9 @@ impl<'c> MeliorGenerator<'c> {
         }
         // The tensor itself, or a tensor field of a struct being dropped.
         let place = d.expr.as_deref().cloned().unwrap_or_else(|| {
-            Expr::Identifier(syntax::IdentifierExpr::new(d.name.clone(), d.span))
+            let mut id = syntax::IdentifierExpr::new(d.name.clone(), d.span);
+            id.local = local;
+            Expr::Identifier(id)
         });
         let (buffer, ty, block) = self.generate_expr(&place, block)?;
         // A rank-0 tensor is a plain number here: there is nothing to free.
@@ -2236,10 +2242,7 @@ impl<'c> MeliorGenerator<'c> {
         let drop = WaitingDrop::Tensor {
             buffer,
             flag: d.flag.clone(),
-            field: d.expr.is_some()
-                || self
-                    .local_named(&d.name)
-                    .is_some_and(|l| self.payload_tensors.contains(&l)),
+            field: d.expr.is_some() || local.is_some_and(|l| self.payload_tensors.contains(&l)),
             placed: d.placement.as_ref().and_then(|p| self.placed_topology(p)),
         };
         if d.after_value {

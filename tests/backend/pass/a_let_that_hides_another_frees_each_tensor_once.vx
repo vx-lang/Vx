@@ -72,12 +72,12 @@ fn returns_early(c : bool) -> f32 {
 }
 
 // `r` reads the first `a` after the `let` that hides it, so the first `a` waits for the end of
-// the function.
+// the function. The `return` drops both tensors.
 fn read_after_the_let() -> f32 {
   let a = filled(2.0);
   let r = &a;
   let a = filled(0.25);
-  // DROPS: drop in read_after_the_let: __vx_hidden_{{[0-9]+}}, before the return on line [[@LINE+1]]
+  // DROPS-COUNT-2: drop in read_after_the_let: a, before the return on line [[@LINE+1]]
   return total(r) + total(&a);
 }
 
