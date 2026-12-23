@@ -20,7 +20,9 @@ fn keep(v : Vec<i64>) -> i32 {
   return v.len();
 }
 
-// CHECK: Error[E4002] at {{.*}}moves_of_a_field_that_a_task_uses.vx:[[@LINE+9]]:16: Cannot access 's' because it is mutably borrowed. The task from the `spawn` at line [[@LINE+6]] uses it at line [[@LINE+7]], and it is not joined yet. A task holds what it uses until its `join()`, or until the end of its `tasks` block. Call `h.join()` before this line.
+// The move breaks the borrow that the task holds, so it is also E4007.
+// CHECK: Error[E4002] at {{.*}}moves_of_a_field_that_a_task_uses.vx:[[@LINE+10]]:16: Cannot access 's' because it is mutably borrowed. The task from the `spawn` at line [[@LINE+7]] uses it at line [[@LINE+8]], and it is not joined yet. A task holds what it uses until its `join()`, or until the end of its `tasks` block. Call `h.join()` before this line.
+// CHECK: Error[E4007] at {{.*}}moves_of_a_field_that_a_task_uses.vx:[[@LINE+9]]:16: `s.v` is moved while it is borrowed, and the borrow is used after the move
 fn move_a_field_while_a_task_writes_it() -> void {
   let mut s = S {
     v : Vec<i64>::new()

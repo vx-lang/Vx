@@ -418,9 +418,8 @@ fn lower_match_arm_body<'c>(
                 ..
             }) = stmt
             {
-                let (val, ty, nb) = gen.generate_expr(expr, b)?;
+                let (val, ty, nb) = gen.generate_block_value(expr, b)?;
                 b = nb;
-                b = gen.run_queued_drops(b)?;
                 tail = Some((val, ty));
                 continue;
             }

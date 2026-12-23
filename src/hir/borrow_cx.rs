@@ -13,7 +13,7 @@
 
 use crate::hir::env::{BorrowRecord, RefProvenance};
 use crate::symbol::Symbol;
-use crate::syntax::Type;
+use crate::syntax::{LocalId, Type};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -41,9 +41,9 @@ pub(crate) struct BorrowCx {
     /// Each set is shared with the copies that a loop check or an exit keeps, and a change
     /// makes it its own first.
     pub(crate) moved_vars: Vec<Rc<HashSet<String>>>,
-    /// The fields in `moved_vars`, with the index of their scope, that moved with no note to
-    /// the drop bookkeeping: a field with nothing to drop. A new value for one needs no note.
-    pub(crate) moved_without_a_drop_note: HashSet<(usize, String)>,
+    /// The fields in `moved_vars`, with the local of their variable, that moved with no note
+    /// to the drop bookkeeping: a field with nothing to drop. A new value for one needs no note.
+    pub(crate) moved_without_a_drop_note: HashSet<(LocalId, String)>,
     /// True while the checker reads the field that a `match` tests and no arm binds a name.
     /// The `match` then only reads the field, so a field with nothing to drop stays.
     pub(crate) scrutinee_binds_nothing: bool,
@@ -96,8 +96,13 @@ pub(crate) struct BorrowCx {
     /// The borrows that `r = v` ended, because `r` took a new value. Reset per function.
     pub(crate) ended_by_assignment: Vec<(Symbol, BorrowRecord)>,
     pub(crate) overwritten_on_branch: Option<Symbol>,
-    /// What each view variable (`let r = q[i]`) borrows. Reset per function.
-    pub(crate) views: HashMap<Symbol, crate::hir::check::views::View>,
+    /// What each view variable (`let r = q[i]`) borrows, one map per lexical scope, kept in step
+    /// with `moved_vars`.
+    pub(crate) views: Vec<HashMap<Symbol, crate::hir::check::views::View>>,
+    /// Tail summaries of `if` and `match` expressions, captured before each branch scope closes.
+    /// Every checked expression gets an entry, even when empty, so readers do not re-walk closed
+    /// scopes. Reset per function.
+    pub(crate) expr_tails: HashMap<crate::syntax::Span, crate::hir::check::views::ExprTailSummary>,
     /// The variables bound to a view of memory from a raw pointer (`tensor_view_1d`,
     /// `tensor_view_2d`), with where
     /// that pointer points. Reset per function.
@@ -108,16 +113,16 @@ pub(crate) struct BorrowCx {
     /// The `if`, `match` and `unsafe` blocks, by position, whose value points into one of their
     /// own blocks. That block ends before any code uses the value.
     pub(crate) values_into_their_own_blocks: HashSet<crate::syntax::Span>,
-    /// Each `&` variable that may point to a broadcast, or to a view made from one, by its
-    /// name and the index of its scope: `r` after `let r = &b`. Reset per function.
-    pub(crate) refs_to_broadcasts: HashSet<(String, usize)>,
+    /// Each `&` variable that may point to a broadcast, or to a view made from one: `r` after
+    /// `let r = &b`. Reset per function.
+    pub(crate) refs_to_broadcasts: HashSet<LocalId>,
     /// The tensors each view-making `let` may be part of, keyed by the `let`'s position. The
     /// traffic count reads it after the `let`'s scope has closed.
     pub(crate) view_owners_by_let: HashMap<crate::syntax::Span, Vec<String>>,
-    /// Each variable that a `let` made a view, by its name and the depth of its scope,
-    /// with the tensor that the view is of. The variable may still hold the view after it gets
-    /// a new tensor on one path. Reset per function.
-    pub(crate) declared_views: HashMap<(String, usize), String>,
+    /// Each variable that a `let` made a view, with the tensor that the view is of. The
+    /// variable may still hold the view after it gets a new tensor on one path. Reset per
+    /// function.
+    pub(crate) declared_views: HashMap<LocalId, String>,
     /// The calls whose arguments the checker is checking now, innermost last.
     pub(crate) held_by_calls: Vec<HeldByCall>,
     /// For each call whose operands the checker is checking now, innermost last: the
@@ -147,17 +152,17 @@ pub(crate) struct BorrowCx {
 }
 
 /// What a call uses after its arguments run, so an argument must not assign it. Each place is
-/// a variable, the index of its scope in `TypeChecker::scopes`, and a path in it.
+/// the name of a variable, its local, and a path in it.
 #[derive(Default, Clone)]
 pub(crate) struct HeldByCall {
     /// The place that the call runs on: `g[0]` in `g[0].push(..)`. For the index of a tensor,
     /// the tensor.
-    pub(crate) receiver: Option<(String, usize, Vec<String>)>,
+    pub(crate) receiver: Option<(String, LocalId, Vec<String>)>,
     /// True for the index of a tensor, which is not a call.
     pub(crate) is_index: bool,
     /// What the receiver and the earlier arguments borrow for the call, with no variable to
     /// hold the borrow: `v` in `show(v.get_ref(0), ..)`.
-    pub(crate) borrows: Vec<(String, usize, Vec<String>)>,
+    pub(crate) borrows: Vec<(String, LocalId, Vec<String>)>,
 }
 
 #[derive(Clone)]
@@ -311,7 +316,8 @@ impl Default for BorrowCx {
             loop_exits: Vec::new(),
             loop_logs: Vec::new(),
             loops_outside_the_closure: 0,
-            views: HashMap::new(),
+            views: vec![HashMap::new()],
+            expr_tails: HashMap::new(),
             foreign_views: HashMap::new(),
             const_views: HashSet::new(),
             values_into_their_own_blocks: HashSet::new(),
@@ -887,6 +893,25 @@ impl BorrowCx {
         to: Option<&str>,
         scope_depth: usize,
     ) -> Vec<String> {
+        self.copy_borrows_through_impl(from, to, scope_depth, false)
+    }
+
+    pub(crate) fn copy_borrows_through_to_coarsened(
+        &mut self,
+        from: &str,
+        to: Option<&str>,
+        scope_depth: usize,
+    ) -> Vec<String> {
+        self.copy_borrows_through_impl(from, to, scope_depth, true)
+    }
+
+    fn copy_borrows_through_impl(
+        &mut self,
+        from: &str,
+        to: Option<&str>,
+        scope_depth: usize,
+        coarsen: bool,
+    ) -> Vec<String> {
         let field_value = to.is_some_and(|name| self.is_field_value(name));
         let mut reached: Vec<String> = Vec::new();
         let mut pending = vec![from.to_string()];
@@ -919,16 +944,21 @@ impl BorrowCx {
             // Two variables `from` reaches can hold one borrow. `to` gets one copy of it.
             let mut copies: Vec<BorrowRecord> = Vec::new();
             for r in records.iter().filter(|r| held_by_reached(r)) {
+                let mut path = r.path.clone();
+                if coarsen {
+                    crate::hir::places::push_whole(&mut path);
+                }
                 let same = |c: &BorrowRecord| {
                     c.borrower_name.as_deref() == to
                         && c.scope_depth == scope_depth
                         && c.is_mut == r.is_mut
-                        && c.path == r.path
+                        && c.path == path
                 };
                 if (field_value || !records.iter().any(same)) && !copies.iter().any(same) {
                     copies.push(BorrowRecord {
                         borrower_name: to.map(str::to_string),
                         scope_depth,
+                        path,
                         carried_from: None,
                         ..r.clone()
                     });
@@ -1196,6 +1226,24 @@ impl BorrowCx {
             });
             if list.is_empty() {
                 self.active_borrows.remove(base);
+            }
+        }
+    }
+
+    /// Mark borrows on `base` added by the current call for `call_target` as inexact (`[*]`).
+    /// A call that returns a reference can offset or index inside its argument without recording
+    /// that inner offset in the borrow path.
+    pub(crate) fn coarsen_new_borrows(
+        &mut self,
+        base: &str,
+        prev: &[BorrowRecord],
+        call_target: Option<&str>,
+    ) {
+        if let Some(list) = self.active_borrows.get_mut(base) {
+            for r in list.iter_mut() {
+                if !prev.contains(r) && r.borrower_name.as_deref() == call_target {
+                    crate::hir::places::push_whole(&mut r.path);
+                }
             }
         }
     }

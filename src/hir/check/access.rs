@@ -262,6 +262,31 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// The element `index` of the module `const` table `name` of whole numbers, as a literal of
+    /// its type. `None` for a table of floats and for an index past its end.
+    pub(crate) fn module_const_element(
+        &self,
+        name: &crate::symbol::Symbol,
+        index: i128,
+    ) -> Option<Expr> {
+        let decl = self.env.consts.get(name).copied()?;
+        let table = crate::registry::ConstTable::from_decl(decl).ok()??;
+        let bits = table.elem.int_bits()?;
+        let text = table.values.get(usize::try_from(index).ok()?)?;
+        let mut value = text.parse::<i128>().ok()?;
+        // The table writes an unsigned value past the signed range as the negative number with
+        // the same bits.
+        if value < 0 && !table.elem.is_signed_int() {
+            value += 1i128 << bits;
+        }
+        Some(Expr::Number(NumberExpr {
+            value: value.to_string().into(),
+            ty: Some(table.elem.clone()),
+            span: Span::default(),
+            written: None,
+        }))
+    }
+
     /// The value of the module `const` `name`, an integer or a `bool`, as a literal of its type.
     /// Unlike in `const_int`, a local variable with the name does not hide the `const`.
     pub(crate) fn module_const_literal(&self, name: &crate::symbol::Symbol) -> Option<Expr> {
@@ -432,13 +457,10 @@ impl<'a> TypeChecker<'a> {
     fn assert_same_local(&self, name: &str, local: crate::syntax::LocalId, span: Span) {
         let found = self.scopes.iter().rev().find_map(|s| s.get(name));
         match found.map(|v| v.local) {
-            Some(Some(have)) => assert_eq!(
+            Some(have) => assert_eq!(
                 have, local,
                 "`{name}` at {span:?} is local {local:?}, but the checker's scopes find {have:?}"
             ),
-            Some(None) => {
-                panic!("`{name}` at {span:?} is local {local:?}, but its binder has no ID")
-            }
             None => panic!("`{name}` at {span:?} is local {local:?}, but no scope declares it"),
         }
     }
@@ -458,8 +480,12 @@ impl<'a> TypeChecker<'a> {
                     return ty;
                 }
                 // A probe that drops its errors can type a name outside the scope that declares it.
-                if let Some(local) = id.local.filter(|_| self.kept_from_probe.is_none()) {
-                    self.assert_same_local(&name, local, span);
+                if self.kept_from_probe.is_none() {
+                    match id.local {
+                        Some(local) => self.assert_same_local(&name, local, span),
+                        // A use that the checker added gets the local that the scopes find.
+                        None => id.local = self.local_of(&name),
+                    }
                 }
 
                 // Track variable usage for W1001/W1009 diagnostics
@@ -1072,8 +1098,49 @@ impl<'a> TypeChecker<'a> {
                 _ => break,
             }
         }
+        self.refuse_a_move_of_a_borrowed_field(&root, &path, &place, &access.span);
         self.check_field_move(expr);
         self.consume_field(&root, &path, has_drop_glue);
+    }
+
+    /// E4007 when a field moves while a borrow of it, or of a value that holds it, is still
+    /// used: `let pb = &a;`, then `let ax = a.x;`, then a use of `pb`. A move of the place that
+    /// a call runs on is left to `refuse_a_move_of_the_receiver`, which names the call, when
+    /// that check reports it.
+    fn refuse_a_move_of_a_borrowed_field(
+        &mut self,
+        root: &str,
+        path: &[String],
+        place: &str,
+        at: &crate::syntax::Span,
+    ) {
+        if self.speculating {
+            return;
+        }
+        let local = self.local_of(root);
+        // The receiver check does not run while `skip_borrow_check` is set, and it finds the
+        // receiver with `a_move_takes_the_receiver`, so this check uses the same test.
+        let moved = Self::field_place(root, path);
+        let moves_a_receiver = !self.borrow.skip_borrow_check
+            && self.borrow.held_by_calls.iter().any(|call| {
+                call.receiver.as_ref().is_some_and(|(name, s, p)| {
+                    name == root
+                        && Some(*s) == local
+                        && Self::a_move_takes_the_receiver(&moved, &Self::field_place(name, p))
+                })
+            });
+        let live = self.borrow.live_borrows(root).to_vec();
+        let borrowed = live.iter().any(|b| self.places_may_alias(path, &b.path));
+        if moves_a_receiver || !borrowed {
+            return;
+        }
+        self.errors.error_with_code(
+            crate::diagnostic::DiagnosticCode::E4007,
+            format!(
+                "`{place}` is moved while it is borrowed, and the borrow is used after the move"
+            ),
+            Some(crate::diagnostic::SourceSpan::from_ast_span(at)),
+        );
     }
 
     pub(crate) fn check_memberaccess_expr(&mut self, expr: &mut Expr) -> Type {
@@ -1126,7 +1193,7 @@ impl<'a> TypeChecker<'a> {
                                     || self.borrow.is_pointer_argument(&name, b));
                             if b.is_mut
                                 && !read_of_a_reserved_place
-                                && crate::hir::places::paths_may_alias(&path, &b.path)
+                                && self.places_may_alias(&path, &b.path)
                             {
                                 self.errors.error_with_code(
                                     crate::diagnostic::DiagnosticCode::E4002,
@@ -1740,13 +1807,15 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// The type of `q[a..b]`: rows `a` to `b - 1`, so `q`'s dimensions with the first one
-    /// replaced by `b - a`. Both ends must be literal numbers, and the rows must exist.
+    /// replaced by `b - a`. With literal ends, the rows must exist. With other ends, `ends` is
+    /// the type of the ends, and the number of rows is `?`, a value that the program computes.
     fn range_index_type(
         &mut self,
         el_ty: ElementType,
         dims: &[Dim],
         top: Option<Placement>,
         range: &RangeExpr,
+        ends: &Type,
         span: &crate::syntax::Span,
     ) -> Type {
         use crate::diagnostic::DiagnosticCode;
@@ -1755,13 +1824,20 @@ impl<'a> TypeChecker<'a> {
             Some(Dim::Static(Expr::Number(n))) => n.value.parse::<u64>().ok(),
             _ => None,
         };
+        let integers =
+            matches!(ends, Type::Scalar(e) if e.int_bits().is_some() && *e != ElementType::Bool);
         let problem = match range.literal_ends() {
-            None => Some((
+            None if !integers => Some((
                 DiagnosticCode::E3065,
-                "the ends of a range index must be literal numbers, such as `q[1..3]`: the \
-                 number of rows is part of the type of the range"
-                    .to_string(),
+                format!("the ends of a range index must be integers, and these are {ends}"),
             )),
+            None => {
+                let mut new_dims = dims.to_vec();
+                if let Some(first) = new_dims.first_mut() {
+                    *first = Dim::Dyn(None);
+                }
+                return Type::Tensor(el_ty, new_dims, top);
+            }
             Some((a, b)) if b <= a => Some((
                 DiagnosticCode::E3065,
                 format!("the range `{a}..{b}` is empty: its end must be greater than its start"),
@@ -1782,7 +1858,7 @@ impl<'a> TypeChecker<'a> {
         }
         let (a, b) = range
             .literal_ends()
-            .expect("a range with other ends was refused above");
+            .expect("a range with other ends returned above");
         let mut new_dims = dims.to_vec();
         if let Some(first) = new_dims.first_mut() {
             *first = Dim::Static(Expr::Number(NumberExpr::new(
@@ -1861,10 +1937,7 @@ impl<'a> TypeChecker<'a> {
                 self.indexed_name = None;
                 if let Some((name, mut path)) = place {
                     if !self.borrow.skip_borrow_check && !self.speculating {
-                        crate::hir::places::push_path_element(
-                            &mut path,
-                            crate::hir::places::index_element(idx),
-                        );
+                        crate::hir::places::push_index(&mut path, idx);
                         let live = self.borrow.live_borrows(&name).to_vec();
                         // As for a variable.
                         let conflict = live.iter().find(|b| {
@@ -1872,7 +1945,7 @@ impl<'a> TypeChecker<'a> {
                                 && (self.checking_assign_lhs
                                     || !(self.borrow.held_by_pending_let(b)
                                         || self.borrow.is_pointer_argument(&name, b)))
-                                && crate::hir::places::paths_may_alias(&path, &b.path)
+                                && self.places_may_alias(&path, &b.path)
                         });
                         let conflict = conflict.map(|b| self.held_by_note(b, name.as_ref()));
                         if let Some(note) = conflict {
@@ -1977,7 +2050,7 @@ impl<'a> TypeChecker<'a> {
                 let errors_before_index = self.errors.inner.len();
                 let moved_before_index = self.moved_marks_before_arguments(used_place.as_ref());
                 let held = self.hold_for_the_arguments(used_place.as_ref(), true, None);
-                self.check_expr_type(idx);
+                let idx_ty = self.where_a_range_can_be(idx, |s, e| s.check_expr_type(e));
                 self.release_the_arguments(held);
                 self.refuse_a_move_of_the_receiver(
                     used_place.as_ref(),
@@ -2082,7 +2155,14 @@ impl<'a> TypeChecker<'a> {
                     *inner
                 } else if let (Type::Tensor(el_ty, dims, top), Expr::Range(range)) = (&base, &**idx)
                 {
-                    self.range_index_type(el_ty.clone(), dims, top.clone(), range, &ix_span)
+                    self.range_index_type(
+                        el_ty.clone(),
+                        dims,
+                        top.clone(),
+                        range,
+                        &idx_ty,
+                        &ix_span,
+                    )
                 } else if let Type::Tensor(el_ty, dims, top) = base {
                     if dims.is_empty() {
                         // A rank-0 tensor, `Tensor<f32, []>`, holds one number and has no index.
@@ -2409,7 +2489,10 @@ impl<'a> TypeChecker<'a> {
                 let region = place.as_ref().map_or(self.scopes.len(), |(name, _)| {
                     (self.scope_depth_of(name) + 1).min(self.scopes.len())
                 });
-                if let Some((name, path)) = place {
+                if let Some((name, mut path)) = place {
+                    if self.is_broadcast_root(&name) {
+                        crate::hir::places::collapse_indices(&mut path);
+                    }
                     if *is_mut {
                         self.check_two_mut_element_borrows(&name, &path, span);
                     }
@@ -2420,16 +2503,19 @@ impl<'a> TypeChecker<'a> {
                         // its own borrow of it.
                         if is_reborrow {
                             // What `rq` only borrows shared, `&mut *rq` cannot change either.
-                            for (owner, owner_path, owner_mut) in
+                            for (owner, mut owner_path, owner_mut) in
                                 self.borrow.borrowed_by_with_mutability(&name)
                             {
+                                if !path.is_empty() {
+                                    crate::hir::places::push_whole(&mut owner_path);
+                                }
                                 self.record_result_borrow(&owner, owner_path, *is_mut && owner_mut);
                             }
                         }
                         // `&v[1]` with `v` a view points into what `v` views, and keeps it
                         // borrowed after the last use of `v`. Conflicts are checked on `v`,
                         // which holds its own borrow of it.
-                        if self.borrow.views.contains_key(name.as_str()) {
+                        if self.view_for(name.as_str()).is_some() {
                             let view = self.view_into(name.clone(), path.clone());
                             for (owner, owner_path) in view.owners.iter().chain(&view.behind) {
                                 self.record_result_borrow(owner, owner_path.clone(), *is_mut);
@@ -2524,7 +2610,7 @@ impl<'a> TypeChecker<'a> {
                     .borrower_name
                     .as_ref()
                     .is_some_and(|n| copy_tokens.contains(n))
-                && !crate::hir::places::paths_may_alias(path, &b.path)
+                && !self.places_may_alias(path, &b.path)
                 && path
                     .iter()
                     .zip(&b.path)
@@ -2555,7 +2641,7 @@ impl<'a> TypeChecker<'a> {
             for b in &self.borrow.live_borrows(&base).to_vec() {
                 let plain_read = !b.is_mut
                     && b.borrower_name.as_deref() != Some(name)
-                    && crate::hir::places::paths_may_alias(&path, &b.path);
+                    && self.places_may_alias(&path, &b.path);
                 if plain_read && (outside || crate::hir::check::tasks::is_task_hold(b)) {
                     self.errors.error_with_code(
                         crate::diagnostic::DiagnosticCode::E4003,
@@ -2602,7 +2688,7 @@ impl<'a> TypeChecker<'a> {
                 .is_some_and(|(_, _, d)| self.tasks.outside_the_task(d));
         for b in &self.borrow.live_borrows(name).to_vec() {
             // Split borrows: skip a record whose path is disjoint from this borrow's.
-            if !crate::hir::places::paths_may_alias(path, &b.path) {
+            if !self.places_may_alias(path, &b.path) {
                 continue;
             }
             if atomic && crate::hir::check::tasks::is_atomic_hold(b) {
@@ -2700,10 +2786,7 @@ impl<'a> TypeChecker<'a> {
             }
             Expr::IndexAccess(i) => {
                 let (root, mut path) = self.reborrow_base_and_path(&i.base)?;
-                crate::hir::places::push_path_element(
-                    &mut path,
-                    crate::hir::places::index_element(&i.index),
-                );
+                crate::hir::places::push_index(&mut path, &i.index);
                 Some((root, path))
             }
             _ => None,
@@ -3223,6 +3306,14 @@ impl<'a> TypeChecker<'a> {
         ))
     }
 
+    /// Whether a move of the place `moved` takes the place `receiver` that a call runs on: the
+    /// same place, a value that holds it, or a part of it. Both are written by `field_place`.
+    fn a_move_takes_the_receiver(moved: &str, receiver: &str) -> bool {
+        moved == receiver
+            || receiver.starts_with(&format!("{moved}."))
+            || moved.starts_with(&format!("{receiver}."))
+    }
+
     /// E4007 when an argument moved the place that a call runs on: `v.push(take(v))`, or
     /// `&mut v[take(v)]`. The call uses the place after its arguments run, so it would use a
     /// value that is gone. `before` comes from [`Self::moved_marks_before_arguments`].
@@ -3250,12 +3341,7 @@ impl<'a> TypeChecker<'a> {
         }
         let Some(moved) = now
             .iter()
-            .find(|m| {
-                !was.contains(*m)
-                    && (**m == whole
-                        || whole.starts_with(&format!("{m}."))
-                        || m.starts_with(&format!("{whole}.")))
-            })
+            .find(|m| !was.contains(*m) && Self::a_move_takes_the_receiver(m, &whole))
             .cloned()
         else {
             return;
@@ -3318,7 +3404,7 @@ impl<'a> TypeChecker<'a> {
             return false;
         }
         let receiver = receiver
-            .and_then(|(root, path, _)| Some((root.clone(), self.scope_of(root)?, path.clone())));
+            .and_then(|(root, path, _)| Some((root.clone(), self.local_of(root)?, path.clone())));
         self.borrow
             .held_by_calls
             .push(crate::hir::borrow_cx::HeldByCall {
@@ -3346,7 +3432,7 @@ impl<'a> TypeChecker<'a> {
             .borrow
             .temporaries_since(before)
             .into_iter()
-            .filter_map(|(base, path)| Some((base.to_string(), self.scope_of(&base)?, path)))
+            .filter_map(|(base, path)| Some((base.to_string(), self.local_of(&base)?, path)))
             .collect();
         if let Some(call) = self.borrow.held_by_calls.last_mut() {
             call.borrows = borrows;
@@ -3615,11 +3701,11 @@ impl<'a> TypeChecker<'a> {
         {
             return false;
         }
-        let Some(scope) = self.scope_of(root) else {
+        let Some(local) = self.local_of(root) else {
             return false;
         };
-        let overlaps = |(name, s, p): &(String, usize, Vec<String>)| {
-            name == root && *s == scope && crate::hir::places::paths_may_alias(path, p)
+        let overlaps = |(_, l, p): &(String, crate::syntax::LocalId, Vec<String>)| {
+            *l == local && self.places_may_alias(path, p)
         };
         let mut message = None;
         for call in self.borrow.held_by_calls.iter().rev() {
@@ -3691,12 +3777,7 @@ impl<'a> TypeChecker<'a> {
             return;
         }
         // `let mut` does not help a view through a shared reference: it only allows reading.
-        if let Some(shared) = self
-            .borrow
-            .views
-            .get(name)
-            .and_then(|v| v.through_shared.clone())
-        {
+        if let Some(shared) = self.view_for(name).and_then(|v| v.through_shared.clone()) {
             self.errors.error_with_code(
                 crate::diagnostic::DiagnosticCode::E4006,
                 format!(
@@ -3748,7 +3829,7 @@ impl<'a> TypeChecker<'a> {
         let mut report: Option<(crate::diagnostic::DiagnosticCode, String)> = None;
         for b in &self.borrow.live_borrows(base).to_vec() {
             // Overlapping-path conflict, shared with `check_borrow_expr` (#275 §16.2).
-            if !crate::hir::places::paths_may_alias(&path, &b.path) {
+            if !self.places_may_alias(&path, &b.path) {
                 continue;
             }
             // Atomic operations of two tasks do not conflict.
@@ -3800,6 +3881,8 @@ impl<'a> TypeChecker<'a> {
             }
         }
         if persist {
+            let mut path = path;
+            crate::hir::places::push_whole(&mut path);
             self.record_result_borrow(base, path, record_is_mut);
         }
     }
@@ -3902,6 +3985,8 @@ impl<'a> TypeChecker<'a> {
                         *t
                     }
                     Type::Borrow { inner: t, .. } => *t,
+                    // An `Unknown` value already has its error.
+                    Type::Unknown => Type::Unknown,
                     _ => {
                         self.errors
                             .push("Cannot dereference non-pointer type".to_string());

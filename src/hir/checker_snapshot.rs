@@ -458,6 +458,8 @@ impl<'a> TypeChecker<'a> {
             closure_copies,
             let_closure,
             checking_assign_lhs,
+            // One check sets and clears it, so a snapshot needs no copy.
+            range_can_be_here: _,
             borrowed_name,
             whole_value_name,
             checking_field_base,
@@ -919,11 +921,16 @@ mod tests {
         ));
         let mut c = TypeChecker::new(&env, &mut worker);
 
+        let insert = |c: &mut TypeChecker<'_>, n: &str, ty: Type| {
+            let id = c.new_local(n, crate::syntax::LocalKind::Let);
+            c.insert_local(n.into(), ty, id);
+        };
+
         // The scope outside the loop: `outer`, and `s` that holds a text of 2 letters.
         c.push_scope();
         let outer = c.scopes.len() - 1;
-        c.insert("outer".into(), i32_ty.clone());
-        c.insert("s".into(), i32_ty.clone());
+        insert(&mut c, "outer", i32_ty.clone());
+        insert(&mut c, "s", i32_ty.clone());
         c.declared_vars.push(("outer".into(), Span::default()));
         c.declared_names.insert("outer".into());
         c.used_vars.insert("outer".into());
@@ -959,8 +966,8 @@ mod tests {
         ));
 
         // The first pass: `first` and a new `s`, with a text of 5 letters, in the body.
-        c.insert("first".into(), i32_ty.clone());
-        c.insert("s".into(), i32_ty.clone());
+        insert(&mut c, "first", i32_ty.clone());
+        insert(&mut c, "s", i32_ty.clone());
         c.declared_vars.push(("first".into(), Span::default()));
         c.declared_mut_vars.push(("first".into(), Span::default()));
         c.declared_names.insert("first".into());
@@ -999,15 +1006,16 @@ mod tests {
         // It changes a set of the outer scope, which the snapshots keep as it was.
         insert_shared(&mut c.borrow.mutable_vars[outer], "second");
         Rc::make_mut(&mut c.borrow.loop_exits[0].changed_before).insert("second".into());
+        let second = c.new_local("second", crate::syntax::LocalKind::Let);
         Rc::make_mut(&mut c.scopes[outer]).insert(
             "second".into(),
             crate::hir::env::ScopeVar {
                 ty: (i32_ty.clone(), Topology::CPU),
-                local: None,
+                local: second,
             },
         );
         c.declared_names.insert("second".into());
-        c.insert("s".into(), i32_ty.clone());
+        insert(&mut c, "s", i32_ty.clone());
         Rc::make_mut(&mut c.string_literal_lets[inner]).insert("s".into(), 9);
         assert!(!before.borrow.mutable_vars[outer].contains("second"));
         assert!(!before.borrow.loop_exits[0]

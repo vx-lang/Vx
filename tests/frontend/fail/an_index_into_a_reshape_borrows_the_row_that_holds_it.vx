@@ -7,9 +7,8 @@
 //===----------------------------------------------------------------------===//
 // RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 //
-// `v = m.reshape([4, 2])` has another shape than `m`. So `v[2]` is not `m[2]`: it is the
-// elements 4 and 5 of `m`, which are in `m[1]`, and it borrows `m[1]`. An index into a
-// broadcast borrows all of the tensor that it views.
+// `v = m.reshape([4, 2])` has another shape than `m`, so an index into `v` borrows all of `m`.
+// An index into a broadcast also borrows all of the tensor that it views.
 
 struct S {
   t : Tensor<i32, [2, 4]>,

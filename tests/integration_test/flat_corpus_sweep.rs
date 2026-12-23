@@ -283,6 +283,8 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "frontend/pass/packages/import_from_a_package.vx", // needs --package
         "frontend/pass/packages/vx_pqc_field.vx",          // needs --package
         "frontend/pass/packages/vx_pqc_fn_dsa_check.vx",   // needs --package
+        "frontend/pass/packages/vx_pqc_ntt_dsa.vx",        // needs --package
+        "frontend/pass/packages/vx_pqc_ntt_kem.vx",        // needs --package
         "frontend/pass/packages/vx_pqc_pack.vx",           // needs --package
         "frontend/pass/packages/vx_pqc_poly.vx",           // needs --package
         "frontend/pass/packages/vx_pqc_sha2.vx",           // needs --package
@@ -309,6 +311,14 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "optimizations/pass/apple_gpu_counted_loops_are_for_loops_in_metal_shading_language.vx",
         // needs --machine
         "optimizations/pass/apple_gpu_i16_multiplication_in_metal_shading_language.vx",
+        // needs --machine
+        "optimizations/pass/apple_gpu_unordered_lane_reductions_use_simd_ops.vx",
+        // needs --machine
+        "optimizations/pass/apple_gpu_strided_shared_offsets_fold_into_address.vx",
+        // needs --machine
+        "optimizations/pass/apple_gpu_dead_subgroup_barriers_are_elided.vx",
+        // needs --machine
+        "optimizations/pass/apple_gpu_negative_stride_shared_view_is_not_split.vx",
         // needs --machine and split-file
         "optimizations/pass/apple_gpu_usize_multiplication_in_metal_shading_language.vx",
         "optimizations/pass/lane_matmuls_in_metal_shading_language.vx",
@@ -326,6 +336,8 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "optimizations/pass/a_library_for_the_apple_gpu_waits_before_it_returns.vx",
         // needs --machine
         "optimizations/pass/extern_fns_in_a_program_for_the_apple_gpu_return_without_a_wait.vx",
+        // needs --machine
+        "optimizations/pass/a_borrowed_variable_of_an_unrolled_loop_in_a_gpu_kernel.vx",
         "optimizations/pass/book_gpu_blocks_and_lanes.vx", // needs --machine
         "optimizations/pass/book_gpu_histogram_with_atomics.vx", // needs --machine
         "optimizations/pass/book_gpu_row_sums_in_shared_memory.vx", // needs --machine

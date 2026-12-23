@@ -929,6 +929,8 @@ impl<'a> TypeChecker<'a> {
             }
             self.consteval.uncertain_branch_depth -= uncertain;
         }
+        let mut branch_tail = crate::hir::check::views::ExprTailSummary::default();
+        self.capture_block_tail(&if_expr.then_block, &then_ty, &mut branch_tail);
         self.pop_branch_scope(&if_expr.then_block);
         let then_ends = self.no_path_reaches_the_end(&if_expr.then_block, false);
         self.record_loop_branch_next(then_ends);
@@ -972,6 +974,7 @@ impl<'a> TypeChecker<'a> {
                     }
                     self.consteval.uncertain_branch_depth -= uncertain;
                 }
+                self.capture_block_tail(else_b, &else_ty, &mut branch_tail);
                 self.pop_branch_scope(else_b);
                 if named {
                     self.pointer_branches.pop();
@@ -1050,6 +1053,7 @@ impl<'a> TypeChecker<'a> {
                 then_ty = Type::Struct("void".into(), None);
             }
         }
+        self.record_expr_tail_summary(if_expr.span, branch_tail);
         let else_facts = self.consteval.constraints.split_off(facts_before);
         let pointers_else = std::mem::take(&mut self.pointer_facts);
         // When one branch ends early, the code after the `if` is reached only through the other,
@@ -1239,7 +1243,28 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Run `check` on `expr`, which stands where a range can be: the bound of a `for` loop, or
+    /// an index. Anywhere else, `check_range_expr` refuses a range.
+    pub(crate) fn where_a_range_can_be<T>(
+        &mut self,
+        expr: &mut Expr,
+        check: impl FnOnce(&mut Self, &mut Expr) -> T,
+    ) -> T {
+        self.range_can_be_here = matches!(expr, Expr::Range(_));
+        let result = check(self, expr);
+        self.range_can_be_here = false;
+        result
+    }
+
     pub(crate) fn check_range_expr(&mut self, expr: &mut Expr) -> Type {
+        // A range in its bounds, as in `for i in 0..f(1..2)`, is not where a range can be.
+        let can_be_here = std::mem::replace(&mut self.range_can_be_here, false);
+        if !can_be_here && !self.speculating {
+            self.errors.push(
+                "a range (`a..b`) cannot be a value. Use it as the bound of a `for` loop"
+                    .to_string(),
+            );
+        }
         match expr {
             Expr::Range(RangeExpr {
                 start,
@@ -1334,11 +1359,14 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// Whether `pattern`, matched against a value of type `ty`, takes a part that has to move:
-    /// it binds a name to something linear that is not `Copy`. The names get their types as
-    /// in `bind_pattern_variables`.
+    /// it binds a name to something linear that is not `Copy`, or to a `&mut`, which a copy
+    /// would duplicate. The names get their types as in `bind_pattern_variables`.
     fn pattern_moves(&mut self, pattern: &Pattern, ty: &Type) -> bool {
         match pattern {
-            Pattern::Identifier(_, _) => ty.is_linear() && !self.is_copy(ty),
+            Pattern::Identifier(_, _) => {
+                ty.is_linear() && !self.is_copy(ty)
+                    || matches!(ty, Type::Borrow { is_mut: true, .. })
+            }
             Pattern::EnumVariant {
                 enum_name,
                 variant_name: variant,
@@ -1624,7 +1652,7 @@ impl<'a> TypeChecker<'a> {
             for (base, record) in scrutinee_borrows {
                 // `&r.f` with `r` a reference points where `r` points, which the copy above gives.
                 let through_a_reference =
-                    !record.path.is_empty() && self.is_reference_variable(base);
+                    !crate::hir::places::is_whole(&record.path) && self.is_reference_variable(base);
                 if base != &name && !through_a_reference {
                     self.borrow.record(
                         base,
@@ -1686,7 +1714,7 @@ impl<'a> TypeChecker<'a> {
             for (base, record) in scrutinee_borrows {
                 // `&r.f` with `r` a reference points where `r` points, which the copy above gives.
                 let through_a_reference =
-                    !record.path.is_empty() && self.is_reference_variable(base);
+                    !crate::hir::places::is_whole(&record.path) && self.is_reference_variable(base);
                 if base != &name && !through_a_reference {
                     self.borrow.record(
                         base,
@@ -1702,12 +1730,13 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    pub(crate) fn bind_pattern_variables(&mut self, pattern: &Pattern, expr_ty: &Type) {
+    pub(crate) fn bind_pattern_variables(&mut self, pattern: &mut Pattern, expr_ty: &Type) {
         match pattern {
             Pattern::Identifier(name, local) => {
                 // As for a `let`: the borrows of an older variable of this name wait.
                 self.shadow_borrows(name);
-                self.insert_local(name.to_string(), expr_ty.clone(), *local);
+                let local = self.local_of_binder(local, name, crate::syntax::LocalKind::Pattern);
+                self.insert_local(name.to_string(), expr_ty.clone(), local);
             }
             Pattern::EnumVariant {
                 enum_name,
@@ -1721,7 +1750,7 @@ impl<'a> TypeChecker<'a> {
                     let Some(types) = self.payload_types(enum_name, variant_name, expr_ty) else {
                         return;
                     };
-                    for (i, p) in payloads.iter().enumerate() {
+                    for (i, p) in payloads.iter_mut().enumerate() {
                         let mut p_ty = types.get(i).cloned().unwrap_or(Type::Unknown);
                         // Through a reference, a name binds a reference to its part of the value.
                         if let Type::Borrow {
@@ -1743,7 +1772,9 @@ impl<'a> TypeChecker<'a> {
                 } else {
                     for p in payloads {
                         if let Pattern::Identifier(name, local) = p {
-                            self.insert_local(name.to_string(), Type::Unknown, *local);
+                            let kind = crate::syntax::LocalKind::Pattern;
+                            let local = self.local_of_binder(local, name, kind);
+                            self.insert_local(name.to_string(), Type::Unknown, local);
                         }
                     }
                 }
@@ -1788,8 +1819,8 @@ impl<'a> TypeChecker<'a> {
         match pattern {
             Pattern::Wildcard if !self.drops_glue(expr_ty).is_empty() => {
                 let name = self.drops_fresh("rest");
-                self.insert(name.clone(), expr_ty.clone());
                 *pattern = Pattern::Identifier(name.into(), None);
+                self.bind_pattern_variables(pattern, expr_ty);
             }
             Pattern::EnumVariant {
                 enum_name,
@@ -2040,6 +2071,7 @@ impl<'a> TypeChecker<'a> {
                 let mut arms_that_can_end: Vec<Span> = Vec::new();
                 let uncertain = (arms.len() > 1) as u32;
                 let mut prev_arm_ended_early = false;
+                let mut arm_tail = crate::hir::check::views::ExprTailSummary::default();
                 if !arms.is_empty() {
                     self.record_loop_branch_start();
                 }
@@ -2088,7 +2120,7 @@ impl<'a> TypeChecker<'a> {
                         .push(Self::pointer_arm_name(&arm.pattern));
                     self.push_scope();
                     self.check_literal_pattern_range(&arm.pattern, &expr_ty, &arm.span);
-                    self.bind_pattern_variables(&arm.pattern, &expr_ty);
+                    self.bind_pattern_variables(&mut arm.pattern, &expr_ty);
                     let mut takes_value = !place;
                     if *binds_references {
                         self.hold_what_the_matched_reference_holds(
@@ -2112,7 +2144,7 @@ impl<'a> TypeChecker<'a> {
                             self.drops_arm_takes(|c| c.match_moves(match_expr));
                         }
                         self.push_scope();
-                        self.bind_pattern_variables(&arm.pattern, &expr_ty);
+                        self.bind_pattern_variables(&mut arm.pattern, &expr_ty);
                         // `match *p` takes nothing: through a reference the move is refused
                         // (E4008), and through a raw pointer the value stays with its owner.
                         takes_value = matches!(**match_expr, Expr::Identifier(_));
@@ -2179,6 +2211,7 @@ impl<'a> TypeChecker<'a> {
                     {
                         arms_that_can_end.push(arm.span);
                     }
+                    self.capture_block_tail(&arm.body, &arm_ty, &mut arm_tail);
                     self.pop_branch_scope(&arm.body);
                     self.pointer_branches.pop();
                     prev_arm_ended_early = self.no_path_reaches_the_end(&arm.body, false);
@@ -2254,6 +2287,7 @@ impl<'a> TypeChecker<'a> {
                 for arm in arm_borrows {
                     self.borrow.add_back_branch(arm);
                 }
+                self.record_expr_tail_summary(*match_span, arm_tail);
                 // With no `_` arm, the value may match no arm at all.
                 if !has_wildcard || values_after_arms.is_empty() {
                     values_after_arms.push(values_before);
@@ -2305,8 +2339,10 @@ impl<'a> TypeChecker<'a> {
                                 );
                             }
                         }
+                        // An `Unknown` scrutinee already has its error, a use after a move
+                        // say.
                         None => {
-                            if match_ty.is_some() {
+                            if match_ty.is_some() && expr_ty != Type::Unknown {
                                 self.errors.error_with_code(
                                     crate::diagnostic::DiagnosticCode::E3020,
                                     "this `match` produces a value but has no arm matching every \
@@ -2452,9 +2488,13 @@ impl<'a> TypeChecker<'a> {
                 let outer_ensures = std::mem::take(&mut self.consteval.current_ensures);
 
                 self.push_scope();
+                assert_eq!(
+                    e.param_locals.len(),
+                    cloned_params.len(),
+                    "the parameters of a closure have IDs"
+                );
                 for (i, (name, ty)) in cloned_params.iter().enumerate() {
-                    let local = e.param_locals.get(i).copied();
-                    self.insert_local(name.to_string(), ty.clone(), local);
+                    self.insert_local(name.to_string(), ty.clone(), e.param_locals[i]);
                 }
                 // The closure's call has its own parameters, which a returned reference may use.
                 let outer_params = self.borrow.current_params.clone();
@@ -2737,7 +2777,7 @@ impl<'a> TypeChecker<'a> {
                     span: e.span,
                 }));
 
-                let call_func = decl::Function {
+                let mut call_func = decl::Function {
                     locals: Vec::new(),
                     is_unsafe: false,
                     visibility: crate::gid::Visibility::Private,
@@ -2758,6 +2798,9 @@ impl<'a> TypeChecker<'a> {
                     file: self.errors.file.clone(),
                     package: None,
                 };
+                // The body holds the IDs of the function around the closure. A parallel compile
+                // does not check this function, so it gets its own IDs here.
+                crate::syntax::locals::number_locals(&mut call_func);
 
                 self.mono.functions.push((call_func, 0));
 
@@ -3261,7 +3304,7 @@ fn visit_new_old_values(
 /// Whether the prover can read the fact `e` as true or false. It knows only numbers, so a `bool`
 /// variable such as the `c` of `if c` is not one. Inside "one branch or another", such a fact
 /// would make the prover ignore the whole fact.
-fn is_a_condition(e: &Expr) -> bool {
+pub(crate) fn is_a_condition(e: &Expr) -> bool {
     match e {
         Expr::RelationalOp(_) => true,
         Expr::LogicalOp(l) => is_a_condition(&l.lhs) && is_a_condition(&l.rhs),

@@ -507,9 +507,10 @@ pub enum DiagnosticCode {
     /// body is not inside a loop around the closure, because the closure can run after the loop
     /// ends.
     E3064,
-    /// A range index `q[a..b]` with ends that are not literal numbers, or with no rows
-    /// (`q[2..2]`, `q[3..1]`). The number of rows, `b - a`, is part of the type of the range, so
-    /// it must be known while compiling. A range past the last row is E8003.
+    /// A range index `q[a..b]` with ends that are not integers, or with literal ends and no rows
+    /// (`q[2..2]`, `q[3..1]`). With literal ends, the number of rows, `b - a`, is part of the
+    /// type of the range. With other ends, the type has `?` rows. A range past the last row is
+    /// E8003.
     E3065,
     /// An `impl` in the wrong file, or with the wrong `extern`. Only the file that declares a
     /// struct or an enum writes a plain `impl` of it. `core` and `std` declare the built-in types,
@@ -1007,9 +1008,9 @@ pub enum DiagnosticCode {
     /// such as a call without `!frees` for that parameter, a store or an `mlir!` block.
     E8012,
     /// A type invariant that is not well formed. An `invariant` comes after the last field of a
-    /// struct, inside its braces. It can use the fields of the struct at any depth, numbers,
-    /// operators, `as` and the pointer clauses `valid`, `initialized` and `overlaps`. It calls
-    /// no other function, and it names no constant.
+    /// struct, inside its braces. It can use the fields of the struct at any depth, the integer
+    /// const parameters of the struct, numbers, operators, `as` and the pointer clauses `valid`,
+    /// `initialized` and `overlaps`. It calls no other function, and it names no constant.
     E8013,
     /// Code outside the module of a type with an invariant changes a field of the type. Only
     /// the module (the `.vx` file) that declares the type can write a field, take a `&mut` to a
