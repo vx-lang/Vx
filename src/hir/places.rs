@@ -512,6 +512,17 @@ mod tests {
     }
 
     #[test]
+    fn the_elements_place_is_apart_from_every_field() {
+        let elements = crate::syntax::StructElements::PATH;
+        let range = path(&[elements, "[0..4]"]);
+        assert!(!paths_may_alias(&range, &path(&["data", "[0]"])));
+        assert!(!paths_may_alias(&range, &path(&["len"])));
+        assert!(!paths_may_alias(&range, &path(&[elements, "[4..8]"])));
+        assert!(paths_may_alias(&range, &path(&[elements, "[2..6]"])));
+        assert!(paths_may_alias(&range, &Vec::<String>::new()));
+    }
+
+    #[test]
     fn only_fields_lack_an_opening_bracket() {
         for (step, spelling) in [
             (Step::Field("t"), "t"),

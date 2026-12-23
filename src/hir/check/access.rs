@@ -1434,11 +1434,11 @@ impl<'a> TypeChecker<'a> {
         Some(call("set", vec![(*ix.index).clone(), value]))
     }
 
-    /// The element type produced by indexing a user container such as `Vec<T>`: resolved from the
-    /// container struct's backing `data : *mut T` field, with the struct's generic parameters
-    /// substituted by the instance's type arguments. So `v[i]` on a `Vec<i32>` is `i32` — not the
-    /// `f32` an unresolved index used to fall back to, a default that permissive coercion hid
-    /// (#240). Returns `None` for anything that isn't such a container.
+    /// The element type produced by indexing a user container such as `Vec<T>`: the type that
+    /// the struct's `#[elements(data, len)]` field `data` points to, with the struct's generic
+    /// parameters substituted by the instance's type arguments. So `v[i]` on a `Vec<i32>` is
+    /// `i32` -- not the `f32` an unresolved index used to fall back to, a default that
+    /// permissive coercion hid (#240). Returns `None` for anything that isn't such a container.
     pub(crate) fn container_element_type(&self, base_ty: &Type) -> Option<Type> {
         let (struct_name, args): (&str, &[Type]) = match base_ty {
             Type::Struct(n, _) => (n.as_ref(), &[]),
@@ -1448,7 +1448,7 @@ impl<'a> TypeChecker<'a> {
             },
             _ => return None,
         };
-        let decl = self
+        let (generics, fields, elements) = if let Some(decl) = self
             .env
             .structs
             .get(struct_name)
@@ -1459,21 +1459,33 @@ impl<'a> TypeChecker<'a> {
                     .iter()
                     .find(|s| s.name.as_ref() == struct_name)
                     .cloned()
-            })?;
+            }) {
+            (
+                decl.generics
+                    .iter()
+                    .map(|g| g.name().into())
+                    .collect::<Vec<_>>(),
+                decl.fields,
+                decl.elements?,
+            )
+        } else {
+            let imported = self.worker.global.registry.struct_fields_of(base_ty)?;
+            (
+                imported.generics.clone(),
+                imported.fields.clone(),
+                imported.elements.clone()?,
+            )
+        };
         let mut mapping = HashMap::new();
-        for (i, param) in decl.generics.iter().enumerate() {
+        for (i, param) in generics.iter().enumerate() {
             if let Some(a) = args.get(i) {
-                mapping.insert(param.name().into(), a.clone());
+                mapping.insert(param.clone(), a.clone());
             }
         }
-        for (f_name, f_type) in &decl.fields {
-            if f_name.as_ref() == "data" {
-                if let Type::Pointer(inner, _, _) | Type::Borrow { inner, .. } =
-                    f_type.substitute(&mapping)
-                {
-                    return Some(*inner);
-                }
-            }
+        let (_, f_type) = fields.iter().find(|(f_name, _)| *f_name == elements.data)?;
+        if let Type::Pointer(inner, _, _) | Type::Borrow { inner, .. } = f_type.substitute(&mapping)
+        {
+            return Some(*inner);
         }
         None
     }

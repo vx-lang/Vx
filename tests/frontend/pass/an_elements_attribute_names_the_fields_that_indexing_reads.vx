@@ -1,0 +1,42 @@
+//===- an_elements_attribute_names_the_fields_that_indexing_reads.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s
+//
+// Indexing a user container reads the pointer field that the type names with
+// `#[elements(ptr, count)]`. The fields do not need to be called `data` and `len`.
+//
+// CHECK-NOT: Error
+// CHECK-LABEL: func.func @_write
+// CHECK-LABEL: func.func @_read
+#[elements(ptr, count)]
+struct Named {
+  ptr : *mut i32,
+  count : i32,
+}
+
+impl Named {
+  fn get(self : &Named, i : i32) -> i32 {
+    return i;
+  }
+
+  fn set(self : &mut Named, i : i32, value : i32) -> void {
+    let _ = i + value;
+  }
+}
+
+fn _read(b : &Named, i : i32) -> i32 {
+  return b[i];
+}
+
+fn _write(b : &mut Named, i : i32, value : i32) -> void {
+  b[i] = value;
+}
+
+fn main() -> i32 {
+  return 0;
+}

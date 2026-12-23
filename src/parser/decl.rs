@@ -1591,7 +1591,102 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    pub(crate) fn parse_struct_decl(&mut self) -> ParseResult<'a, StructDecl> {
+    /// Whether an attribute names the elements of a struct starts here.
+    fn at_elements_attribute(&self) -> bool {
+        self.peek().kind == TokenType::Unknown('#')
+            && matches!(self.peek_n(1).kind, TokenType::LeftBracket)
+            && matches!(&self.peek_n(2).kind, TokenType::Identifier(name) if *name == "elements")
+    }
+
+    /// Read the `#[elements(data, len)]` attributes before an item. Any other attribute is left
+    /// for the caller to report, so its message can still mention `#[derive(...)]`.
+    fn parse_item_attributes(
+        &mut self,
+    ) -> ParseResult<'a, Option<(crate::syntax::decl::StructElements, Token<'a>)>> {
+        let mut elements = None;
+        while self.at_elements_attribute() {
+            let at = self.peek().clone();
+            self.advance();
+            self.consume(&TokenType::LeftBracket, "Expected '[' after '#'")?;
+            if !matches!(self.peek().kind, TokenType::Identifier("elements")) {
+                unreachable!("at_elements_attribute checked the name");
+            }
+            self.advance();
+            self.consume(
+                &TokenType::LeftParen,
+                "Expected '(' after `elements`: write `#[elements(data, len)]`",
+            )?;
+            let data = self
+                .expect_identifier("Expected the field that points to the elements")?
+                .into();
+            self.consume(
+                &TokenType::Comma,
+                "Expected ',' between the element pointer field and the length field",
+            )?;
+            let len = self
+                .expect_identifier("Expected the field that holds the number of elements")?
+                .into();
+            self.consume(
+                &TokenType::RightParen,
+                "Expected ')' after the two field names",
+            )?;
+            self.consume(&TokenType::RightBracket, "Expected ']' after the attribute")?;
+            if elements.is_some() {
+                return Err(
+                    self.error_at(&at, "a struct has one `#[elements(data, len)]` attribute")
+                );
+            }
+            elements = Some((crate::syntax::decl::StructElements { data, len }, at));
+        }
+        Ok(elements)
+    }
+
+    /// Reject an `#[elements(...)]` attribute whose names are not two distinct fields of `name`.
+    fn validate_elements_attribute(
+        &self,
+        name: &crate::symbol::Symbol,
+        fields: &[(crate::symbol::Symbol, crate::syntax::types::Type)],
+        elements: crate::syntax::decl::StructElements,
+        at: &Token<'a>,
+    ) -> ParseResult<'a, ()> {
+        for field in [&elements.data, &elements.len] {
+            if !fields.iter().any(|(f, _)| f == field) {
+                return Err(self.error_at(
+                    at,
+                    &format!(
+                        "`#[elements({}, {})]` names `{field}`, but `{name}` has no field `{field}`",
+                        elements.data, elements.len
+                    ),
+                ));
+            }
+        }
+        if elements.data == elements.len {
+            return Err(self.error_at(
+                at,
+                &format!(
+                    "`#[elements({0}, {0})]` names one field twice; the elements need a pointer \
+                     field and a length field",
+                    elements.data
+                ),
+            ));
+        }
+        if fields
+            .iter()
+            .any(|(f, _)| f.as_ref() == crate::syntax::StructElements::PATH)
+        {
+            return Err(self.error_at(
+                at,
+                "a struct with `#[elements(...)]` cannot have a field named `elements`, because \
+                 `v.elements` names its elements as a place apart from the fields",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn parse_struct_decl(
+        &mut self,
+        elements: Option<(crate::syntax::decl::StructElements, Token<'a>)>,
+    ) -> ParseResult<'a, StructDecl> {
         self.consume(&TokenType::Struct, "Expected 'struct'")?;
         let place_span = self.next_span();
 
@@ -1656,14 +1751,20 @@ impl<'a> Parser<'a> {
             self.generic_params.pop();
         }
 
+        let name: crate::symbol::Symbol = name.into();
+        if let Some((elements, at)) = &elements {
+            self.validate_elements_attribute(&name, &fields, elements.clone(), at)?;
+        }
+
         Ok(StructDecl {
             place: crate::syntax::DeclPlace {
                 file: None,
                 span: place_span,
             },
-            name: name.into(),
+            name,
             generics,
             fields,
+            elements: elements.map(|(elements, _)| elements),
             invariants,
             visibility: Visibility::Private,
             field_levels,
@@ -2454,6 +2555,14 @@ impl<'a> Parser<'a> {
                 self.advance();
             }
 
+            let attributes = self.parse_item_attributes()?;
+            if let Some((_, at)) = &attributes {
+                if (block.is_some() && self.check(&TokenType::RightBrace)) || self.at_level_block()
+                {
+                    return Err(self.error_at(at, "`#[elements(...)]` applies only to a struct"));
+                }
+            }
+
             if block.is_some() && self.match_token(&TokenType::RightBrace) {
                 block = None;
                 continue;
@@ -2500,6 +2609,11 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
+            if let Some((_, at)) = &attributes {
+                if !self.check(&TokenType::Struct) {
+                    return Err(self.error_at(at, "`#[elements(...)]` applies only to a struct"));
+                }
+            }
 
             if self.check(&TokenType::Import) {
                 imports.push(self.parse_import_decl()?);
@@ -2602,7 +2716,7 @@ impl<'a> Parser<'a> {
                 }
             } else if self.check(&TokenType::Struct) {
                 let start = self.peek().clone();
-                let mut s = self.parse_struct_decl()?;
+                let mut s = self.parse_struct_decl(attributes)?;
                 self.declare_type(&mut type_defined_at, &s.name, &start)?;
                 s.visibility = type_level;
                 s.doc_comment = doc_comment;
@@ -3869,6 +3983,76 @@ fn stderr_write(buffer: *const u8, len: i64) -> i64 {
             }
             Err(part) => {
                 let error = format!("{:?}", parsed.expect_err(&input));
+                assert!(error.contains(part), "{input}: {error}");
+            }
+        }
+    }
+    #[test]
+    fn elements_attribute_names_the_pointer_and_length_fields() {
+        let input =
+            "#[elements(data, len)] pub struct Buf<T> { data : *mut T, len : i32, cap : i32 }";
+        let tokens = Lexer::new(input).tokenize();
+        let program = Parser::new(&tokens, input)
+            .parse()
+            .unwrap_or_else(|e| panic!("{input}: {}", e.format(input, None)));
+        assert_eq!(
+            program.structs[0].elements,
+            Some(crate::syntax::StructElements {
+                data: "data".into(),
+                len: "len".into(),
+            })
+        );
+    }
+
+    #[rstest]
+    #[case(
+        "#[elements(data, len)] struct B { data : *mut i32, len : i32, cap : i32 }",
+        Ok(())
+    )]
+    #[case(
+        "#[elements(ptr, count)] struct B { ptr : *mut i32, count : i32 }",
+        Ok(())
+    )]
+    #[case(
+        "#[elements(ptr, len)] struct B { len : i32 }",
+        Err("has no field `ptr`")
+    )]
+    #[case(
+        "#[elements(data, len)] struct B { data : *mut i32 }",
+        Err("has no field `len`")
+    )]
+    #[case(
+        "#[elements(data, data)] struct B { data : *mut i32 }",
+        Err("names one field twice")
+    )]
+    #[case(
+        "#[elements(data, len)] struct B { data : *mut i32, len : i32, elements : i32 }",
+        Err("cannot have a field named `elements`")
+    )]
+    #[case(
+        "#[elements(data, len)] fn f() -> i32 { return 0; }",
+        Err("applies only to a struct")
+    )]
+    #[case(
+        "#[elements(data, len)] #[elements(data, len)] struct B { data : *mut i32, len : i32 }",
+        Err("one `#[elements(data, len)]` attribute")
+    )]
+    #[case(
+        "#[elements(data, len, extra)] struct B { data : *mut i32, len : i32 }",
+        Err("Expected ')'")
+    )]
+    fn an_elements_attribute_has_two_distinct_fields(
+        #[case] input: &str,
+        #[case] expected: Result<(), &str>,
+    ) {
+        let tokens = Lexer::new(input).tokenize();
+        let parsed = Parser::new(&tokens, input).parse();
+        match expected {
+            Ok(()) => {
+                assert!(parsed.is_ok(), "{input}: {parsed:?}");
+            }
+            Err(part) => {
+                let error = parsed.expect_err(input).format(input, None);
                 assert!(error.contains(part), "{input}: {error}");
             }
         }

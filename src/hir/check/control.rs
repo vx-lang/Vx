@@ -2722,6 +2722,7 @@ impl<'a> TypeChecker<'a> {
                     generics: vec![],
                     field_levels: vec![decl::FieldLevel::PUBLIC; env_fields.len()],
                     fields: env_fields.clone(),
+                    elements: None,
                     invariants: Vec::new(),
                     visibility: crate::gid::Visibility::Public,
                     place: Default::default(),

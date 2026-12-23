@@ -1059,6 +1059,7 @@ pub fn build_frozen_registry_with(
                     },
                     fields: s.fields.clone(),
                     field_levels: s.field_levels.clone(),
+                    elements: s.elements.clone(),
                 },
             );
             if !s.invariants.is_empty() {
