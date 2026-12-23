@@ -15392,7 +15392,46 @@ struct FuseAndTileLoopsPass
     if (!reason && fusionWouldCompareAnUnknownAccess(func))
       reason = "a loop next to another loop holds an op that reads or writes "
                "memory, and is no load or store";
+    if (!reason && anOpBetweenLoopsUsesABuffer(func))
+      reason = "an op between two loops, such as a call, can write a buffer";
     return reason;
+  }
+
+  // True if an op between two loop nests of a block takes a buffer and reads
+  // or writes memory in a way that fusion does not see, such as a call. Fusion
+  // takes such an op to write nothing. It then moved a loop that read a buffer
+  // above the call that filled it. Fusion puts a joined loop where one of the
+  // loops was, so an op above or below all the loops of its block is safe.
+  static bool anOpBetweenLoopsUsesABuffer(func::FuncOp func) {
+    auto isMemRef = [](Type t) { return isa<BaseMemRefType>(t); };
+    WalkResult result = func.walk([&](Block *block) {
+      Operation *lastLoop = nullptr;
+      for (Operation &op : *block)
+        if (isa<affine::AffineForOp>(op))
+          lastLoop = &op;
+      bool loopAbove = false;
+      for (Operation &op : *block) {
+        if (&op == lastLoop)
+          break;
+        if (isa<affine::AffineForOp>(op)) {
+          loopAbove = true;
+          continue;
+        }
+        if (!loopAbove)
+          continue;
+        WalkResult inner = op.walk([&](Operation *nested) {
+          // Each check gets a token, see `addTokens`.
+          if (isCheck(nested) || fusionKnowsTheBuffer(nested) ||
+              llvm::none_of(nested->getOperandTypes(), isMemRef))
+            return WalkResult::advance();
+          return WalkResult::interrupt();
+        });
+        if (inner.wasInterrupted())
+          return WalkResult::interrupt();
+      }
+      return WalkResult::advance();
+    });
+    return result.wasInterrupted();
   }
 
   // True if fusion would compare a loop nest that holds an op that reads or
