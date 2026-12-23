@@ -1,0 +1,298 @@
+// RUN: env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_pqc --package vx_pqc=packages/vx_pqc %s --run < packages/vx_pqc/tests/acvp/ml_kem.txt 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning --implicit-check-not=FAIL
+//
+// `vx_pqc::ml_kem` makes the key pairs, the encapsulations and the decapsulations of NIST's ACVP
+// test vectors for ML-KEM, and checks their keys. The program reads the vectors from standard
+// input, and prints how many passed. packages/vx_pqc/tests/acvp/ml_kem_vectors.py made
+// ml_kem.txt from NIST's files. It describes the records, and which vectors ml_kem.txt keeps.
+// packages/vx_pqc/tests/acvp/run_all_ml_kem.sh runs every vector. `--no-trusted-code vx_pqc`
+// stops the compile if the package has trusted code, such as an `unsafe` block, an `mlir!` block
+// or a C function.
+//
+// The program also uses each key pair that it makes. An encapsulation and a decapsulation must
+// give the same shared secret. A ciphertext with a changed first or last byte must give another
+// one, the hash of z and the ciphertext.
+//
+// CHECK: ML-KEM-512: key pairs 25 passed, 0 failed. Encapsulations 2 passed, 0 failed. Decapsulations 2 passed, 0 failed. Key checks 4 passed, 0 failed.
+// CHECK: ML-KEM-768: key pairs 25 passed, 0 failed. Encapsulations 2 passed, 0 failed. Decapsulations 2 passed, 0 failed. Key checks 4 passed, 0 failed.
+// CHECK: ML-KEM-1024: key pairs 25 passed, 0 failed. Encapsulations 2 passed, 0 failed. Decapsulations 2 passed, 0 failed. Key checks 4 passed, 0 failed.
+// CHECK: Uses of the new key pairs: 225 passed, 0 failed.
+// CHECK: every vector passed
+
+import core::convert;
+import core::result;
+import core::slice;
+import std::io;
+import std::root;
+import std::vec;
+import vx_pqc::ml_kem;
+import vx_pqc::sha3;
+
+const SPACE : u8 = 32u8;
+const NEWLINE : u8 = 10u8;
+
+// The kinds of test, as slots of `Counts`.
+const KEY_PAIR : i32 = 0;
+const ENCAPSULATION : i32 = 1;
+const DECAPSULATION : i32 = 2;
+const KEY_CHECK : i32 = 3;
+
+// The records of the vectors, one on each line.
+struct Records {
+  text : Vec<u8>,
+  at : i32,
+}
+
+fn hex_digit(c : u8) -> u8 {
+  if c >= 97u8 {
+    return c - 87u8;
+  }
+  if c >= 65u8 {
+    return c - 55u8;
+  }
+  return c - 48u8;
+}
+
+impl Records {
+  // Skips the spaces, and gives the start and the end of the next word of the line.
+  fn word(self : &mut Records) -> (i32, i32) {
+    let n = self.text.len();
+    while self.at < n && self.text[self.at] == SPACE {
+      self.at = self.at + 1;
+    }
+    let start = self.at;
+    while self.at < n && self.text[self.at] != SPACE && self.text[self.at] != NEWLINE {
+      self.at = self.at + 1;
+    }
+    return (start, self.at);
+  }
+
+  // The first letter of the next word, or 0 at the end of the line.
+  fn kind(self : &mut Records) -> u8 {
+    let (start, end) = self.word();
+    if end == start {
+      return 0u8;
+    }
+    return self.text[start];
+  }
+
+  fn number(self : &mut Records) -> i64 {
+    let (start, end) = self.word();
+    let mut value : i64 = 0;
+    for i in start..end {
+      value = value * 10 + i64::from(self.text[i] - 48u8);
+    }
+    return value;
+  }
+
+  // The bytes of the next word, in hex.
+  fn bytes(self : &mut Records) -> Vec<u8> {
+    let (start, end) = self.word();
+    let mut out = Vec<u8>::new();
+    let mut i = start;
+    while i + 1 < end {
+      out.push(hex_digit(self.text[i]) * 16u8 + hex_digit(self.text[i + 1]));
+      i = i + 2;
+    }
+    return out;
+  }
+
+  fn next_line(self : &mut Records) -> void {
+    let n = self.text.len();
+    while self.at < n && self.text[self.at] != NEWLINE {
+      self.at = self.at + 1;
+    }
+    if self.at < n {
+      self.at = self.at + 1;
+    }
+  }
+
+  fn at_end(self : &Records) -> bool {
+    return self.at >= self.text.len();
+  }
+}
+
+fn params(set : i64) -> MlKem {
+  if set == 1 {
+    return MlKem::ml_kem_512();
+  }
+  if set == 2 {
+    return MlKem::ml_kem_768();
+  }
+  return MlKem::ml_kem_1024();
+}
+
+fn print_name(set : i64) -> void {
+  if set == 1 {
+    print!("ML-KEM-512");
+  } else if set == 2 {
+    print!("ML-KEM-768");
+  } else {
+    print!("ML-KEM-1024");
+  }
+}
+
+fn same(a : &Vec<u8>, b : &Vec<u8>) -> bool {
+  if a.len() != b.len() {
+    return false;
+  }
+  for i in 0..a.len() {
+    if a[i] != b[i] {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn all(v : &Vec<u8>) -> Slice<u8> {
+  return v.slice(0, v.len());
+}
+
+// A copy of `v` with the byte at `at` changed.
+fn changed(v : &Vec<u8>, at : i32) -> Vec<u8> {
+  let mut out = Vec<u8>::with_capacity(v.len());
+  for i in 0..v.len() {
+    if i == at {
+      out.push(v[i] ^ 1u8);
+    } else {
+      out.push(v[i]);
+    }
+  }
+  return out;
+}
+
+fn slot(set : i64, kind : i32) -> i32 {
+  return 4 * ((set - 1) as i32) + kind;
+}
+
+struct Counts {
+  passed : Tensor<i64, [12]>,
+  failed : Tensor<i64, [12]>,
+  own_passed : i64,
+  own_failed : i64,
+}
+
+impl Counts {
+  fn add(self : &mut Counts, set : i64, kind : i32, test : i64, ok : bool) -> void {
+    let s = slot(set, kind);
+    if ok {
+      self.passed[s] = self.passed[s] + 1;
+    } else {
+      self.failed[s] = self.failed[s] + 1;
+      println!("FAIL: test {}", test);
+    }
+  }
+
+  fn own(self : &mut Counts, test : i64, what : i32, ok : bool) -> void {
+    if ok {
+      self.own_passed = self.own_passed + 1;
+    } else {
+      self.own_failed = self.own_failed + 1;
+      println!("FAIL: use {} of the key pair of test {}", what, test);
+    }
+  }
+}
+
+// An encapsulation and a decapsulation with a new key pair, and two changed ciphertexts.
+fn use_key_pair(counts : &mut Counts, p : &MlKem, test : i64, ek : &Vec<u8>, dk : &Vec<u8>) -> void {
+  let mut m = Vec<u8>::with_capacity(32);
+  for i in 0..32 {
+    m.push((7 * i + (test as i32)) as u8);
+  }
+  let (key, c) = p.encaps_internal(&all(ek), &all(&m));
+  let back = p.decaps_internal(&all(dk), &all(&c));
+  counts.own(test, 0, same(&key, &back));
+  // A changed ciphertext gives J(z || c), with z the last 32 bytes of dk.
+  let n = dk.len();
+  for which in 0..2 {
+    let at = which * (c.len() - 1);
+    let wrong = changed(&c, at);
+    let mut j = Keccak::shake256();
+    j.absorb(&dk.slice(n - 32, n));
+    j.absorb(&all(&wrong));
+    let mut rejected = Vec<u8>::with_capacity(32);
+    j.squeeze(&mut rejected, 32);
+    counts.own(test, 1 + which, same(&p.decaps_internal(&all(dk), &all(&wrong)), &rejected));
+  }
+}
+
+fn main(root : Root) -> i32 {
+  let mut input = root.stdin;
+  let mut text = Vec<u8>::new();
+  let _read = input.read_to_end(&mut text).unwrap();
+  let mut r = Records {
+    text : text, at : 0
+  };
+  let mut counts = Counts {
+    passed : Tensor<i64, [12]>::new(), failed : Tensor<i64, [12]>::new(), own_passed : 0, own_failed : 0
+  };
+  while !r.at_end() {
+    let kind = r.kind();
+    if kind == 75u8 {
+      // K: a key pair from the seeds d and z, and the hashes of its keys.
+      let set = r.number();
+      let test = r.number();
+      let d = r.bytes();
+      let z = r.bytes();
+      let want_ek = r.bytes();
+      let want_dk = r.bytes();
+      let p = params(set);
+      let (ek, dk) = p.keygen_internal(&all(&d), &all(&z));
+      let ok = same(&sha3_256(&all(&ek)), &want_ek) && same(&sha3_256(&all(&dk)), &want_dk);
+      counts.add(set, KEY_PAIR, test, ok);
+      use_key_pair(&mut counts, &p, test, &ek, &dk);
+    } else if kind == 69u8 {
+      // E: an encapsulation with the message m, the hash of its ciphertext, and its secret.
+      let set = r.number();
+      let test = r.number();
+      let ek = r.bytes();
+      let m = r.bytes();
+      let want_c = r.bytes();
+      let want_key = r.bytes();
+      let (key, c) = params(set).encaps_internal(&all(&ek), &all(&m));
+      counts.add(set, ENCAPSULATION, test, same(&sha3_256(&all(&c)), &want_c) && same(&key, &want_key));
+    } else if kind == 68u8 {
+      // D: a decapsulation, and its secret.
+      let set = r.number();
+      let test = r.number();
+      let dk = r.bytes();
+      let c = r.bytes();
+      let want_key = r.bytes();
+      counts.add(set, DECAPSULATION, test, same(&params(set).decaps_internal(&all(&dk), &all(&c)), &want_key));
+    } else if kind == 67u8 {
+      // C: the check of an encapsulation key.
+      let set = r.number();
+      let test = r.number();
+      let ek = r.bytes();
+      let passed = r.number() == 1;
+      counts.add(set, KEY_CHECK, test, params(set).check_encapsulation_key(&all(&ek)) == passed);
+    } else if kind == 72u8 {
+      // H: the check of a decapsulation key.
+      let set = r.number();
+      let test = r.number();
+      let dk = r.bytes();
+      let passed = r.number() == 1;
+      counts.add(set, KEY_CHECK, test, params(set).check_decapsulation_key(&all(&dk)) == passed);
+    } else if kind != 35u8 && kind != 0u8 {
+      println!("FAIL: a record of an unknown kind, {}", kind);
+    }
+    r.next_line();
+  }
+  let mut failures : i64 = counts.own_failed;
+  for set in 1..4 {
+    let s = i64::from(set);
+    print_name(s);
+    println!(": key pairs {} passed, {} failed. Encapsulations {} passed, {} failed. Decapsulations {} passed, {} failed. Key checks {} passed, {} failed.",
+    counts.passed[slot(s, KEY_PAIR)], counts.failed[slot(s, KEY_PAIR)],
+    counts.passed[slot(s, ENCAPSULATION)], counts.failed[slot(s, ENCAPSULATION)],
+    counts.passed[slot(s, DECAPSULATION)], counts.failed[slot(s, DECAPSULATION)],
+    counts.passed[slot(s, KEY_CHECK)], counts.failed[slot(s, KEY_CHECK)]);
+    for kind in 0..4 {
+      failures = failures + counts.failed[slot(s, kind)];
+    }
+  }
+  println!("Uses of the new key pairs: {} passed, {} failed.", counts.own_passed, counts.own_failed);
+  if failures == 0 {
+    println!("every vector passed");
+  }
+  return 0;
+}
