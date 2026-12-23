@@ -10,7 +10,7 @@
 // An `Environment` is the right to read the environment variables. Only `std::env` can make one,
 // and a program gets one in its `Root`. Code in another file cannot:
 // - copy an `Environment` with an `impl Copy` (E3066),
-// - make an `Environment` with a struct literal (E8014),
+// - make an `Environment` with a struct literal (E5007),
 // - get the environment right of the program, even in `unsafe`: only `std` can call
 //   `environment_of_the_program` (E5005).
 import std::env;
@@ -30,5 +30,6 @@ fn main() -> i32 {
 }
 
 // CHECK: Error[E3066] at {{.*}}.vx:18:1: `impl Copy for Environment` is in `the_environment_right_cannot_be_forged.vx`, and `env.vx` declares `Environment`
-// CHECK: Error[E8014] at {{.*}}.vx:21:10: this struct literal builds a value of the type `Environment`. `Environment` has an invariant, so only code in `env.vx` can build it
+// CHECK: Error[E5007] at {{.*}}.vx:21:10: this struct literal sets the field `private` of `Environment`. The field is private in `env.vx`, so only code in `env.vx` can change it
+// CHECK: Error at {{.*}}.vx:21:3: Missing field 'private' in initialization of struct 'Environment'
 // CHECK: Error[E5005] at {{.*}}.vx:25:19: `environment_of_the_program` is `pkg` in `env.vx`, so only the package `std` can call it

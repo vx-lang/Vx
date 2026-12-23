@@ -1,0 +1,54 @@
+//===- contracts_that_read_a_constant_table.vx - Vx Compiler ---------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc -j 2 %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: 7 0 3329325298 7
+//
+// A contract that reads an element of a module `const` table at a constant index gets the value
+// of the element. So each call in `main` proves the `requires` of its callee:
+// - `needs_7`: `SMALL[3]` is 7.
+// - `needs_each_below_10`: a range of constant ends is written out for each index, and each
+//   element of `SMALL` is below 10.
+// - `needs_the_second_round`: `ROUNDS[1]` is 3329325298, past the largest `i32`.
+// - `seven`: its `ensures` names `SMALL[3]`, and its result meets the `requires` of `needs_7`.
+
+import core::iter;
+
+const SMALL : Tensor<i32, [4]> = [1i32, 5i32, 2i32, 7i32];
+
+// The first two round constants of SHA-256.
+const ROUNDS : Tensor<u32, [2]> = [0x428a2f98u32, 0xc67178f2u32];
+
+fn needs_7(x : i32) -> i32
+requires x == SMALL[3] {
+  return x;
+}
+
+fn needs_each_below_10() -> i32
+requires range(0, 4).all(| i : i64 | SMALL[i as usize] < 10i32) {
+  return 0i32;
+}
+
+fn needs_the_second_round(x : u32) -> u32
+requires x == ROUNDS[1] {
+  return x;
+}
+
+fn seven() -> i32
+ensures return == SMALL[3] {
+  return 7i32;
+}
+
+fn main() -> i32 {
+  let a = needs_7(7i32);
+  let b = needs_each_below_10();
+  let c = needs_the_second_round(3329325298u32);
+  let d = needs_7(seven());
+  println!("{} {} {} {}", a, b, c, d);
+  return 0;
+}

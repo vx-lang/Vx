@@ -5,10 +5,11 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// The checker refuses a broadcast as an argument (E4018), but it does not see one through a
-// reference. So the program checks the strides of the view when the call gets it. A broadcast
-// that repeats nothing has its elements in one block of memory, and the call reads it. A
-// broadcast that repeats rows stops the program before the call reads past the tensor.
+// The checker refuses a broadcast as an argument (E4018), also through a `&` variable. It does
+// not see what a function returns, so it does not know that the reference from `give_back` points
+// to a broadcast. So the program checks the strides of the view when the call gets it. A
+// broadcast that repeats nothing has its elements in one block of memory, and the call reads it.
+// A broadcast that repeats rows stops the program before the call reads past the tensor.
 //
 // RUN: env VX_NO_AST_FALLBACK=1 not vxc %s 2>&1 | FileCheck %s
 // RUN: not vxc %s --legacy-codegen 2>&1 | FileCheck %s
@@ -31,14 +32,18 @@ fn rows(n : i32) -> Tensor<f32, [?, 4]> {
   return t;
 }
 
+fn give_back<T>(x : T) -> T {
+  return x;
+}
+
 fn main() -> i32 {
   let three = rows(3);
   let same = three.broadcast([3, 4]);
-  let r = &same;
+  let r = give_back(&same);
   println!("one block {}", first_and_last(r));
   let one = rows(1);
   let repeated = one.broadcast([3, 4]);
-  let s = &repeated;
+  let s = give_back(&repeated);
   println!("wrong answer {}", first_and_last(s));
   return 0;
 }

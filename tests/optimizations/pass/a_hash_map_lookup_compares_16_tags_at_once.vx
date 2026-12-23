@@ -5,9 +5,10 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// A `HashMap` lookup compares the 7 bits of the hash with the control bytes of a group of 16
-// slots in one vector compare. In a loop that counts keys, the lookup is part of the loop, and
-// only the insert of a new key is a call.
+// A `HashMap` lookup compares the 7 bits of the hash with the control bytes of a group of 16 slots
+// in one vector compare. In a loop that counts keys, the lookup is part of the loop, and only the
+// insert of a new key is a call. `count_keys` is `pub`, so that LLVM keeps it as a function of its
+// own for the checks to read.
 //
 // RUN: vxc %s -O3 --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | opt -passes='default<O3>' -S | FileCheck %s
 // CHECK-LABEL: define {{.*}} @count_keys(
@@ -21,7 +22,7 @@
 import std::hash_map;
 import std::vec;
 
-fn count_keys(keys : &Vec<u32>) -> i32 {
+pub fn count_keys(keys : &Vec<u32>) -> i32 {
   let mut m = HashMap<u32, i32>::new();
   for i in 0..keys.len() {
     let c = m.get_or_insert(keys[i], 0);

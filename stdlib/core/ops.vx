@@ -17,27 +17,19 @@ import core::marker;
 import core::time;
 
 pub struct Closure0<Ret> {
-  env : *mut i8, func : fn(*mut i8)->Ret,
-
-  invariant true,
+  pub get env : *mut i8, pub get func : fn(*mut i8)->Ret,
 }
 
 pub struct Closure1<Arg, Ret> {
-  env : *mut i8, func : fn(*mut i8, Arg)->Ret,
-
-  invariant true,
+  pub get env : *mut i8, pub get func : fn(*mut i8, Arg)->Ret,
 }
 
 pub struct Closure2<Arg1, Arg2, Ret> {
-  env : *mut i8, func : fn(*mut i8, Arg1, Arg2)->Ret,
-
-  invariant true,
+  pub get env : *mut i8, pub get func : fn(*mut i8, Arg1, Arg2)->Ret,
 }
 
 pub struct Closure3<Arg1, Arg2, Arg3, Ret> {
-  env : *mut i8, func : fn(*mut i8, Arg1, Arg2, Arg3)->Ret,
-
-  invariant true,
+  pub get env : *mut i8, pub get func : fn(*mut i8, Arg1, Arg2, Arg3)->Ret,
 }
 
 // A closure value is a pair of pointers and owns neither, so copying one is a copy.

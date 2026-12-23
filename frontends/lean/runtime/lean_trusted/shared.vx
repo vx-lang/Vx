@@ -39,23 +39,19 @@ import std::alloc;
 
 /// A value on the heap with a count of its owners. A clone shares the value, and the drop of
 /// the last owner drops the value.
-struct Shared<T> {
+pub struct Shared<T> {
+  // The fields are private, so only this file can build a `Shared`. Other code could copy
+  // `block` into a second owner and leave the count at 1.
   block : *mut i64,
   value : PhantomData<T>,
-
-  // Only this file can build a `Shared`. Other code could copy `block` into a second owner and
-  // leave the count at 1.
-  invariant true,
 }
 
 /// The value of a `Shared<T>` whose count was 1. Only its owner can reach the value, so it can
 /// change it.
-struct Unique<T> {
+pub struct Unique<T> {
+  // The fields are private, so only this file can build a `Unique`, for the same reason.
   block : *mut i64,
   value : PhantomData<T>,
-
-  // Only this file can build a `Unique`, for the same reason.
-  invariant true,
 }
 
 // Each owner gives `&T` to the task that holds it, and the last drop can be in any task, as with

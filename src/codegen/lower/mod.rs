@@ -336,6 +336,8 @@ pub(crate) fn extract_mlir_element_type(ty: Type<'_>) -> Result<&'static str, St
             (true, 16) => Ok("i16"),
             (true, 32) => Ok("i32"),
             (true, 64) => Ok("i64"),
+            (true, 128) => Ok("i128"),
+            (true, 256) => Ok("i256"),
             _ => Err(unsupported()),
         };
     }
@@ -416,9 +418,8 @@ fn lower_match_arm_body<'c>(
                 ..
             }) = stmt
             {
-                let (val, ty, nb) = gen.generate_expr(expr, b)?;
+                let (val, ty, nb) = gen.generate_block_value(expr, b)?;
                 b = nb;
-                b = gen.run_queued_drops(b)?;
                 tail = Some((val, ty));
                 continue;
             }
@@ -1173,10 +1174,9 @@ pub fn generate_match_chain<'c>(
         return Ok(block);
     }
     // A name arm (`other => ..`) matches every value, like `_`, and gives the value that name.
-    if let Pattern::Identifier(name) = &arm.pattern {
-        gen.note_shadow(name.as_ref());
-        gen.env
-            .insert(name.to_string().into(), (match_val, _match_ty));
+    if let Pattern::Identifier(name, local) = &arm.pattern {
+        let local = gen.declare(name, *local);
+        gen.env.insert(local, (match_val, _match_ty));
         lower_match_arm_body(gen, &arm.body, block, merge_block, value_ty)?;
         gen.close_blocks_to(depth);
         return Ok(block);
@@ -1275,9 +1275,10 @@ pub fn generate_match_chain<'c>(
     {
         let slots = crate::codegen::lower::expr::enum_payload_slots(_match_ty);
         for (position, pattern) in payloads.iter().enumerate() {
-            let Pattern::Identifier(name) = pattern else {
+            let Pattern::Identifier(name, local) = pattern else {
                 continue;
             };
+            let local = gen.declare(name, *local);
             // Through a reference, the name is the address of the payload's slot.
             if let Some((
                 address,
@@ -1319,7 +1320,7 @@ pub fn generate_match_chain<'c>(
                     .build()?;
                 let slot = then_block.append_operation(gep).result(0)?.into();
                 gen.ast_env.insert(
-                    name.to_string().into(),
+                    local,
                     syntax::Type::Borrow {
                         inner: Box::new(payload),
                         mem_space: None,
@@ -1327,8 +1328,7 @@ pub fn generate_match_chain<'c>(
                         region_id: 0,
                     },
                 );
-                gen.note_shadow(name.as_ref());
-                gen.env.insert(name.to_string().into(), (slot, gen.ptr_ty));
+                gen.env.insert(local, (slot, gen.ptr_ty));
                 continue;
             }
             // The Vx type of the name, so a later `transfer` of it knows where its data is, and a
@@ -1346,8 +1346,8 @@ pub fn generate_match_chain<'c>(
                 position,
                 matched_ty,
             ) {
-                Some(ty) => gen.ast_env.insert(name.to_string().into(), ty),
-                None => gen.ast_env.remove(name.as_ref()),
+                Some(ty) => gen.ast_env.insert(local, ty),
+                None => gen.ast_env.remove(&local),
             };
             let Some(&payload_ty) = slots.get(position) else {
                 continue;
@@ -1417,10 +1417,9 @@ pub fn generate_match_chain<'c>(
                 )?;
                 let (val, ty) = as_tensor(gen, val, ty)?;
                 if tensor.is_some() {
-                    payload_tensors.push(name.clone());
+                    payload_tensors.push(local);
                 }
-                gen.note_shadow(name.as_ref());
-                gen.env.insert(name.to_string().into(), (val, ty));
+                gen.env.insert(local, (val, ty));
                 continue;
             }
 
@@ -1475,11 +1474,9 @@ pub fn generate_match_chain<'c>(
             };
             let (payload_val, payload_ty) = as_tensor(gen, payload_val, payload_ty)?;
             if tensor.is_some() {
-                payload_tensors.push(name.clone());
+                payload_tensors.push(local);
             }
-            gen.note_shadow(name.as_ref());
-            gen.env
-                .insert(name.to_string().into(), (payload_val, payload_ty));
+            gen.env.insert(local, (payload_val, payload_ty));
         }
     }
 
@@ -1513,7 +1510,7 @@ fn map_callee<'c>(
     f: &Expr,
 ) -> Result<(String, Option<Value<'c, 'c>>, melior::ir::BlockRef<'c, 'c>), LowerError> {
     if let Expr::Identifier(id) = f {
-        if !gen.env.contains_key(&id.name) && gen.functions.contains_key(&id.name) {
+        if gen.value_of(id).is_none() && gen.functions.contains_key(&id.name) {
             return Ok((id.name.to_string(), None, block));
         }
     }
@@ -1880,13 +1877,15 @@ pub(crate) fn lower_print_call<'c>(
     // integers carry no sign, and its runtime printer reads them signed.
     let mut unsigned_tensor = false;
     if let Expr::AsCast(cast) = print_arg {
-        if let syntax::Type::Tensor(e, _, _) = &cast.target_ty {
+        if let Some(e) = cast.target_ty.peel_tensor_element() {
             unsigned_tensor = matches!(
                 e,
                 syntax::types::ElementType::U8
                     | syntax::types::ElementType::U16
                     | syntax::types::ElementType::U32
                     | syntax::types::ElementType::U64
+                    | syntax::types::ElementType::U128
+                    | syntax::types::ElementType::U256
             );
             print_arg = &cast.expr;
         }
@@ -1921,8 +1920,12 @@ pub(crate) fn lower_print_call<'c>(
         ("f64", _) => "printMemrefF64",
         ("i32", true) => "printMemrefU32",
         ("i64", true) => "printMemrefU64",
+        ("i128", true) => "printMemrefU128",
+        ("i256", true) => "printMemrefU256",
         ("i32", false) => "printMemrefI32",
         ("i64", false) => "printMemrefI64",
+        ("i128", false) => "printMemrefI128",
+        ("i256", false) => "printMemrefI256",
         ("bf16", _) => "printMemrefBF16",
         ("i8", true) => "printMemrefU8",
         ("i16", true) => "printMemrefU16",
@@ -2623,6 +2626,7 @@ mod tests {
     fn test_topology_to_i32_npu_non_numeric_falls_back() {
         // NPU with a non-numeric expr should fall back to 100
         let ident_expr = Box::new(Expr::Identifier(syntax::IdentifierExpr {
+            local: None,
             name: "i".into(),
             span: Span::default(),
         }));

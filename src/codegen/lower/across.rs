@@ -939,7 +939,8 @@ fn lower_stretch_on_lane0<'c>(
     if let Some(end) = end {
         for stmt in stmts {
             if let Statement::LetDecl(l) = stmt {
-                keep_in_a_slot(gen, l.name.as_ref(), block, (then_b, end))?;
+                let local = l.local.expect("a `let` has an ID");
+                keep_in_a_slot(gen, (&l.name, local), block, (then_b, end))?;
             }
         }
     }
@@ -999,22 +1000,22 @@ fn hoist_allocas<'c>(guard: Block<'c>, before: Block<'c>) -> Result<(), LowerErr
     Ok(())
 }
 
-/// Gives `name`, a value that `end` computes, a slot that `before` makes, so the code after the
-/// guard can read it. A name whose value or slot is already outside the guard keeps it.
+/// Gives `local`, a value that `end` computes, a slot that `before` makes, so the code after the
+/// guard can read it. A local whose value or slot is already outside the guard keeps it.
 fn keep_in_a_slot<'c>(
     gen: &mut MeliorGenerator<'c>,
-    name: &str,
+    (name, local): (&crate::symbol::Symbol, syntax::LocalId),
     before: Block<'c>,
     (guard, end): (Block<'c>, Block<'c>),
 ) -> Result<(), LowerError> {
-    let key: crate::symbol::Symbol = name.into();
-    let Some((value, _)) = gen.env.get(&key).copied() else {
+    let Some((value, _)) = gen.env.get(&local).copied() else {
         return Ok(());
     };
     if !defined_in(value, guard) && !defined_in(value, end) && !is_argument_of(value, end) {
         return Ok(());
     }
-    if gen.allocs.contains(name) || melior::ir::r#type::MemRefType::try_from(value.r#type()).is_ok()
+    if gen.allocs.contains(&local)
+        || melior::ir::r#type::MemRefType::try_from(value.r#type()).is_ok()
     {
         return Err(LowerError::from(format!(
             "`{name}`, which lane 0 sets, has a buffer or a slot that is not a fixed `memref.alloca`"
@@ -1038,8 +1039,8 @@ fn keep_in_a_slot<'c>(
             .add_operands(&[value, slot])
             .build()?,
     );
-    gen.env.insert(key, (slot, slot_ty));
-    gen.allocs.insert(name.to_string());
+    gen.env.insert(local, (slot, slot_ty));
+    gen.allocs.insert(local);
     Ok(())
 }
 
@@ -1106,15 +1107,14 @@ pub(crate) fn lower_count<'c>(
         .result(0)?
         .into();
     super::expr::emit_zero_fill(gen, &block, host, gen.i32_ty)?;
-    // The count moves to the memory of the region as a tensor that a program moves there. The
-    // name has a space, so no name of the program is the same.
-    let name: crate::symbol::Symbol = "vx count".into();
-    let outer = gen.env.insert(name.clone(), (host, ty));
+    // The count moves to the memory of the region as a tensor that a program moves there.
+    let depth = gen.open_block();
+    let vx_count = gen.declare_new("vx count");
+    gen.env.insert(vx_count, (host, ty));
+    let mut count_use = syntax::IdentifierExpr::new("vx count".into(), s.span);
+    count_use.local = Some(vx_count);
     let transfer = Expr::Transfer(syntax::TransferExpr {
-        expr: Box::new(Expr::Identifier(syntax::IdentifierExpr::new(
-            name.clone(),
-            s.span,
-        ))),
+        expr: Box::new(Expr::Identifier(count_use)),
         space: space.clone(),
         device: None,
         cost: None,
@@ -1126,10 +1126,7 @@ pub(crate) fn lower_count<'c>(
         span: s.span,
     });
     let lowered = gen.generate_expr(&transfer, block);
-    match outer {
-        Some(entry) => gen.env.insert(name, entry),
-        None => gen.env.remove(&name),
-    };
+    gen.close_blocks_to(depth);
     let (count, _, b) = lowered?;
     block = b;
     let op = melior::ir::operation::OperationResult::try_from(count)

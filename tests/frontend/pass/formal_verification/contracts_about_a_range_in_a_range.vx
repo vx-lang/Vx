@@ -1,0 +1,37 @@
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc %s --action emit-mlir -j 2 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// A range in a range states a fact about each element of a tensor with two dimensions. The
+// contract reads the element at `a[k as usize][l as usize]`, and the function reads it at
+// `a[i][j]`. The casts do not stop the prover from finding the element.
+// `contracts_about_a_range_in_a_range_that_do_not_hold.vx` has the proofs that the prover must
+// refuse.
+
+import core::iter;
+
+fn _indexes_of_type_usize(a : Tensor<i64, [4, 4]>, n : usize, i : usize, j : usize) -> i64
+requires n <= 4 && i < n && j < n
+requires range(0, n as i64).all(| k : i64 | range(0, n as i64).all(| l : i64 | a[k as usize][l as usize] == 0))
+ensures return == 0 {
+  return a[i][j];
+}
+
+fn _indexes_of_type_i64(a : Tensor<i64, [4, 4]>, n : i64, i : i64, j : i64) -> i64
+requires n <= 4 && 0 <= i && i < n && 0 <= j && j < n
+requires range(0, n).all(| k : i64 | range(0, n).all(| l : i64 | a[k as usize][l as usize] == 0))
+ensures return == 0 {
+  return a[i][j];
+}
+
+fn _indexes_with_casts(a : Tensor<i64, [4, 4]>, n : i64, i : i64, j : i64) -> i64
+requires n <= 4 && 0 <= i && i < n && 0 <= j && j < n
+requires range(0, n).all(| k : i64 | range(0, n).all(| l : i64 | a[k as usize][l as usize] == 0))
+ensures return == 0 {
+  return a[i as usize][j as usize];
+}
+
+fn main() -> i32 {
+  return 0;
+}
+
+// CHECK: func.func @main

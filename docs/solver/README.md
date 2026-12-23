@@ -112,6 +112,10 @@ target/release/vxc tests/warnings/pass/w1027_relaxed_transfer_loses_visibility.v
 `VX_SOLVER_LIB` gives the path of the library when it is not beside vxc. A release of Vx has the
 library in `lib/`. With `VX_SOLVER=z3`, vxc uses z3, and needs no library.
 
+A release must run on other machines. So on Linux x86-64, the script builds the library for the
+CPU x86-64-v3 (AVX2), not for each instruction of the machine that builds it.
+`VX_SOLVER_CPU` names another CPU, and `VX_SOLVER_CPU=native` builds for this machine.
+
 ## The cache of answers
 
 Each worker of vxc keeps each answer of the solver written in Vx that passed the check of vxc. For

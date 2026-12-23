@@ -10,8 +10,9 @@
 //! back. The second check of a loop body uses it (`check_block_as` in `stmt.rs`).
 //!
 //! Lists and tables that grow with the size of the program (`MonoState`, `TrafficState`,
-//! `old_values`, `exit_values`, `end_values`, `tensor_values`) are not copied in full when a
-//! snapshot starts.
+//! `old_values`, `exit_values`, `end_values`, `tensor_values`, the declared and used names) are
+//! not copied in full when a snapshot starts. The tables of each scope and the borrow sets are
+//! shared through `Rc`, so a copy costs one count per scope.
 //! A snapshot before a loop keeps only their lengths; a snapshot after the first pass keeps
 //! only the items added past that point.
 
@@ -96,6 +97,7 @@ struct MonoSnapshot {
     closure_literal_borrows: HashMap<Symbol, Vec<(Symbol, bool)>>,
     instantiation_depth: u32,
     being_checked: HashSet<Symbol>,
+    instance_type_args: Vec<Vec<String>>,
     static_method_instances: TrackedSetSnapshot<Symbol>,
     warnings_given: HashMap<String, HashSet<crate::diagnostic::WarningKey>>,
     return_provenances: TrackedMapSnapshot<Symbol, crate::hir::provenance::ReturnProvenance>,
@@ -121,6 +123,7 @@ impl MonoSnapshot {
             closure_literal_borrows,
             instantiation_depth,
             being_checked,
+            instance_type_args,
             static_method_instances,
             warnings_given,
             return_provenances,
@@ -150,6 +153,7 @@ impl MonoSnapshot {
             closure_literal_borrows: closure_literal_borrows.clone(),
             instantiation_depth: *instantiation_depth,
             being_checked: being_checked.clone(),
+            instance_type_args: instance_type_args.clone(),
             static_method_instances: static_method_instances
                 .snapshot(before.map(|b| &b.static_method_instances)),
             warnings_given: warnings_given.clone(),
@@ -176,6 +180,7 @@ impl MonoSnapshot {
             closure_literal_borrows,
             instantiation_depth,
             being_checked,
+            instance_type_args,
             static_method_instances,
             warnings_given,
             return_provenances,
@@ -198,6 +203,7 @@ impl MonoSnapshot {
         mono.closure_literal_borrows = closure_literal_borrows;
         mono.instantiation_depth = instantiation_depth;
         mono.being_checked = being_checked;
+        mono.instance_type_args = instance_type_args;
         mono.static_method_instances
             .restore(static_method_instances);
         mono.warnings_given = warnings_given;
@@ -318,7 +324,7 @@ impl TrafficSnapshot {
 #[derive(Clone)]
 pub(crate) struct CheckerSnapshot {
     worker: crate::session::LocalWorkerState,
-    scopes: Vec<HashMap<crate::symbol::Symbol, (Type, Topology)>>,
+    scopes: Vec<std::rc::Rc<HashMap<crate::symbol::Symbol, crate::hir::env::ScopeVar>>>,
     allow_cross_topology: bool,
     print_borrow_clauses: Option<crate::symbol::Symbol>,
     trusted: Option<std::collections::BTreeSet<crate::hir::check::audit::Trusted>>,
@@ -357,17 +363,20 @@ pub(crate) struct CheckerSnapshot {
     next_id: u32,
     current_return_type: Option<Type>,
     current_function: String,
+    without_invariant: bool,
     current_package: Option<crate::symbol::Symbol>,
     current_assignment_target: crate::hir::env::AssignmentTarget,
-    used_vars: std::collections::HashSet<crate::symbol::Symbol>,
-    declared_vars: Vec<(crate::symbol::Symbol, crate::syntax::Span)>,
-    declared_names: std::collections::HashSet<crate::symbol::Symbol>,
-    declared_mut_vars: Vec<(crate::symbol::Symbol, crate::syntax::Span)>,
-    literal_typed_lets: std::collections::HashMap<String, usize>,
-    string_literal_lets: std::collections::HashMap<String, (usize, usize)>,
+    used_vars: TrackedSetSnapshot<crate::symbol::Symbol>,
+    declared_vars: ListSnapshot<(crate::symbol::Symbol, crate::syntax::Span)>,
+    declared_names: TrackedSetSnapshot<crate::symbol::Symbol>,
+    declared_mut_vars: ListSnapshot<(crate::symbol::Symbol, crate::syntax::Span)>,
+    literal_typed_lets: Vec<std::rc::Rc<HashSet<String>>>,
+    string_literal_lets: Vec<std::rc::Rc<HashMap<String, usize>>>,
     changed_vars: std::collections::HashSet<String>,
     fact_change_frames: Vec<Vec<(String, bool)>>,
     old_values: crate::hir::check::old_values::OldValuesSnapshot,
+    invariant_goals: Vec<crate::hir::check::invariant_proofs::InvariantGoal>,
+    invariants_a_loop_keeps: Vec<String>,
     exit_values: ListSnapshot<ElementType>,
     end_values: ListSnapshot<ElementType>,
     tensor_values: ListSnapshot<ElementType>,
@@ -377,7 +386,7 @@ pub(crate) struct CheckerSnapshot {
     pointer_loops: Vec<crate::hir::check::pointer_facts::LoopExit>,
     invariant_loops: Vec<crate::hir::stmt::InvariantLoop>,
     pointer_branches: Vec<String>,
-    pointer_function: crate::hir::check::pointer_facts::PointerFunction,
+    pointer_function: std::rc::Rc<crate::hir::check::pointer_facts::PointerFunction>,
     tasks: crate::hir::check::tasks::TaskCx,
     expected_type: Option<Type>,
     consteval: crate::hir::check_state::ConstEvalState,
@@ -411,7 +420,11 @@ impl<'a> TypeChecker<'a> {
             worker,
             env: _,
             transfer_cost_graph: _,
+            // A second check of the code adds the same places again, so the set needs no copy.
+            secret_reads: _,
             scopes,
+            // An ID that a probe gave stays taken, so that no two variables get one ID.
+            locals: _,
             allow_cross_topology,
             print_borrow_clauses,
             trusted,
@@ -444,12 +457,15 @@ impl<'a> TypeChecker<'a> {
             closure_copies,
             let_closure,
             checking_assign_lhs,
+            // One check sets and clears it, so a snapshot needs no copy.
+            range_can_be_here: _,
             borrowed_name,
             whole_value_name,
             checking_field_base,
             next_id,
             current_return_type,
             current_function,
+            without_invariant,
             current_package,
             current_assignment_target,
             used_vars,
@@ -463,6 +479,13 @@ impl<'a> TypeChecker<'a> {
             changed_vars,
             fact_change_frames,
             old_values,
+            invariant_goals,
+            // Whether a solver can start does not change, and the types whose invariants were not
+            // proved stay for the one warning of the compile.
+            solver_found: _,
+            invariants_not_proved: _,
+            prove_library_invariants: _,
+            invariants_a_loop_keeps,
             exit_values,
             end_values,
             tensor_values,
@@ -532,17 +555,23 @@ impl<'a> TypeChecker<'a> {
             next_id: *next_id,
             current_return_type: current_return_type.clone(),
             current_function: current_function.clone(),
+            without_invariant: *without_invariant,
             current_package: current_package.clone(),
             current_assignment_target: current_assignment_target.clone(),
-            used_vars: used_vars.clone(),
-            declared_vars: declared_vars.clone(),
-            declared_names: declared_names.clone(),
-            declared_mut_vars: declared_mut_vars.clone(),
+            used_vars: used_vars.snapshot(before.map(|b| &b.used_vars)),
+            declared_vars: ListSnapshot::capture(declared_vars, before.map(|b| &b.declared_vars)),
+            declared_names: declared_names.snapshot(before.map(|b| &b.declared_names)),
+            declared_mut_vars: ListSnapshot::capture(
+                declared_mut_vars,
+                before.map(|b| &b.declared_mut_vars),
+            ),
             literal_typed_lets: literal_typed_lets.clone(),
             string_literal_lets: string_literal_lets.clone(),
             changed_vars: changed_vars.clone(),
             fact_change_frames: fact_change_frames.clone(),
             old_values: old_values.snapshot(before.map(|b| &b.old_values)),
+            invariant_goals: invariant_goals.clone(),
+            invariants_a_loop_keeps: invariants_a_loop_keeps.clone(),
             exit_values: ListSnapshot::capture(exit_values, before.map(|b| &b.exit_values)),
             end_values: ListSnapshot::capture(end_values, before.map(|b| &b.end_values)),
             tensor_values: ListSnapshot::capture(tensor_values, before.map(|b| &b.tensor_values)),
@@ -609,6 +638,7 @@ impl<'a> TypeChecker<'a> {
             next_id,
             current_return_type,
             current_function,
+            without_invariant,
             current_package,
             current_assignment_target,
             used_vars,
@@ -620,6 +650,8 @@ impl<'a> TypeChecker<'a> {
             changed_vars,
             fact_change_frames,
             old_values,
+            invariant_goals,
+            invariants_a_loop_keeps,
             exit_values,
             end_values,
             tensor_values,
@@ -682,17 +714,20 @@ impl<'a> TypeChecker<'a> {
         self.next_id = next_id;
         self.current_return_type = current_return_type;
         self.current_function = current_function;
+        self.without_invariant = without_invariant;
         self.current_package = current_package;
         self.current_assignment_target = current_assignment_target;
-        self.used_vars = used_vars;
-        self.declared_vars = declared_vars;
-        self.declared_names = declared_names;
-        self.declared_mut_vars = declared_mut_vars;
+        self.used_vars.restore(used_vars);
+        declared_vars.restore(&mut self.declared_vars);
+        self.declared_names.restore(declared_names);
+        declared_mut_vars.restore(&mut self.declared_mut_vars);
         self.literal_typed_lets = literal_typed_lets;
         self.string_literal_lets = string_literal_lets;
         self.changed_vars = changed_vars;
         self.fact_change_frames = fact_change_frames;
         self.old_values.restore(old_values);
+        self.invariant_goals = invariant_goals;
+        self.invariants_a_loop_keeps = invariants_a_loop_keeps;
         exit_values.restore(&mut self.exit_values);
         end_values.restore(&mut self.end_values);
         tensor_values.restore(&mut self.tensor_values);
@@ -832,6 +867,7 @@ mod tests {
 
         let ident = |name: &str| {
             Expr::Identifier(IdentifierExpr {
+                local: None,
                 name: name.into(),
                 span: Span::default(),
             })
@@ -860,5 +896,165 @@ mod tests {
         assert_eq!(old.type_of("$old_0"), Some(&ElementType::I32));
         assert_eq!(old.type_of("$old_1"), Some(&ElementType::I64));
         assert_eq!(old.type_of("$old_2"), Some(&ElementType::U32));
+    }
+
+    /// A snapshot before a loop body shares the tables of each scope and the borrow sets. The
+    /// first pass changes only the inner scope. Restoring the snapshot before the loop takes
+    /// back what the first pass declared and used, and restoring the snapshot after the first
+    /// pass puts it back and drops what the second pass did.
+    #[test]
+    fn checker_snapshot_shares_the_scopes_and_restores_both_passes() {
+        use crate::hir::borrow_cx::{insert_shared, LoopExits};
+        use crate::hir::env::GlobalAstEnv;
+        use crate::syntax::{ElementType, Expr, IdentifierExpr};
+        use std::rc::Rc;
+
+        let name = |n: &str| {
+            Expr::Identifier(IdentifierExpr {
+                local: None,
+                name: n.into(),
+                span: Span::default(),
+            })
+        };
+        let i32_ty = Type::Scalar(ElementType::I32);
+        let env = GlobalAstEnv::build(&[]);
+        let mut worker = crate::session::LocalWorkerState::new(std::sync::Arc::new(
+            crate::session::GlobalSession::new(1),
+        ));
+        let mut c = TypeChecker::new(&env, &mut worker);
+
+        let insert = |c: &mut TypeChecker<'_>, n: &str, ty: Type| {
+            let id = c.new_local(n, crate::syntax::LocalKind::Let);
+            c.insert_local(n.into(), ty, id);
+        };
+
+        // The scope outside the loop: `outer`, and `s` that holds a text of 2 letters.
+        c.push_scope();
+        let outer = c.scopes.len() - 1;
+        insert(&mut c, "outer", i32_ty.clone());
+        insert(&mut c, "s", i32_ty.clone());
+        c.declared_vars.push(("outer".into(), Span::default()));
+        c.declared_names.insert("outer".into());
+        c.used_vars.insert("outer".into());
+        Rc::make_mut(&mut c.literal_typed_lets[outer]).insert("outer".into());
+        Rc::make_mut(&mut c.string_literal_lets[outer]).insert("s".into(), 2);
+        insert_shared(&mut c.borrow.mutable_vars[outer], "outer");
+        insert_shared(&mut c.borrow.bound_behind_ref[outer], "outer");
+        c.borrow.loop_exits.push(LoopExits {
+            changed_before: Rc::new(["outer".to_string()].into_iter().collect()),
+            ..Default::default()
+        });
+        // The scope of the loop body.
+        c.push_scope();
+        let inner = c.scopes.len() - 1;
+
+        let before = c.snapshot();
+        assert!(Rc::ptr_eq(&before.scopes[outer], &c.scopes[outer]));
+        assert!(Rc::ptr_eq(&before.scopes[inner], &c.scopes[inner]));
+        assert!(Rc::ptr_eq(&before.pointer_function, &c.pointer_function));
+        let shared = |a: &Vec<Rc<HashSet<String>>>, b: &Vec<Rc<HashSet<String>>>| {
+            a.iter().zip(b).all(|(a, b)| Rc::ptr_eq(a, b))
+        };
+        assert!(shared(&before.borrow.moved_vars, &c.borrow.moved_vars));
+        assert!(shared(&before.borrow.mutable_vars, &c.borrow.mutable_vars));
+        assert!(shared(
+            &before.borrow.bound_behind_ref,
+            &c.borrow.bound_behind_ref
+        ));
+        assert!(shared(&before.literal_typed_lets, &c.literal_typed_lets));
+        assert!(Rc::ptr_eq(
+            &before.borrow.loop_exits[0].changed_before,
+            &c.borrow.loop_exits[0].changed_before
+        ));
+
+        // The first pass: `first` and a new `s`, with a text of 5 letters, in the body.
+        insert(&mut c, "first", i32_ty.clone());
+        insert(&mut c, "s", i32_ty.clone());
+        c.declared_vars.push(("first".into(), Span::default()));
+        c.declared_mut_vars.push(("first".into(), Span::default()));
+        c.declared_names.insert("first".into());
+        c.used_vars.insert("first".into());
+        Rc::make_mut(&mut c.literal_typed_lets[inner]).insert("first".into());
+        Rc::make_mut(&mut c.string_literal_lets[inner]).insert("s".into(), 5);
+        insert_shared(&mut c.borrow.moved_vars[inner], "first");
+        assert_eq!(
+            c.text_len(&name("s")),
+            Some(5),
+            "the inner `s` hides the outer one"
+        );
+        assert!(Rc::ptr_eq(&before.scopes[outer], &c.scopes[outer]));
+        assert!(!Rc::ptr_eq(&before.scopes[inner], &c.scopes[inner]));
+        assert!(before.scopes[inner].is_empty());
+        assert!(before.borrow.moved_vars[inner].is_empty());
+        assert!(before.literal_typed_lets[inner].is_empty());
+        assert!(before.string_literal_lets[inner].is_empty());
+        let after_first = c.snapshot_since(&before);
+
+        // The second pass starts from the state before the loop.
+        c.restore(before.clone());
+        assert!(!c.scopes[inner].contains_key("first"));
+        assert_eq!(c.declared_vars.len(), 1);
+        assert!(c.declared_mut_vars.is_empty());
+        assert!(!c.declared_names.contains("first"));
+        assert!(!c.used_vars.contains("first"));
+        assert!(c.used_vars.contains("outer"));
+        assert!(c.literal_typed_lets[inner].is_empty());
+        assert!(c.string_literal_lets[inner].is_empty());
+        let i64_ty = Type::Scalar(ElementType::I64);
+        assert!(c
+            .literal_default_note(&name("first"), &i32_ty, &i64_ty)
+            .is_none());
+        assert_eq!(c.text_len(&name("s")), Some(2), "the outer `s` again");
+        // It changes a set of the outer scope, which the snapshots keep as it was.
+        insert_shared(&mut c.borrow.mutable_vars[outer], "second");
+        Rc::make_mut(&mut c.borrow.loop_exits[0].changed_before).insert("second".into());
+        let second = c.new_local("second", crate::syntax::LocalKind::Let);
+        Rc::make_mut(&mut c.scopes[outer]).insert(
+            "second".into(),
+            crate::hir::env::ScopeVar {
+                ty: (i32_ty.clone(), Topology::CPU),
+                local: second,
+            },
+        );
+        c.declared_names.insert("second".into());
+        insert(&mut c, "s", i32_ty.clone());
+        Rc::make_mut(&mut c.string_literal_lets[inner]).insert("s".into(), 9);
+        assert!(!before.borrow.mutable_vars[outer].contains("second"));
+        assert!(!before.borrow.loop_exits[0]
+            .changed_before
+            .contains("second"));
+        assert!(!before.scopes[outer].contains_key("second"));
+
+        // Back to the state after the first pass.
+        c.restore(after_first);
+        assert!(c.scopes[inner].contains_key("first"));
+        assert!(!c.scopes[outer].contains_key("second"));
+        assert!(c.borrow.mutable_vars[outer].contains("outer"));
+        assert!(!c.borrow.mutable_vars[outer].contains("second"));
+        assert!(!c.borrow.loop_exits[0].changed_before.contains("second"));
+        assert!(c.borrow.moved_vars[inner].contains("first"));
+        assert_eq!(
+            c.declared_vars
+                .iter()
+                .map(|(n, _)| n.as_ref())
+                .collect::<Vec<_>>(),
+            ["outer", "first"]
+        );
+        assert_eq!(c.declared_mut_vars.len(), 1);
+        assert!(c.declared_names.contains("first"));
+        assert!(!c.declared_names.contains("second"));
+        assert!(c.used_vars.contains("first"));
+        assert!(c.literal_typed_lets[inner].contains("first"));
+        assert!(c
+            .literal_default_note(&name("first"), &i32_ty, &i64_ty)
+            .is_some());
+        assert_eq!(c.text_len(&name("s")), Some(5));
+
+        // The end of the inner scope shows the outer `s` and its text again.
+        c.pop_scope();
+        assert_eq!(c.literal_typed_lets.len(), c.scopes.len());
+        assert_eq!(c.string_literal_lets.len(), c.scopes.len());
+        assert_eq!(c.text_len(&name("s")), Some(2));
+        assert!(c.literal_typed_lets[outer].contains("outer"));
     }
 }

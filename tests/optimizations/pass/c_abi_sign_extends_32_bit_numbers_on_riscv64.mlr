@@ -1,0 +1,31 @@
+// RUN: sed 's/TARGET/riscv64-unknown-linux-gnu/' %s | vx-opt --pass-pipeline="builtin.module(vx-c-abi)" | FileCheck %s --check-prefix=RISCV64
+// RUN: sed 's/TARGET/x86_64-unknown-linux-gnu/' %s | vx-opt --pass-pipeline="builtin.module(vx-c-abi)" | FileCheck %s --check-prefix=OTHER
+// RUN: sed 's/TARGET/aarch64-unknown-linux-gnu/' %s | vx-opt --pass-pipeline="builtin.module(vx-c-abi)" | FileCheck %s --check-prefix=OTHER
+// RUN: sed 's/TARGET/arm64-apple-macosx14.0.0/' %s | vx-opt --pass-pipeline="builtin.module(vx-c-abi)" | FileCheck %s --check-prefix=OTHER
+
+// On riscv64, the C ABI sign-extends a 32-bit integer, signed or unsigned, to 64 bits. A C
+// function reads all 64 bits, so clang marks each `int` and `unsigned` parameter and result
+// `signext`. `vx-c-abi` adds the same mark to each function marked `vx.c_abi`: a C function, or
+// an `extern fn` that C calls. `add_one` is a function that only Vx calls, so it gets no mark.
+// On x86-64 and AArch64, the C ABI does not widen a 32-bit number.
+
+module attributes {llvm.target_triple = "TARGET"} {
+  // RISCV64: llvm.func @c_takes(i32 {llvm.signext}, i64) -> (i32 {llvm.signext}){{$}}
+  // RISCV64: llvm.func @c_gives_nothing(i32 {llvm.signext}){{$}}
+  // RISCV64: llvm.func @vx_takes(%arg0: i32 {llvm.signext}) -> (i32 {llvm.signext}) {
+  // RISCV64: llvm.func @add_one(%arg0: i32) -> i32 {
+  // OTHER: llvm.func @c_takes(i32, i64) -> i32{{$}}
+  // OTHER: llvm.func @c_gives_nothing(i32){{$}}
+  // OTHER: llvm.func @vx_takes(%arg0: i32) -> i32 {
+  // OTHER: llvm.func @add_one(%arg0: i32) -> i32 {
+  llvm.func @c_takes(i32, i64) -> i32 attributes {vx.c_abi}
+  llvm.func @c_gives_nothing(i32) attributes {vx.c_abi}
+  llvm.func @vx_takes(%n: i32) -> i32 attributes {vx.c_abi} {
+    llvm.return %n : i32
+  }
+  llvm.func @add_one(%n: i32) -> i32 {
+    %one = llvm.mlir.constant(1 : i32) : i32
+    %sum = llvm.add %n, %one : i32
+    llvm.return %sum : i32
+  }
+}

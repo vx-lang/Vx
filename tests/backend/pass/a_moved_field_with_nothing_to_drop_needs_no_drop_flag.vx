@@ -1,0 +1,93 @@
+//===- a_moved_field_with_nothing_to_drop_needs_no_drop_flag.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s 2>&1 | FileCheck %s --check-prefix=OUT --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --check-prefix=OUT --implicit-check-not=Error
+//
+// `h.b` holds a `&mut`, so it moves out of `h`, but it has nothing to drop. So its move needs
+// no note to the drop bookkeeping: no flag that tells the drop of `h` whether it moved, and no
+// note when it gets a new value. A note there used to make the drop of `h` drop `h.v`, which
+// `count` had taken, a second time.
+import std::vec;
+
+struct B {
+  r : &mut i32,
+}
+
+struct H {
+  v : Vec<i32>,
+  b : B,
+}
+
+fn take(b : B) -> &mut i32 {
+  return b.r;
+}
+
+fn count(v : Vec<i32>, k : i32) -> i32 {
+  return v.len() + k;
+}
+
+fn make(r : &mut i32) -> H {
+  let mut v = Vec<i32>::new();
+  v.push(3);
+  return H {
+    v : v,
+    b : B {
+      r : r
+    }
+  };
+}
+
+// The drop of `h` drops `h.v`, with no flag.
+// CHECK-LABEL: func.func @moved_in_an_if(
+// CHECK-NOT: memref<i1>
+// CHECK: call @Vec$i32$drop$i32
+// CHECK-NOT: memref<i1>
+// CHECK: return
+fn moved_in_an_if(c : bool) -> i32 {
+  let mut y = 1i32;
+  let h = make(&mut y);
+  if c {
+    let s = h.b;
+    let m = take(s);
+    *m = 5;
+  }
+  return h.v.len() + y;
+}
+
+// `count` takes `h.v`, so nothing of `h` is left to drop.
+// CHECK-LABEL: func.func @given_a_new_value_in_an_argument(
+// CHECK-NOT: memref<i1>
+// CHECK-NOT: call @Vec$i32$drop$i32
+// CHECK: return
+fn given_a_new_value_in_an_argument(c : bool) -> i32 {
+  let mut y = 1i32;
+  let mut z = 2i32;
+  let mut h = make(&mut y);
+  let m = take(h.b);
+  *m = 5;
+  let n = count(h.v, if c {
+    h.b = B {
+      r : &mut z
+    };
+    1
+  } else {
+    0
+  });
+  return n + y;
+}
+
+// Each function runs with `c` true and with `c` false.
+// OUT: {{^}}6 2{{$}}
+// OUT-NEXT: {{^}}7 6{{$}}
+fn main() -> i32 {
+  println!("{} {}", moved_in_an_if(true), moved_in_an_if(false));
+  println!("{} {}", given_a_new_value_in_an_argument(true), given_a_new_value_in_an_argument(false));
+  return 0;
+}

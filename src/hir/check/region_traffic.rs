@@ -231,7 +231,7 @@ impl<'a> TypeChecker<'a> {
         let mut out = PlacedMap::new();
         // Outermost first, so an inner scope's binding overwrites (shadows) an outer one.
         for scope in self.scopes.iter() {
-            for (name, (ty, _)) in scope {
+            for (name, crate::hir::env::ScopeVar { ty: (ty, _), .. }) in scope.iter() {
                 let Some(space) = self.placed_space(ty) else {
                     // Shadowed by an UNPLACED binding of the same name: the outer placed
                     // entry must go, or an access here would be attributed to a space this

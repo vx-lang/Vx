@@ -362,7 +362,94 @@ impl<'a> Parser<'a> {
             && (matches!(
                 self.peek_n(1).kind,
                 TokenType::Fn | TokenType::Unsafe | TokenType::Extern | TokenType::Safe
-            ) || self.at_type_item(1))
+            ) || self.at_type_item(1)
+                || self.at_impl_item(1))
+    }
+
+    /// Whether an impl starts `n` tokens ahead: `impl`, `unsafe impl`, `extern impl` or
+    /// `unsafe extern impl`.
+    fn at_impl_item(&self, n: usize) -> bool {
+        let mut k = n;
+        while k < n + 2 && matches!(self.peek_n(k).kind, TokenType::Unsafe | TokenType::Extern) {
+            k += 1;
+        }
+        self.peek_n(k).kind == TokenType::Impl
+    }
+
+    /// Whether `pub`, `pkg` or `ws` starts an impl here.
+    fn at_impl_level(&self) -> bool {
+        matches!(
+            self.peek().kind,
+            TokenType::Pub | TokenType::Identifier("pkg") | TokenType::Identifier("ws")
+        ) && self.at_impl_item(1)
+    }
+
+    /// Read the level before an impl.
+    fn parse_impl_level(&mut self) -> ParseResult<'a, (Token<'a>, Visibility)> {
+        let at = self.peek().clone();
+        if self.at_level_word("ws") {
+            return Err(self.error(
+                "`ws` needs a workspace group, and Vx has no manifest to declare one yet. Write \
+                 `pkg impl`, or write no level",
+            ));
+        }
+        Ok((at, self.parse_visibility()?))
+    }
+
+    /// Give `ib` the level that the program wrote before it. Only a trait impl takes a level,
+    /// and only `pkg`.
+    fn set_impl_level(
+        &self,
+        ib: &mut ImplBlock,
+        level: Option<&(Token<'a>, Visibility)>,
+    ) -> ParseResult<'a, ()> {
+        let Some((at, level)) = level else {
+            return Ok(());
+        };
+        // The traits that the compiler uses by itself. A `for` loop calls `Iterator::next` with
+        // no check (rule 4 of docs/lang/visibility.md).
+        const USED_BY_THE_COMPILER: [&str; 10] = [
+            "Copy",
+            "Drop",
+            "Iterator",
+            "IntoIterator",
+            "Send",
+            "Sync",
+            "Relocatable",
+            "HostOnly",
+            "SenderOfAChannel",
+            "ReceiverOfAChannel",
+        ];
+        let word = if *level == Visibility::Public {
+            "pub"
+        } else {
+            "pkg"
+        };
+        match &ib.trait_name {
+            None => Err(self.error_at(
+                at,
+                &format!(
+                    "an inherent impl takes no level. Write the level on each of its methods, as \
+                     in `{word} fn`"
+                ),
+            )),
+            Some(_) if *level == Visibility::Public => Err(self.error_at(
+                at,
+                "an impl of a trait has the level of the trait, so it takes no `pub`. Write `pkg \
+                 impl` to keep the impl in its package",
+            )),
+            Some(t) if USED_BY_THE_COMPILER.contains(&t.as_ref()) => Err(self.error_at(
+                at,
+                &format!(
+                    "the compiler uses an impl of `{t}` by itself, in each package that has a \
+                     value of the type. So the impl cannot be `pkg`"
+                ),
+            )),
+            Some(_) => {
+                ib.visibility = *level;
+                Ok(())
+            }
+        }
     }
 
     /// Whether a struct, an enum, a trait or a constant starts `n` tokens ahead.
@@ -370,7 +457,15 @@ impl<'a> Parser<'a> {
         matches!(
             self.peek_n(n).kind,
             TokenType::Struct | TokenType::Enum | TokenType::Trait
-        ) || self.at_const_item_at(n)
+        ) || self.at_sealed_trait(n)
+            || self.at_const_item_at(n)
+    }
+
+    /// Whether `sealed trait` starts `n` tokens ahead. `sealed` is a keyword only before `trait`,
+    /// so a variable can still be named `sealed`.
+    fn at_sealed_trait(&self, n: usize) -> bool {
+        self.peek_n(n).kind == TokenType::Identifier("sealed")
+            && self.peek_n(n + 1).kind == TokenType::Trait
     }
 
     /// Whether `pub`, `pkg` or `ws` starts a struct, an enum, a trait or a constant here.
@@ -506,6 +601,14 @@ impl<'a> Parser<'a> {
         let ensures =
             self.parse_contract_clauses(&TokenType::Ensures, ClauseKind::Ensures, true)?;
 
+        // `without invariant`: `without` is a name everywhere else.
+        let without_invariant = self.check(&TokenType::Identifier("without"))
+            && matches!(self.peek_n(1).kind, TokenType::Invariant);
+        if without_invariant {
+            self.advance();
+            self.advance();
+        }
+
         // `where Reachable<A, B> [, Reachable<C, D>]*` -- topology transfer constraints.
         //
         // The name says what the constraint actually tests: a transfer PATH exists from A to
@@ -564,9 +667,11 @@ impl<'a> Parser<'a> {
         }
 
         Ok(Function {
+            locals: Vec::new(),
             is_unsafe,
             visibility: crate::gid::Visibility::Private,
             exported: false,
+            without_invariant,
             name: name.into(),
             generics,
             params,
@@ -800,15 +905,16 @@ impl<'a> Parser<'a> {
                             )))
                         }
                     };
+                    // A part after a `-` can be a number, as in `x86-64-v3`.
                     while self.match_token(&TokenType::Minus) {
                         match &self.advance().kind {
-                            TokenType::Identifier(s) => {
+                            TokenType::Identifier(s) | TokenType::Number(s) => {
                                 name.push('-');
                                 name.push_str(s);
                             }
                             other => {
                                 return Err(self.error(&format!(
-                                    "`isa:` expects a name after '-', got {:?}",
+                                    "`isa:` expects a name or a number after '-', got {:?}",
                                     other
                                 )))
                             }
@@ -1502,6 +1608,7 @@ impl<'a> Parser<'a> {
 
         self.consume(&TokenType::LeftBrace, "Expected '{'")?;
         let mut fields: Vec<(crate::symbol::Symbol, crate::syntax::types::Type)> = Vec::new();
+        let mut field_levels = Vec::new();
         let mut field_at = std::collections::HashMap::new();
         let mut invariants = Vec::new();
         while !self.check(&TokenType::RightBrace) && !self.check(&TokenType::Eof) {
@@ -1516,6 +1623,7 @@ impl<'a> Parser<'a> {
                          before its first invariant."
                     )));
                 }
+                field_levels.push(self.parse_field_level()?);
                 let at = self.peek().clone();
                 let f_name = self.expect_identifier("Expected field name")?;
                 self.refuse_second_name(&mut field_at, &f_name, &at, "field", &name)?;
@@ -1558,8 +1666,75 @@ impl<'a> Parser<'a> {
             fields,
             invariants,
             visibility: Visibility::Private,
+            field_levels,
             doc_comment: None,
         })
+    }
+
+    /// The level of a field, before its name: nothing for a private field, `pub` or `pkg` for
+    /// both levels, `pub get` to read with `pub` and change with private, and `pub get pkg set`.
+    /// `get`, `set` and `pkg` can still name a field, as in `pub get : u64`.
+    fn parse_field_level(&mut self) -> ParseResult<'a, crate::syntax::decl::FieldLevel> {
+        use crate::syntax::decl::FieldLevel;
+        let word_then_name = |p: &Self, word: &str| {
+            p.peek().kind == TokenType::Identifier(word)
+                && matches!(p.peek_n(1).kind, TokenType::Identifier(_) | TokenType::Pub)
+        };
+        let at_level = |p: &Self| {
+            p.check(&TokenType::Pub) || word_then_name(p, "pkg") || word_then_name(p, "ws")
+        };
+        for word in ["get", "set"] {
+            if word_then_name(self, word) {
+                return Err(self.error(&format!(
+                    "`{word}` comes after a level, as in `pub get pkg set len : u64`"
+                )));
+            }
+        }
+        if !at_level(self) {
+            return Ok(FieldLevel {
+                read: Visibility::Private,
+                write: Visibility::Private,
+            });
+        }
+        let read = self.parse_field_level_word()?;
+        if !word_then_name(self, "get") {
+            return Ok(FieldLevel { read, write: read });
+        }
+        self.advance();
+        let mut write = Visibility::Private;
+        if at_level(self) && self.peek_n(1).kind == TokenType::Identifier("set") {
+            write = self.parse_field_level_word()?;
+            self.advance();
+            let (r, w) = (level_word(read), level_word(write));
+            if write == read {
+                return Err(self.error(&format!(
+                    "`{r} get {w} set` is the same as `{r}`. Write `{r}` alone"
+                )));
+            }
+            if write > read {
+                return Err(self.error(&format!(
+                    "the level to change a field cannot be higher than the level to read it, \
+                     and `{w}` is higher than `{r}`"
+                )));
+            }
+        }
+        Ok(FieldLevel { read, write })
+    }
+
+    /// `pub` or `pkg` in the level of a field.
+    fn parse_field_level_word(&mut self) -> ParseResult<'a, Visibility> {
+        let level = match self.peek().kind {
+            TokenType::Pub => Visibility::Public,
+            TokenType::Identifier("pkg") => Visibility::Package,
+            _ => {
+                return Err(self.error(
+                    "`ws` needs a workspace group, and Vx has no manifest to declare one yet. \
+                     Write `pkg` or `pub`",
+                ))
+            }
+        };
+        self.advance();
+        Ok(level)
     }
 
     /// An invariant names the fields of its struct, so a written `self` is an error. `start` is
@@ -1800,7 +1975,9 @@ impl<'a> Parser<'a> {
                 return Err(self.error("`unsafe fn` on a trait method is not supported yet"));
             }
             if self.check(&TokenType::Pub) {
-                return Err(self.error("a method of a trait needs no `pub`: each one is public"));
+                return Err(
+                    self.error("a method of a trait needs no `pub`: it has the level of the trait")
+                );
             }
             let start = self.pos;
             self.consume(&TokenType::Fn, "Expected 'fn' in trait")?;
@@ -1870,6 +2047,7 @@ impl<'a> Parser<'a> {
             methods,
             assoc_types,
             visibility: Visibility::Private,
+            sealed: false,
         })
     }
 
@@ -2021,11 +2199,17 @@ impl<'a> Parser<'a> {
                 ));
             }
             let mut method = self.parse_function()?;
-            method.visibility = self.level_in_block(
-                visibility,
-                block.as_ref().map(|(level, _)| *level),
-                &pub_token,
-            )?;
+            // The checker gives a method of a trait impl the level of its trait and its impl.
+            // `Public` here keeps it out of internal linkage, because other files call it.
+            method.visibility = if trait_name.is_some() {
+                Visibility::Public
+            } else {
+                self.level_in_block(
+                    visibility,
+                    block.as_ref().map(|(level, _)| *level),
+                    &pub_token,
+                )?
+            };
             method.doc_comment = doc_comment;
             // A method of a generic impl block has the block's parameters in scope, so the
             // method is generic too even when it declares none of its own. Saying so here is
@@ -2075,6 +2259,7 @@ impl<'a> Parser<'a> {
             copied_defaults: Vec::new(),
             is_unsafe: false,
             is_extern: false,
+            visibility: Visibility::Public,
         })
     }
 
@@ -2294,7 +2479,7 @@ impl<'a> Parser<'a> {
                             self.peek_n(1).kind,
                             TokenType::Fn | TokenType::Pub | TokenType::Identifier("pkg")
                         ));
-                if !a_function && !self.at_type_item(0) {
+                if self.at_impl_level() || (!a_function && !self.at_type_item(0)) {
                     return Err(self.error(&format!(
                         "a `{} {{ }}` block can hold only functions, structs, enums, traits and \
                          constants",
@@ -2310,6 +2495,11 @@ impl<'a> Parser<'a> {
                 Visibility::Private
             };
             let type_level = self.level_in_block(written, block_level, &item_start)?;
+            let impl_level = if self.at_impl_level() {
+                Some(self.parse_impl_level()?)
+            } else {
+                None
+            };
 
             if self.check(&TokenType::Import) {
                 imports.push(self.parse_import_decl()?);
@@ -2326,6 +2516,7 @@ impl<'a> Parser<'a> {
                 self.advance();
                 let mut ib = self.parse_impl_block()?;
                 ib.is_extern = true;
+                self.set_impl_level(&mut ib, impl_level.as_ref())?;
                 impls.push(ib);
             } else if self.check(&TokenType::Extern) && !self.at_extern_fn() {
                 let mut at = self.peek().clone();
@@ -2341,11 +2532,31 @@ impl<'a> Parser<'a> {
                     }
                 }
                 externs.extend(block);
-            } else if self.check(&TokenType::Trait) {
+            } else if self.peek().kind == TokenType::Identifier("sealed")
+                && matches!(
+                    self.peek_n(1).kind,
+                    TokenType::Pub | TokenType::Identifier("pkg") | TokenType::Identifier("ws")
+                )
+                && self.peek_n(2).kind == TokenType::Trait
+            {
+                return Err(self.error("write `pub sealed trait`: the level comes first"));
+            } else if self.check(&TokenType::Trait) || self.at_sealed_trait(0) {
                 let start = self.peek().clone();
+                let sealed = self.at_sealed_trait(0);
+                if sealed {
+                    self.advance();
+                }
                 let mut t = self.parse_trait_decl()?;
                 self.declare_type(&mut type_defined_at, &t.name, &start)?;
+                if sealed && type_level != Visibility::Public {
+                    return Err(self.error_at(
+                        &start,
+                        "`sealed` needs `pub`: a file that cannot name the trait cannot implement \
+                         it either. Write `pub sealed trait`, or remove `sealed`",
+                    ));
+                }
                 t.visibility = type_level;
+                t.sealed = sealed;
                 traits.push(t);
             } else if self.check(&TokenType::Unsafe)
                 && matches!(self.peek_n(1).kind, TokenType::Impl)
@@ -2353,6 +2564,7 @@ impl<'a> Parser<'a> {
                 self.advance();
                 let mut ib = self.parse_impl_block()?;
                 ib.is_unsafe = true;
+                self.set_impl_level(&mut ib, impl_level.as_ref())?;
                 impls.push(ib);
             } else if self.check(&TokenType::Unsafe)
                 && matches!(self.peek_n(1).kind, TokenType::Extern)
@@ -2363,6 +2575,7 @@ impl<'a> Parser<'a> {
                 let mut ib = self.parse_impl_block()?;
                 ib.is_unsafe = true;
                 ib.is_extern = true;
+                self.set_impl_level(&mut ib, impl_level.as_ref())?;
                 impls.push(ib);
             } else if self.check(&TokenType::Impl) {
                 // `impl Transfer<Memory::A, Memory::B> for Topology::X { ... }` is a transfer
@@ -2376,12 +2589,16 @@ impl<'a> Parser<'a> {
                     &self.peek_n(1).kind,
                     TokenType::Identifier(s) if &**s == "Transfer"
                 ) || matches!(self.peek_n(1).kind, TokenType::Transfer);
-                if is_transfer_impl {
+                if let (true, Some((at, _))) = (is_transfer_impl, &impl_level) {
+                    return Err(self.error_at(at, "a transfer lowering takes no level"));
+                } else if is_transfer_impl {
                     let mut t = self.parse_transfer_impl()?;
                     t.doc_comment = doc_comment;
                     transfer_impls.push(t);
                 } else {
-                    impls.push(self.parse_impl_block()?);
+                    let mut ib = self.parse_impl_block()?;
+                    self.set_impl_level(&mut ib, impl_level.as_ref())?;
+                    impls.push(ib);
                 }
             } else if self.check(&TokenType::Struct) {
                 let start = self.peek().clone();
@@ -2662,11 +2879,6 @@ impl<'a> Parser<'a> {
         })
     }
 }
-/// `fn main(root : Root) -> i32` gets the capabilities of the program, and
-/// `fn main(root : Root, args : Vec<String>) -> i32` also gets the words of the command line.
-/// Its body becomes the function `main_with_root`. A generated `main` passes it the `Root` and
-/// the words from `std::root`. The generated `unsafe` blocks are not trusted code that a program
-/// wrote, so `vxc --audit` leaves them out. Returns whether `main` takes a `Root`.
 /// The word that writes `level`, for a message.
 fn level_word(level: Visibility) -> &'static str {
     match level {
@@ -2676,6 +2888,11 @@ fn level_word(level: Visibility) -> &'static str {
     }
 }
 
+/// `fn main(root : Root) -> i32` gets the capabilities of the program, and
+/// `fn main(root : Root, args : Vec<String>) -> i32` also gets the words of the command line.
+/// Its body becomes the function `main_with_root`. A generated `main` passes it the `Root` and
+/// the words from `std::root`. The generated `unsafe` blocks are not trusted code that a program
+/// wrote, so `vxc --audit` leaves them out. Returns whether `main` takes a `Root`.
 fn give_main_its_root(functions: &mut Vec<Function>) -> bool {
     let takes_a_root = |f: &Function| {
         f.name.as_ref() == "main" && matches!(&f.params[..], [(_, t)] | [(_, t), _] if is_a_root(t))
@@ -3014,6 +3231,7 @@ fn distributed_matmul(a: Ref<Tensor<f32, [?, ?]>, Memory::CPU_DRAM>, b: Ref<Tens
         let program = parser.parse().unwrap();
         let func = &program.functions[0];
         if let Statement::LetDecl(LetDeclStmt {
+            local: _,
             name,
             is_mut,
             ty_ann: ty,
@@ -3173,6 +3391,7 @@ fn distributed_matmul(a: Ref<Tensor<f32, [?, ?]>, Memory::CPU_DRAM>, b: Ref<Tens
         let mut parser = Parser::new(&tokens, input);
         let program = parser.parse().unwrap();
         if let Statement::ForLoop(ForLoopStmt {
+            local: _,
             iter,
             iterable,
             body,
@@ -3526,6 +3745,132 @@ fn stderr_write(buffer: *const u8, len: i64) -> i64 {
             }
         } else {
             panic!("Expected ExprStmt with semicolon");
+        }
+    }
+
+    /// The level of a field to read and to change. `get`, `set` and `pkg` can still name a
+    /// field. `Err` holds a part of the error for a field that the parser refuses.
+    #[rstest]
+    #[case("x : u64", Ok(("x", Visibility::Private, Visibility::Private)))]
+    #[case("pub x : u64", Ok(("x", Visibility::Public, Visibility::Public)))]
+    #[case("pkg x : u64", Ok(("x", Visibility::Package, Visibility::Package)))]
+    #[case("pub get x : u64", Ok(("x", Visibility::Public, Visibility::Private)))]
+    #[case("pkg get x : u64", Ok(("x", Visibility::Package, Visibility::Private)))]
+    #[case("pub get pkg set x : u64", Ok(("x", Visibility::Public, Visibility::Package)))]
+    #[case("pub get : u64", Ok(("get", Visibility::Public, Visibility::Public)))]
+    #[case("pkg : u64", Ok(("pkg", Visibility::Private, Visibility::Private)))]
+    #[case("set : u64", Ok(("set", Visibility::Private, Visibility::Private)))]
+    #[case("pub get pub set x : u64", Err("is the same as `pub`"))]
+    #[case(
+        "pkg get pub set x : u64",
+        Err("cannot be higher than the level to read it")
+    )]
+    #[case("get x : u64", Err("`get` comes after a level"))]
+    #[case("ws x : u64", Err("needs a workspace group"))]
+    fn a_field_has_a_level_to_read_and_one_to_change(
+        #[case] field: &str,
+        #[case] expected: Result<(&str, Visibility, Visibility), &str>,
+    ) {
+        let input = format!("struct S {{ {field} }}");
+        let tokens = Lexer::new(&input).tokenize();
+        let parsed = Parser::new(&tokens, &input).parse();
+        let (name, read, write) = match expected {
+            Ok(level) => level,
+            Err(part) => {
+                let error = format!("{:?}", parsed.expect_err(&input));
+                assert!(error.contains(part), "{input}: {error}");
+                return;
+            }
+        };
+        let program = parsed.unwrap_or_else(|e| panic!("{input}: {e:?}"));
+        let s = &program.structs[0];
+        assert_eq!(s.fields[0].0.as_ref(), name, "{input}");
+        let level = crate::syntax::decl::FieldLevel { read, write };
+        assert_eq!(s.field_levels, vec![level], "{input}");
+    }
+
+    /// `sealed` before `trait`. It needs `pub`, and it can still name a variable. `Err` holds a
+    /// part of the error for a program that the parser refuses.
+    #[rstest]
+    #[case("pub sealed trait T { fn f(self : &Self) -> i64; }", Ok(true))]
+    #[case("pub { sealed trait T { fn f(self : &Self) -> i64; } }", Ok(true))]
+    #[case("pub trait T { fn f(self : &Self) -> i64; }", Ok(false))]
+    #[case(
+        "pub trait T { fn f(self : &Self) -> i64; } fn g() -> i64 { let sealed = 1; return sealed; }",
+        Ok(false)
+    )]
+    #[case(
+        "pkg sealed trait T { fn f(self : &Self) -> i64; }",
+        Err("`sealed` needs `pub`")
+    )]
+    #[case(
+        "sealed trait T { fn f(self : &Self) -> i64; }",
+        Err("`sealed` needs `pub`")
+    )]
+    #[case(
+        "sealed pub trait T { fn f(self : &Self) -> i64; }",
+        Err("write `pub sealed trait`")
+    )]
+    #[case(
+        "sealed pkg trait T { fn f(self : &Self) -> i64; }",
+        Err("write `pub sealed trait`")
+    )]
+    #[case(
+        "sealed ws trait T { fn f(self : &Self) -> i64; }",
+        Err("write `pub sealed trait`")
+    )]
+    fn a_sealed_trait_is_pub(#[case] input: &str, #[case] expected: Result<bool, &str>) {
+        let tokens = Lexer::new(input).tokenize();
+        let parsed = Parser::new(&tokens, input).parse();
+        match expected {
+            Ok(sealed) => {
+                let program = parsed.unwrap_or_else(|e| panic!("{input}: {e:?}"));
+                assert_eq!(program.traits[0].sealed, sealed, "{input}");
+                assert_eq!(program.traits[0].visibility, Visibility::Public, "{input}");
+            }
+            Err(part) => {
+                let error = format!("{:?}", parsed.expect_err(input));
+                assert!(error.contains(part), "{input}: {error}");
+            }
+        }
+    }
+
+    /// The level of the impl in each `head` that the parser takes, or a part of its error.
+    /// An impl with no level has the level of its trait, which `Public` stands for.
+    #[rstest]
+    #[case("impl Show for P", Ok(Visibility::Public))]
+    #[case("pkg impl Show for P", Ok(Visibility::Package))]
+    #[case("pkg unsafe impl Show for P", Ok(Visibility::Package))]
+    #[case("pkg extern impl Show for P", Ok(Visibility::Package))]
+    #[case("pkg unsafe extern impl Show for P", Ok(Visibility::Package))]
+    #[case("pub impl Show for P", Err("so it takes no `pub`"))]
+    #[case("ws impl Show for P", Err("Write `pkg impl`"))]
+    #[case("pkg impl P", Err("an inherent impl takes no level"))]
+    #[case("pub impl P", Err("as in `pub fn`"))]
+    #[case("pkg impl Drop for P", Err("the compiler uses an impl of `Drop`"))]
+    #[case(
+        "pkg impl Iterator for P",
+        Err("the compiler uses an impl of `Iterator`")
+    )]
+    #[case(
+        "pkg impl Transfer<Memory::A, Memory::B> for Topology::X",
+        Err("takes no level")
+    )]
+    #[case("pkg { pkg impl Show for P", Err("block can hold only"))]
+    fn an_impl_can_be_pkg(#[case] head: &str, #[case] expected: Result<Visibility, &str>) {
+        let close = if head.starts_with("pkg {") { "}" } else { "" };
+        let input = format!("{head} {{ }} {close}");
+        let tokens = Lexer::new(&input).tokenize();
+        let parsed = Parser::new(&tokens, &input).parse();
+        match expected {
+            Ok(level) => {
+                let program = parsed.unwrap_or_else(|e| panic!("{input}: {e:?}"));
+                assert_eq!(program.impls[0].visibility, level, "{input}");
+            }
+            Err(part) => {
+                let error = format!("{:?}", parsed.expect_err(&input));
+                assert!(error.contains(part), "{input}: {error}");
+            }
         }
     }
 }

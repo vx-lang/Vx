@@ -384,26 +384,27 @@ impl<'a> TypeChecker<'a> {
     /// This is what lets a seam be checked with a *value* contract rather than the
     /// coarser visibility one when the producer's payload is known at compile time.
     pub(crate) fn const_value_of(&self, name: &str) -> Option<u64> {
-        let sym = crate::symbol::Symbol::from(name);
-        for env in self.consteval.env.iter().rev() {
-            match env.get(&sym) {
-                // An integer is already exact, so it pins the value field directly.
-                Some(crate::hir::env::Value::Int(i)) => {
-                    return if *i >= 0 { Some(*i as u64) } else { None };
+        match self.known_value(name)? {
+            // An integer is already exact, so it pins the value field directly.
+            crate::hir::env::Value::Int(i) => {
+                if *i >= 0 {
+                    Some(*i as u64)
+                } else {
+                    None
                 }
-                // A float has to be a whole number, and only up to 2^53, past which it may
-                // already be a rounded stand-in for the value the program wrote.
-                Some(crate::hir::env::Value::Number(n)) => {
-                    const F64_EXACT_INT_MAX: f64 = (1u64 << 53) as f64;
-                    if n.fract() == 0.0 && *n >= 0.0 && *n <= F64_EXACT_INT_MAX {
-                        return Some(*n as u64);
-                    }
-                    return None;
-                }
-                _ => {}
             }
+            // A float has to be a whole number, and only up to 2^53, past which it may
+            // already be a rounded stand-in for the value the program wrote.
+            crate::hir::env::Value::Number(n) => {
+                const F64_EXACT_INT_MAX: f64 = (1u64 << 53) as f64;
+                if n.fract() == 0.0 && *n >= 0.0 && *n <= F64_EXACT_INT_MAX {
+                    Some(*n as u64)
+                } else {
+                    None
+                }
+            }
+            _ => None,
         }
-        None
     }
 
     /// Whether `device` can represent `elem` at all, per its `dtypes:` list. E6026.
@@ -1813,6 +1814,10 @@ impl<'a> TypeChecker<'a> {
             }
             (target, self.borrow.snapshot())
         });
+        // `transfer_async(&x, ..)` copies `x` before it returns when `x` is in host memory. The
+        // type of `x` tells that, so the borrow ends after the check, with the token holding none.
+        let async_borrows =
+            (t.is_async && matches!(&*t.expr, Expr::Borrow(_))).then(|| self.borrow.snapshot());
         let inner_ty = self.check_expr_type_flag(&mut t.expr, false);
         if let Some((target, borrows)) = before {
             self.end_unheld_borrows_since(&borrows);
@@ -1863,6 +1868,14 @@ impl<'a> TypeChecker<'a> {
             }
         };
         let source_device = self.source_device_of(&t.expr, &inner_ty);
+        // From GPU memory, or the host memory of another device, the copy can read `x` until the
+        // `wait`, so the token holds the borrow until then.
+        if let Some(borrows) = async_borrows {
+            if source_mem == MemorySpace::CPUDRAM && matches!(source_device, DeviceEnd::None) {
+                let token = self.current_assignment_target.borrower();
+                self.end_borrows_since(&borrows, token.as_deref());
+            }
+        }
         let target_mem = t.space.clone();
         let target_device = t
             .device
@@ -2661,6 +2674,8 @@ impl<'a> TypeChecker<'a> {
                 Some(crate::diagnostic::SourceSpan::from_ast_span(&t.span)),
             );
         }
+        let target = Self::format_memory_place(&edge.target_mem, &edge.target_device);
+        self.note_transfer_in_a_loop(&t.expr, target, &t.span);
         if edge.path.len() > 2 {
             return self.stage_multi_hop(expr, edge, relaxed, consume);
         }
@@ -3070,6 +3085,7 @@ impl<'a> TypeChecker<'a> {
                     self.device_spawn = Some(spawn_span);
                 }
                 self.set_active_topology(actual_top.clone());
+                self.consteval.code_that_may_not_run_depth += 1;
 
                 *top = actual_top;
 
@@ -3095,6 +3111,7 @@ impl<'a> TypeChecker<'a> {
                         kept_inside = true;
                         let value =
                             crate::syntax::Statement::LetDecl(crate::syntax::stmt::LetDeclStmt {
+                                local: None,
                                 name: "$value".into(),
                                 is_mut: false,
                                 ty_ann: None,
@@ -3105,6 +3122,7 @@ impl<'a> TypeChecker<'a> {
                         stmts.push(value);
                         *ret = Some(Box::new(Expr::Identifier(
                             crate::syntax::expr::IdentifierExpr {
+                                local: None,
                                 name: "$value".into(),
                                 span,
                             },
@@ -3207,6 +3225,7 @@ impl<'a> TypeChecker<'a> {
                 self.pop_scope();
 
                 self.set_active_topology(prev_top);
+                self.consteval.code_that_may_not_run_depth -= 1;
                 self.device_spawn = prev_device_spawn;
 
                 // The result of a device kernel is located ON that device: return
