@@ -1513,14 +1513,17 @@ impl<'a> TypeChecker<'a> {
             .args
             .iter()
             .map(|a| {
-                let place = crate::hir::prover::without_borrow(a);
+                let place = self.argument_place(a);
                 crate::hir::prover::to_source(place).map(|_| place.clone())
             })
             .collect();
         let through_mut = |i: usize| matches!(params[i].1, Type::Borrow { is_mut: true, .. });
         let changed: Vec<String> = (0..params.len())
             .filter(|&i| through_mut(i))
-            .filter_map(|i| Self::arg_reborrow_base(&call.args[i]).map(|(root, _)| root))
+            .filter_map(|i| {
+                let arg = self.argument_place(&call.args[i]);
+                Self::arg_reborrow_base(arg).map(|(root, _)| root)
+            })
             .collect();
         if changed.is_empty() {
             return;

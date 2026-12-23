@@ -1141,6 +1141,26 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// The place that the argument `e` of a call gives to a reference parameter: `x` for `&x`,
+    /// and `r` for the reborrow `&*r` of a reference `r`. A raw pointer `p` keeps `*p`, because
+    /// `p[i]` is an element of memory at `p` and not an element of `*p`.
+    pub(crate) fn argument_place<'e>(&self, e: &'e Expr) -> &'e Expr {
+        match (e, crate::hir::prover::without_borrow(e)) {
+            (Expr::Borrow(_), Expr::Dereference(d)) => match d.expr.as_ref() {
+                Expr::Identifier(id)
+                    if matches!(
+                        self.lookup(id.name.as_ref()),
+                        Some((Type::Borrow { .. }, _))
+                    ) =>
+                {
+                    &d.expr
+                }
+                _ => crate::hir::prover::without_borrow(e),
+            },
+            (_, place) => place,
+        }
+    }
+
     /// E8006: a call must meet the called function's `requires`. Each one, with the call's
     /// arguments in place of the parameters, must follow from what the prover knows at the call.
     /// An argument the prover cannot model, such as another call, is an unknown value.
@@ -1197,7 +1217,7 @@ impl<'a> TypeChecker<'a> {
             .collect::<Vec<_>>();
         let mut names = extents.values;
         for (i, (param, arg)) in params.iter().zip(args).enumerate() {
-            let arg = crate::hir::prover::without_borrow(arg);
+            let arg = self.argument_place(arg);
             let value = if crate::hir::prover::is_modelled(arg) {
                 arg.clone()
             } else {
