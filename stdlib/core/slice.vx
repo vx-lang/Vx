@@ -40,8 +40,8 @@ pub struct SliceMut<T> {
 unsafe impl<T : Sync> Sync for Slice<T> {}
 unsafe impl<T : Sync> Send for Slice<T> {}
 
-// can move and share mutable access to `T` across threads when `T` supports it,
-// matching Rust's `&mut [T]` bounds.
+// A mutable slice can move to another task when a `T` can. Tasks can share it when they can
+// share a `T`, as Rust's `&mut [T]` allows.
 unsafe impl<T : Send> Send for SliceMut<T> {}
 unsafe impl<T : Sync> Sync for SliceMut<T> {}
 
@@ -130,7 +130,6 @@ impl<T> SliceMut<T> {
     };
   }
 }
-
 
 impl<T> Index for Slice<T> {
   type Output = T;
