@@ -10,5 +10,6 @@ apply: each function that a test checks is `@[noinline]`, and `main` prints numb
   gives it, and it gives a function that returns a lambda the lambda's parameters. So in these
   tests, each closure goes through a `@[noinline]` function that takes it as a parameter.
 - Lean turns a constructor with too few arguments into a lambda, so no test has one.
-- The chain of 100,000 composed functions runs at `-O2` only. At `-O0`, its 100,000 nested calls
-  overflow the stack.
+- The chain of 100,000 composed functions runs at `-O2` only. Its 100,000 nested calls are not
+  tail calls, in Lean or in Vx. At `-O0`, each frame is larger, and they overflow the 8 MB stack
+  of macOS. With `ulimit -s 65520`, the `-O0` program prints the same as Lean's.

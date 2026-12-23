@@ -794,6 +794,9 @@ type is concrete. This is lambda set specialization (Brandon et al., PLDI 2023),
 - A partial application of an operation that Lean writes in C, such as `UInt64.add 5`, names a
   generated function that calls the operation with all its arguments. Lean turns a constructor
   with too few arguments into a lambda, so `vxlc` never sees one.
+- `vxlc` cannot translate a call with more arguments than its function takes, such as `f a b`
+  where `f` takes `a` and returns a closure. It stops with an error that says so. Lean
+  eta-expands such an `f` to take `b` too, so no test program has such a call yet.
 - The variants of each enum depend on the whole program. So pass 3 runs once per program, at the
   link step. It sorts the variants by Lean name.
 
