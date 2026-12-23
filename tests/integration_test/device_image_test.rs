@@ -1044,6 +1044,34 @@ fn kernels_of_two_sizes_get_the_same_valid_spirv_images_in_each_compile() {
     }
 }
 
+/// An Intel GPU can run a kernel with 8, 16 or 32 lanes in a subgroup, and the lane
+/// routines need 32. So the SPIR-V image of each kernel must ask the driver for 32.
+/// When the compiler gives LLVM this size under a wrong name, LLVM reports no error
+/// and the image asks for nothing.
+#[test]
+fn spirv_kernels_ask_for_32_lanes_in_a_subgroup() {
+    // The four words of `OpExecutionMode %kernel SubgroupSize 32`: the length and the
+    // opcode, the kernel, the mode, and the size.
+    const OP_EXECUTION_MODE: u32 = (4 << 16) | 16;
+    const SUBGROUP_SIZE: u32 = 35;
+    let ir = emit_llvm("spirv_subgroups_sum_reverse_and_multiply_rows.vx");
+    for k in 0..3 {
+        let payload = payload_bytes(&ir, &format!("vx_npu_kernel_{k}"));
+        let words: Vec<u32> = payload_section(&payload)
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|w| u32::from_le_bytes(*w))
+            .collect();
+        assert!(
+            words
+                .windows(4)
+                .any(|w| w[0] == OP_EXECUTION_MODE && w[2..] == [SUBGROUP_SIZE, 32]),
+            "the image of kernel {k} does not ask for 32 lanes in a subgroup"
+        );
+    }
+}
+
 /// The opcodes of the instructions in a SPIR-V module whose result type is an
 /// 8-bit integer.
 fn instructions_on_bytes(module: &[u8]) -> Vec<u32> {

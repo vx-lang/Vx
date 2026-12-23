@@ -100,7 +100,7 @@ git ls-files -z | tar czf - --null -T - \
 
 # --- 2. toolchain -----------------------------------------------------------
 if [ "$DO_SETUP" = 1 ]; then
-  say "toolchain (LLVM 22, rust, z3) -- several minutes on a cold box"
+  say "toolchain (LLVM 23, rust, z3) -- several minutes on a cold box"
   # RunPod containers run as root with no `sudo` binary at all, which
   # setup_linux.sh calls unconditionally. A shim is honest here: the script's
   # `sudo` means "with privilege", and root already has it.

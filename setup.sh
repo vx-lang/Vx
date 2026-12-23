@@ -3,15 +3,15 @@ set -e
 
 PROJECT_DIR=$(pwd)
 
-# The LLVM major version mlir-sys is pinned against -- `mlir-sys = "220.x"` means LLVM 22.
+# The LLVM major version mlir-sys is pinned against -- `mlir-sys = "230.x"` means LLVM 23.
 # Keep in sync with Cargo.toml and scripts/provision/setup_linux.sh.
-LLVM_VERSION="${LLVM_VERSION:-22}"
+LLVM_VERSION="${LLVM_VERSION:-23}"
 
 echo "Locating LLVM installation..."
 # The VERSIONED name is tried before the unsuffixed one on purpose. apt.llvm.org installs
-# `llvm-config-22` and no unsuffixed `llvm-config` at all, so on Linux every branch this script
+# `llvm-config-23` and no unsuffixed `llvm-config` at all, so on Linux every branch this script
 # used to have missed: no brew, no `llvm-config` on PATH, no /opt/homebrew. setup_linux.sh would
-# install LLVM 22 correctly and then tell you to run this script, which could not find it.
+# install LLVM 23 correctly and then tell you to run this script, which could not find it.
 #
 # Preferring the versioned name also picks the PINNED LLVM on a box carrying several. This machine
 # had llvm-18 and llvm-22 side by side; an unsuffixed `llvm-config` pointing at 18 would have
@@ -39,8 +39,8 @@ fi
 if [ -n "$LLVM_PATH" ]; then
     : # Our own LLVM or Homebrew's, found above.
 elif command -v "llvm-config-${LLVM_VERSION}" >/dev/null 2>&1; then
-    # --bindir, not dirname: /usr/bin/llvm-config-22 is a shim, and the directory that holds the
-    # UNSUFFIXED clang++/mlir-translate is /usr/lib/llvm-22/bin. config.template puts this first on
+    # --bindir, not dirname: /usr/bin/llvm-config-23 is a shim, and the directory that holds the
+    # UNSUFFIXED clang++/mlir-translate is /usr/lib/llvm-23/bin. config.template puts this first on
     # PATH precisely so those unsuffixed names resolve to the pinned version.
     LLVM_PATH="$("llvm-config-${LLVM_VERSION}" --bindir)"
 elif [ -d "/usr/lib/llvm-${LLVM_VERSION}/bin" ]; then
@@ -172,9 +172,9 @@ if [ "$LLVM_PATH" = "$OWN_LLVM/bin" ]; then
     {
         echo ""
         echo "# The LLVM built by scripts/provision/build_llvm.sh, and the Enzyme built against it."
-        echo "export MLIR_SYS_220_PREFIX=\"$OWN_LLVM\""
-        echo "export TABLEGEN_220_PREFIX=\"$OWN_LLVM\""
-        echo "export ENZYME_LIB=\"$(ls "$OWN_LLVM"/lib/enzyme/LLVMEnzyme-22.* 2>/dev/null | head -n 1)\""
+        echo "export MLIR_SYS_230_PREFIX=\"$OWN_LLVM\""
+        echo "export TABLEGEN_230_PREFIX=\"$OWN_LLVM\""
+        echo "export ENZYME_LIB=\"$(ls "$OWN_LLVM"/lib/enzyme/LLVMEnzyme-23.* 2>/dev/null | head -n 1)\""
     } >> config.local
     # mlir-sys does not notice that LLVM moved, so a build made before keeps the old LLVM.
     echo "Using the LLVM in $OWN_LLVM. If this checkout was built against another LLVM, run"

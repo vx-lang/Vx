@@ -2,15 +2,15 @@
 #
 # Stage 1 builds the toolchain with scripts/release/package.sh, the script that makes the release
 # tarballs. Stage 2 copies only that toolchain, not the source tree or target/.
-# vxc runs clang, mlir-translate and opt at run time, so stage 2 also needs LLVM 22.
+# vxc runs clang, mlir-translate and opt at run time, so stage 2 also needs LLVM 23.
 #
-# Build vx-build:llvm22 first:
-#   docker build -f docker/Dockerfile.build --build-arg LLVM_VERSION=22 -t vx-build:llvm22 .
+# Build vx-build:llvm23 first:
+#   docker build -f docker/Dockerfile.build --build-arg LLVM_VERSION=23 -t vx-build:llvm23 .
 # Then:
 #   docker build -f docker/Dockerfile.runtime --build-arg VX_VERSION=v0.0.7 -t vx:v0.0.7 .
 
 # ---- Stage 1: build ----
-FROM vx-build:llvm22 AS builder
+FROM vx-build:llvm23 AS builder
 
 ARG VX_VERSION=dev
 
@@ -25,7 +25,7 @@ RUN --mount=type=cache,target=/opt/cargo/registry \
 # ---- Stage 2: runtime ----
 FROM ubuntu:24.04 AS runtime
 
-ARG LLVM_VERSION=22
+ARG LLVM_VERSION=23
 ARG Z3_VERSION=4.8.12-3.1build1
 
 ENV DEBIAN_FRONTEND=noninteractive \

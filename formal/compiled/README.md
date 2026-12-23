@@ -97,6 +97,9 @@ source config.local      # puts mlir-translate on PATH
 python3 formal/compiled/run_genmc.py --genmc $HOME/genmc/bin/genmc
 ```
 
+GenMC reads the IR with LLVM 22, and `mlir-translate` writes it with LLVM 23. LLVM 22 cannot read
+some of that text, such as the `f32` constant 0.1. So keep floats out of the clients.
+
 Each line gives the number of executions that GenMC explored. On an error, the script prints
 the execution that GenMC found. `--vxc-flag=-fweak-relaxed-atomics` keeps `Relaxed` reads relaxed
 (docs/lang/semantics.md, section 2.5). `--keep DIR` keeps the IR files.

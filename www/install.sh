@@ -6,10 +6,10 @@
 # Downloads a prebuilt Vx toolchain, checks it against its published SHA-256, and unpacks it
 # under ~/.vx. Nothing is installed outside that directory and no command needs root.
 #
-# The Linux toolchains carry the LLVM they need. On macOS the toolchain needs LLVM 22 on the
-# system, and every platform needs the z3 binary for --verify-seams. This script does not install
-# them for you -- a script piped into a shell should not be quietly running a package manager. It
-# checks for them, and if they are missing it prints the exact command to run.
+# The Linux toolchains carry the LLVM they need. On macOS the toolchain needs LLVM 23 on the
+# system, or LLVM 22 up to v0.0.7. Every platform needs the z3 binary for --verify-seams. This
+# script does not install them for you -- a script piped into a shell should not be quietly running
+# a package manager. It checks for them, and if they are missing it prints the exact command to run.
 #
 # Environment:
 #   VX_VERSION     version to install (default: the latest published release)
@@ -25,7 +25,7 @@
 set -eu
 
 REPO="vx-lang/Vx"
-LLVM_MAJOR="22"
+LLVM_MAJOR="23"
 # The CUDA toolchain opens the CUDA runtime and cuBLAS of the first of these major versions that
 # the machine has (runtime/cuda_dispatch.cpp).
 CUDA_MAJORS="13 12"
@@ -292,6 +292,13 @@ resolve_version() {
     Published releases are listed at https://github.com/${REPO}/releases"
 }
 
+# The releases up to v0.0.7 were built with LLVM 22.
+set_llvm_major() {
+    case "$VERSION" in
+        v0.0.[1-7]) LLVM_MAJOR="22" ;;
+    esac
+}
+
 setup_downloader() {
     if command -v curl >/dev/null 2>&1; then
         DOWNLOAD="curl -fsSL"
@@ -483,8 +490,9 @@ main() {
     setup_downloader
 
     detect_platform
-    check_prereqs
     resolve_version
+    set_llvm_major
+    check_prereqs
     do_install
     verify_install
     print_next_steps

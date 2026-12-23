@@ -16,7 +16,7 @@ A compiled Vx program calls functions from three kinds of library:
 | Functions | Library |
 | --- | --- |
 | `vx_init_signals`, `vx_print_str` and the other functions of the Vx runtime | `libvx_std_core`, the Vx runtime library |
-| `printMemrefF32` and the other functions that print a tensor | `libmlir_runner_utils` and `libmlir_c_runner_utils`, the MLIR runner libraries from LLVM 22 |
+| `printMemrefF32` and the other functions that print a tensor | `libmlir_runner_utils` and `libmlir_c_runner_utils`, the MLIR runner libraries from LLVM |
 | `vx_plugin_dispatch_async` and the other `vx_plugin_` functions | the dispatch library, only for a program with `spawn on` |
 
 ## The link line
@@ -26,9 +26,10 @@ First, set two variables to the folders that contain these libraries:
 - `VX_LIB` is the folder of the Vx runtime library. For an installed toolchain, use
   `$HOME/.vx/current/lib`. In a source checkout, run `cargo build`, then use the absolute path of
   `target/debug` (or of `target/release` after `cargo build --release`).
-- `LLVM_LIB` is the `lib` folder of LLVM 22. A toolchain that carries its own LLVM keeps it in
-  `$HOME/.vx/current/llvm/lib`. Otherwise, use the output of `llvm-config --libdir`. In a source
-  checkout, `source config.local` puts the correct `llvm-config` on `PATH`.
+- `LLVM_LIB` is the `lib` folder of LLVM 23, or of LLVM 22 for Vx v0.0.7 and earlier. A toolchain
+  that carries its own LLVM keeps it in `$HOME/.vx/current/llvm/lib`. Otherwise, use the output of
+  `llvm-config --libdir`. In a source checkout, `source config.local` puts the correct
+  `llvm-config` on `PATH`.
 
 Use absolute paths. The linker writes the two folders into the executable, and the program loads
 the libraries from them when it starts.

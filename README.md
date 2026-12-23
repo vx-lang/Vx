@@ -8,7 +8,7 @@
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0%20with%20LLVM%20Exceptions-blue?style=flat-square" alt="License" /></a>
     <img src="https://img.shields.io/badge/version-v0.0.7-orange?style=flat-square" alt="Version" />
     <img src="https://img.shields.io/badge/rust-2021-blueviolet?style=flat-square" alt="Rust 2021" />
-    <img src="https://img.shields.io/badge/LLVM%2FMLIR-22-red?style=flat-square" alt="LLVM/MLIR 22" />
+    <img src="https://img.shields.io/badge/LLVM%2FMLIR-23-red?style=flat-square" alt="LLVM/MLIR 23" />
     <img src="https://img.shields.io/badge/targets-x86__64%20%7C%20AArch64%20%7C%20CUDA%20%7C%20Apple%20GPU%20%7C%20Apple%20ANE-brightgreen?style=flat-square" alt="Targets" />
   </p>
 
@@ -100,12 +100,12 @@ ______________________________________________________________________
 curl -fsSL https://vxlang.org/install.sh | sh
 ```
 
-The Linux toolchains include LLVM. On macOS, install LLVM 22 first with `brew install llvm@22`. [Getting started](https://vxlang.org/docs/getting-started.html) lists the other tools that a program can need, such as `z3`.
+The Linux toolchains include LLVM. On macOS, install LLVM first: `brew install llvm@22` for v0.0.7, and `brew install llvm@23` for a later version. [Getting started](https://vxlang.org/docs/getting-started.html) lists the other tools that a program can need, such as `z3`.
 
 ### Prerequisites to build from source
 
-- **macOS**: `brew install llvm@22 z3 cmake ninja pkg-config`. The `llvm` formula of Homebrew is LLVM 23 now, and Vx needs LLVM 22.
-- **Linux (Ubuntu 24.04)**: `./scripts/provision/setup_linux.sh` installs LLVM 22 from [apt.llvm.org](https://apt.llvm.org) and the other packages.
+- **macOS**: `brew install llvm@23 z3 cmake ninja pkg-config`.
+- **Linux (Ubuntu 24.04)**: `./scripts/provision/setup_linux.sh` installs LLVM 23 from [apt.llvm.org](https://apt.llvm.org) and the other packages.
 - **Rust**: Stable toolchain (Rust 2021)
 
 ### 1. Build the Compiler

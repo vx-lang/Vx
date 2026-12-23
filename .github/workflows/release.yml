@@ -3,7 +3,9 @@ name: Release toolchains
 # Builds the downloadable toolchains and attaches them to a GitHub release.
 #
 # Triggered by pushing a tag:  git tag v0.0.1 && git push origin v0.0.1
-# To build a tag again with this file:  gh workflow run release.yml --ref main -f version=v0.0.1
+# To build a tag again with this file:  gh workflow run release.yml --ref main -f version=v0.0.8
+# This file needs LLVM 23. Build v0.0.7 or an earlier tag with the file of that tag:
+#   gh workflow run release.yml --ref v0.0.7 -f version=v0.0.7
 #
 # Artifacts are published on GitHub Releases rather than on the website, because release assets
 # are served without bandwidth charges -- which matters when each one is a few hundred megabytes.
@@ -73,7 +75,7 @@ jobs:
       - name: Free up disk space (Linux)
         if: runner.os == 'Linux'
         run: |
-          # A release build of this project plus LLVM 22 does not comfortably fit in the
+          # A release build of this project plus LLVM 23 does not comfortably fit in the
           # default runner image alongside the preinstalled Android SDK and .NET.
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
           df -h /
@@ -102,12 +104,12 @@ jobs:
           z3 --version
           echo "$GITHUB_WORKSPACE/toolchain/install/bin" >> "$GITHUB_PATH"
 
-      - name: Install LLVM 22 and z3 (macOS)
+      - name: Install LLVM 23 and z3 (macOS)
         if: runner.os == 'macOS'
         run: |
           set -euo pipefail
-          brew install llvm@22 z3 ninja cmake pkg-config || brew install llvm z3 ninja cmake pkg-config
-          prefix=$(brew --prefix llvm@22 2>/dev/null || brew --prefix llvm)
+          brew install llvm@23 z3 ninja cmake pkg-config || brew install llvm z3 ninja cmake pkg-config
+          prefix=$(brew --prefix llvm@23 2>/dev/null || brew --prefix llvm)
           echo "$prefix/bin" >> "$GITHUB_PATH"
           z3 --version
 
@@ -143,8 +145,8 @@ jobs:
           v=$(llvm-config --version)
           echo "llvm-config reports $v"
           case "$v" in
-            22.*) ;;
-            *) echo "error: expected LLVM 22, found $v" >&2; exit 1 ;;
+            23.*) ;;
+            *) echo "error: expected LLVM 23, found $v" >&2; exit 1 ;;
           esac
 
       - name: Configure
@@ -159,7 +161,7 @@ jobs:
           cargo build --release --workspace
 
       # The macOS toolchain carries no LLVM, so it ships Enzyme on its own, built against the
-      # Homebrew LLVM 22 its users install.
+      # Homebrew LLVM 23 its users install.
       - name: Build Enzyme (macOS)
         if: runner.os == 'macOS'
         shell: bash
@@ -177,7 +179,7 @@ jobs:
           if [ "$(uname -s)" = "Linux" ]; then
             export VX_BUNDLE_LLVM="$GITHUB_WORKSPACE/toolchain/install"
           else
-            export VX_BUNDLE_ENZYME="$RUNNER_TEMP/enzyme/LLVMEnzyme-22.dylib"
+            export VX_BUNDLE_ENZYME="$RUNNER_TEMP/enzyme/LLVMEnzyme-23.dylib"
           fi
           VX_SKIP_BUILD=1 ./scripts/release/package.sh "$VERSION"
 
@@ -435,7 +437,7 @@ jobs:
             curl -fsSL https://vxlang.org/install.sh | sh
             ```
 
-            The Linux toolchains include the LLVM they need. On macOS, Vx requires LLVM 22. For
+            The Linux toolchains include the LLVM they need. On macOS, Vx requires LLVM 23. For
             `--verify-seams`, every platform needs the `z3` binary. The installer checks for what
             is missing and prints the command to install it. See
             [the install guide](https://vxlang.org/docs/getting-started.html).

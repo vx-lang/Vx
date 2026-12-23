@@ -71,7 +71,6 @@
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/ValueTracking.h"
-#include "llvm/Config/llvm-config.h"
 #include "llvm/IR/ConstantFold.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
@@ -564,18 +563,18 @@ static std::string matmulRolesOf(Operation *matmul, Region &body,
 // kernel that calls it cannot be loaded.
 static StringRef mathOpForLibm(StringRef libm) {
   return llvm::StringSwitch<StringRef>(libm)
-      .Cases("expf", "exp", "math.exp")
-      .Cases("logf", "log", "math.log")
-      .Cases("log2f", "log2", "math.log2")
-      .Cases("log10f", "log10", "math.log10")
-      .Cases("sqrtf", "sqrt", "math.sqrt")
-      .Cases("sinf", "sin", "math.sin")
-      .Cases("cosf", "cos", "math.cos")
-      .Cases("tanf", "tan", "math.tan")
-      .Cases("asinf", "asin", "math.asin")
-      .Cases("acosf", "acos", "math.acos")
-      .Cases("atanf", "atan", "math.atan")
-      .Cases("fabsf", "fabs", "math.absf")
+      .Cases({"expf", "exp"}, "math.exp")
+      .Cases({"logf", "log"}, "math.log")
+      .Cases({"log2f", "log2"}, "math.log2")
+      .Cases({"log10f", "log10"}, "math.log10")
+      .Cases({"sqrtf", "sqrt"}, "math.sqrt")
+      .Cases({"sinf", "sin"}, "math.sin")
+      .Cases({"cosf", "cos"}, "math.cos")
+      .Cases({"tanf", "tan"}, "math.tan")
+      .Cases({"asinf", "asin"}, "math.asin")
+      .Cases({"acosf", "acos"}, "math.acos")
+      .Cases({"atanf", "atan"}, "math.atan")
+      .Cases({"fabsf", "fabs"}, "math.absf")
       .Default(StringRef());
 }
 
@@ -3071,8 +3070,7 @@ template <typename OpTy>
 static void expandLaneReduction(OpBuilder &b, OpTy op, bool device,
                                 ValueRange registers = {}, bool metal = false) {
   LaneReduction r = laneReduction(op);
-  // A subgroup reduction has no barrier, so an unused one does nothing. DCE
-  // would keep its `gpu.subgroup_reduce`, which MLIR does not mark as pure. An
+  // A subgroup reduction has no barrier, so an unused one does nothing. An
   // unused block reduction stays, because its barriers order other accesses.
   if (r.subgroup && op->use_empty()) {
     op.erase();
@@ -4687,7 +4685,7 @@ static Type mmaElementFor(vx::LaneMatmulOp op, StringRef chip) {
 
 /// The block-scaled `mma.sync` of a scaled lane matmul: its kind, the number
 /// of scales in a register, the type of a scale, the values of k that share
-/// one scale, and its LLVM intrinsic. LLVM 22 has no intrinsic for `mxf4nvf4`
+/// one scale, and its LLVM intrinsic. LLVM 22 had no intrinsic for `mxf4nvf4`
 /// with 4 `ue8m0` scales, so that one form is PTX text.
 struct ScaledMma {
   StringRef kind;
@@ -11987,10 +11985,10 @@ static void orderRelaxedReads(Operation *root) {
   });
 }
 
-/// LLVM's NVPTX back end gives each `atomicrmw` the PTX default, a relaxed
-/// `atom`, whatever its order. So the order moves into fences around a relaxed
-/// one, as in the PTX memory model's mapping for C++: a release fence before it
-/// (seq_cst for a seq_cst one) and an acquire fence after it, at its scope.
+/// Moves the order of each `atomicrmw` into fences around a relaxed one, as in
+/// the PTX memory model's mapping for C++: a release fence before it (seq_cst
+/// for a seq_cst one) and an acquire fence after it, at its scope. LLVM 22's
+/// NVPTX back end dropped the order of an `atomicrmw`. LLVM 23 keeps it.
 static void fenceOrderedReadModifyWrites(Operation *root) {
   using LLVM::AtomicOrdering;
   root->walk([&](LLVM::AtomicRMWOp rmw) {
@@ -12074,7 +12072,7 @@ static bool mayBeGlobal(Value v) {
 /// the wait.
 static bool touchesGlobalMemory(Operation *op,
                                 DenseMap<Operation *, bool> &callees) {
-  if (isa<gpu::BarrierOp, NVVM::Barrier0Op, NVVM::BarrierOp, NVVM::SyncWarpOp,
+  if (isa<gpu::BarrierOp, NVVM::BarrierOp, NVVM::SyncWarpOp,
           NVVM::CpAsyncBulkPrefetchOp>(op) ||
       op->hasTrait<OpTrait::HasRecursiveMemoryEffects>())
     return false;
@@ -12947,28 +12945,6 @@ static std::optional<std::string> spirvTargetRefusal() {
   return refusal;
 }
 
-#if LLVM_VERSION_MAJOR < 23
-/// The SPIR-V backend of LLVM 22 keeps the ids of its blocks in a static map,
-/// by the address of the `MachineFunction` and the number of the block, and
-/// does not clear the map for the next module (llvm/llvm-project#160613). A
-/// later kernel whose `MachineFunction` gets the address of a freed one then
-/// takes the old ids, and its image defines an id twice. This pass manager
-/// keeps every `MachineFunction`: it drops the pass that frees them, and
-/// `serializeSpirv` never deletes it. LLVM 23 has the fix.
-class KeepMachineFunctions final : public llvm::legacy::PassManager {
-public:
-  void add(llvm::Pass *pass) override {
-    if (pass->getPassName() == "Free MachineFunction") {
-      delete pass;
-      droppedTheFree = true;
-      return;
-    }
-    llvm::legacy::PassManager::add(pass);
-  }
-  bool droppedTheFree = false;
-};
-#endif
-
 /// Write an LLVM module out as a SPIR-V object, in this process.
 ///
 /// This is what `llc -mtriple=spirv64-unknown-unknown -filetype=obj` does,
@@ -13008,23 +12984,12 @@ static LogicalResult serializeSpirv(std::unique_ptr<llvm::Module> module,
 
   llvm::SmallVector<char, 0> buffer;
   llvm::raw_svector_ostream stream(buffer);
-#if LLVM_VERSION_MAJOR < 23
-  // Never deleted: see `KeepMachineFunctions`.
-  auto *keep = new KeepMachineFunctions();
-  llvm::legacy::PassManager &codegen = *keep;
-#else
   llvm::legacy::PassManager codegen;
-#endif
   if (machine->addPassesToEmitFile(codegen, stream, nullptr,
                                    llvm::CodeGenFileType::ObjectFile)) {
     error = "the SPIR-V target cannot write an object file";
     return failure();
   }
-#if LLVM_VERSION_MAJOR < 23
-  if (!keep->droppedTheFree)
-    llvm::report_fatal_error(
-        "the SPIR-V pipeline has no pass named `Free MachineFunction`");
-#endif
   // `legacy::PassManager::run` answers whether a pass *changed* the module,
   // not whether one failed (`llvm/IR/LegacyPassManager.h`), and code generation
   // only reads it. A module the SPIR-V backend cannot encode stops the process
@@ -14070,11 +14035,14 @@ spirvImageOfKernels(gpu::GPUModuleOp gpuModule, const llvm::StringSet<> &left,
 
   // The lane routines take a subgroup to have 32 lanes. `SubgroupSize 32`
   // asks the driver for that, and `convert-gpu-to-llvm-spv` lowers a shuffle
-  // only when its width is the size that its function asks for.
+  // only when its width is the size that its function asks for. MLIR copies an
+  // attribute of `llvm.func` from a `gpu.func` only with the prefix `llvm.`.
+  StringAttr sizeName = LLVM::LLVMFuncOp::getIntelReqdSubGroupSizeAttrName(
+      OperationName(LLVM::LLVMFuncOp::getOperationName(), context));
+  std::string subgroupSize = ("llvm." + sizeName.getValue()).str();
   for (auto f :
        (*device->getOps<gpu::GPUModuleOp>().begin()).getOps<gpu::GPUFuncOp>())
-    f->setAttr(LLVM::LLVMFuncOp::getIntelReqdSubGroupSizeAttrName(OperationName(
-                   LLVM::LLVMFuncOp::getOperationName(), context)),
+    f->setAttr(subgroupSize,
                IntegerAttr::get(IntegerType::get(context, 32), 32));
 
   PassManager toSpv(context, ModuleOp::getOperationName());
@@ -17775,7 +17743,7 @@ struct BoundedInlinerPass
     // A function that LLVM must not inline, such as one declared `-> !`,
     // stays a call here too.
     if (auto passthrough =
-            body->getParentOp()->getAttrOfType<ArrayAttr>("passthrough"))
+            body->getParentOp()->getAttrOfType<ArrayAttr>("llvm.passthrough"))
       for (Attribute a : passthrough)
         if (auto name = dyn_cast<StringAttr>(a);
             name && name.getValue() == "noinline")
@@ -17849,7 +17817,7 @@ struct RecursionInlinerPass
     if (body.hasOneBlock() &&
         (body.front().empty() || !isa<func::ReturnOp>(body.front().back())))
       return false;
-    if (auto passthrough = f->getAttrOfType<ArrayAttr>("passthrough"))
+    if (auto passthrough = f->getAttrOfType<ArrayAttr>("llvm.passthrough"))
       for (Attribute a : passthrough)
         if (auto name = dyn_cast<StringAttr>(a);
             name && name.getValue() == "noinline")

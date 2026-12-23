@@ -7,7 +7,7 @@
 #
 # The tarball carries the Vx compiler, its runtime library, the standard library and the machine
 # files. With VX_BUNDLE_LLVM it also carries the LLVM tools vxc runs, built by
-# scripts/provision/build_llvm.sh. Without it, the user supplies LLVM 22 through their own package
+# scripts/provision/build_llvm.sh. Without it, the user supplies LLVM 23 through their own package
 # manager, and the installer records where it found it.
 #
 # Layout produced:
@@ -187,12 +187,12 @@ echo "$VERSION" > "$STAGE/VERSION"
 if [ -n "${VX_BUNDLE_LLVM:-}" ]; then
     echo "==> Staging LLVM from $VX_BUNDLE_LLVM"
     mkdir -p "$STAGE/llvm/bin" "$STAGE/llvm/lib"
-    for tool in llvm-config mlir-translate opt llc llvm-symbolizer clang-22 clang; do
+    for tool in llvm-config mlir-translate opt llc llvm-symbolizer clang-23 clang; do
         [ -e "$VX_BUNDLE_LLVM/bin/$tool" ] || {
             echo "error: $VX_BUNDLE_LLVM/bin/$tool is missing." >&2
             exit 1
         }
-        # -P keeps clang a link to clang-22 rather than a second copy.
+        # -P keeps clang a link to clang-23 rather than a second copy.
         cp -P "$VX_BUNDLE_LLVM/bin/$tool" "$STAGE/llvm/bin/"
     done
     for lib in mlir_c_runner_utils mlir_runner_utils mlir_float16_utils; do

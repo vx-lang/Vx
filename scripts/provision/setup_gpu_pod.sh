@@ -41,7 +41,7 @@
 
 set -euo pipefail
 
-LLVM_VERSION=22
+LLVM_VERSION=23
 BUNDLE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
 

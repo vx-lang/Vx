@@ -174,7 +174,7 @@ fn stack_bottom_of_this_thread() -> Option<usize> {
 /// stack, and without this, their local variables look like a race. Call `end_the_stack` with the
 /// same range at the end of the task.
 ///
-/// `AnnotateNewMemory` does nothing in LLVM 22. `__tsan_java_alloc` clears the record of the
+/// `AnnotateNewMemory` does nothing in LLVM 23. `__tsan_java_alloc` clears the record of the
 /// range, as for a new allocation, and needs no other call of the Java interface.
 pub(crate) fn start_a_new_stack(bottom: usize, top: usize) {
     if let Some(h) = hooks() {

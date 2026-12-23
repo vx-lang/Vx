@@ -47,7 +47,7 @@
 // PTX-SAME: bar.sync
 // If the map is not 0, thread 0 copies the first tile with TMA: 128 bytes from column 3 and row 2
 // (the innermost dimension first), into `tiles[0]`, on mbarrier 0.
-// PTX-SAME: ld.param.b64 \09%rd[[MAP1:[0-9]+]], [vx_npu_kernel_0_param_7];
+// PTX-SAME: ld.param::entry.b64 \09%rd[[MAP1:[0-9]+]], [vx_npu_kernel_0_param_7];
 // PTX-SAME: setp.eq.b64 \09%p{{[0-9]+}}, %rd[[MAP1]], 0;
 // The address of the tiles comes once, before the test of the map.
 // PTX-SAME: mov.b64 \09%rd[[TILES:[0-9]+]], vx_npu_kernel_0_smem_1;

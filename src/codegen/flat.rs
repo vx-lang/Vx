@@ -1307,7 +1307,7 @@ const RUNTIME_HELPERS: [(&str, &str); 36] = [
     // `syntax::PANIC_AT`, quoted because a bare MLIR name cannot start with `$`.
     (
         "\"$vx_panic_at\"",
-        "(!llvm.ptr, !llvm.ptr, i32) attributes {passthrough = [\"noreturn\", \"cold\"]}",
+        "(!llvm.ptr, !llvm.ptr, i32) attributes {llvm.passthrough = [\"noreturn\", \"cold\"]}",
     ),
     ("printMemrefI128", "(memref<*xi128>)"),
     ("printMemrefU128", "(memref<*xi128>)"),
@@ -3262,7 +3262,7 @@ pub fn emit_function_mlir(
     // That pass gives a function with `vx.private` internal linkage.
     let mut attrs = Vec::new();
     if crate::syntax::is_never_ty(&func.return_type) {
-        attrs.push("passthrough = [\"noreturn\", \"cold\", \"noinline\"]".to_string());
+        attrs.push("llvm.passthrough = [\"noreturn\", \"cold\", \"noinline\"]".to_string());
     }
     if func.exported {
         attrs.push("vx.pub".to_string());
