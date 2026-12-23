@@ -1117,6 +1117,56 @@ impl<'c> LowerToMelior<'c> for syntax::IndexAccessExpr {
                         }
                     };
                 }
+                // With `-fbounds-checks`, each index must be less than its extent. The check comes
+                // before the offset `idx_m * stride_m`, which can wrap to the offset of another
+                // row. It compares without a sign, so a negative index fails too.
+                if gen.bounds_checks {
+                    for (m, idx) in indices.iter().enumerate() {
+                        let axis = constant(&block, m as i64)?;
+                        let extent: Value = block
+                            .append_operation(
+                                OperationBuilder::new("memref.dim", gen.loc())
+                                    .add_operands(&[base_val, axis])
+                                    .add_results(&[index_ty])
+                                    .build()?,
+                            )
+                            .result(0)?
+                            .into();
+                        // Predicate 6 is `ult`.
+                        let inside: Value = block
+                            .append_operation(
+                                OperationBuilder::new("arith.cmpi", gen.loc())
+                                    .add_operands(&[*idx, extent])
+                                    .add_attributes(&[(
+                                        Identifier::new(gen.context, "predicate"),
+                                        IntegerAttribute::new(gen.i64_ty, 6).into(),
+                                    )])
+                                    .add_results(&[gen.i1_ty])
+                                    .build()?,
+                            )
+                            .result(0)?
+                            .into();
+                        block.append_operation(
+                            OperationBuilder::new("cf.assert", gen.loc())
+                                .add_operands(&[inside])
+                                .add_attributes(&[
+                                    (
+                                        Identifier::new(gen.context, "msg"),
+                                        StringAttribute::new(
+                                            gen.context,
+                                            crate::codegen::INDEX_OUT_OF_BOUNDS,
+                                        )
+                                        .into(),
+                                    ),
+                                    (
+                                        Identifier::new(gen.context, "vx.bounds_check"),
+                                        Attribute::unit(gen.context),
+                                    ),
+                                ])
+                                .build()?,
+                        );
+                    }
+                }
                 // Flat offset = sum over each leading index of idx_m * stride_m.
                 let mut offset_val: Option<Value<'c, 'c>> = None;
                 for (m, idx) in indices.iter().enumerate() {
@@ -3390,22 +3440,14 @@ pub(super) fn emit_value_fill<'c>(
     Ok(())
 }
 
-/// Lower the value argument of `Tensor::fill`.
-///
-/// The value is one element, so it is lowered with the element type as the expected
-/// type. The enclosing expression expects a whole tensor, and an expression that takes
-/// its type from the expected type -- an `if` whose arms are scalars, say -- would
-/// otherwise yield a tensor, which `linalg.fill` rejects because it wants a scalar.
+/// Generate the fill value with the type of one tensor element.
 fn lower_fill_value<'c>(
     gen: &mut MeliorGenerator<'c>,
     value: &Expr,
     block: melior::ir::BlockRef<'c, 'c>,
     elem_ty: Type<'c>,
 ) -> Result<(Value<'c, 'c>, Type<'c>, melior::ir::BlockRef<'c, 'c>), LowerError> {
-    let prev_expected = gen.expected_type.replace(elem_ty);
-    let lowered = gen.generate_expr(value, block);
-    gen.expected_type = prev_expected;
-    lowered
+    gen.generate_expr_with_expected_type(value, block, Some(elem_ty))
 }
 
 /// Emit `linalg.fill(0)` then `linalg.matmul` into an existing buffer.
@@ -4346,55 +4388,32 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
                 };
                 return Ok((tile, tile_ty, block));
             }
-            let mut dynamic_sizes = Vec::new();
-            // Number of dynamic dimensions; the type below uses one `?` per dim,
-            // so this must equal the number of size operands collected into
-            // `dynamic_sizes`. With no shape args (e.g. `Tensor<f32>()`) it stays
-            // 0, yielding a valid rank-0 `memref<f32>` rather than a `?x?` memref
-            // with no sizes (invalid IR). See GitHub #147.
-            let mut dims_count = 0;
-
-            let mut current_b = block;
-            if let [Expr::Array(arr)] = args {
-                dims_count = arr.elements.len();
-                for el in &arr.elements {
-                    let (mut val, ty, new_b) = gen.generate_expr(el, current_b)?;
-                    current_b = new_b;
-                    if !ty.is_index() {
-                        let cast_op = OperationBuilder::new(gen.index_cast_of(el), gen.loc())
-                            .add_operands(&[val])
-                            .add_results(&[Type::index(gen.context)])
-                            .build()
-                            .unwrap();
-                        val = current_b.append_operation(cast_op).result(0)?.into();
-                    }
-                    dynamic_sizes.push(val);
-                }
-            } else if !args.is_empty() {
-                dims_count = args.len();
-                for el in args {
-                    let (mut val, ty, new_b) = gen.generate_expr(el, current_b)?;
-                    current_b = new_b;
-                    if !ty.is_index() {
-                        let cast_op = OperationBuilder::new(gen.index_cast_of(el), gen.loc())
-                            .add_operands(&[val])
-                            .add_results(&[Type::index(gen.context)])
-                            .build()
-                            .unwrap();
-                        val = current_b.append_operation(cast_op).result(0)?.into();
-                    }
-                    dynamic_sizes.push(val);
-                }
-            }
-
-            let tensor_ty = dynamic_memref(elem_ty, dims_count);
-            // In a spawn region, a tensor whose sizes are all numbers gets a buffer of a fixed
-            // size, as the flat code generator gives it. A kernel can keep such a buffer on its
-            // stack, and not in memory from device `malloc`.
             let size_exprs: &[Expr] = match args {
                 [Expr::Array(arr)] => &arr.elements,
                 _ => args,
             };
+            let mut dynamic_sizes = Vec::with_capacity(size_exprs.len());
+            let mut current_b = block;
+            for extent in size_exprs {
+                // An extent gets its type from its own expression. The tensor type would
+                // make an `if` used as an extent try to produce a tensor.
+                let (mut val, ty, new_b) =
+                    gen.generate_expr_with_expected_type(extent, current_b, None)?;
+                current_b = new_b;
+                if !ty.is_index() {
+                    let cast_op = OperationBuilder::new(gen.index_cast_of(extent), gen.loc())
+                        .add_operands(&[val])
+                        .add_results(&[gen.index_ty])
+                        .build()?;
+                    val = current_b.append_operation(cast_op).result(0)?.into();
+                }
+                dynamic_sizes.push(val);
+            }
+
+            let tensor_ty = dynamic_memref(elem_ty, dynamic_sizes.len());
+            // In a spawn region, a tensor whose sizes are all numbers gets a buffer of a fixed
+            // size, as the flat code generator gives it. A kernel can keep such a buffer on its
+            // stack, and not in memory from device `malloc`.
             let fixed: Option<Vec<i64>> = size_exprs
                 .iter()
                 .map(|e| match e {

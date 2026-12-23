@@ -499,12 +499,13 @@ impl Quantifier<'_> {
                 if self.written_out && is_a_number(read) {
                     continue;
                 }
+                let cast = matches!(index, Expr::AsCast(c) if is_the_name(&c.expr, self.var));
                 let candidate = match index {
                     Expr::Identifier(_) => Candidate {
                         int: read.clone(),
                         index: None,
                     },
-                    _ => Candidate {
+                    _ if cast => Candidate {
                         int: Expr::AsCast(AsCastExpr {
                             expr: Box::new(read.clone()),
                             target_ty: Type::Scalar(ElementType::I64),
@@ -512,6 +513,10 @@ impl Quantifier<'_> {
                             span: Span::default(),
                         }),
                         index: Some(read.clone()),
+                    },
+                    _ => match number_at_an_affine_index(index, read, self.var) {
+                        Some(int) => Candidate { int, index: None },
+                        None => continue,
                     },
                 };
                 if !out.contains(&candidate) {
@@ -542,6 +547,86 @@ fn without_index_casts(e: &Expr) -> Expr {
             Expr::MemberAccess(m)
         }
         _ => e.clone(),
+    }
+}
+
+/// The index `e` as a sum of numbers times atoms, plus a number: `16 * (g as usize) + 5` is
+/// `16` times the atom `g as usize`, plus 5. An atom is a part that is not a number, `+`, `-`, or
+/// `*` by a number. `None` for an index with no such form.
+fn linear(e: &Expr) -> Option<(Vec<(Expr, i128)>, i128)> {
+    match e {
+        Expr::Number(n) => Some((Vec::new(), n.value.parse::<i128>().ok()?)),
+        Expr::AsCast(c) if is_a_number(&c.expr) => linear(&c.expr),
+        Expr::BinaryOp(b) => {
+            let (lhs, c1) = linear(&b.lhs)?;
+            let (rhs, c2) = linear(&b.rhs)?;
+            let scaled = |atoms: Vec<(Expr, i128)>, k: i128| {
+                atoms
+                    .into_iter()
+                    .map(|(a, n)| Some((a, n.checked_mul(k)?)))
+                    .collect::<Option<Vec<_>>>()
+            };
+            match b.op {
+                crate::syntax::BinaryOp::Add => {
+                    Some((lhs.into_iter().chain(rhs).collect(), c1.checked_add(c2)?))
+                }
+                crate::syntax::BinaryOp::Sub => {
+                    let rhs = scaled(rhs, -1)?;
+                    Some((lhs.into_iter().chain(rhs).collect(), c1.checked_sub(c2)?))
+                }
+                crate::syntax::BinaryOp::Mul if lhs.is_empty() => {
+                    Some((scaled(rhs, c1)?, c1.checked_mul(c2)?))
+                }
+                crate::syntax::BinaryOp::Mul if rhs.is_empty() => {
+                    Some((scaled(lhs, c2)?, c1.checked_mul(c2)?))
+                }
+                // `128 / 16` of a const parameter: a number when the division is exact.
+                crate::syntax::BinaryOp::Div
+                    if lhs.is_empty() && rhs.is_empty() && c2 != 0 && c1 % c2 == 0 =>
+                {
+                    Some((Vec::new(), c1 / c2))
+                }
+                _ => Some((vec![(e.clone(), 1)], 0)),
+            }
+        }
+        _ => Some((vec![(e.clone(), 1)], 0)),
+    }
+}
+
+/// The index `e` as `a` times `v` or `v as T`, plus `c`, with `a` not 0: `16 * (g as usize) + 5`.
+/// The atom is `v` or the cast.
+fn affine_in(e: &Expr, v: &Symbol) -> Option<(Expr, i128, i128)> {
+    let (atoms, c) = linear(e)?;
+    let [(atom, a)] = &atoms[..] else {
+        return None;
+    };
+    let of_v = is_the_name(atom, v) || matches!(atom, Expr::AsCast(x) if is_the_name(&x.expr, v));
+    (of_v && *a != 0).then(|| (atom.clone(), *a, c))
+}
+
+/// The number of `v` at which `shape`, an index such as `16 * (v as usize) + 5`, is the index
+/// `read`: `w` for a read `16 * (w as usize) + 5`, or `(n - 5) / 16` for a number `n` that 16
+/// divides after the 5 is taken away.
+fn number_at_an_affine_index(shape: &Expr, read: &Expr, v: &Symbol) -> Option<Expr> {
+    let (atom, a, c) = affine_in(shape, v)?;
+    let (atoms, n) = linear(read)?;
+    match &atoms[..] {
+        [] => ((n - c) % a == 0).then(|| {
+            Expr::Number(NumberExpr {
+                value: ((n - c) / a).to_string().into(),
+                ty: Some(ElementType::I64),
+                span: Span::default(),
+                written: None,
+            })
+        }),
+        [(r, ra)] if *ra == a && n == c => match (&atom, r) {
+            (Expr::AsCast(s), Expr::AsCast(r)) if s.target_ty == r.target_ty => {
+                Some((*r.expr).clone())
+            }
+            (Expr::Identifier(_), r) => Some(r.clone()),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -670,6 +755,7 @@ pub(crate) fn element_reads(e: &Expr, out: &mut Vec<(Expr, Expr)>, var: Option<&
                 Some(v) => {
                     is_the_name(&i.index, v)
                         || matches!(&*i.index, Expr::AsCast(c) if is_the_name(&c.expr, v))
+                        || affine_in(&i.index, v).is_some()
                 }
                 None => !names_a_bound_variable(&i.index),
             };

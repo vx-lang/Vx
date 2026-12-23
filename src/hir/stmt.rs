@@ -4717,6 +4717,19 @@ impl<'a> TypeChecker<'a> {
                     }
                 }
             }
+            // A lane or an element of the returned value, `return[k]`, has the type of the lanes or
+            // of the elements. `return` is not a variable, so the checker cannot type it.
+            if let Expr::IndexAccess(access) = expr {
+                if matches!(&*access.base, Expr::Identifier(b) if b.name.as_ref() == "return") {
+                    let element = match self.current_return_type.clone()? {
+                        Type::Simd(e, _) => e,
+                        Type::Tensor(e, dims, _) if dims.len() == 1 => e,
+                        _ => return None,
+                    };
+                    return (element.int_bits().is_some() && element != ElementType::Bool)
+                        .then_some((element, false));
+                }
+            }
             // An element of a `Vec` has the type of its elements, as for a tensor.
             let vec_element = match expr {
                 Expr::IndexAccess(access) => self.vec_element_type(&access.base),

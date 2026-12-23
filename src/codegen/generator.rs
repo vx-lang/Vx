@@ -199,6 +199,8 @@ pub struct MeliorGenerator<'c> {
     /// `llvm.intr.assume` certificates (`vxc --emit-seam-certs`). Off by default so
     /// ordinary lowering is unchanged. See `crate::codegen::lower::seam_cert`.
     pub emit_seam_certs: bool,
+    /// `-fbounds-checks`: check the index of a row before its offset is computed.
+    pub bounds_checks: bool,
     /// For `--emit-ptx` and `--emit-msl`: a function that holds a `spawn` keeps the Vx name and
     /// type of each parameter, so the compiler can describe the parameters of its GPU kernel.
     pub describe_params: bool,
@@ -1290,6 +1292,7 @@ impl<'c> MeliorGenerator<'c> {
             ptr_ty,
             none_ty,
             emit_seam_certs: false,
+            bounds_checks: false,
             describe_params: false,
             spawns: 0,
             assert_facts: Vec::new(),
@@ -2436,6 +2439,19 @@ impl<'c> MeliorGenerator<'c> {
             Statement::Drop(d) => self.lower_drop(d, block),
             Statement::Error(_) => Ok(None),
         }
+    }
+
+    /// Generate an expression with its own expected type, then restore the caller's type.
+    pub(crate) fn generate_expr_with_expected_type(
+        &mut self,
+        expr: &Expr,
+        block: melior::ir::BlockRef<'c, 'c>,
+        expected_type: Option<Type<'c>>,
+    ) -> Result<(Value<'c, 'c>, Type<'c>, melior::ir::BlockRef<'c, 'c>), LowerError> {
+        let previous = std::mem::replace(&mut self.expected_type, expected_type);
+        let lowered = self.generate_expr(expr, block);
+        self.expected_type = previous;
+        lowered
     }
 
     pub(crate) fn generate_expr(
