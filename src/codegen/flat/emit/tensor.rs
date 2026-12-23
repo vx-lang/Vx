@@ -1650,10 +1650,8 @@ impl FnEmit<'_> {
             .strided(strides[1..].to_vec(), None)
             .in_space(meta_ty.space());
         let n = format!("%v{idx}");
-        // From the view, not from its buffer, so that `-fbounds-checks` checks the row against
-        // the rows of the view.
         self.body += &format!(
-            "  {n} = memref.reinterpret_cast {base} to offset: [{new_off}], sizes: [{}], strides: [{}] : {base_memty} to {result_ty}\n",
+            "  {n} = memref.reinterpret_cast {buf} to offset: [{new_off}], sizes: [{}], strides: [{}] : {meta_ty} to {result_ty}\n",
             size_ops.join(", "),
             stride_ops.join(", ")
         );
