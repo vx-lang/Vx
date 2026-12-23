@@ -9193,6 +9193,7 @@ static LogicalResult lowerTasks(ModuleOp module) {
 }
 
 constexpr StringLiteral divisionCheckAttr = "vx.division_check";
+constexpr StringLiteral boundsCheckAttr = "vx.bounds_check";
 
 struct ConvertVxToStandardPass
     : public PassWrapper<ConvertVxToStandardPass, OperationPass<ModuleOp>> {
@@ -10111,12 +10112,13 @@ struct ConvertVxToStandardPass
       }
     }
 
-    // A kernel can call a host function that checks division. Remove only
-    // those checks and their unused comparisons and reductions from the copy.
+    // A kernel can call a host function that checks division, and a kernel
+    // can have the tensor index checks of `-fbounds-checks`. Remove only those
+    // checks and their unused comparisons and reductions from the copy.
     IRRewriter rewriter(module.getContext());
     bool removed = false;
     gpuModule.walk([&](cf::AssertOp op) {
-      if (op->hasAttr(divisionCheckAttr)) {
+      if (op->hasAttr(divisionCheckAttr) || op->hasAttr(boundsCheckAttr)) {
         rewriter.eraseOp(op);
         removed = true;
       }
@@ -16599,8 +16601,8 @@ struct CheckTensorSizesPass
 // op that nothing reads, and again after the lowering to standard dialects.
 // It marks each op that it checks, so the second run checks only new ops. A
 // constant index inside a static dimension is not checked, and neither is an
-// operation inside a `linalg` region or a GPU kernel, where `cf.assert` does
-// not lower.
+// operation inside a `linalg` region. The first run checks the kernels too,
+// and the copy of each kernel on the GPU loses the checks.
 struct CheckTensorIndicesPass
     : public PassWrapper<CheckTensorIndicesPass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(CheckTensorIndicesPass)
@@ -16682,7 +16684,8 @@ struct CheckTensorIndicesPass
         loc, sourceHas, b.create<arith::AndIOp>(loc, starts, ends));
     Value ok = b.create<arith::AndIOp>(
         loc, sizesOk, b.create<arith::OrIOp>(loc, rowEmpty, inside));
-    b.create<cf::AssertOp>(loc, ok, kMessage);
+    b.create<cf::AssertOp>(loc, ok, kMessage)
+        ->setAttr(boundsCheckAttr, b.getUnitAttr());
   }
 
   static void checkElement(Operation *op, Value memref, ValueRange indices) {
@@ -16698,7 +16701,8 @@ struct CheckTensorIndicesPass
       // Unsigned, so a negative index is outside too.
       Value ok =
           b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ult, index, size);
-      b.create<cf::AssertOp>(loc, ok, kMessage);
+      b.create<cf::AssertOp>(loc, ok, kMessage)
+          ->setAttr(boundsCheckAttr, b.getUnitAttr());
     }
   }
 
