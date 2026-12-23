@@ -25,8 +25,15 @@ use std::collections::HashMap;
 /// read `a[s][t]` gives `s == i && t == j || fact`. In a range `$all(..)` or `$any(..)`, the guard
 /// goes into the body, where `t` can name the number of the range. A fact that names `a` in
 /// another way ends, as does a range under `!`. With `fields_stay`, a read of a field `a.f` stays
-/// too, as a write of an element of a `Vec` keeps `v.len`.
-pub(crate) fn after_a_write(fact: &Expr, a: &str, i: &[Expr], fields_stay: bool) -> Option<Expr> {
+/// too, as a write of an element of a `Vec` keeps `v.len`. With `exact`, each index is a `usize`,
+/// whose arithmetic stops the program on overflow, so `k + 1` is never `k`.
+pub(crate) fn after_a_write(
+    fact: &Expr,
+    a: &str,
+    i: &[Expr],
+    fields_stay: bool,
+    exact: bool,
+) -> Option<Expr> {
     if !expr_mentions(fact, a) {
         return Some(fact.clone());
     }
@@ -34,16 +41,36 @@ pub(crate) fn after_a_write(fact: &Expr, a: &str, i: &[Expr], fields_stay: bool)
         if expr_mentions(q.at, a) || expr_mentions(q.end, a) {
             return None;
         }
-        let body = after_a_write(q.body, a, i, fields_stay)?;
+        let body = after_a_write(q.body, a, i, fields_stay, exact)?;
         let mut fact = fact.clone();
         if let Expr::FunctionCall(c) = &mut fact {
             c.args[3] = body;
         }
         return Some(fact);
     }
+    // A write next to an earlier one widens its guard: `t == j || ..` after a write at `j + 1` is
+    // `j <= t && t <= j + 1 || ..`. So 16 writes of a vector give one guard. Only for a fact
+    // that reads the one element `a[t]`. A `u8` index can wrap from 255 to 0, so only with `exact`.
+    if exact && matches!(fact, Expr::LogicalOp(l) if l.op == LogicalOp::Or) {
+        let mut reads = Vec::new();
+        if only_element_reads(fact, a, i.len(), &mut reads, fields_stay) {
+            let mut texts: Vec<Vec<String>> = Vec::new();
+            for t in &reads {
+                let text = t.iter().map(to_source).collect::<Option<Vec<_>>>()?;
+                if !texts.contains(&text) {
+                    texts.push(text);
+                }
+            }
+            if let [read] = &texts[..] {
+                if let Some(merged) = guard_with_a_neighbour(fact, i, read) {
+                    return Some(merged);
+                }
+            }
+        }
+    }
     if let Expr::LogicalOp(l) = fact {
-        let lhs = after_a_write(&l.lhs, a, i, fields_stay);
-        let rhs = after_a_write(&l.rhs, a, i, fields_stay);
+        let lhs = after_a_write(&l.lhs, a, i, fields_stay, exact);
+        let rhs = after_a_write(&l.rhs, a, i, fields_stay, exact);
         return match (&l.op, lhs, rhs) {
             (op, Some(lhs), Some(rhs)) => Some(logical(lhs, op.clone(), rhs)),
             (LogicalOp::And, Some(one), None) | (LogicalOp::And, None, Some(one)) => Some(one),
@@ -79,6 +106,11 @@ pub(crate) fn after_a_write(fact: &Expr, a: &str, i: &[Expr], fields_stay: bool)
                 another |= t != i;
                 continue;
             }
+            // `16 * c + 3` and `16 * c + 5` differ by a number, so they name two elements.
+            if exact && super::range_quantifiers::distance(&t, i).is_some_and(|d| d != 0) {
+                another = true;
+                continue;
+            }
             let e = equal(t, i.clone());
             same = Some(match same {
                 None => e,
@@ -99,6 +131,60 @@ pub(crate) fn after_a_write(fact: &Expr, a: &str, i: &[Expr], fields_stay: bool)
         Some(g) => logical(g, LogicalOp::Or, fact.clone()),
         None => fact.clone(),
     })
+}
+
+/// `fact`, which is `guard || rest` for a guard `t == k` or `lo <= t && t <= hi` and reads only
+/// the element at `read`, the text of `t`, after a write at `i[0]` next to the guard: the guard
+/// grows by one at that end. `None` when `fact` has no such guard, or the write is not next to it.
+fn guard_with_a_neighbour(fact: &Expr, i: &[Expr], read: &[String]) -> Option<Expr> {
+    use super::range_quantifiers::distance;
+    let ([i], [read]) = (i, read) else {
+        return None;
+    };
+    let Expr::LogicalOp(or) = fact else {
+        return None;
+    };
+    if or.op != LogicalOp::Or {
+        return None;
+    }
+    let (t, lo, hi) = match &*or.lhs {
+        Expr::RelationalOp(r) if r.op == RelationalOp::Eq => (&*r.lhs, &*r.rhs, &*r.rhs),
+        Expr::LogicalOp(and) if and.op == LogicalOp::And => {
+            let (Expr::RelationalOp(a), Expr::RelationalOp(b)) = (&*and.lhs, &*and.rhs) else {
+                return None;
+            };
+            if a.op != RelationalOp::Le || b.op != RelationalOp::Le {
+                return None;
+            }
+            if to_source(&a.rhs)? != to_source(&b.lhs)? {
+                return None;
+            }
+            (&*a.rhs, &*a.lhs, &*b.rhs)
+        }
+        _ => return None,
+    };
+    // A fact about the element that the write changes ends, as `after_a_write` says.
+    if to_source(t)? != *read || to_source(i)? == *read {
+        return None;
+    }
+    let (lo, hi) = if distance(hi, i) == Some(1) {
+        (lo, i)
+    } else if distance(i, lo) == Some(1) {
+        (i, hi)
+    } else {
+        return None;
+    };
+    let at_most = |a: &Expr, b: &Expr| {
+        Expr::RelationalOp(RelationalOpExpr {
+            lhs: Box::new(a.clone()),
+            op: RelationalOp::Le,
+            rhs: Box::new(b.clone()),
+            span: Span::default(),
+            operand_ty: None,
+        })
+    };
+    let guard = logical(at_most(lo, t), LogicalOp::And, at_most(t, hi));
+    Some(logical(guard, LogicalOp::Or, (*or.rhs).clone()))
 }
 
 /// The value of the number `e`, written in decimal digits only.
@@ -411,6 +497,11 @@ impl crate::hir::TypeChecker<'_> {
             return None;
         }
         self.pointer_facts.forget(a);
+        let exact = index.iter().all(|i| {
+            matches!(i, Expr::Number(_))
+                || crate::hir::prover::int_type(i, &|e| self.prover_int_type(e))
+                    == Some(ElementType::USize)
+        });
         let int = match ty {
             Type::Scalar(e) if e.int_bits().is_some() && *e != ElementType::Bool => Some(e),
             _ => None,
@@ -454,7 +545,7 @@ impl crate::hir::TypeChecker<'_> {
                         copies.push(substitute_names(&range, before));
                     }
                 }
-                elements_of_one_of.extend(after_a_write(&range, a, index, fields_stay));
+                elements_of_one_of.extend(after_a_write(&range, a, index, fields_stay, exact));
             }
             let elements = equal_tensors_as_elements(fact, a, &type_of);
             let fact: &Expr = elements.as_ref().unwrap_or(fact);
@@ -466,7 +557,8 @@ impl crate::hir::TypeChecker<'_> {
                 }
             }
             Some(
-                after_a_write(fact, a, index, fields_stay).map_or_else(|| ended.clone(), Fact::new),
+                after_a_write(fact, a, index, fields_stay, exact)
+                    .map_or_else(|| ended.clone(), Fact::new),
             )
         });
         self.consteval.add_facts(copies);

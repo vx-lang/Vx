@@ -418,8 +418,10 @@ A read of the same form, `f[4 * (k as usize) + 2]`, gets the condition for chunk
 number, such as `f[6]`, gets it for chunk 1.
 
 A write `a[i] = v` changes only the element `a[i]`. After the write, a fact about `a[t]` still holds
-when `t != i`, and the prover knows that `a[i] == v`. So a loop that writes the elements can keep a
-fact about each element that it wrote:
+when `t != i`, and the prover knows that `a[i] == v`. After writes to neighbouring elements at a
+`usize` index, as `a[k]` to `a[k + 15]`, a fact about `a[t]` holds when `t` is not from `k` to
+`k + 15`. So a loop that writes 16 elements in each pass keeps a short fact. A loop that writes the
+elements can keep a fact about each element that it wrote:
 
 <!-- vx-doctest: run -->
 
