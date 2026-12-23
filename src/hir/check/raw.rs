@@ -1579,7 +1579,14 @@ impl<'a> TypeChecker<'a> {
         let mut behind = std::collections::HashSet::new();
         let mut direct = std::collections::HashSet::new();
         let mut not_only_elements = std::collections::HashSet::new();
+        let mut through_a_raw_pointer = false;
+        let locals = self.raw_pointers_of_a_body(body);
+        crate::syntax::visit_exprs(body, &mut |e| {
+            through_a_raw_pointer |= self.a_call_can_write_through_a_raw_pointer(e, &locals);
+        });
         for (name, through, place) in writes_in_a_body(body) {
+            through_a_raw_pointer |=
+                place.is_some_and(|p| self.a_write_through_a_pointer(p, &locals));
             if !place.is_some_and(|p| self.is_an_element_of_a_vec(p)) {
                 not_only_elements.insert(name.clone());
             }
@@ -1619,6 +1626,9 @@ impl<'a> TypeChecker<'a> {
             } else {
                 self.end_the_element_facts_of(&name);
             }
+        }
+        if through_a_raw_pointer {
+            self.end_the_facts_that_a_raw_pointer_can_change();
         }
         for name in &keep {
             self.assume_invariants_of(name);
@@ -1719,6 +1729,267 @@ impl<'a> TypeChecker<'a> {
         let value = self.pointer_facts.entry_of(name);
         self.neutralize_facts_mentioning(name);
         self.note_pointer_value(name, value);
+    }
+
+    /// A write through a raw pointer can change an element of any tensor or `Vec`, because
+    /// `as_mut_ptr` gives the address of the elements and keeps no borrow. So each part of a fact
+    /// that reads an element ends. A part with a call that gets more than numbers ends too,
+    /// because the next proof reads the elements again through the call. `v.len` stays.
+    pub(crate) fn end_the_facts_that_a_raw_pointer_can_change(&mut self) {
+        let ended = Fact::new(no_fact());
+        for at in 0..self.consteval.constraints.len() {
+            let Some(fact) = self.consteval.constraints.get(at) else {
+                continue;
+            };
+            let elements = self.vec_reads_as_elements(fact);
+            let stays = |part: &Expr| !self.reads_what_a_raw_pointer_can_change(part);
+            if stays(&elements) {
+                continue;
+            }
+            let kept = parts_that_stay(&elements, &stays).map_or_else(|| ended.clone(), Fact::new);
+            self.consteval.constraints.set(at, kept);
+        }
+    }
+
+    /// Whether `e` reads an element, reads through a pointer, names a whole tensor or `Vec`, as
+    /// `u == t` does, or calls a function with an argument that is not a number. A name that the
+    /// prover made, such as the old value `$tensor_N`, does not change.
+    fn reads_what_a_raw_pointer_can_change(&self, e: &Expr) -> bool {
+        let whole = |e: &Expr| {
+            let mut ty = self.check_expr_type_probe(e);
+            while let Type::Borrow { inner, .. } | Type::Ref(inner, _) = ty {
+                ty = *inner;
+            }
+            matches!(ty, Type::Tensor(..)) || self.is_the_vec_type_of_std(&ty)
+        };
+        let reads = |e: &Expr| self.reads_what_a_raw_pointer_can_change(e);
+        match e {
+            Expr::IndexAccess(_)
+            | Expr::Dereference(_)
+            | Expr::MethodCall(_)
+            | Expr::IndirectCall(_) => true,
+            Expr::Identifier(id) => !id.name.starts_with('$') && whole(e),
+            // A field of a variable, such as `v.len` or `self.vec.len`, is not an element.
+            Expr::MemberAccess(m) => whole(e) || (field_path(&m.base).is_none() && reads(&m.base)),
+            // `$all` and the other calls that the prover makes hold their parts as arguments.
+            Expr::FunctionCall(c) if c.name.starts_with('$') => c.args.iter().any(reads),
+            Expr::FunctionCall(c) => {
+                (c.args.iter()).any(|a| !matches!(self.check_expr_type_probe(a), Type::Scalar(_)))
+            }
+            Expr::BinaryOp(b) => reads(&b.lhs) || reads(&b.rhs),
+            Expr::RelationalOp(r) => reads(&r.lhs) || reads(&r.rhs),
+            Expr::LogicalOp(l) => reads(&l.lhs) || reads(&l.rhs),
+            Expr::UnaryOp(u) => reads(&u.expr),
+            Expr::AsCast(c) => reads(&c.expr),
+            Expr::Number(_) => false,
+            _ => true,
+        }
+    }
+
+    /// Whether the assignment to `place` writes through a raw pointer, as `*p = x`, `p[i] = x` and
+    /// `*h.p = x` do.
+    pub(crate) fn writes_through_a_raw_pointer(&self, place: &Expr) -> bool {
+        let base = match place {
+            Expr::IndexAccess(i) => &*i.base,
+            Expr::Dereference(d) => &*d.expr,
+            Expr::MemberAccess(m) => &*m.base,
+            _ => return false,
+        };
+        matches!(self.check_expr_type_probe(base), Type::Pointer(..))
+    }
+
+    /// Whether the assignment to `place` in a loop body can write through a raw pointer: a write
+    /// through a value that can hold one. `locals` holds the variables of the body, as for
+    /// `a_call_can_write_through_a_raw_pointer`.
+    fn a_write_through_a_pointer(
+        &self,
+        place: &Expr,
+        locals: &std::collections::HashMap<crate::symbol::Symbol, bool>,
+    ) -> bool {
+        let base = match place {
+            Expr::IndexAccess(i) => &*i.base,
+            Expr::Dereference(d) => &*d.expr,
+            Expr::MemberAccess(m) => &*m.base,
+            _ => return false,
+        };
+        match self.check_expr_type_probe(base) {
+            Type::Pointer(..) => true,
+            Type::Unknown => self.may_give_a_raw_pointer(base, locals),
+            _ => false,
+        }
+    }
+
+    /// Whether the call `call` can write through a raw pointer that it gets in an argument or in
+    /// its receiver, also inside a struct or behind a reference. `locals` has the variables of a
+    /// loop body that the checker has not seen yet, each with whether it can hold a raw pointer.
+    pub(crate) fn a_call_can_write_through_a_raw_pointer(
+        &self,
+        call: &Expr,
+        locals: &std::collections::HashMap<crate::symbol::Symbol, bool>,
+    ) -> bool {
+        let (receiver, args): (Option<&Expr>, &[Expr]) = match call {
+            Expr::FunctionCall(fc) => (None, &fc.args),
+            Expr::IndirectCall(ic) => (None, &ic.args),
+            Expr::MethodCall(m) => (Some(&m.base), &m.args),
+            _ => return false,
+        };
+        (receiver.into_iter().chain(args)).any(|arg| self.may_give_a_raw_pointer(arg, locals))
+    }
+
+    /// Whether the value of `e` can hold a raw pointer. When the checker cannot find the type of
+    /// `e`, the parts of `e` and the declared result of a call tell.
+    fn may_give_a_raw_pointer(
+        &self,
+        e: &Expr,
+        locals: &std::collections::HashMap<crate::symbol::Symbol, bool>,
+    ) -> bool {
+        // `&x` and `&*x` give what `x` holds.
+        let mut e = e;
+        while let Expr::Borrow(b) = e {
+            e = match &*b.expr {
+                Expr::Dereference(d) => &d.expr,
+                inner => inner,
+            };
+        }
+        let holds = |ty: &Type| self.type_holds_a_raw_pointer(ty, &mut Default::default());
+        let may = |e: &Expr| self.may_give_a_raw_pointer(e, locals);
+        // A loop reads the body of a closure where the closure is written, and a checked call
+        // gets the closure as a struct of what it captures.
+        if let Expr::Closure(_) = e {
+            return false;
+        }
+        if let Expr::Identifier(id) = e {
+            if let Some(local) = locals.get(&id.name) {
+                // A variable of the body can hide one outside the loop.
+                return *local
+                    || self
+                        .lookup(id.name.as_ref())
+                        .is_some_and(|(ty, _)| holds(ty));
+            }
+        }
+        match self.type_of_a_value(e) {
+            Type::Unknown => {}
+            ty => return holds(&ty),
+        }
+        match e {
+            Expr::Number(_)
+            | Expr::StringLiteral(_)
+            | Expr::RelationalOp(_)
+            | Expr::LogicalOp(_) => false,
+            Expr::BinaryOp(b) => may(&b.lhs) || may(&b.rhs),
+            Expr::UnaryOp(u) => may(&u.expr),
+            Expr::AsCast(c) => holds(&c.target_ty),
+            // A function that the checker cannot find, such as `i64::from`, gets its pointers
+            // from its arguments.
+            Expr::FunctionCall(c) => match self.declared_result(c.name.as_ref()) {
+                Some(result) => holds(&result),
+                None => c.args.iter().any(may),
+            },
+            // A loop reads its body before the checker turns `v[i]` on a `Vec` into a call of
+            // `get`.
+            Expr::IndexAccess(i) => match self.vec_element_type(&i.base) {
+                Some(element) => holds(&element),
+                None => {
+                    let mut base = self.type_of_a_value(&i.base);
+                    while let Type::Borrow { inner, .. } | Type::Ref(inner, _) = base {
+                        base = *inner;
+                    }
+                    !matches!(base, Type::Tensor(..))
+                }
+            },
+            _ => true,
+        }
+    }
+
+    /// The type of `e`, also of a module `const` that no local hides.
+    fn type_of_a_value(&self, e: &Expr) -> Type {
+        match (self.check_expr_type_probe(e), e) {
+            (Type::Unknown, Expr::Identifier(id)) if self.lookup(id.name.as_ref()).is_none() => {
+                (self.env.consts.get(&id.name)).map_or(Type::Unknown, |c| c.ty.clone())
+            }
+            (ty, _) => ty,
+        }
+    }
+
+    /// The declared result type of the function `name`, also of an instance of a generic one.
+    fn declared_result(&self, name: &str) -> Option<Type> {
+        let function = self.env.syntax_functions.get(name).copied().or_else(|| {
+            (self.mono.functions.iter())
+                .find(|(f, _)| f.name.as_ref() == name)
+                .map(|(f, _)| f)
+        })?;
+        Some(function.return_type.clone())
+    }
+
+    /// The variables that the `let`s and the `for` loops of the loop `body` declare, each with
+    /// whether it can hold a raw pointer. The checker has not seen the body yet, so the value of
+    /// each `let` tells.
+    fn raw_pointers_of_a_body(
+        &self,
+        body: &[Statement],
+    ) -> std::collections::HashMap<crate::symbol::Symbol, bool> {
+        let mut declared = Vec::new();
+        variables_of_a_body(body, &mut declared);
+        let mut locals: std::collections::HashMap<_, _> = declared
+            .iter()
+            .map(|(name, _)| (name.clone(), false))
+            .collect();
+        // A value can read a variable that a later `let` declares, as in a loop inside the body.
+        loop {
+            let mut changed = false;
+            for (name, value) in &declared {
+                let holds = match value {
+                    Declared::Let(Some(ty), _) => {
+                        self.type_holds_a_raw_pointer(ty, &mut Default::default())
+                    }
+                    Declared::Let(None, value) => self.may_give_a_raw_pointer(value, &locals),
+                    Declared::LoopVariable(Expr::Range(_)) => false,
+                    Declared::LoopVariable(iterable) => {
+                        self.may_give_a_raw_pointer(iterable, &locals)
+                    }
+                };
+                if holds && !locals[name] {
+                    locals.insert(name.clone(), true);
+                    changed = true;
+                }
+            }
+            if !changed {
+                return locals;
+            }
+        }
+    }
+
+    /// Whether a value of type `ty` can hold a raw pointer, also inside a struct or behind a
+    /// reference. A type that the checker cannot see into can. A `Vec` of the standard library
+    /// counts only by its elements, so a call that gets `&v` keeps the facts about `v`.
+    fn type_holds_a_raw_pointer(
+        &self,
+        ty: &Type,
+        seen: &mut std::collections::HashSet<String>,
+    ) -> bool {
+        match ty {
+            Type::Pointer(..) | Type::Generic(..) | Type::Closure(..) | Type::Unknown => true,
+            Type::Borrow { inner, .. }
+            | Type::Ref(inner, _)
+            | Type::Pinned(inner, _)
+            | Type::Verified(inner)
+            | Type::Distinct(inner)
+            | Type::DisjointRanges(inner) => self.type_holds_a_raw_pointer(inner, seen),
+            Type::Struct(..) | Type::Enum(..) | Type::GenericInstance(..) => {
+                if !seen.insert(ty.to_string()) {
+                    return false;
+                }
+                let Some((name, args)) = ty.nominal_with_args() else {
+                    return true;
+                };
+                if self.is_the_vec_type_of_std(ty) {
+                    return args.iter().any(|a| self.type_holds_a_raw_pointer(a, seen));
+                }
+                (self.declared_part_types(name, args).iter())
+                    .any(|t| self.type_holds_a_raw_pointer(t, seen))
+            }
+            _ => false,
+        }
     }
 
     /// A write through the raw pointer `root`, such as `root[i] = v`: the facts about the memory
@@ -1838,6 +2109,9 @@ impl<'a> TypeChecker<'a> {
                 }
             }
         });
+        if self.a_call_can_write_through_a_raw_pointer(expr, &Default::default()) {
+            self.end_the_facts_that_a_raw_pointer_can_change();
+        }
         self.keep_ensures_about_changed_arguments(expr);
         ty
     }
@@ -2280,6 +2554,51 @@ pub(crate) fn names_a_body_writes(body: &[Statement]) -> std::collections::HashS
         .into_iter()
         .map(|(name, ..)| name)
         .collect()
+}
+
+/// How a variable of a loop body gets its value.
+enum Declared<'a> {
+    /// `let x : T = value`, with its type when the `let` writes one.
+    Let(Option<&'a Type>, &'a Expr),
+    /// `for x in iterable`.
+    LoopVariable(&'a Expr),
+}
+
+/// The variables that `let`s and `for` loops declare in `body`, also in its blocks.
+fn variables_of_a_body<'a>(
+    body: &'a [Statement],
+    out: &mut Vec<(crate::symbol::Symbol, Declared<'a>)>,
+) {
+    fn own<'a>(stmts: &'a [Statement], out: &mut Vec<(crate::symbol::Symbol, Declared<'a>)>) {
+        for s in stmts {
+            match s {
+                Statement::LetDecl(l) => {
+                    out.push((l.name.clone(), Declared::Let(l.ty_ann.as_ref(), &l.expr)))
+                }
+                Statement::ForLoop(l) => {
+                    out.push((l.iter.as_str().into(), Declared::LoopVariable(&l.iterable)));
+                    own(&l.body, out);
+                }
+                Statement::Loop(l) => own(&l.body, out),
+                _ => {}
+            }
+        }
+    }
+    own(body, out);
+    crate::syntax::visit_exprs(body, &mut |e| match e {
+        Expr::If(i) => {
+            own(&i.then_block, out);
+            if let Some(b) = &i.else_block {
+                own(b, out);
+            }
+        }
+        Expr::Match(m) => m.arms.iter().for_each(|a| own(&a.body, out)),
+        Expr::UnsafeBlock(u) => own(&u.stmts, out),
+        Expr::ComptimeBlock(c) => own(&c.stmts, out),
+        Expr::TaskBlock(t) => own(&t.stmts, out),
+        Expr::SpawnOn(s) => own(&s.stmts, out),
+        _ => {}
+    });
 }
 
 /// The roots of `names_a_body_writes`, each with whether the write goes through its root first
