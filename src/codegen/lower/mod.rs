@@ -418,9 +418,8 @@ fn lower_match_arm_body<'c>(
                 ..
             }) = stmt
             {
-                let (val, ty, nb) = gen.generate_expr(expr, b)?;
+                let (val, ty, nb) = gen.generate_block_value(expr, b)?;
                 b = nb;
-                b = gen.run_queued_drops(b)?;
                 tail = Some((val, ty));
                 continue;
             }
@@ -1175,7 +1174,7 @@ pub fn generate_match_chain<'c>(
         return Ok(block);
     }
     // A name arm (`other => ..`) matches every value, like `_`, and gives the value that name.
-    if let Pattern::Identifier(name) = &arm.pattern {
+    if let Pattern::Identifier(name, _) = &arm.pattern {
         gen.note_shadow(name.as_ref());
         gen.env
             .insert(name.to_string().into(), (match_val, _match_ty));
@@ -1277,7 +1276,7 @@ pub fn generate_match_chain<'c>(
     {
         let slots = crate::codegen::lower::expr::enum_payload_slots(_match_ty);
         for (position, pattern) in payloads.iter().enumerate() {
-            let Pattern::Identifier(name) = pattern else {
+            let Pattern::Identifier(name, _) = pattern else {
                 continue;
             };
             // Through a reference, the name is the address of the payload's slot.
@@ -2631,6 +2630,7 @@ mod tests {
     fn test_topology_to_i32_npu_non_numeric_falls_back() {
         // NPU with a non-numeric expr should fall back to 100
         let ident_expr = Box::new(Expr::Identifier(syntax::IdentifierExpr {
+            local: None,
             name: "i".into(),
             span: Span::default(),
         }));

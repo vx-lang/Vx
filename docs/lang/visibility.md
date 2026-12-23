@@ -140,9 +140,9 @@ executable, and the level of an item is the same in each.
   none of this.
 
 Today Vx builds executables and object files, and it links Vx code statically. So today the
-compiler exports only `extern fn`, `main` and the entry points of kernels. Each other function is
-`hidden` and `dso_local`. Internal linkage for private functions, and shared libraries that
-export `pub`, come later (section 8).
+compiler exports only `extern fn`, `main` and the entry points of kernels. A private function has
+internal linkage, and each other function is `hidden` and `dso_local`. Shared libraries that
+export `pub` come later (section 8).
 
 ## 6. Visibility and versions
 
@@ -162,13 +162,14 @@ level of the item that a change touches sets what the change needs.
   levels are a partial order, not a line. `b` must still only grow along it.
 
 `src/api_diff.rs` compares the `.vxlib` files of two versions and reports patch, minor or major
-(#2251). The interface file keeps the level of each function, method, struct and enum, and the
-levels to read and to change each field. A method of a trait impl gets the lower level of its trait
-and its impl. A
-program that links the library through it can call or name only the `pub` ones (E5005), and use a
-field only as its `pub` levels allow (E5007). So the comparison counts only those. A function or a
-type that loses `pub` needs a major release, and so does a field that other packages can no longer
-read or change. The interface file does not hold traits or constants yet.
+(#2251). The interface file keeps the level of each function, method, struct, enum, trait and
+constant, and the levels to read and to change each field. A method of a trait impl gets the lower
+level of its trait and its impl. A program that links the library through it can call or name only
+the `pub` ones (E5005), and use a field only as its `pub` levels allow (E5007). So the comparison
+counts only those. An item that loses `pub` needs a major release, and so does a field that other
+packages can no longer read or change. The file holds the value of a `pub` constant only, and a
+program uses that value in place of the name. A program cannot use a trait of the library yet (#293),
+but the comparison counts the methods of a `pub` trait, and whether it is sealed.
 
 ## 7. Levels for other items
 
@@ -190,12 +191,23 @@ struct literal sets each field, so only code that can change each field can buil
 one. A move out of a field reads it. The error is E5007. The type of a field names only types that
 are at least as visible as the field (rule 6). A program that links a library through its `.vxlib`
 file is another package. So it can read a field of the library only when the level to read is
-`pub`, and change it only when the level to change is `pub`.
+`pub`, and change it only when the level to change is `pub`. Code that cannot name a struct gets
+E5005 for its name, and no error for its fields.
 
 The other items:
 
 - **Traits** can be `sealed`. Any file can use a `pub sealed trait`, but only its own package can
-  implement it.
+  implement it (E5008). So the package knows each impl, and it can add a method to the trait
+  without breaking other packages. `sealed` needs `pub`, because a file that cannot name a trait
+  cannot implement it either. An impl that a macro writes belongs to the file that calls the
+  macro. So a macro of the package cannot implement the trait in another package. The `.vxlib`
+  file does not hold traits yet, so it does not keep `sealed` either.
+
+  ```rust
+  pub sealed trait Shape {
+    fn sides(self : &Self) -> i64;
+  }
+  ```
 
 - **Impls** can be `pkg`. Only the package of a `pkg impl Debug for Plan` can use the impl. A call
   of a method of the impl uses it, and so does an operator that the impl gives. A call of a
@@ -209,7 +221,20 @@ The other items:
   checked the bounds. A body can also call a method that no bound gives. So today another package
   can still use a `pkg impl` through such a body (#5462).
 
-A capability type then needs only a private field, and no `invariant true`.
+- **Capability types** need only a private field, and no `invariant true`. Code that cannot change
+  each field of a struct cannot make a value of it: not with a struct literal, and not with an
+  `mlir!` block, even in `unsafe` (E5007). A `safe` extern function cannot return or change such a
+  value either, unless its own file can change each field (E8015). Nor can it return a function
+  that returns one, or take a function that C code calls with one. A capability with no data holds
+  a private `PhantomData`, as `Files` of `std::fs` does:
+
+  ```rust
+  import core::marker;
+
+  pub struct Files {
+    private : PhantomData<Files>,
+  }
+  ```
 
 ## 8. Steps
 

@@ -18,7 +18,7 @@ fn repo_root() -> PathBuf {
 }
 
 #[test]
-fn only_arguments_in_device_memory_are_copied() {
+fn host_copies_of_the_cuda_plugin() {
     let root = repo_root();
     let source = root.join("tests/runtime/host_fallback_test.cpp");
     let binary = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("host_fallback_test");

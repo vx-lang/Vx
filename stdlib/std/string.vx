@@ -63,9 +63,7 @@ extern {
 ///
 /// Released when it is dropped.
 pub struct String {
-  pkg ptr : *mut i8,
-
-  invariant true,
+  pkg get ptr : *mut i8,
 }
 
 /// Why bytes are not a `String`: the bytes from `valid_up_to` on are not UTF-8.

@@ -890,6 +890,46 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Whether a value of type `ty` holds a `&mut`, in itself or in a part. A copy of such a
+    /// value would give two `&mut` to one place.
+    pub(crate) fn type_holds_a_mut_reference(&self, ty: &Type) -> bool {
+        self.type_holds_a_mut_reference_in(ty, &mut std::collections::HashSet::new())
+    }
+
+    fn type_holds_a_mut_reference_in(
+        &self,
+        ty: &Type,
+        seen: &mut std::collections::HashSet<String>,
+    ) -> bool {
+        match ty {
+            Type::Borrow { is_mut, .. } => *is_mut,
+            Type::Pinned(inner, _)
+            | Type::Verified(inner)
+            | Type::Distinct(inner)
+            | Type::DisjointRanges(inner) => self.type_holds_a_mut_reference_in(inner, seen),
+            Type::Struct(name, _) | Type::Enum(name, _) => {
+                if !seen.insert(name.to_string()) {
+                    return false;
+                }
+                self.declared_part_types(name, &[])
+                    .iter()
+                    .any(|t| self.type_holds_a_mut_reference_in(t, seen))
+            }
+            Type::GenericInstance(base, args) => match &**base {
+                Type::Struct(name, _) | Type::Enum(name, _) => {
+                    if !seen.insert(format!("{name}<{args:?}>")) {
+                        return false;
+                    }
+                    self.declared_part_types(name, args)
+                        .iter()
+                        .any(|t| self.type_holds_a_mut_reference_in(t, seen))
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     /// A call may store any reference it is given through any `&mut` it is given whose target
     /// can hold one, as the escape check above assumes. So after the call, the variable that
     /// `&mut` reaches holds the borrows of the other arguments: `set_r(&mut h, &y)` and
@@ -1363,7 +1403,7 @@ impl<'a> TypeChecker<'a> {
             // An element of a tensor is a number, and `out[g]` of a tensor with more dimensions
             // is a tensor of the rest. Neither holds a reference, so a store into one, such as
             // `y[r] = lanes::sum(&part, 256)` or `lanes::copy(&mut out[g], &acc[w], ..)`, keeps
-            // nothing.
+            // nothing. A lane `v[k]` of a vector is a number too.
             Expr::IndexAccess(ix) => {
                 let base = match self.check_expr_type_probe(&ix.base) {
                     Type::Borrow { inner, .. } | Type::Ref(inner, _) => *inner,
@@ -1371,6 +1411,7 @@ impl<'a> TypeChecker<'a> {
                 };
                 match base {
                     Type::Tensor(el, dims, _) if dims.len() <= 1 => Type::Scalar(el),
+                    Type::Simd(el, _) => Type::Scalar(el),
                     Type::Tensor(el, dims, top) if !matches!(&*ix.index, Expr::Range(_)) => {
                         Type::Tensor(el, dims[1..].to_vec(), top)
                     }

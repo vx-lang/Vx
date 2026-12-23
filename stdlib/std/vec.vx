@@ -74,7 +74,9 @@ fn vec_full() -> ! {
 /// The buffer of `old_cap` elements resized to `new_cap`, keeping its contents and its alignment
 /// `align`. A buffer of zero bytes is not allocated, so it gets a new one. `ptr` is invalid
 /// afterwards.
-fn vec_grow(ptr : *mut i8, old_cap : i64, new_cap : i64, elem_size : i64, align : i64) -> *mut i8 {
+// `pkg`: LLVM inlines a private function into its only caller, and `push` is then too large to
+// inline into a loop.
+pkg fn vec_grow(ptr : *mut i8, old_cap : i64, new_cap : i64, elem_size : i64, align : i64) -> *mut i8 {
   let bytes = vec_bytes(new_cap, elem_size);
   if bytes == 0 {
     return ptr;
@@ -287,6 +289,22 @@ Vec<T> {
     drop(old);
     unsafe { self.data[index] = val; }
     return 0;
+  }
+
+  /// Swap the elements at `i` and `j`. It moves them, so it clones and drops nothing.
+  ///
+  /// # Panics
+  ///
+  /// As `get_ref` does, when `i` or `j` is out of range.
+  pub fn swap(self : &mut Vec<T>, i : i32, j : i32) -> void {
+    vec_check_index(i as i64, self.len as i64);
+    vec_check_index(j as i64, self.len as i64);
+    if i == j {
+      return;
+    }
+    let first : T = unsafe { vec_take(self.data, i) };
+    let second : T = unsafe { vec_take(self.data, j) };
+    unsafe { self.data[i] = second; self.data[j] = first; }
   }
 
   /// How many elements are in the vector, which is not its capacity.

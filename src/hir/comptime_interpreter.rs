@@ -2035,7 +2035,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
 
     fn pattern_matches(pattern: &Pattern, value: &Value) -> Option<bool> {
         match pattern {
-            Pattern::Wildcard | Pattern::Identifier(_) => Some(true),
+            Pattern::Wildcard | Pattern::Identifier(_, _) => Some(true),
             Pattern::Literal(lit) => Self::literal_matches(lit, value),
             Pattern::EnumVariant { .. } => Some(false),
         }
@@ -2079,7 +2079,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
 
     fn bind_pattern_facts(&mut self, pattern: &Pattern, facts: &ComptimeValueFacts) {
         match pattern {
-            Pattern::Identifier(name) => self.context.declare(name.clone(), facts.clone()),
+            Pattern::Identifier(name, _) => self.context.declare(name.clone(), facts.clone()),
             Pattern::EnumVariant {
                 payload: Some(payloads),
                 ..
@@ -2099,7 +2099,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
 
     fn pattern_binding_names(pattern: &Pattern, names: &mut Vec<Symbol>) {
         match pattern {
-            Pattern::Identifier(name) => names.push(name.clone()),
+            Pattern::Identifier(name, _) => names.push(name.clone()),
             Pattern::EnumVariant {
                 payload: Some(payloads),
                 ..
@@ -2118,7 +2118,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
         match pattern {
             // A selected identifier arm binds the scrutinee itself. Retaining only its facts
             // made `match 2 { value => value + 1 }` lose the concrete `2` before the arm ran.
-            Pattern::Identifier(name) => {
+            Pattern::Identifier(name, _) => {
                 self.context.declare(name.clone(), value.facts.clone());
                 self.env.insert(name.clone(), value.clone());
             }
@@ -2187,7 +2187,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
             let mut viable = Vec::new();
             for arm in &match_expr.arms {
                 viable.push(arm);
-                if matches!(arm.pattern, Pattern::Wildcard | Pattern::Identifier(_)) {
+                if matches!(arm.pattern, Pattern::Wildcard | Pattern::Identifier(_, _)) {
                     break;
                 }
             }

@@ -3,9 +3,7 @@
 // From rust-lang/rust 1.95.0 tests/ui/borrowck/two-phase-sneaky.rs.
 //
 // RUST: E0499
-// VX: E4003
-// DIFFERS: bug #5179: both refuse, with another code. Vx treats the receiver `v[0]` of a `&mut self` method as
-//   a `&` borrow (E4003). Rust treats it as a `&mut` borrow (E0499).
+// VX: E4004
 import std::vec;
 
 struct Text {

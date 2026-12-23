@@ -1,0 +1,137 @@
+//===- a_borrowed_value_of_a_block_is_dropped_after_its_statement.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `look(&made(1)?)` borrows the value that the `?` gives, and nothing names that value. The
+// same holds for the value of an `if`, a `match` or an `unsafe` block. The statement drops the
+// value once, after `look` reads it. Each `Noisy` prints `gone N` at its drop.
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=gone
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=gone
+import core::result;
+
+struct Noisy {
+  id : i32,
+}
+
+impl Drop for Noisy {
+  fn drop(self : &mut Noisy) -> void {
+    println!("gone {}", self.id);
+  }
+}
+
+fn noisy(id : i32) -> Noisy {
+  return Noisy {
+    id : id
+  };
+}
+
+fn made(id : i32) -> Result<Noisy, i32> {
+  return Result<Noisy, i32>::Ok(noisy(id));
+}
+
+fn failed(code : i32) -> Result<Noisy, i32> {
+  return Result<Noisy, i32>::Err(code);
+}
+
+fn look(n : &Noisy) -> i32 {
+  println!("look {}", n.id);
+  return n.id;
+}
+
+fn look_at_two(a : &Noisy, b : &Noisy) -> i32 {
+  println!("look {} {}", a.id, b.id);
+  return a.id + b.id;
+}
+
+// CHECK: look 1
+// CHECK-NEXT: gone 1
+fn a_question_mark() -> Result<i32, i32> {
+  let k = look(&made(1)?);
+  return Result<i32, i32>::Ok(k);
+}
+
+// A variable with a `drop` in the other branch does not change where `made(2)` is dropped.
+// CHECK-NEXT: look 2
+// CHECK-NEXT: gone 2
+// CHECK-NEXT: after the if
+fn in_an_if_with_a_variable_in_the_else(c : bool) -> Result<i32, i32> {
+  let mut k = 0;
+  if c {
+    k = look(&made(2)?);
+  } else {
+    let other = noisy(3);
+    k = look(&other);
+  }
+  println!("after the if");
+  return Result<i32, i32>::Ok(k);
+}
+
+// The `?` returns before `look_at_two` runs, and drops `noisy(4)` on the way out.
+// CHECK-NEXT: gone 4
+fn a_question_mark_that_fails() -> Result<i32, i32> {
+  let k = look_at_two(&noisy(4), &failed(5)?);
+  return Result<i32, i32>::Ok(k);
+}
+
+// CHECK-NEXT: look 6
+// CHECK-NEXT: gone 6
+fn an_if(c : bool) -> i32 {
+  let k = look(&if c {
+    noisy(6)
+  } else {
+    noisy(7)
+  });
+  return k;
+}
+
+// CHECK-NEXT: look 8
+// CHECK-NEXT: gone 8
+fn a_match(k : i32) -> i32 {
+  let n = look(&match k {
+    0 => {
+      noisy(8)
+    },
+    _ => {
+      noisy(9)
+    },
+  });
+  return n;
+}
+
+// The block gives its variable away, so the block does not drop it.
+// CHECK-NEXT: look 10
+// CHECK-NEXT: gone 10
+fn an_unsafe_block_that_gives_its_variable() -> i32 {
+  let n = look(&unsafe { let v = noisy(10); v });
+  return n;
+}
+
+// CHECK-NEXT: look 11
+// CHECK-NEXT: gone 11
+fn a_match_arm_that_gives_its_variable(k : i32) -> i32 {
+  let n = look(&match k {
+    0 => {
+      let v = noisy(11);
+      v
+    },
+    _ => {
+      noisy(12)
+    },
+  });
+  return n;
+}
+
+fn main() -> i32 {
+  let _a = a_question_mark();
+  let _b = in_an_if_with_a_variable_in_the_else(true);
+  let _c = a_question_mark_that_fails();
+  let _d = an_if(true);
+  let _e = a_match(0);
+  let _f = an_unsafe_block_that_gives_its_variable();
+  let _g = a_match_arm_that_gives_its_variable(0);
+  return 0;
+}

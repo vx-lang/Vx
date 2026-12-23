@@ -1847,6 +1847,7 @@ impl<'a> TypeChecker<'a> {
                 }
             }
         });
+        self.keep_ensures_about_changed_arguments(expr);
         ty
     }
 

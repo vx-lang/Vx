@@ -1,0 +1,96 @@
+//===- a_field_that_holds_a_reference_moves_or_is_copied.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=declined
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// A struct that holds only a shared reference is copied out of a field, so it can be read
+// twice. A `&mut` field given to a `&mut` parameter is borrowed again, not moved. After a struct
+// that holds a `&mut` moves out of `x.b`, the other fields of `x` are still there, and `x.b` can
+// get a new value.
+
+struct B {
+  r : &mut i64,
+}
+
+struct A {
+  a : i64,
+  b : B,
+}
+
+struct Sh {
+  r : &i64,
+}
+
+struct C {
+  s : Sh,
+  n : i64,
+}
+
+fn take(b : B) -> &mut i64 {
+  return b.r;
+}
+
+fn add_one(r : &mut i64) -> void {
+  *r = *r + 1;
+}
+
+fn take_sh(s : Sh) -> &i64 {
+  return s.r;
+}
+
+// CHECK: {{^}}a shared reference: 1 1 2{{$}}
+fn a_shared_reference() -> void {
+  let y = 1i64;
+  let c = C {
+    s : Sh {
+      r : &y
+    },
+    n : 2
+  };
+  let a = take_sh(c.s);
+  let b = take_sh(c.s);
+  println!("a shared reference: {} {} {}", *a, *b, c.n);
+}
+
+// CHECK: {{^}}a mut reference field: 3{{$}}
+fn a_mut_reference_field() -> void {
+  let mut y = 1i64;
+  let b = B {
+    r : &mut y
+  };
+  add_one(b.r);
+  add_one(b.r);
+  println!("a mut reference field: {}", *b.r);
+}
+
+// CHECK: {{^}}another field and a new value: 4 5 7{{$}}
+fn another_field_and_a_new_value() -> void {
+  let mut y = 1i64;
+  let mut z = 3i64;
+  let mut x = A {
+    a : 4,
+    b : B {
+      r : &mut y
+    }
+  };
+  let m = take(x.b);
+  *m = 5;
+  let a = x.a;
+  x.b = B {
+    r : &mut z
+  };
+  *x.b.r = 7;
+  println!("another field and a new value: {} {} {}", a, y, z);
+}
+
+fn main() -> i32 {
+  a_shared_reference();
+  a_mut_reference_field();
+  another_field_and_a_new_value();
+  return 0;
+}
