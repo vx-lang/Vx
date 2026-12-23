@@ -328,6 +328,57 @@ C, or Python's `ctypes`, can now load `libadd_one.so` and call `add_one`. Give a
 parameters and a result that C can pass: numbers, `bool` and raw pointers. Only a top-level
 function that is not generic can be `extern`.
 
+## Contracts of extern functions
+
+The compiler cannot read the code of a function in an `extern` block. An `ensures` clause states
+what a call of it gives, and the prover uses the clause as a fact after each call:
+
+```rust
+extern "C" {
+    safe fn rand() -> i32
+        ensures 0i32 <= return;
+}
+
+fn bucket(r : i32) -> i32
+    requires 0i32 <= r
+{
+    return r % 4i32;
+}
+
+fn main() -> i32 {
+    return bucket(rand());
+}
+```
+
+Without the `ensures`, the call of `bucket` is an error (`E8006`), because the prover knows
+nothing about the result of `rand`. The `ensures` of an `extern` function can be one of these
+(`E8011` for another clause):
+
+- `frees(p)` or `!frees(p)`, as in [Pointer clauses](#pointer-clauses)
+- a pointer clause, such as `ensures valid(return, n)`
+- a clause about numbers, which names only integer parameters, and `return` when the function
+  returns an integer
+
+The compiler trusts each of these clauses, and `vxc --audit` lists it. The compiler does not check
+it at run time, so a clause that does not hold is undefined behavior. A function in an `extern`
+block cannot have a `requires`.
+
+An `extern fn` that Vx exports has the contracts of a Vx function. A call from Vx must prove each
+`requires`, and the body must prove each `ensures`. A call from C proves nothing, so the body
+trusts each `requires`, and `vxc --audit` lists it:
+
+```rust
+extern fn fill(p : *mut i64, n : i64) -> void
+    requires valid(p, n)
+{
+    for i in 0i64..n {
+        unsafe { p[i] = 0i64; }
+    }
+}
+```
+
+In a package that `--no-trusted-code` names, such a `requires` is an error (`E5003`).
+
 ## Inline MLIR
 
 The compiler turns a Vx program into MLIR, a set of small languages for compilers. Each of these
