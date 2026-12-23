@@ -4677,7 +4677,7 @@ impl<'a> TypeChecker<'a> {
         }
         // A `const` in the contract is its value, not a variable of the caller with its name.
         let expr = self.with_const_values(expr, params, used);
-        hir::prover::with_integer_types(&expr, &|e| match declared_type(
+        let mut typed = hir::prover::with_integer_types(&expr, &|e| match declared_type(
             self,
             e,
             params,
@@ -4687,7 +4687,31 @@ impl<'a> TypeChecker<'a> {
                 Some((ty, false))
             }
             _ => None,
-        })
+        });
+        // A cast of a lane or an element of the result, `return[k] as T`, also inside the body of
+        // a range. A closure parameter cannot hide `return`.
+        let element = match return_type {
+            Type::Simd(e, _) => Some(e),
+            Type::Tensor(e, dims, _) if dims.len() == 1 => Some(e),
+            _ => None,
+        }
+        .filter(|e| e.int_bits().is_some() && **e != ElementType::Bool);
+        if let Some(element) = element {
+            crate::syntax::visit_expr_mut(&mut typed, &mut |e| {
+                let Expr::AsCast(c) = e else {
+                    return;
+                };
+                let Expr::IndexAccess(read) = &*c.expr else {
+                    return;
+                };
+                if c.source_ty.is_none()
+                    && matches!(&*read.base, Expr::Identifier(b) if b.name.as_ref() == "return")
+                {
+                    c.source_ty = Some(Type::Scalar(element.clone()));
+                }
+            });
+        }
+        typed
     }
 
     /// `contract`, a `requires` or an `ensures` of a function with the parameters `params`, with
