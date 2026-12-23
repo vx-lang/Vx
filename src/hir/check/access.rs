@@ -1935,6 +1935,8 @@ impl<'a> TypeChecker<'a> {
                 let obj_ty = self.check_expr_type_flag(obj, false);
                 self.borrow.skip_borrow_check = old_skip;
                 self.indexed_name = None;
+                // Before the check of the borrows below, which compares this range with others.
+                self.add_facts_of_a_range_check(&obj_ty, idx);
                 if let Some((name, mut path)) = place {
                     if !self.borrow.skip_borrow_check && !self.speculating {
                         crate::hir::places::push_index(&mut path, idx);
@@ -3291,7 +3293,7 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn moved_marks_before_arguments(
         &self,
         receiver: Option<&(String, Vec<String>, crate::syntax::Span)>,
-    ) -> Option<(usize, std::collections::HashSet<String>)> {
+    ) -> Option<(usize, std::rc::Rc<std::collections::HashSet<String>>)> {
         let (root, ..) = receiver?;
         if self.speculating {
             return None;
@@ -3300,7 +3302,10 @@ impl<'a> TypeChecker<'a> {
             .scopes
             .iter()
             .rposition(|scope| scope.contains_key(root.as_str()))?;
-        Some((scope, self.borrow.moved_vars.get(scope)?.clone()))
+        Some((
+            scope,
+            std::rc::Rc::clone(self.borrow.moved_vars.get(scope)?),
+        ))
     }
 
     /// Whether a move of the place `moved` takes the place `receiver` that a call runs on: the
@@ -3318,7 +3323,7 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn refuse_a_move_of_the_receiver(
         &mut self,
         receiver: Option<&(String, Vec<String>, crate::syntax::Span)>,
-        before: Option<(usize, std::collections::HashSet<String>)>,
+        before: Option<(usize, std::rc::Rc<std::collections::HashSet<String>>)>,
         errors_before: usize,
         is_index: bool,
     ) {
@@ -3332,6 +3337,10 @@ impl<'a> TypeChecker<'a> {
         let Some(now) = self.borrow.moved_vars.get(scope) else {
             return;
         };
+        // The same set: the arguments moved nothing.
+        if std::rc::Rc::ptr_eq(now, &was) {
+            return;
+        }
         let Some(moved) = now
             .iter()
             .find(|m| !was.contains(*m) && Self::a_move_takes_the_receiver(m, &whole))
