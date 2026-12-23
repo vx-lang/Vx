@@ -40,7 +40,7 @@ it as a `linalg` operation:
 
 | Operation | MLIR |
 | --- | --- |
-| `a + b`, `a - b`, `a * b` and `a / b` on tensors of rank 2 or more | `linalg.add`, `linalg.sub`, `linalg.mul` and `linalg.div` |
+| `a + b`, `a - b`, `a * b` and `a / b` on tensors | `linalg.generic` |
 | `t.map(..)`, `t.reduce(..)` and `-t` | `linalg.generic` |
 | `Tensor::fill` | `linalg.fill` |
 | `a @ b` | `linalg.matmul` |

@@ -557,10 +557,10 @@ fn flat_tags_disjoint_field_stores_with_alias_scopes() {
                fn update(p : &mut Point) -> void { let bx = &mut p.x; let by = &mut p.y; *bx = 1; *by = 2; }\n\
                fn main() -> i32 { let mut pt = Point { x : 0, y : 0 }; update(&mut pt); return pt.x * 10 + pt.y; }";
     let mlir = flat_module_mlir(src).expect("lowers on the flat path");
-    // `{alias_scopes` is the own-scope attribute; matching the `{` avoids also counting the tail of
+    // `<alias_scopes` is the own-scope property; matching the `<` avoids also counting the tail of
     // `noalias_scopes` (which ends in the same `alias_scopes` substring).
     assert_eq!(
-        mlir.matches("{alias_scopes = [").count(),
+        mlir.matches("<alias_scopes = [").count(),
         2,
         "each disjoint place-write store declares its own alias scope:\n{mlir}"
     );
@@ -587,7 +587,7 @@ fn flat_tags_a_lone_field_store_without_noalias() {
     assert_parity(src, 42);
     let mlir = flat_module_mlir(src).expect("lowers on the flat path");
     assert!(
-        mlir.contains("{alias_scopes = ["),
+        mlir.contains("<alias_scopes = ["),
         "the lone place-write store declares its alias scope:\n{mlir}"
     );
     assert!(
@@ -1079,7 +1079,7 @@ fn flat_matches_ast_spawn_regions_with_a_value_a_tail_and_nesting() {
 
 #[test]
 fn flat_matches_ast_elementwise_ops_beyond_rank_one() {
-    // Rank 2, static: `a + b` and `c * e` as named linalg ops into fresh buffers, read back
+    // Rank 2, static: `a + b` and `c * e` as `linalg.generic` loops into fresh buffers, read back
     // by element. Tensors are linear, so each operand is used once: 1 + 2 = 3, 3 * 3 = 9,
     // and two elements of the product: 18.
     assert_parity(

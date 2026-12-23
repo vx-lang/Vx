@@ -47,16 +47,16 @@
 // The `ldmatrix` reads find each row at its new place.
 // CHECK: arith.shrui %{{.*}}, %c6{{(_[0-9]+)?}} : index
 // CHECK: %[[AT:.*]] = arith.xori
-// CHECK-NEXT: nvgpu.ldmatrix %[[SA]][%[[AT]]] {numTiles = 4 : i32, transpose = false}
+// CHECK-NEXT: nvgpu.ldmatrix %[[SA]][%[[AT]]] numTiles = 4 transpose = false : memref<512xbf16, 3>
 // CHECK: arith.shrui %{{.*}}, %c7{{(_[0-9]+)?}} : index
 // CHECK: %[[AT:.*]] = arith.xori
-// CHECK-NEXT: nvgpu.ldmatrix %[[SB]][%[[AT]]] {numTiles = 2 : i32, transpose = true}
+// CHECK-NEXT: nvgpu.ldmatrix %[[SB]][%[[AT]]] numTiles = 2 transpose = true : memref<4096xbf16, 3>
 
 // TMA-LABEL: gpu.func @vx_npu_kernel_0(
 // TMA-NOT: arith.xori
-// TMA: nvgpu.ldmatrix %{{.*}} : memref<16x32xbf16, 3>
+// TMA: nvgpu.ldmatrix %{{.*}} numTiles = 4 transpose = false : memref<16x32xbf16, 3>
 // TMA-NOT: arith.xori
-// TMA: nvgpu.ldmatrix %{{.*}} : memref<32x128xbf16, 3>
+// TMA: nvgpu.ldmatrix %{{.*}} numTiles = 2 transpose = true : memref<32x128xbf16, 3>
 
 pub fn one_step(c : &mut Tensor<f32, [?, 16, 128], Memory::HBM>, a : &Tensor<bf16, [?, ?], Memory::HBM>, b : &Tensor<bf16, [?, ?], Memory::HBM>, blocks : i32) -> void {
   spawn on(Topology::Device) {

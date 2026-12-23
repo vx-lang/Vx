@@ -15,8 +15,8 @@
 //! run a SPIR-V kernel on the host. Floats may differ in the last digits,
 //! because a device computes `exp` or `sin` with its own functions.
 //!
-//! pocl cannot run in a process that loads LLVM 22: its own LLVM aborts. Only
-//! the MLIR runner libraries of a program list LLVM 22, and the program calls
+//! pocl cannot run in a process that loads another LLVM: its own LLVM aborts. Only
+//! the MLIR runner libraries of a program list LLVM, and the program calls
 //! nothing of it. So the test runs the program with copies of those libraries
 //! that `patchelf` takes LLVM out of.
 //!

@@ -2,15 +2,16 @@
 #
 # Stage 1 builds the toolchain with scripts/release/package.sh, the script that makes the release
 # tarballs. Stage 2 copies only that toolchain, not the source tree or target/.
-# vxc runs clang, mlir-translate and opt at run time, so stage 2 also needs LLVM 22.
+# The packaged toolchain carries the pinned LLVM 24 tools (clang, mlir-translate, opt and llc),
+# so stage 2 needs no LLVM packages of its own.
 #
-# Build vx-build:llvm22 first:
-#   docker build -f docker/Dockerfile.build --build-arg LLVM_VERSION=22 -t vx-build:llvm22 .
+# Build vx-build:llvm24 first:
+#   docker build -f docker/Dockerfile.build --build-arg LLVM_VERSION=24 -t vx-build:llvm24 .
 # Then:
 #   docker build -f docker/Dockerfile.runtime --build-arg VX_VERSION=v0.0.7 -t vx:v0.0.7 .
 
 # ---- Stage 1: build ----
-FROM vx-build:llvm22 AS builder
+FROM vx-build:llvm24 AS builder
 
 ARG VX_VERSION=dev
 
@@ -19,36 +20,24 @@ WORKDIR /workspace
 
 RUN --mount=type=cache,target=/opt/cargo/registry \
     ./setup.sh \
-    && ./scripts/release/package.sh "${VX_VERSION}" \
+    && VX_BUNDLE_LLVM=/opt/llvm ./scripts/release/package.sh "${VX_VERSION}" \
     && mv dist/vx-"${VX_VERSION}"-x86_64-unknown-linux-gnu /opt/vx
 
 # ---- Stage 2: runtime ----
 FROM ubuntu:24.04 AS runtime
 
-ARG LLVM_VERSION=22
 ARG Z3_VERSION=4.8.12-3.1build1
 
 ENV DEBIAN_FRONTEND=noninteractive \
-    PATH=/opt/vx/bin:/usr/lib/llvm-${LLVM_VERSION}/bin:$PATH
+    PATH=/opt/vx/bin:$PATH
 
-# vxc's runtime dependencies: clang; LLVM's opt, llc and llvm-config;
-# MLIR's mlir-translate and runner-utils; and z3.
+# vxc's runtime dependency outside the bundled toolchain is the z3 binary.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates gnupg wget lsb-release software-properties-common \
-    && wget -O /tmp/llvm.sh https://apt.llvm.org/llvm.sh \
-    && chmod +x /tmp/llvm.sh && /tmp/llvm.sh ${LLVM_VERSION} \
-    && apt-get update && apt-get install -y --no-install-recommends \
-        clang-${LLVM_VERSION} llvm-${LLVM_VERSION} llvm-${LLVM_VERSION}-tools \
-        mlir-${LLVM_VERSION}-tools libmlir-${LLVM_VERSION}-dev \
-        z3=${Z3_VERSION} libz3-dev=${Z3_VERSION} \
-    && rm -rf /var/lib/apt/lists/* /tmp/llvm.sh \
+        ca-certificates z3=${Z3_VERSION} \
+    && rm -rf /var/lib/apt/lists/* \
     && z3 --version
 
 COPY --from=builder /opt/vx /opt/vx
-
-# The toolchain has no LLVM of its own. This file tells its wrapper scripts where LLVM is,
-# as the installer does on a user's machine.
-RUN printf 'VX_LLVM_BIN="/usr/lib/llvm-%s/bin"\n' "${LLVM_VERSION}" > /opt/vx/etc/llvm-env.sh
 
 # Run a program from outside the toolchain folder. A file missing from the toolchain fails here,
 # so the workflow does not publish a broken image.

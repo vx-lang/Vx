@@ -19,8 +19,8 @@ set -euo pipefail
 
 export DEBIAN_FRONTEND=noninteractive
 
-# LLVM/MLIR version, pinned by mlir-sys in Cargo.toml (220.x means LLVM 22).
-LLVM_VERSION="${LLVM_VERSION:-22}"
+# LLVM/MLIR version, pinned by mlir-sys in Cargo.toml (240.x means LLVM 24).
+LLVM_VERSION="${LLVM_VERSION:-24}"
 
 echo "=== [1/3] build dependencies ==="
 # z3 is the *binary*, not just libz3-dev. The proof tests shell out to it
@@ -33,24 +33,17 @@ echo "=== [1/3] build dependencies ==="
 # their MLIR C-interface (runtime/host_dispatch.cpp).
 sudo apt-get update -qq
 sudo apt-get install -y -qq --no-install-recommends \
-    build-essential ninja-build cmake pkg-config git curl ca-certificates gnupg \
+    build-essential ninja-build cmake pkg-config git curl ca-certificates gnupg python3 \
     libffi-dev libz3-dev z3 zlib1g-dev libzstd-dev libedit-dev libxml2-dev
 
 echo "=== [2/3] LLVM/MLIR ${LLVM_VERSION} ==="
-# Ubuntu's own repositories lag the version mlir-sys pins, so take it from
-# apt.llvm.org. libmlir-*-dev ships the MLIR C API that melior links against.
-if ! command -v "llvm-config-${LLVM_VERSION}" >/dev/null 2>&1; then
-    codename="$(. /etc/os-release && echo "$VERSION_CODENAME")"
-    curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
-        | sudo gpg --dearmor -o /usr/share/keyrings/llvm-snapshot.gpg
-    echo "deb [signed-by=/usr/share/keyrings/llvm-snapshot.gpg] http://apt.llvm.org/${codename}/ llvm-toolchain-${codename}-${LLVM_VERSION} main" \
-        | sudo tee "/etc/apt/sources.list.d/llvm-${LLVM_VERSION}.list" >/dev/null
-    sudo apt-get update -qq
-    sudo apt-get install -y -qq --no-install-recommends \
-        "llvm-${LLVM_VERSION}" "llvm-${LLVM_VERSION}-dev" "llvm-${LLVM_VERSION}-tools" \
-        "clang-${LLVM_VERSION}" "lld-${LLVM_VERSION}" \
-        "libmlir-${LLVM_VERSION}-dev" "mlir-${LLVM_VERSION}-tools" \
-        "libpolly-${LLVM_VERSION}-dev"
+# LLVM 24 (the version Triton and Vx pin) is not released yet, so there is no apt package to
+# install. Build the pinned LLVM, MLIR, clang and Enzyme from source; ./setup.sh finds it in
+# toolchain/install before any system LLVM.
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+if [ ! -x "$ROOT/toolchain/install/bin/llvm-config" ]; then
+    echo "Building the pinned LLVM ${LLVM_VERSION} from source (this takes about an hour)..."
+    (cd "$ROOT" && ./scripts/provision/build_llvm.sh)
 fi
 
 echo "=== [3/3] Rust ==="
@@ -61,12 +54,11 @@ fi
 
 echo
 echo "Provisioned:"
-echo "  llvm-config : $("llvm-config-${LLVM_VERSION}" --version)"
+echo "  llvm-config : $("$ROOT/toolchain/install/bin/llvm-config" --version)"
 echo "  z3          : $(z3 --version)  (floor: see Z3_MIN_VERSION in setup.sh)"
 echo "  rustc       : $("$HOME/.cargo/bin/rustc" --version 2>/dev/null || rustc --version)"
 echo
-echo "The LLVM tools are under /usr/lib/llvm-${LLVM_VERSION}/bin, which must come"
-echo "first on PATH so the unsuffixed names resolve there. ./setup.sh writes that"
-echo "into config.local; source it before building:"
+echo "The LLVM tools are under $ROOT/toolchain/install/bin. ./setup.sh finds that"
+echo "before any other LLVM and writes it into config.local; source it before building:"
 echo
 echo "  ./setup.sh && source config.local && cargo build --release"

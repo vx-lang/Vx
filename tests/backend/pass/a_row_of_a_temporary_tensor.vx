@@ -43,10 +43,10 @@
 // AST: llvm.return
 //
 // REGION-LABEL: func.func @row_in_a_region(
-// REGION-NOT: linalg.add
+// REGION-NOT: linalg.generic
 // REGION: vx.spawn
 // REGION-NOT: func.func
-// REGION: linalg.add
+// REGION: linalg.generic
 //
 // COMPTIME-LABEL: func.func @main(
 // COMPTIME-NOT: arith.constant 60

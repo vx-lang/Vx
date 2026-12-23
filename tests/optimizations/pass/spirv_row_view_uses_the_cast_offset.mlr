@@ -33,8 +33,8 @@ module {
     gpu.func @row(%src: memref<2x4xf32, strided<[4, 1], offset: ?>>, %row: index, %col: index, %dst: memref<4xf32>) kernel {
       %view = memref.reinterpret_cast %src to offset: [%row], sizes: [4], strides: [1] : memref<2x4xf32, strided<[4, 1], offset: ?>> to memref<4xf32, strided<[1], offset: ?>>
       %value = memref.load %view[%col] : memref<4xf32, strided<[1], offset: ?>>
-      %out = memref.reinterpret_cast %dst to offset: [0], sizes: [4], strides: [1] : memref<4xf32> to memref<4xf32, strided<[1], offset: ?>>
-      memref.store %value, %out[%col] : memref<4xf32, strided<[1], offset: ?>>
+      %out = memref.reinterpret_cast %dst to offset: [0], sizes: [4], strides: [1] : memref<4xf32> to memref<4xf32, strided<[1], offset: 0>>
+      memref.store %value, %out[%col] : memref<4xf32, strided<[1], offset: 0>>
       gpu.return
     }
   }

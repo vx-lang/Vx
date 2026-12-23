@@ -33,7 +33,7 @@ fi
 
 # Detect LLVM version
 LLVM_CONFIG=""
-for cmd in llvm-config llvm-config-22 llvm-config-21 llvm-config-20 llvm-config-19 llvm-config-18 llvm-config-17 llvm-config-16 llvm-config-15; do
+for cmd in llvm-config llvm-config-24 llvm-config-23 llvm-config-22 llvm-config-21 llvm-config-20 llvm-config-19 llvm-config-18 llvm-config-17 llvm-config-16 llvm-config-15; do
     if command -v $cmd >/dev/null 2>&1; then
         LLVM_CONFIG=$cmd
         break
@@ -61,7 +61,15 @@ if [ "$LLVM_MAJOR" -gt 20 ]; then
     
     ENZYME_SRC="/tmp/enzyme_src_$$"
     rm -rf "$ENZYME_SRC"
-    git clone --depth 1 https://github.com/EnzymeAD/Enzyme.git "$ENZYME_SRC"
+    ENZYME_COMMIT=$(sed -n 's/^ENZYME_COMMIT="\([0-9a-f]*\)"$/\1/p' scripts/provision/build_llvm.sh)
+    if [ -z "$ENZYME_COMMIT" ]; then
+        echo "Error: could not read ENZYME_COMMIT from scripts/provision/build_llvm.sh. Run from the repository root."
+        exit 1
+    fi
+    git init -q "$ENZYME_SRC"
+    git -C "$ENZYME_SRC" remote add origin https://github.com/EnzymeAD/Enzyme.git
+    git -C "$ENZYME_SRC" fetch -q --depth 1 origin "$ENZYME_COMMIT"
+    git -C "$ENZYME_SRC" checkout -q --detach FETCH_HEAD
     
     mkdir -p "$ENZYME_SRC/build_dir"
     cd "$ENZYME_SRC/build_dir"

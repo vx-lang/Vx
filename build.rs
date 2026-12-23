@@ -183,7 +183,7 @@ fn main() {
             "cargo:warning=⚠️  LLVM is not in PATH! `melior` and `tblgen` will fail to build."
         );
         println!("cargo:warning=On macOS with Homebrew, run: export PATH=\"/opt/homebrew/opt/llvm/bin:$PATH\"");
-        println!("cargo:warning=On Ubuntu, run: sudo apt-get install llvm-22 llvm-22-dev");
+        println!("cargo:warning=Build the pinned LLVM 24 with: ./scripts/provision/build_llvm.sh");
         panic!("llvm-config not found in PATH. Make sure LLVM 15+ is installed.");
     }
 

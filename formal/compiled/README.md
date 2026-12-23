@@ -80,7 +80,7 @@ Each of these changes to a copy of the library made the check fail:
 
 ## Running it
 
-Build GenMC with the LLVM 22 of the machine (about 10 minutes with 6 jobs):
+Build GenMC with LLVM 22 (it links libLLVM 22; Vx itself uses its own LLVM 24). About 10 minutes with 6 jobs:
 
 ```bash
 git clone https://github.com/MPI-SWS/genmc.git && cd genmc   # tested at fab5bba

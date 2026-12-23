@@ -34,12 +34,12 @@
 // JSON:      "target": "sm_80"
 
 // PTX:      .entry scale(
-// PTX:      .param .f32 scale_param_10,
-// PTX-NEXT: .param .u32 scale_param_11
+// PTX:      .param .b32 scale_param_10,
+// PTX-NEXT: .param .b32 scale_param_11
 // PTX-NEXT: )
 // PTX:      .entry zero(
-// PTX:      .param .u32 zero_param_7,
-// PTX-NEXT: .param .u32 zero_param_8
+// PTX:      .param .b32 zero_param_7,
+// PTX-NEXT: .param .b32 zero_param_8
 // PTX-NEXT: )
 
 Memory HBM {

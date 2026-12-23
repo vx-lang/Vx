@@ -7,7 +7,7 @@
 //===----------------------------------------------------------------------===//
 // The tensor operators compute what they are named, element by element.
 //
-// `tensor_operations.vx` checks that `a + b` reaches codegen as a `linalg.add`
+// `tensor_operations.vx` checks that `a + b` reaches codegen as a `linalg.generic`
 // and `x @ y` as a `linalg.matmul`, and stops there. An op that read one
 // operand twice, wrote its result transposed, or subtracted where it should
 // add would emit exactly the IR those checks ask for. Nothing ran these

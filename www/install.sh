@@ -6,10 +6,10 @@
 # Downloads a prebuilt Vx toolchain, checks it against its published SHA-256, and unpacks it
 # under ~/.vx. Nothing is installed outside that directory and no command needs root.
 #
-# The Linux toolchains carry the LLVM they need. On macOS the toolchain needs LLVM 22 on the
-# system, and every platform needs the z3 binary for --verify-seams. This script does not install
-# them for you -- a script piped into a shell should not be quietly running a package manager. It
-# checks for them, and if they are missing it prints the exact command to run.
+# The toolchains carry the LLVM they need. Every platform needs the z3 binary for
+# --verify-seams. This script does not install it for you -- a script piped into a shell should not
+# be quietly running a package manager. It checks for it, and if it is missing it prints the exact
+# command to run.
 #
 # Environment:
 #   VX_VERSION     version to install (default: the latest published release)
@@ -25,7 +25,7 @@
 set -eu
 
 REPO="vx-lang/Vx"
-LLVM_MAJOR="22"
+LLVM_MAJOR="24"
 # The CUDA toolchain opens the CUDA runtime and cuBLAS of the first of these major versions that
 # the machine has (runtime/cuda_dispatch.cpp).
 CUDA_MAJORS="13 12"
@@ -153,11 +153,11 @@ detect_platform() {
 deps_hint() {
     case "$TARGET" in
         aarch64-apple-darwin)
-            say "    brew install llvm@${LLVM_MAJOR} z3"
+            say "    brew install z3"
+            say "    (the Vx toolchain carries LLVM ${LLVM_MAJOR}; to build from source see https://vxlang.org/docs/building.html)"
             ;;
         x86_64-unknown-linux-gnu)
-            say "    wget https://apt.llvm.org/llvm.sh && chmod +x llvm.sh && sudo ./llvm.sh ${LLVM_MAJOR}"
-            say "    sudo apt-get install -y libmlir-${LLVM_MAJOR}-dev mlir-${LLVM_MAJOR}-tools z3 libffi8"
+            say "    see https://vxlang.org/docs/building.html"
             ;;
     esac
 }
@@ -222,18 +222,8 @@ check_prereqs() {
 
     missing=0
 
-    # The Linux toolchains carry their own LLVM, so LLVM is checked here only on macOS. An older
-    # Linux release without one is caught after unpacking, in do_install.
-    case "$TARGET" in
-        aarch64-apple-darwin)
-            if find_llvm; then
-                say "    ${GRN}ok${R}  LLVM ${LLVM_FOUND_VERSION}  ${DIM}${LLVM_BIN}${R}"
-            else
-                llvm_missing
-                missing=1
-            fi
-            ;;
-    esac
+    # Every supported toolchain carries its own LLVM. An older release without one is caught
+    # after unpacking, in do_install, where a system LLVM can still be used.
 
     # The z3 *binary* is executed, not linked. Installing libz3-dev alone is the usual mistake.
     #

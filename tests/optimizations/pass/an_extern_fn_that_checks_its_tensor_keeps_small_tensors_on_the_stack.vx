@@ -5,7 +5,7 @@
 //
 // RUN: vxc %s --action emit-llvm 2>&1 | FileCheck %s # flat-codegen
 // CHECK-LABEL: llvm.func @scaled_sum(
-// CHECK: %[[FOUR:[0-9]+]] = llvm.mlir.constant(4 : index) : i64
+// CHECK: %[[FOUR:[0-9]+]] = llvm.mlir.constant(4 : i64) : i64
 // CHECK: llvm.icmp "eq" %arg4, {{%[0-9]+}} : i64
 // CHECK: llvm.alloca %[[FOUR]] x f32
 

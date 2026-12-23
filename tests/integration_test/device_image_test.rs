@@ -1002,8 +1002,8 @@ fn main() -> i32 {
     program + &regions + &sums + "  println!(\"{}\", sum);\n  return 0;\n}\n"
 }
 
-/// LLVM 22's SPIR-V backend kept the ids that it gave to the blocks of a kernel, by
-/// the address of the kernel's `MachineFunction` (llvm/llvm-project#160613). A later
+/// Before LLVM 23, the SPIR-V backend kept the ids that it gave to the blocks of a kernel,
+/// by the address of the kernel's `MachineFunction` (llvm/llvm-project#160613). A later
 /// kernel at the same address took those ids, so its image defined an id twice. This
 /// needs kernels of different sizes. Before the fix, about 85% of the compiles of
 /// these 32 kernels had such an image, and each compile gave different images. So

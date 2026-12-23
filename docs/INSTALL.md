@@ -18,7 +18,7 @@ Four things matter on both platforms. The first is the one that goes wrong.
 
 | Requirement | Why |
 | --- | --- |
-| **LLVM/MLIR 22** | Pinned by `mlir-sys = "220.0.2"` in `Cargo.toml` — `220.x` means LLVM 22. A different major version fails to link, with undefined MLIR C-API symbols. |
+| **LLVM/MLIR 24** | Pinned to the LLVM 24 commit Triton targets by `scripts/provision/build_llvm.sh`; `mlir-sys` 240 means LLVM 24. A different major version fails to link, with undefined MLIR C-API symbols. |
 | **Rust** (stable) | The compiler is Rust. |
 | **`z3` — the binary, not just the library** | Seam verification shells out to it (`Command::new("z3")` in `src/hir/seam.rs`) to discharge `relaxed` transfer obligations in QF_BV. Without it four suites fail in ways that read as compiler regressions rather than as a missing tool. |
 | **libffi** | The dispatch runtime calls outlined kernels through their MLIR C-interface (`runtime/host_dispatch.cpp`). |
@@ -42,18 +42,12 @@ xcrun --show-sdk-version    # expect 15.0 or later
 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
 
 # 3. Dependencies
-brew install llvm z3 cmake ninja pkg-config python3 rustup
+brew install z3 cmake ninja pkg-config python3 rustup
 rustup-init -y --default-toolchain stable
+
+# 4. The pinned LLVM 24 (Homebrew's llvm formula is 23; LLVM 24 is not released yet)
+./scripts/provision/build_llvm.sh
 ```
-
-Confirm Homebrew's LLVM is the pinned major version:
-
-```bash
-$(brew --prefix llvm)/bin/llvm-config --version    # expect 22.x
-```
-
-If Homebrew has moved to a later major, install the pinned one with `brew install llvm@22` and run
-`LLVM_VERSION=22 ./setup.sh`.
 
 Then [configure and build](#configure-and-build).
 
@@ -80,25 +74,14 @@ build-essential ninja-build cmake pkg-config git curl ca-certificates gnupg
 
 # Libraries
 libffi-dev libz3-dev z3 zlib1g-dev libzstd-dev libedit-dev libxml2-dev
-
-# LLVM/MLIR 22, from apt.llvm.org — Ubuntu's own repositories lag the pinned version
-llvm-22 llvm-22-dev llvm-22-tools clang-22 lld-22
-libmlir-22-dev mlir-22-tools libpolly-22-dev
 ```
 
-`libmlir-22-dev` is the one people miss: it ships the MLIR C API that `melior` links against, and
-it is not pulled in by `llvm-22-dev`.
-
-Rust is installed separately by the script via `rustup` (stable, minimal profile).
+LLVM 24 is not released yet, so there is no apt package for it. `setup_linux.sh` installs Rust
+(via `rustup`, stable, minimal profile) and builds the pinned LLVM 24, MLIR, clang and Enzyme into
+`toolchain/install`. This takes about an hour on a cold box.
 
 ```bash
 ./scripts/provision/setup_linux.sh
-```
-
-Override the LLVM major version if the pin ever moves:
-
-```bash
-LLVM_VERSION=23 ./scripts/provision/setup_linux.sh
 ```
 
 ### Getting the source onto a box you cannot clone to
@@ -142,7 +125,7 @@ Reference build: **1m48s** on 36 vCPU, release profile, warm crate cache.
 
 ### Our own LLVM
 
-Instead of a system LLVM, Vx can use one built in the checkout, which is where Vx is heading:
+Vx uses an LLVM built in the checkout, because pinned LLVM 24 is not released yet:
 
 ```bash
 ./scripts/provision/build_llvm.sh   # LLVM, MLIR, clang, FileCheck and Enzyme, into toolchain/
@@ -196,9 +179,12 @@ The build succeeds without any of these. Each unlocks one path.
 Needed only for the autodiff tests and `grad`/`jvp`/`vjp` lowering.
 
 ```bash
+source config.local     # so llvm-config and llvm-config-24 point at the pinned LLVM
 ./scripts/provision/install_enzyme.sh
-export ENZYME_LIB="$(pwd)/.cargo/enzyme/LLVMEnzyme-22.dylib"   # .so on Linux
+export ENZYME_LIB="$(pwd)/.cargo/enzyme/LLVMEnzyme-24.dylib"   # .so on Linux
 ```
+
+`./scripts/provision/build_llvm.sh` builds Enzyme at the pinned commit alongside LLVM.
 
 ### Apple ANE primitives (macOS only)
 
@@ -234,12 +220,13 @@ ______________________________________________________________________
 
 ## Building with Docker
 
-A `vx-build` image provides the pinned toolchain (LLVM/MLIR 22, z3, Rust) without
-requiring a manual `setup.sh` run on the host. Mount a checkout and build against it:
+A `vx-build` image provides the pinned toolchain (LLVM/MLIR 24, z3, Rust) without
+requiring a manual `setup.sh` run on the host. The first image build compiles LLVM 24 from
+source and takes about an hour. Mount a checkout and build against it:
 
 ```bash
-docker build -f docker/Dockerfile.build --build-arg LLVM_VERSION=22 -t vx-build:llvm22 .
-docker run --rm -v "$(pwd)":/workspace -w /workspace vx-build:llvm22 \
+docker build -f docker/Dockerfile.build --build-arg LLVM_VERSION=24 -t vx-build:llvm24 .
+docker run --rm -v "$(pwd)":/workspace -w /workspace vx-build:llvm24 \
   bash -c "./setup.sh && . ./config.local && cargo build --release && cargo build --release -p vx_std_core"
 ```
 
@@ -248,8 +235,8 @@ to `docker build`.
 
 ### Using vxc in another project's CI
 
-Each release publishes `ghcr.io/vx-lang/vx:<version>`, an image with the Vx toolchain and LLVM 22
-installed. `ghcr.io/vx-lang/vx:latest` is the newest release. Use a fixed version so that a new
+Each release publishes `ghcr.io/vx-lang/vx:<version>`, an image with the Vx toolchain and LLVM 24
+bundled. `ghcr.io/vx-lang/vx:latest` is the newest release. Use a fixed version so that a new
 release does not change your build. In GitHub Actions, run the job inside the image:
 
 ```yaml
@@ -289,12 +276,14 @@ The tree has been tested but never built — a test build does not emit the shar
 `cargo build --release`. See [Configure and build](#configure-and-build).
 
 **Undefined MLIR C-API symbols at link time**
-The LLVM on `PATH` is not version 22, or `libmlir-22-dev` is missing. Check with
-`llvm-config --version` *after* sourcing `config.local`.
+The LLVM on `PATH` is not version 24. Build the pinned LLVM with
+`./scripts/provision/build_llvm.sh` and check `llvm-config --version` *after* sourcing
+`config.local`.
 
-**`setup.sh`: "Could not automatically locate LLVM 22"**
-macOS: `brew install llvm`. Linux: `./scripts/provision/setup_linux.sh`. If LLVM is installed somewhere
-unusual, set `LLVM_VERSION` or write `config.local` by hand from `config.template`.
+**`setup.sh`: "Could not automatically locate LLVM 24"**
+macOS and Linux: `./scripts/provision/build_llvm.sh` builds the pinned LLVM 24 into
+`toolchain/install`. If LLVM is installed somewhere unusual, write `config.local` by hand from
+`config.template`.
 
 **Four seam/verification suites fail with missing diagnostics**
 `z3` is not installed or not on `PATH`. `libz3-dev` alone is not enough — the *binary* is executed.

@@ -13,7 +13,7 @@
 // tile.
 // PTX-LABEL: .entry fill_rows(
 // PTX: ld.global.nc.b32 {{%r[0-9]+}}, [{{%rd[0-9]+}}+4];
-// PTX: @%p{{[0-9]+}} bra
+// PTX: @{{!?}}%p{{[0-9]+}} bra
 // PTX-NEXT: st.shared.b32
 //
 // tokens = 5000, so chunk = (5000 + 4095) / 4096 * 128 = 256 and need = min(7, 5000) = 7.

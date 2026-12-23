@@ -114,19 +114,24 @@ impl FnEmit<'_> {
         let ty = value.mlir()?;
         // The loads and stores of a vector use its own alignment, up to 64 bytes, which is more
         // than the default alignment of a slot.
-        let align = match value {
-            SlotValue::Vector(_) => " {alignment = 64 : i64}",
-            _ => "",
+        let vector_slot = matches!(value, SlotValue::Vector(_));
+        let memref_align = if vector_slot { " alignment = 64" } else { "" };
+        let llvm_align = if vector_slot {
+            " {alignment = 64 : i64}"
+        } else {
+            ""
         };
         match &slot {
             Slot::Memref(_) => {
-                self.emit_slot(&format!("  {n} = memref.alloca(){align} : memref<{ty}>\n"));
+                self.emit_slot(&format!(
+                    "  {n} = memref.alloca(){memref_align} : memref<{ty}>\n"
+                ));
             }
             Slot::Alloca(_) => {
                 let cnt = format!("%n{idx}");
                 self.emit_slot(&format!("  {cnt} = llvm.mlir.constant(1 : i32) : i32\n"));
                 self.emit_slot(&format!(
-                    "  {n} = llvm.alloca {cnt} x {ty}{align} : (i32) -> !llvm.ptr\n"
+                    "  {n} = llvm.alloca {cnt} x {ty}{llvm_align} : (i32) -> !llvm.ptr\n"
                 ));
             }
         }

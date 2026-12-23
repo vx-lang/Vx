@@ -43,7 +43,7 @@
 // LEGACY: ^[[LEGACY_JOIN]](%[[LEGACY_FILL:.*]]: i64):
 // LEGACY: linalg.fill ins(%[[LEGACY_FILL]] : i64) outs(%{{.*}} : memref<?xi64>)
 // FLAT-LABEL: func.func @fill_shared
-// FLAT: %[[SHARED_TILE:.*]] = memref.alloca() {alignment = 16 : i64} : memref<4xi64, 3>
+// FLAT: %[[SHARED_TILE:.*]] = memref.alloca() alignment = 16 : memref<4xi64, 3>
 // FLAT: %[[SHARED_SLOT:.*]] = memref.alloca() : memref<i64>
 // FLAT: %[[SHARED_COND:.*]] = arith.constant false
 // FLAT: cf.cond_br %[[SHARED_COND]], ^[[SHARED_THEN_BB:bb[0-9]+]], ^[[SHARED_ELSE_BB:bb[0-9]+]]
@@ -59,7 +59,7 @@
 // FLAT: %[[SHARED_FILL:.*]] = memref.load %[[SHARED_SLOT]][] : memref<i64>
 // FLAT: linalg.fill ins(%[[SHARED_FILL]] : i64) outs(%[[SHARED_TILE]] : memref<4xi64, 3>)
 // LEGACY-LABEL: func.func @fill_shared
-// LEGACY: memref.alloca() {alignment = 16 : i64} : memref<4xi64, 3>
+// LEGACY: memref.alloca() alignment = 16 : memref<4xi64, 3>
 // LEGACY: %[[LEGACY_SHARED_COND:.*]] = arith.constant false
 // LEGACY: cf.cond_br %[[LEGACY_SHARED_COND]], ^[[LEGACY_SHARED_THEN_BB:bb[0-9]+]], ^[[LEGACY_SHARED_ELSE_BB:bb[0-9]+]]
 // LEGACY: ^[[LEGACY_SHARED_THEN_BB]]:

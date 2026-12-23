@@ -843,9 +843,7 @@ macro_rules stamp_vec_lanes {
         let p = add(self.data as *const $t, i as usize);
         return unsafe {
           mlir!( inputs : (%p = p : !llvm.ptr), returns : <$n x $t>, dialects : ["llvm"]) {
-            %r = llvm.load %p {
-              alignment = 1 : i64
-            } : !llvm.ptr -> vector<$n x $m>
+            %r = llvm.load %p <alignment = 1> : !llvm.ptr -> vector<$n x $m>
             macro.yield %r : vector<$n x $m>
           }
         };
@@ -858,9 +856,7 @@ macro_rules stamp_vec_lanes {
         let p = add_mut(self.data, i as usize);
         unsafe {
           mlir!( inputs : (%v = v : vector<$n x $m>, %p = p : !llvm.ptr), dialects : ["llvm"]) {
-            llvm.store %v, %p {
-              alignment = 1 : i64
-            } : vector<$n x $m>, !llvm.ptr
+            llvm.store %v, %p <alignment = 1> : vector<$n x $m>, !llvm.ptr
             macro.yield
           }
         };

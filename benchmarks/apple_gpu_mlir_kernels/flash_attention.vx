@@ -102,25 +102,25 @@ fn pf_fa(att : &mut Tensor<f32, [?, ?], Memory::HBM>, q : &Tensor<f32, [?, ?, ?]
             %kp0 = arith.addi %p0, %kc0 : index
             %qk0 = scf.for %i = %c0 to %c16 step %c1 iter_args(%a = %zacc) -> (!gpu.mma_matrix<8x8xf32, "COp">) {
               %d0 = arith.muli %i, %c8 : index
-              %mq = gpu.subgroup_mma_load_matrix %sq[%d0] {leadDimension = 128 : index} : memref<1024xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
+              %mq = gpu.subgroup_mma_load_matrix %sq[%d0] leadDimension 128 : memref<1024xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
               %kd = arith.addi %g128, %d0 : index
-              %mk = gpu.subgroup_mma_load_matrix %k[%kp0, %kd] {leadDimension = 0 : index, transpose} : memref<?x512xf16, strided<[512, 1]>> -> !gpu.mma_matrix<8x8xf16, "BOp">
+              %mk = gpu.subgroup_mma_load_matrix %k[%kp0, %kd] leadDimension 0 transpose : memref<?x512xf16, strided<[512, 1]>> -> !gpu.mma_matrix<8x8xf16, "BOp">
               %a2 = gpu.subgroup_mma_compute %mq, %mk, %a : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
               scf.yield %a2 : !gpu.mma_matrix<8x8xf32, "COp">
             }
-            gpu.subgroup_mma_store_matrix %qk0, %ss[%kc0] {leadDimension = 64 : index} : !gpu.mma_matrix<8x8xf32, "COp">, memref<512xf32, 3>
+            gpu.subgroup_mma_store_matrix %qk0, %ss[%kc0] leadDimension 64 : !gpu.mma_matrix<8x8xf32, "COp">, memref<512xf32, 3>
             %kc1a = arith.muli %sg, %c8 : index
             %kc1 = arith.addi %kc1a, %c32 : index
             %kp1 = arith.addi %p0, %kc1 : index
             %qk1 = scf.for %i = %c0 to %c16 step %c1 iter_args(%a = %zacc) -> (!gpu.mma_matrix<8x8xf32, "COp">) {
               %d0 = arith.muli %i, %c8 : index
-              %mq = gpu.subgroup_mma_load_matrix %sq[%d0] {leadDimension = 128 : index} : memref<1024xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
+              %mq = gpu.subgroup_mma_load_matrix %sq[%d0] leadDimension 128 : memref<1024xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
               %kd = arith.addi %g128, %d0 : index
-              %mk = gpu.subgroup_mma_load_matrix %k[%kp1, %kd] {leadDimension = 0 : index, transpose} : memref<?x512xf16, strided<[512, 1]>> -> !gpu.mma_matrix<8x8xf16, "BOp">
+              %mk = gpu.subgroup_mma_load_matrix %k[%kp1, %kd] leadDimension 0 transpose : memref<?x512xf16, strided<[512, 1]>> -> !gpu.mma_matrix<8x8xf16, "BOp">
               %a2 = gpu.subgroup_mma_compute %mq, %mk, %a : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
               scf.yield %a2 : !gpu.mma_matrix<8x8xf32, "COp">
             }
-            gpu.subgroup_mma_store_matrix %qk1, %ss[%kc1] {leadDimension = 64 : index} : !gpu.mma_matrix<8x8xf32, "COp">, memref<512xf32, 3>
+            gpu.subgroup_mma_store_matrix %qk1, %ss[%kc1] leadDimension 64 : !gpu.mma_matrix<8x8xf32, "COp">, memref<512xf32, 3>
             gpu.barrier
             %r0 = arith.muli %j0, %c64 : index
             %ia0 = arith.addi %r0, %l2 : index
@@ -197,57 +197,57 @@ fn pf_fa(att : &mut Tensor<f32, [?, ?], Memory::HBM>, q : &Tensor<f32, [?, ?, ?]
             gpu.barrier
             %dv0a = arith.muli %sg, %c8 : index
             %dv0 = arith.addi %dv0a, %c0 : index
-            %o0i = gpu.subgroup_mma_load_matrix %so[%dv0] {leadDimension = 128 : index} : memref<1024xf32, 3> -> !gpu.mma_matrix<8x8xf32, "COp">
+            %o0i = gpu.subgroup_mma_load_matrix %so[%dv0] leadDimension 128 : memref<1024xf32, 3> -> !gpu.mma_matrix<8x8xf32, "COp">
             %vd0 = arith.addi %g128, %dv0 : index
             %o0 = scf.for %kk = %c0 to %c8 step %c1 iter_args(%o = %o0i) -> (!gpu.mma_matrix<8x8xf32, "COp">) {
               %k8 = arith.muli %kk, %c8 : index
-              %mp = gpu.subgroup_mma_load_matrix %sp[%k8] {leadDimension = 64 : index} : memref<512xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
+              %mp = gpu.subgroup_mma_load_matrix %sp[%k8] leadDimension 64 : memref<512xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
               %vp = arith.addi %p0, %k8 : index
-              %mv = gpu.subgroup_mma_load_matrix %v[%vp, %vd0] {leadDimension = 0 : index} : memref<?x512xf16, strided<[512, 1]>> -> !gpu.mma_matrix<8x8xf16, "BOp">
+              %mv = gpu.subgroup_mma_load_matrix %v[%vp, %vd0] leadDimension 0 : memref<?x512xf16, strided<[512, 1]>> -> !gpu.mma_matrix<8x8xf16, "BOp">
               %onx = gpu.subgroup_mma_compute %mp, %mv, %o : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
               scf.yield %onx : !gpu.mma_matrix<8x8xf32, "COp">
             }
-            gpu.subgroup_mma_store_matrix %o0, %so[%dv0] {leadDimension = 128 : index} : !gpu.mma_matrix<8x8xf32, "COp">, memref<1024xf32, 3>
+            gpu.subgroup_mma_store_matrix %o0, %so[%dv0] leadDimension 128 : !gpu.mma_matrix<8x8xf32, "COp">, memref<1024xf32, 3>
             %dv1a = arith.muli %sg, %c8 : index
             %dv1 = arith.addi %dv1a, %c32 : index
-            %o1i = gpu.subgroup_mma_load_matrix %so[%dv1] {leadDimension = 128 : index} : memref<1024xf32, 3> -> !gpu.mma_matrix<8x8xf32, "COp">
+            %o1i = gpu.subgroup_mma_load_matrix %so[%dv1] leadDimension 128 : memref<1024xf32, 3> -> !gpu.mma_matrix<8x8xf32, "COp">
             %vd1 = arith.addi %g128, %dv1 : index
             %o1 = scf.for %kk = %c0 to %c8 step %c1 iter_args(%o = %o1i) -> (!gpu.mma_matrix<8x8xf32, "COp">) {
               %k8 = arith.muli %kk, %c8 : index
-              %mp = gpu.subgroup_mma_load_matrix %sp[%k8] {leadDimension = 64 : index} : memref<512xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
+              %mp = gpu.subgroup_mma_load_matrix %sp[%k8] leadDimension 64 : memref<512xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
               %vp = arith.addi %p0, %k8 : index
-              %mv = gpu.subgroup_mma_load_matrix %v[%vp, %vd1] {leadDimension = 0 : index} : memref<?x512xf16, strided<[512, 1]>> -> !gpu.mma_matrix<8x8xf16, "BOp">
+              %mv = gpu.subgroup_mma_load_matrix %v[%vp, %vd1] leadDimension 0 : memref<?x512xf16, strided<[512, 1]>> -> !gpu.mma_matrix<8x8xf16, "BOp">
               %onx = gpu.subgroup_mma_compute %mp, %mv, %o : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
               scf.yield %onx : !gpu.mma_matrix<8x8xf32, "COp">
             }
-            gpu.subgroup_mma_store_matrix %o1, %so[%dv1] {leadDimension = 128 : index} : !gpu.mma_matrix<8x8xf32, "COp">, memref<1024xf32, 3>
+            gpu.subgroup_mma_store_matrix %o1, %so[%dv1] leadDimension 128 : !gpu.mma_matrix<8x8xf32, "COp">, memref<1024xf32, 3>
             %dv2a = arith.muli %sg, %c8 : index
             %dv2 = arith.addi %dv2a, %c64 : index
-            %o2i = gpu.subgroup_mma_load_matrix %so[%dv2] {leadDimension = 128 : index} : memref<1024xf32, 3> -> !gpu.mma_matrix<8x8xf32, "COp">
+            %o2i = gpu.subgroup_mma_load_matrix %so[%dv2] leadDimension 128 : memref<1024xf32, 3> -> !gpu.mma_matrix<8x8xf32, "COp">
             %vd2 = arith.addi %g128, %dv2 : index
             %o2 = scf.for %kk = %c0 to %c8 step %c1 iter_args(%o = %o2i) -> (!gpu.mma_matrix<8x8xf32, "COp">) {
               %k8 = arith.muli %kk, %c8 : index
-              %mp = gpu.subgroup_mma_load_matrix %sp[%k8] {leadDimension = 64 : index} : memref<512xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
+              %mp = gpu.subgroup_mma_load_matrix %sp[%k8] leadDimension 64 : memref<512xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
               %vp = arith.addi %p0, %k8 : index
-              %mv = gpu.subgroup_mma_load_matrix %v[%vp, %vd2] {leadDimension = 0 : index} : memref<?x512xf16, strided<[512, 1]>> -> !gpu.mma_matrix<8x8xf16, "BOp">
+              %mv = gpu.subgroup_mma_load_matrix %v[%vp, %vd2] leadDimension 0 : memref<?x512xf16, strided<[512, 1]>> -> !gpu.mma_matrix<8x8xf16, "BOp">
               %onx = gpu.subgroup_mma_compute %mp, %mv, %o : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
               scf.yield %onx : !gpu.mma_matrix<8x8xf32, "COp">
             }
-            gpu.subgroup_mma_store_matrix %o2, %so[%dv2] {leadDimension = 128 : index} : !gpu.mma_matrix<8x8xf32, "COp">, memref<1024xf32, 3>
+            gpu.subgroup_mma_store_matrix %o2, %so[%dv2] leadDimension 128 : !gpu.mma_matrix<8x8xf32, "COp">, memref<1024xf32, 3>
             %dv3a = arith.muli %sg, %c8 : index
             %dv3b = arith.constant 96 : index
             %dv3 = arith.addi %dv3a, %dv3b : index
-            %o3i = gpu.subgroup_mma_load_matrix %so[%dv3] {leadDimension = 128 : index} : memref<1024xf32, 3> -> !gpu.mma_matrix<8x8xf32, "COp">
+            %o3i = gpu.subgroup_mma_load_matrix %so[%dv3] leadDimension 128 : memref<1024xf32, 3> -> !gpu.mma_matrix<8x8xf32, "COp">
             %vd3 = arith.addi %g128, %dv3 : index
             %o3 = scf.for %kk = %c0 to %c8 step %c1 iter_args(%o = %o3i) -> (!gpu.mma_matrix<8x8xf32, "COp">) {
               %k8 = arith.muli %kk, %c8 : index
-              %mp = gpu.subgroup_mma_load_matrix %sp[%k8] {leadDimension = 64 : index} : memref<512xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
+              %mp = gpu.subgroup_mma_load_matrix %sp[%k8] leadDimension 64 : memref<512xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
               %vp = arith.addi %p0, %k8 : index
-              %mv = gpu.subgroup_mma_load_matrix %v[%vp, %vd3] {leadDimension = 0 : index} : memref<?x512xf16, strided<[512, 1]>> -> !gpu.mma_matrix<8x8xf16, "BOp">
+              %mv = gpu.subgroup_mma_load_matrix %v[%vp, %vd3] leadDimension 0 : memref<?x512xf16, strided<[512, 1]>> -> !gpu.mma_matrix<8x8xf16, "BOp">
               %onx = gpu.subgroup_mma_compute %mp, %mv, %o : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
               scf.yield %onx : !gpu.mma_matrix<8x8xf32, "COp">
             }
-            gpu.subgroup_mma_store_matrix %o3, %so[%dv3] {leadDimension = 128 : index} : !gpu.mma_matrix<8x8xf32, "COp">, memref<1024xf32, 3>
+            gpu.subgroup_mma_store_matrix %o3, %so[%dv3] leadDimension 128 : !gpu.mma_matrix<8x8xf32, "COp">, memref<1024xf32, 3>
             gpu.barrier
             scf.yield %Mn0, %Sn0, %Mn1, %Sn1 : f32, f32, f32, f32
           }

@@ -635,7 +635,7 @@ fn alias_store_attrs(own: u32, siblings: &[u32]) -> String {
         )
     };
     if siblings.is_empty() {
-        format!(" {{alias_scopes = [{}]}}", scope(own))
+        format!(" <alias_scopes = [{}]>", scope(own))
     } else {
         let noalias = siblings
             .iter()
@@ -643,7 +643,7 @@ fn alias_store_attrs(own: u32, siblings: &[u32]) -> String {
             .collect::<Vec<_>>()
             .join(", ");
         format!(
-            " {{alias_scopes = [{}], noalias_scopes = [{noalias}]}}",
+            " <alias_scopes = [{}], noalias_scopes = [{noalias}]>",
             scope(own)
         )
     }
@@ -1307,7 +1307,7 @@ const RUNTIME_HELPERS: [(&str, &str); 36] = [
     // `syntax::PANIC_AT`, quoted because a bare MLIR name cannot start with `$`.
     (
         "\"$vx_panic_at\"",
-        "(!llvm.ptr, !llvm.ptr, i32) attributes {passthrough = [\"noreturn\", \"cold\"]}",
+        "(!llvm.ptr, !llvm.ptr, i32) attributes {llvm.passthrough = [\"noreturn\", \"cold\"]}",
     ),
     ("printMemrefI128", "(memref<*xi128>)"),
     ("printMemrefU128", "(memref<*xi128>)"),
@@ -2342,7 +2342,7 @@ fn mlir_escape_bytes(bytes: &[u8]) -> String {
     out
 }
 
-/// ` {alignment = 16 : i64}` when a whole-row vector access is provably 16-byte aligned, else
+/// ` alignment = 16` when a whole-row vector access is provably 16-byte aligned, else
 /// nothing. Without it the memref lowering stamps the element's alignment (4 for f32), NVPTX
 /// cannot fuse the access, and a `vector.load` of a row arrives on the device as N scalar
 /// `ld.global.b32` -- measured as the per-SM issue bound the vector path exists to fix (Vx#378 R1;
@@ -2364,7 +2364,7 @@ fn vector_align_attr(vecty: &VectorTy, off_grid: bool) -> &'static str {
         _ => return "",
     };
     if (vecty.lanes() * esize).is_multiple_of(16) {
-        " {alignment = 16 : i64}"
+        " alignment = 16"
     } else {
         ""
     }
@@ -3262,7 +3262,7 @@ pub fn emit_function_mlir(
     // That pass gives a function with `vx.private` internal linkage.
     let mut attrs = Vec::new();
     if crate::syntax::is_never_ty(&func.return_type) {
-        attrs.push("passthrough = [\"noreturn\", \"cold\", \"noinline\"]".to_string());
+        attrs.push("llvm.passthrough = [\"noreturn\", \"cold\", \"noinline\"]".to_string());
     }
     if func.exported {
         attrs.push("vx.pub".to_string());

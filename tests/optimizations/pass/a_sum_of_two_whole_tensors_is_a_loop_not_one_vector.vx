@@ -14,7 +14,8 @@
 // RUN: env VX_NO_AST_FALLBACK=1 vxc %s 2>&1 | FileCheck %s --check-prefix=OUT --implicit-check-not=Error
 // RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --check-prefix=OUT --implicit-check-not=Error
 
-// MLIR-DAG: linalg.add ins({{.*}} : memref<{{100000|\?}}xf32>, memref<{{100000|\?}}xf32>)
+// MLIR-DAG: linalg.generic {{.*}} ins({{.*}} : memref<{{100000|\?}}xf32>, memref<{{100000|\?}}xf32>)
+// MLIR-DAG: arith.addf
 fn add_whole(a : &Tensor<f32, [100000]>, b : &Tensor<f32, [100000]>) -> f32 {
   let d = a + b;
   return d[99999];

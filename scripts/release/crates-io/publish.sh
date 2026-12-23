@@ -4,7 +4,7 @@
 #   ./scripts/release/crates-io/publish.sh vxc 0.0.2             # dry run
 #   ./scripts/release/crates-io/publish.sh vxc 0.0.2 --publish   # for real
 #
-# Neither `vxc` nor `vxlang` is the compiler. The compiler links against LLVM 22 with MLIR, and
+# Neither `vxc` nor `vxlang` is the compiler. The compiler links against LLVM 24 with MLIR, and
 # optionally Enzyme and z3, so `cargo install` cannot build it -- a real publish would hand every
 # user a build that fails at build.rs. What is published is a few lines that hold the name and
 # point at the toolchain, which is why these stubs exist as their own sources rather than as

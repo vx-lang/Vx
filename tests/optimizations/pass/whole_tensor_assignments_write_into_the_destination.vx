@@ -39,7 +39,8 @@
 // IN_PLACE: linalg.fill
 // IN_PLACE: linalg.fill
 // IN_PLACE-NOT: memref.alloc(
-// IN_PLACE: linalg.add
+// IN_PLACE: linalg.generic
+// IN_PLACE: arith.addf
 
 fn in_a_region() -> void {
   let mut a = Tensor<i32, [8, 8], Memory::NPU_HBM>::new();

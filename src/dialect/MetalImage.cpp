@@ -32,7 +32,7 @@
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
-#include "mlir/Dialect/MemRef/IR/MemRefMemorySlot.h"
+#include "mlir/Dialect/MemRef/Transforms/MemorySlotInterfacesImpl.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/SCF/Transforms/Patterns.h"
 #include "mlir/Dialect/UB/IR/UBOps.h"
@@ -3186,7 +3186,7 @@ static OwningOpRef<ModuleOp> structuredCopy(gpu::GPUModuleOp gpuModule,
   MLIRContext *context = gpuModule.getContext();
   DialectRegistry registry;
   func::registerInlinerExtension(registry);
-  memref::registerMemorySlotExternalModels(registry);
+  memref::registerMemorySlotInterfacesExternalModels(registry);
   context->appendDialectRegistry(registry);
   context->getOrLoadDialect<ub::UBDialect>();
   context->getOrLoadDialect<scf::SCFDialect>();

@@ -144,12 +144,15 @@ pub fn mark_libm_for_enzyme<'c>(context: &'c Context, module: &mut Module<'c>) {
             continue;
         };
         assert!(
-            op.attribute("passthrough").is_err(),
+            op.attribute("llvm.passthrough").is_err(),
             "{} already has LLVM attributes",
             name.value()
         );
         let attr = format!("[[\"enzyme_math\", \"{c_name}\"]]");
-        op.set_attribute("passthrough", Attribute::parse(context, &attr).unwrap());
+        op.set_attribute(
+            "llvm.passthrough",
+            Attribute::parse(context, &attr).unwrap(),
+        );
     }
 }
 
@@ -168,7 +171,9 @@ static INIT: Once = Once::new();
 /// corrupt the heap. Call this, and not the MLIR registration functions.
 pub fn init_codegen_globals() {
     INIT.call_once(|| {
-        melior::utility::register_all_passes();
+        // register_vx_passes also registers the upstream passes. Calling
+        // melior's register_all_passes too would register the pipelines twice,
+        // which LLVM 24 aborts on in a debug build.
         register_vx_passes();
     });
 }

@@ -15,6 +15,20 @@ void registerVxPasses();
 }
 } // namespace mlir
 
+namespace {
+// LLVM 24 aborts if a pass pipeline is registered twice in a debug build.
+// Both vx-opt and the compiler's pass registry go through here, so a single
+// guard keeps the two callers from registering the same passes again.
+std::once_flag passesRegistered;
+
+void registerAllPassesOnce() {
+  std::call_once(passesRegistered, [] {
+    mlir::registerAllPasses();
+    mlir::vx::registerVxPasses();
+  });
+}
+} // namespace
+
 extern "C" {
 
 /// Entry point to run the MLIR optimizer with the Vx dialect registered.
@@ -32,11 +46,9 @@ int run_vx_opt(int argc, char **argv, const char *version) {
     });
   });
 
-  // Register all upstream MLIR passes
-  mlir::registerAllPasses();
-
-  // Register our custom Vx passes
-  mlir::vx::registerVxPasses();
+  // Register all upstream MLIR passes and our custom Vx passes, once in the
+  // process.
+  registerAllPassesOnce();
 
   // Register all upstream MLIR dialects
   mlir::DialectRegistry registry;
@@ -61,8 +73,7 @@ void registerVxPassesC() {
   // `promote-buffers-to-stack`, say -- had nothing to resolve it to. Register
   // the upstream passes here too, exactly as `run_vx_opt` does, so the
   // pipelines in driver.rs and codegen/mod.rs can name any of them.
-  mlir::registerAllPasses();
-  mlir::vx::registerVxPasses();
+  registerAllPassesOnce();
 }
 
 } // extern "C"

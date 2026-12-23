@@ -3,21 +3,21 @@ set -e
 
 PROJECT_DIR=$(pwd)
 
-# The LLVM major version mlir-sys is pinned against -- `mlir-sys = "220.x"` means LLVM 22.
+# The LLVM major version mlir-sys is pinned against -- `mlir-sys = "240.x"` means LLVM 24.
 # Keep in sync with Cargo.toml and scripts/provision/setup_linux.sh.
-LLVM_VERSION="${LLVM_VERSION:-22}"
+LLVM_VERSION="${LLVM_VERSION:-24}"
 
 echo "Locating LLVM installation..."
 # The VERSIONED name is tried before the unsuffixed one on purpose. apt.llvm.org installs
-# `llvm-config-22` and no unsuffixed `llvm-config` at all, so on Linux every branch this script
+# `llvm-config-24` and no unsuffixed `llvm-config` at all, so on Linux every branch this script
 # used to have missed: no brew, no `llvm-config` on PATH, no /opt/homebrew. setup_linux.sh would
-# install LLVM 22 correctly and then tell you to run this script, which could not find it.
+# install the pinned LLVM correctly and then tell you to run this script, which could not find it.
 #
 # Preferring the versioned name also picks the PINNED LLVM on a box carrying several. This machine
-# had llvm-18 and llvm-22 side by side; an unsuffixed `llvm-config` pointing at 18 would have
+# had llvm-23 and llvm-24 side by side; an unsuffixed `llvm-config` pointing at 23 would have
 # produced a config.local that links against the wrong major version, which surfaces much later as
 # undefined MLIR C-API symbols.
-# Homebrew keeps older LLVM majors in versioned formulae such as llvm@22. Ask
+# Homebrew keeps older LLVM majors in versioned formulae such as llvm@23. Ask
 # for the pinned formula first, and verify the executable exists: `brew --prefix
 # llvm` can print its conventional path even when the unversioned formula is not
 # installed, which otherwise produces a broken config.local.
@@ -40,7 +40,7 @@ if [ -n "$LLVM_PATH" ]; then
     : # Our own LLVM or Homebrew's, found above.
 elif command -v "llvm-config-${LLVM_VERSION}" >/dev/null 2>&1; then
     # --bindir, not dirname: /usr/bin/llvm-config-22 is a shim, and the directory that holds the
-    # UNSUFFIXED clang++/mlir-translate is /usr/lib/llvm-22/bin. config.template puts this first on
+    # UNSUFFIXED clang++/mlir-translate is /usr/lib/llvm-24/bin. config.template puts this first on
     # PATH precisely so those unsuffixed names resolve to the pinned version.
     LLVM_PATH="$("llvm-config-${LLVM_VERSION}" --bindir)"
 elif [ -d "/usr/lib/llvm-${LLVM_VERSION}/bin" ]; then
@@ -52,8 +52,8 @@ elif [ -d "/opt/homebrew/opt/llvm/bin" ]; then
 else
     echo "Could not automatically locate LLVM ${LLVM_VERSION}."
     echo "  To build our own: ./scripts/provision/build_llvm.sh"
-    echo "  macOS: brew install llvm@${LLVM_VERSION}"
     echo "  Linux: ./scripts/provision/setup_linux.sh"
+    echo "  macOS: Homebrew has no llvm@${LLVM_VERSION} yet; build our own instead."
     echo "Or create config.local by hand from config.template."
     exit 1
 fi
@@ -103,9 +103,8 @@ fi
 # those flags to the linker then fails with "ld: library 'zstd' not found".
 #
 # Which libraries get named depends on how that particular LLVM was built, so this breaks on one
-# machine and not the next. LLVM 22.1.4 from the `llvm` formula names none; 22.1.8 from `llvm@22`
-# names three. A developer on the first version sees nothing wrong, and CI on the second cannot
-# link at all.
+# machine and not the next. One build of a major version may name none, another three. A developer
+# on the first version sees nothing wrong, and CI on the second cannot link at all.
 #
 # Putting the directory on LIBRARY_PATH is enough to fix it, and it costs nothing when the
 # libraries were already findable. Linux packages install theirs where the linker already looks,
@@ -172,9 +171,9 @@ if [ "$LLVM_PATH" = "$OWN_LLVM/bin" ]; then
     {
         echo ""
         echo "# The LLVM built by scripts/provision/build_llvm.sh, and the Enzyme built against it."
-        echo "export MLIR_SYS_220_PREFIX=\"$OWN_LLVM\""
-        echo "export TABLEGEN_220_PREFIX=\"$OWN_LLVM\""
-        echo "export ENZYME_LIB=\"$(ls "$OWN_LLVM"/lib/enzyme/LLVMEnzyme-22.* 2>/dev/null | head -n 1)\""
+        echo "export MLIR_SYS_${LLVM_VERSION}0_PREFIX=\"$OWN_LLVM\""
+        echo "export TABLEGEN_${LLVM_VERSION}0_PREFIX=\"$OWN_LLVM\""
+        echo "export ENZYME_LIB=\"$(ls "$OWN_LLVM"/lib/enzyme/LLVMEnzyme-${LLVM_VERSION}.* 2>/dev/null | head -n 1)\""
     } >> config.local
     # mlir-sys does not notice that LLVM moved, so a build made before keeps the old LLVM.
     echo "Using the LLVM in $OWN_LLVM. If this checkout was built against another LLVM, run"

@@ -16,7 +16,8 @@
 // MLIR-LABEL: func.func @add_to_new
 // MLIR: memref.cast %arg1 : memref<4xf32> to memref<?xf32>
 // MLIR-NOT: unrealized_conversion_cast
-// MLIR: linalg.add
+// MLIR: linalg.generic
+// MLIR: arith.addf
 
 fn add_to_new(b : Tensor<f32, [4]>) -> Tensor<f32, [4]> {
   let mut t = Tensor<f32, [4]>::new();

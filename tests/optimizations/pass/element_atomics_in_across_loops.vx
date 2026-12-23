@@ -30,14 +30,14 @@
 // CHECK-NEXT: slot 8256 wins 1
 // CHECK-NEXT: flag 1 loads 5376 shared 32 32 32 32
 // CHECK-NEXT: host 7 9 11 11 20 20
-// PTX-DAG: atom.global.add.u32
-// PTX-DAG: atom.global.add.u64
-// PTX-DAG: atom.global.max.s32
-// PTX-DAG: atom.global.min.u32
-// PTX-DAG: atom.global.inc.u32
-// PTX-DAG: atom.global.exch.b64
-// PTX-DAG: atom.{{[a-z_.]*}}cas.b32
-// PTX-DAG: atom.shared.add.u32
+// PTX-DAG: atom.relaxed.sys.global.add.u32
+// PTX-DAG: atom.relaxed.sys.global.add.u64
+// PTX-DAG: atom.relaxed.sys.global.max.s32
+// PTX-DAG: atom.relaxed.sys.global.min.u32
+// PTX-DAG: atom.relaxed.sys.global.inc.u32
+// PTX-DAG: atom.relaxed.sys.global.exch.b64
+// PTX-DAG: atom.acq_rel.sys.global.cas.b32
+// PTX-DAG: atom.relaxed.sys.shared.add.u32
 import core::sync::atomic;
 
 fn main() -> i32 {

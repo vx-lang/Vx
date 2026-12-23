@@ -36,28 +36,22 @@ The installer checks for these and stops with the exact command to run if one is
 does **not** install them for you: a script piped into a shell should not quietly run your package
 manager.
 
-### LLVM 22 (macOS, and Linux before v0.0.3)
+### LLVM 24 (source builds, and Linux before v0.0.3)
 
-Vx lowers through MLIR, and shells out to `mlir-translate`, `opt`, `llc` and `clang` from LLVM 22
-when it compiles. From v0.0.3, the Linux toolchains include these, so there is nothing to install
-on Linux. On macOS you install LLVM 22 yourself. The version matters — the MLIR C API changes
-between major releases, so LLVM 21 or 23 will not work.
+Vx lowers through MLIR, and shells out to `mlir-translate`, `opt`, `llc` and `clang` from LLVM 24
+when it compiles. Current toolchains include these on macOS and Linux, so there is nothing to
+install for a release. LLVM 24 is not released yet; a source checkout builds the pinned commit with:
 
 ```bash
-# macOS
-brew install llvm@22
-
-# Ubuntu / Debian, only for a release before v0.0.3
-wget https://apt.llvm.org/llvm.sh && chmod +x llvm.sh && sudo ./llvm.sh 22
-sudo apt-get install -y libmlir-22-dev mlir-22-tools
+./scripts/provision/build_llvm.sh
 ```
 
-`libmlir-22-dev` is the package people miss. It ships the MLIR C API and is *not* pulled in by
-`llvm-22-dev`.
+The version matters — the MLIR C API changes between major releases, so LLVM 23 will not work.
+Release toolchains before v0.0.3 used LLVM 22, installed with `brew install llvm@22` on macOS or
+`libmlir-22-dev` and `mlir-22-tools` on Ubuntu or Debian.
 
-On macOS, Homebrew's LLVM is keg-only, so it is deliberately not on your `PATH`. You do not need to
-change that — the installer records where it found LLVM, and the `vxc` wrapper points the compiler
-at it directly.
+When a toolchain does not bundle LLVM, the installer records where it found LLVM, and the `vxc`
+wrapper points the compiler at it directly.
 
 ### The solver
 

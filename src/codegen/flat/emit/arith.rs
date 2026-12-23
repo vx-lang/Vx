@@ -441,11 +441,11 @@ impl FnEmit<'_> {
     }
 
     /// Elementwise arithmetic over a whole tensor, into a fresh buffer of the result shape:
-    /// `linalg.{add,sub,mul,div}` over two operand memrefs of the result's element type, which
-    /// is what the oracle emits and what `vx-linalg-to-loops` (or the vectorize pipeline's
-    /// affine route) already lowers. A scalar operand (`t * 2.0` on a rank-1 tensor) or a half
-    /// operand that widens to f32 needs a `linalg.generic`. A `?` in the result shape is read
-    /// off the first tensor operand. With `out`, the result goes into that buffer instead.
+    /// `linalg.generic` over two operand memrefs of the result's element type, which
+    /// `vx-linalg-to-loops` (or the vectorize pipeline's affine route) lowers. A scalar
+    /// operand (`t * 2.0` on a rank-1 tensor) or a half operand that widens to f32 uses
+    /// scalar maps. A `?` in the result shape is read off the first tensor operand. With
+    /// `out`, the result goes into that buffer instead.
     fn elementwise_linalg(
         &mut self,
         idx: usize,
@@ -479,12 +479,6 @@ impl FnEmit<'_> {
         // comes from `elem`, the type of the result.
         let same =
             |e: &ElementType| mlir_scalar(e).is_some() && mlir_scalar(e) == mlir_scalar(elem);
-        let whole = ta && tb && same(&ea) && same(&eb);
-        let named = whole
-            && matches!(
-                ins.opcode,
-                Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Div
-            );
         // Integer and bool elements take two operands of one type: two tensors, or a tensor and
         // a number.
         let one_type = same(&ea) && same(&eb);
@@ -524,68 +518,59 @@ impl FnEmit<'_> {
                 (n, memty)
             }
         };
-        if named {
-            let op = element_op_of(ins.opcode, elem)
-                .and_then(|o| o.linalg)
-                .ok_or(crate::emitter_gap!())?;
-            if *elem == ElementType::USize {
-                self.check_usize_elements(idx, ins.opcode, (&a, &ma), (&b, &mb), shape.len());
-            }
-            self.body += &format!("  {op} ins({a}, {b} : {ma}, {mb}) outs({n} : {memty})\n");
-        } else {
-            // The operation on one element, as on two numbers: `%`, the bitwise operators and
-            // the shifts have no named `linalg` op.
-            let op = arith_op(ins.opcode, elem).ok_or(crate::emitter_gap!())?;
-            let et = mlir_scalar(elem).ok_or(crate::emitter_gap!())?;
-            let dims: Vec<String> = (0..shape.len()).map(|i| format!("d{i}")).collect();
-            let whole = format!("affine_map<({0}) -> ({0})>", dims.join(", "));
-            let scalar = format!("affine_map<({}) -> ()>", dims.join(", "));
-            let map = |tensor: bool| if tensor { &whole } else { &scalar };
-            let iters: Vec<&str> = shape.iter().map(|_| "\"parallel\"").collect();
-            self.body += &format!(
-                "  linalg.generic {{indexing_maps = [{}, {}, {whole}], iterator_types = [{}]}} \
-                 ins({a}, {b} : {ma}, {mb}) outs({n} : {memty}) {{\n",
-                map(ta),
-                map(tb),
-                iters.join(", ")
-            );
-            let (xa, xb) = (format!("%ewa{idx}"), format!("%ewb{idx}"));
-            let (sa, sb) = (
-                mlir_scalar(&ea).ok_or(crate::emitter_gap!())?,
-                mlir_scalar(&eb).ok_or(crate::emitter_gap!())?,
-            );
-            self.body += &format!("  ^bb0({xa}: {sa}, {xb}: {sb}, %ewo{idx}: {et}):\n");
-            // A half operand widens to the f32 the op computes in, as on the vector path.
-            let mut widen = |x: String, e: &ElementType, s: &str| -> Lowered<String> {
-                if same(e) {
-                    Ok(x)
-                } else if e.is_half() && *elem == ElementType::F32 {
-                    let w = format!("{x}w");
-                    self.body += &format!("    {w} = arith.extf {x} : {s} to {et}\n");
-                    Ok(w)
-                } else {
-                    Err(Decline::TypeNotModelled {
-                        what: "an elementwise op on operands of two element types",
-                    })
-                }
-            };
-            let xa = widen(xa, &ea, sa)?;
-            let mut xb = widen(xb, &eb, sb)?;
-            // A shift takes each count modulo the element width, as for one number.
-            if matches!(ins.opcode, Opcode::Shl | Opcode::Shr) {
-                let width = int_bits(elem).expect("a shift of integers");
-                let (mask, count) = (format!("%ewm{idx}"), format!("%ewk{idx}"));
-                self.body += &format!(
-                    "    {mask} = arith.constant {} : {et}\n    \
-                     {count} = arith.andi {xb}, {mask} : {et}\n",
-                    width - 1
-                );
-                xb = count;
-            }
-            let r = format!("%ewr{idx}");
-            self.body += &format!("    {r} = {op} {xa}, {xb} : {et}\n");
-            self.body += &format!("    linalg.yield {r} : {et}\n  }}\n");
+        if *elem == ElementType::USize {
+            self.check_usize_elements(idx, ins.opcode, (&a, &ma), (&b, &mb), shape.len());
         }
+        let op = arith_op(ins.opcode, elem).ok_or(crate::emitter_gap!())?;
+        let et = mlir_scalar(elem).ok_or(crate::emitter_gap!())?;
+        let dims: Vec<String> = (0..shape.len()).map(|i| format!("d{i}")).collect();
+        let whole = format!("affine_map<({0}) -> ({0})>", dims.join(", "));
+        let scalar = format!("affine_map<({}) -> ()>", dims.join(", "));
+        let map = |tensor: bool| if tensor { &whole } else { &scalar };
+        let iters: Vec<&str> = shape.iter().map(|_| "\"parallel\"").collect();
+        self.body += &format!(
+            "  linalg.generic {{indexing_maps = [{}, {}, {whole}], iterator_types = [{}]}} \
+             ins({a}, {b} : {ma}, {mb}) outs({n} : {memty}) {{\n",
+            map(ta),
+            map(tb),
+            iters.join(", ")
+        );
+        let (xa, xb) = (format!("%ewa{idx}"), format!("%ewb{idx}"));
+        let (sa, sb) = (
+            mlir_scalar(&ea).ok_or(crate::emitter_gap!())?,
+            mlir_scalar(&eb).ok_or(crate::emitter_gap!())?,
+        );
+        self.body += &format!("  ^bb0({xa}: {sa}, {xb}: {sb}, %ewo{idx}: {et}):\n");
+        // A half operand widens to the f32 the op computes in, as on the vector path.
+        let mut widen = |x: String, e: &ElementType, s: &str| -> Lowered<String> {
+            if same(e) {
+                Ok(x)
+            } else if e.is_half() && *elem == ElementType::F32 {
+                let w = format!("{x}w");
+                self.body += &format!("    {w} = arith.extf {x} : {s} to {et}\n");
+                Ok(w)
+            } else {
+                Err(Decline::TypeNotModelled {
+                    what: "an elementwise op on operands of two element types",
+                })
+            }
+        };
+        let xa = widen(xa, &ea, sa)?;
+        let mut xb = widen(xb, &eb, sb)?;
+        // A shift takes each count modulo the element width, as for one number.
+        if matches!(ins.opcode, Opcode::Shl | Opcode::Shr) {
+            let width = int_bits(elem).expect("a shift of integers");
+            let (mask, count) = (format!("%ewm{idx}"), format!("%ewk{idx}"));
+            self.body += &format!(
+                "    {mask} = arith.constant {} : {et}\n    \
+                 {count} = arith.andi {xb}, {mask} : {et}\n",
+                width - 1
+            );
+            xb = count;
+        }
+        let r = format!("%ewr{idx}");
+        self.body += &format!("    {r} = {op} {xa}, {xb} : {et}\n");
+        self.body += &format!("    linalg.yield {r} : {et}\n  }}\n");
         if !into {
             self.names[idx] = n;
             self.mem_of[idx] = Some(memty);

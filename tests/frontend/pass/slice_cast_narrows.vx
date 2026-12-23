@@ -78,8 +78,8 @@ fn main() -> i32 {
 
   // A row of eight halves is 16 bytes long, so its load and store are 16-byte aligned. The
   // rows of four halves above are 8 bytes long and have no alignment attribute.
-  // CHECK: vector.load {{.*}} {alignment = 16 : i64} : memref<8xf16{{.*}}>, vector<8xf16>
-  // CHECK: vector.store {{.*}} {alignment = 16 : i64} : memref<8xf16{{.*}}>, vector<8xf16>
+  // CHECK: vector.load {{.*}} alignment = 16 : memref<8xf16{{.*}}>, vector<8xf16>
+  // CHECK: vector.store {{.*}} alignment = 16 : memref<8xf16{{.*}}>, vector<8xf16>
   w[0] = ((w[0] as f32) * s32) as f16;
 
   print(h[0][0]);

@@ -27,8 +27,8 @@ of the reduction.
 as one `vector<64xf32>`, multiply, reduce:
 
 ```mlir
-%a = vector.load %q[%i, %c0] {alignment = 16 : i64} : memref<128x64xf32>, vector<64xf32>
-%b = vector.load %k[%i, %c0] {alignment = 16 : i64} : memref<128x64xf32>, vector<64xf32>
+%a = vector.load %q[%i, %c0] alignment = 16 : memref<128x64xf32>, vector<64xf32>
+%b = vector.load %k[%i, %c0] alignment = 16 : memref<128x64xf32>, vector<64xf32>
 %p = arith.mulf %a, %b : vector<64xf32>
 %s = vector.reduction <add>, %p : vector<64xf32> into f32
 ```
@@ -38,8 +38,8 @@ accumulate with `vector.fma`, reduce the 8-lane accumulator once at the end:
 
 ```mlir
 %acc = scf.for %j = %c0 to %c64 step %c8 iter_args(%a = %z) -> (vector<8xf32>) {
-  %x = vector.load %q[%i, %j] {alignment = 16 : i64} : memref<128x64xf32>, vector<8xf32>
-  %y = vector.load %k[%i, %j] {alignment = 16 : i64} : memref<128x64xf32>, vector<8xf32>
+  %x = vector.load %q[%i, %j] alignment = 16 : memref<128x64xf32>, vector<8xf32>
+  %y = vector.load %k[%i, %j] alignment = 16 : memref<128x64xf32>, vector<8xf32>
   %n = vector.fma %x, %y, %a : vector<8xf32>
   scf.yield %n : vector<8xf32>
 }
@@ -102,7 +102,7 @@ single dot while **lowering** register pressure instead of raising it.
 
 ## A gotcha this example found
 
-The `{alignment = 16 : i64}` on every `vector.load` is load-bearing. Without it,
+The `alignment = 16` on every `vector.load` is load-bearing. Without it,
 MLIR assumes the element's natural 4-byte alignment, LLVM cannot form 128-bit
 loads, and the row scalarizes into **128 separate `ld.global.b32`** — no v4 loads
 at all. `flat.rs` gets this right via `vector_align_attr`; it is the same class of

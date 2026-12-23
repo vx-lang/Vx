@@ -1656,12 +1656,9 @@ impl<'c> LowerToMelior<'c> for BinaryOpExpr {
                 }
             };
 
-            let op_name = match op {
-                BinaryOp::Add => "linalg.add",
-                BinaryOp::Sub => "linalg.sub",
-                BinaryOp::Mul => "linalg.mul",
+            match op {
+                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {}
                 BinaryOp::MatMul => panic!("MatMul must have been handled by is_matmul branch"),
-                BinaryOp::Div => "linalg.div",
                 // No named `linalg` op: a loop that does the operation on each element.
                 BinaryOp::Rem
                 | BinaryOp::BitAnd
@@ -1683,7 +1680,7 @@ impl<'c> LowerToMelior<'c> for BinaryOpExpr {
                     )?;
                     return Ok((out_val, out_ty, block));
                 }
-            };
+            }
 
             let is_float = is_float_arith(el_ty);
             // The checker recorded the element type, because an MLIR integer has no sign.
@@ -1741,12 +1738,33 @@ impl<'c> LowerToMelior<'c> for BinaryOpExpr {
                     lhs_dims.len(),
                 )?;
             }
-            let linalg_op = OperationBuilder::new(op_name, gen.loc())
+            let rank = lhs_dims.len();
+            let dims: Vec<String> = (0..rank).map(|k| format!("d{k}")).collect();
+            let map = Attribute::parse(
+                gen.context,
+                &format!("affine_map<({0}) -> ({0})>", dims.join(", ")),
+            )
+            .ok_or_else(|| LowerError::from("an affine map that does not parse".to_string()))?;
+            let parallel = Attribute::parse(gen.context, "#linalg.iterator_type<parallel>")
+                .ok_or_else(|| {
+                    LowerError::from("an iterator type that does not parse".to_string())
+                })?;
+            let linalg_op = OperationBuilder::new("linalg.generic", gen.loc())
                 .add_operands(&[lhs_val, rhs_val, out_val])
-                .add_attributes(&[(
-                    Identifier::new(gen.context, "operandSegmentSizes"),
-                    DenseI32ArrayAttribute::new(gen.context, &[2, 1]).into(),
-                )])
+                .add_attributes(&[
+                    (
+                        Identifier::new(gen.context, "operandSegmentSizes"),
+                        DenseI32ArrayAttribute::new(gen.context, &[2, 1]).into(),
+                    ),
+                    (
+                        Identifier::new(gen.context, "indexing_maps"),
+                        ArrayAttribute::new(gen.context, &vec![map; 3]).into(),
+                    ),
+                    (
+                        Identifier::new(gen.context, "iterator_types"),
+                        ArrayAttribute::new(gen.context, &vec![parallel; rank]).into(),
+                    ),
+                ])
                 .add_regions([region])
                 .build()?;
             block.append_operation(linalg_op);

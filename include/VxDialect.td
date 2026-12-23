@@ -13,6 +13,9 @@ def Vx_Dialect : Dialect {
         The `vx` dialect models heterogeneous execution and memory spaces.
     }];
     let cppNamespace = "::mlir::vx";
+    // Vx's ops print their inherent attributes through attr-dict. LLVM 24 made the
+    // stricter prop-dict rule the default; opt out until the ops move to prop-dict.
+    let useStrictPropertiesInAssemblyFormat = 0;
 }
 
 // Base class for Vx operations.
@@ -180,9 +183,13 @@ def Vx_LaunchOp : Vx_Op<"launch", [MemoryEffects<[MemRead, MemWrite]>]> {
 // automatic-allocation scope: `memref.alloca`/`llvm.alloca` for kernel-local
 // values (cloned in from the outlined `vx.spawn` region) are scoped to the
 // kernel invocation, matching the `func.func` it lowers to.
-def Vx_KernelOp : Vx_Op<"kernel", [IsolatedFromAbove, Symbol, AutomaticAllocationScope]> {
+def Vx_KernelOp : Vx_Op<"kernel", [IsolatedFromAbove, Symbol, SymbolName,
+                                   SymbolVisibility,
+                                   AutomaticAllocationScope]> {
     let summary = "A native hardware kernel function.";
-    let arguments = (ins SymbolNameAttr:$sym_name, TypeAttr:$function_type, I32Attr:$topology);
+    let arguments = (ins SymbolNameAttr:$sym_name, TypeAttr:$function_type,
+                         I32Attr:$topology,
+                         OptionalAttr<StrAttr>:$sym_visibility);
     let regions = (region AnyRegion:$body);
     let assemblyFormat = "$sym_name `(` $topology `)` attr-dict `:` $function_type $body";
 }

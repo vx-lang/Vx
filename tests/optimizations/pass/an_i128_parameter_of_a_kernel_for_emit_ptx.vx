@@ -17,7 +17,7 @@
 // JSON-NEXT: "mutable": false,
 // JSON-NEXT: "name": "m",
 // PTX: .entry high_part(
-// PTX: .param .u64 high_part_param_4,
+// PTX: .param .b64 high_part_param_4,
 // PTX-NEXT: .param .align 16 .b8 high_part_param_5[16]
 // PTX-NEXT: )
 

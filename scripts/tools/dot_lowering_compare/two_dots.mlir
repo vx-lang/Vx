@@ -18,8 +18,8 @@ module attributes {gpu.container_module} {
       %c1 = arith.constant 1 : index
       %c128 = arith.constant 128 : index
       scf.for %i = %c0 to %c128 step %c1 {
-        %a = vector.load %q[%i, %c0] {alignment = 16 : i64} : memref<128x64xf32>, vector<64xf32>
-        %b = vector.load %k[%i, %c0] {alignment = 16 : i64} : memref<128x64xf32>, vector<64xf32>
+        %a = vector.load %q[%i, %c0] alignment = 16 : memref<128x64xf32>, vector<64xf32>
+        %b = vector.load %k[%i, %c0] alignment = 16 : memref<128x64xf32>, vector<64xf32>
         %p = arith.mulf %a, %b : vector<64xf32>
         %s = vector.reduction <add>, %p : vector<64xf32> into f32
         memref.store %s, %o[%i] : memref<128xf32>
@@ -38,8 +38,8 @@ module attributes {gpu.container_module} {
       scf.for %i = %c0 to %c128 step %c1 {
         %acc = scf.for %j = %c0 to %c64 step %c8
                        iter_args(%a = %z) -> (vector<8xf32>) {
-          %x = vector.load %q[%i, %j] {alignment = 16 : i64} : memref<128x64xf32>, vector<8xf32>
-          %y = vector.load %k[%i, %j] {alignment = 16 : i64} : memref<128x64xf32>, vector<8xf32>
+          %x = vector.load %q[%i, %j] alignment = 16 : memref<128x64xf32>, vector<8xf32>
+          %y = vector.load %k[%i, %j] alignment = 16 : memref<128x64xf32>, vector<8xf32>
           %n = vector.fma %x, %y, %a : vector<8xf32>
           scf.yield %n : vector<8xf32>
         }

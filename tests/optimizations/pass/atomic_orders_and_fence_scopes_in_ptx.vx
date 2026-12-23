@@ -29,7 +29,7 @@
 // CHECK: .entry vx_npu_kernel_0(
 // CHECK-SAME: st.relaxed.sys.global.b32 \09[%rd{{[0-9]+}}], 1;
 // CHECK-SAME: st.release.sys.global.b32 \09[%rd{{[0-9]+}}+4], 2;
-// CHECK-SAME: fence.sc.sys;\0A\09st.release.sys.global.b32 \09[%rd{{[0-9]+}}+8], 3;
+// CHECK-SAME: fence.sc.sys;\0A\09st.relaxed.sys.global.b32 \09[%rd{{[0-9]+}}+8], 3;
 // STRONG-SAME: ld.acquire.sys.global.b32 \09%r{{[0-9]+}}, [%rd{{[0-9]+}}];
 // WEAK-SAME: ld.relaxed.sys.global.b32 \09%r{{[0-9]+}}, [%rd{{[0-9]+}}];
 // CHECK-SAME: ld.acquire.sys.global.b32 \09%r{{[0-9]+}}, [%rd{{[0-9]+}}+4];
@@ -37,11 +37,11 @@
 // CHECK-SAME: fence.acq_rel.cta;\0A\09fence.acq_rel.gpu;\0A\09fence.sc.sys;
 // STRONG-SAME: atom.acquire.sys.global.cas.b32
 // WEAK-SAME: atom.relaxed.sys.global.cas.b32
-// STRONG-SAME: atom.global.add.u32 \09%r{{[0-9]+}}, [%rd{{[0-9]+}}], 4;\0A\09fence.acq_rel.sys;
-// WEAK-SAME: atom.global.add.u32 \09%r{{[0-9]+}}, [%rd{{[0-9]+}}], 4;\0A\09st.global
-// STRONG-SAME: fence.acq_rel.sys;\0A\09atom.global.add.u32 \09%r{{[0-9]+}}, [%rd{{[0-9]+}}+4], 5;\0A\09fence.acq_rel.sys;
-// WEAK-SAME: fence.acq_rel.sys;\0A\09atom.global.add.u32 \09%r{{[0-9]+}}, [%rd{{[0-9]+}}+4], 5;\0A\09st.global
-// CHECK-SAME: fence.sc.sys;\0A\09atom.global.add.u32 \09%r{{[0-9]+}}, [%rd{{[0-9]+}}+8], 7;\0A\09fence.acq_rel.sys;
+// STRONG-SAME: atom.relaxed.sys.global.add.u32 \09%r{{[0-9]+}}, [%rd{{[0-9]+}}], 4;\0A\09fence.acq_rel.sys;
+// WEAK-SAME: atom.relaxed.sys.global.add.u32 \09%r{{[0-9]+}}, [%rd{{[0-9]+}}], 4;\0A\09st.global
+// STRONG-SAME: fence.acq_rel.sys;\0A\09atom.relaxed.sys.global.add.u32 \09%r{{[0-9]+}}, [%rd{{[0-9]+}}+4], 5;\0A\09fence.acq_rel.sys;
+// WEAK-SAME: fence.acq_rel.sys;\0A\09atom.relaxed.sys.global.add.u32 \09%r{{[0-9]+}}, [%rd{{[0-9]+}}+4], 5;\0A\09st.global
+// CHECK-SAME: fence.sc.sys;\0A\09atom.relaxed.sys.global.add.u32 \09%r{{[0-9]+}}, [%rd{{[0-9]+}}+8], 7;\0A\09fence.acq_rel.sys;
 // STRONG-NOT: llvm.load {{.*}} atomic monotonic
 // WEAK: llvm.load {{.*}} atomic monotonic
 
