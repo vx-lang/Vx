@@ -66,6 +66,10 @@ pub struct SmtProver {
     /// For each function of the solver, such as `|$fn:square|`: its number of parameters, and each
     /// fact `$call_N == f(..)` that names it.
     functions: std::collections::BTreeMap<String, (usize, Vec<String>)>,
+    /// The linear form of each index of an element, by its SMT term. Two elements whose indexes
+    /// can never be equal need no fact that they are one.
+    index_forms:
+        std::collections::HashMap<String, crate::hir::check::range_quantifiers::LinearForm>,
 }
 
 /// Why `SmtProver::prove` gave no answer.
@@ -126,6 +130,7 @@ impl SmtProver {
             elements: std::collections::BTreeMap::new(),
             program_names: std::collections::BTreeSet::new(),
             functions: std::collections::BTreeMap::new(),
+            index_forms: std::collections::HashMap::new(),
         }
     }
 
@@ -468,6 +473,18 @@ impl SmtProver {
             for (k, (i, a)) in elements.iter().enumerate() {
                 for (j, b) in &elements[k + 1..] {
                     if a == b || i.len() != j.len() {
+                        continue;
+                    }
+                    let never = |x: &String, y: &String| match (
+                        self.index_forms.get(x),
+                        self.index_forms.get(y),
+                    ) {
+                        (Some(a), Some(b)) => {
+                            crate::hir::check::range_quantifiers::never_equal(a, b)
+                        }
+                        _ => false,
+                    };
+                    if i.iter().zip(j.iter()).any(|(x, y)| x != y && never(x, y)) {
                         continue;
                     }
                     if let Some(same) = same_indexes(i, j) {
@@ -865,8 +882,14 @@ impl SmtProver {
                 let index = indexes
                     .into_iter()
                     .rev()
-                    .map(|i| self.lower_expr(i, type_of, None, Some(Sort::Int)))
-                    .collect::<Result<Vec<_>, _>>()?;
+                    .map(|i| {
+                        let smt = self.lower_expr(i, type_of, None, Some(Sort::Int))?;
+                        if let Some(form) = crate::hir::check::range_quantifiers::linear_form(i) {
+                            self.index_forms.entry(smt.clone()).or_insert(form);
+                        }
+                        Ok(smt)
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
                 // For now, treat array indexing as a flattened variable (e.g. a_0).
                 // Full theory of arrays would require (select a 0).
                 let ty = type_of(expr);

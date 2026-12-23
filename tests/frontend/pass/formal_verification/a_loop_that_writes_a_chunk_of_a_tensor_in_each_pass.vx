@@ -1,0 +1,89 @@
+//===- a_loop_that_writes_a_chunk_of_a_tensor_in_each_pass.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: rm -rf %t && VX_SOLVER_QUERIES=%t vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: bash scripts/tools/solver_steps_at_most.sh %t 12000
+// RUN: vxc -j 2 %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: 14 14
+//
+// Each pass of the loop in `double_each_chunk` reads 16 elements of chunk `c` into a vector,
+// doubles it, and writes the 16 lanes back. The prover must show that the invariants hold for the
+// next pass. It writes out the inner `range(0, 16)` of each invariant for each lane.
+// - The chunks before `c + 1` are below 200. The prover splits this into the chunks before `c`,
+//   which the invariant gives, and chunk `c`, which the pass wrote from the lanes of `s`.
+// - The chunks from `c + 1` are below 100. The 16 writes are next to each other, so they give
+//   one guard `16 * c <= t && t <= 16 * c + 15`, and each fact about a later element stays.
+// Two more rules keep the queries small. A write to `f[16 * c + 5]` keeps a fact about
+// `f[16 * c + 3]` as it is, because the two indexes differ by 2. And `16 * c + 3` is never equal to
+// `16 * g + 5`, so the prover leaves out the fact for that case. Without either rule, the proofs
+// take more solver steps than the second RUN line allows.
+
+import core::iter;
+import core::simd;
+
+// Each lane of the result is twice the lane of `x`.
+fn double(x : <16 x i16>) -> <16 x i16>
+requires range(0, 16).all(| l : i64 | -100i32 < (x[l as usize] as i32) && (x[l as usize] as i32) < 100i32)
+ensures range(0, 16).all(| l : i64 | -200i32 < (return[l as usize] as i32) && (return[l as usize] as i32) < 200i32) {
+  return x + x;
+}
+
+fn double_each_chunk(f : &mut Tensor<i16, [64]>, n : i64) -> void
+requires 0i64 <= n && n <= 4i64
+requires range(0, n).all(| g : i64 | range(0, 16).all(| l : i64 | -100i32 < (f[16 * (g as usize) + (l as usize)] as i32) && (f[16 * (g as usize) + (l as usize)] as i32) < 100i32))
+ensures range(0, n).all(| g : i64 | range(0, 16).all(| l : i64 | -200i32 < (f[16 * (g as usize) + (l as usize)] as i32) && (f[16 * (g as usize) + (l as usize)] as i32) < 200i32)) {
+  for c in 0i64..n
+  invariant range(0, c).all(| g : i64 | range(0, 16).all(| l : i64 | -200i32 < (f[16 * (g as usize) + (l as usize)] as i32) && (f[16 * (g as usize) + (l as usize)] as i32) < 200i32))
+  invariant range(c, n).all(| g : i64 | range(0, 16).all(| l : i64 | -100i32 < (f[16 * (g as usize) + (l as usize)] as i32) && (f[16 * (g as usize) + (l as usize)] as i32) < 100i32)) {
+    let mut x : <16 x i16> = splat(0i16);
+    x[0] = f[16 * (c as usize) + 0];
+    x[1] = f[16 * (c as usize) + 1];
+    x[2] = f[16 * (c as usize) + 2];
+    x[3] = f[16 * (c as usize) + 3];
+    x[4] = f[16 * (c as usize) + 4];
+    x[5] = f[16 * (c as usize) + 5];
+    x[6] = f[16 * (c as usize) + 6];
+    x[7] = f[16 * (c as usize) + 7];
+    x[8] = f[16 * (c as usize) + 8];
+    x[9] = f[16 * (c as usize) + 9];
+    x[10] = f[16 * (c as usize) + 10];
+    x[11] = f[16 * (c as usize) + 11];
+    x[12] = f[16 * (c as usize) + 12];
+    x[13] = f[16 * (c as usize) + 13];
+    x[14] = f[16 * (c as usize) + 14];
+    x[15] = f[16 * (c as usize) + 15];
+    let s = double(x);
+    f[16 * (c as usize) + 0] = s[0];
+    f[16 * (c as usize) + 1] = s[1];
+    f[16 * (c as usize) + 2] = s[2];
+    f[16 * (c as usize) + 3] = s[3];
+    f[16 * (c as usize) + 4] = s[4];
+    f[16 * (c as usize) + 5] = s[5];
+    f[16 * (c as usize) + 6] = s[6];
+    f[16 * (c as usize) + 7] = s[7];
+    f[16 * (c as usize) + 8] = s[8];
+    f[16 * (c as usize) + 9] = s[9];
+    f[16 * (c as usize) + 10] = s[10];
+    f[16 * (c as usize) + 11] = s[11];
+    f[16 * (c as usize) + 12] = s[12];
+    f[16 * (c as usize) + 13] = s[13];
+    f[16 * (c as usize) + 14] = s[14];
+    f[16 * (c as usize) + 15] = s[15];
+  }
+  return;
+}
+
+fn main() -> i32 {
+  let mut f : Tensor<i16, [64]> = Tensor<i16, [64]>::new();
+  for i in 0..64
+  invariant range(0, i as i64).all(| x : i64 | -100i32 < (f[x as usize] as i32) && (f[x as usize] as i32) < 100i32) {
+    f[i] = 7i16;
+  }
+  double_each_chunk(&mut f, 4i64);
+  println!("{} {}", f[5], f[63]);
+  return 0;
+}

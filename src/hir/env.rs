@@ -877,6 +877,17 @@ pub(crate) struct ScopeVar {
     pub(crate) local: crate::syntax::LocalId,
 }
 
+/// What the prover reads of the type of a `$body_N`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum BodyValue {
+    /// A number of this integer type.
+    Number(ElementType),
+    /// A vector or a tensor with one dimension, whose lanes or elements have this integer type.
+    Elements(ElementType),
+    /// Any other value.
+    Other,
+}
+
 pub struct TypeChecker<'a> {
     pub worker: &'a mut crate::session::LocalWorkerState,
     pub env: &'a GlobalAstEnv<'a>,
@@ -1050,9 +1061,9 @@ pub struct TypeChecker<'a> {
     /// The element type of each `$tensor_N`, a tensor before a write `a[i] = v` whose value `v`
     /// reads it, as in `a[i] = a[i] + 1`. The facts about `a` before the write get a copy about it.
     pub(crate) tensor_values: Vec<ElementType>,
-    /// The integer type of each `$body_N`, the value of a variable of a loop body at the end of a
-    /// pass. It has entries only while the checker proves the invariants for the next pass.
-    pub(crate) body_values: Vec<Option<ElementType>>,
+    /// The type of each `$body_N`, the value of a variable of a loop body at the end of a pass. It
+    /// has entries only while the checker proves the invariants for the next pass.
+    pub(crate) body_values: Vec<BodyValue>,
     /// The raw-pointer facts of the body being checked.
     pub(crate) pointer_facts: crate::hir::check::pointer_facts::PointerFacts,
     /// The last id given to a base or a fact. Never saved or restored, so that two branches

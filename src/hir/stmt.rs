@@ -136,6 +136,74 @@ pub(crate) struct InvariantLoop {
     breaks: bool,
 }
 
+/// The goal `q`, `$all(a, b, v, c)`, as `b == e + n && $all(a, e, v, c) && c(e) && .. &&
+/// c(e + n - 1)` for a fact `$all(a, e, ..)` among `facts` and a number `n` from 1 to 16. The forms
+/// of `b` and `e` give `n`, and the goal `b == e + n` checks it, as a cast in them can wrap. `None`
+/// when no fact has the start of `q` and such an end.
+fn extend_a_range_fact(
+    q: &crate::hir::check::range_quantifiers::Quantifier<'_>,
+    facts: &[Expr],
+) -> Option<Expr> {
+    use crate::hir::check::range_quantifiers::{distance_through_casts, quantifier, Candidate};
+    let start = crate::hir::prover::to_source(q.at)?;
+    let fact = facts.iter().filter_map(quantifier).find(|f| {
+        f.all
+            && crate::hir::prover::to_source(f.at).as_ref() == Some(&start)
+            && distance_through_casts(f.end, q.end).is_some_and(|n| (1..=16).contains(&n))
+    })?;
+    let n = distance_through_casts(fact.end, q.end)?;
+    let plus = |k: i128| match k {
+        0 => fact.end.clone(),
+        _ => Expr::BinaryOp(BinaryOpExpr {
+            lhs: Box::new(fact.end.clone()),
+            op: BinaryOp::Add,
+            rhs: Box::new(Expr::Number(NumberExpr::new(
+                k.to_string(),
+                Some(ElementType::I64),
+                Span::default(),
+            ))),
+            span: Span::default(),
+            operand_ty: Some(ElementType::I64),
+        }),
+    };
+    let the_end = Expr::RelationalOp(RelationalOpExpr {
+        lhs: Box::new(q.end.clone()),
+        op: RelationalOp::Eq,
+        rhs: Box::new(plus(n)),
+        span: Span::default(),
+        operand_ty: Some(ElementType::I64),
+    });
+    let old = Expr::FunctionCall(FunctionCallExpr::by_the_compiler(
+        "$all".into(),
+        vec![
+            q.at.clone(),
+            fact.end.clone(),
+            Expr::Identifier(IdentifierExpr::new(q.var.clone(), Span::default())),
+            q.body.clone(),
+        ],
+        Span::default(),
+    ));
+    let mut covered = Expr::LogicalOp(LogicalOpExpr {
+        lhs: Box::new(the_end),
+        op: LogicalOp::And,
+        rhs: Box::new(old),
+        span: Span::default(),
+    });
+    for k in 0..n {
+        let each = q.body_at(&Candidate {
+            int: plus(k),
+            index: None,
+        })?;
+        covered = Expr::LogicalOp(LogicalOpExpr {
+            lhs: Box::new(covered),
+            op: LogicalOp::And,
+            rhs: Box::new(each),
+            span: Span::default(),
+        });
+    }
+    Some(covered)
+}
+
 /// Pushes each part of the conjunction `e`, as `a`, `b` and `c` of `a && (b && c)`, to `parts`.
 fn conjuncts<'e>(e: &'e Expr, parts: &mut Vec<&'e Expr>) {
     match e {
@@ -2323,11 +2391,14 @@ impl<'a> TypeChecker<'a> {
             names.sort_by(|a, b| a.0.as_ref().cmp(b.0.as_ref()));
             for (name, crate::hir::env::ScopeVar { ty: (ty, _), .. }) in names {
                 let new_name = format!("$body_{}", body_values.len()).into();
+                let int = |e: &ElementType| e.int_bits().is_some() && *e != ElementType::Bool;
                 body_values.push(match ty {
-                    Type::Scalar(e) if e.int_bits().is_some() && *e != ElementType::Bool => {
-                        Some(e.clone())
+                    Type::Scalar(e) if int(e) => crate::hir::env::BodyValue::Number(e.clone()),
+                    Type::Simd(e, _) if int(e) => crate::hir::env::BodyValue::Elements(e.clone()),
+                    Type::Tensor(e, dims, _) if dims.len() == 1 && int(e) => {
+                        crate::hir::env::BodyValue::Elements(e.clone())
                     }
-                    _ => None,
+                    _ => crate::hir::env::BodyValue::Other,
                 });
                 renamed.insert(
                     name.clone(),
@@ -2371,12 +2442,26 @@ impl<'a> TypeChecker<'a> {
                     false => new,
                 })
             });
+        // The goal names the next value of the variable, `$body_0 + 1`, so that a range that the
+        // pass extends by a number has the end of the fact from the pass before.
+        let next_value = match &next_fact {
+            Some(Expr::RelationalOp(r)) => match &*r.lhs {
+                Expr::Identifier(var) => {
+                    Some(HashMap::from([(var.name.clone(), (*r.rhs).clone())]))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
         self.consteval.add_facts(next_fact);
         self.body_values = body_values;
         for inv in &invariants {
             let holds = match is_pointer_clause(inv) {
                 true => self.pointer_clause_holds_in_the_next_pass(inv, &renamed, &pass_bases),
-                false => self.prove_expr(inv),
+                false => match &next_value {
+                    Some(next) => self.prove_expr(&crate::hir::prover::substitute_names(inv, next)),
+                    None => self.prove_expr(inv),
+                },
             };
             if !holds {
                 let mut names = HashSet::new();
@@ -4703,7 +4788,7 @@ impl<'a> TypeChecker<'a> {
     /// Other names can hide an earlier binding, so their ranges cannot be assumed.
     /// A range from the wrong binding could contradict valid facts and prove anything.
     /// The return value is bounded by its operands.
-    fn prover_int_type(&self, expr: &Expr) -> Option<(ElementType, bool)> {
+    pub(crate) fn prover_int_type(&self, expr: &Expr) -> Option<(ElementType, bool)> {
         let Expr::Identifier(id) = expr else {
             // An element of a tensor before a write, `$tensor_N[i]`, has the type of the elements.
             if let Expr::IndexAccess(access) = expr {
@@ -4714,6 +4799,21 @@ impl<'a> TypeChecker<'a> {
                             .ok()
                             .and_then(|n| self.tensor_values.get(n));
                         return Some((int.expect("each `$tensor_N` has a type").clone(), true));
+                    }
+                }
+            }
+            // A lane or an element of a vector or a tensor of a loop body at the end of a pass,
+            // `$body_N[k]`, has the type of its lanes or elements.
+            if let Expr::IndexAccess(access) = expr {
+                if let Expr::Identifier(b) = &*access.base {
+                    if let Some(body) = b.name.strip_prefix("$body_") {
+                        let value = body
+                            .parse::<usize>()
+                            .ok()
+                            .and_then(|i| self.body_values.get(i));
+                        if let Some(crate::hir::env::BodyValue::Elements(e)) = value {
+                            return Some((e.clone(), false));
+                        }
                     }
                 }
             }
@@ -4761,12 +4861,15 @@ impl<'a> TypeChecker<'a> {
         }
         // The same for the value of a variable of a loop body at the end of a pass.
         if let Some(body) = n.strip_prefix("$body_") {
-            let int = body
+            let value = body
                 .parse::<usize>()
                 .ok()
                 .and_then(|i| self.body_values.get(i))
                 .expect("each `$body_N` has an entry");
-            return int.clone().map(|int| (int, false));
+            return match value {
+                crate::hir::env::BodyValue::Number(int) => Some((int.clone(), false)),
+                _ => None,
+            };
         }
         // The same for the end of a `for` loop over a range.
         if let Some(end) = n.strip_prefix("$end_") {
@@ -4927,6 +5030,12 @@ impl<'a> TypeChecker<'a> {
         use crate::hir::check::range_quantifiers::{quantifier, Candidate};
         match quantifier(&goal) {
             Some(q) if q.all => {
+                // A goal that a range fact covers but for its last few numbers: the part that
+                // the fact covers, and each new number written out. A pass of a loop that writes
+                // one more chunk of a tensor proves its invariant so.
+                if let Some(split) = extend_a_range_fact(&q, &ranges.quantified) {
+                    return self.goal_with_ranges(split, ranges, witnesses, calls, facts, top);
+                }
                 let name = format!("$witness_{}", ranges.witnesses + witnesses.len());
                 witnesses.push(name.clone());
                 let Some(each) = q.instance(&Candidate::named(&name)) else {
