@@ -2449,26 +2449,6 @@ mod tests {
     }
 
     #[test]
-    fn tuple_payload_pattern_preserves_names_and_wildcards() {
-        let input = "Option<(i64, i64)>::Some((a, _))";
-        let tokens = Lexer::new(input).tokenize();
-        let mut parser = Parser::new(&tokens, input);
-        let pattern = parser.parse_pattern().expect("a tuple payload pattern");
-        let Pattern::EnumVariant { payload, .. } = pattern else {
-            panic!("expected an enum pattern, got {pattern:?}");
-        };
-        assert_eq!(
-            payload,
-            Some(vec![Pattern::Tuple(vec![
-                Pattern::Identifier("a".into(), None),
-                Pattern::Wildcard,
-            ])])
-        );
-        assert!(parser.uses_tuples);
-        assert!(parser.check(&TokenType::Eof));
-    }
-
-    #[test]
     fn tuple_payload_pattern_stays_inside_the_match() {
         let expr =
             parse_expr("match value { Option::Some((a, b)) => { a + b }, Option::None => { 0 } }");
@@ -2513,6 +2493,7 @@ mod tests {
                 Pattern::Identifier("tail".into(), None),
             ])
         );
+        assert!(parser.uses_tuples);
         assert!(parser.check(&TokenType::Eof));
     }
 

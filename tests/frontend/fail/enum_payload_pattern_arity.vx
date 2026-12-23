@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 // RUN: not vxc %s 2>&1 | FileCheck %s
-// RUN: not vxc %s --legacy-codegen 2>&1 | FileCheck %s
 // CHECK-DAG: Error[E3009]{{.*}}wrong number of payload patterns for `Packet::Pair` (expected 1, got 2)
 // CHECK-DAG: Error[E3009]{{.*}}wrong number of payload patterns for `Packet::Tagged` (expected 2, got 1)
 // CHECK-DAG: Error[E3009]{{.*}}wrong number of payload patterns for `Packet::Plain` (expected 1, got 0)

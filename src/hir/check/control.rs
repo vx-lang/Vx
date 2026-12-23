@@ -3629,22 +3629,6 @@ mod tests {
     }
 
     #[test]
-    fn tuple_bindings_reject_wrong_types_and_nested_arity() {
-        for text in ["i64", "(i64, i32)", "((i64, bool, i32), i32)"] {
-            with_pattern_checker(|checker| {
-                let ty = crate::parser::types::parse_type_text(text).unwrap();
-                let mut pattern = tuple_binding_pattern();
-                checker.check_tuple_patterns(&pattern, &ty, &Span::default());
-                assert_eq!(checker.errors.error_count(), 1, "{text}");
-                // An invalid pattern still binds its names to prevent undefined-name errors.
-                checker.bind_pattern_variables(&mut pattern, &ty);
-                assert!(checker.lookup("a").is_some());
-                assert!(checker.lookup("b").is_some());
-            });
-        }
-    }
-
-    #[test]
     fn tuple_bindings_move_named_owned_fields_and_mutable_references() {
         with_pattern_checker(|checker| {
             let ty = crate::parser::types::parse_type_text("((Owned, bool), i32)").unwrap();

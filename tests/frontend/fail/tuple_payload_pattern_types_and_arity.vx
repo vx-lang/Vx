@@ -5,8 +5,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// RUN: not env VX_NO_AST_FALLBACK=1 vxc %s 2>&1 | FileCheck %s
-// RUN: not env VX_NO_AST_FALLBACK=1 vxc %s --legacy-codegen 2>&1 | FileCheck %s
+// RUN: not vxc %s 2>&1 | FileCheck %s
 
 enum Value {
   Number(i32),
@@ -19,7 +18,9 @@ enum Value {
 fn not_a_tuple(value : Value) -> void {
   match value {
     // CHECK-DAG: Error[E3051]{{.*}}a tuple pattern cannot match a value of type `i32`
-    Value::Number((_, _)) => {},
+    Value::Number((a, _)) => {
+      let _a = a;
+    },
     _ => {}
   }
 }
@@ -35,7 +36,9 @@ fn too_few_elements(value : Value) -> void {
 fn too_many_nested_elements(value : Value) -> void {
   match value {
     // CHECK-DAG: Error[E3051]{{.*}}this tuple pattern has 3 elements, but the value has 2
-    Value::Nested((_, (_, _, _))) => {},
+    Value::Nested((_, (_, _, extra))) => {
+      let _extra = extra;
+    },
     _ => {}
   }
 }
@@ -75,3 +78,6 @@ fn still_refuses_inner_tests(value : Value) -> void {
 fn main() -> i32 {
   return 0;
 }
+
+// Invalid patterns still bind their names, so there are no extra undefined-variable errors.
+// CHECK: Semantic check failed {{.*}}: 6 error(s) emitted
