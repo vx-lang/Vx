@@ -1713,17 +1713,33 @@ pub fn matmul_operand_root(e: &Expr) -> Option<&Symbol> {
     }
 }
 
-/// The locals in `stmts` whose address is taken with `&x` or `&mut x`.
-pub fn locals_with_address_taken(stmts: &[Statement]) -> std::collections::HashSet<Symbol> {
-    let mut names = std::collections::HashSet::new();
+/// The locals in `stmts` whose address is taken with `&x` or `&mut x`. A use with no ID counts
+/// for each local of its name in `locals`.
+pub fn locals_with_address_taken(
+    locals: &[LocalInfo],
+    stmts: &[Statement],
+) -> std::collections::HashSet<LocalId> {
+    let mut taken = std::collections::HashSet::new();
     visit_exprs(stmts, &mut |e| {
-        if let Expr::Borrow(b) = e {
-            if let Expr::Identifier(id) = &*b.expr {
-                names.insert(id.name.clone());
+        let Expr::Borrow(b) = e else {
+            return;
+        };
+        let Expr::Identifier(id) = &*b.expr else {
+            return;
+        };
+        match id.local {
+            Some(local) => {
+                taken.insert(local);
             }
+            None => taken.extend(
+                (0u32..)
+                    .zip(locals)
+                    .filter(|(_, l)| l.name == id.name)
+                    .map(|(i, _)| LocalId(i)),
+            ),
         }
     });
-    names
+    taken
 }
 
 /// The start of the name of the `let` that the parser adds for the sum in `let r = (v + w)[1]`.
