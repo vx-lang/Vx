@@ -19,6 +19,8 @@ Names:
   `jp_`. It never equals a name that starts with `l_`.
 - The state enum of a loop is `state_<f>`, and the function that merges a tail-call group is
   `loop_<f>`, where `<f>` is the Vx name of the first function of the group.
+- The enum of a Lean function type is `clo_<type>`, such as `clo_UInt64_to_UInt64`. Its
+  functions are `apply_<enum>` and `make_<enum>_<variant>` (`Closures.lean`).
 - A local variable is `x<n>`. Lean's local names do not matter for the meaning.
 - A field or a constructor keeps its last Lean name when Vx accepts it. Otherwise it gets a `_` in
   front. Lean's mangling writes a `_` as `__`, so a mangled name never starts with one `_`.
@@ -58,6 +60,20 @@ inductive TypeDecl where
 def TypeDecl.name : TypeDecl → VxIdent
   | .struct n .. | .enum n .. => n
 
+/-- A variant of a closure enum: the Lean function that it calls, and how many of the function's
+arguments it holds. -/
+structure ClosureVariant where
+  target : Name
+  captured : Nat
+  deriving Inhabited
+
+/-- The enum of one Lean function type `dom → cod`, such as `UInt64 → UInt64`. -/
+structure ClosureType where
+  name : VxIdent
+  dom : Expr
+  cod : Expr
+  variants : Array ClosureVariant := #[]
+
 structure State where
   /-- The declared types, by their Lean type, such as `List UInt64`. -/
   types : Std.HashMap Expr TypeDecl := {}
@@ -88,6 +104,9 @@ structure State where
   dynVariantOf : Std.HashMap Expr (VxIdent × Option Ty) := {}
   /-- The conversion functions that vxlc generated, by name. -/
   converters : Std.HashSet String := {}
+  /-- The enum of each function type that the code uses, by its Lean type (`normType`). vxlc
+  declares them at the end, when it knows every variant. -/
+  closureTypes : Std.HashMap Expr ClosureType := {}
 
 abbrev TransM := StateRefT State CoreM
 
@@ -143,6 +162,14 @@ def peekDecl? (n : Name) : TransM (Option (Decl .pure)) := do
   if let some d := (← get).copies.find? n then return some d
   if (← get).failedCopies.contains n then return none
   getMonoDecl? n
+
+/-- `t` with the same name on every binder of a function type, so that two equal function types
+are equal `Expr`s. -/
+partial def normType (t : Expr) : Expr :=
+  t.replace fun
+    | .forallE _ d b _ => some (.forallE `a (normType d) (normType b) .default)
+    | .mdata _ e => some (normType e)
+    | _ => none
 
 def addItem (sortKey : Nat × String) (item : Item) : TransM Unit :=
   modify fun s => { s with items := s.items.push (sortKey, item) }
