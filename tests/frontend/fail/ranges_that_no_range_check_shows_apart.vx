@@ -1,0 +1,82 @@
+//===- ranges_that_no_range_check_shows_apart.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s --host default --machine fleet/h100-sxm.vx --action emit-mlir -fbounds-checks 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// With `-fbounds-checks`, the check of a view `q[k..j]` shows `0 <= k <= j <= rows` to the code
+// after it. In each function below, the view `a` holds the rows `0..k`, and only `k <= j` would
+// show that the write `q[j]` is not in `a`. But the check of `q[k..j]` gives no facts, so each
+// write is an error.
+
+// `q[k..j]` is made only when `c` is true.
+// CHECK: Error[E4009] {{.*}}:[[@LINE+7]]:{{[0-9]+}}: `q[j]` is assigned while it is borrowed
+fn a_range_after_and(c : bool, j : i32, k : i32) -> i32 {
+  let mut q = Tensor<i32, [8]>::fill(0);
+  if c && q[k..j].extent(0) == 0 {
+    println!("no rows");
+  }
+  let a = q[0..k];
+  q[j] = 1;
+  return a.extent(0);
+}
+
+// `t[k..j]` is made only when a call runs the closure.
+// CHECK: Error[E4009] {{.*}}:[[@LINE+7]]:{{[0-9]+}}: `q[j]` is assigned while it is borrowed
+fn a_range_in_a_closure(j : i32, k : i32) -> i32 {
+  let mut q = Tensor<i32, [8]>::fill(0);
+  let rows = |t : &Tensor<i32, [8]>| -> i32 {
+    return t[k..j].extent(0);
+  };
+  let a = q[0..k];
+  q[j] = 1;
+  return a.extent(0) + rows(&q);
+}
+
+// The code of a `spawn on` can run at another time.
+// CHECK: Error[E4009] {{.*}}:[[@LINE+7]]:{{[0-9]+}}: `q[j]` is assigned while it is borrowed
+fn a_range_in_a_spawn_on(j : i32, k : i32) -> i32 {
+  let mut q = Tensor<i32, [8]>::fill(0);
+  spawn on(Topology::CPU) {
+    let _r = q[k..j];
+  }
+  let a = q[0..k];
+  q[j] = 1;
+  return a.extent(0);
+}
+
+// A GPU kernel has no bounds checks.
+// CHECK: Error[E4009] {{.*}}:[[@LINE+4]]:{{[0-9]+}}: `q[j]` is assigned while it is borrowed
+fn a_range_on_a_gpu(q : &mut Tensor<i32, [8], Memory::HBM>, j : i32, k : i32) on Topology::Device -> i32 {
+  let _r = q[k..j];
+  let a = q[0..k];
+  q[j] = 1;
+  return a.extent(0);
+}
+
+// A tensor with `?` rows can have more rows than an `i32` holds. Then `j` can be smaller than
+// `k`, and the check of `j - k` rows from `k` still passes.
+// CHECK: Error[E4009] {{.*}}:[[@LINE+4]]:{{[0-9]+}}: `q[j]` is assigned while it is borrowed
+fn rows_that_an_i32_may_not_hold(q : &mut Tensor<i32, [?]>, j : i32, k : i32) -> i32 {
+  let _r = q[k..j];
+  let a = q[0..k];
+  q[j] = 1;
+  return a.extent(0);
+}
+
+// The same for 300 rows and `u8` ends.
+// CHECK: Error[E4009] {{.*}}:[[@LINE+5]]:{{[0-9]+}}: `q[j]` is assigned while it is borrowed
+fn rows_that_a_u8_does_not_hold(j : u8, k : u8) -> i32 {
+  let mut q = Tensor<i32, [300]>::fill(0);
+  let _r = q[k..j];
+  let a = q[0..k];
+  q[j] = 1;
+  return a.extent(0);
+}
+
+fn main() -> i32 {
+  return 0;
+}

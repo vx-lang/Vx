@@ -3084,6 +3084,7 @@ impl<'a> TypeChecker<'a> {
                     self.device_spawn = Some(spawn_span);
                 }
                 self.set_active_topology(actual_top.clone());
+                self.consteval.code_that_may_not_run_depth += 1;
 
                 *top = actual_top;
 
@@ -3223,6 +3224,7 @@ impl<'a> TypeChecker<'a> {
                 self.pop_scope();
 
                 self.set_active_topology(prev_top);
+                self.consteval.code_that_may_not_run_depth -= 1;
                 self.device_spawn = prev_device_spawn;
 
                 // The result of a device kernel is located ON that device: return

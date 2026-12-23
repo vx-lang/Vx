@@ -1554,7 +1554,9 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn check_logicalop_expr(&mut self, expr: &mut Expr) -> Type {
         match expr {
             Expr::LogicalOp(LogicalOpExpr { lhs, op, rhs, span }) => {
+                self.consteval.code_that_may_not_run_depth += 1;
                 let (lhs_ty, rhs_ty) = self.check_operand_pair(lhs, rhs, false);
+                self.consteval.code_that_may_not_run_depth -= 1;
                 // `Unknown` is an error reported already.
                 let is_bool = |t: &Type| {
                     matches!(

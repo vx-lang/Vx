@@ -1935,6 +1935,8 @@ impl<'a> TypeChecker<'a> {
                 let obj_ty = self.check_expr_type_flag(obj, false);
                 self.borrow.skip_borrow_check = old_skip;
                 self.indexed_name = None;
+                // Before the check of the borrows below, which compares this range with others.
+                self.add_facts_of_a_range_check(&obj_ty, idx);
                 if let Some((name, mut path)) = place {
                     if !self.borrow.skip_borrow_check && !self.speculating {
                         crate::hir::places::push_index(&mut path, idx);
