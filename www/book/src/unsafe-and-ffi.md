@@ -208,10 +208,13 @@ fn main() -> i32 {
 }
 ```
 
-The methods of `Vec` state such clauses. `as_mut_ptr` ensures `valid` and `initialized` for the
-`len` elements of the vector, and `len` ensures that it returns that count. The methods that only
-read the vector have `!frees(self)`. So safe code can give the pointer to `sum`. A `push` can move
-the buffer, so after a `push` the pointer has no facts.
+The methods of `Vec` state such clauses. `as_ptr` ensures `valid` and `initialized` for the `len`
+elements of the vector, and `len` ensures that it returns that count. The methods that only read
+the vector have `!frees(self)`. So safe code can give the pointer to `sum`. A `push` can move the
+buffer, so after a `push` the pointer has no facts.
+
+As in Rust, `as_ptr` takes `&self` and gives a `*const T`. `as_mut_ptr` takes `&mut self` and gives
+a `*mut T`, so a function with only a `&Vec` cannot write to the elements through it.
 
 ```rust
 import core::ptr;
@@ -229,8 +232,8 @@ fn sum(p : *const i64, n : i64) -> i64
 }
 
 fn total(v : &Vec<i64>) -> i64 {
-    let p = v.as_mut_ptr();
-    return sum(p as *const i64, v.len() as i64);
+    let p = v.as_ptr();
+    return sum(p, v.len() as i64);
 }
 
 fn main() -> i32 {

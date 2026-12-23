@@ -2069,7 +2069,7 @@ impl<'a> TypeChecker<'a> {
             let gives_back = !this.calls_a_function_without_invariant(expr);
             // `v.set(i, x)` writes one element of a `Vec`, as `a[i] = x` writes one element of a
             // tensor, and `v.push(x)` and `v.pop()` change `v.len`. The other facts about `v`
-            // stay. A call can note `v` more than once.
+            // stay. `v.as_mut_ptr()` changes nothing. A call can note `v` more than once.
             let mut vec_change = this.vec_change(expr);
             let mut changed_vec = None;
             for (name, behind) in changes {
@@ -2088,6 +2088,7 @@ impl<'a> TypeChecker<'a> {
                             this.keep_facts_over_a_vec_push(v, value, known)
                         }
                         VecChange::Pop(v) => this.keep_facts_over_a_vec_pop(v),
+                        VecChange::Address(_) => Some(Vec::new()),
                     };
                     if let Some(facts) = kept {
                         this.consteval.add_facts(facts);
@@ -2211,7 +2212,7 @@ pub(crate) fn field_path(e: &Expr) -> Option<(crate::symbol::Symbol, Vec<crate::
 
 /// `field_path`, with `(*r).f` read as `r.f`. A fact names a field behind a reference without
 /// the `*`.
-fn field_path_through_derefs(
+pub(crate) fn field_path_through_derefs(
     e: &Expr,
 ) -> Option<(crate::symbol::Symbol, Vec<crate::symbol::Symbol>)> {
     match e {
