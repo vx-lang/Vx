@@ -6,11 +6,11 @@
 //
 //===----------------------------------------------------------------------===//
 // `t as T` on a tensor and `v as T` on a vector convert each element as `as` converts one
-// number. An integer widens with its sign and narrows to its low bits: 300 as i8 is 44, and
-// -129 as i8 is 127. A `u32` converts to a float with no sign. A float converts to an integer
-// toward zero, a value outside the integer type gives its nearest end, and NaN gives 0. A `bool`
-// gives 1 or 0. Both code generators compile the program, and the flat one does not fall back to
-// the legacy one.
+// number. A signed integer widens with its sign, an unsigned one with zeros, and each narrows to
+// its low bits: 300 as i8 is 44, and -129 as i8 is 127. A `u32` converts to a float with no sign.
+// A float converts to an integer toward zero, a value outside the integer type gives its nearest
+// end, and NaN gives 0. A `bool` gives 1 or 0. Both code generators compile the program, and the
+// flat one does not fall back to the legacy one.
 //
 // RUN: vxc %s 2>&1 | FileCheck %s
 // RUN: vxc --legacy-codegen %s 2>&1 | FileCheck %s
@@ -21,6 +21,7 @@
 // CHECK-NEXT: bool 1 0{{$}}
 // CHECK-NEXT: matrix -2 -4{{$}}
 // CHECK-NEXT: vector 2 -3 2147483647 18446744073709551615 -1{{$}}
+// CHECK-NEXT: integer vector 44 65535 4000000000 4294967295{{$}}
 
 fn main() -> i32 {
   let t : Tensor<i32, [4]> = [-1, 2, 300, -129];
@@ -51,5 +52,13 @@ fn main() -> i32 {
   let wu = w as u64;
   let wf = w as f64;
   println!("vector {} {} {} {} {}", vi[0], vi[1], vi[2], wu[0], wf[3]);
+  let n : <4 x i32> = splat(300i32);
+  let small = n as i8;
+  let h : <4 x u16> = splat(65535u16);
+  let wide_h = h as i32;
+  let big : <4 x u32> = splat(4000000000u32);
+  let big_f = big as f64;
+  let same = w as u32;
+  println!("integer vector {} {} {} {}", small[0], wide_h[1], big_f[2], same[3]);
   return 0;
 }

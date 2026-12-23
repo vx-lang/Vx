@@ -30,6 +30,9 @@ pub enum LocalKind {
     /// A name in a `match` pattern.
     Pattern,
     ClosureParam,
+    /// A name in the signature of a generic body that is a variable of the caller, as `n` in
+    /// `Tensor<f32, [n, m]>`. The checker adds it when it checks the body.
+    CallerDimension,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -76,11 +79,15 @@ pub fn number_locals(f: &mut Function) {
 }
 
 /// Gives an ID to each binder of `f` that has none: a variable that the checker added. A use
-/// with no ID of such a variable gets its ID too. The other IDs stay.
-pub fn give_new_ids(f: &mut Function) {
+/// with no ID gets the ID of its binder when that binder is one of these, or has an ID from
+/// `first_new` on, which the checker gave. The other IDs stay.
+pub fn give_new_ids(f: &mut Function, first_new: usize) {
     let mut n = Numbering::new(Mode::GiveNew, f);
     n.parameters(f);
     n.locals = std::mem::take(&mut f.locals);
+    n.new = (first_new..n.locals.len())
+        .map(|i| LocalId(i as u32))
+        .collect();
     n.function_body(f);
     f.locals = n.locals;
 }
@@ -133,6 +140,19 @@ impl Function {
         Some(LocalId(i as u32))
     }
 
+    /// The local for `name`, a variable of the caller that a dimension in the signature names.
+    pub fn caller_dimension_local(&mut self, name: &Symbol) -> LocalId {
+        let kind = LocalKind::CallerDimension;
+        match self
+            .locals
+            .iter()
+            .position(|l| l.kind == kind && l.name == *name)
+        {
+            Some(i) => LocalId(i as u32),
+            None => add_local(&mut self.locals, name, kind),
+        }
+    }
+
     /// The ID of extent name `k`, in the order of [`distinct_extent_names`].
     pub fn extent_local(&self, k: usize, name: &Symbol) -> Option<LocalId> {
         let i = self.params.len() + k;
@@ -167,7 +187,7 @@ struct Numbering {
     scopes: Vec<HashMap<Symbol, LocalId>>,
     /// The IDs that the binders hold, in check mode.
     seen: HashSet<LocalId>,
-    /// The IDs that this walk gave, in `GiveNew` mode.
+    /// The IDs that this walk or the checker gave, in `GiveNew` mode.
     new: HashSet<LocalId>,
 }
 
@@ -183,8 +203,14 @@ impl Numbering {
         }
     }
 
-    /// The parameters of a numbered function and the extent names of their types.
+    /// The parameters of a numbered function and the extent names of their types. A variable
+    /// of the caller that the signature names comes first, because a parameter hides it.
     fn parameters(&mut self, f: &Function) {
+        for (i, l) in f.locals.iter().enumerate() {
+            if l.kind == LocalKind::CallerDimension {
+                self.bind(&l.name, l.kind, &mut Some(LocalId(i as u32)));
+            }
+        }
         for i in 0..f.params.len() {
             self.bind(&f.params[i].0, LocalKind::Param, &mut f.param_local(i));
         }

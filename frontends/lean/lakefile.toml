@@ -6,7 +6,7 @@
 #
 #===------------------------------------------------------------------------===#
 name = "vxlc"
-defaultTargets = ["vxlc", "vxlc-fixture", "vxlc-syntax-samples"]
+defaultTargets = ["vxlc", "vxlc-fixture", "vxlc-syntax-samples", "vxlc-study"]
 
 # The translator from Lean to Vx.
 [[lean_lib]]
@@ -30,3 +30,9 @@ root = "FixtureMain"
 [[lean_exe]]
 name = "vxlc-syntax-samples"
 root = "SyntaxSamplesMain"
+
+# Measures how many functions of Init and Std the specialization of vxlc can type.
+[[lean_exe]]
+name = "vxlc-study"
+root = "StudyMain"
+supportInterpreter = true

@@ -337,6 +337,24 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Same as [`Self::copy_borrows_through_to_tracked`], marking copied paths inexact (`[*]`)
+    /// for a reference returned from a call.
+    pub(crate) fn copy_borrows_through_to_coarsened_tracked(
+        &mut self,
+        from: &str,
+        to: Option<&str>,
+        scope_depth: usize,
+    ) {
+        let reached = self
+            .borrow
+            .copy_borrows_through_to_coarsened(from, to, scope_depth);
+        if let Some(to) = to {
+            for var in reached {
+                self.record_loop_copy(&var, to);
+            }
+        }
+    }
+
     /// Logs that `to` got the borrows of `from`.
     fn record_loop_copy(&mut self, from: &str, to: &str) {
         if self.speculating || self.borrow.loop_logs.is_empty() || from == to {
@@ -618,6 +636,8 @@ impl<'a> TypeChecker<'a> {
             let mut left = std::mem::take(&mut pass.left);
             for (_, record) in &mut left {
                 record.carried_from = None;
+                // `q[j]` in one pass and `q[j]` in the next can be different rows.
+                crate::hir::places::forget_terms(&mut record.path);
             }
             left.retain(|(base, record)| known.insert(carried_key(base, record)));
             if left.is_empty() {

@@ -2289,10 +2289,8 @@ fn lower_task_in_place_body<'c>(
     let wants_value = gen.task_bodies.last().is_some_and(|t| t.value.is_some());
     let val = match &this.ret {
         Some(ret) => {
-            let waiting = std::mem::take(&mut gen.queued_drops);
-            let (val, _, cur) = gen.generate_expr(ret, current)?;
-            gen.queued_drops.extend(waiting);
-            current = gen.run_queued_drops(cur)?;
+            let (val, _, cur) = gen.generate_block_value(ret, current)?;
+            current = cur;
             wants_value.then_some(val)
         }
         None => None,
@@ -3002,13 +3000,7 @@ fn lower_unsafe_block<'c>(
         }
     }
     if let Some(ret_expr) = &this.ret {
-        // The drops waiting for the value. A statement inside the value, in an `if` for
-        // example, must not run them.
-        let waiting = std::mem::take(&mut gen.queued_drops);
-        let (val, ty, cur) = gen.generate_expr(ret_expr, current_block)?;
-        gen.queued_drops.extend(waiting);
-        let cur = gen.run_queued_drops(cur)?;
-        Ok((val, ty, cur))
+        gen.generate_block_value(ret_expr, current_block)
     } else {
         // Return an i32 0 or something empty if no return type is expected.
         let i32_ty = gen.i32_ty;
@@ -3058,10 +3050,7 @@ fn lower_failing_tasks_block<'c>(
         }
     }
     if let (true, Some(ret_expr)) = (reached_end, ret) {
-        let waiting = std::mem::take(&mut gen.queued_drops);
-        let (val, _, cur) = gen.generate_expr(ret_expr, current_block)?;
-        gen.queued_drops.extend(waiting);
-        let cur = gen.run_queued_drops(cur)?;
+        let (val, _, cur) = gen.generate_block_value(ret_expr, current_block)?;
         cur.append_operation(
             OperationBuilder::new("cf.br", gen.loc())
                 .add_operands(&[val])
@@ -3401,22 +3390,14 @@ pub(super) fn emit_value_fill<'c>(
     Ok(())
 }
 
-/// Lower the value argument of `Tensor::fill`.
-///
-/// The value is one element, so it is lowered with the element type as the expected
-/// type. The enclosing expression expects a whole tensor, and an expression that takes
-/// its type from the expected type -- an `if` whose arms are scalars, say -- would
-/// otherwise yield a tensor, which `linalg.fill` rejects because it wants a scalar.
+/// Generate the fill value with the type of one tensor element.
 fn lower_fill_value<'c>(
     gen: &mut MeliorGenerator<'c>,
     value: &Expr,
     block: melior::ir::BlockRef<'c, 'c>,
     elem_ty: Type<'c>,
 ) -> Result<(Value<'c, 'c>, Type<'c>, melior::ir::BlockRef<'c, 'c>), LowerError> {
-    let prev_expected = gen.expected_type.replace(elem_ty);
-    let lowered = gen.generate_expr(value, block);
-    gen.expected_type = prev_expected;
-    lowered
+    gen.generate_expr_with_expected_type(value, block, Some(elem_ty))
 }
 
 /// Emit `linalg.fill(0)` then `linalg.matmul` into an existing buffer.
@@ -4357,55 +4338,32 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
                 };
                 return Ok((tile, tile_ty, block));
             }
-            let mut dynamic_sizes = Vec::new();
-            // Number of dynamic dimensions; the type below uses one `?` per dim,
-            // so this must equal the number of size operands collected into
-            // `dynamic_sizes`. With no shape args (e.g. `Tensor<f32>()`) it stays
-            // 0, yielding a valid rank-0 `memref<f32>` rather than a `?x?` memref
-            // with no sizes (invalid IR). See GitHub #147.
-            let mut dims_count = 0;
-
-            let mut current_b = block;
-            if let [Expr::Array(arr)] = args {
-                dims_count = arr.elements.len();
-                for el in &arr.elements {
-                    let (mut val, ty, new_b) = gen.generate_expr(el, current_b)?;
-                    current_b = new_b;
-                    if !ty.is_index() {
-                        let cast_op = OperationBuilder::new(gen.index_cast_of(el), gen.loc())
-                            .add_operands(&[val])
-                            .add_results(&[Type::index(gen.context)])
-                            .build()
-                            .unwrap();
-                        val = current_b.append_operation(cast_op).result(0)?.into();
-                    }
-                    dynamic_sizes.push(val);
-                }
-            } else if !args.is_empty() {
-                dims_count = args.len();
-                for el in args {
-                    let (mut val, ty, new_b) = gen.generate_expr(el, current_b)?;
-                    current_b = new_b;
-                    if !ty.is_index() {
-                        let cast_op = OperationBuilder::new(gen.index_cast_of(el), gen.loc())
-                            .add_operands(&[val])
-                            .add_results(&[Type::index(gen.context)])
-                            .build()
-                            .unwrap();
-                        val = current_b.append_operation(cast_op).result(0)?.into();
-                    }
-                    dynamic_sizes.push(val);
-                }
-            }
-
-            let tensor_ty = dynamic_memref(elem_ty, dims_count);
-            // In a spawn region, a tensor whose sizes are all numbers gets a buffer of a fixed
-            // size, as the flat code generator gives it. A kernel can keep such a buffer on its
-            // stack, and not in memory from device `malloc`.
             let size_exprs: &[Expr] = match args {
                 [Expr::Array(arr)] => &arr.elements,
                 _ => args,
             };
+            let mut dynamic_sizes = Vec::with_capacity(size_exprs.len());
+            let mut current_b = block;
+            for extent in size_exprs {
+                // An extent gets its type from its own expression. The tensor type would
+                // make an `if` used as an extent try to produce a tensor.
+                let (mut val, ty, new_b) =
+                    gen.generate_expr_with_expected_type(extent, current_b, None)?;
+                current_b = new_b;
+                if !ty.is_index() {
+                    let cast_op = OperationBuilder::new(gen.index_cast_of(extent), gen.loc())
+                        .add_operands(&[val])
+                        .add_results(&[gen.index_ty])
+                        .build()?;
+                    val = current_b.append_operation(cast_op).result(0)?.into();
+                }
+                dynamic_sizes.push(val);
+            }
+
+            let tensor_ty = dynamic_memref(elem_ty, dynamic_sizes.len());
+            // In a spawn region, a tensor whose sizes are all numbers gets a buffer of a fixed
+            // size, as the flat code generator gives it. A kernel can keep such a buffer on its
+            // stack, and not in memory from device `malloc`.
             let fixed: Option<Vec<i64>> = size_exprs
                 .iter()
                 .map(|e| match e {
@@ -6503,6 +6461,22 @@ impl<'c> LowerToMelior<'c> for syntax::expr::AsCastExpr {
             let to_ty = gen.lower_type(&self.target_ty)?;
             let from_ty = VectorType(_source_ty).element();
             let vector_ty = Type::vector(&[lanes as u64], to_ty);
+            // From integer lanes, one conversion of the whole vector, as the flat code generator
+            // makes. A float saturates on its way to an integer, so it goes lane by lane.
+            if !from.is_float() && *to != syntax::ElementType::USize {
+                let op = crate::codegen::flat::cast_op(from, to).ok_or_else(|| {
+                    LowerError::from(format!("a cast of a vector of {from} to {to}"))
+                })?;
+                if op.is_empty() {
+                    return Ok((source_val, vector_ty, block));
+                }
+                let cast = OperationBuilder::new(op, gen.loc())
+                    .add_operands(&[source_val])
+                    .add_results(&[vector_ty])
+                    .build()?;
+                let result = block.append_operation(cast).result(0)?.into();
+                return Ok((result, vector_ty, block));
+            }
             let position = |k: usize| {
                 Attribute::parse(gen.context, &format!("array<i64: {k}>"))
                     .ok_or_else(|| LowerError::from("a lane position".to_string()))

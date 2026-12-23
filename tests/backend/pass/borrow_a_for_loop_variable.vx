@@ -1,0 +1,124 @@
+//===- borrow_a_for_loop_variable.vx - Vx Compiler ---------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The body of a `for` loop borrows the loop variable: `read(&key)`. Each function below borrows
+// it in a different loop, and each line of output shows one of them.
+//
+// - changed start: the inner loop starts at `lo`, which the outer loop changes. The keys are
+//   0 to 5, so the sum is 15, and `remove` takes 6 of the 10 keys out of the map.
+// - unsigned: the range is of `u32`. The sum of 1 to 4 is 10.
+// - break: the loop stops at 5. The sum of 0 to 4 is 10.
+// - spawn: two loops in `spawn on(Topology::CPU)`. A struct holds `&key`. The keys are 0 to 7,
+//   of `i32` and of `u8`. The sums are 56 and 36. In the MLIR, the store that gives each loop
+//   variable its first value has `vx.parallel_init` and writes to an `!llvm.ptr`. So the slot
+//   of each loop variable has an address.
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s --action emit-mlir 2>&1 | FileCheck %s --check-prefix=MLIR
+// CHECK: changed start 15 4
+// CHECK-NEXT: unsigned 10
+// CHECK-NEXT: break 10
+// CHECK-NEXT: spawn 56 36
+// MLIR-LABEL: func.func @in_a_spawn
+// MLIR: llvm.store %{{.*}} {vx.parallel_init} : i32, !llvm.ptr
+// MLIR: llvm.store %{{.*}} {vx.parallel_init, vx.parallel_unsigned} : i8, !llvm.ptr
+
+import core::option;
+import std::hash_map;
+
+fn read(x : &i64) -> i64 {
+  return *x;
+}
+
+fn read_u32(x : &u32) -> u32 {
+  return *x;
+}
+
+fn read_i32(x : &i32) -> i32 {
+  return *x;
+}
+
+fn changed_start() -> void {
+  let mut m = HashMap<i64, i64>::new();
+  for i in 0i64..10i64 {
+    let _none = m.insert(i, i);
+  }
+  let mut s = 0i64;
+  let mut lo = 0i64;
+  for _round in 0..2 {
+    for key in lo..lo + 3i64 {
+      s += read(&key);
+      let _gone = m.remove(&key);
+    }
+    lo = lo + 3i64;
+  }
+  println!("changed start {} {}", s, m.len());
+}
+
+fn unsigned() -> void {
+  let mut s = 0u32;
+  for key in 1u32..5u32 {
+    s += read_u32(&key);
+  }
+  println!("unsigned {}", s);
+}
+
+fn with_break() -> void {
+  let mut s = 0;
+  for key in 0..100 {
+    if key == 5 {
+      break;
+    }
+    s += read_i32(&key);
+  }
+  println!("break {}", s);
+}
+
+struct Key {
+  r : &i32,
+}
+
+struct SmallKey {
+  r : &u8,
+}
+
+fn in_a_spawn() -> void {
+  let mut a = Tensor<i32, [8]>::new();
+  let mut b = Tensor<u8, [8]>::new();
+  spawn on(Topology::CPU) {
+    for key in 0..8 {
+      let _k = Key {
+        r : &key
+      };
+      a[key] = key * 2;
+    }
+  }
+  spawn on(Topology::CPU) {
+    for key in 0u8..8u8 {
+      let _k = SmallKey {
+        r : &key
+      };
+      b[key] = key + 1u8;
+    }
+  }
+  let mut s = 0;
+  let mut t = 0u8;
+  for i in 0..8 {
+    s += a[i];
+    t += b[i];
+  }
+  println!("spawn {} {}", s, t);
+}
+
+fn main() -> i32 {
+  changed_start();
+  unsigned();
+  with_break();
+  in_a_spawn();
+  return 0;
+}

@@ -2315,6 +2315,21 @@ impl<'c> MeliorGenerator<'c> {
         Ok(block)
     }
 
+    /// Generate a block's last expression, then run the drops waiting for its value. A
+    /// statement inside the expression, in an `if` for example, must not run them.
+    pub(crate) fn generate_block_value(
+        &mut self,
+        expr: &Expr,
+        block: melior::ir::BlockRef<'c, 'c>,
+    ) -> Result<(Value<'c, 'c>, Type<'c>, melior::ir::BlockRef<'c, 'c>), LowerError> {
+        let waiting = std::mem::take(&mut self.queued_drops);
+        let generated = self.generate_expr(expr, block);
+        self.queued_drops.extend(waiting);
+        let (val, ty, block) = generated?;
+        let block = self.run_queued_drops(block)?;
+        Ok((val, ty, block))
+    }
+
     fn generate_statement_inner(
         &mut self,
         stmt: &Statement,
@@ -2421,6 +2436,19 @@ impl<'c> MeliorGenerator<'c> {
             Statement::Drop(d) => self.lower_drop(d, block),
             Statement::Error(_) => Ok(None),
         }
+    }
+
+    /// Generate an expression with its own expected type, then restore the caller's type.
+    pub(crate) fn generate_expr_with_expected_type(
+        &mut self,
+        expr: &Expr,
+        block: melior::ir::BlockRef<'c, 'c>,
+        expected_type: Option<Type<'c>>,
+    ) -> Result<(Value<'c, 'c>, Type<'c>, melior::ir::BlockRef<'c, 'c>), LowerError> {
+        let previous = std::mem::replace(&mut self.expected_type, expected_type);
+        let lowered = self.generate_expr(expr, block);
+        self.expected_type = previous;
+        lowered
     }
 
     pub(crate) fn generate_expr(
