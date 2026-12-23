@@ -11,6 +11,7 @@
 //===----------------------------------------------------------------------===//
 
 mod bits;
+mod ranges;
 
 use crate::hir::vx_solver::{fnv1a, QUERIES_FOLDER};
 use crate::syntax::*;
@@ -196,7 +197,7 @@ impl SmtProver {
         }
         // The integer query left out each fact that has only a bit-vector form, so its values can
         // make such a fact false.
-        let answer = self.prove_and_save(folder, false, values && !self.bit_facts);
+        let answer = self.prove_in_range_and_save(folder, values && !self.bit_facts);
         if self.bit_facts && self.goal_has_bits && answer != Ok(None) {
             if let Ok(None) = self.prove_and_save(folder, true, false) {
                 return Ok(None);
@@ -229,8 +230,9 @@ impl SmtProver {
     }
 
     /// The declarations and the assertions of the query. Each numbered name gets the number of
-    /// `renumbering`, and the declarations are in the order of their names.
-    fn script_body(&self) -> Result<String, String> {
+    /// `renumbering`, and the declarations are in the order of their names. With `in_range`, each
+    /// wrap or check whose operand the facts keep in range is its operand, as `ranges` says.
+    fn script_body(&self, in_range: bool) -> Result<String, String> {
         let sorts = self.resolve_sorts()?;
         let assertions: Vec<String> = (self.assertions.iter().cloned())
             .chain(self.equal_index_facts())
@@ -242,6 +244,18 @@ impl SmtProver {
             .applied()
             .flat_map(|(_, (_, facts))| facts.iter().cloned());
         let assertions: Vec<String> = assertions.into_iter().chain(applications).collect();
+        let declared: Vec<(String, i128, i128)> = self
+            .ranges
+            .iter()
+            .filter_map(|(name, ty)| {
+                let (lo, hi) = int_bounds(ty)?;
+                Some((name.clone(), lo, hi))
+            })
+            .collect();
+        let assertions = match in_range {
+            true => ranges::without_wraps_that_stay_in_range(&assertions, &declared),
+            false => assertions,
+        };
         let names = renumbering(&self.declarations, &assertions);
         let mut declarations: Vec<(String, &String)> = self
             .declarations
@@ -281,8 +295,35 @@ impl SmtProver {
         let body = if bits {
             self.bits.body()
         } else {
-            self.script_body().map_err(ProveError::NoAnswer)?
+            self.script_body(false).map_err(ProveError::NoAnswer)?
         };
+        self.ask_and_save(folder, &body, bits, values)
+    }
+
+    /// The integer query, first with each wrap that stays in range as its operand. That query is
+    /// often much shorter to solve. Its answer stands when it is `unsat`. Else the query as it is
+    /// gives the answer, so that the values of a `sat` answer make each fact of the query true.
+    fn prove_in_range_and_save(
+        &self,
+        folder: Option<&std::path::Path>,
+        values: bool,
+    ) -> Result<Option<Values>, ProveError> {
+        let body = self.script_body(false).map_err(ProveError::NoAnswer)?;
+        let in_range = self.script_body(true).map_err(ProveError::NoAnswer)?;
+        if in_range != body && self.ask_and_save(folder, &in_range, false, false) == Ok(None) {
+            return Ok(None);
+        }
+        self.ask_and_save(folder, &body, false, values)
+    }
+
+    fn ask_and_save(
+        &self,
+        folder: Option<&std::path::Path>,
+        body: &str,
+        bits: bool,
+        values: bool,
+    ) -> Result<Option<Values>, ProveError> {
+        let body = body.to_string();
 
         use crate::hir::vx_solver::{Answer, Choice};
         let logic = match (bits, self.nonlinear, self.applied().next().is_none()) {
@@ -1628,6 +1669,20 @@ fn is_decimal_digits(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// The smallest and largest value of an integer type, as numbers. `None` for a type that is not an
+/// integer, and for one wider than `i128` holds.
+fn int_bounds(ty: &ElementType) -> Option<(i128, i128)> {
+    let bits = ty.int_bits().filter(|_| *ty != ElementType::Bool)?;
+    Some(match ty {
+        ElementType::USize => (0, (1i128 << 63) - 1),
+        t if t.is_signed_int() && bits <= 127 => {
+            (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1)
+        }
+        _ if bits <= 126 => (0, (1i128 << bits) - 1),
+        _ => return None,
+    })
+}
+
 /// The smallest and largest value of an integer type, as SMT terms. `usize` holds 0 to
 /// `i64::MAX`. `None` for a type that is not an integer.
 fn int_range(ty: &ElementType) -> Option<(String, String)> {
@@ -2268,7 +2323,7 @@ mod tests {
         ] {
             prover.add_constraint(&fact, &i64_names).unwrap();
         }
-        let body = prover.script_body().unwrap();
+        let body = prover.script_body(false).unwrap();
         assert!(
             body.contains("(declare-fun |$fn:f| (Int Int) Int)\n"),
             "{body}"
@@ -2350,7 +2405,7 @@ mod tests {
             p.add_smt(format!("(< {i} {a})"));
             p.add_smt(format!("(< {a} {b})"));
             p.add_smt(format!("(= {c} (+ {i} 1))"));
-            p.script_body().unwrap()
+            p.script_body(false).unwrap()
         };
         // `$end_10` sorts before `$end_9`, and `$end_1` before `$end_2`, so the order of the
         // declarations differed too.
