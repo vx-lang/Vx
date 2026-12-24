@@ -3849,7 +3849,11 @@ impl<'c> MeliorGenerator<'c> {
                 })
             }
             Expr::MemberAccess(ma) => {
-                let mut base_ty = self.infer_ast_type_in(&ma.base, locals)?;
+                // A `let` of a tuple with no type written records no type here, but the checker
+                // put the type of the struct on the field read.
+                let mut base_ty = self
+                    .infer_ast_type_in(&ma.base, locals)
+                    .or_else(|| ma.struct_ty.clone())?;
                 if let syntax::Type::Borrow { inner, .. } = base_ty {
                     base_ty = *inner;
                 }
