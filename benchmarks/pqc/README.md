@@ -51,3 +51,6 @@ stays higher for 10 minutes, `run.sh` stops.
 - [`results/2026-12-24-m4/`](results/2026-12-24-m4/README.md): on an Apple M4, Vx ran at 0.53× the
   speed of libcrux, 0.32× of mlkem-native and 0.97× of libcrux's portable code, as the geometric
   mean over the 9 operations.
+- [`results/2026-12-24-xeon/`](results/2026-12-24-xeon/README.md): on an Intel Xeon 6975P-C in a
+  virtual machine, Vx ran at 0.44× the speed of libcrux with AVX2, 0.16× of mlkem-native and 0.69×
+  of libcrux's portable code.

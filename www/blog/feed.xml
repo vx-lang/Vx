@@ -9,12 +9,12 @@
   <author><name>Aditya Kumar</name></author>
 
   <entry>
-    <title>ML-KEM in Vx is about as fast as libcrux's portable Rust</title>
-    <link href="https://vxlang.org/blog/ml-kem-in-vx-is-about-as-fast-as-libcrux-portable-rust.html"/>
-    <id>https://vxlang.org/blog/ml-kem-in-vx-is-about-as-fast-as-libcrux-portable-rust.html</id>
+    <title>How fast is ML-KEM in Vx?</title>
+    <link href="https://vxlang.org/blog/how-fast-is-ml-kem-in-vx.html"/>
+    <id>https://vxlang.org/blog/how-fast-is-ml-kem-in-vx.html</id>
     <updated>2026-12-24T18:00:00Z</updated>
     <author><name>Aditya Kumar</name></author>
-    <summary>Vx now has ML-KEM, the post-quantum key exchange of FIPS 203, in vx_pqc (#5736, #5740). The compiler proves the range of each coefficient at each step. The code passes all 240 NIST ACVP vectors and the C2SP CCTV vectors for the final standard (#5781). On an Apple M4, ML-KEM-768 decapsulation took 21.11 µs in Vx. The portable Rust code of libcrux-ml-kem 0.0.13 took 20.72 µs (Vx at 0.98× its speed). The C code of mlkem-native v2.1.0 took 13.36 µs (0.63×). With hand-written vector code, libcrux took 11.72 µs (0.56×) and mlkem-native 6.94 µs (0.33×). Over 9 cases, the geometric means were 0.97×, 0.65×, 0.53× and 0.32×. Bounds checks cost Vx at most 3.1%. A profile puts 49% of Vx's time in Keccak and 11% in malloc and free. The data and scripts are in benchmarks/pqc (#5788).</summary>
+    <summary>Vx now has ML-KEM, the post-quantum key exchange of FIPS 203, in vx_pqc (#5736, #5740). The compiler proves the range of each coefficient at each step. The code passes all 240 NIST ACVP vectors and the C2SP CCTV vectors for the final standard (#5781). On an Apple M4, ML-KEM-768 decapsulation took 21.11 µs in Vx. The portable Rust code of libcrux-ml-kem 0.0.13 took 20.72 µs (Vx at 0.98× its speed). The C code of mlkem-native v2.1.0 took 13.36 µs (0.63×). With hand-written vector code, libcrux took 11.72 µs (0.56×) and mlkem-native 6.94 µs (0.33×). Over 9 cases, the geometric means were 0.97×, 0.65×, 0.53× and 0.32×. On an Intel Xeon 6975P-C, they were 0.69×, 0.45×, 0.44× and 0.16×. Vx lost more from the M4 to the Xeon than the other scalar code, and no profile shows why yet. On the M4, bounds checks cost Vx at most 3.1%, and a profile puts 49% of Vx's time in Keccak and 11% in malloc and free. The data and scripts are in benchmarks/pqc (#5788).</summary>
   </entry>
 
   <entry>
