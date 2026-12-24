@@ -6,7 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 // RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
-// CHECK: 2 2 3 1 4 4 4 7
+// CHECK: 2 2 3 1 4 4 4 7 3
 //
 // A `let`, a `for` loop or a closure parameter can make a variable with the name of a parameter.
 // The new variable hides the parameter. An `ensures` that names the parameter is still about the
@@ -77,6 +77,15 @@ ensures return == x {
   return x;
 }
 
+// A `mut` parameter keeps the value that it had when the `let` hid it.
+fn set_then_hidden(mut x : i32) -> i32
+ensures return == x {
+  x = 3i32;
+  let x = 4i32;
+  print(x);
+  return 3i32;
+}
+
 // The compiler checks the body of a generic function at its first call, inside the caller. The
 // caller keeps its own `ensures` after that check.
 fn generic_add_one<T>(x : i32, _t : T) -> i32
@@ -102,6 +111,7 @@ fn main() -> i32 {
   let f = after_a_loop(4i32);
   let g = after_a_closure(4i32);
   let h = calls_a_generic_function(1i32);
-  println!("{} {} {} {} {} {} {} {}", a, b, c, d, e, f, g, h);
+  let i = set_then_hidden(1i32);
+  println!("{} {} {} {} {} {} {} {} {}", a, b, c, d, e, f, g, h, i);
   return 0;
 }

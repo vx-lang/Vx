@@ -282,23 +282,13 @@ fn exit_facts_of_a_loop(invariants: &[Expr], body: &[Statement]) -> Vec<Expr> {
 /// The fact that `place` holds the value of one branch of the `if` value `value`. For
 /// `if c { x } else { y }` it is `(c && place == x) || (!c && place == y)`, and an `else if` nests
 /// the same fact. A condition that the prover cannot read, such as a `bool` variable, stays out.
-/// `rename` gives a hidden parameter its new name.
 ///
-/// `None` when a branch has more than its value, or when a value or a condition calls a function,
-/// names `place`, or is one that the prover cannot model. A branch that moves an owner may set
-/// its moved flag before its value.
-fn one_of_the_branch_values(
-    place: &Expr,
-    value: &Expr,
-    rename: &dyn Fn(&Expr) -> Expr,
-) -> Option<Expr> {
-    use crate::hir::check::raw::expr_mentions;
+/// `None` when a branch has more than its value, or when a value or a condition calls a function
+/// or is one that the prover cannot model. A branch that moves an owner may set its moved flag
+/// before its value.
+fn one_of_the_branch_values(place: &Expr, value: &Expr) -> Option<Expr> {
     use crate::hir::prover::is_modelled;
-    let name = crate::hir::prover::to_source(place)?;
-    let usable = |e: &Expr| {
-        let e = rename(e);
-        (is_modelled(&e) && calls_no_function(&e) && !expr_mentions(&e, &name)).then_some(e)
-    };
+    let usable = |e: &Expr| (is_modelled(e) && calls_no_function(e)).then(|| e.clone());
     let Expr::If(i) = value else {
         return Some(eq(place.clone(), usable(value)?));
     };
@@ -314,8 +304,8 @@ fn one_of_the_branch_values(
         }
         _ => None,
     };
-    let then_fact = one_of_the_branch_values(place, &only_value(&i.then_block)?, rename)?;
-    let else_fact = one_of_the_branch_values(place, &only_value(i.else_block.as_ref()?)?, rename)?;
+    let then_fact = one_of_the_branch_values(place, &only_value(&i.then_block)?)?;
+    let else_fact = one_of_the_branch_values(place, &only_value(i.else_block.as_ref()?)?)?;
     let cond = usable(&i.cond).filter(crate::hir::check::control::is_a_condition);
     let Some(cond) = cond else {
         return Some(logical(then_fact, LogicalOp::Or, else_fact));
@@ -1120,7 +1110,6 @@ impl<'a> TypeChecker<'a> {
             matches!(expr, Expr::Transfer(_)) || self.view_of(expr, &ty).is_some();
         let context = format!("variable '{}'", name);
         let prepared_view = self.prepare_view(expr, ty_ann.as_ref().unwrap_or(&ty), *_is_mut, span);
-        let hidden_before = self.consteval.hidden_parameters.len();
         // The value reads each name before this `let` declares its own: in `let y = y + 1`, the
         // `y` on the right is the old `y`.
         let read = self.with_local_ids(crate::syntax::bare_unsafe_value(expr).clone());
@@ -1319,20 +1308,14 @@ impl<'a> TypeChecker<'a> {
         // an unlowerable fact and every bound written against `n` would be unprovable
         // (Vx#353). An `unsafe` block holding only a value is that value.
         let value = self.fold_raw_extent(&read);
-        // When this `let` hid a parameter, the value names the parameter by its new name.
-        let rename = |e: &Expr| match self.consteval.hidden_parameters.get(hidden_before) {
-            Some(hidden) => hidden.with_new_names(e),
-            None => e.clone(),
-        };
         // `let v = if c { x } else { y }` gives `(c && v == x) || (!c && v == y)`.
         let branch_fact = match &value {
             Expr::If(_) => {
                 let place = Expr::Identifier(IdentifierExpr::new(name.clone(), Span::default()));
-                one_of_the_branch_values(&place, &value, &rename)
+                one_of_the_branch_values(&place, &value)
             }
             _ => None,
         };
-        let value = rename(&value);
         // Each change of a `let mut` ends its facts. Its fact must be one that the prover can
         // model, so that no new program warns. The `ensures` facts of a call are always ones that
         // it can model.
