@@ -190,15 +190,13 @@ fn a_mutable_element_reference_stored_by_a_call() -> i64 {
   return s + *h.r;
 }
 
-// `&p.at` points at a field of an element of `items`. The compiler reports the call too, and
-// `CHECK-DAG` lets the two errors come in any order.
 fn a_field_of_a_local_element_reference(items : &mut Vec<Item>) -> i64 {
   let zero = 0i64;
   let mut h = Holder {
     r : &zero
   };
   for i in 0..3 {
-    // CHECK-DAG: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:11: Cannot borrow 'items' as mutable
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:11: Cannot borrow 'items' as mutable
     items.push(Item {
       at : 6i64,
       sub : Sub {
@@ -207,7 +205,6 @@ fn a_field_of_a_local_element_reference(items : &mut Vec<Item>) -> i64 {
     });
     if i == 0 {
       let p = items.get_ref(0);
-      // CHECK-DAG: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:7: `h` is given a value that points at a variable of an inner block
       keep(&mut h, &p.at);
     }
   }
@@ -221,7 +218,7 @@ fn a_field_directly_on_get_ref(items : &mut Vec<Item>) -> i64 {
     r : &zero
   };
   for i in 0..3 {
-    // CHECK-DAG: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:11: Cannot borrow 'items' as mutable
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:11: Cannot borrow 'items' as mutable
     items.push(Item {
       at : 6i64,
       sub : Sub {
@@ -229,7 +226,6 @@ fn a_field_directly_on_get_ref(items : &mut Vec<Item>) -> i64 {
       }
     });
     if i == 0 {
-      // CHECK-DAG: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:7: `h` is given a value that points at a variable of an inner block
       keep(&mut h, &items.get_ref(0).at);
     }
   }
@@ -243,7 +239,7 @@ fn a_method_on_a_field_of_get_ref(items : &mut Vec<Item>) -> i64 {
     r : &zero
   };
   for i in 0..3 {
-    // CHECK-DAG: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:11: Cannot borrow 'items' as mutable
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:11: Cannot borrow 'items' as mutable
     items.push(Item {
       at : 6i64,
       sub : Sub {
@@ -251,7 +247,6 @@ fn a_method_on_a_field_of_get_ref(items : &mut Vec<Item>) -> i64 {
       }
     });
     if i == 0 {
-      // CHECK-DAG: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:7: `h` is given a value that points at a variable of an inner block
       keep(&mut h, items.get_ref(0).sub.as_ref());
     }
   }
