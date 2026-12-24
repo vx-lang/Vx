@@ -1319,8 +1319,13 @@ impl<'a> TypeChecker<'a> {
             // integer variable keeps its facts under a new name. Then one pass over the facts
             // ends the other facts about every variable of the scope.
             if !vars.is_empty() {
-                self.rename_the_integers_of_a_scope(vars.iter().map(|(n, v)| (n, &v.ty.0)));
-                self.forget_value_facts_naming_any(|n| vars.contains_key(n));
+                let var = |name: &crate::symbol::Symbol, v: &ScopeVar| crate::hir::prover::Var {
+                    name: name.clone(),
+                    local: Some(v.local),
+                };
+                self.rename_the_integers_of_a_scope(vars.iter().map(|(n, v)| (var(n, v), &v.ty.0)));
+                let ending: Vec<_> = vars.iter().map(|(n, v)| var(n, v)).collect();
+                self.forget_value_facts_about_vars(&ending);
             }
             declared_here = Rc::try_unwrap(vars).map_or_else(
                 |vars| vars.keys().cloned().collect(),
@@ -1595,6 +1600,14 @@ impl<'a> TypeChecker<'a> {
     /// The local that `name` is in the innermost scope that declares it.
     pub(crate) fn local_of(&self, name: &str) -> Option<crate::syntax::LocalId> {
         Some(self.scopes.iter().rev().find_map(|s| s.get(name))?.local)
+    }
+
+    /// The variable `name` here, for the prover.
+    pub(crate) fn var(&self, name: &crate::symbol::Symbol) -> crate::hir::prover::Var {
+        crate::hir::prover::Var {
+            name: name.clone(),
+            local: self.local_of(name),
+        }
     }
 
     /// `e` for the prover: each name in it with no ID gets the local that the name is here. A

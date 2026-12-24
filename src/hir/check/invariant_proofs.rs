@@ -893,7 +893,10 @@ fn const_parameter_value(decl: &StructDecl, param: usize, args: &[Type]) -> Expr
 
 /// `clause` with each field `self.f` replaced by the value of `f` in a struct literal.
 fn replace_fields(clause: &Expr, fields: &[(crate::symbol::Symbol, Expr)]) -> Expr {
-    let this: crate::symbol::Symbol = "self".into();
+    let this = crate::hir::prover::Var {
+        name: "self".into(),
+        local: None,
+    };
     fields.iter().fold(clause.clone(), |clause, (f, e)| {
         crate::hir::check::raw::substitute_field(&clause, &this, std::slice::from_ref(f), e)
     })

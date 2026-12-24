@@ -1806,11 +1806,51 @@ pub fn substitute_names(
     e: &Expr,
     names: &std::collections::HashMap<crate::symbol::Symbol, Expr>,
 ) -> Expr {
-    let sub = |x: &Expr| Box::new(substitute_names(x, names));
+    substitute_by(e, &|id| names.get(&id.name).cloned())
+}
+
+/// A variable that a fact names: a name, and the local that it is. A `Var` with no local is
+/// each variable of its name, as a parameter in the contract of a callee is.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct Var {
+    pub name: crate::symbol::Symbol,
+    pub local: Option<LocalId>,
+}
+
+impl Var {
+    pub(crate) fn of(id: &IdentifierExpr) -> Var {
+        Var {
+            name: id.name.clone(),
+            local: id.local,
+        }
+    }
+
+    /// Whether `other`, a variable that a fact names, is this variable.
+    pub(crate) fn is(&self, other: &Var) -> bool {
+        other.name == self.name && (self.local.is_none() || other.local == self.local)
+    }
+
+    pub(crate) fn names(&self, id: &IdentifierExpr) -> bool {
+        id.name == self.name && (self.local.is_none() || id.local == self.local)
+    }
+}
+
+/// `e` with the expression of each variable of `vars` in place of the variable.
+pub(crate) fn substitute_vars(e: &Expr, vars: &[(Var, Expr)]) -> Expr {
+    substitute_by(e, &|id| {
+        (vars.iter())
+            .find(|(v, _)| v.names(id))
+            .map(|(_, with)| with.clone())
+    })
+}
+
+/// `e` with `with(id)` in place of each name `id` for which it gives an expression.
+fn substitute_by(e: &Expr, with: &dyn Fn(&IdentifierExpr) -> Option<Expr>) -> Expr {
+    let sub = |x: &Expr| Box::new(substitute_by(x, with));
     // Each expression is built from its new parts. A clone of the expression first would copy
     // its whole subtree at every level.
     match e {
-        Expr::Identifier(id) => names.get(&id.name).cloned().unwrap_or_else(|| e.clone()),
+        Expr::Identifier(id) => with(id).unwrap_or_else(|| e.clone()),
         Expr::BinaryOp(b) => Expr::BinaryOp(BinaryOpExpr {
             lhs: sub(&b.lhs),
             op: b.op.clone(),

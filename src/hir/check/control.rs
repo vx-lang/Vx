@@ -3200,8 +3200,11 @@ fn join_facts_of_branches(
     if either.iter().all(|facts| !facts.is_empty()) {
         let mut links = Vec::new();
         for (place, before) in changed_places {
-            let root = place.root.as_ref();
-            if !either.iter().flatten().any(|fact| fact.mentions(root)) {
+            if !either
+                .iter()
+                .flatten()
+                .any(|fact| fact.mentions_var(&place.root))
+            {
                 continue;
             }
             let place_expr = old_values.place_of(&before).clone();
@@ -3236,7 +3239,7 @@ fn join_facts_of_branches(
                 }
             };
             for fact in either.iter_mut().flatten() {
-                if fact.mentions(root) {
+                if fact.mentions_var(&place.root) {
                     *fact = Fact::new(place.replace_in(fact, &after));
                 }
             }
