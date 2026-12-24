@@ -1,14 +1,15 @@
-//===- shared_and_unique_cannot_be_built_outside_their_file.vx - Vx Lean frontend -*- Vx -*-===//
+//===- shared_unique_and_empty_cell_cannot_be_built_outside_their_file.vx -*- Vx -*-===//
 //
 // Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
 // See LICENSE for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// The fields of `Shared` and `Unique` are private, so only `shared.vx` can build one or read its
-// block. Otherwise safe code could copy the block of a `Shared` into a second owner and leave the
-// count at 1. Then both drops would free the block. A copy into a `Unique` would give `&mut` to a
-// value that others share.
+// The fields of `Shared`, `Unique` and `EmptyCell` are private, so only `shared.vx` can build one
+// or read its block. Otherwise safe code could copy the block of a `Shared` into a second owner and
+// leave the count at 1. Then both drops would free the block. A copy into a `Unique` would give
+// `&mut` to a value that others share. A copy into an `EmptyCell` would let `fill_or_new` write
+// over a value that others use.
 import core::marker;
 import lean_trusted::shared;
 
@@ -20,9 +21,14 @@ fn main() -> i32 {
   let c = Unique<i64> {
     block : a.block, value : PhantomData<i64> {}
   };
+  let d = EmptyCell<i64> {
+    block : a.block, value : PhantomData<i64> {}
+  };
   println!("{} {}", b.count(), *c.get());
+  drop(d);
   return 0;
 }
 
 // ERROR: this struct literal sets the field `block` of `Shared`. The field is private in `shared.vx`
 // ERROR: this struct literal sets the field `block` of `Unique`. The field is private in `shared.vx`
+// ERROR: this struct literal sets the field `block` of `EmptyCell`. The field is private in `shared.vx`

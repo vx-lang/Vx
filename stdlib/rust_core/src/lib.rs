@@ -19,6 +19,7 @@ pub mod entropy;
 pub mod env;
 pub mod ffi;
 pub mod io;
+pub mod lean_allocations;
 pub mod net;
 pub mod process;
 pub mod simd;
