@@ -19,7 +19,7 @@
 // - `Unique::into_value`, and a `Shared` inside a `Shared`.
 // - `take_or_clone` and `fill_or_new`. With one owner, the new value goes in the old block, and
 //   no block is allocated. With two owners, the value is cloned, and a new block is allocated. A
-//   dropped `EmptyCell` frees its block and drops no value.
+//   dropped `EmptyCell` frees its block and drops no value. At the end, every block is freed.
 import core::option;
 import core::ptr;
 import core::result;
@@ -190,6 +190,7 @@ impl Drop for Pair {
 }
 
 fn take_and_fill() -> void {
+  let live_before = live_cell_count();
   let a = Shared<Pair>::new(Pair {
     id : 8, other : 80
   });
@@ -224,6 +225,7 @@ fn take_and_fill() -> void {
   drop(taken_last.cell);
   println!("empty cell dropped, value {}", last.id);
   drop(last);
+  println!("cells not freed: {}", live_cell_count() - live_before);
   println!("end of take_and_fill");
 }
 
@@ -270,4 +272,5 @@ fn main() -> i32 {
 // EXPECT: drop pair 9
 // EXPECT: empty cell dropped, value 11
 // EXPECT: drop pair 11
+// EXPECT: cells not freed: 0
 // EXPECT: end of take_and_fill

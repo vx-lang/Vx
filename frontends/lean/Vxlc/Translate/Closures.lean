@@ -25,6 +25,7 @@ writes in C, such as `UInt64.add 5`, goes through a generated function that call
 arguments (`wrapperFor`).
 -/
 import Vxlc.Translate.Dyn
+import Vxlc.Translate.Ownership
 
 namespace Vxlc.Translate
 open Lean Lean.Compiler.LCNF
@@ -145,22 +146,35 @@ private def retStmts (hasValue : Bool) (value : VxExpr) : List Stmt :=
 data. -/
 private def applyArm (fn : Name) (c : ClosureType) (l : VariantLayout) (arg : Option VxExpr)
     (hasValue : Bool) : TransM (Pattern × List Stmt) := do
+  let n := l.variant.captured
+  let full := n + 1 == l.decl.params.size
+  -- For a call of the function: true for each held value that the function borrows. `apply`
+  -- then gives it a reference, and drops the value after the call.
+  let borrows ← if full then borrowedParams l.variant.target else pure #[]
+  let mut heldBorrows := #[]
+  for (i, p) in (List.range n).zip (l.decl.params.extract 0 n).toList do
+    if (← lowerType l.variant.target p.type).isSome then
+      heldBorrows := heldBorrows.push (borrows.getD i false)
   let (pats, held) ← match l.box with
-    | none => pure (l.fields.toList.map (Pattern.bind ·.1), l.fields.toList.map (Vxlc.IR.Expr.var ·.1))
+    | none =>
+      let reads := (l.fields.zip heldBorrows).toList.map fun ((f, _), b) =>
+        if b then Vxlc.IR.Expr.ref false (.var f) else .var f
+      pure (l.fields.toList.map (Pattern.bind ·.1), reads)
     | some _ =>
       let cell ← ident "cell"
       let get := Vxlc.IR.Expr.methodCall (.var cell) (← ident "get") []
-      let reads ← l.fields.toList.mapM fun (f, ty) => do
+      let reads ← (l.fields.zip heldBorrows).toList.mapM fun ((f, ty), b) => do
+        if b then return Vxlc.IR.Expr.ref false (.field get f)
         if ← needsClone ty then return Vxlc.IR.Expr.methodCall (.field get f) (← ident "clone") []
         else return .field get f
       pure ([Pattern.bind cell], reads)
-  let n := l.variant.captured
   let some p := l.decl.params[n]?
     | throwError s!"vxlc: a closure of {l.variant.target} holds all its arguments. This is a bug \
         in vxlc."
   let arg ← arg.mapM fun a => convert fn a c.dom p.type
+  let arg := arg.map fun a => if borrows.getD n false then Vxlc.IR.Expr.ref false a else a
   let values := held ++ arg.toList
-  let body ← if n + 1 == l.decl.params.size then do
+  let body ← if full then do
       let ret := resultAfter l.decl.type l.decl.params.size
       let call := Vxlc.IR.Expr.call l.name values
       pure (retStmts hasValue (← if hasValue then convert fn call ret c.cod else pure call))

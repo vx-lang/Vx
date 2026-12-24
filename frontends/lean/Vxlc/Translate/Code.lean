@@ -24,8 +24,17 @@ Translates the body of one Lean function, in Lean's compiled form, into Vx state
     each join point that is a state has a variant, which holds its arguments. A tail call or a
     jump sets the state and continues the loop. A group of two or more functions becomes one
     function `loop_<f>`, and each function of the group calls it.
-- A `Nat` or an `Int` that the code uses as a value is cloned, because the code may use the
-  variable again. A function of `lean_core` takes it by reference instead.
+- Ownership, for a value whose type needs `clone()`, such as a list or a `Nat`:
+  - The last use of an owned value moves it. Each earlier use clones it, which adds a reference.
+  - A value that no later code uses is dropped at once, with `core::mem::drop`. Vx would drop it
+    at the end of its block, and then a cell would have two owners when the code wants to reuse
+    it.
+  - A parameter that the function only reads is borrowed (`Ownership.lean`), and has the type
+    `&T`. A field of a borrowed value is borrowed too. A function of `lean_core` takes a `Nat`
+    or an `Int` by reference.
+  - A `cases` that takes apart a cell that no later code uses moves its fields out
+    (`Shared::take_or_clone`). When the branch builds a cell of the same constructor and type,
+    the first such cell on each path fills the old block (`fill_or_new`).
 - A function that Lean writes in C becomes a call of its `lean_core` function, from
   `Extern/InitTable.lean`.
 - A call with fewer arguments than the function takes is a closure: a value of a closure enum
@@ -58,6 +67,15 @@ structure JoinPoint where
   passed : Array Bool
   /-- The Lean type of each parameter of the join point. -/
   paramTypes : Array Expr
+
+/-- The block of a cell that the code took apart, which a new cell of the same constructor and
+type can use. -/
+structure EmptyCellVar where
+  ctor : Name
+  /-- The Lean type of the value that held the cell, such as `List UInt64`. -/
+  ty : Expr
+  /-- The Vx variable that holds the `EmptyCell`. -/
+  name : VxIdent
 
 /-- What a variable of the Lean code is in the Vx code. -/
 inductive Var where
@@ -104,6 +122,16 @@ structure FnState where
   holds, and its arm of the `match`. -/
   stateVariants : Array (VxIdent × List Ty) := #[]
   stateArms : Array (Pattern × List Stmt) := #[]
+  /-- The variables that own a value that needs `clone()`, and that the code did not move yet.
+  When no later code uses one, vxlc drops it. -/
+  owned : Std.HashSet FVarId := {}
+  /-- For the statement that vxlc translates now: the uses of each variable in it that are not
+  translated yet. The last use can move the value. -/
+  pending : Std.HashMap FVarId Nat := {}
+  /-- The variables that the code after the current statement uses. -/
+  liveAfter : Std.HashSet FVarId := {}
+  /-- The empty cells that this path of the code can fill (`Shared::take_or_clone`). -/
+  cells : Array EmptyCellVar := #[]
 
 abbrev FnM := StateRefT FnState TransM
 
@@ -118,17 +146,30 @@ private def freshLocal : FnM VxIdent := do
 private def setVar (x : FVarId) (v : Var) : FnM Unit :=
   modify fun s => { s with vars := s.vars.insert x v }
 
-/-- Bind the Lean variable `x` of type `ty`. Returns its Vx name, or `none` when it has no data at
-run time. -/
-private def bindParam (x : FVarId) (ty : Expr) : FnM (Option (VxIdent × Ty)) := do
+/-- Bind the Lean variable `x` of type `ty`. Returns its Vx name and type, or `none` when it has
+no data at run time. When `borrowed` is true, the Vx variable is a reference `&T`. Otherwise it
+owns its value. -/
+private def bindParam (x : FVarId) (ty : Expr) (borrowed : Bool := false) :
+    FnM (Option (VxIdent × Ty)) := do
   modify fun s => { s with leanTypes := s.leanTypes.insert x ty }
   match ← lowerType (← get).fn ty with
   | none => setVar x (.val .erased); return none
   | some vxTy =>
     let name ← freshLocal
+    let vxTy := if borrowed then .ref false vxTy else vxTy
     setVar x (.val (.rt (.var name) vxTy))
     modify fun s => { s with locals := s.locals.insert x (name, vxTy) }
+    if ← needsClone vxTy then modify fun s => { s with owned := s.owned.insert x }
     return some (name, vxTy)
+
+/-- `e.clone()`. -/
+private def cloneOf (e : VxExpr) : FnM VxExpr := do
+  return .methodCall e (← ident "clone") []
+
+/-- `core::mem::drop(x)`. -/
+private def dropStmt (name : VxIdent) : FnM Stmt := do
+  modifyThe State fun s => { s with dropUsed := true }
+  return .expr (.call (← ident "drop") [.var name])
 
 private def getVar (x : FVarId) : FnM Var := do
   match (← get).vars.get? x with
@@ -167,12 +208,50 @@ private def rtExpr (v : Val) : FnM VxExpr := do
   | .nat _ (some name) => pure (.var name)
   | .nat n none => natLit n
 
-/-- The Vx value of a variable that the code uses as a value: a clone for a `Nat` or an `Int`. -/
-private def ownedExpr (v : Val) : FnM VxExpr := do
+/-- The value of the variable `x` (whose value is `v`) at a place that takes the value: a move at
+the last use of an owned value, and a clone at any other use. A borrowed variable is always
+cloned. A use that `startStatement` did not count is cloned. -/
+private def ownedUse (x : FVarId) (v : Val) : FnM VxExpr := do
+  let take (e : VxExpr) : FnM VxExpr := do
+    let st ← get
+    let some n := st.pending[x]? | cloneOf e
+    let left := n - 1
+    modify fun s => { s with pending := s.pending.insert x left }
+    if left == 0 && !st.liveAfter.contains x && st.owned.contains x then
+      modify fun s => { s with owned := s.owned.erase x }
+      return e
+    cloneOf e
   match v with
-  | .rt e ty _ => if ← needsClone ty then return .methodCall e (← ident "clone") [] else return e
-  | .nat _ (some name) => return .methodCall (.var name) (← ident "clone") []
+  | .rt e (.ref _ _) _ => cloneOf e
+  -- A value that is not a variable, such as `List::nil`, is built at each use.
+  | .rt (.var n) ty _ => if ← needsClone ty then take (.var n) else return .var n
+  | .rt e _ _ => return e
+  | .nat _ (some name) => take (.var name)
   | _ => rtExpr v
+
+/-- The value `v` at a place that only reads it, such as a parameter of type `&Nat`: the
+reference of a borrowed variable, and `&e` otherwise. The value stays where it is. -/
+private def borrowUse (v : Val) : FnM VxExpr := do
+  match v with
+  | .rt e (.ref _ _) _ => return e
+  | _ => return .ref false (← rtExpr v)
+
+/-- The number of times that the value `v` names each variable. -/
+private def countUses (v : LetValue .pure) : Std.HashMap FVarId Nat :=
+  let add (m : Std.HashMap FVarId Nat) (x : FVarId) := m.insert x (m.getD x 0 + 1)
+  let args (as : Array (Arg .pure)) (m : Std.HashMap FVarId Nat) :=
+    as.foldl (fun m a => match a with | .fvar x => add m x | _ => m) m
+  match v with
+  | .const _ _ as => args as {}
+  | .fvar f as => args as (add {} f)
+  | .proj _ _ x => add {} x
+  | _ => {}
+
+/-- Get ready to translate one statement, which uses each variable as often as `uses` says.
+`live` holds the variables that the code after the statement uses. -/
+private def startStatement (uses : Std.HashMap FVarId Nat) (live : Std.HashSet FVarId) :
+    FnM Unit :=
+  modify fun s => { s with pending := uses, liveAfter := live }
 
 /-- `e` of type `ty` as a value of its own: a clone when the type is not `Copy`. For a field read,
 which must not move the field out. -/
@@ -192,8 +271,17 @@ private def valueAt (a : Arg .pure) (dst : Expr) : FnM VxExpr := do
   let v ← argVal a
   match a, v with
   | _, .erased => if isDynVal dst then dynErased fn else rtExpr v
-  | .fvar x, _ => convert fn (← ownedExpr v) (← leanTypeOf x) dst
-  | _, _ => ownedExpr v
+  | .fvar x, _ => convert fn (← ownedUse x v) (← leanTypeOf x) dst
+  | _, _ => rtExpr v
+
+/-- The value of `a` for a parameter of Lean type `dst` that the callee borrows. A value that
+needs a conversion is converted, and the callee gets a reference to the result. -/
+private def borrowAt (a : Arg .pure) (dst : Expr) : FnM VxExpr := do
+  let v ← argVal a
+  if let .fvar x := a then
+    let lt ← leanTypeOf x
+    if lt != dst && (hasDynVal lt || hasDynVal dst) then return .ref false (← valueAt a dst)
+  borrowUse v
 
 /-- The arguments of a call to `callee`, without those for parameters that have no data at run
 time. -/
@@ -202,10 +290,11 @@ private def callArgs (callee : Name) (params : Array (Param .pure)) (args : Arra
   if args.size != params.size then
     fnFail s!"it calls {callee} with {args.size} arguments, but {callee} takes {params.size}. \
       Partial application comes later."
+  let borrows ← borrowedParams callee
   let mut out := #[]
-  for (p, a) in params.zip args do
+  for (i, p, a) in (List.range params.size).zip (params.zip args).toList do
     if (← lowerType callee p.type).isSome then
-      out := out.push (← valueAt a p.type)
+      out := out.push (← if borrows.getD i false then borrowAt a p.type else valueAt a p.type)
   return out.toList
 
 /-- The value of a constructor of a struct or an enum that vxlc declares. `ty` is the Lean type
@@ -241,8 +330,17 @@ private partial def ctorValue (ctor : Name) (info : ConstructorVal) (ty : Expr)
       let mut values := #[]
       for ((f, a), lt) in (names.zip fieldArgs).zip fieldTypes do
         if let some f := f then values := values.push (f, ← valueAt a lt)
-      let cell := Vxlc.IR.Expr.assocCall (.named (← ident "Shared") [.named box []])
-        (← ident "new") [.structLit box values.toList]
+      let value := Vxlc.IR.Expr.structLit box values.toList
+      -- The first cell of this constructor and type on this path fills an empty cell.
+      let cells := (← get).cells
+      let found := (cells.findIdx? fun e => e.ctor == ctor && e.ty == ty).bind fun i =>
+        cells[i]?.map (i, ·)
+      let cell ← match found with
+        | some (i, e) =>
+          modify fun s => { s with cells := cells.eraseIdx! i }
+          pure (Vxlc.IR.Expr.call (← ident "fill_or_new") [.var e.name, value])
+        | none => pure (Vxlc.IR.Expr.assocCall (.named (← ident "Shared") [.named box []])
+            (← ident "new") [value])
       return .rt (.variant name [] c.variant [cell]) (.named name [])
 
 /-- The Lean types of the fields of the constructor `ctor` in a value of type `t`. -/
@@ -280,10 +378,10 @@ private def externCall (callee : Name) (params : Array (Param .pure)) (resultTy 
   let mut out := #[]
   for (kind, v) in row.params.zip vals.toList do
     let e ← rtExpr v
-    out := out.push <| match kind, v with
-      | .nat, _ | .int, _ => Vxlc.IR.Expr.ref false e
-      | .num t, .rt _ ty _ => if ty == .int t then e else .cast e (.int t)
-      | _, _ => e
+    out := out.push <| ← match kind, v with
+      | .nat, _ | .int, _ => borrowUse v
+      | .num t, .rt _ ty _ => pure (if ty == .int t then e else .cast e (.int t))
+      | _, _ => pure e
   useRuntime row.module
   let call := Vxlc.IR.Expr.call (← ident row.vxName) out.toList
   let some ty ← lowerType fn resultTy
@@ -395,7 +493,9 @@ private def letValue (v : LetValue .pure) (ty : Expr) : FnM Val := do
       let lt ← leanTypeOf x
       if lt == pt || !(hasDynVal lt) then return v
       let some vty ← lowerType fn pt | return v
-      return .rt (← convert fn (← ownedExpr v) lt pt) vty
+      -- A clone: when `lowerOp` cannot translate the operation, the call below uses `x` again.
+      let .rt e ety _ := v | return v
+      return .rt (← convert fn (← copyOf e ety) lt pt) vty
     if let some val ← lowerOp fn n vals then
       if let .rt e _ _ := val then
         if isDynVal ty && isConcrete opRet && !isDynVal opRet then
@@ -422,7 +522,7 @@ private def letValue (v : LetValue .pure) (ty : Expr) : FnM Val := do
         return .rt (← convert fn call retLean ty) vty
       return .rt call rty
     | none => return .erased
-  | .fvar f args => applyClosure (← ownedExpr (← argVal (.fvar f))) (← leanTypeOf f) args ty
+  | .fvar f args => applyClosure (← ownedUse f (← argVal (.fvar f))) (← leanTypeOf f) args ty
 
 /-- The type of the value that `IO.println` prints in `main`, from the function that Lean made
 for that type. Lean's form after `mono` writes `Int8` as `UInt8`, but the earlier form does not. -/
@@ -442,10 +542,10 @@ private def printStmt (t : Name) (v : Val) : FnM Stmt := do
     | ``UInt8 | ``UInt16 | ``UInt32 | ``UInt64 | ``USize | ``Bool => pure e
     | ``Nat => do
       useRuntime "nat"
-      pure (Vxlc.IR.Expr.call (← ident "nat_repr") [.ref false e])
+      pure (Vxlc.IR.Expr.call (← ident "nat_repr") [← borrowUse v])
     | ``Int => do
       useRuntime "int"
-      pure (Vxlc.IR.Expr.call (← ident "int_repr") [.ref false e])
+      pure (Vxlc.IR.Expr.call (← ident "int_repr") [← borrowUse v])
     | _ =>
       match intFamilies.find? (·.lean == t) with
       | some { signed := some s, .. } => pure (Vxlc.IR.Expr.cast e (.int s))
@@ -479,6 +579,43 @@ private partial def usedVars (c : Code .pure) : FnM (Std.HashSet FVarId) := do
   | .return x => used := used.insert x
   | .unreach _ => pure ()
   return used
+
+/-- Drop each owned variable that `rest` does not use, and each empty cell that `rest` cannot
+fill. vxlc calls it after each statement and at the start of each branch, so that a value is
+freed where Lean frees it, not at the end of the Vx block. -/
+private def dropDead (rest : Code .pure) : FnM (List Stmt) := do
+  let live ← usedVars rest
+  let st ← get
+  let mut names := #[]
+  for x in st.owned do
+    if live.contains x then continue
+    let some (name, _) := st.locals[x]?
+      | throwError s!"vxlc: a variable of {st.fn} has no Vx name. This is a bug in vxlc."
+    names := names.push name
+    modify fun s => { s with owned := s.owned.erase x }
+  let mut stmts := #[]
+  for name in names.qsort (·.name < ·.name) do stmts := stmts.push (← dropStmt name)
+  let mut kept := #[]
+  for c in st.cells do
+    if ← buildsCtor c.ctor c.ty rest then kept := kept.push c
+    else stmts := stmts.push (← dropStmt c.name)
+  modify fun s => { s with cells := kept }
+  return stmts.toList
+
+/-- True when the constructor `ctor` of the Lean type `ty` holds no data at run time, such as
+`List.nil`. -/
+private def isDataless (ty : Expr) (ctor : Name) : FnM Bool := do
+  match ← typeDecl (← get).fn ty with
+  | .enum _ ctors => return ctors.any fun c => c.ctor == ctor && c.boxed.isNone && c.fields.all (·.isNone)
+  | .struct .. => return false
+
+/-- Run `act` for one branch of the code, and then forget what it changed of the owned variables
+and the empty cells. Each branch moves and drops its own values. -/
+private def inBranch (act : FnM α) : FnM α := do
+  let st ← get
+  let out ← act
+  modify fun s => { s with owned := st.owned, cells := st.cells }
+  return out
 
 /-- True when `e` reads no variable, such as a `Nat` literal made of calls. -/
 private partial def readsNoVariable : VxExpr → Bool
@@ -569,18 +706,22 @@ partial def lowerCode (scope : Array FVarId) (c : Code .pure) : FnM (List Stmt) 
           let some (Arg.fvar x) := args[0]? | fnFail s!"it calls {n} without a value to print."
           let stmt ← printStmt (← printedType n) (← argVal (.fvar x))
           setVar d.fvarId .ioResult
-          return stmt :: (← lowerCode scope k)
+          return stmt :: (← dropDead k) ++ (← lowerCode scope k)
     if let some (n, args) := tailCall? d k then
       -- A partial application of a function of the group is a closure, not a tail call.
       let full := (← peekDecl? n).any (·.params.size == args.size)
-      if (← get).group.contains n && full then return ← lowerTailCall n args
+      if (← get).group.contains n && full then
+        startStatement (countUses d.value) {}
+        return ← lowerTailCall n args
     modify fun s => { s with leanTypes := s.leanTypes.insert d.fvarId d.type }
+    startStatement (countUses d.value) (← usedVars k)
     match ← letValue d.value d.type with
     | .rt e ty known =>
       let name ← freshLocal
       setVar d.fvarId (.val (.rt (.var name) ty known))
       modify fun s => { s with locals := s.locals.insert d.fvarId (name, ty) }
-      return .letDecl false name ty e :: (← lowerCode (scope.push d.fvarId) k)
+      if ← needsClone ty then modify fun s => { s with owned := s.owned.insert d.fvarId }
+      return .letDecl false name ty e :: (← dropDead k) ++ (← lowerCode (scope.push d.fvarId) k)
     | .nat n none =>
       if n < 2 ^ 64 then
         setVar d.fvarId (.val (.nat n))
@@ -590,19 +731,33 @@ partial def lowerCode (scope : Array FVarId) (c : Code .pure) : FnM (List Stmt) 
       let some ty ← lowerType (← get).fn (.const ``Nat [])
         | throwError "vxlc: Nat has no Vx type. This is a bug in vxlc."
       setVar d.fvarId (.val (.nat n (some name)))
-      modify fun s => { s with locals := s.locals.insert d.fvarId (name, ty) }
-      return .letDecl false name ty (← natLit n) :: (← lowerCode (scope.push d.fvarId) k)
+      modify fun s => { s with locals := s.locals.insert d.fvarId (name, ty),
+                               owned := s.owned.insert d.fvarId }
+      return .letDecl false name ty (← natLit n) :: (← dropDead k) ++
+        (← lowerCode (scope.push d.fvarId) k)
     | v =>
       setVar d.fvarId (.val v)
-      lowerCode scope k
+      return (← dropDead k) ++ (← lowerCode scope k)
   | .jp d k =>
     lowerJoinPoint scope d
     lowerCode scope k
   | .jmp j args =>
     let some jp := (← get).joinPoints.get? j
       | throwError s!"vxlc: a jump in {(← get).fn} has no join point. This is a bug in vxlc."
+    let mut uses : Std.HashMap FVarId Nat := {}
+    for x in jp.captured ++ (args.filterMap fun | .fvar x => some x | _ => none) do
+      uses := uses.insert x (uses.getD x 0 + 1)
+    startStatement uses {}
     let mut values := #[]
-    for x in jp.captured do values := values.push (← ownedExpr (← argVal (.fvar x)))
+    for x in jp.captured do
+      -- A borrowed variable stays borrowed in the helper function.
+      values := values.push <| ← match ← argVal (.fvar x) with
+        | .rt e (.ref _ _) _ =>
+          if jp.isState then
+            throwError s!"vxlc: a state of the loop of {(← get).fn} holds a borrowed value. This \
+              is a bug in vxlc."
+          pure e
+        | v => ownedUse x v
     for ((keep, a), t) in (jp.passed.zip args).zip jp.paramTypes do
       if keep then values := values.push (← valueAt a t)
     if jp.isState then return ← setState jp.helper values.toList
@@ -610,8 +765,9 @@ partial def lowerCode (scope : Array FVarId) (c : Code .pure) : FnM (List Stmt) 
     return [← returnStmt call]
   | .cases cs => lowerCases scope cs
   | .return x =>
+    startStatement (({} : Std.HashMap FVarId Nat).insert x 1) {}
     match ← getVar x with
-    | .ioResult => return [.ret (some (.lit (.int (← exitCode 0))))]
+    | .ioResult => return (← countStmt) ++ [.ret (some (.lit (.int (← exitCode 0))))]
     | .val .erased =>
       if (← get).ret.isSome then fnFail "it returns an erased value where Vx needs one."
       return [.ret none]
@@ -632,6 +788,17 @@ where
   returnStmt (call : VxExpr) : FnM Stmt := do
     if (← get).ret.isSome || (← get).isMain then return .ret (some call)
     return .expr call
+  /-- At the end of `main` with `--count-allocations`: print the number of allocated cells, and
+  the number of cells that are not freed yet, to standard error, for the test runner. -/
+  countStmt : FnM (List Stmt) := do
+    unless (← get).isMain && (← getThe State).countAllocations do return []
+    useTrusted "shared"
+    let some text := Text.ofString? "vxlc allocations: "
+      | throwError "vxlc: the text of the allocation count is not valid. This is a bug in vxlc."
+    let some live := Text.ofString? ", live: "
+      | throwError "vxlc: the text of the allocation count is not valid. This is a bug in vxlc."
+    return [.print .stderr true [.text text, .value (.call (← ident "allocation_count") []),
+      .text live, .value (.call (← ident "live_cell_count") [])]]
 
 /-- Make the join point `d` a state of the loop or a helper function, and remember it for the
 jumps to it. -/
@@ -651,6 +818,11 @@ partial def lowerJoinPoint (scope : Array FVarId) (d : FunDecl .pure) : FnM Unit
     let some (name, ty) := (← get).locals.get? x
       | throwError s!"vxlc: a variable of {st.fn} has no Vx type. This is a bug in vxlc."
     params := params.push { name, ty : VxParam }
+  -- The body owns the captured values that the code here owns, and its own parameters. It
+  -- cannot fill an empty cell of the code here.
+  modify fun s => { s with owned := captured.foldl (init := {}) fun acc x =>
+                             if st.owned.contains x then acc.insert x else acc,
+                           cells := #[] }
   let mut passed := #[]
   let mut inner := captured
   for p in d.params do
@@ -661,7 +833,7 @@ partial def lowerJoinPoint (scope : Array FVarId) (d : FunDecl .pure) : FnM Unit
       inner := inner.push p.fvarId
     | none => passed := passed.push false
   if isState then
-    let body ← lowerCode inner d.value
+    let body := (← dropDead d.value) ++ (← lowerCode inner d.value)
     let .states enumName _ := (← get).loop
       | throwError s!"vxlc: {st.fn} has a state of a loop, but no loop. This is a bug in vxlc."
     let binds := params.toList.map (Pattern.bind ·.name)
@@ -670,15 +842,29 @@ partial def lowerJoinPoint (scope : Array FVarId) (d : FunDecl .pure) : FnM Unit
       stateArms := s.stateArms.push (.variant enumName [] helper binds, body) }
   else
     modify fun s => { s with inHelper := true }
-    let body ← lowerCode inner d.value
+    let body := (← dropDead d.value) ++ (← lowerCode inner d.value)
     modify fun s => { s with inHelper := st.inHelper }
     addItem (1, helper.name)
       (.fn { name := helper, params := params.toList, ret := retTyOf st.isMain st.ret, body })
   modify fun s => { s with
+    owned := st.owned, cells := st.cells,
     joinPoints := s.joinPoints.insert d.fvarId
       { helper, isState, captured, passed, paramTypes := d.params.map (·.type) } }
 
-/-- The statements of a `cases`. -/
+/-- The statements of one branch of a `cases`: `binds` reads the fields, then the dead values are
+dropped, then `code` runs. `cells` are the empty cells that the branch can fill. -/
+partial def lowerBranch (binds : List Stmt) (inner : Array FVarId) (code : Code .pure)
+    (cells : Array EmptyCellVar := #[]) : FnM (List Stmt) := do
+  modify fun s => { s with cells := s.cells ++ cells }
+  return binds ++ (← dropDead code) ++ (← lowerCode inner code)
+
+/-- The statements of a `cases`.
+
+- When no branch uses the value after the `cases` and the code owns it, the `match` moves it. A
+  cell of a recursive type is then taken apart with `take_or_clone`, and a branch that builds a
+  cell of the same constructor again gets the empty cell.
+- Otherwise the `match` is on a reference. A field of a borrowed value is borrowed too. A field of
+  an owned value is cloned, so that the value can be dropped. -/
 partial def lowerCases (scope : Array FVarId) (cs : Cases .pure) : FnM (List Stmt) := do
   let fn := (← get).fn
   let discr ← getVar cs.discr
@@ -687,24 +873,50 @@ partial def lowerCases (scope : Array FVarId) (cs : Cases .pure) : FnM (List Stm
     for alt in cs.alts do
       if let .alt ``EST.Out.ok params code := alt then
         for p in params do setVar p.fvarId (.val .erased)
-        return ← lowerCode scope code
+        return ← lowerBranch [] scope code
     fnFail "it uses the result of IO in a way that vxlc cannot translate yet."
   let .val leanVal := discr | unreachable!
   let leanTy ← leanTypeOf cs.discr
-  -- A `cases` on a `DynVal` works on the erased form in it, in a new variable.
-  let (pre, discrVal, discrLean) ← if isDynVal leanTy && cs.typeName != dynValName then do
+  let mut live : Std.HashSet FVarId := {}
+  for alt in cs.alts do live := live.union (← usedVars alt.getCode)
+  let hasDefault := cs.alts.any (· matches .default _)
+  -- A `cases` on a `DynVal` works on the erased form in it, in a new variable that it moves.
+  let (pre, discrVal, discrLean, moved) ← if isDynVal leanTy && cs.typeName != dynValName then do
       let natural ← erasedOfInductive cs.typeName
       let some ty ← lowerType fn natural
         | fnFail s!"it has a case of {cs.typeName}, whose values have no data."
       let x ← freshLocal
-      let e ← convert fn (← ownedExpr leanVal) leanTy natural
-      pure ([Stmt.letDecl false x ty e], Val.rt (.var x) ty none, natural)
-    else pure ([], leanVal, leanTy)
-  let fromDyn := !pre.isEmpty
+      startStatement (({} : Std.HashMap FVarId Nat).insert cs.discr 1) live
+      let e ← convert fn (← ownedUse cs.discr leanVal) leanTy natural
+      pure ([Stmt.letDecl false x ty e], Val.rt (.var x) ty none, natural, !hasDefault)
+    else do
+      -- A branch of a constructor with no data, such as `List.nil`, can use a new value of that
+      -- constructor instead of the old value. So only the other branches count here.
+      let mut liveWithData : Std.HashSet FVarId := {}
+      for alt in cs.alts do
+        let noData ← match alt with
+          | .alt ctor _ _ => isDataless leanTy ctor
+          | .default _ => pure false
+        unless noData do liveWithData := liveWithData.union (← usedVars alt.getCode)
+      let moved := (← get).owned.contains cs.discr && !liveWithData.contains cs.discr &&
+        !hasDefault
+      if moved then modify fun s => { s with owned := s.owned.erase cs.discr }
+      pure ([], leanVal, leanTy, moved)
   let d ← rtExpr discrVal
-  -- The value of a field of Lean type `ft`, for the parameter `p` of the branch.
-  let fieldValue (e : VxExpr) (fty : Ty) (ft : Expr) (p : Param .pure) : FnM VxExpr := do
-    convert fn (← copyOf e fty) ft p.type
+  let .rt _ discrTy _ := discrVal | unreachable!
+  let borrowed := discrTy matches .ref _ _
+  -- True when the field of Lean type `ft` has another form of the type in the parameter `p`.
+  let converts (ft : Expr) (p : Param .pure) : Bool :=
+    ft != p.type && (hasDynVal ft || hasDynVal p.type)
+  -- Bind `p` to the field `src` of Vx type `fty` and Lean type `ft`, which the `match` did not
+  -- move. A field of a borrowed value is borrowed. Any other is copied or cloned.
+  let readField (p : Param .pure) (src : VxExpr) (fty : Ty) (ft : Expr) :
+      FnM (Option Stmt) := do
+    if borrowed && !converts ft p && (← needsClone fty) then
+      let some (x, ty) ← bindParam p.fvarId p.type (borrowed := true) | return none
+      return some (.letDecl false x ty (.ref false src))
+    let some (x, ty) ← bindParam p.fvarId p.type | return none
+    return some (.letDecl false x ty (← convert fn (← copyOf src fty) ft p.type))
   if cs.typeName == ``Bool then
     let mut onTrue := none
     let mut onFalse := none
@@ -718,12 +930,13 @@ partial def lowerCases (scope : Array FVarId) (cs : Cases .pure) : FnM (List Stm
       | _ => fnFail "it has a case of Bool that is neither true nor false."
     -- In each branch, the condition has a known value. Lean uses it there as a literal, such as
     -- the sign of `Float.ofScientific`.
+    let fromDyn := !pre.isEmpty
     let branch (value : Bool) : Option (Code .pure) → FnM (List Stmt)
-      | some code => do
-        if fromDyn then return ← lowerCode scope code
+      | some code => inBranch do
+        if fromDyn then return ← lowerBranch [] scope code
         let .rt e ty _ := discrVal | unreachable!
         setVar cs.discr (.val (.rt e ty (some value)))
-        let body ← lowerCode scope code
+        let body ← lowerBranch [] scope code
         setVar cs.discr discr
         return body
       | none => pure []
@@ -732,67 +945,124 @@ partial def lowerCases (scope : Array FVarId) (cs : Cases .pure) : FnM (List Stm
   | .struct _ _ fields =>
     let some alt := cs.alts[0]? | fnFail s!"it has a case of {cs.typeName} with no branch."
     match alt with
-    | .default code => return pre ++ (← lowerCode scope code)
-    | .alt ctor params code =>
+    | .default code => return pre ++ (← inBranch (lowerBranch [] scope code))
+    | .alt ctor params code => inBranch do
       let fieldTypes ← fieldLeanTypes ctor discrLean
       let mut stmts := #[]
       let mut inner := scope
       for ((p, field), ft) in (params.zip fields).zip fieldTypes do
         match field with
         | some (fieldName, fty) =>
-          let some (name, ty) ← bindParam p.fvarId p.type | continue
-          stmts := stmts.push (.letDecl false name ty (← fieldValue (.field d fieldName) fty ft p))
+          let src := Vxlc.IR.Expr.field d fieldName
+          if moved then
+            -- The `match` owns the value, so each field moves out of it.
+            let some (x, ty) ← bindParam p.fvarId p.type | continue
+            stmts := stmts.push (.letDecl false x ty (← convert fn src ft p.type))
+          else
+            let some stmt ← readField p src fty ft | continue
+            stmts := stmts.push stmt
           inner := inner.push p.fvarId
         | none => setVar p.fvarId (.val .erased)
-      return pre ++ stmts.toList ++ (← lowerCode inner code)
+      return pre ++ (← lowerBranch stmts.toList inner code)
     | _ => unreachable!
   | .enum name ctors =>
-    -- A value that is not `Copy` stays where it is: the `match` is on a clone. A pattern cannot
-    -- bind a reference instead, because a loop can assign the variable inside the `match`.
-    let .rt _ discrTy _ := discrVal | unreachable!
-    let byClone ← needsClone discrTy
+    -- An owned value that the branches still use stays where it is: the `match` is on `&x`.
+    let byRef := borrowed || (!moved && (← needsClone discrTy))
+    let target := if byRef && !borrowed then Vxlc.IR.Expr.ref false d else d
     let mut arms := #[]
     for alt in cs.alts do
       match alt with
-      | .default code => arms := arms.push (.wildcard, ← lowerCode scope code)
+      | .default code => arms := arms.push (.wildcard, ← inBranch (lowerBranch [] scope code))
       | .alt ctor params code =>
         let some c := ctors.find? (·.ctor == ctor)
           | fnFail s!"it has a case for {ctor}, which is not a constructor of {cs.typeName}."
         let fieldTypes ← fieldLeanTypes ctor discrLean
-        let mut binds := #[]
-        let mut stmts := #[]
-        let mut inner := scope
-        match c.boxed with
-        | some (_, names) =>
-          let cell ← freshLocal
-          binds := binds.push (Pattern.bind cell)
-          let value := Vxlc.IR.Expr.methodCall (.var cell) (← ident "get") []
-          for (((p, f), fty), ft) in ((params.zip names).zip c.fields).zip fieldTypes do
-            match ← bindParam p.fvarId p.type, f, fty with
-            | some (x, ty), some f, some fty =>
-              stmts := stmts.push (.letDecl false x ty (← fieldValue (.field value f) fty ft p))
-              inner := inner.push p.fvarId
-            | _, _, _ => pure ()
-        | none =>
-          for ((p, fty), ft) in (params.zip c.fields).zip fieldTypes do
-            match ← bindParam p.fvarId p.type, fty with
-            | some (x, ty), some _ =>
-              if ft == p.type || !(hasDynVal ft || hasDynVal p.type) then
-                binds := binds.push (Pattern.bind x)
-              else
-                -- The field has another form of the type: bind it, then convert it.
-                let raw ← freshLocal
-                binds := binds.push (Pattern.bind raw)
-                stmts := stmts.push (.letDecl false x ty (← convert fn (.var raw) ft p.type))
-              inner := inner.push p.fvarId
-            | some (x, ty), none =>
-              stmts := stmts.push (.letDecl false x ty (← convert fn (← dynErased fn) dynValExpr p.type))
-              inner := inner.push p.fvarId
-            | none, _ => pure ()
-        let body ← lowerCode inner code
-        arms := arms.push (.variant name [] c.variant binds.toList, stmts.toList ++ body)
-      | _ => unreachable!
-    return pre ++ [.matchOn (← if byClone then copyOf d discrTy else pure d) arms.toList]
+        let arm ← inBranch do
+          if moved && c.boxed.isNone && c.fields.all (·.isNone) then
+            -- The `match` moved the value. This branch uses a new value of the constructor.
+            setVar cs.discr (.val (.rt (.variant name [] c.variant []) discrTy))
+          let mut binds := #[]
+          let mut stmts := #[]
+          let mut inner := scope
+          let mut cells := #[]
+          match c.boxed with
+          | some (box, names) =>
+            let cell ← freshLocal
+            binds := binds.push (Pattern.bind cell)
+            let boxTy := Ty.named box []
+            let value ← if byRef then
+                pure (Vxlc.IR.Expr.methodCall (.var cell) (← ident "get") [])
+              else do
+                -- Take the value out of the cell. When the count was 1, the block stays as an
+                -- empty cell for a new cell of this constructor, or is freed.
+                let taken ← freshLocal
+                let empty ← freshLocal
+                let v ← freshLocal
+                stmts := stmts ++ #[
+                  .letDecl false taken (.named (← ident "Taken") [boxTy])
+                    (.methodCall (.var cell) (← ident "take_or_clone") []),
+                  .letDecl false empty (.named (← ident "EmptyCell") [boxTy])
+                    (.field (.var taken) (← ident "cell")),
+                  .letDecl false v boxTy (.field (.var taken) (← ident "contents"))]
+                if ← buildsCtor ctor discrLean code then
+                  cells := cells.push { ctor, ty := discrLean, name := empty }
+                else
+                  stmts := stmts.push (← dropStmt empty)
+                pure (.var v)
+            for (((p, f), fty), ft) in ((params.zip names).zip c.fields).zip fieldTypes do
+              match f, fty with
+              | some f, some fty =>
+                let src := Vxlc.IR.Expr.field value f
+                if byRef then
+                  let some stmt ← readField p src fty ft | continue
+                  stmts := stmts.push stmt
+                else
+                  let some (x, ty) ← bindParam p.fvarId p.type | continue
+                  stmts := stmts.push (.letDecl false x ty (← convert fn src ft p.type))
+                inner := inner.push p.fvarId
+              | _, _ =>
+                -- No Vx variable gets a value, so there is nothing to drop.
+                discard <| bindParam p.fvarId p.type
+                modify fun s => { s with owned := s.owned.erase p.fvarId }
+          | none =>
+            for ((p, fty), ft) in (params.zip c.fields).zip fieldTypes do
+              match fty with
+              | some fty =>
+                if byRef then
+                  -- The pattern binds a reference to the field.
+                  if borrowed && !converts ft p && (← needsClone fty) then
+                    let some (x, _) ← bindParam p.fvarId p.type (borrowed := true) | continue
+                    binds := binds.push (Pattern.bind x)
+                  else
+                    let raw ← freshLocal
+                    binds := binds.push (Pattern.bind raw)
+                    let some (x, ty) ← bindParam p.fvarId p.type | continue
+                    let read ← if ← needsClone fty then cloneOf (.var raw)
+                      else pure (Vxlc.IR.Expr.deref (.var raw))
+                    stmts := stmts.push (.letDecl false x ty (← convert fn read ft p.type))
+                else
+                  let some (x, ty) ← bindParam p.fvarId p.type | continue
+                  if !converts ft p then
+                    binds := binds.push (Pattern.bind x)
+                  else
+                    -- The field has another form of the type: bind it, then convert it.
+                    let raw ← freshLocal
+                    binds := binds.push (Pattern.bind raw)
+                    stmts := stmts.push (.letDecl false x ty (← convert fn (.var raw) ft p.type))
+                inner := inner.push p.fvarId
+              | none =>
+                let some (x, ty) ← bindParam p.fvarId p.type | continue
+                stmts := stmts.push
+                  (.letDecl false x ty (← convert fn (← dynErased fn) dynValExpr p.type))
+                inner := inner.push p.fvarId
+          -- vxc does not let the branch drop or move a value that the `match` borrows. So Vx
+          -- drops it at the end of its block instead.
+          if byRef && !borrowed then
+            modify fun s => { s with owned := s.owned.erase cs.discr }
+          let body ← lowerBranch stmts.toList inner code cells
+          return (Pattern.variant name [] c.variant binds.toList, body)
+        arms := arms.push arm
+    return pre ++ [.matchOn target arms.toList]
 
 end
 
@@ -802,7 +1072,8 @@ on, so that each name stays unique in the merged function. -/
 private def startBody (decl : Decl .pure) (group : Array Name) (body : Code .pure) : FnM Unit :=
   modify fun s => { s with fn := decl.name, vars := {}, joinPoints := {}, locals := {},
                            nextJoinPoint := 0, group, info := loopInfo group body,
-                           retLean := resultTypeOf decl.type decl.params.size }
+                           retLean := resultTypeOf decl.type decl.params.size,
+                           owned := {}, cells := #[] }
 
 /-- New Vx parameters for the parameters of `decl` that have data at run time. -/
 private def freshParams (decl : Decl .pure) : FnM (Array VxParam) := do
@@ -830,7 +1101,7 @@ private def lowerStates (enumName : VxIdent) (members : Array (Decl .pure × Cod
         binds := binds.push (Pattern.bind name)
         types := types.push ty
         scope := scope.push p.fvarId
-    let stmts ← lowerCode scope body
+    let stmts := (← dropDead body) ++ (← lowerCode scope body)
     variants := variants.push (variant, types.toList)
     arms := arms.push (.variant enumName [] variant binds.toList, stmts)
   let st ← get
@@ -921,8 +1192,15 @@ def lowerFn (decl : Decl .pure) : TransM Unit := do
     startBody decl group body
     let info := (← get).info
     let retTy := retTyOf isMain ret
-    if !info.states.isEmpty then
-      -- A join point leads to a tail call, so the loop needs a state for it.
+    -- A loop over a value that needs `clone()` keeps its parameters in the state enum too. vxc
+    -- does not accept a `let mut` variable that a branch inside the loop moves.
+    let mut heapParams := false
+    for p in decl.params do
+      if let some ty ← lowerType decl.name p.type then
+        if ← needsClone ty then heapParams := true
+    if !info.states.isEmpty || (info.loops && heapParams) then
+      -- A join point leads to a tail call, or a parameter needs `clone()`: the loop needs a
+      -- state.
       let params ← freshParams decl
       let enumName ← ident s!"state_{name.name}"
       modify fun s => { s with loop := .states enumName #[(decl.name, name)] }
@@ -930,14 +1208,15 @@ def lowerFn (decl : Decl .pure) : TransM Unit := do
       let stmts ← lowerStates enumName #[(decl, body, name)] init
       return { name, params := params.toList, ret := retTy, body := stmts }
     let changed := changedParams decl.name decl.params body
+    let borrows ← borrowedParams decl.name
     let mut params := #[]
     let mut scope := #[]
     let mut vars := #[]
     let mut start := #[]
-    for (p, isChanged) in decl.params.zip changed do
+    for ((p, isChanged), borrowed) in (decl.params.zip changed).zip borrows do
       if isMain then
         setVar p.fvarId (.val .erased)
-      else if let some (v, ty) ← bindParam p.fvarId p.type then
+      else if let some (v, ty) ← bindParam p.fvarId p.type borrowed then
         scope := scope.push p.fvarId
         -- A parameter that keeps its value still goes to `parallelAssign`, which skips it.
         if info.loops then vars := vars.push (v, ty)
@@ -952,7 +1231,7 @@ def lowerFn (decl : Decl .pure) : TransM Unit := do
       modify fun s => { s with loop := .selfLoop vars }
       let stmts ← lowerCode scope body
       return { name, params := params.toList, ret := retTy, body := start.toList ++ [.loop stmts] }
-    let stmts ← lowerCode scope body
+    let stmts := (← dropDead body) ++ (← lowerCode scope body)
     return { name, params := params.toList, ret := retTy, body := stmts }
   let (fnDecl, _) ← act.run { fn := decl.name, isMain, ret }
   addItem (1, fnDecl.name.name) (.fn fnDecl)

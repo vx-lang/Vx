@@ -107,6 +107,15 @@ structure State where
   /-- The enum of each function type that the code uses, by its Lean type (`normType`). vxlc
   declares them at the end, when it knows every variant. -/
   closureTypes : Std.HashMap Expr ClosureType := {}
+  /-- For each parameter of each function, true when the function only borrows it
+  (`Borrow.lean`). -/
+  borrowed : NameMap (Array Bool) := {}
+  /-- The functions whose borrowed parameters `Borrow.lean` is finding now. -/
+  borrowsInProgress : NameSet := {}
+  /-- True when `main` prints the number of allocated cells at its end (`--count-allocations`). -/
+  countAllocations : Bool := false
+  /-- True when the code calls `core::mem::drop`. -/
+  dropUsed : Bool := false
 
 abbrev TransM := StateRefT State CoreM
 

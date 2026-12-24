@@ -31,8 +31,9 @@
 // puts a new value in that block. So a function that takes a list cell apart and builds a new cell of
 // the same type allocates nothing.
 //
-// The runtime counts the blocks that this file allocates (`allocation_count`). A test of vxlc
-// reads the count to check that a function reuses its cells.
+// The runtime counts the blocks that this file allocates and frees (`allocation_count` and
+// `live_cell_count`). A test of vxlc reads the counts to check that a function reuses its cells,
+// and that each cell is freed when Lean frees it.
 //
 // The block on the heap holds the count in bytes 0 to 7, and the value from byte 16.
 //===----------------------------------------------------------------------===//
@@ -51,6 +52,10 @@ extern {
   fn vx_lean_count_allocation() -> void;
   /// The number of blocks that this file allocated since the program started.
   fn vx_lean_allocation_count() -> u64;
+  /// Adds 1 to the count of blocks that this file freed.
+  fn vx_lean_count_free() -> void;
+  /// The number of blocks that this file freed since the program started.
+  fn vx_lean_free_count() -> u64;
 }
 
 /// A value on the heap with a count of its owners. A clone shares the value, and the drop of
@@ -102,6 +107,18 @@ pub fn allocation_count() -> u64 {
   return unsafe { vx_lean_allocation_count() };
 }
 
+/// The number of blocks that `Shared` and `Unique` allocated and did not free yet.
+pub fn live_cell_count() -> u64 {
+  return unsafe { vx_lean_allocation_count() - vx_lean_free_count() };
+}
+
+/// Free a block of this file.
+fn shared_dealloc(block : *mut i64) -> void {
+  let start : *mut i8 = block;
+  unsafe { dealloc(start, 16) };
+  unsafe { vx_lean_count_free() };
+}
+
 /// The byte where the value starts in the block. It keeps a value aligned to 16 bytes or less.
 fn shared_value_offset() -> i64 {
   return 16;
@@ -146,8 +163,7 @@ fn shared_free<T>(block : *mut i64) -> void {
   let value_at : *mut T = shared_value(block);
   let value : T = unsafe { read(value_at as *const T) };
   drop(value);
-  let start : *mut i8 = block;
-  unsafe { dealloc(start, 16) };
+  shared_dealloc(block);
 }
 
 impl<T>
@@ -284,8 +300,7 @@ Unique<T> {
     forget(self);
     let value_at : *mut T = shared_value(block);
     let value : T = unsafe { read(value_at as *const T) };
-    let start : *mut i8 = block;
-    unsafe { dealloc(start, 16) };
+    shared_dealloc(block);
     return value;
   }
 }
@@ -345,9 +360,8 @@ pub fn fill_or_new<T>(cell : EmptyCell<T>, v : T) -> Shared<T> {
 impl<T> Drop for EmptyCell<T> {
   /// Frees the block. It holds no value, so nothing else is dropped.
   fn drop(self : &mut EmptyCell<T>) -> void {
-    let start : *mut i8 = self.block;
-    if !is_null_mut(start) {
-      unsafe { dealloc(start, 16) };
+    if !is_null_mut(self.block) {
+      shared_dealloc(self.block);
     }
   }
 }

@@ -15,14 +15,15 @@ made every type concrete, so a type such as `List UInt64` has no variable.
   operations say when a value is signed.
 - `Float` and `Float32` are `f64` and `f32`. `Bool` is `bool`.
 - `Nat` and `Int` are `Nat` and `Int` of `lean_core`. A copy of a large value shares its digits,
-  so these types implement `Clone`, not `Copy`. vxlc clones such a value at each use.
+  so these types implement `Clone`, not `Copy`.
 - A structure or an inductive type becomes a struct (one constructor) or an enum (several), one
   for each list of type arguments: `List UInt64` and `List Nat` are two enums.
 - A recursive type, such as `List` or a tree, is an enum. Each constructor with a field that can
   hold the type again holds its fields in a struct inside a `Shared` of `lean_trusted`, so that
   the enum has a finite size. Another constructor, such as `List.nil`, allocates nothing.
 - A type implements `Copy` when all its fields do. Otherwise vxlc generates its `Clone`, and
-  clones a value at each use. A clone of a `Shared` shares the value.
+  `Code.lean` decides where the code moves, clones and drops a value. A clone of a `Shared`
+  shares the value. The struct in a `Shared` implements `Clone` too, for `take_or_clone`.
 - A proof, a type, `Unit` and the IO world have no data at run time. They have no Vx type.
 - A function type, such as `UInt64 → UInt64`, is a closure enum (`Closures.lean`).
 -/
@@ -252,6 +253,8 @@ partial def declareType (fn : Name) (t : Expr) : TransM Ty := do
           | (some f, some ty) => some (f, ty)
           | _ => none
         addItem (0, boxName.name) (.struct { name := boxName, fields })
+        -- `take_or_clone` clones the struct when other owners share the cell.
+        declareClone (.struct boxName ctor.name (fields.toArray.map some))
         return { ctor := ctor.name, variant, fields := types, boxed := some (boxName, names) }
       pure (TypeDecl.enum name layouts)
   modify fun s => { s with types := s.types.insert t decl }
