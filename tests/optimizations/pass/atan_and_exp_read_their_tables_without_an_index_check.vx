@@ -1,0 +1,46 @@
+//===- atan_and_exp_read_their_tables_without_an_index_check.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `atan2` and `atan` of an f64, and `atan`, `exp` and `exp_m1` of an f32, read constant tables
+// at an index that they compute from the argument. Each one keeps the index inside its table and
+// clamps it too, so LLVM sees that the index is inside the table and removes the index check.
+//
+// The ASM check: with the checks on, no function in the object calls `abort`. The OUT check:
+// the sums are right.
+//
+// RUN: vxc %s -fbounds-checks -O3 --action emit-obj -o %t.o
+// RUN: llvm-objdump -dr %t.o | FileCheck %s --check-prefix=ASM --implicit-check-not=abort
+// RUN: vxc %s -fbounds-checks -O3 2>&1 | FileCheck %s --check-prefix=OUT
+//
+// ASM: {{<_?main>:}}
+// OUT: 1024 f64 sums: -156.74330302145097 -1.4711276743037793
+// OUT: 1024 f32 sums: -1.4711227 1116777.6 1448.1183
+import core::convert;
+import core::num;
+
+/// The sums of each method over 1024 inputs spread evenly over [-10, 10), as the math
+/// benchmark does.
+fn main() -> i32 {
+  let mut atan2_sum : f64 = 0.0;
+  let mut atan_sum : f64 = 0.0;
+  let mut atan_f32_sum : f32 = 0.0;
+  let mut exp_sum : f32 = 0.0;
+  let mut exp_m1_sum : f32 = 0.0;
+  for i in 0..1024 {
+    let x : f64 = -10.0 + f64::from(i) * (20.0 / 1024.0);
+    let y : f64 = -10.0 + f64::from((i * 7) & 1023) * (20.0 / 1024.0);
+    atan2_sum += x.atan2(y);
+    atan_sum += x.atan();
+    let x32 = x as f32;
+    atan_f32_sum += x32.atan();
+    exp_sum += x32.exp();
+    exp_m1_sum += (x32 / 4.0).exp_m1();
+  }
+  println!("1024 f64 sums: {} {}", atan2_sum, atan_sum);
+  println!("1024 f32 sums: {} {} {}", atan_f32_sum, exp_sum, exp_m1_sum);
+  return 0;
+}
