@@ -1639,6 +1639,11 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// The variable `name` here, for the prover.
+    /// Whether the local `l` is a variable of an open scope, also a hidden one.
+    pub(crate) fn is_a_local_in_scope(&self, l: crate::syntax::LocalId) -> bool {
+        (self.scopes.iter()).any(|s| s.values().any(|v| v.locals().any(|(x, _)| x == l)))
+    }
+
     pub(crate) fn var(&self, name: &crate::symbol::Symbol) -> crate::hir::prover::Var {
         crate::hir::prover::Var {
             name: name.clone(),

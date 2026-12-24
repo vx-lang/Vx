@@ -495,7 +495,8 @@ impl crate::hir::TypeChecker<'_> {
         {
             return None;
         }
-        self.pointer_facts.forget(a);
+        let var = self.var(&a.into());
+        self.pointer_facts.forget_var(&var);
         let exact = index.iter().all(|i| {
             matches!(i, Expr::Number(_))
                 || crate::hir::prover::int_type(i, &|e| self.prover_int_type(e))

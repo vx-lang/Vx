@@ -414,10 +414,10 @@ impl TypeChecker<'_> {
             return None;
         };
         self.facts_about_a_vec_as_elements(v.as_ref());
-        self.pointer_facts.forget(v.as_ref());
+        let var = self.var(v);
+        self.pointer_facts.forget_var(&var);
         let old = self.old_values.new_name(&int, &self.with_local_ids(len));
         let path = ["len".into()];
-        let var = self.var(v);
         self.consteval
             .constraints
             .rewrite_naming(v.as_ref(), |fact| {
@@ -431,7 +431,8 @@ impl TypeChecker<'_> {
     /// a fact that reads an element of `v` ends, and the facts about `v.len` stay.
     pub(crate) fn end_the_element_facts_of(&mut self, v: &str) {
         self.facts_about_a_vec_as_elements(v);
-        self.end_the_parts_of_facts_about(v, &|part| reads_only_the_fields_of(part, v));
+        let var = self.var(&v.into());
+        self.end_the_parts_of_facts_about(&var, &|part| reads_only_the_fields_of(part, v));
     }
 
     /// Whether `place`, the place of an assignment, is an element `v[i]` of a `Vec` of the

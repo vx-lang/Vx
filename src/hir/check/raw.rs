@@ -1352,33 +1352,36 @@ impl<'a> TypeChecker<'a> {
     /// as a forged out-of-bounds proof. Overwritten in place rather than removed so
     /// the scope-exit truncation (`constraints.truncate(prev_len)`) keeps its meaning.
     pub(crate) fn neutralize_facts_mentioning(&mut self, name: &str) {
-        self.pointer_facts.forget(name);
-        self.forget_value_facts_about(name);
+        let var = self.var(&name.into());
+        self.pointer_facts.forget_var(&var);
+        self.forget_value_facts_about(&var);
     }
 
-    /// Overwrite each prover fact that names `name`, as `neutralize_facts_mentioning` does, but
+    /// Overwrite each prover fact that names `var`, as `neutralize_facts_mentioning` does, but
     /// keep the pointer facts.
-    pub(crate) fn forget_value_facts_about(&mut self, name: &str) {
+    pub(crate) fn forget_value_facts_about(&mut self, var: &crate::hir::prover::Var) {
         // In `0 <= n && n <= v.len()`, a change of `v` leaves `0 <= n` true.
-        self.end_the_parts_of_facts_about(name, &|part| !expr_mentions(part, name));
+        self.end_the_parts_of_facts_about(var, &|part| !expr_can_name(part, var));
     }
 
-    /// Ends each part of an `&&` of a fact about `name` for which `stays` is false.
+    /// Ends each part of an `&&` of a fact about `var` for which `stays` is false.
     pub(crate) fn end_the_parts_of_facts_about(
         &mut self,
-        name: &str,
+        var: &crate::hir::prover::Var,
         stays: &dyn Fn(&Expr) -> bool,
     ) {
         let mut ended = None;
-        self.consteval.constraints.rewrite_naming(name, |fact| {
-            if !fact.mentions(name) {
-                return None;
-            }
-            Some(match parts_that_stay(fact, stays) {
-                Some(kept) => Fact::new(kept),
-                None => ended.get_or_insert_with(|| Fact::new(no_fact())).clone(),
-            })
-        });
+        self.consteval
+            .constraints
+            .rewrite_naming(&var.name, |fact| {
+                if !fact.can_name_var(var) {
+                    return None;
+                }
+                Some(match parts_that_stay(fact, stays) {
+                    Some(kept) => Fact::new(kept),
+                    None => ended.get_or_insert_with(|| Fact::new(no_fact())).clone(),
+                })
+            });
     }
 
     /// At the end of a scope, before its variables end. Each fact that the prover models about an
@@ -1507,7 +1510,7 @@ impl<'a> TypeChecker<'a> {
                 false => renamed,
             })
         });
-        self.pointer_facts.forget(root.name.as_ref());
+        self.pointer_facts.forget_var(&root);
         let fact = crate::hir::prover::is_modelled(value).then(|| {
             Expr::RelationalOp(RelationalOpExpr {
                 lhs: Box::new(place.clone()),
@@ -1540,9 +1543,10 @@ impl<'a> TypeChecker<'a> {
         {
             return false;
         }
-        self.end_the_facts_that_read(&self.var(&root), &path);
+        let var = self.var(&root);
+        self.end_the_facts_that_read(&var, &path);
         if !behind {
-            self.pointer_facts.forget(root.as_ref());
+            self.pointer_facts.forget_var(&var);
         }
         true
     }
@@ -1598,9 +1602,18 @@ impl<'a> TypeChecker<'a> {
         crate::syntax::visit_exprs(body, &mut |e| {
             through_a_raw_pointer |= self.a_call_can_write_through_a_raw_pointer(e, &locals);
         });
+        // A variable that the body declares gets its facts in the body, so a write to it ends no
+        // fact from before the loop.
+        let declared_in_the_body = |place: Option<&Expr>| {
+            (place.and_then(root_identifier).and_then(|id| id.local))
+                .is_some_and(|l| !self.is_a_local_in_scope(l))
+        };
         for (name, through, place) in writes_in_a_body(body) {
             through_a_raw_pointer |=
                 place.is_some_and(|p| self.a_write_through_a_pointer(p, &locals));
+            if declared_in_the_body(place) {
+                continue;
+            }
             if !place.is_some_and(|p| self.is_an_element_of_a_vec(p)) {
                 not_only_elements.insert(name.clone());
             }
@@ -2541,6 +2554,35 @@ fn names_more_than_other_fields(
 /// Does the expression mention identifier `name` anywhere? Conservative: an expression
 /// shape the walk does not enumerate counts as mentioning it, so an unknown container
 /// neutralizes rather than preserves.
+/// The variable at the root of the place `e`, as `v` in `v[i].f` or in `*v`.
+fn root_identifier(e: &Expr) -> Option<&crate::syntax::IdentifierExpr> {
+    match e {
+        Expr::Identifier(id) => Some(id),
+        Expr::IndexAccess(ix) => root_identifier(&ix.base),
+        Expr::MemberAccess(m) => root_identifier(&m.base),
+        Expr::Dereference(d) => root_identifier(&d.expr),
+        _ => None,
+    }
+}
+
+/// Whether `e` can name the local `var`. A name with no ID, or a part that `expr_mentions` cannot
+/// look into, can be `var`.
+pub(crate) fn expr_can_name(e: &Expr, var: &crate::hir::prover::Var) -> bool {
+    if !expr_mentions(e, &var.name) {
+        return false;
+    }
+    if var.local.is_none() || !names_are_visible_in(e) {
+        return true;
+    }
+    let mut found = false;
+    crate::syntax::visit_expr(e, &mut |x| {
+        if let Expr::Identifier(id) = x {
+            found |= id.name == var.name && id.local.is_none_or(|l| Some(l) == var.local);
+        }
+    });
+    found
+}
+
 pub(crate) fn expr_mentions(e: &Expr, name: &str) -> bool {
     expr_mentions_by(e, &|id| id.name.as_ref() == name)
 }

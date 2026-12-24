@@ -88,6 +88,36 @@ fn hide_a_local(c : bool) -> i64 {
   return first(p);
 }
 
+fn bump(r : &mut i64) -> void {
+  *r = *r - 100i64;
+}
+
+// A call that changes the new `n` does not change the parameter.
+fn a_call_that_changes_the_new_length(p : *const i64, n : i64) -> i64
+requires valid(p, n)
+requires initialized(p, n)
+{
+  if n > 2i64 {
+    let mut n = 1i64;
+    bump(&mut n);
+    print(n);
+  }
+  return sum(p, n);
+}
+
+// The same for a loop that writes its own `n`.
+fn a_loop_that_writes_its_own_length(p : *const i64, n : i64) -> i64
+requires valid(p, n)
+requires initialized(p, n)
+{
+  for k in 0i64..3i64 {
+    let mut n = k;
+    n = n - 10i64;
+    print(n);
+  }
+  return sum(p, n);
+}
+
 // The `n` of the pointer `ensures` is the parameter. The `let` and the assignment change another
 // `n`.
 fn hide_a_parameter_of_an_ensures(p : *const i64, n : i64) -> *const i64
@@ -105,6 +135,7 @@ fn main() -> i32 {
   let p : *const i64 = &x;
   let a = hide_the_length(p, 1i64) + hide_the_pointer(p, 1i64, p);
   let b = change_the_new_length(p, 1i64) + hide_in_a_loop(p, 1i64) + hide_a_local(true);
+  let c = a_call_that_changes_the_new_length(p, 1i64) + a_loop_that_writes_its_own_length(p, 1i64);
   let q = hide_a_parameter_of_an_ensures(p, 1i64);
-  return (a + b + first(q)) as i32;
+  return (a + b + c + first(q)) as i32;
 }
