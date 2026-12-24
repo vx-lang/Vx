@@ -1043,6 +1043,7 @@ mod tests {
             crate::hir::env::ScopeVar {
                 ty: (i32_ty.clone(), Topology::CPU),
                 local: second,
+                hides: Vec::new(),
             },
         );
         c.declared_names.insert("second".into());

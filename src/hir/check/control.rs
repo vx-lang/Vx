@@ -2079,8 +2079,9 @@ impl<'a> TypeChecker<'a> {
                 // matched, and which literal patterns above it did not.
                 let integer = matches!(&expr_ty, Type::Scalar(e)
                     if e.int_bits().is_some() && *e != ElementType::Bool);
+                // The value reads its names before an arm declares its own.
                 let matched_number = (integer && crate::hir::prover::is_modelled(match_expr))
-                    .then(|| (**match_expr).clone());
+                    .then(|| self.with_local_ids((**match_expr).clone()));
                 let mut literals_above: Vec<Expr> = Vec::new();
                 // The first arm that can end because a `match` in it has no arm for some values.
                 let mut arm_that_can_end: Option<Span> = None;
@@ -3373,8 +3374,7 @@ fn bool_literal(lit: &Expr) -> Option<crate::symbol::Symbol> {
 
 /// The facts that an arm of a `match` on the number `value` knows from its pattern: `value == 5`
 /// for the literal `5`, `n == value` for the name `n`, and `value != l` for each literal `l` of an
-/// arm above it. A name that hides a variable of `value` would change what `value` means, so that
-/// arm knows nothing.
+/// arm above it.
 fn facts_of_a_pattern(value: &Expr, literals_above: &[Expr], pattern: &Pattern) -> Vec<Expr> {
     let number = |e: &Expr| matches!(e, Expr::Number(_));
     let relation = |lhs: Expr, op: RelationalOp, rhs: Expr| {
@@ -3386,11 +3386,6 @@ fn facts_of_a_pattern(value: &Expr, literals_above: &[Expr], pattern: &Pattern) 
             operand_ty: None,
         })
     };
-    if let Pattern::Identifier(n, _) = pattern {
-        if crate::hir::check::raw::expr_mentions(value, n.as_ref()) {
-            return Vec::new();
-        }
-    }
     let mut facts: Vec<Expr> = literals_above
         .iter()
         .filter(|l| number(l))

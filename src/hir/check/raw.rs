@@ -2539,6 +2539,12 @@ pub(crate) fn expr_mentions(e: &Expr, name: &str) -> bool {
     expr_mentions_by(e, &|id| id.name.as_ref() == name)
 }
 
+/// Whether `expr_mentions` sees each name in `e`: `e` has no block, `if`, `match`, closure or
+/// other value that it cannot look into.
+pub(crate) fn names_are_visible_in(e: &Expr) -> bool {
+    !expr_mentions_by(e, &|_| false)
+}
+
 /// As `expr_mentions`, for the variable `v`.
 pub(crate) fn expr_mentions_var(e: &Expr, v: &crate::hir::prover::Var) -> bool {
     expr_mentions_by(e, &|id| v.names(id))

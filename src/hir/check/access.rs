@@ -1798,13 +1798,17 @@ impl<'a> TypeChecker<'a> {
         &'s self,
         idx: &'s Expr,
     ) -> impl Iterator<Item = &'s RelationalOpExpr> + 's {
-        let name = match idx {
-            Expr::Identifier(id) => Some(&id.name),
+        // A fact about a variable that `idx` hides says nothing about `idx`.
+        let var = match idx {
+            Expr::Identifier(id) => Some(crate::hir::prover::Var {
+                name: id.name.clone(),
+                local: id.local.or_else(|| self.local_of(&id.name)),
+            }),
             _ => None,
         };
         self.consteval.constraints.iter().filter_map(move |c| match &**c {
             Expr::RelationalOp(r)
-                if matches!(&*r.lhs, Expr::Identifier(l) if Some(&l.name) == name) =>
+                if matches!(&*r.lhs, Expr::Identifier(l) if var.as_ref().is_some_and(|v| v.names(l))) =>
             {
                 Some(r)
             }
