@@ -38,6 +38,7 @@
 //===----------------------------------------------------------------------===//
 
 use super::super::*;
+use crate::hir::borrow_cx::BorrowKey;
 use crate::syntax::LocalId;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
@@ -508,7 +509,7 @@ pub(crate) struct DropFrames {
     /// The borrows that the code being checked gave to a variable: the variable borrowed, and
     /// the variable that holds the borrow. The end of the statement reads them, while the two
     /// names still mean the same variables.
-    given: Vec<(String, String)>,
+    pub(crate) given: Vec<(BorrowKey, BorrowKey)>,
     /// For each call being checked, the moves of its arguments. They happen when the call runs,
     /// so a `?` in a later argument returns while the value is still there to drop.
     calls: Vec<CallMoves>,
@@ -535,18 +536,15 @@ impl DropFrames {
     /// it holds: that drop is a use of what it borrows.
     /// Searches all open frames without scope depth for conservative borrow liveness.
     /// [`TypeChecker::drops_owner_reads_borrows`] checks the current scope instead.
-    pub(crate) fn drop_reads_borrows(&self, name: &str) -> bool {
+    pub(crate) fn drop_reads_borrows(&self, key: &crate::hir::borrow_cx::BorrowKey) -> bool {
         for f in self.frames.iter().rev() {
             match f {
                 FrameKind::Function { .. } | FrameKind::Spawn => return false,
                 FrameKind::Loop | FrameKind::Tasks | FrameKind::Task { .. } => {}
                 FrameKind::Block(block) => {
-                    if let Some(o) = block
-                        .owners
-                        .iter()
-                        .rev()
-                        .find(|o| !o.hidden && o.name == name)
-                    {
+                    if let Some(o) = block.owners.iter().rev().find(|o| {
+                        !o.hidden && o.name == key.name.as_ref() && o.scope + 1 == key.scope_depth
+                    }) {
                         return o.drop_reads_borrows && o.moved != Moved::Yes;
                     }
                 }
@@ -556,8 +554,8 @@ impl DropFrames {
     }
 
     /// `borrower` now holds a borrow of `base`.
-    pub(crate) fn note_given(&mut self, base: &str, borrower: &str) {
-        self.given.push((base.to_string(), borrower.to_string()));
+    pub(crate) fn note_given(&mut self, base: &BorrowKey, borrower: &BorrowKey) {
+        self.given.push((base.clone(), borrower.clone()));
     }
 
     /// The body being checked works with a raw pointer. A closure's pointer can point into
@@ -1798,6 +1796,14 @@ impl<'a> TypeChecker<'a> {
         None
     }
 
+    /// The owner that is the variable `key`: its frame, and its position in the `owners` of
+    /// that frame.
+    fn drops_owner_of_key(&self, key: &BorrowKey) -> Option<(usize, usize)> {
+        let scope = key.scope_depth.checked_sub(1)?;
+        let local = self.scopes.get(scope)?.get(key.name.as_ref())?.local;
+        self.drops_owner_pos_at(local, OwnerBoundary::CrossSpawn)
+    }
+
     /// The owner that `name` means now: its frame, and its position in the `owners` of that
     /// frame. `None` when a variable of an inner block has the name.
     fn drops_owner_position(&self, name: &str) -> Option<(usize, usize)> {
@@ -1823,7 +1829,7 @@ impl<'a> TypeChecker<'a> {
             if !self.borrow.holds_borrow(&base, &borrower) {
                 continue;
             }
-            let Some((k, h)) = self.drops_owner_position(&borrower) else {
+            let Some((k, h)) = self.drops_owner_of_key(&borrower) else {
                 continue;
             };
             // The holder reaches `base`, and what `base` borrows, and so on.
@@ -1838,7 +1844,7 @@ impl<'a> TypeChecker<'a> {
                 next += 1;
             }
             for name in reached {
-                let Some((frame, j)) = self.drops_owner_position(&name) else {
+                let Some((frame, j)) = self.drops_owner_of_key(&name) else {
                     continue;
                 };
                 let FrameKind::Block(block) = &mut self.borrow.drops.frames[k] else {
@@ -2207,15 +2213,21 @@ impl<'a> TypeChecker<'a> {
             return;
         };
         let mut names = vec![root.clone()];
-        if let Some(view) = self.view_for(root.as_str()) {
+        let root_key = self.base_key(&root);
+        if let Some(view) = self.borrow.views.get(&root_key) {
             names.extend(
                 view.owners
                     .iter()
                     .chain(&view.behind)
-                    .map(|(o, _)| o.clone()),
+                    .map(|(o, _)| o.name.to_string()),
             );
         }
-        names.extend(self.borrow.borrowed_by(&root).into_iter().map(|(o, _)| o));
+        names.extend(
+            self.borrow
+                .borrowed_by(&root_key)
+                .into_iter()
+                .map(|(o, _)| o.name.to_string()),
+        );
         for f in self.borrow.drops.frames.iter_mut().rev() {
             match f {
                 FrameKind::Function { .. } => return,
@@ -2365,7 +2377,7 @@ impl<'a> TypeChecker<'a> {
         // The operand's name, element type and extents, and whether it is a borrow.
         let operand = |e: &Expr| -> Option<(String, ElementType, Vec<Option<i64>>, bool)> {
             let root = crate::syntax::matmul_operand_root(e)?;
-            if self.borrow.foreign_views.contains_key(root) {
+            if self.foreign_view_of(root).is_some() {
                 return None;
             }
             let (ty, borrowed) = match &self.lookup(root)?.0 {

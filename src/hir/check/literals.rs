@@ -170,16 +170,15 @@ impl<'a> TypeChecker<'a> {
 
                                         self.check_broadcast_goes_to(expr, &expr_ty, &part);
                                         if self.current_assignment_target.collects_borrows() {
-                                            let holder = self.current_assignment_target.borrower();
+                                            let holder =
+                                                self.current_assignment_target.holder().cloned();
                                             let stored_ty =
                                                 Self::stored_part_type(&expected_ty, &expr_ty);
-                                            self.hold_borrows_of_stored_value_to(
-                                                holder.as_deref(),
-                                                expr,
-                                                stored_ty,
+                                            self.transfer_value_borrows_to_target(
+                                                expr, stored_ty, None,
                                             );
                                             self.refuse_a_mut_copy_into_a_pending_let(
-                                                holder.as_deref(),
+                                                holder.as_ref(),
                                                 expr,
                                                 stored_ty,
                                             );
@@ -953,7 +952,7 @@ impl<'a> TypeChecker<'a> {
                     if check_overlap {
                         for (_, f_expr) in fields.iter() {
                             if let Some((base, _)) = Self::arg_reborrow_base(f_expr) {
-                                let records = self.borrow.snapshot_base(&base);
+                                let records = self.borrow.snapshot_base(&self.base_key(&base));
                                 snapshots.entry(base).or_insert(records);
                             }
                         }
@@ -1044,15 +1043,11 @@ impl<'a> TypeChecker<'a> {
                             }
                         }
                         if self.current_assignment_target.collects_borrows() {
-                            let holder = self.current_assignment_target.borrower();
+                            let holder = self.current_assignment_target.holder().cloned();
                             let stored_ty = Self::stored_part_type(expected_type, &f_type);
-                            self.hold_borrows_of_stored_value_to(
-                                holder.as_deref(),
-                                f_expr,
-                                stored_ty,
-                            );
+                            self.transfer_value_borrows_to_target(f_expr, stored_ty, None);
                             self.refuse_a_mut_copy_into_a_pending_let(
-                                holder.as_deref(),
+                                holder.as_ref(),
                                 f_expr,
                                 stored_ty,
                             );

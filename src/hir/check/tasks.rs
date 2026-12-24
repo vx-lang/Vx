@@ -83,7 +83,10 @@ enum Frame {
         passed_up: Vec<(Type, Span)>,
         /// The borrows that a variable from before the block holds at each `?`, or at each join
         /// of a task that failed. They reach the code after the block.
-        borrows_at_exit: Vec<(crate::symbol::Symbol, crate::hir::env::BorrowRecord)>,
+        borrows_at_exit: Vec<(
+            crate::hir::borrow_cx::BorrowKey,
+            crate::hir::env::BorrowRecord,
+        )>,
     },
     Spawn {
         run: TaskRun,
@@ -105,7 +108,10 @@ enum Frame {
         value_target: crate::hir::env::AssignmentTarget,
         /// The borrows that a `return` gives to `value_target`. `h` is not declared until the
         /// body ends, so they are added back then.
-        returned_borrows: Vec<(crate::symbol::Symbol, crate::hir::env::BorrowRecord)>,
+        returned_borrows: Vec<(
+            crate::hir::borrow_cx::BorrowKey,
+            crate::hir::env::BorrowRecord,
+        )>,
     },
 }
 
@@ -285,7 +291,10 @@ impl TaskCx {
     pub(crate) fn keep_returned_borrows(
         &mut self,
         closures: usize,
-        held: Vec<(crate::symbol::Symbol, crate::hir::env::BorrowRecord)>,
+        held: Vec<(
+            crate::hir::borrow_cx::BorrowKey,
+            crate::hir::env::BorrowRecord,
+        )>,
     ) {
         let spawn = self
             .frames
@@ -405,7 +414,8 @@ impl TypeChecker<'_> {
         if !task.is_empty() {
             return task;
         }
-        if let Some((method, _)) = self.borrow.receiver_hold(var, b) {
+        let key = self.base_key(var);
+        if let Some((method, _)) = self.borrow.receiver_hold(&key, b) {
             return format!(
                 " The call of `{method}` borrows '{var}' before its arguments run, and uses it \
                  after them."
@@ -1099,13 +1109,14 @@ impl TypeChecker<'_> {
             {
                 takes.push(name.clone());
             }
+            let key = crate::hir::borrow_cx::BorrowKey::new(name.clone(), var_depth + 1);
             if take == Take::Moves {
-                self.task_holds_borrows_of(name, &id, tasks_scope_len, false, ended_by_join, &span);
+                self.task_holds_borrows_of(&key, &id, tasks_scope_len, false, ended_by_join, &span);
                 continue;
             }
             if take == Take::Copies {
                 self.task_holds_borrows_of(
-                    name,
+                    &key,
                     &id,
                     tasks_scope_len,
                     only_atomic,
@@ -1122,7 +1133,7 @@ impl TypeChecker<'_> {
                     (format!("{id}{COPY_SUFFIX}"), false)
                 };
                 self.borrow.record(
-                    name,
+                    &key,
                     crate::hir::env::BorrowRecord {
                         carried_from: None,
                         through_reference: false,
@@ -1142,7 +1153,7 @@ impl TypeChecker<'_> {
                 continue;
             }
             self.task_holds_borrows_of(
-                name,
+                &key,
                 &id,
                 tasks_scope_len,
                 only_atomic,
@@ -1157,7 +1168,7 @@ impl TypeChecker<'_> {
                 id.clone()
             };
             self.borrow.record(
-                name,
+                &key,
                 crate::hir::env::BorrowRecord {
                     carried_from: None,
                     through_reference: false,
@@ -1349,28 +1360,32 @@ impl TypeChecker<'_> {
     /// its atomic hold.
     fn task_holds_borrows_of(
         &mut self,
-        name: &str,
+        key: &crate::hir::borrow_cx::BorrowKey,
         task: &str,
         tasks_scope_len: usize,
         atomic: bool,
         ended_by_join: bool,
         at: &Span,
     ) {
-        for (base, _) in self.borrow.borrowed_by(name) {
-            let base_depth = self.lookup_with_depth(&base).map(|(_, _, d)| d);
-            if base_depth.is_some_and(|d| d + 1 > tasks_scope_len) && !ended_by_join {
-                self.report_ends_before_task(name, Some(&base), at);
+        for (base, _) in self.borrow.borrowed_by(key) {
+            // A base at depth 0 is not a variable of this function.
+            if base.scope_depth > tasks_scope_len && !ended_by_join {
+                self.report_ends_before_task(key.name.as_ref(), Some(base.name.as_ref()), at);
             }
             if let Some(site) = self.tasks.sites.get_mut(task) {
-                site.through.entry(base).or_insert_with(|| name.into());
+                site.through
+                    .entry(base.name.to_string())
+                    .or_insert_with(|| key.name.clone());
             }
         }
         if atomic {
             let holder = format!("{task}{ATOMIC_SUFFIX}");
-            self.borrow.copy_borrows(name, &holder, tasks_scope_len);
+            let task = crate::hir::borrow_cx::BorrowKey::new(holder.as_str(), tasks_scope_len);
+            self.borrow.copy_borrows(key, &task);
             self.borrow.make_borrows_mut(&holder);
         } else {
-            self.borrow.copy_borrows(name, task, tasks_scope_len);
+            let task = crate::hir::borrow_cx::BorrowKey::new(task, tasks_scope_len);
+            self.borrow.copy_borrows(key, &task);
         }
     }
 
