@@ -7491,3 +7491,74 @@ fn make() -> Wrap<Boxed<i32>> {
         assert!(diagnostics.is_empty(), "{diagnostics:#?}");
     }
 }
+
+/// Facts that name two variables `x`: the local 0, and the local 1 that hides it.
+#[cfg(test)]
+mod facts_of_two_variables_of_one_name {
+    use super::*;
+    use crate::syntax::LocalId;
+
+    fn with_two_xs(test: impl FnOnce(&mut TypeChecker<'_>)) {
+        let env = GlobalAstEnv::build(&[]);
+        let mut worker = crate::session::LocalWorkerState::new(std::sync::Arc::new(
+            crate::session::GlobalSession::new(1),
+        ));
+        let mut checker = TypeChecker::new(&env, &mut worker);
+        let int = Type::Scalar(ElementType::I32);
+        checker.insert_local("x".into(), int.clone(), LocalId(0));
+        checker.push_scope();
+        checker.insert_local("x".into(), int, LocalId(1));
+        checker.add_fact(positive(x(0)));
+        checker.add_fact(positive(x(1)));
+        test(&mut checker);
+    }
+
+    fn x(local: u32) -> Expr {
+        Expr::Identifier(IdentifierExpr {
+            name: "x".into(),
+            span: Span::default(),
+            local: Some(LocalId(local)),
+        })
+    }
+
+    fn positive(e: Expr) -> Expr {
+        let zero = NumberExpr::new("0".to_string(), Some(ElementType::I32), Span::default());
+        Expr::RelationalOp(RelationalOpExpr {
+            lhs: Box::new(e),
+            op: RelationalOp::Gt,
+            rhs: Box::new(Expr::Number(zero)),
+            span: Span::default(),
+            operand_ty: Some(ElementType::I32),
+        })
+    }
+
+    fn names(checker: &TypeChecker<'_>, local: u32) -> Vec<bool> {
+        let var = hir::prover::Var {
+            name: "x".into(),
+            local: Some(LocalId(local)),
+        };
+        (checker.consteval.constraints.iter())
+            .map(|fact| fact.mentions_var(&var))
+            .collect()
+    }
+
+    #[test]
+    fn an_assignment_renames_the_facts_of_its_own_variable() {
+        with_two_xs(|checker| {
+            let int = Type::Scalar(ElementType::I32);
+            checker.name_the_old_value(&x(1), &int);
+            assert_eq!(names(checker, 0), [true, false]);
+            assert_eq!(names(checker, 1), [false, false]);
+        });
+    }
+
+    #[test]
+    fn the_end_of_a_scope_ends_the_facts_of_its_own_variables() {
+        with_two_xs(|checker| {
+            checker.pop_scope();
+            assert_eq!(names(checker, 0), [true, false]);
+            assert_eq!(names(checker, 1), [false, false]);
+            assert!(checker.prove_quietly(&positive(x(0))));
+        });
+    }
+}

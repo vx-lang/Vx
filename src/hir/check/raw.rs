@@ -1381,45 +1381,50 @@ impl<'a> TypeChecker<'a> {
         });
     }
 
-    /// Overwrite each prover fact that names a variable for which `is_one` is true with `0 == 0`.
-    pub(crate) fn forget_value_facts_naming_any(&mut self, is_one: impl Fn(&str) -> bool) {
-        let mut ended = None;
-        self.consteval
-            .constraints
-            .rewrite_naming_any(&is_one, |fact| {
-                let ended = ended.get_or_insert_with(|| Fact::new(no_fact()));
-                fact.mentions_any(&is_one).then(|| ended.clone())
-            });
-    }
-
     /// At the end of a scope, before its variables end. Each fact that the prover models about an
     /// integer variable of the scope keeps the value under a new name, `$gone_N`, so that
     /// `c.cap == n` still says what `c.cap` is. The caller ends the other facts.
     pub(crate) fn rename_the_integers_of_a_scope<'v>(
         &mut self,
-        vars: impl IntoIterator<Item = (&'v crate::symbol::Symbol, &'v Type)>,
+        vars: impl IntoIterator<Item = (crate::hir::prover::Var, &'v Type)>,
     ) {
-        for (name, ty) in vars {
+        for (x, ty) in vars {
             let int = match ty {
                 Type::Scalar(e) if e.int_bits().is_some() && *e != ElementType::Bool => e,
                 _ => continue,
             };
-            let x = name.as_ref();
-            let place = Expr::Identifier(IdentifierExpr::new(name.clone(), Span::default()));
-            let place = self.with_local_ids(place);
+            let place = Expr::Identifier(IdentifierExpr {
+                name: x.name.clone(),
+                span: Span::default(),
+                local: x.local,
+            });
             let old_values = &mut self.old_values;
-            let mut names = None;
-            self.consteval.constraints.rewrite_naming(x, |c| {
-                if !c.mentions(x) || !crate::hir::prover::is_modelled(c) {
+            let mut vars = None;
+            self.consteval.constraints.rewrite_naming(&x.name, |c| {
+                if !c.mentions_var(&x) || !crate::hir::prover::is_modelled(c) {
                     return None;
                 }
-                let names = names.get_or_insert_with(|| {
+                let vars = vars.get_or_insert_with(|| {
                     let gone = old_values.new_gone_name(int, &place);
-                    std::collections::HashMap::from([(name.clone(), gone)])
+                    [(x.clone(), gone)]
                 });
-                Some(Fact::new(crate::hir::prover::substitute_names(c, names)))
+                Some(Fact::new(crate::hir::prover::substitute_vars(c, vars)))
             });
         }
+    }
+
+    /// Ends each fact that names a variable of `vars`.
+    pub(crate) fn forget_value_facts_about_vars(&mut self, vars: &[crate::hir::prover::Var]) {
+        let mut ended = None;
+        let is_one = |name: &str| vars.iter().any(|v| v.name.as_ref() == name);
+        self.consteval
+            .constraints
+            .rewrite_naming_any(is_one, |fact| {
+                let ended = ended.get_or_insert_with(|| Fact::new(no_fact()));
+                vars.iter()
+                    .any(|v| fact.mentions_var(v))
+                    .then(|| ended.clone())
+            });
     }
 
     /// Before an assignment to the integer variable `place`: gives the old value a new name,
@@ -1442,19 +1447,22 @@ impl<'a> TypeChecker<'a> {
         if !self.fact_change_frames.is_empty() {
             return None;
         }
-        let old = self
-            .old_values
-            .new_name(int, &self.with_local_ids(place.clone()));
-        let x = id.name.as_ref();
-        let names = std::collections::HashMap::from([(id.name.clone(), old)]);
+        let place = self.with_local_ids(place.clone());
+        let Expr::Identifier(x) = &place else {
+            unreachable!("a name stays a name");
+        };
+        let x = crate::hir::prover::Var::of(x);
+        let old = self.old_values.new_name(int, &place);
+        let names = std::collections::HashMap::from([(id.name.clone(), old.clone())]);
+        let vars = [(x.clone(), old)];
         // Only a fact that names `x` changes, so a long run of assignments does not copy every
         // fact at each one.
-        self.consteval.constraints.rewrite_naming(x, |c| {
-            if !c.mentions(x) {
+        self.consteval.constraints.rewrite_naming(&x.name, |c| {
+            if !c.mentions_var(&x) {
                 return None;
             }
-            let renamed = Fact::new(crate::hir::prover::substitute_names(c, &names));
-            Some(match renamed.mentions(x) {
+            let renamed = Fact::new(crate::hir::prover::substitute_vars(c, &vars));
+            Some(match renamed.mentions_var(&x) {
                 true => Fact::new(no_fact()),
                 false => renamed,
             })
@@ -1473,22 +1481,24 @@ impl<'a> TypeChecker<'a> {
         ty: &Type,
         value: &Expr,
     ) -> Option<Option<Expr>> {
-        let (root, path) = field_path(place).filter(|(_, path)| !path.is_empty())?;
+        let place = self.with_local_ids(place.clone());
+        let (root, path) = field_var_path(&place).filter(|(_, path)| !path.is_empty())?;
         let int = match ty {
             Type::Scalar(e) if e.int_bits().is_some() && *e != ElementType::Bool => e,
             _ => return None,
         };
         // A change inside a call ends the facts after the call, and a raw pointer keeps no facts.
         if !self.fact_change_frames.is_empty()
-            || matches!(self.lookup(root.as_ref()), Some((Type::Pointer(..), _)))
+            || matches!(
+                self.lookup(root.name.as_ref()),
+                Some((Type::Pointer(..), _))
+            )
         {
             return None;
         }
-        let old = self
-            .old_values
-            .new_name(int, &self.with_local_ids(place.clone()));
-        self.consteval.constraints.rewrite_naming(&root, |c| {
-            if !c.mentions(root.as_ref()) {
+        let old = self.old_values.new_name(int, &place);
+        self.consteval.constraints.rewrite_naming(&root.name, |c| {
+            if !c.mentions_var(&root) {
                 return None;
             }
             let renamed = Fact::new(substitute_field(c, &root, &path, &old));
@@ -1497,7 +1507,7 @@ impl<'a> TypeChecker<'a> {
                 false => renamed,
             })
         });
-        self.pointer_facts.forget(root.as_ref());
+        self.pointer_facts.forget(root.name.as_ref());
         let fact = crate::hir::prover::is_modelled(value).then(|| {
             Expr::RelationalOp(RelationalOpExpr {
                 lhs: Box::new(place.clone()),
@@ -1530,7 +1540,7 @@ impl<'a> TypeChecker<'a> {
         {
             return false;
         }
-        self.end_the_facts_that_read(&root, &path);
+        self.end_the_facts_that_read(&self.var(&root), &path);
         if !behind {
             self.pointer_facts.forget(root.as_ref());
         }
@@ -1541,12 +1551,12 @@ impl<'a> TypeChecker<'a> {
     /// through its other fields.
     fn end_the_facts_that_read(
         &mut self,
-        root: &crate::symbol::Symbol,
+        root: &crate::hir::prover::Var,
         path: &[crate::symbol::Symbol],
     ) {
         let mut ended = None;
-        self.consteval.constraints.rewrite_naming(root, |c| {
-            (c.mentions(root.as_ref()) && names_more_than_other_fields(c, root, path))
+        self.consteval.constraints.rewrite_naming(&root.name, |c| {
+            (c.mentions_var(root) && names_more_than_other_fields(c, root, path))
                 .then(|| ended.get_or_insert_with(|| Fact::new(no_fact())).clone())
         });
     }
@@ -2069,7 +2079,7 @@ impl<'a> TypeChecker<'a> {
             // The callee writes behind the pointer that the field holds, not the other fields.
             for field in pointer_fields {
                 if let Some((root, path)) = field_path(field) {
-                    this.end_the_facts_that_read(&root, &path);
+                    this.end_the_facts_that_read(&this.var(&root), &path);
                 }
             }
             let mut changes = this.fact_change_frames.pop().unwrap_or_default();
@@ -2218,6 +2228,21 @@ pub(crate) fn field_path(e: &Expr) -> Option<(crate::symbol::Symbol, Vec<crate::
     }
 }
 
+/// `field_path`, with the variable that the root is.
+pub(crate) fn field_var_path(
+    e: &Expr,
+) -> Option<(crate::hir::prover::Var, Vec<crate::symbol::Symbol>)> {
+    match e {
+        Expr::Identifier(id) => Some((crate::hir::prover::Var::of(id), Vec::new())),
+        Expr::MemberAccess(m) => {
+            let (root, mut path) = field_var_path(&m.base)?;
+            path.push(m.member.clone());
+            Some((root, path))
+        }
+        _ => None,
+    }
+}
+
 /// `field_path`, with `(*r).f` read as `r.f`. A fact names a field behind a reference without
 /// the `*`.
 pub(crate) fn field_path_through_derefs(
@@ -2238,7 +2263,7 @@ pub(crate) fn field_path_through_derefs(
 /// `e` with `with` in place of each read of the field `path` of `root`.
 pub(crate) fn substitute_field(
     e: &Expr,
-    root: &crate::symbol::Symbol,
+    root: &crate::hir::prover::Var,
     path: &[crate::symbol::Symbol],
     with: &Expr,
 ) -> Expr {
@@ -2251,7 +2276,7 @@ pub(crate) fn substitute_field(
         return Expr::FunctionCall(call);
     }
     if let Expr::MemberAccess(_) = e {
-        if field_path(e).is_some_and(|(r, p)| r == *root && p == path) {
+        if field_var_path(e).is_some_and(|(r, p)| root.is(&r) && p == path) {
             return with.clone();
         }
     }
@@ -2298,25 +2323,25 @@ pub(crate) fn substitute_field(
 /// not.
 fn names_more_than_other_fields(
     e: &Expr,
-    root: &crate::symbol::Symbol,
+    root: &crate::hir::prover::Var,
     path: &[crate::symbol::Symbol],
 ) -> bool {
     let more = |x: &Expr| names_more_than_other_fields(x, root, path);
     match e {
-        Expr::MemberAccess(_) => match field_path(e) {
-            Some((r, p)) if r == *root => {
+        Expr::MemberAccess(_) => match field_var_path(e) {
+            Some((r, p)) if root.is(&r) => {
                 let n = p.len().min(path.len());
                 p[..n] == path[..n]
             }
             Some(_) => false,
-            None => expr_mentions(e, root.as_ref()),
+            None => expr_mentions_var(e, root),
         },
         Expr::BinaryOp(b) => more(&b.lhs) || more(&b.rhs),
         Expr::RelationalOp(r) => more(&r.lhs) || more(&r.rhs),
         Expr::LogicalOp(l) => more(&l.lhs) || more(&l.rhs),
         Expr::UnaryOp(u) => more(&u.expr),
         Expr::AsCast(c) => more(&c.expr),
-        _ => expr_mentions(e, root.as_ref()),
+        _ => expr_mentions_var(e, root),
     }
 }
 
@@ -2324,37 +2349,45 @@ fn names_more_than_other_fields(
 /// shape the walk does not enumerate counts as mentioning it, so an unknown container
 /// neutralizes rather than preserves.
 pub(crate) fn expr_mentions(e: &Expr, name: &str) -> bool {
+    expr_mentions_by(e, &|id| id.name.as_ref() == name)
+}
+
+/// As `expr_mentions`, for the variable `v`.
+pub(crate) fn expr_mentions_var(e: &Expr, v: &crate::hir::prover::Var) -> bool {
+    expr_mentions_by(e, &|id| v.names(id))
+}
+
+fn expr_mentions_by(e: &Expr, is: &dyn Fn(&IdentifierExpr) -> bool) -> bool {
+    let m = |x: &Expr| expr_mentions_by(x, is);
     match e {
-        Expr::Identifier(id) => id.name.as_ref() == name,
+        Expr::Identifier(id) => is(id),
         Expr::Number(_) | Expr::StringLiteral(_) | Expr::MemorySpace(_) | Expr::Topology(_) => {
             false
         }
-        Expr::EnumVariant(ev) => ev.payload.iter().flatten().any(|a| expr_mentions(a, name)),
-        Expr::FunctionCall(fc) => fc.args.iter().any(|a| expr_mentions(a, name)),
-        Expr::MethodCall(m) => {
-            expr_mentions(&m.base, name) || m.args.iter().any(|a| expr_mentions(a, name))
-        }
-        Expr::BinaryOp(b) => expr_mentions(&b.lhs, name) || expr_mentions(&b.rhs, name),
-        Expr::RelationalOp(r) => expr_mentions(&r.lhs, name) || expr_mentions(&r.rhs, name),
-        Expr::LogicalOp(l) => expr_mentions(&l.lhs, name) || expr_mentions(&l.rhs, name),
-        Expr::UnaryOp(u) => expr_mentions(&u.expr, name),
-        Expr::Borrow(b) => expr_mentions(&b.expr, name),
-        Expr::Dereference(d) => expr_mentions(&d.expr, name),
-        Expr::MemberAccess(m) => expr_mentions(&m.base, name),
-        Expr::IndexAccess(ix) => expr_mentions(&ix.base, name) || expr_mentions(&ix.index, name),
-        Expr::Range(r) => expr_mentions(&r.start, name) || expr_mentions(&r.end, name),
-        Expr::AsCast(c) => expr_mentions(&c.expr, name),
+        Expr::EnumVariant(ev) => ev.payload.iter().flatten().any(m),
+        Expr::FunctionCall(fc) => fc.args.iter().any(m),
+        Expr::MethodCall(mc) => m(&mc.base) || mc.args.iter().any(m),
+        Expr::BinaryOp(b) => m(&b.lhs) || m(&b.rhs),
+        Expr::RelationalOp(r) => m(&r.lhs) || m(&r.rhs),
+        Expr::LogicalOp(l) => m(&l.lhs) || m(&l.rhs),
+        Expr::UnaryOp(u) => m(&u.expr),
+        Expr::Borrow(b) => m(&b.expr),
+        Expr::Dereference(d) => m(&d.expr),
+        Expr::MemberAccess(ma) => m(&ma.base),
+        Expr::IndexAccess(ix) => m(&ix.base) || m(&ix.index),
+        Expr::Range(r) => m(&r.start) || m(&r.end),
+        Expr::AsCast(c) => m(&c.expr),
         _ => true,
     }
 }
 
-/// The names for which `expr_mentions(e, name)` is true, or `None` when it is true for every name.
-/// Keep the two walks alike: a `Fact` answers `expr_mentions` from this list.
-pub(crate) fn names_in_a_fact(e: &Expr) -> Option<Box<[crate::symbol::Symbol]>> {
-    fn walk(e: &Expr, names: &mut Vec<crate::symbol::Symbol>) -> bool {
+/// The variables whose names `expr_mentions(e, name)` is true for, or `None` when it is true for
+/// every name. Keep the two walks alike: a `Fact` answers `expr_mentions` from this list.
+pub(crate) fn vars_in_a_fact(e: &Expr) -> Option<Box<[crate::hir::prover::Var]>> {
+    fn walk(e: &Expr, names: &mut Vec<crate::hir::prover::Var>) -> bool {
         match e {
             Expr::Identifier(id) => {
-                names.push(id.name.clone());
+                names.push(crate::hir::prover::Var::of(id));
                 true
             }
             Expr::Number(_) | Expr::StringLiteral(_) | Expr::MemorySpace(_) | Expr::Topology(_) => {

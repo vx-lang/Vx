@@ -262,7 +262,7 @@ impl TypeChecker<'_> {
         let ty = self.vec_element_type(&variable(v))?;
         let value = self.vec_reads_as_elements(value);
         let old = self.name_the_old_length_of(v)?;
-        let value = substitute_field(&value, v, &["len".into()], &old);
+        let value = substitute_field(&value, &self.var(v), &["len".into()], &old);
         let element = self.keep_facts_over_a_write_to(
             v,
             std::slice::from_ref(&old),
@@ -314,11 +314,12 @@ impl TypeChecker<'_> {
         self.pointer_facts.forget(v.as_ref());
         let old = self.old_values.new_name(&int, &self.with_local_ids(len));
         let path = ["len".into()];
+        let var = self.var(v);
         self.consteval
             .constraints
             .rewrite_naming(v.as_ref(), |fact| {
-                fact.mentions(v.as_ref())
-                    .then(|| Fact::new(substitute_field(fact, v, &path, &old)))
+                fact.mentions_var(&var)
+                    .then(|| Fact::new(substitute_field(fact, &var, &path, &old)))
             });
         Some(old)
     }
