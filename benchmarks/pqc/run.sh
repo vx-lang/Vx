@@ -26,7 +26,8 @@ trap 'rm -rf "$work"' EXIT
 bin=$work/bin
 mkdir -p "$out/logs" "$bin"
 
-# A run starts when the 1-minute load average is below this, or after 10 minutes.
+# A run starts when the 1-minute load average is below this. A busy machine gives wrong times, so
+# the script stops if the load stays higher for 10 minutes.
 idle_load=${IDLE_LOAD:-2.0}
 
 load() {
@@ -40,6 +41,8 @@ wait_for_idle() {
         fi
         sleep 5
     done
+    echo "FAIL: the load average was still $(load) after 10 minutes. A run starts only below $idle_load." >&2
+    exit 1
 }
 
 # Keeps a Mac awake during a run. On Linux, PIN_CPU=<core> runs the program on that core.

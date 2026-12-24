@@ -33,11 +33,18 @@ shared secret and the first bytes of the ciphertext, and `run.sh` checks that th
 ```sh
 git clone --branch v2.1.0 https://github.com/pq-code-package/mlkem-native.git ~/mlkem-native
 source config.local
+cargo build --release
+scripts/build_solver_library.sh target/release/vxc
 MLKEM_NATIVE=~/mlkem-native benchmarks/pqc/run.sh benchmarks/pqc/results/<date>-<machine> 5
 python3 benchmarks/pqc/summarize.py benchmarks/pqc/results/<date>-<machine>
 ```
 
-`VXC` names the compiler, and `IDLE_LOAD` the load average below which a run starts.
+Build vxc with `cargo build --release`. `cargo build --release --bin vxc` does not rebuild
+`libvx_std_core`. Run the solver script again after each build. With an old library, vxc can
+report wrong prover errors in `vx_pqc` (issue #5793).
+
+`VXC` names the compiler, and `IDLE_LOAD` the load average below which a run starts. If the load
+stays higher for 10 minutes, `run.sh` stops.
 
 ## Results
 
