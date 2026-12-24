@@ -1959,17 +1959,21 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Whether a value of type `ty` can hold a raw pointer, also inside a struct or behind a
-    /// reference. A type that the checker cannot see into can. A `Vec` of the standard library
-    /// counts only by its elements, so a call that gets `&v` keeps the facts about `v`.
+    /// Whether a value of type `ty` can hold a raw pointer to write through, also inside a struct
+    /// or behind a reference. A type that the checker cannot see into can. A write through a
+    /// `*const T` is an error, so it counts only by `T`. A `Vec` of the standard library counts
+    /// only by its elements. So a call that gets a `Slice` or `&v` keeps the facts about `v`.
     fn type_holds_a_raw_pointer(
         &self,
         ty: &Type,
         seen: &mut std::collections::HashSet<String>,
     ) -> bool {
         match ty {
-            Type::Pointer(..) | Type::Generic(..) | Type::Closure(..) | Type::Unknown => true,
-            Type::Borrow { inner, .. }
+            Type::Pointer(_, _, true) | Type::Generic(..) | Type::Closure(..) | Type::Unknown => {
+                true
+            }
+            Type::Pointer(inner, _, false)
+            | Type::Borrow { inner, .. }
             | Type::Ref(inner, _)
             | Type::Pinned(inner, _)
             | Type::Verified(inner)
