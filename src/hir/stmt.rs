@@ -865,7 +865,14 @@ impl<'a> TypeChecker<'a> {
                 self.check_spawn_let(decl, consume)
             }
             Statement::LetDecl(decl) => {
+                let from_a_raw_pointer =
+                    self.may_give_a_reference_from_a_raw_pointer(&decl.expr, &Default::default());
                 self.check_let_decl_stmt(decl, consume);
+                self.note_a_reference_from_a_raw_pointer(
+                    &decl.name,
+                    decl.local,
+                    from_a_raw_pointer,
+                );
                 self.note_token_let(&decl.name, decl.span);
             }
             Statement::ForLoop(floop) => self.check_for_loop_stmt(floop, consume, return_type),
@@ -909,7 +916,17 @@ impl<'a> TypeChecker<'a> {
                     *stmt = Statement::ExprStmt(ExprStmtStmt::new(call, true, span));
                     self.check_statement(stmt, return_type, consume);
                 } else {
+                    let from_a_raw_pointer =
+                        self.may_give_a_reference_from_a_raw_pointer(rhs, &Default::default());
                     *in_place = self.check_assign_stmt(lhs, None, rhs, consume, None);
+                    let mut root = &*lhs;
+                    while let Expr::MemberAccess(m) = root {
+                        root = &m.base;
+                    }
+                    if let Expr::Identifier(id) = root {
+                        let (name, local) = (id.name.clone(), id.local);
+                        self.note_a_reference_from_a_raw_pointer(&name, local, from_a_raw_pointer);
+                    }
                 }
             }
             Statement::CompoundAssign(CompoundAssignStmt {
@@ -2092,6 +2109,13 @@ impl<'a> TypeChecker<'a> {
         };
         let local = self.local_of_binder(local, iter, crate::syntax::LocalKind::For);
         self.insert_local(iter.clone(), iter_ty, local); // Still assuming i64 for most things, but it works for our current test cases.
+        let from_a_raw_pointer =
+            self.may_give_a_reference_from_a_raw_pointer(iterable, &Default::default());
+        self.note_a_reference_from_a_raw_pointer(
+            &iter.as_str().into(),
+            Some(local),
+            from_a_raw_pointer,
+        );
 
         // A range loop constrains its induction variable: `for i in a..b` gives
         // `a <= i && i < b` for the body. Recorded as prover facts so bounds obligations
