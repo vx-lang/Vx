@@ -233,6 +233,10 @@ struct TrafficSnapshot {
     tile_holder: Option<String>,
     moved_out: Vec<(String, Vec<u32>, Vec<crate::hir::check::tasks::TaskLevel>)>,
     capacity_summaries: ListSnapshot<crate::hir::check::capacity_fold::FnCapacitySummary>,
+    build_program_graphs: bool,
+    program_graphs: ListSnapshot<crate::report::FnProgramGraph>,
+    route_functions: ListSnapshot<String>,
+    placed_locals: HashMap<crate::syntax::LocalId, crate::hir::check::program_graph::PlacedLocal>,
 }
 
 impl TrafficSnapshot {
@@ -254,6 +258,10 @@ impl TrafficSnapshot {
             tile_holder,
             moved_out,
             capacity_summaries,
+            build_program_graphs,
+            program_graphs,
+            route_functions,
+            placed_locals,
         } = traffic;
         Self {
             staging_routes: ListSnapshot::capture(
@@ -278,6 +286,16 @@ impl TrafficSnapshot {
                 capacity_summaries,
                 before.map(|b| &b.capacity_summaries),
             ),
+            build_program_graphs: *build_program_graphs,
+            program_graphs: ListSnapshot::capture(
+                program_graphs,
+                before.map(|b| &b.program_graphs),
+            ),
+            route_functions: ListSnapshot::capture(
+                route_functions,
+                before.map(|b| &b.route_functions),
+            ),
+            placed_locals: placed_locals.clone(),
         }
     }
 
@@ -299,6 +317,10 @@ impl TrafficSnapshot {
             tile_holder,
             moved_out,
             capacity_summaries,
+            build_program_graphs,
+            program_graphs,
+            route_functions,
+            placed_locals,
         } = self;
         staging_routes.restore(&mut traffic.staging_routes);
         resident_sets.restore(&mut traffic.resident_sets);
@@ -316,6 +338,10 @@ impl TrafficSnapshot {
         traffic.tile_holder = tile_holder;
         traffic.moved_out = moved_out;
         capacity_summaries.restore(&mut traffic.capacity_summaries);
+        traffic.build_program_graphs = build_program_graphs;
+        program_graphs.restore(&mut traffic.program_graphs);
+        route_functions.restore(&mut traffic.route_functions);
+        traffic.placed_locals = placed_locals;
     }
 }
 
@@ -374,6 +400,7 @@ pub(crate) struct CheckerSnapshot {
     string_literal_lets: Vec<std::rc::Rc<HashMap<String, usize>>>,
     changed_vars: std::collections::HashSet<String>,
     fact_change_frames: Vec<Vec<(String, bool)>>,
+    references_from_raw_pointers: std::collections::HashSet<crate::syntax::LocalId>,
     old_values: crate::hir::check::old_values::OldValuesSnapshot,
     invariant_goals: Vec<crate::hir::check::invariant_proofs::InvariantGoal>,
     invariants_a_loop_keeps: Vec<String>,
@@ -478,6 +505,7 @@ impl<'a> TypeChecker<'a> {
             string_literal_lets,
             changed_vars,
             fact_change_frames,
+            references_from_raw_pointers,
             old_values,
             invariant_goals,
             // Whether a solver can start does not change, and the types whose invariants were not
@@ -569,6 +597,7 @@ impl<'a> TypeChecker<'a> {
             string_literal_lets: string_literal_lets.clone(),
             changed_vars: changed_vars.clone(),
             fact_change_frames: fact_change_frames.clone(),
+            references_from_raw_pointers: references_from_raw_pointers.clone(),
             old_values: old_values.snapshot(before.map(|b| &b.old_values)),
             invariant_goals: invariant_goals.clone(),
             invariants_a_loop_keeps: invariants_a_loop_keeps.clone(),
@@ -649,6 +678,7 @@ impl<'a> TypeChecker<'a> {
             string_literal_lets,
             changed_vars,
             fact_change_frames,
+            references_from_raw_pointers,
             old_values,
             invariant_goals,
             invariants_a_loop_keeps,
@@ -725,6 +755,7 @@ impl<'a> TypeChecker<'a> {
         self.string_literal_lets = string_literal_lets;
         self.changed_vars = changed_vars;
         self.fact_change_frames = fact_change_frames;
+        self.references_from_raw_pointers = references_from_raw_pointers;
         self.old_values.restore(old_values);
         self.invariant_goals = invariant_goals;
         self.invariants_a_loop_keeps = invariants_a_loop_keeps;

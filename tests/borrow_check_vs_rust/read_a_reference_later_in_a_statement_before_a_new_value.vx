@@ -1,0 +1,19 @@
+// `r` borrows `x`. One statement calls `bumpret(&mut x)` and then reads `*r`. The next
+// statement gives `r` a new value, which cannot hide the read in the first statement.
+//
+// RUST: E0502
+// VX: E4003
+fn bumpret(m : &mut i64) -> i64 {
+  *m = *m + 1i64;
+  return *m;
+}
+
+fn main() -> i32 {
+  let mut x = 1i64;
+  let y = 2i64;
+  let mut r = &x;
+  let z = bumpret(&mut x) + *r;
+  r = &y;
+  println!("{}", z + *r);
+  return 0;
+}

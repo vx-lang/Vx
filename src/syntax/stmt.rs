@@ -290,6 +290,9 @@ pub const ASSUME: &str = "vx::assume";
 #[derive(Debug, PartialEq, Clone)]
 pub struct DropStmt {
     pub name: Symbol,
+    /// The local that `name` is. A later `let` of the same name can hide it here. `None` until
+    /// the checker gives IDs to the locals that it added.
+    pub local: Option<super::LocalId>,
     /// The fields to follow from `name` to the tensor freed: `["inner", "t"]` for
     /// `name.inner.t`. Empty when `name` is the tensor.
     pub path: Vec<Symbol>,
@@ -316,6 +319,14 @@ pub struct DropStmt {
 }
 
 impl DropStmt {
+    /// Whether this drop frees the local that `l` declares.
+    pub fn frees_the_local_of(&self, l: &LetDeclStmt) -> bool {
+        match self.local {
+            Some(local) => l.local == Some(local),
+            None => l.name == self.name,
+        }
+    }
+
     /// For a drop that calls a `Drop` impl, or drops an enum's payload: the statements that do
     /// it, inside `if !moved { .. }` when the value may have been moved.
     ///

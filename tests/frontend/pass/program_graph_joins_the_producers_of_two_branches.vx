@@ -1,0 +1,57 @@
+//===- program_graph_joins_the_producers_of_two_branches.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `pick` writes `x` in a `spawn` region only when `flag` is true. So the value that `pick`
+// returns comes from the transfer or from the region, and the program graph cannot know which.
+// Both edges into the `return` node have `"may": true`.
+//
+// RUN: vxc %s --action emit-mlir -o /dev/null --diagnostics-json 2>/dev/null | FileCheck %s
+// CHECK: "program_graph": [
+// CHECK-NEXT: {
+// CHECK-NEXT: "function": "pick",
+// CHECK-NEXT: "nodes": [
+// CHECK-NEXT: {"id": 0, "kind": "transfer", "space": "HBM", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "route_index": 0},
+// CHECK-NEXT: {"id": 1, "kind": "spawn", "topology": "Device", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "spawn_region_index": 0, "route_indices": []},
+// CHECK-NEXT: {"id": 2, "kind": "return", "space": "HBM", "line": {{[0-9]+}}, "column": {{[0-9]+}}}
+// CHECK-NEXT: ],
+// CHECK-NEXT: "edges": [
+// CHECK-NEXT: {"from": 0, "to": 2, "buffer": "x", "space": "HBM", "buffer_bytes": 16, "may": true},
+// CHECK-NEXT: {"from": 1, "to": 2, "buffer": "x", "space": "HBM", "buffer_bytes": 16, "may": true}
+// CHECK-NEXT: ],
+// CHECK-NEXT: "loops": [],
+// CHECK-NEXT: "edges_absent_reason": null
+
+Memory CPU_DRAM {}
+
+Memory HBM {
+  scope: device, managed: explicit
+}
+
+Topology Device {
+  memory: Memory::HBM,
+  visible: [Memory::HBM],
+  transfer Memory::CPU_DRAM -> Memory::HBM : 10 GB/s,
+  transfer Memory::HBM -> Memory::CPU_DRAM : 10 GB/s
+}
+
+fn pick(flag : bool) -> Tensor<f32, [4], Memory::HBM> {
+  let h = Tensor<f32, [4]>::fill(1.0);
+  let mut x = transfer(h, Memory::HBM);
+  if flag {
+    spawn on(Topology::Device) {
+      for i in 0..4 {
+        x[i] = 2.0;
+      }
+    }
+  }
+  return x;
+}
+
+fn main() -> i32 {
+  let _y = pick(true);
+  return 0;
+}

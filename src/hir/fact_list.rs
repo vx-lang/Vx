@@ -57,10 +57,10 @@ impl Chunk {
     }
 
     fn count_names(&mut self, fact: &Fact) {
-        match fact.names() {
-            Some(names) => {
-                for name in names.iter() {
-                    *self.names.entry(name.clone()).or_default() += 1;
+        match fact.vars() {
+            Some(vars) => {
+                for v in vars.iter() {
+                    *self.names.entry(v.name.clone()).or_default() += 1;
                 }
             }
             None => self.naming_every_variable += 1,
@@ -68,13 +68,13 @@ impl Chunk {
     }
 
     fn uncount_names(&mut self, fact: &Fact) {
-        match fact.names() {
-            Some(names) => {
-                for name in names.iter() {
-                    let count = self.names.get_mut(name).expect("a counted name");
+        match fact.vars() {
+            Some(vars) => {
+                for v in vars.iter() {
+                    let count = self.names.get_mut(&v.name).expect("a counted name");
                     *count -= 1;
                     if *count == 0 {
-                        self.names.remove(name);
+                        self.names.remove(&v.name);
                     }
                 }
             }
@@ -304,7 +304,7 @@ impl FactList {
             }
             if chunk.naming_every_variable > 0 {
                 for fact in &chunk.facts {
-                    if fact.names().is_none() {
+                    if fact.vars().is_none() {
                         crate::syntax::visit_expr(fact, &mut |e| {
                             if let crate::syntax::Expr::Identifier(id) = e {
                                 if remaining_set.remove(id.name.as_ref()) {
@@ -518,7 +518,7 @@ mod tests {
     }
 
     fn names(list: &FactList) -> Vec<String> {
-        let name = |fact: &Fact| fact.names().expect("a name")[0].to_string();
+        let name = |fact: &Fact| fact.vars().expect("a name")[0].name.to_string();
         list.iter().map(name).collect()
     }
 
@@ -787,7 +787,7 @@ mod tests {
             ))],
             Span::default(),
         )));
-        assert!(unnamed.names().is_none());
+        assert!(unnamed.vars().is_none());
         facts.push(unnamed);
 
         // Empty query.

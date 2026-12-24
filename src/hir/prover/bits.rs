@@ -149,7 +149,7 @@ fn place_name(e: &Expr) -> Option<String> {
     let bare = |e: &Expr| place_name(e).map(|n| n.replace('|', ""));
     match e {
         Expr::Identifier(id) if !is_bool_literal(&id.name) && id.name.as_ref() != "_" => {
-            Some(format!("|{}|", id.name.replace('.', "_").replace('|', "")))
+            Some(format!("|{}|", super::solver_name(id).replace('|', "")))
         }
         Expr::MemberAccess(m) => Some(format!("|{}.{}|", bare(&m.base)?, m.member)),
         Expr::IndexAccess(i) => {

@@ -284,9 +284,9 @@ pub struct DriverOptions {
     /// buffering, which the memory model otherwise forbids. The default,
     /// `-fno-weak-relaxed-atomics`, makes each relaxed read an acquire read.
     ///
-    /// `-fbounds-checks`: an index outside the shape of a tensor stops the program with an
-    /// error. The check is in CPU code, not in a GPU kernel. The default, `-fno-bounds-checks`,
-    /// does not check indices.
+    /// `-fbounds-checks`, the default: an index outside the shape of a tensor stops the program
+    /// with an error. The check is in CPU code, not in a GPU kernel. `-fno-bounds-checks` does not
+    /// check indices.
     ///
     /// For each feature, the last one wins
     #[arg(short = 'f', value_name = "FEATURE", value_parser = ["auto-schedule-levels", "no-auto-schedule-levels", "weak-relaxed-atomics", "no-weak-relaxed-atomics", "bounds-checks", "no-bounds-checks"])]
@@ -355,28 +355,29 @@ fn set_lowering_target<'c>(
 }
 
 impl DriverOptions {
-    /// Whether `-f<name>` is on: the last of it and `-fno-<name>`.
-    fn feature(&self, name: &str) -> bool {
+    /// Whether `-f<name>` is on: the last of it and `-fno-<name>`, or `default` when the command
+    /// line has neither.
+    fn feature(&self, name: &str, default: bool) -> bool {
         self.features
             .iter()
             .rev()
             .find(|f| f.strip_prefix("no-").unwrap_or(f) == name)
-            .is_some_and(|f| f == name)
+            .map_or(default, |f| f == name)
     }
 
     /// Whether `-fauto-schedule-levels` is on.
     pub fn auto_schedule_levels(&self) -> bool {
-        self.feature("auto-schedule-levels")
+        self.feature("auto-schedule-levels", false)
     }
 
     /// Whether `-fweak-relaxed-atomics` is on.
     pub fn weak_relaxed_atomics(&self) -> bool {
-        self.feature("weak-relaxed-atomics")
+        self.feature("weak-relaxed-atomics", false)
     }
 
-    /// Whether `-fbounds-checks` is on.
+    /// Whether `-fbounds-checks` is on. It is the default.
     pub fn bounds_checks(&self) -> bool {
-        self.feature("bounds-checks")
+        self.feature("bounds-checks", true)
     }
 
     /// Whether `--sanitize=thread` is on.
@@ -1472,6 +1473,7 @@ impl CompilerDriver {
         // Everything that is about the program as a whole rather than one function, before any
         // body is checked. Shared with the parallel pipeline so the two frontends cannot drift.
         checker.errors.file = whole_program_file;
+        checker.traffic.build_program_graphs = self.options.diagnostics_json.is_some();
         checker.check_whole_program_declarations();
         // Each type, trait and constant that a file names, from the bodies as written.
         checker.check_names_reach_their_items(std::iter::once(&*ast).chain(other_asts.values()));
@@ -1644,6 +1646,7 @@ impl CompilerDriver {
                 &checker.traffic.staging_routes,
                 &checker.traffic.resident_sets,
                 &checker.traffic.spawn_regions,
+                &checker.traffic.program_graphs,
                 filename,
                 self.options
                     .machine
@@ -3098,7 +3101,8 @@ mod tests {
         let o = parse(&["-fbounds-checks", "-fno-weak-relaxed-atomics"]);
         assert!(o.bounds_checks());
         assert!(!parse(&["-fbounds-checks", "-fno-bounds-checks"]).bounds_checks());
-        assert!(!parse(&[]).bounds_checks());
+        assert!(parse(&["-fno-bounds-checks", "-fbounds-checks"]).bounds_checks());
+        assert!(parse(&[]).bounds_checks());
     }
 
     /// Two modules can declare a host topology at once -- `--machine fleet/h100.vx --host default`

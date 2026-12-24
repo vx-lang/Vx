@@ -181,8 +181,8 @@ impl DifferenceFacts {
 }
 
 impl TypeChecker<'_> {
-    /// With `-fbounds-checks`, the program stops at `q[a..b]` unless `0 <= a <= b <= rows`. So
-    /// the code after it can use these facts. A GPU kernel has no checks, so only CPU code gets
+    /// With the index checks, the default, the program stops at `q[a..b]` unless
+    /// `0 <= a <= b <= rows`. So the code after it can use these facts. A GPU kernel has no checks, so only CPU code gets
     /// them. `base` is the type of `q`.
     pub(crate) fn add_facts_of_a_range_check(&mut self, base: &Type, index: &Expr) {
         let checked = self.worker.global.bounds_checks
@@ -240,10 +240,10 @@ impl TypeChecker<'_> {
             })
         };
         let (a, b) = ((*range.start).clone(), (*range.end).clone());
-        self.consteval.add_fact(at_least(a.clone(), number(0)));
-        self.consteval.add_fact(at_least(b.clone(), a));
+        self.add_fact(at_least(a.clone(), number(0)));
+        self.add_fact(at_least(b.clone(), a));
         if let Some(rows) = rows {
-            self.consteval.add_fact(at_least(number(rows), b));
+            self.add_fact(at_least(number(rows), b));
         }
     }
 
@@ -298,8 +298,12 @@ impl TypeChecker<'_> {
         // says the same about `x` only where `x + c` does not wrap. So it waits until the other
         // facts show that.
         let mut waiting: Vec<(Atom, Vec<(usize, i128)>)> = Vec::new();
+        // A node is a name, so a fact about a local that another of its name hides says nothing
+        // about the node.
         for fact in self.consteval.constraints.iter() {
-            self.add_atoms(&mut facts, fact, true, &mut waiting);
+            if !self.names_a_hidden_local(fact) {
+                self.add_atoms(&mut facts, fact, true, &mut waiting);
+            }
         }
         loop {
             let before = waiting.len();
