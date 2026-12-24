@@ -1,0 +1,46 @@
+//===- a_trait_clause_uses_the_parameter_names_of_each_impl.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Each impl of a trait method gets the `ensures` clauses of the trait, written with the names of
+// its own parameters. The names change inside an index and a cast too, so the prover proves each
+// clause against the body of the impl.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: {{^}}pick: 3, widen: 5{{$}}
+
+import core::convert;
+
+trait Pick {
+  fn pick(self : &Self, t : &Tensor<i32, [4]>, i : usize) -> i32
+  ensures return == t[i];
+
+  fn widen(self : &Self, i : i32) -> i64
+  ensures return == i as i64;
+}
+
+struct Picker {
+  x : i32,
+}
+
+impl Pick for Picker {
+  fn pick(self : &Self, u : &Tensor<i32, [4]>, j : usize) -> i32 {
+    return u[j];
+  }
+
+  fn widen(self : &Self, j : i32) -> i64 {
+    return i64::from(j);
+  }
+}
+
+fn main() -> i32 {
+  let t = Tensor<i32, [4]>::fill(3);
+  let p = Picker {
+    x : 0
+  };
+  println!("pick: {}, widen: {}", p.pick(&t, 2), p.widen(5));
+  return 0;
+}
