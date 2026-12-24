@@ -88,10 +88,23 @@ fn hide_a_local(c : bool) -> i64 {
   return first(p);
 }
 
+// The `n` of the pointer `ensures` is the parameter. The `let` and the assignment change another
+// `n`.
+fn hide_a_parameter_of_an_ensures(p : *const i64, n : i64) -> *const i64
+requires valid(p, n)
+ensures valid(return, n)
+{
+  let mut n = 1i64;
+  n = n + 1i64;
+  print(n);
+  return p;
+}
+
 fn main() -> i32 {
   let x = 5i64;
   let p : *const i64 = &x;
   let a = hide_the_length(p, 1i64) + hide_the_pointer(p, 1i64, p);
   let b = change_the_new_length(p, 1i64) + hide_in_a_loop(p, 1i64) + hide_a_local(true);
-  return (a + b) as i32;
+  let q = hide_a_parameter_of_an_ensures(p, 1i64);
+  return (a + b + first(q)) as i32;
 }
