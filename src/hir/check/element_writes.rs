@@ -12,13 +12,12 @@
 use super::range_quantifiers::{equal_names, has_a_range, quantifier};
 use crate::hir::check::raw::{expr_mentions, no_fact};
 use crate::hir::check_state::Fact;
-use crate::hir::prover::{is_modelled, substitute_names, to_source};
+use crate::hir::prover::{is_modelled, substitute_vars, to_source};
 use crate::hir::stmt::read_lost_invariant;
 use crate::syntax::{
     ElementType, Expr, FunctionCallExpr, IdentifierExpr, IndexAccessExpr, LogicalOp, LogicalOpExpr,
     NumberExpr, RelationalOp, RelationalOpExpr, Span, Type, UnaryOp,
 };
-use std::collections::HashMap;
 
 /// `fact` after the write `a[i] = ..`, or `None` when the fact must end. A read `a[t]` keeps its
 /// value unless `t == i`, so the fact becomes `t == i || fact`. For the write `a[i][j] = ..`, a
@@ -513,12 +512,13 @@ impl crate::hir::TypeChecker<'_> {
             && only_element_reads(value, a, index.len(), &mut reads, fields_stay);
         // A value that reads `a`, as in `a[i] = a[i] + 1`, reads it before the write. So that
         // tensor gets a new name, `$tensor_N`, and each fact about `a` gets a copy about it.
+        let var = self.var(base);
         let before = match int {
             Some(int) if known && !reads.is_empty() => {
                 let name = format!("$tensor_{}", self.tensor_values.len());
                 self.tensor_values.push(int.clone());
                 let name = Expr::Identifier(IdentifierExpr::new(name.into(), Span::default()));
-                Some(HashMap::from([(base.clone(), name)]))
+                Some([(var.clone(), name)])
             }
             _ => None,
         };
@@ -534,7 +534,7 @@ impl crate::hir::TypeChecker<'_> {
                 .map(|v| &v.ty.0)
         };
         self.consteval.constraints.rewrite_naming(a, |fact| {
-            if !fact.mentions(a) {
+            if !fact.mentions_var(&var) {
                 return None;
             }
             // The write ends the parts of `(a == x) || (a == y)` that name `a`, but the elements
@@ -542,7 +542,7 @@ impl crate::hir::TypeChecker<'_> {
             if let Some(range) = one_of_tensors_as_elements(fact, a, &type_of) {
                 if let Some(before) = &before {
                     if only_element_reads(&range, a, index.len(), &mut Vec::new(), false) {
-                        copies.push(substitute_names(&range, before));
+                        copies.push(substitute_vars(&range, before));
                     }
                 }
                 elements_of_one_of.extend(after_a_write(&range, a, index, fields_stay, exact));
@@ -553,7 +553,7 @@ impl crate::hir::TypeChecker<'_> {
                 if read_lost_invariant(fact).is_none()
                     && only_element_reads(fact, a, index.len(), &mut Vec::new(), false)
                 {
-                    copies.push(substitute_names(fact, before));
+                    copies.push(substitute_vars(fact, before));
                 }
             }
             Some(
@@ -564,7 +564,7 @@ impl crate::hir::TypeChecker<'_> {
         self.add_facts(copies);
         self.add_facts(elements_of_one_of);
         let value = match &before {
-            Some(before) => substitute_names(value, before),
+            Some(before) => substitute_vars(value, before),
             None => value.clone(),
         };
         let place = index.iter().fold(
@@ -585,6 +585,7 @@ impl crate::hir::TypeChecker<'_> {
 mod tests {
     use super::*;
     use crate::syntax::Dim;
+    use std::collections::HashMap;
 
     fn tensor(element: ElementType, lengths: &[i64]) -> Type {
         let dims = lengths
