@@ -1,0 +1,99 @@
+//===- pointer_facts_about_a_hidden_variable_that_do_not_hold.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// A new variable can have the name of a pointer or of a number that a pointer fact names. A fact
+// about the old variable says nothing about the new one, so the compiler must refuse each call
+// below. `pointer_facts_about_a_variable_that_a_let_hides.vx` has the calls that it proves.
+
+import core::ptr;
+import core::option;
+
+fn first(p : *const i64) -> i64
+requires valid(p, 1i64)
+{
+  return unsafe { p[0] };
+}
+
+fn sum(p : *const i64, n : i64) -> i64
+requires valid(p, n)
+{
+  let mut total = 0i64;
+  for i in 0i64..n {
+    total = total + unsafe { p[i] };
+  }
+  return total;
+}
+
+// The `p` of the arm is another pointer.
+fn a_match_arm(p : *const i64, o : Option<*const i64>) -> i64
+requires valid(p, 1i64)
+{
+  match o {
+    Option<*const i64>::Some(p) => {
+      // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:14: this call to 'first' may not meet its precondition `valid(p, 1)`
+      return first(p);
+    }
+    Option<*const i64>::None => {
+      return first(p);
+    }
+  }
+}
+
+fn a_closure_parameter(p : *const i64, q : *const i64) -> i64
+requires valid(p, 1i64)
+{
+  let g = |p : *const i64| -> i64 {
+    // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:5: this call to 'first' may not meet its precondition `valid(p, 1)`
+    first(p)
+  };
+  return g(q);
+}
+
+fn a_let_of_another_pointer(p : *const i64, q : *const i64) -> i64
+requires valid(p, 1i64)
+{
+  let p = q;
+  // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:10: this call to 'first' may not meet its precondition `valid(p, 1)`
+  return first(p);
+}
+
+fn a_longer_length(p : *const i64, n : i64) -> i64
+requires valid(p, n)
+{
+  let n = n + 5i64;
+  // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:10: this call to 'sum' may not meet its precondition `valid(p, n)`
+  return sum(p, n);
+}
+
+fn a_loop_variable(p : *const i64, n : i64) -> i64
+requires valid(p, n)
+{
+  let mut t = 0i64;
+  for n in 0i64..1000i64 {
+    // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:13: this call to 'sum' may not meet its precondition `valid(p, n)`
+    t = t + sum(p, n);
+  }
+  return t;
+}
+
+// The end of the loop gives the value of the loop variable a new name. The fact about the
+// parameter `n` does not become a fact about that value.
+fn the_end_of_a_loop(p : *const i64, n : i64) -> i64
+requires valid(p, n)
+{
+  for n in 0i64..50i64 {
+    let _m = n;
+  }
+  // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:10: this call to 'sum' may not meet its precondition `valid(p, n)`
+  return sum(p, 50i64);
+}
+
+fn main() -> i32 {
+  return 0;
+}

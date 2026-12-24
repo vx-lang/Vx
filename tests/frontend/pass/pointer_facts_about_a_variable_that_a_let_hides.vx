@@ -1,0 +1,97 @@
+//===- pointer_facts_about_a_variable_that_a_let_hides.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: func.func @main
+//
+// A new variable in a block can hide a pointer, a number or a local that a pointer fact names.
+// The fact stays a fact about the hidden variable. So after the block, each call below proves
+// its `requires`. `pointer_facts_about_a_hidden_variable_that_do_not_hold.vx` has the calls that
+// the compiler must refuse.
+
+import core::ptr;
+
+fn first(p : *const i64) -> i64
+requires valid(p, 1i64)
+{
+  return unsafe { p[0] };
+}
+
+fn sum(p : *const i64, n : i64) -> i64
+requires valid(p, n)
+requires initialized(p, n)
+{
+  let mut total = 0i64;
+  for i in 0i64..n {
+    total = total + unsafe { p[i] };
+  }
+  return total;
+}
+
+fn hide_the_length(p : *const i64, n : i64) -> i64
+requires valid(p, n)
+requires initialized(p, n)
+{
+  if n > 2i64 {
+    let n = 1i64;
+    print(n);
+  }
+  return sum(p, n);
+}
+
+fn hide_the_pointer(p : *const i64, n : i64, q : *const i64) -> i64
+requires valid(p, n)
+requires initialized(p, n)
+{
+  if n > 2i64 {
+    let p = q;
+    let _r = p;
+  }
+  return sum(p, n);
+}
+
+// A change of the new `n` is not a change of the parameter.
+fn change_the_new_length(p : *const i64, n : i64) -> i64
+requires valid(p, n)
+requires initialized(p, n)
+{
+  if n > 2i64 {
+    let mut n = 1i64;
+    n = n + 1i64;
+    print(n);
+  }
+  return sum(p, n);
+}
+
+fn hide_in_a_loop(p : *const i64, n : i64) -> i64
+requires valid(p, n)
+requires initialized(p, n)
+{
+  for n in 0i64..3i64 {
+    print(n);
+  }
+  return sum(p, n);
+}
+
+// The end of the block ends the storage of the new `x`, not of the `x` that `p` points at.
+fn hide_a_local(c : bool) -> i64 {
+  let x = 5i64;
+  let p : *const i64 = &x;
+  if c {
+    let x = 6i64;
+    print(x);
+  }
+  return first(p);
+}
+
+fn main() -> i32 {
+  let x = 5i64;
+  let p : *const i64 = &x;
+  let a = hide_the_length(p, 1i64) + hide_the_pointer(p, 1i64, p);
+  let b = change_the_new_length(p, 1i64) + hide_in_a_loop(p, 1i64) + hide_a_local(true);
+  return (a + b) as i32;
+}
