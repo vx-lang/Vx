@@ -1,0 +1,161 @@
+//===- a_closure_that_moves_a_captured_value_and_ends_in_return.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A closure moves a value that it captures, and its body ends in `return`. Both code generators
+// compile each closure, and each `Noisy` value prints "drop" exactly once.
+//
+// - `string_into_a_call` and `string_as_the_value` move a captured `String`.
+// - `kept_or_moved` keeps a `Noisy` on an early `return`, and moves it on the last `return`.
+// - `void_ends_in_return` moves a `Noisy` and ends in `return;`.
+// - `void_return_comptime_if` returns a `comptime` `if` that returns early while holding a `Noisy`.
+// - `tensor_into_a_call` moves a captured tensor.
+// - `question_mark` moves a captured `String` after a `?`, which can return early.
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=drop
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=drop
+// CHECK: {{^}}string into a call 6{{$}}
+// CHECK-NEXT: {{^}}string as the value 5{{$}}
+// CHECK-NEXT: {{^}}drop 1{{$}}
+// CHECK-NEXT: {{^}}kept 0{{$}}
+// CHECK-NEXT: {{^}}take 2{{$}}
+// CHECK-NEXT: {{^}}drop 2{{$}}
+// CHECK-NEXT: {{^}}moved 2{{$}}
+// CHECK-NEXT: {{^}}take 3{{$}}
+// CHECK-NEXT: {{^}}drop 3{{$}}
+// CHECK-NEXT: {{^}}comptime if 4{{$}}
+// CHECK-NEXT: {{^}}drop 4{{$}}
+// CHECK-NEXT: {{^}}tensor into a call 7{{$}}
+// CHECK-NEXT: {{^}}question mark ok 6{{$}}
+// CHECK-NEXT: {{^}}question mark err 9{{$}}
+// CHECK-NEXT: {{^}}end of main{{$}}
+
+import core::result;
+import std::string;
+
+struct Noisy {
+  n : i64,
+}
+
+impl Drop for Noisy {
+  fn drop(self : &mut Noisy) -> void {
+    println!("drop {}", self.n);
+  }
+}
+
+fn take(x : Noisy) -> i64 {
+  println!("take {}", x.n);
+  return x.n;
+}
+
+fn length(s : String) -> i32 {
+  return s.len();
+}
+
+fn string_into_a_call() -> i32 {
+  let s = String::from_literal("hello");
+  let f = |x : i32| -> i32 {
+    return x + length(s);
+  };
+  return f(1);
+}
+
+fn string_as_the_value() -> i32 {
+  let s = String::from_literal("hello");
+  let f = || -> String {
+    return s;
+  };
+  return f().len();
+}
+
+fn kept_or_moved(n : i64, early : bool) -> i64 {
+  let b = Noisy {
+    n : n
+  };
+  let f = || -> i64 {
+    if early {
+      return 0;
+    }
+    return take(b);
+  };
+  return f();
+}
+
+fn void_ends_in_return() -> void {
+  let b = Noisy {
+    n : 3
+  };
+  let f = || -> void {
+    take(b);
+    return;
+  };
+  f();
+}
+
+fn void_return_comptime_if() -> void {
+  let b = Noisy {
+    n : 4
+  };
+  return if comptime true {
+    println!("comptime if {}", b.n);
+    return;
+  } else {
+    return;
+  };
+}
+
+fn last(t : Tensor<i32, [4]>) -> i32 {
+  return t[3];
+}
+
+fn tensor_into_a_call() -> i32 {
+  let t = Tensor<i32, [4]>::fill(6);
+  let f = |x : i32| -> i32 {
+    return x + last(t);
+  };
+  return f(1);
+}
+
+fn one_or_nine(ok : bool) -> Result<i32, i32> {
+  if ok {
+    return Result<i32, i32>::Ok(1);
+  }
+  return Result<i32, i32>::Err(9);
+}
+
+fn question_mark(ok : bool) -> Result<i32, i32> {
+  let s = String::from_literal("hello");
+  let f = || -> Result<i32, i32> {
+    let v = one_or_nine(ok)?;
+    return Result<i32, i32>::Ok(v + length(s));
+  };
+  return f();
+}
+
+fn show(r : Result<i32, i32>) -> void {
+  match r {
+    Result<i32, i32>::Ok(v) => {
+      println!("question mark ok {}", v);
+    }
+    Result<i32, i32>::Err(e) => {
+      println!("question mark err {}", e);
+    }
+  }
+}
+
+fn main() -> i32 {
+  println!("string into a call {}", string_into_a_call());
+  println!("string as the value {}", string_as_the_value());
+  println!("kept {}", kept_or_moved(1, true));
+  println!("moved {}", kept_or_moved(2, false));
+  void_ends_in_return();
+  void_return_comptime_if();
+  println!("tensor into a call {}", tensor_into_a_call());
+  show(question_mark(true));
+  show(question_mark(false));
+  println!("end of main");
+  return 0;
+}

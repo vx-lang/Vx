@@ -1,0 +1,16 @@
+// `r5` is a shared reborrow `&*m4` of `x2`. The program gives `m4` a new reference, and then
+// changes `x2` while `r5` is still in use. `r5` still borrows `x2`.
+//
+// RUST: E0506
+// VX: E4009
+fn main() -> i32 {
+  let mut x1 = 7i64;
+  let mut x2 = 1i64;
+  let mut m4 = &mut x2;
+  let r5 = &*m4;
+  m4 = &mut x1;
+  x2 = 5i64;
+  println!("{}", *r5);
+  println!("{}", *m4);
+  return 0;
+}

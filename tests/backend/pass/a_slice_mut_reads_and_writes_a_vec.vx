@@ -1,0 +1,54 @@
+//===- a_slice_mut_reads_and_writes_a_vec.vx - Vx Compiler -------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `v.slice_mut(from, to)` gives unique access to the elements of `v` from `from` to `to`,
+// without `to`.
+//
+// - read/write: `v` holds 20, 30, 40, 50, 60. `s = v.slice_mut(1, 4)` is 30, 40, 50, with
+//   length 3, not empty, and `s[0]` is 30. Writing `s[1] = 100` and `s[0] = s[0] + 10` makes
+//   it 40, 100, 50.
+// - after: once `s` is no longer used, `v` holds 20, 40, 100, 50, 60. An empty slice from 2 to
+//   2 has length 0 and `is_empty()`.
+//
+// EXPECT: s 3 false 30 40 100 50 | empty 0 true | v 20 40 100 50 60
+import core::slice;
+import std::vec;
+
+fn main() -> i32 {
+  let mut v = Vec<i32>::new();
+  for i in 2..7 {
+    v.push(i * 10);
+  }
+  let mut s = v.slice_mut(1, 4);
+  print!("s ");
+  print(s.len());
+  print!(" ");
+  print(s.is_empty());
+  print!(" ");
+  print(s[0]);
+  s[1] = 100;
+  let first = s[0];
+  s[0] = first + 10;
+  print!(" ");
+  print(s[0]);
+  print!(" ");
+  print(s[1]);
+  print!(" ");
+  print(s[2]);
+  let empty = v.slice_mut(2, 2);
+  print!(" | empty ");
+  print(empty.len());
+  print!(" ");
+  print(empty.is_empty());
+  print!(" | v");
+  for i in 0..v.len() {
+    print!(" ");
+    print(v[i]);
+  }
+  println!("");
+  return 0;
+}

@@ -1,0 +1,83 @@
+//===- program_graph_follows_views_and_handles_in_a_region.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Two things that a `spawn` region can do with a tensor from outside it.
+//
+// In `hands_out_a_tensor`, the region writes `a` and gives `a` back as its value. Giving `a`
+// back reads none of its bytes, so the region has no edge from the transfer of `a`. In
+// `picks_a_row`, the region writes a row of `m` that `k[0]` selects. The region reads `k` and
+// writes `m`, and it does not write `k`.
+//
+// RUN: vxc %s --action emit-mlir -o /dev/null --diagnostics-json 2>/dev/null | FileCheck %s
+// CHECK: "program_graph": [
+// CHECK: "function": "hands_out_a_tensor",
+// CHECK-NEXT: "nodes": [
+// CHECK-NEXT: {"id": 0, "kind": "transfer", "space": "HBM", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "route_index": {{[0-9]+}}},
+// CHECK-NEXT: {"id": 1, "kind": "spawn", "topology": "Device", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "spawn_region_index": {{[0-9]+}}, "route_indices": []},
+// CHECK-NEXT: {"id": 2, "kind": "transfer", "space": "CPU_DRAM", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "route_index": {{[0-9]+}}}
+// CHECK-NEXT: ],
+// CHECK-NEXT: "edges": [
+// CHECK-NEXT: {"from": 0, "to": 2, "buffer": "a", "space": "HBM", "buffer_bytes": 16, "may": true},
+// CHECK-NEXT: {"from": 1, "to": 2, "buffer": "a", "space": "HBM", "buffer_bytes": 16, "may": false}
+// CHECK-NEXT: ],
+// CHECK: "function": "picks_a_row",
+// CHECK-NEXT: "nodes": [
+// CHECK-NEXT: {"id": 0, "kind": "transfer", "space": "HBM", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "route_index": {{[0-9]+}}},
+// CHECK-NEXT: {"id": 1, "kind": "transfer", "space": "HBM", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "route_index": {{[0-9]+}}},
+// CHECK-NEXT: {"id": 2, "kind": "spawn", "topology": "Device", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "spawn_region_index": {{[0-9]+}}, "route_indices": []},
+// CHECK-NEXT: {"id": 3, "kind": "transfer", "space": "CPU_DRAM", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "route_index": {{[0-9]+}}},
+// CHECK-NEXT: {"id": 4, "kind": "transfer", "space": "CPU_DRAM", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "route_index": {{[0-9]+}}}
+// CHECK-NEXT: ],
+// CHECK-NEXT: "edges": [
+// CHECK-NEXT: {"from": 0, "to": 3, "buffer": "m", "space": "HBM", "buffer_bytes": 32, "may": true},
+// CHECK-NEXT: {"from": 1, "to": 2, "buffer": "k", "space": "HBM", "buffer_bytes": 8, "may": false},
+// CHECK-NEXT: {"from": 1, "to": 4, "buffer": "k", "space": "HBM", "buffer_bytes": 8, "may": false},
+// CHECK-NEXT: {"from": 2, "to": 3, "buffer": "m", "space": "HBM", "buffer_bytes": 32, "may": false}
+// CHECK-NEXT: ],
+
+Memory CPU_DRAM {}
+
+Memory HBM {
+  scope: device, managed: explicit
+}
+
+Topology Device {
+  memory: Memory::HBM,
+  visible: [Memory::HBM],
+  transfer Memory::CPU_DRAM -> Memory::HBM : 10 GB/s,
+  transfer Memory::HBM -> Memory::CPU_DRAM : 10 GB/s
+}
+
+fn hands_out_a_tensor() -> i32 {
+  let mut a = transfer(Tensor<f32, [4]>::fill(0.0), Memory::HBM);
+  let t = spawn on(Topology::Device) {
+    for i in 0..4 {
+      a[i] = 1.0;
+    }
+    a
+  };
+  let _home = transfer(t, Memory::CPU_DRAM);
+  return 0;
+}
+
+fn picks_a_row() -> i32 {
+  let mut m = transfer(Tensor<f32, [2, 4]>::fill(0.0), Memory::HBM);
+  let k = transfer(Tensor<i64, [1]>::fill(1), Memory::HBM);
+  spawn on(Topology::Device) {
+    let mut row = m[k[0]];
+    row[0] = 1.0;
+  }
+  let _m_home = transfer(m, Memory::CPU_DRAM);
+  let _k_home = transfer(k, Memory::CPU_DRAM);
+  return 0;
+}
+
+fn main() -> i32 {
+  let _a = hands_out_a_tensor();
+  let _b = picks_a_row();
+  return 0;
+}

@@ -413,8 +413,8 @@ fn pipeline() -> Verified<()>
 
 ## 6. Topology-Aware Allocation
 
-A tensor is constructed by applying its type. The shape and the placement are in the type, so they
-are written once and the constructor takes no arguments:
+A tensor constructor uses the shape and placement in the type. For a fully fixed shape,
+`::new()` and `::uninit()` take no arguments. If the shape contains `?`, pass the shape as an argument.
 
 ```rust
 // Zeroed, in the NPU's memory
@@ -433,8 +433,6 @@ let w = Tensor<f32, [?, 4], Memory::NPU_HBM>::new([rows, 4]);
 let f = Tensor<f32, [?, 4], Memory::NPU_HBM>::fill([rows, 4], 1.5);
 ```
 
-Any other shape list is E3070.
-
 Both allocation kinds are explicit, and neither is the unmarked default. `::uninit()` exists
 because zeroing a buffer that is about to be written in full is wasted bandwidth, and in this
 domain that is the common case rather than the exception — a decoder that materializes a weight
@@ -446,10 +444,10 @@ greppable when a garbage-value bug is being hunted.
 written before it is read. Outside `unsafe` it is refused (E5001). The older spelling,
 `Tensor<f32>([8, 8])`, which passes the shape as an argument, starts at zero, as `::new()` does.
 
-A `Tensor`'s extents are part of its type, so every one of them has to be known at compile time —
-a literal or a const generic. An extent that is a run-time value is refused, naming the `?` spelling,
-because a type the source states is a claim and quietly answering with a different one is how a
-shape nobody can read comes to be trusted by a later check.
+A fixed extent must be known at compile time. Write `?` in the type for an extent determined at
+run time. Supply its value to the constructor as an integer expression, such as an `if` expression.
+The shape argument is a list in brackets with one extent for each dimension. Each fixed extent in
+the list must be the extent in the type. Any other shape is an error (E3070).
 
 > [!NOTE]
 > The older `Tensor<f32>([8, 8])` spelling is still accepted. It names a constructor rather than

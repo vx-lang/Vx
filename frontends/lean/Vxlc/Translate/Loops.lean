@@ -90,11 +90,11 @@ translates looks at the tail calls of the functions it reaches. -/
 private def tailCallees (fn : Name) : TransM (Array Name) := do
   if let some known := (← get).tailCallees.find? fn then return known
   let mut out := #[]
-  if let some decl ← getMonoDecl? fn then
+  if let some decl ← peekDecl? fn then
     if let .code body := decl.value then
       for (n, args) in tailCalls body do
         if n == `main || out.contains n then continue
-        let some callee ← getMonoDecl? n | continue
+        let some callee ← peekDecl? n | continue
         if let .code _ := callee.value then
           if callee.params.size == args.size then out := out.push n
   modify fun s => { s with tailCallees := s.tailCallees.insert fn out }

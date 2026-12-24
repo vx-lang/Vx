@@ -1,0 +1,33 @@
+// `keep2` stores `m` into `w.p` and returns `w`, so the first argument of `outer` still holds
+// `m` while the second argument borrows `y` as `&mut`.
+//
+// RUST: E0502
+// VX: E4003
+struct W {
+  p : &i64,
+}
+
+fn keep2(w : &mut W, v : &i64) -> &mut W {
+  w.p = v;
+  return w;
+}
+
+fn outer(w : &mut W, n : i64) -> i64 {
+  return *w.p + n;
+}
+
+fn bumpret(m : &mut i64) -> i64 {
+  *m = *m + 1i64;
+  return *m;
+}
+
+fn main() -> i32 {
+  let z = 1i64;
+  let mut y = 2i64;
+  let m = &y;
+  let n = outer(keep2(&mut W {
+    p : &z
+  }, m), bumpret(&mut y));
+  println!("{}", n);
+  return 0;
+}

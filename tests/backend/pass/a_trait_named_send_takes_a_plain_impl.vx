@@ -1,0 +1,48 @@
+//===- a_trait_named_send_takes_a_plain_impl.vx - Vx Compiler ---*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The program declares its own trait `Send`. It is not the library's `Send`, so its impl does
+// not need `unsafe` and a generic bound `T : Send` resolves to it. A task can still read an `Arc`.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s -j 2 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}task got 5{{$}}
+// CHECK: {{^}}letter 3{{$}}
+import std::sync::arc;
+
+trait Send {
+  fn post(self : &Self) -> i64;
+}
+
+struct Letter {
+  stamps : i64,
+}
+
+impl Send for Letter {
+  fn post(self : &Self) -> i64 {
+    return self.stamps;
+  }
+}
+
+fn dispatch<T : Send>(x : &T) -> i64 {
+  return x.post();
+}
+
+fn main() -> i32 {
+  let shared = Arc<i64>::new(5);
+  tasks {
+    spawn {
+      println!("task got {}", *shared.get());
+    };
+  };
+  let letter = Letter {
+    stamps : 3
+  };
+  println!("letter {}", dispatch(&letter));
+  return 0;
+}

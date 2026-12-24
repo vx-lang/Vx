@@ -1,0 +1,35 @@
+// `keep2` stores `v` into `w.p` and returns `w`, so the pushed reference points at `y`. The
+// program then borrows `y` as `&mut` while `w4` is still used.
+//
+// RUST: E0502
+// VX: E4003
+import std::vec;
+
+struct W {
+  p : &i64,
+}
+
+fn keep2(w : &mut W, v : &i64) -> &mut W {
+  w.p = v;
+  return w;
+}
+
+fn get_pm(w : &mut W) -> &i64 {
+  return w.p;
+}
+
+fn bump(m : &mut i64) -> void {
+  *m = *m + 1i64;
+}
+
+fn main() -> i32 {
+  let z = 1i64;
+  let mut y = 2i64;
+  let mut w4 = Vec<&i64>::new();
+  w4.push(get_pm(keep2(&mut W {
+    p : &z
+  }, &y)));
+  bump(&mut y);
+  println!("{}", w4.len());
+  return 0;
+}

@@ -33,6 +33,6 @@ pub fn literal_then_vec() -> Vec<u8> {
   v.push(33u8);
   v.push(33u8);
   v.push(10u8);
-  let _s = write_buffer(&mut sink, v.as_mut_ptr() as *const u8, v.len());
+  let _s = write_buffer(&mut sink, v.as_ptr(), v.len());
   return sink.bytes;
 }

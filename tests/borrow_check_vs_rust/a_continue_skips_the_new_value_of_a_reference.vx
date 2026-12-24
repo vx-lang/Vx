@@ -1,0 +1,32 @@
+// `r` borrows `x`. In a loop, the program reads `r`, changes `x`, and then gives `r` a new
+// reference. A `continue` between the two can skip the new reference, so the next pass of the
+// loop can read the old one.
+//
+// RUST: E0502
+// VX: E4003
+fn bump(m : &mut i64) -> void {
+  *m = *m + 1i64;
+}
+
+fn f(k : i64) -> i64 {
+  let mut x = 1i64;
+  let y = 2i64;
+  let mut sum = 0i64;
+  let mut r = &x;
+  let mut i = 0i64;
+  while i < k {
+    sum = sum + *r;
+    bump(&mut x);
+    i = i + 1i64;
+    if i == 3i64 {
+      continue;
+    }
+    r = &y;
+  }
+  return sum;
+}
+
+fn main() -> i32 {
+  println!("{}", f(5i64));
+  return 0;
+}
