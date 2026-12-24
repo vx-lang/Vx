@@ -1325,7 +1325,10 @@ impl<'a> TypeChecker<'a> {
         // `let x = y` of a struct copies the facts of `y`. A number has the fact `x == y`.
         let struct_copy = match &value {
             Expr::Identifier(from) if from.name != *name && self.is_a_struct_variable(name) => {
-                Some(from.name.clone())
+                Some(hir::prover::Var {
+                    name: from.name.clone(),
+                    local: from.local.or_else(|| self.local_of(&from.name)),
+                })
             }
             _ => None,
         };
@@ -1342,23 +1345,7 @@ impl<'a> TypeChecker<'a> {
                 self.assume_invariants_in_a_literal(&place, &ty, &value);
             }
         } else if let Some(from) = struct_copy {
-            // `x` has each fact of `y`, as `x.n == y.n` says.
-            let names = HashMap::from([(
-                from.clone(),
-                Expr::Identifier(IdentifierExpr {
-                    local: None,
-                    name: name.clone(),
-                    span: Span::default(),
-                }),
-            )]);
-            let copies: Vec<Expr> = self
-                .consteval
-                .constraints
-                .iter()
-                .filter(|c| c.mentions(from.as_ref()) && crate::hir::prover::is_modelled(c))
-                .map(|c| crate::hir::prover::substitute_names(c, &names))
-                .collect();
-            self.add_facts(copies);
+            self.copy_the_facts_of_a_struct(&from, name);
         } else if let Some(fact) = branch_fact {
             self.add_fact(fact);
         } else if !crate::hir::check::raw::expr_mentions(&value, name.as_ref()) {
@@ -2233,6 +2220,10 @@ impl<'a> TypeChecker<'a> {
         let next = next.filter(|_| !crate::hir::check::raw::body_reassigns(body, iter));
         // A `for` loop also ends at its head, where `!c` is not known.
         let exit_facts = exit_facts_of_a_loop(invariants, &[]);
+        let exit_facts: Vec<Expr> = exit_facts
+            .into_iter()
+            .map(|f| self.with_local_ids(f))
+            .collect();
         self.invariant_loops.push(InvariantLoop {
             invariants: invariants.clone(),
             scope: self.scopes.len() - 1,
@@ -2278,6 +2269,10 @@ impl<'a> TypeChecker<'a> {
         self.report_steps_exceeded(&loop_span);
         self.borrow.forget(&iterable_borrows);
         if let (true, Some(exit), Some((lo, hi))) = (ordered, exit, exit_range) {
+            let iter = hir::prover::Var {
+                name: iter.as_str().into(),
+                local: Some(local),
+            };
             self.add_facts_after_a_for_loop(&lp, iter, exit, lo, hi);
         }
     }
@@ -2430,12 +2425,13 @@ impl<'a> TypeChecker<'a> {
         // an inner block replaces the same name of the body in `renamed`, so the count of the
         // types gives the number of each new name.
         let mut renamed = HashMap::new();
+        let mut renamed_vars = Vec::new();
         let mut body_values = Vec::new();
         for scope in &self.scopes[lp.scope..] {
             // In the order of the names, so that each run gives the same names and queries.
             let mut names: Vec<_> = scope.iter().collect();
             names.sort_by(|a, b| a.0.as_ref().cmp(b.0.as_ref()));
-            for (name, crate::hir::env::ScopeVar { ty: (ty, _), .. }) in names {
+            for (name, crate::hir::env::ScopeVar { ty: (ty, _), local }) in names {
                 let new_name = format!("$body_{}", body_values.len()).into();
                 let int = |e: &ElementType| e.int_bits().is_some() && *e != ElementType::Bool;
                 body_values.push(match ty {
@@ -2446,14 +2442,17 @@ impl<'a> TypeChecker<'a> {
                     }
                     _ => crate::hir::env::BodyValue::Other,
                 });
-                renamed.insert(
-                    name.clone(),
-                    Expr::Identifier(syntax::expr::IdentifierExpr {
-                        local: None,
-                        name: new_name,
-                        span: Span::default(),
-                    }),
-                );
+                let new = Expr::Identifier(syntax::expr::IdentifierExpr {
+                    local: None,
+                    name: new_name,
+                    span: Span::default(),
+                });
+                let var = hir::prover::Var {
+                    name: name.clone(),
+                    local: Some(*local),
+                };
+                renamed_vars.push((var, new.clone()));
+                renamed.insert(name.clone(), new);
             }
         }
         // In the next pass, the variable of `for i in a..b` is `i + 1`.
@@ -2466,7 +2465,10 @@ impl<'a> TypeChecker<'a> {
                         span: Span::default(),
                     })),
                     op: RelationalOp::Eq,
-                    rhs: Box::new(crate::hir::prover::substitute_names(next, &renamed)),
+                    rhs: Box::new(hir::prover::substitute_vars(
+                        &self.with_local_ids(next.clone()),
+                        &renamed_vars,
+                    )),
                     span: Span::default(),
                     operand_ty: None,
                 }))
@@ -2476,14 +2478,15 @@ impl<'a> TypeChecker<'a> {
         let var = lp.next.as_ref().map(|(var, _)| var.to_string());
         let facts = self.consteval.constraints.clone();
         let is_renamed = |n: &str| renamed.contains_key(n);
+        let names_a_renamed = |c: &Fact| renamed_vars.iter().any(|(v, _)| c.mentions_var(v));
         self.consteval
             .constraints
             .rewrite_naming_any(is_renamed, |c| {
-                if !c.mentions_any(is_renamed) {
+                if !names_a_renamed(c) {
                     return None;
                 }
-                let new = Fact::new(crate::hir::prover::substitute_names(c, &renamed));
-                Some(match new.mentions_any(is_renamed) {
+                let new = Fact::new(hir::prover::substitute_vars(c, &renamed_vars));
+                Some(match names_a_renamed(&new) {
                     true => Fact::new(crate::hir::check::raw::no_fact()),
                     false => new,
                 })
@@ -2597,6 +2600,10 @@ impl<'a> TypeChecker<'a> {
             .push(crate::hir::check::cancel_loops::loop_exits(body));
         self.pointer_facts_enter_loop();
         let exit_facts = exit_facts_of_a_loop(invariants, body);
+        let exit_facts: Vec<Expr> = exit_facts
+            .into_iter()
+            .map(|f| self.with_local_ids(f))
+            .collect();
         self.invariant_loops.push(InvariantLoop {
             invariants: invariants.clone(),
             scope: self.scopes.len() - 1,
@@ -2629,7 +2636,7 @@ impl<'a> TypeChecker<'a> {
         self.pop_scope();
         // A loop with no `break` never ends, so no code after it runs.
         if lp.breaks {
-            self.add_facts_after_a_loop(&lp, &HashMap::new());
+            self.add_facts_after_a_loop(&lp, &[]);
         }
     }
 
@@ -2661,16 +2668,23 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// `let to = from` of a struct: `to` has each fact of `from`, as `to.n == from.n` says.
+    fn copy_the_facts_of_a_struct(&mut self, from: &hir::prover::Var, to: &crate::symbol::Symbol) {
+        let to = Expr::Identifier(IdentifierExpr::new(to.clone(), Span::default()));
+        let vars = [(from.clone(), to)];
+        let copies: Vec<Expr> = (self.consteval.constraints.iter())
+            .filter(|c| c.mentions_var(from) && crate::hir::prover::is_modelled(c))
+            .map(|c| hir::prover::substitute_vars(c, &vars))
+            .collect();
+        self.add_facts(copies);
+    }
+
     /// After a loop: each fact of the loop that holds at each place where it ends. `names` gives
     /// the variable of a `for` loop its value there. A fact that a `break` lost gives a marker
     /// instead, for the note of a later error.
-    fn add_facts_after_a_loop(
-        &mut self,
-        lp: &InvariantLoop,
-        names: &HashMap<crate::symbol::Symbol, Expr>,
-    ) {
+    fn add_facts_after_a_loop(&mut self, lp: &InvariantLoop, names: &[(hir::prover::Var, Expr)]) {
         for (fact, lost) in lp.exit_facts.iter().zip(&lp.lost_at) {
-            let after = crate::hir::prover::substitute_names(fact, names);
+            let after = hir::prover::substitute_vars(fact, names);
             match lost {
                 None => self.add_fact(after),
                 // The `!c` of a `while c` loop is no invariant, so its note would mislead.
@@ -2689,15 +2703,12 @@ impl<'a> TypeChecker<'a> {
     fn add_facts_after_a_for_loop(
         &mut self,
         lp: &InvariantLoop,
-        iter: &str,
+        iter: hir::prover::Var,
         exit: Expr,
         lo: Expr,
         hi: Expr,
     ) {
-        self.add_facts_after_a_loop(
-            lp,
-            &HashMap::from([(crate::symbol::Symbol::from(iter), exit.clone())]),
-        );
+        self.add_facts_after_a_loop(lp, &[(iter, exit.clone())]);
         let relation = |lhs: &Expr, op, rhs: &Expr| {
             Expr::RelationalOp(RelationalOpExpr {
                 lhs: Box::new(lhs.clone()),
@@ -7497,61 +7508,92 @@ fn make() -> Wrap<Boxed<i32>> {
     }
 }
 
-/// Facts that name two variables `x`: the local 0, and the local 1 that hides it.
+/// Facts that name two variables of one name: the local 0, and the local 1 that hides it.
 #[cfg(test)]
 mod facts_of_two_variables_of_one_name {
     use super::*;
     use crate::syntax::LocalId;
 
-    fn with_two_xs(test: impl FnOnce(&mut TypeChecker<'_>)) {
+    fn int() -> Type {
+        Type::Scalar(ElementType::I32)
+    }
+
+    /// The checker with two variables `name`, and the facts `fact(0)` and `fact(1)`.
+    fn with_two(name: &str, fact: fn(u32) -> Expr, test: impl FnOnce(&mut TypeChecker<'_>)) {
         let env = GlobalAstEnv::build(&[]);
         let mut worker = crate::session::LocalWorkerState::new(std::sync::Arc::new(
             crate::session::GlobalSession::new(1),
         ));
         let mut checker = TypeChecker::new(&env, &mut worker);
-        let int = Type::Scalar(ElementType::I32);
-        checker.insert_local("x".into(), int.clone(), LocalId(0));
+        checker.insert_local(name.into(), int(), LocalId(0));
         checker.push_scope();
-        checker.insert_local("x".into(), int, LocalId(1));
-        checker.add_fact(positive(x(0)));
-        checker.add_fact(positive(x(1)));
+        checker.insert_local(name.into(), int(), LocalId(1));
+        checker.add_fact(fact(0));
+        checker.add_fact(fact(1));
         test(&mut checker);
     }
 
-    fn x(local: u32) -> Expr {
+    fn with_two_xs(test: impl FnOnce(&mut TypeChecker<'_>)) {
+        with_two("x", |local| positive(x(local)), test);
+    }
+
+    fn named(name: &str, local: u32) -> Expr {
         Expr::Identifier(IdentifierExpr {
-            name: "x".into(),
+            name: name.into(),
             span: Span::default(),
             local: Some(LocalId(local)),
         })
     }
 
-    fn positive(e: Expr) -> Expr {
-        let zero = NumberExpr::new("0".to_string(), Some(ElementType::I32), Span::default());
+    fn x(local: u32) -> Expr {
+        named("x", local)
+    }
+
+    fn var(name: &str, local: u32) -> hir::prover::Var {
+        hir::prover::Var {
+            name: name.into(),
+            local: Some(LocalId(local)),
+        }
+    }
+
+    fn number(n: i64, ty: ElementType) -> Expr {
+        Expr::Number(NumberExpr::new(n.to_string(), Some(ty), Span::default()))
+    }
+
+    fn compare(lhs: Expr, op: RelationalOp, rhs: Expr) -> Expr {
         Expr::RelationalOp(RelationalOpExpr {
-            lhs: Box::new(e),
-            op: RelationalOp::Gt,
-            rhs: Box::new(Expr::Number(zero)),
+            lhs: Box::new(lhs),
+            op,
+            rhs: Box::new(rhs),
             span: Span::default(),
             operand_ty: Some(ElementType::I32),
         })
     }
 
+    fn positive(e: Expr) -> Expr {
+        compare(e, RelationalOp::Gt, number(0, ElementType::I32))
+    }
+
+    /// `a[0]` of the local `local`.
+    fn first_of_a(local: u32) -> Expr {
+        let zero = number(0, ElementType::USize);
+        Expr::IndexAccess(IndexAccessExpr::new(
+            Box::new(named("a", local)),
+            Box::new(zero),
+            Span::default(),
+        ))
+    }
+
     fn names(checker: &TypeChecker<'_>, local: u32) -> Vec<bool> {
-        let var = hir::prover::Var {
-            name: "x".into(),
-            local: Some(LocalId(local)),
-        };
         (checker.consteval.constraints.iter())
-            .map(|fact| fact.mentions_var(&var))
+            .map(|fact| fact.mentions_var(&var("x", local)))
             .collect()
     }
 
     #[test]
     fn an_assignment_renames_the_facts_of_its_own_variable() {
         with_two_xs(|checker| {
-            let int = Type::Scalar(ElementType::I32);
-            checker.name_the_old_value(&x(1), &int);
+            checker.name_the_old_value(&x(1), &int());
             assert_eq!(names(checker, 0), [true, false]);
             assert_eq!(names(checker, 1), [false, false]);
         });
@@ -7564,6 +7606,66 @@ mod facts_of_two_variables_of_one_name {
             assert_eq!(names(checker, 0), [true, false]);
             assert_eq!(names(checker, 1), [false, false]);
             assert!(checker.prove_quietly(&positive(x(0))));
+        });
+    }
+
+    #[test]
+    fn the_end_of_a_loop_renames_its_own_variable() {
+        with_two_xs(|checker| {
+            let lp = InvariantLoop {
+                invariants: Vec::new(),
+                scope: 0,
+                next: None,
+                hides_the_variable: false,
+                pass_bases: Vec::new(),
+                exit_facts: vec![positive(x(0)), positive(x(1))],
+                lost_at: vec![None, None],
+                breaks: false,
+            };
+            let exit = Expr::Identifier(IdentifierExpr::new("$exit_0".into(), Span::default()));
+            checker.add_facts_after_a_loop(&lp, &[(var("x", 1), exit)]);
+            assert_eq!(names(checker, 0), [true, false, true, false]);
+            assert_eq!(names(checker, 1), [false, true, false, false]);
+        });
+    }
+
+    #[test]
+    fn a_copy_of_a_struct_copies_the_facts_of_its_own_variable() {
+        with_two_xs(|checker| {
+            checker.insert_local("s".into(), int(), LocalId(2));
+            checker.copy_the_facts_of_a_struct(&var("x", 1), &"s".into());
+            let copies = (checker.consteval.constraints.iter())
+                .filter(|fact| fact.mentions_var(&var("s", 2)))
+                .count();
+            assert_eq!(copies, 1);
+        });
+    }
+
+    #[test]
+    fn a_write_to_a_tensor_copies_the_facts_of_its_own_tensor() {
+        let fact = |local| {
+            compare(
+                first_of_a(local),
+                RelationalOp::Eq,
+                number(5, ElementType::I32),
+            )
+        };
+        with_two("a", fact, |checker| {
+            // `a[1] = a[0] + 1` for the local 1: its facts get a copy about `$tensor_0`.
+            let value = Expr::BinaryOp(BinaryOpExpr {
+                lhs: Box::new(first_of_a(1)),
+                op: BinaryOp::Add,
+                rhs: Box::new(number(1, ElementType::I32)),
+                span: Span::default(),
+                operand_ty: Some(ElementType::I32),
+            });
+            let index = [number(1, ElementType::USize)];
+            let a: crate::symbol::Symbol = "a".into();
+            checker.keep_facts_over_a_write_to(&a, &index, &int(), &value, true, false);
+            let copies = (checker.consteval.constraints.iter())
+                .filter(|fact| fact.mentions("$tensor_0"))
+                .count();
+            assert_eq!(copies, 1);
         });
     }
 }
