@@ -74,6 +74,8 @@ pub(crate) struct BorrowCx {
     /// How many of `loop_exits` are around the closure being checked. A `break` or `continue`
     /// in the closure needs a loop inside the closure.
     pub(crate) loops_outside_the_closure: usize,
+    /// For each closure body being checked, innermost last: its first block in `block_liveness`.
+    pub(crate) closure_bodies: Vec<usize>,
     /// Every borrower each variable has had in the function, kept after the borrow ends: a
     /// drop point is after the last use of all of them.
     borrowers_ever: HashMap<String, HashSet<String>>,
@@ -214,13 +216,16 @@ pub(crate) struct BlockUses {
     pub(crate) breaks: Vec<bool>,
     pub(crate) continues: Vec<bool>,
     pub(crate) bare_block: Vec<bool>,
+    /// For each of the same: whether a `return` or a `?` in it can leave the function or closure.
+    pub(crate) returns: Vec<bool>,
     /// Indexes of the same, so that a query does not scan the block. For each variable, the
     /// statements in `reads` that read it and the statements in `assigns` that give it a new
     /// value, in order. For each statement, the first statement at or after it that can
-    /// `break` or `continue`, or `usize::MAX`.
+    /// `break` or `continue`, or `usize::MAX`, and the same for `return`.
     pub(crate) read_at: HashMap<Symbol, Vec<usize>>,
     pub(crate) assign_at: HashMap<Symbol, Vec<usize>>,
     pub(crate) next_jump: Vec<usize>,
+    pub(crate) next_return: Vec<usize>,
 }
 
 /// The first statement in a range of a block that names a variable.
@@ -233,8 +238,8 @@ enum NextUse {
 }
 
 impl BlockUses {
-    /// Fill `read_at`, `assign_at` and `next_jump` from `reads`, `assigns`, `breaks` and
-    /// `continues`.
+    /// Fill `read_at`, `assign_at`, `next_jump` and `next_return` from `reads`, `assigns`,
+    /// `breaks`, `continues` and `returns`.
     pub(crate) fn index(&mut self) {
         for (i, names) in self.reads.iter().enumerate() {
             for name in names {
@@ -252,6 +257,15 @@ impl BlockUses {
                 i
             } else {
                 self.next_jump.get(i + 1).copied().unwrap_or(usize::MAX)
+            };
+        }
+        assert_eq!(self.returns.len(), self.reads.len());
+        self.next_return = vec![usize::MAX; self.reads.len()];
+        for i in (0..self.reads.len()).rev() {
+            self.next_return[i] = if self.returns[i] {
+                i
+            } else {
+                self.next_return.get(i + 1).copied().unwrap_or(usize::MAX)
             };
         }
     }
@@ -278,6 +292,12 @@ impl BlockUses {
     fn jumps_in(&self, range: std::ops::RangeInclusive<usize>) -> bool {
         let (start, end) = range.into_inner();
         start <= end && self.next_jump.get(start).is_some_and(|&k| k <= end)
+    }
+
+    /// Whether a statement in `range` can `return`, and so skip the statements after it.
+    fn returns_in(&self, range: std::ops::RangeInclusive<usize>) -> bool {
+        let (start, end) = range.into_inner();
+        start <= end && self.next_return.get(start).is_some_and(|&k| k <= end)
     }
 }
 
@@ -381,6 +401,7 @@ impl Default for BorrowCx {
             loop_exits: Vec::new(),
             loop_logs: Vec::new(),
             loops_outside_the_closure: 0,
+            closure_bodies: Vec::new(),
             views: vec![HashMap::new()],
             expr_tails: HashMap::new(),
             foreign_views: HashMap::new(),
@@ -466,10 +487,10 @@ impl BorrowCx {
     ///
     /// The blocks are searched from the innermost out. A block that reads `name` in a later
     /// statement answers yes. A later statement that gives `name` a new value first answers no,
-    /// unless a `break` or a `continue` can skip it. A block that declares `name` ends the
-    /// search, since no block around it can see that variable. A loop body that reads a
-    /// variable from outside it before giving it a new value answers yes too, because its next
-    /// pass reads it again.
+    /// unless a `break` or a `continue` can skip it, or a `return` of a closure that captures
+    /// `name`. A block that declares `name` ends the search, since no block around it can see
+    /// that variable. A loop body that reads a variable from outside it before giving it a new
+    /// value answers yes too, because its next pass reads it again.
     pub(crate) fn is_variable_used_after(&self, name: &str) -> bool {
         self.variable_used_after_in(name, self.block_count())
     }
@@ -503,12 +524,29 @@ impl BorrowCx {
         })
     }
 
+    /// Whether a `return` in block `b` leaves a closure that captures `name`. The code after the
+    /// call of the closure can then read the value that `name` had at the `return`. A `return`
+    /// of a function ends `name`, and so does one of a closure that declares `name`. A closure
+    /// cannot give a parameter a new value.
+    fn return_keeps(&self, name: &str, b: usize) -> bool {
+        let Some(&first) = self.closure_bodies.iter().rev().find(|&&f| f <= b) else {
+            return false;
+        };
+        !(first..b).any(|k| {
+            self.block_liveness[k]
+                .declared_from
+                .get(name)
+                .is_some_and(|&from| self.current_stmt_idx[k] >= from)
+        })
+    }
+
     /// [`Self::is_variable_used_after`], asking only the outermost `blocks` blocks.
     fn used_after_in(&self, name: &str, blocks: usize) -> bool {
         let blocks = self.block_liveness[..blocks]
             .iter()
-            .zip(&self.current_stmt_idx);
-        for (block, &current_idx) in blocks.rev() {
+            .zip(&self.current_stmt_idx)
+            .enumerate();
+        for (b, (block, &current_idx)) in blocks.rev() {
             let declared_from = block.declared_from.get(name).copied();
             if let Some(limit) = declared_from.filter(|&from| current_idx < from) {
                 let limit = limit.min(block.reads.len());
@@ -542,14 +580,17 @@ impl BorrowCx {
             let end = block.reads.len();
             match block.next_use(name, (current_idx + 1).min(end)..end) {
                 NextUse::Read => return true,
-                // The old value is dead, unless this statement still reads it or a `break` or a
-                // `continue` can skip the new one.
+                // The old value is dead, unless this statement still reads it or a jump can skip
+                // the new one.
                 NextUse::NewValue(j) => {
                     return block
                         .reads
                         .get(current_idx)
                         .is_some_and(|r| r.contains(name))
-                        || (!declares && block.jumps_in(current_idx..=j));
+                        || (!declares
+                            && (block.jumps_in(current_idx..=j)
+                                || (block.returns_in(current_idx..=j)
+                                    && self.return_keeps(name, b))));
                 }
                 NextUse::Neither => {}
             }
@@ -632,6 +673,9 @@ impl BorrowCx {
                     let continues =
                         block.continues[i] && !std::mem::replace(&mut saw_continue, true);
                     if self.carried_borrow_read_after_jump(name, root, b, breaks, continues) {
+                        return true;
+                    }
+                    if block.returns[i] && self.return_keeps(name, b) {
                         return true;
                     }
                     if i > at && block.assigns[i].as_deref() == Some(name) {
@@ -1639,7 +1683,8 @@ mod tests {
     use super::*;
 
     /// A block where statement `i` reads the names in `reads[i]`, gives a new value to
-    /// `assigns[i]`, and can `break` when `jumps[i]` is true.
+    /// `assigns[i]`, and can `break` when `jumps[i]` is true. Statement `i` can `return` when
+    /// statement `i + 1` can `break`.
     fn block(reads: &[&[&str]], assigns: &[Option<&str>], jumps: &[bool]) -> BlockUses {
         let mut uses = BlockUses {
             reads: reads
@@ -1649,6 +1694,9 @@ mod tests {
             assigns: assigns.iter().map(|a| a.map(Into::into)).collect(),
             breaks: jumps.to_vec(),
             continues: vec![false; jumps.len()],
+            returns: (0..jumps.len())
+                .map(|i| jumps.get(i + 1) == Some(&true))
+                .collect(),
             ..Default::default()
         };
         uses.index();
@@ -1688,6 +1736,12 @@ mod tests {
                         uses.jumps_in(start..=end),
                         scan,
                         "jumps_in({start}..={end})"
+                    );
+                    let scan = (start..=end).any(|i| uses.returns[i]);
+                    assert_eq!(
+                        uses.returns_in(start..=end),
+                        scan,
+                        "returns_in({start}..={end})"
                     );
                 }
             }

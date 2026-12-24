@@ -741,6 +741,10 @@ impl<'a> TypeChecker<'a> {
             .map(|s| syntax::expr::continues_loop(one(s)))
             .collect();
         let mut bare_block: Vec<bool> = body.iter().map(Self::is_bare_block_stmt).collect();
+        let mut returns: Vec<bool> = body
+            .iter()
+            .map(|s| syntax::expr::holds_a_return(one(s)))
+            .collect();
         if let Some(tail) = tail {
             let mut names = HashSet::new();
             Self::extract_uses_expr(tail, &mut names);
@@ -749,6 +753,7 @@ impl<'a> TypeChecker<'a> {
             breaks.push(syntax::expr::expr_breaks_out_of_loop(tail));
             continues.push(syntax::expr::expr_continues_loop(tail));
             bare_block.push(Self::is_bare_block_expr(tail));
+            returns.push(syntax::expr::expr_holds_a_return(tail));
         }
         assert_eq!(assigns.len(), reads.len());
         assert_eq!(breaks.len(), reads.len());
@@ -764,6 +769,7 @@ impl<'a> TypeChecker<'a> {
             breaks,
             continues,
             bare_block,
+            returns,
             ..Default::default()
         };
         uses.index();
@@ -3332,8 +3338,7 @@ impl<'a> TypeChecker<'a> {
             .iter()
             // A borrow with no borrower is a temporary, `f(&x)`, over by the end of its statement.
             .find(|b| {
-                !b.is_mut
-                    && !(writes_whole_variable && b.through_reference)
+                !(b.is_mut || (writes_whole_variable && b.through_reference))
                     && b.borrower_name.as_deref().is_some_and(|n| {
                         !joined
                             .iter()
