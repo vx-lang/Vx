@@ -1,0 +1,478 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How Vx keeps a program safe, inside the language and at its edges</title>
+<meta name="author" content="Aditya Kumar">
+<meta name="description" content="Vx checks memory, indices, numbers, contracts, rights, secrets and tasks, and it lists each place where a program trusts C, unsafe code or MLIR. This post goes from the inside of a program out to its edges, compares Vx with C++, Go, Rust and SPARK, and lists what Vx does not protect yet.">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+
+<meta property="og:title" content="How Vx keeps a program safe, inside the language and at its edges">
+<meta property="og:description" content="Borrows, index checks, proved contracts, rights that start at main, secrets with no branch, and one audit of every place a program trusts C, unsafe code or MLIR.">
+<meta property="og:type" content="article">
+<meta property="article:published_time" content="2026-12-23T18:00:00Z">
+<meta property="og:url" content="https://vxlang.org/blog/how-vx-keeps-a-program-safe.html">
+<meta property="og:image" content="https://vxlang.org/cards/blog-how-vx-keeps-a-program-safe.png">
+<meta property="og:image:alt" content="How Vx keeps a program safe: checks inside the language, contracts at its edges, and one audit of what it trusts.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://vxlang.org/cards/blog-how-vx-keeps-a-program-safe.png">
+
+<link rel="alternate" type="application/atom+xml" title="Vx" href="/blog/feed.xml">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+
+<header class="nav">
+  <a class="brand" href="/">
+    <span class="mark">Vx</span>
+  </a>
+  <nav>
+    <a href="/docs/getting-started.html">Install</a>
+    <a href="/docs/tour.html">Language tour</a>
+    <a href="/docs/">Docs</a>
+    <a href="/blog/">Blog</a>
+    <a href="https://github.com/vx-lang/Vx">GitHub</a>
+  </nav>
+</header>
+
+<main>
+
+<article class="post">
+
+<h1>How Vx keeps a program safe, inside the language and at its edges</h1>
+<p class="post-meta">Aditya Kumar &middot; 23 December 2026</p>
+
+<blockquote class="tldr"><strong>TL;DR</strong> &mdash; Vx checks a program in layers. Inside
+the language, the borrow checker stops a use after free. Each tensor index gets a check, while
+compiling when the compiler can tell, and else when the program runs. The compiler proves
+<code>requires</code>, <code>ensures</code> and type invariants while it compiles. A function
+gets a right, such as opening a file, only as a value from its caller, and every right starts
+in <code>main</code>. At the edges of the language (C functions, <code>unsafe</code> blocks and
+<code>mlir!</code> blocks), a contract states what the program trusts, and
+<code>vxc --audit</code> lists each such line. Other languages have each of these checks. Vx puts
+all of them in one compiler, on by default. Vx is also young, and the last section lists what it
+does not protect yet.</blockquote>
+
+<p class="lede">Most safe languages stop at memory. Vx also checks what a function promises, which
+rights it holds, and what the program trusts when it calls code that the compiler cannot read.
+This post starts inside a program and goes out to its edges. Each example compiles with
+<code>vxc</code> as shown, and each error is the one that <code>vxc</code> prints.</p>
+
+<h2 id="memory"><a href="#memory">Memory: one owner, checked borrows</a></h2>
+
+<p>A value in Vx has one owner. An assignment or a call moves the value, and the old name cannot
+be used after that:</p>
+
+<pre><code><span class="k">struct</span> <span class="t">Point</span> {
+  x : <span class="t">i32</span>,
+}
+
+<span class="k">fn</span> <span class="f">main</span>() -&gt; <span class="t">i32</span> {
+  <span class="k">let</span> a = <span class="t">Point</span> { x : <span class="n">1</span> };
+  <span class="k">let</span> b = a;
+  <span class="f">println</span>!("{}", a.x);
+  <span class="k">return</span> b.x;
+}</code></pre>
+
+<pre><code>Error[E4001] at moved.vx:8:18: Use of moved or consumed linear variable: a</code></pre>
+
+<p>A value can have many <code>&amp;</code> borrows or one <code>&amp;mut</code> borrow, never
+both, and a reference cannot live longer than its value. The compiler checks this with no
+lifetime markers in the source. It frees each value once, after its last use or at the end of its
+block. These rules leave no use after free and no double free in safe code, apart from the
+bugs below.</p>
+
+<p>This has two limits. A leak is safe, as in Rust: <code>forget</code> and <code>Vec::leak</code>
+are safe functions. And the borrow checker still has bugs.
+<a href="https://github.com/vx-lang/Vx/issues/5568">#5568</a> alone tracks ten open holes in
+the borrow checker and in drops, and one of them is a double free.</p>
+
+<h2 id="indices"><a href="#indices">Every index gets a check</a></h2>
+
+<p>The compiler checks an index into a tensor in one of two places. When it knows the size of the
+tensor and the largest value of the index, a bad index is an error while compiling:</p>
+
+<pre><code><span class="k">fn</span> <span class="f">main</span>() -&gt; <span class="t">i32</span> {
+  <span class="k">let</span> <span class="k">mut</span> v = <span class="t">Tensor</span>&lt;<span class="t">f32</span>&gt;([<span class="n">4</span>]);
+  <span class="k">for</span> i <span class="k">in</span> <span class="n">0..5</span> {
+    v[i] = <span class="n">1.0</span>;
+  }
+  <span class="k">return</span> <span class="n">0</span>;
+}</code></pre>
+
+<pre><code>Error[E8003] at loop_past_the_end.vx:4:6: index `i` can be 4, which is out of range: this dimension has 4 elements</code></pre>
+
+<p>When the compiler cannot tell, the program checks the index when it runs. Here <code>i</code>
+is a parameter of <code>write</code>:</p>
+
+<pre><code><span class="k">fn</span> <span class="f">write</span>(a : &amp;<span class="k">mut</span> <span class="t">Tensor</span>&lt;<span class="t">i64</span>, [<span class="n">4</span>]&gt;, i : <span class="t">i64</span>, v : <span class="t">i64</span>) -&gt; <span class="t">void</span> {
+  a[i] = v;
+}
+
+<span class="k">fn</span> <span class="f">main</span>() -&gt; <span class="t">i32</span> {
+  <span class="k">let</span> <span class="k">mut</span> a = <span class="t">Tensor</span>&lt;<span class="t">i64</span>, [<span class="n">4</span>]&gt;::<span class="f">fill</span>(<span class="n">1</span>);
+  <span class="k">let</span> b = <span class="t">Tensor</span>&lt;<span class="t">i64</span>, [<span class="n">4</span>]&gt;::<span class="f">fill</span>(<span class="n">10</span>);
+  <span class="f">write</span>(&amp;<span class="k">mut</span> a, <span class="n">3</span>, <span class="n">99</span>);
+  <span class="f">write</span>(&amp;<span class="k">mut</span> a, <span class="n">4</span>, <span class="n">99</span>);
+  <span class="f">println</span>!("b[0] is {}", b[<span class="n">0</span>]);
+  <span class="k">return</span> <span class="n">0</span>;
+}</code></pre>
+
+<pre><code>index out of bounds: an index is outside the shape of the tensor
+Program was killed by signal 6 (SIGABRT, often a failed assert)</code></pre>
+
+<p>Before <a href="https://github.com/vx-lang/Vx/pull/5747">#5747</a>, the check when the program
+runs was off by default (<a href="https://github.com/vx-lang/Vx/issues/3791">#3791</a>). The
+second call wrote <code>a[4]</code>, one past the end of <code>a</code>, and it could change
+<code>b</code>. Now the check is the default, and <code>-fno-bounds-checks</code> removes it. An
+index into a <code>Vec</code>, a <code>Slice</code> or the bytes of a <code>String</code> always
+had a check.</p>
+
+<p>A check costs little when the compiler can see the range of the index. A loop from 0 up to the
+size of a tensor needs no check, and the compiler removes it. On 109 rows of the standard-library
+benchmarks, the time with the checks was 0.997 of the time without them. That is the geometric
+mean, at <code>-O3</code>, on one core of an Intel Xeon 6975P-C, with rows from 0.53 to 1.67.
+The largest cost is in the math library, which reads constant tables at indices that it
+computes. <code>atan2</code> on <code>f64</code> took 23.1&nbsp;ms with the checks and 13.8&nbsp;ms
+without them. <a href="https://github.com/vx-lang/Vx/issues/5748">#5748</a> tracks that cost.
+<a href="https://github.com/vx-lang/Vx/issues/5739">#5739</a> tracks a proof of each index, which
+would remove its check. The
+<a href="https://github.com/vx-lang/Vx/pull/5747#issuecomment-8001418504">full data and setup</a>
+are on the pull request. A GPU kernel has no check of its indices yet.</p>
+
+<h2 id="numbers"><a href="#numbers">Numbers with a defined result</a></h2>
+
+<p>Vx has no implicit conversion between number types. <code>+</code>, <code>-</code> and
+<code>*</code> wrap at the width of the type, as in a release build of Rust, and the prover knows
+that they wrap. <code>usize</code> is different: an overflow stops the program. An integer
+division by zero stops the program. A shift takes its count modulo the width of the type. A cast
+from a float to an integer saturates, and NaN gives 0. So each integer operation in safe code
+gives a defined result or stops the program. None of them is undefined behavior.</p>
+
+<h2 id="contracts"><a href="#contracts">Contracts that the compiler proves</a></h2>
+
+<p>A function can state what it needs (<code>requires</code>) and what it gives
+(<code>ensures</code>). The compiler proves both while it compiles. It checks each function by
+itself, so a call sees only the contract of the function that it calls, not its body:</p>
+
+<pre><code><span class="k">fn</span> <span class="f">halve</span>(x : <span class="t">i32</span>) -&gt; <span class="t">i32</span>
+    <span class="k">requires</span> x &gt; <span class="n">1</span>
+    <span class="k">ensures</span> <span class="k">return</span> &gt; <span class="n">0</span>
+{
+  <span class="k">return</span> x / <span class="n">2</span>;
+}
+
+<span class="k">fn</span> <span class="f">quarter</span>(x : <span class="t">i32</span>) -&gt; <span class="t">i32</span>
+    <span class="k">requires</span> x &gt; <span class="n">3</span>
+    <span class="k">ensures</span> <span class="k">return</span> &gt; <span class="n">0</span>
+{
+  <span class="k">return</span> <span class="f">halve</span>(<span class="f">halve</span>(x));
+}
+
+<span class="k">fn</span> <span class="f">main</span>() -&gt; <span class="t">i32</span> {
+  <span class="f">println</span>!("{}", <span class="f">quarter</span>(<span class="n">12</span>));
+  <span class="k">return</span> <span class="n">0</span>;
+}</code></pre>
+
+<pre><code>Error[E8006] at quarter.vx:12:10: this call to 'halve' may not meet its precondition `x &gt; 1`: the compiler cannot prove it from what is known here</code></pre>
+
+<p><code>halve</code> promises only <code>return &gt; 0</code>. So the compiler cannot show that
+the outer call gets a number above 1. A stronger promise fixes the program, and it prints 3:</p>
+
+<pre><code><span class="k">fn</span> <span class="f">halve</span>(x : <span class="t">i32</span>) -&gt; <span class="t">i32</span>
+    <span class="k">requires</span> x &gt; <span class="n">1</span>
+    <span class="k">ensures</span> <span class="k">return</span> == x / <span class="n">2</span>
+{
+  <span class="k">return</span> x / <span class="n">2</span>;
+}</code></pre>
+
+<p>A failed proof stops the compile. It is not a warning, and the compiler does not assume what it
+could not prove. By default the prover is a solver written in Vx, and <code>vxc</code> checks
+each of its answers. It checks a model against the formulas, and it checks a proof that no model
+exists step by step, with LRAT and Farkas certificates. A bug in the solver can make a proof fail,
+but it cannot make <code>vxc</code> accept a false one.</p>
+
+<p>A struct can also state a rule that each of its values keeps:</p>
+
+<pre><code><span class="k">struct</span> <span class="t">Interval</span> {
+  lo : <span class="t">i64</span>,
+  hi : <span class="t">i64</span>,
+
+  <span class="k">invariant</span> lo &lt;= hi,
+}
+
+<span class="k">fn</span> <span class="f">widen</span>(r : &amp;<span class="k">mut</span> <span class="t">Interval</span>) -&gt; <span class="t">void</span> {
+  r.hi = r.hi + <span class="n">1</span>;
+}
+
+<span class="k">fn</span> <span class="f">main</span>() -&gt; <span class="t">i32</span> {
+  <span class="k">let</span> <span class="k">mut</span> r = <span class="t">Interval</span> { lo : <span class="n">0</span>, hi : <span class="n">5</span> };
+  <span class="f">widen</span>(&amp;<span class="k">mut</span> r);
+  <span class="f">println</span>!("{}", r.hi);
+  <span class="k">return</span> <span class="n">0</span>;
+}</code></pre>
+
+<pre><code>Error[E8019] at interval.vx:8:4: the compiler cannot prove the invariant `lo &lt;= hi` of `Interval` for `r` at this `return`</code></pre>
+
+<p><code>r.hi + 1</code> wraps at the largest <code>i64</code>, so <code>widen</code> can break
+<code>lo &lt;= hi</code>. With a bound on the write, the proof passes:</p>
+
+<pre><code><span class="k">fn</span> <span class="f">widen</span>(r : &amp;<span class="k">mut</span> <span class="t">Interval</span>) -&gt; <span class="t">void</span> {
+  <span class="k">if</span> r.hi &lt; <span class="n">1000000</span> {
+    r.hi = r.hi + <span class="n">1</span>;
+  }
+}</code></pre>
+
+<p>Only the file of <code>Interval</code> can change its fields. So the compiler proves the
+invariant in that one file, and every other file can rely on it.</p>
+
+<h2 id="rights"><a href="#rights">Rights start at main</a></h2>
+
+<p>In C, Go or Rust, any function can open a file. In Vx, a function opens a file only with a
+<code>&amp;Files</code> that its caller gives it. Each right starts in <code>main</code>, which
+gets a <code>Root</code> with eight of them: files, network, environment, processes, standard
+input, standard output, standard error and entropy.</p>
+
+<pre><code><span class="k">import</span> core::result;
+<span class="k">import</span> std::env;
+<span class="k">import</span> std::root;
+<span class="k">import</span> std::string;
+
+<span class="c">// Reads `HOME`. A function needs a `&amp;Environment` to read a variable.</span>
+<span class="k">fn</span> <span class="f">home</span>(env : &amp;<span class="t">Environment</span>) -&gt; <span class="t">String</span> {
+  <span class="k">let</span> name = <span class="t">String</span>::<span class="f">from_literal</span>("HOME");
+  <span class="k">match</span> env.<span class="f">var</span>(&amp;name) {
+    <span class="t">Result</span>&lt;<span class="t">String</span>, <span class="t">EnvError</span>&gt;::<span class="t">Ok</span>(value) =&gt; {
+      <span class="k">return</span> value;
+    }
+    <span class="t">Result</span>&lt;<span class="t">String</span>, <span class="t">EnvError</span>&gt;::<span class="t">Err</span>(_e) =&gt; {
+      <span class="k">return</span> <span class="t">String</span>::<span class="f">new</span>();
+    }
+  }
+}
+
+<span class="k">fn</span> <span class="f">main</span>(root : <span class="t">Root</span>) -&gt; <span class="t">i32</span> {
+  <span class="f">println</span>!("{}", <span class="f">home</span>(&amp;root.env));
+  <span class="k">return</span> <span class="n">0</span>;
+}</code></pre>
+
+<p><code>home</code> can read the environment and do nothing else that needs a right. A function
+that gets no right from its caller cannot open a file, use the network or start a program. This
+is the root of trust: a right goes down the call graph as a value, and each signature shows
+it.</p>
+
+<p>No code can make a right out of nothing. Each right type has a private field. So a struct
+literal, an <code>mlir!</code> block or a <code>safe</code> C function in another file cannot make
+one:</p>
+
+<pre><code><span class="k">import</span> std::fs;
+
+<span class="k">fn</span> <span class="f">main</span>() -&gt; <span class="t">i32</span> {
+  <span class="k">let</span> _files = <span class="t">Files</span> {};
+  <span class="k">return</span> <span class="n">0</span>;
+}</code></pre>
+
+<pre><code>Error[E5007] at forge.vx:4:16: this struct literal sets the field `private` of `Files`. The field is private in `fs.vx`, so only code in `fs.vx` can change it
+Error at forge.vx:4:3: Missing field 'private' in initialization of struct 'Files'</code></pre>
+
+<p>A right is not <code>Copy</code>, and Vx has no global variables, so a function cannot keep a
+borrowed right after it returns. <code>Folder</code> narrows <code>&amp;Files</code> to one folder:
+an absolute path, a <code>..</code> part or a symbolic link gives an error.
+<a href="https://www.ponylang.io/">Pony</a> and <a href="https://austral-lang.org/">Austral</a>
+also give <code>main</code> a root capability. The
+<a href="/blog/a-private-field-is-all-a-capability-needs.html">private-field post</a> tells how
+Vx stops a forged one.</p>
+
+<h2 id="secrets"><a href="#secrets">Secrets with no branch</a></h2>
+
+<p><code>core::ct</code> has a type for a secret number, <code>Secret&lt;T&gt;</code>. It has no
+<code>==</code>, no <code>&lt;</code>, no <code>/</code> and no conversion to <code>bool</code>.
+So code cannot branch on a secret, divide by one, or use one as an index. <code>if guess ==
+key</code> on two secrets is a type error (E3004). Code compares two secrets with
+<code>ct_eq</code> and picks a value with <code>select</code>. At <code>-O3</code>, these become
+<code>test</code> and <code>cmov</code> on x86-64, with no jump, and a test checks that.</p>
+
+<pre><code><span class="k">import</span> core::ct;
+
+<span class="c">// 1 when the guess is the key, else 0, with no branch on either secret.</span>
+<span class="k">fn</span> <span class="f">check</span>(guess : <span class="t">Secret</span>&lt;<span class="t">u8</span>&gt;, key : <span class="t">Secret</span>&lt;<span class="t">u8</span>&gt;) -&gt; <span class="t">u8</span> {
+  <span class="k">let</span> same = guess.<span class="f">ct_eq</span>(key).<span class="f">select</span>(<span class="f">secret</span>(<span class="n">1u8</span>), <span class="f">secret</span>(<span class="n">0u8</span>));
+  <span class="k">return</span> same.<span class="f">declassify</span>();
+}
+
+<span class="k">fn</span> <span class="f">main</span>() -&gt; <span class="t">i32</span> {
+  <span class="f">println</span>!("{}", <span class="f">check</span>(<span class="f">secret</span>(<span class="n">5u8</span>), <span class="f">secret</span>(<span class="n">6u8</span>)));
+  <span class="k">return</span> <span class="n">0</span>;
+}</code></pre>
+
+<p>A secret becomes a plain number only through <code>declassify</code>, and
+<code>vxc --audit</code> lists each call:</p>
+
+<pre><code>check_secret.vx:6:15: a call of `declassify` makes a secret value public</code></pre>
+
+<h2 id="tasks"><a href="#tasks">Tasks that cannot race</a></h2>
+
+<p>Two tasks cannot change one variable at the same time. The borrow checker treats a task as a
+borrow that lasts until the end of its <code>tasks</code> block:</p>
+
+<pre><code><span class="k">fn</span> <span class="f">main</span>() -&gt; <span class="t">i32</span> {
+  <span class="k">let</span> <span class="k">mut</span> x = <span class="n">0</span>;
+  <span class="k">tasks</span> {
+    <span class="k">spawn</span> {
+      x += <span class="n">1</span>;
+    };
+    <span class="k">spawn</span> {
+      x += <span class="n">2</span>;
+    };
+  }
+  <span class="f">println</span>!("{}", x);
+  <span class="k">return</span> <span class="n">0</span>;
+}</code></pre>
+
+<pre><code>Error[E4002] at race.vx:8:7: Cannot access 'x' because it is mutably borrowed. The task from the `spawn` at line 4 uses it at line 5, and it is not joined yet. A task holds what it uses until its `join()`, or until the end of its `tasks` block.</code></pre>
+
+<p>A Lean proof covers a small model of the language and its checker. It shows that a program
+that the checker accepts has no data race outside <code>unsafe</code>. The checker does not prevent a
+deadlock, but the runtime finds one. When each task waits and nothing can wake one, the runtime
+stops the program with a report that names each wait.</p>
+
+<h2 id="edges"><a href="#edges">At the edges: unsafe, C and MLIR</a></h2>
+
+<p>A program must sometimes trust code that the compiler cannot check. Vx marks each such place,
+and a contract states what the program trusts there.</p>
+
+<p>A read through a raw pointer, a call of an <code>unsafe fn</code> and an <code>assume</code>
+need an <code>unsafe</code> block. A function can state pointer facts, such as <code>requires
+valid(p, n)</code>, and a call from safe code must prove them.</p>
+
+<p>A function in an <code>extern</code> block is unsafe to call. <code>safe fn</code> removes that
+need, as a promise that the compiler cannot check. An <code>extern</code> function can also state
+an <code>ensures</code>, which the compiler trusts:</p>
+
+<pre><code><span class="k">extern</span> "C" {
+  <span class="k">safe</span> <span class="k">fn</span> <span class="f">rand</span>() -&gt; <span class="t">i32</span>
+      <span class="k">ensures</span> <span class="n">0i32</span> &lt;= <span class="k">return</span>;
+}
+
+<span class="k">fn</span> <span class="f">bucket</span>(r : <span class="t">i32</span>) -&gt; <span class="t">i32</span>
+    <span class="k">requires</span> <span class="n">0i32</span> &lt;= r
+{
+  <span class="k">return</span> r % <span class="n">4i32</span>;
+}
+
+<span class="k">fn</span> <span class="f">main</span>() -&gt; <span class="t">i32</span> {
+  <span class="f">println</span>!("{}", <span class="f">bucket</span>(<span class="f">rand</span>()));
+  <span class="k">return</span> <span class="n">0</span>;
+}</code></pre>
+
+<p><code>bucket</code> needs <code>0 &lt;= r</code>. Without the <code>ensures</code> on
+<code>rand</code>, the call is E8006, because the compiler knows nothing about what C returns.
+With it, the proof passes, and the audit names the promise:</p>
+
+<pre><code>bucket.vx:2:3: trusted code: the `extern` function `rand`, which runs C code
+bucket.vx:3:20: the `extern` function `rand` ensures `0 &lt;= return`, and the compiler trusts it</code></pre>
+
+<p>A wrong <code>ensures</code> is undefined behavior, as a wrong pointer is. That is why the
+audit lists each one. A function in an <code>extern</code> block cannot have a
+<code>requires</code> yet (<a href="https://github.com/vx-lang/Vx/issues/5733">#5733</a>). A Vx
+function that C calls (<code>extern fn</code>) gets the checks of any other Vx function, but the
+compiler trusts its <code>requires</code>, because C proves nothing.</p>
+
+<p>An <code>mlir!</code> block puts MLIR operations into a function. Outside <code>unsafe</code>,
+a block can use only <code>arith</code> and <code>math</code> operations that give a defined
+result for each input. Any other block needs <code>unsafe</code>.</p>
+
+<h2 id="audit"><a href="#audit">One list of what a program trusts</a></h2>
+
+<p><code>vxc --audit</code> prints one line for each place where the program trusts code that the
+compiler did not check. That is each <code>unsafe</code> block and <code>unsafe fn</code>, each
+<code>extern</code> function and its <code>ensures</code>, and each <code>assume</code>. It is
+also each <code>mlir!</code> block that the compiler cannot check, each <code>unsafe impl</code>,
+each <code>declassify</code>, and each compiled library (<code>.vxlib</code>). The lines do not change
+from one compile to the next, so a review can compare the audits of two versions.</p>
+
+<pre><code>vxc --audit main.vx
+vxc --package lib=./lib --no-trusted-code lib main.vx</code></pre>
+
+<p><code>--no-trusted-code lib</code> makes each such line in the package <code>lib</code> an
+error. The user of a package gives the flag, so a new version of the package cannot add trusted
+code without a failed build. A compile also runs no code of a package. Vx has no build scripts,
+and a <code>comptime</code> block cannot open a file or call C. The
+<a href="/blog/supply-chain-safety-in-the-compiler.html">supply-chain post</a> has the details.</p>
+
+<h2 id="compared"><a href="#compared">Compared with other languages</a></h2>
+
+<p>The table compares Vx with four languages that people choose for safe systems code. Each cell
+states the default behavior of code that does not use <code>unsafe</code>.</p>
+
+<div class="table-scroll">
+<table>
+<thead>
+<tr><th></th><th>C++</th><th>Go</th><th>Rust</th><th>Ada / SPARK</th><th>Vx</th></tr>
+</thead>
+<tbody>
+<tr><td>An index past the end</td><td>undefined with <code>operator[]</code>. C++26 adds a hardened library mode that checks it</td><td>a panic</td><td>a panic</td><td>GNATprove proves that it cannot happen</td><td>an error while compiling when the compiler can tell, else it stops the program. No check in a GPU kernel</td></tr>
+<tr><td>Use after free</td><td>not checked</td><td>a garbage collector</td><td>the borrow checker</td><td>ownership rules for access types</td><td>the borrow checker, with open bugs</td></tr>
+<tr><td>A data race</td><td>not checked</td><td>not checked. With <code>-race</code>, a detector finds races while the program runs</td><td>refused while compiling (<code>Send</code>, <code>Sync</code>)</td><td>refused for Ravenscar and Jorvik tasks</td><td>refused while compiling</td></tr>
+<tr><td>Integer overflow</td><td>signed: undefined. Unsigned: wraps</td><td>wraps</td><td>a panic in a debug build, wraps in a release build</td><td>signed: GNATprove proves that it cannot happen. Modular types wrap</td><td>wraps, and the prover knows it. <code>usize</code> stops the program</td></tr>
+<tr><td>What a function needs and gives</td><td><code>pre</code> and <code>post</code> in C++26, checked when the program runs, unless the build ignores them</td><td>none</td><td>none in the language. Kani, Prusti, Creusot and Verus are separate tools</td><td><code>Pre</code> and <code>Post</code>, proved</td><td><code>requires</code> and <code>ensures</code>, proved while compiling</td></tr>
+<tr><td>A rule that each value of a type keeps</td><td>none</td><td>none</td><td>none</td><td><code>Type_Invariant</code>, proved</td><td><code>invariant</code>, proved in the file of the type</td></tr>
+<tr><td>Who can open a file</td><td>any code</td><td>any code</td><td>any code. The <code>cap-std</code> crate is optional</td><td>any code. Flow analysis checks the <code>Global</code> state that a subprogram names</td><td>only code that gets a <code>&amp;Files</code> from its caller</td></tr>
+<tr><td>A C function</td><td>a normal call</td><td>cgo, with run-time checks of the pointer-passing rules only</td><td><code>unsafe</code> to call, unless its declaration says <code>safe</code></td><td>GNATprove assumes its contract</td><td><code>unsafe</code> to call, unless its declaration says <code>safe</code>. The compiler trusts its <code>ensures</code>, and the audit lists it</td></tr>
+<tr><td>A secret number</td><td>a library</td><td><code>crypto/subtle</code>, a library</td><td>crates such as <code>subtle</code></td><td>a library, such as SPARKNaCl. GNATprove does not check timing</td><td><code>Secret&lt;T&gt;</code>, with no <code>==</code> and no branch</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>No row is new on its own. SPARK proves contracts, Rust checks borrows, and Pony and Austral pass
+rights as values. Vx puts all of these in one compiler, on by default, with one audit of the places
+where it trusts.</p>
+
+<h2 id="not-yet"><a href="#not-yet">What Vx does not protect yet</a></h2>
+
+<ul>
+<li>The borrow checker still has bugs.
+<a href="https://github.com/vx-lang/Vx/issues/5568">#5568</a> alone tracks ten that are open,
+and one of them is a double free.</li>
+<li>A GPU kernel has no check of its indices. Some table reads in the math library got slower with
+the checks (<a href="https://github.com/vx-lang/Vx/issues/5748">#5748</a>).</li>
+<li>The prover reasons about integers. A contract about a float proves nothing. With no solver,
+the compiler does not check type invariants, and it gives a warning. With
+<code>VX_SOLVER=z3</code>, <code>vxc</code> does not check the answers of z3.</li>
+<li><code>print!</code> and <code>println!</code> need no right, and neither do clocks, memory or
+CPU time. <code>&amp;Processes</code> gives each other right in practice, because the compiler
+does not check the child program.</li>
+<li>A leak is safe. A panic stops the program and runs no <code>drop</code>, so a secret can stay
+in memory.</li>
+<li>Vx has no package manager and no lock file
+(<a href="https://github.com/vx-lang/Vx/issues/5523">#5523</a>). <code>vxc</code> does not ask
+the linker for hardening marks, such as full RELRO or CET, so a program gets the defaults of the
+system linker. A remote worker (<code>vx-worker</code>) has no
+authentication and no encryption.</li>
+<li>A proof is about the source. A bug in the compiler or in LLVM can still break a proved
+function.</li>
+<li>Vx is at 0.0.7. GNATprove can prove that SPARK code has no run-time error other than running
+out of memory, and SPARK has a long record in safety-critical software. Rust has years of audits and tools such as Miri. Vx has
+neither yet.</li>
+</ul>
+
+<p>The book has the details: <a href="/docs/ownership.html">ownership</a>,
+<a href="/docs/contracts.html">contracts</a>, <a href="/docs/files-input-time.html">files and
+rights</a>, <a href="/docs/guarantees.html">what the tasks guarantee</a>, and
+<a href="/docs/unsafe-and-ffi.html">unsafe and C</a>.</p>
+
+<p class="post-foot">Vx is Apache 2.0 with the LLVM exception &mdash;
+<a href="/docs/getting-started.html">install it</a> and try the examples.</p>
+
+</article>
+
+</main>
+
+<footer>
+  <p>Vx is Apache 2.0 with the LLVM exception. <a href="https://github.com/vx-lang/Vx">Source</a>. Questions and discussion: <a href="https://www.reddit.com/r/vxlang">r/vxlang</a>.</p>
+</footer>
+
+<script src="/blog/copy-code.js" defer></script>
+</body>
+</html>

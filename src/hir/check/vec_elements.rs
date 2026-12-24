@@ -302,7 +302,7 @@ impl TypeChecker<'_> {
         let ty = self.vec_element_type(&variable(v))?;
         let value = self.vec_reads_as_elements(value);
         let old = self.name_the_old_length_of(v)?;
-        let value = substitute_field(&value, v, &["len".into()], &old);
+        let value = substitute_field(&value, &self.var(v), &["len".into()], &old);
         let element = self.keep_facts_over_a_write_to(
             v,
             std::slice::from_ref(&old),
@@ -354,7 +354,7 @@ impl TypeChecker<'_> {
         if !n_is_known || !crate::hir::prover::is_modelled(&n) {
             return Some(Vec::new());
         }
-        let n = substitute_field(&n, v, &["len".into()], &old);
+        let n = substitute_field(&n, &self.var(v), &["len".into()], &old);
         let stays = logical(
             compare(old.clone(), RelationalOp::Le, n.clone()),
             LogicalOp::And,
@@ -388,15 +388,15 @@ impl TypeChecker<'_> {
             ))
         };
         let tensors = self.tensor_values.len();
-        let first =
-            self.keep_facts_over_a_vec_element_write(v, &i, &element(variable(v), &j), true)?;
+        let value = self.with_local_ids(element(variable(v), &j));
+        let first = self.keep_facts_over_a_vec_element_write(v, &i, &value, true)?;
         // The first write names `v` before the call only when the prover reads its elements.
         let before = (self.tensor_values.len() == tensors + 1).then(|| {
             let name = format!("$tensor_{tensors}");
             Expr::Identifier(IdentifierExpr::new(name.into(), Span::default()))
         });
         let known = before.is_some();
-        let old = element(before.unwrap_or_else(|| variable(v)), &i);
+        let old = self.with_local_ids(element(before.unwrap_or_else(|| variable(v)), &i));
         let second = self.keep_facts_over_a_vec_element_write(v, &j, &old, known)?;
         Some(first.into_iter().chain(second).collect())
     }
@@ -415,13 +415,14 @@ impl TypeChecker<'_> {
         };
         self.facts_about_a_vec_as_elements(v.as_ref());
         self.pointer_facts.forget(v.as_ref());
-        let old = self.old_values.new_name(&int, &len);
+        let old = self.old_values.new_name(&int, &self.with_local_ids(len));
         let path = ["len".into()];
+        let var = self.var(v);
         self.consteval
             .constraints
             .rewrite_naming(v.as_ref(), |fact| {
-                fact.mentions(v.as_ref())
-                    .then(|| Fact::new(substitute_field(fact, v, &path, &old)))
+                fact.mentions_var(&var)
+                    .then(|| Fact::new(substitute_field(fact, &var, &path, &old)))
             });
         Some(old)
     }

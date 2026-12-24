@@ -401,6 +401,7 @@ pub(crate) struct CheckerSnapshot {
     string_literal_lets: Vec<std::rc::Rc<HashMap<String, usize>>>,
     changed_vars: std::collections::HashSet<String>,
     fact_change_frames: Vec<Vec<(String, bool)>>,
+    references_from_raw_pointers: std::collections::HashSet<crate::syntax::LocalId>,
     old_values: crate::hir::check::old_values::OldValuesSnapshot,
     invariant_goals: Vec<crate::hir::check::invariant_proofs::InvariantGoal>,
     invariants_a_loop_keeps: Vec<String>,
@@ -504,6 +505,7 @@ impl<'a> TypeChecker<'a> {
             string_literal_lets,
             changed_vars,
             fact_change_frames,
+            references_from_raw_pointers,
             old_values,
             invariant_goals,
             // Whether a solver can start does not change, and the types whose invariants were not
@@ -596,6 +598,7 @@ impl<'a> TypeChecker<'a> {
             string_literal_lets: string_literal_lets.clone(),
             changed_vars: changed_vars.clone(),
             fact_change_frames: fact_change_frames.clone(),
+            references_from_raw_pointers: references_from_raw_pointers.clone(),
             old_values: old_values.snapshot(before.map(|b| &b.old_values)),
             invariant_goals: invariant_goals.clone(),
             invariants_a_loop_keeps: invariants_a_loop_keeps.clone(),
@@ -677,6 +680,7 @@ impl<'a> TypeChecker<'a> {
             string_literal_lets,
             changed_vars,
             fact_change_frames,
+            references_from_raw_pointers,
             old_values,
             invariant_goals,
             invariants_a_loop_keeps,
@@ -754,6 +758,7 @@ impl<'a> TypeChecker<'a> {
         self.string_literal_lets = string_literal_lets;
         self.changed_vars = changed_vars;
         self.fact_change_frames = fact_change_frames;
+        self.references_from_raw_pointers = references_from_raw_pointers;
         self.old_values.restore(old_values);
         self.invariant_goals = invariant_goals;
         self.invariants_a_loop_keeps = invariants_a_loop_keeps;
