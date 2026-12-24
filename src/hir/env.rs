@@ -1357,7 +1357,6 @@ impl<'a> TypeChecker<'a> {
                 |vars| vars.into_keys().collect(),
             );
         }
-        self.show_hidden_parameters_again(depth);
         self.borrow.unshadow(depth);
 
         // Lexical Lifetime cleanup: Remove borrows originating in this scope. A borrow
@@ -1688,7 +1687,6 @@ impl<'a> TypeChecker<'a> {
     /// Declares `name` as the local `local`, which a binder in the body holds.
     pub fn insert_local(&mut self, name: String, ty: Type, local: crate::syntax::LocalId) {
         self.refuse_a_variable_with_an_extent_name(&name);
-        self.rename_a_hidden_parameter(&name);
         // A new variable of this name: a move of the old one, or of its fields, says nothing
         // about it.
         if let Some(moved) = self.borrow.moved_vars.last_mut() {
@@ -2899,7 +2897,6 @@ impl<'a> TypeChecker<'a> {
             .cloned()
             .collect();
         let prev_ensures = std::mem::replace(&mut self.consteval.current_ensures, proved);
-        let prev_hidden_parameters = std::mem::take(&mut self.consteval.hidden_parameters);
         let prev_ret_ty = self.current_return_type.clone();
         let prev_fn = std::mem::replace(&mut self.current_function, func.name.as_ref().to_string());
         let prev_package = std::mem::replace(&mut self.current_package, func.package.clone());
@@ -3123,8 +3120,6 @@ impl<'a> TypeChecker<'a> {
             self.prove_ensures(&func.name, None);
         }
         self.consteval.current_ensures = prev_ensures;
-        // The end of the function's scope below must not put back its own `ensures`.
-        self.consteval.hidden_parameters.clear();
         self.end_invariant_proofs(outer_invariant_goals);
         self.secret_reads = outer_secret_reads;
 
@@ -3238,7 +3233,6 @@ impl<'a> TypeChecker<'a> {
             self.traffic.program_graphs.push(graph);
         }
         self.traffic.placed_locals = prev_placed_locals;
-        self.consteval.hidden_parameters = prev_hidden_parameters;
         self.scopes.extend(outer_scopes);
         self.borrow.moved_vars.extend(outer_moved);
         self.borrow.moved_without_a_drop_note = outer_no_drop_note;
