@@ -5,13 +5,13 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// RUN: not vxc %s --host default --machine fleet/h100-sxm.vx --action emit-mlir -fbounds-checks 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not vxc %s --host default --machine fleet/h100-sxm.vx --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error
 //
-// With `-fbounds-checks`, the check of a view `q[k..j]` shows `0 <= k <= j <= rows` to the code
-// after it. In the first six functions below, the view `a` holds the rows `0..k`, and only
-// `k <= j` would show that the write `q[j]` is not in `a`. But the check of `q[k..j]` gives no
-// facts, so each write is an error. The last function shows that a check gives no facts about a
-// sum that can wrap.
+// By default, the check of a view `q[k..j]` shows `0 <= k <= j <= rows` to the code after it.
+// In the first six functions below, the view `a` holds the rows `0..k`, and only `k <= j` would
+// show that the write `q[j]` is not in `a`. But the check of `q[k..j]` gives no facts, so each
+// write is an error. The last function shows that a check gives no facts about a sum that can
+// wrap.
 
 // `q[k..j]` is made only when `c` is true.
 // CHECK: Error[E4009] {{.*}}:[[@LINE+7]]:{{[0-9]+}}: `q[j]` is assigned while it is borrowed
