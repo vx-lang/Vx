@@ -1463,9 +1463,12 @@ impl<'a> TypeChecker<'a> {
     /// anything: no moves, no borrows, no diagnostics.
     pub(crate) fn check_expr_type_probe(&self, expr: &Expr) -> Type {
         match expr {
-            Expr::Identifier(id) => self
-                .lookup(id.name.as_ref())
-                .map(|(t, _)| t.clone())
+            // A name with an ID has the type of its local, also when a nearer variable of its name
+            // hides it, as in a fact of the prover. A local that no scope here has is found by
+            // its name.
+            Expr::Identifier(id) => (self.type_of_local(id))
+                .or_else(|| self.lookup(id.name.as_ref()).map(|(t, _)| t))
+                .cloned()
                 .unwrap_or(Type::Unknown),
             Expr::Borrow(b) => Type::Borrow {
                 inner: Box::new(self.check_expr_type_probe(&b.expr)),

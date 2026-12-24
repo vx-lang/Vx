@@ -298,8 +298,12 @@ impl TypeChecker<'_> {
         // says the same about `x` only where `x + c` does not wrap. So it waits until the other
         // facts show that.
         let mut waiting: Vec<(Atom, Vec<(usize, i128)>)> = Vec::new();
+        // A node is a name, so a fact about a local that another of its name hides says nothing
+        // about the node.
         for fact in self.consteval.constraints.iter() {
-            self.add_atoms(&mut facts, fact, true, &mut waiting);
+            if !self.names_a_hidden_local(fact) {
+                self.add_atoms(&mut facts, fact, true, &mut waiting);
+            }
         }
         loop {
             let before = waiting.len();

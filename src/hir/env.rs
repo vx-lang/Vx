@@ -1606,6 +1606,18 @@ impl<'a> TypeChecker<'a> {
         Some(self.scopes.iter().rev().find_map(|s| s.get(name))?.local)
     }
 
+    /// The type of the local that `id` is, also when a nearer variable of its name hides it.
+    /// `None` when no scope here has that local. A name with no ID is the nearest of its name.
+    pub(crate) fn type_of_local(&self, id: &IdentifierExpr) -> Option<&Type> {
+        type_of_local_in(&self.scopes, id)
+    }
+
+    /// Whether `fact` names a local that a nearer variable of its name hides here.
+    pub(crate) fn names_a_hidden_local(&self, fact: &crate::hir::check_state::Fact) -> bool {
+        (fact.vars().into_iter().flatten())
+            .any(|v| v.local.is_some() && self.local_of(&v.name) != v.local)
+    }
+
     /// The variable `name` here, for the prover.
     pub(crate) fn var(&self, name: &crate::symbol::Symbol) -> crate::hir::prover::Var {
         crate::hir::prover::Var {
@@ -1668,8 +1680,20 @@ impl<'a> TypeChecker<'a> {
         if let Some(views) = self.borrow.views.last_mut() {
             views.remove(name.as_str());
         }
-        // Nor do the facts about the old one, such as an outer `y == 1` under `Some(y)`.
-        self.forget_value_facts_about(&name);
+        // A variable of an outer scope that this one hides keeps its facts: they name another
+        // local, and the end of this scope shows the variable again. A variable of this scope
+        // can never be named again, so its facts change as at the end of its scope. So do the
+        // facts of this local when the checker checks its binder again.
+        let ended = (self.scopes.last().and_then(|s| s.get(name.as_str())))
+            .map(|v| (v.local, v.ty.0.clone()));
+        for (old, ty) in ended.into_iter().chain([(local, ty.clone())]) {
+            let var = crate::hir::prover::Var {
+                name: name.as_str().into(),
+                local: Some(old),
+            };
+            self.rename_the_integers_of_a_scope([(var.clone(), &ty)]);
+            self.forget_value_facts_about_vars(&[var]);
+        }
         self.note_placed_local(&ty, local);
         let current_top = self.active_topology.clone();
         if let Some(scope) = self.scopes.last_mut() {
@@ -3824,4 +3848,16 @@ mod spawn_pure_freeze_tests {
             "the refill must add the entry module's bodies"
         );
     }
+}
+
+/// `TypeChecker::type_of_local` in `scopes`.
+pub(crate) fn type_of_local_in<'s>(
+    scopes: &'s [Rc<HashMap<crate::symbol::Symbol, ScopeVar>>],
+    id: &IdentifierExpr,
+) -> Option<&'s Type> {
+    let var = scopes.iter().rev().find_map(|s| {
+        s.get(&id.name)
+            .filter(|v| id.local.is_none_or(|l| v.local == l))
+    })?;
+    Some(&var.ty.0)
 }
