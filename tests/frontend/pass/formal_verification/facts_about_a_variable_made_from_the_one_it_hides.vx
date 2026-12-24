@@ -1,0 +1,84 @@
+//===- facts_about_a_variable_made_from_the_one_it_hides.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: 4 4 4 5 4 3
+//
+// In `let x = x + 1`, the `x` on the right is the variable that the new `x` hides. Each fact
+// names the variable that it is about, so the compiler proves each call below. The same holds
+// for a struct literal and for a copy of a struct.
+// `facts_about_a_variable_made_from_the_one_it_hides_that_do_not_hold.vx` has the proofs that it
+// must refuse.
+
+fn need_positive(n : i32) -> i32
+requires n > 0 {
+  return n;
+}
+
+fn let_of_itself(v : i32) -> i32
+requires v > 0 && v < 1000 {
+  let x = v;
+  let x = x + 1;
+  return need_positive(x);
+}
+
+fn let_of_itself_in_a_block(v : i32) -> i32
+requires v > 0 && v < 1000 {
+  let x = v;
+  if v > 1 {
+    let x = x + 1;
+    return need_positive(x);
+  }
+  return 1;
+}
+
+fn let_of_a_parameter(x : i32) -> i32
+requires x > 0 && x < 1000 {
+  let x = x + 1;
+  return need_positive(x);
+}
+
+fn let_mut_of_itself(v : i32) -> i32
+requires v >= 0 && v < 1000 {
+  let x = v;
+  let mut x = x + 2;
+  x = x - 1;
+  return need_positive(x);
+}
+
+struct Counter {
+  n : i32,
+}
+
+fn struct_literal_of_itself(v : i32) -> i32
+requires v >= 0 && v < 1000 {
+  let c = Counter {
+    n : v
+  };
+  let c = Counter {
+    n : c.n + 1
+  };
+  return need_positive(c.n);
+}
+
+fn struct_copy_of_itself(v : i32) -> i32
+requires v > 0 && v < 1000 {
+  let c = Counter {
+    n : v
+  };
+  if v > 1 {
+    let c = c;
+    return need_positive(c.n);
+  }
+  return 1;
+}
+
+fn main() -> i32 {
+  println!("{} {} {} {} {} {}", let_of_itself(3), let_of_itself_in_a_block(3), let_of_a_parameter(3),
+    let_mut_of_itself(4), struct_literal_of_itself(3), struct_copy_of_itself(3));
+  return 0;
+}
