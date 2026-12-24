@@ -8,9 +8,10 @@
 // RUN: not vxc %s --host default --machine fleet/h100-sxm.vx --action emit-mlir -fbounds-checks 2>&1 | FileCheck %s --implicit-check-not=Error
 //
 // With `-fbounds-checks`, the check of a view `q[k..j]` shows `0 <= k <= j <= rows` to the code
-// after it. In each function below, the view `a` holds the rows `0..k`, and only `k <= j` would
-// show that the write `q[j]` is not in `a`. But the check of `q[k..j]` gives no facts, so each
-// write is an error.
+// after it. In the first six functions below, the view `a` holds the rows `0..k`, and only
+// `k <= j` would show that the write `q[j]` is not in `a`. But the check of `q[k..j]` gives no
+// facts, so each write is an error. The last function shows that a check gives no facts about a
+// sum that can wrap.
 
 // `q[k..j]` is made only when `c` is true.
 // CHECK: Error[E4009] {{.*}}:[[@LINE+7]]:{{[0-9]+}}: `q[j]` is assigned while it is borrowed
@@ -75,6 +76,20 @@ fn rows_that_a_u8_does_not_hold(j : u8, k : u8) -> i32 {
   let a = q[0..k];
   q[j] = 1;
   return a.extent(0);
+}
+
+// `x - 5` can wrap. With `x == -127`, `a` is row 124, and the check of `q[x - 5..x - 4]` passes.
+// So the check must not show `x >= 5`, which would mean that the `if` never runs. The write in
+// the `if` goes to the row that `a` holds.
+// CHECK: Error[E4002] {{.*}}:[[@LINE+5]]:{{[0-9]+}}: Cannot access 'q' because it is mutably borrowed.
+fn a_range_start_that_can_wrap(x : i8) -> i32 {
+  let mut q = Tensor<i32, [127, 1]>::fill(0);
+  let mut a = q[x - 5..x - 4];
+  if x < 0 {
+    q[124][0] = 1;
+  }
+  a[0][0] = 2;
+  return q[124][0];
 }
 
 fn main() -> i32 {
