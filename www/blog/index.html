@@ -43,6 +43,15 @@
 
   <ul class="posts">
     <li>
+      <a href="/blog/how-vx-keeps-a-program-safe.html">How Vx keeps a program safe, inside the language and at its edges</a>
+      <time datetime="2026-12-23">23 December 2026</time>
+      <p>Vx checks a program in layers: borrows, a check of each index, proved contracts and type
+      invariants, rights that start at <code>main</code>, secrets with no branch, and tasks that
+      cannot race. At the edges, a contract states what a program trusts in C, <code>unsafe</code>
+      and <code>mlir!</code> code, and <code>vxc --audit</code> lists each line. The post compares Vx
+      with C++, Go, Rust and SPARK, and lists what Vx does not protect yet.</p>
+    </li>
+    <li>
       <a href="/blog/vx-and-rattle.html">Vx and Anthropic's Rattle: eight shared bets, four opposite paths</a>
       <time datetime="2026-12-21">21 December 2026</time>
       <p>Anthropic open-sourced Rattle on 17 December 2026. Vx and Rattle share eight structural

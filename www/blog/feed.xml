@@ -5,8 +5,17 @@
   <link href="https://vxlang.org/blog/feed.xml" rel="self"/>
   <link href="https://vxlang.org/blog/"/>
   <id>https://vxlang.org/blog/</id>
-  <updated>2026-12-21T18:00:00Z</updated>
+  <updated>2026-12-23T18:00:00Z</updated>
   <author><name>Aditya Kumar</name></author>
+
+  <entry>
+    <title>How Vx keeps a program safe, inside the language and at its edges</title>
+    <link href="https://vxlang.org/blog/how-vx-keeps-a-program-safe.html"/>
+    <id>https://vxlang.org/blog/how-vx-keeps-a-program-safe.html</id>
+    <updated>2026-12-23T18:00:00Z</updated>
+    <author><name>Aditya Kumar</name></author>
+    <summary>Vx checks a program in layers. The borrow checker stops a use after free. Each tensor index gets a check: while compiling when the compiler can tell, and else when the program runs, which is now the default (#5747). The compiler proves requires, ensures and type invariants while it compiles, with a solver whose answers vxc checks. A function gets a right, such as opening a file, only as a value from its caller, and every right starts in main. Secret&lt;T&gt; has no == and no branch, and two tasks cannot change one variable at the same time. At the edges, a contract states what a program trusts in C, unsafe and mlir! code, and vxc --audit lists each line. The post compares Vx with C++, Go, Rust and SPARK, and lists what Vx does not protect yet: ten open holes in the borrow checker and in drops (#5568), no index checks in GPU kernels, slower table reads in the math library (#5748), no lock file (#5523), and no hardening flags that vxc asks the linker for.</summary>
+  </entry>
 
   <entry>
     <title>Vx and Anthropic's Rattle: eight shared bets, four opposite paths</title>

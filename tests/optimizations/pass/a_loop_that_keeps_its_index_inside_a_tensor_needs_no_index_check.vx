@@ -1,0 +1,86 @@
+//===- a_loop_that_keeps_its_index_inside_a_tensor_needs_no_index_check.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The program checks each index of a tensor when it runs. An index that is the variable of a
+// loop needs no check when the loop keeps it inside the tensor: a loop from 0 to the size of the
+// tensor, a constant size or `t.extent(0)`. The checks stay out of such loops, so the loops can
+// still fuse and run fast. A loop that can go past the end, as up to a parameter `n`, keeps its
+// check. At -O0 no other pass removes a check, and at -O2 the result is the same.
+//
+// RUN: vxc %s --action emit-llvm 2>&1 | FileCheck %s
+// RUN: vxc %s -O2 --action emit-llvm 2>&1 | FileCheck %s
+// RUN: vxc %s -O2 2>&1 | FileCheck %s --check-prefix=ANSWER
+//
+// CHECK-LABEL: llvm.func internal @whole(
+// CHECK-NOT: @abort
+// CHECK-LABEL: llvm.func internal @up_to_n(
+// CHECK: @abort
+// CHECK-LABEL: llvm.func internal @up_to_extent(
+// CHECK-NOT: @abort
+// CHECK-LABEL: llvm.func internal @grid(
+// CHECK-NOT: @abort
+// CHECK-LABEL: llvm.func internal @from_one(
+// CHECK: @abort
+//
+// ANSWER: sum 319
+
+fn whole(t: &mut Tensor<f32, [64]>) -> void {
+  for i in 0..64 {
+    t[i] = 1.0;
+  }
+}
+
+fn up_to_n(t: &mut Tensor<f32, [64]>, n: i64) -> void {
+  for i in 0..n {
+    t[i] = t[i] + 1.0;
+  }
+}
+
+fn up_to_extent(t: &mut Tensor<f32, [?]>) -> void {
+  for i in 0..t.extent(0) {
+    t[i] = 1.0;
+  }
+}
+
+fn grid(t: &mut Tensor<f32, [8, 16]>) -> void {
+  for i in 0..8 {
+    for j in 0..16 {
+      t[i][j] = 1.0;
+    }
+  }
+}
+
+fn from_one(t: &mut Tensor<f32, [?]>, n: i64) -> void {
+  for i in 1..n {
+    t[i] = 2.0;
+  }
+}
+
+fn main() -> i32 {
+  let mut a = Tensor<f32, [64]>::fill(0.0);
+  whole(&mut a);
+  up_to_n(&mut a, 64);
+  let mut b = Tensor<f32, [8, 16]>::fill(0.0);
+  grid(&mut b);
+  let mut c = Tensor<f32, [?]>::new([32]);
+  up_to_extent(&mut c);
+  from_one(&mut c, 32);
+  let mut sum = 0.0;
+  for i in 0..64 {
+    sum = sum + a[i];
+  }
+  for i in 0..8 {
+    for j in 0..16 {
+      sum = sum + b[i][j];
+    }
+  }
+  for i in 0..32 {
+    sum = sum + c[i];
+  }
+  println!("sum {}", sum);
+  return 0;
+}

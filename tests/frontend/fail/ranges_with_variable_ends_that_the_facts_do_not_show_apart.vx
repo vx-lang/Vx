@@ -5,11 +5,12 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// RUN: not vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not vxc %s -fno-bounds-checks --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error
 //
 // Each function uses a range of `q` with an end that a variable gives, and a second borrow or a
 // write of `q`. The facts at that point do not show that the two share no row, so each is an
-// error.
+// error. `-fno-bounds-checks` takes out the check of each range, which would give facts too
+// (ranges_that_the_range_checks_show_apart.vx).
 
 // No fact shows that a range does not end before it starts.
 // CHECK: Error[E4004] {{.*}}:[[@LINE+4]]:{{[0-9]+}}: Cannot borrow 'q' because it is already borrowed as mutable.
