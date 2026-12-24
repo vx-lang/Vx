@@ -754,7 +754,7 @@ impl<'a> TypeChecker<'a> {
         assert_eq!(breaks.len(), reads.len());
         assert_eq!(continues.len(), reads.len());
         assert_eq!(bare_block.len(), reads.len());
-        BlockUses {
+        let mut uses = BlockUses {
             last_use,
             declared_from,
             header_reads: HashSet::new(),
@@ -764,7 +764,10 @@ impl<'a> TypeChecker<'a> {
             breaks,
             continues,
             bare_block,
-        }
+            ..Default::default()
+        };
+        uses.index();
+        uses
     }
 
     /// Whether `expr` is a bare block or branch with no sibling expression around it.
@@ -3060,6 +3063,7 @@ impl<'a> TypeChecker<'a> {
                 &root,
                 crate::hir::env::BorrowRecord {
                     carried_from: None,
+                    through_reference: false,
                     is_mut: true,
                     scope_depth: depth,
                     borrower_name: holder.map(str::to_string),
@@ -3305,10 +3309,18 @@ impl<'a> TypeChecker<'a> {
     /// part is still used afterwards (E4009): the borrow would see the value change under it.
     /// A live `&mut` borrow is already refused as a use of the variable (E4002).
     /// `joined` holds the tasks that the right side joins before the write.
-    fn check_assign_while_borrowed(&mut self, lhs: &Expr, joined: &[String]) {
+    fn check_assign_while_borrowed(
+        &mut self,
+        lhs: &Expr,
+        joined: &[String],
+        whole_overwrite: bool,
+    ) {
         if self.speculating || self.borrow.skip_borrow_check {
             return;
         }
+        // `m = &mut y` gives the reference `m` a new value, and does not change what `&*m`
+        // borrowed.
+        let writes_whole_variable = whole_overwrite && matches!(lhs, Expr::Identifier(_));
         // `*m = v` writes what `m` points at, which `&*m` borrowed.
         let direct = Self::extract_base_and_path(lhs);
         let through_deref = direct.is_none();
@@ -3321,6 +3333,7 @@ impl<'a> TypeChecker<'a> {
             // A borrow with no borrower is a temporary, `f(&x)`, over by the end of its statement.
             .find(|b| {
                 !b.is_mut
+                    && !(writes_whole_variable && b.through_reference)
                     && b.borrower_name.as_deref().is_some_and(|n| {
                         !joined
                             .iter()
@@ -3383,7 +3396,7 @@ impl<'a> TypeChecker<'a> {
         }
 
         let joined = self.tasks_joined_in(rhs);
-        self.check_assign_while_borrowed(lhs, &joined);
+        self.check_assign_while_borrowed(lhs, &joined, op.is_none());
         self.record_change(lhs);
         // Through a shared reference, E4006 below says why, and a `mut` variable would not help.
         if self.shared_reference_in_place(lhs).is_none() {
@@ -3632,6 +3645,10 @@ impl<'a> TypeChecker<'a> {
                 self.remove_view(id.name.as_ref());
                 self.note_reference_to_a_broadcast(id.name.as_ref(), rhs, &lhs_ty);
                 if !self.speculating {
+                    // After the value is checked, so `m = &mut *m` still conflicts with an
+                    // older `&mut *m`.
+                    self.borrow
+                        .end_borrows_through(&id.name, self.declared_once(&id.name));
                     let depth = self.borrow_holder_depth(&id.name);
                     for from in Self::value_variables(rhs) {
                         self.copy_borrows_tracked(from.as_ref(), id.name.as_ref(), depth);

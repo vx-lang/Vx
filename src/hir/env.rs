@@ -774,6 +774,19 @@ pub struct BorrowRecord {
     /// A borrow that the previous pass of a loop may have left: the block of that loop's body
     /// in the borrow context. `None` for a borrow the checker saw being made.
     pub carried_from: Option<usize>,
+    /// The borrow is of what a reference variable points at, as in `&*m` or `&m.f` with `m` a
+    /// reference. A new value for the variable does not change that place.
+    pub through_reference: bool,
+}
+
+impl BorrowRecord {
+    /// Whether the two records are the same borrow, made at any scope depth or pass.
+    pub fn same_borrow(&self, other: &BorrowRecord) -> bool {
+        self.borrower_name == other.borrower_name
+            && self.path == other.path
+            && self.is_mut == other.is_mut
+            && self.through_reference == other.through_reference
+    }
 }
 
 /// Where the expression currently being checked will store its value, so borrows attach to the

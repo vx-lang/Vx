@@ -2,9 +2,7 @@
 // 3, program 579).
 //
 // RUST: accepts
-// VX: E4009
-// DIFFERS: bug #5191: Vx says that `r4` borrows itself after `r4 = &*r4;`, so it refuses the
-//   second assignment to `r4`.
+// VX: accepts
 fn main() -> i32 {
   let mut x1 = 0i64;
   let mut r4 = &x1;

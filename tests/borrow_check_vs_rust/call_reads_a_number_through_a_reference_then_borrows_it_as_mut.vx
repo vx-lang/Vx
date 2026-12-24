@@ -1,0 +1,19 @@
+// `take(*id(&x2), &mut x2)` copies an `i64` out through `id(&x2)` in its first argument. The
+// borrow `&x2` ends with the copy, so the second argument can borrow `x2` as `&mut`.
+//
+// RUST: accepts
+// VX: accepts
+fn id(a : &i64) -> &i64 {
+  return a;
+}
+
+fn take(a : i64, b : &mut i64) -> i64 {
+  return a + *b;
+}
+
+fn main() -> i32 {
+  let mut x2 = 6i64;
+  take(*id(&x2), &mut x2);
+  println!("{}", take(*id(&x2), &mut x2));
+  return 0;
+}

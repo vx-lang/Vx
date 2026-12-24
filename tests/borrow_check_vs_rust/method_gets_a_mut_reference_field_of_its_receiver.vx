@@ -1,0 +1,24 @@
+// `q4.p` is a `&mut` reference. The program calls `q4.set(q4.p)`, which takes `&mut self`. A
+// `&mut` reference is not copied, so the argument borrows through `q4` while `set` changes `q4`.
+//
+// RUST: E0499
+// VX: E4004
+struct M {
+  p : &mut i64,
+  n : i64,
+}
+
+impl M {
+  fn set(self : &mut Self, x : &mut i64) -> void {
+    *x = self.n;
+  }
+}
+
+fn main() -> i32 {
+  let mut x1 = 8i64;
+  let mut q4 = M {
+    p : &mut x1, n : 0i64
+  };
+  q4.set(q4.p);
+  return 0;
+}
