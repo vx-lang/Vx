@@ -240,10 +240,10 @@ impl TypeChecker<'_> {
             })
         };
         let (a, b) = ((*range.start).clone(), (*range.end).clone());
-        self.consteval.add_fact(at_least(a.clone(), number(0)));
-        self.consteval.add_fact(at_least(b.clone(), a));
+        self.add_fact(at_least(a.clone(), number(0)));
+        self.add_fact(at_least(b.clone(), a));
         if let Some(rows) = rows {
-            self.consteval.add_fact(at_least(number(rows), b));
+            self.add_fact(at_least(number(rows), b));
         }
     }
 

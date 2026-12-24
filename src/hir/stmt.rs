@@ -1338,7 +1338,7 @@ impl<'a> TypeChecker<'a> {
             let ty = self.lookup(name.as_ref()).map(|(t, _)| t.clone());
             if let Some(ty) = ty {
                 let facts = self.facts_of_a_struct_literal(&place, &ty, &value, name);
-                self.consteval.add_facts(facts);
+                self.add_facts(facts);
                 self.assume_invariants_in_a_literal(&place, &ty, &value);
             }
         } else if let Some(from) = struct_copy {
@@ -1358,9 +1358,9 @@ impl<'a> TypeChecker<'a> {
                 .filter(|c| c.mentions(from.as_ref()) && crate::hir::prover::is_modelled(c))
                 .map(|c| crate::hir::prover::substitute_names(c, &names))
                 .collect();
-            self.consteval.add_facts(copies);
+            self.add_facts(copies);
         } else if let Some(fact) = branch_fact {
-            self.consteval.add_fact(fact);
+            self.add_fact(fact);
         } else if !crate::hir::check::raw::expr_mentions(&value, name.as_ref()) {
             // A call can change its arguments. Re-evaluating it in a later proof would use
             // their new values, not the values from when the result was returned.
@@ -1377,7 +1377,7 @@ impl<'a> TypeChecker<'a> {
                 // A vector has a fact about each lane.
                 if !changes_an_argument && read_before_a_change.is_empty() {
                     let facts = self.facts_about_the_lanes(&id_expr, &binding_ty, &value);
-                    self.consteval.add_facts(facts);
+                    self.add_facts(facts);
                 }
             } else if recorded && !changes_an_argument && read_before_a_change.is_empty() {
                 let eq_expr = Expr::RelationalOp(RelationalOpExpr {
@@ -1387,7 +1387,7 @@ impl<'a> TypeChecker<'a> {
                     span: Span::default(),
                     operand_ty: None,
                 });
-                self.consteval.add_fact(eq_expr);
+                self.add_fact(eq_expr);
             }
             self.keep_call_result_ensures(name, expr);
         }
@@ -1684,7 +1684,7 @@ impl<'a> TypeChecker<'a> {
             .map(|e| hir::prover::substitute_names(&e, &names))
             .filter(hir::prover::is_modelled)
             .collect();
-        self.consteval.add_facts(facts);
+        self.add_facts(facts);
     }
 
     /// `keep_call_result_ensures` for a result that goes to `place`, a variable or a field.
@@ -1741,7 +1741,7 @@ impl<'a> TypeChecker<'a> {
                     .any(|root| crate::hir::check::raw::expr_mentions(e, root))
             })
             .collect();
-        self.consteval.add_facts(facts);
+        self.add_facts(facts);
     }
 
     /// Check a `for` loop: type the iterable, bind the induction variable's element type, prove
@@ -2175,24 +2175,22 @@ impl<'a> TypeChecker<'a> {
         if let Some((lo, hi)) = range {
             if !crate::hir::check::raw::body_reassigns(body, iter) {
                 if usable(&lo) {
-                    self.consteval
-                        .add_fact(Expr::RelationalOp(RelationalOpExpr {
-                            lhs: Box::new(iter_expr.clone()),
-                            op: RelationalOp::Ge,
-                            rhs: Box::new(lo),
-                            span: Span::default(),
-                            operand_ty: None,
-                        }));
+                    self.add_fact(Expr::RelationalOp(RelationalOpExpr {
+                        lhs: Box::new(iter_expr.clone()),
+                        op: RelationalOp::Ge,
+                        rhs: Box::new(lo),
+                        span: Span::default(),
+                        operand_ty: None,
+                    }));
                 }
                 if usable(&hi) {
-                    self.consteval
-                        .add_fact(Expr::RelationalOp(RelationalOpExpr {
-                            lhs: Box::new(iter_expr),
-                            op: RelationalOp::Lt,
-                            rhs: Box::new(hi),
-                            span: Span::default(),
-                            operand_ty: None,
-                        }));
+                    self.add_fact(Expr::RelationalOp(RelationalOpExpr {
+                        lhs: Box::new(iter_expr),
+                        op: RelationalOp::Lt,
+                        rhs: Box::new(hi),
+                        span: Span::default(),
+                        operand_ty: None,
+                    }));
                 }
             }
         }
@@ -2399,7 +2397,7 @@ impl<'a> TypeChecker<'a> {
     /// before it. The raw-pointer facts prove a pointer clause, as at a call.
     fn prove_invariants_at_the_start(&mut self, invariants: &[Expr], first: Vec<Expr>) {
         let facts_before = self.consteval.constraints.len();
-        self.consteval.add_facts(first);
+        self.add_facts(first);
         for inv in invariants {
             if is_pointer_clause(inv) {
                 if let Err(ended) = self.prove_pointer_clause_here(inv) {
@@ -2410,7 +2408,7 @@ impl<'a> TypeChecker<'a> {
             if !self.prove_expr(inv) {
                 self.report_unproven_invariant(inv, InvariantProof::Start, None);
             }
-            self.consteval.add_fact(inv.clone());
+            self.add_fact(inv.clone());
         }
         self.consteval.constraints.truncate(facts_before);
     }
@@ -2501,7 +2499,7 @@ impl<'a> TypeChecker<'a> {
             },
             _ => None,
         };
-        self.consteval.add_facts(next_fact);
+        self.add_facts(next_fact);
         self.body_values = body_values;
         for inv in &invariants {
             let holds = match is_pointer_clause(inv) {
@@ -2555,7 +2553,7 @@ impl<'a> TypeChecker<'a> {
         );
         let keeps = std::mem::take(&mut self.invariants_a_loop_keeps);
         let without_clauses = self.pointer_facts.clone();
-        self.consteval.add_facts(others);
+        self.add_facts(others);
         let pass_bases = self.pointer_facts_assume_invariants(&clauses, &pointers);
         (pass_bases, without_clauses, keeps)
     }
@@ -2674,11 +2672,11 @@ impl<'a> TypeChecker<'a> {
         for (fact, lost) in lp.exit_facts.iter().zip(&lp.lost_at) {
             let after = crate::hir::prover::substitute_names(fact, names);
             match lost {
-                None => self.consteval.add_fact(after),
+                None => self.add_fact(after),
                 // The `!c` of a `while c` loop is no invariant, so its note would mislead.
                 Some(at) if lp.invariants.contains(fact) => {
                     let marker = lost_invariant_marker(after, fact, *at);
-                    self.consteval.add_fact(marker);
+                    self.add_fact(marker);
                 }
                 Some(_) => {}
             }
@@ -2709,11 +2707,10 @@ impl<'a> TypeChecker<'a> {
                 operand_ty: None,
             })
         };
-        let facts = &mut self.consteval;
-        facts.add_fact(relation(&lo, RelationalOp::Le, &exit));
-        facts.add_fact(relation(&exit, RelationalOp::Le, &hi));
+        self.add_fact(relation(&lo, RelationalOp::Le, &exit));
+        self.add_fact(relation(&exit, RelationalOp::Le, &hi));
         if !lp.breaks {
-            facts.add_fact(relation(&exit, RelationalOp::Eq, &hi));
+            self.add_fact(relation(&exit, RelationalOp::Eq, &hi));
         }
     }
 
@@ -2743,14 +2740,13 @@ impl<'a> TypeChecker<'a> {
             && !crate::hir::check::raw::expr_mentions(&end, var)
             && !changes_an_argument
         {
-            self.consteval
-                .add_fact(Expr::RelationalOp(RelationalOpExpr {
-                    lhs: Box::new(named.clone()),
-                    op: RelationalOp::Eq,
-                    rhs: Box::new(end),
-                    span: Span::default(),
-                    operand_ty: None,
-                }));
+            self.add_fact(Expr::RelationalOp(RelationalOpExpr {
+                lhs: Box::new(named.clone()),
+                op: RelationalOp::Eq,
+                rhs: Box::new(end),
+                span: Span::default(),
+                operand_ty: None,
+            }));
         }
         named
     }
@@ -2784,7 +2780,7 @@ impl<'a> TypeChecker<'a> {
             .map(|(fact, line, at)| (fact.clone(), line, at))
             .collect();
         for (fact, line, at_break) in lost.into_iter().rev() {
-            self.consteval.add_fact(fact);
+            self.add_fact(fact);
             let proven = proves(self);
             self.consteval.constraints.pop();
             if proven {
@@ -3893,11 +3889,11 @@ impl<'a> TypeChecker<'a> {
         if self.writes_through_a_raw_pointer(lhs) {
             self.end_the_facts_that_a_raw_pointer_can_change();
         }
-        self.consteval.add_facts(new_fact);
-        self.consteval.add_facts(field_fact.flatten());
-        self.consteval.add_facts(element_fact.flatten());
-        self.consteval.add_facts(tensor_fact);
-        self.consteval.add_facts(lane_facts);
+        self.add_facts(new_fact);
+        self.add_facts(field_fact.flatten());
+        self.add_facts(element_fact.flatten());
+        self.add_facts(tensor_fact);
+        self.add_facts(lane_facts);
         if let Some((name, value)) = call_result {
             self.keep_call_result_ensures(&name, &value);
         }
@@ -4393,7 +4389,7 @@ impl<'a> TypeChecker<'a> {
                         operand_ty: None,
                     })],
                 };
-                self.consteval.add_facts(return_facts);
+                self.add_facts(return_facts);
             }
             let function = self.current_function.clone();
             self.prove_ensures(&function, Some(span));
@@ -4478,7 +4474,7 @@ impl<'a> TypeChecker<'a> {
             } else {
                 *expr.clone()
             };
-            self.consteval.add_fact(fact);
+            self.add_fact(fact);
         }
     }
 
@@ -4488,7 +4484,8 @@ impl<'a> TypeChecker<'a> {
     /// function that writes only its own variables, with the same arguments, get one name. A
     /// method call is a call of its instance by then, with the receiver as the first argument.
     fn abstract_calls(&self, e: &Expr, calls: &mut CallNames, facts: &mut Vec<Expr>) -> Expr {
-        let typed = hir::prover::with_integer_types(e, &|e| self.prover_int_type(e));
+        let e = self.with_local_ids(e.clone());
+        let typed = hir::prover::with_integer_types(&e, &|e| self.prover_int_type(e));
         self.abstract_typed_calls(&typed, calls, facts)
     }
 
@@ -4634,6 +4631,8 @@ impl<'a> TypeChecker<'a> {
                             crate::hir::check::range_quantifiers::ClauseUse::Fact,
                         );
                         let fact = hir::prover::substitute_names(&typed, &names);
+                        // An extent of the caller, such as `k` in `[?k]`, comes in by its name.
+                        let fact = self.with_local_ids(fact);
                         let fact = self.abstract_typed_calls(&fact, calls, facts);
                         facts.push(fact);
                     }
@@ -5316,7 +5315,8 @@ impl<'a> TypeChecker<'a> {
                 let mut prover = hir::prover::SmtProver::new();
                 let type_of = |e: &Expr| self.prover_int_type(e);
                 let fact = hir::prover::with_integer_types(fact, &type_of);
-                let goal = hir::prover::with_integer_types(expr, &type_of);
+                let goal = self.with_local_ids(expr.clone());
+                let goal = hir::prover::with_integer_types(&goal, &type_of);
                 // Calls need distinct names and their contracts. The normal proof handles them.
                 if prover.add_constraint(&fact, &type_of).is_ok() {
                     if let Ok(goal) = prover.lower_term(&goal, &type_of) {
@@ -6724,7 +6724,7 @@ mod proof_cache_tests {
     #[test]
     fn a_failed_goal_does_not_become_a_fact_of_the_next_proof() {
         with_checker(|checker| {
-            checker.consteval.add_fact(condition("a"));
+            checker.add_fact(condition("a"));
             assert!(!checker.prove_quietly(&condition("b")));
             let not_b = hir::prover::negate(&condition("b"));
             assert!(
@@ -6737,7 +6737,7 @@ mod proof_cache_tests {
     #[test]
     fn a_quiet_proof_of_the_newest_fact_needs_no_function_cache() {
         with_checker(|checker| {
-            checker.consteval.add_fact(condition("a"));
+            checker.add_fact(condition("a"));
             assert!(checker.prove_quietly(&condition("a")));
             assert!(
                 checker.proof_cache.is_none(),
@@ -6749,7 +6749,7 @@ mod proof_cache_tests {
     #[test]
     fn proof_cache_reuses_appended_facts_and_discards_rewritten_facts() {
         with_checker(|checker| {
-            checker.consteval.add_fact(condition("a"));
+            checker.add_fact(condition("a"));
             checker.cached_proof_facts(false);
             // A marker survives only when the existing cache is reused.
             checker
@@ -6758,7 +6758,7 @@ mod proof_cache_tests {
                 .unwrap()
                 .warnings
                 .push("marker".into());
-            checker.consteval.add_fact(condition("b"));
+            checker.add_fact(condition("b"));
             let (mut prover, _) = checker.cached_proof_facts(false);
             assert_eq!(checker.proof_cache.as_ref().unwrap().warnings, ["marker"]);
             let b = prover.lower_term(&condition("b"), &|_| None).unwrap();
@@ -6776,7 +6776,7 @@ mod proof_cache_tests {
     #[test]
     fn proof_cache_discards_facts_after_truncation() {
         with_checker(|checker| {
-            checker.consteval.add_fact(condition("a"));
+            checker.add_fact(condition("a"));
             checker.cached_proof_facts(false);
             checker.consteval.constraints.clear();
             let (mut prover, _) = checker.cached_proof_facts(false);
@@ -6805,7 +6805,7 @@ mod proof_cache_tests {
                 ))),
                 Span::default(),
             ));
-            checker.consteval.add_fact(fact);
+            checker.add_fact(fact);
             checker.cached_proof_facts(false);
             checker
                 .proof_cache

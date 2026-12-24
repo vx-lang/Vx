@@ -1405,6 +1405,8 @@ impl<'a> TypeChecker<'a> {
                 _ => continue,
             };
             let x = name.as_ref();
+            let place = Expr::Identifier(IdentifierExpr::new(name.clone(), Span::default()));
+            let place = self.with_local_ids(place);
             let old_values = &mut self.old_values;
             let mut names = None;
             self.consteval.constraints.rewrite_naming(x, |c| {
@@ -1412,8 +1414,6 @@ impl<'a> TypeChecker<'a> {
                     return None;
                 }
                 let names = names.get_or_insert_with(|| {
-                    let place =
-                        Expr::Identifier(IdentifierExpr::new(name.clone(), Span::default()));
                     let gone = old_values.new_gone_name(int, &place);
                     std::collections::HashMap::from([(name.clone(), gone)])
                 });
@@ -1442,7 +1442,9 @@ impl<'a> TypeChecker<'a> {
         if !self.fact_change_frames.is_empty() {
             return None;
         }
-        let old = self.old_values.new_name(int, place);
+        let old = self
+            .old_values
+            .new_name(int, &self.with_local_ids(place.clone()));
         let x = id.name.as_ref();
         let names = std::collections::HashMap::from([(id.name.clone(), old)]);
         // Only a fact that names `x` changes, so a long run of assignments does not copy every
@@ -1482,7 +1484,9 @@ impl<'a> TypeChecker<'a> {
         {
             return None;
         }
-        let old = self.old_values.new_name(int, place);
+        let old = self
+            .old_values
+            .new_name(int, &self.with_local_ids(place.clone()));
         self.consteval.constraints.rewrite_naming(&root, |c| {
             if !c.mentions(root.as_ref()) {
                 return None;
@@ -2095,7 +2099,7 @@ impl<'a> TypeChecker<'a> {
                         VecChange::Address(_) => Some(Vec::new()),
                     };
                     if let Some(facts) = kept {
-                        this.consteval.add_facts(facts);
+                        this.add_facts(facts);
                         if gives_back {
                             this.assume_invariants_of(&name);
                         }

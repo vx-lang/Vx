@@ -890,7 +890,7 @@ impl<'a> TypeChecker<'a> {
         let cond_fact = (!if_expr.is_comptime && crate::hir::prover::is_modelled(&if_expr.cond))
             .then(|| (*if_expr.cond).clone());
         if let Some(c) = &cond_fact {
-            self.consteval.add_fact(c.clone());
+            self.add_fact(c.clone());
         }
         // Each branch starts from the values known before the `if`, and the paths join after it.
         let taken = taken.or_else(|| self.known_condition(&if_expr.cond));
@@ -943,7 +943,7 @@ impl<'a> TypeChecker<'a> {
         let then_prefix = std::mem::replace(&mut self.consteval.constraints, start.facts.clone());
         let pointers_then = std::mem::replace(&mut self.pointer_facts, pointers_before);
         if let Some(c) = &cond_fact {
-            self.consteval.add_fact(crate::hir::prover::negate(c));
+            self.add_fact(crate::hir::prover::negate(c));
         }
         let marks_after_then = self.branch_end(&if_expr.then_block);
         let values_after_then = std::mem::replace(&mut self.consteval.env, values_before);
@@ -2178,7 +2178,7 @@ impl<'a> TypeChecker<'a> {
                     }
                     if let Some(value) = &matched_number {
                         let facts = facts_of_a_pattern(value, &literals_above, &arm.pattern);
-                        self.consteval.add_facts(facts);
+                        self.add_facts(facts);
                     }
                     if let Pattern::Literal(lit) = &arm.pattern {
                         literals_above.push((**lit).clone());

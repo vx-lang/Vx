@@ -308,8 +308,7 @@ impl<'a> TypeChecker<'a> {
                 continue;
             }
             let clauses = Self::modelled_invariant_clauses(decl, &args, &place);
-            self.consteval
-                .add_facts(clauses.iter().map(|(c, _)| c.clone()));
+            self.add_facts(clauses.iter().map(|(c, _)| c.clone()));
             if comes_back && self.is_of_this_file(decl) {
                 goals.push(InvariantGoal {
                     type_name: shown_type(decl, &args),
@@ -511,8 +510,7 @@ impl<'a> TypeChecker<'a> {
         {
             if self.invariant_facts_count(decl) {
                 let clauses = Self::modelled_invariant_clauses(decl, &args, &place);
-                self.consteval
-                    .add_facts(clauses.into_iter().map(|(c, _)| c));
+                self.add_facts(clauses.into_iter().map(|(c, _)| c));
             }
         }
     }

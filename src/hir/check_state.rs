@@ -810,16 +810,6 @@ impl ConstEvalState {
     pub fn forget_value(&mut self, scope: usize, name: &str) {
         self.env[scope].remove(name);
     }
-
-    /// Adds one fact for the prover.
-    pub fn add_fact(&mut self, fact: Expr) {
-        self.constraints.push(Fact::new(fact));
-    }
-
-    /// Adds each fact for the prover.
-    pub fn add_facts(&mut self, facts: impl IntoIterator<Item = Expr>) {
-        self.constraints.extend(facts.into_iter().map(Fact::new));
-    }
 }
 
 impl Default for ConstEvalState {
