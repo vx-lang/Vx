@@ -72,9 +72,7 @@ struct HoldsANap {
 
 impl Drop for HoldsANap {
   fn drop(self : &mut HoldsANap) -> void {
-    drop(Nap {
-      n : self.n
-    });
+    drop(Nap { n : self.n });
   }
 }
 
@@ -124,20 +122,10 @@ fn main() -> i32 {
   drop(v);
   let s = unsafe { String::from_c_str("a string") };
   drop(s);
-  drop(Nap {
-    n : 1
-  });
-  drop(HoldsANap {
-    n : 1
-  });
-  drop(Asks {
-    n : 1
-  });
-  drop(Calls {
-    f : add_one
-  });
-  drop(Spawns {
-    n : 1
-  });
+  drop(Nap { n : 1 });
+  drop(HoldsANap { n : 1 });
+  drop(Asks { n : 1 });
+  drop(Calls { f : add_one });
+  drop(Spawns { n : 1 });
   return 0;
 }

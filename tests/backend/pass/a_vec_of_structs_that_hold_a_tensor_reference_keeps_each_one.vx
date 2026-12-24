@@ -23,15 +23,9 @@ fn main() -> i32 {
   let b : Tensor<i64, [4]> = [10i64, 20i64, 30i64, 40i64];
   let c : Tensor<i64, [4]> = [100i64, 200i64, 300i64, 400i64];
   let mut v = Vec<Holder>::new();
-  v.push(Holder {
-    r : &a
-  });
-  v.push(Holder {
-    r : &b
-  });
-  v.push(Holder {
-    r : &c
-  });
+  v.push(Holder { r : &a });
+  v.push(Holder { r : &b });
+  v.push(Holder { r : &c });
   // CHECK: {{^}}1 4{{$}}
   // CHECK-NEXT: {{^}}10 40{{$}}
   // CHECK-NEXT: {{^}}100 400{{$}}

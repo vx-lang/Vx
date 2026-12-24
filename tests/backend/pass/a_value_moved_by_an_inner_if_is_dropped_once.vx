@@ -58,9 +58,7 @@ impl Drop for Noisy {
 }
 
 fn make(id : i32) -> Noisy {
-  return Noisy {
-    id: id
-  };
+  return Noisy { id: id };
 }
 
 fn if_in_a_branch(k : i32) -> void {

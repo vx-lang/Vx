@@ -19,9 +19,7 @@ fn id(s : &S) -> &S {
 }
 
 fn main() -> i32 {
-  let mut s = S {
-    a : 1i64, b : 2i64
-  };
+  let mut s = S { a : 1i64, b : 2i64 };
   let r = (*id(&s)).get_a();
   s.a = 5i64;
   println!("{}", *r);

@@ -66,11 +66,9 @@ fn two_mut_references() -> void {
   println!("{}", a[0]);
 }
 
-// CHECK: Error[E4009] {{.*}}:[[@LINE+7]]:{{[0-9]+}}: `s.t` is assigned while it is borrowed, and the borrow is used after the assignment.
+// CHECK: Error[E4009] {{.*}}:[[@LINE+5]]:{{[0-9]+}}: `s.t` is assigned while it is borrowed, and the borrow is used after the assignment.
 fn a_view_of_a_field() -> void {
-  let mut s = S {
-    t : Tensor<i32, [2, 2, 4]>::fill(5)
-  };
+  let mut s = S { t : Tensor<i32, [2, 2, 4]>::fill(5) };
   let v = s.t[1];
   let a = &v[1];
   s.t = Tensor<i32, [2, 2, 4]>::fill(9);

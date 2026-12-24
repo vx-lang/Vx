@@ -56,9 +56,7 @@ fn a_reference_in_an_earlier_argument() -> i64 {
 
 fn a_struct_in_an_earlier_argument() -> i64 {
   let mut v = one(1i64);
-  let h = Holder {
-    r : v.get_ref(0)
-  };
+  let h = Holder { r : v.get_ref(0) };
   // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:36: Cannot borrow 'v' as mutable because it is also borrowed as immutable.
   return show_holder(h, replace_it(&mut v));
 }
@@ -66,9 +64,7 @@ fn a_struct_in_an_earlier_argument() -> i64 {
 fn a_reference_in_an_earlier_argument_of_a_method() -> i64 {
   let mut v = one(1i64);
   let e = v.get_ref(0);
-  let s = Shower {
-    k : 1i64
-  };
+  let s = Shower { k : 1i64 };
   // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:31: Cannot borrow 'v' as mutable because it is also borrowed as immutable.
   return s.show(e, replace_it(&mut v));
 }

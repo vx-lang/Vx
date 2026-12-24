@@ -43,9 +43,7 @@ fn an_argument_assigns_another_vector() -> i64 {
 }
 
 fn an_argument_assigns_another_field() -> i64 {
-  let mut p = Pair {
-    a : one(1i64), b : one(1i64)
-  };
+  let mut p = Pair { a : one(1i64), b : one(1i64) };
   p.a.push(if true {
     p.b = one(7i64); 5i64
   } else {

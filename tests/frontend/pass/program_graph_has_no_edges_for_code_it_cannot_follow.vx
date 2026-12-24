@@ -98,9 +98,7 @@ fn transfer_into_a_field() -> i32 {
 }
 
 fn call_into_a_field() -> i32 {
-  let _w = Holder {
-    t: make()
-  };
+  let _w = Holder { t: make() };
   return 0;
 }
 

@@ -68,9 +68,7 @@ fn in_a_let_with_a_type() -> i64 {
 
 fn in_a_field() -> i64 {
   let v = make();
-  let h = Holder {
-    g: || consume(v)
-  };
+  let h = Holder { g: || consume(v) };
   let g = h.g;
   return g();
 }
@@ -85,4 +83,4 @@ fn main() -> i32 {
 // CHECK: Error[E4017] at {{.*}}a_closure_that_moves_a_captured_value_runs_once.vx:54:11: `f` moves `v`, a value that it captures, so it can run only once. Call `f`, and do not copy, return or pass it
 // CHECK: Error[E4017] at {{.*}}a_closure_that_moves_a_captured_value_runs_once.vx:60:16: this closure moves `v`, a value that it captures, so it can run only once. Write it in a `let` with no type, and call it there
 // CHECK: Error[E4017] at {{.*}}a_closure_that_moves_a_captured_value_runs_once.vx:65:23: this closure moves `v`
-// CHECK: Error[E4017] at {{.*}}a_closure_that_moves_a_captured_value_runs_once.vx:72:8: this closure moves `v`
+// CHECK: Error[E4017] at {{.*}}a_closure_that_moves_a_captured_value_runs_once.vx:71:23: this closure moves `v`

@@ -48,25 +48,17 @@ struct Outer {
 
 impl Drop for Outer {
   fn drop(self : &mut Outer) -> void {
-    let inner = Nap {
-      place : 1
-    };
+    let inner = Nap { place : 1 };
     drop(inner);
   }
 }
 
 fn main() -> i32 {
-  drop(Nap {
-    place : 0
-  });
-  drop(Outer {
-    n : 1
-  });
+  drop(Nap { place : 0 });
+  drop(Outer { n : 1 });
   tasks {
     spawn {
-      drop(Nap {
-        place : 2
-      });
+      drop(Nap { place : 2 });
     };
   };
   return 0;

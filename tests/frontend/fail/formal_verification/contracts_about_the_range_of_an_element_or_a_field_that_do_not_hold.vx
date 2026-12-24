@@ -43,9 +43,7 @@ ensures return >= 0 {
 // The same for a field.
 fn _a_let_hides_a_struct_parameter(p : &Pixel) -> i64
 ensures return >= 0 {
-  let mut p : Signed = Signed {
-    r: 0, g: 0
-  };
+  let mut p : Signed = Signed { r: 0, g: 0 };
   p.r = -5;
   return p.r;
 }

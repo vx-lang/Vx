@@ -13,56 +13,32 @@
 // EXPECT: 1.5 1.5 1.5 1.5 -0.1 7 2.25 0 5 -0.1
 
 fn cast_to_bf16(c : bool, a : f32) -> f32 {
-  let y = (if c {
-    a
-  } else {
-    0.0
-  }) as bf16;
+  let y = (if c { a } else { 0.0 }) as bf16;
   return y as f32;
 }
 
 fn typed_let_of_a_cast(c : bool, a : f32) -> f32 {
-  let y : bf16 = (if c {
-    a
-  } else {
-    0.0
-  }) as bf16;
+  let y : bf16 = (if c { a } else { 0.0 }) as bf16;
   return y as f32;
 }
 
 fn store_to_a_tensor(c : bool, a : f32) -> f32 {
   let mut q = Tensor<bf16, [2]>::new();
-  q[1] = (if c {
-    a
-  } else {
-    0.0
-  }) as bf16;
+  q[1] = (if c { a } else { 0.0 }) as bf16;
   return q[1] as f32;
 }
 
 fn cast_to_f64(c : bool, a : f32) -> f64 {
-  return (if c {
-    a
-  } else {
-    0.0
-  }) as f64;
+  return (if c { a } else { 0.0 }) as f64;
 }
 
 fn negative_number_first(c : bool, a : f64) -> f64 {
-  let r = if c {
-    -0.1
-  } else {
-    a
-  };
+  let r = if c { -0.1 } else { a };
   return r;
 }
 
 fn integer_number(c : bool, n : i64) -> i64 {
-  let r = if c {
-    n
-  } else {
-    5
-  };
+  let r = if c { n } else { 5 };
   return r;
 }
 

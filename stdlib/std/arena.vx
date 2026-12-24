@@ -53,25 +53,19 @@ pub struct Arena<T> {
 impl<T> Arena<T> {
   /// An empty arena.
   pub fn new() -> Arena<T> {
-    return Arena<T> {
-      values : Vec<T>::new()
-    };
+    return Arena<T> { values : Vec<T>::new() };
   }
 
   /// An empty arena with room for `capacity` values before it has to grow.
   pub fn with_capacity(capacity : i32) -> Arena<T> {
-    return Arena<T> {
-      values : Vec<T>::with_capacity(capacity)
-    };
+    return Arena<T> { values : Vec<T>::with_capacity(capacity) };
   }
 
   /// Puts `value` in the arena and gives its place.
   pub fn alloc(self : &mut Arena<T>, value : T) -> ArenaRef<T> {
     let index = self.values.len();
     self.values.push(value);
-    return ArenaRef<T> {
-      index : index
-    };
+    return ArenaRef<T> { index : index };
   }
 
   /// The value at `r`.
@@ -174,12 +168,13 @@ impl<T : Copy> RefArena<T> {
     }
     unsafe {
       write(p, RefArenaState<T> {
-        next : null_mut(), end : null_mut(), chunks : Vec<*mut T>::new(), chunk : -1
+        next : null_mut(),
+        end : null_mut(),
+        chunks : Vec<*mut T>::new(),
+        chunk : -1
       });
     }
-    return RefArena<T> {
-      state : p
-    };
+    return RefArena<T> { state : p };
   }
 
   /// Puts `value` in the arena and gives a reference to it. The reference keeps the arena

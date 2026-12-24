@@ -38,16 +38,8 @@ fn fill_matrix<T : Copy>(tall : bool, wide : bool, value : T, fallback : T) -> T
       3
     } else {
       1
-    }, if wide {
-      4
-    } else {
-      2
-    }],
-    if tall {
-      value
-    } else {
-      fallback
-    }
+    }, if wide { 4 } else { 2 }],
+    if tall { value } else { fallback }
   );
 }
 

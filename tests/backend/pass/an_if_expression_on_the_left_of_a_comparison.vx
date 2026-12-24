@@ -18,23 +18,11 @@
 // CHECK: truetruetrue
 
 fn main() -> i32 {
-  let positive: bool = (if true {
-    952i64
-  } else {
-    0i64
-  }) > 0i64;
+  let positive: bool = (if true { 952i64 } else { 0i64 }) > 0i64;
   print(positive);
-  let below: bool = (if true {
-    952i64
-  } else {
-    0i64
-  }) < 1000i64;
+  let below: bool = (if true { 952i64 } else { 0i64 }) < 1000i64;
   print(below);
-  let negative: bool = (if true {
-    (-952i64)
-  } else {
-    0i64
-  }) <= (-1i64);
+  let negative: bool = (if true { (-952i64) } else { 0i64 }) <= (-1i64);
   print(negative);
   return 0i32;
 }

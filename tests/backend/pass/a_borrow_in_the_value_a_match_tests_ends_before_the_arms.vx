@@ -89,9 +89,7 @@ impl Count {
 }
 
 fn count(n : i64) -> Count {
-  return Count {
-    n : n
-  };
+  return Count { n : n };
 }
 
 fn change_while_a_value_with_a_drop_is_alive() -> void {

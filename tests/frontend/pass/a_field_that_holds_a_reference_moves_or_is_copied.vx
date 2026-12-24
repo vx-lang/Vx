@@ -46,12 +46,7 @@ fn take_sh(s : Sh) -> &i64 {
 // CHECK: {{^}}a shared reference: 1 1 2{{$}}
 fn a_shared_reference() -> void {
   let y = 1i64;
-  let c = C {
-    s : Sh {
-      r : &y
-    },
-    n : 2
-  };
+  let c = C { s : Sh { r : &y }, n : 2 };
   let a = take_sh(c.s);
   let b = take_sh(c.s);
   println!("a shared reference: {} {} {}", *a, *b, c.n);
@@ -60,9 +55,7 @@ fn a_shared_reference() -> void {
 // CHECK: {{^}}a mut reference field: 3{{$}}
 fn a_mut_reference_field() -> void {
   let mut y = 1i64;
-  let b = B {
-    r : &mut y
-  };
+  let b = B { r : &mut y };
   add_one(b.r);
   add_one(b.r);
   println!("a mut reference field: {}", *b.r);
@@ -72,18 +65,11 @@ fn a_mut_reference_field() -> void {
 fn another_field_and_a_new_value() -> void {
   let mut y = 1i64;
   let mut z = 3i64;
-  let mut x = A {
-    a : 4,
-    b : B {
-      r : &mut y
-    }
-  };
+  let mut x = A { a : 4, b : B { r : &mut y } };
   let m = take(x.b);
   *m = 5;
   let a = x.a;
-  x.b = B {
-    r : &mut z
-  };
+  x.b = B { r : &mut z };
   *x.b.r = 7;
   println!("another field and a new value: {} {} {}", a, y, z);
 }

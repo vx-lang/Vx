@@ -14,9 +14,7 @@ import core::ptr;
 
 fn main() -> i32 {
   // CHECK: Error[E5007] at {{.*}}.vx:[[@LINE+1]]:15: this struct literal sets the field `ptr` of `NonNull`. The field is private in `ptr.vx`, so only code in `ptr.vx` can change it{{$}}
-  let mut n = NonNull<f32> {
-    ptr : null_mut<f32>()
-  };
+  let mut n = NonNull<f32> { ptr : null_mut<f32>() };
   // CHECK: Error[E5007] at {{.*}}.vx:[[@LINE+1]]:5: the field `ptr` of `NonNull` is private in `ptr.vx`, so only code in `ptr.vx` can use it. Write `pub get ptr` there, so that other code can read it{{$}}
   n.ptr = null_mut<f32>();
   return 0;

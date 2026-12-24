@@ -19,9 +19,7 @@ impl Struct {
 }
 
 fn main() -> i32 {
-  let mut s = Struct {
-    n : 0i64
-  };
+  let mut s = Struct { n : 0i64 };
   s.mtblref();
   return 0;
 }

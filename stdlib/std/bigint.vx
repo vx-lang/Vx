@@ -47,7 +47,9 @@ fn no_limbs() -> Vec<u32> {
 // The number `v` in the small form.
 fn small_int(v : i64) -> BigInt {
   return BigInt {
-    small : v, negative : false, limbs : no_limbs()
+    small : v,
+    negative : false,
+    limbs : no_limbs()
   };
 }
 
@@ -57,11 +59,7 @@ fn from_i128(v : i128) -> BigInt {
     return small_int(v as i64);
   }
   let negative = v < 0i128;
-  let m = if negative {
-    0i128 - v
-  } else {
-    v
-  };
+  let m = if negative { 0i128 - v } else { v };
   let mut limbs = Vec<u32>::with_capacity(4);
   limbs.push((m & 4294967295i128) as u32);
   limbs.push(((m >> 32i128) & 4294967295i128) as u32);
@@ -389,7 +387,9 @@ impl BigInt {
       }
     }
     return BigInt {
-      small : 0i64, negative : negative, limbs : l
+      small : 0i64,
+      negative : negative,
+      limbs : l
     };
   }
 }
@@ -408,7 +408,9 @@ impl Clone for BigInt {
       return small_int(self.small);
     }
     return BigInt {
-      small : 0i64, negative : self.negative, limbs : copy_limbs(&self.limbs)
+      small : 0i64,
+      negative : self.negative,
+      limbs : copy_limbs(&self.limbs)
     };
   }
 }
@@ -432,25 +434,13 @@ impl Ord for BigInt {
     }
     // A number with limbs is larger in size than each small number, so its sign decides.
     if self.limbs.len() == 0 {
-      return if other.negative {
-        Ordering::Greater
-      } else {
-        Ordering::Less
-      };
+      return if other.negative { Ordering::Greater } else { Ordering::Less };
     }
     if other.limbs.len() == 0 {
-      return if self.negative {
-        Ordering::Less
-      } else {
-        Ordering::Greater
-      };
+      return if self.negative { Ordering::Less } else { Ordering::Greater };
     }
     if self.negative != other.negative {
-      return if self.negative {
-        Ordering::Less
-      } else {
-        Ordering::Greater
-      };
+      return if self.negative { Ordering::Less } else { Ordering::Greater };
     }
     let magnitude = compare_limbs(&self.limbs, &other.limbs);
     if !self.negative {
@@ -487,14 +477,16 @@ impl Rational {
   /// The number `n`.
   pub fn from_i64(n : i64) -> Rational {
     return Rational {
-      numerator : BigInt::from_i64(n), denominator : BigInt::from_i64(1i64)
+      numerator : BigInt::from_i64(n),
+      denominator : BigInt::from_i64(1i64)
     };
   }
 
   /// The number `n`.
   pub fn from_bigint(n : &BigInt) -> Rational {
     return Rational {
-      numerator : n.clone(), denominator : BigInt::from_i64(1i64)
+      numerator : n.clone(),
+      denominator : BigInt::from_i64(1i64)
     };
   }
 
@@ -506,7 +498,8 @@ impl Rational {
     // A denominator of 1 needs no GCD.
     if is_one(denominator) {
       return Rational {
-        numerator : numerator.clone(), denominator : denominator.clone()
+        numerator : numerator.clone(),
+        denominator : denominator.clone()
       };
     }
     // Two small numbers divide by their GCD in a `u64`, with the sign on the numerator.
@@ -522,13 +515,10 @@ impl Rational {
         y = r;
       }
       a = a / x;
-      let top = if negative {
-        from_i128(0i128 - (a as i128))
-      } else {
-        BigInt::from_u64(a)
-      };
+      let top = if negative { from_i128(0i128 - (a as i128)) } else { BigInt::from_u64(a) };
       return Rational {
-        numerator : top, denominator : BigInt::from_u64(b / x)
+        numerator : top,
+        denominator : BigInt::from_u64(b / x)
       };
     }
     let g = numerator.gcd(denominator);
@@ -536,12 +526,11 @@ impl Rational {
     let (d, _d_rest) = denominator.div_rem(&g);
     if d.is_negative() {
       return Rational {
-        numerator : n.negate(), denominator : d.negate()
+        numerator : n.negate(),
+        denominator : d.negate()
       };
     }
-    return Rational {
-      numerator : n, denominator : d
-    };
+    return Rational { numerator : n, denominator : d };
   }
 
   /// The numerator, which has the sign of the number.
@@ -575,14 +564,16 @@ impl Rational {
   /// `-self`.
   pub fn negate(self : &Rational) -> Rational {
     return Rational {
-      numerator : self.numerator.negate(), denominator : self.denominator.clone()
+      numerator : self.numerator.negate(),
+      denominator : self.denominator.clone()
     };
   }
 
   /// The number without its sign.
   pub fn abs(self : &Rational) -> Rational {
     return Rational {
-      numerator : self.numerator.abs(), denominator : self.denominator.clone()
+      numerator : self.numerator.abs(),
+      denominator : self.denominator.clone()
     };
   }
 
@@ -591,7 +582,8 @@ impl Rational {
     // The sum of two whole numbers needs no GCD.
     if self.is_integer() && other.is_integer() {
       return Rational {
-        numerator : self.numerator.add(&other.numerator), denominator : BigInt::from_u64(1u64)
+        numerator : self.numerator.add(&other.numerator),
+        denominator : BigInt::from_u64(1u64)
       };
     }
     let top = self.numerator.mul(&other.denominator).add(&other.numerator.mul(&self.denominator));
@@ -608,7 +600,8 @@ impl Rational {
     // The product of two whole numbers needs no GCD.
     if self.is_integer() && other.is_integer() {
       return Rational {
-        numerator : self.numerator.mul(&other.numerator), denominator : BigInt::from_u64(1u64)
+        numerator : self.numerator.mul(&other.numerator),
+        denominator : BigInt::from_u64(1u64)
       };
     }
     return Rational::new(&self.numerator.mul(&other.numerator), &self.denominator.mul(&other.denominator));
@@ -658,7 +651,8 @@ impl Rational {
 impl Clone for Rational {
   fn clone(self : &Rational) -> Rational {
     return Rational {
-      numerator : self.numerator.clone(), denominator : self.denominator.clone()
+      numerator : self.numerator.clone(),
+      denominator : self.denominator.clone()
     };
   }
 }
@@ -701,11 +695,7 @@ fn bitwise(a : &BigInt, b : &BigInt, op : BigIntBitOp) -> BigInt {
   }
   let am = a.magnitude();
   let bm = b.magnitude();
-  let n = if am.len() > bm.len() {
-    am.len()
-  } else {
-    bm.len()
-  };
+  let n = if am.len() > bm.len() { am.len() } else { bm.len() };
   let mut out = Vec<u32>::with_capacity(n);
   for i in 0..n {
     let mut x : u32 = 0u32;
@@ -853,22 +843,14 @@ fn zero_limbs(n : i32) -> Vec<u32> {
 
 fn compare_limbs(a : &Vec<u32>, b : &Vec<u32>) -> Ordering {
   if a.len() != b.len() {
-    return if a.len() < b.len() {
-      Ordering::Less
-    } else {
-      Ordering::Greater
-    };
+    return if a.len() < b.len() { Ordering::Less } else { Ordering::Greater };
   }
   let mut i = a.len() - 1;
   while i >= 0 {
     let x = a.get(i);
     let y = b.get(i);
     if x != y {
-      return if x < y {
-        Ordering::Less
-      } else {
-        Ordering::Greater
-      };
+      return if x < y { Ordering::Less } else { Ordering::Greater };
     }
     i -= 1;
   }
@@ -876,11 +858,7 @@ fn compare_limbs(a : &Vec<u32>, b : &Vec<u32>) -> Ordering {
 }
 
 fn add_limbs(a : &Vec<u32>, b : &Vec<u32>) -> Vec<u32> {
-  let n = if a.len() > b.len() {
-    a.len()
-  } else {
-    b.len()
-  };
+  let n = if a.len() > b.len() { a.len() } else { b.len() };
   let mut out = Vec<u32>::with_capacity(n + 1);
   let mut carry : u64 = 0u64;
   for i in 0..n {

@@ -154,9 +154,7 @@ Vec<T> {
       panic("Vec: with_capacity got a negative capacity");
     }
     let ptr : *mut T = vec_alloc(sizeof<T>(), capacity as i64, heap_align<T>());
-    return Vec<T> {
-      data : ptr, len : 0, capacity : capacity
-    };
+    return Vec<T> { data : ptr, len : 0, capacity : capacity };
   }
 
   /// A raw pointer to the first element, to read through. Invalidated by anything that grows the
@@ -429,18 +427,14 @@ Vec<T> {
   /// An iterator over references to the elements, borrowing the vector rather than
   /// consuming it. `.copied()` turns it into one over copies.
   pub fn iter(self : &Vec<T>) -> VecIter<T> {
-    return VecIter<T> {
-      vec : self, current : 0, back : self.len
-    };
+    return VecIter<T> { vec : self, current : 0, back : self.len };
   }
 
   /// An iterator over mutable references to the elements, through which each can be changed
   /// in place.
   pub fn iter_mut(self : &mut Vec<T>) -> VecIterMut<T> {
     let n = self.len;
-    return VecIterMut<T> {
-      vec : self, current : 0, back : n
-    };
+    return VecIterMut<T> { vec : self, current : 0, back : n };
   }
 
   /// The elements from `from` to `to`, without `to`, as `&v[from..to]` in Rust. The slice
@@ -546,9 +540,7 @@ impl<T> IntoIterator for Vec<T> {
   /// An iterator that takes the vector over and hands out its elements by value.
   fn into_iter(self : Vec<T>) -> VecIntoIter<T> {
     let n = self.len;
-    return VecIntoIter<T> {
-      vec : self, current : 0, back : n
-    };
+    return VecIntoIter<T> { vec : self, current : 0, back : n };
   }
 }
 
@@ -758,9 +750,7 @@ VecIter<T> {
   /// An iterator over these elements with `f` applied to a reference to each.
   pub fn map<NewItem>(self : VecIter<T>, f : Closure1<&T, NewItem>)
   -> VecMap<T, NewItem> {
-    return VecMap<T, NewItem> {
-      iter : self, f : f
-    };
+    return VecMap<T, NewItem> { iter : self, f : f };
   }
 }
 

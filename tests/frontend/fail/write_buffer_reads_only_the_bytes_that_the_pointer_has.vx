@@ -53,8 +53,6 @@ fn all_of_the_bytes(c : &mut Counter) -> i32 {
 }
 
 fn main() -> i32 {
-  let mut c = Counter {
-    bytes : 0
-  };
+  let mut c = Counter { bytes : 0 };
   return past_the_end_of_a_vec(&mut c) + the_nul_of_a_literal(&mut c) + all_of_the_bytes(&mut c);
 }

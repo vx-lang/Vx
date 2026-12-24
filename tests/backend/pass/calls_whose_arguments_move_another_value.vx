@@ -41,9 +41,7 @@ fn an_argument_moves_another_vector() -> i64 {
 }
 
 fn an_argument_moves_another_field() -> i64 {
-  let mut p = Pair {
-    a : one(), b : one()
-  };
+  let mut p = Pair { a : one(), b : one() };
   p.a.push(take(p.b));
   return p.a[1];
 }

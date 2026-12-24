@@ -29,7 +29,8 @@ fn main() -> i32 {
   let mut x2 = 5i64;
   let mut w3 = Vec<&i64>::new();
   let mut q6 = R {
-    p : pick(x2 == 5i64, first(&x2, &x2), *w3.get_ref(0)), n : 4i64
+    p : pick(x2 == 5i64, first(&x2, &x2), *w3.get_ref(0)),
+    n : 4i64
   };
   keep(&mut w3, &q6.n);
   return 0;

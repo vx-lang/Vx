@@ -13,9 +13,7 @@ fn first(a : &i64, b : &i64) -> &i64 {
 
 fn main() -> i32 {
   let mut x2 = 6i64;
-  let mut t3 = M {
-    m : &mut x2
-  };
+  let mut t3 = M { m : &mut x2 };
   x2 = *first(&*t3.m, &*t3.m);
   println!("{}", *t3.m);
   return 0;

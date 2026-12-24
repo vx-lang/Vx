@@ -33,12 +33,8 @@ struct Doc {
 
 fn make() -> Vec<Text> {
   let mut v = Vec<Text>::new();
-  v.push(Text {
-    len : 7
-  });
-  v.push(Text {
-    len : 8
-  });
+  v.push(Text { len : 7 });
+  v.push(Text { len : 8 });
   return v;
 }
 
@@ -68,11 +64,7 @@ fn after_a_loop() -> void {
 // CHECK: {{^}}a field of an element: 3{{$}}
 fn a_field_of_an_element() -> void {
   let mut d = Vec<Doc>::new();
-  d.push(Doc {
-    t : Text {
-      len : 1
-    }
-  });
+  d.push(Doc { t : Text { len : 1 } });
   d[0].t.grow(2);
   println!("a field of an element: {}", d[0].t.len);
 }

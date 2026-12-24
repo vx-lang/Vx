@@ -48,9 +48,7 @@ impl Guard {
 }
 
 fn make(v : &Vec<i64>) -> Guard {
-  return Guard {
-    r : v
-  };
+  return Guard { r : v };
 }
 
 fn one() -> Vec<i64> {
@@ -62,9 +60,7 @@ fn one() -> Vec<i64> {
 fn a_call_that_stores_a_reference() -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   match keep(&mut h, v.get_ref(0)) {
     true => {}
     false => {}
@@ -77,9 +73,7 @@ fn a_call_that_stores_a_reference() -> i64 {
 fn a_call_that_stores_a_reference_and_a_change_in_an_arm() -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   match keep(&mut h, v.get_ref(0)) {
     true => {
       // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:9: Cannot borrow 'v' as mutable
@@ -93,9 +87,7 @@ fn a_call_that_stores_a_reference_and_a_change_in_an_arm() -> i64 {
 fn a_call_that_stores_a_reference_and_gives_one() -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   match keep_and_give(&mut h, v.get_ref(0)) {
     Kept::R(r) => {
       println!("{}", *r);
@@ -134,9 +126,7 @@ fn a_guard_that_is_dropped_after_the_arms() -> void {
 
 fn a_guard_written_as_a_struct_literal() -> void {
   let mut v = one();
-  match Guard {
-    r : &v
-  }.first() {
+  match Guard { r : &v }.first() {
     5i64 => {
       // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:9: Cannot borrow 'v' as mutable
       v.push(6i64);
@@ -202,12 +192,8 @@ fn a_call_that_stores_a_reference_in_a_generic_struct() -> i64 {
   let mut v = one();
   let zero = 0i64;
   let mut p = Pair {
-    number : Wrap<i32> {
-      value : 1
-    },
-    reference : Wrap<&i64> {
-      value : &zero
-    }
+    number : Wrap<i32> { value : 1 },
+    reference : Wrap<&i64> { value : &zero }
   };
   match keep_in_pair(&mut p, v.get_ref(0)) {
     true => {
@@ -231,12 +217,8 @@ fn keep_through_a_sink(mut s : Sink, x : &i64) -> bool {
 fn a_call_that_stores_a_reference_through_a_struct_argument() -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
-  match keep_through_a_sink(Sink {
-    destination : &mut h
-  }, v.get_ref(0)) {
+  let mut h = Holder { r : &zero };
+  match keep_through_a_sink(Sink { destination : &mut h }, v.get_ref(0)) {
     true => {
       // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:9: Cannot borrow 'v' as mutable
       v.push(6i64);
@@ -253,9 +235,7 @@ fn same_holder(h : &mut Holder) -> &mut Holder {
 fn a_call_that_stores_a_reference_in_a_holder_that_a_call_gives() -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   match keep(same_holder(&mut h), v.get_ref(0)) {
     true => {
       // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:9: Cannot borrow 'v' as mutable
@@ -274,9 +254,7 @@ fn keep_and_give_an_index(h : &mut Holder, x : &i64) -> i32 {
 fn a_call_in_an_index_that_stores_a_reference() -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   let numbers = [11, 22];
   match numbers[keep_and_give_an_index(&mut h, v.get_ref(0))] {
     _ => {
@@ -331,12 +309,8 @@ impl Drop for PairGuard {
 fn make_pair_guard(x : &i64) -> PairGuard {
   return PairGuard {
     pair : Pair {
-      number : Wrap<i32> {
-        value : 1
-      },
-      reference : Wrap<&i64> {
-        value : x
-      }
+      number : Wrap<i32> { value : 1 },
+      reference : Wrap<&i64> { value : x }
     },
     flag : 1
   };
@@ -365,10 +339,7 @@ impl Drop for RowGuard {
 
 fn a_guard_with_a_row_that_is_dropped_after_the_arms() -> void {
   let mut t = Tensor<i32, [2, 2]>::new();
-  match (RowGuard {
-    row : view(&t)[0],
-    flag : 1
-  }).flag {
+  match (RowGuard { row : view(&t)[0], flag : 1 }).flag {
     _ => {
       // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:14: Cannot borrow 't' as mutable
       change(&mut t);

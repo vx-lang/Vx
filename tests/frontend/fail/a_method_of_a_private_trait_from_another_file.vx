@@ -70,9 +70,7 @@ impl Area for Point {
 }
 
 pub fn origin() -> Point {
-  return Point {
-    x : 3
-  };
+  return Point { x : 3 };
 }
 
 fn total<T : Measure>(t : &T) -> i64 {

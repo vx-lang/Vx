@@ -56,13 +56,9 @@ fn report(reader : &mut Reader) -> void {
 }
 
 fn main() -> i32 {
-  let mut good = Reader {
-    fails: false
-  };
+  let mut good = Reader { fails: false };
   report(&mut good);
-  let mut bad = Reader {
-    fails: true
-  };
+  let mut bad = Reader { fails: true };
   report(&mut bad);
   return 0;
 }

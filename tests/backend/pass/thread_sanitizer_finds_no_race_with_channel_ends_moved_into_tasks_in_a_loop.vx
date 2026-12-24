@@ -68,9 +68,7 @@ fn receivers() -> void {
           println!("receivers: a send failed");
         }
       }
-      let w = WithReceiver {
-        pass: i, rx: rx
-      };
+      let w = WithReceiver { pass: i, rx: rx };
       spawn {
         print_received(w);
       };
@@ -82,9 +80,7 @@ fn senders() -> void {
   let (out, results) = channel<i64>(8);
   tasks {
     for i in 0i64..PASSES {
-      let w = WithSender {
-        pass: i, tx: out.clone()
-      };
+      let w = WithSender { pass: i, tx: out.clone() };
       spawn {
         send_pass(w);
       };

@@ -74,11 +74,7 @@ fn main() -> i32 {
       count_if(&mut sub, !a.sub(b).eq(&a.add(&big).sub(b).sub(&big)));
       count_if(&mut mul, !a.mul(b).eq(&a.add(&big).mul(b).sub(&big.mul(b))));
       // gcd(a, b) is gcd(a + 2^96 * b, b). With b == 0 it is |a|.
-      let g = if b.is_zero() {
-        a.abs()
-      } else {
-        a.add(&big.mul(b)).gcd(b)
-      };
+      let g = if b.is_zero() { a.abs() } else { a.add(&big.mul(b)).gcd(b) };
       count_if(&mut gcd, !a.gcd(b).eq(&g));
       if !b.is_zero() {
         let (q, r) = a.div_rem(b);
