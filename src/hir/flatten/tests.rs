@@ -4414,6 +4414,55 @@ fn value_producing_spawn_yields_through_its_end() {
 }
 
 #[test]
+fn has_tasks_exit_reads_a_wait_in_the_trailing_expression() {
+    let wait = match crate::syntax::tasks_wait_stmt(crate::syntax::Span::default()) {
+        Statement::ExprStmt(stmt) => stmt.expr,
+        _ => unreachable!("a tasks wait is an expression statement"),
+    };
+    assert!(
+        has_tasks_exit(&[], Some(&wait)),
+        "a wait in the trailing expression leaves the tasks block"
+    );
+    assert!(!has_tasks_exit(&[], None));
+}
+
+#[test]
+fn a_return_in_a_trailing_nested_tasks_block_leaves_both_regions() {
+    let (lowered, w) = lower_with_registry(
+        "fn nested() -> i32 {\n\
+         tasks {\n\
+           tasks {\n\
+             return 2;\n\
+           }\n\
+         }\n\
+         return 0;\n\
+         }",
+        "nested",
+    );
+    assert!(lowered, "the nested tasks return must lower");
+    let ends: Vec<usize> = w
+        .local_hir_stream
+        .iter()
+        .enumerate()
+        .filter_map(|(i, ins)| (ins.opcode == Opcode::SpawnEnd).then_some(i))
+        .collect();
+    assert_eq!(ends.len(), 2, "the function has two tasks regions");
+    assert!(
+        !w.local_hir_stream[ends[0] + 1..ends[1]]
+            .iter()
+            .any(|ins| ins.opcode == Opcode::Ret),
+        "the inner exit handler must leave the outer region, not return inside it"
+    );
+    assert!(
+        w.local_hir_stream[ends[1] + 1..]
+            .iter()
+            .any(|ins| ins.opcode == Opcode::Ret),
+        "the function returns after both tasks regions end"
+    );
+    verify_hir_stream(&w);
+}
+
+#[test]
 fn lowers_params_arithmetic_and_return() {
     let f = parse_fn("fn add(a: i32, b: i32) -> i32 { return a + b; }");
     let mut w = worker();

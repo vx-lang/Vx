@@ -1,0 +1,36 @@
+//===- a_return_in_a_trailing_nested_tasks_block.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `return` in an inner `tasks` block leaves the outer block when the inner block is its
+// trailing expression.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s -j 2 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}2{{$}}
+
+fn work(n : i32) -> i32 {
+  return n * 10;
+}
+
+fn nested() -> i32 {
+  tasks {
+    tasks {
+      let a = spawn {
+        work(1)
+      };
+      a.join();
+      return 2;
+    }
+  }
+  return 0;
+}
+
+fn main() -> i32 {
+  println!("{}", nested());
+  return 0;
+}
