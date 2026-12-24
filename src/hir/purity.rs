@@ -720,6 +720,7 @@ mod tests {
             let mut f = program.functions[0].clone();
             let drop = Statement::Drop(crate::syntax::DropStmt {
                 name: "y".into(),
+                local: None,
                 path: Vec::new(),
                 call: None,
                 limit: None,
