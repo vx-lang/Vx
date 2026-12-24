@@ -1680,7 +1680,10 @@ impl<'a> TypeChecker<'a> {
 
     /// `keep_call_result_ensures` for a result that goes to `place`, a variable or a field.
     fn keep_call_result_ensures_at(&mut self, place: &Expr, value: &Expr) {
-        let name = hir::prover::to_source(place).expect("a variable or a field has a source text");
+        assert!(
+            hir::prover::to_source(place).is_some(),
+            "a variable or a field has a source text"
+        );
         let value = crate::syntax::bare_unsafe_value(value);
         let Expr::FunctionCall(call) = value else {
             return;
@@ -1695,11 +1698,19 @@ impl<'a> TypeChecker<'a> {
             .filter(|arg| self.call_may_change_argument(arg))
             .filter_map(|arg| Self::arg_reborrow_base(arg).map(|(root, _)| root))
             .collect();
+        // Two calls can give their results to one variable, so an extent name comes from the
+        // place of the call.
+        let at = format!("{}_{}", call.span.line, call.span.column);
         let mut names = self
             .callee_extent_values(params, &call.args, &mut |extent| {
+                assert_ne!(
+                    call.span,
+                    Span::default(),
+                    "a call with an unknown extent has a place"
+                );
                 Expr::Identifier(IdentifierExpr {
                     local: None,
-                    name: format!("$extent_{name}_{extent}").into(),
+                    name: format!("$extent_{at}_{extent}").into(),
                     span: Span::default(),
                 })
             })
