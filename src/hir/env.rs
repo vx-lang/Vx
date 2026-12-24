@@ -2193,6 +2193,8 @@ impl<'a> TypeChecker<'a> {
         name: &crate::symbol::Symbol,
         provenance: Option<RefProvenance>,
     ) {
+        // An assignment to an undeclared name, or a `match` arm whose variant could not bind
+        // its payload names, reaches this with a name in no scope.
         let Some(scope) = self.scope_of(name.as_ref()) else {
             return;
         };
@@ -2220,6 +2222,8 @@ impl<'a> TypeChecker<'a> {
         name: &crate::symbol::Symbol,
         target: Option<RefProvenance>,
     ) {
+        // An assignment or `&mut` call argument naming an undeclared variable, or a `match` arm
+        // whose variant could not bind its payload names, reaches this with a name in no scope.
         let Some(scope) = self.scope_of(name.as_ref()) else {
             return;
         };
@@ -2253,9 +2257,9 @@ impl<'a> TypeChecker<'a> {
         name: &crate::symbol::Symbol,
         view: Option<Option<RefProvenance>>,
     ) {
-        let Some(scope) = self.scope_of(name.as_ref()) else {
-            return;
-        };
+        let scope = self
+            .scope_of(name.as_ref())
+            .expect("a `let` binds its variable before recording its foreign view");
         let views = &mut self.borrow.foreign_views[scope];
         match view {
             Some(provenance) => {
