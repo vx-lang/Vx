@@ -2920,6 +2920,8 @@ impl<'a> TypeChecker<'a> {
         let prev_loop_exits = std::mem::take(&mut self.borrow.loop_exits);
         let prev_loop_logs = std::mem::take(&mut self.borrow.loop_logs);
         let prev_loops_outside = std::mem::take(&mut self.borrow.loops_outside_the_closure);
+        // A `return` in the body leaves this function, not a closure around the call.
+        let prev_closure_bodies = std::mem::take(&mut self.borrow.closure_bodies);
         let in_drop = self.is_drop_impl(func);
         let prev_in_drop = std::mem::replace(&mut self.in_drop, in_drop);
         let in_wait_limit = self.is_wait_limit_impl(func);
@@ -3201,6 +3203,7 @@ impl<'a> TypeChecker<'a> {
         self.borrow.loop_exits = prev_loop_exits;
         self.borrow.loop_logs = prev_loop_logs;
         self.borrow.loops_outside_the_closure = prev_loops_outside;
+        self.borrow.closure_bodies = prev_closure_bodies;
         self.in_drop = prev_in_drop;
         self.in_wait_limit = prev_in_wait_limit;
         self.within_depth = prev_within_depth;

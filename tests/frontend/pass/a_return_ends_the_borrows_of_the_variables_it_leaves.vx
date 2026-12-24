@@ -1,0 +1,96 @@
+//===- a_return_ends_the_borrows_of_the_variables_it_leaves.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// In each function, `a` changes while `r` points at it, and a `return` can come before `r`
+// gets a new value. Nothing reads `r` after that `return`, so the change of `a` is fine.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}5 5 3 2{{$}}
+
+// A `return` of a function ends `r`.
+fn in_a_function(c : bool) -> i64 {
+  let mut a = 1i64;
+  let b = 2i64;
+  let mut r = &a;
+  if c {
+    a = 5i64;
+    if a > 3i64 {
+      return a;
+    }
+    r = &b;
+  }
+  return *r;
+}
+
+// The closure declares `r`, so its `return` ends `r`.
+fn in_a_closure_that_declares_the_reference() -> i64 {
+  let f = | c : bool | {
+    let mut a = 1i64;
+    let b = 2i64;
+    let mut r = &a;
+    if c {
+      a = 5i64;
+      if a > 3i64 {
+        return a;
+      }
+      r = &b;
+    }
+    *r
+  };
+  return f(true);
+}
+
+// The `return` is in an inner closure, and leaves only that closure.
+fn in_an_inner_closure() -> i64 {
+  let mut a = 1i64;
+  let b = 2i64;
+  let s = &b;
+  let mut r = &a;
+  let f = | c : bool | {
+    a = 5i64;
+    let g = | k : i64 | {
+      if c {
+        return k;
+      }
+      k + 1i64
+    };
+    r = s;
+    g(1i64)
+  };
+  let n = f(true);
+  return n + *r;
+}
+
+// The `return` comes after `r` gets a new value.
+fn after_the_new_value() -> i64 {
+  let mut a = 1i64;
+  let b = 2i64;
+  let s = &b;
+  let mut r = &a;
+  let f = | c : bool | {
+    a = 5i64;
+    r = s;
+    if c {
+      return 0i64;
+    }
+    0i64
+  };
+  f(true);
+  return *r;
+}
+
+fn main() -> i32 {
+  print(in_a_function(true));
+  print!(" ");
+  print(in_a_closure_that_declares_the_reference());
+  print!(" ");
+  print(in_an_inner_closure());
+  print!(" ");
+  print(after_the_new_value());
+  println!("");
+  return 0;
+}

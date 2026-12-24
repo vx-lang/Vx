@@ -2528,7 +2528,12 @@ impl<'a> TypeChecker<'a> {
                 let in_within = self.within_bodies.contains(&e.span);
                 self.within_depth += usize::from(in_within);
                 let outer_invariants = self.start_closure_invariant_proofs(&cloned_params);
+                // A `return` in the body leaves the closure, and a captured variable keeps the
+                // value that it had then.
+                let first_block = self.borrow.block_count();
+                self.borrow.closure_bodies.push(first_block);
                 let expr_ret_ty = self.check_expr_type(&mut b);
+                self.borrow.closure_bodies.pop();
                 self.prove_invariants_at_the_end_of_a_closure(&b, &expr_ret_ty, &e.span);
                 self.end_invariant_proofs(outer_invariants);
                 // The body becomes a function of its own, so it reads its extents now.
