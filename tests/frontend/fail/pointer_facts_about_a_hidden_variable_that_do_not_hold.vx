@@ -94,6 +94,28 @@ requires valid(p, n)
   return sum(p, 50i64);
 }
 
+// At the `continue`, `q` moved by the outer `m`, which is 2, and `i` by 1. The `m` of the block
+// is not the step of `q`.
+fn a_block_that_hides_the_step(p : *const i64, n : i64) -> i64
+requires valid(p, n)
+{
+  let mut q = p;
+  let mut i = 0i64;
+  // CHECK: Error[E8009] at {{.*}}.vx:[[@LINE+2]]:{{[0-9]+}}: this loop invariant `valid(q, n - i)` may not hold after the `continue` at line [[@LINE+9]]
+  // CHECK: Error[E8009] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: this loop invariant `valid(q, n - i)` may not hold after a pass through the loop body
+  while i < n invariant 0i64 <= i invariant valid(q, n - i) {
+    let m = 2i64;
+    q = offset(q, m);
+    i = i + 1i64;
+    if i > 2i64 {
+      let m = 0i64;
+      print(m);
+      continue;
+    }
+  }
+  return i;
+}
+
 fn main() -> i32 {
   return 0;
 }

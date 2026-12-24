@@ -194,11 +194,6 @@ impl PointerFacts {
         });
     }
 
-    /// Gives each name of `names` its new name in each fact and each entry.
-    fn rename_all(&mut self, names: &HashMap<crate::symbol::Symbol, Expr>) {
-        self.rename_terms(|t| crate::hir::prover::substitute_names(t, names));
-    }
-
     /// Replaces each term of each fact and each entry with `rename` of it.
     fn rename_terms(&mut self, rename: impl Fn(&Expr) -> Expr) {
         let rename = |t: &mut Expr| *t = rename(t);
@@ -1611,17 +1606,18 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// At the end of a pass or at a `continue`: whether the pointer clause `clause` holds for the
-    /// next pass. `names` gives the variables of the body new names, as in the prover's facts. A
+    /// next pass. `vars` gives the locals of the body new names, as in the prover's facts. A
+    /// variable of a block can hide one of the body, so the new names go by local, not by name. A
     /// pointer that the body assigns must also point into the memory of the base that the pass
     /// started with. Otherwise the next pass could use a fact that a later event does not end.
     pub(crate) fn pointer_clause_holds_in_the_next_pass(
         &mut self,
         clause: &Expr,
-        names: &HashMap<crate::symbol::Symbol, Expr>,
+        vars: &[(Var, Expr)],
         pass_bases: &[(Var, usize)],
     ) -> bool {
         let here = self.pointer_facts.clone();
-        self.pointer_facts.rename_all(names);
+        (self.pointer_facts).rename_terms(|t| crate::hir::prover::substitute_vars(t, vars));
         let memory_kept = pass_bases.iter().all(|(var, start)| {
             if !can_name(clause, var) {
                 return true;

@@ -2527,7 +2527,7 @@ impl<'a> TypeChecker<'a> {
         self.body_values = body_values;
         for inv in &invariants {
             let holds = match is_pointer_clause(inv) {
-                true => self.pointer_clause_holds_in_the_next_pass(inv, &renamed, &pass_bases),
+                true => self.pointer_clause_holds_in_the_next_pass(inv, &renamed_vars, &pass_bases),
                 false => match &next_value {
                     Some(next) => self.prove_expr(&crate::hir::prover::substitute_names(inv, next)),
                     None => self.prove_expr(inv),
