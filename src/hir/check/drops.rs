@@ -984,7 +984,8 @@ fn pattern_binds(p: &Pattern, name: &str) -> bool {
         Pattern::EnumVariant {
             payload: Some(parts),
             ..
-        } => parts.iter().any(|p| pattern_binds(p, name)),
+        }
+        | Pattern::Tuple(parts) => parts.iter().any(|p| pattern_binds(p, name)),
         _ => false,
     }
 }

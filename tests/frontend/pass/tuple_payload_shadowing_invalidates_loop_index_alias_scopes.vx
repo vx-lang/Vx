@@ -1,0 +1,30 @@
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+// The index read from the enum is independent of the loop's bounds.
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not='alias_scopes ='
+// REQUIRES: flat-codegen
+// CHECK-LABEL: func.func @copy_shadowed_by_tuple(
+// CHECK: llvm.load
+// CHECK: llvm.store
+
+enum Index {
+  Pair((i64, i64)),
+}
+
+unsafe fn copy_shadowed_by_tuple(dst : *mut i64, src : *mut i64, n : i64, index : Index) -> void
+requires !overlaps(dst, src, n)
+{
+  for i in 0i64..n {
+    match index {
+      Index::Pair((i, _)) => {
+        unsafe { dst[i] = src[i]; }
+      }
+    }
+  }
+}
+
+fn main() -> i32 {
+  return 0;
+}

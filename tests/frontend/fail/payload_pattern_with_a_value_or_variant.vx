@@ -7,7 +7,8 @@
 //===----------------------------------------------------------------------===//
 // RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 //
-// Inside a variant's payload, a pattern can be only a name or `_`. A value, as in `Val(3)`, or
+// Inside a variant's payload, names, `_` and tuples of these bind without an inner test.
+// A value, as in `Val(3)`, or
 // another variant, as in `Wrap(Inner::A(v))`, is refused (E3050): the compiler does not test
 // it, so `Val(3)` used to be chosen for `Val(7)` too. `Val(x)` and `Val(_)` are accepted.
 

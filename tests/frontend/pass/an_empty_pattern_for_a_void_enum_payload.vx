@@ -1,0 +1,25 @@
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run 2>&1 | FileCheck %s
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s
+// CHECK: {{^}}42 7{{$}}
+
+import core::result;
+
+fn read(result : Result<void, i32>) -> i32 {
+  match result {
+    Result::Ok() => {
+      return 42;
+    },
+    Result::Err(n) => {
+      return n;
+    }
+  }
+}
+
+fn main() -> i32 {
+  println!("{} {}", read(Result<void, i32>::Ok()), read(Result<void, i32>::Err(7)));
+  return 0;
+}

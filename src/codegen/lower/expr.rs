@@ -5448,9 +5448,9 @@ impl<'c> LowerToMelior<'c> for NumberExpr {
     }
 }
 
-/// The type of the payload at `position` of the variant `vn` of the enum `en`. The type
-/// arguments are the ones that the pattern writes, such as `T` of `Result<T, E>::Ok`, or else the
-/// ones of the matched value.
+/// The type of the payload at `position` of the variant `vn` of the enum `en`.
+/// Prefer the matched value's type arguments. The pattern can still name generic parameters
+/// after the scrutinee type has been monomorphized.
 pub(crate) fn variant_payload_type(
     gen: &MeliorGenerator<'_>,
     en: &str,
@@ -5460,8 +5460,8 @@ pub(crate) fn variant_payload_type(
     scrutinee_ty: Option<&syntax::Type>,
 ) -> Option<syntax::Type> {
     let args = match (type_args, scrutinee_ty) {
-        (Some(args), _) if !args.is_empty() => args.to_vec(),
-        (_, Some(syntax::Type::GenericInstance(_, args))) => args.clone(),
+        (_, Some(syntax::Type::GenericInstance(_, args))) if !args.is_empty() => args.clone(),
+        (Some(args), _) => args.to_vec(),
         _ => Vec::new(),
     };
     let base = crate::symbol::Symbol::from(en);

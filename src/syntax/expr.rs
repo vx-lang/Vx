@@ -996,7 +996,7 @@ pub fn arms_cover_every_value(arms: &[MatchArm]) -> bool {
         Pattern::Literal(lit) => {
             matches!(&**lit, Expr::Identifier(id) if matches!(id.name.as_ref(), "true" | "false"))
         }
-        Pattern::Wildcard | Pattern::Identifier(_, _) => false,
+        Pattern::Wildcard | Pattern::Identifier(_, _) | Pattern::Tuple(_) => false,
     };
     !arms.is_empty()
         && (arms.iter().any(takes_every_value) || arms.iter().all(checked_by_the_type_checker))
@@ -1318,6 +1318,8 @@ pub enum Pattern {
     Literal(Box<Expr>), // e.g. Number, StringLiteral
     /// A name that binds the value, and the local that it declares.
     Identifier(Symbol, Option<LocalId>),
+    /// A tuple's elements, kept as patterns for type checking and field bindings.
+    Tuple(Vec<Pattern>),
     /// `Option<i32>::Some(x)`: a variant, and the patterns of its payload.
     EnumVariant {
         /// The name of the enum, with no type arguments: `Option`.
@@ -1330,6 +1332,16 @@ pub enum Pattern {
 }
 
 impl Pattern {
+    /// A name, `_`, or a tuple made entirely from these binds without an inner test.
+    /// The checker still has to validate the tuple's type and arity.
+    pub fn is_binding_pattern(&self) -> bool {
+        match self {
+            Self::Identifier(_, _) | Self::Wildcard => true,
+            Self::Tuple(parts) => parts.iter().all(Self::is_binding_pattern),
+            Self::Literal(_) | Self::EnumVariant { .. } => false,
+        }
+    }
+
     /// The pattern of the variant `variant_name` of the enum type `ty`. `Result<i32, E>` gives
     /// the name `Result` and the type arguments `[i32, E]`.
     pub fn variant_of(ty: &Type, variant_name: Symbol, payload: Option<Vec<Pattern>>) -> Pattern {

@@ -358,12 +358,18 @@ impl Numbering {
     fn pattern(&mut self, p: &mut Pattern) {
         match p {
             Pattern::Identifier(name, local) => self.bind(name, LocalKind::Pattern, local),
-            Pattern::EnumVariant { payload, .. } => {
-                for p in payload.iter_mut().flatten() {
-                    self.pattern(p);
+            Pattern::EnumVariant {
+                payload: Some(parts),
+                ..
+            }
+            | Pattern::Tuple(parts) => {
+                for part in parts {
+                    self.pattern(part);
                 }
             }
-            Pattern::Wildcard | Pattern::Literal(_) => {}
+            Pattern::Wildcard
+            | Pattern::Literal(_)
+            | Pattern::EnumVariant { payload: None, .. } => {}
         }
     }
 

@@ -1128,6 +1128,127 @@ pub(crate) fn integer_constant<'c>(
 /// The address of the matched enum and the enum's type, for a `match` that binds references.
 pub type MatchedReference<'c> = (melior::ir::Value<'c, 'c>, syntax::Type);
 
+/// Bind a lowered enum payload or one of its tuple fields. A void payload may have no value.
+fn bind_payload_pattern<'c>(
+    gen: &mut MeliorGenerator<'c>,
+    pattern: &Pattern,
+    value: Option<melior::ir::Value<'c, 'c>>,
+    ty: Option<&syntax::Type>,
+    is_tensor: bool,
+    block: melior::ir::BlockRef<'c, 'c>,
+    tensors: &mut Vec<syntax::LocalId>,
+) -> Result<(), LowerError> {
+    match pattern {
+        Pattern::Wildcard => {}
+        Pattern::Identifier(name, local) => {
+            let local = gen.declare(name, *local);
+            if let Some(ty) = ty {
+                gen.ast_env.insert(local, ty.clone());
+            } else {
+                gen.ast_env.remove(&local);
+            }
+            if let Some(value) = value {
+                gen.env.insert(local, (value, value.r#type()));
+                if is_tensor {
+                    tensors.push(local);
+                }
+            }
+        }
+        Pattern::Tuple(parts) => {
+            let value =
+                value.ok_or_else(|| LowerError::from("no tuple payload value".to_string()))?;
+            let ty = ty.ok_or_else(|| LowerError::from("no tuple payload type".to_string()))?;
+            let tuple_ty = gen.lower_type(ty.behind_refs())?;
+            let mut base = value;
+            let mut current = ty;
+            // A borrow of a borrow points at the slot that holds the next pointer.
+            while let syntax::Type::Borrow { inner, .. } = current {
+                if !matches!(**inner, syntax::Type::Borrow { .. }) {
+                    break;
+                }
+                let load = OperationBuilder::new("llvm.load", gen.loc())
+                    .add_operands(&[base])
+                    .add_results(&[gen.lower_type(inner)?])
+                    .build()?;
+                base = block.append_operation(load).result(0)?.into();
+                current = inner;
+            }
+            let borrowed = matches!(ty, syntax::Type::Borrow { .. });
+            for (i, part) in parts.iter().enumerate() {
+                if matches!(part, Pattern::Wildcard) {
+                    continue;
+                }
+                let field_ast = ty
+                    .tuple_element_binding_type(i, 0)
+                    .ok_or_else(|| LowerError::from("wrong tuple pattern arity".to_string()))?;
+                let mut field = if borrowed {
+                    let gep = OperationBuilder::new("llvm.getelementptr", gen.loc())
+                        .add_operands(&[base])
+                        .add_results(&[base.r#type()])
+                        .add_attributes(&[
+                            (
+                                Identifier::new(gen.context, "rawConstantIndices"),
+                                melior::ir::attribute::DenseI32ArrayAttribute::new(
+                                    gen.context,
+                                    &[0, i as i32],
+                                )
+                                .into(),
+                            ),
+                            (
+                                Identifier::new(gen.context, "elem_type"),
+                                melior::ir::attribute::TypeAttribute::new(tuple_ty).into(),
+                            ),
+                        ])
+                        .build()?;
+                    block.append_operation(gep).result(0)?.into()
+                } else {
+                    let storage_ty = gen.field_type(&field_ast)?;
+                    let extract = OperationBuilder::new("llvm.extractvalue", gen.loc())
+                        .add_operands(&[value])
+                        .add_results(&[storage_ty])
+                        .add_attributes(&[(
+                            Identifier::new(gen.context, "position"),
+                            melior::ir::attribute::DenseI64ArrayAttribute::new(
+                                gen.context,
+                                &[i as i64],
+                            )
+                            .into(),
+                        )])
+                        .build()?;
+                    block.append_operation(extract).result(0)?.into()
+                };
+                let tensor_ty = crate::codegen::generator::tensor_payload_of(&field_ast);
+                if let Some(tensor_ty) = tensor_ty {
+                    // Tuple fields store tensor descriptors, including for borrowed tensors.
+                    // When the tuple itself is borrowed, read the descriptor from its slot.
+                    if borrowed {
+                        let load = OperationBuilder::new("llvm.load", gen.loc())
+                            .add_operands(&[field])
+                            .add_results(&[gen.field_type(tensor_ty)?])
+                            .build()?;
+                        field = block.append_operation(load).result(0)?.into();
+                    }
+                    let memref = crate::codegen::generator::memref_without_extents(
+                        gen.lower_type(tensor_ty)?,
+                    );
+                    field = crate::codegen::lower::expr::memref_of(gen, &block, field, memref)?;
+                }
+                bind_payload_pattern(
+                    gen,
+                    part,
+                    Some(field),
+                    Some(&field_ast),
+                    tensor_ty.is_some(),
+                    block,
+                    tensors,
+                )?;
+            }
+        }
+        _ => return Err(LowerError::from("a refutable payload pattern".to_string())),
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn generate_match_chain<'c>(
     gen: &mut MeliorGenerator<'c>,
@@ -1249,6 +1370,11 @@ pub fn generate_match_chain<'c>(
             );
             cmp_op.result(0)?.into()
         }
+        Pattern::Tuple(_) => {
+            return Err(LowerError::from(
+                "a tuple subject match must be lowered before code generation".to_string(),
+            ));
+        }
         _ => panic!("Unsupported pattern in codegen"),
     };
 
@@ -1275,11 +1401,10 @@ pub fn generate_match_chain<'c>(
     {
         let slots = crate::codegen::lower::expr::enum_payload_slots(_match_ty);
         for (position, pattern) in payloads.iter().enumerate() {
-            let Pattern::Identifier(name, local) = pattern else {
+            if matches!(pattern, Pattern::Wildcard) {
                 continue;
-            };
-            let local = gen.declare(name, *local);
-            // Through a reference, the name is the address of the payload's slot.
+            }
+            // A borrowed payload is the address of its slot.
             if let Some((
                 address,
                 syntax::Type::Borrow {
@@ -1319,16 +1444,21 @@ pub fn generate_match_chain<'c>(
                     .add_results(&[gen.ptr_ty])
                     .build()?;
                 let slot = then_block.append_operation(gep).result(0)?.into();
-                gen.ast_env.insert(
-                    local,
-                    syntax::Type::Borrow {
-                        inner: Box::new(payload),
-                        mem_space: None,
-                        is_mut: *is_mut,
-                        region_id: 0,
-                    },
-                );
-                gen.env.insert(local, (slot, gen.ptr_ty));
+                let ty = syntax::Type::Borrow {
+                    inner: Box::new(payload),
+                    mem_space: None,
+                    is_mut: *is_mut,
+                    region_id: 0,
+                };
+                bind_payload_pattern(
+                    gen,
+                    pattern,
+                    Some(slot),
+                    Some(&ty),
+                    false,
+                    then_block,
+                    &mut payload_tensors,
+                )?;
                 continue;
             }
             // The Vx type of the name, so a later `transfer` of it knows where its data is, and a
@@ -1338,18 +1468,24 @@ pub fn generate_match_chain<'c>(
                 Some(syntax::Type::Borrow { inner, .. }) => Some(inner.as_ref()),
                 other => other,
             };
-            match crate::codegen::lower::expr::variant_payload_type(
+            let payload_ast = crate::codegen::lower::expr::variant_payload_type(
                 gen,
                 en,
                 type_args.as_deref(),
                 vn,
                 position,
                 matched_ty,
-            ) {
-                Some(ty) => gen.ast_env.insert(local, ty),
-                None => gen.ast_env.remove(&local),
-            };
+            );
             let Some(&payload_ty) = slots.get(position) else {
+                bind_payload_pattern(
+                    gen,
+                    pattern,
+                    None,
+                    payload_ast.as_ref(),
+                    false,
+                    then_block,
+                    &mut payload_tensors,
+                )?;
                 continue;
             };
             let extract_payload_op = OperationBuilder::new("llvm.extractvalue", gen.loc())
@@ -1386,22 +1522,8 @@ pub fn generate_match_chain<'c>(
                 .get(&struct_name)
                 .and_then(|m| m.get(&(vn.to_string(), position)))
                 .copied();
-            let as_tensor = |gen: &mut MeliorGenerator<'c>,
-                             val: melior::ir::Value<'c, 'c>,
-                             ty: melior::ir::Type<'c>|
-             -> Result<
-                (melior::ir::Value<'c, 'c>, melior::ir::Type<'c>),
-                LowerError,
-            > {
-                let Some(memref) = tensor else {
-                    return Ok((val, ty));
-                };
-                let val = crate::codegen::lower::expr::memref_of(gen, &then_block, val, memref)?;
-                Ok((val, memref))
-            };
-
             // A byte slot holds payloads of different kinds. Read it back as this variant's.
-            if gen.is_llvm_array(payload_ty) {
+            let (payload_val, payload_ty) = if gen.is_llvm_array(payload_ty) {
                 let ty = recorded.ok_or_else(|| {
                     LowerError::from(format!(
                         "no payload type recorded for {en}::{vn} in the byte slot of \
@@ -1415,13 +1537,10 @@ pub fn generate_match_chain<'c>(
                     ty,
                     payload_ty,
                 )?;
-                let (val, ty) = as_tensor(gen, val, ty)?;
-                if tensor.is_some() {
-                    payload_tensors.push(local);
-                }
-                gen.env.insert(local, (val, ty));
-                continue;
-            }
+                (val, ty)
+            } else {
+                (payload_val, payload_ty)
+            };
 
             // The declared type of this variant's payload, when the generator knows it.
             let declared_ty = recorded;
@@ -1450,7 +1569,7 @@ pub fn generate_match_chain<'c>(
             // A float kept in an integer slot comes back out from its bits.
             let slot_is_int = payload_ty.is_integer();
             let declared_float = declared_ty.filter(|want| want.is_float() && slot_is_int);
-            let (payload_val, payload_ty) = match declared_float {
+            let payload_val = match declared_float {
                 Some(ty) => {
                     let bits = crate::codegen::generator::scalar_bits(ty)
                         .ok_or_else(|| LowerError::from(format!("a float of no width: {ty}")))?;
@@ -1468,15 +1587,25 @@ pub fn generate_match_chain<'c>(
                         .add_operands(&[val])
                         .add_results(&[ty])
                         .build()?;
-                    (then_block.append_operation(cast).result(0)?.into(), ty)
+                    then_block.append_operation(cast).result(0)?.into()
                 }
-                None => (payload_val, payload_ty),
+                None => payload_val,
             };
-            let (payload_val, payload_ty) = as_tensor(gen, payload_val, payload_ty)?;
-            if tensor.is_some() {
-                payload_tensors.push(local);
-            }
-            gen.env.insert(local, (payload_val, payload_ty));
+            let payload_val = match tensor {
+                Some(memref) => {
+                    crate::codegen::lower::expr::memref_of(gen, &then_block, payload_val, memref)?
+                }
+                None => payload_val,
+            };
+            bind_payload_pattern(
+                gen,
+                pattern,
+                Some(payload_val),
+                payload_ast.as_ref(),
+                tensor.is_some(),
+                then_block,
+                &mut payload_tensors,
+            )?;
         }
     }
 

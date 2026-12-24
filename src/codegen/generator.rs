@@ -19,23 +19,6 @@ use crate::syntax;
 /// The locals that an expression whose type is inferred declares, in order, with their types.
 type AstLocals = Vec<(crate::symbol::Symbol, Option<LocalId>, Option<syntax::Type>)>;
 
-fn push_unknown_pattern_ast(pat: &syntax::Pattern, locals: &mut AstLocals) {
-    match pat {
-        syntax::Pattern::Identifier(n, local) => locals.push((n.clone(), *local, None)),
-        syntax::Pattern::EnumVariant {
-            payload: Some(pats),
-            ..
-        } => {
-            for p in pats {
-                push_unknown_pattern_ast(p, locals);
-            }
-        }
-        syntax::Pattern::Wildcard
-        | syntax::Pattern::Literal(_)
-        | syntax::Pattern::EnumVariant { payload: None, .. } => {}
-    }
-}
-
 /// What the end of a block undoes.
 pub(crate) enum Undo {
     /// A local that the block declares. Its value and its facts end with the block.
@@ -3627,6 +3610,12 @@ impl<'c> MeliorGenerator<'c> {
             syntax::Pattern::Identifier(n, local) => {
                 locals.push((n.clone(), *local, scrutinee.cloned()));
             }
+            syntax::Pattern::Tuple(parts) => {
+                for (i, part) in parts.iter().enumerate() {
+                    let ty = scrutinee.and_then(|ty| ty.tuple_element_binding_type(i, 0));
+                    self.infer_bind_pattern_ast(part, ty.as_ref(), binds_references, locals);
+                }
+            }
             syntax::Pattern::EnumVariant {
                 enum_name: en,
                 type_args,
@@ -3634,10 +3623,6 @@ impl<'c> MeliorGenerator<'c> {
                 payload: Some(pats),
             } => {
                 for (position, pat) in pats.iter().enumerate() {
-                    let syntax::Pattern::Identifier(n, local) = pat else {
-                        push_unknown_pattern_ast(pat, locals);
-                        continue;
-                    };
                     let ty = match scrutinee {
                         // A `match` through a reference binds a reference to the payload.
                         Some(syntax::Type::Borrow {
@@ -3670,7 +3655,7 @@ impl<'c> MeliorGenerator<'c> {
                             scrutinee,
                         ),
                     };
-                    locals.push((n.clone(), *local, ty));
+                    self.infer_bind_pattern_ast(pat, ty.as_ref(), binds_references, locals);
                 }
             }
         }

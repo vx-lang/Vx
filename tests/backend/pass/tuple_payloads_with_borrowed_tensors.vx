@@ -1,0 +1,39 @@
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run 2>&1 | FileCheck %s
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run --legacy-codegen 2>&1 | FileCheck %s
+// CHECK: {{^}}42 47{{$}}
+// EXPECT: 42 47
+
+enum Slot {
+  Borrowed((&mut Tensor<i32, [64]>, i32)),
+  Owned((Tensor<i32, [64]>, i32)),
+}
+
+fn read(value : &Slot) -> i32 {
+  match value {
+    Slot::Owned((tensor, addend)) => {
+      return tensor[0] + *addend;
+    },
+    Slot::Borrowed => {
+      return 0;
+    }
+  }
+}
+
+fn main() -> i32 {
+  let mut tensor = Tensor<i32>([64]);
+  let slot = Slot::Borrowed((&mut tensor, 42));
+  match slot {
+    Slot::Borrowed((out, number)) => {
+      out[0] = number;
+    },
+    Slot::Owned => {}
+  }
+  let first : i32 = tensor[0];
+  let owned = Slot::Owned((tensor, 5));
+  println!("{} {}", first, read(&owned));
+  return 0;
+}

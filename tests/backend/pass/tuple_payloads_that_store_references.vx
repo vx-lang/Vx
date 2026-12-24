@@ -1,0 +1,79 @@
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run 2>&1 | FileCheck %s
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run --legacy-codegen 2>&1 | FileCheck %s
+// CHECK: {{^}}42 42 7 alive d1 43{{$}}
+// EXPECT: 42 42 7 alive d1 43
+
+struct Noisy {
+  id : i32
+}
+
+impl Drop for Noisy {
+  fn drop(self : &mut Noisy) -> void {
+    print!("d{} ", self.id);
+  }
+}
+
+enum Pair {
+  Shared(&(i32, i32)),
+}
+
+enum OwnedField {
+  Shared(&(Noisy, i32)),
+}
+
+enum NestedPair {
+  Mutable((&mut (i32, i32), i32)),
+}
+
+fn read_owned_enum(value : Pair) -> i32 {
+  match value {
+    Pair::Shared((a, b)) => {
+      return *a + *b;
+    }
+  }
+}
+
+fn read_borrowed_enum(value : &Pair) -> i32 {
+  match value {
+    Pair::Shared((a, b)) => {
+      return *a + *b;
+    }
+  }
+}
+
+fn keep_owner_alive() -> void {
+  let pair = (Noisy {
+    id: 1
+  }, 7);
+  match OwnedField::Shared(&pair) {
+    OwnedField::Shared((_, number)) => {
+      print!("{} ", *number);
+    }
+  }
+  print!("alive ");
+}
+
+fn change(value : &mut NestedPair) -> void {
+  match value {
+    NestedPair::Mutable(((a, b), tag)) => {
+      *a = *b + *tag;
+    }
+  }
+}
+
+fn main() -> i32 {
+  let numbers = (23, 19);
+  let owned = Pair::Shared(&numbers);
+  let borrowed = Pair::Shared(&numbers);
+  print!("{} {} ", read_owned_enum(owned), read_borrowed_enum(&borrowed));
+  keep_owner_alive();
+  let mut writable = (0, 40);
+  let mut nested = NestedPair::Mutable((&mut writable, 3));
+  change(&mut nested);
+  println!("{}", writable.0);
+  return 0;
+}

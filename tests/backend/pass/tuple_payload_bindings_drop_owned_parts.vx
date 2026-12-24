@@ -1,0 +1,40 @@
+//===- tuple_payload_bindings_drop_owned_parts.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run 2>&1 | FileCheck %s
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run --legacy-codegen 2>&1 | FileCheck %s
+// CHECK: a1 d1 d2 end
+// EXPECT: a1 d1 d2 end
+import core::option;
+
+struct Noisy {
+  id : i32
+}
+impl Drop for Noisy {
+  fn drop(self : &mut Noisy) -> void {
+    print!("d{} ", self.id);
+  }
+}
+
+fn make() -> Option<((Noisy, Noisy), i32)> {
+  return Option<((Noisy, Noisy), i32)>::Some(((Noisy {
+    id: 1
+  }, Noisy {
+    id: 2
+  }), 0));
+}
+
+fn main() -> i32 {
+  match make() {
+    Option<((Noisy, Noisy), i32)>::Some(((a, _), _)) => {
+      print!("a{} ", a.id);
+    },
+    Option<((Noisy, Noisy), i32)>::None => {}
+  }
+  print!("end");
+  return 0;
+}

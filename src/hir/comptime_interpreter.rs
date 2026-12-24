@@ -2037,7 +2037,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
         match pattern {
             Pattern::Wildcard | Pattern::Identifier(_, _) => Some(true),
             Pattern::Literal(lit) => Self::literal_matches(lit, value),
-            Pattern::EnumVariant { .. } => Some(false),
+            Pattern::EnumVariant { .. } | Pattern::Tuple(_) => Some(false),
         }
     }
 
@@ -2079,11 +2079,22 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
 
     fn bind_pattern_facts(&mut self, pattern: &Pattern, facts: &ComptimeValueFacts) {
         match pattern {
-            Pattern::Identifier(name, _) => self.context.declare(name.clone(), facts.clone()),
+            Pattern::Identifier(name, _) => {
+                self.context.declare(name.clone(), facts.clone());
+                // An unknown component still shadows a concrete value of the same name.
+                self.env.insert(
+                    name.clone(),
+                    ComptimeEvalValue {
+                        facts: facts.clone(),
+                        ..Default::default()
+                    },
+                );
+            }
             Pattern::EnumVariant {
                 payload: Some(payloads),
                 ..
-            } => {
+            }
+            | Pattern::Tuple(payloads) => {
                 for payload in payloads {
                     // Aggregate field precision is an owner of its own. Until it is modelled,
                     // every payload binding receives the scrutinee's may-facts rather than
@@ -2103,7 +2114,8 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
             Pattern::EnumVariant {
                 payload: Some(payloads),
                 ..
-            } => {
+            }
+            | Pattern::Tuple(payloads) => {
                 for payload in payloads {
                     Self::pattern_binding_names(payload, names);
                 }
@@ -2122,8 +2134,8 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
                 self.context.declare(name.clone(), value.facts.clone());
                 self.env.insert(name.clone(), value.clone());
             }
-            // Enum payload components need their own concrete representation. Until that owner
-            // exists, keep the existing conservative provenance-only binding for them.
+            // Payload patterns keep conservative facts until compile-time enum matching
+            // can supply their component values.
             _ => self.bind_pattern_facts(pattern, &value.facts),
         }
     }
@@ -2187,7 +2199,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
             let mut viable = Vec::new();
             for arm in &match_expr.arms {
                 viable.push(arm);
-                if matches!(arm.pattern, Pattern::Wildcard | Pattern::Identifier(_, _)) {
+                if arm.pattern.is_binding_pattern() {
                     break;
                 }
             }
@@ -2956,6 +2968,70 @@ fn int_range(ty: &ElementType) -> Option<(i128, i128)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tuple_pattern_bindings_keep_facts_and_refuse_enum_evaluation() {
+        let graph = TransferCostGraph::default();
+        let env = HashMap::new();
+        let comptime_bodies = HashMap::new();
+        let syntax_functions = HashMap::new();
+        let mono_functions = Vec::new();
+        let mut interpreter = ComptimeInterpreter::new(
+            &env,
+            ComptimeFunctionBodies::new(
+                &comptime_bodies,
+                &syntax_functions,
+                &mono_functions,
+                &|_| false,
+            ),
+            &graph,
+            Topology::CPU,
+            ComptimeEvalContext::new(Default::default(), Default::default(), Default::default()),
+        );
+        let value = ComptimeEvalValue {
+            facts: ComptimeValueFacts {
+                reference_origins: std::collections::HashSet::from(["outside".into()]),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let pattern = Pattern::Tuple(vec![
+            Pattern::Tuple(vec![
+                Pattern::Identifier("a".into(), None),
+                Pattern::Wildcard,
+            ]),
+            Pattern::Identifier("b".into(), None),
+        ]);
+        interpreter
+            .env
+            .insert("a".into(), ComptimeEvalValue::known(Value::Int(4)));
+        interpreter.bind_pattern_value(&pattern, &value);
+        assert_eq!(interpreter.env["a"].concrete, None);
+        assert_eq!(interpreter.env["b"].concrete, None);
+        for name in ["a", "b"] {
+            let facts = interpreter
+                .context
+                .binding_facts(&Symbol::from(name))
+                .unwrap();
+            assert!(facts == &value.facts);
+            assert!(interpreter.env[name].facts == value.facts);
+        }
+        let mut names = Vec::new();
+        ComptimeInterpreter::pattern_binding_names(&pattern, &mut names);
+        assert_eq!(names, vec![Symbol::from("a"), Symbol::from("b")]);
+        assert!(!interpreter.env.contains_key("_"));
+
+        let source = "enum Maybe { Some((i64, i64)), None } \
+            fn test() -> i64 { \
+                let value = Maybe::Some((4i64, 7i64)); \
+                match value { Maybe::Some((a, b)) => { return a + b; }, \
+                    Maybe::None => { return 0i64; } } \
+            }";
+        let tokens = crate::lexer::Lexer::new(source).tokenize();
+        let program = crate::parser::Parser::new(&tokens, source).parse().unwrap();
+        let observation = interpreter.observe_block(&program.functions[0].body, None);
+        assert!(observation.outcome.requires_refusal);
+    }
 
     #[test]
     fn unlowered_closure_refuses_without_executing_its_deferred_body() {

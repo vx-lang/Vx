@@ -129,7 +129,8 @@ fn pattern_names(p: &crate::syntax::Pattern, names: &mut Vec<String>) {
         crate::syntax::Pattern::Identifier(name, _) => names.push(name.to_string()),
         crate::syntax::Pattern::EnumVariant {
             payload: Some(ps), ..
-        } => {
+        }
+        | crate::syntax::Pattern::Tuple(ps) => {
             for p in ps {
                 pattern_names(p, names);
             }
