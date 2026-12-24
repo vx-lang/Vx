@@ -40,6 +40,20 @@ Write `area: what changed`, for example `check: a number with a suffix keeps its
 | `tasks: test the looks of the deadlock watcher` | `tasks: test when the deadlock watcher reports` |
 | `Fix #4645` | `check: a number with a suffix keeps its type as an argument` |
 
+## Show the change with a snippet
+
+A few lines of code are easier to read than a paragraph about them. In a PR description and in a
+commit body, show the problem or the change with a short snippet:
+
+- the lines of Vx that a user writes, and what they do before and after the change
+- the error message or the output that changed
+- the line of the compiler or of the library that changed, when that line is the whole idea
+
+The snippet does not have to compile alone. Keep only the lines that matter, and write `...` for
+the rest. Put the result in a comment on its line, as in `// now an error`. Keep a snippet to
+about ten lines, and give its code block a language, as in ```` ```vx ````. Use a snippet in place
+of a paragraph, not in addition to it.
+
 ## The PR description
 
 The description is for the reviewer, and for a reader of `git log` in a year. That reader did not
@@ -47,6 +61,8 @@ see the issue or the review. Use these parts, in this order:
 
 ```markdown
 <The problem: what was wrong or missing, in one to three sentences.>
+
+<A snippet that shows the problem or the change.>
 
 <The change: what the code does now, in one to three sentences. If necessary, add what a reader
 must know, such as a program that no longer compiles.>
@@ -84,12 +100,17 @@ Do not put these in the description:
 
 An example:
 
-```markdown
+````markdown
 A number literal that was an argument took the type of the parameter, also when it had a
-suffix. So `show(5u64)` compiled for an `i8` parameter.
+suffix:
+
+```vx
+fn show(x : i8) -> void { ... }
+show(5u64);    // compiled, and gave show an i8
+```
 
 The parser now records the suffix, and only a literal with no suffix takes the type of the
-parameter. A program that gives `5u64` to an `i8` parameter no longer compiles.
+parameter. The call above is now an error.
 
 ## Testing
 
@@ -103,7 +124,7 @@ parameter. A program that gives `5u64` to an `i8` parameter no longer compiles.
 - **Revert:** a revert undoes all of it.
 
 Fixes: #4645
-```
+````
 
 ### Trailers
 
@@ -123,8 +144,8 @@ Put the trailers at the end of the description, after an empty line:
 The reviewer reads the commits of a PR one by one, so keep their messages short:
 
 - The first commit has a title, a body of 5 to 10 lines about the problem and the change, and the
-  trailers. Wrap the body at 72 columns. When a PR has one commit, `gh pr create --fill` uses its
-  message as the description.
+  trailers. A snippet can be most of the body. Wrap the body at 72 columns. When a PR has one
+  commit, `gh pr create --fill` uses its message as the description.
 - A review fix, a merge of `main` and a CI fix are new commits. Give each one a title and at most
   three lines, and do not repeat the `Fixes:` line.
 - Do not amend a pushed commit, and do not force-push.
@@ -135,6 +156,7 @@ The reviewer reads the commits of a PR one by one, so keep their messages short:
    session.
 1. Read the title alone. Does it say what changed, in 64 characters or less?
 1. Read the description as a person who did not see your work. Does it have 30 lines or less?
+1. Find each paragraph that describes code. Can a snippet of a few lines replace it?
 1. Move each log, table and step of your work to a PR comment.
 1. Check the wording with
    `python3 .claude/skills/asd-ste100/scripts/ste-lint.py <file with the text>`.
