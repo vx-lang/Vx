@@ -181,13 +181,15 @@ pub(crate) fn arrivals(stmts: &[Statement]) -> Option<Arrivals<'_>> {
     let declared: Vec<_> = rest
         .iter()
         .filter_map(|s| match s {
-            Statement::LetDecl(l) => Some(&l.name),
+            Statement::LetDecl(l) => Some(l),
             _ => None,
         })
         .collect();
     let after = rest
         .iter()
-        .filter(|s| !matches!(s, Statement::Drop(d) if !declared.contains(&&d.name)))
+        .filter(|s| {
+            !matches!(s, Statement::Drop(d) if !declared.iter().any(|l| d.frees_the_local_of(l)))
+        })
         .filter(|s| !crate::hir::check::across::same_level(s, nest))
         .collect();
     Some(Arrivals {

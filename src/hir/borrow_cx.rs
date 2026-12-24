@@ -47,7 +47,9 @@ pub(crate) struct BorrowCx {
     /// Moved/consumed linear locals, one `HashSet` per lexical scope, kept in lock-step with
     /// `TypeChecker::scopes` (pushed/popped together). Innermost is `.last()`; starts with one scope
     /// so a top-level `consume` always has a slot to mark.
-    pub(crate) moved_vars: Vec<HashSet<String>>,
+    /// Each set is shared with the copies that a loop check or an exit keeps, and a change
+    /// makes it its own first.
+    pub(crate) moved_vars: Vec<Rc<HashSet<String>>>,
     /// The fields in `moved_vars`, with the local of their variable, that moved with no note
     /// to the drop bookkeeping: a field with nothing to drop. A new value for one needs no note.
     pub(crate) moved_without_a_drop_note: HashSet<(LocalId, String)>,
@@ -56,10 +58,10 @@ pub(crate) struct BorrowCx {
     pub(crate) scrutinee_binds_nothing: bool,
     /// The bindings declared `mut`, one set per lexical scope, kept in step with `moved_vars`.
     /// Every other binding is read-only.
-    pub(crate) mutable_vars: Vec<HashSet<String>>,
+    pub(crate) mutable_vars: Vec<Rc<HashSet<String>>>,
     /// The names that a `match` on a reference bound to a part of the value behind it, one set
     /// per lexical scope, kept in step with `moved_vars`. They do not own their values.
-    pub(crate) bound_behind_ref: Vec<HashSet<String>>,
+    pub(crate) bound_behind_ref: Vec<Rc<HashSet<String>>>,
     /// Provenance of each binding that can hold a reference, and of each reference
     /// parameter that an assignment gave a new value: does it root in caller memory
     /// (`External`) or a function-local slot (`Local`)? One map per lexical scope, kept in step
@@ -85,6 +87,8 @@ pub(crate) struct BorrowCx {
     /// How many of `loop_exits` are around the closure being checked. A `break` or `continue`
     /// in the closure needs a loop inside the closure.
     pub(crate) loops_outside_the_closure: usize,
+    /// For each closure body being checked, innermost last: its first block in `block_liveness`.
+    pub(crate) closure_bodies: Vec<usize>,
     /// Every borrower each variable has had in the function, kept after the borrow ends: a
     /// drop point is after the last use of all of them.
     borrowers_ever: HashMap<String, HashSet<String>>,
@@ -233,13 +237,140 @@ pub(crate) struct BlockUses {
     pub(crate) breaks: Vec<bool>,
     pub(crate) continues: Vec<bool>,
     pub(crate) bare_block: Vec<bool>,
+    /// For each of the same: whether a `return` or a `?` in it can leave the function or closure.
+    pub(crate) returns: Vec<bool>,
+    /// Indexes of the same, so that a query does not scan the block. For each variable, the
+    /// statements in `reads` that read it and the statements in `assigns` that give it a new
+    /// value, in order. For each statement, the first statement at or after it that can
+    /// `break` or `continue`, or `usize::MAX`, and the same for `return`.
+    pub(crate) read_at: HashMap<Symbol, Vec<usize>>,
+    pub(crate) assign_at: HashMap<Symbol, Vec<usize>>,
+    pub(crate) next_jump: Vec<usize>,
+    pub(crate) next_return: Vec<usize>,
+}
+
+/// The first statement in a range of a block that names a variable.
+#[derive(PartialEq, Eq)]
+enum NextUse {
+    Read,
+    /// The statement at this index gives the variable a new value without reading it.
+    NewValue(usize),
+    Neither,
+}
+
+impl BlockUses {
+    /// Fill `read_at`, `assign_at`, `next_jump` and `next_return` from `reads`, `assigns`,
+    /// `breaks`, `continues` and `returns`.
+    pub(crate) fn index(&mut self) {
+        for (i, names) in self.reads.iter().enumerate() {
+            for name in names {
+                self.read_at.entry(name.clone()).or_default().push(i);
+            }
+        }
+        for (i, name) in self.assigns.iter().enumerate() {
+            if let Some(name) = name {
+                self.assign_at.entry(name.clone()).or_default().push(i);
+            }
+        }
+        self.next_jump = vec![usize::MAX; self.reads.len()];
+        for i in (0..self.reads.len()).rev() {
+            self.next_jump[i] = if self.breaks[i] || self.continues[i] {
+                i
+            } else {
+                self.next_jump.get(i + 1).copied().unwrap_or(usize::MAX)
+            };
+        }
+        assert_eq!(self.returns.len(), self.reads.len());
+        self.next_return = vec![usize::MAX; self.reads.len()];
+        for i in (0..self.reads.len()).rev() {
+            self.next_return[i] = if self.returns[i] {
+                i
+            } else {
+                self.next_return.get(i + 1).copied().unwrap_or(usize::MAX)
+            };
+        }
+    }
+
+    fn next_use(&self, name: &str, range: std::ops::Range<usize>) -> NextUse {
+        let first_in = |at: Option<&Vec<usize>>| {
+            let at = at?;
+            at.get(at.partition_point(|&i| i < range.start))
+                .copied()
+                .filter(|&i| i < range.end)
+        };
+        match (
+            first_in(self.read_at.get(name)),
+            first_in(self.assign_at.get(name)),
+        ) {
+            (Some(read), assign) if assign.is_none_or(|a| read <= a) => NextUse::Read,
+            (_, Some(assign)) => NextUse::NewValue(assign),
+            _ => NextUse::Neither,
+        }
+    }
+
+    /// Whether a statement in `range` can `break` or `continue`, and so skip the statements
+    /// after it.
+    fn jumps_in(&self, range: std::ops::RangeInclusive<usize>) -> bool {
+        let (start, end) = range.into_inner();
+        start <= end && self.next_jump.get(start).is_some_and(|&k| k <= end)
+    }
+
+    /// Whether a statement in `range` can `return`, and so skip the statements after it.
+    fn returns_in(&self, range: std::ops::RangeInclusive<usize>) -> bool {
+        let (start, end) = range.into_inner();
+        start <= end && self.next_return.get(start).is_some_and(|&k| k <= end)
+    }
+}
+
+/// Adds `name` to a set that copies of the checker state can share. The set is made unshared
+/// only when it changes.
+pub(crate) fn insert_shared(set: &mut Rc<HashSet<String>>, name: &str) {
+    if !set.contains(name) {
+        Rc::make_mut(set).insert(name.to_string());
+    }
+}
+
+/// Removes `name` from a set that copies of the checker state can share. The set is made
+/// unshared only when it changes.
+pub(crate) fn remove_shared(set: &mut Rc<HashSet<String>>, name: &str) {
+    if set.contains(name) {
+        Rc::make_mut(set).remove(name);
+    }
+}
+
+/// Maps `name` to `value` in a map that copies of the checker state can share. The map is made
+/// unshared only when it changes.
+pub(crate) fn insert_map_shared<V: PartialEq + Clone>(
+    map: &mut Rc<HashMap<String, V>>,
+    name: &str,
+    value: V,
+) {
+    if map.get(name) != Some(&value) {
+        Rc::make_mut(map).insert(name.to_string(), value);
+    }
+}
+
+/// Removes `name` from a map that copies of the checker state can share. The map is made
+/// unshared only when it changes.
+pub(crate) fn remove_map_shared<V: Clone>(map: &mut Rc<HashMap<String, V>>, name: &str) {
+    if map.contains_key(name) {
+        Rc::make_mut(map).remove(name);
+    }
+}
+
+/// Keeps only the names of a shared set that `keep` accepts. The set is made unshared only when
+/// it changes.
+pub(crate) fn retain_shared(set: &mut Rc<HashSet<String>>, keep: impl Fn(&String) -> bool) {
+    if !set.iter().all(&keep) {
+        Rc::make_mut(set).retain(|name| keep(name));
+    }
 }
 
 /// What a loop's `break`s carry out of it and its `continue`s carry into its next pass: the
 /// moved marks, joined over every such statement.
 #[derive(Default, Clone)]
 pub(crate) struct LoopExits {
-    pub(crate) at_break: Option<Vec<HashSet<String>>>,
+    pub(crate) at_break: Option<Vec<Rc<HashSet<String>>>>,
     /// The borrows at each `break` that a variable from before the loop holds. They reach the
     /// code after the loop, even when the rest of the body ends them.
     pub(crate) borrows_at_break: Vec<(Symbol, BorrowRecord)>,
@@ -247,10 +378,10 @@ pub(crate) struct LoopExits {
     pub(crate) borrows_at_continue: Vec<(Symbol, BorrowRecord)>,
     /// The count of scopes outside the loop.
     pub(crate) outer_depth: usize,
-    pub(crate) at_continue: Option<Vec<HashSet<String>>>,
+    pub(crate) at_continue: Option<Vec<Rc<HashSet<String>>>>,
     /// What the function changed before the loop. While the loop is checked, `changed_vars`
     /// holds only what the loop changes.
-    pub(crate) changed_before: HashSet<String>,
+    pub(crate) changed_before: Rc<HashSet<String>>,
     /// The count of passes when it is known at compile time: a `for` over a constant range.
     pub(crate) passes: Option<u64>,
     /// `placement_order` when the loop starts. A task that a pass starts runs during the later
@@ -279,11 +410,11 @@ impl Default for BorrowCx {
             current_stmt_idx: Vec::new(),
             skip_borrow_check: false,
             // One scope so `consume`'s `moved_vars.last_mut()` is always `Some` at top level.
-            moved_vars: vec![HashSet::new()],
+            moved_vars: vec![Rc::default()],
             moved_without_a_drop_note: HashSet::new(),
             scrutinee_binds_nothing: false,
-            mutable_vars: vec![HashSet::new()],
-            bound_behind_ref: vec![HashSet::new()],
+            mutable_vars: vec![Rc::default()],
+            bound_behind_ref: vec![Rc::default()],
             ref_provenance: vec![HashMap::new()],
             store_targets: vec![HashMap::new()],
             store_target_vars: HashMap::new(),
@@ -291,6 +422,7 @@ impl Default for BorrowCx {
             loop_exits: Vec::new(),
             loop_logs: Vec::new(),
             loops_outside_the_closure: 0,
+            closure_bodies: Vec::new(),
             views: vec![HashMap::new()],
             expr_tails: HashMap::new(),
             foreign_views: vec![HashMap::new()],
@@ -376,10 +508,12 @@ impl BorrowCx {
     /// Whether `name` is still used after the statement being checked. The NLL predicate the
     /// dead-borrow sweep turns on.
     ///
-    /// The blocks are searched from the innermost out. A block that names `name` in a later
-    /// statement answers yes. A block that declares `name` ends the search, since no block
-    /// around it can see that variable. A loop body that names a variable from outside it
-    /// answers yes too, because its next pass names it again.
+    /// The blocks are searched from the innermost out. A block that reads `name` in a later
+    /// statement answers yes. A later statement that gives `name` a new value first answers no,
+    /// unless a `break` or a `continue` can skip it, or a `return` of a closure that captures
+    /// `name`. A block that declares `name` ends the search, since no block around it can see
+    /// that variable. A loop body that reads a variable from outside it before giving it a new
+    /// value answers yes too, because its next pass reads it again.
     pub(crate) fn is_variable_used_after(&self, name: &str) -> bool {
         self.variable_used_after_in(name, self.block_count())
     }
@@ -413,17 +547,31 @@ impl BorrowCx {
         })
     }
 
+    /// Whether a `return` in block `b` leaves a closure that captures `name`. The code after the
+    /// call of the closure can then read the value that `name` had at the `return`. A `return`
+    /// of a function ends `name`, and so does one of a closure that declares `name`. A closure
+    /// cannot give a parameter a new value.
+    fn return_keeps(&self, name: &str, b: usize) -> bool {
+        let Some(&first) = self.closure_bodies.iter().rev().find(|&&f| f <= b) else {
+            return false;
+        };
+        !(first..b).any(|k| {
+            self.block_liveness[k]
+                .declared_from
+                .get(name)
+                .is_some_and(|&from| self.current_stmt_idx[k] >= from)
+        })
+    }
+
     /// [`Self::is_variable_used_after`], asking only the outermost `blocks` blocks.
     fn used_after_in(&self, name: &str, blocks: usize) -> bool {
         let blocks = self.block_liveness[..blocks]
             .iter()
-            .zip(&self.current_stmt_idx);
-        for (block, &current_idx) in blocks.rev() {
+            .zip(&self.current_stmt_idx)
+            .enumerate();
+        for (b, (block, &current_idx)) in blocks.rev() {
             let declared_from = block.declared_from.get(name).copied();
-            if declared_from.is_some_and(|from| current_idx >= from) {
-                return block.last_use.get(name).is_some_and(|&u| u > current_idx);
-            }
-            if let Some(limit) = declared_from {
+            if let Some(limit) = declared_from.filter(|&from| current_idx < from) {
                 let limit = limit.min(block.reads.len());
                 let from = (current_idx + 1).min(limit);
                 if block.reads[from..limit].iter().any(|r| r.contains(name)) {
@@ -437,11 +585,47 @@ impl BorrowCx {
                 }
                 continue;
             }
-            let last_use = block.last_use.get(name);
-            if last_use.is_some_and(|&u| u > current_idx) {
-                return true;
+            let declares = declared_from.is_some();
+            if block.reads.is_empty() {
+                // A block with no statements, such as the head of an `if` or a `match`.
+                let last_use = block.last_use.get(name);
+                if last_use.is_some_and(|&u| u > current_idx) {
+                    return true;
+                }
+                if declares {
+                    return false;
+                }
+                if block.is_loop && last_use.is_some() {
+                    return true;
+                }
+                continue;
             }
-            if block.is_loop && last_use.is_some() {
+            let end = block.reads.len();
+            match block.next_use(name, (current_idx + 1).min(end)..end) {
+                NextUse::Read => return true,
+                // The old value is dead, unless this statement still reads it or a jump can skip
+                // the new one.
+                NextUse::NewValue(j) => {
+                    return block
+                        .reads
+                        .get(current_idx)
+                        .is_some_and(|r| r.contains(name))
+                        || (!declares
+                            && (block.jumps_in(current_idx..=j)
+                                || (block.returns_in(current_idx..=j)
+                                    && self.return_keeps(name, b))));
+                }
+                NextUse::Neither => {}
+            }
+            if declares {
+                return false;
+            }
+            // The next pass of the loop reads it before it gets a new value.
+            if block.is_loop
+                && block.last_use.contains_key(name)
+                && (block.header_reads.contains(name)
+                    || block.next_use(name, 0..(current_idx + 1).min(end)) == NextUse::Read)
+            {
                 return true;
             }
         }
@@ -512,6 +696,9 @@ impl BorrowCx {
                     let continues =
                         block.continues[i] && !std::mem::replace(&mut saw_continue, true);
                     if self.carried_borrow_read_after_jump(name, root, b, breaks, continues) {
+                        return true;
+                    }
+                    if block.returns[i] && self.return_keeps(name, b) {
                         return true;
                     }
                     if i > at && block.assigns[i].as_deref() == Some(name) {
@@ -930,6 +1117,7 @@ impl BorrowCx {
                         && c.scope_depth == scope_depth
                         && c.is_mut == r.is_mut
                         && c.path == path
+                        && c.through_reference == r.through_reference
                 };
                 if (field_value || !records.iter().any(same)) && !copies.iter().any(same) {
                     copies.push(BorrowRecord {
@@ -1190,9 +1378,7 @@ impl BorrowCx {
                 {
                     return true;
                 }
-                let same = |s: &&BorrowRecord| {
-                    s.borrower_name == r.borrower_name && s.path == r.path && s.is_mut == r.is_mut
-                };
+                let same = |s: &&BorrowRecord| s.same_borrow(r);
                 match stored.iter().position(same) {
                     Some(i) => {
                         stored.swap_remove(i);
@@ -1370,6 +1556,26 @@ impl BorrowCx {
         });
     }
 
+    /// `holder = v` gives the reference `holder` a new value. Each borrow of what it pointed at
+    /// through it, as in `&*holder`, is no longer a borrow of `holder`. The borrower still holds
+    /// its own borrow of that place.
+    pub(crate) fn end_borrows_through(&mut self, holder: &str, remember: bool) {
+        let Some(records) = self.active_borrows.get_mut(holder) else {
+            return;
+        };
+        let (ended, kept): (Vec<_>, Vec<_>) = std::mem::take(records)
+            .into_iter()
+            .partition(|r| r.through_reference);
+        *records = kept;
+        if records.is_empty() {
+            self.active_borrows.remove(holder);
+        }
+        if remember {
+            self.ended_by_assignment
+                .extend(ended.into_iter().map(|r| (holder.into(), r)));
+        }
+    }
+
     /// Ends the borrows that `holder` took at or below `depth` since `before`, except any borrow
     /// stored into it. A variable of a number type holds no borrow, so in `let x = q[0].a` the
     /// borrow of `q` ends with the read.
@@ -1392,12 +1598,7 @@ impl BorrowCx {
                 if r.borrower_name.as_deref() != Some(holder) || r.scope_depth < depth {
                     return false;
                 }
-                let same = |(sb, sr): &(Symbol, BorrowRecord)| {
-                    sb == base
-                        && sr.borrower_name == r.borrower_name
-                        && sr.path == r.path
-                        && sr.is_mut == r.is_mut
-                };
+                let same = |(sb, sr): &(Symbol, BorrowRecord)| sb == base && sr.same_borrow(r);
                 match stored.iter().position(same) {
                     Some(i) => {
                         stored.swap_remove(i);
@@ -1496,6 +1697,137 @@ impl BorrowCx {
                     self.active_borrows.remove(base);
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A block where statement `i` reads the names in `reads[i]`, gives a new value to
+    /// `assigns[i]`, and can `break` when `jumps[i]` is true. Statement `i` can `return` when
+    /// statement `i + 1` can `break`.
+    fn block(reads: &[&[&str]], assigns: &[Option<&str>], jumps: &[bool]) -> BlockUses {
+        let mut uses = BlockUses {
+            reads: reads
+                .iter()
+                .map(|names| names.iter().map(|&n| n.into()).collect())
+                .collect(),
+            assigns: assigns.iter().map(|a| a.map(Into::into)).collect(),
+            breaks: jumps.to_vec(),
+            continues: vec![false; jumps.len()],
+            returns: (0..jumps.len())
+                .map(|i| jumps.get(i + 1) == Some(&true))
+                .collect(),
+            ..Default::default()
+        };
+        uses.index();
+        uses
+    }
+
+    /// The answer of `next_use` from a scan of every statement in `range`.
+    fn next_use_by_scan(uses: &BlockUses, name: &str, range: std::ops::Range<usize>) -> NextUse {
+        for i in range {
+            if uses.reads[i].contains(name) {
+                return NextUse::Read;
+            }
+            if uses.assigns[i].as_deref() == Some(name) {
+                return NextUse::NewValue(i);
+            }
+        }
+        NextUse::Neither
+    }
+
+    /// Checks `next_use` and `jumps_in` against a scan for every range in `uses`.
+    fn agrees_with_a_scan(uses: &BlockUses) {
+        let len = uses.reads.len();
+        for start in 0..=len {
+            for end in 0..=len {
+                for name in ["r", "x", "unused"] {
+                    if start <= end {
+                        assert!(
+                            uses.next_use(name, start..end)
+                                == next_use_by_scan(uses, name, start..end),
+                            "next_use({name}, {start}..{end})"
+                        );
+                    }
+                }
+                if end < len {
+                    let scan = (start..=end).any(|i| uses.breaks[i] || uses.continues[i]);
+                    assert_eq!(
+                        uses.jumps_in(start..=end),
+                        scan,
+                        "jumps_in({start}..={end})"
+                    );
+                    let scan = (start..=end).any(|i| uses.returns[i]);
+                    assert_eq!(
+                        uses.returns_in(start..=end),
+                        scan,
+                        "returns_in({start}..={end})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn next_use_and_jumps_in_agree_with_a_scan_of_the_block() {
+        // Statement 1 reads `r` and gives it a new value, so the read comes first.
+        agrees_with_a_scan(&block(
+            &[&["x"], &["r"], &[], &["x", "r"], &[], &["r"]],
+            &[Some("r"), Some("r"), Some("x"), None, Some("r"), None],
+            &[true, false, false, true, false, true],
+        ));
+        // No statement can jump, and none reads or assigns `r`.
+        agrees_with_a_scan(&block(&[&["x"], &[]], &[None, Some("x")], &[false, false]));
+        // An empty block.
+        agrees_with_a_scan(&block(&[], &[], &[]));
+        // Blocks made from a fixed sequence of numbers, so each run checks the same blocks.
+        let mut seed = 12345u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
+            (seed >> 16) % 4
+        };
+        for _ in 0..50 {
+            let len = 9;
+            let names: Vec<&[&str]> = (0..len)
+                .map(|_| match next() {
+                    0 => &[][..],
+                    1 => &["r"][..],
+                    2 => &["x"][..],
+                    _ => &["r", "x"][..],
+                })
+                .collect();
+            let assigns: Vec<Option<&str>> = (0..len)
+                .map(|_| match next() {
+                    0 => Some("r"),
+                    1 => Some("x"),
+                    _ => None,
+                })
+                .collect();
+            let jumps: Vec<bool> = (0..len).map(|_| next() == 0).collect();
+            agrees_with_a_scan(&block(&names, &assigns, &jumps));
+        }
+    }
+
+    #[test]
+    fn queries_on_a_long_block_with_one_late_read() {
+        // `r = &x` at statement 0, then reads of `x`, then one read of `r` at the end. The
+        // checker asks whether `r` is used later at each read of `x`. A scan of the block for
+        // each query makes this quadratic in the length of the block.
+        let len = 20_000;
+        let mut reads: Vec<&[&str]> = vec![&["x"]; len];
+        reads[len - 1] = &["r"];
+        let mut assigns = vec![None; len];
+        assigns[0] = Some("r");
+        let mut jumps = vec![false; len];
+        jumps[len / 2] = true;
+        let uses = block(&reads, &assigns, &jumps);
+        for i in 1..len - 1 {
+            assert!(uses.next_use("r", i..len) == NextUse::Read, "{i}");
+            assert!(uses.next_use("r", 0..i) == NextUse::NewValue(0), "{i}");
+            assert_eq!(uses.jumps_in(i..=len - 1), i <= len / 2, "{i}");
         }
     }
 }

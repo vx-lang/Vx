@@ -92,13 +92,13 @@ struct FactParts {
     expr: Expr,
     /// The variables that the fact names, or `None` when `expr_mentions` counts it as naming
     /// every variable. Each assignment asks each fact, so the answer is kept.
-    names: Option<Box<[Symbol]>>,
+    vars: Option<Box<[crate::hir::prover::Var]>>,
 }
 
 impl Fact {
     pub fn new(expr: Expr) -> Self {
-        let names = crate::hir::check::raw::names_in_a_fact(&expr);
-        Self(std::sync::Arc::new(FactParts { expr, names }))
+        let vars = crate::hir::check::raw::vars_in_a_fact(&expr);
+        Self(std::sync::Arc::new(FactParts { expr, vars }))
     }
 
     /// The expression, copied only when another list still shares it.
@@ -107,8 +107,16 @@ impl Fact {
     }
 
     /// The variables that the fact names, or `None` when it counts as naming every variable.
-    pub fn names(&self) -> Option<&[Symbol]> {
-        self.0.names.as_deref()
+    pub(crate) fn vars(&self) -> Option<&[crate::hir::prover::Var]> {
+        self.0.vars.as_deref()
+    }
+
+    /// Whether the fact names the variable `v`.
+    pub(crate) fn mentions_var(&self, v: &crate::hir::prover::Var) -> bool {
+        match &self.0.vars {
+            Some(vars) => vars.iter().any(|other| v.is(other)),
+            None => true,
+        }
     }
 
     /// Whether the fact names the variable `name`. The answer is that of `expr_mentions`.
@@ -124,8 +132,8 @@ impl Fact {
 
     /// Whether the fact names a variable for which `is_one` is true.
     pub fn mentions_any(&self, is_one: impl Fn(&str) -> bool) -> bool {
-        match &self.0.names {
-            Some(names) => names.iter().any(|n| is_one(n)),
+        match &self.0.vars {
+            Some(vars) => vars.iter().any(|v| is_one(&v.name)),
             None => true,
         }
     }
@@ -141,7 +149,9 @@ impl std::ops::Deref for Fact {
 impl PartialEq for Fact {
     /// Two copies of a list hold the same shared facts, so most comparisons end at the pointer.
     fn eq(&self, other: &Self) -> bool {
-        std::sync::Arc::ptr_eq(&self.0, &other.0) || self.0.expr == other.0.expr
+        // `==` of two names does not compare their locals, so the variables do.
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+            || (self.0.expr == other.0.expr && self.0.vars == other.0.vars)
     }
 }
 
@@ -203,6 +213,10 @@ pub struct ConstEvalState {
     /// condition is not known at compile time, or an arm of a `match` with more arms. A false
     /// assert there stops the program only on some inputs, so it stays a run-time check.
     pub uncertain_branch_depth: u32,
+    /// How many places around the expression being checked hold code that may run later than
+    /// the code after them, or not at all: an operand of `&&` or `||`, or the body of a
+    /// `spawn on`. A range check there gives no fact to the code after it.
+    pub code_that_may_not_run_depth: u32,
 }
 
 /// Provenance carried by a value while a `comptime` block is interpreted.
@@ -806,16 +820,6 @@ impl ConstEvalState {
     pub fn forget_value(&mut self, scope: usize, name: &str) {
         self.env[scope].remove(name);
     }
-
-    /// Adds one fact for the prover.
-    pub fn add_fact(&mut self, fact: Expr) {
-        self.constraints.push(Fact::new(fact));
-    }
-
-    /// Adds each fact for the prover.
-    pub fn add_facts(&mut self, facts: impl IntoIterator<Item = Expr>) {
-        self.constraints.extend(facts.into_iter().map(Fact::new));
-    }
 }
 
 impl Default for ConstEvalState {
@@ -838,6 +842,7 @@ impl Default for ConstEvalState {
             comptime_return_is_value: false,
             closure_body_depth: 0,
             uncertain_branch_depth: 0,
+            code_that_may_not_run_depth: 0,
         }
     }
 }
@@ -1253,6 +1258,17 @@ pub struct TrafficState {
     /// One finished capacity summary per checked function, in check order -- what the
     /// cross-call fold reads after every body is done.
     pub capacity_summaries: Vec<crate::hir::check::capacity_fold::FnCapacitySummary>,
+    /// Whether to build the program graph of each function. Only `--diagnostics-json` reads
+    /// it, so other compiles skip the work.
+    pub build_program_graphs: bool,
+    /// The program graph of each checked function, in the order the checks finished.
+    pub program_graphs: Vec<crate::report::FnProgramGraph>,
+    /// The function that recorded each entry of `staging_routes`, at the same index.
+    pub route_functions: Vec<String>,
+    /// The variables of the current function that hold a placed tensor, by local ID. Reset per
+    /// function.
+    pub(crate) placed_locals:
+        HashMap<crate::syntax::LocalId, crate::hir::check::program_graph::PlacedLocal>,
 }
 
 /// A resolved call, recorded where the checker resolves it: who is called, from inside which

@@ -42,8 +42,9 @@ type HolderKey = (Symbol, usize);
 /// is the borrowed variable and the record of the borrow.
 type ActiveCarried = HashMap<HolderKey, Vec<(Symbol, BorrowRecord)>>;
 /// What makes two carried borrows the same one: the borrowed variable, the holder, whether the
-/// borrow is mutable, and the path inside the borrowed variable.
-type CarriedKey = (Symbol, Option<String>, bool, Vec<String>);
+/// borrow is mutable, the path inside the borrowed variable, and whether it goes through a
+/// reference.
+type CarriedKey = (Symbol, Option<String>, bool, Vec<String>, bool);
 
 /// One entry of a [`LoopBorrowLog`], in the order in which the checker checked the body.
 #[derive(Clone)]
@@ -104,6 +105,7 @@ fn carried_key(base: &Symbol, record: &BorrowRecord) -> CarriedKey {
         record.borrower_name.clone(),
         record.is_mut,
         record.path.clone(),
+        record.through_reference,
     )
 }
 
@@ -113,12 +115,9 @@ fn push_unique_carried(
     base: Symbol,
     record: BorrowRecord,
 ) -> bool {
-    let exists = list.iter().any(|(b, r)| {
-        b == &base
-            && r.borrower_name == record.borrower_name
-            && r.is_mut == record.is_mut
-            && r.path == record.path
-    });
+    let exists = list
+        .iter()
+        .any(|(b, r)| b == &base && r.same_borrow(&record));
     if !exists {
         list.push((base, record));
     }

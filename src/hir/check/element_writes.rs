@@ -12,21 +12,27 @@
 use super::range_quantifiers::{equal_names, has_a_range, quantifier};
 use crate::hir::check::raw::{expr_mentions, no_fact};
 use crate::hir::check_state::Fact;
-use crate::hir::prover::{is_modelled, substitute_names, to_source};
+use crate::hir::prover::{is_modelled, substitute_vars, to_source};
 use crate::hir::stmt::read_lost_invariant;
 use crate::syntax::{
     ElementType, Expr, FunctionCallExpr, IdentifierExpr, IndexAccessExpr, LogicalOp, LogicalOpExpr,
     NumberExpr, RelationalOp, RelationalOpExpr, Span, Type, UnaryOp,
 };
-use std::collections::HashMap;
 
 /// `fact` after the write `a[i] = ..`, or `None` when the fact must end. A read `a[t]` keeps its
 /// value unless `t == i`, so the fact becomes `t == i || fact`. For the write `a[i][j] = ..`, a
 /// read `a[s][t]` gives `s == i && t == j || fact`. In a range `$all(..)` or `$any(..)`, the guard
 /// goes into the body, where `t` can name the number of the range. A fact that names `a` in
 /// another way ends, as does a range under `!`. With `fields_stay`, a read of a field `a.f` stays
-/// too, as a write of an element of a `Vec` keeps `v.len`.
-pub(crate) fn after_a_write(fact: &Expr, a: &str, i: &[Expr], fields_stay: bool) -> Option<Expr> {
+/// too, as a write of an element of a `Vec` keeps `v.len`. With `exact`, each index is a `usize`,
+/// whose arithmetic stops the program on overflow, so `k + 1` is never `k`.
+pub(crate) fn after_a_write(
+    fact: &Expr,
+    a: &str,
+    i: &[Expr],
+    fields_stay: bool,
+    exact: bool,
+) -> Option<Expr> {
     if !expr_mentions(fact, a) {
         return Some(fact.clone());
     }
@@ -34,16 +40,36 @@ pub(crate) fn after_a_write(fact: &Expr, a: &str, i: &[Expr], fields_stay: bool)
         if expr_mentions(q.at, a) || expr_mentions(q.end, a) {
             return None;
         }
-        let body = after_a_write(q.body, a, i, fields_stay)?;
+        let body = after_a_write(q.body, a, i, fields_stay, exact)?;
         let mut fact = fact.clone();
         if let Expr::FunctionCall(c) = &mut fact {
             c.args[3] = body;
         }
         return Some(fact);
     }
+    // A write next to an earlier one widens its guard: `t == j || ..` after a write at `j + 1` is
+    // `j <= t && t <= j + 1 || ..`. So 16 writes of a vector give one guard. Only for a fact
+    // that reads the one element `a[t]`. A `u8` index can wrap from 255 to 0, so only with `exact`.
+    if exact && matches!(fact, Expr::LogicalOp(l) if l.op == LogicalOp::Or) {
+        let mut reads = Vec::new();
+        if only_element_reads(fact, a, i.len(), &mut reads, fields_stay) {
+            let mut texts: Vec<Vec<String>> = Vec::new();
+            for t in &reads {
+                let text = t.iter().map(to_source).collect::<Option<Vec<_>>>()?;
+                if !texts.contains(&text) {
+                    texts.push(text);
+                }
+            }
+            if let [read] = &texts[..] {
+                if let Some(merged) = guard_with_a_neighbour(fact, i, read) {
+                    return Some(merged);
+                }
+            }
+        }
+    }
     if let Expr::LogicalOp(l) = fact {
-        let lhs = after_a_write(&l.lhs, a, i, fields_stay);
-        let rhs = after_a_write(&l.rhs, a, i, fields_stay);
+        let lhs = after_a_write(&l.lhs, a, i, fields_stay, exact);
+        let rhs = after_a_write(&l.rhs, a, i, fields_stay, exact);
         return match (&l.op, lhs, rhs) {
             (op, Some(lhs), Some(rhs)) => Some(logical(lhs, op.clone(), rhs)),
             (LogicalOp::And, Some(one), None) | (LogicalOp::And, None, Some(one)) => Some(one),
@@ -79,6 +105,11 @@ pub(crate) fn after_a_write(fact: &Expr, a: &str, i: &[Expr], fields_stay: bool)
                 another |= t != i;
                 continue;
             }
+            // `16 * c + 3` and `16 * c + 5` differ by a number, so they name two elements.
+            if exact && super::range_quantifiers::distance(&t, i).is_some_and(|d| d != 0) {
+                another = true;
+                continue;
+            }
             let e = equal(t, i.clone());
             same = Some(match same {
                 None => e,
@@ -99,6 +130,60 @@ pub(crate) fn after_a_write(fact: &Expr, a: &str, i: &[Expr], fields_stay: bool)
         Some(g) => logical(g, LogicalOp::Or, fact.clone()),
         None => fact.clone(),
     })
+}
+
+/// `fact`, which is `guard || rest` for a guard `t == k` or `lo <= t && t <= hi` and reads only
+/// the element at `read`, the text of `t`, after a write at `i[0]` next to the guard: the guard
+/// grows by one at that end. `None` when `fact` has no such guard, or the write is not next to it.
+fn guard_with_a_neighbour(fact: &Expr, i: &[Expr], read: &[String]) -> Option<Expr> {
+    use super::range_quantifiers::distance;
+    let ([i], [read]) = (i, read) else {
+        return None;
+    };
+    let Expr::LogicalOp(or) = fact else {
+        return None;
+    };
+    if or.op != LogicalOp::Or {
+        return None;
+    }
+    let (t, lo, hi) = match &*or.lhs {
+        Expr::RelationalOp(r) if r.op == RelationalOp::Eq => (&*r.lhs, &*r.rhs, &*r.rhs),
+        Expr::LogicalOp(and) if and.op == LogicalOp::And => {
+            let (Expr::RelationalOp(a), Expr::RelationalOp(b)) = (&*and.lhs, &*and.rhs) else {
+                return None;
+            };
+            if a.op != RelationalOp::Le || b.op != RelationalOp::Le {
+                return None;
+            }
+            if to_source(&a.rhs)? != to_source(&b.lhs)? {
+                return None;
+            }
+            (&*a.rhs, &*a.lhs, &*b.rhs)
+        }
+        _ => return None,
+    };
+    // A fact about the element that the write changes ends, as `after_a_write` says.
+    if to_source(t)? != *read || to_source(i)? == *read {
+        return None;
+    }
+    let (lo, hi) = if distance(hi, i) == Some(1) {
+        (lo, i)
+    } else if distance(i, lo) == Some(1) {
+        (i, hi)
+    } else {
+        return None;
+    };
+    let at_most = |a: &Expr, b: &Expr| {
+        Expr::RelationalOp(RelationalOpExpr {
+            lhs: Box::new(a.clone()),
+            op: RelationalOp::Le,
+            rhs: Box::new(b.clone()),
+            span: Span::default(),
+            operand_ty: None,
+        })
+    };
+    let guard = logical(at_most(lo, t), LogicalOp::And, at_most(t, hi));
+    Some(logical(guard, LogicalOp::Or, (*or.rhs).clone()))
 }
 
 /// The value of the number `e`, written in decimal digits only.
@@ -202,7 +287,7 @@ fn is_a_plain_index(e: &Expr) -> bool {
 fn equal_tensors_as_elements<'t>(
     fact: &Expr,
     a: &str,
-    type_of: &dyn Fn(&str) -> Option<&'t Type>,
+    type_of: &dyn Fn(&IdentifierExpr) -> Option<&'t Type>,
 ) -> Option<Expr> {
     let (Expr::Identifier(x), Expr::Identifier(y)) = equal_names(fact)? else {
         return None;
@@ -213,10 +298,10 @@ fn equal_tensors_as_elements<'t>(
     pairs_as_elements(&[(x, y)], type_of)
 }
 
-/// The tensors `x` for which each case of `fact` says `a == x`. The join of an `if` that copies
-/// a tensor in each branch gives such a fact, as `((k > 3) && (a == c)) || (a == b)` does, with
-/// `c` and `b`. `None` when a case does not say it.
-fn one_of(fact: &Expr, a: &str) -> Option<Vec<IdentifierExpr>> {
+/// The pairs `(a, x)` for which each case of `fact` says `a == x`. The join of an `if` that
+/// copies a tensor in each branch gives such a fact, as `((k > 3) && (a == c)) || (a == b)` does,
+/// with `c` and `b`. `None` when a case does not say it.
+fn one_of(fact: &Expr, a: &str) -> Option<Vec<(IdentifierExpr, IdentifierExpr)>> {
     match fact {
         Expr::LogicalOp(l) if l.op == LogicalOp::Or => {
             let mut tensors = one_of(&l.lhs, a)?;
@@ -227,8 +312,12 @@ fn one_of(fact: &Expr, a: &str) -> Option<Vec<IdentifierExpr>> {
             one_of(&l.lhs, a).or_else(|| one_of(&l.rhs, a))
         }
         _ => match equal_names(fact)? {
-            (Expr::Identifier(x), Expr::Identifier(y)) if x.name.as_ref() == a => Some(vec![y]),
-            (Expr::Identifier(x), Expr::Identifier(y)) if y.name.as_ref() == a => Some(vec![x]),
+            (Expr::Identifier(x), Expr::Identifier(y)) if x.name.as_ref() == a => {
+                Some(vec![(x, y)])
+            }
+            (Expr::Identifier(x), Expr::Identifier(y)) if y.name.as_ref() == a => {
+                Some(vec![(y, x)])
+            }
             _ => None,
         },
     }
@@ -239,22 +328,18 @@ fn one_of(fact: &Expr, a: &str) -> Option<Vec<IdentifierExpr>> {
 pub(crate) fn one_of_tensors_as_elements<'t>(
     fact: &Expr,
     a: &str,
-    type_of: &dyn Fn(&str) -> Option<&'t Type>,
+    type_of: &dyn Fn(&IdentifierExpr) -> Option<&'t Type>,
 ) -> Option<Expr> {
     if !matches!(fact, Expr::LogicalOp(l) if l.op == LogicalOp::Or) {
         return None;
     }
-    let a = IdentifierExpr::new(a.into(), Span::default());
-    let pairs: Vec<_> = (one_of(fact, a.name.as_ref())?.into_iter())
-        .map(|x| (a.clone(), x))
-        .collect();
-    pairs_as_elements(&pairs, type_of)
+    pairs_as_elements(&one_of(fact, a)?, type_of)
 }
 
 /// As `one_of_tensors_as_elements`, for a name of the first fact `x == y` in `fact`.
 pub(crate) fn one_of_any_tensors_as_elements<'t>(
     fact: &Expr,
-    type_of: &dyn Fn(&str) -> Option<&'t Type>,
+    type_of: &dyn Fn(&IdentifierExpr) -> Option<&'t Type>,
 ) -> Option<Expr> {
     fn first_equal_names(fact: &Expr) -> Option<(Expr, Expr)> {
         match fact {
@@ -277,9 +362,9 @@ pub(crate) fn one_of_any_tensors_as_elements<'t>(
 /// shape of numbers.
 fn pairs_as_elements<'t>(
     pairs: &[(IdentifierExpr, IdentifierExpr)],
-    type_of: &dyn Fn(&str) -> Option<&'t Type>,
+    type_of: &dyn Fn(&IdentifierExpr) -> Option<&'t Type>,
 ) -> Option<Expr> {
-    let shape = |name: &str| match type_of(name)? {
+    let shape = |tensor: &IdentifierExpr| match type_of(tensor)? {
         Type::Tensor(element, dims, _) if element.int_bits().is_some() => {
             let lengths = dims.iter().map(|d| match d.as_static()? {
                 Expr::Number(n) => n.value.parse::<i64>().ok(),
@@ -290,14 +375,14 @@ fn pairs_as_elements<'t>(
         _ => None,
     };
     let (first, _) = pairs.first()?;
-    let (element, lengths) = shape(first.name.as_ref())?;
+    let (element, lengths) = shape(first)?;
     // A proof writes a range out two levels deep, so a third would give no fact.
     if lengths.len() > 2 {
         return None;
     }
     for (x, y) in pairs {
         for tensor in [x, y] {
-            if shape(tensor.name.as_ref())? != (element, lengths.clone()) {
+            if shape(tensor)? != (element, lengths.clone()) {
                 return None;
             }
         }
@@ -411,6 +496,11 @@ impl crate::hir::TypeChecker<'_> {
             return None;
         }
         self.pointer_facts.forget(a);
+        let exact = index.iter().all(|i| {
+            matches!(i, Expr::Number(_))
+                || crate::hir::prover::int_type(i, &|e| self.prover_int_type(e))
+                    == Some(ElementType::USize)
+        });
         let int = match ty {
             Type::Scalar(e) if e.int_bits().is_some() && *e != ElementType::Bool => Some(e),
             _ => None,
@@ -422,12 +512,13 @@ impl crate::hir::TypeChecker<'_> {
             && only_element_reads(value, a, index.len(), &mut reads, fields_stay);
         // A value that reads `a`, as in `a[i] = a[i] + 1`, reads it before the write. So that
         // tensor gets a new name, `$tensor_N`, and each fact about `a` gets a copy about it.
+        let var = self.var(base);
         let before = match int {
             Some(int) if known && !reads.is_empty() => {
                 let name = format!("$tensor_{}", self.tensor_values.len());
                 self.tensor_values.push(int.clone());
                 let name = Expr::Identifier(IdentifierExpr::new(name.into(), Span::default()));
-                Some(HashMap::from([(base.clone(), name)]))
+                Some([(var.clone(), name)])
             }
             _ => None,
         };
@@ -435,15 +526,9 @@ impl crate::hir::TypeChecker<'_> {
         let mut elements_of_one_of = Vec::new();
         let ended = Fact::new(no_fact());
         let scopes = &self.scopes;
-        let type_of = |name: &str| {
-            scopes
-                .iter()
-                .rev()
-                .find_map(|s| s.get(name))
-                .map(|v| &v.ty.0)
-        };
+        let type_of = |id: &IdentifierExpr| crate::hir::env::type_of_local_in(scopes, id);
         self.consteval.constraints.rewrite_naming(a, |fact| {
-            if !fact.mentions(a) {
+            if !fact.mentions_var(&var) {
                 return None;
             }
             // The write ends the parts of `(a == x) || (a == y)` that name `a`, but the elements
@@ -451,10 +536,10 @@ impl crate::hir::TypeChecker<'_> {
             if let Some(range) = one_of_tensors_as_elements(fact, a, &type_of) {
                 if let Some(before) = &before {
                     if only_element_reads(&range, a, index.len(), &mut Vec::new(), false) {
-                        copies.push(substitute_names(&range, before));
+                        copies.push(substitute_vars(&range, before));
                     }
                 }
-                elements_of_one_of.extend(after_a_write(&range, a, index, fields_stay));
+                elements_of_one_of.extend(after_a_write(&range, a, index, fields_stay, exact));
             }
             let elements = equal_tensors_as_elements(fact, a, &type_of);
             let fact: &Expr = elements.as_ref().unwrap_or(fact);
@@ -462,17 +547,18 @@ impl crate::hir::TypeChecker<'_> {
                 if read_lost_invariant(fact).is_none()
                     && only_element_reads(fact, a, index.len(), &mut Vec::new(), false)
                 {
-                    copies.push(substitute_names(fact, before));
+                    copies.push(substitute_vars(fact, before));
                 }
             }
             Some(
-                after_a_write(fact, a, index, fields_stay).map_or_else(|| ended.clone(), Fact::new),
+                after_a_write(fact, a, index, fields_stay, exact)
+                    .map_or_else(|| ended.clone(), Fact::new),
             )
         });
-        self.consteval.add_facts(copies);
-        self.consteval.add_facts(elements_of_one_of);
+        self.add_facts(copies);
+        self.add_facts(elements_of_one_of);
         let value = match &before {
-            Some(before) => substitute_names(value, before),
+            Some(before) => substitute_vars(value, before),
             None => value.clone(),
         };
         let place = index.iter().fold(
@@ -493,6 +579,7 @@ impl crate::hir::TypeChecker<'_> {
 mod tests {
     use super::*;
     use crate::syntax::Dim;
+    use std::collections::HashMap;
 
     fn tensor(element: ElementType, lengths: &[i64]) -> Type {
         let dims = lengths
@@ -520,7 +607,7 @@ mod tests {
             ("m", tensor(ElementType::I64, &[2, 3])),
             ("n", tensor(ElementType::I64, &[2, 3])),
         ]);
-        let type_of = |n: &str| types.get(n);
+        let type_of = |id: &IdentifierExpr| types.get(id.name.as_ref());
         let as_elements =
             |x: &str, y: &str| equal_tensors_as_elements(&equal(name(x), name(y)), x, &type_of);
         let fact = as_elements("r", "t").expect("two tensors of one shape");
@@ -563,7 +650,7 @@ mod tests {
             ("c", tensor(ElementType::I64, &[2, 2, 2])),
             ("d", tensor(ElementType::I64, &[2, 2, 2])),
         ]);
-        let type_of = |n: &str| types.get(n);
+        let type_of = |id: &IdentifierExpr| types.get(id.name.as_ref());
         let as_elements = |x: &str, y: &str, written: &str| {
             equal_tensors_as_elements(&equal(name(x), name(y)), written, &type_of)
         };
@@ -600,7 +687,7 @@ mod tests {
             ("c", tensor(ElementType::I64, &[4])),
             ("e", tensor(ElementType::I64, &[4])),
         ]);
-        let type_of = |n: &str| types.get(n);
+        let type_of = |id: &IdentifierExpr| types.get(id.name.as_ref());
         let r_is = |x: &str| equal(name("r"), name(x));
         // `if x > 3 { r = c; } else if x > 1 { r = e; }` after `let mut r = a;`.
         let chain = logical(
@@ -647,7 +734,7 @@ mod tests {
             ("f", tensor(ElementType::F32, &[4])),
             ("g", tensor(ElementType::F32, &[4])),
         ]);
-        let type_of = |n: &str| types.get(n);
+        let type_of = |id: &IdentifierExpr| types.get(id.name.as_ref());
         let is = |x: &str, y: &str| equal(name(x), name(y));
         let or = |x: Expr, y: Expr| logical(x, LogicalOp::Or, y);
         let as_elements = |fact: &Expr| one_of_any_tensors_as_elements(fact, &type_of);

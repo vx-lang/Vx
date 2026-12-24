@@ -384,26 +384,27 @@ impl<'a> TypeChecker<'a> {
     /// This is what lets a seam be checked with a *value* contract rather than the
     /// coarser visibility one when the producer's payload is known at compile time.
     pub(crate) fn const_value_of(&self, name: &str) -> Option<u64> {
-        let sym = crate::symbol::Symbol::from(name);
-        for env in self.consteval.env.iter().rev() {
-            match env.get(&sym) {
-                // An integer is already exact, so it pins the value field directly.
-                Some(crate::hir::env::Value::Int(i)) => {
-                    return if *i >= 0 { Some(*i as u64) } else { None };
+        match self.known_value(name)? {
+            // An integer is already exact, so it pins the value field directly.
+            crate::hir::env::Value::Int(i) => {
+                if *i >= 0 {
+                    Some(*i as u64)
+                } else {
+                    None
                 }
-                // A float has to be a whole number, and only up to 2^53, past which it may
-                // already be a rounded stand-in for the value the program wrote.
-                Some(crate::hir::env::Value::Number(n)) => {
-                    const F64_EXACT_INT_MAX: f64 = (1u64 << 53) as f64;
-                    if n.fract() == 0.0 && *n >= 0.0 && *n <= F64_EXACT_INT_MAX {
-                        return Some(*n as u64);
-                    }
-                    return None;
-                }
-                _ => {}
             }
+            // A float has to be a whole number, and only up to 2^53, past which it may
+            // already be a rounded stand-in for the value the program wrote.
+            crate::hir::env::Value::Number(n) => {
+                const F64_EXACT_INT_MAX: f64 = (1u64 << 53) as f64;
+                if n.fract() == 0.0 && *n >= 0.0 && *n <= F64_EXACT_INT_MAX {
+                    Some(*n as u64)
+                } else {
+                    None
+                }
+            }
+            _ => None,
         }
-        None
     }
 
     /// Whether `device` can represent `elem` at all, per its `dtypes:` list. E6026.
@@ -2406,7 +2407,7 @@ impl<'a> TypeChecker<'a> {
     /// costs, and how much traffic it moves. Only single hops are recorded -- a staged route is
     /// rewritten into a chain that each record themselves, so recording it whole would count the
     /// same movement twice.
-    fn record_staging_route(&mut self, t: &TransferExpr, edge: &ResolvedEdge) {
+    fn record_staging_route(&mut self, t: &mut TransferExpr, edge: &ResolvedEdge) {
         if self.speculating {
             return;
         }
@@ -2514,6 +2515,12 @@ impl<'a> TypeChecker<'a> {
                 }
             }
         };
+        // The program graph finds this route by its index, and checks that its own function
+        // recorded it.
+        t.route_index = Some(self.traffic.staging_routes.len());
+        self.traffic
+            .route_functions
+            .push(self.current_function.clone());
         self.traffic
             .staging_routes
             .push(crate::report::StagingRoute {
@@ -2620,6 +2627,7 @@ impl<'a> TypeChecker<'a> {
                 shared: false,
                 read_only_source: false,
                 source_borrowed_for_call: false,
+                route_index: None,
                 span: t.span,
             });
         }
@@ -2635,6 +2643,7 @@ impl<'a> TypeChecker<'a> {
             shared: false,
             read_only_source: false,
             source_borrowed_for_call: false,
+            route_index: None,
             span: t.span,
         });
         // Propagate the relaxed marker so each rewritten single-hop transfer is checked with the
@@ -2901,6 +2910,7 @@ impl<'a> TypeChecker<'a> {
                 arrivals,
                 max_registers,
                 split: _,
+                region_index,
             }) => {
                 let spawn_span = *span;
                 let mut actual_top = top.clone();
@@ -3084,6 +3094,7 @@ impl<'a> TypeChecker<'a> {
                     self.device_spawn = Some(spawn_span);
                 }
                 self.set_active_topology(actual_top.clone());
+                self.consteval.code_that_may_not_run_depth += 1;
 
                 *top = actual_top;
 
@@ -3209,6 +3220,7 @@ impl<'a> TypeChecker<'a> {
                             Err(why) => (None, Vec::new(), Some(why)),
                         };
                     let function = self.current_function.clone();
+                    *region_index = Some(self.traffic.spawn_regions.len());
                     self.traffic
                         .spawn_regions
                         .push(crate::report::SpawnRegionTraffic {
@@ -3223,6 +3235,7 @@ impl<'a> TypeChecker<'a> {
                 self.pop_scope();
 
                 self.set_active_topology(prev_top);
+                self.consteval.code_that_may_not_run_depth -= 1;
                 self.device_spawn = prev_device_spawn;
 
                 // The result of a device kernel is located ON that device: return

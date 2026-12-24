@@ -2,9 +2,7 @@
 // reference in `q4.p`, which points at `x1`. The fuzzer found it (seed 3, program 573).
 //
 // RUST: accepts
-// VX: E4003
-// DIFFERS: bug #5191: Vx says the argument borrows `q4`. Rust copies `q4.p` before the `&mut`
-//   borrow of `q4` starts.
+// VX: accepts
 struct R {
   p : &i64,
   n : i64,

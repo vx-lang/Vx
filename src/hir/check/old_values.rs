@@ -6,28 +6,28 @@
 //
 //===----------------------------------------------------------------------===//
 
-use super::raw::{field_path, substitute_field};
+use super::raw::{field_var_path, substitute_field};
 use crate::hir::check_state::Fact;
-use crate::hir::prover::substitute_names;
+use crate::hir::prover::{substitute_names, substitute_vars, Var};
 use crate::symbol::Symbol;
 use crate::syntax::{ElementType, Expr, IdentifierExpr, Span};
 use std::collections::HashMap;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Place {
-    pub root: Symbol,
+    pub root: Var,
     pub fields: Vec<Symbol>,
 }
 
 impl Place {
     pub(crate) fn of(e: &Expr) -> Option<Place> {
-        let (root, fields) = field_path(e)?;
+        let (root, fields) = field_var_path(e)?;
         Some(Place { root, fields })
     }
 
     pub(crate) fn replace_in(&self, e: &Expr, with: &Expr) -> Expr {
         if self.fields.is_empty() {
-            substitute_names(e, &HashMap::from([(self.root.clone(), with.clone())]))
+            substitute_vars(e, &[(self.root.clone(), with.clone())])
         } else {
             substitute_field(e, &self.root, &self.fields, with)
         }
@@ -220,7 +220,7 @@ impl crate::hir::TypeChecker<'_> {
         for clause in &mut ensures {
             let mut places = Vec::new();
             crate::syntax::visit_expr(clause, &mut |e| {
-                if let Some(place) = Place::of(e).filter(|p| p.root.as_ref() == name) {
+                if let Some(place) = Place::of(e).filter(|p| p.root.name.as_ref() == name) {
                     places.push((place, e.clone()));
                 }
             });

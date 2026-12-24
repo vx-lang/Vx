@@ -1,0 +1,27 @@
+// `r` borrows `x`. An `if` branch changes `x` through `bump`, and the same statement reads
+// `*r` after the `if`. Giving `r` a new value on the next line cannot hide that read.
+//
+// RUST: E0502
+// VX: E4003
+fn bump(m : &mut i64) -> void {
+  *m = *m + 1i64;
+}
+
+fn check(c : bool) -> i64 {
+  let mut x = 1i64;
+  let y = 2i64;
+  let mut r = &x;
+  let z = (if c {
+    bump(&mut x);
+    1i64
+  } else {
+    2i64
+  }) + *r;
+  r = &y;
+  return z + *r;
+}
+
+fn main() -> i32 {
+  println!("{}", check(true));
+  return 0;
+}
