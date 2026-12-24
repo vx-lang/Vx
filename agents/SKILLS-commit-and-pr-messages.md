@@ -7,6 +7,22 @@ ______________________________________________________________________
 A reader of `git log` must understand a change in less than a minute. Most readers see only the
 title. Some read the body. Almost no reader reads more than one screen.
 
+## Keep a PR small
+
+A reviewer reads a small PR with care, and only skims a large one. A bug in a large PR is also
+harder to find and to revert. So:
+
+- Make each PR one change: one bug fix, one rule or one feature. A PR that makes the checker
+  accept eight kinds of programs is eight PRs.
+- Keep a PR to about 400 changed lines, with its tests. When a change cannot be smaller, say why
+  in the description.
+- Put a refactor that changes no behavior in its own PR, before the change that needs it. Then the
+  reviewer checks only that nothing changed.
+- Tests that record the current behavior can come first, in their own PR. Then each fix changes
+  the expected results of its own tests only, and its diff shows what it changes.
+- When a PR needs another one that is not merged yet, make a GitHub stack, as `agents/AGENTS.md`
+  says.
+
 ## How a PR becomes a commit on `main`
 
 The repository merges each PR as one squashed commit:
