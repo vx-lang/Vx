@@ -1123,6 +1123,9 @@ impl<'a> TypeChecker<'a> {
         let context = format!("variable '{}'", name);
         let prepared_view = self.prepare_view(expr, ty_ann.as_ref().unwrap_or(&ty), *_is_mut, span);
         let hidden_before = self.consteval.hidden_parameters.len();
+        // The value reads each name before this `let` declares its own: in `let y = y + 1`, the
+        // `y` on the right is the old `y`.
+        let read = self.with_local_ids(crate::syntax::bare_unsafe_value(expr).clone());
         let binding_ty = if let Some(ann) = ty_ann {
             let ty = self.closure_literal_as_value(expr, ann).unwrap_or(ty);
             // `Unknown` is the poison type of an already-reported failure (an unresolved call, a
@@ -1317,7 +1320,7 @@ impl<'a> TypeChecker<'a> {
         // lower a function call, so `let n = raw::extent(src)` would otherwise record
         // an unlowerable fact and every bound written against `n` would be unprovable
         // (Vx#353). An `unsafe` block holding only a value is that value.
-        let value = self.fold_raw_extent(crate::syntax::bare_unsafe_value(expr));
+        let value = self.fold_raw_extent(&read);
         // When this `let` hid a parameter, the value names the parameter by its new name.
         let rename = |e: &Expr| match self.consteval.hidden_parameters.get(hidden_before) {
             Some(hidden) => hidden.with_new_names(e),
@@ -1332,21 +1335,18 @@ impl<'a> TypeChecker<'a> {
             _ => None,
         };
         let value = rename(&value);
-        // In `let y = y + 1`, the `y` on the right is the old variable, and the fact
-        // `y == y + 1` would be false. Each change of a `let mut` ends its facts. Its fact
-        // must be one that the prover can model, so that no new program warns. The `ensures`
-        // facts of a call are always ones that it can model.
+        // Each change of a `let mut` ends its facts. Its fact must be one that the prover can
+        // model, so that no new program warns. The `ensures` facts of a call are always ones that
+        // it can model.
         let recorded = !*_is_mut || crate::hir::prover::is_modelled(&value);
         let a_call = matches!(value, Expr::FunctionCall(_) | Expr::MethodCall(_))
             && !self.calls_a_function_without_invariant(&value);
         // `let x = y` of a struct copies the facts of `y`. A number has the fact `x == y`.
         let struct_copy = match &value {
-            Expr::Identifier(from) if from.name != *name && self.is_a_struct_variable(name) => {
-                Some(hir::prover::Var {
-                    name: from.name.clone(),
-                    local: from.local.or_else(|| self.local_of(&from.name)),
-                })
-            }
+            Expr::Identifier(from) if self.is_a_struct_variable(name) => Some(hir::prover::Var {
+                name: from.name.clone(),
+                local: from.local.or_else(|| self.local_of(&from.name)),
+            }),
             _ => None,
         };
         if matches!(value, Expr::StructInit(_)) {
@@ -1357,7 +1357,7 @@ impl<'a> TypeChecker<'a> {
             });
             let ty = self.lookup(name.as_ref()).map(|(t, _)| t.clone());
             if let Some(ty) = ty {
-                let facts = self.facts_of_a_struct_literal(&place, &ty, &value, name);
+                let facts = self.facts_of_a_struct_literal(&place, &ty, &value);
                 self.add_facts(facts);
                 self.assume_invariants_in_a_literal(&place, &ty, &value);
             }
@@ -1365,7 +1365,7 @@ impl<'a> TypeChecker<'a> {
             self.copy_the_facts_of_a_struct(&from, name);
         } else if let Some(fact) = branch_fact {
             self.add_fact(fact);
-        } else if !crate::hir::check::raw::expr_mentions(&value, name.as_ref()) {
+        } else if crate::hir::check::raw::names_are_visible_in(&value) {
             // A call can change its arguments. Re-evaluating it in a later proof would use
             // their new values, not the values from when the result was returned.
             let changes_an_argument = self.a_call_that_changes_an_argument(&value);
@@ -1387,13 +1387,13 @@ impl<'a> TypeChecker<'a> {
                 let eq_expr = Expr::RelationalOp(RelationalOpExpr {
                     lhs: Box::new(id_expr),
                     op: RelationalOp::Eq,
-                    rhs: Box::new(value),
+                    rhs: Box::new(value.clone()),
                     span: Span::default(),
                     operand_ty: None,
                 });
                 self.add_fact(eq_expr);
             }
-            self.keep_call_result_ensures(name, expr);
+            self.keep_call_result_ensures(name, &value);
         }
         // Each function of the file of a type gives back the invariant of the value it returns.
         if a_call {
@@ -1403,15 +1403,8 @@ impl<'a> TypeChecker<'a> {
 
     /// The facts of the struct literal `value` of type `ty` at `place`: `place.f == e` for each
     /// field `f` of an integer type, when the prover can model `e`. A field that is a struct
-    /// literal gives the facts of its own fields. A value that names `root` gives no fact: in
-    /// `let c = Counter { n : c.n + 1i32, .. }`, the `c` on the right is the earlier `c`.
-    fn facts_of_a_struct_literal(
-        &self,
-        place: &Expr,
-        ty: &Type,
-        value: &Expr,
-        root: &str,
-    ) -> Vec<Expr> {
+    /// literal gives the facts of its own fields.
+    fn facts_of_a_struct_literal(&self, place: &Expr, ty: &Type, value: &Expr) -> Vec<Expr> {
         let Expr::StructInit(si) = value else {
             return Vec::new();
         };
@@ -1435,7 +1428,7 @@ impl<'a> TypeChecker<'a> {
             ));
             let e = crate::syntax::bare_unsafe_value(e);
             if matches!(e, Expr::StructInit(_)) {
-                facts.extend(self.facts_of_a_struct_literal(&member, &field_ty, e, root));
+                facts.extend(self.facts_of_a_struct_literal(&member, &field_ty, e));
                 continue;
             }
             let integer = matches!(field_ty,
@@ -1443,11 +1436,7 @@ impl<'a> TypeChecker<'a> {
             // As in a `let`, a call that can change its arguments gives no fact.
             let changes_an_argument = matches!(e, Expr::FunctionCall(c)
                 if c.args.iter().any(|a| self.call_may_change_argument(a)));
-            if integer
-                && hir::prover::is_modelled(e)
-                && !crate::hir::check::raw::expr_mentions(e, root)
-                && !changes_an_argument
-            {
+            if integer && hir::prover::is_modelled(e) && !changes_an_argument {
                 facts.push(Expr::RelationalOp(RelationalOpExpr {
                     lhs: Box::new(member),
                     op: RelationalOp::Eq,
@@ -2455,7 +2444,10 @@ impl<'a> TypeChecker<'a> {
             // In the order of the names, so that each run gives the same names and queries.
             let mut names: Vec<_> = scope.iter().collect();
             names.sort_by(|a, b| a.0.as_ref().cmp(b.0.as_ref()));
-            for (name, crate::hir::env::ScopeVar { ty: (ty, _), local }) in names {
+            let names = names
+                .into_iter()
+                .flat_map(|(n, v)| v.locals().map(move |l| (n, l)));
+            for (name, (local, ty)) in names {
                 let new_name = format!("$body_{}", body_values.len()).into();
                 let int = |e: &ElementType| e.int_bits().is_some() && *e != ElementType::Bool;
                 body_values.push(match ty {
@@ -2473,7 +2465,7 @@ impl<'a> TypeChecker<'a> {
                 });
                 let var = hir::prover::Var {
                     name: name.clone(),
-                    local: Some(*local),
+                    local: Some(local),
                 };
                 renamed_vars.push((var, new.clone()));
                 renamed.insert(name.clone(), new);
@@ -4411,7 +4403,7 @@ impl<'a> TypeChecker<'a> {
             if !makes_no_value && (ensures || self.return_type_has_invariants()) {
                 let return_facts = match crate::syntax::bare_unsafe_value(expr) {
                     value @ Expr::StructInit(_) => {
-                        self.facts_of_a_struct_literal(&return_ident, return_type, value, "return")
+                        self.facts_of_a_struct_literal(&return_ident, return_type, value)
                     }
                     value if matches!(return_type, Type::Simd(..)) => {
                         self.facts_about_the_lanes(&return_ident, return_type, value)
@@ -7409,6 +7401,7 @@ fn main() -> i32 { return f(9); }";
             crate::hir::env::ScopeVar {
                 ty: i32_type.clone(),
                 local: outer_n,
+                hides: Vec::new(),
             },
         );
         checker
@@ -7426,6 +7419,7 @@ fn main() -> i32 { return f(9); }";
             crate::hir::env::ScopeVar {
                 ty: i32_type,
                 local: inner_n,
+                hides: Vec::new(),
             },
         );
 

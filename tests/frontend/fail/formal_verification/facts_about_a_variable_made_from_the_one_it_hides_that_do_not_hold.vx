@@ -1,0 +1,87 @@
+//===- facts_about_a_variable_made_from_the_one_it_hides_that_do_not_hold.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// A new variable can read the variable that it hides, as in `let x = x + 1`. A fact about the old
+// variable is not a fact about the new one, so the compiler must refuse each proof below.
+// `facts_about_a_variable_made_from_the_one_it_hides.vx` has the proofs that it makes.
+
+fn need_positive(n : i32) -> i32
+requires n > 0 {
+  return n;
+}
+
+// In each `let` below, `x - 1` is `v`, which can be 0.
+fn let_of_itself(v : i32) -> i32
+requires v >= 0 && v < 1000 {
+  let x = v;
+  let x = x + 1;
+  // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:10: this call to 'need_positive' may not meet its precondition
+  return need_positive(x - 1);
+}
+
+fn let_of_itself_in_a_block(v : i32) -> i32
+requires v >= 0 && v < 1000 {
+  let x = v;
+  if v < 5 {
+    let x = x + 1;
+    // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:12: this call to 'need_positive' may not meet its precondition
+    return need_positive(x - 1);
+  }
+  return 1;
+}
+
+fn let_of_a_parameter(x : i32) -> i32
+requires x >= 0 && x < 1000 {
+  let x = x + 1;
+  // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:10: this call to 'need_positive' may not meet its precondition
+  return need_positive(x - 1);
+}
+
+fn let_mut_of_itself(v : i32) -> i32
+requires v >= 0 && v < 1000 {
+  let x = v;
+  let mut x = x + 1;
+  x = x - 1;
+  // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:10: this call to 'need_positive' may not meet its precondition
+  return need_positive(x);
+}
+
+struct Counter {
+  n : i32,
+}
+
+fn struct_literal_of_itself(v : i32) -> i32
+requires v >= 0 && v < 1000 {
+  let c = Counter {
+    n : v
+  };
+  let c = Counter {
+    n : c.n + 1
+  };
+  // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:10: this call to 'need_positive' may not meet its precondition
+  return need_positive(c.n - 1);
+}
+
+// The copy has the `n` of the old `c`, which can be 0.
+fn struct_copy_of_itself(v : i32) -> i32
+requires v >= 0 && v < 1000 {
+  let c = Counter {
+    n : v
+  };
+  if v < 5 {
+    let c = c;
+    // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:12: this call to 'need_positive' may not meet its precondition
+    return need_positive(c.n);
+  }
+  return 1;
+}
+
+fn main() -> i32 {
+  return 0;
+}

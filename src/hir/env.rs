@@ -890,6 +890,17 @@ pub(crate) struct UnrollCandidate {
 pub(crate) struct ScopeVar {
     pub(crate) ty: (Type, Topology),
     pub(crate) local: crate::syntax::LocalId,
+    /// Each earlier variable of this name and scope, which this one hides, with its type. Its
+    /// facts end with the scope, as the facts of this variable do.
+    pub(crate) hides: Vec<(crate::syntax::LocalId, Type)>,
+}
+
+impl ScopeVar {
+    /// Each local of this name in the scope with its type: the hidden ones, then this one.
+    pub(crate) fn locals(&self) -> impl Iterator<Item = (crate::syntax::LocalId, &Type)> {
+        let hidden = self.hides.iter().map(|(l, t)| (*l, t));
+        hidden.chain([(self.local, &self.ty.0)])
+    }
 }
 
 /// What the prover reads of the type of a `$body_N`.
@@ -1323,12 +1334,22 @@ impl<'a> TypeChecker<'a> {
             // integer variable keeps its facts under a new name. Then one pass over the facts
             // ends the other facts about every variable of the scope.
             if !vars.is_empty() {
-                let var = |name: &crate::symbol::Symbol, v: &ScopeVar| crate::hir::prover::Var {
-                    name: name.clone(),
-                    local: Some(v.local),
+                let locals = || {
+                    vars.iter().flat_map(|(name, v)| {
+                        v.locals().map(|(local, ty)| {
+                            let local = Some(local);
+                            (
+                                crate::hir::prover::Var {
+                                    name: name.clone(),
+                                    local,
+                                },
+                                ty,
+                            )
+                        })
+                    })
                 };
-                self.rename_the_integers_of_a_scope(vars.iter().map(|(n, v)| (var(n, v), &v.ty.0)));
-                let ending: Vec<_> = vars.iter().map(|(n, v)| var(n, v)).collect();
+                self.rename_the_integers_of_a_scope(locals());
+                let ending: Vec<_> = locals().map(|(var, _)| var).collect();
                 self.forget_value_facts_about_vars(&ending);
             }
             declared_here = Rc::try_unwrap(vars).map_or_else(
@@ -1680,25 +1701,26 @@ impl<'a> TypeChecker<'a> {
         if let Some(views) = self.borrow.views.last_mut() {
             views.remove(name.as_str());
         }
-        // A variable of an outer scope that this one hides keeps its facts: they name another
-        // local, and the end of this scope shows the variable again. A variable of this scope
-        // can never be named again, so its facts change as at the end of its scope. So do the
-        // facts of this local when the checker checks its binder again.
-        let ended = (self.scopes.last().and_then(|s| s.get(name.as_str())))
-            .map(|v| (v.local, v.ty.0.clone()));
-        for (old, ty) in ended.into_iter().chain([(local, ty.clone())]) {
-            let var = crate::hir::prover::Var {
-                name: name.as_str().into(),
-                local: Some(old),
-            };
-            self.rename_the_integers_of_a_scope([(var.clone(), &ty)]);
-            self.forget_value_facts_about_vars(&[var]);
+        // A variable that this one hides keeps its facts until its scope ends: they name another
+        // local. The facts of this local end when the checker checks its binder again.
+        let var = crate::hir::prover::Var {
+            name: name.as_str().into(),
+            local: Some(local),
+        };
+        self.rename_the_integers_of_a_scope([(var.clone(), &ty)]);
+        self.forget_value_facts_about_vars(&[var]);
+        let mut hides = Vec::new();
+        if let Some(old) = self.scopes.last().and_then(|s| s.get(name.as_str())) {
+            hides = old.hides.clone();
+            if old.local != local {
+                hides.push((old.local, old.ty.0.clone()));
+            }
         }
         self.note_placed_local(&ty, local);
         let current_top = self.active_topology.clone();
         if let Some(scope) = self.scopes.last_mut() {
             let ty = (ty, current_top);
-            Rc::make_mut(scope).insert(name.into(), ScopeVar { ty, local });
+            Rc::make_mut(scope).insert(name.into(), ScopeVar { ty, local, hides });
         }
     }
 
@@ -2950,6 +2972,7 @@ impl<'a> TypeChecker<'a> {
                 let var = ScopeVar {
                     ty: v.ty.clone(),
                     local: func.caller_dimension_local(&name),
+                    hides: Vec::new(),
                 };
                 Rc::make_mut(self.scopes.last_mut().unwrap()).insert(name.clone(), var);
             }
@@ -3855,9 +3878,11 @@ pub(crate) fn type_of_local_in<'s>(
     scopes: &'s [Rc<HashMap<crate::symbol::Symbol, ScopeVar>>],
     id: &IdentifierExpr,
 ) -> Option<&'s Type> {
-    let var = scopes.iter().rev().find_map(|s| {
-        s.get(&id.name)
-            .filter(|v| id.local.is_none_or(|l| v.local == l))
-    })?;
-    Some(&var.ty.0)
+    scopes.iter().rev().find_map(|s| {
+        let v = s.get(&id.name)?;
+        match id.local {
+            None => Some(&v.ty.0),
+            Some(l) => v.locals().find(|(local, _)| *local == l).map(|(_, ty)| ty),
+        }
+    })
 }
