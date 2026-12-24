@@ -1,0 +1,29 @@
+// `keep5` stores `get_p(&W { p : &x })` into `s` and returns `s`, so `*keep5(..)` copies the
+// reference to `x`. Assigning `x` while `c` is still used must fail.
+//
+// RUST: E0506
+// VX: E4009
+struct W {
+  p : &i64,
+}
+
+fn get_p(w : &W) -> &i64 {
+  return w.p;
+}
+
+fn keep5(s : &mut &i64, v : &i64) -> &mut &i64 {
+  *s = v;
+  return s;
+}
+
+fn main() -> i32 {
+  let mut x = 1i64;
+  let z = 5i64;
+  let mut s = &z;
+  let c = *keep5(&mut s, get_p(&W {
+    p : &x
+  }));
+  x = 7i64;
+  println!("{}", *c);
+  return 0;
+}

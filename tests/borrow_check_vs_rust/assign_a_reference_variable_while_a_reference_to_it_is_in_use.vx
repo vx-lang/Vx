@@ -1,0 +1,14 @@
+// `r5` borrows the variable `m4` itself, not what `m4` points at. The program gives `m4` a new
+// value while `r5` is still in use.
+//
+// RUST: E0506
+// VX: E4009
+fn main() -> i32 {
+  let mut x1 = 7i64;
+  let mut x2 = 1i64;
+  let mut m4 = &mut x2;
+  let r5 = &m4;
+  m4 = &mut x1;
+  println!("{}", **r5);
+  return 0;
+}

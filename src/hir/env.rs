@@ -774,6 +774,19 @@ pub struct BorrowRecord {
     /// A borrow that the previous pass of a loop may have left: the block of that loop's body
     /// in the borrow context. `None` for a borrow the checker saw being made.
     pub carried_from: Option<usize>,
+    /// The borrow is of what a reference variable points at, as in `&*m` or `&m.f` with `m` a
+    /// reference. A new value for the variable does not change that place.
+    pub through_reference: bool,
+}
+
+impl BorrowRecord {
+    /// Whether the two records are the same borrow, made at any scope depth or pass.
+    pub fn same_borrow(&self, other: &BorrowRecord) -> bool {
+        self.borrower_name == other.borrower_name
+            && self.path == other.path
+            && self.is_mut == other.is_mut
+            && self.through_reference == other.through_reference
+    }
 }
 
 /// Where the expression currently being checked will store its value, so borrows attach to the
@@ -1602,6 +1615,7 @@ impl<'a> TypeChecker<'a> {
         }
         // Nor do the facts about the old one, such as an outer `y == 1` under `Some(y)`.
         self.forget_value_facts_about(&name);
+        self.note_placed_local(&ty, local);
         let current_top = self.active_topology.clone();
         if let Some(scope) = self.scopes.last_mut() {
             let ty = (ty, current_top);
@@ -2792,6 +2806,8 @@ impl<'a> TypeChecker<'a> {
         // the callee's cumulative check (mis-attributed and then lost to the caller, since that
         // check takes the map). Swap the per-function traffic out, restore it on exit.
         let prev_placements = std::mem::take(&mut self.traffic.memory_placements);
+        // The program graph of the body reads which of its variables hold placed tensors.
+        let prev_placed_locals = std::mem::take(&mut self.traffic.placed_locals);
         // A callee checked from inside a caller's `tasks` block is not in that block.
         let prev_tasks = self.tasks.enter_function();
         let prev_call_sites = std::mem::take(&mut self.traffic.call_sites);
@@ -3109,6 +3125,13 @@ impl<'a> TypeChecker<'a> {
         func.locals = std::mem::replace(&mut self.locals, outer_locals);
         crate::syntax::locals::give_new_ids(func, first_new_local);
         crate::syntax::locals::check_locals(func);
+        // A lowering's body is part of a `transfer`, not a step of the program. The graph is
+        // built also inside a probe, because a generic instance made there is not checked again.
+        if self.traffic.build_program_graphs && self.seam.lowering_edge.is_none() {
+            let graph = self.build_program_graph(func);
+            self.traffic.program_graphs.push(graph);
+        }
+        self.traffic.placed_locals = prev_placed_locals;
         self.consteval.hidden_parameters = prev_hidden_parameters;
         self.scopes.extend(outer_scopes);
         self.borrow.moved_vars.extend(outer_moved);

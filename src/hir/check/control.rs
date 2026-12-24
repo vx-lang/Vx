@@ -2821,6 +2821,7 @@ impl<'a> TypeChecker<'a> {
                                 cap_name.as_ref(),
                                 crate::hir::env::BorrowRecord {
                                     carried_from: None,
+                                    through_reference: false,
                                     is_mut,
                                     scope_depth: self.scopes.len(),
                                     borrower_name: holder.clone(),
