@@ -229,7 +229,7 @@ impl SmtProver {
                 Some(Value::Bits(b)) if b.len() == 1 => b[0].to_string(),
                 _ => continue,
             };
-            values.push((name.to_string(), value));
+            values.push((program_name(name), value));
         }
         values
     }
@@ -729,7 +729,7 @@ impl SmtProver {
                 if ty.is_some() {
                     expect(want, Sort::Int)?;
                 }
-                let name = self.name(&id.name.replace(".", "_"), want)?;
+                let name = self.name(&solver_name(id), want)?;
                 self.add_range(&name, ty);
                 if !id.name.starts_with('$') && &*id.name != "_" {
                     self.program_names.insert(name.clone());
@@ -1150,6 +1150,28 @@ fn rename(text: &str, names: &std::collections::HashMap<String, String>) -> Stri
         out.push_str(&rest[..start]);
         out.push_str(names.get(symbol).map_or(symbol, String::as_str));
         rest = &rest[start + len + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The name of `id` in a query: `x@3` for the local 3, so that two locals of one name are two
+/// names. A name that is not a local keeps its text.
+pub(crate) fn solver_name(id: &IdentifierExpr) -> String {
+    let name = id.name.replace('.', "_");
+    match id.local {
+        Some(local) => format!("{name}@{}", local.0),
+        None => name,
+    }
+}
+
+/// `name` as the program writes it: `p.x` for `p@3.x`.
+fn program_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut rest = name;
+    while let Some(at) = rest.find('@') {
+        out.push_str(&rest[..at]);
+        rest = rest[at + 1..].trim_start_matches(|c: char| c.is_ascii_digit());
     }
     out.push_str(rest);
     out
@@ -2506,6 +2528,17 @@ mod tests {
             )
         );
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_query_names_a_local_with_its_id_and_a_message_without_it() {
+        let mut x = IdentifierExpr::new("x".into(), Span::default());
+        assert_eq!(solver_name(&x), "x");
+        x.local = Some(LocalId(3));
+        assert_eq!(solver_name(&x), "x@3");
+        assert_eq!(program_name("p@3.x"), "p.x");
+        assert_eq!(program_name("a@12[i@4]"), "a[i]");
+        assert_eq!(program_name("$old_2"), "$old_2");
     }
 
     #[test]

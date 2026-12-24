@@ -312,7 +312,7 @@ impl TypeChecker<'_> {
         };
         self.facts_about_a_vec_as_elements(v.as_ref());
         self.pointer_facts.forget(v.as_ref());
-        let old = self.old_values.new_name(&int, &len);
+        let old = self.old_values.new_name(&int, &self.with_local_ids(len));
         let path = ["len".into()];
         self.consteval
             .constraints

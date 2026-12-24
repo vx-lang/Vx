@@ -299,10 +299,10 @@ fn equal_tensors_as_elements<'t>(
     pairs_as_elements(&[(x, y)], type_of)
 }
 
-/// The tensors `x` for which each case of `fact` says `a == x`. The join of an `if` that copies
-/// a tensor in each branch gives such a fact, as `((k > 3) && (a == c)) || (a == b)` does, with
-/// `c` and `b`. `None` when a case does not say it.
-fn one_of(fact: &Expr, a: &str) -> Option<Vec<IdentifierExpr>> {
+/// The pairs `(a, x)` for which each case of `fact` says `a == x`. The join of an `if` that
+/// copies a tensor in each branch gives such a fact, as `((k > 3) && (a == c)) || (a == b)` does,
+/// with `c` and `b`. `None` when a case does not say it.
+fn one_of(fact: &Expr, a: &str) -> Option<Vec<(IdentifierExpr, IdentifierExpr)>> {
     match fact {
         Expr::LogicalOp(l) if l.op == LogicalOp::Or => {
             let mut tensors = one_of(&l.lhs, a)?;
@@ -313,8 +313,12 @@ fn one_of(fact: &Expr, a: &str) -> Option<Vec<IdentifierExpr>> {
             one_of(&l.lhs, a).or_else(|| one_of(&l.rhs, a))
         }
         _ => match equal_names(fact)? {
-            (Expr::Identifier(x), Expr::Identifier(y)) if x.name.as_ref() == a => Some(vec![y]),
-            (Expr::Identifier(x), Expr::Identifier(y)) if y.name.as_ref() == a => Some(vec![x]),
+            (Expr::Identifier(x), Expr::Identifier(y)) if x.name.as_ref() == a => {
+                Some(vec![(x, y)])
+            }
+            (Expr::Identifier(x), Expr::Identifier(y)) if y.name.as_ref() == a => {
+                Some(vec![(y, x)])
+            }
             _ => None,
         },
     }
@@ -330,11 +334,7 @@ pub(crate) fn one_of_tensors_as_elements<'t>(
     if !matches!(fact, Expr::LogicalOp(l) if l.op == LogicalOp::Or) {
         return None;
     }
-    let a = IdentifierExpr::new(a.into(), Span::default());
-    let pairs: Vec<_> = (one_of(fact, a.name.as_ref())?.into_iter())
-        .map(|x| (a.clone(), x))
-        .collect();
-    pairs_as_elements(&pairs, type_of)
+    pairs_as_elements(&one_of(fact, a)?, type_of)
 }
 
 /// As `one_of_tensors_as_elements`, for a name of the first fact `x == y` in `fact`.
@@ -561,8 +561,8 @@ impl crate::hir::TypeChecker<'_> {
                     .map_or_else(|| ended.clone(), Fact::new),
             )
         });
-        self.consteval.add_facts(copies);
-        self.consteval.add_facts(elements_of_one_of);
+        self.add_facts(copies);
+        self.add_facts(elements_of_one_of);
         let value = match &before {
             Some(before) => substitute_names(value, before),
             None => value.clone(),

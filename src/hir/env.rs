@@ -1597,6 +1597,44 @@ impl<'a> TypeChecker<'a> {
         Some(self.scopes.iter().rev().find_map(|s| s.get(name))?.local)
     }
 
+    /// `e` for the prover: each name in it with no ID gets the local that the name is here. A
+    /// name that a closure in `e` declares gets none.
+    pub(crate) fn with_local_ids(&self, mut e: Expr) -> Expr {
+        self.give_local_ids(&mut e, &[]);
+        e
+    }
+
+    fn give_local_ids(&self, e: &mut Expr, declared: &[crate::symbol::Symbol]) {
+        crate::syntax::visit_expr_mut_pruned(e, &mut |e| match e {
+            Expr::Identifier(id) if id.local.is_none() && !declared.contains(&id.name) => {
+                id.local = self.local_of(&id.name);
+                true
+            }
+            Expr::Closure(f) => {
+                let mut inner = declared.to_vec();
+                inner.extend(f.params.iter().map(|(p, _)| p.clone()));
+                self.give_local_ids(&mut f.body, &inner);
+                false
+            }
+            _ => true,
+        });
+    }
+
+    /// Adds one fact for the prover.
+    pub(crate) fn add_fact(&mut self, fact: Expr) {
+        let fact = self.with_local_ids(fact);
+        self.consteval
+            .constraints
+            .push(crate::hir::check_state::Fact::new(fact));
+    }
+
+    /// Adds each fact for the prover.
+    pub(crate) fn add_facts(&mut self, facts: impl IntoIterator<Item = Expr>) {
+        for fact in facts {
+            self.add_fact(fact);
+        }
+    }
+
     /// Declares `name` as the local `local`, which a binder in the body holds.
     pub fn insert_local(&mut self, name: String, ty: Type, local: crate::syntax::LocalId) {
         self.refuse_a_variable_with_an_extent_name(&name);
@@ -2957,7 +2995,7 @@ impl<'a> TypeChecker<'a> {
             .iter()
             .filter(|e| crate::hir::check::atomic_contracts::is_prover_clause(e))
         {
-            self.consteval.add_fact(req.clone());
+            self.add_fact(req.clone());
         }
         let outer_invariant_goals = self.start_invariant_proofs(func);
         let outer_secret_reads = std::mem::take(&mut self.secret_reads);
