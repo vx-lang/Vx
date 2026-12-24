@@ -1053,6 +1053,9 @@ pub struct TypeChecker<'a> {
     /// prover facts end after the call, because its `requires` is proved before it runs.
     /// `true` marks a variable whose pointer value stays: only the memory behind it changes.
     pub(crate) fact_change_frames: Vec<Vec<(String, bool)>>,
+    /// The locals that hold a `&mut` made from a raw pointer, as `r` after
+    /// `let r = unsafe { &mut *p }`. A write through one ends the facts about elements.
+    pub(crate) references_from_raw_pointers: std::collections::HashSet<crate::syntax::LocalId>,
     /// The type and place for each old value that the prover names, such as `$old_N`.
     pub(crate) old_values: crate::hir::check::old_values::OldValues,
     /// The values that the function must give back with their invariant, at each `return`.
@@ -1223,6 +1226,7 @@ impl<'a> TypeChecker<'a> {
             string_literal_lets: vec![Rc::default()],
             changed_vars: std::collections::HashSet::new(),
             fact_change_frames: Vec::new(),
+            references_from_raw_pointers: std::collections::HashSet::new(),
             old_values: crate::hir::check::old_values::OldValues::default(),
             invariant_goals: Vec::new(),
             secret_reads: std::collections::HashSet::new(),
@@ -2836,6 +2840,8 @@ impl<'a> TypeChecker<'a> {
         let prev_proof_cache = self.proof_cache.take();
         let prev_declared_names = std::mem::take(&mut self.declared_names);
         let prev_fact_change_frames = std::mem::take(&mut self.fact_change_frames);
+        let prev_references_from_raw_pointers =
+            std::mem::take(&mut self.references_from_raw_pointers);
         let prev_pointer_state = self.pointer_facts_enter_body();
         self.check_atomic_contract(func);
         self.check_atomic_clause_needed(func);
@@ -3218,6 +3224,7 @@ impl<'a> TypeChecker<'a> {
         self.proof_cache = prev_proof_cache;
         self.declared_names = prev_declared_names;
         self.fact_change_frames = prev_fact_change_frames;
+        self.references_from_raw_pointers = prev_references_from_raw_pointers;
         self.pointer_facts_leave_body(prev_pointer_state);
         self.set_active_topology(prev_top);
         self.borrow.current_params = prev_params;

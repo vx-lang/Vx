@@ -1810,6 +1810,7 @@ impl<'a> TypeChecker<'a> {
             _ => return false,
         };
         matches!(self.check_expr_type_probe(base), Type::Pointer(..))
+            || self.a_place_behind_a_raw_pointer(place, &Default::default())
     }
 
     /// Whether the assignment to `place` in a loop body can write through a raw pointer: a write
@@ -1829,7 +1830,7 @@ impl<'a> TypeChecker<'a> {
         match self.check_expr_type_probe(base) {
             Type::Pointer(..) => true,
             Type::Unknown => self.may_give_a_raw_pointer(base, locals),
-            _ => false,
+            _ => self.a_place_behind_a_raw_pointer(place, locals),
         }
     }
 
@@ -1857,6 +1858,9 @@ impl<'a> TypeChecker<'a> {
         e: &Expr,
         locals: &std::collections::HashMap<crate::symbol::Symbol, bool>,
     ) -> bool {
+        if self.may_give_a_reference_from_a_raw_pointer(e, locals) {
+            return true;
+        }
         // `&x` and `&*x` give what `x` holds.
         let mut e = e;
         while let Expr::Borrow(b) = e {
@@ -1953,10 +1957,14 @@ impl<'a> TypeChecker<'a> {
             let mut changed = false;
             for (name, value) in &declared {
                 let holds = match value {
-                    Declared::Let(Some(ty), _) => {
+                    Declared::Let(Some(ty), value) => {
                         self.type_holds_a_raw_pointer(ty, &mut Default::default())
+                            || self.may_give_a_reference_from_a_raw_pointer(value, &locals)
                     }
                     Declared::Let(None, value) => self.may_give_a_raw_pointer(value, &locals),
+                    Declared::Assignment(value) => {
+                        self.may_give_a_reference_from_a_raw_pointer(value, &locals)
+                    }
                     Declared::LoopVariable(Expr::Range(_)) => false,
                     Declared::LoopVariable(iterable) => {
                         self.may_give_a_raw_pointer(iterable, &locals)
@@ -1970,6 +1978,149 @@ impl<'a> TypeChecker<'a> {
             if !changed {
                 return locals;
             }
+        }
+    }
+
+    /// Whether `e`, or a part of it, can give a `&mut` that points where a raw pointer points, as
+    /// `unsafe { &mut *p }` does. The borrow checker does not tie such a reference to what `p`
+    /// points into, so a write through it can change any element. `locals` is as for
+    /// `a_call_can_write_through_a_raw_pointer`.
+    pub(crate) fn may_give_a_reference_from_a_raw_pointer(
+        &self,
+        e: &Expr,
+        locals: &std::collections::HashMap<crate::symbol::Symbol, bool>,
+    ) -> bool {
+        let mut found = false;
+        crate::syntax::expr::visit_expr(e, &mut |part| {
+            found = found
+                || match part {
+                    Expr::Borrow(b) => {
+                        b.is_mut && self.a_place_behind_a_raw_pointer(&b.expr, locals)
+                    }
+                    Expr::Identifier(id) => self.is_a_reference_from_a_raw_pointer(id),
+                    Expr::FunctionCall(_) | Expr::MethodCall(_) | Expr::IndirectCall(_) => {
+                        self.a_call_gives_a_mut_reference(part)
+                            && (self.a_call_can_write_through_a_raw_pointer(part, locals)
+                                || self.calls_a_closure_with_a_raw_pointer(part, locals))
+                    }
+                    _ => false,
+                };
+        });
+        found
+    }
+
+    /// Whether `call` calls a closure that can hold a raw pointer, as `f()` does after
+    /// `let f = || unsafe { &mut *p }`. The check of the call adds what the closure holds as an
+    /// argument, so before the check the call shows none.
+    fn calls_a_closure_with_a_raw_pointer(
+        &self,
+        call: &Expr,
+        locals: &std::collections::HashMap<crate::symbol::Symbol, bool>,
+    ) -> bool {
+        match call {
+            Expr::FunctionCall(fc) => {
+                locals.get(&fc.name).copied().unwrap_or(false)
+                    || self.lookup(fc.name.as_ref()).is_some_and(|(ty, _)| {
+                        self.type_holds_a_raw_pointer(ty, &mut Default::default())
+                    })
+            }
+            Expr::IndirectCall(ic) => self.may_give_a_raw_pointer(&ic.callee, locals),
+            _ => false,
+        }
+    }
+
+    /// Whether `place` is behind a raw pointer: `*p`, `p[i]` or `(*p).f` with `p` a `*mut`, or a
+    /// place behind a reference made from one.
+    fn a_place_behind_a_raw_pointer(
+        &self,
+        place: &Expr,
+        locals: &std::collections::HashMap<crate::symbol::Symbol, bool>,
+    ) -> bool {
+        let base = match place {
+            Expr::Identifier(id) => {
+                return locals.get(&id.name).copied().unwrap_or(false)
+                    || self.is_a_reference_from_a_raw_pointer(id);
+            }
+            Expr::Dereference(d) => &*d.expr,
+            Expr::IndexAccess(i) => &*i.base,
+            Expr::MemberAccess(m) => &*m.base,
+            _ => return false,
+        };
+        matches!(self.type_of_a_value(base), Type::Pointer(_, _, true))
+            || self.a_place_behind_a_raw_pointer(base, locals)
+    }
+
+    /// Whether the call `call` can give a `&mut`, also inside a struct or an enum. A call whose
+    /// type the checker cannot find before it checks the call, such as a method call, can.
+    fn a_call_gives_a_mut_reference(&self, call: &Expr) -> bool {
+        let ty = match (self.type_of_a_value(call), call) {
+            (Type::Unknown, Expr::FunctionCall(c)) => self.declared_result(c.name.as_ref()),
+            (ty, _) => Some(ty),
+        };
+        ty.is_none_or(|ty| {
+            ty == Type::Unknown || self.can_hold_a_mut_reference(&ty, &mut Default::default())
+        })
+    }
+
+    /// Whether a value of type `ty` can hold a `&mut`, also as an element of a `Vec` or behind
+    /// a raw pointer.
+    fn can_hold_a_mut_reference(
+        &self,
+        ty: &Type,
+        seen: &mut std::collections::HashSet<String>,
+    ) -> bool {
+        match ty {
+            Type::Borrow { is_mut: true, .. } => true,
+            Type::Borrow { inner, .. }
+            | Type::Ref(inner, _)
+            | Type::Pointer(inner, ..)
+            | Type::Pinned(inner, _)
+            | Type::Verified(inner)
+            | Type::Distinct(inner)
+            | Type::DisjointRanges(inner) => self.can_hold_a_mut_reference(inner, seen),
+            Type::Struct(..) | Type::Enum(..) | Type::GenericInstance(..) => {
+                if !seen.insert(ty.to_string()) {
+                    return false;
+                }
+                let Some((name, args)) = ty.nominal_with_args() else {
+                    return false;
+                };
+                (args.iter().chain(&self.declared_part_types(name, args)))
+                    .any(|t| self.can_hold_a_mut_reference(t, seen))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the variable that `id` reads holds a `&mut` made from a raw pointer.
+    fn is_a_reference_from_a_raw_pointer(&self, id: &crate::syntax::expr::IdentifierExpr) -> bool {
+        if self.references_from_raw_pointers.is_empty() {
+            return false;
+        }
+        let local = id.local.or_else(|| self.local_of(id.name.as_ref()));
+        local.is_some_and(|l| self.references_from_raw_pointers.contains(&l))
+    }
+
+    /// After `let name = value`, `name = value`, `for name in value`, a `match` arm that binds
+    /// `name` or a call that can store a value in `name`: marks `name` when it holds a `&mut`
+    /// and the value can give one made from a raw pointer.
+    /// `from_a_raw_pointer` tells about the value, read before the `let` so that `p` in
+    /// `let p = unsafe { &mut *p }` is still the pointer.
+    pub(crate) fn note_a_reference_from_a_raw_pointer(
+        &mut self,
+        name: &crate::symbol::Symbol,
+        local: Option<crate::syntax::LocalId>,
+        from_a_raw_pointer: bool,
+    ) {
+        if !from_a_raw_pointer {
+            return;
+        }
+        let Some(var) = self.scopes.iter().rev().find_map(|s| s.get(name)) else {
+            return;
+        };
+        if self.can_hold_a_mut_reference(&var.ty.0, &mut Default::default()) {
+            self.references_from_raw_pointers
+                .insert(local.unwrap_or(var.local));
         }
     }
 
@@ -2131,8 +2282,44 @@ impl<'a> TypeChecker<'a> {
         if self.a_call_can_write_through_a_raw_pointer(expr, &Default::default()) {
             self.end_the_facts_that_a_raw_pointer_can_change();
         }
+        self.note_references_that_a_call_stores(expr);
         self.keep_ensures_about_changed_arguments(expr);
         ty
+    }
+
+    /// After a call that gets a `&mut` made from a raw pointer, such as `v.push(r)`: marks the
+    /// receiver and each `&mut x` argument, because the call can store the reference in them.
+    fn note_references_that_a_call_stores(&mut self, call: &Expr) {
+        let (receiver, args): (Option<&Expr>, &[Expr]) = match call {
+            Expr::FunctionCall(fc) => (None, &fc.args),
+            Expr::IndirectCall(ic) => (None, &ic.args),
+            Expr::MethodCall(m) => (Some(&m.base), &m.args),
+            _ => return,
+        };
+        let parts = || receiver.into_iter().chain(args);
+        if !parts().any(|a| self.may_give_a_reference_from_a_raw_pointer(a, &Default::default())) {
+            return;
+        }
+        let stores: Vec<_> = parts()
+            .filter_map(|a| match a {
+                Expr::Borrow(b) if b.is_mut => Some(&*b.expr),
+                Expr::Borrow(_) => None,
+                _ if receiver.is_some_and(|r| std::ptr::eq(r, a)) => Some(a),
+                _ => None,
+            })
+            .filter_map(|mut place| {
+                while let Expr::MemberAccess(m) = place {
+                    place = &m.base;
+                }
+                match place {
+                    Expr::Identifier(id) => Some((id.name.clone(), id.local)),
+                    _ => None,
+                }
+            })
+            .collect();
+        for (name, local) in stores {
+            self.note_a_reference_from_a_raw_pointer(&name, local, true);
+        }
     }
 
     /// Whether `arg` is a field, such as `v.data`, that holds a raw pointer, of a variable that
@@ -2604,6 +2791,9 @@ enum Declared<'a> {
     Let(Option<&'a Type>, &'a Expr),
     /// `for x in iterable`.
     LoopVariable(&'a Expr),
+    /// `x = value` for a variable from outside the body, which can make `x` a `&mut` made from a
+    /// raw pointer.
+    Assignment(&'a Expr),
 }
 
 /// The variables that `let`s and `for` loops declare in `body`, also in its blocks.
@@ -2622,6 +2812,11 @@ fn variables_of_a_body<'a>(
                     own(&l.body, out);
                 }
                 Statement::Loop(l) => own(&l.body, out),
+                Statement::Assign(a) => {
+                    if let Expr::Identifier(id) = &a.lhs {
+                        out.push((id.name.clone(), Declared::Assignment(&a.rhs)));
+                    }
+                }
                 _ => {}
             }
         }

@@ -2000,6 +2000,8 @@ impl<'a> TypeChecker<'a> {
                 });
                 self.borrow.scrutinee_binds_nothing = outer_binds_nothing;
                 self.check_frame_escape_of_branch_head(match_expr);
+                let from_a_raw_pointer =
+                    self.may_give_a_reference_from_a_raw_pointer(match_expr, &Default::default());
                 let scrutinee_borrows: Vec<_> = if self.speculating {
                     Vec::new()
                 } else {
@@ -2148,6 +2150,14 @@ impl<'a> TypeChecker<'a> {
                         // `match *p` takes nothing: through a reference the move is refused
                         // (E4008), and through a raw pointer the value stays with its owner.
                         takes_value = matches!(**match_expr, Expr::Identifier(_));
+                    }
+                    if from_a_raw_pointer {
+                        let mut bound = Vec::new();
+                        pattern_names(&arm.pattern, &mut bound);
+                        for name in &bound {
+                            let local = self.local_of(name.as_ref());
+                            self.note_a_reference_from_a_raw_pointer(name, local, true);
+                        }
                     }
                     if !*binds_references {
                         self.hold_what_the_matched_value_holds(
