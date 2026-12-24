@@ -149,7 +149,9 @@ impl std::ops::Deref for Fact {
 impl PartialEq for Fact {
     /// Two copies of a list hold the same shared facts, so most comparisons end at the pointer.
     fn eq(&self, other: &Self) -> bool {
-        std::sync::Arc::ptr_eq(&self.0, &other.0) || self.0.expr == other.0.expr
+        // `==` of two names does not compare their locals, so the variables do.
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+            || (self.0.expr == other.0.expr && self.0.vars == other.0.vars)
     }
 }
 

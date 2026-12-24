@@ -5032,7 +5032,7 @@ impl<'a> TypeChecker<'a> {
         let (ty, ranged) = if n == "return" {
             (self.current_return_type.clone()?, false)
         } else {
-            let ty = self.lookup(n)?.0.clone();
+            let ty = self.type_of_local(id)?.clone();
             // An extent name is never hidden: no variable can have its name.
             let ranged = self.is_a_parameter_that_nothing_hides(&id.name)
                 || self.extent_homes.contains_key(n);
@@ -5120,11 +5120,11 @@ impl<'a> TypeChecker<'a> {
                     .equal_names
                     .extend(crate::hir::check::range_quantifiers::equal_names(&fact));
                 // `(r == a) || (r == c)` about tensors: each element of `r` is that of `a` or `c`.
-                let type_of_name = |name: &str| self.lookup(name).map(|(t, _)| t);
+                let type_of_local = |id: &IdentifierExpr| self.type_of_local(id);
                 if let Some(range) =
                     crate::hir::check::element_writes::one_of_any_tensors_as_elements(
                         &fact,
-                        &type_of_name,
+                        &type_of_local,
                     )
                 {
                     work.push(range);

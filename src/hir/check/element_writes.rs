@@ -287,7 +287,7 @@ fn is_a_plain_index(e: &Expr) -> bool {
 fn equal_tensors_as_elements<'t>(
     fact: &Expr,
     a: &str,
-    type_of: &dyn Fn(&str) -> Option<&'t Type>,
+    type_of: &dyn Fn(&IdentifierExpr) -> Option<&'t Type>,
 ) -> Option<Expr> {
     let (Expr::Identifier(x), Expr::Identifier(y)) = equal_names(fact)? else {
         return None;
@@ -328,7 +328,7 @@ fn one_of(fact: &Expr, a: &str) -> Option<Vec<(IdentifierExpr, IdentifierExpr)>>
 pub(crate) fn one_of_tensors_as_elements<'t>(
     fact: &Expr,
     a: &str,
-    type_of: &dyn Fn(&str) -> Option<&'t Type>,
+    type_of: &dyn Fn(&IdentifierExpr) -> Option<&'t Type>,
 ) -> Option<Expr> {
     if !matches!(fact, Expr::LogicalOp(l) if l.op == LogicalOp::Or) {
         return None;
@@ -339,7 +339,7 @@ pub(crate) fn one_of_tensors_as_elements<'t>(
 /// As `one_of_tensors_as_elements`, for a name of the first fact `x == y` in `fact`.
 pub(crate) fn one_of_any_tensors_as_elements<'t>(
     fact: &Expr,
-    type_of: &dyn Fn(&str) -> Option<&'t Type>,
+    type_of: &dyn Fn(&IdentifierExpr) -> Option<&'t Type>,
 ) -> Option<Expr> {
     fn first_equal_names(fact: &Expr) -> Option<(Expr, Expr)> {
         match fact {
@@ -362,9 +362,9 @@ pub(crate) fn one_of_any_tensors_as_elements<'t>(
 /// shape of numbers.
 fn pairs_as_elements<'t>(
     pairs: &[(IdentifierExpr, IdentifierExpr)],
-    type_of: &dyn Fn(&str) -> Option<&'t Type>,
+    type_of: &dyn Fn(&IdentifierExpr) -> Option<&'t Type>,
 ) -> Option<Expr> {
-    let shape = |name: &str| match type_of(name)? {
+    let shape = |tensor: &IdentifierExpr| match type_of(tensor)? {
         Type::Tensor(element, dims, _) if element.int_bits().is_some() => {
             let lengths = dims.iter().map(|d| match d.as_static()? {
                 Expr::Number(n) => n.value.parse::<i64>().ok(),
@@ -375,14 +375,14 @@ fn pairs_as_elements<'t>(
         _ => None,
     };
     let (first, _) = pairs.first()?;
-    let (element, lengths) = shape(first.name.as_ref())?;
+    let (element, lengths) = shape(first)?;
     // A proof writes a range out two levels deep, so a third would give no fact.
     if lengths.len() > 2 {
         return None;
     }
     for (x, y) in pairs {
         for tensor in [x, y] {
-            if shape(tensor.name.as_ref())? != (element, lengths.clone()) {
+            if shape(tensor)? != (element, lengths.clone()) {
                 return None;
             }
         }
@@ -526,13 +526,7 @@ impl crate::hir::TypeChecker<'_> {
         let mut elements_of_one_of = Vec::new();
         let ended = Fact::new(no_fact());
         let scopes = &self.scopes;
-        let type_of = |name: &str| {
-            scopes
-                .iter()
-                .rev()
-                .find_map(|s| s.get(name))
-                .map(|v| &v.ty.0)
-        };
+        let type_of = |id: &IdentifierExpr| crate::hir::env::type_of_local_in(scopes, id);
         self.consteval.constraints.rewrite_naming(a, |fact| {
             if !fact.mentions_var(&var) {
                 return None;
@@ -613,7 +607,7 @@ mod tests {
             ("m", tensor(ElementType::I64, &[2, 3])),
             ("n", tensor(ElementType::I64, &[2, 3])),
         ]);
-        let type_of = |n: &str| types.get(n);
+        let type_of = |id: &IdentifierExpr| types.get(id.name.as_ref());
         let as_elements =
             |x: &str, y: &str| equal_tensors_as_elements(&equal(name(x), name(y)), x, &type_of);
         let fact = as_elements("r", "t").expect("two tensors of one shape");
@@ -656,7 +650,7 @@ mod tests {
             ("c", tensor(ElementType::I64, &[2, 2, 2])),
             ("d", tensor(ElementType::I64, &[2, 2, 2])),
         ]);
-        let type_of = |n: &str| types.get(n);
+        let type_of = |id: &IdentifierExpr| types.get(id.name.as_ref());
         let as_elements = |x: &str, y: &str, written: &str| {
             equal_tensors_as_elements(&equal(name(x), name(y)), written, &type_of)
         };
@@ -693,7 +687,7 @@ mod tests {
             ("c", tensor(ElementType::I64, &[4])),
             ("e", tensor(ElementType::I64, &[4])),
         ]);
-        let type_of = |n: &str| types.get(n);
+        let type_of = |id: &IdentifierExpr| types.get(id.name.as_ref());
         let r_is = |x: &str| equal(name("r"), name(x));
         // `if x > 3 { r = c; } else if x > 1 { r = e; }` after `let mut r = a;`.
         let chain = logical(
@@ -740,7 +734,7 @@ mod tests {
             ("f", tensor(ElementType::F32, &[4])),
             ("g", tensor(ElementType::F32, &[4])),
         ]);
-        let type_of = |n: &str| types.get(n);
+        let type_of = |id: &IdentifierExpr| types.get(id.name.as_ref());
         let is = |x: &str, y: &str| equal(name(x), name(y));
         let or = |x: Expr, y: Expr| logical(x, LogicalOp::Or, y);
         let as_elements = |fact: &Expr| one_of_any_tensors_as_elements(fact, &type_of);

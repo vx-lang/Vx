@@ -1922,7 +1922,7 @@ fn substitute_by(e: &Expr, with: &dyn Fn(&IdentifierExpr) -> Option<Expr>) -> Ex
 pub(crate) fn value_key(e: &Expr) -> Option<String> {
     Some(match e {
         Expr::Number(n) => format!("{}:{:?}", n.value, n.ty),
-        Expr::Identifier(id) => id.name.to_string(),
+        Expr::Identifier(id) => solver_name(id),
         Expr::BinaryOp(b) => format!(
             "({:?} {:?} {} {})",
             b.op,
