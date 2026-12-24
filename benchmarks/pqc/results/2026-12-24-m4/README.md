@@ -14,7 +14,7 @@ What all programs share:
 | --- | --- |
 | Machine | Apple M4, 4 performance and 6 efficiency cores, 32 GB, macOS 27.0.1 (26A434) |
 | Work | `keygen`: ML-KEM.KeyGen_internal. `encaps`: the check of the encapsulation key, then ML-KEM.Encaps_internal. `decaps`: the check of the decapsulation key, then ML-KEM.Decaps_internal |
-| Inputs | d, z and m are the first 96 bytes of SHAKE128 of no bytes, in every run. All programs gave the same shared secrets and ciphertexts |
+| Inputs | d, z and m are the first 96 bytes of SHAKE128 of no bytes, in every run. All six programs gave the same shared secret and the same first 16 bytes of the ciphertext |
 | Timing | for each operation, 200 runs to warm up, then batches of 50 runs until 0.5 s passed. The time is the total over the number of runs, from the monotonic clock |
 | Rounds | 5. Each round starts one program later in the list, and odd rounds go backwards |
 | Load | a run started when the 1-minute load average was below 2.5. It was 1.96 to 2.41, from other sessions on the Mac |
@@ -25,12 +25,12 @@ What differs:
 
 | Program | Code | Build |
 | --- | --- | --- |
-| `vx` | `vx_pqc::ml_kem` at 98fd42b6b, scalar Vx code. LLVM vectorizes some loops | vxc 0.0.7, a debug build of the compiler, `-O2`, `-mcpu=native`, bounds checks on (the default) |
+| `vx` | `vx_pqc::ml_kem` at 98fd42b6b, scalar Vx code. LLVM vectorizes some loops | vxc 0.0.7, a debug build of the compiler, `-O2`, for the host CPU (the default), bounds checks on (the default) |
 | `vx-no-bounds-checks` | the same | the same, with `-fno-bounds-checks` |
-| `libcrux` | libcrux-ml-kem 0.0.13, Neon code that it picks at run time | rustc 1.95.0, `--release` |
-| `libcrux-portable` | the same crate, its `portable` module | the same |
+| `libcrux` | libcrux-ml-kem 0.0.13, Neon code that it picks at run time. Its Keccak runs two states at once with the SHA-3 instructions | rustc 1.95.0, `--release`, for the Apple M1 (rustc's default) |
+| `libcrux-portable` | the same crate, its `portable` module, with scalar Keccak | the same |
 | `mlkem-native` | mlkem-native v2.1.0 (4d69d6b0), AArch64 assembly for the arithmetic, the SHA-3 instructions for Keccak | Apple clang 21.0.0, `make lib OPT=1 AUTO=1`: `-O3 -march=armv8.4-a+sha3` |
-| `mlkem-native-c` | the same, C only | `make lib OPT=0 AUTO=1`: `-O3` |
+| `mlkem-native-c` | the same, C only, with scalar Keccak | `make lib OPT=0 AUTO=1`: the same flags |
 
 `run.sh` builds the harness of mlkem-native with `cc -O3 -std=c99`. `env.txt` lists the versions.
 
@@ -72,8 +72,8 @@ program with bounds checks was faster.
 
 ## Where the time of Vx goes
 
-`sample` took 2,623 samples of the `vx` program over 10 s, across all its operations. The shares
-of the samples:
+`sample` profiled one run of the `vx` program, in about 2,600 samples. It started about one second
+after the program, so it missed ML-KEM-512 key generation and encapsulation. The shares of the samples:
 
 | Part | Share |
 | --- | ---: |
@@ -85,8 +85,10 @@ of the samples:
 | SamplePolyCBD | 3% |
 | the rest | 10% |
 
-Keccak takes half the time. mlkem-native uses the SHA-3 instructions of the M4 for it, and libcrux
-uses Neon code. `vx_pqc` has a SIMD NTT, but it was only 1.06× faster than the scalar NTT, and
+Keccak takes half the time. libcrux's Neon code and mlkem-native's assembly run it with the SHA-3
+instructions of the M4, on up to two states at once. Vx, libcrux-portable and mlkem-native-c run
+scalar Keccak. mlkem-native-c was still about 1.5× faster than Vx. An NTT whose first four layers work on
+`<16 x i16>` vectors, with proved contracts, was only 1.06× faster than the scalar NTT, which LLVM vectorizes (#5726). So
 `ml_kem.vx` uses the scalar one.
 
 ## Limits
@@ -96,7 +98,9 @@ uses Neon code. `vx_pqc` has a SIMD NTT, but it was only 1.06× faster than the 
 - The times come from the clock, not from cycle counters.
 - The measurement does not cover memory use, stack use or code size.
 - It does not check constant time.
-- vxc is a debug build of the compiler. I did not compare its code with that of a release build.
+- vxc is a debug build of the compiler. Later, a release build from the same source gave the same
+  machine code (`otool -t`). The program calls `libvx_std_core`, also a debug build, only to print
+  and to read the clock once every 50 runs.
 - Other sessions kept the load near 2 during the runs.
 
 ## Commands
@@ -109,4 +113,4 @@ VXC=target/debug/vxc MLKEM_NATIVE=$HOME/go/mlkem-native-2.1.0 IDLE_LOAD=2.5 \
 python3 benchmarks/pqc/summarize.py benchmarks/pqc/results/2026-12-24-m4
 ```
 
-For the profile, the same `vx` program ran alone, and `sample <pid> 10` sampled it.
+For the profile, the same `vx` program ran alone, and `sample <pid> 10` sampled it until it ended.
