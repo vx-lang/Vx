@@ -336,11 +336,6 @@ fn names_a_mut_pointer(params: &Params, p: &Expr) -> bool {
 /// A `let` of a loop body: its name, its written type and its value.
 type BodyLet = (String, Option<Type>, Expr);
 
-/// Whether `body` declares a variable named `name`, at any depth.
-pub(crate) fn body_declares(body: &[Statement], name: &str) -> bool {
-    declarations_of_a_body(body).0.contains_key(name)
-}
-
 /// The variables that `body` declares at any depth, with the number of declarations of each:
 /// each `let`, the variable of each `for`, each name that a pattern binds and each parameter of a
 /// closure. Also each `let`.
