@@ -1,0 +1,44 @@
+//===- a_gpu_kernel_reads_scalar_locals_by_value.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A GPU region reads a mutable scalar and a scalar that a function borrowed.
+// The host stores both in stack slots. The kernel must receive their values,
+// not the addresses of the stack slots.
+//
+// RUN: vxc %s --legacy-codegen --action emit-llvm 2>&1 | FileCheck %s --check-prefix=LEGACY
+// RUN: vxc %s --action emit-llvm 2>&1 | FileCheck %s --check-prefix=FLAT
+
+fn read(p : &i32) -> i32 {
+  return *p;
+}
+
+fn fill_rows(lo : i32, hi : i32, c : bool, out : &mut Tensor<i32, [8], Memory::GPU_HBM>) -> void {
+  let t = if c {
+    5
+  } else {
+    7
+  };
+  let mut total = 0;
+  for k in 0..2 {
+    total += read(&k) + read(&t);
+  }
+  spawn on(Topology::GPU) {
+    for r in lo..hi {
+      out[r] = t + total + r;
+    }
+  }
+  return;
+}
+
+fn main() -> i32 {
+  let mut out = transfer(Tensor<i32, [8]>::new(), Memory::GPU_HBM);
+  fill_rows(0, 8, true, &mut out);
+  return 0;
+}
+
+// LEGACY: llvm.func hidden @vx_npu_kernel_0(%arg0: i32, %arg1: i32, %arg2: !llvm.ptr<1>, %arg3: !llvm.ptr<1>, %arg4: i64, %arg5: i64, %arg6: i64, %arg7: i32, %arg8: i32)
+// FLAT: llvm.func hidden @vx_npu_kernel_0(%arg0: i32, %arg1: i32, %arg2: !llvm.ptr, %arg3: !llvm.ptr, %arg4: i64, %arg5: i64, %arg6: i64, %arg7: i32, %arg8: i32)
