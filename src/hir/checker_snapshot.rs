@@ -395,7 +395,6 @@ pub(crate) struct CheckerSnapshot {
     used_vars: TrackedSetSnapshot<crate::symbol::Symbol>,
     declared_vars: ListSnapshot<(crate::symbol::Symbol, crate::syntax::Span)>,
     declared_names: TrackedSetSnapshot<crate::symbol::Symbol>,
-    proof_cache: Option<super::stmt::ProofCache>,
     declared_mut_vars: ListSnapshot<(crate::symbol::Symbol, crate::syntax::Span)>,
     literal_typed_lets: Vec<std::rc::Rc<HashSet<String>>>,
     string_literal_lets: Vec<std::rc::Rc<HashMap<String, usize>>>,
@@ -499,7 +498,8 @@ impl<'a> TypeChecker<'a> {
             used_vars,
             declared_vars,
             declared_names,
-            proof_cache,
+            // The proof cache stays with the checker. `restore` marks its types to check again.
+            proof_cache: _,
             declared_mut_vars,
             literal_typed_lets,
             string_literal_lets,
@@ -589,7 +589,6 @@ impl<'a> TypeChecker<'a> {
             used_vars: used_vars.snapshot(before.map(|b| &b.used_vars)),
             declared_vars: ListSnapshot::capture(declared_vars, before.map(|b| &b.declared_vars)),
             declared_names: declared_names.snapshot(before.map(|b| &b.declared_names)),
-            proof_cache: proof_cache.clone(),
             declared_mut_vars: ListSnapshot::capture(
                 declared_mut_vars,
                 before.map(|b| &b.declared_mut_vars),
@@ -674,7 +673,6 @@ impl<'a> TypeChecker<'a> {
             used_vars,
             declared_vars,
             declared_names,
-            proof_cache,
             declared_mut_vars,
             literal_typed_lets,
             string_literal_lets,
@@ -752,7 +750,6 @@ impl<'a> TypeChecker<'a> {
         self.used_vars.restore(used_vars);
         declared_vars.restore(&mut self.declared_vars);
         self.declared_names.restore(declared_names);
-        self.proof_cache = proof_cache;
         declared_mut_vars.restore(&mut self.declared_mut_vars);
         self.literal_typed_lets = literal_typed_lets;
         self.string_literal_lets = string_literal_lets;
@@ -783,6 +780,11 @@ impl<'a> TypeChecker<'a> {
         self.block_register_tiles = block_register_tiles;
         self.across_register_indices = across_register_indices;
         self.seam.solver = solver;
+        // The scopes, the parameters and the old values may differ from those that the proof
+        // cache read.
+        if let Some(cache) = &mut self.proof_cache {
+            cache.mark_all_types_dirty();
+        }
     }
 }
 

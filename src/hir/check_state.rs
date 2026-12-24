@@ -991,6 +991,14 @@ impl<K> Default for TrackedSet<K> {
 }
 
 impl<K> TrackedSet<K> {
+    pub fn len(&self) -> usize {
+        self.set.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.set.is_empty()
+    }
+
     pub fn contains<Q>(&self, key: &Q) -> bool
     where
         K: std::borrow::Borrow<Q> + Eq + std::hash::Hash,

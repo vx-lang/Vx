@@ -12,11 +12,16 @@
 // copies of a chunk compare equal at the pointer. Each chunk also keeps the names in its facts,
 // so a search for the facts about one variable skips the chunks that do not name it.
 //
+// Each list also has a lineage, so that two lists can tell how many first facts they share
+// without a walk over the facts. See `Lineage`.
+//
 //===----------------------------------------------------------------------===//
 
 use crate::hir::check_state::Fact;
 use crate::symbol::Symbol;
 use rustc_hash::FxHashMap;
+use std::cell::Cell;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 /// The number of facts in each chunk but the last one.
@@ -86,12 +91,56 @@ impl Chunk {
     }
 }
 
+/// The number of earlier lineages that a lineage remembers.
+const ANCESTORS: usize = 4;
+
+/// A sequence of facts that each list of the lineage is a prefix of. A list of length `len` holds
+/// the first `len` facts of the sequence. The sequence has `high_water` facts, and its first
+/// `high_water` facts never change: a `push` past them only adds a fact. So a `push` at a shorter
+/// length, or any other change, moves the list to a new lineage.
+struct Lineage {
+    high_water: Cell<usize>,
+    /// Up to `ANCESTORS` earlier lineages `(weak, len)`: the first `len` facts of this lineage are
+    /// the first `len` facts of that lineage. Keeping a `Weak` handle reserves its allocation
+    /// address while referenced, so pointer identity never collides across reallocations.
+    ancestors: [Option<(Weak<Lineage>, usize)>; ANCESTORS],
+}
+
+impl Lineage {
+    fn new(high_water: usize, ancestors: [Option<(Weak<Lineage>, usize)>; ANCESTORS]) -> Self {
+        Lineage {
+            high_water: Cell::new(high_water),
+            ancestors,
+        }
+    }
+
+    /// The number of first facts that this lineage shares with the lineage at `target`, as far as
+    /// it knows.
+    fn shared_with_ptr(&self, target: *const Lineage) -> Option<usize> {
+        if std::ptr::eq(self, target) {
+            return Some(usize::MAX);
+        }
+        self.ancestors
+            .iter()
+            .flatten()
+            .find(|(weak, _)| std::ptr::eq(weak.as_ptr(), target))
+            .map(|(_, len)| *len)
+    }
+}
+
+impl Default for Lineage {
+    fn default() -> Self {
+        Lineage::new(0, [const { None }; ANCESTORS])
+    }
+}
+
 /// The prover's facts, in order. See the top of this file.
 #[derive(Clone, Default)]
 pub struct FactList {
     /// Each chunk but the last one holds `CHUNK` facts.
     chunks: Vec<Arc<Chunk>>,
     len: usize,
+    lineage: Rc<Lineage>,
 }
 
 impl FactList {
@@ -104,6 +153,11 @@ impl FactList {
     }
 
     pub fn push(&mut self, fact: Fact) {
+        if self.lineage.high_water.get() == self.len {
+            self.lineage.high_water.set(self.len + 1);
+        } else {
+            self.fork_at(self.len, self.len + 1);
+        }
         if self.len.is_multiple_of(CHUNK) {
             self.chunks.push(Arc::new(Chunk {
                 facts: Vec::with_capacity(CHUNK),
@@ -126,6 +180,146 @@ impl FactList {
     pub fn set(&mut self, at: usize, fact: Fact) {
         assert!(at < self.len, "a fact at {at} of {}", self.len);
         Arc::make_mut(&mut self.chunks[at / CHUNK]).replace(at % CHUNK, fact);
+        self.fork_at(at, self.len);
+    }
+
+    /// Moves the list to a new lineage whose sequence is the list. Only the first `valid_prefix`
+    /// facts are still the facts of the old lineage.
+    fn fork_at(&mut self, valid_prefix: usize, high_water: usize) {
+        let old = &self.lineage;
+        let mut ancestors: [Option<(Weak<Lineage>, usize)>; ANCESTORS] =
+            [const { None }; ANCESTORS];
+        ancestors[0] = Some((Rc::downgrade(old), valid_prefix));
+        for (slot, anc) in ancestors[1..].iter_mut().zip(&old.ancestors) {
+            if let Some((weak, len)) = anc {
+                *slot = Some((weak.clone(), (*len).min(valid_prefix)));
+            }
+        }
+        self.lineage = Rc::new(Lineage::new(high_water, ancestors));
+    }
+
+    /// A number `k` such that the first `k` facts of `self` and of `other` are equal. It is
+    /// often the whole shared prefix, but it can be less. Two lists of one lineage, or of
+    /// lineages that remember each other, give it without a walk over the facts.
+    pub fn shared_prefix_len(&self, other: &FactList) -> usize {
+        if let Some(known) = self.shared_prefix_by_lineage(other) {
+            return known;
+        }
+        // No lineage in common: compare the facts. A shared chunk compares equal at its pointer.
+        let shorter = self.len.min(other.len);
+        let mut at = 0;
+        for (x, y) in self.chunks.iter().zip(&other.chunks) {
+            let same = match Arc::ptr_eq(x, y) {
+                true => x.facts.len(),
+                false => (x.facts.iter().zip(&y.facts))
+                    .take_while(|(f, g)| f == g)
+                    .count(),
+            };
+            at += same;
+            // Each chunk but the last one is full.
+            if same < CHUNK {
+                break;
+            }
+        }
+        at.min(shorter)
+    }
+
+    /// `shared_prefix_len` from the lineages alone, when the two lists have a lineage in common.
+    fn shared_prefix_by_lineage(&self, other: &FactList) -> Option<usize> {
+        let (a, b) = (&self.lineage, &other.lineage);
+        let known = a
+            .shared_with_ptr(Rc::as_ptr(b))
+            .or_else(|| b.shared_with_ptr(Rc::as_ptr(a)))
+            .or_else(|| {
+                a.ancestors
+                    .iter()
+                    .flatten()
+                    .filter_map(|(weak, len)| Some((*len).min(b.shared_with_ptr(weak.as_ptr())?)))
+                    .max()
+            })?;
+        Some(known.min(self.len).min(other.len))
+    }
+
+    /// Whether `self` and `other` currently share one lineage.
+    pub fn same_lineage(&self, other: &FactList) -> bool {
+        Rc::ptr_eq(&self.lineage, &other.lineage)
+    }
+
+    /// Brings `self` to `src`, keeping the full chunks inside the first `keep` facts that the two
+    /// lists already share.
+    pub fn sync_from(&mut self, src: &FactList, keep: usize) {
+        assert!(keep <= self.len && keep <= src.len);
+        let shared_full_chunks = keep / CHUNK;
+        self.chunks.truncate(shared_full_chunks);
+        self.chunks
+            .extend(src.chunks[shared_full_chunks..].iter().cloned());
+        self.len = src.len;
+        self.lineage = src.lineage.clone();
+    }
+
+    /// The names in `candidates` that at least one fact names. Uses chunk name tables for facts
+    /// with a name list and walks expressions only for facts without one.
+    pub fn names_present(
+        &self,
+        candidates: &std::collections::HashSet<String>,
+    ) -> std::collections::HashSet<String> {
+        let mut found = std::collections::HashSet::new();
+        if candidates.is_empty() || self.chunks.is_empty() {
+            return found;
+        }
+        let mut remaining_set: rustc_hash::FxHashSet<&str> =
+            candidates.iter().map(String::as_str).collect();
+        let mut remaining_list: Vec<&str> = remaining_set.iter().copied().collect();
+        for chunk in &self.chunks {
+            if !chunk.names.is_empty() {
+                if remaining_set.len() <= chunk.names.capacity() {
+                    if remaining_list.len() > 2 * remaining_set.len() {
+                        remaining_list.retain(|name| remaining_set.contains(name));
+                    }
+                    let mut i = 0;
+                    while i < remaining_list.len() {
+                        let name = remaining_list[i];
+                        if !remaining_set.contains(name) {
+                            remaining_list.swap_remove(i);
+                            continue;
+                        }
+                        if chunk.names.contains_key(name) {
+                            found.insert(name.to_owned());
+                            remaining_set.remove(name);
+                            remaining_list.swap_remove(i);
+                        } else {
+                            i += 1;
+                        }
+                    }
+                } else {
+                    for name in chunk.names.keys() {
+                        if remaining_set.remove(name.as_ref()) {
+                            found.insert(name.to_string());
+                        }
+                    }
+                }
+                if remaining_set.is_empty() {
+                    break;
+                }
+            }
+            if chunk.naming_every_variable > 0 {
+                for fact in &chunk.facts {
+                    if fact.vars().is_none() {
+                        crate::syntax::visit_expr(fact, &mut |e| {
+                            if let crate::syntax::Expr::Identifier(id) = e {
+                                if remaining_set.remove(id.name.as_ref()) {
+                                    found.insert(id.name.to_string());
+                                }
+                            }
+                        });
+                        if remaining_set.is_empty() {
+                            return found;
+                        }
+                    }
+                }
+            }
+        }
+        found
     }
 
     pub fn truncate(&mut self, len: usize) {
@@ -149,6 +343,7 @@ impl FactList {
     pub fn clear(&mut self) {
         self.chunks.clear();
         self.len = 0;
+        self.lineage = Rc::default();
     }
 
     /// Removes the facts from `at` on, and gives them back as a new list.
@@ -192,20 +387,25 @@ impl FactList {
         visit: impl Fn(&Chunk) -> bool,
         mut change: impl FnMut(&Fact) -> Option<Fact>,
     ) {
-        for chunk in &mut self.chunks {
+        let mut first_changed = None;
+        for (c, chunk) in self.chunks.iter_mut().enumerate() {
             if !visit(chunk) {
                 continue;
             }
             let changes: Vec<(usize, Fact)> = (chunk.facts.iter().enumerate())
                 .filter_map(|(at, fact)| Some((at, change(fact)?)))
                 .collect();
-            if changes.is_empty() {
+            let Some((first, _)) = changes.first() else {
                 continue;
-            }
+            };
+            first_changed.get_or_insert(c * CHUNK + first);
             let chunk = Arc::make_mut(chunk);
             for (at, fact) in changes {
                 chunk.replace(at, fact);
             }
+        }
+        if let Some(at) = first_changed {
+            self.fork_at(at, self.len);
         }
     }
 
@@ -410,5 +610,228 @@ mod tests {
         prefix.set(CHUNK + 1, about("w"));
         assert!(!facts.starts_with(&prefix));
         assert!(!prefix.starts_with(&facts), "a longer list is no prefix");
+    }
+
+    /// The number of first facts that are equal in `a` and `b`, by a walk over the facts.
+    fn true_shared_prefix(a: &FactList, b: &FactList) -> usize {
+        a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+    }
+
+    /// The prover's cache keeps a copy of the facts, and the checker then changes them as a
+    /// loop, a branch and an assignment do. Each time, the lineages alone give the whole prefix
+    /// that the copy still shares.
+    #[test]
+    fn the_lineage_gives_the_shared_prefix_after_a_loop_a_branch_and_an_assignment() {
+        let mut facts = list(100);
+        let check = |facts: &FactList, cached: &FactList, want: usize| {
+            assert_eq!(true_shared_prefix(facts, cached), want);
+            assert_eq!(facts.shared_prefix_by_lineage(cached), Some(want));
+            assert_eq!(cached.shared_prefix_by_lineage(facts), Some(want));
+        };
+
+        // A loop body adds facts, and its end takes them away and adds the facts after the loop.
+        let before_loop = facts.clone();
+        facts.extend((0..5).map(|i| about(&format!("body{i}"))));
+        let cached = facts.clone();
+        check(&facts, &cached, 105);
+        facts.truncate(before_loop.len());
+        facts.push(about("after the loop"));
+        check(&facts, &cached, 100);
+
+        // Each branch of an `if` adds a fact to its own copy.
+        let cached = facts.clone();
+        let mut then_branch = facts.clone();
+        let mut else_branch = facts.clone();
+        then_branch.push(about("c"));
+        else_branch.push(about("not c"));
+        check(&then_branch, &cached, 101);
+        check(&else_branch, &cached, 101);
+        check(&then_branch, &else_branch, 101);
+
+        // An assignment changes the facts that name the variable.
+        let mut facts = then_branch;
+        let cached = facts.clone();
+        facts.rewrite_naming("v50", |fact| fact.mentions("v50").then(|| about("w")));
+        check(&facts, &cached, 50);
+        facts.set(10, about("w"));
+        check(&facts, &cached, 10);
+
+        // Sibling forks still find their shared prefix through a weak ancestor after the parent
+        // list is dropped.
+        let mut left = facts.clone();
+        let mut right = facts.clone();
+        left.set(40, about("left"));
+        right.set(60, about("right"));
+        drop(facts);
+        drop(cached);
+        check(&left, &right, 40);
+
+        // A rewrite that changes nothing keeps the lineage.
+        let mut facts = left;
+        let cached = facts.clone();
+        facts.rewrite_naming("v20", |_| None);
+        assert!(Rc::ptr_eq(&facts.lineage, &cached.lineage));
+    }
+
+    /// Lists with no lineage in common still compare by their facts.
+    #[test]
+    fn lists_with_no_lineage_in_common_compare_their_facts() {
+        let a = list(2 * CHUNK + 5);
+        let mut b = list(2 * CHUNK + 5);
+        assert_eq!(a.shared_prefix_by_lineage(&b), None);
+        assert_eq!(a.shared_prefix_len(&b), 2 * CHUNK + 5);
+        b.set(CHUNK + 3, about("w"));
+        assert_eq!(a.shared_prefix_len(&b), CHUNK + 3);
+        assert_eq!(a.shared_prefix_len(&FactList::default()), 0);
+    }
+
+    /// A small random number generator, so that each run makes the same changes.
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as usize
+        }
+    }
+
+    /// Random changes to copies of one list never make `shared_prefix_len` give more than the
+    /// equal first facts of two lists.
+    #[test]
+    fn the_shared_prefix_is_never_too_long_after_random_changes() {
+        for seed in 1..=6u64 {
+            let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let mut lists = vec![list(40)];
+            for step in 0..400 {
+                let at = random.below(lists.len());
+                let new_fact = about(&format!("v{}", random.below(6)));
+                let len = lists[at].len();
+                match random.below(9) {
+                    0 | 1 if lists.len() < 10 => lists.push(lists[at].clone()),
+                    0..=2 => lists[at].push(new_fact),
+                    3 => {
+                        lists[at].pop();
+                    }
+                    4 => lists[at].truncate(random.below(len + 1)),
+                    5 if len > 0 => lists[at].set(random.below(len), new_fact),
+                    6 => {
+                        let name = format!("v{}", random.below(6));
+                        let mut changes = 0;
+                        lists[at].rewrite_naming(&name, |f| {
+                            changes += 1;
+                            (f.mentions(&name) && changes % 2 == 0).then(|| about("w"))
+                        });
+                    }
+                    7 if len > 0 && lists.len() < 10 => {
+                        let tail = lists[at].split_off(random.below(len));
+                        lists.push(tail);
+                    }
+                    8 => lists[at].clear(),
+                    _ => lists[at].extend((0..CHUNK).map(|_| about("x"))),
+                }
+                for a in &lists {
+                    for b in &lists {
+                        let k = a.shared_prefix_len(b);
+                        assert!(
+                            k <= true_shared_prefix(a, b),
+                            "seed {seed}, step {step}: {k} first facts of {} and {}",
+                            a.len(),
+                            b.len()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// `sync_from` keeps the unchanged first chunks and matches the source list and lineage.
+    #[test]
+    fn sync_from_keeps_shared_full_chunks_and_matches_source() {
+        let mut src = list(2 * CHUNK + 5);
+        let mut dst = src.clone();
+        src.set(2 * CHUNK + 1, about("w"));
+        src.push(about("z"));
+        let keep = dst.shared_prefix_len(&src);
+        assert_eq!(keep, 2 * CHUNK + 1);
+        dst.sync_from(&src, keep);
+        assert_eq!(names(&dst), names(&src));
+        assert!(Arc::ptr_eq(&dst.chunks[0], &src.chunks[0]));
+        assert!(Arc::ptr_eq(&dst.chunks[1], &src.chunks[1]));
+        assert!(Rc::ptr_eq(&dst.lineage, &src.lineage));
+    }
+
+    /// `names_present` handles empty sets, small candidate sets, large batched candidate sets,
+    /// facts without a name list, and removed facts.
+    #[test]
+    fn names_present_handles_small_batched_and_unnamed_facts() {
+        use std::collections::HashSet;
+
+        let mut facts = FactList::default();
+        // First chunk has 32 distinct names, so a small query probes `chunk.names` directly.
+        for i in 0..CHUNK {
+            facts.push(about(&format!("c0_{i}")));
+        }
+        // Remaining chunks each have 1 name, so a large query takes the batched chunk-keys path.
+        for i in 0..64 {
+            for _ in 0..CHUNK {
+                facts.push(about(&format!("u_{i}")));
+            }
+        }
+        // A fact whose expression shape has `names() == None` falls back to visiting its AST.
+        let unnamed = Fact::new(Expr::Array(crate::syntax::ArrayExpr::new(
+            vec![Expr::Identifier(IdentifierExpr::new(
+                "in_array".into(),
+                Span::default(),
+            ))],
+            Span::default(),
+        )));
+        assert!(unnamed.vars().is_none());
+        facts.push(unnamed);
+
+        // Empty query.
+        assert!(facts.names_present(&HashSet::new()).is_empty());
+
+        // Small candidate set: exercises the per-candidate probe path (`remaining <= capacity`).
+        let small: HashSet<String> = ["c0_3", "u_40", "in_array", "missing"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let small_expected: HashSet<String> = ["c0_3", "u_40", "in_array"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(facts.names_present(&small), small_expected);
+
+        // Large candidate set: stays above per-chunk capacity to exercise the batched
+        // `chunk.names.keys()` path across all single-name chunks.
+        let mut large: HashSet<String> = (0..200).map(|i| format!("arg_{i}")).collect();
+        for i in 0..CHUNK {
+            large.insert(format!("c0_{i}"));
+        }
+        large.insert("u_63".to_string());
+        large.insert("in_array".to_string());
+        let mut large_expected: HashSet<String> = (0..CHUNK).map(|i| format!("c0_{i}")).collect();
+        large_expected.insert("u_63".to_string());
+        large_expected.insert("in_array".to_string());
+        assert_eq!(facts.names_present(&large), large_expected);
+
+        // Candidate set that starts above single-name chunk capacity and shrinks below it,
+        // exercising compaction of `remaining_list` when switching back to the probe path.
+        let mut shrinking: HashSet<String> = (0..16).map(|i| format!("u_{i}")).collect();
+        shrinking.insert("u_63".to_string());
+        shrinking.insert("tail_missing".to_string());
+        let mut shrinking_expected: HashSet<String> = (0..16).map(|i| format!("u_{i}")).collect();
+        shrinking_expected.insert("u_63".to_string());
+        assert_eq!(facts.names_present(&shrinking), shrinking_expected);
+
+        // Removing a fact drops its name from future queries.
+        facts.set(3, about("replaced"));
+        let check_removed: HashSet<String> =
+            ["c0_3", "replaced"].into_iter().map(String::from).collect();
+        let removed_expected: HashSet<String> =
+            ["replaced"].into_iter().map(String::from).collect();
+        assert_eq!(facts.names_present(&check_removed), removed_expected);
     }
 }

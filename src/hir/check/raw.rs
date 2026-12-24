@@ -1664,17 +1664,11 @@ impl<'a> TypeChecker<'a> {
         std::collections::HashSet<String>,
         std::collections::HashSet<String>,
     ) {
-        let mut in_facts = std::collections::HashSet::new();
-        for fact in &self.consteval.constraints {
-            crate::syntax::visit_expr(fact, &mut |e| {
-                if let Expr::Identifier(id) = e {
-                    in_facts.insert(id.name.to_string());
-                }
-            });
-        }
-        let mut changed = std::collections::HashSet::new();
-        let mut behind = std::collections::HashSet::new();
+        // Collect candidate roots first: skip arguments a callee cannot write through, then look
+        // up all remaining candidate roots against the fact list in one batched pass.
+        let mut behind_candidates = std::collections::HashSet::new();
         let mut receivers = Vec::new();
+        let mut candidates = std::collections::HashSet::new();
         crate::syntax::visit_exprs(body, &mut |e| {
             let args: &[Expr] = match e {
                 Expr::FunctionCall(fc) => &fc.args,
@@ -1684,43 +1678,61 @@ impl<'a> TypeChecker<'a> {
             };
             for arg in args {
                 if let Some((root, _)) = Self::arg_reborrow_base(arg) {
-                    if in_facts.contains(&root) && self.callee_can_write_through(arg, None) {
-                        behind.insert(root);
+                    if !behind_candidates.contains(&root)
+                        && self.callee_can_write_through(arg, None)
+                    {
+                        candidates.insert(root.clone());
+                        behind_candidates.insert(root);
                     }
                 }
             }
             if let Expr::MethodCall(m) = e {
                 if let Some((root, _)) = Self::arg_reborrow_base(&m.base) {
-                    if in_facts.contains(&root) {
-                        let ty = self.check_expr_type_probe(&m.base);
-                        let sets_an_element = self.vec_element_write(e).is_some();
-                        receivers.push((ty, m.method_name.clone(), root, sets_an_element));
-                    }
+                    candidates.insert(root.clone());
+                    receivers.push((e, &m.base, &m.method_name, root));
                 }
             }
         });
+        let in_facts = self.consteval.constraints.names_present(&candidates);
+        let behind = behind_candidates
+            .into_iter()
+            .filter(|root| in_facts.contains(root))
+            .collect();
+        let mut changed = std::collections::HashSet::new();
         let mut otherwise = std::collections::HashSet::new();
-        let speculating = std::mem::replace(&mut self.speculating, true);
-        for (ty, method, root, sets_an_element) in receivers {
-            let mut mapping = std::collections::HashMap::new();
-            let takes_mut_self = match self.resolve_method_in_impls(&ty, &method, &mut mapping) {
-                Some((f, _)) => matches!(
-                    f.params.first(),
-                    Some((
-                        _,
-                        Type::Borrow { is_mut: true, .. } | Type::Pointer(_, _, true)
-                    ))
-                ),
-                None => true,
-            };
-            if takes_mut_self {
-                if !sets_an_element {
-                    otherwise.insert(root.clone());
+        if !receivers.is_empty() {
+            let speculating = std::mem::replace(&mut self.speculating, true);
+            for (call, base, method, root) in receivers {
+                if !in_facts.contains(&root)
+                    || (changed.contains(&root) && otherwise.contains(&root))
+                {
+                    continue;
                 }
-                changed.insert(root);
+                let sets_an_element = self.vec_element_write(call).is_some();
+                if changed.contains(&root) && sets_an_element {
+                    continue;
+                }
+                let ty = self.check_expr_type_probe(base);
+                let mut mapping = std::collections::HashMap::new();
+                let takes_mut_self = match self.resolve_method_in_impls(&ty, method, &mut mapping) {
+                    Some((f, _)) => matches!(
+                        f.params.first(),
+                        Some((
+                            _,
+                            Type::Borrow { is_mut: true, .. } | Type::Pointer(_, _, true)
+                        ))
+                    ),
+                    None => true,
+                };
+                if takes_mut_self {
+                    if !sets_an_element {
+                        otherwise.insert(root.clone());
+                    }
+                    changed.insert(root);
+                }
             }
+            self.speculating = speculating;
         }
-        self.speculating = speculating;
         (changed, behind, otherwise)
     }
 
@@ -3326,5 +3338,197 @@ impl<'a> TypeChecker<'a> {
         };
         let (a, b) = (lit(&r.start)?, lit(&r.end)?);
         Some(if b > a { (b - a) as u64 } else { 0 })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hir::env::GlobalAstEnv;
+    use crate::syntax::{
+        ArrayExpr, ExprStmtStmt, FunctionCallExpr, IdentifierExpr, MethodCallExpr, NumberExpr,
+        RelationalOp, RelationalOpExpr,
+    };
+    use std::collections::HashSet;
+
+    fn with_checker(test: impl FnOnce(&mut TypeChecker<'_>)) {
+        let env = GlobalAstEnv::build(&[]);
+        let mut worker = crate::session::LocalWorkerState::new(std::sync::Arc::new(
+            crate::session::GlobalSession::new(1),
+        ));
+        test(&mut TypeChecker::new(&env, &mut worker));
+    }
+
+    fn ident(name: &str) -> Expr {
+        Expr::Identifier(IdentifierExpr::new(name.into(), Span::default()))
+    }
+
+    fn gt_zero(name: &str) -> Expr {
+        Expr::RelationalOp(RelationalOpExpr::new(
+            Box::new(ident(name)),
+            RelationalOp::Gt,
+            Box::new(Expr::Number(NumberExpr::new(
+                "0".into(),
+                None,
+                Span::default(),
+            ))),
+            Span::default(),
+        ))
+    }
+
+    fn insert_var(checker: &mut TypeChecker<'_>, name: &str, ty: Type) {
+        let local = checker.new_local(name, crate::syntax::LocalKind::Let);
+        checker.insert_local(name.into(), ty, local);
+    }
+
+    /// Loop-entry call analysis skips scalar arguments, batches fact lookups across many
+    /// unrelated facts and distinct roots, and keeps writable arguments and method receivers
+    /// named in facts (including facts without a cached name list).
+    #[test]
+    fn names_calls_in_a_body_can_change_skips_scalars_and_batches_fact_checks() {
+        with_checker(|checker| {
+            checker.push_scope();
+            let mut call_args = Vec::new();
+            for i in 0..256 {
+                let name = format!("s_{i}");
+                insert_var(checker, &name, Type::Scalar(ElementType::I32));
+                call_args.push(ident(&name));
+            }
+            // Scalar that IS in facts must still not be added to `behind`.
+            insert_var(checker, "f_0", Type::Scalar(ElementType::I32));
+            call_args.push(ident("f_0"));
+
+            let mut_ptr = Type::Pointer(Box::new(Type::Scalar(ElementType::I32)), None, true);
+            for name in ["p_in_facts", "p_not_in_facts", "p_in_unnamed_fact"] {
+                insert_var(checker, name, mut_ptr.clone());
+                call_args.push(ident(name));
+            }
+            for name in ["recv_in_facts", "recv_not_in_facts"] {
+                insert_var(checker, name, Type::Struct("Box".into(), None));
+            }
+
+            for i in 0..1024 {
+                checker.add_fact(gt_zero(&format!("f_{i}")));
+            }
+            checker.add_fact(gt_zero("p_in_facts"));
+            checker.add_fact(gt_zero("recv_in_facts"));
+            checker.add_fact(Expr::Array(ArrayExpr::new(
+                vec![ident("p_in_unnamed_fact")],
+                Span::default(),
+            )));
+
+            let body = vec![
+                Statement::ExprStmt(ExprStmtStmt::new(
+                    Expr::FunctionCall(FunctionCallExpr::new(
+                        "f".into(),
+                        None,
+                        call_args,
+                        Span::default(),
+                    )),
+                    true,
+                    Span::default(),
+                )),
+                Statement::ExprStmt(ExprStmtStmt::new(
+                    Expr::MethodCall(MethodCallExpr::new(
+                        Box::new(ident("recv_in_facts")),
+                        "mutate".into(),
+                        None,
+                        vec![],
+                        Span::default(),
+                    )),
+                    true,
+                    Span::default(),
+                )),
+                Statement::ExprStmt(ExprStmtStmt::new(
+                    Expr::MethodCall(MethodCallExpr::new(
+                        Box::new(ident("recv_not_in_facts")),
+                        "mutate".into(),
+                        None,
+                        vec![],
+                        Span::default(),
+                    )),
+                    true,
+                    Span::default(),
+                )),
+            ];
+
+            let (changed, behind, otherwise) = checker.names_calls_in_a_body_can_change(&body);
+            let expected_changed: HashSet<String> =
+                ["recv_in_facts"].into_iter().map(String::from).collect();
+            let expected_behind: HashSet<String> = ["p_in_facts", "p_in_unnamed_fact"]
+                .into_iter()
+                .map(String::from)
+                .collect();
+            assert_eq!(changed, expected_changed);
+            assert_eq!(behind, expected_behind);
+            assert_eq!(otherwise, expected_changed);
+        });
+    }
+
+    /// Calling `v.set(i, x)` before another mutating method on the same `Vec` must still mark `v`
+    /// in `otherwise`, while a body that calls only `v.set(i, x)` leaves `v` out of `otherwise`.
+    #[test]
+    fn vec_set_before_other_mutating_call_marks_receiver_as_otherwise() {
+        let src = "struct Vec<T> { len : usize, }";
+        let tokens = crate::lexer::Lexer::new(src).tokenize();
+        let mut program = crate::parser::Parser::new(&tokens, src)
+            .parse()
+            .expect("the program parses");
+        let lib_file: crate::symbol::Symbol = "stdlib/vec.vx".into();
+        program.structs[0].place.file = Some(lib_file.clone());
+        let programs = [program];
+        let mut env = GlobalAstEnv::build(&programs);
+        env.library_files.insert(lib_file);
+        let mut worker = crate::session::LocalWorkerState::new(std::sync::Arc::new(
+            crate::session::GlobalSession::new(1),
+        ));
+        let mut checker = TypeChecker::new(&env, &mut worker);
+        checker.push_scope();
+        let vec_i32 = Type::GenericInstance(
+            Box::new(Type::Struct("Vec".into(), None)),
+            vec![Type::Scalar(ElementType::I32)],
+        );
+        insert_var(&mut checker, "only_set", vec_i32.clone());
+        insert_var(&mut checker, "set_then_push", vec_i32);
+        checker.add_fact(gt_zero("only_set"));
+        checker.add_fact(gt_zero("set_then_push"));
+
+        let num = |s: &str| Expr::Number(NumberExpr::new(s.into(), None, Span::default()));
+        let call_stmt = |base: &str, method: &str, args: Vec<Expr>| {
+            Statement::ExprStmt(ExprStmtStmt::new(
+                Expr::MethodCall(MethodCallExpr::new(
+                    Box::new(ident(base)),
+                    method.into(),
+                    None,
+                    args,
+                    Span::default(),
+                )),
+                true,
+                Span::default(),
+            ))
+        };
+        let body = vec![
+            call_stmt("only_set", "set", vec![num("0"), num("1")]),
+            call_stmt("only_set", "set", vec![num("1"), num("2")]),
+            call_stmt("set_then_push", "set", vec![num("0"), num("1")]),
+            call_stmt("set_then_push", "push", vec![num("2")]),
+        ];
+
+        let (changed, behind, otherwise) = checker.names_calls_in_a_body_can_change(&body);
+        assert_eq!(
+            changed,
+            ["only_set", "set_then_push"]
+                .into_iter()
+                .map(String::from)
+                .collect::<HashSet<_>>()
+        );
+        assert!(behind.is_empty());
+        assert_eq!(
+            otherwise,
+            ["set_then_push"]
+                .into_iter()
+                .map(String::from)
+                .collect::<HashSet<_>>()
+        );
     }
 }

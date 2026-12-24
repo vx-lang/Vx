@@ -70,6 +70,45 @@ pub struct SmtProver {
     /// can never be equal need no fact that they are one.
     index_forms:
         std::collections::HashMap<String, crate::hir::check::range_quantifiers::LinearForm>,
+    /// How many times each assertion is in `assertions`, so that `has_fact` needs no search.
+    assertion_counts: rustc_hash::FxHashMap<String, usize>,
+    // The changes that `rollback` undoes, in the order they were made.
+    /// Each name that `declarations` did not have before.
+    added_declarations: Vec<String>,
+    /// Each change of `ranges`: the name and its range before.
+    range_undo: Vec<(String, Option<ElementType>)>,
+    /// Each name that `sorts` did not have before.
+    added_sorts: Vec<String>,
+    /// Each key that `undefined_names` did not have before.
+    added_undefined_names: Vec<String>,
+    /// Each change of `elements`: the base, the indexes and the element name before.
+    element_undo: Vec<(String, Vec<String>, Option<String>)>,
+    /// Each name that `program_names` did not have before.
+    added_program_names: Vec<String>,
+    /// Each fact added to `functions`: the function name, and whether the entry was created.
+    added_function_facts: Vec<(String, bool)>,
+    /// Each key that `index_forms` did not have before.
+    added_index_forms: Vec<String>,
+}
+
+/// The size of an `SmtProver` at one moment. `SmtProver::rollback` goes back to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProverCheckpoint {
+    assertions_len: usize,
+    added_declarations_len: usize,
+    range_undo_len: usize,
+    added_sorts_len: usize,
+    same_sort_len: usize,
+    added_undefined_names_len: usize,
+    element_undo_len: usize,
+    added_program_names_len: usize,
+    added_function_facts_len: usize,
+    added_index_forms_len: usize,
+    bits: bits::BitCheckpoint,
+    nonlinear: bool,
+    bit_goal: bool,
+    bit_facts: bool,
+    goal_has_bits: bool,
 }
 
 /// Why `SmtProver::prove` gave no answer.
@@ -131,7 +170,131 @@ impl SmtProver {
             program_names: std::collections::BTreeSet::new(),
             functions: std::collections::BTreeMap::new(),
             index_forms: std::collections::HashMap::new(),
+            assertion_counts: Default::default(),
+            added_declarations: Vec::new(),
+            range_undo: Vec::new(),
+            added_sorts: Vec::new(),
+            added_undefined_names: Vec::new(),
+            element_undo: Vec::new(),
+            added_program_names: Vec::new(),
+            added_function_facts: Vec::new(),
+            added_index_forms: Vec::new(),
         }
+    }
+
+    pub fn checkpoint(&self) -> ProverCheckpoint {
+        ProverCheckpoint {
+            assertions_len: self.assertions.len(),
+            added_declarations_len: self.added_declarations.len(),
+            range_undo_len: self.range_undo.len(),
+            added_sorts_len: self.added_sorts.len(),
+            same_sort_len: self.same_sort.len(),
+            added_undefined_names_len: self.added_undefined_names.len(),
+            element_undo_len: self.element_undo.len(),
+            added_program_names_len: self.added_program_names.len(),
+            added_function_facts_len: self.added_function_facts.len(),
+            added_index_forms_len: self.added_index_forms.len(),
+            bits: self.bits.checkpoint(),
+            nonlinear: self.nonlinear,
+            bit_goal: self.bit_goal,
+            bit_facts: self.bit_facts,
+            goal_has_bits: self.goal_has_bits,
+        }
+    }
+
+    /// Undoes each change since `cp`, so that the prover holds what it held at `cp`.
+    pub fn rollback(&mut self, cp: ProverCheckpoint) {
+        assert!(
+            cp.assertions_len <= self.assertions.len()
+                && cp.added_declarations_len <= self.added_declarations.len()
+                && cp.range_undo_len <= self.range_undo.len()
+                && cp.added_sorts_len <= self.added_sorts.len()
+                && cp.same_sort_len <= self.same_sort.len()
+                && cp.added_undefined_names_len <= self.added_undefined_names.len()
+                && cp.element_undo_len <= self.element_undo.len()
+                && cp.added_program_names_len <= self.added_program_names.len()
+                && cp.added_function_facts_len <= self.added_function_facts.len()
+                && cp.added_index_forms_len <= self.added_index_forms.len(),
+            "a rollback of the prover to a later checkpoint"
+        );
+        for assertion in self.assertions.drain(cp.assertions_len..) {
+            let count =
+                (self.assertion_counts.get_mut(&assertion)).expect("each assertion is counted");
+            *count -= 1;
+            if *count == 0 {
+                self.assertion_counts.remove(&assertion);
+            }
+        }
+        for name in self.added_declarations.drain(cp.added_declarations_len..) {
+            self.declarations.remove(&name);
+        }
+        for (name, old) in self.range_undo.drain(cp.range_undo_len..).rev() {
+            match old {
+                Some(ty) => self.ranges.insert(name, ty),
+                None => self.ranges.remove(&name),
+            };
+        }
+        for name in self.added_sorts.drain(cp.added_sorts_len..) {
+            self.sorts.remove(&name);
+        }
+        self.same_sort.truncate(cp.same_sort_len);
+        for key in self
+            .added_undefined_names
+            .drain(cp.added_undefined_names_len..)
+        {
+            self.undefined_names.remove(&key);
+        }
+        for (base, index, old) in self.element_undo.drain(cp.element_undo_len..).rev() {
+            let elements = self.elements.get_mut(&base).expect("a base with elements");
+            match old {
+                Some(name) => {
+                    elements.insert(index, name);
+                }
+                None => {
+                    elements.remove(&index);
+                    if elements.is_empty() {
+                        self.elements.remove(&base);
+                    }
+                }
+            }
+        }
+        for name in self.added_program_names.drain(cp.added_program_names_len..) {
+            self.program_names.remove(&name);
+        }
+        for (f, created) in self
+            .added_function_facts
+            .drain(cp.added_function_facts_len..)
+            .rev()
+        {
+            let (_, facts) = self
+                .functions
+                .get_mut(&f)
+                .expect("a function with recorded facts");
+            facts.pop().expect("a recorded function fact");
+            if created {
+                assert!(facts.is_empty(), "a function removed before its first fact");
+                self.functions.remove(&f);
+            }
+        }
+        for key in self.added_index_forms.drain(cp.added_index_forms_len..) {
+            self.index_forms.remove(&key);
+        }
+        self.bits.rollback(cp.bits);
+        self.nonlinear = cp.nonlinear;
+        self.bit_goal = cp.bit_goal;
+        self.bit_facts = cp.bit_facts;
+        self.goal_has_bits = cp.goal_has_bits;
+    }
+
+    fn record_program_name(&mut self, name: String) {
+        if self.program_names.insert(name.clone()) {
+            self.added_program_names.push(name);
+        }
+    }
+
+    fn push_assertion(&mut self, smt: String) {
+        *self.assertion_counts.entry(smt.clone()).or_default() += 1;
+        self.assertions.push(smt);
     }
 
     /// Declares `name`, quoted so that it cannot be an SMT keyword such as `_` or `mod`, and
@@ -142,10 +305,19 @@ impl SmtProver {
             "_" => format!("|discarded.{}|", self.declarations.len()),
             _ => format!("|{}|", name.replace('|', "")),
         };
-        self.declarations.insert(name.clone());
+        if self.declarations.insert(name.clone()) {
+            self.added_declarations.push(name.clone());
+        }
         if let Some(sort) = want {
-            if *self.sorts.entry(name.clone()).or_insert(sort) != sort {
-                return Err(format!("`{name}`, which is both a number and a condition"));
+            match self.sorts.entry(name.clone()) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(sort);
+                    self.added_sorts.push(name.clone());
+                }
+                std::collections::hash_map::Entry::Occupied(entry) if *entry.get() != sort => {
+                    return Err(format!("`{name}`, which is both a number and a condition"));
+                }
+                std::collections::hash_map::Entry::Occupied(_) => {}
             }
         }
         Ok(name)
@@ -397,27 +569,44 @@ impl SmtProver {
 
     /// Add `expr` as a fact. `type_of` gives an expression's integer type, so that the prover knows
     /// the width of an operation on it, and its range.
+    /// A fact with no integer form leaves no name of its partial form in the integer query.
     pub fn add_constraint(&mut self, expr: &Expr, type_of: IntTypeOf) -> Result<(), String> {
+        let cp = self.checkpoint();
         if let Some((f, params)) = application_fact(expr) {
-            let smt = self.lower_expr(expr, type_of, None, Some(Sort::Bool))?;
-            let entry = self.functions.entry(f).or_insert((params, Vec::new()));
+            let smt = match self.lower_expr(expr, type_of, None, Some(Sort::Bool)) {
+                Ok(smt) => smt,
+                Err(why) => {
+                    self.rollback(cp);
+                    return Err(why);
+                }
+            };
+            let created = !self.functions.contains_key(&f);
+            let entry = self
+                .functions
+                .entry(f.clone())
+                .or_insert((params, Vec::new()));
             if !entry.1.contains(&smt) {
                 entry.1.push(smt);
+                self.added_function_facts.push((f, created));
             }
             return Ok(());
         }
-        // A fact with no bit-vector form only stays out of the queries that have that logic.
-        let has_bits = self.bits.add(expr, type_of).is_ok();
         match self.lower_expr(expr, type_of, None, Some(Sort::Bool)) {
             Ok(smt_expr) => {
-                self.assertions.push(smt_expr);
+                // A fact with no bit-vector form only stays out of the queries that have that
+                // logic.
+                let _ = self.bits.add(expr, type_of);
+                self.push_assertion(smt_expr);
                 Ok(())
             }
-            Err(_) if has_bits => {
+            Err(why) => {
+                self.rollback(cp);
+                if self.bits.add(expr, type_of).is_err() {
+                    return Err(why);
+                }
                 self.bit_facts = true;
                 Ok(())
             }
-            Err(why) => Err(why),
         }
     }
 
@@ -433,17 +622,22 @@ impl SmtProver {
     /// form, but has a bit-vector form, the query has the logic QF_BV and the bit-vector form of
     /// each fact. A goal with both forms gets the integer query first.
     pub fn add_goal(&mut self, expr: &Expr, type_of: IntTypeOf) -> Result<(), String> {
-        self.goal_has_bits = self.bits.add(expr, type_of).is_ok();
+        let cp = self.checkpoint();
         match self.lower_expr(expr, type_of, None, Some(Sort::Bool)) {
             Ok(smt_expr) => {
-                self.assertions.push(smt_expr);
+                self.goal_has_bits = self.bits.add(expr, type_of).is_ok();
+                self.push_assertion(smt_expr);
                 Ok(())
             }
-            Err(_) if self.goal_has_bits => {
+            Err(why) => {
+                self.rollback(cp);
+                if self.bits.add(expr, type_of).is_err() {
+                    return Err(why);
+                }
+                self.goal_has_bits = true;
                 self.bit_goal = true;
                 Ok(())
             }
-            Err(why) => Err(why),
         }
     }
 
@@ -454,12 +648,34 @@ impl SmtProver {
 
     /// Adds `smt`, a term that the caller built from `lower_term`, as a fact.
     pub fn add_smt(&mut self, smt: String) {
-        self.assertions.push(smt);
+        self.push_assertion(smt);
+    }
+
+    /// The text of the integer query and of the bit-vector query, and the flags that choose the
+    /// logic, so that a test can compare two provers.
+    #[cfg(test)]
+    pub(crate) fn query_for_tests(&self) -> String {
+        let index_forms: std::collections::BTreeMap<&String, _> = self.index_forms.iter().collect();
+        format!(
+            "{:?}\n{:?}\n{}\n{:?}\n{:?}\n{:?}\n{:?}",
+            self.script_body(false),
+            self.script_body(true),
+            self.bits.body(),
+            self.program_names,
+            self.functions,
+            index_forms,
+            (
+                self.nonlinear,
+                self.bit_goal,
+                self.bit_facts,
+                self.goal_has_bits
+            )
+        )
     }
 
     /// Whether `smt`, a term that the caller built from `lower_term`, is one of the facts.
     pub fn has_fact(&self, smt: &str) -> bool {
-        self.assertions.iter().any(|a| a == smt)
+        self.assertion_counts.contains_key(smt)
     }
 
     /// For each two elements of one base, `i == j => a[i] == a[j]`, and for two dimensions
@@ -550,7 +766,11 @@ impl SmtProver {
     /// Make the range of `ty` a fact about `name`, when `ty` says that it is one.
     fn add_range(&mut self, name: &str, ty: Option<(ElementType, bool)>) {
         if let Some((ty, true)) = ty {
-            self.ranges.insert(name.to_string(), ty);
+            if self.ranges.get(name) != Some(&ty) {
+                let key = name.to_string();
+                let old = self.ranges.insert(key.clone(), ty);
+                self.range_undo.push((key, old));
+            }
         }
     }
 
@@ -684,11 +904,13 @@ impl SmtProver {
         // The name is short. A name that held the text of the operation made the text three
         // times as long at each step of a chain such as `a + b + c`.
         let count = self.undefined_names.len();
-        let name = self
-            .undefined_names
-            .entry(format!("{kind} {text}"))
-            .or_insert_with(|| format!("{kind}.undefined.{count}"))
-            .clone();
+        let name = match self.undefined_names.entry(format!("{kind} {text}")) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                self.added_undefined_names.push(entry.key().clone());
+                entry.insert(format!("{kind}.undefined.{count}")).clone()
+            }
+        };
         self.name(&name, Some(Sort::Int))
     }
 
@@ -732,7 +954,7 @@ impl SmtProver {
                 let name = self.name(&solver_name(id), want)?;
                 self.add_range(&name, ty);
                 if !id.name.starts_with('$') && &*id.name != "_" {
-                    self.program_names.insert(name.clone());
+                    self.record_program_name(name.clone());
                 }
                 Ok(name)
             }
@@ -866,7 +1088,7 @@ impl SmtProver {
                 let name = self.name(&format!("{}.{}", base.replace('|', ""), m.member), want)?;
                 self.add_range(&name, ty);
                 if self.program_names.contains(&base) {
-                    self.program_names.insert(name.clone());
+                    self.record_program_name(name.clone());
                 }
                 Ok(name)
             }
@@ -885,7 +1107,12 @@ impl SmtProver {
                     .map(|i| {
                         let smt = self.lower_expr(i, type_of, None, Some(Sort::Int))?;
                         if let Some(form) = crate::hir::check::range_quantifiers::linear_form(i) {
-                            self.index_forms.entry(smt.clone()).or_insert(form);
+                            if let std::collections::hash_map::Entry::Vacant(entry) =
+                                self.index_forms.entry(smt.clone())
+                            {
+                                self.added_index_forms.push(smt.clone());
+                                entry.insert(form);
+                            }
                         }
                         Ok(smt)
                     })
@@ -903,14 +1130,17 @@ impl SmtProver {
                         .iter()
                         .all(|i| self.program_names.contains(i) || is_decimal_digits(i))
                 {
-                    self.program_names.insert(name.clone());
+                    self.record_program_name(name.clone());
                 }
                 // The elements of one base have one sort, as `equal_index_facts` compares them.
-                let elements = self.elements.entry(base).or_default();
+                let elements = self.elements.entry(base.clone()).or_default();
                 if let Some(other) = elements.values().next().filter(|o| **o != name) {
                     self.same_sort.push((name.clone(), other.clone()));
                 }
-                elements.insert(index, name.clone());
+                let old = elements.insert(index.clone(), name.clone());
+                if old.as_ref() != Some(&name) {
+                    self.element_undo.push((base, index, old));
+                }
                 Ok(name)
             }
             Expr::Topology(t) => {
@@ -2273,6 +2503,265 @@ mod tests {
         ));
         let mut prover = SmtProver::new();
         assert!(prover.add_constraint(&both, &i64_names).is_err());
+    }
+
+    /// Everything that a prover holds, in a form that two provers can compare.
+    fn prover_state(p: &SmtProver) -> String {
+        use std::collections::BTreeMap;
+        fn sorted<V: std::fmt::Debug>(
+            m: &std::collections::HashMap<String, V>,
+        ) -> BTreeMap<String, String> {
+            m.iter()
+                .map(|(k, v)| (k.clone(), format!("{v:?}")))
+                .collect()
+        }
+        let counts: BTreeMap<&String, &usize> = p.assertion_counts.iter().collect();
+        format!(
+            "{:?}\n{:?}\n{}\n{:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}\n{:?}",
+            p.script_body(false),
+            p.script_body(true),
+            p.bits.body(),
+            p.assertions,
+            p.declarations,
+            sorted(&p.ranges),
+            sorted(&p.sorts),
+            p.same_sort,
+            sorted(&p.undefined_names),
+            p.elements,
+            p.program_names,
+            p.functions,
+            sorted(&p.index_forms),
+            counts,
+            (p.nonlinear, p.bit_goal, p.bit_facts, p.goal_has_bits),
+        )
+    }
+
+    fn element(base: &str, index: &str) -> Expr {
+        let index = Expr::Number(NumberExpr::new(
+            index.into(),
+            Some(ElementType::I64),
+            Span::default(),
+        ));
+        Expr::IndexAccess(IndexAccessExpr::new(
+            Box::new(name_expr(base)),
+            Box::new(index),
+            Span::default(),
+        ))
+    }
+
+    fn zero() -> Expr {
+        Expr::Number(NumberExpr::new(
+            "0".into(),
+            Some(ElementType::I64),
+            Span::default(),
+        ))
+    }
+
+    /// A rollback undoes each kind of change: a second copy of a fact, a new name, a `_`, a new
+    /// range of a name, a new sort, a pair of names of one sort, an unknown value, a new element of
+    /// an old base and of a new base, a fact or a goal with only a bit-vector form, and a product
+    /// of two names.
+    #[test]
+    fn a_rollback_gives_back_the_prover_of_its_checkpoint() {
+        let i32_names = |e: &Expr| match e {
+            Expr::Identifier(_) | Expr::MemberAccess(_) | Expr::IndexAccess(_) => {
+                Some((ElementType::I32, true))
+            }
+            _ => None,
+        };
+        let app_fact = |call: &str, f: &str, arg: &str| {
+            let rhs = Expr::AsCast(AsCastExpr {
+                expr: Box::new(Expr::FunctionCall(FunctionCallExpr::by_the_compiler(
+                    format!("{FUNCTION_PREFIX}{f}").into(),
+                    vec![name_expr(arg)],
+                    Span::default(),
+                ))),
+                target_ty: Type::Scalar(ElementType::I64),
+                source_ty: Some(Type::Scalar(ElementType::I64)),
+                span: Span::default(),
+            });
+            equal(name_expr(call), rhs)
+        };
+        let mut prover = SmtProver::new();
+        for fact in [
+            i64_fact("x", BinaryOp::Add, "y"),
+            equal(name_expr("w"), zero()),
+            equal(element("a", "0"), zero()),
+            app_fact("$call_0", "keep_fn", "x"),
+        ] {
+            prover.add_constraint(&fact, &i64_names).unwrap();
+        }
+        let cp = prover.checkpoint();
+        let before = prover_state(&prover);
+        let first = prover.assertions[0].clone();
+
+        // The same fact again: the prover has it twice.
+        prover
+            .add_constraint(&i64_fact("x", BinaryOp::Add, "y"), &i64_names)
+            .unwrap();
+        prover.lower_term(&name_expr("_"), &i64_names).unwrap();
+        // `w` is an i32 now, so its range changes.
+        prover
+            .add_constraint(&equal(name_expr("w"), zero()), &i32_names)
+            .unwrap();
+        prover
+            .add_constraint(&name_expr("c"), &|_| None)
+            .expect("a condition");
+        prover
+            .add_constraint(&equal(name_expr("d"), name_expr("e")), &|_| None)
+            .unwrap();
+        prover
+            .add_constraint(&i64_fact("x", BinaryOp::Div, "y"), &i64_names)
+            .unwrap();
+        prover
+            .add_constraint(&i64_fact("x", BinaryOp::Mul, "z"), &i64_names)
+            .unwrap();
+        for fact in [element("a", "1"), element("b", "0")] {
+            prover
+                .add_constraint(&equal(fact, zero()), &i32_names)
+                .unwrap();
+        }
+        // 2D element with a linear index expression populates `elements` (2D), `index_forms`, and
+        // `program_names`.
+        let idx_plus_one = Expr::BinaryOp(BinaryOpExpr::new(
+            Box::new(name_expr("x")),
+            BinaryOp::Add,
+            Box::new(Expr::Number(NumberExpr::new(
+                "1".into(),
+                Some(ElementType::I64),
+                Span::default(),
+            ))),
+            Span::default(),
+        ));
+        let elem_2d = Expr::IndexAccess(IndexAccessExpr::new(
+            Box::new(Expr::IndexAccess(IndexAccessExpr::new(
+                Box::new(name_expr("mat")),
+                Box::new(name_expr("x")),
+                Span::default(),
+            ))),
+            Box::new(idx_plus_one),
+            Span::default(),
+        ));
+        prover
+            .add_constraint(&equal(elem_2d, zero()), &i32_names)
+            .unwrap();
+        // Function application facts: an extra fact on an existing function, a duplicate, and a
+        // brand-new function.
+        prover
+            .add_constraint(&app_fact("$call_1", "keep_fn", "y"), &i64_names)
+            .unwrap();
+        prover
+            .add_constraint(&app_fact("$call_1", "keep_fn", "y"), &i64_names)
+            .unwrap();
+        prover
+            .add_constraint(&app_fact("$call_2", "temp_fn", "z"), &i64_names)
+            .unwrap();
+        // A failing application fact must not leak its function entry or declarations.
+        let bad_app = equal(
+            name_expr("$call_3"),
+            Expr::AsCast(AsCastExpr {
+                expr: Box::new(Expr::FunctionCall(FunctionCallExpr::by_the_compiler(
+                    format!("{FUNCTION_PREFIX}bad_fn").into(),
+                    vec![Expr::Number(NumberExpr::new(
+                        "1.5".into(),
+                        None,
+                        Span::default(),
+                    ))],
+                    Span::default(),
+                ))),
+                target_ty: Type::Scalar(ElementType::I64),
+                source_ty: Some(Type::Scalar(ElementType::I64)),
+                span: Span::default(),
+            }),
+        );
+        assert!(prover.add_constraint(&bad_app, &i64_names).is_err());
+        assert!(!prover.functions.contains_key("|$fn:bad_fn|"));
+        let field = Expr::MemberAccess(MemberAccessExpr::new(
+            Box::new(name_expr("p")),
+            "x".into(),
+            Span::default(),
+        ));
+        prover
+            .add_constraint(&equal(field, zero()), &i32_names)
+            .unwrap();
+        assert!(prover.ranges.contains_key("|a[1]|"));
+        assert!(prover.ranges.contains_key("|p.x|"));
+        assert!(prover.program_names.contains("|p.x|"));
+        assert!(prover.functions.contains_key("|$fn:temp_fn|"));
+        assert_eq!(prover.functions["|$fn:keep_fn|"].1.len(), 2);
+        prover
+            .add_constraint(&i64_fact("x", BinaryOp::BitXor, "y"), &i64_names)
+            .unwrap();
+        prover
+            .add_goal(&i64_fact("x", BinaryOp::BitOr, "y"), &i64_names)
+            .unwrap();
+        assert!(prover.nonlinear && prover.bit_facts && prover.bit_goal && prover.goal_has_bits);
+        assert_eq!(prover.assertion_counts.get(&first), Some(&2));
+        assert_ne!(prover_state(&prover), before);
+
+        prover.rollback(cp);
+        assert_eq!(prover_state(&prover), before);
+        assert_eq!(prover.checkpoint(), cp);
+        assert!(prover.has_fact(&first), "the fact of the checkpoint");
+        assert!(
+            !prover.elements.contains_key("|b|"),
+            "a base with no element"
+        );
+        assert!(
+            !prover.functions.contains_key("|$fn:temp_fn|"),
+            "a function added after the checkpoint"
+        );
+        assert_eq!(
+            prover.functions["|$fn:keep_fn|"].1.len(),
+            1,
+            "the checkpoint function fact stays"
+        );
+    }
+
+    /// A fact whose integer form fails part of the way leaves no name of that part. A fact with
+    /// a bit-vector form is still kept for a bit-vector query.
+    #[test]
+    fn a_fact_with_no_integer_form_leaves_no_names_in_the_integer_query() {
+        let mut prover = SmtProver::new();
+        prover
+            .add_constraint(&i64_fact("x", BinaryOp::Add, "y"), &i64_names)
+            .unwrap();
+        let before = prover_state(&prover);
+        // `p / q == 0` lowers, and gives `p`, `q` and an unknown value. `^` does not lower, and
+        // `/` has no bit-vector form, so the fact has no form at all.
+        let neither = Expr::LogicalOp(LogicalOpExpr::new(
+            Box::new(i64_fact("p", BinaryOp::Div, "q")),
+            LogicalOp::And,
+            Box::new(i64_fact("p", BinaryOp::BitXor, "q")),
+            Span::default(),
+        ));
+        assert!(prover.add_constraint(&neither, &i64_names).is_err());
+        assert_eq!(prover_state(&prover), before, "after a fact with no form");
+        assert!(prover.add_goal(&neither, &i64_names).is_err());
+        assert_eq!(prover_state(&prover), before, "after a goal with no form");
+
+        // `r + s` lowers before `^` fails. The fact has a bit-vector form.
+        let sum = Expr::BinaryOp(BinaryOpExpr::new(
+            Box::new(name_expr("r")),
+            BinaryOp::Add,
+            Box::new(name_expr("s")),
+            Span::default(),
+        ));
+        let xor = Expr::BinaryOp(BinaryOpExpr::new(
+            Box::new(sum),
+            BinaryOp::BitXor,
+            Box::new(name_expr("t")),
+            Span::default(),
+        ));
+        prover
+            .add_constraint(&equal(xor, zero()), &i64_names)
+            .expect("a fact with a bit-vector form");
+        assert!(prover.bit_facts);
+        assert!(
+            !prover.declarations.contains("|r|"),
+            "a name of the integer form that failed"
+        );
+        assert!(prover.bits.body().contains("|r|"), "the bit-vector form");
     }
 
     /// Lower `lhs op rhs` as a fact on i64 values and say whether z3 needs nonlinear arithmetic.
