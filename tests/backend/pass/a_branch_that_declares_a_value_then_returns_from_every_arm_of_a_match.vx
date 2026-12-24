@@ -1,0 +1,64 @@
+//===- a_branch_that_declares_a_value_then_returns_from_every_arm_of_a_match.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The first branch of the `if` declares `e`, and every arm of the `match` after it returns. The
+// drop of `e` at the end of the branch never runs. The AST code generator gave the end of the
+// function no terminator, and MLIR refused the program.
+//
+// RUN: vxc %s --run 2>&1 | FileCheck %s
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s
+//
+// CHECK: drop 4
+// CHECK-NEXT: 4
+// CHECK-NEXT: -2
+// CHECK-NEXT: drop 5
+// CHECK-NEXT: -1
+
+import core::ops;
+import core::option;
+
+struct Noisy {
+  id : i32,
+}
+
+impl Drop for Noisy {
+  fn drop(self : &mut Noisy) -> void {
+    print!("drop ");
+    print(self.id);
+    println!("");
+  }
+}
+
+fn pick(o : Option<Noisy>, c : bool) -> i32 {
+  if c {
+    let e = o;
+    match e {
+      Option<Noisy>::Some(v) => {
+        return v.id;
+      }
+      _ => {
+        return -2;
+      }
+    };
+  } else {
+    return -1;
+  }
+}
+
+fn main() -> i32 {
+  print(pick(Option<Noisy>::Some(Noisy {
+    id: 4
+  }), true));
+  println!("");
+  print(pick(Option<Noisy>::None, true));
+  println!("");
+  print(pick(Option<Noisy>::Some(Noisy {
+    id: 5
+  }), false));
+  println!("");
+  return 0;
+}
