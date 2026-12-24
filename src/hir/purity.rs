@@ -102,12 +102,12 @@ pub fn writes_only_its_frame(
         .iter()
         .filter_map(|(name, ty)| Some((name.to_string(), number_type_name(ty)?)))
         .collect();
-    let walk = Walk {
+    let mut walk = Walk {
         decls,
         callee_pure,
         inside_unsafe: false,
-        numbers: &numbers,
-        lets: &HashSet::new(),
+        numbers,
+        lets: HashSet::new(),
     };
     walk.stmts(&f.body)
 }
@@ -202,7 +202,6 @@ pub(crate) fn mlir_cannot_write_memory(m: &InlineMlirExpr, decls: &Decls) -> boo
     mlir_reason_for_the_clause(m, decls, false).is_none()
 }
 
-#[derive(Clone, Copy)]
 struct Walk<'a> {
     decls: &'a Decls<'a>,
     callee_pure: &'a dyn Fn(&str) -> bool,
@@ -210,56 +209,78 @@ struct Walk<'a> {
     inside_unsafe: bool,
     /// The names in scope whose type is a number or a `bool`: a parameter, or a `let` that
     /// writes the type. Each maps to the type's name in a mangled method name, such as `f64`.
-    numbers: &'a HashMap<String, String>,
+    numbers: HashMap<String, String>,
     /// The names in scope that a `let` of the walked body bound. A field of one is in the
     /// function's own frame.
-    lets: &'a HashSet<String>,
+    lets: HashSet<String>,
 }
+
+/// What a name meant before a block bound it again: its number type, and whether a `let` bound
+/// it. The end of the block puts it back.
+type Rebound = (String, Option<String>, bool);
 
 impl Walk<'_> {
     /// A block is a scope: a `let` changes what a name means for the statements after it.
-    fn stmts(&self, stmts: &[Statement]) -> bool {
-        let mut numbers = self.numbers.clone();
-        let mut lets = self.lets.clone();
-        for s in stmts {
-            let walk = Walk {
-                numbers: &numbers,
-                lets: &lets,
-                ..*self
+    fn stmts(&mut self, stmts: &[Statement]) -> bool {
+        self.stmts_hiding(&[], stmts)
+    }
+
+    /// Walk `stmts` with `names` bound to values the walk knows nothing about: a loop variable
+    /// or the bindings of a `match` arm.
+    fn stmts_hiding(&mut self, names: &[String], stmts: &[Statement]) -> bool {
+        let mut rebound = Vec::new();
+        for name in names {
+            self.bind(&mut rebound, name.clone(), None, false);
+        }
+        let pure = self.stmts_in_scope(stmts, &mut rebound);
+        for (name, number, was_let) in rebound.into_iter().rev() {
+            match number {
+                Some(ty) => self.numbers.insert(name.clone(), ty),
+                None => self.numbers.remove(&name),
             };
-            if !walk.stmt(s) {
+            if was_let {
+                self.lets.insert(name);
+            } else {
+                self.lets.remove(&name);
+            }
+        }
+        pure
+    }
+
+    fn stmts_in_scope(&mut self, stmts: &[Statement], rebound: &mut Vec<Rebound>) -> bool {
+        for s in stmts {
+            if !self.stmt(s) {
                 return false;
             }
             if let Statement::LetDecl(l) = s {
-                let name = l.name.to_string();
-                match l.ty_ann.as_ref().and_then(number_type_name) {
-                    Some(ty) => numbers.insert(name.clone(), ty),
-                    None => numbers.remove(&name),
-                };
-                lets.insert(name);
+                let number = l.ty_ann.as_ref().and_then(number_type_name);
+                self.bind(rebound, l.name.to_string(), number, true);
             }
         }
         true
     }
 
-    /// Walk `stmts` with `names` bound to values the walk knows nothing about: a loop variable
-    /// or the bindings of a `match` arm.
-    fn stmts_hiding(&self, names: &[String], stmts: &[Statement]) -> bool {
-        let mut numbers = self.numbers.clone();
-        let mut lets = self.lets.clone();
-        for name in names {
-            numbers.remove(name);
-            lets.remove(name);
-        }
-        Walk {
-            numbers: &numbers,
-            lets: &lets,
-            ..*self
-        }
-        .stmts(stmts)
+    /// Binds `name` in the block being walked, and keeps in `rebound` what it meant before.
+    fn bind(
+        &mut self,
+        rebound: &mut Vec<Rebound>,
+        name: String,
+        number: Option<String>,
+        is_let: bool,
+    ) {
+        let number_before = match number {
+            Some(ty) => self.numbers.insert(name.clone(), ty),
+            None => self.numbers.remove(&name),
+        };
+        let let_before = if is_let {
+            !self.lets.insert(name.clone())
+        } else {
+            self.lets.remove(&name)
+        };
+        rebound.push((name, number_before, let_before));
     }
 
-    fn stmt(&self, s: &Statement) -> bool {
+    fn stmt(&mut self, s: &Statement) -> bool {
         match s {
             Statement::LetDecl(l) => !self.binds_a_dropped_value(l) && self.expr(&l.expr),
             Statement::Return(r) => r.expr.as_ref().is_none_or(|e| self.expr(e)),
@@ -315,7 +336,7 @@ impl Walk<'_> {
         }
     }
 
-    fn exprs(&self, es: &[Expr]) -> bool {
+    fn exprs(&mut self, es: &[Expr]) -> bool {
         es.iter().all(|e| self.expr(e))
     }
 
@@ -323,7 +344,7 @@ impl Walk<'_> {
     /// or `self.bits()`. The receiver must be a name in scope whose type the walk knows: a
     /// parameter or a `let` of a number type. The method is then the one of that type, by its
     /// mangled name, as a checked call names it: `f64$exp`.
-    fn method_call_is_pure(&self, m: &crate::syntax::MethodCallExpr) -> bool {
+    fn method_call_is_pure(&mut self, m: &crate::syntax::MethodCallExpr) -> bool {
         let Expr::Identifier(id) = &*m.base else {
             return false;
         };
@@ -335,7 +356,7 @@ impl Walk<'_> {
             && self.exprs(&m.args)
     }
 
-    fn expr(&self, e: &Expr) -> bool {
+    fn expr(&mut self, e: &Expr) -> bool {
         match e {
             Expr::Identifier(_)
             | Expr::Number(_)
@@ -377,11 +398,10 @@ impl Walk<'_> {
             // The value a block yields can be a temporary too, so its last expression is part of
             // the walk and not only the statements before it.
             Expr::UnsafeBlock(b) => {
-                let inside = Walk {
-                    inside_unsafe: true,
-                    ..*self
-                };
-                inside.stmts(&b.stmts) && b.ret.as_ref().is_none_or(|e| inside.expr(e))
+                let outside = std::mem::replace(&mut self.inside_unsafe, true);
+                let pure = self.stmts(&b.stmts) && b.ret.as_ref().is_none_or(|e| self.expr(e));
+                self.inside_unsafe = outside;
+                pure
             }
             Expr::ComptimeBlock(b) => {
                 self.stmts(&b.stmts) && b.ret.as_ref().is_none_or(|e| self.expr(e))
@@ -700,6 +720,7 @@ mod tests {
             let mut f = program.functions[0].clone();
             let drop = Statement::Drop(crate::syntax::DropStmt {
                 name: "y".into(),
+                local: None,
                 path: Vec::new(),
                 call: None,
                 limit: None,
@@ -890,5 +911,124 @@ mod tests {
             functions_writing_only_their_frame(funcs.into_iter(), &decls, &|_| false, &declared);
         // `writes_only()` is in the signature, so the caller may trust it.
         assert!(pure.contains_key("caller"));
+    }
+
+    /// A `let` in a branch hides a parameter only inside the branch. After the `if`, `x` is the
+    /// `f32` parameter again, so `x.exp()` is a call of `f32$exp`.
+    #[test]
+    fn a_number_parameter_is_a_number_again_after_a_branch_that_hides_it() {
+        let pure = pure_names(
+            "fn hide_in_branch(x : f32, c : bool) -> f32 { if c { let x = 2; } return x.exp(); }",
+        );
+        assert!(pure.contains("hide_in_branch"));
+    }
+
+    /// The variable of a `for` loop and the name a `match` arm binds hide the `let` of `p` only
+    /// inside the loop or the arm. After them, `p.v = ..` writes a field of the `let` again.
+    #[test]
+    fn a_let_is_a_let_again_after_a_loop_or_an_arm_that_hides_it() {
+        let pure = pure_names(
+            "struct P { v : f32 }
+             enum Choice { Some(i32), Nothing }
+             fn hide_in_loop(x : f32) -> f32 {
+               let mut p = P { v : x };
+               for p in 0..3 { }
+               p.v = 1.0;
+               return p.v;
+             }
+             fn hide_in_arm(x : f32, c : Choice) -> f32 {
+               let mut p = P { v : x };
+               match c {
+                 Choice::Some(p) => { }
+                 Choice::Nothing => { }
+               }
+               p.v = 1.0;
+               return p.v;
+             }",
+        );
+        assert!(pure.contains("hide_in_loop"));
+        assert!(pure.contains("hide_in_arm"));
+    }
+
+    /// The end of an `unsafe { }` block ends it for the walk too. The `mlir!` block after it is
+    /// outside, where the compiler checks the operations it names, so it needs no clause.
+    #[test]
+    fn an_mlir_block_after_an_unsafe_block_is_outside_it() {
+        let pure = pure_names(
+            "fn fence_after_unsafe(x : f32) -> f32 {
+                 unsafe { let y = 1; };
+                 mlir!( inputs : (), dialects : [\"llvm\"]) {
+                   llvm.fence release
+                   macro.yield
+                 };
+                 return x;
+             }",
+        );
+        assert!(pure.contains("fence_after_unsafe"));
+    }
+
+    /// Leaving an inner `unsafe { }` block keeps the walk inside the outer `unsafe { }` block, so
+    /// an `mlir!` block without `writes_only()` there is still refused.
+    #[test]
+    fn an_mlir_block_after_a_nested_unsafe_block_is_still_inside_unsafe() {
+        let pure = pure_names(
+            "fn fence_inside_outer_unsafe(x : f32) -> f32 {
+                 unsafe {
+                   unsafe { let y = 1; };
+                   mlir!( inputs : (), dialects : [\"llvm\"]) {
+                     llvm.fence release
+                     macro.yield
+                   };
+                 };
+                 return x;
+             }",
+        );
+        assert!(!pure.contains("fence_inside_outer_unsafe"));
+    }
+
+    /// Walks the body of the only function of `src`, which has the parameter `x : f32`, and
+    /// gives the answer and the names the walk knows after it.
+    fn walk_body(src: &str) -> (bool, HashMap<String, String>, HashSet<String>) {
+        let program = parse(src);
+        let decls = Decls::new(&program.structs, &program.enums);
+        let mut walk = Walk {
+            decls: &decls,
+            callee_pure: &|_| false,
+            inside_unsafe: false,
+            numbers: [("x".to_string(), "f32".to_string())].into_iter().collect(),
+            lets: HashSet::new(),
+        };
+        let pure = walk.stmts(&program.functions[0].body);
+        (pure, walk.numbers, walk.lets)
+    }
+
+    /// A walk that stops at a borrow inside a branch still puts back what the names of the
+    /// branch hid.
+    #[test]
+    fn a_walk_that_stops_inside_a_branch_puts_the_names_back() {
+        let (pure, numbers, lets) = walk_body(
+            "fn stop_in_branch(x : f32, c : bool) -> f32 {
+               if c { let x = 3; let r = &x; }
+               return x;
+             }",
+        );
+        assert!(!pure, "a borrow stops the walk");
+        assert_eq!(numbers.get("x").map(String::as_str), Some("f32"));
+        assert!(lets.is_empty(), "the `let` of the branch ended with it");
+    }
+
+    /// Two `let`s of one name in a block are undone in the opposite order, so the name gets
+    /// the meaning it had before the first one.
+    #[test]
+    fn two_lets_of_one_name_put_the_first_meaning_back() {
+        let (pure, numbers, lets) = walk_body(
+            "fn two_lets(x : f32, c : bool) -> f32 {
+               if c { let x = 1; let x : f64 = 2.0; }
+               return x;
+             }",
+        );
+        assert!(pure);
+        assert_eq!(numbers.get("x").map(String::as_str), Some("f32"));
+        assert!(lets.is_empty(), "the `let`s of the branch ended with it");
     }
 }

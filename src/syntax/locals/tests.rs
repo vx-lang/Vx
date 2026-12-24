@@ -313,6 +313,7 @@ fn moving_the_uses_reaches_a_drop_and_the_value_of_a_break() {
     };
     let drop = DropStmt {
         name: "x".into(),
+        local: Some(LocalId(0)),
         path: Vec::new(),
         call: None,
         expr: Some(x()),
@@ -334,6 +335,7 @@ fn moving_the_uses_reaches_a_drop_and_the_value_of_a_break() {
         Some(Expr::Identifier(id)) => id.local,
         _ => panic!("a use of `x`"),
     };
+    assert_eq!(d.local, Some(LocalId(7)), "the local that the drop frees");
     assert_eq!(moved(&d.expr), Some(LocalId(7)), "the call of the drop");
     assert_eq!(
         moved(&d.limit),

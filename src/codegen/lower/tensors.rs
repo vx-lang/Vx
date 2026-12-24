@@ -137,16 +137,19 @@ fn lower_spawn_region<'c>(
         let mut params: Vec<_> = gen
             .env
             .iter()
-            .filter_map(|(name, (v, t))| {
+            .filter_map(|(local, (v, t))| {
                 let arg = melior::ir::block::BlockArgument::try_from(*v).ok()?;
                 let slot = MemRefType::try_from(*t).ok()?;
-                (slot.rank() == 0 && slot.element().is_mem_ref())
-                    .then(|| (arg.argument_number(), name.clone(), (*v, *t)))
+                (slot.rank() == 0 && slot.element().is_mem_ref()).then_some((
+                    arg.argument_number(),
+                    *local,
+                    (*v, *t),
+                ))
             })
             .collect();
-        params.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
-        let params = params.into_iter().map(|(_, name, entry)| (name, entry));
-        for (name, (slot, slot_ty)) in params {
+        params.sort_by_key(|(arg, local, _)| (*arg, *local));
+        let params = params.into_iter().map(|(_, local, entry)| (local, entry));
+        for (local, (slot, slot_ty)) in params {
             let slot_memref = melior::ir::r#type::MemRefType::try_from(slot_ty)
                 .map_err(|_| LowerError::from(format!("not a memref: {slot_ty}")))?;
             let inner = melior::ir::r#type::ShapedTypeLike::element(&slot_memref);
@@ -166,8 +169,8 @@ fn lower_spawn_region<'c>(
             } else {
                 (loaded, inner)
             };
-            gen.env.insert(name.clone(), (loaded, ty));
-            outer_slots.push((name, (slot, slot_ty)));
+            gen.env.insert(local, (loaded, ty));
+            outer_slots.push((local, (slot, slot_ty)));
         }
     }
     for (i, stmt) in this.stmts.iter().enumerate() {
@@ -223,8 +226,8 @@ fn lower_spawn_region<'c>(
     gen.in_spawn = prev_in_spawn;
     gen.spawn_arches.pop();
     gen.across_map = outer_map;
-    for (name, entry) in outer_slots {
-        gen.env.insert(name, entry);
+    for (local, entry) in outer_slots {
+        gen.env.insert(local, entry);
     }
 
     let topology_id = topology_to_i32(&this.top);
@@ -658,34 +661,34 @@ impl<'c> LowerToMelior<'c> for syntax::TransferExpr {
 
         let mut block = block;
         if let Some(body_fn) = user_lowering {
-            // The body is another function's code pasted into this one's scope, and the
-            // generator's name maps are FLAT -- no scoping, no shadowing, no unwind.
-            // Snapshot all three and restore them wholesale rather than hand-saving the
-            // two parameter names: a `let` in the body must not outlive it, the body's
-            // loop variable must not clobber the site's, and `allocs` must not go on
-            // claiming a name is behind an alloca after that name means something else
-            // again. Every one of those was reproduced before this snapshot existed --
-            // a silently wrong answer, an out-of-bounds store, and an ICE respectively.
+            // The body is another function's code, and its IDs are that function's. They can be
+            // the IDs of locals here, so every table that IDs key is saved and put back after
+            // the body. A local that the code generator makes in the body gets an ID that is
+            // not one of the body's.
             let saved_env = gen.env.clone();
             let saved_ast_env = gen.ast_env.clone();
             let saved_allocs = gen.allocs.clone();
+            let saved_names = gen.names.clone();
+            let saved_owned = gen.owned_tensors.clone();
+            let saved_payloads = gen.payload_tensors.clone();
             let saved_returned = gen.has_returned;
             // An `assert` in the body is a fact about the body, not about the rest of the caller.
             let saved_facts = gen.assert_facts.len();
+            let body_locals = u32::try_from(body_fn.locals.len()).expect("fewer than 2^32 locals");
+            gen.next_local = gen.next_local.max(body_locals);
+            let depth = gen.open_block();
 
-            let src_sym = body_fn.params[0].0.clone();
-            let dst_sym = body_fn.params[1].0.clone();
-            gen.env.insert(src_sym.clone(), (src_val, src_ty));
-            gen.env.insert(dst_sym.clone(), (result_val, target_ty));
-            gen.ast_env
-                .insert(src_sym.clone(), body_fn.params[0].1.clone());
-            gen.ast_env
-                .insert(dst_sym.clone(), body_fn.params[1].1.clone());
-            // The tiles are values here, not alloca slots. A stale `allocs` entry from
-            // a same-named binding at the site makes every read of the tile dereference
-            // it.
-            gen.allocs.remove(src_sym.as_ref());
-            gen.allocs.remove(dst_sym.as_ref());
+            for (i, value) in [(src_val, src_ty), (result_val, target_ty)]
+                .into_iter()
+                .enumerate()
+            {
+                let (name, ty) = &body_fn.params[i];
+                let local = gen.declare(name, body_fn.param_local(i));
+                // The tiles are values here, not slots.
+                gen.allocs.remove(&local);
+                gen.env.insert(local, value);
+                gen.ast_env.insert(local, ty.clone());
+            }
 
             for stmt in &body_fn.body {
                 // The trailing `return` exists because every Vx function returns; an
@@ -700,9 +703,14 @@ impl<'c> LowerToMelior<'c> for syntax::TransferExpr {
                 }
             }
 
+            // The saved tables already hold what the end of the block would give back.
+            gen.blocks.truncate(depth);
             gen.env = saved_env;
             gen.ast_env = saved_ast_env;
             gen.allocs = saved_allocs;
+            gen.names = saved_names;
+            gen.owned_tensors = saved_owned;
+            gen.payload_tensors = saved_payloads;
             gen.has_returned = saved_returned;
             gen.assert_facts.truncate(saved_facts);
         }
@@ -928,36 +936,39 @@ impl<'c> LowerToMelior<'c> for JvpExpr {
 }
 
 /// The `?n` facts of the tensor parameters this region reads, assumed at the entry of the
-/// kernel body, in parameter order. Only names the region reads: an assume for a tensor the
-/// body never touches would make the kernel take an operand it did not need.
+/// kernel body, in parameter order. Only parameters the region reads: an assume for a tensor
+/// the body never touches would make the kernel take an operand it did not need.
 fn assume_mult_of_params<'c>(
     gen: &mut MeliorGenerator<'c>,
     this: &syntax::SpawnOnExpr,
     body_block: melior::ir::BlockRef<'c, 'c>,
 ) -> Result<(), LowerError> {
     let mut used = std::collections::HashSet::new();
+    let mut note = |id: &syntax::IdentifierExpr| {
+        used.insert(gen.local_of(id));
+    };
     for s in &this.stmts {
-        super::seam_cert::collect_stmt_idents(s, &mut used);
+        super::seam_cert::each_ident_in_stmt(s, &mut note);
     }
     if let Some(r) = &this.ret {
-        super::seam_cert::collect_expr_idents(r, &mut used);
+        super::seam_cert::each_ident(r, &mut note);
     }
-    // Cloned out of `gen` so the loop below can reach `gen.env` while the names are held.
-    let candidates: Vec<(crate::symbol::Symbol, Vec<(usize, u64)>)> = gen
+    // Cloned out of `gen` so the loop below can reach `gen.env` while the locals are held.
+    let candidates: Vec<(LocalId, Vec<(usize, u64)>)> = gen
         .extent_mults
         .iter()
-        .filter(|(name, _)| {
-            used.contains(name.as_ref())
+        .filter(|(local, _)| {
+            used.contains(&Some(*local))
                 && gen
                     .ast_env
-                    .get(name)
+                    .get(local)
                     .and_then(tensor_dims_of)
                     .is_some_and(|dims| dims.iter().any(|d| matches!(d, syntax::Dim::Dyn(_))))
         })
         .cloned()
         .collect();
-    for (name, mults) in candidates {
-        let Some(&(val, mlir_ty)) = gen.env.get(&name) else {
+    for (local, mults) in candidates {
+        let Some(&(val, mlir_ty)) = gen.env.get(&local) else {
             continue;
         };
         super::assume_extents_are_multiples(gen, val, mlir_ty, &mults, body_block)?;

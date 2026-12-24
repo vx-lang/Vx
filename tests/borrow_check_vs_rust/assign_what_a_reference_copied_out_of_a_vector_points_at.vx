@@ -1,0 +1,16 @@
+// `r` gets a copy of the `&i64` in `w3`, which points at `x2`. The program then assigns `x2`
+// while `r` is in use.
+//
+// RUST: E0506
+// VX: E4009
+import std::vec;
+
+fn main() -> i32 {
+  let mut x2 = 5i64;
+  let mut w3 = Vec<&i64>::new();
+  w3.push(&x2);
+  let r = *w3.get_ref(0);
+  x2 = 1i64;
+  println!("{}", *r);
+  return 0;
+}

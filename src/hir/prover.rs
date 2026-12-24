@@ -11,6 +11,7 @@
 //===----------------------------------------------------------------------===//
 
 mod bits;
+mod ranges;
 
 use crate::hir::vx_solver::{fnv1a, QUERIES_FOLDER};
 use crate::syntax::*;
@@ -65,6 +66,10 @@ pub struct SmtProver {
     /// For each function of the solver, such as `|$fn:square|`: its number of parameters, and each
     /// fact `$call_N == f(..)` that names it.
     functions: std::collections::BTreeMap<String, (usize, Vec<String>)>,
+    /// The linear form of each index of an element, by its SMT term. Two elements whose indexes
+    /// can never be equal need no fact that they are one.
+    index_forms:
+        std::collections::HashMap<String, crate::hir::check::range_quantifiers::LinearForm>,
 }
 
 /// Why `SmtProver::prove` gave no answer.
@@ -125,6 +130,7 @@ impl SmtProver {
             elements: std::collections::BTreeMap::new(),
             program_names: std::collections::BTreeSet::new(),
             functions: std::collections::BTreeMap::new(),
+            index_forms: std::collections::HashMap::new(),
         }
     }
 
@@ -196,7 +202,7 @@ impl SmtProver {
         }
         // The integer query left out each fact that has only a bit-vector form, so its values can
         // make such a fact false.
-        let answer = self.prove_and_save(folder, false, values && !self.bit_facts);
+        let answer = self.prove_in_range_and_save(folder, values && !self.bit_facts);
         if self.bit_facts && self.goal_has_bits && answer != Ok(None) {
             if let Ok(None) = self.prove_and_save(folder, true, false) {
                 return Ok(None);
@@ -223,14 +229,15 @@ impl SmtProver {
                 Some(Value::Bits(b)) if b.len() == 1 => b[0].to_string(),
                 _ => continue,
             };
-            values.push((name.to_string(), value));
+            values.push((program_name(name), value));
         }
         values
     }
 
     /// The declarations and the assertions of the query. Each numbered name gets the number of
-    /// `renumbering`, and the declarations are in the order of their names.
-    fn script_body(&self) -> Result<String, String> {
+    /// `renumbering`, and the declarations are in the order of their names. With `in_range`, each
+    /// wrap or check whose operand the facts keep in range is its operand, as `ranges` says.
+    fn script_body(&self, in_range: bool) -> Result<String, String> {
         let sorts = self.resolve_sorts()?;
         let assertions: Vec<String> = (self.assertions.iter().cloned())
             .chain(self.equal_index_facts())
@@ -242,6 +249,18 @@ impl SmtProver {
             .applied()
             .flat_map(|(_, (_, facts))| facts.iter().cloned());
         let assertions: Vec<String> = assertions.into_iter().chain(applications).collect();
+        let declared: Vec<(String, i128, i128)> = self
+            .ranges
+            .iter()
+            .filter_map(|(name, ty)| {
+                let (lo, hi) = int_bounds(ty)?;
+                Some((name.clone(), lo, hi))
+            })
+            .collect();
+        let assertions = match in_range {
+            true => ranges::without_wraps_that_stay_in_range(&assertions, &declared),
+            false => assertions,
+        };
         let names = renumbering(&self.declarations, &assertions);
         let mut declarations: Vec<(String, &String)> = self
             .declarations
@@ -281,8 +300,35 @@ impl SmtProver {
         let body = if bits {
             self.bits.body()
         } else {
-            self.script_body().map_err(ProveError::NoAnswer)?
+            self.script_body(false).map_err(ProveError::NoAnswer)?
         };
+        self.ask_and_save(folder, &body, bits, values)
+    }
+
+    /// The integer query, first with each wrap that stays in range as its operand. That query is
+    /// often much shorter to solve. Its answer stands when it is `unsat`. Else the query as it is
+    /// gives the answer, so that the values of a `sat` answer make each fact of the query true.
+    fn prove_in_range_and_save(
+        &self,
+        folder: Option<&std::path::Path>,
+        values: bool,
+    ) -> Result<Option<Values>, ProveError> {
+        let body = self.script_body(false).map_err(ProveError::NoAnswer)?;
+        let in_range = self.script_body(true).map_err(ProveError::NoAnswer)?;
+        if in_range != body && self.ask_and_save(folder, &in_range, false, false) == Ok(None) {
+            return Ok(None);
+        }
+        self.ask_and_save(folder, &body, false, values)
+    }
+
+    fn ask_and_save(
+        &self,
+        folder: Option<&std::path::Path>,
+        body: &str,
+        bits: bool,
+        values: bool,
+    ) -> Result<Option<Values>, ProveError> {
+        let body = body.to_string();
 
         use crate::hir::vx_solver::{Answer, Choice};
         let logic = match (bits, self.nonlinear, self.applied().next().is_none()) {
@@ -427,6 +473,18 @@ impl SmtProver {
             for (k, (i, a)) in elements.iter().enumerate() {
                 for (j, b) in &elements[k + 1..] {
                     if a == b || i.len() != j.len() {
+                        continue;
+                    }
+                    let never = |x: &String, y: &String| match (
+                        self.index_forms.get(x),
+                        self.index_forms.get(y),
+                    ) {
+                        (Some(a), Some(b)) => {
+                            crate::hir::check::range_quantifiers::never_equal(a, b)
+                        }
+                        _ => false,
+                    };
+                    if i.iter().zip(j.iter()).any(|(x, y)| x != y && never(x, y)) {
                         continue;
                     }
                     if let Some(same) = same_indexes(i, j) {
@@ -671,7 +729,7 @@ impl SmtProver {
                 if ty.is_some() {
                     expect(want, Sort::Int)?;
                 }
-                let name = self.name(&id.name.replace(".", "_"), want)?;
+                let name = self.name(&solver_name(id), want)?;
                 self.add_range(&name, ty);
                 if !id.name.starts_with('$') && &*id.name != "_" {
                     self.program_names.insert(name.clone());
@@ -824,8 +882,14 @@ impl SmtProver {
                 let index = indexes
                     .into_iter()
                     .rev()
-                    .map(|i| self.lower_expr(i, type_of, None, Some(Sort::Int)))
-                    .collect::<Result<Vec<_>, _>>()?;
+                    .map(|i| {
+                        let smt = self.lower_expr(i, type_of, None, Some(Sort::Int))?;
+                        if let Some(form) = crate::hir::check::range_quantifiers::linear_form(i) {
+                            self.index_forms.entry(smt.clone()).or_insert(form);
+                        }
+                        Ok(smt)
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
                 // For now, treat array indexing as a flattened variable (e.g. a_0).
                 // Full theory of arrays would require (select a 0).
                 let ty = type_of(expr);
@@ -1086,6 +1150,28 @@ fn rename(text: &str, names: &std::collections::HashMap<String, String>) -> Stri
         out.push_str(&rest[..start]);
         out.push_str(names.get(symbol).map_or(symbol, String::as_str));
         rest = &rest[start + len + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The name of `id` in a query: `x@3` for the local 3, so that two locals of one name are two
+/// names. A name that is not a local keeps its text.
+pub(crate) fn solver_name(id: &IdentifierExpr) -> String {
+    let name = id.name.replace('.', "_");
+    match id.local {
+        Some(local) => format!("{name}@{}", local.0),
+        None => name,
+    }
+}
+
+/// `name` as the program writes it: `p.x` for `p@3.x`.
+fn program_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut rest = name;
+    while let Some(at) = rest.find('@') {
+        out.push_str(&rest[..at]);
+        rest = rest[at + 1..].trim_start_matches(|c: char| c.is_ascii_digit());
     }
     out.push_str(rest);
     out
@@ -1628,6 +1714,20 @@ fn is_decimal_digits(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// The smallest and largest value of an integer type, as numbers. `None` for a type that is not an
+/// integer, and for one wider than `i128` holds.
+fn int_bounds(ty: &ElementType) -> Option<(i128, i128)> {
+    let bits = ty.int_bits().filter(|_| *ty != ElementType::Bool)?;
+    Some(match ty {
+        ElementType::USize => (0, (1i128 << 63) - 1),
+        t if t.is_signed_int() && bits <= 127 => {
+            (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1)
+        }
+        _ if bits <= 126 => (0, (1i128 << bits) - 1),
+        _ => return None,
+    })
+}
+
 /// The smallest and largest value of an integer type, as SMT terms. `usize` holds 0 to
 /// `i64::MAX`. `None` for a type that is not an integer.
 fn int_range(ty: &ElementType) -> Option<(String, String)> {
@@ -1700,17 +1800,57 @@ pub fn is_modelled(e: &Expr) -> bool {
 }
 
 /// `e` with each name in `names` replaced by its expression: a callee's `requires` with the call's
-/// arguments in place of the parameters. Only the kinds of expression `is_modelled` accepts are
-/// walked; anything else is left as it is.
+/// arguments in place of the parameters. The kinds of expression `is_modelled` accepts are
+/// walked, and so are method calls such as `v.len()`. Anything else is left as it is.
 pub fn substitute_names(
     e: &Expr,
     names: &std::collections::HashMap<crate::symbol::Symbol, Expr>,
 ) -> Expr {
-    let sub = |x: &Expr| Box::new(substitute_names(x, names));
+    substitute_by(e, &|id| names.get(&id.name).cloned())
+}
+
+/// A variable that a fact names: a name, and the local that it is. A `Var` with no local is
+/// each variable of its name, as a parameter in the contract of a callee is.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct Var {
+    pub name: crate::symbol::Symbol,
+    pub local: Option<LocalId>,
+}
+
+impl Var {
+    pub(crate) fn of(id: &IdentifierExpr) -> Var {
+        Var {
+            name: id.name.clone(),
+            local: id.local,
+        }
+    }
+
+    /// Whether `other`, a variable that a fact names, is this variable.
+    pub(crate) fn is(&self, other: &Var) -> bool {
+        other.name == self.name && (self.local.is_none() || other.local == self.local)
+    }
+
+    pub(crate) fn names(&self, id: &IdentifierExpr) -> bool {
+        id.name == self.name && (self.local.is_none() || id.local == self.local)
+    }
+}
+
+/// `e` with the expression of each variable of `vars` in place of the variable.
+pub(crate) fn substitute_vars(e: &Expr, vars: &[(Var, Expr)]) -> Expr {
+    substitute_by(e, &|id| {
+        (vars.iter())
+            .find(|(v, _)| v.names(id))
+            .map(|(_, with)| with.clone())
+    })
+}
+
+/// `e` with `with(id)` in place of each name `id` for which it gives an expression.
+fn substitute_by(e: &Expr, with: &dyn Fn(&IdentifierExpr) -> Option<Expr>) -> Expr {
+    let sub = |x: &Expr| Box::new(substitute_by(x, with));
     // Each expression is built from its new parts. A clone of the expression first would copy
     // its whole subtree at every level.
     match e {
-        Expr::Identifier(id) => names.get(&id.name).cloned().unwrap_or_else(|| e.clone()),
+        Expr::Identifier(id) => with(id).unwrap_or_else(|| e.clone()),
         Expr::BinaryOp(b) => Expr::BinaryOp(BinaryOpExpr {
             lhs: sub(&b.lhs),
             op: b.op.clone(),
@@ -1766,6 +1906,13 @@ pub fn substitute_names(
             is_mut: b.is_mut,
             span: b.span,
         }),
+        Expr::MethodCall(m) => Expr::MethodCall(MethodCallExpr {
+            base: sub(&m.base),
+            method_name: m.method_name.clone(),
+            type_args: m.type_args.clone(),
+            args: m.args.iter().map(|a| *sub(a)).collect(),
+            span: m.span,
+        }),
         _ => e.clone(),
     }
 }
@@ -1775,7 +1922,7 @@ pub fn substitute_names(
 pub(crate) fn value_key(e: &Expr) -> Option<String> {
     Some(match e {
         Expr::Number(n) => format!("{}:{:?}", n.value, n.ty),
-        Expr::Identifier(id) => id.name.to_string(),
+        Expr::Identifier(id) => solver_name(id),
         Expr::BinaryOp(b) => format!(
             "({:?} {:?} {} {})",
             b.op,
@@ -2268,7 +2415,7 @@ mod tests {
         ] {
             prover.add_constraint(&fact, &i64_names).unwrap();
         }
-        let body = prover.script_body().unwrap();
+        let body = prover.script_body(false).unwrap();
         assert!(
             body.contains("(declare-fun |$fn:f| (Int Int) Int)\n"),
             "{body}"
@@ -2350,7 +2497,7 @@ mod tests {
             p.add_smt(format!("(< {i} {a})"));
             p.add_smt(format!("(< {a} {b})"));
             p.add_smt(format!("(= {c} (+ {i} 1))"));
-            p.script_body().unwrap()
+            p.script_body(false).unwrap()
         };
         // `$end_10` sorts before `$end_9`, and `$end_1` before `$end_2`, so the order of the
         // declarations differed too.
@@ -2421,6 +2568,17 @@ mod tests {
             )
         );
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_query_names_a_local_with_its_id_and_a_message_without_it() {
+        let mut x = IdentifierExpr::new("x".into(), Span::default());
+        assert_eq!(solver_name(&x), "x");
+        x.local = Some(LocalId(3));
+        assert_eq!(solver_name(&x), "x@3");
+        assert_eq!(program_name("p@3.x"), "p.x");
+        assert_eq!(program_name("a@12[i@4]"), "a[i]");
+        assert_eq!(program_name("$old_2"), "$old_2");
     }
 
     #[test]

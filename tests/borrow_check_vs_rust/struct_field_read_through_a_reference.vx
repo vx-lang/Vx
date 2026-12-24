@@ -2,9 +2,7 @@
 // borrows `x2` as `&mut` and prints `s3.b`. The fuzzer found it (seed 3, program 543).
 //
 // RUST: accepts
-// VX: E4003
-// DIFFERS: bug #5191: Vx says that `s3` borrows `x2`, but `s3` holds only `i64` values. A
-//   plain `let k = *id(&x2);` does not keep the borrow.
+// VX: accepts
 struct S {
   a : i64,
   b : i64,

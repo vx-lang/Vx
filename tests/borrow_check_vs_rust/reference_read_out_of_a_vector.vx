@@ -2,9 +2,7 @@
 // pushes to `w3`. The fuzzer found it (seed 1, program 594).
 //
 // RUST: accepts
-// VX: E4003
-// DIFFERS: bug #5191: Vx says that a reference read out of a `Vec<&i64>` borrows the vector.
-//   It points at what the element points at, not into the vector.
+// VX: accepts
 import std::vec;
 
 struct R {

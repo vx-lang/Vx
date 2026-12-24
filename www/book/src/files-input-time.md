@@ -48,7 +48,7 @@ below takes. So `String::from_bytes("hello" as *const u8, 5)` also makes a `Stri
 
 `String::from_utf8(&v)` copies the bytes of a `Vec<u8>`, and `String::from_bytes(p, n)` copies
 the `n` bytes at the raw pointer `p`. Neither one needs `unsafe`. But a call of `from_bytes` in
-safe code must prove that `p` points at `n` bytes, as `v.as_mut_ptr()` and `v.len()` do. Both
+safe code must prove that `p` points at `n` bytes, as `v.as_ptr()` and `v.len()` do. Both
 give a `Result`. Its `Err` holds a `Utf8Error` when the bytes are not UTF-8, and `e.valid_up_to`
 is the number of bytes before the first bad one. `s.to_bytes()` goes the other way: it copies the
 bytes of a `String` into a new `Vec<u8>`.
