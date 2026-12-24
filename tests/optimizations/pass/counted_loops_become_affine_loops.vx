@@ -19,7 +19,7 @@
 // RUN: vxc %s -O2 2>/dev/null | FileCheck %s --check-prefix=ANSWER
 
 // At -O2 the two loops become one: the square reads the sum it just computed, with no load.
-// FUSED-LABEL: llvm.func hidden @add_then_square
+// FUSED-LABEL: llvm.func internal @add_then_square
 // FUSED: [[SUM:%[0-9]+]] = llvm.fadd
 // FUSED-NOT: llvm.load
 // FUSED: llvm.fmul [[SUM]], [[SUM]]
@@ -52,6 +52,7 @@ fn triangle(n: i32) -> i32 {
 // IF-LABEL: func.func @with_if
 // IF: affine.for
 // IF-NEXT: arith.index_cast
+// IF-NEXT: arith.trunci
 // IF-NEXT: scf.execute_region {
 fn with_if(n: i32) -> i32 {
   let mut s = 0;

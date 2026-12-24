@@ -1,0 +1,61 @@
+//===- a_struct_has_fields_of_vector_types.vx - Vx Compiler -----*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A struct can have fields of vector types. A program reads and writes such a field, also
+// through a `&mut` to the struct and in a struct inside another struct. A vector field starts
+// at a multiple of its size, and a struct size is a multiple of it too. So `Small` is 32 bytes:
+// 4 for `a`, 12 of padding and 16 for `v`. `Body` is 72 bytes of fields, padded to 96.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s
+// RUN: vxc --legacy-codegen %s 2>&1 | FileCheck %s
+// The flat code generator compiles it, with no fall back to the legacy one.
+// CHECK-NOT: declined
+// CHECK: field 4 3
+// CHECK-NEXT: reference 6 2 1
+// CHECK-NEXT: sizes 96 32
+
+import core::simd;
+
+struct Body {
+  pos : <4 x f64>,
+  vel : <4 x f64>,
+  mass : f64,
+}
+
+struct System {
+  sun : Body,
+  count : i32,
+}
+
+struct Small {
+  a : f32,
+  v : <4 x f32>,
+}
+
+// Moves the body by its velocity times `dt`.
+fn advance(b : &mut Body, dt : f64) -> void {
+  let d : <4 x f64> = splat(dt);
+  b.pos = b.pos + b.vel * d;
+}
+
+fn main() -> i32 {
+  let mut b = Body {
+    pos : splat(2.0f64), vel : splat(1.0f64), mass : 3.0
+  };
+  b.pos = b.pos + b.pos;
+  println!("field {} {}", b.pos[1], b.mass);
+  let mut s = System {
+    sun : Body {
+      pos : splat(5.0f64), vel : splat(1.0f64), mass : 9.0
+    }, count : 1
+  };
+  advance(&mut s.sun, 1.0);
+  s.sun.vel = s.sun.vel + s.sun.vel;
+  println!("reference {} {} {}", s.sun.pos[0], s.sun.vel[1], s.count);
+  println!("sizes {} {}", sizeof<Body>(), sizeof<Small>());
+  return 0;
+}

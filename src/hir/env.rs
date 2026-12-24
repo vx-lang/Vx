@@ -22,8 +22,10 @@
 // parameter that threaded through ~36 checker signatures (#279 R3).
 //
 //===----------------------------------------------------------------------===//
+use crate::hir::borrow_cx::{insert_shared, remove_shared, retain_shared};
 use crate::syntax::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -94,6 +96,12 @@ pub struct GlobalAstEnv<'a> {
     pub functions:
         HashMap<crate::symbol::Symbol, (Type, bool, Vec<Type>, Topology, Vec<Expr>, Vec<Expr>)>,
     pub syntax_functions: HashMap<crate::symbol::Symbol, &'a Function>,
+    /// The package of each file, from the items written in it. A `pkg fn` is visible to
+    /// the files of its package.
+    pub file_packages: HashMap<crate::symbol::Symbol, crate::symbol::Symbol>,
+    /// The module of each function of the standard library, as `core::iter` for `range`. The
+    /// prover reads `range(a, b).all(..)` by its meaning, so it must know which `range` it is.
+    pub standard_library_functions: HashMap<crate::symbol::Symbol, crate::symbol::Symbol>,
     /// Bodies the compile-time evaluator can run, owned rather than borrowed.
     ///
     /// The resolution env is built from signature-stripped modules, so a non-generic function
@@ -138,6 +146,16 @@ pub struct GlobalAstEnv<'a> {
         HashMap<crate::symbol::Symbol, crate::hir::provenance::ReturnProvenance>,
     /// The same summary for each method, under [`crate::hir::provenance::method_key`].
     pub method_provenances: HashMap<String, crate::hir::provenance::ReturnProvenance>,
+    /// The functions that write only plain variables in their own frame, so they may run in
+    /// every pass of a `spawn` loop at once, and inside a `writes_only()` function. Read from
+    /// the syntax of every body before any body is checked and frozen with the rest; see
+    /// `crate::hir::purity`. Each entry also records the package the body is written in: the
+    /// proof is a fact about that body, so it is trusted only for a call site in the same
+    /// package. `None` is a file that declares no package.
+    pub spawn_pure: HashMap<crate::symbol::Symbol, Option<crate::symbol::Symbol>>,
+    /// The functions that declare `ensures writes_only()`, by the name a call site uses. The
+    /// clause is in the signature, so it is a fact a call site in another package can trust.
+    pub writes_only_declared: HashSet<crate::symbol::Symbol>,
     /// The parameters that each function says `!keeps` for, as bits. A function with none is
     /// absent.
     pub not_kept: HashMap<crate::symbol::Symbol, u32>,
@@ -160,11 +178,102 @@ pub struct GlobalAstEnv<'a> {
     pub consts: HashMap<crate::symbol::Symbol, &'a crate::syntax::ConstDecl>,
     /// Where to report the code that a macro of another file wrote, by the file of the call.
     pub macro_call_sites: crate::diagnostic::MacroCallSites,
-    /// The files of the modules of `core` and `std`, which declare the built-in types.
+    /// For each file, by expansion id less 1: the file whose privileges the names of that
+    /// expansion have, or `None` for the file itself. See `Program::macro_homes`.
+    pub macro_homes: HashMap<crate::symbol::Symbol, Vec<Option<crate::symbol::Symbol>>>,
+    /// For each file, by expansion id less 1: a place in the file of `macro_homes` that holds
+    /// the tokens of that expansion. See `Program::macro_written_at`.
+    pub macro_written_at: HashMap<crate::symbol::Symbol, Vec<Option<crate::syntax::Span>>>,
+    /// The files in the folders of `core` and `std`, which declare the built-in types.
     pub library_files: std::collections::HashSet<crate::symbol::Symbol>,
+    /// The files that declare a struct with an invariant clause that the prover proves. Only a
+    /// function of such a file has an invariant to prove.
+    pub files_with_invariants: std::collections::HashSet<crate::symbol::Symbol>,
+    /// The names of `Send`, `Sync` and `Owned` in this compile, by `ThreadTrait::index`.
+    thread_trait_names: [crate::symbol::Symbol; 3],
+}
+
+/// The functions that write only their own frame, by the name a call site uses, each with the
+/// package its body is written in; and the functions that declare `ensures writes_only()`.
+/// `functions` and every impl method, whose key is the mangled name a checked call carries.
+/// Built from the syntax of the bodies, which is what lets it be frozen before any body is
+/// checked.
+fn purity_facts_of<'a>(
+    functions: impl Iterator<Item = &'a Function>,
+    impls: impl Iterator<Item = &'a ImplBlock>,
+    decls: &crate::hir::provenance::Decls<'_>,
+) -> (
+    HashMap<crate::symbol::Symbol, Option<crate::symbol::Symbol>>,
+    HashSet<crate::symbol::Symbol>,
+) {
+    let mut keyed: Vec<(crate::symbol::Symbol, &'a Function)> =
+        functions.map(|f| (f.name.clone(), f)).collect();
+    keyed.extend(impls.flat_map(|ib| {
+        ib.methods.iter().map(move |m| {
+            let key: crate::symbol::Symbol =
+                crate::hir::provenance::method_key(ib, m.name.as_ref()).into();
+            (key, m)
+        })
+    }));
+    let declared: HashSet<crate::symbol::Symbol> = keyed
+        .iter()
+        .filter(|(_, f)| crate::hir::check::atomic_contracts::writes_nothing(f))
+        .map(|(key, _)| key.clone())
+        .collect();
+    let pure = crate::hir::purity::functions_writing_only_their_frame(
+        keyed.into_iter(),
+        decls,
+        &crate::hir::check::parallel::parallel_pure_call,
+        &declared,
+    );
+    (pure, declared)
+}
+
+/// The names of `core::marker`'s `Send`, `Sync` and `Owned` in this compile. When another module
+/// declares one of these names, `name_clashes` gives the library's trait a new name.
+fn thread_trait_names(modules: &[&Program]) -> [crate::symbol::Symbol; 3] {
+    use crate::hir::check::thread_safety::ThreadTrait;
+    let marker: crate::symbol::Symbol = "core::marker".into();
+    let marker_module = modules.iter().find(|m| m.module_path == marker);
+    ThreadTrait::ALL.map(|which| {
+        let plain: crate::symbol::Symbol = which.name().into();
+        let renamed = crate::name_clashes::renamed(&marker, &plain);
+        match marker_module {
+            Some(m) if m.traits.iter().any(|t| t.name.as_ref() == renamed) => renamed.into(),
+            _ => plain,
+        }
+    })
 }
 
 impl<'a> GlobalAstEnv<'a> {
+    /// The name of `which` in this compile: `Send`, or the new name of the library's `Send`
+    /// when a program declares its own.
+    pub(crate) fn thread_trait_name(
+        &self,
+        which: crate::hir::check::thread_safety::ThreadTrait,
+    ) -> &str {
+        self.thread_trait_names[which.index()].as_ref()
+    }
+
+    /// Which of `Send`, `Sync` and `Owned` the trait called `name` in this compile is.
+    pub(crate) fn thread_trait(
+        &self,
+        name: &str,
+    ) -> Option<crate::hir::check::thread_safety::ThreadTrait> {
+        crate::hir::check::thread_safety::ThreadTrait::ALL
+            .into_iter()
+            .find(|&which| self.thread_trait_name(which) == name)
+    }
+
+    /// `bound` as a diagnostic shows it: a renamed library thread trait uses its plain name
+    /// (`Send`, `Sync` or `Owned`).
+    pub(crate) fn display_bound(&self, bound: &crate::syntax::decl::TraitBound) -> String {
+        match self.thread_trait(&bound.trait_name) {
+            Some(which) => which.name().to_string(),
+            None => bound.to_string(),
+        }
+    }
+
     pub fn build(modules: &'a [Program]) -> Self {
         let refs: Vec<&'a Program> = modules.iter().collect();
         Self::build_from_refs(&refs)
@@ -178,6 +287,8 @@ impl<'a> GlobalAstEnv<'a> {
             impls: HashMap::new(),
             functions: HashMap::new(),
             syntax_functions: HashMap::new(),
+            file_packages: HashMap::new(),
+            standard_library_functions: HashMap::new(),
             comptime_bodies: HashMap::new(),
             generic_functions: HashMap::new(),
             memories: HashMap::new(),
@@ -188,26 +299,66 @@ impl<'a> GlobalAstEnv<'a> {
             externs: Vec::new(),
             return_provenances: HashMap::new(),
             method_provenances: HashMap::new(),
+            spawn_pure: HashMap::new(),
+            writes_only_declared: HashSet::new(),
             not_kept: HashMap::new(),
             not_freed: HashMap::new(),
             decls: Default::default(),
             transfer_cost_graph: crate::arch::TransferCostGraph::default(),
             consts: HashMap::new(),
             macro_call_sites: Default::default(),
+            macro_homes: HashMap::new(),
+            macro_written_at: HashMap::new(),
             library_files: Default::default(),
+            files_with_invariants: Default::default(),
+            thread_trait_names: thread_trait_names(modules),
         };
         let mut macro_call_sites = HashMap::new();
         for module in modules {
             if let Some(file) = &module.file {
-                let path = module.module_path.as_ref();
-                let library = ["core", "std"]
-                    .iter()
-                    .any(|l| path == *l || path.starts_with(&format!("{l}::")));
-                if library {
+                if crate::hir::check::audit::is_library(module) {
                     env.library_files.insert(file.clone());
+                }
+                let has_invariants = (module.structs.iter())
+                    .any(crate::hir::check::invariant_proofs::has_a_clause_to_prove);
+                if has_invariants {
+                    env.files_with_invariants.insert(file.clone());
                 }
                 if module.macro_call_sites.iter().any(Option::is_some) {
                     macro_call_sites.insert(file.clone(), module.macro_call_sites.clone());
+                }
+            }
+        }
+        let files: HashMap<&crate::symbol::Symbol, &crate::symbol::Symbol> = (modules.iter())
+            .filter_map(|m| Some((&m.module_path, m.file.as_ref()?)))
+            .collect();
+        for module in modules {
+            let Some(file) = &module.file else {
+                continue;
+            };
+            if module.macro_homes.iter().any(Option::is_some) {
+                let homes = module.macro_homes.iter();
+                let homes =
+                    homes.map(|h| h.as_ref().and_then(|m| files.get(m)).map(|f| (*f).clone()));
+                env.macro_homes.insert(file.clone(), homes.collect());
+            }
+            if module.macro_written_at.iter().any(Option::is_some) {
+                let places = module.macro_written_at.clone();
+                env.macro_written_at.insert(file.clone(), places);
+            }
+            // A module with no functions can still define a macro that calls a `pkg` function.
+            if let Some(package) = &module.package {
+                env.file_packages.insert(file.clone(), package.clone());
+            }
+        }
+        for module in modules {
+            let methods = module.impls.iter().flat_map(|i| i.methods.iter());
+            let functions = module.functions.iter().chain(methods);
+            let places = functions.map(|f| (&f.file, &f.package));
+            let places = places.chain(module.externs.iter().map(|e| (&e.file, &e.package)));
+            for (file, package) in places {
+                if let (Some(file), Some(package)) = (file, package) {
+                    env.file_packages.insert(file.clone(), package.clone());
                 }
             }
         }
@@ -317,6 +468,10 @@ impl<'a> GlobalAstEnv<'a> {
                 );
             }
             for func in &module.functions {
+                if module.standard_library {
+                    (env.standard_library_functions)
+                        .insert(func.name.clone(), module.module_path.clone());
+                }
                 if !func.generics.is_empty() {
                     env.generic_functions
                         .insert(func.name.clone(), (func, module_hash));
@@ -361,6 +516,16 @@ impl<'a> GlobalAstEnv<'a> {
         );
         env.return_provenances = functions;
         env.method_provenances = methods;
+        // The functions that write only their own frame, read from the syntax of every body
+        // before any body is checked and frozen with the rest (see `crate::hir::purity`).
+        (env.spawn_pure, env.writes_only_declared) = purity_facts_of(
+            env.syntax_functions
+                .values()
+                .copied()
+                .chain(env.generic_functions.values().map(|(f, _)| *f)),
+            env.impls.values().flatten().copied(),
+            &env.decls,
+        );
         // A `!keeps` clause is in the signature, so a body that was stripped still has it. The
         // walk adds what it proves from each body that is present.
         let written = env
@@ -454,6 +619,24 @@ impl<'a> GlobalAstEnv<'a> {
             &self.decls,
             &self.return_provenances,
         );
+        // The full bodies are here now, so the freeze of what writes only its own frame is
+        // computed again over every body the environment and the refill can see. Computing it
+        // over only the refill's modules drops the imported free functions `build` proved: the
+        // driver hands `build` the imported modules with bodies and refills only the entry
+        // module, so a `spawn` loop calling a pure helper from a package stopped splitting. One
+        // fixpoint over both lets a call in either direction count -- an entry function calling
+        // an imported helper, and an imported function calling one from the entry module.
+        // Signature clones keep empty bodies, and the walk skips those, so the same function
+        // seen twice is judged once, from its body; the answer cannot depend on which copy a
+        // caller hands in.
+        let bodies = self
+            .syntax_functions
+            .values()
+            .copied()
+            .chain(self.generic_functions.values().map(|(f, _)| *f))
+            .chain(funcs.iter().copied());
+        (self.spawn_pure, self.writes_only_declared) =
+            purity_facts_of(bodies, self.impls.values().flatten().copied(), &self.decls);
         let plain: Vec<&Function> = funcs
             .iter()
             .copied()
@@ -582,7 +765,7 @@ impl<'a> GlobalAstEnv<'a> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct BorrowRecord {
     pub is_mut: bool,
     pub scope_depth: usize,
@@ -591,6 +774,73 @@ pub struct BorrowRecord {
     /// A borrow that the previous pass of a loop may have left: the block of that loop's body
     /// in the borrow context. `None` for a borrow the checker saw being made.
     pub carried_from: Option<usize>,
+    /// The borrow is of what a reference variable points at, as in `&*m` or `&m.f` with `m` a
+    /// reference. A new value for the variable does not change that place.
+    pub through_reference: bool,
+}
+
+impl BorrowRecord {
+    /// Whether the two records are the same borrow, made at any scope depth or pass.
+    pub fn same_borrow(&self, other: &BorrowRecord) -> bool {
+        self.borrower_name == other.borrower_name
+            && self.path == other.path
+            && self.is_mut == other.is_mut
+            && self.through_reference == other.through_reference
+    }
+}
+
+/// Where the expression currently being checked will store its value, so borrows attach to the
+/// right holder and scope depth.
+#[derive(Clone, Default)]
+pub(crate) enum AssignmentTarget {
+    /// Not stored into a binding or match scrutinee (for example, a standalone expression).
+    #[default]
+    None,
+    /// A binding or place root that can hold a reference, with the scope depth of that holder.
+    BorrowHolder {
+        name: crate::symbol::Symbol,
+        depth: usize,
+    },
+    /// A binding or place root whose type cannot hold a reference (such as a scalar), keeping its
+    /// name for placement tracking without attaching borrows to it.
+    ValueOnly(crate::symbol::Symbol),
+    /// A `match` scrutinee expression, keeping unheld borrows alive at its scope depth until the
+    /// match arms copy them onto pattern bindings.
+    Scrutinee(usize),
+}
+
+impl AssignmentTarget {
+    pub(crate) fn name(&self) -> Option<&str> {
+        match self {
+            Self::BorrowHolder { name, .. } | Self::ValueOnly(name) => Some(name),
+            Self::None | Self::Scrutinee(_) => None,
+        }
+    }
+
+    pub(crate) fn borrower(&self) -> Option<crate::symbol::Symbol> {
+        match self {
+            Self::BorrowHolder { name, .. } => Some(name.clone()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn collects_borrows(&self) -> bool {
+        matches!(self, Self::BorrowHolder { .. } | Self::Scrutinee(_))
+    }
+
+    pub(crate) fn borrow_depth(&self) -> Option<usize> {
+        match self {
+            Self::BorrowHolder { depth, .. } | Self::Scrutinee(depth) => Some(*depth),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn depth_for(&self, holder: &str) -> Option<usize> {
+        match self {
+            Self::BorrowHolder { name, depth } if name.as_ref() == holder => Some(*depth),
+            _ => None,
+        }
+    }
 }
 
 /// Where a reference value ultimately points, for return-escape analysis (#243).
@@ -635,10 +885,33 @@ pub(crate) struct UnrollCandidate {
     pub(crate) across: bool,
 }
 
+/// A variable in a scope of the checker: its type and topology, and the local it is.
+#[derive(Debug, Clone)]
+pub(crate) struct ScopeVar {
+    pub(crate) ty: (Type, Topology),
+    pub(crate) local: crate::syntax::LocalId,
+}
+
+/// What the prover reads of the type of a `$body_N`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum BodyValue {
+    /// A number of this integer type.
+    Number(ElementType),
+    /// A vector or a tensor with one dimension, whose lanes or elements have this integer type.
+    Elements(ElementType),
+    /// Any other value.
+    Other,
+}
+
 pub struct TypeChecker<'a> {
     pub worker: &'a mut crate::session::LocalWorkerState,
     pub env: &'a GlobalAstEnv<'a>,
-    pub(crate) scopes: Vec<HashMap<crate::symbol::Symbol, (Type, Topology)>>,
+    /// Each scope is shared with the copies that a loop check keeps, and a change makes it its
+    /// own first.
+    pub(crate) scopes: Vec<Rc<HashMap<crate::symbol::Symbol, ScopeVar>>>,
+    /// The locals of the function being checked. A variable that the checker adds gets its ID
+    /// here.
+    pub(crate) locals: Vec<crate::syntax::LocalInfo>,
     pub allow_cross_topology: bool,
     /// `vxc --print-borrow-clauses`: print the borrow clauses that the checker can prove for each
     /// function of this file.
@@ -657,6 +930,9 @@ pub struct TypeChecker<'a> {
     /// type that a `return` of the closure gave, after the statements, which reset
     /// `expected_type`.
     pub(crate) closure_body_next: bool,
+    /// Whether a statement of the block that the checker finished last has the type `!`, as a
+    /// call of a `-> !` method has. No path reaches the end of such a block.
+    pub(crate) last_block_has_a_never_statement: bool,
     /// Inside the body of an `unsafe fn`, whose caller keeps the promises the body cannot check.
     pub(crate) in_unsafe_fn: bool,
     /// Inside an `unsafe` block someone wrote, not only one the compiler made for `vec![..]`.
@@ -687,6 +963,10 @@ pub struct TypeChecker<'a> {
     /// "fresh check" entry points (`check_expr_type`, `check_block`) force it back off, so the
     /// field's dynamic scope reproduces the old parameter's exactly.
     pub(crate) speculating: bool,
+    /// While a probe runs whose diagnostics the checker drops: the diagnostics of each function
+    /// body that the probe checks for the first time. No later check repeats that body, so the
+    /// checker keeps them.
+    pub(crate) kept_from_probe: Option<Vec<crate::diagnostic::Diagnostic>>,
     /// The `for` loops around the expression being checked, innermost last.
     pub(crate) unroll_candidates: Vec<UnrollCandidate>,
     /// Identifiers already reported as unreadable from the active topology, so the indexing of
@@ -708,6 +988,9 @@ pub struct TypeChecker<'a> {
     /// on every pass. Otherwise the variables that the condition reads: an arm that changes one
     /// can end the loop.
     pub(crate) cancel_loops: Vec<Option<Vec<String>>>,
+    /// The names that `?n` gives the run-time extents of the parameters of the function being
+    /// checked: for each, the parameter whose extent it is first, and the axis.
+    pub(crate) extent_homes: HashMap<crate::symbol::Symbol, (crate::symbol::Symbol, usize)>,
     /// The function being checked is the `drop` of a `Drop` impl, for W1036.
     pub(crate) in_drop: bool,
     /// The function being checked is the `wait_limit` of a `Drop` impl, for W1036.
@@ -724,6 +1007,10 @@ pub struct TypeChecker<'a> {
     /// Set while checking the left-hand side of an assignment (plain or compound): a container
     /// index there is a *store* place, so the `v[i]` -> `v.get(i)` read rewrite must not fire.
     pub(crate) checking_assign_lhs: bool,
+    /// Set just before the checker looks at a range that stands where a range can be: the bound
+    /// of a `for` loop or an index. `check_range_expr` clears it, and refuses a range anywhere
+    /// else, because a range is not a value.
+    pub(crate) range_can_be_here: bool,
     /// The identifier that `&` or `&mut` takes a reference to, while it is checked.
     pub(crate) borrowed_name: Option<crate::syntax::Span>,
     /// The identifier whose whole value is moved, while it is checked: a `let` value, an
@@ -738,23 +1025,27 @@ pub struct TypeChecker<'a> {
     /// where it came from (a program may have several `spawn` regions in different
     /// functions). Saved and restored around `check_function` like `current_return_type`.
     pub(crate) current_function: String,
-    pub(crate) current_assignment_target: Option<String>,
-    /// Each `let` whose value is being checked, with the depth its variable will be held at. A
-    /// borrow made in a block inside the value, `if c { &mut x } else { .. }`, outlives that block.
-    pub(crate) pending_lets: Vec<(String, usize)>,
+    /// The package of the function being checked. A purity proof is a fact about a body, so
+    /// a call site may trust one only inside the same package. Saved and restored with
+    /// `current_function`.
+    pub(crate) current_package: Option<crate::symbol::Symbol>,
+    pub(crate) current_assignment_target: AssignmentTarget,
     /// Tracks which variables have been read during the current function check.
-    pub(crate) used_vars: std::collections::HashSet<crate::symbol::Symbol>,
+    pub(crate) used_vars: crate::hir::check_state::TrackedSet<crate::symbol::Symbol>,
     /// Tracks declared variables with their spans (for unused variable warnings).
     pub(crate) declared_vars: Vec<(crate::symbol::Symbol, crate::syntax::Span)>,
+    /// Names of all `let` bindings in this function, including bindings outside the current scope.
+    pub(crate) declared_names: crate::hir::check_state::TrackedSet<crate::symbol::Symbol>,
+    pub(crate) proof_cache: Option<super::stmt::ProofCache>,
     /// The current function's `let mut` bindings, for the warning about a `mut` never needed.
     pub(crate) declared_mut_vars: Vec<(crate::symbol::Symbol, crate::syntax::Span)>,
-    /// The `let`s with no type whose value is a bare number literal, by name, with the depth of
-    /// their scope. Such a variable gets the literal's default type, and a type error on it
-    /// says to write the type.
-    pub(crate) literal_typed_lets: std::collections::HashMap<String, usize>,
-    /// The `let`s with no `mut` whose value is a string literal, by name, with the depth of
-    /// their scope and the length of the text. `==` on such a name compares the text.
-    pub(crate) string_literal_lets: std::collections::HashMap<String, (usize, usize)>,
+    /// The `let`s with no type whose value is a bare number literal, by name, one set per
+    /// scope in step with `scopes`. Such a variable gets the literal's default type, and a type
+    /// error on it says to write the type.
+    pub(crate) literal_typed_lets: Vec<Rc<std::collections::HashSet<String>>>,
+    /// The `let`s with no `mut` whose value is a string literal, by name, with the length of
+    /// the text, one map per scope in step with `scopes`. `==` on such a name compares the text.
+    pub(crate) string_literal_lets: Vec<Rc<std::collections::HashMap<String, usize>>>,
     /// The variables the current function changes: assigns, borrows `&mut`, or calls a
     /// `&mut self` method on.
     pub(crate) changed_vars: std::collections::HashSet<String>,
@@ -762,15 +1053,37 @@ pub struct TypeChecker<'a> {
     /// prover facts end after the call, because its `requires` is proved before it runs.
     /// `true` marks a variable whose pointer value stays: only the memory behind it changes.
     pub(crate) fact_change_frames: Vec<Vec<(String, bool)>>,
-    /// The integer type of each old value that the prover's facts named, as `$old_N` in
-    /// `x = x + 1`. Each name is new, so the facts about two old values of `x` do not meet.
-    pub(crate) old_values: Vec<ElementType>,
+    /// The locals that hold a `&mut` made from a raw pointer, as `r` after
+    /// `let r = unsafe { &mut *p }`. A write through one ends the facts about elements.
+    pub(crate) references_from_raw_pointers: std::collections::HashSet<crate::syntax::LocalId>,
+    /// The type and place for each old value that the prover names, such as `$old_N`.
+    pub(crate) old_values: crate::hir::check::old_values::OldValues,
+    /// The values that the function must give back with their invariant, at each `return`.
+    pub(crate) invariant_goals: Vec<crate::hir::check::invariant_proofs::InvariantGoal>,
+    /// The function that the checker checks has `without invariant`.
+    pub(crate) without_invariant: bool,
+    /// The places in the function where `ct.vx` reads the field of a `Secret<T>` or a `Choice`.
+    pub(crate) secret_reads: std::collections::HashSet<crate::syntax::Span>,
+    /// Whether the solver can run, found at the first proof of an invariant.
+    pub(crate) solver_found: Option<bool>,
+    /// The types whose invariants the compiler did not prove, because no solver can run.
+    pub invariants_not_proved: std::collections::BTreeSet<String>,
+    /// The variables whose invariant the last loop that the checker started keeps.
+    pub(crate) invariants_a_loop_keeps: Vec<String>,
+    /// `--prove-library-invariants`: prove the invariants of the types of `core` and `std` too.
+    pub prove_library_invariants: bool,
     /// The integer type of each value of the variable of a `for` loop where the loop ends, as
     /// `$exit_N`. Each loop gets its own name, so the facts of two loops over `i` do not meet.
     pub(crate) exit_values: Vec<ElementType>,
     /// The integer type of the end of each `for` loop over a range, as `$end_N`. A loop reads its
     /// end once, so the name holds that value also after the body changes the variables of `b`.
     pub(crate) end_values: Vec<ElementType>,
+    /// The element type of each `$tensor_N`, a tensor before a write `a[i] = v` whose value `v`
+    /// reads it, as in `a[i] = a[i] + 1`. The facts about `a` before the write get a copy about it.
+    pub(crate) tensor_values: Vec<ElementType>,
+    /// The type of each `$body_N`, the value of a variable of a loop body at the end of a pass. It
+    /// has entries only while the checker proves the invariants for the next pass.
+    pub(crate) body_values: Vec<BodyValue>,
     /// The raw-pointer facts of the body being checked.
     pub(crate) pointer_facts: crate::hir::check::pointer_facts::PointerFacts,
     /// The last id given to a base or a fact. Never saved or restored, so that two branches
@@ -786,7 +1099,7 @@ pub struct TypeChecker<'a> {
     /// The branches of `if` and the arms of `match` that the checker is in, for the note of E8006.
     pub(crate) pointer_branches: Vec<String>,
     /// The function whose body the checker checks, as the raw-pointer facts need it.
-    pub(crate) pointer_function: crate::hir::check::pointer_facts::PointerFunction,
+    pub(crate) pointer_function: Rc<crate::hir::check::pointer_facts::PointerFunction>,
     /// The `tasks` blocks and tasks around the code being checked.
     pub(crate) tasks: crate::hir::check::tasks::TaskCx,
     /// Expected type of the expression currently being checked, from a `let x: T = …` or a
@@ -815,6 +1128,32 @@ pub struct TypeChecker<'a> {
     pub(crate) across_register_indices: Vec<(String, String, crate::syntax::Span)>,
 }
 
+/// The keys of `mapping` in the order that `generics` declares them, as the program writes the
+/// arguments: `fn pair<B, A>` gives `B`, then `A`. A key that `generics` does not declare comes
+/// after them, in sorted order, so that the name is the same in each run. `T::Item` follows from
+/// `T`, so it adds nothing to the name.
+fn in_declared_order<'m, V>(
+    generics: &[crate::syntax::decl::GenericParam],
+    mapping: &'m std::collections::HashMap<crate::symbol::Symbol, V>,
+) -> Vec<&'m crate::symbol::Symbol> {
+    use crate::syntax::decl::GenericParam;
+    let mut keys: Vec<&crate::symbol::Symbol> = generics
+        .iter()
+        .filter_map(|g| match g {
+            GenericParam::Type { name, .. } | GenericParam::Const { name, .. } => {
+                mapping.get_key_value(name).map(|(k, _)| k)
+            }
+        })
+        .filter(|k| !k.as_ref().contains("::"))
+        .collect();
+    let mut rest: Vec<&crate::symbol::Symbol> = mapping
+        .keys()
+        .filter(|k| !k.as_ref().contains("::") && !keys.contains(k))
+        .collect();
+    rest.sort();
+    keys.extend(rest);
+    keys
+}
 impl<'a> TypeChecker<'a> {
     pub fn new(
         env: &'a GlobalAstEnv<'a>,
@@ -831,7 +1170,8 @@ impl<'a> TypeChecker<'a> {
         Self {
             env,
             worker,
-            scopes: vec![HashMap::new()],
+            scopes: vec![Rc::default()],
+            locals: Vec::new(),
             errors: crate::diagnostic::DiagnosticsVec {
                 macro_call_sites: env.macro_call_sites.clone(),
                 ..crate::diagnostic::DiagnosticsVec::new()
@@ -839,6 +1179,7 @@ impl<'a> TypeChecker<'a> {
             in_unsafe_block: false,
             tokens: Vec::new(),
             closure_body_next: false,
+            last_block_has_a_never_statement: false,
             in_unsafe_fn: false,
             in_written_unsafe_block: false,
             unsafe_op_seen: false,
@@ -852,12 +1193,14 @@ impl<'a> TypeChecker<'a> {
             transfer_cost_graph,
             borrow: crate::hir::borrow_cx::BorrowCx::default(),
             speculating: false,
+            kept_from_probe: None,
             unroll_candidates: Vec::new(),
             unreadable_reported: Default::default(),
             device_spawn: None,
             indexed_name: None,
             value_unused: false,
             cancel_loops: Vec::new(),
+            extent_homes: HashMap::new(),
             in_drop: false,
             in_wait_limit: false,
             within_depth: 0,
@@ -865,24 +1208,37 @@ impl<'a> TypeChecker<'a> {
             closure_copies: Vec::new(),
             let_closure: None,
             checking_assign_lhs: false,
+            range_can_be_here: false,
             borrowed_name: None,
             whole_value_name: None,
             checking_field_base: false,
             next_id: 1,
             current_return_type: None,
             current_function: String::new(),
-            current_assignment_target: None,
-            pending_lets: Vec::new(),
-            used_vars: std::collections::HashSet::new(),
+            current_package: None,
+            current_assignment_target: AssignmentTarget::None,
+            used_vars: Default::default(),
             declared_vars: Vec::new(),
+            declared_names: Default::default(),
+            proof_cache: None,
             declared_mut_vars: Vec::new(),
-            literal_typed_lets: std::collections::HashMap::new(),
-            string_literal_lets: std::collections::HashMap::new(),
+            literal_typed_lets: vec![Rc::default()],
+            string_literal_lets: vec![Rc::default()],
             changed_vars: std::collections::HashSet::new(),
             fact_change_frames: Vec::new(),
-            old_values: Vec::new(),
+            references_from_raw_pointers: std::collections::HashSet::new(),
+            old_values: crate::hir::check::old_values::OldValues::default(),
+            invariant_goals: Vec::new(),
+            secret_reads: std::collections::HashSet::new(),
+            without_invariant: false,
+            solver_found: None,
+            invariants_not_proved: std::collections::BTreeSet::new(),
+            invariants_a_loop_keeps: Vec::new(),
+            prove_library_invariants: false,
             exit_values: Vec::new(),
             end_values: Vec::new(),
+            tensor_values: Vec::new(),
+            body_values: Vec::new(),
             pointer_facts: Default::default(),
             pointer_fact_ids: 0,
             method_call_written: None,
@@ -914,17 +1270,19 @@ impl<'a> TypeChecker<'a> {
         // outside it. Only `push_releasing_scope` claims otherwise, and only for the scopes
         // whose end the lowering actually frees at.
         self.traffic.scope_releases.push(false);
-        self.scopes.push(std::collections::HashMap::new());
-        self.borrow
-            .moved_vars
-            .push(std::collections::HashSet::new());
-        self.borrow
-            .mutable_vars
-            .push(std::collections::HashSet::new());
-        self.borrow
-            .bound_behind_ref
-            .push(std::collections::HashSet::new());
-        self.consteval.env.push(std::collections::HashMap::new());
+        self.push_scope_tables();
+    }
+
+    /// One more scope in each table that has one set per scope.
+    fn push_scope_tables(&mut self) {
+        self.scopes.push(Rc::default());
+        self.literal_typed_lets.push(Rc::default());
+        self.string_literal_lets.push(Rc::default());
+        self.borrow.moved_vars.push(Rc::default());
+        self.borrow.mutable_vars.push(Rc::default());
+        self.borrow.bound_behind_ref.push(Rc::default());
+        self.borrow.views.push(std::collections::HashMap::new());
+        self.consteval.env.push(Default::default());
     }
 
     /// A scope the lowering frees at the end of: an `if` arm, a loop body. A tile placed inside
@@ -938,18 +1296,8 @@ impl<'a> TypeChecker<'a> {
         self.traffic.next_scope_id += 1;
         let scope_id = self.traffic.next_scope_id;
         self.traffic.scope_chain.push(scope_id);
-        self.scopes.push(std::collections::HashMap::new());
         self.traffic.scope_releases.push(true);
-        self.borrow
-            .moved_vars
-            .push(std::collections::HashSet::new());
-        self.borrow
-            .mutable_vars
-            .push(std::collections::HashSet::new());
-        self.borrow
-            .bound_behind_ref
-            .push(std::collections::HashSet::new());
-        self.consteval.env.push(std::collections::HashMap::new());
+        self.push_scope_tables();
     }
 
     pub fn pop_scope(&mut self) {
@@ -958,33 +1306,147 @@ impl<'a> TypeChecker<'a> {
             self.traffic.scope_chain.pop();
         }
         let depth = self.scopes.len();
-        if let Some(vars) = self.scopes.pop() {
-            self.pointer_facts_end_scope(&vars);
-            // After the scope, the name is an outer variable, or no variable.
-            for name in vars.keys() {
-                self.forget_value_facts_about(name.as_ref());
-            }
-        }
+        // Pop every per-scope table together before `pointer_facts_end_scope`: its `drops_glue`
+        // call can instantiate and check a generic `Drop::drop` through `check_function`.
+        let popped = self.scopes.pop();
         self.borrow.moved_vars.pop();
         self.borrow.mutable_vars.pop();
         self.borrow.bound_behind_ref.pop();
+        self.borrow.views.pop();
         self.consteval.env.pop();
-        self.literal_typed_lets.retain(|_, d| *d + 1 < depth);
-        self.string_literal_lets.retain(|_, (d, _)| *d + 1 < depth);
+        self.literal_typed_lets.pop();
+        self.string_literal_lets.pop();
+        let mut declared_here = std::collections::HashSet::new();
+        if let Some(vars) = popped {
+            self.pointer_facts_end_scope(&vars);
+            // After the scope, the name is an outer variable, or no variable. The value of an
+            // integer variable keeps its facts under a new name. Then one pass over the facts
+            // ends the other facts about every variable of the scope.
+            if !vars.is_empty() {
+                let var = |name: &crate::symbol::Symbol, v: &ScopeVar| crate::hir::prover::Var {
+                    name: name.clone(),
+                    local: Some(v.local),
+                };
+                self.rename_the_integers_of_a_scope(vars.iter().map(|(n, v)| (var(n, v), &v.ty.0)));
+                let ending: Vec<_> = vars.iter().map(|(n, v)| var(n, v)).collect();
+                self.forget_value_facts_about_vars(&ending);
+            }
+            declared_here = Rc::try_unwrap(vars).map_or_else(
+                |vars| vars.keys().cloned().collect(),
+                |vars| vars.into_keys().collect(),
+            );
+        }
+        self.show_hidden_parameters_again(depth);
         self.borrow.unshadow(depth);
 
         // Lexical Lifetime cleanup: Remove borrows originating in this scope. A borrow
         // recorded at depth `d` was made when `scopes.len()` was `d`, so a variable of scope
-        // `i` is held at depth `i + 1`.
-        let (scopes, pending) = (&self.scopes, &self.pending_lets);
-        self.borrow
-            .retain_scope(depth, |name| Self::holder_depth(scopes, pending, name));
+        // `i` is held at depth `i + 1`. A borrow that a variable of this scope holds ends with it,
+        // even when an outer variable has the same name.
+        let pending = self.borrow.pending_lets.clone();
+        let scopes = &self.scopes;
+        self.borrow.retain_scope(depth, |name| {
+            if declared_here.contains(name) {
+                return None;
+            }
+            Self::holder_depth(scopes, &pending, name)
+        });
+    }
+
+    /// The tables with one entry per scope have as many entries as `scopes`.
+    fn assert_scope_tables_in_step(&self) {
+        let depth = self.scopes.len();
+        assert_eq!(
+            self.literal_typed_lets.len(),
+            depth,
+            "the number-literal `let`s lost step with the scopes"
+        );
+        assert_eq!(
+            self.string_literal_lets.len(),
+            depth,
+            "the string-literal `let`s lost step with the scopes"
+        );
+        assert_eq!(
+            self.consteval.env.len(),
+            depth,
+            "the compile-time values lost step with the scopes"
+        );
+        assert_eq!(
+            self.borrow.moved_vars.len(),
+            depth,
+            "the moved marks lost step with the scopes"
+        );
+        assert_eq!(
+            self.borrow.mutable_vars.len(),
+            depth,
+            "the `mut` bindings lost step with the scopes"
+        );
+        assert_eq!(
+            self.borrow.bound_behind_ref.len(),
+            depth,
+            "the names bound behind a reference lost step with the scopes"
+        );
+        assert_eq!(
+            self.borrow.views.len(),
+            depth,
+            "the view bindings lost step with the scopes"
+        );
+    }
+
+    /// The compile-time value of `name` and the index of its scope, innermost scope first.
+    /// A variable without a known value hides the values of outer variables with its name.
+    pub(crate) fn consteval_lookup<'v>(
+        values: &'v [crate::hir::scope_values::ScopeValues],
+        scopes: &[Rc<HashMap<crate::symbol::Symbol, ScopeVar>>],
+        name: &str,
+    ) -> Option<(usize, &'v Value)> {
+        assert_eq!(values.len(), scopes.len());
+        for (index, (scope_values, names)) in values.iter().zip(scopes).enumerate().rev() {
+            if let Some(value) = scope_values.get(name) {
+                return Some((index, value));
+            }
+            if names.contains_key(name) {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// The compile-time value of `name`, if the checker knows it.
+    pub(crate) fn known_value(&self, name: &str) -> Option<&Value> {
+        Self::consteval_lookup(&self.consteval.env, &self.scopes, name).map(|(_, value)| value)
+    }
+
+    /// One map over every scope, outermost first. Before `on_scope` sees a scope, the map loses
+    /// the names that the scope declares: a variable without a known value hides outer ones.
+    pub(crate) fn fold_consteval_scopes<T>(
+        &self,
+        mut on_scope: impl FnMut(
+            &mut HashMap<crate::symbol::Symbol, T>,
+            usize,
+            &crate::hir::scope_values::ScopeValues,
+        ),
+    ) -> HashMap<crate::symbol::Symbol, T> {
+        assert_eq!(self.consteval.env.len(), self.scopes.len());
+        let mut out = HashMap::new();
+        for (index, (values, names)) in self.consteval.env.iter().zip(&self.scopes).enumerate() {
+            // Walk the smaller of the two maps.
+            if names.len() <= out.len() {
+                for name in names.keys() {
+                    out.remove(name);
+                }
+            } else {
+                out.retain(|name, _| !names.contains_key(name));
+            }
+            on_scope(&mut out, index, values);
+        }
+        out
     }
 
     /// The depth to which a borrow held by `name` lasts: one past the innermost scope that
     /// declares `name`, or the depth of a `let` that declares it once its value is checked.
-    fn holder_depth(
-        scopes: &[HashMap<crate::symbol::Symbol, (Type, Topology)>],
+    pub(crate) fn holder_depth(
+        scopes: &[Rc<HashMap<crate::symbol::Symbol, ScopeVar>>],
         pending_lets: &[(String, usize)],
         name: &str,
     ) -> Option<usize> {
@@ -998,6 +1460,30 @@ impl<'a> TypeChecker<'a> {
             .find(|(n, _)| n == name)
             .map(|(_, d)| *d);
         declared.max(pending)
+    }
+
+    pub(crate) fn declared_holder_depth(&self, name: &str) -> Option<usize> {
+        self.scopes
+            .iter()
+            .rposition(|s| s.contains_key(name))
+            .map(|i| i + 1)
+    }
+
+    pub(crate) fn borrow_holder_depth(&self, name: &str) -> usize {
+        if let Some(depth) = self.current_assignment_target.depth_for(name) {
+            return depth;
+        }
+        self.declared_holder_depth(name)
+            .unwrap_or(self.scopes.len())
+    }
+
+    pub(crate) fn target_borrow_depth(&self, holder: Option<&str>) -> usize {
+        if let Some(name) = holder {
+            return self.borrow_holder_depth(name);
+        }
+        self.current_assignment_target
+            .borrow_depth()
+            .unwrap_or(self.scopes.len())
     }
 
     /// Before an expression statement: keeps the borrow table to put back after it, for
@@ -1024,7 +1510,8 @@ impl<'a> TypeChecker<'a> {
             .before_statements
             .pop()
             .expect("a table per statement");
-        let added = self.borrow.added_since(&saved);
+        let added = self.borrow.added_copies_since(&saved);
+        let saved = self.borrow.without_ended_by_assignment(saved);
         self.borrow.restore(saved);
         for (base, mut record) in added {
             // A task's borrows last until its join, past the statement that starts it.
@@ -1033,42 +1520,161 @@ impl<'a> TypeChecker<'a> {
                 .as_deref()
                 .is_some_and(|n| self.borrow.is_running_task(n))
             {
-                self.borrow.record(&base, record);
+                self.borrow.record_again(&base, record);
+                continue;
+            }
+            if record.borrower_name.is_none()
+                && matches!(
+                    self.current_assignment_target,
+                    AssignmentTarget::Scrutinee(scrutinee_depth)
+                        if record.scope_depth <= scrutinee_depth
+                )
+            {
+                self.borrow.record_again(&base, record);
                 continue;
             }
             let Some(held_at) = record
                 .borrower_name
                 .as_deref()
-                .and_then(|n| Self::holder_depth(&self.scopes, &self.pending_lets, n))
+                .and_then(|n| Self::holder_depth(&self.scopes, &self.borrow.pending_lets, n))
             else {
                 continue;
             };
             record.scope_depth = record.scope_depth.min(held_at);
-            self.borrow.record(&base, record);
+            self.borrow.record_again(&base, record);
         }
+    }
+
+    /// Ends each borrow made since `before` that no variable in scope holds. Unlike
+    /// `restore_borrows_keeping_held`, a borrow that ended since `before` stays ended.
+    pub(crate) fn end_unheld_borrows_since(
+        &mut self,
+        before: &HashMap<crate::symbol::Symbol, Vec<BorrowRecord>>,
+    ) {
+        self.end_borrows_since(before, None);
+    }
+
+    /// `end_unheld_borrows_since`, and the borrows that the variable `holder` holds end too.
+    pub(crate) fn end_borrows_since(
+        &mut self,
+        before: &HashMap<crate::symbol::Symbol, Vec<BorrowRecord>>,
+        holder: Option<&str>,
+    ) {
+        let held = |n: &str| {
+            holder != Some(n)
+                && (self.borrow.is_running_task(n)
+                    || Self::holder_depth(&self.scopes, &self.borrow.pending_lets, n).is_some())
+        };
+        let unheld: Vec<_> = self
+            .borrow
+            .added_copies_since(before)
+            .into_iter()
+            .filter(|(_, r)| !r.borrower_name.as_deref().is_some_and(held))
+            .collect();
+        self.borrow.forget_one_copy_each(unheld);
     }
 
     /// A `let` declares a new variable `name`. The borrows of an older variable of that name are
     /// not borrows of the new one, so they wait until the scope of the new variable ends.
-    pub(crate) fn shadow_borrows(&mut self, name: &str) {
-        self.borrow.shadow(name, self.scopes.len());
+    pub(crate) fn shadow_borrows(&mut self, name: &crate::symbol::Symbol) {
+        let previous = self.lookup(name).map(|_| self.store_holder(name));
+        self.borrow.shadow(name, self.scopes.len(), previous);
     }
 
-    pub fn insert(&mut self, name: String, ty: Type) {
+    /// A new local of the function being checked, for a variable that the checker adds.
+    pub(crate) fn new_local(
+        &mut self,
+        name: &str,
+        kind: crate::syntax::LocalKind,
+    ) -> crate::syntax::LocalId {
+        crate::syntax::locals::add_local(&mut self.locals, name, kind)
+    }
+
+    /// The local that the binder `slot` declares. A binder that the checker added has none yet,
+    /// and gets a new one here.
+    pub(crate) fn local_of_binder(
+        &mut self,
+        slot: &mut Option<crate::syntax::LocalId>,
+        name: &str,
+        kind: crate::syntax::LocalKind,
+    ) -> crate::syntax::LocalId {
+        *slot.get_or_insert_with(|| crate::syntax::locals::add_local(&mut self.locals, name, kind))
+    }
+
+    /// The local that `name` is in the innermost scope that declares it.
+    pub(crate) fn local_of(&self, name: &str) -> Option<crate::syntax::LocalId> {
+        Some(self.scopes.iter().rev().find_map(|s| s.get(name))?.local)
+    }
+
+    /// The variable `name` here, for the prover.
+    pub(crate) fn var(&self, name: &crate::symbol::Symbol) -> crate::hir::prover::Var {
+        crate::hir::prover::Var {
+            name: name.clone(),
+            local: self.local_of(name),
+        }
+    }
+
+    /// `e` for the prover: each name in it with no ID gets the local that the name is here. A
+    /// name that a closure in `e` declares gets none.
+    pub(crate) fn with_local_ids(&self, mut e: Expr) -> Expr {
+        self.give_local_ids(&mut e, &[]);
+        e
+    }
+
+    fn give_local_ids(&self, e: &mut Expr, declared: &[crate::symbol::Symbol]) {
+        crate::syntax::visit_expr_mut_pruned(e, &mut |e| match e {
+            Expr::Identifier(id) if id.local.is_none() && !declared.contains(&id.name) => {
+                id.local = self.local_of(&id.name);
+                true
+            }
+            Expr::Closure(f) => {
+                let mut inner = declared.to_vec();
+                inner.extend(f.params.iter().map(|(p, _)| p.clone()));
+                self.give_local_ids(&mut f.body, &inner);
+                false
+            }
+            _ => true,
+        });
+    }
+
+    /// Adds one fact for the prover.
+    pub(crate) fn add_fact(&mut self, fact: Expr) {
+        let fact = self.with_local_ids(fact);
+        self.consteval
+            .constraints
+            .push(crate::hir::check_state::Fact::new(fact));
+    }
+
+    /// Adds each fact for the prover.
+    pub(crate) fn add_facts(&mut self, facts: impl IntoIterator<Item = Expr>) {
+        for fact in facts {
+            self.add_fact(fact);
+        }
+    }
+
+    /// Declares `name` as the local `local`, which a binder in the body holds.
+    pub fn insert_local(&mut self, name: String, ty: Type, local: crate::syntax::LocalId) {
+        self.refuse_a_variable_with_an_extent_name(&name);
+        self.rename_a_hidden_parameter(&name);
         // A new variable of this name: a move of the old one, or of its fields, says nothing
         // about it.
         if let Some(moved) = self.borrow.moved_vars.last_mut() {
             let prefix = format!("{name}.");
-            moved.retain(|place| *place != name && !place.starts_with(&prefix));
+            retain_shared(moved, |place| *place != name && !place.starts_with(&prefix));
         }
         if let Some(bound) = self.borrow.bound_behind_ref.last_mut() {
-            bound.remove(&name);
+            remove_shared(bound, &name);
+        }
+        if let Some(views) = self.borrow.views.last_mut() {
+            views.remove(name.as_str());
         }
         // Nor do the facts about the old one, such as an outer `y == 1` under `Some(y)`.
         self.forget_value_facts_about(&name);
+        self.note_placed_local(&ty, local);
         let current_top = self.active_topology.clone();
         if let Some(scope) = self.scopes.last_mut() {
-            scope.insert(name.into(), (ty, current_top));
+            let ty = (ty, current_top);
+            Rc::make_mut(scope).insert(name.into(), ScopeVar { ty, local });
         }
     }
 
@@ -1247,10 +1853,17 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             Expr::If(i) => {
-                Self::extract_uses_expr(&i.cond, uses);
-                Self::extract_uses_block(&i.then_block, None, uses);
-                if let Some(eb) = &i.else_block {
-                    Self::extract_uses_block(eb, None, uses);
+                let walk = |uses: &mut std::collections::HashSet<String>| {
+                    crate::hir::check::else_if_uses::count_a_walk();
+                    Self::extract_uses_expr(&i.cond, uses);
+                    Self::extract_uses_block(&i.then_block, None, uses);
+                    if let Some(eb) = &i.else_block {
+                        Self::extract_uses_block(eb, None, uses);
+                    }
+                };
+                // A later link of an `else if` chain that is checked now has its names kept.
+                if !crate::hir::check::else_if_uses::add_kept_names(i, uses, walk) {
+                    walk(uses);
                 }
             }
             Expr::UnsafeBlock(u) => {
@@ -1339,7 +1952,7 @@ impl<'a> TypeChecker<'a> {
             self.traffic.moved_out.push((name.to_string(), at.0, at.1));
         }
         if let Some(moved) = self.borrow.moved_vars.get_mut(scope) {
-            moved.insert(name.to_string());
+            insert_shared(moved, name);
         }
     }
 
@@ -1350,7 +1963,7 @@ impl<'a> TypeChecker<'a> {
             .scope_of(name)
             .and_then(|scope| self.borrow.moved_vars.get_mut(scope))
         {
-            moved.insert(name.to_string());
+            insert_shared(moved, name);
         }
     }
 
@@ -1361,22 +1974,21 @@ impl<'a> TypeChecker<'a> {
         };
         self.drops_note_move(name, true);
         if let Some(moved) = self.borrow.moved_vars.get_mut(scope) {
-            moved.remove(name);
             // A whole new value: none of its fields is moved out any more.
             let prefix = format!("{name}.");
-            moved.retain(|place| !place.starts_with(&prefix));
+            retain_shared(moved, |place| place != name && !place.starts_with(&prefix));
         }
     }
 
     /// The moved marks as they stand, for putting back after a branch whose moves do not
     /// reach the code that follows it.
-    pub fn moved_snapshot(&self) -> Vec<std::collections::HashSet<String>> {
+    pub fn moved_snapshot(&self) -> Vec<Rc<std::collections::HashSet<String>>> {
         self.borrow.moved_vars.clone()
     }
 
     /// Put the marks back as they were. Restores scope by scope rather than wholesale, so a
     /// mismatch in depth cannot silently resize the stack.
-    pub fn restore_moved(&mut self, snapshot: Vec<std::collections::HashSet<String>>) {
+    pub fn restore_moved(&mut self, snapshot: Vec<Rc<std::collections::HashSet<String>>>) {
         for (scope, marks) in snapshot.into_iter().enumerate() {
             if let Some(current) = self.borrow.moved_vars.get_mut(scope) {
                 *current = marks;
@@ -1386,11 +1998,18 @@ impl<'a> TypeChecker<'a> {
 
     /// The moves of two paths joined: moved if either path moved it.
     pub fn union_moved(
-        mut a: Vec<std::collections::HashSet<String>>,
-        b: Vec<std::collections::HashSet<String>>,
-    ) -> Vec<std::collections::HashSet<String>> {
+        mut a: Vec<Rc<std::collections::HashSet<String>>>,
+        b: Vec<Rc<std::collections::HashSet<String>>>,
+    ) -> Vec<Rc<std::collections::HashSet<String>>> {
         for (scope, marks) in a.iter_mut().zip(b) {
-            scope.extend(marks);
+            if Rc::ptr_eq(scope, &marks) || marks.is_empty() {
+                continue;
+            }
+            if scope.is_empty() {
+                *scope = marks;
+            } else {
+                Rc::make_mut(scope).extend(marks.iter().cloned());
+            }
         }
         a
     }
@@ -1402,9 +2021,9 @@ impl<'a> TypeChecker<'a> {
         };
         if let Some(set) = self.borrow.mutable_vars.get_mut(scope) {
             if is_mut {
-                set.insert(name.to_string());
+                insert_shared(set, name);
             } else {
-                set.remove(name);
+                remove_shared(set, name);
             }
         }
     }
@@ -1426,7 +2045,7 @@ impl<'a> TypeChecker<'a> {
 
     /// The innermost scope binding `name`. `moved_vars` is pushed and popped alongside
     /// `scopes`, so the index means the same thing in both.
-    fn scope_of(&self, name: &str) -> Option<usize> {
+    pub(crate) fn scope_of(&self, name: &str) -> Option<usize> {
         self.scopes
             .iter()
             .rposition(|scope| scope.contains_key(name))
@@ -1458,16 +2077,27 @@ impl<'a> TypeChecker<'a> {
             .cloned()
     }
 
-    /// `root.path` was moved out: `let x = p.a`.
-    pub(crate) fn consume_field(&mut self, root: &str, path: &[String]) {
+    /// `root.path` was moved out: `let x = p.a`. A field with nothing to drop needs no note to
+    /// the drop bookkeeping: `notes_drops` is false for it.
+    pub(crate) fn consume_field(&mut self, root: &str, path: &[String], notes_drops: bool) {
         let Some(scope) = self.scope_of(root) else {
             return;
         };
+        let local = self.scopes[scope][root].local;
         let place = Self::field_place(root, path);
-        self.drops_note_field_move(root, path, false);
+        if notes_drops {
+            self.drops_note_field_move(root, path, false);
+            self.borrow
+                .moved_without_a_drop_note
+                .remove(&(local, place.clone()));
+        } else {
+            self.borrow
+                .moved_without_a_drop_note
+                .insert((local, place.clone()));
+        }
         self.pointer_facts_move_out(root);
         if let Some(moved) = self.borrow.moved_vars.get_mut(scope) {
-            moved.insert(place);
+            insert_shared(moved, &place);
         }
     }
 
@@ -1476,17 +2106,31 @@ impl<'a> TypeChecker<'a> {
         let Some(scope) = self.scope_of(root) else {
             return;
         };
+        let local = self.scopes[scope][root].local;
         let place = Self::field_place(root, path);
         let inside = format!("{place}.");
-        let was_moved = self.borrow.moved_vars[scope]
+        let moved: Vec<String> = self.borrow.moved_vars[scope]
             .iter()
-            .any(|m| *m == place || m.starts_with(&inside));
-        if !was_moved {
+            .filter(|m| **m == place || m.starts_with(&inside))
+            .cloned()
+            .collect();
+        if moved.is_empty() {
             return;
         }
-        self.drops_note_field_move(root, path, true);
+        // Only a move that the drop bookkeeping saw needs its new value. The set keeps the
+        // place: an assignment puts the moved marks back after its right side, and calls this
+        // again. A later move with a drop note takes the place out (`consume_field`).
+        let noted = moved.iter().any(|m| {
+            !self
+                .borrow
+                .moved_without_a_drop_note
+                .contains(&(local, m.clone()))
+        });
+        if noted {
+            self.drops_note_field_move(root, path, true);
+        }
         if let Some(moved) = self.borrow.moved_vars.get_mut(scope) {
-            moved.retain(|m| *m != place && !m.starts_with(&inside));
+            retain_shared(moved, |m| *m != place && !m.starts_with(&inside));
         }
     }
 
@@ -1501,8 +2145,8 @@ impl<'a> TypeChecker<'a> {
 
     pub fn lookup(&self, name: &str) -> Option<&(Type, Topology)> {
         for scope in self.scopes.iter().rev() {
-            if let Some(ty) = scope.get(name) {
-                return Some(ty);
+            if let Some(var) = scope.get(name) {
+                return Some(&var.ty);
             }
         }
         None
@@ -1510,7 +2154,7 @@ impl<'a> TypeChecker<'a> {
 
     pub fn lookup_with_depth(&self, name: &str) -> Option<(&Type, &Topology, usize)> {
         for (i, scope) in self.scopes.iter().enumerate().rev() {
-            if let Some((ty, top)) = scope.get(name) {
+            if let Some(ScopeVar { ty: (ty, top), .. }) = scope.get(name) {
                 return Some((ty, top, i));
             }
         }
@@ -1576,7 +2220,7 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn extent_of(ty: &Type) -> Option<&str> {
         match ty {
             Type::Generic(name, _) => Some(name.as_ref()),
-            Type::Const(expr) => match expr.as_ref() {
+            Type::Const(expr) => match &**expr {
                 Expr::Number(n) => Some(n.value.as_ref()),
                 Expr::Identifier(id) => Some(id.name.as_ref()),
                 _ => None,
@@ -1620,7 +2264,7 @@ impl<'a> TypeChecker<'a> {
                 }
                 for (dim1, dim2) in d1.iter().zip(d2.iter()) {
                     match (dim1, dim2) {
-                        (Dim::Dyn, _) => {}
+                        (Dim::Dyn(_), _) => {}
                         (Dim::Static(Expr::Identifier(id)), Dim::Static(Expr::Number(n))) => {
                             let extent = Type::Generic(n.value.clone(), None);
                             if !Self::bind_dim(&id.name, extent, mapping) {
@@ -1633,7 +2277,7 @@ impl<'a> TypeChecker<'a> {
                                 return false;
                             }
                         }
-                        (Dim::Static(Expr::Identifier(_)), Dim::Dyn) => return false,
+                        (Dim::Static(Expr::Identifier(_)), Dim::Dyn(_)) => return false,
                         _ if dim1 != dim2 => return false,
                         _ => {}
                     }
@@ -1770,7 +2414,7 @@ impl<'a> TypeChecker<'a> {
 
     /// Replace a topology variable (`Custom(name)` with `name` in `topo_mapping`) by its
     /// bound concrete topology; leave everything else unchanged.
-    fn substitute_topology(
+    pub(crate) fn substitute_topology(
         top: Topology,
         topo_mapping: &std::collections::HashMap<crate::symbol::Symbol, Topology>,
     ) -> Topology {
@@ -1939,13 +2583,7 @@ impl<'a> TypeChecker<'a> {
         topo_mapping: &std::collections::HashMap<crate::symbol::Symbol, Topology>,
     ) -> Option<Function> {
         let mut mangled_name = generic_func.name.to_string();
-        // `T::Item` follows from `T`, so it adds nothing to the name.
-        let mut sorted_keys: Vec<&crate::symbol::Symbol> = mapping
-            .keys()
-            .filter(|k| !k.as_ref().contains("::"))
-            .collect();
-        sorted_keys.sort();
-        for g_name in sorted_keys {
+        for g_name in in_declared_order(&generic_func.generics, mapping) {
             if let Some(ty) = mapping.get(g_name) {
                 let Some(type_name) = crate::syntax::identity::specialization_type_name(ty) else {
                     if !self.speculating {
@@ -1960,9 +2598,7 @@ impl<'a> TypeChecker<'a> {
             }
         }
         // Device indices and slice bounds also distinguish topology instantiations.
-        let mut topo_keys: Vec<&crate::symbol::Symbol> = topo_mapping.keys().collect();
-        topo_keys.sort();
-        for g_name in topo_keys {
+        for g_name in in_declared_order(&generic_func.generics, topo_mapping) {
             if let Some(top) = topo_mapping.get(g_name) {
                 let Some(key) = crate::syntax::identity::topology_key(top) else {
                     if !self.speculating {
@@ -2007,8 +2643,11 @@ impl<'a> TypeChecker<'a> {
             .collect();
 
         Some(Function {
+            locals: generic_func.locals.clone(),
             is_unsafe: generic_func.is_unsafe,
-            is_pub: generic_func.is_pub,
+            visibility: generic_func.visibility,
+            exported: generic_func.exported,
+            without_invariant: generic_func.without_invariant,
             name: mangled_name.into(),
             generics: Vec::new(),
             params: new_params,
@@ -2031,6 +2670,7 @@ impl<'a> TypeChecker<'a> {
             doc_comment: generic_func.doc_comment.clone(),
             span: generic_func.span,
             file: generic_func.file.clone(),
+            package: generic_func.package.clone(),
         })
     }
 
@@ -2070,8 +2710,17 @@ impl<'a> TypeChecker<'a> {
     }
 
     pub fn check_function(&mut self, func: &mut Function) {
+        // Before the return for a generic function: its instances have no const parameters.
+        let file = std::mem::replace(&mut self.errors.file, func.file.clone());
+        self.warn_extent_names_that_hide(&func.params, &func.generics, func.span);
+        self.errors.file = file;
         if !func.generics.is_empty() {
             return;
+        }
+        // A function that the compiler made after macro expansion has no list of locals yet. Its
+        // body can hold the IDs of the function that it came from, as a closure's does.
+        if func.locals.is_empty() {
+            crate::syntax::locals::number_locals(func);
         }
         // Diagnostics name the file the function is written in, even when it is a generic
         // instance or a copied default checked from inside another file's function.
@@ -2188,9 +2837,14 @@ impl<'a> TypeChecker<'a> {
         // inside its caller, and the caller's facts are about the caller's variables. So are the
         // changes that the caller's calls wait to apply.
         let prev_constraints = std::mem::take(&mut self.consteval.constraints);
+        let prev_proof_cache = self.proof_cache.take();
+        let prev_declared_names = std::mem::take(&mut self.declared_names);
         let prev_fact_change_frames = std::mem::take(&mut self.fact_change_frames);
+        let prev_references_from_raw_pointers =
+            std::mem::take(&mut self.references_from_raw_pointers);
         let prev_pointer_state = self.pointer_facts_enter_body();
         self.check_atomic_contract(func);
+        self.check_atomic_clause_needed(func);
         // An atomic clause is for the race proof, not for the prover.
         let proved: Vec<Expr> = func
             .ensures
@@ -2199,14 +2853,18 @@ impl<'a> TypeChecker<'a> {
             .cloned()
             .collect();
         let prev_ensures = std::mem::replace(&mut self.consteval.current_ensures, proved);
+        let prev_hidden_parameters = std::mem::take(&mut self.consteval.hidden_parameters);
         let prev_ret_ty = self.current_return_type.clone();
         let prev_fn = std::mem::replace(&mut self.current_function, func.name.as_ref().to_string());
+        let prev_package = std::mem::replace(&mut self.current_package, func.package.clone());
         self.current_return_type = Some(func.return_type.clone());
         // A generic instantiation is checked from inside its caller's body, and the placement
         // walk is per-function: without a fresh slate the caller's tiles placed so far land in
         // the callee's cumulative check (mis-attributed and then lost to the caller, since that
         // check takes the map). Swap the per-function traffic out, restore it on exit.
         let prev_placements = std::mem::take(&mut self.traffic.memory_placements);
+        // The program graph of the body reads which of its variables hold placed tensors.
+        let prev_placed_locals = std::mem::take(&mut self.traffic.placed_locals);
         // A callee checked from inside a caller's `tasks` block is not in that block.
         let prev_tasks = self.tasks.enter_function();
         let prev_call_sites = std::mem::take(&mut self.traffic.call_sites);
@@ -2223,8 +2881,7 @@ impl<'a> TypeChecker<'a> {
         let prev_used_vars = std::mem::take(&mut self.used_vars);
         let prev_declared_vars = std::mem::take(&mut self.declared_vars);
         let prev_declared_mut_vars = std::mem::take(&mut self.declared_mut_vars);
-        let prev_literal_typed_lets = std::mem::take(&mut self.literal_typed_lets);
-        let prev_string_literal_lets = std::mem::take(&mut self.string_literal_lets);
+        self.assert_scope_tables_in_step();
         let prev_changed_vars = std::mem::take(&mut self.changed_vars);
         // The same for `unsafe`: a generic body is checked at the call that needs it, which may
         // be inside the caller's `unsafe` block, but the body is not inside that block.
@@ -2236,9 +2893,19 @@ impl<'a> TypeChecker<'a> {
         // not see the caller's variables, so only the base scope stays.
         let outer_scopes = self.scopes.split_off(1);
         let outer_moved = self.borrow.moved_vars.split_off(1);
+        // The body's scopes reuse the numbers of the caller's scopes.
+        let outer_no_drop_note = std::mem::take(&mut self.borrow.moved_without_a_drop_note);
         let outer_mutable = self.borrow.mutable_vars.split_off(1);
         let outer_bound = self.borrow.bound_behind_ref.split_off(1);
+        let outer_views = self.borrow.views.split_off(1);
         let outer_consteval = self.consteval.env.split_off(1);
+        // A `let` is only in a function body, so the base scope holds none to show the body.
+        assert!(
+            self.literal_typed_lets[0].is_empty() && self.string_literal_lets[0].is_empty(),
+            "a `let` is in the base scope"
+        );
+        let outer_literal_typed = self.literal_typed_lets.split_off(1);
+        let outer_string_literal = self.string_literal_lets.split_off(1);
         // Nor is the body inside a closure of the caller, so its variables are not captures.
         let outer_closure_depths = std::mem::take(&mut self.mono.closure_depths);
         let outer_captures = std::mem::take(&mut self.mono.closure_captures_stack);
@@ -2256,16 +2923,17 @@ impl<'a> TypeChecker<'a> {
         Self::dimension_names(&func.return_type, &mut dims);
         for name in dims {
             if let Some(v) = outer_scopes.iter().rev().find_map(|s| s.get(&name)) {
-                self.scopes
-                    .last_mut()
-                    .unwrap()
-                    .insert(name.clone(), v.clone());
+                let var = ScopeVar {
+                    ty: v.ty.clone(),
+                    local: func.caller_dimension_local(&name),
+                };
+                Rc::make_mut(self.scopes.last_mut().unwrap()).insert(name.clone(), var);
             }
-            if let Some(v) = outer_consteval.iter().rev().find_map(|s| s.get(&name)) {
+            // A variable of the caller without a known value hides an outer constant.
+            if let Some((_, v)) = Self::consteval_lookup(&outer_consteval, &outer_scopes, &name) {
+                let innermost = self.consteval.env.len() - 1;
                 self.consteval
-                    .env
-                    .last_mut()
-                    .unwrap()
+                    .scope_values_mut(innermost)
                     .insert(name, v.clone());
             }
         }
@@ -2279,23 +2947,38 @@ impl<'a> TypeChecker<'a> {
         let prev_params = std::mem::take(&mut self.borrow.current_params);
         let prev_provenance = std::mem::take(&mut self.borrow.ref_provenance);
         let prev_store_targets = std::mem::take(&mut self.borrow.store_targets);
+        let prev_held_until_return = std::mem::take(&mut self.borrow.held_until_return);
+        let prev_ended_by_assignment = std::mem::take(&mut self.borrow.ended_by_assignment);
         let prev_store_target_vars = std::mem::take(&mut self.borrow.store_target_vars);
-        let prev_views = std::mem::take(&mut self.borrow.views);
+        let prev_field_values = std::mem::take(&mut self.borrow.field_values);
+        let prev_expr_tails = std::mem::take(&mut self.borrow.expr_tails);
         let prev_foreign_views = std::mem::take(&mut self.borrow.foreign_views);
         let prev_const_views = std::mem::take(&mut self.borrow.const_views);
+        let prev_refs_to_broadcasts = std::mem::take(&mut self.borrow.refs_to_broadcasts);
         let prev_view_owners = std::mem::take(&mut self.borrow.view_owners_by_let);
+        let prev_declared_views = std::mem::take(&mut self.borrow.declared_views);
         // The borrow table too. A function's body can be checked from inside another's: a
         // generic method is checked when a call first instantiates it. The caller's borrows are
         // not the callee's, and a parameter of the same name (`self` in both) would otherwise
         // make the callee's uses conflict with the caller's live borrows, reported in the
         // callee's source.
         let prev_borrows = self.borrow.take();
+        let prev_held_by_calls = std::mem::take(&mut self.borrow.held_by_calls);
+        let prev_used_later_by_calls = std::mem::take(&mut self.borrow.used_later_by_calls);
+        let prev_pending_lets = std::mem::take(&mut self.borrow.pending_lets);
+        let prev_receiver_holds = std::mem::take(&mut self.borrow.receiver_holds);
+        let prev_pointer_arguments = std::mem::take(&mut self.borrow.pointer_arguments);
+        let prev_operand_borrows = std::mem::take(&mut self.borrow.operand_borrows);
+        let prev_direct_operand_of = self.borrow.direct_operand_of.take();
         let prev_shadowed = self.borrow.take_shadowed();
         let prev_closure_copies = std::mem::take(&mut self.closure_copies);
         let prev_cancel_loops = std::mem::take(&mut self.cancel_loops);
         // A `break` in the body leaves a loop of the body, never a loop around the call.
         let prev_loop_exits = std::mem::take(&mut self.borrow.loop_exits);
+        let prev_loop_logs = std::mem::take(&mut self.borrow.loop_logs);
         let prev_loops_outside = std::mem::take(&mut self.borrow.loops_outside_the_closure);
+        // A `return` in the body leaves this function, not a closure around the call.
+        let prev_closure_bodies = std::mem::take(&mut self.borrow.closure_bodies);
         let in_drop = self.is_drop_impl(func);
         let prev_in_drop = std::mem::replace(&mut self.in_drop, in_drop);
         let in_wait_limit = self.is_wait_limit_impl(func);
@@ -2305,13 +2988,22 @@ impl<'a> TypeChecker<'a> {
         // The drop frames too, so that a raw pointer in a generic callee does not make the
         // caller count as a function that uses raw pointers.
         let prev_drops = std::mem::take(&mut self.borrow.drops);
-        for (name, ty) in &func.params {
-            self.insert(name.to_string(), ty.clone());
+        // The extent names of a caller do not reach the body of a function that it calls.
+        let prev_extent_homes = std::mem::take(&mut self.extent_homes);
+        for (i, (name, ty)) in func.params.iter().enumerate() {
+            let local = func
+                .param_local(i)
+                .expect("the locals of the function are numbered");
+            self.insert_local(name.to_string(), ty.clone(), local);
             // A token that the caller passes must be waited by the function.
             self.note_token_let(name, func.span);
             self.borrow.current_params.insert(name.clone(), ty.clone());
             self.set_mutable(name.as_ref(), func.mut_params.contains(name));
         }
+        self.declare_extent_names(func);
+        // A variable that the checker adds to the body gets its ID from this list.
+        let outer_locals = std::mem::replace(&mut self.locals, std::mem::take(&mut func.locals));
+        let first_new_local = self.locals.len();
         // Inside a transfer lowering, the raw:: primitives may only touch tiles the
         // transfer was given -- record the parameter names they are allowed to name.
         if self.seam.lowering_edge.is_some() {
@@ -2324,9 +3016,12 @@ impl<'a> TypeChecker<'a> {
             .iter()
             .filter(|e| crate::hir::check::atomic_contracts::is_prover_clause(e))
         {
-            self.consteval.constraints.push(req.clone());
+            self.add_fact(req.clone());
         }
+        let outer_invariant_goals = self.start_invariant_proofs(func);
+        let outer_secret_reads = std::mem::take(&mut self.secret_reads);
         self.start_pointer_facts(func);
+        self.give_consts_their_values_in_the_contracts(&func.params);
 
         // Pre-scan: gather the value contracts the consumer's asserts impose, so a
         // transfer seam (checked before the consumer's spawn body) can consult them.
@@ -2363,6 +3058,8 @@ impl<'a> TypeChecker<'a> {
         // made during a probe is not checked again.
         let speculating = std::mem::replace(&mut self.speculating, false);
         self.check_integer_literals_fit(&func.body);
+        self.check_constant_time(func);
+        self.check_no_write_contract(func);
         self.check_borrow_clauses(func);
         self.check_pointer_clauses(func);
         self.print_proved_borrow_clauses(func);
@@ -2374,24 +3071,15 @@ impl<'a> TypeChecker<'a> {
         // without one is checked here, from what is known at the end.
         if !exits && !self.speculating {
             self.prove_pointer_ensures(None, func.span, "at the end of the body");
-            for ens in func
-                .ensures
-                .iter()
-                .filter(|e| crate::hir::check::atomic_contracts::is_prover_clause(e))
-            {
-                if !self.prove_expr(ens) {
-                    self.errors.error_with_code(
-                        crate::diagnostic::DiagnosticCode::E8001,
-                        format!(
-                            "Function '{}' cannot prove postcondition (ensures) at compile time",
-                            func.name
-                        ),
-                        None,
-                    );
-                }
-            }
+            self.prove_invariants_at_return(None, &func.span);
+            // The `ensures` as each `return` reads them.
+            self.prove_ensures(&func.name, None);
         }
         self.consteval.current_ensures = prev_ensures;
+        // The end of the function's scope below must not put back its own `ensures`.
+        self.consteval.hidden_parameters.clear();
+        self.end_invariant_proofs(outer_invariant_goals);
+        self.secret_reads = outer_secret_reads;
 
         // W1009: Unused function parameters. A parameter that only a contract names is used:
         // the contract is about it.
@@ -2402,6 +3090,12 @@ impl<'a> TypeChecker<'a> {
                     in_contracts.push(id.name.clone());
                 }
             });
+        }
+        // A contract about an extent, `n` of `?n`, is about the parameter of the extent.
+        for (extent, p, _) in crate::syntax::types::extent_names(&func.params) {
+            if in_contracts.contains(&extent) {
+                in_contracts.push(func.params[p].0.clone());
+            }
         }
         for (param_name, _) in &func.params {
             let name_str: &str = param_name.as_ref();
@@ -2461,14 +3155,21 @@ impl<'a> TypeChecker<'a> {
             }
         }
 
-        // W1033: a `spawn` loop that runs on one thread although its passes could run at once.
-        if !self.speculating {
-            self.warn_serial_spawn_loops(&func.body);
-        }
+        // The code generators read the extent where the body names it.
+        self.rewrite_extent_names(&mut func.body);
+        self.extent_homes = prev_extent_homes;
         // E6032: an `across` loop in a place or with a size that it may not have.
         if !self.speculating {
             self.check_across_loops(&func.params, &mut func.body);
         }
+        // Record how each `spawn` region's loop runs, which both code generators read, and
+        // warn (W1033) for a loop that runs on one thread although its passes could run at
+        // once. Last, because that check rewrites the body it judges: the record must name the
+        // body the lowering will see, down to the statement index of the loop.
+        //
+        // This runs on every checked copy, a second annotation pass included: what it records
+        // is fixed before any body is checked, so the copies cannot disagree.
+        self.record_spawn_splits(&mut func.body);
 
         // A tile that the GPU keeps in registers takes no shared memory.
         self.leave_out_tiles_in_registers(&func.body);
@@ -2479,11 +3180,28 @@ impl<'a> TypeChecker<'a> {
 
         self.pop_scope();
         assert_eq!(self.scopes.len(), 1, "a function body left a scope open");
+        self.assert_scope_tables_in_step();
+        func.locals = std::mem::replace(&mut self.locals, outer_locals);
+        crate::syntax::locals::give_new_ids(func, first_new_local);
+        crate::syntax::locals::check_locals(func);
+        // A lowering's body is part of a `transfer`, not a step of the program. The graph is
+        // built also inside a probe, because a generic instance made there is not checked again.
+        if self.traffic.build_program_graphs && self.seam.lowering_edge.is_none() {
+            let graph = self.build_program_graph(func);
+            self.traffic.program_graphs.push(graph);
+        }
+        self.traffic.placed_locals = prev_placed_locals;
+        self.consteval.hidden_parameters = prev_hidden_parameters;
         self.scopes.extend(outer_scopes);
         self.borrow.moved_vars.extend(outer_moved);
+        self.borrow.moved_without_a_drop_note = outer_no_drop_note;
         self.borrow.mutable_vars.extend(outer_mutable);
         self.borrow.bound_behind_ref.extend(outer_bound);
+        self.borrow.views.extend(outer_views);
         self.consteval.env.extend(outer_consteval);
+        self.literal_typed_lets.extend(outer_literal_typed);
+        self.string_literal_lets.extend(outer_string_literal);
+        self.assert_scope_tables_in_step();
         self.mono.closure_depths = outer_closure_depths;
         self.mono.closure_captures_stack = outer_captures;
         self.mono.closure_capture_uses = outer_capture_uses;
@@ -2501,24 +3219,49 @@ impl<'a> TypeChecker<'a> {
         self.traffic.scope_releases = prev_scope_releases;
         self.current_return_type = prev_ret_ty;
         self.current_function = prev_fn;
+        self.current_package = prev_package;
         self.consteval.constraints = prev_constraints;
+        self.proof_cache = prev_proof_cache;
+        self.declared_names = prev_declared_names;
         self.fact_change_frames = prev_fact_change_frames;
+        self.references_from_raw_pointers = prev_references_from_raw_pointers;
         self.pointer_facts_leave_body(prev_pointer_state);
         self.set_active_topology(prev_top);
         self.borrow.current_params = prev_params;
         self.borrow.ref_provenance = prev_provenance;
         self.borrow.store_targets = prev_store_targets;
+        self.borrow.held_until_return = prev_held_until_return;
+        self.borrow.ended_by_assignment = prev_ended_by_assignment;
         self.borrow.store_target_vars = prev_store_target_vars;
-        self.borrow.views = prev_views;
+        self.borrow.field_values = prev_field_values;
+        self.borrow.expr_tails = prev_expr_tails;
         self.borrow.foreign_views = prev_foreign_views;
         self.borrow.const_views = prev_const_views;
+        self.borrow.refs_to_broadcasts = prev_refs_to_broadcasts;
         self.borrow.view_owners_by_let = prev_view_owners;
+        self.borrow.declared_views = prev_declared_views;
         self.borrow.restore(prev_borrows);
+        self.borrow.held_by_calls = prev_held_by_calls;
+        self.borrow.used_later_by_calls = prev_used_later_by_calls;
+        self.borrow.pending_lets = prev_pending_lets;
+        assert!(
+            self.borrow.receiver_holds.is_empty()
+                && self.borrow.pointer_arguments.is_empty()
+                && self.borrow.operand_borrows.is_empty()
+                && self.borrow.direct_operand_of.is_none(),
+            "the check of a call in the body did not end its operands"
+        );
+        self.borrow.receiver_holds = prev_receiver_holds;
+        self.borrow.pointer_arguments = prev_pointer_arguments;
+        self.borrow.operand_borrows = prev_operand_borrows;
+        self.borrow.direct_operand_of = prev_direct_operand_of;
         self.borrow.restore_shadowed(prev_shadowed);
         self.closure_copies = prev_closure_copies;
         self.cancel_loops = prev_cancel_loops;
         self.borrow.loop_exits = prev_loop_exits;
+        self.borrow.loop_logs = prev_loop_logs;
         self.borrow.loops_outside_the_closure = prev_loops_outside;
+        self.borrow.closure_bodies = prev_closure_bodies;
         self.in_drop = prev_in_drop;
         self.in_wait_limit = prev_in_wait_limit;
         self.within_depth = prev_within_depth;
@@ -2527,8 +3270,6 @@ impl<'a> TypeChecker<'a> {
         self.used_vars = prev_used_vars;
         self.declared_vars = prev_declared_vars;
         self.declared_mut_vars = prev_declared_mut_vars;
-        self.literal_typed_lets = prev_literal_typed_lets;
-        self.string_literal_lets = prev_string_literal_lets;
         self.changed_vars = prev_changed_vars;
         self.tasks.exit_function(prev_tasks);
         self.in_unsafe_block = prev_in_unsafe;
@@ -2553,14 +3294,14 @@ impl<'a> TypeChecker<'a> {
         let mut expr_parser = crate::parser::Parser::new(&tokens, s);
         if let Ok(expr) = expr_parser.parse_as_expr() {
             if expr_parser.check(&crate::lexer::TokenType::Eof) {
-                return Type::Const(Box::new(expr));
+                return Type::Const(crate::syntax::ConstArg::new(expr));
             }
         }
 
         Type::Unknown
     }
 
-    fn resolve_parsed_type(&self, ty: Type) -> Type {
+    pub(crate) fn resolve_parsed_type(&self, ty: Type) -> Type {
         match ty {
             Type::Struct(name, id) => {
                 // A nominal type name is a struct *or* an enum (both are represented
@@ -3040,5 +3781,47 @@ mod specialization_identity_tests {
             Type::Const(c) => assert!(matches!(*c, Expr::AsCast(_))),
             other => panic!("expected Type::Const(AsCast), got {:?}", other),
         }
+    }
+}
+
+#[cfg(test)]
+mod spawn_pure_freeze_tests {
+    use super::*;
+
+    fn parse(src: &str) -> crate::syntax::Program {
+        let mut lexer = crate::lexer::Lexer::new(src);
+        let tokens = lexer.tokenize();
+        let mut parser = crate::parser::Parser::new(&tokens, src);
+        parser.parse().expect("the source must parse")
+    }
+
+    /// The driver builds the environment from the imported modules with their bodies and the
+    /// entry module with only its signatures, then refills from the entry module alone. The
+    /// freeze of what writes only its own frame must keep the imported functions `build`
+    /// already proved. Replacing the freeze with the refill dropped them, so a `spawn` loop
+    /// that called a pure helper imported from a package was left on one thread.
+    #[test]
+    fn a_refill_keeps_the_imported_functions_that_build_froze() {
+        let package = parse("fn device_exp(x : f32) -> f32 { return x.exp(); }");
+        let entry = parse("fn call_it(x : f32) -> f32 { return device_exp(x); }");
+        // What the driver hands `build`: imported modules with bodies, then the entry module
+        // stripped to its signatures.
+        let modules = vec![package, entry.clone_signature()];
+        let mut env = GlobalAstEnv::build(&modules);
+        assert!(
+            env.spawn_pure.contains_key("device_exp"),
+            "build must prove the imported helper from the body it was given"
+        );
+
+        env.annotate_return_provenances(std::slice::from_ref(&entry));
+
+        assert!(
+            env.spawn_pure.contains_key("device_exp"),
+            "the refill must not drop a helper imported from a package"
+        );
+        assert!(
+            env.spawn_pure.contains_key("call_it"),
+            "the refill must add the entry module's bodies"
+        );
     }
 }

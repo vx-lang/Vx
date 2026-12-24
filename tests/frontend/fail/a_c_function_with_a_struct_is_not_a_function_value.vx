@@ -1,0 +1,30 @@
+//===- a_c_function_with_a_struct_is_not_a_function_value.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// C passes a struct in other registers than Vx does, and the type of a function value does not
+// say which of the two the function is. So a C function with a struct parameter or result
+// cannot be a function value. A call by its name is fine.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=E3073
+
+struct Three {
+  a : i64, b : i64, c : i64
+}
+
+extern {
+  fn take_three(t : Three) -> i64;
+  fn make_three(a : i64) -> Three;
+}
+
+fn main() -> i32 {
+  // CHECK: Error[E3073] at {{.*}}a_c_function_with_a_struct_is_not_a_function_value.vx:[[@LINE+1]]:{{[0-9]+}}: the C function `take_three` takes or returns a struct, so it cannot be a function value yet. Call it by its name
+  let _f = take_three;
+  // CHECK: Error[E3073] at {{.*}}a_c_function_with_a_struct_is_not_a_function_value.vx:[[@LINE+1]]:{{[0-9]+}}: the C function `make_three` takes or returns a struct
+  let _g = make_three;
+  let t = unsafe { make_three(1) };
+  return unsafe { take_three(t) } as i32;
+}

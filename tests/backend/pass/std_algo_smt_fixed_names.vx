@@ -1,0 +1,96 @@
+//===- std_algo_smt_fixed_names.vx - Vx Compiler ------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Before bit-blasting, `std::algo::smt` fixes a name to a constant when an assertion says so at its
+// top level: `(= x c)`, `(= c x)`, a Bool name `p`, or `(not p)`, also inside an `and`. The name
+// then has the bits of the constant, so the query folds to true or false with no search, and the
+// proof of an `unsat` answer has one step. Only the first such assertion of a name fixes it, and a
+// second one is an assertion like any other. `get-value` gives the constant of a fixed name.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s
+import std::algo::smt;
+import std::string;
+import std::vec;
+
+// The bytes of the C string `s`, without its NUL.
+fn bytes_of(s : *const i8) -> Vec<u8> {
+  let mut out = Vec<u8>::new();
+  let mut i = 0;
+  loop {
+    let b = unsafe { s[i] };
+    if b == 0i8 {
+      break;
+    }
+    out.push(b as u8);
+    i += 1;
+  }
+  return out;
+}
+
+// Runs `text` in `s` and prints the answers.
+fn run(s : &mut Session, text : *const i8) -> void {
+  let mut out = String::new();
+  s.run(&bytes_of(text), &mut out);
+  print!("{}", &out);
+}
+
+fn main() -> i32 {
+  let mut s = Session::new();
+  run(&mut s, "(set-option :produce-proofs true)
+(define-fun CONST () (_ BitVec 2) #b01)
+(define-fun TOP () (_ BitVec 2) #b11)
+(declare-const tag (_ BitVec 2))
+(declare-const val (_ BitVec 64))
+(declare-const p Bool)
+(declare-const q Bool)
+(push 1)
+(assert (and (= tag CONST) (= #x000000000000002a val)))
+(assert (or (= tag TOP) (bvult val #x0000000000000007)))
+(check-sat)
+(get-proof)
+(pop 1)
+(push 1)
+(assert (bvult val #x0000000000000005))
+(assert (= val #x0000000000000003))
+(assert p)
+(assert (not q))
+(check-sat)
+(get-value (val p q tag))
+(pop 1)
+(push 1)
+(assert (= tag CONST))
+(assert (= tag TOP))
+(check-sat)
+(get-proof)
+(pop 1)
+(assert (bvugt tag #b10))
+(check-sat)
+(get-value (tag))
+");
+  // `tag` and `val` are fixed, so `(or (= tag TOP) (bvult val 7))` is false: the empty clause
+  // follows from clause 1 (true) and clause 2 (false).
+  // CHECK: {{^}}unsat{{$}}
+  // CHECK-NEXT: {{^}}(proof{{$}}
+  // CHECK-NEXT: {{^}}3 0 1 2 0{{$}}
+  // CHECK-NEXT: {{^}}){{$}}
+  // The assertion that fixes `val` comes after the one that uses it.
+  // CHECK-NEXT: {{^}}sat{{$}}
+  // CHECK-NEXT: {{^}}((val #x0000000000000003){{$}}
+  // CHECK-NEXT: {{^}} (p true){{$}}
+  // CHECK-NEXT: {{^}} (q false){{$}}
+  // CHECK-NEXT: {{^}} (tag #b00)){{$}}
+  // `(= tag CONST)` fixes `tag`, so `(= tag TOP)` is an assertion, and it is false.
+  // CHECK-NEXT: {{^}}unsat{{$}}
+  // CHECK-NEXT: {{^}}(proof{{$}}
+  // CHECK-NEXT: {{^}}3 0 1 2 0{{$}}
+  // CHECK-NEXT: {{^}}){{$}}
+  // After the scopes, nothing fixes `tag`, and the solver finds its value.
+  // CHECK-NEXT: {{^}}sat{{$}}
+  // CHECK-NEXT: {{^}}((tag #b11)){{$}}
+  return 0;
+}

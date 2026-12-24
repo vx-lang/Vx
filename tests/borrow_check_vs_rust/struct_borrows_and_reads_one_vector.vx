@@ -1,0 +1,22 @@
+// Written by hand from struct_borrows_and_reads_one_variable. A struct holds a reference to
+// `v[0]` and the length of `v`. The program clears `v` and then reads through the reference.
+//
+// RUST: E0502
+// VX: E4003
+import std::vec;
+
+struct RV {
+  p : &i64,
+  n : i32,
+}
+
+fn main() -> i32 {
+  let mut v = Vec<i64>::new();
+  v.push(1i64);
+  let mut q = RV {
+    p : v.get_ref(0), n : v.len()
+  };
+  v.clear();
+  println!("{} {}", *q.p, q.n);
+  return 0;
+}

@@ -1,0 +1,15 @@
+date: 2026-11-30T00:32:02Z
+machine: Mac16,12, Apple M4, 10 cores, 32 GB
+os: macOS 27.0.1
+power: Now drawing from 'AC Power'
+z3: Z3 version 4.15.4 - 64 bit
+rustc: rustc 1.95.0 (59807616e 2026-04-14)
+clang: Homebrew clang version 22.1.4
+commit: 331fdc59fa8504913044937e264456a6d6dd4362
+uncommitted changes: yes
+library: <checkout>/target/release/libvx_solver.dylib, built at -O2 by scripts/build_solver_library.sh
+cargo build jobs: 8
+round 1: order z3,vx, load 1.80 2.33 2.88
+round 2: order vx,z3, load 1.80 2.33 2.88
+round 3: order z3,vx, load 1.73 2.31 2.87
+compile: <checkout>/target/release/vxc tests/warnings/pass/w1027_relaxed_transfer_loses_visibility.vx --action emit-mlir, load 1.73 2.31 2.87

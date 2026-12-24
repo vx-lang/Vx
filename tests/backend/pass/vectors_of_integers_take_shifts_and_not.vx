@@ -1,0 +1,72 @@
+//===- vectors_of_integers_take_shifts_and_not.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `<<` and `>>` work lane by lane on two vectors of integers, and each lane takes its count
+// modulo the lane width, as a scalar shift does. So a rotation by 64 leaves a `u64` lane as it
+// was, and a rotation by 65 moves it by 1. `>>` copies the sign bit of a signed lane only.
+// `<<=` and `>>=` work too. `!` flips each lane of a vector of integers or bools. Both code
+// generators compile the program, and the flat one does not fall back to the legacy one.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s
+// RUN: vxc --legacy-codegen %s 2>&1 | FileCheck %s
+// CHECK-NOT: declined
+// CHECK: u64 3 2541551405711093505 9223372036854775809 3{{$}}
+// CHECK-NEXT: u32 2147483649 3221225472 2147483649 24 24{{$}}
+// CHECK-NEXT: shr -16 1073741808{{$}}
+// CHECK-NEXT: assign 2{{$}}
+// CHECK-NEXT: not 9223372036854775806 18364758544493064720 bools 14 1{{$}}
+
+import core::simd;
+
+fn rotate_left_u64(x : <4 x u64>, n : <4 x u64>) -> <4 x u64> {
+  return (x << n) | (x >> (splat(64u64) - n));
+}
+
+fn rotate_left_u32(x : <8 x u32>, n : <8 x u32>) -> <8 x u32> {
+  return (x << n) | (x >> (splat(32u32) - n));
+}
+
+fn main() -> i32 {
+  let mut x : <4 x u64> = splat(0x8000000000000001u64);
+  x[1] = 0x0123456789ABCDEFu64;
+  let mut n : <4 x u64> = splat(1u64);
+  n[1] = 8u64;
+  n[2] = 64u64;
+  n[3] = 65u64;
+  let r = rotate_left_u64(x, n);
+  println!("u64 {} {} {} {}", r[0], r[1], r[2], r[3]);
+  let y : <8 x u32> = splat(0x80000001u32);
+  let mut m : <8 x u32> = splat(4u32);
+  m[0] = 0u32;
+  m[1] = 31u32;
+  m[2] = 32u32;
+  m[3] = 36u32;
+  let s = rotate_left_u32(y, m);
+  println!("u32 {} {} {} {} {}", s[0], s[1], s[2], s[3], s[4]);
+  let negative : <4 x i32> = splat(-64i32);
+  let signed = negative >> splat(2i32);
+  let large : <4 x u32> = splat(4294967232u32);
+  let unsigned = large >> splat(2u32);
+  println!("shr {} {}", signed[0], unsigned[0]);
+  let mut z : <4 x u64> = splat(1u64);
+  z <<= splat(63u64);
+  z >>= splat(62u64);
+  println!("assign {}", z[0]);
+  let flipped = !x;
+  let mut five : <4 x i32> = splat(5i32);
+  five[0] = 0i32;
+  let big = five > splat(4i32);
+  let small = !big;
+  println!(
+    "not {} {} bools {} {}",
+    flipped[0],
+    flipped[1],
+    big.to_bitmask(),
+    small.to_bitmask()
+  );
+  return 0;
+}

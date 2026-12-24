@@ -65,6 +65,35 @@ fn reads_only_name(e: &Expr) -> Option<&str> {
     }
 }
 
+/// Every function that a checker knows by name: the plain ones, the generic templates, and
+/// `instances`, the ones that the checker made so far.
+pub(crate) fn known_functions<'f>(
+    env: &'f crate::hir::GlobalAstEnv<'f>,
+    instances: &'f [(Function, u64)],
+) -> impl Iterator<Item = (&'f crate::symbol::Symbol, &'f Function)> {
+    let syntax = env.syntax_functions.iter().map(|(n, f)| (n, *f));
+    let templates = env.generic_functions.iter().map(|(n, (f, _))| (n, *f));
+    let instances = instances.iter().map(|(f, _)| (&f.name, f));
+    syntax.chain(templates).chain(instances)
+}
+
+/// The parameters with an atomic clause, for each of `functions` that has one. A call to a
+/// generic function names the template before its body is checked and the instance after, so
+/// both are here.
+/// A function that says `writes_only()` or `reads_only(t)` is here too. The proof reads each
+/// argument that is not atomic as a read.
+pub(crate) fn atomic_contracts_of<'f>(
+    functions: impl Iterator<Item = (&'f crate::symbol::Symbol, &'f Function)>,
+) -> HashMap<String, Vec<usize>> {
+    functions
+        .filter_map(|(name, f)| {
+            let params = atomic_params(f);
+            (!params.is_empty() || writes_nothing(f) || f.ensures.iter().any(is_reads_only))
+                .then(|| (name.as_ref().to_string(), params))
+        })
+        .collect()
+}
+
 /// The parameters of `f` that a `reads_only` clause names, by position.
 fn reads_only_params(f: &Function) -> Vec<usize> {
     let names: HashSet<&str> = f.ensures.iter().filter_map(reads_only_name).collect();
@@ -87,7 +116,7 @@ fn is_writes_only(e: &Expr) -> bool {
 }
 
 /// Whether `e` is `writes_only()`: the code writes no memory, as a fence does.
-fn is_writes_nothing(e: &Expr) -> bool {
+pub(crate) fn is_writes_nothing(e: &Expr) -> bool {
     matches!(e, Expr::FunctionCall(fc) if fc.name.as_ref() == "writes_only" && fc.args.is_empty())
 }
 
@@ -298,17 +327,16 @@ impl crate::hir::TypeChecker<'_> {
     }
 
     /// E8007 for the atomic clauses of `f`: each one names a `&` tensor parameter, and the body
-    /// uses that tensor only in atomic operations. An atomic operation is an `mlir!` block whose
-    /// clauses name the tensor, or a call whose callee has a clause for that argument.
+    /// uses that tensor only in atomic operations and size queries (`t.len()`, `t.extent(i)`). An
+    /// atomic operation is an `mlir!` block whose clauses name the tensor, or a call whose callee
+    /// has a clause for that argument.
     pub(crate) fn check_atomic_contract(&mut self, f: &Function) {
         if self.speculating || !f.ensures.iter().any(is_access_clause) {
             return;
         }
         let shown = shown_function(&f.name, |t| self.env.generic_functions.contains_key(t));
         for clause in f.ensures.iter().filter(|e| is_writes_only(e)) {
-            if is_writes_nothing(clause) {
-                self.check_writes_nothing(f, shown, clause.span());
-            } else {
+            if !is_writes_nothing(clause) {
                 self.atomic_error(
                     format!(
                         "`writes_only` takes no arguments here: `writes_only()` says that \
@@ -367,7 +395,8 @@ impl crate::hir::TypeChecker<'_> {
                 format!(
                     "`{}` says `atomic({name})`, so it may use `{name}` only in an atomic \
                      operation: an `mlir!` block with `ensures : [atomic({name})]`, or a call to a \
-                     function that says `atomic` for that argument",
+                     function that says `atomic` for that argument. It may also ask for the size \
+                     of `{name}`",
                     shown
                 ),
                 at,
@@ -503,28 +532,91 @@ impl crate::hir::TypeChecker<'_> {
         }
     }
 
-    /// The parameters with an atomic clause, for each function that has one. A call to a generic
-    /// function names the template before its body is checked and the instance after, so both
-    /// are here.
-    /// A function that says `writes_only()` or `reads_only(t)` is here too. The proof reads
-    /// each argument that is not atomic as a read.
+    /// The parameters with an atomic clause, for each function that has one. See
+    /// `atomic_contracts_of`.
     pub(crate) fn atomic_contracts(&self) -> HashMap<String, Vec<usize>> {
-        self.known_functions()
-            .filter_map(|(name, f)| {
-                let params = atomic_params(f);
-                (!params.is_empty() || writes_nothing(f) || f.ensures.iter().any(is_reads_only))
-                    .then(|| (name.as_ref().to_string(), params))
-            })
-            .collect()
+        atomic_contracts_of(self.known_functions())
     }
 
-    /// Every function the checker knows by name: the plain ones, the generic templates and the
-    /// instances made so far.
+    /// The declared effects of the visible functions.
+    pub(crate) fn call_effects(&self) -> super::call_effects::CallEffects {
+        super::call_effects::CallEffects::from_functions(self.known_functions())
+    }
+
+    /// Methods are resolved to ordinary calls before this local body check.
+    pub(crate) fn check_no_write_contract(&mut self, f: &Function) {
+        let shown = self
+            .mono
+            .method_display_names
+            .get(&f.name)
+            .cloned()
+            .unwrap_or_else(|| {
+                shown_function(&f.name, |t| self.env.generic_functions.contains_key(t)).to_string()
+            });
+        for clause in f.ensures.iter().filter(|e| is_writes_nothing(e)) {
+            self.check_writes_nothing(f, &shown, clause.span());
+        }
+    }
+
+    /// The parameters that the function `name` names in an `atomic` clause. A function that the
+    /// checker does not know names none.
+    pub(crate) fn atomic_params_of(&self, name: &str) -> Vec<usize> {
+        if let Some(f) = self.env.syntax_functions.get(name) {
+            return atomic_params(f);
+        }
+        if let Some((f, _)) = self.env.generic_functions.get(name) {
+            return atomic_params(f);
+        }
+        // Only the name of an instance of a generic function has a `$`.
+        if !name.contains('$') {
+            return Vec::new();
+        }
+        self.mono
+            .functions
+            .iter()
+            .find(|(f, _)| f.name.as_ref() == name)
+            .map_or_else(Vec::new, |(f, _)| atomic_params(f))
+    }
+
+    /// E8021 for each `&` tensor parameter that the body of `f` changes with an atomic
+    /// operation, when `f` has no `atomic` clause for it. A task sees what a call does to a
+    /// tensor only in the signature of the function, so the signature must say it.
+    pub(crate) fn check_atomic_clause_needed(&mut self, f: &Function) {
+        if self.speculating {
+            return;
+        }
+        let named: HashSet<&str> = f.ensures.iter().filter_map(atomic_name).collect();
+        let names: HashSet<String> = f
+            .params
+            .iter()
+            .filter(|(p, ty)| shared_tensor(ty) && !named.contains(p.as_ref()))
+            .map(|(p, _)| p.to_string())
+            .collect();
+        if names.is_empty() {
+            return;
+        }
+        let uses = atomic_uses(&f.body, &names, &|name| self.atomic_params_of(name));
+        let shown = shown_function(&f.name, |t| self.env.generic_functions.contains_key(t));
+        let mut reported = HashSet::new();
+        for (name, at) in uses {
+            if !reported.insert(name.clone()) {
+                continue;
+            }
+            let message = format!(
+                "`{shown}` changes `{name}` with an atomic operation, but its signature does not \
+                 say so. Add `ensures atomic({name})` to `{shown}`. A task reads that clause to \
+                 see that a call changes `{name}`, and then `{shown}` may use `{name}` only in \
+                 atomic operations"
+            );
+            let span = (at != Span::default()).then(|| SourceSpan::from_ast_span(&at));
+            self.errors
+                .error_with_code(DiagnosticCode::E8021, message, span);
+        }
+    }
+
+    /// Every function the checker knows by name. See the free function `known_functions`.
     fn known_functions(&self) -> impl Iterator<Item = (&crate::symbol::Symbol, &Function)> {
-        let syntax = self.env.syntax_functions.iter().map(|(n, f)| (n, *f));
-        let templates = self.env.generic_functions.iter().map(|(n, (f, _))| (n, *f));
-        let instances = self.mono.functions.iter().map(|(f, _)| (&f.name, f));
-        syntax.chain(templates).chain(instances)
+        known_functions(self.env, &self.mono.functions)
     }
 
     /// E8007 for the `reads_only` clauses of `f`. Each one names a `&` tensor parameter. The
@@ -661,9 +753,9 @@ impl crate::hir::TypeChecker<'_> {
     }
 
     /// E8007 for a function `f` that says `writes_only()`. It takes nothing that reaches the
-    /// caller's memory, each `mlir!` block in it says `writes_only()`, and each call in it is to a
-    /// function that says it too. With no globals in the language, it then writes no memory that
-    /// another pass can see.
+    /// caller's memory, each `mlir!` block in it that can reach memory, or that sits inside
+    /// `unsafe { }`, says `writes_only()`, and each call in it is to a function that says it too.
+    /// With no globals in the language, it then writes no memory that another pass can see.
     fn check_writes_nothing(&mut self, f: &Function, shown: &str, at: Span) {
         for (p, ty) in f.params.iter().filter(|(_, ty)| reaches_memory(ty)) {
             self.atomic_error(
@@ -674,35 +766,91 @@ impl crate::hir::TypeChecker<'_> {
                 at,
             );
         }
-        let callees: HashSet<String> = self
-            .known_functions()
-            .filter(|(_, g)| writes_nothing(g))
-            .map(|(n, _)| n.as_ref().to_string())
-            .collect();
+        let effects = self.call_effects();
+        let decls = &self.env.decls;
         let mut bad: Vec<(String, Span)> = Vec::new();
-        crate::syntax::visit_exprs(&f.body, &mut |e| match e {
-            Expr::InlineMlir(m) if !m.ensures.iter().any(is_writes_nothing) => bad.push((
+        let inside_unsafe = crate::hir::purity::mlir_blocks_inside_unsafe(&f.body);
+        if crate::hir::purity::has_a_drop_impl(&f.return_type, decls) {
+            bad.push((
                 format!(
-                    "`{shown}` says `writes_only()`, so each `mlir!` block in it must say \
-                     `ensures : [writes_only()]`"
+                    "`{shown}` says `writes_only()`, but it returns `{}`, whose type has a \
+                     `Drop` impl: dropping the value runs code the contract cannot see",
+                    f.return_type
                 ),
-                m.span,
-            )),
+                at,
+            ));
+        }
+        crate::syntax::visit_exprs(&f.body, &mut |e| match e {
+            // A block that returns a value with a `Drop` impl, or a literal of one, is a
+            // temporary whose drop runs code this contract cannot see. Its type is checked by
+            // the same rule the body-purity walk uses.
+            Expr::InlineMlir(m) if crate::hir::purity::mlir_returns_a_dropped_value(m, decls) => {
+                bad.push((
+                    format!(
+                        "`{shown}` says `writes_only()`, but this `mlir!` block returns a value \
+                         whose type has a `Drop` impl: dropping it runs code the contract cannot \
+                         see"
+                    ),
+                    m.span,
+                ))
+            }
+            // A block that takes a tensor, pointer or reference, names a clobber, or yields a
+            // value that reaches memory can write what the caller sees. One inside `unsafe { }`
+            // can too: the compiler does not check the operations it names. Any of them must say
+            // it writes nothing, and the message names which of these this block is. A checked
+            // block that takes none can only compute values (the program has no globals) and
+            // needs no clause: the same rule the body-purity walk applies.
+            Expr::InlineMlir(m) if !m.ensures.iter().any(is_writes_nothing) => {
+                if let Some(reason) = crate::hir::purity::mlir_reason_for_the_clause(
+                    m,
+                    decls,
+                    inside_unsafe.contains(&(m as *const _)),
+                ) {
+                    bad.push((
+                        format!(
+                            "`{shown}` says `writes_only()`, but this `mlir!` block {reason}, so \
+                             it must say `ensures : [writes_only()]`"
+                        ),
+                        m.span,
+                    ))
+                }
+            }
+            Expr::StructInit(_) | Expr::EnumVariant(_)
+                if crate::hir::purity::builds_a_dropped_value(e, decls) =>
+            {
+                bad.push((
+                    format!(
+                        "`{shown}` says `writes_only()`, but it builds a value whose type has a \
+                         `Drop` impl: dropping it runs code the contract cannot see"
+                    ),
+                    e.span(),
+                ))
+            }
+            // A callee that says `writes_only()`, or one the checker proved writes only its own
+            // frame, writes no memory that another pass can see.
             Expr::FunctionCall(fc)
-                if !callees.contains(fc.name.as_ref())
-                    && !crate::hir::check::parallel::parallel_pure_call(&fc.name) =>
+                if effects.for_callee(&fc.name).may_write_memory
+                    && !self.spawn_pure_before_checking(&fc.name) =>
             {
                 bad.push((
                     format!(
                         "`{shown}` says `writes_only()`, so it may call only a function that says \
-                         it too, but `{}` does not",
-                        fc.name
+                         it too or that the compiler has shown writes only its own variables, \
+                         but `{}` is neither",
+                        self.mono
+                            .method_display_names
+                            .get(&fc.name)
+                            .map(String::as_str)
+                            .unwrap_or(&fc.name)
                     ),
                     fc.span,
                 ))
             }
             Expr::MethodCall(mc) => bad.push((
-                format!("`{shown}` says `writes_only()`, so it may call no method"),
+                format!(
+                    "`{shown}` says `writes_only()`, but the checker cannot establish that \
+                     this method writes no memory"
+                ),
                 mc.span,
             )),
             _ => {}
@@ -713,13 +861,13 @@ impl crate::hir::TypeChecker<'_> {
     }
 }
 
-/// Each use of a name in `names` that is not an atomic operation, with where it is.
-fn non_atomic_uses(
+/// The identifiers that an atomic operation in `body` passes, by address in the tree: an
+/// `mlir!` input that a clause of its block names, or an argument that the called function's
+/// `atomic` clause names. `atomic_params` gives the parameters that a called function names.
+fn atomic_operands(
     body: &[Statement],
-    names: &HashSet<String>,
-    contracts: &HashMap<String, Vec<usize>>,
-) -> Vec<(String, Span)> {
-    // The identifiers that an atomic operation passes, by address in the tree.
+    atomic_params: &dyn Fn(&str) -> Vec<usize>,
+) -> HashSet<*const Expr> {
     let mut atomic: HashSet<*const Expr> = HashSet::new();
     let mark = |e: &Expr, atomic: &mut HashSet<*const Expr>| match e {
         Expr::Identifier(_) => {
@@ -740,20 +888,66 @@ fn non_atomic_uses(
             }
         }
         Expr::FunctionCall(fc) => {
-            if let Some(params) = contracts.get(fc.name.as_ref()) {
-                for &i in params {
-                    if let Some(arg) = fc.args.get(i).filter(|a| passed_tensor(a).is_some()) {
-                        mark(arg, &mut atomic);
-                    }
+            for i in atomic_params(fc.name.as_ref()) {
+                if let Some(arg) = fc.args.get(i).filter(|a| passed_tensor(a).is_some()) {
+                    mark(arg, &mut atomic);
                 }
             }
         }
         _ => {}
     });
+    atomic
+}
+
+/// The tensors whose size `body` asks for, `t.len()` or `t.extent(i)`, by address in the tree.
+/// A size query reads no element.
+fn size_queries(body: &[Statement]) -> HashSet<*const Expr> {
+    let mut queries = HashSet::new();
+    crate::syntax::visit_exprs(body, &mut |e| {
+        if let Expr::MethodCall(mc) = e {
+            if matches!(mc.method_name.as_ref(), "len" | "extent")
+                && matches!(*mc.base, Expr::Identifier(_))
+            {
+                queries.insert(&*mc.base as *const Expr);
+            }
+        }
+    });
+    queries
+}
+
+/// Each use of a name in `names` that is not an atomic operation or a size query, with where it
+/// is.
+fn non_atomic_uses(
+    body: &[Statement],
+    names: &HashSet<String>,
+    contracts: &HashMap<String, Vec<usize>>,
+) -> Vec<(String, Span)> {
+    let mut atomic = atomic_operands(body, &|name| {
+        contracts.get(name).cloned().unwrap_or_default()
+    });
+    atomic.extend(size_queries(body));
     let mut uses = Vec::new();
     crate::syntax::visit_exprs(body, &mut |e| {
         if let Expr::Identifier(id) = e {
             if names.contains(id.name.as_ref()) && !atomic.contains(&(e as *const Expr)) {
+                uses.push((id.name.as_ref().to_string(), id.span));
+            }
+        }
+    });
+    uses
+}
+
+/// Each use of a name in `names` that is an atomic operation, with where it is.
+fn atomic_uses(
+    body: &[Statement],
+    names: &HashSet<String>,
+    atomic_params: &dyn Fn(&str) -> Vec<usize>,
+) -> Vec<(String, Span)> {
+    let atomic = atomic_operands(body, atomic_params);
+    let mut uses = Vec::new();
+    crate::syntax::visit_exprs(body, &mut |e| {
+        if let Expr::Identifier(id) = e {
+            if names.contains(id.name.as_ref()) && atomic.contains(&(e as *const Expr)) {
                 uses.push((id.name.as_ref().to_string(), id.span));
             }
         }

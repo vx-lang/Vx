@@ -1,0 +1,124 @@
+//===- a_slow_path_that_makes_calls_stays_out_of_its_fast_path.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Before LLVM, the compiler inlines a call to a small function, or to a larger one that makes no
+// calls. It leaves a larger function that still makes calls to LLVM's inliner. `take` is a fast
+// path that calls its slow path `refill` only when the pool is empty. `refill` is large and calls
+// `gcd`, so it stays a call in `take`. `take` stays small, so `three` takes in all three calls of
+// `take`. `mix` is large but makes no calls, so `use_mix` takes it in.
+//
+// RUN: vxc %s -O3 --emit-mlir 2>&1 | FileCheck %s --check-prefix=TAKE
+// RUN: vxc %s -O3 --emit-mlir 2>&1 | FileCheck %s --check-prefix=THREE
+// RUN: vxc %s -O3 --emit-mlir 2>&1 | FileCheck %s --check-prefix=MIX
+// RUN: vxc %s -O3 --emit-mlir --legacy-codegen 2>&1 | FileCheck %s --check-prefix=TAKE
+// RUN: vxc %s -O3 2>&1 | FileCheck %s --check-prefix=OUT
+// RUN: vxc %s -O3 --legacy-codegen 2>&1 | FileCheck %s --check-prefix=OUT
+// TAKE-LABEL: func.func @take(
+// TAKE: call @refill(
+// TAKE: {{^  [}]$}}
+// THREE-LABEL: func.func @three(
+// THREE-NOT: call @take(
+// THREE: {{^  [}]$}}
+// MIX-LABEL: func.func @use_mix(
+// MIX-NOT: call @mix(
+// MIX: {{^  [}]$}}
+// OUT: 12 345 1 363237
+// EXPECT: 12 345 1 363237
+
+struct Pool {
+  next : i64,
+  end : i64,
+  refills : i64,
+}
+
+// It calls itself, so it stays a call.
+fn gcd(a : i64, b : i64) -> i64 {
+  if b == 0 {
+    return a;
+  }
+  return gcd(b, a % b);
+}
+
+// The slow path: it makes room for more values, and it makes a call.
+fn refill(p : *mut Pool) -> void {
+  unsafe {
+    let g = gcd((*p).end + 12, 18);
+    (*p).end = ((*p).end * 3 + g) % 1000003;
+    (*p).end = ((*p).end * 5 + 2) % 1000003;
+    (*p).end = ((*p).end * 7 + 3) % 1000003;
+    (*p).end = ((*p).end * 11 + 4) % 1000003;
+    (*p).end = ((*p).end * 13 + 5) % 1000003;
+    (*p).end = ((*p).end * 17 + 6) % 1000003;
+    (*p).end = ((*p).end * 19 + 7) % 1000003;
+    (*p).end = ((*p).end * 23 + 8) % 1000003;
+    (*p).end = ((*p).end * 29 + 9) % 1000003;
+    (*p).end = ((*p).end * 31 + 10) % 1000003;
+    (*p).end = ((*p).end * 37 + 11) % 1000003;
+    (*p).end = ((*p).end * 41 + 12) % 1000003;
+    (*p).end = (*p).next + 64 + (*p).end % 7;
+    (*p).refills = (*p).refills + 1;
+  }
+}
+
+// The fast path: it calls `refill` only when the pool is empty.
+fn take(p : *mut Pool) -> i64 {
+  unsafe {
+    if (*p).next == (*p).end {
+      refill(p);
+    }
+    let v = (*p).next;
+    (*p).next = v + 1;
+    return v;
+  }
+}
+
+fn three(p : *mut Pool) -> i64 {
+  let a = take(p);
+  let b = take(p);
+  let c = take(p);
+  return a * 100 + b * 10 + c;
+}
+
+// Large, but it makes no calls.
+fn mix(x : i64) -> i64 {
+  let mut y = x;
+  y = (y * 31 + 7) % 1000003;
+  y = (y * 37 + 11) % 1000003;
+  y = (y * 41 + 13) % 1000003;
+  y = (y * 43 + 17) % 1000003;
+  y = (y * 47 + 19) % 1000003;
+  y = (y * 53 + 23) % 1000003;
+  y = (y * 59 + 29) % 1000003;
+  y = (y * 61 + 31) % 1000003;
+  y = (y * 67 + 37) % 1000003;
+  y = (y * 71 + 41) % 1000003;
+  y = (y * 73 + 43) % 1000003;
+  y = (y * 79 + 47) % 1000003;
+  y = (y * 83 + 53) % 1000003;
+  y = (y * 89 + 59) % 1000003;
+  y = (y * 97 + 61) % 1000003;
+  y = (y * 101 + 67) % 1000003;
+  y = (y * 103 + 71) % 1000003;
+  y = (y * 107 + 73) % 1000003;
+  y = (y * 109 + 79) % 1000003;
+  y = (y * 113 + 83) % 1000003;
+  return y;
+}
+
+fn use_mix(x : i64) -> i64 {
+  return mix(x) + 1;
+}
+
+fn main() -> i32 {
+  let mut pool = Pool {
+    next : 0, end : 0, refills : 0
+  };
+  let first = three(&mut pool as *mut Pool);
+  let second = three(&mut pool as *mut Pool);
+  println!("{} {} {} {}", first, second, pool.refills, use_mix(5));
+  return 0;
+}

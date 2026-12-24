@@ -80,7 +80,8 @@ vx_view_copy view_of(Desc1 *d, int32_t elem = VX_DTYPE_F32) {
   return v;
 }
 
-// The plan, the copies and the restore, as the CUDA plugin does them.
+// The plan, the copies and the restore, with memcpy. host_fallback_test.cpp
+// tests the code that the CUDA plugin runs around them.
 struct Call {
   std::vector<vx_view_copy> views;
   std::vector<vx_copy_span> spans;

@@ -1,0 +1,56 @@
+//===- a_temporary_in_the_operand_of_an_as_conversion_is_dropped.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A temporary in the operand of an `as` conversion is dropped after the statement, the same way
+// one in `-make(n).n` is. A conversion of a field to f32, a conversion of a field to f64, and a
+// `return` of such an expression each drop it once.
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+
+import core::ops;
+
+struct Noisy {
+  n : i32,
+}
+
+impl Drop for Noisy {
+  fn drop(self : &mut Noisy) -> void {
+    println!("drop {}", self.n);
+  }
+}
+
+fn make(x : i32) -> Noisy {
+  return Noisy {
+    n : x
+  };
+}
+
+fn as_f32(x : i32) -> f32 {
+  return make(x).n as f32;
+}
+
+fn main() -> i32 {
+  // CHECK: {{^}}drop 1{{$}}
+  // CHECK-NEXT: {{^}}a 1{{$}}
+  let a = make(1).n as f32;
+  println!("a {}", a);
+  // CHECK-NEXT: {{^}}drop 2{{$}}
+  // CHECK-NEXT: {{^}}b 2{{$}}
+  let b = make(2).n as f64;
+  println!("b {}", b);
+  // CHECK-NEXT: {{^}}drop 3{{$}}
+  // CHECK-NEXT: {{^}}c -3{{$}}
+  let c = -make(3).n;
+  println!("c {}", c);
+  // CHECK-NEXT: {{^}}drop 4{{$}}
+  // CHECK-NEXT: {{^}}d 4{{$}}
+  let d = as_f32(4);
+  println!("d {}", d);
+  // CHECK-NOT: drop
+  return 0;
+}

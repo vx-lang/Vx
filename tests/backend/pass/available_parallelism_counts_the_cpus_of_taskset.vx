@@ -1,0 +1,22 @@
+//===- available_parallelism_counts_the_cpus_of_taskset.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `available_parallelism` counts the CPUs that the program may use. `taskset -c 0` gives the
+// program 1 CPU and `taskset -c 0,1` gives it 2, on a machine with more CPUs than that.
+//
+// REQUIRES: linux
+// RUN: taskset -c 0 vxc %s 2>&1 | FileCheck %s --check-prefix=ONE
+// RUN: taskset -c 0,1 vxc %s 2>&1 | FileCheck %s --check-prefix=TWO
+// ONE: {{^}}cpus 1{{$}}
+// TWO: {{^}}cpus 2{{$}}
+
+import std::sync::jobs;
+
+fn main() -> i32 {
+  println!("cpus {}", available_parallelism());
+  return 0;
+}

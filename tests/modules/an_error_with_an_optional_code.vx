@@ -8,12 +8,12 @@
 
 import core::option;
 
-struct Error {
-  small: u8,
-  code: Option<i64>
+pub struct Error {
+  pub small : u8,
+  pub code : Option<i64>
 }
 
-fn make_error(code: i64) -> Error {
+pub fn make_error(code: i64) -> Error {
   return Error {
     small: 2u8,
     code: Option<i64>::Some(code)

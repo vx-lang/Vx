@@ -1,0 +1,104 @@
+//===- a_ref_arena_gives_references_that_values_hold.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `RefArena<Node>` holds a binary tree of 1023 nodes, which hold references to their children.
+// The first chunk of the arena has room for 256 values, so the tree needs three chunks. A
+// reference from the first `alloc` still reads its value after 100000 more. After `clear`, a new
+// tree reuses the memory. An arena of a struct with no fields works too.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s
+// RUN: vxc --legacy-codegen %s 2>&1 | FileCheck %s
+// RUN: vxc -O3 %s 2>&1 | FileCheck %s
+// CHECK: nodes 1023, sum 2036
+// CHECK-NEXT: first 7, last 99999
+// CHECK-NEXT: after clear: nodes 7, sum 11
+// CHECK-NEXT: empty values 2
+import core::convert;
+import core::option;
+import std::arena;
+
+struct Node {
+  value : i64,
+  left : Option<&Node>,
+  right : Option<&Node>,
+}
+
+impl Copy for Node {}
+
+// A tree of `depth` levels. The value of each node is the number of levels from it down, so
+// the root holds `depth` and each leaf holds 1.
+fn tree(a : &RefArena<Node>, depth : i32) -> &Node {
+  if depth == 1 {
+    return a.alloc(Node {
+      value : 1, left : Option<&Node>::None(), right : Option<&Node>::None()
+    });
+  }
+  let l = tree(a, depth - 1);
+  let r = tree(a, depth - 1);
+  return a.alloc(Node {
+    value : i64::from(depth), left : Option<&Node>::Some(l), right : Option<&Node>::Some(r)
+  });
+}
+
+// The number of nodes and the sum of their values.
+fn walk(n : &Node, count : &mut i64, sum : &mut i64) -> void {
+  *count = *count + 1;
+  *sum = *sum + n.value;
+  match n.left {
+    Option<&Node>::Some(l) => {
+      walk(l, count, sum);
+    },
+    Option<&Node>::None() => {}
+  }
+  match n.right {
+    Option<&Node>::Some(r) => {
+      walk(r, count, sum);
+    },
+    Option<&Node>::None() => {}
+  }
+}
+
+struct Empty {}
+
+impl Copy for Empty {}
+
+fn main() -> i32 {
+  let mut a = RefArena<Node>::new();
+  let root = tree(&a, 10);
+  let mut count : i64 = 0;
+  let mut sum : i64 = 0;
+  walk(root, &mut count, &mut sum);
+  println!("nodes {}, sum {}", count, sum);
+
+  let b = RefArena<Node>::new();
+  let first = b.alloc(Node {
+    value : 7, left : Option<&Node>::None(), right : Option<&Node>::None()
+  });
+  let mut last = first;
+  for i in 0..100000 {
+    last = b.alloc(Node {
+      value : i64::from(i), left : Option<&Node>::None(), right : Option<&Node>::None()
+    });
+  }
+  println!("first {}, last {}", first.value, last.value);
+
+  a.clear();
+  let small = tree(&a, 3);
+  count = 0;
+  sum = 0;
+  walk(small, &mut count, &mut sum);
+  println!("after clear: nodes {}, sum {}", count, sum);
+
+  let e = RefArena<Empty>::new();
+  let mut empties = 0;
+  for _k in 0..2 {
+    let _x = e.alloc(Empty {});
+    empties += 1;
+  }
+  println!("empty values {}", empties);
+  return 0;
+}

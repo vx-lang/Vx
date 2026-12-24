@@ -24,14 +24,26 @@ import std::sync::channel;
 import std::sync::wait;
 import std::vec;
 
+extern {
+  /// The Rust core behind `available_parallelism`.
+  pkg fn vx_available_parallelism() -> i64;
+}
+
+/// How many CPUs the program can run on, at least 1. It counts the CPUs that the program may use
+/// (`taskset` limits them), as Rust's `std::thread::available_parallelism` does, not all the CPUs
+/// of the machine. A good `n` for `run_jobs` when each job keeps one CPU busy.
+pub fn available_parallelism() -> i64 {
+  return unsafe { vx_available_parallelism() };
+}
+
 /// Why `run_jobs` gave no results.
-enum RunJobsError {
+pub enum RunJobsError {
   // The `tasks` block around the call was cancelled. The jobs that did not start do not run.
   Cancelled,
 }
 
 /// Why `try_run_jobs` gave no results.
-enum TryRunJobsError<E> {
+pub enum TryRunJobsError<E> {
   // A job gave this error. The jobs that did not start then do not run.
   Failed(E),
   // The `tasks` block around the call was cancelled. The jobs that did not start do not run.
@@ -45,7 +57,7 @@ struct JobResult<R> {
 }
 
 /// The number of workers for `jobs` jobs and at most `n` tasks.
-fn worker_count(jobs : i32, n : i64) -> i32 {
+pub fn worker_count(jobs : i32, n : i64) -> i32 {
   assert(n >= 1, "run_jobs: the number of tasks must be at least 1");
   if i64::from(jobs) < n {
     return jobs;
@@ -55,7 +67,7 @@ fn worker_count(jobs : i32, n : i64) -> i32 {
 
 /// The room of the channel that carries the results. At most `workers` tasks send, so it needs
 /// no more room than that, and not the `n` of the call: `n` can be much larger than the jobs.
-fn jobs_channel_room(workers : i32) -> i64 {
+pub fn jobs_channel_room(workers : i32) -> i64 {
   if workers < 1 {
     return 1;
   }
@@ -63,7 +75,7 @@ fn jobs_channel_room(workers : i32) -> i64 {
 }
 
 /// The results in the order of the jobs. Each slot holds a result.
-fn results_in_order<R>(slots : Vec<Option<R>>) -> Vec<R> {
+pub fn results_in_order<R>(slots : Vec<Option<R>>) -> Vec<R> {
   let mut out = Vec<R>::with_capacity(slots.len());
   for slot in slots.into_iter() {
     out.push(slot.expect("run_jobs: each job has a result"));
@@ -72,7 +84,7 @@ fn results_in_order<R>(slots : Vec<Option<R>>) -> Vec<R> {
 }
 
 /// An empty slot for each of `n` jobs.
-fn empty_slots<R>(n : i32) -> Vec<Option<R>> {
+pub fn empty_slots<R>(n : i32) -> Vec<Option<R>> {
   let mut slots = Vec<Option<R>>::with_capacity(n);
   for _i in 0..n {
     slots.push(Option<R>::None);
@@ -84,12 +96,12 @@ fn empty_slots<R>(n : i32) -> Vec<Option<R>> {
 /// results in the order of the jobs. `n` must be at least 1.
 ///
 /// The call returns after each task ends. The tasks borrow `jobs` and call `work` at the same
-/// time, so both must be `Sync`. A closure is `Sync` when each value that it captures is. When the `tasks` block around the call is cancelled, the jobs that did not
+/// time, so both must be `Sync`. A closure is `Sync` when each value that it captures is, and a call of it cannot write any of them. When the `tasks` block around the call is cancelled, the jobs that did not
 /// start do not run, and the call gives `Cancelled`.
 ///
 /// A panic in `work` stops the program, as a panic in any task does. The message names the line
 /// of the panic, and the call does not return.
-fn run_jobs<J : Sync, R : Send + Owned, F : Sync>(jobs : &Vec<J>, n : i64, work : F) -> Result<Vec<R>, RunJobsError> {
+pub fn run_jobs<J : Sync, R : Send + Owned, F : Sync>(jobs : &Vec<J>, n : i64, work : F) -> Result<Vec<R>, RunJobsError> {
   let workers = worker_count(jobs.len(), n);
   let next = AtomicI64::new(0);
   let (tx, rx) = channel<JobResult<R>>(jobs_channel_room(workers));
@@ -106,7 +118,9 @@ fn run_jobs<J : Sync, R : Send + Owned, F : Sync>(jobs : &Vec<J>, n : i64, work 
           }
           let job = i as i32;
           let value : R = work(jobs.get_ref(job));
-          if mine.send(JobResult<R> { job : job, value : value }).is_err() {
+          if mine.send(JobResult<R> {
+            job : job, value : value
+          }).is_err() {
             return;
           }
         }
@@ -115,13 +129,11 @@ fn run_jobs<J : Sync, R : Send + Owned, F : Sync>(jobs : &Vec<J>, n : i64, work 
     drop(tx);
     while arrived < jobs.len() {
       match rx.recv() {
-        Result<JobResult<R>,
-        RecvError>::Ok(r) => {
+        Result<JobResult<R>, RecvError>::Ok(r) => {
           slots.set(r.job, Option<R>::Some(r.value));
           arrived = arrived + 1;
         }
-        Result<JobResult<R>,
-        RecvError>::Err(_e) => {
+        Result<JobResult<R>, RecvError>::Err(_e) => {
           // A cancel from outside: the workers stop by themselves.
           break;
         }
@@ -137,7 +149,7 @@ fn run_jobs<J : Sync, R : Send + Owned, F : Sync>(jobs : &Vec<J>, n : i64, work 
 /// The `tasks` block of `try_run_jobs`. It puts each result in `slots`, and gives true when each
 /// job gave one. It gives false on the first error, which it puts in `failure`, and on a cancel.
 /// Its `return` leaves the block, so the block cancels the workers.
-fn run_until_a_failure<J : Sync, R : Send + Owned, E : Send + Owned, F : Sync>(jobs : &Vec<J>, n : i64, work : F, slots : &mut Vec<Option<R>>, failure : &mut Option<E>) -> bool {
+pub fn run_until_a_failure<J : Sync, R : Send + Owned, E : Send + Owned, F : Sync>(jobs : &Vec<J>, n : i64, work : F, slots : &mut Vec<Option<R>>, failure : &mut Option<E>) -> bool {
   let workers = worker_count(jobs.len(), n);
   let next = AtomicI64::new(0);
   let (tx, rx) = channel<JobResult<Result<R, E>>>(jobs_channel_room(workers));
@@ -153,7 +165,9 @@ fn run_until_a_failure<J : Sync, R : Send + Owned, E : Send + Owned, F : Sync>(j
           }
           let job = i as i32;
           let value : Result<R, E> = work(jobs.get_ref(job));
-          if mine.send(JobResult<Result<R, E>> { job : job, value : value }).is_err() {
+          if mine.send(JobResult<Result<R, E>> {
+            job : job, value : value
+          }).is_err() {
             return;
           }
         }
@@ -162,25 +176,19 @@ fn run_until_a_failure<J : Sync, R : Send + Owned, E : Send + Owned, F : Sync>(j
     drop(tx);
     while arrived < jobs.len() {
       match rx.recv() {
-        Result<JobResult<Result<R,
-        E>>,
-        RecvError>::Ok(r) => {
+        Result<JobResult<Result<R, E>>, RecvError>::Ok(r) => {
           match r.value {
-            Result<R,
-            E>::Ok(v) => {
+            Result<R, E>::Ok(v) => {
               slots.set(r.job, Option<R>::Some(v));
               arrived = arrived + 1;
             }
-            Result<R,
-            E>::Err(e) => {
+            Result<R, E>::Err(e) => {
               *failure = Option<E>::Some(e);
               return false;
             }
           }
         }
-        Result<JobResult<Result<R,
-        E>>,
-        RecvError>::Err(_e) => {
+        Result<JobResult<Result<R, E>>, RecvError>::Err(_e) => {
           return false;
         }
       }
@@ -194,7 +202,7 @@ fn run_until_a_failure<J : Sync, R : Send + Owned, E : Send + Owned, F : Sync>(j
 /// drops the results that arrived before that error.
 ///
 /// A panic in `work` stops the program, as in `run_jobs`.
-fn try_run_jobs<J : Sync, R : Send + Owned, E : Send + Owned, F : Sync>(jobs : &Vec<J>, n : i64, work : F) -> Result<Vec<R>, TryRunJobsError<E>> {
+pub fn try_run_jobs<J : Sync, R : Send + Owned, E : Send + Owned, F : Sync>(jobs : &Vec<J>, n : i64, work : F) -> Result<Vec<R>, TryRunJobsError<E>> {
   let mut slots = empty_slots<R>(jobs.len());
   let mut failure = Option<E>::None;
   if run_until_a_failure<J, R, E, F>(jobs, n, work, &mut slots, &mut failure) {

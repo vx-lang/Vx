@@ -1,0 +1,141 @@
+//===- a_borrow_that_ends_before_a_later_argument.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// An argument can use a vector that a reference holds, when the program uses the reference only
+// before that argument, or when both borrows only read. An earlier argument can read through a
+// reference, or through a struct that holds one, and give a number to the call. A struct that
+// `clone` gives holds no borrow, also when its type contains itself, so it can go to a method of
+// the value that it is a copy of. All of these compile.
+//
+// EXPECT: 0 2 7 4 42 43
+
+import core::clone;
+import std::vec;
+
+struct Point {
+  x : i64,
+  near : Vec<Point>,
+}
+
+impl Clone for Point {
+  fn clone(self : &Point) -> Point {
+    return Point {
+      x : self.x, near : Vec<Point>::new()
+    };
+  }
+}
+
+struct Points {
+  all : Vec<Point>,
+  last : i64,
+}
+
+impl Points {
+  fn keep(self : &mut Points, p : &Point) -> i64 {
+    self.last = p.x;
+    return self.last;
+  }
+
+  fn keep_the_first(self : &mut Points) -> i64 {
+    let p = self.all.get_ref(0).clone();
+    return self.keep(&p);
+  }
+}
+
+fn one(x : i64) -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(x);
+  return v;
+}
+
+struct Holder {
+  r : &i64,
+}
+
+impl Holder {
+  fn read(self : &Holder, k : i64) -> i64 {
+    return *self.r + k;
+  }
+}
+
+fn replace_it(r : &mut Vec<i64>) -> i64 {
+  *r = one(99i64);
+  return 0i64;
+}
+
+fn show(e : &i64, k : i64) -> i64 {
+  return *e + k;
+}
+
+fn clear_it(r : &mut Vec<i64>) -> i64 {
+  r.clear();
+  return 0i64;
+}
+
+fn add(a : i64, b : i64) -> i64 {
+  return a + b;
+}
+
+fn an_earlier_argument_uses_the_reference() -> i64 {
+  let mut v = one(1i64);
+  let r = &mut v;
+  return add(clear_it(r), v.len() as i64);
+}
+
+fn both_borrows_read() -> i64 {
+  let v = one(1i64);
+  let e = v.get_ref(0);
+  return add(*e, v.len() as i64);
+}
+
+fn the_argument_uses_another_vector() -> i64 {
+  let mut v = one(1i64);
+  let w = one(5i64);
+  let r = &mut v;
+  r.push(w.len() as i64);
+  return add(v[0] + v[1], w[0]);
+}
+
+fn a_clone_goes_to_a_method_of_its_source() -> i64 {
+  let mut all = Vec<Point>::new();
+  all.push(Point {
+    x : 4i64, near : Vec<Point>::new()
+  });
+  let mut points = Points {
+    all : all, last : 0i64
+  };
+  return points.keep_the_first();
+}
+
+fn an_earlier_argument_reads_through_the_reference() -> i64 {
+  let mut v = one(41i64);
+  let e = v.get_ref(0);
+  return add(show(e, 1i64), replace_it(&mut v));
+}
+
+fn an_earlier_argument_reads_through_a_struct() -> i64 {
+  let mut v = one(41i64);
+  let h = Holder {
+    r : v.get_ref(0)
+  };
+  return add(h.read(2i64), replace_it(&mut v));
+}
+
+fn main() -> i32 {
+  print(an_earlier_argument_uses_the_reference());
+  print!(" ");
+  print(both_borrows_read());
+  print!(" ");
+  print(the_argument_uses_another_vector());
+  print!(" ");
+  print(a_clone_goes_to_a_method_of_its_source());
+  print!(" ");
+  print(an_earlier_argument_reads_through_the_reference());
+  print!(" ");
+  print(an_earlier_argument_reads_through_a_struct());
+  return 0;
+}

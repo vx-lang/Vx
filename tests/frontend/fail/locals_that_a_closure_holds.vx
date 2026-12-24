@@ -7,9 +7,10 @@
 //===----------------------------------------------------------------------===//
 // RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 //
-// A closure that changes a local holds it `&mut`, and a closure that only reads a struct holds
-// it `&`, until the closure's last use. Until then, the code around the closure must not use
-// the local in a way that the borrow does not allow. A closure that moves a struct takes it.
+// A closure that changes a local holds it `&mut`, and a closure that only reads a struct or a
+// tensor holds it `&`, until the closure's last use. Until then, the code around the closure
+// must not use the local in a way that the borrow does not allow. A closure that moves a
+// struct or a tensor takes it.
 
 struct Log {
   count : i64,
@@ -17,6 +18,10 @@ struct Log {
 
 fn take(l : Log) -> i64 {
   return l.count;
+}
+
+fn take_tensor(t : Tensor<i64, [4]>) -> i64 {
+  return t[0];
 }
 
 // CHECK: Error[E4002] at {{.*}}locals_that_a_closure_holds.vx:[[@LINE+6]]:9: Cannot access 'n' because it is mutably borrowed. The closure 'add' changes it, so it holds it until the last use of 'add'.
@@ -52,9 +57,11 @@ fn two_closures_change_one_local() -> void {
   add_two();
 }
 
-// CHECK: Error[E4009] at {{.*}}locals_that_a_closure_holds.vx:[[@LINE+6]]:7: `log.count` is assigned while it is borrowed, and the borrow is used after the assignment. The closure 'peek' reads it, so it holds it until the last use of 'peek'.
+// CHECK: Error[E4009] at {{.*}}locals_that_a_closure_holds.vx:[[@LINE+8]]:7: `log.count` is assigned while it is borrowed, and the borrow is used after the assignment. The closure 'peek' reads it, so it holds it until the last use of 'peek'.
 fn write_to_a_struct_that_a_closure_reads() -> void {
-  let mut log = Log { count: 0 };
+  let mut log = Log {
+    count: 0
+  };
   let peek = || -> i64 {
     log.count
   };
@@ -62,14 +69,46 @@ fn write_to_a_struct_that_a_closure_reads() -> void {
   print(peek());
 }
 
-// CHECK: Error[E4001] at {{.*}}locals_that_a_closure_holds.vx:[[@LINE+7]]:9: Use of moved or consumed linear variable: log
+// CHECK: Error[E4001] at {{.*}}locals_that_a_closure_holds.vx:[[@LINE+9]]:9: Use of moved or consumed linear variable: log
 fn use_of_a_struct_that_a_closure_moved() -> void {
-  let log = Log { count: 0 };
+  let log = Log {
+    count: 0
+  };
   let eat = || -> i64 {
     take(log)
   };
   print(eat());
   print(log.count);
+}
+
+// CHECK: Error[E4009] at {{.*}}locals_that_a_closure_holds.vx:[[@LINE+6]]:4: `t[0]` is assigned while it is borrowed, and the borrow is used after the assignment. The closure 'peek' reads it, so it holds it until the last use of 'peek'.
+fn write_to_a_tensor_that_a_closure_reads() -> void {
+  let mut t = Tensor<i64, [4]>::fill(1);
+  let peek = || -> i64 {
+    t[0]
+  };
+  t[0] = 3;
+  print(peek());
+}
+
+// CHECK: Error[E4002] at {{.*}}locals_that_a_closure_holds.vx:[[@LINE+6]]:9: Cannot access 't' because it is mutably borrowed. The closure 'set' changes it, so it holds it until the last use of 'set'.
+fn read_of_a_tensor_that_a_closure_changes() -> void {
+  let mut t = Tensor<i64, [4]>::fill(1);
+  let set = || -> void {
+    t[0] = 2;
+  };
+  print(t[0]);
+  set();
+}
+
+// CHECK: Error[E4001] at {{.*}}locals_that_a_closure_holds.vx:[[@LINE+7]]:9: Use of moved or consumed linear variable: t
+fn use_of_a_tensor_that_a_closure_moved() -> void {
+  let t = Tensor<i64, [4]>::fill(1);
+  let eat = || -> i64 {
+    take_tensor(t)
+  };
+  print(eat());
+  print(t[0]);
 }
 
 // A local that is not `mut` gets one error, at the change in the body.
@@ -88,6 +127,9 @@ fn main() -> i32 {
   two_closures_change_one_local();
   write_to_a_struct_that_a_closure_reads();
   use_of_a_struct_that_a_closure_moved();
+  write_to_a_tensor_that_a_closure_reads();
+  read_of_a_tensor_that_a_closure_changes();
+  use_of_a_tensor_that_a_closure_moved();
   change_of_a_local_that_is_not_mut();
   return 0;
 }

@@ -1,0 +1,97 @@
+//===- a_function_with_several_question_marks_keeps_its_result_in_registers.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Each `?` in `header` passes the error up through its own stack slot. LLVM keeps such a slot
+// in registers. But MLIR passes merged blocks that differ only in their slot: one block then
+// took the slot as an argument, and LLVM had to keep every slot in memory. At -O3 `header`
+// had stack slots, and it stored the error on each call that returned `Ok`.
+// `opt` needs a target: with none, an `i64` in the error has 4-byte alignment, which 64-bit
+// targets do not use, and LLVM keeps some slots for that reason alone.
+//
+// RUN: vxc %s -O3 --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | opt -mtriple=x86_64-unknown-linux-gnu -passes='default<O3>' -S | FileCheck %s # flat-codegen
+// RUN: vxc %s -O3 --run | FileCheck %s --check-prefix=OUT
+// CHECK-LABEL: define {{.*}} @"{{.*}}Reader$header"(
+// CHECK-NOT: alloca
+// CHECK: {{^}}}
+//
+// OUT: {{^}}16706{{$}}
+// OUT-NEXT: {{^}}3{{$}}
+// OUT-NEXT: {{^}}2{{$}}
+import core::convert;
+import core::ptr;
+import core::option;
+import core::result;
+
+struct BigError {
+  kind : i32,
+  offset : u64,
+  column : Option<i32>,
+  page : Option<i32>,
+  reason : *const i8,
+}
+
+struct Reader {
+  data : *const u8,
+  len : u64,
+  pos : u64,
+}
+
+impl Reader {
+  fn byte(self : &mut Reader) -> Result<u8, BigError> {
+    if self.pos >= self.len {
+      return Result<u8, BigError>::Err(BigError {
+        kind: 2, offset: self.pos, column: Option<i32>::None(), page: Option<i32>::None(), reason: "the input ends"
+      });
+    }
+    let b = unsafe { *add(self.data, self.pos as usize) };
+    self.pos = self.pos + 1;
+    return Result<u8, BigError>::Ok(b);
+  }
+
+  // Calls itself on a first byte `!`, so LLVM keeps it as a function.
+  fn header(self : &mut Reader) -> Result<u32, BigError> {
+    let at = self.pos;
+    let a = self.byte()?;
+    if a == 33u8 {
+      return self.header();
+    }
+    let b = self.byte()?;
+    if a == 48u8 {
+      return Result<u32, BigError>::Err(BigError {
+        kind: 3, offset: at, column: Option<i32>::None(), page: Option<i32>::None(), reason: "a header starts with the digit 0"
+      });
+    }
+    return Result<u32, BigError>::Ok(u32::from(a) * 256u32 + u32::from(b));
+  }
+}
+
+fn kind_or_value(r : Result<u32, BigError>) -> u32 {
+  return match r {
+    Result<u32, BigError>::Ok(v) => {
+      v
+    }
+    Result<u32, BigError>::Err(e) => {
+      e.kind as u32
+    }
+  };
+}
+
+fn main() -> i32 {
+  let mut good = Reader {
+    data: "!AB" as *const u8, len: 3u64, pos: 0u64
+  };
+  println!("{}", kind_or_value(good.header()));
+  let mut zero = Reader {
+    data: "0A" as *const u8, len: 2u64, pos: 0u64
+  };
+  println!("{}", kind_or_value(zero.header()));
+  let mut short = Reader {
+    data: "C" as *const u8, len: 1u64, pos: 0u64
+  };
+  println!("{}", kind_or_value(short.header()));
+  return 0;
+}

@@ -1,0 +1,91 @@
+//===- a_variable_of_a_block_with_the_name_of_an_outer_one_keeps_its_borrows.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A block declares its own `r`, which hides the outer `r` and points into `v`. The inner `r` ends
+// with the block, and the outer `r` points into `w`. So the push to `v` after the block is
+// allowed, in an `if`, in a `loop` and in a `for`, also when the inner `r` is still in use at a
+// `break`.
+//
+// EXPECT: in an if: 10
+// EXPECT: in a loop: 10
+// EXPECT: in a loop, in use at a break: 5
+// EXPECT: in a for, in use at a break: 5
+import std::vec;
+
+fn one() -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(5i64);
+  return v;
+}
+
+fn in_an_if(c : bool) -> i64 {
+  let mut v = one();
+  let w = one();
+  let r = w.get_ref(0);
+  let mut sum = 0i64;
+  if c {
+    let r = v.get_ref(0);
+    sum = sum + *r;
+  }
+  v.push(6i64);
+  return sum + *r;
+}
+
+fn in_a_loop() -> i64 {
+  let mut v = one();
+  let w = one();
+  let r = w.get_ref(0);
+  let mut sum = 0i64;
+  loop {
+    let r = v.get_ref(0);
+    sum = sum + *r;
+    break;
+  }
+  v.push(6i64);
+  return sum + *r;
+}
+
+fn in_a_loop_in_use_at_a_break(c : bool) -> i64 {
+  let mut v = one();
+  let w = one();
+  let r = w.get_ref(0);
+  let mut sum = 0i64;
+  loop {
+    let r = v.get_ref(0);
+    if c {
+      break;
+    }
+    sum = sum + *r;
+    break;
+  }
+  v.push(6i64);
+  return sum + *r;
+}
+
+fn in_a_for_in_use_at_a_break(c : bool) -> i64 {
+  let mut v = one();
+  let w = one();
+  let r = w.get_ref(0);
+  let mut sum = 0i64;
+  for i in 0..2 {
+    let r = v.get_ref(0);
+    if c {
+      break;
+    }
+    sum = sum + *r;
+  }
+  v.push(6i64);
+  return sum + *r;
+}
+
+fn main() -> i32 {
+  println!("in an if: {}", in_an_if(true));
+  println!("in a loop: {}", in_a_loop());
+  println!("in a loop, in use at a break: {}", in_a_loop_in_use_at_a_break(true));
+  println!("in a for, in use at a break: {}", in_a_for_in_use_at_a_break(true));
+  return 0;
+}

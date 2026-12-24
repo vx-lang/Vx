@@ -13,13 +13,14 @@
 // Items are matched by name. An item's GID includes a hash of the path the library was compiled
 // from, so one library built in two directories has two sets of GIDs.
 //
-// Every item in a `.vxlib` counts as public API: a program can call a function through a
-// `.vxlib` whether or not the function is `pub`.
+// Only a `pub` function, method, struct, enum, trait or constant is API, because a program can
+// call or name no other item through a `.vxlib`. A change to any other item is no change to the
+// interface.
 //
 //===----------------------------------------------------------------------===//
 
-use crate::gid::TypeId;
-use crate::registry::{FnSig, ImmutableGlobalRegistry, StructFields};
+use crate::gid::{TypeId, Visibility};
+use crate::registry::{ConstSig, FnSig, ImmutableGlobalRegistry, StructFields, TraitSig};
 use crate::symbol::Symbol;
 use crate::syntax::ElementType;
 use std::collections::BTreeMap;
@@ -73,24 +74,15 @@ impl ApiDiff {
 }
 
 /// What a `.vxlib` does not hold, so a comparison cannot see a change to it.
-pub const NOT_COMPARED: &str =
-    "traits, enums whose variants carry data, constants, and the bounds of generic parameters";
+pub const NOT_COMPARED: &str = "enums whose variants carry data, a float constant that is not a \
+                                 literal, the bounds of generic parameters, the type parameters of \
+                                 a trait method, and `requires` and `ensures`";
 
 /// Read the interface that `vxc --emit-interface` wrote to `path`.
 pub fn read_interface(path: &Path) -> Result<ImmutableGlobalRegistry, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    // The file starts with a count of 32-byte entries. Check it here, because the decoder
-    // trusts it and would panic on a short file.
-    let fits = bytes.len() >= 8 && {
-        let count = u64::from_le_bytes(bytes[..8].try_into().unwrap());
-        count
-            .checked_mul(std::mem::size_of::<TypeId>() as u64)
-            .is_some_and(|size| size <= (bytes.len() - 8) as u64)
-    };
-    if !fits {
-        return Err(format!("{} is not a .vxlib file", path.display()));
-    }
-    let metadata = crate::metadata::VxMetadata::load_from_buffer(&bytes);
+    let metadata = crate::metadata::VxMetadata::load_from_buffer(&bytes)
+        .map_err(|e| format!("{} is not a .vxlib file: {e}", path.display()))?;
     crate::metadata::deserialize_registry_interface(metadata.interface_data)
         .map_err(|e| format!("{}: {e}", path.display()))
 }
@@ -102,7 +94,16 @@ pub fn diff(old: &ImmutableGlobalRegistry, new: &ImmutableGlobalRegistry) -> Api
     compare_functions(&mut diff, "method", &methods(old), &methods(new));
     compare_structs(&mut diff, &structs(old), &structs(new));
     compare_enums(&mut diff, &enums(old), &enums(new));
+    compare_traits(&mut diff, &by_name(&old.traits), &by_name(&new.traits));
+    compare_consts(&mut diff, &by_name(&old.consts), &by_name(&new.consts));
     diff
+}
+
+fn by_name<T>(table: &rustc_hash::FxHashMap<Symbol, T>) -> BTreeMap<String, &T> {
+    table
+        .iter()
+        .map(|(name, t)| (name.to_string(), t))
+        .collect()
 }
 
 fn functions(r: &ImmutableGlobalRegistry) -> BTreeMap<String, &FnSig> {
@@ -126,10 +127,18 @@ fn structs(r: &ImmutableGlobalRegistry) -> BTreeMap<String, &StructFields> {
         .collect()
 }
 
-fn enums(r: &ImmutableGlobalRegistry) -> BTreeMap<String, &Vec<Symbol>> {
+/// Each enum, with its variants and whether it is `pub`.
+fn enums(r: &ImmutableGlobalRegistry) -> BTreeMap<String, (&Vec<Symbol>, bool)> {
     r.enum_variants
         .iter()
-        .map(|(name, variants)| (name.to_string(), variants))
+        .map(|(name, variants)| {
+            let level = r
+                .enum_levels
+                .get(name)
+                .unwrap_or_else(|| panic!("the enum {name} has no level"));
+            let public = level.visibility == Visibility::Public;
+            (name.to_string(), (variants, public))
+        })
         .collect()
 }
 
@@ -155,11 +164,11 @@ fn type_name(r: &ImmutableGlobalRegistry, id: TypeId) -> String {
 }
 
 /// The scalar types a method can be declared on. A scalar missing here prints as its GID.
-fn scalars() -> [ElementType; 22] {
+fn scalars() -> [ElementType; 24] {
     use ElementType::*;
     [
         F16, F32, F64, BF16, F8E4M3, F8E5M2, F4E2M1, F8E8M0, I4, U4, I8, U8, I16, U16, I32, U32,
-        I64, U64, I128, U128, USize, Bool,
+        I64, U64, I128, U128, I256, U256, USize, Bool,
     ]
 }
 
@@ -181,11 +190,16 @@ fn compare_functions(
     old: &BTreeMap<String, &FnSig>,
     new: &BTreeMap<String, &FnSig>,
 ) {
-    for (name, old_sig) in old {
+    let public = |sig: &FnSig| sig.visibility == Visibility::Public;
+    for (name, old_sig) in old.iter().filter(|(_, sig)| public(sig)) {
         let Some(new_sig) = new.get(name) else {
             diff.push(Bump::Major, format!("{kind} `{name}` was removed"));
             continue;
         };
+        if !public(new_sig) {
+            diff.push(Bump::Major, format!("{kind} `{name}` is no longer `pub`"));
+            continue;
+        }
         if shape(old_sig) != shape(new_sig) {
             diff.push(
                 Bump::Major,
@@ -211,8 +225,14 @@ fn compare_functions(
             _ => {}
         }
     }
-    for name in new.keys().filter(|name| !old.contains_key(*name)) {
-        diff.push(Bump::Minor, format!("{kind} `{name}` was added"));
+    for (name, _) in new.iter().filter(|(_, sig)| public(sig)) {
+        match old.get(name) {
+            None => diff.push(Bump::Minor, format!("{kind} `{name}` was added")),
+            Some(old_sig) if !public(old_sig) => {
+                diff.push(Bump::Minor, format!("{kind} `{name}` became `pub`"))
+            }
+            Some(_) => {}
+        }
     }
 }
 
@@ -227,11 +247,16 @@ fn compare_structs(
             .map(|(name, ty)| (name.to_string(), ty.to_string()))
             .collect()
     };
-    for (name, old_struct) in old {
+    let public = |s: &StructFields| s.level.visibility == Visibility::Public;
+    for (name, old_struct) in old.iter().filter(|(_, s)| public(s)) {
         let Some(new_struct) = new.get(name) else {
             diff.push(Bump::Major, format!("struct `{name}` was removed"));
             continue;
         };
+        if !public(new_struct) {
+            diff.push(Bump::Major, format!("struct `{name}` is no longer `pub`"));
+            continue;
+        }
         if old_struct.generics != new_struct.generics {
             let list = |s: &StructFields| {
                 s.generics
@@ -265,6 +290,32 @@ fn compare_structs(
                 Some(_) => {}
             }
         }
+        // Other packages can read or change a field only when its level to do so is `pub`. A
+        // field that no other package can use still sets the layout, so the checks above count
+        // every field.
+        for (field, _) in old_struct.fields.iter() {
+            let (Some(was), Some(is)) =
+                (old_struct.field_level(field), new_struct.field_level(field))
+            else {
+                continue;
+            };
+            let public = |v| v == Visibility::Public;
+            for (what, before, after) in
+                [("read", was.read, is.read), ("change", was.write, is.write)]
+            {
+                match (public(before), public(after)) {
+                    (true, false) => diff.push(
+                        Bump::Major,
+                        format!("other packages can no longer {what} field `{field}` of struct `{name}`"),
+                    ),
+                    (false, true) => diff.push(
+                        Bump::Minor,
+                        format!("other packages can now {what} field `{field}` of struct `{name}`"),
+                    ),
+                    _ => {}
+                }
+            }
+        }
         // A struct literal must give every field, so a new field breaks the code that builds one.
         for field in new_fields.keys().filter(|f| !old_fields.contains_key(*f)) {
             diff.push(
@@ -273,21 +324,31 @@ fn compare_structs(
             );
         }
     }
-    for name in new.keys().filter(|name| !old.contains_key(*name)) {
-        diff.push(Bump::Minor, format!("struct `{name}` was added"));
+    for (name, _) in new.iter().filter(|(_, s)| public(s)) {
+        match old.get(name) {
+            None => diff.push(Bump::Minor, format!("struct `{name}` was added")),
+            Some(old_struct) if !public(old_struct) => {
+                diff.push(Bump::Minor, format!("struct `{name}` became `pub`"))
+            }
+            Some(_) => {}
+        }
     }
 }
 
 fn compare_enums(
     diff: &mut ApiDiff,
-    old: &BTreeMap<String, &Vec<Symbol>>,
-    new: &BTreeMap<String, &Vec<Symbol>>,
+    old: &BTreeMap<String, (&Vec<Symbol>, bool)>,
+    new: &BTreeMap<String, (&Vec<Symbol>, bool)>,
 ) {
-    for (name, old_variants) in old {
-        let Some(new_variants) = new.get(name) else {
+    for (name, (old_variants, _)) in old.iter().filter(|(_, (_, public))| *public) {
+        let Some((new_variants, new_public)) = new.get(name) else {
             diff.push(Bump::Major, format!("enum `{name}` was removed"));
             continue;
         };
+        if !new_public {
+            diff.push(Bump::Major, format!("enum `{name}` is no longer `pub`"));
+            continue;
+        }
         for variant in old_variants.iter().filter(|v| !new_variants.contains(v)) {
             diff.push(
                 Bump::Major,
@@ -311,7 +372,200 @@ fn compare_enums(
             );
         }
     }
-    for name in new.keys().filter(|name| !old.contains_key(*name)) {
-        diff.push(Bump::Minor, format!("enum `{name}` was added"));
+    for (name, _) in new.iter().filter(|(_, (_, public))| *public) {
+        match old.get(name) {
+            None => diff.push(Bump::Minor, format!("enum `{name}` was added")),
+            Some((_, false)) => diff.push(Bump::Minor, format!("enum `{name}` became `pub`")),
+            Some(_) => {}
+        }
+    }
+}
+
+fn compare_traits(
+    diff: &mut ApiDiff,
+    old: &BTreeMap<String, &TraitSig>,
+    new: &BTreeMap<String, &TraitSig>,
+) {
+    let public = |t: &TraitSig| t.level.visibility == Visibility::Public;
+    let signature = |m: &crate::registry::TraitMethodSig| {
+        let params: Vec<String> = m.params.iter().map(|t| t.to_string()).collect();
+        format!("fn({}) -> {}", params.join(", "), m.ret_ty)
+    };
+    for (name, old_trait) in old.iter().filter(|(_, t)| public(t)) {
+        let Some(new_trait) = new.get(name) else {
+            diff.push(Bump::Major, format!("trait `{name}` was removed"));
+            continue;
+        };
+        if !public(new_trait) {
+            diff.push(Bump::Major, format!("trait `{name}` is no longer `pub`"));
+            continue;
+        }
+        match (old_trait.sealed, new_trait.sealed) {
+            (false, true) => diff.push(
+                Bump::Major,
+                format!(
+                    "trait `{name}` became sealed, so other packages can no longer implement it"
+                ),
+            ),
+            (true, false) => diff.push(Bump::Minor, format!("trait `{name}` is no longer sealed")),
+            _ => {}
+        }
+        // Only the package of a sealed trait implements it. So a change that each impl must follow
+        // breaks no other package.
+        let (for_impls, kind, each) = match old_trait.sealed {
+            true => (Bump::Minor, "sealed trait", ""),
+            false => (Bump::Major, "trait", ", which each impl must now "),
+        };
+        if old_trait.generics != new_trait.generics {
+            let list = |t: &TraitSig| {
+                let names: Vec<&str> = t.generics.iter().map(|g| g.as_ref()).collect();
+                names.join(", ")
+            };
+            diff.push(
+                Bump::Major,
+                format!(
+                    "trait `{name}` changed its type parameters from `<{}>` to `<{}>`",
+                    list(old_trait),
+                    list(new_trait)
+                ),
+            );
+        }
+        for assoc in (old_trait.assoc_types.iter()).filter(|a| !new_trait.assoc_types.contains(a)) {
+            diff.push(
+                Bump::Major,
+                format!("associated type `{name}::{assoc}` was removed"),
+            );
+        }
+        // Each impl in another package must bind a new associated type.
+        for assoc in (new_trait.assoc_types.iter()).filter(|a| !old_trait.assoc_types.contains(a)) {
+            let bind = if each.is_empty() {
+                String::new()
+            } else {
+                format!("{each}bind")
+            };
+            diff.push(
+                for_impls,
+                format!("{kind} `{name}` has a new associated type `{assoc}`{bind}"),
+            );
+        }
+        let methods = |t: &'_ TraitSig| -> BTreeMap<String, crate::registry::TraitMethodSig> {
+            (t.methods.iter())
+                .map(|m| (m.name.to_string(), m.clone()))
+                .collect()
+        };
+        let (old_methods, new_methods) = (methods(old_trait), methods(new_trait));
+        for (method, old_m) in &old_methods {
+            let Some(new_m) = new_methods.get(method) else {
+                diff.push(
+                    Bump::Major,
+                    format!("method `{name}::{method}` was removed"),
+                );
+                continue;
+            };
+            if signature(old_m) != signature(new_m) {
+                diff.push(
+                    Bump::Major,
+                    format!(
+                        "method `{name}::{method}` changed from `{}` to `{}`",
+                        signature(old_m),
+                        signature(new_m)
+                    ),
+                );
+            }
+            match (old_m.has_default, new_m.has_default) {
+                (true, false) if !old_trait.sealed => diff.push(
+                    Bump::Major,
+                    format!("method `{name}::{method}` lost its default body, so each impl must now give it"),
+                ),
+                (false, true) => diff.push(
+                    Bump::Minor,
+                    format!("method `{name}::{method}` has a default body now"),
+                ),
+                _ => {}
+            }
+        }
+        // Each impl in another package must give a new method that has no default body.
+        for (method, new_m) in new_methods
+            .iter()
+            .filter(|(m, _)| !old_methods.contains_key(*m))
+        {
+            if new_m.has_default {
+                diff.push(
+                    Bump::Minor,
+                    format!("trait `{name}` has a new method `{method}` with a default body"),
+                );
+            } else {
+                let give = if each.is_empty() {
+                    String::new()
+                } else {
+                    format!("{each}give")
+                };
+                diff.push(
+                    for_impls,
+                    format!("{kind} `{name}` has a new method `{method}`{give}"),
+                );
+            }
+        }
+    }
+    for (name, _) in new.iter().filter(|(_, t)| public(t)) {
+        match old.get(name) {
+            None => diff.push(Bump::Minor, format!("trait `{name}` was added")),
+            Some(old_trait) if !public(old_trait) => {
+                diff.push(Bump::Minor, format!("trait `{name}` became `pub`"))
+            }
+            Some(_) => {}
+        }
+    }
+}
+
+fn compare_consts(
+    diff: &mut ApiDiff,
+    old: &BTreeMap<String, &ConstSig>,
+    new: &BTreeMap<String, &ConstSig>,
+) {
+    let public = |c: &ConstSig| c.level.visibility == Visibility::Public;
+    let value = |c: &ConstSig| match &c.value {
+        Ok(value) => value.to_string(),
+        Err(_) => "unknown".to_string(),
+    };
+    for (name, old_const) in old.iter().filter(|(_, c)| public(c)) {
+        let Some(new_const) = new.get(name) else {
+            diff.push(Bump::Major, format!("constant `{name}` was removed"));
+            continue;
+        };
+        if !public(new_const) {
+            diff.push(Bump::Major, format!("constant `{name}` is no longer `pub`"));
+            continue;
+        }
+        if old_const.ty != new_const.ty {
+            diff.push(
+                Bump::Major,
+                format!(
+                    "constant `{name}` changed its type from `{}` to `{}`",
+                    old_const.ty, new_const.ty
+                ),
+            );
+        } else if old_const.value != new_const.value {
+            // A program puts the value in its own code, so a program built with the old value
+            // keeps it.
+            diff.push(
+                Bump::Major,
+                format!(
+                    "constant `{name}` changed its value from `{}` to `{}`, and a program built \
+                     with the old value keeps it",
+                    value(old_const),
+                    value(new_const)
+                ),
+            );
+        }
+    }
+    for (name, _) in new.iter().filter(|(_, c)| public(c)) {
+        match old.get(name) {
+            None => diff.push(Bump::Minor, format!("constant `{name}` was added")),
+            Some(old_const) if !public(old_const) => {
+                diff.push(Bump::Minor, format!("constant `{name}` became `pub`"))
+            }
+            Some(_) => {}
+        }
     }
 }

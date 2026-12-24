@@ -120,10 +120,38 @@ Each tool's path can be overridden by an environment variable — `MLIR_TRANSLAT
 `LLC_PATH`, `CLANG_PATH` — which is how a packaged toolchain points at its own copies rather than
 whatever is on `PATH`.
 
-`--action emit-obj` does not use that chain. It builds an MLIR execution engine in process and asks
-it to write an object file (`ObjectEmitter` in `src/jit.rs`). A program that calls `grad`, `vjp` or
-`jvp` is the exception: those calls are filled in by the Enzyme pass in `opt`, so its object is built
-by the chain up to `llc`.
+`--action emit-exe` runs the same chain and keeps the executable (`build_program` in
+`src/jit.rs`). `--action emit-obj` runs the chain up to `llc`, and runs `llc` at `-O2` or higher.
+
+For a foreign Linux target, pass a `--host` file that declares the target machine. Environment
+variables do not select a target. `emit-exe` also needs `VX_SYSROOT`, `VX_GCC_TOOLCHAIN`, and
+`VX_RUNTIME_LIB_DIR`. `VX_RUNTIME_LIB_DIR` must name the directory with `libvx_std_core.so` built
+for the target. Build that runtime from this tree so it carries the `libvx_std_core.so` SONAME.
+Without the SONAME, the executable may record the runtime's build path in `DT_NEEDED`.
+
+Foreign `emit-exe` also needs `VX_MLIR_RUNNER_LIB_DIR`. This directory must contain target-built
+`libmlir_c_runner_utils.so`, `libmlir_runner_utils.so`, `libmlir_float16_utils.so`, and
+`libvx_mlir_shims.so`. Every foreign executable needs these libraries, even when it prints no
+tensor. The link records them in `DT_NEEDED`, as the native link does.
+
+The target loader must find these libraries when the executable starts. Set `LD_LIBRARY_PATH` or
+install the libraries in a target library directory. `LD_LIBRARY_PATH` works only for a library
+with a SONAME. The target shim `libvx_mlir_shims.so` needs `-Wl,-soname,libvx_mlir_shims.so`.
+An LLVM CMake build gives the runner libraries a SONAME. A hand-built runner library needs the
+same flag. Without a SONAME, the linker writes the library's build path into `DT_NEEDED`.
+`VX_RUNTIME_LIB_DIR` and `VX_MLIR_RUNNER_LIB_DIR` only set link-time paths. They do not add runtime
+paths to the executable.
+
+To build the three MLIR runner libraries, compile MLIR for the target with
+`MLIR_ENABLE_EXECUTION_ENGINE=ON`. Use the LLVM source that `scripts/provision/build_llvm.sh`
+clones. Compile `runtime/vx_mlir_shims.c` for the target with the
+`-Wl,-soname,libvx_mlir_shims.so` flag. [P5.1 of #4305](https://github.com/vx-lang/Vx/issues/4305)
+tracks building these libraries in `scripts/provision/build_llvm.sh`.
+
+A Debian cross-GCC may report `/` from `-print-sysroot` while its target libraries live under
+`/usr/<triple>`. The sysroot and a QEMU `-L` loader prefix are separate settings. Cross-linking uses
+`-fuse-ld=lld`, so `ld.lld` must be on `PATH`. It ignores `VX_DISPATCH_LIB` and omits dispatch
+libraries. Programs that use dispatch need target-built versions. `--run` remains native-only.
 
 ## What `vxc` can be asked to do
 
@@ -136,6 +164,7 @@ by the chain up to `llc`.
 | `emit-mlir` | Print the generated MLIR. |
 | `emit-llvm` | Print LLVM IR. |
 | `emit-obj` | Write an object file. |
+| `emit-exe` | Write the program that `run` would run. |
 | `emit-interface` | Write the module's public interface. |
 | `run` | Compile and execute. `--run` is the shorthand. |
 

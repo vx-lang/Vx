@@ -64,6 +64,7 @@ impl<'a> Parser<'a> {
             let temp = format!("$match{}", self.tuple_lets);
             self.tuple_lets += 1;
             self.prefix_stmts.push(Statement::LetDecl(LetDeclStmt {
+                local: None,
                 name: temp.clone().into(),
                 is_mut: false,
                 ty_ann: None,
@@ -180,7 +181,8 @@ impl<'a> Parser<'a> {
             ArmPattern::Plain(plain) => match plain.as_ref() {
                 Pattern::Wildcard => {}
                 Pattern::Literal(lit) => steps.push(Step::Test(equals(value, lit))),
-                Pattern::Identifier(name) => binds.push(Statement::LetDecl(LetDeclStmt {
+                Pattern::Identifier(name, _) => binds.push(Statement::LetDecl(LetDeclStmt {
+                    local: None,
                     name: name.clone(),
                     is_mut: false,
                     ty_ann: None,
@@ -189,14 +191,19 @@ impl<'a> Parser<'a> {
                 })),
                 // The variant's `match` binds a name or `_` itself. Anything else in its payload,
                 // a literal or another variant, is bound to a temporary and tested inside.
-                Pattern::EnumVariant(enum_name, variant, payload) => {
+                Pattern::EnumVariant {
+                    enum_name,
+                    type_args,
+                    variant_name: variant,
+                    payload,
+                } => {
                     let mut then = Vec::new();
                     let payload = payload.as_ref().map(|elems| {
                         elems
                             .iter()
                             .map(|p| match p {
                                 Pattern::Wildcard => Pattern::Wildcard,
-                                Pattern::Identifier(_) => p.clone(),
+                                Pattern::Identifier(_, _) => p.clone(),
                                 _ => {
                                     let temp = format!("$payload{}", self.tuple_lets);
                                     self.tuple_lets += 1;
@@ -206,7 +213,7 @@ impl<'a> Parser<'a> {
                                         &mut then,
                                         binds,
                                     );
-                                    Pattern::Identifier(temp.into())
+                                    Pattern::Identifier(temp.into(), None)
                                 }
                             })
                             .collect()
@@ -214,6 +221,7 @@ impl<'a> Parser<'a> {
                     steps.push(Step::Variant {
                         value: value.clone(),
                         enum_name: enum_name.clone(),
+                        type_args: type_args.clone(),
                         variant: variant.clone(),
                         payload,
                         then,
@@ -234,6 +242,7 @@ enum Step {
     Variant {
         value: Expr,
         enum_name: Symbol,
+        type_args: Option<Vec<Type>>,
         variant: Symbol,
         payload: Option<Vec<Pattern>>,
         then: Vec<Step>,
@@ -282,6 +291,7 @@ fn build_steps(
         Step::Variant {
             value,
             enum_name,
+            type_args,
             variant,
             payload,
             then,
@@ -291,11 +301,12 @@ fn build_steps(
                 Box::new(value.clone()),
                 vec![
                     MatchArm {
-                        pattern: Pattern::EnumVariant(
-                            enum_name.clone(),
-                            variant.clone(),
-                            payload.clone(),
-                        ),
+                        pattern: Pattern::EnumVariant {
+                            enum_name: enum_name.clone(),
+                            type_args: type_args.clone(),
+                            variant_name: variant.clone(),
+                            payload: payload.clone(),
+                        },
                         body: build_steps(arms, i, &inner, body),
                         span: Span::default(),
                     },
@@ -362,7 +373,7 @@ fn element(value: &Expr, i: usize) -> Expr {
     Expr::MemberAccess(MemberAccessExpr {
         base: Box::new(value.clone()),
         member: format!("_{i}").into(),
-        struct_name: None,
+        struct_ty: None,
         span: Span::default(),
     })
 }
@@ -384,6 +395,7 @@ pub(crate) fn has_elements(n: usize, value: &Expr, span: Span) -> Expr {
 
 fn identifier(name: &str) -> Expr {
     Expr::Identifier(IdentifierExpr {
+        local: None,
         name: name.into(),
         span: Span::default(),
     })

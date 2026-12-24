@@ -31,6 +31,7 @@ import VxMemoryModel.BroadcastOrders
 import VxMemoryModel.BroadcastExample
 import VxMemoryModel.Footprint
 import VxMemoryModel.FootprintExample
+import VxMemoryModel.SpawnCaptureExample
 import VxMemoryModel.ChanFootprint
 import VxMemoryModel.LockFootprint
 import VxMemoryModel.ChanFootprintExample

@@ -13,64 +13,64 @@
 // Two to six elements. Nothing here is meant to be named directly.
 
 /// A pair.
-struct Tuple2<A, B> {
-  _0 : A,
-  _1 : B,
+pub struct Tuple2<A, B> {
+  pub _0 : A,
+  pub _1 : B,
 }
 
 /// Three values.
-struct Tuple3<A, B, C> {
-  _0 : A,
-  _1 : B,
-  _2 : C,
+pub struct Tuple3<A, B, C> {
+  pub _0 : A,
+  pub _1 : B,
+  pub _2 : C,
 }
 
 /// Four values.
-struct Tuple4<A, B, C, D> {
-  _0 : A,
-  _1 : B,
-  _2 : C,
-  _3 : D,
+pub struct Tuple4<A, B, C, D> {
+  pub _0 : A,
+  pub _1 : B,
+  pub _2 : C,
+  pub _3 : D,
 }
 
 /// Five values.
-struct Tuple5<A, B, C, D, E> {
-  _0 : A,
-  _1 : B,
-  _2 : C,
-  _3 : D,
-  _4 : E,
+pub struct Tuple5<A, B, C, D, E> {
+  pub _0 : A,
+  pub _1 : B,
+  pub _2 : C,
+  pub _3 : D,
+  pub _4 : E,
 }
 
 /// Six values.
-struct Tuple6<A, B, C, D, E, F> {
-  _0 : A,
-  _1 : B,
-  _2 : C,
-  _3 : D,
-  _4 : E,
-  _5 : F,
+pub struct Tuple6<A, B, C, D, E, F> {
+  pub _0 : A,
+  pub _1 : B,
+  pub _2 : C,
+  pub _3 : D,
+  pub _4 : E,
+  pub _5 : F,
 }
 
 /// `true`, for a tuple of exactly two elements; any other tuple is a type error. A tuple `let` or
 /// `match` calls one of these, so a pattern with the wrong number of elements is rejected. They
 /// run where they are called, so a tuple pattern works in a GPU region too.
-fn has_2_elements<A, B>(_t : &Tuple2<A, B>) on Topology::Any -> bool {
+pub fn has_2_elements<A, B>(_t : &Tuple2<A, B>) on Topology::Any -> bool {
   return true;
 }
 
-fn has_3_elements<A, B, C>(_t : &Tuple3<A, B, C>) on Topology::Any -> bool {
+pub fn has_3_elements<A, B, C>(_t : &Tuple3<A, B, C>) on Topology::Any -> bool {
   return true;
 }
 
-fn has_4_elements<A, B, C, D>(_t : &Tuple4<A, B, C, D>) on Topology::Any -> bool {
+pub fn has_4_elements<A, B, C, D>(_t : &Tuple4<A, B, C, D>) on Topology::Any -> bool {
   return true;
 }
 
-fn has_5_elements<A, B, C, D, E>(_t : &Tuple5<A, B, C, D, E>) on Topology::Any -> bool {
+pub fn has_5_elements<A, B, C, D, E>(_t : &Tuple5<A, B, C, D, E>) on Topology::Any -> bool {
   return true;
 }
 
-fn has_6_elements<A, B, C, D, E, F>(_t : &Tuple6<A, B, C, D, E, F>) on Topology::Any -> bool {
+pub fn has_6_elements<A, B, C, D, E, F>(_t : &Tuple6<A, B, C, D, E, F>) on Topology::Any -> bool {
   return true;
 }

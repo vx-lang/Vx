@@ -186,6 +186,10 @@ fn main() -> i32 {
 
 `_` matches anything. It is usually the last arm.
 
+A `match` on a number with no `_` arm runs no arm when the number has no arm of its own. So a
+function that returns a value cannot end with such a `match`. The compiler reports E3020, and a
+`_` arm fixes it.
+
 `match` is most useful with an `enum`, where each arm handles one variant:
 
 ```rust
@@ -200,6 +204,27 @@ fn main() -> i32 {
         Colour::Red => { return 0; }
         Colour::Green => { return 1; }
     }
+}
+```
+
+A `match` on a reference gives each name in a pattern a reference to its part of the value.
+Through a `&mut`, an arm can change that part in place. To get a copy of each part instead,
+match on `*o`.
+
+```rust
+import std::vec;
+
+fn add_one(o : &mut Option<i32>) -> void {
+    match o {
+        Option::Some(x) => { *x = *x + 1; }
+        Option::None => {}
+    }
+}
+
+fn main() -> i32 {
+    let mut o = Option<i32>::Some(4);
+    add_one(&mut o);
+    return o.unwrap() - 5;
 }
 ```
 

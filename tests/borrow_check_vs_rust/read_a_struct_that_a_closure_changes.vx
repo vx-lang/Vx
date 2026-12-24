@@ -1,0 +1,22 @@
+// A closure changes a field of a struct, so it holds a `&mut` borrow of the struct. The program
+// reads the field before it calls the closure.
+// From rust-lang/rust 1.95.0 tests/ui/nll/closure-borrow-spans.rs.
+//
+// RUST: E0503
+// VX: E4002
+struct P {
+  n : i64,
+}
+
+fn main() -> i32 {
+  let mut x = P {
+    n : 1i64
+  };
+  let f = || -> void {
+    x.n = 0i64;
+  };
+  let y = x.n;
+  f();
+  println!("{}", y);
+  return 0;
+}

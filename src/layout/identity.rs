@@ -146,7 +146,7 @@ impl AggregateIdentities {
                 Expr::MemberAccess(expr) => {
                     normalize_constant(&mut expr.base);
                     expr.span = Span::default();
-                    expr.struct_name = None;
+                    expr.struct_ty = None;
                 }
                 Expr::IndexAccess(expr) => {
                     normalize_constant(&mut expr.base);
@@ -245,7 +245,7 @@ fn aggregate_type_key(ty: &Type, identities: &AggregateIdentities) -> Option<Str
                 key.begin("dimensions");
                 for dim in dims {
                     match dim {
-                        Dim::Dyn => key.atom("dynamic", ""),
+                        Dim::Dyn(_) => key.atom("dynamic", ""),
                         Dim::Static(expr) => write_const_key(expr, key)?,
                     }
                 }

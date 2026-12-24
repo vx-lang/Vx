@@ -1,0 +1,22 @@
+// Inside the block of an `else`, the last use of a `&` borrow of `x` comes before the assignment
+// to `x`, so the borrow has ended.
+//
+// RUST: accepts
+// VX: accepts
+fn f(k : i64) -> i64 {
+  let mut x = 1i64;
+  let mut y = 0i64;
+  if k > 5i64 {
+    y = 1i64;
+  } else {
+    let a = &x;
+    y = *a;
+    x = 2i64;
+  }
+  return x + y;
+}
+
+fn main() -> i32 {
+  println!("{}", f(1i64));
+  return 0;
+}

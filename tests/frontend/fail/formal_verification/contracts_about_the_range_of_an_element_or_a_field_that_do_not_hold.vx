@@ -1,0 +1,55 @@
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: Warning[W1005] {{.*}}.vx:38:3: `a` is already a parameter of this function; this `let` hides it
+// CHECK: Warning[W1005] {{.*}}.vx:46:3: `p` is already a parameter of this function; this `let` hides it
+// CHECK: Error[E8001] {{.*}} Function '_the_range_ends_at_255' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_two_fields_can_add_to_510' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_let_hides_the_parameter' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_let_hides_a_struct_parameter' cannot prove postcondition
+//
+// An element or a field of a `u8` parameter is between 0 and 255. The prover must refuse each
+// `ensures` below, because it needs a smaller range, or because a `let` hides the parameter.
+// `contracts_about_the_range_of_an_element_or_a_field.vx` has the proofs that it makes.
+
+import core::convert;
+
+struct Pixel {
+  r : u8,
+  g : u8,
+}
+
+struct Signed {
+  r : i64,
+  g : i64,
+}
+
+fn _the_range_ends_at_255(a : &Tensor<u8, [4]>) -> u32
+ensures return < 255u32 {
+  return u32::from(a[1]);
+}
+
+fn _two_fields_can_add_to_510(p : &Pixel) -> u32
+ensures return < 510u32 {
+  return u32::from(p.r) + u32::from(p.g);
+}
+
+// The new `a` has elements of type `i64`, so `a[1]` can be -5.
+fn _a_let_hides_the_parameter(a : &Tensor<u8, [4]>) -> i64
+ensures return >= 0 {
+  let mut a : Tensor<i64, [4]> = Tensor<i64, [4]>::new();
+  a[1] = -5;
+  return a[1];
+}
+
+// The same for a field.
+fn _a_let_hides_a_struct_parameter(p : &Pixel) -> i64
+ensures return >= 0 {
+  let mut p : Signed = Signed {
+    r: 0, g: 0
+  };
+  p.r = -5;
+  return p.r;
+}
+
+fn main() -> i32 {
+  return 0;
+}

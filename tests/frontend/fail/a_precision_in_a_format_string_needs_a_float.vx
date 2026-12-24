@@ -1,0 +1,17 @@
+//===- a_precision_in_a_format_string_needs_a_float.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// `{:.N}` gives the decimals of a float, so its value must be an `f32` or an `f64`.
+
+fn main() -> i32 {
+  let count : i64 = 3;
+  // CHECK: Error[E3004] at {{.*}}a_precision_in_a_format_string_needs_a_float.vx:[[@LINE+1]]:{{[0-9]+}}: Type mismatch in a format string: `{:.N}` prints a float with N decimals, so its value must be an f32 or an f64, not i64
+  println!("count {:.2}", count);
+  return 0;
+}

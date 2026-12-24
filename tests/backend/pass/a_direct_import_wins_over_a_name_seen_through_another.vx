@@ -1,0 +1,25 @@
+//===- a_direct_import_wins_over_a_name_seen_through_another.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// clash_left declares `Point`. imports_clash_middle declares none, but it imports clash_middle,
+// which declares another `Point`. This program imports both, so it sees both. The `Point` of its
+// direct import clash_left wins, as an import in Rust does not bring in the imports of its module.
+// imports_clash_middle still uses the `Point` of clash_middle.
+import tests::modules::clash_left;
+import tests::modules::imports_clash_middle;
+
+fn main() -> i32 {
+  let p = Point {
+    x : 12i64
+  };
+  println!("the Point of clash_left has x {}", p.x);
+  println!("imports_clash_middle gives w {}", middle_w());
+  return 0;
+}
+
+// EXPECT: the Point of clash_left has x 12
+// EXPECT: imports_clash_middle gives w 30

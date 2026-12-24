@@ -1,0 +1,125 @@
+//===- a_holder_or_its_reference_changed_after_a_store_in_a_loop_keeps_the_vec_borrowed.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Each loop below stores a reference to an element of `v` in a holder. Then it gives a new value to
+// that holder, or to the variable that points at the holder. That new value does not remove every
+// copy of the stored reference, so the `push` is an error.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+import std::vec;
+
+struct Holder {
+  r : &i64,
+}
+
+struct Links {
+  left : &mut Holder,
+}
+
+// Stores the reference `r` in the holder `h`.
+fn keep(h : &mut Holder, r : &i64) -> void {
+  h.r = r;
+}
+
+fn one() -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(5i64);
+  return v;
+}
+
+// `h1` gets a new value at the start of each pass, but `h2.r = h1.r` copied the reference first.
+fn a_chain_between_two_outer_holders() -> i64 {
+  let zero = 0i64;
+  let mut v = one();
+  let mut h1 = Holder {
+    r : &zero
+  };
+  let mut h2 = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    h1 = Holder {
+      r : &zero
+    };
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      keep(&mut h1, v.get_ref(0));
+      h2.r = h1.r;
+    }
+  }
+  return *h2.r;
+}
+
+// `p` points at `h2` after the call. `h1` still holds the reference, and the `return` reads it.
+fn a_mutable_reference_reassigned_after_a_store(v : &mut Vec<i64>) -> i64 {
+  let zero = 0i64;
+  let mut h1 = Holder {
+    r : &zero
+  };
+  let mut h2 = Holder {
+    r : &zero
+  };
+  let mut p = &mut h1;
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      keep(p, v.get_ref(0));
+      p = &mut h2;
+    }
+  }
+  return *h1.r + *p.r;
+}
+
+// Each pass ends with a new value for `links`, so `links.left` points at `h2` after the first pass.
+fn a_struct_field_reference_retargeted_to_another_holder(v : &mut Vec<i64>) -> i64 {
+  let zero = 0i64;
+  let mut h1 = Holder {
+    r : &zero
+  };
+  let mut h2 = Holder {
+    r : &zero
+  };
+  let mut links = Links {
+    left : &mut h1
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      keep(links.left, v.get_ref(0));
+    }
+    links = Links {
+      left : &mut h2
+    };
+  }
+  return *h2.r;
+}
+
+// From the second pass on, the call stores through `p` in `h2`. The `push` comes after the loop.
+fn a_forwarded_store_stays_borrowed_after_the_loop(v : &mut Vec<i64>) -> i64 {
+  let zero = 0i64;
+  let mut h1 = Holder {
+    r : &zero
+  };
+  let mut h2 = Holder {
+    r : &zero
+  };
+  let mut p = &mut h1;
+  for i in 0..3 {
+    keep(p, v.get_ref(0));
+    p = &mut h2;
+  }
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *h2.r;
+}
+
+fn main() -> i32 {
+  return 0;
+}

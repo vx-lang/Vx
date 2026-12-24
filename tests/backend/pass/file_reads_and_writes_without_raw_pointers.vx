@@ -37,14 +37,12 @@ extern {
 /// `text` with a NUL byte after it.
 fn with_a_nul(text : *const i8) -> String {
   let length = unsafe { string_length(text) };
-  let s = String {
-    ptr : unsafe { vx_string_with_len(i64::from(length + 1)) }
-  };
-  let p = unsafe { vx_string_as_mut_ptr(s.ptr) };
+  let raw = unsafe { vx_string_with_len(i64::from(length + 1)) };
+  let p = unsafe { vx_string_as_mut_ptr(raw) };
   for i in 0..length {
     unsafe { p[i] = text[i]; }
   }
-  return s;
+  return unsafe { String::from_raw(raw) };
 }
 
 fn report_error(call : *const i8, e : FileError) -> void {
@@ -58,8 +56,14 @@ fn report_error(call : *const i8, e : FileError) -> void {
     FileError::PermissionDenied => {
       println!("{}: PermissionDenied", call);
     }
+    FileError::AlreadyExists => {
+      println!("{}: AlreadyExists", call);
+    }
     FileError::NotInFolder => {
       println!("{}: NotInFolder", call);
+    }
+    FileError::InvalidInput => {
+      println!("{}: InvalidInput", call);
     }
     FileError::Os(code) => {
       println!("{}: Os({})", call, code);
@@ -69,12 +73,10 @@ fn report_error(call : *const i8, e : FileError) -> void {
 
 fn report_count(call : *const i8, result : Result<u64, FileError>) -> void {
   match result {
-    Result<u64,
-    FileError>::Ok(count) => {
+    Result<u64, FileError>::Ok(count) => {
       println!("{}: {}", call, count);
     }
-    Result<u64,
-    FileError>::Err(e) => {
+    Result<u64, FileError>::Err(e) => {
       report_error(call, e);
     }
   }
@@ -82,12 +84,10 @@ fn report_count(call : *const i8, result : Result<u64, FileError>) -> void {
 
 fn report_open(call : *const i8, result : Result<File, FileError>) -> void {
   match result {
-    Result<File,
-    FileError>::Ok(_file) => {
+    Result<File, FileError>::Ok(_file) => {
       println!("{}: opened", call);
     }
-    Result<File,
-    FileError>::Err(e) => {
+    Result<File, FileError>::Err(e) => {
       report_error(call, e);
     }
   }

@@ -17,19 +17,7 @@ use super::super::*;
 
 /// How an operator is written, for a diagnostic that has to name it.
 pub(crate) fn binary_op_symbol(op: &BinaryOp) -> &'static str {
-    match op {
-        BinaryOp::Add => "+",
-        BinaryOp::Sub => "-",
-        BinaryOp::Mul => "*",
-        BinaryOp::MatMul => "@",
-        BinaryOp::Div => "/",
-        BinaryOp::Rem => "%",
-        BinaryOp::BitAnd => "&",
-        BinaryOp::BitOr => "|",
-        BinaryOp::BitXor => "^",
-        BinaryOp::Shl => "<<",
-        BinaryOp::Shr => ">>",
-    }
+    op.symbol()
 }
 
 /// Whether `e` is arithmetic on fp8 or fp4 values that the checker moved to f32: a narrow value
@@ -266,21 +254,44 @@ impl<'a> TypeChecker<'a> {
                     return Type::Unknown;
                 }
             }
-            // `t as f32`: a cast of each element of a float tensor, to a tensor of the same
-            // shape. On a slice, it narrows a widened slice back into half storage, which the
-            // assignment rules require rather than performing silently.
-            (Type::Tensor(src_el, dims, top), Type::Scalar(dst_el))
-                if src_el.is_float() && dst_el.is_float() =>
-            {
-                return Type::Tensor(dst_el.clone(), dims.clone(), top.clone());
-            }
-            // A borrowed tensor, such as a parameter `a : &Tensor<bf16, ..>`.
-            (Type::Borrow { inner, .. }, Type::Scalar(dst_el)) if dst_el.is_float() => {
-                if let Type::Tensor(src_el, dims, top) = &**inner {
-                    if src_el.is_float() {
-                        return Type::Tensor(dst_el.clone(), dims.clone(), top.clone());
-                    }
+            // `t as f32` and `v as f32`: a cast of each element of a tensor, or of each lane of a
+            // vector, with the rule for one number. The shape stays. On a slice, it narrows a
+            // widened slice back into half storage, which the assignment rules require.
+            (src, Type::Scalar(dst_el)) if Self::shaped_elements(src).is_some() => {
+                let src_el = Self::shaped_elements(src).expect("a vector or a tensor");
+                if let Some(why) = Self::element_cast_refused(&src_el, dst_el) {
+                    self.errors.error_with_code(
+                        crate::diagnostic::DiagnosticCode::E3011,
+                        why,
+                        Some(crate::diagnostic::SourceSpan::from_ast_span(&expr.span)),
+                    );
+                    return Type::Unknown;
                 }
+                return match src {
+                    Type::Simd(_, n) => Type::Simd(dst_el.clone(), *n),
+                    Type::Tensor(_, dims, top) => {
+                        Type::Tensor(dst_el.clone(), dims.clone(), top.clone())
+                    }
+                    Type::Borrow { inner, .. } => match &**inner {
+                        Type::Tensor(_, dims, top) => {
+                            Type::Tensor(dst_el.clone(), dims.clone(), top.clone())
+                        }
+                        _ => unreachable!("shaped_elements accepts a borrow of a tensor only"),
+                    },
+                    _ => unreachable!("shaped_elements accepts a vector or a tensor only"),
+                };
+            }
+            // A cast names the new element type, not the vector type: `v as f32`.
+            (Type::Simd(_, n), Type::Simd(dst_el, m)) if n == m => {
+                self.errors.error_with_code(
+                    crate::diagnostic::DiagnosticCode::E3011,
+                    format!(
+                        "a cast of a vector names the type of its lanes: write `as {dst_el}`, \
+                         not `as {target_ty}`"
+                    ),
+                    Some(crate::diagnostic::SourceSpan::from_ast_span(&expr.span)),
+                );
+                return Type::Unknown;
             }
             (Type::Scalar(src), Type::Scalar(dst)) => {
                 // Rust's rule: only a `bool` casts to a `bool`. From an integer the cast kept
@@ -358,6 +369,25 @@ impl<'a> TypeChecker<'a> {
             {
                 return target_ty;
             }
+            // A pointer to an integer to a pointer to an integer of the same width, as
+            // `"text" as *const u8`: the same bytes, read with the other sign.
+            (Type::Pointer(from, from_space, _), Type::Pointer(to, to_space, _))
+                if from_space == to_space
+                    && matches!(
+                        (from.as_ref(), to.as_ref()),
+                        (Type::Scalar(a), Type::Scalar(b)) if a.is_int_of_the_same_width(b)
+                    ) =>
+            {
+                return target_ty;
+            }
+            // Any pointer to `*const void` in the same memory: an address that no program can
+            // read through, as C's `void *`.
+            (Type::Pointer(_, from_space, _), Type::Pointer(to, to_space, _))
+                if matches!(to.as_ref(), Type::Struct(n, None) if n.as_ref() == "void")
+                    && from_space == to_space =>
+            {
+                return target_ty;
+            }
             (Type::Scalar(_), Type::Pointer(_, _, _)) => {
                 // Allow casting integers to pointers (e.g. 0 as *mut T)
                 if self.unsafe_is_missing() {
@@ -370,10 +400,45 @@ impl<'a> TypeChecker<'a> {
             _ => {}
         }
 
-        self.errors.push(format!(
-            "Unsupported cast: cannot cast from `{source_ty}` to `{target_ty}`"
-        ));
+        self.errors.error_with_code(
+            crate::diagnostic::DiagnosticCode::E3011,
+            format!("Unsupported cast: cannot cast from `{source_ty}` to `{target_ty}`"),
+            Some(crate::diagnostic::SourceSpan::from_ast_span(&expr.span)),
+        );
         Type::Unknown
+    }
+
+    /// The element type of a vector, or of a tensor that may be borrowed. `None` for any other
+    /// type.
+    fn shaped_elements(ty: &Type) -> Option<ElementType> {
+        match ty {
+            Type::Simd(e, _) | Type::Tensor(e, ..) => Some(e.clone()),
+            Type::Borrow { inner, .. } => match &**inner {
+                Type::Tensor(e, ..) => Some(e.clone()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Why a cast of each element from `src` to `dst` is refused, or `None` when it is allowed.
+    /// Each element takes the rule for one number, except that a cast to `usize` has no check
+    /// that each value fits yet.
+    fn element_cast_refused(src: &ElementType, dst: &ElementType) -> Option<String> {
+        if *dst == ElementType::Bool && *src != ElementType::Bool {
+            let zero = if src.is_float() { "0.0" } else { "0" };
+            return Some(format!(
+                "cannot cast `{src}` to `bool`: compare each element with zero instead, as in \
+                 `x != {zero}`"
+            ));
+        }
+        if *dst == ElementType::USize && *src != ElementType::USize {
+            return Some(format!(
+                "a cast of each element to `usize` has no check that each value fits yet: cast \
+                 `{src}` to `u64` or `i64` instead"
+            ));
+        }
+        None
     }
 
     /// Type-check the two operands of a binary / relational / logical op, letting an untyped
@@ -388,8 +453,11 @@ impl<'a> TypeChecker<'a> {
         rhs: &mut Expr,
         consume: bool,
     ) -> (Type, Type) {
-        let lhs_untyped_lit = crate::hir::expr::is_untyped_numeric_literal(lhs);
-        let rhs_untyped_lit = crate::hir::expr::is_untyped_numeric_literal(rhs);
+        // A `splat(x)` takes its vector type from the other operand, as a number with no
+        // written type does: `w - splat(2)`.
+        let is_splat = |e: &Expr| matches!(e, Expr::FunctionCall(fc) if fc.name.as_ref() == "splat" && fc.type_args.is_none());
+        let lhs_untyped_lit = crate::hir::expr::is_untyped_numeric_literal(lhs) || is_splat(lhs);
+        let rhs_untyped_lit = crate::hir::expr::is_untyped_numeric_literal(rhs) || is_splat(rhs);
         if rhs_untyped_lit && !lhs_untyped_lit {
             let lt = self.check_expr_type_flag(lhs, consume);
             let rt = self.check_expr_expecting(rhs, Some(lt.clone()), consume);
@@ -403,6 +471,31 @@ impl<'a> TypeChecker<'a> {
             let rt = self.check_expr_type_flag(rhs, consume);
             (lt, rt)
         }
+    }
+
+    /// A number beside a vector applies to each lane: `v * 2.0` is `v * splat(2.0)`. When
+    /// `operand` has the lane type of `other_ty`, rewrite it to that `splat` and return the
+    /// vector type. Both code generators already compile a `splat`.
+    pub(crate) fn splat_beside_vector(
+        operand: &mut Expr,
+        operand_ty: &Type,
+        other_ty: &Type,
+    ) -> Option<Type> {
+        let Type::Simd(lane, _) = other_ty else {
+            return None;
+        };
+        if *operand_ty != Type::Scalar(lane.clone()) {
+            return None;
+        }
+        let span = operand.span();
+        let mut call = crate::syntax::FunctionCallExpr::by_the_compiler(
+            "splat".into(),
+            vec![operand.clone()],
+            span,
+        );
+        call.type_args = Some(vec![other_ty.clone()]);
+        *operand = Expr::FunctionCall(call);
+        Some(other_ty.clone())
     }
 
     /// When `expr` is a reference to a number, rewrite it to `*expr` and return the number's
@@ -520,6 +613,22 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// `operand_type` of `e`, with the diagnostics of the probe dropped. A function body that
+    /// the probe checks for the first time keeps its diagnostics, because no later check
+    /// repeats that body.
+    pub(crate) fn operand_type_without_diagnostics(&mut self, e: &Expr) -> Type {
+        let start = self.errors.len();
+        let outer = self.kept_from_probe.replace(Vec::new());
+        let ty = self.operand_type(e);
+        self.errors.inner.truncate(start);
+        let kept = std::mem::replace(&mut self.kept_from_probe, outer).expect("set above");
+        match &mut self.kept_from_probe {
+            Some(outer) => outer.extend(kept),
+            None => self.errors.inner.extend(kept),
+        }
+        ty
+    }
+
     /// The type of an operator's left operand, worked out without checking it: the quick
     /// probe, then the left side of a nested operator, then a call's declared return type.
     /// Only what is left is checked, as a copy, so a long chain of operators on numbers is
@@ -616,9 +725,14 @@ impl<'a> TypeChecker<'a> {
                         lhs_ty = self.check_expr_expecting(lhs, Some(rhs_ty.clone()), consume);
                     }
                 }
+                if let Some(t) = Self::splat_beside_vector(rhs, &rhs_ty, &lhs_ty) {
+                    rhs_ty = t;
+                } else if let Some(t) = Self::splat_beside_vector(lhs, &lhs_ty, &rhs_ty) {
+                    lhs_ty = t;
+                }
                 // Recorded for code generation: `/`, `%` and `>>` need the sign, and an
-                // MLIR integer does not carry one.
-                if let Type::Scalar(e) = &lhs_ty {
+                // MLIR integer does not carry one. For two vectors it is the lane type.
+                if let Type::Scalar(e) | Type::Simd(e, _) = &lhs_ty {
                     *operand_ty = Some(e.clone());
                 }
                 let narrow_scalar = [&lhs_ty, &rhs_ty]
@@ -747,6 +861,20 @@ impl<'a> TypeChecker<'a> {
                         }
                     }
                 }
+                // `@` takes only tensors. An `Unknown` side already has its error.
+                if *op == BinaryOp::MatMul {
+                    if lhs_ty != Type::Unknown && rhs_ty != Type::Unknown {
+                        self.errors.error_with_code(
+                            crate::diagnostic::DiagnosticCode::E7001,
+                            format!(
+                                "`@` multiplies two tensors of rank 2, got {lhs_ty} and {rhs_ty}. \
+                                 Use `*` to multiply numbers, or vectors lane by lane"
+                            ),
+                            Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
+                        );
+                    }
+                    return Type::Unknown;
+                }
 
                 // Slice elementwise (S3): arithmetic where at least one operand is a rank-1
                 // float slice. `slice OP slice`, `slice OP scalar`, `scalar OP slice` -> the
@@ -755,7 +883,7 @@ impl<'a> TypeChecker<'a> {
                 //
                 // Two operands of one element type give that type, as scalars and tensors of
                 // rank 2 do: f16 + f16 is f16. Operands of two float types, such as an f16
-                // slice and an f32 scalar, give f32, which holds every f16 and bf16 value.
+                // slice and an f32 scalar, need an `as`, as two numbers do.
                 if matches!(
                     op,
                     BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div
@@ -788,12 +916,17 @@ impl<'a> TypeChecker<'a> {
                             Type::Scalar(e) => Some(e.clone()),
                             other => Self::as_tensor_operand(other).map(|(e, _, _)| e.clone()),
                         };
-                        let shape_elem = elem(shape_side);
-                        if elem(&lhs_ty) != elem(&rhs_ty) && shape_elem != Some(ElementType::F32) {
-                            // A half slice with another float type: the f32 result is a new
-                            // tensor of the same shape and placement, not a borrow.
-                            if let Some((_, dims, top)) = Self::as_tensor_operand(shape_side) {
-                                return Type::Tensor(ElementType::F32, dims.clone(), top.clone());
+                        if let (Some(l), Some(r)) = (elem(&lhs_ty), elem(&rhs_ty)) {
+                            if l != r {
+                                self.errors.error_with_code(
+                                    crate::diagnostic::DiagnosticCode::E3004,
+                                    format!(
+                                        "Type mismatch in binary operation: {lhs_ty} vs {rhs_ty}. \
+                                         Convert one side with `as`, as in `(t as f32) + x`"
+                                    ),
+                                    Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
+                                );
+                                return Type::Unknown;
                             }
                         }
                         return Self::owned_tensor_result(shape_side);
@@ -811,17 +944,38 @@ impl<'a> TypeChecker<'a> {
                     return Type::Unknown;
                 }
 
-                // `%` and the bitwise operators take one value at a time, and not every
-                // element type. A shaped tensor is refused for all of them: there is no
-                // named `linalg` form to lower to, so the flat emitter would decline and
-                // fall back to a path that cannot lower it either. Beyond that they differ.
-                // `%` is arithmetic, so it takes any number and refuses `bool` -- which
-                // would otherwise reach `arith.remsi` on an `i1`, an operation that
-                // verifies and answers nothing. The bitwise operators are the other way
-                // round: they are defined on bit patterns, so `bool` is fine and a float
-                // is not.
+                // `%`, the bitwise operators and the shifts do not take every element type, and a
+                // vector or a tensor takes the rule of its element type.
                 if !self.check_restricted_operands(op, &lhs_ty, &rhs_ty, span) {
                     return lhs_ty;
+                }
+
+                // A number of the element type, on either side of an operator on a tensor of any
+                // rank, applies to each element: `m * 2`. A number with no written type takes the
+                // element type: `m * 0.5` on a tensor of `f64`.
+                if *op != BinaryOp::MatMul {
+                    if let Some(e) = Self::shaped_element(&lhs_ty).filter(|_| rhs_untyped_lit) {
+                        crate::hir::expr::clear_literal_type(rhs);
+                        rhs_ty = self.check_expr_expecting(rhs, Some(Type::Scalar(e)), consume);
+                    } else if let Some(e) =
+                        Self::shaped_element(&rhs_ty).filter(|_| lhs_untyped_lit)
+                    {
+                        crate::hir::expr::clear_literal_type(lhs);
+                        lhs_ty = self.check_expr_expecting(lhs, Some(Type::Scalar(e)), consume);
+                    }
+                    let tensor = if Self::number_beside_tensor(&lhs_ty, &rhs_ty) {
+                        Some(&lhs_ty)
+                    } else if Self::number_beside_tensor(&rhs_ty, &lhs_ty) {
+                        Some(&rhs_ty)
+                    } else {
+                        None
+                    };
+                    if let Some(tensor) = tensor {
+                        if let Some((e, _, _)) = Self::as_tensor_operand(tensor) {
+                            *operand_ty = Some(e.clone());
+                        }
+                        return Self::owned_tensor_result(tensor);
+                    }
                 }
 
                 // An `Unknown` side already has its error, a use of a moved value say.
@@ -843,10 +997,31 @@ impl<'a> TypeChecker<'a> {
                         Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
                     );
                 }
+                // Recorded for a tensor too: `/` on its elements needs their sign.
+                if let Some((e, _, _)) = Self::as_tensor_operand(&lhs_ty) {
+                    *operand_ty = Some(e.clone());
+                }
                 Self::owned_tensor_result(&lhs_ty)
             }
             _ => panic!("Expected IndexAccess, got {:?}", expr),
         }
+    }
+
+    /// The element type of a shaped tensor, which may be borrowed. `None` for any other type.
+    pub(crate) fn shaped_element(ty: &Type) -> Option<ElementType> {
+        match Self::as_tensor_operand(ty) {
+            Some((e, dims, _)) if !dims.is_empty() => Some(e.clone()),
+            _ => None,
+        }
+    }
+
+    /// Whether `tensor` is a shaped tensor, which may be borrowed, and `number` is one number of its
+    /// element type.
+    pub(crate) fn number_beside_tensor(tensor: &Type, number: &Type) -> bool {
+        matches!(
+            (Self::as_tensor_operand(tensor), number),
+            (Some((e, dims, _)), Type::Scalar(n)) if !dims.is_empty() && e == n
+        )
     }
 
     /// The type of the result of an elementwise operation whose operand has type `operand`. The
@@ -950,9 +1125,8 @@ impl<'a> TypeChecker<'a> {
         true
     }
 
-    /// The operand rule for `%`, the bitwise operators and the shifts: the three that have
-    /// no elementwise lowering and are not defined on every element type. `+`, `-`, `*`
-    /// and `/` only refuse two bools. Returns false, having reported E3030, when the operands
+    /// The operand rule for `%`, the bitwise operators and the shifts: the three that are not
+    /// defined on every element type. `+`, `-`, `*` and `/` only refuse two bools. Returns false, having reported E3030, when the operands
     /// are outside what the operator accepts.
     ///
     /// Shared by `a % b` and `a %= b` so the two cannot drift apart. Before this was
@@ -960,9 +1134,8 @@ impl<'a> TypeChecker<'a> {
     /// look at the operator at all -- so `t %= u` on two tensors type-checked and then
     /// reached codegen, where nothing can lower it.
     ///
-    /// A shaped tensor is refused for all three: there is no named `linalg` form, so the
-    /// flat emitter would decline and fall back to a path that cannot lower it either.
-    /// Beyond that the three differ. `%` is arithmetic, so it takes any number and refuses
+    /// A vector or a shaped tensor takes the rule of its element type, on each element.
+    /// The three differ. `%` is arithmetic, so it takes any number and refuses
     /// `bool`, which would otherwise reach `arith.remsi` on an `i1` -- an operation that
     /// verifies and answers nothing. The bitwise operators are the other way round: they
     /// are defined on bit patterns, so `bool` is fine and a float is not. A shift refuses
@@ -983,19 +1156,17 @@ impl<'a> TypeChecker<'a> {
             op,
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div
         ) {
-            let is_bool = |t: &Type| Self::scalar_elem(t) == Some(ElementType::Bool);
+            // A vector of bools, such as the result of `a < b` on vectors, is refused too.
+            let is_bool = |t: &Type| {
+                Self::scalar_elem(t) == Some(ElementType::Bool)
+                    || matches!(t, Type::Simd(ElementType::Bool, _))
+            };
             // One `bool` and one number is a type mismatch, which the caller reports.
             if !(is_bool(lhs_ty) && is_bool(rhs_ty)) {
                 return true;
             }
-            // A shaped tensor has no `&`, `|` or `^` either, so the hint is for single values.
-            let hint = if Self::single_value_elem(lhs_ty).is_some()
-                && Self::single_value_elem(rhs_ty).is_some()
-            {
-                ". For bools, use `&` (and), `|` (or) or `^` (xor)"
-            } else {
-                ""
-            };
+            // Bools of every kind take `&`, `|` and `^`.
+            let hint = ". For bools, use `&` (and), `|` (or) or `^` (xor)";
             self.errors.error_with_code(
                 crate::diagnostic::DiagnosticCode::E3030,
                 format!(
@@ -1012,8 +1183,25 @@ impl<'a> TypeChecker<'a> {
         if *op != BinaryOp::Rem && !bitwise && !shift {
             return true;
         }
+        // A left shift can set the top bit of a `usize`. Only a scalar shift checks for that.
+        let shifts_lanes = |e: &ElementType| {
+            e.is_signed_int()
+                || (e.is_unsigned_int() && !(*op == BinaryOp::Shl && *e == ElementType::USize))
+        };
+        // Vectors and shaped tensors follow the same rule for each element.
+        let elements = |t: &Type| match t {
+            Type::Simd(e, _) => Some(e.clone()),
+            _ => Self::as_tensor_operand(t)
+                .filter(|(_, dims, _)| !dims.is_empty())
+                .map(|(e, _, _)| e.clone()),
+        };
         let admissible = |t: &Type| match Self::single_value_elem(t) {
-            None => false,
+            None => match elements(t) {
+                Some(ElementType::Bool) => bitwise,
+                Some(e) if shift => shifts_lanes(&e),
+                Some(e) => !(bitwise && e.is_float()),
+                None => false,
+            },
             Some(ElementType::Bool) => bitwise,
             Some(e) => !((bitwise || shift) && e.is_float()),
         };
@@ -1027,15 +1215,31 @@ impl<'a> TypeChecker<'a> {
         } else {
             "two numbers"
         };
-        self.errors.error_with_code(
-            crate::diagnostic::DiagnosticCode::E3030,
+        let message = if *op == BinaryOp::Shl && matches!(lhs_ty, Type::Simd(ElementType::USize, _))
+        {
+            format!(
+                "`<<` does not take vectors of `usize`: a lane could get its top bit set, which a \
+                 `usize` never has. Use lanes of `u64`, got {} and {}",
+                lhs_ty, rhs_ty
+            )
+        } else if *op == BinaryOp::Shl && elements(lhs_ty) == Some(ElementType::USize) {
+            format!(
+                "`<<` does not take tensors of `usize`: an element could get its top bit set, \
+                 which a `usize` never has. Use elements of `u64`, got {} and {}",
+                lhs_ty, rhs_ty
+            )
+        } else {
             format!(
                 "`{}` takes {}, got {} and {}",
                 binary_op_symbol(op),
                 wanted,
                 lhs_ty,
                 rhs_ty
-            ),
+            )
+        };
+        self.errors.error_with_code(
+            crate::diagnostic::DiagnosticCode::E3030,
+            message,
             Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
         );
         false
@@ -1058,12 +1262,14 @@ impl<'a> TypeChecker<'a> {
 
     /// The length of the text that `e` names: a string literal, or a `let` without `mut` whose
     /// value is one.
-    fn text_len(&self, e: &Expr) -> Option<usize> {
+    pub(crate) fn text_len(&self, e: &Expr) -> Option<usize> {
         match e {
             Expr::StringLiteral(l) => Some(l.value.as_ref().len()),
             Expr::Identifier(id) => {
-                let (depth, len) = self.string_literal_lets.get(id.name.as_ref())?;
-                (*depth == self.scope_depth_of(&id.name)).then_some(*len)
+                let scope = self.scope_of(&id.name)?;
+                self.string_literal_lets[scope]
+                    .get(id.name.as_ref())
+                    .copied()
             }
             _ => None,
         }
@@ -1089,9 +1295,8 @@ impl<'a> TypeChecker<'a> {
             Some(ElementType::I64),
             *span,
         ));
-        let mut compare = Expr::FunctionCall(crate::syntax::FunctionCallExpr::new(
+        let mut compare = Expr::FunctionCall(crate::syntax::FunctionCallExpr::by_the_compiler(
             "c_str_equals".into(),
-            None,
             vec![(**lhs).clone(), (**rhs).clone(), bound],
             *span,
         ));
@@ -1212,6 +1417,7 @@ impl<'a> TypeChecker<'a> {
                     type_args: None,
                     args: vec![lhs_ref, rhs_ref],
                     span,
+                    by_the_compiler: false,
                 });
                 let ty = self.check_expr_type_flag(&mut call, false);
                 *expr = call;
@@ -1226,7 +1432,13 @@ impl<'a> TypeChecker<'a> {
                 span,
                 operand_ty,
             }) => {
-                let (lhs_ty, rhs_ty) = self.check_operand_pair(lhs, rhs, false);
+                let (mut lhs_ty, mut rhs_ty) = self.check_operand_pair(lhs, rhs, false);
+                // `v < 0.5` compares each lane with the number.
+                if let Some(t) = Self::splat_beside_vector(rhs, &rhs_ty, &lhs_ty) {
+                    rhs_ty = t;
+                } else if let Some(t) = Self::splat_beside_vector(lhs, &lhs_ty, &rhs_ty) {
+                    lhs_ty = t;
+                }
                 let symbol = match op {
                     RelationalOp::Eq => "==",
                     RelationalOp::NotEq => "!=",
@@ -1292,6 +1504,30 @@ impl<'a> TypeChecker<'a> {
                 if let Type::Scalar(e) = &lhs_ty {
                     *operand_ty = Some(e.clone());
                 }
+                // Two vectors compare lane by lane, and give a vector of `bool`.
+                if let (Type::Simd(e, n), Type::Simd(re, rn)) = (&lhs_ty, &rhs_ty) {
+                    if e == re && n == rn {
+                        *operand_ty = Some(e.clone());
+                        return Type::Simd(ElementType::Bool, *n);
+                    }
+                }
+                // Two tensors of one type compare element by element, and give a tensor of
+                // `bool` of the same shape.
+                let shaped = |t: &Type| match Self::as_tensor_operand(t) {
+                    Some((e, dims, top)) if !dims.is_empty() => {
+                        Some(Type::Tensor(e.clone(), dims.clone(), top.clone()))
+                    }
+                    _ => None,
+                };
+                if let (Some(Type::Tensor(e, dims, top)), Some(rt)) =
+                    (shaped(&lhs_ty), shaped(&rhs_ty))
+                {
+                    let lt = Type::Tensor(e.clone(), dims.clone(), top.clone());
+                    if self.is_assignable(&lt, &rt) || self.is_assignable(&rt, &lt) {
+                        *operand_ty = Some(e);
+                        return Type::Tensor(ElementType::Bool, dims, top);
+                    }
+                }
                 // A relational compares element *values*, so wrapper differences
                 // (Pinned/Ref/Tensor vs a bare Scalar) are fine as long as the element
                 // types agree -- e.g. comparing a device-resident scalar to a constant.
@@ -1319,13 +1555,17 @@ impl<'a> TypeChecker<'a> {
 
     pub(crate) fn check_logicalop_expr(&mut self, expr: &mut Expr) -> Type {
         match expr {
-            Expr::LogicalOp(LogicalOpExpr {
-                lhs,
-                op: _,
-                rhs,
-                span,
-            }) => {
+            Expr::LogicalOp(LogicalOpExpr { lhs, op, rhs, span }) => {
+                self.consteval.code_that_may_not_run_depth += 1;
                 let (lhs_ty, rhs_ty) = self.check_operand_pair(lhs, rhs, false);
+                self.consteval.code_that_may_not_run_depth -= 1;
+                // `Unknown` is an error reported already.
+                let is_bool = |t: &Type| {
+                    matches!(
+                        t,
+                        Type::Scalar(ElementType::Bool) | Type::Generic(..) | Type::Unknown
+                    )
+                };
                 if !self.is_assignable(&lhs_ty, &rhs_ty) {
                     self.errors.error_with_code(
                         crate::diagnostic::DiagnosticCode::E3006,
@@ -1333,6 +1573,16 @@ impl<'a> TypeChecker<'a> {
                             "Type mismatch in logical operation: {} vs {}",
                             lhs_ty, rhs_ty
                         ),
+                        Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
+                    );
+                } else if !is_bool(&lhs_ty) || !is_bool(&rhs_ty) {
+                    let op = match op {
+                        LogicalOp::And => "&&",
+                        LogicalOp::Or => "||",
+                    };
+                    self.errors.error_with_code(
+                        crate::diagnostic::DiagnosticCode::E3006,
+                        format!("`{op}` takes two `bool` values, but both sides are {lhs_ty}"),
                         Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
                     );
                 }
@@ -1371,7 +1621,15 @@ impl<'a> TypeChecker<'a> {
                 expr: inner,
                 span,
             }) => {
-                let inner_ty = self.check_expr_type(inner);
+                let mut inner_ty = self.check_expr_type(inner);
+                // An untyped literal is past the largest `i64`, but `-9223372036854775808` is
+                // the smallest `i64`.
+                if let (UnaryOp::Neg, Expr::Number(n)) = (&*op, &mut **inner) {
+                    if n.ty.is_none() && format!("-{}", n.value).parse::<i64>().is_ok() {
+                        n.ty = Some(ElementType::I64);
+                        inner_ty = Type::Scalar(ElementType::I64);
+                    }
+                }
                 if let (UnaryOp::Neg, Expr::Number(n)) = (&*op, &**inner) {
                     if Self::scalar_elem(&inner_ty).is_some_and(|e| e.is_narrow_float()) {
                         let value = match n.value.as_ref().strip_prefix('-') {
@@ -1406,7 +1664,7 @@ impl<'a> TypeChecker<'a> {
         // Both would leave `usize`'s range: `-x` is below zero for any `x` but 0, and
         // `!x` sets the top bit. A tensor of `usize` too, elementwise.
         let usize_operand = match &inner_ty {
-            Type::Scalar(e) | Type::Tensor(e, ..) => *e == ElementType::USize,
+            Type::Scalar(e) | Type::Tensor(e, ..) | Type::Simd(e, _) => *e == ElementType::USize,
             _ => false,
         };
         if usize_operand {
@@ -1474,6 +1732,9 @@ impl<'a> TypeChecker<'a> {
             // code generator then lowered an integer operand its own way.
             UnaryOp::Not => match &inner_ty {
                 Type::Unknown | Type::Generic(..) => inner_ty,
+                // Lane by lane, on lanes of integers or bools, and on each element of a tensor.
+                Type::Simd(e, _) if !e.is_float() => inner_ty,
+                Type::Tensor(e, dims, _) if !dims.is_empty() && !e.is_float() => inner_ty,
                 _ => match Self::single_value_elem(&inner_ty) {
                     Some(e) if !e.is_float() => Type::Scalar(e),
                     _ => {

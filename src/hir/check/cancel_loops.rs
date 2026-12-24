@@ -105,21 +105,26 @@ fn assigns(stmts: &[Statement], vars: &[String]) -> bool {
     if vars.is_empty() {
         return false;
     }
-    let changes =
-        |lhs: &Expr| matches!(lhs, Expr::Identifier(id) if vars.contains(&id.name.to_string()));
-    let mut found = stmts.iter().any(|s| match s {
-        Statement::Assign(a) => changes(&a.lhs),
-        Statement::CompoundAssign(a) => changes(&a.lhs),
-        Statement::Loop(l) => assigns(&l.body, vars),
-        Statement::ForLoop(l) => assigns(&l.body, vars),
-        _ => false,
-    });
+    // The statements of one block and of its loops. It does not look into expressions:
+    // `visit_exprs` below reaches each nested block once.
+    fn statements(stmts: &[Statement], vars: &[String]) -> bool {
+        let changes =
+            |lhs: &Expr| matches!(lhs, Expr::Identifier(id) if vars.contains(&id.name.to_string()));
+        stmts.iter().any(|s| match s {
+            Statement::Assign(a) => changes(&a.lhs),
+            Statement::CompoundAssign(a) => changes(&a.lhs),
+            Statement::Loop(l) => statements(&l.body, vars),
+            Statement::ForLoop(l) => statements(&l.body, vars),
+            _ => false,
+        })
+    }
+    let mut found = statements(stmts, vars);
     crate::syntax::visit_exprs(stmts, &mut |e| match e {
         Expr::If(i) => {
-            found |= assigns(&i.then_block, vars)
-                || i.else_block.as_deref().is_some_and(|b| assigns(b, vars));
+            found |= statements(&i.then_block, vars)
+                || i.else_block.as_deref().is_some_and(|b| statements(b, vars));
         }
-        Expr::Match(m) => found |= m.arms.iter().any(|a| assigns(&a.body, vars)),
+        Expr::Match(m) => found |= m.arms.iter().any(|a| statements(&a.body, vars)),
         _ => {}
     });
     found
@@ -130,11 +135,15 @@ fn assigns(stmts: &[Statement], vars: &[String]) -> bool {
 fn takes_cancelled(p: &Pattern) -> bool {
     let ignored = |p: &Pattern| match p {
         Pattern::Wildcard => true,
-        Pattern::Identifier(n) => n.starts_with('_'),
+        Pattern::Identifier(n, _) => n.starts_with('_'),
         _ => false,
     };
     match p {
-        Pattern::EnumVariant(_, variant, Some(payload)) if variant.as_ref() == "Err" => {
+        Pattern::EnumVariant {
+            variant_name: variant,
+            payload: Some(payload),
+            ..
+        } if variant.as_ref() == "Err" => {
             matches!(payload.as_slice(), [one] if ignored(one))
         }
         other => ignored(other),
@@ -150,13 +159,22 @@ fn leaves_the_loop(stmts: &[Statement]) -> bool {
         Statement::Loop(l) => returns(&l.body),
         Statement::ForLoop(l) => returns(&l.body),
         _ => {
+            // The statements of one block. `visit_exprs` reaches each nested block once.
+            let statements = |stmts: &[Statement]| {
+                stmts.iter().any(|s| match s {
+                    Statement::Break(_) | Statement::Return(_) => true,
+                    Statement::Loop(l) => returns(&l.body),
+                    Statement::ForLoop(l) => returns(&l.body),
+                    _ => false,
+                })
+            };
             let mut found = false;
             crate::syntax::visit_exprs(std::slice::from_ref(s), &mut |e| match e {
                 Expr::If(i) => {
-                    found |= leaves_the_loop(&i.then_block)
-                        || i.else_block.as_deref().is_some_and(leaves_the_loop);
+                    found |= statements(&i.then_block)
+                        || i.else_block.as_deref().is_some_and(statements);
                 }
-                Expr::Match(m) => found |= m.arms.iter().any(|a| leaves_the_loop(&a.body)),
+                Expr::Match(m) => found |= m.arms.iter().any(|a| statements(&a.body)),
                 Expr::FunctionCall(c) => found |= crate::syntax::is_abort_or_panic(c),
                 _ => {}
             });
@@ -167,12 +185,14 @@ fn leaves_the_loop(stmts: &[Statement]) -> bool {
 
 /// Whether `stmts` hold a `return`, at any depth.
 fn returns(stmts: &[Statement]) -> bool {
-    let mut found = stmts.iter().any(|s| matches!(s, Statement::Return(_)));
+    // `visit_exprs` reaches each nested block once, so only the statements of a block here.
+    let direct = |stmts: &[Statement]| stmts.iter().any(|s| matches!(s, Statement::Return(_)));
+    let mut found = direct(stmts);
     crate::syntax::visit_exprs(stmts, &mut |e| match e {
         Expr::If(i) => {
-            found |= returns(&i.then_block) || i.else_block.as_deref().is_some_and(returns);
+            found |= direct(&i.then_block) || i.else_block.as_deref().is_some_and(direct);
         }
-        Expr::Match(m) => found |= m.arms.iter().any(|a| returns(&a.body)),
+        Expr::Match(m) => found |= m.arms.iter().any(|a| direct(&a.body)),
         _ => {}
     });
     found

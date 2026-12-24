@@ -6,7 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 // A `<N x T>` value is added lane by lane, passed to a function and returned from one, also
-// as a method of a struct. No program can make a vector value yet, so this checks the MLIR.
+// as a method of a struct. This checks the MLIR of each operation.
 //
 // RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s
 // RUN: vxc %s --legacy-codegen --action emit-mlir 2>&1 | FileCheck %s

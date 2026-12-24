@@ -1,0 +1,134 @@
+--- a/stdlib/std/algo/sat.vx
++++ b/stdlib/std/algo/sat.vx
+@@ -162,6 +162,7 @@
+   // a variable got a value.
+   theory : Vec<bool>,
+   theory_values : i64,
++  qstat : Vec<i64>,
+ }
+
+ impl Solver {
+@@ -213,7 +214,8 @@
+       stopped_at : 0i64,
+       pending : NONE,
+       theory : Vec<bool>::new(),
+-      theory_values : 0i64
++      theory_values : 0i64,
++      qstat : qzeros(40)
+     };
+   }
+
+@@ -795,6 +797,14 @@
+   }
+
+   /// The number of literals that all searches so far propagated.
++  pub fn queue_stat(self : &Solver, i : i32) -> i64 {
++    return self.qstat.get(i);
++  }
++
++  fn qadd(self : &mut Solver, i : i32, v : i64) -> void {
++    self.qstat.set(i, self.qstat.get(i) + v);
++  }
++
+   pub fn num_propagations(self : &Solver) -> i64 {
+     return self.propagations;
+   }
+@@ -978,8 +988,29 @@
+     let mut conflict = NONE;
+     while self.qhead < self.trail.len() && conflict == NONE {
+       let p = self.trail.get(self.qhead);
++      let d = self.trail.len() - self.qhead;
++      let b = qbucket(d);
+       self.qhead += 1;
+       self.propagations += 1i64;
++      self.qadd(b, 1i64);
++      let nw = self.watches[negate(p)].len() as i64;
++      self.qadd(7 + b, nw);
++      let mut ki = 0;
++      while ki < 3 {
++        let kk = 2 << ki;
++        if self.qstat.get(27 + ki) == 0i64 {
++          self.qadd(21 + ki, 1i64);
++          self.qadd(24 + ki, self.qstat.get(30 + ki));
++          self.qstat.set(30 + ki, 0i64);
++          let take = if d < kk { d } else { kk };
++          self.qstat.set(27 + ki, take as i64);
++        }
++        self.qadd(27 + ki, -1i64);
++        if nw > self.qstat.get(30 + ki) {
++          self.qstat.set(30 + ki, nw);
++        }
++        ki += 1;
++      }
+       // Prefetch the watches of the next literal on the trail, which the next pass reads.
+       if self.qhead < self.trail.len() {
+         let next = negate(self.trail.get(self.qhead));
+@@ -1006,6 +1037,7 @@
+           j += 1;
+           continue;
+         }
++        self.qadd(14 + b, 1i64);
+         let c = watch_clause(w);
+         // The watch of a deleted clause goes away here.
+         if self.is_deleted(c) {
+@@ -1063,7 +1095,11 @@
+     }
+     if conflict != NONE {
+       self.qhead = self.trail.len();
++      self.qadd(33, 1i64);
+     }
++    self.qstat.set(27, 0i64);
++    self.qstat.set(28, 0i64);
++    self.qstat.set(29, 0i64);
+     return conflict;
+   }
+
+@@ -1461,6 +1497,32 @@
+ }
+
+ // The clause of a watch entry.
++fn qzeros(n : i32) -> Vec<i64> {
++  let mut v = Vec<i64>::new();
++  let mut i = 0;
++  while i < n {
++    v.push(0i64);
++    i += 1;
++  }
++  return v;
++}
++
++fn qbucket(d : i32) -> i32 {
++  if d <= 3 {
++    return d - 1;
++  }
++  if d < 8 {
++    return 3;
++  }
++  if d < 16 {
++    return 4;
++  }
++  if d < 32 {
++    return 5;
++  }
++  return 6;
++}
++
+ fn watch_clause(w : i64) -> i32 {
+   return (w >> 32i64) as i32;
+ }
+--- a/benchmarks/sat_solver/solve.vx
++++ b/benchmarks/sat_solver/solve.vx
+@@ -211,6 +211,13 @@
+   print(s.num_decisions());
+   print!(" propagations=");
+   print(s.num_propagations());
++  print!(" qstat=");
++  let mut qi = 0;
++  while qi < 40 {
++    print(s.queue_stat(qi));
++    print!(",");
++    qi += 1;
++  }
+   if code == 10 {
+     print!(" model=");
+     if holds(&s, text, len) {

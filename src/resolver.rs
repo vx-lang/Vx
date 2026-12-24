@@ -333,6 +333,7 @@ pub fn fill_trait_defaults_in(program: &mut crate::syntax::Program, defaults: &T
                 .collect();
             block.copied_defaults.push(signature.name.clone());
             block.methods.push(crate::syntax::Function {
+                locals: Vec::new(),
                 name: signature.name.clone(),
                 generics,
                 params: signature
@@ -347,11 +348,16 @@ pub fn fill_trait_defaults_in(program: &mut crate::syntax::Program, defaults: &T
                 ensures: signature.ensures.clone(),
                 where_transfers: Vec::new(),
                 is_unsafe: false,
-                is_pub: false,
+                // `Public` keeps a method of a trait impl out of internal linkage. The checker
+                // gives it the level of its trait and its impl.
+                visibility: crate::gid::Visibility::Public,
+                exported: false,
+                without_invariant: false,
                 body,
                 doc_comment: None,
                 span: crate::syntax::Span::default(),
                 file: file.clone(),
+                package: None,
             });
         }
     }
@@ -365,7 +371,7 @@ pub fn fill_trait_defaults_in(program: &mut crate::syntax::Program, defaults: &T
 /// be in scope. A generic parameter with the same name as a `const` keeps its meaning. The
 /// checker folds the types written inside function bodies, where it knows the local names.
 pub fn fold_const_extents(modules: &mut [VxModule]) {
-    let values = const_extent_values(modules);
+    let values = integer_const_values(modules);
     if values.is_empty() {
         return;
     }
@@ -438,7 +444,7 @@ pub fn fold_const_extents(modules: &mut [VxModule]) {
 
 /// Each integer module `const` by name, with its value. A name declared twice with different
 /// values is left out: which one is meant is for the checker to report.
-fn const_extent_values(modules: &[VxModule]) -> HashMap<Symbol, i128> {
+pub(crate) fn integer_const_values(modules: &[VxModule]) -> HashMap<Symbol, i128> {
     let mut decls: HashMap<Symbol, Option<&ConstDecl>> = HashMap::new();
     for c in modules.iter().flat_map(|m| m.consts.iter()) {
         decls
@@ -479,9 +485,10 @@ fn const_int(
     let value = int_value(&decl.expr, decls, visiting);
     visiting.pop();
     let value = value?;
+    // An `i128` value fits every type of 128 bits or more that has a sign.
     let fits = match (elem.is_signed_int(), bits) {
-        (true, 128) => true,
-        (false, 128) => value >= 0,
+        (true, b) if b >= 128 => true,
+        (false, b) if b >= 128 => value >= 0,
         (true, b) => (-(1i128 << (b - 1))..(1i128 << (b - 1))).contains(&value),
         (false, b) => (0..(1i128 << b)).contains(&value),
     };
@@ -580,7 +587,11 @@ impl ConstExtents<'_> {
         if let Type::Struct(name, None) = arg {
             if !self.type_names.contains(name) {
                 if let Some(v) = self.value(name) {
-                    *arg = Type::Const(Box::new(number(v, Span::default(), false)));
+                    *arg = Type::Const(crate::syntax::ConstArg::new(number(
+                        v,
+                        Span::default(),
+                        false,
+                    )));
                     return;
                 }
             }
@@ -624,6 +635,7 @@ impl ConstExtents<'_> {
 fn number(value: i128, span: Span, typed: bool) -> Expr {
     let value = value.to_string();
     Expr::Number(NumberExpr {
+        written: None,
         ty: typed.then(|| crate::parser::expr::default_number_elem(&value)),
         value: value.into(),
         span,

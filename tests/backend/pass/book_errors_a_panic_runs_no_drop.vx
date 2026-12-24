@@ -1,0 +1,50 @@
+//===- book_errors_a_panic_runs_no_drop.vx - Vx Compiler -----*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A program of the book chapter on errors (www/book/src/errors.md): a `panic` does not unwind.
+// The drop of `inner` runs at the end of its block, but the drop of `outer` never runs.
+// The program stops on purpose, so only the RUN lines run it.
+//
+// NO_EXEC
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}made inner{{$}}
+// CHECK-NEXT: {{^}}drop inner{{$}}
+// CHECK-NEXT: {{^}}before the panic{{$}}
+// CHECK-NEXT: {{^}}panic: stop here{{$}}
+// CHECK-NEXT: {{^}}  at {{.*}}book_errors_a_panic_runs_no_drop.vx:46{{$}}
+// CHECK-NOT: drop outer
+
+// ANCHOR: program
+import core::panic;
+
+struct Named {
+  name : *const i8,
+}
+
+impl Drop for Named {
+  fn drop(self : &mut Named) -> void {
+    println!("drop {}", self.name);
+  }
+}
+
+fn main() -> i32 {
+  let outer = Named {
+    name: "outer"
+  };
+  if true {
+    let inner = Named {
+      name: "inner"
+    };
+    println!("made {}", inner.name);
+  }
+  println!("before the panic");
+  panic("stop here");
+  println!("never printed {}", outer.name);
+  return 0;
+}
+// ANCHOR_END: program

@@ -28,7 +28,12 @@ looks at what the body does with the local, and chooses one of three ways:
 - The body only reads a number or a `bool`. The closure keeps a copy of the value.
 - The body changes the local. The closure borrows the local as `&mut`, so each call changes the
   local itself, not a copy.
-- The body only reads a struct. The closure borrows the struct as `&`.
+- The body only reads a struct or a tensor. The closure borrows it as `&`.
+
+The closure captures the whole local, also when the body uses only one field of a struct. So a
+closure that changes `s.v` holds all of `s`. To keep the other fields free, borrow the field before
+you make the closure, as in `let v = &mut s.v;`, and use `v` in the body. Rust 2021 captures only
+the fields that the body uses.
 
 A borrow lasts until the last use of the closure, and the rules of
 [Ownership and borrowing](ownership.md) apply to it. This program shows the two forms and the three
@@ -53,6 +58,10 @@ The compiler checks each way:
 - Such a closure runs only once, because a second call would move the struct again. A second call,
   or a call in a loop, is E4001. Write it in a `let` with no type, and call it there. A copy of it,
   or such a closure passed to a function or returned, is E4017.
+- A closure that captures a broadcast (`t.broadcast([3, 4])`), a view made from one, or a `&`
+  variable that points to one, is E4018. The closure borrows the tensor, and that borrow needs the
+  elements in one block of memory. A broadcast repeats its elements instead. Capture a copy, made
+  with `.clone()`.
 
 Inside a closure, `?` needs the return type written:
 `|x : i32| -> Result<i32, E> { .. }`. [Vx for Rust programmers](for-rust-programmers.md) says
@@ -67,8 +76,10 @@ A *closure type* names the parameters and the result of a closure: `|i64| -> i64
 and returns an `i64`. `|| -> i64` takes nothing. A function parameter with a closure type accepts a
 closure, and the function calls it as `f(x)`.
 
-A closure that you write directly as an argument gets the parameter's type. A closure that you keep
-in a variable needs `as` and the closure type: `call_twice(next as || -> i64)`. A generic function
+A closure that you write directly as an argument gets the parameter's type. So does a closure that
+you write directly in a `let` with a closure type, or in a struct field or enum payload of a closure
+type. A closure that you keep in a variable needs `as` and the closure type:
+`call_twice(next as || -> i64)`. A generic function
 can use its type parameters in the closure type, for example `f : |T| -> T`.
 
 The standard library takes closures too. `Option::map`, `Result::map` and the iterator methods such

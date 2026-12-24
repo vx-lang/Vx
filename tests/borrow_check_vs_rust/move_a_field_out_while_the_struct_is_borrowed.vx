@@ -1,0 +1,21 @@
+// The program moves a vector field out of a struct while a `&` borrow of the whole struct is
+// still in use.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/borrowck-move-subcomponent.rs.
+//
+// RUST: E0505
+// VX: E4007
+import std::vec;
+
+struct S {
+  x : Vec<i64>,
+}
+
+fn main() -> i32 {
+  let a = S {
+    x : Vec<i64>::new()
+  };
+  let pb = &a;
+  let ax = a.x;
+  println!("{} {}", ax.len(), pb.x.len());
+  return 0;
+}

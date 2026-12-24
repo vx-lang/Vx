@@ -1,0 +1,64 @@
+//===- indexes_into_a_reshape_of_a_tensor.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// These programs compile: two shared reads, a borrow of another tensor, a reshape of one row and
+// a borrow of the other row, and a write through a view into a reshape.
+
+fn two(a : &mut Tensor<i32, [2]>, b : &mut Tensor<i32, [4]>) -> i32 {
+  a[0] = 100;
+  b[0] = 200;
+  return a[0];
+}
+
+fn read_two(a : &Tensor<i32, [2]>, b : &Tensor<i32, [4]>) -> i32 {
+  return a[0] + b[0];
+}
+
+// CHECK: two shared reads: 1 1 2{{$}}
+fn two_shared_reads() -> void {
+  let m = Tensor<i32, [2, 4]>::fill(1);
+  let v = m.reshape([4, 2]);
+  let a = v[2];
+  let b = m[1];
+  println!("two shared reads: {} {} {}", a[0], b[0], read_two(&v[2], &m[1]));
+}
+
+// CHECK: another tensor: 100 1 200{{$}}
+fn another_tensor() -> void {
+  let mut m = Tensor<i32, [2, 4]>::fill(1);
+  let mut u = Tensor<i32, [2, 4]>::fill(1);
+  let mut v = m.reshape([4, 2]);
+  let r = two(&mut v[2], &mut u[1]);
+  println!("another tensor: {} {} {}", r, m[1][1], u[1][0]);
+}
+
+// CHECK: a reshape of one row: 100 100 200{{$}}
+fn a_reshape_of_one_row() -> void {
+  let mut m = Tensor<i32, [2, 4]>::fill(1);
+  let mut w = m[0].reshape([2, 2]);
+  let r = two(&mut w[1], &mut m[1]);
+  println!("a reshape of one row: {} {} {}", r, m[0][2], m[1][0]);
+}
+
+// CHECK: a write through a view: 9{{$}}
+fn a_write_through_a_view() -> void {
+  let mut m = Tensor<i32, [2, 4]>::fill(1);
+  let v = m.reshape([4, 2]);
+  let mut a = v[2];
+  a[1] = 9;
+  println!("a write through a view: {}", m[1][1]);
+}
+
+fn main() -> i32 {
+  two_shared_reads();
+  another_tensor();
+  a_reshape_of_one_row();
+  a_write_through_a_view();
+  return 0;
+}

@@ -1,0 +1,171 @@
+//===- a_loop_that_stores_a_reference_from_a_local_or_a_function_keeps_the_vec_borrowed.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// In one pass of a loop, a call stores a reference to an element of `v` in `h`. Here the reference
+// first goes through a local variable, a function that returns it, or an enum value. It still
+// points into `v`, so the `push` in the next pass is an error.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+import std::vec;
+
+struct Holder {
+  r : &i64,
+}
+
+enum Maybe {
+  Yes(&i64),
+  No
+}
+
+// Stores the reference `x` in the holder `h`.
+fn keep(h : &mut Holder, x : &i64) -> bool {
+  h.r = x;
+  return true;
+}
+
+// When `m` is `Maybe::Yes`, stores its reference in the holder `h`.
+fn keep_maybe(h : &mut Holder, m : Maybe) -> bool {
+  match m {
+    Maybe::Yes(x) => {
+      h.r = x;
+    }
+    Maybe::No => {}
+  }
+  return true;
+}
+
+fn same(x : &i64) -> &i64 {
+  return x;
+}
+
+impl Holder {
+  fn echo(self : &Holder, x : &i64) -> &i64 {
+    return x;
+  }
+}
+
+fn one() -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(5i64);
+  return v;
+}
+
+// The loop first keeps the reference into `v` in the local variable `r`. Then the call stores `r`.
+fn a_reference_kept_in_a_local_before_the_call() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      let r = v.get_ref(0);
+      keep(&mut h, r);
+    }
+  }
+  return *h.r;
+}
+
+// An `if` expression gives `r` its value, and each of its two blocks gives a reference into `v`.
+fn a_reference_that_an_if_gives_a_local() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      let r = if i < 5 {
+        v.get_ref(0)
+      } else {
+        v.get_ref(0)
+      };
+      keep(&mut h, r);
+    }
+  }
+  return *h.r;
+}
+
+// The function `same` returns its argument, so the call stores a reference into `v`.
+fn a_reference_passed_through_a_function() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      keep(&mut h, same(v.get_ref(0)));
+    }
+  }
+  return *h.r;
+}
+
+// `h2.echo` returns its argument, not a part of `h2`, so the call stores a reference into `v`.
+fn a_reference_passed_through_a_method_argument() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let h2 = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      keep(&mut h, h2.echo(v.get_ref(0)));
+    }
+  }
+  return *h.r;
+}
+
+// The reference is inside the enum value `Maybe::Yes`. `keep_maybe` takes it out and stores it.
+fn a_reference_inside_an_enum_value() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      keep_maybe(&mut h, Maybe::Yes(v.get_ref(0)));
+    }
+  }
+  return *h.r;
+}
+
+// The loop first keeps the enum value that holds the reference in the local variable `m`.
+fn an_enum_value_kept_in_a_local() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      let m = Maybe::Yes(v.get_ref(0));
+      keep_maybe(&mut h, m);
+    }
+  }
+  return *h.r;
+}
+
+fn main() -> i32 {
+  return 0;
+}

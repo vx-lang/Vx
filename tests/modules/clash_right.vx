@@ -6,12 +6,14 @@
 //
 //===----------------------------------------------------------------------===//
 // Declares `Point`, as clash_left does, with a different layout.
-struct Point {
+pub struct Point {
   y : i32,
   z : i64,
 }
 
-fn right_z() -> i64 {
-  let p = Point { y : 5, z : 20i64 };
+pub fn right_z() -> i64 {
+  let p = Point {
+    y : 5, z : 20i64
+  };
   return p.z;
 }

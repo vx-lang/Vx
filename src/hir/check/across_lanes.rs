@@ -65,46 +65,49 @@ pub(crate) fn visit_stmts(stmts: &[Statement], f: &mut dyn FnMut(&Statement)) {
             Statement::Loop(l) => visit_stmts(&l.body, f),
             _ => {}
         }
-        for b in &expr_blocks(s) {
+        for b in expr_blocks(s) {
             visit_stmts(b, f);
         }
     }
 }
 
-/// The blocks of the `if`, `match` and `unsafe` expressions in `s`, a `let` or an expression
-/// statement. When `s` is one of these, they are its own blocks, and a walk of each block finds
-/// the blocks inside it. A block inside a lane loop is then not one of the blocks of `s`.
-fn expr_blocks(s: &Statement) -> Vec<Vec<Statement>> {
-    let e = match s {
-        Statement::LetDecl(l) => &l.expr,
-        Statement::ExprStmt(e) => &e.expr,
-        _ => return Vec::new(),
-    };
-    match e {
-        Expr::If(i) => {
-            return std::iter::once(i.then_block.clone())
-                .chain(i.else_block.clone())
-                .collect()
-        }
-        Expr::Match(m) => return m.arms.iter().map(|a| a.body.clone()).collect(),
-        Expr::UnsafeBlock(b) => return vec![b.stmts.clone()],
+/// The blocks of the outermost `if`, `match` and `unsafe` expressions in `s`, a `let` or an
+/// expression statement. A walk of each block finds the blocks inside it.
+fn expr_blocks(s: &Statement) -> Vec<&[Statement]> {
+    let mut blocks = Vec::new();
+    match s {
+        Statement::LetDecl(l) => outer_blocks(&l.expr, &mut blocks),
+        Statement::ExprStmt(e) => outer_blocks(&e.expr, &mut blocks),
         _ => {}
     }
-    // A block deeper in an expression, as in `let x = 1 + if c { .. } else { .. };`.
-    let mut blocks: Vec<Vec<Statement>> = Vec::new();
-    let mut each = |e: &Expr| match e {
-        Expr::If(i) => {
-            blocks.push(i.then_block.clone());
-            if let Some(b) = &i.else_block {
-                blocks.push(b.clone());
-            }
-        }
-        Expr::Match(m) => m.arms.iter().for_each(|a| blocks.push(a.body.clone())),
-        Expr::UnsafeBlock(b) => blocks.push(b.stmts.clone()),
-        _ => {}
-    };
-    crate::syntax::visit_expr(e, &mut each);
     blocks
+}
+
+/// Adds the blocks of the outermost `if`, `match` and `unsafe` expressions in `e` to `blocks`.
+/// The condition of an `if`, the value that a `match` tests and the last value of an `unsafe` block
+/// are not statements of a block, so the walk looks for blocks in them too.
+fn outer_blocks<'a>(e: &'a Expr, blocks: &mut Vec<&'a [Statement]>) {
+    crate::syntax::visit_expr_pruned(e, &mut |e| match e {
+        Expr::If(i) => {
+            outer_blocks(&i.cond, blocks);
+            blocks.push(&i.then_block);
+            blocks.extend(i.else_block.as_deref());
+            false
+        }
+        Expr::Match(m) => {
+            outer_blocks(&m.expr, blocks);
+            blocks.extend(m.arms.iter().map(|a| a.body.as_slice()));
+            false
+        }
+        Expr::UnsafeBlock(b) => {
+            blocks.push(&b.stmts);
+            if let Some(r) = &b.ret {
+                outer_blocks(r, blocks);
+            }
+            false
+        }
+        _ => true,
+    });
 }
 
 /// Every expression in `stmts`, at any depth.
@@ -202,14 +205,13 @@ pub(crate) struct Stretch {
     pub assigned: HashSet<String>,
 }
 
-pub(crate) fn stretch(stmts: &[&Statement]) -> Stretch {
-    let owned: Vec<Statement> = stmts.iter().map(|s| (*s).clone()).collect();
+pub(crate) fn stretch(stmts: &[Statement]) -> Stretch {
     let mut declared = HashSet::new();
     let mut values = HashSet::new();
     let mut tensors = HashSet::new();
     let mut writes = false;
     let mut assigned = HashSet::new();
-    visit_stmts(&owned, &mut |s| match s {
+    visit_stmts(stmts, &mut |s| match s {
         Statement::LetDecl(l) => {
             let name = l.name.as_ref().to_string();
             match crate::syntax::bare_unsafe_value(&l.expr) {
@@ -242,7 +244,7 @@ pub(crate) fn stretch(stmts: &[&Statement]) -> Stretch {
     values.retain(|v| top.contains(v));
     writes |= assigned.iter().any(|a| !declared.contains(a));
     // A call that is not pure, a print or an `mlir!` block may write, so lane 0 runs it once.
-    visit_all_exprs(&owned, &mut |e| match e {
+    visit_all_exprs(stmts, &mut |e| match e {
         Expr::FunctionCall(fc) => {
             writes |= !crate::hir::check::parallel::parallel_pure_call(&fc.name)
                 && !is_tensor_alloc_call(fc)
@@ -267,8 +269,7 @@ pub(crate) fn stretch(stmts: &[&Statement]) -> Stretch {
 /// `lane0`, which only lane 0 has. Then `lane0` gains the names that the stretch sets. When every
 /// lane runs it, each name that it declares is a new value, which every lane has.
 pub(crate) fn runs_on_lane0(part: &[Statement], lane0: &mut HashSet<String>) -> bool {
-    let refs: Vec<&Statement> = part.iter().collect();
-    let st = stretch(&refs);
+    let st = stretch(part);
     let on_lane0 = st.writes || reads_any(part, lane0).is_some();
     if on_lane0 {
         lane0.extend(st.values);
@@ -327,7 +328,7 @@ pub(crate) fn lane0_after_holder(s: &Statement, lane0: &mut HashSet<String>) {
         _ => {
             // Any one of the blocks may run.
             let before = lane0.clone();
-            for b in &expr_blocks(s) {
+            for b in expr_blocks(s) {
                 let mut after = before.clone();
                 lane0_after(b, &mut after);
                 lane0.extend(after);

@@ -1,0 +1,54 @@
+//===- a_temporary_literal_of_a_generic_struct_drops_each_field.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A struct literal that a statement reads one field of, and does not keep, is dropped at the
+// end of that statement. Each field of a generic struct is dropped, also a field of type `T`.
+// The compiler used to skip the field `a` of `Pair<Count>`, so `drop 20` was missing.
+//
+// RUN: vxc %s --run 2>&1 | FileCheck %s
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s
+//
+// CHECK: drop 10
+// CHECK-NEXT: read 10
+// CHECK-NEXT: drop 20
+// CHECK-NEXT: drop 30
+// CHECK-NEXT: read 30
+
+struct Count {
+  n : i64,
+}
+
+impl Drop for Count {
+  fn drop(self : &mut Count) -> void {
+    println!("drop {}", self.n);
+  }
+}
+
+struct Pair<T> {
+  a : T,
+  b : Count,
+}
+
+fn main() -> i32 {
+  let n = Pair<i64> {
+    a : 1i64,
+    b : Count {
+      n : 10i64
+    }
+  }.b.n;
+  println!("read {}", n);
+  let m = Pair {
+    a : Count {
+      n : 20i64
+    },
+    b : Count {
+      n : 30i64
+    }
+  }.b.n;
+  println!("read {}", m);
+  return 0;
+}

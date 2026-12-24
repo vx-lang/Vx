@@ -1,0 +1,72 @@
+//===- a_tensor_variable_of_unknown_length_takes_the_length_of_a_new_value.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `let mut` tensor declared with a `?` extent takes the length of each new value. The flat
+// code generator kept the length of the first value: after `t = make(10)`, `t.len()` gave 4000,
+// and the loop wrote past the end of the new buffer.
+//
+// EXPECT: lengths 10 70 2 10
+
+fn make(n : i32) -> Tensor<i32, [?]> {
+  return Tensor<i32>([n]);
+}
+
+fn make_rows(n : i32) -> Tensor<i32, [?, 4]> {
+  return Tensor<i32>([n, 4]);
+}
+
+fn length_after_a_new_value() -> i32 {
+  let mut t : Tensor<i32, [?]> = Tensor<i32>([4000]);
+  t = make(10);
+  for i in 0..t.len() {
+    t[i] = 7;
+  }
+  return t.len() as i32;
+}
+
+fn sum_after_a_new_value() -> i32 {
+  let mut t : Tensor<i32, [?]> = Tensor<i32>([4000]);
+  t = make(10);
+  let mut sum = 0;
+  for i in 0..t.len() {
+    t[i] = 7;
+    sum = sum + t[i];
+  }
+  return sum;
+}
+
+fn rows_after_a_new_value() -> i32 {
+  let mut t : Tensor<i32, [?, 4]> = Tensor<i32>([300, 4]);
+  t = make_rows(2);
+  for i in 0..t.len() {
+    t[i][3] = 7;
+  }
+  return t.len() as i32;
+}
+
+fn length_after_a_new_value_in_a_branch() -> i32 {
+  let mut t : Tensor<i32, [?]> = Tensor<i32>([4000]);
+  let mut k = 0;
+  while k < 3 {
+    if k == 1 {
+      t = make(10);
+    }
+    k = k + 1;
+  }
+  return t.len() as i32;
+}
+
+fn main() -> i32 {
+  println!(
+    "lengths {} {} {} {}",
+    length_after_a_new_value(),
+    sum_after_a_new_value(),
+    rows_after_a_new_value(),
+    length_after_a_new_value_in_a_branch()
+  );
+  return 0;
+}

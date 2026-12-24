@@ -1,0 +1,58 @@
+//===- a_task_whose_value_is_a_reference_to_a_tensor.vx ---------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A task gives a reference to a tensor. The code after the join reads the tensor through it,
+// and a write through `&mut` changes the tensor.
+//
+// RUN: vxc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}3 9 5{{$}}
+// CHECK-NEXT: {{^}}9{{$}}
+// CHECK-NEXT: {{^}}30{{$}}
+
+fn main() -> i32 {
+  let t = Tensor<i64, [?]>::fill([4], 3);
+  let mut m = Tensor<i64, [?]>::fill([4], 1);
+  let u = Tensor<i64, [?]>::fill([4], 5);
+  let w = Tensor<i64, [?]>::fill([4], 6);
+  let first = u[0] > 1;
+  tasks {
+    let given = spawn {
+      &t
+    };
+    let changed = spawn {
+      &mut m
+    };
+    let chosen = spawn {
+      if first {
+        &u
+      } else {
+        &w
+      }
+    };
+    let a = given.join();
+    let b = changed.join();
+    b[0] = 9;
+    let c = chosen.join();
+    println!("{} {} {}", a[0], b[0], c[0]);
+  };
+  println!("{}", m[0]);
+  // A tensor of each pass of a loop.
+  let mut total : i64 = 0;
+  for _ in 0..3 {
+    let k = Tensor<i64, [?]>::fill([2], 10);
+    tasks {
+      let h = spawn {
+        &k
+      };
+      let r = h.join();
+      total = total + r[1];
+    };
+  }
+  println!("{}", total);
+  return 0;
+}

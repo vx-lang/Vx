@@ -1,0 +1,52 @@
+//===- a_closure_literal_takes_the_closure_type_of_its_place.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A closure literal written where the program expects a closure type takes that type: in a `let`
+// with a type, in a struct field and in an enum payload. Each closure captures a local.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=declined
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}the closure in the let gives 10{{$}}
+// CHECK-NEXT: {{^}}the closure in the field gives 3{{$}}
+// CHECK-NEXT: {{^}}the closure in the enum gives 7{{$}}
+
+struct Holder {
+  f : |i32| -> i32,
+}
+
+enum Action {
+  Run(|i32| -> i32),
+  Skip,
+}
+
+fn run(a : Action, x : i32) -> i32 {
+  match a {
+    Action::Run(g) => {
+      return g(x);
+    }
+    Action::Skip => {
+      return 0;
+    }
+  }
+}
+
+fn main() -> i32 {
+  let n = 5i64;
+  let f : || -> i64 = || n * 2i64;
+  println!("the closure in the let gives {}", f());
+
+  let k : i32 = 1;
+  let h = Holder {
+    f: |x : i32| x + k
+  };
+  let g = h.f;
+  println!("the closure in the field gives {}", g(2));
+
+  let a = Action::Run(|x : i32| x + k * 5);
+  println!("the closure in the enum gives {}", run(a, 2));
+  return 0;
+}

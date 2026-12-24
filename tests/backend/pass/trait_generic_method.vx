@@ -64,8 +64,12 @@ impl Folder<i32> for Other {
 }
 
 fn main() -> i32 {
-  let c : Counter = Counter { n : 5 };
-  let o : Other = Other { n : 6 };
+  let c : Counter = Counter {
+    n : 5
+  };
+  let o : Other = Other {
+    n : 6
+  };
   let big : i64 = 9223372036854775807;
 
   print(c.seed());
@@ -85,8 +89,12 @@ fn main() -> i32 {
   print(o.fold(big, 1));
   print!(" ");
 
-  // The bounded default, reaching the bound's method.
-  print(c.via(c));
+  // The bounded default, reaching the bound's method. `via` moves its receiver `c`,
+  // so the argument is another counter.
+  let d : Counter = Counter {
+    n : 5
+  };
+  print(c.via(d));
   return 0;
 }
 

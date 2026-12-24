@@ -40,7 +40,9 @@ fn two_mutable_in_one_call() -> i32 {
 }
 // E4004: the same field borrowed `&mut` twice.
 fn same_field_twice() -> i32 {
-  let mut p = Pair { a : 1i64, b : 2i64 };
+  let mut p = Pair {
+    a : 1i64, b : 2i64
+  };
   let x = &mut p.a;
   let y = &mut p.a;
   *x = 3i64;
@@ -49,11 +51,31 @@ fn same_field_twice() -> i32 {
 }
 // E4004: a field borrowed while the whole struct is borrowed `&mut`.
 fn field_while_whole_is_mutably_borrowed() -> i32 {
-  let mut p = Pair { a : 1i64, b : 2i64 };
+  let mut p = Pair {
+    a : 1i64, b : 2i64
+  };
   let w = &mut p;
   let x = &p.a;
   print(*x);
   w.b = 9i64;
+  return 0;
+}
+
+fn shared_first(b : &i64, a : &mut i64) -> i32 {
+  *a = *b;
+  return 0;
+}
+
+// E4003: one call given `&x` and then `&mut x`.
+fn shared_and_mutable_in_one_call() -> i32 {
+  let mut x : i64 = 1i64;
+  shared_first(&x, &mut x);
+  return 0;
+}
+// E4004: one call given `&mut v[i]` and `&v[j]`. `i` and `j` can be equal.
+fn two_elements_that_can_be_one(i : usize, j : usize) -> i32 {
+  let mut v = Tensor<i64, [4]>::fill(1i64);
+  both(&mut v[i], &v[j]);
   return 0;
 }
 
@@ -63,6 +85,8 @@ fn main() -> i32 {
 
 // CHECK-DAG: Error[E4004] at {{.*}}borrow_conflicts_in_calls_and_fields.vx:32:16: Cannot borrow 'x' because it is already borrowed as mutable.
 // CHECK-DAG: Error[E4004] at {{.*}}borrow_conflicts_in_calls_and_fields.vx:38:15: Cannot borrow 'x' because it is already borrowed as mutable.
-// CHECK-DAG: Error[E4004] at {{.*}}borrow_conflicts_in_calls_and_fields.vx:45:11: Cannot borrow 'p' because it is already borrowed as mutable.
-// CHECK-DAG: Error[E4004] at {{.*}}borrow_conflicts_in_calls_and_fields.vx:54:11: Cannot borrow 'p' because it is already borrowed as mutable.
-// CHECK: 4 error(s) emitted
+// CHECK-DAG: Error[E4004] at {{.*}}borrow_conflicts_in_calls_and_fields.vx:47:11: Cannot borrow 'p' because it is already borrowed as mutable.
+// CHECK-DAG: Error[E4004] at {{.*}}borrow_conflicts_in_calls_and_fields.vx:58:11: Cannot borrow 'p' because it is already borrowed as mutable.
+// CHECK-DAG: Error[E4003] at {{.*}}borrow_conflicts_in_calls_and_fields.vx:72:20: Cannot borrow 'x' as mutable because it is also borrowed as immutable.
+// CHECK-DAG: Error[E4004] at {{.*}}borrow_conflicts_in_calls_and_fields.vx:78:19: Cannot borrow 'v' because it is already borrowed as mutable.
+// CHECK: 6 error(s) emitted

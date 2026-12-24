@@ -1,0 +1,7 @@
+(set-info :status sat)
+(set-option :rlimit 1000000)
+(set-logic QF_LIA)
+(declare-const |return| Int)
+(assert (= |return| 0))
+(assert (not (= |return| (mod (+ 4294967295 1) 18446744073709551616))))
+(check-sat)

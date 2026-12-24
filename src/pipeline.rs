@@ -132,7 +132,14 @@ fn run_frontend(
     // than inferring it from a plateau.
     let modules = crate::intern_mode::timed("parse", || parse_phase(file_paths, sched))?;
     // Every file here was named by the caller, so every file's diagnostics are its concern.
-    let frontend = run_frontend_on(modules, sched, intern_mode, false, Reported::EveryModule)?;
+    let frontend = run_frontend_on(
+        modules,
+        sched,
+        intern_mode,
+        false,
+        false,
+        Reported::EveryModule,
+    )?;
     // Nothing declines on this path, so there is no second compile to print them again.
     report_warnings(&frontend.warnings);
     Ok(frontend)
@@ -146,6 +153,7 @@ fn run_frontend_on(
     sched: Schedule,
     intern_mode: crate::intern_mode::InternMode,
     auto_schedule_levels: bool,
+    bounds_checks: bool,
     reported: Reported,
 ) -> Result<Frontend, PipelineError> {
     use crate::intern_mode::timed;
@@ -154,10 +162,7 @@ fn run_frontend_on(
     })?;
     // Trusted code in a package that `--no-trusted-code` names. After expansion, so the code
     // that a macro writes counts too.
-    let refused: Vec<_> = modules
-        .iter()
-        .flat_map(crate::hir::check::audit::refused_trusted_code)
-        .collect();
+    let refused = crate::hir::check::audit::refused_trusted_code(&modules);
     if !refused.is_empty() {
         for d in &refused {
             eprintln!("{d}");
@@ -192,7 +197,8 @@ fn run_frontend_on(
     let session = std::sync::Arc::new(
         GlobalSession::with_registry(1, registry)
             .in_intern_mode(intern_mode)
-            .auto_schedule_levels(auto_schedule_levels),
+            .auto_schedule_levels(auto_schedule_levels)
+            .bounds_checks(bounds_checks),
     );
     #[cfg(debug_assertions)]
     verify_phase_2_registry(&session.registry);
@@ -234,8 +240,8 @@ fn run_frontend_on(
             _ => None,
         }
     };
-    let mut warnings = timed("decl_check", || {
-        declaration_check_phase(&session, &env, whole_program_file)
+    let warnings = timed("decl_check", || {
+        declaration_check_phase(&session, &env, &modules, whole_program_file)
     })?;
     // Found before the checks rename calls to generic instances, and reported after them only if
     // they found no error, as in the driver.
@@ -249,11 +255,10 @@ fn run_frontend_on(
 
     let Checked {
         mut checks,
-        warnings: body_warnings,
+        mut warnings,
     } = timed("type_check", || {
-        type_check_phase(&mut modules, &session, &env, sched, &reported)
+        type_check_phase(&mut modules, &session, &env, sched, &reported, warnings)
     })?;
-    warnings.extend(body_warnings);
     warnings.extend(unused_functions.inner);
     let (merged_slow, merged_gen, merged_off, slow_mappings, gen_mappings) =
         timed("dedup_barrier", || deduplication_phase(&checks, &session));
@@ -294,6 +299,7 @@ pub fn compile_pipeline(file_paths: &[String]) -> Result<(), PipelineError> {
         epoch: 2,
         intern_mode: session.intern_mode,
         auto_schedule_levels: session.auto_schedule_levels,
+        bounds_checks: session.bounds_checks,
         registry: session.registry.clone(),
         slow_path_arena: std::sync::Arc::new(merged_slow),
         generics_arena: std::sync::Arc::new(merged_gen),
@@ -397,7 +403,14 @@ pub fn compile_pipeline_mlir_in(
     intern_mode: crate::intern_mode::InternMode,
 ) -> Result<Option<String>, PipelineError> {
     let modules = crate::intern_mode::timed("parse", || parse_phase(file_paths, sched))?;
-    compile_modules_mlir_in(modules, sched, intern_mode, false, Reported::EveryModule)
+    compile_modules_mlir_in(
+        modules,
+        sched,
+        intern_mode,
+        false,
+        false,
+        Reported::EveryModule,
+    )
 }
 
 /// [`compile_pipeline_mlir_in`] for modules a caller has already parsed and not yet expanded:
@@ -408,6 +421,7 @@ pub fn compile_modules_mlir_in(
     sched: Schedule,
     intern_mode: crate::intern_mode::InternMode,
     auto_schedule_levels: bool,
+    bounds_checks: bool,
     reported: Reported,
 ) -> Result<Option<String>, PipelineError> {
     let Frontend {
@@ -420,7 +434,14 @@ pub fn compile_modules_mlir_in(
         warnings,
         type_streams,
         merged_arenas,
-    } = run_frontend_on(modules, sched, intern_mode, auto_schedule_levels, reported)?;
+    } = run_frontend_on(
+        modules,
+        sched,
+        intern_mode,
+        auto_schedule_levels,
+        bounds_checks,
+        reported,
+    )?;
     let text = crate::intern_mode::timed("codegen", || {
         codegen_mlir_phase(
             &modules,
@@ -618,6 +639,8 @@ struct FunctionCheck {
     /// Capacity summaries this worker produced (the function, plus any generic it was first
     /// to instantiate) -- the cross-call fold's input, collected after the parallel phase.
     capacity_summaries: Vec<crate::hir::check::capacity_fold::FnCapacitySummary>,
+    /// The types whose invariants the check did not prove, because z3 cannot run.
+    invariants_not_proved: std::collections::BTreeSet<String>,
 }
 
 // ---- Phase 3: lowering AST types to the flat GID stream ------------------------------------
@@ -775,6 +798,10 @@ fn nominal_gid(ty: &syntax::Type) -> Option<crate::gid::TypeId> {
 /// distinguish them precisely.
 fn const_identity_key(expr: &syntax::Expr) -> String {
     use syntax::Expr;
+    // `8 / 2` and `4` are one argument.
+    if let Some(value) = crate::syntax::types::const_value_text(expr) {
+        return value;
+    }
     match expr {
         Expr::Number(n) => n.value.to_string(),
         Expr::Identifier(i) => i.name.to_string(),
@@ -967,6 +994,13 @@ pub fn build_frozen_registry_with(
                     .enum_variants
                     .entry(e.name.clone())
                     .or_insert(variants);
+                registry
+                    .enum_levels
+                    .entry(e.name.clone())
+                    .or_insert(crate::registry::TypeLevel {
+                        visibility: e.visibility,
+                        file: e.place.file.as_ref().map(crate::registry::file_name_only),
+                    });
             }
         }
     }
@@ -984,6 +1018,51 @@ pub fn build_frozen_registry_with(
         .const_tables
         .sort_by(|a, b| a.name.as_ref().cmp(b.name.as_ref()));
 
+    // Each trait and each `const` with a number or `bool` type, for the interface file. A name
+    // that two modules declare differently is left out, as for the functions below.
+    let integers = crate::resolver::integer_const_values(modules);
+    let (mut ambiguous_traits, mut ambiguous_consts) = (Vec::new(), Vec::new());
+    for module in modules {
+        for t in &module.traits {
+            let sig = trait_sig_of(t);
+            if registry
+                .traits
+                .get(&t.name)
+                .is_some_and(|kept| *kept != sig)
+            {
+                ambiguous_traits.push(t.name.clone());
+            }
+            registry.traits.entry(t.name.clone()).or_insert(sig);
+        }
+        for c in &module.consts {
+            let crate::syntax::Type::Scalar(elem) = &c.ty else {
+                continue;
+            };
+            let sig = crate::registry::ConstSig {
+                level: crate::registry::TypeLevel {
+                    visibility: c.visibility,
+                    file: c.file.as_ref().map(crate::registry::file_name_only),
+                },
+                ty: elem.clone(),
+                value: const_value_literal(c, elem, &integers),
+            };
+            if registry
+                .consts
+                .get(&c.name)
+                .is_some_and(|kept| *kept != sig)
+            {
+                ambiguous_consts.push(c.name.clone());
+            }
+            registry.consts.entry(c.name.clone()).or_insert(sig);
+        }
+    }
+    for name in ambiguous_traits {
+        registry.traits.remove(&name);
+    }
+    for name in ambiguous_consts {
+        registry.consts.remove(&name);
+    }
+
     // Base struct field types, keyed by the struct's GID (#291), so the flat path can substitute a
     // monomorphized instance's type arguments into a generic field type and recover a pointer
     // field's pointee (`Vec<i32>`'s `data : *mut T` -> `*mut i32`) — the field AST types the frozen
@@ -999,7 +1078,12 @@ pub fn build_frozen_registry_with(
                 gid,
                 crate::registry::StructFields {
                     generics: s.generics.iter().map(|g| g.name().into()).collect(),
+                    level: crate::registry::TypeLevel {
+                        visibility: s.visibility,
+                        file: s.place.file.as_ref().map(crate::registry::file_name_only),
+                    },
                     fields: s.fields.clone(),
+                    field_levels: s.field_levels.clone(),
                 },
             );
             if !s.invariants.is_empty() {
@@ -1053,12 +1137,7 @@ pub fn build_frozen_registry_with(
         // one GID and is not a spurious "ambiguous" pair. A genuine conflict — the same name with a
         // different signature — is still flagged ambiguous (its GID collides but the `FnSig` differs).
         for ext in &module.externs {
-            let gid = crate::gid::TypeId::new(
-                0,
-                crate::hash::DefPath::Named(ext.name.as_ref()).compute_symbol_hash(),
-                0,
-                0,
-            );
+            let gid = crate::registry::extern_gid(ext.name.as_ref());
             match registry.fn_sigs.get(&ext.name) {
                 Some(existing) if existing.gid != gid || existing.ret_ty != ext.return_type => {
                     ambiguous_fns.insert(ext.name.clone());
@@ -1076,6 +1155,8 @@ pub fn build_frozen_registry_with(
                                 &crate::hir::provenance::ReturnProvenance::AnyParam,
                             ),
                             is_unsafe: !ext.is_safe,
+                            visibility: ext.visibility,
+                            file: ext.file.as_ref().map(crate::registry::file_name_only),
                             ret_valid: crate::hir::check::pointer_clauses::valid_result_length(
                                 &ext.params,
                                 &ext.return_type,
@@ -1098,6 +1179,11 @@ pub fn build_frozen_registry_with(
     // `(receiver GID, unmangled method name)`, so two impls of one trait for one type land on one
     // key with different GIDs and are dropped as ambiguous rather than overwriting each other.
     let mut ambiguous_methods = std::collections::HashSet::new();
+    let trait_levels: std::collections::HashMap<_, _> = modules
+        .iter()
+        .flat_map(|m| &m.traits)
+        .map(|t| (t.name.clone(), t.visibility))
+        .collect();
     for module in modules {
         let module_hash = crate::hash::compute_module_hash(&module.module_path);
         for imp in &module.impls {
@@ -1140,6 +1226,18 @@ pub fn build_frozen_registry_with(
                                     &m.return_type,
                                     &m.ensures,
                                 ),
+                                // A method of a trait impl has the lower level of the trait and
+                                // the impl. The checker does not yet refuse an impl of a trait
+                                // that no file declares, so such a trait counts as public.
+                                visibility: match &imp.trait_name {
+                                    Some(t) => trait_levels
+                                        .get(t)
+                                        .copied()
+                                        .unwrap_or(crate::gid::Visibility::Public)
+                                        .min(imp.visibility),
+                                    None => m.visibility,
+                                },
+                                file: m.file.as_ref().map(crate::registry::file_name_only),
                             },
                         );
                     }
@@ -1179,6 +1277,8 @@ pub fn fn_sig_of(module_hash: u64, f: &syntax::Function) -> crate::registry::FnS
             &f.return_type,
             &f.ensures,
         ),
+        visibility: f.visibility,
+        file: f.file.as_ref().map(crate::registry::file_name_only),
     }
 }
 
@@ -1210,6 +1310,69 @@ fn epoch_2_registry(
         registry.fn_sigs.remove(&name);
     }
     registry
+}
+
+/// The level of `t` and the signature of each of its methods, for the interface file.
+fn trait_sig_of(t: &crate::syntax::TraitDecl) -> crate::registry::TraitSig {
+    crate::registry::TraitSig {
+        level: crate::registry::TypeLevel {
+            visibility: t.visibility,
+            file: t.place.file.as_ref().map(crate::registry::file_name_only),
+        },
+        sealed: t.sealed,
+        generics: t.generics.iter().map(|g| g.name().into()).collect(),
+        assoc_types: t.assoc_types.clone(),
+        methods: (t.methods.iter())
+            .map(|m| crate::registry::TraitMethodSig {
+                name: m.name.clone(),
+                params: m.params.iter().map(|(_, ty)| ty.clone()).collect(),
+                ret_ty: m.return_type.clone(),
+                has_default: m.default_body.is_some(),
+            })
+            .collect(),
+    }
+}
+
+/// The value of the `const` `c`, of the type `elem`, as a literal. An integer `const` can be
+/// arithmetic on literals and other `const`s. A float or a `bool` must be a literal.
+fn const_value_literal(
+    c: &crate::syntax::ConstDecl,
+    elem: &crate::syntax::ElementType,
+    integers: &std::collections::HashMap<crate::symbol::Symbol, i128>,
+) -> Result<crate::symbol::Symbol, String> {
+    use crate::syntax::{ElementType, Expr, UnaryOp};
+    if *elem == ElementType::Bool {
+        return match &c.expr {
+            Expr::Identifier(id) if matches!(id.name.as_ref(), "true" | "false") => {
+                Ok(id.name.clone())
+            }
+            _ => Err(
+                "the interface holds a `bool` `const` only when its value is `true` or `false`"
+                    .into(),
+            ),
+        };
+    }
+    const FLOAT: &str = "the interface holds a float `const` only when its value is a literal";
+    if elem.is_float() {
+        return match &c.expr {
+            Expr::Number(n) => Ok(n.value.clone()),
+            Expr::UnaryOp(u) if u.op == UnaryOp::Neg => match &*u.expr {
+                Expr::Number(n) => Ok(format!("-{}", n.value).into()),
+                _ => Err(FLOAT.into()),
+            },
+            _ => Err(FLOAT.into()),
+        };
+    }
+    if elem.int_bits().is_none() {
+        return Err(format!("its type `{elem}` is not a number or `bool`"));
+    }
+    (integers.get(&c.name))
+        .map(|v| v.to_string().into())
+        .ok_or_else(|| {
+            "its value is not arithmetic on whole numbers and other `const`s, or it does not fit \
+             its type"
+                .into()
+        })
 }
 
 /// The receiver GID for an `impl` target type, for the registry method table: a scalar's content-hash
@@ -1279,6 +1442,7 @@ fn harvest_bodies(
                     name: func.name.clone(),
                     params: func.params.iter().map(|(_, t)| t.clone()).collect(),
                     ret_ty: func.return_type.clone(),
+                    exported: func.exported,
                     hir: worker.local_hir_stream,
                     types: worker.local_type_stream,
                 },
@@ -1296,6 +1460,8 @@ fn by_value_nominal_gid(ty: &syntax::Type) -> Option<crate::gid::TypeId> {
     use syntax::Type;
     match ty {
         Type::Struct(_, id) | Type::Enum(_, id) => *id,
+        // A closure value is the pair `{ env, func }`, held by value.
+        Type::Closure(..) => Some(crate::hir::flatten::closure_pair_gid()),
         Type::Pinned(inner, _)
         | Type::Verified(inner)
         | Type::Distinct(inner)
@@ -1342,6 +1508,7 @@ fn check_one_function(
         .collect();
     let gen_structs = checker.mono.generated_structs;
     let capacity_summaries = std::mem::take(&mut checker.traffic.capacity_summaries);
+    let invariants_not_proved = std::mem::take(&mut checker.invariants_not_proved);
 
     // Lower this function's type references to the flat GID stream (Phase 3).
     emit_function_type_gids(func, &mut worker);
@@ -1354,54 +1521,65 @@ fn check_one_function(
         module_idx,
         generated_structs: gen_structs,
         capacity_summaries,
+        invariants_not_proved,
     }
 }
 
 /// The whole-program declaration checks, once, before any body is checked.
 ///
-/// Nothing about these is per-function -- they ask whether the machine model is self-consistent,
-/// reading the frozen env and no function at all -- so there is nothing here to distribute. They
-/// are the one part of the frontend this path used to skip entirely: a corpus whose declared
-/// spaces collided onto shared dispatch ids compiled here without a diagnostic while the driver
-/// refused it.
+/// Most of these read only the frozen env, so there is nothing here to distribute. They are the
+/// one part of the frontend this path used to skip entirely: a corpus whose declared spaces
+/// collided onto shared dispatch ids compiled here without a diagnostic while the driver refused
+/// it. The level check also reads `modules`, because it needs each body as the program wrote it.
 ///
 /// `file` is the one file of a one-file program. These checks look at every module at once, so
 /// a position in one of them can only be named when there is only one.
 fn declaration_check_phase(
     global_session: &std::sync::Arc<GlobalSession>,
     global_env: &GlobalAstEnv,
+    modules: &[VxModule],
     file: Option<&str>,
 ) -> Result<Vec<crate::diagnostic::Diagnostic>, PipelineError> {
     let mut worker = LocalWorkerState::new(global_session.clone());
     let mut checker = TypeChecker::new(global_env, &mut worker);
     checker.errors.file = file.map(Into::into);
     checker.check_whole_program_declarations();
+    // Each type, trait and constant that a file names, from the bodies as written.
+    checker.check_names_reach_their_items(modules);
 
-    let found: Vec<&crate::diagnostic::Diagnostic> = checker.errors.iter().collect();
-    let errors = report_errors(&found);
-    if errors > 0 {
-        return Err(PipelineError::Failed {
-            count: errors,
-            in_declarations: true,
-        });
-    }
-    Ok(found
-        .into_iter()
+    let warnings: Vec<crate::diagnostic::Diagnostic> = checker
+        .errors
+        .iter()
         .filter(|d| d.level == DiagnosticLevel::Warning)
         .cloned()
-        .collect())
+        .collect();
+    let errors: Vec<&crate::diagnostic::Diagnostic> = checker
+        .errors
+        .iter()
+        .filter(|d| d.level == DiagnosticLevel::Error)
+        .collect();
+    if !errors.is_empty() {
+        return Err(report_failed_check(&warnings, &errors, true));
+    }
+    Ok(warnings)
 }
 
-/// Report a phase's diagnostics the way the sequential driver does: warnings first, then errors,
-/// each rendered with its code and location, on stderr, so stdout stays free for the MLIR.
-/// Returns the error count.
-fn report_errors(diags: &[&crate::diagnostic::Diagnostic]) -> usize {
-    let mut errors = 0;
-    for diag in diags.iter().filter(|d| d.level == DiagnosticLevel::Error) {
-        errors += 1;
+/// Prints the diagnostics of a check that found errors, as a normal compile does: the warnings
+/// first, then the errors. They go to stderr, so that stdout stays free for the MLIR. The compile
+/// stops here, so no second compile prints the warnings again.
+fn report_failed_check(
+    warnings: &[crate::diagnostic::Diagnostic],
+    errors: &[&crate::diagnostic::Diagnostic],
+    in_declarations: bool,
+) -> PipelineError {
+    report_warnings(warnings);
+    for diag in errors {
         eprintln!("{diag}");
     }
-    errors
+    PipelineError::Failed {
+        count: errors.len(),
+        in_declarations,
+    }
 }
 
 /// Print warnings the frontend held back.
@@ -1416,9 +1594,10 @@ pub fn report_warnings(warnings: &[crate::diagnostic::Diagnostic]) {
     }
 }
 
-/// The errors to report from the imported modules' functions: those of the functions the
-/// program uses. An unused function with an error is removed from `modules`, together with the
-/// generic instances checking it created, because the code generator cannot compile it. See
+/// The errors to report from the imported modules' functions: all of them for a module outside
+/// the standard library, and those of the functions the program uses for a module of the
+/// standard library. An unused function with an error is removed from `modules`, together with
+/// the generic instances checking it created, because the code generator cannot compile it. See
 /// `imported_errors`.
 fn imported_errors_to_report(
     modules: &mut [VxModule],
@@ -1452,12 +1631,16 @@ fn imported_errors_to_report(
         .iter_mut()
         .filter(|c| with_errors.contains(&c.function))
     {
-        let module = modules[c.module_idx].module_path.to_string();
-        if used.contains(&c.function) {
+        let module = &modules[c.module_idx];
+        let is_used = used.contains(&c.function);
+        let reported = is_used || !module.standard_library;
+        let module = module.module_path.to_string();
+        if reported {
             errors.extend(crate::hir::check::imported_errors::errors_to_report(
                 c.diagnostics.inner.clone(),
                 &module,
                 &c.function,
+                is_used,
             ));
         } else {
             c.monomorphs.clear();
@@ -1472,13 +1655,15 @@ fn imported_errors_to_report(
 }
 
 /// Per-function checks. The whole-program declaration checks run once in
-/// [`declaration_check_phase`] before this.
+/// [`declaration_check_phase`] before this, and `warnings` holds the warnings they found. A failed
+/// check prints them with its own.
 fn type_check_phase(
     parsed_modules: &mut Vec<VxModule>,
     global_session: &std::sync::Arc<GlobalSession>,
     global_env: &GlobalAstEnv,
     sched: Schedule,
     reported: &Reported,
+    mut warnings: Vec<crate::diagnostic::Diagnostic>,
 ) -> Result<Checked, PipelineError> {
     // Resolved before the checks run, while the modules can still be read by name.
     let reported_module: Option<usize> = match reported {
@@ -1619,49 +1804,49 @@ fn type_check_phase(
         .into_iter()
         .filter(|d| d.repeat_key().is_none_or(|key| seen.insert(key)))
         .collect();
-    let mut warnings: Vec<crate::diagnostic::Diagnostic> = reported
-        .iter()
-        .filter(|d| d.level == DiagnosticLevel::Warning)
-        .map(|d| (*d).clone())
-        .collect();
-    let mut total_errors = report_errors(&reported);
-
     // The cross-call capacity fold: the one whole-program step, after the parallel phase and
     // reading only what it exported. Same core as the sequential driver, so the two frontends
     // cannot drift on what they refuse.
+    let summaries: Vec<crate::hir::check::capacity_fold::FnCapacitySummary> = check_results
+        .iter()
+        .flat_map(|c| c.capacity_summaries.iter().cloned())
+        .collect();
+    let mut fold_diags = crate::diagnostic::DiagnosticsVec::new();
+    crate::hir::check::capacity_fold::fold_cross_call_capacity(
+        &summaries,
+        global_env,
+        &mut fold_diags,
+    );
+    let found = || reported.iter().copied().chain(fold_diags.iter());
+    warnings.extend(
+        found()
+            .filter(|d| d.level == DiagnosticLevel::Warning)
+            .cloned(),
+    );
+    // One warning for the whole compile when no solver can run.
+    let not_proved: std::collections::BTreeSet<String> = check_results
+        .iter()
+        .flat_map(|c| c.invariants_not_proved.iter().cloned())
+        .collect();
+    if let Some(warning) =
+        crate::hir::check::invariant_proofs::invariants_not_proved_warning(&not_proved)
     {
-        let summaries: Vec<crate::hir::check::capacity_fold::FnCapacitySummary> = check_results
-            .iter()
-            .flat_map(|c| c.capacity_summaries.iter().cloned())
-            .collect();
-        let mut fold_diags = crate::diagnostic::DiagnosticsVec::new();
-        crate::hir::check::capacity_fold::fold_cross_call_capacity(
-            &summaries,
-            global_env,
-            &mut fold_diags,
-        );
-        let fold: Vec<&crate::diagnostic::Diagnostic> = fold_diags.iter().collect();
-        warnings.extend(
-            fold.iter()
-                .filter(|d| d.level == DiagnosticLevel::Warning)
-                .map(|d| (*d).clone()),
-        );
-        total_errors += report_errors(&fold);
+        warnings.push(crate::diagnostic::Diagnostic::warning(warning));
     }
+    let errors: Vec<&crate::diagnostic::Diagnostic> = found()
+        .filter(|d| d.level == DiagnosticLevel::Error)
+        .collect();
 
     let total_monomorphized: usize = check_results.iter().map(|c| c.monomorphs.len()).sum();
 
     chatter!(
         "Type checked bodies in parallel: {} errors, {} monomorphized variants generated",
-        total_errors,
+        errors.len(),
         total_monomorphized
     );
 
-    if total_errors > 0 {
-        return Err(PipelineError::Failed {
-            count: total_errors,
-            in_declarations: false,
-        });
+    if !errors.is_empty() {
+        return Err(report_failed_check(&warnings, &errors, false));
     }
 
     #[cfg(debug_assertions)]
@@ -1677,8 +1862,8 @@ fn type_check_phase(
     })
 }
 
-/// What the per-function checks produced: the checks themselves, and the warnings that were held
-/// back rather than printed. See [`report_warnings`].
+/// What the per-function checks produced: the checks themselves, and the warnings of all the
+/// checks, held rather than printed. See [`report_warnings`].
 struct Checked {
     checks: Vec<FunctionCheck>,
     warnings: Vec<crate::diagnostic::Diagnostic>,
@@ -1904,6 +2089,7 @@ fn epoch_2_session(
         epoch: 2,
         intern_mode: epoch_1.intern_mode,
         auto_schedule_levels: epoch_1.auto_schedule_levels,
+        bounds_checks: epoch_1.bounds_checks,
         registry: std::sync::Arc::new(epoch_2_registry(&epoch_1.registry, monomorphs)),
         slow_path_arena: std::sync::Arc::new(merged_slow),
         generics_arena: std::sync::Arc::new(merged_gen),
@@ -2083,6 +2269,7 @@ fn codegen_mlir_phase(
         local_devices,
         sched,
         false,
+        session2.bounds_checks,
     ) {
         Ok(text) => text,
         Err(crate::codegen::flat::ModuleEmitError::Declined(_)) => return Ok(None),
@@ -2187,6 +2374,7 @@ mod gid_stream_tests {
                 module_idx: 0,
                 generated_structs: Vec::new(),
                 capacity_summaries: Vec::new(),
+                invariants_not_proved: Default::default(),
             }];
             let (_s, arena, offsets, slow, gen) = deduplication_phase(&results, &session);
             let mut streams = extract_type_streams(&mut results);
@@ -2630,7 +2818,7 @@ mod gid_stream_tests {
         // interface. `pick` exists ONLY here and in the resulting registry — never in the consumer.
         let lib = parse_and_resolve(
             "crate::lib",
-            "fn pick(a: &i32, b: &i32) -> &i32 { return b; }",
+            "pub fn pick(a: &i32, b: &i32) -> &i32 { return b; }",
         );
         let lib_reg = build_frozen_registry(std::slice::from_ref(&lib)).expect("acyclic");
         let imported = deserialize_registry_interface(&serialize_registry_interface(&lib_reg))
@@ -2832,6 +3020,7 @@ mod gid_stream_tests {
             &env,
             Schedule::Parallel,
             &Reported::EveryModule,
+            Vec::new(),
         )
         .expect("type check ok")
         .checks;
@@ -2872,8 +3061,14 @@ fn main() -> i32 { return 0; }
                 let session = Arc::new(GlobalSession::with_registry(1, registry));
                 let env_mods: Vec<VxModule> = modules.iter().map(|m| m.clone_signature()).collect();
                 let env = GlobalAstEnv::build(&env_mods);
-                let result =
-                    type_check_phase(&mut modules, &session, &env, sched, &Reported::EveryModule);
+                let result = type_check_phase(
+                    &mut modules,
+                    &session,
+                    &env,
+                    sched,
+                    &Reported::EveryModule,
+                    Vec::new(),
+                );
                 let outcome = match &result {
                     Ok(_) => "Ok".to_string(),
                     Err(e) => format!("{e:?}"),
@@ -2971,10 +3166,7 @@ fn main() -> i32 { return 0; }
         }
 
         let run = |threads: usize| -> Vec<[u64; 4]> {
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .build()
-                .unwrap();
+            let pool = crate::config::compiler_thread_pool(threads).unwrap();
             pool.install(|| {
                 compile_pipeline_type_stream(&paths)
                     .expect("pipeline")
@@ -3072,10 +3264,12 @@ fn main() -> i32 { return 0; }
         let src = "struct Grid<T, const R : i32, const C : i32> { p: *mut T }\n\
                    fn f(a: Grid<i32, 2, 3>) -> i32 { return 0; }\n\
                    fn g(a: Grid<i32, 4, 5>) -> i32 { return 0; }\n\
-                   fn h(a: Grid<i32, 2, 3>) -> i32 { return 0; }\n";
+                   fn h(a: Grid<i32, 2, 3>) -> i32 { return 0; }\n\
+                   fn k(a: Grid<i32, 1 + 1, 3>) -> i32 { return 0; }\n";
         let f = instantiation_key(src, "f");
         let g = instantiation_key(src, "g");
         let h = instantiation_key(src, "h");
+        let k = instantiation_key(src, "k");
         assert_ne!(
             f, g,
             "Grid<i32,2,3> and Grid<i32,4,5> produced the same interner key"
@@ -3084,6 +3278,10 @@ fn main() -> i32 { return 0; }
             f, h,
             "the same instantiation written twice must produce the same key -- if this fails the \
              const rendering is not span-free"
+        );
+        assert_eq!(
+            f, k,
+            "Grid<i32, 1 + 1, 3> and Grid<i32, 2, 3> are one type, so they need one key"
         );
     }
 
@@ -3114,7 +3312,7 @@ fn main() -> i32 { return 0; }
             .collect()
     }
 
-    /// A parse error names its file once, in the `Error at FILE:LINE:COL:` header.
+    /// A parse error names its file once, in the `Error[E1001] at FILE:LINE:COL:` header.
     #[test]
     fn a_parse_error_names_its_file_once() {
         let bad = scratch_modules(
@@ -3124,7 +3322,7 @@ fn main() -> i32 { return 0; }
         let err = compile_pipeline_mlir(&bad).expect_err("a missing `;` must be refused");
         let text = err.to_string();
         assert!(
-            text.contains("Error at ") && text.contains("bad.vx:1:"),
+            text.contains("Error[E1001] at ") && text.contains("bad.vx:1:"),
             "{text}"
         );
         assert_eq!(text.matches("bad.vx").count(), 1, "{text}");
@@ -3233,10 +3431,7 @@ fn main() -> i32 { return 0; }
         }
 
         let run = |threads: usize| -> String {
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .build()
-                .unwrap();
+            let pool = crate::config::compiler_thread_pool(threads).unwrap();
             pool.install(|| {
                 compile_pipeline_mlir(&paths)
                     .expect("pipeline")
@@ -3359,10 +3554,7 @@ fn main() -> i32 { return 0; }
         }
 
         let run = |threads: usize| -> Vec<[u64; 4]> {
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .build()
-                .unwrap();
+            let pool = crate::config::compiler_thread_pool(threads).unwrap();
             pool.install(|| {
                 compile_pipeline_type_stream(&paths)
                     .expect("pipeline")
@@ -3439,7 +3631,7 @@ fn main() -> i32 { return 0; }
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let srcs = [
-            ("shapes.vx", "struct Point { x: i32, y: i32 }\n"),
+            ("shapes.vx", "pub struct Point { pub x: i32, pub y: i32 }\n"),
             (
                 "user.vx",
                 "import shapes::Point;\n\
@@ -3521,10 +3713,7 @@ fn main() -> i32 { return 0; }
             ]
             };
         let run = |threads: usize| -> Vec<(Opcode, u32, u32, u64)> {
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .build()
-                .unwrap();
+            let pool = crate::config::compiler_thread_pool(threads).unwrap();
             pool.install(|| {
                 let mut modules = build();
                 name_resolution_phase(&mut modules, Schedule::Parallel);
@@ -3538,6 +3727,7 @@ fn main() -> i32 { return 0; }
                     &env,
                     Schedule::Parallel,
                     &Reported::EveryModule,
+                    Vec::new(),
                 )
                 .expect("type check")
                 .checks;

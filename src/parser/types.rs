@@ -40,6 +40,31 @@ pub(crate) fn is_builtin_type_name(name: &str) -> bool {
 }
 
 impl<'a> Parser<'a> {
+    /// The `n` of `?n`, a name right after the `?` with no space.
+    fn parse_extent_name(
+        &mut self,
+        question: &Token<'a>,
+    ) -> ParseResult<'a, Option<crate::symbol::Symbol>> {
+        let next = self.peek();
+        let TokenType::Identifier(name) = &next.kind else {
+            return Ok(None);
+        };
+        if next.line != question.line || next.column != question.column + question.length {
+            return Ok(None);
+        }
+        if !self.extent_names_allowed {
+            return Err(self.error_at(
+                next,
+                &format!(
+                    "`?{name}` gives a run-time extent a name, and only the type of a parameter \
+                     of a function with a body can do that"
+                ),
+            ));
+        }
+        self.advance();
+        Ok(Some(crate::symbol::Symbol::from(name.to_string().as_str())))
+    }
+
     pub(crate) fn parse_topology(&mut self) -> ParseResult<'a, Topology> {
         let topology = self.parse_topology_or_any()?;
         if topology == Topology::Custom(crate::syntax::ANY_TOPOLOGY.into(), None) {
@@ -324,9 +349,12 @@ impl<'a> Parser<'a> {
             Ok(Type::Scalar(ElementType::I32))
         } else if self.match_token(&TokenType::LeftAngle) {
             let n = match &self.advance().kind {
-                TokenType::Number(s) => s
-                    .parse::<usize>()
-                    .map_err(|_| self.error("Expected integer for SIMD size"))?,
+                // The spellings of any other literal: `<0x4 x f32>`, but no type suffix.
+                TokenType::Number(s) => match crate::parser::expr::infer_number_literal(s) {
+                    Ok((text, None)) => text.parse::<usize>().ok(),
+                    _ => None,
+                }
+                .ok_or_else(|| self.error("Expected integer for SIMD size"))?,
                 _ => return Err(self.error("Expected number after '<' in SIMD type")),
             };
             match &self.advance().kind {
@@ -352,7 +380,13 @@ impl<'a> Parser<'a> {
                 )));
             }
             Ok(Type::Simd(el_ty, n))
-        } else if self.match_token(&TokenType::Fn) {
+        } else if self.check(&TokenType::Fn)
+            || (self.check(&TokenType::Unsafe) && matches!(self.peek_n(1).kind, TokenType::Fn))
+        {
+            // `unsafe fn(..) -> R`: a call through it needs an unsafe block, as a call of an
+            // `unsafe fn` or a C function does.
+            let unsafe_fn = self.match_token(&TokenType::Unsafe);
+            self.consume(&TokenType::Fn, "Expected 'fn'")?;
             self.consume(&TokenType::LeftParen, "Expected '(' after 'fn'")?;
             let mut params = Vec::new();
             while !self.check(&TokenType::RightParen) && !self.check(&TokenType::Eof) {
@@ -367,7 +401,7 @@ impl<'a> Parser<'a> {
             )?;
             self.consume(&TokenType::Arrow, "Expected '->' after function parameters")?;
             let ret = self.parse_type()?;
-            Ok(Type::Function(params, Box::new(ret), false))
+            Ok(Type::Function(params, Box::new(ret), unsafe_fn))
         } else if self.match_token(&TokenType::OrOr) {
             self.consume(&TokenType::Arrow, "Expected '->' after closure parameters")?;
             let ret = self.parse_type()?;
@@ -415,7 +449,23 @@ impl<'a> Parser<'a> {
     /// a greater-than. That leaves arithmetic and the bitwise operators, which is what an
     /// argument in this position is for.
     fn parse_const_arg_expr(&mut self) -> ParseResult<'a, Expr> {
-        self.parse_binary_expr(CONST_ARG_PRECEDENCE)
+        let saved = self.closing_angles_end_const_arg;
+        let saved_depth = self.const_arg_bracket_depth;
+        self.closing_angles_end_const_arg = true;
+        self.const_arg_bracket_depth = self.bracket_depth_here();
+        let expr = self.parse_binary_expr(CONST_ARG_PRECEDENCE);
+        self.closing_angles_end_const_arg = saved;
+        self.const_arg_bracket_depth = saved_depth;
+        let expr = expr?;
+        // `Grid<8 >> 1>`: outside brackets, two adjacent `>` end the generic arguments, so the
+        // `1` is left over and the error pointed at the `{` after it. Say what to write instead.
+        if self.adjacent_right_angles() && self.shift_operand_follows_two_right_angles() {
+            return Err(self.error(&format!(
+                "{}, as in `Grid<(8 >> 1)>`",
+                crate::parser::SHIFT_IN_CONST_ARG
+            )));
+        }
+        Ok(expr)
     }
 
     pub(crate) fn parse_generic_type_args(&mut self) -> ParseResult<'a, Vec<Type>> {
@@ -429,7 +479,7 @@ impl<'a> Parser<'a> {
 
             if is_expr {
                 let expr = self.parse_const_arg_expr()?;
-                type_args.push(Type::Const(Box::new(expr)));
+                type_args.push(Type::Const(crate::syntax::ConstArg::new(expr)));
             } else {
                 // A name parses as a type, so `N - 1` reads as the type `N` and leaves the
                 // rest behind. What tells them apart is what follows: a type argument ends
@@ -444,7 +494,9 @@ impl<'a> Parser<'a> {
                     None => {
                         self.pos = saved_pos;
                         match self.parse_const_arg_expr() {
-                            Ok(expr) => type_args.push(Type::Const(Box::new(expr))),
+                            Ok(expr) => {
+                                type_args.push(Type::Const(crate::syntax::ConstArg::new(expr)))
+                            }
                             Err(_) => {
                                 return Err(self.error(
                                     "Expected type or constant expression in generic arguments",
@@ -467,6 +519,17 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn parse_named_type(&mut self) -> ParseResult<'a, Type> {
+        if self.check(&TokenType::Impl) {
+            // Name the trait the user wrote, so the example matches their code.
+            let trait_name = match &self.peek_n(1).kind {
+                TokenType::Identifier(name) => name.to_string(),
+                _ => "Trait".to_string(),
+            };
+            return Err(self.error(&format!(
+                "Vx has no `impl Trait` type yet. In a parameter, write a generic parameter \
+                 instead, as in `fn show<T : {trait_name}>(g : &T)`"
+            )));
+        }
         let ident = match &self.advance().kind {
             TokenType::Identifier(s) => s.to_string(),
             _ => return Err(self.error("Expected type identifier")),
@@ -538,8 +601,9 @@ impl<'a> Parser<'a> {
                             while !self.check(&TokenType::RightBracket)
                                 && !self.check(&TokenType::Eof)
                             {
+                                let question = self.peek();
                                 if self.match_token(&TokenType::Question) {
-                                    dims.push(Dim::Dyn);
+                                    dims.push(Dim::Dyn(self.parse_extent_name(question)?));
                                 } else {
                                     let mut dim = self.parse_expr()?;
                                     super::expr::stamp_dim_literals(&mut dim);

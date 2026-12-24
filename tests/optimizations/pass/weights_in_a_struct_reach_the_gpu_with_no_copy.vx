@@ -20,7 +20,7 @@
 // RUN: vxc %s --host default --machine fleet/m4-uma.vx --action emit-llvm 2>/dev/null | FileCheck %s --check-prefix=IR
 // CHECK: tripled: 0 3 297
 //
-// IR-LABEL: llvm.func hidden @forward(
+// IR-LABEL: llvm.func internal @forward(
 // IR: %[[FIVE:[0-9]+]] = llvm.mlir.constant(5 : i32) : i32
 // IR-NOT: vx_plugin_alloc_and_transfer
 // IR: llvm.call @triple(
@@ -68,7 +68,9 @@ fn main() -> i32 {
     fill[i] = i as u32;
   }
   let codes = unsafe { tensor_view_1d(p as *const u32, n) };
-  let layer = Layer { codes: &codes };
+  let layer = Layer {
+    codes: &codes
+  };
   let mut y = transfer(Tensor<u32>([n]), Memory::HBM);
   forward(&layer, &mut y, n);
   let r = transfer(y, Memory::CPU_DRAM);

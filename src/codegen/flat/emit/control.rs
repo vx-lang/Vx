@@ -124,7 +124,8 @@ impl FnEmit<'_> {
                 // vector into the caller's slot, or into a fresh one when there is no slot (a
                 // `?`-shaped return, where the caller could not have sized it).
                 let memty = tensor_memref_ty(elem, shape).ok_or(crate::emitter_gap!())?;
-                let al = vector_align_attr(&vecty);
+                // The caller makes a new buffer for the result, so it starts at a multiple of 16.
+                let al = vector_align_attr(&vecty, false);
                 let rc = format!("%rc{idx}");
                 let rt = match &slot {
                     Some((s, _)) => s.clone(),
@@ -289,7 +290,14 @@ impl FnEmit<'_> {
         let branches = ins.imm & AFFINE_FOR_BRANCHES != 0;
         let at = self.body.len();
         self.body += &format!("  affine.for {index} = {} to {} {{\n", bounds[0], bounds[1]);
-        self.body += &format!("  %v{idx} = arith.index_cast {index} : index to {mt}\n");
+        if e == ElementType::I32 {
+            // Both bounds are i32, so every counter value fits without signed overflow.
+            self.body += &format!("  %v{idx}_wide = arith.index_cast {index} : index to i64\n");
+            self.body +=
+                &format!("  %v{idx} = arith.trunci %v{idx}_wide overflow<nsw> : i64 to i32\n");
+        } else {
+            self.body += &format!("  %v{idx} = arith.index_cast {index} : index to {mt}\n");
+        }
         if branches {
             self.body += "  scf.execute_region {\n";
         }

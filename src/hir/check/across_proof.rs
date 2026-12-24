@@ -141,11 +141,16 @@ struct Access {
 struct Proof<'c> {
     /// The parameters with an `atomic` clause, for each function that has one.
     contracts: &'c HashMap<String, Vec<usize>>,
+    effects: &'c super::call_effects::CallEffects,
     /// The names of the generic functions.
     templates: &'c HashSet<String>,
     /// The shape of the tile of each `lanes::copy` out of shared memory, by the position of its
     /// call.
     copies_out: &'c HashMap<Span, Vec<u64>>,
+    /// Whether a call to this function writes only the callee's own frame. The checker froze
+    /// this before it checked any body, so a call the compiler has shown writes only its own
+    /// variables writes nothing that a pass may race with.
+    pure: &'c dyn Fn(&str) -> bool,
     /// The key of the loop's own variable.
     own: String,
     /// The values from outside the loop that are factors of its end, by key.
@@ -209,13 +214,16 @@ pub(crate) type LargestEnd = (Span, i128, ElementType);
 /// loop. If it then holds, the loops get the most passes that it allows, and the program checks
 /// each one at launch. Fewer passes only let more arithmetic fit its type: two indices that are
 /// the same in two passes stay the same, so a race stays an error.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn across_loop_race(
     f: &ForLoopStmt,
     level: &str,
     contracts: &HashMap<String, Vec<usize>>,
+    effects: &super::call_effects::CallEffects,
     templates: &HashSet<String>,
     copies_out: &HashMap<Span, Vec<u64>>,
     claims: &HashMap<String, (Claim, ElementType)>,
+    pure: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<LargestEnd>, (String, Span)> {
     let range = match &*f.iterable {
         Expr::Range(r) => int(&r.start).zip(int(&r.end)),
@@ -228,8 +236,10 @@ pub(crate) fn across_loop_race(
     let prove = |limits: HashMap<String, i128>| {
         let mut p = Proof {
             contracts,
+            effects,
             templates,
             copies_out,
+            pure,
             own: String::new(),
             end_factors: match &*f.iterable {
                 Expr::Range(r) => factors(&r.end),
@@ -804,6 +814,16 @@ impl Proof<'_> {
         if self.error.is_some() {
             return;
         }
+        // `t.len()` and `t.extent(i)` read the shape of `t`, and no pass writes a shape.
+        if let Some((of, axis)) = crate::hir::check::parallel::extent_read(e) {
+            self.expr(axis);
+            match Self::element(of) {
+                Some((_, indices)) => indices.into_iter().for_each(|i| self.expr(i)),
+                None if matches!(of, Expr::Identifier(_)) => {}
+                None => self.expr(of),
+            }
+            return;
+        }
         if let Some((name, indices)) = Self::element(e) {
             for i in &indices {
                 self.expr(i);
@@ -825,11 +845,15 @@ impl Proof<'_> {
                 // Making a tensor writes only the new tensor.
                 // A lane reduction reads its tensor and writes nothing. The type checker
                 // refuses a name after `lanes::` that is not one.
-                let pure = crate::hir::check::parallel::parallel_pure_call(&fc.name)
+                // Main's call effects prove a callee writes nothing through a `writes_only()`
+                // contract; the purity fact proves it from the body. Either answer lets the
+                // call run in every pass of the loop.
+                let writes_nothing = (self.pure)(&fc.name)
+                    || !self.effects.for_callee(&fc.name).may_write_memory
                     || is_tensor_alloc_call(fc)
                     || fc.name.as_ref().starts_with("lanes::");
                 // A call with an atomic contract changes only the tensors that it names.
-                if let Some(params) = (!pure)
+                if let Some(params) = (!writes_nothing)
                     .then(|| self.contracts.get(fc.name.as_ref()))
                     .flatten()
                 {
@@ -843,7 +867,7 @@ impl Proof<'_> {
                     }
                     return;
                 }
-                if !pure {
+                if !writes_nothing {
                     let why = if fc.name.as_ref() == "barrier" {
                         "`barrier()` may not be in an `across` loop: the end of a lane loop is \
                          the barrier"
@@ -854,10 +878,11 @@ impl Proof<'_> {
                                 self.templates.contains(t)
                             });
                         format!(
-                            "the call to `{name}` may write through an argument, and the checker \
-                             does not read its body. If `{name}` writes no memory, give it \
-                             `ensures writes_only()`. If it only reads a tensor parameter `t`, \
-                             give it `ensures reads_only(t)`. Or write its work in the loop"
+                            "the call to `{name}` writes memory that another pass can see, or the \
+                             compiler cannot show that it writes only its own variables. If \
+                             `{name}` writes no memory, give it `ensures writes_only()`. If it \
+                             only reads a tensor parameter `t`, give it `ensures reads_only(t)`. \
+                             Or write its work in the loop"
                         )
                     };
                     self.fail(why, fc.span);
@@ -976,20 +1001,15 @@ impl Proof<'_> {
             ),
             // The rest hold only expressions.
             _ => {
-                let mut subs: Vec<Expr> = Vec::new();
-                crate::syntax::visit_expr(e, &mut |s| {
-                    if !std::ptr::eq(s, e) {
-                        subs.push(s.clone());
+                let mut operands: Vec<&Expr> = Vec::new();
+                crate::syntax::visit_expr_pruned(e, &mut |s| {
+                    if std::ptr::eq(s, e) {
+                        return true;
                     }
+                    operands.push(s);
+                    false
                 });
-                // Only the direct operands: `visit_expr` also yields what they hold.
-                let mut direct: Vec<Expr> = Vec::new();
-                for s in subs {
-                    if !direct.iter().any(|d| contains(d, &s)) {
-                        direct.push(s);
-                    }
-                }
-                for s in &direct {
+                for s in operands {
                     self.expr(s);
                 }
             }
@@ -1390,9 +1410,10 @@ impl Proof<'_> {
         }
     }
 
-    /// The least and the greatest value of `form`, when each of its variables is a loop index
-    /// with known bounds, or `fallback` gives them. With `passes_only`, a value from outside the
-    /// loop counts as zero.
+    /// The least and the greatest value of `form`. `fallback` gives the range of a variable
+    /// whose range the proof does not know. With `passes_only`, a value from outside the loop
+    /// counts as zero. The result is `None` when a variable has no known range and there is no
+    /// `fallback`, or when a bound does not fit an `i128`.
     fn bounds(
         &self,
         form: &Affine,
@@ -1405,9 +1426,9 @@ impl Proof<'_> {
                 continue;
             }
             let (a, b) = self.index_range(v).or(fallback)?;
-            let (x, y) = (c as i128 * a, c as i128 * b);
-            lo += x.min(y);
-            hi += x.max(y);
+            let (x, y) = ((c as i128).checked_mul(a)?, (c as i128).checked_mul(b)?);
+            lo = lo.checked_add(x.min(y))?;
+            hi = hi.checked_add(x.max(y))?;
         }
         Some((lo, hi))
     }
@@ -1429,7 +1450,8 @@ impl Proof<'_> {
             return false;
         };
         if form.terms.keys().any(|v| v.ends_with("#outside")) {
-            hi - lo <= max - min
+            // For an `i128`, `max - min` is 2^128 - 1, which only a `u128` holds.
+            hi.abs_diff(lo) <= max.abs_diff(min)
         } else {
             min <= lo && hi <= max
         }
@@ -1757,11 +1779,4 @@ fn what(e: &Expr) -> &'static str {
         Expr::ComptimeBlock(_) => "a `comptime` block",
         _ => "a derivative",
     }
-}
-
-/// Whether `inner` is inside `outer`.
-fn contains(outer: &Expr, inner: &Expr) -> bool {
-    let mut found = false;
-    crate::syntax::visit_expr(outer, &mut |e| found |= e == inner);
-    found
 }

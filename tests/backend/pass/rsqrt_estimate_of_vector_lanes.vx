@@ -1,0 +1,87 @@
+//===- rsqrt_estimate_of_vector_lanes.vx - Vx Compiler ------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `rsqrt_estimate()` gives an estimate of `1 / sqrt` of each lane, from the estimate instruction
+// of the target. Its bits depend on the target, so the test prints only whether the relative
+// error stays below 1.5 * 2^-12. It checks each vector type, with 4,000 values from 1 to 4 times
+// each power of 4 from 4^-20 to 4^20.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s
+// RUN: vxc --legacy-codegen %s 2>&1 | FileCheck %s
+// The flat code generator compiles it, with no fall back to the legacy one.
+// CHECK-NOT: declined
+// CHECK: f32x4 error below 1.5 * 2^-12: true
+// CHECK-NEXT: f32x8 error below 1.5 * 2^-12: true
+// CHECK-NEXT: f32x16 error below 1.5 * 2^-12: true
+// CHECK-NEXT: f64x2 error below 1.5 * 2^-12: true
+// CHECK-NEXT: f64x4 error below 1.5 * 2^-12: true
+// CHECK-NEXT: f64x8 error below 1.5 * 2^-12: true
+
+import core::convert;
+import core::num;
+import core::simd;
+
+// 1.5 * 2^-12.
+const BOUND : f64 = 0.0003662109375f64;
+
+// How far `y * sqrt(x)` is from 1: the relative error of `y` as `1 / sqrt(x)`.
+fn error_of(x : f64, y : f64) -> f64 {
+  return (y * x.sqrt() - 1.0f64).abs();
+}
+
+// The value with number `i` of 4,000 from 1 to 4, times 4^`p`.
+fn value(i : i32, p : i32) -> f64 {
+  let mut scale = 1.0f64;
+  let mut k = 0;
+  while k < p {
+    scale = scale * 4.0f64;
+    k = k + 1;
+  }
+  while k > p {
+    scale = scale / 4.0f64;
+    k = k - 1;
+  }
+  return (1.0f64 + 3.0f64 * f64::from(i) / 4000.0f64) * scale;
+}
+
+fn main() -> i32 {
+  let mut w32x4 = 0.0f64;
+  let mut w32x8 = 0.0f64;
+  let mut w32x16 = 0.0f64;
+  let mut w64x2 = 0.0f64;
+  let mut w64x4 = 0.0f64;
+  let mut w64x8 = 0.0f64;
+  let mut p = -20;
+  while p <= 20 {
+    let mut i = 0;
+    while i < 4000 {
+      let x = value(i, p);
+      let a : <4 x f32> = splat(x as f32);
+      let b : <8 x f32> = splat(x as f32);
+      let c : <16 x f32> = splat(x as f32);
+      let d : <2 x f64> = splat(x);
+      let e : <4 x f64> = splat(x);
+      let f : <8 x f64> = splat(x);
+      let x32 = f64::from(x as f32);
+      w32x4 = w32x4.max(error_of(x32, f64::from(a.rsqrt_estimate()[3])));
+      w32x8 = w32x8.max(error_of(x32, f64::from(b.rsqrt_estimate()[7])));
+      w32x16 = w32x16.max(error_of(x32, f64::from(c.rsqrt_estimate()[15])));
+      w64x2 = w64x2.max(error_of(x, d.rsqrt_estimate()[1]));
+      w64x4 = w64x4.max(error_of(x, e.rsqrt_estimate()[3]));
+      w64x8 = w64x8.max(error_of(x, f.rsqrt_estimate()[7]));
+      i = i + 1;
+    }
+    p = p + 1;
+  }
+  println!("f32x4 error below 1.5 * 2^-12: {}", w32x4 < BOUND);
+  println!("f32x8 error below 1.5 * 2^-12: {}", w32x8 < BOUND);
+  println!("f32x16 error below 1.5 * 2^-12: {}", w32x16 < BOUND);
+  println!("f64x2 error below 1.5 * 2^-12: {}", w64x2 < BOUND);
+  println!("f64x4 error below 1.5 * 2^-12: {}", w64x4 < BOUND);
+  println!("f64x8 error below 1.5 * 2^-12: {}", w64x8 < BOUND);
+  return 0;
+}

@@ -24,14 +24,19 @@ struct Pair {
   invariant a <= b,
 }
 
+// The `if` keeps `p.b + 1i64` from wrapping, so `a <= b` holds at the `return`.
 fn shift(p : &mut Pair) -> i32 {
-  p.a = p.a + 1i64;
-  p.b = p.b + 1i64;
+  if p.b < 1000000i64 {
+    p.a = p.a + 1i64;
+    p.b = p.b + 1i64;
+  }
   return 0;
 }
 
 fn main() -> i32 {
-  let mut w = Wrapper { v : Vec<i64>::new() };
+  let mut w = Wrapper {
+    v : Vec<i64>::new()
+  };
   w.v.push(1i64);
   // `v` is a field of `Wrapper`, which has no invariant.
   w.v = Vec<i64>::new();
@@ -41,7 +46,9 @@ fn main() -> i32 {
   unsafe { w.v.data[1] = 4i64; }
   let mut i = Interval::new();
   i.widen();
-  let mut p = Pair { a : 1i64, b : 2i64 };
+  let mut p = Pair {
+    a : 1i64, b : 2i64
+  };
   shift(&mut p);
   let b = &mut p.b;
   *b = 10i64;

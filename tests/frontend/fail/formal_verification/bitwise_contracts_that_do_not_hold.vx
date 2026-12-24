@@ -1,0 +1,58 @@
+// RUN: not vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: not vxc %s --action emit-mlir -j 2 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// Each contract here is false, so the prover must refuse each one. The prover reads each `&`,
+// `|`, `^` and shift here, so vxc prints no warning that it skipped a condition.
+
+fn xor_changes_the_value(x : u32, y : u32) -> u32
+ensures return == x {
+  // CHECK: Error[E8001]
+  // CHECK-SAME: Function 'xor_changes_the_value' cannot prove postcondition
+  return x ^ y;
+}
+
+fn or_changes_the_value(x : u32, y : u32) -> u32
+ensures return == x {
+  // CHECK: Error[E8001]
+  // CHECK-SAME: Function 'or_changes_the_value' cannot prove postcondition
+  return x | y;
+}
+
+// `& 6` keeps bits 1 and 2, so the result can be 6.
+fn and_of_two_bits(x : u32) -> u32
+ensures return <= 4u32 {
+  // CHECK: Error[E8001]
+  // CHECK-SAME: Function 'and_of_two_bits' cannot prove postcondition
+  return x & 6u32;
+}
+
+// `>>` on a signed value copies the sign bit, so a negative value stays negative.
+fn signed_shift_keeps_the_sign(x : i32, n : i32) -> i32
+requires x < 0 && n > 0 && n < 32
+ensures return >= 0 {
+  // CHECK: Error[E8001]
+  // CHECK-SAME: Function 'signed_shift_keeps_the_sign' cannot prove postcondition
+  return x >> n;
+}
+
+// `>>` on an unsigned value shifts in zeros, so a shift by 1 or more clears the top bit.
+fn unsigned_shift_clears_the_top_bit(x : u32, n : u32) -> u32
+requires x >= 2147483648u32 && n > 0u32 && n < 32u32
+ensures return >= 2147483648u32 {
+  // CHECK: Error[E8001]
+  // CHECK-SAME: Function 'unsigned_shift_clears_the_top_bit' cannot prove postcondition
+  return x >> n;
+}
+
+// A shift by the width of the type or more has no defined value. It is not 0.
+fn shift_by_width(x : u32, n : u32) -> u32
+requires n == 32u32
+ensures return == 0u32 {
+  // CHECK: Error[E8001]
+  // CHECK-SAME: Function 'shift_by_width' cannot prove postcondition
+  return x << n;
+}
+
+fn main() -> i32 {
+  return 0;
+}

@@ -18,7 +18,7 @@
 
 // The buffer is a parameter and there is no result: the `-> memref<4xi32>` is gone, and with it
 // the descriptor over callee-allocated storage that nothing freed.
-// MAKE: func.func @make(%{{.*}}: memref<4xi32>) {
+// MAKE: func.func @make(%{{.*}}: memref<4xi32>) attributes {vx.private} {
 
 // The caller owns the buffer, and it is stack storage -- `memref.alloca`, not the `memref.alloc`
 // that lowers to a `malloc` with no matching free.

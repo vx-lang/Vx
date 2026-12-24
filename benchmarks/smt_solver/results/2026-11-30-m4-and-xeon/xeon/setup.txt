@@ -1,0 +1,11 @@
+date: 2026-11-30, rounds from 00:34:39Z to 00:34:50Z
+machine: EC2 m8id.4xlarge, Intel Xeon 6975P-C, 1 socket, 8 cores, 2 threads per core, 16 CPUs
+os: Ubuntu 26.04 LTS, Linux 7.0.0-1014-aws
+z3: 4.13.3 (/usr/bin/z3)
+rustc: 1.98.1
+clang: Ubuntu clang 22.1.8
+commit: 8e42f9c39 (bench-seam-solvers), release build, CARGO_BUILD_JOBS=14, libvx_solver.so at -O2
+round 1: order z3,vx, load 1.79 6.49 8.39
+round 2: order vx,z3, load 1.79 6.49 8.39
+round 3: order z3,vx, load 1.81 6.41 8.36
+other work: one Python process of another project used 100% of one CPU in all three rounds

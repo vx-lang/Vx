@@ -20,6 +20,7 @@
 use super::super::*;
 use crate::hir::check::tasks::{TaskLevel, TaskRun};
 use crate::hir::check_state::MemoryCopy;
+use crate::hir::decl_check::DeviceEnd;
 use crate::syntax::types::transfer_token_inner as token_inner;
 
 /// What resolving a transfer's edge produced: where the value is, where it is going, the route
@@ -29,6 +30,9 @@ pub(crate) struct ResolvedEdge {
     pub inner_ty: Type,
     pub source_mem: MemorySpace,
     pub target_mem: MemorySpace,
+    /// The device holding the source or target value, when it belongs to a topology with `count:`.
+    pub source_device: DeviceEnd,
+    pub target_device: DeviceEnd,
     /// Every space the value passes through, source first. More than two means the transfer is
     /// staged, and gets rewritten into a chain of single hops.
     pub path: Vec<MemorySpace>,
@@ -380,26 +384,27 @@ impl<'a> TypeChecker<'a> {
     /// This is what lets a seam be checked with a *value* contract rather than the
     /// coarser visibility one when the producer's payload is known at compile time.
     pub(crate) fn const_value_of(&self, name: &str) -> Option<u64> {
-        let sym = crate::symbol::Symbol::from(name);
-        for env in self.consteval.env.iter().rev() {
-            match env.get(&sym) {
-                // An integer is already exact, so it pins the value field directly.
-                Some(crate::hir::env::Value::Int(i)) => {
-                    return if *i >= 0 { Some(*i as u64) } else { None };
+        match self.known_value(name)? {
+            // An integer is already exact, so it pins the value field directly.
+            crate::hir::env::Value::Int(i) => {
+                if *i >= 0 {
+                    Some(*i as u64)
+                } else {
+                    None
                 }
-                // A float has to be a whole number, and only up to 2^53, past which it may
-                // already be a rounded stand-in for the value the program wrote.
-                Some(crate::hir::env::Value::Number(n)) => {
-                    const F64_EXACT_INT_MAX: f64 = (1u64 << 53) as f64;
-                    if n.fract() == 0.0 && *n >= 0.0 && *n <= F64_EXACT_INT_MAX {
-                        return Some(*n as u64);
-                    }
-                    return None;
-                }
-                _ => {}
             }
+            // A float has to be a whole number, and only up to 2^53, past which it may
+            // already be a rounded stand-in for the value the program wrote.
+            crate::hir::env::Value::Number(n) => {
+                const F64_EXACT_INT_MAX: f64 = (1u64 << 53) as f64;
+                if n.fract() == 0.0 && *n >= 0.0 && *n <= F64_EXACT_INT_MAX {
+                    Some(*n as u64)
+                } else {
+                    None
+                }
+            }
+            _ => None,
         }
-        None
     }
 
     /// Whether `device` can represent `elem` at all, per its `dtypes:` list. E6026.
@@ -811,6 +816,11 @@ impl<'a> TypeChecker<'a> {
                 return;
             };
             let Some(raw) = crate::hir::memory::static_tensor_bytes(elem, dims) else {
+                // A parameter, a return type, a struct field or a raw pointer makes no tensor.
+                // The code that makes the tensor gets the check, or this warning.
+                if !record {
+                    return;
+                }
                 // A dynamic (non-literal) shape placed in a capacity-bounded space cannot be
                 // capacity-checked (E6009/E6010) — warn rather than skip silently, so the user knows
                 // the placement is unverified. We are past the `capacity` guard above, so there
@@ -825,7 +835,7 @@ impl<'a> TypeChecker<'a> {
                         Dim::Static(Expr::Identifier(id)) => {
                             format!("dimension {i} is the runtime value '{}'", id.name)
                         }
-                        Dim::Dyn => format!("dimension {i} is a run-time extent"),
+                        Dim::Dyn(_) => format!("dimension {i} is a run-time extent"),
                         _ => format!("dimension {i} is not a compile-time constant"),
                     })
                     .unwrap_or_else(|| "the shape is not statically known".to_string());
@@ -932,11 +942,11 @@ impl<'a> TypeChecker<'a> {
                 "@{}:{}:{}:{}",
                 span.line, span.column, span.length, span.expansion
             )
-        } else if let Some(name) = &self.current_assignment_target {
+        } else if let Some(name) = self.current_assignment_target.name() {
             // A synthesized placement carrying no position: fall back to the binding, which is
             // what this keyed on before and is stable across the second visit. Two shadowed
             // placements that *both* lack a position still collapse, exactly as they did before.
-            name.clone()
+            name.to_owned()
         } else {
             self.traffic.placement_site += 1;
             format!("@site{}", self.traffic.placement_site)
@@ -948,7 +958,7 @@ impl<'a> TypeChecker<'a> {
         // anything placed after it. Giving it a scope of its own says exactly that: no later
         // placement has this chain as a prefix, so no later peak counts it.
         let never_read = !self.traffic.consumed_by_transfer
-            && match &self.current_assignment_target {
+            && match self.current_assignment_target.name() {
                 Some(name) => !self.borrow.is_variable_ever_read(name),
                 None => false,
             };
@@ -1064,7 +1074,13 @@ impl<'a> TypeChecker<'a> {
         let ended = self.ended_tasks().clone();
         // The calls of the other tasks that run at the same time as each call, by group of tasks.
         // In a group, the calls in one place of the nested `tasks` blocks run one after the other.
-        for (k, c) in calls.iter().enumerate() {
+        // `at_the_same_time` finds nothing for a call outside every `tasks` block, so only the
+        // calls inside one are compared. A long function with no `tasks` block compares none.
+        let in_tasks: Vec<usize> = (0..calls.len())
+            .filter(|&i| !calls[i].tasks.is_empty())
+            .collect();
+        for &k in &in_tasks {
+            let c = &calls[k];
             type Place = Vec<(usize, Option<usize>)>;
             type Group = (
                 crate::hir::check::capacity_fold::TaskGroup,
@@ -1072,7 +1088,8 @@ impl<'a> TypeChecker<'a> {
             );
             let mut groups: std::collections::BTreeMap<(usize, Option<usize>, bool), Group> =
                 Default::default();
-            for (j, other) in calls.iter().enumerate() {
+            for &j in &in_tasks {
+                let other = &calls[j];
                 for o in at_the_same_time(&c.tasks, c.order, &other.tasks, other.order, &ended) {
                     let place: Place = other.tasks[o.level + 1..]
                         .iter()
@@ -1673,12 +1690,97 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// The device that holds the operand of a transfer, when it is one device of a topology with
+    /// more than one device.
+    fn source_device_of(&self, expr: &Expr, inner_ty: &Type) -> DeviceEnd {
+        if let Expr::Transfer(inner_t) = expr {
+            inner_t
+                .device
+                .as_ref()
+                .map_or(DeviceEnd::None, |d| self.device_end(d))
+        } else if let Some(p) = inner_ty.placement() {
+            self.device_end(&p.topology)
+        } else if let Type::Pinned(_, top) = inner_ty {
+            self.device_end(top)
+        } else {
+            DeviceEnd::None
+        }
+    }
+
+    fn format_memory_place(space: &MemorySpace, device: &DeviceEnd) -> String {
+        match device {
+            DeviceEnd::Fixed(device) => format!("{} of {device}", space.name()),
+            DeviceEnd::Runtime(top) => format!("{} of a '{top}' device", space.name()),
+            DeviceEnd::None => space.name(),
+        }
+    }
+
+    fn is_same_place(
+        source_mem: &MemorySpace,
+        source_device: &DeviceEnd,
+        target_mem: &MemorySpace,
+        target_device: &DeviceEnd,
+    ) -> bool {
+        source_mem == target_mem
+            && match (source_device, target_device) {
+                (DeviceEnd::None, DeviceEnd::None) => true,
+                (DeviceEnd::Fixed(a), DeviceEnd::Fixed(b)) => a == b,
+                _ => false,
+            }
+    }
+
+    fn is_integer_index_type(ty: &Type) -> bool {
+        match ty {
+            Type::Scalar(e) => e.int_bits().is_some() && *e != ElementType::Bool,
+            Type::Verified(inner) => Self::is_integer_index_type(inner),
+            _ => false,
+        }
+    }
+
+    /// Type-check the device index expression of a transfer target (`Topology::Gpu[i]`).
+    /// Returns `false` when the index is undefined or not an integer.
+    fn check_transfer_device_index(&mut self, device: &mut Topology, span: &Span) -> bool {
+        let label = device.display_name();
+        let mut ok = true;
+        let mut check_one = |checker: &mut Self, expr: &mut Expr| {
+            let ty = checker.check_expr_type_flag(expr, false);
+            if ty == Type::Unknown {
+                ok = false;
+            } else if !Self::is_integer_index_type(&ty) {
+                let message = format!(
+                    "`transfer(.., {label})` has a non-integer device index of type `{ty}`"
+                );
+                checker.report_once(crate::diagnostic::DiagnosticCode::E6025, message, span);
+                ok = false;
+            }
+        };
+        match device {
+            Topology::NPU(expr)
+            | Topology::AccCore(expr)
+            | Topology::GPU(expr)
+            | Topology::Custom(_, Some(expr)) => check_one(self, expr),
+            Topology::Slice(_, start, end) => {
+                check_one(self, start);
+                check_one(self, end);
+            }
+            Topology::CPU
+            | Topology::AMX
+            | Topology::ANE
+            | Topology::CpuAvx512
+            | Topology::CpuNeon
+            | Topology::Custom(_, None)
+            | Topology::Current => {}
+        }
+        ok
+    }
+
     /// Resolve where this transfer starts, where it ends, and how the hardware gets from one to
     /// the other. Reports the edge's own diagnostics on the way: capacity, and a host memory
     /// nothing declared. `None` when no route exists at all.
     fn resolve_transfer_edge(&mut self, t: &mut TransferExpr) -> Option<ResolvedEdge> {
         // `transfer(x, Topology::X[i])` moves the value into the memory of that device. A memory
         // that several devices have does not say which device gets the value.
+        let mut index_ok = true;
         if let Some(device) = &mut t.device {
             if *device == Topology::Current {
                 *device = self.active_topology.clone();
@@ -1687,6 +1789,7 @@ impl<'a> TypeChecker<'a> {
                 let message = format!("`transfer(.., {device})` names no device: {why}");
                 self.report_once(crate::diagnostic::DiagnosticCode::E6025, message, &t.span);
             }
+            index_ok = self.check_transfer_device_index(device, &t.span);
             t.space = self.transfer_cost_graph.default_memory_for(device);
         } else if let Some(why) = self.memory_of_several_devices(&t.space) {
             let message = format!(
@@ -1701,9 +1804,30 @@ impl<'a> TypeChecker<'a> {
         // a reader whether or not the binding this chain lands in is ever read.
         let prev_consumed = self.traffic.consumed_by_transfer;
         self.traffic.consumed_by_transfer = true;
+        // `transfer(&x, ..)` copies `x` before it returns, so the borrow ends there. The `let`
+        // that takes the copy holds no borrow of `x`.
+        let copies_a_borrow = !t.is_async && matches!(&*t.expr, Expr::Borrow(_));
+        let before = copies_a_borrow.then(|| {
+            let target = self.current_assignment_target.clone();
+            if let AssignmentTarget::BorrowHolder { name, .. } = &target {
+                self.current_assignment_target = AssignmentTarget::ValueOnly(name.clone());
+            }
+            (target, self.borrow.snapshot())
+        });
+        // `transfer_async(&x, ..)` copies `x` before it returns when `x` is in host memory. The
+        // type of `x` tells that, so the borrow ends after the check, with the token holding none.
+        let async_borrows =
+            (t.is_async && matches!(&*t.expr, Expr::Borrow(_))).then(|| self.borrow.snapshot());
         let inner_ty = self.check_expr_type_flag(&mut t.expr, false);
+        if let Some((target, borrows)) = before {
+            self.end_unheld_borrows_since(&borrows);
+            self.current_assignment_target = target;
+        }
         self.traffic.consumed_by_transfer = prev_consumed;
         self.allow_cross_topology = prev;
+        if !index_ok {
+            return None;
+        }
         // A transfer of a borrowed tensor copies the tensor it points to, and the owner keeps it.
         let shared_borrow = matches!(&inner_ty, Type::Borrow { inner, is_mut: false, .. }
             if matches!(**inner, Type::Tensor(..)));
@@ -1743,8 +1867,27 @@ impl<'a> TypeChecker<'a> {
                 _ => MemorySpace::CPUDRAM,
             }
         };
+        let source_device = self.source_device_of(&t.expr, &inner_ty);
+        // From GPU memory, or the host memory of another device, the copy can read `x` until the
+        // `wait`, so the token holds the borrow until then.
+        if let Some(borrows) = async_borrows {
+            if source_mem == MemorySpace::CPUDRAM && matches!(source_device, DeviceEnd::None) {
+                let token = self.current_assignment_target.borrower();
+                self.end_borrows_since(&borrows, token.as_deref());
+            }
+        }
         let target_mem = t.space.clone();
-        t.shared = shared_borrow
+        let target_device = t
+            .device
+            .as_ref()
+            .map_or(DeviceEnd::None, |d| self.device_end(d));
+        let same_place =
+            Self::is_same_place(&source_mem, &source_device, &target_mem, &target_device);
+        // Any same-space transfer not provably on one device (different fixed devices, a runtime
+        // index, or one unnamed end) must route through another space instead of costing 0.
+        let cross_device = source_mem == target_mem && !same_place;
+        t.shared = !cross_device
+            && shared_borrow
             && self
                 .transfer_cost_graph
                 .is_shared_edge(&source_mem, &target_mem);
@@ -1793,12 +1936,17 @@ impl<'a> TypeChecker<'a> {
         let moved_bytes: Option<u64> = Self::tensor_of(&inner_ty)
             .and_then(|(e, d)| crate::hir::memory::static_tensor_bytes(e, d));
 
-        // Which cost source applied. They are mutually exclusive by construction (E6013), so this
-        // names the one that fired rather than a precedence winner.
-        let link_bw = self.transfer_cost_graph.link_rate(&source_mem, &target_mem);
-        let shared = self
-            .transfer_cost_graph
-            .is_shared_edge(&source_mem, &target_mem);
+        // Same-space transfers do not read a self-edge link rate: a same-device copy is local,
+        // and a cross-device transfer stages through another space until peer links exist.
+        let link_bw = if source_mem == target_mem {
+            None
+        } else {
+            self.transfer_cost_graph.link_rate(&source_mem, &target_mem)
+        };
+        let shared = source_mem != target_mem
+            && self
+                .transfer_cost_graph
+                .is_shared_edge(&source_mem, &target_mem);
         let derived: Option<crate::hir::memory::DerivedCost> = moved_bytes.and_then(|bytes| {
             if shared {
                 return Some(crate::hir::memory::DerivedCost {
@@ -1828,16 +1976,20 @@ impl<'a> TypeChecker<'a> {
             }
         });
 
-        let mut path_result = self
-            .transfer_cost_graph
-            .transfer_path(&source_mem, &target_mem);
+        let mut path_result = if cross_device {
+            self.transfer_cost_graph
+                .transfer_path_via_other_space(&source_mem)
+        } else {
+            self.transfer_cost_graph
+                .transfer_path(&source_mem, &target_mem)
+        };
 
         // Sub-spaces have no transfer edges of their own (SMEM/TMEM); a transfer into or
         // between them is reachable via their enclosing device spaces. If there is no direct
         // path, resolve each endpoint to itself-or-a-`within:`-ancestor and take the first
         // reachable pairing -- a sibling->sibling move meets at their common parent. See
         // subspace_scheduling.md §2.3.
-        if path_result.is_none() {
+        if path_result.is_none() && !cross_device {
             let hierarchy =
                 crate::hir::memory::MemoryHierarchy::build(self.env.memories.values().copied());
             let sources: Vec<MemorySpace> = std::iter::once(source_mem.clone())
@@ -1863,15 +2015,25 @@ impl<'a> TypeChecker<'a> {
                 // produce it while the behaviour it names was already refused here.
                 // Spaces print by name rather than by `{:?}`, which rendered a
                 // declared one as `Custom("Island")`.
-                self.errors.error_with_code(
+                let err = self.errors.error_with_code(
                     crate::diagnostic::DiagnosticCode::E6002,
                     format!(
                         "Cannot transfer from {} to {}: no hardware path exists",
-                        source_mem.name(),
-                        target_mem.name()
+                        Self::format_memory_place(&source_mem, &source_device),
+                        Self::format_memory_place(&target_mem, &target_device)
                     ),
                     Some(crate::diagnostic::SourceSpan::from_ast_span(&t.span)),
                 );
+                if cross_device && self.transfer_cost_graph.has_self_edge(&source_mem) {
+                    err.notes.push(crate::diagnostic::Note {
+                        message: format!(
+                            "a self-edge on '{}' does not declare a peer link between devices yet",
+                            source_mem.name()
+                        )
+                        .into(),
+                        span: None,
+                    });
+                }
             }
             return None;
         }
@@ -1924,6 +2086,8 @@ impl<'a> TypeChecker<'a> {
             inner_ty,
             source_mem,
             target_mem,
+            source_device,
+            target_device,
             path,
             graph_cost,
             moved_bytes,
@@ -2243,7 +2407,7 @@ impl<'a> TypeChecker<'a> {
     /// costs, and how much traffic it moves. Only single hops are recorded -- a staged route is
     /// rewritten into a chain that each record themselves, so recording it whole would count the
     /// same movement twice.
-    fn record_staging_route(&mut self, t: &TransferExpr, edge: &ResolvedEdge) {
+    fn record_staging_route(&mut self, t: &mut TransferExpr, edge: &ResolvedEdge) {
         if self.speculating {
             return;
         }
@@ -2351,10 +2515,18 @@ impl<'a> TypeChecker<'a> {
                 }
             }
         };
+        // The program graph finds this route by its index, and checks that its own function
+        // recorded it.
+        t.route_index = Some(self.traffic.staging_routes.len());
+        self.traffic
+            .route_functions
+            .push(self.current_function.clone());
         self.traffic
             .staging_routes
             .push(crate::report::StagingRoute {
                 path: edge.path.clone(),
+                source_device: edge.source_device.fixed_name().map(str::to_string),
+                target_device: edge.target_device.fixed_name().map(str::to_string),
                 traffic,
                 traffic_absent_reason,
                 edge_costs: vec![declared_cost],
@@ -2402,7 +2574,7 @@ impl<'a> TypeChecker<'a> {
         // own statically-known constant, else the coarse visibility check.
         let asserted_val = self
             .current_assignment_target
-            .as_ref()
+            .name()
             .and_then(|tgt| self.seam.contracts.get(tgt).copied());
         let known_val = asserted_val.or_else(|| self.const_value_of(&buffer));
         // A hop over a *declared* `relaxed` edge is relaxed too, not just the caller's
@@ -2455,6 +2627,7 @@ impl<'a> TypeChecker<'a> {
                 shared: false,
                 read_only_source: false,
                 source_borrowed_for_call: false,
+                route_index: None,
                 span: t.span,
             });
         }
@@ -2470,6 +2643,7 @@ impl<'a> TypeChecker<'a> {
             shared: false,
             read_only_source: false,
             source_borrowed_for_call: false,
+            route_index: None,
             span: t.span,
         });
         // Propagate the relaxed marker so each rewritten single-hop transfer is checked with the
@@ -2492,16 +2666,24 @@ impl<'a> TypeChecker<'a> {
             return Type::Unknown;
         };
 
-        if edge.source_mem == edge.target_mem && !self.speculating {
+        let same_place = Self::is_same_place(
+            &edge.source_mem,
+            &edge.source_device,
+            &edge.target_mem,
+            &edge.target_device,
+        );
+        if same_place && !self.speculating {
             self.errors.warn(
                 crate::diagnostic::DiagnosticCode::W1022,
                 format!(
                     "the value is already in {}; this transfer only makes a copy",
-                    edge.target_mem.name()
+                    Self::format_memory_place(&edge.target_mem, &edge.target_device)
                 ),
                 Some(crate::diagnostic::SourceSpan::from_ast_span(&t.span)),
             );
         }
+        let target = Self::format_memory_place(&edge.target_mem, &edge.target_device);
+        self.note_transfer_in_a_loop(&t.expr, target, &t.span);
         if edge.path.len() > 2 {
             return self.stage_multi_hop(expr, edge, relaxed, consume);
         }
@@ -2528,17 +2710,20 @@ impl<'a> TypeChecker<'a> {
     fn pinned_topology_for(space: &MemorySpace) -> Topology {
         match space {
             MemorySpace::NPUHBM => Topology::NPU(Box::new(Expr::Number(NumberExpr {
+                written: None,
                 value: "0".into(),
                 ty: Some(ElementType::I32),
                 span: Span::default(),
             }))),
             MemorySpace::LocalSRAM => Topology::AccCore(Box::new(Expr::Number(NumberExpr {
+                written: None,
                 value: "0".into(),
                 ty: Some(ElementType::I32),
                 span: Span::default(),
             }))),
             MemorySpace::NicRam | MemorySpace::RemoteHbm => {
                 Topology::NPU(Box::new(Expr::Number(NumberExpr {
+                    written: None,
                     value: "0".into(),
                     ty: Some(ElementType::I32),
                     span: Span::default(),
@@ -2645,8 +2830,9 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn hoist_spawn_allocations(&self, stmts: &mut Vec<Statement>) {
         let mut i = 0;
         while i < stmts.len() {
-            let declared_before = stmts[..i].iter().any(|s| {
-                matches!(s, Statement::LetDecl(l) if self.spawn_yields_name(&stmts[i], l.name.as_ref()))
+            // Only a region that hands out a name needs the walk over the statements before it.
+            let declared_before = name_a_spawn_yields(&stmts[i]).is_some_and(|name| {
+                (stmts[..i].iter()).any(|s| matches!(s, Statement::LetDecl(l) if l.name == *name))
             });
             if !declared_before {
                 if let Some(made) = self.spawn_allocation(&mut stmts[i]) {
@@ -2656,11 +2842,6 @@ impl<'a> TypeChecker<'a> {
             }
             i += 1;
         }
-    }
-
-    fn spawn_yields_name(&self, stmt: &Statement, name: &str) -> bool {
-        matches!(stmt, Statement::LetDecl(l) if matches!(&l.expr, Expr::SpawnOn(s)
-            if matches!(s.ret.as_deref(), Some(Expr::Identifier(id)) if id.name.as_ref() == name)))
     }
 
     /// Takes the tensor out of the region `stmt` binds, as a `let` placing it in the
@@ -2727,6 +2908,9 @@ impl<'a> TypeChecker<'a> {
                 ret,
                 span,
                 arrivals,
+                max_registers,
+                split: _,
+                region_index,
             }) => {
                 let spawn_span = *span;
                 let mut actual_top = top.clone();
@@ -2741,6 +2925,61 @@ impl<'a> TypeChecker<'a> {
                         );
                     }
                     actual_top = self.active_topology.clone();
+                }
+
+                if let Some(regs) = max_registers {
+                    // `operand_type` checks a copy of an operand speculatively and keeps its
+                    // errors, so these two are guarded like the warning above: a spawn inside an
+                    // expression reports each error once.
+                    if !self.speculating {
+                        // The code generators read the topology that the program wrote.
+                        // `Topology::Current` makes no new kernel, so there is nothing to give
+                        // the budget to.
+                        if *top == Topology::Current {
+                            self.errors.error_with_code(
+                                crate::diagnostic::DiagnosticCode::E6043,
+                                "`max_registers` needs a `spawn on(...)` that makes a new kernel, \
+                                 and `Topology::Current` makes none; write the topology the kernel \
+                                 runs on"
+                                    .to_string(),
+                                Some(crate::diagnostic::SourceSpan::from_ast_span(&spawn_span)),
+                            );
+                        } else {
+                            if *regs == 0 || *regs > 255 {
+                                self.errors.error_with_code(
+                                    crate::diagnostic::DiagnosticCode::E6044,
+                                    format!(
+                                        "`max_registers` must be between 1 and 255, got {regs}"
+                                    ),
+                                    Some(crate::diagnostic::SourceSpan::from_ast_span(&spawn_span)),
+                                );
+                            }
+                            let declared: std::collections::HashMap<
+                                crate::symbol::Symbol,
+                                crate::arch::TopologyDescriptor,
+                            > = self
+                                .env
+                                .topologies
+                                .iter()
+                                .map(|(name, t)| (name.clone(), t.descriptor.clone()))
+                                .collect();
+                            let (arch, _, _) = crate::arch::topology_arch_and_chip(top, &declared);
+                            if arch.as_deref() != Some("nvptx64") {
+                                let target_desc = match arch {
+                                    Some(a) => format!("arch `{a}`"),
+                                    None => "no `arch:`".to_string(),
+                                };
+                                self.errors.error_with_code(
+                                    crate::diagnostic::DiagnosticCode::E6043,
+                                    format!(
+                                        "Only an NVIDIA GPU target (`arch: nvptx64`) takes \
+                                         `max_registers`, but `{top}` has {target_desc}"
+                                    ),
+                                    Some(crate::diagnostic::SourceSpan::from_ast_span(&spawn_span)),
+                                );
+                            }
+                        }
+                    }
                 }
                 // Code after the `across` nest runs once, in the last pass to end. That pass
                 // knows it is the last from a count in the region's own memory.
@@ -2855,6 +3094,7 @@ impl<'a> TypeChecker<'a> {
                     self.device_spawn = Some(spawn_span);
                 }
                 self.set_active_topology(actual_top.clone());
+                self.consteval.code_that_may_not_run_depth += 1;
 
                 *top = actual_top;
 
@@ -2880,6 +3120,7 @@ impl<'a> TypeChecker<'a> {
                         kept_inside = true;
                         let value =
                             crate::syntax::Statement::LetDecl(crate::syntax::stmt::LetDeclStmt {
+                                local: None,
                                 name: "$value".into(),
                                 is_mut: false,
                                 ty_ann: None,
@@ -2890,6 +3131,7 @@ impl<'a> TypeChecker<'a> {
                         stmts.push(value);
                         *ret = Some(Box::new(Expr::Identifier(
                             crate::syntax::expr::IdentifierExpr {
+                                local: None,
                                 name: "$value".into(),
                                 span,
                             },
@@ -2978,6 +3220,7 @@ impl<'a> TypeChecker<'a> {
                             Err(why) => (None, Vec::new(), Some(why)),
                         };
                     let function = self.current_function.clone();
+                    *region_index = Some(self.traffic.spawn_regions.len());
                     self.traffic
                         .spawn_regions
                         .push(crate::report::SpawnRegionTraffic {
@@ -2992,6 +3235,7 @@ impl<'a> TypeChecker<'a> {
                 self.pop_scope();
 
                 self.set_active_topology(prev_top);
+                self.consteval.code_that_may_not_run_depth -= 1;
                 self.device_spawn = prev_device_spawn;
 
                 // The result of a device kernel is located ON that device: return
@@ -3070,6 +3314,67 @@ impl TypeChecker<'_> {
         }
         *expr = base;
         Some(token_inner(&ty).cloned().unwrap_or(Type::Unknown))
+    }
+
+    /// `t.copy_end()` on a token of `transfer_async`: a source of `select` that is ready when the
+    /// copy ended. It is `copy_end_at(t.as_ptr() as *const void in M)` from `std::sync::select`,
+    /// so it borrows the token, and `t.wait()` still comes after it.
+    pub(crate) fn check_token_copy_end(&mut self, expr: &mut Expr) -> Option<Type> {
+        let Expr::MethodCall(m) = &*expr else {
+            return None;
+        };
+        if m.method_name.as_ref() != "copy_end" || !m.args.is_empty() {
+            return None;
+        }
+        let probe = self.check_expr_type_probe(&m.base);
+        let Some(Type::Tensor(_, _, place)) = token_inner(&probe) else {
+            return None;
+        };
+        let known = self.env.generic_functions.contains_key("copy_end_at")
+            || (self.worker.global.registry.fn_sigs)
+                .contains_key(&crate::symbol::Symbol::from("copy_end_at"));
+        if !known {
+            self.errors.error_with_code(
+                crate::diagnostic::DiagnosticCode::E2002,
+                "`copy_end` on a token needs `import std::sync::select`".to_string(),
+                Some(crate::diagnostic::SourceSpan::from_ast_span(&m.span)),
+            );
+            return Some(Type::Unknown);
+        }
+        let address = Type::Pointer(
+            Box::new(Type::Struct("void".into(), None)),
+            place.clone(),
+            false,
+        );
+        let Expr::MethodCall(m) = std::mem::replace(
+            expr,
+            Expr::Number(crate::syntax::NumberExpr::new(
+                "0".to_string(),
+                None,
+                Span::default(),
+            )),
+        ) else {
+            unreachable!("matched above")
+        };
+        let pointer = Expr::MethodCall(crate::syntax::expr::MethodCallExpr::new(
+            m.base,
+            "as_ptr".into(),
+            None,
+            Vec::new(),
+            m.span,
+        ));
+        let cast = Expr::AsCast(crate::syntax::expr::AsCastExpr {
+            expr: Box::new(pointer),
+            target_ty: address,
+            source_ty: None,
+            span: m.span,
+        });
+        *expr = Expr::FunctionCall(crate::syntax::expr::FunctionCallExpr::by_the_compiler(
+            "copy_end_at".into(),
+            vec![cast],
+            m.span,
+        ));
+        Some(self.check_expr_type_flag(expr, true))
     }
 
     /// A `let` of `name` that holds a token: it must be waited before its scope ends.
@@ -3153,6 +3458,8 @@ fn at_the_same_time(
     b_order: usize,
     ended: &std::collections::HashMap<usize, usize>,
 ) -> Vec<Overlap> {
+    #[cfg(test)]
+    COMPARED.with(|n| n.set(n.get() + 1));
     let started = |x: &TaskRun, order: usize| order.min(x.start);
     // Code at `order` runs while the task `x` runs: after the task starts, and before a join ends
     // it.
@@ -3217,4 +3524,78 @@ struct Overlap {
     /// How many of the group run at once. `None` when it is not known at compile time.
     copies: Option<u64>,
     spawn: Option<crate::syntax::Span>,
+}
+
+/// The name that `stmt` hands out of a `spawn` region, as `x` in `let t = spawn on(..) { ..; x };`.
+fn name_a_spawn_yields(stmt: &Statement) -> Option<&crate::symbol::Symbol> {
+    let Statement::LetDecl(l) = stmt else {
+        return None;
+    };
+    let Expr::SpawnOn(spawn) = &l.expr else {
+        return None;
+    };
+    match spawn.ret.as_deref() {
+        Some(Expr::Identifier(id)) => Some(&id.name),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The number of pairs of calls that `at_the_same_time` compared, for the tests.
+    static COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hir::env::{GlobalAstEnv, TypeChecker};
+    use crate::lexer::Lexer;
+    use crate::parser::Parser;
+
+    /// Checks `src`, and gives the number of pairs of calls that the capacity check compared.
+    fn pairs_compared(src: &str) -> usize {
+        let tokens = Lexer::new(src).tokenize();
+        let mut program = Parser::new(&tokens, src)
+            .parse()
+            .expect("the program parses");
+        let program_arr = [program.clone()];
+        let env = GlobalAstEnv::build(&program_arr);
+        let mut worker = crate::session::LocalWorkerState::new(std::sync::Arc::new(
+            crate::session::GlobalSession::new(1),
+        ));
+        let mut checker = TypeChecker::new(&env, &mut worker);
+        COMPARED.with(|n| n.set(0));
+        for f in &mut program.functions {
+            checker.check_function(f);
+        }
+        assert_eq!(checker.errors.error_count(), 0, "the program type checks");
+        COMPARED.with(|n| n.get())
+    }
+
+    /// `main` calls `add` once for each of `n` lines, after `before`.
+    fn calls_add(before: &str, n: usize) -> String {
+        let calls: String = (0..n).map(|i| format!("  t = add(t, {i});\n")).collect();
+        format!(
+            "fn add(a : i64, b : i64) -> i64 {{\n  return a + b;\n}}\n\
+             fn main() -> i32 {{\n{before}  let mut t : i64 = 0;\n{calls}  return 0;\n}}\n"
+        )
+    }
+
+    /// No call runs at the same time as another, so the check compares no pair. Each pair cost
+    /// time, so a function with many calls took time that grows with the square of their count.
+    #[test]
+    fn a_function_with_no_tasks_block_compares_no_calls() {
+        assert_eq!(pairs_compared(&calls_add("", 50)), 0);
+    }
+
+    /// The three calls in the `tasks` block make 3 × 3 pairs. The 40 calls after it make none.
+    #[test]
+    fn only_the_calls_in_a_tasks_block_are_compared() {
+        let block = "  let mut x : i64 = 0;\n  let mut y : i64 = 0;\n  tasks {\n    \
+                     spawn {\n      x = add(1, 2);\n    };\n    \
+                     spawn {\n      y = add(3, 4);\n    };\n    \
+                     let _z = add(5, 6);\n  }\n";
+        assert_eq!(pairs_compared(&calls_add(block, 40)), 9);
+    }
 }

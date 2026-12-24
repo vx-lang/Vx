@@ -1,0 +1,67 @@
+// RUN: vx-opt %s --pass-pipeline="builtin.module(func.func(vx-unroll-loops))" | FileCheck %s
+
+// `vx-unroll-loops` unrolls 4 times each innermost loop with a constant trip count. It adds a loop
+// for the last iterations. It does not change a loop whose trip count is not a constant. The
+// upstream `affine-loop-unroll` unrolls such a loop too. When its range is empty, the loop for the
+// last iterations starts below the lower bound, and it runs.
+
+// The bounds of the loops below.
+// CHECK: #[[PLUS4:map[0-9]*]] = affine_map<()[s0] -> (s0 + 4)>
+// CHECK: #[[PLUS6:map[0-9]*]] = affine_map<()[s0] -> (s0 + 6)>
+// CHECK: #[[MINUS2:map[0-9]*]] = affine_map<()[s0] -> (s0 - 2)>
+#plus6 = affine_map<()[s0] -> (s0 + 6)>
+#minus2 = affine_map<()[s0] -> (s0 - 2)>
+
+module {
+  func.func private @use(index)
+
+  // 6 iterations: 4 copies of the body, and then a loop for the last 2.
+  // CHECK-LABEL: func.func @zero_to_six
+  // CHECK-COUNT-4: call @use
+  // CHECK-NEXT: affine.for %{{.*}} = 4 to 6 {
+  func.func @zero_to_six() {
+    affine.for %i = 0 to 6 {
+      func.call @use(%i) : (index) -> ()
+    }
+    return
+  }
+
+  // The bounds are not constants, but they differ by 6. So this loop has 6 iterations too.
+  // CHECK-LABEL: func.func @a_to_a_plus_six
+  // CHECK-COUNT-4: call @use
+  // CHECK-NEXT: affine.for %{{.*}} = #[[PLUS4]]()[%{{.*}}] to #[[PLUS6]]()[%{{.*}}] {
+  func.func @a_to_a_plus_six(%a: index) {
+    affine.for %i = %a to #plus6()[%a] {
+      func.call @use(%i) : (index) -> ()
+    }
+    return
+  }
+
+  // The bounds differ by -2, so the range is empty. The loop does not change.
+  // CHECK-LABEL: func.func @a_to_a_minus_two(
+  // CHECK-SAME: %[[A:.*]]: index)
+  // CHECK-NEXT: affine.for %[[I:.*]] = %[[A]] to #[[MINUS2]]()[%[[A]]] {
+  // CHECK-NEXT: func.call @use(%[[I]])
+  // CHECK-NEXT: }
+  // CHECK-NEXT: return
+  func.func @a_to_a_minus_two(%a: index) {
+    affine.for %i = %a to #minus2()[%a] {
+      func.call @use(%i) : (index) -> ()
+    }
+    return
+  }
+
+  // The trip count is not a constant. The loop does not change.
+  // CHECK-LABEL: func.func @lo_to_hi(
+  // CHECK-SAME: %[[LO:.*]]: index, %[[HI:.*]]: index)
+  // CHECK-NEXT: affine.for %[[I:.*]] = %[[LO]] to %[[HI]] {
+  // CHECK-NEXT: func.call @use(%[[I]])
+  // CHECK-NEXT: }
+  // CHECK-NEXT: return
+  func.func @lo_to_hi(%lo: index, %hi: index) {
+    affine.for %i = %lo to %hi {
+      func.call @use(%i) : (index) -> ()
+    }
+    return
+  }
+}

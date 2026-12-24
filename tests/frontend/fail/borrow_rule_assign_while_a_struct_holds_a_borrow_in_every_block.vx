@@ -26,7 +26,9 @@ fn pass_mut(r : &mut i32) -> &mut i32 {
 fn function_body(k : i32) -> i32 {
   let mut x = 1;
   let mut y = 0;
-  let h = Holder { r: &x };
+  let h = Holder {
+    r: &x
+  };
   // CHECK: Error[E4009] at {{.*}}borrow_rule_assign_while_a_struct_holds_a_borrow_in_every_block.vx:[[@LINE+1]]:
   x = 2;
   y = *h.r;
@@ -37,7 +39,9 @@ fn if_arm(k : i32) -> i32 {
   let mut x = 1;
   let mut y = 0;
   if k > 0 {
-    let h = Holder { r: &x };
+    let h = Holder {
+      r: &x
+    };
     // CHECK: Error[E4009] at {{.*}}borrow_rule_assign_while_a_struct_holds_a_borrow_in_every_block.vx:[[@LINE+1]]:
     x = 2;
     y = *h.r;
@@ -49,7 +53,9 @@ fn if_arm(k : i32) -> i32 {
 fn if_arm_borrowed_outside(k : i32) -> i32 {
   let mut x = 1;
   let mut y = 0;
-  let h = Holder { r: &x };
+  let h = Holder {
+    r: &x
+  };
   if k > 0 {
     // CHECK: Error[E4009] at {{.*}}borrow_rule_assign_while_a_struct_holds_a_borrow_in_every_block.vx:[[@LINE+1]]:
     x = 2;
@@ -64,7 +70,9 @@ fn else_arm(k : i32) -> i32 {
   if k > 0 {
     y = 1;
   } else {
-    let h = Holder { r: &x };
+    let h = Holder {
+      r: &x
+    };
     // CHECK: Error[E4009] at {{.*}}borrow_rule_assign_while_a_struct_holds_a_borrow_in_every_block.vx:[[@LINE+1]]:
     x = 2;
     y = *h.r;
@@ -76,7 +84,9 @@ fn else_arm(k : i32) -> i32 {
 fn else_arm_borrowed_outside(k : i32) -> i32 {
   let mut x = 1;
   let mut y = 0;
-  let h = Holder { r: &x };
+  let h = Holder {
+    r: &x
+  };
   if k > 0 {
     y = 1;
   } else {
@@ -92,7 +102,9 @@ fn match_arm(k : i32) -> i32 {
   let mut y = 0;
   match k {
     0 => {
-      let h = Holder { r: &x };
+      let h = Holder {
+        r: &x
+      };
       // CHECK: Error[E4009] at {{.*}}borrow_rule_assign_while_a_struct_holds_a_borrow_in_every_block.vx:[[@LINE+1]]:
       x = 2;
       y = *h.r;
@@ -108,7 +120,9 @@ fn match_arm(k : i32) -> i32 {
 fn match_arm_borrowed_outside(k : i32) -> i32 {
   let mut x = 1;
   let mut y = 0;
-  let h = Holder { r: &x };
+  let h = Holder {
+    r: &x
+  };
   match k {
     0 => {
       // CHECK: Error[E4009] at {{.*}}borrow_rule_assign_while_a_struct_holds_a_borrow_in_every_block.vx:[[@LINE+1]]:
@@ -127,7 +141,9 @@ fn while_body(k : i32) -> i32 {
   let mut y = 0;
   let mut i = 0;
   while i < k {
-    let h = Holder { r: &x };
+    let h = Holder {
+      r: &x
+    };
     // CHECK: Error[E4009] at {{.*}}borrow_rule_assign_while_a_struct_holds_a_borrow_in_every_block.vx:[[@LINE+1]]:
     x = 2;
     y = *h.r;
@@ -140,7 +156,9 @@ fn while_body(k : i32) -> i32 {
 fn while_body_borrowed_outside(k : i32) -> i32 {
   let mut x = 1;
   let mut y = 0;
-  let h = Holder { r: &x };
+  let h = Holder {
+    r: &x
+  };
   let mut i = 0;
   while i < k {
     // CHECK: Error[E4009] at {{.*}}borrow_rule_assign_while_a_struct_holds_a_borrow_in_every_block.vx:[[@LINE+1]]:
@@ -155,7 +173,9 @@ fn for_body(k : i32) -> i32 {
   let mut x = 1;
   let mut y = 0;
   for _i in 0..k {
-    let h = Holder { r: &x };
+    let h = Holder {
+      r: &x
+    };
     // CHECK: Error[E4009] at {{.*}}borrow_rule_assign_while_a_struct_holds_a_borrow_in_every_block.vx:[[@LINE+1]]:
     x = 2;
     y = *h.r;
@@ -167,7 +187,9 @@ fn for_body(k : i32) -> i32 {
 fn for_body_borrowed_outside(k : i32) -> i32 {
   let mut x = 1;
   let mut y = 0;
-  let h = Holder { r: &x };
+  let h = Holder {
+    r: &x
+  };
   for _i in 0..k {
     // CHECK: Error[E4009] at {{.*}}borrow_rule_assign_while_a_struct_holds_a_borrow_in_every_block.vx:[[@LINE+1]]:
     x = 2;
@@ -180,7 +202,9 @@ fn loop_body(k : i32) -> i32 {
   let mut x = 1;
   let mut y = 0;
   loop {
-    let h = Holder { r: &x };
+    let h = Holder {
+      r: &x
+    };
     // CHECK: Error[E4009] at {{.*}}borrow_rule_assign_while_a_struct_holds_a_borrow_in_every_block.vx:[[@LINE+1]]:
     x = 2;
     y = *h.r;
@@ -193,7 +217,9 @@ fn loop_body(k : i32) -> i32 {
 fn loop_body_borrowed_outside(k : i32) -> i32 {
   let mut x = 1;
   let mut y = 0;
-  let h = Holder { r: &x };
+  let h = Holder {
+    r: &x
+  };
   loop {
     // CHECK: Error[E4009] at {{.*}}borrow_rule_assign_while_a_struct_holds_a_borrow_in_every_block.vx:[[@LINE+1]]:
     x = 2;
@@ -215,7 +241,9 @@ fn unsafe_block(k : i32) -> i32 {
 fn unsafe_block_borrowed_outside(k : i32) -> i32 {
   let mut x = 1;
   let mut y = 0;
-  let h = Holder { r: &x };
+  let h = Holder {
+    r: &x
+  };
   // CHECK: Error[E4009] at {{.*}}borrow_rule_assign_while_a_struct_holds_a_borrow_in_every_block.vx:[[@LINE+1]]:
   unsafe { x = 2; }
   y = *h.r;
@@ -228,7 +256,9 @@ fn closure_body(k : i32) -> i32 {
   let f = |n : i32| unsafe {
     let mut x = n;
     let mut y = 0;
-    let h = Holder { r: &x };
+    let h = Holder {
+      r: &x
+    };
     // CHECK: Error[E4009] at {{.*}}borrow_rule_assign_while_a_struct_holds_a_borrow_in_every_block.vx:[[@LINE+1]]:
     x = 2;
     y = *h.r;
@@ -242,7 +272,9 @@ fn closure_body(k : i32) -> i32 {
 fn closure_body_borrowed_outside(k : i32) -> i32 {
   let mut x = 1;
   let mut y = 0;
-  let h = Holder { r: &x };
+  let h = Holder {
+    r: &x
+  };
   // CHECK: Error[E4009] at {{.*}}borrow_rule_assign_while_a_struct_holds_a_borrow_in_every_block.vx:[[@LINE+1]]:
   let f = |n : i32| unsafe { x = 2; n };
   y = y + f(k);
@@ -255,7 +287,9 @@ fn if_inside_a_loop(k : i32) -> i32 {
   let mut y = 0;
   for i in 0..k {
     if i > 0 {
-      let h = Holder { r: &x };
+      let h = Holder {
+        r: &x
+      };
       // CHECK: Error[E4009] at {{.*}}borrow_rule_assign_while_a_struct_holds_a_borrow_in_every_block.vx:[[@LINE+1]]:
       x = 2;
       y = *h.r;
@@ -268,7 +302,9 @@ fn if_inside_a_loop(k : i32) -> i32 {
 fn if_inside_a_loop_borrowed_outside(k : i32) -> i32 {
   let mut x = 1;
   let mut y = 0;
-  let h = Holder { r: &x };
+  let h = Holder {
+    r: &x
+  };
   for i in 0..k {
     if i > 0 {
       // CHECK: Error[E4009] at {{.*}}borrow_rule_assign_while_a_struct_holds_a_borrow_in_every_block.vx:[[@LINE+1]]:

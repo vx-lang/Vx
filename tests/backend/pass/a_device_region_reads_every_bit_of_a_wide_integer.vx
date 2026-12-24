@@ -1,0 +1,52 @@
+//===- a_device_region_reads_every_bit_of_a_wide_integer.vx ---------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The region in `parts` gives each 64-bit part of two `i128` values and a `u256` value that it
+// gets from outside the region. A SPIR-V image holds integers of at most 64 bits, so the region
+// runs on the host. Before, the region got only the low 64 bits of each value, and the high bits
+// were random. In each value, a low part has its highest bit set, so it is negative as an `i64`.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}-7 5 -2 -1{{$}}
+// CHECK-NEXT: {{^}}9 -9223372036854775807 2 -3{{$}}
+
+Memory CPU_DRAM {}
+Memory DEV {
+  within: Memory::CPU_DRAM, capacity: 1 GiB, bandwidth: 100 GB/s, managed: cached, scope: device
+}
+Topology Dev {
+  arch: spirv64,
+  memory: Memory::DEV,
+  visible: [Memory::DEV],
+  transfer Memory::CPU_DRAM -> Memory::DEV : 10 GB/s,
+  transfer Memory::DEV -> Memory::CPU_DRAM : 10 GB/s
+}
+
+fn parts(out : &mut Tensor<i64, [8], Memory::DEV>, wide : i128, negative : i128, huge : u256) -> void {
+  spawn on(Topology::Dev) {
+    out[0] = wide as i64;
+    out[1] = (wide >> 64) as i64;
+    out[2] = negative as i64;
+    out[3] = (negative >> 64) as i64;
+    out[4] = huge as i64;
+    out[5] = (huge >> 64) as i64;
+    out[6] = (huge >> 128) as i64;
+    out[7] = (huge >> 192) as i64;
+  }
+  return;
+}
+
+fn main() -> i32 {
+  let mut out = transfer(Tensor<i64, [8]>::fill(0), Memory::DEV);
+  let wide : i128 = 0x5fffffffffffffff9;
+  let huge : u256 = 0xfffffffffffffffd000000000000000280000000000000010000000000000009;
+  parts(&mut out, wide, -2i128, huge);
+  let h = transfer(out, Memory::CPU_DRAM);
+  println!("{} {} {} {}", h[0], h[1], h[2], h[3]);
+  println!("{} {} {} {}", h[4], h[5], h[6], h[7]);
+  return 0;
+}

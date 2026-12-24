@@ -30,7 +30,9 @@ enum Opt<T> {
 
 fn find(k : i32) -> Opt<Point> {
   if k > 0 {
-    return Opt<Point>::Some(Point { id: k, other: 1i64 });
+    return Opt<Point>::Some(Point {
+      id: k, other: 1i64
+    });
   }
   return Opt<Point>::None();
 }
@@ -49,8 +51,9 @@ fn id_or_zero(o : Opt<Point>) -> i32 {
 
 fn main() -> i32 {
   let h = Holder<Point> {
-    value: Point { id: 5, other: 3i64 },
-    n: 2
+    value: Point {
+      id: 5, other: 3i64
+    }, n: 2
   };
   print(h.value.id);
   print!(" ");

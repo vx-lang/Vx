@@ -10,7 +10,7 @@ two questions:
 1. Can a Vx type be a capability that other code cannot make or copy?
 1. What else does Vx need, so that a bug cannot become remote code execution?
 
-The short answers: yes, Vx has the rules for it today, with four gaps that small checker rules
+The short answers: yes, Vx has the rules for it today, with five gaps that small changes
 close. And no, it is not enough yet, because any module can open files and sockets with no
 capability (section 5).
 
@@ -30,12 +30,12 @@ struct AdminCap {
   invariant true,
 }
 
-fn login(password : i32) -> AdminCap {
+pub fn login(password : i32) -> AdminCap {
   assert(password == 1234, "wrong password");
   return AdminCap {};
 }
 
-fn delete_everything(cap : AdminCap) -> i32 {
+pub fn delete_everything(cap : AdminCap) -> i32 {
   return 1;
 }
 ```
@@ -47,6 +47,30 @@ fn delete_everything(cap : AdminCap) -> i32 {
 | No keeping a lent value | A result cannot point into the frame of the function | E4005 |
 
 `invariant true` states no fact. It makes `AdminCap` a type that only `auth.vx` can build.
+
+A private field now does the same with no invariant: `private : PhantomData<AdminCap>`. Code that
+cannot set the field cannot make an `AdminCap` with a struct literal or an `mlir!` block, or get
+one from a `safe` extern function (`docs/lang/visibility.md`, section 7). The capability types of
+`std` work this way.
+
+**A capability for one request is lent.** The three rules stop copying, not keeping. A caller that
+gets an `AdminCap` by value from `login` can keep it in the state of a server, and use it for each
+later request. So `auth.vx` lends a right that must last for one request:
+
+```vx
+pub fn with_admin(password : i32, f : fn(&AdminCap) -> i32) -> i32 {
+  if password != 1234 {
+    return -1;
+  }
+  let cap = AdminCap {};
+  return f(&cap);
+}
+```
+
+The `AdminCap` stays in the frame of `with_admin`, and `f` gets only a reference. A `fn` captures
+nothing, and Vx has no mutable global, so `f` has no place to keep the reference. A lender that
+returns the reference gets E4005. Only a right that lasts as long as the program, such as `Files`
+or `Root`, goes by value. A closure cannot take a `&AdminCap` yet (#3970).
 
 ## 2. The test
 
@@ -69,7 +93,7 @@ without `login`, or to use one value twice:
 | An `AdminCap` moved into a task | Compiles, and the value moves. A second use, or a move into two tasks, gets E4001 |
 | A generic function that uses its `T` parameter twice | E4001 |
 
-## 3. Close the four gaps
+## 3. Close the gaps
 
 - **#3746 and #3754.** Only the file that declares a struct or an enum can write a plain `impl` of
   it, with or without a trait. An impl that must be in another file, because of an import cycle or
@@ -84,6 +108,9 @@ without `login`, or to use one value twice:
   cannot be `safe`. Each call then needs `unsafe`.
 - **#3751.** A closure whose body moves a captured value runs once. A second call is E4001. This
   is a memory bug as well as a capability bug.
+- **#3848.** Each type of `core` and `std` that holds a raw pointer, such as `File`, `TcpStream`,
+  `String` or `Location`, has `invariant true`. Before, safe code could build a `TcpStream` from
+  the pointer of a `File`. The compiler still writes the `Location` of a `Caller` argument.
 
 ## 4. Trusted code
 
@@ -94,8 +121,9 @@ and a review reads each of them.
 
 Two tools keep the trusted code small and easy to find:
 
-- `vxc --no-trusted-code NAME` refuses `unsafe`, `extern impl`, `unsafe impl`, `mlir!` and `extern`
-  in the package `NAME`, as `#![forbid(unsafe_code)]` does in Rust. The program that uses the
+- `vxc --no-trusted-code NAME` refuses `unsafe`, `extern impl`, `unsafe impl`, `mlir!`, `extern`
+  and a `requires` of an `extern fn` in the package `NAME`, as `#![forbid(unsafe_code)]`
+  does in Rust. The program that uses the
   package gives the flag, so a new version of the package cannot add trusted code without an
   error.
 - `vxc --audit` lists each use of `unsafe`, `extern impl`, `mlir!` and `extern` in the program,
@@ -110,8 +138,16 @@ the `Network` capability, any module could `import std::net` and open any socket
 `File::open` takes a `&Files`. A capability protects something only when each way to the
 operating system needs one:
 
-- `std::fs`, `std::net`, `std::mmap`, the start of a process and the loading of native code each
-  take a capability parameter.
+- `std::fs`, `std::net`, `std::mmap`, `std::env`, the start of a process and the loading of
+  native code each take a capability parameter. Environment variables are data, as the command
+  line is. But they often hold secrets, such as the token of a service, so reading them is a right
+  (`Environment`), as in Deno's `--allow-env`. The command line is a parameter of `main`.
+- Random bytes from the operating system are a right too (`Entropy`). A function that gets none
+  gives the same result for the same input, so a test can check it. Keys and signatures need
+  random bytes, and they take an `&Entropy`.
+- Standard input, output and error are rights too (`Stdin`, `Stdout`, `Stderr`). `print_s!` and
+  `println_s!` take the right as their first argument. `print!` and `println!` take none, so code
+  with no right can still print with them.
 - Only `main` gets the root capabilities. A library gets only the capabilities that its caller
   passes to it.
 - A module narrows a capability, for example from the right to open any file to the right to read
@@ -138,8 +174,9 @@ fn main(root : Root) -> i32 {
 A type cannot take back a capability: a value that a function holds stays valid while it holds it.
 To revoke a right, the program needs a run-time handle that its owner can clear.
 
-`std` has no function that starts a process. Native code runs only through `extern`, which is
-trusted code (section 4). `std::collective::join_job` takes `&Files` and `&Network`, because rank 0
+`Processes::run` in `std::process` starts another program, and takes a `&Processes`. The compiler
+does not check that program, so `Processes` gives every other right in practice, as Deno's
+`--allow-run` does. Native code runs only through `extern`, which is trusted code (section 4). `std::collective::join_job` takes `&Files` and `&Network`, because rank 0
 writes the NCCL id to a file and NCCL connects the ranks over the network.
 
 ## 6. Effect on a model server
@@ -149,9 +186,14 @@ In a Python model server, remote code execution usually comes from loading: a we
 runs no code. Native code runs only through `extern`. With sections 3 to 5:
 
 - An endpoint that loads a LoRA adapter gets a `Folder` for the adapter folder. A bug in it can
-  read the files of that folder, and nothing else.
+  read the files of that folder, and nothing else, unless the bug is in trusted code.
 - The parser of a request gets no capability. A bug in it cannot open a file or start a process.
 - The trusted code is the list that `vxc --audit` gives.
+
+These limits hold for a bug in safe code. A memory bug in trusted code, such as an `unsafe` block,
+an `extern` function or the GPU runtime, can still do anything. A `Vec` checks each index at run
+time (`vec_check_index`). So a bug in a parser that indexes a `Vec` stops the program, and does not
+write past the buffer.
 
 ## 7. The rules of a parallel compiler
 
@@ -190,4 +232,9 @@ no global fact depend on a function body. Each new check reads one declaration:
    `TcpListener::bind` and `UdpSocket::bind` take a `&Network`, which a program gets as
    `root.network`. Then `File::open` became safe, and takes a `&Files`, which a program gets as
    `root.files`. The raw open, `File::open_c_str`, stays `unsafe`. Then `Folder`, which narrows
-   `Files` to one folder. Next come processes and native code.
+   `Files` to one folder. Then `Environment`, the right to read the environment variables, which
+   a program gets as `root.env`. Then `Processes`, the right to start another program, which a
+   program gets as `root.processes`. Then `Entropy`, the right to read random bytes, which a
+   program gets as `root.entropy`. Next comes native code.
+1. Private functions (`private_functions.md`, #3890). A helper of `std` that reads through a raw
+   pointer is sound only when other files cannot call it (#3884).

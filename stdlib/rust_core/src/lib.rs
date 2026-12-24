@@ -15,8 +15,10 @@
 #![allow(clippy::box_default)]
 
 pub mod collections;
+pub mod entropy;
 pub mod env;
 pub mod ffi;
 pub mod io;
 pub mod net;
+pub mod process;
 pub mod simd;

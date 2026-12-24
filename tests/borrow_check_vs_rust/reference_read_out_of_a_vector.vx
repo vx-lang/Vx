@@ -1,0 +1,36 @@
+// `q6.p` gets a reference that the program reads out of the vector `w3`. The program then
+// pushes to `w3`. The fuzzer found it (seed 1, program 594).
+//
+// RUST: accepts
+// VX: accepts
+import std::vec;
+
+struct R {
+  p : &i64,
+  n : i64,
+}
+
+fn first(a : &i64, b : &i64) -> &i64 {
+  return a;
+}
+
+fn pick(c : bool, a : &i64, b : &i64) -> &i64 {
+  if c {
+    return a;
+  }
+  return b;
+}
+
+fn keep(out : &mut Vec<&i64>, x : &i64) -> void {
+  out.push(x);
+}
+
+fn main() -> i32 {
+  let mut x2 = 5i64;
+  let mut w3 = Vec<&i64>::new();
+  let mut q6 = R {
+    p : pick(x2 == 5i64, first(&x2, &x2), *w3.get_ref(0)), n : 4i64
+  };
+  keep(&mut w3, &q6.n);
+  return 0;
+}

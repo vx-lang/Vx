@@ -1,0 +1,13 @@
+// The program writes `r4 = &*r4;` twice and then reads through `r4`. The fuzzer found it (seed
+// 3, program 579).
+//
+// RUST: accepts
+// VX: accepts
+fn main() -> i32 {
+  let mut x1 = 0i64;
+  let mut r4 = &x1;
+  r4 = &*r4;
+  r4 = &*r4;
+  println!("{}", *r4);
+  return 0;
+}

@@ -1,0 +1,143 @@
+//===- u256_and_i256_arithmetic_above_u128_max.vx - Vx Compiler ----*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `u256` and `i256` with values above the largest `u128`: `+` and `*` that wrap, `/`, `%`,
+// comparisons, and casts to and from the narrower integers and the floats. Each operation is in
+// a function, so the program computes it when it runs. Python computed the expected values.
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run -O2 2>&1 | FileCheck %s --implicit-check-not=Error
+
+fn add(a : u256, b : u256) -> u256 {
+  return a + b;
+}
+
+fn multiply(a : u256, b : u256) -> u256 {
+  return a * b;
+}
+
+fn divide(a : u256, b : u256) -> u256 {
+  return a / b;
+}
+
+fn remainder(a : u256, b : u256) -> u256 {
+  return a % b;
+}
+
+fn signed_add(a : i256, b : i256) -> i256 {
+  return a + b;
+}
+
+fn signed_multiply(a : i256, b : i256) -> i256 {
+  return a * b;
+}
+
+fn signed_divide(a : i256, b : i256) -> i256 {
+  return a / b;
+}
+
+fn signed_remainder(a : i256, b : i256) -> i256 {
+  return a % b;
+}
+
+fn less(a : u256, b : u256) -> bool {
+  return a < b;
+}
+
+fn signed_less(a : i256, b : i256) -> bool {
+  return a < b;
+}
+
+fn to_narrower(a : u256) -> i32 {
+  println!("{} {} {} {} {}", a as u8, a as u16, a as u32, a as u64, a as u128);
+  println!("{} {} {} {} {}", a as i8, a as i16, a as i32, a as i64, a as i128);
+  return 0;
+}
+
+fn from_narrower(a : i8, b : i64, c : i128, d : u8, e : u64, f : u128) -> i32 {
+  println!("{} {} {}", a as u256, b as u256, c as u256);
+  println!("{} {} {}", a as i256, b as i256, c as i256);
+  println!("{} {} {}", d as u256, e as i256, f as i256);
+  return 0;
+}
+
+fn to_f32(a : u256) -> f32 {
+  return a as f32;
+}
+
+fn signed_to_f32(a : i256) -> f32 {
+  return a as f32;
+}
+
+fn to_f64(a : u256) -> f64 {
+  return a as f64;
+}
+
+fn signed_to_f64(a : i256) -> f64 {
+  return a as f64;
+}
+
+fn from_f64(x : f64) -> u256 {
+  return x as u256;
+}
+
+fn signed_from_f64(x : f64) -> i256 {
+  return x as i256;
+}
+
+fn from_f32(x : f32) -> u256 {
+  return x as u256;
+}
+
+fn main() -> i32 {
+  let max : u256 = 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff;
+  let a : u256 = 0xfedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210;
+  let b : u256 = 0x123456789abcdef0123456789abcdef0123;
+  // CHECK: {{^}}1{{$}}
+  println!("{}", add(max, 2u256));
+  // CHECK-NEXT: {{^}}40724506644352939607383846068384653638253683756235817373433595101845704206384{{$}}
+  println!("{}", multiply(a, b));
+  // CHECK-NEXT: {{^}}1163074496311801403990479920120725702 57276643322551618646221089124279633137918{{$}}
+  println!("{} {}", divide(a, b), remainder(a, b));
+
+  let largest : i256 = 57896044618658097711785492504343953926634992332820282019728792003956564819967;
+  let s : i256 = -0x7edcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210;
+  let t : i256 = b as i256;
+  // CHECK-NEXT: {{^}}-57896044618658097711785492504343953926634992332820282019728792003956564819968{{$}}
+  println!("{}", signed_add(largest, 1i256));
+  // CHECK-NEXT: {{^}}17171537974305158104401646435959300288381308576584464646295196902110860613584{{$}}
+  println!("{}", signed_multiply(s, t));
+  // CHECK-NEXT: {{^}}-578941099726633288180974711895752803 -28638320957431124055065970958178514813319{{$}}
+  println!("{} {}", signed_divide(s, t), signed_remainder(s, t));
+
+  // A negative `i256` as a `u256` is above every positive one.
+  // CHECK-NEXT: {{^}}true false true false true{{$}}
+  println!("{} {} {} {} {}", less(b, a), less(a, b), signed_less(s, t), signed_less(t, s), less(t as u256, s as u256));
+
+  // CHECK-NEXT: {{^}}16 12816 1985229328 18364758544493064720 338770000845734292534325025077361652240{{$}}
+  // CHECK-NEXT: {{^}}16 12816 1985229328 -81985529216486896 -1512366075204170929049582354406559216{{$}}
+  to_narrower(a);
+  // CHECK-NEXT: {{^}}240 52720 2309737968 81985529216486896 1512366075204170929049582354406559216{{$}}
+  // CHECK-NEXT: {{^}}-16 -12816 -1985229328 81985529216486896 1512366075204170929049582354406559216{{$}}
+  to_narrower(s as u256);
+  // CHECK-NEXT: {{^}}115792089237316195423570985008687907853269984665640564039457584007913129639836 115792089237316195423570985008687907853269984665640564039448360635876274864129 115792089237316195423570985008687907853099843482180094807725896704197245534208{{$}}
+  // CHECK-NEXT: {{^}}-100 -9223372036854775807 -170141183460469231731687303715884105728{{$}}
+  // CHECK-NEXT: {{^}}200 18446744073709551615 340282366920938463463374607431768211455{{$}}
+  from_narrower(-100i8, -9223372036854775807i64, -170141183460469231731687303715884105728i128, 200u8, 18446744073709551615u64, 340282366920938463463374607431768211455u128);
+
+  // `f32` holds no value of 2^128 or more, so those give infinity. 2^100 + 2^76 + 1 rounds up:
+  // going through `f64` first would round it down.
+  let one : u256 = 1;
+  // CHECK-NEXT: {{^}}inf -inf 1267650800000000000000000000000{{$}}
+  println!("{} {} {}", to_f32(b), signed_to_f32(s), to_f32((one << 100u256) + (one << 76u256) + one));
+  // CHECK-NEXT: {{^}}115277457729594790000000000000000000000000000000000000000000000000000000000000 -57381413110936696000000000000000000000000000000000000000000000000000000000000{{$}}
+  println!("{} {}", to_f64(a), signed_to_f64(s));
+  // CHECK-NEXT: {{^}}10000000000000000725314363815292351261583744096465219555182101554790400 -10000000000000000725314363815292351261583744096465219555182101554790400 1000000015047466219876688855040{{$}}
+  println!("{} {} {}", from_f64(1.0e70), signed_from_f64(-1.0e70), from_f32(1.0e30f32));
+  return 0;
+}

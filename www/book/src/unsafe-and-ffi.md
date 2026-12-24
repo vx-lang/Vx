@@ -44,6 +44,11 @@ A raw pointer can name a memory, as in `*mut f32 in Memory::GPU_HBM`. The functi
 that move a pointer keep its memory: `offset`, `add` and `sub` and their `_mut` forms take a pointer
 in any memory `M` and give a pointer in `M`. `read` and `write` take only a host pointer.
 
+Any pointer can be cast to `*const void` or `*mut void` in the same memory, as in
+`p as *const void in Memory::GPU_HBM`. A `void` pointer is only an address, as C's `void *`, for
+example to give to a C function. It has no element type, so a read or a write through it is error
+E3067.
+
 ## unsafe functions
 
 A function whose *body* is not the dangerous part — but whose *contract* is — should be marked
@@ -95,6 +100,12 @@ fn main() -> i32 {
 - `initialized(p, n)`: each of the first `n` elements at `p` holds a value.
 - `!overlaps(p, q, n)`: the first `n` elements at `p` and at `q` share no byte.
 
+For a `*mut` pointer, `valid(p, n)` also says that the program can write the memory. A string
+literal is in read-only memory, so it does not prove this clause, also after a cast to `*mut`. A
+`valid` clause about a `*const` pointer does not say that the memory is writable, because a string
+literal can be its argument. A pointer made from `&x` does not prove it either: only `&mut x` gives
+the right to write `x`.
+
 At a call in safe code, the compiler proves each clause from what it knows there: the clauses
 of the caller, a pointer made from `&x` for a local variable `x`, and the pointer functions
 `offset`, `add` and `sub`. A write `p[k] = x` or `*p = x` in `unsafe` code gives that one element
@@ -107,6 +118,12 @@ the body ends the facts at the start of the body, because an earlier pass can ru
 `unsafe` code needs no proof: its author keeps the promise. A safe function with a pointer
 clause cannot be a function value yet, because a call through the value would not prove the
 clause.
+
+A pointer to `i8` converts to a pointer to any type with no cast. But `n` bytes are not `n`
+values of a wider type. So after `let f : *mut f32 = raw;` for `raw : *mut i8`, the compiler
+knows nothing about `f`. The same is true for an assignment, an argument or a `return` that
+changes the element type. A change between integers of the same width, such as `i8` and `u8`,
+keeps what the compiler knows.
 
 `ensures !frees(p)` says that a call frees no memory that it reaches through `p`. Then a call
 keeps the facts about the memory of its argument, and the compiler checks the body against the
@@ -186,15 +203,18 @@ fn main() -> i32 {
     }
     let x = first(p as *const i64);
     let bytes : *mut i8 = p;
-    dealloc(bytes, 16i64);
+    unsafe { dealloc(bytes, 16i64) };
     return (x - 7i64) as i32;
 }
 ```
 
-The methods of `Vec` state such clauses. `as_mut_ptr` ensures `valid` and `initialized` for the
-`len` elements of the vector, and `len` ensures that it returns that count. The methods that only
-read the vector have `!frees(self)`. So safe code can give the pointer to `sum`. A `push` can move
-the buffer, so after a `push` the pointer has no facts.
+The methods of `Vec` state such clauses. `as_ptr` ensures `valid` and `initialized` for the `len`
+elements of the vector, and `len` ensures that it returns that count. The methods that only read
+the vector have `!frees(self)`. So safe code can give the pointer to `sum`. A `push` can move the
+buffer, so after a `push` the pointer has no facts.
+
+As in Rust, `as_ptr` takes `&self` and gives a `*const T`. `as_mut_ptr` takes `&mut self` and gives
+a `*mut T`, so a function with only a `&Vec` cannot write to the elements through it.
 
 ```rust
 import core::ptr;
@@ -212,8 +232,8 @@ fn sum(p : *const i64, n : i64) -> i64
 }
 
 fn total(v : &Vec<i64>) -> i64 {
-    let p = v.as_mut_ptr();
-    return sum(p as *const i64, v.len() as i64);
+    let p = v.as_ptr();
+    return sum(p, v.len() as i64);
 }
 
 fn main() -> i32 {
@@ -223,6 +243,11 @@ fn main() -> i32 {
     return (total(&v) - 5i64) as i32;
 }
 ```
+
+The prover also knows the values of elements, as in `requires v[0] == 3`. `as_mut_ptr` keeps no
+borrow, so a raw pointer can point into any tensor or `Vec`. A write through a raw pointer, or a
+call that can write through one, ends what the prover knows about the values of elements. What it
+knows about `v.len()` stays.
 
 A vector that a function makes with `Vec<i64>::new()` owns only new memory. So a `push` on it, or
 its drop, keeps the facts about a pointer parameter. That stops at a pointer or a reference into
@@ -243,7 +268,7 @@ result can be read. A clause that does not hold is undefined behavior, as a wron
 - each `assume`
 - each pointer clause that a call in `unsafe` code trusts, because the compiler cannot prove it
 - each `ensures` of an `extern` function
-- each pointer `requires` of a `pub fn`, because a call from C proves nothing
+- each `requires` of an `extern fn`, because a call from C proves nothing
 
 It also lists each use of trusted code, which the compiler does not check: each `unsafe` block and
 `unsafe fn` that the program writes, each `mlir!` block that the compiler does not verify, each
@@ -251,12 +276,21 @@ It also lists each use of trusted code, which the compiler does not check: each 
 value that only one module can build. For `core` and `std`, a last line gives only the counts. `vxc --audit-library` lists
 their uses too.
 
+The audit lists each call of `declassify` too. A call of `declassify` makes a secret value of
+`core::ct` public, so a review should read each one. The compiler checks such a call, so it is not
+trusted code, and `--no-trusted-code` allows it.
+
 To keep trusted code out of a package, give `--no-trusted-code NAME` with `--package NAME=DIR`.
-Each use of trusted code in the package is then an error (E5003). The program that uses the package
-gives the flag, so a new version of the package cannot add trusted code without an error.
+Each use of trusted code in the package is then an error (E5003). Code that a macro of the package
+writes into another file is in the package too. So is code that a macro of another package writes
+into a file of the package. A `.vxlib` file in the package is an error too, because the compiler
+cannot check the compiled code in it. The program that uses the package gives the flag, so a new
+version of the package cannot add trusted code without an error. `vxc --audit` prints a line for
+each `.vxlib` that the program uses, because it cannot list the trusted code in one.
 
 Each line starts with the file, the line and the column, and the lines are in that order. So a
-review can compare the audit of two versions of a program.
+review can compare the audit of two versions of a program. The audit lists the code that a macro
+writes in the file of the macro, and the code that a call gives to a macro at the call.
 
 ## Calling C
 
@@ -284,11 +318,11 @@ Use `safe` sparingly. It is a promise the compiler cannot verify, and it is the 
 
 ## Calling Vx from C
 
-An object file exports only the functions marked `pub`. Every other function the program defines
-is hidden, so C cannot call it.
+An object file exports only the functions marked `extern`. Every other function the program
+defines is hidden, so C cannot call it.
 
 ```rust
-pub fn add_one(x : i32) -> i32 {
+extern fn add_one(x : i32) -> i32 {
     return x + 1;
 }
 ```
@@ -298,9 +332,60 @@ vxc add_one.vx --action emit-obj -o add_one.o
 cc -shared -o libadd_one.so add_one.o
 ```
 
-C, or Python's `ctypes`, can now load `libadd_one.so` and call `add_one`. Give a `pub` function
+C, or Python's `ctypes`, can now load `libadd_one.so` and call `add_one`. Give an `extern fn`
 parameters and a result that C can pass: numbers, `bool` and raw pointers. Only a top-level
-function that is not generic can be `pub` for now.
+function that is not generic can be `extern`.
+
+## Contracts of extern functions
+
+The compiler cannot read the code of a function in an `extern` block. An `ensures` clause states
+what a call of it gives, and the prover uses the clause as a fact after each call:
+
+```rust
+extern "C" {
+    safe fn rand() -> i32
+        ensures 0i32 <= return;
+}
+
+fn bucket(r : i32) -> i32
+    requires 0i32 <= r
+{
+    return r % 4i32;
+}
+
+fn main() -> i32 {
+    return bucket(rand());
+}
+```
+
+Without the `ensures`, the call of `bucket` is an error (`E8006`), because the prover knows
+nothing about the result of `rand`. The `ensures` of an `extern` function can be one of these
+(`E8011` for another clause):
+
+- `frees(p)` or `!frees(p)`, as in [Pointer clauses](#pointer-clauses)
+- a pointer clause, such as `ensures valid(return, n)`
+- a clause about numbers, which names only integer parameters, and `return` when the function
+  returns an integer
+
+The compiler trusts each of these clauses, and `vxc --audit` lists it. The compiler does not check
+it at run time, so a clause that does not hold is undefined behavior. A function in an `extern`
+block cannot have a `requires`.
+
+An `extern fn` that Vx exports has the contracts of a Vx function. A call from Vx must prove each
+`requires`, and the body must prove each `ensures`. A call from C proves nothing, so the body
+trusts each `requires`, and `vxc --audit` lists it:
+
+```rust
+extern fn fill(p : *mut i64, n : i64) -> void
+    requires valid(p, n)
+{
+    for i in 0i64..n {
+        unsafe { p[i] = 0i64; }
+    }
+}
+```
+
+In a package that `--no-trusted-code` names, such a `requires` is an error (`E5003`).
 
 ## Inline MLIR
 
@@ -350,7 +435,8 @@ the list:
 - an operation with an `overflow` or a `fastmath` flag, because the flag can make the result
   poison
 - integer division, remainder and shifts, because a zero divisor or a large shift gives undefined
-  behavior
+  behavior. The Vx operators `<<` and `>>` take the shift amount modulo the bit width, but the
+  `arith` shifts do not.
 - each operation of another dialect, such as `llvm.load`
 
 Any other block must be in an `unsafe` block. If it is not, the error E8016 names the first

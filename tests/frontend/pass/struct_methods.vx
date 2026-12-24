@@ -13,14 +13,14 @@
 // CHECK: call @"Point::new"(%{{.*}}, %{{.*}}) : (i32, i32) -> !llvm.struct<(i32, i32)>
 // CHECK: call @Point$add(%{{.*}}, %{{.*}}) : (!llvm.ptr, !llvm.ptr) -> !llvm.struct<(i32, i32)>
 // CHECK: call @Point$manhattan_distance(%{{.*}}) : (!llvm.ptr) -> i32
-// CHECK-LABEL: func.func @Point$manhattan_distance(%arg0: !llvm.ptr {llvm.readonly}) -> i32
+// CHECK-LABEL: func.func @Point$manhattan_distance(%arg0: !llvm.ptr {llvm.noalias, llvm.readonly}) -> i32
 // CHECK: %[[V0:.*]] = llvm.getelementptr %{{.*}}, 0] : (!llvm.ptr) -> !llvm.ptr, !llvm.struct<(i32, i32)>
 // CHECK: %[[V1:.*]] = llvm.load %[[V0]] : !llvm.ptr -> i32
 // CHECK: %[[V2:.*]] = llvm.getelementptr %{{.*}}, 1] : (!llvm.ptr) -> !llvm.ptr, !llvm.struct<(i32, i32)>
 // CHECK: %[[V3:.*]] = llvm.load %[[V2]] : !llvm.ptr -> i32
 // CHECK: %[[V4:.*]] = arith.addi %[[V1]], %[[V3]] : i32
 // CHECK: return %[[V4]] : i32
-// CHECK-LABEL: func.func @Point$add(%arg0: !llvm.ptr {llvm.readonly}, %arg1: !llvm.ptr {llvm.readonly}) -> !llvm.struct<(i32, i32)>
+// CHECK-LABEL: func.func @Point$add(%arg0: !llvm.ptr {llvm.noalias, llvm.readonly}, %arg1: !llvm.ptr {llvm.noalias, llvm.readonly}) -> !llvm.struct<(i32, i32)>
 // CHECK: %[[V0:.*]] = llvm.mlir.constant(1 : i32) : i32
 // CHECK: %[[V1:.*]] = llvm.alloca %[[V0]] x !llvm.struct<(i32, i32)> : (i32) -> !llvm.ptr
 // CHECK: %[[V2:.*]] = llvm.getelementptr %{{.*}}, 0] : (!llvm.ptr) -> !llvm.ptr, !llvm.struct<(i32, i32)>
@@ -45,7 +45,9 @@ struct Point {
 
 impl Point {
   fn new(x: i32, y: i32) -> Point {
-    return Point { x: x, y: y };
+    return Point {
+      x: x, y: y
+    };
   }
 
   fn manhattan_distance(self: &Point) -> i32 {
@@ -53,7 +55,9 @@ impl Point {
   }
 
   fn add(self: &Point, other: &Point) -> Point {
-    return Point { x: self.x + other.x, y: self.y + other.y };
+    return Point {
+      x: self.x + other.x, y: self.y + other.y
+    };
   }
 }
 

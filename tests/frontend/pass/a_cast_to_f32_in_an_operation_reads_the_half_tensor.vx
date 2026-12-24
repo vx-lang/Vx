@@ -1,0 +1,42 @@
+//===- a_cast_to_f32_in_an_operation_reads_the_half_tensor.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// In `(h as f32) * s`, the operation reads the `f16` tensor `h` itself and converts each element
+// in its loop (`arith.extf`). So the cast makes no `f32` copy of `h`. With two half tensors, both
+// convert, and the sum is computed in `f32`. Both code generators emit one `linalg.generic`.
+//
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s
+// RUN: vxc %s --legacy-codegen --action emit-mlir 2>&1 | FileCheck %s
+
+// CHECK-LABEL: func.func @scale(
+// CHECK: linalg.generic {{.*}} ins(%arg1, %arg2 : memref<2x3xf16>, f32)
+// CHECK-NEXT: ^bb0(
+// CHECK-NEXT: arith.extf {{.*}} : f16 to f32
+// CHECK-NEXT: arith.mulf {{.*}} : f32
+fn scale(h : Tensor<f16, [2, 3]>, s : f32) -> Tensor<f32, [2, 3]> {
+  return (h as f32) * s;
+}
+
+// CHECK-LABEL: func.func @add_in_f32(
+// CHECK: linalg.generic {{.*}} ins(%arg1, %arg2 : memref<2x3xf16>, memref<2x3xbf16>)
+// CHECK-NEXT: ^bb0(
+// CHECK-NEXT: arith.extf {{.*}} : f16 to f32
+// CHECK-NEXT: arith.extf {{.*}} : bf16 to f32
+// CHECK-NEXT: arith.addf {{.*}} : f32
+fn add_in_f32(a : Tensor<f16, [2, 3]>, b : Tensor<bf16, [2, 3]>) -> Tensor<f32, [2, 3]> {
+  return (a as f32) + (b as f32);
+}
+
+fn main() -> i32 {
+  let h = Tensor<f16, [2, 3]>::new();
+  let w = scale(h, 1.0);
+  let a = Tensor<f16, [2, 3]>::new();
+  let b = Tensor<bf16, [2, 3]>::new();
+  let v = add_in_f32(a, b);
+  println!("{} {}", w[0][0], v[0][0]);
+  return 0;
+}

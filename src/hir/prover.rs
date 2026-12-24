@@ -10,6 +10,10 @@
 //
 //===----------------------------------------------------------------------===//
 
+mod bits;
+mod ranges;
+
+use crate::hir::vx_solver::{fnv1a, QUERIES_FOLDER};
 use crate::syntax::*;
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -17,6 +21,15 @@ use std::process::{Command, Stdio};
 /// The integer type of an expression, and whether its range is a fact.
 pub type IntTypeOf<'a> = &'a dyn Fn(&Expr) -> Option<(ElementType, bool)>;
 
+/// The value of each name of the program that a solver found, such as `("p", "-3")`.
+pub type Values = Vec<(String, String)>;
+
+/// The start of the name of a function of the solver, such as `$fn:square`. Only a function that
+/// writes only its own variables, and takes and returns integers, has one. A call `square(i)` of it
+/// gives the fact `$call_0 == $fn:square(i)`. No program can write the name.
+pub(crate) const FUNCTION_PREFIX: &str = "$fn:";
+
+#[derive(Clone)]
 pub struct SmtProver {
     assertions: Vec<String>,
     /// Sorted, so that one program gives z3 the same query in every run. A step limit gives the
@@ -25,12 +38,55 @@ pub struct SmtProver {
     /// The integer type of each declared name whose range is a fact.
     ranges: std::collections::HashMap<String, ElementType>,
     /// Whether a fact multiplies two values that are not constants, or divides by one. Only then
-    /// does z3 need nonlinear arithmetic, which is much slower.
+    /// does the query need nonlinear arithmetic (QF_NIA), which is much slower.
     nonlinear: bool,
     /// The sort of each name that a fact uses as a number or as a condition.
     sorts: std::collections::HashMap<String, Sort>,
     /// Pairs of names that `==` or `!=` compares, so that they have the same sort.
     same_sort: Vec<(String, String)>,
+    /// The name of the unknown value of each operation that has no value for some operands, by
+    /// the kind and the text of the operation: a `usize` operation that overflows, a cast to
+    /// `usize` that does not fit, and a division or a remainder by 0.
+    undefined_names: std::collections::HashMap<String, String>,
+    /// The bit-vector form of each fact that has one.
+    bits: bits::BitFacts,
+    /// The goal has only a bit-vector form, so the query has the logic QF_BV.
+    bit_goal: bool,
+    /// A fact has only a bit-vector form. A goal that the integer query does not prove is then
+    /// asked again with the logic QF_BV.
+    bit_facts: bool,
+    /// The goal has a bit-vector form.
+    goal_has_bits: bool,
+    /// The name of each element that a fact reads, by its base and the SMT terms of its indexes:
+    /// `|a[i][j]|` is the element `(i, j)` of `|a|`. Equal indexes read one element.
+    elements: std::collections::BTreeMap<String, std::collections::BTreeMap<Vec<String>, String>>,
+    /// The names that the program wrote, such as `|p|`, `|s.len|` or `|a[i]|`. The names that vxc
+    /// made, such as `|$call_0|` or `|remainder.undefined.0|`, are not in it.
+    program_names: std::collections::BTreeSet<String>,
+    /// For each function of the solver, such as `|$fn:square|`: its number of parameters, and each
+    /// fact `$call_N == f(..)` that names it.
+    functions: std::collections::BTreeMap<String, (usize, Vec<String>)>,
+    /// The linear form of each index of an element, by its SMT term. Two elements whose indexes
+    /// can never be equal need no fact that they are one.
+    index_forms:
+        std::collections::HashMap<String, crate::hir::check::range_quantifiers::LinearForm>,
+}
+
+/// Why `SmtProver::prove` gave no answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProveError {
+    /// No solver could start, so each proof of the compile fails in the same way.
+    NoSolver(String),
+    /// The solver gave no answer to this query.
+    NoAnswer(String),
+}
+
+impl std::fmt::Display for ProveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ProveError::NoSolver(why) | ProveError::NoAnswer(why) => f.write_str(why),
+        }
+    }
 }
 
 /// The SMT sort of a term. A name that no fact uses as a condition is an `Int`.
@@ -66,6 +122,15 @@ impl SmtProver {
             nonlinear: false,
             sorts: std::collections::HashMap::new(),
             same_sort: Vec::new(),
+            undefined_names: std::collections::HashMap::new(),
+            bits: bits::BitFacts::default(),
+            bit_goal: false,
+            bit_facts: false,
+            goal_has_bits: false,
+            elements: std::collections::BTreeMap::new(),
+            program_names: std::collections::BTreeSet::new(),
+            functions: std::collections::BTreeMap::new(),
+            index_forms: std::collections::HashMap::new(),
         }
     }
 
@@ -114,71 +179,272 @@ impl SmtProver {
         }
     }
 
-    pub fn prove(&self) -> Result<bool, String> {
-        let logic = if self.nonlinear { "QF_NIA" } else { "QF_LIA" };
-        let mut script = format!("(set-option :rlimit {Z3_STEP_LIMIT})\n(set-logic {logic})\n");
-        let sorts = self.resolve_sorts()?;
+    /// Whether the facts and the negation of the goal have a solution (`sat`). Then the goal of the
+    /// proof does not hold.
+    pub fn prove(&self) -> Result<bool, ProveError> {
+        Ok(self.solve(false)?.is_some())
+    }
 
-        for decl in &self.declarations {
-            if sorts.get(decl) == Some(&Sort::Bool) {
-                script.push_str(&format!("(declare-const {decl} Bool)\n"));
+    /// `prove`, for a goal that the program needs: `None` when the goal holds. For `sat`, the
+    /// values that the solver found for the names of the program. vxc checked that they make each
+    /// fact true and the goal false.
+    pub fn counterexample(&self) -> Result<Option<Values>, ProveError> {
+        self.solve(true)
+    }
+
+    /// `None` for `unsat`. For `sat`, with `values`, the values of the names of the program.
+    fn solve(&self, values: bool) -> Result<Option<Values>, ProveError> {
+        let folder = std::env::var_os(QUERIES_FOLDER);
+        let folder = folder.as_deref().map(std::path::Path::new);
+        // The values of a bit-vector query are bits, which do not tell their sign.
+        if self.bit_goal {
+            return self.prove_and_save(folder, true, false);
+        }
+        // The integer query left out each fact that has only a bit-vector form, so its values can
+        // make such a fact false.
+        let answer = self.prove_in_range_and_save(folder, values && !self.bit_facts);
+        if self.bit_facts && self.goal_has_bits && answer != Ok(None) {
+            if let Ok(None) = self.prove_and_save(folder, true, false) {
+                return Ok(None);
+            }
+        }
+        answer
+    }
+
+    /// The names of the program in `get_value`, the reply to `get-value`, with their values, in
+    /// the order in which the facts first use them.
+    fn program_values(&self, get_value: &str) -> Values {
+        use crate::hir::smt_check::{parse_values, Value};
+        let model = parse_values(get_value)
+            .unwrap_or_else(|e| panic!("vxc checked these values, and cannot read them: {e}"));
+        let mut seen = std::collections::BTreeSet::new();
+        let mut values = Values::new();
+        for symbol in self.assertions.iter().flat_map(|a| quoted_symbols(a)) {
+            if !self.program_names.contains(symbol) || !seen.insert(symbol) {
                 continue;
             }
-            script.push_str(&format!("(declare-const {} Int)\n", decl));
-            if let Some((lo, hi)) = self.ranges.get(decl).and_then(int_range) {
-                script.push_str(&format!("(assert (<= {lo} {decl} {hi}))\n"));
-            }
+            let name = &symbol[1..symbol.len() - 1];
+            let value = match model.get(name) {
+                Some(Value::Int(v)) => v.to_string(),
+                Some(Value::Bits(b)) if b.len() == 1 => b[0].to_string(),
+                _ => continue,
+            };
+            values.push((program_name(name), value));
         }
+        values
+    }
 
-        for assertion in &self.assertions {
-            script.push_str(&format!("(assert {})\n", assertion));
-        }
-
-        script.push_str("(check-sat)\n");
-
-        let mut child = match Command::new("z3")
-            .arg("-in")
-            .arg("-smt2")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-        {
-            Ok(c) => c,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // Used to return Ok(false) -- UNSAT -- so the proof "trivially succeeded" and
-                // compilation continued. That made a missing solver indistinguishable from a
-                // discharged obligation. These prover callers do not read VX_ALLOW_UNVERIFIED,
-                // so the message must not advertise that escape hatch.
-                return Err(crate::hir::solver::prover_missing_message(&e.to_string()));
-            }
-            Err(e) => return Err(format!("Failed to spawn z3: {}", e)),
+    /// The declarations and the assertions of the query. Each numbered name gets the number of
+    /// `renumbering`, and the declarations are in the order of their names. With `in_range`, each
+    /// wrap or check whose operand the facts keep in range is its operand, as `ranges` says.
+    fn script_body(&self, in_range: bool) -> Result<String, String> {
+        let sorts = self.resolve_sorts()?;
+        let assertions: Vec<String> = (self.assertions.iter().cloned())
+            .chain(self.equal_index_facts())
+            .chain(self.equal_value_facts(&sorts))
+            .collect();
+        // The facts `$call_N == f(..)` come last. The solver gives a name the term of the first
+        // fact `name == term`, so `$call_0 == x` from an `ensures` still makes `$call_0` be `x`.
+        let applications = self
+            .applied()
+            .flat_map(|(_, (_, facts))| facts.iter().cloned());
+        let assertions: Vec<String> = assertions.into_iter().chain(applications).collect();
+        let declared: Vec<(String, i128, i128)> = self
+            .ranges
+            .iter()
+            .filter_map(|(name, ty)| {
+                let (lo, hi) = int_bounds(ty)?;
+                Some((name.clone(), lo, hi))
+            })
+            .collect();
+        let assertions = match in_range {
+            true => ranges::without_wraps_that_stay_in_range(&assertions, &declared),
+            false => assertions,
         };
-
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(script.as_bytes())
-                .map_err(|e| e.to_string())?;
+        let names = renumbering(&self.declarations, &assertions);
+        let mut declarations: Vec<(String, &String)> = self
+            .declarations
+            .iter()
+            .map(|d| (names.get(d).cloned().unwrap_or_else(|| d.clone()), d))
+            .collect();
+        declarations.sort();
+        let mut body = String::new();
+        for (f, (params, _)) in self.applied() {
+            let ints = vec!["Int"; *params].join(" ");
+            body.push_str(&format!("(declare-fun {f} ({ints}) Int)\n"));
         }
+        for (decl, old) in &declarations {
+            if sorts.get(*old) == Some(&Sort::Bool) {
+                body.push_str(&format!("(declare-const {decl} Bool)\n"));
+                continue;
+            }
+            body.push_str(&format!("(declare-const {} Int)\n", decl));
+            if let Some((lo, hi)) = self.ranges.get(*old).and_then(int_range) {
+                body.push_str(&format!("(assert (<= {lo} {decl} {hi}))\n"));
+            }
+        }
+        for assertion in &assertions {
+            body.push_str(&format!("(assert {})\n", rename(assertion, &names)));
+        }
+        Ok(body)
+    }
 
-        let output = child.wait_with_output().map_err(|e| e.to_string())?;
-        let result_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        // Each name has its sort and each term is well formed, so z3 rejects nothing. A rejected
-        // fact would be left out without a word.
-        assert!(
-            !result_str.contains("(error"),
-            "z3 rejected part of a query of the prover. This is a bug in the compiler.\n\
-             The query:\n{script}\nThe answer of z3:\n{result_str}"
+    /// `solve`, which also writes the query to `folder` when there is one. For `sat` with
+    /// `values`, the values of the names of the program, and an empty list without `values`.
+    fn prove_and_save(
+        &self,
+        folder: Option<&std::path::Path>,
+        bits: bool,
+        values: bool,
+    ) -> Result<Option<Values>, ProveError> {
+        let body = if bits {
+            self.bits.body()
+        } else {
+            self.script_body(false).map_err(ProveError::NoAnswer)?
+        };
+        self.ask_and_save(folder, &body, bits, values)
+    }
+
+    /// The integer query, first with each wrap that stays in range as its operand. That query is
+    /// often much shorter to solve. Its answer stands when it is `unsat`. Else the query as it is
+    /// gives the answer, so that the values of a `sat` answer make each fact of the query true.
+    fn prove_in_range_and_save(
+        &self,
+        folder: Option<&std::path::Path>,
+        values: bool,
+    ) -> Result<Option<Values>, ProveError> {
+        let body = self.script_body(false).map_err(ProveError::NoAnswer)?;
+        let in_range = self.script_body(true).map_err(ProveError::NoAnswer)?;
+        if in_range != body && self.ask_and_save(folder, &in_range, false, false) == Ok(None) {
+            return Ok(None);
+        }
+        self.ask_and_save(folder, &body, false, values)
+    }
+
+    fn ask_and_save(
+        &self,
+        folder: Option<&std::path::Path>,
+        body: &str,
+        bits: bool,
+        values: bool,
+    ) -> Result<Option<Values>, ProveError> {
+        let body = body.to_string();
+
+        use crate::hir::vx_solver::{Answer, Choice};
+        let logic = match (bits, self.nonlinear, self.applied().next().is_none()) {
+            (true, _, _) => "QF_BV",
+            (false, true, true) => "QF_NIA",
+            (false, false, true) => "QF_LIA",
+            (false, true, false) => "QF_UFNIA",
+            (false, false, false) => "QF_UFLIA",
+        };
+        let z3_script = format!(
+            "(set-option :rlimit {Z3_STEP_LIMIT})\n(set-logic {logic})\n{body}(check-sat)\n"
         );
-        solver_result(&result_str, output.status.success())
+        let status = |answer: &Result<Option<String>, String>| match answer {
+            Ok(Some(_)) => "sat",
+            Ok(None) => "unsat",
+            Err(_) => "unknown",
+        };
+        let start = std::time::Instant::now();
+        let choice = crate::hir::vx_solver::choice();
+        let (script, answer, steps) = match choice {
+            Choice::Vx => prove_with_vx(logic, &body)?,
+            Choice::Z3 | Choice::Both => {
+                let (script, answer) = prove_with_z3(&z3_script)?;
+                (script, answer.map(|sat| sat.then(String::new)), None)
+            }
+        };
+        let time = start.elapsed();
+        // With both solvers, the solver written in Vx answers too, and the answer of z3 stands.
+        let mut vx_call = None;
+        if choice == Choice::Both {
+            let start = std::time::Instant::now();
+            let (vx_script, vx, vx_steps) = ask_vx(logic, &body)?;
+            let vx_time = start.elapsed();
+            if let Some(report) = crate::hir::vx_solver::disagreement(
+                "the prover",
+                answer.as_ref().ok().map(Option::is_some),
+                &vx,
+            ) {
+                crate::hir::vx_solver::report_disagreement(&report, &vx_script);
+            }
+            let vx_status = match vx {
+                Ok(Answer::Sat(_)) => "sat",
+                Ok(Answer::Unsat) => "unsat",
+                Ok(Answer::Unknown) => "unknown",
+                Err(_) => "rejected",
+            };
+            vx_call = Some((vx_status, vx_time, vx_steps));
+        }
+        if let Some(folder) = folder {
+            save_query(folder, &script, status(&answer), time, steps, vx_call);
+        }
+        let Some(get_value) = answer.map_err(ProveError::NoAnswer)? else {
+            return Ok(None);
+        };
+        if !values {
+            return Ok(Some(Values::new()));
+        }
+        let get_value = match choice {
+            Choice::Vx => Some(get_value),
+            Choice::Z3 | Choice::Both => z3_values(&z3_script, logic, &body)?,
+        };
+        Ok(Some(
+            get_value.map_or_else(Values::new, |v| self.program_values(&v)),
+        ))
     }
 
     /// Add `expr` as a fact. `type_of` gives an expression's integer type, so that the prover knows
     /// the width of an operation on it, and its range.
     pub fn add_constraint(&mut self, expr: &Expr, type_of: IntTypeOf) -> Result<(), String> {
-        let smt_expr = self.lower_expr(expr, type_of, None, Some(Sort::Bool))?;
-        self.assertions.push(smt_expr);
-        Ok(())
+        if let Some((f, params)) = application_fact(expr) {
+            let smt = self.lower_expr(expr, type_of, None, Some(Sort::Bool))?;
+            let entry = self.functions.entry(f).or_insert((params, Vec::new()));
+            if !entry.1.contains(&smt) {
+                entry.1.push(smt);
+            }
+            return Ok(());
+        }
+        // A fact with no bit-vector form only stays out of the queries that have that logic.
+        let has_bits = self.bits.add(expr, type_of).is_ok();
+        match self.lower_expr(expr, type_of, None, Some(Sort::Bool)) {
+            Ok(smt_expr) => {
+                self.assertions.push(smt_expr);
+                Ok(())
+            }
+            Err(_) if has_bits => {
+                self.bit_facts = true;
+                Ok(())
+            }
+            Err(why) => Err(why),
+        }
+    }
+
+    /// The functions of the solver that the query declares, with their facts `$call_N == f(..)`. A
+    /// function with one such fact says nothing about its call, so the query leaves it out.
+    fn applied(&self) -> impl Iterator<Item = (&String, &(usize, Vec<String>))> {
+        self.functions
+            .iter()
+            .filter(|(_, (_, facts))| facts.len() >= 2)
+    }
+
+    /// Adds the condition `expr`, the negation of the goal of the proof. When it has no integer
+    /// form, but has a bit-vector form, the query has the logic QF_BV and the bit-vector form of
+    /// each fact. A goal with both forms gets the integer query first.
+    pub fn add_goal(&mut self, expr: &Expr, type_of: IntTypeOf) -> Result<(), String> {
+        self.goal_has_bits = self.bits.add(expr, type_of).is_ok();
+        match self.lower_expr(expr, type_of, None, Some(Sort::Bool)) {
+            Ok(smt_expr) => {
+                self.assertions.push(smt_expr);
+                Ok(())
+            }
+            Err(_) if self.goal_has_bits => {
+                self.bit_goal = true;
+                Ok(())
+            }
+            Err(why) => Err(why),
+        }
     }
 
     /// The SMT term of the value `expr`, for a goal that the caller builds.
@@ -196,6 +462,236 @@ impl SmtProver {
         self.assertions.iter().any(|a| a == smt)
     }
 
+    /// For each two elements of one base, `i == j => a[i] == a[j]`, and for two dimensions
+    /// `i == k && j == l => a[i][j] == a[k][l]`. A write to a variable ends each fact that names
+    /// it, so the elements of one base in a query are of one value of it. Two different constants
+    /// are never equal, so their elements need no fact.
+    fn equal_index_facts(&self) -> Vec<String> {
+        let mut facts = Vec::new();
+        for elements in self.elements.values() {
+            let elements: Vec<(&Vec<String>, &String)> = elements.iter().collect();
+            for (k, (i, a)) in elements.iter().enumerate() {
+                for (j, b) in &elements[k + 1..] {
+                    if a == b || i.len() != j.len() {
+                        continue;
+                    }
+                    let never = |x: &String, y: &String| match (
+                        self.index_forms.get(x),
+                        self.index_forms.get(y),
+                    ) {
+                        (Some(a), Some(b)) => {
+                            crate::hir::check::range_quantifiers::never_equal(a, b)
+                        }
+                        _ => false,
+                    };
+                    if i.iter().zip(j.iter()).any(|(x, y)| x != y && never(x, y)) {
+                        continue;
+                    }
+                    if let Some(same) = same_indexes(i, j) {
+                        facts.push(format!("(=> {} (= {a} {b}))", all_of(same)));
+                    }
+                }
+            }
+        }
+        facts
+    }
+
+    /// For two bases that facts `a == b` make equal, `i == k => a[i] == b[k]`: equal values have
+    /// equal elements. `let b = a;` gives `b == a`, and then `b[1]` is `a[1]`. Only a fact that is
+    /// one equality of two names counts. The integer that stands for a tensor says nothing about
+    /// its elements, so the solver can find `a == b` from other facts when `a` and `b` differ.
+    fn equal_value_facts(&self, sorts: &std::collections::HashMap<String, Sort>) -> Vec<String> {
+        let mut first: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+        fn class<'s>(
+            first: &std::collections::HashMap<&'s str, &'s str>,
+            name: &'s str,
+        ) -> &'s str {
+            let mut name = name;
+            while let Some(next) = first.get(name).filter(|n| **n != name) {
+                name = next;
+            }
+            name
+        }
+        for (x, y) in self
+            .assertions
+            .iter()
+            .filter_map(|a| equality_of_two_names(a))
+        {
+            let (x, y) = (class(&first, x), class(&first, y));
+            if x != y {
+                first.insert(x.max(y), x.min(y));
+            }
+        }
+        let sort = |name: &str| sorts.get(name).copied().unwrap_or(Sort::Int);
+        let bases: Vec<_> = self.elements.iter().collect();
+        let mut facts = Vec::new();
+        for (k, (a, a_elements)) in bases.iter().enumerate() {
+            for (b, b_elements) in &bases[k + 1..] {
+                if class(&first, a.as_str()) != class(&first, b.as_str()) {
+                    continue;
+                }
+                for (i, x) in a_elements.iter() {
+                    for (j, y) in b_elements.iter() {
+                        if i.len() != j.len() || sort(x) != sort(y) {
+                            continue;
+                        }
+                        match same_indexes(i, j) {
+                            Some(same) if same.is_empty() => facts.push(format!("(= {x} {y})")),
+                            Some(same) => facts.push(format!("(=> {} (= {x} {y}))", all_of(same))),
+                            None => {}
+                        }
+                    }
+                }
+            }
+        }
+        facts
+    }
+
+    /// Make the range of `ty` a fact about `name`, when `ty` says that it is one.
+    fn add_range(&mut self, name: &str, ty: Option<(ElementType, bool)>) {
+        if let Some((ty, true)) = ty {
+            self.ranges.insert(name.to_string(), ty);
+        }
+    }
+
+    /// `exact`, an integer `+`, `-` or `*`, with the result the machine gives. A `usize` operation
+    /// stops the program on overflow, so then it has no value. It becomes a name with no facts.
+    /// Each other integer type wraps.
+    fn machine_result(&mut self, exact: String, ty: Option<ElementType>) -> Result<String, String> {
+        if ty != Some(ElementType::USize) {
+            return wrap(exact, ty);
+        }
+        let (lo, hi) = int_range(&ElementType::USize).expect("the range of usize");
+        let undefined = self.undefined_value("overflow", &exact)?;
+        Ok(format!("(ite (<= {lo} {exact} {hi}) {exact} {undefined})"))
+    }
+
+    /// `lhs / rhs` or `lhs % rhs` of integers of type `ty`. Both round toward zero, as in Rust and
+    /// C. A division by 0, or of the minimum value by -1, stops the program. Then the result has
+    /// no value, and it becomes a name with no facts.
+    fn division(
+        &mut self,
+        op: &BinaryOp,
+        lhs: &str,
+        rhs: &str,
+        ty: Option<ElementType>,
+    ) -> Result<String, String> {
+        let (kind, what) = match op {
+            BinaryOp::Div => ("quotient", "a quotient"),
+            _ => ("remainder", "a remainder"),
+        };
+        let ty = ty
+            .filter(|t| t.int_bits().is_some() && *t != ElementType::Bool)
+            .ok_or(format!("{what} whose integer type is not known"))?;
+        // Leave undefined operations unconstrained instead of assuming they cannot occur.
+        let undefined = self.undefined_value(kind, &format!("{lhs} {rhs} {ty:?}"))?;
+        // A division by a constant stays linear, so that z3 can use its fast logic.
+        let divisor = match smt_constant_magnitude(rhs) {
+            Some("0") => return Ok(undefined),
+            Some(digits) => digits.to_string(),
+            None => {
+                self.nonlinear = true;
+                format!("(ite (< {rhs} 0) (- {rhs}) {rhs})")
+            }
+        };
+        let lhs_magnitude = format!("(ite (< {lhs} 0) (- {lhs}) {lhs})");
+        let value = match (op, ty.is_signed_int()) {
+            (BinaryOp::Div, true) => {
+                let magnitude = format!("(div {lhs_magnitude} {divisor})");
+                // The quotient is below 0 when exactly one operand is.
+                let negative = match smt_constant_magnitude(rhs) {
+                    Some(_) if rhs.starts_with('(') => format!("(>= {lhs} 0)"),
+                    Some(_) => format!("(< {lhs} 0)"),
+                    None => format!("(distinct (< {lhs} 0) (< {rhs} 0))"),
+                };
+                format!("(ite {negative} (- {magnitude}) {magnitude})")
+            }
+            (BinaryOp::Div, false) => format!("(div {lhs} {rhs})"),
+            (_, true) => {
+                let magnitude = format!("(mod {lhs_magnitude} {divisor})");
+                format!("(ite (< {lhs} 0) (- {magnitude}) {magnitude})")
+            }
+            (_, false) => format!("(mod {lhs} {rhs})"),
+        };
+        let invalid = if ty.is_signed_int() {
+            let (min, _) = int_range(&ty).expect("the range of an integer type");
+            format!("(or (= {rhs} 0) (and (= {lhs} {min}) (= {rhs} (- 1))))")
+        } else {
+            format!("(= {rhs} 0)")
+        };
+        Ok(format!("(ite {invalid} {undefined} {value})"))
+    }
+
+    /// `lhs << rhs` or `lhs >> rhs` of integers of type `ty`, for a constant `rhs`. `>>` is
+    /// arithmetic on a signed type and logical on an unsigned one, so it rounds down, as SMT `div`
+    /// by a positive number does. The program takes the count modulo the width of the type. This
+    /// function does not model that: a negative count, or a count of the width or more, gives an
+    /// unknown value.
+    fn shift(
+        &mut self,
+        op: &BinaryOp,
+        lhs: &str,
+        rhs: &str,
+        ty: Option<ElementType>,
+    ) -> Result<String, String> {
+        let ty = ty
+            .filter(|t| t.int_bits().is_some() && *t != ElementType::Bool)
+            .ok_or("a shift whose integer type is not known")?;
+        let Some(digits) = smt_constant_magnitude(rhs) else {
+            return Err("a shift by a value that is not a constant".to_string());
+        };
+        let bits = ty.int_bits().expect("the width of an integer type");
+        let count = digits.parse::<u32>().ok().filter(|_| !rhs.starts_with('('));
+        let Some(count) = count.filter(|c| *c < bits) else {
+            return self.undefined_value("shift", &format!("{lhs} {rhs} {ty:?}"));
+        };
+        let factor = pow2(count);
+        match op {
+            BinaryOp::Shl => self.machine_result(format!("(* {lhs} {factor})"), Some(ty)),
+            _ => Ok(format!("(div {lhs} {factor})")),
+        }
+    }
+
+    /// `lhs & rhs` of integers of type `ty`, when one side is a constant that keeps the low `k`
+    /// bits: `2^k - 1`, or `-1` for each bit. Then the result is the other side modulo `2^k`. SMT
+    /// `mod` gives the value of two's complement for a negative number too.
+    fn low_bits(&self, lhs: &str, rhs: &str, ty: Option<ElementType>) -> Result<String, String> {
+        let ty = ty
+            .filter(|t| t.int_bits().is_some() && *t != ElementType::Bool)
+            .ok_or("a `&` whose integer type is not known")?;
+        let (value, kept) = match (low_bit_mask(rhs), low_bit_mask(lhs)) {
+            (Some(k), _) => (lhs, k),
+            (None, Some(k)) => (rhs, k),
+            (None, None) => {
+                return Err(
+                    "a `&` with no constant of the form 2^k - 1, which keeps the low bits"
+                        .to_string(),
+                )
+            }
+        };
+        match kept {
+            Some(k) if k < ty.int_bits().expect("the width of an integer type") => {
+                Ok(format!("(mod {value} {})", pow2(k)))
+            }
+            _ => Ok(value.to_string()),
+        }
+    }
+
+    /// The name of the unknown value of the operation `text` of the kind `kind`: `overflow`,
+    /// `cast`, `quotient`, `remainder` or `shift`. One operation on the same operands has one name, so
+    /// that it has one value in a query: the fact `a + b < n` proves the goal `a + b < n`.
+    fn undefined_value(&mut self, kind: &str, text: &str) -> Result<String, String> {
+        // The name is short. A name that held the text of the operation made the text three
+        // times as long at each step of a chain such as `a + b + c`.
+        let count = self.undefined_names.len();
+        let name = self
+            .undefined_names
+            .entry(format!("{kind} {text}"))
+            .or_insert_with(|| format!("{kind}.undefined.{count}"))
+            .clone();
+        self.name(&name, Some(Sort::Int))
+    }
+
     /// `expected` supplies context for literal arithmetic. Remainder requires its own operand type.
     /// `want` is the sort that the place of `expr` needs, when the place tells it.
     fn lower_expr(
@@ -209,35 +705,40 @@ impl SmtProver {
             Expr::Number(n) => {
                 // A float number has no integer value. A comparison with one may not know its
                 // operand type, as in a condition the prover is asked to prove.
+                // A negative constant, such as the value of `const MISSING : i32 = -1`, has a sign.
+                let digits = n.value.strip_prefix('-');
                 if n.ty.as_ref().is_some_and(|t| t.is_float())
-                    || (n.value.parse::<u128>().is_err() && n.value.parse::<f64>().is_ok())
+                    || (!is_decimal_digits(digits.unwrap_or(&n.value))
+                        && n.value.parse::<f64>().is_ok())
                 {
                     return Err("a float number".to_string());
                 }
                 expect(want, Sort::Int)?;
-                Ok(n.value.to_string())
+                // SMT-LIB writes a negative number as `(- 1)`.
+                Ok(match digits {
+                    Some(d) => format!("(- {d})"),
+                    None => n.value.to_string(),
+                })
             }
             Expr::Identifier(id) if is_bool_literal(&id.name) => {
                 expect(want, Sort::Bool)?;
                 Ok(id.name.to_string())
             }
             Expr::Identifier(id) => {
-                let ranged = match type_of(expr) {
-                    Some((ty, ranged)) => {
-                        expect(want, Sort::Int)?;
-                        ranged.then_some(ty)
-                    }
-                    None => None,
-                };
-                let name = self.name(&id.name.replace(".", "_"), want)?;
-                if let Some(ty) = ranged {
-                    self.ranges.insert(name.clone(), ty);
+                let ty = type_of(expr);
+                if ty.is_some() {
+                    expect(want, Sort::Int)?;
+                }
+                let name = self.name(&solver_name(id), want)?;
+                self.add_range(&name, ty);
+                if !id.name.starts_with('$') && &*id.name != "_" {
+                    self.program_names.insert(name.clone());
                 }
                 Ok(name)
             }
             Expr::BinaryOp(b) => {
-                let ty = if b.op == BinaryOp::Rem {
-                    // A comparison's result type cannot determine a remainder's signedness.
+                let ty = if is_division(&b.op) {
+                    // A comparison's result type cannot determine the signedness of a division.
                     int_type(expr, type_of)
                 } else {
                     b.operand_ty
@@ -248,37 +749,13 @@ impl SmtProver {
                 expect(want, Sort::Int)?;
                 let lhs = self.lower_expr(&b.lhs, type_of, ty.clone(), Some(Sort::Int))?;
                 let rhs = self.lower_expr(&b.rhs, type_of, ty.clone(), Some(Sort::Int))?;
-                if b.op == BinaryOp::Rem {
-                    let ty = ty
-                        .filter(|t| t.int_bits().is_some() && *t != ElementType::Bool)
-                        .ok_or("a remainder whose integer type is not known")?;
-                    // Leave undefined operations unconstrained instead of assuming they cannot occur.
-                    let undefined = self.name(
-                        &format!("remainder.undefined.{}", self.declarations.len()),
-                        Some(Sort::Int),
-                    )?;
-                    // A remainder by a constant stays linear, so that z3 can use its fast logic.
-                    let divisor = match smt_constant_magnitude(&rhs) {
-                        Some("0") => return Ok(undefined),
-                        Some(digits) => digits.to_string(),
-                        None => {
-                            self.nonlinear = true;
-                            format!("(ite (< {rhs} 0) (- {rhs}) {rhs})")
-                        }
-                    };
-                    let magnitude = format!("(mod (ite (< {lhs} 0) (- {lhs}) {lhs}) {divisor})");
-                    let value = if ty.is_signed_int() {
-                        format!("(ite (< {lhs} 0) (- {magnitude}) {magnitude})")
-                    } else {
-                        format!("(mod {lhs} {rhs})")
-                    };
-                    let invalid = if ty.is_signed_int() {
-                        let (min, _) = int_range(&ty).expect("an integer remainder");
-                        format!("(or (= {rhs} 0) (and (= {lhs} {min}) (= {rhs} (- 1))))")
-                    } else {
-                        format!("(= {rhs} 0)")
-                    };
-                    return Ok(format!("(ite {invalid} {undefined} {value})"));
+                if is_division(&b.op) {
+                    return self.division(&b.op, &lhs, &rhs, ty);
+                }
+                match b.op {
+                    BinaryOp::Shl | BinaryOp::Shr => return self.shift(&b.op, &lhs, &rhs, ty),
+                    BinaryOp::BitAnd => return self.low_bits(&lhs, &rhs, ty),
+                    _ => {}
                 }
                 let op = match b.op {
                     BinaryOp::Add => "+",
@@ -286,13 +763,25 @@ impl SmtProver {
                     BinaryOp::Mul => "*",
                     _ => return Err(format!("the `{:?}` operator", b.op)),
                 };
+                // An operation on two constants is a constant when the type holds the result, so
+                // that the element `a[3 + 1]` has the name of `a[4]`.
+                if let (Some(a), Some(c), Some(t)) = (smt_integer(&lhs), smt_integer(&rhs), &ty) {
+                    let exact = match b.op {
+                        BinaryOp::Add => a.checked_add(c),
+                        BinaryOp::Sub => a.checked_sub(c),
+                        _ => a.checked_mul(c),
+                    };
+                    if let Some(exact) = exact.filter(|e| type_holds(t, *e)) {
+                        return Ok(smt_number(exact));
+                    }
+                }
                 if b.op == BinaryOp::Mul
                     && smt_constant_magnitude(&lhs).is_none()
                     && smt_constant_magnitude(&rhs).is_none()
                 {
                     self.nonlinear = true;
                 }
-                wrap(format!("({} {} {})", op, lhs, rhs), ty)
+                self.machine_result(format!("({} {} {})", op, lhs, rhs), ty)
             }
             Expr::RelationalOp(r) => {
                 let side = r
@@ -356,10 +845,15 @@ impl SmtProver {
                     {
                         Ok(format!("(- {inner})"))
                     }
-                    UnaryOp::Neg => wrap(
-                        format!("(- {})", inner),
-                        int_type(&u.expr, type_of).or(expected),
-                    ),
+                    UnaryOp::Neg => {
+                        let exact = format!("(- {inner})");
+                        match int_type(&u.expr, type_of).or(expected) {
+                            // A program cannot negate a usize. The pointer checker does, for
+                            // the offset of `sub(p, n)`, and it means the exact value.
+                            Some(ElementType::USize) => Ok(exact),
+                            ty => wrap(exact, ty),
+                        }
+                    }
                     UnaryOp::Try => Err("the `?` operator".to_string()),
                 }
             }
@@ -367,19 +861,57 @@ impl SmtProver {
             // in SMT, so it cannot be the name of a variable: `p_x` was both.
             Expr::MemberAccess(m) => {
                 let base = self.lower_expr(&m.base, type_of, None, None)?;
-                let want = want.or(type_of(expr).map(|_| Sort::Int));
-                self.name(&format!("{}.{}", base.replace('|', ""), m.member), want)
+                let ty = type_of(expr);
+                let want = want.or(ty.as_ref().map(|_| Sort::Int));
+                let name = self.name(&format!("{}.{}", base.replace('|', ""), m.member), want)?;
+                self.add_range(&name, ty);
+                if self.program_names.contains(&base) {
+                    self.program_names.insert(name.clone());
+                }
+                Ok(name)
             }
-            Expr::IndexAccess(i) => {
-                let base = self.lower_expr(&i.base, type_of, None, None)?;
-                let index = self.lower_expr(&i.index, type_of, None, Some(Sort::Int))?;
+            Expr::IndexAccess(_) => {
+                // `a[i][j]` is the element `(i, j)` of `a`, so the row `a[i]` gets no name.
+                let mut indexes = Vec::new();
+                let mut base = expr;
+                while let Expr::IndexAccess(i) = base {
+                    indexes.push(&*i.index);
+                    base = &i.base;
+                }
+                let base = self.lower_expr(base, type_of, None, None)?;
+                let index = indexes
+                    .into_iter()
+                    .rev()
+                    .map(|i| {
+                        let smt = self.lower_expr(i, type_of, None, Some(Sort::Int))?;
+                        if let Some(form) = crate::hir::check::range_quantifiers::linear_form(i) {
+                            self.index_forms.entry(smt.clone()).or_insert(form);
+                        }
+                        Ok(smt)
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
                 // For now, treat array indexing as a flattened variable (e.g. a_0).
                 // Full theory of arrays would require (select a 0).
-                let want = want.or(type_of(expr).map(|_| Sort::Int));
-                self.name(
-                    &format!("{}[{}]", base.replace('|', ""), index.replace('|', "")),
-                    want,
-                )
+                let ty = type_of(expr);
+                let want = want.or(ty.as_ref().map(|_| Sort::Int));
+                let place: String =
+                    index.iter().map(|i| format!("[{}]", i.replace('|', ""))).collect();
+                let name = self.name(&format!("{}{place}", base.replace('|', "")), want)?;
+                self.add_range(&name, ty);
+                if self.program_names.contains(&base)
+                    && index
+                        .iter()
+                        .all(|i| self.program_names.contains(i) || is_decimal_digits(i))
+                {
+                    self.program_names.insert(name.clone());
+                }
+                // The elements of one base have one sort, as `equal_index_facts` compares them.
+                let elements = self.elements.entry(base).or_default();
+                if let Some(other) = elements.values().next().filter(|o| **o != name) {
+                    self.same_sort.push((name.clone(), other.clone()));
+                }
+                elements.insert(index, name.clone());
+                Ok(name)
             }
             Expr::Topology(t) => {
                 let name = match &t.top {
@@ -422,10 +954,7 @@ impl SmtProver {
             }
             Expr::EnumVariant(e) => {
                 expect(want, Sort::Int)?;
-                self.name(
-                    &format!("{}_{}", e.enum_name, e.variant_name),
-                    Some(Sort::Int),
-                )
+                self.name(&format!("{}_{}", e.ty(), e.variant_name), Some(Sort::Int))
             }
             Expr::AsCast(c) => {
                 let (from, to) = cast_int_types(c, type_of)
@@ -433,24 +962,219 @@ impl SmtProver {
                 expect(want, Sort::Int)?;
                 let value =
                     self.lower_expr(&c.expr, type_of, Some(from.clone()), Some(Sort::Int))?;
+                // The value of a call is `$call_N as T`, and it is a value of the return type `T`.
+                if matches!(&*c.expr, Expr::Identifier(id) if id.name.starts_with("$call_")) {
+                    self.add_range(&value, Some((from.clone(), true)));
+                }
+                // A constant that `to` holds keeps its value: `3i64 as usize` is 3.
+                if smt_integer(&value).is_some_and(|v| type_holds(&to, v)) {
+                    return Ok(value);
+                }
                 if keeps_every_value(&from, &to) {
                     Ok(value)
                 } else if to == ElementType::USize {
                     // A cast to usize stops the program on a value out of range, so that cast has
                     // no value. Like a remainder by zero, it becomes a name with no facts.
                     let (lo, hi) = int_range(&to).expect("the range of usize");
-                    let undefined = self.name(
-                        &format!("cast.undefined.{}", self.declarations.len()),
-                        Some(Sort::Int),
-                    )?;
+                    let undefined = self.undefined_value("cast", &value)?;
                     Ok(format!("(ite (<= {lo} {value} {hi}) {value} {undefined})"))
                 } else {
                     wrap(value, Some(to))
                 }
             }
+            Expr::FunctionCall(c) if c.name.starts_with(FUNCTION_PREFIX) => {
+                expect(want, Sort::Int)?;
+                let mut args = Vec::new();
+                for a in &c.args {
+                    let ty = type_of(a).map(|(t, _)| t);
+                    args.push(self.lower_expr(a, type_of, ty, Some(Sort::Int))?);
+                }
+                let f = format!("|{}|", c.name.replace('|', ""));
+                // A function with no parameters is a name.
+                if args.is_empty() {
+                    return Ok(f);
+                }
+                Ok(format!("({f} {})", args.join(" ")))
+            }
+            Expr::FunctionCall(c)
+                if matches!(
+                    c.name.as_ref(),
+                    "$all" | "$any" | crate::hir::check::range_quantifiers::WRITTEN_OUT
+                ) =>
+            {
+                Err(
+                    "`range(a, b).all(..)` or `.any(..)` under `||` or `!`, which the prover reads \
+                     only as a whole fact or goal, or under `&&`"
+                        .to_string(),
+                )
+            }
+            Expr::MethodCall(m) if matches!(m.method_name.as_ref(), "all" | "any") => Err(format!(
+                "`.{}(..)`, which the prover reads only as `range(a, b).{}(..)` with constant \
+                 `a` and `b`, and at most {} numbers in all",
+                m.method_name,
+                m.method_name,
+                crate::hir::check::range_quantifiers::MAX_RANGE_FACTS
+            )),
             _ => Err(format!("a `{}` expression", kind_name(expr))),
         }
     }
+}
+
+/// The function and its number of parameters, when `fact` is `$call_N == f(..)` for a function `f`
+/// of the solver.
+fn application_fact(fact: &Expr) -> Option<(String, usize)> {
+    let Expr::RelationalOp(r) = fact else {
+        return None;
+    };
+    let Expr::AsCast(c) = &*r.rhs else {
+        return None;
+    };
+    match &*c.expr {
+        Expr::FunctionCall(f)
+            if r.op == RelationalOp::Eq && f.name.starts_with(FUNCTION_PREFIX) =>
+        {
+            Some((format!("|{}|", f.name.replace('|', "")), f.args.len()))
+        }
+        _ => None,
+    }
+}
+
+/// The prefixes of the names that vxc makes from a counter, such as `$end_3` for the end of a
+/// `for` range, or `cast.undefined.7` for the value of a cast that does not fit. One question that a
+/// function asks in two places can have other numbers in each.
+const NUMBERED_NAMES: &[&str] = &[
+    "$end_",
+    "$exit_",
+    "$body_",
+    "$call_",
+    "$old_",
+    "$witness_",
+    "$gone_",
+    "discarded.",
+    "overflow.undefined.",
+    "quotient.undefined.",
+    "remainder.undefined.",
+    "shift.undefined.",
+    "cast.undefined.",
+    "bits.undefined.",
+];
+
+/// The prefix of `name`, a symbol such as `|$end_3|`, when it is a prefix of `NUMBERED_NAMES`
+/// followed by a number.
+fn numbered_prefix(name: &str) -> Option<&'static str> {
+    let inner = name.strip_prefix('|')?.strip_suffix('|')?;
+    NUMBERED_NAMES.iter().copied().find(|p| {
+        inner
+            .strip_prefix(p)
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+/// `(= x y)` for each two indexes of `i` and `j` with different texts: `i` and `j` read one
+/// element when these hold. `None` when two of them are different constants, which are never equal.
+fn same_indexes(i: &[String], j: &[String]) -> Option<Vec<String>> {
+    let mut same = Vec::new();
+    for (x, y) in i.iter().zip(j).filter(|(x, y)| x != y) {
+        if smt_constant_magnitude(x).is_some() && smt_constant_magnitude(y).is_some() {
+            return None;
+        }
+        same.push(format!("(= {x} {y})"));
+    }
+    Some(same)
+}
+
+/// `(x, y)` for the SMT term `(= x y)` of two symbols.
+fn equality_of_two_names(term: &str) -> Option<(&str, &str)> {
+    let sides = term.strip_prefix("(= ")?.strip_suffix(')')?;
+    match quoted_symbols(sides)[..] {
+        [x, y] if sides.len() == x.len() + 1 + y.len() => Some((x, y)),
+        _ => None,
+    }
+}
+
+/// The SMT conjunction of `terms`, which has at least one term.
+fn all_of(mut terms: Vec<String>) -> String {
+    assert!(!terms.is_empty(), "a conjunction of no terms");
+    match terms.len() {
+        1 => terms.remove(0),
+        _ => format!("(and {})", terms.join(" ")),
+    }
+}
+
+/// The symbols `|...|` of an SMT-LIB term, with their bars, in order.
+fn quoted_symbols(text: &str) -> Vec<&str> {
+    let mut symbols = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find('|') {
+        let Some(len) = rest[start + 1..].find('|') else {
+            break;
+        };
+        symbols.push(&rest[start..start + len + 2]);
+        rest = &rest[start + len + 2..];
+    }
+    symbols
+}
+
+/// New names for the numbered names of a query. The names of each prefix count from 0, in the order
+/// in which the assertions first use them, and then in the order of the declarations. So one
+/// question has one text, and one key in the cache of the solver, wherever a function asks it.
+fn renumbering(
+    declarations: &std::collections::BTreeSet<String>,
+    assertions: &[String],
+) -> std::collections::HashMap<String, String> {
+    let mut names = std::collections::HashMap::new();
+    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let used = assertions.iter().flat_map(|a| quoted_symbols(a));
+    for name in used.chain(declarations.iter().map(String::as_str)) {
+        if names.contains_key(name) {
+            continue;
+        }
+        if let Some(prefix) = numbered_prefix(name) {
+            let count = counts.entry(prefix).or_insert(0);
+            names.insert(name.to_string(), format!("|{prefix}{count}|"));
+            *count += 1;
+        }
+    }
+    names
+}
+
+/// `text` with each symbol of `names` replaced by its new name.
+fn rename(text: &str, names: &std::collections::HashMap<String, String>) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('|') {
+        let Some(len) = rest[start + 1..].find('|') else {
+            break;
+        };
+        let symbol = &rest[start..start + len + 2];
+        out.push_str(&rest[..start]);
+        out.push_str(names.get(symbol).map_or(symbol, String::as_str));
+        rest = &rest[start + len + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The name of `id` in a query: `x@3` for the local 3, so that two locals of one name are two
+/// names. A name that is not a local keeps its text.
+pub(crate) fn solver_name(id: &IdentifierExpr) -> String {
+    let name = id.name.replace('.', "_");
+    match id.local {
+        Some(local) => format!("{name}@{}", local.0),
+        None => name,
+    }
+}
+
+/// `name` as the program writes it: `p.x` for `p@3.x`.
+fn program_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut rest = name;
+    while let Some(at) = rest.find('@') {
+        out.push_str(&rest[..at]);
+        rest = rest[at + 1..].trim_start_matches(|c: char| c.is_ascii_digit());
+    }
+    out.push_str(rest);
+    out
 }
 
 fn is_bool_literal(name: &str) -> bool {
@@ -485,6 +1209,199 @@ fn static_sort(e: &Expr, type_of: IntTypeOf) -> Option<Sort> {
     }
 }
 
+/// z3 answers `script`: whether its assertions have a solution. An error before z3 answers is
+/// the outer error, and an answer that is neither `sat` nor `unsat` is the inner one.
+type Asked = Result<(String, Result<bool, String>), ProveError>;
+
+/// Sends `script` to a new z3 process. Returns `script` and the answer of z3.
+fn prove_with_z3(script: &str) -> Asked {
+    let (output, success) = run_z3(script)?;
+    let answer = solver_result(&output, success);
+    Ok((script.to_string(), answer))
+}
+
+/// The values that z3 finds for the names of `body`, the query that it answered `sat` as
+/// `z3_script`, in the form of a reply to `get-value`. `None` when vxc cannot read the query, or
+/// the values do not pass its check: it can read a term in another way than z3, as a remainder
+/// by 0.
+fn z3_values(z3_script: &str, logic: &str, body: &str) -> Result<Option<String>, ProveError> {
+    let Ok(query) = crate::hir::smt_check::Query::parse(&format!("{}{body}", vx_preamble(logic)))
+    else {
+        return Ok(None);
+    };
+    let names = query.value_terms();
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let (output, _) = run_z3(&format!("{z3_script}(get-value ({}))\n", names.join(" ")))?;
+    let Some(get_value) = output.strip_prefix("sat\n") else {
+        return Ok(None);
+    };
+    Ok(query
+        .check_values(get_value)
+        .is_ok()
+        .then(|| get_value.to_string()))
+}
+
+/// Sends `script` to a new z3 process. Returns what z3 wrote, and whether it ended without an
+/// error.
+fn run_z3(script: &str) -> Result<(String, bool), ProveError> {
+    let mut child = match Command::new("z3")
+        .arg("-in")
+        .arg("-smt2")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Used to return Ok(false) -- UNSAT -- so the proof "trivially succeeded" and
+            // compilation continued. That made a missing solver indistinguishable from a
+            // discharged obligation. These prover callers do not read VX_ALLOW_UNVERIFIED,
+            // so the message must not advertise that escape hatch.
+            return Err(ProveError::NoSolver(
+                crate::hir::solver::prover_missing_message(&e.to_string()),
+            ));
+        }
+        Err(e) => return Err(ProveError::NoSolver(format!("Failed to spawn z3: {}", e))),
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(script.as_bytes())
+            .map_err(|e| ProveError::NoAnswer(e.to_string()))?;
+    }
+
+    let output = child
+        .wait_with_output()
+        .map_err(|e| ProveError::NoAnswer(e.to_string()))?;
+    let result_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    // Each name has its sort and each term is well formed, so z3 rejects nothing. A rejected
+    // fact would be left out without a word.
+    assert!(
+        !result_str.contains("(error"),
+        "z3 rejected part of a query of the prover. This is a bug in the compiler.\n\
+         The query:\n{script}\nThe answer of z3:\n{result_str}"
+    );
+    Ok((result_str, output.status.success()))
+}
+
+/// The most work the solver written in Vx may do on one query of the logic `logic`. A step is a
+/// conflict or a propagation of the SAT solver, a pivot, a branch or a cut of simplex, or a
+/// lemma of a product. It counts steps, not seconds, so the answer is the same on every machine.
+/// In a run of the test suite, each linear query (QF_LIA) needed at most 923 steps, and each
+/// nonlinear one (QF_NIA) that the solver answered at most 9834. A bit-vector query (QF_BV) counts
+/// each propagation on the bits of each value. A shift of a 32-bit value by a variable needed more
+/// than 100,000 steps, and took 0.12 s with 1,000,000.
+fn vx_step_limit(logic: &str) -> u64 {
+    match logic {
+        "QF_NIA" | "QF_UFNIA" => 20_000,
+        "QF_BV" => 1_000_000,
+        _ => 10_000,
+    }
+}
+
+/// The commands before the assertions of a query to the solver written in Vx, with the logic
+/// `logic`.
+fn vx_preamble(logic: &str) -> String {
+    format!(
+        "(set-option :produce-proofs true)\n(set-option :rlimit {})\n(set-logic {logic})\n",
+        vx_step_limit(logic)
+    )
+}
+
+/// Sends the declarations and assertions of `body` to a new session of the solver written in
+/// Vx, and checks its answer (`vx_solver::Session::check`). Returns the query, the answer after
+/// the check or why the check did not pass, and the steps of the search.
+fn ask_vx(
+    logic: &str,
+    body: &str,
+) -> Result<(String, Result<crate::hir::vx_solver::Answer, String>, u64), ProveError> {
+    use crate::hir::vx_solver::Session;
+    let mut session = Session::open()
+        .map_err(|e| ProveError::NoSolver(crate::hir::solver::prover_vx_missing_message(&e)))?;
+    let preamble = vx_preamble(logic);
+    let reply = session.run(&preamble);
+    if !reply.is_empty() {
+        return Err(ProveError::NoAnswer(format!(
+            "the solver written in Vx did not take the preamble: {reply}"
+        )));
+    }
+    let script = format!("{preamble}{body}(check-sat)\n");
+    let answer = session.check(&preamble, body);
+    Ok((script, answer, session.steps()))
+}
+
+/// The query that a solver answered, its answer, and the steps of the solver written in Vx: `None`
+/// for z3. The answer is `None` for `unsat`, and for `sat` the reply to `get-value`: empty for z3.
+type AskedWithSteps = Result<(String, Result<Option<String>, String>, Option<u64>), ProveError>;
+
+/// `ask_vx`, with an answer of `unknown` as an error.
+fn prove_with_vx(logic: &str, body: &str) -> AskedWithSteps {
+    use crate::hir::vx_solver::Answer;
+    let (script, answer, steps) = ask_vx(logic, body)?;
+    let answer = match answer {
+        Ok(Answer::Sat(values)) => Ok(Some(values)),
+        Ok(Answer::Unsat) => Ok(None),
+        Ok(Answer::Unknown) => Err(format!(
+            "the solver written in Vx found neither a proof nor a counterexample. It may have \
+             reached its limit of {} steps",
+            vx_step_limit(logic)
+        )),
+        Err(e) => Err(e),
+    };
+    Ok((script, answer, Some(steps)))
+}
+
+/// With `VX_SOLVER_QUERIES=<folder>`, `prove` writes each query to `<folder>/<hash>.smt2`, with
+/// the answer of the solver. It also adds a line to `<folder>/calls.txt` for each call: the hash,
+/// the answer and the microseconds that the solver took, and for the solver written in Vx its
+/// steps. A query that a worker answered before takes 0 steps. With `VX_SOLVER=both`, the line has
+/// the answer of z3 and its microseconds, and then the answer, the microseconds and the steps of
+/// the solver written in Vx. The answer of the solver written in Vx is `rejected` when it did not
+/// pass the check of vxc.
+fn save_query(
+    folder: &std::path::Path,
+    script: &str,
+    status: &str,
+    time: std::time::Duration,
+    steps: Option<u64>,
+    vx_call: Option<(&str, std::time::Duration, u64)>,
+) {
+    let fail = |e: std::io::Error| -> ! {
+        panic!(
+            "{QUERIES_FOLDER}: cannot write to {}: {e}",
+            folder.display()
+        )
+    };
+    std::fs::create_dir_all(folder).unwrap_or_else(|e| fail(e));
+    let hash = format!("{:016x}", fnv1a(script.as_bytes()));
+    // Two workers can write the same query. Each writes a file of its own and renames it, so no
+    // worker reads or writes a part of the file of another worker.
+    let thread = format!("{:?}", std::thread::current().id());
+    let thread: String = thread.chars().filter(char::is_ascii_digit).collect();
+    let part = folder.join(format!(".{hash}.{}.{thread}", std::process::id()));
+    std::fs::write(&part, format!("(set-info :status {status})\n{script}"))
+        .unwrap_or_else(|e| fail(e));
+    std::fs::rename(&part, folder.join(format!("{hash}.smt2"))).unwrap_or_else(|e| fail(e));
+    // One write of one short line to a file opened to append: lines of two workers do not mix.
+    let steps = steps.map(|n| format!(" {n}")).unwrap_or_default();
+    let vx = match vx_call {
+        Some((vx_status, vx_time, vx_steps)) => {
+            format!(" {vx_status} {} {vx_steps}", vx_time.as_micros())
+        }
+        None => String::new(),
+    };
+    let line = format!("{hash} {status} {}{steps}{vx}\n", time.as_micros());
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(folder.join("calls.txt"))
+        .and_then(|mut f| f.write_all(line.as_bytes()))
+        .unwrap_or_else(|e| fail(e));
+}
+
 /// The answer of z3 is its last line.
 fn solver_result(result: &str, successful_exit: bool) -> Result<bool, String> {
     match result.lines().next_back().unwrap_or("").trim() {
@@ -499,6 +1416,37 @@ fn solver_result(result: &str, successful_exit: bool) -> Result<bool, String> {
     }
 }
 
+/// The value of `smt` when it is an integer constant, `5` or `(- 5)`.
+fn smt_integer(smt: &str) -> Option<i128> {
+    match smt.strip_prefix("(- ").and_then(|s| s.strip_suffix(')')) {
+        Some(digits) if is_decimal_digits(digits) => digits.parse::<i128>().ok()?.checked_neg(),
+        _ if is_decimal_digits(smt) => smt.parse().ok(),
+        _ => None,
+    }
+}
+
+/// `value` as an SMT term.
+fn smt_number(value: i128) -> String {
+    match value < 0 {
+        true => format!("(- {})", value.unsigned_abs()),
+        false => value.to_string(),
+    }
+}
+
+/// Whether the integer type `ty` holds `value`. A `usize` holds 0 to `i64::MAX`.
+fn type_holds(ty: &ElementType, value: i128) -> bool {
+    let Some(bits) = ty.int_bits().filter(|_| *ty != ElementType::Bool) else {
+        return false;
+    };
+    match ty {
+        ElementType::USize => (0..=i128::from(i64::MAX)).contains(&value),
+        t if t.is_signed_int() => {
+            bits >= 128 || (-(1i128 << (bits - 1))..1i128 << (bits - 1)).contains(&value)
+        }
+        _ => value >= 0 && (bits >= 127 || value < 1i128 << bits),
+    }
+}
+
 /// The digits of `smt` when it is an integer constant, `5` or `(- 5)`, and `None` otherwise.
 fn smt_constant_magnitude(smt: &str) -> Option<&str> {
     let digits = smt
@@ -506,6 +1454,36 @@ fn smt_constant_magnitude(smt: &str) -> Option<&str> {
         .and_then(|s| s.strip_suffix(')'))
         .unwrap_or(smt);
     (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then_some(digits)
+}
+
+/// When `smt` is a constant that keeps the low bits of the other side of a `&`, how many bits it
+/// keeps: `Some(k)` for `2^k - 1`, and `None` for `-1`, which keeps each bit.
+fn low_bit_mask(smt: &str) -> Option<Option<u32>> {
+    if smt == "(- 1)" {
+        return Some(None);
+    }
+    if !is_decimal_digits(smt) {
+        return None;
+    }
+    let next = num_bigint::BigUint::parse_bytes(smt.as_bytes(), 10)? + 1u32;
+    let k = next.trailing_zeros().expect("a number above 0");
+    (next.count_ones() == 1).then_some(Some(k as u32))
+}
+
+/// The SMT text of `e` when it is an integer literal, as `lower_expr` writes it: `5` or `(- 5)`.
+fn integer_literal(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Number(n) => match n.value.strip_prefix('-') {
+            Some(d) if is_decimal_digits(d) => Some(format!("(- {d})")),
+            None if is_decimal_digits(&n.value) => Some(n.value.to_string()),
+            _ => None,
+        },
+        Expr::UnaryOp(u) if u.op == UnaryOp::Neg => match &*u.expr {
+            Expr::Number(n) if is_decimal_digits(&n.value) => Some(format!("(- {})", n.value)),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Recover an expression's own type without borrowing a comparison's operand type.
@@ -540,7 +1518,7 @@ pub(crate) fn int_type(e: &Expr, type_of: IntTypeOf) -> Option<ElementType> {
 
 fn untyped_integer_literal(e: &Expr) -> bool {
     match e {
-        Expr::Number(n) => n.ty.is_none() && n.value.parse::<u128>().is_ok(),
+        Expr::Number(n) => n.ty.is_none() && is_decimal_digits(&n.value),
         Expr::UnaryOp(u) if u.op == UnaryOp::Neg => untyped_integer_literal(&u.expr),
         _ => false,
     }
@@ -584,11 +1562,16 @@ pub(crate) fn with_integer_context(
     expected: Option<ElementType>,
     type_of: IntTypeOf,
 ) -> Expr {
+    // Each node is built from its typed children. A clone of the node before the children are
+    // typed would copy the whole tree under it at each level, and take quadratic time on a long
+    // `||`.
     fn typed(e: &Expr, expected: Option<ElementType>, type_of: IntTypeOf) -> Expr {
-        let mut result = e.clone();
-        match &mut result {
+        let child = |c: &Expr, ty| Box::new(typed(c, ty, type_of));
+        match e {
             Expr::Number(n) if n.ty.is_none() && untyped_integer_literal(e) => {
+                let mut n = n.clone();
                 n.ty = expected.or_else(|| literal_default_type(e));
+                Expr::Number(n)
             }
             Expr::BinaryOp(b) => {
                 let own = int_type(e, type_of);
@@ -597,11 +1580,16 @@ pub(crate) fn with_integer_context(
                         .then(|| expected.clone().or_else(|| literal_default_type(e)))
                         .flatten()
                 });
-                b.operand_ty = ty.clone();
-                let child_context =
-                    ty.or_else(|| (b.op != BinaryOp::Rem).then_some(expected).flatten());
-                *b.lhs = typed(&b.lhs, child_context.clone(), type_of);
-                *b.rhs = typed(&b.rhs, child_context, type_of);
+                let child_context = ty
+                    .clone()
+                    .or_else(|| (!is_division(&b.op)).then_some(expected).flatten());
+                Expr::BinaryOp(BinaryOpExpr {
+                    lhs: child(&b.lhs, child_context.clone()),
+                    op: b.op.clone(),
+                    rhs: child(&b.rhs, child_context),
+                    span: b.span,
+                    operand_ty: ty,
+                })
             }
             Expr::RelationalOp(r) => {
                 let ty = r
@@ -611,39 +1599,56 @@ pub(crate) fn with_integer_context(
                     .or_else(|| int_type(&r.rhs, type_of))
                     .or_else(|| literal_default_type(&r.lhs))
                     .or_else(|| literal_default_type(&r.rhs));
-                *r.lhs = typed(&r.lhs, ty.clone(), type_of);
-                *r.rhs = typed(&r.rhs, ty, type_of);
+                Expr::RelationalOp(RelationalOpExpr {
+                    lhs: child(&r.lhs, ty.clone()),
+                    op: r.op.clone(),
+                    rhs: child(&r.rhs, ty),
+                    span: r.span,
+                    operand_ty: r.operand_ty.clone(),
+                })
             }
-            Expr::LogicalOp(l) => {
-                *l.lhs = typed(&l.lhs, None, type_of);
-                *l.rhs = typed(&l.rhs, None, type_of);
-            }
-            Expr::UnaryOp(u) => {
-                *u.expr = typed(
-                    &u.expr,
-                    if u.op == UnaryOp::Neg { expected } else { None },
-                    type_of,
-                );
-            }
+            Expr::LogicalOp(l) => Expr::LogicalOp(LogicalOpExpr {
+                lhs: child(&l.lhs, None),
+                op: l.op.clone(),
+                rhs: child(&l.rhs, None),
+                span: l.span,
+            }),
+            Expr::UnaryOp(u) => Expr::UnaryOp(UnaryOpExpr {
+                op: u.op.clone(),
+                expr: child(&u.expr, if u.op == UnaryOp::Neg { expected } else { None }),
+                span: u.span,
+            }),
             Expr::AsCast(c) => {
                 // A cast's destination is not the context of its source expression.
-                *c.expr = typed(&c.expr, None, type_of);
-                if c.source_ty.is_none() {
-                    c.source_ty = int_type(&c.expr, type_of).map(Type::Scalar);
-                }
+                let expr = child(&c.expr, None);
+                let source_ty = c
+                    .source_ty
+                    .clone()
+                    .or_else(|| int_type(&expr, type_of).map(Type::Scalar));
+                Expr::AsCast(AsCastExpr {
+                    expr,
+                    target_ty: c.target_ty.clone(),
+                    source_ty,
+                    span: c.span,
+                })
             }
             // Calls receive argument context from their declared parameters during abstraction.
-            _ => {}
+            _ => e.clone(),
         }
-        result
     }
     typed(e, expected, type_of)
+}
+
+/// Whether `op` is `/` or `%`. The signedness of each depends on its own operand type, and each
+/// has no value for a divisor of 0.
+fn is_division(op: &BinaryOp) -> bool {
+    matches!(op, BinaryOp::Div | BinaryOp::Rem)
 }
 
 /// Preserve context for older arithmetic facts whose local variables left scope.
 fn arithmetic_context_type(e: &Expr, type_of: IntTypeOf) -> Option<ElementType> {
     match e {
-        Expr::BinaryOp(b) if b.op != BinaryOp::Rem => b
+        Expr::BinaryOp(b) if !is_division(&b.op) => b
             .operand_ty
             .clone()
             .or_else(|| arithmetic_context_type(&b.lhs, type_of))
@@ -700,11 +1705,27 @@ pub fn without_borrow(e: &Expr) -> &Expr {
 
 /// `2^bits`, in decimal.
 fn pow2(bits: u32) -> String {
-    match bits {
-        0..=127 => (1u128 << bits).to_string(),
-        128 => "340282366920938463463374607431768211456".to_string(),
-        _ => panic!("no integer type is wider than 128 bits"),
-    }
+    assert!(bits <= 256, "no integer type is wider than 256 bits");
+    (num_bigint::BigUint::from(1u32) << bits).to_string()
+}
+
+/// Whether `text` is a whole number with no sign, such as `42`: the text of an integer literal.
+fn is_decimal_digits(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// The smallest and largest value of an integer type, as numbers. `None` for a type that is not an
+/// integer, and for one wider than `i128` holds.
+fn int_bounds(ty: &ElementType) -> Option<(i128, i128)> {
+    let bits = ty.int_bits().filter(|_| *ty != ElementType::Bool)?;
+    Some(match ty {
+        ElementType::USize => (0, (1i128 << 63) - 1),
+        t if t.is_signed_int() && bits <= 127 => {
+            (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1)
+        }
+        _ if bits <= 126 => (0, (1i128 << bits) - 1),
+        _ => return None,
+    })
 }
 
 /// The smallest and largest value of an integer type, as SMT terms. `usize` holds 0 to
@@ -722,14 +1743,18 @@ fn int_range(ty: &ElementType) -> Option<(String, String)> {
     })
 }
 
-/// `exact`, an integer `+`, `-`, `*` or negation, with the result the machine gives. It wraps at
-/// the width of the type. A `usize` result is exact: an overflow there stops the program. A float
-/// stays as it is. `None` means the type is not known, and the prover cannot model the operation.
+/// `exact`, an integer `+`, `-`, `*` or negation, wrapped at the width of the type, as the machine
+/// does for each integer type but `usize`. A float stays as it is. `None` means the type is not
+/// known, and the prover cannot model the operation.
 fn wrap(exact: String, ty: Option<ElementType>) -> Result<String, String> {
     let Some(ty) = ty else {
         return Err("an operation whose integer type is not known".to_string());
     };
-    if ty.is_float() || ty == ElementType::USize {
+    assert!(
+        ty != ElementType::USize,
+        "a usize operation does not wrap: it stops the program on overflow"
+    );
+    if ty.is_float() {
         return Ok(exact);
     }
     let Some(bits) = ty.int_bits().filter(|_| ty != ElementType::Bool) else {
@@ -744,20 +1769,26 @@ fn wrap(exact: String, ty: Option<ElementType>) -> Result<String, String> {
     }
 }
 
-/// Whether the prover can model `e`: names, numbers, `+`, `-`, `*`, `%`, comparisons, `&&`, `||`, `!`,
-/// negation, field and element reads of those, integer casts, and calls with such
-/// arguments, or references to them, whose results are known through the callee's `ensures`.
+/// Whether the prover can model `e`: names, numbers, `+`, `-`, `*`, `/`, `%`, a shift by a literal,
+/// a `&` with a literal `2^k - 1` or `-1`, comparisons, `&&`, `||`, `!`, negation, field and
+/// element reads of those, integer casts, and calls with such arguments, or references to them,
+/// whose results are known through the callee's `ensures`.
 pub fn is_modelled(e: &Expr) -> bool {
     match e {
         Expr::Number(_) | Expr::Identifier(_) => true,
         Expr::FunctionCall(c) => c.args.iter().all(|a| is_modelled(without_borrow(a))),
         Expr::AsCast(c) => can_model_integer_cast(c) && is_modelled(&c.expr),
         Expr::BinaryOp(b) => {
-            matches!(
-                b.op,
-                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Rem
-            ) && is_modelled(&b.lhs)
-                && is_modelled(&b.rhs)
+            let mask = |e: &Expr| integer_literal(e).is_some_and(|c| low_bit_mask(&c).is_some());
+            let modelled = match b.op {
+                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
+                    true
+                }
+                BinaryOp::Shl | BinaryOp::Shr => integer_literal(&b.rhs).is_some(),
+                BinaryOp::BitAnd => mask(&b.lhs) || mask(&b.rhs),
+                _ => false,
+            };
+            modelled && is_modelled(&b.lhs) && is_modelled(&b.rhs)
         }
         Expr::RelationalOp(r) => is_modelled(&r.lhs) && is_modelled(&r.rhs),
         Expr::LogicalOp(l) => is_modelled(&l.lhs) && is_modelled(&l.rhs),
@@ -769,66 +1800,153 @@ pub fn is_modelled(e: &Expr) -> bool {
 }
 
 /// `e` with each name in `names` replaced by its expression: a callee's `requires` with the call's
-/// arguments in place of the parameters. Only the kinds of expression `is_modelled` accepts are
-/// walked; anything else is left as it is.
+/// arguments in place of the parameters. The kinds of expression `is_modelled` accepts are
+/// walked, and so are method calls such as `v.len()`. Anything else is left as it is.
 pub fn substitute_names(
     e: &Expr,
     names: &std::collections::HashMap<crate::symbol::Symbol, Expr>,
 ) -> Expr {
-    let sub = |x: &Expr| Box::new(substitute_names(x, names));
+    substitute_by(e, &|id| names.get(&id.name).cloned())
+}
+
+/// A variable that a fact names: a name, and the local that it is. A `Var` with no local is
+/// each variable of its name, as a parameter in the contract of a callee is.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct Var {
+    pub name: crate::symbol::Symbol,
+    pub local: Option<LocalId>,
+}
+
+impl Var {
+    pub(crate) fn of(id: &IdentifierExpr) -> Var {
+        Var {
+            name: id.name.clone(),
+            local: id.local,
+        }
+    }
+
+    /// Whether `other`, a variable that a fact names, is this variable.
+    pub(crate) fn is(&self, other: &Var) -> bool {
+        other.name == self.name && (self.local.is_none() || other.local == self.local)
+    }
+
+    pub(crate) fn names(&self, id: &IdentifierExpr) -> bool {
+        id.name == self.name && (self.local.is_none() || id.local == self.local)
+    }
+}
+
+/// `e` with the expression of each variable of `vars` in place of the variable.
+pub(crate) fn substitute_vars(e: &Expr, vars: &[(Var, Expr)]) -> Expr {
+    substitute_by(e, &|id| {
+        (vars.iter())
+            .find(|(v, _)| v.names(id))
+            .map(|(_, with)| with.clone())
+    })
+}
+
+/// `e` with `with(id)` in place of each name `id` for which it gives an expression.
+fn substitute_by(e: &Expr, with: &dyn Fn(&IdentifierExpr) -> Option<Expr>) -> Expr {
+    let sub = |x: &Expr| Box::new(substitute_by(x, with));
+    // Each expression is built from its new parts. A clone of the expression first would copy
+    // its whole subtree at every level.
     match e {
-        Expr::Identifier(id) => names.get(&id.name).cloned().unwrap_or_else(|| e.clone()),
-        Expr::BinaryOp(b) => {
-            let mut b = b.clone();
-            b.lhs = sub(&b.lhs);
-            b.rhs = sub(&b.rhs);
-            Expr::BinaryOp(b)
-        }
-        Expr::RelationalOp(r) => {
-            let mut r = r.clone();
-            r.lhs = sub(&r.lhs);
-            r.rhs = sub(&r.rhs);
-            Expr::RelationalOp(r)
-        }
-        Expr::LogicalOp(l) => {
-            let mut l = l.clone();
-            l.lhs = sub(&l.lhs);
-            l.rhs = sub(&l.rhs);
-            Expr::LogicalOp(l)
-        }
-        Expr::UnaryOp(u) => {
-            let mut u = u.clone();
-            u.expr = sub(&u.expr);
-            Expr::UnaryOp(u)
-        }
-        Expr::MemberAccess(m) => {
-            let mut m = m.clone();
-            m.base = sub(&m.base);
-            Expr::MemberAccess(m)
-        }
-        Expr::IndexAccess(i) => {
-            let mut i = i.clone();
-            i.base = sub(&i.base);
-            i.index = sub(&i.index);
-            Expr::IndexAccess(i)
-        }
-        Expr::AsCast(c) => {
-            let mut c = c.clone();
-            c.expr = sub(&c.expr);
-            Expr::AsCast(c)
-        }
-        Expr::FunctionCall(c) => {
-            let mut c = c.clone();
-            c.args = c.args.iter().map(|a| *sub(a)).collect();
-            Expr::FunctionCall(c)
-        }
-        Expr::Borrow(b) => {
-            let mut b = b.clone();
-            b.expr = sub(&b.expr);
-            Expr::Borrow(b)
-        }
+        Expr::Identifier(id) => with(id).unwrap_or_else(|| e.clone()),
+        Expr::BinaryOp(b) => Expr::BinaryOp(BinaryOpExpr {
+            lhs: sub(&b.lhs),
+            op: b.op.clone(),
+            rhs: sub(&b.rhs),
+            span: b.span,
+            operand_ty: b.operand_ty.clone(),
+        }),
+        Expr::RelationalOp(r) => Expr::RelationalOp(RelationalOpExpr {
+            lhs: sub(&r.lhs),
+            op: r.op.clone(),
+            rhs: sub(&r.rhs),
+            span: r.span,
+            operand_ty: r.operand_ty.clone(),
+        }),
+        Expr::LogicalOp(l) => Expr::LogicalOp(LogicalOpExpr {
+            lhs: sub(&l.lhs),
+            op: l.op.clone(),
+            rhs: sub(&l.rhs),
+            span: l.span,
+        }),
+        Expr::UnaryOp(u) => Expr::UnaryOp(UnaryOpExpr {
+            op: u.op.clone(),
+            expr: sub(&u.expr),
+            span: u.span,
+        }),
+        Expr::MemberAccess(m) => Expr::MemberAccess(MemberAccessExpr {
+            base: sub(&m.base),
+            member: m.member.clone(),
+            struct_ty: m.struct_ty.clone(),
+            span: m.span,
+        }),
+        Expr::IndexAccess(i) => Expr::IndexAccess(IndexAccessExpr {
+            base: sub(&i.base),
+            index: sub(&i.index),
+            span: i.span,
+        }),
+        Expr::AsCast(c) => Expr::AsCast(AsCastExpr {
+            expr: sub(&c.expr),
+            target_ty: c.target_ty.clone(),
+            source_ty: c.source_ty.clone(),
+            span: c.span,
+        }),
+        Expr::FunctionCall(c) => Expr::FunctionCall(FunctionCallExpr {
+            owner_type_args: c.owner_type_args.clone(),
+            name: c.name.clone(),
+            type_args: c.type_args.clone(),
+            args: c.args.iter().map(|a| *sub(a)).collect(),
+            span: c.span,
+            by_the_compiler: c.by_the_compiler,
+        }),
+        Expr::Borrow(b) => Expr::Borrow(BorrowExpr {
+            expr: sub(&b.expr),
+            is_mut: b.is_mut,
+            span: b.span,
+        }),
+        Expr::MethodCall(m) => Expr::MethodCall(MethodCallExpr {
+            base: sub(&m.base),
+            method_name: m.method_name.clone(),
+            type_args: m.type_args.clone(),
+            args: m.args.iter().map(|a| *sub(a)).collect(),
+            span: m.span,
+        }),
         _ => e.clone(),
     }
+}
+
+/// `e` without its place in the source, with the type of each literal, operator and cast. Two
+/// expressions with one key have one value. `None` for a kind of expression this does not write.
+pub(crate) fn value_key(e: &Expr) -> Option<String> {
+    Some(match e {
+        Expr::Number(n) => format!("{}:{:?}", n.value, n.ty),
+        Expr::Identifier(id) => id.name.to_string(),
+        Expr::BinaryOp(b) => format!(
+            "({:?} {:?} {} {})",
+            b.op,
+            b.operand_ty,
+            value_key(&b.lhs)?,
+            value_key(&b.rhs)?
+        ),
+        Expr::RelationalOp(r) => format!(
+            "({:?} {:?} {} {})",
+            r.op,
+            r.operand_ty,
+            value_key(&r.lhs)?,
+            value_key(&r.rhs)?
+        ),
+        Expr::LogicalOp(l) => format!("({:?} {} {})", l.op, value_key(&l.lhs)?, value_key(&l.rhs)?),
+        Expr::UnaryOp(u) => format!("({:?} {})", u.op, value_key(&u.expr)?),
+        Expr::AsCast(c) => format!(
+            "(as {:?} {:?} {})",
+            c.target_ty,
+            c.source_ty,
+            value_key(&c.expr)?
+        ),
+        _ => return None,
+    })
 }
 
 /// `e` as Vx source, for the kinds of expression `is_modelled` accepts, or `None` for any other.
@@ -841,10 +1959,18 @@ pub fn to_source(e: &Expr) -> Option<String> {
                 BinaryOp::Add => "+",
                 BinaryOp::Sub => "-",
                 BinaryOp::Mul => "*",
+                BinaryOp::Div => "/",
                 BinaryOp::Rem => "%",
                 _ => return None,
             };
-            format!("{} {op} {}", to_source(&b.lhs)?, to_source(&b.rhs)?)
+            // The operators group from the left, so a right operand at the same level keeps
+            // its parentheses: `a - (b - c)`.
+            let level = binding_level(e);
+            format!(
+                "{} {op} {}",
+                operand_source(&b.lhs, level)?,
+                operand_source(&b.rhs, level + 1)?
+            )
         }
         Expr::RelationalOp(r) => {
             let op = match r.op {
@@ -855,7 +1981,11 @@ pub fn to_source(e: &Expr) -> Option<String> {
                 RelationalOp::Gt => ">",
                 RelationalOp::Ge => ">=",
             };
-            format!("{} {op} {}", to_source(&r.lhs)?, to_source(&r.rhs)?)
+            format!(
+                "{} {op} {}",
+                operand_source(&r.lhs, COMPARISON + 1)?,
+                operand_source(&r.rhs, COMPARISON + 1)?
+            )
         }
         Expr::LogicalOp(l) => {
             let op = match l.op {
@@ -866,13 +1996,69 @@ pub fn to_source(e: &Expr) -> Option<String> {
         }
         Expr::UnaryOp(u) => match u.op {
             UnaryOp::Not => format!("!({})", to_source(&u.expr)?),
-            UnaryOp::Neg => format!("-{}", to_source(&u.expr)?),
-            UnaryOp::Try => format!("{}?", to_source(&u.expr)?),
+            UnaryOp::Neg => {
+                let text = operand_source(&u.expr, UNARY)?;
+                // `--x` is not an expression, so the negation of `-x` or `-1` is `-(-x)`.
+                if text.starts_with('-') {
+                    format!("-({text})")
+                } else {
+                    format!("-{text}")
+                }
+            }
+            UnaryOp::Try => format!("{}?", operand_source(&u.expr, POSTFIX)?),
         },
-        Expr::MemberAccess(m) => format!("{}.{}", to_source(&m.base)?, m.member),
-        Expr::IndexAccess(i) => format!("{}[{}]", to_source(&i.base)?, to_source(&i.index)?),
-        Expr::AsCast(c) => format!("{} as {}", to_source(&c.expr)?, c.target_ty),
+        Expr::MemberAccess(m) => format!("{}.{}", operand_source(&m.base, POSTFIX)?, m.member),
+        Expr::IndexAccess(i) => format!(
+            "{}[{}]",
+            operand_source(&i.base, POSTFIX)?,
+            to_source(&i.index)?
+        ),
+        Expr::AsCast(c) => format!("{} as {}", operand_source(&c.expr, UNARY)?, c.target_ty),
+        Expr::FunctionCall(_) => {
+            let q = crate::hir::check::range_quantifiers::quantifier(e)?;
+            let method = if q.all { "all" } else { "any" };
+            format!(
+                "range({}, {}).{method}(..)",
+                to_source(q.at)?,
+                to_source(q.end)?
+            )
+        }
         _ => return None,
+    })
+}
+
+// How tightly each kind of expression binds, from loosest to tightest, in the order of the
+// parser.
+const LOGICAL: u8 = 1;
+const COMPARISON: u8 = 2;
+const SUM: u8 = 3;
+const PRODUCT: u8 = 4;
+const CAST: u8 = 5;
+const UNARY: u8 = 6;
+const POSTFIX: u8 = 7;
+
+fn binding_level(e: &Expr) -> u8 {
+    match e {
+        Expr::LogicalOp(_) => LOGICAL,
+        Expr::RelationalOp(_) => COMPARISON,
+        Expr::BinaryOp(b) => match b.op {
+            BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => PRODUCT,
+            _ => SUM,
+        },
+        Expr::AsCast(_) => CAST,
+        Expr::UnaryOp(u) if u.op != UnaryOp::Try => UNARY,
+        _ => POSTFIX,
+    }
+}
+
+/// `e` as the operand of an operator that binds at `level`. It is in parentheses when it binds
+/// less tightly, so the quote means what the program wrote: `(a + b) * c`, `-(x as i64)`.
+fn operand_source(e: &Expr, level: u8) -> Option<String> {
+    let text = to_source(e)?;
+    Some(if binding_level(e) < level {
+        format!("({text})")
+    } else {
+        text
     })
 }
 
@@ -917,6 +2103,72 @@ pub fn unreachable_fact() -> Expr {
 mod tests {
     use super::*;
 
+    /// Times each query in the folder `VX_BENCH_QUERIES` as `prove` asks it: z3 in a new process,
+    /// and the solver written in Vx in a new session, with the check of vxc and with no cache.
+    /// Prints one `csv,` line for each query and solver: the file, the logic, the solver, the
+    /// microseconds and the answer. `VX_BENCH_ORDER` gives the order of the two solvers.
+    #[test]
+    #[ignore = "timing of z3 and the solver written in Vx; benchmarks/smt_solver/prover_queries.py runs it"]
+    fn bench_queries_against_z3() {
+        use crate::hir::vx_solver::{Answer, Session};
+        let folder = std::env::var("VX_BENCH_QUERIES").expect("set VX_BENCH_QUERIES to a folder");
+        let order = std::env::var("VX_BENCH_ORDER").unwrap_or("z3,vx".into());
+        let mut files: Vec<_> = std::fs::read_dir(&folder)
+            .expect("cannot read the folder of VX_BENCH_QUERIES")
+            .map(|e| {
+                e.expect("cannot read the folder of VX_BENCH_QUERIES")
+                    .path()
+            })
+            .filter(|p| p.extension().is_some_and(|x| x == "smt2"))
+            .collect();
+        files.sort();
+        assert!(!files.is_empty(), "{folder} has no .smt2 file");
+        for path in &files {
+            let text = std::fs::read_to_string(path).expect("cannot read a query");
+            // A query of `VX_SOLVER_QUERIES` has its options and its logic, then its body.
+            let (_, rest) = text
+                .split_once("(set-logic ")
+                .expect("a query has a set-logic");
+            let (logic, rest) = rest.split_once(")\n").expect("a query has a set-logic");
+            let body = rest
+                .split("(check-sat)")
+                .next()
+                .expect("a query has a body");
+            let name = path
+                .file_stem()
+                .expect("a file has a name")
+                .to_string_lossy();
+            for which in order.split(',') {
+                let start = std::time::Instant::now();
+                let answer = if which == "z3" {
+                    let script = format!(
+                        "(set-option :rlimit {Z3_STEP_LIMIT})\n(set-logic {logic})\n{body}(check-sat)\n"
+                    );
+                    match prove_with_z3(&script).expect("z3 did not answer").1 {
+                        Ok(true) => "sat",
+                        Ok(false) => "unsat",
+                        Err(_) => "unknown",
+                    }
+                } else {
+                    let mut session = Session::open().expect("build the library first");
+                    let preamble = vx_preamble(logic);
+                    assert!(
+                        session.run(&preamble).is_empty(),
+                        "{name}: the preamble failed"
+                    );
+                    match session.check_uncached(&preamble, body) {
+                        Ok(Answer::Sat(_)) => "sat",
+                        Ok(Answer::Unsat) => "unsat",
+                        Ok(Answer::Unknown) => "unknown",
+                        Err(_) => "rejected",
+                    }
+                };
+                let us = start.elapsed().as_secs_f64() * 1e6;
+                println!("csv,{name},{logic},{which},{us:.1},{answer}");
+            }
+        }
+    }
+
     #[test]
     fn literal_defaults_do_not_type_unknown_variables() {
         let literal = Expr::Number(NumberExpr::new("255".into(), None, Span::default()));
@@ -929,31 +2181,36 @@ mod tests {
     }
 
     #[test]
-    fn a_remainder_needs_its_own_operand_type() {
+    fn a_quotient_and_a_remainder_need_their_own_operand_type() {
         let unknown = Expr::Identifier(IdentifierExpr::new("unknown".into(), Span::default()));
-        for divisor_type in [None, Some(ElementType::U32)] {
-            let remainder = Expr::BinaryOp(BinaryOpExpr::new(
-                Box::new(unknown.clone()),
-                BinaryOp::Rem,
-                Box::new(Expr::Number(NumberExpr::new(
-                    "10".into(),
-                    divisor_type.clone(),
+        for (op, error) in [
+            (BinaryOp::Rem, "a remainder whose integer type is not known"),
+            (BinaryOp::Div, "a quotient whose integer type is not known"),
+        ] {
+            for divisor_type in [None, Some(ElementType::U32)] {
+                let division = Expr::BinaryOp(BinaryOpExpr::new(
+                    Box::new(unknown.clone()),
+                    op.clone(),
+                    Box::new(Expr::Number(NumberExpr::new(
+                        "10".into(),
+                        divisor_type.clone(),
+                        Span::default(),
+                    ))),
                     Span::default(),
-                ))),
-                Span::default(),
-            ));
-            let mut prover = SmtProver::new();
-            let remainder = with_integer_context(&remainder, Some(ElementType::U32), &|_| None);
-            assert_eq!(
-                prover.lower_expr(&remainder, &|_| None, Some(ElementType::U32), None),
-                Err("a remainder whose integer type is not known".to_string()),
-                "unknown operand with divisor type {divisor_type:?}"
-            );
+                ));
+                let mut prover = SmtProver::new();
+                let division = with_integer_context(&division, Some(ElementType::U32), &|_| None);
+                assert_eq!(
+                    prover.lower_expr(&division, &|_| None, Some(ElementType::U32), None),
+                    Err(error.to_string()),
+                    "{op:?} of an unknown operand, with the divisor type {divisor_type:?}"
+                );
+            }
         }
     }
 
-    /// Lower `lhs op rhs` as a fact on i64 values and say whether z3 needs nonlinear arithmetic.
-    fn needs_nonlinear(lhs: &str, op: BinaryOp, rhs: &str) -> bool {
+    /// The fact `lhs op rhs == 0` on i64 values.
+    fn i64_fact(lhs: &str, op: BinaryOp, rhs: &str) -> Expr {
         let operand = |text: &str| match text.parse::<i64>() {
             Ok(_) => Expr::Number(NumberExpr::new(
                 text.into(),
@@ -962,7 +2219,7 @@ mod tests {
             )),
             Err(_) => Expr::Identifier(IdentifierExpr::new(text.into(), Span::default())),
         };
-        let fact = Expr::RelationalOp(RelationalOpExpr::new(
+        Expr::RelationalOp(RelationalOpExpr::new(
             Box::new(Expr::BinaryOp(BinaryOpExpr::new(
                 Box::new(operand(lhs)),
                 op,
@@ -972,25 +2229,119 @@ mod tests {
             RelationalOp::Eq,
             Box::new(operand("0")),
             Span::default(),
-        ));
-        let i64_names = |e: &Expr| match e {
+        ))
+    }
+
+    /// Each name of a test is an i64 whose range is a fact.
+    fn i64_names(e: &Expr) -> Option<(ElementType, bool)> {
+        match e {
             Expr::Identifier(_) => Some((ElementType::I64, true)),
             _ => None,
-        };
-        let mut prover = SmtProver::new();
+        }
+    }
+
+    /// Lowers the fact `lhs op rhs == 0` on i64 values to its integer form.
+    fn add_i64_fact(
+        prover: &mut SmtProver,
+        lhs: &str,
+        op: BinaryOp,
+        rhs: &str,
+    ) -> Result<(), String> {
+        let fact = i64_fact(lhs, op, rhs);
         prover
-            .add_constraint(&fact, &i64_names)
-            .expect("a fact the prover can model");
+            .lower_expr(&fact, &i64_names, None, Some(Sort::Bool))
+            .map(|_| ())
+    }
+
+    /// A fact with no integer form, but with a bit-vector form, is kept for a bit-vector query.
+    #[test]
+    fn a_fact_with_only_a_bit_vector_form_is_kept() {
+        let mut prover = SmtProver::new();
+        let fact = i64_fact("x", BinaryOp::BitXor, "y");
+        assert_eq!(prover.add_constraint(&fact, &i64_names), Ok(()));
+        assert!(
+            prover.bit_facts,
+            "the fact did not mark the facts for a bit-vector query"
+        );
+        assert!(prover.assertions.is_empty(), "the fact got an integer form");
+        // `/` has no bit-vector form, and `^` has no integer form.
+        let both = Expr::LogicalOp(LogicalOpExpr::new(
+            Box::new(i64_fact("x", BinaryOp::Div, "y")),
+            LogicalOp::And,
+            Box::new(i64_fact("x", BinaryOp::BitXor, "y")),
+            Span::default(),
+        ));
+        let mut prover = SmtProver::new();
+        assert!(prover.add_constraint(&both, &i64_names).is_err());
+    }
+
+    /// Lower `lhs op rhs` as a fact on i64 values and say whether z3 needs nonlinear arithmetic.
+    fn needs_nonlinear(lhs: &str, op: BinaryOp, rhs: &str) -> bool {
+        let mut prover = SmtProver::new();
+        add_i64_fact(&mut prover, lhs, op, rhs).expect("a fact the prover can model");
         prover.nonlinear
     }
 
     #[test]
-    fn only_a_product_or_remainder_of_two_unknowns_is_nonlinear() {
+    fn a_shift_by_a_constant_and_a_mask_of_low_bits_are_linear() {
+        assert!(!needs_nonlinear("x", BinaryOp::Shl, "3"));
+        assert!(!needs_nonlinear("x", BinaryOp::Shr, "3"));
+        assert!(!needs_nonlinear("x", BinaryOp::BitAnd, "255"));
+        assert!(!needs_nonlinear("255", BinaryOp::BitAnd, "x"));
+    }
+
+    #[test]
+    fn the_prover_says_which_shift_or_mask_it_cannot_read() {
+        let not_constant = "a shift by a value that is not a constant";
+        let not_low_bits = "a `&` with no constant of the form 2^k - 1, which keeps the low bits";
+        for (lhs, op, rhs, error) in [
+            ("x", BinaryOp::Shl, "y", not_constant),
+            ("x", BinaryOp::Shr, "y", not_constant),
+            ("x", BinaryOp::BitAnd, "254", not_low_bits),
+            ("x", BinaryOp::BitAnd, "y", not_low_bits),
+            ("x", BinaryOp::BitOr, "1", "the `BitOr` operator"),
+            ("x", BinaryOp::BitXor, "1", "the `BitXor` operator"),
+        ] {
+            let mut prover = SmtProver::new();
+            assert_eq!(
+                add_i64_fact(&mut prover, lhs, op.clone(), rhs),
+                Err(error.to_string()),
+                "{lhs} {op:?} {rhs}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_mask_keeps_the_low_bits_only_when_it_is_two_to_the_k_minus_one() {
+        assert_eq!(low_bit_mask("0"), Some(Some(0)));
+        assert_eq!(low_bit_mask("1"), Some(Some(1)));
+        assert_eq!(low_bit_mask("255"), Some(Some(8)));
+        assert_eq!(low_bit_mask("18446744073709551615"), Some(Some(64)));
+        assert_eq!(low_bit_mask("(- 1)"), Some(None));
+        assert_eq!(low_bit_mask("254"), None);
+        assert_eq!(low_bit_mask("256"), None);
+        assert_eq!(low_bit_mask("(- 2)"), None);
+    }
+
+    /// One question asked in two places has one text only when each name of an unknown value
+    /// gets a new number.
+    #[test]
+    fn the_unknown_values_of_a_quotient_and_a_shift_get_new_numbers() {
+        for prefix in ["quotient.undefined.", "shift.undefined."] {
+            assert_eq!(numbered_prefix(&format!("|{prefix}7|")), Some(prefix));
+        }
+    }
+
+    #[test]
+    fn only_a_product_quotient_or_remainder_of_two_unknowns_is_nonlinear() {
         assert!(!needs_nonlinear("x", BinaryOp::Mul, "3"));
         assert!(!needs_nonlinear("3", BinaryOp::Mul, "x"));
+        assert!(!needs_nonlinear("x", BinaryOp::Div, "10"));
+        assert!(!needs_nonlinear("x", BinaryOp::Div, "-10"));
         assert!(!needs_nonlinear("x", BinaryOp::Rem, "10"));
         assert!(!needs_nonlinear("x", BinaryOp::Add, "y"));
         assert!(needs_nonlinear("x", BinaryOp::Mul, "y"));
+        assert!(needs_nonlinear("x", BinaryOp::Div, "y"));
         assert!(needs_nonlinear("x", BinaryOp::Rem, "y"));
     }
 
@@ -1030,6 +2381,51 @@ mod tests {
         );
     }
 
+    /// `name as i64`, the form of a call's name and of an application in a fact.
+    fn as_i64(e: Expr) -> Expr {
+        let ty = Type::Scalar(ElementType::I64);
+        Expr::AsCast(AsCastExpr {
+            expr: Box::new(e),
+            target_ty: ty.clone(),
+            source_ty: Some(ty),
+            span: Span::default(),
+        })
+    }
+
+    /// The fact `$call_N == f(args)`.
+    fn application(call: &str, f: &str, args: &[&str]) -> Expr {
+        let args = args.iter().map(|a| name_expr(a)).collect();
+        let name = format!("{FUNCTION_PREFIX}{f}");
+        let app = FunctionCallExpr::by_the_compiler(name.into(), args, Span::default());
+        equal(as_i64(name_expr(call)), as_i64(Expr::FunctionCall(app)))
+    }
+
+    /// A query declares a function with two facts `$call_N == f(..)` or more. The fact of a function
+    /// with one says nothing, so the query leaves it out. A function with no parameters is a name.
+    #[test]
+    fn a_query_has_the_functions_of_two_calls_or_more() {
+        let mut prover = SmtProver::new();
+        let i64_names = |_: &Expr| Some((ElementType::I64, false));
+        for fact in [
+            application("$call_0", "f", &["x", "y"]),
+            application("$call_1", "f", &["y", "y"]),
+            application("$call_2", "g", &["x"]),
+            application("$call_3", "h", &[]),
+            application("$call_4", "h", &[]),
+        ] {
+            prover.add_constraint(&fact, &i64_names).unwrap();
+        }
+        let body = prover.script_body(false).unwrap();
+        assert!(
+            body.contains("(declare-fun |$fn:f| (Int Int) Int)\n"),
+            "{body}"
+        );
+        assert!(body.contains("(|$fn:f| |x| |y|)"), "{body}");
+        assert!(!body.contains("$fn:g"), "{body}");
+        assert!(body.contains("(declare-fun |$fn:h| () Int)\n"), "{body}");
+        assert!(body.contains(" |$fn:h|)"), "{body}");
+    }
+
     /// `let _ = a; let _ = b;` says nothing about `a == b`.
     #[test]
     fn each_underscore_is_a_name_of_its_own() {
@@ -1038,6 +2434,41 @@ mod tests {
         let first = prover.lower_term(&name_expr("_"), &i64_names).unwrap();
         let second = prover.lower_term(&name_expr("_"), &i64_names).unwrap();
         assert_ne!(first, second, "two `_` got one name");
+    }
+
+    /// `a + b + c` on usize, written twice, has the same term both times. The names of its two
+    /// unknown values are short: they do not hold the text of the operation.
+    #[test]
+    fn a_usize_operation_has_one_short_name_for_its_unknown_value() {
+        let add = |lhs: Expr, rhs: &str| {
+            let mut sum = BinaryOpExpr::new(
+                Box::new(lhs),
+                BinaryOp::Add,
+                Box::new(name_expr(rhs)),
+                Span::default(),
+            );
+            sum.operand_ty = Some(ElementType::USize);
+            Expr::BinaryOp(sum)
+        };
+        let chain = add(add(name_expr("a"), "b"), "c");
+        let usize_names = |e: &Expr| match e {
+            Expr::Identifier(_) => Some((ElementType::USize, true)),
+            _ => None,
+        };
+        let mut prover = SmtProver::new();
+        let first = prover.lower_term(&chain, &usize_names).unwrap();
+        let second = prover.lower_term(&chain, &usize_names).unwrap();
+        assert_eq!(first, second, "one operation got two unknown values");
+        let unknown: Vec<&String> = prover
+            .declarations
+            .iter()
+            .filter(|name| name.contains("overflow.undefined"))
+            .collect();
+        assert_eq!(
+            unknown,
+            ["|overflow.undefined.0|", "|overflow.undefined.1|"],
+            "the names of the unknown values of `a + b` and `a + b + c`"
+        );
     }
 
     #[test]
@@ -1050,5 +2481,205 @@ mod tests {
         assert_eq!(solver_result(&format!("{error}\nsat"), false), Ok(true));
         assert!(solver_result(&format!("{error}\nunknown"), false).is_err());
         assert!(solver_result(error, false).is_err());
+    }
+
+    #[test]
+    fn one_question_has_one_text_whatever_the_counters_gave_its_made_up_names() {
+        // The question of a function at two places, where the counters were at other numbers.
+        let ask = |first: usize, second: usize, cast: usize| {
+            let mut p = SmtProver::new();
+            let a = p.name(&format!("$end_{first}"), Some(Sort::Int)).unwrap();
+            let b = p.name(&format!("$end_{second}"), Some(Sort::Int)).unwrap();
+            let c = p
+                .name(&format!("cast.undefined.{cast}"), Some(Sort::Int))
+                .unwrap();
+            let i = p.name("i", Some(Sort::Int)).unwrap();
+            p.add_smt(format!("(< {i} {a})"));
+            p.add_smt(format!("(< {a} {b})"));
+            p.add_smt(format!("(= {c} (+ {i} 1))"));
+            p.script_body(false).unwrap()
+        };
+        // `$end_10` sorts before `$end_9`, and `$end_1` before `$end_2`, so the order of the
+        // declarations differed too.
+        let text = "(declare-const |$end_0| Int)\n(declare-const |$end_1| Int)\n\
+                    (declare-const |cast.undefined.0| Int)\n(declare-const |i| Int)\n\
+                    (assert (< |i| |$end_0|))\n(assert (< |$end_0| |$end_1|))\n\
+                    (assert (= |cast.undefined.0| (+ |i| 1)))\n";
+        assert_eq!(ask(10, 9, 41), text);
+        assert_eq!(ask(2, 1, 3), text);
+        assert_eq!(ask(0, 1, 0), text);
+    }
+
+    #[test]
+    fn the_hash_of_a_query_is_fnv1a() {
+        assert_eq!(fnv1a(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a(b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(fnv1a(b"foobar"), 0x8594_4171_f739_67e8);
+    }
+
+    #[test]
+    fn a_query_asked_twice_makes_one_file_and_two_lines() {
+        let folder = std::env::temp_dir().join(format!("vx-solver-queries-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let query = "(set-logic QF_LIA)\n(declare-const |x| Int)\n(check-sat)\n";
+        let other = "(set-logic QF_LIA)\n(check-sat)\n";
+        let us = std::time::Duration::from_micros;
+        save_query(&folder, query, "sat", us(7), None, None);
+        save_query(&folder, query, "sat", us(8), Some(120), None);
+        save_query(
+            &folder,
+            query,
+            "sat",
+            us(9),
+            None,
+            Some(("sat", us(40), 130)),
+        );
+        save_query(
+            &folder,
+            other,
+            "unsat",
+            us(5),
+            None,
+            Some(("rejected", us(3), 0)),
+        );
+        let mut names: Vec<String> = std::fs::read_dir(&folder)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        let hash = format!("{:016x}", fnv1a(query.as_bytes()));
+        let other_hash = format!("{:016x}", fnv1a(other.as_bytes()));
+        let mut want = vec![
+            "calls.txt".to_string(),
+            format!("{hash}.smt2"),
+            format!("{other_hash}.smt2"),
+        ];
+        want.sort();
+        assert_eq!(names, want, "the files in the folder");
+        assert_eq!(
+            std::fs::read_to_string(folder.join(format!("{hash}.smt2"))).unwrap(),
+            format!("(set-info :status sat)\n{query}")
+        );
+        assert_eq!(
+            std::fs::read_to_string(folder.join("calls.txt")).unwrap(),
+            format!(
+                "{hash} sat 7\n{hash} sat 8 120\n{hash} sat 9 sat 40 130\n\
+                 {other_hash} unsat 5 rejected 3 0\n"
+            )
+        );
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_query_names_a_local_with_its_id_and_a_message_without_it() {
+        let mut x = IdentifierExpr::new("x".into(), Span::default());
+        assert_eq!(solver_name(&x), "x");
+        x.local = Some(LocalId(3));
+        assert_eq!(solver_name(&x), "x@3");
+        assert_eq!(program_name("p@3.x"), "p.x");
+        assert_eq!(program_name("a@12[i@4]"), "a[i]");
+        assert_eq!(program_name("$old_2"), "$old_2");
+    }
+
+    #[test]
+    fn values_name_the_program_names_in_the_order_of_the_facts() {
+        let mut prover = SmtProver::new();
+        prover.add_smt("(= |r| (+ |p| |remainder.undefined.0|))".to_string());
+        prover.add_smt("(not |b|)".to_string());
+        prover.add_smt("(< |p| |$call_0|)".to_string());
+        for name in ["|p|", "|r|", "|b|"] {
+            prover.program_names.insert(name.to_string());
+        }
+        let get_value =
+            "((|b| false) (|p| (- 3)) (|r| 4) (|remainder.undefined.0| 7) (|$call_0| 0))";
+        let values = prover.program_values(get_value);
+        let values: Vec<(&str, &str)> = values.iter().map(|(n, v)| (&**n, &**v)).collect();
+        assert_eq!(values, [("r", "4"), ("p", "-3"), ("b", "false")]);
+    }
+
+    #[test]
+    fn z3_gives_values_that_pass_the_check_of_vxc() {
+        let body = "(declare-const |x| Int)\n(assert (> |x| 5))\n(assert (< |x| 7))\n";
+        let script = format!("(set-logic QF_LIA)\n{body}(check-sat)\n");
+        assert_eq!(
+            z3_values(&script, "QF_LIA", body),
+            Ok(Some("((|x| 6))".to_string()))
+        );
+    }
+
+    #[test]
+    fn prove_writes_its_query_with_the_answer_of_z3() {
+        let folder = std::env::temp_dir().join(format!("vx-prover-query-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let mut prover = SmtProver::new();
+        prover.add_smt("(< 2 1)".to_string());
+        assert_eq!(prover.prove_and_save(Some(&folder), false, false), Ok(None));
+        let calls = std::fs::read_to_string(folder.join("calls.txt")).unwrap();
+        let hash = calls.split(' ').next().unwrap();
+        let query = std::fs::read_to_string(folder.join(format!("{hash}.smt2"))).unwrap();
+        assert!(
+            query.starts_with("(set-info :status unsat)\n") && query.contains("(assert (< 2 1))"),
+            "{query}"
+        );
+        assert!(calls.starts_with(&format!("{hash} unsat ")), "{calls}");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// A prover with the facts `assertions` and the elements `elements`, each as its base, the
+    /// SMT terms of its indexes and its name.
+    fn prover_with(assertions: &[&str], elements: &[(&str, &[&str], &str)]) -> SmtProver {
+        let mut prover = SmtProver::new();
+        prover.assertions = assertions.iter().map(|a| a.to_string()).collect();
+        for (base, index, name) in elements {
+            let index = index.iter().map(|i| i.to_string()).collect();
+            let base = prover.elements.entry(base.to_string()).or_default();
+            base.insert(index, name.to_string());
+        }
+        prover
+    }
+
+    #[test]
+    fn only_a_fact_that_two_names_are_equal_gives_their_elements_one_value() {
+        let elements: &[(&str, &[&str], &str)] = &[
+            ("|a|", &["1"], "|a[1]|"),
+            ("|b|", &["|i|"], "|b[i]|"),
+            ("|c|", &["1"], "|c[1]|"),
+            ("|d|", &["1"], "|d[1]|"),
+        ];
+        // `c == b` and `b == a` put `a`, `b` and `c` in one class. The solver can find `d == a`
+        // from the other fact, but that says nothing about the elements of `d`.
+        let prover = prover_with(
+            &["(= |c| |b|)", "(= |b| |a|)", "(= (+ |d| 0) |a|)"],
+            elements,
+        );
+        assert_eq!(
+            prover.equal_value_facts(&std::collections::HashMap::new()),
+            [
+                "(=> (= 1 |i|) (= |a[1]| |b[i]|))",
+                "(= |a[1]| |c[1]|)",
+                "(=> (= |i| 1) (= |b[i]| |c[1]|))",
+            ]
+        );
+    }
+
+    #[test]
+    fn equal_tensors_give_one_value_to_elements_of_one_rank_and_one_sort() {
+        // The row `b[1]` of a tensor with two dimensions is not the element `a[1][2]`.
+        let rows: &[(&str, &[&str], &str)] =
+            &[("|a|", &["1", "2"], "|a[1][2]|"), ("|b|", &["1"], "|b[1]|")];
+        let prover = prover_with(&["(= |a| |b|)"], rows);
+        assert_eq!(
+            prover.equal_value_facts(&std::collections::HashMap::new()),
+            [] as [&str; 0]
+        );
+        // A condition and a number cannot be equal in SMT.
+        let elements: &[(&str, &[&str], &str)] =
+            &[("|a|", &["0"], "|a[0]|"), ("|b|", &["0"], "|b[0]|")];
+        let prover = prover_with(&["(= |a| |b|)"], elements);
+        let bool_a = std::collections::HashMap::from([("|a[0]|".to_string(), Sort::Bool)]);
+        assert_eq!(prover.equal_value_facts(&bool_a), [] as [&str; 0]);
+        let mut both = bool_a;
+        both.insert("|b[0]|".to_string(), Sort::Bool);
+        assert_eq!(prover.equal_value_facts(&both), ["(= |a[0]| |b[0]|)"]);
     }
 }

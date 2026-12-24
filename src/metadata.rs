@@ -17,6 +17,7 @@ use crate::gid::{deserialize_metadata_symbols, serialize_metadata_symbols, TypeI
 use crate::layout::{FieldLayout, FieldTy};
 use crate::registry::{
     FnBody, FnSig, ImmutableGlobalRegistry, LayoutNameIndex, StructFields, TypeDefinition,
+    TypeLevel,
 };
 use crate::symbol::Symbol;
 use crate::syntax::{Dim, ElementType, Expr, MemorySpace, Placement, Topology, Type};
@@ -66,13 +67,32 @@ impl<'a> VxMetadata<'a> {
     /// Load the Type Dictionary directly from disk using a Zero-Copy memory cast.
     /// This requires the caller to own the `[u8]` backing buffer, returning
     /// a struct containing slice references mapped over that buffer.
-    pub fn load_from_buffer(buffer: &'a [u8]) -> Self {
-        let (type_dictionary, interface_data) = deserialize_metadata_symbols(buffer);
-        Self {
+    pub fn load_from_buffer(buffer: &'a [u8]) -> Result<Self, String> {
+        let (type_dictionary, interface_data) = deserialize_metadata_symbols(buffer)?;
+        Ok(Self {
             type_dictionary,
             interface_data,
-        }
+        })
     }
+}
+
+/// Read the `.vxlib` file at `path` and return its module interface, after a check that the
+/// interface decodes. A file that is not a valid interface is an error that names the file.
+pub fn read_interface_file(path: &Path) -> Result<Vec<u8>, String> {
+    let file = path.display();
+    let buffer = fs::read(path).map_err(|e| format!("cannot read {file}: {e}"))?;
+    let check = |buffer: &[u8]| -> Result<Vec<u8>, String> {
+        let interface = VxMetadata::load_from_buffer(buffer)?.interface_data;
+        deserialize_registry_interface(interface)?;
+        Ok(interface.to_vec())
+    };
+    check(&buffer).map_err(|reason| {
+        let reason = reason.strip_prefix("vxlib: ").unwrap_or(&reason);
+        format!(
+            "{file} is not a valid module interface: {reason}. Remove the file, or write it \
+             again with `vxc --emit-interface`"
+        )
+    })
 }
 
 // ---- Module interface serialization (the `.vxlib` payload) ---------------------------------------
@@ -95,7 +115,7 @@ impl<'a> VxMetadata<'a> {
 const VXLIB_MAGIC: &[u8; 4] = b"VXLB";
 /// Format tag folded into an FNV-1a stamp (`src/hash.rs`) written after the magic. A codec change
 /// bumps this string, so a stale artifact is *detected* (version mismatch on load) rather than misread.
-const VXLIB_FORMAT_TAG: &str = "vxlib-interface-v19";
+const VXLIB_FORMAT_TAG: &str = "vxlib-interface-v26";
 
 /// Append-only little-endian byte writer for the interface codec.
 struct Writer {
@@ -131,11 +151,31 @@ impl Writer {
 struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,
+    /// How many types `read_type` is inside now.
+    depth: usize,
 }
+
+/// The deepest type that `read_type` reads. A deeper one in a file is an error, so a file cannot
+/// make the decoder recurse until the stack overflows.
+const MAX_TYPE_DEPTH: usize = 256;
 
 impl<'a> Reader<'a> {
     fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
+        Self {
+            buf,
+            pos: 0,
+            depth: 0,
+        }
+    }
+    /// A count of the items that follow. Each item takes at least one byte, so a count larger
+    /// than the bytes left is an error. Then a vector can reserve the count without risk.
+    fn count(&mut self) -> Result<usize, String> {
+        let n = self.u64()?;
+        let left = self.buf.len() - self.pos;
+        usize::try_from(n)
+            .ok()
+            .filter(|&n| n <= left)
+            .ok_or_else(|| format!("vxlib: a count of {n} items, with {left} bytes left"))
     }
     fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
         let end = self
@@ -198,6 +238,8 @@ fn write_element_type(w: &mut Writer, e: &ElementType) {
         F4E2M1 => 20,
         USize => 21,
         F8E8M0 => 22,
+        I256 => 23,
+        U256 => 24,
     };
     w.u8(tag);
     if let Generic(s) = e {
@@ -231,6 +273,8 @@ fn read_element_type(r: &mut Reader) -> Result<ElementType, String> {
         20 => F4E2M1,
         21 => USize,
         22 => F8E8M0,
+        23 => I256,
+        24 => U256,
         t => return Err(format!("vxlib: bad ElementType tag {t}")),
     })
 }
@@ -299,7 +343,7 @@ fn read_type_definition(r: &mut Reader) -> Result<TypeDefinition, String> {
     let name = r.sym()?.to_string();
     let size_bytes = r.u64()? as usize;
     let align_bytes = r.u64()? as usize;
-    let n_fields = r.u64()? as usize;
+    let n_fields = r.count()?;
     let mut fields = Vec::with_capacity(n_fields);
     for _ in 0..n_fields {
         let fname = r.sym()?;
@@ -313,7 +357,7 @@ fn read_type_definition(r: &mut Reader) -> Result<TypeDefinition, String> {
             ty,
         });
     }
-    let n_deps = r.u64()? as usize;
+    let n_deps = r.count()?;
     let mut by_value_dependencies = Vec::with_capacity(n_deps);
     for _ in 0..n_deps {
         by_value_dependencies.push(r.typeid()?);
@@ -595,7 +639,11 @@ fn write_type(w: &mut Writer, ty: &Type) -> Result<(), String> {
             w.u64(dims.len() as u64);
             for d in dims {
                 match d {
-                    Dim::Dyn => w.u8(0),
+                    Dim::Dyn(None) => w.u8(0),
+                    Dim::Dyn(Some(name)) => {
+                        w.u8(2);
+                        w.sym(name);
+                    }
                     Dim::Static(_) => {
                         let Some(v) = d.literal() else {
                             return Err("vxlib: tensor type with dimension expressions not \
@@ -615,6 +663,18 @@ fn write_type(w: &mut Writer, ty: &Type) -> Result<(), String> {
 }
 
 fn read_type(r: &mut Reader) -> Result<Type, String> {
+    if r.depth == MAX_TYPE_DEPTH {
+        return Err(format!(
+            "vxlib: a type nested more than {MAX_TYPE_DEPTH} deep"
+        ));
+    }
+    r.depth += 1;
+    let ty = read_type_at_this_depth(r);
+    r.depth -= 1;
+    ty
+}
+
+fn read_type_at_this_depth(r: &mut Reader) -> Result<Type, String> {
     use Type::*;
     Ok(match r.u8()? {
         0 => Scalar(read_element_type(r)?),
@@ -650,7 +710,7 @@ fn read_type(r: &mut Reader) -> Result<Type, String> {
         8 => Verified(Box::new(read_type(r)?)),
         9 => {
             let base = Box::new(read_type(r)?);
-            let n = r.u64()? as usize;
+            let n = r.count()?;
             let mut args = Vec::with_capacity(n);
             for _ in 0..n {
                 args.push(read_type(r)?);
@@ -659,7 +719,7 @@ fn read_type(r: &mut Reader) -> Result<Type, String> {
         }
         10 => {
             let unsafe_fn = r.u8()? != 0;
-            let n = r.u64()? as usize;
+            let n = r.count()?;
             let mut params = Vec::with_capacity(n);
             for _ in 0..n {
                 params.push(read_type(r)?);
@@ -668,7 +728,7 @@ fn read_type(r: &mut Reader) -> Result<Type, String> {
             Function(params, ret, unsafe_fn)
         }
         11 => {
-            let n = r.u64()? as usize;
+            let n = r.count()?;
             let mut params = Vec::with_capacity(n);
             for _ in 0..n {
                 params.push(read_type(r)?);
@@ -682,11 +742,12 @@ fn read_type(r: &mut Reader) -> Result<Type, String> {
         15 => {
             let e = read_element_type(r)?;
             let top = read_opt_placement(r)?;
-            let n = r.u64()? as usize;
+            let n = r.count()?;
             let mut dims = Vec::with_capacity(n);
             for _ in 0..n {
                 dims.push(match r.u8()? {
-                    0 => Dim::Dyn,
+                    0 => Dim::Dyn(None),
+                    2 => Dim::Dyn(Some(r.sym()?)),
                     1 => Dim::Static(crate::syntax::Expr::Number(crate::syntax::NumberExpr::new(
                         r.sym()?.as_ref().to_string(),
                         Some(ElementType::I32),
@@ -749,6 +810,7 @@ fn write_fn_body(w: &mut Writer, gid: &TypeId, body: &FnBody) -> Result<(), Stri
     w.u64(body.params.len() as u64);
     w.buf.extend_from_slice(&params.buf);
     w.buf.extend_from_slice(&sig.buf);
+    w.u8(u8::from(body.exported));
     w.u64(body.hir.len() as u64);
     for ins in &body.hir {
         write_hir_instruction(w, ins);
@@ -763,18 +825,19 @@ fn write_fn_body(w: &mut Writer, gid: &TypeId, body: &FnBody) -> Result<(), Stri
 fn read_fn_body(r: &mut Reader) -> Result<(TypeId, FnBody), String> {
     let gid = r.typeid()?;
     let name = r.sym()?;
-    let n_params = r.u64()? as usize;
+    let n_params = r.count()?;
     let mut params = Vec::with_capacity(n_params);
     for _ in 0..n_params {
         params.push(read_type(r)?);
     }
     let ret_ty = read_type(r)?;
-    let n_hir = r.u64()? as usize;
+    let exported = r.u8()? != 0;
+    let n_hir = r.count()?;
     let mut hir = Vec::with_capacity(n_hir);
     for _ in 0..n_hir {
         hir.push(read_hir_instruction(r)?);
     }
-    let n_types = r.u64()? as usize;
+    let n_types = r.count()?;
     let mut types = Vec::with_capacity(n_types);
     for _ in 0..n_types {
         types.push(r.typeid()?);
@@ -785,6 +848,7 @@ fn read_fn_body(r: &mut Reader) -> Result<(TypeId, FnBody), String> {
             name,
             params,
             ret_ty,
+            exported,
             hir,
             types,
         },
@@ -792,7 +856,8 @@ fn read_fn_body(r: &mut Reader) -> Result<(TypeId, FnBody), String> {
 }
 
 /// Encode a `FnSig`'s payload (everything after its name/gid/receiver): the param count, each param
-/// type, the return type, then the 1-byte return-provenance code (#265 step 7). `Err` (with the codec's
+/// type, the return type, the 1-byte return-provenance code (#265 step 7), `unsafe`, the length of
+/// a `valid` result, the level, and the name of the file. `Err` (with the codec's
 /// reason) if any param or the return type is not encodable yet, so the caller skips the whole
 /// signature — fail-closed, matching the body codec — and can report *why* it was dropped (#292).
 fn encode_sig_record(sig: &FnSig) -> Result<Vec<u8>, String> {
@@ -817,13 +882,65 @@ fn encode_sig_record(sig: &FnSig) -> Result<Vec<u8>, String> {
             rec.u64(*c as u64);
         }
     }
+    write_level(&mut rec, sig.visibility, &sig.file);
     Ok(rec.buf)
 }
 
-/// Decode the payload written by [`encode_sig_record`] — params, return type, provenance code. The
-/// caller reads the name/gid/receiver that precede it.
-fn read_sig_record(r: &mut Reader) -> Result<SigRecord, String> {
-    let n_params = r.u64()? as usize;
+/// The level of an item and the name of its file.
+fn write_level(w: &mut Writer, visibility: crate::gid::Visibility, file: &Option<Symbol>) {
+    write_visibility(w, visibility);
+    match file {
+        None => w.u8(0),
+        Some(file) => {
+            w.u8(1);
+            w.sym(file);
+        }
+    }
+}
+
+/// A level: of an item, or of a field to read or to change it.
+fn write_visibility(w: &mut Writer, visibility: crate::gid::Visibility) {
+    w.u8(match visibility {
+        crate::gid::Visibility::Private => 0,
+        crate::gid::Visibility::Package => 1,
+        crate::gid::Visibility::Public => 2,
+    });
+}
+
+/// Reads what [`write_visibility`] wrote for an item of the kind `what`.
+fn read_visibility(r: &mut Reader, what: &str) -> Result<crate::gid::Visibility, String> {
+    match r.u8()? {
+        0 => Ok(crate::gid::Visibility::Private),
+        1 => Ok(crate::gid::Visibility::Package),
+        2 => Ok(crate::gid::Visibility::Public),
+        tag => Err(format!("the level of a {what} has the tag {tag}")),
+    }
+}
+
+/// Reads what [`write_level`] wrote for an item of the kind `what`.
+fn read_level(
+    r: &mut Reader,
+    what: &str,
+) -> Result<(crate::gid::Visibility, Option<Symbol>), String> {
+    let visibility = read_visibility(r, what)?;
+    let file = match r.u8()? {
+        0 => None,
+        1 => Some(r.sym()?),
+        tag => return Err(format!("the file of a {what} has the tag {tag}")),
+    };
+    Ok((visibility, file))
+}
+
+/// Reads the level of a struct or an enum.
+fn read_type_level(r: &mut Reader, what: &str) -> Result<TypeLevel, String> {
+    let (visibility, file) = read_level(r, what)?;
+    Ok(TypeLevel { visibility, file })
+}
+
+/// Decode the payload written by [`encode_sig_record`] into the signature of the function `gid`.
+/// The caller reads the name/gid/receiver that precede it.
+fn read_sig_record(r: &mut Reader, gid: TypeId) -> Result<FnSig, String> {
+    let n_params = r.count()?;
     let mut params = Vec::new();
     for _ in 0..n_params {
         params.push(read_type(r)?);
@@ -838,18 +955,18 @@ fn read_sig_record(r: &mut Reader) -> Result<SigRecord, String> {
         2 => Some(Length::Constant(r.u64()? as i64)),
         tag => return Err(format!("the length of a `valid` result has the tag {tag}")),
     };
-    Ok((params, ret_ty, ret_prov, is_unsafe, ret_valid))
+    let (visibility, file) = read_level(r, "function")?;
+    Ok(FnSig {
+        gid,
+        params,
+        ret_ty,
+        ret_prov,
+        is_unsafe,
+        ret_valid,
+        visibility,
+        file,
+    })
 }
-
-/// The payload of a signature: params, return type, provenance code, `unsafe`, and the length of
-/// an `ensures valid(return, n)`.
-type SigRecord = (
-    Vec<crate::syntax::Type>,
-    crate::syntax::Type,
-    u8,
-    bool,
-    Option<crate::hir::check::pointer_clauses::Length>,
-);
 
 /// One table's encode/skip accounting for a `serialize_registry_interface` run (#292).
 #[derive(Debug)]
@@ -1054,6 +1171,7 @@ pub fn serialize_registry_interface_reporting(
         for g in &sf.generics {
             rec.sym(g);
         }
+        write_level(&mut rec, sf.level.visibility, &sf.level.file);
         rec.u64(sf.fields.len() as u64);
         let mut failed: Option<(String, String)> = None;
         for (fname, fty) in &sf.fields {
@@ -1065,6 +1183,9 @@ pub fn serialize_registry_interface_reporting(
                 ));
                 break;
             }
+            let level = sf.field_level(fname).expect("the field is in the struct");
+            write_visibility(&mut rec, level.read);
+            write_visibility(&mut rec, level.write);
         }
         match failed {
             None => {
@@ -1086,6 +1207,11 @@ pub fn serialize_registry_interface_reporting(
     w.u64(enums.len() as u64);
     for (name, variants) in &enums {
         w.sym(name);
+        let level = reg
+            .enum_levels
+            .get(*name)
+            .unwrap_or_else(|| panic!("the enum {name} has no level"));
+        write_level(&mut w, level.visibility, &level.file);
         w.u64(variants.len() as u64);
         for (i, v) in variants.iter().enumerate() {
             w.sym(v);
@@ -1098,6 +1224,65 @@ pub fn serialize_registry_interface_reporting(
         skipped: Vec::new(),
     };
 
+    // traits: each trait's level, type parameters, associated types and method signatures,
+    // sorted by name.
+    let mut traits: Vec<_> = reg.traits.iter().collect();
+    traits.sort_by(|a, b| a.0.as_ref().cmp(b.0.as_ref()));
+    let mut sub = Writer::new();
+    let mut n = 0u64;
+    let mut trait_report = TableReport {
+        table: "traits",
+        encoded: 0,
+        skipped: Vec::new(),
+    };
+    for (name, t) in traits {
+        let mut rec = Writer::new();
+        match write_trait(&mut rec, t) {
+            Ok(()) => {
+                sub.sym(name);
+                sub.buf.extend_from_slice(&rec.buf);
+                n += 1;
+                trait_report.encoded += 1;
+            }
+            Err(reason) => trait_report.skipped.push((name.to_string(), reason)),
+        }
+    }
+    w.u64(n);
+    w.buf.extend_from_slice(&sub.buf);
+
+    // consts: each `const` with a number or `bool` type, with its level and value, sorted by name.
+    let mut consts: Vec<_> = reg.consts.iter().collect();
+    consts.sort_by(|a, b| a.0.as_ref().cmp(b.0.as_ref()));
+    let mut const_report = TableReport {
+        table: "consts",
+        encoded: 0,
+        skipped: Vec::new(),
+    };
+    // A program can name only a `pub` const, so the file holds no other value.
+    let kept: Vec<_> = (consts.into_iter())
+        .filter_map(|(name, c)| match &c.value {
+            _ if c.level.visibility != crate::gid::Visibility::Public => Some((name, c, None)),
+            Ok(value) => Some((name, c, Some(value))),
+            Err(reason) => {
+                const_report
+                    .skipped
+                    .push((name.to_string(), reason.clone()));
+                None
+            }
+        })
+        .collect();
+    w.u64(kept.len() as u64);
+    for (name, c, value) in kept {
+        w.sym(name);
+        write_level(&mut w, c.level.visibility, &c.level.file);
+        write_element_type(&mut w, &c.ty);
+        w.u8(value.is_some() as u8);
+        if let Some(value) = value {
+            w.sym(value);
+        }
+        const_report.encoded += 1;
+    }
+
     let report = InterfaceEmitReport {
         tables: vec![
             fn_report,
@@ -1105,9 +1290,105 @@ pub fn serialize_registry_interface_reporting(
             body_report,
             struct_report,
             enum_report,
+            trait_report,
+            const_report,
         ],
     };
     (w.buf, report)
+}
+
+/// The record of the trait `t`, after its name. `Err` names a type that the interface cannot
+/// hold.
+fn write_trait(w: &mut Writer, t: &crate::registry::TraitSig) -> Result<(), String> {
+    write_level(w, t.level.visibility, &t.level.file);
+    w.u8(t.sealed as u8);
+    for names in [&t.generics, &t.assoc_types] {
+        w.u64(names.len() as u64);
+        for name in names {
+            w.sym(name);
+        }
+    }
+    w.u64(t.methods.len() as u64);
+    for m in &t.methods {
+        w.sym(&m.name);
+        w.u8(m.has_default as u8);
+        w.u64(m.params.len() as u64);
+        for ty in m.params.iter().chain(std::iter::once(&m.ret_ty)) {
+            write_type(w, ty).map_err(|reason| format!("method `{}`: {reason}", m.name))?;
+        }
+    }
+    Ok(())
+}
+
+fn read_trait(r: &mut Reader) -> Result<crate::registry::TraitSig, String> {
+    let level = read_type_level(r, "trait")?;
+    let sealed = match r.u8()? {
+        0 => false,
+        1 => true,
+        tag => return Err(format!("vxlib: a trait has the sealed tag {tag}")),
+    };
+    let mut names = || -> Result<Vec<crate::symbol::Symbol>, String> {
+        (0..r.count()?).map(|_| r.sym()).collect()
+    };
+    let generics = names()?;
+    let assoc_types = names()?;
+    let mut methods = Vec::new();
+    for _ in 0..r.count()? {
+        let name = r.sym()?;
+        let has_default = match r.u8()? {
+            0 => false,
+            1 => true,
+            tag => {
+                return Err(format!(
+                    "vxlib: the method `{name}` has the default tag {tag}"
+                ))
+            }
+        };
+        let params = (0..r.count()?)
+            .map(|_| read_type(r))
+            .collect::<Result<Vec<_>, _>>()?;
+        let ret_ty = read_type(r)?;
+        methods.push(crate::registry::TraitMethodSig {
+            name,
+            params,
+            ret_ty,
+            has_default,
+        });
+    }
+    Ok(crate::registry::TraitSig {
+        level,
+        sealed,
+        generics,
+        assoc_types,
+        methods,
+    })
+}
+
+/// The value `value` of the `const` `name` of the type `ty`: `true` or `false` for a `bool`, and a
+/// number for a number type. The checker puts the value in place of the name, so other text is
+/// an error.
+fn read_const_value(
+    name: &crate::symbol::Symbol,
+    ty: &crate::syntax::ElementType,
+    value: crate::symbol::Symbol,
+) -> Result<crate::symbol::Symbol, String> {
+    let text: &str = value.as_ref();
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    let number = digits.starts_with(|c: char| c.is_ascii_digit())
+        && (digits.chars()).all(|c| c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '+' | '-'))
+        && digits.parse::<f64>().is_ok();
+    let fits = match ty {
+        crate::syntax::ElementType::Bool => matches!(text, "true" | "false"),
+        t if t.is_float() => number,
+        t if t.int_bits().is_some() => text.parse::<i128>().is_ok(),
+        _ => false,
+    };
+    match fits {
+        true => Ok(value),
+        false => Err(format!(
+            "vxlib: the `const` `{name}` has the value `{value}`, which is not a `{ty}` literal"
+        )),
+    }
 }
 
 /// A nominal type's display name for skip reporting: the layout's name when the registry has one,
@@ -1160,18 +1441,7 @@ pub fn deserialize_registry_interface(bytes: &[u8]) -> Result<ImmutableGlobalReg
     for _ in 0..n_fns {
         let name = r.sym()?;
         let gid = r.typeid()?;
-        let (params, ret_ty, ret_prov, is_unsafe, ret_valid) = read_sig_record(&mut r)?;
-        fn_sigs.insert(
-            name,
-            FnSig {
-                gid,
-                params,
-                ret_ty,
-                ret_prov,
-                is_unsafe,
-                ret_valid,
-            },
-        );
+        fn_sigs.insert(name, read_sig_record(&mut r, gid)?);
     }
 
     let mut methods: FxHashMap<(TypeId, Symbol), FnSig> = FxHashMap::default();
@@ -1180,18 +1450,7 @@ pub fn deserialize_registry_interface(bytes: &[u8]) -> Result<ImmutableGlobalReg
         let recv = r.typeid()?;
         let name = r.sym()?;
         let gid = r.typeid()?;
-        let (params, ret_ty, ret_prov, is_unsafe, ret_valid) = read_sig_record(&mut r)?;
-        methods.insert(
-            (recv, name),
-            FnSig {
-                gid,
-                params,
-                ret_ty,
-                ret_prov,
-                is_unsafe,
-                ret_valid,
-            },
-        );
+        methods.insert((recv, name), read_sig_record(&mut r, gid)?);
     }
 
     let mut bodies: FxHashMap<TypeId, FnBody> = FxHashMap::default();
@@ -1207,26 +1466,46 @@ pub fn deserialize_registry_interface(bytes: &[u8]) -> Result<ImmutableGlobalReg
     let n_structs = r.u64()?;
     for _ in 0..n_structs {
         let gid = r.typeid()?;
-        let n_generics = r.u64()? as usize;
+        let n_generics = r.count()?;
         let mut generics = Vec::new();
         for _ in 0..n_generics {
             generics.push(r.sym()?);
         }
-        let n_fields = r.u64()? as usize;
+        let level = read_type_level(&mut r, "struct")?;
+        let n_fields = r.count()?;
         let mut fields = Vec::new();
+        let mut field_levels = Vec::new();
         for _ in 0..n_fields {
             let fname = r.sym()?;
             let fty = read_type(&mut r)?;
+            let read = read_visibility(&mut r, "field")?;
+            let write = read_visibility(&mut r, "field")?;
+            if write > read {
+                return Err(format!(
+                    "the field `{fname}` has a level to change it above its level to read it"
+                ));
+            }
             fields.push((fname, fty));
+            field_levels.push(crate::syntax::FieldLevel { read, write });
         }
-        structs.insert(gid, StructFields { generics, fields });
+        structs.insert(
+            gid,
+            StructFields {
+                generics,
+                level,
+                fields,
+                field_levels,
+            },
+        );
     }
 
     let mut enum_variants = FxHashMap::default();
+    let mut enum_levels = FxHashMap::default();
     let n_enums = r.u64()?;
     for _ in 0..n_enums {
         let name = r.sym()?;
-        let n_variants = r.u64()? as usize;
+        enum_levels.insert(name.clone(), read_type_level(&mut r, "enum")?);
+        let n_variants = r.count()?;
         let mut variants = vec![None; n_variants];
         for _ in 0..n_variants {
             let v = r.sym()?;
@@ -1243,6 +1522,29 @@ pub fn deserialize_registry_interface(bytes: &[u8]) -> Result<ImmutableGlobalReg
         enum_variants.insert(name, variants);
     }
 
+    let mut traits = FxHashMap::default();
+    for _ in 0..r.u64()? {
+        let name = r.sym()?;
+        traits.insert(name, read_trait(&mut r)?);
+    }
+
+    let mut consts = FxHashMap::default();
+    for _ in 0..r.u64()? {
+        let name = r.sym()?;
+        let level = read_type_level(&mut r, "const")?;
+        let ty = read_element_type(&mut r)?;
+        let value = match r.u8()? {
+            0 => Err("the interface holds the value of a `pub` `const` only".to_string()),
+            1 => Ok(read_const_value(&name, &ty, r.sym()?)?),
+            tag => {
+                return Err(format!(
+                    "vxlib: the `const` `{name}` has the value tag {tag}"
+                ))
+            }
+        };
+        consts.insert(name, crate::registry::ConstSig { level, ty, value });
+    }
+
     let layout_by_base_name = LayoutNameIndex::build(&layouts);
     let aggregate_identities = std::sync::Arc::new(
         crate::layout::identity::AggregateIdentities::from_layouts(&layouts),
@@ -1255,6 +1557,7 @@ pub fn deserialize_registry_interface(bytes: &[u8]) -> Result<ImmutableGlobalReg
         methods,
         bodies,
         enum_variants,
+        enum_levels,
         structs,
         // The writer leaves out each struct with an invariant.
         structs_with_invariants: Default::default(),
@@ -1262,6 +1565,8 @@ pub fn deserialize_registry_interface(bytes: &[u8]) -> Result<ImmutableGlobalReg
         // monomorphized imported enum then falls back to the AST path (#242).
         enum_data: FxHashMap::default(),
         merge_state: Default::default(),
+        traits,
+        consts,
         // `const` tables are not serialized into a `.vxlib` yet.
         const_tables: Default::default(),
         layout_by_base_name,
@@ -1391,6 +1696,20 @@ mod tests {
     }
 
     #[test]
+    fn library_with_enum_typed_field_reads_is_rejected() {
+        let registry = ImmutableGlobalRegistry::build_and_validate(vec![]).unwrap();
+        let mut bytes = serialize_registry_interface(&registry);
+        bytes[4..12].copy_from_slice(
+            &crate::hash::compute_module_hash("vxlib-interface-v22").to_le_bytes(),
+        );
+        assert_eq!(
+            deserialize_registry_interface(&bytes).err(),
+            Some("vxlib: format version mismatch (stale or incompatible artifact)".into()),
+            "a v22 library reads an enum field with the enum type, not i32, and must be rebuilt"
+        );
+    }
+
+    #[test]
     fn previous_enum_storage_format_is_rejected() {
         let registry = ImmutableGlobalRegistry::build_and_validate(vec![]).unwrap();
         let mut bytes = serialize_registry_interface(&registry);
@@ -1491,7 +1810,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("vx_iface_{}.vxlib", std::process::id()));
         VxMetadata::save_with_interface(&dict, &bytes, &path).expect("save");
         let buffer = fs::read(&path).expect("read");
-        let loaded = VxMetadata::load_from_buffer(&buffer);
+        let loaded = VxMetadata::load_from_buffer(&buffer).expect("load");
         assert_eq!(loaded.interface_data, bytes.as_slice());
         let round = deserialize_registry_interface(loaded.interface_data).expect("deserialize");
         let _ = fs::remove_file(&path);
@@ -1523,6 +1842,26 @@ mod tests {
     /// The signature tables round-trip too: `resolve_fn` / `resolve_method` return the same GID and
     /// return type after a serialize -> deserialize cycle, across the return-type shapes the stdlib
     /// actually uses -- scalar, nominal struct, and a (dimensionless) tensor (#220 stage 2).
+    /// `?n` in a parameter type keeps its name across the boundary: the type compares equal to
+    /// `?`, so the round trip below would not see a lost name.
+    #[test]
+    fn registry_interface_keeps_the_names_of_extents() {
+        let m = parse_and_resolve(
+            "crate::m",
+            "fn rows(t: &Tensor<f32, [?n, 4]>) -> usize requires n > 0 { return n; }\n",
+        );
+        let reg =
+            crate::pipeline::build_frozen_registry(std::slice::from_ref(&m)).expect("acyclic");
+        let round = deserialize_registry_interface(&serialize_registry_interface(&reg))
+            .expect("deserialize");
+        let param = round.resolve_fn(&Symbol::from("rows")).unwrap().params[0].clone();
+        let Type::Tensor(_, dims, _) = param.behind_refs() else {
+            panic!("the parameter of rows is not a tensor: {param:?}");
+        };
+        assert_eq!(dims[0].extent_name().map(|n| n.as_ref()), Some("n"));
+        assert_eq!(dims[1].literal(), Some("4"));
+    }
+
     #[test]
     fn registry_interface_round_trips_functions_and_methods() {
         let m = parse_and_resolve(
@@ -1645,6 +1984,75 @@ mod tests {
         );
     }
 
+    /// Each trait and each `const` with a number or `bool` type comes back with its level. A
+    /// float `const` written as arithmetic stays out, and the report says why.
+    #[test]
+    fn registry_interface_round_trips_traits_and_consts() {
+        let m = parse_and_resolve(
+            "crate::m",
+            "pub sealed trait Shape { fn sides(self : &Self) -> i64; fn name(self : &Self) -> i64 { return 0; } }\n\
+             pkg trait Helper { type Item; }\n\
+             pub const LIMIT : i64 = 4 + 6;\n\
+             pub const LOW : i32 = -3;\n\
+             pub const RATE : f64 = -0.5;\n\
+             pub const READY : bool = true;\n\
+             const ON : bool = true;\n\
+             pkg const RATIO : f64 = -0.5;\n\
+             pub const HALF : f64 = 1.0 / 2.0;\n",
+        );
+        let reg =
+            crate::pipeline::build_frozen_registry(std::slice::from_ref(&m)).expect("acyclic");
+        let (bytes, report) = serialize_registry_interface_reporting(&reg);
+        let round = deserialize_registry_interface(&bytes).expect("deserialize");
+        assert_eq!(round.traits, reg.traits);
+        let shape = &round.traits[&Symbol::from("Shape")];
+        let defaults: Vec<bool> = shape.methods.iter().map(|m| m.has_default).collect();
+        assert_eq!(defaults, [false, true]);
+        assert!(shape.sealed);
+        let helper = &round.traits[&Symbol::from("Helper")];
+        assert!(!helper.sealed);
+        assert_eq!(helper.assoc_types, [Symbol::from("Item")]);
+        let value = |name: &str| round.consts[&Symbol::from(name)].value.clone().ok();
+        assert_eq!(value("LIMIT"), Some(Symbol::from("10")));
+        assert_eq!(value("LOW"), Some(Symbol::from("-3")));
+        assert_eq!(value("RATE"), Some(Symbol::from("-0.5")));
+        assert_eq!(value("READY"), Some(Symbol::from("true")));
+        // A program cannot name a `const` that is not `pub`, so the file keeps only its level.
+        assert_eq!(value("ON"), None);
+        assert_eq!(value("RATIO"), None);
+        assert_eq!(
+            round.consts[&Symbol::from("RATIO")].level.visibility,
+            crate::gid::Visibility::Package
+        );
+        assert!(!round.consts.contains_key(&Symbol::from("HALF")));
+        let consts = report.tables.iter().find(|t| t.table == "consts").unwrap();
+        assert_eq!(consts.encoded, 6);
+        assert_eq!(consts.skipped.len(), 1);
+        assert_eq!(consts.skipped[0].0, "HALF");
+    }
+
+    /// The reader takes only `true`, `false` or a number as the value of a `const`. A name would
+    /// resolve in the scope of the program that links the library.
+    #[rstest::rstest]
+    #[case("pub const LIMIT : i64 = 1;", "OTHER")]
+    #[case("pub const LIMIT : i64 = 1;", "LIMIT")]
+    #[case("pub const LIMIT : i64 = 1;", "0.5")]
+    #[case("pub const LIMIT : f64 = 1.0;", "inf")]
+    #[case("pub const LIMIT : bool = true;", "secret")]
+    fn registry_interface_refuses_a_const_value_that_is_not_a_literal(
+        #[case] source: &str,
+        #[case] value: &str,
+    ) {
+        let m = parse_and_resolve("crate::m", source);
+        let mut reg =
+            crate::pipeline::build_frozen_registry(std::slice::from_ref(&m)).expect("acyclic");
+        let limit = reg.consts.get_mut(&Symbol::from("LIMIT")).expect("LIMIT");
+        limit.value = Ok(Symbol::from(value));
+        let bytes = serialize_registry_interface(&reg);
+        let error = deserialize_registry_interface(&bytes).expect_err(value);
+        assert!(error.contains("is not a"), "{value}: {error}");
+    }
+
     /// A data-free enum's variants come back in their order, so each keeps its number.
     #[test]
     fn registry_interface_round_trips_enum_variants() {
@@ -1666,16 +2074,87 @@ mod tests {
         assert_eq!(color, ["Red", "Green", "Blue"]);
     }
 
+    /// The level of each struct and enum comes back, so a program that links the interface can
+    /// name only the `pub` ones.
+    #[test]
+    fn registry_interface_round_trips_type_levels() {
+        use crate::gid::Visibility::{Package, Private, Public};
+        let m = parse_and_resolve(
+            "crate::m",
+            "struct Hidden { a : i32 }\n\
+             pkg struct Inside { b : i32 }\n\
+             pub enum Color { Red }\n\
+             enum Mood { Calm }\n",
+        );
+        let reg =
+            crate::pipeline::build_frozen_registry(std::slice::from_ref(&m)).expect("acyclic");
+        let round = deserialize_registry_interface(&serialize_registry_interface(&reg)).unwrap();
+        let struct_level = |name: &str| {
+            let mi: &dyn crate::registry::ModuleInterface = &round;
+            let gid = mi.resolve_unique_nominal(&Symbol::from(name)).unwrap();
+            round.structs[&gid].level.visibility
+        };
+        assert_eq!(struct_level("Hidden"), Private);
+        assert_eq!(struct_level("Inside"), Package);
+        assert_eq!(round.enum_levels[&Symbol::from("Color")].visibility, Public);
+        assert_eq!(round.enum_levels[&Symbol::from("Mood")].visibility, Private);
+        assert_eq!(round.enum_levels, reg.enum_levels);
+    }
+
+    /// The levels to read and to change each field come back, so a program that links the
+    /// interface can use only the fields that a `pub` level reaches.
+    #[test]
+    fn registry_interface_round_trips_field_levels() {
+        use crate::gid::Visibility::{Package, Private, Public};
+        let m = parse_and_resolve(
+            "crate::m",
+            "pub struct Stream {\n  pub len : i32,\n  pub get pkg set cursor : i32,\n  \
+             pkg get buf : i32,\n  secret : i32,\n}\n",
+        );
+        let reg =
+            crate::pipeline::build_frozen_registry(std::slice::from_ref(&m)).expect("acyclic");
+        let round = deserialize_registry_interface(&serialize_registry_interface(&reg)).unwrap();
+        let mi: &dyn crate::registry::ModuleInterface = &round;
+        let gid = mi.resolve_unique_nominal(&Symbol::from("Stream")).unwrap();
+        let level = |field: &str| {
+            let level = round.structs[&gid].field_level(field).unwrap();
+            (level.read, level.write)
+        };
+        assert_eq!(level("len"), (Public, Public));
+        assert_eq!(level("cursor"), (Public, Package));
+        assert_eq!(level("buf"), (Package, Private));
+        assert_eq!(level("secret"), (Private, Private));
+        assert_eq!(round.structs[&gid], reg.structs[&gid]);
+    }
+
+    /// A field whose level to change is above its level to read it cannot come from source, so
+    /// an interface file that says so is broken.
+    #[test]
+    fn a_field_that_can_be_changed_but_not_read_is_a_broken_interface() {
+        let m = parse_and_resolve("crate::m", "pub struct Cell {\n  value : i32,\n}\n");
+        let mut reg =
+            crate::pipeline::build_frozen_registry(std::slice::from_ref(&m)).expect("acyclic");
+        for fields in reg.structs.values_mut() {
+            fields.field_levels[0].write = crate::gid::Visibility::Public;
+        }
+        let err = deserialize_registry_interface(&serialize_registry_interface(&reg)).unwrap_err();
+        assert!(
+            err.contains("the field `value` has a level to change it above"),
+            "{err}"
+        );
+    }
+
     /// A real function's flat-HIR body round-trips: lower `fn add(..)` to flat HIR, stash it as a
     /// `FnBody` keyed by the fn GID, serialize -> deserialize, and assert `body_of` returns the
     /// identical instruction stream, type stream, and signature (#220 stage 3).
     #[test]
     fn registry_interface_round_trips_a_flat_hir_body() {
         use std::sync::Arc;
-        let m = parse_and_resolve(
+        let mut m = parse_and_resolve(
             "crate::m",
             "fn add(a: i32, b: i32) -> i32 { return a + b; }",
         );
+        crate::syntax::locals::number_locals_in(&mut m);
         let mut reg =
             crate::pipeline::build_frozen_registry(std::slice::from_ref(&m)).expect("acyclic");
 
@@ -1698,6 +2177,7 @@ mod tests {
             name: func.name.clone(),
             params: func.params.iter().map(|(_, t)| t.clone()).collect(),
             ret_ty: func.return_type.clone(),
+            exported: false,
             hir: worker.local_hir_stream.clone(),
             types: worker.local_type_stream.clone(),
         };
@@ -1735,6 +2215,7 @@ mod tests {
                 name: Symbol::from("add"),
                 params: vec![Type::Scalar(ElementType::I32)],
                 ret_ty: Type::Scalar(ElementType::I32),
+                exported: false,
                 hir: Vec::new(),
                 types: vec![deferred],
             },
@@ -1767,6 +2248,51 @@ mod tests {
         assert!(deserialize_registry_interface(&good[..good.len() - 4]).is_err());
     }
 
+    /// An interface with no modules, layouts, functions or methods, and one body that starts
+    /// with the name `f` and continues with `rest`.
+    fn interface_with_one_body(rest: &[u8]) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.buf.extend_from_slice(VXLIB_MAGIC);
+        w.u64(crate::hash::compute_module_hash(VXLIB_FORMAT_TAG));
+        for _ in 0..4 {
+            w.u64(0);
+        }
+        w.u64(1);
+        w.typeid(&TypeId::new(1, 1, 0, 0));
+        w.sym("f");
+        w.buf.extend_from_slice(rest);
+        w.buf
+    }
+
+    /// A short file, a count larger than the file, and a type nested too deep are errors. The
+    /// decoder does not slice past the end, reserve memory for the count, or overflow the stack.
+    #[rstest::rstest]
+    #[case::empty_file(Vec::new(), "its header alone needs 8")]
+    #[case::header_counts_too_many_types(
+        u64::MAX.to_le_bytes().to_vec(),
+        "too short for the 18446744073709551615 types"
+    )]
+    #[case::body_counts_too_many_parameters(
+        [0u64.to_le_bytes().to_vec(), interface_with_one_body(&u64::MAX.to_le_bytes())].concat(),
+        "a count of 18446744073709551615 items"
+    )]
+    #[case::type_nested_too_deep(
+        [
+            0u64.to_le_bytes().to_vec(),
+            interface_with_one_body(&[1u64.to_le_bytes().to_vec(), vec![8u8; 100_000]].concat()),
+        ]
+        .concat(),
+        "a type nested more than 256 deep"
+    )]
+    fn a_broken_file_is_an_error(#[case] file: Vec<u8>, #[case] expected: &str) {
+        let decoded = VxMetadata::load_from_buffer(&file)
+            .and_then(|m| deserialize_registry_interface(m.interface_data));
+        let Err(error) = decoded else {
+            panic!("a broken file decoded");
+        };
+        assert!(error.contains(expected), "unexpected error: {error}");
+    }
+
     /// The #292 acceptance: a deliberately unencodable signature is skipped from the artifact AND
     /// reported — named, counted, with the codec's reason — instead of silently dropped.
     #[test]
@@ -1781,11 +2307,14 @@ mod tests {
                 ret_prov: 0,
                 is_unsafe: false,
                 ret_valid: None,
+                visibility: crate::gid::Visibility::Public,
+                file: None,
             },
         );
         // A tensor return whose dimension is a name belongs to a template, and `write_type`
         // rejects it; a literal or `?` would serialize.
         let dim = crate::syntax::Expr::Identifier(crate::syntax::IdentifierExpr {
+            local: None,
             name: "N".into(),
             span: crate::syntax::Span::default(),
         });
@@ -1802,6 +2331,8 @@ mod tests {
                 ret_prov: 0,
                 is_unsafe: false,
                 ret_valid: None,
+                visibility: crate::gid::Visibility::Public,
+                file: None,
             },
         );
 

@@ -1,0 +1,60 @@
+//===- std_types_that_hold_a_pointer_cannot_be_forged.vx -------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// Each library type below holds a raw pointer that its library frees or reads through. Safe code
+// that builds such a value, or changes its pointer, could make the library free memory that it
+// does not own. So only its own file can change the fields of each type, and so only that file
+// can build it with a struct literal (E5007). Other files can read only the fields that the type
+// gives `pub get`. The pointer of a `File` is private, so other files cannot read or change it.
+import core::ops;
+import core::panic;
+import std::box;
+import std::fs;
+import std::net;
+import std::string;
+import std::sync::arc;
+import std::sync::channel;
+
+fn add_one(_env : *mut i8, x : i64) -> i64 {
+  return x + 1;
+}
+
+fn main() -> i32 {
+  let real = Box<i8>::new(1i8);
+  let p = real.ptr;
+  // CHECK: Error[E5007] at {{.*}}.vx:[[@LINE+1]]:16: this struct literal sets the field `ptr` of `File`. The field is private in `fs.vx`, so only code in `fs.vx` can change it{{$}}
+  let forged = File {
+    ptr : p
+  };
+  let mut file = forged;
+  // CHECK: Error[E5007] at {{.*}}.vx:[[@LINE+1]]:8: the field `ptr` of `File` is private in `fs.vx`, so only code in `fs.vx` can use it. Write `pub get ptr` there, so that other code can read it{{$}}
+  file.ptr = p;
+  // CHECK: Error[E5007] at {{.*}}.vx:[[@LINE+1]]:16: this struct literal sets the field `ptr` of `TcpStream`. The field is private in `net.vx`, so only code in `net.vx` can change it{{$}}
+  let stream = TcpStream {
+    ptr : p
+  };
+  // CHECK: Error[E5007] at {{.*}}.vx:[[@LINE+1]]:14: this struct literal sets the field `ptr` of `String`. The field is `pkg get` in `string.vx`, so only code in `string.vx` can change it{{$}}
+  let copy = String {
+    ptr : p
+  };
+  // CHECK: Error[E5007] at {{.*}}.vx:[[@LINE+1]]:15: this struct literal sets the field `ptr` of `Box`. The field is `pub get` in `box.vx`, so only code in `box.vx` can change it{{$}}
+  let boxed = Box<i8> {
+    ptr : p
+  };
+  // CHECK: Error[E5007] at {{.*}}.vx:[[@LINE+1]]:17: this struct literal sets the field `env` of `Closure1`. The field is `pub get` in `ops.vx`, so only code in `ops.vx` can change it{{$}}
+  let closure = Closure1<i64, i64> {
+    env : p, func : add_one
+  };
+  // CHECK: Error[E5007] at {{.*}}.vx:[[@LINE+1]]:18: this struct literal sets the field `file` of `Location`. The field is `pub get` in `panic.vx`, so only code in `panic.vx` can change it{{$}}
+  let location = Location {
+    file : p as *const i8, line : 1, column : 1
+  };
+  println!("{} {} {}", boxed.ptr == real.ptr, closure.env == p, location.line);
+  return 0;
+}

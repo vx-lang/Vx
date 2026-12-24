@@ -1,0 +1,1 @@
+mode=same tasks=2 messages=960000 nodes=64 seconds=1.15290972 messages_per_second=832675.7796785684

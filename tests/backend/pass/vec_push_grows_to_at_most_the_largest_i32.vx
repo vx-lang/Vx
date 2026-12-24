@@ -1,0 +1,62 @@
+//===- vec_push_grows_to_at_most_the_largest_i32.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `Vec::new` makes room for 2 elements. A `push` on a full `Vec` doubles its capacity, or makes it 4
+// when it is 0. A `Vec` counts its elements in an i32, so the capacity stops at 2147483647, also
+// after a capacity of 2^30. The test calls `vec_push_capacity`, which gives `push` its new
+// capacity, and checks the capacity of two small vectors after each push. Last, it pushes a byte
+// onto a `Vec<u8>` of 2^30 bytes with no room left. That takes 1 GB, then 2 GB, of address space,
+// but the test writes only the new byte.
+//
+// EXPECT: from 0: 4; from 4: 8; from 1073741823: 2147483646; from 1073741824: 2147483647; from 2147483646: 2147483647;
+// EXPECT: capacities: 2 2 4 4 8 8 8 8 16; from_zero: 4;
+// EXPECT: large: len=1073741825 capacity=2147483647 last=7;
+import std::vec;
+
+fn show(cap : i32) -> void {
+  print!("from ");
+  print(cap);
+  print!(": ");
+  print(vec_push_capacity(cap));
+  print!(";");
+}
+
+fn main() -> i32 {
+  show(0);
+  print!(" ");
+  show(4);
+  print!(" ");
+  show(1073741823);
+  print!(" ");
+  show(1073741824);
+  print!(" ");
+  show(2147483646);
+  println!("");
+  let mut v = Vec<i32>::new();
+  print!("capacities:");
+  for i in 0..9 {
+    v.push(i);
+    print!(" ");
+    print(v.capacity());
+  }
+  let mut w = Vec<i32>::with_capacity(0);
+  w.push(1);
+  print!("; from_zero: ");
+  print(w.capacity());
+  println!(";");
+  let mut large = Vec<u8>::with_capacity(1073741824);
+  unsafe { large.set_len(1073741824); }
+  large.push(7u8);
+  print!("large: len=");
+  print(large.len());
+  print!(" capacity=");
+  print(large.capacity());
+  print!(" last=");
+  print(large.get(1073741824));
+  println!(";");
+  return 0;
+}

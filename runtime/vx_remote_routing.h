@@ -175,6 +175,9 @@ inline void vx_routing_note_unlisted(int32_t topology_id, const char *name) {
 /// The worker a topology id names, or NULL for "local".
 inline const vx_manifest_entry *vx_routing_worker(int32_t topology_id) {
   const vx_manifest &m = vx_routing_manifest();
+  if (m.count == 0) {
+    return NULL;
+  }
   const vx_manifest_entry *w = NULL;
   if (vx_manifest_classify(&m, NULL, topology_id, &w) == VX_PLACED_UNLISTED) {
     vx_routing_note_unlisted(topology_id, NULL);
@@ -191,6 +194,11 @@ inline const vx_manifest_entry *vx_routing_worker(int32_t topology_id) {
 inline const vx_manifest_entry *
 vx_routing_worker_for_payload(const void *payload, size_t size) {
   const vx_manifest &m = vx_routing_manifest();
+  // With no manifest, every dispatch is local. Each field lookup below can
+  // walk the whole device image, so do not read them.
+  if (m.count == 0) {
+    return NULL;
+  }
   const char *name = vx_payload_field(payload, size, "toponame=");
   int32_t id = vx_payload_topology(payload, size);
   const vx_manifest_entry *w = NULL;
@@ -202,8 +210,8 @@ vx_routing_worker_for_payload(const void *payload, size_t size) {
   }
   // A declared topology with `offload: false` may read `managed: cached` host
   // memory with no transfer, and a worker of another node does not share it.
-  const char *offload = vx_payload_field(payload, size, "offload=");
-  if (w && offload && strcmp(offload, "0") == 0) {
+  const char *offload = w ? vx_payload_field(payload, size, "offload=") : NULL;
+  if (offload && strcmp(offload, "0") == 0) {
     fprintf(stderr,
             "[Vx remote] FATAL: the manifest sends topology %s to the worker "
             "at %s:%d, but its machine file does not say `offload: true`. "

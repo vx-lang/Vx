@@ -1,0 +1,62 @@
+//===- references_into_a_view_that_do_not_overlap.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// A reference into a view, `a = &v[1]` with `v = m[1]`, borrows `m[1][1]`. These programs still
+// compile: a new value for `m` after the last use of `a`, a `&mut` of another row, two shared
+// borrows, and a view of a tensor behind a `&mut` parameter.
+
+fn set_through_a_view(m : &mut Tensor<i32, [2, 2, 4]>) -> i32 {
+  let mut v = m[1];
+  let a = &mut v[1];
+  a[0] = 3;
+  return a[0];
+}
+
+// CHECK: after the last use: 5 9{{$}}
+fn after_the_last_use() -> void {
+  let mut m = Tensor<i32, [2, 2, 4]>::fill(5);
+  let v = m[1];
+  let a = &v[1];
+  let x = a[0];
+  m = Tensor<i32, [2, 2, 4]>::fill(9);
+  println!("after the last use: {} {}", x, m[1][1][0]);
+}
+
+// CHECK: another row: 1 7{{$}}
+fn another_row() -> void {
+  let mut m = Tensor<i32, [2, 2, 4]>::fill(1);
+  let v = m[1];
+  let a = &v[1];
+  let b = &mut m[0];
+  b[0][0] = 7;
+  println!("another row: {} {}", a[0], b[0][0]);
+}
+
+// CHECK: two shared borrows: 2{{$}}
+fn two_shared_borrows() -> void {
+  let m = Tensor<i32, [2, 2, 4]>::fill(1);
+  let v = m[1];
+  let a = &v[1];
+  let b = &m[1][1];
+  println!("two shared borrows: {}", a[0] + b[0]);
+}
+
+// CHECK: behind a parameter: 3{{$}}
+fn behind_a_parameter() -> void {
+  let mut m = Tensor<i32, [2, 2, 4]>::fill(1);
+  println!("behind a parameter: {}", set_through_a_view(&mut m));
+}
+
+fn main() -> i32 {
+  after_the_last_use();
+  another_row();
+  two_shared_borrows();
+  behind_a_parameter();
+  return 0;
+}

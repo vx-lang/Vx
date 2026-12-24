@@ -1,0 +1,172 @@
+//===- std_algo_smt_nonlinear.vx - Vx Compiler --------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `std::algo::smt` answers small queries that multiply or divide two unknown integers (QF_NIA).
+// Each query has one answer that is easy to find by hand.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s
+import std::algo::smt;
+import std::string;
+import std::vec;
+
+// The bytes of the C string `s`, without its NUL.
+fn bytes_of(s : *const i8) -> Vec<u8> {
+  let mut out = Vec<u8>::new();
+  let mut i = 0;
+  loop {
+    let b = unsafe { s[i] };
+    if b == 0i8 {
+      break;
+    }
+    out.push(b as u8);
+    i += 1;
+  }
+  return out;
+}
+
+// Runs `text` in `s` and prints the answers.
+fn run(s : &mut Session, text : *const i8) -> void {
+  let mut out = String::new();
+  s.run(&bytes_of(text), &mut out);
+  print!("{}", &out);
+}
+
+fn main() -> i32 {
+  let mut s = Session::new();
+  run(&mut s, "(set-option :produce-proofs true)
+(set-logic QF_NIA)
+(declare-const x Int)
+(declare-const y Int)
+(declare-const r Int)
+(declare-const q Int)
+(push 1)
+(assert (< 1 x y 6))
+(assert (= (* x y) 6))
+(check-sat)
+(get-value (x y))
+(pop 1)
+");
+  // 6 is 2 * 3, and no other pair from 2 to 5 with `x < y` gives 6.
+  // CHECK: {{^}}sat{{$}}
+  // CHECK-NEXT: {{^}}((x 2){{$}}
+  // CHECK-NEXT: {{^}} (y 3)){{$}}
+  run(&mut s, "(push 1)
+(assert (>= x 1))
+(assert (>= y 1))
+(assert (< (* x y) 1))
+(check-sat)
+(get-proof)
+(pop 1)
+");
+  // A product of two numbers of at least 1 is at least 1. The proof starts with the product
+  // lemmas of `p = x * y` at (0, 0) and at (1, 1). At (0, 0), form 1 is the clause
+  // `(x <= -1) (y <= -1) (p >= 0)`: the new atoms 5, 6 and the negation of 7.
+  // CHECK-NEXT: {{^}}unsat{{$}}
+  // CHECK-NEXT: {{^}}(proof{{$}}
+  // CHECK-NEXT: {{^}}(product 5 5 6 -7{{$}}
+  // CHECK-NEXT: {{^}} (tangent 2 0 0 1)){{$}}
+  // CHECK-NEXT: {{^}}(product 6 2 3 8{{$}}
+  // CHECK-NEXT: {{^}} (tangent 2 1 1 1)){{$}}
+  run(&mut s, "(push 1)
+(assert (>= x 1))
+(assert (>= y 1))
+(assert (< (* x y) 1))
+(assert (= (* x y) (* x y)))
+(assert (= (* x y) (* y x)))
+(assert (= (mod x y) (mod x y)))
+(check-sat)
+(get-proof)
+(pop 1)
+");
+  // Two products of the same sums are one variable, in either order, and so are two `mod` of the
+  // same sums. So each `=` here is true with no atom, and adds the clause `1`. `(mod x y)` adds 8
+  // clauses. With the first 4 clauses and these 11, the first lemma is clause 16. vxc makes the
+  // same clauses, so the numbers must match. The rest of the proof above has no line `unsat`.
+  // CHECK: {{^}}unsat{{$}}
+  // CHECK-NEXT: {{^}}(proof{{$}}
+  // CHECK-NEXT: {{^}}({{lemma|product}} 16 {{.*}}{{$}}
+  run(&mut s, "(push 1)
+(assert (<= (- 10) x 10))
+(assert (= (* x x) 2))
+(check-sat)
+(pop 1)
+");
+  // No integer squared is 2.
+  // CHECK: {{^}}unsat{{$}}
+  run(&mut s, "(push 1)
+(assert (= x 7))
+(assert (= y (- 3)))
+(assert (= r (mod x y)))
+(assert (= q (div x y)))
+(check-sat)
+(get-value (r q))
+(pop 1)
+");
+  // In SMT-LIB, `7 = -3 * q + r` with `0 <= r < 3`, so `q = -2` and `r = 1`.
+  // CHECK-NEXT: {{^}}sat{{$}}
+  // CHECK-NEXT: {{^}}((r 1){{$}}
+  // CHECK-NEXT: {{^}} (q (- 2))){{$}}
+  run(&mut s, "(push 1)
+(assert (>= x 0))
+(assert (> y 0))
+(assert (not (and (<= 0 (mod x y)) (< (mod x y) y))))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (= y 0))
+(assert (= x 3))
+(assert (= (mod x y) 5))
+(check-sat)
+(pop 1)
+");
+  // The remainder by a positive `y` is from 0 to `y - 1`. SMT-LIB gives a `mod` by 0 no value,
+  // so it can be 5.
+  // CHECK-NEXT: {{^}}unsat{{$}}
+  // CHECK-NEXT: {{^}}sat{{$}}
+  run(&mut s, "(push 1)
+(set-option :rlimit 100)
+(declare-const z Int)
+(assert (< 0 x 1000))
+(assert (< 0 y 1000))
+(assert (< 0 z 1000))
+(assert (= (+ (* x x x) (* y y y)) (* z z z)))
+(check-sat)
+(pop 1)
+");
+  // No cubes of positive integers have a sum that is a cube. The solver does not find this
+  // within 100 steps.
+  // CHECK-NEXT: {{^}}unknown{{$}}
+  run(&mut s, "(push 1)
+(declare-const n Int)
+(assert (<= (- 2147483648) n 2147483647))
+(assert (<= (- (mod (+ (* (- (mod (+ n n 2147483648) 4294967296) 2147483648) n) 2147483648)
+                   4294967296)
+                2147483648)
+            0))
+(check-sat)
+(pop 1)
+");
+  // In 32-bit wrapping arithmetic, `(2n) * n` is at most 0 for `n = 0`, among others. The simplex
+  // gives the product a wrong value, but the value of `n` makes the assertion true, so the answer
+  // comes within the limit of 100 steps.
+  // CHECK-NEXT: {{^}}sat{{$}}
+  run(&mut s, "(push 1)
+(declare-const w Int)
+(declare-const h Int)
+(assert (<= 0 w 1000))
+(assert (<= 0 h 1000))
+(assert (< (- (mod (+ (* w h) 2147483648) 4294967296) 2147483648) 0))
+(check-sat)
+(pop 1)
+");
+  // For `w` and `h` from 0 to 1000, `w * h` is at most 1000000, so its 32-bit wrap is never below
+  // 0. The lemmas at the corners of the bounds give `w * h <= 1000 * h` at once, so the answer
+  // comes within the limit of 100 steps.
+  // CHECK-NEXT: {{^}}unsat{{$}}
+  return 0;
+}

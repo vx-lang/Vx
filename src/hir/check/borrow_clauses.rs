@@ -192,6 +192,7 @@ pub(crate) fn rename_params(
     match e {
         Expr::Identifier(id) => match names.get(&id.name) {
             Some(to) => Expr::Identifier(crate::syntax::IdentifierExpr {
+                local: None,
                 name: to.clone(),
                 span: id.span,
             }),
@@ -251,9 +252,9 @@ pub(crate) fn not_kept_params(f: &Function) -> u32 {
         .fold(0, |bits, c| bits | 1 << c.param)
 }
 
-/// The `!keeps` bits of `f` that the walk proves from its body, for each reference parameter that
-/// no written `keeps` clause names: the body stores it nowhere. `not_kept` gives the bits known so
-/// far for each function that the body calls, and `callee` its summary.
+/// The `!keeps` bits of `f` that the walk proves from its body, for each reference or raw pointer
+/// parameter that no written `keeps` clause names: the body stores it nowhere. `not_kept` gives
+/// the bits known so far for each function that the body calls, and `callee` its summary.
 pub(crate) fn inferred_not_kept(
     f: &Function,
     decls: &crate::hir::provenance::Decls,
@@ -271,7 +272,9 @@ pub(crate) fn inferred_not_kept(
         .params
         .iter()
         .enumerate()
-        .filter(|(i, (_, ty))| matches!(ty, Type::Borrow { .. }) && written & (1 << i) == 0)
+        .filter(|(i, (_, ty))| {
+            matches!(ty, Type::Borrow { .. } | Type::Pointer(..)) && written & (1 << i) == 0
+        })
         .fold(0u32, |bits, (i, _)| bits | 1 << i);
     if candidates == 0 {
         return 0;

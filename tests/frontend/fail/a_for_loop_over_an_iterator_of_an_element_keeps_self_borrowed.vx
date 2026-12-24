@@ -1,0 +1,36 @@
+//===- a_for_loop_over_an_iterator_of_an_element_keeps_self_borrowed.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// An iterator points into the Vec that it walks, so it keeps `self` borrowed for the whole loop.
+// The body cannot call a `&mut self` method. A range of numbers, as `0..self.lists[x].len()`,
+// keeps no borrow.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+import std::vec;
+
+struct Counter {
+  lists : Vec<Vec<i32>>,
+  calls : i32,
+}
+
+impl Counter {
+  fn bump(self : &mut Counter) -> void {
+    self.calls += 1;
+  }
+
+  fn count(self : &mut Counter, x : i32) -> void {
+    for _v in self.lists[x].iter() {
+      // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:12: Cannot borrow 'self' as mutable
+      self.bump();
+    }
+  }
+}
+
+// CHECK: 1 error(s) emitted
+fn main() -> i32 {
+  return 0;
+}

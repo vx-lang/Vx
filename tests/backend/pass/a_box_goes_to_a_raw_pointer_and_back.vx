@@ -1,0 +1,51 @@
+//===- a_box_goes_to_a_raw_pointer_and_back.vx - Vx Compiler -------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `Box::into_raw` gives the pointer to the value without dropping it, as for C code to hold. The
+// value stays readable through the pointer. `Box::from_raw` makes a box of the pointer again,
+// and that box drops the value once, when it goes out of scope.
+//
+// EXPECT: raw 7 | changed 8 | back 8 | dropped 8 | end
+
+import core::ops;
+import std::box;
+
+struct Noisy {
+  id : i32,
+}
+
+impl Drop for Noisy {
+  fn drop(self : &mut Noisy) -> void {
+    print!("dropped ");
+    print(self.id);
+    print!(" | ");
+  }
+}
+
+// Makes a box of `p` again. The box drops the value when the function returns.
+fn take_back(p : *mut Noisy) -> void {
+  let b = unsafe { Box<Noisy>::from_raw(p) };
+  print!("back ");
+  print(b.get().id);
+  print!(" | ");
+}
+
+fn main() -> i32 {
+  let p = Box<Noisy>::new(Noisy {
+    id: 7
+  }).into_raw();
+  print!("raw ");
+  print(unsafe { (*p).id });
+  print!(" | ");
+  unsafe { (*p).id = 8; }
+  print!("changed ");
+  print(unsafe { (*p).id });
+  print!(" | ");
+  take_back(p);
+  print!("end");
+  return 0;
+}

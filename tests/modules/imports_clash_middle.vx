@@ -1,0 +1,17 @@
+//===- imports_clash_middle.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Declares no `Point`, so it sees the one of clash_middle, and so do its importers that have no
+// closer `Point`.
+import tests::modules::clash_middle;
+
+pub fn middle_w() -> i64 {
+  let p = Point {
+    w : 30i64
+  };
+  return p.w;
+}

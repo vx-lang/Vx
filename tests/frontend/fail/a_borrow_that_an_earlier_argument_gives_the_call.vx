@@ -1,0 +1,78 @@
+//===- a_borrow_that_an_earlier_argument_gives_the_call.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+//
+// A call holds the values of its arguments until it runs, after its last argument. So a
+// reference that an earlier argument gives the call is still in use while the later arguments
+// run. In `show(e, replace_it(&mut v))`, `replace_it` frees the buffer that `e` points into, and
+// `show` then reads the freed buffer.
+
+import std::vec;
+
+struct Holder {
+  r : &i64,
+}
+
+struct Shower {
+  k : i64,
+}
+
+impl Shower {
+  fn show(self : &Shower, e : &i64, n : i64) -> i64 {
+    return *e + n + self.k;
+  }
+}
+
+fn one(x : i64) -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(x);
+  return v;
+}
+
+fn replace_it(r : &mut Vec<i64>) -> i64 {
+  *r = one(9i64);
+  return 0i64;
+}
+
+fn show(e : &i64, n : i64) -> i64 {
+  return *e + n;
+}
+
+fn show_holder(h : Holder, n : i64) -> i64 {
+  return *h.r + n;
+}
+
+fn a_reference_in_an_earlier_argument() -> i64 {
+  let mut v = one(1i64);
+  let e = v.get_ref(0);
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:29: Cannot borrow 'v' as mutable because it is also borrowed as immutable.
+  return show(e, replace_it(&mut v));
+}
+
+fn a_struct_in_an_earlier_argument() -> i64 {
+  let mut v = one(1i64);
+  let h = Holder {
+    r : v.get_ref(0)
+  };
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:36: Cannot borrow 'v' as mutable because it is also borrowed as immutable.
+  return show_holder(h, replace_it(&mut v));
+}
+
+fn a_reference_in_an_earlier_argument_of_a_method() -> i64 {
+  let mut v = one(1i64);
+  let e = v.get_ref(0);
+  let s = Shower {
+    k : 1i64
+  };
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:31: Cannot borrow 'v' as mutable because it is also borrowed as immutable.
+  return s.show(e, replace_it(&mut v));
+}
+
+fn main() -> i32 {
+  return 0;
+}

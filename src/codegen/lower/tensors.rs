@@ -80,18 +80,44 @@ fn lower_spawn_region<'c>(
             super::seam_cert::emit_seam_certificates(gen, &this.stmts, &this.ret, body_block)?;
     }
 
-    // The same two proofs as the flat code generator, in the same order: one loop whose passes
-    // run on threads or host workers, else a loop of blocks with loops of threads in it. A
-    // region with `across` loops maps its work to lanes itself.
-    let offer = crate::hir::flatten::across::across_block_lanes(&this.stmts).is_none();
-    let one_loop = offer
-        .then(|| crate::hir::check::parallel::parallel_outer_for(&this.stmts))
-        .flatten();
-    let two_level = (offer && one_loop.is_none())
-        .then(|| crate::hir::check::parallel::parallel_two_level(&this.stmts))
-        .flatten();
+    // The multiple-of facts of the tensor parameters this region reads, assumed at the
+    // entry of the kernel body.
+    if is_device {
+        assume_mult_of_params(gen, this, body_block)?;
+    }
+
+    // How the region's loop runs, as the checker decided and recorded on the statement. The
+    // checker is the one authority: reading the record here is what keeps this code generator
+    // and the W1033 warning from disagreeing.
+    let (one_loop, two_level_trip) = match &this.split {
+        syntax::SpawnSplit::Flat { index, trip } => (Some((*index, *trip)), None),
+        syntax::SpawnSplit::TwoLevel {
+            block,
+            threads,
+            trip,
+        } => (
+            None,
+            Some(crate::hir::check::parallel::TwoLevelPlan {
+                block: *block,
+                threads: threads.clone(),
+                trip: *trip,
+            }),
+        ),
+        // A region with no recorded decision was never checked. That is a compiler bug, so a
+        // debug build stops; a release build runs the loop on one thread like the other answers
+        // that offer no split.
+        syntax::SpawnSplit::NotRecorded => {
+            debug_assert!(
+                false,
+                "a `spawn` region reached the code generator without a recorded split"
+            );
+            (None, None)
+        }
+        syntax::SpawnSplit::NotOffered | syntax::SpawnSplit::Serial { .. } => (None, None),
+    };
     let outer_plan = std::mem::take(&mut gen.two_level_plan);
-    let two_level_trip = two_level.map(|(trip, plan)| {
+    let two_level_trip = two_level_trip.map(|plan| {
+        let trip = plan.trip;
         gen.two_level_plan = Some(plan);
         trip
     });
@@ -105,16 +131,25 @@ fn lower_spawn_region<'c>(
     let spirv = gen.in_spirv_region();
     let mut outer_slots = Vec::new();
     if spirv || is_device {
-        let params: Vec<_> = gen
+        use melior::ir::r#type::{MemRefType, ShapedTypeLike, TypeLike};
+        // `gen.env` is a hash map, so its order changes from run to run. Sort the parameters by
+        // their position, so that the loads come out in the same order on every run.
+        let mut params: Vec<_> = gen
             .env
             .iter()
-            .filter(|(_, (v, t))| {
-                melior::ir::ValueLike::is_block_argument(v)
-                    && t.to_string().starts_with("memref<memref<")
+            .filter_map(|(local, (v, t))| {
+                let arg = melior::ir::block::BlockArgument::try_from(*v).ok()?;
+                let slot = MemRefType::try_from(*t).ok()?;
+                (slot.rank() == 0 && slot.element().is_mem_ref()).then_some((
+                    arg.argument_number(),
+                    *local,
+                    (*v, *t),
+                ))
             })
-            .map(|(name, entry)| (name.clone(), *entry))
             .collect();
-        for (name, (slot, slot_ty)) in params {
+        params.sort_by_key(|(arg, local, _)| (*arg, *local));
+        let params = params.into_iter().map(|(_, local, entry)| (local, entry));
+        for (local, (slot, slot_ty)) in params {
             let slot_memref = melior::ir::r#type::MemRefType::try_from(slot_ty)
                 .map_err(|_| LowerError::from(format!("not a memref: {slot_ty}")))?;
             let inner = melior::ir::r#type::ShapedTypeLike::element(&slot_memref);
@@ -127,17 +162,15 @@ fn lower_spawn_region<'c>(
                 )
                 .result(0)?
                 .into();
-            let plain_str = memref_in_space_of(&inner.to_string(), "memref<f32>")
+            let plain = crate::codegen::generator::memref_in_space(inner, None)
                 .ok_or_else(|| LowerError::from(format!("not a memref: {inner}")))?;
-            let plain = Type::parse(gen.context, &plain_str)
-                .ok_or_else(|| LowerError::ParseType(plain_str.clone()))?;
             let (loaded, ty) = if spirv {
                 (cast_memref(gen, &block, loaded, inner, plain)?, plain)
             } else {
                 (loaded, inner)
             };
-            gen.env.insert(name.clone(), (loaded, ty));
-            outer_slots.push((name, (slot, slot_ty)));
+            gen.env.insert(local, (loaded, ty));
+            outer_slots.push((local, (slot, slot_ty)));
         }
     }
     for (i, stmt) in this.stmts.iter().enumerate() {
@@ -193,8 +226,8 @@ fn lower_spawn_region<'c>(
     gen.in_spawn = prev_in_spawn;
     gen.spawn_arches.pop();
     gen.across_map = outer_map;
-    for (name, entry) in outer_slots {
-        gen.env.insert(name, entry);
+    for (local, entry) in outer_slots {
+        gen.env.insert(local, entry);
     }
 
     let topology_id = topology_to_i32(&this.top);
@@ -324,6 +357,13 @@ fn lower_spawn_region<'c>(
         spawn_builder = spawn_builder.add_results(&result_types);
     }
 
+    if let Some(maxnreg) = this.max_registers {
+        let maxnreg_attr =
+            melior::ir::attribute::IntegerAttribute::new(gen.i32_ty, maxnreg as i64).into();
+        spawn_builder = spawn_builder
+            .add_attributes(&[(Identifier::new(gen.context, "vx.maxnreg"), maxnreg_attr)]);
+    }
+
     let spawn_op = spawn_builder.build()?;
     let spawn_ref = block.append_operation(spawn_op);
     if let Some(count) = count {
@@ -412,17 +452,10 @@ impl<'c> LowerToMelior<'c> for syntax::TransferExpr {
             .map_or(0, |ty| crate::arch::source_topology_id(&ty));
 
         use melior::ir::operation::OperationLike;
-        let mut target_ty = src_ty;
-        let src_ty_str = src_ty.to_string();
-        if src_ty_str.starts_with("memref<") && src_ty_str.ends_with(">") {
-            let inner_str = if src_ty_str.contains(", ") {
-                src_ty_str[7..src_ty_str.rfind(", ").unwrap()].to_string()
-            } else {
-                src_ty_str[7..src_ty_str.len() - 1].to_string()
-            };
-            let target_ty_str = format!("memref<{}>", inner_str);
-            target_ty = Type::parse(gen.context, &target_ty_str).unwrap_or(src_ty);
-        }
+        // The source's type in the default memory space.
+        let mut target_ty = crate::codegen::generator::memory_space(src_ty)
+            .and(crate::codegen::generator::memref_in_space(src_ty, None))
+            .unwrap_or(src_ty);
         // The result is the placed TILE, and the tile's shape is a static fact of the
         // AST type even though this path's memrefs are dynamically shaped (`?x?`). A
         // static result type is what makes the SMEM alloca static downstream, and a
@@ -447,29 +480,11 @@ impl<'c> LowerToMelior<'c> for syntax::TransferExpr {
                     .filter_map(|d| d.literal().and_then(|v| v.parse().ok()))
                     .collect();
                 if static_dims.len() == dims.len() && !dims.is_empty() {
-                    let elem = match e {
-                        ElementType::F16 => Some("f16"),
-                        ElementType::F32 => Some("f32"),
-                        ElementType::F64 => Some("f64"),
-                        ElementType::BF16 => Some("bf16"),
-                        ElementType::I8 | ElementType::U8 => Some("i8"),
-                        ElementType::I16 | ElementType::U16 => Some("i16"),
-                        ElementType::I32 | ElementType::U32 => Some("i32"),
-                        ElementType::I64 | ElementType::U64 | ElementType::USize => Some("i64"),
-                        _ => None,
-                    };
-                    if let Some(elem) = elem {
-                        let shape = static_dims
-                            .iter()
-                            .map(|d| d.to_string())
-                            .collect::<Vec<_>>()
-                            .join("x");
-                        if let Some(t) =
-                            Type::parse(gen.context, &format!("memref<{shape}x{elem}>"))
-                        {
-                            target_ty = t;
-                            static_target = Some(t);
-                        }
+                    if let Some(elem) = gen.movable_element_type(&e) {
+                        let shape: Vec<i64> = static_dims.iter().map(|&d| d as i64).collect();
+                        let t = MemRefType::new(elem, &shape, None, None).into();
+                        target_ty = t;
+                        static_target = Some(t);
                     }
                 }
             }
@@ -646,34 +661,34 @@ impl<'c> LowerToMelior<'c> for syntax::TransferExpr {
 
         let mut block = block;
         if let Some(body_fn) = user_lowering {
-            // The body is another function's code pasted into this one's scope, and the
-            // generator's name maps are FLAT -- no scoping, no shadowing, no unwind.
-            // Snapshot all three and restore them wholesale rather than hand-saving the
-            // two parameter names: a `let` in the body must not outlive it, the body's
-            // loop variable must not clobber the site's, and `allocs` must not go on
-            // claiming a name is behind an alloca after that name means something else
-            // again. Every one of those was reproduced before this snapshot existed --
-            // a silently wrong answer, an out-of-bounds store, and an ICE respectively.
+            // The body is another function's code, and its IDs are that function's. They can be
+            // the IDs of locals here, so every table that IDs key is saved and put back after
+            // the body. A local that the code generator makes in the body gets an ID that is
+            // not one of the body's.
             let saved_env = gen.env.clone();
             let saved_ast_env = gen.ast_env.clone();
             let saved_allocs = gen.allocs.clone();
+            let saved_names = gen.names.clone();
+            let saved_owned = gen.owned_tensors.clone();
+            let saved_payloads = gen.payload_tensors.clone();
             let saved_returned = gen.has_returned;
             // An `assert` in the body is a fact about the body, not about the rest of the caller.
             let saved_facts = gen.assert_facts.len();
+            let body_locals = u32::try_from(body_fn.locals.len()).expect("fewer than 2^32 locals");
+            gen.next_local = gen.next_local.max(body_locals);
+            let depth = gen.open_block();
 
-            let src_sym = body_fn.params[0].0.clone();
-            let dst_sym = body_fn.params[1].0.clone();
-            gen.env.insert(src_sym.clone(), (src_val, src_ty));
-            gen.env.insert(dst_sym.clone(), (result_val, target_ty));
-            gen.ast_env
-                .insert(src_sym.clone(), body_fn.params[0].1.clone());
-            gen.ast_env
-                .insert(dst_sym.clone(), body_fn.params[1].1.clone());
-            // The tiles are values here, not alloca slots. A stale `allocs` entry from
-            // a same-named binding at the site makes every read of the tile dereference
-            // it.
-            gen.allocs.remove(src_sym.as_ref());
-            gen.allocs.remove(dst_sym.as_ref());
+            for (i, value) in [(src_val, src_ty), (result_val, target_ty)]
+                .into_iter()
+                .enumerate()
+            {
+                let (name, ty) = &body_fn.params[i];
+                let local = gen.declare(name, body_fn.param_local(i));
+                // The tiles are values here, not slots.
+                gen.allocs.remove(&local);
+                gen.env.insert(local, value);
+                gen.ast_env.insert(local, ty.clone());
+            }
 
             for stmt in &body_fn.body {
                 // The trailing `return` exists because every Vx function returns; an
@@ -688,9 +703,14 @@ impl<'c> LowerToMelior<'c> for syntax::TransferExpr {
                 }
             }
 
+            // The saved tables already hold what the end of the block would give back.
+            gen.blocks.truncate(depth);
             gen.env = saved_env;
             gen.ast_env = saved_ast_env;
             gen.allocs = saved_allocs;
+            gen.names = saved_names;
+            gen.owned_tensors = saved_owned;
+            gen.payload_tensors = saved_payloads;
             gen.has_returned = saved_returned;
             gen.assert_facts.truncate(saved_facts);
         }
@@ -842,10 +862,7 @@ impl<'c> LowerToMelior<'c> for VjpExpr {
         let (c_val, _, current_b) = gen.generate_expr(cotangent, current_b)?;
 
         // Multiply grad by cotangent
-        let is_float = ret_ty.to_string().contains("f32")
-            || ret_ty.to_string().contains("f64")
-            || ret_ty.to_string().contains("f16")
-            || ret_ty.to_string().contains("bf16");
+        let is_float = super::expr::is_float_arith(ret_ty);
         let op_name = if is_float { "arith.mulf" } else { "arith.muli" };
         let mul_op = OperationBuilder::new(op_name, gen.loc())
             .add_operands(&[grad_val, c_val])
@@ -916,4 +933,45 @@ impl<'c> LowerToMelior<'c> for JvpExpr {
         let call_ref = current_b.append_operation(call_op);
         Ok((call_ref.result(0)?.into(), ret_ty, current_b))
     }
+}
+
+/// The `?n` facts of the tensor parameters this region reads, assumed at the entry of the
+/// kernel body, in parameter order. Only parameters the region reads: an assume for a tensor
+/// the body never touches would make the kernel take an operand it did not need.
+fn assume_mult_of_params<'c>(
+    gen: &mut MeliorGenerator<'c>,
+    this: &syntax::SpawnOnExpr,
+    body_block: melior::ir::BlockRef<'c, 'c>,
+) -> Result<(), LowerError> {
+    let mut used = std::collections::HashSet::new();
+    let mut note = |id: &syntax::IdentifierExpr| {
+        used.insert(gen.local_of(id));
+    };
+    for s in &this.stmts {
+        super::seam_cert::each_ident_in_stmt(s, &mut note);
+    }
+    if let Some(r) = &this.ret {
+        super::seam_cert::each_ident(r, &mut note);
+    }
+    // Cloned out of `gen` so the loop below can reach `gen.env` while the locals are held.
+    let candidates: Vec<(LocalId, Vec<(usize, u64)>)> = gen
+        .extent_mults
+        .iter()
+        .filter(|(local, _)| {
+            used.contains(&Some(*local))
+                && gen
+                    .ast_env
+                    .get(local)
+                    .and_then(tensor_dims_of)
+                    .is_some_and(|dims| dims.iter().any(|d| matches!(d, syntax::Dim::Dyn(_))))
+        })
+        .cloned()
+        .collect();
+    for (local, mults) in candidates {
+        let Some(&(val, mlir_ty)) = gen.env.get(&local) else {
+            continue;
+        };
+        super::assume_extents_are_multiples(gen, val, mlir_ty, &mults, body_block)?;
+    }
+    Ok(())
 }

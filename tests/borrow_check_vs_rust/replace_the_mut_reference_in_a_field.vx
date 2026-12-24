@@ -1,0 +1,20 @@
+// `t7.m` holds `&mut x3`. The program writes a second `&mut x3` into the same field. The fuzzer
+// found it (seed 4, program 268).
+//
+// RUST: E0499
+// VX: accepts
+// DIFFERS: Vx accepts it, see #5190: Rust keeps the old borrow in `t7.m` in use until the write. Vx ends it
+//   at the write, which looks sound.
+struct M {
+  m : &mut i64,
+}
+
+fn main() -> i32 {
+  let mut x2 = 9i64;
+  let mut x3 = x2;
+  let mut t7 = M {
+    m : &mut x3
+  };
+  t7.m = &mut x3;
+  return 0;
+}

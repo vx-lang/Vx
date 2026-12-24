@@ -15,9 +15,10 @@
 // - `return_before` and `return_after`: a `return` drops what is alive at that point;
 // - `nested_let`: a `let a` in an `if` between the two;
 // - `moved_first` and `maybe_moved`: a value that was moved, or may have been, drops once;
-// - `assigned`: a new value for `a` drops the old one first.
+// - `assigned`: a new value for `a` drops the old one first;
+// - `in_a_closure`: the two values of `a` are in the body of a closure.
 //
-// EXPECT: a2 d2 d1 | p3 a4 d4 d3 | v6 d6 d5 | a9 d9 d8 d7 | r10 a11 d11 d10 | d12 | d15 d14 | in17 d17 a18 d18 d16 | t19 d19 a20 d20 | t21 d21 a22 d22 | a22 d22 d21 | d23 a25 d25 d24 | 1 2 | end
+// EXPECT: a2 d2 d1 | p3 a4 d4 d3 | v6 d6 d5 | a9 d9 d8 d7 | r10 a11 d11 d10 | d12 | d15 d14 | in17 d17 a18 d18 d16 | t19 d19 a20 d20 | t21 d21 a22 d22 | a22 d22 d21 | d23 a25 d25 d24 | a27 d27 d26 | 1 2 | end
 
 import core::option;
 import std::vec;
@@ -33,7 +34,9 @@ impl Drop for Noisy {
 }
 
 fn n(id : i32) -> Noisy {
-  return Noisy { id: id };
+  return Noisy {
+    id: id
+  };
 }
 
 fn take(x : Noisy) -> void {
@@ -129,6 +132,15 @@ fn assigned() -> void {
   print!("a{} ", a.id);
 }
 
+fn in_a_closure() -> void {
+  let f = || {
+    let a = n(26);
+    let a = n(27);
+    print!("a{} ", a.id);
+  };
+  f();
+}
+
 fn a_vec() -> void {
   let mut v = Vec<i64>::new();
   v.push(1i64);
@@ -162,6 +174,8 @@ fn main() -> i32 {
   maybe_moved(false, 21);
   print!("| ");
   assigned();
+  print!("| ");
+  in_a_closure();
   print!("| ");
   a_vec();
   print!("| end\n");

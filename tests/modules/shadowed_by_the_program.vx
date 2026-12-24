@@ -9,11 +9,11 @@
 // uses each name where only a top-level use should be renamed.
 import core::iter;
 
-struct Count {
+pub struct Count {
   count : i64,
 }
 
-enum Kind {
+pub enum Kind {
   Count,
   Other,
 }
@@ -25,7 +25,9 @@ impl Count {
 }
 
 fn count(n : i64) -> Count {
-  return Count { count : n };
+  return Count {
+    count : n
+  };
 }
 
 fn iter() -> i64 {
@@ -54,7 +56,7 @@ fn kind_value(k : Kind) -> i64 {
   return v;
 }
 
-fn library_total() -> i64 {
+pub fn library_total() -> i64 {
   let c = count(5i64);
   return c.count() + c.count + iter() + kind_value(Kind::Count()) + core();
 }

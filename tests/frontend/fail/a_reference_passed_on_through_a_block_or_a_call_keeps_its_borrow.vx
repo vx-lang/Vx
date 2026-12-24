@@ -1,0 +1,266 @@
+//===- a_reference_passed_on_through_a_block_or_a_call_keeps_its_borrow.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A reference to an element of `v` reaches a holder through the value of a `match`, an `if` or
+// an `unsafe` block, through a closure or a method, or through a field of a function's result.
+// The holder then keeps the borrow. No function here has a loop.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+import std::vec;
+
+struct Holder {
+  r : &i64,
+}
+
+struct Pair {
+  a : &i64,
+  n : i64,
+}
+
+enum Maybe {
+  Yes(&i64),
+  No
+}
+
+impl Holder {
+  fn pick(self : &Holder, x : &i64) -> &i64 {
+    return x;
+  }
+}
+
+fn keep(h : &mut Holder, x : &i64) -> void {
+  h.r = x;
+}
+
+fn make_pair(x : &i64) -> Pair {
+  return Pair {
+    a : x,
+    n : 1i64
+  };
+}
+
+fn wrap(x : &i64) -> Maybe {
+  return Maybe::Yes(x);
+}
+
+fn one() -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(5i64);
+  return v;
+}
+
+// `rr` points at the reference `r`, so `*rr` is the reference into `v`.
+fn a_dereference_of_a_reference_to_a_reference() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let r = v.get_ref(0);
+  let rr = &r;
+  keep(&mut h, *rr);
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *h.r;
+}
+
+fn the_value_of_a_match(n : i64) -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let r = v.get_ref(0);
+  keep(&mut h, match n {
+    0 => {
+      r
+    }
+    _ => {
+      &zero
+    }
+  });
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *h.r;
+}
+
+fn the_value_of_an_unsafe_block() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let r = v.get_ref(0);
+  keep(&mut h, unsafe { r });
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *h.r;
+}
+
+// The closure `f` returns its argument.
+fn the_result_of_a_closure() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let f = |x : &i64| -> &i64 {
+    x
+  };
+  let r = v.get_ref(0);
+  keep(&mut h, f(r));
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *h.r;
+}
+
+// The method `pick` returns its argument.
+fn the_result_of_a_method() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let other = Holder {
+    r : &zero
+  };
+  let r = v.get_ref(0);
+  keep(&mut h, other.pick(r));
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *h.r;
+}
+
+// `make_pair(r)` returns a struct that holds `r`, and `.a` reads `r` out of it.
+fn a_field_of_the_result_of_a_function() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let r = v.get_ref(0);
+  keep(&mut h, make_pair(r).a);
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *h.r;
+}
+
+// `r` gets the reference that `h1` or `h2` holds, and `h1` holds one to `v`.
+fn a_field_read_that_a_match_chooses(n : i64) -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h1 = Holder {
+    r : &zero
+  };
+  let h2 = Holder {
+    r : &zero
+  };
+  keep(&mut h1, v.get_ref(0));
+  let mut r = &zero;
+  r = match n {
+    0 => {
+      h1.r
+    }
+    _ => {
+      h2.r
+    }
+  };
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *r;
+}
+
+fn a_field_read_in_an_unsafe_block() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h1 = Holder {
+    r : &zero
+  };
+  keep(&mut h1, v.get_ref(0));
+  let mut r = &zero;
+  r = unsafe { h1.r };
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *r;
+}
+
+// The new struct `h3` gets the reference that `h1` or `h2` holds.
+fn a_field_of_a_new_struct_that_an_if_chooses(c : bool) -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h1 = Holder {
+    r : &zero
+  };
+  let h2 = Holder {
+    r : &zero
+  };
+  keep(&mut h1, v.get_ref(0));
+  let h3 = Holder {
+    r : if c {
+      h1.r
+    } else {
+      h2.r
+    }
+  };
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *h3.r;
+}
+
+// The `if` gives the local reference `r` for the field of the new struct `h`.
+fn a_variable_that_an_if_chooses_for_a_field_of_a_new_struct(c : bool) -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let r = v.get_ref(0);
+  let h = Holder {
+    r : if c {
+      r
+    } else {
+      &zero
+    }
+  };
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *h.r;
+}
+
+fn a_variable_that_an_if_chooses_for_a_field(c : bool) -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let r = v.get_ref(0);
+  let mut h = Holder {
+    r : &zero
+  };
+  h.r = if c {
+    r
+  } else {
+    &zero
+  };
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *h.r;
+}
+
+// `wrap(r)` returns an enum value that holds `r`, and the `match` gives it the name `x`.
+fn a_name_that_a_match_gives_to_a_part_of_a_result() -> i64 {
+  let mut v = one();
+  let mut total = 0i64;
+  let r = v.get_ref(0);
+  match wrap(r) {
+    Maybe::Yes(x) => {
+      // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:9: Cannot borrow 'v' as mutable
+      v.push(6i64);
+      total = total + *x;
+    }
+    Maybe::No => {}
+  }
+  return total;
+}
+
+fn main() -> i32 {
+  return 0;
+}

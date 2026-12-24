@@ -1,0 +1,25 @@
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not vxc -j 2 %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: Error[E8001] {{.*}} Function '_the_part_that_names_the_changed_variable' cannot prove postcondition
+//
+// A change of a variable ends each part of a fact that names it. Here `_bump` can change `c.n`,
+// so the prover no longer knows `c.n == 5`, and it refuses the `ensures`.
+
+struct Counter {
+  n : i64,
+}
+
+fn _bump(c : &mut Counter) -> void {
+  c.n = 0i64;
+}
+
+fn _the_part_that_names_the_changed_variable(c : &mut Counter, k : i64) -> i64
+requires 0i64 <= k && k < 100i64 && c.n == 5i64
+ensures return == 5i64 {
+  _bump(c);
+  return c.n;
+}
+
+fn main() -> i32 {
+  return 0;
+}

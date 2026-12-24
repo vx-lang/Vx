@@ -1,0 +1,38 @@
+//===- vectors_compare_lane_by_lane.vx - Vx Compiler -------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Two vectors of one type compare lane by lane, and give a vector of `bool`. A comparison of
+// `u32` lanes is unsigned: 4000000000 is more than 1, though its top bit is set. The same
+// lanes as `i32` compare signed.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s
+// RUN: vxc --legacy-codegen %s 2>&1 | FileCheck %s
+// The flat code generator compiles it, with no fall back to the legacy one.
+// CHECK-NOT: declined
+// CHECK: f32 true false true false
+// CHECK-NEXT: i32 true false
+// CHECK-NEXT: u32 false true
+
+fn main() -> i32 {
+  let mut a : <4 x f32> = splat(1.0f32);
+  a[2] = 3.0f32;
+  let b : <4 x f32> = splat(2.0f32);
+  let lt = a < b;
+  let ge = a >= b;
+  println!("f32 {} {} {} {}", lt[0], ge[0], ge[2], lt[2]);
+  let x : <4 x i32> = splat(-1);
+  let y : <4 x i32> = splat(1);
+  let signed = x < y;
+  let equal = x == y;
+  println!("i32 {} {}", signed[0], equal[3]);
+  let big : <4 x u32> = splat(4000000000u32);
+  let one : <4 x u32> = splat(1u32);
+  let unsigned = big < one;
+  let more = big > one;
+  println!("u32 {} {}", unsigned[1], more[1]);
+  return 0;
+}

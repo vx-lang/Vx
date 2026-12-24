@@ -58,6 +58,39 @@ pub struct FnSig {
     /// The length of an `ensures valid(return, n)`, when it is a parameter or a number. The code
     /// generator tells LLVM after each call that the result points at `n` elements.
     pub ret_valid: Option<crate::hir::check::pointer_clauses::Length>,
+    /// Which files can call the function. A program that links the function through a `.vxlib`
+    /// interface is another compile, so it can call only a `pub` function.
+    pub visibility: crate::gid::Visibility,
+    /// The name of the file that declares the function, with no folder, for the error that
+    /// refuses a call of a function that is not `pub`.
+    pub file: Option<crate::symbol::Symbol>,
+}
+
+/// The GID of the `extern` function `name`. An `extern` names a global symbol that links by name,
+/// so its GID is the name alone, in module 0.
+pub fn extern_gid(name: &str) -> TypeId {
+    TypeId::new(
+        0,
+        crate::hash::DefPath::Named(name).compute_symbol_hash(),
+        0,
+        0,
+    )
+}
+
+impl FnSig {
+    /// A function of an `extern` block, which follows the C ABI.
+    pub fn is_extern(&self, name: &str) -> bool {
+        self.gid == extern_gid(name)
+    }
+}
+
+/// The name of the file `path`, with no folder. An interface keeps only this name, so that it
+/// does not depend on the folder of the build.
+pub fn file_name_only(path: &crate::symbol::Symbol) -> crate::symbol::Symbol {
+    std::path::Path::new(path.as_ref())
+        .file_name()
+        .map(|name| crate::symbol::Symbol::from(name.to_string_lossy().as_ref()))
+        .unwrap_or_else(|| path.clone())
 }
 
 /// The generic field-type information the flat path needs to resolve a member access *through a
@@ -71,8 +104,66 @@ pub struct FnSig {
 pub struct StructFields {
     /// Generic parameter names in declaration order (`[T]` for `Vec<T>`) — the substitution keys.
     pub generics: Vec<crate::symbol::Symbol>,
+    /// Which files can name the struct.
+    pub level: TypeLevel,
     /// Each field's name and *declared* (possibly generic) AST type, in declaration order.
     pub fields: Vec<(crate::symbol::Symbol, crate::syntax::Type)>,
+    /// The level of each field, in the order of `fields`.
+    pub field_levels: Vec<crate::syntax::FieldLevel>,
+}
+
+impl StructFields {
+    /// The level of the field `name`, when the struct has that field.
+    pub fn field_level(&self, name: &str) -> Option<crate::syntax::FieldLevel> {
+        assert_eq!(
+            self.fields.len(),
+            self.field_levels.len(),
+            "a struct has a level for each field"
+        );
+        let i = self.fields.iter().position(|(f, _)| f.as_ref() == name)?;
+        Some(self.field_levels[i])
+    }
+}
+
+/// The level of a struct or an enum, and the name of its file with no folder. A program that
+/// links the type through a `.vxlib` is another compile, so it can name only a `pub` type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeLevel {
+    pub visibility: crate::gid::Visibility,
+    pub file: Option<crate::symbol::Symbol>,
+}
+
+/// A trait, for the interface file: its level and what each impl of it must give.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraitSig {
+    pub level: TypeLevel,
+    /// `pub sealed trait`: only the package of the trait can implement it.
+    pub sealed: bool,
+    pub generics: Vec<crate::symbol::Symbol>,
+    /// `type Item;`: a type that each impl binds.
+    pub assoc_types: Vec<crate::symbol::Symbol>,
+    pub methods: Vec<TraitMethodSig>,
+}
+
+/// A method of a trait, for the interface file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraitMethodSig {
+    pub name: crate::symbol::Symbol,
+    pub params: Vec<crate::syntax::Type>,
+    pub ret_ty: crate::syntax::Type,
+    /// Whether the trait gives a default body, so that an impl can leave the method out.
+    pub has_default: bool,
+}
+
+/// A `const` with a number or `bool` type, for the interface file. A program that links the
+/// library uses the value in place of the name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConstSig {
+    pub level: TypeLevel,
+    pub ty: crate::syntax::ElementType,
+    /// The value as a literal of `ty`, such as `4`, `-1`, `0.5` or `true`. `Err` says why the
+    /// interface cannot hold the value, for the report of `--emit-interface`.
+    pub value: Result<crate::symbol::Symbol, String>,
 }
 
 /// A data-carrying enum's declaration for the flat path: its generic parameter names and each
@@ -97,6 +188,8 @@ pub struct FnBody {
     pub name: crate::symbol::Symbol,
     pub params: Vec<crate::syntax::Type>,
     pub ret_ty: crate::syntax::Type,
+    /// An `extern fn`: C calls it by its name, so a copy in another compile follows the C ABI too.
+    pub exported: bool,
     pub hir: Vec<crate::bytecode::HirInstruction>,
     /// The body's type stream (global GIDs), indexed by each instruction's `type_idx`.
     pub types: Vec<TypeId>,
@@ -127,6 +220,8 @@ pub struct ImmutableGlobalRegistry {
     /// data-carrying (tagged-union) enum is omitted, so constructing/matching one declines to the AST
     /// path (#227). Populated by `build_frozen_registry` and when deserialized from a `.vxlib`.
     pub enum_variants: FxHashMap<crate::symbol::Symbol, Vec<crate::symbol::Symbol>>,
+    /// The level of each enum of `enum_variants`, by name.
+    pub enum_levels: FxHashMap<crate::symbol::Symbol, TypeLevel>,
     /// Base struct declarations keyed by name, carrying each field's *declared* (possibly generic)
     /// AST type — the field `Type`s the frozen `layouts` erase (a pointer field becomes `Opaque`).
     /// The flat path substitutes a monomorphized instance's type arguments into these to recover a
@@ -151,6 +246,11 @@ pub struct ImmutableGlobalRegistry {
     /// import-vs-import conflict (the name then resolves in *neither* artifact, whatever order
     /// they merged in). Merge-session state only — never serialized (#291).
     pub merge_state: MergeState,
+    /// Each trait by name, with its level and the signatures of its methods. A program that
+    /// links a library through its `.vxlib` cannot use the traits yet. The API diff compares them.
+    pub traits: FxHashMap<crate::symbol::Symbol, TraitSig>,
+    /// Each `const` with a number or `bool` type, by name, with its level and value.
+    pub consts: FxHashMap<crate::symbol::Symbol, ConstSig>,
     /// The program's `const` tables, sorted by name, so that an instruction reading one can name
     /// it by its position. Filled by `build_frozen_registry`; empty when deserialized from a
     /// `.vxlib`.
@@ -324,10 +424,11 @@ impl ConstTable {
     }
 
     /// The MLIR type of the table, `memref<64xf64>`.
-    pub fn memref_type(&self) -> String {
+    pub fn memref_type(&self) -> crate::mlir_ty::MemrefTy {
         let elem =
-            crate::mlir_ty::mlir_scalar(&self.elem).expect("a table's element has an MLIR type");
-        format!("memref<{}x{}>", self.len, elem)
+            crate::mlir_ty::ScalarTy::of(&self.elem).expect("a table's element has an MLIR type");
+        let len = i64::try_from(self.len).expect("a table's length fits in an i64");
+        crate::mlir_ty::MemrefTy::new(vec![Some(len)], elem)
     }
 
     /// The table's read-only global, one line of MLIR.
@@ -352,6 +453,10 @@ pub struct MergeState {
     pub poisoned_methods: FxHashSet<(TypeId, crate::symbol::Symbol)>,
     pub imported_enums: FxHashSet<crate::symbol::Symbol>,
     pub poisoned_enums: FxHashSet<crate::symbol::Symbol>,
+    pub imported_traits: FxHashSet<crate::symbol::Symbol>,
+    pub poisoned_traits: FxHashSet<crate::symbol::Symbol>,
+    pub imported_consts: FxHashSet<crate::symbol::Symbol>,
+    pub poisoned_consts: FxHashSet<crate::symbol::Symbol>,
 }
 
 /// Which table a poisoned name was tombstoned in — see [`ImmutableGlobalRegistry::poisoned_reason`].
@@ -455,6 +560,19 @@ impl ImmutableGlobalRegistry {
             layouts.insert(def.id, def);
         }
 
+        // A field or an enum payload of a closure type holds the closure pair, which no
+        // declaration gives.
+        let pair = crate::hir::flatten::closure_pair_gid();
+        if !layouts.contains_key(&pair)
+            && layouts
+                .values()
+                .any(|def| def.by_value_dependencies.contains(&pair))
+        {
+            let def = crate::layout::closure_pair_layout().type_definition();
+            node_map.insert(def.id, graph.add_node(def.id));
+            layouts.insert(def.id, def);
+        }
+
         // 2. Add dependency edges
         for def in layouts.values() {
             let source_idx = *node_map.get(&def.id).unwrap();
@@ -492,10 +610,13 @@ impl ImmutableGlobalRegistry {
             methods: FxHashMap::default(),
             bodies: FxHashMap::default(),
             enum_variants: FxHashMap::default(),
+            enum_levels: FxHashMap::default(),
             structs: FxHashMap::default(),
             structs_with_invariants: Default::default(),
             enum_data: FxHashMap::default(),
             merge_state: MergeState::default(),
+            traits: FxHashMap::default(),
+            consts: FxHashMap::default(),
             const_tables: Vec::new(),
             layout_by_base_name,
         })
@@ -529,9 +650,10 @@ impl ImmutableGlobalRegistry {
         Some((at, &self.const_tables[at]))
     }
 
-    /// The unique modelled layout of a struct or enum, by base name (`Vec<i32>` asks for `Vec`): the
-    /// fallback for a monomorphized cross-module instance whose base GID name resolution left
-    /// unattached. Resolve the unique declaration first, then require a complete layout.
+    /// The unique modelled layout of a struct or enum, by the name of its declaration (`Vec` for a
+    /// `Vec<i32>`): the fallback for a monomorphized cross-module instance whose base GID name
+    /// resolution left unattached. Resolve the unique declaration first, then require a complete
+    /// layout.
     /// Incomplete declarations also count when checking name ambiguity.
     ///
     /// One hash probe. This used to walk every layout comparing names, once per nominal-typed
@@ -539,7 +661,7 @@ impl ImmutableGlobalRegistry {
     /// The index is checked on every call, because `layouts` is a public field: a table grown
     /// behind the index would otherwise answer from a table that no longer exists.
     pub fn layout_gid_by_base_name(&self, name: &str) -> Option<TypeId> {
-        let base = name.split('<').next().unwrap_or(name);
+        crate::syntax::types::assert_no_type_args_in_name(name);
         assert_eq!(
             self.layout_by_base_name.built_from,
             self.layouts.len(),
@@ -547,7 +669,7 @@ impl ImmutableGlobalRegistry {
         );
         self.layout_by_base_name
             .by_base_name
-            .get(base)
+            .get(name)
             .copied()
             .flatten()
     }
@@ -642,11 +764,37 @@ impl ImmutableGlobalRegistry {
             &mut self.merge_state.poisoned_enums,
             other.enum_variants,
         );
+        // An enum that two interfaces declare with the same variants keeps the lower level.
+        for (name, level) in other.enum_levels {
+            if !self.merge_state.imported_enums.contains(&name) {
+                continue;
+            }
+            match self.enum_levels.get(&name) {
+                Some(kept) if kept.visibility <= level.visibility => {}
+                _ => {
+                    self.enum_levels.insert(name, level);
+                }
+            }
+        }
+        let poisoned = &self.merge_state.poisoned_enums;
+        self.enum_levels.retain(|name, _| !poisoned.contains(name));
         // Imported structs' declared field types, GID-keyed (#291), so member access on an
         // imported struct resolves from the registry with no AST (#219).
         for (gid, fields) in other.structs {
             self.structs.entry(gid).or_insert(fields);
         }
+        merge_imported_table(
+            &mut self.traits,
+            &mut self.merge_state.imported_traits,
+            &mut self.merge_state.poisoned_traits,
+            other.traits,
+        );
+        merge_imported_table(
+            &mut self.consts,
+            &mut self.merge_state.imported_consts,
+            &mut self.merge_state.poisoned_consts,
+            other.consts,
+        );
     }
 
     /// Whether `name` was tombstoned by `merge_from`'s conflict policy — defined in more than one
@@ -830,7 +978,7 @@ mod tests {
     }
 
     /// An incomplete declaration still makes a shared name ambiguous.
-    /// A generic instance asks for its base declaration.
+    /// A name answers only when one declaration has it.
     #[test]
     fn layout_gid_by_base_name_requires_a_unique_declaration() {
         let mut stub = make_def("Vec", 1, 100, vec![]);
@@ -841,7 +989,8 @@ mod tests {
         let reg = ImmutableGlobalRegistry::build_and_validate(vec![stub, vec_b, point_a, point_b])
             .unwrap();
 
-        assert_eq!(reg.layout_gid_by_base_name("Vec<i32>"), None);
+        // An incomplete declaration counts too: a stub and a layout share the name.
+        assert_eq!(reg.layout_gid_by_base_name("Vec"), None);
         // Two distinct non-stub layouts share the name: ambiguous, so no answer.
         assert_eq!(reg.layout_gid_by_base_name("Point"), None);
         // No such layout at all.
@@ -1048,12 +1197,18 @@ mod tests {
             ret_prov: 0,
             is_unsafe: false,
             ret_valid: None,
+            visibility: crate::gid::Visibility::Public,
+            file: None,
         }
     }
 
     fn point_fields(field_names: &[&str]) -> StructFields {
         StructFields {
             generics: Vec::new(),
+            level: crate::registry::TypeLevel {
+                visibility: crate::gid::Visibility::Public,
+                file: None,
+            },
             fields: field_names
                 .iter()
                 .map(|f| {
@@ -1063,6 +1218,7 @@ mod tests {
                     )
                 })
                 .collect(),
+            field_levels: vec![crate::syntax::FieldLevel::PUBLIC; field_names.len()],
         }
     }
 
@@ -1098,11 +1254,17 @@ mod tests {
         let plain = named("Plain", 4);
         let mut reg = ImmutableGlobalRegistry::build_and_validate(vec![]).unwrap();
         let mut add = |w1: u64, generics: &[&str], fields: Vec<Type>| {
+            let field_levels = vec![crate::syntax::FieldLevel::PUBLIC; fields.len()];
             reg.structs.insert(
                 TypeId::new(1, w1, 0, 0),
                 StructFields {
                     generics: generics.iter().map(|g| Symbol::from(*g)).collect(),
+                    level: crate::registry::TypeLevel {
+                        visibility: crate::gid::Visibility::Public,
+                        file: None,
+                    },
                     fields: fields.into_iter().map(|f| (Symbol::from("f"), f)).collect(),
+                    field_levels,
                 },
             );
         };
@@ -1223,5 +1385,34 @@ mod tests {
             .fn_sigs
             .contains_key(&crate::symbol::Symbol::from("helper")));
         assert_eq!(reg.structs.len(), 1);
+    }
+
+    /// An enum that two interfaces declare with the same variants keeps the lower of its two
+    /// levels. An enum that they declare with different variants keeps no level.
+    #[test]
+    fn merge_keeps_the_lower_level_of_an_enum() {
+        use crate::gid::Visibility::{Private, Public};
+        use crate::symbol::Symbol;
+        let color = Symbol::from("Color");
+        let with_enum = |variant: &str, visibility| {
+            let mut reg = ImmutableGlobalRegistry::build_and_validate(vec![]).unwrap();
+            reg.enum_variants
+                .insert(color.clone(), vec![Symbol::from(variant)]);
+            let file = None;
+            reg.enum_levels
+                .insert(color.clone(), TypeLevel { visibility, file });
+            reg
+        };
+        for (first, second) in [(Public, Private), (Private, Public)] {
+            let mut reg = ImmutableGlobalRegistry::build_and_validate(vec![]).unwrap();
+            reg.merge_from(with_enum("Red", first));
+            reg.merge_from(with_enum("Red", second));
+            assert_eq!(reg.enum_levels[&color].visibility, Private);
+        }
+        let mut reg = ImmutableGlobalRegistry::build_and_validate(vec![]).unwrap();
+        reg.merge_from(with_enum("Red", Public));
+        reg.merge_from(with_enum("Green", Public));
+        assert!(!reg.enum_variants.contains_key(&color));
+        assert!(!reg.enum_levels.contains_key(&color));
     }
 }

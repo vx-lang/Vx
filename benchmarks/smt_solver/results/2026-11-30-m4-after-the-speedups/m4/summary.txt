@@ -1,0 +1,29 @@
+Each figure is the median of the medians of the rounds, with the fastest and the slowest
+round in brackets, in microseconds.
+
+Start: a new solver and its first answer (20 starts in each round)
+  z3: 2766 (2704..2810)
+  vx: 155 (152..350)
+
+Each obligation, warm, in one session (1000 runs in each round): z3 | vx | vx/z3
+  contract_sync:unsat         60.9 (60.6..61.7) |     8.0 (7.9..17.8) | 0.13
+  contract_relaxed:sat       127.5 (125.0..127.7) |     9.9 (9.7..14.8) | 0.08
+  buffer_sync:unsat           46.0 (45.4..46.4) |     3.8 (3.7..4.9) | 0.08
+  buffer_relaxed:sat          72.2 (71.6..73.3) |     3.6 (3.5..4.5) | 0.05
+  value70000_sync:unsat       45.7 (45.4..45.8) |     4.6 (4.5..5.5) | 0.10
+  value70000_relaxed:sat     103.3 (101.5..103.6) |     6.4 (6.4..7.2) | 0.06
+  valuemax_sync:unsat         46.2 (46.0..46.5) |     4.5 (4.5..4.8) | 0.10
+  geometric mean of vx/z3: 0.08. vx is faster on 7 of 7. Smallest ratio 0.05, largest 0.13.
+
+Where the time of vx goes: parse (vxc reads the query) | solve (one call into the library, with the text of its reply) | check (vxc checks the reply)
+  contract_sync           2.7 |     3.1 |    1.5   vars=1, clauses=4, proof_steps=1
+  contract_relaxed        2.4 |     5.0 |    1.6   vars=65, clauses=4, proof_steps=0
+  buffer_sync             1.5 |     1.3 |    0.6   vars=1, clauses=2, proof_steps=1
+  buffer_relaxed          1.2 |     1.2 |    0.6   vars=1, clauses=2, proof_steps=0
+  value70000_sync         1.6 |     1.8 |    0.8   vars=1, clauses=2, proof_steps=1
+  value70000_relaxed      1.4 |     3.8 |    0.7   vars=65, clauses=2, proof_steps=0
+  valuemax_sync           1.5 |     1.8 |    0.8   vars=1, clauses=2, proof_steps=1
+
+Whole compile of tests/warnings/pass/w1027_relaxed_transfer_loses_visibility.vx, in ms (10 runs each):
+  z3: median 74.2, fastest 72.7, slowest 76.5
+  vx: median 71.2, fastest 69.9, slowest 72.8

@@ -73,11 +73,34 @@ impl GenericParam {
     }
 }
 
+/// One side of a `where Reachable<A, B>` clause, as the program wrote it.
+#[derive(Debug, PartialEq, Clone)]
+pub struct ReachableSide {
+    pub topology: Topology,
+    /// The side is a bare name (`D`), not a `Topology::D` reference. A bare name must be a
+    /// topology parameter of the function.
+    pub bare: bool,
+}
+
+impl std::fmt::Display for ReachableSide {
+    /// The side as the program wrote it: `D` or `Topology::CPU`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.bare {
+            f.write_str(&self.topology.display_name())
+        } else {
+            write!(f, "{}", self.topology)
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Clone)]
 pub struct Function {
     pub name: Symbol,
     pub generics: Vec<GenericParam>,
     pub params: Vec<(Symbol, Type)>,
+    /// Each local variable of the function, indexed by [`LocalId`]: the parameters first, in
+    /// order. Empty until `number_locals` runs.
+    pub locals: Vec<LocalInfo>,
     /// The parameters written `mut x : T`. The others, like a `let` without `mut`, cannot be
     /// assigned or borrowed `&mut`.
     pub mut_params: Vec<Symbol>,
@@ -85,17 +108,24 @@ pub struct Function {
     pub return_type: Type,
     pub requires: Vec<Expr>,
     pub ensures: Vec<Expr>,
-    /// `where Reachable<S, D>` constraints: pairs of topology names (generic topology
-    /// variables or concrete topologies) that must have a transfer path in the cost
-    /// graph. Discharged at each generic call once the variables are bound.
-    pub where_transfers: Vec<(Symbol, Symbol)>,
+    /// `where Reachable<S, D>` constraints: pairs of topologies that must have a transfer path
+    /// in the cost graph. A side is a topology parameter (`D`) or a fixed topology
+    /// (`Topology::CPU`). A clause with a parameter is checked at each call, and a clause with
+    /// two fixed topologies is checked once, at the declaration.
+    pub where_transfers: Vec<(ReachableSide, ReachableSide)>,
     /// `unsafe fn`: the function states a contract its caller must discharge, so a call needs an
     /// unsafe context. The body is not itself one (Rust 2024): an unsafe operation inside still
     /// needs its own `unsafe` block.
     pub is_unsafe: bool,
-    /// `pub fn`: the object file exports the function under its own name. Any other function
-    /// the program defines is hidden (docs/lang/abi.md, section 4).
-    pub is_pub: bool,
+    /// `without invariant`: a helper of the file of a type with an invariant, which gets and gives
+    /// back values whose invariant may not hold. Only code in that file can call it.
+    pub without_invariant: bool,
+    /// `pub fn` (any file can call the function), `pkg fn` (any file of its package) or
+    /// neither (only its own file). docs/discussions/private_functions.md has the rules.
+    pub visibility: crate::gid::Visibility,
+    /// `extern fn`: the object file exports the function under its own name. A private function
+    /// has internal linkage, and any other function is hidden (docs/lang/abi.md, section 4).
+    pub exported: bool,
     pub body: Vec<Statement>,
     pub doc_comment: Option<String>,
     /// Where the function's name is written. A diagnostic about the function as a whole, such
@@ -106,11 +136,24 @@ pub struct Function {
     /// instance checked from its caller still names the file it was written in. `None` for a
     /// function built in memory.
     pub file: Option<Symbol>,
+    /// The package of `file`, as [`Program::package`] says.
+    pub package: Option<Symbol>,
 }
 
 impl Function {
+    /// Whether `name` is a topology parameter of the function (`<D : Topology>`).
+    pub fn is_topology_param(&self, name: &str) -> bool {
+        self.generics.iter().any(|g| match g {
+            GenericParam::Type { name: n, bounds } => {
+                n.as_ref() == name && bounds.iter().any(|b| b.trait_name.as_ref() == "Topology")
+            }
+            _ => false,
+        })
+    }
+
     pub fn clone_signature(&self, preserve_body: bool) -> Self {
         Self {
+            locals: Vec::new(),
             name: self.name.clone(),
             generics: self.generics.clone(),
             params: self.params.clone(),
@@ -121,7 +164,9 @@ impl Function {
             ensures: self.ensures.clone(),
             where_transfers: self.where_transfers.clone(),
             is_unsafe: self.is_unsafe,
-            is_pub: self.is_pub,
+            visibility: self.visibility,
+            exported: self.exported,
+            without_invariant: self.without_invariant,
             body: if preserve_body || !self.generics.is_empty() {
                 self.body.clone()
             } else {
@@ -130,6 +175,7 @@ impl Function {
             doc_comment: self.doc_comment.clone(),
             span: self.span,
             file: self.file.clone(),
+            package: self.package.clone(),
         }
     }
 }
@@ -159,8 +205,60 @@ pub struct StructDecl {
     /// The `invariant` clauses, in which `self` is a value of the type. Only the module that
     /// declares a type with an invariant can change its fields.
     pub invariants: Vec<crate::syntax::Expr>,
+    /// `pub`, `pkg` or neither, as for [`Function::visibility`]. A file that the level does not
+    /// reach cannot name the struct.
+    pub visibility: crate::gid::Visibility,
+    /// The level of each field, in the order of `fields`.
+    pub field_levels: Vec<FieldLevel>,
     pub place: DeclPlace,
     pub doc_comment: Option<String>,
+}
+
+/// The level to read a field and the level to change it, as in `pub get pkg set len : u64`. The
+/// level to change is never more than the level to read.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub struct FieldLevel {
+    pub read: crate::gid::Visibility,
+    pub write: crate::gid::Visibility,
+}
+
+impl FieldLevel {
+    /// A field that each file can read and change, as a field of a struct that the compiler
+    /// makes.
+    pub const PUBLIC: FieldLevel = FieldLevel {
+        read: crate::gid::Visibility::Public,
+        write: crate::gid::Visibility::Public,
+    };
+
+    /// The level as the program writes it before the field name, such as `pub get pkg set`.
+    pub fn written(&self) -> String {
+        use crate::gid::Visibility::*;
+        let word = |v| match v {
+            Private => "",
+            Package => "pkg",
+            Public => "pub",
+        };
+        match (self.read, self.write) {
+            (Private, _) => "private".to_string(),
+            (read, write) if read == write => format!("`{}`", word(read)),
+            (read, Private) => format!("`{} get`", word(read)),
+            (read, write) => format!("`{} get {} set`", word(read), word(write)),
+        }
+    }
+}
+
+impl StructDecl {
+    /// The level of the field `name`, when the struct has that field.
+    pub fn field_level(&self, name: &str) -> Option<FieldLevel> {
+        assert_eq!(
+            self.fields.len(),
+            self.field_levels.len(),
+            "the struct `{}` has a level for each field",
+            self.name
+        );
+        let i = self.fields.iter().position(|(f, _)| f.as_ref() == name)?;
+        Some(self.field_levels[i])
+    }
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -168,6 +266,9 @@ pub struct EnumDecl {
     pub name: Symbol,
     pub generics: Vec<GenericParam>,
     pub variants: Vec<(Symbol, Option<Vec<Type>>)>,
+    /// `pub`, `pkg` or neither, as for [`Function::visibility`]. A file that the level does not
+    /// reach cannot name the enum.
+    pub visibility: crate::gid::Visibility,
     pub place: DeclPlace,
     pub doc_comment: Option<String>,
 }
@@ -175,6 +276,8 @@ pub struct EnumDecl {
 #[derive(Debug, PartialEq, Clone)]
 pub struct ExternDecl {
     pub name: Symbol,
+    /// `pub fn` or `pkg fn` in the `extern` block, as for [`Function::visibility`].
+    pub visibility: crate::gid::Visibility,
     pub is_safe: bool,
     /// The memory parameters, the `M` of `fn f<M : Memory>(p : *mut f32 in Memory::M)`. Each
     /// call binds them to the memories of its pointer arguments.
@@ -188,6 +291,8 @@ pub struct ExternDecl {
     pub span: Span,
     /// The file of the declaration, set as for the other items.
     pub file: Option<Symbol>,
+    /// The package of `file`, as [`Program::package`] says.
+    pub package: Option<Symbol>,
     /// The `///` lines above the declaration. Six library modules are nothing but an extern
     /// block, so without this they had no way to say what their functions do.
     pub doc_comment: Option<String>,
@@ -221,6 +326,11 @@ pub struct TraitDecl {
     /// `type Item;`. A name the trait's signatures may write as `Self::Item`, which every
     /// impl binds to a type of its own.
     pub assoc_types: Vec<Symbol>,
+    /// `pub`, `pkg` or neither, as for [`Function::visibility`]. A file that the level does not
+    /// reach cannot name the trait.
+    pub visibility: crate::gid::Visibility,
+    /// `pub sealed trait`: each file can use the trait, and only its own package can implement it.
+    pub sealed: bool,
     pub place: DeclPlace,
 }
 
@@ -245,6 +355,9 @@ pub struct ImplBlock {
     pub is_unsafe: bool,
     /// `extern impl`: an impl in a file that does not declare its type.
     pub is_extern: bool,
+    /// `Package` for `pkg impl`, which only its own package can use. `Public` for an impl with
+    /// no level: it then has the level of its trait.
+    pub visibility: crate::gid::Visibility,
     /// At the `impl` keyword.
     pub place: DeclPlace,
 }
@@ -260,6 +373,7 @@ impl ImplBlock {
             copied_defaults: self.copied_defaults.clone(),
             is_unsafe: self.is_unsafe,
             is_extern: self.is_extern,
+            visibility: self.visibility,
             place: self.place.clone(),
             // Always preserve method bodies: methods only exist in impl blocks, so
             // method-call monomorphization clones the body from the type-check env
@@ -471,6 +585,11 @@ pub struct ConstDecl {
     pub ty: Type,
     pub expr: Expr,
     pub span: Span,
+    /// `pub`, `pkg` or neither, as for [`Function::visibility`]. A file that the level does not
+    /// reach cannot name the constant.
+    pub visibility: crate::gid::Visibility,
+    /// The file of the constant, set as for the other items.
+    pub file: Option<Symbol>,
     pub doc_comment: Option<String>,
 }
 
@@ -484,6 +603,13 @@ pub struct Program {
     /// The path this module was read from, as the compiler was given it or as the import
     /// search found it. Diagnostics name it. `None` for a program built in memory.
     pub file: Option<Symbol>,
+    /// The package the module belongs to: `core`, `std`, a package given with `--package`, or
+    /// the empty name for the files of the program itself. A `pkg fn` is visible to each
+    /// file of its package. `None` for a program built in memory.
+    pub package: Option<Symbol>,
+    /// The module is a file of the standard library. Of its functions with a type error, only
+    /// those that the program uses report the error. Every other module reports all its errors.
+    pub standard_library: bool,
     pub imports: Vec<ImportDecl>,
     pub macros: Vec<MacroDefDecl>,
     pub externs: Vec<ExternDecl>,
@@ -511,6 +637,15 @@ pub struct Program {
     /// it wrote. It is the macro call when another module declares the macro, because the
     /// places in that code are in the other file. `None` keeps the places in the code.
     pub macro_call_sites: Vec<Option<crate::syntax::Span>>,
+    /// For each macro expansion in this module, by its id less 1: the module that defines the
+    /// macro whose body wrote the tokens, or `None` for this module. A name has the privileges
+    /// of that module (docs/lang/visibility.md, section 4, rule 3).
+    pub macro_homes: Vec<Option<Symbol>>,
+    /// For each macro expansion in this module, by its id less 1: a place in the file of the
+    /// module in `macro_homes` that holds the tokens. A macro moves the tokens of an argument to
+    /// where its body uses them, so their place is the macro call that holds them. `None` keeps
+    /// the places in the tokens.
+    pub macro_written_at: Vec<Option<crate::syntax::Span>>,
     /// The package of this module, when `vxc --no-trusted-code` names it. Trusted code in the
     /// module is then an error.
     pub no_trusted_code: Option<Symbol>,
@@ -536,6 +671,7 @@ impl Program {
             .flat_map(|t| t.methods.iter_mut());
         for f in functions.chain(methods).chain(lowerings) {
             f.file = file.clone();
+            f.package = self.package.clone();
         }
         let places = self.structs.iter_mut().map(|s| &mut s.place);
         let places = places.chain(self.enums.iter_mut().map(|e| &mut e.place));
@@ -549,6 +685,10 @@ impl Program {
         }
         for ext in &mut self.externs {
             ext.file = file.clone();
+            ext.package = self.package.clone();
+        }
+        for c in &mut self.consts {
+            c.file = file.clone();
         }
     }
 
@@ -556,6 +696,8 @@ impl Program {
         Self {
             module_path: self.module_path.clone(),
             file: self.file.clone(),
+            package: self.package.clone(),
+            standard_library: self.standard_library,
             // Not carried: a signature-only copy is taken after expansion, when the list is
             // already empty, and carrying it would expand the same call a second time.
             item_macros: Vec::new(),
@@ -595,6 +737,8 @@ impl Program {
                 })
                 .collect(),
             macro_call_sites: self.macro_call_sites.clone(),
+            macro_homes: self.macro_homes.clone(),
+            macro_written_at: self.macro_written_at.clone(),
             no_trusted_code: self.no_trusted_code.clone(),
         }
     }

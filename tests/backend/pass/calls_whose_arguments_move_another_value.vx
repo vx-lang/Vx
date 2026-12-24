@@ -1,0 +1,82 @@
+//===- calls_whose_arguments_move_another_value.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// An argument of a call on `v` can read `v`, or move a value that is not `v`.
+// A method that takes `self` by value moves its own receiver. All of these compile.
+//
+// EXPECT: 1 1 1 5 3 2
+
+import std::vec;
+
+struct Pair {
+  a : Vec<i64>,
+  b : Vec<i64>,
+}
+
+fn take(v : Vec<i64>) -> i64 {
+  return v.len() as i64;
+}
+
+fn one() -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(1i64);
+  return v;
+}
+
+fn an_argument_reads_the_receiver() -> i64 {
+  let mut v = one();
+  v.push(v.len() as i64);
+  return v[1];
+}
+
+fn an_argument_moves_another_vector() -> i64 {
+  let mut v = one();
+  let w = one();
+  v.push(take(w));
+  return v[1];
+}
+
+fn an_argument_moves_another_field() -> i64 {
+  let mut p = Pair {
+    a : one(), b : one()
+  };
+  p.a.push(take(p.b));
+  return p.a[1];
+}
+
+fn an_index_moves_another_vector() -> i64 {
+  let mut v = one();
+  let w = one();
+  v[take(w) as i32 - 1] = 5i64;
+  return v[0];
+}
+
+fn a_method_moves_its_own_receiver() -> i64 {
+  let o = Option<i64>::Some(3i64);
+  return o.unwrap_or(4i64);
+}
+
+fn the_receiver_is_moved_after_the_call() -> i64 {
+  let mut v = one();
+  v.push(2i64);
+  return take(v);
+}
+
+fn main() -> i32 {
+  print(an_argument_reads_the_receiver());
+  print!(" ");
+  print(an_argument_moves_another_vector());
+  print!(" ");
+  print(an_argument_moves_another_field());
+  print!(" ");
+  print(an_index_moves_another_vector());
+  print!(" ");
+  print(a_method_moves_its_own_receiver());
+  print!(" ");
+  print(the_receiver_is_moved_after_the_call());
+  return 0;
+}

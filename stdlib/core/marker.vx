@@ -32,7 +32,7 @@
 ///
 /// Enforced for a struct and for a payload-free enum. A generic enum is not treated as linear
 /// at all, so `Option` and `Result` survive a move whether or not they declare this (Vx#715).
-trait Copy {}
+pub trait Copy {}
 
 /// The scalars already copy on every read. The impls are here so a generic body bounded by
 /// `T : Copy` can be instantiated at one of them, which is what the bound is for.
@@ -60,33 +60,39 @@ stamp_copy!(bool);
 /// The compiler derives it: a struct or an enum is `Send` when each of its fields is. A raw
 /// pointer and a closure type are not. A type that holds a raw pointer and is safe to move writes
 /// `unsafe impl Send for T {}`, as `Vec` does.
-trait Send {}
+pub trait Send {}
 
 /// A type that two tasks may use through `&T` at the same time.
 ///
 /// The compiler derives it as it derives `Send`. `SharedCell` is never `Sync`, because code can
 /// write its value through `&`. An atomic holds a `SharedCell` and opts in with `unsafe impl`.
-trait Sync {}
+pub trait Sync {}
 
 /// A type that holds no reference, at any depth of its fields. A value of it can outlive the
 /// locals of the task that made it, so a channel takes only such values.
 ///
 /// The compiler derives it as it derives `Send`. A raw pointer is `Owned`: unsafe code answers for
 /// what it points at.
-trait Owned {}
+pub trait Owned {}
 
-/// A type whose methods can wait for the host, such as a channel end or a lock. A `spawn on` body
-/// for a device must not use one (E6038): a GPU does not promise that its threads make progress, so
-/// a wait on the device for the host can wait forever. A type that holds one is also refused.
-trait HostOnly {}
+/// A type that only the host can use. A `spawn on` body for a device must not use one (E6038), and
+/// it must not use a type that holds one.
+///
+/// A channel end, a lock and a semaphore are `HostOnly` because their methods can wait for the
+/// host. A GPU does not promise that its threads make progress, so such a wait can wait forever.
+pub trait HostOnly {}
 
 /// A type whose size is known at compile time, which every Vx type is. The bound exists to be
 /// written; nothing is excluded by it.
-trait Sized {}
+pub trait Sized {}
 
 /// A field that records a type without storing a value of it.
 ///
 /// An empty struct occupies nothing, so a struct carrying one is no larger. It is how a type
 /// parameter that appears in no field is still named by the type.
-struct PhantomData<T> {
+pub struct PhantomData<T> {
 }
+
+// It holds no value, so a copy is always sound. A type with a `PhantomData` field can then be
+// `Copy`.
+impl<T> Copy for PhantomData<T> {}

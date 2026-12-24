@@ -24,7 +24,7 @@ fn main() -> i32 {
   println!("{} has {} bytes", greeting, size);
   let n : i32 = 42;
   let text = n.to_string();
-  let same = unsafe { String::from_c_str("42") };
+  let same = String::from_literal("42");
   println!("equal: {}", text == same);
   let parsed = unsafe { parse_int("123 apples") };
   println!("parsed {}", parsed + 1);

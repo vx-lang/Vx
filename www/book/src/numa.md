@@ -171,6 +171,43 @@ is not Linux — warns once and leaves the memory unplaced. The program is corre
 those cases and only slower, so it is not an error; but a run expected to be placed should not
 quietly read as one that was.
 
+## Copies and fills on every node
+
+`std::numa` needs no machine file. `copy_parallel` and `fill_parallel` do what `copy_nonoverlapping`
+and `write_bytes` do, for a large range: the runtime splits the range into parts and runs them on a
+pool of threads. On a machine with two or more nodes, a thread on the node that holds a part runs
+it. A part that is not in memory yet goes to a node by its place in the range. So a
+`fill_parallel` of new memory puts the first block of its pages on the first node, the next block
+on the next node, and so on. `node_count()` gives the number of nodes, and `node_of(p)` gives the
+node of the page at `p`.
+
+<!-- vx-doctest: run -->
+
+```rust
+import std::libc;
+import std::numa;
+
+fn main() -> i32 {
+    let n = 67108864i64;
+    let src = unsafe { malloc(n as usize) } as *mut u8;
+    let dst = unsafe { malloc(n as usize) } as *mut u8;
+    unsafe { fill_parallel(src, 7u8, n as usize) };
+    unsafe { copy_parallel(src as *const u8, dst, n as usize) };
+    println!("the last byte is {}", unsafe { dst[n - 1] });
+    return 0;
+}
+```
+
+It prints:
+
+```text
+the last byte is 7
+```
+
+A copy of less than 2 MiB, or a fill of less than 4 MiB, runs on the calling thread.
+`VX_COPY_THREADS=n` sets the number of threads. The placement on two or more nodes is not measured
+yet ([#4253](https://github.com/vx-lang/Vx/issues/4253)).
+
 ## Where to next
 
 - [Machine files](machine-files.md) — the full field reference for `Memory` and `Topology`

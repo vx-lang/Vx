@@ -1,0 +1,31 @@
+// A `for` loop walks over a vector, and its body calls a method that takes `&mut self` on an
+// element of the same vector.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/borrowck-for-loop-head-linkage.rs.
+//
+// RUST: E0502
+// VX: E4003
+import std::vec;
+
+struct Text {
+  len : i64,
+}
+
+impl Text {
+  fn grow(self : &mut Self, k : i64) -> void {
+    self.len = self.len + k;
+  }
+}
+
+fn main() -> i32 {
+  let mut v = Vec<Text>::new();
+  v.push(Text {
+    len : 7i64
+  });
+  v.push(Text {
+    len : 8i64
+  });
+  for x in v.iter() {
+    v[1].grow(x.len);
+  }
+  return 0;
+}

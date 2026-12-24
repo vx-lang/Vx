@@ -265,7 +265,12 @@ pub(crate) fn launch_shape<'c>(
             ));
         };
         let starts_at_zero = matches!(&*range.start, Expr::Number(n) if n.value.as_ref() == "0");
-        let size = match f.across.as_ref().and_then(|a| a.share.as_deref()) {
+        let share = f.across.as_ref().and_then(|a| a.share.as_deref());
+        let unsigned = matches!(
+            gen.infer_ast_type(share.unwrap_or(&range.end)),
+            Some(syntax::Type::Scalar(e)) if e.is_unsigned_int()
+        );
+        let size = match share {
             Some(n) => {
                 let (v, _, b) = gen.generate_expr(n, block)?;
                 block = b;
@@ -283,11 +288,7 @@ pub(crate) fn launch_shape<'c>(
                 binary(gen, block, "arith.subi", end, start)?
             }
         };
-        if size.r#type() != gen.i32_ty {
-            return Err(LowerError::from(
-                "a loop of blocks whose size is not `i32`".to_string(),
-            ));
-        }
+        let size = launch_count(gen, block, size, unsigned, f.span.line)?;
         shape.push((axis, size));
         axis += 1;
         level = Some(f.body.as_slice());
@@ -315,6 +316,92 @@ pub(crate) fn emit_launch_shape<'c>(
         );
     }
     Ok(())
+}
+
+/// The `i32` that a launch takes for the passes of a loop of blocks, from a `size` of the
+/// loop's type. A launch has at most `i32::MAX` blocks on an axis, so a 64-bit size that is more
+/// stops the program, with the line of the loop in the message.
+fn launch_count<'c>(
+    gen: &MeliorGenerator<'c>,
+    block: Block<'c>,
+    size: Value<'c, 'c>,
+    unsigned: bool,
+    line: usize,
+) -> Result<Value<'c, 'c>, LowerError> {
+    use melior::dialect::arith::CmpiPredicate;
+    if size.r#type() == gen.i32_ty {
+        return Ok(size);
+    }
+    if size.r#type() != gen.i64_ty {
+        return Err(LowerError::from(
+            "a loop of blocks whose size is not `i32` or a 64-bit integer".to_string(),
+        ));
+    }
+    let max = constant_i64(gen, block, i32::MAX as i64)?;
+    let below = if unsigned {
+        CmpiPredicate::Ule
+    } else {
+        CmpiPredicate::Sle
+    };
+    let mut fits = compare(gen, block, below, size, max)?;
+    if !unsigned {
+        let min = constant_i64(gen, block, i32::MIN as i64)?;
+        let above = compare(gen, block, CmpiPredicate::Sge, size, min)?;
+        fits = binary(gen, block, "arith.andi", fits, above)?;
+    }
+    let message = format!(
+        "the loop of blocks at line {line} has more passes than a launch can have, which is {}",
+        i32::MAX
+    );
+    block.append_operation(
+        OperationBuilder::new("cf.assert", gen.loc())
+            .add_operands(&[fits])
+            .add_attributes(&[(
+                Identifier::new(gen.context, "msg"),
+                melior::ir::attribute::StringAttribute::new(gen.context, &message).into(),
+            )])
+            .build()?,
+    );
+    narrow_to_i32(gen, block, size)
+}
+
+/// `v`, an `i64` whose value fits in an `i32`, as an `i32`.
+fn narrow_to_i32<'c>(
+    gen: &MeliorGenerator<'c>,
+    block: Block<'c>,
+    v: Value<'c, 'c>,
+) -> Result<Value<'c, 'c>, LowerError> {
+    if v.r#type() == gen.i32_ty {
+        return Ok(v);
+    }
+    Ok(block
+        .append_operation(
+            OperationBuilder::new("arith.trunci", gen.loc())
+                .add_operands(&[v])
+                .add_results(&[gen.i32_ty])
+                .build()?,
+        )
+        .result(0)?
+        .into())
+}
+
+fn constant_i64<'c>(
+    gen: &MeliorGenerator<'c>,
+    block: Block<'c>,
+    v: i64,
+) -> Result<Value<'c, 'c>, LowerError> {
+    Ok(block
+        .append_operation(
+            OperationBuilder::new("arith.constant", gen.loc())
+                .add_results(&[gen.i64_ty])
+                .add_attributes(&[(
+                    Identifier::new(gen.context, "value"),
+                    IntegerAttribute::new(gen.i64_ty, v).into(),
+                )])
+                .build()?,
+        )
+        .result(0)?
+        .into())
 }
 
 fn constant<'c>(
@@ -633,11 +720,28 @@ fn lower_strided<'c>(
     };
     let (start, start_ty, block) = gen.generate_expr(&range.start, block)?;
     let (end, end_ty, block) = gen.generate_expr(&range.end, block)?;
-    if start_ty != gen.i32_ty || end_ty != gen.i32_ty {
+    if start_ty != end_ty || (start_ty != gen.i32_ty && start_ty != gen.i64_ty) {
         return Err(LowerError::from(
-            "an `across` loop over a range that is not `i32`".to_string(),
+            "an `across` loop over a range that is not `i32` or a 64-bit integer".to_string(),
         ));
     }
+    // The index of a block or a lane is an `i32` that is never below 0.
+    let (first, step) = if start_ty == gen.i64_ty {
+        let widen = |v: Value<'c, 'c>| -> Result<Value<'c, 'c>, LowerError> {
+            Ok(block
+                .append_operation(
+                    OperationBuilder::new("arith.extui", gen.loc())
+                        .add_operands(&[v])
+                        .add_results(&[gen.i64_ty])
+                        .build()?,
+                )
+                .result(0)?
+                .into())
+        };
+        (widen(first)?, widen(step)?)
+    } else {
+        (first, step)
+    };
     super::control_flow::lower_marked_range_loop(
         for_loop,
         None,
@@ -835,7 +939,8 @@ fn lower_stretch_on_lane0<'c>(
     if let Some(end) = end {
         for stmt in stmts {
             if let Statement::LetDecl(l) = stmt {
-                keep_in_a_slot(gen, l.name.as_ref(), block, (then_b, end))?;
+                let local = l.local.expect("a `let` has an ID");
+                keep_in_a_slot(gen, (&l.name, local), block, (then_b, end))?;
             }
         }
     }
@@ -895,22 +1000,22 @@ fn hoist_allocas<'c>(guard: Block<'c>, before: Block<'c>) -> Result<(), LowerErr
     Ok(())
 }
 
-/// Gives `name`, a value that `end` computes, a slot that `before` makes, so the code after the
-/// guard can read it. A name whose value or slot is already outside the guard keeps it.
+/// Gives `local`, a value that `end` computes, a slot that `before` makes, so the code after the
+/// guard can read it. A local whose value or slot is already outside the guard keeps it.
 fn keep_in_a_slot<'c>(
     gen: &mut MeliorGenerator<'c>,
-    name: &str,
+    (name, local): (&crate::symbol::Symbol, syntax::LocalId),
     before: Block<'c>,
     (guard, end): (Block<'c>, Block<'c>),
 ) -> Result<(), LowerError> {
-    let key: crate::symbol::Symbol = name.into();
-    let Some((value, _)) = gen.env.get(&key).copied() else {
+    let Some((value, _)) = gen.env.get(&local).copied() else {
         return Ok(());
     };
     if !defined_in(value, guard) && !defined_in(value, end) && !is_argument_of(value, end) {
         return Ok(());
     }
-    if gen.allocs.contains(name) || melior::ir::r#type::MemRefType::try_from(value.r#type()).is_ok()
+    if gen.allocs.contains(&local)
+        || melior::ir::r#type::MemRefType::try_from(value.r#type()).is_ok()
     {
         return Err(LowerError::from(format!(
             "`{name}`, which lane 0 sets, has a buffer or a slot that is not a fixed `memref.alloca`"
@@ -919,9 +1024,7 @@ fn keep_in_a_slot<'c>(
     let branch = before
         .terminator()
         .ok_or_else(|| LowerError::from("the block before a guard has no branch".to_string()))?;
-    let elem = value.r#type();
-    let slot_ty = Type::parse(gen.context, &format!("memref<{elem}>"))
-        .ok_or_else(|| LowerError::ParseType(format!("memref<{elem}>")))?;
+    let slot_ty = crate::codegen::generator::cell_of(value.r#type());
     let slot: Value = before
         .insert_operation_before(
             branch,
@@ -936,8 +1039,8 @@ fn keep_in_a_slot<'c>(
             .add_operands(&[value, slot])
             .build()?,
     );
-    gen.env.insert(key, (slot, slot_ty));
-    gen.allocs.insert(name.to_string());
+    gen.env.insert(local, (slot, slot_ty));
+    gen.allocs.insert(local);
     Ok(())
 }
 
@@ -1003,16 +1106,15 @@ pub(crate) fn lower_count<'c>(
         )
         .result(0)?
         .into();
-    super::expr::emit_zero_fill(gen, &block, host, "i32")?;
-    // The count moves to the memory of the region as a tensor that a program moves there. The
-    // name has a space, so no name of the program is the same.
-    let name: crate::symbol::Symbol = "vx count".into();
-    let outer = gen.env.insert(name.clone(), (host, ty));
+    super::expr::emit_zero_fill(gen, &block, host, gen.i32_ty)?;
+    // The count moves to the memory of the region as a tensor that a program moves there.
+    let depth = gen.open_block();
+    let vx_count = gen.declare_new("vx count");
+    gen.env.insert(vx_count, (host, ty));
+    let mut count_use = syntax::IdentifierExpr::new("vx count".into(), s.span);
+    count_use.local = Some(vx_count);
     let transfer = Expr::Transfer(syntax::TransferExpr {
-        expr: Box::new(Expr::Identifier(syntax::IdentifierExpr::new(
-            name.clone(),
-            s.span,
-        ))),
+        expr: Box::new(Expr::Identifier(count_use)),
         space: space.clone(),
         device: None,
         cost: None,
@@ -1021,13 +1123,11 @@ pub(crate) fn lower_count<'c>(
         shared: false,
         read_only_source: false,
         source_borrowed_for_call: false,
+        route_index: None,
         span: s.span,
     });
     let lowered = gen.generate_expr(&transfer, block);
-    match outer {
-        Some(entry) => gen.env.insert(name, entry),
-        None => gen.env.remove(&name),
-    };
+    gen.close_blocks_to(depth);
     let (count, _, b) = lowered?;
     block = b;
     let op = melior::ir::operation::OperationResult::try_from(count)
@@ -1184,15 +1284,18 @@ fn arrive<'c>(
             let (outer, _, b) = gen.generate_expr(&id, block)?;
             let (start, _, b) = gen.generate_expr(&r.start, b)?;
             block = b;
-            binary(gen, block, "arith.subi", outer, start)?
+            let group = binary(gen, block, "arith.subi", outer, start)?;
+            narrow_to_i32(gen, block, group)?
         }
         None => constant(gen, block, 0)?,
     };
-    // The last count of a group: one less than the passes of the counted loop.
+    // The last count of a group: one less than the passes of the counted loop. Each difference
+    // is at most the passes of a loop of blocks, which `launch_count` checks.
     let (end, _, b) = gen.generate_expr(&range.end, block)?;
     let (start, _, b) = gen.generate_expr(&range.start, b)?;
     block = b;
     let passes = binary(gen, block, "arith.subi", end, start)?;
+    let passes = narrow_to_i32(gen, block, passes)?;
     let one = constant(gen, block, 1)?;
     let last = binary(gen, block, "arith.subi", passes, one)?;
     let lane = lane_id(gen, block)?;

@@ -1,0 +1,91 @@
+//===- a_hash_map_whose_keys_all_have_one_hash_finds_each_key.vx - Vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `HashMap` whose keys all hash to the same number, whatever the seeds. Each key after the
+// first goes into a group with a key of the same 7 bits, or past its first group. A map with
+// many such keys takes new seeds and moves its keys. The test checks that each value stays
+// with its key. It cannot see if the map moved the keys.
+//
+// - counts: `get_or_insert` adds `id + 1` to the value of each of 100 keys, 3 times. The value
+//   of each key is then `3 * (id + 1)`, so each reference that `get_or_insert` gave after a move
+//   was to the right key.
+// - removes: the 50 even keys go out. The 50 odd keys keep their values, and the even keys are
+//   not found.
+//
+// EXPECT: counts 100 0 | removes 50 0 0
+
+import core::hash;
+import core::hash::traits;
+import core::option;
+import std::hash_map;
+
+struct Same {
+  id : i64,
+}
+
+impl PartialEq for Same {
+  fn eq(self : &Same, other : &Same) -> bool {
+    return self.id == other.id;
+  }
+}
+
+impl Eq for Same {}
+
+impl Hash for Same {
+  fn hash<H : Hasher>(self : &Same, state : &mut H) -> i32 {
+    return state.write_u64(7u64);
+  }
+}
+
+// How many of the keys `from`, `from + step`, .. below `to` have a value that is not
+// `3 * (id + 1)`, and how many are not in the map.
+fn count_bad(m : &HashMap<Same, i64>, from : i64, to : i64, step : i64) -> Tensor<i32, [2]> {
+  let mut wrong = 0;
+  let mut missing = 0;
+  let mut id = from;
+  while id < to {
+    let key = Same {
+      id : id
+    };
+    match m.get(&key) {
+      Option<&i64>::Some(v) => {
+        if *v != 3i64 * (id + 1i64) {
+          wrong += 1;
+        }
+      },
+      Option<&i64>::None() => {
+        missing += 1;
+      }
+    }
+    id += step;
+  }
+  return [wrong, missing];
+}
+
+fn main() -> i32 {
+  let mut m = HashMap<Same, i64>::new();
+  for _round in 0..3 {
+    for id in 0i64..100i64 {
+      let v = m.get_or_insert(Same {
+        id : id
+      }, 0i64);
+      *v = *v + id + 1i64;
+    }
+  }
+  let all = count_bad(&m, 0i64, 100i64, 1i64);
+  print!("counts {} {} | ", m.len(), all[0] + all[1]);
+  for id in 0i64..50i64 {
+    let key = Same {
+      id : 2i64 * id
+    };
+    let _gone = m.remove(&key);
+  }
+  let odd = count_bad(&m, 1i64, 100i64, 2i64);
+  let even = count_bad(&m, 0i64, 100i64, 2i64);
+  println!("removes {} {} {}", m.len(), odd[0] + odd[1], 50 - even[1]);
+  return 0;
+}

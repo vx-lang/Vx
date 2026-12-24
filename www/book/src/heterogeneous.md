@@ -103,6 +103,10 @@ The copy takes its data from host memory before `transfer_async` returns, so the
 change or free that memory after the call. On other devices the copy ends before `transfer_async`
 returns.
 
+To wait for the copy and for other events at once, give `t.copy_end()` to a `select` from
+`std::sync::select` (see [Tasks and channels](tasks.md)). It is ready when the copy of the token
+`t` ended. It borrows the token, so `t.wait()` still comes after it.
+
 A `spawn on` can also be in a task. So a `tasks` block can give work to several devices, one task
 for each device (see [Tasks and channels](tasks.md)).
 
@@ -194,8 +198,10 @@ It prints `sum 14`. The argument binds `S` to the GPU, and the caller `main` bin
 host. If `x` is in `Acme` memory, the call fails with
 `` unsatisfied `where Reachable<S, D>` in call to 'fetch_sum' ``.
 
-Name only topology parameters in a `where` clause. The compiler does not check a clause that names
-anything else yet ([Vx#3230](https://github.com/vx-lang/Vx/issues/3230)).
+Each side of a clause is a topology parameter, such as `D`, or a fixed topology, such as
+`Topology::CPU`. `where Reachable<D, Topology::CPU>` asks for a route from the caller back to the
+host. Any other name is error E6045, and so is a bare name of a topology, such as `CPU`. Only a
+function that is not a method can have the clause.
 
 ## What gets rejected
 
@@ -213,7 +219,7 @@ time, with the required and available figures in the diagnostic. See
 
 **Unvisible transfers.** An asynchronous `transfer` whose completion has not been made visible before
 the buffer is read is a *seam* violation. Turn the check on with `--verify-seams`; it discharges the
-obligation with an SMT solver, and needs `z3` on your `PATH`.
+obligation with an SMT solver.
 
 ## Verified values
 

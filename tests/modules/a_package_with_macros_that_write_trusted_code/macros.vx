@@ -1,0 +1,74 @@
+//===- macros.vx - Vx Compiler ------------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A package whose macros write trusted code into the file that calls them, for the tests of
+// `vxc --no-trusted-code`.
+
+import core::ptr;
+
+macro_rules read_raw {
+  ($p : expr) => {
+    unsafe { $p[0] }
+  };
+}
+
+// The macro writes `$n`, a token of the caller, before the `unsafe` block.
+macro_rules add_read {
+  ($n : expr, $p : expr) => {
+    $n
+      + unsafe {
+        assume valid($p, 1);
+        $p[0]
+      }
+  };
+}
+
+// The macro writes `$m`, a token of the caller, before the trusted code.
+macro_rules declare_after {
+  ($m : ident, $t : ident) => {
+    $m!();
+
+    unsafe impl Send for $t {}
+
+    unsafe fn _one() -> i64 {
+      return 1i64;
+    }
+
+    extern "C" {
+      safe fn abs(x : i32) -> i32
+      ensures return >= 0;
+    }
+
+    extern fn double(n : i64) -> i64
+    requires n > 0i64
+    {
+      return n * 2i64;
+    }
+  };
+}
+
+macro_rules nothing {
+  () => {};
+}
+
+macro_rules read_unchecked {
+  ($e : expr) => {
+    unsafe { $e }
+  };
+}
+
+macro_rules twice {
+  ($e : expr) => {
+    $e + $e
+  };
+}
+
+macro_rules four_times {
+  ($e : expr) => {
+    twice!($e) + twice!($e)
+  };
+}

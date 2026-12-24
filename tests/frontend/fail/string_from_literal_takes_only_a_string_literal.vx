@@ -1,0 +1,76 @@
+//===- string_from_literal_takes_only_a_string_literal.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `String::from_literal` needs no `unsafe`, because the compiler knows that a string literal is
+// a C string. So its argument must be a string literal, or a `let` without `mut` whose value is
+// a string literal. Any other pointer is an error (E3074), also in `unsafe` code.
+//
+// RUN: not vxc %s --action emit-mlir -o /dev/null 2>&1 | FileCheck %s --implicit-check-not=Error
+
+import std::string;
+
+fn from_a_parameter(text : *const i8) -> String {
+  // CHECK: Error[E3074] at {{.*}}:[[#@LINE+1]]:10: the argument of `String::from_literal` must be a string literal, or a `let` without `mut` whose value is a string literal. For another C string, call `String::from_c_str` in `unsafe` code
+  return String::from_literal(text);
+}
+
+// A `let mut` can get another pointer later, so it is not a name for a literal.
+fn from_a_let_mut() -> String {
+  let mut text = "first";
+  text = "second";
+  // CHECK: Error[E3074] at {{.*}}:[[#@LINE+1]]:10: the argument of `String::from_literal`
+  return String::from_literal(text);
+}
+
+// The second `let` gives the name `text` to a pointer that is not a literal.
+fn from_a_name_that_a_later_let_took(other : *const i8) -> String {
+  let text = "a literal";
+  let text = other;
+  // CHECK: Error[E3074] at {{.*}}:[[#@LINE+1]]:10: the argument of `String::from_literal`
+  return String::from_literal(text);
+}
+
+// Inside the `if`, `text` is the parameter `other`. After it, `text` is the literal again.
+fn from_a_name_that_a_block_took(other : *const i8, inner : bool) -> String {
+  let text = "a literal";
+  if inner {
+    let text = other;
+    // CHECK: Error[E3074] at {{.*}}:[[#@LINE+1]]:12: the argument of `String::from_literal`
+    return String::from_literal(text);
+  }
+  return String::from_literal(text);
+}
+
+fn from_a_cast() -> String {
+  // CHECK: Error[E3074] at {{.*}}:[[#@LINE+1]]:10: the argument of `String::from_literal`
+  return String::from_literal("a literal" as *const i8);
+}
+
+fn from_the_pointer_of_a_string(s : &String) -> String {
+  // CHECK: Error[E3074] at {{.*}}:[[#@LINE+1]]:10: the argument of `String::from_literal`
+  return String::from_literal(s.as_c_str());
+}
+
+fn in_unsafe_code(text : *const i8) -> String {
+  // CHECK: Error[E3074] at {{.*}}:[[#@LINE+1]]:19: the argument of `String::from_literal`
+  return unsafe { String::from_literal(text) };
+}
+
+fn main() -> i32 {
+  let name = "a name";
+  let a = String::from_literal("a literal");
+  let b = String::from_literal(name);
+  let c = from_a_parameter(name);
+  let d = from_a_let_mut();
+  let e = from_a_name_that_a_later_let_took(name);
+  let f = from_a_name_that_a_block_took(name, true);
+  let g = from_a_cast();
+  let h = from_the_pointer_of_a_string(&a);
+  let i = in_unsafe_code(name);
+  println!("{} {} {} {} {} {} {} {}", b, c, d, e, f, g, h, i);
+  return 0;
+}

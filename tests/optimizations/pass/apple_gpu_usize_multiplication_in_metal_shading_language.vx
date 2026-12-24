@@ -1,0 +1,79 @@
+// The MSL that vxc writes for `usize * usize` in a kernel for the Apple GPU. The multiplication
+// gives the low half and the high half of the product. The program stops when the high half is
+// not 0 or the low half is negative. `ushort * ushort` in MSL gives a signed `int`, so the low half
+// of an i16 product multiplies `uint` values. The test needs no GPU.
+//
+// RUN: split-file %s %t
+// RUN: vxc %t/usize.vx --host default --machine fleet/m4-uma.vx --emit-msl -o %t.metal
+// RUN: FileCheck %s --check-prefix=USIZE --input-file=%t.metal
+// RUN: vxc %t/usize.vx --legacy-codegen --host default --machine fleet/m4-uma.vx --emit-msl -o %t.ast.metal
+// RUN: FileCheck %s --check-prefix=USIZE --input-file=%t.ast.metal
+// RUN: vxc %t/mlir_block.vx --host default --machine fleet/m4-uma.vx --emit-msl -o %t.mlir.metal
+// RUN: FileCheck %s --check-prefix=MLIR --input-file=%t.mlir.metal
+// RUN: vxc %t/mlir_block.vx --legacy-codegen --host default --machine fleet/m4-uma.vx --emit-msl -o %t.mlir.ast.metal
+// RUN: FileCheck %s --check-prefix=MLIR --input-file=%t.mlir.ast.metal
+//
+// USIZE: // vx.assert mul_on_gpu {{[0-9]+}} usize multiplication overflowed
+// USIZE: long [[LO:v[0-9]+]] = (long)((ulong)[[A:[pv][0-9]+]] * (ulong)[[B:[pv][0-9]+]]);
+// USIZE-NEXT: long [[HI:v[0-9]+]] = (long)mulhi((ulong)[[A]], (ulong)[[B]]);
+// USIZE-DAG: bool {{v[0-9]+}} = [[HI]] == {{v[0-9]+}};
+// USIZE-DAG: bool {{v[0-9]+}} = [[LO]] >= {{v[0-9]+}};
+// USIZE: atomic_store_explicit(vx_fail, 1u, memory_order_relaxed);
+//
+// MLIR: short [[LO16:v[0-9]+]] = (short)((uint)(ushort)[[X:v[0-9]+]] * (uint)(ushort)[[Y:v[0-9]+]]);
+// MLIR-NEXT: short {{v[0-9]+}} = (short)mulhi((ushort)[[X]], (ushort)[[Y]]);
+// MLIR: long4 {{v[0-9]+}} = (long4)((ulong4)[[P:v[0-9]+]] * (ulong4)[[Q:v[0-9]+]]);
+// MLIR-NEXT: long4 {{v[0-9]+}} = (long4)mulhi((ulong4)[[P]], (ulong4)[[Q]]);
+
+//--- usize.vx
+import core::convert;
+
+pub fn mul_on_gpu(out : &mut Tensor<i64, [?], Memory::HBM>, a : usize, b : usize) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      for l in 0..32 across lanes(32) {
+        if l == 0 {
+          out[0] = i64::from(a * b);
+        }
+      }
+    }
+  }
+  return;
+}
+
+fn main() -> i32 {
+  return 0;
+}
+
+//--- mlir_block.vx
+pub fn mul_on_gpu(out : &mut Tensor<i64, [?], Memory::HBM>, a : &Tensor<i64, [?], Memory::HBM>, s : &Tensor<i16, [?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      for l in 0..32 across lanes(32) {
+        let _v = unsafe { mlir!( inputs : (%o = out : memref<?xi64>, %a = a : memref<?xi64>, %s = s : memref<?xi16>, %l = l : i32), returns : i64, dialects : ["arith", "vector", "memref"], ensures : [reads_only(a), reads_only(s), writes_only(out[l])]) {
+            %k = arith.index_cast %l : i32 to index
+            %x = memref.load %s[%k] : memref<?xi16>
+            %c3 = arith.constant 3 : i16
+            %lo16, %hi16 = arith.mului_extended %x, %c3 : i16
+            %v = vector.load %a[%k] {
+              alignment = 32
+            } : memref<?xi64>, vector<4xi64>
+            %c5 = arith.constant dense<5> : vector<4xi64>
+            %lo, %hi = arith.mului_extended %v, %c5 : vector<4xi64>
+            %lohi = arith.addi %lo, %hi : vector<4xi64>
+            %r = vector.extract %lohi[0] : i64 from vector<4xi64>
+            %s16 = arith.addi %lo16, %hi16 : i16
+            %w = arith.extsi %s16 : i16 to i64
+            %t = arith.addi %r, %w : i64
+            memref.store %t, %o[%k] : memref<?xi64>
+            macro.yield %t : i64
+          } };
+      }
+    }
+  }
+  return;
+}
+
+fn main() -> i32 {
+  return 0;
+}

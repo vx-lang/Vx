@@ -1,0 +1,17 @@
+// A `for` loop over a vector moves the vector. A closure made after the loop then uses the vector.
+// From rust-lang/rust 1.95.0 tests/ui/borrowck/moved-value-in-closure-suggestion-64559.rs.
+//
+// RUST: E0382
+// VX: E4001
+import std::vec;
+
+fn main() -> i32 {
+  let mut orig = Vec<i64>::new();
+  orig.push(1i64);
+  for x in orig {
+    println!("{}", x);
+  }
+  let c = || orig.len();
+  println!("{}", c());
+  return 0;
+}

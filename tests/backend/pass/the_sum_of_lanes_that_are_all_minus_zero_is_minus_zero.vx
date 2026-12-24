@@ -1,0 +1,49 @@
+//===- the_sum_of_lanes_that_are_all_minus_zero_is_minus_zero.vx - Vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `v.sum()` of lanes that are all -0.0 is -0.0, as when a program adds the lanes one by one.
+// One lane of +0.0 makes the sum +0.0. The test prints `1 / sum`, which is -inf for -0.0 and
+// inf for +0.0.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s
+// RUN: vxc --legacy-codegen %s 2>&1 | FileCheck %s
+// RUN: vxc -O3 %s 2>&1 | FileCheck %s
+// The flat code generator compiles it, with no fall back to the legacy one.
+// CHECK-NOT: declined
+// CHECK: f64 -inf -inf -inf
+// CHECK-NEXT: f32 -inf -inf -inf
+// CHECK-NEXT: one +0.0 inf inf
+// CHECK-NEXT: sums 10 10
+
+import core::simd;
+
+fn main() -> i32 {
+  let a : <2 x f64> = splat(-0.0f64);
+  let b : <4 x f64> = splat(-0.0f64);
+  let c : <8 x f64> = splat(-0.0f64);
+  println!("f64 {} {} {}", 1.0 / a.sum(), 1.0 / b.sum(), 1.0 / c.sum());
+  let d : <4 x f32> = splat(-0.0f32);
+  let e : <8 x f32> = splat(-0.0f32);
+  let f : <16 x f32> = splat(-0.0f32);
+  println!("f32 {} {} {}", 1.0f32 / d.sum(), 1.0f32 / e.sum(), 1.0f32 / f.sum());
+  let mut g = b;
+  g[2] = 0.0f64;
+  let mut h = f;
+  h[15] = 0.0f32;
+  println!("one +0.0 {} {}", 1.0 / g.sum(), 1.0f32 / h.sum());
+  let mut k : <4 x f64> = splat(1.0f64);
+  k[1] = 2.0f64;
+  k[2] = 3.0f64;
+  k[3] = 4.0f64;
+  let mut m : <8 x f32> = splat(0.0f32);
+  m[0] = 1.0f32;
+  m[3] = 2.0f32;
+  m[5] = 3.0f32;
+  m[7] = 4.0f32;
+  println!("sums {} {}", k.sum(), m.sum());
+  return 0;
+}

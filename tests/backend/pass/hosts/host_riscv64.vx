@@ -1,0 +1,6 @@
+Topology Host {
+  arch: riscv64,
+  isa: sifive-u74,
+  memory: Memory::CPU_DRAM,
+  visible: [Memory::CPU_DRAM]
+}

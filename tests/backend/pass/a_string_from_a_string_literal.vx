@@ -1,0 +1,57 @@
+//===- a_string_from_a_string_literal.vx - Vx Compiler -----------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `String::from_literal("hello")` copies the text of a string literal into a new `String`. The
+// argument can also be a `let` without `mut` whose value is a string literal. This file has no
+// `unsafe`.
+//
+// RUN: vxc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}hello has 5 bytes{{$}}
+// CHECK: {{^}}a name for a literal has 20 bytes{{$}}
+// CHECK: {{^}}two{{$}}
+// CHECK-NEXT: {{^}}lines has 9 bytes{{$}}
+// CHECK: {{^}}the empty literal has 0 bytes{{$}}
+// CHECK: {{^}}the last byte of GGTA is 65{{$}}
+// CHECK: {{^}}ab ab ab {{$}}
+
+import std::string;
+import std::vec;
+
+fn greeting() -> String {
+  return String::from_literal("hello");
+}
+
+fn main() -> i32 {
+  let hello = greeting();
+  let hello_len = hello.len();
+  println!("{} has {} bytes", hello, hello_len);
+
+  let name = "a name for a literal";
+  let from_name = String::from_literal(name);
+  let from_name_len = from_name.len();
+  println!("{} has {} bytes", from_name, from_name_len);
+
+  let lines = String::from_literal("two\nlines");
+  let lines_len = lines.len();
+  println!("{} has {} bytes", lines, lines_len);
+
+  let empty = String::from_literal("");
+  println!("the empty literal has {} bytes", empty.len());
+
+  let bytes : Vec<u8> = String::from_literal("GGTA").to_bytes();
+  println!("the last byte of GGTA is {}", bytes[3]);
+
+  // Each pass of the loop makes a new copy of the literal.
+  let mut all = String::new();
+  for _i in 0..3 {
+    let pair = String::from_literal("ab ");
+    all.push_str(&pair);
+  }
+  println!("{}", all);
+  return 0;
+}

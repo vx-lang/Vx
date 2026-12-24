@@ -23,16 +23,18 @@
 // CHECK: @vx_npu_kernel_1_str("vx_npu_kernel_1\00{{.*}}image={{.*}}.entry vx_npu_kernel_1({{.*}}st.global.b32 \09[{{%rd[0-9]+}}], 1083179008;
 // CHECK: @vx_npu_kernel_2_str("vx_npu_kernel_2\00{{.*}}image={{.*}}.entry vx_npu_kernel_2({{.*}}st.global.b32 \09[{{%rd[0-9]+}}], 42;
 // The first region: the host reads the number from the copy that came back, and frees both copies.
+// The copy back reads from the first element of the GPU buffer, at the buffer plus its offset.
 // CHECK-LABEL: llvm.func @main(
 // CHECK: [[GPU:%[0-9]+]] = llvm.call @vx_plugin_alloc_and_transfer(
 // CHECK: llvm.call @vx_plugin_dispatch_async(
+// CHECK: [[FIRST:%[0-9]+]] = llvm.getelementptr [[GPU]][
 // CHECK: [[HOST:%[0-9]+]] = llvm.call @vx_plugin_alloc_and_transfer(
-// CHECK-NEXT: llvm.call @vx_plugin_transfer_device_to_host([[GPU]], [[HOST]],
+// CHECK-NEXT: llvm.call @vx_plugin_transfer_device_to_host([[FIRST]], [[HOST]],
 // CHECK-NEXT: llvm.call @vx_plugin_free([[GPU]],
 // CHECK-NEXT: [[AT:%[0-9]+]] = llvm.getelementptr inbounds|nuw [[HOST]][
 // CHECK-NEXT: [[N:%[0-9]+]] = llvm.load [[AT]] : !llvm.ptr -> i32
 // CHECK-NEXT: llvm.call @vx_plugin_free([[HOST]],
-// CHECK: llvm.call @print_i32([[N]])
+// CHECK: llvm.call @vx_print_i32([[N]])
 
 fn main() -> i32 {
   let n = spawn on(Topology::GPU) {

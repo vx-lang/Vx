@@ -7,9 +7,9 @@
 //===----------------------------------------------------------------------===//
 // RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 //
-// An invariant of a struct can use its fields at any depth, numbers, operators and the pointer
-// clauses. The first and the last invariant of `Holder` are well formed. Each other one gets
-// E8013.
+// An invariant of a struct can use its fields at any depth, its integer const parameters,
+// numbers, operators and the pointer clauses. The first and the last invariant of `Holder` are
+// well formed, and so is the first one of `Flags`. Each other one gets E8013.
 
 const LIMIT : i64 = 10;
 
@@ -29,7 +29,21 @@ fn positive(n : i64) -> bool {
 }
 
 fn make_pair() -> Pair {
-  return Pair { a : 1i64, b : 2i64 };
+  return Pair {
+    a : 1i64, b : 2i64
+  };
+}
+
+// `ON` is a const parameter, but not an integer, and `T` is a type.
+struct Flags<T, const ON : bool, const N : i64> {
+  item : T,
+  n : i64,
+
+  invariant n < N,
+  // CHECK: Error[E8013] at {{.*}}.vx:[[@LINE+1]]:13: this invariant of `Flags` is not well formed: it names `ON`, and an invariant can name only the fields and the integer const parameters of `Flags`{{$}}
+  invariant ON,
+  // CHECK: Error[E8013] at {{.*}}.vx:[[@LINE+1]]:17: this invariant of `Flags` is not well formed: it names `T`, and an invariant can name only the fields and the integer const parameters of `Flags`{{$}}
+  invariant n < T,
 }
 
 struct Holder {
@@ -40,7 +54,7 @@ struct Holder {
   invariant pair.a <= pair.b && size >= 0i64,
   // CHECK: Error[E8013] at {{.*}}.vx:[[@LINE+1]]:18: this invariant of `Holder` is not well formed: `Pair` has no field `c`{{$}}
   invariant pair.c > 0i64,
-  // CHECK: Error[E8013] at {{.*}}.vx:[[@LINE+1]]:20: this invariant of `Holder` is not well formed: it names `LIMIT`, and an invariant can name only the fields of `Holder`{{$}}
+  // CHECK: Error[E8013] at {{.*}}.vx:[[@LINE+1]]:20: this invariant of `Holder` is not well formed: it names `LIMIT`, and an invariant can name only the fields and the integer const parameters of `Holder`{{$}}
   invariant size < LIMIT,
   // CHECK: Error[E8013] at {{.*}}.vx:[[@LINE+1]]:18: this invariant of `Holder` is not well formed: `i64` is not a struct, so it has no field `bits`{{$}}
   invariant size.bits > 0i64,
@@ -50,7 +64,7 @@ struct Holder {
   invariant positive(size),
   // CHECK: Error[E8013] at {{.*}}.vx:[[@LINE+1]]:13: this invariant of `Holder` is not well formed: `valid` takes 2 arguments{{$}}
   invariant valid(data),
-  // CHECK: Error[E8013] at {{.*}}.vx:[[@LINE+1]]:20: this invariant of `Holder` is not well formed: an invariant can use the fields of `Holder` at any depth, numbers, operators, `as` and the pointer clauses `valid`, `initialized` and `overlaps`{{$}}
+  // CHECK: Error[E8013] at {{.*}}.vx:[[@LINE+1]]:20: this invariant of `Holder` is not well formed: an invariant can use the fields of `Holder` at any depth, its integer const parameters, numbers, operators, `as` and the pointer clauses `valid`, `initialized` and `overlaps`{{$}}
   invariant size > if true {
     1i64
   } else {
@@ -59,7 +73,7 @@ struct Holder {
   // A field or an element of a value that is not a field.
   // CHECK: Error[E8013] at {{.*}}.vx:[[@LINE+1]]:13: this invariant of `Holder` is not well formed: it calls `make_pair`, and an invariant can call only `valid`, `initialized` and `overlaps`{{$}}
   invariant make_pair().a > 0i64,
-  // CHECK: Error[E8013] at {{.*}}.vx:[[@LINE+1]]:13: this invariant of `Holder` is not well formed: an invariant can use the fields of `Holder` at any depth, numbers, operators, `as` and the pointer clauses `valid`, `initialized` and `overlaps`{{$}}
+  // CHECK: Error[E8013] at {{.*}}.vx:[[@LINE+1]]:13: this invariant of `Holder` is not well formed: an invariant can use the fields of `Holder` at any depth, its integer const parameters, numbers, operators, `as` and the pointer clauses `valid`, `initialized` and `overlaps`{{$}}
   invariant [1i64, 2i64][0] <= size,
   // CHECK: Error[E8013] at {{.*}}.vx:[[@LINE+1]]:19: this invariant of `Holder` is not well formed: it reads a part of a value that is not a field of `Holder`{{$}}
   invariant (size + 1i64).bits > 0i64,

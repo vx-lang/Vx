@@ -1,0 +1,27 @@
+// `get_opt` takes an `Option<&i64>` by value and returns the reference in it. The program
+// pushes `get_opt(Option<&i64>::Some(&x))` to `v`, so `v` keeps `&x`. The program then
+// assigns `x` and uses `v`.
+//
+// RUST: E0506
+// VX: E4009
+import std::vec;
+
+fn get_opt(o : Option<&i64>) -> &i64 {
+  match o {
+    Option<&i64>::Some(r) => {
+      return r;
+    }
+    Option<&i64>::None => {
+      panic("none");
+    }
+  }
+}
+
+fn main() -> i32 {
+  let mut x = 1i64;
+  let mut v = Vec<&i64>::new();
+  v.push(get_opt(Option<&i64>::Some(&x)));
+  x = 2i64;
+  println!("{}", v.len());
+  return 0;
+}

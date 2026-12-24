@@ -93,7 +93,83 @@ A data race is two accesses to one place from two tasks at the same time. At lea
 - Safe code has no data races. The borrow checker and the `Send` and `Sync` rules refuse a program that can have one.
 - A data race in `unsafe` code is undefined behavior. The compiler may assume that it does not occur, so the program can give any result.
 
-Tasks that must write one place share an atomic, such as `AtomicI32` in `core::sync::atomic`. The rules are S5, S6 and U1 to U4 in [`cpu_tasks_send_sync_and_shared_atomics.md`](../discussions/cpu_tasks_send_sync_and_shared_atomics.md).
+A task borrows each variable that it uses from outside it, until its `join()` or the end of its `tasks` block. When that variable holds a borrow, the task holds that borrow too. A reference holds one, and so do a struct or a tuple that holds `&t` and a row of a tensor. So the code after the `spawn` cannot write `t` here:
+
+```vx
+fn add_one(t : &mut Tensor<f32, [4]>) -> void {
+  t[0] = t[0] + 1.0;
+}
+
+fn main() -> i32 {
+  let mut t = Tensor<f32, [4]>::fill(0.0);
+  let r = &mut t;
+  tasks {
+    spawn {
+      add_one(r);
+    };
+    t[0] = 2.0; // E4002: the task borrows `t` through `r`
+  };
+  return 0;
+}
+```
+
+For the same reason, the code after the `spawn` cannot move `t` (E4007), and `t` must not end before the task does (E4014).
+
+The value of a task is the value of its last expression, or the value of a `return` in it. That value can be a reference to a variable from outside the task. The task's handle, and then the value of its `join()`, hold the borrow of that variable, as a `let` does. A reference to a variable of the task is an error (E4005), because that variable is gone once the task ends.
+
+A task can write through a `&mut` that it uses. So a task that uses a `&mut` local writes that local, also when it only reads through it. A task that uses a struct, an enum or a tuple with a `&mut` in it writes that value too. Until the task's join, no other task and no code after the `spawn` can use that value:
+
+```vx
+struct Writer {
+  tensor : &mut Tensor<f32, [4]>,
+}
+
+fn add_one(t : &mut Tensor<f32, [4]>) -> void {
+  t[0] = t[0] + 1.0;
+}
+
+fn main() -> i32 {
+  let mut t = Tensor<f32, [4]>::fill(0.0);
+  let w = Writer {
+    tensor : &mut t
+  };
+  tasks {
+    spawn {
+      add_one(w.tensor);
+    };
+    spawn {
+      add_one(w.tensor); // E4004: the first task writes `w`
+    };
+  };
+  return 0;
+}
+```
+
+A closure can write what it captures when its body changes a captured local, or when a captured value holds a `&mut`. A call of such a closure borrows the closure as mutable. So two tasks cannot call it at the same time, and no code can call it while a task does. Such a closure is also not `Sync`, so `run_jobs` refuses it:
+
+```vx
+fn main() -> i32 {
+  let mut n : i64 = 0;
+  let g = | | -> void {
+    n += 1;
+  };
+  tasks {
+    spawn {
+      g();
+    };
+    spawn {
+      g(); // E4004: the first task calls `g`
+    };
+  };
+  return 0;
+}
+```
+
+An element atomic of `core::sync::atomic` on a tensor `t`, such as `atomic_fetch_add_i32(&t, i, 1, ordering)`, is an atomic access of `t`. So is a call that passes `t` to a parameter that the function names in `ensures atomic(..)`. A task that accesses `t` only atomically writes `t`, but its hold on `t` does not conflict with another atomic access. So two tasks, or a task and the code after its `spawn`, can change `t` with atomic operations at the same time. A plain read of `t` conflicts with them until the join (E4002, E4003, E4004). A task that accesses `t` both atomically and in another way writes `t`, and every other access conflicts with it.
+
+A task sees only the signature of a function that it calls. So a function that changes a `&` tensor parameter with an atomic access says `ensures atomic(t)` (E8021). Such a function may use `t` only in atomic accesses and in the size queries `t.len()` and `t.extent(i)` (E8007).
+
+Tasks that must write one place share an atomic, such as `AtomicI32` in `core::sync::atomic`. The rules are T5, S5, S6 and U1 to U4 in [`cpu_tasks_send_sync_and_shared_atomics.md`](../discussions/cpu_tasks_send_sync_and_shared_atomics.md).
 
 ### 2.5 Atomic orders
 
@@ -113,7 +189,7 @@ Each operation on an atomic takes an `AtomicOrdering`. The orders are those of C
 - the read of a `Relaxed` read-modify-write (a `Release` one becomes `AcqRel`),
 - both the success and the failure read of a `Relaxed` compare-exchange.
 
-A `Relaxed` store stays relaxed. On x86 the change costs nothing, because each load there is already an acquire load. On AArch64 and on GPUs, a `Relaxed` read costs as much as an `Acquire` read. Metal atomics on the Apple GPU take only `memory_order_relaxed`, so there the read stays relaxed and an acquire fence follows it.
+A `Relaxed` store stays relaxed. On x86 the change costs nothing, because each load there is already an acquire load. On AArch64 and on GPUs, a `Relaxed` read costs as much as an `Acquire` read. Metal atomics on the Apple GPU take only `memory_order_relaxed`, so there the read stays relaxed and a fence follows it, with `memory_order_seq_cst` because Metal names `memory_order_acquire` from version 4.1 only.
 
 **`-fweak-relaxed-atomics`** keeps `Relaxed` reads relaxed, for the whole program. A program compiled with it may show load buffering (`formal/memory_model/tests/load_buffering_relaxed.litmus`). The default is `-fno-weak-relaxed-atomics`. When a command has both, the last one wins.
 
@@ -133,8 +209,9 @@ The model is `formal/memory_model/vx.cat`. [`formal/memory_model/README.md`](../
 
 When its owner goes away, a value is *dropped*: the drop releases what the value owns. A moved value is not dropped, because its new owner drops it. An assignment drops the old value of the variable. The checker writes each drop into the program, so both code generators drop a value at the same point.
 
-- A value that only holds memory, such as a tensor or a `Vec` of numbers, drops after its last use.
+- A value that only holds memory, such as a tensor, drops after its last use. The `drop` method of a value that holds a reference to it is a use. Thus it drops after that value, also when its declaration comes later.
 - A value whose type implements `Drop` waits for the end of its block. The values of one block drop in reverse order of declaration. The `drop` method of a value runs first, and then its fields drop in the order of their declaration. An enum drops the payload of the variant that it holds.
+- A value whose `drop` method can read a reference cannot hold a reference to a variable that is declared after it in the same block, when the type of that variable implements `Drop` (E4005). That variable drops first.
 - `core::mem::drop(x)` drops `x` at once.
 
 **A pattern that takes a value owns all of it.** At the end of its scope, the pattern drops the names that it binds. Then it drops the parts that it does not name, such as a `_` part.
@@ -259,6 +336,8 @@ code, which is what used to happen:
 - An integer result outside its type has no compile-time value, so a block whose value depends
   on it is an error (E3033). At run time the program wraps the result and does not stop, so a
   block whose value does not depend on it still folds.
+- A shift takes its count modulo the bit width, as the program does at run time. So
+  `1u8 << 9u8` folds to 2.
 - The evaluator runs at most 1,000,000 loop iterations in a block, in all, and at most 256
   nested calls. More is an error (E8005, E8004).
 

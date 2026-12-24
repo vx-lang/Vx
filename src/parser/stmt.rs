@@ -65,6 +65,7 @@ impl<'a> Parser<'a> {
                 rhs,
                 span,
                 operand_ty: None,
+                in_place: false,
             }))
         } else {
             let mut has_semicolon = true;
@@ -128,6 +129,8 @@ impl<'a> Parser<'a> {
                 self.consume(&TokenType::Equals, "Expected '='")?;
                 let mut expr = self.parse_expr()?;
                 self.consume(&TokenType::Semicolon, "Expected ';'")?;
+                // The new variable is in scope after the `;`, not in its own value.
+                self.note_local(&name, self.pos, 0);
                 // `let r = (v + w)[1]`: `r` is a row of the sum, so the sum must live as long as
                 // `r`, as Rust keeps a temporary that a `let` borrows. A `let` before this one
                 // holds the sum.
@@ -141,11 +144,13 @@ impl<'a> Parser<'a> {
                     let value = std::mem::replace(
                         value,
                         Expr::Identifier(IdentifierExpr {
+                            local: None,
                             name: temp.clone().into(),
                             span: value.span(),
                         }),
                     );
                     self.prefix_stmts.push(Statement::LetDecl(LetDeclStmt {
+                        local: None,
                         name: temp.into(),
                         is_mut: false,
                         ty_ann: None,
@@ -157,6 +162,7 @@ impl<'a> Parser<'a> {
                     self.string_literal_names.insert(name.clone().into());
                 }
                 Ok(Statement::LetDecl(LetDeclStmt {
+                    local: None,
                     // The `let` keyword's own token: a diagnostic about the binding (a type
                     // mismatch, an unused variable) points at the declaration, not at 0:0.
                     name: name.into(),
@@ -278,6 +284,7 @@ impl<'a> Parser<'a> {
                     expansion: self.expansion(),
                 };
                 self.advance();
+                self.reject_let_condition("while")?;
                 let cond = self.parse_expr_before_block()?;
                 let mut invariants = Vec::new();
                 while self.match_token(&TokenType::Invariant) {
@@ -330,7 +337,10 @@ impl<'a> Parser<'a> {
                     expansion: self.expansion(),
                 };
                 self.advance();
+                let at = self.pos;
                 let iter = self.expect_identifier("Expected identifier after 'for'")?;
+                // The loop variable is in scope in the body, one level of braces down.
+                self.note_local(&iter, at, 1);
                 self.consume(&TokenType::In, "Expected 'in' after for iterator")?;
                 let iterable = self.parse_expr_before_block()?;
                 let across = self.parse_across_clause()?;
@@ -345,6 +355,7 @@ impl<'a> Parser<'a> {
                 }
                 self.consume(&TokenType::RightBrace, "Expected '}'")?;
                 Ok(Statement::ForLoop(ForLoopStmt {
+                    local: None,
                     iter,
                     iterable: Box::new(iterable),
                     invariants,
@@ -372,11 +383,16 @@ impl<'a> Parser<'a> {
                         &TokenType::Semicolon,
                         "Expected ';' after the fact of `assume`",
                     )?;
+                    // The expansion id of `assume`, so `--audit` finds the file that wrote it.
+                    let at = Span {
+                        expansion: token.expansion,
+                        ..token_span
+                    };
                     let call = Expr::FunctionCall(FunctionCallExpr::new(
                         crate::syntax::stmt::ASSUME.into(),
                         None,
                         vec![fact],
-                        token_span,
+                        at,
                     ));
                     return Ok(Statement::ExprStmt(ExprStmtStmt::new(
                         call, true, token_span,
@@ -408,6 +424,7 @@ impl<'a> Parser<'a> {
                         block_tree,
                         has_semi,
                         span: token_span,
+                        locals: self.locals_in_scope(),
                     }));
                 }
                 // fallback to expression parsing
@@ -488,6 +505,9 @@ impl<'a> Parser<'a> {
         self.consume(&TokenType::Equals, "Expected '='")?;
         let expr = self.parse_expr()?;
         self.consume(&TokenType::Semicolon, "Expected ';'")?;
+        for name in pattern.names() {
+            self.note_local(name, self.pos, 0);
+        }
         let mut out = Vec::new();
         self.lower_tuple_pattern(pattern, type_annotation, expr, span, &start, &mut out)?;
         let first = out.remove(0);
@@ -531,6 +551,7 @@ impl<'a> Parser<'a> {
         match pattern {
             TuplePattern::Ignore => {}
             TuplePattern::Bind(name, is_mut) => out.push(Statement::LetDecl(LetDeclStmt {
+                local: None,
                 name: name.into(),
                 is_mut,
                 ty_ann,
@@ -559,6 +580,7 @@ impl<'a> Parser<'a> {
                 let temp = format!("$tuple{}", self.tuple_lets);
                 self.tuple_lets += 1;
                 out.push(Statement::LetDecl(LetDeclStmt {
+                    local: None,
                     name: temp.clone().into(),
                     is_mut: false,
                     ty_ann,
@@ -566,11 +588,13 @@ impl<'a> Parser<'a> {
                     span,
                 }));
                 let temp_expr = Expr::Identifier(IdentifierExpr {
+                    local: None,
                     name: temp.clone().into(),
                     span,
                 });
                 if literal_size.is_none() {
                     out.push(Statement::LetDecl(LetDeclStmt {
+                        local: None,
                         name: format!("_{temp}_size").into(),
                         is_mut: false,
                         ty_ann: None,
@@ -581,11 +605,12 @@ impl<'a> Parser<'a> {
                 for (i, elem) in elems.into_iter().enumerate() {
                     let element = Expr::MemberAccess(MemberAccessExpr {
                         base: Box::new(Expr::Identifier(IdentifierExpr {
+                            local: None,
                             name: temp.clone().into(),
                             span,
                         })),
                         member: format!("_{i}").into(),
-                        struct_name: None,
+                        struct_ty: None,
                         span,
                     });
                     self.lower_tuple_pattern(elem, None, element, span, start, out)?;
@@ -631,6 +656,7 @@ impl<'a> Parser<'a> {
         let temp = format!("$tuple{}", self.tuple_lets);
         self.tuple_lets += 1;
         out.push(Statement::LetDecl(LetDeclStmt {
+            local: None,
             name: temp.clone().into(),
             is_mut: false,
             ty_ann: None,
@@ -643,11 +669,12 @@ impl<'a> Parser<'a> {
             }
             let element = Expr::MemberAccess(MemberAccessExpr {
                 base: Box::new(Expr::Identifier(IdentifierExpr {
+                    local: None,
                     name: temp.clone().into(),
                     span,
                 })),
                 member: format!("_{i}").into(),
-                struct_name: None,
+                struct_ty: None,
                 span,
             });
             if Self::is_tuple_literal(&place) {
@@ -667,6 +694,17 @@ enum TuplePattern {
     /// A name, and whether it was written `mut`.
     Bind(String, bool),
     Tuple(Vec<TuplePattern>),
+}
+
+impl TuplePattern {
+    /// The names that the pattern binds, at any depth.
+    fn names(&self) -> Vec<&str> {
+        match self {
+            TuplePattern::Ignore => Vec::new(),
+            TuplePattern::Bind(name, _) => vec![name.as_str()],
+            TuplePattern::Tuple(elems) => elems.iter().flat_map(TuplePattern::names).collect(),
+        }
+    }
 }
 
 /// The value that `e` indexes, when `e` indexes a value that no variable holds: the sum in

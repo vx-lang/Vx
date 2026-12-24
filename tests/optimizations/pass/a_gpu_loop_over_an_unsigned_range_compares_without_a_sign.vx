@@ -1,0 +1,34 @@
+//===- a_gpu_loop_over_an_unsigned_range_compares_without_a_sign.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The loop of a GPU region over an unsigned range tests its counter with an unsigned compare.
+// 130u8 is -126 as a signed byte, so a signed compare would stop the loop before its first step.
+// The first value of the loop carries `vx.parallel_unsigned`, so the split over the workers
+// uses unsigned arithmetic too.
+//
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s
+// RUN: vxc %s --legacy-codegen --action emit-mlir 2>&1 | FileCheck %s
+
+// CHECK: memref.store %c120_i8, {{.*}} {vx.parallel_init, vx.parallel_unsigned} : memref<i8>
+// CHECK: memref.store %c-126_i8, {{.*}} {vx.parallel_bound} : memref<i8>
+// CHECK: arith.cmpi ult, {{.*}} : i8
+
+fn mark() -> f32 {
+  let mut o = unsafe { Tensor<f32, [256], Memory::GPU_HBM>::uninit() };
+  spawn on(Topology::GPU) {
+    for k in 120u8..130u8 {
+      o[k] = 1.0;
+    }
+  }
+  let back = transfer(o, Memory::CPU_DRAM);
+  return back[120];
+}
+
+fn main() -> i32 {
+  print(mark());
+  return 0;
+}

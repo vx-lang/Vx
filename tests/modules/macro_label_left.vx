@@ -8,14 +8,14 @@
 // Declares a struct `Left` and a macro `label` that gives it a method `label`.
 // macro_label_right.vx declares a macro with the same name.
 
-struct Left {
-  x : i64,
+pub struct Left {
+  pub x : i64,
 }
 
 macro_rules label {
   ($t : ident) => {
     impl $t {
-      fn label(self : &Self) -> i64 {
+      pub fn label(self : &Self) -> i64 {
         return 1i64;
       }
     }

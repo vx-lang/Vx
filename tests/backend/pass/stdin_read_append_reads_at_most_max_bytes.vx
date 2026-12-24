@@ -1,0 +1,81 @@
+//===- stdin_read_append_reads_at_most_max_bytes.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `Stdin::read_append` reads at most `max` bytes and adds them to the end of a Vec. The Vec
+// starts with one byte, `x`, which stays first. The program reads with a `max` of 1000 until a
+// read gives 0, and counts the reads that gave more than 1000 bytes.
+//
+// The first RUN line pipes the numbers 1 to 40000, 228894 bytes. So the program reads at least
+// 229 times, the Vec grows several times, and the bytes after `x` start with `1` and end with
+// `40000`. The second RUN line gives no input, so the first read gives 0.
+// RUN: seq 1 40000 | vxc %s 2>&1 | FileCheck %s --check-prefix=MANY
+// RUN: vxc %s < /dev/null 2>&1 | FileCheck %s --check-prefix=EMPTY
+// MANY: {{^}}read 228894 in at least 229 reads true, more than 1000 in a read 0{{$}}
+// MANY-NEXT: {{^}}length 228895, x first true, then 1 true, lines 40000, last 40000 true{{$}}
+// EMPTY: {{^}}read 0 in at least 229 reads false, more than 1000 in a read 0{{$}}
+// EMPTY-NEXT: {{^}}length 1, x first true, then 1 false, lines 0, last 40000 false{{$}}
+
+import core::result;
+import std::io;
+import std::root;
+import std::vec;
+
+// Whether the bytes of `b` from `at` on are the bytes of `text`.
+fn has_text(b : &Vec<u8>, at : i32, text : &Vec<u8>) -> bool {
+  if at < 0 || at + text.len() > b.len() {
+    return false;
+  }
+  for i in 0..text.len() {
+    if b[at + i] != text[i] {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn main(root : Root) -> i32 {
+  let mut input = root.stdin;
+  let mut buffer = Vec<u8>::new();
+  buffer.push(120u8);
+  let mut total : u64 = 0;
+  let mut reads = 0;
+  let mut too_large = 0;
+  loop {
+    let count = input.read_append(&mut buffer, 1000).unwrap();
+    if count == 0u64 {
+      break;
+    }
+    if count > 1000u64 {
+      too_large += 1;
+    }
+    total += count;
+    reads += 1;
+  }
+  let mut lines = 0;
+  for i in 0..buffer.len() {
+    if buffer[i] == 10u8 {
+      lines = lines + 1;
+    }
+  }
+  // "1\n" and "\n40000\n", as bytes.
+  let mut first = Vec<u8>::new();
+  first.push(49u8);
+  first.push(10u8);
+  let mut last = Vec<u8>::new();
+  last.push(10u8);
+  last.push(52u8);
+  for _d in 0..4 {
+    last.push(48u8);
+  }
+  last.push(10u8);
+  println!("read {} in at least 229 reads {}, more than 1000 in a read {}", total, reads >= 229,
+  too_large);
+  println!("length {}, x first {}, then 1 {}, lines {}, last 40000 {}", buffer.len(),
+  buffer[0] == 120u8, has_text(&buffer, 1, &first), lines,
+  has_text(&buffer, buffer.len() - 7, &last));
+  return 0;
+}

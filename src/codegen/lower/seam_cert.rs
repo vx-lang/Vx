@@ -27,9 +27,24 @@
 //===----------------------------------------------------------------------===//
 
 use super::*;
-use crate::syntax::{Expr, Statement};
+use crate::syntax::{Expr, IdentifierExpr, Statement};
 use melior::ir::operation::OperationBuilder;
 use std::collections::HashSet;
+
+/// What an identifier names: a local, by its ID, or a name that is not a local, such as a
+/// constant.
+#[derive(PartialEq, Eq, Hash)]
+enum Named {
+    Local(LocalId),
+    Other(crate::symbol::Symbol),
+}
+
+fn named(gen: &MeliorGenerator<'_>, id: &IdentifierExpr) -> Named {
+    match gen.local_of(id) {
+        Some(local) => Named::Local(local),
+        None => Named::Other(id.name.clone()),
+    }
+}
 
 /// Emit an `llvm.intr.assume` at the entry of a device kernel body for each host-proven
 /// `assert` fact the kernel actually depends on. Returns the block to continue lowering
@@ -50,18 +65,23 @@ pub(crate) fn emit_seam_certificates<'c>(
     // variables appear here: that guarantees each operand of the re-lowered relation
     // resolves to a captured, body-usable SSA value (see module note on soundness).
     let mut body_idents = HashSet::new();
+    let mut note = |id: &IdentifierExpr| {
+        body_idents.insert(named(gen, id));
+    };
     for s in stmts {
-        collect_stmt_idents(s, &mut body_idents);
+        each_ident_in_stmt(s, &mut note);
     }
     if let Some(r) = ret {
-        collect_expr_idents(r, &mut body_idents);
+        each_ident(r, &mut note);
     }
 
     // Clone out of `gen` so we can borrow `gen` mutably to lower each fact.
     let facts = gen.assert_facts.clone();
     for fact in &facts {
         let mut fact_idents = HashSet::new();
-        collect_expr_idents(fact, &mut fact_idents);
+        each_ident(fact, &mut |id| {
+            fact_idents.insert(named(gen, id));
+        });
         // A fact with no variables carries nothing across the boundary; a fact naming a
         // variable the kernel does not use is not this kernel's obligation to assume.
         if fact_idents.is_empty() || !fact_idents.iter().all(|id| body_idents.contains(id)) {
@@ -71,7 +91,7 @@ pub(crate) fn emit_seam_certificates<'c>(
         // Re-lower the proven condition inside the kernel body to an `i1`, then assume it.
         let (cond, cond_ty, new_block) = gen.generate_expr(fact, body_block)?;
         body_block = new_block;
-        if !cond_ty.to_string().contains("i1") {
+        if cond_ty != gen.i1_ty {
             // Not a boolean relation we can hand to `llvm.intr.assume`; skip it rather
             // than emit an ill-typed op.
             continue;
@@ -92,56 +112,54 @@ pub(crate) fn emit_seam_certificates<'c>(
     Ok(body_block)
 }
 
-/// Collect the names of every `Expr::Identifier` reachable from `e`. Best-effort over the
+/// Calls `f` on every `Expr::Identifier` reachable from `e`. Best-effort over the
 /// structurally-recursive variants that carry value expressions; variants that cannot name
 /// a transported host variable (literals, type/topology nodes, nested spawns) contribute
 /// nothing. Under-collecting is safe — it only suppresses a certificate, never emits a
 /// wrong one.
-pub(crate) fn collect_expr_idents(e: &Expr, out: &mut HashSet<String>) {
+pub(crate) fn each_ident<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a IdentifierExpr)) {
     match e {
-        Expr::Identifier(i) => {
-            out.insert(i.name.as_ref().to_string());
-        }
+        Expr::Identifier(i) => f(i),
         Expr::RelationalOp(b) => {
-            collect_expr_idents(&b.lhs, out);
-            collect_expr_idents(&b.rhs, out);
+            each_ident(&b.lhs, f);
+            each_ident(&b.rhs, f);
         }
         Expr::BinaryOp(b) => {
-            collect_expr_idents(&b.lhs, out);
-            collect_expr_idents(&b.rhs, out);
+            each_ident(&b.lhs, f);
+            each_ident(&b.rhs, f);
         }
         Expr::LogicalOp(b) => {
-            collect_expr_idents(&b.lhs, out);
-            collect_expr_idents(&b.rhs, out);
+            each_ident(&b.lhs, f);
+            each_ident(&b.rhs, f);
         }
-        Expr::UnaryOp(u) => collect_expr_idents(&u.expr, out),
-        Expr::Dereference(d) => collect_expr_idents(&d.expr, out),
-        Expr::Borrow(b) => collect_expr_idents(&b.expr, out),
-        Expr::AsCast(c) => collect_expr_idents(&c.expr, out),
+        Expr::UnaryOp(u) => each_ident(&u.expr, f),
+        Expr::Dereference(d) => each_ident(&d.expr, f),
+        Expr::Borrow(b) => each_ident(&b.expr, f),
+        Expr::AsCast(c) => each_ident(&c.expr, f),
         Expr::IndexAccess(a) => {
-            collect_expr_idents(&a.base, out);
-            collect_expr_idents(&a.index, out);
+            each_ident(&a.base, f);
+            each_ident(&a.index, f);
         }
-        Expr::MemberAccess(m) => collect_expr_idents(&m.base, out),
+        Expr::MemberAccess(m) => each_ident(&m.base, f),
         Expr::FunctionCall(c) => {
             for a in &c.args {
-                collect_expr_idents(a, out);
+                each_ident(a, f);
             }
         }
         Expr::MethodCall(c) => {
-            collect_expr_idents(&c.base, out);
+            each_ident(&c.base, f);
             for a in &c.args {
-                collect_expr_idents(a, out);
+                each_ident(a, f);
             }
         }
         Expr::If(i) => {
-            collect_expr_idents(&i.cond, out);
+            each_ident(&i.cond, f);
             for s in &i.then_block {
-                collect_stmt_idents(s, out);
+                each_ident_in_stmt(s, f);
             }
             if let Some(eb) = &i.else_block {
                 for s in eb {
-                    collect_stmt_idents(s, out);
+                    each_ident_in_stmt(s, f);
                 }
             }
         }
@@ -149,36 +167,36 @@ pub(crate) fn collect_expr_idents(e: &Expr, out: &mut HashSet<String>) {
     }
 }
 
-/// Collect identifiers referenced by a statement (recursing into its expressions and
+/// Calls `f` on each identifier that a statement uses (recursing into its expressions and
 /// nested blocks). Assignment targets are included: a variable written in the body is
 /// still a variable the body depends on.
-pub(crate) fn collect_stmt_idents(s: &Statement, out: &mut HashSet<String>) {
+pub(crate) fn each_ident_in_stmt<'a>(s: &'a Statement, f: &mut dyn FnMut(&'a IdentifierExpr)) {
     match s {
-        Statement::LetDecl(l) => collect_expr_idents(&l.expr, out),
-        Statement::ExprStmt(e) => collect_expr_idents(&e.expr, out),
+        Statement::LetDecl(l) => each_ident(&l.expr, f),
+        Statement::ExprStmt(e) => each_ident(&e.expr, f),
         Statement::Return(r) => {
             if let Some(e) = &r.expr {
-                collect_expr_idents(e, out);
+                each_ident(e, f);
             }
         }
-        Statement::Assert(a) => collect_expr_idents(&a.expr, out),
+        Statement::Assert(a) => each_ident(&a.expr, f),
         Statement::Assign(a) => {
-            collect_expr_idents(&a.lhs, out);
-            collect_expr_idents(&a.rhs, out);
+            each_ident(&a.lhs, f);
+            each_ident(&a.rhs, f);
         }
         Statement::CompoundAssign(a) => {
-            collect_expr_idents(&a.lhs, out);
-            collect_expr_idents(&a.rhs, out);
+            each_ident(&a.lhs, f);
+            each_ident(&a.rhs, f);
         }
-        Statement::ForLoop(f) => {
-            collect_expr_idents(&f.iterable, out);
-            for s in &f.body {
-                collect_stmt_idents(s, out);
+        Statement::ForLoop(l) => {
+            each_ident(&l.iterable, f);
+            for s in &l.body {
+                each_ident_in_stmt(s, f);
             }
         }
         Statement::Loop(l) => {
             for s in &l.body {
-                collect_stmt_idents(s, out);
+                each_ident_in_stmt(s, f);
             }
         }
         _ => {}
@@ -213,12 +231,19 @@ mod tests {
         })
     }
 
+    fn names_in(e: &Expr) -> HashSet<String> {
+        let mut out = HashSet::new();
+        each_ident(e, &mut |i| {
+            out.insert(i.name.to_string());
+        });
+        out
+    }
+
     #[test]
     fn collects_both_operands_of_a_relation() {
         // The certificate condition `kblk_start > qblk_end` names exactly its two vars.
         let e = gt(id("kblk_start"), id("qblk_end"));
-        let mut out = HashSet::new();
-        collect_expr_idents(&e, &mut out);
+        let out = names_in(&e);
         assert_eq!(out.len(), 2);
         assert!(out.contains("kblk_start") && out.contains("qblk_end"));
     }
@@ -226,20 +251,14 @@ mod tests {
     #[test]
     fn relevance_filter_matches_when_body_uses_the_fact_vars() {
         // A fact is transportable iff every var it names is referenced by the kernel body.
-        let fact = gt(id("a"), id("b"));
-        let mut fact_ids = HashSet::new();
-        collect_expr_idents(&fact, &mut fact_ids);
+        let fact_ids = names_in(&gt(id("a"), id("b")));
 
         // Body that uses a and b: transportable.
-        let uses_ab = gt(id("a"), id("b"));
-        let mut body_ids = HashSet::new();
-        collect_expr_idents(&uses_ab, &mut body_ids);
+        let body_ids = names_in(&gt(id("a"), id("b")));
         assert!(fact_ids.iter().all(|v| body_ids.contains(v)));
 
         // Body that uses only an unrelated var c: not transportable.
-        let uses_c = gt(id("c"), id("c"));
-        let mut body_ids2 = HashSet::new();
-        collect_expr_idents(&uses_c, &mut body_ids2);
+        let body_ids2 = names_in(&gt(id("c"), id("c")));
         assert!(!fact_ids.iter().all(|v| body_ids2.contains(v)));
     }
 }

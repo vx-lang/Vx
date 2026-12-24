@@ -166,6 +166,18 @@ pub enum DiagnosticCode {
     /// A `tasks` block that can fail, whose value nothing uses. When the block fails, the code
     /// after it goes on, and nothing sees the error.
     W1038,
+    /// `?n` gives an extent the name of a constant or a const parameter. In the function, `n`
+    /// is the extent, so the function cannot use the constant.
+    W1039,
+    /// The SMT solver could not start, so the compiler could not prove a condition that needs it.
+    /// The warning gives the reason once for the compile, and each failed proof gives its own
+    /// error. `VX_SOLVER=z3` uses z3 in place of the solver written in Vx.
+    W1040,
+    /// A `transfer` in a loop of host code copies a variable that the loop does not change, so
+    /// each pass makes the same copy. A copy from a GPU also waits for the GPU. Put the
+    /// `transfer` before the loop. A loop that uses the variable in another way gets no
+    /// warning, because the use can change it, for example in a function that gets a `&`.
+    W1041,
 
     // --- Parser Errors (E1xxx) ---
     /// Unexpected token
@@ -194,6 +206,10 @@ pub enum DiagnosticCode {
     E1012,
     /// Invalid macro invocation syntax
     E1013,
+    /// Macro expansion went too far: macro calls nest more than 128 deep, each in the code that
+    /// the call before it wrote, or the macro calls of one file write more than 1,000,000 tokens.
+    /// A macro that calls itself with no end is the usual cause.
+    E1014,
 
     // --- Name Resolution Errors (E2xxx) ---
     /// Undefined variable
@@ -285,6 +301,10 @@ pub enum DiagnosticCode {
     /// A scrutinee that is not an enum cannot be enumerated, so it is only asked for a wildcard
     /// in value position, where the fall-through edge would otherwise have no value to carry --
     /// codegen used to paper over that by evaluating the whole match to a constant zero.
+    ///
+    /// A `match` at the end of a function is in value position, because it gives the value that
+    /// the function returns. So a `match` on a number whose arms all `return` needs a `_` arm
+    /// there too.
     E3020,
     /// An enum variant whose payload is a `Pinned` or `Ref` tensor.
     ///
@@ -322,6 +342,10 @@ pub enum DiagnosticCode {
     /// A function with a non-void return type whose body can complete without returning. Reported
     /// here rather than left to codegen, where it surfaced as an MLIR verifier message naming an
     /// operation, with no source location.
+    ///
+    /// A `match` on a number with no `_` arm does not return on every path, so a body that ends
+    /// in one can complete. An arm of a `match` that ends in one can complete too. It gets this
+    /// error when its own `match` must give a value.
     E3028,
     /// A type name in a signature that names no declaration. An unknown name in type position
     /// parses as a user nominal, so without this a typo -- or a type constructor removed from the
@@ -337,7 +361,8 @@ pub enum DiagnosticCode {
     /// value survives being assigned elsewhere, and a field that does not survive it breaks
     /// that promise for the whole type -- which would be a way to duplicate a tensor, or any
     /// other placed value, without saying so. In `impl<T> Copy for Twice<T>`, a field of type
-    /// `T` needs the bound `T : Copy`.
+    /// `T` needs the bound `T : Copy`. A type with a `Drop` impl cannot be `Copy` either,
+    /// because the drop of a `Copy` value does not run.
     E3031,
     /// A chain of generic instantiations that does not end -- `f<N - 1>()` whose base case
     /// is never reached. Reported here rather than left to run out of stack, which gave no
@@ -386,7 +411,9 @@ pub enum DiagnosticCode {
     /// read one number at a time, as `TABLE[i]`.
     E3044,
     /// An integer literal that does not fit its type, such as `300` for a `u8`. A `usize`
-    /// holds 0 up to the largest `i64`.
+    /// holds 0 up to the largest `i64`. A literal with no suffix is at most an `i64`, unless the
+    /// code around it gives it a type: write `0x8000_0000_0000_0000u64` for a `u64`. A literal
+    /// that needs more than 64 bits needs a type that holds it, such as `u128` or `u256`.
     E3045,
     /// A `for` loop over a tensor that is not a variable or a flat array literal, such as one a
     /// function call returns, or a nested array literal. The loop reads the tensor by index, so
@@ -396,7 +423,9 @@ pub enum DiagnosticCode {
     /// A `reshape` call the compiler cannot check: the new shape has a different number of
     /// elements than the tensor (without `PadMode::Pad` or `PadMode::Trim`), a size is not known
     /// while compiling, or the arguments are not a shape such as `[4, 4]` and an optional
-    /// `PadMode`.
+    /// `PadMode`. Also a `broadcast` whose new shape does not fit the tensor: an extent of the
+    /// tensor is neither 1 nor the extent of the new shape, lined up from the right, or the new
+    /// shape has fewer axes.
     E3047,
     /// An `if` with no `else` whose value is used, as in `let u = if c { .. };`. When the
     /// condition is false there is no branch to give a value. Add an `else`, or use the `if`
@@ -412,8 +441,9 @@ pub enum DiagnosticCode {
     /// payload to a name and test it in the arm, with an `if` or another `match`.
     E3050,
     /// A `match` pattern of another type than the value matched: a variant of another enum, such
-    /// as `Other::Red` in a `match` on a `Color`, `true` in a `match` on an `i32`, or `1` in a
-    /// `match` on a `bool`. Write a pattern of the matched value's type.
+    /// as `Other::Red` in a `match` on a `Color`, a variant of an enum in a `match` on a number,
+    /// `true` in a `match` on an `i32`, or `1` in a `match` on a `bool`. Write a pattern of the
+    /// matched value's type.
     E3051,
     /// Arithmetic on fp8 or fp4 values (`f8e4m3`, `f8e5m2` or `f4e2m1`) with no written result
     /// type, as in `print(a * b)`. The compiler computes in f32 and rounds once to the written
@@ -477,9 +507,10 @@ pub enum DiagnosticCode {
     /// body is not inside a loop around the closure, because the closure can run after the loop
     /// ends.
     E3064,
-    /// A range index `q[a..b]` with ends that are not literal numbers, or with no rows
-    /// (`q[2..2]`, `q[3..1]`). The number of rows, `b - a`, is part of the type of the range, so
-    /// it must be known while compiling. A range past the last row is E8003.
+    /// A range index `q[a..b]` with ends that are not integers, or with literal ends and no rows
+    /// (`q[2..2]`, `q[3..1]`). With literal ends, the number of rows, `b - a`, is part of the
+    /// type of the range. With other ends, the type has `?` rows. A range past the last row is
+    /// E8003.
     E3065,
     /// An `impl` in the wrong file, or with the wrong `extern`. Only the file that declares a
     /// struct or an enum writes a plain `impl` of it. `core` and `std` declare the built-in types,
@@ -487,6 +518,39 @@ pub enum DiagnosticCode {
     /// is `extern impl`, so that a review finds each one. An `extern impl` in the file of the
     /// type is an error too. A macro cannot write `extern impl`: write it in the file.
     E3066,
+    /// A read or a write through a `void` pointer, as `*p` or `p[i]`. A `*const void` is only an
+    /// address, for example one that `p as *const void` made to give to a C function. It has no
+    /// element type, so the compiler does not know what to read.
+    E3067,
+    /// A call that gives one extent name two different extents. In `fn add(a : Tensor<f32,
+    /// [?n]>, b : Tensor<f32, [?n]>)`, both `?n` are one extent, so `add(x, y)` with the extents
+    /// 5 and 7 is an error. When the compiler does not know an extent, it does not check it.
+    E3068,
+    /// A variable of the body with the name of an extent, or an assignment to an extent name.
+    /// `?n` in the type of a parameter makes `n` a variable of the body that nothing changes.
+    E3069,
+    /// A shape in `Tensor<T, [..]>::new([..])`, `::uninit([..])` or `::fill([..], v)` that does not match the type. The shape is a list in brackets with one extent for each dimension,
+    /// and a fixed dimension gets the extent of the type: `Tensor<f32, [?, 4]>::new([n, 4])`.
+    E3070,
+    /// Two `extern` declarations of one C function with different types. Both name one C
+    /// symbol, so only one of the types can be right. Declare the function once, or give each
+    /// declaration the same type. A raw pointer or a reference can point at any type.
+    E3072,
+    /// A C function with a struct parameter or result, used as a value, as in
+    /// `let f = c_function;`. C passes a struct in other registers than Vx does, and the type
+    /// of the value does not say which of the two the function is. So a call through the value
+    /// would pass the struct the wrong way. Call the C function by its name.
+    E3073,
+    /// A call of `String::from_literal` whose argument is not a string literal. The argument can
+    /// also be a `let` without `mut` whose value is a string literal. The call needs no `unsafe`
+    /// because the compiler makes each literal, so it knows that the bytes are a C string. It
+    /// does not know that for another pointer. For such a pointer, call `String::from_c_str` in
+    /// `unsafe` code.
+    E3074,
+    /// A C function, declared in an `extern` block, that takes or returns an `i256` or a `u256`.
+    /// C passes a 256-bit `_BitInt` in memory, but this compiler passes a 256-bit integer in
+    /// registers, so C would read a wrong value. Pass a pointer to the value.
+    E3075,
 
     // --- Borrow/Ownership Errors (E4xxx) ---
     /// Use of moved or consumed linear variable
@@ -505,28 +569,40 @@ pub enum DiagnosticCode {
     /// at a variable declared inside it. Nor can a variable keep a reference into a value with
     /// no name, such as `make_vec()` in `let r = &make_vec();`, when that value is dropped at
     /// the end of its statement. A closure cannot return a reference to its own parameter, or to
-    /// the copy it keeps of a variable it uses (`|| &x`): each call has its own frame.
+    /// the copy it keeps of a variable it uses (`|| &x`): each call has its own frame. A value
+    /// whose `drop` can read a reference cannot hold a reference to a variable that is declared
+    /// after it in the same block, when the type of that variable implements `Drop`. A block
+    /// drops its variables in reverse order of declaration, so that variable is dropped first.
+    /// Declare it before the value that holds the reference.
     E4005,
     /// An assignment through a shared reference: `*r = v`, `r.f = v` or `r[i] = v` where
-    /// `r` is a `&T`. A shared reference only reads; writing needs a `&mut T`. The same for a
+    /// `r` is a `&T`. A shared reference only reads; writing needs a `&mut T`. A view through a
+    /// `&`, such as `t[2]` with `t : &Tensor<..>`, only reads too: it cannot be declared `mut`,
+    /// written, borrowed `&mut` or used for a `&mut self` call. The same for a
     /// `*const T` pointer and for a view of memory made from one: a write, a `&mut` borrow or a
-    /// `&mut self` call through it. Writing needs a `*mut T`.
+    /// `&mut self` call through it. Writing needs a `*mut T`. A call through `f : &F` of a
+    /// closure that changes a value it captures is one too. Pass the closure by value or as `&mut`.
     E4006,
     /// A value moved while a borrow of it is still used afterwards: `let r = &a; let b = a;`
-    /// followed by a use of `r`. The borrow would point at a value that has moved away.
+    /// followed by a use of `r`. The borrow would point at a value that has moved away. A call
+    /// uses its receiver after its arguments run, so `v.push(take(v))` and `&mut v[take(v)]`
+    /// are such moves too.
     E4007,
     /// A value moved out from behind a reference: `let b = *r;` where `r` is a reference to a
     /// type that is not `Copy`. The reference does not own the value, so it cannot give it
     /// away. Copy or clone it instead. A method that takes `self` by value, called as `r.f()`,
-    /// takes `*r` the same way. A `match` on a reference names parts of the value behind
-    /// it, so `match r { Holder::Full(n) => n }` cannot move `n` either. Through a raw pointer,
+    /// takes `*r` the same way, and so does a call through `f : &F` of a closure that moves a value
+    /// it captures. A `match` on a reference binds references to parts of the value behind it,
+    /// so `match r { Two::Both(p) => p.left }` cannot move `p.left` either. Through a raw pointer,
     /// `let b = *p;` and `let b = p[i];` are refused when the value has something to drop,
     /// since its owner drops it too. Only an `unsafe fn` such as `core::ptr::read(p)` may take
     /// it out.
     E4008,
     /// An assignment to a variable, or a field or element of it, while a `&` borrow of it is
     /// still used afterwards: `let r = &x; x = 2;` and then a use of `r`. The borrow would see
-    /// the value change under it.
+    /// the value change under it. A call uses its receiver, and what its earlier arguments
+    /// borrow, after its arguments run. So in `g[0].push(if c { g = h; 1 } else { 0 })`, the
+    /// argument must not assign `g`.
     E4009,
     /// A change to a variable declared without `mut`: assigning it, or a field or element of
     /// it, borrowing it `&mut`, or calling a method that takes `&mut self` on it. Declare it
@@ -574,6 +650,23 @@ pub enum DiagnosticCode {
     /// call would move the value again. Write such a closure in a `let` with no type, and call
     /// it there. A second call of it is E4001.
     E4017,
+    /// A broadcast, or a view made from one, where the elements of a tensor must be in one block
+    /// of memory: an argument of a function, a `&Tensor` part of a struct or tuple literal, an
+    /// input of an `mlir!` block, a tensor that a closure captures, or the tensor of `reshape` or
+    /// `transpose`. `t.broadcast([3, 4])` repeats the elements of `t` and does not copy them. A `&`
+    /// variable that points to a broadcast, as `r` after `let r = &wide`, is one too. Pass a copy,
+    /// made with `.clone()`.
+    E4018,
+    /// A write through a broadcast, or through a view made from one: an assignment to an element
+    /// or a row of it, or a `&mut` borrow of it. Each element of the tensor shows at many indexes
+    /// of the broadcast, so one write would change all of them. A broadcast is read-only, as in
+    /// NumPy. Write to the tensor itself, or to a copy made with `.clone()`.
+    E4019,
+    /// A compound assignment such as `v += x` to a variable that a `let` made a view. Such a view
+    /// is a row `q[i]`, a field `h.t`, `q.reshape(..)`, or a view of memory from a pointer. `+=` changes the
+    /// elements of a tensor in place, and a view does not own its elements. Change the tensor
+    /// that owns them (`q += x`), or give the variable a new tensor with `v = v + x`.
+    E4020,
 
     // --- Safety Errors (E5xxx) ---
     /// Unsafe function call outside unsafe block. `Tensor<..>::uninit()` is one: its elements
@@ -585,14 +678,46 @@ pub enum DiagnosticCode {
     /// know that the value is still at the address. So is `assume`.
     E5002,
     /// Trusted code in a package that `vxc --no-trusted-code NAME` names: an `unsafe` block or
-    /// `unsafe fn`, an `mlir!` block, an `extern` function, an `extern impl` or an `unsafe impl`.
-    /// The program that uses the package gives the flag, so a new version of the package cannot
-    /// add trusted code without an error. `vxc --audit` lists the trusted code of a program.
+    /// `unsafe fn`, an `mlir!` block, an `extern` function, an `extern impl`, an `unsafe impl`, or
+    /// a `requires` of an `extern fn`, which a call from C does not prove. Code that a macro of the
+    /// package writes into another file is in the package too. So is code that a macro of another
+    /// package writes into a file of the package. A `.vxlib` file of the package is an error too,
+    /// because vxc cannot check the compiled code in it. The program that uses the package gives
+    /// the flag, so a new version of the package cannot add trusted code without an error.
+    /// `vxc --audit` lists the trusted code of a program.
     E5003,
     /// A call of `main`, or `main` used as a value. Only the runtime starts `main`. A `main` that
     /// takes a `Root` makes the capabilities of the program, so a second start would give them to
     /// code that did not get them.
     E5004,
+    /// A call of a private function from another file, or such a function used as a value. A
+    /// function, an associated function or a method with no `pub` is private to its file, as
+    /// in Rust. A `pkg` function is visible to the files of its package only. So a
+    /// library can keep a helper that only its own code may call, such as one that reads
+    /// through a raw pointer. A struct, an enum, a trait or a constant has a level too, and a
+    /// file that the level does not reach cannot name it. A method of a trait impl has the level
+    /// of its trait.
+    E5005,
+    /// A signature that names a type, a trait or a constant that is less visible than the
+    /// signature, such as a `pub fn` that takes a `pkg` struct. A caller could then hold a value
+    /// of a type that it cannot name. A method of a type is no more visible than the type.
+    E5006,
+    /// A read or a change of a field from code that the level of the field does not reach. A
+    /// field with no level is private to its file. `pub len` lets each file read and change
+    /// it. `pub get len` lets each file read it, and only its own file change it. An assignment,
+    /// a `&mut`, a method that takes `&mut self`, a struct literal and an `mlir!` block that
+    /// makes a value each change a field. A program that links a library through its `.vxlib`
+    /// is another package, so it can use a field of the library only where the level is `pub`.
+    E5007,
+    /// An impl of a sealed trait outside the package of the trait. Each file can use a
+    /// `pub sealed trait`, but only its own package can implement it. So the package knows each
+    /// impl of the trait, and it can add a method to the trait without breaking other packages.
+    E5008,
+    /// A use of a `pkg impl` outside its package. A call of a method of the impl uses it. So do an
+    /// operator that the impl gives and a call of a generic function whose bound the impl
+    /// satisfies. An impl with no level has the level of its trait. A `pkg impl Show for Plan`
+    /// still keeps every other package from writing a second impl of `Show` for `Plan`.
+    E5009,
 
     // --- Topology/Hardware Errors (E6xxx) ---
     /// Topology mismatch in function call
@@ -789,11 +914,11 @@ pub enum DiagnosticCode {
     /// address space on the target. Declare the memory with `scope: device`, `sm`, `cta` or
     /// `thread`.
     E6037,
-    /// A `spawn on` body for a device that uses a channel end, a lock, or a value that holds one.
-    /// The standard library marks these types with the trait `HostOnly`. A wait on the device for
-    /// the host can wait forever, because a GPU does not promise that its threads make progress.
-    /// Send or receive before the `spawn on`, or after it. A `spawn on(Topology::CPU)` body runs on
-    /// the host, so it can use them.
+    /// A `spawn on` body for a device that uses a value of a `HostOnly` type, or a value that holds
+    /// one. A channel end, a lock and a semaphore are `HostOnly` because they can wait for the host.
+    /// A GPU does not promise that its threads make progress, so such a wait can wait forever. Use
+    /// the value before the `spawn on`, or after it. A `spawn on(Topology::CPU)` body runs on the
+    /// host, so it can use the value.
     E6038,
     /// A `spawn` in a loop of its `tasks` block, with a count of passes that is not known at compile
     /// time, and tasks that use a memory with a capacity. Each pass starts a task, and the tasks run
@@ -810,8 +935,23 @@ pub enum DiagnosticCode {
     E6041,
     /// Code on device 1 or a later device of a declared GPU (`arch: nvptx64` with `count:`). The
     /// CUDA runtime gets only device 0 of a declared GPU, and the memory of every device is on
-    /// GPU 0, so the code has no GPU to run on yet. Run it on device 0.
+    /// the GPU of device 0. So the code has no GPU to run on yet. Run it on device 0.
     E6042,
+    /// A register budget (`max_registers`) on a target that is not an NVIDIA GPU (`arch: nvptx64`).
+    E6043,
+    /// A register budget (`max_registers`) that is 0 or greater than 255.
+    E6044,
+    /// A `where Reachable<A, B>` clause that the compiler cannot check. A side is a bare name that
+    /// is not a topology parameter of the function, a `Topology::X` that is not a parameter and
+    /// not a declared or built-in topology, or `Topology::Current`. Or the clause is on a method,
+    /// and a call of a method does not check it. Write a parameter (`<D : Topology>`) or a
+    /// topology such as `Topology::CPU`, on a function that is not a method.
+    E6045,
+    /// An unsatisfied `where Reachable<A, B>` clause whose two sides are fixed topologies: the
+    /// cost graph has no transfer path from A's default memory to B's. The compiler checks such
+    /// a clause at the declaration, because no call can change its sides. Add a `transfer` edge
+    /// to the topology, or remove the clause.
+    E6046,
 
     // --- Tensor/Math Errors (E7xxx) ---
     /// Matmul dimension mismatch
@@ -824,7 +964,8 @@ pub enum DiagnosticCode {
     E7004,
 
     // --- Contract/Verification Errors (E8xxx) ---
-    /// Cannot prove postcondition
+    /// Cannot prove postcondition. When the solver found values for which it is false, a note
+    /// gives them.
     E8001,
     /// Comptime assert failed
     E8002,
@@ -838,7 +979,7 @@ pub enum DiagnosticCode {
     /// A call does not meet the called function's precondition (`requires`)
     E8006,
     /// An access clause that does not hold: an `atomic(t)` whose body uses `t` without an atomic
-    /// operation, a `reads_only(t)` whose body may write `t`, or a `writes_only()` whose body may
+    /// operation, other than to ask for its size, a `reads_only(t)` whose body may write `t`, or a `writes_only()` whose body may
     /// write memory
     E8007,
     /// A loop invariant that the prover cannot show to hold when the loop starts
@@ -867,9 +1008,9 @@ pub enum DiagnosticCode {
     /// such as a call without `!frees` for that parameter, a store or an `mlir!` block.
     E8012,
     /// A type invariant that is not well formed. An `invariant` comes after the last field of a
-    /// struct, inside its braces. It can use the fields of the struct at any depth, numbers,
-    /// operators, `as` and the pointer clauses `valid`, `initialized` and `overlaps`. It calls
-    /// no other function, and it names no constant.
+    /// struct, inside its braces. It can use the fields of the struct at any depth, the integer
+    /// const parameters of the struct, numbers, operators, `as` and the pointer clauses `valid`,
+    /// `initialized` and `overlaps`. It calls no other function, and it names no constant.
     E8013,
     /// Code outside the module of a type with an invariant changes a field of the type. Only
     /// the module (the `.vx` file) that declares the type can write a field, take a `&mut` to a
@@ -878,10 +1019,13 @@ pub enum DiagnosticCode {
     /// function of the module to change a value of the type. Then the invariant holds for each
     /// value of the type outside its module.
     E8014,
-    /// A `safe` extern function that returns a value of a type with an invariant, or takes a
-    /// `&mut` or a `*mut` to such a value. C code does not keep the invariant, and a call of a
-    /// `safe` function needs no `unsafe`. So C code could return or change such a value with no
-    /// mark in the program. Remove `safe`, so that each call is in an `unsafe` block.
+    /// A `safe` extern function through which C code makes or changes a value of a type with an
+    /// invariant. The function returns such a value, or a function that returns one. Or it
+    /// takes a `&mut` or a `*mut` to one, or a function that C code can call with one. C code
+    /// does not keep the invariant, and a call of a `safe` function needs no `unsafe`. So C code
+    /// could make or change such a value with no mark in the program. The same holds for a value
+    /// with a field that the file of the function cannot change. Remove `safe`, so that each
+    /// call is in an `unsafe` block.
     E8015,
     /// An `mlir!` block outside `unsafe` that the compiler cannot verify as safe. The compiler
     /// verifies a block whose operations are on a list of `arith` and `math` operations that give
@@ -889,6 +1033,44 @@ pub enum DiagnosticCode {
     /// and gives only numbers. Any other block goes in `unsafe { }`, because the compiler does not
     /// verify what its operations do.
     E8016,
+    /// A `comptime` block, or an assert that the compiler runs while compiling, that makes more
+    /// than 200,000 calls in all, on every path that it tries. A function that calls itself two or
+    /// more times at each level is the usual cause.
+    E8017,
+    /// An `mlir!` block that uses a type name that starts with `!vx_fields`. The compiler gives
+    /// these names to struct types in the MLIR that it generates. The names can change from one
+    /// program to the next, so the block writes the struct type in full, such as
+    /// `!llvm.struct<(i64, i64)>`.
+    E8018,
+    /// The compiler cannot prove the invariant of a type in the file that declares the type. A
+    /// function of that file assumes the invariant for each value of the type that it gets. At
+    /// each `return`, the invariant must hold again for the value that the function returns, and
+    /// for each value behind a `&mut` parameter. Each struct literal of the type must also give a
+    /// value for which the invariant holds. Add a check, such as an `if` that stops the program,
+    /// so that the compiler knows the invariant holds.
+    E8019,
+    /// A call of a function with `without invariant` from another file. Such a function gets and
+    /// gives back values whose invariant may not hold, so only the file that declares it can call
+    /// it. Code in another file calls a function of that file without the clause.
+    E8020,
+    /// A function that changes a `&` tensor parameter with an atomic operation, but has no
+    /// `ensures atomic(t)` for it. An atomic operation is a call whose function says `atomic` for
+    /// that argument, as the element atomics of `core::sync::atomic` do, or an `mlir!` block with
+    /// `ensures : [atomic(t)]`. A task sees what a call does to a tensor only in the signature of
+    /// the function. So the clause tells it that the call changes the tensor, and another task
+    /// may then use the tensor only in atomic operations.
+    E8021,
+    /// A branch, a division, a shift amount or an index depends on a secret value. The time of
+    /// each of these can depend on the value, so the time can show the secret. A value is secret
+    /// when it comes from the field of a `Secret<T>` or a `Choice`, also through local variables.
+    /// Only `core::ct` reads that field. Compute both values and pick one with `ct_select`, or use
+    /// masks. Call `declassify` first if the value can be public.
+    E8101,
+    /// A function of `core::ct` returns a value that depends on a secret as a plain number or a
+    /// `bool`. The value then leaves `core::ct` without the type that protects it. Return a
+    /// `Secret<T>` or a `Choice`. Only `declassify`, which `vxc --audit` lists, gives the plain
+    /// value.
+    E8103,
 }
 
 impl std::fmt::Display for DiagnosticCode {
@@ -1258,6 +1440,22 @@ impl DiagnosticsVec {
         self.report(DiagnosticLevel::Warning, message);
     }
 
+    /// Adds W1040, a solver that could not start. It is about the whole compile, so it has no
+    /// place and no file, and `drop_repeats` keeps one copy.
+    pub fn warn_no_solver(&mut self, message: String) {
+        self.inner.push(Diagnostic {
+            level: DiagnosticLevel::Warning,
+            code: Some(DiagnosticCode::W1040),
+            message: message.into(),
+            span: None,
+            source_span: None,
+            file: None,
+            notes: Vec::new(),
+            fix_its: Vec::new(),
+            facts: None,
+        });
+    }
+
     pub fn is_empty(&self) -> bool {
         self.inner.is_empty()
     }
@@ -1327,16 +1525,27 @@ pub type RepeatKey = (
 
 impl Diagnostic {
     /// `None` for a diagnostic with no position: two of them with one message can be about two
-    /// places, such as two casts that each need `unsafe`.
+    /// places, such as two casts that each need `unsafe`. A diagnostic about the whole compile
+    /// has one key for the compile.
     pub fn repeat_key(&self) -> Option<RepeatKey> {
-        let at = self.source_span.as_ref().filter(|s| s.line > 0)?;
+        let at = match &self.source_span {
+            _ if self.is_about_the_compile() => (0, 0, 0),
+            Some(s) if s.line > 0 => (s.line, s.column, s.length),
+            _ => return None,
+        };
         Some((
             self.level == DiagnosticLevel::Error,
             self.code,
             self.file.clone(),
-            (at.line, at.column, at.length),
+            at,
             self.message.to_string(),
         ))
+    }
+
+    /// Whether the diagnostic is about the whole compile, not one place: W1040, a solver that
+    /// could not start.
+    pub fn is_about_the_compile(&self) -> bool {
+        self.code == Some(DiagnosticCode::W1040)
     }
 }
 

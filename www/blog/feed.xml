@@ -5,8 +5,89 @@
   <link href="https://vxlang.org/blog/feed.xml" rel="self"/>
   <link href="https://vxlang.org/blog/"/>
   <id>https://vxlang.org/blog/</id>
-  <updated>2026-11-20T18:00:00Z</updated>
+  <updated>2026-12-23T18:00:00Z</updated>
   <author><name>Aditya Kumar</name></author>
+
+  <entry>
+    <title>How Vx keeps a program safe, inside the language and at its edges</title>
+    <link href="https://vxlang.org/blog/how-vx-keeps-a-program-safe.html"/>
+    <id>https://vxlang.org/blog/how-vx-keeps-a-program-safe.html</id>
+    <updated>2026-12-23T18:00:00Z</updated>
+    <author><name>Aditya Kumar</name></author>
+    <summary>Vx checks a program in layers. The borrow checker stops a use after free. Each tensor index gets a check: while compiling when the compiler can tell, and else when the program runs, which is now the default (#5747). The compiler proves requires, ensures and type invariants while it compiles, with a solver whose answers vxc checks. A function gets a right, such as opening a file, only as a value from its caller, and every right starts in main. Secret&lt;T&gt; has no == and no branch, and two tasks cannot change one variable at the same time. At the edges, a contract states what a program trusts in C, unsafe and mlir! code, and vxc --audit lists each line. The post compares Vx with C++, Go, Rust and SPARK, and lists what Vx does not protect yet: ten open holes in the borrow checker and in drops (#5568), no index checks in GPU kernels, slower table reads in the math library (#5748), no lock file (#5523), and no hardening flags that vxc asks the linker for.</summary>
+  </entry>
+
+  <entry>
+    <title>Vx and Anthropic's Rattle: eight shared bets, four opposite paths</title>
+    <link href="https://vxlang.org/blog/vx-and-rattle.html"/>
+    <id>https://vxlang.org/blog/vx-and-rattle.html</id>
+    <updated>2026-12-21T18:00:00Z</updated>
+    <author><name>Aditya Kumar</name></author>
+    <summary>Anthropic open-sourced Rattle (anthropics/rattle) on 17 December 2026 as an Apache 2.0 research preview. Vx and Rattle reached eight of the same structural choices. Both use Rust-derived ownership, requires and ensures contracts on declarations, and opaque module boundaries for parallel checking. Both also use in-process proof checking, flat lifetime lists, Lean 4 translation bridges, fast debug loops, and standalone machine specifications outside compiler passes. The two compilers took opposite paths on four core trade-offs. Rattle embeds dependent cubical tactics (AnTT) and proves a self-hosted -O3 backend down to x86-64 Linux ELF bytes. Vx proves machine-integer contracts automatically with zero user proof scripts and drops lifetime markers from declarations. Vx also enforces private-field OS capabilities, constant-time Secret&lt;T&gt;, and typed hardware placement across CPUs and three GPU families. The post closes with four ideas from Rattle that connect directly to Vx's open roadmap (#5223, #5517, #5523, #5528, #5538, and #5542).</summary>
+  </entry>
+
+  <entry>
+    <title>A private field is all a capability needs</title>
+    <link href="https://vxlang.org/blog/a-private-field-is-all-a-capability-needs.html"/>
+    <id>https://vxlang.org/blog/a-private-field-is-all-a-capability-needs.html</id>
+    <updated>2026-12-20T18:00:00Z</updated>
+    <author><name>Aditya Kumar</name></author>
+    <summary>In Vx, a function can open a file only when its caller passes it a &amp;Files, so no code may make a Files out of nothing. Until now, each capability type in std declared invariant true to get that rule, because only a type with an invariant was safe from mlir! blocks and safe extern functions. Now a private field is enough (#5515). Code that cannot set a field of a struct cannot make the struct: not with a struct literal, not with an mlir! block, even in unsafe, and not through a safe extern function, also through a function type. A new capability needs only a struct with a private PhantomData field and a function that decides who gets one. The same rule protects types that own a resource: each File came from a function of std::fs that needs a right. 43 types in std and the Lean runtime dropped invariant true.</summary>
+  </entry>
+
+  <entry>
+    <title>From 0.0.1 to 0.0.7: what Vx already built</title>
+    <link href="https://vxlang.org/blog/what-vx-already-built.html"/>
+    <id>https://vxlang.org/blog/what-vx-already-built.html</id>
+    <updated>2026-12-19T18:00:00Z</updated>
+    <author><name>Aditya Kumar</name></author>
+    <summary>One hundred days after Vx 0.0.1 shipped with twelve machine files and no while loop, v0.0.7 compiles one language across CPUs and three GPU families. Every placed tensor carries its memory space and topology in its type across seventeen fleet files. Live-interval analysis proves a 15.94 GiB peak residency on Llama-2-7B prefill instead of a 58.93 GiB sum. Under vxc -j, worker threads check modules in parallel with zero locks and a vectorized 256-bit TypeId borrow check. One symbol-use map also cut release compile times on seven SMT test programs from 269.0 s to 43.93 s. Vx compiles its own SAT and SMT solvers into libvx_solver and checks every LRAT and Farkas certificate in Rust. Seam queries solve in 3.6 to 9.9 microseconds against 45.7 to 127.5 microseconds in z3 4.15.4. On 20 SAT Competition 2025 files within 60 s, Vx solves 7 files against 12 for CaDiCaL 3.1.0. One across loop model lowers through a 35-op MLIR dialect to CPUs, NVIDIA PTX, Apple Metal, and Intel Arc SPIR-V. Those loops match llm.c within 5% on GELU, layernorm, and softmax. Pure Vx still trails cuBLAS (47.3 vs 260.1 TFLOP/s on A100 GEMM) and llama.cpp (6.98 vs 4.23 ms/tok on M4 MoE prefill). The post also covers lifetime-free ownership, 4 KB stack coloring, colorless tasks, Root capabilities, Secret&lt;T&gt;, and 129 Lean 4 files. It closes with seven tracking issues (#5517, #5523, #5528, #5533, #5538, #5542, and #5546) for what still holds Vx back.</summary>
+  </entry>
+
+  <entry>
+    <title>Why we want post-quantum cryptography in Vx</title>
+    <link href="https://vxlang.org/blog/why-we-want-post-quantum-cryptography-in-vx.html"/>
+    <id>https://vxlang.org/blog/why-we-want-post-quantum-cryptography-in-vx.html</id>
+    <updated>2026-12-05T18:00:00Z</updated>
+    <author><name>Aditya Kumar</name></author>
+    <summary>Shor's algorithm will break RSA and elliptic-curve cryptography on a large quantum computer, and an attacker can record traffic today and decrypt it later. NIST published ML-KEM, ML-DSA and SLH-DSA in 2024, OpenSSH 10.0 uses a hybrid ML-KEM key exchange by default, and IR 8547 deprecates RSA and elliptic curves after 2030. Grover's algorithm gives search only a square-root speedup, so SAT stays exponential as far as anyone knows, and a quantum search gives no certificate for an unsat answer. Post-quantum bugs come from the code: KyberSlash leaked keys through a division, and Clang 15 to 18 turned constant-time ML-KEM code into a branch. Vx plans vx_pqc, a library written in Vx with no C code. Its SMT solver will prove the arithmetic for every input with certificates that vxc checks, a Secret&lt;T&gt; type will make a secret branch, division or index a compile error, and one kernel will check signatures in batches on NVIDIA, Apple and Intel GPUs. The library does not exist yet: the design is in #4701 and the work in #4700.</summary>
+  </entry>
+
+  <entry>
+    <title>Supply-chain safety in the compiler</title>
+    <link href="https://vxlang.org/blog/supply-chain-safety-in-the-compiler.html"/>
+    <id>https://vxlang.org/blog/supply-chain-safety-in-the-compiler.html</id>
+    <updated>2026-12-03T18:00:00Z</updated>
+    <author><name>Aditya Kumar</name></author>
+    <summary>Adding a third-party package in C++, Rust, Go or Python hands that package power at run time, and in C++, Rust and Python at build time too. Build scripts and procedural macros run native code on your machine during compilation, and at run time even safe Rust with #[forbid(unsafe_code)] can read environment secrets, open files, connect sockets, and start child processes. Vx closes both paths inside the compiler. Token macros keep their own file's privileges (#4214), and comptime runs inside vxc's interpreter with no files, network, environment variables, or C calls. At run time, only main receives Root, and std::fs narrows a file capability to one Folder (opened with openat and O_NOFOLLOW) or one single-use PendingFile (#4156). From the command line, vxc --no-trusted-code NAME refuses unsafe, extern, unproved mlir!, extern impl, unsafe impl, and exported extern fn preconditions (#4151) in package NAME, while vxc --audit prints every trusted line in a program. The last section lists what remains open: ambient print!, clocks and CPU loops, lockfiles, and bugs inside core and std.</summary>
+  </entry>
+
+  <entry>
+    <title>A SPIR-V backend for Intel GPUs</title>
+    <link href="https://vxlang.org/blog/a-spirv-backend-for-intel-gpus.html"/>
+    <id>https://vxlang.org/blog/a-spirv-backend-for-intel-gpus.html</id>
+    <updated>2026-12-02T18:00:00Z</updated>
+    <author><name>Aditya Kumar</name></author>
+    <summary>Vx now compiles GPU kernels for arch: spirv64 to binary SPIR-V device images and runs them on Intel GPUs. The dispatch library loads each image through Level Zero and sends matrix products to oneMKL on a SYCL queue, sharing one context and device. Violet White built almost all of this backend as Vx's first community target: the Intel Arc A770 machine file, the address-space and dtypes checks, the length-prefixed binary payload, the SPIR-V compiler pipeline and tensor argument flattener, the Level Zero and SYCL runtime dispatch library, and the Arc A770 conformance suite. Together with the follow-up passes, Vx now runs block, subgroup and lane loops, Workgroup shared tiles, atomics, helper calls, bf16, fp8, fp4, 4-bit integers, OpenCL math functions and assert on SPIR-V. Along the way we hit five problems, including atomic loads lowered to plain loads, dirty upper bits in 4-bit and 3-bit integers, and a static map that gave later kernels duplicate SPIR-V ids. Every SPIR-V test program also runs on a plain CPU through PoCL.</summary>
+  </entry>
+
+  <entry>
+    <title>Why Vx is easier to read than C++ and Rust</title>
+    <link href="https://vxlang.org/blog/why-vx-is-easier-to-read-than-cpp-and-rust.html"/>
+    <id>https://vxlang.org/blog/why-vx-is-easier-to-read-than-cpp-and-rust.html</id>
+    <updated>2026-11-27T18:00:00Z</updated>
+    <author><name>Aditya Kumar</name></author>
+    <summary>Vx keeps the parts of C++ and Rust that read well: types after names, trait bounds, and macros that match tokens. It leaves out the turbofish, async functions, lifetime markers, the constraint strings of inline assembly, #[cfg] attributes and the C preprocessor. Parallel code is a loop with across blocks and across lanes, and requires and ensures say what a function needs and gives, which z3 proves at compile time. Each section shows the same code in C++, Rust and Vx, and the last section says what each choice costs.</summary>
+  </entry>
+
+  <entry>
+    <title>How main got its parameters</title>
+    <link href="https://vxlang.org/blog/how-main-got-its-parameters.html"/>
+    <id>https://vxlang.org/blog/how-main-got-its-parameters.html</id>
+    <updated>2026-11-25T18:00:00Z</updated>
+    <author><name>Aditya Kumar</name></author>
+    <summary>In Vx, main is where a program gets its rights to use the operating system. A library can open a file only when its caller gives it the right to, and at the start only main has the rights. In six months, main went from returning any type, to returning an i32 exit code, to main(root : Root), and then to main(root : Root, args : Vec&lt;String&gt;). For two months the code generator ignored the return of main, and a test passed because its loop body never ran. C, C++, Rust, Go and Java give every function the rights of the process. Zig 0.16 moved the command line from globals into a parameter of main, and Pony and Austral pass a root capability. PwnKit shows that the caller of a program chooses every word of argv, the first one too. A review of root.args found four problems, and the words became a second parameter of main. An argument that is not UTF-8 now stops the program before main runs, as Rust's std::env::args does. The post says what that costs on Linux, Windows and WASI.</summary>
+  </entry>
 
   <entry>
     <title>Let Vx handle Lean proofs for you</title>

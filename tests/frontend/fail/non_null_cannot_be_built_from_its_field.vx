@@ -1,0 +1,23 @@
+//===- non_null_cannot_be_built_from_its_field.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// A `NonNull` must never hold a null pointer. Its field is private, so code outside `ptr.vx`
+// cannot build one from a struct literal, and cannot read or change the field either (E5007).
+// It has to call `NonNull::new`.
+import core::ptr;
+
+fn main() -> i32 {
+  // CHECK: Error[E5007] at {{.*}}.vx:[[@LINE+1]]:15: this struct literal sets the field `ptr` of `NonNull`. The field is private in `ptr.vx`, so only code in `ptr.vx` can change it{{$}}
+  let mut n = NonNull<f32> {
+    ptr : null_mut<f32>()
+  };
+  // CHECK: Error[E5007] at {{.*}}.vx:[[@LINE+1]]:5: the field `ptr` of `NonNull` is private in `ptr.vx`, so only code in `ptr.vx` can use it. Write `pub get ptr` there, so that other code can read it{{$}}
+  n.ptr = null_mut<f32>();
+  return 0;
+}

@@ -82,13 +82,94 @@ pub struct HeldE6009 {
     pub facts: crate::diagnostic::DiagnosticFacts,
 }
 
+/// One fact for the prover. Each `if` and each loop copies the list of facts, so a fact is
+/// shared: a copy of the list copies pointers, and a change makes a new fact.
+#[derive(Debug, Clone)]
+pub struct Fact(std::sync::Arc<FactParts>);
+
+#[derive(Debug, Clone)]
+struct FactParts {
+    expr: Expr,
+    /// The variables that the fact names, or `None` when `expr_mentions` counts it as naming
+    /// every variable. Each assignment asks each fact, so the answer is kept.
+    vars: Option<Box<[crate::hir::prover::Var]>>,
+}
+
+impl Fact {
+    pub fn new(expr: Expr) -> Self {
+        let vars = crate::hir::check::raw::vars_in_a_fact(&expr);
+        Self(std::sync::Arc::new(FactParts { expr, vars }))
+    }
+
+    /// The expression, copied only when another list still shares it.
+    pub fn into_expr(self) -> Expr {
+        std::sync::Arc::unwrap_or_clone(self.0).expr
+    }
+
+    /// The variables that the fact names, or `None` when it counts as naming every variable.
+    pub(crate) fn vars(&self) -> Option<&[crate::hir::prover::Var]> {
+        self.0.vars.as_deref()
+    }
+
+    /// Whether the fact names the variable `v`.
+    pub(crate) fn mentions_var(&self, v: &crate::hir::prover::Var) -> bool {
+        match &self.0.vars {
+            Some(vars) => vars.iter().any(|other| v.is(other)),
+            None => true,
+        }
+    }
+
+    /// Whether the fact names the variable `name`. The answer is that of `expr_mentions`.
+    pub fn mentions(&self, name: &str) -> bool {
+        let mentions = self.mentions_any(|n| n == name);
+        debug_assert_eq!(
+            mentions,
+            crate::hir::check::raw::expr_mentions(&self.0.expr, name),
+            "the kept names of a fact give the answer of expr_mentions for `{name}`"
+        );
+        mentions
+    }
+
+    /// Whether the fact names a variable for which `is_one` is true.
+    pub fn mentions_any(&self, is_one: impl Fn(&str) -> bool) -> bool {
+        match &self.0.vars {
+            Some(vars) => vars.iter().any(|v| is_one(&v.name)),
+            None => true,
+        }
+    }
+}
+
+impl std::ops::Deref for Fact {
+    type Target = Expr;
+    fn deref(&self) -> &Expr {
+        &self.0.expr
+    }
+}
+
+impl PartialEq for Fact {
+    /// Two copies of a list hold the same shared facts, so most comparisons end at the pointer.
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0) || self.0.expr == other.0.expr
+    }
+}
+
+impl PartialEq<Expr> for Fact {
+    fn eq(&self, other: &Expr) -> bool {
+        self.0.expr == *other
+    }
+}
+
+#[derive(Clone)]
 pub struct ConstEvalState {
-    /// Scoped constant bindings, innermost last.
-    pub env: Vec<HashMap<Symbol, Value>>,
+    /// Scoped constant bindings, innermost last. Each `if` and `match` copies the list, so the
+    /// values of a scope keep them in shared shards.
+    pub env: Vec<crate::hir::scope_values::ScopeValues>,
     /// Constraints collected while checking the current function.
-    pub constraints: Vec<Expr>,
+    pub constraints: crate::hir::fact_list::FactList,
     /// The current function's `ensures`, which each `return` must satisfy.
     pub current_ensures: Vec<Expr>,
+    /// The parameters that variables in the open scopes hide, innermost last.
+    pub(crate) hidden_parameters: Vec<crate::hir::check::old_values::HiddenParameter>,
     /// How many calls deep the evaluator currently is. A `Cell` because evaluation runs
     /// behind `&self`, and the count has to rise and fall as it descends.
     pub call_depth: std::cell::Cell<u32>,
@@ -104,6 +185,11 @@ pub struct ConstEvalState {
     /// Set when evaluation stopped because it ran past `MAX_LOOP_STEPS`. Whoever asked for
     /// the value reports it, since the evaluator itself cannot reach the diagnostics.
     pub steps_exceeded: std::cell::Cell<bool>,
+    /// How many calls the current evaluation tried. More than `MAX_COMPTIME_CALLS` means that
+    /// it stopped at the limit.
+    pub calls: std::cell::Cell<u64>,
+    /// How many evaluations are open. An evaluation that starts at 0 sets `calls` to 0.
+    pub nesting: std::cell::Cell<u32>,
     /// How many closure bodies are open around the statement being checked.
     ///
     /// A `comptime` block that is a closure's body is that closure's body, not a request to
@@ -121,6 +207,14 @@ pub struct ConstEvalState {
     /// Set just before checking a `comptime` block whose `return` gives its value: the whole
     /// body of a closure, or the value of a `return`.
     pub comptime_return_is_value: bool,
+    /// How many branches around the statement being checked may not run: an `if` branch whose
+    /// condition is not known at compile time, or an arm of a `match` with more arms. A false
+    /// assert there stops the program only on some inputs, so it stays a run-time check.
+    pub uncertain_branch_depth: u32,
+    /// How many places around the expression being checked hold code that may run later than
+    /// the code after them, or not at all: an operand of `&&` or `||`, or the body of a
+    /// `spawn on`. A range check there gives no fact to the code after it.
+    pub code_that_may_not_run_depth: u32,
 }
 
 /// Provenance carried by a value while a `comptime` block is interpreted.
@@ -709,30 +803,266 @@ pub const MAX_CALL_DEPTH: u32 = 256;
 /// diagnostic. High enough that ordinary compile-time work never reaches it.
 pub const MAX_LOOP_STEPS: u64 = 1_000_000;
 
+/// How many calls one `comptime` block or one assert can make in all, on every path that it
+/// tries. A function that calls itself two or more times at each level can run for years with no
+/// deep recursion and no loop. High enough that ordinary compile-time work never reaches it.
+pub const MAX_COMPTIME_CALLS: u64 = 200_000;
+
+impl ConstEvalState {
+    /// The values of the scope `scope`, to change.
+    pub fn scope_values_mut(&mut self, scope: usize) -> &mut crate::hir::scope_values::ScopeValues {
+        &mut self.env[scope]
+    }
+
+    /// Removes the value of `name` in the scope `scope`.
+    pub fn forget_value(&mut self, scope: usize, name: &str) {
+        self.env[scope].remove(name);
+    }
+}
+
 impl Default for ConstEvalState {
     fn default() -> Self {
         Self {
             // One scope open from the start, matching `TypeChecker::scopes`. Deriving `Default`
             // would start with none, and the first `let` would have nowhere to bind.
-            env: vec![HashMap::new()],
-            constraints: Vec::new(),
+            env: vec![Default::default()],
+            constraints: Default::default(),
             current_ensures: Vec::new(),
+            hidden_parameters: Vec::new(),
             call_depth: std::cell::Cell::new(0),
             depth_exceeded: std::cell::Cell::new(false),
             unsupported_stmt: std::cell::Cell::new(false),
             loop_steps: std::cell::Cell::new(0),
             steps_exceeded: std::cell::Cell::new(false),
+            calls: std::cell::Cell::new(0),
+            nesting: std::cell::Cell::new(0),
             comptime_depth: 0,
             comptime_return_is_value: false,
             closure_body_depth: 0,
+            uncertain_branch_depth: 0,
+            code_that_may_not_run_depth: 0,
+        }
+    }
+}
+
+/// A map that records its writes in a log, so a snapshot keeps only the log length instead of
+/// copying the whole map.
+#[derive(Clone)]
+pub struct TrackedMap<K, V> {
+    map: HashMap<K, V>,
+    /// Each write in order: the key and the value it held before the write.
+    history: Vec<(K, Option<V>)>,
+}
+
+/// The saved state of a [`TrackedMap`]: a log length `base`, and for a snapshot after the first
+/// check of a loop body, the values that check wrote past `base`.
+#[derive(Clone)]
+pub(crate) struct TrackedMapSnapshot<K, V> {
+    base: usize,
+    added: Vec<(K, V)>,
+}
+
+impl<K, V> Default for TrackedMap<K, V> {
+    fn default() -> Self {
+        Self {
+            map: HashMap::new(),
+            history: Vec::new(),
+        }
+    }
+}
+
+impl<K, V> TrackedMap<K, V> {
+    pub fn get<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: std::borrow::Borrow<Q> + Eq + std::hash::Hash,
+        Q: ?Sized + Eq + std::hash::Hash,
+    {
+        self.map.get(key)
+    }
+
+    pub fn insert(&mut self, key: K, value: V)
+    where
+        K: Eq + std::hash::Hash + Clone,
+        V: PartialEq,
+    {
+        if self.map.get(&key).is_some_and(|cur| cur == &value) {
+            return;
+        }
+        let prev = self.map.insert(key.clone(), value);
+        self.history.push((key, prev));
+    }
+
+    pub(crate) fn snapshot(
+        &self,
+        before: Option<&TrackedMapSnapshot<K, V>>,
+    ) -> TrackedMapSnapshot<K, V>
+    where
+        K: Eq + std::hash::Hash + Clone,
+        V: Clone,
+    {
+        match before {
+            None => TrackedMapSnapshot {
+                base: self.history.len(),
+                added: Vec::new(),
+            },
+            Some(before) => {
+                assert!(
+                    before.added.is_empty(),
+                    "a before-loop map snapshot must not hold added entries"
+                );
+                assert!(
+                    self.history.len() >= before.base,
+                    "a tracked map shrank from {} to {} during a loop check",
+                    before.base,
+                    self.history.len()
+                );
+                let mut seen = HashSet::new();
+                let mut added = Vec::new();
+                for (k, _) in &self.history[before.base..] {
+                    if seen.insert(k.clone()) {
+                        let v = self
+                            .map
+                            .get(k)
+                            .expect("a tracked map only removes keys on restore");
+                        added.push((k.clone(), v.clone()));
+                    }
+                }
+                TrackedMapSnapshot {
+                    base: before.base,
+                    added,
+                }
+            }
+        }
+    }
+
+    pub(crate) fn restore(&mut self, snapshot: TrackedMapSnapshot<K, V>)
+    where
+        K: Eq + std::hash::Hash + Clone,
+        V: PartialEq,
+    {
+        assert!(
+            self.history.len() >= snapshot.base,
+            "a tracked map shrank from {} to {} before restore",
+            snapshot.base,
+            self.history.len()
+        );
+        while self.history.len() > snapshot.base {
+            let (k, prev) = self.history.pop().expect("checked above");
+            match prev {
+                Some(v) => {
+                    self.map.insert(k, v);
+                }
+                None => {
+                    self.map.remove(&k);
+                }
+            }
+        }
+        for (k, v) in snapshot.added {
+            self.insert(k, v);
+        }
+    }
+}
+
+/// A set that records its new items in a log, so a snapshot keeps only the log length instead of
+/// copying the whole set.
+#[derive(Clone)]
+pub struct TrackedSet<K> {
+    set: HashSet<K>,
+    history: Vec<K>,
+}
+
+/// The saved state of a [`TrackedSet`]: a log length `base`, and for a snapshot after the first
+/// check of a loop body, the items that check added past `base`.
+#[derive(Clone)]
+pub(crate) struct TrackedSetSnapshot<K> {
+    base: usize,
+    added: Vec<K>,
+}
+
+impl<K> Default for TrackedSet<K> {
+    fn default() -> Self {
+        Self {
+            set: HashSet::new(),
+            history: Vec::new(),
+        }
+    }
+}
+
+impl<K> TrackedSet<K> {
+    pub fn contains<Q>(&self, key: &Q) -> bool
+    where
+        K: std::borrow::Borrow<Q> + Eq + std::hash::Hash,
+        Q: ?Sized + Eq + std::hash::Hash,
+    {
+        self.set.contains(key)
+    }
+
+    pub fn insert(&mut self, key: K) -> bool
+    where
+        K: Eq + std::hash::Hash + Clone,
+    {
+        if self.set.insert(key.clone()) {
+            self.history.push(key);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn snapshot(&self, before: Option<&TrackedSetSnapshot<K>>) -> TrackedSetSnapshot<K>
+    where
+        K: Clone,
+    {
+        match before {
+            None => TrackedSetSnapshot {
+                base: self.history.len(),
+                added: Vec::new(),
+            },
+            Some(before) => {
+                assert!(
+                    before.added.is_empty(),
+                    "a before-loop set snapshot must not hold added entries"
+                );
+                assert!(
+                    self.history.len() >= before.base,
+                    "a tracked set shrank from {} to {} during a loop check",
+                    before.base,
+                    self.history.len()
+                );
+                TrackedSetSnapshot {
+                    base: before.base,
+                    added: self.history[before.base..].to_vec(),
+                }
+            }
+        }
+    }
+
+    pub(crate) fn restore(&mut self, snapshot: TrackedSetSnapshot<K>)
+    where
+        K: Eq + std::hash::Hash + Clone,
+    {
+        assert!(
+            self.history.len() >= snapshot.base,
+            "a tracked set shrank from {} to {} before restore",
+            snapshot.base,
+            self.history.len()
+        );
+        while self.history.len() > snapshot.base {
+            let k = self.history.pop().expect("checked above");
+            self.set.remove(&k);
+        }
+        for k in snapshot.added {
+            self.insert(k);
         }
     }
 }
 
 /// Monomorphization: the instantiations produced while checking, and the deduction state that
 /// produces them.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct MonoState {
+    /// Method names for diagnostics, indexed by the names used for generated functions.
+    pub method_display_names: TrackedMap<Symbol, String>,
     /// Concrete instantiations produced during checking, with the hash of the arguments.
     pub functions: Vec<(Function, u64)>,
     /// Structs synthesized during checking (closure environments, instantiated generics).
@@ -751,10 +1081,13 @@ pub struct MonoState {
     /// `(param types, return type)`. A closure expression checks to `Struct("Closure_N")`, which
     /// erases the call signature, so unifying it against a `ClosureK<Args.., Ret>` parameter needs
     /// this side table to recover the args/ret and bind the method's generics.
-    pub closure_signatures: HashMap<Symbol, (Vec<Type>, Type)>,
+    pub closure_signatures: TrackedMap<Symbol, (Vec<Type>, Type)>,
     /// The closures that run at most once, by their `Closure_N` struct name, each with a
     /// captured value that its body moves. A call uses up such a closure.
-    pub closures_that_run_once: HashMap<Symbol, Symbol>,
+    pub closures_that_run_once: TrackedMap<Symbol, Symbol>,
+    /// The closures whose body changes a value that they capture, by their `Closure_N` struct
+    /// name, each with one such value.
+    pub closures_that_change_captures: TrackedMap<Symbol, Symbol>,
     /// Nesting depth of each open closure literal, innermost last.
     pub closure_depths: Vec<usize>,
     /// Variables each open closure literal captured, innermost last.
@@ -774,20 +1107,23 @@ pub struct MonoState {
     /// only after its body is checked, so a method that calls itself looks here to avoid
     /// checking its own body again, without end.
     pub being_checked: HashSet<Symbol>,
+    /// The names of the type arguments of each instance whose body is being checked, innermost
+    /// last. The call that chose them checked the levels of their impls for its bounds.
+    pub instance_type_args: Vec<Vec<String>>,
     /// Instances that a `Type::method(..)` call made, such as `f32::from_bits`.
-    pub static_method_instances: HashSet<Symbol>,
+    pub static_method_instances: TrackedSet<Symbol>,
     /// The warnings already given in each generic function's body, keyed by
     /// `TypeChecker::generic_body_key`. Every instance checks the same body, so a later
     /// instance's copy of a warning is dropped.
     pub warnings_given: HashMap<String, HashSet<crate::diagnostic::WarningKey>>,
     /// The return-provenance summary of each checked instance, by its name. In a checked body a
     /// method call is a call by name, so the summary can follow it.
-    pub return_provenances: HashMap<Symbol, crate::hir::provenance::ReturnProvenance>,
+    pub return_provenances: TrackedMap<Symbol, crate::hir::provenance::ReturnProvenance>,
     /// The parameters that each checked instance says `!keeps` for, as bits, by its name.
-    pub not_kept: HashMap<Symbol, u32>,
+    pub not_kept: TrackedMap<Symbol, u32>,
     /// The parameters that each checked instance says `!frees` for, or that the walk of its
     /// body proves, as bits, by its name.
-    pub not_freed: HashMap<Symbol, u32>,
+    pub not_freed: TrackedMap<Symbol, u32>,
 }
 
 /// How deep a chain of generic instantiations the checker will follow before giving up.
@@ -836,9 +1172,26 @@ pub struct SeamState {
     pub lowering_params: HashSet<Symbol>,
 }
 
+/// A copy has no solver: the solver is a process, and the copy does not start a second one.
+impl Clone for SeamState {
+    fn clone(&self) -> Self {
+        Self {
+            verify: self.verify,
+            solver: None,
+            contracts: self.contracts.clone(),
+            checks: self.checks,
+            check_time: self.check_time,
+            init_time: self.init_time,
+            pending_relaxed: self.pending_relaxed,
+            lowering_edge: self.lowering_edge.clone(),
+            lowering_params: self.lowering_params.clone(),
+        }
+    }
+}
+
 /// What an admitted program implies about traffic and capacity: the routes it takes, what it
 /// keeps resident, and what it places where.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct TrafficState {
     /// Every staging route this compilation resolved, in source order: the hops a `transfer`
     /// lowered to and their per-edge costs. An *admitted* program emits no diagnostics, so this
@@ -903,10 +1256,22 @@ pub struct TrafficState {
     /// One finished capacity summary per checked function, in check order -- what the
     /// cross-call fold reads after every body is done.
     pub capacity_summaries: Vec<crate::hir::check::capacity_fold::FnCapacitySummary>,
+    /// Whether to build the program graph of each function. Only `--diagnostics-json` reads
+    /// it, so other compiles skip the work.
+    pub build_program_graphs: bool,
+    /// The program graph of each checked function, in the order the checks finished.
+    pub program_graphs: Vec<crate::report::FnProgramGraph>,
+    /// The function that recorded each entry of `staging_routes`, at the same index.
+    pub route_functions: Vec<String>,
+    /// The variables of the current function that hold a placed tensor, by local ID. Reset per
+    /// function.
+    pub(crate) placed_locals:
+        HashMap<crate::syntax::LocalId, crate::hir::check::program_graph::PlacedLocal>,
 }
 
 /// A resolved call, recorded where the checker resolves it: who is called, from inside which
 /// open blocks, and where it sits in program order relative to the placements around it.
+#[derive(Clone)]
 pub struct CallSite {
     pub callee: String,
     pub scope: Vec<u32>,
@@ -916,4 +1281,53 @@ pub struct CallSite {
     pub in_closure: bool,
     /// The `tasks` blocks and tasks that the call is in (`TaskCx::task_chain`).
     pub(crate) tasks: Vec<crate::hir::check::tasks::TaskLevel>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::syntax::{
+        IdentifierExpr, MemberAccessExpr, MethodCallExpr, RelationalOp, RelationalOpExpr,
+    };
+
+    fn name(n: &str) -> Expr {
+        Expr::Identifier(IdentifierExpr::new(n.into(), Span::default()))
+    }
+
+    fn less_than(lhs: Expr, rhs: Expr) -> Fact {
+        Fact::new(Expr::RelationalOp(RelationalOpExpr::new(
+            Box::new(lhs),
+            RelationalOp::Lt,
+            Box::new(rhs),
+            Span::default(),
+        )))
+    }
+
+    /// `a < c.n` names the variables `a` and `c`. The field `n` is no variable.
+    #[test]
+    fn a_fact_names_the_variables_in_it() {
+        let field = MemberAccessExpr::new(Box::new(name("c")), "n".into(), Span::default());
+        let fact = less_than(name("a"), Expr::MemberAccess(field));
+        for (variable, named) in [("a", true), ("c", true), ("n", false), ("b", false)] {
+            assert_eq!(fact.mentions(variable), named, "`a < c.n` and `{variable}`");
+        }
+    }
+
+    /// The facts of a variable end when it changes. A fact with a method call names the variables
+    /// in its receiver and its arguments, as a function call names those in its arguments.
+    #[test]
+    fn a_fact_with_a_method_call_names_its_receiver_and_arguments() {
+        let call = MethodCallExpr::new(
+            Box::new(name("v")),
+            "get".into(),
+            None,
+            vec![name("i")],
+            Span::default(),
+        );
+        let fact = less_than(name("a"), Expr::MethodCall(call));
+        for variable in ["a", "v", "i"] {
+            assert!(fact.mentions(variable), "`a < v.get(i)` and `{variable}`");
+        }
+        assert!(!fact.mentions("b"), "`a < v.get(i)` and `b`");
+    }
 }

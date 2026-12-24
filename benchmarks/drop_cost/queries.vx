@@ -1,0 +1,96 @@
+//===- queries.vx - Vx Compiler -------------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Runs each SMT-LIB file listed in the file named by VX_SMT_LIST, one path per line, each in a new
+// session of std::algo::smt. Prints one line for each file: the path, the microseconds of the
+// run, and the replies with each newline turned into a space.
+
+import core::convert;
+import core::result;
+import std::algo::smt;
+import std::env;
+import std::fs;
+import std::root;
+import std::string;
+import std::time;
+import std::vec;
+
+fn read_file(files : &Files, path : &String, into : &mut Vec<u8>) -> bool {
+  match File::open(files, path, OpenMode::Read) {
+    Result<File, FileError>::Ok(f) => {
+      match f.map() {
+        Result<Mapping, FileError>::Ok(m) => {
+          into.clear();
+          if m.len() > 0i64 {
+            let _copied = unsafe {
+              into.extend_from_raw(m.as_ptr(), m.len() as i32)
+            };
+          }
+          return true;
+        },
+        Result<Mapping, FileError>::Err(_e) => {
+          return false;
+        }
+      }
+    },
+    Result<File, FileError>::Err(_e) => {
+      return false;
+    }
+  }
+}
+
+fn main(root : Root) -> i32 {
+  let name = unsafe { String::from_c_str("VX_SMT_LIST") };
+  let mut list = Vec<u8>::new();
+  match root.env.var(&name) {
+    Result<String, EnvError>::Ok(path) => {
+      if !read_file(&root.files, &path, &mut list) {
+        eprint!("cannot read the list\n");
+        return 1;
+      }
+    },
+    Result<String, EnvError>::Err(_e) => {
+      eprint!("set VX_SMT_LIST\n");
+      return 1;
+    }
+  }
+  let mut text = Vec<u8>::new();
+  let mut start = 0;
+  for i in 0..list.len() {
+    if list.get(i) != 10u8 {
+      continue;
+    }
+    let mut path = String::new();
+    for k in start..i {
+      path.push_ascii(list.get(k));
+    }
+    start = i + 1;
+    if !read_file(&root.files, &path, &mut text) {
+      print!("{} 0 cannot-read\n", path);
+      continue;
+    }
+    let mut s = Session::new();
+    let mut out = Vec<u8>::new();
+    let t0 = Instant::now();
+    s.run_bytes(&text, &mut out);
+    let micros = t0.elapsed().as_secs_f64() * 1000000.0;
+    print!("{} ", path);
+    print(micros as i64);
+    print!(" ");
+    let mut line = String::new();
+    for k in 0..out.len() {
+      let b = out.get(k);
+      line.push_ascii(if b == 10u8 {
+        32u8
+      } else {
+        b
+      });
+    }
+    print!("{}\n", line);
+  }
+  return 0;
+}

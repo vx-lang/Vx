@@ -1,0 +1,125 @@
+//===- std_numa_copy_and_fill_parallel.vx - Vx Compiler -----------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `copy_parallel` and `fill_parallel` from `std::numa` give the same bytes as one `memcpy` and one
+// `memset`, for ranges of 0 bytes to 9 MiB. A copy of 2 MiB or more, and a fill of 4 MiB or more,
+// run on the pool of threads.
+// The bytes just before and just after each range must not change. The copy of `f64` values counts
+// values, not bytes.
+//
+// `node_of` gives the node of a page that the test wrote. It is in the range of `node_count`, or
+// `None` on a system that does not say. It gives `None` for a page that nothing wrote. The fill of
+// `f64` values also counts values.
+//
+// EXPECT: copies: 0 wrong | fills: 0 wrong | f64 copy: 0 wrong | nodes: ok
+
+import core::convert;
+import core::option;
+import core::ptr;
+import std::libc;
+import std::mmap;
+import std::numa;
+import std::vec;
+
+extern {
+  fn memcmp(a : *const u8, b : *const u8, n : i64) -> i32;
+}
+
+const GUARD : u8 = 238u8;
+
+/// Whether the byte before and the byte after the `n` bytes at `at` in `p` are still `GUARD`.
+fn guards_hold(p : *mut u8, at : i64, n : i64) -> bool {
+  return unsafe { p[at - 1] } == GUARD && unsafe { p[at + n] } == GUARD;
+}
+
+fn main() -> i32 {
+  let size = 9437184i64 + 8192;
+  let src = unsafe { aligned_alloc(4096usize, size as usize) } as *mut u8;
+  let dst = unsafe { aligned_alloc(4096usize, size as usize) } as *mut u8;
+  for i in 0..size {
+    unsafe { src[i] = ((i * 7) % 251) as u8; }
+  }
+  let lengths : Tensor<i64, [8]> = [0i64, 1i64, 4095i64, 2097151i64, 2097152i64, 4194303i64, 4194304i64, 9437197i64];
+  let mut wrong_copies = 0i32;
+  let mut wrong_fills = 0i32;
+  for k in 0..8 {
+    let n = lengths[k];
+    unsafe { write_bytes(dst, GUARD, size as usize) };
+    // The source starts 5 bytes after a page and the target 3 bytes after one.
+    unsafe {
+      copy_parallel(offset(src as *const u8, 5), offset_mut(dst, 3), n as usize)
+    };
+    let same = unsafe {
+      memcmp(offset(dst as *const u8, 3), offset(src as *const u8, 5), n)
+    } == 0;
+    if !same || !guards_hold(dst, 3, n) {
+      println!("copy of {} bytes is wrong", n);
+      wrong_copies = wrong_copies + 1;
+    }
+    unsafe { write_bytes(dst, GUARD, size as usize) };
+    unsafe { fill_parallel(offset_mut(dst, 1), 90u8, n as usize) };
+    let mut filled = guards_hold(dst, 1, n);
+    for i in 1..n + 1 {
+      if unsafe { dst[i] } != 90u8 {
+        filled = false;
+      }
+    }
+    if !filled {
+      println!("fill of {} bytes is wrong", n);
+      wrong_fills = wrong_fills + 1;
+    }
+  }
+
+  // 1.5 million f64 values are 12 MiB.
+  let values = 1572864i32;
+  let mut a = Vec<f64>::with_capacity(values);
+  let mut b = Vec<f64>::with_capacity(values);
+  for i in 0..values {
+    a.push(f64::from(i) * 0.5);
+    b.push(-1.0);
+  }
+  let pa = a.as_mut_ptr();
+  let pb = b.as_mut_ptr();
+  unsafe { copy_parallel(pa as *const f64, pb, values as usize) };
+  let mut wrong_values = 0i32;
+  for i in 0..values {
+    if unsafe { pb[i] } != f64::from(i) * 0.5 {
+      wrong_values = wrong_values + 1;
+    }
+  }
+
+  // A fill of f64 values also counts values: each byte of each value becomes 0.
+  unsafe { fill_parallel(pb, 0u8, values as usize) };
+  for i in 0..values {
+    if unsafe { pb[i] } != 0.0 {
+      wrong_values = wrong_values + 1;
+    }
+  }
+
+  let count = node_count();
+  let mut nodes_ok = count >= 1;
+  match node_of(src as *const u8) {
+    Option<i32>::Some(node) => {
+      nodes_ok = nodes_ok && node >= 0 && node < count;
+    }
+    Option<i32>::None => {}
+  }
+  // A page that nothing wrote is in no node yet. 3 and 34 are PROT_READ | PROT_WRITE and
+  // MAP_PRIVATE | MAP_ANONYMOUS on Linux. On another system the call can fail, and `node_of` of
+  // any address is `None` there.
+  let fresh = unsafe { mmap(null_mut<i8>(), 65536, 3, 34, -1, 0) };
+  if node_of(fresh as *const i8).is_some() {
+    nodes_ok = false;
+  }
+  let nodes : *const i8 = if nodes_ok {
+    "ok"
+  } else {
+    "wrong"
+  };
+  println!("copies: {} wrong | fills: {} wrong | f64 copy: {} wrong | nodes: {}", wrong_copies, wrong_fills, wrong_values, nodes);
+  return 0;
+}

@@ -1,0 +1,21 @@
+// `first` returns its first argument. The program pushes `first(first(&x2, &x1), &x3)` to `w4`
+// and then assigns `x3`. The fuzzer found it (seed 9, program 138, with --rust-two-lifetimes).
+//
+// RUST: accepts
+// VX: accepts
+import std::vec;
+
+fn first(a : &i64, b : &i64) -> &i64 {
+  return a;
+}
+
+fn main() -> i32 {
+  let mut x1 = 7i64;
+  let mut x2 = 7i64;
+  let mut x3 = 3i64;
+  let mut w4 = Vec<&i64>::new();
+  w4.push(first(first(&x2, &x1), &x3));
+  x3 = (w4.len() as i64);
+  println!("{}", w4.len());
+  return 0;
+}

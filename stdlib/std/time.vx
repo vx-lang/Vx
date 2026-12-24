@@ -16,18 +16,22 @@ import core::time;
 
 extern {
   /// The Rust core behind `Instant::now`.
-  fn vx_clock_ns() -> i64;
+  pub fn vx_clock_ns() -> i64;
   /// The Rust core behind `sleep_until`.
-  fn vx_sleep_until(deadline : i64) -> i32;
+  pub fn vx_sleep_until(deadline : i64) -> i32;
   /// The Rust core behind `unix_timestamp`.
-  fn vx_unix_timestamp() -> f64;
+  pub fn vx_unix_timestamp() -> f64;
   /// The Rust core behind `bench_report`.
-  fn vx_bench_report(name : *const i8, unit : *const i8, value : f32) -> i32;
+  pub fn vx_bench_report(name : *const i8, unit : *const i8, value : f32) -> i32;
+  /// The Rust core behind `cycles`.
+  pub fn vx_cycles() -> u64;
+  /// The Rust core behind `cycles_to_ns`. Gives -1 when the answer does not fit in an `i64`.
+  pub fn vx_cycles_to_ns(c : u64) -> i64;
 }
 
 /// A reading of a clock that never goes back, for measuring how long something took. Only the
 /// difference of two readings means something: `later - earlier` is a `Duration`.
-struct Instant {
+pub struct Instant {
   ns : i64,
 }
 
@@ -35,19 +39,19 @@ impl Copy for Instant {}
 
 impl Instant {
   /// The clock now.
-  fn now() -> Instant {
+  pub fn now() -> Instant {
     return Instant {
       ns: unsafe { vx_clock_ns() }
     };
   }
 
   /// How long ago `self` was.
-  fn elapsed(self : &Instant) -> Duration {
+  pub fn elapsed(self : &Instant) -> Duration {
     return Instant::now().duration_since(self);
   }
 
   /// How long after `earlier` this reading is, or zero when `earlier` is the later one.
-  fn duration_since(self : &Instant, earlier : &Instant) -> Duration {
+  pub fn duration_since(self : &Instant, earlier : &Instant) -> Duration {
     if self.ns <= earlier.ns {
       return Duration::zero();
     }
@@ -55,21 +59,25 @@ impl Instant {
   }
 
   /// The reading `d` after this one, or `None` when the clock cannot hold it.
-  fn checked_add(self : &Instant, d : &Duration) -> Option<Instant> {
+  pub fn checked_add(self : &Instant, d : &Duration) -> Option<Instant> {
     let ns = d.as_nanos_i64();
     if ns > 9223372036854775807 - self.ns {
       return Option<Instant>::None;
     }
-    return Option<Instant>::Some(Instant { ns: self.ns + ns });
+    return Option<Instant>::Some(Instant {
+      ns: self.ns + ns
+    });
   }
 
   /// A reading that the clock never reaches. A wait with it as its deadline has no time limit.
-  fn never() -> Instant {
-    return Instant { ns: 9223372036854775807 };
+  pub fn never() -> Instant {
+    return Instant {
+      ns: 9223372036854775807
+    };
   }
 
   /// The reading in nanoseconds, as the runtime takes a deadline.
-  fn as_nanos_i64(self : &Instant) -> i64 {
+  pub fn as_nanos_i64(self : &Instant) -> i64 {
     return self.ns;
   }
 }
@@ -107,7 +115,7 @@ impl PartialOrd for Instant {
 /// of `within` or of a `drop`, ends the sleep early. The sleep is a wait: in the shared runtime,
 /// other tasks run on the thread of the task while it sleeps. Gives `true` when the whole time
 /// passed, and `false` when the sleep ended early or the task was already cancelled.
-fn sleep(d : Duration) -> bool {
+pub fn sleep(d : Duration) -> bool {
   match Instant::now().checked_add(&d) {
     Option<Instant>::Some(at) => {
       return sleep_until(at);
@@ -120,7 +128,7 @@ fn sleep(d : Duration) -> bool {
 
 /// `sleep` until the clock reaches `deadline`. Gives `true` at the deadline, and `false` when a
 /// cancel or a limit ended the sleep early, as `sleep` does.
-fn sleep_until(deadline : Instant) -> bool {
+pub fn sleep_until(deadline : Instant) -> bool {
   return unsafe { vx_sleep_until(deadline.ns) } != 0;
 }
 
@@ -130,16 +138,16 @@ fn sleep_until(deadline : Instant) -> bool {
 /// When the work takes longer than a period, ticks are missed. Then the next `tick` gives the
 /// latest due tick at once, and skips the older ones. The ticks after it are due on time again. A
 /// burst of all the missed ticks would give more work to a program that is already late.
-struct Interval {
+pub struct Interval {
   start : Instant,
   period_ns : i64,
   // The number of the last tick that `tick` gave, or 0 before the first.
-  last : i64,
+  pkg last : i64,
 }
 
 impl Interval {
   /// An `Interval` whose first tick is due `period` from now. `period` must be longer than zero.
-  fn new(period : Duration) -> Interval {
+  pub fn new(period : Duration) -> Interval {
     let ns = period.as_nanos_i64();
     assert(ns > 0, "Interval::new: the period must be longer than zero");
     return Interval {
@@ -150,13 +158,13 @@ impl Interval {
   }
 
   /// The time between two ticks.
-  fn period(self : &Interval) -> Duration {
+  pub fn period(self : &Interval) -> Duration {
     return Duration::from_nanos(self.period_ns as u64);
   }
 
   /// Waits for the next tick, and gives the time when the tick was due. A late tick comes at once.
   /// Gives `None` when a cancel of the `tasks` block, or the limit of `within`, ended the wait.
-  fn tick(self : &mut Interval) -> Option<Instant> {
+  pub fn tick(self : &mut Interval) -> Option<Instant> {
     let mut k = self.last + 1;
     // The number of the latest tick that is due now.
     let latest = (Instant::now().ns - self.start.ns) / self.period_ns;
@@ -172,17 +180,42 @@ impl Interval {
   }
 
   /// The time when tick `k` is due, or `Instant::never()` when the clock cannot hold it.
-  fn due(self : &Interval, k : i64) -> Instant {
+  pub fn due(self : &Interval, k : i64) -> Instant {
     if self.period_ns > (9223372036854775807 - self.start.ns) / k {
       return Instant::never();
     }
-    return Instant { ns: self.start.ns + self.period_ns * k };
+    return Instant {
+      ns: self.start.ns + self.period_ns * k
+    };
   }
+}
+
+/// A reading of the CPU's counter that ticks at a constant rate: `rdtsc` on x86-64 and
+/// `cntvct_el0` on aarch64. A reading is one function call to the runtime with no system call, so
+/// it can stamp each packet or message.
+///
+/// The unit is one tick of that counter, not a nanosecond, and the rate depends on the machine.
+/// On x86-64 the rate is constant only on a CPU with an invariant TSC.
+/// It is not wall time: a reading is not a time of day, and only the difference of two readings
+/// means something. The counter goes forward on one core. Compare readings from two cores only
+/// when the CPU keeps their counters in step. Give `cycles_to_ns` the difference of two readings,
+/// later minus earlier, to get nanoseconds.
+pub fn cycles() -> u64 {
+  return unsafe { vx_cycles() };
+}
+
+/// `c` ticks of `cycles` in nanoseconds. On x86-64 the first call measures the rate of the counter
+/// against the clock of `Instant` for 10 ms. Stops the program when the answer does not fit in an
+/// `i64`.
+pub fn cycles_to_ns(c : u64) -> i64 {
+  let ns = unsafe { vx_cycles_to_ns(c) };
+  assert(ns >= 0, "cycles_to_ns: the ticks are too many nanoseconds for an i64");
+  return ns;
 }
 
 /// Seconds since the Unix epoch, as an `f64`. Wall-clock time, so it can move backwards
 /// when the system clock is adjusted. `Instant` is the one to measure a duration with.
-fn unix_timestamp() -> f64 {
+pub fn unix_timestamp() -> f64 {
   return unsafe { vx_unix_timestamp() };
 }
 
@@ -197,6 +230,6 @@ fn unix_timestamp() -> f64 {
 /// Report a benchmark measurement in the form the harness collects.
 ///
 /// Unsafe because `name` and `unit` must point at NUL-terminated strings.
-unsafe fn bench_report(name : *const i8, unit : *const i8, value : f32) -> i32 {
+pub unsafe fn bench_report(name : *const i8, unit : *const i8, value : f32) -> i32 {
   return unsafe { vx_bench_report(name, unit, value) };
 }
