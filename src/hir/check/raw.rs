@@ -2072,8 +2072,9 @@ impl<'a> TypeChecker<'a> {
             changes.extend(written);
             let gives_back = !this.calls_a_function_without_invariant(expr);
             // `v.set(i, x)` writes one element of a `Vec`, as `a[i] = x` writes one element of a
-            // tensor, and `v.push(x)` and `v.pop()` change `v.len`. The other facts about `v`
-            // stay. `v.as_mut_ptr()` changes nothing. A call can note `v` more than once.
+            // tensor, and `v.swap(i, j)` writes two. `v.push(x)`, `v.pop()`, `v.truncate(n)` and
+            // `v.clear()` change `v.len`. The other facts about `v` stay. `v.as_mut_ptr()`
+            // changes nothing. A call can note `v` more than once.
             let mut vec_change = this.vec_change(expr);
             let mut changed_vec = None;
             for (name, behind) in changes {
@@ -2092,6 +2093,11 @@ impl<'a> TypeChecker<'a> {
                             this.keep_facts_over_a_vec_push(v, value, known)
                         }
                         VecChange::Pop(v) => this.keep_facts_over_a_vec_pop(v),
+                        VecChange::Truncate(v, n) => {
+                            let known = !this.a_call_that_changes_an_argument(n);
+                            this.keep_facts_over_a_vec_truncate(v, n, known)
+                        }
+                        VecChange::Swap(v, i, j) => this.keep_facts_over_a_vec_swap(v, i, j),
                         VecChange::Address(_) => Some(Vec::new()),
                     };
                     if let Some(facts) = kept {

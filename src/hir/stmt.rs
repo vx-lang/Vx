@@ -4509,6 +4509,16 @@ impl<'a> TypeChecker<'a> {
                 read.index = sub(&read.index);
                 Expr::IndexAccess(read)
             }
+            // `*v.get_ref(i)` reads the element `v[i]` too.
+            Expr::Dereference(_) if self.vec_element_read_through_a_reference(e).is_some() => {
+                let Some(Expr::IndexAccess(mut read)) =
+                    self.vec_element_read_through_a_reference(e)
+                else {
+                    unreachable!("the guard found an element read");
+                };
+                read.index = sub(&read.index);
+                Expr::IndexAccess(read)
+            }
             // `v.len()` in a `requires` is the field `v.len`, as the `ensures` of `len` says.
             Expr::MethodCall(m) if self.vec_len_of_a_method(m).is_some() => {
                 self.vec_len_of_a_method(m).expect("the guard found it")
