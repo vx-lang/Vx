@@ -139,6 +139,7 @@ impl AstPrinter {
                 }
                 Statement::Drop(DropStmt {
                     name,
+                    local: _,
                     path,
                     call,
                     limit: _,

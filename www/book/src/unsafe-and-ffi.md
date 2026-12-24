@@ -208,10 +208,13 @@ fn main() -> i32 {
 }
 ```
 
-The methods of `Vec` state such clauses. `as_mut_ptr` ensures `valid` and `initialized` for the
-`len` elements of the vector, and `len` ensures that it returns that count. The methods that only
-read the vector have `!frees(self)`. So safe code can give the pointer to `sum`. A `push` can move
-the buffer, so after a `push` the pointer has no facts.
+The methods of `Vec` state such clauses. `as_ptr` ensures `valid` and `initialized` for the `len`
+elements of the vector, and `len` ensures that it returns that count. The methods that only read
+the vector have `!frees(self)`. So safe code can give the pointer to `sum`. A `push` can move the
+buffer, so after a `push` the pointer has no facts.
+
+As in Rust, `as_ptr` takes `&self` and gives a `*const T`. `as_mut_ptr` takes `&mut self` and gives
+a `*mut T`, so a function with only a `&Vec` cannot write to the elements through it.
 
 ```rust
 import core::ptr;
@@ -229,8 +232,8 @@ fn sum(p : *const i64, n : i64) -> i64
 }
 
 fn total(v : &Vec<i64>) -> i64 {
-    let p = v.as_mut_ptr();
-    return sum(p as *const i64, v.len() as i64);
+    let p = v.as_ptr();
+    return sum(p, v.len() as i64);
 }
 
 fn main() -> i32 {
@@ -240,6 +243,11 @@ fn main() -> i32 {
     return (total(&v) - 5i64) as i32;
 }
 ```
+
+The prover also knows the values of elements, as in `requires v[0] == 3`. `as_mut_ptr` keeps no
+borrow, so a raw pointer can point into any tensor or `Vec`. A write through a raw pointer, or a
+call that can write through one, ends what the prover knows about the values of elements. What it
+knows about `v.len()` stays.
 
 A vector that a function makes with `Vec<i64>::new()` owns only new memory. So a `push` on it, or
 its drop, keeps the facts about a pointer parameter. That stops at a pointer or a reference into
@@ -327,6 +335,57 @@ cc -shared -o libadd_one.so add_one.o
 C, or Python's `ctypes`, can now load `libadd_one.so` and call `add_one`. Give an `extern fn`
 parameters and a result that C can pass: numbers, `bool` and raw pointers. Only a top-level
 function that is not generic can be `extern`.
+
+## Contracts of extern functions
+
+The compiler cannot read the code of a function in an `extern` block. An `ensures` clause states
+what a call of it gives, and the prover uses the clause as a fact after each call:
+
+```rust
+extern "C" {
+    safe fn rand() -> i32
+        ensures 0i32 <= return;
+}
+
+fn bucket(r : i32) -> i32
+    requires 0i32 <= r
+{
+    return r % 4i32;
+}
+
+fn main() -> i32 {
+    return bucket(rand());
+}
+```
+
+Without the `ensures`, the call of `bucket` is an error (`E8006`), because the prover knows
+nothing about the result of `rand`. The `ensures` of an `extern` function can be one of these
+(`E8011` for another clause):
+
+- `frees(p)` or `!frees(p)`, as in [Pointer clauses](#pointer-clauses)
+- a pointer clause, such as `ensures valid(return, n)`
+- a clause about numbers, which names only integer parameters, and `return` when the function
+  returns an integer
+
+The compiler trusts each of these clauses, and `vxc --audit` lists it. The compiler does not check
+it at run time, so a clause that does not hold is undefined behavior. A function in an `extern`
+block cannot have a `requires`.
+
+An `extern fn` that Vx exports has the contracts of a Vx function. A call from Vx must prove each
+`requires`, and the body must prove each `ensures`. A call from C proves nothing, so the body
+trusts each `requires`, and `vxc --audit` lists it:
+
+```rust
+extern fn fill(p : *mut i64, n : i64) -> void
+    requires valid(p, n)
+{
+    for i in 0i64..n {
+        unsafe { p[i] = 0i64; }
+    }
+}
+```
+
+In a package that `--no-trusted-code` names, such a `requires` is an error (`E5003`).
 
 ## Inline MLIR
 

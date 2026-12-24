@@ -1136,6 +1136,7 @@ impl TypeChecker<'_> {
                     &key,
                     crate::hir::env::BorrowRecord {
                         carried_from: None,
+                        through_reference: false,
                         is_mut,
                         scope_depth: tasks_scope_len.max(var_depth + 1),
                         borrower_name: Some(holder),
@@ -1170,6 +1171,7 @@ impl TypeChecker<'_> {
                 &key,
                 crate::hir::env::BorrowRecord {
                     carried_from: None,
+                    through_reference: false,
                     is_mut: writes || only_atomic,
                     scope_depth: tasks_scope_len,
                     borrower_name: Some(holder),

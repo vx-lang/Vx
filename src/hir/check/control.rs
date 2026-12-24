@@ -16,6 +16,7 @@
 use super::super::*;
 use super::old_values::{OldValues, Place};
 use super::raw::expr_mentions;
+use crate::hir::borrow_cx::insert_shared;
 use crate::hir::check::else_if_uses;
 use crate::hir::check_state::{
     ComptimeCheck, ComptimeCheckProblem, ComptimeCheckProblemKind, ComptimeEvalFlow, Fact,
@@ -55,14 +56,13 @@ pub(crate) fn pattern_names(pattern: &Pattern, out: &mut Vec<crate::symbol::Symb
 
 impl<'a> TypeChecker<'a> {
     /// The constant environment as one map, the innermost scope winning.
+    /// A variable without a known value hides the values of outer variables with its name.
     pub(crate) fn consteval_snapshot(&self) -> HashMap<crate::symbol::Symbol, Value> {
-        let mut env = HashMap::new();
-        for scope in &self.consteval.env {
-            for (k, v) in scope.iter() {
+        self.fold_consteval_scopes(|env, _, values| {
+            for (k, v) in values.iter() {
                 env.insert(k.clone(), v.clone());
             }
-        }
-        env
+        })
     }
 
     /// The constant values that `expr` reads: the values of the names in it. `eval_expr` runs
@@ -74,8 +74,7 @@ impl<'a> TypeChecker<'a> {
         let mut values = HashMap::new();
         visit_expr(expr, &mut |e| {
             if let Expr::Identifier(id) = e {
-                let innermost = self.consteval.env.iter().rev();
-                if let Some(value) = innermost.filter_map(|scope| scope.get(&id.name)).next() {
+                if let Some(value) = self.known_value(&id.name) {
                     values.insert(id.name.clone(), value.clone());
                 }
             }
@@ -519,7 +518,7 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn branch_end(
         &mut self,
         stmts: &[Statement],
-    ) -> Option<Vec<std::collections::HashSet<String>>> {
+    ) -> Option<Vec<std::rc::Rc<std::collections::HashSet<String>>>> {
         let exit = stmts.iter().find_map(|s| match s {
             // The leave of a failed join goes out of a `tasks` block, not out of a loop.
             Statement::Return(_) => Some(0),
@@ -877,7 +876,7 @@ impl<'a> TypeChecker<'a> {
         let cond_fact = (!if_expr.is_comptime && crate::hir::prover::is_modelled(&if_expr.cond))
             .then(|| (*if_expr.cond).clone());
         if let Some(c) = &cond_fact {
-            self.consteval.add_fact(c.clone());
+            self.add_fact(c.clone());
         }
         // Each branch starts from the values known before the `if`, and the paths join after it.
         let taken = taken.or_else(|| self.known_condition(&if_expr.cond));
@@ -931,7 +930,7 @@ impl<'a> TypeChecker<'a> {
         let then_prefix = std::mem::replace(&mut self.consteval.constraints, start.facts.clone());
         let pointers_then = std::mem::replace(&mut self.pointer_facts, pointers_before);
         if let Some(c) = &cond_fact {
-            self.consteval.add_fact(crate::hir::prover::negate(c));
+            self.add_fact(crate::hir::prover::negate(c));
         }
         let marks_after_then = self.branch_end(&if_expr.then_block);
         let values_after_then = std::mem::replace(&mut self.consteval.env, values_before);
@@ -1390,7 +1389,9 @@ impl<'a> TypeChecker<'a> {
             .bound_behind_ref
             .last_mut()
             .expect("a match arm has a scope");
-        scope.extend(bound.iter().map(|n| n.to_string()));
+        for name in &bound {
+            insert_shared(scope, name);
+        }
     }
 
     /// E4008 when `place` is, or is part of, a name that a `match` on a reference bound. The
@@ -2007,6 +2008,8 @@ impl<'a> TypeChecker<'a> {
                 });
                 self.borrow.scrutinee_binds_nothing = outer_binds_nothing;
                 self.check_frame_escape_of_branch_head(match_expr);
+                let from_a_raw_pointer =
+                    self.may_give_a_reference_from_a_raw_pointer(match_expr, &Default::default());
                 let scrutinee_borrows: Vec<_> = if self.speculating {
                     Vec::new()
                 } else {
@@ -2047,7 +2050,7 @@ impl<'a> TypeChecker<'a> {
                 let marks_before = self.moved_snapshot();
                 let borrows_before = self.borrow.snapshot();
                 let mut arm_borrows = Vec::new();
-                let mut joined: Option<Vec<std::collections::HashSet<String>>> = None;
+                let mut joined: Option<Vec<std::rc::Rc<std::collections::HashSet<String>>>> = None;
                 // Each arm starts from the facts before the `match`, and the arms join after it.
                 let start = BranchStart {
                     facts: self.consteval.constraints.clone(),
@@ -2156,6 +2159,14 @@ impl<'a> TypeChecker<'a> {
                         // (E4008), and through a raw pointer the value stays with its owner.
                         takes_value = matches!(**match_expr, Expr::Identifier(_));
                     }
+                    if from_a_raw_pointer {
+                        let mut bound = Vec::new();
+                        pattern_names(&arm.pattern, &mut bound);
+                        for name in &bound {
+                            let local = self.local_of(name.as_ref());
+                            self.note_a_reference_from_a_raw_pointer(name, local, true);
+                        }
+                    }
                     if !*binds_references {
                         self.hold_what_the_matched_value_holds(
                             &arm.pattern,
@@ -2185,7 +2196,7 @@ impl<'a> TypeChecker<'a> {
                     }
                     if let Some(value) = &matched_number {
                         let facts = facts_of_a_pattern(value, &literals_above, &arm.pattern);
-                        self.consteval.add_facts(facts);
+                        self.add_facts(facts);
                     }
                     if let Pattern::Literal(lit) = &arm.pattern {
                         literals_above.push((**lit).clone());
@@ -2537,7 +2548,12 @@ impl<'a> TypeChecker<'a> {
                 let in_within = self.within_bodies.contains(&e.span);
                 self.within_depth += usize::from(in_within);
                 let outer_invariants = self.start_closure_invariant_proofs(&cloned_params);
+                // A `return` in the body leaves the closure, and a captured variable keeps the
+                // value that it had then.
+                let first_block = self.borrow.block_count();
+                self.borrow.closure_bodies.push(first_block);
                 let expr_ret_ty = self.check_expr_type(&mut b);
+                self.borrow.closure_bodies.pop();
                 self.prove_invariants_at_the_end_of_a_closure(&b, &expr_ret_ty, &e.span);
                 self.end_invariant_proofs(outer_invariants);
                 // The body becomes a function of its own, so it reads its extents now.
@@ -2835,6 +2851,7 @@ impl<'a> TypeChecker<'a> {
                                 ),
                                 None => crate::hir::env::BorrowRecord {
                                     carried_from: None,
+                                    through_reference: false,
                                     is_mut,
                                     scope_depth: self.scopes.len(),
                                     borrower_name: None,
@@ -3209,8 +3226,11 @@ fn join_facts_of_branches(
     if either.iter().all(|facts| !facts.is_empty()) {
         let mut links = Vec::new();
         for (place, before) in changed_places {
-            let root = place.root.as_ref();
-            if !either.iter().flatten().any(|fact| fact.mentions(root)) {
+            if !either
+                .iter()
+                .flatten()
+                .any(|fact| fact.mentions_var(&place.root))
+            {
                 continue;
             }
             let place_expr = old_values.place_of(&before).clone();
@@ -3245,7 +3265,7 @@ fn join_facts_of_branches(
                 }
             };
             for fact in either.iter_mut().flatten() {
-                if fact.mentions(root) {
+                if fact.mentions_var(&place.root) {
                     *fact = Fact::new(place.replace_in(fact, &after));
                 }
             }

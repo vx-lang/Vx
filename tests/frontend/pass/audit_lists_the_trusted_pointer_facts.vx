@@ -75,7 +75,7 @@ fn main() -> i32 {
   unsafe { assume initialized(p, 4i64); }
   let proved = unsafe { sum(p as *const i64, 4i64) };
   let trusted = unsafe { sum(p as *const i64, 8i64) };
-  let v = Vec<i64>::new();
+  let mut v = Vec<i64>::new();
   let first = v.as_mut_ptr();
   let buffer = c_buffer(1i64);
   let bytes : *mut i8 = p;

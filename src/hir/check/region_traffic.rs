@@ -185,7 +185,7 @@ impl<'a> TypeChecker<'a> {
     /// `transfer` yields, and what `Memory::` on a declaration writes), the older
     /// `Pinned` wrapper, or a `Ref` annotated with a space. Anything else is unplaced
     /// and contributes nothing.
-    fn placed_space(&self, ty: &Type) -> Option<MemorySpace> {
+    pub(crate) fn placed_space(&self, ty: &Type) -> Option<MemorySpace> {
         // The placement names the space outright, which is the case this stage wants:
         // it is carried by the type rather than guessed from a topology, so kernel-local
         // scratch -- which carries none -- still contributes nothing.
@@ -231,7 +231,7 @@ impl<'a> TypeChecker<'a> {
         let mut out = PlacedMap::new();
         // Outermost first, so an inner scope's binding overwrites (shadows) an outer one.
         for scope in self.scopes.iter() {
-            for (name, crate::hir::env::ScopeVar { ty: (ty, _), .. }) in scope {
+            for (name, crate::hir::env::ScopeVar { ty: (ty, _), .. }) in scope.iter() {
                 let Some(space) = self.placed_space(ty) else {
                     // Shadowed by an UNPLACED binding of the same name: the outer placed
                     // entry must go, or an access here would be attributed to a space this
@@ -451,7 +451,7 @@ impl<'a> TypeChecker<'a> {
     /// A sibling of `static_trip_count` rather than a reuse of it: that one folds
     /// `raw::extent(src|dst)` against a lowering's two declared tile parameters, which do not
     /// exist here. An empty or reversed range runs zero times.
-    fn region_trip_count(&self, iterable: &Expr) -> Option<u64> {
+    pub(crate) fn region_trip_count(&self, iterable: &Expr) -> Option<u64> {
         let Expr::Range(r) = iterable else {
             return None;
         };

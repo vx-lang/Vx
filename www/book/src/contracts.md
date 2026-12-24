@@ -412,9 +412,16 @@ fn main() -> i32 {
 
 In each pass, the loop reads `a[j]`, and the prover writes the `requires` out for `j`.
 
+A range can also read the elements of a chunk of a tensor, as
+`range(0, n).all(| g : i64 | range(0, 4).all(| l : i64 | f[4 * (g as usize) + (l as usize)] < 10))`.
+A read of the same form, `f[4 * (k as usize) + 2]`, gets the condition for chunk `k`. A read at a
+number, such as `f[6]`, gets it for chunk 1.
+
 A write `a[i] = v` changes only the element `a[i]`. After the write, a fact about `a[t]` still holds
-when `t != i`, and the prover knows that `a[i] == v`. So a loop that writes the elements can keep a
-fact about each element that it wrote:
+when `t != i`, and the prover knows that `a[i] == v`. After writes to neighbouring elements at a
+`usize` index, as `a[k]` to `a[k + 15]`, a fact about `a[t]` holds when `t` is not from `k` to
+`k + 15`. So a loop that writes 16 elements in each pass keeps a short fact. A loop that writes the
+elements can keep a fact about each element that it wrote:
 
 <!-- vx-doctest: run -->
 
@@ -582,7 +589,10 @@ bits, and that query leaves out each fact with `/`. A fact that uses anything el
 float, gives the prover nothing, and the compiler warns: "the prover ignores a condition here". A
 condition that the prover must prove is never ignored. If it uses a float, the prover cannot prove
 it, so the compiler reports an error. When the solver cannot decide a goal `a && b` in one query,
-the prover tries `a` and `b` in queries of their own.
+the prover tries `a` and `b` in queries of their own. An integer operation wraps, and a `usize`
+operation stops the program on overflow. When the facts keep the value of such an operation in
+range, as `0 <= c && c < 16` keeps `16 * c + 5`, the prover writes it as the plain value, which the
+solver decides in far fewer steps.
 
 After a loop, the prover knows the facts that its invariants and its end give. It does not know the
 other facts that the body learned.

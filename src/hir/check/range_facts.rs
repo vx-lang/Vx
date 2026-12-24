@@ -181,6 +181,72 @@ impl DifferenceFacts {
 }
 
 impl TypeChecker<'_> {
+    /// With the index checks, the default, the program stops at `q[a..b]` unless
+    /// `0 <= a <= b <= rows`. So the code after it can use these facts. A GPU kernel has no checks, so only CPU code gets
+    /// them. `base` is the type of `q`.
+    pub(crate) fn add_facts_of_a_range_check(&mut self, base: &Type, index: &Expr) {
+        let checked = self.worker.global.bounds_checks
+            && self.active_topology == Topology::CPU
+            && !self.speculating
+            && self.consteval.comptime_depth == 0
+            && self.consteval.code_that_may_not_run_depth == 0;
+        let base = match base {
+            Type::Borrow { inner, .. } => inner,
+            other => other,
+        };
+        let (Type::Tensor(_, dims, _), Expr::Range(range), true) = (base, index, checked) else {
+            return;
+        };
+        let (Some(a), Some(b)) = (linear(&range.start), linear(&range.end)) else {
+            return;
+        };
+        // The type of the ends, from the variables that they name.
+        let mut types = [a.0, b.0]
+            .into_iter()
+            .flatten()
+            .map(|name| match self.lookup(name) {
+                Some((Type::Scalar(e), _)) => Some(e.clone()),
+                _ => None,
+            });
+        let Some(Some(ty)) = types.next() else {
+            return;
+        };
+        if types.any(|other| other.as_ref() != Some(&ty)) {
+            return;
+        }
+        let Some((_, max)) = int_bounds(&ty) else {
+            return;
+        };
+        // The check allows `b - a` rows from `a`. So `b` is `a` plus that number of rows only
+        // where `rows` fits in the type of the ends.
+        let rows = match dims.first() {
+            Some(Dim::Static(Expr::Number(n))) => n.value.parse::<i128>().ok(),
+            _ => None,
+        };
+        if rows.unwrap_or(i64::MAX as i128) > max {
+            return;
+        }
+        // Each fact has the form `x >= y`. The check of an index `q[j]` reads a fact `j <= n` as
+        // a bound on `j`. But `q[0..j]` allows `j == rows`, so it must not stop `q[j]` from
+        // compiling.
+        let number = |n: i128| Expr::Number(NumberExpr::new(n.to_string(), None, Span::default()));
+        let at_least = |lhs: Expr, rhs: Expr| {
+            Expr::RelationalOp(RelationalOpExpr {
+                lhs: Box::new(lhs),
+                op: RelationalOp::Ge,
+                rhs: Box::new(rhs),
+                span: Span::default(),
+                operand_ty: None,
+            })
+        };
+        let (a, b) = ((*range.start).clone(), (*range.end).clone());
+        self.add_fact(at_least(a.clone(), number(0)));
+        self.add_fact(at_least(b.clone(), a));
+        if let Some(rows) = rows {
+            self.add_fact(at_least(number(rows), b));
+        }
+    }
+
     /// Whether `new`, a place that the program uses or borrows now, and `held`, the place of a
     /// live borrow of the same variable, can share memory. A row that a variable gives, as in
     /// `q[j]`, uses the facts known here.
@@ -232,8 +298,12 @@ impl TypeChecker<'_> {
         // says the same about `x` only where `x + c` does not wrap. So it waits until the other
         // facts show that.
         let mut waiting: Vec<(Atom, Vec<(usize, i128)>)> = Vec::new();
+        // A node is a name, so a fact about a local that another of its name hides says nothing
+        // about the node.
         for fact in self.consteval.constraints.iter() {
-            self.add_atoms(&mut facts, fact, true, &mut waiting);
+            if !self.names_a_hidden_local(fact) {
+                self.add_atoms(&mut facts, fact, true, &mut waiting);
+            }
         }
         loop {
             let before = waiting.len();
