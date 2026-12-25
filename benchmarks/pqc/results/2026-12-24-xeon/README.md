@@ -132,11 +132,12 @@ times as fast, as the next section shows. #5812 tracks the fix.
 ## Without the SLP vectorizer
 
 On 2026-12-25, the other session built the `vx` program again with the SLP vectorizer of LLVM
-turned off. It posted the results in [a comment on #5812][slp]. `llc --version` names the host CPU
-`graniterapids`. In the build with SLP, 185 of the 305 instructions of `keccak_f1600` use vector
-registers. In the build without it, none of its 285 instructions do. Each build ran 5 times, in
-turn, on vCPU 3. Each run started at a load below 1.0, and the highest load was 1.03. Both builds
-printed the same check lines.
+turned off. It posted the results in [a comment on #5812][slp].
+[2026-12-25-xeon-slp](../2026-12-25-xeon-slp/) has every run and the commands. `llc --version`
+names the host CPU `graniterapids`. In the build with SLP, 185 of the 305 instructions of
+`keccak_f1600` use vector registers. In the build without it, none of its 285 instructions do.
+Each build ran 5 times, in turn, on vCPU 3. Each run started at a load below 1.0, and the highest
+load was 1.03. Both builds printed the same check lines.
 
 [slp]: https://github.com/vx-lang/Vx/issues/5812#issuecomment-8052254097
 
@@ -151,14 +152,16 @@ Median time in µs, with the fastest and the slowest of 5 runs:
 | ML-KEM-768 | encaps | 46.97 (46.77–47.28) | 26.51 (26.36–26.65) | 1.77 |
 | ML-KEM-768 | decaps | 57.74 (57.66–57.89) | 33.60 (33.43–33.68) | 1.72 |
 | ML-KEM-1024 | keygen | 72.49 (72.15–73.03) | 40.07 (39.98–40.59) | 1.81 |
-| ML-KEM-1024 | encaps | 74.29 (74.21–74.41) | 41.27 (41.22–41.36) | 1.80 |
+| ML-KEM-1024 | encaps | 74.29 (74.21–74.42) | 41.27 (41.22–41.36) | 1.80 |
 | ML-KEM-1024 | decaps | 88.87 (88.56–88.95) | 50.39 (50.28–50.57) | 1.76 |
 | all | geometric mean | | | 1.76 (9 of 9 above 1, 1.68–1.81) |
 
 The `vx` medians agree with the run above within 1%. The switch applies to the whole program.
-`sample_poly_cbd` and 14 other functions also lost vector instructions, so this A/B does not show
-how much of the gain comes from Keccak. On the M4, the same switch made the program 1.9% slower
-([2026-12-25-m4-slp](../2026-12-25-m4-slp/)). vxc still runs the SLP vectorizer.
+`sample_poly_cbd` and 14 other functions also lost vector instructions. A profile of the build
+without SLP gives a rough split: `keccak_f1600` gave more than half of the gain
+([details](../2026-12-25-xeon-slp/README.md#where-the-gain-comes-from)). On the M4, the same
+switch made the program 1.9% slower ([2026-12-25-m4-slp](../2026-12-25-m4-slp/)). vxc still runs
+the SLP vectorizer.
 
 ## Limits
 
@@ -169,7 +172,6 @@ how much of the gain comes from Keccak. On the M4, the same switch made the prog
 - The measurement does not cover memory use, stack use or code size.
 - It does not check constant time.
 - The profile ran at a load of 18 to 19, and it has self time only.
-- For the SLP A/B, the comment on #5812 gives the median and the range of each case, not each run.
 - vxc compiled for the host CPU, with AVX-512. rustc compiled for the baseline x86-64 CPU. libcrux
   turns on AVX2 with `#[target_feature]` on its AVX2 functions.
 - The output of each run is not in this folder. `runs.csv` has every timing, and `run.sh` checked

@@ -334,7 +334,8 @@ thing into vector instructions. Here, most of the new code only moves values bet
 the M4, the code stays scalar.</p>
 
 <p>We built the Vx program again with the SLP vectorizer turned off, and ran both builds in turn on
-the Xeon. The build without it was faster in all 9 cases. The median time in &micro;s:</p>
+the Xeon (<a href="https://github.com/vx-lang/Vx/tree/main/benchmarks/pqc/results/2026-12-25-xeon-slp">data</a>).
+The build without it was faster in all 9 cases. The median time in &micro;s:</p>
 
 <div class="table-scroll">
 <table>
@@ -357,8 +358,9 @@ the Xeon. The build without it was faster in all 9 cases. The median time in &mi
 </div>
 
 <p>Without the SLP vectorizer, Vx took 1.58 times as long on the Xeon as on the M4. The other scalar
-code took about 2 times as long. The switch applies to the whole program, so a part of the gain may
-come from other functions. On the M4, the same switch made the program 1.9% slower
+code took about 2 times as long. The switch applies to the whole program, so a part of the gain
+may come from other functions. A profile of the build without SLP suggests that Keccak gave more than
+half of it. On the M4, the same switch made the program 1.9% slower
 (<a href="https://github.com/vx-lang/Vx/tree/main/benchmarks/pqc/results/2026-12-25-m4-slp">data</a>),
 so vxc cannot just turn it off for every CPU.
 vxc still runs the SLP vectorizer, and the numbers at the top of this post come from that vxc.
