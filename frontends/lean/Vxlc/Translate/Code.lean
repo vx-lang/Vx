@@ -28,11 +28,13 @@ Translates the body of one Lean function, in Lean's compiled form, into Vx state
   variable again. A function of `lean_core` takes it by reference instead.
 - A function that Lean writes in C becomes a call of its `lean_core` function, from
   `Extern/InitTable.lean`.
+- A call with fewer arguments than the function takes is a closure: a value of a closure enum
+  (`Closures.lean`). A call of a closure is one call of `apply` for each argument.
 - In `main`, each `IO.println` of a number, a `Bool`, a `Nat` or an `Int` becomes `println!`. Of
   the result of an IO action, vxlc keeps the branch where the action succeeded: `println!` cannot
   fail.
 -/
-import Vxlc.Translate.Dyn
+import Vxlc.Translate.Closures
 import Vxlc.Translate.Ops
 import Vxlc.Translate.Loops
 import Vxlc.Extern.InitTable
@@ -304,6 +306,62 @@ private def opSignature (n : Name) : FnM (Array Expr × Expr) := do
     | t => (acc, t)
   return go ty #[]
 
+/-- The number of parameters of `n`: a function, a constructor or an operation. -/
+private def arityOf? (n : Name) : FnM (Option Nat) := do
+  if let some d ← peekDecl? n then return some d.params.size
+  if let some (.ctorInfo c) := (← getEnv).find? n then return some (c.numParams + c.numFields)
+  let (ps, _) ← opSignature n
+  return if ps.isEmpty then none else some ps.size
+
+/-- The closure `n a₁ ... aₖ` of type `ty`, where `n` takes `arity` parameters and `k` is less. -/
+private def closureValue (n : Name) (args : Array (Arg .pure)) (ty : Expr) (arity : Nat) :
+    FnM Val := do
+  let fn := (← get).fn
+  let decl ← match ← getDecl? n with
+    | some d@{ value := .code _, .. } => pure d
+    | _ =>
+      -- An operation that Lean writes in C, such as `UInt64.add 5`: a function that calls it
+      -- with all its arguments. Lean turns a constructor with too few arguments into a lambda.
+      let mut argTypes := #[]
+      for a in args do
+        argTypes := argTypes.push (← match a with
+          | .fvar x => leanTypeOf x
+          | _ => pure erasedExpr)
+      let mut rest := ty
+      for _ in [args.size:arity] do
+        let .forallE _ d b _ := rest
+          | fnFail s!"it uses {n} as a closure of type {ty}, which takes too few arguments."
+        argTypes := argTypes.push d
+        rest := b
+      wrapperFor n argTypes rest
+  registerClosure fn decl args.size
+  let mut held := #[]
+  for (p, a) in decl.params.zip args do
+    if (← lowerType decl.name p.type).isSome then held := held.push (← valueAt a p.type)
+  let t := typeAfter decl args.size
+  let c ← closureOf fn t
+  let call := Vxlc.IR.Expr.call (← makeName c.name (← globalName decl.name)) held.toList
+  let some vty ← lowerType fn ty | unreachable!
+  return .rt (← convert fn call t ty) vty
+
+/-- `f a₁ ... aₙ` for the closure `f` of Lean type `t`: one `apply` for each argument. The result
+has the type `ty`. -/
+private def applyClosure (f : VxExpr) (t : Expr) (args : Array (Arg .pure)) (ty : Expr) :
+    FnM Val := do
+  let fn := (← get).fn
+  let mut e := f
+  let mut t := normType t
+  for a in args do
+    let .forallE _ d b _ := t
+      | fnFail s!"it calls a value of type {t} with more arguments than it takes."
+    let c ← closureOf fn t
+    let arg ← if (← lowerType fn d).isSome then pure [← valueAt a d] else pure []
+    e := .call (← applyName c.name) (e :: arg)
+    t := b
+  -- Lean code is pure, so a call whose result has no data needs no code.
+  let some vty ← lowerType fn ty | return .erased
+  return .rt (← convert fn e t ty) vty
+
 /-- The value of `let x : ty := v`. -/
 private def letValue (v : LetValue .pure) (ty : Expr) : FnM Val := do
   let fn := (← get).fn
@@ -322,6 +380,12 @@ private def letValue (v : LetValue .pure) (ty : Expr) : FnM Val := do
     throwError s!"vxlc: {fn} reads a field of {typeName} by a projection, but the mono code of \
       Lean has no projections. This is a bug in vxlc."
   | .const n _ args =>
+    if let some arity ← arityOf? n then
+      if args.size < arity then return ← closureValue n args ty arity
+      -- Lean eta-expands a function that returns a closure, so its mono code has no such call.
+      if args.size > arity then
+        fnFail s!"it calls {n} with {args.size} arguments, but {n} takes {arity}. vxlc cannot \
+          translate a call of the closure that a call returns yet."
     -- An operation on a `DynVal`, such as `UInt64.add`, takes the value out of it first.
     let (paramTypes, opRet) ← opSignature n
     let vals ← args.mapIdxM fun i a => do
@@ -358,7 +422,7 @@ private def letValue (v : LetValue .pure) (ty : Expr) : FnM Val := do
         return .rt (← convert fn call retLean ty) vty
       return .rt call rty
     | none => return .erased
-  | .fvar .. => fnFail "it calls a function value. Closures come later."
+  | .fvar f args => applyClosure (← ownedExpr (← argVal (.fvar f))) (← leanTypeOf f) args ty
 
 /-- The type of the value that `IO.println` prints in `main`, from the function that Lean made
 for that type. Lean's form after `mono` writes `Int8` as `UInt8`, but the earlier form does not. -/
@@ -507,7 +571,9 @@ partial def lowerCode (scope : Array FVarId) (c : Code .pure) : FnM (List Stmt) 
           setVar d.fvarId .ioResult
           return stmt :: (← lowerCode scope k)
     if let some (n, args) := tailCall? d k then
-      if (← get).group.contains n then return ← lowerTailCall n args
+      -- A partial application of a function of the group is a closure, not a tail call.
+      let full := (← peekDecl? n).any (·.params.size == args.size)
+      if (← get).group.contains n && full then return ← lowerTailCall n args
     modify fun s => { s with leanTypes := s.leanTypes.insert d.fvarId d.type }
     match ← letValue d.value d.type with
     | .rt e ty known =>

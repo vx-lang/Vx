@@ -24,6 +24,7 @@ made every type concrete, so a type such as `List UInt64` has no variable.
 - A type implements `Copy` when all its fields do. Otherwise vxlc generates its `Clone`, and
   clones a value at each use. A clone of a `Shared` shares the value.
 - A proof, a type, `Unit` and the IO world have no data at run time. They have no Vx type.
+- A function type, such as `UInt64 → UInt64`, is a closure enum (`Closures.lean`).
 -/
 import Vxlc.Translate.Basic
 
@@ -129,11 +130,43 @@ def isRecursive (t : Expr) : CoreM Bool := do
 /-- The text of a type in the name of a Vx type, such as `UInt64` for `List UInt64`. -/
 partial def typeText (t : Expr) : String :=
   match t.getAppFn with
+  | .forallE _ d b _ => s!"({typeText d}->{typeText b})"
   | .const n _ =>
     let args := t.getAppArgs
     if n == dynValName then "DynVal" else
     if args.isEmpty then n.toString else s!"{n}({",".intercalate (args.toList.map typeText)})"
   | _ => "_"
+
+/-- The text of a type in the name of a closure enum, such as `UInt64_UInt64_to_Nat` for
+`UInt64 → UInt64 → Nat`. A function type inside another type is `fn_..._end`. -/
+partial def closureText (t : Expr) : String :=
+  match t with
+  | .forallE .. =>
+    let rec go (t : Expr) (doms : Array String) : String :=
+      match t with
+      | .forallE _ d b _ => go b (doms.push (inner d))
+      | t => s!"{"_".intercalate doms.toList}_to_{inner t}"
+    go t #[]
+  | t => inner t
+where
+  inner (t : Expr) : String :=
+    match t.getAppFn with
+    | .forallE .. => s!"fn_{closureText t}_end"
+    | .const n _ =>
+      let n := if n == dynValName then "DynVal" else n.mangle ""
+      "_".intercalate (n :: t.getAppArgs.toList.map inner)
+    | _ => "erased"
+
+/-- The name of the closure enum of the function type `t` (from `normType`), with argument type
+`dom` and result type `cod`. Registers the enum the first time. Every closure enum implements
+`Clone`, because vxlc learns its variants only at the end. -/
+def closureType (t dom cod : Expr) : TransM VxIdent := do
+  if let some c := (← get).closureTypes[t]? then return c.name
+  let name ← ident s!"clo_{closureText t}"
+  modify fun s => { s with
+    closureTypes := s.closureTypes.insert t { name, dom := normType dom, cod := normType cod }
+    cloneTypes := s.cloneTypes.insert name.name }
+  return name
 
 mutual
 
@@ -153,7 +186,10 @@ partial def lowerType (fn : Name) (t : Expr) : TransM (Option Ty) := do
     | none => return some (← declareType fn t)
   -- Lean marks a borrowed parameter of a C function this way.
   | .mdata _ inner => lowerType fn inner
-  | .forallE .. => fail fn s!"it uses a function value of type {t}. Closures come later."
+  | .forallE _ d b _ =>
+    if b.hasLooseBVars then
+      fail fn s!"it uses the function type {t}, whose result type depends on the argument."
+    return some (.named (← closureType (normType t) d b) [])
   | .app .. =>
     if t.isAppOf ``EST.Out then
       fail fn "it uses IO outside main. IO comes later."
