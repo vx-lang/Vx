@@ -779,6 +779,7 @@ mod tests {
                 limit: None,
                 expr: None,
                 flag: None,
+                flag_local: None,
                 after_value: true,
                 ends_lifetime,
                 span: crate::syntax::Span::default(),
