@@ -3130,10 +3130,12 @@ impl<'a> TypeChecker<'a> {
         let prev_drops = std::mem::take(&mut self.borrow.drops);
         // The extent names of a caller do not reach the body of a function that it calls.
         let prev_extent_homes = std::mem::take(&mut self.extent_homes);
+        let mut param_locals = Vec::new();
         for (i, (name, ty)) in func.params.iter().enumerate() {
             let local = func
                 .param_local(i)
                 .expect("the locals of the function are numbered");
+            param_locals.push(local);
             self.insert_local(name.to_string(), ty.clone(), local);
             // A token that the caller passes must be waited by the function.
             self.note_token_let(name, func.span);
@@ -3171,10 +3173,8 @@ impl<'a> TypeChecker<'a> {
             Self::collect_assert_contracts(&func.body, &mut self.seam.contracts);
         }
 
-        let owned_params = func
-            .params
-            .iter()
-            .map(|(n, t)| (n.to_string(), t.clone()))
+        let owned_params = (func.params.iter().zip(param_locals))
+            .map(|((n, t), local)| (n.to_string(), t.clone(), local))
             .collect();
         self.drops_enter_function(owned_params, &func.body);
         // A comptime function with parameters folds at each call, where they have values, so

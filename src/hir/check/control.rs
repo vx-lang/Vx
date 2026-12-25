@@ -40,14 +40,25 @@ enum ComptimeFold {
 
 /// The names that `pattern` binds, in order.
 pub(crate) fn pattern_names(pattern: &Pattern, out: &mut Vec<crate::symbol::Symbol>) {
+    let mut binders = Vec::new();
+    pattern_binders(pattern, &mut binders);
+    out.extend(binders.into_iter().map(|b| b.name));
+}
+
+/// The variables that `pattern` binds, in order, each as a use with its local.
+pub(crate) fn pattern_binders(pattern: &Pattern, out: &mut Vec<IdentifierExpr>) {
     match pattern {
-        Pattern::Identifier(n, _) => out.push(n.clone()),
+        Pattern::Identifier(name, local) => out.push(IdentifierExpr {
+            local: *local,
+            name: name.clone(),
+            span: crate::syntax::Span::default(),
+        }),
         Pattern::EnumVariant {
             payload: Some(parts),
             ..
         } => {
             for part in parts {
-                pattern_names(part, out);
+                pattern_binders(part, out);
             }
         }
         _ => {}
@@ -2181,10 +2192,10 @@ impl<'a> TypeChecker<'a> {
                             self.name_the_parts_to_drop(&mut arm.pattern, &expr_ty);
                         }
                         let mut bound = Vec::new();
-                        pattern_names(&arm.pattern, &mut bound);
+                        pattern_binders(&arm.pattern, &mut bound);
                         // Listed first, the parts with no name drop last. In Rust too, the end
                         // of a `match` drops the rest of the value that it took.
-                        bound.sort_by_key(|n| !n.starts_with("__vx_rest_"));
+                        bound.sort_by_key(|b| !b.name.starts_with("__vx_rest_"));
                         self.drops_bind_arm(&bound);
                     }
                     if let Some(value) = &matched_number {
