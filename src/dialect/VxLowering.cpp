@@ -2001,6 +2001,11 @@ useThatNeedsTheCopy(Value copy, SmallVectorImpl<vx::DropOp> &drops) {
         continue;
       if (isa<memref::DimOp>(user))
         continue;
+      // The offset, sizes and strides are numbers. An index check reads them.
+      if (auto meta = dyn_cast<memref::ExtractStridedMetadataOp>(user)) {
+        work.push_back(meta.getBaseBuffer());
+        continue;
+      }
       if (isa<ViewLikeOpInterface, memref::CastOp>(user)) {
         for (Value result : user->getResults())
           work.push_back(result);
@@ -16692,7 +16697,8 @@ struct CheckTensorIndicesPass
 
   static void checkRow(memref::ReinterpretCastOp row) {
     auto sourceTy = dyn_cast<MemRefType>(row.getSource().getType());
-    if (!sourceTy || row.getType().getRank() > sourceTy.getRank())
+    if (!sourceTy || row.getType().getRank() > sourceTy.getRank() ||
+        rowThatLoopKeeps(row))
       return;
     OpBuilder b(row);
     Location loc = row.getLoc();
@@ -16725,6 +16731,177 @@ struct CheckTensorIndicesPass
         loc, sizesOk, b.create<arith::OrIOp>(loc, rowEmpty, inside));
     b.create<cf::AssertOp>(loc, ok, kMessage)
         ->setAttr(boundsCheckAttr, b.getUnitAttr());
+  }
+
+  // Follows `v` back through integer casts to the value that they convert,
+  // and sets `narrowest` to the smallest width on the way, 64 for `index`.
+  // With `signedOnly`, a cast that extends without the sign stops the walk.
+  static Value throughCasts(Value v, unsigned &narrowest, bool signedOnly) {
+    auto width = [](Value x) {
+      auto ty = dyn_cast<IntegerType>(x.getType());
+      return ty ? ty.getWidth() : 64u;
+    };
+    narrowest = width(v);
+    while (Operation *def = v.getDefiningOp()) {
+      bool cast = isa<arith::IndexCastOp, arith::ExtSIOp, arith::TruncIOp>(def);
+      if (!signedOnly)
+        cast = cast || isa<arith::IndexCastUIOp, arith::ExtUIOp>(def);
+      if (!cast)
+        break;
+      v = def->getOperand(0);
+      narrowest = std::min(narrowest, width(v));
+    }
+    return v;
+  }
+
+  // The values that a loop gives an index: from `lo`, which is 0 or more,
+  // up to below `hi`, or up to below dimension `dim` of `memref`.
+  struct LoopRange {
+    int64_t lo;
+    std::optional<int64_t> hi;
+    Value memref;
+    int64_t dim;
+  };
+
+  // The range of `index` when it is the variable of an `affine.for`, or of an
+  // `scf.for` with a positive step, seen through casts that keep each value
+  // of the loop. The end of the loop is a number, or `memref.dim` seen
+  // through casts that cut it or extend its sign. Such an end is negative,
+  // and the loop does not run, or it is at most the size of the dimension.
+  static std::optional<LoopRange> loopRange(Value index) {
+    unsigned narrowest;
+    auto arg = dyn_cast<BlockArgument>(
+        throughCasts(index, narrowest, /*signedOnly=*/false));
+    if (!arg)
+      return std::nullopt;
+    Operation *owner = arg.getOwner()->getParentOp();
+    LoopRange range{0, std::nullopt, Value(), 0};
+    Value end;
+    if (auto loop = dyn_cast_or_null<affine::AffineForOp>(owner)) {
+      if (loop.getInductionVar() != arg || !loop.hasConstantLowerBound())
+        return std::nullopt;
+      range.lo = loop.getConstantLowerBound();
+      if (loop.hasConstantUpperBound()) {
+        range.hi = loop.getConstantUpperBound();
+      } else {
+        AffineMap map = loop.getUpperBoundMap();
+        if (map.getNumResults() != 1 ||
+            loop.getUpperBoundOperands().size() != 1 ||
+            !(isa<AffineSymbolExpr>(map.getResult(0)) ||
+              isa<AffineDimExpr>(map.getResult(0))))
+          return std::nullopt;
+        end = loop.getUpperBoundOperands().front();
+      }
+    } else if (auto loop = dyn_cast_or_null<scf::ForOp>(owner)) {
+      std::optional<int64_t> step = getConstantIntValue(loop.getStep());
+      std::optional<int64_t> lo = getConstantIntValue(loop.getLowerBound());
+      if (loop.getInductionVar() != arg || !step || *step <= 0 || !lo)
+        return std::nullopt;
+      range.lo = *lo;
+      range.hi = getConstantIntValue(loop.getUpperBound());
+      if (!range.hi)
+        end = loop.getUpperBound();
+    } else {
+      return std::nullopt;
+    }
+    if (range.lo < 0)
+      return std::nullopt;
+    if (range.hi) {
+      if (*range.hi > range.lo && narrowest < 64 &&
+          *range.hi - 1 > (int64_t(1) << (narrowest - 1)) - 1)
+        return std::nullopt;
+      return range;
+    }
+    // The end fits in `endWidth` bits, so each value of the loop fits the
+    // casts of the index when they are at least as wide.
+    unsigned endWidth;
+    Value size = throughCasts(end, endWidth, /*signedOnly=*/true);
+    auto dim = size.getDefiningOp<memref::DimOp>();
+    std::optional<int64_t> k = dim ? dim.getConstantIndex() : std::nullopt;
+    if (!k || endWidth > narrowest)
+      return std::nullopt;
+    range.memref = dim.getSource();
+    range.dim = *k;
+    return range;
+  }
+
+  // Whether the loop around `index` keeps it inside dimension `k` of
+  // `memref`.
+  static bool loopKeepsInside(Value index, Value memref, unsigned k) {
+    std::optional<LoopRange> range = loopRange(index);
+    if (!range)
+      return false;
+    if (range->hi) {
+      auto ty = cast<MemRefType>(memref.getType());
+      return *range->hi <= range->lo ||
+             (!ty.isDynamicDim(k) && *range->hi <= ty.getDimSize(k));
+    }
+    return range->memref == memref && range->dim == k;
+  }
+
+  // Whether the loop around `index` keeps it below `bound`.
+  static bool loopKeepsBelow(Value index, int64_t bound) {
+    std::optional<LoopRange> range = loopRange(index);
+    return range && range->hi &&
+           (*range->hi <= range->lo || *range->hi <= bound);
+  }
+
+  // Whether `row` is the row `t[i]` of a tensor `t` that has a fixed shape
+  // and no offset, at the offset `i` times the size of a row, and the loop
+  // around `i` keeps it inside the rows of `t`.
+  static bool rowThatLoopKeeps(memref::ReinterpretCastOp row) {
+    auto sourceTy = dyn_cast<MemRefType>(row.getSource().getType());
+    if (!sourceTy || sourceTy.getRank() < 1 || !sourceTy.hasStaticShape() ||
+        !sourceTy.getLayout().isIdentity())
+      return false;
+    ArrayRef<int64_t> rest = sourceTy.getShape().drop_front();
+    if (row.getType().getShape() != rest)
+      return false;
+    SmallVector<int64_t> strides(rest.size());
+    int64_t rowSize = 1;
+    for (int64_t d = static_cast<int64_t>(rest.size()) - 1; d >= 0; --d) {
+      strides[d] = rowSize;
+      rowSize *= rest[d];
+    }
+    if (row.getStaticStrides() != ArrayRef<int64_t>(strides))
+      return false;
+    auto offset = dyn_cast<Value>(row.getMixedOffsets().front());
+    auto mul = offset ? offset.getDefiningOp<arith::MulIOp>() : nullptr;
+    if (!mul)
+      return false;
+    auto keeps = [&](Value i, Value size) {
+      std::optional<int64_t> c = getConstantIntValue(size);
+      return c && *c == rowSize && loopKeepsInside(i, row.getSource(), 0);
+    };
+    return keeps(mul.getLhs(), mul.getRhs()) ||
+           keeps(mul.getRhs(), mul.getLhs());
+  }
+
+  // Removes each index check `cf.assert (i < size)`, from the code generator
+  // or from this pass, when the loop around `i` keeps it below the size. The
+  // size is `memref.dim`, or a number when a fold made it one. A check in a
+  // loop stops MLIR from fusing the loop.
+  static void removeChecksThatLoopsKeep(ModuleOp module) {
+    SmallVector<cf::AssertOp> kept;
+    module.walk([&](cf::AssertOp check) {
+      if (!check->hasAttr(boundsCheckAttr))
+        return;
+      auto cmp = check.getArg().getDefiningOp<arith::CmpIOp>();
+      if (!cmp || cmp.getPredicate() != arith::CmpIPredicate::ult)
+        return;
+      bool inside = false;
+      if (auto dim = cmp.getRhs().getDefiningOp<memref::DimOp>()) {
+        std::optional<int64_t> k = dim.getConstantIndex();
+        inside = k && loopKeepsInside(cmp.getLhs(), dim.getSource(), *k);
+      } else if (std::optional<int64_t> size =
+                     getConstantIntValue(cmp.getRhs())) {
+        inside = loopKeepsBelow(cmp.getLhs(), *size);
+      }
+      if (inside)
+        kept.push_back(check);
+    });
+    for (cf::AssertOp check : kept)
+      check.erase();
   }
 
   static void checkElement(Operation *op, Value memref, ValueRange indices) {
@@ -16763,6 +16940,7 @@ struct CheckTensorIndicesPass
       else
         checkRow(cast<memref::ReinterpretCastOp>(op));
     }
+    removeChecksThatLoopsKeep(getOperation());
   }
 };
 

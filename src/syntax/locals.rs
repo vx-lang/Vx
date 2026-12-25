@@ -94,7 +94,8 @@ pub fn give_new_ids(f: &mut Function, first_new: usize) {
 
 /// Asserts that each binder of `f` holds an ID, and that no two binders hold one ID. A use that
 /// holds an ID must be in the scope of the binder with that ID, and no nearer binder may have
-/// its name. A use with no ID is not checked yet.
+/// its name. Only a drop can name a local that a nearer binder hides. A use with no ID is not
+/// checked yet.
 pub fn check_locals(f: &mut Function) {
     let mut n = Numbering::new(Mode::Check, f);
     n.parameters(f);
@@ -108,6 +109,9 @@ pub fn move_uses(stmts: &mut [Statement], value: Option<&mut Expr>, from: LocalI
         function: Symbol::from(""),
         locals: Vec::new(),
         scopes: vec![HashMap::new()],
+        hidden: vec![Vec::new()],
+        in_drop: false,
+        renumbered: HashMap::new(),
         seen: HashSet::new(),
         new: HashSet::new(),
     };
@@ -185,6 +189,13 @@ struct Numbering {
     function: Symbol,
     locals: Vec<LocalInfo>,
     scopes: Vec<HashMap<Symbol, LocalId>>,
+    /// For each scope, the locals that a later binder of the same name in that scope hid.
+    hidden: Vec<Vec<LocalId>>,
+    /// The walk is in a drop, which can name a hidden local.
+    in_drop: bool,
+    /// In `Give` mode, the new ID of each binder that held an ID already, by that old ID. A
+    /// drop finds its local through this, because a nearer binder can hide the name.
+    renumbered: HashMap<LocalId, LocalId>,
     /// The IDs that the binders hold, in check mode.
     seen: HashSet<LocalId>,
     /// The IDs that this walk or the checker gave, in `GiveNew` mode.
@@ -198,6 +209,9 @@ impl Numbering {
             function: f.name.clone(),
             locals: Vec::new(),
             scopes: vec![HashMap::new()],
+            hidden: vec![Vec::new()],
+            in_drop: false,
+            renumbered: HashMap::new(),
             seen: HashSet::new(),
             new: HashSet::new(),
         }
@@ -227,10 +241,12 @@ impl Numbering {
 
     fn open(&mut self) {
         self.scopes.push(HashMap::new());
+        self.hidden.push(Vec::new());
     }
 
     fn close(&mut self) {
         self.scopes.pop().expect("a scope is open");
+        self.hidden.pop().expect("a scope is open");
     }
 
     /// A binder of `name`, which holds its ID in `slot`.
@@ -239,6 +255,9 @@ impl Numbering {
             (Mode::Give, _) | (Mode::GiveNew, None) => {
                 let id = add_local(&mut self.locals, name, kind);
                 self.new.insert(id);
+                if let (Mode::Give, Some(old)) = (&self.mode, *slot) {
+                    self.renumbered.insert(old, id);
+                }
                 *slot = Some(id);
                 id
             }
@@ -256,22 +275,55 @@ impl Numbering {
             }
         };
         let scope = self.scopes.last_mut().expect("a scope is open");
-        scope.insert(name.clone(), id);
+        if let Some(old) = scope.insert(name.clone(), id) {
+            self.hidden.last_mut().expect("a scope is open").push(old);
+        }
     }
 
     fn find(&self, name: &str) -> Option<LocalId> {
         self.scopes.iter().rev().find_map(|s| s.get(name).copied())
     }
 
+    /// Whether the binder of `id` is in an open scope, also when a nearer binder hides it.
+    fn in_scope(&self, id: LocalId) -> bool {
+        self.scopes.iter().any(|s| s.values().any(|&l| l == id))
+            || self.hidden.iter().flatten().any(|&l| l == id)
+    }
+
+    /// A drop of a local: what it frees, and the local in its call and its time limit.
+    fn drop_of(&mut self, d: &mut DropStmt) {
+        let found = self.find(&d.name);
+        match (&self.mode, d.local) {
+            (Mode::Give, Some(l)) => d.local = self.renumbered.get(&l).copied().or(found),
+            (Mode::Give, None) => d.local = found,
+            (Mode::GiveNew, None) => d.local = found.filter(|l| self.new.contains(l)),
+            (Mode::Move { from, to }, Some(l)) if l == *from => d.local = Some(*to),
+            (Mode::Check, Some(l)) => assert!(
+                self.in_scope(l),
+                "the drop of `{}` in `{}` holds local {l:?}, which is not in scope",
+                d.name,
+                self.function
+            ),
+            _ => {}
+        }
+        self.in_drop = true;
+        for e in d.expr.iter_mut().chain(d.limit.iter_mut()) {
+            self.expr(e);
+        }
+        self.in_drop = false;
+    }
+
     fn use_of(&mut self, id: &mut IdentifierExpr) {
         let found = self.find(&id.name);
         match (&self.mode, id.local) {
+            (Mode::Give, Some(l)) if self.in_drop => {
+                id.local = self.renumbered.get(&l).copied().or(found)
+            }
             (Mode::Give, _) => id.local = found,
             (Mode::GiveNew, None) => id.local = found.filter(|l| self.new.contains(l)),
             (Mode::Move { from, to }, Some(l)) if l == *from => id.local = Some(*to),
-            (Mode::Check, Some(l)) => assert_eq!(
-                Some(l),
-                found,
+            (Mode::Check, Some(l)) => assert!(
+                Some(l) == found || self.in_drop && self.in_scope(l),
                 "`{}` at {:?} in `{}` holds local {l:?}, but the binder in scope is {found:?}",
                 id.name,
                 id.span,
@@ -339,11 +391,7 @@ impl Numbering {
                 self.close();
             }
             // The checker writes a drop. Its call and its time limit can read locals.
-            Statement::Drop(d) => {
-                for e in d.expr.iter_mut().chain(d.limit.iter_mut()) {
-                    self.expr(e);
-                }
-            }
+            Statement::Drop(d) => self.drop_of(d),
             // The checker gives the `break` that leaves a `tasks` block a value.
             Statement::Break(b) => {
                 if let Some(e) = &mut b.tasks_value {

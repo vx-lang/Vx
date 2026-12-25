@@ -92,13 +92,13 @@ struct FactParts {
     expr: Expr,
     /// The variables that the fact names, or `None` when `expr_mentions` counts it as naming
     /// every variable. Each assignment asks each fact, so the answer is kept.
-    names: Option<Box<[Symbol]>>,
+    vars: Option<Box<[crate::hir::prover::Var]>>,
 }
 
 impl Fact {
     pub fn new(expr: Expr) -> Self {
-        let names = crate::hir::check::raw::names_in_a_fact(&expr);
-        Self(std::sync::Arc::new(FactParts { expr, names }))
+        let vars = crate::hir::check::raw::vars_in_a_fact(&expr);
+        Self(std::sync::Arc::new(FactParts { expr, vars }))
     }
 
     /// The expression, copied only when another list still shares it.
@@ -107,8 +107,16 @@ impl Fact {
     }
 
     /// The variables that the fact names, or `None` when it counts as naming every variable.
-    pub fn names(&self) -> Option<&[Symbol]> {
-        self.0.names.as_deref()
+    pub(crate) fn vars(&self) -> Option<&[crate::hir::prover::Var]> {
+        self.0.vars.as_deref()
+    }
+
+    /// Whether the fact names the variable `v`.
+    pub(crate) fn mentions_var(&self, v: &crate::hir::prover::Var) -> bool {
+        match &self.0.vars {
+            Some(vars) => vars.iter().any(|other| v.is(other)),
+            None => true,
+        }
     }
 
     /// Whether the fact names the variable `name`. The answer is that of `expr_mentions`.
@@ -124,8 +132,8 @@ impl Fact {
 
     /// Whether the fact names a variable for which `is_one` is true.
     pub fn mentions_any(&self, is_one: impl Fn(&str) -> bool) -> bool {
-        match &self.0.names {
-            Some(names) => names.iter().any(|n| is_one(n)),
+        match &self.0.vars {
+            Some(vars) => vars.iter().any(|v| is_one(&v.name)),
             None => true,
         }
     }
@@ -141,7 +149,9 @@ impl std::ops::Deref for Fact {
 impl PartialEq for Fact {
     /// Two copies of a list hold the same shared facts, so most comparisons end at the pointer.
     fn eq(&self, other: &Self) -> bool {
-        std::sync::Arc::ptr_eq(&self.0, &other.0) || self.0.expr == other.0.expr
+        // `==` of two names does not compare their locals, so the variables do.
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+            || (self.0.expr == other.0.expr && self.0.vars == other.0.vars)
     }
 }
 
@@ -809,16 +819,6 @@ impl ConstEvalState {
     /// Removes the value of `name` in the scope `scope`.
     pub fn forget_value(&mut self, scope: usize, name: &str) {
         self.env[scope].remove(name);
-    }
-
-    /// Adds one fact for the prover.
-    pub fn add_fact(&mut self, fact: Expr) {
-        self.constraints.push(Fact::new(fact));
-    }
-
-    /// Adds each fact for the prover.
-    pub fn add_facts(&mut self, facts: impl IntoIterator<Item = Expr>) {
-        self.constraints.extend(facts.into_iter().map(Fact::new));
     }
 }
 

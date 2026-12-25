@@ -1,0 +1,12 @@
+// `a` points at `x`, and `r = *&a` copies `a`. The program then assigns `x` while `r` is in use.
+//
+// RUST: E0506
+// VX: E4009
+fn main() -> i32 {
+  let mut x = 5i64;
+  let a = &x;
+  let r = *&a;
+  x = 1i64;
+  println!("{}", *r);
+  return 0;
+}

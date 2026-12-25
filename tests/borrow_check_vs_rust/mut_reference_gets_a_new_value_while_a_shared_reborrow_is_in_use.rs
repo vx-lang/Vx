@@ -1,4 +1,4 @@
-// The Rust twin of reborrow_keeps_the_reference_variable_borrowed.vx.
+// The Rust twin of mut_reference_gets_a_new_value_while_a_shared_reborrow_is_in_use.vx.
 fn main() {
     let mut x1 = 7i64;
     let mut x2 = 1i64;

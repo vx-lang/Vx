@@ -336,11 +336,6 @@ fn names_a_mut_pointer(params: &Params, p: &Expr) -> bool {
 /// A `let` of a loop body: its name, its written type and its value.
 type BodyLet = (String, Option<Type>, Expr);
 
-/// Whether `body` declares a variable named `name`, at any depth.
-pub(crate) fn body_declares(body: &[Statement], name: &str) -> bool {
-    declarations_of_a_body(body).0.contains_key(name)
-}
-
 /// The variables that `body` declares at any depth, with the number of declarations of each:
 /// each `let`, the variable of each `for`, each name that a pattern binds and each parameter of a
 /// closure. Also each `let`.
@@ -724,14 +719,13 @@ impl<'a> TypeChecker<'a> {
                     let writable = names_a_mut_pointer(&func.params, pointers[0]);
                     self.add_range(kind, bases[0], Vec::new(), vec![len.clone()], writable);
                     if kind == Kind::Valid && crate::hir::prover::is_modelled(len) {
-                        self.consteval
-                            .add_fact(Expr::RelationalOp(RelationalOpExpr {
-                                lhs: Box::new(len.clone()),
-                                op: RelationalOp::Ge,
-                                rhs: Box::new(zero()),
-                                span: Span::default(),
-                                operand_ty: None,
-                            }));
+                        self.add_fact(Expr::RelationalOp(RelationalOpExpr {
+                            lhs: Box::new(len.clone()),
+                            op: RelationalOp::Ge,
+                            rhs: Box::new(zero()),
+                            span: Span::default(),
+                            operand_ty: None,
+                        }));
                     }
                 }
                 _ => {
@@ -1240,7 +1234,7 @@ impl<'a> TypeChecker<'a> {
                     Some(crate::diagnostic::SourceSpan::from_ast_span(&at)),
                 );
             } else if !self.speculating {
-                self.consteval.add_fact(fact);
+                self.add_fact(fact);
             }
             return;
         };
@@ -2331,14 +2325,13 @@ impl<'a> TypeChecker<'a> {
             Kind::Init
         };
         if kind == Kind::Valid && crate::hir::prover::is_modelled(&n) {
-            self.consteval
-                .add_fact(Expr::RelationalOp(RelationalOpExpr {
-                    lhs: Box::new(n.clone()),
-                    op: RelationalOp::Ge,
-                    rhs: Box::new(zero()),
-                    span: Span::default(),
-                    operand_ty: None,
-                }));
+            self.add_fact(Expr::RelationalOp(RelationalOpExpr {
+                lhs: Box::new(n.clone()),
+                op: RelationalOp::Ge,
+                rhs: Box::new(zero()),
+                span: Span::default(),
+                operand_ty: None,
+            }));
         }
         let other_memory = self
             .pointer_facts

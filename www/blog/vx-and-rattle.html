@@ -45,11 +45,11 @@
 
 <blockquote class="tldr"><strong>In short</strong> — On 17 December 2026, Anthropic open-sourced
 <a href="https://github.com/anthropics/rattle">Rattle</a> as an Apache 2.0 research preview. Vx and
-Rattle arrived separately at eight of the same architectural choices: Rust-like ownership,
-<code>requires</code> and <code>ensures</code> contracts on declarations, opaque module boundaries
-for parallel compilation, in-process proof checking instead of external <code>z3</code> calls, flat
-lifetime lists, Lean 4 translation bridges, fast debug builds for coding agents, and repository-level
-<code>AGENTS.md</code> workflows. Then they diverged sharply. Rattle pairs dependent cubical tactics
+Rattle arrived separately at eight of the same architectural choices. Both keep Rust-like ownership,
+<code>requires</code> and <code>ensures</code> contracts on declarations, opaque modules for parallel
+compilation, and in-process proof checking instead of external <code>z3</code> calls. Both also use
+flat lifetime lists, Lean 4 translation bridges, fast debug builds for coding agents, and standalone
+machine specifications outside compiler passes. Then they diverged sharply. Rattle pairs dependent cubical tactics
 (AnTT) with a self-hosted <code>-O3</code> backend proved down to <code>x86-64</code> Linux ELF
 bytes. Vx pairs push-button machine-integer proofs with lifetime-free declarations, OS capabilities,
 constant-time <code>Secret&lt;T&gt;</code>, and typed placement across CPUs and three GPU
@@ -103,9 +103,16 @@ times faster than <code>rustc</code> and sub-100 ms incremental edit-to-ELF buil
 same tight loop through <code>vxc -j</code>, direct <code>-O0</code> code emission
 (<a href="https://github.com/vx-lang/Vx/issues/5517">#5517</a>), and a persistent
 <code>vxc --daemon</code> mode (<a href="https://github.com/vx-lang/Vx/issues/5546">#5546</a>).</li>
-<li><strong>First-class agent instructions in the repository.</strong> Both trees ship
-<code>AGENTS.md</code> and drop-in agent skills in <code>.claude/skills/</code> so coding agents
-follow compiler and proof rules directly.</li>
+<li><strong>Explicit machine specifications outside compiler passes.</strong> LLVM TableGen
+(<code>.td</code>) and GCC machine descriptions (<code>.md</code>) compile into internal codegen
+tables, not specifications that a type or proof checker reads. Both Vx and Rattle instead keep
+hardware models in standalone directories that their checkers read, at two different layers of the
+stack. Vx declares device memory capacities, data types, and transfer links in
+<a href="https://github.com/vx-lang/Vx/tree/main/fleet"><code>fleet/</code></a> (<code>.vx</code>
+files passed with <code>--machine</code> and <code>--host</code> without rebuilding
+<code>vxc</code>). Rattle specifies <code>x86-64-v3</code> instructions and Linux syscalls in
+<code>x86-model/</code> with Lean and AnTT, much like CompCert's ISA models, to check its backend
+proofs.</li>
 </ol>
 
 <h2 id="side-by-side-matrix"><a href="#side-by-side-matrix">2. Side-by-side comparison</a></h2>

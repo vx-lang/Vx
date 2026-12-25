@@ -1024,6 +1024,60 @@ pub fn expr_continues_loop(e: &Expr) -> bool {
     expr_holds_a_jump(e, |s| matches!(s, Statement::Continue(_)))
 }
 
+/// Whether `stmts` hold a `return` or a `?` that leaves the function or closure around them. One
+/// in a closure inside `stmts` leaves only that closure, so it does not count.
+pub fn holds_a_return(stmts: &[Statement]) -> bool {
+    stmts.iter().any(|s| match s {
+        Statement::Return(_) => true,
+        Statement::Loop(l) => holds_a_return(&l.body),
+        Statement::ForLoop(f) => expr_holds_a_return(&f.iterable) || holds_a_return(&f.body),
+        other => {
+            let mut found = false;
+            visit_exprs_pruned(std::slice::from_ref(other), &mut |e| {
+                found = found || expr_holds_a_return(e);
+                false
+            });
+            found
+        }
+    })
+}
+
+/// [`holds_a_return`] for an expression.
+pub fn expr_holds_a_return(e: &Expr) -> bool {
+    let mut found = false;
+    visit_expr_pruned(e, &mut |e| {
+        if found {
+            return false;
+        }
+        let (head, blocks): (Option<&Expr>, Vec<&[Statement]>) = match e {
+            Expr::Closure(_) => return false,
+            Expr::UnaryOp(u) if matches!(u.op, UnaryOp::Try) => {
+                found = true;
+                return false;
+            }
+            Expr::If(i) => (
+                Some(&i.cond),
+                std::iter::once(i.then_block.as_slice())
+                    .chain(i.else_block.as_deref())
+                    .collect(),
+            ),
+            Expr::Match(m) => (
+                Some(&m.expr),
+                m.arms.iter().map(|a| a.body.as_slice()).collect(),
+            ),
+            Expr::UnsafeBlock(b) => (b.ret.as_deref(), vec![b.stmts.as_slice()]),
+            Expr::TaskBlock(b) => (b.ret.as_deref(), vec![b.stmts.as_slice()]),
+            Expr::ComptimeBlock(b) => (b.ret.as_deref(), vec![b.stmts.as_slice()]),
+            Expr::SpawnOn(b) => (b.ret.as_deref(), vec![b.stmts.as_slice()]),
+            _ => return true,
+        };
+        // Walk the blocks here, because the visitor does not show their statements.
+        found = head.is_some_and(expr_holds_a_return) || blocks.into_iter().any(holds_a_return);
+        false
+    });
+    found
+}
+
 /// Whether `stmts`, the body of a loop, holds a statement that `is_jump` accepts and that is
 /// not in an inner loop.
 fn holds_a_jump(stmts: &[Statement], is_jump: fn(&Statement) -> bool) -> bool {

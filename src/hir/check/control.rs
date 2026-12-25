@@ -890,7 +890,7 @@ impl<'a> TypeChecker<'a> {
         let cond_fact = (!if_expr.is_comptime && crate::hir::prover::is_modelled(&if_expr.cond))
             .then(|| (*if_expr.cond).clone());
         if let Some(c) = &cond_fact {
-            self.consteval.add_fact(c.clone());
+            self.add_fact(c.clone());
         }
         // Each branch starts from the values known before the `if`, and the paths join after it.
         let taken = taken.or_else(|| self.known_condition(&if_expr.cond));
@@ -943,7 +943,7 @@ impl<'a> TypeChecker<'a> {
         let then_prefix = std::mem::replace(&mut self.consteval.constraints, start.facts.clone());
         let pointers_then = std::mem::replace(&mut self.pointer_facts, pointers_before);
         if let Some(c) = &cond_fact {
-            self.consteval.add_fact(crate::hir::prover::negate(c));
+            self.add_fact(crate::hir::prover::negate(c));
         }
         let marks_after_then = self.branch_end(&if_expr.then_block);
         let values_after_then = std::mem::replace(&mut self.consteval.env, values_before);
@@ -2000,6 +2000,8 @@ impl<'a> TypeChecker<'a> {
                 });
                 self.borrow.scrutinee_binds_nothing = outer_binds_nothing;
                 self.check_frame_escape_of_branch_head(match_expr);
+                let from_a_raw_pointer =
+                    self.may_give_a_reference_from_a_raw_pointer(match_expr, &Default::default());
                 let scrutinee_borrows: Vec<_> = if self.speculating {
                     Vec::new()
                 } else {
@@ -2062,8 +2064,9 @@ impl<'a> TypeChecker<'a> {
                 // matched, and which literal patterns above it did not.
                 let integer = matches!(&expr_ty, Type::Scalar(e)
                     if e.int_bits().is_some() && *e != ElementType::Bool);
+                // The value reads its names before an arm declares its own.
                 let matched_number = (integer && crate::hir::prover::is_modelled(match_expr))
-                    .then(|| (**match_expr).clone());
+                    .then(|| self.with_local_ids((**match_expr).clone()));
                 let mut literals_above: Vec<Expr> = Vec::new();
                 // The first arm that can end because a `match` in it has no arm for some values.
                 let mut arm_that_can_end: Option<Span> = None;
@@ -2149,6 +2152,14 @@ impl<'a> TypeChecker<'a> {
                         // (E4008), and through a raw pointer the value stays with its owner.
                         takes_value = matches!(**match_expr, Expr::Identifier(_));
                     }
+                    if from_a_raw_pointer {
+                        let mut bound = Vec::new();
+                        pattern_names(&arm.pattern, &mut bound);
+                        for name in &bound {
+                            let local = self.local_of(name.as_ref());
+                            self.note_a_reference_from_a_raw_pointer(name, local, true);
+                        }
+                    }
                     if !*binds_references {
                         self.hold_what_the_matched_value_holds(
                             &arm.pattern,
@@ -2178,7 +2189,7 @@ impl<'a> TypeChecker<'a> {
                     }
                     if let Some(value) = &matched_number {
                         let facts = facts_of_a_pattern(value, &literals_above, &arm.pattern);
-                        self.consteval.add_facts(facts);
+                        self.add_facts(facts);
                     }
                     if let Pattern::Literal(lit) = &arm.pattern {
                         literals_above.push((**lit).clone());
@@ -2528,7 +2539,12 @@ impl<'a> TypeChecker<'a> {
                 let in_within = self.within_bodies.contains(&e.span);
                 self.within_depth += usize::from(in_within);
                 let outer_invariants = self.start_closure_invariant_proofs(&cloned_params);
+                // A `return` in the body leaves the closure, and a captured variable keeps the
+                // value that it had then.
+                let first_block = self.borrow.block_count();
+                self.borrow.closure_bodies.push(first_block);
                 let expr_ret_ty = self.check_expr_type(&mut b);
+                self.borrow.closure_bodies.pop();
                 self.prove_invariants_at_the_end_of_a_closure(&b, &expr_ret_ty, &e.span);
                 self.end_invariant_proofs(outer_invariants);
                 // The body becomes a function of its own, so it reads its extents now.
@@ -2821,6 +2837,7 @@ impl<'a> TypeChecker<'a> {
                                 cap_name.as_ref(),
                                 crate::hir::env::BorrowRecord {
                                     carried_from: None,
+                                    through_reference: false,
                                     is_mut,
                                     scope_depth: self.scopes.len(),
                                     borrower_name: holder.clone(),
@@ -3194,8 +3211,11 @@ fn join_facts_of_branches(
     if either.iter().all(|facts| !facts.is_empty()) {
         let mut links = Vec::new();
         for (place, before) in changed_places {
-            let root = place.root.as_ref();
-            if !either.iter().flatten().any(|fact| fact.mentions(root)) {
+            if !either
+                .iter()
+                .flatten()
+                .any(|fact| fact.mentions_var(&place.root))
+            {
                 continue;
             }
             let place_expr = old_values.place_of(&before).clone();
@@ -3230,7 +3250,7 @@ fn join_facts_of_branches(
                 }
             };
             for fact in either.iter_mut().flatten() {
-                if fact.mentions(root) {
+                if fact.mentions_var(&place.root) {
                     *fact = Fact::new(place.replace_in(fact, &after));
                 }
             }
@@ -3325,8 +3345,7 @@ fn bool_literal(lit: &Expr) -> Option<crate::symbol::Symbol> {
 
 /// The facts that an arm of a `match` on the number `value` knows from its pattern: `value == 5`
 /// for the literal `5`, `n == value` for the name `n`, and `value != l` for each literal `l` of an
-/// arm above it. A name that hides a variable of `value` would change what `value` means, so that
-/// arm knows nothing.
+/// arm above it.
 fn facts_of_a_pattern(value: &Expr, literals_above: &[Expr], pattern: &Pattern) -> Vec<Expr> {
     let number = |e: &Expr| matches!(e, Expr::Number(_));
     let relation = |lhs: Expr, op: RelationalOp, rhs: Expr| {
@@ -3338,11 +3357,6 @@ fn facts_of_a_pattern(value: &Expr, literals_above: &[Expr], pattern: &Pattern) 
             operand_ty: None,
         })
     };
-    if let Pattern::Identifier(n, _) = pattern {
-        if crate::hir::check::raw::expr_mentions(value, n.as_ref()) {
-            return Vec::new();
-        }
-    }
     let mut facts: Vec<Expr> = literals_above
         .iter()
         .filter(|l| number(l))
