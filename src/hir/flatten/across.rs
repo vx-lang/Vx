@@ -95,8 +95,8 @@ pub(super) struct Tail {
     pub counted: usize,
     /// The body of the outer loop of a group, which lowers only its inner loop, by its address.
     pub outer_body: Option<usize>,
-    /// The variable of the outer loop of a group, and its range.
-    pub group: Option<(crate::symbol::Symbol, crate::syntax::RangeExpr)>,
+    /// A use of the variable of the outer loop of a group, and its range.
+    pub group: Option<(crate::syntax::IdentifierExpr, crate::syntax::RangeExpr)>,
     /// The range of the loop whose passes count. The kernel computes the last count from it, so
     /// it reads no value of the host but the parameters.
     pub range: crate::syntax::RangeExpr,
@@ -498,12 +498,8 @@ impl Lowerer<'_> {
     fn arrive(&mut self) -> Lowered<()> {
         let tail = self.across.tail.clone().ok_or(crate::emitter_gap!())?;
         let group = match &tail.group {
-            Some((name, range)) => {
-                let id = crate::syntax::IdentifierExpr::new(
-                    name.clone(),
-                    crate::syntax::Span::default(),
-                );
-                let outer = self.lower_expr(&Expr::Identifier(id))?;
+            Some((index, range)) => {
+                let outer = self.lower_expr(&Expr::Identifier(index.clone()))?;
                 let start = self.lower_expr(&range.start)?;
                 self.difference_as_i32(outer, start)?
             }

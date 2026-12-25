@@ -4965,7 +4965,7 @@ impl<'r> Lowerer<'r> {
         let group = match outer {
             Some(o) => {
                 let (_, groups) = self.lower_trip(o)?;
-                Some((o.iter.as_str().into(), range(o)?, groups))
+                Some((o.index_use(), range(o)?, groups))
             }
             None => None,
         };

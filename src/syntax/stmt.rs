@@ -122,6 +122,15 @@ impl ForLoopStmt {
             across: None,
         }
     }
+
+    /// A use of the variable of the loop, with its local.
+    pub fn index_use(&self) -> super::expr::IdentifierExpr {
+        super::expr::IdentifierExpr {
+            local: self.local,
+            name: self.iter.as_str().into(),
+            span: self.span,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Clone)]
