@@ -1,0 +1,33 @@
+//===- a_loop_that_writes_the_outer_variable_drops_its_value.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The loop body writes the outer `n`, and then declares its own `n`. On the second pass the
+// outer `n` is 6, not 5. So in the body the compiler knows no value for it, and the `comptime`
+// block cannot read it.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+
+fn reads_the_outer_in_the_body(v : i32) -> i32 {
+  let mut n = 5;
+  let mut total = 0;
+  for _k in 0..2 {
+    // CHECK: Error[E3033] at {{.*}}.vx:[[@LINE+2]]:7: this `comptime` block cannot be evaluated: its value cannot be worked out
+    total = total + comptime {
+      n
+    };
+    n = n + 1;
+    let mut n = v;
+    n = n + 1;
+    total = total + n;
+  }
+  return total;
+}
+
+fn main() -> i32 {
+  return reads_the_outer_in_the_body(1);
+}
+// CHECK: 1 error(s) emitted

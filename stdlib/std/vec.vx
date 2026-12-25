@@ -137,8 +137,13 @@ unsafe impl<T : Sync> Sync for Vec<T> {}
 impl<T>
 Vec<T> {
   /// An empty vector with room for two elements.
-  pub fn new ()->Vec<T> {
-    return Vec<T>::with_capacity(2);
+  pub fn new() -> Vec<T>
+  ensures return.len == 0i32
+  {
+    let ptr : *mut T = vec_alloc(sizeof<T>(), 2, heap_align<T>());
+    return Vec<T> {
+      data : ptr, len : 0, capacity : 2
+    };
   }
 
   /// An empty vector with room for `capacity` elements before it has to grow.

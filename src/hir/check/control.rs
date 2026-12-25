@@ -58,9 +58,9 @@ impl<'a> TypeChecker<'a> {
     /// The constant environment as one map, the innermost scope winning.
     /// A variable without a known value hides the values of outer variables with its name.
     pub(crate) fn consteval_snapshot(&self) -> HashMap<crate::symbol::Symbol, Value> {
-        self.fold_consteval_scopes(|env, _, values| {
-            for (k, v) in values.iter() {
-                env.insert(k.clone(), v.clone());
+        self.fold_consteval_scopes(|env, _, known| {
+            for (name, value) in known {
+                env.insert(name.clone(), value.clone());
             }
         })
     }
@@ -74,7 +74,7 @@ impl<'a> TypeChecker<'a> {
         let mut values = HashMap::new();
         visit_expr(expr, &mut |e| {
             if let Expr::Identifier(id) = e {
-                if let Some(value) = self.known_value(&id.name) {
+                if let Some(value) = self.known_value_of(id) {
                     values.insert(id.name.clone(), value.clone());
                 }
             }

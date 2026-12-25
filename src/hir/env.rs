@@ -1041,15 +1041,25 @@ pub struct TypeChecker<'a> {
     /// `current_function`.
     pub(crate) current_package: Option<crate::symbol::Symbol>,
     pub(crate) current_assignment_target: AssignmentTarget,
-    /// Tracks which variables have been read during the current function check.
-    pub(crate) used_vars: crate::hir::check_state::TrackedSet<crate::symbol::Symbol>,
-    /// Tracks declared variables with their spans (for unused variable warnings).
-    pub(crate) declared_vars: Vec<(crate::symbol::Symbol, crate::syntax::Span)>,
+    /// The locals that the current function reads, by ID. A read of a variable does not count
+    /// for another variable of its name.
+    pub(crate) used_vars: crate::hir::check_state::TrackedSet<crate::syntax::LocalId>,
+    /// The `let`s of the current function, each with its span and local, for the warning about
+    /// a variable that nothing reads.
+    pub(crate) declared_vars: Vec<(
+        crate::symbol::Symbol,
+        crate::syntax::Span,
+        crate::syntax::LocalId,
+    )>,
     /// Names of all `let` bindings in this function, including bindings outside the current scope.
     pub(crate) declared_names: crate::hir::check_state::TrackedSet<crate::symbol::Symbol>,
     pub(crate) proof_cache: Option<super::stmt::ProofCache>,
     /// The current function's `let mut` bindings, for the warning about a `mut` never needed.
-    pub(crate) declared_mut_vars: Vec<(crate::symbol::Symbol, crate::syntax::Span)>,
+    pub(crate) declared_mut_vars: Vec<(
+        crate::symbol::Symbol,
+        crate::syntax::Span,
+        crate::syntax::LocalId,
+    )>,
     /// The `let`s with no type whose value is a bare number literal, by name, one set per
     /// scope in step with `scopes`. Such a variable gets the literal's default type, and a type
     /// error on it says to write the type.
@@ -1413,38 +1423,45 @@ impl<'a> TypeChecker<'a> {
         );
     }
 
-    /// The compile-time value of `name` and the index of its scope, innermost scope first.
-    /// A variable without a known value hides the values of outer variables with its name.
+    /// The variable that `name` is here, by the innermost scope that declares it: the index of
+    /// that scope, its local, and the local's compile-time value if the checker knows it.
     pub(crate) fn consteval_lookup<'v>(
         values: &'v [crate::hir::scope_values::ScopeValues],
         scopes: &[Rc<HashMap<crate::symbol::Symbol, ScopeVar>>],
         name: &str,
-    ) -> Option<(usize, &'v Value)> {
+    ) -> Option<(usize, crate::syntax::LocalId, Option<&'v Value>)> {
         assert_eq!(values.len(), scopes.len());
-        for (index, (scope_values, names)) in values.iter().zip(scopes).enumerate().rev() {
-            if let Some(value) = scope_values.get(name) {
-                return Some((index, value));
-            }
-            if names.contains_key(name) {
-                return None;
-            }
-        }
-        None
+        let (index, var) = (scopes.iter().enumerate().rev())
+            .find_map(|(index, names)| Some((index, names.get(name)?)))?;
+        Some((index, var.local, values[index].get(var.local)))
     }
 
     /// The compile-time value of `name`, if the checker knows it.
     pub(crate) fn known_value(&self, name: &str) -> Option<&Value> {
-        Self::consteval_lookup(&self.consteval.env, &self.scopes, name).map(|(_, value)| value)
+        Self::consteval_lookup(&self.consteval.env, &self.scopes, name)?.2
+    }
+
+    /// The compile-time value of the variable that `id` names: its local, also when a nearer
+    /// variable of its name hides it, or the variable of its name here when it has no ID.
+    pub(crate) fn known_value_of(&self, id: &IdentifierExpr) -> Option<&Value> {
+        let Some(local) = id.local else {
+            return self.known_value(&id.name);
+        };
+        (self.consteval.env.iter().zip(&self.scopes)).find_map(|(values, names)| {
+            let declares = names.get(&id.name)?.locals().any(|(l, _)| l == local);
+            declares.then(|| values.get(local)).flatten()
+        })
     }
 
     /// One map over every scope, outermost first. Before `on_scope` sees a scope, the map loses
     /// the names that the scope declares: a variable without a known value hides outer ones.
+    /// `on_scope` gets the name and the value of each variable of the scope that has one.
     pub(crate) fn fold_consteval_scopes<T>(
         &self,
         mut on_scope: impl FnMut(
             &mut HashMap<crate::symbol::Symbol, T>,
             usize,
-            &crate::hir::scope_values::ScopeValues,
+            &mut dyn Iterator<Item = (&crate::symbol::Symbol, &Value)>,
         ),
     ) -> HashMap<crate::symbol::Symbol, T> {
         assert_eq!(self.consteval.env.len(), self.scopes.len());
@@ -1458,7 +1475,9 @@ impl<'a> TypeChecker<'a> {
             } else {
                 out.retain(|name, _| !names.contains_key(name));
             }
-            on_scope(&mut out, index, values);
+            let mut known =
+                (names.iter()).filter_map(|(name, var)| Some((name, values.get(var.local)?)));
+            on_scope(&mut out, index, &mut known);
         }
         out
     }
@@ -1657,6 +1676,11 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// The variable `name` here, for the prover.
+    /// Whether the local `l` is a variable of an open scope, also a hidden one.
+    pub(crate) fn is_a_local_in_scope(&self, l: crate::syntax::LocalId) -> bool {
+        (self.scopes.iter()).any(|s| s.values().any(|v| v.locals().any(|(x, _)| x == l)))
+    }
+
     pub(crate) fn var(&self, name: &crate::symbol::Symbol) -> crate::hir::prover::Var {
         crate::hir::prover::Var {
             name: name.clone(),
@@ -2992,11 +3016,14 @@ impl<'a> TypeChecker<'a> {
                 Rc::make_mut(self.scopes.last_mut().unwrap()).insert(name.clone(), var);
             }
             // A variable of the caller without a known value hides an outer constant.
-            if let Some((_, v)) = Self::consteval_lookup(&outer_consteval, &outer_scopes, &name) {
+            if let Some((_, _, Some(v))) =
+                Self::consteval_lookup(&outer_consteval, &outer_scopes, &name)
+            {
                 let innermost = self.consteval.env.len() - 1;
+                let local = func.caller_dimension_local(&name);
                 self.consteval
                     .scope_values_mut(innermost)
-                    .insert(name, v.clone());
+                    .insert(local, v.clone());
             }
         }
 
@@ -3157,11 +3184,17 @@ impl<'a> TypeChecker<'a> {
                 in_contracts.push(func.params[p].0.clone());
             }
         }
-        for (param_name, _) in &func.params {
+        for (i, (param_name, _)) in func.params.iter().enumerate() {
             let name_str: &str = param_name.as_ref();
+            // The checker holds the locals of the function now, the parameters first. A function
+            // with no IDs counts each parameter as read.
+            let local = (self.locals.get(i))
+                .filter(|l| l.kind == crate::syntax::LocalKind::Param && l.name == *param_name)
+                .map(|_| crate::syntax::LocalId(i as u32));
+            let read = local.is_none_or(|local| self.used_vars.contains(&local));
             if !name_str.starts_with('_')
                 && name_str != "self"
-                && !self.used_vars.contains(param_name.as_ref())
+                && !read
                 && !in_contracts.contains(param_name)
             {
                 // A function built in memory, such as a copied trait default, has no position
@@ -3177,9 +3210,9 @@ impl<'a> TypeChecker<'a> {
         }
 
         // W1001: Unused variable bindings
-        for (var_name, var_span) in std::mem::take(&mut self.declared_vars) {
+        for (var_name, var_span, local) in std::mem::take(&mut self.declared_vars) {
             let name_str: &str = var_name.as_ref();
-            if !name_str.starts_with('_') && !self.used_vars.contains(&var_name) {
+            if !name_str.starts_with('_') && !self.used_vars.contains(&local) {
                 let diag = self.errors.warn(
                     crate::diagnostic::DiagnosticCode::W1001,
                     format!("Unused variable '{}'", var_name),
@@ -3197,7 +3230,7 @@ impl<'a> TypeChecker<'a> {
         // instance of a generic function is skipped: `it.next()` changes `it` for some types
         // and not for a reference, so the `mut` may be needed by another instance.
         let is_instance = self.mono.being_checked.contains(&func.name);
-        for (var_name, var_span) in std::mem::take(&mut self.declared_mut_vars) {
+        for (var_name, var_span, local) in std::mem::take(&mut self.declared_mut_vars) {
             let name_str: &str = var_name.as_ref();
             if !self.speculating
                 && !is_instance

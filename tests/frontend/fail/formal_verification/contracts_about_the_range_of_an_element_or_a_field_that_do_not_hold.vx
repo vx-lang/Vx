@@ -1,6 +1,8 @@
 // RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
-// CHECK: Warning[W1005] {{.*}}.vx:38:3: `a` is already a parameter of this function; this `let` hides it
-// CHECK: Warning[W1005] {{.*}}.vx:46:3: `p` is already a parameter of this function; this `let` hides it
+// CHECK: Warning[W1005] {{.*}}.vx:40:3: `a` is already a parameter of this function; this `let` hides it
+// CHECK: Warning[W1009] {{.*}}.vx:38:4: Unused function parameter 'a'
+// CHECK: Warning[W1005] {{.*}}.vx:48:3: `p` is already a parameter of this function; this `let` hides it
+// CHECK: Warning[W1009] {{.*}}.vx:46:4: Unused function parameter 'p'
 // CHECK: Error[E8001] {{.*}} Function '_the_range_ends_at_255' cannot prove postcondition
 // CHECK: Error[E8001] {{.*}} Function '_two_fields_can_add_to_510' cannot prove postcondition
 // CHECK: Error[E8001] {{.*}} Function '_a_let_hides_the_parameter' cannot prove postcondition

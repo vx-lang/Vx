@@ -495,7 +495,8 @@ impl crate::hir::TypeChecker<'_> {
         {
             return None;
         }
-        self.pointer_facts.forget(a);
+        let var = self.var(&a.into());
+        self.pointer_facts.forget_var(&var);
         let exact = index.iter().all(|i| {
             matches!(i, Expr::Number(_))
                 || crate::hir::prover::int_type(i, &|e| self.prover_int_type(e))
@@ -543,9 +544,10 @@ impl crate::hir::TypeChecker<'_> {
             }
             let elements = equal_tensors_as_elements(fact, a, &type_of);
             let fact: &Expr = elements.as_ref().unwrap_or(fact);
+            // With `fields_stay`, a fact that also reads `v.len` gets a copy too.
             if let Some(before) = &before {
                 if read_lost_invariant(fact).is_none()
-                    && only_element_reads(fact, a, index.len(), &mut Vec::new(), false)
+                    && only_element_reads(fact, a, index.len(), &mut Vec::new(), fields_stay)
                 {
                     copies.push(substitute_vars(fact, before));
                 }

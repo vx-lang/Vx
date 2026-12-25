@@ -1595,7 +1595,7 @@ impl TypeChecker<'_> {
             );
         }
         if !self.speculating {
-            self.pointer_facts_task_joined(id.name.as_ref());
+            self.pointer_facts_task_joined(id);
         }
         if let (Some((ok_ty, _)), false) = (fails, in_other_task) {
             let name = id.name.clone();
