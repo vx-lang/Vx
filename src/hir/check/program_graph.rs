@@ -22,15 +22,39 @@ use crate::report::{CarriedEdge, FnProgramGraph, GraphEdge, GraphLoop, GraphNode
 use crate::syntax::LocalId;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Whether a placed variable owns its tensor or borrows it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum RefKind {
+    None,
+    Shared,
+    Mut,
+}
+
 /// Where a variable that holds a placed tensor lives, and how big the tensor is.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PlacedLocal {
     space: MemorySpace,
     device: Option<String>,
     bytes: Option<u64>,
+    ref_kind: RefKind,
+}
+
+impl PlacedLocal {
     /// The variable is a `&mut` reference to the tensor, so a call it is passed to may write
     /// the tensor.
-    mut_ref: bool,
+    fn is_mut_ref(&self) -> bool {
+        self.ref_kind == RefKind::Mut
+    }
+
+    /// Why a call that returns this type cannot be followed: a returned reference names a caller
+    /// buffer, not a fresh one.
+    fn ref_return_reason(&self) -> Option<&'static str> {
+        match self.ref_kind {
+            RefKind::Mut => Some("a call returns a `&mut` reference to a placed tensor"),
+            RefKind::Shared => Some("a call returns a `&` reference to a placed tensor"),
+            RefKind::None => None,
+        }
+    }
 }
 
 type NodeId = usize;
@@ -217,7 +241,11 @@ impl TypeChecker<'_> {
     /// The space, device and size of a placed tensor type, a borrow of one, or the token of a
     /// `transfer_async` of one.
     fn placed_local_of(&self, ty: &Type) -> Option<PlacedLocal> {
-        let mut_ref = matches!(ty, Type::Borrow { is_mut: true, .. });
+        let ref_kind = match ty {
+            Type::Borrow { is_mut: true, .. } => RefKind::Mut,
+            Type::Borrow { is_mut: false, .. } => RefKind::Shared,
+            _ => RefKind::None,
+        };
         let ty = match ty {
             Type::Borrow { inner, .. } => inner.as_ref(),
             Type::GenericInstance(base, args)
@@ -240,7 +268,7 @@ impl TypeChecker<'_> {
             space,
             device: device.fixed_name().map(str::to_string),
             bytes,
-            mut_ref,
+            ref_kind,
         })
     }
 
@@ -692,15 +720,15 @@ impl Walk<'_, '_> {
         let bufs: BTreeSet<BufferId> = if !v.reads.is_empty() {
             v.reads.iter().map(|&(_, b, _)| b).collect()
         } else if let Some(node) = v.made_by {
-            if placed.mut_ref {
-                self.refuse("a call returns a `&mut` reference to a placed tensor");
+            if let Some(reason) = placed.ref_return_reason() {
+                self.refuse(reason);
             }
             let b = self.new_buffer(name, &placed, span);
             self.produce(b, node);
             BTreeSet::from([b])
         } else {
-            if placed.mut_ref {
-                self.refuse("a call returns a `&mut` reference to a placed tensor");
+            if let Some(reason) = placed.ref_return_reason() {
+                self.refuse(reason);
             }
             match self.made_without_inputs(init, name, &placed, span) {
                 Some(b) => BTreeSet::from([b]),
@@ -785,8 +813,8 @@ impl Walk<'_, '_> {
             if let (true, Some(node)) = (reads.is_empty(), v.made_by) {
                 // A call or a region that makes the returned value directly.
                 if let Some(placed) = self.tc.placed_local_of(&self.return_type) {
-                    if placed.mut_ref {
-                        self.refuse("a call returns a `&mut` reference to a placed tensor");
+                    if let Some(reason) = placed.ref_return_reason() {
+                        self.refuse(reason);
                     }
                     let b = self.new_buffer("", &placed, span);
                     self.produce(b, node);
@@ -1273,7 +1301,7 @@ impl Walk<'_, '_> {
             space: t.space.clone(),
             device: route.target_device.clone(),
             bytes: route.bytes,
-            mut_ref: false,
+            ref_kind: RefKind::None,
         };
         let name = source
             .reads
@@ -1323,7 +1351,7 @@ impl Walk<'_, '_> {
                     let passes_mut = id
                         .local
                         .and_then(|l| self.placed(l))
-                        .is_some_and(|p| p.mut_ref);
+                        .is_some_and(PlacedLocal::is_mut_ref);
                     (self.eval(a), passes_mut)
                 }
                 _ => (self.eval(a), false),
@@ -1375,21 +1403,21 @@ impl Walk<'_, '_> {
             self.write(b, node, true);
         }
         match gives {
-            Some(Some(placed)) if placed.mut_ref => {
-                // A returned `&mut` names a caller buffer, so later writes through it would not
-                // reach that buffer's producers.
-                self.refuse("a call returns a `&mut` reference to a placed tensor");
-                Value {
-                    reads: Vec::new(),
-                    made_by: Some(node),
-                }
-            }
             Some(Some(placed)) => {
-                let b = self.new_buffer("", &placed, c.span);
-                self.produce(b, node);
-                Value {
-                    reads: vec![(None, b, false)],
-                    made_by: Some(node),
+                if let Some(reason) = placed.ref_return_reason() {
+                    // A returned reference names a caller buffer, not a fresh one.
+                    self.refuse(reason);
+                    Value {
+                        reads: Vec::new(),
+                        made_by: Some(node),
+                    }
+                } else {
+                    let b = self.new_buffer("", &placed, c.span);
+                    self.produce(b, node);
+                    Value {
+                        reads: vec![(None, b, false)],
+                        made_by: Some(node),
+                    }
                 }
             }
             Some(None) => Value::default(),
@@ -1653,7 +1681,7 @@ impl Walk<'_, '_> {
                     if id
                         .local
                         .and_then(|l| self.placed(l))
-                        .is_some_and(|p| p.mut_ref) =>
+                        .is_some_and(PlacedLocal::is_mut_ref) =>
                 {
                     self.region_target_of_borrow(a, region)
                 }
