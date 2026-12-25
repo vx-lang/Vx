@@ -10451,11 +10451,10 @@ struct TransferToPluginLowering : public OpRewritePattern<vx::TransferOp> {
     // `vx_plugin_transfer_peer` is the entry point for this. It exists in every
     // backend and is wired to the routing, and had no caller in generated code
     // -- the same shape of gap the way home had (#347, #348).
-    int32_t targetTopology = 0;
-    if (auto a = op->getAttrOfType<IntegerAttr>("target_topology"))
-      targetTopology = static_cast<int32_t>(a.getInt());
-    const bool peerHandoff =
-        goingOut && srcTopology != 0 && srcTopology != targetTopology;
+    //
+    // A copy within one device memory takes this path too. The host cannot read
+    // its source either.
+    const bool peerHandoff = goingOut && srcTopology != 0;
     if (!goingOut && !comingHome)
       return failure();
 

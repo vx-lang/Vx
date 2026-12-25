@@ -885,6 +885,75 @@ fn main() -> i32 {
     );
 }
 
+/// A program copies a tensor on a worker into the same memory of that worker,
+/// and reads the copy home. This machine cannot read the tensor, so the copy
+/// must not take the path of a tensor in CPU memory.
+#[test]
+fn a_copy_in_the_memory_of_one_worker_keeps_the_values() {
+    let root = repo_root();
+    let tmp = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let worker_bin = tmp.join("vx-worker-same-memory");
+    compile(
+        &runtime_test_build::cxx(),
+        &[
+            root.join("runtime/vx_worker_main.cpp"),
+            root.join("runtime/host_dispatch.cpp"),
+        ],
+        &worker_bin,
+        &ffi_flags(),
+    );
+
+    let prog = tmp.join("same_memory_copy.vx");
+    std::fs::write(
+        &prog,
+        r#"fn main() -> i32 {
+  let mut h = Tensor<i32, [4]>::fill(0);
+  for i in 0..4 {
+    h[i] = i * 10 + 7;
+  }
+  let a = transfer(h, Memory::GPU_HBM);
+  let b = transfer(a, Memory::GPU_HBM);
+  let home = transfer(b, Memory::CPU_DRAM);
+  println!("copy: {} {} {} {}", home[0], home[1], home[2], home[3]);
+  return 0;
+}
+"#,
+    )
+    .expect("failed to write the program");
+
+    let port = 20000 + ((std::process::id() + 10) % 10000) as u16;
+    let manifest = tmp.join("same-memory-manifest");
+    std::fs::write(&manifest, format!("GPU[0]  127.0.0.1  {port}\n"))
+        .expect("failed to write the manifest");
+    let worker = Worker(
+        Command::new(&worker_bin)
+            .args(["--port", &port.to_string(), "--topology", "0"])
+            .spawn()
+            .expect("failed to start the worker"),
+    );
+    std::thread::sleep(std::time::Duration::from_millis(300));
+
+    let run = run_bounded(
+        Command::new(env!("CARGO_BIN_EXE_vxc"))
+            .args([prog.to_str().unwrap(), "--run"])
+            .env("VX_FLEET_MANIFEST", &manifest)
+            .env("VX_FLEET_STRICT", "1"),
+        90,
+    );
+    drop(worker);
+
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        run.status.success(),
+        "the copy did not complete:\n{stdout}{stderr}"
+    );
+    assert!(
+        stdout.contains("copy: 7 17 27 37"),
+        "the copy does not have the values of the tensor:\n{stdout}{stderr}"
+    );
+}
+
 /// A backend handed an address on another machine says so, rather than reading
 /// it.
 ///
