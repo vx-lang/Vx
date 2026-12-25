@@ -7024,8 +7024,7 @@ fn f(c : bool) -> i32 {{
         );
     }
 
-    /// `t = t + b` frees the old tensor of `t` before it stores the new one. A drop of `t` after
-    /// the statement would free the new tensor.
+    /// `t = t + b` writes in place into `t`'s buffer, so no drop of `t` follows the assignment.
     #[test]
     fn no_drop_of_t_follows_an_assignment_that_reads_t() {
         let (checked, diagnostics) = check_modules(&["fn f() -> f32 {
@@ -7042,6 +7041,38 @@ fn f(c : bool) -> i32 {{
         assert!(
             !matches!(&body[assign + 1], Statement::Drop(d) if d.name.as_ref() == "t"),
             "{body:#?}"
+        );
+    }
+
+    /// A name bound by a `match` on a reference cannot move a field out. A `let` of the same
+    /// name in that arm owns its value and can move its field out.
+    #[test]
+    fn a_match_arm_on_a_reference_blocks_field_moves_until_shadowed() {
+        let header = format!(
+            "{ITEM}impl Drop for Item {{ fn drop(self : &mut Item) -> void {{ }} }}
+struct Pair {{ l : Item }}"
+        );
+        let moved = diagnostics_of(&[&format!(
+            "{header}
+fn take_field(x : &Pair) -> Item {{
+  return match x {{ y => {{ y.l }} }};
+}}"
+        )]);
+        assert!(
+            moved.iter().any(|d| d.starts_with("Some(E4008)")
+                && d.contains("part of a value behind a reference")),
+            "{moved:#?}"
+        );
+
+        let shadowed = diagnostics_of(&[&format!(
+            "{header}
+fn take_owned(x : &Pair) -> Item {{
+  return match x {{ y => {{ let y = Pair {{ l : Item {{ v : 1 }} }}; y.l }} }};
+}}"
+        )]);
+        assert!(
+            !shadowed.iter().any(|d| d.starts_with("Some(E4008)")),
+            "{shadowed:#?}"
         );
     }
 
