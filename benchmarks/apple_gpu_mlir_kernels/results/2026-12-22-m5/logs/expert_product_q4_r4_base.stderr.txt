@@ -1,0 +1,18 @@
+Warning[W1029] at /tmp/m5_verify/base/expert_product_q4.vx:331:3: capacity of 'HBM' not verified — transferred tensor has a dynamic shape
+  note: dimension 0 is a run-time extent
+Warning[W1029] at /tmp/m5_verify/base/expert_product_q4.vx:339:3: capacity of 'HBM' not verified — variable 'w' has a dynamic shape
+  note: dimension 0 is a run-time extent
+Warning[W1029] at /tmp/m5_verify/base/expert_product_q4.vx:344:3: capacity of 'HBM' not verified — transferred tensor has a dynamic shape
+  note: dimension 0 is not a compile-time constant
+Warning[W1029] at /tmp/m5_verify/base/expert_product_q4.vx:351:3: capacity of 'HBM' not verified — transferred tensor has a dynamic shape
+  note: dimension 1 is the runtime value 'cols'
+Warning[W1029] at /tmp/m5_verify/base/expert_product_q4.vx:356:3: capacity of 'HBM' not verified — transferred tensor has a dynamic shape
+  note: dimension 0 is the runtime value 'n'
+Warning[W1029] at /tmp/m5_verify/base/expert_product_q4.vx:362:3: capacity of 'HBM' not verified — transferred tensor has a dynamic shape
+  note: dimension 0 is not a compile-time constant
+Warning[W1029] at /tmp/m5_verify/base/expert_product_q4.vx:363:3: capacity of 'HBM' not verified — transferred tensor has a dynamic shape
+  note: dimension 0 is the runtime value 'n'
+Warning[W1029] at /tmp/m5_verify/base/expert_product_q4.vx:364:3: capacity of 'HBM' not verified — transferred tensor has a dynamic shape
+  note: dimension 0 is the runtime value 'n'
+Warning: Warning in function `main`: this transfer copies the tensor. The CPU can read it in place only when it is a `&` parameter of this function or reached through one, or a view of memory from a `*const` pointer.
+Warning: Warning in function `main`: this transfer copies the tensor. The CPU can read it in place only when it is a `&` parameter of this function or reached through one, or a view of memory from a `*const` pointer.

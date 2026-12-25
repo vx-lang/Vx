@@ -421,10 +421,7 @@ pub(crate) struct CheckerSnapshot {
     mono: MonoSnapshot,
     seam: crate::hir::check_state::SeamState,
     traffic: TrafficSnapshot,
-    lane_reductions: HashMap<crate::syntax::Span, u64>,
-    lane_copies_out: HashMap<crate::syntax::Span, Vec<u64>>,
-    block_register_tiles: Vec<(String, crate::syntax::Span, crate::syntax::Type)>,
-    across_register_indices: Vec<(String, String, crate::syntax::Span)>,
+    lane_state: crate::hir::check_state::FunctionLaneState,
 }
 
 impl<'a> TypeChecker<'a> {
@@ -531,10 +528,7 @@ impl<'a> TypeChecker<'a> {
             mono,
             seam,
             traffic,
-            lane_reductions,
-            lane_copies_out,
-            block_register_tiles,
-            across_register_indices,
+            lane_state,
         } = self;
         // The names `$body_N` live only in the proof of the invariants for the next pass, which
         // takes no snapshot.
@@ -618,10 +612,7 @@ impl<'a> TypeChecker<'a> {
             mono: MonoSnapshot::capture(mono, before.map(|b| &b.mono)),
             seam: seam.clone(),
             traffic: TrafficSnapshot::capture(traffic, before.map(|b| &b.traffic)),
-            lane_reductions: lane_reductions.clone(),
-            lane_copies_out: lane_copies_out.clone(),
-            block_register_tiles: block_register_tiles.clone(),
-            across_register_indices: across_register_indices.clone(),
+            lane_state: lane_state.clone(),
         }
     }
 
@@ -700,10 +691,7 @@ impl<'a> TypeChecker<'a> {
             mono,
             seam,
             traffic,
-            lane_reductions,
-            lane_copies_out,
-            block_register_tiles,
-            across_register_indices,
+            lane_state,
         } = snapshot;
         let solver = self.seam.solver.take();
         *self.worker = worker;
@@ -778,10 +766,7 @@ impl<'a> TypeChecker<'a> {
         mono.restore(&mut self.mono);
         self.seam = seam;
         traffic.restore(&mut self.traffic);
-        self.lane_reductions = lane_reductions;
-        self.lane_copies_out = lane_copies_out;
-        self.block_register_tiles = block_register_tiles;
-        self.across_register_indices = across_register_indices;
+        self.lane_state = lane_state;
         self.seam.solver = solver;
     }
 }

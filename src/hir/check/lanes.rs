@@ -56,6 +56,8 @@ pub enum LaneOp {
     MatmulScaled,
     /// Asks for a part of a tensor to come into the L2 cache. It reads no value.
     Prefetch,
+    /// A scheduling hint where the lanes of a subgroup or block meet. It orders no memory.
+    ScheduleBarrier,
 }
 
 impl LaneOp {
@@ -481,6 +483,13 @@ pub const LANE_ROUTINES: &[LaneRoutine] = {
             None,
         )
         .with_lanes(),
+        LaneRoutine::call(
+            "schedule_barrier",
+            ScheduleBarrier,
+            "vx.subgroup_schedule_barrier",
+            &[],
+            None,
+        ),
         LaneRoutine::call("matmul", Matmul, "vx.lane_matmul", matmul, None)
             .with_syntax(LaneSyntax::Operator)
             .with_lanes()
@@ -690,6 +699,9 @@ impl crate::hir::TypeChecker<'_> {
                 return self.check_matmul_scaled(name, args, arg_types, call_span)
             }
             Some(LaneOp::Prefetch) => return self.check_prefetch(name, args, arg_types, call_span),
+            Some(LaneOp::ScheduleBarrier) => {
+                return self.check_schedule_barrier(name, args, call_span)
+            }
             _ => {}
         }
         let argmax = lane_routine(name).map(|r| r.op) == Some(LaneOp::ArgMax);
@@ -748,7 +760,7 @@ impl crate::hir::TypeChecker<'_> {
         };
         match size_of(&arg_types[0], ElementType::F32) {
             Some(n) => {
-                self.lane_reductions.insert(call_span, n as u64);
+                self.lane_state.lane_reductions.insert(call_span, n as u64);
             }
             None => _ = self.errors.error_with_code(
                 DiagnosticCode::E3003,
@@ -831,7 +843,7 @@ impl crate::hir::TypeChecker<'_> {
         };
         match size {
             Some(n) => {
-                self.lane_reductions.insert(call_span, n as u64);
+                self.lane_state.lane_reductions.insert(call_span, n as u64);
             }
             None => {
                 _ = self.errors.error_with_code(
@@ -1070,16 +1082,20 @@ impl crate::hir::TypeChecker<'_> {
         token
     }
 
+    /// Whether a tensor with placement `p` is in registers (`scope: thread`).
+    fn in_register_memory(&self, p: &Option<crate::syntax::Placement>) -> bool {
+        p.as_ref().is_some_and(|p| {
+            self.env.memories.values().any(|d| {
+                crate::syntax::MemorySpace::from_name(d.name.as_ref()) == p.space
+                    && d.scope == Some(crate::syntax::Scope::Thread)
+            })
+        })
+    }
+
     /// Whether a tensor with placement `p` is a tile of sums: in a memory that the lanes of a block
     /// share, or in registers (check/subgroup_registers.rs).
     fn in_tile_memory(&self, p: &Option<crate::syntax::Placement>) -> bool {
-        self.in_shared_memory(p)
-            || p.as_ref().is_some_and(|p| {
-                self.env.memories.values().any(|d| {
-                    crate::syntax::MemorySpace::from_name(d.name.as_ref()) == p.space
-                        && d.scope == Some(crate::syntax::Scope::Thread)
-                })
-            })
+        self.in_shared_memory(p) || self.in_register_memory(p)
     }
 
     /// Whether a tensor with placement `p` is in a memory that the lanes of a block share.
@@ -1155,12 +1171,15 @@ impl crate::hir::TypeChecker<'_> {
             );
             return void;
         };
-        let into_tile = self.in_tile_memory(&dst_place);
-        let tile = match (&src, into_tile) {
-            (Some((e, dims, _, _)), true) if *e == elem && dims.len() == dst_dims.len() => {
+        let src_in_registers = src
+            .as_ref()
+            .is_some_and(|(_, _, p, _)| self.in_register_memory(p));
+        let copy_out = src_in_registers || !self.in_tile_memory(&dst_place);
+        let tile = match (&src, copy_out) {
+            (Some((e, dims, _, _)), false) if *e == elem && dims.len() == dst_dims.len() => {
                 tile_dims(&dst_dims)
             }
-            (Some((e, dims, p, _)), false)
+            (Some((e, dims, p, _)), true)
                 if *e == elem && dims.len() == dst_dims.len() && self.in_tile_memory(p) =>
             {
                 tile_dims(dims)
@@ -1198,8 +1217,22 @@ impl crate::hir::TypeChecker<'_> {
                 span,
             );
         }
-        if !into_tile {
-            self.lane_copies_out.insert(call_span, tile);
+        if copy_out {
+            self.lane_state.lane_copies_out.insert(call_span, tile);
+        }
+        void
+    }
+
+    /// The type of a call `lanes::schedule_barrier()`, a scheduling hint for the lanes of a
+    /// subgroup or a block. It takes no arguments and orders no memory.
+    fn check_schedule_barrier(&mut self, name: &str, args: &[Expr], call_span: Span) -> Type {
+        let void = Type::Struct("void".into(), None);
+        if !self.speculating && !args.is_empty() {
+            self.errors.error_with_code(
+                DiagnosticCode::E3003,
+                format!("`{name}` takes no arguments, but it got {}", args.len()),
+                Some(SourceSpan::from_ast_span(&call_span)),
+            );
         }
         void
     }

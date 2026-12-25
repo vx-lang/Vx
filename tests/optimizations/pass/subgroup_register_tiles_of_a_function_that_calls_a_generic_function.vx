@@ -1,0 +1,56 @@
+//===- subgroup_register_tiles_of_a_function_that_calls_a_generic_function.vx -===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `sums` keeps a tile `acc` in `Memory::REG` and then calls the generic function `same`. The
+// compiler checks `same` at the call, before it finishes the check of `sums`. The check of `same`
+// must not look at the uses of `acc`. `same` does not declare `acc`, so each use would be an error
+// (E6033).
+//
+// RUN: vxc %s --host default --machine fleet/m4-uma.vx --run 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen --host default --machine fleet/m4-uma.vx --run 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// CHECK: {{^}}48 48 3{{$}}
+
+fn same<T>(x : T) -> T {
+  return x;
+}
+
+fn sums(out : &mut Tensor<f32, [16, 32], Memory::HBM>) -> i32 {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let mut a = unsafe { Tensor<f16, [2, 16, 16], Memory::SMEM>::uninit() };
+      let mut ones = unsafe { Tensor<f32, [32], Memory::SMEM>::uninit() };
+      let mut acc = unsafe { Tensor<f32, [2, 16, 16], Memory::REG>::uninit() };
+      for l in 0..32 across lanes {
+        ones[l] = 1.0;
+      }
+      let start = lanes::sum(&ones, 32);
+      for sg in 0..2 across subgroups {
+        lanes::fill(&mut acc[sg], start);
+        for l in 0..32 across lanes {
+          if l < 16 {
+            for k in 0..16 {
+              a[sg][l][k] = 1.0 as f16;
+            }
+          }
+        }
+        acc[sg] = acc[sg] + (a[sg] as f32) @ (a[sg] as f32);
+        lanes::copy(out, &acc[sg], [0, sg * 16]);
+      }
+    }
+  }
+  return same<i32>(3);
+}
+
+fn main() -> i32 {
+  let mut out = transfer(Tensor<f32, [16, 32]>::fill(0.0), Memory::HBM);
+  let three = sums(&mut out);
+  let h = transfer(out, Memory::CPU_DRAM);
+  // 32 + 16 = 48.
+  println!("{} {} {}", h[0][0] as i32, h[15][31] as i32, three);
+  return 0;
+}

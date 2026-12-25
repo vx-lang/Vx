@@ -11,10 +11,147 @@
 //
 //===----------------------------------------------------------------------===//
 
+use crate::arch::LevelKind;
 use crate::hir::flatten::is_tensor_alloc_call;
-use crate::syntax::stmt::Statement;
+use crate::syntax::stmt::{ForLoopStmt, Statement};
 use crate::syntax::{Expr, Span};
 use std::collections::HashSet;
+
+/// The index and active subgroup trip count of a `for w in 0..N across subgroups` loop that gives
+/// each subgroup one pass at most and does not rebind its index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SubgroupOwner<'a> {
+    pub iter: &'a str,
+    pub trips: u64,
+}
+
+/// The row of a tile that the code of a subgroup alone writes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SubgroupRow {
+    /// `tile[w]`, where `w` is the index of the subgroup loop and is not rebound in its body.
+    Index(String),
+    /// The whole tile in a single-subgroup loop (`width == 1`), plus its non-rebound one-pass
+    /// loop index when `tile[w]` also names the subgroup's own row.
+    Whole { one_pass_index: Option<String> },
+}
+
+impl SubgroupRow {
+    /// The subgroup row for a `LevelKind::Subgroups` loop of `width` subgroups, given whether
+    /// each subgroup runs at most one pass (`once`) and whether the loop index `iter` is rebound
+    /// in its body (`rebound`).
+    pub(crate) fn for_loop(width: u64, iter: &str, once: bool, rebound: bool) -> Option<Self> {
+        if width == 1 {
+            Some(Self::Whole {
+                one_pass_index: (once && !rebound).then(|| iter.to_string()),
+            })
+        } else {
+            (!rebound).then(|| Self::Index(iter.to_string()))
+        }
+    }
+
+    pub(crate) fn is_whole(&self) -> bool {
+        matches!(self, Self::Whole { .. })
+    }
+
+    /// Whether `e` is the row of the subgroup, `t` or `t[w]`, in a subgroup loop whose index `w`
+    /// is the number of the subgroup (`once`).
+    pub(crate) fn is_subgroup_row(row: Option<&Self>, once: bool, e: &Expr) -> bool {
+        if !once {
+            return false;
+        }
+        if Self::row_number(row, e) == Some(0) {
+            return true;
+        }
+        match (row, e) {
+            (
+                Some(Self::Whole {
+                    one_pass_index: Some(w),
+                }),
+                Expr::IndexAccess(r),
+            ) => {
+                matches!(&*r.base, Expr::Identifier(_))
+                    && matches!(&*r.index, Expr::Identifier(id) if id.name.as_ref() == w)
+            }
+            _ => false,
+        }
+    }
+
+    /// When `e` is a row of a tile that the code of this subgroup alone writes, the number that
+    /// tells it from the other rows of the subgroup: 0 for `t` or `t[w]`, and `c + 1` for
+    /// `t[c]` or `t[w][c]` with a literal `c`.
+    pub(crate) fn row_number(row: Option<&Self>, e: &Expr) -> Option<u64> {
+        let is_own_row = |e: &Expr| match (row, e) {
+            (Some(Self::Whole { .. }), Expr::Identifier(_)) => true,
+            (Some(Self::Index(w)), Expr::IndexAccess(r)) => {
+                matches!(&*r.base, Expr::Identifier(_))
+                    && matches!(&*r.index, Expr::Identifier(id) if id.name.as_ref() == w)
+            }
+            _ => false,
+        };
+        if is_own_row(e) {
+            return Some(0);
+        }
+        match e {
+            Expr::IndexAccess(r) if is_own_row(&r.base) => match &*r.index {
+                Expr::Number(n) => n.value.parse::<u64>().ok().map(|c| c + 1),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+/// Whether `f` iterates over a range starting at literal `0`.
+pub(crate) fn range_starts_at_zero(f: &ForLoopStmt) -> bool {
+    matches!(
+        &*f.iterable,
+        Expr::Range(r) if matches!(&*r.start, Expr::Number(n) if &*n.value == "0")
+    )
+}
+
+/// The subgroup owner of `f` in a block of `block_lanes` lanes, when `f` iterates over `0..N`
+/// with `N >= 1`, gives each subgroup one pass at most and does not rebind its index.
+pub(crate) fn subgroup_owner(f: &ForLoopStmt, block_lanes: u64) -> Option<SubgroupOwner<'_>> {
+    let a = f.across.as_ref()?;
+    if a.kind != Some(LevelKind::Subgroups) {
+        return None;
+    }
+    let lanes = a.subgroup_lanes?;
+    let width = crate::hir::flatten::across::across_width(f)?;
+    let trips = crate::hir::flatten::across::literal_zero_trip(f)?;
+    let once = trips >= 1
+        && width >= 1
+        && crate::hir::flatten::across::one_pass_each(f, width, lanes, block_lanes);
+    let rebound = crate::hir::flatten::binds_name(&f.body, &f.iter.as_str().into());
+    (once && !rebound).then_some(SubgroupOwner {
+        iter: f.iter.as_str(),
+        trips,
+    })
+}
+
+/// Whether the condition or value that chooses among `blocks` must be uniform across the lanes
+/// of the block or subgroup: a branch holds an `across` loop or a lane routine, or `strict_ifs`
+/// is set and a branch jumps out of a loop that holds one.
+pub(crate) fn branch_needs_uniform(blocks: &[&[Statement]], strict_ifs: bool) -> bool {
+    for b in blocks {
+        if b.iter().any(holds_across) {
+            return true;
+        }
+        if strict_ifs {
+            let mut jumps = false;
+            visit_stmts(b, &mut |s| {
+                jumps |= matches!(
+                    s,
+                    Statement::Break(_) | Statement::Continue(_) | Statement::Return(_)
+                );
+            });
+            if jumps {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 /// The `mlir!` block with `threads : N` that `s` is, as `let x = mlir!(..)` or a statement of its
 /// own, alone or in an `unsafe` block. Every thread of the threadgroup runs it.
@@ -46,10 +183,17 @@ pub(crate) fn holds_across(s: &Statement) -> bool {
             || match s {
                 Statement::ForLoop(f) => f.across.is_some(),
                 Statement::LetDecl(l) => lanes::bare_lanes_call(&l.expr).is_some(),
-                Statement::ExprStmt(e) => lanes::bare_lane_statement(&e.expr).is_some(),
+                Statement::ExprStmt(e) => lanes::bare_lanes_call(&e.expr).is_some(),
                 Statement::Assign(a) => {
-                    lanes::lane_matmul(a).is_some() || lanes::next_copy(a).is_some()
+                    lanes::lane_matmul(a).is_some()
+                        || lanes::next_copy(a).is_some()
+                        || lanes::bare_lanes_call(&a.rhs).is_some()
                 }
+                Statement::CompoundAssign(c) => lanes::bare_lanes_call(&c.rhs).is_some(),
+                Statement::Return(r) => r
+                    .expr
+                    .as_ref()
+                    .is_some_and(|e| lanes::bare_lanes_call(e).is_some()),
                 _ => false,
             };
     });
@@ -71,13 +215,28 @@ pub(crate) fn visit_stmts(stmts: &[Statement], f: &mut dyn FnMut(&Statement)) {
     }
 }
 
-/// The blocks of the outermost `if`, `match` and `unsafe` expressions in `s`, a `let` or an
-/// expression statement. A walk of each block finds the blocks inside it.
+/// The blocks of the outermost `if`, `match` and `unsafe` expressions in `s`. A walk of each
+/// block finds the blocks inside it.
 fn expr_blocks(s: &Statement) -> Vec<&[Statement]> {
     let mut blocks = Vec::new();
     match s {
         Statement::LetDecl(l) => outer_blocks(&l.expr, &mut blocks),
         Statement::ExprStmt(e) => outer_blocks(&e.expr, &mut blocks),
+        Statement::Assign(a) => {
+            outer_blocks(&a.lhs, &mut blocks);
+            outer_blocks(&a.rhs, &mut blocks);
+        }
+        Statement::CompoundAssign(c) => {
+            outer_blocks(&c.lhs, &mut blocks);
+            outer_blocks(&c.rhs, &mut blocks);
+        }
+        Statement::Return(r) => {
+            if let Some(e) = &r.expr {
+                outer_blocks(e, &mut blocks);
+            }
+        }
+        Statement::Assert(a) => outer_blocks(&a.expr, &mut blocks),
+        Statement::ForLoop(l) => outer_blocks(&l.iterable, &mut blocks),
         _ => {}
     }
     blocks

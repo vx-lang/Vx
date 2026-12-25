@@ -93,50 +93,30 @@ pub(crate) struct Tail<'c> {
     pub flag: Option<Value<'c, 'c>>,
 }
 
-/// The row of a tile that the code of a subgroup alone writes.
-#[derive(Clone)]
-pub(crate) enum SubgroupRow {
-    /// `tile[w]`, with `w` the index of the subgroup loop.
-    Index(String),
-    /// The whole tile, when the subgroup loop has one subgroup.
-    Whole,
-}
+use crate::hir::check::across_lanes::SubgroupRow;
 
 impl AcrossMap<'_> {
-    /// Whether `e` is the row of the subgroup, `t[w]`, in a subgroup loop whose index `w` is the
-    /// number of the subgroup.
+    /// Whether `e` is the row of the subgroup, `t` or `t[w]`, in a subgroup loop whose index `w`
+    /// is the number of the subgroup.
     pub(crate) fn row_of_subgroup(&self, e: &Expr) -> bool {
-        self.subgroup_once && self.subgroup_row_number(e) == Some(0)
+        SubgroupRow::is_subgroup_row(self.subgroup_row.as_ref(), self.subgroup_once, e)
     }
 
     /// When `e` is a row of a tile that the code of this subgroup alone writes, the number that
     /// tells it from the other rows of the subgroup: 0 for `t` or `t[w]`, and `c + 1` for
     /// `t[w][c]` with a number `c`.
     pub(crate) fn subgroup_row_number(&self, e: &Expr) -> Option<u64> {
-        let is_own_row = |e: &Expr| match (&self.subgroup_row, e) {
-            (Some(SubgroupRow::Whole), Expr::Identifier(_)) => true,
-            (Some(SubgroupRow::Index(w)), Expr::IndexAccess(r)) => {
-                matches!(&*r.base, Expr::Identifier(_))
-                    && matches!(&*r.index, Expr::Identifier(id) if id.name.as_ref() == w)
-            }
-            _ => false,
-        };
-        if is_own_row(e) {
-            return Some(0);
-        }
-        match e {
-            Expr::IndexAccess(r) if is_own_row(&r.base) => match &*r.index {
-                Expr::Number(n) => n.value.parse::<u64>().ok().map(|c| c + 1),
-                _ => None,
-            },
-            _ => None,
-        }
+        SubgroupRow::row_number(self.subgroup_row.as_ref(), e)
     }
 
     /// Whether the subgroup has its row for the whole kernel, so a lane reduction of the row may
     /// read it from the registers of `lane_own_attrs` elements.
     pub(crate) fn subgroup_keeps_its_row(&self) -> bool {
-        self.subgroup_once || matches!(self.subgroup_row, Some(SubgroupRow::Whole))
+        self.subgroup_once
+            || self
+                .subgroup_row
+                .as_ref()
+                .is_some_and(SubgroupRow::is_whole)
     }
 }
 
@@ -203,7 +183,7 @@ pub(crate) fn lane_own_attrs<'c>(
             && matches!(gen.infer_ast_type(e), Some(syntax::Type::Tensor(..)))
     };
     let own = |e: &Expr| match (level, &map.subgroup_row) {
-        (Level::Block, _) | (Level::Subgroup, Some(SubgroupRow::Whole)) => {
+        (Level::Block, _) | (Level::Subgroup, Some(SubgroupRow::Whole { .. })) => {
             tensor(e).then_some(LaneOwn::Whole)
         }
         (Level::Subgroup, Some(SubgroupRow::Index(w))) if once => match e {
@@ -659,21 +639,16 @@ pub(crate) fn lower_across_for<'c>(
     );
     let index = for_loop.iter.to_string();
     let rebound = crate::hir::flatten::binds_name(&for_loop.body, &index.as_str().into());
+    let from_zero = crate::hir::check::across_lanes::range_starts_at_zero(for_loop);
+    let once = kind == LevelKind::Subgroups
+        && from_zero
+        && crate::hir::flatten::across::one_pass_each(for_loop, width, inner, lanes);
     let outer_row = (kind == LevelKind::Subgroups).then(|| {
-        let row = if width == 1 {
-            Some(SubgroupRow::Whole)
-        } else {
-            (!rebound).then(|| SubgroupRow::Index(index.clone()))
-        };
+        let row = SubgroupRow::for_loop(width, &index, once, rebound);
         std::mem::replace(&mut map.subgroup_row, row)
     });
     let outer_element = map.lane_element.take();
     let outer_lane_loop = map.lane_loop.take();
-    let from_zero = matches!(&*for_loop.iterable,
-        Expr::Range(r) if matches!(&*r.start, Expr::Number(n) if n.value.as_ref() == "0"));
-    let once = kind == LevelKind::Subgroups
-        && from_zero
-        && crate::hir::flatten::across::one_pass_each(for_loop, width, inner, lanes);
     let outer_once = std::mem::replace(&mut map.subgroup_once, once);
     let all_lanes = match root {
         Some(Level::Block) => true,

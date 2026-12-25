@@ -29,8 +29,9 @@ use std::collections::{HashMap, HashSet};
 
 use crate::arch::LevelKind;
 use crate::diagnostic::{DiagnosticCode, SourceSpan};
+use crate::hir::check::across_lanes::{subgroup_owner, SubgroupOwner};
 use crate::syntax::expr::Expr;
-use crate::syntax::{ElementType, Span, Statement, Type};
+use crate::syntax::{ElementType, MemorySpace, Span, Statement, Type};
 
 /// The most f32 registers of a lane that the sums of one row of a subgroup take: a tile of 64 x
 /// 64 (`laneMatmulFragmentRegisters` in src/dialect/VxLowering.cpp).
@@ -39,10 +40,14 @@ const REGISTERS_A_LANE: u64 = 128;
 /// The lanes of a subgroup that holds a row of a tile of sums.
 const SUBGROUP_LANES: u64 = 32;
 
-/// The uses of the row of a tile of sums that keep the tile in registers.
-const REGISTER_USES: &str = "a `lanes::fill`, a `lanes::scale_rows`, a lane matmul that adds to \
-                             it, or a `lanes::copy` out of it into a tensor that is not in shared \
-                             memory";
+/// The uses of the row of a tile of sums that keep the tile in registers, with the allowed
+/// `lanes::copy` destination phrased as `copy_dst`.
+fn register_uses(copy_dst: &str) -> String {
+    format!(
+        "a `lanes::fill`, a `lanes::scale_rows`, a lane matmul that adds to it, or a \
+         `lanes::copy` out of it into {copy_dst}"
+    )
+}
 
 /// The GPU of a kernel, as far as matmuls of tiles in registers go.
 #[derive(Clone, Copy, PartialEq)]
@@ -113,7 +118,7 @@ impl crate::hir::TypeChecker<'_> {
         }
         // Each tile in registers, with its position, and its space and the capacity of that.
         let mut in_registers: HashMap<String, (Span, String, Option<u64>)> = HashMap::new();
-        for (name, at, ty) in std::mem::take(&mut self.block_register_tiles) {
+        for (name, at, ty) in std::mem::take(&mut self.lane_state.block_register_tiles) {
             let Type::Tensor(elem, dims, Some(place)) = ty else {
                 continue;
             };
@@ -130,7 +135,7 @@ impl crate::hir::TypeChecker<'_> {
                 .map(|c| c.0);
             in_registers.insert(name, (at, place.space.name(), cap));
         }
-        let across_indices = std::mem::take(&mut self.across_register_indices);
+        let across_indices = std::mem::take(&mut self.lane_state.across_register_indices);
         let mut lets: HashMap<String, usize> = HashMap::new();
         count_lets(body, &mut lets);
         // A name that two `let`s bind could name either tile.
@@ -143,7 +148,7 @@ impl crate::hir::TypeChecker<'_> {
         if !tiles.is_empty() {
             crate::syntax::visit_exprs(body, &mut |e| {
                 if let Expr::SpawnOn(sp) = e {
-                    match self.tiles_in_registers(sp, &tiles) {
+                    match self.tiles_in_registers(sp, &tiles, &in_registers) {
                         Some(uses) => {
                             added.extend(
                                 uses.added_to
@@ -176,7 +181,9 @@ impl crate::hir::TypeChecker<'_> {
             })
             .cloned()
             .collect();
-        for (name, (at, space, cap)) in &in_registers {
+        let mut reg_tiles: Vec<_> = in_registers.iter().collect();
+        reg_tiles.sort_by_key(|(_, (at, _, _))| (at.line, at.column));
+        for (name, (at, space, cap)) in reg_tiles {
             let shape = tiles
                 .get(name)
                 .filter(|(elem, sizes)| *elem == ElementType::F32 && sizes.len() == 3);
@@ -205,7 +212,8 @@ impl crate::hir::TypeChecker<'_> {
                         format!(
                             "this use of `{name}` needs it in memory, but it is a tile in \
                              registers. Each use must take the row of its subgroup, \
-                             `{name}[w]`: {REGISTER_USES}"
+                             `{name}[w]`: {}",
+                            register_uses("a tensor in memory")
                         ),
                         use_at,
                     ),
@@ -319,8 +327,9 @@ impl crate::hir::TypeChecker<'_> {
                 format!(
                     "this use of `{name}` keeps the tile of the sums of the matmul on line {} in \
                      shared memory, {bytes} bytes. For the tile to stay in registers, each use \
-                     must take the row of its subgroup, `{name}[w]`: {REGISTER_USES}",
-                    matmul.line
+                     must take the row of its subgroup, `{name}[w]`: {}",
+                    matmul.line,
+                    register_uses("a tensor that is not in shared memory")
                 ),
                 use_at,
             ),
@@ -383,6 +392,7 @@ impl crate::hir::TypeChecker<'_> {
         &self,
         sp: &crate::syntax::expr::SpawnOnExpr,
         tiles: &HashMap<String, (ElementType, Vec<u64>)>,
+        in_registers: &HashMap<String, (Span, String, Option<u64>)>,
     ) -> Option<Uses> {
         let desc = self.transfer_cost_graph.descriptor(&sp.top.kind());
         let gpu = match desc.and_then(|d| d.arch.as_deref()) {
@@ -400,6 +410,9 @@ impl crate::hir::TypeChecker<'_> {
         let block_lanes = crate::hir::flatten::across::across_block_lanes(&sp.stmts)?;
         let walk = Walk {
             tiles,
+            in_registers,
+            operands: &self.lane_state.matmul_operands,
+            visible: desc.map_or(&[], |d| &d.visibility),
             gpu,
             block_lanes,
         };
@@ -442,24 +455,34 @@ fn count_lets(stmts: &[Statement], lets: &mut HashMap<String, usize>) {
             statements(&i.then_block, lets);
             statements(i.else_block.as_deref().unwrap_or(&[]), lets);
         }
+        Expr::Match(m) => {
+            for arm in &m.arms {
+                statements(&arm.body, lets);
+            }
+        }
         _ => {}
     });
 }
 
 struct Walk<'a> {
     tiles: &'a HashMap<String, (ElementType, Vec<u64>)>,
+    in_registers: &'a HashMap<String, (Span, String, Option<u64>)>,
+    /// The types of the operands of each `@`, by its position.
+    operands: &'a HashMap<Span, [Type; 2]>,
+    /// The memories that the GPU sees.
+    visible: &'a [MemorySpace],
     gpu: Gpu,
     block_lanes: u64,
 }
 
 impl Walk<'_> {
-    /// `row` is the index of the subgroup loop around `stmts`, when that loop gives each subgroup
-    /// one pass at most, so that `t[row]` is the row of the subgroup. `kind` is the level of the
+    /// `owner` is the subgroup loop around `stmts`, when that loop gives each subgroup one pass
+    /// at most, so that `t[owner.iter]` is the row of the subgroup. `kind` is the level of the
     /// `across` loop around `stmts`, or `None` outside one.
     fn stmts(
         &self,
         stmts: &[Statement],
-        row: Option<&str>,
+        owner: Option<SubgroupOwner<'_>>,
         kind: Option<LevelKind>,
         uses: &mut Uses,
     ) {
@@ -468,23 +491,23 @@ impl Walk<'_> {
                 Statement::ForLoop(f) => {
                     self.other(&f.iterable, uses);
                     let loop_kind = f.across.as_ref().and_then(|a| a.kind);
-                    let inner_row = match loop_kind {
-                        Some(LevelKind::Subgroups) => self.subgroup_row(f),
+                    let inner_owner = match loop_kind {
+                        Some(LevelKind::Subgroups) => subgroup_owner(f, self.block_lanes),
                         // A lane routine is not in a lane loop.
                         Some(LevelKind::Lanes) => None,
-                        _ => row,
+                        _ => owner,
                     };
-                    self.stmts(&f.body, inner_row, loop_kind.or(kind), uses);
+                    self.stmts(&f.body, inner_owner, loop_kind.or(kind), uses);
                 }
-                Statement::Loop(l) => self.stmts(&l.body, row, kind, uses),
+                Statement::Loop(l) => self.stmts(&l.body, owner, kind, uses),
                 Statement::ExprStmt(e) => {
                     match crate::hir::check::lanes::bare_lane_statement(&e.expr) {
-                        Some(fc) => self.lane_call(fc, row, uses),
-                        None => self.other(&e.expr, uses),
+                        Some(fc) => self.lane_call(fc, owner, uses),
+                        None => self.stmt_expr(&e.expr, owner, kind, uses),
                     }
                 }
                 Statement::Assign(a) => match crate::hir::check::lanes::lane_matmul(a) {
-                    Some(m) => self.matmul(&m, row, kind, uses),
+                    Some(m) => self.matmul(&m, owner, kind, uses),
                     None => {
                         self.other(&a.lhs, uses);
                         self.other(&a.rhs, uses);
@@ -498,18 +521,37 @@ impl Walk<'_> {
         }
     }
 
-    /// The index of the subgroup loop `f` when each subgroup gets one pass at most, as
-    /// `one_pass_each` decides for the lowering.
-    fn subgroup_row<'f>(&self, f: &'f crate::syntax::ForLoopStmt) -> Option<&'f str> {
-        let from_zero = matches!(&*f.iterable,
-            Expr::Range(r) if matches!(&*r.start, Expr::Number(n) if &*n.value == "0"));
-        let width = crate::hir::flatten::across::across_width(f)?;
-        let lanes = f.across.as_ref()?.subgroup_lanes?;
-        let once = from_zero
-            && width > 1
-            && crate::hir::flatten::across::one_pass_each(f, width, lanes, self.block_lanes);
-        let rebound = crate::hir::flatten::binds_name(&f.body, &f.iter.as_str().into());
-        (once && !rebound).then_some(f.iter.as_str())
+    /// Walks statement-holding expressions (`if`, `match`, `unsafe`) so lane routines and matmuls
+    /// inside them still see the enclosing subgroup owner.
+    fn stmt_expr(
+        &self,
+        e: &Expr,
+        owner: Option<SubgroupOwner<'_>>,
+        kind: Option<LevelKind>,
+        uses: &mut Uses,
+    ) {
+        match e {
+            Expr::If(i) => {
+                self.other(&i.cond, uses);
+                self.stmts(&i.then_block, owner, kind, uses);
+                if let Some(b) = &i.else_block {
+                    self.stmts(b, owner, kind, uses);
+                }
+            }
+            Expr::Match(m) => {
+                self.other(&m.expr, uses);
+                for arm in &m.arms {
+                    self.stmts(&arm.body, owner, kind, uses);
+                }
+            }
+            Expr::UnsafeBlock(b) => {
+                self.stmts(&b.stmts, owner, kind, uses);
+                if let Some(r) = &b.ret {
+                    self.other(r, uses);
+                }
+            }
+            _ => self.other(e, uses),
+        }
     }
 
     /// Each tile that `e` names has a use that the lowering does not take.
@@ -525,44 +567,55 @@ impl Walk<'_> {
         }
     }
 
-    /// The tile of which `e` is the row of the subgroup, `t[row]`.
-    fn row_of<'e>(&self, e: &'e Expr, row: Option<&str>) -> Option<&'e str> {
-        let (Expr::IndexAccess(ix), Some(row)) = (e, row) else {
+    /// The tile of which `e` is the row of the subgroup, `t[w]`, when `t` has a row for each
+    /// active subgroup (`owner.trips <= sizes[0]`).
+    fn row_of<'e>(&self, e: &'e Expr, owner: Option<SubgroupOwner<'_>>) -> Option<&'e str> {
+        let (Expr::IndexAccess(ix), Some(owner)) = (e, owner) else {
             return None;
         };
         match (&*ix.base, &*ix.index) {
-            (Expr::Identifier(t), Expr::Identifier(i))
-                if i.name.as_ref() == row && self.tiles.contains_key(t.name.as_ref()) =>
-            {
-                Some(t.name.as_ref())
+            (Expr::Identifier(t), Expr::Identifier(i)) if i.name.as_ref() == owner.iter => {
+                let (_, sizes) = self.tiles.get(t.name.as_ref())?;
+                (sizes.len() == 3 && owner.trips <= sizes[0]).then_some(t.name.as_ref())
             }
             _ => None,
         }
     }
 
     /// `lanes::fill(&mut t[w], v)`, `lanes::scale_rows(&mut t[w], &s)` and
-    /// `lanes::copy(dst, &t[w], at)`, with `dst` a tensor that is not in shared memory.
+    /// `lanes::copy(dst, &t[w], at)`. For a `Memory::REG` tile, `dst` may be any tensor in
+    /// memory (including shared memory), as long as it is not a register tile. For a shared
+    /// memory tile, `dst` must not be in shared memory.
     fn lane_call(
         &self,
         fc: &crate::syntax::expr::FunctionCallExpr,
-        row: Option<&str>,
+        owner: Option<SubgroupOwner<'_>>,
         uses: &mut Uses,
     ) {
         use crate::hir::check::lanes::{lane_routine, LaneOp};
-        let borrowed = |e: &Expr, is_mut: bool| match e {
-            Expr::Borrow(b) if b.is_mut == is_mut => self.row_of(&b.expr, row).is_some(),
-            _ => false,
-        };
         let op = lane_routine(&fc.name).map(|routine| routine.op);
         let at = match op {
             Some(LaneOp::Fill | LaneOp::ScaleRows) => fc
                 .args
                 .first()
-                .is_some_and(|a| borrowed(a, true))
+                .is_some_and(|a| matches!(a, Expr::Borrow(b) if b.is_mut && self.row_of(&b.expr, owner).is_some()))
                 .then_some(0),
-            Some(LaneOp::Copy) => (fc.args.get(1).is_some_and(|a| borrowed(a, false))
-                && !fc.args.first().is_some_and(|d| self.in_shared_memory(d)))
-            .then_some(1),
+            Some(LaneOp::Copy) => {
+                let src = fc.args.get(1).and_then(|a| match a {
+                    Expr::Borrow(b) if !b.is_mut => self.row_of(&b.expr, owner),
+                    _ => None,
+                });
+                let ok = match src {
+                    Some(src) if self.in_registers.contains_key(src) => !fc
+                        .args
+                        .first()
+                        .and_then(|d| Self::tensor_root(d))
+                        .is_some_and(|dst| dst == src || self.in_registers.contains_key(dst)),
+                    Some(_) => !fc.args.first().is_some_and(|d| self.in_shared_memory(d)),
+                    None => false,
+                };
+                ok.then_some(1)
+            }
             _ => None,
         };
         for (i, a) in fc.args.iter().enumerate() {
@@ -572,8 +625,8 @@ impl Walk<'_> {
         }
     }
 
-    /// Whether `e`, or the tensor that it indexes, is a tile in shared memory or in registers.
-    fn in_shared_memory(&self, e: &Expr) -> bool {
+    /// The tensor name behind `e`, stripping borrows and index accesses.
+    fn tensor_root(e: &Expr) -> Option<&str> {
         let mut e = match e {
             Expr::Borrow(b) => &*b.expr,
             e => e,
@@ -581,14 +634,22 @@ impl Walk<'_> {
         while let Expr::IndexAccess(ix) = e {
             e = &ix.base;
         }
-        matches!(e, Expr::Identifier(id) if self.tiles.contains_key(id.name.as_ref()))
+        match e {
+            Expr::Identifier(id) => Some(id.name.as_ref()),
+            _ => None,
+        }
+    }
+
+    /// Whether `e`, or the tensor that it indexes, is a tile in shared memory or in registers.
+    fn in_shared_memory(&self, e: &Expr) -> bool {
+        Self::tensor_root(e).is_some_and(|name| self.tiles.contains_key(name))
     }
 
     /// `t[w] = t[w] + x @ y`, with tiles `x` and `y` that the matmul of the GPU takes.
     fn matmul(
         &self,
         m: &crate::hir::check::lanes::LaneMatmul,
-        row: Option<&str>,
+        owner: Option<SubgroupOwner<'_>>,
         kind: Option<LevelKind>,
         uses: &mut Uses,
     ) {
@@ -610,7 +671,7 @@ impl Walk<'_> {
                 uses.written.entry(id.name.to_string()).or_insert(m.at);
             }
         }
-        let Some(acc) = self.row_of(m.acc, row).filter(|_| m.accumulate) else {
+        let Some(acc) = self.row_of(m.acc, owner).filter(|_| m.accumulate) else {
             if let Expr::Identifier(id) = root {
                 if self.tiles.contains_key(id.name.as_ref()) {
                     uses.not_taken(id.name.as_ref(), m.at, NotTaken::Form);
@@ -624,10 +685,11 @@ impl Walk<'_> {
             uses.not_taken(acc, m.at, NotTaken::Form);
             return;
         };
-        let multiplied = match (
-            self.tile(m.lhs, m.lhs_source),
-            self.tile(m.rhs, m.rhs_source),
-        ) {
+        let [lhs, rhs] = match self.operands.get(&m.at) {
+            Some([lhs, rhs]) => [Some(lhs), Some(rhs)],
+            None => [None, None],
+        };
+        let multiplied = match (self.tile(m.lhs_source, lhs), self.tile(m.rhs_source, rhs)) {
             (Some((a, [m_, k])), Some((b, [k2, n])))
                 if *elem == ElementType::F32 && m_ == rows && n == cols && k == k2 =>
             {
@@ -681,30 +743,34 @@ impl Walk<'_> {
         }
     }
 
-    /// The element type and the 2 sizes of the tile `e`: from `source`, its type before its `as
-    /// f32`, or for a tile `x` or the row `x[i]` of one, from the type of `x`.
-    fn tile(&self, e: &Expr, source: Option<&Type>) -> Option<(ElementType, [u64; 2])> {
-        if let Some(Type::Tensor(elem, dims, _)) = source {
-            let sizes: Option<Vec<u64>> = dims
-                .iter()
-                .map(|d| d.literal().and_then(|v| v.parse::<u64>().ok()))
-                .collect();
-            return match sizes.as_deref() {
-                Some(&[m, k]) => Some((elem.clone(), [m, k])),
-                _ => None,
-            };
+    /// The element type and the 2 sizes of an operand of a lane matmul: from `source`, its type
+    /// before its `as f32`, and otherwise from `operand`, its type. It is a tile in shared memory or
+    /// a tensor in the memory of the device, as `fitsSimdgroupMatrices` in
+    /// src/dialect/VxLowering.cpp asks. E6003 reports a tensor whose type names no memory.
+    fn tile(
+        &self,
+        source: Option<&Type>,
+        operand: Option<&Type>,
+    ) -> Option<(ElementType, [u64; 2])> {
+        let mut ty = source.or(operand)?;
+        while let Type::Borrow { inner, .. } = ty {
+            ty = inner;
         }
-        let (name, rows) = match e {
-            Expr::Identifier(id) => (id.name.as_ref(), false),
-            Expr::IndexAccess(ix) => match &*ix.base {
-                Expr::Identifier(id) => (id.name.as_ref(), true),
-                _ => return None,
-            },
-            _ => return None,
+        let Type::Tensor(elem, dims, place) = ty else {
+            return None;
         };
-        let (elem, sizes) = self.tiles.get(name)?;
-        match (rows, sizes.as_slice()) {
-            (false, [m, k]) | (true, [_, m, k]) => Some((elem.clone(), [*m, *k])),
+        if place
+            .as_ref()
+            .is_some_and(|p| !self.visible.contains(&p.space))
+        {
+            return None;
+        }
+        let sizes: Option<Vec<u64>> = dims
+            .iter()
+            .map(|d| d.literal().and_then(|v| v.parse::<u64>().ok()))
+            .collect();
+        match sizes?[..] {
+            [m, k] => Some((elem.clone(), [m, k])),
             _ => None,
         }
     }

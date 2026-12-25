@@ -777,6 +777,11 @@ impl<'a> TypeChecker<'a> {
                     Self::as_tensor_operand(&rhs_ty),
                 ) {
                     if *op == BinaryOp::MatMul {
+                        if self.device_spawn.is_some() && !self.speculating {
+                            self.lane_state
+                                .matmul_operands
+                                .insert(*span, [lhs_ty.clone(), rhs_ty.clone()]);
+                        }
                         if el_ty_l != el_ty_r {
                             self.errors.error_with_code(
                                 crate::diagnostic::DiagnosticCode::E7002,

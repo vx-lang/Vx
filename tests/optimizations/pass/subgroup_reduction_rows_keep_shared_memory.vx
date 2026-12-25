@@ -1,0 +1,104 @@
+//===- subgroup_reduction_rows_keep_shared_memory.vx -------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Indexed rows in single-subgroup loops stay in shared memory for lane reductions when a tile is
+// written across multiple subgroups and later reduced by a single subgroup across multiple passes,
+// or written through `t[sg][l]` and reduced through `t[0]`. Promoting such tiles to private lane
+// registers would read the wrong subgroup's register or discard the store into a different row
+// slot.
+//
+// RUN: vxc %s --host default --machine fleet/m4-uma.vx --emit-msl -o %t.metal
+// RUN: FileCheck %s --check-prefix=MSL --input-file=%t.metal
+// RUN: vxc %s --legacy-codegen --host default --machine fleet/m4-uma.vx --emit-msl -o %t.ast.metal
+// RUN: FileCheck %s --check-prefix=MSL --input-file=%t.ast.metal
+// RUN: vxc %s --host default --machine fleet/a100-80.vx --emit-ptx -o %t.ptx
+// RUN: FileCheck %s --check-prefix=PTX --input-file=%t.ptx
+// RUN: vxc %s --legacy-codegen --host default --machine fleet/a100-80.vx --emit-ptx -o %t.ast.ptx
+// RUN: FileCheck %s --check-prefix=PTX --input-file=%t.ast.ptx
+// RUN: vxc %s --host default --machine fleet/m4-uma.vx --run 2>&1 | FileCheck %s --check-prefix=OUT --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen --host default --machine fleet/m4-uma.vx --run 2>&1 | FileCheck %s --check-prefix=OUT --implicit-check-not=Error
+//
+// MSL-LABEL: kernel void mixed_subgroup_widths(
+// MSL: threadgroup float [[M:vx_npu_kernel_[0-9]+_smem_0]][64];
+// MSL-NOT: thread float
+// MSL: ([[M]] +
+// MSL: return;
+//
+// MSL-LABEL: kernel void single_subgroup_indexed_and_literal_row(
+// MSL: threadgroup float [[S:vx_npu_kernel_[0-9]+_smem_0]][32];
+// MSL-NOT: thread float
+// MSL: ([[S]] +
+// MSL: return;
+//
+// PTX-LABEL: .visible .entry mixed_subgroup_widths(
+// PTX: st.shared.b32
+// PTX: ld.shared.b32
+// PTX: ld.shared.b32
+// PTX-LABEL: .visible .entry single_subgroup_indexed_and_literal_row(
+// PTX: st.shared.b32
+// PTX: ld.shared.b32
+//
+// OUT: {{^}}mixed: 32 64 single: 16{{$}}
+
+pub fn mixed_subgroup_widths(out : &mut Tensor<f32, [2], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let mut t = unsafe { Tensor<f32, [2, 32], Memory::SMEM>::uninit() };
+      for sg in 0..2 across subgroups {
+        for l in 0..32 across lanes {
+          t[sg][l] = (sg + 1) as f32;
+        }
+      }
+      for sg in 0..2 across subgroups(1) {
+        let s = lanes::sum(&t[sg], 32);
+        for l in 0..32 across lanes {
+          if l == 0 {
+            out[sg] = s;
+          }
+        }
+      }
+    }
+  }
+  return;
+}
+
+pub fn single_subgroup_indexed_and_literal_row(out : &mut Tensor<f32, [2], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let mut t = unsafe { Tensor<f32, [2, 16], Memory::SMEM>::uninit() };
+      for sg in 0..1 across subgroups {
+        for l in 0..32 across lanes {
+          if l < 16 {
+            t[sg][l] = (sg + 1) as f32;
+          }
+        }
+      }
+      for sg in 0..1 across subgroups {
+        let s = lanes::sum(&t[0], 16);
+        for l in 0..32 across lanes {
+          if l == 0 {
+            out[sg] = s;
+          }
+        }
+      }
+    }
+  }
+  return;
+}
+
+fn main() -> i32 {
+  let mut m = transfer(Tensor<f32, [2]>::fill(0.0), Memory::HBM);
+  mixed_subgroup_widths(&mut m);
+  let hm = transfer(m, Memory::CPU_DRAM);
+
+  let mut s = transfer(Tensor<f32, [2]>::fill(0.0), Memory::HBM);
+  single_subgroup_indexed_and_literal_row(&mut s);
+  let hs = transfer(s, Memory::CPU_DRAM);
+
+  println!("mixed: {} {} single: {}", hm[0] as i32, hm[1] as i32, hs[0] as i32);
+  return 0;
+}

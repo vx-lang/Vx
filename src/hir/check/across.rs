@@ -223,8 +223,8 @@ impl crate::hir::TypeChecker<'_> {
                 env: self.env,
                 instances: &self.mono.functions,
                 callees: None,
-                lane_sizes: self.lane_reductions.clone(),
-                lane_copies_out: self.lane_copies_out.clone(),
+                lane_sizes: self.lane_state.lane_reductions.clone(),
+                lane_copies_out: self.lane_state.lane_copies_out.clone(),
                 lane_calls: Vec::new(),
                 lane_matmuls: HashSet::new(),
                 read_only,
@@ -237,7 +237,7 @@ impl crate::hir::TypeChecker<'_> {
             walk.lane_reductions(body);
             (walk.errors, std::mem::take(&mut walk.register_tiles))
         };
-        self.block_register_tiles = register_tiles;
+        self.lane_state.block_register_tiles = register_tiles;
         // The proof of an outer loop also walks the inner loops, so one place can come twice.
         let mut seen = HashSet::new();
         errors.retain(|(_, at)| seen.insert((at.line, at.column)));
@@ -253,19 +253,6 @@ impl crate::hir::TypeChecker<'_> {
 
 /// The names that a `let`, a loop, a closure or a `match` arm in `stmts` binds, at any depth.
 fn bound_names(stmts: &[Statement]) -> HashSet<String> {
-    fn pattern(p: &crate::syntax::expr::Pattern, out: &mut HashSet<String>) {
-        match p {
-            crate::syntax::expr::Pattern::Identifier(n, _) => {
-                out.insert(n.as_ref().to_string());
-            }
-            crate::syntax::expr::Pattern::EnumVariant {
-                payload: Some(ps), ..
-            } => {
-                ps.iter().for_each(|p| pattern(p, out));
-            }
-            _ => {}
-        }
-    }
     // The names that the statements of one block bind, and the statements of its loops. It does
     // not look into expressions: `visit_exprs` below reaches each nested block once.
     fn statements(stmts: &[Statement], out: &mut HashSet<String>) {
@@ -293,7 +280,9 @@ fn bound_names(stmts: &[Statement]) -> HashSet<String> {
             }
         }
         Expr::Match(m) => m.arms.iter().for_each(|a| {
-            pattern(&a.pattern, &mut out);
+            let mut pat = Vec::new();
+            crate::hir::check::control::pattern_names(&a.pattern, &mut pat);
+            out.extend(pat.into_iter().map(|n| n.as_ref().to_string()));
             statements(&a.body, &mut out);
         }),
         Expr::UnsafeBlock(b) => statements(&b.stmts, &mut out),
@@ -799,19 +788,11 @@ impl<'g, 'p> Walk<'g, 'p> {
             Expr::If(i) => {
                 self.expr(&i.cond, ctx);
                 if Self::stretch_level(ctx) {
-                    let branches = || std::iter::once(&i.then_block).chain(&i.else_block);
-                    let around = branches().flatten().any(across_lanes::holds_across);
-                    // An `if` that cannot jump lets every lane get to the barrier.
-                    let mut jumps = false;
-                    for b in branches() {
-                        across_lanes::visit_stmts(b, &mut |s| {
-                            jumps |= matches!(
-                                s,
-                                Statement::Break(_) | Statement::Continue(_) | Statement::Return(_)
-                            );
-                        });
+                    let mut branches: Vec<&[Statement]> = vec![&i.then_block];
+                    if let Some(b) = &i.else_block {
+                        branches.push(b);
                     }
-                    if around || (ctx.strict_ifs && jumps) {
+                    if across_lanes::branch_needs_uniform(&branches, ctx.strict_ifs) {
                         self.uniform_around(&i.cond, "this condition", ctx);
                     }
                 }
@@ -823,9 +804,35 @@ impl<'g, 'p> Walk<'g, 'p> {
             }
             Expr::Match(m) => {
                 self.expr(&m.expr, ctx);
+                let uniform_scrutinee = Self::stretch_level(ctx)
+                    && across_lanes::not_uniform(&m.expr, &|n| Self::is_uniform(ctx, n), &|n| {
+                        Self::is_fixed(ctx, n)
+                    })
+                    .is_none();
+                if Self::stretch_level(ctx) {
+                    let branches: Vec<&[Statement]> =
+                        m.arms.iter().map(|a| a.body.as_slice()).collect();
+                    if across_lanes::branch_needs_uniform(&branches, ctx.strict_ifs) {
+                        self.uniform_around(&m.expr, "the value of this `match`", ctx);
+                    }
+                }
                 let inner = Self::inner(ctx);
                 for arm in &m.arms {
-                    self.stmts(&arm.body, &inner);
+                    let mut arm_ctx = inner.clone();
+                    let mut bound = Vec::new();
+                    crate::hir::check::control::pattern_names(&arm.pattern, &mut bound);
+                    for sym in bound {
+                        let name = sym.as_ref().to_string();
+                        if uniform_scrutinee {
+                            arm_ctx.uniform.insert(name.clone());
+                        } else {
+                            arm_ctx.uniform.remove(&name);
+                        }
+                        if let Some(r) = arm_ctx.region.as_mut() {
+                            r.locals.insert(name);
+                        }
+                    }
+                    self.stmts(&arm.body, &arm_ctx);
                 }
             }
             Expr::UnsafeBlock(b) => {

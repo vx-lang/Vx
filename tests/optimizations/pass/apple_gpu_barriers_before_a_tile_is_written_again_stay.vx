@@ -1,0 +1,146 @@
+//===- apple_gpu_barriers_before_a_tile_is_written_again_stay.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// In each kernel below, the 32 lanes of a subgroup read a tile in shared memory, and later write
+// it. A slow lane must read the old values, so a barrier (`simdgroup_barrier`) must stay between
+// the read and the write. On the Apple GPU, the compiler removes a barrier only when no lane needs
+// it.
+//
+// RUN: vxc %s --host default --machine fleet/m4-uma.vx --emit-msl -o %t.metal
+// RUN: FileCheck %s --check-prefix=MSL --input-file=%t.metal
+// RUN: vxc %s --legacy-codegen --host default --machine fleet/m4-uma.vx --emit-msl -o %t.ast.metal
+// RUN: FileCheck %s --check-prefix=MSL --input-file=%t.ast.metal
+// RUN: vxc %s --host default --machine fleet/m4-uma.vx --run 2>&1 | FileCheck %s --check-prefix=OUT --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen --host default --machine fleet/m4-uma.vx --run 2>&1 | FileCheck %s --check-prefix=OUT --implicit-check-not=Error
+//
+// MSL-LABEL: kernel void read_before_an_if(
+// MSL: = ([[IF_MID:vx_npu_kernel_[0-9]+_smem_[0-9]+]] + {{.*}})[0];
+// MSL: simdgroup_multiply_accumulate(vx_sums0[
+// MSL-NOT: simdgroup_store(
+// MSL: simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+// MSL: simdgroup_store(vx_sums0[{{.*}}], [[IF_MID]] +
+//
+// MSL-LABEL: kernel void read_in_the_pass_before(
+// MSL: simdgroup_multiply_accumulate(vx_sums0[
+// MSL-NOT: simdgroup_store(
+// MSL: simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+// MSL: simdgroup_store(vx_sums0[{{.*}}], [[LOOP_MID:vx_npu_kernel_[0-9]+_smem_[0-9]+]] +
+// MSL: = ([[LOOP_MID]] + {{.*}})[0];
+//
+// MSL-LABEL: kernel void scales_written_after_scale_rows(
+// MSL: const float s = [[SCALE:vx_npu_kernel_[0-9]+_smem_[0-9]+]][
+// MSL-NOT: [[SCALE]]
+// MSL: simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+// MSL: ([[SCALE]] + {{.*}})[0] =
+//
+// OUT: {{^}}loop: 25 25 if: 10 10 scale: 18000 18000{{$}}
+
+// Each pass of the `k` loop reads `mid` last, and the next pass writes `mid`.
+pub fn read_in_the_pass_before(out : &mut Tensor<f32, [8, 16], Memory::HBM>, n : i32) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let mut sa = unsafe { Tensor<f32, [2, 8, 8], Memory::SMEM>::uninit() };
+      let mut mid = unsafe { Tensor<f32, [2, 8, 8], Memory::SMEM>::uninit() };
+      let mut acc = unsafe { Tensor<f32, [2, 8, 8], Memory::REG>::uninit() };
+      for sg in 0..2 across subgroups {
+        for l in 0..32 across lanes {
+          if l < 8 {
+            for c in 0..8 {
+              sa[sg][l][c] = 1.0;
+            }
+          }
+        }
+        lanes::fill(&mut acc[sg], 1.0);
+        for k in 0..n {
+          acc[sg] = acc[sg] + sa[sg] @ sa[sg];
+          lanes::copy(&mut mid[sg], &acc[sg], [0, 0]);
+          lanes::fill(&mut acc[sg], mid[sg][0][0]);
+        }
+        lanes::copy(out, &acc[sg], [0, sg * 8]);
+      }
+    }
+  }
+  return;
+}
+
+// The lanes read `mid` before the `if`, and write `mid` in the `if`.
+pub fn read_before_an_if(out : &mut Tensor<f32, [8, 16], Memory::HBM>, n : i32) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let mut sa = unsafe { Tensor<f32, [2, 8, 8], Memory::SMEM>::uninit() };
+      let mut mid = unsafe { Tensor<f32, [2, 8, 8], Memory::SMEM>::uninit() };
+      let mut acc = unsafe { Tensor<f32, [2, 8, 8], Memory::REG>::uninit() };
+      for sg in 0..2 across subgroups {
+        for l in 0..32 across lanes {
+          if l < 8 {
+            for c in 0..8 {
+              sa[sg][l][c] = 1.0;
+              mid[sg][l][c] = 2.0;
+            }
+          }
+        }
+        lanes::fill(&mut acc[sg], mid[sg][0][0]);
+        if n > 0 {
+          acc[sg] = acc[sg] + sa[sg] @ sa[sg];
+          lanes::copy(&mut mid[sg], &acc[sg], [0, 0]);
+        }
+        lanes::copy(out, &acc[sg], [0, sg * 8]);
+      }
+    }
+  }
+  return;
+}
+
+// `lanes::scale_rows` reads `scale`, and the next lane loop writes `scale`.
+pub fn scales_written_after_scale_rows(out : &mut Tensor<f32, [8, 16], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let mut sa = unsafe { Tensor<f32, [2, 8, 8], Memory::SMEM>::uninit() };
+      let mut scale = unsafe { Tensor<f32, [2, 8], Memory::SMEM>::uninit() };
+      let mut acc = unsafe { Tensor<f32, [2, 8, 8], Memory::REG>::uninit() };
+      for sg in 0..2 across subgroups {
+        lanes::fill(&mut acc[sg], 1.0);
+        for l in 0..32 across lanes {
+          if l < 8 {
+            scale[sg][l] = 2.0;
+            for c in 0..8 {
+              sa[sg][l][c] = 1.0;
+            }
+          }
+        }
+        acc[sg] = acc[sg] + sa[sg] @ sa[sg];
+        lanes::scale_rows(&mut acc[sg], &scale[sg]);
+        for l in 0..32 across lanes {
+          if l < 8 {
+            scale[sg][l] = 1000.0;
+          }
+        }
+        lanes::scale_rows(&mut acc[sg], &scale[sg]);
+        lanes::copy(out, &acc[sg], [0, sg * 8]);
+      }
+    }
+  }
+  return;
+}
+
+fn main() -> i32 {
+  let mut loop_out = transfer(Tensor<f32, [8, 16]>::fill(0.0), Memory::HBM);
+  read_in_the_pass_before(&mut loop_out, 3);
+  let h_loop = transfer(loop_out, Memory::CPU_DRAM);
+
+  let mut if_out = transfer(Tensor<f32, [8, 16]>::fill(0.0), Memory::HBM);
+  read_before_an_if(&mut if_out, 1);
+  let h_if = transfer(if_out, Memory::CPU_DRAM);
+
+  let mut scale_out = transfer(Tensor<f32, [8, 16]>::fill(0.0), Memory::HBM);
+  scales_written_after_scale_rows(&mut scale_out);
+  let h_scale = transfer(scale_out, Memory::CPU_DRAM);
+
+  // 1 + 3 * 8 = 25, 2 + 8 = 10 and (1 + 8) * 2 * 1000 = 18000.
+  println!("loop: {} {} if: {} {} scale: {} {}", h_loop[0][0] as i32, h_loop[7][15] as i32, h_if[0][0] as i32, h_if[7][15] as i32, h_scale[0][0] as i32, h_scale[7][15] as i32);
+  return 0;
+}

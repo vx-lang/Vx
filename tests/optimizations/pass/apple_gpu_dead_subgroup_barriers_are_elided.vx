@@ -10,11 +10,13 @@
 // (`threadgroup_barrier`) follows and no two lanes need an order before that:
 // - `private_writes_before_a_block_barrier`: between the two barriers, each lane touches only its
 //   own registers and device memory that no lane writes.
+// - `copy_followed_by_schedule_barrier_before_block_barrier`: only `lanes::schedule_barrier()`
+//   appears between a register `lanes::copy` and the block barrier.
 // - `writes_to_a_tile_that_no_lane_read`: since the barrier before, the lanes only read shared
 //   memory. Before the block barrier, they write only a shared tile that they did not read.
 //
 // A barrier stays when one lane reads what another lane wrote before it, or when one lane writes
-// what another lane read before it. The barrier before a `lanes::copy` to device memory stays too.
+// what another lane read before it.
 //
 // `--implicit-check-not` makes the test fail for each `simdgroup_barrier` that no line below names.
 //
@@ -25,6 +27,14 @@
 // RUN: vxc %s --host default --machine fleet/m4-uma.vx --run 2>&1 | FileCheck %s --check-prefix=OUT --implicit-check-not=Error
 // RUN: vxc %s --legacy-codegen --host default --machine fleet/m4-uma.vx --run 2>&1 | FileCheck %s --check-prefix=OUT --implicit-check-not=Error
 //
+// MSL-LABEL: kernel void copy_followed_by_schedule_barrier_before_block_barrier(
+// MSL: threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+// MSL: simdgroup_multiply_accumulate(vx_sums0[
+// MSL: simdgroup_store(vx_sums0[
+// MSL: simdgroup_barrier(mem_flags::mem_none);
+// MSL: threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+// MSL: return;
+//
 // MSL-LABEL: kernel void private_writes_before_a_block_barrier(
 // MSL: threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 // MSL: simdgroup_multiply_accumulate(vx_sums0[
@@ -32,7 +42,6 @@
 // MSL: threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 // MSL: threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 // MSL: simdgroup_multiply_accumulate(vx_sums0[
-// MSL: simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 // MSL: simdgroup_store(vx_sums0[
 // MSL: threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 // MSL: return;
@@ -65,7 +74,44 @@
 // MSL: threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 // MSL: return;
 //
-// OUT: {{^}}private: 40 40 not read: 0 31 write after read: 2 32 read after write: 1 0{{$}}
+// OUT: {{^}}private: 32 32 not read: 0 31 copy sched: 8 8 write after read: 2 32 read after write: 1 0{{$}}
+
+pub fn copy_followed_by_schedule_barrier_before_block_barrier(out : &mut Tensor<f32, [8, 16], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let mut sa = unsafe { Tensor<f16, [2, 8, 8], Memory::SMEM>::uninit() };
+      let mut sb = unsafe { Tensor<f16, [2, 8, 8], Memory::SMEM>::uninit() };
+      let mut mid = unsafe { Tensor<f32, [8, 16], Memory::SMEM>::uninit() };
+      let mut acc = unsafe { Tensor<f32, [2, 8, 8], Memory::REG>::uninit() };
+      for sg in 0..2 across subgroups {
+        lanes::fill(&mut acc[sg], 0.0);
+        for l in 0..32 across lanes {
+          if l < 8 {
+            for k in 0..8 {
+              sa[sg][l][k] = 1.0 as f16;
+              sb[sg][l][k] = 1.0 as f16;
+            }
+          }
+        }
+      }
+      for sg in 0..2 across subgroups {
+        acc[sg] = acc[sg] + (sa[sg] as f32) @ (sb[sg] as f32);
+        lanes::copy(&mut mid, &acc[sg], [0, sg * 8]);
+        lanes::schedule_barrier();
+      }
+      for sg in 0..2 across subgroups {
+        for l in 0..32 across lanes {
+          if l < 8 {
+            for c in 0..8 {
+              out[l][sg * 8 + c] = mid[l][sg * 8 + c];
+            }
+          }
+        }
+      }
+    }
+  }
+  return;
+}
 
 pub fn private_writes_before_a_block_barrier(out : &mut Tensor<f32, [8, 16], Memory::HBM>, x : &Tensor<f16, [64], Memory::HBM>) -> void {
   spawn on(Topology::Device) {
@@ -73,7 +119,7 @@ pub fn private_writes_before_a_block_barrier(out : &mut Tensor<f32, [8, 16], Mem
       let mut sa = unsafe { Tensor<f16, [2, 8, 8], Memory::SMEM>::uninit() };
       let mut sb = unsafe { Tensor<f16, [2, 8, 8], Memory::SMEM>::uninit() };
       let mut stage = unsafe { Tensor<f16, [2, 32], Memory::SMEM>::uninit() };
-      let mut acc = unsafe { Tensor<f32, [2, 8, 8], Memory::SMEM>::uninit() };
+      let mut acc = unsafe { Tensor<f32, [2, 8, 8], Memory::REG>::uninit() };
       for sg in 0..2 across subgroups {
         lanes::fill(&mut acc[sg], 0.0);
         for l in 0..32 across lanes {
@@ -87,7 +133,9 @@ pub fn private_writes_before_a_block_barrier(out : &mut Tensor<f32, [8, 16], Mem
       }
       for step in 0..2 {
         for sg in 0..2 across subgroups {
-          acc[sg] = acc[sg] + (sa[sg] as f32) @ (sb[sg] as f32);
+          if step > 0 {
+            acc[sg] = acc[sg] + (sa[sg] as f32) @ (sb[sg] as f32);
+          }
           for l in 0..32 across lanes {
             // Only lane `l` uses `stage[sg][l]`, so the compiler keeps it in a register.
             stage[sg][l] = x[sg * 32 + l];
@@ -215,6 +263,10 @@ fn main() -> i32 {
   writes_to_a_tile_that_no_lane_read(&mut out_b, &x32);
   let hb = transfer(out_b, Memory::CPU_DRAM);
 
+  let mut out_c = transfer(Tensor<f32, [8, 16]>::fill(0.0), Memory::HBM);
+  copy_followed_by_schedule_barrier_before_block_barrier(&mut out_c);
+  let hc = transfer(out_c, Memory::CPU_DRAM);
+
   let mut out_after_read = transfer(Tensor<f32, [64]>::fill(0.0), Memory::HBM);
   write_after_read_keeps_its_barrier(&mut out_after_read, &x32);
   let h_after_read = transfer(out_after_read, Memory::CPU_DRAM);
@@ -224,11 +276,13 @@ fn main() -> i32 {
   let h_after_write = transfer(out_after_write, Memory::CPU_DRAM);
 
   println!(
-    "private: {} {} not read: {} {} write after read: {} {} read after write: {} {}",
+    "private: {} {} not read: {} {} copy sched: {} {} write after read: {} {} read after write: {} {}",
     ha[0][0] as i32,
     ha[7][15] as i32,
     hb[29] as i32,
     hb[30] as i32,
+    hc[0][0] as i32,
+    hc[7][15] as i32,
     h_after_read[0] as i32,
     h_after_read[30] as i32,
     h_after_write[0] as i32,

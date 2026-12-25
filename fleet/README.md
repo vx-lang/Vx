@@ -25,7 +25,7 @@ Every SKU declares the **same space names**, so one program text can reference t
 | `HBM` | device-global memory (HBM2e/HBM3/HBM3e) | `device` |
 | `L2` | last-level on-die cache / Infinity Cache | `device` |
 | `SMEM` | per-SM/CU shared memory (scratchpad) | `sm` |
-| `REG` | per-thread registers (NVIDIA files only) | `thread` |
+| `REG` | per-thread registers (NVIDIA and Apple GPU files) | `thread` |
 
 A program that places a tile in `Memory::HBM` therefore means "this SKU's device memory", and the
 capacity check resolves that to whichever number the selected machine file declares. Adding a SKU
