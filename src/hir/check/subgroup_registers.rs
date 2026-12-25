@@ -106,8 +106,8 @@ impl crate::hir::TypeChecker<'_> {
         let mut tiles: HashMap<String, (ElementType, Vec<u64>)> = HashMap::new();
         for placements in self.traffic.memory_placements.values() {
             for p in placements.values() {
-                if let (Some(name), Some(tile)) = (&p.holder, &p.shared_tile) {
-                    tiles.insert(name.clone(), tile.clone());
+                if let (Some(local), Some(tile)) = (p.holder, &p.shared_tile) {
+                    tiles.insert(self.locals[local.0 as usize].name.to_string(), tile.clone());
                 }
             }
         }
@@ -280,9 +280,10 @@ impl crate::hir::TypeChecker<'_> {
         }
         for placements in self.traffic.memory_placements.values_mut() {
             placements.retain(|_, p| {
-                !p.holder
-                    .as_ref()
-                    .is_some_and(|name| registers.contains(name) || in_registers.contains_key(name))
+                !p.holder.is_some_and(|local| {
+                    let name: &str = self.locals[local.0 as usize].name.as_ref();
+                    registers.contains(name) || in_registers.contains_key(name)
+                })
             });
             for p in placements.values_mut() {
                 if let Some(held) = p.held_e6009.take() {

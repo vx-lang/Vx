@@ -2034,8 +2034,10 @@ impl<'a> TypeChecker<'a> {
         self.pointer_facts_move_out(name);
         // A closure runs where it is called, so its moves end no tile here.
         if !self.speculating && self.traffic.closure_depth == 0 {
-            let at = (self.traffic.scope_chain.clone(), self.tasks.task_chain());
-            self.traffic.moved_out.push((name.to_string(), at.0, at.1));
+            if let Some(local) = self.local_of(name) {
+                let at = (self.traffic.scope_chain.clone(), self.tasks.task_chain());
+                self.traffic.moved_out.push((local, at.0, at.1));
+            }
         }
         if let Some(moved) = self.borrow.moved_vars.get_mut(scope) {
             insert_shared(moved, name);

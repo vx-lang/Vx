@@ -1007,11 +1007,17 @@ impl<'a> TypeChecker<'a> {
         self.errors.at = prev_statement_span;
     }
 
-    /// The tiles of the value of `let name`. A tensor that the initializer moved, as in
-    /// `let b = id(a)`, is gone before them.
-    fn place_for_let(&mut self, name: &str, ty: &Type, context: &str, span: &Span) {
+    /// The tiles of the value of a `let`, held by its local `holder`. A tensor that the
+    /// initializer moved, as in `let b = id(a)`, is gone before them.
+    fn place_for_let(
+        &mut self,
+        holder: crate::syntax::LocalId,
+        ty: &Type,
+        context: &str,
+        span: &Span,
+    ) {
         self.end_moved_tiles();
-        let prev = self.traffic.tile_holder.replace(name.to_string());
+        let prev = self.traffic.tile_holder.replace(holder);
         self.check_type_placement(ty, context, span);
         self.traffic.tile_holder = prev;
     }
@@ -1077,7 +1083,7 @@ impl<'a> TypeChecker<'a> {
         self.let_closure = matches!(&*expr, Expr::Closure(_)).then_some(*span);
         let prev_holder = self.traffic.tile_holder.take();
         if matches!(&*expr, Expr::Transfer(_)) {
-            self.traffic.tile_holder = Some(name.to_string());
+            self.traffic.tile_holder = Some(declared);
         }
         // The parser's `let` for the sum in `let r = (v + w)[1]` holds what was the base of an
         // index. Reading an index does not move its base, so `v` and `w` stay usable.
@@ -1165,7 +1171,7 @@ impl<'a> TypeChecker<'a> {
             }
             // Capacity: a placed tensor annotation must fit its memory space.
             if !memory_already_recorded {
-                self.place_for_let(name, ann, &context, span);
+                self.place_for_let(declared, ann, &context, span);
             }
             self.shadow_borrows(name);
             let local = self.local_of_binder(local, name, crate::syntax::LocalKind::Let);
@@ -1177,7 +1183,7 @@ impl<'a> TypeChecker<'a> {
             // only in the initializer -- the ordinary spelling -- escaped capacity admission,
             // element-type admission, and the working set.
             if !memory_already_recorded {
-                self.place_for_let(name, &ty, &context, span);
+                self.place_for_let(declared, &ty, &context, span);
             }
             self.shadow_borrows(name);
             // A reference is valid no longer than the variable that holds it. So `alias` in
