@@ -632,7 +632,7 @@ struct Place {
     at: Prov,
     holds: Prov,
     /// The variable whose own memory holds the place, if no pointer is on the way to it.
-    owner: Option<String>,
+    owner: Option<VarKey>,
     /// The place is the whole variable `owner`.
     whole: bool,
 }
@@ -652,9 +652,9 @@ impl Place {
 struct ProvWalk<'a> {
     /// Each variable, parameters too: where its value may point, joined over every value it is
     /// given, and its type when the walk knows it.
-    vars: HashMap<String, (Prov, Option<Type>)>,
+    vars: HashMap<VarKey, (Prov, Option<Type>)>,
     /// The variables whose address the body takes. A call may change them through it.
-    borrowed: HashSet<String>,
+    borrowed: HashSet<VarKey>,
     /// Where each returned value may point, joined.
     returned: Prov,
     saw_return: bool,
@@ -675,9 +675,17 @@ struct ProvWalk<'a> {
 }
 
 /// The variable at the root of `x`, `x.f` and `x[i]`.
-fn root_var(e: &Expr) -> Option<&str> {
+/// A variable of the walk: its name, and its local when the body is numbered. A use with no
+/// local stands for each variable of its name.
+type VarKey = (Symbol, Option<crate::syntax::LocalId>);
+
+fn key_of(id: &crate::syntax::IdentifierExpr) -> VarKey {
+    (id.name.clone(), id.local)
+}
+
+fn root_var(e: &Expr) -> Option<VarKey> {
     match e {
-        Expr::Identifier(id) => Some(id.name.as_ref()),
+        Expr::Identifier(id) => Some(key_of(id)),
         Expr::MemberAccess(m) => root_var(&m.base),
         Expr::IndexAccess(ix) => root_var(&ix.base),
         _ => None,
@@ -706,7 +714,8 @@ impl<'a> ProvWalk<'a> {
         };
         for (slot, (name, ty)) in func.params.iter().enumerate() {
             let v = walk.param_value(slot, ty);
-            walk.vars.insert(name.to_string(), (v, Some(ty.clone())));
+            let key = (name.clone(), func.param_local(slot));
+            walk.vars.insert(key, (v, Some(ty.clone())));
         }
         walk
     }
@@ -725,9 +734,23 @@ impl<'a> ProvWalk<'a> {
         }
     }
 
-    /// Give the variable `name` the value `v` too.
-    fn assign(&mut self, name: &str, v: Prov, ty: Option<Type>) {
-        match self.vars.get_mut(name) {
+    /// Give the variable `key` the value `v` too. A write with no local may be to each variable
+    /// of its name, so each of them gets `v`.
+    fn assign(&mut self, key: VarKey, v: Prov, ty: Option<Type>) {
+        if key.1.is_none() {
+            let of_the_name: Vec<VarKey> = (self.vars.keys())
+                .filter(|(name, local)| *name == key.0 && local.is_some())
+                .cloned()
+                .collect();
+            for other in of_the_name {
+                self.assign_one(other, v, None);
+            }
+        }
+        self.assign_one(key, v, ty);
+    }
+
+    fn assign_one(&mut self, key: VarKey, v: Prov, ty: Option<Type>) {
+        match self.vars.get_mut(&key) {
             Some(entry) => {
                 if entry.0.join(v) != entry.0 {
                     entry.0 = entry.0.join(v);
@@ -739,16 +762,26 @@ impl<'a> ProvWalk<'a> {
                 }
             }
             None => {
-                self.vars.insert(name.to_string(), (v, ty));
+                self.vars.insert(key, (v, ty));
                 self.changed = true;
             }
         }
     }
 
-    fn var(&self, name: &str) -> Option<(Prov, Option<Type>)> {
-        let (v, ty) = self.vars.get(name)?.clone();
+    /// The value of the variable `key`. A use with no local joins each variable of its name, and
+    /// a variable with a local also gets what a write with no local gave its name.
+    fn var(&self, key: &VarKey) -> Option<(Prov, Option<Type>)> {
+        let may_be = |(name, local): &VarKey| {
+            *name == key.0 && (key.1.is_none() || local.is_none() || *local == key.1)
+        };
+        let mut found = (self.vars.iter()).filter(|(k, _)| may_be(k));
+        let (_, first) = found.next()?;
+        let (v, ty) = found.fold(first.clone(), |(v, ty), (_, (w, t))| {
+            (v.join(*w), ty.or(t.clone()))
+        });
         // A call or a store through a pointer may have changed a variable whose address was taken.
-        if self.stores && self.borrowed.contains(name) && !ty.as_ref().is_some_and(holds_nothing) {
+        let borrowed = self.borrowed.iter().any(may_be);
+        if self.stores && borrowed && !ty.as_ref().is_some_and(holds_nothing) {
             return Some((Prov::ANY, ty));
         }
         Some((v, ty))
@@ -761,10 +794,9 @@ impl<'a> ProvWalk<'a> {
             return;
         };
         let is_ref = self
-            .vars
-            .get(root)
+            .var(&root)
             .is_some_and(|(_, ty)| ty.as_ref().is_some_and(type_is_ref));
-        if !is_ref && self.borrowed.insert(root.to_string()) {
+        if !is_ref && self.borrowed.insert(root) {
             self.changed = true;
         }
     }
@@ -833,11 +865,11 @@ impl<'a> ProvWalk<'a> {
     fn place(&mut self, e: &Expr) -> Option<(Place, Option<Type>)> {
         match e {
             Expr::Identifier(id) => {
-                let (holds, ty) = self.var(id.name.as_ref())?;
+                let (holds, ty) = self.var(&key_of(id))?;
                 let place = Place {
                     at: Prov::LOCAL,
                     holds,
-                    owner: Some(id.name.to_string()),
+                    owner: Some(key_of(id)),
                     whole: true,
                 };
                 Some((place, ty))
@@ -900,7 +932,7 @@ impl<'a> ProvWalk<'a> {
             | Expr::MemorySpace(_)
             | Expr::Topology(_)
             | Expr::TransferPredicate(_) => (Prov::NONE, None),
-            Expr::Identifier(id) => match self.var(id.name.as_ref()) {
+            Expr::Identifier(id) => match self.var(&key_of(id)) {
                 Some(v) => v,
                 None if matches!(id.name.as_ref(), "true" | "false") => (Prov::NONE, bool_ty),
                 None => (Prov::ANY, None),
@@ -1048,7 +1080,7 @@ impl<'a> ProvWalk<'a> {
 
     fn bind(&mut self, pattern: &Pattern, v: Prov) {
         match pattern {
-            Pattern::Identifier(name, _) => self.assign(name.as_ref(), v, None),
+            Pattern::Identifier(name, local) => self.assign((name.clone(), *local), v, None),
             Pattern::EnumVariant {
                 payload: Some(parts),
                 ..
@@ -1076,8 +1108,8 @@ impl<'a> ProvWalk<'a> {
             Some(i) if name.ends_with('>') => &name[..i],
             _ => name,
         };
-        // A variable of the same name, a closure, hides the function.
-        let hidden = self.vars.contains_key(name);
+        // A variable of the same name, a closure, hides the function. A call holds no local.
+        let hidden = self.vars.keys().any(|(n, _)| n.as_ref() == name);
         let not_kept = if hidden { 0 } else { (self.not_kept)(name) };
         // The function may store what it is given where a parameter reaches, through an argument
         // that lets it write there. It stores no argument that it says `!keeps` for.
@@ -1150,7 +1182,7 @@ impl<'a> ProvWalk<'a> {
         match stmt {
             Statement::LetDecl(l) => {
                 let (v, ty) = self.value(&l.expr);
-                self.assign(l.name.as_ref(), v, l.ty_ann.clone().or(ty));
+                self.assign((l.name.clone(), l.local), v, l.ty_ann.clone().or(ty));
             }
             Statement::Return(r) => {
                 if let Some(e) = &r.expr {
@@ -1165,7 +1197,7 @@ impl<'a> ProvWalk<'a> {
                 let (v, _) = self.value(&f.iterable);
                 // The loop calls `next` on the iterator, which may store what it holds.
                 self.store_somewhere(v);
-                self.assign(&f.iter, Prov::ANY, None);
+                self.assign((f.iter.as_str().into(), f.local), Prov::ANY, None);
                 self.join_all(&f.invariants);
                 self.walk_block(&f.body);
             }
@@ -1195,10 +1227,10 @@ impl<'a> ProvWalk<'a> {
         match self.place(lhs) {
             Some((
                 Place {
-                    owner: Some(name), ..
+                    owner: Some(key), ..
                 },
                 _,
-            )) => self.assign(&name, v, None),
+            )) => self.assign(key, v, None),
             _ => self.store_somewhere(v),
         }
     }
