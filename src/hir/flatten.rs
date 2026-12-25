@@ -547,7 +547,15 @@ struct TaskBody {
 /// Lookups return `Some(None)` for untyped inner bindings so callers do not fall through to outer ones.
 #[derive(Default)]
 struct InferLocals {
-    entries: Vec<(Symbol, Option<LoweredTy>, Option<Type>)>,
+    entries: Vec<InferLocal>,
+}
+
+/// A variable that a `let` or a pattern declares in the expression whose type is inferred.
+struct InferLocal {
+    name: Symbol,
+    local: Option<LocalId>,
+    lowered: Option<LoweredTy>,
+    ast: Option<Type>,
 }
 
 impl InferLocals {
@@ -559,30 +567,42 @@ impl InferLocals {
         self.entries.truncate(mark);
     }
 
-    fn push(&mut self, name: Symbol, lowered: Option<LoweredTy>, ast: Option<Type>) {
-        self.entries.push((name, lowered, ast));
+    fn push(
+        &mut self,
+        name: Symbol,
+        local: Option<LocalId>,
+        lowered: Option<LoweredTy>,
+        ast: Option<Type>,
+    ) {
+        self.entries.push(InferLocal {
+            name,
+            local,
+            lowered,
+            ast,
+        });
     }
 
-    fn lookup_lowered(&self, name: &Symbol) -> Option<Option<&LoweredTy>> {
-        self.entries
-            .iter()
-            .rev()
-            .find(|(n, _, _)| n == name)
-            .map(|(_, ty, _)| ty.as_ref())
+    /// The variable that a use of `name` with the local `local` names. A use with a local finds
+    /// that local. A use with no local finds the nearest variable of its name.
+    fn find(&self, name: &Symbol, local: Option<LocalId>) -> Option<&InferLocal> {
+        (self.entries.iter().rev()).find(|e| match local {
+            Some(_) => e.local == local,
+            None => &e.name == name,
+        })
     }
 
-    fn lookup_ast(&self, name: &Symbol) -> Option<Option<&Type>> {
-        self.entries
-            .iter()
-            .rev()
-            .find(|(n, _, _)| n == name)
-            .map(|(_, _, ty)| ty.as_ref())
+    fn lookup_lowered(&self, name: &Symbol, local: Option<LocalId>) -> Option<Option<&LoweredTy>> {
+        self.find(name, local).map(|e| e.lowered.as_ref())
+    }
+
+    fn lookup_ast(&self, name: &Symbol, local: Option<LocalId>) -> Option<Option<&Type>> {
+        self.find(name, local).map(|e| e.ast.as_ref())
     }
 }
 
 fn push_unknown_pattern_bindings(pat: &crate::syntax::Pattern, locals: &mut InferLocals) {
     match pat {
-        crate::syntax::Pattern::Identifier(n, _) => locals.push(n.clone(), None, None),
+        crate::syntax::Pattern::Identifier(n, l) => locals.push(n.clone(), *l, None, None),
         crate::syntax::Pattern::EnumVariant {
             payload: Some(pats),
             ..
@@ -1626,8 +1646,9 @@ impl<'r> Lowerer<'r> {
         self.ast_types.get(&self.local_of(id)?)
     }
 
-    fn ast_type_named(&self, name: &Symbol) -> Option<&Type> {
-        self.ast_types.get(self.names.get(name)?)
+    /// The type of the local that a call of a local calls.
+    fn ast_type_of_call(&self, fc: &crate::syntax::FunctionCallExpr) -> Option<&Type> {
+        self.ast_types.get(&fc.local?)
     }
 
     /// `starts_lifetime`: a struct's slot starts its lifetime here, for a `let` the checker ends.
@@ -2822,7 +2843,7 @@ impl<'r> Lowerer<'r> {
                 Some(LoweredTy::Scalar(ElementType::Bool))
             }
             Expr::Identifier(id) => {
-                if let Some(ty) = locals.lookup_lowered(&id.name) {
+                if let Some(ty) = locals.lookup_lowered(&id.name, id.local) {
                     return ty.cloned();
                 }
                 match self.binding_of(id)? {
@@ -2903,6 +2924,9 @@ impl<'r> Lowerer<'r> {
                     self.registry.fn_sigs.contains_key("splat"),
                 ) {
                     return self.lower_ty_synth(&Type::Simd(elem.clone(), lanes));
+                }
+                if fc.local.is_some() {
+                    return None;
                 }
                 let ret_ty = self.registry.fn_sigs.get(&fc.name)?.ret_ty.clone();
                 self.lower_ty_synth(&ret_ty)
@@ -2988,7 +3012,7 @@ impl<'r> Lowerer<'r> {
                         .infer_expr_ty_in(&l.expr, locals)
                         .or_else(|| ast_ty.as_ref().and_then(|t| self.lower_ty_synth(t))),
                 };
-                locals.push(l.name.clone(), lty, ast_ty);
+                locals.push(l.name.clone(), l.local, lty, ast_ty);
             }
         }
     }
@@ -3005,8 +3029,8 @@ impl<'r> Lowerer<'r> {
             crate::syntax::Pattern::Wildcard
             | crate::syntax::Pattern::Literal(_)
             | crate::syntax::Pattern::EnumVariant { payload: None, .. } => {}
-            crate::syntax::Pattern::Identifier(n, _) => {
-                locals.push(n.clone(), subj_lty.cloned(), subj_ast.cloned());
+            crate::syntax::Pattern::Identifier(n, l) => {
+                locals.push(n.clone(), *l, subj_lty.cloned(), subj_ast.cloned());
             }
             crate::syntax::Pattern::EnumVariant {
                 enum_name,
@@ -3032,7 +3056,7 @@ impl<'r> Lowerer<'r> {
                     )
                 })();
                 for (idx, pat) in pats.iter().enumerate() {
-                    let crate::syntax::Pattern::Identifier(n, _) = pat else {
+                    let crate::syntax::Pattern::Identifier(n, l) = pat else {
                         push_unknown_pattern_bindings(pat, locals);
                         continue;
                     };
@@ -3060,7 +3084,7 @@ impl<'r> Lowerer<'r> {
                         let lty = raw_ast.as_ref().and_then(|ty| self.lower_ty_synth(ty));
                         (lty, raw_ast)
                     };
-                    locals.push(n.clone(), payload_lty, payload_ast);
+                    locals.push(n.clone(), *l, payload_lty, payload_ast);
                 }
             }
         }
@@ -3120,7 +3144,7 @@ impl<'r> Lowerer<'r> {
                     .ty_ann
                     .clone()
                     .or_else(|| self.infer_ast_type_in(&l.expr, locals));
-                locals.push(l.name.clone(), None, ty);
+                locals.push(l.name.clone(), l.local, None, ty);
             }
         }
     }
@@ -3153,7 +3177,7 @@ impl<'r> Lowerer<'r> {
     fn infer_ast_type_in(&self, e: &Expr, locals: &mut InferLocals) -> Option<Type> {
         match e {
             Expr::Identifier(id) => {
-                if let Some(ty) = locals.lookup_ast(&id.name) {
+                if let Some(ty) = locals.lookup_ast(&id.name, id.local) {
                     return ty.cloned();
                 }
                 self.ast_type_of(id).cloned()
@@ -3271,23 +3295,20 @@ impl<'r> Lowerer<'r> {
             {
                 fc.type_args.as_ref().and_then(|a| a.first()).cloned()
             }
-            Expr::FunctionCall(fc) => self
-                .registry
-                .fn_sigs
-                .get(fc.name.as_ref())
-                .map(|s| s.ret_ty.clone())
-                .or_else(|| {
-                    let ty = match locals.lookup_ast(&fc.name) {
-                        Some(t) => t?,
-                        None => self.ast_type_named(&fc.name)?,
-                    };
-                    match ty {
-                        Type::Function(_, ret, _) | Type::Closure(_, ret) => {
-                            Some(ret.as_ref().clone())
-                        }
-                        _ => None,
-                    }
-                }),
+            // A call of a local, a function pointer or a closure, hides a function of its name.
+            Expr::FunctionCall(fc) => {
+                let Some(local) = fc.local else {
+                    return (self.registry.fn_sigs.get(fc.name.as_ref())).map(|s| s.ret_ty.clone());
+                };
+                let ty = match locals.lookup_ast(&fc.name, fc.local) {
+                    Some(t) => t?,
+                    None => self.ast_types.get(&local)?,
+                };
+                match ty {
+                    Type::Function(_, ret, _) | Type::Closure(_, ret) => Some(ret.as_ref().clone()),
+                    _ => None,
+                }
+            }
             _ => None,
         }
     }
@@ -3331,8 +3352,8 @@ impl<'r> Lowerer<'r> {
             crate::syntax::Pattern::Wildcard
             | crate::syntax::Pattern::Literal(_)
             | crate::syntax::Pattern::EnumVariant { payload: None, .. } => {}
-            crate::syntax::Pattern::Identifier(n, _) => {
-                locals.push(n.clone(), None, subj_ast.cloned());
+            crate::syntax::Pattern::Identifier(n, l) => {
+                locals.push(n.clone(), *l, None, subj_ast.cloned());
             }
             crate::syntax::Pattern::EnumVariant {
                 enum_name,
@@ -3358,7 +3379,7 @@ impl<'r> Lowerer<'r> {
                     )
                 })();
                 for (idx, pat) in pats.iter().enumerate() {
-                    let crate::syntax::Pattern::Identifier(n, _) = pat else {
+                    let crate::syntax::Pattern::Identifier(n, l) = pat else {
                         push_unknown_pattern_bindings(pat, locals);
                         continue;
                     };
@@ -3382,7 +3403,7 @@ impl<'r> Lowerer<'r> {
                     } else {
                         raw_ast
                     };
-                    locals.push(n.clone(), None, payload_ast);
+                    locals.push(n.clone(), *l, None, payload_ast);
                 }
             }
         }
@@ -4301,11 +4322,9 @@ impl<'r> Lowerer<'r> {
             return false;
         };
         crate::syntax::is_abort_or_panic(fc)
-            || self
-                .registry
-                .fn_sigs
-                .get(fc.name.as_ref())
-                .is_some_and(|sig| crate::syntax::is_never_ty(&sig.ret_ty))
+            || (fc.local.is_none()
+                && (self.registry.fn_sigs.get(fc.name.as_ref()))
+                    .is_some_and(|sig| crate::syntax::is_never_ty(&sig.ret_ty)))
     }
 
     /// Lower a short-circuit logical op (`a && b`, `a || b`) to the same branch skeleton the AST
@@ -5714,7 +5733,7 @@ impl<'r> Lowerer<'r> {
         let Expr::Identifier(id) = root else {
             return None;
         };
-        let ty = if let Some(lty) = locals.lookup_lowered(&id.name) {
+        let ty = if let Some(lty) = locals.lookup_lowered(&id.name, id.local) {
             lty?.clone()
         } else {
             match self.binding_of(id)? {
@@ -7057,7 +7076,7 @@ impl<'r> Lowerer<'r> {
                 (format!("{name}_call"), Some(env_ptr))
             }
             (None | Some(Type::Function(..)), Expr::Identifier(id))
-                if self.registry.fn_sigs.contains_key(id.name.as_ref()) =>
+                if id.local.is_none() && self.registry.fn_sigs.contains_key(id.name.as_ref()) =>
             {
                 (id.name.to_string(), None)
             }
@@ -7534,7 +7553,7 @@ impl<'r> Lowerer<'r> {
             Binding::Slot {
                 reg,
                 ty: LoweredTy::Aggregate(gid),
-            } if matches!(self.ast_type_named(&fc.name), Some(Type::Closure(..))) => {
+            } if matches!(self.ast_type_of_call(fc), Some(Type::Closure(..))) => {
                 env = Some(self.load_field(reg, &gid, "env")?.reg);
                 self.load_field(reg, &gid, "func")?
             }
@@ -7548,7 +7567,7 @@ impl<'r> Lowerer<'r> {
             }
         };
         let callee_ty = self
-            .ast_type_named(&fc.name)
+            .ast_type_of_call(fc)
             .ok_or(Decline::TypeNotModelled {
                 what: "an indirect callee with no recorded AST type",
             })?
@@ -7832,17 +7851,18 @@ impl<'r> Lowerer<'r> {
         {
             return self.lower_expr(&fc.args[0]);
         }
-        // An indirect call: the callee name is a local holding a function pointer (a fn-pointer
-        // parameter, or a `Closure1`'s loaded `func` field), not a registered function. (#242)
-        // Such a local hides a function of the same name, as it does in the checker.
-        let local_fn = matches!(
-            self.ast_type_named(&fc.name),
-            Some(Type::Function(..) | Type::Closure(..))
-        );
-        if local_fn || !self.registry.fn_sigs.contains_key(fc.name.as_ref()) {
-            if let Some(binding) = self.binding_named(&fc.name).cloned() {
-                return self.lower_indirect_call(fc, binding);
-            }
+        // An indirect call: the call holds the local of its callee, which holds a function
+        // pointer (a fn-pointer parameter, or a `Closure1`'s loaded `func` field). Such a local
+        // hides a function of the same name, as it does in the checker.
+        if let Some(local) = fc.local {
+            let binding = self
+                .scope
+                .get(&local)
+                .cloned()
+                .ok_or(Decline::TypeNotModelled {
+                    what: "a call of a local that has no value here",
+                })?;
+            return self.lower_indirect_call(fc, binding);
         }
         let sig = match self.registry.fn_sigs.get(fc.name.as_ref()) {
             Some(s) => s.clone(),
