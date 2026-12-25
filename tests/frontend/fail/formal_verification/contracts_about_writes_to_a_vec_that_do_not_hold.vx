@@ -43,9 +43,7 @@ ensures v.data[3] == 5i64 {
 fn _a_field_read_through_the_data_field(v : &mut Vec<Point>) -> i32
 requires v.len() > 0i32 && v.data.x == 5i64
 ensures v.data.x == 5i64 {
-  v[0] = Point {
-    x: 7i64
-  };
+  v[0] = Point { x: 7i64 };
   return 0i32;
 }
 

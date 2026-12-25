@@ -133,9 +133,7 @@ fn match_as_a_value(it : &Item) -> i32 {
 }
 
 fn main() -> i32 {
-  let mut it = Item {
-    role: Role::B
-  };
+  let mut it = Item { role: Role::B };
   match it.role {
     Role::A() => {
       println!("local: 1");
@@ -151,14 +149,11 @@ fn main() -> i32 {
   println!("reference: {}", match_through_a_reference(&it));
   println!("copy through a reference: {}", match_a_copy_through_a_reference(&it));
   let mut items = Vec<Item>::new();
-  let _p = items.push(Item {
-    role: Role::B
-  });
+  let _p = items.push(Item { role: Role::B });
   println!("vec element: {} {}", match_a_vec_element(&items), match_a_copy_of_a_vec_element(&items));
   let o = Outer {
-    inner: Item {
-      role: Role::C
-    }, role: Role::B
+    inner: Item { role: Role::C },
+    role: Role::B
   };
   println!("nested: {} {}", code(o.inner.role), code(o.role));
   match o.inner.role {

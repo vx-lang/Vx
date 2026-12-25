@@ -37,46 +37,30 @@ fn take_g(g : G<B>) -> &mut i64 {
   return g.t.r;
 }
 
-// CHECK: Error[E4001] {{.*}}:[[@LINE+10]]:14: `x.b` was moved out of `x` and has no value
+// CHECK: Error[E4001] {{.*}}:[[@LINE+5]]:14: `x.b` was moved out of `x` and has no value
 fn a_borrow_after_the_move() -> void {
   let mut y = 1i64;
-  let x = A {
-    a : 1,
-    b : B {
-      r : &mut y
-    }
-  };
+  let x = A { a : 1, b : B { r : &mut y } };
   let m = take(x.b);
   let p = &x.b;
   *m = 5;
   println!("{} {}", *p.r, x.a);
 }
 
-// CHECK: Error[E4001] {{.*}}:[[@LINE+10]]:18: `x.b` was moved out of `x` and has no value
+// CHECK: Error[E4001] {{.*}}:[[@LINE+5]]:18: `x.b` was moved out of `x` and has no value
 fn a_second_move() -> void {
   let mut y = 1i64;
-  let x = A {
-    a : 1,
-    b : B {
-      r : &mut y
-    }
-  };
+  let x = A { a : 1, b : B { r : &mut y } };
   let m = take(x.b);
   let n = take(x.b);
   *m = 5;
   *n = 6;
 }
 
-// CHECK: Error[E4001] {{.*}}:[[@LINE+11]]:20: `h.g` was moved out of `h` and has no value
+// CHECK: Error[E4001] {{.*}}:[[@LINE+5]]:20: `h.g` was moved out of `h` and has no value
 fn a_generic_struct_that_holds_it() -> void {
   let mut y = 1i64;
-  let h = H {
-    g : G<B> {
-      t : B {
-        r : &mut y
-      }
-    }
-  };
+  let h = H { g : G<B> { t : B { r : &mut y } } };
   let m = take_g(h.g);
   let n = take_g(h.g);
   *m = 5;
@@ -87,12 +71,10 @@ struct O {
   o : Option<&mut i64>,
 }
 
-// CHECK: Error[E4001] {{.*}}:[[@LINE+14]]:19: `x.o` was moved out of `x` and has no value
+// CHECK: Error[E4001] {{.*}}:[[@LINE+12]]:19: `x.o` was moved out of `x` and has no value
 fn a_match_that_binds_a_name() -> void {
   let mut z = 1i64;
-  let x = O {
-    o : Option<&mut i64>::Some(&mut z)
-  };
+  let x = O { o : Option<&mut i64>::Some(&mut z) };
   let m = match x.o {
     Option<&mut i64>::Some(r) => {
       r

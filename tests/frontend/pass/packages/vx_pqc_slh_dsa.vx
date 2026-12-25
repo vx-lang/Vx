@@ -299,11 +299,12 @@ fn main(root : Root) -> i32 {
   let mut input = root.stdin;
   let mut text = Vec<u8>::new();
   let _read = input.read_to_end(&mut text).unwrap();
-  let mut r = Records {
-    text : text, at : 0
-  };
+  let mut r = Records { text : text, at : 0 };
   let mut counts = Counts {
-    passed : Tensor<i64, [18]>::new(), failed : Tensor<i64, [18]>::new(), own_passed : 0, own_failed : 0
+    passed : Tensor<i64, [18]>::new(),
+    failed : Tensor<i64, [18]>::new(),
+    own_passed : 0,
+    own_failed : 0
   };
   while !r.at_end() {
     let kind = r.kind();
@@ -322,9 +323,7 @@ fn main(root : Root) -> i32 {
       // S: a signature, and the hash of the one that NIST gives.
       let set = r.number();
       let test = r.number();
-      let how = Interface {
-        kind : r.number(), hash : r.number()
-      };
+      let how = Interface { kind : r.number(), hash : r.number() };
       let message = r.bytes();
       let ctx = r.bytes();
       let mut addrnd = r.bytes();
@@ -353,9 +352,7 @@ fn main(root : Root) -> i32 {
       // V: a signature to check, and whether it is valid.
       let set = r.number();
       let test = r.number();
-      let how = Interface {
-        kind : r.number(), hash : r.number()
-      };
+      let how = Interface { kind : r.number(), hash : r.number() };
       let message = r.bytes();
       let ctx = r.bytes();
       let pk = r.bytes();

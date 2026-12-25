@@ -33,15 +33,11 @@ fn pair(x : &mut i32) -> (&mut i32, &i32) {
   return (x, x);
 }
 
-// CHECK: Error[E4003] at {{.*}}two_parts_of_one_literal_borrow_one_variable.vx:[[@LINE+5]]:16: Cannot borrow 's' as mutable and as immutable in one tuple.
+// CHECK: Error[E4003] at {{.*}}two_parts_of_one_literal_borrow_one_variable.vx:[[@LINE+3]]:16: Cannot borrow 's' as mutable and as immutable in one tuple.
 fn a_mut_borrow_and_a_borrow_of_a_field() -> void {
-  let mut s = S {
-    t : Tensor<i32, [2048]>::fill(5)
-  };
+  let mut s = S { t : Tensor<i32, [2048]>::fill(5) };
   let (a, b) = (&mut s, &s.t);
-  *a = S {
-    t : Tensor<i32, [2048]>::fill(9)
-  };
+  *a = S { t : Tensor<i32, [2048]>::fill(9) };
   println!("{}", b[0]);
 }
 
@@ -85,18 +81,14 @@ fn a_reference_variable_and_a_mut_borrow() -> void {
 // CHECK: Error[E4003] at {{.*}}two_parts_of_one_literal_borrow_one_variable.vx:[[@LINE+3]]:27: Cannot borrow 't' as mutable and as immutable in one struct literal.
 fn a_struct_literal() -> void {
   let mut t = Tensor<i32, [4]>::fill(1);
-  let r = write_then_read(Pair {
-    a : &mut t, b : &t
-  });
+  let r = write_then_read(Pair { a : &mut t, b : &t });
   println!("{}", r);
 }
 
-// CHECK: Error[E4003] at {{.*}}two_parts_of_one_literal_borrow_one_variable.vx:[[@LINE+6]]:11: Cannot borrow 'x' as mutable and as immutable in one tuple.
+// CHECK: Error[E4003] at {{.*}}two_parts_of_one_literal_borrow_one_variable.vx:[[@LINE+4]]:11: Cannot borrow 'x' as mutable and as immutable in one tuple.
 fn a_struct_that_holds_a_borrow_and_a_mut_borrow() -> void {
   let mut x : i32 = 1;
-  let h = Holder {
-    r : &x
-  };
+  let h = Holder { r : &x };
   let p = (h, &mut x);
   let (g, a) = p;
   *a = 100;

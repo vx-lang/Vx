@@ -102,9 +102,7 @@ struct Formula {
 
 impl Formula {
   fn new() -> Formula {
-    return Formula {
-      clauses : Vec<Vec<i32>>::new()
-    };
+    return Formula { clauses : Vec<Vec<i32>>::new() };
   }
 
   fn add(self : &mut Formula, c : Vec<i32>) -> void {
@@ -150,11 +148,7 @@ impl Formula {
         let mut any = false;
         for k in 0..self.clauses[i].len() {
           let x = self.clauses[i].get(k);
-          let v = if x > 0 {
-            x
-          } else {
-            -x
-          };
+          let v = if x > 0 { x } else { -x };
           let bit_set = ((mask >> (v - 1)) & 1) == 1;
           if (x > 0) == bit_set {
             any = true;
@@ -506,9 +500,7 @@ fn at_most_one_in_parts(f : &mut Formula, n : i32, eager : bool, proofs : &mut P
 }
 
 fn main() -> i32 {
-  let mut proofs = Proofs {
-    checked : 0, valid : 0
-  };
+  let mut proofs = Proofs { checked : 0, valid : 0 };
   let mut empty = Solver::new();
   print!("empty: ");
   show(empty.solve());

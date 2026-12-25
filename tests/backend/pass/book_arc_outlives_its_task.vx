@@ -22,9 +22,7 @@ struct Settings {
 }
 
 fn load(tx : Sender<Arc<Settings>>) -> void {
-  let settings = Arc<Settings>::new(Settings {
-    scale : 10
-  });
+  let settings = Arc<Settings>::new(Settings { scale : 10 });
   // A clone shares the value and adds 1 to the count of owners.
   match tx.send(settings.clone()) {
     Result<void, SendError<Arc<Settings>>>::Ok() => {}

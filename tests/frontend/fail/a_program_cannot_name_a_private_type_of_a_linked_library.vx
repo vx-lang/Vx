@@ -29,18 +29,12 @@ pub fn calm() -> Mood {
 
 fn main() -> i32 {
   // CHECK: Error[E5005] at {{.*}}.vx:[[@LINE+1]]:11: `Hidden` is private to `lib.vx`. Write `pub struct Hidden` there, so that other files can name it
-  let h = Hidden {
-    a : 1
-  };
+  let h = Hidden { a : 1 };
   // CHECK: Error[E5005] at {{.*}}.vx:[[@LINE+1]]:11: `Inside` is `pkg` in `lib.vx` of a library that this program links, so only that library can name it. Write `pub struct Inside` there, so that other packages can name it
-  let i = Inside {
-    b : 2
-  };
+  let i = Inside { b : 2 };
   // CHECK: Error[E5005] at {{.*}}.vx:[[@LINE+1]]:21: `Mood` is private to `lib.vx`. Write `pub enum Mood` there, so that other files can name it
   let _mood = Mood::Calm;
-  let o = Open {
-    c : 4
-  };
+  let o = Open { c : 4 };
   let _color = Color::Red;
   return h.a + i.b + o.c;
 }

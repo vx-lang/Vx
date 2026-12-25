@@ -70,7 +70,9 @@ impl<T> Slice<T> {
   /// the slice is in use.
   pub unsafe fn from_raw_parts(ptr : *const T, len : i32) -> Slice<T> {
     return Slice<T> {
-      ptr : ptr, len : len, borrows : PhantomData<&T> {}
+      ptr : ptr,
+      len : len,
+      borrows : PhantomData<&T> {}
     };
   }
 
@@ -92,7 +94,9 @@ impl<T> Slice<T> {
   pub fn slice(self : &Slice<T>, from : i32, to : i32) -> Slice<T> {
     slice_check_range(from, to, self.len);
     return Slice<T> {
-      ptr : add(self.ptr, from as usize), len : to - from, borrows : PhantomData<&T> {}
+      ptr : add(self.ptr, from as usize),
+      len : to - from,
+      borrows : PhantomData<&T> {}
     };
   }
 }
@@ -104,7 +108,9 @@ impl<T> SliceMut<T> {
   /// the slice is in use.
   pub unsafe fn from_raw_parts(ptr : *mut T, len : i32) -> SliceMut<T> {
     return SliceMut<T> {
-      ptr : ptr, len : len, borrows : PhantomData<&mut T> {}
+      ptr : ptr,
+      len : len,
+      borrows : PhantomData<&mut T> {}
     };
   }
 
@@ -126,7 +132,9 @@ impl<T> SliceMut<T> {
   pub fn slice_mut(self : &mut SliceMut<T>, from : i32, to : i32) -> SliceMut<T> {
     slice_check_range(from, to, self.len);
     return SliceMut<T> {
-      ptr : add_mut(self.ptr, from as usize), len : to - from, borrows : PhantomData<&mut T> {}
+      ptr : add_mut(self.ptr, from as usize),
+      len : to - from,
+      borrows : PhantomData<&mut T> {}
     };
   }
 }

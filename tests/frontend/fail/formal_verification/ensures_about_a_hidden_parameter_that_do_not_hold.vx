@@ -29,9 +29,7 @@ ensures return == x {
 // The same for a field of a struct parameter.
 fn add_one_to_a_field(c : Counter) -> i32
 ensures return == c.n {
-  let c = Counter {
-    n : c.n + 1i32, cap : c.cap
-  };
+  let c = Counter { n : c.n + 1i32, cap : c.cap };
   // CHECK: Error[E8001] at {{.*}}.vx:[[@LINE+1]]:3: Function 'add_one_to_a_field' cannot prove postcondition
   return c.n;
 }
@@ -45,9 +43,7 @@ ensures return == c.n {
 // `c.n` at 1 returns 5.
 fn whole_struct(c : Counter) -> i32
 ensures return == n_of(c) {
-  let c = Counter {
-    n : 5i32, cap : 0i32
-  };
+  let c = Counter { n : 5i32, cap : 0i32 };
   // CHECK: Error[E8001] at {{.*}}.vx:[[@LINE+1]]:3: Function 'whole_struct' cannot prove postcondition
   return n_of(c);
 }
@@ -119,12 +115,8 @@ ensures x == 1i32 {
 
 fn main() -> i32 {
   print(add_one(1i32));
-  print(add_one_to_a_field(Counter {
-    n : 1i32, cap : 5i32
-  }));
-  print(whole_struct(Counter {
-    n : 1i32, cap : 0i32
-  }));
+  print(add_one_to_a_field(Counter { n : 1i32, cap : 5i32 }));
+  print(whole_struct(Counter { n : 1i32, cap : 0i32 }));
   print(in_a_branch(3i32, true));
   print(loop_variable(9i32));
   print(match_arm(9i32, Option<i32>::Some(4i32)));

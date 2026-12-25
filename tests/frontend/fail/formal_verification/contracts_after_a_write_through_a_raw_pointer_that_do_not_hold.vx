@@ -95,9 +95,7 @@ ensures return == 3i64 {
 fn _a_pointer_in_a_field(v : &mut Vec<i64>) -> i64
 requires 0i32 < v.len()
 ensures return == 3i64 {
-  let h = Holder {
-    p : v.as_mut_ptr()
-  };
+  let h = Holder { p : v.as_mut_ptr() };
   v[0i32] = 3i64;
   unsafe { *h.p = 7i64; }
   return v[0i32];
@@ -115,9 +113,7 @@ ensures return == 3i64 {
 fn _a_call_that_gets_a_struct_with_the_pointer(v : &mut Vec<i64>) -> i64
 requires 0i32 < v.len()
 ensures return == 3i64 {
-  let h = Holder {
-    p : v.as_mut_ptr()
-  };
+  let h = Holder { p : v.as_mut_ptr() };
   v[0i32] = 3i64;
   _write_seven_through(&h);
   return v[0i32];
@@ -215,9 +211,7 @@ requires 0i32 < v.len() && v[0i32] == 3i64 {
 
 fn _a_struct_in_a_loop(v : &mut Vec<i64>) -> i32
 requires 0i32 < v.len() && v[0i32] == 3i64 {
-  let h = Holder {
-    p : v.as_mut_ptr()
-  };
+  let h = Holder { p : v.as_mut_ptr() };
   for k in 0i32..2i32 {
     _needs_three(v[0i32]);
     _write_seven_through(&h);

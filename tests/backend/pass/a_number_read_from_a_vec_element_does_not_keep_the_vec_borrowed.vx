@@ -26,9 +26,7 @@ struct P {
 
 fn one() -> Vec<P> {
   let mut q = Vec<P>::new();
-  q.push(P {
-    a : 5i64, s : (12).to_string()
-  });
+  q.push(P { a : 5i64, s : (12).to_string() });
   return q;
 }
 
@@ -39,49 +37,35 @@ fn id(v : i64) -> i64 {
 fn read_in_a_let() -> void {
   let mut q = one();
   let x = q[0].a;
-  q.push(P {
-    a : x, s : (3).to_string()
-  });
+  q.push(P { a : x, s : (3).to_string() });
   println!("let {} {}", x, q.len());
 }
 
 fn read_in_a_sum() -> void {
   let mut q = one();
   let x = q[0].a + 1i64;
-  q.push(P {
-    a : x, s : (3).to_string()
-  });
+  q.push(P { a : x, s : (3).to_string() });
   println!("sum {} {}", x, q.len());
 }
 
 fn read_in_a_call() -> void {
   let mut q = one();
   let x = id(q[0].a);
-  q.push(P {
-    a : x, s : (3).to_string()
-  });
+  q.push(P { a : x, s : (3).to_string() });
   println!("call {} {}", x, q.len());
 }
 
 fn read_by_a_method() -> void {
   let mut q = one();
   let x = q[0].s.len();
-  q.push(P {
-    a : 1i64, s : (3).to_string()
-  });
+  q.push(P { a : 1i64, s : (3).to_string() });
   println!("method {} {}", x, q.len());
 }
 
 fn read_in_an_if() -> void {
   let mut q = one();
-  let x = if q.len() > 0 {
-    q[0].a
-  } else {
-    0i64
-  };
-  q.push(P {
-    a : x, s : (3).to_string()
-  });
+  let x = if q.len() > 0 { q[0].a } else { 0i64 };
+  q.push(P { a : x, s : (3).to_string() });
   println!("if {} {}", x, q.len());
 }
 
@@ -89,9 +73,7 @@ fn read_in_an_assignment() -> void {
   let mut q = one();
   let mut x = 0i64;
   x = q[0].a;
-  q.push(P {
-    a : x, s : (3).to_string()
-  });
+  q.push(P { a : x, s : (3).to_string() });
   println!("assign {} {}", x, q.len());
 }
 

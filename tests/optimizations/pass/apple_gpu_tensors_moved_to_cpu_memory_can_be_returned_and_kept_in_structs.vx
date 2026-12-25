@@ -27,9 +27,7 @@ fn back(n : i32) -> Tensor<i32, [?]> {
 
 fn back_in_a_struct(n : i32) -> HostColumn {
   let d = Tensor<i32, [?], Memory::HBM>::new([n]);
-  return HostColumn {
-    values: transfer(d, Memory::CPU_DRAM)
-  };
+  return HostColumn { values: transfer(d, Memory::CPU_DRAM) };
 }
 
 fn returned_tensor() -> void {
@@ -39,9 +37,7 @@ fn returned_tensor() -> void {
 
 fn struct_field() -> void {
   let d = Tensor<i32, [?], Memory::HBM>::new([1000]);
-  let c = HostColumn {
-    values: transfer(d, Memory::CPU_DRAM)
-  };
+  let c = HostColumn { values: transfer(d, Memory::CPU_DRAM) };
   println!("struct field: first {}", c.values[0]);
 }
 

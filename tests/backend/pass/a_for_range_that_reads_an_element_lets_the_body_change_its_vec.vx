@@ -41,9 +41,7 @@ fn two_entries() -> Vec<i32> {
 fn main() -> i32 {
   let mut lists = Vec<Vec<i32>>::new();
   lists.push(two_entries());
-  let mut c = Counter {
-    lists : lists, calls : 0
-  };
+  let mut c = Counter { lists : lists, calls : 0 };
   c.count(0);
   println!("calls={}", c.calls);
 

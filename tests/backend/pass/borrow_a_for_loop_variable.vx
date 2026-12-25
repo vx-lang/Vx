@@ -92,17 +92,13 @@ fn in_a_spawn() -> void {
   let mut b = Tensor<u8, [8]>::new();
   spawn on(Topology::CPU) {
     for key in 0..8 {
-      let _k = Key {
-        r : &key
-      };
+      let _k = Key { r : &key };
       a[key] = key * 2;
     }
   }
   spawn on(Topology::CPU) {
     for key in 0u8..8u8 {
-      let _k = SmallKey {
-        r : &key
-      };
+      let _k = SmallKey { r : &key };
       b[key] = key + 1u8;
     }
   }

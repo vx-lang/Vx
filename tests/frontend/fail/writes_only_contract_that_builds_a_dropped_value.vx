@@ -28,18 +28,14 @@ ensures writes_only()
 {
   // CHECK: Error[E8007] at {{.*}}writes_only_contract_that_builds_a_dropped_value.vx:[[@LINE-2]]:{{[0-9]+}}: `returns_a_dropped_value` says `writes_only()`, but it returns `Noisy`, whose type has a `Drop` impl: dropping the value runs code the contract cannot see
   // CHECK: Error[E8007] at {{.*}}writes_only_contract_that_builds_a_dropped_value.vx:[[@LINE+1]]:{{[0-9]+}}: `returns_a_dropped_value` says `writes_only()`, but it builds a value whose type has a `Drop` impl: dropping it runs code the contract cannot see
-  return Noisy {
-    n : 1
-  };
+  return Noisy { n : 1 };
 }
 
 fn builds_a_dropped_value() -> i32
 ensures writes_only()
 {
   // CHECK: Error[E8007] at {{.*}}writes_only_contract_that_builds_a_dropped_value.vx:[[@LINE+1]]:{{[0-9]+}}: `builds_a_dropped_value` says `writes_only()`, but it builds a value whose type has a `Drop` impl: dropping it runs code the contract cannot see
-  let n = Noisy {
-    n : 1
-  };
+  let n = Noisy { n : 1 };
   return n.n;
 }
 

@@ -9,9 +9,7 @@ struct P {
 }
 
 fn main() -> i32 {
-  let mut x = P {
-    n : 1i64
-  };
+  let mut x = P { n : 1i64 };
   let f = || -> void {
     x.n = 0i64;
   };

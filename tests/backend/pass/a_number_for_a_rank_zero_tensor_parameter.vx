@@ -46,9 +46,7 @@ fn main() -> i32 {
   let big : i64 = 3000000000;
   let want : i64 = 6000000000;
   println!("variable {}", doubled(big) == want);
-  let half = Scale {
-    by: 0.5
-  };
+  let half = Scale { by: 0.5 };
   let x : f32 = 3.0;
   println!("method {}", half.scaled(x) == 1.5);
   let one : u8 = 1;

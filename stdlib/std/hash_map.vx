@@ -450,16 +450,12 @@ impl<K : Hash + Eq, V> HashMap<K, V> {
 
   /// An iterator over references to the keys, in no particular order.
   pub fn keys(self : &HashMap<K, V>) -> MapKeys<K, V> {
-    return MapKeys<K, V> {
-      map : self, at : 0
-    };
+    return MapKeys<K, V> { map : self, at : 0 };
   }
 
   /// An iterator over references to the values, in the order of `keys`.
   pub fn values(self : &HashMap<K, V>) -> MapValues<K, V> {
-    return MapValues<K, V> {
-      map : self, at : 0
-    };
+    return MapValues<K, V> { map : self, at : 0 };
   }
 }
 

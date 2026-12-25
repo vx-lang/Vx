@@ -17,38 +17,24 @@ struct Counter {
 }
 
 fn the_other_branch_names_the_borrowed_variable_in_a_loop(out : &mut Counter) -> void {
-  let mut first = Counter {
-    n : 0i64
-  };
+  let mut first = Counter { n : 0i64 };
   let mut dest = &mut first;
   for i in 0..3 {
     dest.n = dest.n + 1i64;
-    dest = if i == 0 {
-      out
-    } else {
-      dest
-    };
+    dest = if i == 0 { out } else { dest };
   }
 }
 
 fn the_other_branch_names_the_borrowed_variable_with_no_loop(out : &mut Counter, c : bool) -> void {
-  let mut first = Counter {
-    n : 0i64
-  };
+  let mut first = Counter { n : 0i64 };
   let mut dest = &mut first;
   dest = out;
-  dest = if c {
-    out
-  } else {
-    dest
-  };
+  dest = if c { out } else { dest };
   dest.n = 1i64;
 }
 
 fn the_condition_reads_the_borrowed_variable(out : &mut Counter) -> void {
-  let mut first = Counter {
-    n : 0i64
-  };
+  let mut first = Counter { n : 0i64 };
   let mut dest = &mut first;
   dest = out;
   // CHECK: Error[E4002] at {{.*}}.vx:[[@LINE+1]]:17: Cannot access 'out' because it is mutably borrowed
@@ -62,9 +48,7 @@ fn the_condition_reads_the_borrowed_variable(out : &mut Counter) -> void {
 }
 
 fn the_branch_that_keeps_the_reference_changes_the_borrowed_variable(out : &mut Counter, c : bool) -> void {
-  let mut first = Counter {
-    n : 0i64
-  };
+  let mut first = Counter { n : 0i64 };
   let mut dest = &mut first;
   dest = out;
   dest = if c {
@@ -79,15 +63,9 @@ fn the_branch_that_keeps_the_reference_changes_the_borrowed_variable(out : &mut 
 }
 
 fn the_reference_keeps_both_borrows_after_the_if(out : &mut Counter, c : bool) -> void {
-  let mut first = Counter {
-    n : 0i64
-  };
+  let mut first = Counter { n : 0i64 };
   let mut dest = &mut first;
-  dest = if c {
-    out
-  } else {
-    dest
-  };
+  dest = if c { out } else { dest };
   // CHECK: Error[E4002] at {{.*}}.vx:[[@LINE+1]]:9: Cannot access 'first' because it is mutably borrowed
   first.n = 3i64;
   // CHECK: Error[E4002] at {{.*}}.vx:[[@LINE+1]]:7: Cannot access 'out' because it is mutably borrowed

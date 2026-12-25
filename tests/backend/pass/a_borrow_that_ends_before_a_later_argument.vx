@@ -23,9 +23,7 @@ struct Point {
 
 impl Clone for Point {
   fn clone(self : &Point) -> Point {
-    return Point {
-      x : self.x, near : Vec<Point>::new()
-    };
+    return Point { x : self.x, near : Vec<Point>::new() };
   }
 }
 
@@ -102,12 +100,8 @@ fn the_argument_uses_another_vector() -> i64 {
 
 fn a_clone_goes_to_a_method_of_its_source() -> i64 {
   let mut all = Vec<Point>::new();
-  all.push(Point {
-    x : 4i64, near : Vec<Point>::new()
-  });
-  let mut points = Points {
-    all : all, last : 0i64
-  };
+  all.push(Point { x : 4i64, near : Vec<Point>::new() });
+  let mut points = Points { all : all, last : 0i64 };
   return points.keep_the_first();
 }
 
@@ -119,9 +113,7 @@ fn an_earlier_argument_reads_through_the_reference() -> i64 {
 
 fn an_earlier_argument_reads_through_a_struct() -> i64 {
   let mut v = one(41i64);
-  let h = Holder {
-    r : v.get_ref(0)
-  };
+  let h = Holder { r : v.get_ref(0) };
   return add(h.read(2i64), replace_it(&mut v));
 }
 

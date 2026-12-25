@@ -218,18 +218,14 @@ impl<T> NonNull<T> {
     if is_null_mut(p) {
       return Option<NonNull<T>>::None;
     }
-    return Option<NonNull<T>>::Some(NonNull<T> {
-      ptr : p
-    });
+    return Option<NonNull<T>>::Some(NonNull<T> { ptr : p });
   }
 
   /// A `NonNull` of `p`. The caller promises that `p` is not null. A null `p` fails an `assert`
   /// rather than making a `NonNull` that holds null.
   pub unsafe fn new_unchecked(p : *mut T) -> NonNull<T> {
     assert(!is_null_mut(p), "new_unchecked: the pointer is null");
-    return NonNull<T> {
-      ptr : p
-    };
+    return NonNull<T> { ptr : p };
   }
 
   /// The pointer.

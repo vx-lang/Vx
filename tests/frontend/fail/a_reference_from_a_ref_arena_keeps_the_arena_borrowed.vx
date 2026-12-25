@@ -23,7 +23,8 @@ impl Copy for Node {}
 
 fn leaf(a : &RefArena<Node>) -> &Node {
   return a.alloc(Node {
-    left : Option<&Node>::None(), right : Option<&Node>::None()
+    left : Option<&Node>::None(),
+    right : Option<&Node>::None()
   });
 }
 
@@ -31,7 +32,8 @@ fn pair(a : &RefArena<Node>) -> &Node {
   let l = leaf(a);
   let r = leaf(a);
   return a.alloc(Node {
-    left : Option<&Node>::Some(l), right : Option<&Node>::Some(r)
+    left : Option<&Node>::Some(l),
+    right : Option<&Node>::Some(r)
   });
 }
 
@@ -73,9 +75,7 @@ struct Holder {
 
 fn clear_while_a_struct_holds_a_tree() -> i64 {
   let mut a = RefArena<Node>::new();
-  let h = Holder {
-    root : pair(&a)
-  };
+  let h = Holder { root : pair(&a) };
   // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:{{.*}}Cannot borrow 'a' as mutable because it is also borrowed as immutable.
   a.clear();
   return count(h.root);

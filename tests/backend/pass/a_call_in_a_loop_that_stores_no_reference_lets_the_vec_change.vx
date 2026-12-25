@@ -135,9 +135,7 @@ fn one() -> Vec<i64> {
 fn a_number_from_a_function_call() -> i32 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   let mut total = 0;
   for i in 0..3 {
     v.push(6i64);
@@ -150,9 +148,7 @@ fn a_number_from_a_function_call() -> i32 {
 fn a_number_from_a_method_call() -> i32 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   let mut total = 0;
   for i in 0..3 {
     v.push(6i64);
@@ -165,9 +161,7 @@ fn a_number_from_a_method_call() -> i32 {
 fn a_parameter_that_says_not_kept() -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   let mut total = 0i64;
   for i in 0..3 {
     v.push(6i64);
@@ -180,15 +174,11 @@ fn a_parameter_that_says_not_kept() -> i64 {
 fn a_holder_passed_as_a_shared_reference() -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let h = Holder {
-    r : &zero
-  };
+  let h = Holder { r : &zero };
   let mut total = 0i64;
   for i in 0..3 {
     v.push(6i64);
-    let mut out = Holder {
-      r : &zero
-    };
+    let mut out = Holder { r : &zero };
     total = total + keep_in(&mut out, &h, v.get_ref(0));
   }
   return total;
@@ -207,9 +197,7 @@ fn numbers_behind_a_mut_parameter(seen : &mut Vec<i64>) -> i64 {
 fn a_method_that_takes_shared_self() -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let h = Holder {
-    r : &zero
-  };
+  let h = Holder { r : &zero };
   let mut total = 0i64;
   for i in 0..3 {
     v.push(6i64);
@@ -222,9 +210,7 @@ fn a_method_that_takes_shared_self() -> i64 {
 fn a_method_whose_parameter_says_not_kept() -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   let mut total = 0i64;
   for i in 0..3 {
     v.push(6i64);
@@ -252,9 +238,7 @@ fn an_index_from_a_method_call() -> i64 {
     k = k + 1i64;
   }
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   for i in 0..3 {
     v.push(6i64);
     keep(&mut h, w.get_ref(v.len()));
@@ -277,17 +261,11 @@ fn zero_to_four() -> Vec<i64> {
 fn an_index_from_a_field_of_an_element() -> i64 {
   let w = zero_to_four();
   let mut items = Vec<Item>::new();
-  items.push(Item {
-    at : 3
-  });
+  items.push(Item { at : 3 });
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   for i in 0..3 {
-    items.push(Item {
-      at : 1
-    });
+    items.push(Item { at : 1 });
     h.r = w.get_ref(items.get_ref(0).at);
   }
   return *h.r;
@@ -299,9 +277,7 @@ fn an_index_read_through_a_reference() -> i64 {
   let mut idx = Vec<i32>::new();
   idx.push(3);
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   for i in 0..3 {
     idx.push(1);
     h.r = w.get_ref(*idx.get_ref(0));
@@ -315,9 +291,7 @@ fn an_index_kept_in_locals() -> i64 {
   let mut idx = Vec<i32>::new();
   idx.push(3);
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   for i in 0..3 {
     idx.push(1);
     let e = idx.get_ref(0);
@@ -331,9 +305,7 @@ fn an_index_kept_in_locals() -> i64 {
 fn a_number_given_to_a_method_through_a_local_reference() -> i32 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   let mut total = 0;
   for i in 0..3 {
     v.push(6i64);
@@ -347,9 +319,7 @@ fn a_number_given_to_a_method_through_a_local_reference() -> i32 {
 fn a_method_that_takes_shared_self_through_a_local_reference() -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   let mut total = 0i64;
   for i in 0..3 {
     v.push(6i64);
@@ -363,18 +333,12 @@ fn a_method_that_takes_shared_self_through_a_local_reference() -> i64 {
 fn a_method_call_on_a_local_reference_to_an_element() -> i32 {
   let w = zero_to_four();
   let mut items = Vec<Item>::new();
-  items.push(Item {
-    at : 3
-  });
+  items.push(Item { at : 3 });
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   let mut total = 0;
   for i in 0..3 {
-    items.push(Item {
-      at : 1
-    });
+    items.push(Item { at : 1 });
     let e = items.get_ref(0);
     let n = e.at;
     total = total + e.position();
@@ -387,17 +351,11 @@ fn a_method_call_on_a_local_reference_to_an_element() -> i32 {
 fn an_index_from_a_method_call_on_a_local_reference() -> i64 {
   let w = zero_to_four();
   let mut items = Vec<Item>::new();
-  items.push(Item {
-    at : 3
-  });
+  items.push(Item { at : 3 });
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   for i in 0..3 {
-    items.push(Item {
-      at : 1
-    });
+    items.push(Item { at : 1 });
     let e = items.get_ref(0);
     h.r = w.get_ref(e.position());
   }
@@ -408,19 +366,13 @@ fn an_index_from_a_method_call_on_a_local_reference() -> i64 {
 fn a_local_reference_given_to_a_closure() -> i64 {
   let w = zero_to_four();
   let mut items = Vec<Item>::new();
-  items.push(Item {
-    at : 3
-  });
+  items.push(Item { at : 3 });
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   let mut total = 0;
   let at_of = |x : &Item| x.at;
   for i in 0..3 {
-    items.push(Item {
-      at : 1
-    });
+    items.push(Item { at : 1 });
     let e = items.get_ref(0);
     total = total + at_of(e);
     let n = e.at;
@@ -435,9 +387,7 @@ fn two_locals_with_one_name() -> i64 {
   let mut v = one();
   let w = zero_to_four();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   let mut total = 0i64;
   for i in 0..3 {
     v.push(6i64);
@@ -458,14 +408,10 @@ fn two_locals_with_one_name() -> i64 {
 fn a_local_holder_that_gets_a_reference_after_the_copy() -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   for i in 0..3 {
     v.push(6i64);
-    let mut g = Holder {
-      r : &zero
-    };
+    let mut g = Holder { r : &zero };
     h.r = g.r;
     g.r = v.get_ref(0);
   }
@@ -476,16 +422,10 @@ fn a_local_holder_that_gets_a_reference_after_the_copy() -> i64 {
 fn a_struct_literal_whose_number_field_borrows_the_vec() -> i32 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = HolderWithNum {
-    r : &zero,
-    n : 0
-  };
+  let mut h = HolderWithNum { r : &zero, n : 0 };
   for i in 0..3 {
     v.push(6i64);
-    h = HolderWithNum {
-      r : &zero,
-      n : len_of(&v)
-    };
+    h = HolderWithNum { r : &zero, n : len_of(&v) };
   }
   return h.n;
 }
@@ -495,16 +435,10 @@ fn an_if_condition_that_borrows_the_vec() -> i64 {
   let mut v = one();
   let zero = 0i64;
   let z : &i64 = &zero;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   for i in 0..3 {
     v.push(6i64);
-    keep(&mut h, if has_items(&v) {
-      z
-    } else {
-      z
-    });
+    keep(&mut h, if has_items(&v) { z } else { z });
   }
   return *h.r;
 }
@@ -522,9 +456,7 @@ fn a_mutable_parameter_given_only_a_number(h : &mut HolderWithNum) -> i32 {
 // `T` of `Boxed<T>` is a number type here, so the generic method `put` stores a number.
 fn a_generic_method_given_a_number() -> i32 {
   let mut v = one();
-  let mut b = Boxed {
-    val : 0
-  };
+  let mut b = Boxed { val : 0 };
   for i in 0..3 {
     v.push(6i64);
     b.put(v.len());
@@ -558,10 +490,7 @@ fn main() -> i32 {
   println!("a struct literal whose number field borrows the vec: {}", a_struct_literal_whose_number_field_borrows_the_vec());
   println!("an if condition that borrows the vec: {}", an_if_condition_that_borrows_the_vec());
   let zero = 0i64;
-  let mut hn = HolderWithNum {
-    r : &zero,
-    n : 0
-  };
+  let mut hn = HolderWithNum { r : &zero, n : 0 };
   println!("a mutable parameter given only a number: {}", a_mutable_parameter_given_only_a_number(&mut hn));
   println!("a generic method given a number: {}", a_generic_method_given_a_number());
   return 0;

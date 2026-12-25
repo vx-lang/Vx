@@ -7,9 +7,7 @@ struct S {
 }
 
 fn main() -> i32 {
-  let a = S {
-    v : 1i64
-  };
+  let a = S { v : 1i64 };
   let r = &a;
   let b = a;
   println!("{} {}", r.v, b.v);
