@@ -706,11 +706,10 @@ impl<'a> TypeChecker<'a> {
                 continue;
             };
             // The closure borrows a variable that its body changes `&mut`.
-            let reach = if self.changed_vars.contains(name.as_ref()) {
-                Reach::Back
-            } else {
-                Reach::Own
-            };
+            let changed = self
+                .local_of(name)
+                .is_some_and(|l| self.changed_vars.contains(&l));
+            let reach = if changed { Reach::Back } else { Reach::Own };
             let root = Expr::Identifier(IdentifierExpr {
                 local: None,
                 name: name.clone(),

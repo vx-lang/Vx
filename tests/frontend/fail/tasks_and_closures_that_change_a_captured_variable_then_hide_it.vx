@@ -1,0 +1,68 @@
+//===- tasks_and_closures_that_change_a_captured_variable_then_hide_it.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// Each task, closure or loop body here changes the `x` or `n` from outside, and then declares
+// its own variable of that name. The change to the outer variable still counts.
+
+fn keep(_n : i32) -> void {}
+
+// CHECK: Error[E4002] at {{.*}}.vx:[[@LINE+11]]:9: Cannot access 'x' because it is mutably borrowed. The task from the `spawn` at line [[@LINE+5]] uses it at line [[@LINE+6]], and it is not joined yet.
+fn a_task_changes_x_then_declares_its_own() -> i32 {
+  let mut x = 1;
+  let mut r = 0;
+  tasks {
+    let h = spawn {
+      x = x + 1;
+      let mut x = 5;
+      x = x + 1;
+      x
+    };
+    r = x;
+    r = r + h.join();
+  }
+  return r;
+}
+
+// CHECK: Error[E4004] at {{.*}}.vx:[[@LINE+13]]:7: Cannot call 'g' because it is already borrowed as mutable. The task from the `spawn` at line [[@LINE+9]] uses it at line [[@LINE+10]], and it is not joined yet.
+fn a_closure_changes_n_then_declares_its_own() -> void {
+  let mut n : i64 = 0;
+  let g = | | -> void {
+    n += 1;
+    let mut n : i64 = 5;
+    n += 1;
+  };
+  tasks {
+    spawn {
+      g();
+    };
+    spawn {
+      g();
+    };
+  };
+}
+
+// CHECK: Error[E4014] at {{.*}}.vx:[[@LINE+4]]:5: a task that this loop starts reads 'x', and the pass that starts it does not join it. So the next pass can change 'x' while the task reads it
+fn a_loop_changes_x_then_declares_its_own() -> void {
+  let mut x = 7;
+  tasks {
+    for i in 0..3 {
+      x = x + 1;
+      spawn {
+        keep(x);
+      };
+      let mut x = i;
+      x = x + 1;
+      keep(x);
+    }
+  }
+}
+
+fn main() -> i32 {
+  return 0;
+}

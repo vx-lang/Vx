@@ -1067,9 +1067,9 @@ pub struct TypeChecker<'a> {
     /// The `let`s with no `mut` whose value is a string literal, by name, with the length of
     /// the text, one map per scope in step with `scopes`. `==` on such a name compares the text.
     pub(crate) string_literal_lets: Vec<Rc<std::collections::HashMap<String, usize>>>,
-    /// The variables the current function changes: assigns, borrows `&mut`, or calls a
+    /// The locals the current function changes: assigns, borrows `&mut`, or calls a
     /// `&mut self` method on.
-    pub(crate) changed_vars: std::collections::HashSet<String>,
+    pub(crate) changed_vars: std::collections::HashSet<crate::syntax::LocalId>,
     /// One frame for each call being checked: the variables that the call can change. Their
     /// prover facts end after the call, because its `requires` is proved before it runs.
     /// `true` marks a variable whose pointer value stays: only the memory behind it changes.
@@ -1643,6 +1643,24 @@ impl<'a> TypeChecker<'a> {
     /// The local that `name` is in the innermost scope that declares it.
     pub(crate) fn local_of(&self, name: &str) -> Option<crate::syntax::LocalId> {
         Some(self.scopes.iter().rev().find_map(|s| s.get(name))?.local)
+    }
+
+    /// The name of `local`, when that name finds `local` here. `None` when a nearer variable of
+    /// the name hides `local`, or when its scope ended.
+    pub(crate) fn name_if_visible(
+        &self,
+        local: crate::syntax::LocalId,
+    ) -> Option<&crate::symbol::Symbol> {
+        let name = &self.locals[local.0 as usize].name;
+        (self.local_of(name) == Some(local)).then_some(name)
+    }
+
+    /// Record that the code changes the variable `name`. A name that is not a local is not
+    /// recorded.
+    pub(crate) fn note_changed(&mut self, name: &str) {
+        if let Some(local) = self.local_of(name) {
+            self.changed_vars.insert(local);
+        }
     }
 
     /// The type of the local that `id` is, also when a nearer variable of its name hides it.
@@ -3218,7 +3236,7 @@ impl<'a> TypeChecker<'a> {
                 && !is_instance
                 && !name_str.starts_with(['_', '$'])
                 && self.used_vars.contains(&local)
-                && !self.changed_vars.contains(name_str)
+                && !(self.changed_vars.iter()).any(|l| self.locals[l.0 as usize].name == var_name)
             {
                 self.errors.warn(
                     crate::diagnostic::DiagnosticCode::W1004,

@@ -5478,7 +5478,9 @@ impl<'a> TypeChecker<'a> {
                     );
                     if takes_mut_self && !matches!(base_ty, Type::Borrow { .. } | Type::Pointer(..))
                     {
-                        self.changed_vars.extend(receiver_root.clone());
+                        if let Some(root) = &receiver_root {
+                            self.note_changed(root);
+                        }
                     }
                     if takes_mut_self {
                         self.note_a_change_to(obj);
@@ -5703,7 +5705,9 @@ impl<'a> TypeChecker<'a> {
                         Type::Tensor(el, _, place) => {
                             // The tensor can be written through the pointer, so it changes.
                             if is_mut {
-                                self.changed_vars.extend(receiver_root.clone());
+                                if let Some(root) = &receiver_root {
+                                    self.note_changed(root);
+                                }
                                 self.note_a_change_to(obj);
                             }
                             base_ty = element_pointer(is_mut, el, place);
@@ -5769,7 +5773,9 @@ impl<'a> TypeChecker<'a> {
                 } else {
                     // A method that is not found might have changed its receiver; assume so,
                     // so the error does not also bring a warning that its `mut` is not needed.
-                    self.changed_vars.extend(receiver_root.clone());
+                    if let Some(root) = &receiver_root {
+                        self.note_changed(root);
+                    }
                     if _method.as_ref() == "is_standard_error" {
                         // `print_s!` and `println_s!` call it on their first argument.
                         if !self.speculating {
