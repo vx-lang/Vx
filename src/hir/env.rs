@@ -890,16 +890,24 @@ pub(crate) struct UnrollCandidate {
 pub(crate) struct ScopeVar {
     pub(crate) ty: (Type, Topology),
     pub(crate) local: crate::syntax::LocalId,
-    /// Each earlier variable of this name and scope, which this one hides, with its type. Its
-    /// facts end with the scope, as the facts of this variable do.
-    pub(crate) hides: Vec<(crate::syntax::LocalId, Type)>,
+    /// Each earlier variable of this name and scope, which this one hides, with its type and
+    /// topology. Its facts end with the scope, as the facts of this variable do.
+    pub(crate) hides: Vec<(crate::syntax::LocalId, (Type, Topology))>,
 }
 
 impl ScopeVar {
     /// Each local of this name in the scope with its type: the hidden ones, then this one.
     pub(crate) fn locals(&self) -> impl Iterator<Item = (crate::syntax::LocalId, &Type)> {
-        let hidden = self.hides.iter().map(|(l, t)| (*l, t));
+        let hidden = self.hides.iter().map(|(l, t)| (*l, &t.0));
         hidden.chain([(self.local, &self.ty.0)])
+    }
+
+    /// The type and topology of the local `l`, when `l` is this variable or one that it hides.
+    pub(crate) fn of_local(&self, l: crate::syntax::LocalId) -> Option<&(Type, Topology)> {
+        if self.local == l {
+            return Some(&self.ty);
+        }
+        self.hides.iter().find(|(h, _)| *h == l).map(|(_, t)| t)
     }
 }
 
@@ -1669,6 +1677,34 @@ impl<'a> TypeChecker<'a> {
         type_of_local_in(&self.scopes, id)
     }
 
+    /// The type and topology of the variable that the use `id` names. A use with a local finds
+    /// the variable with that local, also when a nearer variable of its name hides it. A use with
+    /// no local finds the nearest variable of its name. `None` when no scope has the name.
+    ///
+    /// A use with a local that no open scope declares is a bug in the pass that made the use, so
+    /// this stops the compiler.
+    pub(crate) fn lookup_local(&self, id: &IdentifierExpr) -> Option<&(Type, Topology)> {
+        let Some(l) = id.local else {
+            return self.lookup(id.name.as_ref());
+        };
+        let found = (self.scopes.iter().rev()).find_map(|s| s.get(&id.name)?.of_local(l));
+        assert!(
+            found.is_some(),
+            "the use of `{}` names local {l:?}, which no open scope declares",
+            id.name
+        );
+        found
+    }
+
+    /// The local that the use `id` names: its own local, or the nearest variable of its name
+    /// for a use with no local. It asserts as `lookup_local` does.
+    pub(crate) fn local_of_use(&self, id: &IdentifierExpr) -> Option<crate::syntax::LocalId> {
+        match id.local {
+            Some(l) => self.lookup_local(id).map(|_| l),
+            None => self.local_of(id.name.as_ref()),
+        }
+    }
+
     /// Whether `fact` names a local that a nearer variable of its name hides here.
     pub(crate) fn names_a_hidden_local(&self, fact: &crate::hir::check_state::Fact) -> bool {
         (fact.vars().into_iter().flatten())
@@ -1753,7 +1789,7 @@ impl<'a> TypeChecker<'a> {
         if let Some(old) = self.scopes.last().and_then(|s| s.get(name.as_str())) {
             hides = old.hides.clone();
             if old.local != local {
-                hides.push((old.local, old.ty.0.clone()));
+                hides.push((old.local, old.ty.clone()));
             }
         }
         self.note_placed_local(&ty, local);
