@@ -5155,6 +5155,7 @@ impl<'c> LowerToMelior<'c> for MethodCallExpr {
             &Expr::FunctionCall(FunctionCallExpr {
                 owner_type_args: None,
                 name: method_name.clone(),
+                local: None,
                 type_args: None,
                 args: new_args,
                 span: *span,
@@ -6032,6 +6033,7 @@ impl<'c> LowerToMelior<'c> for VecMacroExpr {
         let new_call = Expr::FunctionCall(FunctionCallExpr {
             owner_type_args: None,
             name: format!("Vec_{}::new", type_suffix).into(),
+            local: None,
             args: vec![],
             type_args: None,
             span: self.span,
@@ -6081,6 +6083,7 @@ impl<'c> LowerToMelior<'c> for VecMacroExpr {
             let push_call = Expr::FunctionCall(FunctionCallExpr {
                 owner_type_args: None,
                 name: format!("Vec_{}::push", type_suffix).into(),
+                local: None,
                 args: vec![
                     Expr::Borrow(BorrowExpr {
                         expr: Box::new(Expr::Identifier(IdentifierExpr {
