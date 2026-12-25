@@ -1,0 +1,13 @@
+import std::libc;
+
+extern "C" {
+  fn invoke(f : unsafe fn(usize) -> *mut i8, n : usize) -> *mut i8;
+}
+
+extern fn indirect_malloc(n : usize) -> *mut i8 {
+  return unsafe { invoke(malloc, n) };
+}
+
+extern fn take_malloc(n : usize) -> *mut i8 {
+  return unsafe { malloc(n) };
+}
