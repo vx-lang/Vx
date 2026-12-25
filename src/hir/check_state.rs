@@ -814,9 +814,9 @@ impl ConstEvalState {
         &mut self.env[scope]
     }
 
-    /// Removes the value of `name` in the scope `scope`.
-    pub fn forget_value(&mut self, scope: usize, name: &str) {
-        self.env[scope].remove(name);
+    /// Removes the value of `local` in the scope `scope`.
+    pub fn forget_value(&mut self, scope: usize, local: crate::syntax::LocalId) {
+        self.env[scope].remove(local);
     }
 }
 
