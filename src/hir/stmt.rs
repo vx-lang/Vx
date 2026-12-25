@@ -1031,7 +1031,7 @@ impl<'a> TypeChecker<'a> {
         let declared = self.local_of_binder(local, name, crate::syntax::LocalKind::Let);
         self.declared_vars.push((name.clone(), *span, declared));
         self.declared_names.insert(name.clone());
-        if *_is_mut {
+        if *_is_mut && !self.task_copies.contains_key(&declared) {
             self.declared_mut_vars.push((name.clone(), *span, declared));
         }
 

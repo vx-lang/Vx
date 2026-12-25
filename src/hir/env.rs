@@ -1070,6 +1070,10 @@ pub struct TypeChecker<'a> {
     /// The locals the current function changes: assigns, borrows `&mut`, or calls a
     /// `&mut self` method on.
     pub(crate) changed_vars: std::collections::HashSet<crate::syntax::LocalId>,
+    /// For each variable that a task moves, the task's own copy and the variable that it copies.
+    /// The copy gets no W1004, and a change of the copy is a change of that variable.
+    pub(crate) task_copies:
+        std::collections::HashMap<crate::syntax::LocalId, crate::syntax::LocalId>,
     /// One frame for each call being checked: the variables that the call can change. Their
     /// prover facts end after the call, because its `requires` is proved before it runs.
     /// `true` marks a variable whose pointer value stays: only the memory behind it changes.
@@ -1246,6 +1250,7 @@ impl<'a> TypeChecker<'a> {
             literal_typed_lets: vec![Rc::default()],
             string_literal_lets: vec![Rc::default()],
             changed_vars: std::collections::HashSet::new(),
+            task_copies: std::collections::HashMap::new(),
             fact_change_frames: Vec::new(),
             references_from_raw_pointers: std::collections::HashSet::new(),
             old_values: crate::hir::check::old_values::OldValues::default(),
@@ -1653,6 +1658,15 @@ impl<'a> TypeChecker<'a> {
     ) -> Option<&crate::symbol::Symbol> {
         let name = &self.locals[local.0 as usize].name;
         (self.local_of(name) == Some(local)).then_some(name)
+    }
+
+    /// The variable that `local` copies when `local` is a task's copy of a moved variable, or
+    /// `local` itself. It follows each copy back to the variable that the program declares.
+    pub(crate) fn copied_local(&self, mut local: crate::syntax::LocalId) -> crate::syntax::LocalId {
+        while let Some(&outer) = self.task_copies.get(&local) {
+            local = outer;
+        }
+        local
     }
 
     /// Record that the code changes the variable `name`. A name that is not a local is not
@@ -2968,6 +2982,7 @@ impl<'a> TypeChecker<'a> {
         let prev_declared_mut_vars = std::mem::take(&mut self.declared_mut_vars);
         self.assert_scope_tables_in_step();
         let prev_changed_vars = std::mem::take(&mut self.changed_vars);
+        let prev_task_copies = std::mem::take(&mut self.task_copies);
         // The same for `unsafe`: a generic body is checked at the call that needs it, which may
         // be inside the caller's `unsafe` block, but the body is not inside that block.
         let prev_in_unsafe = std::mem::take(&mut self.in_unsafe_block);
@@ -3230,13 +3245,18 @@ impl<'a> TypeChecker<'a> {
         // instance of a generic function is skipped: `it.next()` changes `it` for some types
         // and not for a reference, so the `mut` may be needed by another instance.
         let is_instance = self.mono.being_checked.contains(&func.name);
+        let changed: std::collections::HashSet<crate::syntax::LocalId> = self
+            .changed_vars
+            .iter()
+            .map(|&l| self.copied_local(l))
+            .collect();
         for (var_name, var_span, local) in std::mem::take(&mut self.declared_mut_vars) {
             let name_str: &str = var_name.as_ref();
             if !self.speculating
                 && !is_instance
                 && !name_str.starts_with(['_', '$'])
                 && self.used_vars.contains(&local)
-                && !(self.changed_vars.iter()).any(|l| self.locals[l.0 as usize].name == var_name)
+                && !changed.contains(&local)
             {
                 self.errors.warn(
                     crate::diagnostic::DiagnosticCode::W1004,
@@ -3363,6 +3383,7 @@ impl<'a> TypeChecker<'a> {
         self.declared_vars = prev_declared_vars;
         self.declared_mut_vars = prev_declared_mut_vars;
         self.changed_vars = prev_changed_vars;
+        self.task_copies = prev_task_copies;
         self.tasks.exit_function(prev_tasks);
         self.in_unsafe_block = prev_in_unsafe;
         self.in_unsafe_fn = prev_in_unsafe_fn;
