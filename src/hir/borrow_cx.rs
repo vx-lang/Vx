@@ -12,6 +12,7 @@
 //! the parallel pipeline's phase-3 isolation invariant.
 
 use crate::hir::env::{BorrowRecord, RefProvenance};
+use crate::hir::shared::SharedSet;
 use crate::symbol::Symbol;
 use crate::syntax::{LocalId, Type};
 use std::collections::{HashMap, HashSet};
@@ -38,9 +39,7 @@ pub(crate) struct BorrowCx {
     /// Moved/consumed linear locals, one `HashSet` per lexical scope, kept in lock-step with
     /// `TypeChecker::scopes` (pushed/popped together). Innermost is `.last()`; starts with one scope
     /// so a top-level `consume` always has a slot to mark.
-    /// Each set is shared with the copies that a loop check or an exit keeps, and a change
-    /// makes it its own first.
-    pub(crate) moved_vars: Vec<Rc<HashSet<String>>>,
+    pub(crate) moved_vars: Vec<SharedSet<String>>,
     /// The fields in `moved_vars`, with the local of their variable, that moved with no note
     /// to the drop bookkeeping: a field with nothing to drop. A new value for one needs no note.
     pub(crate) moved_without_a_drop_note: HashSet<(LocalId, String)>,
@@ -49,10 +48,10 @@ pub(crate) struct BorrowCx {
     pub(crate) scrutinee_binds_nothing: bool,
     /// The bindings declared `mut`, one set per lexical scope, kept in step with `moved_vars`.
     /// Every other binding is read-only.
-    pub(crate) mutable_vars: Vec<Rc<HashSet<String>>>,
+    pub(crate) mutable_vars: Vec<SharedSet<String>>,
     /// The names that a `match` on a reference bound to a part of the value behind it, one set
     /// per lexical scope, kept in step with `moved_vars`. They do not own their values.
-    pub(crate) bound_behind_ref: Vec<Rc<HashSet<String>>>,
+    pub(crate) bound_behind_ref: Vec<SharedSet<String>>,
     /// Provenance of each reference-typed *local* binding (#243): does it root in caller memory
     /// (`External`) or a function-local slot (`Local`)? Reset per function.
     pub(crate) ref_provenance: HashMap<Symbol, RefProvenance>,
@@ -301,55 +300,11 @@ impl BlockUses {
     }
 }
 
-/// Adds `name` to a set that copies of the checker state can share. The set is made unshared
-/// only when it changes.
-pub(crate) fn insert_shared(set: &mut Rc<HashSet<String>>, name: &str) {
-    if !set.contains(name) {
-        Rc::make_mut(set).insert(name.to_string());
-    }
-}
-
-/// Removes `name` from a set that copies of the checker state can share. The set is made
-/// unshared only when it changes.
-pub(crate) fn remove_shared(set: &mut Rc<HashSet<String>>, name: &str) {
-    if set.contains(name) {
-        Rc::make_mut(set).remove(name);
-    }
-}
-
-/// Maps `name` to `value` in a map that copies of the checker state can share. The map is made
-/// unshared only when it changes.
-pub(crate) fn insert_map_shared<V: PartialEq + Clone>(
-    map: &mut Rc<HashMap<String, V>>,
-    name: &str,
-    value: V,
-) {
-    if map.get(name) != Some(&value) {
-        Rc::make_mut(map).insert(name.to_string(), value);
-    }
-}
-
-/// Removes `name` from a map that copies of the checker state can share. The map is made
-/// unshared only when it changes.
-pub(crate) fn remove_map_shared<V: Clone>(map: &mut Rc<HashMap<String, V>>, name: &str) {
-    if map.contains_key(name) {
-        Rc::make_mut(map).remove(name);
-    }
-}
-
-/// Keeps only the names of a shared set that `keep` accepts. The set is made unshared only when
-/// it changes.
-pub(crate) fn retain_shared(set: &mut Rc<HashSet<String>>, keep: impl Fn(&String) -> bool) {
-    if !set.iter().all(&keep) {
-        Rc::make_mut(set).retain(|name| keep(name));
-    }
-}
-
 /// What a loop's `break`s carry out of it and its `continue`s carry into its next pass: the
 /// moved marks, joined over every such statement.
 #[derive(Default, Clone)]
 pub(crate) struct LoopExits {
-    pub(crate) at_break: Option<Vec<Rc<HashSet<String>>>>,
+    pub(crate) at_break: Option<Vec<SharedSet<String>>>,
     /// The borrows at each `break` that a variable from before the loop holds. They reach the
     /// code after the loop, even when the rest of the body ends them.
     pub(crate) borrows_at_break: Vec<(Symbol, BorrowRecord)>,
@@ -357,10 +312,10 @@ pub(crate) struct LoopExits {
     pub(crate) borrows_at_continue: Vec<(Symbol, BorrowRecord)>,
     /// The count of scopes outside the loop.
     pub(crate) outer_depth: usize,
-    pub(crate) at_continue: Option<Vec<Rc<HashSet<String>>>>,
+    pub(crate) at_continue: Option<Vec<SharedSet<String>>>,
     /// What the function changed before the loop. While the loop is checked, `changed_vars`
     /// holds only what the loop changes.
-    pub(crate) changed_before: Rc<HashSet<String>>,
+    pub(crate) changed_before: SharedSet<String>,
     /// The count of passes when it is known at compile time: a `for` over a constant range.
     pub(crate) passes: Option<u64>,
     /// `placement_order` when the loop starts. A task that a pass starts runs during the later
@@ -389,11 +344,11 @@ impl Default for BorrowCx {
             current_stmt_idx: Vec::new(),
             skip_borrow_check: false,
             // One scope so `consume`'s `moved_vars.last_mut()` is always `Some` at top level.
-            moved_vars: vec![Rc::default()],
+            moved_vars: vec![SharedSet::default()],
             moved_without_a_drop_note: HashSet::new(),
             scrutinee_binds_nothing: false,
-            mutable_vars: vec![Rc::default()],
-            bound_behind_ref: vec![Rc::default()],
+            mutable_vars: vec![SharedSet::default()],
+            bound_behind_ref: vec![SharedSet::default()],
             ref_provenance: HashMap::new(),
             store_targets: HashMap::new(),
             store_target_vars: HashMap::new(),

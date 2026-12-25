@@ -16,13 +16,13 @@
 use super::super::*;
 use super::old_values::{OldValues, Place};
 use super::raw::expr_mentions;
-use crate::hir::borrow_cx::insert_shared;
 use crate::hir::check::else_if_uses;
 use crate::hir::check_state::{
     ComptimeCheck, ComptimeCheckProblem, ComptimeCheckProblemKind, ComptimeEvalFlow, Fact,
 };
 use crate::hir::fact_list::FactList;
 use crate::hir::prover::substitute_names;
+use crate::hir::shared::SharedSet;
 use crate::symbol::Symbol;
 use crate::syntax::expr::visit_expr;
 use std::collections::HashMap;
@@ -515,10 +515,7 @@ impl<'a> TypeChecker<'a> {
     /// The moves at the end of a branch that was just checked, when it reaches the code after
     /// it. A branch that ends in `break` or `continue` instead hands its moves to the loop it
     /// leaves or restarts; one that ends in `return` hands them to nobody.
-    pub(crate) fn branch_end(
-        &mut self,
-        stmts: &[Statement],
-    ) -> Option<Vec<std::rc::Rc<std::collections::HashSet<String>>>> {
+    pub(crate) fn branch_end(&mut self, stmts: &[Statement]) -> Option<Vec<SharedSet<String>>> {
         let exit = stmts.iter().find_map(|s| match s {
             // The leave of a failed join goes out of a `tasks` block, not out of a loop.
             Statement::Return(_) => Some(0),
@@ -1395,7 +1392,7 @@ impl<'a> TypeChecker<'a> {
             .last_mut()
             .expect("a match arm has a scope");
         for name in &bound {
-            insert_shared(scope, name);
+            scope.insert_ref(name.as_ref());
         }
     }
 
@@ -2042,7 +2039,7 @@ impl<'a> TypeChecker<'a> {
                 let marks_before = self.moved_snapshot();
                 let borrows_before = self.borrow.snapshot();
                 let mut arm_borrows = Vec::new();
-                let mut joined: Option<Vec<std::rc::Rc<std::collections::HashSet<String>>>> = None;
+                let mut joined: Option<Vec<SharedSet<String>>> = None;
                 // Each arm starts from the facts before the `match`, and the arms join after it.
                 let start = BranchStart {
                     facts: self.consteval.constraints.clone(),

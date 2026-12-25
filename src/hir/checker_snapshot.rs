@@ -12,7 +12,7 @@
 //! Lists and tables that grow with the size of the program (`MonoState`, `TrafficState`,
 //! `old_values`, `exit_values`, `end_values`, `tensor_values`, the declared and used names) are
 //! not copied in full when a snapshot starts. The tables of each scope and the borrow sets are
-//! shared through `Rc`, so a copy costs one count per scope.
+//! `SharedSet`s and `SharedMap`s, so a copy costs one count per scope.
 //! A snapshot before a loop keeps only their lengths; a snapshot after the first pass keeps
 //! only the items added past that point.
 
@@ -22,6 +22,7 @@ use crate::hir::check_state::{
     CallSite, MemoryCopy, MonoState, Placement, TrackedMapSnapshot, TrackedSetSnapshot,
     TrafficState,
 };
+use crate::hir::shared::{SharedMap, SharedSet};
 use crate::symbol::Symbol;
 use crate::syntax::{Function, Span, StructDecl, Topology, Type};
 use std::collections::{HashMap, HashSet};
@@ -32,13 +33,13 @@ use std::collections::{HashMap, HashSet};
 /// first pass, `added` holds the items that pass pushed past `base`, and restoring cuts back to
 /// `base` and puts them back.
 #[derive(Clone)]
-struct ListSnapshot<T> {
+pub(crate) struct ListSnapshot<T> {
     base: usize,
     added: Vec<T>,
 }
 
 impl<T> ListSnapshot<T> {
-    fn capture(list: &[T], before: Option<&Self>) -> Self
+    pub(crate) fn capture(list: &[T], before: Option<&Self>) -> Self
     where
         T: Clone,
     {
@@ -66,7 +67,7 @@ impl<T> ListSnapshot<T> {
         }
     }
 
-    fn restore(self, list: &mut Vec<T>) {
+    pub(crate) fn restore(self, list: &mut Vec<T>) {
         assert!(
             list.len() >= self.base,
             "an append-only list shrank from {} to {} before restore",
@@ -350,7 +351,7 @@ impl TrafficSnapshot {
 #[derive(Clone)]
 pub(crate) struct CheckerSnapshot {
     worker: crate::session::LocalWorkerState,
-    scopes: Vec<std::rc::Rc<HashMap<crate::symbol::Symbol, crate::hir::env::ScopeVar>>>,
+    scopes: Vec<SharedMap<crate::symbol::Symbol, crate::hir::env::ScopeVar>>,
     allow_cross_topology: bool,
     print_borrow_clauses: Option<crate::symbol::Symbol>,
     trusted: Option<std::collections::BTreeSet<crate::hir::check::audit::Trusted>>,
@@ -405,8 +406,8 @@ pub(crate) struct CheckerSnapshot {
         crate::syntax::Span,
         crate::syntax::LocalId,
     )>,
-    literal_typed_lets: Vec<std::rc::Rc<HashSet<String>>>,
-    string_literal_lets: Vec<std::rc::Rc<HashMap<String, usize>>>,
+    literal_typed_lets: Vec<SharedSet<String>>,
+    string_literal_lets: Vec<SharedMap<String, usize>>,
     changed_vars: std::collections::HashSet<String>,
     fact_change_frames: Vec<Vec<(String, bool)>>,
     references_from_raw_pointers: std::collections::HashSet<crate::syntax::LocalId>,
@@ -941,7 +942,7 @@ mod tests {
     /// pass puts it back and drops what the second pass did.
     #[test]
     fn checker_snapshot_shares_the_scopes_and_restores_both_passes() {
-        use crate::hir::borrow_cx::{insert_shared, LoopExits};
+        use crate::hir::borrow_cx::LoopExits;
         use crate::hir::env::GlobalAstEnv;
         use crate::syntax::{ElementType, Expr, IdentifierExpr};
         use std::rc::Rc;
@@ -975,12 +976,12 @@ mod tests {
             .push(("outer".into(), Span::default(), outer_id));
         c.declared_names.insert("outer".into());
         c.used_vars.insert(outer_id);
-        Rc::make_mut(&mut c.literal_typed_lets[outer]).insert("outer".into());
-        Rc::make_mut(&mut c.string_literal_lets[outer]).insert("s".into(), 2);
-        insert_shared(&mut c.borrow.mutable_vars[outer], "outer");
-        insert_shared(&mut c.borrow.bound_behind_ref[outer], "outer");
+        c.literal_typed_lets[outer].insert("outer".into());
+        c.string_literal_lets[outer].insert("s".into(), 2);
+        c.borrow.mutable_vars[outer].insert_ref("outer");
+        c.borrow.bound_behind_ref[outer].insert_ref("outer");
         c.borrow.loop_exits.push(LoopExits {
-            changed_before: Rc::new(["outer".to_string()].into_iter().collect()),
+            changed_before: HashSet::from(["outer".to_string()]).into(),
             ..Default::default()
         });
         // The scope of the loop body.
@@ -988,11 +989,11 @@ mod tests {
         let inner = c.scopes.len() - 1;
 
         let before = c.snapshot();
-        assert!(Rc::ptr_eq(&before.scopes[outer], &c.scopes[outer]));
-        assert!(Rc::ptr_eq(&before.scopes[inner], &c.scopes[inner]));
+        assert!(before.scopes[outer].ptr_eq(&c.scopes[outer]));
+        assert!(before.scopes[inner].ptr_eq(&c.scopes[inner]));
         assert!(Rc::ptr_eq(&before.pointer_function, &c.pointer_function));
-        let shared = |a: &Vec<Rc<HashSet<String>>>, b: &Vec<Rc<HashSet<String>>>| {
-            a.iter().zip(b).all(|(a, b)| Rc::ptr_eq(a, b))
+        let shared = |a: &[SharedSet<String>], b: &[SharedSet<String>]| {
+            a.iter().zip(b).all(|(a, b)| a.ptr_eq(b))
         };
         assert!(shared(&before.borrow.moved_vars, &c.borrow.moved_vars));
         assert!(shared(&before.borrow.mutable_vars, &c.borrow.mutable_vars));
@@ -1001,10 +1002,9 @@ mod tests {
             &c.borrow.bound_behind_ref
         ));
         assert!(shared(&before.literal_typed_lets, &c.literal_typed_lets));
-        assert!(Rc::ptr_eq(
-            &before.borrow.loop_exits[0].changed_before,
-            &c.borrow.loop_exits[0].changed_before
-        ));
+        assert!(before.borrow.loop_exits[0]
+            .changed_before
+            .ptr_eq(&c.borrow.loop_exits[0].changed_before));
 
         // The first pass: `first` and a new `s`, with a text of 5 letters, in the body.
         let first_id = insert(&mut c, "first", i32_ty.clone());
@@ -1015,16 +1015,16 @@ mod tests {
             .push(("first".into(), Span::default(), first_id));
         c.declared_names.insert("first".into());
         c.used_vars.insert(first_id);
-        Rc::make_mut(&mut c.literal_typed_lets[inner]).insert("first".into());
-        Rc::make_mut(&mut c.string_literal_lets[inner]).insert("s".into(), 5);
-        insert_shared(&mut c.borrow.moved_vars[inner], "first");
+        c.literal_typed_lets[inner].insert("first".into());
+        c.string_literal_lets[inner].insert("s".into(), 5);
+        c.borrow.moved_vars[inner].insert_ref("first");
         assert_eq!(
             c.text_len(&name("s")),
             Some(5),
             "the inner `s` hides the outer one"
         );
-        assert!(Rc::ptr_eq(&before.scopes[outer], &c.scopes[outer]));
-        assert!(!Rc::ptr_eq(&before.scopes[inner], &c.scopes[inner]));
+        assert!(before.scopes[outer].ptr_eq(&c.scopes[outer]));
+        assert!(!before.scopes[inner].ptr_eq(&c.scopes[inner]));
         assert!(before.scopes[inner].is_empty());
         assert!(before.borrow.moved_vars[inner].is_empty());
         assert!(before.literal_typed_lets[inner].is_empty());
@@ -1047,10 +1047,12 @@ mod tests {
             .is_none());
         assert_eq!(c.text_len(&name("s")), Some(2), "the outer `s` again");
         // It changes a set of the outer scope, which the snapshots keep as it was.
-        insert_shared(&mut c.borrow.mutable_vars[outer], "second");
-        Rc::make_mut(&mut c.borrow.loop_exits[0].changed_before).insert("second".into());
+        c.borrow.mutable_vars[outer].insert_ref("second");
+        c.borrow.loop_exits[0]
+            .changed_before
+            .insert("second".into());
         let second = c.new_local("second", crate::syntax::LocalKind::Let);
-        Rc::make_mut(&mut c.scopes[outer]).insert(
+        c.scopes[outer].insert(
             "second".into(),
             crate::hir::env::ScopeVar {
                 ty: (i32_ty.clone(), Topology::CPU),
@@ -1060,7 +1062,7 @@ mod tests {
         );
         c.declared_names.insert("second".into());
         insert(&mut c, "s", i32_ty.clone());
-        Rc::make_mut(&mut c.string_literal_lets[inner]).insert("s".into(), 9);
+        c.string_literal_lets[inner].insert("s".into(), 9);
         assert!(!before.borrow.mutable_vars[outer].contains("second"));
         assert!(!before.borrow.loop_exits[0]
             .changed_before

@@ -1190,7 +1190,7 @@ impl<'a> TypeChecker<'a> {
         };
         let saved = self.pointer_facts.clone();
         for i in (self.pointer_function.scope..self.scopes.len()).rev() {
-            let vars = Rc::clone(&self.scopes[i]);
+            let vars = self.scopes[i].clone();
             self.pointer_facts_end_storage(&vars);
         }
         let mut names = HashMap::new();
@@ -1495,7 +1495,7 @@ impl<'a> TypeChecker<'a> {
         };
         let before = self.pointer_facts.clone();
         for i in (depth..self.scopes.len()).rev() {
-            let vars = Rc::clone(&self.scopes[i]);
+            let vars = self.scopes[i].clone();
             self.pointer_facts_end_scope(&vars);
         }
         let state = std::mem::replace(&mut self.pointer_facts, before);

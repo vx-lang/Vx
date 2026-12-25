@@ -11,15 +11,13 @@
 //===----------------------------------------------------------------------===//
 
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
 
 use super::*;
 
 use crate::hir;
-use crate::hir::borrow_cx::{
-    insert_map_shared, insert_shared, remove_map_shared, remove_shared, BlockUses, StoreHolder,
-};
+use crate::hir::borrow_cx::{BlockUses, StoreHolder};
 use crate::hir::env::{AssignmentTarget, BorrowRecord};
+use crate::hir::shared::SharedSet;
 
 /// The constant values and the scope of each, read before a statement that is a call.
 pub(crate) struct ValuesBeforeACall {
@@ -97,7 +95,7 @@ pub(crate) enum ValuesBeforeALoop {
 
 /// See [`TypeChecker::save_flow_state`].
 pub(crate) struct FlowState {
-    moved: Vec<Rc<HashSet<String>>>,
+    moved: Vec<SharedSet<String>>,
     borrows: HashMap<crate::symbol::Symbol, Vec<crate::hir::env::BorrowRecord>>,
     drops: crate::hir::check::drops::DropFrames,
     loop_exit_borrows: crate::hir::borrow_cx::LoopExitBorrowCount,
@@ -1203,9 +1201,9 @@ impl<'a> TypeChecker<'a> {
                 .last_mut()
                 .expect("a `let` is in a scope");
             if from_literal {
-                insert_shared(here, name.as_ref());
+                here.insert_ref(name.as_ref());
             } else {
-                remove_shared(here, name.as_ref());
+                here.remove(name.as_ref());
             }
             ty
         };
@@ -1218,9 +1216,9 @@ impl<'a> TypeChecker<'a> {
             .last_mut()
             .expect("a `let` is in a scope");
         if let Some(len) = text_len {
-            insert_map_shared(here, name.as_ref(), len);
+            here.insert_ref(name.as_ref(), len);
         } else {
-            remove_map_shared(here, name.as_ref());
+            here.remove(name.as_ref());
         }
 
         // The region's device has to represent what the body builds. A type annotation, or a
@@ -2202,7 +2200,7 @@ impl<'a> TypeChecker<'a> {
         self.borrow
             .loop_exits
             .push(crate::hir::borrow_cx::LoopExits {
-                changed_before: Rc::new(std::mem::take(&mut self.changed_vars)),
+                changed_before: SharedSet::from(std::mem::take(&mut self.changed_vars)),
                 passes,
                 outer_depth,
                 order: self.traffic.placement_order,
@@ -2301,7 +2299,7 @@ impl<'a> TypeChecker<'a> {
     /// variable is moved if any path out of it moved it.
     fn settle_loop_moves(
         &mut self,
-        marks_before: Vec<Rc<std::collections::HashSet<String>>>,
+        marks_before: Vec<SharedSet<String>>,
         outer_depth: usize,
         body: &[Statement],
         span: &syntax::Span,
@@ -2309,10 +2307,8 @@ impl<'a> TypeChecker<'a> {
         let end = self.branch_end(body);
         let exits = self.borrow.loop_exits.pop().expect("pushed by the loop");
         self.borrow.add_back(exits.borrows_at_break);
-        let changed_in_loop = std::mem::replace(
-            &mut self.changed_vars,
-            Rc::unwrap_or_clone(exits.changed_before),
-        );
+        let changed_in_loop =
+            std::mem::replace(&mut self.changed_vars, exits.changed_before.into_inner());
         self.changed_vars.extend(changed_in_loop.iter().cloned());
         self.check_tasks_in_loop(outer_depth, &changed_in_loop, span);
         self.warn_repeated_transfers(exits.transfers, body);
@@ -2325,7 +2321,7 @@ impl<'a> TypeChecker<'a> {
                 .iter()
                 .zip(&marks_before)
                 .take(outer_depth)
-                .filter(|(after, before)| !Rc::ptr_eq(after, before))
+                .filter(|(after, before)| !after.ptr_eq(before))
                 .flat_map(|(after, before)| after.difference(before).cloned())
                 .collect();
             moved.sort();
@@ -2610,7 +2606,7 @@ impl<'a> TypeChecker<'a> {
         self.borrow
             .loop_exits
             .push(crate::hir::borrow_cx::LoopExits {
-                changed_before: Rc::new(std::mem::take(&mut self.changed_vars)),
+                changed_before: SharedSet::from(std::mem::take(&mut self.changed_vars)),
                 outer_depth,
                 order: self.traffic.placement_order,
                 ..Default::default()
@@ -6899,11 +6895,9 @@ mod proof_cache_tests {
             );
             // A new type of the local that the fact names discards the cache.
             let outer = checker.scopes.len() - 2;
-            Rc::make_mut(&mut checker.scopes[outer])
-                .get_mut("x")
-                .expect("the parameter is in its scope")
-                .ty
-                .0 = Type::Scalar(ElementType::U16);
+            let mut x = checker.scopes[outer]["x"].clone();
+            x.ty.0 = Type::Scalar(ElementType::U16);
+            checker.scopes[outer].insert("x".into(), x);
             checker.cached_proof_facts(false);
             assert!(
                 checker.proof_cache.as_ref().unwrap().warnings.is_empty(),
@@ -6963,6 +6957,184 @@ fn take(i : Item) -> i32 { return i.v; }
             .iter()
             .filter(|d| d.starts_with("Some(E4001)"))
             .collect()
+    }
+
+    /// A field that gets a new value after a move can move again.
+    #[test]
+    fn a_field_with_a_new_value_can_move_again() {
+        let source = format!(
+            "{ITEM}impl Drop for Item {{ fn drop(self : &mut Item) -> void {{ }} }}
+struct Pair {{ l : Item, r : Item }}
+fn f() -> i32 {{
+  let mut p = Pair {{ l : Item {{ v : 1 }}, r : Item {{ v : 2 }} }};
+  let x = take(p.l);
+  p.l = Item {{ v : 3 }};
+  return x + take(p.l);
+}}"
+        );
+        let diagnostics = diagnostics_of(&[&source]);
+        assert!(
+            moves_after_a_move(&diagnostics).is_empty(),
+            "{diagnostics:#?}"
+        );
+    }
+
+    /// The second `a` hides a `mut` variable of the same block, but is not `mut` itself.
+    #[test]
+    fn a_let_without_mut_that_hides_a_mut_variable_cannot_change() {
+        let diagnostics = diagnostics_of(&["fn f() -> i32 {
+  let mut a = 1;
+  a = 2;
+  let a = a;
+  a = 3;
+  return a;
+}"]);
+        let refused = diagnostics
+            .iter()
+            .filter(|d| d.starts_with("Some(E4010)"))
+            .count();
+        assert_eq!(refused, 1, "{diagnostics:#?}");
+    }
+
+    /// The second `n` hides a `let` of a literal, but its value is not a literal. The error
+    /// must not say that it is.
+    #[test]
+    fn a_let_that_hides_a_let_of_a_literal_gets_no_note_about_a_literal() {
+        let diagnostics = diagnostics_of(&["fn f(y : i32, z : i64) -> i64 {
+  let n = 5;
+  let n = y + n;
+  return n + z;
+}"]);
+        assert!(
+            diagnostics.iter().any(|d| d.starts_with("Some(E3004)")),
+            "`n` is an i32 and `z` is an i64: {diagnostics:#?}"
+        );
+        assert!(
+            !diagnostics.iter().any(|d| d.contains("from a literal")),
+            "{diagnostics:#?}"
+        );
+    }
+
+    /// `a` changes only before the loop, so its `mut` is needed.
+    #[test]
+    fn a_change_before_a_loop_still_counts_after_the_loop() {
+        let source = |change: &str| {
+            format!(
+                "fn f() -> i32 {{
+  let mut a = 1;
+  {change}
+  for i in 0..2 {{ let _k = i; }}
+  return a;
+}}"
+            )
+        };
+        let warns = |change: &str| {
+            let diagnostics = diagnostics_of(&[&source(change)]);
+            diagnostics.iter().any(|d| d.starts_with("Some(W1004)"))
+        };
+        assert!(!warns("a = 2;"));
+        assert!(warns(""), "the control: nothing changes `a`");
+    }
+
+    /// The third statement moves `a`, and only one branch gives it a new value. The flag that
+    /// says `a` is moved becomes true right after the third statement.
+    #[test]
+    fn the_moved_flag_is_set_after_the_statement_that_moves() {
+        let source = format!(
+            "{ITEM}impl Drop for Item {{ fn drop(self : &mut Item) -> void {{ }} }}
+fn f(c : bool) -> i32 {{
+  let z = 1;
+  let mut a = Item {{ v : 1 }};
+  let x = take(a);
+  if c {{ a = Item {{ v : 3 }}; }}
+  return x + z;
+}}"
+        );
+        let (checked, diagnostics) = check_modules(&[&source]);
+        assert!(
+            moves_after_a_move(&diagnostics).is_empty(),
+            "{diagnostics:#?}"
+        );
+        let body = &checked.functions.last().expect("`f`").body;
+        let set = body
+            .iter()
+            .position(crate::hir::check::drops::sets_a_moved_flag)
+            .unwrap_or_else(|| panic!("no flag is set: {body:#?}"));
+        assert!(
+            matches!(&body[set - 1], Statement::LetDecl(l) if l.name.as_ref() == "x"),
+            "{body:#?}"
+        );
+    }
+
+    /// `t = t + b` writes in place into `t`'s buffer, so no drop of `t` follows the assignment.
+    #[test]
+    fn no_drop_of_t_follows_an_assignment_that_reads_t() {
+        let (checked, diagnostics) = check_modules(&["fn f() -> f32 {
+  let b : Tensor<f32, [2]> = [1.0, 2.0];
+  let mut t : Tensor<f32, [2]> = [3.0, 4.0];
+  t = t + b;
+  return t[0];
+}"]);
+        let body = &checked.functions[0].body;
+        let assign = body
+            .iter()
+            .position(|s| matches!(s, Statement::Assign(a) if matches!(&a.lhs, Expr::Identifier(i) if i.name.as_ref() == "t")))
+            .unwrap_or_else(|| panic!("no assignment to `t`: {diagnostics:#?}"));
+        assert!(
+            !matches!(&body[assign + 1], Statement::Drop(d) if d.name.as_ref() == "t"),
+            "{body:#?}"
+        );
+    }
+
+    /// A name bound by a `match` on a reference cannot move a field out. A `let` of the same
+    /// name in that arm owns its value and can move its field out.
+    #[test]
+    fn a_match_arm_on_a_reference_blocks_field_moves_until_shadowed() {
+        let header = format!(
+            "{ITEM}impl Drop for Item {{ fn drop(self : &mut Item) -> void {{ }} }}
+struct Pair {{ l : Item }}"
+        );
+        let moved = diagnostics_of(&[&format!(
+            "{header}
+fn take_field(x : &Pair) -> Item {{
+  return match x {{ y => {{ y.l }} }};
+}}"
+        )]);
+        assert!(
+            moved.iter().any(|d| d.starts_with("Some(E4008)")
+                && d.contains("part of a value behind a reference")),
+            "{moved:#?}"
+        );
+
+        let shadowed = diagnostics_of(&[&format!(
+            "{header}
+fn take_owned(x : &Pair) -> Item {{
+  return match x {{ y => {{ let y = Pair {{ l : Item {{ v : 1 }} }}; y.l }} }};
+}}"
+        )]);
+        assert!(
+            !shadowed.iter().any(|d| d.starts_with("Some(E4008)")),
+            "{shadowed:#?}"
+        );
+    }
+
+    /// The checker checks the body of a generic function at a call. The `n` in the type of its
+    /// parameter is then the `n` of the caller, and the body can read it. The `let` of `t` has
+    /// an error of its own, so the test looks only for an undefined variable (E2001).
+    #[test]
+    fn a_generic_function_reads_a_dimension_of_its_caller() {
+        let diagnostics = diagnostics_of(&["fn first<T>(a : &Tensor<T, [n]>) -> T {
+  return a[n - n];
+}
+fn f() -> f32 {
+  let n = 2;
+  let t : Tensor<f32, [n]> = [1.0, 2.0];
+  return first(&t);
+}"]);
+        assert!(
+            !diagnostics.iter().any(|d| d.starts_with("Some(E2001)")),
+            "{diagnostics:#?}"
+        );
     }
 
     /// The control: a second move of `a` is an error.
@@ -7463,7 +7635,7 @@ fn main() -> i32 { return f(9); }";
         checker.push_scope();
         let outer = checker.scopes.len() - 1;
         let outer_n = checker.new_local("n", crate::syntax::LocalKind::Let);
-        Rc::make_mut(&mut checker.scopes[outer]).insert(
+        checker.scopes[outer].insert(
             "n".into(),
             crate::hir::env::ScopeVar {
                 ty: i32_type.clone(),
@@ -7481,7 +7653,7 @@ fn main() -> i32 { return f(9); }";
         checker.push_scope();
         let inner = checker.scopes.len() - 1;
         let inner_n = checker.new_local("n", crate::syntax::LocalKind::Let);
-        Rc::make_mut(&mut checker.scopes[inner]).insert(
+        checker.scopes[inner].insert(
             "n".into(),
             crate::hir::env::ScopeVar {
                 ty: i32_type,
@@ -7516,7 +7688,7 @@ fn main() -> i32 { return f(9); }";
         let scope = checker.scopes.len() - 1;
         let first = checker.new_local("n", crate::syntax::LocalKind::Let);
         let second = checker.new_local("n", crate::syntax::LocalKind::Let);
-        Rc::make_mut(&mut checker.scopes[scope]).insert(
+        checker.scopes[scope].insert(
             "n".into(),
             crate::hir::env::ScopeVar {
                 ty: (
