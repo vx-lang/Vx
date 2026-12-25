@@ -1,0 +1,70 @@
+//===- returning_the_address_of_a_reference_parameter.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s '--implicit-check-not=Error['
+//
+// For a reference parameter `p`, `&p` is the address of `p` in the function's own stack frame,
+// so it cannot leave the function. `&m.x` and `&*p` point at the caller's memory, so they can.
+
+struct Slot {
+  x : i32,
+}
+
+struct Holder {
+  r : &&i32,
+}
+
+fn address_of_p(p : &i32) -> &&i32 {
+  // CHECK: Error[E4005] at {{.*}}returning_the_address_of_a_reference_parameter.vx:[[@LINE+1]]:3: this returns a value that points into this function's stack frame
+  return &p;
+}
+
+fn address_of_p_through_a_variable(p : &i32) -> &&i32 {
+  let q = &p;
+  // CHECK: Error[E4005] at {{.*}}returning_the_address_of_a_reference_parameter.vx:[[@LINE+1]]:3: this returns a value that points into this function's stack frame
+  return q;
+}
+
+fn mutable_address_of_p(mut p : &mut i32) -> &mut &mut i32 {
+  // CHECK: Error[E4005] at {{.*}}returning_the_address_of_a_reference_parameter.vx:[[@LINE+1]]:3: this returns a value that points into this function's stack frame
+  return &mut p;
+}
+
+fn address_of_p_in_a_struct(p : &i32) -> Holder {
+  // CHECK: Error[E4005] at {{.*}}returning_the_address_of_a_reference_parameter.vx:[[@LINE+1]]:3: this returns a value that points into this function's stack frame
+  return Holder {
+    r: &p
+  };
+}
+
+fn address_of_p_stored_through_out(p : &i32, out : &mut &&i32) -> void {
+  // CHECK: Error[E4005] at {{.*}}returning_the_address_of_a_reference_parameter.vx:[[@LINE+1]]:3: this stores a value that points into this function's stack frame through a reference
+  *out = &p;
+}
+
+impl Slot {
+  fn address_of_self(self : &Self) -> &&Slot {
+    // CHECK: Error[E4005] at {{.*}}returning_the_address_of_a_reference_parameter.vx:[[@LINE+1]]:5: this returns a value that points into this function's stack frame
+    return &self;
+  }
+}
+
+fn field_of_m(m : &Slot) -> &i32 {
+  return &m.x;
+}
+
+fn what_p_points_at(p : &i32) -> &i32 {
+  return &*p;
+}
+
+fn p_itself(p : &i32) -> &i32 {
+  return p;
+}
+
+fn main() -> i32 {
+  return 0;
+}
