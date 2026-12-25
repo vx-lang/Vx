@@ -36,9 +36,7 @@ fn mutable_address_of_p(mut p : &mut i32) -> &mut &mut i32 {
 
 fn address_of_p_in_a_struct(p : &i32) -> Holder {
   // CHECK: Error[E4005] at {{.*}}returning_the_address_of_a_reference_parameter.vx:[[@LINE+1]]:3: this returns a value that points into this function's stack frame
-  return Holder {
-    r: &p
-  };
+  return Holder { r: &p };
 }
 
 fn address_of_p_stored_through_out(p : &i32, out : &mut &&i32) -> void {
