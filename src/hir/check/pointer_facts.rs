@@ -620,7 +620,7 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// The variable that `id` names.
-    fn pointer_var_of(&self, id: &IdentifierExpr) -> Var {
+    pub(crate) fn pointer_var_of(&self, id: &IdentifierExpr) -> Var {
         Var {
             name: id.name.clone(),
             local: self.local_of_use(id),
@@ -700,7 +700,12 @@ impl<'a> TypeChecker<'a> {
 
     /// The facts at the start of the body of `func`: each raw pointer parameter has a base of
     /// its own, and each pointer `requires` is a fact. `valid(p, n)` also says that `n >= 0`.
-    pub(crate) fn start_pointer_facts(&mut self, func: &Function) {
+    /// `param_locals` holds the local of each parameter of `func`.
+    pub(crate) fn start_pointer_facts(
+        &mut self,
+        func: &Function,
+        param_locals: &[crate::syntax::LocalId],
+    ) {
         self.pointer_facts = PointerFacts::default();
         let well_formed = |e: &&Expr| {
             read_clause(e).is_some()
@@ -726,14 +731,17 @@ impl<'a> TypeChecker<'a> {
                 .chain([("return".into(), func.return_type.clone())])
                 .collect(),
         });
-        for (name, ty) in &func.params {
+        for ((name, ty), local) in func.params.iter().zip(param_locals) {
             if matches!(ty, Type::Pointer(..)) {
                 let base = self.new_base(Memory::Other);
                 let entry = PointerValue {
                     base,
                     offset: Vec::new(),
                 };
-                let var = self.pointer_var(name);
+                let var = Var {
+                    name: name.clone(),
+                    local: Some(*local),
+                };
                 self.pointer_facts.entries.insert(var, entry);
             }
         }
@@ -958,10 +966,9 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// `let name = init` or `name = init` gave `name` a new value.
-    pub(crate) fn note_pointer_value(&mut self, name: &str, value: Option<PointerValue>) {
+    /// `let name = init` or `name = init` gave the variable `var` a new value.
+    pub(crate) fn note_pointer_value(&mut self, var: Var, value: Option<PointerValue>) {
         if let Some(v) = value {
-            let var = self.pointer_var(name);
             self.pointer_facts.entries.insert(var, v);
         }
     }

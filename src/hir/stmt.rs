@@ -1300,9 +1300,12 @@ impl<'a> TypeChecker<'a> {
         // from an earlier check of a loop body, so it ends here, after the value read the facts.
         self.set_mutable(name.as_ref(), *_is_mut);
         let pointer = self.pointer_value_for(name.as_ref(), expr);
-        let var = self.pointer_var(name.as_ref());
+        let var = crate::hir::prover::Var {
+            name: name.clone(),
+            local: Some(declared),
+        };
         self.pointer_facts.forget_var(&var);
-        self.note_pointer_value(name.as_ref(), pointer);
+        self.note_pointer_value(var, pointer);
         self.pointer_facts_name_the_result(name.as_ref(), expr);
         self.pointer_facts_note_an_owner(name.as_ref(), expr);
         // `raw::extent(t)` folds to its literal element count first: the prover cannot
@@ -2117,7 +2120,10 @@ impl<'a> TypeChecker<'a> {
         // prove false things. The facts sit above `prev_constraints_len`, so the
         // truncation below drops them at loop exit with the invariants.
         // A pointer fact about this local can stay from an earlier check of an outer loop body.
-        let var = self.pointer_var(iter);
+        let var = crate::hir::prover::Var {
+            name: iter.as_str().into(),
+            local: Some(local),
+        };
         self.pointer_facts.forget_var(&var);
         // Only facts the prover can lower are recorded; an unlowerable bound
         // (a call) would make every later proof in the function warn.
@@ -3928,7 +3934,8 @@ impl<'a> TypeChecker<'a> {
             self.keep_call_result_ensures(&name, &value);
         }
         if let Expr::Identifier(id) = lhs {
-            self.note_pointer_value(id.name.as_ref(), pointer);
+            let var = self.pointer_var_of(id);
+            self.note_pointer_value(var, pointer);
         }
         // The old value of a type with a drop is dropped, which can free memory.
         if !self.drops_glue(&lhs_ty).is_empty() {

@@ -3147,7 +3147,7 @@ impl<'a> TypeChecker<'a> {
         }
         let outer_invariant_goals = self.start_invariant_proofs(func);
         let outer_secret_reads = std::mem::take(&mut self.secret_reads);
-        self.start_pointer_facts(func);
+        self.start_pointer_facts(func, &param_locals);
         self.give_consts_their_values_in_the_contracts(&func.params);
 
         // Pre-scan: gather the value contracts the consumer's asserts impose, so a
