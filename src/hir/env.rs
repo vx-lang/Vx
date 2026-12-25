@@ -1413,38 +1413,45 @@ impl<'a> TypeChecker<'a> {
         );
     }
 
-    /// The compile-time value of `name` and the index of its scope, innermost scope first.
-    /// A variable without a known value hides the values of outer variables with its name.
+    /// The variable that `name` is here, by the innermost scope that declares it: the index of
+    /// that scope, its local, and the local's compile-time value if the checker knows it.
     pub(crate) fn consteval_lookup<'v>(
         values: &'v [crate::hir::scope_values::ScopeValues],
         scopes: &[Rc<HashMap<crate::symbol::Symbol, ScopeVar>>],
         name: &str,
-    ) -> Option<(usize, &'v Value)> {
+    ) -> Option<(usize, crate::syntax::LocalId, Option<&'v Value>)> {
         assert_eq!(values.len(), scopes.len());
-        for (index, (scope_values, names)) in values.iter().zip(scopes).enumerate().rev() {
-            if let Some(value) = scope_values.get(name) {
-                return Some((index, value));
-            }
-            if names.contains_key(name) {
-                return None;
-            }
-        }
-        None
+        let (index, var) = (scopes.iter().enumerate().rev())
+            .find_map(|(index, names)| Some((index, names.get(name)?)))?;
+        Some((index, var.local, values[index].get(var.local)))
     }
 
     /// The compile-time value of `name`, if the checker knows it.
     pub(crate) fn known_value(&self, name: &str) -> Option<&Value> {
-        Self::consteval_lookup(&self.consteval.env, &self.scopes, name).map(|(_, value)| value)
+        Self::consteval_lookup(&self.consteval.env, &self.scopes, name)?.2
+    }
+
+    /// The compile-time value of the variable that `id` names: its local, also when a nearer
+    /// variable of its name hides it, or the variable of its name here when it has no ID.
+    pub(crate) fn known_value_of(&self, id: &IdentifierExpr) -> Option<&Value> {
+        let Some(local) = id.local else {
+            return self.known_value(&id.name);
+        };
+        (self.consteval.env.iter().zip(&self.scopes)).find_map(|(values, names)| {
+            let declares = names.get(&id.name)?.locals().any(|(l, _)| l == local);
+            declares.then(|| values.get(local)).flatten()
+        })
     }
 
     /// One map over every scope, outermost first. Before `on_scope` sees a scope, the map loses
     /// the names that the scope declares: a variable without a known value hides outer ones.
+    /// `on_scope` gets the name and the value of each variable of the scope that has one.
     pub(crate) fn fold_consteval_scopes<T>(
         &self,
         mut on_scope: impl FnMut(
             &mut HashMap<crate::symbol::Symbol, T>,
             usize,
-            &crate::hir::scope_values::ScopeValues,
+            &mut dyn Iterator<Item = (&crate::symbol::Symbol, &Value)>,
         ),
     ) -> HashMap<crate::symbol::Symbol, T> {
         assert_eq!(self.consteval.env.len(), self.scopes.len());
@@ -1458,7 +1465,9 @@ impl<'a> TypeChecker<'a> {
             } else {
                 out.retain(|name, _| !names.contains_key(name));
             }
-            on_scope(&mut out, index, values);
+            let mut known =
+                (names.iter()).filter_map(|(name, var)| Some((name, values.get(var.local)?)));
+            on_scope(&mut out, index, &mut known);
         }
         out
     }
@@ -2979,11 +2988,14 @@ impl<'a> TypeChecker<'a> {
                 Rc::make_mut(self.scopes.last_mut().unwrap()).insert(name.clone(), var);
             }
             // A variable of the caller without a known value hides an outer constant.
-            if let Some((_, v)) = Self::consteval_lookup(&outer_consteval, &outer_scopes, &name) {
+            if let Some((_, _, Some(v))) =
+                Self::consteval_lookup(&outer_consteval, &outer_scopes, &name)
+            {
                 let innermost = self.consteval.env.len() - 1;
+                let local = func.caller_dimension_local(&name);
                 self.consteval
                     .scope_values_mut(innermost)
-                    .insert(name, v.clone());
+                    .insert(local, v.clone());
             }
         }
 
