@@ -2678,7 +2678,7 @@ impl<'a> TypeChecker<'a> {
         let mut after = Vec::new();
         for &(e, ty) in operands {
             let Expr::Identifier(id) = e else { continue };
-            let Some(local) = self.local_of(id.name.as_ref()) else {
+            let Some(local) = self.local_of_use(id) else {
                 continue;
             };
             if !matches!(ty, Type::Tensor(..))
@@ -2995,7 +2995,7 @@ impl<'a> TypeChecker<'a> {
             // when it ends. The loop advances a variable of its own, made here, in memory.
             if let Statement::ForLoop(f) = stmt {
                 if let (Some(_), Expr::Identifier(id)) = (&f.next_fn, &*f.iterable) {
-                    let ty = self.lookup(id.name.as_ref()).map(|(t, _)| t.clone());
+                    let ty = self.lookup_local(id).map(|(t, _)| t.clone());
                     let glue = ty.as_ref().map(|t| self.drops_glue(t)).unwrap_or_default();
                     if let (Some(ty), false) = (ty, glue.is_empty()) {
                         let name = self.drops_fresh("temp");
