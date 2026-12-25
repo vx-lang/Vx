@@ -1268,6 +1268,7 @@ impl<'a> Parser<'a> {
                     shared: false,
                     read_only_source: false,
                     source_borrowed_for_call: false,
+                    route_index: None,
                     span: Span {
                         line: peeked_token.line,
                         column: peeked_token.column,

@@ -116,7 +116,7 @@ let c = npu_matrix_b + npu_matrix;
 
 ## 2. Compile-Time Layouts & Shapes
 
-Vx brings tensor dimensions and bounds checking entirely into the type system via `comptime` const-generics. Instead of relying on runtime panics for dimension mismatches, the `Sema` pass executes layout verification ahead-of-time.
+Vx puts tensor dimensions into the type system with `comptime` const-generics. The `Sema` pass checks the dimensions before the program runs, so a dimension mismatch needs no check at run time.
 
 ```rust
 // Tensor shapes are encoded directly in the type.
@@ -131,7 +131,13 @@ fn matmul(A: Tensor<f32, [M, K]>, B: Tensor<f32, [K, N]>) -> Tensor<f32, [M, N]>
 }
 ```
 
-If dimensions are statically evaluated to mismatch, the compiler will refuse to compile, effectively removing zero-day out-of-bounds runtime errors for standard tensor operations.
+If the dimensions do not match, the compiler refuses the program.
+
+The compiler checks an index in two steps. It refuses an index that it can show to be outside the
+shape, such as a constant or the variable of a `for` loop over a constant range (E8003). The
+program checks each other index of a tensor in CPU code when it runs, and an index outside the
+shape stops the program with an error. `-fno-bounds-checks` turns off the run-time check. A GPU kernel
+has no run-time check.
 
 ### Views of a tensor
 

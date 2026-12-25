@@ -12,13 +12,12 @@
 use super::range_quantifiers::{equal_names, has_a_range, quantifier};
 use crate::hir::check::raw::{expr_mentions, no_fact};
 use crate::hir::check_state::Fact;
-use crate::hir::prover::{is_modelled, substitute_names, to_source};
+use crate::hir::prover::{is_modelled, substitute_vars, to_source};
 use crate::hir::stmt::read_lost_invariant;
 use crate::syntax::{
     ElementType, Expr, FunctionCallExpr, IdentifierExpr, IndexAccessExpr, LogicalOp, LogicalOpExpr,
     NumberExpr, RelationalOp, RelationalOpExpr, Span, Type, UnaryOp,
 };
-use std::collections::HashMap;
 
 /// `fact` after the write `a[i] = ..`, or `None` when the fact must end. A read `a[t]` keeps its
 /// value unless `t == i`, so the fact becomes `t == i || fact`. For the write `a[i][j] = ..`, a
@@ -288,7 +287,7 @@ fn is_a_plain_index(e: &Expr) -> bool {
 fn equal_tensors_as_elements<'t>(
     fact: &Expr,
     a: &str,
-    type_of: &dyn Fn(&str) -> Option<&'t Type>,
+    type_of: &dyn Fn(&IdentifierExpr) -> Option<&'t Type>,
 ) -> Option<Expr> {
     let (Expr::Identifier(x), Expr::Identifier(y)) = equal_names(fact)? else {
         return None;
@@ -299,10 +298,10 @@ fn equal_tensors_as_elements<'t>(
     pairs_as_elements(&[(x, y)], type_of)
 }
 
-/// The tensors `x` for which each case of `fact` says `a == x`. The join of an `if` that copies
-/// a tensor in each branch gives such a fact, as `((k > 3) && (a == c)) || (a == b)` does, with
-/// `c` and `b`. `None` when a case does not say it.
-fn one_of(fact: &Expr, a: &str) -> Option<Vec<IdentifierExpr>> {
+/// The pairs `(a, x)` for which each case of `fact` says `a == x`. The join of an `if` that
+/// copies a tensor in each branch gives such a fact, as `((k > 3) && (a == c)) || (a == b)` does,
+/// with `c` and `b`. `None` when a case does not say it.
+fn one_of(fact: &Expr, a: &str) -> Option<Vec<(IdentifierExpr, IdentifierExpr)>> {
     match fact {
         Expr::LogicalOp(l) if l.op == LogicalOp::Or => {
             let mut tensors = one_of(&l.lhs, a)?;
@@ -313,8 +312,12 @@ fn one_of(fact: &Expr, a: &str) -> Option<Vec<IdentifierExpr>> {
             one_of(&l.lhs, a).or_else(|| one_of(&l.rhs, a))
         }
         _ => match equal_names(fact)? {
-            (Expr::Identifier(x), Expr::Identifier(y)) if x.name.as_ref() == a => Some(vec![y]),
-            (Expr::Identifier(x), Expr::Identifier(y)) if y.name.as_ref() == a => Some(vec![x]),
+            (Expr::Identifier(x), Expr::Identifier(y)) if x.name.as_ref() == a => {
+                Some(vec![(x, y)])
+            }
+            (Expr::Identifier(x), Expr::Identifier(y)) if y.name.as_ref() == a => {
+                Some(vec![(y, x)])
+            }
             _ => None,
         },
     }
@@ -325,22 +328,18 @@ fn one_of(fact: &Expr, a: &str) -> Option<Vec<IdentifierExpr>> {
 pub(crate) fn one_of_tensors_as_elements<'t>(
     fact: &Expr,
     a: &str,
-    type_of: &dyn Fn(&str) -> Option<&'t Type>,
+    type_of: &dyn Fn(&IdentifierExpr) -> Option<&'t Type>,
 ) -> Option<Expr> {
     if !matches!(fact, Expr::LogicalOp(l) if l.op == LogicalOp::Or) {
         return None;
     }
-    let a = IdentifierExpr::new(a.into(), Span::default());
-    let pairs: Vec<_> = (one_of(fact, a.name.as_ref())?.into_iter())
-        .map(|x| (a.clone(), x))
-        .collect();
-    pairs_as_elements(&pairs, type_of)
+    pairs_as_elements(&one_of(fact, a)?, type_of)
 }
 
 /// As `one_of_tensors_as_elements`, for a name of the first fact `x == y` in `fact`.
 pub(crate) fn one_of_any_tensors_as_elements<'t>(
     fact: &Expr,
-    type_of: &dyn Fn(&str) -> Option<&'t Type>,
+    type_of: &dyn Fn(&IdentifierExpr) -> Option<&'t Type>,
 ) -> Option<Expr> {
     fn first_equal_names(fact: &Expr) -> Option<(Expr, Expr)> {
         match fact {
@@ -363,9 +362,9 @@ pub(crate) fn one_of_any_tensors_as_elements<'t>(
 /// shape of numbers.
 fn pairs_as_elements<'t>(
     pairs: &[(IdentifierExpr, IdentifierExpr)],
-    type_of: &dyn Fn(&str) -> Option<&'t Type>,
+    type_of: &dyn Fn(&IdentifierExpr) -> Option<&'t Type>,
 ) -> Option<Expr> {
-    let shape = |name: &str| match type_of(name)? {
+    let shape = |tensor: &IdentifierExpr| match type_of(tensor)? {
         Type::Tensor(element, dims, _) if element.int_bits().is_some() => {
             let lengths = dims.iter().map(|d| match d.as_static()? {
                 Expr::Number(n) => n.value.parse::<i64>().ok(),
@@ -376,14 +375,14 @@ fn pairs_as_elements<'t>(
         _ => None,
     };
     let (first, _) = pairs.first()?;
-    let (element, lengths) = shape(first.name.as_ref())?;
+    let (element, lengths) = shape(first)?;
     // A proof writes a range out two levels deep, so a third would give no fact.
     if lengths.len() > 2 {
         return None;
     }
     for (x, y) in pairs {
         for tensor in [x, y] {
-            if shape(tensor.name.as_ref())? != (element, lengths.clone()) {
+            if shape(tensor)? != (element, lengths.clone()) {
                 return None;
             }
         }
@@ -513,12 +512,13 @@ impl crate::hir::TypeChecker<'_> {
             && only_element_reads(value, a, index.len(), &mut reads, fields_stay);
         // A value that reads `a`, as in `a[i] = a[i] + 1`, reads it before the write. So that
         // tensor gets a new name, `$tensor_N`, and each fact about `a` gets a copy about it.
+        let var = self.var(base);
         let before = match int {
             Some(int) if known && !reads.is_empty() => {
                 let name = format!("$tensor_{}", self.tensor_values.len());
                 self.tensor_values.push(int.clone());
                 let name = Expr::Identifier(IdentifierExpr::new(name.into(), Span::default()));
-                Some(HashMap::from([(base.clone(), name)]))
+                Some([(var.clone(), name)])
             }
             _ => None,
         };
@@ -526,15 +526,9 @@ impl crate::hir::TypeChecker<'_> {
         let mut elements_of_one_of = Vec::new();
         let ended = Fact::new(no_fact());
         let scopes = &self.scopes;
-        let type_of = |name: &str| {
-            scopes
-                .iter()
-                .rev()
-                .find_map(|s| s.get(name))
-                .map(|v| &v.ty.0)
-        };
+        let type_of = |id: &IdentifierExpr| crate::hir::env::type_of_local_in(scopes, id);
         self.consteval.constraints.rewrite_naming(a, |fact| {
-            if !fact.mentions(a) {
+            if !fact.mentions_var(&var) {
                 return None;
             }
             // The write ends the parts of `(a == x) || (a == y)` that name `a`, but the elements
@@ -542,7 +536,7 @@ impl crate::hir::TypeChecker<'_> {
             if let Some(range) = one_of_tensors_as_elements(fact, a, &type_of) {
                 if let Some(before) = &before {
                     if only_element_reads(&range, a, index.len(), &mut Vec::new(), false) {
-                        copies.push(substitute_names(&range, before));
+                        copies.push(substitute_vars(&range, before));
                     }
                 }
                 elements_of_one_of.extend(after_a_write(&range, a, index, fields_stay, exact));
@@ -553,7 +547,7 @@ impl crate::hir::TypeChecker<'_> {
                 if read_lost_invariant(fact).is_none()
                     && only_element_reads(fact, a, index.len(), &mut Vec::new(), false)
                 {
-                    copies.push(substitute_names(fact, before));
+                    copies.push(substitute_vars(fact, before));
                 }
             }
             Some(
@@ -561,10 +555,10 @@ impl crate::hir::TypeChecker<'_> {
                     .map_or_else(|| ended.clone(), Fact::new),
             )
         });
-        self.consteval.add_facts(copies);
-        self.consteval.add_facts(elements_of_one_of);
+        self.add_facts(copies);
+        self.add_facts(elements_of_one_of);
         let value = match &before {
-            Some(before) => substitute_names(value, before),
+            Some(before) => substitute_vars(value, before),
             None => value.clone(),
         };
         let place = index.iter().fold(
@@ -585,6 +579,7 @@ impl crate::hir::TypeChecker<'_> {
 mod tests {
     use super::*;
     use crate::syntax::Dim;
+    use std::collections::HashMap;
 
     fn tensor(element: ElementType, lengths: &[i64]) -> Type {
         let dims = lengths
@@ -612,7 +607,7 @@ mod tests {
             ("m", tensor(ElementType::I64, &[2, 3])),
             ("n", tensor(ElementType::I64, &[2, 3])),
         ]);
-        let type_of = |n: &str| types.get(n);
+        let type_of = |id: &IdentifierExpr| types.get(id.name.as_ref());
         let as_elements =
             |x: &str, y: &str| equal_tensors_as_elements(&equal(name(x), name(y)), x, &type_of);
         let fact = as_elements("r", "t").expect("two tensors of one shape");
@@ -655,7 +650,7 @@ mod tests {
             ("c", tensor(ElementType::I64, &[2, 2, 2])),
             ("d", tensor(ElementType::I64, &[2, 2, 2])),
         ]);
-        let type_of = |n: &str| types.get(n);
+        let type_of = |id: &IdentifierExpr| types.get(id.name.as_ref());
         let as_elements = |x: &str, y: &str, written: &str| {
             equal_tensors_as_elements(&equal(name(x), name(y)), written, &type_of)
         };
@@ -692,7 +687,7 @@ mod tests {
             ("c", tensor(ElementType::I64, &[4])),
             ("e", tensor(ElementType::I64, &[4])),
         ]);
-        let type_of = |n: &str| types.get(n);
+        let type_of = |id: &IdentifierExpr| types.get(id.name.as_ref());
         let r_is = |x: &str| equal(name("r"), name(x));
         // `if x > 3 { r = c; } else if x > 1 { r = e; }` after `let mut r = a;`.
         let chain = logical(
@@ -739,7 +734,7 @@ mod tests {
             ("f", tensor(ElementType::F32, &[4])),
             ("g", tensor(ElementType::F32, &[4])),
         ]);
-        let type_of = |n: &str| types.get(n);
+        let type_of = |id: &IdentifierExpr| types.get(id.name.as_ref());
         let is = |x: &str, y: &str| equal(name(x), name(y));
         let or = |x: Expr, y: Expr| logical(x, LogicalOp::Or, y);
         let as_elements = |fact: &Expr| one_of_any_tensors_as_elements(fact, &type_of);

@@ -47,7 +47,42 @@ fn has(bits: u32, slot: usize) -> bool {
     slot < 32 && bits & (1u32 << slot) != 0
 }
 
+/// What a call's result keeps of one argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArgFlow {
+    /// The result may point where the argument points.
+    Into,
+    /// The result may point only where a reference that the argument holds points.
+    HeldOnly,
+    /// The result keeps nothing of the argument.
+    NotInResult,
+}
+
 impl ReturnProvenance {
+    /// What the result keeps of the argument at `slot`. Only a `FromParams` summary can say
+    /// less than `Into`.
+    pub(crate) fn flow_of(&self, slot: usize) -> ArgFlow {
+        match self {
+            ReturnProvenance::FromParams { .. } if self.includes(slot) => ArgFlow::Into,
+            ReturnProvenance::FromParams { .. } if self.holds(slot) => ArgFlow::HeldOnly,
+            ReturnProvenance::FromParams { .. } => ArgFlow::NotInResult,
+            _ => ArgFlow::Into,
+        }
+    }
+
+    /// The summary that the inline code of [`encode_return_provenance`] stands for. A code has
+    /// no `held` set, so a named parameter is in `into`.
+    pub(crate) fn from_inline_code(code: u8) -> ReturnProvenance {
+        match code {
+            0 => ReturnProvenance::NotAReference,
+            1..=4 => ReturnProvenance::FromParams {
+                into: 1 << (code - 1),
+                held: 0,
+            },
+            _ => ReturnProvenance::AnyParam,
+        }
+    }
+
     /// Does a call whose result is kept keep the borrow that the argument at `slot` makes?
     pub fn includes(&self, slot: usize) -> bool {
         match self {
@@ -1685,6 +1720,22 @@ mod tests {
                 assert!(
                     !prov.includes(slot) || inline_prov_includes(code, slot),
                     "summary {prov:?} flags slot {slot} but the packed code {code} does not"
+                );
+            }
+        }
+    }
+
+    /// A code read back gives a summary that keeps each argument the code keeps.
+    #[test]
+    fn a_summary_read_from_an_inline_code_keeps_what_the_code_keeps() {
+        for code in [0u8, 1, 2, 3, 4, 7] {
+            let prov = ReturnProvenance::from_inline_code(code);
+            assert_eq!(encode_return_provenance(&prov), code);
+            for slot in 0..32 {
+                let kept = prov.flow_of(slot) == ArgFlow::Into;
+                assert!(
+                    !inline_prov_includes(code, slot) || kept,
+                    "code {code} slot {slot}"
                 );
             }
         }

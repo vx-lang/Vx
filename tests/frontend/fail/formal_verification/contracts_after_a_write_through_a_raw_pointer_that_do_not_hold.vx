@@ -7,6 +7,7 @@
 // CHECK: Error[E8001] {{.*}} Function '_a_pointer_in_a_field' cannot prove postcondition
 // CHECK: Error[E8001] {{.*}} Function '_a_call_that_gets_the_pointer' cannot prove postcondition
 // CHECK: Error[E8001] {{.*}} Function '_a_call_that_gets_a_struct_with_the_pointer' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_call_that_gets_a_const_pointer_to_the_pointer' cannot prove postcondition
 // CHECK: Error[E8001] {{.*}} Function '_a_range_of_elements' cannot prove postcondition
 // CHECK: Error[E8001] {{.*}} Function '_a_copy_of_a_tensor' cannot prove postcondition
 // CHECK: Error[E8001] {{.*}} Function '_a_closure_that_writes_through_the_pointer' cannot prove postcondition
@@ -37,6 +38,12 @@ fn _write_seven(p : *mut i64) -> void {
 
 fn _write_seven_through(h : &Holder) -> void {
   let q = h.p;
+  unsafe { *q = 7i64; }
+}
+
+// A write through a `*const` is an error, but the `*mut` that it points to can write.
+fn _write_seven_behind(p : *const *mut i64) -> void {
+  let q = unsafe { *p };
   unsafe { *q = 7i64; }
 }
 
@@ -113,6 +120,15 @@ ensures return == 3i64 {
   };
   v[0i32] = 3i64;
   _write_seven_through(&h);
+  return v[0i32];
+}
+
+fn _a_call_that_gets_a_const_pointer_to_the_pointer(v : &mut Vec<i64>) -> i64
+requires 0i32 < v.len()
+ensures return == 3i64 {
+  let p = v.as_mut_ptr();
+  v[0i32] = 3i64;
+  _write_seven_behind((&p) as *const *mut i64);
   return v[0i32];
 }
 

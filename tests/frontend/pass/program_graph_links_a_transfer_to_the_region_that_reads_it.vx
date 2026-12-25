@@ -1,0 +1,72 @@
+//===- program_graph_links_a_transfer_to_the_region_that_reads_it.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `--diagnostics-json` gives a program graph: which step produces the bytes that another
+// step reads. Two transfers put `ad` and `od` in GPU memory. A `spawn` region reads `ad` and
+// writes `od`. A last transfer brings `od` back to the host.
+//
+// The region reads `ad`, so the transfer of `ad` has an edge to the region. The last transfer
+// reads `od`, which the first transfer of `od` and the region both produced. The region may
+// write only some elements of `od`, so the edge from the older producer has `"may": true`.
+// The transfer to SMEM inside the region is part of the region, which lists its route.
+//
+// RUN: vxc %s --action emit-mlir -o /dev/null --diagnostics-json 2>/dev/null | FileCheck %s
+// CHECK: "program_graph": [
+// CHECK-NEXT: {
+// CHECK-NEXT: "function": "main",
+// CHECK-NEXT: "nodes": [
+// CHECK-NEXT: {"id": 0, "kind": "transfer", "space": "GPU_HBM", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "route_index": 0},
+// CHECK-NEXT: {"id": 1, "kind": "transfer", "space": "GPU_HBM", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "route_index": 1},
+// CHECK-NEXT: {"id": 2, "kind": "spawn", "topology": "Dev", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "spawn_region_index": 0, "route_indices": [2]},
+// CHECK-NEXT: {"id": 3, "kind": "transfer", "space": "CPU_DRAM", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "route_index": 3}
+// CHECK-NEXT: ],
+// CHECK-NEXT: "edges": [
+// CHECK-NEXT: {"from": 0, "to": 2, "buffer": "ad", "space": "GPU_HBM", "buffer_bytes": 16, "may": false},
+// CHECK-NEXT: {"from": 1, "to": 3, "buffer": "od", "space": "GPU_HBM", "buffer_bytes": 16, "may": true},
+// CHECK-NEXT: {"from": 2, "to": 3, "buffer": "od", "space": "GPU_HBM", "buffer_bytes": 16, "may": false}
+// CHECK-NEXT: ],
+// CHECK-NEXT: "loops": [],
+// CHECK-NEXT: "edges_absent_reason": null
+
+Memory CPU_DRAM {}
+Memory GPU_HBM {
+  within: Memory::CPU_DRAM, capacity: 40 GiB, bandwidth: 3 TB/s, managed: cached
+}
+Memory SMEM {
+  within: Memory::GPU_HBM, capacity: 228 KiB, bandwidth: 128 B/cyc,
+  granule: 1 KiB, managed: explicit, scope: sm
+}
+Topology Dev {
+  arch: nvptx64,
+  memory: Memory::GPU_HBM,
+  visible: [Memory::GPU_HBM, Memory::SMEM],
+  transfer Memory::CPU_DRAM -> Memory::GPU_HBM : 63 GB/s,
+  transfer Memory::GPU_HBM -> Memory::SMEM
+}
+
+fn main() -> i32 {
+  let mut a = unsafe { Tensor<f32, [2, 2]>::uninit() };
+  let mut o = unsafe { Tensor<f32, [2, 2]>::uninit() };
+  for i in 0..2 {
+    for d in 0..2 {
+      a[i][d] = ((i + d) as f32) * 0.5;
+      o[i][d] = 0.0;
+    }
+  }
+  let ad = transfer(a, Memory::GPU_HBM);
+  let mut od = transfer(o, Memory::GPU_HBM);
+  spawn on(Topology::Dev) {
+    let tile = transfer(ad, Memory::SMEM);
+    for i in 0..2 {
+      for d in 0..2 {
+        od[i][d] = tile[i][d] * 2.0;
+      }
+    }
+  }
+  let _home = transfer(od, Memory::CPU_DRAM);
+  return 0;
+}

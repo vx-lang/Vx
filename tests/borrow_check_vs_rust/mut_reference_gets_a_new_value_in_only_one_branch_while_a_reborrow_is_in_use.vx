@@ -1,0 +1,21 @@
+// `r5` is a shared reborrow `&*m4` of `x2`. Only one branch of an `if` gives `m4` a new
+// reference. When `c` is false, the write through `m4` changes `x2` while `r5` is still in use.
+//
+// RUST: E0506
+// VX: E4009
+fn f(c : bool) -> i64 {
+  let mut x1 = 7i64;
+  let mut x2 = 1i64;
+  let mut m4 = &mut x2;
+  let r5 = &*m4;
+  if c {
+    m4 = &mut x1;
+  }
+  *m4 = 4i64;
+  return *r5;
+}
+
+fn main() -> i32 {
+  println!("{}", f(true));
+  return 0;
+}

@@ -1,0 +1,37 @@
+// `o.give` gets `&mut q4` and then `q4.p`. The second argument reads `q4` while the first
+// argument still borrows `q4` as `&mut`. `q4` is not the receiver of the call.
+//
+// RUST: E0502
+// VX: E4003
+struct R {
+  p : &i64,
+  n : i64,
+}
+
+struct O {
+  k : i64,
+}
+
+impl O {
+  fn give(self : &Self, r : &mut R, x : &i64) -> i64 {
+    r.n = *x;
+    return self.k;
+  }
+}
+
+fn make_r(x : &i64) -> R {
+  return R {
+    p : x, n : 0i64
+  };
+}
+
+fn main() -> i32 {
+  let x1 = 8i64;
+  let o = O {
+    k : 1i64
+  };
+  let mut q4 = make_r(&x1);
+  let z = o.give(&mut q4, q4.p);
+  println!("{}", z);
+  return 0;
+}
