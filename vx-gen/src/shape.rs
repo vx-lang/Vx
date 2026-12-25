@@ -44,7 +44,12 @@ struct Walker<'a, 'b> {
 impl Walker<'_, '_> {
     fn expr(&mut self, e: &Expr, calls_left: u32) {
         match e {
-            Expr::Int(_) | Expr::Bool(_) | Expr::None(_) | Expr::Borrow(_) => {}
+            Expr::Int(_)
+            | Expr::Bool(_)
+            | Expr::None(_)
+            | Expr::Borrow(_)
+            | Expr::BorrowMut(_)
+            | Expr::PtrOf { .. } => {}
             Expr::Var(v) => {
                 if let Some(value) = let_value(self.body, *v) {
                     self.expr(value, calls_left);
@@ -110,6 +115,8 @@ impl Walker<'_, '_> {
                 self.expr(b, calls_left);
             }
             Expr::Some(v, _) => self.expr(v, calls_left),
+            Expr::PtrRead(_) => {}
+            Expr::Unsafe(inner) => self.expr(inner, calls_left),
             Expr::Arith(..) | Expr::Compare(..) | Expr::Logic(..) | Expr::Not(_) => {}
             // Vectors and tensors hold no references.
             Expr::Splat(..)
@@ -137,6 +144,11 @@ fn let_value(body: &Block, v: usize) -> Option<&Expr> {
             Stmt::Let { var, value, .. } if *var == v => return Some(value),
             Stmt::If { then, els, .. } => {
                 if let Some(e) = let_value(then, v).or_else(|| let_value(els, v)) {
+                    return Some(e);
+                }
+            }
+            Stmt::While { body, .. } | Stmt::For { body, .. } => {
+                if let Some(e) = let_value(body, v) {
                     return Some(e);
                 }
             }
@@ -188,6 +200,7 @@ mod tests {
             body: vec![],
             ret_value,
             method_of,
+            requires: vec![],
             not_reaches: vec![],
             ret_from,
             var_count: 2,

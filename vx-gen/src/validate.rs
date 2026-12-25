@@ -20,11 +20,23 @@ use crate::ir::*;
 
 pub fn validate(p: &Program) -> Result<(), String> {
     for (f, def) in p.funcs.iter().enumerate() {
+        for &i in &def.requires {
+            if !matches!(def.params.get(i), Some(Ty::Ptr(_))) {
+                return Err(format!(
+                    "fn{f} has `requires valid(v{i}, 1i64)`, but v{i} is not a raw pointer parameter"
+                ));
+            }
+        }
         let mut c = Checker::new(p);
+        c.ret_ty = Some(def.ret);
+        c.not_reaches = def.not_reaches.clone();
         for (i, ty) in def.params.iter().enumerate() {
             c.declare(i, *ty, false)
                 .map_err(|e| format!("fn{f}: {e}"))?;
             c.points.insert(i, [Point::Param(i)].into());
+            if def.requires.contains(&i) {
+                c.valid_ptrs.insert(i);
+            }
         }
         // The body and the `return` after it share the function's scope.
         c.stmts(&def.body).map_err(|e| format!("fn{f}: {e}"))?;
@@ -98,11 +110,19 @@ struct Checker<'a> {
     scopes: Vec<Vec<usize>>,
     moved: BTreeSet<usize>,
     borrowed: BTreeSet<usize>,
+    mutable_borrowed: BTreeSet<usize>,
+    group_mut: BTreeSet<usize>,
     /// The variables that `match` arms bind. A reference to one could leave its arm.
     arm_binds: BTreeSet<usize>,
     /// For each variable, where the references inside its value may point.
     points: BTreeMap<usize, BTreeSet<Point>>,
+    /// Variables whose raw pointer value is known valid for `requires valid(..)`.
+    valid_ptrs: BTreeSet<usize>,
     in_main: bool,
+    in_unsafe: u32,
+    loop_depth: u32,
+    ret_ty: Option<Ty>,
+    not_reaches: Vec<usize>,
 }
 
 impl<'a> Checker<'a> {
@@ -113,9 +133,16 @@ impl<'a> Checker<'a> {
             scopes: vec![Vec::new()],
             moved: BTreeSet::new(),
             borrowed: BTreeSet::new(),
+            mutable_borrowed: BTreeSet::new(),
+            group_mut: BTreeSet::new(),
             arm_binds: BTreeSet::new(),
             points: BTreeMap::new(),
+            valid_ptrs: BTreeSet::new(),
             in_main: false,
+            in_unsafe: 0,
+            loop_depth: 0,
+            ret_ty: None,
+            not_reaches: Vec::new(),
         }
     }
 
@@ -159,13 +186,20 @@ impl<'a> Checker<'a> {
                 ..
             } => {
                 self.value(value, *ty)?;
-                if *mutable && *ty != Ty::I64 && ty.lanes().is_none() {
+                if *mutable
+                    && *ty != Ty::I64
+                    && ty.lanes().is_none()
+                    && !matches!(ty, Ty::Struct(_))
+                {
                     return Err(format!(
-                        "v{var} is `let mut` but not i64, a vector or a tensor"
+                        "v{var} is `let mut` but not i64, a struct, a vector or a tensor"
                     ));
                 }
                 let points = self.points_of(value);
                 self.points.insert(*var, points);
+                if self.proves_valid_ptr(value) {
+                    self.valid_ptrs.insert(*var);
+                }
                 self.declare(*var, *ty, *mutable)
             }
             Stmt::Assign { var, value } => {
@@ -199,14 +233,112 @@ impl<'a> Checker<'a> {
             }
             Stmt::If { cond, then, els } => {
                 self.value(cond, Ty::Bool)?;
-                let before = self.moved.clone();
+                let before_moved = self.moved.clone();
+                let before_borrowed = self.borrowed.clone();
+                let before_mutable = self.mutable_borrowed.clone();
+                let before_group = self.group_mut.clone();
                 self.block(then)?;
-                let after_then = std::mem::replace(&mut self.moved, before);
+                let after_then_moved = std::mem::replace(&mut self.moved, before_moved);
+                let after_then_borrowed = std::mem::replace(&mut self.borrowed, before_borrowed);
+                let after_then_mutable =
+                    std::mem::replace(&mut self.mutable_borrowed, before_mutable);
+                let after_then_group = std::mem::replace(&mut self.group_mut, before_group);
                 self.block(els)?;
-                self.moved.extend(after_then);
+                self.moved.extend(after_then_moved);
+                self.borrowed.extend(after_then_borrowed);
+                self.mutable_borrowed.extend(after_then_mutable);
+                self.group_mut.extend(after_then_group);
                 Ok(())
             }
+            Stmt::While { counter, body, .. } => {
+                self.declare(*counter, Ty::I64, true)?;
+                let outer: BTreeSet<usize> = self.vars.keys().copied().collect();
+                let before_moved = self.moved.clone();
+                self.loop_depth += 1;
+                let result = self.block(body);
+                self.loop_depth -= 1;
+                result?;
+                self.check_loop_moves(&outer, &before_moved)
+            }
+            Stmt::For { bind, body, .. } => {
+                let outer: BTreeSet<usize> = self.vars.keys().copied().collect();
+                self.scopes.push(Vec::new());
+                let result = (|| {
+                    self.declare(*bind, Ty::I64, false)?;
+                    let before_moved = self.moved.clone();
+                    self.loop_depth += 1;
+                    let result = self.stmts(body);
+                    self.loop_depth -= 1;
+                    result?;
+                    self.check_loop_moves(&outer, &before_moved)
+                })();
+                self.scopes.pop();
+                result
+            }
+            Stmt::Break => {
+                if self.loop_depth == 0 {
+                    return Err("a break outside a loop".to_string());
+                }
+                Ok(())
+            }
+            Stmt::Return { value } => {
+                let ret = self
+                    .ret_ty
+                    .ok_or_else(|| "a return outside a function".to_string())?;
+                self.value(value, ret)?;
+                let points = self.points_of(value);
+                self.check_return_points(&points)
+            }
         }
+    }
+
+    /// Vx refuses a variable that is declared before a loop and moved inside it, because the
+    /// next pass uses it after the move. A variable declared inside the loop is fresh each pass.
+    fn check_loop_moves(
+        &self,
+        outer: &BTreeSet<usize>,
+        before_moved: &BTreeSet<usize>,
+    ) -> Result<(), String> {
+        let moved_here: BTreeSet<usize> = self
+            .moved
+            .difference(before_moved)
+            .copied()
+            .filter(|v| outer.contains(v))
+            .collect();
+        if let Some(v) = moved_here.iter().next() {
+            return Err(format!(
+                "v{v} is moved inside this loop and not given a new value before the loop goes \
+                 round again, so the next pass uses it after the move"
+            ));
+        }
+        Ok(())
+    }
+
+    fn proves_valid_ptr(&self, e: &Expr) -> bool {
+        match e {
+            Expr::PtrOf { .. } => true,
+            Expr::Var(v) => self.valid_ptrs.contains(v),
+            Expr::Unsafe(inner) => self.proves_valid_ptr(inner),
+            _ => false,
+        }
+    }
+
+    fn check_return_points(&self, points: &BTreeSet<Point>) -> Result<(), String> {
+        if let Some(Point::Local(v)) = points.iter().find(|o| matches!(o, Point::Local(_))) {
+            return Err(format!(
+                "a return value can hold a reference into its local v{v}"
+            ));
+        }
+        if let Some(v) = self
+            .not_reaches
+            .iter()
+            .find(|v| points.contains(&Point::Param(**v)))
+        {
+            return Err(format!(
+                "a return value can point into *v{v}, but the function says `!reaches(return, *v{v})`"
+            ));
+        }
+        Ok(())
     }
 
     /// Checks `e` where a value of type `want` is needed.
@@ -231,6 +363,9 @@ impl<'a> Checker<'a> {
                     if self.borrowed.contains(v) {
                         return Err(format!("v{v} moves after `&v{v}` borrowed it"));
                     }
+                    if self.mutable_borrowed.contains(v) || self.group_mut.contains(v) {
+                        return Err(format!("v{v} moves after `&mut v{v}` borrowed it"));
+                    }
                     self.moved.insert(*v);
                 }
                 Ok(ty)
@@ -240,11 +375,55 @@ impl<'a> Checker<'a> {
             )),
             Expr::Borrow(v) => match self.read(*v)? {
                 Ty::Struct(s) => {
+                    if self.mutable_borrowed.contains(v) || self.group_mut.contains(v) {
+                        return Err(format!("v{v} borrows a struct while it is mutably borrowed"));
+                    }
                     self.borrowed.insert(*v);
                     Ok(Ty::Ref(s))
                 }
                 ty => Err(format!("&v{v} borrows a {ty:?}, not a struct")),
             },
+            Expr::BorrowMut(v) => {
+                self.borrow_mut_checked(*v, false)?;
+                let s = match self.in_scope(*v)?.ty {
+                    Ty::Struct(s) => s,
+                    _ => unreachable!("borrow_mut_checked checked the type"),
+                };
+                Ok(Ty::MutRef(s))
+            }
+            Expr::PtrOf { var, s } => {
+                let ty = self.read(*var)?;
+                let mutable = self.in_scope(*var)?.mutable;
+                if ty != Ty::Struct(*s) {
+                    return Err(format!("(&mut v{var}) as *mut S{s} points to a {ty:?}"));
+                }
+                if !mutable {
+                    return Err(format!("(&mut v{var}) as *mut S{s} needs a `let mut` variable"));
+                }
+                if self.borrowed.contains(var)
+                    || self.mutable_borrowed.contains(var)
+                    || self.group_mut.contains(var)
+                {
+                    return Err(format!("v{var} cannot be mutably borrowed again"));
+                }
+                self.mutable_borrowed.insert(*var);
+                Ok(Ty::Ptr(*s))
+            }
+            Expr::PtrRead(base) => {
+                if self.in_unsafe == 0 {
+                    return Err("a raw pointer read outside `unsafe`".to_string());
+                }
+                match self.expr(base)? {
+                    Ty::Ptr(s) => Ok(Ty::Struct(s)),
+                    ty => Err(format!("a read through a {ty:?}, not a raw pointer")),
+                }
+            }
+            Expr::Unsafe(inner) => {
+                self.in_unsafe += 1;
+                let result = self.expr(inner);
+                self.in_unsafe -= 1;
+                result
+            }
             Expr::Field(base, i) => {
                 let (s, root) = self.place(base)?;
                 let ty = self.p.structs[s]
@@ -266,6 +445,13 @@ impl<'a> Checker<'a> {
                             if self.borrowed.contains(&v) {
                                 return Err(format!(
                                     "a field moves out of v{v} after `&v{v}` borrowed it"
+                                ));
+                            }
+                            if self.mutable_borrowed.contains(&v)
+                                || self.group_mut.contains(&v)
+                            {
+                                return Err(format!(
+                                    "a field moves out of v{v} after `&mut v{v}` borrowed it"
                                 ));
                             }
                             self.moved.insert(v);
@@ -293,8 +479,20 @@ impl<'a> Checker<'a> {
                     ));
                 }
                 let method = def.method_of.is_some();
+                let saved_group = self.group_mut.clone();
+                let mut temporary = Vec::new();
                 for (n, (a, ty)) in args.iter().zip(&def.params).enumerate() {
-                    self.value(a, *ty)?;
+                    let temp_mut = matches!(ty, Ty::MutRef(_))
+                        && matches!(a, Expr::BorrowMut(_));
+                    if temp_mut {
+                        let Expr::BorrowMut(v) = a else {
+                            unreachable!("temp_mut checked BorrowMut")
+                        };
+                        self.borrow_mut_checked(*v, true)?;
+                        temporary.push((n, *v));
+                    } else {
+                        self.value(a, *ty)?;
+                    }
                     // Vx uses a method's receiver after the other arguments run, so they must
                     // not move the variable that the receiver is read from.
                     if method && n == 0 {
@@ -302,6 +500,22 @@ impl<'a> Checker<'a> {
                             if self.vars.get(&v).is_some_and(|i| !i.ty.is_copy()) {
                                 self.borrowed.insert(v);
                             }
+                        }
+                    }
+                }
+                self.group_mut = saved_group;
+                for (n, v) in temporary {
+                    if def.ret_from.contains(&n) {
+                        self.mutable_borrowed.insert(v);
+                    }
+                }
+                if self.in_unsafe == 0 {
+                    for p in &def.requires {
+                        let proven = args.get(*p).is_some_and(|a| self.proves_valid_ptr(a));
+                        if !proven {
+                            return Err(format!(
+                                "a safe call to fn{f} does not meet `requires valid(v{p}, 1i64)`"
+                            ));
                         }
                     }
                 }
@@ -402,7 +616,10 @@ impl<'a> Checker<'a> {
                 none,
             } => {
                 self.value(scrutinee, Ty::option(*inner))?;
-                let before = self.moved.clone();
+                let before_moved = self.moved.clone();
+                let before_borrowed = self.borrowed.clone();
+                let before_mutable = self.mutable_borrowed.clone();
+                let before_group = self.group_mut.clone();
                 self.scopes.push(Vec::new());
                 self.declare(*bind, *inner, false)?;
                 self.arm_binds.insert(*bind);
@@ -410,9 +627,17 @@ impl<'a> Checker<'a> {
                 self.points.insert(*bind, points);
                 let ts = self.expr(some)?;
                 self.scopes.pop();
-                let after_some = std::mem::replace(&mut self.moved, before);
+                let after_some_moved = std::mem::replace(&mut self.moved, before_moved);
+                let after_some_borrowed =
+                    std::mem::replace(&mut self.borrowed, before_borrowed);
+                let after_some_mutable =
+                    std::mem::replace(&mut self.mutable_borrowed, before_mutable);
+                let after_some_group = std::mem::replace(&mut self.group_mut, before_group);
                 let tn = self.expr(none)?;
-                self.moved.extend(after_some);
+                self.moved.extend(after_some_moved);
+                self.borrowed.extend(after_some_borrowed);
+                self.mutable_borrowed.extend(after_some_mutable);
+                self.group_mut.extend(after_some_group);
                 if ts != tn {
                     return Err(format!(
                         "the two arms of a match have types {ts:?} and {tn:?}"
@@ -422,11 +647,22 @@ impl<'a> Checker<'a> {
             }
             Expr::If(c, a, b) => {
                 self.value(c, Ty::Bool)?;
-                let before = self.moved.clone();
+                let before_moved = self.moved.clone();
+                let before_borrowed = self.borrowed.clone();
+                let before_mutable = self.mutable_borrowed.clone();
+                let before_group = self.group_mut.clone();
                 let ta = self.expr(a)?;
-                let after_a = std::mem::replace(&mut self.moved, before);
+                let after_a_moved = std::mem::replace(&mut self.moved, before_moved);
+                let after_a_borrowed =
+                    std::mem::replace(&mut self.borrowed, before_borrowed);
+                let after_a_mutable =
+                    std::mem::replace(&mut self.mutable_borrowed, before_mutable);
+                let after_a_group = std::mem::replace(&mut self.group_mut, before_group);
                 let tb = self.expr(b)?;
-                self.moved.extend(after_a);
+                self.moved.extend(after_a_moved);
+                self.borrowed.extend(after_a_borrowed);
+                self.mutable_borrowed.extend(after_a_mutable);
+                self.group_mut.extend(after_a_group);
                 if ta != tb {
                     return Err(format!(
                         "the two values of an if have types {ta:?} and {tb:?}"
@@ -437,9 +673,68 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn value_ty(&self, e: &Expr) -> Option<Ty> {
+        match e {
+            Expr::Int(_) | Expr::Arith(..) | Expr::Lane(..) => Some(Ty::I64),
+            Expr::Bool(_) | Expr::Compare(..) | Expr::Logic(..) | Expr::Not(_) => Some(Ty::Bool),
+            Expr::Var(v) => self.vars.get(v).map(|i| i.ty),
+            Expr::Borrow(v) => match self.vars.get(v)?.ty {
+                Ty::Struct(s) => Some(Ty::Ref(s)),
+                _ => None,
+            },
+            Expr::BorrowMut(v) => match self.vars.get(v)?.ty {
+                Ty::Struct(s) => Some(Ty::MutRef(s)),
+                _ => None,
+            },
+            Expr::PtrOf { s, .. } => Some(Ty::Ptr(*s)),
+            Expr::PtrRead(base) => match self.value_ty(base)? {
+                Ty::Ptr(s) => Some(Ty::Struct(s)),
+                _ => None,
+            },
+            Expr::Unsafe(inner) => self.value_ty(inner),
+            Expr::Field(base, i) => {
+                let s = self.value_ty(base)?.named_struct()?;
+                self.p.structs[s].fields.get(*i).copied()
+            }
+            Expr::Call(f, _) => Some(self.p.funcs[*f].ret),
+            Expr::StructLit(s, _) => Some(Ty::Struct(*s)),
+            Expr::If(_, a, _) => self.value_ty(a),
+            Expr::Some(_, inner) => Some(Ty::option(*inner)),
+            Expr::None(inner) => Some(Ty::option(*inner)),
+            Expr::Match { some, .. } => self.value_ty(some),
+            Expr::Splat(_, n) => Some(Ty::Vector(*n)),
+            Expr::Fill(_, n) => Some(Ty::Tensor(*n)),
+            Expr::TensorLit(xs) => Some(Ty::Tensor(u8::try_from(xs.len()).ok()?)),
+            Expr::VArith(_, a, _) => self.value_ty(a),
+            Expr::VDiv(_, _, ty) => Some(*ty),
+        }
+    }
+
+    fn holds_ref(&self, ty: Ty, seen: &mut BTreeSet<usize>) -> bool {
+        match ty {
+            Ty::Ref(_) | Ty::MutRef(_) => true,
+            Ty::Option(_) => ty.inner().is_some_and(|inner| self.holds_ref(inner, seen)),
+            Ty::Struct(s) => {
+                if !seen.insert(s) {
+                    return false;
+                }
+                self.p.structs[s]
+                    .fields
+                    .iter()
+                    .any(|f| self.holds_ref(*f, seen))
+            }
+            _ => false,
+        }
+    }
+
     /// Where the references inside the value of `e` may point. A call's result points where
     /// the arguments of the parameters in the function's summary point.
     fn points_of(&self, e: &Expr) -> BTreeSet<Point> {
+        if let Some(ty) = self.value_ty(e) {
+            if !self.holds_ref(ty, &mut BTreeSet::new()) {
+                return BTreeSet::new();
+            }
+        }
         match e {
             Expr::Int(_) | Expr::Bool(_) | Expr::None(_) => BTreeSet::new(),
             Expr::Splat(..)
@@ -449,12 +744,32 @@ impl<'a> Checker<'a> {
             | Expr::VArith(..)
             | Expr::VDiv(..) => BTreeSet::new(),
             Expr::Var(v) => self.points.get(v).cloned().unwrap_or_default(),
-            Expr::Borrow(v) => {
+            Expr::Borrow(v) | Expr::BorrowMut(v) => {
                 let mut out = self.points.get(v).cloned().unwrap_or_default();
                 out.insert(Point::Local(*v));
                 out
             }
-            Expr::Field(b, _) | Expr::Some(b, _) => self.points_of(b),
+            Expr::PtrOf { .. } | Expr::PtrRead(_) => BTreeSet::new(),
+            Expr::Unsafe(inner) => self.points_of(inner),
+            Expr::Field(base, i) => {
+                let Some((s, field_ty)) = self.value_ty(base).and_then(|ty| {
+                    let s = ty.named_struct()?;
+                    Some((s, self.p.structs[s].fields.get(*i).copied()?))
+                }) else {
+                    return self.points_of(base);
+                };
+                if !self.holds_ref(field_ty, &mut BTreeSet::new()) {
+                    return BTreeSet::new();
+                }
+                if let Expr::StructLit(_, args) = base.as_ref() {
+                    if let Some(arg) = args.get(*i) {
+                        return self.points_of(arg);
+                    }
+                }
+                let _ = s;
+                self.points_of(base)
+            }
+            Expr::Some(b, _) => self.points_of(b),
             Expr::Call(f, args) => self.p.funcs[*f]
                 .ret_from
                 .iter()
@@ -483,6 +798,34 @@ impl<'a> Checker<'a> {
         Ok(ty)
     }
 
+    fn borrow_mut_checked(&mut self, v: usize, temporary: bool) -> Result<(), String> {
+        let ty = self.read(v)?;
+        let mutable = self.in_scope(v)?.mutable;
+        match ty {
+            Ty::Struct(_) if mutable => {}
+            Ty::Struct(_) => {
+                return Err(format!(
+                    "&mut v{v} borrows a variable that is not `let mut`"
+                ));
+            }
+            ty => return Err(format!("&mut v{v} borrows a {ty:?}, not a struct")),
+        }
+        if self.borrowed.contains(&v) {
+            return Err(format!(
+                "v{v} cannot be borrowed as mutable while it is borrowed as shared"
+            ));
+        }
+        if self.mutable_borrowed.contains(&v) || self.group_mut.contains(&v) {
+            return Err(format!("v{v} cannot be borrowed as mutable twice"));
+        }
+        if temporary {
+            self.group_mut.insert(v);
+        } else {
+            self.mutable_borrowed.insert(v);
+        }
+        Ok(())
+    }
+
     /// The struct of a value whose field is read, and what owns that value. Reading a field
     /// does not move the value.
     fn place(&mut self, e: &Expr) -> Result<(usize, Root), String> {
@@ -502,7 +845,7 @@ impl<'a> Checker<'a> {
         match ty {
             Ty::Struct(s) => Ok((s, root)),
             // Through a reference, nothing can move out.
-            Ty::Ref(s) => Ok((s, Root::ThroughRef)),
+            Ty::Ref(s) | Ty::MutRef(s) => Ok((s, Root::ThroughRef)),
             ty => Err(format!("a field of a {ty:?}")),
         }
     }
@@ -590,6 +933,7 @@ mod tests {
             funcs: vec![FnDef {
                 params: vec![],
                 ret: Ty::I64,
+                requires: vec![],
                 body: vec![let_(0, Ty::I64, Expr::Int(1))],
                 ret_value: Expr::Var(0),
                 method_of: None,
@@ -652,6 +996,7 @@ mod tests {
             funcs: vec![FnDef {
                 params: vec![],
                 ret: Ty::Ref(0),
+                requires: vec![],
                 body: vec![let_(0, Ty::Struct(0), lit)],
                 ret_value: Expr::Borrow(0),
                 method_of: None,
@@ -672,6 +1017,7 @@ mod tests {
         let method = FnDef {
             params: vec![Ty::Ref(0), Ty::Struct(0)],
             ret: Ty::I64,
+            requires: vec![],
             body: vec![],
             ret_value: Expr::Int(0),
             method_of: Some(0),

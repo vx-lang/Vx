@@ -27,7 +27,8 @@ fn program(seed: u64, require: Features) -> (String, Vec<u32>, Features) {
 fn all_features() -> Features {
     Features::parse(
         "structs,nested_structs,calls,field_of_call,if_expr,if_stmt,arith,compare,logic,\
-         untyped_lets,mut_assign,refs,methods,borrow_clauses,options,vectors,tensors",
+         untyped_lets,mut_assign,refs,methods,borrow_clauses,options,vectors,tensors,\
+         loops,break,early_return,mut_refs,raw_pointers",
     )
     .unwrap()
 }
@@ -132,7 +133,8 @@ fn each_mistake_breaks_its_rule() {
 #[test]
 fn the_generator_rarely_gives_up() {
     let all = Features::parse(
-        "structs,nested_structs,calls,field_of_call,refs,methods,borrow_clauses,options,vectors,tensors",
+        "structs,nested_structs,calls,field_of_call,refs,methods,borrow_clauses,options,vectors,tensors,\
+         loops,break,early_return,mut_refs,raw_pointers",
     )
     .unwrap();
     let gave_up = (0..1000)
