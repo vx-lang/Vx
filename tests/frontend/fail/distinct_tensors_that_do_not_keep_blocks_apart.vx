@@ -6,7 +6,8 @@
 //
 //===----------------------------------------------------------------------===//
 // No two elements of a `Distinct` tensor are equal. Each function here still lets two blocks use
-// the same element of `y`, or it breaks the rules of a `Distinct` tensor.
+// the same element of `y`, or it breaks the rules of a `Distinct` tensor. Only
+// `a_let_after_the_region` gets no error.
 //
 // RUN: not vxc %s --host default --machine fleet/h100-sxm.vx --action emit-llvm -o /dev/null 2>&1 | FileCheck %s --implicit-check-not=Error
 
@@ -53,6 +54,17 @@ pub fn a_hidden_parameter(y : &mut Tensor<f32, [?, ?], Memory::HBM>, idx : &Dist
     }
   }
   return;
+}
+
+// The region reads the parameter `idx`. The `let` after the region declares another `idx`.
+pub fn a_let_after_the_region(y : &mut Tensor<f32, [?, ?], Memory::HBM>, idx : &Distinct<Tensor<i32, [?], Memory::HBM>>, n : i32) -> i32 {
+  spawn on(Topology::Device) {
+    for b in 0..n across blocks {
+      y[idx[b]][0] = 1.0;
+    }
+  }
+  let idx = n * 2;
+  return idx;
 }
 
 // A write could make two elements equal.
