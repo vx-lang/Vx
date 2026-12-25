@@ -54,7 +54,8 @@ with AArch64 assembly took 6.94&nbsp;&micro;s (0.33&times;). Over 9 cases, 3 par
 operations each, the geometric mean was 0.97&times; the speed of libcrux's portable code. Bounds
 checks cost Vx at most 3.1%. Half of Vx's time goes to Keccak, the hash function inside ML-KEM.
 On an Intel Xeon 6975P-C, Vx was further behind: 0.69&times; the speed of libcrux's portable
-code and 0.45&times; of mlkem-native's C code. There, Keccak took 72% of Vx's time. The scripts are
+code and 0.45&times; of mlkem-native's C code. There, Keccak took 72% of Vx's time, and a build
+without LLVM's SLP vectorizer ran 1.76 times as fast. The scripts are
 in <a href="https://github.com/vx-lang/Vx/tree/main/benchmarks/pqc"><code>benchmarks/pqc</code></a>,
 and the data and the full reports are in
 <a href="https://github.com/vx-lang/Vx/tree/main/benchmarks/pqc/results/2026-12-24-m4"><code>results/2026-12-24-m4</code></a>
@@ -326,11 +327,43 @@ program on the Xeon shows where. The shares of the samples, as self time:</p>
 <p>If these shares hold for every case, Keccak took about 4 times as long on the Xeon as on the M4.
 The rest of Vx took about 1.5 times as long. So Keccak is where Vx lost on the Xeon.</p>
 
-<p>We have a first lead. vxc compiles for the CPU of the machine that runs it. On a Mac, we
-compiled Keccak for Granite Rapids, the CPU of the Xeon. LLVM turned the scalar Keccak of Vx into
-AVX-512 code, and most of that code moves values between registers. For the M4, the code stays
-scalar. We do not know yet whether the vector code is slower.
-<a href="https://github.com/vx-lang/Vx/issues/5812">#5812</a> tracks it.</p>
+<p>The extra loss came from one pass of LLVM. vxc compiles for the CPU of the machine that
+runs it, and LLVM names the CPU of the Xeon Granite Rapids. For that CPU, the SLP vectorizer of LLVM
+turned the scalar Keccak of Vx into AVX-512 code. This pass packs scalar operations that do the same
+thing into vector instructions. Here, most of the new code only moves values between registers. For
+the M4, the code stays scalar.</p>
+
+<p>We built the Vx program again with the SLP vectorizer turned off, and ran both builds in turn on
+the Xeon. The build without it was faster in all 9 cases. The median time in &micro;s:</p>
+
+<div class="table-scroll">
+<table>
+<thead>
+<tr><th>Set</th><th>Operation</th><th>SLP on</th><th>SLP off</th><th>Speedup</th></tr>
+</thead>
+<tbody>
+<tr><td>ML-KEM-512</td><td>keygen</td><td>27.35</td><td>15.41</td><td>1.77&times;</td></tr>
+<tr><td>ML-KEM-512</td><td>encaps</td><td>27.68</td><td>16.05</td><td>1.72&times;</td></tr>
+<tr><td>ML-KEM-512</td><td>decaps</td><td>35.30</td><td>20.95</td><td>1.68&times;</td></tr>
+<tr><td>ML-KEM-768</td><td>keygen</td><td>44.75</td><td>25.16</td><td>1.78&times;</td></tr>
+<tr><td>ML-KEM-768</td><td>encaps</td><td>46.97</td><td>26.51</td><td>1.77&times;</td></tr>
+<tr><td>ML-KEM-768</td><td>decaps</td><td>57.74</td><td>33.60</td><td>1.72&times;</td></tr>
+<tr><td>ML-KEM-1024</td><td>keygen</td><td>72.49</td><td>40.07</td><td>1.81&times;</td></tr>
+<tr><td>ML-KEM-1024</td><td>encaps</td><td>74.29</td><td>41.27</td><td>1.80&times;</td></tr>
+<tr><td>ML-KEM-1024</td><td>decaps</td><td>88.87</td><td>50.39</td><td>1.76&times;</td></tr>
+<tr><td>all</td><td>geometric mean</td><td></td><td></td><td>1.76&times;, 1.68&ndash;1.81</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Without the SLP vectorizer, Vx took 1.58 times as long on the Xeon as on the M4. The other scalar
+code took about 2 times as long. The switch applies to the whole program, so a part of the gain may
+come from other functions. On the M4, the same switch made the program 1.9% slower
+(<a href="https://github.com/vx-lang/Vx/tree/main/benchmarks/pqc/results/2026-12-25-m4-slp">data</a>),
+so vxc cannot just turn it off for every CPU.
+vxc still runs the SLP vectorizer, and the numbers at the top of this post come from that vxc.
+<a href="https://github.com/vx-lang/Vx/issues/5812">#5812</a> tracks the change. Once vxc has it,
+we will run all six programs on the Xeon again.</p>
 
 <h2 id="limits"><a href="#limits">What this does not measure</a></h2>
 
