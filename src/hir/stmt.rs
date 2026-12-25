@@ -2072,7 +2072,13 @@ impl<'a> TypeChecker<'a> {
             assert_eq!(env.len(), outer_depth + 1);
             env.truncate(outer_depth);
         }
-        let reassigns_iter = crate::hir::check::raw::body_reassigns(body, iter);
+        // The loop variable as the body names it. One that the checker made has no ID yet, and
+        // the body names it with none.
+        let loop_var = crate::hir::prover::Var {
+            name: iter.as_str().into(),
+            local: *local,
+        };
+        let reassigns_iter = crate::hir::check::raw::body_reassigns(body, &loop_var);
         let range_bounds = match &**iterable {
             Expr::Range(r) if !reassigns_iter => Some((
                 self.eval_with_known_values(&r.start),
@@ -2163,7 +2169,7 @@ impl<'a> TypeChecker<'a> {
             })
         });
         if let Some((lo, hi)) = range {
-            if !crate::hir::check::raw::body_reassigns(body, iter) {
+            if !crate::hir::check::raw::body_reassigns(body, &loop_var) {
                 if usable(&lo) {
                     self.add_fact(Expr::RelationalOp(RelationalOpExpr {
                         lhs: Box::new(iter_expr.clone()),
@@ -2220,7 +2226,7 @@ impl<'a> TypeChecker<'a> {
             false => without_clauses,
         };
         self.pointer_facts_enter_loop();
-        let next = next.filter(|_| !crate::hir::check::raw::body_reassigns(body, iter));
+        let next = next.filter(|_| !crate::hir::check::raw::body_reassigns(body, &loop_var));
         // A `for` loop also ends at its head, where `!c` is not known.
         let exit_facts = exit_facts_of_a_loop(invariants, &[]);
         let exit_facts: Vec<Expr> = exit_facts
@@ -4016,13 +4022,25 @@ impl<'a> TypeChecker<'a> {
 
     /// Drop the compile-time value of each variable that a loop body writes, before the body
     /// is checked. The body is checked once, but it runs many times. On a later pass such a
-    /// variable does not hold the value that it had before the loop.
+    /// variable does not hold the value that it had before the loop. A variable that the body
+    /// declares is not in scope yet, and its writes leave an outer variable of its name alone.
     fn forget_values_a_loop_writes(&mut self, body: &[Statement]) {
-        for name in crate::hir::check::raw::names_a_body_writes(body) {
+        for var in crate::hir::check::raw::vars_a_body_writes(body) {
+            let in_scope = |id| {
+                let use_of = syntax::expr::IdentifierExpr {
+                    local: Some(id),
+                    name: var.name.clone(),
+                    span: Span::default(),
+                };
+                self.type_of_local(&use_of).is_some()
+            };
+            if var.local.is_some_and(|id| !in_scope(id)) {
+                continue;
+            }
             // Every scope: the value of an outer variable of the same name must not show in
             // place of the dropped one.
             for scope in 0..self.consteval.env.len() {
-                self.consteval.forget_value(scope, name.as_str());
+                self.consteval.forget_value(scope, var.name.as_ref());
             }
         }
     }
