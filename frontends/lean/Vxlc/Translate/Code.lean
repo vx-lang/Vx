@@ -1234,6 +1234,13 @@ def lowerFn (decl : Decl .pure) : TransM Unit := do
     let stmts := (← dropDead body) ++ (← lowerCode scope body)
     return { name, params := params.toList, ret := retTy, body := stmts }
   let (fnDecl, _) ← act.run { fn := decl.name, isMain, ret }
+  -- With `--count-allocations`, `main` starts the counts before its first cell. Without it,
+  -- the runtime counts nothing, and a parallel program does not pay for the counts.
+  let fnDecl ← if isMain && (← get).countAllocations then do
+      useTrusted "shared"
+      let start := Stmt.expr (.call (← ident "start_counting_cells") [])
+      pure { fnDecl with body := start :: fnDecl.body }
+    else pure fnDecl
   addItem (1, fnDecl.name.name) (.fn fnDecl)
 
 end Vxlc.Translate

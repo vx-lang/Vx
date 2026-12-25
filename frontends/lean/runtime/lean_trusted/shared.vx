@@ -32,8 +32,8 @@
 // the same type allocates nothing.
 //
 // The runtime counts the blocks that this file allocates and frees (`allocation_count` and
-// `live_cell_count`). A test of vxlc reads the counts to check that a function reuses its cells,
-// and that each cell is freed when Lean frees it.
+// `live_cell_count`), after `start_counting_cells`. A test of vxlc reads the counts to check
+// that a function reuses its cells, and that each cell is freed when Lean frees it.
 //
 // The block on the heap holds the count in bytes 0 to 7, and the value from byte 16.
 //===----------------------------------------------------------------------===//
@@ -47,6 +47,8 @@ import core::sync::atomic;
 import std::alloc;
 
 extern {
+  /// Starts the counts of blocks.
+  fn vx_lean_start_counting() -> void;
   /// Adds 1 to the count of blocks that this file allocated. The count is in the Rust runtime,
   /// because Vx has no global variables.
   fn vx_lean_count_allocation() -> void;
@@ -101,13 +103,20 @@ unsafe impl<T : Owned> Owned for Shared<T> {}
 unsafe impl<T : Owned> Owned for Unique<T> {}
 unsafe impl<T> Owned for EmptyCell<T> {}
 
-/// The number of blocks that `Shared` and `Unique` allocated since the program started. A block
+/// Starts the counts of blocks. Before it, the counts stay 0, and a program that does not count
+/// pays only for a read of a flag at each block. Call it before the first block.
+pub fn start_counting_cells() -> void {
+  unsafe { vx_lean_start_counting() };
+}
+
+/// The number of blocks that `Shared` and `Unique` allocated after `start_counting_cells`. A block
 /// that `fill_or_new` fills again is not a new one.
 pub fn allocation_count() -> u64 {
   return unsafe { vx_lean_allocation_count() };
 }
 
-/// The number of blocks that `Shared` and `Unique` allocated and did not free yet.
+/// The number of blocks that `Shared` and `Unique` allocated and did not free yet, after
+/// `start_counting_cells`.
 pub fn live_cell_count() -> u64 {
   return unsafe { vx_lean_allocation_count() - vx_lean_free_count() };
 }

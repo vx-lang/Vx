@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 // Each operation of `Shared<T>` from lean_trusted/shared.vx. A `Noisy` value prints a line when
 // it is dropped, so the output shows when each value is freed. The cases are:
+// - a block made and freed before `start_counting_cells` is not counted,
 // - `clone_ref` and drop, with a count above 0,
 // - `take_unique` with one owner, a change in place, and `from_unique`. The value stays at the
 //   same address, and no new block is allocated. The count of blocks catches a block that is
@@ -229,7 +230,15 @@ fn take_and_fill() -> void {
   println!("end of take_and_fill");
 }
 
+fn not_counted_before_the_start() -> void {
+  let a = Shared<i64>::new(4);
+  drop(a);
+  println!("before the start: {} {}", allocation_count(), live_cell_count());
+}
+
 fn main() -> i32 {
+  not_counted_before_the_start();
+  start_counting_cells();
   clone_and_drop();
   reuse_with_one_owner();
   no_reuse_with_two_owners();
@@ -240,6 +249,7 @@ fn main() -> i32 {
   return 0;
 }
 
+// EXPECT: before the start: 0 0
 // EXPECT: clone: 2 1
 // EXPECT: after drop: 1
 // EXPECT: drop 1

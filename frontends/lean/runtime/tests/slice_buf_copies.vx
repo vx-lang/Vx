@@ -72,6 +72,7 @@ fn set_first_shared(u : &mut Unique<Vec<Shared<Tracked>>>, v : i64) -> void {
 }
 
 fn main() -> i32 {
+  start_counting_cells();
   let a = three();
   println!("len {} last {}", a.len(), a.get(2u64).v);
 

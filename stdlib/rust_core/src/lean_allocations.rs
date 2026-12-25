@@ -11,18 +11,32 @@
 // live here. The tests of vxlc read them to check that a function reuses its cells, and frees
 // each cell when Lean does.
 //
+// The counts start only after `vx_lean_start_counting`. Before that, a count reads one flag that
+// no task writes. So a program that does not count does not make the cores share a written
+// cache line at each cell.
+//
 //===----------------------------------------------------------------------===//
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+static COUNTING: AtomicBool = AtomicBool::new(false);
 static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
 static FREES: AtomicU64 = AtomicU64::new(0);
 
-/// Adds 1 to the count of allocated blocks. `Relaxed` is enough: the counts order no other
-/// memory.
+/// Starts the counts. Call it before the program allocates its first block, or a block freed
+/// later makes the count of freed blocks larger than the count of allocated blocks.
+#[no_mangle]
+pub extern "C" fn vx_lean_start_counting() {
+    COUNTING.store(true, Ordering::Relaxed);
+}
+
+/// Adds 1 to the count of allocated blocks, when the counts started. `Relaxed` is enough: the
+/// counts order no other memory.
 #[no_mangle]
 pub extern "C" fn vx_lean_count_allocation() {
-    ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+    if COUNTING.load(Ordering::Relaxed) {
+        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// The number of blocks allocated since the program started.
@@ -31,10 +45,12 @@ pub extern "C" fn vx_lean_allocation_count() -> u64 {
     ALLOCATIONS.load(Ordering::Relaxed)
 }
 
-/// Adds 1 to the count of freed blocks.
+/// Adds 1 to the count of freed blocks, when the counts started.
 #[no_mangle]
 pub extern "C" fn vx_lean_count_free() {
-    FREES.fetch_add(1, Ordering::Relaxed);
+    if COUNTING.load(Ordering::Relaxed) {
+        FREES.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// The number of blocks freed since the program started.
