@@ -33,12 +33,10 @@ impl Adder {
   }
 }
 
-// CHECK: Error[E4014] at {{.*}}a_task_that_uses_a_struct_with_a_mut_field_writes_it.vx:[[@LINE+7]]:5: a task that this loop starts writes 'w', and the pass that starts it does not join it. So the task of the next pass can use 'w' at the same time
+// CHECK: Error[E4014] at {{.*}}a_task_that_uses_a_struct_with_a_mut_field_writes_it.vx:[[@LINE+5]]:5: a task that this loop starts writes 'w', and the pass that starts it does not join it. So the task of the next pass can use 'w' at the same time
 fn tasks_in_a_loop_write_through_a_field() -> void {
   let mut t = Tensor<f32, [4]>::fill(0.0);
-  let w = Writer {
-    tensor : &mut t
-  };
+  let w = Writer { tensor : &mut t };
   tasks {
     for i in 0..4 {
       spawn {
@@ -48,12 +46,10 @@ fn tasks_in_a_loop_write_through_a_field() -> void {
   };
 }
 
-// CHECK: Error[E4004] at {{.*}}a_task_that_uses_a_struct_with_a_mut_field_writes_it.vx:[[@LINE+11]]:7: Cannot borrow 'w' because it is already borrowed as mutable. The task from the `spawn` at line [[@LINE+7]] uses it at line [[@LINE+8]], and it is not joined yet. A task holds what it uses until its `join()`, or until the end of its `tasks` block.
+// CHECK: Error[E4004] at {{.*}}a_task_that_uses_a_struct_with_a_mut_field_writes_it.vx:[[@LINE+9]]:7: Cannot borrow 'w' because it is already borrowed as mutable. The task from the `spawn` at line [[@LINE+5]] uses it at line [[@LINE+6]], and it is not joined yet. A task holds what it uses until its `join()`, or until the end of its `tasks` block.
 fn read_in_a_task_after_a_task_that_writes() -> void {
   let mut t = Tensor<f32, [4]>::fill(0.0);
-  let w = Writer {
-    tensor : &mut t
-  };
+  let w = Writer { tensor : &mut t };
   tasks {
     spawn {
       add_one(w.tensor);
@@ -64,12 +60,10 @@ fn read_in_a_task_after_a_task_that_writes() -> void {
   };
 }
 
-// CHECK: Error[E4004] at {{.*}}a_task_that_uses_a_struct_with_a_mut_field_writes_it.vx:[[@LINE+10]]:13: Cannot borrow 'w' because it is already borrowed as mutable. The task from the `spawn` at line [[@LINE+7]] uses it at line [[@LINE+8]], and it is not joined yet. A task holds what it uses until its `join()`, or until the end of its `tasks` block.
+// CHECK: Error[E4004] at {{.*}}a_task_that_uses_a_struct_with_a_mut_field_writes_it.vx:[[@LINE+8]]:13: Cannot borrow 'w' because it is already borrowed as mutable. The task from the `spawn` at line [[@LINE+5]] uses it at line [[@LINE+6]], and it is not joined yet. A task holds what it uses until its `join()`, or until the end of its `tasks` block.
 fn read_after_the_spawn_of_a_task_that_writes() -> void {
   let mut t = Tensor<f32, [4]>::fill(0.0);
-  let w = Writer {
-    tensor : &mut t
-  };
+  let w = Writer { tensor : &mut t };
   tasks {
     spawn {
       add_one(w.tensor);
@@ -92,15 +86,11 @@ fn two_tasks_write_through_a_tuple() -> void {
   };
 }
 
-// CHECK: Error[E4002] at {{.*}}a_task_that_uses_a_struct_with_a_mut_field_writes_it.vx:[[@LINE+14]]:17: Cannot access 'w' because it is mutably borrowed. The task from the `spawn` at line [[@LINE+10]] uses it at line [[@LINE+11]], and it is not joined yet. A task holds what it uses until its `join()`, or until the end of its `tasks` block.
+// CHECK: Error[E4002] at {{.*}}a_task_that_uses_a_struct_with_a_mut_field_writes_it.vx:[[@LINE+10]]:17: Cannot access 'w' because it is mutably borrowed. The task from the `spawn` at line [[@LINE+6]] uses it at line [[@LINE+7]], and it is not joined yet. A task holds what it uses until its `join()`, or until the end of its `tasks` block.
 fn two_tasks_give_a_field_to_a_method() -> void {
   let mut t = Tensor<f32, [4]>::fill(0.0);
-  let w = Writer {
-    tensor : &mut t
-  };
-  let a = Adder {
-    by : 1.0
-  };
+  let w = Writer { tensor : &mut t };
+  let a = Adder { by : 1.0 };
   tasks {
     spawn {
       a.apply(w.tensor);
@@ -113,12 +103,10 @@ fn two_tasks_give_a_field_to_a_method() -> void {
 
 // Two tasks that only read through the field are refused too, as two tasks that read through
 // one `&mut` local are.
-// CHECK: Error[E4004] at {{.*}}a_task_that_uses_a_struct_with_a_mut_field_writes_it.vx:[[@LINE+11]]:7: Cannot borrow 'w' because it is already borrowed as mutable. The task from the `spawn` at line [[@LINE+7]] uses it at line [[@LINE+8]], and it is not joined yet. A task holds what it uses until its `join()`, or until the end of its `tasks` block.
+// CHECK: Error[E4004] at {{.*}}a_task_that_uses_a_struct_with_a_mut_field_writes_it.vx:[[@LINE+9]]:7: Cannot borrow 'w' because it is already borrowed as mutable. The task from the `spawn` at line [[@LINE+5]] uses it at line [[@LINE+6]], and it is not joined yet. A task holds what it uses until its `join()`, or until the end of its `tasks` block.
 fn two_tasks_read_through_a_field() -> void {
   let mut t = Tensor<f32, [4]>::fill(1.0);
-  let w = Writer {
-    tensor : &mut t
-  };
+  let w = Writer { tensor : &mut t };
   tasks {
     spawn {
       read0(w.tensor);

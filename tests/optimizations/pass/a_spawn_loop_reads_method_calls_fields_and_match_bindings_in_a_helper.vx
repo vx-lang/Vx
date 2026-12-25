@@ -76,9 +76,7 @@ fn finite_or_zero(x : f64) on Topology::GPU -> f64 {
 }
 
 fn moved_by_one(x : f64) on Topology::GPU -> f64 {
-  let mut p = Pair {
-    a : x, b : 1.0
-  };
+  let mut p = Pair { a : x, b : 1.0 };
   p.a = p.a + p.b;
   return p.a;
 }
@@ -116,9 +114,7 @@ fn fill_with_the_bound_name() -> f64 {
   let mut o = Tensor<f64, [64, 1], Memory::GPU_HBM>::new();
   spawn on(Topology::GPU) {
     for r in 0..64 {
-      o[r][0] = exp_of_the_bound_name(o[r][0], Wrap::A(Loud {
-        n : 1.0
-      }));
+      o[r][0] = exp_of_the_bound_name(o[r][0], Wrap::A(Loud { n : 1.0 }));
     }
   }
   return transfer(o, Memory::CPU_DRAM)[0][0];

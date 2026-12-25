@@ -23,9 +23,7 @@ impl Drop for Noisy {
 }
 
 fn make(v : i32) -> Noisy {
-  return Noisy {
-    v : v
-  };
+  return Noisy { v : v };
 }
 
 fn read(n : &Noisy) -> i32 {
@@ -77,11 +75,7 @@ fn main() -> i32 {
   };
   println!("a match arm: {}", e);
   // CHECK-NEXT: {{^}}d7 an if branch: true{{$}}
-  let f = if e {
-    make(7).v == 7
-  } else {
-    false
-  };
+  let f = if e { make(7).v == 7 } else { false };
   println!("an if branch: {}", f);
   // The value is a reference to the temporary, and the call reads it. So the block does not
   // drop the temporary when it ends.

@@ -80,9 +80,7 @@ impl Choice {
 
   // The bit goes through `ct_barrier`, so the optimizer does not know that it is 0 or 1.
   fn from_bit(bit : u8) -> Choice {
-    return Choice {
-      bit : bit.ct_barrier()
-    };
+    return Choice { bit : bit.ct_barrier() };
   }
 
   /// The Boolean, which is public after this call. A branch on it can show the secret through
@@ -102,36 +100,28 @@ impl Choice {
 impl BitAnd for Choice {
   type Output = Choice;
   fn bitand(self : Choice, rhs : Choice) -> Choice {
-    return Choice {
-      bit : self.bit & rhs.bit
-    };
+    return Choice { bit : self.bit & rhs.bit };
   }
 }
 
 impl BitOr for Choice {
   type Output = Choice;
   fn bitor(self : Choice, rhs : Choice) -> Choice {
-    return Choice {
-      bit : self.bit | rhs.bit
-    };
+    return Choice { bit : self.bit | rhs.bit };
   }
 }
 
 impl BitXor for Choice {
   type Output = Choice;
   fn bitxor(self : Choice, rhs : Choice) -> Choice {
-    return Choice {
-      bit : self.bit ^ rhs.bit
-    };
+    return Choice { bit : self.bit ^ rhs.bit };
   }
 }
 
 impl Not for Choice {
   type Output = Choice;
   fn not(self : Choice) -> Choice {
-    return Choice {
-      bit : self.bit ^ 1u8
-    };
+    return Choice { bit : self.bit ^ 1u8 };
   }
 }
 
@@ -150,9 +140,7 @@ pub struct Secret<T> {
 
 /// A secret that holds `x`.
 pub fn secret<T>(x : T) -> Secret<T> {
-  return Secret {
-    value : x
-  };
+  return Secret { value : x };
 }
 
 /// The types whose values `Choice::select` can pick: the integer types, and the vector types

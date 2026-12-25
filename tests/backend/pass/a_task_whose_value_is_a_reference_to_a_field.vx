@@ -25,10 +25,7 @@ struct Pair {
 }
 
 fn main() -> i32 {
-  let s = Pair {
-    a: 5,
-    b: 6
-  };
+  let s = Pair { a: 5, b: 6 };
   let x : i64 = 3;
   let mut m : i64 = 1;
   let mut y : i64 = 0;
@@ -66,10 +63,7 @@ fn main() -> i32 {
   // A struct of each pass of a loop.
   let mut total : i64 = 0;
   for i in 0..3 {
-    let p = Pair {
-      a: i64::from(i),
-      b: 4
-    };
+    let p = Pair { a: i64::from(i), b: 4 };
     tasks {
       let h = spawn {
         &p.b

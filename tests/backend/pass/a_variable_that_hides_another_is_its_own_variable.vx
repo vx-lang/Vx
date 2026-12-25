@@ -87,9 +87,7 @@ fn a_closure_parameter_hides(x : i32) -> i32 {
 // body, so outside the scope of the task's `t`.
 fn a_task_hides() -> void {
   let t = 3;
-  let b = Holder {
-    v : 5
-  };
+  let b = Holder { v : 5 };
   tasks {
     spawn {
       let t = b;

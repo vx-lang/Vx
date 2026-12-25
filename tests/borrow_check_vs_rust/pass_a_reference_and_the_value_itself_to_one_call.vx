@@ -13,9 +13,7 @@ fn add(v : &i64, w : B) -> i64 {
 }
 
 fn main() -> i32 {
-  let a = B {
-    n : 1i64
-  };
+  let a = B { n : 1i64 };
   println!("{}", add(&a.n, a));
   return 0;
 }

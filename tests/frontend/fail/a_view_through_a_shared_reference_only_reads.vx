@@ -43,9 +43,7 @@ fn rows_of_a_local_reference() -> f32 {
 
 fn a_row_through_a_field() -> f32 {
   let q = Tensor<f32, [4, 4]>::fill(1.0);
-  let h = Holder {
-    r : &q
-  };
+  let h = Holder { r : &q };
   // CHECK: Error[E4006] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: this view is declared `mut`, but it goes through `h.r`,
   let mut row = h.r[2];
   row[0] = 7.0;
@@ -77,11 +75,7 @@ fn a_reshape(t : &Tensor<f32, [4, 4]>) -> f32 {
 fn one_branch_of_an_if(t : &Tensor<f32, [4, 4]>, c : bool) -> f32 {
   let q = Tensor<f32, [4, 4]>::fill(1.0);
   // CHECK: Error[E4006] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: this view is declared `mut`, but it goes through `t`,
-  let mut row = if c {
-    q[0]
-  } else {
-    t[0]
-  };
+  let mut row = if c { q[0] } else { t[0] };
   row[0] = 7.0;
   return row[0];
 }
@@ -111,9 +105,7 @@ fn a_method_on_a_row(t : &Tensor<f32, [4, 4]>) -> f32 {
 
 fn a_method_on_a_row_through_a_field() -> f32 {
   let q = Tensor<f32, [4, 4]>::fill(1.0);
-  let h = Holder {
-    r : &q
-  };
+  let h = Holder { r : &q };
   // CHECK: Error[E4006] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: `scale` takes `&mut self`, and this calls it through a shared reference (`&`)
   h.r[2].scale(2.0);
   return q[2][0];
@@ -122,9 +114,7 @@ fn a_method_on_a_row_through_a_field() -> f32 {
 // `h` is not `mut`, but only the shared reference `h.r` is reported: a `mut` `h` would not help.
 fn a_mut_borrow_through_a_field() -> f32 {
   let q = Tensor<f32, [4, 4]>::fill(1.0);
-  let h = Holder {
-    r : &q
-  };
+  let h = Holder { r : &q };
   // CHECK: Error[E4006] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: this borrows `&mut` through a shared reference (`&`)
   add_one(&mut h.r[2]);
   return q[2][0];
@@ -132,9 +122,7 @@ fn a_mut_borrow_through_a_field() -> f32 {
 
 fn an_assignment_through_a_field() -> f32 {
   let q = Tensor<f32, [4, 4]>::fill(1.0);
-  let h = Holder {
-    r : &q
-  };
+  let h = Holder { r : &q };
   // CHECK: Error[E4006] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: this assigns through `h.r`, which is a shared reference (`&`)
   h.r[2][0] = 7.0;
   return q[2][0];
@@ -142,9 +130,7 @@ fn an_assignment_through_a_field() -> f32 {
 
 fn main() -> i32 {
   let t = Tensor<f32, [4, 4]>::fill(1.0);
-  let g = Grid {
-    cells : Tensor<f32, [4, 4]>::fill(1.0)
-  };
+  let g = Grid { cells : Tensor<f32, [4, 4]>::fill(1.0) };
   let sum = a_row_of_a_parameter(&t) + rows_of_a_local_reference() + a_row_through_a_field()
   + a_row_of_a_dereference(&t) + a_view_of_a_view(&t) + a_reshape(&t)
   + one_branch_of_an_if(&t, true) + writes_to_a_view_without_mut(&t) + a_mut_borrow_of_a_row(&t)

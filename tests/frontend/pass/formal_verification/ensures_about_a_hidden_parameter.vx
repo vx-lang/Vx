@@ -27,9 +27,7 @@ ensures return == x + 1i32 {
 // The same for a field of a struct parameter.
 fn add_one_to_a_field(c : Counter) -> i32
 ensures return == c.n + 1i32 {
-  let c = Counter {
-    n : c.n + 1i32, cap : c.cap
-  };
+  let c = Counter { n : c.n + 1i32, cap : c.cap };
   return c.n;
 }
 
@@ -102,9 +100,7 @@ ensures return == 7i32 {
 
 fn main() -> i32 {
   let a = add_one(1i32);
-  let b = add_one_to_a_field(Counter {
-    n : 1i32, cap : 5i32
-  });
+  let b = add_one_to_a_field(Counter { n : 1i32, cap : 5i32 });
   let c = hidden_in_a_block(3i32, false);
   let d = equal_to_the_requires(1i32);
   let e = saved_before_the_let(4i32);

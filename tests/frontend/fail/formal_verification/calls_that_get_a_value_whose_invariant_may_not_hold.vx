@@ -48,9 +48,7 @@ without invariant {
 
 fn make_raw(n : i32) -> Counter
 without invariant {
-  return Counter {
-    n : n, cap : 0i32
-  };
+  return Counter { n : n, cap : 0i32 };
 }
 
 fn broken_before_a_call(c : &mut Counter) -> void {
@@ -87,9 +85,9 @@ fn main() -> i32 {
   return 0;
 }
 
-// CHECK: Error[E8019] at {{.*}}.vx:58:3: the compiler cannot prove the invariant `(0 <= n) && (n <= cap)` of `Counter` for `c` before this call to `bump`
-// CHECK: Error[E8019] at {{.*}}.vx:63:5: {{.*}} for `c` before this call to `grow`
-// CHECK: Error[E8019] at {{.*}}.vx:68:3: {{.*}} for `h.counter` before this call to `bump`
-// CHECK: Error[E8019] at {{.*}}.vx:71:4: {{.*}} for `c` at this `return`
-// CHECK: Error[E8019] at {{.*}}.vx:77:3: {{.*}} for `d` at this `return`
-// CHECK: Error[E8019] at {{.*}}.vx:80:4: {{.*}} for `c` at this `return`
+// CHECK: Error[E8019] at {{.*}}.vx:56:3: the compiler cannot prove the invariant `(0 <= n) && (n <= cap)` of `Counter` for `c` before this call to `bump`
+// CHECK: Error[E8019] at {{.*}}.vx:61:5: {{.*}} for `c` before this call to `grow`
+// CHECK: Error[E8019] at {{.*}}.vx:66:3: {{.*}} for `h.counter` before this call to `bump`
+// CHECK: Error[E8019] at {{.*}}.vx:69:4: {{.*}} for `c` at this `return`
+// CHECK: Error[E8019] at {{.*}}.vx:75:3: {{.*}} for `d` at this `return`
+// CHECK: Error[E8019] at {{.*}}.vx:78:4: {{.*}} for `c` at this `return`

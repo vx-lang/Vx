@@ -15,13 +15,9 @@ fn gimme(x : &T) -> &i64 {
 }
 
 fn main() -> i32 {
-  let w = T {
-    n : 1i64
-  };
+  let w = T { n : 1i64 };
   let x = gimme(if true {
-    let v = T {
-      n : 22i64
-    };
+    let v = T { n : 22i64 };
     &v
   } else {
     &w

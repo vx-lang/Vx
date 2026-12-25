@@ -14,9 +14,7 @@ fn a(s : &S) -> void {
 
 fn main() -> i32 {
   let mut x = 1i64;
-  let s = S {
-    pointer : &mut x
-  };
+  let s = S { pointer : &mut x };
   a(&s);
   return 0;
 }

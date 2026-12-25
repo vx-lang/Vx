@@ -111,6 +111,10 @@ pub(crate) enum Claim {
     DisjointRanges,
 }
 
+/// The `Distinct` tensors and `DisjointRanges` tables among the parameters, by name: the local of
+/// the parameter, its claim and the type of its elements.
+pub(crate) type Claims = HashMap<String, (crate::syntax::LocalId, Claim, ElementType)>;
+
 /// What a name means inside the pass.
 #[derive(Clone)]
 enum Binding {
@@ -182,9 +186,8 @@ struct Proof<'c> {
     slots: HashMap<String, (String, i64)>,
     /// The tensor argument of each call that takes a slot.
     slot_calls: HashSet<Span>,
-    /// The `Distinct` tensors and `DisjointRanges` tables from outside the loop, with the type
-    /// of their elements.
-    claims: &'c HashMap<String, (Claim, ElementType)>,
+    /// The `Distinct` tensors and `DisjointRanges` tables among the parameters.
+    claims: &'c Claims,
     /// Each read `idx[e]` of a `Distinct` tensor: the tensor and the form of `e`. The key of the
     /// read as a variable is the tensor, then `#distinct` and its place in this list.
     distinct_reads: RefCell<Vec<(String, Affine)>>,
@@ -222,7 +225,7 @@ pub(crate) fn across_loop_race(
     effects: &super::call_effects::CallEffects,
     templates: &HashSet<String>,
     copies_out: &HashMap<Span, Vec<u64>>,
-    claims: &HashMap<String, (Claim, ElementType)>,
+    claims: &Claims,
     pure: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<LargestEnd>, (String, Span)> {
     let range = match &*f.iterable {
@@ -556,6 +559,12 @@ impl Proof<'_> {
 
     fn outside(&self, name: &str) -> bool {
         self.lookup(name).is_none()
+    }
+
+    /// The claim of the parameter that `id` is. A variable that hides the parameter has none.
+    fn claim_of(&self, id: &crate::syntax::expr::IdentifierExpr) -> Option<Claim> {
+        let (local, claim, _) = self.claims.get(id.name.as_ref())?;
+        (id.local == Some(*local)).then_some(*claim)
     }
 
     /// `atomic_fetch_add_..(count, i, k, ..)` of an integer, with a number `k` above 0 and an index
@@ -1036,9 +1045,7 @@ impl Proof<'_> {
                     return None;
                 };
                 let name = id.name.as_ref();
-                if !self.outside(name)
-                    || !matches!(self.claims.get(name), Some((Claim::Distinct, _)))
-                {
+                if self.claim_of(id) != Some(Claim::Distinct) {
                     return None;
                 }
                 let index = self.affine(&ix.index)?;
@@ -1251,8 +1258,7 @@ impl Proof<'_> {
             return None;
         };
         let name = id.name.as_ref();
-        if !self.outside(name) || !matches!(self.claims.get(name), Some((Claim::DisjointRanges, _)))
-        {
+        if self.claim_of(id) != Some(Claim::DisjointRanges) {
             return None;
         }
         let column = self
@@ -1387,7 +1393,7 @@ impl Proof<'_> {
             .or_else(|| self.range_read_of(v).map(|(t, ..)| t))
             .or_else(|| self.row_of(v).map(|(t, _)| t));
         if let Some(tensor) = read {
-            return ComptimeInterpreter::integer_range(&self.claims[&tensor].1);
+            return ComptimeInterpreter::integer_range(&self.claims[&tensor].2);
         }
         // `v` is never below zero. A remainder is below `n`, and neither part is above `v`.
         let nested = v.contains(")/(");

@@ -85,13 +85,19 @@ ensures valid(return, n)
   return p;
 }
 
-// CHECK: E8012] at {{.*}}pointer_ensures_that_a_body_breaks.vx:[[@LINE+7]]:3: `hides_a_parameter` says `valid(return, n)`, but the compiler cannot prove it at this `return`
-// CHECK: E8012] at {{.*}}pointer_ensures_that_a_body_breaks.vx:[[@LINE+5]]:3: `hides_a_parameter` has a pointer `ensures` that names `n`, so its body must not change `n`: a caller knows only the value that it gives
-fn hides_a_parameter(p : *const i64, n : i64) -> *const i64
+// The `let` in the block makes another `n`, which changes nothing. The assignment after the block
+// changes the parameter.
+// CHECK: E8012] at {{.*}}pointer_ensures_that_a_body_breaks.vx:[[@LINE+11]]:3: `hides_then_assigns` says `valid(return, n)`, but the compiler cannot prove it at this `return`
+// CHECK: E8012] at {{.*}}pointer_ensures_that_a_body_breaks.vx:[[@LINE+9]]:3: `hides_then_assigns` has a pointer `ensures` that names `n`, so its body must not change `n`: a caller knows only the value that it gives
+fn hides_then_assigns(p : *const i64, mut n : i64) -> *const i64
 requires valid(p, n)
 ensures valid(return, n)
 {
-  let n = 1i64;
+  if n > 2i64 {
+    let n = 1i64;
+    print(n);
+  }
+  n = n + 1i64;
   return p;
 }
 

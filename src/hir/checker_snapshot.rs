@@ -393,11 +393,19 @@ pub(crate) struct CheckerSnapshot {
     without_invariant: bool,
     current_package: Option<crate::symbol::Symbol>,
     current_assignment_target: crate::hir::env::AssignmentTarget,
-    used_vars: TrackedSetSnapshot<crate::symbol::Symbol>,
-    declared_vars: ListSnapshot<(crate::symbol::Symbol, crate::syntax::Span)>,
+    used_vars: TrackedSetSnapshot<crate::syntax::LocalId>,
+    declared_vars: ListSnapshot<(
+        crate::symbol::Symbol,
+        crate::syntax::Span,
+        crate::syntax::LocalId,
+    )>,
     declared_names: TrackedSetSnapshot<crate::symbol::Symbol>,
     proof_cache: Option<super::stmt::ProofCache>,
-    declared_mut_vars: ListSnapshot<(crate::symbol::Symbol, crate::syntax::Span)>,
+    declared_mut_vars: ListSnapshot<(
+        crate::symbol::Symbol,
+        crate::syntax::Span,
+        crate::syntax::LocalId,
+    )>,
     literal_typed_lets: Vec<SharedSet<String>>,
     string_literal_lets: Vec<SharedMap<String, usize>>,
     changed_vars: std::collections::HashSet<String>,
@@ -956,16 +964,18 @@ mod tests {
         let insert = |c: &mut TypeChecker<'_>, n: &str, ty: Type| {
             let id = c.new_local(n, crate::syntax::LocalKind::Let);
             c.insert_local(n.into(), ty, id);
+            id
         };
 
         // The scope outside the loop: `outer`, and `s` that holds a text of 2 letters.
         c.push_scope();
         let outer = c.scopes.len() - 1;
-        insert(&mut c, "outer", i32_ty.clone());
+        let outer_id = insert(&mut c, "outer", i32_ty.clone());
         insert(&mut c, "s", i32_ty.clone());
-        c.declared_vars.push(("outer".into(), Span::default()));
+        c.declared_vars
+            .push(("outer".into(), Span::default(), outer_id));
         c.declared_names.insert("outer".into());
-        c.used_vars.insert("outer".into());
+        c.used_vars.insert(outer_id);
         c.literal_typed_lets[outer].insert("outer".into());
         c.string_literal_lets[outer].insert("s".into(), 2);
         c.borrow.mutable_vars[outer].insert_ref("outer");
@@ -997,12 +1007,14 @@ mod tests {
             .ptr_eq(&c.borrow.loop_exits[0].changed_before));
 
         // The first pass: `first` and a new `s`, with a text of 5 letters, in the body.
-        insert(&mut c, "first", i32_ty.clone());
+        let first_id = insert(&mut c, "first", i32_ty.clone());
         insert(&mut c, "s", i32_ty.clone());
-        c.declared_vars.push(("first".into(), Span::default()));
-        c.declared_mut_vars.push(("first".into(), Span::default()));
+        c.declared_vars
+            .push(("first".into(), Span::default(), first_id));
+        c.declared_mut_vars
+            .push(("first".into(), Span::default(), first_id));
         c.declared_names.insert("first".into());
-        c.used_vars.insert("first".into());
+        c.used_vars.insert(first_id);
         c.literal_typed_lets[inner].insert("first".into());
         c.string_literal_lets[inner].insert("s".into(), 5);
         c.borrow.moved_vars[inner].insert_ref("first");
@@ -1025,8 +1037,8 @@ mod tests {
         assert_eq!(c.declared_vars.len(), 1);
         assert!(c.declared_mut_vars.is_empty());
         assert!(!c.declared_names.contains("first"));
-        assert!(!c.used_vars.contains("first"));
-        assert!(c.used_vars.contains("outer"));
+        assert!(!c.used_vars.contains(&first_id));
+        assert!(c.used_vars.contains(&outer_id));
         assert!(c.literal_typed_lets[inner].is_empty());
         assert!(c.string_literal_lets[inner].is_empty());
         let i64_ty = Type::Scalar(ElementType::I64);
@@ -1068,14 +1080,14 @@ mod tests {
         assert_eq!(
             c.declared_vars
                 .iter()
-                .map(|(n, _)| n.as_ref())
+                .map(|(n, ..)| n.as_ref())
                 .collect::<Vec<_>>(),
             ["outer", "first"]
         );
         assert_eq!(c.declared_mut_vars.len(), 1);
         assert!(c.declared_names.contains("first"));
         assert!(!c.declared_names.contains("second"));
-        assert!(c.used_vars.contains("first"));
+        assert!(c.used_vars.contains(&first_id));
         assert!(c.literal_typed_lets[inner].contains("first"));
         assert!(c
             .literal_default_note(&name("first"), &i32_ty, &i64_ty)

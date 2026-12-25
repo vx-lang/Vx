@@ -20,9 +20,7 @@ impl R {
 }
 
 fn make_r(x : &i64) -> R {
-  return R {
-    p : x, n : 0i64
-  };
+  return R { p : x, n : 0i64 };
 }
 
 struct O {
@@ -31,9 +29,7 @@ struct O {
 
 fn main() -> i32 {
   let mut x1 = 8i64;
-  let mut o = O {
-    inner : make_r(&x1)
-  };
+  let mut o = O { inner : make_r(&x1) };
   o.inner.set(o.inner.p);
   return 0;
 }

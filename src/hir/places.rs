@@ -377,6 +377,63 @@ pub fn push_index<T: AsRef<str> + From<String>>(path: &mut Vec<T>, index: &Expr)
     push(path, Step::of_index(index));
 }
 
+/// An end of a range in a place that a call summary names: a number, or a parameter of the
+/// callee plus a number.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SummaryEnd {
+    Number(i128),
+    Param { slot: usize, offset: i128 },
+}
+
+/// A step of a place that a call summary names: a field, or the rows `start..end` of the first
+/// axis.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum SummaryStep {
+    Field(Symbol),
+    Rows { start: SummaryEnd, end: SummaryEnd },
+}
+
+/// `end` at a call with the arguments `args`. An argument that is not a number or a variable
+/// plus a number gives `None`.
+fn end_at_call<'a>(end: &SummaryEnd, args: &'a [Expr]) -> Option<End<'a>> {
+    match *end {
+        SummaryEnd::Number(n) => Some(End::Number(n)),
+        SummaryEnd::Param { slot, offset } => match End::of(args.get(slot)?)? {
+            End::Number(n) => n.checked_add(offset).map(End::Number),
+            End::Term(t) => Some(End::Term(Term {
+                offset: t.offset.checked_add(offset)?,
+                ..t
+            })),
+        },
+    }
+}
+
+/// Push `step` of a call summary onto `path`, with the arguments `args` of the call in place of
+/// the parameters. A range with an end that no argument gives as a number or a variable plus a
+/// number holds any row.
+pub fn push_summary_step<T: AsRef<str> + From<String>>(
+    path: &mut Vec<T>,
+    step: &SummaryStep,
+    args: &[Expr],
+) {
+    let (start, end) = match step {
+        SummaryStep::Field(f) => return push(path, Step::Field(f.as_ref())),
+        SummaryStep::Rows { start, end } => (end_at_call(start, args), end_at_call(end, args)),
+    };
+    let step = match (start, end) {
+        (Some(End::Number(a)), Some(End::Number(b))) => {
+            let rows = match (u64::try_from(a), u64::try_from(b)) {
+                (Ok(a), Ok(b)) => Rows::known(a, b),
+                _ => Rows::Any,
+            };
+            Step::Range(RangeBox::first_axis(rows))
+        }
+        (Some(start), Some(end)) => Step::Span { start, end },
+        _ => Step::Range(RangeBox::first_axis(Rows::Any)),
+    };
+    push(path, step);
+}
+
 /// Resolve a path within a view relative to the view's owner.
 pub fn join_paths<T: AsRef<str> + From<String> + Clone>(outer: &[T], inner: &[T]) -> Vec<T> {
     let mut path = outer.to_vec();

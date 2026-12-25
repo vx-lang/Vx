@@ -40,31 +40,19 @@ fn lane0(v : &<4 x f32>) -> f32 {
 }
 
 fn plain(c : bool, a : i32, b : i32) -> i32 {
-  let t = if c {
-    a
-  } else {
-    b
-  };
+  let t = if c { a } else { b };
   return read(&t);
 }
 
 fn changed(c : bool, a : i32, b : i32) -> i32 {
-  let mut t = if c {
-    a
-  } else {
-    b
-  };
+  let mut t = if c { a } else { b };
   bump(&mut t);
   return t;
 }
 
 // The key is the task's own id, or `pid` when the task has none.
 fn field(m : &HashMap<u32, i32>, x : &Task, pid : u32) -> i32 {
-  let tid : u32 = if x.tid != 0u32 {
-    x.tid
-  } else {
-    pid
-  };
+  let tid : u32 = if x.tid != 0u32 { x.tid } else { pid };
   match m.get(&tid) {
     Option<&i32>::Some(v) => {
       return *v;
@@ -89,31 +77,19 @@ fn nested(k : i32) -> i32 {
 }
 
 fn reference_passed(c : bool) -> i32 {
-  let t = if c {
-    3
-  } else {
-    4
-  };
+  let t = if c { 3 } else { 4 };
   let r = &t;
   return read(r);
 }
 
 fn reference_read(c : bool) -> i32 {
-  let t = if c {
-    3
-  } else {
-    4
-  };
+  let t = if c { 3 } else { 4 };
   let r = &t;
   return *r + 1;
 }
 
 fn vector(c : bool, a : <4 x f32>, b : <4 x f32>) -> f32 {
-  let v = if c {
-    a
-  } else {
-    b
-  };
+  let v = if c { a } else { b };
   return lane0(&v);
 }
 
@@ -123,12 +99,8 @@ fn main() -> i32 {
   let mut m = HashMap<u32, i32>::new();
   let _a = m.insert(5u32, 50);
   let _b = m.insert(7u32, 70);
-  let with_id = Task {
-    tid : 5u32
-  };
-  let no_id = Task {
-    tid : 0u32
-  };
+  let with_id = Task { tid : 5u32 };
+  let no_id = Task { tid : 0u32 };
   println!("field {} {} {}", field(&m, &with_id, 7u32), field(&m, &no_id, 7u32), field(&m, &no_id, 9u32));
   println!("nested {} {} {}", nested(9), nested(3), nested(-1));
   println!("reference passed {} {}", reference_passed(true), reference_passed(false));

@@ -21,7 +21,7 @@ What all programs share:
 | --- | --- |
 | Machine | AWS m8id.4xlarge, Intel Xeon 6975P-C, 8 cores with 2 threads each (16 vCPUs), 61 GB, Ubuntu 26.04 LTS, Linux 7.0.0-1014-aws |
 | Work | `keygen`: ML-KEM.KeyGen_internal. `encaps`: the check of the encapsulation key, then ML-KEM.Encaps_internal. `decaps`: the check of the decapsulation key, then ML-KEM.Decaps_internal |
-| Inputs | d, z and m are the first 96 bytes of SHAKE128 of no bytes, in every run. All six programs gave the same shared secret and the same first 16 bytes of the ciphertext |
+| Inputs | d, z and m are the first 96 bytes of SHAKE128 of no bytes, in every run. All six programs gave the same shared secret and the same first 16 bytes of the ciphertext in all 5 rounds. The M4 run gave the same values |
 | Timing | for each operation, 200 runs to warm up, then batches of 50 runs until 0.5 s passed. The time is the total over the number of runs, from the monotonic clock |
 | Rounds | 5. Each round starts one program later in the list, and odd rounds go backwards |
 | Load | a run started when the 1-minute load average was below 1.0. It was 0.93 to 0.99. While a program ran, the load was at most 1.07, and the program itself adds about 1.0 |
@@ -36,12 +36,13 @@ What differs:
 | `vx-no-bounds-checks` | the same | the same, with `-fno-bounds-checks` |
 | `libcrux` | libcrux-ml-kem 0.0.13, AVX2 code that it picks at run time. Its SHAKE128 runs four states at once in AVX2 registers | rustc 1.98.1, `--release`, for the baseline x86-64 CPU (rustc's default) |
 | `libcrux-portable` | the same crate, its `portable` module, with scalar Keccak | the same |
-| `mlkem-native` | mlkem-native v2.1.0 (4d69d6b0), x86-64 assembly for the arithmetic, and AVX-512 code for Keccak on one or four states | gcc 15.2.0, `make lib OPT=1 AUTO=1`: `-O3 -mavx2 -mbmi2 -mavx512f -mavx512vl -mavx512dq -mprefer-vector-width=256 -mmove-max=256 -mstore-max=256` |
-| `mlkem-native-c` | the same, C only, with scalar Keccak | `make lib OPT=0 AUTO=1`: the same flags |
+| `mlkem-native` | mlkem-native v2.1.0 (4d69d6b0), x86-64 assembly for the arithmetic, and AVX-512 code for Keccak on one or four states | gcc 15.2.0, `make lib OPT=1 AUTO=1`: `-O3 -mavx2 -mbmi2 -mavx512f -mavx512vl -mavx512dq -mprefer-vector-width=256 -mmove-max=256 -mstore-max=256`, and two defines that turn on the assembly |
+| `mlkem-native-c` | the same, C only, with scalar Keccak | `make lib OPT=0 AUTO=1`: the same flags, without the two defines |
 
 `run.sh` builds the harness of mlkem-native with `cc -O3 -std=c99`. `env.txt` lists the versions.
-The flags of mlkem-native come from its `test/mk/auto.mk`, which adds each one when the compiler
-and the CPU support it. `env.txt` shows avx2, bmi2 and avx512f on this CPU.
+The other session printed the flags of mlkem-native with `make -n -B lib`. They come from its
+`test/mk/auto.mk`, which adds each one when the compiler and the CPU support it. So gcc could use
+AVX2 and AVX-512 in the C-only build too.
 
 ## Results
 
@@ -95,10 +96,72 @@ The geometric mean of each program's time on the Xeon over its time on the M4:
 | `libcrux-portable` | 1.95 (1.81–2.02) |
 | `mlkem-native` | 1.39 (1.29–1.47) |
 | `mlkem-native-c` | 1.92 (1.78–2.07) |
+| `vx` [without the SLP vectorizer](#without-the-slp-vectorizer) | 1.58 (1.54–1.63) |
 
 The two programs with scalar code took about twice as long on the Xeon, and Vx took 2.8 times as
-long. So something in the code of Vx costs more on x86-64 than on AArch64. This run has no profile
-that shows what.
+long. So something in the code of Vx costs more on x86-64 than on AArch64. The profile in the next
+section points at Keccak, and the section after it at the SLP vectorizer of LLVM.
+
+## Where the time of Vx goes
+
+The other session built the `vx` program at 00664f54d with the command in `run.sh`. Then
+`perf record` sampled one run on vCPU 3, in 18,700 samples. The program has no frame pointers, so
+each share is self time only. Another session kept the 1-minute load at 18 to 19 during the
+profile, so an idle run can give other shares. The M4 shares come from `sample`, also as self time:
+
+| Part | Xeon | M4 |
+| --- | ---: | ---: |
+| Keccak: the permutation, squeeze and absorb | 71.7% (57.6, 11.6, 2.6) | 49% (33, 13, 3) |
+| `matrix_row_times`: SampleNTT and the products of the matrix | 9.3% | 16% |
+| `malloc`, `calloc` and `free` | 3.0% | 11% |
+| NTT and inverse NTT | 3.5% | 7% |
+| SamplePolyCBD | 3.2% | 3% |
+| the rest, with compression and decompression | 9.4% | 14% |
+
+If these shares hold for every case, Keccak took about 4 times as long on the Xeon as on the M4
+(2.77 × 71.7 / 49). The rest of Vx took about 1.5 times as long (2.77 × 28.3 / 51). The two
+profiles cover different cases, because `sample` missed ML-KEM-512 key generation and encapsulation
+on the M4.
+
+vxc builds for the host CPU, so `opt` and `llc` get `-mcpu=native`. For `graniterapids`, the SLP
+vectorizer of LLVM turns the scalar `keccak_f1600` into AVX-512 code. Built that way on a Mac, 185
+of its 303 instructions use vector registers, and most of them move lanes between registers. For
+`x86-64-v4` and for the M4, the code stays scalar. A build without the SLP vectorizer ran 1.76
+times as fast, as the next section shows. #5812 tracks the fix.
+
+## Without the SLP vectorizer
+
+On 2026-12-25, the other session built the `vx` program again with the SLP vectorizer of LLVM
+turned off. It posted the results in [a comment on #5812][slp].
+[2026-12-25-xeon-slp](../2026-12-25-xeon-slp/) has every run and the commands. `llc --version`
+names the host CPU `graniterapids`. In the build with SLP, 185 of the 305 instructions of
+`keccak_f1600` use vector registers. In the build without it, none of its 285 instructions do.
+Each build ran 5 times, in turn, on vCPU 3. Each run started at a load below 1.0, and the highest
+load was 1.03. Both builds printed the same check lines.
+
+[slp]: https://github.com/vx-lang/Vx/issues/5812#issuecomment-8052254097
+
+Median time in µs, with the fastest and the slowest of 5 runs:
+
+| Set | Operation | vx, SLP on | vx-noslp | time with SLP over time without |
+|---|---|---:|---:|---:|
+| ML-KEM-512 | keygen | 27.35 (27.28–27.44) | 15.41 (15.34–15.47) | 1.77 |
+| ML-KEM-512 | encaps | 27.68 (27.59–27.73) | 16.05 (15.90–16.09) | 1.72 |
+| ML-KEM-512 | decaps | 35.30 (35.21–35.51) | 20.95 (20.82–21.61) | 1.68 |
+| ML-KEM-768 | keygen | 44.75 (44.72–45.49) | 25.16 (25.12–25.65) | 1.78 |
+| ML-KEM-768 | encaps | 46.97 (46.77–47.28) | 26.51 (26.36–26.65) | 1.77 |
+| ML-KEM-768 | decaps | 57.74 (57.66–57.89) | 33.60 (33.43–33.68) | 1.72 |
+| ML-KEM-1024 | keygen | 72.49 (72.15–73.03) | 40.07 (39.98–40.59) | 1.81 |
+| ML-KEM-1024 | encaps | 74.29 (74.21–74.41) | 41.27 (41.22–41.36) | 1.80 |
+| ML-KEM-1024 | decaps | 88.87 (88.56–88.95) | 50.39 (50.28–50.57) | 1.76 |
+| all | geometric mean | | | 1.76 (9 of 9 above 1, 1.68–1.81) |
+
+The `vx` medians agree with the run above within 1%. The switch applies to the whole program.
+`sample_poly_cbd` and 14 other functions also lost vector instructions. A profile of the build
+without SLP gives a rough split: `keccak_f1600` gave more than half of the gain
+([details](../2026-12-25-xeon-slp/README.md#where-the-gain-comes-from)). On the M4, the same
+switch made the program 1.9% slower ([2026-12-25-m4-slp](../2026-12-25-m4-slp/)). vxc still runs
+the SLP vectorizer.
 
 ## Limits
 
@@ -108,7 +171,7 @@ that shows what.
 - The times come from the clock, not from cycle counters.
 - The measurement does not cover memory use, stack use or code size.
 - It does not check constant time.
-- No profile of the Vx program on this machine.
+- The profile ran at a load of 18 to 19, and it has self time only.
 - vxc compiled for the host CPU, with AVX-512. rustc compiled for the baseline x86-64 CPU. libcrux
   turns on AVX2 with `#[target_feature]` on its AVX2 functions.
 - The output of each run is not in this folder. `runs.csv` has every timing, and `run.sh` checked

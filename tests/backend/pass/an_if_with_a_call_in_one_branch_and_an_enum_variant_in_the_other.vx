@@ -37,29 +37,17 @@ fn side(s : Shape) -> i32 {
 }
 
 fn call_first(c : bool) -> i32 {
-  let s = if c {
-    make(3)
-  } else {
-    Shape::Empty
-  };
+  let s = if c { make(3) } else { Shape::Empty };
   return side(s);
 }
 
 fn variant_first(c : bool) -> i32 {
-  let s = if c {
-    Shape::Square(5)
-  } else {
-    make(7)
-  };
+  let s = if c { Shape::Square(5) } else { make(7) };
   return side(s);
 }
 
 fn generic(c : bool) -> i32 {
-  let o = if c {
-    Option<i32>::Some(9)
-  } else {
-    nothing()
-  };
+  let o = if c { Option<i32>::Some(9) } else { nothing() };
   return match o {
     Option<i32>::Some(n) => {
       n

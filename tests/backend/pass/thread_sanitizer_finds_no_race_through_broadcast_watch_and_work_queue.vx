@@ -35,9 +35,7 @@ unsafe impl Send for Note {}
 fn note(v : i64) -> Note {
   let p : *mut i64 = alloc(8, 8);
   unsafe { p[0] = v; }
-  return Note {
-    number : p
-  };
+  return Note { number : p };
 }
 
 fn read(n : &Note) -> i64 {

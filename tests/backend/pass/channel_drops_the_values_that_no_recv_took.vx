@@ -32,9 +32,7 @@ impl Drop for Noisy {
 }
 
 fn put(tx : &Sender<Noisy>, n : i64) -> void {
-  match tx.send(Noisy {
-    n : n
-  }) {
+  match tx.send(Noisy { n : n }) {
     Result<void, SendError<Noisy>>::Ok() => {}
     Result<void, SendError<Noisy>>::Err(_) => {
       panic("the receiver is gone");

@@ -26,9 +26,7 @@ fn show(s : i64, a : Arc<i64>) -> void {
 }
 
 fn main() -> i32 {
-  let s = Sync {
-    v : 4
-  };
+  let s = Sync { v : 4 };
   let shared = Arc<i64>::new(9);
   let copy = shared.clone();
   tasks {

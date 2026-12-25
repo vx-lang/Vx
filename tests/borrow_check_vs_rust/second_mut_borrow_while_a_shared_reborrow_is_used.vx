@@ -18,9 +18,7 @@ fn main() -> i32 {
   let mut x1 = 9i64;
   let mut m3 = id_mut(&mut x1);
   let mut r5 = &*m3;
-  let mut t6 = M {
-    m : id_mut(&mut x1)
-  };
+  let mut t6 = M { m : id_mut(&mut x1) };
   println!("{}", *r5);
   return 0;
 }

@@ -9,16 +9,12 @@ struct S {
 }
 
 fn copy_borrowed_ptr(p : &mut S) -> S {
-  return S {
-    pointer : &mut *p.pointer
-  };
+  return S { pointer : &mut *p.pointer };
 }
 
 fn main() -> i32 {
   let mut x = 1i64;
-  let mut y = S {
-    pointer : &mut x
-  };
+  let mut y = S { pointer : &mut x };
   let z = copy_borrowed_ptr(&mut y);
   *y.pointer += 1i64;
   *z.pointer += 1i64;

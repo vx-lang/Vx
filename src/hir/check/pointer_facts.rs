@@ -24,6 +24,7 @@
 
 use super::super::*;
 use crate::hir::check::raw::expr_mentions;
+use crate::hir::prover::Var;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -31,7 +32,7 @@ use std::rc::Rc;
 #[derive(Clone, Debug, PartialEq)]
 enum Memory {
     /// The storage of the local variable `var`. `drops` is true when its type has a drop.
-    Local { var: String, drops: bool },
+    Local { var: Var, drops: bool },
     /// Memory that the body does not name.
     Other,
     /// Memory that lives as long as the program, as the bytes of a string literal. No event
@@ -143,7 +144,7 @@ pub(crate) struct PointerFacts {
     /// memory of each variable that an argument points into.
     memory: HashMap<usize, Vec<Memory>>,
     /// The value of each local variable of a raw pointer type.
-    entries: HashMap<String, PointerValue>,
+    entries: HashMap<Var, PointerValue>,
     ranges: Vec<Range>,
     aparts: Vec<Apart>,
     ended: Vec<Ended>,
@@ -153,39 +154,43 @@ pub(crate) struct PointerFacts {
     /// The tasks that a `spawn` started and that no `join()` or end of a `tasks` block ended
     /// yet, by an id and the name of the handle. While one runs, it can free memory, so no fact
     /// about other memory starts.
-    tasks: Vec<(usize, Option<String>, Span)>,
+    tasks: Vec<(usize, Option<Var>, Span)>,
     /// The owners: local variables that own only memory that the body made, and that no pointer
     /// can point into. A call that can free memory only through owners ends no fact.
     owners: std::collections::HashSet<String>,
 }
 
 impl PointerFacts {
-    pub(crate) fn entry_of(&self, name: &str) -> Option<PointerValue> {
-        self.entries.get(name).cloned()
+    pub(crate) fn entry_of(&self, var: &Var) -> Option<PointerValue> {
+        self.entries.get(var).cloned()
     }
 
-    /// Drops each fact and each entry whose expressions name `name`, and the entry of `name`.
-    /// Called where the variable `name` can change or stops being the same variable.
-    pub(crate) fn forget(&mut self, name: &str) {
-        self.entries.remove(name);
-        self.entries
-            .retain(|_, v| !v.offset.iter().any(|t| expr_mentions(t, name)));
-        let names = |r: &Range| r.lo.iter().chain(&r.hi).any(|t| expr_mentions(t, name));
-        self.ranges.retain(|r| !names(r));
-        self.ended.retain(|e| !names(&e.range));
+    /// Drops the entry of `var` and each fact and entry whose expressions can name it. Called
+    /// where the local `var` can change, gets a new value or ends.
+    pub(crate) fn forget_var(&mut self, var: &Var) {
+        self.entries.remove(var);
+        self.retain_terms(|t| !can_name(t, var));
+    }
+
+    /// Keeps each fact and each entry whose expressions all satisfy `keep`.
+    fn retain_terms(&mut self, keep: impl Fn(&Expr) -> bool) {
+        self.entries.retain(|_, v| v.offset.iter().all(&keep));
+        let keeps = |r: &Range| r.lo.iter().chain(&r.hi).all(&keep);
+        self.ranges.retain(|r| keeps(r));
+        self.ended.retain(|e| keeps(&e.range));
         self.aparts.retain(|a| {
-            !a.first
+            a.first
                 .1
                 .iter()
                 .chain(&a.second.1)
                 .chain([&a.len])
-                .any(|e| expr_mentions(e, name))
+                .all(&keep)
         });
     }
 
-    /// Gives each name of `names` its new name in each fact and each entry.
-    fn rename_all(&mut self, names: &HashMap<crate::symbol::Symbol, Expr>) {
-        let rename = |t: &mut Expr| *t = crate::hir::prover::substitute_names(t, names);
+    /// Replaces each term of each fact and each entry with `rename` of it.
+    fn rename_terms(&mut self, rename: impl Fn(&Expr) -> Expr) {
+        let rename = |t: &mut Expr| *t = rename(t);
         for v in self.entries.values_mut() {
             v.offset.iter_mut().for_each(rename);
         }
@@ -230,7 +235,7 @@ impl PointerFacts {
     }
 
     /// The storage of the local variable `var` ends.
-    fn end_local(&mut self, var: &str, at: Span, why: &str) {
+    fn end_local(&mut self, var: &Var, at: Span, why: &str) {
         self.end_ranges(
             at,
             why,
@@ -239,13 +244,13 @@ impl PointerFacts {
     }
 
     /// A move takes the value out of the local variable `var`.
-    fn end_init_of_local(&mut self, var: &str, at: Span, why: &str) {
+    fn end_init_of_local(&mut self, var: &Var, at: Span, why: &str) {
         self.end_ranges(at, why, |r, memory| {
             r.kind == Kind::Init && matches!(memory, Memory::Local { var: v, .. } if v == var)
         });
     }
 
-    fn has_local(&self, var: &str) -> bool {
+    fn has_local(&self, var: &Var) -> bool {
         self.ranges.iter().any(|r| {
             self.memory.get(&r.base).is_some_and(|ms| {
                 ms.iter()
@@ -299,6 +304,18 @@ const ADDRESS_FUNCTIONS: [&str; 11] = [
 
 /// The name of the function that the call `name` calls, without its module path and type
 /// arguments. An instance of a generic function is named `offset$i64`.
+/// Whether `e` can name the local `var`. A name with no ID can be any variable of its name.
+fn can_name(e: &Expr, var: &Var) -> bool {
+    let mut found = false;
+    crate::syntax::visit_expr(e, &mut |e| {
+        if let Expr::Identifier(id) = e {
+            found |= id.name == var.name
+                && (id.local.is_none() || var.local.is_none() || id.local == var.local);
+        }
+    });
+    found
+}
+
 fn plain_name(name: &str) -> &str {
     let name = name.split(['<', '$']).next().unwrap_or(name);
     name.rsplit("::").next().unwrap_or(name)
@@ -594,7 +611,30 @@ impl<'a> TypeChecker<'a> {
         self.pointer_fact_ids
     }
 
+    /// The variable that `name` names here.
+    pub(crate) fn pointer_var(&self, name: &str) -> Var {
+        Var {
+            name: name.into(),
+            local: self.local_of(name),
+        }
+    }
+
+    /// The variable that `id` names.
+    fn pointer_var_of(&self, id: &IdentifierExpr) -> Var {
+        Var {
+            name: id.name.clone(),
+            local: id.local.or_else(|| self.local_of(&id.name)),
+        }
+    }
+
+    /// `terms` with the ID of each local that they name, so that a fact keeps its meaning after
+    /// a new variable hides one of them.
+    fn with_ids(&self, terms: Vec<Expr>) -> Vec<Expr> {
+        terms.into_iter().map(|t| self.with_local_ids(t)).collect()
+    }
+
     fn add_range(&mut self, kind: Kind, base: usize, lo: Vec<Expr>, hi: Vec<Expr>, writable: bool) {
+        let (lo, hi) = (self.with_ids(lo), self.with_ids(hi));
         if kind == Kind::Init && self.merge_init(base, &lo, &hi) {
             return;
         }
@@ -620,40 +660,42 @@ impl<'a> TypeChecker<'a> {
         name: &str,
         names: &HashMap<crate::symbol::Symbol, Expr>,
     ) {
-        // Renames each term that names `name`, and says whether one did.
+        // Renames each term that names `var`, and says whether one did.
         fn rename<'e>(
             terms: impl Iterator<Item = &'e mut Expr>,
-            name: &str,
-            names: &HashMap<crate::symbol::Symbol, Expr>,
+            var: &Var,
+            old: &[(Var, Expr)],
         ) -> bool {
             let mut changed = false;
-            for t in terms.filter(|t| expr_mentions(t, name)) {
-                *t = crate::hir::prover::substitute_names(t, names);
+            for t in terms.filter(|t| can_name(t, var)) {
+                *t = crate::hir::prover::substitute_vars(t, old);
                 changed = true;
             }
             changed
         }
+        let var = self.pointer_var(name);
+        let old = [(var.clone(), names[name].clone())];
         let mut ids = self.pointer_fact_ids;
         let facts = &mut self.pointer_facts;
         for v in facts.entries.values_mut() {
-            rename(v.offset.iter_mut(), name, names);
+            rename(v.offset.iter_mut(), &var, &old);
         }
         let ended = facts.ended.iter_mut().map(|e| &mut e.range);
         for r in facts.ranges.iter_mut().chain(ended) {
-            if rename(r.lo.iter_mut().chain(r.hi.iter_mut()), name, names) {
+            if rename(r.lo.iter_mut().chain(r.hi.iter_mut()), &var, &old) {
                 ids += 1;
                 r.id = ids;
             }
         }
         for a in facts.aparts.iter_mut() {
             let terms = a.first.1.iter_mut().chain(a.second.1.iter_mut());
-            if rename(terms.chain([&mut a.len]), name, names) {
+            if rename(terms.chain([&mut a.len]), &var, &old) {
                 ids += 1;
                 a.id = ids;
             }
         }
         self.pointer_fact_ids = ids;
-        self.pointer_facts.forget(name);
+        self.pointer_facts.forget_var(&var);
     }
 
     /// The facts at the start of the body of `func`: each raw pointer parameter has a base of
@@ -691,21 +733,21 @@ impl<'a> TypeChecker<'a> {
                     base,
                     offset: Vec::new(),
                 };
-                self.pointer_facts.entries.insert(name.to_string(), entry);
+                let var = self.pointer_var(name);
+                self.pointer_facts.entries.insert(var, entry);
             }
         }
-        let base_of = |facts: &PointerFacts, p: &Expr| match p {
-            Expr::Identifier(id) => facts.entries.get(id.name.as_ref()).map(|v| v.base),
+        let base_of = |c: &Self, p: &Expr| match p {
+            Expr::Identifier(id) => {
+                (c.pointer_facts.entries.get(&c.pointer_var_of(id))).map(|v| v.base)
+            }
             _ => None,
         };
         for clause in &func.requires {
             let Some((name, pointers, len)) = read_clause(clause) else {
                 continue;
             };
-            let bases: Vec<usize> = pointers
-                .iter()
-                .filter_map(|p| base_of(&self.pointer_facts, p))
-                .collect();
+            let bases: Vec<usize> = pointers.iter().filter_map(|p| base_of(self, p)).collect();
             if bases.len() != pointers.len() {
                 continue;
             }
@@ -731,11 +773,12 @@ impl<'a> TypeChecker<'a> {
                 _ => {
                     self.pointer_fact_ids += 1;
                     let id = self.pointer_fact_ids;
+                    let len = self.with_local_ids(len.clone());
                     self.pointer_facts.aparts.push(Apart {
                         id,
                         first: (bases[0], Vec::new()),
                         second: (bases[1], Vec::new()),
-                        len: len.clone(),
+                        len,
                     });
                 }
             }
@@ -760,14 +803,13 @@ impl<'a> TypeChecker<'a> {
                     .clone()
             }
             Expr::Identifier(id) => {
-                if let Some(v) = self.pointer_facts.entries.get(id.name.as_ref()) {
+                let var = self.pointer_var_of(id);
+                if let Some(v) = self.pointer_facts.entries.get(&var) {
                     return v.clone();
                 }
                 let v = fresh(self);
                 if self.lookup(id.name.as_ref()).is_some() {
-                    self.pointer_facts
-                        .entries
-                        .insert(id.name.to_string(), v.clone());
+                    self.pointer_facts.entries.insert(var, v.clone());
                 }
                 v
             }
@@ -782,14 +824,15 @@ impl<'a> TypeChecker<'a> {
                 if !crate::hir::prover::is_modelled(count) {
                     return fresh(self);
                 }
+                let count = self.with_local_ids(count.clone());
                 v.offset.push(if negative {
                     Expr::UnaryOp(UnaryOpExpr {
                         op: UnaryOp::Neg,
-                        expr: Box::new(count.clone()),
+                        expr: Box::new(count),
                         span: Span::default(),
                     })
                 } else {
-                    count.clone()
+                    count
                 });
                 v
             }
@@ -880,30 +923,30 @@ impl<'a> TypeChecker<'a> {
         pointee: Option<&Type>,
         is_mut: bool,
     ) -> PointerValue {
-        fn root(e: &Expr) -> Option<&str> {
+        fn root(e: &Expr) -> Option<&IdentifierExpr> {
             match e {
-                Expr::Identifier(id) => Some(id.name.as_ref()),
+                Expr::Identifier(id) => Some(id),
                 Expr::MemberAccess(m) => root(&m.base),
                 _ => None,
             }
         }
         let place_ty = self.check_expr_type_probe(place);
         let local = root(place).filter(|r| {
-            self.lookup(r).is_some_and(|(t, _)| {
+            self.lookup(r.name.as_ref()).is_some_and(|(t, _)| {
                 !matches!(t, Type::Borrow { .. } | Type::Pointer(..) | Type::Ref(..))
             })
         });
-        let Some(var) = local.filter(|_| pointee == Some(&place_ty)) else {
+        let Some(id) = local.filter(|_| pointee == Some(&place_ty)) else {
             return PointerValue {
                 base: self.new_base(Memory::Other),
                 offset: Vec::new(),
             };
         };
-        let var_ty = self.lookup(var).map(|(t, _)| t.clone());
+        let var_ty = self.lookup(id.name.as_ref()).map(|(t, _)| t.clone());
         let drops = var_ty
             .is_none_or(|t| matches!(t, Type::Generic(..)) || !self.drops_glue(&t).is_empty());
         let memory = Memory::Local {
-            var: var.to_string(),
+            var: self.pointer_var_of(id),
             drops,
         };
         let base = self.new_base(memory);
@@ -918,7 +961,8 @@ impl<'a> TypeChecker<'a> {
     /// `let name = init` or `name = init` gave `name` a new value.
     pub(crate) fn note_pointer_value(&mut self, name: &str, value: Option<PointerValue>) {
         if let Some(v) = value {
-            self.pointer_facts.entries.insert(name.to_string(), v);
+            let var = self.pointer_var(name);
+            self.pointer_facts.entries.insert(var, v);
         }
     }
 
@@ -1085,8 +1129,13 @@ impl<'a> TypeChecker<'a> {
         vars: &HashMap<crate::symbol::Symbol, crate::hir::env::ScopeVar>,
     ) {
         self.pointer_facts_end_storage(vars);
-        for name in vars.keys() {
-            self.pointer_facts.forget(name.as_ref());
+        for (name, v) in vars {
+            for (local, _) in v.locals() {
+                self.pointer_facts.forget_var(&Var {
+                    name: name.clone(),
+                    local: Some(local),
+                });
+            }
         }
     }
 
@@ -1098,15 +1147,21 @@ impl<'a> TypeChecker<'a> {
     ) {
         let at = self.errors.at;
         let mut dropped: Vec<&str> = Vec::new();
-        for (name, crate::hir::env::ScopeVar { ty: (ty, _), .. }) in vars {
-            if self.pointer_facts.has_local(name.as_ref()) {
-                let why = self.in_branch(format!("the end of the scope of `{name}`"));
-                self.pointer_facts.end_local(name.as_ref(), at, &why);
-            }
-            // The drop of an owner frees only memory that the body made.
-            let drops = !self.drops_glue(ty).is_empty() || matches!(ty, Type::Generic(..));
-            if drops && !self.pointer_facts.owners.contains(name.as_ref()) {
-                dropped.push(name.as_ref());
+        for (name, scope_var) in vars {
+            for (local, ty) in scope_var.locals() {
+                let var = Var {
+                    name: name.clone(),
+                    local: Some(local),
+                };
+                if self.pointer_facts.has_local(&var) {
+                    let why = self.in_branch(format!("the end of the scope of `{name}`"));
+                    self.pointer_facts.end_local(&var, at, &why);
+                }
+                // The drop of an owner frees only memory that the body made.
+                let drops = !self.drops_glue(ty).is_empty() || matches!(ty, Type::Generic(..));
+                if drops && !self.pointer_facts.owners.contains(name.as_ref()) {
+                    dropped.push(name.as_ref());
+                }
             }
         }
         if let Some(name) = dropped.iter().min() {
@@ -1279,6 +1334,7 @@ impl<'a> TypeChecker<'a> {
 
     /// `let name = spawn { .. }`: the task that the `spawn` started has the handle `name`.
     pub(crate) fn pointer_facts_name_the_task(&mut self, name: &str) {
+        let var = self.pointer_var(name);
         if let Some(t) = self
             .pointer_facts
             .tasks
@@ -1286,15 +1342,17 @@ impl<'a> TypeChecker<'a> {
             .rev()
             .find(|t| t.1.is_none())
         {
-            t.1 = Some(name.to_string());
+            t.1 = Some(var);
         }
     }
 
-    /// `name.join()` ended the task of the handle `name`.
-    pub(crate) fn pointer_facts_task_joined(&mut self, name: &str) {
+    /// `handle.join()` ended the task of the local `handle`. A handle of the same name that it
+    /// hides names another task, which still runs.
+    pub(crate) fn pointer_facts_task_joined(&mut self, handle: &IdentifierExpr) {
+        let var = self.pointer_var_of(handle);
         self.pointer_facts
             .tasks
-            .retain(|t| t.1.as_deref() != Some(name));
+            .retain(|t| t.1.as_ref() != Some(&var));
     }
 
     /// The ids of the tasks that run, for the start of a `tasks` block.
@@ -1316,7 +1374,7 @@ impl<'a> TypeChecker<'a> {
             return;
         };
         let to = Expr::Identifier(IdentifierExpr {
-            local: None,
+            local: self.local_of(name),
             name: name.into(),
             span: fc.span,
         });
@@ -1332,11 +1390,12 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// A move took the value out of the local variable `var`, or out of a field of it.
-    pub(crate) fn pointer_facts_move_out(&mut self, var: &str) {
-        if self.pointer_facts.has_local(var) {
-            let why = self.in_branch(format!("the move out of `{var}`"));
+    pub(crate) fn pointer_facts_move_out(&mut self, name: &str) {
+        let var = self.pointer_var(name);
+        if self.pointer_facts.has_local(&var) {
+            let why = self.in_branch(format!("the move out of `{name}`"));
             let at = self.errors.at;
-            self.pointer_facts.end_init_of_local(var, at, &why);
+            self.pointer_facts.end_init_of_local(&var, at, &why);
         }
     }
 
@@ -1359,7 +1418,7 @@ impl<'a> TypeChecker<'a> {
         {
             return;
         }
-        let Some(value) = self.pointer_facts.entry_of(p.name.as_ref()) else {
+        let Some(value) = self.pointer_facts.entry_of(&self.pointer_var_of(p)) else {
             return;
         };
         let mut lo = value.offset;
@@ -1459,10 +1518,10 @@ impl<'a> TypeChecker<'a> {
             .pointer_loops
             .pop()
             .expect("pushed at the start of the loop");
-        let names = renamed.map(|(var, value)| HashMap::from([(var.into(), value.clone())]));
+        let vars = renamed.map(|(var, value)| [(self.pointer_var(var), value.clone())]);
         let rename = |mut facts: PointerFacts| {
-            if let Some(names) = &names {
-                facts.rename_all(names);
+            if let Some(vars) = &vars {
+                facts.rename_terms(|t| crate::hir::prover::substitute_vars(t, vars));
             }
             facts
         };
@@ -1476,15 +1535,15 @@ impl<'a> TypeChecker<'a> {
 
     /// The value of each raw pointer variable that the pointer clauses of a loop invariant name,
     /// before the start of the loop body ends the facts of the body.
-    pub(crate) fn invariant_pointers(&self, clauses: &[Expr]) -> Vec<(String, PointerValue)> {
-        let mut values: Vec<(String, PointerValue)> = self
+    pub(crate) fn invariant_pointers(&self, clauses: &[Expr]) -> Vec<(Var, PointerValue)> {
+        let mut values: Vec<(Var, PointerValue)> = self
             .pointer_facts
             .entries
             .iter()
-            .filter(|(name, _)| clauses.iter().any(|c| expr_mentions(c, name)))
-            .map(|(name, v)| (name.clone(), v.clone()))
+            .filter(|(var, _)| clauses.iter().any(|c| can_name(c, var)))
+            .map(|(var, v)| (var.clone(), v.clone()))
             .collect();
-        values.sort_by(|a, b| a.0.cmp(&b.0));
+        values.sort_by_key(|(var, _)| (var.name.to_string(), var.local.map(|l| l.0)));
         values
     }
 
@@ -1496,11 +1555,11 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn pointer_facts_assume_invariants(
         &mut self,
         clauses: &[Expr],
-        before: &[(String, PointerValue)],
-    ) -> Vec<(String, usize)> {
+        before: &[(Var, PointerValue)],
+    ) -> Vec<(Var, usize)> {
         let mut pass_bases = Vec::new();
-        for (name, value) in before {
-            if self.pointer_facts.entries.contains_key(name) {
+        for (var, value) in before {
+            if self.pointer_facts.entries.contains_key(var) {
                 continue;
             }
             let memory = self.pointer_facts.memory.get(&value.base).cloned();
@@ -1509,8 +1568,8 @@ impl<'a> TypeChecker<'a> {
                 base,
                 offset: Vec::new(),
             };
-            self.pointer_facts.entries.insert(name.clone(), entry);
-            pass_bases.push((name.clone(), base));
+            self.pointer_facts.entries.insert(var.clone(), entry);
+            pass_bases.push((var.clone(), base));
         }
         for clause in clauses {
             let (function, pointers, len) = read_clause(clause).expect("a pointer clause");
@@ -1544,23 +1603,24 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// At the end of a pass or at a `continue`: whether the pointer clause `clause` holds for the
-    /// next pass. `names` gives the variables of the body new names, as in the prover's facts. A
+    /// next pass. `vars` gives the locals of the body new names, as in the prover's facts. A
+    /// variable of a block can hide one of the body, so the new names go by local, not by name. A
     /// pointer that the body assigns must also point into the memory of the base that the pass
     /// started with. Otherwise the next pass could use a fact that a later event does not end.
     pub(crate) fn pointer_clause_holds_in_the_next_pass(
         &mut self,
         clause: &Expr,
-        names: &HashMap<crate::symbol::Symbol, Expr>,
-        pass_bases: &[(String, usize)],
+        vars: &[(Var, Expr)],
+        pass_bases: &[(Var, usize)],
     ) -> bool {
         let here = self.pointer_facts.clone();
-        self.pointer_facts.rename_all(names);
-        let memory_kept = pass_bases.iter().all(|(name, start)| {
-            if !expr_mentions(clause, name) {
+        (self.pointer_facts).rename_terms(|t| crate::hir::prover::substitute_vars(t, vars));
+        let memory_kept = pass_bases.iter().all(|(var, start)| {
+            if !can_name(clause, var) {
                 return true;
             }
             let facts = &self.pointer_facts;
-            let Some(now) = facts.entries.get(name).map(|v| v.base) else {
+            let Some(now) = facts.entries.get(var).map(|v| v.base) else {
                 return false;
             };
             match (facts.memory.get(&now), facts.memory.get(start)) {
@@ -2310,11 +2370,12 @@ impl<'a> TypeChecker<'a> {
         if function == "overlaps" {
             self.pointer_fact_ids += 1;
             let id = self.pointer_fact_ids;
+            let len = self.with_local_ids(n);
             self.pointer_facts.aparts.push(Apart {
                 id,
                 first: (values[0].base, values[0].offset.clone()),
                 second: (values[1].base, values[1].offset.clone()),
-                len: n,
+                len,
             });
             return;
         }
@@ -2404,7 +2465,7 @@ impl<'a> TypeChecker<'a> {
         }
         let a_caller_reference = |c: &Self, name: &str| {
             c.borrow.current_params.contains_key(name)
-                && !c.declared_vars.iter().any(|(v, _)| v.as_ref() == name)
+                && !c.declared_vars.iter().any(|(v, ..)| v.as_ref() == name)
                 && !c.pointer_function.params_changed.contains(name)
                 && matches!(c.lookup(name), Some((Type::Borrow { .. }, _)))
         };
@@ -2424,7 +2485,7 @@ impl<'a> TypeChecker<'a> {
                 let drops =
                     matches!(var_ty, Type::Generic(..)) || !self.drops_glue(&var_ty).is_empty();
                 Some(vec![Memory::Local {
-                    var: var.to_string(),
+                    var: self.pointer_var(var),
                     drops,
                 }])
             }

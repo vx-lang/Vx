@@ -30,8 +30,6 @@ impl Number {
 }
 
 fn main() -> i32 {
-  print(with_method(Number {
-    value: 20
-  }));
+  print(with_method(Number { value: 20 }));
   return 0;
 }

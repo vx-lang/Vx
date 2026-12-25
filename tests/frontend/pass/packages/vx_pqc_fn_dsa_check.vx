@@ -245,9 +245,7 @@ struct Bits {
 
 impl Bits {
   fn new() -> Bits {
-    return Bits {
-      bytes : Vec<u8>::new(), count : 0
-    };
+    return Bits { bytes : Vec<u8>::new(), count : 0 };
   }
 
   fn bit(self : &mut Bits, b : u32) -> void {
@@ -465,9 +463,7 @@ fn main(root : Root) -> i32 {
   let mut input = root.stdin;
   let mut text = Vec<u8>::new();
   let _read = input.read_to_end(&mut text).unwrap();
-  let mut r = Records {
-    text : text, at : 0
-  };
+  let mut r = Records { text : text, at : 0 };
   let mut opened = Vec<i64>::new();
   let mut not_opened = Vec<i64>::new();
   for _ in 0..3 {
@@ -477,7 +473,8 @@ fn main(root : Root) -> i32 {
   let mut verified : i64 = 0;
   let mut not_verified : i64 = 0;
   let mut tally = Tally {
-    refused : Vec<i64>::new(), accepted : Vec<i64>::new()
+    refused : Vec<i64>::new(),
+    accepted : Vec<i64>::new()
   };
   for _ in 0..CHANGES {
     tally.refused.push(0);

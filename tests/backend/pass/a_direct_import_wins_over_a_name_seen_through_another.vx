@@ -13,9 +13,7 @@ import tests::modules::clash_left;
 import tests::modules::imports_clash_middle;
 
 fn main() -> i32 {
-  let p = Point {
-    x : 12i64
-  };
+  let p = Point { x : 12i64 };
   println!("the Point of clash_left has x {}", p.x);
   println!("imports_clash_middle gives w {}", middle_w());
   return 0;

@@ -1528,7 +1528,9 @@ impl<'a> TypeChecker<'a> {
                 let resolved_name = name.clone();
                 // Calling a local, `p(env, x)` with `p` a closure's function, uses it.
                 if self.lookup(&resolved_name).is_some() {
-                    self.used_vars.insert(resolved_name.clone());
+                    if let Some(local) = self.local_of(&resolved_name) {
+                        self.used_vars.insert(local);
+                    }
                 } else if resolved_name.as_ref() == "main" {
                     self.refuse_a_use_of_main(span);
                     return Type::Unknown;

@@ -15,9 +15,7 @@ impl Foo {
 }
 
 fn main() -> i32 {
-  let mut foo = Foo {
-    n : 1i64
-  };
+  let mut foo = Foo { n : 1i64 };
   foo.method(&mut foo);
   return 0;
 }

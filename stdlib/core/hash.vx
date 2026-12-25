@@ -18,9 +18,7 @@ pub struct FxHasher {
 
 impl FxHasher {
   pub fn new() -> FxHasher {
-    return FxHasher {
-      acc : 0u64
-    };
+    return FxHasher { acc : 0u64 };
   }
 }
 
@@ -65,9 +63,7 @@ pub fn sip_round(s : SipState) -> SipState {
   v1 = v1.rotate_left(17u64);
   v1 = v1 ^ v2;
   v2 = v2.rotate_left(32u64);
-  return SipState {
-    v0 : v0, v1 : v1, v2 : v2, v3 : v3
-  };
+  return SipState { v0 : v0, v1 : v1, v2 : v2, v3 : v3 };
 }
 
 /// SipHash-1-3: one round per block, three to finish.
@@ -183,7 +179,12 @@ pub struct FoldHasher {
 impl FoldHasher {
   pub fn with_seeds(seed0 : u64, seed1 : u64) -> FoldHasher {
     return FoldHasher {
-      acc : seed0, fold : seed1, word : 0u64, has_word : false, buf : 0u64, nbuf : 0u64,
+      acc : seed0,
+      fold : seed1,
+      word : 0u64,
+      has_word : false,
+      buf : 0u64,
+      nbuf : 0u64,
       count : 248u64
     };
   }

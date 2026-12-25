@@ -51,9 +51,7 @@ impl Holder {
 
 fn a_local_reference(v : &mut Vec<i64>) -> i64 {
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   let hr = &mut h;
   keep(hr, v.get_ref(0));
   // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
@@ -63,9 +61,7 @@ fn a_local_reference(v : &mut Vec<i64>) -> i64 {
 
 fn a_local_reference_read_after_the_push(v : &mut Vec<i64>) -> i64 {
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   let hr = &mut h;
   keep(hr, v.get_ref(0));
   // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
@@ -75,9 +71,7 @@ fn a_local_reference_read_after_the_push(v : &mut Vec<i64>) -> i64 {
 
 fn a_dereferenced_local_reference(v : &mut Vec<i64>) -> i64 {
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   let hr = &mut h;
   keep(&mut *hr, v.get_ref(0));
   // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
@@ -87,9 +81,7 @@ fn a_dereferenced_local_reference(v : &mut Vec<i64>) -> i64 {
 
 fn a_method_called_on_a_local_reference(v : &mut Vec<i64>) -> i64 {
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   let hr = &mut h;
   hr.take(v.get_ref(0));
   // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
@@ -99,9 +91,7 @@ fn a_method_called_on_a_local_reference(v : &mut Vec<i64>) -> i64 {
 
 fn a_local_reference_moved_to_another(v : &mut Vec<i64>) -> i64 {
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   let hr = &mut h;
   let hr2 = hr;
   keep(hr2, v.get_ref(0));
@@ -112,9 +102,7 @@ fn a_local_reference_moved_to_another(v : &mut Vec<i64>) -> i64 {
 
 fn a_local_reference_borrowed_again(v : &mut Vec<i64>) -> i64 {
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   let hr = &mut h;
   let hr2 = &mut *hr;
   keep(hr2, v.get_ref(0));
@@ -125,12 +113,8 @@ fn a_local_reference_borrowed_again(v : &mut Vec<i64>) -> i64 {
 
 fn a_local_reference_given_a_new_value(v : &mut Vec<i64>) -> i64 {
   let zero = 0i64;
-  let mut a = Holder {
-    r : &zero
-  };
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut a = Holder { r : &zero };
+  let mut h = Holder { r : &zero };
   let mut hr = &mut a;
   hr = &mut h;
   keep(hr, v.get_ref(0));
@@ -142,12 +126,8 @@ fn a_local_reference_given_a_new_value(v : &mut Vec<i64>) -> i64 {
 // `hr` points at `a` or at `b`, so the call can store the reference in either one.
 fn a_local_reference_given_a_new_value_in_an_if(v : &mut Vec<i64>, c : bool) -> i64 {
   let zero = 0i64;
-  let mut a = Holder {
-    r : &zero
-  };
-  let mut b = Holder {
-    r : &zero
-  };
+  let mut a = Holder { r : &zero };
+  let mut b = Holder { r : &zero };
   let mut hr = &mut a;
   if c {
     hr = &mut b;
@@ -160,11 +140,7 @@ fn a_local_reference_given_a_new_value_in_an_if(v : &mut Vec<i64>, c : bool) -> 
 
 fn a_local_reference_to_a_field(v : &mut Vec<i64>) -> i64 {
   let zero = 0i64;
-  let mut o = Outer {
-    inner : Holder {
-      r : &zero
-    }
-  };
+  let mut o = Outer { inner : Holder { r : &zero } };
   let hr = &mut o.inner;
   keep(hr, v.get_ref(0));
   // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
@@ -174,9 +150,7 @@ fn a_local_reference_to_a_field(v : &mut Vec<i64>) -> i64 {
 
 fn a_local_reference_in_an_if_condition(v : &mut Vec<i64>) -> i64 {
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   let hr = &mut h;
   if keep(hr, v.get_ref(0)) {
     // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
@@ -187,9 +161,7 @@ fn a_local_reference_in_an_if_condition(v : &mut Vec<i64>) -> i64 {
 
 fn a_local_reference_and_a_reference_from_a_let(v : &mut Vec<i64>) -> i64 {
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   let hr = &mut h;
   let r = v.get_ref(0);
   keep(hr, r);
@@ -216,9 +188,7 @@ fn a_parameter_moved_to_a_local(p : &mut Holder, v : &mut Vec<i64>) -> void {
 
 fn a_parameter_assigned_to_a_local_reference(p : &mut Holder, v : &mut Vec<i64>) -> void {
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   let mut hr = &mut h;
   hr = p;
   keep(hr, v.get_ref(0));
@@ -247,16 +217,9 @@ fn a_reference_field_of_a_parameter(p : Slot, v : &mut Vec<i64>) -> void {
 // `links.left` points at `a`, so the call stores the reference in `a`.
 fn a_reference_field_of_a_local(v : &mut Vec<i64>) -> i64 {
   let zero = 0i64;
-  let mut a = Holder {
-    r : &zero
-  };
-  let mut b = Holder {
-    r : &zero
-  };
-  let links = TwoLinks {
-    left : &mut a,
-    right : &mut b
-  };
+  let mut a = Holder { r : &zero };
+  let mut b = Holder { r : &zero };
+  let links = TwoLinks { left : &mut a, right : &mut b };
   keep(links.left, v.get_ref(0));
   // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
   v.push(6i64);
@@ -265,19 +228,11 @@ fn a_reference_field_of_a_local(v : &mut Vec<i64>) -> i64 {
 
 fn a_local_reference_chosen_by_an_if(v : &mut Vec<i64>, c : bool) -> i64 {
   let zero = 0i64;
-  let mut a = Holder {
-    r : &zero
-  };
-  let mut b = Holder {
-    r : &zero
-  };
+  let mut a = Holder { r : &zero };
+  let mut b = Holder { r : &zero };
   let ar = &mut a;
   let br = &mut b;
-  let hr = if c {
-    ar
-  } else {
-    br
-  };
+  let hr = if c { ar } else { br };
   keep(hr, v.get_ref(0));
   // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
   v.push(6i64);
@@ -286,12 +241,8 @@ fn a_local_reference_chosen_by_an_if(v : &mut Vec<i64>, c : bool) -> i64 {
 
 fn a_local_reference_chosen_by_a_match(v : &mut Vec<i64>, c : bool) -> i64 {
   let zero = 0i64;
-  let mut a = Holder {
-    r : &zero
-  };
-  let mut b = Holder {
-    r : &zero
-  };
+  let mut a = Holder { r : &zero };
+  let mut b = Holder { r : &zero };
   let ar = &mut a;
   let br = &mut b;
   let hr = match c {
@@ -311,13 +262,9 @@ fn a_local_reference_chosen_by_a_match(v : &mut Vec<i64>, c : bool) -> i64 {
 // The stored reference is the one in `src.r`, which points into `v`.
 fn a_reference_read_from_a_field(v : &mut Vec<i64>) -> i64 {
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   let hr = &mut h;
-  let src = Source {
-    r : v.get_ref(0)
-  };
+  let src = Source { r : v.get_ref(0) };
   keep(hr, src.r);
   // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
   v.push(6i64);
@@ -327,17 +274,10 @@ fn a_reference_read_from_a_field(v : &mut Vec<i64>) -> i64 {
 // `hr` points at `outer.links`, and `outer.links.left` points at `a`.
 fn a_reference_field_reached_through_a_local_reference(v : &mut Vec<i64>) -> i64 {
   let zero = 0i64;
-  let mut a = Holder {
-    r : &zero
-  };
-  let mut b = Holder {
-    r : &zero
-  };
+  let mut a = Holder { r : &zero };
+  let mut b = Holder { r : &zero };
   let mut outer = Links {
-    links : TwoLinks {
-      left : &mut a,
-      right : &mut b
-    }
+    links : TwoLinks { left : &mut a, right : &mut b }
   };
   let hr = &mut outer.links;
   keep(hr.left, v.get_ref(0));
@@ -348,9 +288,7 @@ fn a_reference_field_reached_through_a_local_reference(v : &mut Vec<i64>) -> i64
 
 fn a_reference_borrowed_again_as_the_argument(v : &mut Vec<i64>) -> i64 {
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   let hr = &mut h;
   let r = v.get_ref(0);
   keep(hr, &*r);

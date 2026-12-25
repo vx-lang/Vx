@@ -39,11 +39,7 @@ fn uncontracted(value: i32) -> i32 {
 }
 
 fn main() -> i32 {
-  print(calls_uncontracted_method(Counter {
-    value: 7
-  }));
-  print(calls_broken_method(Counter {
-    value: 7
-  }));
+  print(calls_uncontracted_method(Counter { value: 7 }));
+  print(calls_broken_method(Counter { value: 7 }));
   return 0;
 }

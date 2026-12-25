@@ -37,10 +37,7 @@ fn keep(h : &mut Holder, x : &i64) -> void {
 }
 
 fn make_pair(x : &i64) -> Pair {
-  return Pair {
-    a : x,
-    n : 1i64
-  };
+  return Pair { a : x, n : 1i64 };
 }
 
 fn wrap(x : &i64) -> Maybe {
@@ -57,9 +54,7 @@ fn one() -> Vec<i64> {
 fn a_dereference_of_a_reference_to_a_reference() -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   let r = v.get_ref(0);
   let rr = &r;
   keep(&mut h, *rr);
@@ -71,9 +66,7 @@ fn a_dereference_of_a_reference_to_a_reference() -> i64 {
 fn the_value_of_a_match(n : i64) -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   let r = v.get_ref(0);
   keep(&mut h, match n {
     0 => {
@@ -91,9 +84,7 @@ fn the_value_of_a_match(n : i64) -> i64 {
 fn the_value_of_an_unsafe_block() -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   let r = v.get_ref(0);
   keep(&mut h, unsafe { r });
   // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
@@ -105,9 +96,7 @@ fn the_value_of_an_unsafe_block() -> i64 {
 fn the_result_of_a_closure() -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   let f = |x : &i64| -> &i64 {
     x
   };
@@ -122,12 +111,8 @@ fn the_result_of_a_closure() -> i64 {
 fn the_result_of_a_method() -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
-  let other = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
+  let other = Holder { r : &zero };
   let r = v.get_ref(0);
   keep(&mut h, other.pick(r));
   // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
@@ -139,9 +124,7 @@ fn the_result_of_a_method() -> i64 {
 fn a_field_of_the_result_of_a_function() -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   let r = v.get_ref(0);
   keep(&mut h, make_pair(r).a);
   // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
@@ -153,12 +136,8 @@ fn a_field_of_the_result_of_a_function() -> i64 {
 fn a_field_read_that_a_match_chooses(n : i64) -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h1 = Holder {
-    r : &zero
-  };
-  let h2 = Holder {
-    r : &zero
-  };
+  let mut h1 = Holder { r : &zero };
+  let h2 = Holder { r : &zero };
   keep(&mut h1, v.get_ref(0));
   let mut r = &zero;
   r = match n {
@@ -177,9 +156,7 @@ fn a_field_read_that_a_match_chooses(n : i64) -> i64 {
 fn a_field_read_in_an_unsafe_block() -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h1 = Holder {
-    r : &zero
-  };
+  let mut h1 = Holder { r : &zero };
   keep(&mut h1, v.get_ref(0));
   let mut r = &zero;
   r = unsafe { h1.r };
@@ -192,19 +169,11 @@ fn a_field_read_in_an_unsafe_block() -> i64 {
 fn a_field_of_a_new_struct_that_an_if_chooses(c : bool) -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h1 = Holder {
-    r : &zero
-  };
-  let h2 = Holder {
-    r : &zero
-  };
+  let mut h1 = Holder { r : &zero };
+  let h2 = Holder { r : &zero };
   keep(&mut h1, v.get_ref(0));
   let h3 = Holder {
-    r : if c {
-      h1.r
-    } else {
-      h2.r
-    }
+    r : if c { h1.r } else { h2.r }
   };
   // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
   v.push(6i64);
@@ -217,11 +186,7 @@ fn a_variable_that_an_if_chooses_for_a_field_of_a_new_struct(c : bool) -> i64 {
   let zero = 0i64;
   let r = v.get_ref(0);
   let h = Holder {
-    r : if c {
-      r
-    } else {
-      &zero
-    }
+    r : if c { r } else { &zero }
   };
   // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
   v.push(6i64);
@@ -232,14 +197,8 @@ fn a_variable_that_an_if_chooses_for_a_field(c : bool) -> i64 {
   let mut v = one();
   let zero = 0i64;
   let r = v.get_ref(0);
-  let mut h = Holder {
-    r : &zero
-  };
-  h.r = if c {
-    r
-  } else {
-    &zero
-  };
+  let mut h = Holder { r : &zero };
+  h.r = if c { r } else { &zero };
   // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
   v.push(6i64);
   return *h.r;

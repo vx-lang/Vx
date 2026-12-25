@@ -74,9 +74,7 @@ fn give_back(n : Noisy) -> Result<bool, Noisy> {
 }
 
 fn fails() -> Result<i32, Noisy> {
-  return Result<i32, Noisy>::Err(Noisy {
-    id : 4
-  });
+  return Result<i32, Noisy>::Err(Noisy { id : 4 });
 }
 
 fn take_both(k : i32, _n : Noisy) -> i32 {
@@ -84,9 +82,7 @@ fn take_both(k : i32, _n : Noisy) -> i32 {
 }
 
 fn in_an_if_block(go : bool) -> Result<i32, Noisy> {
-  let n = Noisy {
-    id : 1
-  };
+  let n = Noisy { id : 1 };
   if go {
     let _x = give_back(n)?;
   }
@@ -94,9 +90,7 @@ fn in_an_if_block(go : bool) -> Result<i32, Noisy> {
 }
 
 fn in_a_match_arm(k : i32) -> Result<i32, Noisy> {
-  let n = Noisy {
-    id : 2
-  };
+  let n = Noisy { id : 2 };
   match k {
     2 => {
       let _x = give_back(n)?;
@@ -108,12 +102,8 @@ fn in_a_match_arm(k : i32) -> Result<i32, Noisy> {
 
 fn on_a_field(go : bool) -> Result<i32, Noisy> {
   let p = Pair {
-    a : Noisy {
-      id : 6
-    },
-    b : Noisy {
-      id : 7
-    }
+    a : Noisy { id : 6 },
+    b : Noisy { id : 7 }
   };
   if go {
     let _x = give_back(p.a)?;
@@ -123,12 +113,8 @@ fn on_a_field(go : bool) -> Result<i32, Noisy> {
 
 fn return_a_field(go : bool) -> Result<i32, Noisy> {
   let p = Pair {
-    a : Noisy {
-      id : 8
-    },
-    b : Noisy {
-      id : 9
-    }
+    a : Noisy { id : 8 },
+    b : Noisy { id : 9 }
   };
   if go {
     return Result<i32, Noisy>::Err(p.a);
@@ -137,9 +123,7 @@ fn return_a_field(go : bool) -> Result<i32, Noisy> {
 }
 
 fn before_the_move(go : bool) -> Result<i32, Noisy> {
-  let n = Noisy {
-    id : 3
-  };
+  let n = Noisy { id : 3 };
   if go {
     let _k = take_both(fails()?, n);
   }
@@ -164,31 +148,23 @@ fn count(_n : Noisy) -> i32 {
 }
 
 fn in_a_loop(go : bool) -> Result<i32, Noisy> {
-  let n = Noisy {
-    id : 15
-  };
+  let n = Noisy { id : 15 };
   if go {
     for _i in 0..count(n) {
-      return Result<i32, Noisy>::Err(Noisy {
-        id : 16
-      });
+      return Result<i32, Noisy>::Err(Noisy { id : 16 });
     }
   }
   return Result<i32, Noisy>::Ok(0);
 }
 
 fn in_the_other_arm(k : i32) -> Result<i32, Noisy> {
-  let n = Noisy {
-    id : 12
-  };
+  let n = Noisy { id : 12 };
   match k {
     1 => {
       let _k = take_both(0, n);
     }
     _ => {
-      return Result<i32, Noisy>::Err(Noisy {
-        id : 13
-      });
+      return Result<i32, Noisy>::Err(Noisy { id : 13 });
     }
   }
   return Result<i32, Noisy>::Ok(0);

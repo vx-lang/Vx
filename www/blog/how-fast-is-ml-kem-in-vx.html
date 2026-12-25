@@ -54,7 +54,8 @@ with AArch64 assembly took 6.94&nbsp;&micro;s (0.33&times;). Over 9 cases, 3 par
 operations each, the geometric mean was 0.97&times; the speed of libcrux's portable code. Bounds
 checks cost Vx at most 3.1%. Half of Vx's time goes to Keccak, the hash function inside ML-KEM.
 On an Intel Xeon 6975P-C, Vx was further behind: 0.69&times; the speed of libcrux's portable
-code and 0.45&times; of mlkem-native's C code. We do not know why yet. The scripts are
+code and 0.45&times; of mlkem-native's C code. There, Keccak took 72% of Vx's time, and a build
+without LLVM's SLP vectorizer ran 1.76 times as fast. The scripts are
 in <a href="https://github.com/vx-lang/Vx/tree/main/benchmarks/pqc"><code>benchmarks/pqc</code></a>,
 and the data and the full reports are in
 <a href="https://github.com/vx-lang/Vx/tree/main/benchmarks/pqc/results/2026-12-24-m4"><code>results/2026-12-24-m4</code></a>
@@ -63,8 +64,8 @@ and <a href="https://github.com/vx-lang/Vx/tree/main/benchmarks/pqc/results/2026
 <p class="lede">On 5 December we wrote <a href="/blog/why-we-want-post-quantum-cryptography-in-vx.html">why
 we want post-quantum cryptography in Vx</a>, before any of it existed. Since then,
 <code>vx_pqc</code> gained SHA-3, SLH-DSA signatures, the FN-DSA signature check and X25519.
-ML-KEM is now in it too. This post covers what the compiler checks in ML-KEM, how we tested it,
-and how fast it runs on an Apple M4 and on an Intel Xeon.</p>
+ML-KEM is now in it too. This post covers what the compiler checks in ML-KEM and how we tested it.
+Then it shows how fast the code runs on an Apple M4 and on an Intel Xeon.</p>
 
 <h2 id="what-the-compiler-checks"><a href="#what-the-compiler-checks">What the compiler checks</a></h2>
 
@@ -274,8 +275,8 @@ scalar NTT.</p>
 <code>taskset</code> pinned each run to one vCPU, and the other thread of its core was at
 most 3% busy. Each run
 started when the load average was below 1.0. A release build of vxc compiled the Vx program for
-the host CPU, with AVX-512. libcrux picked its AVX2 code at run time. gcc 15.2 compiled
-mlkem-native, and rustc 1.98.1 compiled libcrux. The
+the host CPU, with AVX-512. libcrux picked its AVX2 code at run time. gcc 15.2 compiled both
+mlkem-native libraries with AVX2 and AVX-512 turned on, and rustc 1.98.1 compiled libcrux. The
 <a href="https://github.com/vx-lang/Vx/tree/main/benchmarks/pqc/results/2026-12-24-xeon">report</a>
 has both setup tables. The median time of 5 runs, in &micro;s:</p>
 
@@ -304,8 +305,67 @@ seven cases, one of the 5 runs was more than 2% slower than the others, by up to
 that run, each of these cases spread by at most 1.2%.</p>
 
 <p>Vx lost more on the Xeon than the other scalar code did. libcrux portable and mlkem-native C took
-about twice as long on the Xeon as on the M4, and Vx took 2.8 times as long. We have no profile
-from the Xeon yet, so we do not know which part of Vx costs more there.</p>
+about twice as long on the Xeon as on the M4, and Vx took 2.8 times as long. A profile of the Vx
+program on the Xeon shows where. The shares of the samples, as self time:</p>
+
+<div class="table-scroll">
+<table>
+<thead>
+<tr><th>Part</th><th>Xeon</th><th>M4</th></tr>
+</thead>
+<tbody>
+<tr><td>Keccak: the permutation, squeeze and absorb</td><td>71.7%</td><td>49%</td></tr>
+<tr><td><code>matrix_row_times</code>: sampling the matrix, and its products</td><td>9.3%</td><td>16%</td></tr>
+<tr><td><code>malloc</code>, <code>calloc</code> and <code>free</code></td><td>3.0%</td><td>11%</td></tr>
+<tr><td>NTT and inverse NTT</td><td>3.5%</td><td>7%</td></tr>
+<tr><td>SamplePolyCBD</td><td>3.2%</td><td>3%</td></tr>
+<tr><td>the rest, with compression and decompression</td><td>9.4%</td><td>14%</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>If these shares hold for every case, Keccak took about 4 times as long on the Xeon as on the M4.
+The rest of Vx took about 1.5 times as long. So Keccak is where Vx lost on the Xeon.</p>
+
+<p>The extra loss came from one pass of LLVM. vxc compiles for the CPU of the machine that
+runs it, and LLVM names the CPU of the Xeon Granite Rapids. For that CPU, the SLP vectorizer of LLVM
+turned the scalar Keccak of Vx into AVX-512 code. This pass packs scalar operations that do the same
+thing into vector instructions. Here, most of the new code only moves values between registers. For
+the M4, the code stays scalar.</p>
+
+<p>We built the Vx program again with the SLP vectorizer turned off, and ran both builds in turn on
+the Xeon (<a href="https://github.com/vx-lang/Vx/tree/main/benchmarks/pqc/results/2026-12-25-xeon-slp">data</a>).
+The build without it was faster in all 9 cases. The median time in &micro;s:</p>
+
+<div class="table-scroll">
+<table>
+<thead>
+<tr><th>Set</th><th>Operation</th><th>SLP on</th><th>SLP off</th><th>Speedup</th></tr>
+</thead>
+<tbody>
+<tr><td>ML-KEM-512</td><td>keygen</td><td>27.35</td><td>15.41</td><td>1.77&times;</td></tr>
+<tr><td>ML-KEM-512</td><td>encaps</td><td>27.68</td><td>16.05</td><td>1.72&times;</td></tr>
+<tr><td>ML-KEM-512</td><td>decaps</td><td>35.30</td><td>20.95</td><td>1.68&times;</td></tr>
+<tr><td>ML-KEM-768</td><td>keygen</td><td>44.75</td><td>25.16</td><td>1.78&times;</td></tr>
+<tr><td>ML-KEM-768</td><td>encaps</td><td>46.97</td><td>26.51</td><td>1.77&times;</td></tr>
+<tr><td>ML-KEM-768</td><td>decaps</td><td>57.74</td><td>33.60</td><td>1.72&times;</td></tr>
+<tr><td>ML-KEM-1024</td><td>keygen</td><td>72.49</td><td>40.07</td><td>1.81&times;</td></tr>
+<tr><td>ML-KEM-1024</td><td>encaps</td><td>74.29</td><td>41.27</td><td>1.80&times;</td></tr>
+<tr><td>ML-KEM-1024</td><td>decaps</td><td>88.87</td><td>50.39</td><td>1.76&times;</td></tr>
+<tr><td>all</td><td>geometric mean</td><td></td><td></td><td>1.76&times;, 1.68&ndash;1.81</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Without the SLP vectorizer, Vx took 1.58 times as long on the Xeon as on the M4. The other scalar
+code took about 2 times as long. The switch applies to the whole program, so a part of the gain
+may come from other functions. A profile of the build without SLP suggests that Keccak gave more than
+half of it. On the M4, the same switch made the program 1.9% slower
+(<a href="https://github.com/vx-lang/Vx/tree/main/benchmarks/pqc/results/2026-12-25-m4-slp">data</a>),
+so vxc cannot just turn it off for every CPU.
+vxc still runs the SLP vectorizer, and the numbers at the top of this post come from that vxc.
+<a href="https://github.com/vx-lang/Vx/issues/5812">#5812</a> tracks the change. Once vxc has it,
+we will run all six programs on the Xeon again.</p>
 
 <h2 id="limits"><a href="#limits">What this does not measure</a></h2>
 
@@ -328,6 +388,7 @@ mlkem-native libraries, clang kept the M1 as its CPU and added <code>-march=armv
 <li>On the Xeon, rustc compiled for the baseline x86-64 CPU. libcrux turns on AVX2 for its AVX2
 functions.</li>
 <li>The output of each Xeon run is not in the data folder. <code>runs.csv</code> has every timing.</li>
+<li>The Xeon profile ran while another session kept the load near 18. It has self time only.</li>
 </ul>
 
 <h2 id="run-it-yourself"><a href="#run-it-yourself">Run it yourself</a></h2>

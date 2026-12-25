@@ -11,9 +11,7 @@ struct R {
 }
 
 fn make_r(x : &i64) -> R {
-  return R {
-    p : x
-  };
+  return R { p : x };
 }
 
 fn get_p(q : R) -> &i64 {

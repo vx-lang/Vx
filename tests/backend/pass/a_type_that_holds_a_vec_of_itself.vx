@@ -34,10 +34,7 @@ fn count(v : &Value) -> i32 {
 }
 
 fn leaf(id : i32) -> Node {
-  return Node {
-    id : id,
-    kids : Vec<Node>::new()
-  };
+  return Node { id : id, kids : Vec<Node>::new() };
 }
 
 fn main() -> i32 {

@@ -26,9 +26,7 @@ fn main() -> i32 {
   let z = 1i64;
   let mut y = 2i64;
   let mut w4 = Vec<&i64>::new();
-  w4.push(get_pm(keep2(&mut W {
-    p : &z
-  }, &y)));
+  w4.push(get_pm(keep2(&mut W { p : &z }, &y)));
   bump(&mut y);
   println!("{}", w4.len());
   return 0;

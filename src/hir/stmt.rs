@@ -137,7 +137,7 @@ pub(crate) struct InvariantLoop {
     next: Option<(hir::prover::Var, Option<Expr>)>,
     /// Each pointer that a pointer clause of an invariant names and the body assigns, with the
     /// base that it gets at the start of a pass.
-    pass_bases: Vec<(String, usize)>,
+    pass_bases: Vec<(hir::prover::Var, usize)>,
     /// The facts that can hold where the loop ends: each invariant that the prover models, and
     /// `!c` for a `while c` loop.
     exit_facts: Vec<Expr>,
@@ -1026,10 +1026,11 @@ impl<'a> TypeChecker<'a> {
             span,
         } = decl;
         // Track declared variables for W1001 (unused variable) and W1004 (`mut` never needed)
-        self.declared_vars.push((name.clone(), *span));
+        let declared = self.local_of_binder(local, name, crate::syntax::LocalKind::Let);
+        self.declared_vars.push((name.clone(), *span, declared));
         self.declared_names.insert(name.clone());
         if *_is_mut {
-            self.declared_mut_vars.push((name.clone(), *span));
+            self.declared_mut_vars.push((name.clone(), *span, declared));
         }
 
         // The borrows of an outer variable of this name stay its own: they last for its scope,
@@ -1089,14 +1090,16 @@ impl<'a> TypeChecker<'a> {
         self.current_assignment_target = AssignmentTarget::None;
         self.borrow.end_let();
 
+        // The value is the new variable's, by its ID. A `let` that hides another variable of the
+        // name leaves that variable's value alone, and the name now finds the new variable.
         let innermost = self.consteval.env.len() - 1;
-        if let Some(val) = self.eval_expr(expr, &self.consteval_values_for(expr)) {
-            self.consteval
+        let new_local = self.local_of_binder(local, name, crate::syntax::LocalKind::Let);
+        match self.eval_expr(expr, &self.consteval_values_for(expr)) {
+            Some(val) => self
+                .consteval
                 .scope_values_mut(innermost)
-                .insert(name.to_string().into(), val);
-        } else {
-            // `let n = v` after `let n = 5` in the same scope: `n` is no longer known.
-            self.consteval.forget_value(innermost, name.as_ref());
+                .insert(new_local, val),
+            None => self.consteval.forget_value(innermost, new_local),
         }
 
         // The binding records no tile when its memory is already recorded. A `transfer(..)`
@@ -1291,13 +1294,12 @@ impl<'a> TypeChecker<'a> {
         self.set_store_target_var(name, expr, self.current_scope_depth(), true);
         self.reach_borrows_of(name, expr, self.scopes.len());
 
-        // Shadowing: this binding hides any earlier one with the same name, so earlier
-        // facts about the name are now about a dead binding and must not participate in
-        // proofs (a stale `i == 1` beside a new `i == 9` proves anything). `insert` ended
-        // the prover facts, and the pointer facts end here, after the value read them.
+        // A variable that this one hides keeps its pointer facts. A fact about this local can stay
+        // from an earlier check of a loop body, so it ends here, after the value read the facts.
         self.set_mutable(name.as_ref(), *_is_mut);
         let pointer = self.pointer_value_for(name.as_ref(), expr);
-        self.pointer_facts.forget(name.as_ref());
+        let var = self.pointer_var(name.as_ref());
+        self.pointer_facts.forget_var(&var);
         self.note_pointer_value(name.as_ref(), pointer);
         self.pointer_facts_name_the_result(name.as_ref(), expr);
         self.pointer_facts_note_an_owner(name.as_ref(), expr);
@@ -2071,7 +2073,13 @@ impl<'a> TypeChecker<'a> {
             assert_eq!(env.len(), outer_depth + 1);
             env.truncate(outer_depth);
         }
-        let reassigns_iter = crate::hir::check::raw::body_reassigns(body, iter);
+        // The loop variable as the body names it. One that the checker made has no ID yet, and
+        // the body names it with none.
+        let loop_var = crate::hir::prover::Var {
+            name: iter.as_str().into(),
+            local: *local,
+        };
+        let reassigns_iter = crate::hir::check::raw::body_reassigns(body, &loop_var);
         let range_bounds = match &**iterable {
             Expr::Range(r) if !reassigns_iter => Some((
                 self.eval_with_known_values(&r.start),
@@ -2106,10 +2114,9 @@ impl<'a> TypeChecker<'a> {
         // variable: the checker does not version mutated symbols, so a stale fact would
         // prove false things. The facts sit above `prev_constraints_len`, so the
         // truncation below drops them at loop exit with the invariants.
-        // The induction variable shadows any outer binding of the same name, so `insert`
-        // ended the prover facts about it (a stale outer `i < 2` under an inner
-        // `for i in 0..8` forged an out-of-bounds proof in review), and its pointer facts end here.
-        self.pointer_facts.forget(iter);
+        // A pointer fact about this local can stay from an earlier check of an outer loop body.
+        let var = self.pointer_var(iter);
+        self.pointer_facts.forget_var(&var);
         // Only facts the prover can lower are recorded; an unlowerable bound
         // (a call) would make every later proof in the function warn.
         let usable = |bound: &Expr| crate::hir::check::raw::prover_expressible(bound);
@@ -2163,7 +2170,7 @@ impl<'a> TypeChecker<'a> {
             })
         });
         if let Some((lo, hi)) = range {
-            if !crate::hir::check::raw::body_reassigns(body, iter) {
+            if !crate::hir::check::raw::body_reassigns(body, &loop_var) {
                 if usable(&lo) {
                     self.add_fact(Expr::RelationalOp(RelationalOpExpr {
                         lhs: Box::new(iter_expr.clone()),
@@ -2220,7 +2227,7 @@ impl<'a> TypeChecker<'a> {
             false => without_clauses,
         };
         self.pointer_facts_enter_loop();
-        let next = next.filter(|_| !crate::hir::check::raw::body_reassigns(body, iter));
+        let next = next.filter(|_| !crate::hir::check::raw::body_reassigns(body, &loop_var));
         // A `for` loop also ends at its head, where `!c` is not known.
         let exit_facts = exit_facts_of_a_loop(invariants, &[]);
         let exit_facts: Vec<Expr> = exit_facts
@@ -2519,7 +2526,7 @@ impl<'a> TypeChecker<'a> {
         self.body_values = body_values;
         for inv in &invariants {
             let holds = match is_pointer_clause(inv) {
-                true => self.pointer_clause_holds_in_the_next_pass(inv, &renamed, &pass_bases),
+                true => self.pointer_clause_holds_in_the_next_pass(inv, &renamed_vars, &pass_bases),
                 false => match &next_value {
                     Some(next) => self.prove_expr(&crate::hir::prover::substitute_names(inv, next)),
                     None => self.prove_expr(inv),
@@ -2556,7 +2563,7 @@ impl<'a> TypeChecker<'a> {
         invariants: &[Expr],
         body: &[Statement],
     ) -> (
-        Vec<(String, usize)>,
+        Vec<(hir::prover::Var, usize)>,
         crate::hir::check::pointer_facts::PointerFacts,
         Vec<String>,
     ) {
@@ -3936,13 +3943,10 @@ impl<'a> TypeChecker<'a> {
                 span: _,
             }) => {
                 let new_val = self.eval_expr(&assigned, &self.consteval_values_for(&assigned));
-                if let Some(scope) = self.consteval_scope_of(name.as_ref()) {
+                if let Some((scope, local)) = self.consteval_scope_of(name.as_ref()) {
                     match new_val {
-                        Some(val) => {
-                            let values = self.consteval.scope_values_mut(scope);
-                            values.insert(name.to_string().into(), val);
-                        }
-                        None => self.consteval.forget_value(scope, name.as_ref()),
+                        Some(val) => self.consteval.scope_values_mut(scope).insert(local, val),
+                        None => self.consteval.forget_value(scope, local),
                     }
                 }
             }
@@ -3970,10 +3974,10 @@ impl<'a> TypeChecker<'a> {
                     } else {
                         None
                     };
-                    if let Some(scope) = self.consteval_scope_of(root.as_ref()) {
+                    if let Some((scope, local)) = self.consteval_scope_of(root.as_ref()) {
                         let env = self.consteval.scope_values_mut(scope);
                         let stored = match (index_val, new_val) {
-                            (Some(index_val), Some(val)) => match env.get_mut(root.as_ref()) {
+                            (Some(index_val), Some(val)) => match env.get_mut(local) {
                                 Some(Value::Array(items)) => {
                                     match Self::array_index(&index_val, items.len()) {
                                         Some(i) => {
@@ -3988,7 +3992,7 @@ impl<'a> TypeChecker<'a> {
                             _ => false,
                         };
                         if !stored {
-                            env.remove(root.as_ref());
+                            env.remove(local);
                         }
                     }
                 }
@@ -4005,8 +4009,8 @@ impl<'a> TypeChecker<'a> {
     /// the name is gone from every scope, which is exactly the case that matters.
     /// A variable without a known value hides outer variables with its name.
     pub(crate) fn consteval_scopes(&self) -> HashMap<crate::symbol::Symbol, usize> {
-        self.fold_consteval_scopes(|scopes, index, values| {
-            for name in values.keys() {
+        self.fold_consteval_scopes(|scopes, index, known| {
+            for (name, _) in known {
                 scopes.insert(name.clone(), index);
             }
         })
@@ -4014,13 +4018,31 @@ impl<'a> TypeChecker<'a> {
 
     /// Drop the compile-time value of each variable that a loop body writes, before the body
     /// is checked. The body is checked once, but it runs many times. On a later pass such a
-    /// variable does not hold the value that it had before the loop.
+    /// variable does not hold the value that it had before the loop. A variable that the body
+    /// declares is not in scope yet, and its writes leave an outer variable of its name alone.
     fn forget_values_a_loop_writes(&mut self, body: &[Statement]) {
-        for name in crate::hir::check::raw::names_a_body_writes(body) {
-            // Every scope: the value of an outer variable of the same name must not show in
-            // place of the dropped one.
-            for scope in 0..self.consteval.env.len() {
-                self.consteval.forget_value(scope, name.as_str());
+        for var in crate::hir::check::raw::vars_a_body_writes(body) {
+            let in_scope = |id| {
+                let use_of = syntax::expr::IdentifierExpr {
+                    local: Some(id),
+                    name: var.name.clone(),
+                    span: Span::default(),
+                };
+                self.type_of_local(&use_of).is_some()
+            };
+            if var.local.is_some_and(|id| !in_scope(id)) {
+                continue;
+            }
+            // The local of the write, or with no ID each local of its name.
+            for (scope, names) in self.scopes.iter().enumerate() {
+                let Some(declared) = names.get(&var.name) else {
+                    continue;
+                };
+                for (local, _) in declared.locals() {
+                    if var.local.is_none_or(|id| id == local) {
+                        self.consteval.env[scope].remove(local);
+                    }
+                }
             }
         }
     }
@@ -4102,12 +4124,16 @@ impl<'a> TypeChecker<'a> {
                 // nothing outside the loop that could read it.
                 continue;
             };
+            let local = self.scopes[scope]
+                .get(&name)
+                .expect("a scope that held the value declares the name")
+                .local;
             match after.get(name.as_ref()).filter(|_| ran) {
                 Some(value) => {
                     let values = self.consteval.scope_values_mut(scope);
-                    values.insert(name.clone(), value.clone());
+                    values.insert(local, value.clone());
                 }
-                None => self.consteval.forget_value(scope, name.as_ref()),
+                None => self.consteval.forget_value(scope, local),
             }
         }
     }
@@ -4172,7 +4198,11 @@ impl<'a> TypeChecker<'a> {
             // The name was dropped when the borrow was taken, so its scope has to come
             // from the reading made before that happened.
             if let Some(&scope) = before.scopes.get(place.as_ref()) {
-                self.consteval.scope_values_mut(scope).insert(place, value);
+                let local = self.scopes[scope]
+                    .get(&place)
+                    .expect("a scope that held the value declares the name")
+                    .local;
+                self.consteval.scope_values_mut(scope).insert(local, value);
             }
         }
     }
@@ -4198,17 +4228,19 @@ impl<'a> TypeChecker<'a> {
         );
     }
 
-    /// The innermost constant scope holding `name`, if any. A variable without a known value
-    /// hides outer variables with its name.
-    fn consteval_scope_of(&self, name: &str) -> Option<usize> {
-        Self::consteval_lookup(&self.consteval.env, &self.scopes, name).map(|(index, _)| index)
+    /// The scope that declares `name` here and its local, when the local has a known value.
+    fn consteval_scope_of(&self, name: &str) -> Option<(usize, crate::syntax::LocalId)> {
+        match Self::consteval_lookup(&self.consteval.env, &self.scopes, name)? {
+            (index, local, Some(_)) => Some((index, local)),
+            (_, _, None) => None,
+        }
     }
 
     /// Drop a variable's compile-time value. Used where something happened that the
     /// evaluator cannot follow, so that it stops claiming to know what the variable holds.
     pub(crate) fn consteval_forget(&mut self, name: &str) {
-        if let Some(scope) = self.consteval_scope_of(name) {
-            self.consteval.forget_value(scope, name);
+        if let Some((scope, local)) = self.consteval_scope_of(name) {
+            self.consteval.forget_value(scope, local);
         }
     }
 
@@ -4525,6 +4557,16 @@ impl<'a> TypeChecker<'a> {
             // read of a tensor does.
             Expr::FunctionCall(c) if self.vec_element_read(c).is_some() => {
                 let Some(Expr::IndexAccess(mut read)) = self.vec_element_read(c) else {
+                    unreachable!("the guard found an element read");
+                };
+                read.index = sub(&read.index);
+                Expr::IndexAccess(read)
+            }
+            // `*v.get_ref(i)` reads the element `v[i]` too.
+            Expr::Dereference(_) if self.vec_element_read_through_a_reference(e).is_some() => {
+                let Some(Expr::IndexAccess(mut read)) =
+                    self.vec_element_read_through_a_reference(e)
+                else {
                     unreachable!("the guard found an element read");
                 };
                 read.index = sub(&read.index);
@@ -7198,22 +7240,26 @@ fn ends_with_break() -> i32 {{
             crate::session::GlobalSession::new(1),
         ));
         let mut checker = TypeChecker::new(&env, &mut worker);
+        let far_local = checker.new_local("far", crate::syntax::LocalKind::Let);
+        let kept = checker.new_local("kept", crate::syntax::LocalKind::Let);
+        let written = checker.new_local("written", crate::syntax::LocalKind::Let);
+        let in_body = checker.new_local("in_body", crate::syntax::LocalKind::Let);
         checker.push_scope();
         let far = checker.consteval.env.len() - 1;
         checker
             .consteval
             .scope_values_mut(far)
-            .insert("far".into(), Value::Int(7));
+            .insert(far_local, Value::Int(7));
         checker.push_scope();
         let near = checker.consteval.env.len() - 1;
         checker
             .consteval
             .scope_values_mut(near)
-            .insert("kept".into(), Value::Int(1));
+            .insert(kept, Value::Int(1));
         checker
             .consteval
             .scope_values_mut(near)
-            .insert("written".into(), Value::Int(2));
+            .insert(written, Value::Int(2));
         checker.push_releasing_scope();
         let far_before = checker.consteval.env[far].clone();
         assert_eq!(checker.consteval.comptime_depth, 0);
@@ -7224,22 +7270,22 @@ fn ends_with_break() -> i32 {{
         checker
             .consteval
             .scope_values_mut(near)
-            .insert("written".into(), Value::Int(3));
+            .insert(written, Value::Int(3));
         let body = checker.consteval.env.len() - 1;
         checker
             .consteval
             .scope_values_mut(body)
-            .insert("in_body".into(), Value::Int(4));
+            .insert(in_body, Value::Int(4));
         checker.settle_values_after_a_loop(before, |_, _| {
             unreachable!("a run-time loop is not run when compiling")
         });
 
         let values = &checker.consteval.env;
-        assert_eq!(values[far].get("far"), Some(&Value::Int(7)));
+        assert_eq!(values[far].get(far_local), Some(&Value::Int(7)));
         assert!(values[far].shares_every_shard_with(&far_before));
-        assert_eq!(values[near].get("kept"), Some(&Value::Int(1)));
-        assert_eq!(values[near].get("written"), None);
-        assert_eq!(values[body].get("in_body"), None);
+        assert_eq!(values[near].get(kept), Some(&Value::Int(1)));
+        assert_eq!(values[near].get(written), None);
+        assert_eq!(values[body].get(in_body), None);
     }
 
     /// The bounds of a run-time `for` loop are still read from the known values before the body's
@@ -7352,7 +7398,7 @@ fn caller(c : bool) -> i32 {
         let declared_vars: HashSet<&str> = checker
             .declared_vars
             .iter()
-            .map(|(n, _)| n.as_ref())
+            .map(|(n, ..)| n.as_ref())
             .collect();
         for expected in ["unused_outer", "only_read", "a", "b", "r", "acc", "local"] {
             assert!(
@@ -7365,7 +7411,7 @@ fn caller(c : bool) -> i32 {
         let declared_mut: HashSet<&str> = checker
             .declared_mut_vars
             .iter()
-            .map(|(n, _)| n.as_ref())
+            .map(|(n, ..)| n.as_ref())
             .collect();
         for expected in ["only_read", "r", "acc"] {
             assert!(
@@ -7383,18 +7429,18 @@ fn caller(c : bool) -> i32 {
         }
         assert!(!checker.declared_names.contains("k") && !checker.declared_names.contains("v"));
 
+        // Each name is one local of `caller`, so its ID is the one with its name.
+        let used = |n: &str| {
+            (checker.locals.iter().position(|l| l.name.as_ref() == n)).is_some_and(|i| {
+                checker
+                    .used_vars
+                    .contains(&crate::syntax::LocalId(i as u32))
+            })
+        };
         for expected in ["c", "a", "b", "r", "acc", "local"] {
-            assert!(
-                checker.used_vars.contains(expected),
-                "missing `{expected}` in used_vars"
-            );
+            assert!(used(expected), "missing `{expected}` in used_vars");
         }
-        assert!(
-            !checker.used_vars.contains("unused_outer")
-                && !checker.used_vars.contains("only_read")
-                && !checker.used_vars.contains("k")
-                && !checker.used_vars.contains("v")
-        );
+        assert!(!used("unused_outer") && !used("only_read") && !used("k") && !used("v"));
 
         // End-to-end check through `check_function`: only `unused_outer` (W1001) and `only_read`
         // (W1004) warn, confirming the restored tables reach function-exit checks intact.
@@ -7600,7 +7646,7 @@ fn main() -> i32 { return f(9); }";
         checker
             .consteval
             .scope_values_mut(outer)
-            .insert("n".into(), Value::Int(5));
+            .insert(outer_n, Value::Int(5));
         assert_eq!(checker.const_value_of("n"), Some(5));
 
         // `let n = v`: the name is in the scope, with no compile-time value.
@@ -7627,6 +7673,52 @@ fn main() -> i32 { return f(9); }";
         assert!(!checker.consteval_scopes().contains_key("n"));
         assert_eq!(checker.consteval_scope_of("n"), None);
         assert_eq!(checker.const_value_of("n"), None);
+    }
+
+    /// `let n = 5; let n = 6;` in one scope. The name reads the second `n`. A use that holds the
+    /// ID of the first `n`, as the compiler writes for a hidden variable, reads 5.
+    #[test]
+    fn a_hidden_variable_keeps_its_value_under_its_id() {
+        let env = GlobalAstEnv::build(&[]);
+        let mut worker = crate::session::LocalWorkerState::new(std::sync::Arc::new(
+            crate::session::GlobalSession::new(1),
+        ));
+        let mut checker = TypeChecker::new(&env, &mut worker);
+        checker.push_scope();
+        let scope = checker.scopes.len() - 1;
+        let first = checker.new_local("n", crate::syntax::LocalKind::Let);
+        let second = checker.new_local("n", crate::syntax::LocalKind::Let);
+        checker.scopes[scope].insert(
+            "n".into(),
+            crate::hir::env::ScopeVar {
+                ty: (
+                    Type::Scalar(ElementType::I32),
+                    crate::syntax::types::Topology::Current,
+                ),
+                local: second,
+                hides: vec![(first, Type::Scalar(ElementType::I32))],
+            },
+        );
+        let values = checker.consteval.scope_values_mut(scope);
+        values.insert(first, Value::Int(5));
+        values.insert(second, Value::Int(6));
+
+        let use_of = |local| IdentifierExpr {
+            local,
+            name: "n".into(),
+            span: Span::default(),
+        };
+        assert_eq!(checker.known_value("n"), Some(&Value::Int(6)));
+        assert_eq!(checker.known_value_of(&use_of(None)), Some(&Value::Int(6)));
+        assert_eq!(
+            checker.known_value_of(&use_of(Some(second))),
+            Some(&Value::Int(6))
+        );
+        assert_eq!(
+            checker.known_value_of(&use_of(Some(first))),
+            Some(&Value::Int(5))
+        );
+        assert_eq!(checker.consteval_snapshot().get("n"), Some(&Value::Int(6)));
     }
 
     /// In `for i in 0..i`, the end of the range is the outer `i`, which is 4. The loop variable
