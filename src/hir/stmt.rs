@@ -139,7 +139,7 @@ pub(crate) struct InvariantLoop {
     next: Option<(hir::prover::Var, Option<Expr>)>,
     /// Each pointer that a pointer clause of an invariant names and the body assigns, with the
     /// base that it gets at the start of a pass.
-    pass_bases: Vec<(String, usize)>,
+    pass_bases: Vec<(hir::prover::Var, usize)>,
     /// The facts that can hold where the loop ends: each invariant that the prover models, and
     /// `!c` for a `while c` loop.
     exit_facts: Vec<Expr>,
@@ -1293,13 +1293,12 @@ impl<'a> TypeChecker<'a> {
         self.set_store_target_var(name, expr, self.current_scope_depth(), true);
         self.reach_borrows_of(name, expr, self.scopes.len());
 
-        // Shadowing: this binding hides any earlier one with the same name, so earlier
-        // facts about the name are now about a dead binding and must not participate in
-        // proofs (a stale `i == 1` beside a new `i == 9` proves anything). `insert` ended
-        // the prover facts, and the pointer facts end here, after the value read them.
+        // A variable that this one hides keeps its pointer facts. A fact about this local can stay
+        // from an earlier check of a loop body, so it ends here, after the value read the facts.
         self.set_mutable(name.as_ref(), *_is_mut);
         let pointer = self.pointer_value_for(name.as_ref(), expr);
-        self.pointer_facts.forget(name.as_ref());
+        let var = self.pointer_var(name.as_ref());
+        self.pointer_facts.forget_var(&var);
         self.note_pointer_value(name.as_ref(), pointer);
         self.pointer_facts_name_the_result(name.as_ref(), expr);
         self.pointer_facts_note_an_owner(name.as_ref(), expr);
@@ -2108,10 +2107,9 @@ impl<'a> TypeChecker<'a> {
         // variable: the checker does not version mutated symbols, so a stale fact would
         // prove false things. The facts sit above `prev_constraints_len`, so the
         // truncation below drops them at loop exit with the invariants.
-        // The induction variable shadows any outer binding of the same name, so `insert`
-        // ended the prover facts about it (a stale outer `i < 2` under an inner
-        // `for i in 0..8` forged an out-of-bounds proof in review), and its pointer facts end here.
-        self.pointer_facts.forget(iter);
+        // A pointer fact about this local can stay from an earlier check of an outer loop body.
+        let var = self.pointer_var(iter);
+        self.pointer_facts.forget_var(&var);
         // Only facts the prover can lower are recorded; an unlowerable bound
         // (a call) would make every later proof in the function warn.
         let usable = |bound: &Expr| crate::hir::check::raw::prover_expressible(bound);
@@ -2523,7 +2521,7 @@ impl<'a> TypeChecker<'a> {
         self.body_values = body_values;
         for inv in &invariants {
             let holds = match is_pointer_clause(inv) {
-                true => self.pointer_clause_holds_in_the_next_pass(inv, &renamed, &pass_bases),
+                true => self.pointer_clause_holds_in_the_next_pass(inv, &renamed_vars, &pass_bases),
                 false => match &next_value {
                     Some(next) => self.prove_expr(&crate::hir::prover::substitute_names(inv, next)),
                     None => self.prove_expr(inv),
@@ -2560,7 +2558,7 @@ impl<'a> TypeChecker<'a> {
         invariants: &[Expr],
         body: &[Statement],
     ) -> (
-        Vec<(String, usize)>,
+        Vec<(hir::prover::Var, usize)>,
         crate::hir::check::pointer_facts::PointerFacts,
         Vec<String>,
     ) {
