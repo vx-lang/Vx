@@ -42,7 +42,12 @@ fn walk(e: &Expr, f: &mut dyn FnMut(&Expr)) {
             walk(a, f);
             walk(b, f);
         }
-        Expr::Some(v, _) | Expr::Splat(v, _) | Expr::Fill(v, _) | Expr::Lane(v, _) => walk(v, f),
+        Expr::Some(v, _)
+        | Expr::Splat(v, _)
+        | Expr::Fill(v, _)
+        | Expr::Lane(v, _)
+        | Expr::PtrRead(v)
+        | Expr::Unsafe(v) => walk(v, f),
         Expr::VDiv(v, ..) => walk(v, f),
         Expr::TensorLit(values) => values.iter().for_each(|x| walk(x, f)),
         Expr::VArith(_, a, b) => {
@@ -65,6 +70,9 @@ fn block_exprs(b: &Block, f: &mut dyn FnMut(&Expr)) {
                 block_exprs(then, f);
                 block_exprs(els, f);
             }
+            Stmt::While { body, .. } | Stmt::For { body, .. } => block_exprs(body, f),
+            Stmt::Return { value } => walk(value, f),
+            Stmt::Break => {}
         }
     }
 }
@@ -200,6 +208,129 @@ fn has_splats_in_an_argument(p: &Program) -> bool {
     found
 }
 
+/// Whether struct `s` contains a reference field, directly or through a struct field.
+fn struct_has_ref(p: &Program, s: usize, seen: &mut Vec<usize>) -> bool {
+    if seen.contains(&s) {
+        return false;
+    }
+    seen.push(s);
+    p.structs[s].fields.iter().any(|f| match f {
+        Ty::Ref(_) | Ty::MutRef(_) => true,
+        Ty::Struct(t) => struct_has_ref(p, *t, seen),
+        _ => false,
+    })
+}
+
+/// A function that reads a struct through a raw pointer parameter, a `&mut` function that
+/// returns that struct by reading a pointer field, and two calls in `main` that mutably borrow
+/// the same owner in order. This is the shape of #5002.
+fn has_pointer_call_between_mutable_borrows(p: &Program) -> bool {
+    let mut ptr_reads = Vec::new();
+    for (f, def) in p.funcs.iter().enumerate() {
+        let Some(s) = def.params.iter().find_map(|t| match t {
+            Ty::Ptr(s) => Some(*s),
+            _ => None,
+        }) else {
+            continue;
+        };
+        if def.ret != Ty::Struct(s) || !struct_has_ref(p, s, &mut Vec::new()) {
+            continue;
+        }
+        let mut reads = false;
+        walk(&def.ret_value, &mut |e| {
+            reads |= matches!(e, Expr::PtrRead(_));
+        });
+        if reads {
+            ptr_reads.push((f, s));
+        }
+    }
+    let mut takes = Vec::new();
+    for (f, def) in p.funcs.iter().enumerate() {
+        let Some(Ty::MutRef(stack)) = def.params.first() else {
+            continue;
+        };
+        let Some((read, holder)) = ptr_reads
+            .iter()
+            .find(|(_, holder)| def.ret == Ty::Struct(*holder))
+        else {
+            continue;
+        };
+        let Some(field) = p.structs[*stack]
+            .fields
+            .iter()
+            .position(|t| *t == Ty::Ptr(*holder))
+        else {
+            continue;
+        };
+        let mut calls = false;
+        let mut check = |e: &Expr| {
+            walk(e, &mut |x| {
+                if let Expr::Call(callee, args) = x {
+                    calls |= *callee == *read
+                        && matches!(args.first(),
+                            Some(Expr::Field(base, i)) if matches!(&**base, Expr::Var(0)) && *i == field);
+                }
+            });
+        };
+        check(&def.ret_value);
+        block_exprs(&def.body, &mut check);
+        if calls {
+            takes.push(f);
+        }
+    }
+    if takes.is_empty() {
+        return false;
+    }
+    let mut seen = Vec::new();
+    for s in &p.main {
+        let mut later = false;
+        let mut check = |e: &Expr| {
+            walk(e, &mut |x| {
+                if let Expr::Call(f, args) = x {
+                    if p.funcs[*f]
+                        .params
+                        .first()
+                        .is_some_and(|t| matches!(t, Ty::MutRef(_)))
+                    {
+                        for v in &seen {
+                            later |= matches!(args.first(), Some(Expr::BorrowMut(x)) if x == v);
+                        }
+                    }
+                }
+            });
+        };
+        match s {
+            Stmt::Let { value, .. }
+            | Stmt::Assign { value, .. }
+            | Stmt::Mix { value, .. }
+            | Stmt::SetLane { value, .. } => check(value),
+            Stmt::If { cond, then, els } => {
+                check(cond);
+                block_exprs(then, &mut check);
+                block_exprs(els, &mut check);
+            }
+            Stmt::While { body, .. } | Stmt::For { body, .. } => block_exprs(body, &mut check),
+            Stmt::Return { value } => check(value),
+            Stmt::Break => {}
+        }
+        if later {
+            return true;
+        }
+        if let Stmt::Let {
+            value: Expr::Call(f, args),
+            ..
+        } = s
+        {
+            if takes.contains(f) {
+                if let Some(Expr::BorrowMut(v)) = args.first() {
+                    seen.push(*v);
+                }
+            }
+        }
+    }
+    false
+}
+
 /// How many of the first `n` programs of target mode `require` have the shape.
 fn count_shape(require: &str, n: usize, shape: fn(&Program) -> bool) -> usize {
     let require = Features::parse(require).unwrap();
@@ -254,6 +385,11 @@ fn print_shape_rates() {
             "clause over field of match binding",
             "borrow_clauses,options",
             has_clause_over_a_field_of_a_match_binding,
+        ),
+        (
+            "pointer call between mutable borrows",
+            "mut_refs,raw_pointers",
+            has_pointer_call_between_mutable_borrows,
         ),
     ] {
         println!("{name}: {} of {n}", count_shape(require, n, shape));
@@ -335,6 +471,17 @@ fn makes_a_match_on_some_of_a_var_as_method_argument() {
 }
 
 #[test]
+fn makes_a_pointer_call_between_mutable_borrows() {
+    let n = count_shape(
+        "mut_refs,raw_pointers",
+        2000,
+        has_pointer_call_between_mutable_borrows,
+    );
+    // Target mode makes the shape in about 1 program in 3.
+    assert!(n >= 100, "only {n} of 2000 programs had the shape");
+}
+
+#[test]
 fn makes_splats_in_an_argument() {
     let n = count_shape("vectors,calls,if_expr", 20000, has_splats_in_an_argument);
     // About 1 program in 5 has it.
@@ -378,11 +525,91 @@ fn assert_reported(name: &str, p: &Program, expected: &str) {
     }
 }
 
+/// E4004 when the result of a function that read through a raw pointer keeps the owner of that
+/// pointer borrowed, so the next call that takes `&mut` of the owner is refused. This is #5002.
+#[test]
+#[ignore = "runs vxc: set VX_GEN_VXC to the path of a vxc, and pass --ignored"]
+fn reports_a_pointer_read_keeps_the_owner_borrowed() {
+    let structs = vec![
+        StructDef {
+            fields: vec![Ty::I64],
+        },
+        StructDef {
+            fields: vec![Ty::Ref(0)],
+        },
+        StructDef {
+            fields: vec![Ty::Ptr(1), Ty::I64],
+        },
+    ];
+    let mut read = function(
+        vec![Ty::Ptr(1)],
+        Ty::Struct(1),
+        vec![],
+        Expr::Unsafe(b(Expr::PtrRead(b(Expr::Var(0))))),
+    );
+    read.requires = vec![0];
+    let take = function(
+        vec![Ty::MutRef(2)],
+        Ty::Struct(1),
+        vec![],
+        Expr::Unsafe(b(Expr::Call(0, vec![Expr::Field(b(Expr::Var(0)), 0)]))),
+    );
+    let grow = function(vec![Ty::MutRef(2)], Ty::I64, vec![], Expr::Int(0));
+    let mut holder = let_(
+        1,
+        Ty::Struct(1),
+        true,
+        Expr::StructLit(1, vec![Expr::Borrow(0)]),
+    );
+    if let Stmt::Let { mutable, .. } = &mut holder {
+        *mutable = true;
+    }
+    let mut stack = let_(
+        2,
+        Ty::Struct(2),
+        true,
+        Expr::StructLit(2, vec![Expr::PtrOf { var: 1, s: 1 }, Expr::Int(1)]),
+    );
+    if let Stmt::Let { mutable, .. } = &mut stack {
+        *mutable = true;
+    }
+    let p = Program {
+        structs,
+        funcs: vec![read, take, grow],
+        main: vec![
+            let_(
+                0,
+                Ty::Struct(0),
+                true,
+                Expr::StructLit(0, vec![Expr::Int(7)]),
+            ),
+            holder,
+            stack,
+            let_(
+                3,
+                Ty::Struct(1),
+                true,
+                Expr::Call(1, vec![Expr::BorrowMut(2)]),
+            ),
+            let_(4, Ty::Ref(0), true, Expr::Field(b(Expr::Var(3)), 0)),
+            Stmt::Mix {
+                ty: Ty::I64,
+                value: Expr::Call(2, vec![Expr::BorrowMut(2)]),
+            },
+            let_(5, Ty::Ref(0), true, Expr::Field(b(Expr::Var(3)), 0)),
+        ],
+        main_var_count: 6,
+    };
+    assert!(has_pointer_call_between_mutable_borrows(&p));
+    assert_reported("pointer_read_keeps_owner_borrowed", &p, "valid E4004");
+}
+
 fn function(params: Vec<Ty>, ret: Ty, body: Block, ret_value: Expr) -> FnDef {
     FnDef {
         var_count: params.len() + 4,
         params,
         ret,
+        requires: vec![],
         body,
         ret_value,
         method_of: None,

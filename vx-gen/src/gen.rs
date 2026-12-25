@@ -55,13 +55,21 @@ struct Var {
     ty: Ty,
     mutable: bool,
     moved: bool,
-    /// The variable was borrowed with `&`, so it is never moved again.
+    /// The variable was borrowed with `&`, a raw pointer was made to it, or a reference to it
+    /// was stored. It is never moved again, and cannot be mutably borrowed or pointed to again.
     pinned: bool,
+    /// The variable was mutably borrowed by a call argument. It is never moved again, but it
+    /// can be mutably borrowed again after the call.
+    mut_borrowed: bool,
+    /// Whether this variable holds a raw pointer known to be valid.
+    valid_ptr: bool,
     /// Where the references inside the variable's value may point.
     borrows: Borrows,
-    /// A variable that a `match` arm binds. Its scope is the arm, and the arm's value leaves
-    /// it, so it is never borrowed.
+    /// A variable that a `match` arm binds, or a loop variable. Its scope ends with the arm or
+    /// loop, so it is not borrowed or moved by later statements.
     arm_local: bool,
+    /// A `while` loop counter: it is assigned by the loop, not by the generator's statements.
+    loop_counter: bool,
     /// For a vector or a tensor: a bound on the size of each lane or element.
     bound: u128,
 }
@@ -76,6 +84,16 @@ struct FnScope {
     /// True while the generator writes the value that a function returns. A reference into a
     /// local variable must not escape, so no expression may then borrow a local.
     no_local: bool,
+    /// How many loops enclose the current statement.
+    loop_depth: u32,
+    /// For each loop being written, the variable count at its body. A variable declared before
+    /// a loop must not move inside it, or the next pass uses it after the move.
+    loop_outer: Vec<usize>,
+    /// The result type of the function being written, or None in `main`.
+    ret_ty: Option<Ty>,
+    /// Variables mutably borrowed in the call whose arguments are being made. Such a borrow
+    /// lasts until the call returns, so another argument cannot borrow or move the variable.
+    group_mut: BTreeSet<usize>,
 }
 
 struct Generator<'a> {
@@ -96,9 +114,15 @@ struct Generator<'a> {
     /// The variable that the current `match` arm binds. A field read favours it, as real code
     /// uses what a `match` binds.
     prefer: Option<usize>,
+    /// True while the top level of one call argument of type `&mut` is made. A `&mut` there is
+    /// a temporary borrow for the call, unless the function returns a reference from it.
+    temp_mut_arg: bool,
     /// The largest bound that the vector or tensor being made may have. Lane-by-lane
     /// arithmetic is not reduced, so the generator keeps each value below this.
     limit: u128,
+    /// True in target mode when the features make a raw pointer into a struct with a reference
+    /// field and a mutable borrow of the struct that holds that pointer.
+    target_pointer: bool,
 }
 
 /// The number of expression rules.
@@ -107,7 +131,8 @@ const RULES: usize = 12;
 /// The variable that a place is read from: `v` in `v`, `v.x0.x1` and `&v`.
 pub fn place_root(e: &Expr) -> Option<usize> {
     match e {
-        Expr::Var(v) | Expr::Borrow(v) => Some(*v),
+        Expr::Var(v) | Expr::Borrow(v) | Expr::BorrowMut(v) => Some(*v),
+        Expr::PtrOf { var, .. } => Some(*var),
         Expr::Field(b, _) => place_root(b),
         _ => None,
     }
@@ -117,6 +142,13 @@ pub fn place_root(e: &Expr) -> Option<usize> {
 /// when the generator could not finish a valid program from these decisions.
 pub fn generate(c: &mut Choices, forced: Features) -> Option<(Program, Features)> {
     let features = Features::pick(c, forced);
+    let target_mode = forced.has(Feature::RawPointers) || forced.has(Feature::MutRefs);
+    let target_pointer = target_mode
+        && features.has(Feature::RawPointers)
+        && features.has(Feature::MutRefs)
+        && features.has(Feature::Refs)
+        && features.has(Feature::Structs)
+        && c.pick(3) == 0;
     let mut g = Generator {
         c,
         features,
@@ -129,13 +161,19 @@ pub fn generate(c: &mut Choices, forced: Features) -> Option<(Program, Features)
         stuck: false,
         weights: [1; RULES],
         prefer: None,
+        temp_mut_arg: false,
         limit: STORED_BOUND,
+        target_pointer,
     };
     for w in g.weights.iter_mut() {
         *w = [1, 3, 10][g.c.pick(3) as usize];
     }
     g.structs();
-    g.prog.main = g.block(0);
+    if g.target_pointer {
+        g.target_setup();
+    }
+    let rest = g.block(0);
+    g.prog.main.extend(rest);
     g.prog.main_var_count = g.scope.vars.len();
     (!g.stuck).then_some((g.prog, features))
 }
@@ -143,6 +181,131 @@ pub fn generate(c: &mut Choices, forced: Features) -> Option<(Program, Features)
 impl Generator<'_> {
     fn has(&self, f: Feature) -> bool {
         self.features.has(f)
+    }
+
+    /// Adds the shape of a pointer call between two mutable borrows: a struct with a reference
+    /// field, a struct with a raw pointer to it, a function that reads through the pointer, a
+    /// function that takes `&mut` of the pointer's owner and calls the pointer function, and a
+    /// function that takes `&mut` of the same owner. Main then calls the last two in order.
+    fn target_setup(&mut self) {
+        let base = self.prog.structs.len();
+        self.prog.structs.push(StructDef {
+            fields: vec![Ty::I64],
+        });
+        let holder = base + 1;
+        self.prog.structs.push(StructDef {
+            fields: vec![Ty::Ref(base)],
+        });
+        let stack = holder + 1;
+        self.prog.structs.push(StructDef {
+            fields: vec![Ty::Ptr(holder), Ty::I64],
+        });
+        let read = self.prog.funcs.len();
+        self.prog.funcs.push(FnDef {
+            var_count: 1,
+            params: vec![Ty::Ptr(holder)],
+            ret: Ty::Struct(holder),
+            requires: vec![0],
+            body: vec![],
+            ret_value: Expr::Unsafe(Box::new(Expr::PtrRead(Box::new(Expr::Var(0))))),
+            method_of: None,
+            not_reaches: vec![],
+            ret_from: vec![],
+        });
+        let take = self.prog.funcs.len();
+        self.prog.funcs.push(FnDef {
+            var_count: 1,
+            params: vec![Ty::MutRef(stack)],
+            ret: Ty::Struct(holder),
+            requires: vec![],
+            body: vec![],
+            ret_value: Expr::Unsafe(Box::new(Expr::Call(
+                read,
+                vec![Expr::Field(Box::new(Expr::Var(0)), 0)],
+            ))),
+            method_of: None,
+            not_reaches: vec![],
+            ret_from: vec![],
+        });
+        let grow = self.prog.funcs.len();
+        self.prog.funcs.push(FnDef {
+            var_count: 1,
+            params: vec![Ty::MutRef(stack)],
+            ret: Ty::I64,
+            requires: vec![],
+            body: vec![],
+            ret_value: Expr::Int(0),
+            method_of: None,
+            not_reaches: vec![],
+            ret_from: vec![],
+        });
+        self.in_progress.resize(self.prog.funcs.len(), false);
+
+        let base_var = self.new_var(Ty::Struct(base), false, Borrows::new());
+        self.prog.main.push(Stmt::Let {
+            var: base_var,
+            ty: Ty::Struct(base),
+            mutable: false,
+            write_ty: true,
+            value: Expr::StructLit(base, vec![Expr::Int(7)]),
+        });
+        self.scope.vars[base_var].pinned = true;
+        let holder_var = self.new_var(Ty::Struct(holder), true, [Origin::Local(base_var)].into());
+        self.prog.main.push(Stmt::Let {
+            var: holder_var,
+            ty: Ty::Struct(holder),
+            mutable: true,
+            write_ty: true,
+            value: Expr::StructLit(holder, vec![Expr::Borrow(base_var)]),
+        });
+        let stack_var = self.new_var(Ty::Struct(stack), true, Borrows::new());
+        self.scope.vars[holder_var].pinned = true;
+        self.scope.vars[holder_var].mut_borrowed = true;
+        self.scope.group_mut.insert(holder_var);
+        self.prog.main.push(Stmt::Let {
+            var: stack_var,
+            ty: Ty::Struct(stack),
+            mutable: true,
+            write_ty: true,
+            value: Expr::StructLit(
+                stack,
+                vec![
+                    Expr::PtrOf {
+                        var: holder_var,
+                        s: holder,
+                    },
+                    Expr::Int(1),
+                ],
+            ),
+        });
+        let first_var = self.new_var(Ty::Struct(holder), false, Borrows::new());
+        self.prog.main.push(Stmt::Let {
+            var: first_var,
+            ty: Ty::Struct(holder),
+            mutable: false,
+            write_ty: true,
+            value: Expr::Call(take, vec![Expr::BorrowMut(stack_var)]),
+        });
+        let r_var = self.new_var(Ty::Ref(base), false, Borrows::new());
+        self.prog.main.push(Stmt::Let {
+            var: r_var,
+            ty: Ty::Ref(base),
+            mutable: false,
+            write_ty: true,
+            value: Expr::Field(Box::new(Expr::Var(first_var)), 0),
+        });
+        self.prog.main.push(Stmt::Mix {
+            ty: Ty::I64,
+            value: Expr::Call(grow, vec![Expr::BorrowMut(stack_var)]),
+        });
+        let r2_var = self.new_var(Ty::Ref(base), false, Borrows::new());
+        self.prog.main.push(Stmt::Let {
+            var: r2_var,
+            ty: Ty::Ref(base),
+            mutable: false,
+            write_ty: true,
+            value: Expr::Field(Box::new(Expr::Var(first_var)), 0),
+        });
     }
 
     fn pick_from<T: Copy>(&mut self, options: &[T]) -> T {
@@ -158,6 +321,7 @@ impl Generator<'_> {
         for s in 0..count {
             let field_count = 1 + self.c.pick(MAX_FIELDS);
             let mut fields = Vec::new();
+            let mut has_ptr = false;
             for _ in 0..field_count {
                 // A field can name an earlier struct only, so no struct contains itself.
                 let mut options = vec![Ty::I64, Ty::Bool];
@@ -167,16 +331,58 @@ impl Generator<'_> {
                 if self.has(Feature::Refs) {
                     options.extend((0..s).map(Ty::Ref));
                 }
+                if self.has(Feature::RawPointers) {
+                    options.extend((0..s).map(Ty::Ptr));
+                }
+                if has_ptr {
+                    options.retain(|ty| !self.ty_has_ptr(*ty));
+                }
                 let vectors = self.vector_types();
                 let ty = if !vectors.is_empty() && self.c.pick(4) == 1 {
                     self.pick_from(&vectors)
                 } else {
                     let ty = self.pick_from(&options);
-                    self.maybe_option(ty)
+                    if matches!(ty, Ty::MutRef(_) | Ty::Ptr(_)) {
+                        ty
+                    } else {
+                        self.maybe_option(ty)
+                    }
                 };
+                if self.ty_has_ptr(ty) {
+                    has_ptr = true;
+                }
                 fields.push(ty);
             }
             self.prog.structs.push(StructDef { fields });
+        }
+    }
+
+    /// Whether a value of `ty` holds or points to data through a raw pointer.
+    fn ty_has_ptr(&self, ty: Ty) -> bool {
+        match ty {
+            Ty::Ptr(_) => true,
+            Ty::Struct(s) => self.prog.structs[s]
+                .fields
+                .iter()
+                .any(|f| self.ty_has_ptr(*f)),
+            Ty::Option(_) => self.ty_has_ptr(ty.inner().expect("an Option")),
+            Ty::I64 | Ty::Bool | Ty::Vector(_) | Ty::Tensor(_) | Ty::Ref(_) | Ty::MutRef(_) => {
+                false
+            }
+        }
+    }
+
+    /// Whether a value of `ty` needs a mutable local or raw pointer target. Shared-reference
+    /// targets can be reserved without a conflict, but these cannot.
+    fn ty_needs_owned_target(&self, ty: Ty) -> bool {
+        match ty {
+            Ty::Ptr(_) | Ty::MutRef(_) => true,
+            Ty::Struct(s) => self.prog.structs[s]
+                .fields
+                .iter()
+                .any(|f| self.ty_needs_owned_target(*f)),
+            Ty::Option(_) => self.ty_needs_owned_target(ty.inner().expect("an Option")),
+            Ty::I64 | Ty::Bool | Ty::Vector(_) | Ty::Tensor(_) | Ty::Ref(_) => false,
         }
     }
 
@@ -204,8 +410,8 @@ impl Generator<'_> {
     /// Whether a value of `ty` can hold a reference.
     fn contains_ref(&self, ty: Ty) -> bool {
         match ty {
-            Ty::I64 | Ty::Bool | Ty::Vector(_) | Ty::Tensor(_) => false,
-            Ty::Ref(_) => true,
+            Ty::I64 | Ty::Bool | Ty::Vector(_) | Ty::Tensor(_) | Ty::Ptr(_) => false,
+            Ty::Ref(_) | Ty::MutRef(_) => true,
             Ty::Struct(s) => self.prog.structs[s]
                 .fields
                 .iter()
@@ -214,10 +420,11 @@ impl Generator<'_> {
         }
     }
 
-    /// The structs that a value of `ty` holds references to.
+    /// The structs that a value of `ty` holds shared references to. Mutable references and raw
+    /// pointers do not need a reserved target.
     fn refs_in(&self, ty: Ty, out: &mut BTreeSet<usize>) {
         match ty {
-            Ty::I64 | Ty::Bool | Ty::Vector(_) | Ty::Tensor(_) => {}
+            Ty::I64 | Ty::Bool | Ty::Vector(_) | Ty::Tensor(_) | Ty::MutRef(_) | Ty::Ptr(_) => {}
             Ty::Ref(s) => {
                 out.insert(s);
             }
@@ -227,6 +434,22 @@ impl Generator<'_> {
                 }
             }
             Ty::Option(_) => self.refs_in(ty.inner().expect("an Option"), out),
+        }
+    }
+
+    /// The structs that a value of `ty` holds raw pointers to.
+    fn ptrs_in(&self, ty: Ty, out: &mut BTreeSet<usize>) {
+        match ty {
+            Ty::I64 | Ty::Bool | Ty::Vector(_) | Ty::Tensor(_) | Ty::Ref(_) | Ty::MutRef(_) => {}
+            Ty::Ptr(s) => {
+                out.insert(s);
+            }
+            Ty::Struct(s) => {
+                for f in &self.prog.structs[s].fields {
+                    self.ptrs_in(*f, out);
+                }
+            }
+            Ty::Option(_) => self.ptrs_in(ty.inner().expect("an Option"), out),
         }
     }
 
@@ -247,9 +470,16 @@ impl Generator<'_> {
             .copied()
             .filter(|v| {
                 let var = &self.scope.vars[*v];
-                let can_move = ty.is_copy() || !var.pinned;
+                let can_move = ty.is_copy()
+                    || (!var.pinned && !var.mut_borrowed && !self.scope.group_mut.contains(v));
                 let small = ty.lanes().is_none() || var.bound <= self.limit;
-                var.ty == ty && self.usable(*v) && can_move && small
+                let moves_outer_in_loop = !ty.is_copy()
+                    && self
+                        .scope
+                        .loop_outer
+                        .last()
+                        .is_some_and(|outer| *v < *outer);
+                var.ty == ty && self.usable(*v) && can_move && small && !moves_outer_in_loop
             })
             .collect()
     }
@@ -265,9 +495,73 @@ impl Generator<'_> {
             .copied()
             .filter(|v| {
                 let var = &self.scope.vars[*v];
-                var.ty == Ty::Struct(s) && !var.moved && !var.arm_local
+                var.ty == Ty::Struct(s)
+                    && !var.moved
+                    && !var.arm_local
+                    && !var.mut_borrowed
+                    && !self.scope.group_mut.contains(v)
             })
             .collect()
+    }
+
+    /// The mutable struct variables of struct `s` that `&mut v` may borrow here.
+    fn mut_borrowable_vars(&self, s: usize) -> Vec<usize> {
+        if self.scope.no_local {
+            return Vec::new();
+        }
+        self.scope
+            .visible
+            .iter()
+            .copied()
+            .filter(|v| {
+                let var = &self.scope.vars[*v];
+                var.ty == Ty::Struct(s)
+                    && var.mutable
+                    && !var.moved
+                    && !var.pinned
+                    && !var.mut_borrowed
+                    && !var.arm_local
+                    && !self.scope.group_mut.contains(v)
+            })
+            .collect()
+    }
+
+    /// The mutable struct variables of struct `s` that a raw pointer may point to.
+    fn ptr_from_vars(&self, s: usize) -> Vec<usize> {
+        if self.scope.no_local {
+            return Vec::new();
+        }
+        self.scope
+            .visible
+            .iter()
+            .copied()
+            .filter(|v| {
+                let var = &self.scope.vars[*v];
+                var.ty == Ty::Struct(s)
+                    && var.mutable
+                    && !var.moved
+                    && !var.pinned
+                    && !var.mut_borrowed
+                    && !var.arm_local
+                    && !self.scope.group_mut.contains(v)
+            })
+            .collect()
+    }
+
+    /// Whether a visible variable of a struct with a raw pointer field can give that field.
+    fn ptr_field_owner_visible(&self, s: usize) -> bool {
+        self.prog.structs.iter().enumerate().any(|(t, def)| {
+            def.fields.contains(&Ty::Ptr(s))
+                && (!self.readable_vars(Ty::Struct(t)).is_empty()
+                    || !self.readable_vars(Ty::Ref(t)).is_empty()
+                    || !self.readable_vars(Ty::MutRef(t)).is_empty())
+        })
+    }
+
+    fn can_make_ptr(&self, s: usize) -> bool {
+        !self.ptr_from_vars(s).is_empty()
+            || !self.value_vars(Ty::Ptr(s)).is_empty()
+            || self.ptr_field_owner_visible(s)
     }
 
     /// The variables of type `ty` whose fields may be read. Reading a field does not move the
@@ -289,21 +583,69 @@ impl Generator<'_> {
             Ty::Ref(s) => {
                 !self.value_vars(Ty::Ref(s)).is_empty() || !self.borrowable_vars(s).is_empty()
             }
-            Ty::Struct(s) => !self.value_vars(ty).is_empty() || self.can_make_literal(s),
+            Ty::MutRef(s) => !self.mut_borrowable_vars(s).is_empty(),
+            Ty::Ptr(s) => self.can_make_ptr(s),
+            Ty::Struct(s) => {
+                !self.value_vars(ty).is_empty()
+                    || self.can_make_literal(s)
+                    || (self.has(Feature::RawPointers) && !self.value_vars(Ty::Ptr(s)).is_empty())
+            }
             // `None` needs nothing. `splat` and `fill` need only a scalar.
             Ty::Option(_) | Ty::Vector(_) | Ty::Tensor(_) => true,
         }
     }
 
+    /// Whether a leaf expression of type `want` can be made here.
+    fn leaf_can_make(&self, want: Ty) -> bool {
+        match want {
+            Ty::I64 | Ty::Bool | Ty::Option(_) | Ty::Vector(_) | Ty::Tensor(_) => true,
+            Ty::Ref(s) => !self.value_vars(want).is_empty() || !self.borrowable_vars(s).is_empty(),
+            Ty::MutRef(s) => !self.mut_borrowable_vars(s).is_empty(),
+            Ty::Ptr(s) => !self.value_vars(want).is_empty() || !self.ptr_from_vars(s).is_empty(),
+            Ty::Struct(s) => {
+                self.can_make_literal(s)
+                    || !self.value_vars(want).is_empty()
+                    || (self.has(Feature::RawPointers) && !self.value_vars(Ty::Ptr(s)).is_empty())
+            }
+        }
+    }
+
+    /// Whether each field of struct `s` can be made by a leaf expression.
     fn can_make_literal(&self, s: usize) -> bool {
         self.prog.structs[s]
             .fields
             .iter()
-            .all(|f| self.can_make(*f))
+            .all(|f| self.leaf_can_make(*f))
     }
 
     /// Any type that the program can make a value of here.
     fn any_ty(&mut self) -> Ty {
+        self.any_ty_with(true)
+    }
+
+    /// A scalar, vector, tensor, or option of a scalar. Random function parameters use this
+    /// form, so a call does not have to build a struct or point at one for every parameter.
+    fn plain_ty(&mut self) -> Ty {
+        let mut options = vec![Ty::I64, Ty::Bool];
+        if self.has(Feature::Refs) {
+            for s in 0..self.prog.structs.len() {
+                if self.can_make(Ty::Ref(s)) {
+                    options.push(Ty::Ref(s));
+                }
+            }
+        }
+        let vectors = self.vector_types();
+        if !vectors.is_empty() && self.c.pick(4) == 1 {
+            return self.pick_from(&vectors);
+        }
+        if self.has(Feature::Options) && self.c.pick(4) == 1 {
+            let inner = if self.c.flip() { Ty::I64 } else { Ty::Bool };
+            return Ty::option(inner);
+        }
+        self.pick_from(&options)
+    }
+
+    fn any_ty_with(&mut self, borrows: bool) -> Ty {
         let mut options = vec![Ty::I64, Ty::Bool];
         for s in 0..self.prog.structs.len() {
             if self.can_make(Ty::Struct(s)) {
@@ -311,6 +653,12 @@ impl Generator<'_> {
             }
             if self.has(Feature::Refs) && self.can_make(Ty::Ref(s)) {
                 options.push(Ty::Ref(s));
+            }
+            if borrows && self.has(Feature::MutRefs) && self.can_make(Ty::MutRef(s)) {
+                options.push(Ty::MutRef(s));
+            }
+            if borrows && self.has(Feature::RawPointers) && self.can_make(Ty::Ptr(s)) {
+                options.push(Ty::Ptr(s));
             }
         }
         // A vector or a tensor is its own decision, so that their six types do not crowd out
@@ -320,7 +668,11 @@ impl Generator<'_> {
             return self.pick_from(&vectors);
         }
         // `None` needs nothing, so an `Option` of a type that cannot be made yet is fine too.
-        let mut inners = options.clone();
+        let mut inners: Vec<Ty> = options
+            .iter()
+            .copied()
+            .filter(|t| matches!(t, Ty::I64 | Ty::Bool | Ty::Struct(_) | Ty::Ref(_)))
+            .collect();
         for s in 0..self.prog.structs.len() {
             inners.push(Ty::Struct(s));
             if self.has(Feature::Refs) {
@@ -364,8 +716,11 @@ impl Generator<'_> {
             mutable,
             moved: false,
             pinned: false,
+            mut_borrowed: false,
+            valid_ptr: false,
             borrows,
             arm_local: false,
+            loop_counter: false,
             bound: if ty.lanes().is_some() {
                 STORED_BOUND
             } else {
@@ -384,7 +739,7 @@ impl Generator<'_> {
             .copied()
             .filter(|v| {
                 let var = &self.scope.vars[*v];
-                var.mutable && want(var.ty) && !var.moved
+                var.mutable && !var.loop_counter && want(var.ty) && !var.moved
             })
             .collect()
     }
@@ -444,11 +799,13 @@ impl Generator<'_> {
             Expr::Var(v) => self.scope.vars[*v].borrows.clone(),
             // `&v` points into `v`, and a reference read through it can point wherever the
             // references inside `v` point.
-            Expr::Borrow(v) => {
+            Expr::Borrow(v) | Expr::BorrowMut(v) => {
                 let mut out = self.scope.vars[*v].borrows.clone();
                 out.insert(Origin::Local(*v));
                 out
             }
+            Expr::PtrOf { .. } | Expr::PtrRead(_) => Borrows::new(),
+            Expr::Unsafe(inner) => self.borrows_of(inner),
             Expr::Field(base, _) => self.borrows_of(base),
             // A call's result points only where the arguments of the parameters in the
             // function's summary point.
@@ -488,8 +845,12 @@ impl Generator<'_> {
                 break;
             }
             let s = self.stmt(nesting);
+            let stop = matches!(s, Stmt::Return { .. } | Stmt::Break);
             out.push(s);
             self.c.end_span(start, SpanKind::Stmt);
+            if stop {
+                break;
+            }
         }
         self.scope.visible.truncate(mark);
         out
@@ -503,6 +864,10 @@ impl Generator<'_> {
             Assign,
             If,
             SetLane,
+            While,
+            For,
+            Break,
+            Return,
         }
         let mut kinds = vec![Kind::Let];
         if self.scope.in_main {
@@ -517,11 +882,28 @@ impl Generator<'_> {
         if self.has(Feature::IfStmt) && nesting < MAX_NESTING {
             kinds.push(Kind::If);
         }
+        if self.has(Feature::Loops) && nesting < MAX_NESTING {
+            kinds.push(Kind::While);
+            kinds.push(Kind::For);
+        }
+        if self.has(Feature::Break) && self.scope.loop_depth > 0 {
+            kinds.push(Kind::Break);
+        }
+        if self.has(Feature::EarlyReturn)
+            && self.scope.ret_ty.is_some()
+            && !self.scope.in_main
+            && nesting > 0
+        {
+            kinds.push(Kind::Return);
+        }
         match self.pick_from(&kinds) {
             Kind::Let => {
                 let ty = self.any_ty();
                 let value = self.with_limit(LOCAL_BOUND, |g| g.expr(ty, MAX_DEPTH));
-                let can_change = ty == Ty::I64 || ty.lanes().is_some();
+                let new_borrows = self.has(Feature::MutRefs) || self.has(Feature::RawPointers);
+                let can_change = ty == Ty::I64
+                    || ty.lanes().is_some()
+                    || (new_borrows && matches!(ty, Ty::Struct(_)));
                 let mutable = can_change && self.has(Feature::MutAssign) && self.c.flip();
                 // `splat(x)` needs a written type to know its lanes.
                 let untyped = self.has(Feature::UntypedLets) && self.c.flip();
@@ -531,10 +913,20 @@ impl Generator<'_> {
                 } else {
                     Borrows::new()
                 };
+                if new_borrows {
+                    for o in &borrows {
+                        if let Origin::Local(v) = o {
+                            self.scope.vars[*v].pinned = true;
+                        }
+                    }
+                }
                 let bound = self.bound_of(&value);
                 let var = self.new_var(ty, mutable, borrows);
                 if ty.lanes().is_some() {
                     self.scope.vars[var].bound = bound;
+                }
+                if self.proves_valid_ptr(&value) {
+                    self.scope.vars[var].valid_ptr = true;
                 }
                 Stmt::Let {
                     var,
@@ -584,19 +976,69 @@ impl Generator<'_> {
                 self.merge_moved_flags(&after_then);
                 Stmt::If { cond, then, els }
             }
+            Kind::While => {
+                let limit = self.c.pick(4) as i64;
+                let counter = self.new_var(Ty::I64, true, Borrows::new());
+                self.scope.vars[counter].loop_counter = true;
+                self.scope.loop_depth += 1;
+                let outer = self.scope.vars.len();
+                self.scope.loop_outer.push(outer);
+                let body = self.block(nesting + 1);
+                self.scope.loop_outer.pop();
+                self.scope.loop_depth -= 1;
+                Stmt::While {
+                    counter,
+                    limit,
+                    body,
+                }
+            }
+            Kind::For => {
+                let lo = 0i64;
+                let hi = self.c.pick(4) as i64;
+                let mark = self.scope.visible.len();
+                let bind = self.new_var(Ty::I64, false, Borrows::new());
+                self.scope.vars[bind].arm_local = true;
+                self.scope.loop_depth += 1;
+                let outer = self.scope.vars.len();
+                self.scope.loop_outer.push(outer);
+                let body = self.block(nesting + 1);
+                self.scope.loop_outer.pop();
+                self.scope.loop_depth -= 1;
+                self.scope.visible.truncate(mark);
+                Stmt::For { bind, lo, hi, body }
+            }
+            Kind::Break => Stmt::Break,
+            Kind::Return => {
+                let ret = self.scope.ret_ty.expect("a return type");
+                let no_local = self.scope.no_local;
+                self.scope.no_local = true;
+                let value = self.with_limit(STORED_BOUND, |g| g.expr(ret, MAX_DEPTH));
+                self.scope.no_local = no_local;
+                Stmt::Return { value }
+            }
+        }
+    }
+
+    fn proves_valid_ptr(&self, e: &Expr) -> bool {
+        match e {
+            Expr::PtrOf { .. } => true,
+            Expr::Var(v) => self.scope.vars[*v].valid_ptr,
+            Expr::Unsafe(inner) => self.proves_valid_ptr(inner),
+            _ => false,
         }
     }
 
     /// An expression of type `want`. Option 0 is always a literal, a variable or `&v`.
     /// The caller makes sure that `can_make(want)` holds.
     fn expr(&mut self, want: Ty, depth: u32) -> Expr {
+        let temp_mut = std::mem::replace(&mut self.temp_mut_arg, false);
         let start = self.c.begin_span();
-        let e = self.expr_inner(want, depth);
+        let e = self.expr_inner(want, depth, temp_mut);
         self.c.end_span(start, SpanKind::Expr);
         e
     }
 
-    fn expr_inner(&mut self, want: Ty, depth: u32) -> Expr {
+    fn expr_inner(&mut self, want: Ty, depth: u32, temp_mut: bool) -> Expr {
         #[derive(Clone, Copy)]
         enum Rule {
             Leaf = 0,
@@ -612,7 +1054,10 @@ impl Generator<'_> {
             VArith,
             VDiv,
         }
-        let mut rules = vec![Rule::Leaf];
+        let mut rules = Vec::new();
+        if self.leaf_can_make(want) {
+            rules.push(Rule::Leaf);
+        }
         // A call's result and a field hold a stored vector, which may be up to the stored bound.
         let stored_fits = want.lanes().is_none() || self.limit >= STORED_BOUND;
         if depth > 0 {
@@ -644,12 +1089,24 @@ impl Generator<'_> {
                 }
                 _ => {}
             }
-            if self.has(Feature::IfExpr) {
+            if self.has(Feature::IfExpr)
+                && !self.ty_needs_owned_target(want)
+                && self.can_make(want)
+                && (depth > 1 || self.leaf_can_make(want))
+            {
                 rules.push(Rule::If);
             }
-            if self.has(Feature::Options) {
+            if self.has(Feature::Options)
+                && !self.ty_needs_owned_target(want)
+                && self.can_make(want)
+                && (depth > 1 || self.leaf_can_make(want))
+            {
                 rules.push(Rule::Match);
             }
+        }
+        if rules.is_empty() {
+            self.stuck = true;
+            return Expr::Int(0);
         }
         let d = depth.saturating_sub(1);
         let total: u32 = rules.iter().map(|r| self.weights[*r as usize]).sum();
@@ -664,7 +1121,7 @@ impl Generator<'_> {
             k -= w;
         }
         match rule {
-            Rule::Leaf => self.leaf(want, depth),
+            Rule::Leaf => self.leaf(want, depth, temp_mut),
             Rule::Field => {
                 let sites = self.field_sites(want);
                 let (s, i) = self.pick_from(&sites);
@@ -704,13 +1161,17 @@ impl Generator<'_> {
             }
             Rule::Not => Expr::Not(Box::new(self.expr(Ty::Bool, d))),
             Rule::If => {
+                self.reserve_refs(&[want]);
                 let cond = self.expr(Ty::Bool, d);
                 let before = self.moved_flags();
+                let before_group = self.scope.group_mut.clone();
                 let a = self.expr(want, d);
                 let after_a = self.moved_flags();
+                let after_a_group = std::mem::replace(&mut self.scope.group_mut, before_group);
                 self.set_moved_flags(&before);
                 let b = self.expr(want, d);
                 self.merge_moved_flags(&after_a);
+                self.scope.group_mut.extend(after_a_group);
                 Expr::If(Box::new(cond), Box::new(a), Box::new(b))
             }
             Rule::Lane => {
@@ -758,6 +1219,7 @@ impl Generator<'_> {
                     }
                 }
                 let inner = self.pick_from(&inners);
+                self.reserve_refs(&[want]);
                 let scrutinee = self.expr(Ty::option(inner), d);
                 let borrows = if self.contains_ref(inner) {
                     self.borrows_of(&scrutinee)
@@ -765,6 +1227,7 @@ impl Generator<'_> {
                     Borrows::new()
                 };
                 let before = self.moved_flags();
+                let before_group = self.scope.group_mut.clone();
                 let mark = self.scope.visible.len();
                 let bind = self.new_var(inner, false, borrows);
                 self.scope.vars[bind].arm_local = true;
@@ -773,9 +1236,11 @@ impl Generator<'_> {
                 self.prefer = outer;
                 self.scope.visible.truncate(mark);
                 let after_some = self.moved_flags();
+                let after_some_group = std::mem::replace(&mut self.scope.group_mut, before_group);
                 self.set_moved_flags(&before);
                 let none = self.expr(want, d);
                 self.merge_moved_flags(&after_some);
+                self.scope.group_mut.extend(after_some_group);
                 Expr::Match {
                     scrutinee: Box::new(scrutinee),
                     inner,
@@ -787,7 +1252,7 @@ impl Generator<'_> {
         }
     }
 
-    fn leaf(&mut self, want: Ty, depth: u32) -> Expr {
+    fn leaf(&mut self, want: Ty, depth: u32, temp_mut: bool) -> Expr {
         match want {
             Ty::I64 => {
                 let vars = self.value_vars(want);
@@ -825,10 +1290,48 @@ impl Generator<'_> {
                     Expr::Var(vars[k - borrows.len()])
                 }
             }
+            Ty::MutRef(s) => {
+                let targets = self.mut_borrowable_vars(s);
+                if targets.is_empty() {
+                    self.stuck = true;
+                    return Expr::Int(0);
+                }
+                let v = self.pick_from(&targets);
+                self.scope.group_mut.insert(v);
+                if !temp_mut {
+                    self.scope.vars[v].pinned = true;
+                    self.scope.vars[v].mut_borrowed = true;
+                }
+                Expr::BorrowMut(v)
+            }
+            Ty::Ptr(s) => {
+                let targets = self.ptr_from_vars(s);
+                let vars = self.value_vars(want);
+                if targets.is_empty() && vars.is_empty() {
+                    self.stuck = true;
+                    return Expr::Int(0);
+                }
+                let k = self.c.pick((targets.len() + vars.len()) as u32) as usize;
+                if k < targets.len() {
+                    let var = targets[k];
+                    self.scope.vars[var].pinned = true;
+                    self.scope.vars[var].mut_borrowed = true;
+                    self.scope.group_mut.insert(var);
+                    Expr::PtrOf { var, s }
+                } else {
+                    Expr::Var(vars[k - targets.len()])
+                }
+            }
             Ty::Option(_) => {
                 let inner = want.inner().expect("an Option");
                 let vars = self.value_vars(want);
-                let some = self.can_make(inner) as usize;
+                let inner_depth = depth.saturating_sub(1);
+                let some = (self.leaf_can_make(inner)
+                    || (inner_depth > 0
+                        && (self.can_make(inner)
+                            || (self.has(Feature::Calls) && self.can_call(inner))
+                            || !self.field_sites(inner).is_empty())))
+                    as usize;
                 let k = self.c.pick((1 + some + vars.len()) as u32) as usize;
                 if k == 0 {
                     Expr::None(inner)
@@ -872,18 +1375,24 @@ impl Generator<'_> {
             Ty::Struct(s) => {
                 let vars = self.value_vars(want);
                 let literal = self.can_make_literal(s) as usize;
-                if literal + vars.len() == 0 {
+                let ptr_read = (self.has(Feature::RawPointers)
+                    && !self.value_vars(Ty::Ptr(s)).is_empty())
+                    as usize;
+                if literal + vars.len() + ptr_read == 0 {
                     self.stuck = true;
                     return Expr::Int(0);
                 }
-                let k = self.c.pick((literal + vars.len()) as u32) as usize;
+                let k = self.c.pick((literal + vars.len() + ptr_read) as u32) as usize;
                 if k < literal {
                     self.struct_lit(s, depth)
-                } else {
+                } else if k < literal + vars.len() {
                     // A struct given by value moves its variable.
                     let v = vars[k - literal];
                     self.scope.vars[v].moved = true;
                     Expr::Var(v)
+                } else {
+                    let ptr = self.expr(Ty::Ptr(s), depth.saturating_sub(1));
+                    Expr::Unsafe(Box::new(Expr::PtrRead(Box::new(ptr))))
                 }
             }
         }
@@ -987,7 +1496,7 @@ impl Generator<'_> {
         let mut out = Vec::new();
         for (t, def) in self.prog.structs.iter().enumerate() {
             for (i, ty) in def.fields.iter().enumerate() {
-                if *ty == Ty::Struct(s) || *ty == Ty::Ref(s) {
+                if *ty == Ty::Struct(s) || *ty == Ty::Ref(s) || *ty == Ty::MutRef(s) {
                     out.push((t, i));
                 }
             }
@@ -1000,6 +1509,7 @@ impl Generator<'_> {
         self.can_make_literal(s)
             || !self.readable_vars(Ty::Struct(s)).is_empty()
             || !self.readable_vars(Ty::Ref(s)).is_empty()
+            || !self.readable_vars(Ty::MutRef(s)).is_empty()
             || (self.has(Feature::FieldOfCall) && self.can_call(Ty::Struct(s)))
             || self
                 .struct_fields_of(s)
@@ -1021,6 +1531,7 @@ impl Generator<'_> {
             .readable_vars(Ty::Struct(s))
             .into_iter()
             .chain(self.readable_vars(Ty::Ref(s)))
+            .chain(self.readable_vars(Ty::MutRef(s)))
             .map(Base::Var)
             .collect();
         if let Some(v) = self.prefer {
@@ -1062,9 +1573,22 @@ impl Generator<'_> {
     /// Whether a new function can return `ret`. Its result may hold references only into its
     /// parameters, so the caller must be able to make a reference to each struct in `ret`.
     fn can_add_fn(&self, ret: Ty) -> bool {
+        if self.prog.funcs.len() >= MAX_FUNCS || matches!(ret, Ty::MutRef(_) | Ty::Ptr(_)) {
+            return false;
+        }
+        if self.has(Feature::RawPointers) {
+            if let Ty::Struct(s) = ret {
+                if self.contains_ref(ret) && self.can_make(Ty::Ptr(s)) {
+                    return true;
+                }
+            }
+        }
         let mut refs = BTreeSet::new();
         self.refs_in(ret, &mut refs);
-        self.prog.funcs.len() < MAX_FUNCS && refs.iter().all(|s| self.can_make(Ty::Ref(*s)))
+        let mut ptrs = BTreeSet::new();
+        self.ptrs_in(ret, &mut ptrs);
+        refs.iter().all(|s| self.can_make(Ty::Ref(*s)))
+            && ptrs.iter().all(|s| self.can_make(Ty::Ptr(*s)))
     }
 
     fn can_call(&self, ret: Ty) -> bool {
@@ -1083,10 +1607,15 @@ impl Generator<'_> {
         };
         let params = self.prog.funcs[f].params.clone();
         let method = self.prog.funcs[f].method_of.is_some();
+        let requires = self.prog.funcs[f].requires.clone();
+        let ret_from = self.prog.funcs[f].ret_from.clone();
         self.reserve_refs(&params);
+        let saved_group = self.scope.group_mut.clone();
         let mut args = Vec::new();
         for ty in params {
+            self.temp_mut_arg = matches!(ty, Ty::MutRef(_));
             let arg = self.with_limit(STORED_BOUND, |g| g.expr(ty, depth));
+            self.temp_mut_arg = false;
             // Vx uses a method's receiver after the other arguments run, so they must not move
             // the variable that the receiver is read from.
             if method && args.is_empty() {
@@ -1096,7 +1625,22 @@ impl Generator<'_> {
             }
             args.push(arg);
         }
-        Expr::Call(f, args)
+        self.scope.group_mut = saved_group;
+        for p in &ret_from {
+            if let Some(Expr::BorrowMut(v)) = args.get(*p) {
+                self.scope.vars[*v].pinned = true;
+                self.scope.vars[*v].mut_borrowed = true;
+            }
+        }
+        let needs_unsafe = requires
+            .iter()
+            .any(|p| args.get(*p).is_some_and(|a| !self.proves_valid_ptr(a)));
+        let call = Expr::Call(f, args);
+        if needs_unsafe {
+            Expr::Unsafe(Box::new(call))
+        } else {
+            call
+        }
     }
 
     /// A receiver type for a new method: a struct by value or a reference to one.
@@ -1119,22 +1663,129 @@ impl Generator<'_> {
         Some(self.pick_from(&options))
     }
 
+    /// A small leaf expression of `ty` that needs no calls or field reads. Used for a local
+    /// value whose only purpose is to give the escape-of-a-local mistake a site.
+    fn simple_value(&mut self, ty: Ty) -> Option<Expr> {
+        match ty {
+            Ty::I64 => Some(Expr::Int(0)),
+            Ty::Bool => Some(Expr::Bool(false)),
+            Ty::Vector(n) => Some(Expr::Splat(Box::new(Expr::Int(0)), n)),
+            Ty::Tensor(n) => Some(Expr::Fill(Box::new(Expr::Int(0)), n)),
+            Ty::Option(_) => Some(Expr::None(ty.inner().expect("an Option"))),
+            Ty::Ref(s) => {
+                if let Some(v) = self.value_vars(ty).first().copied() {
+                    Some(Expr::Var(v))
+                } else {
+                    let v = self.borrowable_vars(s).first().copied()?;
+                    self.scope.vars[v].pinned = true;
+                    Some(Expr::Borrow(v))
+                }
+            }
+            Ty::MutRef(s) => {
+                let v = self.mut_borrowable_vars(s).first().copied()?;
+                self.scope.vars[v].pinned = true;
+                self.scope.vars[v].mut_borrowed = true;
+                Some(Expr::BorrowMut(v))
+            }
+            Ty::Ptr(s) => {
+                if let Some(v) = self.value_vars(ty).first().copied() {
+                    Some(Expr::Var(v))
+                } else {
+                    let v = self.ptr_from_vars(s).first().copied()?;
+                    self.scope.vars[v].pinned = true;
+                    self.scope.vars[v].mut_borrowed = true;
+                    self.scope.group_mut.insert(v);
+                    Some(Expr::PtrOf { var: v, s })
+                }
+            }
+            Ty::Struct(s) => {
+                let fields = self.prog.structs[s].fields.clone();
+                let mut values = Vec::new();
+                for f in fields {
+                    values.push(self.simple_value(f)?);
+                }
+                Some(Expr::StructLit(s, values))
+            }
+        }
+    }
+
     fn new_fn(&mut self, ret: Ty) -> usize {
         // The parameters are chosen in the caller's scope, so the caller can pass each one.
         let receiver = self.receiver();
         let mut params: Vec<Ty> = receiver.iter().map(|(_, ty)| *ty).collect();
         for _ in 0..self.c.pick(MAX_PARAMS + 1) {
-            let ty = self.any_ty();
+            let ty = self.plain_ty();
             params.push(ty);
         }
         let mut refs = BTreeSet::new();
         self.refs_in(ret, &mut refs);
-        params.extend(refs.into_iter().map(Ty::Ref));
+        let mut ptrs = BTreeSet::new();
+        self.ptrs_in(ret, &mut ptrs);
+        if self.has(Feature::RawPointers) {
+            for s in ptrs {
+                if !params.contains(&Ty::Ptr(s)) {
+                    params.push(Ty::Ptr(s));
+                }
+            }
+        }
+        let ptr_ret = if self.has(Feature::RawPointers) {
+            match ret {
+                Ty::Struct(s) if self.contains_ref(ret) && self.can_make(Ty::Ptr(s)) => Some(s),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let ret_refs = refs.clone();
+        if let Some(s) = ptr_ret {
+            if !params.contains(&Ty::Ptr(s)) {
+                params.push(Ty::Ptr(s));
+            }
+        } else {
+            for s in refs {
+                if !params.contains(&Ty::Ref(s)) {
+                    params.push(Ty::Ref(s));
+                }
+            }
+        }
+        if ptr_ret.is_none() && self.has(Feature::BorrowClauses) && self.contains_ref(ret) {
+            if let Some(t) = (0..self.prog.structs.len()).find(|t| {
+                !ret_refs.contains(t)
+                    && self.can_make(Ty::Ref(*t))
+                    && !params.iter().any(|ty| matches!(ty, Ty::Ref(r) if *r == *t))
+            }) {
+                params.push(Ty::Ref(t));
+            }
+        }
+        if self.has(Feature::MutRefs)
+            && !params.iter().any(|t| matches!(t, Ty::MutRef(_)))
+            && self.c.pick(3) == 0
+        {
+            let targets: Vec<usize> = (0..self.prog.structs.len())
+                .filter(|s| {
+                    !self.mut_borrowable_vars(*s).is_empty()
+                        && !params.iter().any(|t| {
+                            matches!(t, Ty::Ptr(r) | Ty::Struct(r) | Ty::Ref(r) | Ty::MutRef(r) if *r == *s)
+                        })
+                })
+                .collect();
+            if !targets.is_empty() {
+                let s = self.pick_from(&targets);
+                params.push(Ty::MutRef(s));
+            }
+        }
+        let requires: Vec<usize> = params
+            .iter()
+            .enumerate()
+            .filter(|(_, ty)| matches!(ty, Ty::Ptr(_)))
+            .map(|(i, _)| i)
+            .collect();
 
         let f = self.prog.funcs.len();
         self.prog.funcs.push(FnDef {
             params: params.clone(),
             ret,
+            requires,
             body: Vec::new(),
             ret_value: Expr::Int(0),
             method_of: receiver.map(|(s, _)| s),
@@ -1144,6 +1795,10 @@ impl Generator<'_> {
         });
         self.in_progress.push(true);
         let caller = std::mem::take(&mut self.scope);
+        self.scope = FnScope {
+            ret_ty: Some(ret),
+            ..FnScope::default()
+        };
         for ty in &params {
             let id = self.scope.vars.len();
             let borrows = if self.contains_ref(*ty) {
@@ -1152,12 +1807,37 @@ impl Generator<'_> {
                 Borrows::new()
             };
             self.new_var(*ty, false, borrows);
+            if matches!(ty, Ty::Ptr(_)) {
+                self.scope.vars[id].valid_ptr = true;
+            }
         }
-        let body = self.block(0);
+        let mut body = self.block(0);
         self.scope.no_local = true;
         let ret_value = self.with_limit(STORED_BOUND, |g| g.expr(ret, MAX_DEPTH));
-        let not_reaches = self.borrow_clauses(&params, ret, &ret_value);
-        let reached = self.borrows_of(&ret_value);
+        if let Ty::Ref(s) = ret {
+            let has_local = body
+                .iter()
+                .any(|st| matches!(st, Stmt::Let { ty: Ty::Struct(t), .. } if *t == s));
+            if !has_local {
+                if let Some(value) = self.simple_value(Ty::Struct(s)) {
+                    let var = self.new_var(Ty::Struct(s), false, Borrows::new());
+                    body.push(Stmt::Let {
+                        var,
+                        ty: Ty::Struct(s),
+                        mutable: false,
+                        write_ty: true,
+                        value,
+                    });
+                }
+            }
+        }
+        let mut return_exprs = Vec::new();
+        collect_return_exprs(&body, &mut return_exprs);
+        let mut reached = self.borrows_of(&ret_value);
+        for e in &return_exprs {
+            reached.extend(self.borrows_of(e));
+        }
+        let not_reaches = self.borrow_clauses(&params, ret, &reached);
         let ret_from: Vec<usize> = (0..params.len())
             .filter(|p| reached.contains(&Origin::Param(*p)))
             .collect();
@@ -1175,11 +1855,10 @@ impl Generator<'_> {
 
     /// The reference parameters that the result cannot point into. The generator adds the
     /// clause `ensures !reaches(return, *p)` for some of them.
-    fn borrow_clauses(&mut self, params: &[Ty], ret: Ty, ret_value: &Expr) -> Vec<usize> {
+    fn borrow_clauses(&mut self, params: &[Ty], ret: Ty, reached: &Borrows) -> Vec<usize> {
         if !self.has(Feature::BorrowClauses) || !self.contains_ref(ret) {
             return Vec::new();
         }
-        let reached = self.borrows_of(ret_value);
         let mut out = Vec::new();
         for (p, ty) in params.iter().enumerate() {
             if matches!(ty, Ty::Ref(_)) && !reached.contains(&Origin::Param(p)) && self.c.more(4) {
@@ -1187,6 +1866,20 @@ impl Generator<'_> {
             }
         }
         out
+    }
+}
+
+fn collect_return_exprs<'a>(block: &'a Block, out: &mut Vec<&'a Expr>) {
+    for s in block {
+        match s {
+            Stmt::Return { value } => out.push(value),
+            Stmt::If { then, els, .. } => {
+                collect_return_exprs(then, out);
+                collect_return_exprs(els, out);
+            }
+            Stmt::While { body, .. } | Stmt::For { body, .. } => collect_return_exprs(body, out),
+            _ => {}
+        }
     }
 }
 

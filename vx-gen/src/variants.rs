@@ -132,6 +132,12 @@ fn hoist_block(block: &mut Block, funcs: &[FnDef], next_var: &mut usize) -> bool
                 changed |= hoist_block(els, funcs, next_var);
                 None
             }
+            Stmt::While { body, .. } | Stmt::For { body, .. } => {
+                changed |= hoist_block(body, funcs, next_var);
+                None
+            }
+            Stmt::Return { value } => Some(value),
+            Stmt::Break => None,
         };
         if let Some(new_let) = value.and_then(|v| hoist_value(v, funcs, next_var)) {
             out.push(new_let);
@@ -175,6 +181,7 @@ mod tests {
             funcs: vec![FnDef {
                 params: vec![],
                 ret: Ty::Struct(0),
+                requires: vec![],
                 body: vec![],
                 ret_value: Expr::StructLit(0, vec![Expr::Int(1)]),
                 method_of: None,

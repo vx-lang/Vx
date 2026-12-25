@@ -43,10 +43,20 @@ pub enum Feature {
     /// One-dimensional tensors of `i64`: literals, `fill`, element reads and writes, and
     /// `+ - * /` element by element.
     Tensors,
+    /// `while` and `for` loops with a fixed number of passes.
+    Loops,
+    /// `break` in a loop.
+    Break,
+    /// `return` before the end of a function.
+    EarlyReturn,
+    /// Mutable references `&mut S` and the functions that take them.
+    MutRefs,
+    /// Raw pointers `*mut S`, `unsafe` reads through them, and `requires valid(..)` clauses.
+    RawPointers,
 }
 
 impl Feature {
-    pub const ALL: [Feature; 17] = [
+    pub const ALL: [Feature; 22] = [
         Feature::Structs,
         Feature::NestedStructs,
         Feature::Calls,
@@ -64,6 +74,11 @@ impl Feature {
         Feature::Options,
         Feature::Vectors,
         Feature::Tensors,
+        Feature::Loops,
+        Feature::Break,
+        Feature::EarlyReturn,
+        Feature::MutRefs,
+        Feature::RawPointers,
     ];
 
     pub fn name(self) -> &'static str {
@@ -85,6 +100,11 @@ impl Feature {
             Feature::Options => "options",
             Feature::Vectors => "vectors",
             Feature::Tensors => "tensors",
+            Feature::Loops => "loops",
+            Feature::Break => "break",
+            Feature::EarlyReturn => "early_return",
+            Feature::MutRefs => "mut_refs",
+            Feature::RawPointers => "raw_pointers",
         }
     }
 
@@ -100,6 +120,15 @@ impl Feature {
             Feature::Refs => &[Feature::Structs],
             Feature::Methods => &[Feature::Structs, Feature::Calls],
             Feature::BorrowClauses => &[Feature::Structs, Feature::Calls, Feature::Refs],
+            Feature::Break => &[Feature::Loops],
+            Feature::EarlyReturn => &[Feature::Calls, Feature::IfStmt],
+            Feature::MutRefs => &[Feature::Structs, Feature::Calls, Feature::MutAssign],
+            Feature::RawPointers => &[
+                Feature::Structs,
+                Feature::Calls,
+                Feature::Refs,
+                Feature::MutAssign,
+            ],
             _ => &[],
         }
     }

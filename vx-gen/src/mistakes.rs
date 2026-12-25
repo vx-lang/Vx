@@ -196,7 +196,12 @@ fn value_vars(e: &Expr, out: &mut BTreeSet<usize>) {
         Expr::Var(v) => {
             out.insert(*v);
         }
-        Expr::Int(_) | Expr::Bool(_) | Expr::Borrow(_) | Expr::None(_) => {}
+        Expr::Int(_)
+        | Expr::Bool(_)
+        | Expr::Borrow(_)
+        | Expr::BorrowMut(_)
+        | Expr::PtrOf { .. }
+        | Expr::None(_) => {}
         Expr::Field(base, _) => {
             // Only the parts of the base that are not the place itself.
             let mut b = &**base;
@@ -212,9 +217,12 @@ fn value_vars(e: &Expr, out: &mut BTreeSet<usize>) {
             value_vars(a, out);
             value_vars(b, out);
         }
-        Expr::Not(a) | Expr::Some(a, _) | Expr::Splat(a, _) | Expr::Fill(a, _) => {
-            value_vars(a, out)
-        }
+        Expr::Not(a)
+        | Expr::Some(a, _)
+        | Expr::Splat(a, _)
+        | Expr::Fill(a, _)
+        | Expr::PtrRead(a)
+        | Expr::Unsafe(a) => value_vars(a, out),
         Expr::VDiv(a, ..) => value_vars(a, out),
         // Reading an element of a tensor variable does not move it.
         Expr::Lane(base, _) => {
@@ -251,6 +259,11 @@ fn stmt_value_vars(s: &Stmt, out: &mut BTreeSet<usize>) {
             value_vars(cond, out);
             then.iter().chain(els).for_each(|x| stmt_value_vars(x, out));
         }
+        Stmt::While { body, .. } | Stmt::For { body, .. } => {
+            body.iter().for_each(|x| stmt_value_vars(x, out));
+        }
+        Stmt::Return { value } => value_vars(value, out),
+        Stmt::Break => {}
     }
 }
 
@@ -358,6 +371,61 @@ fn false_clause_sites(p: &Program) -> Vec<Site> {
 /// that no statement moves. The mistake then breaks only the rule that a reference must not
 /// outlive its variable.
 fn escape_sites(p: &Program) -> Vec<Site> {
+    fn mut_borrowed(e: &Expr, out: &mut BTreeSet<usize>) {
+        match e {
+            Expr::BorrowMut(v) | Expr::PtrOf { var: v, .. } => {
+                out.insert(*v);
+            }
+            Expr::Field(b, _) | Expr::Not(b) => mut_borrowed(b, out),
+            Expr::Call(_, a) | Expr::StructLit(_, a) => a.iter().for_each(|x| mut_borrowed(x, out)),
+            Expr::Arith(_, a, b) | Expr::Compare(_, a, b) | Expr::Logic(_, a, b) => {
+                mut_borrowed(a, out);
+                mut_borrowed(b, out);
+            }
+            Expr::If(c, a, b)
+            | Expr::Match {
+                scrutinee: c,
+                some: a,
+                none: b,
+                ..
+            } => {
+                mut_borrowed(c, out);
+                mut_borrowed(a, out);
+                mut_borrowed(b, out);
+            }
+            Expr::Some(v, _)
+            | Expr::Splat(v, _)
+            | Expr::Fill(v, _)
+            | Expr::Lane(v, _)
+            | Expr::PtrRead(v)
+            | Expr::Unsafe(v)
+            | Expr::VDiv(v, ..) => mut_borrowed(v, out),
+            Expr::TensorLit(values) => values.iter().for_each(|x| mut_borrowed(x, out)),
+            Expr::VArith(_, a, b) => {
+                mut_borrowed(a, out);
+                mut_borrowed(b, out);
+            }
+            _ => {}
+        }
+    }
+    fn stmt_mut_borrowed(s: &Stmt, out: &mut BTreeSet<usize>) {
+        match s {
+            Stmt::Let { value, .. }
+            | Stmt::Assign { value, .. }
+            | Stmt::Mix { value, .. }
+            | Stmt::SetLane { value, .. } => mut_borrowed(value, out),
+            Stmt::If { cond, then, els } => {
+                mut_borrowed(cond, out);
+                then.iter().for_each(|x| stmt_mut_borrowed(x, out));
+                els.iter().for_each(|x| stmt_mut_borrowed(x, out));
+            }
+            Stmt::While { body, .. } | Stmt::For { body, .. } => {
+                body.iter().for_each(|x| stmt_mut_borrowed(x, out));
+            }
+            Stmt::Return { value } => mut_borrowed(value, out),
+            Stmt::Break => {}
+        }
+    }
     let mut out = Vec::new();
     for (f, def) in p.funcs.iter().enumerate() {
         let Ty::Ref(s) = def.ret else {
@@ -367,6 +435,11 @@ fn escape_sites(p: &Program) -> Vec<Site> {
         def.body
             .iter()
             .for_each(|st| stmt_value_vars(st, &mut moved));
+        let mut mut_borrowed_vars = BTreeSet::new();
+        def.body
+            .iter()
+            .for_each(|st| stmt_mut_borrowed(st, &mut mut_borrowed_vars));
+        mut_borrowed(&def.ret_value, &mut mut_borrowed_vars);
         for st in def
             .body
             .iter()
@@ -378,7 +451,7 @@ fn escape_sites(p: &Program) -> Vec<Site> {
                 ..
             } = st
             {
-                if *t == s {
+                if *t == s && !mut_borrowed_vars.contains(var) {
                     out.push(Site::Clause { f, param: *var });
                 }
             }
@@ -393,6 +466,7 @@ fn add_consume(p: &mut Program, s: usize, method: bool) -> usize {
     p.funcs.push(FnDef {
         params: vec![Ty::Struct(s)],
         ret: Ty::I64,
+        requires: vec![],
         body: vec![],
         ret_value: Expr::Int(0),
         method_of: method.then_some(s),

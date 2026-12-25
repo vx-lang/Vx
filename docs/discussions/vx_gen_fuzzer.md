@@ -66,15 +66,17 @@ does on text [5].
 ### 2. Each program picks its features and its weights
 
 The first decisions turn each feature on or off: structs, methods, references, borrow clauses,
-`Option`, vectors, tensors, and others (`Feature` in `features.rs`). Different programs then
-have very different mixes, so a rare pair of features appears. This is swarm testing [3].
-`--require` forces some features on.
+`Option`, vectors, tensors, loops, `break`, early `return`, `&mut` references, raw pointers
+with `unsafe` reads and `requires`, and others (`Feature` in `features.rs`). Different programs
+then have very different mixes, so a rare pair of features appears. This is swarm testing [3].
+`--require` forces some features on. In target mode, forcing `mut_refs` and `raw_pointers`
+also adds a small pointer-and-mutable-borrow shape that is the form of #5002.
 
 Each program also picks a weight for each expression rule, so that some programs use a few
 rules a lot. A chain of six rare choices, which a uniform choice almost never makes, then
 appears in those programs.
 
-### 3. Each expression is made from its type
+### 3. The generator makes each expression from its type
 
 `expr(want, depth)` in `gen.rs` makes an expression of the type `want`. It offers only the rules
 that can make `want`, and option 0 is always a literal or a variable. A call can add a new
@@ -86,9 +88,11 @@ rules stricter than the rules of Vx, so every program is valid:
 
 | Record | Rule |
 | --- | --- |
-| moved | A moved variable is never used again. A branch that moves a variable counts as a move. |
+| moved | A moved variable is never used again. A branch that moves a variable counts as a move. A variable declared before a loop is not moved inside the loop, because the next pass would use it after the move. |
 | borrowed | A variable that `&` borrowed is never moved again in the function. |
 | where references point | A function returns references only into what its parameters point to. Each function keeps a summary of the parameters that its result points into. The generator writes a borrow clause `!reaches(return, *p)` only when the record shows that it is true. |
+| mutable borrow | A temporary `&mut` call argument lasts only for that call. The generator pins a variable that a stored `&mut` borrows or names. It treats the borrow as persistent, so it refuses a second mutable borrow or a move through it. |
+| raw pointer | The generator makes a raw pointer only from a mutable struct variable or reads one from a pointer field. It writes a read through a raw pointer inside `unsafe`. A function with a raw pointer parameter gets `requires valid(vN, 1i64)`, and the printer puts a call that cannot prove the pointer inside `unsafe`. |
 | bound | Vx has no `%` on vectors and tensors, so each vector or tensor keeps a bound on its lanes. The generator allows an operation only if no lane can overflow. |
 
 Scalars stay small: the printer reduces each `+`, `-` and `*`, as in `((a * b) % 1000003i64)`, and
@@ -120,6 +124,41 @@ generator knows each move and borrow, so it puts each mistake where it breaks ex
 
 When the default code generator declines a program, `vxc` prints the reason, and the report
 counts it. That count is what #4997 asks for.
+
+### 5.1 Assumptions that the new shapes test
+
+Vx checks borrows and moves mostly on the order of the source statements. The following
+assumptions are easy to make in an analysis and become false with loops, early returns,
+`&mut` and raw pointers. vx-gen generates legal programs that break each one.
+
+| Assumption | Legal program shape that breaks it |
+| --- | --- |
+| A statement runs once, in source order | `while` and `for` loops with a fixed number of passes, `break`, and an early `return` in a branch |
+| A borrow ends when the statement that starts it ends | A stored `&mut` local or field, and two calls in a row that each take `&mut` of the same variable |
+| A call result points only into reference arguments | A function that reads through a raw pointer and returns a struct with a reference field (#5002) |
+| A pointer argument does not change the borrows of the result | `unsafe` reads through a `*mut` field, with `requires valid(..)` on the pointer parameter |
+| A checker looks for a move only at the statement that moves the value | A move in a loop body (`E4001`), a move in one branch and a move in the other, and a move after an early return |
+| A field read has the provenance of its base value | A field of a struct literal, a field of a call result, and a field of a `match` binding |
+| A path that breaks the control flow still has the same drop and borrow state | `break` and early `return` with locals that hold references, tensors or structs that need a drop |
+| Method arguments do not change the receiver's variable before the method uses the receiver | A method whose argument mutates or moves the receiver's variable, and a method call used as a field base |
+
+These are also the assumptions that the two code generators can make. The generator stays
+inside the language, and `validate.rs` checks the model before `vxc` sees it. For example, it
+refuses a move of an outer variable inside a loop, a second persistent mutable borrow, a read
+through a pointer outside `unsafe`, and a `requires` call that is neither proven nor inside
+`unsafe`.
+
+### 5.2 Speed comparison
+
+Loops make it possible to write a generated program that runs long enough to measure. A speed
+check must compare a count of the instructions that each code generator executes on the same
+program, not wall-clock time, because a busy machine makes a time comparison noisy. The count
+must come from the compiler or the runtime: `perf` and `valgrind` are not available on every
+test machine. The intended oracle runs the same program with `--run` and
+`--run --legacy-codegen`, first checks that the outputs and exit codes agree, and only then
+compares the counts. A program needs a loop with enough passes and a body that cannot be
+folded away, such as a chain of arithmetic and tensor operations whose value reaches the final
+hash. This is not yet a pass/fail oracle in `oracle.rs`.
 
 ### 6. Keys, the run, and the findings
 

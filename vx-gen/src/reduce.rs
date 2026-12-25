@@ -131,7 +131,13 @@ fn body_mut(p: &mut Program, f: Option<usize>) -> &mut Block {
 fn walk_expr(e: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
     f(e);
     match e {
-        Expr::Int(_) | Expr::Bool(_) | Expr::Var(_) | Expr::Borrow(_) => {}
+        Expr::Int(_)
+        | Expr::Bool(_)
+        | Expr::Var(_)
+        | Expr::Borrow(_)
+        | Expr::BorrowMut(_)
+        | Expr::PtrOf { .. } => {}
+        Expr::PtrRead(b) | Expr::Unsafe(b) => walk_expr(b, f),
         Expr::Field(b, _) | Expr::Not(b) => walk_expr(b, f),
         Expr::Call(_, args) | Expr::StructLit(_, args) => {
             for a in args {
@@ -178,6 +184,11 @@ fn walk_block_exprs(b: &mut Block, f: &mut dyn FnMut(&mut Expr)) {
                 walk_block_exprs(then, f);
                 walk_block_exprs(els, f);
             }
+            Stmt::While { body, .. } | Stmt::For { body, .. } => {
+                walk_block_exprs(body, f);
+            }
+            Stmt::Return { value } => walk_expr(value, f),
+            Stmt::Break => {}
         }
     }
 }
@@ -221,9 +232,13 @@ fn change_nth_expr(p: &mut Program, n: usize, mut change: impl FnMut(&mut Expr) 
 fn walk_blocks(b: &mut Block, f: &mut dyn FnMut(&mut Block)) {
     f(b);
     for s in b.iter_mut() {
-        if let Stmt::If { then, els, .. } = s {
-            walk_blocks(then, f);
-            walk_blocks(els, f);
+        match s {
+            Stmt::If { then, els, .. } => {
+                walk_blocks(then, f);
+                walk_blocks(els, f);
+            }
+            Stmt::While { body, .. } | Stmt::For { body, .. } => walk_blocks(body, f),
+            _ => {}
         }
     }
 }
@@ -257,10 +272,18 @@ fn with_block<T>(
 fn uses_var(p: &Program, fid: Option<usize>, v: usize) -> bool {
     let mut c = p.clone();
     let mut used = false;
-    walk_fn_exprs(&mut c, fid, &mut |e| {
-        if matches!(e, Expr::Var(x) | Expr::Borrow(x) if *x == v) {
-            used = true;
+    walk_fn_exprs(&mut c, fid, &mut |e| match e {
+        Expr::Var(x) | Expr::Borrow(x) | Expr::BorrowMut(x) => {
+            if *x == v {
+                used = true;
+            }
         }
+        Expr::PtrOf { var, .. } => {
+            if *var == v {
+                used = true;
+            }
+        }
+        _ => {}
     });
     let mut assigned = false;
     walk_blocks(body_mut(&mut c, fid), &mut |blk| {
@@ -288,6 +311,15 @@ fn change_stmt(p: &mut Program, fid: Option<usize>, b: usize, i: usize, kind: St
             with_block(p, fid, b, |blk| blk.remove(i));
             // The variable must not be used anywhere else.
             !uses_var(p, fid, var)
+        }
+        (StmtChange::Remove, Stmt::While { counter, .. }) => {
+            with_block(p, fid, b, |blk| blk.remove(i));
+            // The counter stays in scope after the loop, so it must not be used anywhere else.
+            !uses_var(p, fid, counter)
+        }
+        (StmtChange::Remove, Stmt::For { bind, .. }) => {
+            with_block(p, fid, b, |blk| blk.remove(i));
+            !uses_var(p, fid, bind)
         }
         (StmtChange::Remove, _) => {
             with_block(p, fid, b, |blk| blk.remove(i));
@@ -355,7 +387,7 @@ fn inline_call(e: &Expr, funcs: &[FnDef]) -> Option<Expr> {
         return None;
     };
     let def = &funcs[*f];
-    if !def.body.is_empty() {
+    if !def.body.is_empty() || !def.requires.is_empty() {
         return None;
     }
     let mut uses = vec![0usize; def.params.len()];
@@ -363,9 +395,10 @@ fn inline_call(e: &Expr, funcs: &[FnDef]) -> Option<Expr> {
     let mut own_vars = false;
     let mut counted = def.ret_value.clone();
     walk_expr(&mut counted, &mut |x| match x {
-        Expr::Var(v) | Expr::Borrow(v) if *v >= uses.len() => own_vars = true,
+        Expr::Var(v) | Expr::Borrow(v) | Expr::BorrowMut(v) if *v >= uses.len() => own_vars = true,
         Expr::Var(v) => uses[*v] += 1,
-        Expr::Borrow(v) => borrow_uses[*v] += 1,
+        Expr::Borrow(v) | Expr::BorrowMut(v) => borrow_uses[*v] += 1,
+        Expr::PtrOf { .. } | Expr::PtrRead(_) | Expr::Unsafe(_) => own_vars = true,
         Expr::Match { .. } => own_vars = true,
         _ => {}
     });
@@ -404,6 +437,16 @@ fn substitute(e: &Expr, args: &[Expr]) -> Expr {
             Expr::Var(a) => Expr::Borrow(a),
             _ => unreachable!("inline_call checks that a borrowed parameter gets a variable"),
         },
+        Expr::BorrowMut(v) => match args[*v] {
+            Expr::Var(a) => Expr::BorrowMut(a),
+            _ => unreachable!("inline_call rejects mutable reference substitution"),
+        },
+        Expr::PtrOf { var, s } => match args[*var] {
+            Expr::Var(a) => Expr::PtrOf { var: a, s: *s },
+            _ => unreachable!("inline_call rejects raw pointer substitution"),
+        },
+        Expr::PtrRead(a) => Expr::PtrRead(sub(a)),
+        Expr::Unsafe(a) => Expr::Unsafe(sub(a)),
         Expr::Int(_) | Expr::Bool(_) => e.clone(),
         Expr::Field(b, i) => Expr::Field(sub(b), *i),
         Expr::Not(b) => Expr::Not(sub(b)),
@@ -475,15 +518,24 @@ fn remove_param(p: &Program, f: usize, param: usize) -> Option<Program> {
     c.funcs[f].not_reaches.iter_mut().for_each(shift);
     c.funcs[f].ret_from.retain(|v| *v != param);
     c.funcs[f].ret_from.iter_mut().for_each(shift);
+    c.funcs[f].requires.retain(|v| *v != param);
+    c.funcs[f].requires.iter_mut().for_each(shift);
     walk_fn_exprs(&mut c, Some(f), &mut |e| match e {
-        Expr::Var(v) | Expr::Borrow(v) | Expr::Match { bind: v, .. } => shift(v),
+        Expr::Var(v) | Expr::Borrow(v) | Expr::BorrowMut(v) | Expr::Match { bind: v, .. } => {
+            shift(v)
+        }
+        Expr::PtrOf { var, .. } => shift(var),
         _ => {}
     });
     walk_blocks(&mut c.funcs[f].body, &mut |blk| {
         for s in blk.iter_mut() {
-            if let Stmt::Let { var, .. } | Stmt::Assign { var, .. } | Stmt::SetLane { var, .. } = s
-            {
-                shift(var);
+            match s {
+                Stmt::Let { var, .. } | Stmt::Assign { var, .. } | Stmt::SetLane { var, .. } => {
+                    shift(var)
+                }
+                Stmt::While { counter, .. } => shift(counter),
+                Stmt::For { bind, .. } => shift(bind),
+                _ => {}
             }
         }
     });
@@ -530,7 +582,7 @@ fn remove_struct(p: &Program, st: usize) -> Option<Program> {
         named |= ty.named_struct() == Some(st);
     });
     walk_program_exprs(&mut c, &mut |e| {
-        named |= matches!(e, Expr::StructLit(s, _) if *s == st);
+        named |= matches!(e, Expr::StructLit(s, _) | Expr::PtrOf { s, .. } if *s == st);
     });
     if named {
         return None;
@@ -548,7 +600,7 @@ fn remove_struct(p: &Program, st: usize) -> Option<Program> {
         def.method_of.iter_mut().for_each(shift);
     }
     walk_program_exprs(&mut c, &mut |e| {
-        if let Expr::StructLit(s, _) = e {
+        if let Expr::StructLit(s, _) | Expr::PtrOf { s, .. } = e {
             shift(s);
         }
     });
@@ -567,6 +619,7 @@ mod tests {
             body,
             ret_value,
             method_of: None,
+            requires: vec![],
             not_reaches: vec![],
             ret_from: vec![],
         }

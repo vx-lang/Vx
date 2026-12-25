@@ -58,6 +58,8 @@ pub fn ty_name(ty: Ty) -> String {
         Ty::Bool => "bool".to_string(),
         Ty::Struct(s) => format!("S{s}"),
         Ty::Ref(s) => format!("&S{s}"),
+        Ty::MutRef(s) => format!("&mut S{s}"),
+        Ty::Ptr(s) => format!("*mut S{s}"),
         Ty::Option(_) => format!("Option<{}>", ty_name(ty.inner().expect("an Option"))),
         Ty::Vector(n) => format!("<{n} x i64>"),
         Ty::Tensor(n) => format!("Tensor<i64, [{n}]>"),
@@ -82,9 +84,12 @@ fn function(out: &mut String, p: &Program, f: usize, indent: usize) {
         params.join(", "),
         ty_name(def.ret)
     ));
-    if def.not_reaches.is_empty() {
+    if def.requires.is_empty() && def.not_reaches.is_empty() {
         out.push_str(" {\n");
     } else {
+        for i in &def.requires {
+            out.push_str(&format!("\n{pad}requires valid({}, 1i64)", pr.var(*i)));
+        }
         for v in &def.not_reaches {
             out.push_str(&format!("\n{pad}ensures !reaches(return, *{})", pr.var(*v)));
         }
@@ -168,6 +173,39 @@ impl Printer<'_> {
                 };
                 out.push_str(&format!("{pad}h = mix(h, {v});\n"));
             }
+            Stmt::While {
+                counter,
+                limit,
+                body,
+            } => {
+                out.push_str(&format!(
+                    "{pad}let mut {}: i64 = 0i64;\n",
+                    self.var(*counter)
+                ));
+                out.push_str(&format!(
+                    "{pad}while {} < {limit}i64 {{\n",
+                    self.var(*counter)
+                ));
+                self.block(out, body, indent + 1);
+                out.push_str(&format!(
+                    "{pad}    {} = {} + 1i64;\n",
+                    self.var(*counter),
+                    self.var(*counter)
+                ));
+                out.push_str(&format!("{pad}}}\n"));
+            }
+            Stmt::For { bind, lo, hi, body } => {
+                out.push_str(&format!(
+                    "{pad}for {} in {lo}i64..{hi}i64 {{\n",
+                    self.var(*bind)
+                ));
+                self.block(out, body, indent + 1);
+                out.push_str(&format!("{pad}}}\n"));
+            }
+            Stmt::Break => out.push_str(&format!("{pad}break;\n")),
+            Stmt::Return { value } => {
+                out.push_str(&format!("{pad}return {};\n", self.expr(value)));
+            }
         }
     }
 
@@ -178,6 +216,10 @@ impl Printer<'_> {
             Expr::Bool(b) => b.to_string(),
             Expr::Var(v) => self.var(*v),
             Expr::Borrow(v) => format!("&{}", self.var(*v)),
+            Expr::BorrowMut(v) => format!("&mut {}", self.var(*v)),
+            Expr::PtrOf { var, s } => {
+                format!("(&mut {}) as *mut S{s}", self.var(*var))
+            }
             Expr::Field(base, i) => format!("{}.x{i}", self.receiver(base)),
             Expr::Call(f, args) => {
                 let printed: Vec<String> = args.iter().map(|a| self.expr(a)).collect();
@@ -272,6 +314,8 @@ impl Printer<'_> {
                     self.expr(none)
                 )
             }
+            Expr::PtrRead(base) => format!("{}[0]", self.receiver(base)),
+            Expr::Unsafe(inner) => format!("unsafe {{ {} }}", self.expr(inner)),
         }
     }
 

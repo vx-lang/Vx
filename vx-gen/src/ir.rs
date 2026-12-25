@@ -11,6 +11,10 @@ pub enum Ty {
     Struct(usize),
     /// A shared reference to the struct with this index: `&S2`.
     Ref(usize),
+    /// A mutable reference to the struct with this index: `&mut S2`.
+    MutRef(usize),
+    /// A raw pointer to the struct with this index: `*mut S2`.
+    Ptr(usize),
     /// `Option<T>` of a type that is not itself an `Option`.
     Option(OptionOf),
     /// A vector of `i64` with this many lanes: `<4 x i64>`. A vector is copied, not moved.
@@ -38,8 +42,8 @@ impl Ty {
             Ty::Bool => OptionOf::Bool,
             Ty::Struct(s) => OptionOf::Struct(s),
             Ty::Ref(s) => OptionOf::Ref(s),
-            Ty::Option(_) | Ty::Vector(_) | Ty::Tensor(_) => {
-                panic!("the model has no Option of an Option, a vector or a tensor")
+            Ty::Option(_) | Ty::Vector(_) | Ty::Tensor(_) | Ty::MutRef(_) | Ty::Ptr(_) => {
+                panic!("the model has no Option of an Option, a vector, a tensor, a mutable reference or a raw pointer")
             }
         })
     }
@@ -59,7 +63,10 @@ impl Ty {
 
     /// A value of this type is copied, not moved, when it is read.
     pub fn is_copy(self) -> bool {
-        matches!(self, Ty::I64 | Ty::Bool | Ty::Ref(_) | Ty::Vector(_))
+        matches!(
+            self,
+            Ty::I64 | Ty::Bool | Ty::Ref(_) | Ty::Ptr(_) | Ty::Vector(_)
+        )
     }
 
     /// The number of lanes of a vector, or of elements of a tensor.
@@ -73,7 +80,7 @@ impl Ty {
     /// The struct that this type names, if any: `S2`, `&S2`, `Option<S2>` and `Option<&S2>`.
     pub fn named_struct(self) -> Option<usize> {
         match self {
-            Ty::Struct(s) | Ty::Ref(s) => Some(s),
+            Ty::Struct(s) | Ty::Ref(s) | Ty::MutRef(s) | Ty::Ptr(s) => Some(s),
             Ty::Option(_) => self.inner().and_then(Ty::named_struct),
             Ty::I64 | Ty::Bool | Ty::Vector(_) | Ty::Tensor(_) => None,
         }
@@ -84,6 +91,8 @@ impl Ty {
         match self {
             Ty::Struct(s) => Ty::Struct(f(s)),
             Ty::Ref(s) => Ty::Ref(f(s)),
+            Ty::MutRef(s) => Ty::MutRef(f(s)),
+            Ty::Ptr(s) => Ty::Ptr(f(s)),
             Ty::Option(_) => Ty::option(self.inner().expect("an Option").map_struct(f)),
             Ty::I64 | Ty::Bool | Ty::Vector(_) | Ty::Tensor(_) => self,
         }
@@ -100,6 +109,8 @@ pub struct FnDef {
     /// The parameters are the variables `0..params.len()` of the function.
     pub params: Vec<Ty>,
     pub ret: Ty,
+    /// Parameters that must hold a valid pointer for length 1: `requires valid(vP, 1i64)`.
+    pub requires: Vec<usize>,
     pub body: Block,
     pub ret_value: Expr,
     /// When set, the function is a method of this struct, and parameter 0 is `self`. Its type
@@ -132,7 +143,7 @@ impl Program {
             Ty::Tensor(_) => true,
             Ty::Struct(s) => self.structs[s].fields.iter().any(|f| self.needs_drop(*f)),
             Ty::Option(_) => self.needs_drop(ty.inner().expect("an Option")),
-            Ty::I64 | Ty::Bool | Ty::Ref(_) | Ty::Vector(_) => false,
+            Ty::I64 | Ty::Bool | Ty::Ref(_) | Ty::MutRef(_) | Ty::Ptr(_) | Ty::Vector(_) => false,
         }
     }
 }
@@ -169,6 +180,25 @@ pub enum Stmt {
         value: Expr,
         ty: Ty,
     },
+    /// `let mut v{counter}: i64 = 0i64; while v{counter} < {limit}i64 { body; ... }`.
+    While {
+        counter: usize,
+        limit: i64,
+        body: Block,
+    },
+    /// `for v{bind} in {lo}i64..{hi}i64 { body }`.
+    For {
+        bind: usize,
+        lo: i64,
+        hi: i64,
+        body: Block,
+    },
+    /// `break;` in a loop.
+    Break,
+    /// `return value;` in a function other than `main`.
+    Return {
+        value: Expr,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -201,6 +231,13 @@ pub enum Expr {
     Var(usize),
     /// `&v`: a shared reference to a struct variable.
     Borrow(usize),
+    /// `&mut v`: a mutable reference to a mutable struct variable.
+    BorrowMut(usize),
+    /// `(&mut v) as *mut S1`: a raw pointer to a mutable struct variable.
+    PtrOf {
+        var: usize,
+        s: usize,
+    },
     /// A field of a struct value, or of the struct that a reference points to. The base is a
     /// variable, a call, a struct literal or another field. A field that is not copied (a
     /// struct or an `Option`) is read only from a call or a literal, which no variable owns.
@@ -243,6 +280,10 @@ pub enum Expr {
     /// `a / splat(k)` or `a / Tensor<i64, [n]>::fill(k)`, of the given type. `k` is not 0 and
     /// not -1, so the division never stops the program.
     VDiv(Box<Expr>, i64, Ty),
+    /// `p[0]`: a read through a raw pointer. Only valid inside `unsafe`.
+    PtrRead(Box<Expr>),
+    /// `unsafe { expr }`.
+    Unsafe(Box<Expr>),
 }
 
 impl Expr {
@@ -257,6 +298,7 @@ impl Expr {
             | Expr::Match {
                 some: a, none: b, ..
             } => a.has_own_type() && b.has_own_type(),
+            Expr::Unsafe(inner) | Expr::PtrRead(inner) => inner.has_own_type(),
             _ => true,
         }
     }
