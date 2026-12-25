@@ -1753,9 +1753,10 @@ impl<'a> TypeChecker<'a> {
     /// The callee can change the memory behind the argument `name`, but not the argument: the
     /// facts about `name` end, and its pointer value stays.
     fn neutralize_facts_behind(&mut self, name: &str) {
-        let value = self.pointer_facts.entry_of(&self.pointer_var(name));
+        let var = self.pointer_var(name);
+        let value = self.pointer_facts.entry_of(&var);
         self.neutralize_facts_mentioning(name);
-        self.note_pointer_value(name, value);
+        self.note_pointer_value(var, value);
     }
 
     /// A write through a raw pointer can change an element of any tensor or `Vec`, because

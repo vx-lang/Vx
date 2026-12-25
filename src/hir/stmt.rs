@@ -1050,7 +1050,7 @@ impl<'a> TypeChecker<'a> {
         let declared = self.local_of_binder(local, name, crate::syntax::LocalKind::Let);
         self.declared_vars.push((name.clone(), *span, declared));
         self.declared_names.insert(name.clone());
-        if *_is_mut {
+        if *_is_mut && !self.task_copies.contains_key(&declared) {
             self.declared_mut_vars.push((name.clone(), *span, declared));
         }
 
@@ -1271,7 +1271,7 @@ impl<'a> TypeChecker<'a> {
         } else {
             self.borrow.foreign_views.remove(name);
             if !self.speculating {
-                self.drops_note_owner(name.as_ref(), &binding_ty, *_is_mut);
+                self.drops_note_owner(name.as_ref(), declared, &binding_ty, *_is_mut);
             }
         }
         // `let r = if c { a } else { b }` holds what `a` and `b` hold.
@@ -1321,9 +1321,12 @@ impl<'a> TypeChecker<'a> {
         // from an earlier check of a loop body, so it ends here, after the value read the facts.
         self.set_mutable(name.as_ref(), *_is_mut);
         let pointer = self.pointer_value_for(name.as_ref(), expr);
-        let var = self.pointer_var(name.as_ref());
+        let var = crate::hir::prover::Var {
+            name: name.clone(),
+            local: Some(declared),
+        };
         self.pointer_facts.forget_var(&var);
-        self.note_pointer_value(name.as_ref(), pointer);
+        self.note_pointer_value(var, pointer);
         self.pointer_facts_name_the_result(name.as_ref(), expr);
         self.pointer_facts_note_an_owner(name.as_ref(), expr);
         // `raw::extent(t)` folds to its literal element count first: the prover cannot
@@ -1938,7 +1941,7 @@ impl<'a> TypeChecker<'a> {
         let defers_consume = consume
             && match &**iterable {
                 Expr::Identifier(id) => matches!(
-                    self.lookup(id.name.as_ref()).map(|(t, _)| t),
+                    self.lookup_local(id).map(|(t, _)| t),
                     Some(Type::GenericInstance(..)) | Some(Type::Struct(..))
                 ),
                 _ => false,
@@ -2138,7 +2141,10 @@ impl<'a> TypeChecker<'a> {
         // prove false things. The facts sit above `prev_constraints_len`, so the
         // truncation below drops them at loop exit with the invariants.
         // A pointer fact about this local can stay from an earlier check of an outer loop body.
-        let var = self.pointer_var(iter);
+        let var = crate::hir::prover::Var {
+            name: iter.as_str().into(),
+            local: Some(local),
+        };
         self.pointer_facts.forget_var(&var);
         // Only facts the prover can lower are recorded; an unlowerable bound
         // (a call) would make every later proof in the function warn.
@@ -3964,7 +3970,8 @@ impl<'a> TypeChecker<'a> {
             self.keep_call_result_ensures(&name, &value);
         }
         if let Expr::Identifier(id) = lhs {
-            self.note_pointer_value(id.name.as_ref(), pointer);
+            let var = self.pointer_var_of(id);
+            self.note_pointer_value(var, pointer);
         }
         // The old value of a type with a drop is dropped, which can free memory.
         if !self.drops_glue(&lhs_ty).is_empty() {
@@ -7539,6 +7546,89 @@ fn main() -> i32 { return f(9); }";
         assert_eq!(checker.const_value_of("n"), None);
     }
 
+    /// A checker with `let n : i32 = ..; let n : i64 = ..;` in one scope, inside a scope with
+    /// `let m : bool`. It gives the locals of the two `n` and the local of `m`.
+    fn a_checker_with_a_hidden_n<'a>(
+        env: &'a GlobalAstEnv<'a>,
+        worker: &'a mut crate::session::LocalWorkerState,
+    ) -> (
+        TypeChecker<'a>,
+        crate::syntax::LocalId,
+        crate::syntax::LocalId,
+        crate::syntax::LocalId,
+    ) {
+        let mut checker = TypeChecker::new(env, worker);
+        let current = crate::syntax::types::Topology::Current;
+        checker.push_scope();
+        let m = checker.new_local("m", crate::syntax::LocalKind::Let);
+        let outer = checker.scopes.len() - 1;
+        Rc::make_mut(&mut checker.scopes[outer]).insert(
+            "m".into(),
+            crate::hir::env::ScopeVar {
+                ty: (Type::Scalar(ElementType::Bool), current.clone()),
+                local: m,
+                hides: Vec::new(),
+            },
+        );
+        checker.push_scope();
+        let first = checker.new_local("n", crate::syntax::LocalKind::Let);
+        let second = checker.new_local("n", crate::syntax::LocalKind::Let);
+        let inner = checker.scopes.len() - 1;
+        Rc::make_mut(&mut checker.scopes[inner]).insert(
+            "n".into(),
+            crate::hir::env::ScopeVar {
+                ty: (Type::Scalar(ElementType::I64), current.clone()),
+                local: second,
+                hides: vec![(first, (Type::Scalar(ElementType::I32), current))],
+            },
+        );
+        (checker, first, second, m)
+    }
+
+    fn use_of(name: &str, local: Option<crate::syntax::LocalId>) -> IdentifierExpr {
+        IdentifierExpr {
+            local,
+            name: name.into(),
+            span: Span::default(),
+        }
+    }
+
+    /// A use with a local finds that local, also the hidden `n`. A use with no local finds the
+    /// nearest variable of its name.
+    #[test]
+    fn a_use_finds_the_variable_of_its_local() {
+        let env = GlobalAstEnv::build(&[]);
+        let mut worker = crate::session::LocalWorkerState::new(std::sync::Arc::new(
+            crate::session::GlobalSession::new(1),
+        ));
+        let (checker, first, second, m) = a_checker_with_a_hidden_n(&env, &mut worker);
+        let type_of = |id: IdentifierExpr| checker.lookup_local(&id).map(|(t, _)| t.clone());
+        let i32_type = Some(Type::Scalar(ElementType::I32));
+        let i64_type = Some(Type::Scalar(ElementType::I64));
+        assert_eq!(type_of(use_of("n", Some(first))), i32_type);
+        assert_eq!(type_of(use_of("n", Some(second))), i64_type);
+        assert_eq!(type_of(use_of("n", None)), i64_type);
+        assert_eq!(
+            type_of(use_of("m", Some(m))),
+            Some(Type::Scalar(ElementType::Bool))
+        );
+        assert_eq!(type_of(use_of("k", None)), None);
+        assert_eq!(checker.local_of_use(&use_of("n", Some(first))), Some(first));
+        assert_eq!(checker.local_of_use(&use_of("n", None)), Some(second));
+    }
+
+    /// A use of `n` that holds the local of `m` names a local that no scope declares as `n`.
+    #[test]
+    #[should_panic(expected = "which no open scope declares")]
+    fn a_use_with_a_local_that_no_scope_declares_stops_the_compiler() {
+        let env = GlobalAstEnv::build(&[]);
+        let mut worker = crate::session::LocalWorkerState::new(std::sync::Arc::new(
+            crate::session::GlobalSession::new(1),
+        ));
+        let (checker, _, _, m) = a_checker_with_a_hidden_n(&env, &mut worker);
+        let _ = checker.lookup_local(&use_of("n", Some(m)));
+    }
+
     /// `let n = 5; let n = 6;` in one scope. The name reads the second `n`. A use that holds the
     /// ID of the first `n`, as the compiler writes for a hidden variable, reads 5.
     #[test]
@@ -7560,7 +7650,13 @@ fn main() -> i32 { return f(9); }";
                     crate::syntax::types::Topology::Current,
                 ),
                 local: second,
-                hides: vec![(first, Type::Scalar(ElementType::I32))],
+                hides: vec![(
+                    first,
+                    (
+                        Type::Scalar(ElementType::I32),
+                        crate::syntax::types::Topology::Current,
+                    ),
+                )],
             },
         );
         let values = checker.consteval.scope_values_mut(scope);

@@ -1260,10 +1260,7 @@ impl<'a> TypeChecker<'a> {
         match (e, crate::hir::prover::without_borrow(e)) {
             (Expr::Borrow(_), Expr::Dereference(d)) => match d.expr.as_ref() {
                 Expr::Identifier(id)
-                    if matches!(
-                        self.lookup(id.name.as_ref()),
-                        Some((Type::Borrow { .. }, _))
-                    ) =>
+                    if matches!(self.lookup_local(id), Some((Type::Borrow { .. }, _))) =>
                 {
                     &d.expr
                 }
@@ -6256,7 +6253,7 @@ impl<'a> TypeChecker<'a> {
     /// variable that holds a function is refused: the code generators call `f` by its name.
     fn check_map_function(&mut self, arg: &mut Expr, el: &ElementType) -> ElementType {
         let named = match &*arg {
-            Expr::Identifier(id) if self.lookup(&id.name).is_none() => Some(id.name.clone()),
+            Expr::Identifier(id) if self.lookup_local(id).is_none() => Some(id.name.clone()),
             _ => None,
         };
         let arg_ty = self.check_expr_type(arg);

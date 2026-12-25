@@ -890,16 +890,24 @@ pub(crate) struct UnrollCandidate {
 pub(crate) struct ScopeVar {
     pub(crate) ty: (Type, Topology),
     pub(crate) local: crate::syntax::LocalId,
-    /// Each earlier variable of this name and scope, which this one hides, with its type. Its
-    /// facts end with the scope, as the facts of this variable do.
-    pub(crate) hides: Vec<(crate::syntax::LocalId, Type)>,
+    /// Each earlier variable of this name and scope, which this one hides, with its type and
+    /// topology. Its facts end with the scope, as the facts of this variable do.
+    pub(crate) hides: Vec<(crate::syntax::LocalId, (Type, Topology))>,
 }
 
 impl ScopeVar {
     /// Each local of this name in the scope with its type: the hidden ones, then this one.
     pub(crate) fn locals(&self) -> impl Iterator<Item = (crate::syntax::LocalId, &Type)> {
-        let hidden = self.hides.iter().map(|(l, t)| (*l, t));
+        let hidden = self.hides.iter().map(|(l, t)| (*l, &t.0));
         hidden.chain([(self.local, &self.ty.0)])
+    }
+
+    /// The type and topology of the local `l`, when `l` is this variable or one that it hides.
+    pub(crate) fn of_local(&self, l: crate::syntax::LocalId) -> Option<&(Type, Topology)> {
+        if self.local == l {
+            return Some(&self.ty);
+        }
+        self.hides.iter().find(|(h, _)| *h == l).map(|(_, t)| t)
     }
 }
 
@@ -1073,6 +1081,10 @@ pub struct TypeChecker<'a> {
     /// The locals the current function changes: assigns, borrows `&mut`, or calls a
     /// `&mut self` method on.
     pub(crate) changed_vars: std::collections::HashSet<crate::syntax::LocalId>,
+    /// For each variable that a task moves, the task's own copy and the variable that it copies.
+    /// The copy gets no W1004, and a change of the copy is a change of that variable.
+    pub(crate) task_copies:
+        std::collections::HashMap<crate::syntax::LocalId, crate::syntax::LocalId>,
     /// One frame for each call being checked: the variables that the call can change. Their
     /// prover facts end after the call, because its `requires` is proved before it runs.
     /// `true` marks a variable whose pointer value stays: only the memory behind it changes.
@@ -1250,6 +1262,7 @@ impl<'a> TypeChecker<'a> {
             literal_typed_lets: vec![Rc::default()],
             string_literal_lets: vec![Rc::default()],
             changed_vars: std::collections::HashSet::new(),
+            task_copies: std::collections::HashMap::new(),
             fact_change_frames: Vec::new(),
             references_from_raw_pointers: std::collections::HashSet::new(),
             old_values: crate::hir::check::old_values::OldValues::default(),
@@ -1659,6 +1672,15 @@ impl<'a> TypeChecker<'a> {
         (self.local_of(name) == Some(local)).then_some(name)
     }
 
+    /// The variable that `local` copies when `local` is a task's copy of a moved variable, or
+    /// `local` itself. It follows each copy back to the variable that the program declares.
+    pub(crate) fn copied_local(&self, mut local: crate::syntax::LocalId) -> crate::syntax::LocalId {
+        while let Some(&outer) = self.task_copies.get(&local) {
+            local = outer;
+        }
+        local
+    }
+
     /// Record that the code changes the variable `name`. A name that is not a local is not
     /// recorded.
     pub(crate) fn note_changed(&mut self, name: &str) {
@@ -1671,6 +1693,34 @@ impl<'a> TypeChecker<'a> {
     /// `None` when no scope here has that local. A name with no ID is the nearest of its name.
     pub(crate) fn type_of_local(&self, id: &IdentifierExpr) -> Option<&Type> {
         type_of_local_in(&self.scopes, id)
+    }
+
+    /// The type and topology of the variable that the use `id` names. A use with a local finds
+    /// the variable with that local, also when a nearer variable of its name hides it. A use with
+    /// no local finds the nearest variable of its name. `None` when no scope has the name.
+    ///
+    /// A use with a local that no open scope declares is a bug in the pass that made the use, so
+    /// this stops the compiler.
+    pub(crate) fn lookup_local(&self, id: &IdentifierExpr) -> Option<&(Type, Topology)> {
+        let Some(l) = id.local else {
+            return self.lookup(id.name.as_ref());
+        };
+        let found = (self.scopes.iter().rev()).find_map(|s| s.get(&id.name)?.of_local(l));
+        assert!(
+            found.is_some(),
+            "the use of `{}` names local {l:?}, which no open scope declares",
+            id.name
+        );
+        found
+    }
+
+    /// The local that the use `id` names: its own local, or the nearest variable of its name
+    /// for a use with no local. It asserts as `lookup_local` does.
+    pub(crate) fn local_of_use(&self, id: &IdentifierExpr) -> Option<crate::syntax::LocalId> {
+        match id.local {
+            Some(l) => self.lookup_local(id).map(|_| l),
+            None => self.local_of(id.name.as_ref()),
+        }
     }
 
     /// Whether `fact` names a local that a nearer variable of its name hides here.
@@ -1757,7 +1807,7 @@ impl<'a> TypeChecker<'a> {
         if let Some(old) = self.scopes.last().and_then(|s| s.get(name.as_str())) {
             hides = old.hides.clone();
             if old.local != local {
-                hides.push((old.local, old.ty.0.clone()));
+                hides.push((old.local, old.ty.clone()));
             }
         }
         self.note_placed_local(&ty, local);
@@ -2972,6 +3022,7 @@ impl<'a> TypeChecker<'a> {
         let prev_declared_mut_vars = std::mem::take(&mut self.declared_mut_vars);
         self.assert_scope_tables_in_step();
         let prev_changed_vars = std::mem::take(&mut self.changed_vars);
+        let prev_task_copies = std::mem::take(&mut self.task_copies);
         // The same for `unsafe`: a generic body is checked at the call that needs it, which may
         // be inside the caller's `unsafe` block, but the body is not inside that block.
         let prev_in_unsafe = std::mem::take(&mut self.in_unsafe_block);
@@ -3083,10 +3134,12 @@ impl<'a> TypeChecker<'a> {
         let prev_drops = std::mem::take(&mut self.borrow.drops);
         // The extent names of a caller do not reach the body of a function that it calls.
         let prev_extent_homes = std::mem::take(&mut self.extent_homes);
+        let mut param_locals = Vec::new();
         for (i, (name, ty)) in func.params.iter().enumerate() {
             let local = func
                 .param_local(i)
                 .expect("the locals of the function are numbered");
+            param_locals.push(local);
             self.insert_local(name.to_string(), ty.clone(), local);
             // A token that the caller passes must be waited by the function.
             self.note_token_let(name, func.span);
@@ -3113,7 +3166,7 @@ impl<'a> TypeChecker<'a> {
         }
         let outer_invariant_goals = self.start_invariant_proofs(func);
         let outer_secret_reads = std::mem::take(&mut self.secret_reads);
-        self.start_pointer_facts(func);
+        self.start_pointer_facts(func, &param_locals);
         self.give_consts_their_values_in_the_contracts(&func.params);
 
         // Pre-scan: gather the value contracts the consumer's asserts impose, so a
@@ -3124,10 +3177,8 @@ impl<'a> TypeChecker<'a> {
             Self::collect_assert_contracts(&func.body, &mut self.seam.contracts);
         }
 
-        let owned_params = func
-            .params
-            .iter()
-            .map(|(n, t)| (n.to_string(), t.clone()))
+        let owned_params = (func.params.iter().zip(param_locals))
+            .map(|((n, t), local)| (n.to_string(), t.clone(), local))
             .collect();
         self.drops_enter_function(owned_params, &func.body);
         // A comptime function with parameters folds at each call, where they have values, so
@@ -3234,13 +3285,18 @@ impl<'a> TypeChecker<'a> {
         // instance of a generic function is skipped: `it.next()` changes `it` for some types
         // and not for a reference, so the `mut` may be needed by another instance.
         let is_instance = self.mono.being_checked.contains(&func.name);
+        let changed: std::collections::HashSet<crate::syntax::LocalId> = self
+            .changed_vars
+            .iter()
+            .map(|&l| self.copied_local(l))
+            .collect();
         for (var_name, var_span, local) in std::mem::take(&mut self.declared_mut_vars) {
             let name_str: &str = var_name.as_ref();
             if !self.speculating
                 && !is_instance
                 && !name_str.starts_with(['_', '$'])
                 && self.used_vars.contains(&local)
-                && !(self.changed_vars.iter()).any(|l| self.locals[l.0 as usize].name == var_name)
+                && !changed.contains(&local)
             {
                 self.errors.warn(
                     crate::diagnostic::DiagnosticCode::W1004,
@@ -3367,6 +3423,7 @@ impl<'a> TypeChecker<'a> {
         self.declared_vars = prev_declared_vars;
         self.declared_mut_vars = prev_declared_mut_vars;
         self.changed_vars = prev_changed_vars;
+        self.task_copies = prev_task_copies;
         self.tasks.exit_function(prev_tasks);
         self.in_unsafe_block = prev_in_unsafe;
         self.in_unsafe_fn = prev_in_unsafe_fn;

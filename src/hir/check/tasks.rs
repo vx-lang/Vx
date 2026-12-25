@@ -1330,6 +1330,7 @@ impl TypeChecker<'_> {
                 if let Some(outer) = outer {
                     let ret = tb.ret.as_deref_mut();
                     crate::syntax::locals::move_uses(&mut tb.stmts, ret, outer, local);
+                    self.task_copies.insert(local, outer);
                 }
                 moves.push(Statement::LetDecl(LetDeclStmt {
                     local: Some(local),
