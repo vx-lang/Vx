@@ -66,6 +66,22 @@ fn through_a_local_reference() -> void {
   return;
 }
 
+fn through_two_references(rr : &mut &mut Tensor<f32, [4], Memory::W>) -> void {
+  // CHECK: Error[E6003] at {{.*}}.vx:[[@LINE+1]]:3: assigning through a reference
+  **rr = on_gpu(1.0);
+  return;
+}
+
+fn pick(x : &mut Tensor<f32, [4], Memory::W>) -> &mut Tensor<f32, [4], Memory::W> {
+  return x;
+}
+
+fn through_a_call(x : &mut Tensor<f32, [4], Memory::W>) -> void {
+  // CHECK: Error[E6003] at {{.*}}.vx:[[@LINE+1]]:3: assigning through a reference
+  *pick(x) = on_gpu(1.0);
+  return;
+}
+
 pub fn through_a_topology_placement(x : &mut Tensor<f32, [4], Topology::Dev>, y : Tensor<f32, [4], Topology::Dev>) -> void {
   // CHECK: Error[E6003] at {{.*}}.vx:[[@LINE+1]]:3: assigning through a reference copies the new values into the tensor it refers to, and CPU cannot write to W.
   *x = y;
@@ -132,6 +148,9 @@ fn main() -> i32 {
   through_a_parameter(&mut d);
   compound_through_a_parameter(&mut d);
   through_a_local_reference();
+  let mut r = &mut d;
+  through_two_references(&mut r);
+  through_a_call(&mut d);
   put(&mut d, on_gpu(2.0));
   let mut c = Tensor<f32, [4]>::fill(1.0);
   put_cpu(&mut c, Tensor<f32, [4]>::fill(2.0));

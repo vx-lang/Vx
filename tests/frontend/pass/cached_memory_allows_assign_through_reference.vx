@@ -10,6 +10,7 @@
 // `Dev` is allowed, as other accesses to `managed: cached` memory are.
 //
 // RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --action emit-mlir -j 2 2>&1 | FileCheck %s --implicit-check-not=Error
 //===----------------------------------------------------------------------===//
 
 Memory CPU_DRAM {
