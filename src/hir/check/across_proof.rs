@@ -953,7 +953,16 @@ impl Proof<'_> {
             Expr::Match(m) => {
                 self.expr(&m.expr);
                 for arm in &m.arms {
+                    // A name of the pattern holds a value of this pass that the proof does not
+                    // know, not a value from outside the loop.
+                    self.scopes.push(HashMap::new());
+                    let mut names = Vec::new();
+                    crate::hir::check::control::pattern_names(&arm.pattern, &mut names);
+                    for name in names {
+                        self.bind(name.as_ref(), Binding::Other);
+                    }
                     self.block(&arm.body);
+                    self.scopes.pop();
                 }
             }
             Expr::UnsafeBlock(b) => {
