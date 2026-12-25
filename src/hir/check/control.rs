@@ -2603,6 +2603,16 @@ impl<'a> TypeChecker<'a> {
                     captured_vars_map.into_iter().collect();
                 captured_vars.sort_by(|a, b| a.0.cmp(&b.0)); // Stable layout
                 self.check_captures_not_broadcasts(&captured_vars, &capture_uses, &b, &e.span);
+                // The captures that the body changes. A variable that the body declares is
+                // another local, also when it has the name of a capture.
+                let changed_captures: std::collections::HashSet<crate::symbol::Symbol> =
+                    (captured_vars.iter())
+                        .filter(|(name, _)| {
+                            self.local_of(name)
+                                .is_some_and(|l| changed_in_body.contains(&l))
+                        })
+                        .map(|(name, _)| name.clone())
+                        .collect();
 
                 // A body that moves a capture can run only once.
                 let moved_capture = captured_vars
@@ -2634,7 +2644,7 @@ impl<'a> TypeChecker<'a> {
                     .filter_map(|(name, ty)| {
                         if self.is_moved(name.as_ref()) {
                             None
-                        } else if changed_in_body.contains(name.as_ref()) {
+                        } else if changed_captures.contains(name) {
                             Some((name.clone(), true))
                         } else if matches!(ty, Type::Tensor(..))
                             || (is_struct_like(ty) && !self.is_copy(ty))
@@ -2647,7 +2657,7 @@ impl<'a> TypeChecker<'a> {
                     .collect();
                 if let Some((changed, _)) = captured_vars
                     .iter()
-                    .find(|(name, _)| changed_in_body.contains(name.as_ref()))
+                    .find(|(name, _)| changed_captures.contains(name))
                 {
                     self.mono
                         .closures_that_change_captures
@@ -2781,7 +2791,7 @@ impl<'a> TypeChecker<'a> {
                         local: None,
                         name: cap_name.clone(),
                         is_mut: !borrows.contains_key(cap_name)
-                            && (changed_in_body.contains(cap_name.as_ref()) || tensor_reference),
+                            && (changed_captures.contains(cap_name) || tensor_reference),
                         ty_ann: Some(cap_ty.clone()),
                         expr: env_access,
                         span: e.span,

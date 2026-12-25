@@ -399,7 +399,7 @@ pub(crate) struct CheckerSnapshot {
     declared_mut_vars: ListSnapshot<(crate::symbol::Symbol, crate::syntax::Span)>,
     literal_typed_lets: Vec<std::rc::Rc<HashSet<String>>>,
     string_literal_lets: Vec<std::rc::Rc<HashMap<String, usize>>>,
-    changed_vars: std::collections::HashSet<String>,
+    changed_vars: std::collections::HashSet<crate::syntax::LocalId>,
     fact_change_frames: Vec<Vec<(String, bool)>>,
     references_from_raw_pointers: std::collections::HashSet<crate::syntax::LocalId>,
     old_values: crate::hir::check::old_values::OldValuesSnapshot,
@@ -969,8 +969,9 @@ mod tests {
         Rc::make_mut(&mut c.string_literal_lets[outer]).insert("s".into(), 2);
         insert_shared(&mut c.borrow.mutable_vars[outer], "outer");
         insert_shared(&mut c.borrow.bound_behind_ref[outer], "outer");
+        let outer_local = c.local_of("outer").expect("declared above");
         c.borrow.loop_exits.push(LoopExits {
-            changed_before: Rc::new(["outer".to_string()].into_iter().collect()),
+            changed_before: Rc::new([outer_local].into_iter().collect()),
             ..Default::default()
         });
         // The scope of the loop body.
@@ -1036,8 +1037,8 @@ mod tests {
         assert_eq!(c.text_len(&name("s")), Some(2), "the outer `s` again");
         // It changes a set of the outer scope, which the snapshots keep as it was.
         insert_shared(&mut c.borrow.mutable_vars[outer], "second");
-        Rc::make_mut(&mut c.borrow.loop_exits[0].changed_before).insert("second".into());
         let second = c.new_local("second", crate::syntax::LocalKind::Let);
+        Rc::make_mut(&mut c.borrow.loop_exits[0].changed_before).insert(second);
         Rc::make_mut(&mut c.scopes[outer]).insert(
             "second".into(),
             crate::hir::env::ScopeVar {
@@ -1050,9 +1051,7 @@ mod tests {
         insert(&mut c, "s", i32_ty.clone());
         Rc::make_mut(&mut c.string_literal_lets[inner]).insert("s".into(), 9);
         assert!(!before.borrow.mutable_vars[outer].contains("second"));
-        assert!(!before.borrow.loop_exits[0]
-            .changed_before
-            .contains("second"));
+        assert!(!before.borrow.loop_exits[0].changed_before.contains(&second));
         assert!(!before.scopes[outer].contains_key("second"));
 
         // Back to the state after the first pass.
@@ -1061,7 +1060,7 @@ mod tests {
         assert!(!c.scopes[outer].contains_key("second"));
         assert!(c.borrow.mutable_vars[outer].contains("outer"));
         assert!(!c.borrow.mutable_vars[outer].contains("second"));
-        assert!(!c.borrow.loop_exits[0].changed_before.contains("second"));
+        assert!(!c.borrow.loop_exits[0].changed_before.contains(&second));
         assert!(c.borrow.moved_vars[inner].contains("first"));
         assert_eq!(
             c.declared_vars

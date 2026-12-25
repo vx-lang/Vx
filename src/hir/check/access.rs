@@ -3833,7 +3833,7 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn record_change(&mut self, place: &Expr) {
         if let Some(root) = self.changed_root(place) {
             self.warn_write_to_closure_copy(&root, &place.span());
-            self.changed_vars.insert(root);
+            self.note_changed(&root);
         }
     }
 

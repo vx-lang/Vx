@@ -215,9 +215,9 @@ struct LoopTask {
     task: String,
     /// The loops around the `spawn`, counted as `loop_exits.len()`.
     loops: usize,
-    /// Each variable the task borrows: its name, the scope that declares it, and whether the
-    /// task writes it.
-    uses: Vec<(String, usize, bool)>,
+    /// Each variable the task borrows: its name, its local, the scope that declares it, and
+    /// whether the task writes it.
+    uses: Vec<(String, crate::syntax::LocalId, usize, bool)>,
 }
 
 impl TaskCx {
@@ -1045,12 +1045,15 @@ impl TypeChecker<'_> {
         self.check_task_exits(&ty, returned, &passed_up, place, &span);
         let changed_in_task = std::mem::replace(&mut self.changed_vars, changed_outside);
         self.changed_vars.extend(changed_in_task.iter().cloned());
-        // An assignment writes a variable without reading it.
-        for name in &changed_in_task {
+        // An assignment writes a variable without reading it. A local of the task is not
+        // visible here.
+        for &local in &changed_in_task {
+            let Some(name) = self.name_if_visible(local) else {
+                continue;
+            };
             if let Some((t, _, d)) = self.lookup_with_depth(name) {
                 if d < depth {
-                    used.entry(name.as_str().into())
-                        .or_insert_with(|| t.clone());
+                    used.entry(name.clone()).or_insert_with(|| t.clone());
                 }
             }
         }
@@ -1070,6 +1073,9 @@ impl TypeChecker<'_> {
             let Some(var_depth) = self.lookup_with_depth(name).map(|(_, _, d)| d) else {
                 continue;
             };
+            let local = self
+                .local_of(name)
+                .expect("a variable that the lookup found");
             if self.tasks.handle(name, Some(var_depth)).is_some() {
                 continue;
             }
@@ -1078,7 +1084,7 @@ impl TypeChecker<'_> {
             // that uses a variable both in an atomic operation and in another way writes it too.
             let changes_atomically = atomic.contains(name);
             let only_atomic = changes_atomically && !plain.contains(name);
-            let writes = changed_in_task.contains(name.as_ref())
+            let writes = changed_in_task.contains(&local)
                 || self.can_hold_mut_reference(var_ty, &mut HashSet::new())
                 || (changes_atomically && !only_atomic);
             // The `spawn` evaluates what the task takes (T4): a `Copy` value that the task only
@@ -1132,7 +1138,7 @@ impl TypeChecker<'_> {
                         path: Vec::new(),
                     },
                 );
-                uses.push((name.to_string(), var_depth, false));
+                uses.push((name.to_string(), local, var_depth, false));
                 continue;
             }
             // The variable's scope ends before the `tasks` block, and nothing joins the task
@@ -1167,7 +1173,7 @@ impl TypeChecker<'_> {
                     path: Vec::new(),
                 },
             );
-            uses.push((name.to_string(), var_depth, writes));
+            uses.push((name.to_string(), local, var_depth, writes));
         }
         self.borrow.start_task(&id);
         if let Some(Frame::Tasks { tasks, .. }) = self.tasks.frames.last_mut() {
@@ -1765,7 +1771,7 @@ impl TypeChecker<'_> {
     pub(crate) fn check_tasks_in_loop(
         &mut self,
         outer_depth: usize,
-        changed: &HashSet<String>,
+        changed: &HashSet<crate::syntax::LocalId>,
         span: &Span,
     ) {
         let level = self.borrow.loop_exits.len() + 1;
@@ -1776,7 +1782,7 @@ impl TypeChecker<'_> {
             .iter_mut()
             .filter(|t| t.loops == level)
         {
-            for (name, depth, writes) in &t.uses {
+            for (name, local, depth, writes) in &t.uses {
                 if *depth >= outer_depth {
                     continue;
                 }
@@ -1786,7 +1792,7 @@ impl TypeChecker<'_> {
                          it does not join it. So the task of the next pass can use '{name}' at \
                          the same time"
                     ));
-                } else if changed.contains(name) {
+                } else if changed.contains(local) {
                     found.push(format!(
                         "a task that this loop starts reads '{name}', and the pass that starts it \
                          does not join it. So the next pass can change '{name}' while the task \

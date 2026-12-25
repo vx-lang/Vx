@@ -360,7 +360,7 @@ pub(crate) struct LoopExits {
     pub(crate) at_continue: Option<Vec<Rc<HashSet<String>>>>,
     /// What the function changed before the loop. While the loop is checked, `changed_vars`
     /// holds only what the loop changes.
-    pub(crate) changed_before: Rc<HashSet<String>>,
+    pub(crate) changed_before: Rc<HashSet<crate::syntax::LocalId>>,
     /// The count of passes when it is known at compile time: a `for` over a constant range.
     pub(crate) passes: Option<u64>,
     /// `placement_order` when the loop starts. A task that a pass starts runs during the later
