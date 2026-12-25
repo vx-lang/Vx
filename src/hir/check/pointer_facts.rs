@@ -165,14 +165,8 @@ impl PointerFacts {
         self.entries.get(var).cloned()
     }
 
-    /// Drops each fact and each entry whose expressions name `name`, and the entry of each
-    /// variable of the name. Called where a variable `name` can change.
-    pub(crate) fn forget(&mut self, name: &str) {
-        self.entries.retain(|v, _| v.name.as_ref() != name);
-        self.retain_terms(|t| !expr_mentions(t, name));
-    }
-
-    /// As `forget`, for the one local `var`. Called where `var` gets a new value or ends.
+    /// Drops the entry of `var` and each fact and entry whose expressions can name it. Called
+    /// where the local `var` can change, gets a new value or ends.
     pub(crate) fn forget_var(&mut self, var: &Var) {
         self.entries.remove(var);
         self.retain_terms(|t| !can_name(t, var));

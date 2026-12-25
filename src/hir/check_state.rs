@@ -119,6 +119,16 @@ impl Fact {
         }
     }
 
+    /// Whether the fact can name the local `v`. A name with no ID can be any variable of its name.
+    pub(crate) fn can_name_var(&self, v: &crate::hir::prover::Var) -> bool {
+        match &self.0.vars {
+            Some(vars) => vars.iter().any(|o| {
+                o.name == v.name && (o.local.is_none() || v.local.is_none() || o.local == v.local)
+            }),
+            None => true,
+        }
+    }
+
     /// Whether the fact names the variable `name`. The answer is that of `expr_mentions`.
     pub fn mentions(&self, name: &str) -> bool {
         let mentions = self.mentions_any(|n| n == name);

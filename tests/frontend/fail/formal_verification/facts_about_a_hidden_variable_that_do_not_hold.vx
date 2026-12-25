@@ -9,7 +9,8 @@
 //
 // A variable that a `let` hides keeps its facts, but they are not facts about the new variable.
 // Code can change the hidden variable only through a `&mut` or a closure from before the `let`,
-// and each one ends the facts of the variable. So the compiler must refuse each proof below.
+// and each one ends the facts of the variable. A change of the outer variable before a `let` of
+// its name also ends them. So the compiler must refuse each proof below.
 // `facts_about_a_variable_that_a_let_hides.vx` has the proofs that it makes.
 
 fn need_positive(n : i32) -> i32
@@ -137,6 +138,45 @@ fn a_view_of_the_hidden_variable(j : i32) -> i32 {
     }
   }
   return a.extent(0);
+}
+
+// The loop writes the outer `x` before its own `let x`, so a later pass can start with `x == v`.
+fn a_loop_that_writes_the_outer_variable_first(v : i32) -> i32 {
+  let mut x = 5;
+  for k in 0..3 {
+    // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:11: this call to 'need_positive' may not meet its precondition
+    print(need_positive(x));
+    x = v;
+    let x = k;
+    print(x);
+  }
+  return 0;
+}
+
+// The same for a call that changes the outer `x`.
+fn a_loop_call_that_changes_the_outer_variable_first(v : i32) -> i32 {
+  let mut x = 5;
+  for k in 0..3 {
+    // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:11: this call to 'need_positive' may not meet its precondition
+    print(need_positive(x));
+    set_to(&mut x, v);
+    let mut x = k;
+    x = x + 1;
+    print(x);
+  }
+  return 0;
+}
+
+// A call in a block changes the outer `x`, beside a variable of the block.
+fn a_call_in_a_block_that_changes_the_outer_variable(b : bool, v : i32) -> i32 {
+  let mut x = 5;
+  if b {
+    let m = 1;
+    set_to(&mut x, v);
+    print(m);
+  }
+  // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:10: this call to 'need_positive' may not meet its precondition
+  return need_positive(x);
 }
 
 fn main() -> i32 {
