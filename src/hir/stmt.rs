@@ -6917,6 +6917,153 @@ fn take(i : Item) -> i32 { return i.v; }
             .collect()
     }
 
+    /// A field that gets a new value after a move can move again.
+    #[test]
+    fn a_field_with_a_new_value_can_move_again() {
+        let source = format!(
+            "{ITEM}impl Drop for Item {{ fn drop(self : &mut Item) -> void {{ }} }}
+struct Pair {{ l : Item, r : Item }}
+fn f() -> i32 {{
+  let mut p = Pair {{ l : Item {{ v : 1 }}, r : Item {{ v : 2 }} }};
+  let x = take(p.l);
+  p.l = Item {{ v : 3 }};
+  return x + take(p.l);
+}}"
+        );
+        let diagnostics = diagnostics_of(&[&source]);
+        assert!(
+            moves_after_a_move(&diagnostics).is_empty(),
+            "{diagnostics:#?}"
+        );
+    }
+
+    /// The second `a` hides a `mut` variable of the same block, but is not `mut` itself.
+    #[test]
+    fn a_let_without_mut_that_hides_a_mut_variable_cannot_change() {
+        let diagnostics = diagnostics_of(&["fn f() -> i32 {
+  let mut a = 1;
+  a = 2;
+  let a = a;
+  a = 3;
+  return a;
+}"]);
+        let refused = diagnostics
+            .iter()
+            .filter(|d| d.starts_with("Some(E4010)"))
+            .count();
+        assert_eq!(refused, 1, "{diagnostics:#?}");
+    }
+
+    /// The second `n` hides a `let` of a literal, but its value is not a literal. The error
+    /// must not say that it is.
+    #[test]
+    fn a_let_that_hides_a_let_of_a_literal_gets_no_note_about_a_literal() {
+        let diagnostics = diagnostics_of(&["fn f(y : i32, z : i64) -> i64 {
+  let n = 5;
+  let n = y + n;
+  return n + z;
+}"]);
+        assert!(
+            diagnostics.iter().any(|d| d.starts_with("Some(E3004)")),
+            "`n` is an i32 and `z` is an i64: {diagnostics:#?}"
+        );
+        assert!(
+            !diagnostics.iter().any(|d| d.contains("from a literal")),
+            "{diagnostics:#?}"
+        );
+    }
+
+    /// `a` changes only before the loop, so its `mut` is needed.
+    #[test]
+    fn a_change_before_a_loop_still_counts_after_the_loop() {
+        let source = |change: &str| {
+            format!(
+                "fn f() -> i32 {{
+  let mut a = 1;
+  {change}
+  for i in 0..2 {{ let _k = i; }}
+  return a;
+}}"
+            )
+        };
+        let warns = |change: &str| {
+            let diagnostics = diagnostics_of(&[&source(change)]);
+            diagnostics.iter().any(|d| d.starts_with("Some(W1004)"))
+        };
+        assert!(!warns("a = 2;"));
+        assert!(warns(""), "the control: nothing changes `a`");
+    }
+
+    /// The third statement moves `a`, and only one branch gives it a new value. The flag that
+    /// says `a` is moved becomes true right after the third statement.
+    #[test]
+    fn the_moved_flag_is_set_after_the_statement_that_moves() {
+        let source = format!(
+            "{ITEM}impl Drop for Item {{ fn drop(self : &mut Item) -> void {{ }} }}
+fn f(c : bool) -> i32 {{
+  let z = 1;
+  let mut a = Item {{ v : 1 }};
+  let x = take(a);
+  if c {{ a = Item {{ v : 3 }}; }}
+  return x + z;
+}}"
+        );
+        let (checked, diagnostics) = check_modules(&[&source]);
+        assert!(
+            moves_after_a_move(&diagnostics).is_empty(),
+            "{diagnostics:#?}"
+        );
+        let body = &checked.functions.last().expect("`f`").body;
+        let set = body
+            .iter()
+            .position(crate::hir::check::drops::sets_a_moved_flag)
+            .unwrap_or_else(|| panic!("no flag is set: {body:#?}"));
+        assert!(
+            matches!(&body[set - 1], Statement::LetDecl(l) if l.name.as_ref() == "x"),
+            "{body:#?}"
+        );
+    }
+
+    /// `t = t + b` frees the old tensor of `t` before it stores the new one. A drop of `t` after
+    /// the statement would free the new tensor.
+    #[test]
+    fn no_drop_of_t_follows_an_assignment_that_reads_t() {
+        let (checked, diagnostics) = check_modules(&["fn f() -> f32 {
+  let b : Tensor<f32, [2]> = [1.0, 2.0];
+  let mut t : Tensor<f32, [2]> = [3.0, 4.0];
+  t = t + b;
+  return t[0];
+}"]);
+        let body = &checked.functions[0].body;
+        let assign = body
+            .iter()
+            .position(|s| matches!(s, Statement::Assign(a) if matches!(&a.lhs, Expr::Identifier(i) if i.name.as_ref() == "t")))
+            .unwrap_or_else(|| panic!("no assignment to `t`: {diagnostics:#?}"));
+        assert!(
+            !matches!(&body[assign + 1], Statement::Drop(d) if d.name.as_ref() == "t"),
+            "{body:#?}"
+        );
+    }
+
+    /// The checker checks the body of a generic function at a call. The `n` in the type of its
+    /// parameter is then the `n` of the caller, and the body can read it. The `let` of `t` has
+    /// an error of its own, so the test looks only for an undefined variable (E2001).
+    #[test]
+    fn a_generic_function_reads_a_dimension_of_its_caller() {
+        let diagnostics = diagnostics_of(&["fn first<T>(a : &Tensor<T, [n]>) -> T {
+  return a[n - n];
+}
+fn f() -> f32 {
+  let n = 2;
+  let t : Tensor<f32, [n]> = [1.0, 2.0];
+  return first(&t);
+}"]);
+        assert!(
+            !diagnostics.iter().any(|d| d.starts_with("Some(E2001)")),
+            "{diagnostics:#?}"
+        );
+    }
+
     /// The control: a second move of `a` is an error.
     #[test]
     fn a_second_move_is_an_error() {
