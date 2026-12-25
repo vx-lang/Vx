@@ -1,0 +1,39 @@
+//===- a_call_borrows_only_the_argument_that_a_hiding_let_returns.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Each function returns one of its two reference parameters through a `let` that hides the other
+// parameter. So the result borrows only the argument that it points at, and the caller can change
+// the other argument while it reads the result. The compiler used to take the `let` and the
+// parameter that it hides for one variable, and gave E4009 for the other argument.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: first 1, second 2, y 5, u 6
+
+fn first_through_b(a : &i32, b : &i32) -> &i32 {
+  let b = a;
+  return b;
+}
+
+fn second_through_a(a : &i32, b : &i32) -> &i32 {
+  let a = b;
+  return a;
+}
+
+fn main() -> i32 {
+  let x = 1;
+  let mut y = 2;
+  let r = first_through_b(&x, &y);
+  y = 5;
+  let first = *r;
+  let mut u = 3;
+  let v = 2;
+  let s = second_through_a(&u, &v);
+  u = 6;
+  let second = *s;
+  println!("first {}, second {}, y {}, u {}", first, second, y, u);
+  return 0;
+}
