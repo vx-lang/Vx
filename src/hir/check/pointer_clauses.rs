@@ -104,46 +104,53 @@ fn read_frees_clause(
     }
 }
 
-/// Where `body` first assigns `name`, takes a `&mut` to it, or hides it with a `let`. A write
-/// through a pointer, such as `p[i] = v`, does not change the pointer.
-fn first_change_of(body: &[Statement], name: &str) -> Option<Span> {
-    fn root(e: &Expr) -> Option<&str> {
+/// Where `body` first assigns the parameter `param`, or takes a `&mut` to it. A write through a
+/// pointer, such as `p[i] = v`, does not change the pointer. A `let` of the name makes another
+/// variable, so it changes nothing.
+fn first_change_of(body: &[Statement], param: &crate::hir::prover::Var) -> Option<Span> {
+    fn root(e: &Expr) -> Option<&crate::syntax::IdentifierExpr> {
         match e {
-            Expr::Identifier(id) => Some(id.name.as_ref()),
+            Expr::Identifier(id) => Some(id),
             Expr::MemberAccess(m) => root(&m.base),
             _ => None,
         }
     }
+    // A name with no ID can be the parameter.
+    let is_param = |e: &Expr| {
+        root(e).is_some_and(|id| param.names(id) || id.name == param.name && id.local.is_none())
+    };
     let mut found: Option<Span> = None;
     let mut note = |at: Span| {
         if found.is_none_or(|f| (at.line, at.column) < (f.line, f.column)) {
             found = Some(at);
         }
     };
-    fn own(stmts: &[Statement], name: &str, note: &mut dyn FnMut(Span)) {
+    fn own(stmts: &[Statement], is_param: &dyn Fn(&Expr) -> bool, note: &mut dyn FnMut(Span)) {
         for s in stmts {
             match s {
-                Statement::LetDecl(l) if l.name.as_ref() == name => note(l.span),
-                Statement::Assign(a) if root(&a.lhs) == Some(name) => note(a.span),
-                Statement::CompoundAssign(c) if root(&c.lhs) == Some(name) => note(c.span),
-                Statement::ForLoop(l) => own(&l.body, name, note),
-                Statement::Loop(l) => own(&l.body, name, note),
+                Statement::Assign(a) if is_param(&a.lhs) => note(a.span),
+                Statement::CompoundAssign(c) if is_param(&c.lhs) => note(c.span),
+                Statement::ForLoop(l) => own(&l.body, is_param, note),
+                Statement::Loop(l) => own(&l.body, is_param, note),
                 _ => {}
             }
         }
     }
-    own(body, name, &mut note);
+    own(body, &is_param, &mut note);
     crate::syntax::visit_exprs(body, &mut |e| match e {
         Expr::If(i) => {
-            own(&i.then_block, name, &mut note);
+            own(&i.then_block, &is_param, &mut note);
             if let Some(b) = &i.else_block {
-                own(b, name, &mut note);
+                own(b, &is_param, &mut note);
             }
         }
-        Expr::Match(m) => m.arms.iter().for_each(|a| own(&a.body, name, &mut note)),
-        Expr::UnsafeBlock(u) => own(&u.stmts, name, &mut note),
-        Expr::TaskBlock(t) => own(&t.stmts, name, &mut note),
-        Expr::Borrow(b) if b.is_mut && root(&b.expr) == Some(name) => note(b.span),
+        Expr::Match(m) => m
+            .arms
+            .iter()
+            .for_each(|a| own(&a.body, &is_param, &mut note)),
+        Expr::UnsafeBlock(u) => own(&u.stmts, &is_param, &mut note),
+        Expr::TaskBlock(t) => own(&t.stmts, &is_param, &mut note),
+        Expr::Borrow(b) if b.is_mut && is_param(&b.expr) => note(b.span),
         _ => {}
     });
     found
@@ -347,8 +354,8 @@ impl<'a> TypeChecker<'a> {
         self.check_frees_promises(f);
     }
 
-    /// E8012 for a body that assigns, hides or takes a `&mut` to a parameter that a pointer
-    /// `ensures` names. A caller sees only the value of the parameter at the start of the call.
+    /// E8012 for a body that assigns or takes a `&mut` to a parameter that a pointer `ensures`
+    /// names. A caller sees only the value of the parameter at the start of the call.
     fn check_parameters_of_pointer_ensures(&mut self, owner: &str, f: &Function) {
         let mut named: Vec<String> = Vec::new();
         for e in f.ensures.iter().filter(|e| first_pointer_call(e).is_some()) {
@@ -362,7 +369,17 @@ impl<'a> TypeChecker<'a> {
             });
         }
         for p in named {
-            let Some(at) = first_change_of(&f.body, &p) else {
+            // `number_locals` gives the parameters the first IDs, in their order. The checker holds
+            // the locals of the function while it checks the function.
+            let i = f.params.iter().position(|(n, _)| n.as_ref() == p);
+            let i = i.expect("a parameter");
+            let info = self.locals.get(i).expect("the locals of the function");
+            assert!(info.name.as_ref() == p && info.kind == crate::syntax::LocalKind::Param);
+            let param = crate::hir::prover::Var {
+                name: p.as_str().into(),
+                local: Some(crate::syntax::LocalId(i as u32)),
+            };
+            let Some(at) = first_change_of(&f.body, &param) else {
                 continue;
             };
             let message = format!(
