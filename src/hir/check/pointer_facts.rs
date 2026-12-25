@@ -154,7 +154,7 @@ pub(crate) struct PointerFacts {
     /// The tasks that a `spawn` started and that no `join()` or end of a `tasks` block ended
     /// yet, by an id and the name of the handle. While one runs, it can free memory, so no fact
     /// about other memory starts.
-    tasks: Vec<(usize, Option<String>, Span)>,
+    tasks: Vec<(usize, Option<Var>, Span)>,
     /// The owners: local variables that own only memory that the body made, and that no pointer
     /// can point into. A call that can free memory only through owners ends no fact.
     owners: std::collections::HashSet<String>,
@@ -1334,6 +1334,7 @@ impl<'a> TypeChecker<'a> {
 
     /// `let name = spawn { .. }`: the task that the `spawn` started has the handle `name`.
     pub(crate) fn pointer_facts_name_the_task(&mut self, name: &str) {
+        let var = self.pointer_var(name);
         if let Some(t) = self
             .pointer_facts
             .tasks
@@ -1341,15 +1342,17 @@ impl<'a> TypeChecker<'a> {
             .rev()
             .find(|t| t.1.is_none())
         {
-            t.1 = Some(name.to_string());
+            t.1 = Some(var);
         }
     }
 
-    /// `name.join()` ended the task of the handle `name`.
-    pub(crate) fn pointer_facts_task_joined(&mut self, name: &str) {
+    /// `handle.join()` ended the task of the local `handle`. A handle of the same name that it
+    /// hides names another task, which still runs.
+    pub(crate) fn pointer_facts_task_joined(&mut self, handle: &IdentifierExpr) {
+        let var = self.pointer_var_of(handle);
         self.pointer_facts
             .tasks
-            .retain(|t| t.1.as_deref() != Some(name));
+            .retain(|t| t.1.as_ref() != Some(&var));
     }
 
     /// The ids of the tasks that run, for the start of a `tasks` block.

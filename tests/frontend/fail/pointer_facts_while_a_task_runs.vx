@@ -62,8 +62,28 @@ fn an_assume_before_the_join(p : *const i64, n : i64) -> i64 {
   return t;
 }
 
+// The second `let` makes another handle `h`, which hides the first one. `h.join()` ends only the
+// second task, so the first one still runs at the call.
+// CHECK: E8006] at {{.*}}pointer_facts_while_a_task_runs.vx:[[@LINE+13]]:13: this call to 'need_valid' may not meet its precondition `valid(p, n)`
+// CHECK-NEXT: note: a fact that proves it ended at the `spawn`, whose task can free memory until its `join()` (at [[@LINE+4]]:13)
+fn a_handle_that_a_let_hides(p : *const i64, n : i64) -> i64 {
+  let mut t = 0i64;
+  tasks {
+    let h = spawn {
+      0i64
+    };
+    let h = spawn {
+      1i64
+    };
+    t = h.join();
+    unsafe { assume valid(p, n); }
+    t = t + need_valid(p, n);
+  }
+  return t;
+}
+
 fn main() -> i32 {
   return 0;
 }
 
-// CHECK: 2 error(s) emitted
+// CHECK: 3 error(s) emitted
