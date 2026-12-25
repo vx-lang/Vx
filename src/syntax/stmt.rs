@@ -367,12 +367,14 @@ impl DropStmt {
         let Some(flag) = &self.flag else {
             return Some(body);
         };
+        let flag = IdentifierExpr {
+            local: self.flag_local,
+            name: flag.clone(),
+            span: Span::default(),
+        };
         let not_moved = Expr::UnaryOp(UnaryOpExpr::new(
             UnaryOp::Not,
-            Box::new(Expr::Identifier(IdentifierExpr::new(
-                flag.clone(),
-                Span::default(),
-            ))),
+            Box::new(Expr::Identifier(flag)),
             Span::default(),
         ));
         Some(vec![Statement::ExprStmt(ExprStmtStmt::new(

@@ -266,6 +266,43 @@ fn the_flag_of_a_drop_gets_the_local_of_its_let() {
     check_locals(&mut f);
 }
 
+/// The `if !moved { .. }` that a drop with a flag runs reads the flag by its local.
+#[test]
+fn the_statements_of_a_drop_read_its_flag_by_its_local() {
+    let x = || {
+        Some(Box::new(Expr::Identifier(IdentifierExpr::new(
+            "x".into(),
+            Span::default(),
+        ))))
+    };
+    let drop = DropStmt {
+        name: "x".into(),
+        local: Some(LocalId(0)),
+        path: Vec::new(),
+        call: Some("Thing::drop".into()),
+        expr: x(),
+        flag: Some("moved".into()),
+        flag_local: Some(LocalId(5)),
+        after_value: true,
+        ends_lifetime: false,
+        span: Span::default(),
+        limit: x(),
+        placement: None,
+    };
+    let stmts = drop
+        .call_statements()
+        .expect("a drop that calls `drop` has statements");
+    let mut flags = Vec::new();
+    crate::syntax::expr::visit_exprs(&stmts, &mut |e| {
+        if let Expr::Identifier(id) = e {
+            if id.name.as_ref() == "moved" {
+                flags.push(id.local);
+            }
+        }
+    });
+    assert_eq!(flags, [Some(LocalId(5))]);
+}
+
 /// A drop whose flag has no local after the numbering stops the compiler.
 #[test]
 #[should_panic(expected = "has the flag `moved` with no local")]
