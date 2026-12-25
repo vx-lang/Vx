@@ -2808,7 +2808,6 @@ impl<'a> TypeChecker<'a> {
             moved_before,
             id,
             exits_in,
-            ..
         } = Rc::unwrap_or_clone(block);
         let mut value = value;
         self.borrow.drops.moved_now = *moved_before;

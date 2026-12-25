@@ -282,6 +282,44 @@ mod tests {
     }
 
     #[test]
+    fn set_into_inner_copies_only_when_shared() {
+        thread_local! {
+            static CLONES: Cell<usize> = const { Cell::new(0) };
+        }
+        #[derive(PartialEq, Eq, Hash)]
+        struct CountsClones(u8);
+        impl Clone for CountsClones {
+            fn clone(&self) -> Self {
+                CLONES.with(|n| n.set(n.get() + 1));
+                Self(self.0)
+            }
+        }
+
+        CLONES.with(|n| n.set(0));
+        let mut unique = SharedSet::default();
+        unique.insert(CountsClones(1));
+        let inner = unique.into_inner();
+        assert_eq!(inner.len(), 1);
+        assert_eq!(
+            CLONES.with(Cell::get),
+            0,
+            "an unshared set moves out without copying"
+        );
+
+        let mut shared = SharedSet::default();
+        shared.insert(CountsClones(2));
+        let other = shared.clone();
+        let inner = shared.into_inner();
+        assert_eq!(inner.len(), 1);
+        assert_eq!(other.len(), 1);
+        assert_eq!(
+            CLONES.with(Cell::get),
+            1,
+            "a shared set copies its elements"
+        );
+    }
+
+    #[test]
     fn map_insert_copies_only_for_a_new_key_or_value() {
         check_map(&[("a", 1)], &[("a", 1)], |m| m.insert("a".into(), 1));
         check_map(&[("a", 1)], &[("a", 2)], |m| m.insert("a".into(), 2));
