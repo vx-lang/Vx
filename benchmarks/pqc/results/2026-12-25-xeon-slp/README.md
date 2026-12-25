@@ -36,7 +36,7 @@ What differs:
 
 ## Results
 
-Median time in µs, with the fastest and the slowest of 5 runs:
+Median time in µs, from `total_ns` over `runs`, with the fastest and the slowest of 5 runs:
 
 | Set | Operation | vx | vx-noslp | time with SLP over time without |
 |---|---|---:|---:|---:|
@@ -47,7 +47,7 @@ Median time in µs, with the fastest and the slowest of 5 runs:
 | ML-KEM-768 | encaps | 46.97 (46.77–47.28) | 26.51 (26.36–26.65) | 1.77 |
 | ML-KEM-768 | decaps | 57.74 (57.66–57.89) | 33.60 (33.43–33.68) | 1.72 |
 | ML-KEM-1024 | keygen | 72.49 (72.15–73.03) | 40.07 (39.98–40.59) | 1.81 |
-| ML-KEM-1024 | encaps | 74.29 (74.21–74.42) | 41.27 (41.22–41.36) | 1.80 |
+| ML-KEM-1024 | encaps | 74.29 (74.21–74.41) | 41.27 (41.22–41.36) | 1.80 |
 | ML-KEM-1024 | decaps | 88.87 (88.56–88.95) | 50.39 (50.28–50.57) | 1.76 |
 | all | geometric mean | | | 1.76 (9 of 9 above 1, 1.68–1.81) |
 
