@@ -1800,10 +1800,40 @@ pub fn parse_emitted_module<'c>(
             return Err(why);
         }
     }
+    // A function that the generator declines is named in a `declined` line. Name this one too,
+    // so that a user can find the cause without reading the MLIR.
+    let function = errors
+        .first()
+        .and_then(|(location, _)| function_at(text, location))
+        .unwrap_or("an unknown function");
+    eprintln!(
+        "[flat-codegen] the MLIR of function `{function}` does not parse, so the program uses the \
+         AST path. This is a bug in the flat code generator."
+    );
     for (_, message) in errors.iter() {
         eprintln!("{message}");
     }
     Ok(None)
+}
+
+/// The name of the function whose MLIR holds the error at `location`, such as `loc("-":4:5)`
+/// in `text`.
+fn function_at<'t>(text: &'t str, location: &str) -> Option<&'t str> {
+    let mut parts = location.trim_end_matches(')').rsplit(':');
+    let _column = parts.next()?;
+    let error_line: usize = parts.next()?.parse().ok()?;
+    let lines: Vec<&'t str> = text.lines().take(error_line).collect();
+    lines.into_iter().rev().find_map(|l| {
+        let l = l.trim_start();
+        let after = ["func.func ", "gpu.func ", "llvm.func "]
+            .iter()
+            .find_map(|start| l.strip_prefix(start))?;
+        let name = after.split_once('@')?.1;
+        let end = name
+            .find(|c: char| c == '(' || c.is_whitespace())
+            .unwrap_or(name.len());
+        Some(&name[..end])
+    })
 }
 
 /// The error for an MLIR error at `location`, such as `loc("-":4:5)` in `text`, when it is in
@@ -3324,6 +3354,25 @@ mod tests {
         let mut named: Vec<usize> = string_globals_named_in(text).into_iter().collect();
         named.sort();
         assert_eq!(named, vec![3, 12]);
+    }
+
+    /// An MLIR error is reported for the function that holds the line of the error, not for a
+    /// function before or after it.
+    #[test]
+    fn function_at_names_the_function_that_holds_the_error() {
+        let text = "module {
+  func.func @add_one(%a: i32) -> i32 {
+    return %a : i32
+  }
+  func.func private @first(%v: !llvm.ptr) -> i8 {
+    %c = memref.cast %t : memref<?xf32> to memref<?xi8>
+  }
+  llvm.func @puts(!llvm.ptr) -> i32
+}";
+        assert_eq!(function_at(text, "loc(\"-\":3:5)"), Some("add_one"));
+        assert_eq!(function_at(text, "loc(\"-\":6:10)"), Some("first"));
+        assert_eq!(function_at(text, "loc(\"-\":1:1)"), None);
+        assert_eq!(function_at(text, "loc(unknown)"), None);
     }
 
     /// The prefix for an `mlir!` block's function grows until no function starts with it.
