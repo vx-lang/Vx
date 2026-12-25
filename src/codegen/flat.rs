@@ -1802,13 +1802,16 @@ pub fn parse_emitted_module<'c>(
     }
     // A function that the generator declines is named in a `declined` line. Name this one too,
     // so that a user can find the cause without reading the MLIR.
-    let function = errors
+    let part = match errors
         .first()
         .and_then(|(location, _)| function_at(text, location))
-        .unwrap_or("an unknown function");
+    {
+        Some(function) => format!("function `{function}`"),
+        None => "the program".to_string(),
+    };
     eprintln!(
-        "[flat-codegen] the MLIR of function `{function}` does not parse, so the program uses the \
-         AST path. This is a bug in the flat code generator."
+        "[flat-codegen] the MLIR of {part} does not parse, so the program uses the AST path. \
+         This is a bug in the flat code generator."
     );
     for (_, message) in errors.iter() {
         eprintln!("{message}");
@@ -4076,7 +4079,9 @@ mod tests {
     #[case::store("fn write(fields: &mut Fields) -> void { fields.second = Second {}; }")]
     #[case::address("fn address(fields: &Fields) -> &Second { return &fields.second; }")]
     fn second_empty_field_keeps_its_identity(#[case] function: &str) {
-        let source = format!("struct First {{}}\nstruct Second {{}}\nstruct Fields {{ first: First, second: Second, number: i32 }}\n{function}");
+        let source = format!(
+            "struct First {{}}\nstruct Second {{}}\nstruct Fields {{ first: First, second: Second, number: i32 }}\n{function}"
+        );
         let mlir = emit_module_with_layouts_and_verify(&source, |_| {});
         let accesses: Vec<_> = mlir
             .lines()

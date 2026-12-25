@@ -1973,7 +1973,7 @@ impl CompilerDriver {
         // outside the flat subset, so it never regresses against the AST oracle; `--legacy-codegen`
         // forces the AST path (#201).
         let flat_module = if self.options.legacy_codegen {
-            None
+            Err(NoFlatModule::NotTried)
         } else {
             Self::build_flat_module(
                 &context,
@@ -1988,14 +1988,14 @@ impl CompilerDriver {
         };
 
         let module = match flat_module {
-            Some(m) => {
+            Ok(m) => {
                 // Quiet by default: the flat path is the usual one. VX_FLAT_DBG asks for the line.
                 if std::env::var("VX_FLAT_DBG").is_ok() {
                     eprintln!("[flat-codegen] emitted module via the flat path");
                 }
                 m
             }
-            None if !interfaces.is_empty() => {
+            Err(why) if !interfaces.is_empty() => {
                 // The AST codegen path cannot link an interface import: only the flat path reads
                 // `body_of` (the imported function has no AST in this compile). So a flat decline here
                 // is a hard, clean error — never an AST-fallback ICE ("Function … not found"). The
@@ -2008,6 +2008,14 @@ impl CompilerDriver {
                          `.vxlib`. Compile it without `--legacy-codegen`."
                     ));
                 }
+                if why == NoFlatModule::DoesNotParse {
+                    return Err(format!(
+                        "Cannot compile '{filename}': it imports a `.vxlib`, and the default code \
+                         generator generated MLIR that does not parse. Only that code generator can \
+                         link the functions of a `.vxlib`. The `[flat-codegen]` line above names \
+                         the function. This is a bug in the compiler."
+                    ));
+                }
                 return Err(format!(
                     "Cannot compile '{filename}': it imports a `.vxlib`, and it uses a construct \
                      that the default code generator does not support yet. Only that code \
@@ -2015,18 +2023,24 @@ impl CompilerDriver {
                      names the construct."
                 ));
             }
-            None => {
+            Err(why) => {
                 // The test runner sets this, so that a RUN line without `--legacy-codegen`
                 // never tests the AST code generator by accident.
-                if !self.options.legacy_codegen && std::env::var("VX_NO_AST_FALLBACK").is_ok() {
+                if why != NoFlatModule::NotTried && std::env::var("VX_NO_AST_FALLBACK").is_ok() {
+                    let cause = if why == NoFlatModule::DoesNotParse {
+                        "names the function whose MLIR does not parse"
+                    } else {
+                        "names the construct it does not support yet"
+                    };
                     return Err(format!(
                         "Cannot compile '{filename}' with the default code generator. The \
-                         `[flat-codegen]` line above names the construct it does not support \
-                         yet. VX_NO_AST_FALLBACK is set, so the AST code generator is not used \
-                         in its place. Add `--legacy-codegen` to use the AST code generator."
+                         `[flat-codegen]` line above {cause}. VX_NO_AST_FALLBACK is set, so the \
+                         AST code generator is not used in its place. Add `--legacy-codegen` to \
+                         use the AST code generator."
                     ));
                 }
-                if !self.options.legacy_codegen {
+                // `parse_emitted_module` already printed a line for MLIR that does not parse.
+                if why == NoFlatModule::Declined {
                     eprintln!("[flat-codegen] program outside the flat subset; using the AST path");
                 }
                 Self::check_again(
@@ -2334,7 +2348,7 @@ impl CompilerDriver {
         }
     }
 
-    /// Build the MLIR module, or return `Ok(None)` if a function needs AST fallback.
+    /// Build the MLIR module, or return `Ok(Err(why))` if the program needs the AST path.
     /// Conflicting generated layouts return an error and stop compilation.
     /// Resolves names, freezes the registry,
     /// lowers every non-generic function across all modules to flat HIR, and emits one module via
@@ -2354,7 +2368,7 @@ impl CompilerDriver {
             crate::symbol::Symbol,
             Option<crate::symbol::Symbol>,
         >,
-    ) -> Result<Option<melior::ir::Module<'c>>, String> {
+    ) -> Result<Result<melior::ir::Module<'c>, NoFlatModule>, String> {
         // The main module first (its monomorphs win any name collision), then the imports; resolve
         // names so the registry freeze sees settled struct/enum GIDs.
         let mut mods: Vec<crate::syntax::Program> = vec![main_ast.clone()];
@@ -2365,7 +2379,7 @@ impl CompilerDriver {
             m.resolve_names(&symbol_map, &topologies);
         }
         let Ok(mut registry) = crate::pipeline::build_frozen_registry(&mods) else {
-            return Ok(None);
+            return Ok(Err(NoFlatModule::Declined));
         };
         // Fold each precompiled interface's signatures + portable flat-HIR bodies into this compile's
         // registry (a `.vxlib` import auto-loaded from `import`, or an explicit `--link-interface`), so
@@ -2373,7 +2387,7 @@ impl CompilerDriver {
         // library (#219 / #265 step 7 / #220). Own entries win on collision.
         for bytes in interfaces {
             let Ok(imported) = crate::metadata::deserialize_registry_interface(bytes) else {
-                return Ok(None);
+                return Ok(Err(NoFlatModule::Declined));
             };
             registry.merge_from(imported);
         }
@@ -2486,7 +2500,7 @@ impl CompilerDriver {
                 if std::env::var("VX_FLAT_DBG").is_ok() {
                     eprintln!("[flat-dbg] HIR lowering declined: {}", f.name);
                 }
-                return Ok(None);
+                return Ok(Err(NoFlatModule::Declined));
             }
             let mut uses = std::collections::HashSet::new();
             for s in &f.body {
@@ -2657,7 +2671,7 @@ impl CompilerDriver {
                 if std::env::var("VX_FLAT_DBG").is_ok() {
                     eprintln!("[flat-dbg] emit declined (a function outside the emitter subset)");
                 }
-                return Ok(None);
+                return Ok(Err(NoFlatModule::Declined));
             }
             Err(error) => return Err(error.to_string()),
         };
@@ -2684,8 +2698,19 @@ impl CompilerDriver {
                  emitted unparseable text instead of declining in emit_module_mlir.\n{text}"
             );
         }
-        Ok(parsed)
+        Ok(parsed.ok_or(NoFlatModule::DoesNotParse))
     }
+}
+
+/// Why the driver has no flat module, and uses the AST code generator instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoFlatModule {
+    /// `--legacy-codegen` asked for the AST code generator.
+    NotTried,
+    /// The program uses a construct that the flat code generator does not support yet.
+    Declined,
+    /// The flat code generator generated MLIR that does not parse. This is a bug in it.
+    DoesNotParse,
 }
 
 /// `vx-linalg-to-loops` and `convert-vector-to-llvm` run only on the functions that have a
@@ -3016,7 +3041,7 @@ mod flat_codegen_tests {
             &spawn_pure_of_source(&prog),
         )
         .expect("no compiler error")
-        .is_some());
+        .is_ok());
 
         // In subset: a libm extern call (declared `func.func private`, linked by the JIT).
         let ext = parse(
@@ -3034,7 +3059,7 @@ mod flat_codegen_tests {
             &spawn_pure_of_source(&ext),
         )
         .expect("no compiler error")
-        .is_some());
+        .is_ok());
 
         // In subset: structs (including a struct return) now build through the flat path -- the flat
         // build runs a registry-backed type-check to annotate `StructInit` GIDs (#215).
@@ -3054,23 +3079,25 @@ mod flat_codegen_tests {
             &spawn_pure_of_source(&strukt),
         )
         .expect("no compiler error")
-        .is_some());
+        .is_ok());
 
         // Outside the subset: a bare call to an *undefined* Vx function has no body to lower -> the
         // whole program declines -> AST fallback (never a wrong result).
         let unknown = parse("fn main() -> i32 { return mystery(1); }");
-        assert!(CompilerDriver::build_flat_module(
-            &context,
-            &unknown,
-            &empty,
-            &[],
-            false,
-            false,
-            false,
-            &spawn_pure_of_source(&unknown),
-        )
-        .expect("no compiler error")
-        .is_none());
+        assert!(matches!(
+            CompilerDriver::build_flat_module(
+                &context,
+                &unknown,
+                &empty,
+                &[],
+                false,
+                false,
+                false,
+                &spawn_pure_of_source(&unknown),
+            )
+            .expect("no compiler error"),
+            Err(NoFlatModule::Declined)
+        ));
     }
 }
 
