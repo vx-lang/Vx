@@ -527,11 +527,15 @@ impl<'c> LowerToMelior<'c> for BorrowExpr {
         {
             let mut root = &**expr;
             let mut indices = 0;
+            let mut a_range = false;
             while let Expr::IndexAccess(ix) = root {
                 root = &ix.base;
                 indices += 1;
+                a_range |= matches!(&*ix.index, Expr::Range(_));
             }
+            // `&a[0..3]` has one index for each dimension of `a`, but it is a view, not an element.
             let element_of_a_tensor = indices > 0
+                && !a_range
                 && matches!(root, Expr::Identifier(_))
                 && match gen.infer_ast_type(root) {
                     Some(syntax::Type::Tensor(_, dims, _)) => dims.len() == indices,

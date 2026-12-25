@@ -1,0 +1,21 @@
+//===- a_borrow_of_a_range_is_refused_by_the_legacy_code_generator.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `&a[0..3]` of a tensor with one dimension is a view of three elements, not one number. The
+// legacy code generator (`--legacy-codegen`) refuses it, as it refuses each range index.
+//
+// RUN: not vxc %s --legacy-codegen 2>&1 | FileCheck %s
+// CHECK: the legacy code generator (`--legacy-codegen`) does not support a range index `q[a..b]`
+fn length(t : &Tensor<f32, [?n]>) -> usize {
+  return n;
+}
+
+fn main() -> i32 {
+  let a = Tensor<f32, [8]>::new();
+  print(length(&a[0..3]) as i32);
+  return 0;
+}

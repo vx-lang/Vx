@@ -5697,9 +5697,17 @@ impl<'r> Lowerer<'r> {
         ix: &crate::syntax::IndexAccessExpr,
         locals: &InferLocals,
     ) -> Option<ElementType> {
+        // `a[0..3]` is a view, also when it has one index for each dimension of `a`.
+        let is_a_range = |e: &Expr| matches!(e, Expr::Range(_));
+        if is_a_range(&ix.index) {
+            return None;
+        }
         let mut indices = 1;
         let mut root = &*ix.base;
         while let Expr::IndexAccess(inner) = root {
+            if is_a_range(&inner.index) {
+                return None;
+            }
             indices += 1;
             root = &*inner.base;
         }
