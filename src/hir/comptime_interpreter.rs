@@ -150,7 +150,7 @@ const MAX_HEAP_BYTES: usize = 1 << 20;
 /// is deliberately invalidated rather than leaving an older component value behind as certainty.
 /// A variable of the interpreter: its name, and its local when the code holds IDs. A variable
 /// from outside the block, which the checker gives by name, has no local.
-type Slot = (Symbol, Option<LocalId>);
+type Slot = crate::hir::check_state::ComptimeSlot;
 
 /// What a binder changed, so that the end of its scope can put it back.
 struct SlotBefore {
@@ -402,7 +402,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
 
     fn value_facts(&self, expr: &Expr) -> ComptimeValueFacts {
         match expr {
-            Expr::Identifier(id) => self.identifier_facts(&id.name),
+            Expr::Identifier(id) => self.identifier_facts(&self.slot_of(id)),
             Expr::Borrow(borrow) => self.value_facts(&borrow.expr),
             Expr::Dereference(deref) => self.value_facts(&deref.expr),
             Expr::MemberAccess(access) => self.value_facts(&access.base),
@@ -415,9 +415,12 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
         }
     }
 
-    fn identifier_facts(&self, name: &Symbol) -> ComptimeValueFacts {
+    /// The facts of the variable `slot`. A variable from outside the block has the facts that
+    /// its name gives.
+    fn identifier_facts(&self, slot: &Slot) -> ComptimeValueFacts {
+        let name = &slot.0;
         self.context
-            .binding_facts(name)
+            .binding_facts(slot)
             .cloned()
             .unwrap_or_else(|| {
                 let mut facts = ComptimeValueFacts::default();
@@ -445,7 +448,8 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
     fn place_facts(&self, expr: &Expr) -> ComptimeValueFacts {
         match expr {
             Expr::Identifier(id) => {
-                if let Some(binding) = self.context.binding_facts(&id.name) {
+                let slot = self.slot_of(id);
+                if let Some(binding) = self.context.binding_facts(&slot) {
                     // A local aggregate may *contain* a reference, but borrowing the aggregate
                     // (or one of its ordinary scalar fields) does not reach that reference's
                     // pointee. Component selection below carries the field's own facts when it
@@ -466,7 +470,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
                         .reference_origins
                         .extend(binding.captured_place_origins.iter().cloned());
                     facts
-                } else if self.context.is_outer_binding(&id.name) {
+                } else if self.context.is_outer_binding(&slot) {
                     let mut facts = ComptimeValueFacts::default();
                     facts.reference_origins.insert(id.name.clone());
                     facts
@@ -537,8 +541,10 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
             Statement::LetDecl(let_decl) => {
                 let outcome = self.expr(&let_decl.expr);
                 let reference_place = self.binding_reference_place(&let_decl.expr);
-                self.context
-                    .declare(let_decl.name.clone(), outcome.value.facts.clone());
+                self.context.declare(
+                    (let_decl.name.clone(), let_decl.local),
+                    outcome.value.facts.clone(),
+                );
                 let mut value = outcome.value.clone();
                 if let Some(Type::Scalar(elem)) = &let_decl.ty_ann {
                     value.ty = Some(elem.clone());
@@ -1102,11 +1108,10 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
     }
 
     fn root_write_escapes(&self, root: &Slot) -> bool {
-        let name = &root.0;
-        self.context.is_outer_binding(name)
+        self.context.is_outer_binding(root)
             || self
                 .context
-                .binding_facts(name)
+                .binding_facts(root)
                 .is_some_and(|facts| !facts.captured_place_origins.is_empty())
     }
 
@@ -1164,20 +1169,19 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
     }
 
     fn store_binding(&mut self, slot: Slot, value: ComptimeEvalValue) {
-        let name = slot.0.clone();
-        if self.context.is_outer_binding(&name) {
-            self.context.note_escaping_write([name]);
+        if self.context.is_outer_binding(&slot) {
+            self.context.note_escaping_write([slot.0]);
             return;
         }
         let captured_place = self
             .context
-            .binding_facts(&name)
+            .binding_facts(&slot)
             .map(|binding| binding.captured_place_origins.clone())
             .unwrap_or_default();
         self.context
             .note_escaping_write(captured_place.iter().cloned());
         if captured_place.is_empty() {
-            self.context.reassign(&name, value.facts.clone());
+            self.context.reassign(&slot, value.facts.clone());
             self.env.insert(slot, value);
         }
     }
@@ -1190,14 +1194,13 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
         slot: &Slot,
         update: impl FnOnce(&mut ComptimeEvalValue) -> bool,
     ) -> bool {
-        let name = &slot.0;
-        if self.context.is_outer_binding(name) {
-            self.context.note_escaping_write([name.clone()]);
+        if self.context.is_outer_binding(slot) {
+            self.context.note_escaping_write([slot.0.clone()]);
             return false;
         }
         let captured_place = self
             .context
-            .binding_facts(name)
+            .binding_facts(slot)
             .map(|binding| binding.captured_place_origins.clone())
             .unwrap_or_default();
         self.context
@@ -1214,15 +1217,14 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
             }
             value.facts.clone()
         };
-        self.context.reassign(name, facts);
+        self.context.reassign(slot, facts);
         true
     }
 
     fn invalidate_binding(&mut self, slot: &Slot) {
-        if !self.context.is_outer_binding(&slot.0) {
+        if !self.context.is_outer_binding(slot) {
             self.env.remove(slot);
-            self.context
-                .reassign(&slot.0, ComptimeValueFacts::default());
+            self.context.reassign(slot, ComptimeValueFacts::default());
         }
     }
 
@@ -1663,7 +1665,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
             .collect();
         self.context.push_scope();
         for (
-            ((((parameter, parameter_ty), slot), parameter_can_carry_mut_reference), argument),
+            ((((_, parameter_ty), slot), parameter_can_carry_mut_reference), argument),
             writeback,
         ) in function
             .params
@@ -1674,7 +1676,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
             .zip(writebacks.iter().chain(std::iter::repeat(&None)))
         {
             self.context
-                .declare(parameter.clone(), argument.value.facts.clone());
+                .declare(slot.clone(), argument.value.facts.clone());
             let mut value = argument.value.clone();
             if let Type::Scalar(elem) = parameter_ty {
                 value.ty = Some(elem.clone());
@@ -1835,7 +1837,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
         if self.function_bodies.contains(&call.name) {
             return self.direct_call(&call.name, &call.args, args);
         }
-        let facts = self.identifier_facts(&call.name);
+        let facts = self.identifier_facts(&self.slot_named(&call.name));
         // A function value naming one function, `let cb = touch; cb(&mut x)`, is that call.
         if let (1, Some(target)) = (
             facts.callable_targets.len(),
@@ -2170,7 +2172,9 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
 
     fn bind_pattern_facts(&mut self, pattern: &Pattern, facts: &ComptimeValueFacts) {
         match pattern {
-            Pattern::Identifier(name, _) => self.context.declare(name.clone(), facts.clone()),
+            Pattern::Identifier(name, local) => {
+                self.context.declare((name.clone(), *local), facts.clone())
+            }
             Pattern::EnumVariant {
                 payload: Some(payloads),
                 ..
@@ -2210,8 +2214,8 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
             // A selected identifier arm binds the scrutinee itself. Retaining only its facts
             // made `match 2 { value => value + 1 }` lose the concrete `2` before the arm ran.
             Pattern::Identifier(name, local) => {
-                self.context.declare(name.clone(), value.facts.clone());
                 let slot = (name.clone(), *local);
+                self.context.declare(slot.clone(), value.facts.clone());
                 self.env.insert(slot.clone(), value.clone());
                 self.bind_slot(&slot);
             }
@@ -2339,7 +2343,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
                 self.bind_slot(&iterator);
                 self.context.push_scope();
                 self.context
-                    .declare(iterator.0.clone(), ComptimeValueFacts::default());
+                    .declare(iterator.clone(), ComptimeValueFacts::default());
 
                 let mut index = *start_index;
                 let end_index = *end_index;
@@ -2395,9 +2399,10 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
         let mut one_iteration = self.clone();
         one_iteration.context.enter_uncertain_path();
         one_iteration.context.push_scope();
-        one_iteration
-            .context
-            .declare(loop_stmt.iter.clone().into(), ComptimeValueFacts::default());
+        one_iteration.context.declare(
+            (loop_stmt.iter.as_str().into(), loop_stmt.local),
+            ComptimeValueFacts::default(),
+        );
         let body = one_iteration.block(&loop_stmt.body);
         one_iteration.context.pop_scope();
 
