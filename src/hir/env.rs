@@ -3235,7 +3235,7 @@ impl<'a> TypeChecker<'a> {
             if !self.speculating
                 && !is_instance
                 && !name_str.starts_with(['_', '$'])
-                && self.used_vars.contains(&var_name)
+                && self.used_vars.contains(&local)
                 && !(self.changed_vars.iter()).any(|l| self.locals[l.0 as usize].name == var_name)
             {
                 self.errors.warn(
