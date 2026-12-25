@@ -66,20 +66,14 @@ struct Counter {
 
 fn struct_literal_of_itself(v : i32) -> i32
 requires v >= 0 && v < 1000 {
-  let c = Counter {
-    n : v
-  };
-  let c = Counter {
-    n : c.n + 1
-  };
+  let c = Counter { n : v };
+  let c = Counter { n : c.n + 1 };
   return need_positive(c.n);
 }
 
 fn struct_copy_of_itself(v : i32) -> i32
 requires v > 0 && v < 1000 {
-  let c = Counter {
-    n : v
-  };
+  let c = Counter { n : v };
   if v > 1 {
     let c = c;
     return need_positive(c.n);

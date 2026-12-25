@@ -68,12 +68,8 @@ struct Counter {
 
 fn struct_literal_of_itself(v : i32) -> i32
 requires v >= 0 && v < 1000 {
-  let c = Counter {
-    n : v
-  };
-  let c = Counter {
-    n : c.n + 1
-  };
+  let c = Counter { n : v };
+  let c = Counter { n : c.n + 1 };
   // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:10: this call to 'need_positive' may not meet its precondition
   return need_positive(c.n - 1);
 }
@@ -81,9 +77,7 @@ requires v >= 0 && v < 1000 {
 // The copy has the `n` of the old `c`, which can be 0.
 fn struct_copy_of_itself(v : i32) -> i32
 requires v >= 0 && v < 1000 {
-  let c = Counter {
-    n : v
-  };
+  let c = Counter { n : v };
   if v < 5 {
     let c = c;
     // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:12: this call to 'need_positive' may not meet its precondition

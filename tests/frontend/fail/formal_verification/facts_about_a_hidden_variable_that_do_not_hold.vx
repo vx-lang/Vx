@@ -86,9 +86,7 @@ fn a_write_in_a_closure(b : bool, v : i32) -> i32 {
 fn a_write_through_a_field(b : bool, v : i32) -> i32 {
   let mut x = 5;
   if b {
-    let h = Holder {
-      p : &mut x
-    };
+    let h = Holder { p : &mut x };
     let x = 1;
     *h.p = v;
     print(x);
