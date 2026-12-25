@@ -3,9 +3,7 @@
 // From rust-lang/rust 1.95.0 tests/ui/borrowck/borrowck-for-loop-head-linkage.rs.
 //
 // RUST: E0502
-// VX: accepts
-// DIFFERS: bug #5179: Vx treats a call of a `&mut self` method on `v[i]` as a read of `v`, not
-//   as a change.
+// VX: E4003
 import std::vec;
 
 struct Text {
@@ -20,12 +18,8 @@ impl Text {
 
 fn main() -> i32 {
   let mut v = Vec<Text>::new();
-  v.push(Text {
-    len : 7i64
-  });
-  v.push(Text {
-    len : 8i64
-  });
+  v.push(Text { len : 7i64 });
+  v.push(Text { len : 8i64 });
   for x in v.iter() {
     v[1].grow(x.len);
   }

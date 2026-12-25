@@ -264,18 +264,23 @@ impl<'a> TypeChecker<'a> {
     /// that impl's have to be the same.
     pub(crate) fn bound_holds(&mut self, bound: &decl::TraitBound, ty: &Type) -> bool {
         // `Send` and `Sync` come from the fields, not only from impls.
-        if let Some(which) = super::thread_safety::ThreadTrait::from_name(&bound.trait_name) {
+        if let Some(which) = self.env.thread_trait(&bound.trait_name) {
             return self.has_thread_trait(ty, which);
         }
+        self.impl_for_bound(bound, ty).is_some()
+    }
+
+    /// The impl that makes `ty` meet `bound`, as for [`Self::bound_holds`].
+    pub(crate) fn impl_for_bound(
+        &mut self,
+        bound: &decl::TraitBound,
+        ty: &Type,
+    ) -> Option<&'a decl::ImplBlock> {
         let wanted_args = &bound.args;
         let wanted_bindings = &bound.bindings;
-        let blocks = self
-            .env
-            .impls
-            .get(bound.trait_name.as_ref())
-            .cloned()
-            .unwrap_or_default();
-        blocks.iter().any(|ib| {
+        let env = self.env;
+        let blocks = env.impls.get(bound.trait_name.as_ref())?;
+        blocks.iter().copied().find(|ib| {
             let mut impl_mapping = HashMap::new();
             if !self.impl_applies(ib, ty, &mut impl_mapping) {
                 return false;

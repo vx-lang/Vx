@@ -1,0 +1,126 @@
+//===- a_method_of_a_private_trait_from_another_file.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A method of a trait impl has the level of its trait. `Measure` is private to `shapes.vx`, so no
+// other file can call `size` or the default method `twice`. `Scale` is `pkg`, so `inside.vx` in the
+// package `shapes` can call `scale`, and `main.vx` cannot. `shapes.vx` can call its own methods,
+// also through a generic function and a macro. `ok.vx` calls only what it can, and runs.
+//
+// RUN: split-file %s %t
+// RUN: not vxc --package shapes=%t/shapes %t/main.vx 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not vxc -j 4 --package shapes=%t/shapes %t/main.vx 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not vxc --package shapes=%t/shapes %t/named.vx 2>&1 | FileCheck %s --check-prefix=NAMED --implicit-check-not=Error
+// RUN: vxc --package shapes=%t/shapes %t/ok.vx 2>&1 | FileCheck %s --check-prefix=OUT
+//
+// CHECK: Error[E5005] at {{.*}}main.vx:6:13: `Point::size` is a method of the trait `Measure`, which is private to `shapes.vx`. Write `pub trait Measure` there, so that other files can call its methods
+// CHECK: Error[E5005] at {{.*}}main.vx:7:11: `Point::size` is a method of the trait `Measure`, which is private to `shapes.vx`
+// CHECK: Error[E5005] at {{.*}}main.vx:8:13: `Point::twice` is a method of the trait `Measure`, which is private to `shapes.vx`
+// CHECK: Error[E5005] at {{.*}}main.vx:9:13: `Point::scale` is a method of the trait `Scale`, which is `pkg` in `shapes.vx`. So only the package `shapes` can call it. Write `pub trait Scale` there, so that other packages can call its methods
+// CHECK: Error[E5005] at {{.*}}main.vx:9:23: `Point::scale` is a method of the trait `Scale`, which is `pkg` in `shapes.vx`
+// CHECK: Error[E5005] at {{.*}}inside.vx:4:42: in `inside`, imported from `shapes::inside` and used by this program: `Point::size` is a method of the trait `Measure`, which is private to `shapes.vx`
+// CHECK: 6 error(s) emitted
+//
+// A call that names the trait gets one error, for the name.
+// NAMED: Error[E5005] at {{.*}}named.vx:5:10: `Measure` is private to `shapes.vx`. Write `pub trait Measure` there, so that other files can name it
+// NAMED: 1 error(s) emitted
+//
+// OUT: {{^}}area 9, size 12, macro 3{{$}}
+
+//--- shapes/shapes.vx
+pub struct Point {
+  pub x : i64,
+}
+
+trait Measure {
+  fn size(self : &Self) -> i64;
+
+  fn twice(self : &Self) -> i64 {
+    return self.size() * 2;
+  }
+}
+
+pkg trait Scale {
+  fn scale(self : &Self) -> i64;
+}
+
+pub trait Area {
+  fn area(self : &Self) -> i64;
+}
+
+impl Measure for Point {
+  fn size(self : &Point) -> i64 {
+    return self.x;
+  }
+}
+
+impl Scale for Point {
+  fn scale(self : &Point) -> i64 {
+    return self.x * 10;
+  }
+}
+
+impl Area for Point {
+  fn area(self : &Point) -> i64 {
+    return self.x * self.x;
+  }
+}
+
+pub fn origin() -> Point {
+  return Point { x : 3 };
+}
+
+fn total<T : Measure>(t : &T) -> i64 {
+  return t.size();
+}
+
+pub fn size_of(p : &Point) -> i64 {
+  return p.size() + p.twice() + total(p);
+}
+
+macro_rules size_of_point {
+  ($p : expr) => {
+    $p.size()
+  };
+}
+
+//--- shapes/inside.vx
+import shapes::shapes;
+
+pub fn inside(p : &Point) -> i64 {
+  return p.scale() + Point::scale(p) + p.size();
+}
+
+//--- main.vx
+import shapes::shapes;
+import shapes::inside;
+
+fn main() -> i32 {
+  let p = origin();
+  let a = p.size();
+  let b = Point::size(&p);
+  let c = p.twice();
+  let d = p.scale() + Point::scale(&p);
+  let e = p.area() + size_of(&p) + size_of_point!(p);
+  return (a + b + c + d + e + inside(&p)) as i32;
+}
+
+//--- named.vx
+import shapes::shapes;
+
+fn main() -> i32 {
+  let p = origin();
+  return Measure::size(&p) as i32;
+}
+
+//--- ok.vx
+import shapes::shapes;
+
+fn main() -> i32 {
+  let p = origin();
+  println!("area {}, size {}, macro {}", p.area(), size_of(&p), size_of_point!(p));
+  return 0;
+}

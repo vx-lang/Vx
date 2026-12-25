@@ -1,0 +1,32 @@
+// `a` borrows the field `q4.n`. The program calls `q4.set(a)`, which takes `&mut self` while `a`
+// is still in use.
+//
+// RUST: E0502
+// VX: E4003
+struct R {
+  p : &i64,
+  n : i64,
+}
+
+impl R {
+  fn set(self : &mut Self, x : &i64) -> void {
+    self.p = x;
+  }
+
+  fn set_with(self : &mut Self, m : &mut i64, x : &i64) -> void {
+    *m = *m + 1i64;
+    self.p = x;
+  }
+}
+
+fn make_r(x : &i64) -> R {
+  return R { p : x, n : 0i64 };
+}
+
+fn main() -> i32 {
+  let mut x1 = 8i64;
+  let mut q4 = make_r(&x1);
+  let a = &q4.n;
+  q4.set(a);
+  return 0;
+}

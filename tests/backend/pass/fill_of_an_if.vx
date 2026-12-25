@@ -89,21 +89,13 @@ Topology Device {
 }
 
 fn fill_shared() on Topology::Device -> void {
-  let mut shared = Tensor<i64, [4], Memory::SMEM>::fill(if false {
-    3i64
-  } else {
-    5i64
-  });
+  let mut shared = Tensor<i64, [4], Memory::SMEM>::fill(if false { 3i64 } else { 5i64 });
   shared[0] = 5i64;
   return;
 }
 
 fn main() -> i32 {
-  let v0: Tensor<i64, [4]> = Tensor<i64, [4]>::fill(if false {
-    0i64
-  } else {
-    5i64
-  });
+  let v0: Tensor<i64, [4]> = Tensor<i64, [4]>::fill(if false { 0i64 } else { 5i64 });
   print(v0[1]);
   spawn on(Topology::Device) {
     fill_shared();

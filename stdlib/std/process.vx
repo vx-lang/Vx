@@ -9,11 +9,15 @@
 // a `&Processes`. The compiler does not check the program that starts, and that program can open
 // files, use the network and read the environment variables. So `&Processes` gives every other
 // right in practice. Give it only to code that you trust with all of them.
+//
+// The IDs of this program, `current_uid`, `effective_uid` and `process_id`, need no right. A
+// number gives no access by itself.
 //===----------------------------------------------------------------------===//
 
 import core::result;
 import std::string;
 import std::vec;
+import core::marker;
 
 extern {
   /// The Rust core behind `Processes::run`. `vx_process_new` makes a command for a program,
@@ -23,19 +27,43 @@ extern {
   fn vx_process_new(program : *mut i8) -> *mut i8;
   fn vx_process_arg(command : *mut i8, arg : *mut i8) -> void;
   fn vx_process_run(command : *mut i8, code : *mut i32) -> i32;
+  /// The Rust core behind `current_uid`, `effective_uid` and `process_id`.
+  fn vx_process_uid() -> u32;
+  fn vx_process_effective_uid() -> u32;
+  fn vx_process_id() -> i32;
+}
+
+/// The real user ID of this program: the user who started it.
+pub fn current_uid() -> u32 {
+  return unsafe { vx_process_uid() };
+}
+
+/// The effective user ID of this program: the user whose rights it has. It differs from
+/// `current_uid()` only in a program that runs as another user, such as a set-user-ID program.
+/// `UnixStream::peer_credentials` gives the effective user ID of the peer.
+pub fn effective_uid() -> u32 {
+  return unsafe { vx_process_effective_uid() };
+}
+
+/// The process ID of this program.
+pub fn process_id() -> i32 {
+  return unsafe { vx_process_id() };
 }
 
 /// The right to start other programs. Only this file can make a `Processes`, and a program gets
 /// one in its `Root` (`std::root`). A function that gets a `&Processes` uses it during the call
 /// and cannot keep it.
 pub struct Processes {
-  invariant true,
+  // No other file can set this field, so no other file can make a `Processes`.
+  private : PhantomData<Processes>,
 }
 
 /// The process right of the program, for `std::root`. Only `std` can call it, because a second
 /// `Processes` gives the right to code that did not get it.
 pkg unsafe fn processes_of_the_program() -> Processes {
-  return Processes {};
+  return Processes {
+    private : PhantomData<Processes> {}
+  };
 }
 
 /// Why `Processes::run` gave no exit code.

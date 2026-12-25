@@ -1,0 +1,104 @@
+//===- a_field_that_holds_a_mut_reference_is_used_after_a_move.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// A field with nothing to drop is copied, but a struct that holds a `&mut` is moved: a copy of
+// it would give two `&mut` to one place. So after `take(x.b)`, `x.b` has no value. A `match` on
+// such a field that binds a name takes the field too.
+import core::option;
+
+struct B {
+  r : &mut i64,
+}
+
+struct A {
+  a : i64,
+  b : B,
+}
+
+struct G<T> {
+  t : T,
+}
+
+struct H {
+  g : G<B>,
+}
+
+fn take(b : B) -> &mut i64 {
+  return b.r;
+}
+
+fn take_g(g : G<B>) -> &mut i64 {
+  return g.t.r;
+}
+
+// CHECK: Error[E4001] {{.*}}:[[@LINE+5]]:14: `x.b` was moved out of `x` and has no value
+fn a_borrow_after_the_move() -> void {
+  let mut y = 1i64;
+  let x = A { a : 1, b : B { r : &mut y } };
+  let m = take(x.b);
+  let p = &x.b;
+  *m = 5;
+  println!("{} {}", *p.r, x.a);
+}
+
+// CHECK: Error[E4001] {{.*}}:[[@LINE+5]]:18: `x.b` was moved out of `x` and has no value
+fn a_second_move() -> void {
+  let mut y = 1i64;
+  let x = A { a : 1, b : B { r : &mut y } };
+  let m = take(x.b);
+  let n = take(x.b);
+  *m = 5;
+  *n = 6;
+}
+
+// CHECK: Error[E4001] {{.*}}:[[@LINE+5]]:20: `h.g` was moved out of `h` and has no value
+fn a_generic_struct_that_holds_it() -> void {
+  let mut y = 1i64;
+  let h = H { g : G<B> { t : B { r : &mut y } } };
+  let m = take_g(h.g);
+  let n = take_g(h.g);
+  *m = 5;
+  *n = 6;
+}
+
+struct O {
+  o : Option<&mut i64>,
+}
+
+// CHECK: Error[E4001] {{.*}}:[[@LINE+12]]:19: `x.o` was moved out of `x` and has no value
+fn a_match_that_binds_a_name() -> void {
+  let mut z = 1i64;
+  let x = O { o : Option<&mut i64>::Some(&mut z) };
+  let m = match x.o {
+    Option<&mut i64>::Some(r) => {
+      r
+    },
+    Option<&mut i64>::None() => {
+      panic("none")
+    }
+  };
+  let n = match x.o {
+    Option<&mut i64>::Some(r) => {
+      r
+    },
+    Option<&mut i64>::None() => {
+      panic("none")
+    }
+  };
+  *m = 5;
+  *n = 6;
+}
+
+fn main() -> i32 {
+  a_borrow_after_the_move();
+  a_second_move();
+  a_generic_struct_that_holds_it();
+  a_match_that_binds_a_name();
+  return 0;
+}

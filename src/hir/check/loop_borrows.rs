@@ -42,8 +42,9 @@ type HolderKey = (Symbol, usize);
 /// is the borrowed variable and the record of the borrow.
 type ActiveCarried = HashMap<HolderKey, Vec<(Symbol, BorrowRecord)>>;
 /// What makes two carried borrows the same one: the borrowed variable, the holder, whether the
-/// borrow is mutable, and the path inside the borrowed variable.
-type CarriedKey = (Symbol, Option<String>, bool, Vec<String>);
+/// borrow is mutable, the path inside the borrowed variable, and whether it goes through a
+/// reference.
+type CarriedKey = (Symbol, Option<String>, bool, Vec<String>, bool);
 
 /// One entry of a [`LoopBorrowLog`], in the order in which the checker checked the body.
 #[derive(Clone)]
@@ -104,6 +105,7 @@ fn carried_key(base: &Symbol, record: &BorrowRecord) -> CarriedKey {
         record.borrower_name.clone(),
         record.is_mut,
         record.path.clone(),
+        record.through_reference,
     )
 }
 
@@ -113,12 +115,9 @@ fn push_unique_carried(
     base: Symbol,
     record: BorrowRecord,
 ) -> bool {
-    let exists = list.iter().any(|(b, r)| {
-        b == &base
-            && r.borrower_name == record.borrower_name
-            && r.is_mut == record.is_mut
-            && r.path == record.path
-    });
+    let exists = list
+        .iter()
+        .any(|(b, r)| b == &base && r.same_borrow(&record));
     if !exists {
         list.push((base, record));
     }
@@ -337,6 +336,24 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Same as [`Self::copy_borrows_through_to_tracked`], marking copied paths inexact (`[*]`)
+    /// for a reference returned from a call.
+    pub(crate) fn copy_borrows_through_to_coarsened_tracked(
+        &mut self,
+        from: &str,
+        to: Option<&str>,
+        scope_depth: usize,
+    ) {
+        let reached = self
+            .borrow
+            .copy_borrows_through_to_coarsened(from, to, scope_depth);
+        if let Some(to) = to {
+            for var in reached {
+                self.record_loop_copy(&var, to);
+            }
+        }
+    }
+
     /// Logs that `to` got the borrows of `from`.
     fn record_loop_copy(&mut self, from: &str, to: &str) {
         if self.speculating || self.borrow.loop_logs.is_empty() || from == to {
@@ -359,7 +376,7 @@ impl<'a> TypeChecker<'a> {
                 .scopes
                 .get(to_depth - 1)
                 .and_then(|s| s.get(to))
-                .is_some_and(|(t, _)| !self.type_can_hold_reference(t))
+                .is_some_and(|v| !self.type_can_hold_reference(&v.ty.0))
         {
             return;
         }
@@ -500,7 +517,7 @@ impl<'a> TypeChecker<'a> {
             .iter()
             .take(outer_depth)
             .rev()
-            .find_map(|s| s.get(name).map(|(t, _)| t))
+            .find_map(|s| s.get(name).map(|v| &v.ty.0))
     }
 
     /// The scope depth of the variable `name` that is declared before the loop.
@@ -618,6 +635,8 @@ impl<'a> TypeChecker<'a> {
             let mut left = std::mem::take(&mut pass.left);
             for (_, record) in &mut left {
                 record.carried_from = None;
+                // `q[j]` in one pass and `q[j]` in the next can be different rows.
+                crate::hir::places::forget_terms(&mut record.path);
             }
             left.retain(|(base, record)| known.insert(carried_key(base, record)));
             if left.is_empty() {

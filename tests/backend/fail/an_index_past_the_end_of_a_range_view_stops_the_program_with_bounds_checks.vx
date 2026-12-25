@@ -1,0 +1,34 @@
+//===- an_index_past_the_end_of_a_range_view_stops_the_program_with_bounds_checks.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `write(i)` makes the view `a = q[0..2]`, rows 0 and 1 of `q`, and writes 7 to `a[i][0]`. `a[1]`
+// is the last row of `a`. `a[2]` is past the end of `a`, but inside `q`.
+//
+// With `-fbounds-checks`, `a[2]` stops the program with an error, at -O0 and at -O2.
+//
+// Default code generator only: the legacy one refuses a range index with an error message.
+//
+// REQUIRES: flat-codegen
+// RUN: not vxc %s -fbounds-checks 2>&1 | FileCheck %s
+// RUN: not vxc %s -fbounds-checks -O2 2>&1 | FileCheck %s
+//
+// CHECK: {{^}}a[1] wrote q[1]: 7{{$}}
+// CHECK-NEXT: {{^}}index out of bounds: an index is outside the shape of the tensor{{$}}
+// CHECK-NOT: a[2] wrote
+
+fn write(i : i64) -> i32 {
+  let mut q = Tensor<i32, [4, 1]>::fill(0);
+  let mut a = q[0..2];
+  a[i][0] = 7;
+  return q[i][0];
+}
+
+fn main() -> i32 {
+  println!("a[1] wrote q[1]: {}", write(1));
+  println!("a[2] wrote q[2]: {}", write(2));
+  return 0;
+}

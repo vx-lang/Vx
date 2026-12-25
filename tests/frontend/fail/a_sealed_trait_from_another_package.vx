@@ -1,0 +1,136 @@
+//===- a_sealed_trait_from_another_package.vx - Vx Compiler -----*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Each file can use a `pub sealed trait`, and only its own package can implement it. `Shape` is a
+// sealed trait of the package `shapes`, so `triangle.vx` in the package can implement it, and
+// `main.vx` cannot. An impl that a macro of `shapes.vx` writes belongs to the file that calls the macro.
+// Each file can call the methods of the trait and name it in a bound: `ok.vx` runs. A file of a
+// package can import a file of the program, but it cannot implement a sealed trait of the program.
+//
+// RUN: split-file %s %t
+// RUN: not vxc --package shapes=%t/shapes %t/main.vx 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not vxc -j 4 --package shapes=%t/shapes %t/main.vx 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc --package shapes=%t/shapes %t/ok.vx 2>&1 | FileCheck %s --check-prefix=OUT
+// RUN: not vxc --package helpers=%t/helpers %t/program.vx 2>&1 | FileCheck %s --check-prefix=PROGRAM --implicit-check-not=Error
+// RUN: not vxc -j 4 --package helpers=%t/helpers %t/program.vx 2>&1 | FileCheck %s --check-prefix=PROGRAM --implicit-check-not=Error
+//
+// CHECK: Error[E5008] at {{.*}}main.vx:7:1: `Shape` is a sealed trait in `shapes.vx`, so only the package `shapes` can implement it. Move the impl into that package, or write `pub trait Shape` in `shapes.vx`
+// CHECK: Error[E5008] at {{.*}}main.vx:17:1: `Shape` is a sealed trait in `shapes.vx`, so only the package `shapes` can implement it
+// CHECK: 2 error(s) emitted
+//
+// OUT: {{^}}sides 13{{$}}
+//
+// PROGRAM: Error[E5008] at {{.*}}helpers.vx:7:1: `Corner` is a sealed trait in `corners.vx`, so only the files of the program can implement it. Move the impl into a file of the program, or write `pub trait Corner` in `corners.vx`
+// PROGRAM: 1 error(s) emitted
+
+//--- shapes/shapes.vx
+pub sealed trait Shape {
+  fn sides(self : &Self) -> i64;
+}
+
+pub struct Square {
+  pub side : i64,
+}
+
+impl Shape for Square {
+  fn sides(self : &Square) -> i64 {
+    return 4;
+  }
+}
+
+pub fn count<T : Shape>(t : &T) -> i64 {
+  return t.sides();
+}
+
+macro_rules shape_of {
+  ($t : ident) => {
+    impl Shape for $t {
+      fn sides(self : &$t) -> i64 {
+        return 1;
+      }
+    }
+  };
+}
+
+//--- shapes/triangle.vx
+import shapes::shapes;
+
+pub struct Triangle {
+  pub side : i64,
+}
+
+impl Shape for Triangle {
+  fn sides(self : &Triangle) -> i64 {
+    return 3;
+  }
+}
+
+//--- main.vx
+import shapes::shapes;
+
+struct Circle {
+  r : i64,
+}
+
+impl Shape for Circle {
+  fn sides(self : &Circle) -> i64 {
+    return 0;
+  }
+}
+
+struct Dot {
+  x : i64,
+}
+
+shape_of!(Dot);
+
+fn main() -> i32 {
+  let s = Square { side : 2 };
+  return (count(&s) + s.sides()) as i32;
+}
+
+//--- ok.vx
+import shapes::shapes;
+import shapes::triangle;
+
+fn total<T : Shape>(a : &T, b : &T) -> i64 {
+  return a.sides() + b.sides();
+}
+
+fn main() -> i32 {
+  let s = Square { side : 2 };
+  let t = Triangle { side : 1 };
+  println!("sides {}", count(&s) + t.sides() + total(&t, &t));
+  return 0;
+}
+
+//--- corners.vx
+pub sealed trait Corner {
+  fn corners(self : &Self) -> i64;
+}
+
+//--- helpers/helpers.vx
+import corners;
+
+pub struct Box {
+  pub side : i64,
+}
+
+impl Corner for Box {
+  fn corners(self : &Box) -> i64 {
+    return 4;
+  }
+}
+
+//--- program.vx
+import corners;
+import helpers::helpers;
+
+fn main() -> i32 {
+  let b = Box { side : 1 };
+  return b.corners() as i32;
+}

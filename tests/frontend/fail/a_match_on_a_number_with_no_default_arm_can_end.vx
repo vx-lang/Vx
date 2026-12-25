@@ -139,9 +139,7 @@ fn a_written_return_of_a_struct(x : i32) -> Point {
   // CHECK: Error[E3020] at {{.*}}.vx:[[@LINE+1]]:10: this `match` has no arm for some values of type `i32`
   return match x {
     0 => {
-      return Point {
-        x: 7
-      };
+      return Point { x: 7 };
     }
   };
 }

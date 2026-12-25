@@ -19,19 +19,19 @@
 // RUN: env VX_TASK_RUNTIME=shared not vxc %s --run 2>&1 | FileCheck %s
 
 // CHECK: vx: deadlock: each task of the program waits, and nothing can wake one. The program stops.
-// CHECK-NEXT: {{^}}  the main code waits for the end of the task from the `spawn` at {{.*}}.vx:74{{$}}
-// CHECK-NEXT: {{^}}  a task waits in `recv` at {{.*}}.vx:53 on channel 1, made at {{.*}}.vx:70, which only the task from the `spawn` at {{.*}}.vx:74 can send on{{$}}
-// CHECK-NEXT: {{^}}    in the task from the `spawn` at {{.*}}.vx:74{{$}}
-// CHECK-NEXT: {{^}}  a task waits in `recv` at {{.*}}.vx:53 on channel 2, made at {{.*}}.vx:70, which only the task from the `spawn` at {{.*}}.vx:74 can send on{{$}}
-// CHECK-NEXT: {{^}}    in the task from the `spawn` at {{.*}}.vx:74{{$}}
-// CHECK-NEXT: {{^}}  a task waits in `recv` at {{.*}}.vx:53 on channel 3, made at {{.*}}.vx:70, which only the task from the `spawn` at {{.*}}.vx:74 can send on{{$}}
-// CHECK-NEXT: {{^}}    in the task from the `spawn` at {{.*}}.vx:74{{$}}
+// CHECK-NEXT: {{^}}  the main code waits for the end of the task from the `spawn` at {{.*}}.vx:72{{$}}
+// CHECK-NEXT: {{^}}  a task waits in `recv` at {{.*}}.vx:53 on channel 1, made at {{.*}}.vx:70, which only the task from the `spawn` at {{.*}}.vx:72 can send on{{$}}
+// CHECK-NEXT: {{^}}    in the task from the `spawn` at {{.*}}.vx:72{{$}}
+// CHECK-NEXT: {{^}}  a task waits in `recv` at {{.*}}.vx:53 on channel 2, made at {{.*}}.vx:70, which only the task from the `spawn` at {{.*}}.vx:72 can send on{{$}}
+// CHECK-NEXT: {{^}}    in the task from the `spawn` at {{.*}}.vx:72{{$}}
+// CHECK-NEXT: {{^}}  a task waits in `recv` at {{.*}}.vx:53 on channel 3, made at {{.*}}.vx:70, which only the task from the `spawn` at {{.*}}.vx:72 can send on{{$}}
+// CHECK-NEXT: {{^}}    in the task from the `spawn` at {{.*}}.vx:72{{$}}
 // CHECK: {{^}}  the waits form a cycle:{{$}}
-// CHECK-NEXT: {{^}}    the task from the `spawn` at {{.*}}.vx:74 waits in `recv` at {{.*}}.vx:53 on channel {{[123]}}, made at {{.*}}.vx:70, which only the task from the `spawn` at {{.*}}.vx:74 can send on{{$}}
+// CHECK-NEXT: {{^}}    the task from the `spawn` at {{.*}}.vx:72 waits in `recv` at {{.*}}.vx:53 on channel {{[123]}}, made at {{.*}}.vx:70, which only the task from the `spawn` at {{.*}}.vx:72 can send on{{$}}
 // CHECK-NEXT: {{^}}  the waits form a cycle:{{$}}
-// CHECK-NEXT: {{^}}    the task from the `spawn` at {{.*}}.vx:74 waits in `recv` at {{.*}}.vx:53 on channel {{[123]}}, made at {{.*}}.vx:70, which only the task from the `spawn` at {{.*}}.vx:74 can send on{{$}}
+// CHECK-NEXT: {{^}}    the task from the `spawn` at {{.*}}.vx:72 waits in `recv` at {{.*}}.vx:53 on channel {{[123]}}, made at {{.*}}.vx:70, which only the task from the `spawn` at {{.*}}.vx:72 can send on{{$}}
 // CHECK-NEXT: {{^}}  the waits form a cycle:{{$}}
-// CHECK-NEXT: {{^}}    the task from the `spawn` at {{.*}}.vx:74 waits in `recv` at {{.*}}.vx:53 on channel {{[123]}}, made at {{.*}}.vx:70, which only the task from the `spawn` at {{.*}}.vx:74 can send on{{$}}
+// CHECK-NEXT: {{^}}    the task from the `spawn` at {{.*}}.vx:72 waits in `recv` at {{.*}}.vx:53 on channel {{[123]}}, made at {{.*}}.vx:70, which only the task from the `spawn` at {{.*}}.vx:72 can send on{{$}}
 // CHECK-NEXT: {{^}}  the channels of these waits:{{$}}
 // CHECK-NEXT: {{^}}    channel 1, made at {{.*}}.vx:70: 1 wait in `recv` and 0 in `send`. 1 `Sender` is not dropped.{{$}}
 // CHECK-NEXT: {{^}}    channel 2, made at {{.*}}.vx:70: 1 wait in `recv` and 0 in `send`. 1 `Sender` is not dropped.{{$}}
@@ -68,9 +68,7 @@ fn main() -> i32 {
   tasks {
     for _i in 0i64..PASSES {
       let (tx, rx) = channel<i64>(1);
-      let e = Ends {
-        tx: tx, rx: rx
-      };
+      let e = Ends { tx: tx, rx: rx };
       spawn {
         wait_then_send(e);
       };

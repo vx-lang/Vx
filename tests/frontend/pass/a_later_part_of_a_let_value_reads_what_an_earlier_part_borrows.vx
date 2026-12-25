@@ -52,9 +52,7 @@ fn a_read_of_an_element() -> void {
 
 // CHECK: a read of a field: 4 2{{$}}
 fn a_read_of_a_field() -> void {
-  let mut c = Counter {
-    n : 1
-  };
+  let mut c = Counter { n : 1 };
   let p = (&mut c, c.n + 1);
   let (a, k) = p;
   a.n = 4;

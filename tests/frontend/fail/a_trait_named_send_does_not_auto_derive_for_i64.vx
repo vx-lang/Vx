@@ -1,0 +1,48 @@
+//===- a_trait_named_send_does_not_auto_derive_for_i64.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not vxc -j 2 %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// The program declares its own trait `Send`. A generic bound `T : Send` must check impls of
+// that trait, not the library's `core::marker::Send`, so `i64` fails the bound. A task still
+// enforces the library's `Send` on `Arc<SharedCell<i64>>` in both normal and parallel compiles.
+
+import core::cell;
+import std::sync::arc;
+
+trait Send {
+  fn post(self : &Self) -> i64;
+}
+
+fn dispatch<T : Send>(x : &T) -> i64 {
+  return x.post();
+}
+
+fn hold(_a : Arc<SharedCell<i64>>) -> void {
+}
+
+// CHECK-DAG: Error[E3055] at {{.*}}a_trait_named_send_does_not_auto_derive_for_i64.vx:[[@LINE+5]]:5: the task moves 'c' into itself, so its type 'Arc<SharedCell<i64>>' must be `Send`: `unsafe impl Send for Arc<T>` needs `T : Sync`, and 'SharedCell<i64>' is never `Sync`
+fn move_an_arc_of_a_cell_into_a_task() -> void {
+  let a = Arc<SharedCell<i64>>::new(SharedCell<i64>::new(1));
+  tasks {
+    let c = a.clone();
+    spawn {
+      hold(c);
+    };
+  };
+}
+
+fn main() -> i32 {
+  let n : i64 = 5;
+  // CHECK-DAG: Error at {{.*}}a_trait_named_send_does_not_auto_derive_for_i64.vx:[[@LINE+1]]:{{[0-9]+}}: Type 'i64' does not implement trait 'Send' required by parameter 'T'{{$}}
+  let _r = dispatch(&n);
+  move_an_arc_of_a_cell_into_a_task();
+  return 0;
+}
+
+// CHECK: 2 error(s) emitted

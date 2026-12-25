@@ -11,16 +11,12 @@ struct Mine {
 
 impl Mine {
   fn renamed(self : Self) -> Mine {
-    return Mine {
-      test : 2i64, other : self.other
-    };
+    return Mine { test : 2i64, other : self.other };
   }
 }
 
 fn main() -> i32 {
-  let start = Mine {
-    test : 1i64, other : 0i64
-  };
+  let start = Mine { test : 1i64, other : 0i64 };
   let end = start.renamed();
   println!("{} {}", end.test, start.test);
   return 0;

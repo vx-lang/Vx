@@ -29,6 +29,7 @@ use crate::syntax::{Dim, GenericParam, Span, Statement};
 fn extent_method(tensor: &Symbol, axis: usize, span: Span) -> Expr {
     Expr::MethodCall(MethodCallExpr::new(
         Box::new(Expr::Identifier(IdentifierExpr {
+            local: None,
             name: tensor.clone(),
             span,
         })),
@@ -48,6 +49,7 @@ fn extent_value(tensor: &Symbol, axis: usize, span: Span) -> Expr {
     let read = Expr::IndexAccess(IndexAccessExpr::new(
         Box::new(Expr::MemberAccess(MemberAccessExpr::new(
             Box::new(Expr::Identifier(IdentifierExpr {
+                local: None,
                 name: tensor.clone(),
                 span,
             })),
@@ -118,13 +120,17 @@ impl crate::hir::TypeChecker<'_> {
 
     /// Declares the extent names of `params` in the scope of the body: each is a `usize` that
     /// nothing changes.
-    pub(crate) fn declare_extent_names(&mut self, params: &[(Symbol, Type)]) {
+    pub(crate) fn declare_extent_names(&mut self, func: &crate::syntax::Function) {
+        let params = &func.params;
         let mut homes = HashMap::new();
         for (name, p, axis) in crate::syntax::types::extent_names(params) {
             if homes.contains_key(&name) {
                 continue;
             }
-            self.insert(name.to_string(), Type::Scalar(ElementType::USize));
+            let local = func
+                .extent_local(homes.len(), &name)
+                .expect("the locals of the function are numbered");
+            self.insert_local(name.to_string(), Type::Scalar(ElementType::USize), local);
             homes.insert(name, (params[p].0.clone(), axis));
         }
         self.extent_homes = homes;
@@ -134,7 +140,9 @@ impl crate::hir::TypeChecker<'_> {
     /// name.
     pub(crate) fn check_extent_name_read(&mut self, name: &Symbol, span: Span) -> Option<Type> {
         let (tensor, axis) = self.extent_homes.get(name).cloned()?;
-        self.used_vars.insert(name.clone());
+        if let Some(local) = self.local_of(name) {
+            self.used_vars.insert(local);
+        }
         if self.is_moved(tensor.as_ref()) {
             if !self.speculating {
                 self.errors.error_with_code(
@@ -217,12 +225,13 @@ impl crate::hir::TypeChecker<'_> {
         // variable hides. A type found any other way can keep a name that is no longer true,
         // as the type of a slice of the tensor can.
         if let Expr::Identifier(id) = arg {
-            let hidden = self.declared_vars.iter().any(|(v, _)| *v == id.name);
+            let hidden = self.declared_vars.iter().any(|(v, ..)| *v == id.name);
             if let Some(ty) = self.borrow.current_params.get(&id.name) {
                 if let (Type::Tensor(_, dims, _), false) = (ty.behind_refs(), hidden) {
                     if let Some(Dim::Dyn(Some(m))) = dims.get(axis) {
                         if self.extent_homes.contains_key(m) {
                             return Some(Expr::Identifier(IdentifierExpr {
+                                local: None,
                                 name: m.clone(),
                                 span: id.span,
                             }));

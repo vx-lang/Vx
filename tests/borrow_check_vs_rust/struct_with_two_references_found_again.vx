@@ -15,9 +15,7 @@ fn first(a : &i64, b : &i64) -> &i64 {
 }
 
 fn make_r2(x : &i64, y : &i64) -> R2 {
-  return R2 {
-    p : x, q : y
-  };
+  return R2 { p : x, q : y };
 }
 
 fn main() -> i32 {

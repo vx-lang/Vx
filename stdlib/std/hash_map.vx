@@ -349,8 +349,9 @@ impl<K : Hash + Eq, V> HashMap<K, V> {
   }
 
   // Puts a key that the map does not hold in the first free slot on its search path, and gives
-  // that slot.
-  fn put_new(self : &mut HashMap<K, V>, key : K, value : V, h : u64) -> i32 {
+  // that slot. `pkg`: LLVM inlines a private function into its only caller, and `get_or_insert`
+  // is then too large to inline into a loop.
+  pkg fn put_new(self : &mut HashMap<K, V>, key : K, value : V, h : u64) -> i32 {
     let mut i = self.free_slot(h);
     if self.ctrl_byte(i) == MAP_EMPTY {
       if self.growth_left == 0 {
@@ -449,16 +450,12 @@ impl<K : Hash + Eq, V> HashMap<K, V> {
 
   /// An iterator over references to the keys, in no particular order.
   pub fn keys(self : &HashMap<K, V>) -> MapKeys<K, V> {
-    return MapKeys<K, V> {
-      map : self, at : 0
-    };
+    return MapKeys<K, V> { map : self, at : 0 };
   }
 
   /// An iterator over references to the values, in the order of `keys`.
   pub fn values(self : &HashMap<K, V>) -> MapValues<K, V> {
-    return MapValues<K, V> {
-      map : self, at : 0
-    };
+    return MapValues<K, V> { map : self, at : 0 };
   }
 }
 

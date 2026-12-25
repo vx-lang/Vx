@@ -183,6 +183,8 @@ inductive Expr where
   | deref (target : Expr)
   /-- `if cond { thenValue } else { elseValue }`, which has a value. -/
   | ifElse (cond thenValue elseValue : Expr)
+  /-- `Type<args>::fn(args)`, such as `Shared<Node>::new(n)`. -/
+  | assocCall (ty : Ty) (fn : Ident) (args : List Expr)
   deriving BEq, Repr
 
 /-- A place that a statement can assign to. -/
@@ -291,11 +293,14 @@ inductive Item where
   | const (decl : ConstDecl)
   /-- `impl Copy for Name {}`. A Vx struct or enum moves unless it implements `Copy`. -/
   | implCopy (name : Ident)
+  /-- `impl Clone for Name { fn clone(self : &Name) -> Name { return helper(self); } }`. The
+  helper is a function of the module, because the tree has no `self`. -/
+  | implClone (name : Ident) (helper : Ident)
   deriving BEq, Repr
 
 /-- One Vx source file. Each import is a path such as `core::option`. The printer adds the
-imports that the tree needs by itself: `core::num` for a float literal or a method of a float, and
-`core::marker` for `Copy`. -/
+imports that the tree needs by itself: `core::num` for a float literal or a method of a float,
+`core::marker` for `Copy` and `core::clone` for `Clone`. -/
 structure Module where
   imports : List (List Ident)
   items : List Item

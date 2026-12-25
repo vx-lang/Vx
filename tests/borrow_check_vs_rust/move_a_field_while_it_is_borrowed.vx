@@ -3,8 +3,7 @@
 // From rust-lang/rust 1.95.0 tests/ui/borrowck/borrowck-field-sensitivity.rs.
 //
 // RUST: E0505
-// VX: accepts
-// DIFFERS: bug #5175: Vx does not check a move out of a field against a borrow of that field.
+// VX: E4007
 import std::vec;
 
 struct A {
@@ -17,9 +16,7 @@ fn take(b : Vec<i64>) -> i32 {
 }
 
 fn main() -> i32 {
-  let x = A {
-    a : 1i64, b : Vec<i64>::new()
-  };
+  let x = A { a : 1i64, b : Vec<i64>::new() };
   let p = &x.b;
   let n = take(x.b);
   println!("{} {} {}", n, p.len(), x.a);

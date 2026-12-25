@@ -14,9 +14,6 @@ struct Point {
 }
 
 pub fn hidden_sum() -> i64 {
-  let p = Point {
-    y : 10,
-    z : 10
-  };
+  let p = Point { y : 10, z : 10 };
   return p.y + p.z;
 }

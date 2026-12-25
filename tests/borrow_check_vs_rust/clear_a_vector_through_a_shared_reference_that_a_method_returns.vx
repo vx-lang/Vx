@@ -17,9 +17,7 @@ impl Client {
 }
 
 fn main() -> i32 {
-  let client = Client {
-    inner : Vec<i64>::new()
-  };
+  let client = Client { inner : Vec<i64>::new() };
   let inner = client.get_inner_ref();
   inner.clear();
   return 0;

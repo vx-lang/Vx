@@ -1,0 +1,61 @@
+//===- a_private_struct_of_another_file_gets_one_error.vx -------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A use of a private struct of another file gets one error, E5005 for the name of the struct. A
+// read or a change of a field gets no error of its own (E5007). Nor does a struct literal or a
+// change of a `pub` field of `Kept`, which has an invariant (E8014). A macro of `lib.vx` still
+// cannot read a private field of a struct of `macro.vx`.
+//
+// RUN: split-file %s %t
+// RUN: not vxc %t/main.vx --std-path %t 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not vxc %t/macro.vx --std-path %t 2>&1 | FileCheck %s --check-prefix=MACRO --implicit-check-not=Error
+//
+// CHECK: Error[E5005] at {{.*}}main.vx:4:15: `Hidden` is private to `lib.vx`
+// CHECK: Error[E5005] at {{.*}}main.vx:6:15: `Kept` is private to `lib.vx`
+// CHECK: 2 error(s) emitted
+//
+// MACRO: Error[E5007] at {{.*}}macro.vx:9:10: the field `a` of `Mine` is private in `macro.vx`, so only code in `macro.vx` can use it
+// MACRO: 1 error(s) emitted
+
+//--- lib.vx
+struct Hidden {
+  a : i32,
+}
+
+struct Kept {
+  pub n : i32,
+  invariant n > 0,
+}
+
+macro_rules read_a {
+  ($e : expr) => {
+    $e.a
+  };
+}
+
+//--- main.vx
+import lib;
+
+fn main() -> i32 {
+  let mut h = Hidden { a : 1 };
+  h.a = 2;
+  let mut k = Kept { n : 1 };
+  k.n = 3;
+  return h.a + k.n;
+}
+
+//--- macro.vx
+import lib;
+
+struct Mine {
+  a : i32,
+}
+
+fn main() -> i32 {
+  let m = Mine { a : 5 };
+  return read_a!(m);
+}

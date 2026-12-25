@@ -92,13 +92,13 @@ struct FactParts {
     expr: Expr,
     /// The variables that the fact names, or `None` when `expr_mentions` counts it as naming
     /// every variable. Each assignment asks each fact, so the answer is kept.
-    names: Option<Box<[Symbol]>>,
+    vars: Option<Box<[crate::hir::prover::Var]>>,
 }
 
 impl Fact {
     pub fn new(expr: Expr) -> Self {
-        let names = crate::hir::check::raw::names_in_a_fact(&expr);
-        Self(std::sync::Arc::new(FactParts { expr, names }))
+        let vars = crate::hir::check::raw::vars_in_a_fact(&expr);
+        Self(std::sync::Arc::new(FactParts { expr, vars }))
     }
 
     /// The expression, copied only when another list still shares it.
@@ -107,8 +107,26 @@ impl Fact {
     }
 
     /// The variables that the fact names, or `None` when it counts as naming every variable.
-    pub fn names(&self) -> Option<&[Symbol]> {
-        self.0.names.as_deref()
+    pub(crate) fn vars(&self) -> Option<&[crate::hir::prover::Var]> {
+        self.0.vars.as_deref()
+    }
+
+    /// Whether the fact names the variable `v`.
+    pub(crate) fn mentions_var(&self, v: &crate::hir::prover::Var) -> bool {
+        match &self.0.vars {
+            Some(vars) => vars.iter().any(|other| v.is(other)),
+            None => true,
+        }
+    }
+
+    /// Whether the fact can name the local `v`. A name with no ID can be any variable of its name.
+    pub(crate) fn can_name_var(&self, v: &crate::hir::prover::Var) -> bool {
+        match &self.0.vars {
+            Some(vars) => vars.iter().any(|o| {
+                o.name == v.name && (o.local.is_none() || v.local.is_none() || o.local == v.local)
+            }),
+            None => true,
+        }
     }
 
     /// Whether the fact names the variable `name`. The answer is that of `expr_mentions`.
@@ -124,8 +142,8 @@ impl Fact {
 
     /// Whether the fact names a variable for which `is_one` is true.
     pub fn mentions_any(&self, is_one: impl Fn(&str) -> bool) -> bool {
-        match &self.0.names {
-            Some(names) => names.iter().any(|n| is_one(n)),
+        match &self.0.vars {
+            Some(vars) => vars.iter().any(|v| is_one(&v.name)),
             None => true,
         }
     }
@@ -141,7 +159,9 @@ impl std::ops::Deref for Fact {
 impl PartialEq for Fact {
     /// Two copies of a list hold the same shared facts, so most comparisons end at the pointer.
     fn eq(&self, other: &Self) -> bool {
-        std::sync::Arc::ptr_eq(&self.0, &other.0) || self.0.expr == other.0.expr
+        // `==` of two names does not compare their locals, so the variables do.
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+            || (self.0.expr == other.0.expr && self.0.vars == other.0.vars)
     }
 }
 
@@ -160,8 +180,6 @@ pub struct ConstEvalState {
     pub constraints: crate::hir::fact_list::FactList,
     /// The current function's `ensures`, which each `return` must satisfy.
     pub current_ensures: Vec<Expr>,
-    /// The parameters that variables in the open scopes hide, innermost last.
-    pub(crate) hidden_parameters: Vec<crate::hir::check::old_values::HiddenParameter>,
     /// How many calls deep the evaluator currently is. A `Cell` because evaluation runs
     /// behind `&self`, and the count has to rise and fall as it descends.
     pub call_depth: std::cell::Cell<u32>,
@@ -203,6 +221,10 @@ pub struct ConstEvalState {
     /// condition is not known at compile time, or an arm of a `match` with more arms. A false
     /// assert there stops the program only on some inputs, so it stays a run-time check.
     pub uncertain_branch_depth: u32,
+    /// How many places around the expression being checked hold code that may run later than
+    /// the code after them, or not at all: an operand of `&&` or `||`, or the body of a
+    /// `spawn on`. A range check there gives no fact to the code after it.
+    pub code_that_may_not_run_depth: u32,
 }
 
 /// Provenance carried by a value while a `comptime` block is interpreted.
@@ -485,12 +507,16 @@ pub(crate) enum ComptimeCheckProblemKind {
 /// It replaces the old pattern of an evaluator plus a separately invoked effect walk. Its lexical
 /// scopes carry value facts, while its immutable outer-boundary sets make it possible to identify
 /// writes that would disappear when the comptime block is removed.
+/// A variable of a `comptime` block: its name, and its local when the code holds IDs. A variable
+/// from outside the block has no local, because the checker gives those by name.
+pub(crate) type ComptimeSlot = (Symbol, Option<crate::syntax::LocalId>);
+
 #[derive(Clone)]
 pub(crate) struct ComptimeEvalContext {
     outer_bindings: HashSet<Symbol>,
     outer_reference_bindings: HashSet<Symbol>,
     outer_callable_bindings: HashSet<Symbol>,
-    local_scopes: Vec<HashMap<Symbol, ComptimeValueFacts>>,
+    local_scopes: Vec<HashMap<ComptimeSlot, ComptimeValueFacts>>,
     analysis_call_depth: u32,
     call_depth_exceeded: bool,
     escaping_writes: HashSet<Symbol>,
@@ -594,35 +620,39 @@ impl ComptimeEvalContext {
         self.local_scopes.pop();
     }
 
-    pub(crate) fn binding_facts(&self, name: &Symbol) -> Option<&ComptimeValueFacts> {
+    pub(crate) fn binding_facts(&self, slot: &ComptimeSlot) -> Option<&ComptimeValueFacts> {
         self.local_scopes
             .iter()
             .rev()
-            .find_map(|scope| scope.get(name))
+            .find_map(|scope| scope.get(slot))
     }
 
-    pub(crate) fn declare(&mut self, name: Symbol, facts: ComptimeValueFacts) {
+    pub(crate) fn declare(&mut self, slot: ComptimeSlot, facts: ComptimeValueFacts) {
         self.local_scopes
             .last_mut()
             .expect("comptime context has a root scope")
-            .insert(name, facts);
+            .insert(slot, facts);
     }
 
     /// Replace the nearest lexical binding's facts. A missing binding is outer, and therefore is
     /// intentionally not installed as a local shadow.
-    pub(crate) fn reassign(&mut self, name: &Symbol, facts: ComptimeValueFacts) {
+    pub(crate) fn reassign(&mut self, slot: &ComptimeSlot, facts: ComptimeValueFacts) {
         if let Some(scope) = self
             .local_scopes
             .iter_mut()
             .rev()
-            .find(|scope| scope.contains_key(name))
+            .find(|scope| scope.contains_key(slot))
         {
-            scope.insert(name.clone(), facts);
+            scope.insert(slot.clone(), facts);
         }
     }
 
-    pub(crate) fn is_outer_binding(&self, name: &Symbol) -> bool {
-        self.outer_bindings.contains(name) && self.binding_facts(name).is_none()
+    /// Whether `slot` is a variable from outside the block. Those have no local, and no binder of
+    /// the block declares them.
+    pub(crate) fn is_outer_binding(&self, slot: &ComptimeSlot) -> bool {
+        slot.1.is_none()
+            && self.outer_bindings.contains(&slot.0)
+            && self.binding_facts(slot).is_none()
     }
 
     pub(crate) fn outer_reference_binding(&self, name: &Symbol) -> bool {
@@ -730,19 +760,48 @@ mod comptime_eval_tests {
             HashSet::new(),
             HashSet::new(),
         );
-        left.declare(symbol("alias"), ComptimeValueFacts::default());
+        left.declare((symbol("alias"), None), ComptimeValueFacts::default());
         let mut right = left.clone();
         let mut right_facts = ComptimeValueFacts::default();
         right_facts.reference_origins.insert(outside.clone());
-        right.reassign(&symbol("alias"), right_facts);
+        right.reassign(&(symbol("alias"), None), right_facts);
         right.note_escaping_write([outside.clone()]);
 
         left.merge_branch(&right);
 
         assert!(left
-            .binding_facts(&symbol("alias"))
+            .binding_facts(&(symbol("alias"), None))
             .is_some_and(|facts| facts.reference_origins.contains(&outside)));
         assert_eq!(left.escaping_write(), Some(&outside));
+    }
+
+    /// Two `let`s of `x` in one scope are two variables, each with its own facts. A variable from
+    /// outside the block has no local. A local of the same name is not outer.
+    #[test]
+    fn two_locals_of_one_name_keep_their_own_facts() {
+        let outside = symbol("outside");
+        let mut context = ComptimeEvalContext::new(
+            HashSet::from([outside.clone()]),
+            HashSet::new(),
+            HashSet::new(),
+        );
+        let first = (symbol("x"), Some(crate::syntax::LocalId(0)));
+        let second = (symbol("x"), Some(crate::syntax::LocalId(1)));
+        let mut first_facts = ComptimeValueFacts::default();
+        first_facts.reference_origins.insert(outside.clone());
+        context.declare(first.clone(), first_facts);
+        context.declare(second.clone(), ComptimeValueFacts::default());
+
+        assert!(context
+            .binding_facts(&first)
+            .is_some_and(|facts| facts.reference_origins.contains(&outside)));
+        assert!(context
+            .binding_facts(&second)
+            .is_some_and(|facts| facts.reference_origins.is_empty()));
+        assert!(context.is_outer_binding(&(outside.clone(), None)));
+        let local_of_the_name = (outside, Some(crate::syntax::LocalId(2)));
+        context.declare(local_of_the_name.clone(), ComptimeValueFacts::default());
+        assert!(!context.is_outer_binding(&local_of_the_name));
     }
 
     #[test]
@@ -802,19 +861,9 @@ impl ConstEvalState {
         &mut self.env[scope]
     }
 
-    /// Removes the value of `name` in the scope `scope`.
-    pub fn forget_value(&mut self, scope: usize, name: &str) {
-        self.env[scope].remove(name);
-    }
-
-    /// Adds one fact for the prover.
-    pub fn add_fact(&mut self, fact: Expr) {
-        self.constraints.push(Fact::new(fact));
-    }
-
-    /// Adds each fact for the prover.
-    pub fn add_facts(&mut self, facts: impl IntoIterator<Item = Expr>) {
-        self.constraints.extend(facts.into_iter().map(Fact::new));
+    /// Removes the value of `local` in the scope `scope`.
+    pub fn forget_value(&mut self, scope: usize, local: crate::syntax::LocalId) {
+        self.env[scope].remove(local);
     }
 }
 
@@ -826,7 +875,6 @@ impl Default for ConstEvalState {
             env: vec![Default::default()],
             constraints: Default::default(),
             current_ensures: Vec::new(),
-            hidden_parameters: Vec::new(),
             call_depth: std::cell::Cell::new(0),
             depth_exceeded: std::cell::Cell::new(false),
             unsupported_stmt: std::cell::Cell::new(false),
@@ -838,6 +886,7 @@ impl Default for ConstEvalState {
             comptime_return_is_value: false,
             closure_body_depth: 0,
             uncertain_branch_depth: 0,
+            code_that_may_not_run_depth: 0,
         }
     }
 }
@@ -1104,6 +1153,9 @@ pub struct MonoState {
     /// only after its body is checked, so a method that calls itself looks here to avoid
     /// checking its own body again, without end.
     pub being_checked: HashSet<Symbol>,
+    /// The names of the type arguments of each instance whose body is being checked, innermost
+    /// last. The call that chose them checked the levels of their impls for its bounds.
+    pub instance_type_args: Vec<Vec<String>>,
     /// Instances that a `Type::method(..)` call made, such as `f32::from_bits`.
     pub static_method_instances: TrackedSet<Symbol>,
     /// The warnings already given in each generic function's body, keyed by
@@ -1250,6 +1302,17 @@ pub struct TrafficState {
     /// One finished capacity summary per checked function, in check order -- what the
     /// cross-call fold reads after every body is done.
     pub capacity_summaries: Vec<crate::hir::check::capacity_fold::FnCapacitySummary>,
+    /// Whether to build the program graph of each function. Only `--diagnostics-json` reads
+    /// it, so other compiles skip the work.
+    pub build_program_graphs: bool,
+    /// The program graph of each checked function, in the order the checks finished.
+    pub program_graphs: Vec<crate::report::FnProgramGraph>,
+    /// The function that recorded each entry of `staging_routes`, at the same index.
+    pub route_functions: Vec<String>,
+    /// The variables of the current function that hold a placed tensor, by local ID. Reset per
+    /// function.
+    pub(crate) placed_locals:
+        HashMap<crate::syntax::LocalId, crate::hir::check::program_graph::PlacedLocal>,
 }
 
 /// A resolved call, recorded where the checker resolves it: who is called, from inside which

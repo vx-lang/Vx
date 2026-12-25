@@ -74,8 +74,9 @@ larger value, or the same value and a lower index. Otherwise it is `a`.
 
 This is the order of the hand-written CUDA kernels of glm-vx, so their results stay the same to
 the last bit. The argmax is the router's. The unordered routines may give a sum that differs in
-the last bits. Today they use the same tree on the GPU, and combine from left to right on the
-CPU.
+the last bits. On the Apple GPU, `lanes::sum_unordered` and `lanes::max_unordered` use `simd_sum`
+and `simd_max`. On other GPUs they use the same tree, and on the CPU they combine from left to
+right.
 
 ## Lowering
 
@@ -85,7 +86,11 @@ kernel expands it, and the argmax shuffles a value and an index at each step:
 - **GPU, block:** a load for each lane, 5 shuffles, the result of each warp in 32 elements of
   `.shared` memory, a barrier, 5 more shuffles, a broadcast from lane 0, and a barrier, so that a
   loop can use the scratch again. A sum needs no broadcast.
-- **GPU, subgroup:** 5 shuffles and a broadcast, with no barrier. A sum needs no broadcast.
+- **GPU, subgroup:** 5 shuffles and a broadcast, with no barrier. A sum needs no broadcast. A
+  reduction whose result no code uses emits nothing.
+- **Apple GPU, unordered:** `lanes::sum_unordered` is one `simd_sum`, and `lanes::max_unordered` is
+  one `simd_max`, in place of each 5 shuffles and their broadcast. A block keeps its shared memory
+  and its two barriers.
 - **A tensor in registers:** a lane loop from 0 over all the lanes of its level can write
   `part[t]`, or `part[w][t]` in the code of subgroup `w`. Then only lane `t` writes that element.
   When only lane reductions read `part`, the GPU kernel keeps each lane's element in a register,

@@ -507,9 +507,13 @@ mod arch {
         core::arch::naked_asm!("mv a0, s2", "jalr s1", "unimp")
     }
 
+    // The thin LTO step of rustc 1.98 assembles this code again without the D extension of
+    // riscv64gc, and fails. So the code turns D on for itself.
     #[unsafe(naked)]
     pub unsafe extern "C" fn vx_stack_switch(from: *mut *mut u8, to: *mut u8) {
         core::arch::naked_asm!(
+            ".option push",
+            ".option arch, +d",
             "addi sp, sp, -224",
             // Save the return address and callee-saved integer and floating-point state.
             "sd ra, 0(sp)",
@@ -582,6 +586,7 @@ mod arch {
             "ret",
             "1:",
             "jr ra",
+            ".option pop",
         );
     }
 }
@@ -642,6 +647,22 @@ pub(crate) fn found_no_shadow_stacks() {
         panic!("{message}, and VX_REQUIRE_SHADOW_STACKS is set");
     }
     eprintln!("{message}");
+}
+
+/// Closes each file that a child of `fork` got from the test program, except standard input,
+/// output and error. Another test can close a socket while the child holds a copy, and the peer
+/// then sees the close only when the child ends.
+#[cfg(test)]
+pub(crate) fn close_the_files_of_the_parent() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if unsafe { libc::close_range(3, libc::c_uint::MAX, 0) } == 0 {
+        return;
+    }
+    // Another system, or an old kernel, has no `close_range`.
+    let limit = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) }.clamp(3, 1 << 16);
+    for fd in 3..limit as libc::c_int {
+        unsafe { libc::close(fd) };
+    }
 }
 
 // To run these tests for aarch64 on an x86_64 machine, install qemu-user and
@@ -763,7 +784,7 @@ mod tests {
     // `table` in each register, switches to another stack and back through the C switch, and
     // returns the number of the first register that came back with another value (0 when all
     // match). It names the registers in asm, so the compiler cannot keep a value on the stack
-    // instead.
+    // instead. It turns D on for the reason that `vx_stack_switch` gives.
     #[cfg(target_arch = "riscv64")]
     #[unsafe(naked)]
     unsafe extern "C" fn check_callee_saved_registers(
@@ -773,6 +794,8 @@ mod tests {
         table: *const u64,
     ) -> i32 {
         core::arch::naked_asm!(
+            ".option push",
+            ".option arch, +d",
             "addi sp, sp, -256",
             "sd ra, 0(sp)",
             "sd s0, 8(sp)",
@@ -963,6 +986,7 @@ mod tests {
             "fld fs11, 192(sp)",
             "addi sp, sp, 256",
             "ret",
+            ".option pop",
         )
     }
 
@@ -1058,6 +1082,7 @@ mod tests {
         let child = unsafe { libc::fork() };
         assert!(child >= 0, "fork failed");
         if child == 0 {
+            close_the_files_of_the_parent();
             unsafe {
                 std::ptr::write_volatile(below, 1);
                 libc::_exit(0);
@@ -1194,6 +1219,7 @@ mod tests {
         let child = unsafe { libc::fork() };
         assert!(child >= 0, "fork failed");
         if child == 0 {
+            close_the_files_of_the_parent();
             if !turn_on_shadow_stacks() {
                 unsafe { libc::_exit(NO_SHADOW_STACKS) };
             }

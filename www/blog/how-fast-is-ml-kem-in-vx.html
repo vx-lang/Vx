@@ -1,0 +1,432 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How fast is ML-KEM in Vx?</title>
+<meta name="author" content="Aditya Kumar">
+<meta name="description" content="Vx now has ML-KEM (FIPS 203), written in Vx, with coefficient ranges that the compiler proves. On an Apple M4 it ran at 0.97× the speed of libcrux-ml-kem's portable Rust code and 0.65× the speed of mlkem-native's C code. On an Intel Xeon it ran at 0.69× and 0.45×. Code with hand-written vector instructions was faster on both machines. Half of Vx's time on the M4 goes to Keccak.">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+
+<meta property="og:title" content="How fast is ML-KEM in Vx?">
+<meta property="og:description" content="ML-KEM in Vx against libcrux-ml-kem and mlkem-native on an Apple M4 and an Intel Xeon: what the compiler proves, how the code was tested, every case of the benchmark, where the time goes, and the limits of the measurement.">
+<meta property="og:type" content="article">
+<meta property="article:published_time" content="2026-12-24T18:00:00Z">
+<meta property="og:url" content="https://vxlang.org/blog/how-fast-is-ml-kem-in-vx.html">
+<meta property="og:image" content="https://vxlang.org/cards/blog-how-fast-is-ml-kem-in-vx.png">
+<meta property="og:image:alt" content="How fast is ML-KEM in Vx? 0.97× libcrux portable on an Apple M4, 0.69× on an Intel Xeon.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://vxlang.org/cards/blog-how-fast-is-ml-kem-in-vx.png">
+
+<link rel="alternate" type="application/atom+xml" title="Vx" href="/blog/feed.xml">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+
+<header class="nav">
+  <a class="brand" href="/">
+    <span class="mark">Vx</span>
+  </a>
+  <nav>
+    <a href="/docs/getting-started.html">Install</a>
+    <a href="/docs/tour.html">Language tour</a>
+    <a href="/docs/">Docs</a>
+    <a href="/blog/">Blog</a>
+    <a href="https://github.com/vx-lang/Vx">GitHub</a>
+  </nav>
+</header>
+
+<main>
+
+<article class="post">
+
+<h1>How fast is ML-KEM in Vx?</h1>
+<p class="post-meta">Aditya Kumar &middot; 24 December 2026</p>
+
+<blockquote class="tldr"><strong>TL;DR</strong> &mdash; Vx now has ML-KEM, the post-quantum key
+exchange of FIPS 203, written in Vx with no C. The compiler proves the range of each coefficient
+at each step. The code passes NIST's test vectors, and the C2SP vectors for the final standard.
+On an Apple M4, ML-KEM-768 decapsulation took 21.11&nbsp;&micro;s in Vx. The portable Rust code of
+libcrux-ml-kem 0.0.13 took 20.72&nbsp;&micro;s, so Vx ran at 0.98&times; its speed. The C code of
+mlkem-native v2.1.0 took 13.36&nbsp;&micro;s (0.63&times;). Code with hand-written vector
+instructions was faster: libcrux with Neon took 11.72&nbsp;&micro;s (0.56&times;), and mlkem-native
+with AArch64 assembly took 6.94&nbsp;&micro;s (0.33&times;). Over 9 cases, 3 parameter sets with 3
+operations each, the geometric mean was 0.97&times; the speed of libcrux's portable code. Bounds
+checks cost Vx at most 3.1%. Half of Vx's time goes to Keccak, the hash function inside ML-KEM.
+On an Intel Xeon 6975P-C, Vx was further behind: 0.69&times; the speed of libcrux's portable
+code and 0.45&times; of mlkem-native's C code. There, Keccak took 72% of Vx's time, and a build
+without LLVM's SLP vectorizer ran 1.76 times as fast. The scripts are
+in <a href="https://github.com/vx-lang/Vx/tree/main/benchmarks/pqc"><code>benchmarks/pqc</code></a>,
+and the data and the full reports are in
+<a href="https://github.com/vx-lang/Vx/tree/main/benchmarks/pqc/results/2026-12-24-m4"><code>results/2026-12-24-m4</code></a>
+and <a href="https://github.com/vx-lang/Vx/tree/main/benchmarks/pqc/results/2026-12-24-xeon"><code>results/2026-12-24-xeon</code></a>.</blockquote>
+
+<p class="lede">On 5 December we wrote <a href="/blog/why-we-want-post-quantum-cryptography-in-vx.html">why
+we want post-quantum cryptography in Vx</a>, before any of it existed. Since then,
+<code>vx_pqc</code> gained SHA-3, SLH-DSA signatures, the FN-DSA signature check and X25519.
+ML-KEM is now in it too. This post covers what the compiler checks in ML-KEM and how we tested it.
+Then it shows how fast the code runs on an Apple M4 and on an Intel Xeon.</p>
+
+<h2 id="what-the-compiler-checks"><a href="#what-the-compiler-checks">What the compiler checks</a></h2>
+
+<p>Each function of <code>vx_pqc::ml_kem</code> is one algorithm of FIPS 203, with the name that
+the standard gives it (<a href="https://github.com/vx-lang/Vx/pull/5736">#5736</a>). It has the three parameter
+sets ML-KEM-512, ML-KEM-768 and ML-KEM-1024. ML-KEM works on polynomials of 256 coefficients
+modulo q = 3329. It multiplies them with the number-theoretic transform (NTT), a form of the FFT
+for integers modulo q. Vx stores each coefficient as an <code>i16</code>, which overflows easily.
+So every addition and subtraction in the NTT goes through a function like this one, from
+<code>ntt_kem.vx</code>:</p>
+
+<pre><code><span class="c">/// `a + b`, for a sum that fits an i16.</span>
+<span class="k">fn</span> <span class="f">add</span>(a : <span class="t">i16</span>, b : <span class="t">i16</span>) -&gt; <span class="t">i16</span>
+<span class="k">requires</span> -<span class="n">32768i32</span> &lt;= (a <span class="k">as</span> <span class="t">i32</span>) + (b <span class="k">as</span> <span class="t">i32</span>) &amp;&amp; (a <span class="k">as</span> <span class="t">i32</span>) + (b <span class="k">as</span> <span class="t">i32</span>) &lt;= <span class="n">32767i32</span>
+<span class="k">ensures</span> (<span class="k">return</span> <span class="k">as</span> <span class="t">i32</span>) == (a <span class="k">as</span> <span class="t">i32</span>) + (b <span class="k">as</span> <span class="t">i32</span>) {
+  <span class="k">return</span> a + b;
+}</code></pre>
+
+<p>The <code>requires</code> line is the precondition of <code>add</code>. At each call,
+<code>vxc</code> must prove it while it compiles. For that, it needs a bound on each coefficient,
+so each layer of the NTT states one in its contract. A coefficient strictly between &minus;b and b
+comes out strictly between &minus;(b + q) and b + q. Other contracts say that a reduced polynomial
+has every coefficient in [0, q). SamplePolyCBD, which makes the small random noise polynomials,
+gives coefficients in [&minus;3, 3].</p>
+
+<p>The compiler checks every contract each time it compiles the package. A change that breaks one,
+such as an NTT sum that no longer fits an <code>i16</code>, is a compile error. A plain
+<code>+</code> that does not go through <code>add</code> or <code>sub</code> still wraps silently,
+as in a release build of Rust.</p>
+
+<p>The secrets have a type of their own (<a href="https://github.com/vx-lang/Vx/pull/5740">#5740</a>).
+The seeds, the decapsulation key, the random message m and the shared secret are
+<code>Secret&lt;u8&gt;</code> bytes. A caller must call <code>declassify</code> before it can
+branch on them or print them, and <code>vxc --audit</code> lists each such call.</p>
+
+<p>Decapsulation decrypts the ciphertext and encrypts the result again. It compares the new
+ciphertext with the one it got, with <code>ct_eq_bytes</code>. Then it picks the shared secret
+with <code>ct_select_bytes</code>, with no branch. The arithmetic of K-PKE, the encryption inside
+ML-KEM, uses plain integers, so that the prover can reason about their ranges. A call to
+<code>declassify_bytes</code> makes the secret bytes plain where that arithmetic starts. So the
+compiler does not check that arithmetic for constant time.</p>
+
+<p>The other two libraries in this post carry proofs too, made with tools outside the compiler.
+libcrux verifies parts of its portable and AVX2 code with hax and F*: the field arithmetic, the
+NTT, serialization and the main algorithms. mlkem-native proves with CBMC that its C code has no
+memory overflow and no integer overflow. It proves with HOL Light that its AArch64 and x86-64
+assembly is correct, memory-safe and constant-time.</p>
+
+<h2 id="how-we-tested-it"><a href="#how-we-tested-it">How we tested it</a></h2>
+
+<p>A fast wrong answer is worth nothing, so the tests came first:</p>
+
+<ul>
+<li><strong>NIST ACVP.</strong> NIST's Automated Cryptographic Validation Protocol publishes test
+vectors for FIPS 203. All 240 vectors passed: key generation, encapsulation, decapsulation and the
+two key checks, for the three parameter sets.</li>
+<li><strong>C2SP CCTV</strong> (<a href="https://github.com/vx-lang/Vx/pull/5781">#5781</a>). The
+Community Cryptography Test Vectors target known bugs. Their main branch still follows the draft
+of FIPS 203. So we took the strcmp and modulus vectors from it, and the unlucky vectors from a
+pending pull request for the final standard.
+  <ul>
+  <li>A <em>strcmp</em> vector has a ciphertext that matches the re-encrypted one up to a zero
+  byte. A compare that stops at the first zero byte, like C's <code>strcmp</code>, calls them equal
+  and returns the wrong shared secret.</li>
+  <li>An <em>unlucky</em> vector needs more than 575 bytes of SHAKE128 for one polynomial of the
+  matrix. An implementation that stops reading early fails it.</li>
+  <li>In the <em>modulus</em> vectors, 2,595 encapsulation keys each have a coefficient of q or
+  more, and <code>encaps</code> must refuse every one.</li>
+  </ul></li>
+<li><strong>The accumulated test.</strong> It draws its inputs from one SHAKE128 stream, so every
+implementation gets the same inputs. It hashes all the results into one value. Each test makes a key pair, encapsulates, and decapsulates both the ciphertext and a
+random one. The test suite runs 10,000 tests for each parameter set, and we also ran 1,000,000
+for each set once. Each hash matched the expected value. The expected hashes come from the same
+pending pull request, and RustCrypto's <code>ml-kem</code> tests have the same ones.</li>
+</ul>
+
+<p>To check the tests themselves, we broke seven things, one at a time, in copies of the package
+and its test. For example, we compared ciphertexts only up to the first zero byte, and we removed
+the modulus check. Each break made its own test fail.</p>
+
+<p>In the benchmark below, all six programs gave the same shared secret and the same first 16
+bytes of the ciphertext. The six include the Vx build without bounds checks.</p>
+
+<h2 id="the-setup"><a href="#the-setup">The setup on the M4</a></h2>
+
+<p>Each program does the same work for each parameter set:</p>
+
+<ul>
+<li><code>keygen</code> is ML-KEM.KeyGen_internal, the version that takes its random bytes as
+input.</li>
+<li><code>encaps</code> is the check of the encapsulation key (section 7.2 of FIPS 203), then
+ML-KEM.Encaps_internal.</li>
+<li><code>decaps</code> is the check of the decapsulation key (section 7.3), then
+ML-KEM.Decaps_internal.</li>
+</ul>
+
+<p>All programs start from the same random bytes: the first 96 bytes of SHAKE128 of an empty
+input. What all programs share:</p>
+
+<div class="table-scroll">
+<table>
+<tbody>
+<tr><td>Machine</td><td>Apple M4, 4 performance and 6 efficiency cores, 32 GB, macOS 27.0.1</td></tr>
+<tr><td>Timing</td><td>for each operation, 200 runs to warm up, then batches of 50 runs until 0.5 s passed, on the monotonic clock</td></tr>
+<tr><td>Rounds</td><td>5. Each round starts one program later in the list, and odd rounds go backwards</td></tr>
+<tr><td>Load</td><td>each run started when the 1-minute load average was below 2.5. It was 1.96 to 2.41</td></tr>
+<tr><td>Threads</td><td>one. macOS chose the core for each run, because it cannot pin a thread to a core</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>What differs:</p>
+
+<div class="table-scroll">
+<table>
+<thead>
+<tr><th>Program</th><th>Code</th><th>Build</th></tr>
+</thead>
+<tbody>
+<tr><td>Vx</td><td><code>vx_pqc::ml_kem</code> at 98fd42b6b, scalar Vx code. LLVM vectorizes some loops. Keccak on one state at a time</td><td>vxc 0.0.7 at <code>-O2</code>, for the host CPU (vxc's default), bounds checks on (the default)</td></tr>
+<tr><td>libcrux portable</td><td>libcrux-ml-kem 0.0.13, its <code>portable</code> module, with scalar Keccak</td><td>rustc 1.95.0, <code>--release</code>, for the Apple M1 (rustc's default)</td></tr>
+<tr><td>mlkem-native C</td><td>mlkem-native v2.1.0, C only, with scalar Keccak</td><td>Apple clang 21.0.0, <code>make lib OPT=0 AUTO=1</code>: <code>-O3 -march=armv8.4-a+sha3</code></td></tr>
+<tr><td>libcrux Neon</td><td>the same crate, with the Neon code that it picks at run time. Its Keccak runs two states at once, with the SHA-3 instructions</td><td>the same as libcrux portable</td></tr>
+<tr><td>mlkem-native asm</td><td>the same as mlkem-native C, with AArch64 assembly for the arithmetic. Its Keccak runs one or two states at once, with the SHA-3 instructions</td><td><code>make lib OPT=1 AUTO=1</code>: the same flags</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2 id="results"><a href="#results">Results on the M4</a></h2>
+
+<p>The median time of 5 runs, in &micro;s. The number in parentheses is that program's median time
+divided by Vx's median time: the speed of Vx against that program. Below 1, Vx was slower. The
+last row gives the geometric mean of the 9 ratios, then the smallest and the largest one.</p>
+
+<div class="table-scroll">
+<table>
+<thead>
+<tr><th>Set</th><th>Operation</th><th>Vx</th><th>libcrux portable</th><th>mlkem-native C</th><th>libcrux Neon</th><th>mlkem-native asm</th></tr>
+</thead>
+<tbody>
+<tr><td>ML-KEM-512</td><td>keygen</td><td>9.45</td><td>9.28 (0.98&times;)</td><td>6.08 (0.64&times;)</td><td>4.66 (0.49&times;)</td><td>3.00 (0.32&times;)</td></tr>
+<tr><td>ML-KEM-512</td><td>encaps</td><td>10.22</td><td>10.13 (0.99&times;)</td><td>7.24 (0.71&times;)</td><td>5.51 (0.54&times;)</td><td>3.41 (0.33&times;)</td></tr>
+<tr><td>ML-KEM-512</td><td>decaps</td><td>13.09</td><td>13.14 (1.00&times;)</td><td>8.67 (0.66&times;)</td><td>6.78 (0.52&times;)</td><td>4.47 (0.34&times;)</td></tr>
+<tr><td>ML-KEM-768</td><td>keygen</td><td>15.83</td><td>15.35 (0.97&times;)</td><td>10.22 (0.65&times;)</td><td>8.64 (0.55&times;)</td><td>5.09 (0.32&times;)</td></tr>
+<tr><td>ML-KEM-768</td><td>encaps</td><td>17.15</td><td>16.41 (0.96&times;)</td><td>11.44 (0.67&times;)</td><td>9.87 (0.58&times;)</td><td>5.43 (0.32&times;)</td></tr>
+<tr><td>ML-KEM-768</td><td>decaps</td><td>21.11</td><td>20.72 (0.98&times;)</td><td>13.36 (0.63&times;)</td><td>11.72 (0.56&times;)</td><td>6.94 (0.33&times;)</td></tr>
+<tr><td>ML-KEM-1024</td><td>keygen</td><td>25.37</td><td>24.37 (0.96&times;)</td><td>16.16 (0.64&times;)</td><td>12.78 (0.50&times;)</td><td>7.54 (0.30&times;)</td></tr>
+<tr><td>ML-KEM-1024</td><td>encaps</td><td>26.86</td><td>25.67 (0.96&times;)</td><td>17.85 (0.66&times;)</td><td>14.44 (0.54&times;)</td><td>8.22 (0.31&times;)</td></tr>
+<tr><td>ML-KEM-1024</td><td>decaps</td><td>32.21</td><td>31.33 (0.97&times;)</td><td>20.20 (0.63&times;)</td><td>16.78 (0.52&times;)</td><td>10.09 (0.31&times;)</td></tr>
+<tr><td>all</td><td>geometric mean</td><td></td><td>0.97&times;, 0.96&ndash;1.00</td><td>0.65&times;, 0.63&ndash;0.71</td><td>0.53&times;, 0.49&ndash;0.58</td><td>0.32&times;, 0.30&ndash;0.34</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Vx was faster than libcrux's portable code in one case of the 9, ML-KEM-512 decapsulation. It
+was faster by 0.4%, and in all 5 rounds. Vx was slower than the other three programs in every
+case. In each case, the slowest of the 5 runs was at most 2.8% slower than the fastest. The
+report in the data folder gives the fastest and the slowest run of each case.</p>
+
+<p>We also timed the Vx program compiled with <code>-fno-bounds-checks</code>. The checks cost at
+most 3.1%, in ML-KEM-768 key generation: 15.83 against 15.36&nbsp;&micro;s. In three cases, the
+program with the checks was faster, by at most 0.7%.</p>
+
+<h2 id="where-the-time-goes"><a href="#where-the-time-goes">Where the time goes on the M4</a></h2>
+
+<p>macOS's <code>sample</code> tool profiled one run of the Vx program, in about 2,600 samples. It
+started about one second after the program, so it missed ML-KEM-512 key generation and
+encapsulation. The shares of the samples:</p>
+
+<div class="table-scroll">
+<table>
+<thead>
+<tr><th>Part</th><th>Share</th></tr>
+</thead>
+<tbody>
+<tr><td>Keccak: the permutation 33%, squeeze 13%, absorb 3%</td><td>49%</td></tr>
+<tr><td><code>matrix_row_times</code>: sampling the matrix, and its products</td><td>16%</td></tr>
+<tr><td><code>malloc</code> and <code>free</code> of <code>Vec</code> buffers</td><td>11%</td></tr>
+<tr><td>NTT and inverse NTT</td><td>7%</td></tr>
+<tr><td>compression and decompression</td><td>4%</td></tr>
+<tr><td>SamplePolyCBD</td><td>3%</td></tr>
+<tr><td>the rest</td><td>10%</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Keccak takes half of the time. Each operation expands a seed into the k &times; k matrix A with
+SHAKE128, one stream for each entry: 9 streams for ML-KEM-768. The noise and the hashes of the
+keys use Keccak too. libcrux Neon and mlkem-native asm run Keccak with the SHA-3 instructions of
+the M4, on up to two states at once. Vx runs scalar Keccak on one state at a time.
+<code>vx_pqc</code> already has <code>shake_x4</code>, which keeps four SHAKE states in vector
+registers, but <code>ml_kem</code> does not use it yet.</p>
+
+<p>Keccak does not explain the whole gap. mlkem-native C also runs scalar Keccak, and it was still
+about 1.5 times faster than Vx. The allocations take 11%. They come from the <code>Vec</code>
+buffers that each step makes. Reusing buffers between steps could remove most of these
+allocations.</p>
+
+<p>The NTT takes 7%. We also wrote an NTT whose first four layers work on vectors of 16
+<code>i16</code> values, with proved contracts. It was only 1.06&times; faster than the scalar NTT, which LLVM already vectorizes
+(<a href="https://github.com/vx-lang/Vx/issues/5726">#5726</a>). So <code>ml_kem</code> keeps the
+scalar NTT.</p>
+
+<h2 id="on-a-xeon"><a href="#on-a-xeon">On an x86-64 Xeon</a></h2>
+
+<p>We ran the same benchmark on an AWS m8id.4xlarge, a virtual machine with an Intel Xeon 6975P-C.
+<code>taskset</code> pinned each run to one vCPU, and the other thread of its core was at
+most 3% busy. Each run
+started when the load average was below 1.0. A release build of vxc compiled the Vx program for
+the host CPU, with AVX-512. libcrux picked its AVX2 code at run time. gcc 15.2 compiled both
+mlkem-native libraries with AVX2 and AVX-512 turned on, and rustc 1.98.1 compiled libcrux. The
+<a href="https://github.com/vx-lang/Vx/tree/main/benchmarks/pqc/results/2026-12-24-xeon">report</a>
+has both setup tables. The median time of 5 runs, in &micro;s:</p>
+
+<div class="table-scroll">
+<table>
+<thead>
+<tr><th>Set</th><th>Operation</th><th>Vx</th><th>libcrux portable</th><th>mlkem-native C</th><th>libcrux AVX2</th><th>mlkem-native asm</th></tr>
+</thead>
+<tbody>
+<tr><td>ML-KEM-512</td><td>keygen</td><td>27.22</td><td>16.85 (0.62&times;)</td><td>11.79 (0.43&times;)</td><td>17.49 (0.64&times;)</td><td>4.21 (0.15&times;)</td></tr>
+<tr><td>ML-KEM-512</td><td>encaps</td><td>27.59</td><td>20.32 (0.74&times;)</td><td>14.20 (0.51&times;)</td><td>14.90 (0.54&times;)</td><td>4.91 (0.18&times;)</td></tr>
+<tr><td>ML-KEM-512</td><td>decaps</td><td>35.13</td><td>26.51 (0.75&times;)</td><td>17.97 (0.51&times;)</td><td>16.71 (0.48&times;)</td><td>6.57 (0.19&times;)</td></tr>
+<tr><td>ML-KEM-768</td><td>keygen</td><td>44.70</td><td>28.12 (0.63&times;)</td><td>18.90 (0.42&times;)</td><td>20.84 (0.47&times;)</td><td>7.01 (0.16&times;)</td></tr>
+<tr><td>ML-KEM-768</td><td>encaps</td><td>46.68</td><td>32.88 (0.70&times;)</td><td>21.74 (0.47&times;)</td><td>20.17 (0.43&times;)</td><td>7.57 (0.16&times;)</td></tr>
+<tr><td>ML-KEM-768</td><td>decaps</td><td>57.56</td><td>41.61 (0.72&times;)</td><td>26.70 (0.46&times;)</td><td>22.67 (0.39&times;)</td><td>10.11 (0.18&times;)</td></tr>
+<tr><td>ML-KEM-1024</td><td>keygen</td><td>72.66</td><td>45.16 (0.62&times;)</td><td>28.82 (0.40&times;)</td><td>28.41 (0.39&times;)</td><td>9.73 (0.13&times;)</td></tr>
+<tr><td>ML-KEM-1024</td><td>encaps</td><td>74.17</td><td>51.25 (0.69&times;)</td><td>32.58 (0.44&times;)</td><td>27.70 (0.37&times;)</td><td>10.68 (0.14&times;)</td></tr>
+<tr><td>ML-KEM-1024</td><td>decaps</td><td>88.48</td><td>62.72 (0.71&times;)</td><td>38.87 (0.44&times;)</td><td>31.50 (0.36&times;)</td><td>13.94 (0.16&times;)</td></tr>
+<tr><td>all</td><td>geometric mean</td><td></td><td>0.69&times;, 0.62&ndash;0.75</td><td>0.45&times;, 0.40&ndash;0.51</td><td>0.44&times;, 0.36&ndash;0.64</td><td>0.16&times;, 0.13&ndash;0.19</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Vx was slower than every other program in every case. The bounds checks cost at most 2.7%. In
+seven cases, one of the 5 runs was more than 2% slower than the others, by up to 10.8%. Without
+that run, each of these cases spread by at most 1.2%.</p>
+
+<p>Vx lost more on the Xeon than the other scalar code did. libcrux portable and mlkem-native C took
+about twice as long on the Xeon as on the M4, and Vx took 2.8 times as long. A profile of the Vx
+program on the Xeon shows where. The shares of the samples, as self time:</p>
+
+<div class="table-scroll">
+<table>
+<thead>
+<tr><th>Part</th><th>Xeon</th><th>M4</th></tr>
+</thead>
+<tbody>
+<tr><td>Keccak: the permutation, squeeze and absorb</td><td>71.7%</td><td>49%</td></tr>
+<tr><td><code>matrix_row_times</code>: sampling the matrix, and its products</td><td>9.3%</td><td>16%</td></tr>
+<tr><td><code>malloc</code>, <code>calloc</code> and <code>free</code></td><td>3.0%</td><td>11%</td></tr>
+<tr><td>NTT and inverse NTT</td><td>3.5%</td><td>7%</td></tr>
+<tr><td>SamplePolyCBD</td><td>3.2%</td><td>3%</td></tr>
+<tr><td>the rest, with compression and decompression</td><td>9.4%</td><td>14%</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>If these shares hold for every case, Keccak took about 4 times as long on the Xeon as on the M4.
+The rest of Vx took about 1.5 times as long. So Keccak is where Vx lost on the Xeon.</p>
+
+<p>The extra loss came from one pass of LLVM. vxc compiles for the CPU of the machine that
+runs it, and LLVM names the CPU of the Xeon Granite Rapids. For that CPU, the SLP vectorizer of LLVM
+turned the scalar Keccak of Vx into AVX-512 code. This pass packs scalar operations that do the same
+thing into vector instructions. Here, most of the new code only moves values between registers. For
+the M4, the code stays scalar.</p>
+
+<p>We built the Vx program again with the SLP vectorizer turned off, and ran both builds in turn on
+the Xeon (<a href="https://github.com/vx-lang/Vx/tree/main/benchmarks/pqc/results/2026-12-25-xeon-slp">data</a>).
+The build without it was faster in all 9 cases. The median time in &micro;s:</p>
+
+<div class="table-scroll">
+<table>
+<thead>
+<tr><th>Set</th><th>Operation</th><th>SLP on</th><th>SLP off</th><th>Speedup</th></tr>
+</thead>
+<tbody>
+<tr><td>ML-KEM-512</td><td>keygen</td><td>27.35</td><td>15.41</td><td>1.77&times;</td></tr>
+<tr><td>ML-KEM-512</td><td>encaps</td><td>27.68</td><td>16.05</td><td>1.72&times;</td></tr>
+<tr><td>ML-KEM-512</td><td>decaps</td><td>35.30</td><td>20.95</td><td>1.68&times;</td></tr>
+<tr><td>ML-KEM-768</td><td>keygen</td><td>44.75</td><td>25.16</td><td>1.78&times;</td></tr>
+<tr><td>ML-KEM-768</td><td>encaps</td><td>46.97</td><td>26.51</td><td>1.77&times;</td></tr>
+<tr><td>ML-KEM-768</td><td>decaps</td><td>57.74</td><td>33.60</td><td>1.72&times;</td></tr>
+<tr><td>ML-KEM-1024</td><td>keygen</td><td>72.49</td><td>40.07</td><td>1.81&times;</td></tr>
+<tr><td>ML-KEM-1024</td><td>encaps</td><td>74.29</td><td>41.27</td><td>1.80&times;</td></tr>
+<tr><td>ML-KEM-1024</td><td>decaps</td><td>88.87</td><td>50.39</td><td>1.76&times;</td></tr>
+<tr><td>all</td><td>geometric mean</td><td></td><td></td><td>1.76&times;, 1.68&ndash;1.81</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Without the SLP vectorizer, Vx took 1.58 times as long on the Xeon as on the M4. The other scalar
+code took about 2 times as long. The switch applies to the whole program, so a part of the gain
+may come from other functions. A profile of the build without SLP suggests that Keccak gave more than
+half of it. On the M4, the same switch made the program 1.9% slower
+(<a href="https://github.com/vx-lang/Vx/tree/main/benchmarks/pqc/results/2026-12-25-m4-slp">data</a>),
+so vxc cannot just turn it off for every CPU.
+vxc still runs the SLP vectorizer, and the numbers at the top of this post come from that vxc.
+<a href="https://github.com/vx-lang/Vx/issues/5812">#5812</a> tracks the change. Once vxc has it,
+we will run all six programs on the Xeon again.</p>
+
+<h2 id="limits"><a href="#limits">What this does not measure</a></h2>
+
+<ul>
+<li>One thread on each machine. On the M4, the runs did not target the efficiency cores, and
+macOS chose the core for each run.</li>
+<li>The Xeon is a virtual machine, not bare metal.</li>
+<li>Every run uses the same inputs. So SampleNTT, which reads a variable number of SHAKE128
+blocks, reads the same number each time.</li>
+<li>The times come from the clock, not from cycle counters.</li>
+<li>The benchmark does not measure memory use, stack use or code size.</li>
+<li>The benchmark does not check constant time.</li>
+<li>On the M4, a debug build of vxc compiled the program. A release build from the same source later gave the
+same machine code. The program calls the runtime library of Vx, also a debug build, only to print
+and to read the clock once every 50 runs.</li>
+<li>On the M4, vxc compiled for the M4. rustc compiled for the Apple M1, which lacks three features of the M4:
+bf16, bti and i8mm. ML-KEM uses 16-bit integers, not bf16 or 8-bit matrix products. For both
+mlkem-native libraries, clang kept the M1 as its CPU and added <code>-march=armv8.4-a+sha3</code>.</li>
+<li>Other work on the Mac kept the load average near 2 during the runs.</li>
+<li>On the Xeon, rustc compiled for the baseline x86-64 CPU. libcrux turns on AVX2 for its AVX2
+functions.</li>
+<li>The output of each Xeon run is not in the data folder. <code>runs.csv</code> has every timing.</li>
+<li>The Xeon profile ran while another session kept the load near 18. It has self time only.</li>
+</ul>
+
+<h2 id="run-it-yourself"><a href="#run-it-yourself">Run it yourself</a></h2>
+
+<p>The benchmark is in <a href="https://github.com/vx-lang/Vx/tree/main/benchmarks/pqc"><code>benchmarks/pqc</code></a>
+(<a href="https://github.com/vx-lang/Vx/pull/5788">#5788</a>). <code>run.sh</code> builds the six
+programs and runs each one once in each round. Before each run, it waits for an idle machine. At
+the end, it checks that all programs gave the same results. From the root of a clone of the
+repository:</p>
+
+<!-- vx-doctest: skip -- a shell session, not Vx code -->
+<pre><code>./setup.sh
+source config.local
+cargo build --release
+scripts/build_solver_library.sh target/release/vxc
+git clone --branch v2.1.0 https://github.com/pq-code-package/mlkem-native.git ~/mlkem-native
+MLKEM_NATIVE=~/mlkem-native benchmarks/pqc/run.sh benchmarks/pqc/results/&lt;date&gt;-&lt;machine&gt; 5
+python3 benchmarks/pqc/summarize.py benchmarks/pqc/results/&lt;date&gt;-&lt;machine&gt;</code></pre>
+
+<p>On Linux, <code>PIN_CPU=&lt;core&gt;</code> pins each run to one core. The M4 run used the debug
+vxc (<code>VXC=target/debug/vxc</code>), which gives the same machine code, and
+<code>IDLE_LOAD=2.5</code>. The Xeon run used <code>IDLE_LOAD=1.0 PIN_CPU=3</code>. Each folder holds
+<code>runs.csv</code> with every run, <code>env.txt</code> with the versions and commits, and the
+output of each program.</p>
+
+<p class="post-foot">Vx is Apache 2.0 with the LLVM exception. ML-KEM is part of
+<a href="https://github.com/vx-lang/Vx/issues/4700">#4700</a>, and
+<a href="https://github.com/vx-lang/Vx/issues/4711">#4711</a> tracks it. Questions and
+discussion: <a href="https://www.reddit.com/r/vxlang">r/vxlang</a>.</p>
+
+</article>
+
+</main>
+
+<footer>
+  <p>Vx is Apache 2.0 with the LLVM exception. <a href="https://github.com/vx-lang/Vx">Source</a>. Questions and discussion: <a href="https://www.reddit.com/r/vxlang">r/vxlang</a>.</p>
+</footer>
+
+<script src="/blog/copy-code.js" defer></script>
+</body>
+</html>

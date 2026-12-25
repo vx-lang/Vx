@@ -35,9 +35,24 @@ struct Usage {
 // The times that this thread slept so far. `RUSAGE_THREAD` is 1.
 fn sleeps_so_far() -> i64 {
   let mut u = Usage {
-    user_s : 0, user_us : 0, system_s : 0, system_us : 0,
-    maxrss : 0, ixrss : 0, idrss : 0, isrss : 0, minflt : 0, majflt : 0, nswap : 0,
-    inblock : 0, oublock : 0, msgsnd : 0, msgrcv : 0, nsignals : 0, nvcsw : 0, nivcsw : 0,
+    user_s : 0,
+    user_us : 0,
+    system_s : 0,
+    system_us : 0,
+    maxrss : 0,
+    ixrss : 0,
+    idrss : 0,
+    isrss : 0,
+    minflt : 0,
+    majflt : 0,
+    nswap : 0,
+    inblock : 0,
+    oublock : 0,
+    msgsnd : 0,
+    msgrcv : 0,
+    nsignals : 0,
+    nvcsw : 0,
+    nivcsw : 0,
   };
   unsafe { getrusage(1, &mut u as *mut Usage); }
   return u.nvcsw;
@@ -60,9 +75,7 @@ fn take(m : &Mutex<Seen>) -> void {
 }
 
 fn main() -> i32 {
-  let m = Mutex<Seen>::new(Seen {
-    takers : 0, most_sleeps : 0
-  });
+  let m = Mutex<Seen>::new(Seen { takers : 0, most_sleeps : 0 });
   tasks {
     let held = m.lock();
     let mut t = 0;

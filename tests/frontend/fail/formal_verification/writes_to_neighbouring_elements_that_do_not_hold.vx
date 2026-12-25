@@ -1,0 +1,66 @@
+//===- writes_to_neighbouring_elements_that_do_not_hold.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Claims about an element that a run of neighbouring writes changed, so the prover must refuse each
+// one. The guard of the run must hold each written element, the first and the last too. A `u8`
+// index wraps, so `k + 1u8` can be 0, and `k + 255u8 + 1u8` is `k`.
+// `a_loop_that_writes_a_chunk_of_a_tensor_in_each_pass.vx` has the facts that the writes keep.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: not vxc -j 2 %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: Error[E8001] {{.*}} Function 'the_last_of_a_run_up' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function 'the_first_of_a_run_down' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function 'a_run_that_wraps' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function 'a_distance_that_wraps' cannot prove postcondition
+
+import core::iter;
+
+// The run goes up from `f[k]` to `f[k + 3]`, and `f[k + 3]` is 100.
+fn the_last_of_a_run_up(f : &mut Tensor<i16, [16]>, k : usize) -> i16
+requires k <= 12
+requires range(0, 16).all(| i : i64 | f[i as usize] < 10i16)
+ensures return < 10i16 {
+  f[k] = 100i16;
+  f[k + 1] = 100i16;
+  f[k + 2] = 100i16;
+  f[k + 3] = 100i16;
+  return f[k + 3];
+}
+
+// The run goes down from `f[k + 3]` to `f[k]`, and `f[k]` is 100.
+fn the_first_of_a_run_down(f : &mut Tensor<i16, [16]>, k : usize) -> i16
+requires k <= 12
+requires range(0, 16).all(| i : i64 | f[i as usize] < 10i16)
+ensures return < 10i16 {
+  f[k + 3] = 100i16;
+  f[k + 2] = 100i16;
+  f[k + 1] = 100i16;
+  f[k] = 100i16;
+  return f[k];
+}
+
+// `k + 1u8` wraps from 255 to 0, so the second write changes `f[0]`.
+fn a_run_that_wraps(f : &mut Tensor<i16, [256]>, k : u8) -> i16
+requires k == 255u8
+requires range(0, 256).all(| i : i64 | f[i as usize] < 10i16)
+ensures return < 10i16 {
+  f[k] = 100i16;
+  f[k + 1u8] = 100i16;
+  return f[0];
+}
+
+// `k + 255u8 + 1u8` wraps back to `k`, so the write changes the element that the fact is about.
+fn a_distance_that_wraps(f : &mut Tensor<i16, [256]>, k : u8) -> i16
+requires f[k + 255u8 + 1u8] < 10i16
+ensures return < 10i16 {
+  f[k] = 100i16;
+  return f[k + 255u8 + 1u8];
+}
+
+fn main() -> i32 {
+  return 0;
+}

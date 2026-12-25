@@ -6,8 +6,9 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// std::algo::smt answers each integer query in tests/solver/queries/ and its folders slow/ and
-// nonlinear/. The prover (src/hir/prover.rs) sent these queries to z3 in a run of the test suite.
+// std::algo::smt answers each integer query in tests/solver/queries/ and its folders slow/,
+// nonlinear/ and functions/. The prover (src/hir/prover.rs) sent the queries outside functions/ to
+// z3 in a run of the test suite. The queries of functions/ have functions with Int parameters.
 // Each answer must be the answer of z3 in the first line of the file. For each `sat` answer, the
 // checker of vxc (src/hir/smt_check.rs) and z3 must accept the values of `get-value`. For each
 // `unsat` answer, the checker must accept the proof of `get-proof`.
@@ -21,7 +22,8 @@ use std::time::{Duration, Instant};
 
 use vxc::hir::smt_check::{check_sat, check_unsat};
 
-/// One query of the sample: its file name, the answer of z3, its text, and its names.
+/// One query of the sample: its file name, the answer of z3, its text, and the terms that a `sat`
+/// answer needs a value for.
 struct Query {
     name: String,
     expected: String,
@@ -40,12 +42,14 @@ fn smt2_files(folder: &Path) -> Vec<PathBuf> {
     paths
 }
 
-/// The queries of tests/solver/queries/, and then those of its folders slow/ and nonlinear/.
+/// The queries of tests/solver/queries/, and then those of its folders slow/, nonlinear/ and
+/// functions/.
 fn read_queries() -> Vec<Query> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/solver/queries");
     let mut paths = smt2_files(&dir);
     paths.extend(smt2_files(&dir.join("slow")));
     paths.extend(smt2_files(&dir.join("nonlinear")));
+    paths.extend(smt2_files(&dir.join("functions")));
     paths
         .iter()
         .map(|p| {
@@ -56,12 +60,9 @@ fn read_queries() -> Vec<Query> {
                 .and_then(|s| s.strip_suffix(')'))
                 .unwrap_or_else(|| panic!("{}: no status line", p.display()))
                 .to_string();
-            let names = text
-                .lines()
-                .filter_map(|l| l.strip_prefix("(declare-const "))
-                .map(|l| l.rsplit_once(' ').expect("a declaration has no sort").0)
-                .map(str::to_string)
-                .collect();
+            let names = vxc::hir::smt_check::Query::parse(text)
+                .unwrap_or_else(|e| panic!("{}: vxc cannot read the query: {e}", p.display()))
+                .value_terms();
             Query {
                 name: p.file_name().unwrap().to_string_lossy().into_owned(),
                 expected,
@@ -192,7 +193,8 @@ fn solve(queries: &[Query]) -> Vec<Reply> {
         .collect()
 }
 
-/// The pairs `(name value)` of a reply to `get-value`, such as `((x 1)\n (y (- 2)))`.
+/// The pairs `(term value)` of a reply to `get-value`, such as `((x 1)\n (y (- 2)))` or
+/// `(((|h| |x|) 3))`.
 fn values(reply: &str) -> Vec<(String, String)> {
     let inner = reply
         .trim()
@@ -206,7 +208,23 @@ fn values(reply: &str) -> Vec<(String, String)> {
             .strip_prefix('(')
             .and_then(|p| p.strip_suffix(')'))
             .unwrap();
-        let (name, value) = if let Some(rest) = pair.strip_prefix('|') {
+        let (name, value) = if pair.starts_with('(') {
+            // An application: the term ends where its parentheses close.
+            let mut depth = 0;
+            let end = pair
+                .char_indices()
+                .find(|&(_, c)| {
+                    depth += match c {
+                        '(' => 1,
+                        ')' => -1,
+                        _ => 0,
+                    };
+                    depth == 0
+                })
+                .expect("an application ends")
+                .0;
+            (pair[..=end].to_string(), pair[end + 1..].trim())
+        } else if let Some(rest) = pair.strip_prefix('|') {
             let (name, value) = rest.split_once('|').unwrap();
             (format!("|{name}|"), value.trim())
         } else {
@@ -253,6 +271,7 @@ fn the_integer_solver_gives_the_answers_of_z3_on_the_queries_of_the_prover() {
     let mut sat = 0;
     let mut with_products = 0;
     let mut with_equalities = 0;
+    let mut with_congruences = 0;
     for (q, reply) in queries.iter().zip(&replies) {
         assert_eq!(reply.answer, q.expected, "{}:\n{}", q.name, q.text);
         let commands = &q.text[..q.text.find("(check-sat)").expect("no check-sat")];
@@ -285,6 +304,9 @@ fn the_integer_solver_gives_the_answers_of_z3_on_the_queries_of_the_prover() {
             if steps.contains("(equal ") {
                 with_equalities += 1;
             }
+            if steps.contains("(congruence ") {
+                with_congruences += 1;
+            }
             assert_eq!(
                 check_unsat(commands, steps),
                 Ok(()),
@@ -305,5 +327,10 @@ fn the_integer_solver_gives_the_answers_of_z3_on_the_queries_of_the_prover() {
     assert!(
         with_equalities >= 1,
         "{with_equalities} proofs have equality lemmas"
+    );
+    // Each `unsat` query of functions/ needs a congruence lemma.
+    assert!(
+        with_congruences >= 4,
+        "{with_congruences} proofs have congruence lemmas"
     );
 }

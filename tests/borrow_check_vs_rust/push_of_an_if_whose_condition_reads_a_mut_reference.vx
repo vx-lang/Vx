@@ -1,0 +1,18 @@
+// The program pushes `if *m5 { &x1 } else { &x2 }` to `w4`, where `m5` is a `&mut` borrow of
+// `c3`. `w4` keeps `&x1` or `&x2`, but not `m5`, so the program can then write `*m5`.
+//
+// RUST: accepts
+// VX: accepts
+import std::vec;
+
+fn main() -> i32 {
+  let mut x1 = 1i64;
+  let mut x2 = 2i64;
+  let mut c3 = true;
+  let mut m5 = &mut c3;
+  let mut w4 = Vec<&i64>::new();
+  w4.push(if *m5 { &x1 } else { &x2 });
+  *m5 = false;
+  println!("{}", w4.len());
+  return 0;
+}

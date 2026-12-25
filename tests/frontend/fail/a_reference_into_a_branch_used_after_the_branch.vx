@@ -1,0 +1,276 @@
+//===- a_reference_into_a_branch_used_after_the_branch.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// `if c { let w = ..; &w } else { .. }` gives a reference to `w`, and `w` is gone once its
+// block ends. So the code after the `if` cannot use the reference. A `let` of such a value got
+// E4005. But a call argument, a method receiver, a `println!` value and `let n = *(if ..)`
+// compiled, and the program read freed memory.
+
+struct Grid {
+  t : Tensor<f32, [3, 4]>,
+}
+
+impl Grid {
+  fn corner(self : &Grid) -> f32 {
+    return self.t[2][3];
+  }
+}
+
+fn read_grid(t : &Tensor<f32, [3, 4]>) -> f32 {
+  return t[2][3];
+}
+
+fn same(t : &Tensor<f32, [3, 4]>) -> &Tensor<f32, [3, 4]> {
+  return t;
+}
+
+struct Count {
+  n : i64,
+}
+
+impl Drop for Count {
+  fn drop(self : &mut Count) -> void {
+    println!("drop {}", self.n);
+  }
+}
+
+fn make(n : i64) -> Count {
+  return Count { n : n };
+}
+
+fn show(c : &Count) -> i64 {
+  return c.n;
+}
+
+fn an_argument(c : bool) -> f32 {
+  // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:20: this `if` gives a value that points into one of its own blocks
+  return read_grid(if c {
+    let w = Tensor<f32, [3, 4]>::fill(3.0);
+    &w
+  } else {
+    let w = Tensor<f32, [3, 4]>::fill(4.0);
+    &w
+  });
+}
+
+fn an_argument_of_a_match(k : i32) -> f32 {
+  // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:20: this `match` gives a value that points into one of its own blocks
+  return read_grid(match k {
+    0 => {
+      let w = Tensor<f32, [3, 4]>::fill(3.0);
+      &w
+    },
+    _ => {
+      let w = Tensor<f32, [3, 4]>::fill(4.0);
+      &w
+    },
+  });
+}
+
+// `same` gives back the reference, so `read_grid` gets it.
+fn an_argument_of_an_argument(c : bool) -> f32 {
+  // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:25: this `if` gives a value that points into one of its own blocks
+  return read_grid(same(if c {
+    let w = Tensor<f32, [3, 4]>::fill(3.0);
+    &w
+  } else {
+    let w = Tensor<f32, [3, 4]>::fill(4.0);
+    &w
+  }));
+}
+
+fn a_receiver(c : bool) -> f32 {
+  // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:11: this `if` gives a value that points into one of its own blocks
+  return (if c {
+    let w = Grid { t : Tensor<f32, [3, 4]>::fill(3.0) };
+    &w
+  } else {
+    let w = Grid { t : Tensor<f32, [3, 4]>::fill(4.0) };
+    &w
+  }).corner();
+}
+
+fn a_printed_element(c : bool) -> void {
+  // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:19: this `if` gives a value that points into one of its own blocks
+  println!("{}", (if c {
+    let w = Tensor<f32, [3, 4]>::fill(3.0);
+    &w
+  } else {
+    let w = Tensor<f32, [3, 4]>::fill(4.0);
+    &w
+  })[2][3]);
+}
+
+// The `drop` of `make(7)` runs at the end of its block, before `show` runs.
+fn a_value_with_no_name(k : bool) -> i64 {
+  // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:15: this `if` gives a value that points into one of its own blocks
+  return show(if k { &make(7) } else { &make(8) });
+}
+
+// `*` and `.n` read what the reference points at, after the block of `w` ends. The value kept
+// is a copy, so the check of the `let`, the assignment or the `return` does not report it.
+fn a_let_of_a_dereference(c : bool) -> i64 {
+  // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:13: this `if` gives a value that points into one of its own blocks
+  let y = *(if c {
+    let w : i64 = 1;
+    &w
+  } else {
+    let w : i64 = 2;
+    &w
+  });
+  return y;
+}
+
+fn an_assignment_of_a_dereference(c : bool) -> i64 {
+  let mut y : i64 = 0;
+  // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:9: this `if` gives a value that points into one of its own blocks
+  y = *(if c {
+    let w : i64 = 1;
+    &w
+  } else {
+    let w : i64 = 2;
+    &w
+  });
+  return y;
+}
+
+fn a_return_of_a_field(c : bool) -> i64 {
+  // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:11: this `if` gives a value that points into one of its own blocks
+  return (if c {
+    let w = make(1);
+    &w
+  } else {
+    let w = make(2);
+    &w
+  }).n;
+}
+
+// The outer `if` gives an `i64`, so the `*` reads inside its branch.
+fn a_dereference_as_the_value_of_a_branch(c : bool, k : bool) -> i64 {
+  let y = if k {
+    // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:7: this `if` gives a value that points into one of its own blocks
+    *(if c {
+      let w : i64 = 1;
+      &w
+    } else {
+      let w : i64 = 2;
+      &w
+    })
+  } else {
+    0
+  };
+  return y;
+}
+
+// The `let` keeps its own error, and gets no second one.
+fn a_let_of_a_call(c : bool) -> f32 {
+  // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:3: `r` is given a value that points at a variable of an inner block
+  let r = same(if c {
+    let w = Tensor<f32, [3, 4]>::fill(3.0);
+    &w
+  } else {
+    let w = Tensor<f32, [3, 4]>::fill(4.0);
+    &w
+  });
+  return r[0][0];
+}
+
+// A variable of an `unsafe` block is gone once the block ends, as in an `if`.
+fn an_unsafe_block_with_a_named_variable() -> i64 {
+  // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:15: this `unsafe` block gives a value that points into one of its own blocks
+  return show(unsafe { let w = make(7); &w });
+}
+
+// Rust keeps `make(7)` as long as `r`. Vx refuses the `let`.
+fn a_let_of_an_if_with_values_with_no_name(k : bool) -> i64 {
+  // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:3: `r` is given a value that points
+  let r = if k { &make(7) } else { &make(8) };
+  return show(r);
+}
+
+// A value with no name in an `unsafe` block lives to the end of the `let`, but not as long as `r`.
+fn a_let_of_an_unsafe_block_with_a_value_with_no_name() -> i64 {
+  // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:3: `r` is given a reference into a value with no name
+  let r = unsafe { &make(7) };
+  return show(r);
+}
+
+// These compile: the reference points outside the `if`, the call runs inside the block, the
+// value is a copy, or a value with no name in an `unsafe` block lives to the end of the call.
+fn an_unsafe_block_with_a_value_with_no_name() -> i64 {
+  return show(unsafe { &make(7) });
+}
+
+fn outer_values(c : bool, a : &Tensor<f32, [3, 4]>, b : &Tensor<f32, [3, 4]>) -> f32 {
+  return read_grid(if c { a } else { b });
+}
+
+fn variables_before_the_if(c : bool) -> f32 {
+  let a = Tensor<f32, [3, 4]>::fill(1.0);
+  let b = Tensor<f32, [3, 4]>::fill(2.0);
+  return read_grid(if c { &a } else { &b });
+}
+
+fn a_call_in_the_branch(c : bool) -> f32 {
+  return if c {
+    let w = Tensor<f32, [3, 4]>::fill(3.0);
+    read_grid(&w)
+  } else {
+    0.0
+  };
+}
+
+fn read_value(x : f32) -> f32 {
+  return x;
+}
+
+fn an_element_read_through_a_reference(c : bool) -> f32 {
+  return read_value(if c {
+    let w = Tensor<f32, [3, 4]>::fill(3.0);
+    let r = &w;
+    r[2][3]
+  } else {
+    0.0
+  });
+}
+
+fn a_copy_of_an_element(c : bool) -> f32 {
+  return read_grid(&Tensor<f32, [3, 4]>::fill(2.0)) + if c {
+    let w = Tensor<f32, [3, 4]>::fill(3.0);
+    w[2][3]
+  } else {
+    0.0
+  };
+}
+
+fn main() -> i32 {
+  let a = Tensor<f32, [3, 4]>::fill(1.0);
+  let b = Tensor<f32, [3, 4]>::fill(2.0);
+  println!("{}", an_argument(true));
+  println!("{}", an_argument_of_a_match(0));
+  println!("{}", an_argument_of_an_argument(true));
+  println!("{}", a_receiver(true));
+  a_printed_element(true);
+  println!("{}", a_value_with_no_name(true));
+  println!("{}", a_let_of_a_dereference(true));
+  println!("{}", an_assignment_of_a_dereference(true));
+  println!("{}", a_return_of_a_field(true));
+  println!("{}", a_dereference_as_the_value_of_a_branch(true, true));
+  println!("{}", a_let_of_a_call(true));
+  println!("{}", an_unsafe_block_with_a_named_variable());
+  println!("{}", a_let_of_an_if_with_values_with_no_name(true));
+  println!("{}", a_let_of_an_unsafe_block_with_a_value_with_no_name());
+  println!("{}", an_unsafe_block_with_a_value_with_no_name());
+  println!("{}", outer_values(true, &a, &b));
+  println!("{}", variables_before_the_if(true));
+  println!("{}", a_call_in_the_branch(true));
+  println!("{}", an_element_read_through_a_reference(true));
+  println!("{}", a_copy_of_an_element(true));
+  return 0;
+}

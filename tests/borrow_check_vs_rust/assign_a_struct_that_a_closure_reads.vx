@@ -9,13 +9,9 @@ struct P {
 }
 
 fn main() -> i32 {
-  let mut x = P {
-    n : 3i64
-  };
+  let mut x = P { n : 3i64 };
   let c2 = || x.n * 5i64;
-  x = P {
-    n : 5i64
-  };
+  x = P { n : 5i64 };
   println!("{}", c2());
   return 0;
 }

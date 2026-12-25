@@ -46,6 +46,7 @@ MODULE_BLURB = {
     "cmp": "Ordering and equality: `PartialEq`, `Ord`, `PartialOrd` and `Ordering`.",
     "convert": "`From`, the conversions that cannot fail and lose nothing.",
     "ct": "`Secret<T>` and `Choice`, values that code cannot branch on, and selects with no branch.",
+    "ct_bytes": "Byte strings compared and picked with no branch on a byte: `ct_eq_bytes` and `ct_select_bytes`.",
     "default": "`Default`, the value a type starts from.",
     "fmt": "Writing integers as text, with the width, fill and flags of a Rust format spec.",
     "fs": "Files and directories.",

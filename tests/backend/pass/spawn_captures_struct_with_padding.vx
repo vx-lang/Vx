@@ -38,9 +38,7 @@ fn main() -> i32 {
   let mut total = 0i64;
   tasks {
     for i in 0i64..3i64 {
-      let seed = Seed {
-        a : true, id : i, kind : 3
-      };
+      let seed = Seed { a : true, id : i, kind : 3 };
       let done = tx.clone();
       spawn {
         work(seed, done)

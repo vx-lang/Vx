@@ -43,6 +43,54 @@
 
   <ul class="posts">
     <li>
+      <a href="/blog/how-fast-is-ml-kem-in-vx.html">How fast is ML-KEM in Vx?</a>
+      <time datetime="2026-12-24">24 December 2026</time>
+      <p>Vx now has ML-KEM (FIPS 203), written in Vx. The compiler proves the range of its
+      coefficients, and the code passes NIST's test vectors, and the C2SP vectors for the final
+      standard. On an Apple M4, it ran at 0.97&times; the speed of libcrux-ml-kem's portable Rust
+      code and 0.65&times; the speed of mlkem-native's C code. On an Intel Xeon, it ran at
+      0.69&times; and 0.45&times;. Code with hand-written vector instructions was faster on both
+      machines. Half of Vx's time on the M4 goes to Keccak.</p>
+    </li>
+    <li>
+      <a href="/blog/how-vx-keeps-a-program-safe.html">How Vx keeps a program safe, inside the language and at its edges</a>
+      <time datetime="2026-12-23">23 December 2026</time>
+      <p>Vx checks a program in layers: borrows, a check of each index, proved contracts and type
+      invariants, rights that start at <code>main</code>, secrets with no branch, and tasks that
+      cannot race. At the edges, a contract states what a program trusts in C, <code>unsafe</code>
+      and <code>mlir!</code> code, and <code>vxc --audit</code> lists each line. The post compares Vx
+      with C++, Go, Rust and SPARK, and lists what Vx does not protect yet.</p>
+    </li>
+    <li>
+      <a href="/blog/vx-and-rattle.html">Vx and Anthropic's Rattle: eight shared bets, four opposite paths</a>
+      <time datetime="2026-12-21">21 December 2026</time>
+      <p>Anthropic open-sourced Rattle on 17 December 2026. Vx and Rattle share eight structural
+      choices. Both keep Rust-like ownership, <code>requires</code> and <code>ensures</code>
+      contracts, opaque modules for parallel builds, and in-process proof checks. Both also use flat
+      lifetime lists, Lean 4 bridges, fast debug loops, and standalone machine specifications. Then
+      they split on proof tactics versus push-button integers, one CPU ISA versus GPU fleets, proved
+      ELF bytes versus LLVM 22, and OS capabilities.</p>
+    </li>
+    <li>
+      <a href="/blog/a-private-field-is-all-a-capability-needs.html">A private field is all a capability needs</a>
+      <time datetime="2026-12-20">20 December 2026</time>
+      <p>A capability in Vx is a value, such as <code>Files</code>, and no code may make one out of
+      nothing. Capability types used <code>invariant true</code> for that rule. Now a private field
+      is enough: a struct literal, an <code>mlir!</code> block and a <code>safe</code> extern
+      function each get an error. This post shows how to write your own capability, and how the same
+      rule protects types that own a resource, such as <code>File</code>.</p>
+    </li>
+    <li>
+      <a href="/blog/what-vx-already-built.html">From 0.0.1 to 0.0.7: what Vx already built</a>
+      <time datetime="2026-12-19">19 December 2026</time>
+      <p>One hundred days after Vx 0.0.1, this post puts the whole v0.0.7 compiler on one page. It
+      covers typed hardware placement across seventeen machine and host files, the zero-lock
+      parallel frontend, and proof-checked SAT and SMT solvers written in Vx. It also covers one
+      <code>across</code> loop model on three GPU architectures, OS capabilities,
+      <code>Secret&lt;T&gt;</code>, and 129 Lean 4 files. Every benchmark win and loss sits in the
+      same tables, followed by the seven tracking issues for what remains unbuilt.</p>
+    </li>
+    <li>
       <a href="/blog/why-we-want-post-quantum-cryptography-in-vx.html">Why we want post-quantum cryptography in Vx</a>
       <time datetime="2026-12-05">5 December 2026</time>
       <p>A large quantum computer will break RSA and elliptic curves, and traffic recorded today is

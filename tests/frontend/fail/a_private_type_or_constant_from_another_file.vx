@@ -8,7 +8,8 @@
 // A struct, an enum, a trait or a constant with no level is private to its file, as a function
 // is. A `pkg` one is visible to each file of its package. `inside.vx` is in the package `shapes`,
 // so it can name the `pkg` items of `shapes.vx`, but not the private ones. `main.vx` is in the
-// program, so it can name only the `pub` items. A name that a macro of `shapes.vx` writes has the
+// program, so it can name only the `pub` items. The field `x` of `Corner` is private, and its uses
+// get no error of their own where `Corner` gets one. A name that a macro of `shapes.vx` writes has the
 // privileges of `shapes.vx`. A normal compile and a parallel compile (`-j`) give the same errors.
 // `ok.vx` names only `pub` items, and runs.
 //
@@ -19,16 +20,16 @@
 //
 // CHECK: Error[E5005] at {{.*}}main.vx:9:1: `Secret` is private to `shapes.vx`. Write `pub trait Secret` there, so that other files can name it
 // CHECK: Error[E5005] at {{.*}}main.vx:15:4: `Secret` is private to `shapes.vx`
-// CHECK: Error[E5005] at {{.*}}main.vx:23:3: `Circle` is `pkg` in `shapes.vx`, so only the package `shapes` can name it. Write `pub struct Circle` there, so that other packages can name it
-// CHECK: Error[E5005] at {{.*}}main.vx:23:20: `Circle` is `pkg` in `shapes.vx`
-// CHECK: Error[E5005] at {{.*}}main.vx:24:19: `Hidden` is private to `shapes.vx`. Write `pub enum Hidden` there
-// CHECK: Error[E5005] at {{.*}}main.vx:26:5: `Hidden` is private to `shapes.vx`
-// CHECK: Error[E5005] at {{.*}}main.vx:30:11: `Corner` is private to `shapes.vx`. Write `pub struct Corner` there
-// CHECK: Error[E5005] at {{.*}}main.vx:32:26: `LIMIT` is `pkg` in `shapes.vx`, so only the package `shapes` can name it. Write `pub const LIMIT` there
-// CHECK: Error[E5005] at {{.*}}main.vx:31:25: `Corner` is private to `shapes.vx`
-// CHECK: Error[E5005] at {{.*}}inside.vx:7:3: `Corner` is private to `shapes.vx`
-// CHECK: Error[E5005] at {{.*}}inside.vx:7:20: `Corner` is private to `shapes.vx`
-// CHECK: Error[E5005] at {{.*}}inside.vx:8:9: `SEED` is private to `shapes.vx`. Write `pub const SEED` there
+// CHECK: Error[E5005] at {{.*}}main.vx:21:3: `Circle` is `pkg` in `shapes.vx`, so only the package `shapes` can name it. Write `pub struct Circle` there, so that other packages can name it
+// CHECK: Error[E5005] at {{.*}}main.vx:21:20: `Circle` is `pkg` in `shapes.vx`
+// CHECK: Error[E5005] at {{.*}}main.vx:22:19: `Hidden` is private to `shapes.vx`. Write `pub enum Hidden` there
+// CHECK: Error[E5005] at {{.*}}main.vx:24:5: `Hidden` is private to `shapes.vx`
+// CHECK: Error[E5005] at {{.*}}main.vx:28:11: `Corner` is private to `shapes.vx`. Write `pub struct Corner` there
+// CHECK: Error[E5005] at {{.*}}main.vx:30:26: `LIMIT` is `pkg` in `shapes.vx`, so only the package `shapes` can name it. Write `pub const LIMIT` there
+// CHECK: Error[E5005] at {{.*}}main.vx:29:25: `Corner` is private to `shapes.vx`
+// CHECK: Error[E5005] at {{.*}}inside.vx:5:3: `Corner` is private to `shapes.vx`
+// CHECK: Error[E5005] at {{.*}}inside.vx:5:20: `Corner` is private to `shapes.vx`
+// CHECK: Error[E5005] at {{.*}}inside.vx:5:33: `SEED` is private to `shapes.vx`. Write `pub const SEED` there
 // CHECK: 12 error(s) emitted
 //
 // OUT: {{^}}area 9, sides 4, flat 1, corner 5{{$}}
@@ -43,7 +44,7 @@ pkg struct Circle {
 }
 
 struct Corner {
-  pub x : i64,
+  x : i64,
 }
 
 pub enum Kind {
@@ -71,9 +72,7 @@ const SEED : i64 = 7;
 
 impl Circle {
   pub fn unit() -> Circle {
-    return Circle {
-      radius : 1
-    };
+    return Circle { radius : 1 };
   }
 }
 
@@ -105,12 +104,8 @@ macro_rules x_of {
 import shapes::shapes;
 
 pub fn inside() -> i64 {
-  let c = Circle {
-    radius : LIMIT
-  };
-  let k : Corner = Corner {
-    x : SEED
-  };
+  let c = Circle { radius : LIMIT };
+  let k : Corner = Corner { x : SEED };
   return c.radius + k.x;
 }
 
@@ -134,9 +129,7 @@ fn total<T : Secret>(t : &T) -> i64 {
 }
 
 fn main() -> i32 {
-  let s = Square {
-    side : SIDES
-  };
+  let s = Square { side : SIDES };
   let c : Circle = Circle::unit();
   let h = Hidden::Inside;
   let n = match h {
@@ -153,9 +146,7 @@ fn main() -> i32 {
 import shapes::shapes;
 
 fn main() -> i32 {
-  let s = Square {
-    side : 3
-  };
+  let s = Square { side : 3 };
   let k = Kind::Flat;
   let flat = match k {
     Kind::Flat => {

@@ -379,11 +379,7 @@ impl Solver {
       if x == 0 {
         panic("Solver::add_clause: 0 is not a literal");
       }
-      let v = if x > 0 {
-        x
-      } else {
-        -x
-      };
+      let v = if x > 0 { x } else { -x };
       while self.num_vars() < v {
         let _added = self.new_var();
       }
@@ -458,7 +454,7 @@ impl Solver {
   /// SATLIB files. Returns the number of clauses, or the offset of the first byte that does not
   /// fit the format.
   pub fn add_dimacs(self : &mut Solver, text : &Vec<u8>) -> Result<i32, i64> {
-    let bytes = text.as_mut_ptr() as *const u8;
+    let bytes = text.as_ptr();
     return unsafe { self.add_dimacs_bytes(bytes, i64::from(text.len())) };
   }
 
@@ -569,7 +565,7 @@ impl Solver {
   /// that is true at level 0, are not in the store, because the values at level 0 hold them. The
   /// store stays where it is until the next call that changes the solver.
   pub fn clause_words(self : &Solver) -> *const i32 {
-    return self.arena.as_mut_ptr() as *const i32;
+    return self.arena.as_ptr();
   }
 
   /// The number of words of `clause_words`.
@@ -663,11 +659,7 @@ impl Solver {
     for i in 0..self.proof.get(at) {
       let h = self.proof.get(at + 1 + i);
       out.push(32u8);
-      push_decimal(out, i64::from(if h > 0 {
-        h
-      } else {
-        inputs - h
-      }));
+      push_decimal(out, i64::from(if h > 0 { h } else { inputs - h }));
     }
     out.push(32u8);
     out.push(48u8);
@@ -781,11 +773,7 @@ impl Solver {
   /// Makes the first decision on variable `v` give it `value`. Later decisions give it its last
   /// value.
   pub fn set_phase(self : &mut Solver, v : i32, value : bool) -> void {
-    self.phase.set(v - 1, if value {
-      TRUE
-    } else {
-      FALSE
-    });
+    self.phase.set(v - 1, if value { TRUE } else { FALSE });
   }
 
   /// The value that the next decision on variable `v` gives it: its last value, or the value of
@@ -821,11 +809,7 @@ impl Solver {
       if x == 0 {
         panic("Solver::set_assumptions: 0 is not a literal");
       }
-      self.freeze(if x > 0 {
-        x
-      } else {
-        -x
-      });
+      self.freeze(if x > 0 { x } else { -x });
       let l = to_lit(x);
       if self.lit_stamp.get(negate(l)) == mark {
         panic("Solver::set_assumptions: the assumptions have a literal and its negation");
@@ -1137,11 +1121,7 @@ impl Solver {
     // clauses back.
     for i in 0..lits.len() {
       let x = lits.get(i);
-      let v = if x > 0 {
-        x
-      } else {
-        -x
-      };
+      let v = if x > 0 { x } else { -x };
       if v >= 1 && v <= self.num_vars() && self.eliminated.get(v - 1) {
         self.cancel_until(0);
       }
@@ -1158,11 +1138,7 @@ impl Solver {
       if x == 0 {
         panic("Solver::add_clause_now: 0 is not a literal");
       }
-      let v = if x > 0 {
-        x
-      } else {
-        -x
-      };
+      let v = if x > 0 { x } else { -x };
       while self.num_vars() < v {
         let _added = self.new_var();
       }
@@ -1509,7 +1485,7 @@ impl Solver {
       // Prefetch the watches of the next literal on the trail, which the next pass reads.
       if self.qhead < self.trail.len() {
         let next = negate(self.trail.get(self.qhead));
-        prefetch_read(self.watches[next].as_mut_ptr() as *const i64);
+        prefetch_read(self.watches[next].as_ptr());
       }
       let false_lit = negate(p);
       // The watches of `false_lit` go to `spare`, and back after the loop. Each clause that moves
@@ -1524,7 +1500,7 @@ impl Solver {
         // Prefetch the clause of the next watch, for the next pass.
         if i < n {
           let c_next = watch_clause(self.spare.get(i));
-          prefetch_read(offset(self.arena.as_mut_ptr() as *const i32, c_next as i64));
+          prefetch_read(offset(self.arena.as_ptr(), c_next as i64));
         }
         let blocker = watch_blocker(w);
         if self.values.get(blocker) == TRUE {
@@ -2127,11 +2103,7 @@ impl Solver {
       }
       let sig = self.arena.get(c + 2);
       for side in 0..2 {
-        let l = if side == 0 {
-          best
-        } else {
-          negate(best)
-        };
+        let l = if side == 0 { best } else { negate(best) };
         let n = self.occs[l].len();
         let mut i = 0;
         while i < n && self.ok && !self.is_deleted(c) {
@@ -2359,11 +2331,7 @@ impl Solver {
         }
         if others_false {
           let pivot = self.elim_clauses.get(first);
-          self.model.set(v, if (pivot & 1) == 0 {
-            TRUE
-          } else {
-            FALSE
-          });
+          self.model.set(v, if (pivot & 1) == 0 { TRUE } else { FALSE });
         }
         at = first + size;
       }

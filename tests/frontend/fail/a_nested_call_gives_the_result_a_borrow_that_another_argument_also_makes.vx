@@ -1,0 +1,78 @@
+//===- a_nested_call_gives_the_result_a_borrow_that_another_argument_also_makes.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// In `first(first(&x1, &x2), &x1)`, the result is the `&x1` that the inner call returns. The
+// second `&x1` does not reach the result, so its own borrow ends with the call. The borrow that
+// the inner call gave the result must not end with it: `r` still points at `x1`.
+
+fn first(a : &i64, b : &i64) -> &i64 {
+  return a;
+}
+
+fn second(a : &i64, b : &i64) -> &i64 {
+  return b;
+}
+
+fn id(a : &i64) -> &i64 {
+  return a;
+}
+
+struct P {
+  n : i64,
+}
+
+impl P {
+  fn pick(self : &Self, a : &i64, b : &i64) -> &i64 {
+    return a;
+  }
+}
+
+// CHECK: Error[E4009] {{.*}}:[[@LINE+5]]:3: `x1` is assigned while it is borrowed, and the borrow is used after the assignment.
+fn two_calls_of_first() -> void {
+  let mut x1 = 9i64;
+  let x2 = 7i64;
+  let r = first(first(&x1, &x2), &x1);
+  x1 = x2;
+  println!("{}", *r);
+}
+
+// CHECK: Error[E4009] {{.*}}:[[@LINE+5]]:3: `x1` is assigned while it is borrowed, and the borrow is used after the assignment.
+fn the_result_comes_from_the_second_argument() -> void {
+  let mut x1 = 9i64;
+  let x2 = 7i64;
+  let r = second(&x1, id(&x1));
+  x1 = x2;
+  println!("{}", *r);
+}
+
+// CHECK: Error[E4003] {{.*}}:[[@LINE+4]]:11: Cannot borrow 'x1' as mutable because it is also borrowed as immutable.
+fn a_mut_borrow_after_the_call() -> void {
+  let mut x1 = 9i64;
+  let r = first(id(&x1), &x1);
+  let m = &mut x1;
+  *m = 3;
+  println!("{}", *r);
+}
+
+// CHECK: Error[E4009] {{.*}}:[[@LINE+5]]:3: `x1` is assigned while it is borrowed, and the borrow is used after the assignment.
+fn a_method() -> void {
+  let mut x1 = 9i64;
+  let p = P { n : 1 };
+  let r = p.pick(id(&x1), &x1);
+  x1 = 7;
+  println!("{}", *r);
+}
+
+fn main() -> i32 {
+  two_calls_of_first();
+  the_result_comes_from_the_second_argument();
+  a_mut_borrow_after_the_call();
+  a_method();
+  return 0;
+}

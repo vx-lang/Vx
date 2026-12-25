@@ -1,0 +1,40 @@
+//===- vec_swap_moves_its_elements.vx - Vx Compiler ----------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `Vec::swap` moves two elements, so it drops nothing. Each `drop` prints its number:
+//
+// - the first line is the order after `swap(0, 2)` and `swap(1, 1)`;
+// - `s` comes before any drop, so the swaps dropped nothing;
+// - at the end the vector drops 3, 2 and 1 once each, first to last.
+//
+// EXPECT: 3 2 1
+// EXPECT: s 3 2 1
+
+import std::vec;
+
+struct Noisy {
+  id : i32,
+}
+
+impl Drop for Noisy {
+  fn drop(self : &mut Noisy) -> void {
+    print!(" ");
+    print(self.id);
+  }
+}
+
+fn main() -> i32 {
+  let mut v = Vec<Noisy>::new();
+  v.push(Noisy { id: 1 });
+  v.push(Noisy { id: 2 });
+  v.push(Noisy { id: 3 });
+  v.swap(0, 2);
+  v.swap(1, 1);
+  println!("{} {} {}", v[0].id, v[1].id, v[2].id);
+  print!("s");
+  return 0;
+}

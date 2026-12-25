@@ -11,7 +11,7 @@
 // output and error. Only `std::io` can make them, and a program gets them in its `Root`. Code in
 // another file cannot:
 // - copy one with an `impl Copy` (E3066),
-// - make one with a struct literal (E8014),
+// - make one with a struct literal (E5007),
 // - get the right of the program, even in `unsafe`: only `std` can call `stdin_of_the_program`
 //   and the others (E5005).
 import std::io;
@@ -31,5 +31,6 @@ fn main() -> i32 {
 }
 
 // CHECK: Error[E3066] at {{.*}}.vx:19:1: `impl Copy for Stdin` is in `the_standard_input_and_output_rights_cannot_be_forged.vx`, and `io.vx` declares `Stdin`
-// CHECK: Error[E8014] at {{.*}}.vx:22:10: this struct literal builds a value of the type `Stdout`. `Stdout` has an invariant, so only code in `io.vx` can build it
+// CHECK: Error[E5007] at {{.*}}.vx:22:10: this struct literal sets the field `private` of `Stdout`. The field is private in `io.vx`, so only code in `io.vx` can change it
+// CHECK: Error at {{.*}}.vx:22:3: Missing field 'private' in initialization of struct 'Stdout'
 // CHECK: Error[E5005] at {{.*}}.vx:26:19: `stderr_of_the_program` is `pkg` in `io.vx`, so only the package `std` can call it

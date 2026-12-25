@@ -11,9 +11,7 @@ struct R {
 
 fn main() -> i32 {
   let mut x2 = 3i64;
-  let mut q3 = R {
-    p : &x2, n : x2
-  };
+  let mut q3 = R { p : &x2, n : x2 };
   let mut m4 = &mut x2;
   println!("{}", *q3.p);
   return 0;

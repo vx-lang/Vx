@@ -48,7 +48,7 @@ below takes. So `String::from_bytes("hello" as *const u8, 5)` also makes a `Stri
 
 `String::from_utf8(&v)` copies the bytes of a `Vec<u8>`, and `String::from_bytes(p, n)` copies
 the `n` bytes at the raw pointer `p`. Neither one needs `unsafe`. But a call of `from_bytes` in
-safe code must prove that `p` points at `n` bytes, as `v.as_mut_ptr()` and `v.len()` do. Both
+safe code must prove that `p` points at `n` bytes, as `v.as_ptr()` and `v.len()` do. Both
 give a `Result`. Its `Err` holds a `Utf8Error` when the bytes are not UTF-8, and `e.valid_up_to`
 is the number of bytes before the first bad one. `s.to_bytes()` goes the other way: it copies the
 bytes of a `String` into a new `Vec<u8>`.
@@ -428,6 +428,11 @@ connection goes only through that device. An empty `local` connects from no chos
 the path of a socket file. `UnixListener::bind` makes one and `accept` takes its connections. A
 `UnixStream` has the same `read`, `write`, `read_exact` and `write_all` as a `TcpStream`. They
 take the network right, because a connection to a local server is a connection too.
+
+`stream.peer_credentials()` gives a `PeerCredentials` for the process at the other end: its user
+ID `uid`, its group ID `gid`, and on Linux and macOS its process ID `pid`. The kernel recorded
+them when that process connected, so a server can use them to tell which user connected. It needs
+no right. `std::process::effective_uid()` gives the user ID of this program to compare with.
 
 The methods of these types take a `String` address and a `Vec<u8>` buffer, and need no `unsafe`.
 The length of the vector is the size of the buffer. Each type also has methods that take raw

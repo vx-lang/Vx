@@ -93,7 +93,9 @@ impl Bounds {
 
 fn change_in_a_method() -> void {
   let mut b = Bounds {
-    value : Vec<i64>::new(), lower : Vec<i64>::new(), has_lower : Vec<bool>::new()
+    value : Vec<i64>::new(),
+    lower : Vec<i64>::new(),
+    has_lower : Vec<bool>::new()
   };
   b.value.push(0i64);
   b.lower.push(1i64);
@@ -119,9 +121,7 @@ fn add_to(total : &mut i64, x : &i64) -> bool {
 fn change_after_a_call_that_gets_a_number() -> void {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   if is_above(&mut h, v.len()) {
     v.push(6i64);
   }
@@ -155,9 +155,7 @@ fn set_pair(h : &mut PairHolder, p : Pair) -> bool {
 
 // A `Pair` holds no reference, so `h` gets no reference into `v` from this call.
 fn copy_through_a_parameter(h : &mut PairHolder, v : &mut Vec<i64>) -> void {
-  set_pair(h, Pair {
-    a : *v.get_ref(0), b : 0i64
-  });
+  set_pair(h, Pair { a : *v.get_ref(0), b : 0i64 });
   v.push(1i64);
 }
 
@@ -165,9 +163,8 @@ fn change_after_a_call_that_gets_a_struct_of_numbers() -> void {
   let mut v = one();
   let zero = 0i64;
   let mut h = PairHolder {
-    r : &zero, p : Pair {
-      a : 0i64, b : 0i64
-    }
+    r : &zero,
+    p : Pair { a : 0i64, b : 0i64 }
   };
   copy_through_a_parameter(&mut h, &mut v);
   let copied = h.p.a;

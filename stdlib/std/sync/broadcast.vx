@@ -47,8 +47,6 @@ pub struct BroadcastSender<T> {
   cap : i64,
   // The line that made the channel, for the deadlock report.
   made : Location,
-
-  invariant true,
 }
 
 /// An end of a broadcast channel that receives. Each receiver gets each value that was sent after
@@ -60,8 +58,6 @@ pub struct BroadcastReceiver<T> {
   made : Location,
   // The number of the next value that this receiver reads, in a word of its own.
   next : *mut AtomicI64,
-
-  invariant true,
 }
 
 unsafe impl<T : Send> Send for BroadcastSender<T> {}
@@ -94,10 +90,17 @@ pub fn broadcast<T : Send + Owned + Clone>(n : i64, at : Caller) -> (BroadcastSe
   }
   return (
     BroadcastSender<T> {
-      words : words, data : data, cap : n, made : at.location
+      words : words,
+      data : data,
+      cap : n,
+      made : at.location
     },
     BroadcastReceiver<T> {
-      words : words, data : data, cap : n, made : at.location, next : new_receiver_word(0)
+      words : words,
+      data : data,
+      cap : n,
+      made : at.location,
+      next : new_receiver_word(0)
     }
   );
 }
@@ -167,7 +170,9 @@ BroadcastSender<T> {
       if receivers == 0 {
         unlock_channel(words, BROADCAST_LOCK);
         return Result<void, SendError<T>>::Err(SendError<T> {
-          value : v, cancelled : false, timed_out : false
+          value : v,
+          cancelled : false,
+          timed_out : false
         });
       }
       let k = word(words, SENDS).load(AtomicOrdering::SeqCst);
@@ -189,7 +194,9 @@ BroadcastSender<T> {
       wait_for_event(words, seen, deadline, WAIT_IN_SEND, at, self.made);
     }
     return Result<void, SendError<T>>::Err(SendError<T> {
-      value : v, cancelled : cancelled, timed_out : !cancelled
+      value : v,
+      cancelled : cancelled,
+      timed_out : !cancelled
     });
   }
 
@@ -202,7 +209,11 @@ BroadcastSender<T> {
     word(words, ENDS).fetch_add(1, AtomicOrdering::SeqCst);
     unlock_channel(words, BROADCAST_LOCK);
     return BroadcastReceiver<T> {
-      words : words, data : self.data, cap : self.cap, made : self.made, next : new_receiver_word(k)
+      words : words,
+      data : self.data,
+      cap : self.cap,
+      made : self.made,
+      next : new_receiver_word(k)
     };
   }
 }
@@ -311,7 +322,10 @@ impl<T> Clone for BroadcastSender<T> {
     word(self.words, SENDERS).fetch_add(1, AtomicOrdering::SeqCst);
     word(self.words, ENDS).fetch_add(1, AtomicOrdering::SeqCst);
     return BroadcastSender<T> {
-      words : self.words, data : self.data, cap : self.cap, made : self.made
+      words : self.words,
+      data : self.data,
+      cap : self.cap,
+      made : self.made
     };
   }
 }
@@ -332,7 +346,11 @@ impl<T> Clone for BroadcastReceiver<T> {
     word(words, ENDS).fetch_add(1, AtomicOrdering::SeqCst);
     unlock_channel(words, BROADCAST_LOCK);
     return BroadcastReceiver<T> {
-      words : words, data : self.data, cap : self.cap, made : self.made, next : new_receiver_word(k)
+      words : words,
+      data : self.data,
+      cap : self.cap,
+      made : self.made,
+      next : new_receiver_word(k)
     };
   }
 }

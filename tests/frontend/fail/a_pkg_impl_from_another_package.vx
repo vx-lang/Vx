@@ -1,0 +1,115 @@
+//===- a_pkg_impl_from_another_package.vx - Vx Compiler ---------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Only the package of a `pkg impl` can use the impl. `main.vx` is not in the package `plans`. So
+// `main.vx` cannot call a method of the impl or use `==` through the impl. It also cannot call a
+// generic function whose bound needs the impl. `Option<Plan>` gets its `clone` from
+// `impl<T : Clone> Clone for Option<T>`, so `o.clone()` and `Option::clone(&o)` need the impl of
+// `Clone` for `Plan`. The files of `plans` can use the impls: `ok.vx` runs. So can a generic
+// function of another package that `plans` calls. A macro of `plans` that `ok.vx` calls can call a
+// method of the impl, because the macro writes the method name.
+//
+// RUN: split-file %s %t
+// RUN: not vxc --package plans=%t/plans --package util=%t/util %t/main.vx 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not vxc -j 4 --package plans=%t/plans --package util=%t/util %t/main.vx 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc --package plans=%t/plans --package util=%t/util %t/ok.vx 2>&1 | FileCheck %s --check-prefix=OUT
+//
+// CHECK: Error[E5009] at {{.*}}main.vx:11:13: `Plan::show` is a method of `pkg impl Show for Plan` in `plan.vx`. So only the package `plans` can call it. Remove `pkg` from the impl, so that other packages can call its methods
+// CHECK: Error[E5009] at {{.*}}main.vx:12:11: `Plan::show` is a method of `pkg impl Show for Plan`
+// CHECK: Error[E5009] at {{.*}}main.vx:13:11: `Plan::show` is a method of `pkg impl Show for Plan`
+// CHECK: Error[E5009] at {{.*}}main.vx:14:11: `describe` needs `Plan : Show`, which `pkg impl Show for Plan` in `plan.vx` gives. So only the package `plans` can call `describe` with `Plan`. Remove `pkg` from the impl, so that other packages can use the impl
+// CHECK: Error[E5009] at {{.*}}main.vx:15:11: `twice` needs `Plan : Show`, which `pkg impl Show for Plan`
+// CHECK: Error[E5009] at {{.*}}main.vx:16:17: `Plan::eq` is a method of `pkg impl PartialEq for Plan`
+// CHECK: Error[E5009] at {{.*}}main.vx:18:14: `Option::clone` needs `Plan : Clone`, which `pkg impl Clone for Plan`
+// CHECK: Error[E5009] at {{.*}}main.vx:19:12: `Option::clone` needs `Plan : Clone`, which `pkg impl Clone for Plan`
+// CHECK: 8 error(s) emitted
+//
+// OUT: {{^}}inside 16 3{{$}}
+
+//--- plans/plan.vx
+import core::cmp;
+import core::clone;
+import util::poke;
+
+pub trait Show {
+  fn show(self : &Self) -> i64;
+}
+
+pub struct Plan {
+  pub n : i64,
+}
+
+pkg impl Show for Plan {
+  fn show(self : &Plan) -> i64 {
+    return self.n;
+  }
+}
+
+pkg impl PartialEq for Plan {
+  fn eq(self : &Plan, other : &Plan) -> bool {
+    return self.n == other.n;
+  }
+}
+
+pkg impl Clone for Plan {
+  fn clone(self : &Plan) -> Plan {
+    return Plan { n : self.n };
+  }
+}
+
+pub fn describe<T : Show>(t : &T) -> i64 {
+  return t.show();
+}
+
+pub fn inside(p : &Plan) -> i64 {
+  let o = Option<Plan>::Some(p.clone());
+  let same : i64 = if *p == *p { 1 } else { 0 };
+  return p.show() + Plan::show(p) + describe(p) + poke(p) + o.unwrap().show() + same;
+}
+
+macro_rules show_of {
+  ($p : expr) => {
+    $p.show()
+  };
+}
+
+//--- util/poke.vx
+pub fn poke<T>(t : &T) -> i64 {
+  return t.show();
+}
+
+//--- main.vx
+import plans::plan;
+import core::clone;
+
+fn twice<T : Show>(t : &T) -> i64 {
+  return t.show() * 2;
+}
+
+fn main() -> i32 {
+  let p = Plan { n : 3 };
+  let q = Plan { n : 3 };
+  let a = p.show();
+  let b = Plan::show(&p);
+  let c = Show::show(&p);
+  let d = describe(&p);
+  let e = twice(&p);
+  let _same = p == q;
+  let o = Option<Plan>::Some(q);
+  let _f = o.clone();
+  let _g = Option::clone(&o);
+  return (a + b + c + d + e) as i32;
+}
+
+//--- ok.vx
+import plans::plan;
+
+fn main() -> i32 {
+  let p = Plan { n : 3 };
+  println!("inside {} {}", inside(&p), show_of!(p));
+  return 0;
+}

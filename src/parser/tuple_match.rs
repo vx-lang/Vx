@@ -16,10 +16,11 @@
 //!                                }
 //! ```
 //!
-//! A literal in a pattern becomes a test, a name becomes a `let` at the top of the arm, and an
-//! enum variant becomes a `match` on that element, which binds its payload. A failed test falls
-//! back to the arms below it. The last arm must match every value, so it is the final `else` and
-//! the result is a value wherever the `match` was.
+//! A literal in a pattern becomes a test, and a name becomes a `let` at the top of the arm. An enum
+//! variant becomes a test too: a `match` through a reference to the element, so it moves nothing.
+//! An arm is one `if` of all its tests, and the arms below it are its `else`. When the tests pass,
+//! a `match` on each element binds the names in its payload. The last arm must match every value,
+//! so it is the final `else` and the result is a value wherever the `match` was.
 
 use super::*;
 use crate::symbol::Symbol;
@@ -64,6 +65,7 @@ impl<'a> Parser<'a> {
             let temp = format!("$match{}", self.tuple_lets);
             self.tuple_lets += 1;
             self.prefix_stmts.push(Statement::LetDecl(LetDeclStmt {
+                local: None,
                 name: temp.clone().into(),
                 is_mut: false,
                 ty_ann: None,
@@ -112,6 +114,12 @@ impl<'a> Parser<'a> {
         let mut lowered = Vec::new();
         let last = arms.len() - 1;
         for (i, (pattern, body, token)) in arms.into_iter().enumerate() {
+            let span = Span {
+                line: token.line,
+                column: token.column,
+                length: token.length,
+                expansion: self.expansion(),
+            };
             if let ArmPattern::Tuple(e) = &pattern {
                 if e.len() != arity {
                     return Err(self.error_at(
@@ -125,7 +133,7 @@ impl<'a> Parser<'a> {
             }
             let mut steps = Vec::new();
             let mut binds = Vec::new();
-            self.arm_steps(&pattern, &value, &mut steps, &mut binds);
+            self.arm_steps(&pattern, &value, span, &mut steps, &mut binds);
             if i < last && steps.is_empty() {
                 return Err(self.error_at(
                     &token,
@@ -158,71 +166,86 @@ impl<'a> Parser<'a> {
             "a match of two or more arms starts with a test"
         );
         let Some(Statement::ExprStmt(top)) = tree.pop() else {
-            unreachable!("a test is an `if` or a `match`")
+            unreachable!("a test is an `if`")
         };
         Ok(top.expr)
     }
 
-    /// The steps `pattern` takes on `value`, in order, and the `let`s that bind its names.
+    /// The steps `pattern` takes on `value`, in order, and the `let`s that bind its names. An
+    /// element of the tuple gets `span`, the place of the arm.
     fn arm_steps(
         &mut self,
         pattern: &ArmPattern,
         value: &Expr,
+        span: Span,
         steps: &mut Vec<Step>,
         binds: &mut Vec<Statement>,
     ) {
         match pattern {
             ArmPattern::Tuple(elems) => {
                 for (i, elem) in elems.iter().enumerate() {
-                    self.arm_steps(elem, &element(value, i), steps, binds);
+                    self.arm_steps(elem, &element(value, i, span), span, steps, binds);
                 }
             }
             ArmPattern::Plain(plain) => match plain.as_ref() {
                 Pattern::Wildcard => {}
-                Pattern::Literal(lit) => steps.push(Step::Test(equals(value, lit))),
-                Pattern::Identifier(name) => binds.push(Statement::LetDecl(LetDeclStmt {
+                Pattern::Literal(lit) => steps.push(Step::Equals {
+                    value: value.clone(),
+                    literal: lit.clone(),
+                }),
+                Pattern::Identifier(name, _) => binds.push(Statement::LetDecl(LetDeclStmt {
+                    local: None,
                     name: name.clone(),
                     is_mut: false,
                     ty_ann: None,
                     expr: value.clone(),
                     span: Span::default(),
                 })),
-                // The variant's `match` binds a name or `_` itself. Anything else in its payload,
-                // a literal or another variant, is bound to a temporary and tested inside.
+                // A name or `_` in the payload stays a part of the variant's pattern. Anything
+                // else, a literal or another variant, is bound to a temporary and tested.
                 Pattern::EnumVariant {
                     enum_name,
                     type_args,
                     variant_name: variant,
                     payload,
                 } => {
-                    let mut then = Vec::new();
-                    let payload = payload.as_ref().map(|elems| {
+                    let parts = payload.as_ref().map(|elems| {
                         elems
                             .iter()
                             .map(|p| match p {
-                                Pattern::Wildcard => Pattern::Wildcard,
-                                Pattern::Identifier(_) => p.clone(),
+                                Pattern::Wildcard => Part::Any,
+                                Pattern::Identifier(name, _) => Part::Name(name.clone()),
                                 _ => {
                                     let temp = format!("$payload{}", self.tuple_lets);
                                     self.tuple_lets += 1;
+                                    let mut steps = Vec::new();
                                     self.arm_steps(
                                         &ArmPattern::Plain(Box::new(p.clone())),
                                         &identifier(&temp),
-                                        &mut then,
+                                        span,
+                                        &mut steps,
                                         binds,
                                     );
-                                    Pattern::Identifier(temp.into())
+                                    Part::Tested {
+                                        temp: temp.into(),
+                                        steps,
+                                    }
                                 }
                             })
                             .collect()
                     });
+                    let holder = (!matches!(value, Expr::Identifier(_))).then(|| {
+                        let temp = format!("$element{}", self.tuple_lets);
+                        self.tuple_lets += 1;
+                        temp.into()
+                    });
                     steps.push(Step::Variant {
                         value: value.clone(),
+                        holder,
                         enum_name: enum_name.clone(),
                         type_args: type_args.clone(),
                         variant: variant.clone(),
-                        payload,
-                        then,
+                        parts,
                     });
                 }
             },
@@ -235,104 +258,232 @@ impl<'a> Parser<'a> {
 enum Step {
     /// This `bool` is true.
     Test(Expr),
-    /// `value` is this enum variant. Its `match` binds `payload`, and `then` are the steps on
-    /// what it binds.
+    /// `value` equals `literal`.
+    Equals { value: Expr, literal: Box<Expr> },
+    /// `value` is this enum variant, and each part of its payload matches. To bind the names in
+    /// the payload, a `value` that is not a variable moves to the variable `holder` first. A
+    /// `match` on a variable moves only the parts that its arm binds.
     Variant {
         value: Expr,
+        holder: Option<Symbol>,
         enum_name: Symbol,
         type_args: Option<Vec<Type>>,
         variant: Symbol,
-        payload: Option<Vec<Pattern>>,
-        then: Vec<Step>,
+        parts: Option<Vec<Part>>,
     },
 }
 
-/// The statements for arms `i..`: arm `i`'s steps, each falling back to arms `i + 1..` when it
-/// fails. The fallback is written out at every step that can fail, so it is copied once per step.
+/// A part of the payload in a variant's pattern.
+#[derive(Clone)]
+enum Part {
+    /// `_`.
+    Any,
+    /// A name that the arm binds to the part.
+    Name(Symbol),
+    /// A literal or another variant: `temp` holds the part, and `steps` test it.
+    Tested { temp: Symbol, steps: Vec<Step> },
+}
+
+/// The statements for arms `i..`: `if <arm i's tests> { arm i } else { arms i + 1.. }`.
 fn build(arms: &[(Vec<Step>, Vec<Statement>)], i: usize) -> Vec<Statement> {
     let (steps, body) = &arms[i];
     if i == arms.len() - 1 {
         return body.clone();
     }
-    build_steps(arms, i, steps, body)
+    let tests = steps.iter().map(|s| test(s, false)).collect();
+    vec![statement(Expr::If(IfExpr::new_value(
+        all_of(tests),
+        bind(steps, body.clone()),
+        build(arms, i + 1),
+    )))]
 }
 
-fn build_steps(
-    arms: &[(Vec<Step>, Vec<Statement>)],
-    i: usize,
-    steps: &[Step],
-    body: &[Statement],
-) -> Vec<Statement> {
-    let Some(first) = steps.first() else {
-        return body.to_vec();
-    };
-    let expr = match first {
-        Step::Test(_) => {
-            // Consecutive tests are one `if`, so a run of them costs one copy of the fallback.
-            let n = steps
+/// A `bool` that is true when `step` passes. A variant's test matches through a reference, so
+/// it moves nothing, and the arms below can test the same value again. `value` is a reference
+/// already when `behind_ref` is true: it is a part that such a test bound.
+fn test(step: &Step, behind_ref: bool) -> Expr {
+    match step {
+        Step::Test(t) => t.clone(),
+        Step::Equals { value, literal } if behind_ref => equals(
+            &Expr::Dereference(DereferenceExpr::new(
+                Box::new(value.clone()),
+                Span::default(),
+            )),
+            literal,
+        ),
+        Step::Equals { value, literal } => equals(value, literal),
+        Step::Variant { value, parts, .. } => {
+            let scrutinee = if behind_ref {
+                value.clone()
+            } else {
+                Expr::Borrow(BorrowExpr::new(
+                    Box::new(value.clone()),
+                    false,
+                    Span::default(),
+                ))
+            };
+            let payload = parts.as_ref().map(|parts| {
+                parts
+                    .iter()
+                    .map(|p| match p {
+                        Part::Any | Part::Name(_) => Pattern::Wildcard,
+                        Part::Tested { temp, .. } => Pattern::Identifier(temp.clone(), None),
+                    })
+                    .collect()
+            });
+            let tests: Vec<Expr> = parts
                 .iter()
-                .take_while(|s| matches!(s, Step::Test(_)))
-                .count();
-            let tests = steps[..n]
-                .iter()
-                .map(|s| match s {
-                    Step::Test(t) => t.clone(),
-                    Step::Variant { .. } => unreachable!("counted above"),
+                .flatten()
+                .flat_map(|p| match p {
+                    Part::Tested { steps, .. } => steps.iter().map(|s| test(s, true)).collect(),
+                    Part::Any | Part::Name(_) => Vec::new(),
                 })
                 .collect();
-            Expr::If(IfExpr::new_value(
-                all_of(tests),
-                build_steps(arms, i, &steps[n..], body),
-                build(arms, i + 1),
-            ))
-        }
-        Step::Variant {
-            value,
-            enum_name,
-            type_args,
-            variant,
-            payload,
-            then,
-        } => {
-            let inner: Vec<Step> = then.iter().chain(&steps[1..]).cloned().collect();
+            let matched = if tests.is_empty() {
+                identifier("true")
+            } else {
+                all_of(tests)
+            };
             Expr::Match(MatchExpr::new(
-                Box::new(value.clone()),
+                Box::new(scrutinee),
                 vec![
-                    MatchArm {
-                        pattern: Pattern::EnumVariant {
-                            enum_name: enum_name.clone(),
-                            type_args: type_args.clone(),
-                            variant_name: variant.clone(),
-                            payload: payload.clone(),
-                        },
-                        body: build_steps(arms, i, &inner, body),
-                        span: Span::default(),
-                    },
-                    MatchArm {
-                        pattern: Pattern::Wildcard,
-                        body: build(arms, i + 1),
-                        span: Span::default(),
-                    },
+                    arm(variant_pattern(step, payload), vec![value_of(matched)]),
+                    arm(Pattern::Wildcard, vec![value_of(identifier("false"))]),
                 ],
                 Span::default(),
             ))
         }
+    }
+}
+
+/// `body`, inside a `match` for each variant in `steps` that binds a name. The tests passed, so
+/// each `match` takes the arm of its variant, and its other arm never runs.
+fn bind(steps: &[Step], body: Vec<Statement>) -> Vec<Statement> {
+    steps.iter().rev().fold(body, |body, step| {
+        let Step::Variant {
+            value,
+            holder,
+            parts,
+            ..
+        } = step
+        else {
+            return body;
+        };
+        if !binds_a_name(step) {
+            return body;
+        }
+        let parts = parts.as_deref().unwrap_or_default();
+        let inner = parts.iter().rev().fold(body, |body, part| match part {
+            Part::Tested { steps, .. } => bind(steps, body),
+            Part::Any | Part::Name(_) => body,
+        });
+        let payload = parts
+            .iter()
+            .map(|p| match p {
+                Part::Name(name) => Pattern::Identifier(name.clone(), None),
+                Part::Tested { temp, steps } if steps.iter().any(binds_a_name) => {
+                    Pattern::Identifier(temp.clone(), None)
+                }
+                Part::Any | Part::Tested { .. } => Pattern::Wildcard,
+            })
+            .collect();
+        let never = Statement::ExprStmt(ExprStmtStmt {
+            expr: Expr::FunctionCall(FunctionCallExpr::new(
+                "abort".into(),
+                None,
+                Vec::new(),
+                Span::default(),
+            )),
+            has_semi: true,
+            span: Span::default(),
+        });
+        let mut stmts = Vec::new();
+        let scrutinee = match holder {
+            Some(holder) => {
+                stmts.push(Statement::LetDecl(LetDeclStmt {
+                    local: None,
+                    name: holder.clone(),
+                    is_mut: false,
+                    ty_ann: None,
+                    expr: value.clone(),
+                    span: Span::default(),
+                }));
+                identifier(holder.as_ref())
+            }
+            None => value.clone(),
+        };
+        stmts.push(statement(Expr::Match(MatchExpr::new(
+            Box::new(scrutinee),
+            vec![
+                arm(variant_pattern(step, Some(payload)), inner),
+                arm(Pattern::Wildcard, vec![never]),
+            ],
+            Span::default(),
+        ))));
+        stmts
+    })
+}
+
+/// Whether `step` is a variant with a name somewhere in its payload.
+fn binds_a_name(step: &Step) -> bool {
+    let Step::Variant { parts, .. } = step else {
+        return false;
     };
-    // An `if` or `match` that returns on every path is a statement, not a value. The checker types
-    // a `match` from the arms that end in a value, and in a `match` the parser has turned into
-    // `return <match>` this one would otherwise count as a `void` value.
-    let mut stmt = Statement::ExprStmt(ExprStmtStmt {
+    parts.iter().flatten().any(|p| match p {
+        Part::Name(_) => true,
+        Part::Tested { steps, .. } => steps.iter().any(binds_a_name),
+        Part::Any => false,
+    })
+}
+
+/// The pattern of the variant of `step`, with `payload`.
+fn variant_pattern(step: &Step, payload: Option<Vec<Pattern>>) -> Pattern {
+    let Step::Variant {
+        enum_name,
+        type_args,
+        variant,
+        ..
+    } = step
+    else {
+        unreachable!("only a variant has a pattern")
+    };
+    Pattern::EnumVariant {
+        enum_name: enum_name.clone(),
+        type_args: type_args.clone(),
+        variant_name: variant.clone(),
+        payload,
+    }
+}
+
+fn arm(pattern: Pattern, body: Vec<Statement>) -> MatchArm {
+    MatchArm {
+        pattern,
+        body,
+        span: Span::default(),
+    }
+}
+
+/// A block's last statement, which gives the block its value.
+fn value_of(expr: Expr) -> Statement {
+    Statement::ExprStmt(ExprStmtStmt {
         expr,
         has_semi: false,
         span: Span::default(),
-    });
+    })
+}
+
+/// `expr`, an `if` or a `match`, as a statement. One that returns on every path is not a value.
+/// The checker types a `match` from the arms that end in a value, and in a `match` the parser has
+/// turned into `return <match>` this one would otherwise count as a `void` value.
+fn statement(expr: Expr) -> Statement {
+    let mut stmt = value_of(expr);
     if crate::syntax::expr::statement_always_exits(&stmt, &|_| false) {
         let Statement::ExprStmt(e) = &mut stmt else {
             unreachable!("built above")
         };
         e.has_semi = true;
     }
-    vec![stmt]
+    stmt
 }
 
 impl IfExpr {
@@ -361,8 +512,8 @@ fn is_rereadable(e: &Expr) -> bool {
     }
 }
 
-/// Element `i` of the tuple `value`: the literal's own element, or the field `_i`.
-fn element(value: &Expr, i: usize) -> Expr {
+/// Element `i` of the tuple `value`: the literal's own element, or the field `_i` at `span`.
+fn element(value: &Expr, i: usize, span: Span) -> Expr {
     if let Expr::StructInit(s) = value {
         if s.name.as_ref().starts_with("Tuple") {
             return s.fields[i].1.clone();
@@ -372,7 +523,7 @@ fn element(value: &Expr, i: usize) -> Expr {
         base: Box::new(value.clone()),
         member: format!("_{i}").into(),
         struct_ty: None,
-        span: Span::default(),
+        span,
     })
 }
 
@@ -393,17 +544,19 @@ pub(crate) fn has_elements(n: usize, value: &Expr, span: Span) -> Expr {
 
 fn identifier(name: &str) -> Expr {
     Expr::Identifier(IdentifierExpr {
+        local: None,
         name: name.into(),
         span: Span::default(),
     })
 }
 
-fn equals(lhs: &Expr, rhs: &Expr) -> Expr {
+/// `lhs == literal`, at the place of the literal in the pattern.
+fn equals(lhs: &Expr, literal: &Expr) -> Expr {
     Expr::RelationalOp(RelationalOpExpr {
         lhs: Box::new(lhs.clone()),
         op: RelationalOp::Eq,
-        rhs: Box::new(rhs.clone()),
-        span: Span::default(),
+        rhs: Box::new(literal.clone()),
+        span: literal.span(),
         operand_ty: None,
     })
 }

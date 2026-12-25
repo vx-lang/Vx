@@ -62,9 +62,7 @@ impl dispatch for topology_test {
 }
 
 fn main() -> i32 {
-  let t = topology_test {
-    workload : 10
-  };
+  let t = topology_test { workload : 10 };
   // `return f()` returns f()'s value (#210): main's exit code is the id of the
   // device it dispatched to (GPU = 500).
   return t.run(Topology::GPU);
@@ -124,13 +122,13 @@ fn main() -> i32 {
 // CHECK:     %c0_i32 = arith.constant 0 : i32
 // CHECK:     return %c0_i32 : i32
 // CHECK:   }
-// CHECK:   func.func @gpu_kernel() {
+// CHECK:   func.func @gpu_kernel() attributes {vx.private} {
 // CHECK:     return
 // CHECK:   }
-// CHECK:   func.func @cpu_kernel() {
+// CHECK:   func.func @cpu_kernel() attributes {vx.private} {
 // CHECK:     return
 // CHECK:   }
-// CHECK:   func.func @ane_kernel() {
+// CHECK:   func.func @ane_kernel() attributes {vx.private} {
 // CHECK:     return
 // CHECK:   }
 // CHECK: }

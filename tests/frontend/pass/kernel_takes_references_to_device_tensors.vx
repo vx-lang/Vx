@@ -67,12 +67,12 @@ fn main() -> i32 {
 // CHECK:     %c0_i32 = arith.constant 0 : i32
 // CHECK:     return %c0_i32 : i32
 // CHECK:   }
-// CHECK:   func.func @scale_twice(%arg0: memref<1024x1xf32> {llvm.noalias}, %arg1: memref<1024x1xf32> {llvm.readonly}) {
+// CHECK:   func.func @scale_twice(%arg0: memref<1024x1xf32> {llvm.noalias}, %arg1: memref<1024x1xf32> {llvm.readonly}) attributes {vx.private} {
 // CHECK:     call @scale$const$1024(%arg0, %arg1) : (memref<1024x1xf32>, memref<1024x1xf32>) -> ()
 // CHECK:     call @scale$const$1024(%arg0, %arg1) : (memref<1024x1xf32>, memref<1024x1xf32>) -> ()
 // CHECK:     return
 // CHECK:   }
-// CHECK:   func.func @scale$const$1024(%arg0: memref<1024x1xf32> {llvm.noalias}, %arg1: memref<1024x1xf32> {llvm.readonly}) {
+// CHECK:   func.func @scale$const$1024(%arg0: memref<1024x1xf32> {llvm.noalias}, %arg1: memref<1024x1xf32> {llvm.readonly}) attributes {vx.private} {
 // CHECK:     vx.spawn topology(1036766083) {
 // CHECK:       %c0_i32 = arith.constant 0 : i32
 // CHECK:       %c1024_i32 = arith.constant 1024 : i32
@@ -89,24 +89,32 @@ fn main() -> i32 {
 // CHECK:     ^bb2:  // pred: ^bb1
 // CHECK:       %3 = memref.load %alloca[] : memref<i32>
 // CHECK:       %4 = arith.index_cast %3 : i32 to index
+// CHECK:       %c0 = arith.constant 0 : index
+// CHECK:       %dim = memref.dim %arg0, %c0 : memref<1024x1xf32>
+// CHECK:       %5 = arith.cmpi ult, %4, %dim : index
+// CHECK:       cf.assert %5, "index out of bounds: an index is outside the shape of the tensor" {vx.bounds_check}
 // CHECK:       %reinterpret_cast = memref.reinterpret_cast %arg0 to offset: [%4], sizes: [1], strides: [1] : memref<1024x1xf32> to memref<1xf32, strided<[1], offset: ?>>
 // CHECK:       %c0_i32_1 = arith.constant 0 : i32
-// CHECK:       %5 = arith.index_cast %c0_i32_1 : i32 to index
-// CHECK:       %6 = memref.load %alloca[] : memref<i32>
-// CHECK:       %7 = arith.index_cast %6 : i32 to index
-// CHECK:       %reinterpret_cast_2 = memref.reinterpret_cast %arg1 to offset: [%7], sizes: [1], strides: [1] : memref<1024x1xf32> to memref<1xf32, strided<[1], offset: ?>>
-// CHECK:       %c0_i32_3 = arith.constant 0 : i32
-// CHECK:       %8 = arith.index_cast %c0_i32_3 : i32 to index
-// CHECK:       %9 = memref.load %reinterpret_cast_2[%8] : memref<1xf32, strided<[1], offset: ?>>
+// CHECK:       %6 = arith.index_cast %c0_i32_1 : i32 to index
+// CHECK:       %7 = memref.load %alloca[] : memref<i32>
+// CHECK:       %8 = arith.index_cast %7 : i32 to index
+// CHECK:       %c0_2 = arith.constant 0 : index
+// CHECK:       %dim_3 = memref.dim %arg1, %c0_2 : memref<1024x1xf32>
+// CHECK:       %9 = arith.cmpi ult, %8, %dim_3 : index
+// CHECK:       cf.assert %9, "index out of bounds: an index is outside the shape of the tensor" {vx.bounds_check}
+// CHECK:       %reinterpret_cast_4 = memref.reinterpret_cast %arg1 to offset: [%8], sizes: [1], strides: [1] : memref<1024x1xf32> to memref<1xf32, strided<[1], offset: ?>>
+// CHECK:       %c0_i32_5 = arith.constant 0 : i32
+// CHECK:       %10 = arith.index_cast %c0_i32_5 : i32 to index
+// CHECK:       %11 = memref.load %reinterpret_cast_4[%10] : memref<1xf32, strided<[1], offset: ?>>
 // CHECK:       %cst = arith.constant 2.000000e+00 : f32
-// CHECK:       %10 = arith.mulf %9, %cst : f32
-// CHECK:       memref.store %10, %reinterpret_cast[%5] : memref<1xf32, strided<[1], offset: ?>>
+// CHECK:       %12 = arith.mulf %11, %cst : f32
+// CHECK:       memref.store %12, %reinterpret_cast[%6] : memref<1xf32, strided<[1], offset: ?>>
 // CHECK:       cf.br ^bb3
 // CHECK:     ^bb3:  // pred: ^bb2
-// CHECK:       %11 = memref.load %alloca[] : memref<i32>
+// CHECK:       %13 = memref.load %alloca[] : memref<i32>
 // CHECK:       %c1_i32 = arith.constant 1 : i32
-// CHECK:       %12 = arith.addi %11, %c1_i32 {vx.parallel_step} : i32
-// CHECK:       memref.store %12, %alloca[] : memref<i32>
+// CHECK:       %14 = arith.addi %13, %c1_i32 {vx.parallel_step} : i32
+// CHECK:       memref.store %14, %alloca[] : memref<i32>
 // CHECK:       cf.br ^bb1
 // CHECK:     ^bb4:  // pred: ^bb1
 // CHECK:       vx.yield

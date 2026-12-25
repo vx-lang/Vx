@@ -1,0 +1,180 @@
+//===- tuple_match_moves_a_payload_only_after_all_its_tests_pass.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `match` on a tuple whose first element owns a `Noisy`. A `Noisy` prints a line when the
+// program drops it. When an arm fails a test, the arms below it test the same element again. So
+// an arm moves a payload into its name only after all of its tests pass, and the program drops
+// each `Noisy` once.
+//
+// RUN: vxc %s --run 2>&1 | FileCheck %s
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s
+//
+// CHECK: drop 1
+// CHECK-NEXT: second test fails 1
+// CHECK-NEXT: drop 2
+// CHECK-NEXT: second test fails 102
+// CHECK-NEXT: drop 3
+// CHECK-NEXT: same element in two arms 3
+// CHECK-NEXT: drop 5
+// CHECK-NEXT: drop 4
+// CHECK-NEXT: two payloads 45
+// CHECK-NEXT: drop 6
+// CHECK-NEXT: two payloads 6
+// CHECK-NEXT: drop 7
+// CHECK-NEXT: nested 107
+// CHECK-NEXT: drop 9
+// CHECK-NEXT: literal in a payload 109
+// CHECK-NEXT: drop 10
+// CHECK-NEXT: as a value 60
+// CHECK-NEXT: only tests 2
+// CHECK-NEXT: drop 11
+// CHECK-NEXT: done
+
+import core::ops;
+import core::option;
+
+struct Noisy {
+  id : i32,
+}
+
+impl Drop for Noisy {
+  fn drop(self : &mut Noisy) -> void {
+    print!("drop ");
+    print(self.id);
+    println!("");
+  }
+}
+
+fn noisy(id : i32) -> Option<Noisy> {
+  return Option<Noisy>::Some(Noisy { id: id });
+}
+
+fn show(label : *const i8, n : i32) -> void {
+  print!("{} ", label);
+  print(n);
+  println!("");
+}
+
+// The first arm binds `a`, and then its test of the second element fails.
+fn second_test_fails(t : (Option<Noisy>, i32)) -> i32 {
+  match t {
+    (Option<Noisy>::Some(a), 0) => {
+      return a.id;
+    }
+    (Option<Noisy>::Some(a), _) => {
+      return 100 + a.id;
+    }
+    _ => {
+      return -1;
+    }
+  }
+}
+
+fn same_element_in_two_arms(t : (Option<Noisy>, i32)) -> i32 {
+  match t {
+    (Option<Noisy>::None, _) => {
+      return -1;
+    }
+    (Option<Noisy>::Some(a), _) => {
+      return a.id;
+    }
+    _ => {
+      return -2;
+    }
+  }
+}
+
+// The first arm binds `a` from the first element, and then the test of the second one fails.
+fn two_payloads(t : (Option<Noisy>, Option<Noisy>)) -> i32 {
+  match t {
+    (Option<Noisy>::Some(a), Option<Noisy>::Some(b)) => {
+      return 10 * a.id + b.id;
+    }
+    (Option<Noisy>::Some(a), _) => {
+      return a.id;
+    }
+    _ => {
+      return -1;
+    }
+  }
+}
+
+fn nested(t : (Option<Option<Noisy>>, i32)) -> i32 {
+  match t {
+    (Option<Option<Noisy>>::Some(Option<Noisy>::Some(a)), 0) => {
+      return a.id;
+    }
+    (Option<Option<Noisy>>::Some(Option<Noisy>::None), _) => {
+      return -3;
+    }
+    (Option<Option<Noisy>>::Some(Option<Noisy>::Some(a)), _) => {
+      return 100 + a.id;
+    }
+    _ => {
+      return -1;
+    }
+  }
+}
+
+fn literal_in_a_payload(t : (Option<i32>, Option<Noisy>)) -> i32 {
+  match t {
+    (Option<i32>::Some(7), Option<Noisy>::Some(a)) => {
+      return a.id;
+    }
+    (_, Option<Noisy>::Some(a)) => {
+      return 100 + a.id;
+    }
+    _ => {
+      return -1;
+    }
+  }
+}
+
+fn as_a_value(t : (Option<Noisy>, i32)) -> i32 {
+  let r : i32 = match t {
+    (Option<Noisy>::Some(a), 0) => {
+      a.id
+    }
+    (Option<Noisy>::Some(a), _) => {
+      50 + a.id
+    }
+    _ => {
+      0
+    }
+  };
+  return r;
+}
+
+// No arm binds the first element, so it stays in `t` and drops at the end of the function.
+fn only_tests(t : (Option<Noisy>, i32)) -> void {
+  let r : i32 = match t {
+    (Option<Noisy>::None, 0) => {
+      1
+    }
+    (Option<Noisy>::Some(_), 0) => {
+      2
+    }
+    _ => {
+      3
+    }
+  };
+  show("only tests", r);
+}
+
+fn main() -> i32 {
+  show("second test fails", second_test_fails((noisy(1), 0)));
+  show("second test fails", second_test_fails((noisy(2), 5)));
+  show("same element in two arms", same_element_in_two_arms((noisy(3), 0)));
+  show("two payloads", two_payloads((noisy(4), noisy(5))));
+  show("two payloads", two_payloads((noisy(6), Option<Noisy>::None)));
+  show("nested", nested((Option<Option<Noisy>>::Some(noisy(7)), 8)));
+  show("literal in a payload", literal_in_a_payload((Option<i32>::Some(8), noisy(9))));
+  show("as a value", as_a_value((noisy(10), 1)));
+  only_tests((noisy(11), 0));
+  println!("done");
+  return 0;
+}

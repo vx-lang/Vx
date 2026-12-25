@@ -1,0 +1,60 @@
+//===- core_num_unsigned_abs.vx - Vx Compiler ----------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The unsigned_abs method returns the absolute value of a signed integer as
+// its unsigned partner type. It never overflows: the signed minimum gives the
+// value one past the signed maximum.
+//
+// Each width gets five cases: a positive value, a negative value, zero, the
+// largest value, and the smallest value (the edge case that plain abs refuses).
+//
+// EXPECT: done
+
+import core::num;
+import std::googletest;
+
+fn check_i8() -> void {
+  expect_eq((42 as i8).unsigned_abs(), 42 as u8);
+  expect_eq((-42 as i8).unsigned_abs(), 42 as u8);
+  expect_eq((0 as i8).unsigned_abs(), 0 as u8);
+  expect_eq((127 as i8).unsigned_abs(), 127 as u8);
+  // The signed minimum: -128 has no positive i8, but fits in u8.
+  expect_eq((-128 as i8).unsigned_abs(), 128 as u8);
+}
+
+fn check_i16() -> void {
+  expect_eq((1234 as i16).unsigned_abs(), 1234 as u16);
+  expect_eq((-1234 as i16).unsigned_abs(), 1234 as u16);
+  expect_eq((0 as i16).unsigned_abs(), 0 as u16);
+  expect_eq((32767 as i16).unsigned_abs(), 32767 as u16);
+  expect_eq((-32768 as i16).unsigned_abs(), 32768 as u16);
+}
+
+fn check_i32() -> void {
+  expect_eq((100000 as i32).unsigned_abs(), 100000 as u32);
+  expect_eq((-100000 as i32).unsigned_abs(), 100000 as u32);
+  expect_eq((0 as i32).unsigned_abs(), 0 as u32);
+  expect_eq((2147483647 as i32).unsigned_abs(), 2147483647 as u32);
+  expect_eq((-2147483648 as i32).unsigned_abs(), 2147483648 as u32);
+}
+
+fn check_i64() -> void {
+  expect_eq((1000000000000 as i64).unsigned_abs(), 1000000000000 as u64);
+  expect_eq((-1000000000000 as i64).unsigned_abs(), 1000000000000 as u64);
+  expect_eq((0 as i64).unsigned_abs(), 0 as u64);
+  expect_eq((9223372036854775807 as i64).unsigned_abs(), 9223372036854775807 as u64);
+  expect_eq((-9223372036854775808 as i64).unsigned_abs(), 9223372036854775808u64);
+}
+
+fn main() -> i32 {
+  check_i8();
+  check_i16();
+  check_i32();
+  check_i64();
+  print("done");
+  return 0;
+}

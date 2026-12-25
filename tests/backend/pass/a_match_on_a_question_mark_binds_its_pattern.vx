@@ -32,9 +32,7 @@ fn find(n : i32) -> Result<Option<Target>, i32> {
   if n == 0 {
     return Result<Option<Target>, i32>::Ok(Option<Target>::None());
   }
-  return Result<Option<Target>, i32>::Ok(Option<Target>::Some(Target {
-    port : n
-  }));
+  return Result<Option<Target>, i32>::Ok(Option<Target>::Some(Target { port : n }));
 }
 
 fn port_of(n : i32) -> Result<i32, i32> {

@@ -1,0 +1,74 @@
+//===- structs_named_send_sync_owned_and_clone_do_not_break_arc.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The program declares `Send`, `Sync`, `Owned` and `Clone`, and the library has traits with
+// these names. The program sees its own structs. `Arc` still clones, moves into a task and goes
+// through a channel. The task drops its `Arc`, so the channel line shows 2 owners.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s -j 2 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}structs 1 2 3 4{{$}}
+// CHECK: {{^}}owners 2{{$}}
+// CHECK: {{^}}task got 7{{$}}
+// CHECK: {{^}}channel got 7, owners 2{{$}}
+import std::sync::arc;
+import std::sync::channel;
+
+struct Send {
+  a : i64,
+}
+
+struct Sync {
+  b : i64,
+}
+
+struct Owned {
+  c : i64,
+}
+
+struct Clone {
+  d : i64,
+}
+
+fn show(a : Arc<i64>) -> void {
+  println!("task got {}", *a.get());
+}
+
+fn main() -> i32 {
+  let send = Send { a : 1 };
+  let sync = Sync { b : 2 };
+  let owned = Owned { c : 3 };
+  let clone = Clone { d : 4 };
+  println!("structs {} {} {} {}", send.a, sync.b, owned.c, clone.d);
+
+  let shared = Arc<i64>::new(7);
+  let for_the_task = shared.clone();
+  println!("owners {}", shared.strong_count());
+  tasks {
+    spawn {
+      show(for_the_task);
+    };
+  };
+
+  let (tx, rx) = channel<Arc<i64>>(1);
+  match tx.send(shared.clone()) {
+    Result<void, SendError<Arc<i64>>>::Ok() => {}
+    Result<void, SendError<Arc<i64>>>::Err(_e) => {
+      panic("the send failed");
+    }
+  }
+  match rx.recv() {
+    Result<Arc<i64>, RecvError>::Ok(got) => {
+      println!("channel got {}, owners {}", *got.get(), shared.strong_count());
+    }
+    Result<Arc<i64>, RecvError>::Err(_e) => {
+      panic("the channel gave nothing");
+    }
+  }
+  return 0;
+}

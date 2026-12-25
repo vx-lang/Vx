@@ -63,9 +63,7 @@ fn twice<T>(x : T) -> T {
 // `times_two(&x)` returns a number, so the call to `add` gets no reference that it can store.
 fn a_number_made_from_a_reference() -> i64 {
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   let mut x = 0i64;
   let mut sum = 0i64;
   for i in 0..3 {
@@ -79,15 +77,11 @@ fn a_number_made_from_a_reference() -> i64 {
 fn a_holder_that_gets_a_new_value_later_in_the_pass() -> i64 {
   let zero = 0i64;
   let mut x = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   for i in 0..3 {
     x = 7i64;
     keep(&mut h, &x);
-    h = Holder {
-      r : &zero
-    };
+    h = Holder { r : &zero };
   }
   return *h.r;
 }
@@ -96,9 +90,7 @@ fn a_holder_that_gets_a_new_value_later_in_the_pass() -> i64 {
 fn a_store_only_in_the_pass_that_leaves_the_loop() -> i64 {
   let zero = 0i64;
   let mut x = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   for i in 0..3 {
     x = 1i64;
     if i == 1 {
@@ -113,15 +105,11 @@ fn a_store_only_in_the_pass_that_leaves_the_loop() -> i64 {
 fn a_holder_declared_in_the_loop() -> i64 {
   let zero = 0i64;
   let mut x = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   for i in 0..3 {
     x = 7i64;
     if i == 0 {
-      let mut h = Holder {
-        r : &zero
-      };
+      let mut h = Holder { r : &zero };
       keep(&mut h, &x);
     }
   }
@@ -131,12 +119,8 @@ fn a_holder_declared_in_the_loop() -> i64 {
 // `twice(x)` takes the `x` of the loop, an `i64`, not the `Plain` from before the loop.
 fn a_variable_declared_in_the_loop() -> i64 {
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
-  let x = Plain {
-    n : 0i64
-  };
+  let mut h = Holder { r : &zero };
+  let x = Plain { n : 0i64 };
   let mut sum = x.n;
   for i in 0..3 {
     let x = 2i64;
@@ -149,14 +133,10 @@ fn a_variable_declared_in_the_loop() -> i64 {
 fn a_while_loop_that_resets_the_holder() -> i64 {
   let zero = 0i64;
   let mut x = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   let mut n = 0i64;
   while n < 3 {
-    h = Holder {
-      r : &zero
-    };
+    h = Holder { r : &zero };
     x = n;
     keep(&mut h, &x);
     n = n + 1;
@@ -168,9 +148,7 @@ fn a_while_loop_that_resets_the_holder() -> i64 {
 fn a_while_loop_that_stores_only_before_break() -> i64 {
   let zero = 0i64;
   let mut x = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   let mut n = 0i64;
   while n < 3 {
     x = n;
@@ -187,17 +165,13 @@ fn a_while_loop_that_stores_only_before_break() -> i64 {
 fn a_loop_statement_that_resets_the_holder() -> i64 {
   let zero = 0i64;
   let mut x = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   let mut n = 0i64;
   loop {
     if n >= 3 {
       break;
     }
-    h = Holder {
-      r : &zero
-    };
+    h = Holder { r : &zero };
     x = n;
     keep(&mut h, &x);
     n = n + 1;
@@ -209,9 +183,7 @@ fn a_loop_statement_that_resets_the_holder() -> i64 {
 fn a_loop_statement_that_stores_only_before_break() -> i64 {
   let zero = 0i64;
   let mut x = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   let mut n = 0i64;
   loop {
     if n >= 3 {
@@ -231,16 +203,12 @@ fn a_loop_statement_that_stores_only_before_break() -> i64 {
 fn a_local_copy_used_before_the_holder_resets() -> i64 {
   let zero = 0i64;
   let mut x = 5i64;
-  let mut g = Holder {
-    r : &zero
-  };
+  let mut g = Holder { r : &zero };
   let mut sum = 0i64;
   for i in 0..3 {
     let t = g.r;
     sum = sum + *t;
-    g = Holder {
-      r : &zero
-    };
+    g = Holder { r : &zero };
     x = 5i64;
     if i == 0 {
       keep(&mut g, &x);
@@ -283,9 +251,7 @@ fn a_number_from_a_call_in_a_compound_assignment_keeps_no_borrow() -> i64 {
 fn a_number_argument_to_a_method_keeps_no_borrow_in_a_loop() -> i64 {
   let mut x = 1i64;
   let zero = 0i64;
-  let h = Holder {
-    r : &zero
-  };
+  let h = Holder { r : &zero };
   let mut a = &zero;
   let mut k = &zero;
   let mut total = 0i64;

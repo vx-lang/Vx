@@ -27,13 +27,9 @@ fn larger(p : &Pair) -> i32 {
 }
 
 fn main() -> i32 {
-  let p = Pair {
-    a : 1, b : 2
-  };
+  let p = Pair { a : 1, b : 2 };
   println!("{}", larger(&p));
-  let q = Pair {
-    a : 10, b : 30
-  };
+  let q = Pair { a : 10, b : 30 };
   let mut r = &q.a;
   let mut i = 0;
   while i < 2 {

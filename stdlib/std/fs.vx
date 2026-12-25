@@ -102,13 +102,16 @@ const _OPEN_CREATE_NEW : i32 = 32;
 /// `Root` (`std::root`). A function that gets a `&Files` uses it during the call and cannot keep
 /// it.
 pub struct Files {
-  invariant true,
+  // No other file can set this field, so no other file can make a `Files`.
+  private : PhantomData<Files>,
 }
 
 /// The file right of the program, for `std::root`. Only `std` can call it, because a second
 /// `Files` gives the right to code that did not get it.
 pkg unsafe fn files_of_the_program() -> Files {
-  return Files {};
+  return Files {
+    private : PhantomData<Files> {}
+  };
 }
 
 /// Why a file call did not work.
@@ -152,12 +155,10 @@ pub fn file_error(status : i32, native_code : i32) -> FileError {
   return FileError::Os(native_code);
 }
 
-/// A NUL-terminated copy of a path, for the Rust core. A drop releases it. The invariant lets
-/// only this file make a `CPath` or change its pointer.
+/// A NUL-terminated copy of a path, for the Rust core. A drop releases it. Its field is private,
+/// so only this file can make a `CPath` or change its pointer.
 pub struct CPath {
   ptr : *const i8,
-
-  invariant true,
 }
 
 impl CPath {
@@ -168,9 +169,7 @@ impl CPath {
     if is_null(ptr) {
       return Result<CPath, FileError>::Err(FileError::BadPath);
     }
-    return Result<CPath, FileError>::Ok(CPath {
-      ptr : ptr
-    });
+    return Result<CPath, FileError>::Ok(CPath { ptr : ptr });
   }
 }
 
@@ -195,8 +194,6 @@ impl Copy for OpenMode {}
 /// Closed when it is dropped.
 pub struct File {
   ptr : *mut i8,
-
-  invariant true,
 }
 
 // The handle may move to another task. It is not `Sync`, because each method takes
@@ -247,9 +244,7 @@ impl File {
     if status != 0 {
       return Result<File, FileError>::Err(file_error(status, native_code));
     }
-    return Result<File, FileError>::Ok(File {
-      ptr : ptr
-    });
+    return Result<File, FileError>::Ok(File { ptr : ptr });
   }
 
   /// Read up to `buffer.len()` bytes into `buffer` and give how many arrived. 0 means the end of
@@ -277,7 +272,7 @@ impl File {
     let mut native_code : i32 = 0;
     let mut has_native_code = false;
     let status = unsafe {
-      _vx_file_try_write(self.ptr, buffer.as_mut_ptr() as *const u8, len,
+      _vx_file_try_write(self.ptr, buffer.as_ptr(), len,
         (&mut count) as *mut u64, (&mut native_code) as *mut i32,
         (&mut has_native_code) as *mut bool)
     };
@@ -297,9 +292,7 @@ impl File {
   /// Unsafe because nothing checks that `path` points at a NUL-terminated string.
   pub unsafe fn open_c_str(path : *const i8, mode : OpenMode) -> File {
     let ptr = unsafe { vx_file_open(path, open_mode_code(mode)) };
-    File {
-      ptr: ptr
-    }
+    File { ptr: ptr }
   }
 
   /// Read up to `len` bytes into `buffer` and answer how many arrived.
@@ -376,9 +369,7 @@ impl File {
     if status != 0 {
       return Result<Mapping, FileError>::Err(file_error(status, native_code));
     }
-    return Result<Mapping, FileError>::Ok(Mapping {
-      base : base, len : len
-    });
+    return Result<Mapping, FileError>::Ok(Mapping { base : base, len : len });
   }
 }
 
@@ -393,8 +384,8 @@ impl Drop for File {
 /// choice is on or off on its own. `OpenMode` names the three common sets of choices.
 ///
 /// `OpenOptions::new()` turns every choice off. Each setter returns new options, so that a
-/// program can chain the calls. Rust's setters take `&mut self` instead. The invariant lets only
-/// this file make an `OpenOptions` or change its bits.
+/// program can chain the calls. Rust's setters take `&mut self` instead. Its field is private, so
+/// only this file can make an `OpenOptions` or change its bits.
 ///
 /// ```vx
 /// let log = OpenOptions::new().append(true).create(true);
@@ -402,17 +393,13 @@ impl Drop for File {
 /// ```
 pub struct OpenOptions {
   flags : i32,
-
-  invariant true,
 }
 impl Copy for OpenOptions {}
 
 impl OpenOptions {
   /// Options with every choice turned off.
   pub fn new() -> OpenOptions {
-    return OpenOptions {
-      flags : 0
-    };
+    return OpenOptions { flags : 0 };
   }
 
   // Turn the choice `bit` on or off.
@@ -474,22 +461,18 @@ impl OpenOptions {
     if status != 0 {
       return Result<File, FileError>::Err(file_error(status, code));
     }
-    return Result<File, FileError>::Ok(File {
-      ptr : ptr
-    });
+    return Result<File, FileError>::Ok(File { ptr : ptr });
   }
 }
 
-/// A read-only view of a whole file in memory, from `File::map`. A drop unmaps it. The
-/// invariant lets only this file make a `Mapping` or change its fields.
+/// A read-only view of a whole file in memory, from `File::map`. A drop unmaps it. Its
+/// fields are private, so only this file can make a `Mapping` or change its fields.
 ///
 /// The view shows the file as it is now. When another program shortens the file, a read past
 /// its new end stops the program with the signal SIGBUS.
 pub struct Mapping {
   base : *mut u8,
   len : i64,
-
-  invariant true,
 }
 
 // The memory does not change through a `Mapping`, so tasks may share it.
@@ -527,11 +510,9 @@ impl Drop for Mapping {
 /// folder gives `NotInFolder`. A program narrows its `Files` to a `Folder` with `Folder::open`.
 ///
 /// The Rust core holds the open folder, so a rename of the folder does not change which files
-/// the `Folder` reads. The invariant lets only this file make a `Folder` or change its field.
+/// the `Folder` reads. Its field is private, so only this file can make a `Folder` or change it.
 pub struct Folder {
   dir : *mut i8,
-
-  invariant true,
 }
 
 // A `Folder` may move to another task, and tasks may share it: an open in a folder does not
@@ -551,26 +532,20 @@ impl Folder {
     if status != 0 {
       return Result<Folder, FileError>::Err(file_error(status, native_code));
     }
-    return Result<Folder, FileError>::Ok(Folder {
-      dir : dir
-    });
+    return Result<Folder, FileError>::Ok(Folder { dir : dir });
   }
 
   /// Open the file `name` of this folder for reading. `name` is a path inside the folder, such
   /// as `"weights.bin"` or `"adapters/a.bin"`.
   pub fn open_file(self : &Folder, name : &String) -> Result<File, FileError> {
     let ptr = self.open_below(name, 0)?;
-    return Result<File, FileError>::Ok(File {
-      ptr : ptr
-    });
+    return Result<File, FileError>::Ok(File { ptr : ptr });
   }
 
   /// Open the folder `name` inside this folder: a narrower right.
   pub fn open_folder(self : &Folder, name : &String) -> Result<Folder, FileError> {
     let dir = self.open_below(name, 1)?;
-    return Result<Folder, FileError>::Ok(Folder {
-      dir : dir
-    });
+    return Result<Folder, FileError>::Ok(Folder { dir : dir });
   }
 
   /// The handle of the Rust core for `name`, a file or, with `want_folder` 1, a folder.
@@ -687,13 +662,11 @@ pub fn create_folder(_files : &Files, path : &String) -> Result<i32, FileError> 
 
 /// The right to open one path in one mode, later. A program makes it with its `&Files`, and can
 /// give it to code that has no `&Files`. That code can open this path and no other. `new` opens
-/// nothing, so an open for `Write` empties the file only when `open` runs. The invariant lets
-/// only this file make a `PendingFile`.
+/// nothing, so an open for `Write` empties the file only when `open` runs. Its fields are
+/// private, so only this file can make a `PendingFile`.
 pub struct PendingFile {
   path : String,
   mode : OpenMode,
-
-  invariant true,
 }
 
 impl PendingFile {
@@ -702,15 +675,15 @@ impl PendingFile {
   pub fn new(_files : &Files, path : &String, mode : OpenMode) -> Result<PendingFile, FileError> {
     let _checked = CPath::of(path)?;
     let copy = String::from_utf8(&path.to_bytes()).unwrap();
-    return Result<PendingFile, FileError>::Ok(PendingFile {
-      path : copy, mode : mode
-    });
+    return Result<PendingFile, FileError>::Ok(PendingFile { path : copy, mode : mode });
   }
 
   /// Open the path. It uses up the right, so it opens the path once.
   pub fn open(self : PendingFile) -> Result<File, FileError> {
     // `new` took the file right for this one open.
-    let files = Files {};
+    let files = Files {
+      private : PhantomData<Files> {}
+    };
     return File::open(&files, &self.path, self.mode);
   }
 }

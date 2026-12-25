@@ -30,6 +30,7 @@
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/MemRef/Transforms/Transforms.h"
+#include "mlir/Dialect/MemRef/Utils/MemRefUtils.h"
 #include "mlir/Dialect/NVGPU/IR/NVGPUDialect.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/UB/IR/UBOps.h"
@@ -1692,6 +1693,32 @@ struct TransferOpLowering : public OpRewritePattern<TransferOp> {
       }
     }
 
+    // The plugin copies one block of bytes, and the copy keeps the strides of
+    // the view. So a result with row-major strides needs a source with them. A
+    // view in host memory whose elements are not in one block, such as a
+    // broadcast, goes through a row-major copy here first.
+    if (isDeviceTransfer(op) && sourceTopologyOf(op) == 0 &&
+        targetType.getLayout().isIdentity() &&
+        !srcType.getLayout().isIdentity() &&
+        !memref::isStaticShapeAndContiguousRowMajor(srcType)) {
+      Location loc = op.getLoc();
+      SmallVector<Value> sizes;
+      for (int64_t i = 0; i < srcType.getRank(); ++i)
+        if (srcType.isDynamicDim(i))
+          sizes.push_back(rewriter.create<memref::DimOp>(loc, src, i));
+      auto rowMajor = MemRefType::get(
+          srcType.getShape(), srcType.getElementType(),
+          MemRefLayoutAttrInterface(), srcType.getMemorySpace());
+      Value copy = rewriter.create<memref::AllocOp>(loc, rowMajor, sizes);
+      rewriter.create<memref::CopyOp>(loc, src, copy);
+      rewriter.modifyOpInPlace(op, [&] { op->setOperand(0, copy); });
+      // The transfer reads host memory before it returns, also when it is
+      // `transfer_async`.
+      rewriter.setInsertionPointAfter(op);
+      rewriter.create<memref::DeallocOp>(loc, copy);
+      return success();
+    }
+
     // A transfer into a device space is not a host allocation and a copy. It
     // is the plugin's allocate-and-transfer, so leave the op alone here and let
     // the LLVM stage emit that call -- getting a raw pointer out of a memref is
@@ -1978,6 +2005,11 @@ useThatNeedsTheCopy(Value copy, SmallVectorImpl<vx::DropOp> &drops) {
         continue;
       if (isa<memref::DimOp>(user))
         continue;
+      // The offset, sizes and strides are numbers. An index check reads them.
+      if (auto meta = dyn_cast<memref::ExtractStridedMetadataOp>(user)) {
+        work.push_back(meta.getBaseBuffer());
+        continue;
+      }
       if (isa<ViewLikeOpInterface, memref::CastOp>(user)) {
         for (Value result : user->getResults())
           work.push_back(result);
@@ -2941,14 +2973,28 @@ static LaneElem expandLaneReductionOnHost(OpBuilder &b,
 /// On the GPU: the group of 32 lanes of a warp. Lane 0 of the warp has the
 /// result. With `broadcast`, every lane gets it.
 ///
-/// A sum uses `shfl.sync.bfly`: lane `i` adds the value of lane `i ^ offset`.
-/// Each lane then adds the same two values as lane 0 at each step, only maybe
-/// in the other order. On NVIDIA, `a + b` has the bits of `b + a`, also for a
-/// NaN, which is always the canonical NaN. So every lane gets the bits of lane
-/// 0, with no broadcast. The larger value and the argmax keep the order of
-/// their operands, so they use `shfl.sync.down` and a broadcast from lane 0.
+/// On the Apple GPU, an unordered sum or max uses `gpu.subgroup_reduce`, which
+/// Metal prints as `simd_sum` or `simd_max` and broadcasts to every lane.
+/// Otherwise a sum uses `shfl.sync.bfly`: lane `i` adds the value of lane
+/// `i ^ offset`. Each lane then adds the same two values as lane 0 at each
+/// step, only maybe in the other order. On NVIDIA, `a + b` has the bits of
+/// `b + a`, also for a NaN, which is always the canonical NaN. So every lane
+/// gets the bits of lane 0, with no broadcast. The larger value and the argmax
+/// keep the order of their operands, so they use `shfl.sync.down` and a
+/// broadcast from lane 0.
 static LaneElem deviceTree(OpBuilder &b, Location loc, LaneElem v,
-                           LaneReduction::Kind kind, bool broadcast) {
+                           LaneReduction::Kind kind, bool broadcast,
+                           bool ordered, bool metal) {
+  if (metal && !ordered &&
+      (kind == LaneReduction::Sum || kind == LaneReduction::Max)) {
+    gpu::AllReduceOperation op = kind == LaneReduction::Sum
+                                     ? gpu::AllReduceOperation::ADD
+                                     : gpu::AllReduceOperation::MAXNUMF;
+    Value res =
+        b.create<gpu::SubgroupReduceOp>(loc, v[0], op, /*uniform=*/false)
+            .getResult();
+    return {res};
+  }
   bool butterfly = kind == LaneReduction::Sum;
   for (int32_t offset : {16, 8, 4, 2, 1}) {
     LaneElem other;
@@ -2974,7 +3020,8 @@ static LaneElem deviceTree(OpBuilder &b, Location loc, LaneElem v,
 /// the block or the subgroup gets here, and that the lanes of a block are a
 /// multiple of 32 and at least the elements of the input.
 static LaneElem expandLaneReductionOnDevice(OpBuilder &b,
-                                            const LaneReduction &r) {
+                                            const LaneReduction &r,
+                                            bool metal = false) {
   Location loc = r.loc;
   Value n = laneCount(b, r);
   LaneElem pad = r.registers.empty() ? lanePad(b, r, n) : registerPad(b, r, n);
@@ -2992,7 +3039,7 @@ static LaneElem expandLaneReductionOnDevice(OpBuilder &b,
     for (auto [reg, p] : llvm::zip(r.registers, pad))
       v.push_back(b.create<arith::SelectOp>(loc, inRange, reg, p));
   }
-  v = deviceTree(b, loc, v, r.kind, /*broadcast=*/r.subgroup);
+  v = deviceTree(b, loc, v, r.kind, /*broadcast=*/r.subgroup, r.ordered, metal);
   if (r.subgroup)
     return v;
   // The result of each warp goes to shared memory. Then each warp combines
@@ -3015,7 +3062,8 @@ static LaneElem expandLaneReductionOnDevice(OpBuilder &b,
   LaneElem pad2 = r.kind == LaneReduction::Max ? laneLoad(b, loc, shared, zero)
                                                : laneIdentity(b, loc, r.kind);
   LaneElem q = laneElement(b, loc, shared, inWarp, groups, pad2);
-  LaneElem total = deviceTree(b, loc, q, r.kind, /*broadcast=*/true);
+  LaneElem total =
+      deviceTree(b, loc, q, r.kind, /*broadcast=*/true, r.ordered, metal);
   // A later reduction in a loop writes the shared memory again.
   b.create<gpu::BarrierOp>(loc);
   return total;
@@ -3030,11 +3078,19 @@ static Value laneResult(const LaneReduction &r, const LaneElem &e) {
 /// `serial`, and otherwise the expansion that `device` picks.
 template <typename OpTy>
 static void expandLaneReduction(OpBuilder &b, OpTy op, bool device,
-                                ValueRange registers = {}) {
+                                ValueRange registers = {}, bool metal = false) {
   LaneReduction r = laneReduction(op);
+  // A subgroup reduction has no barrier, so an unused one does nothing. DCE
+  // would keep its `gpu.subgroup_reduce`, which MLIR does not mark as pure. An
+  // unused block reduction stays, because its barriers order other accesses.
+  if (r.subgroup && op->use_empty()) {
+    op.erase();
+    return;
+  }
   r.registers.assign(registers.begin(), registers.end());
-  LaneElem e = device && !op.getSerial() ? expandLaneReductionOnDevice(b, r)
-                                         : expandLaneReductionOnHost(b, r);
+  LaneElem e = device && !op.getSerial()
+                   ? expandLaneReductionOnDevice(b, r, metal)
+                   : expandLaneReductionOnHost(b, r);
   op.getResult().replaceAllUsesWith(laneResult(r, e));
   op.erase();
 }
@@ -6236,7 +6292,9 @@ expandLaneMatmulWithoutTile(gpu::GPUFuncOp func, vx::LaneMatmulOp op, Type elem,
         [&](Value slot, Value row, Value col) {
           Value in;
           SmallVector<Value> at;
-          for (auto [d, i] : llvm::enumerate(ValueRange{row, col})) {
+          // A ValueRange does not own its values. A local array keeps them.
+          Value coords[] = {row, col};
+          for (auto [d, i] : llvm::enumerate(coords)) {
             Value index = cb.create<arith::AddIOp>(
                 l,
                 cb.create<arith::IndexCastOp>(l, cb.getIndexType(),
@@ -6898,15 +6956,24 @@ static Value laneOwnSlot(OpBuilder &b, Location loc, const LaneOwnTile &t,
   IRMapping known;
   int64_t period = t.slots * t.lanes;
   Value at = laneOwnViewOffset(b, loc, view, period, known);
+  auto viewTy = cast<MemRefType>(view.getType());
   SmallVector<int64_t> strides;
   int64_t offset;
-  (void)cast<MemRefType>(view.getType()).getStridesAndOffset(strides, offset);
-  for (auto [i, stride] : llvm::zip(indices, strides)) {
-    if (stride % period == 0)
+  (void)viewTy.getStridesAndOffset(strides, offset);
+  // The last dimension of a `vx.lane_own` tile holds the lane index in
+  // `[0, t.lanes)`, which adds 0 to `at / t.lanes`. Dropping it lets MLIR fold
+  // constant row slots instead of emitting `((l + k * lanes) / lanes) % slots`.
+  bool skipLaneDim = !indices.empty() && viewTy.getRank() > 0 &&
+                     viewTy.getDimSize(viewTy.getRank() - 1) == t.lanes;
+  for (size_t k = 0; k < indices.size(); ++k) {
+    int64_t stride = strides[k];
+    if (stride % period == 0 ||
+        (skipLaneDim && k + 1 == indices.size() && stride == 1))
       continue;
     at = b.create<arith::AddIOp>(
         loc, at,
-        b.create<arith::MulIOp>(loc, laneOwnIndex(b, loc, i, period, known),
+        b.create<arith::MulIOp>(loc,
+                                laneOwnIndex(b, loc, indices[k], period, known),
                                 b.create<arith::ConstantIndexOp>(loc, stride)));
   }
   Value row = b.create<arith::DivUIOp>(
@@ -6929,8 +6996,8 @@ static SmallVector<Value, 2> laneReductionInputs(Operation *op) {
 /// keep a lane's values in registers, and the tile takes no shared memory.
 /// Expands the reductions of those tiles, and gives the others back.
 static SmallVector<Operation *>
-keepLaneOwnTilesInRegisters(gpu::GPUFuncOp f,
-                            ArrayRef<Operation *> reductions) {
+keepLaneOwnTilesInRegisters(gpu::GPUFuncOp f, ArrayRef<Operation *> reductions,
+                            bool metal) {
   llvm::SmallPtrSet<Operation *, 8> reductionSet(reductions.begin(),
                                                  reductions.end());
   llvm::MapVector<Operation *, LaneOwnTile> tiles;
@@ -7022,10 +7089,10 @@ keepLaneOwnTilesInRegisters(gpu::GPUFuncOp f,
           b.create<memref::LoadOp>(op->getLoc(), arrays[tile], slot));
     }
     if (auto r = dyn_cast<vx::LaneReduceOp>(op))
-      expandLaneReduction(b, r, /*device=*/true, registers);
+      expandLaneReduction(b, r, /*device=*/true, registers, metal);
     else
       expandLaneReduction(b, cast<vx::LaneArgmaxOp>(op), /*device=*/true,
-                          registers);
+                          registers, metal);
   }
   // The accesses and the reductions are gone, so only the views are left.
   for (auto &[tile, t] : tiles)
@@ -7038,9 +7105,8 @@ keepLaneOwnTilesInRegisters(gpu::GPUFuncOp f,
 /// reductions. Then the device copy of a kernel has no tile in memory. The
 /// `vx.lane_element` stores say which lane writes an element. Expands each of
 /// those reductions, and gives the others back.
-static SmallVector<Operation *>
-expandLaneReductionsFromRegisters(gpu::GPUFuncOp f,
-                                  ArrayRef<Operation *> reductions) {
+static SmallVector<Operation *> expandLaneReductionsFromRegisters(
+    gpu::GPUFuncOp f, ArrayRef<Operation *> reductions, bool metal) {
   auto tilesOf = [](Operation *op) {
     SmallVector<memref::AllocaOp, 2> tiles;
     auto add = [&](auto r, ValueRange inputs) {
@@ -7129,10 +7195,10 @@ expandLaneReductionsFromRegisters(gpu::GPUFuncOp f,
       registers.push_back(b.create<memref::LoadOp>(
           op->getLoc(), slots[Row{tile, laneRow(op)}], ValueRange{}));
     if (auto r = dyn_cast<vx::LaneReduceOp>(op))
-      expandLaneReduction(b, r, /*device=*/true, registers);
+      expandLaneReduction(b, r, /*device=*/true, registers, metal);
     else
       expandLaneReduction(b, cast<vx::LaneArgmaxOp>(op), /*device=*/true,
-                          registers);
+                          registers, metal);
   }
   // The stores go to the registers of their rows. A store to a row that no
   // reduction reads goes nowhere. Then nothing uses the tiles.
@@ -7626,6 +7692,10 @@ enum class BufferOrigin {
   NotFreed,
   // A view of another buffer, or a parameter taken by reference.
   Borrowed,
+  // A heap buffer on some paths, and a view on the others: a variable that
+  // held a view and then got a tensor of its own. Its drop has a moved flag,
+  // which the checker keeps set while the variable holds the view.
+  HeapOrView,
   Unknown,
   // Only inside originOf: no path to the value brings a buffer, as for a loop
   // value whose paths are poison or the loop itself. The other paths decide.
@@ -7651,6 +7721,15 @@ static bool takesOwnership(func::CallOp call, unsigned i) {
   auto callee = SymbolTable::lookupNearestSymbolFrom<func::FuncOp>(
       call, call.getCalleeAttr());
   return callee && callee.getArgAttr(i, "vx.owned");
+}
+
+// The same for a call through a function value, whose operand 0 is the
+// function. The code generators list in `vx.owned_args` the arguments that
+// its type takes by value.
+static bool takesOwnership(func::CallIndirectOp call, unsigned i) {
+  auto owned = call->getAttrOfType<DenseI32ArrayAttr>("vx.owned_args");
+  return owned && i > 0 &&
+         llvm::is_contained(owned.asArrayRef(), static_cast<int32_t>(i - 1));
 }
 
 // Whether parameter `i` of the function `call` reaches takes a placed tensor
@@ -7708,6 +7787,8 @@ static void promoteOwnedBuffers(Region &region, RewriterBase &rewriter) {
         } else if (auto call = dyn_cast<func::CallOp>(user)) {
           escapes |= takesOwnership(call, use.getOperandNumber()) ||
                      takesPlaced(call, use.getOperandNumber());
+        } else if (auto call = dyn_cast<func::CallIndirectOp>(user)) {
+          escapes |= takesOwnership(call, use.getOperandNumber());
         } else if (isa<func::ReturnOp, BranchOpInterface,
                        RegionBranchTerminatorOpInterface,
                        memref::ExtractAlignedPointerAsIndexOp>(user) ||
@@ -7777,8 +7858,17 @@ static BufferOrigin commonOrigin(ArrayRef<Value> values,
     BufferOrigin o = originOf(v, seen, here);
     if (o == BufferOrigin::Undecided)
       continue;
-    if ((common && *common != o) || (topology && here && *topology != *here))
+    if (topology && here && *topology != *here)
       return BufferOrigin::Unknown;
+    if (common && *common != o) {
+      auto heapOrView = [](BufferOrigin x) {
+        return x == BufferOrigin::Heap || x == BufferOrigin::Borrowed ||
+               x == BufferOrigin::HeapOrView;
+      };
+      if (!heapOrView(*common) || !heapOrView(o))
+        return BufferOrigin::Unknown;
+      o = BufferOrigin::HeapOrView;
+    }
     common = o;
     if (here)
       topology = here;
@@ -7972,6 +8062,11 @@ static LogicalResult giveMovedResultsHeapSlots(ModuleOp module) {
         if (takesOwnership(call, i))
           if (auto slot = slotOf(call.getOperand(i)))
             slots.insert(slot);
+    } else if (auto call = dyn_cast<func::CallIndirectOp>(op)) {
+      for (unsigned i = 0; i < call->getNumOperands(); ++i)
+        if (takesOwnership(call, i))
+          if (auto slot = slotOf(call->getOperand(i)))
+            slots.insert(slot);
     } else if (auto store = dyn_cast<memref::StoreOp>(op)) {
       if (isa<MemRefType>(store.getValueToStore().getType()))
         if (auto slot = slotOf(store.getValueToStore()))
@@ -8050,16 +8145,18 @@ static void copyPlacedArgumentsToTheHeap(ModuleOp module) {
 // it frees it.
 static LogicalResult checkMovedArguments(ModuleOp module) {
   LogicalResult result = success();
-  module.walk([&](func::CallOp call) {
-    for (unsigned i = 0; i < call.getNumOperands(); ++i)
+  auto check = [&](auto call) {
+    for (unsigned i = 0; i < call->getNumOperands(); ++i)
       if (takesOwnership(call, i) &&
-          originOf(call.getOperand(i)) != BufferOrigin::Heap) {
+          originOf(call->getOperand(i)) != BufferOrigin::Heap) {
         call.emitError("argument ")
             << i << " is passed by value but is not a heap buffer this "
             << "function owns";
         result = failure();
       }
-  });
+  };
+  module.walk([&](func::CallOp call) { check(call); });
+  module.walk([&](func::CallIndirectOp call) { check(call); });
   return result;
 }
 
@@ -8087,7 +8184,8 @@ static LogicalResult returnOwnedBuffers(ModuleOp module) {
       // A placed buffer goes to the caller, which frees it on its device.
       if (origin == BufferOrigin::Heap || origin == BufferOrigin::Placed)
         continue;
-      if (origin == BufferOrigin::Unknown) {
+      if (origin == BufferOrigin::Unknown ||
+          origin == BufferOrigin::HeapOrView) {
         ret.emitError("returns a buffer whose origin is not known");
         result = failure();
         continue;
@@ -8133,6 +8231,14 @@ static LogicalResult lowerDrops(ModuleOp module) {
     }
     if (d.getOwnedOnly() && origin != BufferOrigin::Heap &&
         origin != BufferOrigin::Placed)
+      origin = BufferOrigin::NotFreed;
+    // A variable that holds a view, and can get a tensor of its own later. The
+    // checker keeps its moved flag set while it holds the view, so the drop
+    // frees only a tensor of its own, and never one that is a view on every
+    // path.
+    if (origin == BufferOrigin::HeapOrView)
+      origin = d.getMoved() ? BufferOrigin::Heap : BufferOrigin::Unknown;
+    else if (origin == BufferOrigin::Borrowed && d.getMoved())
       origin = BufferOrigin::NotFreed;
     if (origin == BufferOrigin::Unknown)
       return d.emitError("vx.drop of a buffer whose origin is not known");
@@ -8228,6 +8334,8 @@ static void freeTemporaries(ModuleOp module) {
         } else if (auto call = dyn_cast<func::CallOp>(user)) {
           keep = takesOwnership(call, use.getOperandNumber()) ||
                  takesPlaced(call, use.getOperandNumber());
+        } else if (auto call = dyn_cast<func::CallIndirectOp>(user)) {
+          keep = takesOwnership(call, use.getOperandNumber());
         } else if (isa<vx::TransferOp>(user)) {
           // A transfer copies the buffer, so it is only a read.
         } else if (isa<func::ReturnOp, BranchOpInterface,
@@ -9149,6 +9257,7 @@ static LogicalResult lowerTasks(ModuleOp module) {
 }
 
 constexpr StringLiteral divisionCheckAttr = "vx.division_check";
+constexpr StringLiteral boundsCheckAttr = "vx.bounds_check";
 
 struct ConvertVxToStandardPass
     : public PassWrapper<ConvertVxToStandardPass, OperationPass<ModuleOp>> {
@@ -9420,6 +9529,12 @@ struct ConvertVxToStandardPass
         if (blockThreads > 256)
           gpuFunc->setAttr("nvvm.maxntid",
                            inner.getDenseI32ArrayAttr({blockThreads, 1, 1}));
+        // MetalImage.cpp inlines the functions that a kernel calls, such as an
+        // `mlir!` block. This gives it the bounds of the ids in them too.
+        if (blockThreads > 0 &&
+            pipelineOfKernel(kernel) == DevicePipeline::Metal)
+          gpuFunc.setKnownBlockSizeAttr(
+              inner.getDenseI32ArrayAttr({blockThreads, 1, 1}));
       }
 
       if (auto maxnreg = kernel->getAttrOfType<IntegerAttr>("vx.maxnreg"))
@@ -9453,19 +9568,21 @@ struct ConvertVxToStandardPass
       // Before the steps below, which make their shared scratch `.shared`
       // storage.
       {
+        DevicePipeline pipeline = pipelineOfKernel(kernel);
+        bool metal = pipeline == DevicePipeline::Metal;
         SmallVector<Operation *> reductions;
         gpuFunc.walk([&](Operation *op) {
           if (isa<vx::LaneReduceOp, vx::LaneArgmaxOp>(op))
             reductions.push_back(op);
         });
-        reductions = keepLaneOwnTilesInRegisters(gpuFunc, reductions);
-        reductions = expandLaneReductionsFromRegisters(gpuFunc, reductions);
+        reductions = keepLaneOwnTilesInRegisters(gpuFunc, reductions, metal);
+        reductions =
+            expandLaneReductionsFromRegisters(gpuFunc, reductions, metal);
         SmallVector<vx::LaneMatmulOp> matmuls;
         gpuFunc.walk([&](vx::LaneMatmulOp op) { matmuls.push_back(op); });
-        DevicePipeline pipeline = pipelineOfKernel(kernel);
         std::string mmaChip =
             pipeline == DevicePipeline::Nvptx ? deviceChip(gpuModule) : "";
-        bool simdgroupMatrices = pipeline == DevicePipeline::Metal;
+        bool simdgroupMatrices = metal;
         // A tile in `Memory::REG` that the lanes of a subgroup share: a
         // `vx.registers` slot that a lane op uses. The matmuls below must keep
         // it in registers, so that no use of it is left after them.
@@ -9607,9 +9724,10 @@ struct ConvertVxToStandardPass
         for (Operation *op : reductions) {
           OpBuilder b(op);
           if (auto r = dyn_cast<vx::LaneReduceOp>(op))
-            expandLaneReduction(b, r, /*device=*/true);
+            expandLaneReduction(b, r, /*device=*/true, /*registers=*/{}, metal);
           else
-            expandLaneReduction(b, cast<vx::LaneArgmaxOp>(op), /*device=*/true);
+            expandLaneReduction(b, cast<vx::LaneArgmaxOp>(op), /*device=*/true,
+                                /*registers=*/{}, metal);
         }
         swizzleLdmatrixTiles(gpuFunc);
         // Only what the printer of the Apple GPU prints stays: a matmul, and
@@ -9626,8 +9744,9 @@ struct ConvertVxToStandardPass
       // Every launch has the block of a `vx.launch_block` that is a number, so
       // the block size is a constant and each lane index is below it. A lane
       // loop of as many passes as the block then runs once, and LLVM removes
-      // the loop. `known_block_size` would say the same, but it also gives the
-      // kernel `.maxntid`, which a block of 256 or fewer must not get.
+      // the loop. `known_block_size` would say the same, but on NVIDIA it also
+      // gives the kernel `.maxntid`, which a block of 256 or fewer must not
+      // get.
       if (blockThreads > 0) {
         SmallVector<gpu::BlockDimOp> dims;
         gpuFunc.walk([&](gpu::BlockDimOp d) { dims.push_back(d); });
@@ -10057,12 +10176,13 @@ struct ConvertVxToStandardPass
       }
     }
 
-    // A kernel can call a host function that checks division. Remove only
-    // those checks and their unused comparisons and reductions from the copy.
+    // A kernel can call a host function that checks division, and a kernel
+    // can have the tensor index checks of `-fbounds-checks`. Remove only those
+    // checks and their unused comparisons and reductions from the copy.
     IRRewriter rewriter(module.getContext());
     bool removed = false;
     gpuModule.walk([&](cf::AssertOp op) {
-      if (op->hasAttr(divisionCheckAttr)) {
+      if (op->hasAttr(divisionCheckAttr) || op->hasAttr(boundsCheckAttr)) {
         rewriter.eraseOp(op);
         removed = true;
       }
@@ -10357,25 +10477,52 @@ struct TransferToPluginLowering : public OpRewritePattern<vx::TransferOp> {
             .getResult(0);
 
     // Field 1 of {allocated, aligned, offset, sizes, strides} is where the
-    // elements are; the plugin copies from there. A borrowed device tensor
-    // keeps its memory space, so its pointer is cast to a plain one.
+    // tensor starts, and the offset in field 2 counts the elements before the
+    // first element of the view: a row or a range starts after the start of
+    // its tensor. The plugin copies from the first element. A borrowed device
+    // tensor keeps its memory space, so its pointer is cast to a plain one.
     Type fieldPtrType = cast<LLVM::LLVMStructType>(convertedSrc).getBody()[1];
     Value alignedPtr = rewriter.create<LLVM::ExtractValueOp>(
         loc, fieldPtrType, desc, ArrayRef<int64_t>{1});
     if (fieldPtrType != llvmPtrType)
       alignedPtr =
           rewriter.create<LLVM::AddrSpaceCastOp>(loc, llvmPtrType, alignedPtr);
-
-    // Bytes, read off the descriptor rather than the type, so a dynamic extent
-    // costs nothing extra and no shape is assumed.
     unsigned elemBits = srcType.getElementType().getIntOrFloatBitWidth();
-    Value bytes = rewriter.create<LLVM::ConstantOp>(
+    Value elemBytes = rewriter.create<LLVM::ConstantOp>(
         loc, llvmI64Type, rewriter.getI64IntegerAttr((elemBits + 7) / 8));
+    Value offset = rewriter.create<LLVM::ExtractValueOp>(loc, llvmI64Type, desc,
+                                                         ArrayRef<int64_t>{2});
+    alignedPtr = rewriter.create<LLVM::GEPOp>(
+        loc, llvmPtrType, rewriter.getI8Type(), alignedPtr,
+        ValueRange{rewriter.create<LLVM::MulOp>(loc, offset, elemBytes)});
+
+    // The bytes from the first element to the end of the last one, read off
+    // the descriptor rather than the type, so a dynamic extent costs nothing
+    // extra and the code assumes no shape. The copy keeps the strides of the
+    // view. So for a view in one block this is all its elements, and for a
+    // broadcast it ends at the last element that the broadcast repeats.
+    Value one = rewriter.create<LLVM::ConstantOp>(
+        loc, llvmI64Type, rewriter.getI64IntegerAttr(1));
+    Value zero = rewriter.create<LLVM::ConstantOp>(
+        loc, llvmI64Type, rewriter.getI64IntegerAttr(0));
+    Value count = one;
+    Value last = zero;
     for (int64_t d = 0; d < rank; ++d) {
-      Value dim = rewriter.create<LLVM::ExtractValueOp>(
+      Value size = rewriter.create<LLVM::ExtractValueOp>(
           loc, llvmI64Type, desc, ArrayRef<int64_t>{3, d});
-      bytes = rewriter.create<LLVM::MulOp>(loc, bytes, dim);
+      Value stride = rewriter.create<LLVM::ExtractValueOp>(
+          loc, llvmI64Type, desc, ArrayRef<int64_t>{4, d});
+      count = rewriter.create<LLVM::MulOp>(loc, count, size);
+      Value steps = rewriter.create<LLVM::SubOp>(loc, size, one);
+      last = rewriter.create<LLVM::AddOp>(
+          loc, last, rewriter.create<LLVM::MulOp>(loc, steps, stride));
     }
+    Value span = rewriter.create<LLVM::MulOp>(
+        loc, rewriter.create<LLVM::AddOp>(loc, last, one), elemBytes);
+    // A view with no elements copies nothing.
+    Value empty = rewriter.create<LLVM::ICmpOp>(loc, LLVM::ICmpPredicate::eq,
+                                                count, zero);
+    Value bytes = rewriter.create<LLVM::SelectOp>(loc, empty, zero, span);
 
     // Which device, as the machine model named it.
     int32_t topology = 0;
@@ -10481,8 +10628,6 @@ struct TransferToPluginLowering : public OpRewritePattern<vx::TransferOp> {
                                                    ArrayRef<int64_t>{0});
     newDesc = rewriter.create<LLVM::InsertValueOp>(loc, newDesc, devicePtr,
                                                    ArrayRef<int64_t>{1});
-    Value zero = rewriter.create<LLVM::ConstantOp>(
-        loc, llvmI64Type, rewriter.getI64IntegerAttr(0));
     newDesc = rewriter.create<LLVM::InsertValueOp>(loc, newDesc, zero,
                                                    ArrayRef<int64_t>{2});
     for (int64_t d = 0; d < rank; ++d) {
@@ -15272,7 +15417,46 @@ struct FuseAndTileLoopsPass
     if (!reason && fusionWouldCompareAnUnknownAccess(func))
       reason = "a loop next to another loop holds an op that reads or writes "
                "memory, and is no load or store";
+    if (!reason && anOpBetweenLoopsUsesABuffer(func))
+      reason = "an op between two loops, such as a call, can write a buffer";
     return reason;
+  }
+
+  // True if an op between two loop nests of a block takes a buffer and reads
+  // or writes memory in a way that fusion does not see, such as a call. Fusion
+  // takes such an op to write nothing. It then moved a loop that read a buffer
+  // above the call that filled it. Fusion puts a joined loop where one of the
+  // loops was, so an op above or below all the loops of its block is safe.
+  static bool anOpBetweenLoopsUsesABuffer(func::FuncOp func) {
+    auto isMemRef = [](Type t) { return isa<BaseMemRefType>(t); };
+    WalkResult result = func.walk([&](Block *block) {
+      Operation *lastLoop = nullptr;
+      for (Operation &op : *block)
+        if (isa<affine::AffineForOp>(op))
+          lastLoop = &op;
+      bool loopAbove = false;
+      for (Operation &op : *block) {
+        if (&op == lastLoop)
+          break;
+        if (isa<affine::AffineForOp>(op)) {
+          loopAbove = true;
+          continue;
+        }
+        if (!loopAbove)
+          continue;
+        WalkResult inner = op.walk([&](Operation *nested) {
+          // Each check gets a token, see `addTokens`.
+          if (isCheck(nested) || fusionKnowsTheBuffer(nested) ||
+              llvm::none_of(nested->getOperandTypes(), isMemRef))
+            return WalkResult::advance();
+          return WalkResult::interrupt();
+        });
+        if (inner.wasInterrupted())
+          return WalkResult::interrupt();
+      }
+      return WalkResult::advance();
+    });
+    return result.wasInterrupted();
   }
 
   // True if fusion would compare a loop nest that holds an op that reads or
@@ -16476,10 +16660,13 @@ struct CheckTensorSizesPass
 // program. Each index of a `memref.load` and `memref.store` must be less than
 // its dimension. A row `t[i]` or a range of rows `t[a..b]` is a
 // `memref.reinterpret_cast` of its source with lower or the same rank, and it
-// must stay inside the elements of the source. A
+// must stay inside the elements of the source. No size of it can be negative,
+// as `b - a` is when `a > b`. The pass runs first, before a pass can remove an
+// op that nothing reads, and again after the lowering to standard dialects.
+// It marks each op that it checks, so the second run checks only new ops. A
 // constant index inside a static dimension is not checked, and neither is an
-// operation inside a `linalg` region or a GPU kernel, where `cf.assert` does
-// not lower.
+// operation inside a `linalg` region. The first run checks the kernels too,
+// and the copy of each kernel on the GPU loses the checks.
 struct CheckTensorIndicesPass
     : public PassWrapper<CheckTensorIndicesPass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(CheckTensorIndicesPass)
@@ -16499,6 +16686,7 @@ struct CheckTensorIndicesPass
 
   static constexpr const char *kMessage =
       "index out of bounds: an index is outside the shape of the tensor";
+  static constexpr const char *kChecked = "vx.bounds_checked";
 
   static Value indexValue(OpBuilder &b, Location loc, OpFoldResult v) {
     if (auto value = dyn_cast<Value>(v))
@@ -16529,7 +16717,8 @@ struct CheckTensorIndicesPass
 
   static void checkRow(memref::ReinterpretCastOp row) {
     auto sourceTy = dyn_cast<MemRefType>(row.getSource().getType());
-    if (!sourceTy || row.getType().getRank() > sourceTy.getRank())
+    if (!sourceTy || row.getType().getRank() > sourceTy.getRank() ||
+        rowThatLoopKeeps(row))
       return;
     OpBuilder b(row);
     Location loc = row.getLoc();
@@ -16543,6 +16732,12 @@ struct CheckTensorIndicesPass
     for (OpFoldResult v : row.getMixedStrides())
       strides.push_back(indexValue(b, loc, v));
     Value offset = indexValue(b, loc, row.getMixedOffsets().front());
+    Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
+    Value sizesOk = b.create<arith::ConstantIntOp>(loc, b.getI1Type(), 1);
+    for (Value size : sizes)
+      sizesOk = b.create<arith::AndIOp>(
+          loc, sizesOk,
+          b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sge, size, zero));
     auto [rowEmpty, rowLast] = emptyAndLast(b, loc, offset, sizes, strides);
     Value starts = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sge,
                                            offset, source.getOffset());
@@ -16552,8 +16747,181 @@ struct CheckTensorIndicesPass
     Value sourceHas = b.create<arith::XOrIOp>(loc, sourceEmpty, one);
     Value inside = b.create<arith::AndIOp>(
         loc, sourceHas, b.create<arith::AndIOp>(loc, starts, ends));
-    Value ok = b.create<arith::OrIOp>(loc, rowEmpty, inside);
-    b.create<cf::AssertOp>(loc, ok, kMessage);
+    Value ok = b.create<arith::AndIOp>(
+        loc, sizesOk, b.create<arith::OrIOp>(loc, rowEmpty, inside));
+    b.create<cf::AssertOp>(loc, ok, kMessage)
+        ->setAttr(boundsCheckAttr, b.getUnitAttr());
+  }
+
+  // Follows `v` back through integer casts to the value that they convert,
+  // and sets `narrowest` to the smallest width on the way, 64 for `index`.
+  // With `signedOnly`, a cast that extends without the sign stops the walk.
+  static Value throughCasts(Value v, unsigned &narrowest, bool signedOnly) {
+    auto width = [](Value x) {
+      auto ty = dyn_cast<IntegerType>(x.getType());
+      return ty ? ty.getWidth() : 64u;
+    };
+    narrowest = width(v);
+    while (Operation *def = v.getDefiningOp()) {
+      bool cast = isa<arith::IndexCastOp, arith::ExtSIOp, arith::TruncIOp>(def);
+      if (!signedOnly)
+        cast = cast || isa<arith::IndexCastUIOp, arith::ExtUIOp>(def);
+      if (!cast)
+        break;
+      v = def->getOperand(0);
+      narrowest = std::min(narrowest, width(v));
+    }
+    return v;
+  }
+
+  // The values that a loop gives an index: from `lo`, which is 0 or more,
+  // up to below `hi`, or up to below dimension `dim` of `memref`.
+  struct LoopRange {
+    int64_t lo;
+    std::optional<int64_t> hi;
+    Value memref;
+    int64_t dim;
+  };
+
+  // The range of `index` when it is the variable of an `affine.for`, or of an
+  // `scf.for` with a positive step, seen through casts that keep each value
+  // of the loop. The end of the loop is a number, or `memref.dim` seen
+  // through casts that cut it or extend its sign. Such an end is negative,
+  // and the loop does not run, or it is at most the size of the dimension.
+  static std::optional<LoopRange> loopRange(Value index) {
+    unsigned narrowest;
+    auto arg = dyn_cast<BlockArgument>(
+        throughCasts(index, narrowest, /*signedOnly=*/false));
+    if (!arg)
+      return std::nullopt;
+    Operation *owner = arg.getOwner()->getParentOp();
+    LoopRange range{0, std::nullopt, Value(), 0};
+    Value end;
+    if (auto loop = dyn_cast_or_null<affine::AffineForOp>(owner)) {
+      if (loop.getInductionVar() != arg || !loop.hasConstantLowerBound())
+        return std::nullopt;
+      range.lo = loop.getConstantLowerBound();
+      if (loop.hasConstantUpperBound()) {
+        range.hi = loop.getConstantUpperBound();
+      } else {
+        AffineMap map = loop.getUpperBoundMap();
+        if (map.getNumResults() != 1 ||
+            loop.getUpperBoundOperands().size() != 1 ||
+            !(isa<AffineSymbolExpr>(map.getResult(0)) ||
+              isa<AffineDimExpr>(map.getResult(0))))
+          return std::nullopt;
+        end = loop.getUpperBoundOperands().front();
+      }
+    } else if (auto loop = dyn_cast_or_null<scf::ForOp>(owner)) {
+      std::optional<int64_t> step = getConstantIntValue(loop.getStep());
+      std::optional<int64_t> lo = getConstantIntValue(loop.getLowerBound());
+      if (loop.getInductionVar() != arg || !step || *step <= 0 || !lo)
+        return std::nullopt;
+      range.lo = *lo;
+      range.hi = getConstantIntValue(loop.getUpperBound());
+      if (!range.hi)
+        end = loop.getUpperBound();
+    } else {
+      return std::nullopt;
+    }
+    if (range.lo < 0)
+      return std::nullopt;
+    if (range.hi) {
+      if (*range.hi > range.lo && narrowest < 64 &&
+          *range.hi - 1 > (int64_t(1) << (narrowest - 1)) - 1)
+        return std::nullopt;
+      return range;
+    }
+    // The end fits in `endWidth` bits, so each value of the loop fits the
+    // casts of the index when they are at least as wide.
+    unsigned endWidth;
+    Value size = throughCasts(end, endWidth, /*signedOnly=*/true);
+    auto dim = size.getDefiningOp<memref::DimOp>();
+    std::optional<int64_t> k = dim ? dim.getConstantIndex() : std::nullopt;
+    if (!k || endWidth > narrowest)
+      return std::nullopt;
+    range.memref = dim.getSource();
+    range.dim = *k;
+    return range;
+  }
+
+  // Whether the loop around `index` keeps it inside dimension `k` of
+  // `memref`.
+  static bool loopKeepsInside(Value index, Value memref, unsigned k) {
+    std::optional<LoopRange> range = loopRange(index);
+    if (!range)
+      return false;
+    if (range->hi) {
+      auto ty = cast<MemRefType>(memref.getType());
+      return *range->hi <= range->lo ||
+             (!ty.isDynamicDim(k) && *range->hi <= ty.getDimSize(k));
+    }
+    return range->memref == memref && range->dim == k;
+  }
+
+  // Whether the loop around `index` keeps it below `bound`.
+  static bool loopKeepsBelow(Value index, int64_t bound) {
+    std::optional<LoopRange> range = loopRange(index);
+    return range && range->hi &&
+           (*range->hi <= range->lo || *range->hi <= bound);
+  }
+
+  // Whether `row` is the row `t[i]` of a tensor `t` that has a fixed shape
+  // and no offset, at the offset `i` times the size of a row, and the loop
+  // around `i` keeps it inside the rows of `t`.
+  static bool rowThatLoopKeeps(memref::ReinterpretCastOp row) {
+    auto sourceTy = dyn_cast<MemRefType>(row.getSource().getType());
+    if (!sourceTy || sourceTy.getRank() < 1 || !sourceTy.hasStaticShape() ||
+        !sourceTy.getLayout().isIdentity())
+      return false;
+    ArrayRef<int64_t> rest = sourceTy.getShape().drop_front();
+    if (row.getType().getShape() != rest)
+      return false;
+    SmallVector<int64_t> strides(rest.size());
+    int64_t rowSize = 1;
+    for (int64_t d = static_cast<int64_t>(rest.size()) - 1; d >= 0; --d) {
+      strides[d] = rowSize;
+      rowSize *= rest[d];
+    }
+    if (row.getStaticStrides() != ArrayRef<int64_t>(strides))
+      return false;
+    auto offset = dyn_cast<Value>(row.getMixedOffsets().front());
+    auto mul = offset ? offset.getDefiningOp<arith::MulIOp>() : nullptr;
+    if (!mul)
+      return false;
+    auto keeps = [&](Value i, Value size) {
+      std::optional<int64_t> c = getConstantIntValue(size);
+      return c && *c == rowSize && loopKeepsInside(i, row.getSource(), 0);
+    };
+    return keeps(mul.getLhs(), mul.getRhs()) ||
+           keeps(mul.getRhs(), mul.getLhs());
+  }
+
+  // Removes each index check `cf.assert (i < size)`, from the code generator
+  // or from this pass, when the loop around `i` keeps it below the size. The
+  // size is `memref.dim`, or a number when a fold made it one. A check in a
+  // loop stops MLIR from fusing the loop.
+  static void removeChecksThatLoopsKeep(ModuleOp module) {
+    SmallVector<cf::AssertOp> kept;
+    module.walk([&](cf::AssertOp check) {
+      if (!check->hasAttr(boundsCheckAttr))
+        return;
+      auto cmp = check.getArg().getDefiningOp<arith::CmpIOp>();
+      if (!cmp || cmp.getPredicate() != arith::CmpIPredicate::ult)
+        return;
+      bool inside = false;
+      if (auto dim = cmp.getRhs().getDefiningOp<memref::DimOp>()) {
+        std::optional<int64_t> k = dim.getConstantIndex();
+        inside = k && loopKeepsInside(cmp.getLhs(), dim.getSource(), *k);
+      } else if (std::optional<int64_t> size =
+                     getConstantIntValue(cmp.getRhs())) {
+        inside = loopKeepsBelow(cmp.getLhs(), *size);
+      }
+      if (inside)
+        kept.push_back(check);
+    });
+    for (cf::AssertOp check : kept)
+      check.erase();
   }
 
   static void checkElement(Operation *op, Value memref, ValueRange indices) {
@@ -16569,7 +16937,8 @@ struct CheckTensorIndicesPass
       // Unsigned, so a negative index is outside too.
       Value ok =
           b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ult, index, size);
-      b.create<cf::AssertOp>(loc, ok, kMessage);
+      b.create<cf::AssertOp>(loc, ok, kMessage)
+          ->setAttr(boundsCheckAttr, b.getUnitAttr());
     }
   }
 
@@ -16577,11 +16946,13 @@ struct CheckTensorIndicesPass
     SmallVector<Operation *> ops;
     getOperation().walk([&](Operation *op) {
       if (isa<memref::LoadOp, memref::StoreOp, memref::ReinterpretCastOp>(op) &&
+          !op->hasAttr(kChecked) &&
           op->getParentOfType<gpu::GPUModuleOp>() == nullptr &&
           op->getParentOp()->getDialect()->getNamespace() != "linalg")
         ops.push_back(op);
     });
     for (Operation *op : ops) {
+      op->setAttr(kChecked, UnitAttr::get(op->getContext()));
       if (auto load = dyn_cast<memref::LoadOp>(op))
         checkElement(op, load.getMemRef(), load.getIndices());
       else if (auto store = dyn_cast<memref::StoreOp>(op))
@@ -16589,6 +16960,7 @@ struct CheckTensorIndicesPass
       else
         checkRow(cast<memref::ReinterpretCastOp>(op));
     }
+    removeChecksThatLoopsKeep(getOperation());
   }
 };
 
@@ -17311,14 +17683,6 @@ struct LowerHostAssertsPass
   }
 };
 
-// A function the program defines is hidden and dso_local: the linked
-// executable does not export it. An exported `write` replaced libc's for the
-// shared runtime library too, so `print`, which calls `write`, called the
-// program's function instead. `main` keeps its C name. Each kernel entry point
-// `_mlir_ciface_<kernel>`, which the dispatch runtime looks up by name, stays
-// exported as `_vx_ciface_<kernel>`, so every symbol Vx exports starts with
-// `_vx_`. Functions in an `extern` block are declarations, and keep their C
-// names. A `pub fn` carries `vx.pub` and stays exported under its own name.
 // The host half of `orderRelaxedReads`. The device half runs in
 // `deviceImageOf`, which compiles each kernel to PTX before this pass.
 struct OrderRelaxedReadsPass
@@ -17340,6 +17704,16 @@ struct OrderRelaxedReadsPass
   }
 };
 
+// A function the program defines is hidden and dso_local: the linked
+// executable does not export it. An exported `write` replaced libc's for the
+// shared runtime library too, so `print`, which calls `write`, called the
+// program's function instead. A private function, marked `vx.private`, gets
+// internal linkage: no other object file can call it. `main` keeps its C name.
+// Each kernel entry point `_mlir_ciface_<kernel>`, which the dispatch runtime
+// looks up by name, stays exported as `_vx_ciface_<kernel>`, so every symbol
+// Vx exports starts with `_vx_`. Functions in an `extern` block are
+// declarations, and keep their C names. An `extern fn` carries `vx.pub` and
+// stays exported under its own name.
 struct HideProgramSymbolsPass
     : public PassWrapper<HideProgramSymbolsPass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(HideProgramSymbolsPass)
@@ -17349,8 +17723,8 @@ struct HideProgramSymbolsPass
   }
 
   llvm::StringRef getDescription() const override {
-    return "Hides the functions a program defines, and names the ones it "
-           "exports `_vx_...`";
+    return "Hides the functions a program defines, gives the private ones "
+           "internal linkage, and names the ones it exports `_vx_...`";
   }
 
   void runOnOperation() override {
@@ -17366,6 +17740,10 @@ struct HideProgramSymbolsPass
       }
       if (func->removeAttr("vx.pub"))
         return;
+      if (func->removeAttr("vx.private")) {
+        func.setLinkage(LLVM::Linkage::Internal);
+        return;
+      }
       // LLVM requires default visibility for locally linked definitions.
       if (func.getLinkage() == LLVM::Linkage::Internal ||
           func.getLinkage() == LLVM::Linkage::Private)

@@ -1,0 +1,68 @@
+//===- a_call_through_a_function_value_gives_back_a_tensor.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A call through a function value, a closure or a field gives back a tensor as a direct call
+// does: in a buffer that the call passes first. The compiler used to call the function
+// without that buffer.
+//
+// RUN: vxc %s --run 2>&1 | FileCheck %s
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s
+//
+// CHECK: a tensor: 8
+// CHECK-NEXT: a tensor in and out: 15
+// CHECK-NEXT: no dimensions: true
+// CHECK-NEXT: a closure: 17
+// CHECK-NEXT: a field: 25
+
+struct Ops {
+  op : fn(Tensor<i32, [4]>) -> Tensor<i32, [4]>,
+}
+
+fn fill(x : i32) -> Tensor<i32, [4]> {
+  let t : Tensor<i32, [4]> = [x, x, x, x];
+  return t;
+}
+
+fn first_doubled(t : Tensor<i32, [4]>) -> Tensor<i32, [4]> {
+  let mut u = t;
+  u[0] = 2 * u[0];
+  return u;
+}
+
+fn number(x : i32) -> Tensor<i32, []> {
+  let t : Tensor<i32, []> = x;
+  return t;
+}
+
+fn apply(f : fn(i32) -> Tensor<i32, [4]>, v : i32) -> Tensor<i32, [4]> {
+  return f(v);
+}
+
+fn apply_closure(c : |i32| -> Tensor<i32, [4]>, v : i32) -> Tensor<i32, [4]> {
+  return c(v);
+}
+
+fn sum(t : &Tensor<i32, [4]>) -> i32 {
+  return t[0] + t[1] + t[2] + t[3];
+}
+
+fn main() -> i32 {
+  println!("a tensor: {}", sum(&apply(fill, 2)));
+  let d : fn(Tensor<i32, [4]>) -> Tensor<i32, [4]> = first_doubled;
+  println!("a tensor in and out: {}", sum(&d(fill(3))));
+  let n : fn(i32) -> Tensor<i32, []> = number;
+  println!("no dimensions: {}", n(7) == 7);
+  let k = 1;
+  let c = |x : i32| -> Tensor<i32, [4]> {
+    let t : Tensor<i32, [4]> = [x, x, x, x + k];
+    t
+  };
+  println!("a closure: {}", sum(&apply_closure(c as |i32| -> Tensor<i32, [4]>, 4)));
+  let ops = Ops { op : first_doubled };
+  println!("a field: {}", sum(&(ops.op)(fill(5))));
+  return 0;
+}

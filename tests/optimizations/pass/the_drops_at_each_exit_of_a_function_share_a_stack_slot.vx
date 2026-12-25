@@ -29,7 +29,7 @@
 // RUN: vxc %s 2>&1 | FileCheck %s --check-prefix=OUT
 // RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --check-prefix=OUT
 //
-// IR-LABEL: llvm.func hidden @exits(
+// IR-LABEL: llvm.func internal @exits(
 // The slot of `c`:
 // IR: llvm.call @open(
 // IR-NEXT: llvm.intr.lifetime.start
@@ -48,7 +48,7 @@
 // IR: llvm.intr.lifetime.end %[[C]] : !llvm.ptr
 // IR: {{^  \}$}}
 //
-// LEGACY-LABEL: llvm.func hidden @exits(
+// LEGACY-LABEL: llvm.func internal @exits(
 // LEGACY: llvm.intr.lifetime.start %[[W:[0-9]+]] : !llvm.ptr
 // LEGACY-NEXT: llvm.store %{{[0-9]+}}, %[[W]]
 // LEGACY-NEXT: llvm.call @Conn$wait_limit_nanos(%[[W]])
@@ -106,7 +106,14 @@ fn open(n : i64) -> Option<Conn> {
     return Option<Conn>::None;
   }
   return Option<Conn>::Some(Conn {
-    id : n, f1 : 0, f2 : 0, f3 : 0, f4 : 0, f5 : 0, f6 : 0, f7 : 0
+    id : n,
+    f1 : 0,
+    f2 : 0,
+    f3 : 0,
+    f4 : 0,
+    f5 : 0,
+    f6 : 0,
+    f7 : 0
   });
 }
 

@@ -1,0 +1,11 @@
+round,build,file,seconds,exit,load_1min
+1,A,<dir>/all.vx,9.961,0,3.47
+1,B,<dir>/all.vx,6.360,0,3.38
+2,B,<dir>/all.vx,6.373,0,3.42
+2,A,<dir>/all.vx,9.376,0,3.39
+3,A,<dir>/all.vx,9.260,0,3.39
+3,B,<dir>/all.vx,6.288,0,3.33
+4,B,<dir>/all.vx,6.360,0,3.46
+4,A,<dir>/all.vx,9.692,0,3.44
+5,A,<dir>/all.vx,9.774,0,3.45
+5,B,<dir>/all.vx,6.427,0,3.46

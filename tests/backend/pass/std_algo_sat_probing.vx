@@ -67,9 +67,7 @@ struct Formula {
 
 impl Formula {
   fn new() -> Formula {
-    return Formula {
-      clauses : Vec<Vec<i32>>::new()
-    };
+    return Formula { clauses : Vec<Vec<i32>>::new() };
   }
 
   fn add(self : &mut Formula, c : Vec<i32>) -> void {
@@ -386,11 +384,7 @@ fn add_moved(f : &mut Formula, g : &Formula, by : i32) -> void {
     let mut c = Vec<i32>::new();
     for k in 0..g.clauses[i].len() {
       let x = g.clauses[i].get(k);
-      c.push(if x > 0 {
-        x + by
-      } else {
-        x - by
-      });
+      c.push(if x > 0 { x + by } else { x - by });
     }
     f.add(c);
   }

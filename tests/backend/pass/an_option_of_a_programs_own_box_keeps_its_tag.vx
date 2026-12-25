@@ -22,9 +22,7 @@ struct Box<T> {
 
 fn main() -> i32 {
   println!("sizes {} {}", sizeof<Option<Box<i64>>>(), sizeof<Option<&i64>>());
-  let b = Box<i64> {
-    ptr : null_mut<i64>()
-  };
+  let b = Box<i64> { ptr : null_mut<i64>() };
   match Option<Box<i64>>::Some(b) {
     Option<Box<i64>>::Some(_) => {
       println!("some");

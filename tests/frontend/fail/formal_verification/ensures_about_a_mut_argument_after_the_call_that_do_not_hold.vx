@@ -1,0 +1,66 @@
+//===- ensures_about_a_mut_argument_after_the_call_that_do_not_hold.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Proofs after a call that changes a `&mut` argument, that the prover must refuse.
+// `ensures_about_a_mut_argument_after_the_call.vx` has the ones that it makes.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: not vxc -j 2 %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: Error[E8001] {{.*}} Function 'the_call_can_change_cap' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function 'a_value_read_before_the_call' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function 'a_clause_about_the_result' cannot prove postcondition
+
+struct Counter {
+  n : i32,
+  cap : i32,
+}
+
+fn fill(c : &mut Counter) -> void
+ensures c.n == c.cap {
+  c.n = c.cap;
+}
+
+// `fill` can change `c.cap` too, so 5 is not known after the call.
+fn the_call_can_change_cap() -> i32
+ensures return == 5 {
+  let mut c = Counter { n : 1, cap : 5 };
+  fill(&mut c);
+  return c.n;
+}
+
+fn bump(c : &mut Counter, v : i32) -> void
+requires v < 1000
+ensures c.n == v + 1 {
+  c.n = v + 1;
+}
+
+// `v` is `c.n` from before the call. The fact `c.n == c.n + 1` would be false, and the prover
+// could prove anything from it.
+fn a_value_read_before_the_call(c : &mut Counter) -> i32
+requires c.n < 10
+ensures return == 100 {
+  bump(c, c.n);
+  return c.n;
+}
+
+fn fill_and_tell(c : &mut Counter) -> i32
+ensures c.n == c.cap
+ensures return == c.n {
+  c.n = c.cap;
+  return c.n;
+}
+
+// The `return` of `fill_and_tell` is not the `return` of this function.
+fn a_clause_about_the_result(c : &mut Counter) -> i32
+ensures return == c.n {
+  fill_and_tell(c);
+  return 0;
+}
+
+fn main() -> i32 {
+  return 0;
+}

@@ -31,9 +31,7 @@ fn one() -> Vec<i64> {
 fn a_call_in_a_while_loop() -> i64 {
   let zero = 0i64;
   let mut v = one();
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   let mut i = 0i64;
   while i < 3 {
     // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
@@ -50,9 +48,7 @@ fn a_call_in_a_while_loop() -> i64 {
 fn a_call_before_continue_in_a_while_loop() -> i64 {
   let zero = 0i64;
   let mut v = one();
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   let mut i = 0i64;
   while i < 3 {
     // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
@@ -62,9 +58,7 @@ fn a_call_before_continue_in_a_while_loop() -> i64 {
       i = i + 1;
       continue;
     }
-    h = Holder {
-      r : &zero
-    };
+    h = Holder { r : &zero };
     i = i + 1;
   }
   return *h.r;
@@ -74,9 +68,7 @@ fn a_call_before_continue_in_a_while_loop() -> i64 {
 fn a_call_in_a_loop_statement() -> i64 {
   let zero = 0i64;
   let mut v = one();
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   let mut i = 0i64;
   loop {
     if i >= 3 {
@@ -96,9 +88,7 @@ fn a_call_in_a_loop_statement() -> i64 {
 fn a_call_before_continue_in_a_loop_statement() -> i64 {
   let zero = 0i64;
   let mut v = one();
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   let mut i = 0i64;
   loop {
     if i >= 3 {
@@ -111,9 +101,7 @@ fn a_call_before_continue_in_a_loop_statement() -> i64 {
       i = i + 1;
       continue;
     }
-    h = Holder {
-      r : &zero
-    };
+    h = Holder { r : &zero };
     i = i + 1;
   }
   return *h.r;
@@ -123,9 +111,7 @@ fn a_call_before_continue_in_a_loop_statement() -> i64 {
 fn a_while_break_still_borrows_after_the_loop() -> i64 {
   let zero = 0i64;
   let mut x = 1i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   let mut n = 0i64;
   while n < 2 {
     x = n;

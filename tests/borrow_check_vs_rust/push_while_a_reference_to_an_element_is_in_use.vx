@@ -1,0 +1,17 @@
+// `r` is a reference to an element of `w3`, not a copy of it. The program then pushes to `w3`
+// while `r` is in use.
+//
+// RUST: E0502
+// VX: E4003
+import std::vec;
+
+fn main() -> i32 {
+  let mut x2 = 5i64;
+  let mut y = 6i64;
+  let mut w3 = Vec<&i64>::new();
+  w3.push(&x2);
+  let r = &*w3.get_ref(0);
+  w3.push(&y);
+  println!("{}", **r);
+  return 0;
+}

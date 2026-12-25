@@ -1,0 +1,275 @@
+// RUN: env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_pqc --package vx_pqc=packages/vx_pqc %s --run < packages/vx_pqc/tests/acvp/x25519.txt 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning --implicit-check-not=FAIL
+// RUN: vxc --audit --package vx_pqc=packages/vx_pqc %s 2>&1 | FileCheck %s --check-prefix=AUDIT
+//
+// `vx_pqc::x25519` against the vectors of RFC 7748 and of Wycheproof, which the program reads
+// from standard input. packages/vx_pqc/tests/acvp/x25519_vectors.py made x25519.txt, and says
+// where each vector comes from. The vectors of Wycheproof include u-coordinates from p up, points
+// of small order, which give a result of 0, and points on the twist of the curve.
+// `--no-trusted-code vx_pqc` stops the compile if the package has trusted code, such as an
+// `unsafe` block, an `mlir!` block or a C function. The audit lists no `assume` and no
+// `declassify` in the package either: it lists each fact that the compiler trusts, and the last
+// line counts those of core and std.
+//
+// AUDIT-NOT: packages/vx_pqc/
+// AUDIT: core and std:
+//
+// CHECK: RFC 7748: 6 vectors gave the right result, and 0 did not.
+// CHECK: Wycheproof: 518 vectors gave the right result, and 0 did not.
+// CHECK: x25519_is_all_zero: true for 31 results, and 31 results are 0.
+//
+// The test of section 5.2 of RFC 7748 starts with k = u = 9. Each round sets k to x25519(k, u),
+// and u to the old k.
+//
+// CHECK: after 1 round: 422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079
+// CHECK: after 1000 rounds: 684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51
+// CHECK: PASS: X25519 sets bit 254 of the scalar, and clears bits 0, 1, 2 and 255
+// CHECK: every check passed
+
+import core::convert;
+import core::ct;
+import core::slice;
+import std::io;
+import std::root;
+import std::vec;
+import vx_pqc::x25519;
+
+const SPACE : u8 = 32u8;
+const NEWLINE : u8 = 10u8;
+
+// The records of the vectors, one on each line.
+struct Records {
+  text : Vec<u8>,
+  at : i32,
+}
+
+fn hex_digit(c : u8) -> u8 {
+  if c >= 97u8 {
+    return c - 87u8;
+  }
+  return c - 48u8;
+}
+
+impl Records {
+  // Skips the spaces, and gives the start and the end of the next word of the line.
+  fn word(self : &mut Records) -> (i32, i32) {
+    let n = self.text.len();
+    while self.at < n && self.text[self.at] == SPACE {
+      self.at = self.at + 1;
+    }
+    let start = self.at;
+    while self.at < n && self.text[self.at] != SPACE && self.text[self.at] != NEWLINE {
+      self.at = self.at + 1;
+    }
+    return (start, self.at);
+  }
+
+  // The first letter of the next word.
+  fn letter(self : &mut Records) -> u8 {
+    let (start, _end) = self.word();
+    return self.text[start];
+  }
+
+  fn number(self : &mut Records) -> i64 {
+    let (start, end) = self.word();
+    let mut value : i64 = 0;
+    for i in start..end {
+      value = value * 10 + i64::from(self.text[i] - 48u8);
+    }
+    return value;
+  }
+
+  // The bytes of the next word, in hex.
+  fn bytes(self : &mut Records) -> Vec<u8> {
+    let (start, end) = self.word();
+    let mut out = Vec<u8>::new();
+    let mut i = start;
+    while i + 1 < end {
+      out.push(hex_digit(self.text[i]) * 16u8 + hex_digit(self.text[i + 1]));
+      i = i + 2;
+    }
+    return out;
+  }
+
+  fn next_line(self : &mut Records) -> void {
+    let n = self.text.len();
+    while self.at < n && self.text[self.at] != NEWLINE {
+      self.at = self.at + 1;
+    }
+    if self.at < n {
+      self.at = self.at + 1;
+    }
+  }
+
+  fn at_end(self : &Records) -> bool {
+    return self.at >= self.text.len();
+  }
+}
+
+fn all(v : &Vec<u8>) -> Slice<u8> {
+  return v.slice(0, v.len());
+}
+
+// The bytes as secrets, as a program holds a private key.
+fn secret_bytes(v : &Vec<u8>) -> Vec<Secret<u8>> {
+  let mut out = Vec<Secret<u8>>::new();
+  for i in 0..v.len() {
+    out.push(secret(v[i]));
+  }
+  return out;
+}
+
+// The bytes of a result, for the test to compare and print. A program declassifies a public key
+// in the same way before it sends it.
+fn public_bytes(v : &Vec<Secret<u8>>) -> Vec<u8> {
+  let mut out = Vec<u8>::new();
+  for i in 0..v.len() {
+    out.push(v[i].declassify());
+  }
+  return out;
+}
+
+fn same(a : &Vec<u8>, b : &Vec<u8>) -> bool {
+  if a.len() != b.len() {
+    return false;
+  }
+  for i in 0..a.len() {
+    if a[i] != b[i] {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn is_zero(v : &Vec<u8>) -> bool {
+  for i in 0..v.len() {
+    if v[i] != 0u8 {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn print_hex(label : String, v : &Vec<u8>) -> void {
+  let digits = String::from_literal("0123456789abcdef");
+  let mut s = String::new();
+  for i in 0..v.len() {
+    s.push_ascii(digits.byte(i32::from(v[i] >> 4u8)));
+    s.push_ascii(digits.byte(i32::from(v[i] & 15u8)));
+  }
+  println!("{}: {}", label, s);
+}
+
+fn source_name(which : i32) -> String {
+  if which == 0 {
+    return String::from_literal("RFC 7748");
+  }
+  return String::from_literal("Wycheproof");
+}
+
+fn result_of(scalar : &Vec<u8>, u : &Vec<u8>) -> Vec<u8> {
+  let k = secret_bytes(scalar);
+  let k_all = k.slice(0, k.len());
+  return public_bytes(&x25519(&k_all, &all(u)));
+}
+
+fn main(root : Root) -> i32 {
+  let mut input = root.stdin;
+  let mut text = Vec<u8>::new();
+  let _read = input.read_to_end(&mut text).unwrap();
+  let mut r = Records { text : text, at : 0 };
+  let mut failed = 0;
+  // Index 0 counts RFC 7748, and index 1 counts Wycheproof.
+  let mut right = Vec<i64>::new();
+  let mut wrong = Vec<i64>::new();
+  for _ in 0..2 {
+    right.push(0);
+    wrong.push(0);
+  }
+  let mut said_zero = 0;
+  let mut zero_results = 0;
+  while !r.at_end() {
+    let _v = r.letter();
+    let source = r.letter();
+    let number = r.number();
+    let scalar = r.bytes();
+    let u = r.bytes();
+    let expected = r.bytes();
+    r.next_line();
+    let mut which = 0;
+    if source == 87u8 {
+      which = 1;
+    }
+    let k = secret_bytes(&scalar);
+    let k_all = k.slice(0, k.len());
+    let out = x25519(&k_all, &all(&u));
+    let got = public_bytes(&out);
+    if same(&got, &expected) {
+      right[which] = right[which] + 1;
+    } else {
+      wrong[which] = wrong[which] + 1;
+      println!("FAIL: vector {} of {}", number, source_name(which));
+      failed = failed + 1;
+    }
+    let out_all = out.slice(0, out.len());
+    let zero = x25519_is_all_zero(&out_all).declassify();
+    if zero {
+      said_zero = said_zero + 1;
+    }
+    if is_zero(&expected) {
+      zero_results = zero_results + 1;
+    }
+    if zero != is_zero(&got) {
+      println!("FAIL: x25519_is_all_zero is wrong for vector {} of {}", number, source_name(which));
+      failed = failed + 1;
+    }
+  }
+  println!("RFC 7748: {} vectors gave the right result, and {} did not.", right[0], wrong[0]);
+  println!("Wycheproof: {} vectors gave the right result, and {} did not.", right[1], wrong[1]);
+  println!("x25519_is_all_zero: true for {} results, and {} results are 0.", said_zero, zero_results);
+
+  let mut k = x25519_base_point();
+  let mut u = x25519_base_point();
+  for round in 1..1001 {
+    let next = result_of(&k, &u);
+    u = k;
+    k = next;
+    if round == 1 {
+      print_hex(String::from_literal("after 1 round"), &k);
+    }
+    if round == 1000 {
+      print_hex(String::from_literal("after 1000 rounds"), &k);
+    }
+  }
+
+  // The scalar of the first vector of RFC 7748, with bits 0, 1, 2 and 255 set and bit 254
+  // cleared. X25519 changes those bits back, so the result stays the same.
+  let scalar = r_scalar();
+  let mut changed = Vec<u8>::new();
+  for i in 0..scalar.len() {
+    changed.push(scalar[i]);
+  }
+  changed[0] = changed[0] | 7u8;
+  changed[31] = (changed[31] | 128u8) & 191u8;
+  let g = x25519_base_point();
+  if same(&result_of(&scalar, &g), &result_of(&changed, &g)) && scalar[0] != changed[0] && scalar[31] != changed[31] {
+    println!("PASS: X25519 sets bit 254 of the scalar, and clears bits 0, 1, 2 and 255");
+  } else {
+    println!("FAIL: X25519 sets bit 254 of the scalar, and clears bits 0, 1, 2 and 255");
+    failed = failed + 1;
+  }
+
+  if failed == 0 {
+    println!("every check passed");
+  }
+  return failed;
+}
+
+// The scalar of the first vector of section 5.2 of RFC 7748.
+fn r_scalar() -> Vec<u8> {
+  let text = String::from_literal("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4");
+  let mut out = Vec<u8>::new();
+  for i in 0..32 {
+    out.push(hex_digit(text.byte(2 * i)) * 16u8 + hex_digit(text.byte(2 * i + 1)));
+  }
+  return out;
+}

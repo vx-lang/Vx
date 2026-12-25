@@ -1,0 +1,43 @@
+//===- a_struct_named_sync_does_not_break_arc_in_a_task.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The program declares only `Sync`, not `Send` or `Owned`. The compiler renames the library's
+// `Sync`, and keeps `Send` and `Owned` under their plain names. One task moves an `Arc` (plain
+// `Send` impl with renamed `T : Sync` bound), and a second task reads an `Arc` (renamed `Sync`
+// impl).
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s -j 2 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}sync 4, task got 9{{$}}
+// CHECK: {{^}}read 9{{$}}
+import std::sync::arc;
+
+struct Sync {
+  v : i64,
+}
+
+fn show(s : i64, a : Arc<i64>) -> void {
+  println!("sync {}, task got {}", s, *a.get());
+}
+
+fn main() -> i32 {
+  let s = Sync { v : 4 };
+  let shared = Arc<i64>::new(9);
+  let copy = shared.clone();
+  tasks {
+    spawn {
+      show(s.v, copy);
+    };
+  };
+  tasks {
+    spawn {
+      println!("read {}", *shared.get());
+    };
+  };
+  return 0;
+}
