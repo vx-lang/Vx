@@ -441,8 +441,17 @@ impl<'a> TypeChecker<'a> {
         if promised == 0 || f.body.is_empty() {
             return;
         }
-        let uses =
-            crate::hir::frees::freeing_uses(f, &self.env.decls, &|name| self.frees_callee(name));
+        // The checker holds the locals of `f` now, the parameters first.
+        let params: Vec<_> = (f.params.iter().enumerate())
+            .map(|(i, (name, _))| {
+                (self.locals.get(i))
+                    .filter(|l| l.kind == crate::syntax::LocalKind::Param && l.name == *name)
+                    .map(|_| crate::syntax::LocalId(i as u32))
+            })
+            .collect();
+        let uses = crate::hir::frees::freeing_uses(f, &params, &self.env.decls, &|name| {
+            self.frees_callee(name)
+        });
         let shown = self.clause_owner_name(f);
         for (i, (p, _)) in f.params.iter().enumerate() {
             if promised & (1 << i) == 0 {
