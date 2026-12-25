@@ -959,7 +959,12 @@ impl<'a> TypeChecker<'a> {
         // placement has this chain as a prefix, so no later peak counts it.
         let never_read = !self.traffic.consumed_by_transfer
             && match self.current_assignment_target.name() {
-                Some(name) => !self.borrow.is_variable_ever_read(name),
+                Some(name) => {
+                    let local = (self.current_let_local.as_ref())
+                        .filter(|(n, _)| n.as_ref() == name)
+                        .map(|(_, l)| *l);
+                    !self.borrow.is_variable_ever_read(name, local)
+                }
                 None => false,
             };
         let mut scope = self.traffic.scope_chain.clone();

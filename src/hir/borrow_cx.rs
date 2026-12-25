@@ -197,6 +197,8 @@ pub(crate) struct ShadowedBorrows {
 pub(crate) struct BlockUses {
     /// The index of the last statement in the block that names each variable.
     pub(crate) last_use: HashMap<Symbol, usize>,
+    /// The locals of the uses of each name in the block. `None` is a use with no local.
+    pub(crate) use_locals: HashMap<Symbol, HashSet<Option<crate::syntax::LocalId>>>,
     /// The variables the block declares, mapped to the first statement index where each name
     /// refers to the new variable rather than an outer one. Nothing outside the block can name
     /// them.
@@ -469,16 +471,28 @@ impl BorrowCx {
         })
     }
 
-    /// Whether `name` is read at all in the innermost block.
+    /// Whether the innermost block reads `name` at all. With `local`, only a use of that
+    /// local or a use with no local counts, and a use of another variable of the name does not.
     ///
     /// A binding nobody reads has no last use, so it is absent from the block's liveness map. The
     /// lowering releases such a tile where it is made -- nothing can observe it -- and the capacity
     /// check needs the same answer to agree with what runs. Unknown means read, which keeps the
     /// tile resident and is the conservative direction.
-    pub(crate) fn is_variable_ever_read(&self, name: &str) -> bool {
-        match self.block_liveness.last() {
-            Some(block) => block.last_use.contains_key(&Symbol::from(name)),
-            None => true,
+    pub(crate) fn is_variable_ever_read(
+        &self,
+        name: &str,
+        local: Option<crate::syntax::LocalId>,
+    ) -> bool {
+        let Some(block) = self.block_liveness.last() else {
+            return true;
+        };
+        let name = Symbol::from(name);
+        if !block.last_use.contains_key(&name) {
+            return false;
+        }
+        match (local, block.use_locals.get(&name)) {
+            (Some(l), Some(uses)) => uses.contains(&Some(l)) || uses.contains(&None),
+            _ => true,
         }
     }
 

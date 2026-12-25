@@ -461,6 +461,8 @@ impl<'a> TypeChecker<'a> {
             scopes,
             // An ID that a probe gave stays taken, so that no two variables get one ID.
             locals: _,
+            // Each `let` puts it back as it found it, so a probe changes it only for a while.
+            current_let_local: _,
             allow_cross_topology,
             print_borrow_clauses,
             trusted,

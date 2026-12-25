@@ -717,6 +717,24 @@ impl<'a> TypeChecker<'a> {
                 declared_from.entry(l.name.clone()).or_insert(i + 1);
             }
         }
+        // A call by a name may call a local closure, so its name counts as a use with no local.
+        let mut use_locals: HashMap<crate::symbol::Symbol, HashSet<_>> = HashMap::new();
+        let mut note_use = |e: &Expr| match e {
+            Expr::Identifier(id) => {
+                use_locals
+                    .entry(id.name.clone())
+                    .or_default()
+                    .insert(id.local);
+            }
+            Expr::FunctionCall(c) => {
+                use_locals.entry(c.name.clone()).or_default().insert(None);
+            }
+            _ => {}
+        };
+        syntax::expr::visit_exprs(body, &mut note_use);
+        if let Some(tail) = tail {
+            syntax::expr::visit_expr(tail, &mut note_use);
+        }
         let (mut reads, mut assigns): (Vec<_>, Vec<_>) =
             body.iter().map(Self::reads_and_assigns).unzip();
         let one = std::slice::from_ref;
@@ -749,6 +767,7 @@ impl<'a> TypeChecker<'a> {
         assert_eq!(bare_block.len(), reads.len());
         let mut uses = BlockUses {
             last_use,
+            use_locals,
             declared_from,
             header_reads: HashSet::new(),
             is_loop: false,
@@ -1046,6 +1065,7 @@ impl<'a> TypeChecker<'a> {
             self.fold_extents(ann);
         }
         let target_depth = self.scopes.len();
+        let prev_let_local = self.current_let_local.replace((name.clone(), declared));
         self.current_assignment_target = if ty_ann
             .as_ref()
             .is_some_and(|ann| matches!(ann, Type::Scalar(_)))
@@ -1090,6 +1110,7 @@ impl<'a> TypeChecker<'a> {
         let ty = crate::hir::check::operators::round_narrow_arithmetic(expr, ty, ty_ann.as_ref());
         self.expected_type = prev_expected;
         self.current_assignment_target = AssignmentTarget::None;
+        self.current_let_local = prev_let_local;
         self.borrow.end_let();
 
         // The value is the new variable's, by its ID. A `let` that hides another variable of the
@@ -3392,6 +3413,21 @@ impl<'a> TypeChecker<'a> {
     }
 
     fn check_assign_stmt(
+        &mut self,
+        lhs: &mut Expr,
+        op: Option<&BinaryOp>,
+        rhs: &mut Expr,
+        consume: bool,
+        operand_ty: Option<&mut Option<crate::syntax::ElementType>>,
+    ) -> bool {
+        // An assignment in the value of a `let` writes another variable than that `let`.
+        let prev_let_local = self.current_let_local.take();
+        let in_place = self.check_assign_stmt_in(lhs, op, rhs, consume, operand_ty);
+        self.current_let_local = prev_let_local;
+        in_place
+    }
+
+    fn check_assign_stmt_in(
         &mut self,
         lhs: &mut Expr,
         op: Option<&BinaryOp>,
