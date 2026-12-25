@@ -378,11 +378,10 @@ fn main(root : Root, args : Vec<String>) -> i32 {
   let mut input = root.stdin;
   let mut text = Vec<u8>::new();
   let _read = input.read_to_end(&mut text).unwrap();
-  let mut r = Records {
-    text : text, at : 0
-  };
+  let mut r = Records { text : text, at : 0 };
   let mut counts = Counts {
-    passed : Tensor<i32, [12]>::new(), failed : Tensor<i32, [12]>::new()
+    passed : Tensor<i32, [12]>::new(),
+    failed : Tensor<i32, [12]>::new()
   };
   let mut base = Vec<u8>::new();
   let mut line = 1;
