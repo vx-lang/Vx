@@ -840,7 +840,13 @@ impl Walk<'_, '_> {
                 None => CallResult::NotPlaced,
             };
         }
-        match self.tc.resolve_callee_ref_signature(name) {
+        // The graph reads the body after its check, when no scope of the body is open. So a call
+        // of a local of the body, such as a closure, has no signature that the graph can find.
+        let signature = match c.local {
+            Some(_) => None,
+            None => self.tc.resolve_callee_ref_signature(&c.callee()),
+        };
+        match signature {
             Some((_, ret)) if !ret.has_generic_params() && !matches!(ret, Type::Unknown) => {
                 match self.tc.placed_local_of(&ret) {
                     Some(placed) => CallResult::Placed {
