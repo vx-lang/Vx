@@ -623,7 +623,7 @@ impl<'a> TypeChecker<'a> {
     fn pointer_var_of(&self, id: &IdentifierExpr) -> Var {
         Var {
             name: id.name.clone(),
-            local: id.local.or_else(|| self.local_of(&id.name)),
+            local: self.local_of_use(id),
         }
     }
 
@@ -808,7 +808,7 @@ impl<'a> TypeChecker<'a> {
                     return v.clone();
                 }
                 let v = fresh(self);
-                if self.lookup(id.name.as_ref()).is_some() {
+                if self.lookup_local(id).is_some() {
                     self.pointer_facts.entries.insert(var, v.clone());
                 }
                 v
@@ -889,7 +889,7 @@ impl<'a> TypeChecker<'a> {
                     None => None,
                 }
             }
-            Expr::Identifier(id) => element_of(&self.lookup(id.name.as_ref())?.0),
+            Expr::Identifier(id) => element_of(&self.lookup_local(id)?.0),
             Expr::StringLiteral(_) => Some(Type::Scalar(ElementType::I8)),
             Expr::AsCast(c) => element_of(&c.target_ty),
             _ => None,
@@ -932,7 +932,7 @@ impl<'a> TypeChecker<'a> {
         }
         let place_ty = self.check_expr_type_probe(place);
         let local = root(place).filter(|r| {
-            self.lookup(r.name.as_ref()).is_some_and(|(t, _)| {
+            self.lookup_local(r).is_some_and(|(t, _)| {
                 !matches!(t, Type::Borrow { .. } | Type::Pointer(..) | Type::Ref(..))
             })
         });
@@ -942,7 +942,7 @@ impl<'a> TypeChecker<'a> {
                 offset: Vec::new(),
             };
         };
-        let var_ty = self.lookup(id.name.as_ref()).map(|(t, _)| t.clone());
+        let var_ty = self.lookup_local(id).map(|(t, _)| t.clone());
         let drops = var_ty
             .is_none_or(|t| matches!(t, Type::Generic(..)) || !self.drops_glue(&t).is_empty());
         let memory = Memory::Local {
@@ -1413,7 +1413,7 @@ impl<'a> TypeChecker<'a> {
             return;
         };
         if !self.fact_change_frames.is_empty()
-            || !matches!(self.lookup(p.name.as_ref()), Some((Type::Pointer(..), _)))
+            || !matches!(self.lookup_local(p), Some((Type::Pointer(..), _)))
             || index.is_some_and(|k| !crate::hir::prover::is_modelled(k))
         {
             return;
