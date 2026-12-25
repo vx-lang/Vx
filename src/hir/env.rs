@@ -22,7 +22,7 @@
 // parameter that threaded through ~36 checker signatures (#279 R3).
 //
 //===----------------------------------------------------------------------===//
-use crate::hir::borrow_cx::{insert_shared, remove_shared, retain_shared};
+use crate::hir::shared::{SharedMap, SharedSet};
 use crate::syntax::*;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -886,7 +886,7 @@ pub(crate) struct UnrollCandidate {
 }
 
 /// A variable in a scope of the checker: its type and topology, and the local it is.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ScopeVar {
     pub(crate) ty: (Type, Topology),
     pub(crate) local: crate::syntax::LocalId,
@@ -917,9 +917,7 @@ pub(crate) enum BodyValue {
 pub struct TypeChecker<'a> {
     pub worker: &'a mut crate::session::LocalWorkerState,
     pub env: &'a GlobalAstEnv<'a>,
-    /// Each scope is shared with the copies that a loop check keeps, and a change makes it its
-    /// own first.
-    pub(crate) scopes: Vec<Rc<HashMap<crate::symbol::Symbol, ScopeVar>>>,
+    pub(crate) scopes: Vec<SharedMap<crate::symbol::Symbol, ScopeVar>>,
     /// The locals of the function being checked. A variable that the checker adds gets its ID
     /// here.
     pub(crate) locals: Vec<crate::syntax::LocalInfo>,
@@ -1053,10 +1051,10 @@ pub struct TypeChecker<'a> {
     /// The `let`s with no type whose value is a bare number literal, by name, one set per
     /// scope in step with `scopes`. Such a variable gets the literal's default type, and a type
     /// error on it says to write the type.
-    pub(crate) literal_typed_lets: Vec<Rc<std::collections::HashSet<String>>>,
+    pub(crate) literal_typed_lets: Vec<SharedSet<String>>,
     /// The `let`s with no `mut` whose value is a string literal, by name, with the length of
     /// the text, one map per scope in step with `scopes`. `==` on such a name compares the text.
-    pub(crate) string_literal_lets: Vec<Rc<std::collections::HashMap<String, usize>>>,
+    pub(crate) string_literal_lets: Vec<SharedMap<String, usize>>,
     /// The variables the current function changes: assigns, borrows `&mut`, or calls a
     /// `&mut self` method on.
     pub(crate) changed_vars: std::collections::HashSet<String>,
@@ -1181,7 +1179,7 @@ impl<'a> TypeChecker<'a> {
         Self {
             env,
             worker,
-            scopes: vec![Rc::default()],
+            scopes: vec![SharedMap::default()],
             locals: Vec::new(),
             errors: crate::diagnostic::DiagnosticsVec {
                 macro_call_sites: env.macro_call_sites.clone(),
@@ -1233,8 +1231,8 @@ impl<'a> TypeChecker<'a> {
             declared_names: Default::default(),
             proof_cache: None,
             declared_mut_vars: Vec::new(),
-            literal_typed_lets: vec![Rc::default()],
-            string_literal_lets: vec![Rc::default()],
+            literal_typed_lets: vec![SharedSet::default()],
+            string_literal_lets: vec![SharedMap::default()],
             changed_vars: std::collections::HashSet::new(),
             fact_change_frames: Vec::new(),
             references_from_raw_pointers: std::collections::HashSet::new(),
@@ -1286,12 +1284,12 @@ impl<'a> TypeChecker<'a> {
 
     /// One more scope in each table that has one set per scope.
     fn push_scope_tables(&mut self) {
-        self.scopes.push(Rc::default());
-        self.literal_typed_lets.push(Rc::default());
-        self.string_literal_lets.push(Rc::default());
-        self.borrow.moved_vars.push(Rc::default());
-        self.borrow.mutable_vars.push(Rc::default());
-        self.borrow.bound_behind_ref.push(Rc::default());
+        self.scopes.push(SharedMap::default());
+        self.literal_typed_lets.push(SharedSet::default());
+        self.string_literal_lets.push(SharedMap::default());
+        self.borrow.moved_vars.push(SharedSet::default());
+        self.borrow.mutable_vars.push(SharedSet::default());
+        self.borrow.bound_behind_ref.push(SharedSet::default());
         self.borrow.views.push(std::collections::HashMap::new());
         self.consteval.env.push(Default::default());
     }
@@ -1352,7 +1350,7 @@ impl<'a> TypeChecker<'a> {
                 let ending: Vec<_> = locals().map(|(var, _)| var).collect();
                 self.forget_value_facts_about_vars(&ending);
             }
-            declared_here = Rc::try_unwrap(vars).map_or_else(
+            declared_here = vars.try_unwrap().map_or_else(
                 |vars| vars.keys().cloned().collect(),
                 |vars| vars.into_keys().collect(),
             );
@@ -1417,7 +1415,7 @@ impl<'a> TypeChecker<'a> {
     /// A variable without a known value hides the values of outer variables with its name.
     pub(crate) fn consteval_lookup<'v>(
         values: &'v [crate::hir::scope_values::ScopeValues],
-        scopes: &[Rc<HashMap<crate::symbol::Symbol, ScopeVar>>],
+        scopes: &[SharedMap<crate::symbol::Symbol, ScopeVar>],
         name: &str,
     ) -> Option<(usize, &'v Value)> {
         assert_eq!(values.len(), scopes.len());
@@ -1466,7 +1464,7 @@ impl<'a> TypeChecker<'a> {
     /// The depth to which a borrow held by `name` lasts: one past the innermost scope that
     /// declares `name`, or the depth of a `let` that declares it once its value is checked.
     pub(crate) fn holder_depth(
-        scopes: &[Rc<HashMap<crate::symbol::Symbol, ScopeVar>>],
+        scopes: &[SharedMap<crate::symbol::Symbol, ScopeVar>],
         pending_lets: &[(String, usize)],
         name: &str,
     ) -> Option<usize> {
@@ -1691,10 +1689,10 @@ impl<'a> TypeChecker<'a> {
         // about it.
         if let Some(moved) = self.borrow.moved_vars.last_mut() {
             let prefix = format!("{name}.");
-            retain_shared(moved, |place| *place != name && !place.starts_with(&prefix));
+            moved.retain(|place| *place != name && !place.starts_with(&prefix));
         }
         if let Some(bound) = self.borrow.bound_behind_ref.last_mut() {
-            remove_shared(bound, &name);
+            bound.remove(&name);
         }
         if let Some(views) = self.borrow.views.last_mut() {
             views.remove(name.as_str());
@@ -1718,7 +1716,7 @@ impl<'a> TypeChecker<'a> {
         let current_top = self.active_topology.clone();
         if let Some(scope) = self.scopes.last_mut() {
             let ty = (ty, current_top);
-            Rc::make_mut(scope).insert(name.into(), ScopeVar { ty, local, hides });
+            scope.insert(name.into(), ScopeVar { ty, local, hides });
         }
     }
 
@@ -1996,7 +1994,7 @@ impl<'a> TypeChecker<'a> {
             self.traffic.moved_out.push((name.to_string(), at.0, at.1));
         }
         if let Some(moved) = self.borrow.moved_vars.get_mut(scope) {
-            insert_shared(moved, name);
+            moved.insert_ref(name);
         }
     }
 
@@ -2007,7 +2005,7 @@ impl<'a> TypeChecker<'a> {
             .scope_of(name)
             .and_then(|scope| self.borrow.moved_vars.get_mut(scope))
         {
-            insert_shared(moved, name);
+            moved.insert_ref(name);
         }
     }
 
@@ -2020,19 +2018,19 @@ impl<'a> TypeChecker<'a> {
         if let Some(moved) = self.borrow.moved_vars.get_mut(scope) {
             // A whole new value: none of its fields is moved out any more.
             let prefix = format!("{name}.");
-            retain_shared(moved, |place| place != name && !place.starts_with(&prefix));
+            moved.retain(|place| place != name && !place.starts_with(&prefix));
         }
     }
 
     /// The moved marks as they stand, for putting back after a branch whose moves do not
     /// reach the code that follows it.
-    pub fn moved_snapshot(&self) -> Vec<Rc<std::collections::HashSet<String>>> {
+    pub fn moved_snapshot(&self) -> Vec<SharedSet<String>> {
         self.borrow.moved_vars.clone()
     }
 
     /// Put the marks back as they were. Restores scope by scope rather than wholesale, so a
     /// mismatch in depth cannot silently resize the stack.
-    pub fn restore_moved(&mut self, snapshot: Vec<Rc<std::collections::HashSet<String>>>) {
+    pub fn restore_moved(&mut self, snapshot: Vec<SharedSet<String>>) {
         for (scope, marks) in snapshot.into_iter().enumerate() {
             if let Some(current) = self.borrow.moved_vars.get_mut(scope) {
                 *current = marks;
@@ -2042,18 +2040,11 @@ impl<'a> TypeChecker<'a> {
 
     /// The moves of two paths joined: moved if either path moved it.
     pub fn union_moved(
-        mut a: Vec<Rc<std::collections::HashSet<String>>>,
-        b: Vec<Rc<std::collections::HashSet<String>>>,
-    ) -> Vec<Rc<std::collections::HashSet<String>>> {
+        mut a: Vec<SharedSet<String>>,
+        b: Vec<SharedSet<String>>,
+    ) -> Vec<SharedSet<String>> {
         for (scope, marks) in a.iter_mut().zip(b) {
-            if Rc::ptr_eq(scope, &marks) || marks.is_empty() {
-                continue;
-            }
-            if scope.is_empty() {
-                *scope = marks;
-            } else {
-                Rc::make_mut(scope).extend(marks.iter().cloned());
-            }
+            scope.union_with(marks);
         }
         a
     }
@@ -2065,9 +2056,9 @@ impl<'a> TypeChecker<'a> {
         };
         if let Some(set) = self.borrow.mutable_vars.get_mut(scope) {
             if is_mut {
-                insert_shared(set, name);
+                set.insert_ref(name);
             } else {
-                remove_shared(set, name);
+                set.remove(name);
             }
         }
     }
@@ -2141,7 +2132,7 @@ impl<'a> TypeChecker<'a> {
         }
         self.pointer_facts_move_out(root);
         if let Some(moved) = self.borrow.moved_vars.get_mut(scope) {
-            insert_shared(moved, &place);
+            moved.insert(place);
         }
     }
 
@@ -2174,7 +2165,7 @@ impl<'a> TypeChecker<'a> {
             self.drops_note_field_move(root, path, true);
         }
         if let Some(moved) = self.borrow.moved_vars.get_mut(scope) {
-            retain_shared(moved, |m| *m != place && !m.starts_with(&inside));
+            moved.retain(|m| *m != place && !m.starts_with(&inside));
         }
     }
 
@@ -2971,7 +2962,7 @@ impl<'a> TypeChecker<'a> {
                     local: func.caller_dimension_local(&name),
                     hides: Vec::new(),
                 };
-                Rc::make_mut(self.scopes.last_mut().unwrap()).insert(name.clone(), var);
+                self.scopes.last_mut().unwrap().insert(name.clone(), var);
             }
             // A variable of the caller without a known value hides an outer constant.
             if let Some((_, v)) = Self::consteval_lookup(&outer_consteval, &outer_scopes, &name) {
@@ -3869,7 +3860,7 @@ mod spawn_pure_freeze_tests {
 
 /// `TypeChecker::type_of_local` in `scopes`.
 pub(crate) fn type_of_local_in<'s>(
-    scopes: &'s [Rc<HashMap<crate::symbol::Symbol, ScopeVar>>],
+    scopes: &'s [SharedMap<crate::symbol::Symbol, ScopeVar>],
     id: &IdentifierExpr,
 ) -> Option<&'s Type> {
     scopes.iter().rev().find_map(|s| {

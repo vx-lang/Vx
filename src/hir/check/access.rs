@@ -14,6 +14,7 @@
 //===----------------------------------------------------------------------===//
 
 use super::super::*;
+use crate::hir::shared::SharedSet;
 use std::collections::HashMap;
 
 /// The most passes of one loop that the compiler unrolls for a register tensor.
@@ -3351,7 +3352,7 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn moved_marks_before_arguments(
         &self,
         receiver: Option<&(String, Vec<String>, crate::syntax::Span)>,
-    ) -> Option<(usize, std::rc::Rc<std::collections::HashSet<String>>)> {
+    ) -> Option<(usize, SharedSet<String>)> {
         let (root, ..) = receiver?;
         if self.speculating {
             return None;
@@ -3360,10 +3361,7 @@ impl<'a> TypeChecker<'a> {
             .scopes
             .iter()
             .rposition(|scope| scope.contains_key(root.as_str()))?;
-        Some((
-            scope,
-            std::rc::Rc::clone(self.borrow.moved_vars.get(scope)?),
-        ))
+        Some((scope, self.borrow.moved_vars.get(scope)?.clone()))
     }
 
     /// Whether a move of the place `moved` takes the place `receiver` that a call runs on: the
@@ -3381,7 +3379,7 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn refuse_a_move_of_the_receiver(
         &mut self,
         receiver: Option<&(String, Vec<String>, crate::syntax::Span)>,
-        before: Option<(usize, std::rc::Rc<std::collections::HashSet<String>>)>,
+        before: Option<(usize, SharedSet<String>)>,
         errors_before: usize,
         is_index: bool,
     ) {
@@ -3396,7 +3394,7 @@ impl<'a> TypeChecker<'a> {
             return;
         };
         // The same set: the arguments moved nothing.
-        if std::rc::Rc::ptr_eq(now, &was) {
+        if now.ptr_eq(&was) {
             return;
         }
         let Some(moved) = now

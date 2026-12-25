@@ -11,15 +11,13 @@
 //===----------------------------------------------------------------------===//
 
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
 
 use super::*;
 
 use crate::hir;
-use crate::hir::borrow_cx::{
-    insert_map_shared, insert_shared, remove_map_shared, remove_shared, BlockUses, StoreHolder,
-};
+use crate::hir::borrow_cx::{BlockUses, StoreHolder};
 use crate::hir::env::{AssignmentTarget, BorrowRecord};
+use crate::hir::shared::SharedSet;
 
 /// The constant values and the scope of each, read before a statement that is a call.
 pub(crate) struct ValuesBeforeACall {
@@ -97,7 +95,7 @@ pub(crate) enum ValuesBeforeALoop {
 
 /// See [`TypeChecker::save_flow_state`].
 pub(crate) struct FlowState {
-    moved: Vec<Rc<HashSet<String>>>,
+    moved: Vec<SharedSet<String>>,
     borrows: HashMap<crate::symbol::Symbol, Vec<crate::hir::env::BorrowRecord>>,
     drops: crate::hir::check::drops::DropFrames,
     loop_exit_borrows: crate::hir::borrow_cx::LoopExitBorrowCount,
@@ -1200,9 +1198,9 @@ impl<'a> TypeChecker<'a> {
                 .last_mut()
                 .expect("a `let` is in a scope");
             if from_literal {
-                insert_shared(here, name.as_ref());
+                here.insert_ref(name.as_ref());
             } else {
-                remove_shared(here, name.as_ref());
+                here.remove(name.as_ref());
             }
             ty
         };
@@ -1215,9 +1213,9 @@ impl<'a> TypeChecker<'a> {
             .last_mut()
             .expect("a `let` is in a scope");
         if let Some(len) = text_len {
-            insert_map_shared(here, name.as_ref(), len);
+            here.insert_ref(name.as_ref(), len);
         } else {
-            remove_map_shared(here, name.as_ref());
+            here.remove(name.as_ref());
         }
 
         // The region's device has to represent what the body builds. A type annotation, or a
@@ -2195,7 +2193,7 @@ impl<'a> TypeChecker<'a> {
         self.borrow
             .loop_exits
             .push(crate::hir::borrow_cx::LoopExits {
-                changed_before: Rc::new(std::mem::take(&mut self.changed_vars)),
+                changed_before: SharedSet::from(std::mem::take(&mut self.changed_vars)),
                 passes,
                 outer_depth,
                 order: self.traffic.placement_order,
@@ -2294,7 +2292,7 @@ impl<'a> TypeChecker<'a> {
     /// variable is moved if any path out of it moved it.
     fn settle_loop_moves(
         &mut self,
-        marks_before: Vec<Rc<std::collections::HashSet<String>>>,
+        marks_before: Vec<SharedSet<String>>,
         outer_depth: usize,
         body: &[Statement],
         span: &syntax::Span,
@@ -2302,10 +2300,8 @@ impl<'a> TypeChecker<'a> {
         let end = self.branch_end(body);
         let exits = self.borrow.loop_exits.pop().expect("pushed by the loop");
         self.borrow.add_back(exits.borrows_at_break);
-        let changed_in_loop = std::mem::replace(
-            &mut self.changed_vars,
-            Rc::unwrap_or_clone(exits.changed_before),
-        );
+        let changed_in_loop =
+            std::mem::replace(&mut self.changed_vars, exits.changed_before.into_inner());
         self.changed_vars.extend(changed_in_loop.iter().cloned());
         self.check_tasks_in_loop(outer_depth, &changed_in_loop, span);
         self.warn_repeated_transfers(exits.transfers, body);
@@ -2318,7 +2314,7 @@ impl<'a> TypeChecker<'a> {
                 .iter()
                 .zip(&marks_before)
                 .take(outer_depth)
-                .filter(|(after, before)| !Rc::ptr_eq(after, before))
+                .filter(|(after, before)| !after.ptr_eq(before))
                 .flat_map(|(after, before)| after.difference(before).cloned())
                 .collect();
             moved.sort();
@@ -2603,7 +2599,7 @@ impl<'a> TypeChecker<'a> {
         self.borrow
             .loop_exits
             .push(crate::hir::borrow_cx::LoopExits {
-                changed_before: Rc::new(std::mem::take(&mut self.changed_vars)),
+                changed_before: SharedSet::from(std::mem::take(&mut self.changed_vars)),
                 outer_depth,
                 order: self.traffic.placement_order,
                 ..Default::default()
@@ -6857,11 +6853,9 @@ mod proof_cache_tests {
             );
             // A new type of the local that the fact names discards the cache.
             let outer = checker.scopes.len() - 2;
-            Rc::make_mut(&mut checker.scopes[outer])
-                .get_mut("x")
-                .expect("the parameter is in its scope")
-                .ty
-                .0 = Type::Scalar(ElementType::U16);
+            let mut x = checker.scopes[outer]["x"].clone();
+            x.ty.0 = Type::Scalar(ElementType::U16);
+            checker.scopes[outer].insert("x".into(), x);
             checker.cached_proof_facts(false);
             assert!(
                 checker.proof_cache.as_ref().unwrap().warnings.is_empty(),
@@ -7417,7 +7411,7 @@ fn main() -> i32 { return f(9); }";
         checker.push_scope();
         let outer = checker.scopes.len() - 1;
         let outer_n = checker.new_local("n", crate::syntax::LocalKind::Let);
-        Rc::make_mut(&mut checker.scopes[outer]).insert(
+        checker.scopes[outer].insert(
             "n".into(),
             crate::hir::env::ScopeVar {
                 ty: i32_type.clone(),
@@ -7435,7 +7429,7 @@ fn main() -> i32 { return f(9); }";
         checker.push_scope();
         let inner = checker.scopes.len() - 1;
         let inner_n = checker.new_local("n", crate::syntax::LocalKind::Let);
-        Rc::make_mut(&mut checker.scopes[inner]).insert(
+        checker.scopes[inner].insert(
             "n".into(),
             crate::hir::env::ScopeVar {
                 ty: i32_type,
