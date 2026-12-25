@@ -9,9 +9,10 @@
 //! tensor. The checker turns a read `v[i]` of a `Vec` into a call of `get`, so the prover takes
 //! the element `v[i]` back from that call. Two reads with equal indices then give equal values.
 //! A write `v[i] = x` is a call of `set`, and the prover keeps the facts about the other elements
-//! and about `v.len`, as for a write of an element of a tensor. After `v.push(x)` and `v.pop()`,
-//! the prover knows the new `v.len` from the old one, and the facts about the elements stay.
-//! `v.as_mut_ptr()` takes `&mut self` and changes nothing, so all the facts about `v` stay.
+//! and about `v.len`, as for a write of an element of a tensor. `v.swap(i, j)` is two such writes.
+//! After `v.push(x)`, `v.pop()`, `v.truncate(n)` and `v.clear()`, the prover knows the new `v.len`
+//! from the old one, and the facts about the elements stay. `v.as_mut_ptr()` takes `&mut self`
+//! and changes nothing, so all the facts about `v` stay. `*v.get_ref(i)` reads `v[i]`.
 
 use super::super::*;
 use super::element_writes::{equal, logical, reads_only_the_fields_of};
@@ -28,6 +29,10 @@ pub(crate) enum VecChange {
     Push(crate::symbol::Symbol, Box<Expr>),
     /// `v.pop()`.
     Pop(crate::symbol::Symbol),
+    /// `v.truncate(n)`, and `v.clear()` with `n` 0.
+    Truncate(crate::symbol::Symbol, Box<Expr>),
+    /// `v.swap(i, j)`.
+    Swap(crate::symbol::Symbol, Box<Expr>, Box<Expr>),
     /// `v.as_mut_ptr()`, or `v.f.as_mut_ptr()` on a field, which changes nothing.
     Address(crate::symbol::Symbol),
 }
@@ -39,6 +44,8 @@ impl VecChange {
             VecChange::Set(v, ..)
             | VecChange::Push(v, _)
             | VecChange::Pop(v)
+            | VecChange::Truncate(v, _)
+            | VecChange::Swap(v, ..)
             | VecChange::Address(v) => v,
         }
     }
@@ -52,6 +59,27 @@ impl TypeChecker<'_> {
             return None;
         };
         self.calls_a_vec_method(call, "get").then(|| {
+            Expr::IndexAccess(IndexAccessExpr::new(
+                Box::new(vec_place(receiver).clone()),
+                Box::new(index.clone()),
+                call.span,
+            ))
+        })
+    }
+
+    /// The element `v[i]` that `e` reads, when it is `*v.get_ref(i)` on the `Vec` of the standard
+    /// library.
+    pub(crate) fn vec_element_read_through_a_reference(&self, e: &Expr) -> Option<Expr> {
+        let Expr::Dereference(d) = e else {
+            return None;
+        };
+        let Expr::FunctionCall(call) = &*d.expr else {
+            return None;
+        };
+        let [receiver, index] = &call.args[..] else {
+            return None;
+        };
+        self.calls_a_vec_method(call, "get_ref").then(|| {
             Expr::IndexAccess(IndexAccessExpr::new(
                 Box::new(vec_place(receiver).clone()),
                 Box::new(index.clone()),
@@ -89,7 +117,8 @@ impl TypeChecker<'_> {
     }
 
     /// The change that `call` makes to a variable `v` of type `Vec`, when the prover follows it:
-    /// `v.set(i, x)`, `v.push(x)`, `v.pop()` or `v.as_mut_ptr()`.
+    /// `v.set(i, x)`, `v.push(x)`, `v.pop()`, `v.truncate(n)`, `v.clear()`, `v.swap(i, j)` or
+    /// `v.as_mut_ptr()`.
     pub(crate) fn vec_change(&self, call: &Expr) -> Option<VecChange> {
         if let Some((v, index, value)) = self.vec_element_write(call) {
             return Some(VecChange::Set(v, Box::new(index), Box::new(value)));
@@ -100,6 +129,15 @@ impl TypeChecker<'_> {
         if let Some((receiver, [])) = self.vec_method_receiver(call, "as_mut_ptr") {
             let (v, _) = field_path_through_derefs(vec_place(receiver))?;
             return Some(VecChange::Address(v));
+        }
+        if let Some((v, [n])) = self.vec_method_call(call, "truncate") {
+            return Some(VecChange::Truncate(v, Box::new(n.clone())));
+        }
+        if let Some((v, [])) = self.vec_method_call(call, "clear") {
+            return Some(VecChange::Truncate(v, Box::new(number(0))));
+        }
+        if let Some((v, [i, j])) = self.vec_method_call(call, "swap") {
+            return Some(VecChange::Swap(v, Box::new(i.clone()), Box::new(j.clone())));
         }
         match self.vec_method_call(call, "pop") {
             Some((v, [])) => Some(VecChange::Pop(v)),
@@ -196,6 +234,7 @@ impl TypeChecker<'_> {
         let read = match &*e {
             Expr::FunctionCall(c) => self.vec_element_read(c).or_else(|| self.vec_len_read(c)),
             Expr::MethodCall(m) => self.vec_len_of_a_method(m),
+            Expr::Dereference(_) => self.vec_element_read_through_a_reference(e),
             _ => None,
         };
         if let Some(read) = read {
@@ -223,6 +262,7 @@ impl TypeChecker<'_> {
             }
             Expr::FunctionCall(c) => c.args.iter_mut().for_each(|a| self.rewrite_vec_reads(a)),
             Expr::Borrow(b) => self.rewrite_vec_reads(&mut b.expr),
+            Expr::Dereference(d) => self.rewrite_vec_reads(&mut d.expr),
             _ => {}
         }
     }
@@ -296,6 +336,69 @@ impl TypeChecker<'_> {
             equal(length_of(v), arithmetic(old, BinaryOp::Sub, 1)),
         );
         Some(vec![logical(empty, LogicalOp::Or, one_less)])
+    }
+
+    /// Before `v.truncate(n)` on a `Vec` of the standard library, and `v.clear()` with `n` 0. Each
+    /// fact names the length before the call `$old_N`, and the facts about the elements stay, as
+    /// for `pop`. Returns the fact after the call: `v.len` is `$old_N` when `$old_N <= n`, and `n`
+    /// when `n < $old_N`. Returns `None` when the call must end each fact about `v`.
+    pub(crate) fn keep_facts_over_a_vec_truncate(
+        &mut self,
+        v: &crate::symbol::Symbol,
+        n: &Expr,
+        n_is_known: bool,
+    ) -> Option<Vec<Expr>> {
+        self.vec_element_type(&variable(v))?;
+        let n = self.vec_reads_as_elements(n);
+        let old = self.name_the_old_length_of(v)?;
+        if !n_is_known || !crate::hir::prover::is_modelled(&n) {
+            return Some(Vec::new());
+        }
+        let n = substitute_field(&n, &self.var(v), &["len".into()], &old);
+        let stays = logical(
+            compare(old.clone(), RelationalOp::Le, n.clone()),
+            LogicalOp::And,
+            equal(length_of(v), old.clone()),
+        );
+        let shorter = logical(
+            compare(n.clone(), RelationalOp::Lt, old),
+            LogicalOp::And,
+            equal(length_of(v), n),
+        );
+        Some(vec![logical(stays, LogicalOp::Or, shorter)])
+    }
+
+    /// Before `v.swap(i, j)` on a `Vec` of the standard library: the write `v[i] = v[j]`, which
+    /// names `v` before the call `$tensor_N`, and then the write `v[j] = $tensor_N[i]`. The facts
+    /// about the other elements and about `v.len` stay. Returns the facts after the call. Returns
+    /// `None` when the call must end each fact about `v`.
+    pub(crate) fn keep_facts_over_a_vec_swap(
+        &mut self,
+        v: &crate::symbol::Symbol,
+        i: &Expr,
+        j: &Expr,
+    ) -> Option<Vec<Expr>> {
+        let i = self.vec_reads_as_elements(i);
+        let j = self.vec_reads_as_elements(j);
+        let element = |of: Expr, index: &Expr| {
+            Expr::IndexAccess(IndexAccessExpr::new(
+                Box::new(of),
+                Box::new(index.clone()),
+                Span::default(),
+            ))
+        };
+        let tensors = self.tensor_values.len();
+        let value = self.with_local_ids(element(variable(v), &j));
+        let first = self.keep_facts_over_a_vec_element_write(v, &i, &value, true)?;
+        // The first write names `v` before the call only when the prover reads its elements.
+        let before = (self.tensor_values.len() == tensors + 1).then(|| {
+            let name = format!("$tensor_{tensors}");
+            Expr::Identifier(IdentifierExpr::new(name.into(), Span::default()))
+        });
+        let known = before.is_some();
+        let old = self.with_local_ids(element(before.unwrap_or_else(|| variable(v)), &i));
+        let second = self.keep_facts_over_a_vec_element_write(v, &j, &old, known)?;
+        Some(first.into_iter().chain(second).collect())
     }
 
     /// Puts each fact about the `Vec` `v` in the form of reads of a tensor, and gives `v.len` a

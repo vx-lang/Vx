@@ -543,9 +543,10 @@ impl crate::hir::TypeChecker<'_> {
             }
             let elements = equal_tensors_as_elements(fact, a, &type_of);
             let fact: &Expr = elements.as_ref().unwrap_or(fact);
+            // With `fields_stay`, a fact that also reads `v.len` gets a copy too.
             if let Some(before) = &before {
                 if read_lost_invariant(fact).is_none()
-                    && only_element_reads(fact, a, index.len(), &mut Vec::new(), false)
+                    && only_element_reads(fact, a, index.len(), &mut Vec::new(), fields_stay)
                 {
                     copies.push(substitute_vars(fact, before));
                 }
