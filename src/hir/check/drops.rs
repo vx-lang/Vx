@@ -1110,7 +1110,11 @@ impl<'a> TypeChecker<'a> {
         }
         let item = self.drops_fresh("item");
         let user = std::mem::replace(iter, item.clone());
-        let is_mut = crate::hir::check::raw::body_reassigns(body, &user);
+        let user_var = crate::hir::prover::Var {
+            name: user.as_str().into(),
+            local: *local,
+        };
+        let is_mut = crate::hir::check::raw::body_reassigns(body, &user_var);
         let mut user_let = let_stmt(&user, is_mut, item_ty.clone(), ident(&item));
         // The program's loop variable is now this `let`.
         if let Statement::LetDecl(l) = &mut user_let {
