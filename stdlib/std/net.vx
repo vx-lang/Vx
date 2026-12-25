@@ -23,6 +23,7 @@
 // value through its last pointer.
 //===----------------------------------------------------------------------===//
 import core::ops;
+import core::option;
 import core::ptr;
 import core::result;
 import std::string;
@@ -89,6 +90,8 @@ extern {
   pkg fn vx_unix_stream_read(ptr : *mut i8, buffer : *mut u8, len : u64, out : *mut u64) -> i32;
   pkg fn vx_unix_stream_write(ptr : *mut i8, buffer : *const u8, len : u64, out : *mut u64) -> i32;
   pkg fn vx_unix_stream_fd(ptr : *mut i8) -> i32;
+  pkg fn vx_unix_stream_peer_credentials(ptr : *mut i8, uid : *mut u32, gid : *mut u32,
+    pid : *mut i32) -> i32;
   pkg fn vx_unix_stream_drop(ptr : *mut i8) -> void;
   /// The Rust core behind `UnixListener`.
   pkg fn vx_unix_listener_bind(c_path : *const i8, out : *mut *mut i8) -> i32;
@@ -940,6 +943,16 @@ impl Drop for TcpBufWriter {
   }
 }
 
+/// The process at the other end of a `UnixStream`, from `UnixStream::peer_credentials`.
+pub struct PeerCredentials {
+  // The effective user ID of the process.
+  pub uid : u32,
+  // The effective group ID of the process.
+  pub gid : u32,
+  // The process ID, where the system gives it: Linux and macOS do, and the BSDs do not.
+  pub pid : Option<i32>,
+}
+
 /// A connected Unix-domain stream socket, held by the Rust core behind an opaque pointer. Its
 /// address is the path of a socket file. Closed when it is dropped.
 pub struct UnixStream {
@@ -1034,6 +1047,32 @@ impl UnixStream {
   /// number gives no right by itself: only trusted code can use it.
   pub fn fd(self : &UnixStream) -> i32 {
     return unsafe { vx_unix_stream_fd(self.ptr) };
+  }
+
+  /// The user, the group and the process at the other end. The kernel recorded them when that
+  /// process connected, or began to listen. A process that gets the socket later from that
+  /// process does not change them. A server can trust them to tell which user connected. The
+  /// call needs no right, because it reads only a stream that the caller has.
+  pub fn peer_credentials(self : &UnixStream) -> Result<PeerCredentials, NetError> {
+    let mut uid : u32 = 0;
+    let mut gid : u32 = 0;
+    let mut pid : i32 = -1;
+    let status = unsafe {
+      vx_unix_stream_peer_credentials(self.ptr, (&mut uid) as *mut u32, (&mut gid) as *mut u32,
+        (&mut pid) as *mut i32)
+    };
+    if status != 0 {
+      return Result<PeerCredentials, NetError>::Err(net_error(status));
+    }
+    let mut known = Option<i32>::None;
+    if pid > 0 {
+      known = Option<i32>::Some(pid);
+    }
+    return Result<PeerCredentials, NetError>::Ok(PeerCredentials {
+      uid : uid,
+      gid : gid,
+      pid : known
+    });
   }
 }
 
