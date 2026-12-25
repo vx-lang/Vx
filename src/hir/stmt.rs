@@ -1028,10 +1028,11 @@ impl<'a> TypeChecker<'a> {
             span,
         } = decl;
         // Track declared variables for W1001 (unused variable) and W1004 (`mut` never needed)
-        self.declared_vars.push((name.clone(), *span));
+        let declared = self.local_of_binder(local, name, crate::syntax::LocalKind::Let);
+        self.declared_vars.push((name.clone(), *span, declared));
         self.declared_names.insert(name.clone());
         if *_is_mut {
-            self.declared_mut_vars.push((name.clone(), *span));
+            self.declared_mut_vars.push((name.clone(), *span, declared));
         }
 
         // The borrows of an outer variable of this name stay its own: they last for its scope,
@@ -7180,7 +7181,7 @@ fn caller(c : bool) -> i32 {
         let declared_vars: HashSet<&str> = checker
             .declared_vars
             .iter()
-            .map(|(n, _)| n.as_ref())
+            .map(|(n, ..)| n.as_ref())
             .collect();
         for expected in ["unused_outer", "only_read", "a", "b", "r", "acc", "local"] {
             assert!(
@@ -7193,7 +7194,7 @@ fn caller(c : bool) -> i32 {
         let declared_mut: HashSet<&str> = checker
             .declared_mut_vars
             .iter()
-            .map(|(n, _)| n.as_ref())
+            .map(|(n, ..)| n.as_ref())
             .collect();
         for expected in ["only_read", "r", "acc"] {
             assert!(
@@ -7211,18 +7212,18 @@ fn caller(c : bool) -> i32 {
         }
         assert!(!checker.declared_names.contains("k") && !checker.declared_names.contains("v"));
 
+        // Each name is one local of `caller`, so its ID is the one with its name.
+        let used = |n: &str| {
+            (checker.locals.iter().position(|l| l.name.as_ref() == n)).is_some_and(|i| {
+                checker
+                    .used_vars
+                    .contains(&crate::syntax::LocalId(i as u32))
+            })
+        };
         for expected in ["c", "a", "b", "r", "acc", "local"] {
-            assert!(
-                checker.used_vars.contains(expected),
-                "missing `{expected}` in used_vars"
-            );
+            assert!(used(expected), "missing `{expected}` in used_vars");
         }
-        assert!(
-            !checker.used_vars.contains("unused_outer")
-                && !checker.used_vars.contains("only_read")
-                && !checker.used_vars.contains("k")
-                && !checker.used_vars.contains("v")
-        );
+        assert!(!used("unused_outer") && !used("only_read") && !used("k") && !used("v"));
 
         // End-to-end check through `check_function`: only `unused_outer` (W1001) and `only_read`
         // (W1004) warn, confirming the restored tables reach function-exit checks intact.

@@ -2404,7 +2404,7 @@ impl<'a> TypeChecker<'a> {
         }
         let a_caller_reference = |c: &Self, name: &str| {
             c.borrow.current_params.contains_key(name)
-                && !c.declared_vars.iter().any(|(v, _)| v.as_ref() == name)
+                && !c.declared_vars.iter().any(|(v, ..)| v.as_ref() == name)
                 && !c.pointer_function.params_changed.contains(name)
                 && matches!(c.lookup(name), Some((Type::Borrow { .. }, _)))
         };

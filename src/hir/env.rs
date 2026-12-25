@@ -1041,15 +1041,25 @@ pub struct TypeChecker<'a> {
     /// `current_function`.
     pub(crate) current_package: Option<crate::symbol::Symbol>,
     pub(crate) current_assignment_target: AssignmentTarget,
-    /// Tracks which variables have been read during the current function check.
-    pub(crate) used_vars: crate::hir::check_state::TrackedSet<crate::symbol::Symbol>,
-    /// Tracks declared variables with their spans (for unused variable warnings).
-    pub(crate) declared_vars: Vec<(crate::symbol::Symbol, crate::syntax::Span)>,
+    /// The locals that the current function reads, by ID. A read of a variable does not count
+    /// for another variable of its name.
+    pub(crate) used_vars: crate::hir::check_state::TrackedSet<crate::syntax::LocalId>,
+    /// The `let`s of the current function, each with its span and local, for the warning about
+    /// a variable that nothing reads.
+    pub(crate) declared_vars: Vec<(
+        crate::symbol::Symbol,
+        crate::syntax::Span,
+        crate::syntax::LocalId,
+    )>,
     /// Names of all `let` bindings in this function, including bindings outside the current scope.
     pub(crate) declared_names: crate::hir::check_state::TrackedSet<crate::symbol::Symbol>,
     pub(crate) proof_cache: Option<super::stmt::ProofCache>,
     /// The current function's `let mut` bindings, for the warning about a `mut` never needed.
-    pub(crate) declared_mut_vars: Vec<(crate::symbol::Symbol, crate::syntax::Span)>,
+    pub(crate) declared_mut_vars: Vec<(
+        crate::symbol::Symbol,
+        crate::syntax::Span,
+        crate::syntax::LocalId,
+    )>,
     /// The `let`s with no type whose value is a bare number literal, by name, one set per
     /// scope in step with `scopes`. Such a variable gets the literal's default type, and a type
     /// error on it says to write the type.
@@ -3139,11 +3149,17 @@ impl<'a> TypeChecker<'a> {
                 in_contracts.push(func.params[p].0.clone());
             }
         }
-        for (param_name, _) in &func.params {
+        for (i, (param_name, _)) in func.params.iter().enumerate() {
             let name_str: &str = param_name.as_ref();
+            // The checker holds the locals of the function now, the parameters first. A function
+            // with no IDs counts each parameter as read.
+            let local = (self.locals.get(i))
+                .filter(|l| l.kind == crate::syntax::LocalKind::Param && l.name == *param_name)
+                .map(|_| crate::syntax::LocalId(i as u32));
+            let read = local.is_none_or(|local| self.used_vars.contains(&local));
             if !name_str.starts_with('_')
                 && name_str != "self"
-                && !self.used_vars.contains(param_name.as_ref())
+                && !read
                 && !in_contracts.contains(param_name)
             {
                 // A function built in memory, such as a copied trait default, has no position
@@ -3159,9 +3175,9 @@ impl<'a> TypeChecker<'a> {
         }
 
         // W1001: Unused variable bindings
-        for (var_name, var_span) in std::mem::take(&mut self.declared_vars) {
+        for (var_name, var_span, local) in std::mem::take(&mut self.declared_vars) {
             let name_str: &str = var_name.as_ref();
-            if !name_str.starts_with('_') && !self.used_vars.contains(&var_name) {
+            if !name_str.starts_with('_') && !self.used_vars.contains(&local) {
                 let diag = self.errors.warn(
                     crate::diagnostic::DiagnosticCode::W1001,
                     format!("Unused variable '{}'", var_name),
@@ -3179,12 +3195,12 @@ impl<'a> TypeChecker<'a> {
         // instance of a generic function is skipped: `it.next()` changes `it` for some types
         // and not for a reference, so the `mut` may be needed by another instance.
         let is_instance = self.mono.being_checked.contains(&func.name);
-        for (var_name, var_span) in std::mem::take(&mut self.declared_mut_vars) {
+        for (var_name, var_span, local) in std::mem::take(&mut self.declared_mut_vars) {
             let name_str: &str = var_name.as_ref();
             if !self.speculating
                 && !is_instance
                 && !name_str.starts_with(['_', '$'])
-                && self.used_vars.contains(&var_name)
+                && self.used_vars.contains(&local)
                 && !self.changed_vars.contains(name_str)
             {
                 self.errors.warn(

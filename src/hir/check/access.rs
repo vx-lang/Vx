@@ -489,7 +489,9 @@ impl<'a> TypeChecker<'a> {
                 }
 
                 // Track variable usage for W1001/W1009 diagnostics
-                self.used_vars.insert(name.clone());
+                if let Some(local) = id.local {
+                    self.used_vars.insert(local);
+                }
                 self.note_task_use(name.as_ref(), &span);
 
                 if !self.borrow.skip_borrow_check && !self.speculating {
