@@ -108,10 +108,20 @@ fn integer_that_hides_a_reference_parameter(p : &i32) -> &i32 {
   return &p;
 }
 
+fn field_of_a_struct_that_hides_a_reference_parameter(p : &Pair) -> &i32 {
+  let p = Pair { a : 1 };
+  // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:3: this returns a value that points into this function's stack frame
+  return &p.a;
+}
+
+fn element_of_a_tensor_that_hides_a_reference_parameter(p : &Tensor<i32, [3]>) -> &i32 {
+  let p : Tensor<i32, [3]> = [1, 2, 3];
+  // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:3: this returns a value that points into this function's stack frame
+  return &p[0];
+}
+
 fn inner_let_that_hides_a_reference_parameter(p : &Pair, c : bool) -> &i32 {
-  let s = Pair {
-    a : 1
-  };
+  let s = Pair { a : 1 };
   if c {
     let p = &s;
     // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:5: this returns a value that points into this function's stack frame
@@ -176,12 +186,11 @@ fn tuple_match_name_that_hides_a_parameter(p : &i32) -> &i32 {
   return r;
 }
 
-fn tuple_match_whose_last_arm_is_copied(p : &i32, q : &Num, c : bool) -> &i32 {
+fn tuple_match_variant_name_that_hides_a_parameter(p : &i32, q : &Num, c : bool) -> &i32 {
   let n = Num::Some(1);
   let m = &n;
-  // The parser copies the last arm into the first one, where `p` is the number in `n`.
   let r = match (m, q, c) {
-    (Num::Some(p), Num::Some(p), true) => {
+    (Num::Some(p), Num::Some(_), true) => {
       p
     },
     (_, _, false) => {
@@ -198,9 +207,7 @@ fn tuple_match_whose_last_arm_is_copied(p : &i32, q : &Num, c : bool) -> &i32 {
 // Each function gives a `mut` parameter a reference to a variable of the function, and returns it.
 
 fn mut_reference_parameter_given_a_local(mut p : &Pair) -> &i32 {
-  let s = Pair {
-    a : 1
-  };
+  let s = Pair { a : 1 };
   p = &s;
   // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:3: this returns a value that points into this function's stack frame
   return &p.a;
@@ -292,11 +299,7 @@ fn temporary_in_an_if_value_given_in_an_inner_block(p : &i32, c : bool, d : bool
   let mut r = p;
   if d {
     // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:5: `r` is given a value that points at a variable of an inner block
-    r = if c {
-      &5
-    } else {
-      p
-    };
+    r = if c { &5 } else { p };
   }
   return *r;
 }
@@ -322,17 +325,12 @@ fn let_of_a_mut_holder_parameter_keeps_its_store_target(p : &mut Holder) -> void
   let p = p;
   let x = 1;
   // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:11: this value holds a `&mut` to memory the caller owns and a reference to a variable of this function
-  let b = Both {
-    h : p,
-    v : &x
-  };
+  let b = Both { h : p, v : &x };
   let _u = b;
 }
 
 fn inner_let_that_hides_a_mut_reference(p : &mut Holder, q : &i32, c : bool) -> void {
-  let mut local = Holder {
-    r : q
-  };
+  let mut local = Holder { r : q };
   let h = p;
   if c {
     let h = &mut local;
@@ -340,10 +338,7 @@ fn inner_let_that_hides_a_mut_reference(p : &mut Holder, q : &i32, c : bool) -> 
   }
   let x = 1;
   // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:11: this value holds a `&mut` to memory the caller owns and a reference to a variable of this function
-  let b = Both {
-    h : h,
-    v : &x
-  };
+  let b = Both { h : h, v : &x };
   let _u = b;
 }
 
@@ -357,10 +352,7 @@ fn arm_name_that_hides_a_mut_reference(p : &mut Holder, n : &Num) -> void {
   }
   let x = 1;
   // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:11: this value holds a `&mut` to memory the caller owns and a reference to a variable of this function
-  let b = Both {
-    h : h,
-    v : &x
-  };
+  let b = Both { h : h, v : &x };
   let _u = b;
 }
 
@@ -370,10 +362,7 @@ fn arm_name_that_hides_the_matched_mut_reference(p : &mut Slot) -> void {
   match s {
     Slot::Some(s) => {
       // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:15: this value holds a `&mut` to memory the caller owns and a reference to a variable of this function
-      let b = Both {
-        h : s,
-        v : &x
-      };
+      let b = Both { h : s, v : &x };
       let _u = b;
     },
     Slot::None => {},
@@ -382,17 +371,12 @@ fn arm_name_that_hides_the_matched_mut_reference(p : &mut Slot) -> void {
 
 fn reborrow_through_a_local_that_hides_a_mut_parameter(p : &mut Holder, c : bool) -> void {
   let one = 1;
-  let mut local = Holder {
-    r : &one
-  };
+  let mut local = Holder { r : &one };
   let p = &mut local;
   if c {
     let y = 1;
     // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:13: this value holds a `&mut` to a variable of an outer block and a reference to a variable of an inner block
-    let b = Both {
-      h : &mut *p,
-      v : &y
-    };
+    let b = Both { h : &mut *p, v : &y };
     let _u = b;
   }
 }
@@ -419,11 +403,7 @@ fn view_through_a_reassigned_mut_parameter(mut p : &Tensor<f32, [2, 2]>) -> Tens
 fn view_through_a_reference_to_either_local_tensor(c : bool) -> Tensor<f32, [2]> {
   let a = Tensor<f32, [2, 2]>::fill(1.0);
   let b = Tensor<f32, [2, 2]>::fill(2.0);
-  let p = if c {
-    &a
-  } else {
-    &b
-  };
+  let p = if c { &a } else { &b };
   // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:3: this returns a view through `p` into a tensor this function owns
   return p[0];
 }
@@ -543,9 +523,7 @@ fn closure_parameter_that_hides_a_parameter(p : i32) -> i32 {
   let f = |p : &Pair| -> &i32 {
     return &p.a;
   };
-  let s = Pair {
-    a : p
-  };
+  let s = Pair { a : p };
   return *f(&s);
 }
 
@@ -640,11 +618,7 @@ fn nested_if_return_in_last_match(p : &i32, n : Num, c : bool) -> &i32 {
 }
 
 fn temporary_in_an_if_value(p : &i32, c : bool) -> i32 {
-  let r = if c {
-    &5
-  } else {
-    p
-  };
+  let r = if c { &5 } else { p };
   return *r;
 }
 
@@ -779,9 +753,7 @@ fn early_return_of_an_integer(p : &i32, c : bool) -> i32 {
 
 fn closure_parameter_that_hides_a_holder(v : &mut Vec<i32>, w : &mut Vec<i32>) -> void {
   let zero = 0;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   let hr = &mut h;
   keep(hr, v.get_ref(0));
   let first = *h.r;
@@ -794,19 +766,14 @@ fn closure_parameter_that_hides_a_holder(v : &mut Vec<i32>, w : &mut Vec<i32>) -
 }
 
 fn inner_let_that_hides_a_mut_reference_to_a_local(p : &mut Holder, q : &i32, c : bool) -> void {
-  let mut local = Holder {
-    r : q
-  };
+  let mut local = Holder { r : q };
   let h = &mut local;
   if c {
     let h = p;
     let _u = h;
   }
   let x = 1;
-  let b = Both {
-    h : h,
-    v : &x
-  };
+  let b = Both { h : h, v : &x };
   let _u = b;
 }
 
