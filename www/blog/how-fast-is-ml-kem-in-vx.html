@@ -41,7 +41,8 @@
 <article class="post">
 
 <h1>How fast is ML-KEM in Vx?</h1>
-<p class="post-meta">Aditya Kumar &middot; 24 December 2026</p>
+<p class="post-meta">Aditya Kumar &middot; 24 December 2026 &middot; updated 25 December 2026, for what
+ML-KEM is and the cause of the loss on the Xeon</p>
 
 <blockquote class="tldr"><strong>TL;DR</strong> &mdash; Vx now has ML-KEM, the post-quantum key
 exchange of FIPS 203, written in Vx with no C. The compiler proves the range of each coefficient
@@ -55,7 +56,9 @@ operations each, the geometric mean was 0.97&times; the speed of libcrux's porta
 checks cost Vx at most 3.1%. Half of Vx's time goes to Keccak, the hash function inside ML-KEM.
 On an Intel Xeon 6975P-C, Vx was further behind: 0.69&times; the speed of libcrux's portable
 code and 0.45&times; of mlkem-native's C code. There, Keccak took 72% of Vx's time, and a build
-without LLVM's SLP vectorizer ran 1.76 times as fast. The scripts are
+without LLVM's SLP vectorizer ran 1.76 times as fast. The cause was in vxc, which did not tell
+LLVM the widest vector each function needs. As a result, LLVM generated 512-bit code for Keccak.
+We have a fix and still need a new run on the Xeon. The scripts are
 in <a href="https://github.com/vx-lang/Vx/tree/main/benchmarks/pqc"><code>benchmarks/pqc</code></a>,
 and the data and the full reports are in
 <a href="https://github.com/vx-lang/Vx/tree/main/benchmarks/pqc/results/2026-12-24-m4"><code>results/2026-12-24-m4</code></a>
@@ -66,6 +69,29 @@ we want post-quantum cryptography in Vx</a>, before any of it existed. Since the
 <code>vx_pqc</code> gained SHA-3, SLH-DSA signatures, the FN-DSA signature check and X25519.
 ML-KEM is now in it too. This post covers what the compiler checks in ML-KEM and how we tested it.
 Then it shows how fast the code runs on an Apple M4 and on an Intel Xeon.</p>
+
+<h2 id="what-ml-kem-is"><a href="#what-ml-kem-is">What ML-KEM is</a></h2>
+
+<p>ML-KEM, the Module-Lattice-Based Key-Encapsulation Mechanism, lets two parties agree on a shared
+secret key over an open network. NIST derived it from the Kyber scheme and standardized it in
+<a href="https://doi.org/10.6028/NIST.FIPS.203">FIPS 203</a> in August 2024. ML-KEM has three
+operations:</p>
+
+<ul>
+<li><code>keygen</code>: the receiver generates an encapsulation key and a decapsulation key. It
+publishes the encapsulation key and keeps the decapsulation key secret.</li>
+<li><code>encaps</code>: the sender uses the encapsulation key to generate a shared secret and a
+ciphertext, and sends the ciphertext to the receiver.</li>
+<li><code>decaps</code>: the receiver uses its decapsulation key to get the same shared secret
+from the ciphertext.</li>
+</ul>
+
+<p>A large quantum computer would break the RSA and elliptic-curve key exchanges in use today. The
+security of ML-KEM rests instead on a lattice problem called Module Learning With Errors. At
+ML-KEM's sizes, no known algorithm solves this problem fast on a classical or quantum computer.
+ML-KEM comes in three sizes: ML-KEM-512, ML-KEM-768 and ML-KEM-1024. Larger sizes are harder to
+break, but they are slower. Chrome already uses ML-KEM-768 together with X25519 to establish TLS
+connections.</p>
 
 <h2 id="what-the-compiler-checks"><a href="#what-the-compiler-checks">What the compiler checks</a></h2>
 
@@ -331,7 +357,8 @@ The rest of Vx took about 1.5 times as long. So Keccak is where Vx lost on the X
 runs it, and LLVM names the CPU of the Xeon Granite Rapids. For that CPU, the SLP vectorizer of LLVM
 turned the scalar Keccak of Vx into AVX-512 code. This pass packs scalar operations that do the same
 thing into vector instructions. Here, most of the new code only moves values between registers. For
-the M4, the code stays scalar.</p>
+the M4, the code stays scalar. A <a href="#why-512-bit-code">section below</a> explains why LLVM made
+this code.</p>
 
 <p>We built the Vx program again with the SLP vectorizer turned off, and ran both builds in turn on
 the Xeon (<a href="https://github.com/vx-lang/Vx/tree/main/benchmarks/pqc/results/2026-12-25-xeon-slp">data</a>).
@@ -362,10 +389,30 @@ code took about 2 times as long. The switch applies to the whole program, so a p
 may come from other functions. A profile of the build without SLP suggests that Keccak gave more than
 half of it. On the M4, the same switch made the program 1.9% slower
 (<a href="https://github.com/vx-lang/Vx/tree/main/benchmarks/pqc/results/2026-12-25-m4-slp">data</a>),
-so vxc cannot just turn it off for every CPU.
-vxc still runs the SLP vectorizer, and the numbers at the top of this post come from that vxc.
-<a href="https://github.com/vx-lang/Vx/issues/5812">#5812</a> tracks the change. Once vxc has it,
-we will run all six programs on the Xeon again.</p>
+so vxc cannot just turn it off for every CPU.</p>
+
+<h2 id="why-512-bit-code"><a href="#why-512-bit-code">Why LLVM generated 512-bit code for Keccak</a></h2>
+
+<p>The cause was a function attribute that vxc did not pass to LLVM. Clang sets the
+<code>min-legal-vector-width</code> attribute on each function. Its value is the width in bits of
+the widest vector that the function needs. Keccak needs no vectors, so clang sets this attribute to
+0. vxc did not set it on any function. Without this attribute, LLVM's x86 backend assumes that the
+function may need 512-bit vectors. The backend then lets the function use 512-bit registers, even
+on CPUs such as Granite Rapids, where LLVM prefers 256-bit vectors. As a result, the SLP vectorizer
+counts 512-bit operations as one instruction each and packs Keccak into them.</p>
+
+<p>We checked this in both directions with LLVM 22, without running the code. We wrote the same
+Keccak in C, and clang compiled it to scalar code for Granite Rapids. When we removed the attribute
+from clang's LLVM IR, the SLP vectorizer generated vector code for the C version too. When we added
+the attribute to vxc's LLVM IR, the Vx version of Keccak stayed scalar.</p>
+
+<p>The fix in <a href="https://github.com/vx-lang/Vx/pull/5860">#5860</a> sets this attribute on
+each function to the width of its widest vector, as clang does. With this fix, vxc compiles Keccak
+for Granite Rapids without vector instructions. Before, Keccak used 86 instructions on 512-bit
+registers. The code for the M4 does not change, because only the x86 backend reads this attribute.
+The numbers at the top of this post come from a vxc without the fix. Issue
+<a href="https://github.com/vx-lang/Vx/issues/5812">#5812</a> tracks the timing. Once vxc has the
+fix, we will run all six programs on the Xeon again.</p>
 
 <h2 id="limits"><a href="#limits">What this does not measure</a></h2>
 
