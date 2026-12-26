@@ -239,6 +239,11 @@ jobs:
       - name: Test the admission matrix harness
         run: python3 -m unittest discover -s utils/campaign -p 'test_*.py'
 
+      # The prediction harvester of the memory algebra, with a fake compiler.
+      # Only needs python3 and the checkout.
+      - name: Test the memory algebra scripts
+        run: python3 -m unittest discover -s utils/memalg -p 'test_*.py'
+
       # The tests of scripts/tools, such as the error index generator and the change classifier.
       # Only needs python3 and git.
       - name: Test the tool scripts
