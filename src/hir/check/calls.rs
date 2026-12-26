@@ -2130,6 +2130,12 @@ impl<'a> TypeChecker<'a> {
                         &arg_types,
                         span,
                     );
+                    self.check_call_requires(
+                        resolved_name.as_ref(),
+                        resolved_name.as_ref(),
+                        args,
+                        span,
+                    );
                     mono_ret
                 } else if let Some((generic_func, origin_hash)) =
                     self.env.generic_functions.get(base_name.as_ref()).cloned()
@@ -3563,6 +3569,8 @@ impl<'a> TypeChecker<'a> {
                 self.summarize_instance(&inst_func, false);
                 self.mono.functions.push((inst_func, 0));
             }
+            // The check needs the instance, which has the `requires` of the method.
+            self.check_call_requires(inst_name.as_ref(), resolved_name.as_ref(), args, span);
 
             inst_ret
         } else {

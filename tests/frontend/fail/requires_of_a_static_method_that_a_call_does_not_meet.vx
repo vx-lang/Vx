@@ -1,0 +1,123 @@
+//===- requires_of_a_static_method_that_a_call_does_not_meet.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A call `Type::method(..)` must meet the `requires` of the method, as a function call must. The
+// compiler checks the first call of a method and each later call. It gives one error for each
+// `requires` that a call does not meet. A pointer clause such as `valid(p, n)` has its own check,
+// so safe code gets one error for it and `unsafe` code trusts it. A call also proves the type
+// invariant of each argument.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+
+struct S {
+  n : i32,
+}
+
+impl S {
+  fn half(n : i32) -> i32
+  requires n > 0
+  {
+    return n / 2;
+  }
+
+  fn first(p : *const i32, n : i64) -> i32
+  requires valid(p, n)
+  {
+    return 0;
+  }
+
+  fn first_or(p : *const i32, n : i64, other : i32) -> i32
+  requires valid(p, n)
+  requires other > 0
+  {
+    return other;
+  }
+}
+
+struct Bx<T> {
+  value : T,
+  n : i32,
+}
+
+impl<T> Bx<T> {
+  fn mk(value : T, n : i32) -> Bx<T>
+  requires n > 0
+  {
+    return Bx { value : value, n : n };
+  }
+}
+
+fn plain_type() -> i32 {
+  // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:11: this call to 'S::half' may not meet its precondition `n > 0`
+  let a = S::half(-1);
+  // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:11: this call to 'S::half' may not meet its precondition `n > 0`
+  let b = S::half(-2);
+  let c = S::half(4);
+  return a + b + c;
+}
+
+fn caller_proves_it(n : i32) -> i32
+requires n > 3
+{
+  return S::half(n);
+}
+
+fn generic_type() -> i32 {
+  // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:11: this call to 'Bx<i32>::mk' may not meet its precondition `n > 0`
+  let a = Bx<i32>::mk(1, -1);
+  // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:11: this call to 'Bx<i32>::mk' may not meet its precondition `n > 0`
+  let b = Bx<i32>::mk(1, -2);
+  // The argument `true` makes this a call of `Bx<bool>::mk`.
+  // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:11: this call to 'Bx::mk' may not meet its precondition `n > 0`
+  let c = Bx::mk(true, -1);
+  let d = Bx<i32>::mk(1, 4);
+  return a.n + b.n + c.n + d.n;
+}
+
+fn pointer_with_no_fact(p : *const i32, n : i64) -> i32 {
+  // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:11: this call to 'S::first' may not meet its precondition `valid(p, n)`
+  let a = S::first(p, n);
+  // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:11: this call to 'S::first' may not meet its precondition `valid(p, n)`
+  let b = S::first(p, n);
+  // `unsafe` trusts `valid(p, n)`, so a plain `requires` check must not report it here.
+  let c = unsafe { S::first(p, n) };
+  return a + b + c;
+}
+
+fn pointer_and_number(p : *const i32, n : i64) -> i32 {
+  // CHECK-DAG: Error[E8006] at {{.*}}.vx:[[@LINE+2]]:10: this call to 'S::first_or' may not meet its precondition `valid(p, n)`
+  // CHECK-DAG: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:10: this call to 'S::first_or' may not meet its precondition `other > 0`
+  return S::first_or(p, n, 0);
+}
+
+struct Counter {
+  n : i32,
+
+  invariant 0i32 <= n,
+}
+
+impl Counter {
+  fn peek(c : &Counter) -> i32 {
+    return c.n;
+  }
+}
+
+fn broken_invariant(c : &mut Counter) -> i32 {
+  c.n = -1i32;
+  // CHECK: Error[E8019] at {{.*}}.vx:[[@LINE+1]]:11: the compiler cannot prove the invariant `0 <= n` of `Counter` for `c` before this call to `Counter::peek`
+  let a = Counter::peek(c);
+  // CHECK: Error[E8019] at {{.*}}.vx:[[@LINE+1]]:11: the compiler cannot prove the invariant `0 <= n` of `Counter` for `c` before this call to `Counter::peek`
+  let b = Counter::peek(c);
+  c.n = 0i32;
+  let ok = Counter::peek(c);
+  return a + b + ok;
+}
+
+fn main() -> i32 {
+  return 0;
+}
+// CHECK: 11 error(s) emitted
