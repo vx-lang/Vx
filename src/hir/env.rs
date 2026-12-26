@@ -3366,7 +3366,11 @@ impl<'a> TypeChecker<'a> {
             }
         }
 
-        // W1001: Unused variable bindings
+        // W1001: Unused variable bindings. A type can read a variable as the extent of a
+        // dimension, as `n` in `Tensor<f32, [n, n]>`.
+        for local in crate::syntax::locals::locals_that_types_name(func) {
+            self.used_vars.insert(local);
+        }
         for (var_name, var_span, local) in std::mem::take(&mut self.declared_vars) {
             let name_str: &str = var_name.as_ref();
             if !name_str.starts_with('_') && !self.used_vars.contains(&local) {

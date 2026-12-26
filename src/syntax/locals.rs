@@ -99,6 +99,13 @@ pub fn check_locals(f: &mut Function) {
     n.function_body(f);
 }
 
+/// The locals that the types written in the body of `f` name, as `n` in `Tensor<f32, [n, n]>`.
+pub fn locals_that_types_name(f: &mut Function) -> HashSet<LocalId> {
+    let mut n = Numbering::new(Mode::TypeUses, f);
+    n.function_body(f);
+    n.type_uses
+}
+
 /// Changes each use of `from` in `stmts` and `value` to a use of `to`.
 pub fn move_uses(stmts: &mut [Statement], value: Option<&mut Expr>, from: LocalId, to: LocalId) {
     let mut n = Numbering {
@@ -110,6 +117,8 @@ pub fn move_uses(stmts: &mut [Statement], value: Option<&mut Expr>, from: LocalI
         in_drop: false,
         renumbered: HashMap::new(),
         seen: HashSet::new(),
+        in_type: false,
+        type_uses: HashSet::new(),
     };
     n.stmts(stmts);
     if let Some(e) = value {
@@ -178,6 +187,8 @@ enum Mode {
     Check,
     /// Changes each use of one local to a use of another.
     Move { from: LocalId, to: LocalId },
+    /// Lists the locals that the types in a body name. Changes nothing.
+    TypeUses,
 }
 
 struct Numbering {
@@ -195,6 +206,10 @@ struct Numbering {
     renumbered: HashMap<LocalId, LocalId>,
     /// The IDs that the binders hold, in check mode.
     seen: HashSet<LocalId>,
+    /// The walk is in a type that the body writes.
+    in_type: bool,
+    /// The locals that a type in the body names, in `TypeUses` mode.
+    type_uses: HashSet<LocalId>,
 }
 
 impl Numbering {
@@ -208,6 +223,8 @@ impl Numbering {
             in_drop: false,
             renumbered: HashMap::new(),
             seen: HashSet::new(),
+            in_type: false,
+            type_uses: HashSet::new(),
         }
     }
 
@@ -256,7 +273,7 @@ impl Numbering {
             }
             (Mode::GiveNew, Some(id)) => id,
             // A binder only declares a name here.
-            (Mode::Move { .. }, _) => return,
+            (Mode::Move { .. } | Mode::TypeUses, _) => return,
             (Mode::Check, _) => {
                 let f = &self.function;
                 let id = slot.unwrap_or_else(|| panic!("`{name}` in `{f}` declares no local"));
@@ -344,7 +361,10 @@ impl Numbering {
                  {found:?}",
                 self.function
             ),
-            (Mode::GiveNew | Mode::Check | Mode::Move { .. }, _) => {}
+            (Mode::GiveNew | Mode::Check | Mode::Move { .. } | Mode::TypeUses, _) => {}
+        }
+        if let (Mode::TypeUses, true, Some(l)) = (&self.mode, self.in_type, *local) {
+            self.type_uses.insert(l);
         }
     }
 
@@ -444,7 +464,9 @@ impl Numbering {
             Type::Tensor(_, dims, _) => {
                 for d in dims {
                     if let Dim::Static(e) = d {
+                        let in_type = std::mem::replace(&mut self.in_type, true);
                         self.expr(e);
+                        self.in_type = in_type;
                     }
                 }
             }
