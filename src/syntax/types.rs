@@ -308,14 +308,21 @@ impl Placement {
     /// A placement written as a space, with the device it names.
     ///
     /// The caller supplies a provisional device where it cannot yet know the real one; `complete`
-    /// replaces it. Also the constructor for a placement read back from a `.vxlib`, where both
-    /// projections were serialized and neither needs deriving -- those are never re-completed,
-    /// since a metadata type does not pass through name resolution.
+    /// replaces it.
     pub fn in_space(space: MemorySpace, topology: Topology) -> Self {
+        Self::from_parts(topology, space, Written::Space)
+    }
+
+    /// A placement with both halves known, such as one read back from a `.vxlib`. `written` says
+    /// which half the source wrote: a memory names only device 0, so `GPU[1]` must stay a device.
+    pub fn from_parts(topology: Topology, space: MemorySpace, written: Written) -> Self {
         Self {
             topology,
             space,
-            stated: Stated::Space,
+            stated: match written {
+                Written::Device => Stated::Device,
+                Written::Space => Stated::Space,
+            },
             alignment: None,
         }
     }
@@ -1355,6 +1362,42 @@ impl Type {
         match self {
             Type::Pointer(inner, memory, false) if **inner == Type::Unknown => Some(memory),
             _ => None,
+        }
+    }
+
+    /// Fills in the derived half of every placement inside this type (see
+    /// [`Placement::complete`]).
+    pub fn complete_placements(
+        &mut self,
+        descriptors: &std::collections::HashMap<TopologyKind, crate::arch::TopologyDescriptor>,
+    ) {
+        match self {
+            Type::Tensor(_, _, Some(p)) => p.complete(descriptors),
+            Type::Pointer(inner, place, _) => {
+                if let Some(p) = place {
+                    p.complete(descriptors);
+                }
+                inner.complete_placements(descriptors);
+            }
+            Type::Ref(inner, _)
+            | Type::Borrow { inner, .. }
+            | Type::Verified(inner)
+            | Type::Distinct(inner)
+            | Type::DisjointRanges(inner)
+            | Type::Pinned(inner, _) => inner.complete_placements(descriptors),
+            Type::GenericInstance(base, args) => {
+                base.complete_placements(descriptors);
+                for a in args {
+                    a.complete_placements(descriptors);
+                }
+            }
+            Type::Function(params, ret, _) | Type::Closure(params, ret) => {
+                for p in params {
+                    p.complete_placements(descriptors);
+                }
+                ret.complete_placements(descriptors);
+            }
+            _ => {}
         }
     }
 
