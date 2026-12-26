@@ -5,15 +5,15 @@ extern "C" {
 
 }
 
-fn run_benchmark_128() -> i32 {
-  let mut a_host = unsafe { Tensor<f32, [128, 128]>::uninit() };
-  let mut b_host = unsafe { Tensor<f32, [128, 128]>::uninit() };
-  let mut bias_host = unsafe { Tensor<f32, [128, 128]>::uninit() };
-  let mut out_unfused_host = unsafe { Tensor<f32, [128, 128]>::uninit() };
-  let mut out_fused_host = unsafe { Tensor<f32, [128, 128]>::uninit() };
+fn run_benchmark<const N : i32>(unfused_name : *const i8, fused_name : *const i8) -> i32 {
+  let mut a_host = unsafe { Tensor<f32, [N, N]>::uninit() };
+  let mut b_host = unsafe { Tensor<f32, [N, N]>::uninit() };
+  let mut bias_host = unsafe { Tensor<f32, [N, N]>::uninit() };
+  let mut out_unfused_host = unsafe { Tensor<f32, [N, N]>::uninit() };
+  let mut out_fused_host = unsafe { Tensor<f32, [N, N]>::uninit() };
 
-  for i in 0..128 {
-    for j in 0..128 {
+  for i in 0..N {
+    for j in 0..N {
       let sum_idx = i + j;
       if sum_idx == 0 {
         a_host[i][j] = 1.0;
@@ -28,40 +28,40 @@ fn run_benchmark_128() -> i32 {
     }
   }
 
-  // Transfer to 128PU
+  // Transfer to NPU
   let a = transfer(a_host, Memory::NPU_HBM);
   let b = transfer(b_host, Memory::NPU_HBM);
   let bias = transfer(bias_host, Memory::NPU_HBM);
   let mut out_unfused = transfer(out_unfused_host, Memory::NPU_HBM);
   let mut out_fused = transfer(out_fused_host, Memory::NPU_HBM);
 
-  let mut temp_matmul = unsafe { Tensor<f32, [128, 128]>::uninit() };
-  let mut temp_bias = unsafe { Tensor<f32, [128, 128]>::uninit() };
+  let mut temp_matmul = unsafe { Tensor<f32, [N, N]>::uninit() };
+  let mut temp_bias = unsafe { Tensor<f32, [N, N]>::uninit() };
   let mut temp_matmul_npu = transfer(temp_matmul, Memory::NPU_HBM);
   let mut temp_bias_npu = transfer(temp_bias, Memory::NPU_HBM);
 
   unsafe {
     // Warmup Unfused immediately before benchmark
     spawn on(Topology::NPU[0]) {
-      for i in 0..128 {
-        for j in 0..128 {
+      for i in 0..N {
+        for j in 0..N {
           temp_matmul_npu[i][j] = 0.0;
-          for k in 0..128 {
+          for k in 0..N {
             temp_matmul_npu[i][j] += a[i][k] * b[k][j];
           }
         }
       }
     }
     spawn on(Topology::NPU[0]) {
-      for i in 0..128 {
-        for j in 0..128 {
+      for i in 0..N {
+        for j in 0..N {
           temp_bias_npu[i][j] = temp_matmul_npu[i][j] + bias[i][j];
         }
       }
     }
     spawn on(Topology::NPU[0]) {
-      for i in 0..128 {
-        for j in 0..128 {
+      for i in 0..N {
+        for j in 0..N {
           let val = temp_bias_npu[i][j];
           if val > 0.0 {
             out_unfused[i][j] = val;
@@ -76,25 +76,25 @@ fn run_benchmark_128() -> i32 {
     let t1 = Instant::now();
     for _iter in 0..10 {
       spawn on(Topology::NPU[0]) {
-        for i in 0..128 {
-          for j in 0..128 {
+        for i in 0..N {
+          for j in 0..N {
             temp_matmul_npu[i][j] = 0.0;
-            for k in 0..128 {
+            for k in 0..N {
               temp_matmul_npu[i][j] += a[i][k] * b[k][j];
             }
           }
         }
       }
       spawn on(Topology::NPU[0]) {
-        for i in 0..128 {
-          for j in 0..128 {
+        for i in 0..N {
+          for j in 0..N {
             temp_bias_npu[i][j] = temp_matmul_npu[i][j] + bias[i][j];
           }
         }
       }
       spawn on(Topology::NPU[0]) {
-        for i in 0..128 {
-          for j in 0..128 {
+        for i in 0..N {
+          for j in 0..N {
             let val = temp_bias_npu[i][j];
             if val > 0.0 {
               out_unfused[i][j] = val;
@@ -110,10 +110,10 @@ fn run_benchmark_128() -> i32 {
 
     // Warmup Fused immediately before benchmark
     spawn on(Topology::NPU[0]) {
-      for i in 0..128 {
-        for j in 0..128 {
+      for i in 0..N {
+        for j in 0..N {
           let mut sum = 0.0;
-          for k in 0..128 {
+          for k in 0..N {
             sum += a[i][k] * b[k][j];
           }
           sum += bias[i][j];
@@ -130,10 +130,10 @@ fn run_benchmark_128() -> i32 {
     let t3 = Instant::now();
     for _iter in 0..10 {
       spawn on(Topology::NPU[0]) {
-        for i in 0..128 {
-          for j in 0..128 {
+        for i in 0..N {
+          for j in 0..N {
             let mut sum = 0.0;
-            for k in 0..128 {
+            for k in 0..N {
               sum += a[i][k] * b[k][j];
             }
             sum += bias[i][j];
@@ -149,666 +149,18 @@ fn run_benchmark_128() -> i32 {
     let t4 = Instant::now();
     let time_fused = (t4 - t3).as_secs_f32();
 
-    bench_report("npu_fusion_128_unfused", "seconds", time_unfused);
-    bench_report("npu_fusion_128_fused", "seconds", time_fused);
+    bench_report(unfused_name, "seconds", time_unfused);
+    bench_report(fused_name, "seconds", time_fused);
     assert(time_fused <= time_unfused);
   }
 
   // Verification
   let out_unfused_res = transfer(out_unfused, Memory::CPU_DRAM);
   let out_fused_res = transfer(out_fused, Memory::CPU_DRAM);
-  for i in 0..128 {
-    for j in 0..128 {
+  for i in 0..N {
+    for j in 0..N {
       assert(out_unfused_res[i][j] == out_fused_res[i][j],
-      "Mismatch between fused and unfused 128PU results");
-    }
-  }
-
-  return 0;
-}
-
-fn run_benchmark_256() -> i32 {
-  let mut a_host = unsafe { Tensor<f32, [256, 256]>::uninit() };
-  let mut b_host = unsafe { Tensor<f32, [256, 256]>::uninit() };
-  let mut bias_host = unsafe { Tensor<f32, [256, 256]>::uninit() };
-  let mut out_unfused_host = unsafe { Tensor<f32, [256, 256]>::uninit() };
-  let mut out_fused_host = unsafe { Tensor<f32, [256, 256]>::uninit() };
-
-  for i in 0..256 {
-    for j in 0..256 {
-      let sum_idx = i + j;
-      if sum_idx == 0 {
-        a_host[i][j] = 1.0;
-        bias_host[i][j] = 0.0 - 150.0;
-      } else {
-        a_host[i][j] = 0.0 - 1.0;
-        bias_host[i][j] = 50.0;
-      }
-      b_host[i][j] = 1.0;
-      out_unfused_host[i][j] = 0.0;
-      out_fused_host[i][j] = 0.0;
-    }
-  }
-
-  // Transfer to 256PU
-  let a = transfer(a_host, Memory::NPU_HBM);
-  let b = transfer(b_host, Memory::NPU_HBM);
-  let bias = transfer(bias_host, Memory::NPU_HBM);
-  let mut out_unfused = transfer(out_unfused_host, Memory::NPU_HBM);
-  let mut out_fused = transfer(out_fused_host, Memory::NPU_HBM);
-
-  let mut temp_matmul = unsafe { Tensor<f32, [256, 256]>::uninit() };
-  let mut temp_bias = unsafe { Tensor<f32, [256, 256]>::uninit() };
-  let mut temp_matmul_npu = transfer(temp_matmul, Memory::NPU_HBM);
-  let mut temp_bias_npu = transfer(temp_bias, Memory::NPU_HBM);
-
-  unsafe {
-    // Warmup Unfused immediately before benchmark
-    spawn on(Topology::NPU[0]) {
-      for i in 0..256 {
-        for j in 0..256 {
-          temp_matmul_npu[i][j] = 0.0;
-          for k in 0..256 {
-            temp_matmul_npu[i][j] += a[i][k] * b[k][j];
-          }
-        }
-      }
-    }
-    spawn on(Topology::NPU[0]) {
-      for i in 0..256 {
-        for j in 0..256 {
-          temp_bias_npu[i][j] = temp_matmul_npu[i][j] + bias[i][j];
-        }
-      }
-    }
-    spawn on(Topology::NPU[0]) {
-      for i in 0..256 {
-        for j in 0..256 {
-          let val = temp_bias_npu[i][j];
-          if val > 0.0 {
-            out_unfused[i][j] = val;
-          } else {
-            out_unfused[i][j] = 0.0;
-          }
-        }
-      }
-    }
-
-    // Benchmark Unfused
-    let t1 = Instant::now();
-    for _iter in 0..10 {
-      spawn on(Topology::NPU[0]) {
-        for i in 0..256 {
-          for j in 0..256 {
-            temp_matmul_npu[i][j] = 0.0;
-            for k in 0..256 {
-              temp_matmul_npu[i][j] += a[i][k] * b[k][j];
-            }
-          }
-        }
-      }
-      spawn on(Topology::NPU[0]) {
-        for i in 0..256 {
-          for j in 0..256 {
-            temp_bias_npu[i][j] = temp_matmul_npu[i][j] + bias[i][j];
-          }
-        }
-      }
-      spawn on(Topology::NPU[0]) {
-        for i in 0..256 {
-          for j in 0..256 {
-            let val = temp_bias_npu[i][j];
-            if val > 0.0 {
-              out_unfused[i][j] = val;
-            } else {
-              out_unfused[i][j] = 0.0;
-            }
-          }
-        }
-      }
-    }
-    let t2 = Instant::now();
-    let time_unfused = (t2 - t1).as_secs_f32();
-
-    // Warmup Fused immediately before benchmark
-    spawn on(Topology::NPU[0]) {
-      for i in 0..256 {
-        for j in 0..256 {
-          let mut sum = 0.0;
-          for k in 0..256 {
-            sum += a[i][k] * b[k][j];
-          }
-          sum += bias[i][j];
-          if sum > 0.0 {
-            out_fused[i][j] = sum;
-          } else {
-            out_fused[i][j] = 0.0;
-          }
-        }
-      }
-    }
-
-    // Benchmark Fused
-    let t3 = Instant::now();
-    for _iter in 0..10 {
-      spawn on(Topology::NPU[0]) {
-        for i in 0..256 {
-          for j in 0..256 {
-            let mut sum = 0.0;
-            for k in 0..256 {
-              sum += a[i][k] * b[k][j];
-            }
-            sum += bias[i][j];
-            if sum > 0.0 {
-              out_fused[i][j] = sum;
-            } else {
-              out_fused[i][j] = 0.0;
-            }
-          }
-        }
-      }
-    }
-    let t4 = Instant::now();
-    let time_fused = (t4 - t3).as_secs_f32();
-
-    bench_report("npu_fusion_256_unfused", "seconds", time_unfused);
-    bench_report("npu_fusion_256_fused", "seconds", time_fused);
-    assert(time_fused <= time_unfused);
-  }
-
-  // Verification
-  let out_unfused_res = transfer(out_unfused, Memory::CPU_DRAM);
-  let out_fused_res = transfer(out_fused, Memory::CPU_DRAM);
-  for i in 0..256 {
-    for j in 0..256 {
-      assert(out_unfused_res[i][j] == out_fused_res[i][j],
-      "Mismatch between fused and unfused 256PU results");
-    }
-  }
-
-  return 0;
-}
-
-fn run_benchmark_512() -> i32 {
-  let mut a_host = unsafe { Tensor<f32, [512, 512]>::uninit() };
-  let mut b_host = unsafe { Tensor<f32, [512, 512]>::uninit() };
-  let mut bias_host = unsafe { Tensor<f32, [512, 512]>::uninit() };
-  let mut out_unfused_host = unsafe { Tensor<f32, [512, 512]>::uninit() };
-  let mut out_fused_host = unsafe { Tensor<f32, [512, 512]>::uninit() };
-
-  for i in 0..512 {
-    for j in 0..512 {
-      let sum_idx = i + j;
-      if sum_idx == 0 {
-        a_host[i][j] = 1.0;
-        bias_host[i][j] = 0.0 - 150.0;
-      } else {
-        a_host[i][j] = 0.0 - 1.0;
-        bias_host[i][j] = 50.0;
-      }
-      b_host[i][j] = 1.0;
-      out_unfused_host[i][j] = 0.0;
-      out_fused_host[i][j] = 0.0;
-    }
-  }
-
-  // Transfer to 512PU
-  let a = transfer(a_host, Memory::NPU_HBM);
-  let b = transfer(b_host, Memory::NPU_HBM);
-  let bias = transfer(bias_host, Memory::NPU_HBM);
-  let mut out_unfused = transfer(out_unfused_host, Memory::NPU_HBM);
-  let mut out_fused = transfer(out_fused_host, Memory::NPU_HBM);
-
-  let mut temp_matmul = unsafe { Tensor<f32, [512, 512]>::uninit() };
-  let mut temp_bias = unsafe { Tensor<f32, [512, 512]>::uninit() };
-  let mut temp_matmul_npu = transfer(temp_matmul, Memory::NPU_HBM);
-  let mut temp_bias_npu = transfer(temp_bias, Memory::NPU_HBM);
-
-  unsafe {
-    // Warmup Unfused immediately before benchmark
-    spawn on(Topology::NPU[0]) {
-      for i in 0..512 {
-        for j in 0..512 {
-          temp_matmul_npu[i][j] = 0.0;
-          for k in 0..512 {
-            temp_matmul_npu[i][j] += a[i][k] * b[k][j];
-          }
-        }
-      }
-    }
-    spawn on(Topology::NPU[0]) {
-      for i in 0..512 {
-        for j in 0..512 {
-          temp_bias_npu[i][j] = temp_matmul_npu[i][j] + bias[i][j];
-        }
-      }
-    }
-    spawn on(Topology::NPU[0]) {
-      for i in 0..512 {
-        for j in 0..512 {
-          let val = temp_bias_npu[i][j];
-          if val > 0.0 {
-            out_unfused[i][j] = val;
-          } else {
-            out_unfused[i][j] = 0.0;
-          }
-        }
-      }
-    }
-
-    // Benchmark Unfused
-    let t1 = Instant::now();
-    for _iter in 0..10 {
-      spawn on(Topology::NPU[0]) {
-        for i in 0..512 {
-          for j in 0..512 {
-            temp_matmul_npu[i][j] = 0.0;
-            for k in 0..512 {
-              temp_matmul_npu[i][j] += a[i][k] * b[k][j];
-            }
-          }
-        }
-      }
-      spawn on(Topology::NPU[0]) {
-        for i in 0..512 {
-          for j in 0..512 {
-            temp_bias_npu[i][j] = temp_matmul_npu[i][j] + bias[i][j];
-          }
-        }
-      }
-      spawn on(Topology::NPU[0]) {
-        for i in 0..512 {
-          for j in 0..512 {
-            let val = temp_bias_npu[i][j];
-            if val > 0.0 {
-              out_unfused[i][j] = val;
-            } else {
-              out_unfused[i][j] = 0.0;
-            }
-          }
-        }
-      }
-    }
-    let t2 = Instant::now();
-    let time_unfused = (t2 - t1).as_secs_f32();
-
-    // Warmup Fused immediately before benchmark
-    spawn on(Topology::NPU[0]) {
-      for i in 0..512 {
-        for j in 0..512 {
-          let mut sum = 0.0;
-          for k in 0..512 {
-            sum += a[i][k] * b[k][j];
-          }
-          sum += bias[i][j];
-          if sum > 0.0 {
-            out_fused[i][j] = sum;
-          } else {
-            out_fused[i][j] = 0.0;
-          }
-        }
-      }
-    }
-
-    // Benchmark Fused
-    let t3 = Instant::now();
-    for _iter in 0..10 {
-      spawn on(Topology::NPU[0]) {
-        for i in 0..512 {
-          for j in 0..512 {
-            let mut sum = 0.0;
-            for k in 0..512 {
-              sum += a[i][k] * b[k][j];
-            }
-            sum += bias[i][j];
-            if sum > 0.0 {
-              out_fused[i][j] = sum;
-            } else {
-              out_fused[i][j] = 0.0;
-            }
-          }
-        }
-      }
-    }
-    let t4 = Instant::now();
-    let time_fused = (t4 - t3).as_secs_f32();
-
-    bench_report("npu_fusion_512_unfused", "seconds", time_unfused);
-    bench_report("npu_fusion_512_fused", "seconds", time_fused);
-    assert(time_fused <= time_unfused);
-  }
-
-  // Verification
-  let out_unfused_res = transfer(out_unfused, Memory::CPU_DRAM);
-  let out_fused_res = transfer(out_fused, Memory::CPU_DRAM);
-  for i in 0..512 {
-    for j in 0..512 {
-      assert(out_unfused_res[i][j] == out_fused_res[i][j],
-      "Mismatch between fused and unfused 512PU results");
-    }
-  }
-
-  return 0;
-}
-
-fn run_benchmark_1024() -> i32 {
-  let mut a_host = unsafe { Tensor<f32, [1024, 1024]>::uninit() };
-  let mut b_host = unsafe { Tensor<f32, [1024, 1024]>::uninit() };
-  let mut bias_host = unsafe { Tensor<f32, [1024, 1024]>::uninit() };
-  let mut out_unfused_host = unsafe { Tensor<f32, [1024, 1024]>::uninit() };
-  let mut out_fused_host = unsafe { Tensor<f32, [1024, 1024]>::uninit() };
-
-  for i in 0..1024 {
-    for j in 0..1024 {
-      let sum_idx = i + j;
-      if sum_idx == 0 {
-        a_host[i][j] = 1.0;
-        bias_host[i][j] = 0.0 - 150.0;
-      } else {
-        a_host[i][j] = 0.0 - 1.0;
-        bias_host[i][j] = 50.0;
-      }
-      b_host[i][j] = 1.0;
-      out_unfused_host[i][j] = 0.0;
-      out_fused_host[i][j] = 0.0;
-    }
-  }
-
-  // Transfer to 1024PU
-  let a = transfer(a_host, Memory::NPU_HBM);
-  let b = transfer(b_host, Memory::NPU_HBM);
-  let bias = transfer(bias_host, Memory::NPU_HBM);
-  let mut out_unfused = transfer(out_unfused_host, Memory::NPU_HBM);
-  let mut out_fused = transfer(out_fused_host, Memory::NPU_HBM);
-
-  let mut temp_matmul = unsafe { Tensor<f32, [1024, 1024]>::uninit() };
-  let mut temp_bias = unsafe { Tensor<f32, [1024, 1024]>::uninit() };
-  let mut temp_matmul_npu = transfer(temp_matmul, Memory::NPU_HBM);
-  let mut temp_bias_npu = transfer(temp_bias, Memory::NPU_HBM);
-
-  unsafe {
-    // Warmup Unfused immediately before benchmark
-    spawn on(Topology::NPU[0]) {
-      for i in 0..1024 {
-        for j in 0..1024 {
-          temp_matmul_npu[i][j] = 0.0;
-          for k in 0..1024 {
-            temp_matmul_npu[i][j] += a[i][k] * b[k][j];
-          }
-        }
-      }
-    }
-    spawn on(Topology::NPU[0]) {
-      for i in 0..1024 {
-        for j in 0..1024 {
-          temp_bias_npu[i][j] = temp_matmul_npu[i][j] + bias[i][j];
-        }
-      }
-    }
-    spawn on(Topology::NPU[0]) {
-      for i in 0..1024 {
-        for j in 0..1024 {
-          let val = temp_bias_npu[i][j];
-          if val > 0.0 {
-            out_unfused[i][j] = val;
-          } else {
-            out_unfused[i][j] = 0.0;
-          }
-        }
-      }
-    }
-
-    // Benchmark Unfused
-    let t1 = Instant::now();
-    for _iter in 0..10 {
-      spawn on(Topology::NPU[0]) {
-        for i in 0..1024 {
-          for j in 0..1024 {
-            temp_matmul_npu[i][j] = 0.0;
-            for k in 0..1024 {
-              temp_matmul_npu[i][j] += a[i][k] * b[k][j];
-            }
-          }
-        }
-      }
-      spawn on(Topology::NPU[0]) {
-        for i in 0..1024 {
-          for j in 0..1024 {
-            temp_bias_npu[i][j] = temp_matmul_npu[i][j] + bias[i][j];
-          }
-        }
-      }
-      spawn on(Topology::NPU[0]) {
-        for i in 0..1024 {
-          for j in 0..1024 {
-            let val = temp_bias_npu[i][j];
-            if val > 0.0 {
-              out_unfused[i][j] = val;
-            } else {
-              out_unfused[i][j] = 0.0;
-            }
-          }
-        }
-      }
-    }
-    let t2 = Instant::now();
-    let time_unfused = (t2 - t1).as_secs_f32();
-
-    // Warmup Fused immediately before benchmark
-    spawn on(Topology::NPU[0]) {
-      for i in 0..1024 {
-        for j in 0..1024 {
-          let mut sum = 0.0;
-          for k in 0..1024 {
-            sum += a[i][k] * b[k][j];
-          }
-          sum += bias[i][j];
-          if sum > 0.0 {
-            out_fused[i][j] = sum;
-          } else {
-            out_fused[i][j] = 0.0;
-          }
-        }
-      }
-    }
-
-    // Benchmark Fused
-    let t3 = Instant::now();
-    for _iter in 0..10 {
-      spawn on(Topology::NPU[0]) {
-        for i in 0..1024 {
-          for j in 0..1024 {
-            let mut sum = 0.0;
-            for k in 0..1024 {
-              sum += a[i][k] * b[k][j];
-            }
-            sum += bias[i][j];
-            if sum > 0.0 {
-              out_fused[i][j] = sum;
-            } else {
-              out_fused[i][j] = 0.0;
-            }
-          }
-        }
-      }
-    }
-    let t4 = Instant::now();
-    let time_fused = (t4 - t3).as_secs_f32();
-
-    bench_report("npu_fusion_1024_unfused", "seconds", time_unfused);
-    bench_report("npu_fusion_1024_fused", "seconds", time_fused);
-    assert(time_fused <= time_unfused);
-  }
-
-  // Verification
-  let out_unfused_res = transfer(out_unfused, Memory::CPU_DRAM);
-  let out_fused_res = transfer(out_fused, Memory::CPU_DRAM);
-  for i in 0..1024 {
-    for j in 0..1024 {
-      assert(out_unfused_res[i][j] == out_fused_res[i][j],
-      "Mismatch between fused and unfused 1024PU results");
-    }
-  }
-
-  return 0;
-}
-
-fn run_benchmark_2048() -> i32 {
-  let mut a_host = unsafe { Tensor<f32, [2048, 2048]>::uninit() };
-  let mut b_host = unsafe { Tensor<f32, [2048, 2048]>::uninit() };
-  let mut bias_host = unsafe { Tensor<f32, [2048, 2048]>::uninit() };
-  let mut out_unfused_host = unsafe { Tensor<f32, [2048, 2048]>::uninit() };
-  let mut out_fused_host = unsafe { Tensor<f32, [2048, 2048]>::uninit() };
-
-  for i in 0..2048 {
-    for j in 0..2048 {
-      let sum_idx = i + j;
-      if sum_idx == 0 {
-        a_host[i][j] = 1.0;
-        bias_host[i][j] = 0.0 - 150.0;
-      } else {
-        a_host[i][j] = 0.0 - 1.0;
-        bias_host[i][j] = 50.0;
-      }
-      b_host[i][j] = 1.0;
-      out_unfused_host[i][j] = 0.0;
-      out_fused_host[i][j] = 0.0;
-    }
-  }
-
-  // Transfer to 2048PU
-  let a = transfer(a_host, Memory::NPU_HBM);
-  let b = transfer(b_host, Memory::NPU_HBM);
-  let bias = transfer(bias_host, Memory::NPU_HBM);
-  let mut out_unfused = transfer(out_unfused_host, Memory::NPU_HBM);
-  let mut out_fused = transfer(out_fused_host, Memory::NPU_HBM);
-
-  let mut temp_matmul = unsafe { Tensor<f32, [2048, 2048]>::uninit() };
-  let mut temp_bias = unsafe { Tensor<f32, [2048, 2048]>::uninit() };
-  let mut temp_matmul_npu = transfer(temp_matmul, Memory::NPU_HBM);
-  let mut temp_bias_npu = transfer(temp_bias, Memory::NPU_HBM);
-
-  unsafe {
-    // Warmup Unfused immediately before benchmark
-    spawn on(Topology::NPU[0]) {
-      for i in 0..2048 {
-        for j in 0..2048 {
-          temp_matmul_npu[i][j] = 0.0;
-          for k in 0..2048 {
-            temp_matmul_npu[i][j] += a[i][k] * b[k][j];
-          }
-        }
-      }
-    }
-    spawn on(Topology::NPU[0]) {
-      for i in 0..2048 {
-        for j in 0..2048 {
-          temp_bias_npu[i][j] = temp_matmul_npu[i][j] + bias[i][j];
-        }
-      }
-    }
-    spawn on(Topology::NPU[0]) {
-      for i in 0..2048 {
-        for j in 0..2048 {
-          let val = temp_bias_npu[i][j];
-          if val > 0.0 {
-            out_unfused[i][j] = val;
-          } else {
-            out_unfused[i][j] = 0.0;
-          }
-        }
-      }
-    }
-
-    // Benchmark Unfused
-    let t1 = Instant::now();
-    for _iter in 0..10 {
-      spawn on(Topology::NPU[0]) {
-        for i in 0..2048 {
-          for j in 0..2048 {
-            temp_matmul_npu[i][j] = 0.0;
-            for k in 0..2048 {
-              temp_matmul_npu[i][j] += a[i][k] * b[k][j];
-            }
-          }
-        }
-      }
-      spawn on(Topology::NPU[0]) {
-        for i in 0..2048 {
-          for j in 0..2048 {
-            temp_bias_npu[i][j] = temp_matmul_npu[i][j] + bias[i][j];
-          }
-        }
-      }
-      spawn on(Topology::NPU[0]) {
-        for i in 0..2048 {
-          for j in 0..2048 {
-            let val = temp_bias_npu[i][j];
-            if val > 0.0 {
-              out_unfused[i][j] = val;
-            } else {
-              out_unfused[i][j] = 0.0;
-            }
-          }
-        }
-      }
-    }
-    let t2 = Instant::now();
-    let time_unfused = (t2 - t1).as_secs_f32();
-
-    // Warmup Fused immediately before benchmark
-    spawn on(Topology::NPU[0]) {
-      for i in 0..2048 {
-        for j in 0..2048 {
-          let mut sum = 0.0;
-          for k in 0..2048 {
-            sum += a[i][k] * b[k][j];
-          }
-          sum += bias[i][j];
-          if sum > 0.0 {
-            out_fused[i][j] = sum;
-          } else {
-            out_fused[i][j] = 0.0;
-          }
-        }
-      }
-    }
-
-    // Benchmark Fused
-    let t3 = Instant::now();
-    for _iter in 0..10 {
-      spawn on(Topology::NPU[0]) {
-        for i in 0..2048 {
-          for j in 0..2048 {
-            let mut sum = 0.0;
-            for k in 0..2048 {
-              sum += a[i][k] * b[k][j];
-            }
-            sum += bias[i][j];
-            if sum > 0.0 {
-              out_fused[i][j] = sum;
-            } else {
-              out_fused[i][j] = 0.0;
-            }
-          }
-        }
-      }
-    }
-    let t4 = Instant::now();
-    let time_fused = (t4 - t3).as_secs_f32();
-
-    bench_report("npu_fusion_2048_unfused", "seconds", time_unfused);
-    bench_report("npu_fusion_2048_fused", "seconds", time_fused);
-    assert(time_fused <= time_unfused);
-  }
-
-  // Verification
-  let out_unfused_res = transfer(out_unfused, Memory::CPU_DRAM);
-  let out_fused_res = transfer(out_fused, Memory::CPU_DRAM);
-  for i in 0..2048 {
-    for j in 0..2048 {
-      assert(out_unfused_res[i][j] == out_fused_res[i][j],
-      "Mismatch between fused and unfused 2048PU results");
+        "Mismatch between fused and unfused NPU results");
     }
   }
 
@@ -816,10 +168,10 @@ fn run_benchmark_2048() -> i32 {
 }
 
 fn main() -> i32 {
-  run_benchmark_128();
-  run_benchmark_256();
-  run_benchmark_512();
-  run_benchmark_1024();
-  run_benchmark_2048();
+  run_benchmark<128>("npu_fusion_128_unfused", "npu_fusion_128_fused");
+  run_benchmark<256>("npu_fusion_256_unfused", "npu_fusion_256_fused");
+  run_benchmark<512>("npu_fusion_512_unfused", "npu_fusion_512_fused");
+  run_benchmark<1024>("npu_fusion_1024_unfused", "npu_fusion_1024_fused");
+  run_benchmark<2048>("npu_fusion_2048_unfused", "npu_fusion_2048_fused");
   return 0;
 }
