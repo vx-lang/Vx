@@ -215,13 +215,12 @@ fn a_variable_that_the_checker_added_gets_the_next_id() {
            return t + x;
          }",
     );
-    let first_new = f.locals.len();
-    give_new_ids(&mut f, first_new);
+    give_new_ids(&mut f);
     use LocalKind::*;
     assert_eq!(names(&f), [("x", Param), ("t", Let)]);
     // The use of `t` written before the `let` existed finds it now. The checker's use of the
-    // parameter keeps no ID: only the uses of a new variable get one.
-    assert_eq!(uses(&f), [("x".to_string(), None), u("t", 1), u("x", 0)]);
+    // parameter finds the parameter.
+    assert_eq!(uses(&f), [u("x", 0), u("t", 1), u("x", 0)]);
     check_locals(&mut f);
 }
 
@@ -258,7 +257,7 @@ fn the_flag_of_a_drop_gets_the_local_of_its_let() {
     };
     f.body.insert(0, Statement::LetDecl(flag));
     f.body.insert(1, Statement::Drop(drop));
-    give_new_ids(&mut f, first_new);
+    give_new_ids(&mut f);
     let Statement::Drop(d) = &f.body[1] else {
         panic!("the drop stays second");
     };
@@ -339,13 +338,12 @@ fn a_use_of_a_variable_that_the_checker_numbered_gets_its_id() {
          }",
     );
     // The checker gave the `let` an ID when it declared the variable.
-    let first_new = f.locals.len();
     let Statement::LetDecl(t) = &mut f.body[0] else {
         panic!("the first statement is the new `let`");
     };
     t.local = Some(add_local(&mut f.locals, "t", LocalKind::Let));
-    give_new_ids(&mut f, first_new);
-    assert_eq!(uses(&f), [("x".to_string(), None), u("t", 1)]);
+    give_new_ids(&mut f);
+    assert_eq!(uses(&f), [u("x", 0), u("t", 1)]);
     check_locals(&mut f);
 }
 
@@ -357,6 +355,61 @@ fn the_check_refuses_a_binder_with_no_id() {
            return x;
          }",
     );
+    // The use of the parameter holds its ID, so only the binder `t` has none.
+    let Statement::LetDecl(t) = &mut f.body[0] else {
+        panic!("the first statement is the new `let`");
+    };
+    let Expr::Identifier(x) = &mut t.expr else {
+        panic!("its value is `x`");
+    };
+    x.local = Some(LocalId(0));
+    check_locals(&mut f);
+}
+
+/// The checker writes a call `f()` with no ID for a function `f`, also where a `let f` is in
+/// scope. The call stays a call of the function.
+#[test]
+fn a_call_that_the_checker_wrote_stays_a_call_of_a_function() {
+    let mut f = numbered(
+        "fn f(x : i64) -> i64 {
+           let g = x;
+           return g;
+         }",
+    );
+    let call = Expr::FunctionCall(FunctionCallExpr::new(
+        "g".into(),
+        None,
+        Vec::new(),
+        Span::default(),
+    ));
+    f.body.insert(
+        1,
+        Statement::ExprStmt(ExprStmtStmt::new(call, true, Span::default())),
+    );
+    give_new_ids(&mut f);
+    let Statement::ExprStmt(s) = &f.body[1] else {
+        panic!("the call stays second");
+    };
+    let Expr::FunctionCall(c) = &s.expr else {
+        panic!("a call");
+    };
+    assert_eq!(c.local, None);
+}
+
+/// After the checker, each use of a variable holds an ID. A use of the parameter `x` with no ID
+/// stops the compiler.
+#[test]
+#[should_panic(expected = "names a local but holds no ID")]
+fn the_check_refuses_a_use_of_a_variable_with_no_id() {
+    let mut f = numbered(
+        "fn f(x : i64) -> i64 {
+           return x;
+         }",
+    );
+    let value = Expr::Identifier(IdentifierExpr::new("x".into(), Span::default()));
+    let mut t = LetDeclStmt::new("t".to_string(), false, None, value, Span::default());
+    t.local = Some(add_local(&mut f.locals, "t", LocalKind::Let));
+    f.body.insert(0, Statement::LetDecl(t));
     check_locals(&mut f);
 }
 
@@ -465,7 +518,6 @@ fn a_variable_of_the_caller_that_the_signature_names_is_a_local_of_the_body() {
            return n + m;
          }",
     );
-    let first_new = f.locals.len();
     let n = f.caller_dimension_local(&"n".into());
     f.caller_dimension_local(&"m".into());
     assert_eq!(
@@ -473,7 +525,7 @@ fn a_variable_of_the_caller_that_the_signature_names_is_a_local_of_the_body() {
         n,
         "one local for each name"
     );
-    give_new_ids(&mut f, first_new);
+    give_new_ids(&mut f);
     assert_eq!(uses(&f), [u("n", 2), u("m", 1)]);
     check_locals(&mut f);
 }
