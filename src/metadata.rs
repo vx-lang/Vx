@@ -115,7 +115,7 @@ pub fn read_interface_file(path: &Path) -> Result<Vec<u8>, String> {
 const VXLIB_MAGIC: &[u8; 4] = b"VXLB";
 /// Format tag folded into an FNV-1a stamp (`src/hash.rs`) written after the magic. A codec change
 /// bumps this string, so a stale artifact is *detected* (version mismatch on load) rather than misread.
-const VXLIB_FORMAT_TAG: &str = "vxlib-interface-v26";
+const VXLIB_FORMAT_TAG: &str = "vxlib-interface-v27";
 
 /// Append-only little-endian byte writer for the interface codec.
 struct Writer {
@@ -1189,6 +1189,14 @@ pub fn serialize_registry_interface_reporting(
         }
         match failed {
             None => {
+                match &sf.elements {
+                    Some(elements) => {
+                        rec.u64(1);
+                        rec.sym(&elements.data);
+                        rec.sym(&elements.len);
+                    }
+                    None => rec.u64(0),
+                }
                 sub.typeid(gid);
                 sub.buf.extend_from_slice(&rec.buf);
                 n += 1;
@@ -1488,6 +1496,43 @@ pub fn deserialize_registry_interface(bytes: &[u8]) -> Result<ImmutableGlobalReg
             fields.push((fname, fty));
             field_levels.push(crate::syntax::FieldLevel { read, write });
         }
+        let has_elements = r.u64()?;
+        let elements = match has_elements {
+            0 => None,
+            1 => {
+                let data = r.sym()?;
+                let len = r.sym()?;
+                Some(crate::syntax::StructElements { data, len })
+            }
+            other => {
+                return Err(format!(
+                    "vxlib: struct has an invalid elements attribute flag {other}"
+                ));
+            }
+        };
+        if let Some(ref elements) = elements {
+            if elements.data == elements.len {
+                return Err("vxlib: the elements attribute names one field twice".to_string());
+            }
+            if !fields.iter().any(|(name, _)| *name == elements.data) {
+                return Err(format!(
+                    "vxlib: the elements attribute names a missing field `{}`",
+                    elements.data
+                ));
+            }
+            if !fields.iter().any(|(name, _)| *name == elements.len) {
+                return Err(format!(
+                    "vxlib: the elements attribute names a missing field `{}`",
+                    elements.len
+                ));
+            }
+            if fields
+                .iter()
+                .any(|(name, _)| name.as_ref() == crate::syntax::StructElements::PATH)
+            {
+                return Err("vxlib: an annotated struct has a field named `elements`".to_string());
+            }
+        }
         structs.insert(
             gid,
             StructFields {
@@ -1495,6 +1540,7 @@ pub fn deserialize_registry_interface(bytes: &[u8]) -> Result<ImmutableGlobalReg
                 level,
                 fields,
                 field_levels,
+                elements,
             },
         );
     }
@@ -2125,6 +2171,48 @@ mod tests {
         assert_eq!(level("buf"), (Package, Private));
         assert_eq!(level("secret"), (Private, Private));
         assert_eq!(round.structs[&gid], reg.structs[&gid]);
+    }
+
+    /// The fields that name the elements of a struct come back with the struct, so an imported
+    /// type can still be indexed through the annotated pointer field.
+    #[test]
+    fn registry_interface_round_trips_elements() {
+        let m = parse_and_resolve(
+            "crate::m",
+            "#[elements(ptr, count)]\n\
+             pub struct Buf<T> {\n  ptr : *mut T,\n  count : i32,\n}\n",
+        );
+        let reg =
+            crate::pipeline::build_frozen_registry(std::slice::from_ref(&m)).expect("acyclic");
+        let round = deserialize_registry_interface(&serialize_registry_interface(&reg)).unwrap();
+        let mi: &dyn crate::registry::ModuleInterface = &round;
+        let gid = mi.resolve_unique_nominal(&Symbol::from("Buf")).unwrap();
+        let elements = round.structs[&gid]
+            .elements
+            .as_ref()
+            .expect("the elements attribute");
+        assert_eq!(elements.data.as_ref(), "ptr");
+        assert_eq!(elements.len.as_ref(), "count");
+        assert_eq!(round.structs[&gid], reg.structs[&gid]);
+    }
+
+    /// A broken interface cannot say that a missing field gives the elements.
+    #[test]
+    fn an_elements_attribute_that_names_a_missing_field_is_a_broken_interface() {
+        let m = parse_and_resolve(
+            "crate::m",
+            "pub struct Buf { data : *mut i32, len : i32 }\n",
+        );
+        let mut reg =
+            crate::pipeline::build_frozen_registry(std::slice::from_ref(&m)).expect("acyclic");
+        for fields in reg.structs.values_mut() {
+            fields.elements = Some(crate::syntax::StructElements {
+                data: "missing".into(),
+                len: "len".into(),
+            });
+        }
+        let err = deserialize_registry_interface(&serialize_registry_interface(&reg)).unwrap_err();
+        assert!(err.contains("names a missing field `missing`"), "{err}");
     }
 
     /// A field whose level to change is above its level to read it cannot come from source, so

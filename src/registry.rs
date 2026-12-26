@@ -110,6 +110,8 @@ pub struct StructFields {
     pub fields: Vec<(crate::symbol::Symbol, crate::syntax::Type)>,
     /// The level of each field, in the order of `fields`.
     pub field_levels: Vec<crate::syntax::FieldLevel>,
+    /// The fields that name the elements, when the type has `#[elements(data, len)]`.
+    pub elements: Option<crate::syntax::StructElements>,
 }
 
 impl StructFields {
@@ -1219,6 +1221,7 @@ mod tests {
                 })
                 .collect(),
             field_levels: vec![crate::syntax::FieldLevel::PUBLIC; field_names.len()],
+            elements: None,
         }
     }
 
@@ -1265,6 +1268,7 @@ mod tests {
                     },
                     fields: fields.into_iter().map(|f| (Symbol::from("f"), f)).collect(),
                     field_levels,
+                    elements: None,
                 },
             );
         };

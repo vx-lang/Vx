@@ -22,7 +22,20 @@ impl<'source> SourceFileView<'source> {
         self.find_macros(&significant);
         self.find_exclusions();
         if let Some(token) = self.tokens.iter().enumerate().find_map(|(index, token)| {
+            let starts_elements_attribute = matches!(token.token.kind, TokenType::Unknown('#'))
+                && significant
+                    .iter()
+                    .position(|&id| id == index)
+                    .and_then(|at| significant.get(at + 1..at + 3))
+                    .is_some_and(|next| {
+                        matches!(self.tokens[next[0]].token.kind, TokenType::LeftBracket)
+                            && matches!(
+                                &self.tokens[next[1]].token.kind,
+                                TokenType::Identifier(name) if *name == "elements"
+                            )
+                    });
             (matches!(token.token.kind, TokenType::Unknown(_))
+                && !starts_elements_attribute
                 && !self.is_excluded(&token.bytes)
                 && !self.is_opaque(TokenId(index)))
             .then_some(&token.token)

@@ -197,11 +197,30 @@ impl PartialEq for DeclPlace {
 
 impl Eq for DeclPlace {}
 
+/// The fields that name the elements of a struct: `#[elements(data, len)]`. The elements are
+/// `data[0..len]`, and the other fields of the struct are its header. Each index in that range
+/// names a different memory location.
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub struct StructElements {
+    /// The field that points to the elements.
+    pub data: Symbol,
+    /// The field that holds the number of elements.
+    pub len: Symbol,
+}
+
+impl StructElements {
+    /// The step in a place path that names the elements apart from the fields.
+    pub const PATH: &'static str = "elements";
+}
+
 #[derive(Debug, PartialEq, Clone)]
 pub struct StructDecl {
     pub name: Symbol,
     pub generics: Vec<GenericParam>,
     pub fields: Vec<(Symbol, Type)>,
+    /// The fields that give the elements, when the type names them with
+    /// `#[elements(data, len)]`. The elements are a place apart from the fields.
+    pub elements: Option<StructElements>,
     /// The `invariant` clauses, in which `self` is a value of the type. Only the module that
     /// declares a type with an invariant can change its fields.
     pub invariants: Vec<crate::syntax::Expr>,
