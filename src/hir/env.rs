@@ -2105,12 +2105,14 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Undo a move, because the variable has been given a value again.
-    pub fn unconsume(&mut self, name: &str) {
-        let Some(local) = self.local_of(name) else {
+    /// Undo a move of the variable that the use `id` names, because the variable has been given
+    /// a value again.
+    pub(crate) fn unconsume(&mut self, id: &IdentifierExpr) {
+        let name = id.name.as_ref();
+        let Some(local) = self.local_of_use(id) else {
             return;
         };
-        self.drops_note_move(name, true);
+        self.drops_note_move_of(name, local, true);
         // A whole new value: none of its fields is moved out any more.
         let prefix = format!("{name}.");
         retain_shared(&mut self.borrow.moved_vars, |(l, place)| {
@@ -2141,11 +2143,8 @@ impl<'a> TypeChecker<'a> {
         a
     }
 
-    /// Record whether the variable `name` now in scope was declared `mut`.
-    pub(crate) fn set_mutable(&mut self, name: &str, is_mut: bool) {
-        let Some(local) = self.local_of(name) else {
-            return;
-        };
+    /// Record whether the program declares the variable `local` with `mut`.
+    pub(crate) fn set_mutable(&mut self, local: crate::syntax::LocalId, is_mut: bool) {
         if is_mut != self.borrow.mutable_vars.contains(&local) {
             let set = Rc::make_mut(&mut self.borrow.mutable_vars);
             if is_mut {
@@ -2174,6 +2173,11 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Whether the program declares the variable `local` with `mut`.
+    pub(crate) fn is_mutable_local(&self, local: crate::syntax::LocalId) -> bool {
+        self.borrow.mutable_vars.contains(&local)
+    }
+
     /// Whether a `match` on a reference bound the variable of the use `id`. This finds the
     /// variable by its ID.
     pub(crate) fn is_bound_behind_ref(&self, id: &IdentifierExpr) -> bool {
@@ -2189,12 +2193,8 @@ impl<'a> TypeChecker<'a> {
             .rposition(|scope| scope.contains_key(name))
     }
 
-    /// Records the parameter `name` of the function or closure whose scope is open now. The
-    /// scope declares it first.
-    pub(crate) fn record_param(&mut self, name: crate::symbol::Symbol, ty: Type) {
-        let local = self
-            .local_of(&name)
-            .expect("a parameter is declared before it is recorded");
+    /// Records the parameter `local` of the function or closure whose scope is open now.
+    pub(crate) fn record_param(&mut self, local: crate::syntax::LocalId, ty: Type) {
         self.borrow.current_params.insert(local, ty);
     }
 
@@ -2202,6 +2202,12 @@ impl<'a> TypeChecker<'a> {
     /// variable, also one that hides a parameter.
     pub(crate) fn current_param(&self, name: &str) -> Option<&Type> {
         self.borrow.current_params.get(&self.local_of(name)?)
+    }
+
+    /// The type of the parameter that the use `id` names. `None` when `id` names a local
+    /// variable. This finds the variable by its ID.
+    pub(crate) fn current_param_use(&self, id: &IdentifierExpr) -> Option<&Type> {
+        self.borrow.current_params.get(&self.local_of_use(id)?)
     }
 
     /// Where the reference in the variable that `name` names here points. A reference
@@ -2233,11 +2239,18 @@ impl<'a> TypeChecker<'a> {
         name: &crate::symbol::Symbol,
         provenance: Option<RefProvenance>,
     ) {
-        // An assignment to an undeclared name, or a `match` arm whose variant could not bind
-        // its payload names, reaches this with a name in no scope.
-        let Some(local) = self.local_of(name) else {
-            return;
-        };
+        // An assignment to an undeclared name reaches this with a name in no scope.
+        if let Some(local) = self.local_of(name) {
+            self.set_ref_provenance_of(local, provenance);
+        }
+    }
+
+    /// Sets where the reference in the variable `local` points. `None` forgets it.
+    pub(crate) fn set_ref_provenance_of(
+        &mut self,
+        local: crate::syntax::LocalId,
+        provenance: Option<RefProvenance>,
+    ) {
         match provenance {
             Some(p) => self.borrow.ref_provenance.insert(local, p),
             None => self.borrow.ref_provenance.remove(&local),
@@ -2257,11 +2270,19 @@ impl<'a> TypeChecker<'a> {
         name: &crate::symbol::Symbol,
         target: Option<RefProvenance>,
     ) {
-        // An assignment or `&mut` call argument naming an undeclared variable, or a `match` arm
-        // whose variant could not bind its payload names, reaches this with a name in no scope.
-        let Some(local) = self.local_of(name) else {
-            return;
-        };
+        // An assignment or `&mut` call argument naming an undeclared variable reaches this with
+        // a name in no scope.
+        if let Some(local) = self.local_of(name) {
+            self.set_store_target_of(local, target);
+        }
+    }
+
+    /// Sets where a write through the variable `local` lands. `None` forgets it.
+    pub(crate) fn set_store_target_of(
+        &mut self,
+        local: crate::syntax::LocalId,
+        target: Option<RefProvenance>,
+    ) {
         match target {
             Some(t) => self.borrow.store_targets.insert(local, t),
             None => self.borrow.store_targets.remove(&local),
@@ -2280,16 +2301,13 @@ impl<'a> TypeChecker<'a> {
         self.foreign_view_provenance(name).is_some()
     }
 
-    /// Records whether the variable `name` of this scope is a view of memory from a raw pointer,
-    /// and where that pointer points.
+    /// Records whether the variable `local` is a view of memory from a raw pointer, and where
+    /// that pointer points.
     pub(crate) fn set_foreign_view(
         &mut self,
-        name: &crate::symbol::Symbol,
+        local: crate::syntax::LocalId,
         view: Option<Option<RefProvenance>>,
     ) {
-        let local = self
-            .local_of(name)
-            .expect("a `let` binds its variable before recording its foreign view");
         match view {
             Some(provenance) => self.borrow.foreign_views.insert(local, provenance),
             None => self.borrow.foreign_views.remove(&local),
@@ -2384,6 +2402,12 @@ impl<'a> TypeChecker<'a> {
     pub fn is_moved(&self, name: &str) -> bool {
         self.local_of(name)
             .is_some_and(|local| (self.borrow.moved_vars).contains(&(local, name.to_string())))
+    }
+
+    /// Whether the variable that the use `id` names is moved. This finds the variable by its ID.
+    pub(crate) fn is_moved_use(&self, id: &IdentifierExpr) -> bool {
+        self.local_of_use(id)
+            .is_some_and(|local| (self.borrow.moved_vars).contains(&(local, id.name.to_string())))
     }
 
     pub fn lookup(&self, name: &str) -> Option<&(Type, Topology)> {
@@ -3253,8 +3277,8 @@ impl<'a> TypeChecker<'a> {
             self.insert_local(name.to_string(), ty.clone(), local);
             // A token that the caller passes must be waited by the function.
             self.note_token_let(name, func.span);
-            self.record_param(name.clone(), ty.clone());
-            self.set_mutable(name.as_ref(), func.mut_params.contains(name));
+            self.record_param(local, ty.clone());
+            self.set_mutable(local, func.mut_params.contains(name));
         }
         self.declare_extent_names(func);
         // A variable that the checker adds to the body gets its ID from this list.

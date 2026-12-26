@@ -1897,7 +1897,7 @@ impl<'a> TypeChecker<'a> {
                         // A call uses up a closure that runs once.
                         let once = self.mono.closures_that_run_once.get(&struct_name).cloned();
                         if let (Some(moved), false) = (once, self.speculating) {
-                            if self.is_moved(&resolved_name) {
+                            if self.is_moved_use(&callee_var) {
                                 self.errors.error_with_code(
                                     crate::diagnostic::DiagnosticCode::E4001,
                                     format!(

@@ -1277,7 +1277,7 @@ impl<'a> TypeChecker<'a> {
         } else {
             self.borrow.const_views.remove(name);
         }
-        self.set_foreign_view(name, foreign_view_provenance);
+        self.set_foreign_view(declared, foreign_view_provenance);
         if foreign_view_provenance.is_none() && !self.speculating {
             self.drops_note_owner(name.as_ref(), declared, &binding_ty, *_is_mut);
         }
@@ -1301,8 +1301,8 @@ impl<'a> TypeChecker<'a> {
                     self.report_block_escape(name.as_ref(), depth, span);
                 }
             }
-            self.set_binding_ref_provenance(name, provenance);
-            self.set_binding_store_target(name, store_target);
+            self.set_ref_provenance_of(declared, provenance);
+            self.set_store_target_of(declared, store_target);
         }
         self.note_reference_to_a_broadcast(name.as_ref(), expr, &binding_ty);
         // A `&mut` bound before this line points at the earlier variable of this name.
@@ -1314,7 +1314,7 @@ impl<'a> TypeChecker<'a> {
 
         // A variable that this one hides keeps its pointer facts. A fact about this local can stay
         // from an earlier check of a loop body, so it ends here, after the value read the facts.
-        self.set_mutable(name.as_ref(), *_is_mut);
+        self.set_mutable(declared, *_is_mut);
         let pointer = self.pointer_value_for(name.as_ref(), expr);
         let var = crate::hir::prover::Var {
             name: name.clone(),
@@ -3042,7 +3042,7 @@ impl<'a> TypeChecker<'a> {
             let base = match place {
                 Expr::Identifier(id) => {
                     return through_shared
-                        && self.current_param(&id.name).is_some()
+                        && self.current_param_use(id).is_some()
                         && !self.is_mutable_use(id);
                 }
                 Expr::MemberAccess(m) => &*m.base,
@@ -3462,7 +3462,7 @@ impl<'a> TypeChecker<'a> {
             if let Expr::Identifier(id) = lhs {
                 owner_before = self.drops_owner_state(id.name.as_ref());
                 holds_its_buffer = self.holds_its_buffer(id.name.as_ref());
-                self.unconsume(id.name.as_ref());
+                self.unconsume(id);
             }
             // `p.a = v` after `p.a` was moved out gives the field a value again.
             if let Expr::MemberAccess(_) = lhs {
@@ -3719,7 +3719,7 @@ impl<'a> TypeChecker<'a> {
             if let Expr::Identifier(id) = lhs {
                 in_place = holds_its_buffer && self.writes_in_place(id.name.as_ref(), rhs);
                 self.drops_note_assign(id.name.as_ref(), owner_before, id.span.line, in_place);
-                self.unconsume(id.name.as_ref());
+                self.unconsume(id);
                 self.remove_view(id.name.as_ref());
                 self.note_reference_to_a_broadcast(id.name.as_ref(), rhs, &lhs_ty);
                 if !self.speculating {
@@ -6907,7 +6907,7 @@ mod proof_cache_tests {
             checker.push_scope();
             let x = checker.new_local("x", crate::syntax::LocalKind::Param);
             checker.insert_local("x".into(), Type::Scalar(ElementType::U8), x);
-            checker.record_param("x".into(), Type::Scalar(ElementType::U8));
+            checker.record_param(x, Type::Scalar(ElementType::U8));
             let fact = Expr::RelationalOp(RelationalOpExpr::new(
                 Box::new(condition("x")),
                 RelationalOp::Ge,
@@ -7622,10 +7622,12 @@ fn main() -> i32 { return f(9); }";
             crate::session::GlobalSession::new(1),
         ));
         let (mut checker, first, second, _) = a_checker_with_a_hidden_n(&env, &mut worker);
-        Rc::make_mut(&mut checker.borrow.mutable_vars).insert(first);
-        checker.set_mutable("n", false);
+        checker.set_mutable(first, true);
+        checker.set_mutable(second, false);
         assert!(checker.is_mutable_use(&use_of("n", Some(first))));
+        assert!(checker.is_mutable_local(first));
         assert!(!checker.is_mutable_use(&use_of("n", Some(second))));
+        assert!(!checker.is_mutable_local(second));
         assert!(!checker.is_mutable("n"));
     }
 
@@ -7675,11 +7677,19 @@ fn main() -> i32 { return f(9); }";
             .moved_vars
             .contains(&(first, "n".to_string())));
         assert!(!checker.is_moved("n"));
+        let first_use = use_of("n", Some(first));
+        assert!(checker.is_moved_use(&first_use));
+        assert!(!checker.is_moved_use(&use_of("n", Some(second))));
         // A second check of a binder, as in a loop body, starts its variable with no moves.
         checker.mark_used_keep_drop("n");
         assert!(checker.is_moved("n"));
         checker.insert_local("n".into(), i32_ty, second);
         assert!(!checker.is_moved("n"));
+        // A new value for the hidden `n` ends only its own move.
+        checker.mark_used_keep_drop("n");
+        checker.unconsume(&first_use);
+        assert!(!checker.is_moved_use(&first_use));
+        assert!(checker.is_moved("n"));
     }
 
     /// A parameter `p`, and `let p = ..;` in the same scope that hides it. The name finds the
@@ -7693,21 +7703,25 @@ fn main() -> i32 { return f(9); }";
         ));
         let mut checker = TypeChecker::new(&env, &mut worker);
         let i32_ty = Type::Scalar(ElementType::I32);
-        let p: crate::symbol::Symbol = "p".into();
-        let set_all = |checker: &mut TypeChecker<'_>| {
-            checker.set_binding_ref_provenance(&p, Some(RefProvenance::External));
-            checker.set_binding_store_target(&p, Some(RefProvenance::External));
-            checker.set_foreign_view(&p, Some(None));
+        let set_all = |checker: &mut TypeChecker<'_>, local| {
+            checker.set_ref_provenance_of(local, Some(RefProvenance::External));
+            checker.set_store_target_of(local, Some(RefProvenance::External));
+            checker.set_foreign_view(local, Some(None));
         };
         checker.push_scope();
         let param = checker.new_local("p", crate::syntax::LocalKind::Param);
         checker.insert_local("p".into(), i32_ty.clone(), param);
-        checker.record_param(p.clone(), i32_ty.clone());
-        set_all(&mut checker);
+        checker.record_param(param, i32_ty.clone());
+        set_all(&mut checker, param);
         assert_eq!(checker.current_param("p"), Some(&i32_ty));
         let later = checker.new_local("p", crate::syntax::LocalKind::Let);
         checker.insert_local("p".into(), i32_ty.clone(), later);
         assert_eq!(checker.current_param("p"), None);
+        assert_eq!(
+            checker.current_param_use(&use_of("p", Some(param))),
+            Some(&i32_ty)
+        );
+        assert_eq!(checker.current_param_use(&use_of("p", Some(later))), None);
         assert_eq!(checker.binding_ref_provenance("p"), None);
         assert_eq!(checker.binding_store_target("p"), None);
         assert!(!checker.is_foreign_view_var("p"));
@@ -7717,7 +7731,7 @@ fn main() -> i32 { return f(9); }";
         assert!(b.store_targets.contains_key(&param));
         assert!(b.foreign_views.contains_key(&param));
         // A second check of a binder, as in a loop body, starts its variable with no entries.
-        set_all(&mut checker);
+        set_all(&mut checker, later);
         assert!(checker.is_foreign_view_var("p"));
         checker.insert_local("p".into(), i32_ty, later);
         assert_eq!(checker.binding_ref_provenance("p"), None);
