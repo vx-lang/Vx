@@ -2071,7 +2071,13 @@ impl<'r> Lowerer<'r> {
                         }
 
                         if let Expr::Range(range) = &*ix.index {
-                            return self.lower_tensor_range(base.reg, elem, shape, range);
+                            return self.lower_tensor_range(
+                                base.reg,
+                                elem,
+                                shape,
+                                range,
+                                ix.proved_in_range,
+                            );
                         }
 
                         let index = self.lower_expr(&ix.index)?;
@@ -2082,14 +2088,16 @@ impl<'r> Lowerer<'r> {
                         }
                         let reduced: Vec<String> = shape[1..].to_vec();
                         // docs/lane_reductions.md: a read of an element of this lane alone.
+                        let proved =
+                            u64::from(ix.proved_in_range) * crate::bytecode::TENSOR_BOUNDS_CHECKED;
                         let (result_ty, imm) = if reduced.is_empty() {
-                            (LoweredTy::Scalar(elem), self.lane_own(ix))
+                            (LoweredTy::Scalar(elem), self.lane_own(ix) | proved)
                         } else {
                             let ty = LoweredTy::Tensor {
                                 elem,
                                 shape: reduced,
                             };
-                            (ty, 0)
+                            (ty, proved)
                         };
                         Ok(self.emit_typed(
                             Opcode::TensorIndex,
@@ -7942,6 +7950,7 @@ impl<'r> Lowerer<'r> {
         elem: ElementType,
         mut shape: Vec<String>,
         range: &crate::syntax::expr::RangeExpr,
+        proved: bool,
     ) -> Lowered<Val> {
         let start = self.lower_expr(&range.start)?;
         let rows = match range.literal_ends() {
@@ -7964,12 +7973,14 @@ impl<'r> Lowerer<'r> {
         if let Some(rows) = &rows {
             self.emit_effect(Opcode::Arg, rows.reg, Register(0), 0);
         }
+        let imm =
+            rows.is_some() as u64 | u64::from(proved) * crate::bytecode::TENSOR_BOUNDS_CHECKED;
         Ok(self.emit_typed(
             Opcode::TensorRange,
             base,
             start.reg,
             LoweredTy::Tensor { elem, shape },
-            rows.is_some().into(),
+            imm,
         ))
     }
 
@@ -8019,7 +8030,7 @@ impl<'r> Lowerer<'r> {
         }
         // `q[1..3] = w` writes `w` into the rows of the range.
         if let Expr::Range(range) = &*ix.index {
-            return self.lower_tensor_range(base.reg, elem, shape, range);
+            return self.lower_tensor_range(base.reg, elem, shape, range, ix.proved_in_range);
         }
         let index = self.lower_expr(&ix.index)?;
         if !matches!(index.ty, LoweredTy::Scalar(_)) {
@@ -8028,6 +8039,7 @@ impl<'r> Lowerer<'r> {
             }); // the index must be a scalar
         }
         let reduced: Vec<String> = shape[1..].to_vec();
+        let proved = u64::from(ix.proved_in_range) * crate::bytecode::TENSOR_BOUNDS_CHECKED;
         if reduced.is_empty() {
             // A scalar element place: the final index, marked `imm = 1` so codegen stores into the
             // element rather than loading it (`q[i][j] = <scalar>`).
@@ -8036,7 +8048,7 @@ impl<'r> Lowerer<'r> {
                 base.reg,
                 index.reg,
                 LoweredTy::Scalar(elem),
-                1,
+                1 | proved,
             ))
         } else {
             // A row/sub-view place: an addressable sub-view, same shape as the read form
@@ -8049,7 +8061,7 @@ impl<'r> Lowerer<'r> {
                     elem,
                     shape: reduced,
                 },
-                0,
+                proved,
             ))
         }
     }
@@ -8922,7 +8934,7 @@ impl<'r> Lowerer<'r> {
                         index.operand1,
                         index.operand2,
                         place.ty.clone(),
-                        0,
+                        index.imm & crate::bytecode::TENSOR_BOUNDS_CHECKED,
                     )
                 } else {
                     self.lower_expr(&a.lhs)?

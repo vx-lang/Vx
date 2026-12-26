@@ -1824,6 +1824,7 @@ pub fn substitute_names(
             base: sub(&i.base),
             index: sub(&i.index),
             span: i.span,
+            proved_in_range: i.proved_in_range,
         }),
         Expr::AsCast(c) => Expr::AsCast(AsCastExpr {
             expr: sub(&c.expr),

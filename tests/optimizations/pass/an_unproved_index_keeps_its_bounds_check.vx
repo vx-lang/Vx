@@ -1,0 +1,33 @@
+//===- an_unproved_index_keeps_its_bounds_check.vx -------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Without facts that show the indices in range, `-fbounds-checks` keeps the run-time
+// checks on both code generators.
+//
+// RUN: vxc %s -fbounds-checks --action emit-llvm 2>&1 | FileCheck %s --check-prefix=FLAT
+// RUN: vxc %s -fbounds-checks --legacy-codegen --action emit-llvm 2>&1 | FileCheck %s --check-prefix=LEGACY
+//
+// FLAT-LABEL: llvm.func {{.*}}@unproved_indices(
+// FLAT: llvm.call @abort
+// LEGACY-LABEL: llvm.func {{.*}}@unproved_indices(
+// LEGACY: llvm.call @abort
+
+pub fn unproved_indices(
+  t : &Tensor<i32, [8, 4]>,
+  w : &mut Tensor<i32, [8]>,
+  i : i32,
+  j : i32
+) -> i32 {
+  let row = t[i];
+  w[j] = t[i][j];
+  w[j] += 1;
+  return row[j] + w[j];
+}
+
+fn main() -> i32 {
+  return 0;
+}

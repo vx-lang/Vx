@@ -15,6 +15,19 @@ use melior::ir::{
     Attribute, AttributeLike, Identifier, Region, Type, Value,
 };
 
+/// Whether the checker proved every index in an `IndexAccessExpr` chain in range.
+pub(super) fn index_chain_proved(mut ix: &syntax::IndexAccessExpr) -> bool {
+    loop {
+        if !ix.proved_in_range {
+            return false;
+        }
+        match ix.base.as_ref() {
+            syntax::Expr::IndexAccess(next) => ix = next,
+            _ => return true,
+        }
+    }
+}
+
 /// The type of `local`, when it is a local with a known type.
 fn ast_type_of_local<'g>(
     gen: &'g MeliorGenerator<'_>,
@@ -937,6 +950,7 @@ impl<'c> LowerToMelior<'c> for syntax::IndexAccessExpr {
 
         let base_memref = base_ty;
         let is_ptr = base_ty.is_llvm_pointer_type();
+        let checked = gen.bounds_checks && index_chain_proved(self);
 
         // A lane of a vector, `v[2]`. The checker made sure that the index is a number below the
         // lane count, so it is the static position of a `vector.extract`.
@@ -1126,7 +1140,7 @@ impl<'c> LowerToMelior<'c> for syntax::IndexAccessExpr {
                 // With `-fbounds-checks`, each index must be less than its extent. The check comes
                 // before the offset `idx_m * stride_m`, which can wrap to the offset of another
                 // row. It compares without a sign, so a negative index fails too.
-                if gen.bounds_checks {
+                if gen.bounds_checks && !checked {
                     for (m, idx) in indices.iter().enumerate() {
                         let axis = constant(&block, m as i64)?;
                         let extent: Value = block
@@ -1231,35 +1245,42 @@ impl<'c> LowerToMelior<'c> for syntax::IndexAccessExpr {
                 let mut operands = vec![base_val, offset_val];
                 operands.extend(&dynamic_sizes);
                 operands.extend(&dynamic_strides);
+                let mut attrs: Vec<(Identifier, Attribute)> = vec![
+                    (
+                        Identifier::new(gen.context, "operandSegmentSizes"),
+                        DenseI32ArrayAttribute::new(
+                            gen.context,
+                            &[
+                                1,
+                                1,
+                                dynamic_sizes.len() as i32,
+                                dynamic_strides.len() as i32,
+                            ],
+                        )
+                        .into(),
+                    ),
+                    (
+                        Identifier::new(gen.context, "static_offsets"),
+                        DenseI64ArrayAttribute::new(gen.context, &[dynamic]).into(),
+                    ),
+                    (
+                        Identifier::new(gen.context, "static_sizes"),
+                        DenseI64ArrayAttribute::new(gen.context, &static_sizes).into(),
+                    ),
+                    (
+                        Identifier::new(gen.context, "static_strides"),
+                        DenseI64ArrayAttribute::new(gen.context, &static_strides).into(),
+                    ),
+                ];
+                if checked {
+                    attrs.push((
+                        Identifier::new(gen.context, "vx.bounds_checked"),
+                        Attribute::unit(gen.context),
+                    ));
+                }
                 let reinterp = OperationBuilder::new("memref.reinterpret_cast", gen.loc())
                     .add_operands(&operands)
-                    .add_attributes(&[
-                        (
-                            Identifier::new(gen.context, "operandSegmentSizes"),
-                            DenseI32ArrayAttribute::new(
-                                gen.context,
-                                &[
-                                    1,
-                                    1,
-                                    dynamic_sizes.len() as i32,
-                                    dynamic_strides.len() as i32,
-                                ],
-                            )
-                            .into(),
-                        ),
-                        (
-                            Identifier::new(gen.context, "static_offsets"),
-                            DenseI64ArrayAttribute::new(gen.context, &[dynamic]).into(),
-                        ),
-                        (
-                            Identifier::new(gen.context, "static_sizes"),
-                            DenseI64ArrayAttribute::new(gen.context, &static_sizes).into(),
-                        ),
-                        (
-                            Identifier::new(gen.context, "static_strides"),
-                            DenseI64ArrayAttribute::new(gen.context, &static_strides).into(),
-                        ),
-                    ])
+                    .add_attributes(&attrs)
                     .add_results(&[result_ty])
                     .build()?;
                 let r = block.append_operation(reinterp).result(0)?.into();
@@ -1267,9 +1288,16 @@ impl<'c> LowerToMelior<'c> for syntax::IndexAccessExpr {
             }
 
             // docs/lane_reductions.md: a read of an element of this lane alone.
+            let mut attrs = super::across::lane_own_attrs(gen, self);
+            if checked {
+                attrs.push((
+                    Identifier::new(gen.context, "vx.bounds_checked"),
+                    Attribute::unit(gen.context),
+                ));
+            }
             let mut load_builder = OperationBuilder::new("memref.load", gen.loc())
                 .add_operands(&[base_val])
-                .add_attributes(&super::across::lane_own_attrs(gen, self));
+                .add_attributes(&attrs);
 
             for idx in indices {
                 load_builder = load_builder.add_operands(&[idx]);

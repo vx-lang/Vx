@@ -1,0 +1,27 @@
+//===- an_unproved_range_keeps_its_bounds_check.vx -------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Without facts that show a range's ends in range, `-fbounds-checks` keeps its run-time
+// check. The legacy code generator does not accept range indices.
+//
+// REQUIRES: flat-codegen
+// RUN: vxc %s -fbounds-checks --action emit-llvm 2>&1 | FileCheck %s
+//
+// CHECK-LABEL: llvm.func {{.*}}@unproved_range(
+// CHECK: llvm.call @abort
+
+pub fn unproved_range(
+  t : &Tensor<i32, [8, 4]>,
+  a : i32
+) -> i32 {
+  let r = t[a..8];
+  return r.extent(0);
+}
+
+fn main() -> i32 {
+  return 0;
+}

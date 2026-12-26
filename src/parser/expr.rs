@@ -1936,6 +1936,7 @@ impl<'a> Parser<'a> {
                     base: Box::new(expr),
                     index: Box::new(index),
                     span: ix_span,
+                    proved_in_range: false,
                 });
             } else if self.check(&TokenType::Question) {
                 expr = self.wrap_try(expr);

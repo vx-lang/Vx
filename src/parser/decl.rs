@@ -3466,6 +3466,7 @@ fn distributed_matmul(a: Ref<Tensor<f32, [?, ?]>, Memory::CPU_DRAM>, b: Ref<Tens
                 base: arr,
                 index: idx,
                 span: _,
+                proved_in_range: _,
             }) = lhs
             {
                 if let Expr::Identifier(id) = &**arr {

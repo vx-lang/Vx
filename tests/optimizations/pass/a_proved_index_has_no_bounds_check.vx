@@ -1,0 +1,38 @@
+//===- a_proved_index_has_no_bounds_check.vx -------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// With `-fbounds-checks`, an index the checker's prover shows in range needs no run-time
+// check. This function proves reads, stores, compound assignments, a row view, and an index
+// inside an if from facts the checker knows. Neither code generator emits a bounds abort.
+//
+// RUN: vxc %s -fbounds-checks --action emit-llvm 2>&1 | FileCheck %s --check-prefix=FLAT
+// RUN: vxc %s -fbounds-checks --legacy-codegen --action emit-llvm 2>&1 | FileCheck %s --check-prefix=LEGACY
+//
+// FLAT-LABEL: llvm.func {{.*}}@proved_indices(
+// FLAT-NOT: llvm.call @abort
+// LEGACY-LABEL: llvm.func {{.*}}@proved_indices(
+// LEGACY-NOT: llvm.call @abort
+
+pub fn proved_indices(
+  t : &Tensor<i32, [8, 4]>,
+  w : &mut Tensor<i32, [8]>,
+  i : i32,
+  j : i32
+) -> i32 requires 0 <= i && i < 8 && 0 <= j && j < 4 {
+  let row = t[i];
+  w[j] = t[i][j];
+  w[j] += 1;
+  let total = row[j] + w[j];
+  if i >= 0 && i < 8 {
+    w[i] = i;
+  }
+  return total;
+}
+
+fn main() -> i32 {
+  return 0;
+}

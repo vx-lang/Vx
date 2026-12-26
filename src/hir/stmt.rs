@@ -3915,6 +3915,7 @@ impl<'a> TypeChecker<'a> {
                 base,
                 index,
                 span: _,
+                ..
             }) => {
                 if let Some(root) = Self::place_root(base) {
                     // Only a write straight into a variable is carried out. A nested place
@@ -5841,6 +5842,7 @@ impl<'a> TypeChecker<'a> {
                 base,
                 index,
                 span: _,
+                ..
             }) => {
                 let Value::Array(items) = self.eval_expr(base, env)? else {
                     return None;
@@ -6425,6 +6427,7 @@ impl<'a> TypeChecker<'a> {
                         base,
                         index,
                         span: _,
+                        ..
                     }),
                 rhs,
                 ..

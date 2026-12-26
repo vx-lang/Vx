@@ -2555,9 +2555,9 @@ fn scalar_element_store_into_rank1_marks_a_place() {
     let places = w
         .local_hir_stream
         .iter()
-        .filter(|i| i.opcode == Opcode::TensorIndex && i.imm == 1)
+        .filter(|i| i.opcode == Opcode::TensorIndex && i.imm & 1 == 1)
         .count();
-    assert_eq!(places, 1, "the element index is a place (imm = 1)");
+    assert_eq!(places, 1, "the element index is a place (imm bit 0 = 1)");
     verify_hir_stream(&w);
 }
 
@@ -2572,7 +2572,7 @@ fn scalar_element_store_rank2_indexes_row_then_element_place() {
     let places = w
         .local_hir_stream
         .iter()
-        .filter(|i| i.opcode == Opcode::TensorIndex && i.imm == 1)
+        .filter(|i| i.opcode == Opcode::TensorIndex && i.imm & 1 == 1)
         .count();
     assert_eq!(places, 1, "exactly one element place among the indices");
     verify_hir_stream(&w);
