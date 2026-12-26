@@ -5952,12 +5952,13 @@ impl<'c> LowerToMelior<'c> for EnumVariantExpr {
                 });
                 // A tensor goes in as its descriptor.
                 if let Some(rank) = rank {
+                    let stored_ty = gen.tensor_descriptor_ty(rank);
                     payload_val = tensor_into_field(
                         gen,
                         &block,
                         payload_val,
                         payload_val_ty,
-                        payload_val_ty,
+                        stored_ty,
                         rank,
                     )?;
                     payload_val_ty = payload_val.r#type();
@@ -7182,6 +7183,11 @@ pub(crate) fn tensor_into_field<'c>(
     let mut val = load_tensor_slot(gen, block, val, &mut val_ty)?;
     let mut field_ty = field_ty;
     load_tensor_slot_ty(&mut field_ty);
+    // A sum of two rows is a vector. The field needs a buffer, which its owner frees.
+    if val_ty.is_vector() {
+        val = super::stmt::store_vector_in_a_new_buffer(gen, block, val, val_ty)?;
+        val_ty = val.r#type();
+    }
     if MemRefType::try_from(val_ty).is_ok_and(|m| m.layout().is_strided_layout()) {
         let plain_ty = contiguous_view_as_plain(val_ty)
             .ok_or_else(|| LowerError::from(format!("cannot store a {val_ty} view in a field")))?;

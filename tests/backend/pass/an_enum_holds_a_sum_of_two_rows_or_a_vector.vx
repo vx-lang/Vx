@@ -1,0 +1,42 @@
+//===- an_enum_holds_a_sum_of_two_rows_or_a_vector.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// One enum can hold a tensor or a `<4 x f32>` vector. The sum of two rows of a tensor goes in as a
+// tensor. The sum of two vectors goes in as a vector. The legacy code generator (`--legacy-codegen`)
+// does not support such an enum.
+//
+// REQUIRES: flat-codegen
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}tensor 33{{$}}
+// CHECK-NEXT: {{^}}vector 7{{$}}
+
+import core::simd;
+
+enum Four {
+  Row(Tensor<f32, [4]>),
+  Lanes(<4 x f32>),
+}
+
+fn show(f : Four) -> void {
+  match f {
+    Four::Row(t) => {
+      println!("tensor {}", t[2]);
+    }
+    Four::Lanes(v) => {
+      println!("vector {}", v[2]);
+    }
+  }
+  return;
+}
+
+fn main() -> i32 {
+  let m : Tensor<f32, [2, 4]> = [[1.0, 2.0, 3.0, 4.0], [10.0, 20.0, 30.0, 40.0]];
+  let v : <4 x f32> = splat(3.5f32);
+  show(Four::Row(m[0] + m[1]));
+  show(Four::Lanes(v + v));
+  return 0;
+}

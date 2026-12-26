@@ -2767,6 +2767,47 @@ impl<'a> FnEmit<'a> {
         self.etypes.get(r as usize)?.clone()
     }
 
+    /// Store the vector `val` in the tensor `dst`, from element 0. `c0` is the name for the index,
+    /// and `off_grid` is the mark of `dst` (see `vector_align_attr`).
+    pub(crate) fn emit_vector_store(
+        &mut self,
+        c0: &str,
+        val: &str,
+        vecty: &VectorTy,
+        dst: &str,
+        memty: &MemrefTy,
+        off_grid: bool,
+    ) {
+        let al = vector_align_attr(vecty, off_grid);
+        self.body += &format!("  {c0} = arith.constant 0 : index\n");
+        self.body += &format!("  vector.store {val}, {dst}[{c0}]{al} : {memty}, {vecty}\n");
+    }
+
+    /// Store the vector `val` in a new heap buffer, for an owner that frees the buffer later.
+    /// Returns the name and the type of the buffer.
+    pub(crate) fn store_vector_in_new_buffer(
+        &mut self,
+        tag: &str,
+        val: &str,
+        vecty: &VectorTy,
+    ) -> Lowered<(String, MemrefTy)> {
+        let lanes = i64::try_from(vecty.lanes()).expect("a row length must fit in i64");
+        let elem = ScalarTy::of(vecty.elem()).ok_or(crate::emitter_gap!())?;
+        let memty = MemrefTy::new(vec![Some(lanes)], elem);
+        let buf = format!("%rowbuf{tag}");
+        self.body += &format!("  {buf} = memref.alloc() : {memty}\n");
+        self.emit_vector_store(&format!("%rowc{tag}"), val, vecty, &buf, &memty, false);
+        Ok((buf, memty))
+    }
+
+    /// Whether the register holds a tensor as a vector and not as a buffer, as the sum of two
+    /// rows is. A value of a vector type such as `<4 x f32>` is not a tensor.
+    pub(crate) fn tensor_in_a_vector(&self, r: usize) -> Option<VectorTy> {
+        let gid = self.reg_type.get(r).copied().flatten()?;
+        self.ctx.tensors.get(&gid)?;
+        self.vec_of.get(r).cloned().flatten()
+    }
+
     /// Emit one instruction into `body`. An opcode outside the flat subset declines, and
     /// the AST path stays the oracle for the whole function.
     /// Where a stack slot's allocation belongs.
