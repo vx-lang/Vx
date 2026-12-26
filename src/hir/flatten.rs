@@ -173,9 +173,15 @@ fn comptime_survivor(e: &crate::syntax::IfExpr) -> Option<&[Statement]> {
 /// Whether the body of a `tasks` block has a `return`, `break` or `continue` that leaves it.
 /// The checker puts a wait for the tasks before each one. A wait of a `tasks` block inside
 /// this one also counts.
-pub(crate) fn has_tasks_exit(stmts: &[Statement]) -> bool {
+pub(crate) fn has_tasks_exit(stmts: &[Statement], ret: Option<&Expr>) -> bool {
     let mut found = false;
-    crate::syntax::visit_exprs(stmts, &mut |e| found |= crate::syntax::is_tasks_wait(e));
+    let mut check = |e: &Expr| found |= crate::syntax::is_tasks_wait(e);
+
+    crate::syntax::visit_exprs(stmts, &mut check);
+    if let Some(expr) = ret {
+        crate::syntax::visit_expr(expr, &mut check);
+    }
+
     found
 }
 
@@ -5053,7 +5059,8 @@ impl<'r> Lowerer<'r> {
             across: false,
             max_registers: 0,
         };
-        let exits = kind == crate::syntax::TaskBlockKind::Tasks && has_tasks_exit(&u.stmts);
+        let exits = kind == crate::syntax::TaskBlockKind::Tasks
+            && has_tasks_exit(&u.stmts, u.ret.as_deref());
         if !exits {
             self.region_cancels_on_err = u.cancels_on_err.clone();
             let task = kind == crate::syntax::TaskBlockKind::Spawn;
