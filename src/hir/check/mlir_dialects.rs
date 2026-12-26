@@ -13,13 +13,12 @@
 use crate::hir::TypeChecker;
 use crate::syntax::*;
 
-/// The dialects that MLIR registers (`mlir-opt --show-dialects`, LLVM 22), and `vx`, the
+/// The dialects that MLIR registers (`mlir-opt --show-dialects`, LLVM 23), and `vx`, the
 /// compiler's own. A test checks the list against the MLIR that vxc links.
 pub(crate) const KNOWN_DIALECTS: &[&str] = &[
     "acc",
     "affine",
     "amdgpu",
-    "amx",
     "arith",
     "arm_neon",
     "arm_sme",
@@ -61,7 +60,7 @@ pub(crate) const KNOWN_DIALECTS: &[&str] = &[
     "ub",
     "vector",
     "wasmssa",
-    "x86vector",
+    "x86",
     "xegpu",
     "xevm",
     "vx",

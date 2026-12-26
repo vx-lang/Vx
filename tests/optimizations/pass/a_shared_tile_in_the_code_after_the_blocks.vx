@@ -18,7 +18,7 @@
 // CHECK: mov.b64 [[TILE_AT:%rd[0-9]+]], [[TILE]];
 // CHECK-NEXT: add.s64 [[ELEMENT:%rd[0-9]+]], [[TILE_AT]], {{%rd[0-9]+}};
 // Each pass adds 1 to the count. Then the lanes read the flag, and only the last pass goes on.
-// CHECK: atom.global.add.u32
+// CHECK: atom.relaxed.gpu.global.add.u32
 // CHECK: ld.shared.b32 [[LAST:%r[0-9]+]], {{\[}}[[FLAG]]{{\]}};
 // CHECK-NEXT: setp.ne.b32 [[NOT_LAST:%p[0-9]+]], [[LAST]], 1;
 // CHECK-NEXT: @[[NOT_LAST]] bra

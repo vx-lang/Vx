@@ -476,7 +476,7 @@ fn enzyme_plugin_for(llvm_ir: &[u8], enzyme_lib: Option<String>) -> Result<Optio
         Some(lib) if !lib.is_empty() => Ok(Some(lib)),
         _ => Err(
             "This program uses grad, vjp or jvp, which need the Enzyme plugin, and \
-                  ENZYME_LIB is not set. Point ENZYME_LIB at an Enzyme built for LLVM 22, such \
+                  ENZYME_LIB is not set. Point ENZYME_LIB at an Enzyme built for LLVM 23, such \
                   as the one scripts/provision/build_enzyme.sh builds."
                 .to_string(),
         ),
@@ -1112,8 +1112,8 @@ fn compile_to_object(
     opt_args.push(format!("-mtriple={triple}"));
     opt_args.extend(mcpu.clone());
     opt_args.extend(mattr.clone());
-    // LLVM 22's IndVarSimplify can move the exit test of an outer loop past an inner loop that
-    // never ends, and the program then returns a value instead of hanging. The rewrite of
+    // IndVarSimplify of LLVM 22 and 23 can move the exit test of an outer loop past an inner loop
+    // that never ends, and the program then returns a value instead of hanging. The rewrite of
     // read-only loops that does it stays off until Vx moves to an LLVM release with the fix.
     opt_args.push("--indvars-predicate-loops=false".to_string());
 
@@ -2039,7 +2039,7 @@ mod tests {
         );
     }
 
-    const ENZYME: &str = "/toolchain/lib/enzyme/LLVMEnzyme-22.dylib";
+    const ENZYME: &str = "/toolchain/lib/enzyme/LLVMEnzyme-23.dylib";
     const USES_GRAD: &[u8] = b"declare double @__enzyme_autodiff_grad_square(ptr, double)\n";
 
     /// A program without grad, vjp or jvp never loads Enzyme, so a plugin that cannot load

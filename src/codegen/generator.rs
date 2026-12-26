@@ -2092,7 +2092,7 @@ impl<'c> MeliorGenerator<'c> {
             )
             .ok_or_else(|| LowerError::from("bad noreturn attribute".to_string()))?;
             func_attributes.push((
-                melior::ir::Identifier::new(self.context, "passthrough"),
+                melior::ir::Identifier::new(self.context, "llvm.passthrough"),
                 attr,
             ));
         }
@@ -2584,7 +2584,8 @@ impl<'c> MeliorGenerator<'c> {
                                 .ok_or_else(|| {
                                     LowerError::from("bad noreturn attribute".to_string())
                                 })?;
-                        let passthrough = melior::ir::Identifier::new(self.context, "passthrough");
+                        let passthrough =
+                            melior::ir::Identifier::new(self.context, "llvm.passthrough");
                         crate::codegen::lower::declare_runtime_void(
                             self,
                             syntax::PANIC_AT,

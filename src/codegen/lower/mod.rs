@@ -2222,7 +2222,7 @@ pub(crate) fn call_runtime_void_with<'c>(
 }
 
 /// Declares the runtime function `fn_name`, which returns nothing, unless the module has it
-/// already. `extra` holds more attributes for the declaration, such as `passthrough`.
+/// already. `extra` holds more attributes for the declaration, such as `llvm.passthrough`.
 pub(crate) fn declare_runtime_void<'c>(
     gen: &mut MeliorGenerator<'c>,
     fn_name: &str,

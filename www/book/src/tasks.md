@@ -507,7 +507,7 @@ the program. It prints `WARNING: ThreadSanitizer: data race` for each race, and 
 ThreadSanitizer sees the start and the end of a task, the atomics, and the waits of channels and
 `Mutex`, with both runtimes. It finds only the races that happen in that run. The option works
 only when `vxc` runs the program. On Ubuntu, the runtime of ThreadSanitizer is in the package
-`libclang-rt-22-dev`.
+`libclang-rt-23-dev`, or `libclang-rt-22-dev` for Vx v0.0.7 and earlier.
 
 ## Why Vx has no `async`
 

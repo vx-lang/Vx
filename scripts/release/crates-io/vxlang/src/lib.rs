@@ -2,7 +2,7 @@
 //! reachability in the type system.
 //!
 //! This crate reserves the name matching the project's domain. The compiler is
-//! published as `vxc`, and links against LLVM 22 with MLIR, so it cannot be
+//! published as `vxc`, and links against LLVM 23 with MLIR, so it cannot be
 //! installed with `cargo install`. See <https://vxlang.org>.
 
 /// Where to get the compiler.

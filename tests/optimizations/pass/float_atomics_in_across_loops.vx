@@ -21,9 +21,9 @@
 // CHECK-NEXT: total 32 wide 256 left 36
 // CHECK-NEXT: top 127 bottom 0 shared 48 48 48 48
 // CHECK-NEXT: host 2.5 3.5 3.5 7.25 7.25
-// PTX-DAG: atom.global.add.f32
-// PTX-DAG: atom.global.add.f64
-// PTX-DAG: atom.shared.add.f32
+// PTX-DAG: atom.relaxed.sys.global.add.f32
+// PTX-DAG: atom.relaxed.sys.global.add.f64
+// PTX-DAG: atom.relaxed.sys.shared.add.f32
 import core::sync::atomic;
 
 fn main() -> i32 {

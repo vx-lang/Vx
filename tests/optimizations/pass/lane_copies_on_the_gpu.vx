@@ -270,7 +270,7 @@ pub fn rows_of_subgroups(out : &mut Tensor<f32, [?], Memory::HBM>, x : &Tensor<f
 // CHECK: and.b32 %r[[C4:[0-9]+]], %r[[C]], 3;
 // CHECK-NEXT: setp.eq.b32 %p[[COK:[0-9]+]], %r[[C4]], 0;
 // CHECK-NEXT: and.pred %p[[OK:[0-9]+]], %p[[ROWOK]], %p[[COK]];
-// CHECK: @%p[[OK]] bra
+// CHECK: @!%p[[OK]] bra
 // CHECK: cvt.u32.u64 %r[[T32:[0-9]+]], %rd[[T64]];
 // CHECK-NEXT: shl.b32 %r[[T4:[0-9]+]], %r[[T32]], 2;
 // CHECK-NEXT: and.b32 %r{{[0-9]+}}, %r[[T4]], 28;

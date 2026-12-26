@@ -13,10 +13,10 @@
 
 set -euo pipefail
 
-LLVM_TAG="llvmorg-22.1.8"
-LLVM_COMMIT="ca7933e47d3a3451d81e72ac174dcb5aa28b59d1"
-ENZYME_TAG="v0.0.302"
-ENZYME_COMMIT="b1d93d0bb23a8cb01123e0b66f1b50d2c505c6d6"
+LLVM_TAG="llvmorg-23.1.8"
+LLVM_COMMIT="8bd1f7f0e77138b8a5a310dd1d74e74510aa32a3"
+ENZYME_TAG="v0.0.320"
+ENZYME_COMMIT="8019205947898f85c44338094e8c80dec7c3392c"
 
 PROJECT_DIR=$(pwd)
 if [ ! -f "$PROJECT_DIR/setup.sh" ]; then
@@ -65,7 +65,7 @@ fetch() {
 
 echo "Fetching LLVM $LLVM_TAG..."
 fetch "$SRC/llvm-project" https://github.com/llvm/llvm-project.git "$LLVM_COMMIT" \
-    llvm mlir clang compiler-rt runtimes cmake third-party
+    llvm mlir clang compiler-rt runtimes cmake third-party libc
 
 echo "Fetching Enzyme $ENZYME_TAG..."
 fetch "$SRC/enzyme" https://github.com/EnzymeAD/Enzyme.git "$ENZYME_COMMIT"
@@ -127,8 +127,8 @@ cmake -S "$SRC/enzyme/enzyme" -B "$BUILD/enzyme" -G Ninja \
     -DENZYME_BUILD_TESTS=OFF \
     -DENZYME_CLANG=OFF \
     > "$BUILD/enzyme.log" 2>&1
-ninja -C "$BUILD/enzyme" -j "$JOBS" LLVMEnzyme-22 >> "$BUILD/enzyme.log" 2>&1
+ninja -C "$BUILD/enzyme" -j "$JOBS" LLVMEnzyme-23 >> "$BUILD/enzyme.log" 2>&1
 mkdir -p "$INSTALL/lib/enzyme"
-cp "$BUILD"/enzyme/Enzyme/LLVMEnzyme-22.* "$INSTALL/lib/enzyme/"
+cp "$BUILD"/enzyme/Enzyme/LLVMEnzyme-23.* "$INSTALL/lib/enzyme/"
 
 echo "Installed in $INSTALL. Run ./setup.sh to point config.local at it."

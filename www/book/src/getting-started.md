@@ -36,16 +36,20 @@ The installer checks for these and stops with the exact command to run if one is
 does **not** install them for you: a script piped into a shell should not quietly run your package
 manager.
 
-### LLVM 22 (macOS, and Linux before v0.0.3)
+### LLVM (macOS, and Linux before v0.0.3)
 
-Vx lowers through MLIR, and shells out to `mlir-translate`, `opt`, `llc` and `clang` from LLVM 22
+Vx lowers through MLIR, and shells out to `mlir-translate`, `opt`, `llc` and `clang` from LLVM
 when it compiles. From v0.0.3, the Linux toolchains include these, so there is nothing to install
-on Linux. On macOS you install LLVM 22 yourself. The version matters — the MLIR C API changes
-between major releases, so LLVM 21 or 23 will not work.
+on Linux. On macOS you install LLVM yourself: LLVM 22 for v0.0.7 and earlier, and LLVM 23 for a
+later version. The version matters — the MLIR C API changes between major releases, so no other
+version will work.
 
 ```bash
-# macOS
+# macOS, for v0.0.7 and earlier
 brew install llvm@22
+
+# macOS, for a later version
+brew install llvm@23
 
 # Ubuntu / Debian, only for a release before v0.0.3
 wget https://apt.llvm.org/llvm.sh && chmod +x llvm.sh && sudo ./llvm.sh 22
@@ -140,8 +144,8 @@ installer never recorded its location. Re-run the installer — it will find LLV
 The toolchain directory is incomplete, usually from an interrupted download. Re-run the installer.
 
 **Undefined MLIR symbols, or a crash on startup**
-The LLVM on your system is not version 22. Check with `llvm-config --version`, and note that on
-macOS a bare `llvm-config` usually resolves to Xcode's copy rather than Homebrew's.
+The LLVM on your system is not the version that Vx needs. Check with `llvm-config --version`, and
+note that on macOS a bare `llvm-config` usually resolves to Xcode's copy rather than Homebrew's.
 
 **macOS refuses to run the binary**
 Gatekeeper quarantines downloads from the internet. Clear the attribute:
