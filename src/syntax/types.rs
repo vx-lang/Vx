@@ -2433,6 +2433,48 @@ mod tests {
         );
     }
 
+    /// A const parameter in the device index of a topology value becomes its number.
+    /// The expression keeps its place in the source.
+    #[test]
+    fn a_topology_value_takes_the_value_of_a_const_parameter() {
+        use super::super::expr::{BinaryOp, BinaryOpExpr, IdentifierExpr, TopologyExpr};
+        let span = Span {
+            line: 3,
+            column: 7,
+            length: 16,
+            expansion: 0,
+        };
+        let mapping = HashMap::from([("R".into(), Type::Const(ConstArg(make_npu_expr("5"))))]);
+        let substituted = |index: Expr| {
+            let value = Expr::Topology(TopologyExpr::new(Topology::NPU(Box::new(index)), span));
+            match value.substitute(&mapping) {
+                Expr::Topology(e) => e,
+                other => panic!("not a topology: {other:?}"),
+            }
+        };
+        let r = || Expr::Identifier(IdentifierExpr::new("R".into(), Span::default()));
+
+        let simple = substituted(r());
+        assert_eq!(simple.top, Topology::NPU(make_npu_expr("5")));
+        assert_eq!(simple.span, span);
+
+        // `R + 1` becomes `5 + 1`.
+        let plus_one = |lhs: Expr| {
+            Expr::BinaryOp(BinaryOpExpr {
+                lhs: Box::new(lhs),
+                op: BinaryOp::Add,
+                rhs: make_npu_expr("1"),
+                span: Span::default(),
+                operand_ty: None,
+            })
+        };
+        let arithmetic = substituted(plus_one(r()));
+        assert_eq!(
+            arithmetic.top,
+            Topology::NPU(Box::new(plus_one(*make_npu_expr("5"))))
+        );
+    }
+
     #[test]
     fn legacy_type_mangle_omits_tensor_placement() {
         let ty_with = Type::Tensor(

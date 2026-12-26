@@ -2566,9 +2566,11 @@ impl Expr {
                 block_str: substitute_words(&e.block_str, mapping),
                 span: e.span,
             }),
-            Expr::Number(_) | Expr::StringLiteral(_) | Expr::MemorySpace(_) | Expr::Topology(_) => {
-                self.clone()
-            }
+            Expr::Topology(e) => Expr::Topology(TopologyExpr {
+                top: e.top.substitute(mapping),
+                span: e.span,
+            }),
+            Expr::Number(_) | Expr::StringLiteral(_) | Expr::MemorySpace(_) => self.clone(),
         }
     }
 }
