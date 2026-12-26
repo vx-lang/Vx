@@ -1,0 +1,37 @@
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// The compiler follows a pointer through an `unsafe` block that holds only a value, as
+// `unsafe { p as *mut T }`. So what it knows about `p` holds for the value of the block. When the
+// value then becomes a pointer to a wider element, the facts count other elements, so they do not
+// hold for it.
+
+fn bytes_valid(p : *const i8, n : i64) -> i64
+requires valid(p, n) {
+  return 0;
+}
+
+fn words_valid(p : *const i64, n : i64) -> i64
+requires valid(p, n) {
+  return 0;
+}
+
+// No error: the eight bytes of the literal are valid.
+fn same_elements() -> i64 {
+  let bytes : *const i8 = "abcdefgh";
+  let p : *mut i8 = unsafe { bytes as *mut i8 };
+  return bytes_valid(p, 8i64);
+}
+
+// Eight bytes are one `i64`, not eight.
+// CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+4]]:10: this call to 'words_valid' may not meet its precondition `valid(p, n)`
+fn wider_elements() -> i64 {
+  let bytes : *const i8 = "abcdefgh";
+  let wide : *mut i64 = unsafe { bytes as *mut i8 };
+  return words_valid(wide, 8i64);
+}
+
+// CHECK: 1 error(s) emitted
+
+fn main() -> i32 {
+  return (same_elements() + wider_elements()) as i32;
+}

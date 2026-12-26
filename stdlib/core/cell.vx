@@ -33,7 +33,8 @@ impl<T> SharedCell<T> {
 
   /// A pointer to the value. A write through it needs `unsafe`.
   pub fn get(self : &SharedCell<T>) -> *mut T {
-    return (&self.v) as *const T as *mut T;
+    // The value of a `SharedCell` is the one memory that can change through a `&` borrow.
+    return unsafe { (&self.v) as *const T as *mut T };
   }
 
   /// A pointer to the value of the cell at `cell`, with no borrow of the cell. Use it for a cell
@@ -43,7 +44,7 @@ impl<T> SharedCell<T> {
     // The value is the only field of the cell, so it is at the address of the cell.
     let bytes : *const i8 = cell;
     let value : *const T = bytes;
-    return value as *mut T;
+    return unsafe { value as *mut T };
   }
 
   /// The value, through a `&mut`, which rules out any other access at the same time.

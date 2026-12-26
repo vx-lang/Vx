@@ -367,6 +367,7 @@ impl<'a> TypeChecker<'a> {
             (Type::Pointer(from, from_space, _), Type::Pointer(to, to_space, _))
                 if from == to && from_space == to_space =>
             {
+                self.require_unsafe_for_a_cast_to_mut(&source_ty, &target_ty, &expr.span);
                 return target_ty;
             }
             // A pointer to an integer to a pointer to an integer of the same width, as
@@ -378,6 +379,7 @@ impl<'a> TypeChecker<'a> {
                         (Type::Scalar(a), Type::Scalar(b)) if a.is_int_of_the_same_width(b)
                     ) =>
             {
+                self.require_unsafe_for_a_cast_to_mut(&source_ty, &target_ty, &expr.span);
                 return target_ty;
             }
             // Any pointer to `*const void` in the same memory: an address that no program can
@@ -386,6 +388,7 @@ impl<'a> TypeChecker<'a> {
                 if matches!(to.as_ref(), Type::Struct(n, None) if n.as_ref() == "void")
                     && from_space == to_space =>
             {
+                self.require_unsafe_for_a_cast_to_mut(&source_ty, &target_ty, &expr.span);
                 return target_ty;
             }
             (Type::Scalar(_), Type::Pointer(_, _, _)) => {
@@ -406,6 +409,22 @@ impl<'a> TypeChecker<'a> {
             Some(crate::diagnostic::SourceSpan::from_ast_span(&expr.span)),
         );
         Type::Unknown
+    }
+
+    /// A `*const T` can point to memory that a `&` borrow keeps unchanged, and a write to that
+    /// memory is undefined behavior. So a cast from a `*const` to a `*mut` pointer needs `unsafe`.
+    fn require_unsafe_for_a_cast_to_mut(
+        &mut self,
+        source: &Type,
+        target: &Type,
+        span: &crate::syntax::Span,
+    ) {
+        if matches!(
+            (source, target),
+            (Type::Pointer(_, _, false), Type::Pointer(_, _, true))
+        ) {
+            self.require_unsafe_raw_access(&format!("a cast from `{source}` to `{target}`"), span);
+        }
     }
 
     /// The element type of a vector, or of a tensor that may be borrowed. `None` for any other

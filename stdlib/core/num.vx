@@ -2303,7 +2303,7 @@ macro_rules stamp_decimal_c_str {
       /// evaluator's integers are `i64`.
       pub fn decimal_c_str(self : $t) -> *const i8 {
         return comptime {
-          let buf = "                    " as *mut i8;
+          let buf = unsafe { "                    " as *mut i8 };
           unsafe { buf[self.write_decimal(buf, 0i64)] = 0i8; }
           buf as *const i8
         };
