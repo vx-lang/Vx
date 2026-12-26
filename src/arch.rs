@@ -536,11 +536,23 @@ pub fn declared_dispatch_ids(name: &crate::symbol::Symbol, count: Option<u64>) -
         .collect()
 }
 
-/// The dispatch id of the topology that holds a value of type `ty`, the `source_topology` of a
-/// `transfer` of it, or 0 for host memory. A tensor parameter, owned or borrowed, says it with
-/// its placement, and no transfer in the function put it there.
-pub fn source_topology_id(ty: &Type) -> i32 {
-    let placed = |t: &Type| t.topology().map_or(0, |top| topology_dispatch_id(&top));
+/// Where a value of type `ty` is, as the `source_topology` of a `transfer` of it, or 0 for host
+/// memory. A tensor parameter, owned or borrowed, says it with its placement, and no transfer in
+/// the function put it there.
+///
+/// On a declared topology, this is the id of the memory that holds the tensor. The runtime
+/// allocates and frees the tensor with that id, and it knows no id for `Gpu[1]`. `space_of` gives
+/// the memory of a placement, because only the caller knows if `p.space` is final.
+pub fn source_topology_id(
+    ty: &Type,
+    space_of: impl Fn(&crate::syntax::Placement) -> MemorySpace,
+) -> i32 {
+    let placed = |t: &Type| {
+        t.placement().map_or(0, |p| match &p.topology {
+            Topology::Custom(..) => memory_space_dispatch_id(&space_of(p)),
+            top => topology_dispatch_id(top),
+        })
+    };
     match ty {
         Type::Pinned(_, top) => topology_dispatch_id(top),
         Type::Borrow { inner, .. } => placed(inner),
@@ -2416,6 +2428,50 @@ mod tests {
         let mut want = vec![(ids[0], gpu(0)), (hbm, gpu(0))];
         want.sort_unstable();
         assert_eq!(local_device_aliases(std::iter::once((&name, &desc))), want);
+    }
+
+    /// The source id of a transfer of a `Tensor<f32, [], top>`, when each declared topology has
+    /// the memory `space`.
+    fn source_id(top: Topology, space: MemorySpace, wrap: impl Fn(Type) -> Type) -> i32 {
+        let place = crate::syntax::Placement::on(top);
+        let ty = wrap(Type::Tensor(ElementType::F32, vec![], Some(place)));
+        source_topology_id(&ty, |_| space.clone())
+    }
+
+    /// A transfer from any device of a declared topology names the memory that holds the tensor,
+    /// also when the tensor is borrowed or `Distinct`.
+    #[test]
+    fn a_transfer_from_a_declared_device_names_its_memory() {
+        let borrow = |is_mut| {
+            move |inner| Type::Borrow {
+                inner: Box::new(inner),
+                mem_space: None,
+                is_mut,
+                region_id: 0,
+            }
+        };
+        let hbm = MemorySpace::Custom("HBM".into());
+        let want = memory_space_dispatch_id(&hbm);
+        let gpu = |i| Topology::declared_device("Gpu".into(), i);
+        let bare = Topology::Custom("Gpu".into(), None);
+        assert_eq!(source_id(bare, hbm.clone(), |t| t), want);
+        assert_eq!(source_id(gpu(0), hbm.clone(), |t| t), want);
+        assert_eq!(source_id(gpu(1), hbm.clone(), |t| t), want);
+        assert_eq!(source_id(gpu(1), hbm.clone(), borrow(false)), want);
+        assert_eq!(source_id(gpu(1), hbm.clone(), borrow(true)), want);
+        let distinct = |t| Type::Distinct(Box::new(t));
+        assert_eq!(source_id(gpu(1), hbm, distinct), want);
+        // The memory of a declared topology can also be a built-in one.
+        assert_eq!(source_id(gpu(1), MemorySpace::GpuHbm, |t| t), 500);
+        assert_eq!(source_id(gpu(1), MemorySpace::CPUDRAM, |t| t), 0);
+    }
+
+    /// A built-in device with an index keeps its own id, and a tensor with no placement is in
+    /// host memory.
+    #[test]
+    fn a_transfer_from_a_built_in_device_names_the_device() {
+        assert_eq!(source_id(Topology::gpu(1), MemorySpace::GpuHbm, |t| t), 501);
+        assert_eq!(source_topology_id(&make_tensor(), |p| p.space.clone()), 0);
     }
 
     /// A declared SPIR-V topology, and the space it declares as its own, both stand for the SPIR-V
