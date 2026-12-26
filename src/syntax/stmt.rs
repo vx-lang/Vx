@@ -304,6 +304,8 @@ pub struct DropStmt {
     pub expr: Option<Box<super::Expr>>,
     /// A `bool` local that is true once the tensor was moved: then nothing is freed.
     pub flag: Option<Symbol>,
+    /// The local that `flag` is. `None` until the checker gives IDs to the locals that it added.
+    pub flag_local: Option<super::LocalId>,
     /// Freed only once the next statement has computed its value: a `return`'s, a block's last
     /// expression, or an assignment's right-hand side, which may still read the tensor.
     pub after_value: bool,
@@ -365,12 +367,14 @@ impl DropStmt {
         let Some(flag) = &self.flag else {
             return Some(body);
         };
+        let flag = IdentifierExpr {
+            local: self.flag_local,
+            name: flag.clone(),
+            span: Span::default(),
+        };
         let not_moved = Expr::UnaryOp(UnaryOpExpr::new(
             UnaryOp::Not,
-            Box::new(Expr::Identifier(IdentifierExpr::new(
-                flag.clone(),
-                Span::default(),
-            ))),
+            Box::new(Expr::Identifier(flag)),
             Span::default(),
         ));
         Some(vec![Statement::ExprStmt(ExprStmtStmt::new(

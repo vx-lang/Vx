@@ -306,6 +306,16 @@ impl Numbering {
             ),
             _ => {}
         }
+        // The flag is a variable that the checker declared before the drop.
+        if let Some(flag) = &d.flag {
+            self.name_use(flag, &mut d.flag_local, d.span);
+            assert!(
+                !matches!(self.mode, Mode::Check) || d.flag_local.is_some(),
+                "the drop of `{}` in `{}` has the flag `{flag}` with no local",
+                d.name,
+                self.function
+            );
+        }
         self.in_drop = true;
         for e in d.expr.iter_mut().chain(d.limit.iter_mut()) {
             self.expr(e);
