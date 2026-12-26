@@ -2132,6 +2132,7 @@ impl<'a> TypeChecker<'a> {
             _ => None,
         };
         let local = self.local_of_binder(local, iter, crate::syntax::LocalKind::For);
+        let var_ty = iter_ty.clone();
         self.insert_local(iter.clone(), iter_ty, local); // Still assuming i64 for most things, but it works for our current test cases.
         let from_a_raw_pointer =
             self.may_give_a_reference_from_a_raw_pointer(iterable, &Default::default());
@@ -2162,7 +2163,7 @@ impl<'a> TypeChecker<'a> {
             name: iter.clone().into(),
             span: Span::default(),
         });
-        let range = range.map(|(lo, hi)| (lo, self.name_the_end_of_a_range(hi, iter)));
+        let range = range.map(|(lo, hi)| (lo, self.name_the_end_of_a_range(hi, &var_ty)));
         // The facts of the loop sit above this length, so the truncation after the loop drops
         // them. The fact that names the end stays, for the facts after the loop.
         let prev_constraints_len = self.consteval.constraints.len();
@@ -2295,7 +2296,7 @@ impl<'a> TypeChecker<'a> {
         let at_the_end = self.pointer_facts.clone();
         // The value of `i` where the loop ends gets a new name, so that a fact about it stays
         // after the end of the scope of `i`.
-        let exit = self.exit_value_of(iter);
+        let exit = self.exit_value_of(&var_ty);
         let renamed = exit.as_ref().map(|e| (iter.as_str(), e));
         self.pointer_facts_after_a_loop(Some(pointers_at_head), renamed);
         if let Some(c) = self.unroll_candidates.pop().filter(|c| c.used) {
@@ -2786,12 +2787,12 @@ impl<'a> TypeChecker<'a> {
     /// A new name `$end_N` for the end `b` of `for var in a..b`. The loop reads `b` once, and the
     /// name has the range of the type of `var`, so `i < b` keeps `i + 1` from wrapping also when
     /// `b` is a call or a `let` with no range fact. `$end_N == b` is a fact as a `let` would give.
-    fn name_the_end_of_a_range(&mut self, end: Expr, var: &str) -> Expr {
+    fn name_the_end_of_a_range(&mut self, end: Expr, var_ty: &Type) -> Expr {
         if matches!(end, Expr::Number(_)) {
             return end;
         }
-        let int = match self.lookup(var).map(|(t, _)| t.clone()) {
-            Some(Type::Scalar(e)) if e.int_bits().is_some() && e != ElementType::Bool => e,
+        let int = match var_ty {
+            Type::Scalar(e) if e.int_bits().is_some() && *e != ElementType::Bool => e.clone(),
             _ => return end,
         };
         let name: crate::symbol::Symbol = format!("$end_{}", self.end_values.len()).into();
@@ -2816,10 +2817,11 @@ impl<'a> TypeChecker<'a> {
         named
     }
 
-    /// A new name for the value of the integer variable `var` where its loop ends.
-    fn exit_value_of(&mut self, var: &str) -> Option<Expr> {
-        let int = match self.lookup(var)?.0.clone() {
-            Type::Scalar(e) if e.int_bits().is_some() && e != ElementType::Bool => e,
+    /// A new name for the value of the integer loop variable, of type `var_ty`, where its loop
+    /// ends.
+    fn exit_value_of(&mut self, var_ty: &Type) -> Option<Expr> {
+        let int = match var_ty {
+            Type::Scalar(e) if e.int_bits().is_some() && *e != ElementType::Bool => e.clone(),
             _ => return None,
         };
         let name = format!("$exit_{}", self.exit_values.len());
@@ -3283,18 +3285,21 @@ impl<'a> TypeChecker<'a> {
         {
             return;
         }
-        let Some((root, path)) = Self::extract_base_and_path(lhs) else {
+        let (Some((root, path)), Some(root_use)) = (
+            Self::extract_base_and_path(lhs),
+            crate::hir::places::root_use(lhs),
+        ) else {
             return;
         };
         if root != target
             || matches!(
-                self.lookup(&root).map(|(t, _)| t),
+                self.lookup_local(root_use).map(|(t, _)| t),
                 Some(Type::Borrow { .. } | Type::Pointer(..) | Type::Ref(..))
             )
         {
             return;
         }
-        let root_ty = self.lookup(&root).map(|(t, _)| t.clone());
+        let root_ty = self.lookup_local(root_use).map(|(t, _)| t.clone());
         // `c.cur = advance(c.cur)` passes on what the field `cur` points at. The checker records
         // that reborrow on `c` at `[cur]` too, but the value does not point into `c`.
         let held = self
@@ -3899,21 +3904,21 @@ impl<'a> TypeChecker<'a> {
         // For a reference `b`, a read `b[i]` names an element of `b`, so `*b = a` gives `b == a`
         // too, and the value `*a` is `a`. The name of a raw pointer is its address, so a write
         // through one gives no fact.
-        let reference_to_a_tensor = |name: &str| {
-            matches!(self.lookup(name),
+        let reference_to_a_tensor = |id: &IdentifierExpr| {
+            matches!(self.lookup_local(id),
                 Some((Type::Borrow { inner, .. }, _)) if matches!(**inner, Type::Tensor(..)))
         };
         let copied_to = match (op, &*lhs) {
             (None, Expr::Identifier(id)) if matches!(lhs_ty, Type::Tensor(..)) => Some(id),
             (None, Expr::Dereference(d)) => match &*d.expr {
-                Expr::Identifier(id) if reference_to_a_tensor(id.name.as_ref()) => Some(id),
+                Expr::Identifier(id) if reference_to_a_tensor(id) => Some(id),
                 _ => None,
             },
             _ => None,
         };
         let copied = match &*rhs {
             Expr::Dereference(d) => match &*d.expr {
-                a @ Expr::Identifier(id) if reference_to_a_tensor(id.name.as_ref()) => a,
+                a @ Expr::Identifier(id) if reference_to_a_tensor(id) => a,
                 _ => &*rhs,
             },
             _ => &*rhs,
@@ -3938,23 +3943,15 @@ impl<'a> TypeChecker<'a> {
 
         // A fact the prover holds about the assigned variable stops being true here. A write to
         // a field, an element or through a pointer drops every fact about the variable.
-        fn assigned_root(place: &Expr) -> Option<&crate::symbol::Symbol> {
-            match place {
-                Expr::Identifier(id) => Some(&id.name),
-                Expr::IndexAccess(access) => assigned_root(&access.base),
-                Expr::MemberAccess(access) => assigned_root(&access.base),
-                Expr::Dereference(deref) => assigned_root(&deref.expr),
-                _ => None,
-            }
-        }
         let pointer = match lhs {
             Expr::Identifier(id) => self.pointer_value_for(id.name.as_ref(), rhs),
             _ => None,
         };
-        if let Some(root) = assigned_root(lhs) {
+        if let Some(root_use) = crate::hir::places::root_use(lhs) {
+            let root = &root_use.name;
             // A write through a raw pointer changes the memory, but the pointer keeps its value.
             let through_a_pointer = !matches!(lhs, Expr::Identifier(_))
-                && matches!(self.lookup(root.as_ref()), Some((Type::Pointer(..), _)));
+                && matches!(self.lookup_local(root_use), Some((Type::Pointer(..), _)));
             if through_a_pointer {
                 self.note_a_change_behind(root.to_string());
             } else if let Some(names) = &renamed {
