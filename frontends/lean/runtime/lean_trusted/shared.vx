@@ -35,7 +35,10 @@
 // `live_cell_count`), after `start_counting_cells`. A test of vxlc reads the counts to check
 // that a function reuses its cells, and that each cell is freed when Lean frees it.
 //
-// The block on the heap holds the count in bytes 0 to 7, and the value from byte 16.
+// The block on the heap holds the count in bytes 0 to 7, and the value from byte 16. `block`
+// points at the count, an `AtomicI64`, as in `std::sync::Arc`. Through `&`, a `*mut` field
+// stays `*mut` only when it points at an atomic or a `SharedCell`. So `&Shared` can still change
+// the count.
 //===----------------------------------------------------------------------===//
 import core::clone;
 import core::marker;
@@ -65,7 +68,7 @@ extern {
 pub struct Shared<T> {
   // The fields are private, so only this file can build a `Shared`. Other code could copy
   // `block` into a second owner and leave the count at 1.
-  block : *mut i64,
+  block : *mut AtomicI64,
   value : PhantomData<T>,
 }
 
@@ -73,7 +76,7 @@ pub struct Shared<T> {
 /// change it.
 pub struct Unique<T> {
   // The fields are private, so only this file can build a `Unique`, for the same reason.
-  block : *mut i64,
+  block : *mut AtomicI64,
   value : PhantomData<T>,
 }
 
@@ -86,7 +89,7 @@ unsafe impl<T : Send + Sync> Sync for Shared<T> {}
 pub struct EmptyCell<T> {
   // The fields are private, so only this file can build an `EmptyCell`. `block` is null when there
   // is no block.
-  block : *mut i64,
+  block : *mut AtomicI64,
   value : PhantomData<T>,
 }
 
@@ -122,7 +125,7 @@ pub fn live_cell_count() -> u64 {
 }
 
 /// Free a block of this file.
-fn shared_dealloc(block : *mut i64) -> void {
+fn shared_dealloc(block : *mut AtomicI64) -> void {
   let start : *mut i8 = block;
   unsafe { dealloc(start, 16) };
   unsafe { vx_lean_count_free() };
@@ -139,36 +142,32 @@ fn shared_max_count() -> i64 {
 }
 
 /// The count of `block`.
-fn shared_atomic(block : *mut i64) -> &AtomicI64 {
-  let start : *mut i8 = block;
-  let atomic : *mut AtomicI64 = start;
-  return unsafe { &*atomic };
+fn shared_atomic(block : *mut AtomicI64) -> &AtomicI64 {
+  return unsafe { &*block };
 }
 
-fn shared_value<T>(block : *mut i64) -> *mut T {
+fn shared_value<T>(block : *mut AtomicI64) -> *mut T {
   let start : *mut i8 = block;
   let value : *mut T = offset_mut(start, shared_value_offset());
   return value;
 }
 
 /// A new block that holds `v`, with the count `count`.
-fn shared_alloc<T>(v : T, count : i64) -> *mut i64 {
+fn shared_alloc<T>(v : T, count : i64) -> *mut AtomicI64 {
   // The value starts at byte 16 of a block aligned to 16, so it needs an alignment of 16 or less.
   assert(heap_align<T>() == 16, "Shared: the value needs an alignment of more than 16 bytes");
-  let block : *mut i64 = alloc(shared_value_offset() + sizeof<T>(), 16);
+  let block : *mut AtomicI64 = alloc(shared_value_offset() + sizeof<T>(), 16);
   if is_null_mut(block) {
     panic("Shared: out of memory");
   }
   unsafe { vx_lean_count_allocation() };
-  let start : *mut i8 = block;
-  let atomic : *mut AtomicI64 = start;
   let value : *mut T = shared_value(block);
-  unsafe { *atomic = AtomicI64::new(count); *value = v; }
+  unsafe { *block = AtomicI64::new(count); *value = v; }
   return block;
 }
 
 /// Drop the value in `block` and free the block. The caller is the last owner.
-fn shared_free<T>(block : *mut i64) -> void {
+fn shared_free<T>(block : *mut AtomicI64) -> void {
   let value_at : *mut T = shared_value(block);
   let value : T = unsafe { read(value_at as *const T) };
   drop(value);
@@ -180,7 +179,8 @@ Shared<T> {
   /// Move `v` to the heap, with a count of 1.
   pub fn new(v : T) -> Shared<T> {
     return Shared<T> {
-      block : shared_alloc(v, 1), value : PhantomData<T> {}
+      block : shared_alloc(v, 1),
+      value : PhantomData<T> {}
     };
   }
 
@@ -188,7 +188,8 @@ Shared<T> {
   /// module.
   pub fn new_persistent(v : T) -> Shared<T> {
     return Shared<T> {
-      block : shared_alloc(v, 0), value : PhantomData<T> {}
+      block : shared_alloc(v, 0),
+      value : PhantomData<T> {}
     };
   }
 
@@ -215,7 +216,8 @@ Shared<T> {
       }
     }
     return Shared<T> {
-      block : block, value : PhantomData<T> {}
+      block : block,
+      value : PhantomData<T> {}
     };
   }
 
@@ -243,7 +245,8 @@ Shared<T> {
     }
     forget(self);
     return Result<Unique<T>, Shared<T>>::Ok(Unique<T> {
-      block : block, value : PhantomData<T> {}
+      block : block,
+      value : PhantomData<T> {}
     });
   }
 
@@ -253,7 +256,8 @@ Shared<T> {
     forget(u);
     shared_atomic(block).store(1, AtomicOrdering::Relaxed);
     return Shared<T> {
-      block : block, value : PhantomData<T> {}
+      block : block,
+      value : PhantomData<T> {}
     };
   }
 }
@@ -289,7 +293,8 @@ Unique<T> {
   /// Move `v` to the heap, as the only owner. `Shared::from_unique` shares it.
   pub fn new(v : T) -> Unique<T> {
     return Unique<T> {
-      block : shared_alloc(v, 1), value : PhantomData<T> {}
+      block : shared_alloc(v, 1),
+      value : PhantomData<T> {}
     };
   }
 
@@ -333,20 +338,18 @@ Shared<T> {
       let value_at : *mut T = shared_value(block);
       let value : T = unsafe { read(value_at as *const T) };
       let empty = EmptyCell<T> {
-        block : block, value : PhantomData<T> {}
+        block : block,
+        value : PhantomData<T> {}
       };
-      return Taken<T> {
-        contents : value, cell : empty
-      };
+      return Taken<T> { contents : value, cell : empty };
     }
     let value : T = self.get().clone();
     drop(self);
     let no_block = EmptyCell<T> {
-      block : null_mut<i64>(), value : PhantomData<T> {}
+      block : null_mut<AtomicI64>(),
+      value : PhantomData<T> {}
     };
-    return Taken<T> {
-      contents : value, cell : no_block
-    };
+    return Taken<T> { contents : value, cell : no_block };
   }
 }
 
@@ -362,7 +365,8 @@ pub fn fill_or_new<T>(cell : EmptyCell<T>, v : T) -> Shared<T> {
   unsafe { write(shared_value<T>(block), v) };
   shared_atomic(block).store(1, AtomicOrdering::Relaxed);
   return Shared<T> {
-    block : block, value : PhantomData<T> {}
+    block : block,
+    value : PhantomData<T> {}
   };
 }
 
