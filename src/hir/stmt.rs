@@ -2888,7 +2888,7 @@ impl<'a> TypeChecker<'a> {
             let view_of = match declared.and_then(|l| self.borrow.declared_views.get(&l)) {
                 Some(owner) => Some(format!("A `let` made `{name}` a view of `{owner}`")),
                 None => self
-                    .is_foreign_view_var(name)
+                    .is_foreign_view_use(id)
                     .then(|| format!("`{name}` is a view of memory from a pointer")),
             };
             if let Some(view_of) = view_of {
@@ -3460,15 +3460,16 @@ impl<'a> TypeChecker<'a> {
         let moved_before = self.moved_snapshot();
         if op.is_none() {
             if let Expr::Identifier(id) = lhs {
-                owner_before = self.drops_owner_state(id.name.as_ref());
-                holds_its_buffer = self.holds_its_buffer(id.name.as_ref());
+                owner_before = self.drops_owner_state(id);
+                holds_its_buffer = self.holds_its_buffer(id);
                 self.unconsume(id);
             }
             // `p.a = v` after `p.a` was moved out gives the field a value again.
             if let Expr::MemberAccess(_) = lhs {
-                if let Some((root, path)) = Self::extract_base_and_path(lhs) {
-                    moved_fields_before = self.drops_moved_fields(&root);
-                    self.unconsume_field(&root, &path);
+                if let Some((_, path)) = Self::extract_base_and_path(lhs) {
+                    let root = crate::hir::places::root_use(lhs).expect("a place has a root");
+                    moved_fields_before = self.drops_moved_fields(root);
+                    self.unconsume_field(root, &path);
                 }
             }
         }
@@ -3717,8 +3718,8 @@ impl<'a> TypeChecker<'a> {
         if op.is_none() {
             self.check_view_assign(lhs, rhs, &rhs_ty);
             if let Expr::Identifier(id) = lhs {
-                in_place = holds_its_buffer && self.writes_in_place(id.name.as_ref(), rhs);
-                self.drops_note_assign(id.name.as_ref(), owner_before, id.span.line, in_place);
+                in_place = holds_its_buffer && self.writes_in_place(id, rhs);
+                self.drops_note_assign(id, owner_before, id.span.line, in_place);
                 self.unconsume(id);
                 self.remove_view(id.name.as_ref());
                 self.note_reference_to_a_broadcast(id.name.as_ref(), rhs, &lhs_ty);
@@ -3739,7 +3740,8 @@ impl<'a> TypeChecker<'a> {
                 self.reach_borrows_of(&id.name, rhs, depth);
             } else {
                 if let Some((root, path)) = Self::extract_base_and_path(lhs) {
-                    self.unconsume_field(&root, &path);
+                    let root_use = crate::hir::places::root_use(lhs).expect("a place has a root");
+                    self.unconsume_field(root_use, &path);
                     if !projected {
                         self.hold_borrows_of_stored_value(&root, rhs, &lhs_ty);
                     }

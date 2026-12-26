@@ -2301,6 +2301,12 @@ impl<'a> TypeChecker<'a> {
         self.foreign_view_provenance(name).is_some()
     }
 
+    /// Whether the variable of the use `id` is a view of memory from a raw pointer. This finds
+    /// the variable by its ID.
+    pub(crate) fn is_foreign_view_use(&self, id: &IdentifierExpr) -> bool {
+        (self.local_of_use(id)).is_some_and(|l| self.borrow.foreign_views.contains_key(&l))
+    }
+
     /// Records whether the variable `local` is a view of memory from a raw pointer, and where
     /// that pointer points.
     pub(crate) fn set_foreign_view(
@@ -2350,7 +2356,7 @@ impl<'a> TypeChecker<'a> {
         };
         let place = Self::field_place(root, path);
         if notes_drops {
-            self.drops_note_field_move(root, path, false);
+            self.drops_note_field_move(root, local, path, false);
             self.borrow
                 .moved_without_a_drop_note
                 .remove(&(local, place.clone()));
@@ -2366,9 +2372,11 @@ impl<'a> TypeChecker<'a> {
         insert_shared(&mut self.borrow.moved_vars, (local, place));
     }
 
-    /// `root.path` was given a value again: `p.a = v` after `let x = p.a`.
-    pub(crate) fn unconsume_field(&mut self, root: &str, path: &[String]) {
-        let Some(local) = self.local_of(root) else {
+    /// `root.path` was given a value again: `p.a = v` after `let x = p.a`. `root_use` is the
+    /// use of the variable at the root of the place.
+    pub(crate) fn unconsume_field(&mut self, root_use: &IdentifierExpr, path: &[String]) {
+        let root = root_use.name.as_ref();
+        let Some(local) = self.local_of_use(root_use) else {
             return;
         };
         let place = Self::field_place(root, path);
@@ -2391,7 +2399,7 @@ impl<'a> TypeChecker<'a> {
                 .contains(&(local, m.clone()))
         });
         if noted {
-            self.drops_note_field_move(root, path, true);
+            self.drops_note_field_move(root, local, path, true);
         }
         retain_shared(&mut self.borrow.moved_vars, |(l, m)| {
             *l != local || !is_inside(m)
