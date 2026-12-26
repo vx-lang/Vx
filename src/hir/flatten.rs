@@ -796,7 +796,7 @@ enum PendingDrop {
     /// payload held. The struct or the enum owned it.
     Tensor {
         reg: Register,
-        flag: Option<Symbol>,
+        flag: Option<IdentifierExpr>,
         field: bool,
         /// For a field: the dispatch id of the device memory its type names.
         placed: Option<u32>,
@@ -1426,7 +1426,7 @@ impl<'r> Lowerer<'r> {
             }
             PendingDrop::Tensor {
                 reg: v.reg,
-                flag: d.flag.clone(),
+                flag: d.flag_use(),
                 field: true,
                 placed: placed_id(d),
             }
@@ -1458,7 +1458,7 @@ impl<'r> Lowerer<'r> {
             };
             PendingDrop::Tensor {
                 reg,
-                flag: d.flag.clone(),
+                flag: d.flag_use(),
                 field: from_payload,
                 placed: placed_id(d),
             }
@@ -1502,7 +1502,7 @@ impl<'r> Lowerer<'r> {
             self.emit_effect(Opcode::TensorDrop, reg, Register(0), field_bit);
             return Ok(());
         };
-        let moved = match self.binding_named(&flag).cloned() {
+        let moved = match self.binding_of(&flag).cloned() {
             Some(Binding::Reg(v)) => v.reg,
             Some(Binding::Slot { reg, ty }) => {
                 self.emit_typed(Opcode::SlotLoad, reg, Register(0), ty, 0)
