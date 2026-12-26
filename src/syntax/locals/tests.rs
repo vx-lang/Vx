@@ -529,3 +529,61 @@ fn a_variable_of_the_caller_that_the_signature_names_is_a_local_of_the_body() {
     assert_eq!(uses(&f), [u("n", 2), u("m", 1)]);
     check_locals(&mut f);
 }
+
+/// The variables that the tensor types of `f`'s calls name as dimensions, in the order written.
+fn call_type_dims(f: &Function) -> Vec<(String, Option<u32>)> {
+    let mut out = Vec::new();
+    visit_exprs(&f.body, &mut |e| {
+        if let Expr::FunctionCall(c) = e {
+            for t in c.type_args.iter().flatten() {
+                if let Type::Tensor(_, dims, _) = t {
+                    for d in dims {
+                        if let Dim::Static(Expr::Identifier(id)) = d {
+                            out.push((id.name.to_string(), id.local.map(|l| l.0)));
+                        }
+                    }
+                }
+            }
+        }
+    });
+    out
+}
+
+#[test]
+fn a_tensor_type_names_the_variable_in_scope_as_a_dimension() {
+    let f = numbered(
+        "fn f(c : bool) -> f32 {
+           let n = 3;
+           let a : Tensor<f32, [n, 2]> = Tensor<f32, [n, 2]>::new();
+           if c {
+             let n = 4;
+             let b = Tensor<f32, [n]>::new();
+           }
+           return a[0][0];
+         }",
+    );
+    use LocalKind::*;
+    assert_eq!(
+        names(&f),
+        [("c", Param), ("n", Let), ("a", Let), ("n", Let), ("b", Let)]
+    );
+    assert_eq!(
+        call_type_dims(&f),
+        [u("n", 1), u("n", 3)],
+        "the call in the `if` block names the `n` of that block"
+    );
+    let Statement::LetDecl(a) = &f.body[1] else {
+        panic!("the second statement is `let a`");
+    };
+    let Some(Type::Tensor(_, dims, _)) = &a.ty_ann else {
+        panic!("`let a` has a tensor type");
+    };
+    let Dim::Static(Expr::Identifier(n)) = &dims[0] else {
+        panic!("the first dimension of the type of `a` is `n`");
+    };
+    assert_eq!(
+        n.local,
+        Some(LocalId(1)),
+        "the type of `let a` names the first `n`"
+    );
+}
