@@ -485,9 +485,10 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// A note when a `const` dimension in a parameter met a `?` in the argument: the name
-    /// stands for a compile-time extent, and the argument has none in that position.
-    pub(crate) fn const_extent_note(param: &Type, arg: &Type) -> String {
+    /// A note when a `const` dimension in a parameter met a `?` in the argument, or a variable
+    /// with no fixed value: the name stands for a compile-time extent, and the argument has
+    /// none in that position.
+    pub(crate) fn const_extent_note(&self, param: &Type, arg: &Type) -> String {
         let (Some((_, pd, _)), Some((_, ad, _))) =
             (Self::as_tensor_operand(param), Self::as_tensor_operand(arg))
         else {
@@ -504,6 +505,20 @@ impl<'a> TypeChecker<'a> {
                      run-time extent",
                     id.name
                 );
+            }
+            if let (
+                crate::syntax::Dim::Static(crate::syntax::Expr::Identifier(id)),
+                crate::syntax::Dim::Static(e @ crate::syntax::Expr::Identifier(var)),
+            ) = (p, a)
+            {
+                if self.extent_of_a_named_dimension(e, var).is_none() {
+                    return format!(
+                        "; '{}' needs a compile-time extent, but dimension {i} of the argument \
+                         is the variable '{}'. Only a variable that is not `mut`, that has a \
+                         known value and that no later `let` hides gives one",
+                        id.name, var.name
+                    );
+                }
             }
         }
         String::new()

@@ -7865,9 +7865,12 @@ impl<'r> Lowerer<'r> {
                 what: site.rank_mismatch(),
             });
         }
-        // Every position the two disagree on has to be one the destination leaves open.
+        // Every position the two disagree on has to be one the destination leaves open. An
+        // argument can also bring a run-time extent to a fixed one: the type of the argument names
+        // a variable, and the checker gave the `const` extent of the callee its value.
         for (w, h) in want_shape.iter().zip(have_shape) {
-            if w != h && w != DYN_DIM {
+            let narrows = matches!(site, ExtentSite::Argument) && h == DYN_DIM;
+            if w != h && w != DYN_DIM && !narrows {
                 return Err(Decline::TypeNotModelled {
                     what: site.extent_mismatch(),
                 });

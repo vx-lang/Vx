@@ -2436,6 +2436,28 @@ impl<'a> TypeChecker<'a> {
         e1 == e2
     }
 
+    /// What a dimension of an argument that names `id` gives a `const` dimension of a generic
+    /// function. A name that is not a variable, such as a const generic of the caller, stays a
+    /// name. A variable gives its value, because the body has no copy of it to read. A variable
+    /// that can change or whose value is not known gives nothing. So does a use with no ID, or
+    /// one whose variable a later `let` hid: then the value here is not the extent.
+    pub(crate) fn extent_of_a_named_dimension(
+        &self,
+        dim: &Expr,
+        id: &crate::syntax::IdentifierExpr,
+    ) -> Option<Type> {
+        let Some(local) = self.local_of(&id.name) else {
+            return Some(Type::Generic(id.name.clone(), None));
+        };
+        if id.local != Some(local) || self.is_mutable_use(id) {
+            return None;
+        }
+        match self.eval_with_known_values(dim) {
+            Some(Value::Int(v)) => Some(Type::Generic(v.to_string().into(), None)),
+            _ => None,
+        }
+    }
+
     /// Bind a dimension name in a pattern (the `N` of `Tensor<f32, [N]>`) to the extent the
     /// argument supplies. A name that is already bound has to agree: `N` shared by two
     /// parameters says the two arguments have the same extent, so the second argument cannot
@@ -2514,8 +2536,13 @@ impl<'a> TypeChecker<'a> {
                                 return false;
                             }
                         }
-                        (Dim::Static(Expr::Identifier(id)), Dim::Static(Expr::Identifier(id2))) => {
-                            let extent = Type::Generic(id2.name.clone(), None);
+                        (
+                            Dim::Static(Expr::Identifier(id)),
+                            Dim::Static(e2 @ Expr::Identifier(id2)),
+                        ) => {
+                            let Some(extent) = self.extent_of_a_named_dimension(e2, id2) else {
+                                return false;
+                            };
                             if !Self::bind_dim(&id.name, extent, mapping) {
                                 return false;
                             }
