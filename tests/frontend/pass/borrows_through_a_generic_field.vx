@@ -1,0 +1,64 @@
+//===- borrows_through_a_generic_field.vx - Vx Compiler -------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The field of `Slot<T>` holds a `&mut i32`, a `&i32` or an `i32`. These uses are correct:
+// - a second `&mut` through the field, after the last use of the first one
+// - two `&` through the field at the same time
+// - a copy of a number from the field, and a change of the field while the copy is in use
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: one after the other 11, both 14, copy 3, other 4, field 8
+
+struct Slot<T> {
+  v : T
+}
+
+struct Copied {
+  n : i32, other : &i32
+}
+
+fn get_mut(b : &mut Slot<&mut i32>) -> &mut i32 {
+  return &mut *b.v;
+}
+
+fn get_shared(b : &mut Slot<&i32>) -> &i32 {
+  return &*b.v;
+}
+
+// The result borrows `other`. It does not borrow `b`, because `n` is only a copy.
+fn copy_number(b : &Slot<i32>, other : &i32) -> Copied {
+  return Copied { n : b.v, other : other };
+}
+
+fn one_after_the_other() -> i32 {
+  let mut x = 1;
+  let mut s = Slot<&mut i32> { v : &mut x };
+  let p = get_mut(&mut s);
+  *p = 5;
+  let q = get_mut(&mut s);
+  *q = *q + 6;
+  return *q;
+}
+
+fn both_at_the_same_time() -> i32 {
+  let x = 7;
+  let mut s = Slot<&i32> { v : &x };
+  let p = get_shared(&mut s);
+  let q = get_shared(&mut s);
+  return *p + *q;
+}
+
+fn main() -> i32 {
+  let a = one_after_the_other();
+  let b = both_at_the_same_time();
+  let mut s = Slot<i32> { v : 3 };
+  let y = 4;
+  let c = copy_number(&s, &y);
+  s.v = 8;
+  println!("one after the other {}, both {}, copy {}, other {}, field {}", a, b, c.n, *c.other, s.v);
+  return 0;
+}

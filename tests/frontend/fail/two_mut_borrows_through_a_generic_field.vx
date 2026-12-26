@@ -1,0 +1,55 @@
+//===- two_mut_borrows_through_a_generic_field.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Each `get` function returns the `&mut` that a field holds. The program calls it two times and
+// uses both results, so two `&mut` to one variable are live. That is an error when the type of
+// the field is `&mut i32`, and also when it is a type parameter `T` that stands for `&mut i32`.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+
+struct ConcreteSlot {
+  v : &mut i32
+}
+
+struct Slot<T> {
+  v : T
+}
+
+fn get_concrete(b : &mut ConcreteSlot) -> &mut i32 {
+  return &mut *b.v;
+}
+
+fn get_generic(b : &mut Slot<&mut i32>) -> &mut i32 {
+  return &mut *b.v;
+}
+
+fn concrete_field() -> i32 {
+  let mut x = 1;
+  let mut s = ConcreteSlot { v : &mut x };
+  let p = get_concrete(&mut s);
+  // CHECK: Error[E4004] at {{.*}}.vx:[[@LINE+1]]:24: Cannot borrow 's' because it is already borrowed as mutable.
+  let q = get_concrete(&mut s);
+  *p = 5;
+  *q = 6;
+  return *p;
+}
+
+fn generic_field() -> i32 {
+  let mut x = 1;
+  let mut s = Slot<&mut i32> { v : &mut x };
+  let p = get_generic(&mut s);
+  // CHECK: Error[E4004] at {{.*}}.vx:[[@LINE+1]]:23: Cannot borrow 's' because it is already borrowed as mutable.
+  let q = get_generic(&mut s);
+  *p = 5;
+  *q = 6;
+  return *p;
+}
+
+fn main() -> i32 {
+  return concrete_field() + generic_field();
+}
+// CHECK: 2 error(s) emitted

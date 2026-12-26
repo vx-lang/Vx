@@ -339,24 +339,31 @@ impl<'d> Decls<'d> {
         }
     }
 
-    /// The type of field `field` of the struct type `ty`.
-    fn field(&self, ty: &Type, field: &str) -> Option<&'d Type> {
-        let decl = Self::lookup(&self.structs, Self::type_name(ty)?)?;
-        decl.fields
-            .iter()
-            .find(|(name, _)| name.as_ref() == field)
-            .map(|(_, ty)| ty)
-    }
-
     /// The type of field `field` of the struct type `ty`, with the type arguments of `ty` in
     /// place.
     pub(crate) fn field_type(&self, ty: &Type, field: &str) -> Option<Type> {
         let decl = Self::lookup(&self.structs, Self::type_name(ty)?)?;
-        let i = decl
+        let (_, declared) = decl
             .fields
             .iter()
-            .position(|(name, _)| name.as_ref() == field)?;
-        self.parts(ty)?.into_iter().nth(i)
+            .find(|(name, _)| name.as_ref() == field)?;
+        Some(declared.substitute(&Self::type_arguments(ty, &decl.generics)))
+    }
+
+    /// The type argument that `ty` gives to each type parameter in `generics`.
+    fn type_arguments(ty: &Type, generics: &[GenericParam]) -> HashMap<Symbol, Type> {
+        let args: &[Type] = match ty {
+            Type::GenericInstance(_, args) => args,
+            _ => &[],
+        };
+        generics
+            .iter()
+            .zip(args)
+            .filter_map(|(g, a)| match g {
+                GenericParam::Type { name, .. } => Some((name.clone(), a.clone())),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Whether the drop of a value of type `ty` can free memory: the type or a part of it has a
@@ -499,18 +506,7 @@ impl<'d> Decls<'d> {
                 let payloads = e.variants.iter().flat_map(|(_, p)| p.iter().flatten());
                 (&e.generics, payloads.collect())
             };
-        let args: &[Type] = match ty {
-            Type::GenericInstance(_, args) => args,
-            _ => &[],
-        };
-        let mapping: HashMap<Symbol, Type> = generics
-            .iter()
-            .zip(args)
-            .filter_map(|(g, a)| match g {
-                GenericParam::Type { name, .. } => Some((name.clone(), a.clone())),
-                _ => None,
-            })
-            .collect();
+        let mapping = Self::type_arguments(ty, generics);
         Some(types.into_iter().map(|t| t.substitute(&mapping)).collect())
     }
 
@@ -882,7 +878,7 @@ impl<'a> ProvWalk<'a> {
                 let (base, ty) = self.place(&m.base)?;
                 let (base, ty) = self.through(base, ty?);
                 // A field is in the memory of its struct, whatever its type.
-                let field = ty.and_then(|ty| self.decls.field(&ty, m.member.as_ref()).cloned());
+                let field = ty.and_then(|ty| self.decls.field_type(&ty, m.member.as_ref()));
                 Some((
                     Place {
                         whole: false,
@@ -1664,6 +1660,72 @@ mod tests {
     fn a_reference_field_read_through_a_parameter_points_where_the_field_points() {
         let src = "struct H { r : &i32 } fn get(h : &H) -> &i32 { return h.r; }";
         assert_eq!(summarize(src, "get"), from(0, 0b1));
+    }
+
+    #[test]
+    fn a_mut_reference_in_a_generic_field_keeps_the_struct_borrowed() {
+        let body = "{ return &mut *b.v; }";
+        let concrete =
+            format!("struct Slot {{ v : &mut i32 }} fn get(b : &mut Slot) -> &mut i32 {body}");
+        let generic = format!(
+            "struct Slot<T> {{ v : T }} fn get(b : &mut Slot<&mut i32>) -> &mut i32 {body}"
+        );
+        assert_eq!(summarize(&concrete, "get"), from(0b1, 0));
+        assert_eq!(summarize(&generic, "get"), from(0b1, 0));
+    }
+
+    #[test]
+    fn a_shared_reference_in_a_generic_field_points_where_the_field_points() {
+        let src = "struct Slot<T> { v : T } \
+                   fn get(b : &mut Slot<&i32>) -> &i32 { return &*b.v; }";
+        assert_eq!(summarize(src, "get"), from(0, 0b1));
+    }
+
+    #[test]
+    fn a_number_in_a_generic_field_adds_nothing_to_the_result() {
+        // `n` is a copy of a number, so the result points only where `r` points.
+        let src = "struct Slot<T> { v : T } struct Pair { n : i32, r : &i32 } \
+                   fn pair(b : &Slot<i32>, r : &i32) -> Pair { return Pair { n : b.v, r : r }; }";
+        assert_eq!(summarize(src, "pair"), from(0b10, 0));
+    }
+
+    #[test]
+    fn a_generic_field_inside_a_generic_struct_gets_the_outer_type_argument() {
+        let src = "struct Slot<T> { v : T } struct Outer<T> { s : Slot<T> } \
+                   fn get(b : &mut Outer<&mut i32>) -> &mut i32 { return &mut *b.s.v; }";
+        assert_eq!(summarize(src, "get"), from(0b1, 0));
+        // Here the type argument is itself a generic struct.
+        let src = "struct Slot<T> { v : T } \
+                   fn get(b : &mut Slot<Slot<&i32>>) -> &i32 { return &*b.v.v; }";
+        assert_eq!(summarize(src, "get"), from(0, 0b1));
+    }
+
+    #[test]
+    fn a_generic_function_keeps_a_mut_field_and_a_type_parameter_field() {
+        let src = "struct Slot<T> { v : T } \
+                   fn reborrow<U>(b : &mut Slot<&mut U>) -> &mut U { return &mut *b.v; } \
+                   fn read<U>(b : &Slot<U>) -> U { return b.v; }";
+        assert_eq!(summarize(src, "reborrow"), from(0b1, 0));
+        // A `U` may be a reference, so the result holds what the field holds.
+        assert_eq!(summarize(src, "read"), from(0, 0b1));
+    }
+
+    #[test]
+    fn a_generic_struct_maps_type_arguments_past_a_const_parameter() {
+        let src = "struct Buf<const N : i32, A, B> { a : A, b : B } \
+                   fn get_a(x : &mut Buf<4, &i32, &mut i32>) -> &i32 { return &*x.a; } \
+                   fn get_b(x : &mut Buf<4, &i32, &mut i32>) -> &mut i32 { return &mut *x.b; }";
+        assert_eq!(summarize(src, "get_a"), from(0, 0b1));
+        assert_eq!(summarize(src, "get_b"), from(0b1, 0));
+    }
+
+    #[test]
+    fn a_raw_pointer_in_a_generic_field_keeps_the_struct_borrowed() {
+        let concrete = "struct Slot { v : *mut i32 } fn get(b : &Slot) -> *mut i32 { return b.v; }";
+        let generic =
+            "struct Slot<T> { v : T } fn get(b : &Slot<*mut i32>) -> *mut i32 { return b.v; }";
+        assert_eq!(summarize(concrete, "get"), from(0b1, 0));
+        assert_eq!(summarize(generic, "get"), from(0b1, 0));
     }
 
     #[test]
