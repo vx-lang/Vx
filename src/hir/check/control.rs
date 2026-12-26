@@ -1431,7 +1431,7 @@ impl<'a> TypeChecker<'a> {
     /// reference points at cannot be.
     fn match_moves(&mut self, scrutinee: &Expr) {
         match scrutinee {
-            Expr::Identifier(id) => self.consume(&id.name),
+            Expr::Identifier(id) => self.consume_use(id),
             Expr::Dereference(d) => {
                 let inner = self.check_expr_type_flag(&mut (*d.expr).clone(), false);
                 if let Type::Borrow { inner, .. } = inner {

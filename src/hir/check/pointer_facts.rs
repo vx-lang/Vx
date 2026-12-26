@@ -1397,10 +1397,9 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// A move took the value out of the local variable `var`, or out of a field of it.
-    pub(crate) fn pointer_facts_move_out(&mut self, name: &str) {
-        let var = self.pointer_var(name);
+    pub(crate) fn pointer_facts_move_out(&mut self, var: Var) {
         if self.pointer_facts.has_local(&var) {
-            let why = self.in_branch(format!("the move out of `{name}`"));
+            let why = self.in_branch(format!("the move out of `{}`", var.name));
             let at = self.errors.at;
             self.pointer_facts.end_init_of_local(&var, at, &why);
         }
