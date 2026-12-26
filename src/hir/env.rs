@@ -2428,6 +2428,22 @@ impl<'a> TypeChecker<'a> {
         None
     }
 
+    /// The ID, the type and the index of the scope of the variable that the use `id` names,
+    /// also when a nearer variable of its name hides it. A use with no ID finds the nearest
+    /// variable of its name. `None` when no open scope has the variable.
+    pub(crate) fn local_with_depth(
+        &self,
+        id: &IdentifierExpr,
+    ) -> Option<(crate::syntax::LocalId, &Type, usize)> {
+        (self.scopes.iter().enumerate().rev()).find_map(|(i, scope)| {
+            let var = scope.get(&id.name)?;
+            match id.local {
+                None => Some((var.local, &var.ty.0, i)),
+                Some(l) => var.of_local(l).map(|(ty, _)| (l, ty, i)),
+            }
+        })
+    }
+
     pub fn unify_types(
         &mut self,
         generic_ty: &Type,

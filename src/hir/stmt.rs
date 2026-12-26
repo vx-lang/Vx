@@ -7611,6 +7611,22 @@ fn main() -> i32 { return f(9); }";
         assert_eq!(type_of(use_of("k", None)), None);
         assert_eq!(checker.local_of_use(&use_of("n", Some(first))), Some(first));
         assert_eq!(checker.local_of_use(&use_of("n", None)), Some(second));
+        // With the index of its scope, which tells whether a closure captures it.
+        let at = |id| (checker.local_with_depth(&id)).map(|(l, ty, d)| (l, ty.clone(), d));
+        let inner = checker.scopes.len() - 1;
+        assert_eq!(
+            at(use_of("n", Some(first))),
+            Some((first, Type::Scalar(ElementType::I32), inner))
+        );
+        assert_eq!(
+            at(use_of("n", None)),
+            Some((second, Type::Scalar(ElementType::I64), inner))
+        );
+        assert_eq!(
+            at(use_of("m", Some(m))),
+            Some((m, Type::Scalar(ElementType::Bool), inner - 1))
+        );
+        assert_eq!(at(use_of("n", Some(m))), None);
     }
 
     /// `let mut n = ..; let n = ..;` in one scope. The hidden `n` stays `mut`, and the name finds

@@ -1974,13 +1974,6 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// `name` was moved, or (`again`) given a new value after a move.
-    pub(crate) fn drops_note_move(&mut self, name: &str, again: bool) {
-        if let Some(local) = self.local_of(name) {
-            self.drops_note_move_at(name, local, None, again);
-        }
-    }
-
     /// A move took the variable `name` with the ID `local`, or (`again`) a write gave it a new
     /// value after a move.
     pub(crate) fn drops_note_move_of(&mut self, name: &str, local: LocalId, again: bool) {
@@ -3852,7 +3845,7 @@ mod tests {
         ));
 
         // Unmarking an already-unmoved outer owner changes nothing, so the outer frame stays shared.
-        checker.drops_note_move("a", true);
+        checker.drops_note_move_of("a", a, true);
         assert!(Rc::ptr_eq(
             block(&saved, 0),
             block(&checker.borrow.drops, 0)

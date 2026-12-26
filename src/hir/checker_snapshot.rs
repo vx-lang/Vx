@@ -92,7 +92,7 @@ struct MonoSnapshot {
     closures_that_run_once: TrackedMapSnapshot<Symbol, Symbol>,
     closures_that_change_captures: TrackedMapSnapshot<Symbol, Symbol>,
     closure_depths: Vec<usize>,
-    closure_captures_stack: Vec<HashMap<Symbol, Type>>,
+    closure_captures_stack: Vec<HashMap<crate::syntax::LocalId, (Symbol, Type)>>,
     closure_capture_uses: Vec<Vec<(Symbol, Span)>>,
     closure_literal_borrows: HashMap<Symbol, Vec<(Symbol, bool)>>,
     instantiation_depth: u32,

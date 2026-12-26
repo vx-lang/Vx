@@ -539,17 +539,18 @@ impl<'a> TypeChecker<'a> {
                     .as_ref()
                     .map(|(ty, top, _)| (ty.clone(), top.clone()));
 
-                if let Some((ty, _, depth)) = &lookup_depth_res {
+                let found = (self.local_with_depth(id)).map(|(l, ty, d)| (l, ty.clone(), d));
+                if let Some((local, ty, depth)) = found {
                     // If we are inside a closure and the variable is defined outside of it,
                     // we must capture it in all closures between the definition and usage.
                     for (i, closure_depth) in self.mono.closure_depths.iter().enumerate() {
-                        if depth < closure_depth {
+                        if depth < *closure_depth {
                             self.mono.closure_captures_stack[i]
-                                .insert(name.to_string().into(), ty.clone());
+                                .insert(local, (name.clone(), ty.clone()));
                         }
                     }
                     // The use is in the body of the innermost closure.
-                    if self.mono.closure_depths.last().is_some_and(|d| depth < d) {
+                    if self.mono.closure_depths.last().is_some_and(|&d| depth < d) {
                         if let Some(uses) = self.mono.closure_capture_uses.last_mut() {
                             uses.push((name.clone(), span));
                         }
