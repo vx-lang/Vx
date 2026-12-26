@@ -3127,10 +3127,63 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    fn drops_lift_unsafe_block_borrow(&mut self, e: &mut Expr) -> Option<(Span, Type)> {
+        let ty = match e {
+            Expr::UnsafeBlock(u) if u.task.is_none() && !u.stmts.is_empty() => {
+                match u.ret.as_deref() {
+                    Some(Expr::Borrow(b))
+                        if matches!(
+                            b.expr.as_ref(),
+                            Expr::FunctionCall(_) | Expr::StructInit(_)
+                        ) =>
+                    {
+                        let ty = self.check_expr_type_probe(&b.expr);
+                        self.drops_frees_a_temporary_of(&ty).then_some(ty)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }?;
+        let old = std::mem::replace(e, ident("$lifted"));
+        let Expr::UnsafeBlock(mut u) = old else {
+            unreachable!("the expression was an `unsafe` block");
+        };
+        let Some(boxed) = u.ret.take() else {
+            unreachable!("the value of the block was a borrow");
+        };
+        let Expr::Borrow(b) = *boxed else {
+            unreachable!("the value of the block was a borrow");
+        };
+        u.ret = Some(b.expr);
+        let block = Expr::UnsafeBlock(u);
+        let span = block.span();
+        *e = Expr::Borrow(BorrowExpr::new(Box::new(block), b.is_mut, b.span));
+        Some((span, ty))
+    }
+
     /// Walk `e` in the order it is evaluated, counting its calls. Probing (`scan.upto` is
     /// `None`), note the last temporary every call before which could move out; otherwise move
     /// out each call up to that one. `borrowed`: `e`'s value is only read or discarded.
     fn drops_scan_temps(&mut self, e: &mut Expr, borrowed: bool, scan: &mut TempScan) {
+        if let Some((span, ty)) = self.drops_lift_unsafe_block_borrow(e) {
+            let previous = self.borrow.drops.borrowed_block_values.insert(span, ty);
+            self.drops_scan_temps(e, borrowed, scan);
+            if scan.upto.is_none() {
+                match previous {
+                    Some(previous) => {
+                        self.borrow
+                            .drops
+                            .borrowed_block_values
+                            .insert(span, previous);
+                    }
+                    None => {
+                        self.borrow.drops.borrowed_block_values.remove(&span);
+                    }
+                }
+            }
+            return;
+        }
         let held = std::mem::take(&mut scan.held_next);
         // The value of an `if`, a `match` or an `unsafe` block that `&` borrows moves out as a
         // whole, as a call does. Its branches run in it as before.
@@ -3245,6 +3298,24 @@ impl<'a> TypeChecker<'a> {
             Expr::UnsafeBlock(_) if block_value.is_some() => {
                 scan.drop_live_at_exits_in(e);
                 block_value
+            }
+            // An `unsafe` block keeps a value such as `&make()` until the end of the
+            // statement, so the statement drops the temporary inside its value.
+            Expr::UnsafeBlock(u) if u.task.is_none() && u.stmts.is_empty() && u.ret.is_some() => {
+                if let Some(r) = &mut u.ret {
+                    self.drops_scan_temps(r, false, scan);
+                }
+                scan.drop_live_at_exits_in(e);
+                return;
+            }
+            Expr::UnsafeBlock(u) if u.task.is_none() && !u.stmts.is_empty() => {
+                let ty = u
+                    .ret
+                    .as_deref()
+                    .map(|r| self.check_expr_type_probe(r))
+                    .filter(|t| !matches!(t, Type::Unknown));
+                scan.drop_live_at_exits_in(e);
+                ty
             }
             // Each side of `&&` or `||` drops its temporaries when it ends, as in Rust. The right
             // side runs only sometimes, so the expression becomes an `if` that holds the drops:
