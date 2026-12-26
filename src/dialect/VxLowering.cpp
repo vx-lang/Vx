@@ -17796,6 +17796,71 @@ struct ProbeStackPass
   }
 };
 
+// Each function the program defines tells LLVM the width in bits of the widest
+// vector that it takes, returns or uses, as clang does. Without this attribute,
+// the X86 backend assumes that a function may need 512-bit vectors. It then
+// uses 512-bit registers even on a CPU that prefers 256-bit vectors, and the
+// SLP vectorizer made slower code for `keccak_f1600` on a Xeon.
+struct MinLegalVectorWidthPass
+    : public PassWrapper<MinLegalVectorWidthPass, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(MinLegalVectorWidthPass)
+
+  llvm::StringRef getArgument() const override {
+    return "vx-min-legal-vector-width";
+  }
+
+  llvm::StringRef getDescription() const override {
+    return "Gives each function the width of its widest vector";
+  }
+
+  // The bits of the widest vector in `type`, inside structs and arrays too. A
+  // lane that is not a number counts as 64 bits, so the width is never too
+  // small. A lane narrower than a byte counts as a byte: x86 passes a mask of
+  // 64 lanes as 64 bytes, and a caller and its callee must agree on that.
+  static uint64_t vectorBits(Type type) {
+    if (auto vector = dyn_cast<VectorType>(type)) {
+      Type lane = vector.getElementType();
+      uint64_t laneBits =
+          lane.isIntOrFloat() ? lane.getIntOrFloatBitWidth() : 64;
+      return std::max<uint64_t>(laneBits, 8) * vector.getNumElements();
+    }
+    if (auto array = dyn_cast<LLVM::LLVMArrayType>(type))
+      return vectorBits(array.getElementType());
+    uint64_t widest = 0;
+    if (auto structType = dyn_cast<LLVM::LLVMStructType>(type))
+      for (Type field : structType.getBody())
+        widest = std::max(widest, vectorBits(field));
+    return widest;
+  }
+
+  void runOnOperation() override {
+    ModuleOp module = getOperation();
+    MLIRContext *ctx = module.getContext();
+    for (auto func : module.getOps<LLVM::LLVMFuncOp>()) {
+      if (func.isExternal())
+        continue;
+      LLVM::LLVMFunctionType type = func.getFunctionType();
+      uint64_t widest = vectorBits(type.getReturnType());
+      for (Type param : type.getParams())
+        widest = std::max(widest, vectorBits(param));
+      // Each vector that the body makes is an operand of a later operation.
+      // A call is one too: the caller passes its vector arguments in registers
+      // of the same width as the function that it calls.
+      func.walk([&](Operation *op) {
+        for (Type t : op->getOperandTypes())
+          widest = std::max(widest, vectorBits(t));
+      });
+      llvm::SmallVector<Attribute> attrs;
+      if (ArrayAttr passthrough = func.getPassthroughAttr())
+        attrs.append(passthrough.begin(), passthrough.end());
+      attrs.push_back(
+          ArrayAttr::get(ctx, {StringAttr::get(ctx, "min-legal-vector-width"),
+                               StringAttr::get(ctx, std::to_string(widest))}));
+      func.setPassthroughAttr(ArrayAttr::get(ctx, attrs));
+    }
+  }
+};
+
 // `promoteOwnedBuffers` marks the lifetime of a stack buffer by its pointer.
 // LLVM wants the `alloca` itself, so this pass follows the pointer back through
 // the memref descriptor to the alloca. A marker that it cannot follow is
@@ -18224,6 +18289,9 @@ void registerVxPasses() {
   });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
     return std::make_unique<ProbeStackPass>();
+  });
+  mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
+    return std::make_unique<MinLegalVectorWidthPass>();
   });
   mlir::registerPass(createLifetimeMarkersOnAllocasPass);
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {

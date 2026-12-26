@@ -2863,6 +2863,8 @@ fn get_optimization_pipeline(
         passes.push("vx-hide-program-symbols".to_string());
         // A frame larger than a page cannot reach past the guard page of a stack.
         passes.push("vx-probe-stack".to_string());
+        // Without the width of its widest vector, a function may get 512-bit code on any CPU.
+        passes.push("vx-min-legal-vector-width".to_string());
         // Each relaxed atomic read becomes an acquire read, unless `-fweak-relaxed-atomics`.
         passes.push("vx-order-relaxed-reads".to_string());
     }
