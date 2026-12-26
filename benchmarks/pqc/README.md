@@ -54,3 +54,6 @@ stays higher for 10 minutes, `run.sh` stops.
 - [`results/2026-12-24-xeon/`](results/2026-12-24-xeon/README.md): on an Intel Xeon 6975P-C in a
   virtual machine, Vx ran at 0.44× the speed of libcrux with AVX2, 0.16× of mlkem-native and 0.69×
   of libcrux's portable code.
+- [`results/2026-12-26-xeon-vector-width/`](results/2026-12-26-xeon-vector-width/README.md): on the
+  same Xeon, the vxc of #5860 made ML-KEM 1.74 times as fast, as the geometric mean over the 9
+  operations. ML-KEM-768 decapsulation went from 57.62 µs to 34.08 µs.
