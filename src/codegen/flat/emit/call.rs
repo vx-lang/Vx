@@ -544,14 +544,23 @@ impl FnEmit<'_> {
         let args = self.pending_args.split_off(self.pending_args.len() - n);
         let mut arg_names = Vec::with_capacity(n);
         let mut arg_types = Vec::with_capacity(n);
-        for a in &args {
-            arg_names.push(
-                self.names
-                    .get(*a as usize)
-                    .ok_or(crate::emitter_gap!())?
-                    .clone(),
-            );
-            arg_types.push(self.arg_ty(*a)?);
+        for (k, a) in args.iter().enumerate() {
+            let name = self
+                .names
+                .get(*a as usize)
+                .ok_or(crate::emitter_gap!())?
+                .clone();
+            // A row is a strided view, and the function behind the pointer takes a plain memref.
+            let (name, ty) = match self.arg_ty(*a)? {
+                MlirTy::Memref(actual) => {
+                    let tag = format!("pc{idx}_{k}");
+                    let (name, plain) = self.plain_memref_value(&tag, name, actual)?;
+                    (name, MlirTy::Memref(plain))
+                }
+                ty => (name, ty),
+            };
+            arg_names.push(name);
+            arg_types.push(ty);
         }
         if let Some(slot_ty) = &ret_slot_ty {
             let slot = format!("%rs{idx}");
@@ -595,6 +604,8 @@ impl FnEmit<'_> {
             self.agg_val_of[idx] = ret_agg;
         } else if ret_tensor.is_some() {
             self.mem_of[idx] = ret_tensor;
+            // A returned reference can point to an unaligned row or range.
+            self.off_grid[idx] = reference;
         } else {
             self.etypes[idx] = ret_elem;
         }

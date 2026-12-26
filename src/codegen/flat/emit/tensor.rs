@@ -187,6 +187,20 @@ impl FnEmit<'_> {
         Ok(c)
     }
 
+    /// If `memty` has a strided layout, move its descriptor's data pointer to its offset and
+    /// return the plain memref type, keeping its memory space. Otherwise return `val` and `memty`
+    /// unchanged.
+    pub(crate) fn plain_memref_value(
+        &mut self,
+        tag: &str,
+        val: String,
+        memty: MemrefTy,
+    ) -> Lowered<(String, MemrefTy)> {
+        let plain = memty.without_layout();
+        let val = self.cast_memref_value(tag, &val, &memty, &plain)?;
+        Ok((val, plain))
+    }
+
     /// Stops the program unless the view `val`, of type `ty`, has row-major strides: each stride
     /// is the product of the sizes after it. An axis of size 1 can have any stride.
     fn assert_row_major(&mut self, tag: &str, val: &str, ty: &MemrefTy) {
@@ -526,13 +540,10 @@ impl FnEmit<'_> {
             .cloned()
             .flatten()
             .ok_or(crate::emitter_gap!())?;
-        let (src, src_mem) = match src_mem.layout() {
-            Some(_) if !keep_layout => {
-                let plain = src_mem.without_layout();
-                let tag = format!("vs{idx}");
-                (self.cast_memref_value(&tag, &src, &src_mem, &plain)?, plain)
-            }
-            _ => (src, src_mem),
+        let (src, src_mem) = if keep_layout {
+            (src, src_mem)
+        } else {
+            self.plain_memref_value(&format!("vs{idx}"), src, src_mem)?
         };
         // The static extents before the first one known only at run time.
         let sizes: Vec<i64> = src_mem.dims().iter().map_while(|d| *d).collect();

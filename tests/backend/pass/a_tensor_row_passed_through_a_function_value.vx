@@ -1,0 +1,183 @@
+//===- a_tensor_row_passed_through_a_function_value.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A call through a function value, a closure or a struct field can get one row of a tensor, such
+// as `&m[1]`. The function must read and write that row, as in a direct call. The default code
+// generator used to give the function row 0. Each row here has different numbers, so a function
+// that gets the wrong row prints a wrong number.
+//
+// RUN: vxc %s --run 2>&1 | FileCheck %s
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run 2>&1 | FileCheck %s
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s
+//
+// CHECK: a direct call: 70
+// CHECK-NEXT: a function value: 70
+// CHECK-NEXT: a closure: 70
+// CHECK-NEXT: a closure that uses a local variable: 75
+// CHECK-NEXT: a struct field: 70
+// CHECK-NEXT: a length known at run time, function value: 120
+// CHECK-NEXT: a length known at run time, closure: 121
+// CHECK-NEXT: a function that takes any length: 70
+// CHECK-NEXT: a 2D part of a 3D tensor, function value: 1100
+// CHECK-NEXT: a 2D part of a 3D tensor, closure: 1101
+// CHECK-NEXT: a row of a 3D tensor, function value: 700
+// CHECK-NEXT: a row of a 3D tensor, closure: 701
+// CHECK-NEXT: a function that returns a tensor: 60 80
+// CHECK-NEXT: a closure that returns a tensor: 31 41
+// CHECK-NEXT: a function that returns a reference: 70
+// CHECK-NEXT: two rows in one call: 1170 1171
+// CHECK-NEXT: a changed row: 1 2 130 240
+
+struct Ops {
+  f : fn(&Tensor<f32, [2]>) -> f32,
+}
+
+fn sum_two(t : &Tensor<f32, [2]>) -> f32 {
+  return t[0] + t[1];
+}
+
+fn sum_any(t : &Tensor<f32, [?]>) -> f32 {
+  let mut sum : f32 = 0.0;
+  for i in 0..t.len() {
+    sum += t[i];
+  }
+  return sum;
+}
+
+fn sum_four(t : &Tensor<f32, [2, 2]>) -> f32 {
+  return t[0][0] + t[0][1] + t[1][0] + t[1][1];
+}
+
+fn doubled(t : &Tensor<f32, [2]>) -> Tensor<f32, [2]> {
+  let result : Tensor<f32, [2]> = [2.0 * t[0], 2.0 * t[1]];
+  return result;
+}
+
+fn same(t : &Tensor<f32, [2]>) -> &Tensor<f32, [2]> {
+  return t;
+}
+
+fn sum_pair(a : &Tensor<f32, [2]>, b : &Tensor<f32, [2]>) -> f32 {
+  return a[0] + a[1] + b[0] + b[1];
+}
+
+fn add_to_both(t : &mut Tensor<f32, [2]>) -> void {
+  t[0] = t[0] + 100.0;
+  t[1] = t[1] + 200.0;
+  return;
+}
+
+fn row_to_function(f : fn(&Tensor<f32, [2]>) -> f32, m : &Tensor<f32, [2, 2]>) -> f32 {
+  return f(&m[1]);
+}
+
+fn row_to_closure(f : |&Tensor<f32, [2]>| -> f32, m : &Tensor<f32, [2, 2]>) -> f32 {
+  return f(&m[1]);
+}
+
+fn any_row_to_function(f : fn(&Tensor<f32, [?]>) -> f32, m : &Tensor<f32, [2, ?]>) -> f32 {
+  return f(&m[1]);
+}
+
+fn any_row_to_closure(f : |&Tensor<f32, [?]>| -> f32, m : &Tensor<f32, [2, ?]>) -> f32 {
+  return f(&m[1]);
+}
+
+// The caller knows the length of the row, and the function does not.
+fn row_of_two_to_function(f : fn(&Tensor<f32, [?]>) -> f32, m : &Tensor<f32, [2, 2]>) -> f32 {
+  return f(&m[1]);
+}
+
+fn part_to_function(f : fn(&Tensor<f32, [2, 2]>) -> f32, a : &Tensor<f32, [2, 2, 2]>) -> f32 {
+  return f(&a[1]);
+}
+
+fn part_to_closure(f : |&Tensor<f32, [2, 2]>| -> f32, a : &Tensor<f32, [2, 2, 2]>) -> f32 {
+  return f(&a[1]);
+}
+
+fn inner_row_to_function(f : fn(&Tensor<f32, [2]>) -> f32, a : &Tensor<f32, [2, 2, 2]>) -> f32 {
+  return f(&a[1][1]);
+}
+
+fn inner_row_to_closure(f : |&Tensor<f32, [2]>| -> f32, a : &Tensor<f32, [2, 2, 2]>) -> f32 {
+  return f(&a[1][1]);
+}
+
+fn tensor_from_function(f : fn(&Tensor<f32, [2]>) -> Tensor<f32, [2]>,
+  m : &Tensor<f32, [2, 2]>) -> Tensor<f32, [2]> {
+  return f(&m[1]);
+}
+
+fn tensor_from_closure(f : |&Tensor<f32, [2]>| -> Tensor<f32, [2]>,
+  m : &Tensor<f32, [2, 2]>) -> Tensor<f32, [2]> {
+  return f(&m[1]);
+}
+
+fn change_row(f : fn(&mut Tensor<f32, [2]>) -> void, m : &mut Tensor<f32, [2, 2]>) -> void {
+  f(&mut m[1]);
+  return;
+}
+
+fn two_rows_to_function(f : fn(&Tensor<f32, [2]>, &Tensor<f32, [2]>) -> f32,
+  m : &Tensor<f32, [3, 2]>) -> f32 {
+  return f(&m[1], &m[2]);
+}
+
+fn two_rows_to_closure(f : |&Tensor<f32, [2]>, &Tensor<f32, [2]>| -> f32,
+  m : &Tensor<f32, [3, 2]>) -> f32 {
+  return f(&m[1], &m[2]);
+}
+
+fn main() -> i32 {
+  let mut m : Tensor<f32, [2, 2]> = [[1.0, 2.0], [30.0, 40.0]];
+  println!("a direct call: {}", sum_two(&m[1]));
+  println!("a function value: {}", row_to_function(sum_two, &m));
+  println!("a closure: {}", row_to_closure(|t : &Tensor<f32, [2]>| t[0] + t[1], &m));
+  let five : f32 = 5.0;
+  let with_five = row_to_closure(|t : &Tensor<f32, [2]>| t[0] + t[1] + five, &m);
+  println!("a closure that uses a local variable: {}", with_five);
+  let ops = Ops { f : sum_two };
+  println!("a struct field: {}", (ops.f)(&m[1]));
+
+  let wide : Tensor<f32, [2, 3]> = [[1.0, 2.0, 3.0], [30.0, 40.0, 50.0]];
+  let one : f32 = 1.0;
+  println!("a length known at run time, function value: {}", any_row_to_function(sum_any, &wide));
+  let wide_row = any_row_to_closure(|t : &Tensor<f32, [?]>| sum_any(t) + one, &wide);
+  println!("a length known at run time, closure: {}", wide_row);
+  println!("a function that takes any length: {}", row_of_two_to_function(sum_any, &m));
+
+  // `a[0][1]`, `a[1][0]` and `a[1][1]` all have different sums.
+  let a : Tensor<f32, [2, 2, 2]> = [[[1.0, 2.0], [3.0, 4.0]], [[150.0, 250.0], [300.0, 400.0]]];
+  println!("a 2D part of a 3D tensor, function value: {}", part_to_function(sum_four, &a));
+  let part = part_to_closure(|t : &Tensor<f32, [2, 2]>| sum_four(t) + one, &a);
+  println!("a 2D part of a 3D tensor, closure: {}", part);
+  println!("a row of a 3D tensor, function value: {}", inner_row_to_function(sum_two, &a));
+  let inner = inner_row_to_closure(|t : &Tensor<f32, [2]>| sum_two(t) + one, &a);
+  println!("a row of a 3D tensor, closure: {}", inner);
+
+  let d = tensor_from_function(doubled, &m);
+  println!("a function that returns a tensor: {} {}", d[0], d[1]);
+  let add_one = |t : &Tensor<f32, [2]>| -> Tensor<f32, [2]> {
+    let result : Tensor<f32, [2]> = [t[0] + one, t[1] + one];
+    result
+  };
+  let e = tensor_from_closure(add_one as |&Tensor<f32, [2]>| -> Tensor<f32, [2]>, &m);
+  println!("a closure that returns a tensor: {} {}", e[0], e[1]);
+  let give_back : fn(&Tensor<f32, [2]>) -> &Tensor<f32, [2]> = same;
+  println!("a function that returns a reference: {}", sum_two(give_back(&m[1])));
+
+  let three : Tensor<f32, [3, 2]> = [[1.0, 2.0], [30.0, 40.0], [500.0, 600.0]];
+  let pair_fn = two_rows_to_function(sum_pair, &three);
+  let pair_cl = two_rows_to_closure(|x : &Tensor<f32, [2]>, y : &Tensor<f32, [2]>| sum_pair(x, y) + one,
+    &three);
+  println!("two rows in one call: {} {}", pair_fn, pair_cl);
+
+  change_row(add_to_both, &mut m);
+  println!("a changed row: {} {} {} {}", m[0][0], m[0][1], m[1][0], m[1][1]);
+  return 0;
+}
