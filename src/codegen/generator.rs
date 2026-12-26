@@ -3069,13 +3069,20 @@ impl<'c> MeliorGenerator<'c> {
         )) {
             return None;
         }
-        let space = match p.written() {
+        Some(crate::arch::memory_space_dispatch_id(
+            &self.placement_space(p),
+        ))
+    }
+
+    /// The memory that `p` places a tensor in. Name resolution did not run on this AST, so when
+    /// the source names a device, `p.space` is only the guess of the parser.
+    pub(crate) fn placement_space(&self, p: &syntax::Placement) -> syntax::MemorySpace {
+        match p.written() {
             syntax::Written::Device => {
                 crate::arch::topology_default_space(&p.topology, &self.topologies)
             }
             syntax::Written::Space => p.space.clone(),
-        };
-        Some(crate::arch::memory_space_dispatch_id(&space))
+        }
     }
 
     pub(crate) fn enum_payload_type(&self, name: &str) -> Option<Type<'c>> {

@@ -1,0 +1,176 @@
+//===- a_transfer_names_the_memory_of_its_source.vx -------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A transfer tells the runtime which memory holds its source, with the number
+// `source_topology`. For a tensor on `Topology::Gpu[1]`, that is the number of
+// `Memory::HBM`, the memory that `Gpu` declares. The CUDA runtime stops the
+// program when a copy between GPUs starts on a number that it does not know.
+//
+// RUN: vxc %s --action emit-mlir 2>/dev/null | FileCheck %s
+// RUN: vxc %s -j 2 --action emit-mlir 2>/dev/null | FileCheck %s
+// RUN: vxc %s --legacy-codegen --action emit-mlir 2>/dev/null | FileCheck %s
+// RUN: vxc %s --action emit-llvm 2>/dev/null | FileCheck %s --check-prefix=LLVM
+// RUN: vxc %s -j 2 --action emit-llvm 2>/dev/null | FileCheck %s --check-prefix=LLVM
+// RUN: vxc %s --legacy-codegen --action emit-llvm 2>/dev/null | FileCheck %s --check-prefix=LLVM
+//
+// The numbers of the two memories, from copies out of host memory.
+// CHECK-LABEL: func.func @to_each_memory(
+// CHECK: target_topology = [[HBM:[0-9]+]] : i32{{.*}}space = "HBM"
+// CHECK: target_topology = [[NEAR:[0-9]+]] : i32{{.*}}space = "Near"
+//
+// CHECK-LABEL: func.func @result_of_a_call(
+// CHECK: source_topology = [[HBM]] : i32, space = "CPU_DRAM"
+// CHECK: source_topology = [[HBM]] : i32, space = "OtherHBM"
+// CHECK-LABEL: func.func @owned_to_the_same_gpu(
+// CHECK: source_topology = [[HBM]] : i32, space = "HBM"
+// CHECK-LABEL: func.func @owned_to_the_cpu(
+// CHECK: source_topology = [[HBM]] : i32, space = "CPU_DRAM"
+// CHECK-LABEL: func.func @owned_to_another_gpu(
+// CHECK: source_topology = [[HBM]] : i32, space = "OtherHBM"
+// CHECK-LABEL: func.func @let_with_a_type(
+// CHECK: source_topology = [[HBM]] : i32, space = "HBM"
+//
+// `Topology::HostDev` declares the memory of the CPU, so its tensors are not on
+// a device: a transfer names no source, and the program calls no device copy.
+// CHECK-LABEL: func.func @host_device_to_the_gpu(
+// CHECK: "vx.transfer"(
+// CHECK-NOT: source_topology
+// CHECK-SAME: space = "HBM"
+// CHECK-LABEL: func.func @host_device_to_the_cpu(
+// CHECK: "vx.transfer"(
+// CHECK-NOT: source_topology
+// CHECK-SAME: space = "CPU_DRAM"
+//
+// CHECK-LABEL: func.func @borrowed(
+// CHECK: source_topology = [[HBM]] : i32, space = "OtherHBM"
+// CHECK: source_topology = [[HBM]] : i32, space = "CPU_DRAM"
+//
+// `Memory::Near` is the memory of `Topology::Other`, not of `Topology::Near`.
+// CHECK-LABEL: func.func @from_near_memory(
+// CHECK: source_topology = [[NEAR]] : i32, space = "CPU_DRAM"
+//
+// LLVM-LABEL: llvm.func {{.*}}@host_device_to_the_gpu(
+// LLVM-NOT: vx_plugin_transfer_peer
+// LLVM: llvm.call @vx_plugin_alloc_and_transfer(
+// LLVM-LABEL: llvm.func {{.*}}@host_device_to_the_cpu(
+// LLVM-NOT: vx_plugin_transfer_device_to_host
+// LLVM-LABEL: llvm.func {{.*}}@borrowed(
+
+Memory CPU_DRAM {}
+Memory HBM {
+  capacity: 1 GiB, managed: explicit, scope: device
+}
+Memory OtherHBM {
+  capacity: 1 GiB, managed: explicit, scope: device
+}
+Memory Near {
+  capacity: 1 GiB, managed: explicit, scope: device
+}
+Topology Gpu {
+  arch: nvptx64,
+  memory: Memory::HBM,
+  count: 2,
+  visible: [Memory::HBM],
+  transfer Memory::CPU_DRAM -> Memory::HBM : 64 GB/s,
+  transfer Memory::HBM -> Memory::HBM : 64 GB/s,
+  transfer Memory::HBM -> Memory::OtherHBM : 64 GB/s,
+  transfer Memory::HBM -> Memory::CPU_DRAM : 64 GB/s
+}
+Topology OtherGpu {
+  arch: nvptx64,
+  memory: Memory::OtherHBM,
+  visible: [Memory::OtherHBM]
+}
+Topology Near {
+  arch: nvptx64,
+  memory: Memory::HBM,
+  visible: [Memory::HBM]
+}
+Topology Other {
+  arch: nvptx64,
+  memory: Memory::Near,
+  visible: [Memory::Near],
+  transfer Memory::CPU_DRAM -> Memory::Near : 64 GB/s,
+  transfer Memory::Near -> Memory::CPU_DRAM : 64 GB/s
+}
+Topology HostDev {
+  memory: Memory::CPU_DRAM,
+  visible: [Memory::CPU_DRAM]
+}
+
+// The order of the functions is the order of the checks. Without `-j`, the
+// compiler writes the functions that `main` calls in reverse alphabetical order,
+// and then the function that nothing calls.
+fn to_each_memory() -> void {
+  let _g = transfer(Tensor<f32, [4]>::fill(1.0), Topology::Gpu[1]);
+  let _n = transfer(Tensor<f32, [4]>::fill(1.0), Memory::Near);
+  return;
+}
+
+fn result_of_a_call() -> f32 {
+  let home = transfer(on_gpu_1(), Memory::CPU_DRAM);
+  let _g = transfer(on_gpu_1(), Topology::OtherGpu);
+  return home[0];
+}
+
+fn owned_to_the_same_gpu(t : Tensor<f32, [4], Topology::Gpu[1]>) -> void {
+  let _g = transfer(t, Topology::Gpu[1]);
+  return;
+}
+
+fn owned_to_the_cpu(t : Tensor<f32, [4], Topology::Gpu[1]>) -> f32 {
+  let home = transfer(t, Memory::CPU_DRAM);
+  return home[0];
+}
+
+fn owned_to_another_gpu(t : Tensor<f32, [4], Topology::Gpu[1]>) -> void {
+  let _g = transfer(t, Topology::OtherGpu);
+  return;
+}
+
+fn on_gpu_1() -> Tensor<f32, [4], Topology::Gpu[1]> {
+  return transfer(Tensor<f32, [4]>::fill(1.0), Topology::Gpu[1]);
+}
+
+fn let_with_a_type() -> void {
+  let g : Tensor<f32, [4], Topology::Gpu[1]> = on_gpu_1();
+  let _h = transfer(g, Topology::Gpu[1]);
+  return;
+}
+
+fn host_device_to_the_gpu(t : Tensor<f32, [4], Topology::HostDev>) -> void {
+  let _g = transfer(t, Topology::Gpu[0]);
+  return;
+}
+
+fn host_device_to_the_cpu(t : Tensor<f32, [4], Topology::HostDev>) -> f32 {
+  let home = transfer(t, Memory::CPU_DRAM);
+  return home[0];
+}
+
+fn borrowed(t : &Tensor<f32, [4], Topology::Gpu[1]>) -> f32 {
+  let _g = transfer(t, Topology::OtherGpu);
+  let home = transfer(t, Memory::CPU_DRAM);
+  return home[0];
+}
+
+fn from_near_memory(t : Tensor<f32, [4], Memory::Near>) -> f32 {
+  let home = transfer(t, Memory::CPU_DRAM);
+  return home[0];
+}
+
+fn main() -> i32 {
+  to_each_memory();
+  owned_to_the_same_gpu(on_gpu_1());
+  owned_to_another_gpu(on_gpu_1());
+  let_with_a_type();
+  host_device_to_the_gpu(transfer(Tensor<f32, [4]>::fill(1.0), Topology::HostDev));
+  let g = on_gpu_1();
+  print(result_of_a_call() + owned_to_the_cpu(on_gpu_1()) + borrowed(&g));
+  print(host_device_to_the_cpu(transfer(Tensor<f32, [4]>::fill(1.0), Topology::HostDev)));
+  return 0;
+}

@@ -2176,9 +2176,9 @@ impl<'r> Lowerer<'r> {
                 };
                 let mem_id = crate::arch::memory_space_dispatch_id(&t.space) as u32 as u64;
                 // Where the value is now, which its type says.
-                let source = self
-                    .infer_ast_type(&t.expr)
-                    .map_or(0, |ty| crate::arch::source_topology_id(&ty) as u32);
+                let source = self.infer_ast_type(&t.expr).map_or(0, |ty| {
+                    crate::arch::source_topology_id(&ty, |p| p.space.clone()) as u32
+                });
                 let shared = if t.shared {
                     crate::bytecode::TRANSFER_SHARED
                 } else {
