@@ -389,6 +389,7 @@ pub(crate) struct CheckerSnapshot {
     checking_assign_lhs: bool,
     borrowed_name: Option<crate::syntax::Span>,
     whole_value_name: Option<crate::syntax::Span>,
+    placed_field_root: Option<crate::syntax::Span>,
     checking_field_base: bool,
     next_id: u32,
     current_return_type: Option<Type>,
@@ -505,6 +506,7 @@ impl<'a> TypeChecker<'a> {
             range_can_be_here: _,
             borrowed_name,
             whole_value_name,
+            placed_field_root,
             checking_field_base,
             next_id,
             current_return_type,
@@ -595,6 +597,7 @@ impl<'a> TypeChecker<'a> {
             checking_assign_lhs: *checking_assign_lhs,
             borrowed_name: *borrowed_name,
             whole_value_name: *whole_value_name,
+            placed_field_root: *placed_field_root,
             checking_field_base: *checking_field_base,
             next_id: *next_id,
             current_return_type: current_return_type.clone(),
@@ -680,6 +683,7 @@ impl<'a> TypeChecker<'a> {
             checking_assign_lhs,
             borrowed_name,
             whole_value_name,
+            placed_field_root,
             checking_field_base,
             next_id,
             current_return_type,
@@ -758,6 +762,7 @@ impl<'a> TypeChecker<'a> {
         self.checking_assign_lhs = checking_assign_lhs;
         self.borrowed_name = borrowed_name;
         self.whole_value_name = whole_value_name;
+        self.placed_field_root = placed_field_root;
         self.checking_field_base = checking_field_base;
         self.next_id = next_id;
         self.current_return_type = current_return_type;
