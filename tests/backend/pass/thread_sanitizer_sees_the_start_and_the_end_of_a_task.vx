@@ -30,7 +30,7 @@ struct Slot {
 unsafe impl Send for Slot {}
 unsafe impl Sync for Slot {}
 
-fn multiply_by_eleven(s : &Slot) -> void {
+fn multiply_by_eleven(s : &mut Slot) -> void {
   let p = s.p;
   unsafe { let start = *p; *p = start * 11; }
 }
@@ -38,25 +38,25 @@ fn multiply_by_eleven(s : &Slot) -> void {
 fn main() -> i32 {
   let mut a : i64 = 0;
   let mut b : i64 = 0;
-  let sa = Slot { p : (&mut a) as *mut i64 };
-  let sb = Slot { p : (&mut b) as *mut i64 };
+  let mut sa = Slot { p : (&mut a) as *mut i64 };
+  let mut sb = Slot { p : (&mut b) as *mut i64 };
   unsafe { *sa.p = 1; *sb.p = 2; }
   tasks {
     spawn {
-      multiply_by_eleven(&sa);
+      multiply_by_eleven(&mut sa);
     };
     spawn {
-      multiply_by_eleven(&sb);
+      multiply_by_eleven(&mut sb);
     };
   };
   unsafe { println!("a {} b {}", *sa.p, *sb.p); }
   unsafe { *sa.p = 3; *sb.p = 4; }
   tasks {
     spawn {
-      multiply_by_eleven(&sa);
+      multiply_by_eleven(&mut sa);
     };
     spawn {
-      multiply_by_eleven(&sb);
+      multiply_by_eleven(&mut sb);
     };
   };
   unsafe { println!("a {} b {}", *sa.p, *sb.p); }
