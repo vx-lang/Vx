@@ -1734,6 +1734,14 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// The variable of the use `id`, for the prover. This finds the variable by its ID.
+    pub(crate) fn var_of_use(&self, id: &IdentifierExpr) -> crate::hir::prover::Var {
+        crate::hir::prover::Var {
+            name: id.name.clone(),
+            local: self.local_of_use(id),
+        }
+    }
+
     /// `e` for the prover: each name in it with no ID gets the local that the name is here. A
     /// name that a closure in `e` declares gets none.
     pub(crate) fn with_local_ids(&self, mut e: Expr) -> Expr {
