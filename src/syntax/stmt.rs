@@ -122,6 +122,15 @@ impl ForLoopStmt {
             across: None,
         }
     }
+
+    /// A use of the variable of the loop, with its local.
+    pub fn index_use(&self) -> super::expr::IdentifierExpr {
+        super::expr::IdentifierExpr {
+            local: self.local,
+            name: self.iter.as_str().into(),
+            span: self.span,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -321,6 +330,15 @@ pub struct DropStmt {
 }
 
 impl DropStmt {
+    /// A use of the flag, with its local.
+    pub fn flag_use(&self) -> Option<super::expr::IdentifierExpr> {
+        Some(super::expr::IdentifierExpr {
+            local: self.flag_local,
+            name: self.flag.clone()?,
+            span: Span::default(),
+        })
+    }
+
     /// Whether this drop frees the local that `l` declares.
     pub fn frees_the_local_of(&self, l: &LetDeclStmt) -> bool {
         match self.local {
@@ -364,13 +382,8 @@ impl DropStmt {
             body.insert(0, runtime(CANCEL_OFF, vec![limit]));
             body.push(runtime(CANCEL_ON, Vec::new()));
         }
-        let Some(flag) = &self.flag else {
+        let Some(flag) = self.flag_use() else {
             return Some(body);
-        };
-        let flag = IdentifierExpr {
-            local: self.flag_local,
-            name: flag.clone(),
-            span: Span::default(),
         };
         let not_moved = Expr::UnaryOp(UnaryOpExpr::new(
             UnaryOp::Not,

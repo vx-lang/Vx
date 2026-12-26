@@ -544,7 +544,7 @@ pub(crate) enum WaitingDrop<'c> {
     /// a struct being dropped.
     Tensor {
         buffer: melior::ir::Value<'c, 'c>,
-        flag: Option<crate::symbol::Symbol>,
+        flag: Option<syntax::IdentifierExpr>,
         field: bool,
         /// For a field in a device memory: the topology whose plugin frees it.
         placed: Option<i32>,
@@ -2249,7 +2249,7 @@ impl<'c> MeliorGenerator<'c> {
         }
         let drop = WaitingDrop::Tensor {
             buffer,
-            flag: d.flag.clone(),
+            flag: d.flag_use(),
             field: d.expr.is_some() || local.is_some_and(|l| self.payload_tensors.contains(&l)),
             placed: d.placement.as_ref().and_then(|p| self.placed_topology(p)),
         };
@@ -2331,14 +2331,14 @@ impl<'c> MeliorGenerator<'c> {
     pub(crate) fn emit_drop(
         &mut self,
         buffer: melior::ir::Value<'c, 'c>,
-        flag: Option<crate::symbol::Symbol>,
+        flag: Option<syntax::IdentifierExpr>,
         field: Option<Option<i32>>,
         block: melior::ir::BlockRef<'c, 'c>,
     ) -> Result<(), LowerError> {
         let mut operands = vec![buffer];
-        if let Some(flag) = flag {
-            let name = Expr::Identifier(syntax::IdentifierExpr::new(flag, self.current_span));
-            let (moved, _, _) = self.generate_expr(&name, block)?;
+        if let Some(mut flag) = flag {
+            flag.span = self.current_span;
+            let (moved, _, _) = self.generate_expr(&Expr::Identifier(flag), block)?;
             operands.push(moved);
         }
         let mut op = melior::ir::operation::OperationBuilder::new("vx.drop", self.loc())
