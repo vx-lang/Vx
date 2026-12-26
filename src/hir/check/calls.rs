@@ -5531,7 +5531,7 @@ impl<'a> TypeChecker<'a> {
                     {
                         match &**obj {
                             Expr::Identifier(id)
-                                if !self.refuse_move_behind_ref(&id.name, &id.name, &id.span) =>
+                                if !self.refuse_move_behind_ref(id, &id.name, &id.span) =>
                             {
                                 self.consume_use(id);
                             }

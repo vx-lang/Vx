@@ -914,7 +914,7 @@ impl<'a> TypeChecker<'a> {
                             && ty.is_linear()
                             && !self.is_copy(&ty)
                             && !self.speculating
-                            && !self.refuse_move_behind_ref(name.as_ref(), name.as_ref(), &span)
+                            && !self.refuse_move_behind_ref(id, name.as_ref(), &span)
                         {
                             // `refuse_a_move_of_the_receiver` reports a move of a receiver.
                             let borrowed = self
@@ -1067,7 +1067,8 @@ impl<'a> TypeChecker<'a> {
             return;
         }
         let place = Self::field_place(&root, &path);
-        if self.refuse_move_behind_ref(&root, &place, &access.span) {
+        let root_use = crate::hir::places::root_use(expr).expect("a place with a name has a root");
+        if self.refuse_move_behind_ref(root_use, &place, &access.span) {
             return;
         }
         if matches!(

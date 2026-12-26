@@ -16,7 +16,6 @@
 use super::super::*;
 use super::old_values::{OldValues, Place};
 use super::raw::expr_mentions;
-use crate::hir::borrow_cx::insert_shared;
 use crate::hir::check::else_if_uses;
 use crate::hir::check_state::{
     ComptimeCheck, ComptimeCheckProblem, ComptimeCheckProblemKind, ComptimeEvalFlow, Fact,
@@ -26,6 +25,7 @@ use crate::hir::prover::substitute_names;
 use crate::symbol::Symbol;
 use crate::syntax::expr::visit_expr;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 /// What running a `comptime` block produced.
 enum ComptimeFold {
@@ -1414,27 +1414,34 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// The names of `pattern`, just bound by a `match` on a reference, are parts of a value that
-    /// someone else owns.
+    /// The variables of `pattern`, just bound by a `match` on a reference, are parts of a value
+    /// that someone else owns.
     fn mark_bound_behind_ref(&mut self, pattern: &Pattern) {
         let mut bound = Vec::new();
-        pattern_names(pattern, &mut bound);
-        let scope = self
-            .borrow
-            .bound_behind_ref
-            .last_mut()
-            .expect("a match arm has a scope");
-        for name in &bound {
-            insert_shared(scope, name);
+        pattern_binders(pattern, &mut bound);
+        for binder in &bound {
+            let local = binder
+                .local
+                .expect("the numbering pass gives each binder an ID");
+            if !self.borrow.bound_behind_ref.contains(&local) {
+                Rc::make_mut(&mut self.borrow.bound_behind_ref).insert(local);
+            }
         }
     }
 
-    /// E4008 when `place` is, or is part of, a name that a `match` on a reference bound. The
-    /// value stays with its owner, which drops it. Answers whether it refused.
-    pub(crate) fn refuse_move_behind_ref(&mut self, root: &str, place: &str, span: &Span) -> bool {
+    /// E4008 when `place` is, or is part of, a variable that a `match` on a reference bound.
+    /// `root` is the use of that variable. The value stays with its owner, which drops it.
+    /// Answers whether it refused.
+    pub(crate) fn refuse_move_behind_ref(
+        &mut self,
+        root: &IdentifierExpr,
+        place: &str,
+        span: &Span,
+    ) -> bool {
         if self.speculating || !self.is_bound_behind_ref(root) {
             return false;
         }
+        let root = root.name.as_ref();
         self.errors.error_with_code(
             crate::diagnostic::DiagnosticCode::E4008,
             format!(
@@ -2047,7 +2054,7 @@ impl<'a> TypeChecker<'a> {
                 self.warn_wait_again_after_cancel(&expr_ty, arms);
                 let behind_ref = matches!(expr_ty, Type::Borrow { .. })
                     || matches!(&**match_expr, Expr::Identifier(id)
-                        if self.is_bound_behind_ref(id.name.as_ref()));
+                        if self.is_bound_behind_ref(id));
                 // Only a pattern with payload names binds a part of the value.
                 *binds_references = matches!(expr_ty, Type::Borrow { .. })
                     && arms.iter().any(|arm| {
@@ -2718,7 +2725,11 @@ impl<'a> TypeChecker<'a> {
                         if matches!(ty, Type::Tensor(_, _, _))
                             && !borrows.contains_key(name)
                             && (self.is_copy(ty)
-                                || !self.refuse_move_behind_ref(name, name, &e.span))
+                                || !self.refuse_move_behind_ref(
+                                    &self.var(name).as_use(),
+                                    name,
+                                    &e.span,
+                                ))
                         {
                             self.consume(name.as_ref());
                         }
