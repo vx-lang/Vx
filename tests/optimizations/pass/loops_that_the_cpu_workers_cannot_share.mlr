@@ -1,0 +1,226 @@
+// The compiler splits a parallel loop among the CPU workers only when the kernel has:
+// - one store marked as the start of the loop (`vx.parallel_init`),
+// - in the same reachable block and after it, one store marked as the end (`vx.parallel_bound`),
+// - the value of the end known before the store of the start.
+// The compiler does not split the loop of any other kernel here. Its launch keeps `launch=64`,
+// because a GPU can still run the 64 passes in parallel. The launch has no `host_split=1`, so
+// the CPU runs the kernel on one worker.
+// RUN: vx-opt %s --vx-to-llvm -o %t.mlir
+// RUN: FileCheck %s --check-prefix=LAUNCH < %t.mlir
+// RUN: FileCheck %s --implicit-check-not="call @vx_host_worker" < %t.mlir
+// RUN: vx-opt %t.mlir --pass-pipeline="builtin.module(convert-cf-to-llvm,convert-arith-to-llvm,finalize-memref-to-llvm,convert-func-to-llvm,reconcile-unrealized-casts)" -o /dev/null
+
+module {
+  // LAUNCH-DAG: "no_end\00abi=1\00topo=100\00launch=64\00")
+  // CHECK-LABEL: func.func @no_end(
+  vx.kernel @no_end(100) {vx_parallel_trip = 64 : i64} : (memref<i32>) -> () {
+  ^bb0(%i: memref<i32>):
+    %c0 = arith.constant 0 : i32
+    memref.store %c0, %i[] {vx.parallel_init} : memref<i32>
+    vx.return
+  }
+
+  // LAUNCH-DAG: "two_starts\00abi=1\00topo=100\00launch=64\00")
+  // CHECK-LABEL: func.func @two_starts(
+  vx.kernel @two_starts(100) {vx_parallel_trip = 64 : i64} : (memref<i32>, memref<i32>) -> () {
+  ^bb0(%i: memref<i32>, %end: memref<i32>):
+    %c0 = arith.constant 0 : i32
+    %c64 = arith.constant 64 : i32
+    memref.store %c0, %i[] {vx.parallel_init} : memref<i32>
+    memref.store %c0, %i[] {vx.parallel_init} : memref<i32>
+    memref.store %c64, %end[] {vx.parallel_bound} : memref<i32>
+    vx.return
+  }
+
+  // The operation marked as the start stores no number.
+  // LAUNCH-DAG: "start_with_no_number\00abi=1\00topo=100\00launch=64\00")
+  // CHECK-LABEL: func.func @start_with_no_number(
+  vx.kernel @start_with_no_number(100) {vx_parallel_trip = 64 : i64} : (memref<i32>) -> () {
+  ^bb0(%end: memref<i32>):
+    %c64 = arith.constant 64 : i32
+    vx.barrier {vx.parallel_init}
+    memref.store %c64, %end[] {vx.parallel_bound} : memref<i32>
+    vx.return
+  }
+
+  // The operation marked as the end stores no number.
+  // LAUNCH-DAG: "end_with_no_number\00abi=1\00topo=100\00launch=64\00")
+  // CHECK-LABEL: func.func @end_with_no_number(
+  vx.kernel @end_with_no_number(100) {vx_parallel_trip = 64 : i64} : (memref<i32>) -> () {
+  ^bb0(%i: memref<i32>):
+    %c0 = arith.constant 0 : i32
+    memref.store %c0, %i[] {vx.parallel_init} : memref<i32>
+    vx.barrier {vx.parallel_bound}
+    vx.return
+  }
+
+  // The loop counts in `index`, a type with no fixed number of bits.
+  // LAUNCH-DAG: "index_counter\00abi=1\00topo=100\00launch=64\00")
+  // CHECK-LABEL: func.func @index_counter(
+  vx.kernel @index_counter(100) {vx_parallel_trip = 64 : i64} : (memref<index>, memref<index>) -> () {
+  ^bb0(%i: memref<index>, %end: memref<index>):
+    %c0 = arith.constant 0 : index
+    %c64 = arith.constant 64 : index
+    memref.store %c0, %i[] {vx.parallel_init} : memref<index>
+    memref.store %c64, %end[] {vx.parallel_bound} : memref<index>
+    vx.return
+  }
+
+  // LAUNCH-DAG: "start_and_end_of_two_types\00abi=1\00topo=100\00launch=64\00")
+  // CHECK-LABEL: func.func @start_and_end_of_two_types(
+  vx.kernel @start_and_end_of_two_types(100) {vx_parallel_trip = 64 : i64} : (memref<i32>, memref<i64>) -> () {
+  ^bb0(%i: memref<i32>, %end: memref<i64>):
+    %c0 = arith.constant 0 : i32
+    %c64 = arith.constant 64 : i64
+    memref.store %c0, %i[] {vx.parallel_init} : memref<i32>
+    memref.store %c64, %end[] {vx.parallel_bound} : memref<i64>
+    vx.return
+  }
+
+  // LAUNCH-DAG: "end_computed_after_the_start\00abi=1\00topo=100\00launch=64\00")
+  // CHECK-LABEL: func.func @end_computed_after_the_start(
+  vx.kernel @end_computed_after_the_start(100) {vx_parallel_trip = 64 : i64} : (memref<i32>, memref<i32>, i32) -> () {
+  ^bb0(%i: memref<i32>, %end: memref<i32>, %n: i32):
+    %c0 = arith.constant 0 : i32
+    memref.store %c0, %i[] {vx.parallel_init} : memref<i32>
+    %last = arith.addi %n, %n : i32
+    memref.store %last, %end[] {vx.parallel_bound} : memref<i32>
+    vx.return
+  }
+
+  // LAUNCH-DAG: "end_stored_before_the_start\00abi=1\00topo=100\00launch=64\00")
+  // CHECK-LABEL: func.func @end_stored_before_the_start(
+  vx.kernel @end_stored_before_the_start(100) {vx_parallel_trip = 64 : i64} : (memref<i32>, memref<i32>) -> () {
+  ^bb0(%i: memref<i32>, %end: memref<i32>):
+    %c0 = arith.constant 0 : i32
+    %c64 = arith.constant 64 : i32
+    memref.store %c64, %end[] {vx.parallel_bound} : memref<i32>
+    memref.store %c0, %i[] {vx.parallel_init} : memref<i32>
+    vx.return
+  }
+
+  // LAUNCH-DAG: "end_in_another_block\00abi=1\00topo=100\00launch=64\00")
+  // CHECK-LABEL: func.func @end_in_another_block(
+  vx.kernel @end_in_another_block(100) {vx_parallel_trip = 64 : i64} : (memref<i32>, memref<i32>, i1) -> () {
+  ^bb0(%i: memref<i32>, %end: memref<i32>, %flag: i1):
+    %c0 = arith.constant 0 : i32
+    %c64 = arith.constant 64 : i32
+    memref.store %c0, %i[] {vx.parallel_init} : memref<i32>
+    cf.cond_br %flag, ^then, ^done
+  ^then:
+    memref.store %c64, %end[] {vx.parallel_bound} : memref<i32>
+    cf.br ^done
+  ^done:
+    vx.return
+  }
+
+  // An unreachable block holds the loop markers, so the compiler leaves it untouched.
+  // LAUNCH-DAG: "loop_in_unreachable_block\00abi=1\00topo=100\00launch=64\00")
+  // CHECK-LABEL: func.func @loop_in_unreachable_block(
+  vx.kernel @loop_in_unreachable_block(100) {vx_parallel_trip = 64 : i64} : (memref<i32>, memref<i32>) -> () {
+  ^bb0(%i: memref<i32>, %end: memref<i32>):
+    %c0 = arith.constant 0 : i32
+    %c64 = arith.constant 64 : i32
+    vx.return
+  ^dead:
+    memref.store %c0, %i[] {vx.parallel_init} : memref<i32>
+    memref.store %c64, %end[] {vx.parallel_bound} : memref<i32>
+    vx.return
+  }
+
+  // This region has a loop of 64 blocks with 32 threads each, and the CPU does not share it.
+  // LAUNCH-DAG: "blocks_of_threads\00abi=1\00topo=100\00launch=64,32\00")
+  // CHECK-LABEL: func.func @blocks_of_threads(
+  vx.kernel @blocks_of_threads(100) {vx_parallel_trip = 64 : i64, vx_parallel_two_level} : (memref<i32>, memref<i32>) -> () {
+  ^bb0(%i: memref<i32>, %end: memref<i32>):
+    %c0 = arith.constant 0 : i32
+    %c64 = arith.constant 64 : i32
+    memref.store %c0, %i[] {vx.parallel_init} : memref<i32>
+    memref.store %c64, %end[] {vx.parallel_bound} : memref<i32>
+    vx.return
+  }
+
+  // An `across` loop starts at the number of its block, so the CPU workers already share its
+  // blocks. The compiler must not split the loop a second time. The launch says `host_blocks=1`.
+  // LAUNCH-DAG: "loop_of_blocks\00abi=1\00topo=100\00grid=64\00block=32\00grid_loops=1\00host_blocks=1\00launch=64\00")
+  // CHECK-LABEL: func.func @loop_of_blocks(
+  // CHECK: call @vx_host_worker_id()
+  // CHECK: call @vx_host_worker_count()
+  vx.kernel @loop_of_blocks(100) {vx.across, vx_parallel_trip = 64 : i64} : (memref<i32>, memref<i32>, memref<index>) -> () {
+  ^bb0(%i: memref<i32>, %end: memref<i32>, %block: memref<index>):
+    %c0 = arith.constant 0 : i32
+    %c64 = arith.constant 64 : i32
+    %first = gpu.block_id x
+    %blocks = gpu.grid_dim x
+    memref.store %first, %block[] : memref<index>
+    memref.store %blocks, %block[] : memref<index>
+    memref.store %c0, %i[] {vx.parallel_init} : memref<i32>
+    memref.store %c64, %end[] {vx.parallel_bound} : memref<i32>
+    vx.return
+  }
+
+  // The compiler splits the last three loops. The first comes after a branch, with its start
+  // and end in the entry block.
+  // LAUNCH-DAG: "loop_after_a_branch\00abi=1\00topo=100\00launch=64\00host_split=1\00")
+  // CHECK-LABEL: func.func @loop_after_a_branch(
+  // CHECK: call @vx_host_worker_id()
+  // CHECK: call @vx_host_worker_count()
+  vx.kernel @loop_after_a_branch(100) {vx_parallel_trip = 64 : i64} : (memref<i32>, memref<i32>, i1) -> () {
+  ^bb0(%i: memref<i32>, %end: memref<i32>, %flag: i1):
+    %c0 = arith.constant 0 : i32
+    %c64 = arith.constant 64 : i32
+    cf.cond_br %flag, ^then, ^loop
+  ^then:
+    cf.br ^loop
+  ^loop:
+    memref.store %c0, %i[] {vx.parallel_init} : memref<i32>
+    memref.store %c64, %end[] {vx.parallel_bound} : memref<i32>
+    vx.return
+  }
+
+  // A loop whose number of passes is known at run time carries `launch=$0` and `host_split=1`.
+  // LAUNCH-DAG: "run_time_number_of_passes\00abi=1\00topo=100\00launch=$0\00host_split=1\00")
+  // CHECK-LABEL: func.func @run_time_number_of_passes(
+  // CHECK: call @vx_host_worker_id()
+  // CHECK: call @vx_host_worker_count()
+  vx.kernel @run_time_number_of_passes(100) {vx_parallel_trip = 0 : i64} : (memref<i32>, memref<i32>, i32) -> () {
+  ^bb0(%i: memref<i32>, %end: memref<i32>, %n: i32):
+    %c0 = arith.constant 0 : i32
+    memref.store %c0, %i[] {vx.parallel_init} : memref<i32>
+    memref.store %n, %end[] {vx.parallel_bound} : memref<i32>
+    vx.return
+  }
+
+  // The launch does not know the number of passes, so it has no `launch=`. The runtime then
+  // uses one worker, and `host_split=1` would say nothing.
+  // LAUNCH-DAG: "unknown_number_of_passes\00abi=1\00topo=100\00")
+  // CHECK-LABEL: func.func @unknown_number_of_passes(
+  // CHECK: call @vx_host_worker_id()
+  // CHECK: call @vx_host_worker_count()
+  vx.kernel @unknown_number_of_passes(100) {vx_parallel_trip = 0 : i64} : (memref<i32>, memref<i32>, i32) -> () {
+  ^bb0(%i: memref<i32>, %end: memref<i32>, %n: i32):
+    %c0 = arith.constant 0 : i32
+    memref.store %c0, %i[] {vx.parallel_init} : memref<i32>
+    memref.store %n, %end[] {vx.parallel_bound} : memref<i32>
+    vx.return
+  }
+
+  func.func @main(%i: memref<i32>, %end: memref<i32>, %wide: memref<i64>, %index: memref<index>, %n: i32, %flag: i1) {
+    vx.launch @no_end(%i) {topology = 100 : i32, vx_parallel_trip = 64 : i64} : (memref<i32>) -> ()
+    vx.launch @two_starts(%i, %end) {topology = 100 : i32, vx_parallel_trip = 64 : i64} : (memref<i32>, memref<i32>) -> ()
+    vx.launch @start_with_no_number(%end) {topology = 100 : i32, vx_parallel_trip = 64 : i64} : (memref<i32>) -> ()
+    vx.launch @end_with_no_number(%i) {topology = 100 : i32, vx_parallel_trip = 64 : i64} : (memref<i32>) -> ()
+    vx.launch @index_counter(%index, %index) {topology = 100 : i32, vx_parallel_trip = 64 : i64} : (memref<index>, memref<index>) -> ()
+    vx.launch @start_and_end_of_two_types(%i, %wide) {topology = 100 : i32, vx_parallel_trip = 64 : i64} : (memref<i32>, memref<i64>) -> ()
+    vx.launch @end_computed_after_the_start(%i, %end, %n) {topology = 100 : i32, vx_parallel_trip = 64 : i64} : (memref<i32>, memref<i32>, i32) -> ()
+    vx.launch @end_stored_before_the_start(%i, %end) {topology = 100 : i32, vx_parallel_trip = 64 : i64} : (memref<i32>, memref<i32>) -> ()
+    vx.launch @end_in_another_block(%i, %end, %flag) {topology = 100 : i32, vx_parallel_trip = 64 : i64} : (memref<i32>, memref<i32>, i1) -> ()
+    vx.launch @loop_in_unreachable_block(%i, %end) {topology = 100 : i32, vx_parallel_trip = 64 : i64} : (memref<i32>, memref<i32>) -> ()
+    vx.launch @blocks_of_threads(%i, %end) {topology = 100 : i32, vx_parallel_trip = 64 : i64, vx_parallel_two_level, vx_parallel_threads = 32 : i64} : (memref<i32>, memref<i32>) -> ()
+    vx.launch @loop_of_blocks(%i, %end, %index) {topology = 100 : i32, vx.across, vx.launch_grid = "64", vx.launch_block = "32", vx_parallel_trip = 64 : i64} : (memref<i32>, memref<i32>, memref<index>) -> ()
+    vx.launch @loop_after_a_branch(%i, %end, %flag) {topology = 100 : i32, vx_parallel_trip = 64 : i64} : (memref<i32>, memref<i32>, i1) -> ()
+    vx.launch @run_time_number_of_passes(%i, %end, %n) {topology = 100 : i32, vx_parallel_trip = 0 : i64, vx.launch_trip = "$0", vx.launch_values = 1 : i32} : (memref<i32>, memref<i32>, i32) -> ()
+    vx.launch @unknown_number_of_passes(%i, %end, %n) {topology = 100 : i32, vx_parallel_trip = 0 : i64} : (memref<i32>, memref<i32>, i32) -> ()
+    return
+  }
+}

@@ -27,7 +27,7 @@
 
 #include <stdio.h>
 #include <stdlib.h> /* vx_host_refuse_coop: abort */
-#include <string.h> /* vx_host_worker_count_for: strchr */
+#include <string.h> /* vx_host_worker_count_for: strcmp */
 #include <vector>
 
 #include <dlfcn.h>
@@ -166,9 +166,10 @@ extern "C" int64_t vx_host_worker_count(void) { return vx_host_worker_total; }
 /// the work is done N times and every captured write races with N-1 copies of
 /// itself.
 ///
-/// `launch=` is emitted for exactly the regions `parallel_outer_for` proved, so
-/// its presence IS the proof travelling to the runtime. The comma form is the
-/// two-level one (`launch=B,T`, Vx#379), whose host clone is not split --
+/// `host_split=1` says that the compiler split the loop of the host copy, and
+/// `launch=` gives the trip of that loop. `launch=` alone is for a GPU, so it
+/// does not prove that the host copy was split. The comma form is the
+/// two-level one (`launch=B,T`, Vx#379), whose host copy is not split --
 /// what a host worker should own across a block/thread mapping is a separate
 /// question -- so it is declined here rather than half-driven.
 ///
@@ -185,7 +186,10 @@ static inline int vx_host_worker_count_for(const void *payload,
                                            const int32_t *arg_tags,
                                            int64_t num_args) {
   long trip;
-  if (vx_payload_field(payload, payload_size, "launch=")) {
+  const char *host_split =
+      vx_payload_field(payload, payload_size, "host_split=");
+  if (host_split && strcmp(host_split, "1") == 0 &&
+      vx_payload_field(payload, payload_size, "launch=")) {
     long threads;
     trip = vx_launch_trip(payload, payload_size, device_args, arg_tags,
                           num_args, &threads);

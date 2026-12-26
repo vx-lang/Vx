@@ -1,0 +1,45 @@
+// The `launch=` of this kernel says that the 64 passes of its loop can run in parallel. But the
+// kernel has no `vx.parallel_bound`, so the compiler cannot split the loop, and each CPU worker
+// would run all 64 passes. So the CPU must run the kernel on one worker, also when
+// VX_HOST_THREADS allows 8. Each pass writes the number of workers, and the program exits with
+// that number.
+// RUN: vx-opt %s --pass-pipeline="builtin.module(vx-to-llvm,convert-cf-to-llvm,convert-arith-to-llvm,finalize-memref-to-llvm,convert-func-to-llvm,reconcile-unrealized-casts,vx-hide-program-symbols)" -o %t.mlir
+// RUN: env VX_HOST_THREADS=8 not vxc %t.mlir -x mlir 2>&1 | FileCheck %s
+// CHECK: [JIT] Program exited with code: 1
+
+module {
+  func.func private @vx_host_worker_count() -> i64
+
+  vx.kernel @loop_with_no_end_marker(100) {vx_parallel_trip = 64 : i64} : (memref<64xi64>) -> () {
+  ^bb0(%o: memref<64xi64>):
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %c64 = arith.constant 64 : i32
+    %i = memref.alloca() : memref<i32>
+    memref.store %c0, %i[] {vx.parallel_init} : memref<i32>
+    cf.br ^test
+  ^test:
+    %now = memref.load %i[] : memref<i32>
+    %more = arith.cmpi slt, %now, %c64 : i32
+    cf.cond_br %more, ^body, ^done
+  ^body:
+    %at = arith.index_cast %now : i32 to index
+    %workers = func.call @vx_host_worker_count() : () -> i64
+    memref.store %workers, %o[%at] : memref<64xi64>
+    %next = arith.addi %now, %c1 : i32
+    memref.store %next, %i[] : memref<i32>
+    cf.br ^test
+  ^done:
+    vx.return
+  }
+
+  func.func @main() -> i32 {
+    %o = memref.alloc() : memref<64xi64>
+    vx.launch @loop_with_no_end_marker(%o) {topology = 100 : i32, vx_parallel_trip = 64 : i64} : (memref<64xi64>) -> ()
+    vx.barrier
+    %c63 = arith.constant 63 : index
+    %workers = memref.load %o[%c63] : memref<64xi64>
+    %code = arith.trunci %workers : i64 to i32
+    return %code : i32
+  }
+}

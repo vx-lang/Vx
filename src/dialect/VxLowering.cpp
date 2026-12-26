@@ -10948,9 +10948,11 @@ struct LaunchOpLowering : public OpRewritePattern<vx::LaunchOp> {
     // A trip known only at run time is a launch value, `$j`. With no launch
     // value there is no `launch=`, and the kernel gets one thread.
     auto trip = op->getAttrOfType<IntegerAttr>("vx_parallel_trip");
+    bool hasLaunch = false;
     if (auto text = op->getAttrOfType<StringAttr>("vx.launch_trip")) {
       payload += "launch=" + text.getValue().str();
       payload.push_back('\0');
+      hasLaunch = true;
     } else if (trip && trip.getInt() > 0) {
       payload += "launch=";
       payload += std::to_string(trip.getInt());
@@ -10966,6 +10968,13 @@ struct LaunchOpLowering : public OpRewritePattern<vx::LaunchOp> {
         payload += ",";
         payload += std::to_string(th);
       }
+      payload.push_back('\0');
+      hasLaunch = true;
+    }
+    // The host copy runs one worker's slice of the loop, whose trip `launch=`
+    // gives.
+    if (hasLaunch && op->hasAttr("vx.host_split")) {
+      payload += "host_split=1";
       payload.push_back('\0');
     }
 
@@ -11220,6 +11229,19 @@ struct LaunchOpLowering : public OpRewritePattern<vx::LaunchOp> {
   }
 };
 
+/// The declaration of `name`, one of the two runtime queries of a host worker.
+/// Each module declares it once.
+static func::FuncOp declareHostWorkerQuery(ModuleOp module, StringRef name) {
+  if (auto existing = module.lookupSymbol<func::FuncOp>(name))
+    return existing;
+  OpBuilder b = OpBuilder::atBlockBegin(module.getBody());
+  auto decl =
+      func::FuncOp::create(b, UnknownLoc::get(module.getContext()), name,
+                           b.getFunctionType({}, {b.getI64Type()}));
+  decl.setPrivate();
+  return decl;
+}
+
 /// Give each host worker a contiguous slice of a proved-parallel loop.
 ///
 /// The device clone of the same loop is grid-strided: thread `t` walks
@@ -11245,65 +11267,54 @@ struct LaunchOpLowering : public OpRewritePattern<vx::LaunchOp> {
 /// A runtime that has no thread pool answers 0 and 1 and gets today's behaviour
 /// with no special case anywhere.
 ///
-/// Anything unexpected leaves the loop serial rather than half-split: a missing
-/// marker, several of either, a bound that is not an integer, or an end whose
-/// definition does not reach the start's store. Correctness does not depend on
-/// this firing.
-static void splitOuterLoopAcrossWorkers(func::FuncOp fn,
-                                        PatternRewriter &rewriter) {
+/// Returns true when it split the loop, and false when it left the kernel as it
+/// was. That happens on a missing or repeated marker, a non-integer bound, an
+/// unreachable store, or an end not known before the start. Each worker of an
+/// unsplit kernel would run the whole loop, so the runtime must give it one
+/// worker. The caller marks each launch of a split kernel, and the payload then
+/// says `host_split=1`.
+static bool splitOuterLoopAcrossWorkers(vx::KernelOp kernel) {
   SmallVector<Operation *> inits, bounds;
-  fn.walk([&](Operation *o) {
+  kernel.getBody().walk([&](Operation *o) {
     if (o->hasAttr("vx.parallel_init"))
       inits.push_back(o);
     if (o->hasAttr("vx.parallel_bound"))
       bounds.push_back(o);
   });
   if (inits.size() != 1 || bounds.size() != 1)
-    return;
+    return false;
 
   Operation *initStore = inits.front();
   Operation *boundStore = bounds.front();
+  if (initStore->getNumOperands() < 1 || boundStore->getNumOperands() < 1)
+    return false;
   Value lb = initStore->getOperand(0);
   Value ub = boundStore->getOperand(0);
   Type ivTy = lb.getType();
   if (!ivTy.isSignlessInteger() || ub.getType() != ivTy)
-    return;
+    return false;
 
-  // The arithmetic goes in front of the start's store, so both ends have to be
-  // available there. A block argument always is; a computed value has to have
-  // been computed earlier in the same block. A literal bound is a constant at
-  // the top of the entry block, and a bound known only at run time is often an
-  // argument. This is the check that says so rather than assuming it.
-  auto reaches = [&](Value v) {
-    Operation *def = v.getDefiningOp();
-    if (!def)
-      return true; // a block argument
-    return def->getBlock() == initStore->getBlock() &&
-           def->isBeforeInBlock(initStore);
-  };
-  if (!reaches(lb) || !reaches(ub))
-    return;
+  // The arithmetic goes in front of the start's store. Both stores must sit in
+  // the same reachable block, with the start first. Checking reachability
+  // avoids MLIR treating every value as dominating an unreachable block. The
+  // start is already an operand of its store, so only the end needs a
+  // dominance check.
+  DominanceInfo dominance(kernel);
+  for (Operation *cur = initStore; cur != kernel; cur = cur->getParentOp()) {
+    if (!dominance.isReachableFromEntry(cur->getBlock()))
+      return false;
+  }
+  if (initStore->getBlock() != boundStore->getBlock() ||
+      !initStore->isBeforeInBlock(boundStore) ||
+      !dominance.properlyDominates(ub, initStore))
+    return false;
 
-  ModuleOp module = fn->getParentOfType<ModuleOp>();
+  ModuleOp module = kernel->getParentOfType<ModuleOp>();
   Location loc = initStore->getLoc();
-  Type i64Ty = rewriter.getI64Type();
-
-  // Declare the two runtime queries once per module.
-  auto queryFor = [&](StringRef name) -> func::FuncOp {
-    if (auto existing = module.lookupSymbol<func::FuncOp>(name))
-      return existing;
-    OpBuilder::InsertionGuard guard(rewriter);
-    rewriter.setInsertionPointToStart(module.getBody());
-    auto decl = rewriter.create<func::FuncOp>(
-        loc, name, rewriter.getFunctionType({}, {i64Ty}));
-    decl.setPrivate();
-    return decl;
-  };
-  func::FuncOp idFn = queryFor("vx_host_worker_id");
-  func::FuncOp countFn = queryFor("vx_host_worker_count");
-
-  OpBuilder::InsertionGuard guard(rewriter);
-  rewriter.setInsertionPoint(initStore);
+  func::FuncOp idFn = declareHostWorkerQuery(module, "vx_host_worker_id");
+  func::FuncOp countFn = declareHostWorkerQuery(module, "vx_host_worker_count");
+  OpBuilder builder(initStore);
+  Type i64Ty = builder.getI64Type();
 
   // The arithmetic is in i64, or in the type of the induction variable when it
   // is wider, so `trip + workers - 1` cannot overflow a narrow type. The start
@@ -11316,66 +11327,65 @@ static void splitOuterLoopAcrossWorkers(func::FuncOp fn,
     if (v.getType() == calcTy)
       return v;
     if (fromIv && isUnsigned)
-      return rewriter.create<arith::ExtUIOp>(loc, calcTy, v);
-    return rewriter.create<arith::ExtSIOp>(loc, calcTy, v);
+      return builder.create<arith::ExtUIOp>(loc, calcTy, v);
+    return builder.create<arith::ExtSIOp>(loc, calcTy, v);
   };
   auto narrow = [&](Value v) -> Value {
     if (v.getType() == ivTy)
       return v;
-    return rewriter.create<arith::TruncIOp>(loc, ivTy, v);
+    return builder.create<arith::TruncIOp>(loc, ivTy, v);
   };
   auto divide = [&](Value a, Value b) -> Value {
     if (isUnsigned)
-      return rewriter.create<arith::DivUIOp>(loc, a, b);
-    return rewriter.create<arith::DivSIOp>(loc, a, b);
+      return builder.create<arith::DivUIOp>(loc, a, b);
+    return builder.create<arith::DivSIOp>(loc, a, b);
   };
   auto least = [&](Value a, Value b) -> Value {
     if (isUnsigned)
-      return rewriter.create<arith::MinUIOp>(loc, a, b);
-    return rewriter.create<arith::MinSIOp>(loc, a, b);
+      return builder.create<arith::MinUIOp>(loc, a, b);
+    return builder.create<arith::MinSIOp>(loc, a, b);
   };
   Value wid =
-      widen(rewriter.create<func::CallOp>(loc, idFn).getResult(0), false);
+      widen(builder.create<func::CallOp>(loc, idFn).getResult(0), false);
   Value wcount =
-      widen(rewriter.create<func::CallOp>(loc, countFn).getResult(0), false);
+      widen(builder.create<func::CallOp>(loc, countFn).getResult(0), false);
   Value lbWide = widen(lb, true);
   Value ubWide = widen(ub, true);
 
-  Value zero = rewriter.create<arith::ConstantOp>(
-      loc, calcTy, rewriter.getIntegerAttr(calcTy, 0));
-  Value one = rewriter.create<arith::ConstantOp>(
-      loc, calcTy, rewriter.getIntegerAttr(calcTy, 1));
+  Value zero = builder.create<arith::ConstantOp>(
+      loc, calcTy, builder.getIntegerAttr(calcTy, 0));
+  Value one = builder.create<arith::ConstantOp>(
+      loc, calcTy, builder.getIntegerAttr(calcTy, 1));
   // A loop whose end is not after its start has no passes to share.
-  Value trip = rewriter.create<arith::SubIOp>(loc, ubWide, lbWide);
+  Value trip = builder.create<arith::SubIOp>(loc, ubWide, lbWide);
   if (isUnsigned) {
-    Value runs = rewriter.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ugt,
-                                                ubWide, lbWide);
-    trip = rewriter.create<arith::SelectOp>(loc, runs, trip, zero);
+    Value runs = builder.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ugt,
+                                               ubWide, lbWide);
+    trip = builder.create<arith::SelectOp>(loc, runs, trip, zero);
   } else {
-    trip = rewriter.create<arith::MaxSIOp>(loc, trip, zero);
+    trip = builder.create<arith::MaxSIOp>(loc, trip, zero);
   }
   // chunk = ceil(trip / workers), so the last worker takes the short slice and
   // no iteration is left unowned. Rounding down would drop up to workers-1
   // iterations off the end, which is the kind of wrong that still looks right.
-  Value wminus1 = rewriter.create<arith::SubIOp>(loc, wcount, one);
-  Value numer = rewriter.create<arith::AddIOp>(loc, trip, wminus1);
+  Value wminus1 = builder.create<arith::SubIOp>(loc, wcount, one);
+  Value numer = builder.create<arith::AddIOp>(loc, trip, wminus1);
   Value chunk = divide(numer, wcount);
 
   // Clamping to the trip is what makes a worker past the end harmless: it gets
   // start == end and runs nothing, instead of a range beyond the data.
-  Value startOff = rewriter.create<arith::MulIOp>(loc, wid, chunk);
-  Value widPlus1 = rewriter.create<arith::AddIOp>(loc, wid, one);
-  Value endOff = rewriter.create<arith::MulIOp>(loc, widPlus1, chunk);
+  Value startOff = builder.create<arith::MulIOp>(loc, wid, chunk);
+  Value widPlus1 = builder.create<arith::AddIOp>(loc, wid, one);
+  Value endOff = builder.create<arith::MulIOp>(loc, widPlus1, chunk);
   Value startClamped = narrow(least(startOff, trip));
   Value endClamped = narrow(least(endOff, trip));
 
-  Value newLb = rewriter.create<arith::AddIOp>(loc, lb, startClamped);
-  Value newUb = rewriter.create<arith::AddIOp>(loc, lb, endClamped);
+  Value newLb = builder.create<arith::AddIOp>(loc, lb, startClamped);
+  Value newUb = builder.create<arith::AddIOp>(loc, lb, endClamped);
 
-  rewriter.modifyOpInPlace(initStore,
-                           [&]() { initStore->setOperand(0, newLb); });
-  rewriter.modifyOpInPlace(boundStore,
-                           [&]() { boundStore->setOperand(0, newUb); });
+  initStore->setOperand(0, newLb);
+  boundStore->setOperand(0, newUb);
+  return true;
 }
 
 struct KernelOpLowering : public OpRewritePattern<vx::KernelOp> {
@@ -11389,14 +11399,6 @@ struct KernelOpLowering : public OpRewritePattern<vx::KernelOp> {
 
     // Move the region over
     rewriter.inlineRegionBefore(op.getBody(), funcOp.getBody(), funcOp.end());
-
-    // A region the frontend proved has disjoint iterations can be shared out
-    // across host workers. Single-level only for now: a two-level region
-    // (Vx#379) maps blocks and threads onto a launch shape, and what a host
-    // worker should own there is a separate question from this one.
-    if (op->hasAttr("vx_parallel_trip") &&
-        !op->hasAttr("vx_parallel_two_level"))
-      splitOuterLoopAcrossWorkers(funcOp, rewriter);
 
     rewriter.eraseOp(op);
     return success();
@@ -15144,24 +15146,36 @@ struct ConvertVxToLLVMPass
         sharing.insert(kernel.getSymName());
     });
     func::FuncOp workerId, workerCount;
-    auto declareQuery = [&](StringRef name) {
-      if (auto existing = module.lookupSymbol<func::FuncOp>(name))
-        return existing;
-      OpBuilder b = OpBuilder::atBlockBegin(module.getBody());
-      auto decl =
-          func::FuncOp::create(b, UnknownLoc::get(module.getContext()), name,
-                               b.getFunctionType({}, {b.getI64Type()}));
-      decl.setPrivate();
-      return decl;
-    };
     if (!sharing.empty()) {
-      workerId = declareQuery("vx_host_worker_id");
-      workerCount = declareQuery("vx_host_worker_count");
+      workerId = declareHostWorkerQuery(module, "vx_host_worker_id");
+      workerCount = declareHostWorkerQuery(module, "vx_host_worker_count");
       module.walk([&](vx::LaunchOp launch) {
         if (sharing.contains(launch.getCalleeAttr().getValue()))
           launch->setAttr("vx.host_blocks", UnitAttr::get(module.getContext()));
       });
     }
+
+    // A region the frontend proved has disjoint iterations can be shared out
+    // across host workers. Single-level only for now: a two-level region
+    // (Vx#379) maps blocks and threads onto a launch shape, and what a host
+    // worker should own there is a separate question from this one. Each launch
+    // of a split kernel says `host_split=1`. This runs before the conversion,
+    // which lowers a launch without a look at its kernel.
+    llvm::StringSet<> hostSplit;
+    module.walk([&](vx::KernelOp kernel) {
+      if (kernel->hasAttr("vx_parallel_trip") &&
+          !kernel->hasAttr("vx_parallel_two_level") &&
+          !sharing.contains(kernel.getSymName()) &&
+          splitOuterLoopAcrossWorkers(kernel))
+        hostSplit.insert(kernel.getSymName());
+    });
+    if (!hostSplit.empty()) {
+      module.walk([&](vx::LaunchOp launch) {
+        if (hostSplit.contains(launch.getCalleeAttr().getValue()))
+          launch->setAttr("vx.host_split", UnitAttr::get(module.getContext()));
+      });
+    }
+
     getOperation().walk([&](vx::KernelOp kernel) {
       kernel.walk([&](gpu::ThreadIdOp t) {
         OpBuilder b(t);

@@ -406,9 +406,10 @@ static inline size_t vx_payload_text_end(const void *payload,
 /// `arch=` (the `arch:` of a declared topology), `grid=`, `block=`
 /// and `grid_loops=` (the launch shape of an `across` kernel, vx_launch_shape),
 /// `host_blocks=` (the host copy shares the blocks of axis x among the host's
-/// workers, vx_host_worker_count_for), `launch=`, `coop=`, `function=` and
-/// `source=` (the Vx function and the `file:line` of the `spawn`, which a
-/// runtime error names, vx_kernel_label), `assert_flag=` (the
+/// workers, vx_host_worker_count_for), `launch=`, `host_split=` (the host copy
+/// runs one worker's slice of the loop, vx_host_worker_count_for), `coop=`,
+/// `function=` and `source=` (the Vx function and the `file:line` of the
+/// `spawn`, which a runtime error names, vx_kernel_label), `assert_flag=` (the
 /// kernel takes a flag that a failed `assert` sets,
 /// vx_launch_takes_assert_flag), `format=` (what the image is: `ptx`, `spirv`,
 /// or `msl` for the Apple GPU), and `image=` (a device image that is text,

@@ -1,0 +1,60 @@
+// The CPU workers share a `spawn` loop that comes after an `if`, and each pass runs once. Each
+// pass adds to its element. So the sum is too large when two workers run the same pass, and too
+// small when no worker runs a pass. 3 and 8 do not divide 67, so some workers get fewer passes.
+// RUN: env CUDA_VISIBLE_DEVICES= VX_HOST_THREADS=1 vxc %s 2>&1 | FileCheck %s
+// RUN: env CUDA_VISIBLE_DEVICES= VX_HOST_THREADS=2 vxc %s 2>&1 | FileCheck %s
+// RUN: env CUDA_VISIBLE_DEVICES= VX_HOST_THREADS=3 vxc %s 2>&1 | FileCheck %s
+// RUN: env CUDA_VISIBLE_DEVICES= VX_HOST_THREADS=8 vxc %s 2>&1 | FileCheck %s
+// RUN: env CUDA_VISIBLE_DEVICES= VX_HOST_THREADS=8 vxc %s --legacy-codegen 2>&1 | FileCheck %s
+// CHECK: 4096 passes add 1: sum 4096
+// CHECK-NEXT: 4096 passes add 2: sum 8192
+// CHECK-NEXT: 67 passes add 1: sum 67
+// CHECK-NEXT: 67 passes add 2: sum 134
+
+fn add_to_4096(o : &mut Tensor<f32, [4096], Memory::GPU_HBM>, flag : bool, a : f32) -> void {
+  spawn on(Topology::GPU) {
+    let w = if flag { 1.0 + a } else { 2.0 };
+    for r in 0..4096 {
+      o[r] = o[r] + w;
+    }
+  }
+}
+
+fn add_to_67(o : &mut Tensor<f32, [67], Memory::GPU_HBM>, flag : bool, a : f32) -> void {
+  spawn on(Topology::GPU) {
+    let w = if flag { 1.0 + a } else { 2.0 };
+    for r in 0..67 {
+      o[r] = o[r] + w;
+    }
+  }
+}
+
+fn sum_of_4096(flag : bool) -> f32 {
+  let mut o = transfer(Tensor<f32, [4096]>::fill(0.0), Memory::GPU_HBM);
+  add_to_4096(&mut o, flag, 0.0);
+  let back = transfer(o, Memory::CPU_DRAM);
+  let mut sum : f32 = 0.0;
+  for i in 0..4096 {
+    sum += back[i];
+  }
+  return sum;
+}
+
+fn sum_of_67(flag : bool) -> f32 {
+  let mut o = transfer(Tensor<f32, [67]>::fill(0.0), Memory::GPU_HBM);
+  add_to_67(&mut o, flag, 0.0);
+  let back = transfer(o, Memory::CPU_DRAM);
+  let mut sum : f32 = 0.0;
+  for i in 0..67 {
+    sum += back[i];
+  }
+  return sum;
+}
+
+fn main() -> i32 {
+  println!("4096 passes add 1: sum {}", sum_of_4096(true));
+  println!("4096 passes add 2: sum {}", sum_of_4096(false));
+  println!("67 passes add 1: sum {}", sum_of_67(true));
+  println!("67 passes add 2: sum {}", sum_of_67(false));
+  return 0;
+}
