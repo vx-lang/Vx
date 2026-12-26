@@ -3703,7 +3703,7 @@ impl<'a> TypeChecker<'a> {
                                 name,
                                 param_ty,
                                 arg_ty,
-                                Self::const_extent_note(param_ty, &arg_ty),
+                                self.const_extent_note(param_ty, &arg_ty),
                                 Self::dim_conflict_note(param_ty, &arg_ty, &mapping, &bound_by, i + 1)
                             ),
                             Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
