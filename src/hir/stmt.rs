@@ -573,7 +573,8 @@ impl<'a> TypeChecker<'a> {
         let mut state_at_end = None;
         let mut declared = HashMap::new();
         if is_function_body {
-            for name in self.borrow.current_params.keys() {
+            let params = self.borrow.current_params.last();
+            for name in params.expect("the function's scope is open").keys() {
                 declared.insert(name.clone(), true);
             }
         }
@@ -1138,6 +1139,13 @@ impl<'a> TypeChecker<'a> {
             matches!(expr, Expr::Transfer(_)) || self.view_of(expr, &ty).is_some();
         let context = format!("variable '{}'", name);
         let prepared_view = self.prepare_view(expr, ty_ann.as_ref().unwrap_or(&ty), *_is_mut, span);
+        // Where the value points, read before the new variable hides a variable of the same
+        // name: `let p = p` keeps what the old `p` points at.
+        let value_provenance = self
+            .type_can_hold_reference(ty_ann.as_ref().unwrap_or(&ty))
+            .then(|| (self.ref_provenance_of(expr), self.store_target_of(expr)));
+        let foreign_view_provenance =
+            Self::foreign_view_pointer(expr).map(|p| self.ref_provenance_of(p));
         // The value reads each name before this `let` declares its own: in `let y = y + 1`, the
         // `y` on the right is the old `y`.
         let read = self.with_local_ids(crate::syntax::bare_unsafe_value(expr).clone());
@@ -1267,14 +1275,9 @@ impl<'a> TypeChecker<'a> {
         } else {
             self.borrow.const_views.remove(name);
         }
-        if let Some(p) = Self::foreign_view_pointer(expr) {
-            let provenance = self.ref_provenance_of(p);
-            self.borrow.foreign_views.insert(name.clone(), provenance);
-        } else {
-            self.borrow.foreign_views.remove(name);
-            if !self.speculating {
-                self.drops_note_owner(name.as_ref(), declared, &binding_ty, *_is_mut);
-            }
+        self.set_foreign_view(name, foreign_view_provenance);
+        if foreign_view_provenance.is_none() && !self.speculating {
+            self.drops_note_owner(name.as_ref(), declared, &binding_ty, *_is_mut);
         }
         // `let r = if c { a } else { b }` holds what `a` and `b` hold.
         if !self.speculating {
@@ -1289,27 +1292,15 @@ impl<'a> TypeChecker<'a> {
         // escape (#243): a reference, or any value that can hold one -- a `View { r : &x }`
         // or a closure that uses a local. A binding whose provenance we can't determine is
         // left unrecorded rather than assumed safe-or-unsafe.
-        if self.type_can_hold_reference(&binding_ty) {
-            if let Some(prov) = self.ref_provenance_of(expr) {
-                // `let r = if c { let t = 1; &t } else { .. }`: `t`'s block has ended.
-                if let crate::hir::env::RefProvenance::Local(depth) = prov {
-                    if depth > self.current_scope_depth() && !self.speculating {
-                        self.report_block_escape(name.as_ref(), depth, span);
-                    }
-                }
-                self.borrow.ref_provenance.insert(name.clone(), prov);
-            } else {
-                // A new binding of the name holds something else now.
-                self.borrow.ref_provenance.remove(name.as_ref());
-            }
-            match self.store_target_of(expr) {
-                Some(target) => {
-                    self.borrow.store_targets.insert(name.clone(), target);
-                }
-                None => {
-                    self.borrow.store_targets.remove(name.as_ref());
+        if let Some((provenance, store_target)) = value_provenance {
+            // `let r = if c { let t = 1; &t } else { .. }`: `t`'s block has ended.
+            if let Some(crate::hir::env::RefProvenance::Local(depth)) = provenance {
+                if depth > self.current_scope_depth() && !self.speculating {
+                    self.report_block_escape(name.as_ref(), depth, span);
                 }
             }
+            self.set_binding_ref_provenance(name, provenance);
+            self.set_binding_store_target(name, store_target);
         }
         self.note_reference_to_a_broadcast(name.as_ref(), expr, &binding_ty);
         // A `&mut` bound before this line points at the earlier variable of this name.
@@ -2894,9 +2885,7 @@ impl<'a> TypeChecker<'a> {
             let view_of = match declared.and_then(|l| self.borrow.declared_views.get(&l)) {
                 Some(owner) => Some(format!("A `let` made `{name}` a view of `{owner}`")),
                 None => self
-                    .borrow
-                    .foreign_views
-                    .contains_key(name)
+                    .is_foreign_view_var(name)
                     .then(|| format!("`{name}` is a view of memory from a pointer")),
             };
             if let Some(view_of) = view_of {
@@ -3050,7 +3039,7 @@ impl<'a> TypeChecker<'a> {
             let base = match place {
                 Expr::Identifier(id) => {
                     return through_shared
-                        && self.borrow.current_params.contains_key(&id.name)
+                        && self.current_param(&id.name).is_some()
                         && !self.is_mutable(id.name.as_ref());
                 }
                 Expr::MemberAccess(m) => &*m.base,
@@ -6915,10 +6904,7 @@ mod proof_cache_tests {
             checker.push_scope();
             let x = checker.new_local("x", crate::syntax::LocalKind::Param);
             checker.insert_local("x".into(), Type::Scalar(ElementType::U8), x);
-            checker
-                .borrow
-                .current_params
-                .insert("x".into(), Type::Scalar(ElementType::U8));
+            checker.record_param("x".into(), Type::Scalar(ElementType::U8));
             let fact = Expr::RelationalOp(RelationalOpExpr::new(
                 Box::new(condition("x")),
                 RelationalOp::Ge,

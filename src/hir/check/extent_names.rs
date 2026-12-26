@@ -226,7 +226,7 @@ impl crate::hir::TypeChecker<'_> {
         // as the type of a slice of the tensor can.
         if let Expr::Identifier(id) = arg {
             let hidden = self.declared_vars.iter().any(|(v, ..)| *v == id.name);
-            if let Some(ty) = self.borrow.current_params.get(&id.name) {
+            if let Some(ty) = self.current_param(&id.name) {
                 if let (Type::Tensor(_, dims, _), false) = (ty.behind_refs(), hidden) {
                     if let Some(Dim::Dyn(Some(m))) = dims.get(axis) {
                         if self.extent_homes.contains_key(m) {

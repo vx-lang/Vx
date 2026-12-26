@@ -2470,7 +2470,7 @@ impl<'a> TypeChecker<'a> {
             return Some(Vec::new());
         }
         let a_caller_reference = |c: &Self, name: &str| {
-            c.borrow.current_params.contains_key(name)
+            c.current_param(name).is_some()
                 && !c.declared_vars.iter().any(|(v, ..)| v.as_ref() == name)
                 && !c.pointer_function.params_changed.contains(name)
                 && matches!(c.lookup(name), Some((Type::Borrow { .. }, _)))

@@ -1321,6 +1321,18 @@ impl<'a> TypeChecker<'a> {
         self.borrow.moved_vars.push(Rc::default());
         self.borrow.mutable_vars.push(Rc::default());
         self.borrow.bound_behind_ref.push(Rc::default());
+        self.borrow
+            .ref_provenance
+            .push(std::collections::HashMap::new());
+        self.borrow
+            .current_params
+            .push(std::collections::HashMap::new());
+        self.borrow
+            .store_targets
+            .push(std::collections::HashMap::new());
+        self.borrow
+            .foreign_views
+            .push(std::collections::HashMap::new());
         self.borrow.views.push(std::collections::HashMap::new());
         self.consteval.env.push(Default::default());
     }
@@ -1352,10 +1364,15 @@ impl<'a> TypeChecker<'a> {
         self.borrow.moved_vars.pop();
         self.borrow.mutable_vars.pop();
         self.borrow.bound_behind_ref.pop();
+        self.borrow.ref_provenance.pop();
+        self.borrow.current_params.pop();
+        self.borrow.store_targets.pop();
+        self.borrow.foreign_views.pop();
         self.borrow.views.pop();
         self.consteval.env.pop();
         self.literal_typed_lets.pop();
         self.string_literal_lets.pop();
+        self.assert_scope_tables_in_step();
         let mut declared_here = std::collections::HashSet::new();
         if let Some(vars) = popped {
             self.pointer_facts_end_scope(&vars);
@@ -1434,6 +1451,26 @@ impl<'a> TypeChecker<'a> {
             self.borrow.bound_behind_ref.len(),
             depth,
             "the names bound behind a reference lost step with the scopes"
+        );
+        assert_eq!(
+            self.borrow.ref_provenance.len(),
+            depth,
+            "the reference provenances lost step with the scopes"
+        );
+        assert_eq!(
+            self.borrow.current_params.len(),
+            depth,
+            "the parameter tables lost step with the scopes"
+        );
+        assert_eq!(
+            self.borrow.store_targets.len(),
+            depth,
+            "the store targets lost step with the scopes"
+        );
+        assert_eq!(
+            self.borrow.foreign_views.len(),
+            depth,
+            "the foreign views lost step with the scopes"
         );
         assert_eq!(
             self.borrow.views.len(),
@@ -1801,6 +1838,19 @@ impl<'a> TypeChecker<'a> {
     /// Declares `name` as the local `local`, which a binder in the body holds.
     pub fn insert_local(&mut self, name: String, ty: Type, local: crate::syntax::LocalId) {
         self.refuse_a_variable_with_an_extent_name(&name);
+        // The new variable hides a parameter or an earlier variable of this name in this scope.
+        if let Some(provenances) = self.borrow.ref_provenance.last_mut() {
+            provenances.remove(name.as_str());
+        }
+        if let Some(params) = self.borrow.current_params.last_mut() {
+            params.remove(name.as_str());
+        }
+        if let Some(targets) = self.borrow.store_targets.last_mut() {
+            targets.remove(name.as_str());
+        }
+        if let Some(views) = self.borrow.foreign_views.last_mut() {
+            views.remove(name.as_str());
+        }
         // A new variable of this name: a move of the old one, or of its fields, says nothing
         // about it.
         if let Some(moved) = self.borrow.moved_vars.last_mut() {
@@ -2217,6 +2267,130 @@ impl<'a> TypeChecker<'a> {
         self.scopes
             .iter()
             .rposition(|scope| scope.contains_key(name))
+    }
+
+    /// Records the parameter `name` of the function or closure whose scope is open now.
+    pub(crate) fn record_param(&mut self, name: crate::symbol::Symbol, ty: Type) {
+        self.borrow
+            .current_params
+            .last_mut()
+            .expect("a parameter needs an open scope")
+            .insert(name, ty);
+    }
+
+    /// The type of the parameter that `name` names here. `None` when `name` names a local
+    /// variable, also one that hides a parameter.
+    pub(crate) fn current_param(&self, name: &str) -> Option<&Type> {
+        let scope = self.scope_of(name)?;
+        self.borrow.current_params[scope].get(name)
+    }
+
+    /// Where the reference in the variable that `name` names here points. A reference
+    /// parameter points at memory of the caller until an assignment gives it a new value.
+    pub(crate) fn binding_ref_provenance(&self, name: &str) -> Option<RefProvenance> {
+        let scope = self.scope_of(name)?;
+        if let Some(provenance) = self.borrow.ref_provenance[scope].get(name) {
+            return Some(*provenance);
+        }
+        self.borrow.current_params[scope]
+            .get(name)
+            .filter(|ty| Self::is_ref_type(ty))
+            .map(|_| RefProvenance::External)
+    }
+
+    /// Where the reference parameter that `name` names here points. `None` when `name` names a
+    /// local variable or a parameter that is not a reference.
+    pub(crate) fn ref_param_provenance(&self, name: &str) -> Option<RefProvenance> {
+        let scope = self.scope_of(name)?;
+        let ty = self.borrow.current_params[scope].get(name)?;
+        Self::is_ref_type(ty).then(|| {
+            let assigned = self.borrow.ref_provenance[scope].get(name);
+            assigned.copied().unwrap_or(RefProvenance::External)
+        })
+    }
+
+    /// Sets where the variable that `name` names here points. `None` forgets it.
+    pub(crate) fn set_binding_ref_provenance(
+        &mut self,
+        name: &crate::symbol::Symbol,
+        provenance: Option<RefProvenance>,
+    ) {
+        // An assignment to an undeclared name, or a `match` arm whose variant could not bind
+        // its payload names, reaches this with a name in no scope.
+        let Some(scope) = self.scope_of(name.as_ref()) else {
+            return;
+        };
+        let provenances = &mut self.borrow.ref_provenance[scope];
+        match provenance {
+            Some(p) => {
+                provenances.insert(name.clone(), p);
+            }
+            None => {
+                provenances.remove(name);
+            }
+        }
+    }
+
+    /// Where a write through the `&mut` that the variable `name` names here holds lands. See
+    /// `BorrowCx::store_targets`.
+    pub(crate) fn binding_store_target(&self, name: &str) -> Option<RefProvenance> {
+        let scope = self.scope_of(name)?;
+        self.borrow.store_targets[scope].get(name).copied()
+    }
+
+    /// Sets where a write through the variable that `name` names here lands. `None` forgets it.
+    pub(crate) fn set_binding_store_target(
+        &mut self,
+        name: &crate::symbol::Symbol,
+        target: Option<RefProvenance>,
+    ) {
+        // An assignment or `&mut` call argument naming an undeclared variable, or a `match` arm
+        // whose variant could not bind its payload names, reaches this with a name in no scope.
+        let Some(scope) = self.scope_of(name.as_ref()) else {
+            return;
+        };
+        let targets = &mut self.borrow.store_targets[scope];
+        match target {
+            Some(t) => {
+                targets.insert(name.clone(), t);
+            }
+            None => {
+                targets.remove(name);
+            }
+        }
+    }
+
+    /// Where the pointer points that the view `name` names here was made from, when `name` is a
+    /// view of memory from a raw pointer. See `BorrowCx::foreign_views`.
+    pub(crate) fn foreign_view_provenance(&self, name: &str) -> Option<Option<RefProvenance>> {
+        let scope = self.scope_of(name)?;
+        self.borrow.foreign_views[scope].get(name).copied()
+    }
+
+    /// Whether the variable that `name` names here is a view of memory from a raw pointer.
+    pub(crate) fn is_foreign_view_var(&self, name: &str) -> bool {
+        self.foreign_view_provenance(name).is_some()
+    }
+
+    /// Records whether the variable `name` of this scope is a view of memory from a raw pointer,
+    /// and where that pointer points.
+    pub(crate) fn set_foreign_view(
+        &mut self,
+        name: &crate::symbol::Symbol,
+        view: Option<Option<RefProvenance>>,
+    ) {
+        let scope = self
+            .scope_of(name.as_ref())
+            .expect("a `let` binds its variable before recording its foreign view");
+        let views = &mut self.borrow.foreign_views[scope];
+        match view {
+            Some(provenance) => {
+                views.insert(name.clone(), provenance);
+            }
+            None => {
+                views.remove(name);
+            }
+        }
     }
 
     /// `root.path` as a moved place is written: `p.a.c`.
@@ -3068,6 +3242,10 @@ impl<'a> TypeChecker<'a> {
         let outer_no_drop_note = std::mem::take(&mut self.borrow.moved_without_a_drop_note);
         let outer_mutable = self.borrow.mutable_vars.split_off(1);
         let outer_bound = self.borrow.bound_behind_ref.split_off(1);
+        let outer_provenance = self.borrow.ref_provenance.split_off(1);
+        let outer_params = self.borrow.current_params.split_off(1);
+        let outer_store_targets = self.borrow.store_targets.split_off(1);
+        let outer_foreign_views = self.borrow.foreign_views.split_off(1);
         let outer_views = self.borrow.views.split_off(1);
         let outer_consteval = self.consteval.env.split_off(1);
         // A `let` is only in a function body, so the base scope holds none to show the body.
@@ -3116,18 +3294,14 @@ impl<'a> TypeChecker<'a> {
         let prev_top = self.active_topology.clone();
         self.set_active_topology(func.topology.clone());
 
-        // Record the parameter set and clear per-function provenance state for the
-        // return-escape analysis (#243). Saved/restored so nested checks (closures) don't
-        // clobber the enclosing function's view.
-        let prev_params = std::mem::take(&mut self.borrow.current_params);
-        let prev_provenance = std::mem::take(&mut self.borrow.ref_provenance);
-        let prev_store_targets = std::mem::take(&mut self.borrow.store_targets);
+        // Clear the per-function provenance state for the return-escape analysis.
+        // Saved/restored so nested checks (closures) don't clobber the enclosing function's view.
+        let prev_block_values = std::mem::take(&mut self.borrow.block_value_provenances);
         let prev_held_until_return = std::mem::take(&mut self.borrow.held_until_return);
         let prev_ended_by_assignment = std::mem::take(&mut self.borrow.ended_by_assignment);
         let prev_store_target_vars = std::mem::take(&mut self.borrow.store_target_vars);
         let prev_field_values = std::mem::take(&mut self.borrow.field_values);
         let prev_expr_tails = std::mem::take(&mut self.borrow.expr_tails);
-        let prev_foreign_views = std::mem::take(&mut self.borrow.foreign_views);
         let prev_const_views = std::mem::take(&mut self.borrow.const_views);
         let prev_refs_to_broadcasts = std::mem::take(&mut self.borrow.refs_to_broadcasts);
         let prev_view_owners = std::mem::take(&mut self.borrow.view_owners_by_let);
@@ -3174,7 +3348,7 @@ impl<'a> TypeChecker<'a> {
             self.insert_local(name.to_string(), ty.clone(), local);
             // A token that the caller passes must be waited by the function.
             self.note_token_let(name, func.span);
-            self.borrow.current_params.insert(name.clone(), ty.clone());
+            self.record_param(name.clone(), ty.clone());
             self.set_mutable(name.as_ref(), func.mut_params.contains(name));
         }
         self.declare_extent_names(func);
@@ -3379,6 +3553,10 @@ impl<'a> TypeChecker<'a> {
         self.borrow.moved_without_a_drop_note = outer_no_drop_note;
         self.borrow.mutable_vars.extend(outer_mutable);
         self.borrow.bound_behind_ref.extend(outer_bound);
+        self.borrow.ref_provenance.extend(outer_provenance);
+        self.borrow.current_params.extend(outer_params);
+        self.borrow.store_targets.extend(outer_store_targets);
+        self.borrow.foreign_views.extend(outer_foreign_views);
         self.borrow.views.extend(outer_views);
         self.consteval.env.extend(outer_consteval);
         self.literal_typed_lets.extend(outer_literal_typed);
@@ -3409,15 +3587,12 @@ impl<'a> TypeChecker<'a> {
         self.references_from_raw_pointers = prev_references_from_raw_pointers;
         self.pointer_facts_leave_body(prev_pointer_state);
         self.set_active_topology(prev_top);
-        self.borrow.current_params = prev_params;
-        self.borrow.ref_provenance = prev_provenance;
-        self.borrow.store_targets = prev_store_targets;
+        self.borrow.block_value_provenances = prev_block_values;
         self.borrow.held_until_return = prev_held_until_return;
         self.borrow.ended_by_assignment = prev_ended_by_assignment;
         self.borrow.store_target_vars = prev_store_target_vars;
         self.borrow.field_values = prev_field_values;
         self.borrow.expr_tails = prev_expr_tails;
-        self.borrow.foreign_views = prev_foreign_views;
         self.borrow.const_views = prev_const_views;
         self.borrow.refs_to_broadcasts = prev_refs_to_broadcasts;
         self.borrow.view_owners_by_let = prev_view_owners;

@@ -567,6 +567,12 @@ impl TypeChecker<'_> {
             }
             None => self.pointer_facts_tasks_ended(&running),
         }
+        if !self.speculating {
+            let holds_ref = !unused && self.type_can_hold_reference(&ty);
+            let part = self.open_block_value_provenance(stmts, ret.as_deref(), holds_ref);
+            let key = Self::body_value_key(block_span, stmts);
+            self.keep_block_value_provenance(key, vec![part]);
+        }
         ty
     }
 
