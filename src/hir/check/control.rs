@@ -1697,7 +1697,7 @@ impl<'a> TypeChecker<'a> {
             return;
         }
         let mut bound = Vec::new();
-        pattern_names(pattern, &mut bound);
+        pattern_binders(pattern, &mut bound);
         let depth = self.scopes.len();
         let mut sources = Self::value_variables(scrutinee);
         if let Some((root, _)) = Self::place_root_through(scrutinee) {
@@ -1705,10 +1705,11 @@ impl<'a> TypeChecker<'a> {
                 sources.push(root);
             }
         }
-        for name in bound {
-            let Some(ty) = self.lookup(name.as_ref()).map(|(t, _)| t.clone()) else {
+        for binder in bound {
+            let Some(ty) = self.lookup_local(&binder).map(|(t, _)| t.clone()) else {
                 continue;
             };
+            let name = binder.name;
             if !self.type_can_hold_reference(&ty)
                 && !self.holds_a_tensor(&ty, &mut std::collections::HashSet::new(), 0)
             {
@@ -2165,10 +2166,10 @@ impl<'a> TypeChecker<'a> {
                     }
                     if from_a_raw_pointer {
                         let mut bound = Vec::new();
-                        pattern_names(&arm.pattern, &mut bound);
-                        for name in &bound {
-                            let local = self.local_of(name.as_ref());
-                            self.note_a_reference_from_a_raw_pointer(name, local, true);
+                        pattern_binders(&arm.pattern, &mut bound);
+                        for binder in &bound {
+                            let local = self.local_of_use(binder);
+                            self.note_a_reference_from_a_raw_pointer(&binder.name, local, true);
                         }
                     }
                     if !*binds_references {
