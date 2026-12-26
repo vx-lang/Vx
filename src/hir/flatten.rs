@@ -8157,6 +8157,14 @@ impl<'r> Lowerer<'r> {
                 .ok_or(Decline::Unsupported {
                     what: "a lane index that is not a number",
                 })?;
+                // In a function with branches or loops, the new vector must reach code in other
+                // blocks, and only a slot carries it there.
+                debug_assert!(
+                    !self.has_control_flow || !matches!(self.binding_of(id), Some(Binding::Reg(_))),
+                    "the vector `{}` has a lane write in a function with control flow, \
+                     but it is held in a register and not in a slot",
+                    id.name.as_ref()
+                );
                 let old = self.lower_expr(&ix.base)?;
                 let x = self.lower_value_for(lhs, rhs)?;
                 let new = self.emit_typed(
