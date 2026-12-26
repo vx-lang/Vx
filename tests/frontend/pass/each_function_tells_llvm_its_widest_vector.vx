@@ -7,7 +7,8 @@
 //===----------------------------------------------------------------------===//
 // Each function tells LLVM the width in bits of the widest vector that it takes, returns or uses,
 // in the attribute "min-legal-vector-width", as clang does. Without it, LLVM may use 512-bit
-// registers on a CPU that prefers 256-bit vectors.
+// registers on a CPU that prefers 256-bit vectors. A function that takes a mask of 64 lanes
+// needs 512 bits, because x86 passes each lane as a byte.
 //
 // RUN: vxc %s --action emit-llvm 2>&1 | FileCheck %s
 // RUN: vxc %s --action emit-llvm --legacy-codegen 2>&1 | FileCheck %s
@@ -17,6 +18,7 @@
 // CHECK-DAG: llvm.func internal @lane_count({{.*}}["min-legal-vector-width", "256"]]}
 // CHECK-DAG: llvm.func internal @pass_on({{.*}}["min-legal-vector-width", "256"]]}
 // CHECK-DAG: llvm.func internal @square_inside({{.*}}["min-legal-vector-width", "256"]]}
+// CHECK-DAG: llvm.func internal @last_flag({{.*}}["min-legal-vector-width", "512"]]}
 // CHECK-DAG: llvm.func @main({{.*}}["min-legal-vector-width", "512"]]}
 
 struct Lanes {
@@ -55,6 +57,11 @@ fn square_inside(x : f64) -> f64 {
   return w[2];
 }
 
+// A mask of 64 lanes: x86 passes it as 64 bytes, so 512 bits.
+fn last_flag(m : <64 x bool>) -> bool {
+  return m[63];
+}
+
 // `main` makes a vector of 8 lanes of f64 and passes it to `twice`: 512 bits.
 fn main() -> i32 {
   let four : <4 x f32> = splat(1.0f32);
@@ -63,5 +70,7 @@ fn main() -> i32 {
   let l = pass_on(Lanes { v : splat(5.0f64), n : 1 });
   println!("{} {} {} {}", add_one(1i64), first_of_four(four), twice(eight)[7], square_inside(3.0f64));
   println!("{} {} {}", lane_count(eight_f32), l.v[3], l.n);
+  let bytes : <64 x u8> = splat(3u8);
+  println!("{}", last_flag(bytes == splat(3u8)));
   return 0;
 }

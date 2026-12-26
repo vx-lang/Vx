@@ -17815,13 +17815,14 @@ struct MinLegalVectorWidthPass
 
   // The bits of the widest vector in `type`, inside structs and arrays too. A
   // lane that is not a number counts as 64 bits, so the width is never too
-  // small.
+  // small. A lane narrower than a byte counts as a byte: x86 passes a mask of
+  // 64 lanes as 64 bytes, and a caller and its callee must agree on that.
   static uint64_t vectorBits(Type type) {
     if (auto vector = dyn_cast<VectorType>(type)) {
       Type lane = vector.getElementType();
       uint64_t laneBits =
           lane.isIntOrFloat() ? lane.getIntOrFloatBitWidth() : 64;
-      return laneBits * vector.getNumElements();
+      return std::max<uint64_t>(laneBits, 8) * vector.getNumElements();
     }
     if (auto array = dyn_cast<LLVM::LLVMArrayType>(type))
       return vectorBits(array.getElementType());
