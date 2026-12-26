@@ -230,8 +230,12 @@ struct TrafficSnapshot {
     closure_depth: u32,
     call_sites: HashMap<String, CallSite>,
     channel_rooms: Vec<Span>,
-    tile_holder: Option<String>,
-    moved_out: Vec<(String, Vec<u32>, Vec<crate::hir::check::tasks::TaskLevel>)>,
+    tile_holder: Option<crate::syntax::LocalId>,
+    moved_out: Vec<(
+        crate::syntax::LocalId,
+        Vec<u32>,
+        Vec<crate::hir::check::tasks::TaskLevel>,
+    )>,
     capacity_summaries: ListSnapshot<crate::hir::check::capacity_fold::FnCapacitySummary>,
     build_program_graphs: bool,
     program_graphs: ListSnapshot<crate::report::FnProgramGraph>,
@@ -280,7 +284,7 @@ impl TrafficSnapshot {
             closure_depth: *closure_depth,
             call_sites: call_sites.clone(),
             channel_rooms: channel_rooms.clone(),
-            tile_holder: tile_holder.clone(),
+            tile_holder: *tile_holder,
             moved_out: moved_out.clone(),
             capacity_summaries: ListSnapshot::capture(
                 capacity_summaries,
