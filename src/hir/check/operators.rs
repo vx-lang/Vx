@@ -120,7 +120,7 @@ impl<'a> TypeChecker<'a> {
         };
         let placed = match self.check_expr_type_flag(&mut mc.base, false) {
             Type::Pinned(_, top) => Some(top),
-            Type::Tensor(_, _, Some(p)) => Some(p.topology),
+            Type::Tensor(_, _, Some(p)) => Some(self.transfer_cost_graph.placement_topology(&p)),
             Type::Tensor(_, _, None) => None,
             _ => return None, // a user method that happens to be called `topology`
         };
