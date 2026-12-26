@@ -2512,8 +2512,15 @@ impl<'a> TypeChecker<'a> {
         concrete_ty: &Type,
         mapping: &mut std::collections::HashMap<crate::symbol::Symbol, Type>,
     ) -> bool {
+        // `Memory::HBM` and the topology that owns it are one place, so they also bind one type.
+        let generic_ty = self
+            .transfer_cost_graph
+            .with_complete_placements(generic_ty);
+        let concrete_ty = self
+            .transfer_cost_graph
+            .with_complete_placements(concrete_ty);
         let mut temp_mapping = mapping.clone();
-        if self.unify_types_internal(generic_ty, concrete_ty, &mut temp_mapping) {
+        if self.unify_types_internal(&generic_ty, &concrete_ty, &mut temp_mapping) {
             *mapping = temp_mapping;
             true
         } else {

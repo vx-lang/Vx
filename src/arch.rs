@@ -1724,6 +1724,42 @@ impl TransferCostGraph {
         }
     }
 
+    /// Whether two placements name one place: the same memory of the same device. `Memory::HBM`
+    /// and the `Topology::Gpu` that owns it do.
+    pub fn is_same_place(
+        &self,
+        a: &crate::syntax::Placement,
+        b: &crate::syntax::Placement,
+    ) -> bool {
+        (a.topology == b.topology && a.space == b.space && a.written() == b.written())
+            || (self.placement_topology(a) == self.placement_topology(b)
+                && self.placement_space(a) == self.placement_space(b))
+    }
+
+    /// Whether two pointers point into one place, with the same alignment. `None` is host memory.
+    pub fn is_same_pointer_place(
+        &self,
+        a: &Option<crate::syntax::Placement>,
+        b: &Option<crate::syntax::Placement>,
+    ) -> bool {
+        match (a, b) {
+            (Some(a), Some(b)) => a.alignment == b.alignment && self.is_same_place(a, b),
+            (a, b) => a.is_none() && b.is_none(),
+        }
+    }
+
+    /// `ty` with every placement completed from the topologies of this program.
+    pub fn with_complete_placements<'t>(&self, ty: &'t Type) -> std::borrow::Cow<'t, Type> {
+        let mut placed = false;
+        ty.for_each_placement(&mut |_| placed = true);
+        if !placed {
+            return std::borrow::Cow::Borrowed(ty);
+        }
+        let mut ty = ty.clone();
+        ty.complete_placements(&self.descriptors);
+        std::borrow::Cow::Owned(ty)
+    }
+
     /// The device holding a placement, derived from the half the source wrote. The mirror of
     /// [`Self::placement_space`], for the same reason.
     pub fn placement_topology(&self, p: &crate::syntax::Placement) -> Topology {

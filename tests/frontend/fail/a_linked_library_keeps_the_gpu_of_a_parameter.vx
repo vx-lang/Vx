@@ -1,0 +1,33 @@
+//===- a_linked_library_keeps_the_gpu_of_a_parameter.vx ---------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The library function takes a tensor on `Topology::GPU[1]`. A program that links
+// the `.vxlib` of the library can pass a tensor on that GPU, and not one on GPU 0.
+//
+// RUN: split-file %s %t
+// RUN: vxc %t/lib.vx --action emit-interface -o %t/lib.vxlib
+// RUN: vxc --link-interface %t/lib.vxlib %t/second_gpu.vx --action emit-mlir 2>&1 | FileCheck %s --check-prefix=SECOND --implicit-check-not=Error
+// RUN: not vxc --link-interface %t/lib.vxlib %t/first_gpu.vx --action emit-mlir 2>&1 | FileCheck %s --check-prefix=FIRST --implicit-check-not=Error
+// SECOND: func.func @main
+// FIRST: Error[E3003]{{.*}}'on_second_gpu'
+
+//--- lib.vx
+pub fn on_second_gpu(t : &Tensor<f32, [4], Topology::GPU[1]>) -> i32 {
+  return 1;
+}
+
+//--- second_gpu.vx
+fn main() -> i32 {
+  let t = transfer(Tensor<f32, [4]>::fill(1.0), Topology::GPU[1]);
+  return on_second_gpu(&t);
+}
+
+//--- first_gpu.vx
+fn main() -> i32 {
+  let t = transfer(Tensor<f32, [4]>::fill(1.0), Topology::GPU[0]);
+  return on_second_gpu(&t);
+}

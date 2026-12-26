@@ -1,0 +1,163 @@
+//===- a_tensor_fits_both_names_of_its_place.vx -----------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `Topology::Gpu` declares `Memory::HBM` as its memory, so the two names mean
+// one place. A tensor or a pointer with one name fits where a type has the other.
+//
+// RUN: vxc %s --action emit-mlir 2>/dev/null | FileCheck %s
+// RUN: vxc %s -j 2 --action emit-mlir 2>/dev/null | FileCheck %s
+// RUN: vxc %s --legacy-codegen --action emit-mlir 2>/dev/null | FileCheck %s
+//
+// `generic_calls` calls `give_back` with both names. All the calls use one copy of
+// the function.
+// CHECK-COUNT-1: func.func {{.*}}@give_back$
+// CHECK-NOT: func.func {{.*}}@give_back$
+
+import core::option;
+
+Memory CPU_DRAM {}
+Memory HBM {
+  capacity: 1 GiB, managed: explicit, scope: device
+}
+Memory Near {
+  capacity: 1 GiB, managed: explicit, scope: device
+}
+Memory Far {
+  capacity: 1 GiB, managed: explicit, scope: device
+}
+
+Topology Gpu {
+  arch: nvptx64, memory: Memory::HBM,
+  visible: [Memory::HBM],
+  transfer Memory::CPU_DRAM -> Memory::HBM : 64 GB/s,
+  transfer Memory::HBM -> Memory::HBM : 64 GB/s
+}
+
+// The memory `Near` has the name of one topology, but `Other` owns it.
+Topology Near {
+  arch: nvptx64, memory: Memory::Far,
+  visible: [Memory::Far],
+  transfer Memory::CPU_DRAM -> Memory::Far : 64 GB/s
+}
+
+Topology Other {
+  arch: nvptx64, memory: Memory::Near,
+  visible: [Memory::Near],
+  transfer Memory::CPU_DRAM -> Memory::Near : 64 GB/s
+}
+
+Topology HostDev {
+  arch: nvptx64, memory: Memory::CPU_DRAM, visible: [Memory::CPU_DRAM]
+}
+
+fn host() -> Tensor<f32, [4]> {
+  return Tensor<f32, [4]>::fill(1.0);
+}
+
+fn in_memory(t : Tensor<f32, [4], Memory::HBM>) -> i32 {
+  return 1;
+}
+
+fn on_gpu(t : Tensor<f32, [4], Topology::Gpu>) -> i32 {
+  return 1;
+}
+
+fn in_near_memory(t : Tensor<f32, [4], Memory::Near>) -> i32 {
+  return 1;
+}
+
+fn variables() -> void {
+  let a : Tensor<f32, [4], Memory::HBM> = transfer(host(), Memory::HBM);
+  let b : Tensor<f32, [4], Topology::Gpu> = transfer(host(), Memory::HBM);
+  let c : Tensor<f32, [4], Memory::HBM> = transfer(host(), Topology::Gpu);
+  let d : Tensor<f32, [4], Memory::NIC_RAM> = transfer(host(), Memory::NIC_RAM);
+}
+
+fn arguments() -> void {
+  in_memory(transfer(host(), Memory::HBM));
+  on_gpu(transfer(host(), Memory::HBM));
+  in_near_memory(transfer(host(), Memory::Near));
+}
+
+// The compiler accepted this variable before the two names meant one place.
+// It must still accept it.
+fn variable_in_a_match(n : i32) -> void {
+  match n {
+    1 => {
+      let a : Tensor<f32, [4], Memory::HBM> = transfer(host(), Memory::HBM);
+    }
+    _ => {}
+  }
+}
+
+struct Holder {
+  t : Tensor<f32, [4], Memory::HBM>,
+}
+
+fn struct_field() -> void {
+  let h = Holder {
+    t: unsafe { Tensor<f32, [4], Memory::HBM>::uninit() }
+  };
+}
+
+fn takes_pinned(t : Pinned<Tensor<f32, [4]>, Topology::Gpu>) -> i32 {
+  return 1;
+}
+
+fn pinned_argument(t : Pinned<Tensor<f32, [4]>, Topology::Gpu>) -> i32 {
+  return takes_pinned(transfer(t, Memory::HBM));
+}
+
+fn give_back<T>(x : T) -> T {
+  return x;
+}
+
+fn length<const N : usize>(t : &Tensor<f32, [N], Memory::HBM>) -> i32 {
+  return 1;
+}
+
+fn generic_calls(t : Tensor<f32, [4], Memory::HBM>) -> i32 {
+  let a = give_back(t);
+  let b = give_back(transfer(host(), Memory::HBM));
+  let c = give_back(transfer(host(), Topology::Gpu));
+  let d = give_back<Tensor<f32, [4], Memory::HBM>>(transfer(host(), Memory::HBM));
+  return length(&c);
+}
+
+fn takes_host_tensor(t : Tensor<f32, [4]>) -> i32 {
+  return 1;
+}
+
+fn device_with_host_memory(t : Tensor<f32, [4], Topology::HostDev>) -> i32 {
+  return takes_host_tensor(t);
+}
+
+fn takes_pointer(p : *mut f32 in Memory::HBM) -> i32 {
+  return 1;
+}
+
+fn pointer_argument(p : *mut f32 in Topology::Gpu) -> i32 {
+  return takes_pointer(p);
+}
+
+fn takes_function(f : fn(Tensor<f32, [4], Memory::HBM>) -> i32) -> i32 {
+  return 1;
+}
+
+fn function_argument() -> i32 {
+  return takes_function(on_gpu);
+}
+
+fn asks_for_the_topology(t : Tensor<f32, [4], Memory::HBM>) on Topology::Gpu -> void {
+  comptime {
+    assert(t.topology() == Some(Topology::Gpu));
+  }
+}
+
+fn main() -> i32 {
+  return 0;
+}

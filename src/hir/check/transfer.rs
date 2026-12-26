@@ -2710,36 +2710,12 @@ impl<'a> TypeChecker<'a> {
         self.transfer_result_type(expr, edge.inner_ty, &edge.target_mem, consume)
     }
 
-    /// Which topology a value living in `space` is pinned on. Every memory space maps to
-    /// one, so this is total.
-    fn pinned_topology_for(space: &MemorySpace) -> Topology {
-        match space {
-            MemorySpace::NPUHBM => Topology::NPU(Box::new(Expr::Number(NumberExpr {
-                written: None,
-                value: "0".into(),
-                ty: Some(ElementType::I32),
-                span: Span::default(),
-            }))),
-            MemorySpace::LocalSRAM => Topology::AccCore(Box::new(Expr::Number(NumberExpr {
-                written: None,
-                value: "0".into(),
-                ty: Some(ElementType::I32),
-                span: Span::default(),
-            }))),
-            MemorySpace::NicRam | MemorySpace::RemoteHbm => {
-                Topology::NPU(Box::new(Expr::Number(NumberExpr {
-                    written: None,
-                    value: "0".into(),
-                    ty: Some(ElementType::I32),
-                    span: Span::default(),
-                })))
-            }
-            MemorySpace::GpuHbm => Topology::gpu(0),
-            MemorySpace::CPUDRAM => Topology::CPU,
-            // A value in a user-defined memory space is pinned on the like-named
-            // custom topology (naming convention: Memory::Foo <-> Topology::Foo).
-            MemorySpace::Custom(name) => Topology::Custom(name.clone(), None),
-        }
+    /// Which topology a value living in `space` is pinned on: the one that owns the space. A
+    /// space with no single owner gives the like-named topology, as `Placement::at` does.
+    fn pinned_topology_for(&self, space: &MemorySpace) -> Topology {
+        self.transfer_cost_graph
+            .owning_topology(space)
+            .unwrap_or_else(|_| Topology::Custom(space.name().as_str().into(), None))
     }
 
     /// The type a transfer produces: the value's own type, restated in the space it now
@@ -2762,7 +2738,7 @@ impl<'a> TypeChecker<'a> {
                 p.space = target_mem.clone();
                 p
             }
-            None => Placement::in_space(target_mem.clone(), Self::pinned_topology_for(target_mem)),
+            None => Placement::in_space(target_mem.clone(), self.pinned_topology_for(target_mem)),
         };
         match inner_ty {
             Type::Ref(base_ty, _) => Type::Ref(base_ty, target_mem.clone()),
@@ -2799,7 +2775,7 @@ impl<'a> TypeChecker<'a> {
             }
             Type::Pinned(base, _) => Type::Pinned(
                 base,
-                device.unwrap_or_else(|| Self::pinned_topology_for(target_mem)),
+                device.unwrap_or_else(|| self.pinned_topology_for(target_mem)),
             ),
             // An error already reported made this value's type unknown.
             Type::Unknown => Type::Unknown,

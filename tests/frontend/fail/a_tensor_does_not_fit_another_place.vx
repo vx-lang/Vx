@@ -1,0 +1,52 @@
+//===- a_tensor_does_not_fit_another_place.vx -------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A tensor fits only a type that names its own memory and device. A memory name
+// means device 0, so `Memory::GPU_HBM` is not the memory of `Topology::GPU[1]`.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not vxc %s -j 2 2>&1 | FileCheck %s --implicit-check-not=Error
+
+Memory CPU_DRAM {}
+Memory HBM {
+  capacity: 1 GiB, managed: explicit, scope: device
+}
+Topology Gpu {
+  arch: nvptx64, memory: Memory::HBM, visible: [Memory::HBM]
+}
+
+fn in_host_memory(t : Tensor<f32, [4], Memory::CPU_DRAM>) -> void {}
+
+fn in_npu_memory(t : Tensor<f32, [4], Memory::NPU_HBM>) -> void {}
+
+fn in_gpu_memory(t : Tensor<f32, [4], Memory::GPU_HBM>) -> void {}
+
+fn writes(p : *mut f32 in Memory::HBM) -> void {}
+
+fn network_memory() -> void {
+  let a = Tensor<f32, [4]>::fill(1.0);
+  let b = Tensor<f32, [4]>::fill(1.0);
+  // CHECK: Error[E3003]{{.*}}'in_host_memory'. Expected Tensor<f32, [4], Memory::CPU_DRAM>, got Tensor<f32, [4], Memory::NIC_RAM>
+  in_host_memory(transfer(a, Memory::NIC_RAM));
+  // CHECK: Error[E3003]{{.*}}'in_npu_memory'. Expected Tensor<f32, [4], Memory::NPU_HBM>, got Tensor<f32, [4], Memory::NIC_RAM>
+  in_npu_memory(transfer(b, Memory::NIC_RAM));
+}
+
+fn second_gpu(t : Tensor<f32, [4], Topology::GPU[1]>) -> void {
+  // CHECK: Error[E3003]{{.*}}'in_gpu_memory'
+  in_gpu_memory(t);
+}
+
+// Both pointers point into one memory, so the error is about `*const`.
+fn read_only_pointer(p : *const f32 in Topology::Gpu) -> void {
+  // CHECK: Error[E3003]{{.*}}'writes'. Expected *mut f32 in Memory::HBM, got *const f32 in Topology::Gpu
+  writes(p);
+}
+
+fn main() -> i32 {
+  return 0;
+}

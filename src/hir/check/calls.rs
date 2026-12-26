@@ -2738,7 +2738,11 @@ impl<'a> TypeChecker<'a> {
                 if let (Type::Pointer(p_inner, p_place, _), Type::Pointer(a_inner, a_place, _)) =
                     (param_ty, &arg_ty)
                 {
-                    if p_place != a_place && self.is_assignable(p_inner, a_inner) {
+                    if !self
+                        .transfer_cost_graph
+                        .is_same_pointer_place(p_place, a_place)
+                        && self.is_assignable(p_inner, a_inner)
+                    {
                         let memory = |place: &Option<crate::syntax::Placement>| match place {
                             Some(p) => p.as_written(),
                             None => "host memory".to_string(),
@@ -3658,7 +3662,10 @@ impl<'a> TypeChecker<'a> {
         } else {
             for (i, param) in generic_func.generics.iter().enumerate() {
                 if i < explicit_generic_args.len() {
-                    mapping.insert(param.name().into(), explicit_generic_args[i].clone());
+                    let written = self
+                        .transfer_cost_graph
+                        .with_complete_placements(&explicit_generic_args[i]);
+                    mapping.insert(param.name().into(), written.into_owned());
                 }
             }
             // Which argument first bound each generic name, so a later conflict can say where
