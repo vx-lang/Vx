@@ -2859,6 +2859,22 @@ impl<'r> Lowerer<'r> {
                     Binding::Place { .. } => None,
                 }
             }
+            // A bare array literal is a rank-1 tensor of scalar elements, and a nested
+            // initializer list has one dimension per level. This mirrors `lower_array`, so a
+            // match arm's array value names the buffer type it lowers to.
+            Expr::Array(arr) => {
+                let first = arr.initializer_values().first().copied()?;
+                let LoweredTy::Scalar(elem) = self.infer_expr_ty_in(first, locals)? else {
+                    return None;
+                };
+                let shape = arr
+                    .initializer_shape()
+                    .unwrap_or_else(|| vec![arr.elements.len()])
+                    .into_iter()
+                    .map(|n| n.to_string())
+                    .collect();
+                Some(LoweredTy::Tensor { elem, shape })
+            }
             Expr::BinaryOp(b) if b.op == BinaryOp::MatMul => {
                 let LoweredTy::Tensor { elem, shape: ls } =
                     self.infer_expr_ty_in(&b.lhs, locals)?
@@ -2920,6 +2936,16 @@ impl<'r> Lowerer<'r> {
                     Some(LoweredTy::Tensor { shape, .. }) => LoweredTy::Tensor { elem, shape },
                     _ => LoweredTy::Scalar(elem),
                 })
+            }
+            // `Tensor::new`, `Tensor::uninit` and `Tensor::fill` write the whole result type,
+            // placement included, so a match arm can name the buffer type it produces.
+            Expr::FunctionCall(fc)
+                if matches!(
+                    fc.name.as_ref(),
+                    "Tensor::new" | "Tensor::uninit" | "Tensor::fill"
+                ) =>
+            {
+                self.lower_ty_synth(fc.type_args.as_ref()?.first()?)
             }
             Expr::FunctionCall(fc) => {
                 if let Some(h) = crate::syntax::task_join_handle(e) {
