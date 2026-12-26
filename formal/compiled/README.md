@@ -27,14 +27,14 @@ the atomic orders that vxc chose.
 Stubs, in `harness.c`:
 
 - A `spawn` is a `pthread_create`, and the end of a `tasks` block joins each thread.
-- `wait_while` and `wake_all` work as the Rust runtime does for one word: a lock and a count of the
-  wakes of each word. A wait sleeps until a wake of its word. With `--check-liveness`, GenMC
-  reports a thread that sleeps forever, so a lost wake, or a wake of the wrong word, is an error.
-- `lock_spins` gives 1, so a `lock` reads `serving` at most once before it sleeps. The runtime
-  gives 10000. Each of these reads only looks at `serving`, so one read checks the same orders,
-  and GenMC explores far fewer executions.
+- `wait_while`, `wake_all` and `wake_one` work as the Rust runtime does: a lock and a list of the
+  threads that sleep. A wait sleeps until a wake takes it off the list. `wake_all` takes each
+  thread, and `wake_one` takes the thread that waits the longest on the word. With
+  `--check-liveness`, GenMC reports a thread that sleeps forever, so a lost wake is an error.
 - No block is cancelled, and the clock does not move. So the paths for a cancel and a deadline
-  are not checked.
+  are not checked. An `acquire` that gives up must wake the next waiter. The model check in
+  `tests/integration_test/library_model_check.rs` and the test
+  `a_semaphore_acquire_that_gives_up_wakes_the_next_waiter.vx` check that.
 - `malloc`, `free` and `llvm.memset` go to the versions of GenMC.
 
 ## Changes to the IR before GenMC reads it
@@ -52,10 +52,10 @@ The time is for both levels, on an Intel Xeon 6975P-C.
 
 | Client | Executions at each level | Time |
 | --- | --- | --- |
-| `mutex_three_tasks.vx` | 251556 | 5 min 40 s |
-| `semaphore_three_tasks.vx` | 15690, and 538 blocked | 18 s |
-| `channel_keeps_the_order_of_one_sender.vx` | 6399 | 10 s |
-| `arc_two_holders.vx` | 4 | 1 s |
+| `mutex_three_tasks.vx` | 33678 | 21 s |
+| `semaphore_three_tasks.vx` | 14160, and 490 blocked | 15 s |
+| `channel_keeps_the_order_of_one_sender.vx` | 15537 | 10 s |
+| `arc_two_holders.vx` | 4 | < 1 s |
 
 GenMC stops an execution as blocked when a loop runs again and nothing changed. In the semaphore,
 this is probably a task that wakes, finds no free permit and sleeps again.
@@ -75,6 +75,9 @@ Each of these changes to a copy of the library made the check fail:
   Without the flag the check passes.
 - The drop of a `Permit` gives the permit back with `Relaxed`: a data race on the value.
 - The drop of a `Permit` wakes only when two threads sleep: a lost wake.
+- The drop of a `Permit` wakes no thread: a lost wake.
+- The drop of a `Permit` wakes one thread before it gives the permit back: a lost wake.
+- `acquire` does not add itself to `sleepers` before it sleeps: a lost wake.
 - The drop of an `Arc` takes 1 from the count with `Relaxed`: an access to freed memory.
 - `send` marks its slot full with a `Relaxed` store: a data race on the slot.
 
