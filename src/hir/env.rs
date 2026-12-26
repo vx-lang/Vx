@@ -3153,7 +3153,6 @@ impl<'a> TypeChecker<'a> {
         self.declare_extent_names(func);
         // A variable that the checker adds to the body gets its ID from this list.
         let outer_locals = std::mem::replace(&mut self.locals, std::mem::take(&mut func.locals));
-        let first_new_local = self.locals.len();
         // Inside a transfer lowering, the raw:: primitives may only touch tiles the
         // transfer was given -- record the parameter names they are allowed to name.
         if self.seam.lowering_edge.is_some() {
@@ -3339,7 +3338,7 @@ impl<'a> TypeChecker<'a> {
         assert_eq!(self.scopes.len(), 1, "a function body left a scope open");
         self.assert_scope_tables_in_step();
         func.locals = std::mem::replace(&mut self.locals, outer_locals);
-        crate::syntax::locals::give_new_ids(func, first_new_local);
+        crate::syntax::locals::give_new_ids(func);
         crate::syntax::locals::check_locals(func);
         // A lowering's body is part of a `transfer`, not a step of the program. The graph is
         // built also inside a probe, because a generic instance made there is not checked again.

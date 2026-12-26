@@ -79,15 +79,12 @@ pub fn number_locals(f: &mut Function) {
 }
 
 /// Gives an ID to each binder of `f` that has none: a variable that the checker added. A use
-/// with no ID gets the ID of its binder when that binder is one of these, or has an ID from
-/// `first_new` on, which the checker gave. The other IDs stay.
-pub fn give_new_ids(f: &mut Function, first_new: usize) {
+/// with no ID gets the ID of the variable that its name finds. The other IDs stay. A call with no
+/// ID stays a call of a function.
+pub fn give_new_ids(f: &mut Function) {
     let mut n = Numbering::new(Mode::GiveNew, f);
     n.parameters(f);
     n.locals = std::mem::take(&mut f.locals);
-    n.new = (first_new..n.locals.len())
-        .map(|i| LocalId(i as u32))
-        .collect();
     n.function_body(f);
     f.locals = n.locals;
 }
@@ -113,7 +110,6 @@ pub fn move_uses(stmts: &mut [Statement], value: Option<&mut Expr>, from: LocalI
         in_drop: false,
         renumbered: HashMap::new(),
         seen: HashSet::new(),
-        new: HashSet::new(),
     };
     n.stmts(stmts);
     if let Some(e) = value {
@@ -175,7 +171,8 @@ impl Function {
 enum Mode {
     /// Gives each binder a new ID, and each use the ID of its binder.
     Give,
-    /// Gives a new ID only to a binder with none, and to the uses with none of such a binder.
+    /// Gives a new ID only to a binder with none, and to each use with none the ID that its name
+    /// finds.
     GiveNew,
     /// Checks the IDs.
     Check,
@@ -198,8 +195,6 @@ struct Numbering {
     renumbered: HashMap<LocalId, LocalId>,
     /// The IDs that the binders hold, in check mode.
     seen: HashSet<LocalId>,
-    /// The IDs that this walk or the checker gave, in `GiveNew` mode.
-    new: HashSet<LocalId>,
 }
 
 impl Numbering {
@@ -213,7 +208,6 @@ impl Numbering {
             in_drop: false,
             renumbered: HashMap::new(),
             seen: HashSet::new(),
-            new: HashSet::new(),
         }
     }
 
@@ -254,7 +248,6 @@ impl Numbering {
         let id = match (&self.mode, *slot) {
             (Mode::Give, _) | (Mode::GiveNew, None) => {
                 let id = add_local(&mut self.locals, name, kind);
-                self.new.insert(id);
                 if let (Mode::Give, Some(old)) = (&self.mode, *slot) {
                     self.renumbered.insert(old, id);
                 }
@@ -296,7 +289,7 @@ impl Numbering {
         match (&self.mode, d.local) {
             (Mode::Give, Some(l)) => d.local = self.renumbered.get(&l).copied().or(found),
             (Mode::Give, None) => d.local = found,
-            (Mode::GiveNew, None) => d.local = found.filter(|l| self.new.contains(l)),
+            (Mode::GiveNew, None) => d.local = found,
             (Mode::Move { from, to }, Some(l)) if l == *from => d.local = Some(*to),
             (Mode::Check, Some(l)) => assert!(
                 self.in_scope(l),
@@ -325,6 +318,13 @@ impl Numbering {
 
     fn use_of(&mut self, id: &mut IdentifierExpr) {
         self.name_use(&id.name, &mut id.local, id.span);
+        assert!(
+            self.mode != Mode::Check || id.local.is_some() || self.find(&id.name).is_none(),
+            "`{}` at {:?} in `{}` names a local but holds no ID",
+            id.name,
+            id.span,
+            self.function
+        );
     }
 
     /// A use of `name` at `span`, with its local in `local`. A call of `name` is a use too: a
@@ -336,7 +336,7 @@ impl Numbering {
                 *local = self.renumbered.get(&l).copied().or(found)
             }
             (Mode::Give, _) => *local = found,
-            (Mode::GiveNew, None) => *local = found.filter(|l| self.new.contains(l)),
+            (Mode::GiveNew, None) => *local = found,
             (Mode::Move { from, to }, Some(l)) if l == *from => *local = Some(*to),
             (Mode::Check, Some(l)) => assert!(
                 Some(l) == found || self.in_drop && self.in_scope(l),
@@ -447,7 +447,10 @@ impl Numbering {
             }
             Expr::Transfer(t) => self.expr(&mut t.expr),
             Expr::FunctionCall(c) => {
-                self.name_use(&c.name, &mut c.local, c.span);
+                // A call that the compiler wrote with no ID calls a function.
+                if !(self.mode == Mode::GiveNew && c.local.is_none()) {
+                    self.name_use(&c.name, &mut c.local, c.span);
+                }
                 c.args.iter_mut().for_each(|e| self.expr(e));
             }
             Expr::IndirectCall(c) => {
