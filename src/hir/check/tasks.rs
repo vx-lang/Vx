@@ -811,13 +811,12 @@ impl TypeChecker<'_> {
             Expr::Identifier(IdentifierExpr::new(name.clone(), span))
         };
         let pass_up = if leaves_region {
-            if !self.speculating {
-                if let Some(Frame::Tasks { passed_up, .. } | Frame::Spawn { passed_up, .. }) =
-                    self.tasks.frames.last_mut()
-                {
-                    passed_up.push((err_ty.clone(), span));
-                }
+            if let Some(Frame::Tasks { passed_up, .. } | Frame::Spawn { passed_up, .. }) =
+                self.tasks.frames.last_mut()
+            {
+                passed_up.push((err_ty.clone(), span));
             }
+
             let mut leave = BreakStmt::new(span);
             leave.tasks_value = Some(Box::new(ident(&err)));
             Statement::Break(leave)
