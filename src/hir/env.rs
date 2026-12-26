@@ -22,7 +22,7 @@
 // parameter that threaded through ~36 checker signatures (#279 R3).
 //
 //===----------------------------------------------------------------------===//
-use crate::hir::borrow_cx::{insert_shared, retain_shared};
+use crate::hir::borrow_cx::{insert_shared, retain_shared, MovedMarks};
 use crate::syntax::*;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -1318,7 +1318,6 @@ impl<'a> TypeChecker<'a> {
         self.scopes.push(Rc::default());
         self.literal_typed_lets.push(Rc::default());
         self.string_literal_lets.push(Rc::default());
-        self.borrow.moved_vars.push(Rc::default());
         self.borrow
             .ref_provenance
             .push(std::collections::HashMap::new());
@@ -1359,7 +1358,6 @@ impl<'a> TypeChecker<'a> {
         // Pop every per-scope table together before `pointer_facts_end_scope`: its `drops_glue`
         // call can instantiate and check a generic `Drop::drop` through `check_function`.
         let popped = self.scopes.pop();
-        self.borrow.moved_vars.pop();
         self.borrow.ref_provenance.pop();
         self.borrow.current_params.pop();
         self.borrow.store_targets.pop();
@@ -1432,11 +1430,6 @@ impl<'a> TypeChecker<'a> {
             self.consteval.env.len(),
             depth,
             "the compile-time values lost step with the scopes"
-        );
-        assert_eq!(
-            self.borrow.moved_vars.len(),
-            depth,
-            "the moved marks lost step with the scopes"
         );
         assert_eq!(
             self.borrow.ref_provenance.len(),
@@ -1739,22 +1732,6 @@ impl<'a> TypeChecker<'a> {
         found
     }
 
-    /// The index of the open scope that declares the variable of the use `id`, found by its ID.
-    /// A use with no ID finds the nearest scope with its name. It asserts as `lookup_local` does.
-    pub(crate) fn scope_of_use(&self, id: &IdentifierExpr) -> Option<usize> {
-        let Some(l) = id.local else {
-            return self.scope_of(id.name.as_ref());
-        };
-        let found = (self.scopes.iter())
-            .rposition(|s| s.get(&id.name).is_some_and(|v| v.of_local(l).is_some()));
-        assert!(
-            found.is_some(),
-            "the use of `{}` names local {l:?}, which no open scope declares",
-            id.name
-        );
-        found
-    }
-
     /// The local that the use `id` names: its own local, or the nearest variable of its name
     /// for a use with no local. It asserts as `lookup_local` does.
     pub(crate) fn local_of_use(&self, id: &IdentifierExpr) -> Option<crate::syntax::LocalId> {
@@ -1773,7 +1750,17 @@ impl<'a> TypeChecker<'a> {
     /// The variable `name` here, for the prover.
     /// Whether the local `l` is a variable of an open scope, also a hidden one.
     pub(crate) fn is_a_local_in_scope(&self, l: crate::syntax::LocalId) -> bool {
-        (self.scopes.iter()).any(|s| s.values().any(|v| v.locals().any(|(x, _)| x == l)))
+        self.is_a_local_of_the_first_scopes(l, self.scopes.len())
+    }
+
+    /// Whether the local `l` is a variable of one of the first `depth` scopes, also a hidden
+    /// one.
+    pub(crate) fn is_a_local_of_the_first_scopes(
+        &self,
+        l: crate::syntax::LocalId,
+        depth: usize,
+    ) -> bool {
+        (self.scopes[..depth].iter()).any(|s| s.values().any(|v| v.locals().any(|(x, _)| x == l)))
     }
 
     pub(crate) fn var(&self, name: &crate::symbol::Symbol) -> crate::hir::prover::Var {
@@ -1837,12 +1824,8 @@ impl<'a> TypeChecker<'a> {
         if let Some(views) = self.borrow.foreign_views.last_mut() {
             views.remove(name.as_str());
         }
-        // A new variable of this name: a move of the old one, or of its fields, says nothing
-        // about it.
-        if let Some(moved) = self.borrow.moved_vars.last_mut() {
-            let prefix = format!("{name}.");
-            retain_shared(moved, |place| *place != name && !place.starts_with(&prefix));
-        }
+        // A second check of a binder, as in a loop body, starts its variable with no moves.
+        retain_shared(&mut self.borrow.moved_vars, |(l, _)| *l != local);
         if self.borrow.bound_behind_ref.contains(&local) {
             Rc::make_mut(&mut self.borrow.bound_behind_ref).remove(&local);
         }
@@ -2142,7 +2125,7 @@ impl<'a> TypeChecker<'a> {
     /// variables of its scope still holds names.
     pub(crate) fn consume_use(&mut self, id: &IdentifierExpr) {
         let name = id.name.as_ref();
-        let (Some(scope), Some(local)) = (self.scope_of_use(id), self.local_of_use(id)) else {
+        let Some(local) = self.local_of_use(id) else {
             return;
         };
         self.drops_note_move_of(name, local, false);
@@ -2155,66 +2138,50 @@ impl<'a> TypeChecker<'a> {
             let at = (self.traffic.scope_chain.clone(), self.tasks.task_chain());
             self.traffic.moved_out.push((local, at.0, at.1));
         }
-        if let Some(moved) = self.borrow.moved_vars.get_mut(scope) {
-            insert_shared(moved, name);
-        }
+        insert_shared(&mut self.borrow.moved_vars, (local, name.to_string()));
     }
 
     /// Mark `name` as moved for the checks of later uses, but keep its drop at the end of its
     /// scope, because the variable still owns its value.
     pub(crate) fn mark_used_keep_drop(&mut self, name: &str) {
-        if let Some(moved) = self
-            .scope_of(name)
-            .and_then(|scope| self.borrow.moved_vars.get_mut(scope))
-        {
-            insert_shared(moved, name);
+        if let Some(local) = self.local_of(name) {
+            insert_shared(&mut self.borrow.moved_vars, (local, name.to_string()));
         }
     }
 
     /// Undo a move, because the variable has been given a value again.
     pub fn unconsume(&mut self, name: &str) {
-        let Some(scope) = self.scope_of(name) else {
+        let Some(local) = self.local_of(name) else {
             return;
         };
         self.drops_note_move(name, true);
-        if let Some(moved) = self.borrow.moved_vars.get_mut(scope) {
-            // A whole new value: none of its fields is moved out any more.
-            let prefix = format!("{name}.");
-            retain_shared(moved, |place| place != name && !place.starts_with(&prefix));
-        }
+        // A whole new value: none of its fields is moved out any more.
+        let prefix = format!("{name}.");
+        retain_shared(&mut self.borrow.moved_vars, |(l, place)| {
+            *l != local || (place != name && !place.starts_with(&prefix))
+        });
     }
 
     /// The moved marks as they stand, for putting back after a branch whose moves do not
     /// reach the code that follows it.
-    pub fn moved_snapshot(&self) -> Vec<Rc<std::collections::HashSet<String>>> {
+    pub fn moved_snapshot(&self) -> MovedMarks {
         self.borrow.moved_vars.clone()
     }
 
-    /// Put the marks back as they were. Restores scope by scope rather than wholesale, so a
-    /// mismatch in depth cannot silently resize the stack.
-    pub fn restore_moved(&mut self, snapshot: Vec<Rc<std::collections::HashSet<String>>>) {
-        for (scope, marks) in snapshot.into_iter().enumerate() {
-            if let Some(current) = self.borrow.moved_vars.get_mut(scope) {
-                *current = marks;
-            }
-        }
+    /// Put the marks back as they were.
+    pub fn restore_moved(&mut self, snapshot: MovedMarks) {
+        self.borrow.moved_vars = snapshot;
     }
 
     /// The moves of two paths joined: moved if either path moved it.
-    pub fn union_moved(
-        mut a: Vec<Rc<std::collections::HashSet<String>>>,
-        b: Vec<Rc<std::collections::HashSet<String>>>,
-    ) -> Vec<Rc<std::collections::HashSet<String>>> {
-        for (scope, marks) in a.iter_mut().zip(b) {
-            if Rc::ptr_eq(scope, &marks) || marks.is_empty() {
-                continue;
-            }
-            if scope.is_empty() {
-                *scope = marks;
-            } else {
-                Rc::make_mut(scope).extend(marks.iter().cloned());
-            }
+    pub fn union_moved(mut a: MovedMarks, b: MovedMarks) -> MovedMarks {
+        if Rc::ptr_eq(&a, &b) || b.is_empty() {
+            return a;
         }
+        if a.is_empty() {
+            return b;
+        }
+        Rc::make_mut(&mut a).extend(b.iter().cloned());
         a
     }
 
@@ -2258,8 +2225,8 @@ impl<'a> TypeChecker<'a> {
             .is_some_and(|local| self.borrow.bound_behind_ref.contains(&local))
     }
 
-    /// The innermost scope binding `name`. `moved_vars` is pushed and popped alongside
-    /// `scopes`, so the index means the same thing in both.
+    /// The innermost scope binding `name`. The tables that keep one entry per scope use the same
+    /// index.
     pub(crate) fn scope_of(&self, name: &str) -> Option<usize> {
         self.scopes
             .iter()
@@ -2401,11 +2368,13 @@ impl<'a> TypeChecker<'a> {
     /// The moved field of `root` that `root.path` is, or is inside: `p.a` for `p.a.c` after
     /// `let x = p.a`. With an empty `path`, any moved field of `root`.
     pub(crate) fn moved_field(&self, root: &str, path: &[String]) -> Option<String> {
-        let scope = self.scope_of(root)?;
+        let local = self.local_of(root)?;
         let place = Self::field_place(root, path);
-        self.borrow.moved_vars[scope]
+        self.borrow
+            .moved_vars
             .iter()
-            .filter(|m| m.contains('.'))
+            .filter(|(l, m)| *l == local && m.contains('.'))
+            .map(|(_, m)| m)
             .find(|m| {
                 if path.is_empty() {
                     m.starts_with(&format!("{root}."))
@@ -2419,10 +2388,9 @@ impl<'a> TypeChecker<'a> {
     /// `root.path` was moved out: `let x = p.a`. A field with nothing to drop needs no note to
     /// the drop bookkeeping: `notes_drops` is false for it.
     pub(crate) fn consume_field(&mut self, root: &str, path: &[String], notes_drops: bool) {
-        let Some(scope) = self.scope_of(root) else {
+        let Some(local) = self.local_of(root) else {
             return;
         };
-        let local = self.scopes[scope][root].local;
         let place = Self::field_place(root, path);
         if notes_drops {
             self.drops_note_field_move(root, path, false);
@@ -2438,23 +2406,20 @@ impl<'a> TypeChecker<'a> {
             name: root.into(),
             local: Some(local),
         });
-        if let Some(moved) = self.borrow.moved_vars.get_mut(scope) {
-            insert_shared(moved, &place);
-        }
+        insert_shared(&mut self.borrow.moved_vars, (local, place));
     }
 
     /// `root.path` was given a value again: `p.a = v` after `let x = p.a`.
     pub(crate) fn unconsume_field(&mut self, root: &str, path: &[String]) {
-        let Some(scope) = self.scope_of(root) else {
+        let Some(local) = self.local_of(root) else {
             return;
         };
-        let local = self.scopes[scope][root].local;
         let place = Self::field_place(root, path);
         let inside = format!("{place}.");
-        let moved: Vec<String> = self.borrow.moved_vars[scope]
-            .iter()
-            .filter(|m| **m == place || m.starts_with(&inside))
-            .cloned()
+        let is_inside = |m: &String| *m == place || m.starts_with(&inside);
+        let moved: Vec<String> = (self.borrow.moved_vars.iter())
+            .filter(|(l, m)| *l == local && is_inside(m))
+            .map(|(_, m)| m.clone())
             .collect();
         if moved.is_empty() {
             return;
@@ -2471,18 +2436,15 @@ impl<'a> TypeChecker<'a> {
         if noted {
             self.drops_note_field_move(root, path, true);
         }
-        if let Some(moved) = self.borrow.moved_vars.get_mut(scope) {
-            retain_shared(moved, |m| *m != place && !m.starts_with(&inside));
-        }
+        retain_shared(&mut self.borrow.moved_vars, |(l, m)| {
+            *l != local || !is_inside(m)
+        });
     }
 
+    /// Whether the variable that `name` finds here is moved.
     pub fn is_moved(&self, name: &str) -> bool {
-        // Only the binding that is actually in scope. A `let` of the same name in an inner
-        // block is a different variable, and an outer one's mark says nothing about it.
-        match self.scope_of(name) {
-            Some(scope) => self.borrow.moved_vars[scope].contains(name),
-            None => false,
-        }
+        self.local_of(name)
+            .is_some_and(|local| (self.borrow.moved_vars).contains(&(local, name.to_string())))
     }
 
     pub fn lookup(&self, name: &str) -> Option<&(Type, Topology)> {
@@ -3234,7 +3196,7 @@ impl<'a> TypeChecker<'a> {
         // A generic body is checked at its first call, inside the caller's scopes. The body must
         // not see the caller's variables, so only the base scope stays.
         let outer_scopes = self.scopes.split_off(1);
-        let outer_moved = self.borrow.moved_vars.split_off(1);
+        let outer_moved = std::mem::take(&mut self.borrow.moved_vars);
         // The body's scopes reuse the numbers of the caller's scopes.
         let outer_no_drop_note = std::mem::take(&mut self.borrow.moved_without_a_drop_note);
         let outer_mutable = std::mem::take(&mut self.borrow.mutable_vars);
@@ -3546,7 +3508,7 @@ impl<'a> TypeChecker<'a> {
         }
         self.traffic.placed_locals = prev_placed_locals;
         self.scopes.extend(outer_scopes);
-        self.borrow.moved_vars.extend(outer_moved);
+        self.borrow.moved_vars = outer_moved;
         self.borrow.moved_without_a_drop_note = outer_no_drop_note;
         self.borrow.mutable_vars = outer_mutable;
         self.borrow.bound_behind_ref = outer_bound;

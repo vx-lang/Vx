@@ -44,12 +44,8 @@ pub(crate) struct BorrowCx {
     /// Whether borrow-conflict checks are suppressed (e.g. while typing a member-access receiver,
     /// which must not itself trip the borrow rules it is only being read to resolve).
     pub(crate) skip_borrow_check: bool,
-    /// Moved/consumed linear locals, one `HashSet` per lexical scope, kept in lock-step with
-    /// `TypeChecker::scopes` (pushed/popped together). Innermost is `.last()`; starts with one scope
-    /// so a top-level `consume` always has a slot to mark.
-    /// Each set is shared with the copies that a loop check or an exit keeps, and a change
-    /// makes it its own first.
-    pub(crate) moved_vars: Vec<Rc<HashSet<String>>>,
+    /// The variables and fields that the current function moved. See [`MovedMarks`].
+    pub(crate) moved_vars: MovedMarks,
     /// The fields in `moved_vars`, with the local of their variable, that moved with no note
     /// to the drop bookkeeping: a field with nothing to drop. A new value for one needs no note.
     pub(crate) moved_without_a_drop_note: HashSet<(LocalId, String)>,
@@ -324,19 +320,27 @@ impl BlockUses {
     }
 }
 
-/// Adds `name` to a set that copies of the checker state can share. The set is made unshared
+/// The moved variables and fields, each as the ID of its variable and the place as written:
+/// `p` or `p.a.c`. A move of a variable that a later `let` hides keeps its mark. The copies that
+/// a loop check or an exit keeps share the set, and a change makes it its own first.
+pub(crate) type MovedMarks = Rc<HashSet<(LocalId, String)>>;
+
+/// Adds `item` to a set that copies of the checker state can share. The set is made unshared
 /// only when it changes.
-pub(crate) fn insert_shared(set: &mut Rc<HashSet<String>>, name: &str) {
-    if !set.contains(name) {
-        Rc::make_mut(set).insert(name.to_string());
+pub(crate) fn insert_shared<T: Eq + std::hash::Hash + Clone>(set: &mut Rc<HashSet<T>>, item: T) {
+    if !set.contains(&item) {
+        Rc::make_mut(set).insert(item);
     }
 }
 
-/// Keeps only the names of a shared set that `keep` accepts. The set is made unshared only when
+/// Keeps only the items of a shared set that `keep` accepts. The set is made unshared only when
 /// it changes.
-pub(crate) fn retain_shared(set: &mut Rc<HashSet<String>>, keep: impl Fn(&String) -> bool) {
+pub(crate) fn retain_shared<T: Eq + std::hash::Hash + Clone>(
+    set: &mut Rc<HashSet<T>>,
+    keep: impl Fn(&T) -> bool,
+) {
     if !set.iter().all(&keep) {
-        Rc::make_mut(set).retain(|name| keep(name));
+        Rc::make_mut(set).retain(|item| keep(item));
     }
 }
 
@@ -344,7 +348,7 @@ pub(crate) fn retain_shared(set: &mut Rc<HashSet<String>>, keep: impl Fn(&String
 /// moved marks, joined over every such statement.
 #[derive(Default, Clone)]
 pub(crate) struct LoopExits {
-    pub(crate) at_break: Option<Vec<Rc<HashSet<String>>>>,
+    pub(crate) at_break: Option<MovedMarks>,
     /// The borrows at each `break` that a variable from before the loop holds. They reach the
     /// code after the loop, even when the rest of the body ends them.
     pub(crate) borrows_at_break: Vec<(Symbol, BorrowRecord)>,
@@ -352,7 +356,7 @@ pub(crate) struct LoopExits {
     pub(crate) borrows_at_continue: Vec<(Symbol, BorrowRecord)>,
     /// The count of scopes outside the loop.
     pub(crate) outer_depth: usize,
-    pub(crate) at_continue: Option<Vec<Rc<HashSet<String>>>>,
+    pub(crate) at_continue: Option<MovedMarks>,
     /// What the function changed before the loop. While the loop is checked, `changed_vars`
     /// holds only what the loop changes.
     pub(crate) changed_before: Rc<HashSet<crate::syntax::LocalId>>,
@@ -383,8 +387,7 @@ impl Default for BorrowCx {
             field_values: Vec::new(),
             current_stmt_idx: Vec::new(),
             skip_borrow_check: false,
-            // One scope so `consume`'s `moved_vars.last_mut()` is always `Some` at top level.
-            moved_vars: vec![Rc::default()],
+            moved_vars: Rc::default(),
             moved_without_a_drop_note: HashSet::new(),
             scrutinee_binds_nothing: false,
             mutable_vars: Rc::default(),
