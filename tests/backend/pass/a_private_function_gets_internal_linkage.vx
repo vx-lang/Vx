@@ -77,9 +77,7 @@ extern fn for_c(x : i32) -> i32 {
 }
 
 fn main() -> i32 {
-  let c = Counter {
-    n: 3
-  };
+  let c = Counter { n: 3 };
   println!("{} {} {} {}", for_c(1), c.bump(), c.show(), c.twice());
   return 0;
 }

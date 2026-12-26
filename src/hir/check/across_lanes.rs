@@ -167,10 +167,10 @@ impl LaneOwn {
 /// the block has it. The indices between them may be anything.
 pub(crate) fn lane_own_access(
     ix: &crate::syntax::expr::IndexAccessExpr,
-    lane: &str,
+    lane: crate::syntax::LocalId,
     own: impl Fn(&Expr) -> Option<LaneOwn>,
 ) -> Option<LaneOwn> {
-    if !matches!(&*ix.index, Expr::Identifier(id) if id.name.as_ref() == lane) {
+    if !matches!(&*ix.index, Expr::Identifier(id) if id.local == Some(lane)) {
         return None;
     }
     let mut e = &*ix.base;
@@ -368,7 +368,7 @@ fn note_target(lhs: &Expr, writes: &mut bool, assigned: &mut HashSet<String>) {
 pub(crate) fn not_uniform(
     e: &Expr,
     uniform: &dyn Fn(&str) -> bool,
-    fixed: &dyn Fn(&str) -> bool,
+    fixed: &dyn Fn(&crate::syntax::expr::IdentifierExpr) -> bool,
 ) -> Option<(String, Span)> {
     // Every lane gets the same result from a lane reduction.
     if crate::hir::check::lanes::bare_lanes_call(e).is_some() {
@@ -404,9 +404,9 @@ pub(crate) fn not_uniform(
 }
 
 /// The tensor that `ix` reads an element of, when its base is a name or an element of one.
-fn element_of(ix: &crate::syntax::IndexAccessExpr) -> Option<&str> {
+fn element_of(ix: &crate::syntax::IndexAccessExpr) -> Option<&crate::syntax::expr::IdentifierExpr> {
     match &*ix.base {
-        Expr::Identifier(id) => Some(id.name.as_ref()),
+        Expr::Identifier(id) => Some(id),
         Expr::IndexAccess(inner) => element_of(inner),
         _ => None,
     }

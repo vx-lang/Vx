@@ -30,9 +30,7 @@ impl Counter {
   }
 
   fn zero() -> Counter {
-    return Counter {
-      n : 0
-    };
+    return Counter { n : 0 };
   }
 
   fn bump(self : &mut Counter) -> void {

@@ -19,9 +19,7 @@ import std::string;
 impl Copy for Folder {}
 
 fn forged(handle : *mut i8) -> Folder {
-  return Folder {
-    dir : handle
-  };
+  return Folder { dir : handle };
 }
 
 fn moved(folder : &mut Folder, f : &File) -> void {
@@ -40,6 +38,6 @@ fn main() -> i32 {
 // CHECK: Error[E3031] at {{.*}}.vx:19:1: 'Folder' cannot be `Copy`: it has a `Drop` impl, and the drop of a `Copy` value does not run
 // CHECK: Error[E3066] at {{.*}}.vx:19:1: `impl Copy for Folder` is in `the_folder_right_cannot_be_forged.vx`, and `fs.vx` declares `Folder`
 // CHECK: Error[E5007] at {{.*}}.vx:22:10: this struct literal sets the field `dir` of `Folder`. The field is private in `fs.vx`, so only code in `fs.vx` can change it
-// CHECK: Error[E5007] at {{.*}}.vx:28:10: the field `dir` of `Folder` is private in `fs.vx`, so only code in `fs.vx` can use it
-// CHECK: Error[E5007] at {{.*}}.vx:28:18: the field `ptr` of `File` is private in `fs.vx`, so only code in `fs.vx` can use it
-// CHECK: Error[E3003] at {{.*}}.vx:32:15: Type mismatch in argument 1 for function 'File::open'. Expected &Files, got &Folder
+// CHECK: Error[E5007] at {{.*}}.vx:26:10: the field `dir` of `Folder` is private in `fs.vx`, so only code in `fs.vx` can use it
+// CHECK: Error[E5007] at {{.*}}.vx:26:18: the field `ptr` of `File` is private in `fs.vx`, so only code in `fs.vx` can use it
+// CHECK: Error[E3003] at {{.*}}.vx:30:15: Type mismatch in argument 1 for function 'File::open'. Expected &Files, got &Folder

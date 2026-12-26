@@ -71,7 +71,8 @@ Arc<T> {
     let value : *mut T = core_arc_value(count);
     unsafe { *count = AtomicI64::new(1); *value = v; }
     return Arc<T> {
-      count : count, value : PhantomData<T> {}
+      count : count,
+      value : PhantomData<T> {}
     };
   }
 
@@ -142,7 +143,8 @@ impl<T> Clone for Arc<T> {
       panic("Arc: too many clones");
     }
     return Arc<T> {
-      count : count, value : PhantomData<T> {}
+      count : count,
+      value : PhantomData<T> {}
     };
   }
 }

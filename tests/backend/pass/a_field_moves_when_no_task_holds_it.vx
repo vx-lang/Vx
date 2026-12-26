@@ -19,9 +19,7 @@ struct S {
 }
 
 fn move_a_field_after_the_join() -> i32 {
-  let mut s = S {
-    v : Vec<i64>::new(), u : Vec<i64>::new()
-  };
+  let mut s = S { v : Vec<i64>::new(), u : Vec<i64>::new() };
   let n = tasks {
     let h = spawn {
       s.v.push(1);
@@ -36,9 +34,7 @@ fn move_a_field_after_the_join() -> i32 {
 }
 
 fn move_another_field_while_a_task_writes_through_a_reference() -> i32 {
-  let mut s = S {
-    v : Vec<i64>::new(), u : Vec<i64>::new()
-  };
+  let mut s = S { v : Vec<i64>::new(), u : Vec<i64>::new() };
   s.u.push(5);
   s.u.push(6);
   let r = &mut s.v;

@@ -46,9 +46,7 @@ fn through_a_local_reference() -> void {
 // CHECK: field: 7{{$}}
 fn through_a_field() -> void {
   let mut q = Tensor<f32, [4, 4]>::fill(1.0);
-  let mut h = Holder {
-    r : &mut q
-  };
+  let mut h = Holder { r : &mut q };
   let mut row = h.r[2];
   row[0] = 7.0;
   println!("field: {}", q[2][0]);

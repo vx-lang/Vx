@@ -140,7 +140,9 @@ impl crate::hir::TypeChecker<'_> {
     /// name.
     pub(crate) fn check_extent_name_read(&mut self, name: &Symbol, span: Span) -> Option<Type> {
         let (tensor, axis) = self.extent_homes.get(name).cloned()?;
-        self.used_vars.insert(name.clone());
+        if let Some(local) = self.local_of(name) {
+            self.used_vars.insert(local);
+        }
         if self.is_moved(tensor.as_ref()) {
             if !self.speculating {
                 self.errors.error_with_code(
@@ -223,7 +225,7 @@ impl crate::hir::TypeChecker<'_> {
         // variable hides. A type found any other way can keep a name that is no longer true,
         // as the type of a slice of the tensor can.
         if let Expr::Identifier(id) = arg {
-            let hidden = self.declared_vars.iter().any(|(v, _)| *v == id.name);
+            let hidden = self.declared_vars.iter().any(|(v, ..)| *v == id.name);
             if let Some(ty) = self.current_param(&id.name) {
                 if let (Type::Tensor(_, dims, _), false) = (ty.behind_refs(), hidden) {
                     if let Some(Dim::Dyn(Some(m))) = dims.get(axis) {

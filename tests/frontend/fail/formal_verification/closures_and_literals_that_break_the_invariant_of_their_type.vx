@@ -63,9 +63,7 @@ fn broken_value_to_a_closure() -> i32 {
   let k = |x : Counter| -> i32 {
     return x.n;
   };
-  let mut c = Counter {
-    n : 0i32, cap : 0i32
-  };
+  let mut c = Counter { n : 0i32, cap : 0i32 };
   c.n = 5i32;
   return k(c);
 }
@@ -75,35 +73,25 @@ fn broken_value_through_a_reference() -> i32 {
     return x.n;
   };
   let r = &k;
-  let mut c = Counter {
-    n : 0i32, cap : 0i32
-  };
+  let mut c = Counter { n : 0i32, cap : 0i32 };
   c.n = 5i32;
   return r(c);
 }
 
 fn broken_value_in_a_struct_literal() -> Holder {
-  let mut c = Counter {
-    n : 0i32, cap : 0i32
-  };
+  let mut c = Counter { n : 0i32, cap : 0i32 };
   c.n = 5i32;
-  return Holder {
-    counter : c
-  };
+  return Holder { counter : c };
 }
 
 fn broken_value_in_a_tuple() -> (Counter, i32) {
-  let mut c = Counter {
-    n : 0i32, cap : 0i32
-  };
+  let mut c = Counter { n : 0i32, cap : 0i32 };
   c.n = 5i32;
   return (c, 1i32);
 }
 
 fn broken_value_in_an_enum_value() -> Option<Counter> {
-  let mut c = Counter {
-    n : 0i32, cap : 0i32
-  };
+  let mut c = Counter { n : 0i32, cap : 0i32 };
   c.n = 5i32;
   return Option<Counter>::Some(c);
 }
@@ -120,9 +108,9 @@ fn main() -> i32 {
 // CHECK: Error[E8019] at {{.*}}.vx:47:15: {{.*}} of `Counter` for `c` at this `return`
 // CHECK: Error[E8019] at {{.*}}.vx:46:4: {{.*}} of `Counter` for `c` at this `return`
 // CHECK: Error[E8019] at {{.*}}.vx:57:5: {{.*}} of `Counter` for `y` at this `return`
-// CHECK: Error[E8019] at {{.*}}.vx:70:10: {{.*}} of `Counter` for `c` before this call to `k`
-// CHECK: Error[E8019] at {{.*}}.vx:82:10: {{.*}} of `Counter` for `c` before this call to `r`
-// CHECK: Error[E8019] at {{.*}}.vx:90:10: {{.*}} of `Counter` for `c` in this struct literal
-// CHECK: Error[E8019] at {{.*}}.vx:100:10: {{.*}} of `Counter` for `c` in this tuple
-// CHECK: Error[E8019] at {{.*}}.vx:108:10: {{.*}} of `Counter` for `c` in this enum value
-// CHECK: Error[E8019] at {{.*}}.vx:111:4: {{.*}} of `Counter` for `w.r` at this `return`
+// CHECK: Error[E8019] at {{.*}}.vx:68:10: {{.*}} of `Counter` for `c` before this call to `k`
+// CHECK: Error[E8019] at {{.*}}.vx:78:10: {{.*}} of `Counter` for `c` before this call to `r`
+// CHECK: Error[E8019] at {{.*}}.vx:84:10: {{.*}} of `Counter` for `c` in this struct literal
+// CHECK: Error[E8019] at {{.*}}.vx:90:10: {{.*}} of `Counter` for `c` in this tuple
+// CHECK: Error[E8019] at {{.*}}.vx:96:10: {{.*}} of `Counter` for `c` in this enum value
+// CHECK: Error[E8019] at {{.*}}.vx:99:4: {{.*}} of `Counter` for `w.r` at this `return`

@@ -79,7 +79,7 @@ The base formatting indents the lines inside a block one level more than the lin
 The lines inside a `(` or a `[` that does not close on its first line also get one more level.
 A line that opens two of them, such as `points.push(point(`, adds only one level.
 
-The Vx repository's root `vx-format.toml` switches off all four rules to keep its existing layout.
+The Vx repository's root `vx-format.toml` switches off `function_headers` to keep its existing header styles.
 CI and `scripts/pre-commit.sh` both use that file.
 
 ## Configuration files

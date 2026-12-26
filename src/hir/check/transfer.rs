@@ -959,7 +959,12 @@ impl<'a> TypeChecker<'a> {
         // placement has this chain as a prefix, so no later peak counts it.
         let never_read = !self.traffic.consumed_by_transfer
             && match self.current_assignment_target.name() {
-                Some(name) => !self.borrow.is_variable_ever_read(name),
+                Some(name) => {
+                    let local = (self.current_let_local.as_ref())
+                        .filter(|(n, _)| n.as_ref() == name)
+                        .map(|(_, l)| *l);
+                    !self.borrow.is_variable_ever_read(name, local)
+                }
                 None => false,
             };
         let mut scope = self.traffic.scope_chain.clone();
@@ -986,7 +991,7 @@ impl<'a> TypeChecker<'a> {
                 scope,
                 order,
                 tasks: self.tasks.task_chain(),
-                holder: self.traffic.tile_holder.clone(),
+                holder: self.traffic.tile_holder,
                 end,
                 shared_tile,
                 held_e6009,
@@ -1000,11 +1005,11 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn end_moved_tiles(&mut self) {
         let moved = std::mem::take(&mut self.traffic.moved_out);
         let end = self.traffic.placement_order + 1;
-        for (name, scope, tasks) in moved {
+        for (local, scope, tasks) in moved {
             for tiles in self.traffic.memory_placements.values_mut() {
                 let latest = tiles
                     .values_mut()
-                    .filter(|p| p.holder.as_deref() == Some(name.as_str()))
+                    .filter(|p| p.holder == Some(local))
                     .max_by_key(|p| p.order);
                 if let Some(p) = latest {
                     if p.end.is_none() && p.scope == scope && p.tasks == tasks {

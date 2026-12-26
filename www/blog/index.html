@@ -43,6 +43,16 @@
 
   <ul class="posts">
     <li>
+      <a href="/blog/how-fast-is-ml-kem-in-vx.html">How fast is ML-KEM in Vx?</a>
+      <time datetime="2026-12-24">24 December 2026</time>
+      <p>Vx now has ML-KEM (FIPS 203), written in Vx. The compiler proves the range of its
+      coefficients, and the code passes NIST's test vectors, and the C2SP vectors for the final
+      standard. On an Apple M4, it ran at 0.97&times; the speed of libcrux-ml-kem's portable Rust
+      code and 0.65&times; the speed of mlkem-native's C code. On an Intel Xeon, it ran at
+      0.69&times; and 0.45&times;. Code with hand-written vector instructions was faster on both
+      machines. Half of Vx's time on the M4 goes to Keccak.</p>
+    </li>
+    <li>
       <a href="/blog/how-vx-keeps-a-program-safe.html">How Vx keeps a program safe, inside the language and at its edges</a>
       <time datetime="2026-12-23">23 December 2026</time>
       <p>Vx checks a program in layers: borrows, a check of each index, proved contracts and type

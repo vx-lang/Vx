@@ -27,12 +27,8 @@ struct Doc {
 
 fn make() -> Vec<Text> {
   let mut v = Vec<Text>::new();
-  v.push(Text {
-    len : 7
-  });
-  v.push(Text {
-    len : 8
-  });
+  v.push(Text { len : 7 });
+  v.push(Text { len : 8 });
   return v;
 }
 
@@ -63,14 +59,10 @@ fn through_a_shared_reference(v : &Vec<Text>) -> void {
   v[0].grow(1);
 }
 
-// CHECK: Error[E4003] {{.*}}:[[@LINE+9]]:4: Cannot borrow 'd' as mutable because it is also borrowed as immutable.
+// CHECK: Error[E4003] {{.*}}:[[@LINE+5]]:4: Cannot borrow 'd' as mutable because it is also borrowed as immutable.
 fn a_field_of_an_element() -> void {
   let mut d = Vec<Doc>::new();
-  d.push(Doc {
-    t : Text {
-      len : 1
-    }
-  });
+  d.push(Doc { t : Text { len : 1 } });
   let r = d.get_ref(0);
   d[0].t.grow(2);
   println!("{}", r.t.len);

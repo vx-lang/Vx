@@ -11,9 +11,7 @@ struct S {
 }
 
 fn main() -> i32 {
-  let a = S {
-    x : Vec<i64>::new()
-  };
+  let a = S { x : Vec<i64>::new() };
   let pb = &a;
   let ax = a.x;
   println!("{} {}", ax.len(), pb.x.len());

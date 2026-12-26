@@ -18,13 +18,9 @@ impl Text {
 
 fn main() -> i32 {
   let mut v = Vec<Text>::new();
-  v.push(Text {
-    len : 7i64
-  });
+  v.push(Text { len : 7i64 });
   v[0].push_str(if true {
-    v.push(Text {
-      len : 3i64
-    });
+    v.push(Text { len : 3i64 });
     6i64
   } else {
     6i64

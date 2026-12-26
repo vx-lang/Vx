@@ -227,6 +227,7 @@ impl<'a> TypeChecker<'a> {
                     *expr = Expr::FunctionCall(FunctionCallExpr {
                         owner_type_args: None,
                         name: call_name.into(),
+                        local: None,
                         type_args: None,
                         args: new_args,
                         span: Span::default(),
@@ -520,14 +521,15 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// Where the result of the call `fc` may point, by argument. A call through a closure or
-    /// through a variable that hides a function gives `AnyParam`.
+    /// through a variable that hides a function gives `AnyParam`. Such a call holds the local
+    /// that it calls, so this needs no scope of it, and a walk can ask after its scope ends.
     pub(crate) fn call_summary(
         &self,
         fc: &FunctionCallExpr,
     ) -> crate::hir::provenance::ReturnProvenance {
         use crate::hir::provenance::ReturnProvenance;
         let name = fc.name.as_ref();
-        if self.lookup(name).is_some() || Self::is_closure_body(name) {
+        if fc.local.is_some() || Self::is_closure_body(name) {
             return ReturnProvenance::AnyParam;
         }
         if let Some(&prov) = self.mono.return_provenances.get(&fc.name) {
@@ -581,9 +583,10 @@ impl<'a> TypeChecker<'a> {
     /// `commit_reference_arg_reborrows`. Split out of `check_functioncall_expr` (R4, #279).
     fn prepare_reference_arg_reborrows(
         &mut self,
-        resolved_name: crate::symbol::Symbol,
+        callee: &IdentifierExpr,
         args: &[Expr],
     ) -> ReborrowPlan {
+        let resolved_name = callee.name.clone();
         // Reborrow tracking (#243). Passing a reference to a reference parameter reborrows
         // the underlying storage; whether that reborrow *persists past the call* is decided
         // per argument by the callee's return-provenance summary — only an argument the
@@ -595,7 +598,7 @@ impl<'a> TypeChecker<'a> {
         let callee_sig = if self.speculating {
             None
         } else {
-            self.resolve_callee_ref_signature(&resolved_name)
+            self.resolve_callee_ref_signature(callee)
         };
         // A generic function is summarized under its own name: `first` for `first<i32>(..)`.
         let resolved_name: crate::symbol::Symbol = match resolved_name.find('<') {
@@ -1260,10 +1263,7 @@ impl<'a> TypeChecker<'a> {
         match (e, crate::hir::prover::without_borrow(e)) {
             (Expr::Borrow(_), Expr::Dereference(d)) => match d.expr.as_ref() {
                 Expr::Identifier(id)
-                    if matches!(
-                        self.lookup(id.name.as_ref()),
-                        Some((Type::Borrow { .. }, _))
-                    ) =>
+                    if matches!(self.lookup_local(id), Some((Type::Borrow { .. }, _))) =>
                 {
                     &d.expr
                 }
@@ -1508,6 +1508,7 @@ impl<'a> TypeChecker<'a> {
             Expr::FunctionCall(FunctionCallExpr {
                 owner_type_args: _,
                 name,
+                local,
                 type_args,
                 args,
                 span,
@@ -1526,9 +1527,16 @@ impl<'a> TypeChecker<'a> {
                     }
                 }
                 let resolved_name = name.clone();
+                // The local that the call calls, when it calls one. The numbering pass gave it.
+                let callee_var = IdentifierExpr {
+                    local: *local,
+                    name: resolved_name.clone(),
+                    span: *span,
+                };
                 // Calling a local, `p(env, x)` with `p` a closure's function, uses it.
-                if self.lookup(&resolved_name).is_some() {
-                    self.used_vars.insert(resolved_name.clone());
+                if self.lookup_local(&callee_var).is_some() {
+                    let found = local.expect("a call of a local holds the local");
+                    self.used_vars.insert(found);
                 } else if resolved_name.as_ref() == "main" {
                     self.refuse_a_use_of_main(span);
                     return Type::Unknown;
@@ -1536,13 +1544,10 @@ impl<'a> TypeChecker<'a> {
                     self.refuse_a_call_of_a_private_function(resolved_name.as_ref(), span);
                 }
                 // `f(x)` with `f : &F` calls the closure or the function that `f` points at.
-                if let Some((Type::Borrow { inner, .. }, _)) = self.lookup(&resolved_name) {
+                if let Some((Type::Borrow { inner, .. }, _)) = self.lookup_local(&callee_var) {
                     if is_callable(inner) {
                         let callee = Expr::Dereference(crate::syntax::expr::DereferenceExpr {
-                            expr: Box::new(Expr::Identifier(IdentifierExpr::new(
-                                resolved_name.clone(),
-                                *span,
-                            ))),
+                            expr: Box::new(Expr::Identifier(callee_var.clone())),
                             ty: Some((**inner).clone()),
                             span: *span,
                         });
@@ -1597,7 +1602,7 @@ impl<'a> TypeChecker<'a> {
                 // args are checked so the post-call revert can tell a call-duration borrow from
                 // one the return keeps alive.
                 let mut reborrow_plan =
-                    self.prepare_reference_arg_reborrows(resolved_name.clone(), args.as_slice());
+                    self.prepare_reference_arg_reborrows(&callee_var, args.as_slice());
                 // A lane reduction gives a number, so the borrows of its tensors end with the
                 // call. It has no signature for the plan to read. The token of a lane copy keeps
                 // its borrows until its wait.
@@ -1617,7 +1622,7 @@ impl<'a> TypeChecker<'a> {
                     } else {
                         Vec::new()
                     };
-                if let Some((params, _)) = self.resolve_callee_ref_signature(&resolved_name) {
+                if let Some((params, _)) = self.resolve_callee_ref_signature(&callee_var) {
                     self.fill_caller_arg(&params, args, span);
                 }
                 if resolved_name == "panic".into() {
@@ -1661,7 +1666,9 @@ impl<'a> TypeChecker<'a> {
                     && self.start_the_operands(std::collections::HashSet::new());
                 let builtin_splat = resolved_name.as_ref() == "splat"
                     && !declared
-                    && !self.lookup("splat").is_some_and(|(ty, _)| is_callable(ty));
+                    && !self
+                        .lookup_local(&callee_var)
+                        .is_some_and(|(ty, _)| is_callable(ty));
                 // The argument of `splat` expects the lane type, so `splat(1.0)` in a `let` of
                 // `<2 x f64>` fills the lanes with an `f64`.
                 let splat_lane = if builtin_splat {
@@ -1823,7 +1830,7 @@ impl<'a> TypeChecker<'a> {
                 // A call through a variable reads the variable, so a task takes it.
                 self.note_task_use(&resolved_name, span);
                 if let Some((Type::Function(param_types, ret_ty, callee_unsafe), _)) =
-                    self.lookup(&resolved_name).cloned()
+                    self.lookup_local(&callee_var).cloned()
                 {
                     // The contract rides on the type, so a call through a name honours it just
                     // as a call through the declaration does.
@@ -1859,7 +1866,7 @@ impl<'a> TypeChecker<'a> {
                     }
                     *ret_ty
                 } else if let Some((Type::Closure(param_types, ret_ty), _)) =
-                    self.lookup(&resolved_name).cloned()
+                    self.lookup_local(&callee_var).cloned()
                 {
                     if args.len() != param_types.len() && !self.speculating {
                         self.errors.push(format!(
@@ -1882,7 +1889,7 @@ impl<'a> TypeChecker<'a> {
                     }
                     *ret_ty
                 } else if let Some((Type::Struct(struct_name, _), _)) =
-                    self.lookup(&resolved_name).cloned()
+                    self.lookup_local(&callee_var).cloned()
                 {
                     if struct_name.starts_with("Closure_") {
                         let writes = self.capture_that_a_closure_call_can_write(&struct_name);
@@ -1964,6 +1971,7 @@ impl<'a> TypeChecker<'a> {
                             *expr = Expr::FunctionCall(FunctionCallExpr {
                                 owner_type_args: None,
                                 name: call_name.into(),
+                                local: None,
                                 type_args: None,
                                 args: new_args,
                                 span: Span::default(),
@@ -4963,6 +4971,7 @@ impl<'a> TypeChecker<'a> {
         let mut func_call = Expr::FunctionCall(FunctionCallExpr {
             owner_type_args: None,
             name: crate::symbol::Symbol::from(mangled_name.as_str()),
+            local: None,
             type_args: None,
             args: call_args,
             span,
@@ -5237,6 +5246,7 @@ impl<'a> TypeChecker<'a> {
                         let func_call = Expr::FunctionCall(FunctionCallExpr {
                             owner_type_args: None,
                             name: crate::symbol::Symbol::from(mangled_name.as_str()),
+                            local: None,
                             type_args: None,
                             args: args.clone(),
                             span: Span::default(),
@@ -5476,7 +5486,9 @@ impl<'a> TypeChecker<'a> {
                     );
                     if takes_mut_self && !matches!(base_ty, Type::Borrow { .. } | Type::Pointer(..))
                     {
-                        self.changed_vars.extend(receiver_root.clone());
+                        if let Some(root) = &receiver_root {
+                            self.note_changed(root);
+                        }
                     }
                     if takes_mut_self {
                         self.note_a_change_to(obj);
@@ -5701,7 +5713,9 @@ impl<'a> TypeChecker<'a> {
                         Type::Tensor(el, _, place) => {
                             // The tensor can be written through the pointer, so it changes.
                             if is_mut {
-                                self.changed_vars.extend(receiver_root.clone());
+                                if let Some(root) = &receiver_root {
+                                    self.note_changed(root);
+                                }
                                 self.note_a_change_to(obj);
                             }
                             base_ty = element_pointer(is_mut, el, place);
@@ -5767,7 +5781,9 @@ impl<'a> TypeChecker<'a> {
                 } else {
                     // A method that is not found might have changed its receiver; assume so,
                     // so the error does not also bring a warning that its `mut` is not needed.
-                    self.changed_vars.extend(receiver_root.clone());
+                    if let Some(root) = &receiver_root {
+                        self.note_changed(root);
+                    }
                     if _method.as_ref() == "is_standard_error" {
                         // `print_s!` and `println_s!` call it on their first argument.
                         if !self.speculating {
@@ -5816,10 +5832,11 @@ impl<'a> TypeChecker<'a> {
 
     pub(crate) fn resolve_callee_ref_signature(
         &self,
-        resolved_name: &str,
+        callee: &IdentifierExpr,
     ) -> Option<(Vec<Type>, Type)> {
+        let resolved_name = callee.name.as_ref();
         if let Some((Type::Function(params, ret, _) | Type::Closure(params, ret), _)) =
-            self.lookup(resolved_name)
+            self.lookup_local(callee)
         {
             return Some((params.clone(), (**ret).clone()));
         }
@@ -5828,7 +5845,7 @@ impl<'a> TypeChecker<'a> {
         // line up with the call's arguments. Without this, a reborrow through a closure (`let r =
         // f(m); insert(m, ..)`) was tracked by nothing — the escape rule caught the unsound case only
         // incidentally, and over-rejected the sound one (#269).
-        let closure_call: Option<String> = match self.lookup(resolved_name) {
+        let closure_call: Option<String> = match self.lookup_local(callee) {
             Some((Type::Struct(sname, _), _)) if sname.starts_with("Closure_") => {
                 Some(format!("{}_call", sname))
             }
@@ -6248,7 +6265,7 @@ impl<'a> TypeChecker<'a> {
     /// variable that holds a function is refused: the code generators call `f` by its name.
     fn check_map_function(&mut self, arg: &mut Expr, el: &ElementType) -> ElementType {
         let named = match &*arg {
-            Expr::Identifier(id) if self.lookup(&id.name).is_none() => Some(id.name.clone()),
+            Expr::Identifier(id) if self.lookup_local(id).is_none() => Some(id.name.clone()),
             _ => None,
         };
         let arg_ty = self.check_expr_type(arg);

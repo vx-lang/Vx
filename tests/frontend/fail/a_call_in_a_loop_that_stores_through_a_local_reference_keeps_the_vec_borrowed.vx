@@ -29,9 +29,7 @@ fn keep(h : &mut Holder, x : &i64) -> bool {
 // `hr` is a `&mut` reference to `h` from before the loop, and the call stores through `hr`.
 fn a_call_through_a_local_reference_before_the_loop(v : &mut Vec<i64>) -> i64 {
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   let hr = &mut h;
   for i in 0..3 {
     // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
@@ -46,9 +44,7 @@ fn a_call_through_a_local_reference_before_the_loop(v : &mut Vec<i64>) -> i64 {
 // Here the `if` block in the loop body declares `hr`.
 fn a_call_through_a_local_reference_inside_the_loop(v : &mut Vec<i64>) -> i64 {
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   for i in 0..3 {
     // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
     v.push(6i64);
@@ -87,12 +83,8 @@ fn a_parameter_copied_into_a_local_reference(p : &mut Holder, v : &mut Vec<i64>)
 // `hr` gets its value from the field `links.left`, which points at `h`.
 fn a_local_reference_read_from_a_struct_field(v : &mut Vec<i64>) -> i64 {
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
-  let links = Links {
-    left : &mut h
-  };
+  let mut h = Holder { r : &zero };
+  let links = Links { left : &mut h };
   for i in 0..3 {
     // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
     v.push(6i64);
@@ -107,16 +99,12 @@ fn a_local_reference_read_from_a_struct_field(v : &mut Vec<i64>) -> i64 {
 // A struct of the loop body holds `&mut h` in its field `left`, and the call stores through it.
 fn a_local_struct_with_a_reference_to_the_holder(v : &mut Vec<i64>) -> i64 {
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   for i in 0..3 {
     // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
     v.push(6i64);
     if i == 0 {
-      let links = Links {
-        left : &mut h
-      };
+      let links = Links { left : &mut h };
       keep(links.left, v.get_ref(0));
     }
   }

@@ -89,9 +89,7 @@ struct Dot {
 shape_of!(Dot);
 
 fn main() -> i32 {
-  let s = Square {
-    side : 2
-  };
+  let s = Square { side : 2 };
   return (count(&s) + s.sides()) as i32;
 }
 
@@ -104,12 +102,8 @@ fn total<T : Shape>(a : &T, b : &T) -> i64 {
 }
 
 fn main() -> i32 {
-  let s = Square {
-    side : 2
-  };
-  let t = Triangle {
-    side : 1
-  };
+  let s = Square { side : 2 };
+  let t = Triangle { side : 1 };
   println!("sides {}", count(&s) + t.sides() + total(&t, &t));
   return 0;
 }
@@ -137,8 +131,6 @@ import corners;
 import helpers::helpers;
 
 fn main() -> i32 {
-  let b = Box {
-    side : 1
-  };
+  let b = Box { side : 1 };
   return b.corners() as i32;
 }

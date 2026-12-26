@@ -11,9 +11,7 @@ fn f(k : i64) -> i64 {
   let mut x = 1i64;
   let mut y = 0i64;
   for i in 0..2 {
-    let s = S {
-      v : 1i64
-    };
+    let s = S { v : 1i64 };
     let t = s;
     y = t.v;
     y = y + s.v;

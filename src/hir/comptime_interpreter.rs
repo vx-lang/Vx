@@ -112,18 +112,23 @@ impl<'bodies> ComptimeFunctionBodies<'bodies> {
 /// The owner-complete interpreter for a single `comptime` block.
 #[derive(Clone)]
 pub(crate) struct ComptimeInterpreter<'graph, 'bodies> {
-    env: HashMap<Symbol, ComptimeEvalValue>,
-    /// Local names whose values are mutable references, mapped to the place their next write
+    env: HashMap<Slot, ComptimeEvalValue>,
+    /// Local variables whose values are mutable references, mapped to the place their next write
     /// reaches. Function parameters use a binding in their private call frame; their caller
     /// receives that frame's final value through the call write-back below.
-    reference_places: HashMap<Symbol, ComptimeWritePlace>,
+    reference_places: HashMap<Slot, ComptimeWritePlace>,
     /// Mutable references stored inside a local aggregate, keyed by the aggregate projection
     /// which contains the reference (for example `holder.value`).
     reference_projection_places: HashMap<ComptimeWritePlace, ComptimeWritePlace>,
     /// The variables written in the current call frame, by the root of each place stored to.
     /// A call writes back to its caller only the parameters its body wrote, so a function that
     /// only reads through a mutable reference does not count as writing to it.
-    written_roots: HashSet<Symbol>,
+    written_roots: HashSet<Slot>,
+    /// The variable that each name finds now, the innermost one. A use with no local, or with a
+    /// local that no binder in scope declared, finds it.
+    visible: HashMap<Symbol, Slot>,
+    /// Each variable that a binder in scope declared, in this call frame.
+    bound: HashSet<Slot>,
     function_bodies: ComptimeFunctionBodies<'bodies>,
     transfer_cost_graph: &'graph TransferCostGraph,
     active_topology: Topology,
@@ -143,11 +148,26 @@ const MAX_HEAP_BYTES: usize = 1 << 20;
 
 /// A directly modelled local place that can receive an interpreted write. Anything more complex
 /// is deliberately invalidated rather than leaving an older component value behind as certainty.
+/// A variable of the interpreter: its name, and its local when the code holds IDs. A variable
+/// from outside the block, which the checker gives by name, has no local.
+type Slot = crate::hir::check_state::ComptimeSlot;
+
+/// What a binder changed, so that the end of its scope can put it back.
+struct SlotBefore {
+    slot: Slot,
+    value: Option<ComptimeEvalValue>,
+    reference_place: Option<ComptimeWritePlace>,
+    projection_references: Vec<(ComptimeWritePlace, ComptimeWritePlace)>,
+    /// The variable that the name of `slot` found before.
+    visible: Option<Slot>,
+    was_bound: bool,
+}
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum ComptimeWritePlace {
-    Binding(Symbol),
+    Binding(Slot),
     Projection {
-        root: Symbol,
+        root: Slot,
         projections: Vec<ComptimePlaceProjection>,
     },
     Unknown,
@@ -170,17 +190,90 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
         Self {
             env: env
                 .iter()
-                .map(|(name, value)| (name.clone(), ComptimeEvalValue::known(value.clone())))
+                .map(|(name, value)| {
+                    (
+                        (name.clone(), None),
+                        ComptimeEvalValue::known(value.clone()),
+                    )
+                })
                 .collect(),
             reference_places: HashMap::new(),
             reference_projection_places: HashMap::new(),
             written_roots: HashSet::new(),
+            visible: (env.keys())
+                .map(|name| (name.clone(), (name.clone(), None)))
+                .collect(),
+            bound: env.keys().map(|name| (name.clone(), None)).collect(),
             function_bodies,
             transfer_cost_graph,
             active_topology,
             context,
             heap: Vec::new(),
             heap_bytes: 0,
+        }
+    }
+
+    /// The variable that `id` names: its local when a binder in scope declared it, or else the
+    /// variable that its name finds now.
+    fn slot_of(&self, id: &IdentifierExpr) -> Slot {
+        if let Some(local) = id.local {
+            let slot = (id.name.clone(), Some(local));
+            if self.bound.contains(&slot) {
+                return slot;
+            }
+        }
+        self.slot_named(&id.name)
+    }
+
+    /// The variable that `name` finds now.
+    fn slot_named(&self, name: &Symbol) -> Slot {
+        (self.visible.get(name).cloned()).unwrap_or((name.clone(), None))
+    }
+
+    /// The parameters of `function` as variables of its call frame. A function whose locals the
+    /// checker holds now has no IDs here, and its uses find the parameters by name.
+    fn param_slots(function: &Function) -> Vec<Slot> {
+        (function.params.iter().enumerate())
+            .map(|(i, (name, _))| (name.clone(), function.param_local(i)))
+            .collect()
+    }
+
+    /// What a binder of `slot` changes, read before it does.
+    fn before_binding(&self, slot: &Slot) -> SlotBefore {
+        SlotBefore {
+            slot: slot.clone(),
+            value: self.env.get(slot).cloned(),
+            reference_place: self.reference_places.get(slot).cloned(),
+            projection_references: self.projection_references_for_root(slot),
+            visible: self.visible.get(&slot.0).cloned(),
+            was_bound: self.bound.contains(slot),
+        }
+    }
+
+    /// Makes `slot` the variable that its name finds.
+    fn bind_slot(&mut self, slot: &Slot) {
+        self.visible.insert(slot.0.clone(), slot.clone());
+        self.bound.insert(slot.clone());
+    }
+
+    /// Puts back what the binder of `before.slot` changed, at the end of its scope.
+    fn restore_binding(&mut self, before: SlotBefore) {
+        let slot = before.slot;
+        match before.value {
+            Some(value) => self.env.insert(slot.clone(), value),
+            None => self.env.remove(&slot),
+        };
+        match before.reference_place {
+            Some(place) => self.reference_places.insert(slot.clone(), place),
+            None => self.reference_places.remove(&slot),
+        };
+        self.restore_projection_references_for_root(&slot, before.projection_references);
+        match before.visible {
+            Some(visible) => self.visible.insert(slot.0.clone(), visible),
+            None => self.visible.remove(&slot.0),
+        };
+        if !before.was_bound {
+            self.bound.remove(&slot);
         }
     }
 
@@ -309,7 +402,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
 
     fn value_facts(&self, expr: &Expr) -> ComptimeValueFacts {
         match expr {
-            Expr::Identifier(id) => self.identifier_facts(&id.name),
+            Expr::Identifier(id) => self.identifier_facts(&self.slot_of(id)),
             Expr::Borrow(borrow) => self.value_facts(&borrow.expr),
             Expr::Dereference(deref) => self.value_facts(&deref.expr),
             Expr::MemberAccess(access) => self.value_facts(&access.base),
@@ -322,9 +415,12 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
         }
     }
 
-    fn identifier_facts(&self, name: &Symbol) -> ComptimeValueFacts {
+    /// The facts of the variable `slot`. A variable from outside the block has the facts that
+    /// its name gives.
+    fn identifier_facts(&self, slot: &Slot) -> ComptimeValueFacts {
+        let name = &slot.0;
         self.context
-            .binding_facts(name)
+            .binding_facts(slot)
             .cloned()
             .unwrap_or_else(|| {
                 let mut facts = ComptimeValueFacts::default();
@@ -352,12 +448,13 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
     fn place_facts(&self, expr: &Expr) -> ComptimeValueFacts {
         match expr {
             Expr::Identifier(id) => {
-                if let Some(binding) = self.context.binding_facts(&id.name) {
+                let slot = self.slot_of(id);
+                if let Some(binding) = self.context.binding_facts(&slot) {
                     // A local aggregate may *contain* a reference, but borrowing the aggregate
                     // (or one of its ordinary scalar fields) does not reach that reference's
                     // pointee. Component selection below carries the field's own facts when it
                     // is the reference-bearing field.
-                    if self.env.get(&id.name).is_some_and(|value| {
+                    if self.env.get(&self.slot_of(id)).is_some_and(|value| {
                         matches!(&value.aggregate, Some(ComptimeAggregateValue::Struct(_)))
                     }) {
                         return ComptimeValueFacts::default();
@@ -373,7 +470,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
                         .reference_origins
                         .extend(binding.captured_place_origins.iter().cloned());
                     facts
-                } else if self.context.is_outer_binding(&id.name) {
+                } else if self.context.is_outer_binding(&slot) {
                     let mut facts = ComptimeValueFacts::default();
                     facts.reference_origins.insert(id.name.clone());
                     facts
@@ -397,7 +494,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
     /// this discipline in `ComptimeEvalContext`; the value environment must mirror it or a local
     /// `let` in an `if`/`match` arm can leak a stale constant into the enclosing path.
     fn block_with_tail(&mut self, stmts: &[Statement], tail: Option<&Expr>) -> ComptimeEvalOutcome {
-        let mut shadowed = HashMap::new();
+        let mut shadowed: Vec<SlotBefore> = Vec::new();
         self.context.push_scope();
         let mut result = ComptimeEvalOutcome::unknown();
         let mut support = ComptimeEvalSupport::Supported;
@@ -408,13 +505,10 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
             // every declaration up front made an unreachable `let total = ...` undo a prior
             // write to the enclosing `total` when the block exited after `break` or `return`.
             if let Statement::LetDecl(decl) = stmt {
-                shadowed.entry(decl.name.clone()).or_insert_with(|| {
-                    (
-                        self.env.get(&decl.name).cloned(),
-                        self.reference_places.get(&decl.name).cloned(),
-                        self.projection_references_for_root(&decl.name),
-                    )
-                });
+                let slot = (decl.name.clone(), decl.local);
+                if !shadowed.iter().any(|before| before.slot == slot) {
+                    shadowed.push(self.before_binding(&slot));
+                }
             }
             result = self.statement(stmt);
             support.merge_from(result.support);
@@ -436,24 +530,8 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
         result.unsupported_reason.merge_from(unsupported_reason);
         result.requires_refusal |= requires_refusal;
         self.context.pop_scope();
-        for (name, (value, reference_place, projection_references)) in shadowed {
-            match value {
-                Some(value) => {
-                    self.env.insert(name.clone(), value);
-                }
-                None => {
-                    self.env.remove(&name);
-                }
-            }
-            match reference_place {
-                Some(place) => {
-                    self.reference_places.insert(name.clone(), place);
-                }
-                None => {
-                    self.reference_places.remove(&name);
-                }
-            }
-            self.restore_projection_references_for_root(&name, projection_references);
+        for before in shadowed.into_iter().rev() {
+            self.restore_binding(before);
         }
         result
     }
@@ -463,19 +541,23 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
             Statement::LetDecl(let_decl) => {
                 let outcome = self.expr(&let_decl.expr);
                 let reference_place = self.binding_reference_place(&let_decl.expr);
-                self.context
-                    .declare(let_decl.name.clone(), outcome.value.facts.clone());
+                self.context.declare(
+                    (let_decl.name.clone(), let_decl.local),
+                    outcome.value.facts.clone(),
+                );
                 let mut value = outcome.value.clone();
                 if let Some(Type::Scalar(elem)) = &let_decl.ty_ann {
                     value.ty = Some(elem.clone());
                 }
-                self.env.insert(let_decl.name.clone(), value);
+                let slot = (let_decl.name.clone(), let_decl.local);
+                self.env.insert(slot.clone(), value);
                 if let Some(place) = reference_place {
-                    self.reference_places.insert(let_decl.name.clone(), place);
+                    self.reference_places.insert(slot.clone(), place);
                 } else {
-                    self.reference_places.remove(&let_decl.name);
+                    self.reference_places.remove(&slot);
                 }
-                self.record_aggregate_reference_places(&let_decl.name, &let_decl.expr);
+                self.record_aggregate_reference_places(&slot, &let_decl.expr);
+                self.bind_slot(&slot);
                 outcome
             }
             Statement::Return(ret) => {
@@ -537,7 +619,11 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
         let Expr::Identifier(base) = &*access.base else {
             return None;
         };
-        let ptr = match self.env.get(&base.name).and_then(|v| v.concrete.as_ref()) {
+        let ptr = match self
+            .env
+            .get(&self.slot_of(base))
+            .and_then(|v| v.concrete.as_ref())
+        {
             Some(ptr @ Value::Ptr { .. }) => ptr.clone(),
             _ => return None,
         };
@@ -642,17 +728,17 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
     /// aggregate rather than being mistaken for an unrelated scalar binding.
     fn direct_place(&self, expr: &Expr) -> ComptimeWritePlace {
         match expr {
-            Expr::Identifier(id) => ComptimeWritePlace::Binding(id.name.clone()),
+            Expr::Identifier(id) => ComptimeWritePlace::Binding(self.slot_of(id)),
             Expr::Dereference(deref) => {
                 if let Expr::Identifier(id) = &*deref.expr {
                     self.reference_places
-                        .get(&id.name)
+                        .get(&self.slot_of(id))
                         .cloned()
                         // An incoming mutable-reference parameter is represented by its local
                         // binding until it is reborrowed. Keeping that binding lets the context
                         // still report an outer write instead of degrading it to a generic
                         // unsupported operation.
-                        .unwrap_or_else(|| ComptimeWritePlace::Binding(id.name.clone()))
+                        .unwrap_or_else(|| ComptimeWritePlace::Binding(self.slot_of(id)))
                 } else {
                     ComptimeWritePlace::Unknown
                 }
@@ -680,9 +766,9 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
         match base {
             Expr::Identifier(id) => self
                 .reference_places
-                .get(&id.name)
+                .get(&self.slot_of(id))
                 .cloned()
-                .unwrap_or_else(|| ComptimeWritePlace::Binding(id.name.clone())),
+                .unwrap_or_else(|| ComptimeWritePlace::Binding(self.slot_of(id))),
             _ => self.direct_place(base),
         }
     }
@@ -694,7 +780,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
         let referenced = match base {
             Expr::Identifier(id) => self
                 .reference_places
-                .get(&id.name)
+                .get(&self.slot_of(id))
                 .and_then(|place| self.read_place(place)),
             _ => None,
         };
@@ -813,10 +899,11 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
             return;
         };
         let place = self.binding_reference_place(rhs);
+        let slot = self.slot_of(lhs);
         if let Some(place) = place {
-            self.reference_places.insert(lhs.name.clone(), place);
+            self.reference_places.insert(slot, place);
         } else {
-            self.reference_places.remove(&lhs.name);
+            self.reference_places.remove(&slot);
         }
     }
 
@@ -826,11 +913,15 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
     fn reference_source_place(&self, rhs: &Expr) -> Option<ComptimeWritePlace> {
         match rhs {
             Expr::Borrow(borrow) if borrow.is_mut => Some(self.direct_place(&borrow.expr)),
-            Expr::Identifier(rhs) => self.reference_places.get(&rhs.name).cloned().or_else(|| {
-                self.context
-                    .outer_reference_binding(&rhs.name)
-                    .then(|| ComptimeWritePlace::Binding(rhs.name.clone()))
-            }),
+            Expr::Identifier(rhs) => self
+                .reference_places
+                .get(&self.slot_of(rhs))
+                .cloned()
+                .or_else(|| {
+                    self.context
+                        .outer_reference_binding(&rhs.name)
+                        .then(|| ComptimeWritePlace::Binding(self.slot_of(rhs)))
+                }),
             Expr::MemberAccess(_) | Expr::IndexAccess(_) => {
                 let direct = self.direct_place(rhs);
                 if let Some(target) = self.reference_projection_places.get(&direct) {
@@ -844,7 +935,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
 
     /// Whether two places share storage: the same root, and one's path a prefix of the other's.
     fn places_overlap(a: &ComptimeWritePlace, b: &ComptimeWritePlace) -> bool {
-        fn path(place: &ComptimeWritePlace) -> Option<(&Symbol, &[ComptimePlaceProjection])> {
+        fn path(place: &ComptimeWritePlace) -> Option<(&Slot, &[ComptimePlaceProjection])> {
             match place {
                 ComptimeWritePlace::Binding(root) => Some((root, &[])),
                 ComptimeWritePlace::Projection { root, projections } => {
@@ -861,7 +952,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
         }
     }
 
-    fn place_root(place: &ComptimeWritePlace) -> Option<&Symbol> {
+    fn place_root(place: &ComptimeWritePlace) -> Option<&Slot> {
         match place {
             ComptimeWritePlace::Binding(root) | ComptimeWritePlace::Projection { root, .. } => {
                 Some(root)
@@ -872,7 +963,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
 
     fn projection_references_for_root(
         &self,
-        root: &Symbol,
+        root: &Slot,
     ) -> Vec<(ComptimeWritePlace, ComptimeWritePlace)> {
         self.reference_projection_places
             .iter()
@@ -883,7 +974,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
 
     fn restore_projection_references_for_root(
         &mut self,
-        root: &Symbol,
+        root: &Slot,
         saved: Vec<(ComptimeWritePlace, ComptimeWritePlace)>,
     ) {
         self.reference_projection_places
@@ -891,7 +982,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
         self.reference_projection_places.extend(saved);
     }
 
-    fn record_aggregate_reference_places(&mut self, root: &Symbol, expr: &Expr) {
+    fn record_aggregate_reference_places(&mut self, root: &Slot, expr: &Expr) {
         let Expr::StructInit(init) = expr else {
             return;
         };
@@ -1016,11 +1107,11 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
         }
     }
 
-    fn root_write_escapes(&self, name: &Symbol) -> bool {
-        self.context.is_outer_binding(name)
+    fn root_write_escapes(&self, root: &Slot) -> bool {
+        self.context.is_outer_binding(root)
             || self
                 .context
-                .binding_facts(name)
+                .binding_facts(root)
                 .is_some_and(|facts| !facts.captured_place_origins.is_empty())
     }
 
@@ -1077,21 +1168,21 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
         }
     }
 
-    fn store_binding(&mut self, name: Symbol, value: ComptimeEvalValue) {
-        if self.context.is_outer_binding(&name) {
-            self.context.note_escaping_write([name]);
+    fn store_binding(&mut self, slot: Slot, value: ComptimeEvalValue) {
+        if self.context.is_outer_binding(&slot) {
+            self.context.note_escaping_write([slot.0]);
             return;
         }
         let captured_place = self
             .context
-            .binding_facts(&name)
+            .binding_facts(&slot)
             .map(|binding| binding.captured_place_origins.clone())
             .unwrap_or_default();
         self.context
             .note_escaping_write(captured_place.iter().cloned());
         if captured_place.is_empty() {
-            self.context.reassign(&name, value.facts.clone());
-            self.env.insert(name, value);
+            self.context.reassign(&slot, value.facts.clone());
+            self.env.insert(slot, value);
         }
     }
 
@@ -1100,16 +1191,16 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
     /// invalidated by the caller instead.
     fn update_local_value(
         &mut self,
-        name: &Symbol,
+        slot: &Slot,
         update: impl FnOnce(&mut ComptimeEvalValue) -> bool,
     ) -> bool {
-        if self.context.is_outer_binding(name) {
-            self.context.note_escaping_write([name.clone()]);
+        if self.context.is_outer_binding(slot) {
+            self.context.note_escaping_write([slot.0.clone()]);
             return false;
         }
         let captured_place = self
             .context
-            .binding_facts(name)
+            .binding_facts(slot)
             .map(|binding| binding.captured_place_origins.clone())
             .unwrap_or_default();
         self.context
@@ -1118,7 +1209,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
             return false;
         }
         let facts = {
-            let Some(value) = self.env.get_mut(name) else {
+            let Some(value) = self.env.get_mut(slot) else {
                 return false;
             };
             if !update(value) {
@@ -1126,14 +1217,14 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
             }
             value.facts.clone()
         };
-        self.context.reassign(name, facts);
+        self.context.reassign(slot, facts);
         true
     }
 
-    fn invalidate_binding(&mut self, name: &Symbol) {
-        if !self.context.is_outer_binding(name) {
-            self.env.remove(name);
-            self.context.reassign(name, ComptimeValueFacts::default());
+    fn invalidate_binding(&mut self, slot: &Slot) {
+        if !self.context.is_outer_binding(slot) {
+            self.env.remove(slot);
+            self.context.reassign(slot, ComptimeValueFacts::default());
         }
     }
 
@@ -1556,61 +1647,63 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
         let saved_reference_projection_places =
             std::mem::take(&mut self.reference_projection_places);
         let saved_written_roots = std::mem::take(&mut self.written_roots);
+        // The callee's frame sees only its parameters.
+        let parameters = Self::param_slots(&function);
+        let saved_visible = std::mem::replace(
+            &mut self.visible,
+            (parameters.iter())
+                .map(|slot| (slot.0.clone(), slot.clone()))
+                .collect(),
+        );
+        let saved_bound = std::mem::replace(&mut self.bound, parameters.iter().cloned().collect());
         self.reference_projection_places = saved_reference_projection_places
             .iter()
             .filter(|(place, _)| {
-                Self::place_root(place).is_some_and(|root| {
-                    function
-                        .params
-                        .iter()
-                        .any(|(parameter, _)| parameter == root)
-                })
+                Self::place_root(place).is_some_and(|root| parameters.contains(root))
             })
             .map(|(place, target)| (place.clone(), target.clone()))
             .collect();
         self.context.push_scope();
         for (
-            (((parameter, parameter_ty), parameter_can_carry_mut_reference), argument),
+            ((((_, parameter_ty), slot), parameter_can_carry_mut_reference), argument),
             writeback,
         ) in function
             .params
             .iter()
+            .zip(&parameters)
             .zip(&mutable_reference_params)
             .zip(&args)
             .zip(writebacks.iter().chain(std::iter::repeat(&None)))
         {
             self.context
-                .declare(parameter.clone(), argument.value.facts.clone());
+                .declare(slot.clone(), argument.value.facts.clone());
             let mut value = argument.value.clone();
             if let Type::Scalar(elem) = parameter_ty {
                 value.ty = Some(elem.clone());
             }
-            self.env.insert(parameter.clone(), value);
+            self.env.insert(slot.clone(), value);
             if *parameter_can_carry_mut_reference && writeback.is_some() {
                 // The parameter's private binding is its lvalue inside this call. When the call
                 // returns, its final value is copied to the caller's tracked place below.
-                self.reference_places.insert(
-                    parameter.clone(),
-                    ComptimeWritePlace::Binding(parameter.clone()),
-                );
+                self.reference_places
+                    .insert(slot.clone(), ComptimeWritePlace::Binding(slot.clone()));
             }
         }
         let body = self.block(&function.body);
-        let caller_updates = function
-            .params
+        let caller_updates = parameters
             .iter()
             .zip(&mutable_reference_params)
             .zip(writebacks.into_iter().chain(std::iter::repeat(None)))
-            .filter_map(
-                |(((parameter, _), parameter_can_carry_mut_reference), caller)| {
-                    (*parameter_can_carry_mut_reference && self.written_roots.contains(parameter))
-                        .then_some(caller)
-                        .flatten()
-                        .map(|caller| (caller, self.env.get(parameter).cloned()))
-                },
-            )
+            .filter_map(|((slot, parameter_can_carry_mut_reference), caller)| {
+                (*parameter_can_carry_mut_reference && self.written_roots.contains(slot))
+                    .then_some(caller)
+                    .flatten()
+                    .map(|caller| (caller, self.env.get(slot).cloned()))
+            })
             .collect::<Vec<_>>();
         self.context.pop_scope();
+        self.visible = saved_visible;
+        self.bound = saved_bound;
         self.env = saved_env;
         self.reference_places = saved_reference_places;
         self.reference_projection_places = saved_reference_projection_places;
@@ -1744,7 +1837,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
         if self.function_bodies.contains(&call.name) {
             return self.direct_call(&call.name, &call.args, args);
         }
-        let facts = self.identifier_facts(&call.name);
+        let facts = self.identifier_facts(&self.slot_named(&call.name));
         // A function value naming one function, `let cb = touch; cb(&mut x)`, is that call.
         if let (1, Some(target)) = (
             facts.callable_targets.len(),
@@ -1839,7 +1932,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
             }
         }
         let temporary_projection_places = self.forward_projection_reference_places(
-            &function.params,
+            &Self::param_slots(&function),
             &mutable_reference_params,
             arg_exprs,
         );
@@ -1855,12 +1948,12 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
     /// as its frame returns; the caller's aggregate map remains untouched.
     fn forward_projection_reference_places(
         &mut self,
-        params: &[(Symbol, Type)],
+        params: &[Slot],
         mutable_reference_params: &[bool],
         args: &[Expr],
     ) -> Vec<ComptimeWritePlace> {
         let mut inserted = Vec::new();
-        for (((parameter, _), parameter_can_carry_mut_reference), arg) in
+        for ((parameter, parameter_can_carry_mut_reference), arg) in
             params.iter().zip(mutable_reference_params).zip(args)
         {
             if !parameter_can_carry_mut_reference {
@@ -1921,9 +2014,9 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
     /// absent from at least one side and therefore disappear; bindings that exist on both paths
     /// retain only a concrete value both paths agree on, while their provenance is a may-fact.
     fn merge_environments(
-        mut left: HashMap<Symbol, ComptimeEvalValue>,
-        right: &HashMap<Symbol, ComptimeEvalValue>,
-    ) -> HashMap<Symbol, ComptimeEvalValue> {
+        mut left: HashMap<Slot, ComptimeEvalValue>,
+        right: &HashMap<Slot, ComptimeEvalValue>,
+    ) -> HashMap<Slot, ComptimeEvalValue> {
         left.retain(|name, value| {
             let Some(other) = right.get(name) else {
                 return false;
@@ -1938,9 +2031,9 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
     /// precisely the same local place. Keeping an alias from one arm would make a later `*p =`
     /// look concrete even though the other arm may have made `p` point elsewhere.
     fn merge_reference_places(
-        mut left: HashMap<Symbol, ComptimeWritePlace>,
-        right: &HashMap<Symbol, ComptimeWritePlace>,
-    ) -> HashMap<Symbol, ComptimeWritePlace> {
+        mut left: HashMap<Slot, ComptimeWritePlace>,
+        right: &HashMap<Slot, ComptimeWritePlace>,
+    ) -> HashMap<Slot, ComptimeWritePlace> {
         left.retain(|name, place| right.get(name).is_some_and(|other| place == other));
         left
     }
@@ -2079,7 +2172,9 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
 
     fn bind_pattern_facts(&mut self, pattern: &Pattern, facts: &ComptimeValueFacts) {
         match pattern {
-            Pattern::Identifier(name, _) => self.context.declare(name.clone(), facts.clone()),
+            Pattern::Identifier(name, local) => {
+                self.context.declare((name.clone(), *local), facts.clone())
+            }
             Pattern::EnumVariant {
                 payload: Some(payloads),
                 ..
@@ -2097,15 +2192,15 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
         }
     }
 
-    fn pattern_binding_names(pattern: &Pattern, names: &mut Vec<Symbol>) {
+    fn pattern_binding_slots(pattern: &Pattern, slots: &mut Vec<Slot>) {
         match pattern {
-            Pattern::Identifier(name, _) => names.push(name.clone()),
+            Pattern::Identifier(name, local) => slots.push((name.clone(), *local)),
             Pattern::EnumVariant {
                 payload: Some(payloads),
                 ..
             } => {
                 for payload in payloads {
-                    Self::pattern_binding_names(payload, names);
+                    Self::pattern_binding_slots(payload, slots);
                 }
             }
             Pattern::Wildcard
@@ -2118,9 +2213,11 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
         match pattern {
             // A selected identifier arm binds the scrutinee itself. Retaining only its facts
             // made `match 2 { value => value + 1 }` lose the concrete `2` before the arm ran.
-            Pattern::Identifier(name, _) => {
-                self.context.declare(name.clone(), value.facts.clone());
-                self.env.insert(name.clone(), value.clone());
+            Pattern::Identifier(name, local) => {
+                let slot = (name.clone(), *local);
+                self.context.declare(slot.clone(), value.facts.clone());
+                self.env.insert(slot.clone(), value.clone());
+                self.bind_slot(&slot);
             }
             // Enum payload components need their own concrete representation. Until that owner
             // exists, keep the existing conservative provenance-only binding for them.
@@ -2129,37 +2226,20 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
     }
 
     fn match_arm(&mut self, arm: &MatchArm, scrutinee: &ComptimeEvalValue) -> ComptimeEvalOutcome {
-        let mut names = Vec::new();
-        Self::pattern_binding_names(&arm.pattern, &mut names);
-        let shadowed = names
-            .into_iter()
-            .map(|name| {
-                let value = self.env.get(&name).cloned();
-                let reference_place = self.reference_places.get(&name).cloned();
-                (name, (value, reference_place))
-            })
-            .collect::<HashMap<_, _>>();
+        let mut slots = Vec::new();
+        Self::pattern_binding_slots(&arm.pattern, &mut slots);
+        let mut shadowed: Vec<SlotBefore> = Vec::new();
+        for slot in slots {
+            if !shadowed.iter().any(|before| before.slot == slot) {
+                shadowed.push(self.before_binding(&slot));
+            }
+        }
         self.context.push_scope();
         self.bind_pattern_value(&arm.pattern, scrutinee);
         let outcome = self.block(&arm.body);
         self.context.pop_scope();
-        for (name, (value, reference_place)) in shadowed {
-            match value {
-                Some(value) => {
-                    self.env.insert(name.clone(), value);
-                }
-                None => {
-                    self.env.remove(&name);
-                }
-            }
-            match reference_place {
-                Some(place) => {
-                    self.reference_places.insert(name, place);
-                }
-                None => {
-                    self.reference_places.remove(&name);
-                }
-            }
+        for before in shadowed.into_iter().rev() {
+            self.restore_binding(before);
         }
         outcome
     }
@@ -2257,9 +2337,10 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
             if let (Some(Value::Int(start_index)), Some(Value::Int(end_index))) =
                 (&start.value.concrete, &end.value.concrete)
             {
-                let iterator: Symbol = loop_stmt.iter.clone().into();
-                let shadowed = self.env.get(&iterator).cloned();
-                let shadowed_reference = self.reference_places.remove(&iterator);
+                let iterator: Slot = (loop_stmt.iter.as_str().into(), loop_stmt.local);
+                let before = self.before_binding(&iterator);
+                self.reference_places.remove(&iterator);
+                self.bind_slot(&iterator);
                 self.context.push_scope();
                 self.context
                     .declare(iterator.clone(), ComptimeValueFacts::default());
@@ -2299,22 +2380,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
                     index += 1;
                 }
                 self.context.pop_scope();
-                match shadowed {
-                    Some(value) => {
-                        self.env.insert(iterator.clone(), value);
-                    }
-                    None => {
-                        self.env.remove(&iterator);
-                    }
-                }
-                match shadowed_reference {
-                    Some(place) => {
-                        self.reference_places.insert(iterator, place);
-                    }
-                    None => {
-                        self.reference_places.remove(&iterator);
-                    }
-                }
+                self.restore_binding(before);
                 return outcome;
             }
             // Keep the already-evaluated bounds when the recurrence is abstract, so an
@@ -2333,9 +2399,10 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
         let mut one_iteration = self.clone();
         one_iteration.context.enter_uncertain_path();
         one_iteration.context.push_scope();
-        one_iteration
-            .context
-            .declare(loop_stmt.iter.clone().into(), ComptimeValueFacts::default());
+        one_iteration.context.declare(
+            (loop_stmt.iter.as_str().into(), loop_stmt.local),
+            ComptimeValueFacts::default(),
+        );
         let body = one_iteration.block(&loop_stmt.body);
         one_iteration.context.pop_scope();
 
@@ -2400,7 +2467,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
                 ComptimeEvalOutcome::known(Value::Bool(false))
             }
             Expr::Identifier(id) => {
-                let mut value = self.env.get(&id.name).cloned().unwrap_or_default();
+                let mut value = self.env.get(&self.slot_of(id)).cloned().unwrap_or_default();
                 value.facts.merge_from(&self.value_facts(expr));
                 ComptimeEvalOutcome {
                     value,
@@ -2626,7 +2693,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
             Expr::Dereference(deref) => {
                 let inner = self.expr(&deref.expr);
                 let place = if let Expr::Identifier(id) = &*deref.expr {
-                    self.reference_places.get(&id.name)
+                    self.reference_places.get(&self.slot_of(id))
                 } else {
                     None
                 };
@@ -2956,6 +3023,58 @@ fn int_range(ty: &ElementType) -> Option<(i128, i128)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `let x = 1; let x = 20;` in one block. A use that holds the local of the first `x` reads
+    /// 1, as a use that the compiler writes for a hidden variable can. A use with no local reads
+    /// the nearest `x`, 20. So the tail `x - x` of the two uses is -19.
+    #[test]
+    fn a_use_with_the_local_of_a_hidden_let_reads_that_let() {
+        let span = Span::default();
+        let graph = TransferCostGraph::default();
+        let env = HashMap::new();
+        let comptime_bodies = HashMap::new();
+        let syntax_functions: HashMap<Symbol, &Function> = HashMap::new();
+        let mono_functions: Vec<(Function, u64)> = Vec::new();
+        let mut interpreter = ComptimeInterpreter::new(
+            &env,
+            ComptimeFunctionBodies::new(
+                &comptime_bodies,
+                &syntax_functions,
+                &mono_functions,
+                &|_| false,
+            ),
+            &graph,
+            Topology::CPU,
+            ComptimeEvalContext::new(
+                std::collections::HashSet::new(),
+                std::collections::HashSet::new(),
+                std::collections::HashSet::new(),
+            ),
+        );
+        let (first, second) = (LocalId(0), LocalId(1));
+        let let_x = |local, value: &str| {
+            let number = Expr::Number(NumberExpr::new(value.into(), None, span));
+            let mut decl = LetDeclStmt::new("x".into(), false, None, number, span);
+            decl.local = Some(local);
+            Statement::LetDecl(decl)
+        };
+        let use_x = |local| {
+            let mut id = IdentifierExpr::new("x".into(), span);
+            id.local = local;
+            Box::new(Expr::Identifier(id))
+        };
+        let block = [let_x(first, "1"), let_x(second, "20")];
+        let tail = Expr::BinaryOp(BinaryOpExpr::new(
+            use_x(Some(first)),
+            BinaryOp::Sub,
+            use_x(None),
+            span,
+        ));
+
+        let observation = interpreter.observe_block(&block, Some(&tail));
+
+        assert_eq!(observation.outcome.value.concrete, Some(Value::Int(-19)));
+    }
 
     #[test]
     fn unlowered_closure_refuses_without_executing_its_deferred_body() {

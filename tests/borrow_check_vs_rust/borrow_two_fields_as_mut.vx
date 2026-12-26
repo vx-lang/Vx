@@ -8,9 +8,7 @@ struct P {
 }
 
 fn main() -> i32 {
-  let mut p = P {
-    a : 1i64, b : 2i64
-  };
+  let mut p = P { a : 1i64, b : 2i64 };
   let x = &mut p.a;
   let y = &mut p.b;
   *x = 3i64;

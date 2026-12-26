@@ -489,7 +489,9 @@ impl<'a> TypeChecker<'a> {
                 }
 
                 // Track variable usage for W1001/W1009 diagnostics
-                self.used_vars.insert(name.clone());
+                if let Some(local) = id.local {
+                    self.used_vars.insert(local);
+                }
                 self.note_task_use(name.as_ref(), &span);
 
                 if !self.borrow.skip_borrow_check && !self.speculating {
@@ -2909,12 +2911,19 @@ impl<'a> TypeChecker<'a> {
                 if let Some(p) = Self::foreign_view_pointer(place) {
                     return self.ref_provenance_of(p);
                 }
-                if let Some((base, _path)) = Self::extract_base_and_path(&b.expr) {
+                if let Some((base, path)) = Self::extract_base_and_path(&b.expr) {
                     if let Some(provenance) = self.foreign_view_provenance(&base) {
                         return provenance;
                     }
-                    Some(
+                    // `&m.slot` reaches the caller's memory through `m`. `&m` is the address
+                    // of the parameter itself, in this function's frame.
+                    let through_the_parameter = if path.is_empty() {
+                        None
+                    } else {
                         self.ref_param_provenance(&base)
+                    };
+                    Some(
+                        through_the_parameter
                             .unwrap_or_else(|| RefProvenance::Local(self.frame_depth_of(&base))),
                     )
                 } else if self.drops_frees_borrowed_temporary(place) {
@@ -3960,7 +3969,7 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn record_change(&mut self, place: &Expr) {
         if let Some(root) = self.changed_root(place) {
             self.warn_write_to_closure_copy(&root, &place.span());
-            self.changed_vars.insert(root);
+            self.note_changed(&root);
         }
     }
 

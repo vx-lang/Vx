@@ -38,17 +38,13 @@ fn continuation(b : i32) -> i32 {
 /// or `bytes` ends inside them, it gives a `Utf8Error` whose `valid_up_to` is `i`. As in Rust, an
 /// encoding that is longer than it needs to be and a surrogate (U+D800 to U+DFFF) are errors.
 pub fn decode_at(bytes : &Vec<u8>, i : i32) -> Result<Decoded, Utf8Error> {
-  let bad = Utf8Error {
-    valid_up_to : i
-  };
+  let bad = Utf8Error { valid_up_to : i };
   let b0 = byte_or_end(bytes, i);
   if b0 < 0 {
     return Result<Decoded, Utf8Error>::Err(bad);
   }
   if b0 < 128 {
-    return Result<Decoded, Utf8Error>::Ok(Decoded {
-      code : b0 as u32, len : 1
-    });
+    return Result<Decoded, Utf8Error>::Ok(Decoded { code : b0 as u32, len : 1 });
   }
   // The smallest and largest second byte, and the length, for each first byte.
   let mut low = 128;
@@ -96,9 +92,7 @@ pub fn decode_at(bytes : &Vec<u8>, i : i32) -> Result<Decoded, Utf8Error> {
     }
     code = code * 64 + bits;
   }
-  return Result<Decoded, Utf8Error>::Ok(Decoded {
-    code : code as u32, len : len
-  });
+  return Result<Decoded, Utf8Error>::Ok(Decoded { code : code as u32, len : len });
 }
 
 /// Whether `c` is a letter: its general category is L (Lu, Ll, Lt, Lm or Lo).

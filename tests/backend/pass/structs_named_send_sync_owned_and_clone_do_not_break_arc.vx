@@ -40,18 +40,10 @@ fn show(a : Arc<i64>) -> void {
 }
 
 fn main() -> i32 {
-  let send = Send {
-    a : 1
-  };
-  let sync = Sync {
-    b : 2
-  };
-  let owned = Owned {
-    c : 3
-  };
-  let clone = Clone {
-    d : 4
-  };
+  let send = Send { a : 1 };
+  let sync = Sync { b : 2 };
+  let owned = Owned { c : 3 };
+  let clone = Clone { d : 4 };
   println!("structs {} {} {} {}", send.a, sync.b, owned.c, clone.d);
 
   let shared = Arc<i64>::new(7);

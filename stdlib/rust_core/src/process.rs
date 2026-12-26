@@ -55,3 +55,21 @@ pub extern "C" fn vx_process_run(command: *mut c_void, code: *mut i32) -> i32 {
     unsafe { *code = signal };
     2
 }
+
+/// The real user ID of this process, for `std::process::current_uid`.
+#[no_mangle]
+pub extern "C" fn vx_process_uid() -> u32 {
+    unsafe { libc::getuid() }
+}
+
+/// The effective user ID of this process, for `std::process::effective_uid`.
+#[no_mangle]
+pub extern "C" fn vx_process_effective_uid() -> u32 {
+    unsafe { libc::geteuid() }
+}
+
+/// The process ID of this process, for `std::process::process_id`.
+#[no_mangle]
+pub extern "C" fn vx_process_id() -> i32 {
+    std::process::id() as i32
+}

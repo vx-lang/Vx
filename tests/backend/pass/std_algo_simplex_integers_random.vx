@@ -94,23 +94,23 @@ fn random_problem(rng : &mut Random, free : bool) -> Problem {
   let vars = 1 + rng.below(3);
   let count = 1 + rng.below(5);
   let mut p = Problem {
-    vars : vars, lo : Vec<i64>::new(), hi : Vec<i64>::new(), has_lo : Vec<bool>::new(), has_hi : Vec<bool>::new(), free : free, coeffs : Vec<i64>::new(), kinds : Vec<i32>::new(), halves : Vec<i64>::new()
+    vars : vars,
+    lo : Vec<i64>::new(),
+    hi : Vec<i64>::new(),
+    has_lo : Vec<bool>::new(),
+    has_hi : Vec<bool>::new(),
+    free : free,
+    coeffs : Vec<i64>::new(),
+    kinds : Vec<i32>::new(),
+    halves : Vec<i64>::new()
   };
   for _v in 0..vars {
     let lo = i64::from(rng.below(5) - 4);
     let hi = lo + i64::from(rng.below(5));
     let has_lo = !free || rng.below(2) == 0;
     let has_hi = !free || rng.below(2) == 0;
-    p.lo.push(if has_lo {
-      lo
-    } else {
-      -FAR
-    });
-    p.hi.push(if has_hi {
-      hi
-    } else {
-      FAR
-    });
+    p.lo.push(if has_lo { lo } else { -FAR });
+    p.hi.push(if has_hi { hi } else { FAR });
     p.has_lo.push(has_lo);
     p.has_hi.push(has_hi);
   }
@@ -295,11 +295,7 @@ fn split_sum(s : &Simplex, p : &Problem, n : i32) -> Vec<Rational> {
 // Adds `w * (sum - b)` to `sums` and returns the new constant, for an upper bound `sum <= b`. A
 // lower bound `sum >= b` adds `w * (b - sum)`.
 fn add_bound(sums : &mut Vec<Rational>, constant : &Rational, sum : &Vec<Rational>, upper : bool, b : &Rational, w : &Rational) -> Rational {
-  let sign = if upper {
-    q(1i64)
-  } else {
-    q(-1i64)
-  };
+  let sign = if upper { q(1i64) } else { q(-1i64) };
   for v in 0..sum.len() {
     let next = sums.get_ref(v).add(&sign.mul(sum.get_ref(v)).mul(w));
     sums.set(v, next);
@@ -366,11 +362,7 @@ fn node_holds(s : &Simplex, p : &Problem, used : &Vec<bool>, n : i32, side : &mu
       let sum = split_sum(s, p, r);
       let k = s.cert_bound(r);
       let integer = s.cert_is_integer_split(r);
-      let b = if !upper && integer {
-        k.add(&q(1i64))
-      } else {
-        k
-      };
+      let b = if !upper && integer { k.add(&q(1i64)) } else { k };
       let strict = !upper && !integer;
       constant = add_bound(&mut sums, &constant, &sum, upper, &rounded(&sum, &b, upper, strict), &w);
     } else if r >= 0 && r < count {
@@ -390,17 +382,9 @@ fn node_holds(s : &Simplex, p : &Problem, used : &Vec<bool>, n : i32, side : &mu
       }
       let mut sum = Vec<Rational>::new();
       for u in 0..p.vars {
-        sum.push(q(if u == v {
-          1i64
-        } else {
-          0i64
-        }));
+        sum.push(q(if u == v { 1i64 } else { 0i64 }));
       }
-      let b = if upper {
-        q(p.hi.get(v))
-      } else {
-        q(p.lo.get(v))
-      };
+      let b = if upper { q(p.hi.get(v)) } else { q(p.lo.get(v)) };
       constant = add_bound(&mut sums, &constant, &sum, upper, &b, &w);
     } else {
       return false;
@@ -526,9 +510,7 @@ fn no_answers() -> Vec<i64> {
 }
 
 fn main() -> i32 {
-  let mut rng = Random {
-    state : 2024u64
-  };
+  let mut rng = Random { state : 2024u64 };
   let mut sat_count = 0;
   let mut unsat_count = 0;
   let mut boxes = no_answers();

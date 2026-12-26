@@ -86,9 +86,7 @@ fn take_a(a : Loud, b_id : i64) -> void {
 fn moved_whole() -> void {
   tasks {
     for i in 0i64..PASSES {
-      let l = Loud {
-        id: i
-      };
+      let l = Loud { id: i };
       spawn {
         take(l);
       };
@@ -100,12 +98,8 @@ fn one_field_moved() -> void {
   tasks {
     for i in 0i64..PASSES {
       let t = Two {
-        a: Loud {
-          id: 10i64 + i
-        },
-        b: Loud {
-          id: 20i64 + i
-        }
+        a: Loud { id: 10i64 + i },
+        b: Loud { id: 20i64 + i }
       };
       spawn {
         take_a(t.a, t.b.id);
@@ -146,9 +140,7 @@ fn receiver_moved() -> void {
           println!("a send failed");
         }
       }
-      let l = LoudReceiver {
-        id: 30i64 + i, rx: rx
-      };
+      let l = LoudReceiver { id: 30i64 + i, rx: rx };
       spawn {
         take_receiver(l);
       };
@@ -181,9 +173,7 @@ fn sender_in_a_struct() -> void {
   let (out, results) = channel<i64>(8);
   tasks {
     for i in 0i64..PASSES {
-      let l = LoudSender {
-        id: 40i64 + i, tx: out.clone()
-      };
+      let l = LoudSender { id: 40i64 + i, tx: out.clone() };
       spawn {
         send_id(l);
       };

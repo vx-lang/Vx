@@ -118,9 +118,7 @@ fn main() -> i32 {
   add_one(&mut a);
   println!("add one {}", a.unwrap());
 
-  let mut c = Option<Conn>::Some(Conn {
-    count : 1, id : 3
-  });
+  let mut c = Option<Conn>::Some(Conn { count : 1, id : 3 });
   count_up(&mut c);
   let id = id_of(&c);
   println!("a field {} {}", c.unwrap().count, id);
@@ -143,9 +141,7 @@ fn main() -> i32 {
     Maybe::Empty => {}
   }
 
-  let k = Option<Conn>::Some(Conn {
-    count : 7, id : 1
-  });
+  let k = Option<Conn>::Some(Conn { count : 7, id : 1 });
   match &k {
     Option::Some(r) => {
       println!("read only {} {}", r.count, id_of(&k));

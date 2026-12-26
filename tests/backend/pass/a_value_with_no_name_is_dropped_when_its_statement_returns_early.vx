@@ -50,9 +50,7 @@ fn works() -> Result<i32, i32> {
 }
 
 fn noisy(id : i32) -> Noisy {
-  return Noisy {
-    id : id
-  };
+  return Noisy { id : id };
 }
 
 fn take_first(_n : Noisy, k : i32) -> i32 {
@@ -107,16 +105,11 @@ fn a_field_of_it() -> Result<i32, i32> {
 }
 
 fn in_a_struct_literal_in_ok() -> Result<Pair, i32> {
-  return Result<Pair, i32>::Ok(Pair {
-    a : noisy(7),
-    b : fails()?
-  });
+  return Result<Pair, i32>::Ok(Pair { a : noisy(7), b : fails()? });
 }
 
 fn a_method_argument() -> Result<i32, i32> {
-  let mut c = Counter {
-    n : 0
-  };
+  let mut c = Counter { n : 0 };
   let _k = c.put(noisy(8), fails()?);
   return Result<i32, i32>::Ok(c.n);
 }
@@ -193,11 +186,7 @@ fn on_the_right_of_and(c : bool) -> Result<i32, i32> {
 
 // The `?` in the condition leaves both values, and drops each one once.
 fn before_and_in_a_condition() -> Result<i32, i32> {
-  let _k = look(&noisy(21), if look(&noisy(22), fails()?) > 0 {
-    1
-  } else {
-    2
-  });
+  let _k = look(&noisy(21), if look(&noisy(22), fails()?) > 0 { 1 } else { 2 });
   return Result<i32, i32>::Ok(0);
 }
 

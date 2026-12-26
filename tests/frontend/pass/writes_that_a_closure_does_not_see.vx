@@ -61,16 +61,28 @@ fn writes_with_no_warning() -> i32 {
   return first + add_x0(0) + x + add_x(0);
 }
 
+// No warning: the write is to a second `x`, which a `let` in the same block declares.
+// CHECK: Warning[W1005] at {{.*}}writes_that_a_closure_does_not_see.vx:[[@LINE+4]]:3: `x` is already declared in this block
+fn a_write_to_a_second_variable_of_the_name() -> i32 {
+  let x = 1;
+  let add = |y : i32| x + y;
+  let mut x = 5;
+  x = x + 1;
+  return add(0) + x;
+}
+
 fn main() -> i32 {
   println!("{}", write_before_the_last_use());
   println!("{}", write_through_a_reference());
   println!("{}", closure_with_a_let_in_its_body());
   println!("{}", writes_with_no_warning());
+  println!("{}", a_write_to_a_second_variable_of_the_name());
   return 0;
 }
 
-// The results: 10 + 1, 1 + 0, 3 + 0 + 1, and 2 + 6 + 7 + 7.
+// The results: 10 + 1, 1 + 0, 3 + 0 + 1, 2 + 6 + 7 + 7, and 1 + 0 + 6.
 // CHECK: {{^}}11{{$}}
 // CHECK-NEXT: {{^}}1{{$}}
 // CHECK-NEXT: {{^}}4{{$}}
 // CHECK-NEXT: {{^}}22{{$}}
+// CHECK-NEXT: {{^}}7{{$}}

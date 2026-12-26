@@ -70,12 +70,10 @@ fn read_in_another_task() -> void {
   };
 }
 
-// CHECK: Error[E4009] at {{.*}}a_task_holds_the_borrows_of_the_variables_it_uses.vx:[[@LINE+10]]:6: `t[0]` is assigned while it is borrowed, and the borrow is used after the assignment. The task from the `spawn` at line [[@LINE+7]] borrows it through 'rd' at line [[@LINE+8]], and it is not joined yet. A task holds what it uses until its `join()`, or until the end of its `tasks` block.
+// CHECK: Error[E4009] at {{.*}}a_task_holds_the_borrows_of_the_variables_it_uses.vx:[[@LINE+8]]:6: `t[0]` is assigned while it is borrowed, and the borrow is used after the assignment. The task from the `spawn` at line [[@LINE+5]] borrows it through 'rd' at line [[@LINE+6]], and it is not joined yet. A task holds what it uses until its `join()`, or until the end of its `tasks` block.
 fn write_what_a_task_reads_through_a_struct() -> void {
   let mut t = Tensor<f32, [4]>::fill(1.0);
-  let rd = Reader {
-    tensor : &t
-  };
+  let rd = Reader { tensor : &t };
   tasks {
     spawn {
       read0(rd.tensor);
@@ -96,12 +94,10 @@ fn write_what_a_task_reads_through_a_tuple() -> void {
   };
 }
 
-// CHECK: Error[E4009] at {{.*}}a_task_holds_the_borrows_of_the_variables_it_uses.vx:[[@LINE+11]]:6: `t[0]` is assigned while it is borrowed, and the borrow is used after the assignment. The task from the `spawn` at line [[@LINE+7]] borrows it through 'rd' at line [[@LINE+8]], and it is not joined yet. A task holds what it uses until its `join()`, or until the end of its `tasks` block.
+// CHECK: Error[E4009] at {{.*}}a_task_holds_the_borrows_of_the_variables_it_uses.vx:[[@LINE+9]]:6: `t[0]` is assigned while it is borrowed, and the borrow is used after the assignment. The task from the `spawn` at line [[@LINE+5]] borrows it through 'rd' at line [[@LINE+6]], and it is not joined yet. A task holds what it uses until its `join()`, or until the end of its `tasks` block.
 fn write_what_a_struct_moved_into_a_task_reads() -> void {
   let mut t = Tensor<f32, [4]>::fill(1.0);
-  let rd = Reader {
-    tensor : &t
-  };
+  let rd = Reader { tensor : &t };
   tasks {
     spawn {
       let mine = rd;
@@ -123,12 +119,10 @@ fn write_a_row_that_a_task_reads() -> void {
   };
 }
 
-// CHECK: Error[E4007] at {{.*}}a_task_holds_the_borrows_of_the_variables_it_uses.vx:[[@LINE+10]]:13: `t` is moved while it is borrowed, and the borrow is used after the move
+// CHECK: Error[E4007] at {{.*}}a_task_holds_the_borrows_of_the_variables_it_uses.vx:[[@LINE+8]]:13: `t` is moved while it is borrowed, and the borrow is used after the move
 fn move_what_a_task_reads_through_a_struct() -> void {
   let t = Tensor<f32, [4]>::fill(1.0);
-  let rd = Reader {
-    tensor : &t
-  };
+  let rd = Reader { tensor : &t };
   tasks {
     spawn {
       read0(rd.tensor);
@@ -137,14 +131,12 @@ fn move_what_a_task_reads_through_a_struct() -> void {
   };
 }
 
-// CHECK: Error[E4014] at {{.*}}a_task_holds_the_borrows_of_the_variables_it_uses.vx:[[@LINE+8]]:7: the task uses 'rd', which points at 't', but 't' ends before its `tasks` block does, and the task can still run then. Join the task in the block that declares 't': `let h = spawn { .. };` and then `h.join();`
+// CHECK: Error[E4014] at {{.*}}a_task_holds_the_borrows_of_the_variables_it_uses.vx:[[@LINE+6]]:7: the task uses 'rd', which points at 't', but 't' ends before its `tasks` block does, and the task can still run then. Join the task in the block that declares 't': `let h = spawn { .. };` and then `h.join();`
 fn tensor_ends_before_the_task_that_reads_it() -> void {
   tasks {
     if true {
       let t = Tensor<f32, [4]>::fill(1.0);
-      let rd = Reader {
-        tensor : &t
-      };
+      let rd = Reader { tensor : &t };
       spawn {
         read0(rd.tensor);
       };

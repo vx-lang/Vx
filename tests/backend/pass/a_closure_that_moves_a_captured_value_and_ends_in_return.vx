@@ -72,9 +72,7 @@ fn string_as_the_value() -> i32 {
 }
 
 fn kept_or_moved(n : i64, early : bool) -> i64 {
-  let b = Noisy {
-    n : n
-  };
+  let b = Noisy { n : n };
   let f = || -> i64 {
     if early {
       return 0;
@@ -85,9 +83,7 @@ fn kept_or_moved(n : i64, early : bool) -> i64 {
 }
 
 fn void_ends_in_return() -> void {
-  let b = Noisy {
-    n : 3
-  };
+  let b = Noisy { n : 3 };
   let f = || -> void {
     take(b);
     return;
@@ -96,9 +92,7 @@ fn void_ends_in_return() -> void {
 }
 
 fn void_return_comptime_if() -> void {
-  let b = Noisy {
-    n : 4
-  };
+  let b = Noisy { n : 4 };
   return if comptime true {
     println!("comptime if {}", b.n);
     return;

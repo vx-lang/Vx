@@ -16,9 +16,7 @@ impl Test {
 }
 
 fn main() -> i32 {
-  let t = Test {
-    n : 1i64
-  };
+  let t = Test { n : 1i64 };
   let a = 1i64;
   println!("{}", *t.bar(&a));
   return 0;

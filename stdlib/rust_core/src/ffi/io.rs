@@ -864,6 +864,96 @@ pub unsafe extern "C" fn vx_unix_stream_fd(ptr: *mut std::ffi::c_void) -> i32 {
     std::os::fd::AsRawFd::as_raw_fd(unsafe { &*(ptr as *const std::os::unix::net::UnixStream) })
 }
 
+/// The credentials of the process at the other end of the stream, as the kernel recorded them:
+/// its user ID in `*uid`, its group ID in `*gid`, and its process ID in `*pid`, or -1 where the
+/// system does not give one. 0, or a status of `net_status`.
+///
+/// # Safety
+/// `ptr` must be a stream that is not dropped, and `uid`, `gid` and `pid` must point at numbers.
+#[no_mangle]
+pub unsafe extern "C" fn vx_unix_stream_peer_credentials(
+    ptr: *mut std::ffi::c_void,
+    uid: *mut u32,
+    gid: *mut u32,
+    pid: *mut i32,
+) -> i32 {
+    assert!(!ptr.is_null() && !uid.is_null() && !gid.is_null() && !pid.is_null());
+    match peer_credentials(unsafe { vx_unix_stream_fd(ptr) }) {
+        Ok((u, g, p)) => {
+            unsafe {
+                *uid = u;
+                *gid = g;
+                *pid = p.unwrap_or(-1);
+            }
+            0
+        }
+        Err(e) => net_status(&e),
+    }
+}
+
+/// The user ID, group ID and process ID of the peer of the socket `fd`, from `SO_PEERCRED`. A
+/// peer in a PID namespace that this process cannot see has the process ID 0.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn peer_credentials(fd: RawFd) -> std::io::Result<(u32, u32, Option<i32>)> {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let out = (&mut cred as *mut libc::ucred).cast();
+    let r = unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, out, &mut len) };
+    if r != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((cred.uid, cred.gid, (cred.pid > 0).then_some(cred.pid)))
+}
+
+/// The user ID and group ID of the peer of the socket `fd`, from `getpeereid`. Only macOS and iOS
+/// also give the process ID, from `LOCAL_PEERPID`.
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+fn peer_credentials(fd: RawFd) -> std::io::Result<(u32, u32, Option<i32>)> {
+    let mut uid: libc::uid_t = 0;
+    let mut gid: libc::gid_t = 0;
+    if unsafe { libc::getpeereid(fd, &mut uid, &mut gid) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let pid = {
+        let mut pid: libc::pid_t = 0;
+        let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+        let out = (&mut pid as *mut libc::pid_t).cast();
+        let r =
+            unsafe { libc::getsockopt(fd, libc::SOL_LOCAL, libc::LOCAL_PEERPID, out, &mut len) };
+        (r == 0 && pid > 0).then_some(pid)
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    let pid = None;
+    Ok((uid, gid, pid))
+}
+
+/// This system has no call here that gives the peer of a socket, so the call fails with `ENOSYS`.
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+)))]
+fn peer_credentials(_fd: RawFd) -> std::io::Result<(u32, u32, Option<i32>)> {
+    Err(std::io::Error::from_raw_os_error(libc::ENOSYS))
+}
+
 /// Close the stream and release it.
 ///
 /// # Safety

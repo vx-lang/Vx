@@ -33,9 +33,7 @@ fn make(cap : i32) -> Counter {
   if cap < 0i32 {
     panic("make: a negative capacity");
   }
-  return Counter {
-    n : 0i32, cap : cap
-  };
+  return Counter { n : 0i32, cap : cap };
 }
 
 fn bump_with_a_closure(c : &mut Counter) -> void {
@@ -50,16 +48,12 @@ fn bump_with_a_closure(c : &mut Counter) -> void {
 }
 
 fn hold(c : Counter) -> Holder {
-  let h = Holder {
-    counter : c
-  };
+  let h = Holder { counter : c };
   return h;
 }
 
 fn hold_directly(c : Counter) -> Holder {
-  return Holder {
-    counter : c
-  };
+  return Holder { counter : c };
 }
 
 fn pair(c : Counter) -> (Counter, i32) {
@@ -90,9 +84,7 @@ fn main() -> i32 {
       0i32
     }
   };
-  bump_behind(Wrapper {
-    r : &mut c
-  });
+  bump_behind(Wrapper { r : &mut c });
   println!("{} {} {} {} {}", c.n, h.counter.cap, d.counter.cap, p.1, s);
   return 0;
 }

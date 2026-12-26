@@ -34,9 +34,7 @@ fn two_shared_borrows() -> void {
 
 // CHECK: two fields: 100 200{{$}}
 fn two_fields() -> void {
-  let mut p = Point {
-    x : 1, y : 2
-  };
+  let mut p = Point { x : 1, y : 2 };
   let (a, b) = (&mut p.x, &mut p.y);
   *a = 100;
   *b = 200;
@@ -56,9 +54,7 @@ fn two_variables() -> void {
 fn a_struct_literal_of_two_tensors() -> void {
   let mut t = Tensor<i32, [4]>::fill(1);
   let u = Tensor<i32, [4]>::fill(1);
-  let r = write_then_read(Pair {
-    a : &mut t, b : &u
-  });
+  let r = write_then_read(Pair { a : &mut t, b : &u });
   println!("a struct literal of two tensors: {} {}", r, t[0]);
 }
 

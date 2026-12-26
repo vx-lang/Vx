@@ -12,9 +12,7 @@ struct M {
 fn main() -> i32 {
   let mut x2 = 9i64;
   let mut x3 = x2;
-  let mut t7 = M {
-    m : &mut x3
-  };
+  let mut t7 = M { m : &mut x3 };
   t7.m = &mut x3;
   return 0;
 }

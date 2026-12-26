@@ -60,12 +60,10 @@ fn a_mut_borrow_after_the_call() -> void {
   println!("{}", *r);
 }
 
-// CHECK: Error[E4009] {{.*}}:[[@LINE+7]]:3: `x1` is assigned while it is borrowed, and the borrow is used after the assignment.
+// CHECK: Error[E4009] {{.*}}:[[@LINE+5]]:3: `x1` is assigned while it is borrowed, and the borrow is used after the assignment.
 fn a_method() -> void {
   let mut x1 = 9i64;
-  let p = P {
-    n : 1
-  };
+  let p = P { n : 1 };
   let r = p.pick(id(&x1), &x1);
   x1 = 7;
   println!("{}", *r);

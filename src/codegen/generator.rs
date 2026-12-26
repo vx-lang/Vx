@@ -1989,6 +1989,14 @@ impl<'c> MeliorGenerator<'c> {
                     melior::ir::operation::OperationBuilder::new("func.return", self.loc())
                         .build()?,
                 );
+            } else if current_block.terminator().is_none() {
+                // The checker refuses a body that can end without returning a value (E3028), so
+                // nothing reaches this block. It follows a `match` whose arms all return, as in
+                // the flat code generator.
+                current_block.append_operation(
+                    melior::ir::operation::OperationBuilder::new("llvm.unreachable", self.loc())
+                        .build()?,
+                );
             }
         }
 
@@ -3841,7 +3849,11 @@ impl<'c> MeliorGenerator<'c> {
                 })
             }
             Expr::MemberAccess(ma) => {
-                let mut base_ty = self.infer_ast_type_in(&ma.base, locals)?;
+                // A `let` of a tuple with no type written records no type here, but the checker
+                // put the type of the struct on the field read.
+                let mut base_ty = self
+                    .infer_ast_type_in(&ma.base, locals)
+                    .or_else(|| ma.struct_ty.clone())?;
                 if let syntax::Type::Borrow { inner, .. } = base_ty {
                     base_ty = *inner;
                 }

@@ -33,9 +33,7 @@ fn take(x : Noisy) -> void {
 }
 
 fn maybe_take(moves : bool, n : i64) -> void {
-  let b = Noisy {
-    n : n
-  };
+  let b = Noisy { n : n };
   let f = || -> void {
     if moves {
       take(b);

@@ -62,11 +62,9 @@ fn a_row_and_an_element_in_one_call() -> void {
   println!("{}", r);
 }
 
-// CHECK: Error[E4003] at {{.*}}an_index_into_a_reshape_borrows_the_row_that_holds_it.vx:[[@LINE+6]]:11: Cannot borrow 's' as mutable and as immutable in one call.
+// CHECK: Error[E4003] at {{.*}}an_index_into_a_reshape_borrows_the_row_that_holds_it.vx:[[@LINE+4]]:11: Cannot borrow 's' as mutable and as immutable in one call.
 fn a_reshape_of_a_field() -> void {
-  let mut s = S {
-    t : Tensor<i32, [2, 4]>::fill(1)
-  };
+  let mut s = S { t : Tensor<i32, [2, 4]>::fill(1) };
   let mut v = s.t.reshape([4, 2]);
   let r = write_then_read(&mut v[2], &s.t[1]);
   println!("{}", r);

@@ -1833,6 +1833,15 @@ impl Var {
     pub(crate) fn names(&self, id: &IdentifierExpr) -> bool {
         id.name == self.name && (self.local.is_none() || id.local == self.local)
     }
+
+    /// A use of this variable, with its local, as `Var::of` reads it.
+    pub(crate) fn as_use(&self) -> IdentifierExpr {
+        IdentifierExpr {
+            local: self.local,
+            name: self.name.clone(),
+            span: crate::syntax::Span::default(),
+        }
+    }
 }
 
 /// `e` with the expression of each variable of `vars` in place of the variable.
@@ -1896,6 +1905,7 @@ fn substitute_by(e: &Expr, with: &dyn Fn(&IdentifierExpr) -> Option<Expr>) -> Ex
         Expr::FunctionCall(c) => Expr::FunctionCall(FunctionCallExpr {
             owner_type_args: c.owner_type_args.clone(),
             name: c.name.clone(),
+            local: c.local,
             type_args: c.type_args.clone(),
             args: c.args.iter().map(|a| *sub(a)).collect(),
             span: c.span,

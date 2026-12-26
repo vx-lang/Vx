@@ -20,16 +20,12 @@ impl O {
 }
 
 fn make_r(x : &i64) -> R {
-  return R {
-    p : x, n : 0i64
-  };
+  return R { p : x, n : 0i64 };
 }
 
 fn main() -> i32 {
   let x1 = 8i64;
-  let o = O {
-    k : 1i64
-  };
+  let o = O { k : 1i64 };
   let mut q4 = make_r(&x1);
   let z = o.give(&mut q4, q4.p);
   println!("{}", z);

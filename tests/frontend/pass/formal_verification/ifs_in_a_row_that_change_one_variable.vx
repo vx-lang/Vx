@@ -128,9 +128,7 @@ fn twelve_field_if_else(x : i64) -> i64
 requires x >= 0i64 && x <= 100i64
 ensures return >= x + 12i64 && return <= x + 24i64
 {
-  let mut c = Counter {
-    n: x
-  };
+  let mut c = Counter { n: x };
   if c.n < 400i64 {
     c.n = c.n + 1i64;
   } else {

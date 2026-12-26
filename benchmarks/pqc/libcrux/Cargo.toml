@@ -1,0 +1,11 @@
+# Times libcrux-ml-kem for benchmarks/pqc/run.sh. It is not a part of the Vx workspace.
+[package]
+name = "ml_kem_libcrux_bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+libcrux-ml-kem = "=0.0.13"
+
+[workspace]

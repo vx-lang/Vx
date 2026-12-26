@@ -40,9 +40,7 @@ struct Tagged<T, const B : i32> {
 
 // `a.v + b.v` is at most (B - 1) + 3328.
 fn grow<const B : i32>(a : Coeff<B>, b : Coeff<3329>) -> Coeff<B + 3328> {
-  return Coeff {
-    v : a.v + b.v
-  };
+  return Coeff { v : a.v + b.v };
 }
 
 fn below(c : &Coeff<100>) -> i32
@@ -61,9 +59,7 @@ ensures return <= 9i32 {
 }
 
 fn make_99() -> Coeff<100> {
-  return Coeff {
-    v : 99
-  };
+  return Coeff { v : 99 };
 }
 
 fn from_a_call() -> i32
@@ -73,9 +69,7 @@ ensures return < 100i32 {
 }
 
 fn same(c : &Coeff<10>) -> Coeff<10> {
-  let d : Coeff<10> = Coeff {
-    v : c.v
-  };
+  let d : Coeff<10> = Coeff { v : c.v };
   return d;
 }
 
@@ -94,9 +88,7 @@ ensures return < 10i32 {
 }
 
 fn capture_in_a_closure() -> i32 {
-  let mut c : Coeff<10> = Coeff {
-    v : 0
-  };
+  let mut c : Coeff<10> = Coeff { v : 0 };
   let k = || {
     if c.v < 9i32 {
       c.v = c.v + 1i32;
@@ -109,35 +101,17 @@ fn capture_in_a_closure() -> i32 {
 }
 
 fn main() -> i32 {
-  let a : Coeff<3329> = Coeff {
-    v : 17
-  };
-  let b : Coeff<3329> = Coeff {
-    v : 20
-  };
+  let a : Coeff<3329> = Coeff { v : 17 };
+  let b : Coeff<3329> = Coeff { v : 20 };
   let once = grow(a, b);
   let once_v = once.v;
-  let c : Coeff<3329> = Coeff {
-    v : 17
-  };
+  let c : Coeff<3329> = Coeff { v : 17 };
   let twice = grow(once, c);
-  let d : Coeff<100> = Coeff {
-    v : 99
-  };
-  let p : Pair<5> = Pair {
-    x : Coeff {
-      v : 4
-    }, y : Coeff {
-      v : 4
-    }
-  };
-  let t : Tagged<bool, 10> = Tagged {
-    tag : true, v : 9
-  };
+  let d : Coeff<100> = Coeff { v : 99 };
+  let p : Pair<5> = Pair { x : Coeff { v : 4 }, y : Coeff { v : 4 } };
+  let t : Tagged<bool, 10> = Tagged { tag : true, v : 9 };
   println!("{} {} {} {} {}", once_v, twice.v, below(&d), pair_sum(&p), tag_value(&t));
-  let mut e : Coeff<10> = Coeff {
-    v : 0
-  };
+  let mut e : Coeff<10> = Coeff { v : 0 };
   println!("{} {} {} {}", from_a_call(), count_up(&mut e), same(&e).v, capture_in_a_closure());
   return 0;
 }

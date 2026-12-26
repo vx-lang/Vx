@@ -225,6 +225,112 @@ fn a_variable_that_the_checker_added_gets_the_next_id() {
     check_locals(&mut f);
 }
 
+/// The checker adds `let moved = true;` and a drop of `x` that reads the flag `moved`. The flag
+/// of the drop gets the local of that `let`, as a use of it does.
+#[test]
+fn the_flag_of_a_drop_gets_the_local_of_its_let() {
+    let mut f = numbered(
+        "fn f(x : i64) -> i64 {
+           return x;
+         }",
+    );
+    let first_new = f.locals.len();
+    let flag = LetDeclStmt::new(
+        "moved".to_string(),
+        true,
+        None,
+        Expr::Identifier(IdentifierExpr::new("true".into(), Span::default())),
+        Span::default(),
+    );
+    let drop = DropStmt {
+        name: "x".into(),
+        local: None,
+        path: Vec::new(),
+        call: None,
+        expr: None,
+        flag: Some("moved".into()),
+        flag_local: None,
+        after_value: true,
+        ends_lifetime: false,
+        span: Span::default(),
+        limit: None,
+        placement: None,
+    };
+    f.body.insert(0, Statement::LetDecl(flag));
+    f.body.insert(1, Statement::Drop(drop));
+    give_new_ids(&mut f, first_new);
+    let Statement::Drop(d) = &f.body[1] else {
+        panic!("the drop stays second");
+    };
+    assert_eq!(d.flag_local, Some(LocalId(first_new as u32)));
+    check_locals(&mut f);
+}
+
+/// The `if !moved { .. }` that a drop with a flag runs reads the flag by its local.
+#[test]
+fn the_statements_of_a_drop_read_its_flag_by_its_local() {
+    let x = || {
+        Some(Box::new(Expr::Identifier(IdentifierExpr::new(
+            "x".into(),
+            Span::default(),
+        ))))
+    };
+    let drop = DropStmt {
+        name: "x".into(),
+        local: Some(LocalId(0)),
+        path: Vec::new(),
+        call: Some("Thing::drop".into()),
+        expr: x(),
+        flag: Some("moved".into()),
+        flag_local: Some(LocalId(5)),
+        after_value: true,
+        ends_lifetime: false,
+        span: Span::default(),
+        limit: x(),
+        placement: None,
+    };
+    let stmts = drop
+        .call_statements()
+        .expect("a drop that calls `drop` has statements");
+    let mut flags = Vec::new();
+    crate::syntax::expr::visit_exprs(&stmts, &mut |e| {
+        if let Expr::Identifier(id) = e {
+            if id.name.as_ref() == "moved" {
+                flags.push(id.local);
+            }
+        }
+    });
+    assert_eq!(flags, [Some(LocalId(5))]);
+}
+
+/// A drop whose flag has no local after the numbering stops the compiler.
+#[test]
+#[should_panic(expected = "has the flag `moved` with no local")]
+fn a_drop_flag_with_no_local_stops_the_compiler() {
+    let mut f = numbered(
+        "fn f(x : i64) -> i64 {
+           let moved = true;
+           return x;
+         }",
+    );
+    let drop = DropStmt {
+        name: "x".into(),
+        local: Some(LocalId(0)),
+        path: Vec::new(),
+        call: None,
+        expr: None,
+        flag: Some("moved".into()),
+        flag_local: None,
+        after_value: true,
+        ends_lifetime: false,
+        span: Span::default(),
+        limit: None,
+        placement: None,
+    };
+    f.body.insert(1, Statement::Drop(drop));
+    check_locals(&mut f);
+}
+
 #[test]
 fn a_use_of_a_variable_that_the_checker_numbered_gets_its_id() {
     let mut f = with_a_new_let(
@@ -318,6 +424,7 @@ fn moving_the_uses_reaches_a_drop_and_the_value_of_a_break() {
         call: None,
         expr: Some(x()),
         flag: None,
+        flag_local: None,
         after_value: false,
         ends_lifetime: false,
         span: Span::default(),

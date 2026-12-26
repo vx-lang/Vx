@@ -15,10 +15,10 @@
 // RUN: not vxc %t/macro.vx --std-path %t 2>&1 | FileCheck %s --check-prefix=MACRO --implicit-check-not=Error
 //
 // CHECK: Error[E5005] at {{.*}}main.vx:4:15: `Hidden` is private to `lib.vx`
-// CHECK: Error[E5005] at {{.*}}main.vx:8:15: `Kept` is private to `lib.vx`
+// CHECK: Error[E5005] at {{.*}}main.vx:6:15: `Kept` is private to `lib.vx`
 // CHECK: 2 error(s) emitted
 //
-// MACRO: Error[E5007] at {{.*}}macro.vx:11:10: the field `a` of `Mine` is private in `macro.vx`, so only code in `macro.vx` can use it
+// MACRO: Error[E5007] at {{.*}}macro.vx:9:10: the field `a` of `Mine` is private in `macro.vx`, so only code in `macro.vx` can use it
 // MACRO: 1 error(s) emitted
 
 //--- lib.vx
@@ -41,13 +41,9 @@ macro_rules read_a {
 import lib;
 
 fn main() -> i32 {
-  let mut h = Hidden {
-    a : 1
-  };
+  let mut h = Hidden { a : 1 };
   h.a = 2;
-  let mut k = Kept {
-    n : 1
-  };
+  let mut k = Kept { n : 1 };
   k.n = 3;
   return h.a + k.n;
 }
@@ -60,8 +56,6 @@ struct Mine {
 }
 
 fn main() -> i32 {
-  let m = Mine {
-    a : 5
-  };
+  let m = Mine { a : 5 };
   return read_a!(m);
 }

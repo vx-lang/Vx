@@ -120,13 +120,9 @@ impl String {
     let ptr = unsafe { vx_string_try_from_bytes(p, n as i64) };
     if is_null_mut(ptr) {
       let good = unsafe { vx_utf8_valid_up_to(p, n as i64) };
-      return Result<String, Utf8Error>::Err(Utf8Error {
-        valid_up_to : good as i32
-      });
+      return Result<String, Utf8Error>::Err(Utf8Error { valid_up_to : good as i32 });
     }
-    return Result<String, Utf8Error>::Ok(String {
-      ptr : ptr
-    });
+    return Result<String, Utf8Error>::Ok(String { ptr : ptr });
   }
 
   /// A copy of the bytes of `bytes`, which must be UTF-8.
@@ -202,13 +198,9 @@ impl String {
     let ptr = unsafe { vx_string_try_from_bytes(start, n) };
     if is_null_mut(ptr) {
       let good = unsafe { vx_utf8_valid_up_to(start, n) };
-      return Result<String, Utf8Error>::Err(Utf8Error {
-        valid_up_to : good as i32
-      });
+      return Result<String, Utf8Error>::Err(Utf8Error { valid_up_to : good as i32 });
     }
-    return Result<String, Utf8Error>::Ok(String {
-      ptr : ptr
-    });
+    return Result<String, Utf8Error>::Ok(String { ptr : ptr });
   }
 
   /// A NUL-terminated copy of the contents.

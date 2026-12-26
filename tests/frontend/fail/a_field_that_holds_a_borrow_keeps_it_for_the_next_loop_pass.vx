@@ -17,9 +17,7 @@ struct Seen {
 fn main() -> i32 {
   let mut x = 0;
   let y = 100;
-  let mut seen = Seen {
-    at : &y
-  };
+  let mut seen = Seen { at : &y };
   let mut i = 0;
   while i < 2 {
     if i == 0 {

@@ -123,9 +123,7 @@ fn struct_with_a_sender() -> void {
   let (out, results) = channel<i64>(8);
   tasks {
     for i in 0i64..PASSES {
-      let w = WithSender {
-        id: i, tx: out.clone()
-      };
+      let w = WithSender { id: i, tx: out.clone() };
       spawn {
         send_id(i, w);
       };
@@ -147,9 +145,7 @@ fn sender_two_fields_deep() -> void {
   tasks {
     for i in 0i64..PASSES {
       let o = Outer {
-        inner: WithSender {
-          id: i, tx: out.clone()
-        }
+        inner: WithSender { id: i, tx: out.clone() }
       };
       spawn {
         send_inner_id(i, o);
@@ -174,9 +170,7 @@ fn one_field_moved() -> void {
     for i in 0i64..PASSES {
       let (tx, rx) = channel<i64>(1);
       send(&tx, 200i64 + i);
-      let w = WithReceiver {
-        id: i, rx: rx
-      };
+      let w = WithReceiver { id: i, rx: rx };
       let out_of_pass = out.clone();
       spawn {
         send_from_channel(w.id, w.rx, &out_of_pass);
@@ -202,9 +196,7 @@ fn field_read_before_the_whole_value() -> void {
   let (out, results) = channel<i64>(8);
   tasks {
     for i in 0i64..PASSES {
-      let p = Pair {
-        id: i, other: 0i64
-      };
+      let p = Pair { id: i, other: 0i64 };
       let out_of_pass = out.clone();
       spawn {
         let first = p.id;
@@ -226,9 +218,7 @@ fn copy_struct_read_by_field() -> void {
   let (out, results) = channel<i64>(8);
   tasks {
     for i in 0i64..PASSES {
-      let p = Point {
-        id: i, y: 0i64
-      };
+      let p = Point { id: i, y: 0i64 };
       let out_of_pass = out.clone();
       spawn {
         send(&out_of_pass, 1000i64 * i + p.id + p.y);
@@ -245,9 +235,7 @@ struct Counter {
 fn borrow_joined_in_the_same_pass() -> void {
   tasks {
     for i in 0i64..PASSES {
-      let mut c = Counter {
-        n: i
-      };
+      let mut c = Counter { n: i };
       let h = spawn {
         c.n = c.n + 100i64;
       };

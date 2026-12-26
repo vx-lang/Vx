@@ -6,7 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 // RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
-// CHECK: 5 7 2 5 6 2
+// CHECK: 5 7 2 5 6 2 7 8
 //
 // A `let`, a `for` loop or a closure parameter in a block can make a variable with the name of
 // an outer variable. The new variable hides the outer one until the block ends, and the outer one
@@ -72,8 +72,35 @@ requires x > 0 {
   return need_positive(x);
 }
 
+fn bump(r : &mut i32) -> void {
+  *r = *r - 100;
+}
+
+// A call that changes the new `x` does not change the hidden `x`.
+fn a_call_that_changes_the_new_variable(b : bool) -> i32 {
+  let x = 7;
+  if b {
+    let mut x = 1;
+    bump(&mut x);
+    print(x);
+  }
+  return need_positive(x);
+}
+
+// A loop that writes its own `x` does not change the `x` from before the loop.
+fn a_loop_that_writes_its_own_variable() -> i32 {
+  let x = 8;
+  for k in 0..3 {
+    let mut x = k;
+    x = x - 10;
+    print(x);
+  }
+  return need_positive(x);
+}
+
 fn main() -> i32 {
-  println!("{} {} {} {} {} {}", after_a_block(true), after_a_loop(), a_parameter(2, true),
-    a_mut_variable_with_a_new_value(true), after_a_closure(), a_mut_parameter(2, true));
+  println!("{} {} {} {} {} {} {} {}", after_a_block(true), after_a_loop(), a_parameter(2, true),
+    a_mut_variable_with_a_new_value(true), after_a_closure(), a_mut_parameter(2, true),
+    a_call_that_changes_the_new_variable(true), a_loop_that_writes_its_own_variable());
   return 0;
 }

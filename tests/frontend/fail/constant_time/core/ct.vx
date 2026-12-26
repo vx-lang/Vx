@@ -41,16 +41,12 @@ impl Secret<u32> {
   pub fn is_zero(self : Secret<u32>) -> Secret<u32> {
     let x = self.value;
     let nonzero = (x | x.wrapping_neg()) >> 31u32;
-    return Secret {
-      value : nonzero ^ 1u32
-    };
+    return Secret { value : nonzero ^ 1u32 };
   }
 
   // After `declassify`, the value is public.
   pub fn public_branch(self : Secret<u32>) -> u32 {
-    let s = Secret {
-      value : self.value + 1u32
-    };
+    let s = Secret { value : self.value + 1u32 };
     if s.declassify() == 0u32 {
       return 1u32;
     }
@@ -60,35 +56,25 @@ impl Secret<u32> {
   pub fn branch(self : Secret<u32>) -> Secret<u32> {
     let x = self.value;
     if x == 0u32 {
-      return Secret {
-        value : 1u32
-      };
+      return Secret { value : 1u32 };
     }
-    return Secret {
-      value : 0u32
-    };
+    return Secret { value : 0u32 };
   }
 
   pub fn match_on(self : Secret<u32>) -> Secret<u32> {
     match self.value {
       0u32 => {
-        return Secret {
-          value : 1u32
-        };
+        return Secret { value : 1u32 };
       }
       _ => {
-        return Secret {
-          value : 0u32
-        };
+        return Secret { value : 0u32 };
       }
     }
   }
 
   pub fn both_zero(self : Secret<u32>, other : Secret<u32>) -> Secret<u32> {
     let both = self.value == 0u32 && other.value == 0u32;
-    return Secret {
-      value : both as u32
-    };
+    return Secret { value : both as u32 };
   }
 
   pub fn count_up(self : Secret<u32>) -> Secret<u32> {
@@ -96,9 +82,7 @@ impl Secret<u32> {
     for _i in 0u32..self.value {
       n = n + 1u32;
     }
-    return Secret {
-      value : n
-    };
+    return Secret { value : n };
   }
 
   pub fn count_down(self : Secret<u32>) -> Secret<u32> {
@@ -106,9 +90,7 @@ impl Secret<u32> {
     while x > 0u32 {
       x = x - 1u32;
     }
-    return Secret {
-      value : x
-    };
+    return Secret { value : x };
   }
 
   pub fn check_nonzero(self : Secret<u32>) -> Secret<u32> {
@@ -117,38 +99,28 @@ impl Secret<u32> {
   }
 
   pub fn divide(self : Secret<u32>, d : u32) -> Secret<u32> {
-    return Secret {
-      value : self.value / d
-    };
+    return Secret { value : self.value / d };
   }
 
   pub fn remainder(self : Secret<u32>, n : u32) -> Secret<u32> {
     let mut r = n;
     r %= self.value;
-    return Secret {
-      value : r
-    };
+    return Secret { value : r };
   }
 
   pub fn shift(self : Secret<u32>, amount : Secret<u32>) -> Secret<u32> {
-    return Secret {
-      value : self.value << amount.value
-    };
+    return Secret { value : self.value << amount.value };
   }
 
   pub fn table(self : Secret<u32>) -> Secret<u32> {
     let t : Tensor<u32, [4]> = [1u32, 2u32, 3u32, 4u32];
-    return Secret {
-      value : t[(self.value & 3u32) as i32]
-    };
+    return Secret { value : t[(self.value & 3u32) as i32] };
   }
 
   pub fn bytes(self : Secret<u32>) -> Secret<u32> {
     let t : <16 x u8> = splat(7u8);
     let i : <16 x u8> = splat(self.value as u8);
-    return Secret {
-      value : u32::from(t.lookup(i)[0])
-    };
+    return Secret { value : u32::from(t.lookup(i)[0]) };
   }
 
   // `m` gets the secret in the first pass, so the test of the second pass is a leak.
@@ -161,9 +133,7 @@ impl Secret<u32> {
       }
       m = self.value;
     }
-    return Secret {
-      value : out
-    };
+    return Secret { value : out };
   }
 
   pub fn through_a_reference(self : Secret<u32>) -> Secret<u32> {
@@ -171,13 +141,9 @@ impl Secret<u32> {
     let r = &mut y;
     *r = self.value;
     if y == 0u32 {
-      return Secret {
-        value : 1u32
-      };
+      return Secret { value : 1u32 };
     }
-    return Secret {
-      value : 0u32
-    };
+    return Secret { value : 0u32 };
   }
 
   pub fn leak_as_a_number(self : Secret<u32>) -> u32 {
@@ -188,13 +154,9 @@ impl Secret<u32> {
 impl Choice {
   pub fn branch(self : Choice) -> Choice {
     if self.bit == 1u8 {
-      return Choice {
-        bit : 0u8
-      };
+      return Choice { bit : 0u8 };
     }
-    return Choice {
-      bit : 1u8
-    };
+    return Choice { bit : 1u8 };
   }
 }
 
@@ -202,18 +164,18 @@ fn main() -> i32 {
   return 0;
 }
 
-// CHECK: Error[E8101] at {{.*}}.vx:62:10: this condition depends on a secret value, so the time of the branch can show the secret. Compute both values and pick one with `ct_select`
-// CHECK: Error[E8101] at {{.*}}.vx:73:16: this `match` tests a value that depends on a secret, so the time of the branch can show the secret. Compute each value and pick one with `ct_select`
-// CHECK: Error[E8101] at {{.*}}.vx:88:35: this `&&` or `||` depends on a secret value. It runs its right side only for some values, so its time can show the secret. Use `&` or `|` instead
-// CHECK: Error[E8101] at {{.*}}.vx:96:19: the bounds of this loop depend on a secret value, so the number of passes can show the secret
-// CHECK: Error[E8101] at {{.*}}.vx:106:13: this condition depends on a secret value, so the time of the branch can show the secret. Compute both values and pick one with `ct_select`
-// CHECK: Error[E8101] at {{.*}}.vx:115:5: this `assert` tests a value that depends on a secret. It stops the program only for some values, so it can show the secret
-// CHECK: Error[E8101] at {{.*}}.vx:121:26: an operand of this division depends on a secret value. The time of a division can depend on its operands, so it can show the secret
-// CHECK: Error[E8101] at {{.*}}.vx:127:5: an operand of this division depends on a secret value. The time of a division can depend on its operands, so it can show the secret
-// CHECK: Error[E8101] at {{.*}}.vx:135:26: the amount of this shift depends on a secret value. On some CPUs the time of a shift depends on the amount, so it can show the secret
-// CHECK: Error[E8101] at {{.*}}.vx:142:16: this index depends on a secret value. The cache keeps the memory that a read touched, so the time of a later read can show the secret
-// CHECK: Error[E8101] at {{.*}}.vx:150:27: this index depends on a secret value. The cache keeps the memory that a read touched, so the time of a later read can show the secret
-// CHECK: Error[E8101] at {{.*}}.vx:159:12: this condition depends on a secret value, so the time of the branch can show the secret. Compute both values and pick one with `ct_select`
-// CHECK: Error[E8101] at {{.*}}.vx:173:10: this condition depends on a secret value, so the time of the branch can show the secret. Compute both values and pick one with `ct_select`
-// CHECK: Error[E8103] at {{.*}}.vx:184:5: this function returns a value that depends on a secret as a plain `u32`. Return a `Secret<T>` or a `Choice`, or call `declassify`, which `vxc --audit` lists
-// CHECK: Error[E8101] at {{.*}}.vx:190:17: this condition depends on a secret value, so the time of the branch can show the secret. Compute both values and pick one with `ct_select`
+// CHECK: Error[E8101] at {{.*}}.vx:58:10: this condition depends on a secret value, so the time of the branch can show the secret. Compute both values and pick one with `ct_select`
+// CHECK: Error[E8101] at {{.*}}.vx:65:16: this `match` tests a value that depends on a secret, so the time of the branch can show the secret. Compute each value and pick one with `ct_select`
+// CHECK: Error[E8101] at {{.*}}.vx:76:35: this `&&` or `||` depends on a secret value. It runs its right side only for some values, so its time can show the secret. Use `&` or `|` instead
+// CHECK: Error[E8101] at {{.*}}.vx:82:19: the bounds of this loop depend on a secret value, so the number of passes can show the secret
+// CHECK: Error[E8101] at {{.*}}.vx:90:13: this condition depends on a secret value, so the time of the branch can show the secret. Compute both values and pick one with `ct_select`
+// CHECK: Error[E8101] at {{.*}}.vx:97:5: this `assert` tests a value that depends on a secret. It stops the program only for some values, so it can show the secret
+// CHECK: Error[E8101] at {{.*}}.vx:102:40: an operand of this division depends on a secret value. The time of a division can depend on its operands, so it can show the secret
+// CHECK: Error[E8101] at {{.*}}.vx:107:5: an operand of this division depends on a secret value. The time of a division can depend on its operands, so it can show the secret
+// CHECK: Error[E8101] at {{.*}}.vx:112:40: the amount of this shift depends on a secret value. On some CPUs the time of a shift depends on the amount, so it can show the secret
+// CHECK: Error[E8101] at {{.*}}.vx:117:30: this index depends on a secret value. The cache keeps the memory that a read touched, so the time of a later read can show the secret
+// CHECK: Error[E8101] at {{.*}}.vx:123:41: this index depends on a secret value. The cache keeps the memory that a read touched, so the time of a later read can show the secret
+// CHECK: Error[E8101] at {{.*}}.vx:131:12: this condition depends on a secret value, so the time of the branch can show the secret. Compute both values and pick one with `ct_select`
+// CHECK: Error[E8101] at {{.*}}.vx:143:10: this condition depends on a secret value, so the time of the branch can show the secret. Compute both values and pick one with `ct_select`
+// CHECK: Error[E8103] at {{.*}}.vx:150:5: this function returns a value that depends on a secret as a plain `u32`. Return a `Secret<T>` or a `Choice`, or call `declassify`, which `vxc --audit` lists
+// CHECK: Error[E8101] at {{.*}}.vx:156:17: this condition depends on a secret value, so the time of the branch can show the secret. Compute both values and pick one with `ct_select`
