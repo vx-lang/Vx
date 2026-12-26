@@ -439,7 +439,7 @@ impl<'a> TypeChecker<'a> {
         match e {
             Expr::FunctionCall(fc) if fc.name.as_ref() == "raw::extent" && fc.args.len() == 1 => {
                 if let Expr::Identifier(id) = &fc.args[0] {
-                    if let Some((ty, _)) = self.lookup(id.name.as_ref()) {
+                    if let Some((ty, _)) = self.lookup_local(id) {
                         if let Some((_, dims, _)) = Self::as_tensor_operand(ty) {
                             if let Some(n) = Self::static_extent_of_dims(dims) {
                                 return Self::number_expr(n as i64);
@@ -1493,7 +1493,7 @@ impl<'a> TypeChecker<'a> {
         // A change inside a call ends the facts after the call, and a raw pointer keeps no facts.
         if !self.fact_change_frames.is_empty()
             || matches!(
-                self.lookup(root.name.as_ref()),
+                self.lookup_local(&root.as_use()),
                 Some((Type::Pointer(..), _))
             )
         {
@@ -1892,11 +1892,9 @@ impl<'a> TypeChecker<'a> {
         }
         if let Expr::Identifier(id) = e {
             if let Some(local) = locals.get(&id.name) {
-                // A variable of the body can hide one outside the loop.
-                return *local
-                    || self
-                        .lookup(id.name.as_ref())
-                        .is_some_and(|(ty, _)| holds(ty));
+                // A variable of the body can hide one outside the loop. The walk reads the body
+                // before its check, so a variable of the body is in no scope yet.
+                return *local || self.type_of_local(id).is_some_and(holds);
             }
         }
         match self.type_of_a_value(e) {
@@ -1936,7 +1934,9 @@ impl<'a> TypeChecker<'a> {
     /// The type of `e`, also of a module `const` that no local hides.
     fn type_of_a_value(&self, e: &Expr) -> Type {
         match (self.check_expr_type_probe(e), e) {
-            (Type::Unknown, Expr::Identifier(id)) if self.lookup(id.name.as_ref()).is_none() => {
+            // A walk of a loop body reads it before its check, so a variable of the body is in no
+            // scope yet.
+            (Type::Unknown, Expr::Identifier(id)) if self.type_of_local(id).is_none() => {
                 (self.env.consts.get(&id.name)).map_or(Type::Unknown, |c| c.ty.clone())
             }
             (ty, _) => ty,
@@ -2034,7 +2034,7 @@ impl<'a> TypeChecker<'a> {
         match call {
             Expr::FunctionCall(fc) => {
                 locals.get(&fc.name).copied().unwrap_or(false)
-                    || self.lookup(fc.name.as_ref()).is_some_and(|(ty, _)| {
+                    || self.type_of_local(&fc.callee()).is_some_and(|ty| {
                         self.type_holds_a_raw_pointer(ty, &mut Default::default())
                     })
             }
