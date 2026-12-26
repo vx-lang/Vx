@@ -61,20 +61,21 @@ pub(crate) struct BorrowCx {
     /// Provenance of each binding that can hold a reference, and of each reference
     /// parameter that an assignment gave a new value: does it root in caller memory
     /// (`External`) or a function-local slot (`Local`)? One map per lexical scope, kept in step
-    /// with `moved_vars`, so a variable that hides another one does not change its entry.
+    /// with `TypeChecker::scopes`, so a variable that hides another one does not change its
+    /// entry.
     pub(crate) ref_provenance: Vec<HashMap<Symbol, RefProvenance>>,
     /// For each local that holds a `&mut` to something that can hold a reference: where a
     /// write through it lands. `Local(depth)` is the block of the variable it points at, and
     /// `External` is memory the caller owns. One map per lexical scope, kept in step with
-    /// `moved_vars`.
+    /// `TypeChecker::scopes`.
     pub(crate) store_targets: Vec<HashMap<Symbol, RefProvenance>>,
     /// For each local bound to `&mut v`: the variable `v`, and the block depth of the local.
     /// A store through the local is then a store into `v`. Reset per function.
     pub(crate) store_target_vars: HashMap<Symbol, LocalStoreTarget>,
     /// Parameters (name -> declared type) of the function currently being checked, in the
-    /// scope that declares them, kept in step with `moved_vars`. Lets the return-escape analysis
-    /// tell a caller-owned reference parameter apart from a local binding of the same reference
-    /// type. A `let` of the same name in the same scope removes the parameter's entry.
+    /// scope that declares them, kept in step with `TypeChecker::scopes`. Lets the return-escape
+    /// analysis tell a caller-owned reference parameter apart from a local binding of the same
+    /// reference type. A `let` of the same name in the same scope removes the parameter's entry.
     pub(crate) current_params: Vec<HashMap<Symbol, Type>>,
     /// The moves at each `break` and `continue` of the loops being checked, innermost last.
     pub(crate) loop_exits: Vec<LoopExits>,
@@ -108,7 +109,7 @@ pub(crate) struct BorrowCx {
     pub(crate) ended_by_assignment: Vec<(Symbol, BorrowRecord)>,
     pub(crate) overwritten_on_branch: Option<Symbol>,
     /// What each view variable (`let r = q[i]`) borrows, one map per lexical scope, kept in step
-    /// with `moved_vars`.
+    /// with `TypeChecker::scopes`.
     pub(crate) views: Vec<HashMap<Symbol, crate::hir::check::views::View>>,
     /// Tail summaries of `if` and `match` expressions, captured before each branch scope closes.
     /// Every checked expression gets an entry, even when empty, so readers do not re-walk closed
@@ -116,7 +117,7 @@ pub(crate) struct BorrowCx {
     pub(crate) expr_tails: HashMap<crate::syntax::Span, crate::hir::check::views::ExprTailSummary>,
     /// The variables bound to a view of memory from a raw pointer (`tensor_view_1d`,
     /// `tensor_view_2d`), with where that pointer points. One map per lexical scope, kept in
-    /// step with `moved_vars`.
+    /// step with `TypeChecker::scopes`.
     pub(crate) foreign_views: Vec<HashMap<Symbol, Option<crate::hir::env::RefProvenance>>>,
     /// The variables bound to a view of memory from a `*const` pointer. Nothing can write
     /// through them. Reset per function.
