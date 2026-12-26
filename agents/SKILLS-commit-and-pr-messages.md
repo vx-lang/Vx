@@ -47,6 +47,10 @@ Write `area: what changed`, for example `check: a number with a suffix keeps its
 - **One change:** if the title needs "and" to join two changes, make two PRs.
 - **Plain words:** a CS undergrad must understand the title without the code. Do not use a name
   that only the change defines.
+- **Not the compiler's own words:** do not use a word for the compiler's data, such as `local`,
+  `binder`, `slot`, `holder`, `flag` or the name of a field. Say "variable", "the ID of a
+  variable" or "the `let` that declares it". A refactor says what the code finds, and how.
+- **A bug fix names what the user saw:** the wrong error, the crash or the wrong output.
 - Do not put an issue number, a file name or a period in the title.
 
 | Do not write | Write |
@@ -55,6 +59,9 @@ Write `area: what changed`, for example `check: a number with a suffix keeps its
 | `build: optimize the runtime in debug builds, so the tests of ifs in a row use the solver written in Vx` | `build: optimize the runtime in debug builds`. The reason goes in the description. |
 | `tasks: test the looks of the deadlock watcher` | `tasks: test when the deadlock watcher reports` |
 | `Fix #4645` | `check: a number with a suffix keeps its type as an argument` |
+| `syntax: a call of a local holds the local` | `syntax: record which variable a closure call calls` |
+| `check: a drop owner takes the local of its binder` | `check: drop checking takes a variable's ID from its let` |
+| `check: the working set reads a tile's use by its local` | `check: no false E6010 for an unused tile that a later let hides` |
 
 ## Show the change with a snippet
 
@@ -170,7 +177,7 @@ The reviewer reads the commits of a PR one by one, so keep their messages short:
 
 1. Write the description last, from the final diff. Do not write it from the history of your
    session.
-1. Read the title alone. Does it say what changed, in 64 characters or less?
+1. Read the title alone. Does it say what changed, in 64 characters or less, and in plain words?
 1. Read the description as a person who did not see your work. Does it have 30 lines or less?
 1. Find each paragraph that describes code. Can a snippet of a few lines replace it?
 1. Move each log, table and step of your work to a PR comment.
