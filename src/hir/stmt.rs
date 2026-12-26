@@ -573,9 +573,11 @@ impl<'a> TypeChecker<'a> {
         let mut state_at_end = None;
         let mut declared = HashMap::new();
         if is_function_body {
-            let params = self.borrow.current_params.last();
-            for name in params.expect("the function's scope is open").keys() {
-                declared.insert(name.clone(), true);
+            let scope = self.scopes.last().expect("the function's scope is open");
+            for (name, var) in scope.iter() {
+                if self.borrow.current_params.contains_key(&var.local) {
+                    declared.insert(name.clone(), true);
+                }
             }
         }
         #[allow(clippy::needless_range_loop)]
@@ -7678,6 +7680,49 @@ fn main() -> i32 { return f(9); }";
         assert!(checker.is_moved("n"));
         checker.insert_local("n".into(), i32_ty, second);
         assert!(!checker.is_moved("n"));
+    }
+
+    /// A parameter `p`, and `let p = ..;` in the same scope that hides it. The name finds the
+    /// later `p`, which has no entries. The hidden parameter keeps its entries by its ID.
+    #[test]
+    fn a_hidden_parameter_keeps_its_borrow_entries() {
+        use crate::hir::env::RefProvenance;
+        let env = GlobalAstEnv::build(&[]);
+        let mut worker = crate::session::LocalWorkerState::new(std::sync::Arc::new(
+            crate::session::GlobalSession::new(1),
+        ));
+        let mut checker = TypeChecker::new(&env, &mut worker);
+        let i32_ty = Type::Scalar(ElementType::I32);
+        let p: crate::symbol::Symbol = "p".into();
+        let set_all = |checker: &mut TypeChecker<'_>| {
+            checker.set_binding_ref_provenance(&p, Some(RefProvenance::External));
+            checker.set_binding_store_target(&p, Some(RefProvenance::External));
+            checker.set_foreign_view(&p, Some(None));
+        };
+        checker.push_scope();
+        let param = checker.new_local("p", crate::syntax::LocalKind::Param);
+        checker.insert_local("p".into(), i32_ty.clone(), param);
+        checker.record_param(p.clone(), i32_ty.clone());
+        set_all(&mut checker);
+        assert_eq!(checker.current_param("p"), Some(&i32_ty));
+        let later = checker.new_local("p", crate::syntax::LocalKind::Let);
+        checker.insert_local("p".into(), i32_ty.clone(), later);
+        assert_eq!(checker.current_param("p"), None);
+        assert_eq!(checker.binding_ref_provenance("p"), None);
+        assert_eq!(checker.binding_store_target("p"), None);
+        assert!(!checker.is_foreign_view_var("p"));
+        let b = &checker.borrow;
+        assert!(b.current_params.contains_key(&param));
+        assert!(b.ref_provenance.contains_key(&param));
+        assert!(b.store_targets.contains_key(&param));
+        assert!(b.foreign_views.contains_key(&param));
+        // A second check of a binder, as in a loop body, starts its variable with no entries.
+        set_all(&mut checker);
+        assert!(checker.is_foreign_view_var("p"));
+        checker.insert_local("p".into(), i32_ty, later);
+        assert_eq!(checker.binding_ref_provenance("p"), None);
+        assert_eq!(checker.binding_store_target("p"), None);
+        assert!(!checker.is_foreign_view_var("p"));
     }
 
     /// A use of `n` that holds the local of `m` names a local that no scope declares as `n`.

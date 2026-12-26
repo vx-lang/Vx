@@ -58,25 +58,21 @@ pub(crate) struct BorrowCx {
     /// The variables, by variable ID, that a `match` on a reference bound to a part of the value
     /// behind it. They do not own their values.
     pub(crate) bound_behind_ref: Rc<HashSet<LocalId>>,
-    /// Provenance of each binding that can hold a reference, and of each reference
-    /// parameter that an assignment gave a new value: does it root in caller memory
-    /// (`External`) or a function-local slot (`Local`)? One map per lexical scope, kept in step
-    /// with `TypeChecker::scopes`, so a variable that hides another one does not change its
-    /// entry.
-    pub(crate) ref_provenance: Vec<HashMap<Symbol, RefProvenance>>,
-    /// For each local that holds a `&mut` to something that can hold a reference: where a
-    /// write through it lands. `Local(depth)` is the block of the variable it points at, and
-    /// `External` is memory the caller owns. One map per lexical scope, kept in step with
-    /// `TypeChecker::scopes`.
-    pub(crate) store_targets: Vec<HashMap<Symbol, RefProvenance>>,
+    /// Provenance of each variable that can hold a reference, and of each reference
+    /// parameter that an assignment gave a new value, by variable ID: does it root in caller
+    /// memory (`External`) or a function-local slot (`Local`)?
+    pub(crate) ref_provenance: HashMap<LocalId, RefProvenance>,
+    /// For each variable, by ID, that holds a `&mut` to something that can hold a reference:
+    /// where a write through it lands. `Local(depth)` is the block of the variable it points
+    /// at, and `External` is memory the caller owns.
+    pub(crate) store_targets: HashMap<LocalId, RefProvenance>,
     /// For each local bound to `&mut v`: the variable `v`, and the block depth of the local.
     /// A store through the local is then a store into `v`. Reset per function.
     pub(crate) store_target_vars: HashMap<Symbol, LocalStoreTarget>,
-    /// Parameters (name -> declared type) of the function currently being checked, in the
-    /// scope that declares them, kept in step with `TypeChecker::scopes`. Lets the return-escape
-    /// analysis tell a caller-owned reference parameter apart from a local binding of the same
-    /// reference type. A `let` of the same name in the same scope removes the parameter's entry.
-    pub(crate) current_params: Vec<HashMap<Symbol, Type>>,
+    /// The declared type of each parameter of the function and the closures being checked, by
+    /// variable ID. Lets the return-escape analysis tell a caller-owned reference parameter
+    /// apart from a variable of the same reference type.
+    pub(crate) current_params: HashMap<LocalId, Type>,
     /// The moves at each `break` and `continue` of the loops being checked, innermost last.
     pub(crate) loop_exits: Vec<LoopExits>,
     /// The log of each loop body being checked, innermost last. See `check/loop_borrows.rs`.
@@ -115,10 +111,9 @@ pub(crate) struct BorrowCx {
     /// Every checked expression gets an entry, even when empty, so readers do not re-walk closed
     /// scopes. Reset per function.
     pub(crate) expr_tails: HashMap<crate::syntax::Span, crate::hir::check::views::ExprTailSummary>,
-    /// The variables bound to a view of memory from a raw pointer (`tensor_view_1d`,
-    /// `tensor_view_2d`), with where that pointer points. One map per lexical scope, kept in
-    /// step with `TypeChecker::scopes`.
-    pub(crate) foreign_views: Vec<HashMap<Symbol, Option<crate::hir::env::RefProvenance>>>,
+    /// The variables, by ID, bound to a view of memory from a raw pointer (`tensor_view_1d`,
+    /// `tensor_view_2d`), with where that pointer points.
+    pub(crate) foreign_views: HashMap<LocalId, Option<crate::hir::env::RefProvenance>>,
     /// The variables bound to a view of memory from a `*const` pointer. Nothing can write
     /// through them. Reset per function.
     pub(crate) const_views: HashSet<Symbol>,
@@ -393,17 +388,17 @@ impl Default for BorrowCx {
             scrutinee_binds_nothing: false,
             mutable_vars: Rc::default(),
             bound_behind_ref: Rc::default(),
-            ref_provenance: vec![HashMap::new()],
-            store_targets: vec![HashMap::new()],
+            ref_provenance: HashMap::new(),
+            store_targets: HashMap::new(),
             store_target_vars: HashMap::new(),
-            current_params: vec![HashMap::new()],
+            current_params: HashMap::new(),
             loop_exits: Vec::new(),
             loop_logs: Vec::new(),
             loops_outside_the_closure: 0,
             closure_bodies: Vec::new(),
             views: vec![HashMap::new()],
             expr_tails: HashMap::new(),
-            foreign_views: vec![HashMap::new()],
+            foreign_views: HashMap::new(),
             const_views: HashSet::new(),
             values_into_their_own_blocks: HashSet::new(),
             block_value_provenances: HashMap::new(),
