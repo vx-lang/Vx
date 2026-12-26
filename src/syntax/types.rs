@@ -741,10 +741,24 @@ pub enum Dim {
 impl PartialEq for Dim {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Dim::Static(a), Dim::Static(b)) => a == b,
+            (Dim::Static(a), Dim::Static(b)) => same_extent(a, b),
             (Dim::Dyn(_), Dim::Dyn(_)) => true,
             _ => false,
         }
+    }
+}
+
+/// Whether two static dimensions are the same extent. A variable compares by its name and ID, not
+/// by where the program wrote it, as a number does. So `[rows]` written twice is one type, and
+/// the `rows` of a later `let` is another extent.
+fn same_extent(a: &Expr, b: &Expr) -> bool {
+    match (a, b) {
+        (Expr::Identifier(x), Expr::Identifier(y)) => x.name == y.name && x.local == y.local,
+        (Expr::BinaryOp(x), Expr::BinaryOp(y)) => {
+            x.op == y.op && same_extent(&x.lhs, &y.lhs) && same_extent(&x.rhs, &y.rhs)
+        }
+        (Expr::UnaryOp(x), Expr::UnaryOp(y)) => x.op == y.op && same_extent(&x.expr, &y.expr),
+        _ => a == b,
     }
 }
 
@@ -2060,6 +2074,46 @@ mod tests {
         assert_eq!(parse("Grid<N + 1>"), parse("Grid<   N  +  1>"));
         assert_ne!(parse("Grid<N + 1>"), parse("Grid<N + 2>"));
         assert_ne!(parse("Grid<8 / 2>"), parse("Grid<5>"));
+    }
+
+    /// Two dimensions that name one variable are one extent, wherever the program writes them. A
+    /// variable of the same name with another ID is another extent.
+    #[test]
+    fn dimensions_that_name_one_variable_are_one_extent() {
+        use crate::syntax::{Expr, LocalId};
+        fn give_id(e: &mut Expr, local: LocalId) {
+            match e {
+                Expr::Identifier(id) => id.local = Some(local),
+                Expr::BinaryOp(b) => {
+                    give_id(&mut b.lhs, local);
+                    give_id(&mut b.rhs, local);
+                }
+                _ => {}
+            }
+        }
+        // The dimension of `Tensor<i32, [text]>`, with the ID `local` for each variable.
+        let dim = |text: &str, local: u32| {
+            let Type::Tensor(_, mut dims, _) = parse(&format!("Tensor<i32, [{text}]>")) else {
+                panic!("[{text}] is not a tensor shape");
+            };
+            let Some(Dim::Static(mut e)) = dims.pop() else {
+                panic!("[{text}] has no static dimension");
+            };
+            give_id(&mut e, LocalId(local));
+            Dim::Static(e)
+        };
+        // The two spellings put `rows` in other columns, so their expressions differ.
+        assert_ne!(dim("rows", 0).as_static(), dim("  rows", 0).as_static());
+        assert_ne!(
+            dim("rows * 4", 0).as_static(),
+            dim("  rows * 4", 0).as_static()
+        );
+
+        assert_eq!(dim("rows", 0), dim("  rows", 0));
+        assert_eq!(dim("rows * 4", 0), dim("  rows * 4", 0));
+        assert_ne!(dim("rows", 0), dim("rows", 1));
+        assert_ne!(dim("rows * 4", 0), dim("rows * 4", 1));
+        assert_ne!(dim("rows", 0), dim("cols", 0));
     }
 
     /// An error names a constant argument as the program writes it.

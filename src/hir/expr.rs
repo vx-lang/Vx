@@ -858,7 +858,7 @@ impl<'a> TypeChecker<'a> {
                         if vt != vs {
                             return false;
                         }
-                    } else if et != es {
+                    } else if dt != ds {
                         return false;
                     }
                 }
