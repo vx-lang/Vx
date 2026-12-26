@@ -118,8 +118,11 @@ fn ffi_flags() -> Vec<String> {
 /// drops one the moment it reads end-of-file from it, so the probe leaves no
 /// slot taken and one line, "host connected", in the worker's log.
 ///
-/// A worker that exits instead of listening, because its port is already in
-/// use for example, is reported as that rather than as a timeout.
+/// A worker that exits instead of listening, after rejecting an argument for
+/// example, is reported as that rather than as a timeout. A port that another
+/// process already listens on is not such a case: the worker sets
+/// `SO_REUSEADDR` (`runtime/vx_worker_main.cpp:666`), so the probe connects to
+/// that other socket and the wait returns.
 fn wait_until_listening(worker: &mut Worker, port: u16) {
     use std::net::{Ipv4Addr, SocketAddr, TcpStream};
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
