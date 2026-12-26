@@ -24,7 +24,16 @@
 //
 // `take_unique` gives the value back only when the count is 1, as Lean's `lean_is_exclusive`
 // does. Then the caller can change the value in place, and `from_unique` makes it shared again
-// without a new allocation. This is how vxlc reuses a cell where Lean reuses an object.
+// without a new allocation.
+//
+// vxlc reuses a cell with `take_or_clone` and `fill_or_new`. `take_or_clone` moves the value
+// out of a cell whose count is 1, and keeps the empty block as an `EmptyCell`. `fill_or_new`
+// puts a new value in that block. So a function that takes a list cell apart and builds a new cell of
+// the same type allocates nothing.
+//
+// The runtime counts the blocks that this file allocates and frees (`allocation_count` and
+// `live_cell_count`), after `start_counting_cells`. A test of vxlc reads the counts to check
+// that a function reuses its cells, and that each cell is freed when Lean frees it.
 //
 // The block on the heap holds the count in bytes 0 to 7, and the value from byte 16.
 //===----------------------------------------------------------------------===//
@@ -36,6 +45,20 @@ import core::ptr;
 import core::result;
 import core::sync::atomic;
 import std::alloc;
+
+extern {
+  /// Starts the counts of blocks.
+  fn vx_lean_start_counting() -> void;
+  /// Adds 1 to the count of blocks that this file allocated. The count is in the Rust runtime,
+  /// because Vx has no global variables.
+  fn vx_lean_count_allocation() -> void;
+  /// The number of blocks that this file allocated since the program started.
+  fn vx_lean_allocation_count() -> u64;
+  /// Adds 1 to the count of blocks that this file freed.
+  fn vx_lean_count_free() -> void;
+  /// The number of blocks that this file freed since the program started.
+  fn vx_lean_free_count() -> u64;
+}
 
 /// A value on the heap with a count of its owners. A clone shares the value, and the drop of
 /// the last owner drops the value.
@@ -58,10 +81,52 @@ pub struct Unique<T> {
 // `Arc`. So a `Shared` can move between tasks, or be shared, only when `T` is `Send` and `Sync`.
 unsafe impl<T : Send + Sync> Send for Shared<T> {}
 unsafe impl<T : Send + Sync> Sync for Shared<T> {}
-// A `Unique` is the only owner, so it moves like a `T`.
+/// The block of a `Shared<T>` with no value in it, or no block at all. `fill_or_new` puts a value
+/// in the block. The drop of an `EmptyCell` frees the block, and drops no value.
+pub struct EmptyCell<T> {
+  // The fields are private, so only this file can build an `EmptyCell`. `block` is null when there
+  // is no block.
+  block : *mut i64,
+  value : PhantomData<T>,
+}
+
+/// What `take_or_clone` gives: the value, and the empty block when the count was 1.
+pub struct Taken<T> {
+  pub contents : T,
+  pub cell : EmptyCell<T>,
+}
+
+// A `Unique` is the only owner, so it moves like a `T`. An `EmptyCell` holds no value.
 unsafe impl<T : Send> Send for Unique<T> {}
+unsafe impl<T> Send for EmptyCell<T> {}
 unsafe impl<T : Owned> Owned for Shared<T> {}
 unsafe impl<T : Owned> Owned for Unique<T> {}
+unsafe impl<T> Owned for EmptyCell<T> {}
+
+/// Starts the counts of blocks. Before it, the counts stay 0, and a program that does not count
+/// pays only for a read of a flag at each block. Call it before the first block.
+pub fn start_counting_cells() -> void {
+  unsafe { vx_lean_start_counting() };
+}
+
+/// The number of blocks that `Shared` and `Unique` allocated after `start_counting_cells`. A block
+/// that `fill_or_new` fills again is not a new one.
+pub fn allocation_count() -> u64 {
+  return unsafe { vx_lean_allocation_count() };
+}
+
+/// The number of blocks that `Shared` and `Unique` allocated and did not free yet, after
+/// `start_counting_cells`.
+pub fn live_cell_count() -> u64 {
+  return unsafe { vx_lean_allocation_count() - vx_lean_free_count() };
+}
+
+/// Free a block of this file.
+fn shared_dealloc(block : *mut i64) -> void {
+  let start : *mut i8 = block;
+  unsafe { dealloc(start, 16) };
+  unsafe { vx_lean_count_free() };
+}
 
 /// The byte where the value starts in the block. It keeps a value aligned to 16 bytes or less.
 fn shared_value_offset() -> i64 {
@@ -94,6 +159,7 @@ fn shared_alloc<T>(v : T, count : i64) -> *mut i64 {
   if is_null_mut(block) {
     panic("Shared: out of memory");
   }
+  unsafe { vx_lean_count_allocation() };
   let start : *mut i8 = block;
   let atomic : *mut AtomicI64 = start;
   let value : *mut T = shared_value(block);
@@ -106,8 +172,7 @@ fn shared_free<T>(block : *mut i64) -> void {
   let value_at : *mut T = shared_value(block);
   let value : T = unsafe { read(value_at as *const T) };
   drop(value);
-  let start : *mut i8 = block;
-  unsafe { dealloc(start, 16) };
+  shared_dealloc(block);
 }
 
 impl<T>
@@ -244,8 +309,7 @@ Unique<T> {
     forget(self);
     let value_at : *mut T = shared_value(block);
     let value : T = unsafe { read(value_at as *const T) };
-    let start : *mut i8 = block;
-    unsafe { dealloc(start, 16) };
+    shared_dealloc(block);
     return value;
   }
 }
@@ -253,5 +317,60 @@ Unique<T> {
 impl<T> Drop for Unique<T> {
   fn drop(self : &mut Unique<T>) -> void {
     shared_free<T>(self.block);
+  }
+}
+
+impl<T : Clone>
+Shared<T> {
+  /// The value of `self`. When the count is 1, the value moves out, and the empty block comes
+  /// back as an `EmptyCell`. Otherwise the value is cloned, and `self` is dropped, which takes 1 from the
+  /// count.
+  pub fn take_or_clone(self : Shared<T>) -> Taken<T> {
+    let block = self.block;
+    // `Acquire`, as in `try_unique`: the uses of the owners that dropped happen before this one.
+    if shared_atomic(block).load(AtomicOrdering::Acquire) == 1 {
+      forget(self);
+      let value_at : *mut T = shared_value(block);
+      let value : T = unsafe { read(value_at as *const T) };
+      let empty = EmptyCell<T> {
+        block : block, value : PhantomData<T> {}
+      };
+      return Taken<T> {
+        contents : value, cell : empty
+      };
+    }
+    let value : T = self.get().clone();
+    drop(self);
+    let no_block = EmptyCell<T> {
+      block : null_mut<i64>(), value : PhantomData<T> {}
+    };
+    return Taken<T> {
+      contents : value, cell : no_block
+    };
+  }
+}
+
+/// A `Shared` that holds `v`, with a count of 1. It uses the block of `cell` when there is one,
+/// and allocates a new block otherwise.
+pub fn fill_or_new<T>(cell : EmptyCell<T>, v : T) -> Shared<T> {
+  let block = cell.block;
+  forget(cell);
+  if is_null_mut(block) {
+    return Shared<T>::new(v);
+  }
+  // The block is empty: `take_or_clone` moved its value out.
+  unsafe { write(shared_value<T>(block), v) };
+  shared_atomic(block).store(1, AtomicOrdering::Relaxed);
+  return Shared<T> {
+    block : block, value : PhantomData<T> {}
+  };
+}
+
+impl<T> Drop for EmptyCell<T> {
+  /// Frees the block. It holds no value, so nothing else is dropped.
+  fn drop(self : &mut EmptyCell<T>) -> void {
+    if !is_null_mut(self.block) {
+      shared_dealloc(self.block);
+    }
   }
 }
