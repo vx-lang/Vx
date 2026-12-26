@@ -56,9 +56,9 @@ pub(crate) struct BorrowCx {
     /// True while the checker reads the field that a `match` tests and no arm binds a name.
     /// The `match` then only reads the field, so a field with nothing to drop stays.
     pub(crate) scrutinee_binds_nothing: bool,
-    /// The bindings declared `mut`, one set per lexical scope, kept in step with `moved_vars`.
-    /// Every other binding is read-only.
-    pub(crate) mutable_vars: Vec<Rc<HashSet<String>>>,
+    /// The variables that the current function declares `mut`, by variable ID. The checker
+    /// refuses a change to any other variable.
+    pub(crate) mutable_vars: Rc<HashSet<LocalId>>,
     /// The names that a `match` on a reference bound to a part of the value behind it, one set
     /// per lexical scope, kept in step with `moved_vars`. They do not own their values.
     pub(crate) bound_behind_ref: Vec<Rc<HashSet<String>>>,
@@ -395,7 +395,7 @@ impl Default for BorrowCx {
             moved_vars: vec![Rc::default()],
             moved_without_a_drop_note: HashSet::new(),
             scrutinee_binds_nothing: false,
-            mutable_vars: vec![Rc::default()],
+            mutable_vars: Rc::default(),
             bound_behind_ref: vec![Rc::default()],
             ref_provenance: vec![HashMap::new()],
             store_targets: vec![HashMap::new()],

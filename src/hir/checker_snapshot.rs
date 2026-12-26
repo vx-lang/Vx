@@ -985,7 +985,7 @@ mod tests {
         c.used_vars.insert(outer_id);
         Rc::make_mut(&mut c.literal_typed_lets[outer]).insert(outer_id);
         Rc::make_mut(&mut c.string_literal_lets[outer]).insert(outer_s, 2);
-        insert_shared(&mut c.borrow.mutable_vars[outer], "outer");
+        Rc::make_mut(&mut c.borrow.mutable_vars).insert(outer_id);
         insert_shared(&mut c.borrow.bound_behind_ref[outer], "outer");
         let outer_local = c.local_of("outer").expect("declared above");
         c.borrow.loop_exits.push(LoopExits {
@@ -1004,7 +1004,10 @@ mod tests {
             a.iter().zip(b).all(|(a, b)| Rc::ptr_eq(a, b))
         }
         assert!(shared(&before.borrow.moved_vars, &c.borrow.moved_vars));
-        assert!(shared(&before.borrow.mutable_vars, &c.borrow.mutable_vars));
+        assert!(Rc::ptr_eq(
+            &before.borrow.mutable_vars,
+            &c.borrow.mutable_vars
+        ));
         assert!(shared(
             &before.borrow.bound_behind_ref,
             &c.borrow.bound_behind_ref
@@ -1056,8 +1059,8 @@ mod tests {
             .is_none());
         assert_eq!(c.text_len(&name("s")), Some(2), "the outer `s` again");
         // It changes a set of the outer scope, which the snapshots keep as it was.
-        insert_shared(&mut c.borrow.mutable_vars[outer], "second");
         let second = c.new_local("second", crate::syntax::LocalKind::Let);
+        Rc::make_mut(&mut c.borrow.mutable_vars).insert(second);
         Rc::make_mut(&mut c.borrow.loop_exits[0].changed_before).insert(second);
         Rc::make_mut(&mut c.scopes[outer]).insert(
             "second".into(),
@@ -1070,7 +1073,7 @@ mod tests {
         c.declared_names.insert("second".into());
         let second_s = insert(&mut c, "s", i32_ty.clone());
         Rc::make_mut(&mut c.string_literal_lets[inner]).insert(second_s, 9);
-        assert!(!before.borrow.mutable_vars[outer].contains("second"));
+        assert!(!before.borrow.mutable_vars.contains(&second));
         assert!(!before.borrow.loop_exits[0].changed_before.contains(&second));
         assert!(!before.scopes[outer].contains_key("second"));
 
@@ -1078,8 +1081,8 @@ mod tests {
         c.restore(after_first);
         assert!(c.scopes[inner].contains_key("first"));
         assert!(!c.scopes[outer].contains_key("second"));
-        assert!(c.borrow.mutable_vars[outer].contains("outer"));
-        assert!(!c.borrow.mutable_vars[outer].contains("second"));
+        assert!(c.borrow.mutable_vars.contains(&outer_id));
+        assert!(!c.borrow.mutable_vars.contains(&second));
         assert!(!c.borrow.loop_exits[0].changed_before.contains(&second));
         assert!(c.borrow.moved_vars[inner].contains("first"));
         assert_eq!(

@@ -1319,7 +1319,6 @@ impl<'a> TypeChecker<'a> {
         self.literal_typed_lets.push(Rc::default());
         self.string_literal_lets.push(Rc::default());
         self.borrow.moved_vars.push(Rc::default());
-        self.borrow.mutable_vars.push(Rc::default());
         self.borrow.bound_behind_ref.push(Rc::default());
         self.borrow
             .ref_provenance
@@ -1362,7 +1361,6 @@ impl<'a> TypeChecker<'a> {
         // call can instantiate and check a generic `Drop::drop` through `check_function`.
         let popped = self.scopes.pop();
         self.borrow.moved_vars.pop();
-        self.borrow.mutable_vars.pop();
         self.borrow.bound_behind_ref.pop();
         self.borrow.ref_provenance.pop();
         self.borrow.current_params.pop();
@@ -1441,11 +1439,6 @@ impl<'a> TypeChecker<'a> {
             self.borrow.moved_vars.len(),
             depth,
             "the moved marks lost step with the scopes"
-        );
-        assert_eq!(
-            self.borrow.mutable_vars.len(),
-            depth,
-            "the `mut` bindings lost step with the scopes"
         );
         assert_eq!(
             self.borrow.bound_behind_ref.len(),
@@ -2232,25 +2225,35 @@ impl<'a> TypeChecker<'a> {
         a
     }
 
-    /// Record whether the binding of `name` now in scope was declared `mut`.
+    /// Record whether the variable `name` now in scope was declared `mut`.
     pub(crate) fn set_mutable(&mut self, name: &str, is_mut: bool) {
-        let Some(scope) = self.scope_of(name) else {
+        let Some(local) = self.local_of(name) else {
             return;
         };
-        if let Some(set) = self.borrow.mutable_vars.get_mut(scope) {
+        if is_mut != self.borrow.mutable_vars.contains(&local) {
+            let set = Rc::make_mut(&mut self.borrow.mutable_vars);
             if is_mut {
-                insert_shared(set, name);
+                set.insert(local);
             } else {
-                remove_shared(set, name);
+                set.remove(&local);
             }
         }
     }
 
-    /// Whether the binding of `name` in scope was declared `mut`. A name with no binding here
+    /// Whether the variable of `name` in scope was declared `mut`. A name with no variable here
     /// is not this check's business, so it answers yes.
     pub(crate) fn is_mutable(&self, name: &str) -> bool {
-        match self.scope_of(name) {
-            Some(scope) => self.borrow.mutable_vars[scope].contains(name),
+        match self.local_of(name) {
+            Some(local) => self.borrow.mutable_vars.contains(&local),
+            None => true,
+        }
+    }
+
+    /// Whether the program declares the variable of the use `id` with `mut`. This finds the
+    /// variable by its ID.
+    pub(crate) fn is_mutable_use(&self, id: &IdentifierExpr) -> bool {
+        match self.local_of_use(id) {
+            Some(local) => self.borrow.mutable_vars.contains(&local),
             None => true,
         }
     }
@@ -3240,7 +3243,7 @@ impl<'a> TypeChecker<'a> {
         let outer_moved = self.borrow.moved_vars.split_off(1);
         // The body's scopes reuse the numbers of the caller's scopes.
         let outer_no_drop_note = std::mem::take(&mut self.borrow.moved_without_a_drop_note);
-        let outer_mutable = self.borrow.mutable_vars.split_off(1);
+        let outer_mutable = std::mem::take(&mut self.borrow.mutable_vars);
         let outer_bound = self.borrow.bound_behind_ref.split_off(1);
         let outer_provenance = self.borrow.ref_provenance.split_off(1);
         let outer_params = self.borrow.current_params.split_off(1);
@@ -3551,7 +3554,7 @@ impl<'a> TypeChecker<'a> {
         self.scopes.extend(outer_scopes);
         self.borrow.moved_vars.extend(outer_moved);
         self.borrow.moved_without_a_drop_note = outer_no_drop_note;
-        self.borrow.mutable_vars.extend(outer_mutable);
+        self.borrow.mutable_vars = outer_mutable;
         self.borrow.bound_behind_ref.extend(outer_bound);
         self.borrow.ref_provenance.extend(outer_provenance);
         self.borrow.current_params.extend(outer_params);

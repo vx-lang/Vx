@@ -3040,7 +3040,7 @@ impl<'a> TypeChecker<'a> {
                 Expr::Identifier(id) => {
                     return through_shared
                         && self.current_param(&id.name).is_some()
-                        && !self.is_mutable(id.name.as_ref());
+                        && !self.is_mutable_use(id);
                 }
                 Expr::MemberAccess(m) => &*m.base,
                 Expr::IndexAccess(i) => &*i.base,
@@ -7608,6 +7608,22 @@ fn main() -> i32 { return f(9); }";
         assert_eq!(type_of(use_of("k", None)), None);
         assert_eq!(checker.local_of_use(&use_of("n", Some(first))), Some(first));
         assert_eq!(checker.local_of_use(&use_of("n", None)), Some(second));
+    }
+
+    /// `let mut n = ..; let n = ..;` in one scope. The hidden `n` stays `mut`, and the name finds
+    /// the later `n`, which is not.
+    #[test]
+    fn a_hidden_variable_keeps_its_mut() {
+        let env = GlobalAstEnv::build(&[]);
+        let mut worker = crate::session::LocalWorkerState::new(std::sync::Arc::new(
+            crate::session::GlobalSession::new(1),
+        ));
+        let (mut checker, first, second, _) = a_checker_with_a_hidden_n(&env, &mut worker);
+        Rc::make_mut(&mut checker.borrow.mutable_vars).insert(first);
+        checker.set_mutable("n", false);
+        assert!(checker.is_mutable_use(&use_of("n", Some(first))));
+        assert!(!checker.is_mutable_use(&use_of("n", Some(second))));
+        assert!(!checker.is_mutable("n"));
     }
 
     /// A use of `n` that holds the local of `m` names a local that no scope declares as `n`.
