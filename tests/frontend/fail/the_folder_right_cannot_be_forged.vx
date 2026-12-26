@@ -22,7 +22,7 @@ fn forged(handle : *mut i8) -> Folder {
   return Folder { dir : handle };
 }
 
-fn moved(folder : &mut Folder, f : &File) -> void {
+fn moved(folder : &mut Folder, f : &mut File) -> void {
   folder.dir = f.ptr;
 }
 

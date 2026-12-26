@@ -82,6 +82,10 @@ lists what to change. Each item shows the Rust form and the Vx form.
 - **A field cannot move out of a value with no name.** Rust accepts `let x = make().a;`. Vx gives
   E4013, because the value drops all of its fields at the end of the statement. Write
   `let m = make();` and then `let x = m.a;`.
+- **A `&` borrow reaches through raw pointer fields.** In Rust, a `*mut T` field read through a
+  `&S` is still a `*mut T`. In Vx it reads as `*const T`, so a `&S` also keeps the memory that the
+  field points to unchanged. Put memory that a method on `&self` changes in a `SharedCell`, the Vx
+  form of `UnsafeCell`. A `*mut SharedCell<T>` field stays `*mut`.
 - **A closure or a task holds the whole variable.** Rust 2021 captures only the fields that a
   closure uses. In Vx, a closure or a task that changes `s.v` holds all of `s`, until the last use
   of the closure or the join of the task. Borrow the field first: `let v = &mut s.v;`.

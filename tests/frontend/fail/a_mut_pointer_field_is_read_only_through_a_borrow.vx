@@ -1,0 +1,116 @@
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not vxc -j 2 %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// A `&` borrow also keeps the memory that the borrowed value points to unchanged. So through a
+// `&` borrow, a field of type `*mut T` reads as `*const T`. Each function below writes through
+// that `*const` pointer (E4006), or gives it where a `*mut` pointer is needed (E3001, E3002).
+//
+// A pointer to memory that is all in a `SharedCell` stays `*mut`, because a `&` borrow lets code
+// change a `SharedCell`. `Mixed` has a field outside its cell, so a pointer to it reads as
+// `*const`. So does a pointer to `Handle`, which has no fields: such a struct can stand for
+// memory that C code owns.
+
+import core::cell;
+import std::vec;
+
+struct Holder {
+  p : *mut i64,
+}
+
+struct Outer {
+  inner : Holder,
+}
+
+fn _the_field(w : &Holder) -> void {
+  let p = w.p;
+  // CHECK: Error[E4006] {{.*}}.vx:[[@LINE+1]]:12: this assigns to memory through `p`, a `*const` pointer
+  unsafe { *p = 7i64; }
+}
+
+fn _a_mut_variable(w : &Holder) -> void {
+  // CHECK: Error[E3001] {{.*}}.vx:[[@LINE+1]]:3: 'p' is declared *mut i64 but its initializer is *const i64
+  let p : *mut i64 = w.p;
+  unsafe { *p = 7i64; }
+}
+
+fn _a_field_of_a_field(w : &Outer) -> void {
+  let p = w.inner.p;
+  // CHECK: Error[E4006] {{.*}}.vx:[[@LINE+1]]:12: this assigns to memory through `p`, a `*const` pointer
+  unsafe { *p = 7i64; }
+}
+
+fn _through_a_dereference(w : &Holder) -> void {
+  let p = (*w).p;
+  // CHECK: Error[E4006] {{.*}}.vx:[[@LINE+1]]:12: this assigns to memory through `p`, a `*const` pointer
+  unsafe { *p = 7i64; }
+}
+
+fn _an_element(w : &Vec<Holder>) -> void {
+  let p = w[0i32].p;
+  // CHECK: Error[E4006] {{.*}}.vx:[[@LINE+1]]:12: this assigns to memory through `p`, a `*const` pointer
+  unsafe { *p = 7i64; }
+}
+
+fn _the_data_of_a_vec(w : &Vec<i64>) -> void {
+  let p = w.data;
+  // CHECK: Error[E4006] {{.*}}.vx:[[@LINE+1]]:12: this assigns to memory through `p`, a `*const` pointer
+  unsafe { *p = 7i64; }
+}
+
+fn _first(w : &Vec<Holder>) -> &Holder {
+  return w.get_ref(0i32);
+}
+
+fn _a_borrow_from_a_call(w : &Vec<Holder>) -> void {
+  let p = _first(w).p;
+  // CHECK: Error[E4006] {{.*}}.vx:[[@LINE+1]]:12: this assigns to memory through `p`, a `*const` pointer
+  unsafe { *p = 7i64; }
+}
+
+struct Many {
+  items : *mut Holder,
+}
+
+fn _an_element_behind_a_pointer(w : &Many) -> void {
+  let p = unsafe { w.items[0].p };
+  // CHECK: Error[E4006] {{.*}}.vx:[[@LINE+1]]:12: this assigns to memory through `p`, a `*const` pointer
+  unsafe { *p = 7i64; }
+}
+
+struct Mixed {
+  cell : SharedCell<i64>,
+  plain : i64,
+}
+
+struct HoldsMixed {
+  p : *mut Mixed,
+}
+
+fn _a_struct_only_partly_in_a_cell(w : &HoldsMixed) -> void {
+  let p = w.p;
+  // CHECK: Error[E4006] {{.*}}.vx:[[@LINE+1]]:17: this assigns to memory through `p`, a `*const` pointer
+  unsafe { (*p).plain = 7i64; }
+}
+
+struct Handle {}
+
+struct HoldsHandle {
+  h : *mut Handle,
+}
+
+fn _a_struct_with_no_fields(w : &HoldsHandle) -> *mut Handle {
+  // CHECK: Error[E3002] {{.*}}.vx:[[@LINE+1]]:3: Type mismatch on return. Expected *mut Handle, got *const Handle
+  return w.h;
+}
+
+impl Holder {
+  fn _a_method(self : &Holder) -> void {
+    let p = self.p;
+    // CHECK: Error[E4006] {{.*}}.vx:[[@LINE+1]]:14: this assigns to memory through `p`, a `*const` pointer
+    unsafe { *p = 7i64; }
+  }
+}
+
+fn main() -> i32 {
+  return 0;
+}

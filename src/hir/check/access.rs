@@ -1004,6 +1004,63 @@ impl<'a> TypeChecker<'a> {
         );
     }
 
+    /// Through a `&` borrow, a `*mut T` field reads as `*const T`, so the borrow also keeps the
+    /// memory that the field points to unchanged. A `T` that is all in a `SharedCell` stays `*mut`,
+    /// and so does a field of a struct that is all in one, such as the value of a `SharedCell`.
+    fn a_field_read_through_a_borrow(&self, obj: &Expr, obj_ty: &Type, field: Type) -> Type {
+        let holder = match obj_ty {
+            Type::Borrow { inner, .. } => inner.as_ref(),
+            ty => ty,
+        };
+        match field {
+            Type::Pointer(to, space, true)
+                if !self.all_in_a_shared_cell(&to, 0)
+                    && !self.all_in_a_shared_cell(holder, 0)
+                    && self.behind_a_shared_borrow(obj, obj_ty) =>
+            {
+                Type::Pointer(to, space, false)
+            }
+            field => field,
+        }
+    }
+
+    /// Whether all of a value of type `ty` is in a `SharedCell`, as for `SharedCell<i64>` and
+    /// `AtomicI64`. A `&` borrow already lets code change that memory, so the pointer stays `*mut`.
+    fn all_in_a_shared_cell(&self, ty: &Type, depth: usize) -> bool {
+        assert!(depth < 64, "all_in_a_shared_cell: {ty:?} nests too deep");
+        let (base, args): (&Type, &[Type]) = match ty {
+            Type::GenericInstance(base, args) => (base, args),
+            _ => (ty, &[]),
+        };
+        if matches!(base, Type::Struct(name, _) if name.rsplit("::").next() == Some("SharedCell")) {
+            return true;
+        }
+        let Some((generics, fields)) = self.struct_fields_of(ty) else {
+            return false;
+        };
+        let mapping: std::collections::HashMap<crate::symbol::Symbol, Type> =
+            generics.into_iter().zip(args.iter().cloned()).collect();
+        !fields.is_empty()
+            && fields
+                .iter()
+                .all(|(_, f)| self.all_in_a_shared_cell(&f.substitute(&mapping), depth + 1))
+    }
+
+    /// Whether the place `e`, of type `ty`, is reached through a `&` borrow, as `w`, `w.inner`,
+    /// `(*w).inner` and `w[i]` are for `w : &T`.
+    fn behind_a_shared_borrow(&self, e: &Expr, ty: &Type) -> bool {
+        if matches!(ty, Type::Borrow { is_mut: false, .. }) {
+            return true;
+        }
+        let base = match e {
+            Expr::MemberAccess(m) => &m.base,
+            Expr::IndexAccess(i) => &i.base,
+            Expr::Dereference(d) => &d.expr,
+            _ => return false,
+        };
+        self.behind_a_shared_borrow(base, &self.check_expr_type_probe(base))
+    }
+
     /// `p.a` read by value: when its value has something to drop, it is moved out of `p`, as in
     /// Rust, so it is not dropped twice. `p.b` stays usable; `p.a`, and `p` as a whole, do
     /// not. Moving a field out through a reference, or out of a value whose type has its own
@@ -1313,7 +1370,8 @@ impl<'a> TypeChecker<'a> {
                                     if let Some(field) = self.linked_field(&base_ty, member) {
                                         self.check_linked_field_read(&field, &ma_span);
                                     }
-                                    return f_type.substitute(&mapping);
+                                    let field = f_type.substitute(&mapping);
+                                    return self.a_field_read_through_a_borrow(obj, &obj_ty, field);
                                 }
                             }
                             self.errors
@@ -1328,7 +1386,8 @@ impl<'a> TypeChecker<'a> {
                     for (f_name, f_type) in &decl.fields {
                         if f_name == member {
                             self.check_field_read(&decl, member, &ma_span);
-                            return f_type.substitute(&mapping);
+                            let field = f_type.substitute(&mapping);
+                            return self.a_field_read_through_a_borrow(obj, &obj_ty, field);
                         }
                     }
                     self.errors.push(format!(
