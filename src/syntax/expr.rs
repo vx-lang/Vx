@@ -398,6 +398,16 @@ impl FunctionCallExpr {
         }
     }
 
+    /// The callee as a use of a variable: the name, and the local that the call holds when it
+    /// calls a local.
+    pub fn callee(&self) -> IdentifierExpr {
+        IdentifierExpr {
+            local: self.local,
+            name: self.name.clone(),
+            span: self.span,
+        }
+    }
+
     /// A call that the compiler writes, not the program.
     pub fn by_the_compiler(name: Symbol, args: Vec<Expr>, span: Span) -> Self {
         Self {
