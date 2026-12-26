@@ -15,6 +15,7 @@
 // `bumpalo` do. A value can hold references to other values, so a read follows a pointer, with
 // no index check. Each reference keeps the arena borrowed. So the checker refuses `clear`, a move
 // or a drop of the arena while a reference from it is still in use.
+import core::cell;
 import core::option;
 import core::ptr;
 import std::alloc;
@@ -109,8 +110,8 @@ impl<T> Arena<T> {
   }
 }
 
-/// The state of a `RefArena<T>`. It is on the heap, so that `alloc` can change it through a
-/// shared reference.
+/// The state of a `RefArena<T>`. It is on the heap, in a `SharedCell`, so that `alloc` can change it
+/// through a shared reference.
 struct RefArenaState<T> {
   // The next free place in the chunk in use, and the end of that chunk.
   next : *mut T,
@@ -131,7 +132,7 @@ struct RefArenaState<T> {
 /// `alloc` changes the arena through a shared reference, so the arena is not `Sync`: each task
 /// needs an arena of its own.
 pub struct RefArena<T> {
-  state : *mut RefArenaState<T>,
+  state : *mut SharedCell<RefArenaState<T>>,
 }
 
 /// The number of values in chunk `k`: 256 in the first one, twice as many in each next one, and at
@@ -162,17 +163,17 @@ fn ref_arena_next_chunk<T>(s : *mut RefArenaState<T>) -> void {
 impl<T : Copy> RefArena<T> {
   /// An empty arena. It allocates its first chunk at the first `alloc`.
   pub fn new() -> RefArena<T> {
-    let p : *mut RefArenaState<T> = alloc(sizeof<RefArenaState<T>>(), 16);
+    let p : *mut SharedCell<RefArenaState<T>> = alloc(sizeof<SharedCell<RefArenaState<T>>>(), 16);
     if is_null_mut(p) {
       panic("RefArena: out of memory");
     }
     unsafe {
-      write(p, RefArenaState<T> {
+      write(p, SharedCell<RefArenaState<T>>::new(RefArenaState<T> {
         next : null_mut(),
         end : null_mut(),
         chunks : Vec<*mut T>::new(),
         chunk : -1
-      });
+      }));
     }
     return RefArena<T> { state : p };
   }
@@ -180,7 +181,7 @@ impl<T : Copy> RefArena<T> {
   /// Puts `value` in the arena and gives a reference to it. The reference keeps the arena
   /// borrowed while it is in use.
   pub fn alloc(self : &RefArena<T>, value : T) -> &T {
-    let s = self.state;
+    let s = unsafe { (*self.state).get() };
     unsafe {
       // A value of zero bytes needs no place. Each one gets the same aligned address.
       if sizeof<T>() == 0 {
@@ -199,7 +200,7 @@ impl<T : Copy> RefArena<T> {
   /// Makes the arena empty. It keeps the chunks for the next values. A reference from the arena
   /// must not be in use, so the checker refuses `clear` while one is.
   pub fn clear(self : &mut RefArena<T>) -> void {
-    let s = self.state;
+    let s = unsafe { (*self.state).get() };
     unsafe { (*s).chunk = -1; (*s).next = null_mut(); (*s).end = null_mut(); }
   }
 }
@@ -207,7 +208,7 @@ impl<T : Copy> RefArena<T> {
 impl<T> Drop for RefArena<T> {
   /// Frees each chunk and the state. `T` is `Copy`, so no value needs a drop.
   fn drop(self : &mut RefArena<T>) -> void {
-    let s = self.state;
+    let s = unsafe { (*self.state).get() };
     unsafe {
       if sizeof<T>() > 0 {
         for k in 0..(*s).chunks.len() {
@@ -217,7 +218,7 @@ impl<T> Drop for RefArena<T> {
       }
       let state : RefArenaState<T> = read(s as *const RefArenaState<T>);
       drop(state);
-      let p : *mut i8 = s;
+      let p : *mut i8 = self.state;
       dealloc(p, 16);
     }
   }

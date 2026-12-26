@@ -78,7 +78,7 @@ Arc<T> {
 
   /// The shared value.
   pub fn get(self : &Arc<T>) -> &T {
-    let value : *mut T = core_arc_value(self.count);
+    let value : *const T = core_arc_value<T>(self.count);
     return unsafe { &*value };
   }
 
