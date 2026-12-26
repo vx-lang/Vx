@@ -1265,6 +1265,18 @@ fn payload_free_enum_fields_retain_scalar_metadata() {
     );
 }
 
+#[rstest::rstest]
+#[case::without_payload("enum Color { Red, Blue }", 4)]
+#[case::with_payload("enum Color { Red, Blue(i64) }", 16)]
+fn sizeof_an_enum_is_its_stored_size(#[case] declaration: &str, #[case] size: u64) {
+    let (ok, worker) = lower_with_registry(
+        &format!("{declaration} fn size() -> i64 {{ return sizeof<Color>(); }}"),
+        "size",
+    );
+    assert!(ok);
+    assert_eq!(op_imm(&worker, Opcode::Const), Some(size));
+}
+
 #[test]
 fn enum_layouts_canonicalize_nominal_spellings() {
     let (ok, worker) = lower_with_registry(
