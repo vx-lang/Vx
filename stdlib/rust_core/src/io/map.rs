@@ -19,7 +19,7 @@ use super::{vx_file_store_error, VX_FILE_STATUS_INVALID_ARGUMENT, VX_FILE_STATUS
 /// `native_code` must be non-null, aligned and writable.
 #[no_mangle]
 pub unsafe extern "C" fn vx_file_try_map(
-    file: *mut std::ffi::c_void,
+    file: *const std::ffi::c_void,
     base: *mut *mut u8,
     len: *mut i64,
     native_code: *mut i32,

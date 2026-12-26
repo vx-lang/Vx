@@ -58,7 +58,7 @@ extern {
   pub fn vx_folder_open(c_path : *const i8, folder : *mut *mut i8, native_code : *mut i32) -> i32;
   /// The Rust core behind `Folder::open_file` and `Folder::open_folder`. 13 means that the name
   /// does not name a file inside the folder.
-  pub fn vx_folder_open_file(folder : *mut i8, c_name : *const i8, want_folder : i32,
+  pub fn vx_folder_open_file(folder : *const i8, c_name : *const i8, want_folder : i32,
     out : *mut *mut i8, native_code : *mut i32) -> i32;
   /// The Rust core behind `File::seek`.
   pub fn vx_file_seek(ptr : *mut i8, offset : i64, whence : i32) -> i64;
@@ -66,7 +66,7 @@ extern {
   pub fn vx_file_drop(ptr : *mut i8) -> void;
   /// The Rust core behind `File::map`: 0 with the address in `*base` and the size in `*len`, or
   /// the category of the error and the error number of the system.
-  fn vx_file_try_map(ptr : *mut i8, base : *mut *mut u8, len : *mut i64,
+  fn vx_file_try_map(ptr : *const i8, base : *mut *mut u8, len : *mut i64,
     native_code : *mut i32) -> i32;
   /// The Rust core behind dropping a `Mapping`.
   fn vx_file_unmap(base : *mut u8, len : i64) -> void;
