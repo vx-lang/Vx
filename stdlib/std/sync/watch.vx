@@ -13,6 +13,7 @@
 // A `send` and a read of the value take the lock of the channel, so a read never sees half of a
 // `send`.
 //===----------------------------------------------------------------------===//
+import core::cell;
 import core::clone;
 import core::marker;
 import core::mem;
@@ -36,7 +37,7 @@ const WATCH_WORDS : i64 = 13;
 /// The end of a watch channel that sends. A watch channel has one.
 pub struct WatchSender<T> {
   words : *mut AtomicI64,
-  data : *mut T,
+  data : *mut SharedCell<T>,
   // The line that made the channel, for the deadlock report.
   made : Location,
 }
@@ -44,7 +45,7 @@ pub struct WatchSender<T> {
 /// An end of a watch channel that receives. Clone it to watch the value in many tasks.
 pub struct WatchReceiver<T> {
   words : *mut AtomicI64,
-  data : *mut T,
+  data : *mut SharedCell<T>,
   made : Location,
   // The version of the value that this receiver saw last, in a word of its own.
   seen : *mut AtomicI64,
@@ -61,18 +62,19 @@ impl<T> ReceiverOfAChannel for WatchReceiver<T> {}
 /// a `send`. Each receiver gets a clone of the value, so `T` must be `Clone`.
 pub fn watch<T : Send + Owned + Clone>(v : T, at : Caller) -> (WatchSender<T>, WatchReceiver<T>) {
   let words : *mut AtomicI64 = alloc(WATCH_WORDS * 8, 8);
-  let data : *mut T = alloc(sizeof<T>(), heap_align<T>());
+  let data : *mut SharedCell<T> = alloc(sizeof<SharedCell<T>>(), heap_align<SharedCell<T>>());
   if is_null_mut(words) || is_null_mut(data) {
     panic("watch: out of memory");
   }
   for i in 0..WATCH_WORDS {
     unsafe { words[i] = AtomicI64::new(0); }
   }
+  let place = slot_at(data, 0);
   unsafe {
     words[SENDERS] = AtomicI64::new(1);
     words[RECEIVER] = AtomicI64::new(1);
     words[ENDS] = AtomicI64::new(2);
-    data[0] = v;
+    place[0] = v;
   }
   return (
     WatchSender<T> {
@@ -90,9 +92,10 @@ pub fn watch<T : Send + Owned + Clone>(v : T, at : Caller) -> (WatchSender<T>, W
 }
 
 /// A clone of the value, and its version.
-fn watch_read<T : Clone>(words : *mut AtomicI64, data : *mut T) -> (T, i64) {
+fn watch_read<T : Clone>(words : *mut AtomicI64, data : *mut SharedCell<T>) -> (T, i64) {
   lock_channel(words, WATCH_LOCK);
-  let shared : &T = unsafe { &data[0] };
+  let place = slot_at(data, 0);
+  let shared : &T = unsafe { &place[0] };
   let value = shared.clone();
   let version = word(words, WATCH_VERSION).load(AtomicOrdering::SeqCst);
   unlock_channel(words, WATCH_LOCK);
@@ -100,7 +103,7 @@ fn watch_read<T : Clone>(words : *mut AtomicI64, data : *mut T) -> (T, i64) {
 }
 
 /// One end is dropped. The last one drops the value, and frees the channel.
-fn watch_release<T>(words : *mut AtomicI64, data : *mut T) -> void {
+fn watch_release<T>(words : *mut AtomicI64, data : *mut SharedCell<T>) -> void {
   if word(words, ENDS).fetch_sub(1, AtomicOrdering::SeqCst) != 1 {
     return;
   }
@@ -109,7 +112,7 @@ fn watch_release<T>(words : *mut AtomicI64, data : *mut T) -> void {
   drop(value);
   let w : *mut i8 = words;
   let d : *mut i8 = data;
-  unsafe { dealloc(w, 8); dealloc(d, heap_align<T>()); }
+  unsafe { dealloc(w, 8); dealloc(d, heap_align<SharedCell<T>>()); }
 }
 
 impl<T : Clone>
@@ -128,7 +131,8 @@ WatchSender<T> {
     let data = self.data;
     lock_channel(words, WATCH_LOCK);
     let old : T = unsafe { take_slot(data, 0) };
-    unsafe { data[0] = v; }
+    let place = slot_at(data, 0);
+    unsafe { place[0] = v; }
     word(words, WATCH_VERSION).fetch_add(1, AtomicOrdering::SeqCst);
     unlock_channel(words, WATCH_LOCK);
     drop(old);

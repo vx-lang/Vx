@@ -36,6 +36,16 @@ impl<T> SharedCell<T> {
     return (&self.v) as *const T as *mut T;
   }
 
+  /// A pointer to the value of the cell at `cell`, with no borrow of the cell. Use it for a cell
+  /// that holds no value yet, such as an empty slot of a buffer. A write through it needs
+  /// `unsafe`.
+  pub fn raw_get(cell : *const SharedCell<T>) -> *mut T {
+    // The value is the only field of the cell, so it is at the address of the cell.
+    let bytes : *const i8 = cell;
+    let value : *const T = bytes;
+    return value as *mut T;
+  }
+
   /// The value, through a `&mut`, which rules out any other access at the same time.
   pub fn get_mut(self : &mut SharedCell<T>) -> &mut T {
     return &mut self.v;

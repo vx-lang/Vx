@@ -21,6 +21,7 @@
 // guards the set of receivers: `subscribe`, and the clone and the drop of a receiver, take it.
 // So the count of each value is the receivers that will read it.
 //===----------------------------------------------------------------------===//
+import core::cell;
 import core::clone;
 import core::marker;
 import core::mem;
@@ -43,7 +44,7 @@ const BROADCAST_SLOTS : i64 = 12;
 /// The end of a broadcast channel that sends. Clone it to send from many tasks.
 pub struct BroadcastSender<T> {
   words : *mut AtomicI64,
-  data : *mut T,
+  data : *mut SharedCell<T>,
   cap : i64,
   // The line that made the channel, for the deadlock report.
   made : Location,
@@ -53,7 +54,7 @@ pub struct BroadcastSender<T> {
 /// it was made.
 pub struct BroadcastReceiver<T> {
   words : *mut AtomicI64,
-  data : *mut T,
+  data : *mut SharedCell<T>,
   cap : i64,
   made : Location,
   // The number of the next value that this receiver reads, in a word of its own.
@@ -73,7 +74,7 @@ pub fn broadcast<T : Send + Owned + Clone>(n : i64, at : Caller) -> (BroadcastSe
   assert(n >= 1, "broadcast: the room must be at least 1");
   let size = BROADCAST_SLOTS + 2 * n;
   let words : *mut AtomicI64 = alloc(size * 8, 8);
-  let data : *mut T = alloc(n * sizeof<T>(), heap_align<T>());
+  let data : *mut SharedCell<T> = alloc(n * sizeof<SharedCell<T>>(), heap_align<SharedCell<T>>());
   if is_null_mut(words) || is_null_mut(data) {
     panic("broadcast: out of memory");
   }
@@ -116,7 +117,7 @@ fn broadcast_readers(words : *mut AtomicI64, i : i64) -> &AtomicI64 {
 }
 
 /// The value `k` was read for the last time. Drop it, and free its slot for the next `send`.
-fn broadcast_free<T>(words : *mut AtomicI64, data : *mut T, cap : i64, k : i64) -> void {
+fn broadcast_free<T>(words : *mut AtomicI64, data : *mut SharedCell<T>, cap : i64, k : i64) -> void {
   let old : T = unsafe { take_slot(data, k % cap) };
   drop(old);
   broadcast_turn(words, k % cap).store(2 * (k + cap), AtomicOrdering::Release);
@@ -125,7 +126,7 @@ fn broadcast_free<T>(words : *mut AtomicI64, data : *mut T, cap : i64, k : i64) 
 
 /// One end is dropped. The last one drops the values that a receiver did not read, and frees the
 /// channel.
-fn broadcast_release<T>(words : *mut AtomicI64, data : *mut T, cap : i64) -> void {
+fn broadcast_release<T>(words : *mut AtomicI64, data : *mut SharedCell<T>, cap : i64) -> void {
   if word(words, ENDS).fetch_sub(1, AtomicOrdering::SeqCst) != 1 {
     return;
   }
@@ -138,7 +139,7 @@ fn broadcast_release<T>(words : *mut AtomicI64, data : *mut T, cap : i64) -> voi
   }
   let w : *mut i8 = words;
   let d : *mut i8 = data;
-  unsafe { dealloc(w, 8); dealloc(d, heap_align<T>()); }
+  unsafe { dealloc(w, 8); dealloc(d, heap_align<SharedCell<T>>()); }
 }
 
 impl<T : Clone>
@@ -179,7 +180,8 @@ BroadcastSender<T> {
       let i = k % self.cap;
       if broadcast_turn(words, i).load(AtomicOrdering::Acquire) == 2 * k {
         let data = self.data;
-        unsafe { data[i] = v; }
+        let place = slot_at(data, i);
+        unsafe { place[0] = v; }
         broadcast_readers(words, i).store(receivers, AtomicOrdering::SeqCst);
         word(words, SENDS).store(k + 1, AtomicOrdering::SeqCst);
         broadcast_turn(words, i).store(2 * k + 1, AtomicOrdering::Release);
@@ -289,7 +291,8 @@ BroadcastReceiver<T> {
       notify(words);
       return Result<T, TryRecvError>::Ok(value);
     }
-    let shared : &T = unsafe { &data[i] };
+    let place = slot_at(data, i);
+    let shared : &T = unsafe { &place[0] };
     let value = shared.clone();
     if readers.fetch_sub(1, AtomicOrdering::AcqRel) == 1 {
       broadcast_free<T>(words, data, self.cap, k);

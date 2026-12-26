@@ -15,6 +15,7 @@
 //
 // The word `RECEIVER` of the channel counts the `WorkReceiver`s that are not dropped.
 //===----------------------------------------------------------------------===//
+import core::cell;
 import core::clone;
 import core::marker;
 import core::mem;
@@ -31,7 +32,7 @@ import std::time;
 /// one `WorkReceiver`.
 pub struct WorkReceiver<T> {
   words : *mut AtomicI64,
-  data : *mut T,
+  data : *mut SharedCell<T>,
   cap : i64,
   // The line that made the work queue, for the deadlock report.
   made : Location,
