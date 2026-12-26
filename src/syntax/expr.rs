@@ -536,10 +536,17 @@ pub struct IndexAccessExpr {
     pub base: Box<Expr>,
     pub index: Box<Expr>,
     pub span: Span,
+    pub proved_in_range: bool,
 }
 impl IndexAccessExpr {
     pub fn new(base: Box<Expr>, index: Box<Expr>, span: Span) -> Self {
-        Self { base, index, span }
+        let proved_in_range: bool = false;
+        Self {
+            base,
+            index,
+            span,
+            proved_in_range,
+        }
     }
 }
 
@@ -2315,6 +2322,7 @@ impl Expr {
                 base: Box::new(e.base.substitute(mapping)),
                 index: Box::new(e.index.substitute(mapping)),
                 span: e.span,
+                proved_in_range: e.proved_in_range,
             }),
             Expr::MethodCall(e) => {
                 let substituted_type_args = e

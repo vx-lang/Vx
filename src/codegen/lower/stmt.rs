@@ -1217,8 +1217,11 @@ impl<'c> LowerToMelior<'c> for AssignStmt {
             base,
             index: _,
             span: _,
+            ..
         }) = lhs
         {
+            let checked = gen.bounds_checks
+                && matches!(lhs, Expr::IndexAccess(ix) if super::expr::index_chain_proved(ix));
             let place = match element_place {
                 Some((base_val, base_ty, indices)) => Some((base_val, base_ty, indices, block)),
                 None => {
@@ -1231,6 +1234,10 @@ impl<'c> LowerToMelior<'c> for AssignStmt {
                                 _ => unreachable!(),
                             },
                             span: Span::default(),
+                            proved_in_range: match lhs {
+                                Expr::IndexAccess(i) => i.proved_in_range,
+                                _ => false,
+                            },
                         }),
                         block,
                     )
@@ -1290,6 +1297,12 @@ impl<'c> LowerToMelior<'c> for AssignStmt {
                         store_builder = store_builder
                             .add_attributes(&super::across::lane_element_attrs(gen, ix))
                             .add_attributes(&super::across::lane_own_attrs(gen, ix));
+                    }
+                    if checked {
+                        store_builder = store_builder.add_attributes(&[(
+                            Identifier::new(gen.context, "vx.bounds_checked"),
+                            melior::ir::attribute::Attribute::unit(gen.context),
+                        )]);
                     }
 
                     for idx in indices {
@@ -1601,6 +1614,8 @@ impl<'c> LowerToMelior<'c> for CompoundAssignStmt {
             return assign.lower(gen, block);
         }
         // Keep the array and calculated indices for both the read and the write.
+        let bounds_checked = gen.bounds_checks
+            && matches!(lhs, Expr::IndexAccess(ix) if super::expr::index_chain_proved(ix));
         let indexed_place = if matches!(lhs, Expr::IndexAccess(_)) {
             Some(gen.flatten_indices(lhs, block).ok_or_else(|| {
                 LowerError::from(
@@ -1625,10 +1640,16 @@ impl<'c> LowerToMelior<'c> for CompoundAssignStmt {
             let ty = memref.element();
             let mut operands = vec![*base];
             operands.extend(indices.iter().copied());
-            let load = OperationBuilder::new("memref.load", gen.loc())
+            let mut load_builder = OperationBuilder::new("memref.load", gen.loc())
                 .add_operands(&operands)
-                .add_results(&[ty])
-                .build()?;
+                .add_results(&[ty]);
+            if bounds_checked {
+                load_builder = load_builder.add_attributes(&[(
+                    Identifier::new(gen.context, "vx.bounds_checked"),
+                    melior::ir::attribute::Attribute::unit(gen.context),
+                )]);
+            }
+            let load = load_builder.build()?;
             (block.append_operation(load).result(0)?.into(), ty, *block)
         } else {
             gen.generate_expr(lhs, block)?
@@ -1695,9 +1716,15 @@ impl<'c> LowerToMelior<'c> for CompoundAssignStmt {
         } else if let Some((base, _, indices, _)) = indexed_place {
             let mut operands = vec![result_val, base];
             operands.extend(indices);
-            let store = OperationBuilder::new("memref.store", gen.loc())
-                .add_operands(&operands)
-                .build()?;
+            let mut store_builder =
+                OperationBuilder::new("memref.store", gen.loc()).add_operands(&operands);
+            if bounds_checked {
+                store_builder = store_builder.add_attributes(&[(
+                    Identifier::new(gen.context, "vx.bounds_checked"),
+                    melior::ir::attribute::Attribute::unit(gen.context),
+                )]);
+            }
+            let store = store_builder.build()?;
             block.append_operation(store);
             return Ok(Some(block));
         }

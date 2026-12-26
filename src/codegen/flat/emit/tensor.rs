@@ -1249,7 +1249,7 @@ impl FnEmit<'_> {
         idx: usize,
         ins: &HirInstruction,
     ) -> Lowered<()> {
-        let (base, ic, memty) = self
+        let (base, ic, memty, _) = self
             .place_of
             .get(ins.operand1.0 as usize)
             .cloned()
@@ -1342,18 +1342,23 @@ impl FnEmit<'_> {
         let ic = format!("%ic{idx}");
         self.body += &format!("  {ic} = {icast} {iname} : {imt} to index\n");
 
+        let checked =
+            self.ctx.bounds_checks && ins.imm & crate::bytecode::TENSOR_BOUNDS_CHECKED != 0;
         if let Some(e) = elem_of_gid(result_gid) {
             // Scalar element: a value read or a store place (works on a contiguous or a
             // strided-row base — `memref.load`/`store` handle both).
             if ins.imm & 1 == 1 {
-                self.place_of[idx] = Some((base, ic, base_memty));
+                self.place_of[idx] = Some((base, ic, base_memty, checked));
             } else {
                 let n = format!("%v{idx}");
-                let own = lane_own_attrs(ins.imm);
-                let attrs = if own.is_empty() {
+                let mut attrs = lane_own_attrs(ins.imm);
+                if checked {
+                    attrs.push("vx.bounds_checked".to_string());
+                }
+                let attrs = if attrs.is_empty() {
                     String::new()
                 } else {
-                    format!(" {{{}}}", own.join(", "))
+                    format!(" {{{}}}", attrs.join(", "))
                 };
                 self.body += &format!("  {n} = memref.load {base}[{ic}]{attrs} : {base_memty}\n");
                 self.names[idx] = n;
@@ -1363,12 +1368,14 @@ impl FnEmit<'_> {
             // Row sub-view: reinterpret the contiguous base as the row at flat offset
             // `index * product(row dims)`, with row-major strides over the remaining dims.
             self.mark_view(idx, ins.operand1.0 as usize, row_step_bytes(&base_memty));
-            self.check_row_index(idx, &base, &base_memty, &ic);
+            if !checked {
+                self.check_row_index(idx, &base, &base_memty, &ic);
+            }
             // A row of a row: the base is already a strided view, so its own offset, sizes and
             // strides come back through `memref.extract_strided_metadata`, and the next row is
             // that offset plus the index times the leading stride.
             if base_memty.layout().is_some() {
-                return self.strided_row(idx, &base, &base_memty, &ic);
+                return self.strided_row(idx, &base, &base_memty, &ic, checked);
             }
             let (elem, shape) = self
                 .ctx
@@ -1381,7 +1388,7 @@ impl FnEmit<'_> {
             // times the row's element count. A static position stays a literal in the type.
             if shape.iter().any(|d| d == DYN_DIM) {
                 let shape = shape.clone();
-                return self.dynamic_row(idx, &base, &base_memty, &ic, et, &shape);
+                return self.dynamic_row(idx, &base, &base_memty, &ic, et, &shape, checked);
             }
             let dims: Vec<i64> = shape
                 .iter()
@@ -1410,8 +1417,9 @@ impl FnEmit<'_> {
                 .strided(strides.iter().copied().map(Some).collect(), None)
                 .in_space(self.shared_space_of(&base_memty));
             let n = format!("%v{idx}");
+            let checked_attr = if checked { " {vx.bounds_checked}" } else { "" };
             self.body += &format!(
-                "  {n} = memref.reinterpret_cast {base} to offset: [{off}], sizes: [{sizes_s}], strides: [{strides_s}] : {base_memty} to {result_ty}\n"
+                "  {n} = memref.reinterpret_cast {base} to offset: [{off}], sizes: [{sizes_s}], strides: [{strides_s}]{checked_attr} : {base_memty} to {result_ty}\n"
             );
             self.names[idx] = n;
             self.mem_of[idx] = Some(result_ty);
@@ -1456,7 +1464,9 @@ impl FnEmit<'_> {
             .get(&result_gid)
             .and_then(|(_, shape)| shape.first().cloned())
             .ok_or(crate::emitter_gap!())?;
-        if ins.imm == 1 {
+        let checked =
+            self.ctx.bounds_checks && ins.imm & crate::bytecode::TENSOR_BOUNDS_CHECKED != 0;
+        if ins.imm & 1 != 0 {
             let count = self.pending_args.pop().ok_or(crate::emitter_gap!())?;
             let ce = self.elem_at(count).ok_or(crate::emitter_gap!())?;
             let ct = mlir_scalar(&ce).ok_or(crate::emitter_gap!())?;
@@ -1511,7 +1521,9 @@ impl FnEmit<'_> {
             .clone();
         let ic = format!("%ic{idx}");
         self.body += &format!("  {ic} = {icast} {start} : {imt} to index\n");
-        self.check_range(idx, &base, &base_memty, &ic, &rows);
+        if !checked {
+            self.check_range(idx, &base, &base_memty, &ic, &rows);
+        }
         let row_stride = match strides[0] {
             None => value(None, 2 + rank),
             Some(s) => {
@@ -1546,8 +1558,9 @@ impl FnEmit<'_> {
             .strided(strides, None)
             .in_space(space);
         let n = format!("%v{idx}");
+        let checked_attr = if checked { " {vx.bounds_checked}" } else { "" };
         self.body += &format!(
-            "  {n} = memref.reinterpret_cast {base} to offset: [{off}], sizes: [{}], strides: [{}] : {base_memty} to {result_ty}\n",
+            "  {n} = memref.reinterpret_cast {base} to offset: [{off}], sizes: [{}], strides: [{}]{checked_attr} : {base_memty} to {result_ty}\n",
             sizes.join(", "),
             stride_values.join(", ")
         );
@@ -1568,6 +1581,7 @@ impl FnEmit<'_> {
         ic: &str,
         et: ScalarTy,
         shape: &[String],
+        checked: bool,
     ) -> Lowered<()> {
         // Sizes: a literal stays one; a `?` is `memref.dim` of the base at that position, which
         // is one deeper than in the row (the outermost dimension is the one being indexed).
@@ -1599,8 +1613,9 @@ impl FnEmit<'_> {
         let result_ty = MemrefTy::new(sizes.iter().map(in_type).collect(), et)
             .strided(strides.iter().map(in_type).collect(), None);
         let n = format!("%v{idx}");
+        let checked_attr = if checked { " {vx.bounds_checked}" } else { "" };
         self.body += &format!(
-            "  {n} = memref.reinterpret_cast {base} to offset: [{off}], sizes: [{}], strides: [{}] : {base_memty} to {result_ty}\n",
+            "  {n} = memref.reinterpret_cast {base} to offset: [{off}], sizes: [{}], strides: [{}]{checked_attr} : {base_memty} to {result_ty}\n",
             sizes.join(", "),
             strides.join(", ")
         );
@@ -1619,6 +1634,7 @@ impl FnEmit<'_> {
         base: &str,
         base_memty: &MemrefTy,
         ic: &str,
+        checked: bool,
     ) -> Lowered<()> {
         let dims = base_memty.dims();
         let strides = &base_memty.layout().ok_or(crate::emitter_gap!())?.strides;
@@ -1650,8 +1666,9 @@ impl FnEmit<'_> {
             .strided(strides[1..].to_vec(), None)
             .in_space(meta_ty.space());
         let n = format!("%v{idx}");
+        let checked_attr = if checked { " {vx.bounds_checked}" } else { "" };
         self.body += &format!(
-            "  {n} = memref.reinterpret_cast {buf} to offset: [{new_off}], sizes: [{}], strides: [{}] : {meta_ty} to {result_ty}\n",
+            "  {n} = memref.reinterpret_cast {buf} to offset: [{new_off}], sizes: [{}], strides: [{}]{checked_attr} : {meta_ty} to {result_ty}\n",
             size_ops.join(", "),
             stride_ops.join(", ")
         );
@@ -1822,7 +1839,7 @@ impl FnEmit<'_> {
     // `TensorIndex`) → `memref.store`; a row/sub-view place (an `imm = 0` `TensorIndex`, a row
     // memref in `mem_of`) takes an elementwise vector value → `vector.store`.
     pub(crate) fn op_tensor_store(&mut self, idx: usize, ins: &HirInstruction) -> Lowered<()> {
-        if let Some((base, ic, memty)) = self
+        if let Some((base, ic, memty, checked)) = self
             .place_of
             .get(ins.operand1.0 as usize)
             .ok_or(crate::emitter_gap!())?
@@ -1871,6 +1888,9 @@ impl FnEmit<'_> {
                 _ => Vec::new(),
             };
             attrs.extend(lane_own_attrs(ins.imm));
+            if checked {
+                attrs.push("vx.bounds_checked".to_string());
+            }
             let lane = if attrs.is_empty() {
                 String::new()
             } else {

@@ -1519,6 +1519,78 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// The dimensions of the tensor that `ty` is, looking through the wrappers that indexing
+    /// strips before it reaches the tensor.
+    fn tensor_dims_for_index(ty: &Type) -> Option<&[crate::syntax::types::Dim]> {
+        match ty {
+            Type::Tensor(_, dims, _) => Some(dims),
+            Type::Borrow { inner, .. }
+            | Type::Pinned(inner, _)
+            | Type::Ref(inner, _)
+            | Type::Distinct(inner)
+            | Type::DisjointRanges(inner) => Self::tensor_dims_for_index(inner),
+            _ => None,
+        }
+    }
+
+    /// Whether the prover can show that `range`, indexing a tensor whose first dimension is
+    /// `dims`, satisfies `0 <= start <= end <= extent`. This runs before the range check adds
+    /// the facts that the check assumes hold, so it sees only facts proved earlier.
+    fn prove_tensor_range_in_bounds(
+        &mut self,
+        dims: &[crate::syntax::types::Dim],
+        idx: &Expr,
+    ) -> bool {
+        let Expr::Range(range) = idx else {
+            return false;
+        };
+        let extent_expr = dims.first().and_then(|d| d.as_static());
+        let read: Vec<&Expr> = extent_expr
+            .into_iter()
+            .chain([&*range.start, &*range.end])
+            .collect();
+        let env = self.consteval_values_for_all(&read);
+        let Some(Value::Int(extent)) = extent_expr.and_then(|e| self.eval_expr(e, &env)) else {
+            return false;
+        };
+        let compare = |lhs: Expr, op: RelationalOp, rhs: Expr| {
+            Expr::RelationalOp(RelationalOpExpr {
+                lhs: Box::new(lhs),
+                op,
+                rhs: Box::new(rhs),
+                span: Span::default(),
+                operand_ty: None,
+            })
+        };
+        let starts_in = compare(
+            (*range.start).clone(),
+            RelationalOp::Ge,
+            Self::number_expr(0),
+        );
+        let ends_after_start = compare(
+            (*range.start).clone(),
+            RelationalOp::Le,
+            (*range.end).clone(),
+        );
+        let ends_in_extent = compare(
+            (*range.end).clone(),
+            RelationalOp::Le,
+            Self::number_expr(extent),
+        );
+        let obligation = Expr::LogicalOp(LogicalOpExpr {
+            lhs: Box::new(Expr::LogicalOp(LogicalOpExpr {
+                lhs: Box::new(starts_in),
+                op: LogicalOp::And,
+                rhs: Box::new(ends_after_start),
+                span: Span::default(),
+            })),
+            op: LogicalOp::And,
+            rhs: Box::new(ends_in_extent),
+            span: Span::default(),
+        });
+        self.prove_expr(&obligation)
+    }
+
     /// `t[i]` where the compiler knows both the extent of `t`'s first axis and the largest
     /// value `i` can take: an index past the end is an error. This holds for a row too, so
     /// `t[0][j]` cannot reach into the next row.
@@ -1532,8 +1604,12 @@ impl<'a> TypeChecker<'a> {
         dims: &[crate::syntax::types::Dim],
         idx: &Expr,
         ix_span: &crate::syntax::Span,
+        proved_in_range: &mut bool,
     ) -> bool {
         if self.speculating || !self.mono.closure_captures_stack.is_empty() {
+            return false;
+        }
+        if matches!(idx, Expr::Range(_)) {
             return false;
         }
         let extent_expr = dims.first().and_then(|d| d.as_static());
@@ -1544,28 +1620,60 @@ impl<'a> TypeChecker<'a> {
         let Some(Value::Int(extent)) = extent_expr.and_then(|e| self.eval_expr(e, &env)) else {
             return false;
         };
-        let Some(largest) = self.largest_index_value(idx, &env) else {
+
+        if let Some(largest) = self.largest_index_value(idx, &env) {
+            if largest >= extent || largest < 0 {
+                let constant = matches!(self.eval_expr(idx, &env), Some(Value::Int(_)));
+                let message = match idx {
+                    Expr::Identifier(id) if !constant => format!(
+                        "index `{}` can be {largest}, which is out of range: this dimension has \
+                         {extent} elements",
+                        id.name
+                    ),
+                    _ => {
+                        format!(
+                            "index {largest} is out of range: this dimension has {extent} elements"
+                        )
+                    }
+                };
+                self.errors.error_with_code(
+                    crate::diagnostic::DiagnosticCode::E8003,
+                    message,
+                    Some(crate::diagnostic::SourceSpan::from_ast_span(ix_span)),
+                );
+                return true;
+            }
+
+            *proved_in_range = true;
             return false;
-        };
-        if largest >= extent || largest < 0 {
-            let constant = matches!(self.eval_expr(idx, &env), Some(Value::Int(_)));
-            let message = match idx {
-                Expr::Identifier(id) if !constant => format!(
-                    "index `{}` can be {largest}, which is out of range: this dimension has \
-                     {extent} elements",
-                    id.name
-                ),
-                _ => {
-                    format!("index {largest} is out of range: this dimension has {extent} elements")
-                }
-            };
-            self.errors.error_with_code(
-                crate::diagnostic::DiagnosticCode::E8003,
-                message,
-                Some(crate::diagnostic::SourceSpan::from_ast_span(ix_span)),
-            );
-            return true;
         }
+
+        let obligation = Expr::LogicalOp(LogicalOpExpr {
+            lhs: Box::new(Expr::RelationalOp(RelationalOpExpr {
+                lhs: Box::new(idx.clone()),
+                op: RelationalOp::Ge,
+                rhs: Box::new(Self::number_expr(0)),
+                span: Span::default(),
+                operand_ty: None,
+            })),
+            op: LogicalOp::And,
+            rhs: Box::new(Expr::RelationalOp(RelationalOpExpr {
+                lhs: Box::new(idx.clone()),
+                op: RelationalOp::Lt,
+                rhs: Box::new(Self::number_expr(extent as i64)),
+                span: Span::default(),
+                operand_ty: None,
+            })),
+            span: Span::default(),
+        });
+
+        if self.worker.global.bounds_checks
+            && self.active_topology == Topology::CPU
+            && self.prove_expr(&obligation)
+        {
+            *proved_in_range = true;
+        }
+
         false
     }
 
@@ -1928,6 +2036,7 @@ impl<'a> TypeChecker<'a> {
                 base: obj,
                 index: idx,
                 span: ix_span,
+                proved_in_range,
             }) => {
                 let ix_span = *ix_span;
                 self.indexed_name = match &**obj {
@@ -1948,6 +2057,16 @@ impl<'a> TypeChecker<'a> {
                 self.borrow.skip_borrow_check = old_skip;
                 self.indexed_name = None;
                 // Before the check of the borrows below, which compares this range with others.
+                // Prove the range before its check adds the facts that the check is assumed to
+                // show; otherwise the obligation would prove itself. Without bounds checks there
+                // is no run-time check to skip.
+                if self.worker.global.bounds_checks && self.active_topology == Topology::CPU {
+                    if let (Some(dims), Expr::Range(_)) =
+                        (Self::tensor_dims_for_index(&obj_ty), idx.as_ref())
+                    {
+                        *proved_in_range = self.prove_tensor_range_in_bounds(dims, idx);
+                    }
+                }
                 self.add_facts_of_a_range_check(&obj_ty, idx);
                 if let Some((name, mut path)) = place {
                     if !self.borrow.skip_borrow_check && !self.speculating {
@@ -2128,7 +2247,8 @@ impl<'a> TypeChecker<'a> {
                 // check skips (for example inside a closure) still gets the value check.
                 let mut type_reported = false;
                 if let Type::Tensor(_, dims, placement) = &base {
-                    type_reported = self.check_tensor_index_in_range(dims, idx, &ix_span);
+                    type_reported =
+                        self.check_tensor_index_in_range(dims, idx, &ix_span, proved_in_range);
                     if self.is_register_space(placement.as_ref()) {
                         self.check_register_index(obj, idx, &ix_span);
                     }

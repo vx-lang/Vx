@@ -4109,6 +4109,7 @@ impl<'c> MeliorGenerator<'c> {
                 base,
                 index: idx,
                 span: _,
+                ..
             }) => {
                 let (base_val, base_ty, mut indices, block) =
                     self.flatten_indices_given(base, block, given)?;
