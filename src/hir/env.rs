@@ -1578,17 +1578,14 @@ impl<'a> TypeChecker<'a> {
 
     /// Ends each borrow made since `before` that no variable in scope holds. Unlike
     /// `restore_borrows_keeping_held`, a borrow that ended since `before` stays ended.
-    pub(crate) fn end_unheld_borrows_since(
-        &mut self,
-        before: &HashMap<crate::symbol::Symbol, Vec<BorrowRecord>>,
-    ) {
+    pub(crate) fn end_unheld_borrows_since(&mut self, before: &crate::hir::borrow_cx::BorrowTable) {
         self.end_borrows_since(before, None);
     }
 
     /// `end_unheld_borrows_since`, and the borrows that the variable `holder` holds end too.
     pub(crate) fn end_borrows_since(
         &mut self,
-        before: &HashMap<crate::symbol::Symbol, Vec<BorrowRecord>>,
+        before: &crate::hir::borrow_cx::BorrowTable,
         holder: Option<&str>,
     ) {
         let held = |n: &str| {
@@ -1609,7 +1606,8 @@ impl<'a> TypeChecker<'a> {
     /// not borrows of the new one, so they wait until the scope of the new variable ends.
     pub(crate) fn shadow_borrows(&mut self, name: &crate::symbol::Symbol) {
         let previous = self.lookup(name).map(|_| self.store_holder(name));
-        self.borrow.shadow(name, self.scopes.len(), previous);
+        let var = self.borrowed_var(name);
+        self.borrow.shadow(name, var, self.scopes.len(), previous);
     }
 
     /// A new local of the function being checked, for a variable that the checker adds.
@@ -1635,6 +1633,29 @@ impl<'a> TypeChecker<'a> {
     /// The local that `name` is in the innermost scope that declares it.
     pub(crate) fn local_of(&self, name: &str) -> Option<crate::syntax::LocalId> {
         Some(self.scopes.iter().rev().find_map(|s| s.get(name))?.local)
+    }
+
+    /// What `name` finds here, as a key of the borrow table.
+    pub(crate) fn borrowed_var(&self, name: &str) -> crate::hir::borrow_cx::BorrowedVar {
+        match self.local_of(name) {
+            Some(local) => self.borrowed_local(local),
+            None => crate::hir::borrow_cx::BorrowedVar {
+                name: name.into(),
+                local: None,
+            },
+        }
+    }
+
+    /// `local` as a key of the borrow table.
+    pub(crate) fn borrowed_local(
+        &self,
+        local: crate::syntax::LocalId,
+    ) -> crate::hir::borrow_cx::BorrowedVar {
+        let name = self.locals[local.0 as usize].name.clone();
+        crate::hir::borrow_cx::BorrowedVar {
+            name,
+            local: Some(local),
+        }
     }
 
     /// The name of `local`, when that name finds `local` here. `None` when a nearer variable of

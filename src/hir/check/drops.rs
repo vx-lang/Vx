@@ -1844,7 +1844,10 @@ impl<'a> TypeChecker<'a> {
         made.dedup();
         for (base, borrower) in made {
             // A borrow that ended with its call is not held.
-            if !self.borrow.holds_borrow(&base, &borrower) {
+            if !self
+                .borrow
+                .holds_borrow(&self.borrowed_var(&base), &borrower)
+            {
                 continue;
             }
             let Some((k, h)) = self.drops_owner_position(&borrower) else {
@@ -1855,6 +1858,7 @@ impl<'a> TypeChecker<'a> {
             let mut next = 0;
             while next < reached.len() {
                 for (behind, _) in self.borrow.borrowed_by(&reached[next]) {
+                    let behind = behind.name.to_string();
                     if !reached.contains(&behind) {
                         reached.push(behind);
                     }
@@ -2238,7 +2242,12 @@ impl<'a> TypeChecker<'a> {
                     .map(|(o, _)| o.clone()),
             );
         }
-        names.extend(self.borrow.borrowed_by(&root).into_iter().map(|(o, _)| o));
+        names.extend(
+            self.borrow
+                .borrowed_by(&root)
+                .into_iter()
+                .map(|(o, _)| o.name.to_string()),
+        );
         for f in self.borrow.drops.frames.iter_mut().rev() {
             match f {
                 FrameKind::Function { .. } => return,

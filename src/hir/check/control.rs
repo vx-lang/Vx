@@ -633,7 +633,10 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn borrows_held_by(
         &self,
         names: &[crate::symbol::Symbol],
-    ) -> Vec<(crate::symbol::Symbol, crate::hir::env::BorrowRecord)> {
+    ) -> Vec<(
+        crate::hir::borrow_cx::BorrowedVar,
+        crate::hir::env::BorrowRecord,
+    )> {
         if names.is_empty() {
             return Vec::new();
         }
@@ -1672,7 +1675,10 @@ impl<'a> TypeChecker<'a> {
         &mut self,
         pattern: &Pattern,
         scrutinee: &Expr,
-        scrutinee_borrows: &[(crate::symbol::Symbol, crate::hir::env::BorrowRecord)],
+        scrutinee_borrows: &[(
+            crate::hir::borrow_cx::BorrowedVar,
+            crate::hir::env::BorrowRecord,
+        )],
         provenance: Option<crate::hir::env::RefProvenance>,
         store_target: Option<crate::hir::env::RefProvenance>,
     ) {
@@ -1691,9 +1697,9 @@ impl<'a> TypeChecker<'a> {
             }
             for (base, record) in scrutinee_borrows {
                 // `&r.f` with `r` a reference points where `r` points, which the copy above gives.
-                let through_a_reference =
-                    !crate::hir::places::is_whole(&record.path) && self.is_reference_variable(base);
-                if base != &name && !through_a_reference {
+                let through_a_reference = !crate::hir::places::is_whole(&record.path)
+                    && self.is_reference_variable(&base.name);
+                if base.name != name && !through_a_reference {
                     self.borrow.record(
                         base,
                         crate::hir::env::BorrowRecord {
@@ -1717,7 +1723,10 @@ impl<'a> TypeChecker<'a> {
         &mut self,
         pattern: &Pattern,
         scrutinee: &Expr,
-        scrutinee_borrows: &[(crate::symbol::Symbol, crate::hir::env::BorrowRecord)],
+        scrutinee_borrows: &[(
+            crate::hir::borrow_cx::BorrowedVar,
+            crate::hir::env::BorrowRecord,
+        )],
     ) {
         if self.speculating {
             return;
@@ -1751,9 +1760,9 @@ impl<'a> TypeChecker<'a> {
             }
             for (base, record) in scrutinee_borrows {
                 // `&r.f` with `r` a reference points where `r` points, which the copy above gives.
-                let through_a_reference =
-                    !crate::hir::places::is_whole(&record.path) && self.is_reference_variable(base);
-                if base != &name && !through_a_reference {
+                let through_a_reference = !crate::hir::places::is_whole(&record.path)
+                    && self.is_reference_variable(&base.name);
+                if base.name != name && !through_a_reference {
                     self.borrow.record(
                         base,
                         crate::hir::env::BorrowRecord {
@@ -2909,7 +2918,7 @@ impl<'a> TypeChecker<'a> {
                         });
                         if !self.speculating {
                             self.borrow.record(
-                                cap_name.as_ref(),
+                                &self.borrowed_var(cap_name),
                                 crate::hir::env::BorrowRecord {
                                     carried_from: None,
                                     through_reference: false,
