@@ -1907,7 +1907,7 @@ impl<'a> TypeChecker<'a> {
                                     Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
                                 );
                             } else {
-                                self.consume(&resolved_name);
+                                self.consume_use(&callee_var);
                             }
                         }
                         let call_name = format!("{}_call", struct_name);
@@ -5533,7 +5533,7 @@ impl<'a> TypeChecker<'a> {
                             Expr::Identifier(id)
                                 if !self.refuse_move_behind_ref(&id.name, &id.name, &id.span) =>
                             {
-                                self.consume(&id.name);
+                                self.consume_use(id);
                             }
                             // `p.a.take()` moves `p.a` out of `p`, as `take(p.a)` does.
                             Expr::MemberAccess(_) => self.move_field_out(obj, &base_ty),

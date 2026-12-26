@@ -3315,7 +3315,7 @@ impl TypeChecker<'_> {
         let mut base = *m.base;
         let ty = self.check_expr_type_flag(&mut base, true);
         if let Expr::Identifier(id) = &base {
-            self.consume(id.name.as_ref());
+            self.consume_use(id);
         }
         *expr = base;
         Some(token_inner(&ty).cloned().unwrap_or(Type::Unknown))

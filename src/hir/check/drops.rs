@@ -1981,6 +1981,12 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// A move took the variable `name` with the ID `local`, or (`again`) a write gave it a new
+    /// value after a move.
+    pub(crate) fn drops_note_move_of(&mut self, name: &str, local: LocalId, again: bool) {
+        self.drops_note_move_at(name, local, None, again);
+    }
+
     /// The field `name.path` was moved out, or (`again`) given a new value after that.
     pub(crate) fn drops_note_field_move(&mut self, name: &str, path: &[String], again: bool) {
         if let Some(local) = self.local_of(name) {
